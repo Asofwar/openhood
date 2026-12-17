@@ -41,6 +41,91 @@ fn an_effect_list_counts_listed_effects_and_hands_them_out_once() {
         .layouts
         .push(LayoutProc::Other);
     assert_eq!(effect_list_with(&mut registry, window, 5, 0, 0), None);
+    assert_eq!(
+        effect_list_with(&mut registry, window, 3, 1, 0),
+        Some(second)
+    );
+    assert_eq!(effect_list_with(&mut registry, window, 3, 2, 0), None);
+    assert_eq!(effect_list_with(&mut registry, window, 3, -1, 0), Some(0));
+    assert_eq!(effect_list_with(&mut registry, window, 2, 0, 0), None);
+    assert_eq!(
+        effect_list_with(&mut registry, window, 4, 0, first as u32),
+        Some(1)
+    );
+}
+
+#[test]
+fn known_procedures_without_an_effect_interface_leave_geometry_unknown() {
+    let mut registry = WindowRegistry::new();
+    let (window, _) = registry.create(WINDOW_CLASS).unwrap();
+    let mut procs = [0x0f90_a5ae, 0xcf2b_2ad6, 0x0486_5278, 0xaf02_3d64]
+        .map(|class| LayoutProc::new(Some(class)))
+        .to_vec();
+    procs.push(LayoutProc::new(Some(FADE)));
+    registry.set_procedures(window, &procs);
+    assert_eq!(effect_list_with(&mut registry, window, 5, 0, 0), Some(1));
+    let fade = effect_list_with(&mut registry, window, 3, 0, 0).unwrap() as u32;
+    assert_eq!(registry.effects.class_id(fade), Some(FADE));
+    assert_eq!(effect_list_with(&mut registry, window, 2, 0, 0), Some(1));
+    assert_eq!(effect_list_with(&mut registry, window, 5, 0, 0), Some(0));
+    assert_eq!(registry.windows[&window].layouts.len(), 4);
+    assert!(registry.windows[&window].has_unknown_layout());
+    assert_eq!(
+        registry.windows[&window].layouts[0].apply(None, &mut [0.; 4]),
+        None
+    );
+}
+
+#[test]
+fn root_lists_keep_non_effect_procedures_and_independent_registrations() {
+    let mut registry = WindowRegistry::new();
+    let control = registry.new_effect(6).unwrap();
+    let rotation = registry
+        .effects
+        .create(EffectFields::new(STATIC_ROTATE).unwrap(), 0);
+    let rotation = registry.register_effect(rotation).unwrap();
+    let effect = registry.new_effect(0).unwrap();
+    for handle in [rotation, control, effect] {
+        assert_eq!(
+            effect_list_with(&mut registry, MAIN_WINDOW, 0, 0, handle),
+            Some(1)
+        );
+    }
+    assert_eq!(
+        effect_list_with(&mut registry, MAIN_WINDOW, 5, 0, 0),
+        Some(2)
+    );
+    assert_eq!(
+        effect_list_with(&mut registry, MAIN_WINDOW, 3, 0, 0),
+        Some(effect as i32)
+    );
+    assert_eq!(
+        effect_list_with(&mut registry, MAIN_WINDOW, 3, 1, 0),
+        Some(control as i32)
+    );
+    assert_eq!(
+        effect_list_with(&mut registry, MAIN_WINDOW, 4, 0, rotation),
+        Some(0)
+    );
+    assert_eq!(
+        effect_list_with(&mut registry, MAIN_WINDOW, 2, 0, 0),
+        Some(1)
+    );
+    assert_eq!(
+        effect_list_with(&mut registry, MAIN_WINDOW, 5, 0, 0),
+        Some(0)
+    );
+    assert_eq!(registry.windows[&MAIN_WINDOW].layouts.len(), 1);
+    assert_eq!(registry.effects.class_id(control), Some(CONTROLLER));
+    assert_eq!(
+        effect_list_with(&mut registry, MAIN_WINDOW, 1, 0, rotation),
+        Some(1)
+    );
+    assert!(registry.windows[&MAIN_WINDOW].layouts.is_empty());
+    for handle in [effect, effect, control, control, rotation] {
+        registry.destroy_effect(handle);
+    }
+    assert!(registry.effects.objects.is_empty());
 }
 
 #[test]
@@ -220,7 +305,25 @@ fn grid_dimensions_notify_attached_windows_after_storing_the_float() {
         *sent.borrow(),
         [window_event(grid, ATTACHED_FOLLOW_UP_MESSAGE, -1)]
     );
-    assert!(!set_float_with(&windows, &|_| {}, grid, 0x1234, 1.0));
+    // An unrelated key is a native no-op. An actual rectangle descriptor
+    // exists but cannot be initialized by this four-byte input.
+    assert!(set_float_with(
+        &windows,
+        &|_| panic!("missing field notified"),
+        grid,
+        0x1234,
+        1.0
+    ));
+    assert!(!lock(&windows).windows[&grid]
+        .properties
+        .contains_key(&0x1234));
+    assert!(!set_float_with(
+        &windows,
+        &|_| {},
+        grid,
+        GRID_CLIP_GUTTER_PROPERTY,
+        1.0
+    ));
 }
 
 #[test]

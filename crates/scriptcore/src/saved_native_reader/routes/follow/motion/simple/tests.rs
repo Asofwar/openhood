@@ -102,6 +102,8 @@ fn a_fresh_body_can_move_the_last_centimetres_before_reporting_completion() {
         .unwrap();
     assert!(!last.finished);
     close(last.position[0], 1.);
+    close(body.velocity[0], 0.5);
+    assert_eq!(&body.velocity[1..], &[0., 0.]);
     let end = body
         .step(&mut cursor, &route, 0.1, None, last.position, last.rotation)
         .unwrap();

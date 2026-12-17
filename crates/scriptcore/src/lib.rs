@@ -11,25 +11,40 @@ use serde_json::Value;
 
 pub mod clock_frame;
 pub mod codegen;
+pub mod debug_frame;
 pub mod floor_marks;
+pub mod lot_build;
 pub mod lot_focus;
 pub mod lot_terrain;
+pub mod lot_thumbnail_frame;
+pub mod lot_weather;
 pub mod model_frame;
 pub mod parallel;
 pub mod particle_frame;
 pub mod photo_frame;
+pub mod recording_frame;
 pub mod saved_camera;
 pub mod scene_pick;
 pub mod sim_frame;
+pub mod thumbnail_frame;
 pub mod ui_frame;
 pub mod ui_image_frame;
 
 #[cfg(any(native_stubs, test))]
 mod random;
 
+#[cfg(any(native_stubs, test))]
+#[cfg_attr(not(native_stubs), allow(dead_code))]
+mod recording;
+
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]
 mod photo_capture;
+
+#[cfg(native_stubs)]
+mod scene_picture;
+#[cfg(native_stubs)]
+mod sculpture;
 
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]
@@ -63,17 +78,31 @@ pub fn validate_world_selection(path: &Path) -> anyhow::Result<()> {
 mod ambient_probes;
 #[cfg(any(native_stubs, test))]
 mod ambient_world;
+#[cfg(any(native_stubs, test))]
+mod automation;
+#[cfg(native_stubs)]
+mod blend_unit;
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]
 mod boot_events;
 #[cfg(native_stubs)]
+mod cas_text_search;
+#[cfg(native_stubs)]
 #[allow(unsafe_code)]
 mod catalog_products;
+#[cfg(native_stubs)]
+use catalog_products::design_presets;
 mod clip_ids;
 #[cfg(any(native_stubs, test))]
 mod clouds;
 #[cfg(native_stubs)]
 mod compound_blend;
+#[cfg(any(native_stubs, test))]
+mod crc64;
+#[cfg(native_stubs)]
+mod csv_reader;
+#[cfg(native_stubs)]
+mod design;
 #[cfg(any(native_stubs, test))]
 mod device_config;
 #[cfg(any(native_stubs, test))]
@@ -90,12 +119,18 @@ mod facial_blend;
 mod footprints;
 #[cfg(native_stubs)]
 mod game_locale;
+#[cfg(native_stubs)]
+mod game_settings;
+#[cfg(native_stubs)]
+mod game_strings;
 #[cfg(any(native_stubs, test))]
 #[allow(unsafe_code)]
 mod game_time;
 mod graphics_rules;
 #[cfg(any(native_stubs, test))]
 mod hair_color;
+#[cfg(native_stubs)]
+mod host_handles;
 #[cfg(native_stubs)]
 mod household_thumbnails;
 #[cfg(native_stubs)]
@@ -143,17 +178,39 @@ mod route_lock_bridge;
 #[cfg(any(native_stubs, test))]
 mod routing_obstacles;
 #[cfg(native_stubs)]
+#[allow(unsafe_code)]
+mod runtime_stats;
+#[cfg(native_stubs)]
+mod save_changes;
+#[cfg(native_stubs)]
 mod save_handles;
+#[cfg(native_stubs)]
+mod save_metadata_update;
 #[cfg(any(native_stubs, test))]
 mod save_resource_scope;
 mod save_slot;
+#[cfg(native_stubs)]
+mod tattoo;
 #[cfg(any(native_stubs, test))]
 mod weather;
 pub use save_slot::SavedLotSelection;
 #[cfg(native_stubs)]
+#[allow(unsafe_code)]
+mod commands;
+#[cfg(native_stubs)]
+mod data_factory;
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+mod database_cache;
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+mod enum_values;
 mod installed_image;
 #[cfg(any(native_stubs, test))]
 mod lot_walls;
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+mod online;
 #[cfg(any(native_stubs, test))]
 mod roof_surface;
 #[cfg(any(native_stubs, test))]
@@ -183,6 +240,8 @@ mod saved_menu_metadata;
 mod saved_native_payloads;
 #[cfg(any(native_stubs, test))]
 mod saved_native_reader;
+#[cfg(native_stubs)]
+pub(crate) use saved_native_reader::writer as native_writer;
 #[cfg(any(native_stubs, test))]
 mod saved_routes;
 #[cfg(any(native_stubs, test))]
@@ -194,6 +253,15 @@ mod saved_world_routing;
 #[cfg(any(native_stubs, test))]
 mod scene_ray;
 #[cfg(native_stubs)]
+#[allow(unsafe_code)]
+mod script_events;
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+mod script_files;
+#[cfg(any(native_stubs, test))]
+#[allow(unsafe_code)]
+mod serializer;
+#[cfg(native_stubs)]
 mod sim_builder;
 #[cfg(any(native_stubs, test))]
 mod sim_models;
@@ -204,6 +272,9 @@ mod sky_time;
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]
 mod slots;
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+mod social;
 #[cfg(any(native_stubs, test))]
 mod sound_arrays;
 #[cfg(any(native_stubs, test))]
@@ -214,9 +285,13 @@ mod sound_modifiers;
 mod special_lot_placement;
 #[cfg(native_stubs)]
 mod stopwatch;
+#[cfg(any(native_stubs, test))]
+mod storefront;
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]
 mod tasks;
+#[cfg(native_stubs)]
+pub use tasks::yielding as task_yields;
 #[cfg(any(native_stubs, test))]
 mod thumbnail_manager;
 #[cfg(native_stubs)]

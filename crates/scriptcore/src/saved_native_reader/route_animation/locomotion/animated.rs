@@ -63,7 +63,7 @@ pub(in super::super) struct Animated {
 }
 
 impl Variant {
-    fn scales(&self) -> (f32, f32) {
+    pub(super) fn scales(&self) -> (f32, f32) {
         if self.fixed_pose {
             (0.001, 2.)
         } else {
@@ -107,7 +107,20 @@ impl Table {
         Ok(variant)
     }
 
-    fn progression(&self, style: u32, mask: u32, previous: Option<&Animated>) -> Vec<u32> {
+    /// Look up the first progression for each endpoint in turn. A style
+    /// can participate in several chains and an exclusion applies to the
+    /// member being searched for, not to the whole chain.
+    pub(super) fn connects(&self, from: u32, to: u32, mask: u32) -> bool {
+        self.progression(from, mask, None).contains(&to)
+            || self.progression(to, mask, None).contains(&from)
+    }
+
+    pub(super) fn progression(
+        &self,
+        style: u32,
+        mask: u32,
+        previous: Option<&Animated>,
+    ) -> Vec<u32> {
         if let Some(body) = previous.filter(|old| old.progression.iter().any(|p| p.style == style))
         {
             return body.progression.iter().map(|p| p.style).collect();

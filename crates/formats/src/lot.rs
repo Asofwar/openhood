@@ -19,6 +19,7 @@ pub mod room_grid;
 pub mod rooms;
 mod slots;
 mod stairs;
+pub mod stilts;
 pub mod world_collision;
 pub mod world_ground;
 pub mod world_mesh;
@@ -85,9 +86,15 @@ pub struct Description<'a> {
     /// Residential or commercial subtype, as TS3W keeps it: a lot saved before
     /// version 62 with a residential subtype above 4 is a houseboat of subtype 0.
     pub subtype: Option<u32>,
+    /// The lot's Beautiful Vista value, stored independently of its price.
+    pub beautiful_vista: f32,
+    /// Property adjustment before truncation in the final furnished total.
+    pub additional_property_value: f32,
     /// Whether build and buy modes are allowed on the lot (true before version 34).
     pub build_buy_enabled: bool,
     pub houseboat: bool,
+    /// Stored STBL identifiers for name, description and address.
+    pub text_ids: [u64; 3],
     /// Localization keys of the lot name, description and street address, in that order.
     pub text_keys: [String; 3],
     /// Version-specific bytes after the common valuation fields.
@@ -107,7 +114,11 @@ pub fn parse_description(bytes: &[u8]) -> Result<Description<'_>, Error> {
             version: u32::from(version),
         });
     }
-    reader.skip(24)?; // Three localization identifiers.
+    let text_ids = [
+        u64::from_le_bytes(reader.array()?),
+        u64::from_le_bytes(reader.array()?),
+        u64::from_le_bytes(reader.array()?),
+    ];
     skip_utf16(&mut reader)?;
     if version >= 32 {
         reader.skip(8)?;
@@ -140,7 +151,9 @@ pub fn parse_description(bytes: &[u8]) -> Result<Description<'_>, Error> {
     } else {
         None
     };
-    reader.skip(12)?;
+    let beautiful_vista = f32::from_bits(reader.word()?);
+    let additional_property_value = f32::from_bits(reader.word()?);
+    reader.skip(4)?;
     let tail = reader.remaining();
     let mut flags = Reader::new(tail, "LDES lot flags");
     let build_buy_enabled = version < 34 || flags.take(1)?[0] != 0;
@@ -163,8 +176,11 @@ pub fn parse_description(bytes: &[u8]) -> Result<Description<'_>, Error> {
         display_level,
         class,
         subtype,
+        beautiful_vista,
+        additional_property_value,
         build_buy_enabled,
         houseboat,
+        text_ids,
         text_keys,
         tail,
     })
@@ -571,6 +587,33 @@ pub struct FinishPaletteEntry<const N: usize> {
     pub use_count: u32,
 }
 
+/// Sparse palette bindings shared by floor trims and fences. Each row
+/// selects a local palette index for one graph edge.
+pub fn parse_edge_finishes(bytes: &[u8]) -> Result<BTreeMap<u32, u16>, Error> {
+    const KIND: &str = "lot edge finishes";
+    let mut reader = Reader::new(bytes, KIND);
+    let version = reader.word()?;
+    if version != 1 {
+        return Err(Error::Version {
+            kind: KIND,
+            version,
+        });
+    }
+    let mut rows = table(&mut reader, 8, KIND)?;
+    if !reader.remaining().is_empty() {
+        return Err(Error::Invalid(KIND));
+    }
+    let mut entries = BTreeMap::new();
+    while !rows.remaining().is_empty() {
+        let edge = rows.word()?;
+        let index = u16::try_from(rows.word()?).map_err(|_| Error::Invalid(KIND))?;
+        if entries.insert(edge, index).is_some() {
+            return Err(Error::Invalid(KIND));
+        }
+    }
+    Ok(entries)
+}
+
 /// Reads a version-two palette of wall compositor or preset keys.
 pub fn parse_wall_finish_palette(
     bytes: &[u8],
@@ -622,6 +665,23 @@ fn finish_palette<const N: usize>(
 #[cfg(test)]
 mod finish_tests {
     use super::*;
+
+    #[test]
+    fn sparse_bindings_allow_edge_zero_and_reject_overflow_or_duplicates() {
+        let encoded = |last: u32, finish: u32| {
+            [1, 2, 0, 3, last, finish]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            parse_edge_finishes(&encoded(41, 9)).unwrap(),
+            BTreeMap::from([(0, 3), (41, 9)])
+        );
+        assert!(parse_edge_finishes(&encoded(0, 9)).is_err());
+        assert!(parse_edge_finishes(&encoded(41, 65536)).is_err());
+        assert!(parse_edge_finishes(&encoded(41, 9)[..23]).is_err());
+    }
 
     #[test]
     fn finish_palette_rejects_duplicate_local_indices() {
@@ -745,10 +805,10 @@ pub struct TerrainLayer {
 /// Terrain layer references and the uninterpreted words that follow them.
 #[derive(Debug)]
 pub struct TerrainLayers {
-    /// 12 in world files, 14 in saved neighborhoods.
+    /// 12 or 13 in world files, 14 in saved neighborhoods.
     pub version: u32,
     pub layers: Vec<TerrainLayer>,
-    /// The first and last words after the records, present in both versions.
+    /// The first and last words after the records, present in all three versions.
     pub trailer: [u32; 2],
     /// The word version 14 inserts between the trailer words.
     pub saved_word: Option<u32>,
@@ -758,7 +818,7 @@ pub struct TerrainLayers {
 pub fn parse_terrain_layers(bytes: &[u8]) -> Result<TerrainLayers, Error> {
     let mut reader = Reader::new(bytes, "lot terrain layer header");
     let version = reader.word()?;
-    if !matches!(version, 12 | 14) {
+    if !matches!(version, 12..=14) {
         return Err(Error::Version {
             kind: "lot terrain layers",
             version,
@@ -1004,16 +1064,28 @@ pub struct CompositorPreset<'a> {
 
 /// Reads the inline design-preset section of a wall/floor compositor.
 pub fn parse_compositor_presets(bytes: &[u8]) -> Result<Vec<CompositorPreset<'_>>, Error> {
+    // A v2 flags=2 empty entry usually ends after the size field. Some
+    // records include a reference count even for that empty form. Accept
+    // either layout only if it consumes the entire bounded preset section.
+    preset_section(bytes, true).or_else(|_| preset_section(bytes, false))
+}
+
+fn preset_section(bytes: &[u8], compact_empty: bool) -> Result<Vec<CompositorPreset<'_>>, Error> {
     let (mut reader, _, _) = compositor_sections(bytes)?;
     read_compositor_directory(&mut reader)?;
     let count = reader.count()?;
-    if count > reader.remaining().len() / 15 {
+    if count > reader.remaining().len() / 14 {
         return Err(Error::Invalid("compositor preset count"));
     }
     let mut presets = Vec::with_capacity(count);
     for _ in 0..count {
         let external_ordinal = u16::from_le_bytes(reader.array()?);
-        presets.push(read_inline_preset(&mut reader, external_ordinal, Some(2))?);
+        let preset =
+            read_inline_preset(&mut reader, external_ordinal, (!compact_empty).then_some(2))?;
+        if preset.version != 2 {
+            return Err(Error::Invalid("compositor preset version"));
+        }
+        presets.push(preset);
     }
     if !reader.remaining().is_empty() {
         return Err(Error::Invalid("compositor preset trailing bytes"));
@@ -1034,7 +1106,7 @@ fn read_inline_preset<'a>(
     let length = reader.count()?;
     let material = reader.take(length)?;
     let references = if expected_version.is_none() && (version, flags, length) == (2, 2, 0) {
-        // An empty Model preset ends at the material length, unlike a surface preset.
+        // Compact empty presets end at the material length itself.
         Vec::new()
     } else {
         let [count] = reader.array()?;

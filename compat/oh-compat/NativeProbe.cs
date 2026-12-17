@@ -7,18 +7,24 @@ namespace OpenHood.Compat
     /// <summary>Exercises the opaque ABI adapter against installed import declarations.</summary>
     public static class NativeProbe
     {
-        public static bool ScalarDefault()
+        public static bool LightRigUpdatesWithoutScene()
         {
             Assembly scriptCore = Assembly.Load("ScriptCore");
-            var method = FindImport(scriptCore, "ScriptCore.World", "World_GetUpdateLightRigsImpl");
-            return Equals(method.Invoke(null, null), false);
+            const string world = "ScriptCore.World";
+            var read = FindImport(scriptCore, world, "World_GetUpdateLightRigsImpl");
+            var write = FindImport(scriptCore, world, "World_SetUpdateLightRigsImpl");
+            if (!Equals(read.Invoke(null, null), true))
+                return false;
+            // The update switch belongs to a scene. Before mounting one a write cannot stick.
+            write.Invoke(null, new object[] { false });
+            return Equals(read.Invoke(null, null), true);
         }
 
-        public static bool BStrDefault()
+        public static bool BStrClosedStream()
         {
             Assembly scriptCore = Assembly.Load("ScriptCore");
             var method = FindImport(scriptCore, "ScriptCore.StreamHost", "StreamHost_WriteStringUTF8");
-            return Equals(method.Invoke(null, new object[] { 0U, "A\0\u0411" }), 0);
+            return Equals(method.Invoke(null, new object[] { 0U, "A\0\u0411" }), -2);
         }
 
         public static bool ReferenceDefaults()

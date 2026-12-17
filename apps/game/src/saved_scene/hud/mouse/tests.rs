@@ -50,6 +50,192 @@ fn press(button: egui::PointerButton, pressed: bool, x: f32) -> egui::Event {
 }
 
 #[test]
+fn command_keys_follow_modifiers_and_repeat_is_ignored() -> Result<()> {
+    thread_local! {
+        static KEYS: RefCell<Vec<(i32, i32, u8)>> = const { RefCell::new(Vec::new()) };
+    }
+    extern "C" fn send(key: i32, modifiers: i32, pressed: u8) -> i32 {
+        KEYS.with(|keys| keys.borrow_mut().push((key, modifiers, pressed)));
+        1
+    }
+    let mut layer = layer(true);
+    layer.source.queue_key = Some(send);
+    let edge = |pressed, repeat| egui::Event::Key {
+        key: egui::Key::A,
+        physical_key: Some(egui::Key::Q),
+        pressed,
+        repeat,
+        modifiers: egui::Modifiers::SHIFT,
+    };
+    submit(
+        &mut layer,
+        vec![
+            egui::Event::ModifiersChanged(egui::Modifiers::SHIFT),
+            edge(true, false),
+            edge(true, true),
+            edge(false, false),
+            egui::Event::WindowFocused(false),
+        ],
+    )?;
+    assert_eq!(
+        KEYS.with(|keys| keys.take()),
+        [(16, 1, 1), (81, 1, 1), (81, 1, 0), (0, 0, 0)]
+    );
+    PACKETS.with(|packets| packets.take());
+    Ok(())
+}
+
+#[test]
+fn a_reserved_command_does_not_reach_manual_camera_controls() -> Result<()> {
+    extern "C" fn reserve(_: i32, _: i32, _: u8) -> i32 {
+        2
+    }
+    let mut layer = layer(true);
+    layer.source.queue_key = Some(reserve);
+    let key = egui::Key::PageUp;
+    let mut result = None;
+    let mut output = egui::Context::default().run_ui(
+        egui::RawInput {
+            events: vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        },
+        |ui| {
+            result = Some(layer.begin_frame(ui, ui.max_rect()));
+            assert!(!ui.input(|i| i.key_pressed(key)));
+        },
+    );
+    output.textures_delta.clear();
+    result.unwrap()?;
+    Ok(())
+}
+
+#[test]
+fn cursor_request_targets_only_the_active_client_and_is_consumed_once() -> Result<()> {
+    thread_local! {
+        static TARGET: std::cell::Cell<Option<[i32; 2]>> = const { std::cell::Cell::new(None) };
+    }
+    unsafe extern "C" fn take(out: *mut [i32; 2]) -> i32 {
+        let Some(target) = TARGET.take() else {
+            return 0;
+        };
+        // SAFETY: the HUD supplies a writable coordinate pair.
+        unsafe { out.write(target) };
+        1
+    }
+    let source = || Source {
+        take_cursor: Some(take),
+        ..Source::empty_fixture()
+    };
+    assert!(Layer::for_window(source(), false)
+        .source
+        .take_cursor
+        .is_none());
+    let mut hud = Layer::for_window(source(), true);
+    let rect = Rect::from_min_size(egui::pos2(50., 20.), egui::vec2(200., 100.));
+    let mut render = |focused| -> Result<Vec<egui::Pos2>> {
+        let mut input = egui::RawInput {
+            focused,
+            ..Default::default()
+        };
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .native_pixels_per_point = Some(1.25);
+        let mut result = None;
+        let mut output = egui::Context::default().run_ui(input, |ui| {
+            result = Some(hud.paint(ui, rect));
+        });
+        output.textures_delta.clear();
+        result.unwrap()?;
+        Ok(output.viewport_output[&egui::ViewportId::ROOT]
+            .commands
+            .iter()
+            .filter_map(|cmd| match cmd {
+                egui::ViewportCommand::CursorPosition(pos) => Some(*pos),
+                _ => None,
+            })
+            .collect())
+    };
+    TARGET.set(Some([125, 75]));
+    assert_eq!(render(true)?, [egui::pos2(150., 80.)]);
+    assert!(render(true)?.is_empty());
+    TARGET.set(Some([100, 100]));
+    assert!(render(false)?.is_empty());
+    assert!(render(true)?.is_empty());
+    for outside in [[-1, 20], [0, -1], [250, 60], [60, 125]] {
+        TARGET.set(Some(outside));
+        assert!(render(true)?.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn fullscreen_uses_game_resolution_for_layout_and_scales_cursor_to_monitor() -> Result<()> {
+    use oh_scriptcore::ui_frame::UiControlV1;
+    thread_local! {
+        static SIZE:std::cell::Cell<[u32;2]>=const{std::cell::Cell::new([0;2])};
+    }
+    extern "system" fn resize(width: u32, height: u32) {
+        SIZE.set([width, height]);
+    }
+    extern "system" fn take() -> UiControlV1 {
+        UiControlV1 {
+            width: 800,
+            height: 600,
+            fullscreen: 1,
+            ..Default::default()
+        }
+    }
+    unsafe extern "C" fn cursor(point: *mut [i32; 2]) -> i32 {
+        // SAFETY: the HUD lends writable storage for one request.
+        unsafe { point.write([400, 300]) };
+        1
+    }
+    let mut hud = Layer::for_window(
+        Source {
+            resize,
+            control: Some(take),
+            take_cursor: Some(cursor),
+            ..Source::empty_fixture()
+        },
+        true,
+    );
+    let mut input = egui::RawInput {
+        focused: true,
+        ..Default::default()
+    };
+    let view = input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
+    view.fullscreen = Some(true);
+    view.native_pixels_per_point = Some(2.);
+    let rect = Rect::from_min_size(egui::pos2(30., 20.), egui::vec2(960., 540.));
+    let mut frame = None;
+    let mut output = egui::Context::default().run_ui(input, |ui| {
+        assert!(!hud.apply_control(ui));
+        frame = Some(hud.begin_frame(ui, rect));
+        hud.apply_cursor_request(ui, rect);
+    });
+    output.textures_delta.clear();
+    frame.unwrap()?;
+    assert_eq!(SIZE.get(), [800, 600]);
+    assert!(
+        output.viewport_output[&egui::ViewportId::ROOT]
+            .commands
+            .iter()
+            .any(|cmd| matches!(cmd, egui::ViewportCommand::CursorPosition(point) if *point == egui::pos2(510., 290.))),
+        "commands: {:?}",
+        output.viewport_output[&egui::ViewportId::ROOT].commands
+    );
+    Ok(())
+}
+
+#[test]
 fn resize_precedes_hit_testing_in_the_same_pixels_as_the_painted_control() -> Result<()> {
     thread_local! {
         static CLIENT: std::cell::Cell<[u32; 2]> = const { std::cell::Cell::new([0; 2]) };

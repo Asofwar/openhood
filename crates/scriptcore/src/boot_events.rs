@@ -4,7 +4,13 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 const STARTUP_COMPLETE: u8 = 1;
 const ENTER_NOT_IN_WORLD: u8 = 2;
+const STARTUP_YIELD: u8 = 4;
 static REQUESTED: AtomicU8 = AtomicU8::new(0);
+
+/// A loader continuation requested another pass before the clock advances.
+pub(crate) fn startup_yield() {
+    REQUESTED.fetch_or(STARTUP_YIELD, Ordering::Release);
+}
 
 pub(crate) fn startup_complete() {
     REQUESTED.fetch_or(STARTUP_COMPLETE, Ordering::Release);
@@ -28,9 +34,13 @@ mod tests {
 
     #[test]
     fn notifications_are_delivered_once_and_combined() {
+        startup_yield();
+        startup_yield();
+        assert_eq!(oh_boot_take_events(), 4);
+        startup_yield();
         transition_to_not_in_world();
         startup_complete();
-        assert_eq!(oh_boot_take_events(), 3);
+        assert_eq!(oh_boot_take_events(), 7);
         assert_eq!(oh_boot_take_events(), 0);
     }
 }

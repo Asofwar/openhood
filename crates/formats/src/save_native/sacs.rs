@@ -21,7 +21,7 @@ const ACTOR_DEFINITION_TYPE: u32 = 0x02EE_DB2F;
 const ENTRY_STATE: u32 = 0x2;
 
 /// A driver recovered from the native payload directory.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Driver {
     /// Exact installed JAZZ graph key.
     pub graph: Tgi,
@@ -44,7 +44,7 @@ pub struct Driver {
 }
 
 /// One actor and its saved execution data.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Actor {
     /// Actor name hash in the JAZZ definition.
     pub name: u32,
@@ -71,7 +71,7 @@ pub struct Actor {
 }
 
 /// An actor operation carrying a reference to another native driver.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DriverOperation {
     /// Saved state identifier.
     pub state: u32,
@@ -82,7 +82,7 @@ pub struct DriverOperation {
 }
 
 /// Saved actor animation data and its layers.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Track {
     /// Flags stored outside the layer array.
     pub flags: [u8; 2],
@@ -95,7 +95,7 @@ pub struct Track {
 }
 
 /// One saved animation layer.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Layer {
     /// 64-bit layer identifier.
     pub id: u64,

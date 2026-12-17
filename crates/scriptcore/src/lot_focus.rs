@@ -25,6 +25,35 @@ impl LotFocusV1 {
 pub type GetLotFocusV1 = unsafe extern "C" fn(*mut LotFocusV1) -> i32;
 pub const GET_LOT_FOCUS_SYMBOL_V1: &[u8] = b"openhood_get_lot_focus_v1\0";
 
+/// Nonzero selects the dark ambient base for this lot's indoor rooms.
+pub type GetDarkLotV1 = extern "system" fn(u64) -> i8;
+pub const DARK_LOT_SYMBOL_V1: &[u8] = b"oh_dark_lot_v1\0";
+
+/// Nonzero if the saved roof mesh is still present and enabled on this lot.
+pub type DrawLotRoofV1 = extern "system" fn(u64) -> i8;
+/// Resolve the per-lot roof display query in the live host.
+pub const DRAW_LOT_ROOF_SYMBOL_V1: &[u8] = b"oh_lot_roof_draw_v1\0";
+
+/// Borrowed arrays for one revision of the current roof mesh. Layers
+/// use the zero-based indices from the lot's construction grids.
+#[repr(C)]
+pub struct RoofBuffersV1 {
+    pub count: usize,
+    pub ids: *const u32,
+    pub rises: *mut f32,
+    pub curve: *mut u32,
+    pub floor_count: usize,
+    /// Rows of [layer, x, z] for sectors of the special flat finish.
+    pub floor_tiles: *const [u32; 3],
+    /// Bits of the four removed sectors at each tile.
+    pub erased: *mut u8,
+}
+
+/// Revision zero means the authored mesh, and a rise of -1 means
+/// the original piece was removed. An unchanged revision writes nothing.
+pub type CopyRoofRisesV1 = unsafe extern "C" fn(u64, u64, *const RoofBuffersV1) -> u64;
+pub const COPY_ROOF_RISES_SYMBOL_V1: &[u8] = b"oh_copy_roof_rises_v1\0";
+
 #[cfg(test)]
 mod tests {
     use super::*;

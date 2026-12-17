@@ -96,6 +96,31 @@ fn sim_outfit_preset_queries_copy_utf16_from_the_first_exact_part() -> Result<()
     let outfit_key = resources::managed_key_bytes(Some(KEY));
     let handle = resources::sim_outfit_load(outfit_key);
     assert_ne!(handle, 0);
+    let second = resources::sim_outfit_load(outfit_key);
+    let text: Vec<_> = "Ω🌱".encode_utf16().collect();
+    let selected = resources::managed_key_bytes(Some(target));
+    let original = preset_units(handle, target).unwrap();
+    let set = crate::resources::outfit::set_preset;
+    set(handle, selected, Some(text.clone()));
+    set(second, selected, None);
+    assert_eq!(preset_units(second, target), Some(text.clone()));
+    let model = resources::with_outfit(KEY, |bytes| Ok(parse_simo(bytes)?))?;
+    let encoded = |units: &[u16]| {
+        units
+            .iter()
+            .flat_map(|unit| unit.to_le_bytes())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(model.xml_preset(1).unwrap().xml_utf16le, encoded(&text));
+    assert_eq!(
+        model.xml_preset(2).unwrap().xml_utf16le,
+        encoded(&parts[2].preset)
+    );
+    set(second, selected, Some(vec![]));
+    assert_eq!(preset_units(handle, target), None);
+    set(second, selected, Some(parts[1].preset.clone()));
+    assert_eq!(preset_units(handle, target).unwrap(), original);
+    resources::sim_outfit_free(second);
     assert_eq!(uncache(outfit_key), 1);
     let query = |part| preset_units(handle, part);
     assert!(query(empty).is_none());
@@ -165,7 +190,9 @@ fn sim_outfit_getters_share_package_and_builder_semantics() -> Result<()> {
 
 #[test]
 fn outfit_aliases_and_model_requests_follow_the_loaded_resource_generation() -> Result<()> {
-    use crate::resources::outfit::{morph, set_morph};
+    use crate::resources::outfit::{
+        curl_radius, curls, fur_map, morph, set_curl_radius, set_curls, set_fur_map, set_morph,
+    };
 
     let _world = TEST_WORLD.lock().unwrap_or_else(|e| e.into_inner());
     let package = Arc::new(Package::from_bytes(PackageWriter::new().finish()?)?);
@@ -178,17 +205,47 @@ fn outfit_aliases_and_model_requests_follow_the_loaded_resource_generation() -> 
     assert_ne!(first, other);
     set_morph(first, 1, 0.875);
     set_morph(first, 3, -0.25);
+    let fur = Tgi {
+        group: 7,
+        instance: 0x0102_0304_0506_0708,
+        ..source.fur_map
+    };
+    let packed = resources::managed_key_bytes(Some(fur));
+    set_curls(first, -1.5);
+    set_curl_radius(other, -0.);
+    set_fur_map(first, packed);
     resources::sim_outfit_free(first);
     assert_eq!(morph(other, 1), 0.875);
+    set_curls(first, 2.);
+    assert_eq!(curls(other), -1.5);
+    assert_eq!(curl_radius(other).to_bits(), (-0_f32).to_bits());
+    assert_eq!(fur_map(other), packed);
     let model = resources::with_outfit(KEY, |bytes| Ok(parse_simo(bytes)?.appearance))?;
     assert_eq!(model.body_weights.unwrap()[1], 0.875);
     assert_eq!(model.morph_d, Some(-0.25));
+    assert_eq!(model.fur_map, Some(fur));
+    assert_eq!(model.num_curls, Some(-1.5));
+    assert_eq!(
+        model.curl_pixel_radius.unwrap().to_bits(),
+        (-0_f32).to_bits()
+    );
+    set_fur_map(other, [0; 16]);
+    assert_eq!(fur_map(other), [0; 16]);
+    assert_eq!(
+        resources::with_outfit(KEY, |bytes| Ok(parse_simo(bytes)?.appearance.fur_map))?,
+        None
+    );
     let original = save_resource_scope::with_resource(&KEY, |bytes| Ok(bytes.to_vec()))?;
     assert_eq!(original.unwrap(), source.encode()?);
     assert_eq!(uncache(key), 1);
     store(KEY, fixture(&[]))?;
     let next = resources::sim_outfit_load(key);
     assert_eq!(morph(next, 1), source.morph_weights[1]);
+    assert_eq!(curls(next), source.num_curls);
+    assert_eq!(
+        fur_map(next),
+        resources::managed_key_bytes(Some(source.fur_map))
+    );
     assert_eq!(morph(other, 3), -0.25);
     resources::sim_outfit_free(other);
     resources::sim_outfit_free(next);

@@ -10,7 +10,9 @@ use oh_render::preview::{
 use oh_world::lot::{Axis, GridRect, LotSpec, MaterialSpec, RoofShape, WallSpec};
 
 mod cutaway;
+pub(super) mod floor_openings;
 mod gables;
+mod roof_edits;
 mod walls;
 
 pub(super) use gables::GableWall;
@@ -100,9 +102,13 @@ pub enum RoofVisibility {
 
 /// Static mesh and draw metadata for one authored building.
 pub struct Structures {
+    /// Coincident floor and ceiling faces are selected from the viewer's
+    /// half-space to keep the material below the slab independent.
+    slab_faces: BTreeMap<usize, (f32, bool)>,
     materials: Vec<MaterialSpec>,
     mesh: PreparedMesh,
     parts: Vec<StructurePart>,
+    roof_edits: roof_edits::RoofEdits,
     cutaway: cutaway::WallGrid,
     elevations: BTreeMap<u32, f32>,
     /// Lowest terrain height of the lot; a level below it is a basement.
@@ -116,6 +122,7 @@ pub struct Structures {
 impl Structures {
     pub(crate) fn translate_horizontal(&mut self, [x, z]: [f32; 2]) {
         self.mesh.translate([x, 0., z]);
+        self.roof_edits.translate([x, z]);
         for part in &mut self.parts {
             if let Some((origin, _)) = &mut part.cut_plane {
                 *origin += Vec2::new(x, z);
@@ -268,9 +275,25 @@ impl Structures {
             (BuildingView::Cutaway(level), Some(point)) => self.cutaway.hidden(level, point, eye),
             _ => BTreeSet::new(),
         };
+        let viewer_height = eye[1];
         let eye = Vec2::new(eye[0], eye[2]);
         visible.clear();
         visible.extend(self.parts.iter().enumerate().filter_map(|(index, part)| {
+            if part.kind == StructureKind::Floor && self.roof_edits.erased(index) {
+                return None;
+            }
+            if matches!(part.kind, StructureKind::Roof | StructureKind::Gable)
+                && self.roof_edits.removed(part.id)
+            {
+                return None;
+            }
+            if self
+                .slab_faces
+                .get(&index)
+                .is_some_and(|&(height, top)| (viewer_height >= height) != top)
+            {
+                return None;
+            }
             if part.kind == StructureKind::Roof {
                 return match roofs {
                     RoofVisibility::Always => Some(index),
@@ -418,6 +441,11 @@ pub(super) struct RoofSurface {
 
 #[derive(Default)]
 pub(super) struct RoofDetails {
+    /// Original geometry and catalog curves for live slope changes.
+    pub pieces: BTreeMap<u32, oh_world::lot_roof::Piece>,
+    pub profiles: Option<oh_world::lot_roof::Profiles>,
+    /// Original flat covering by floor id, tile coordinates and sector mask.
+    pub flat: BTreeMap<u32, ([u32; 3], u8)>,
     pub surfaces: Vec<RoofSurface>,
     pub walls: Vec<RoofWalls>,
     /// Near gable ends drawn as finished walls with a sloped cap.
@@ -430,8 +458,9 @@ pub(super) struct RoofDetails {
     pub gable_atlas: Option<(Tgi, oh_render::preview::PreparedTexture)>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub(super) struct FloorDetail {
+    pub ceiling: [Option<u32>; 4],
     /// Absolute elevations at NW, SW, SE and NE.
     pub elevations: Option<[f32; 4]>,
     /// Native center elevation for a tessellated, nonplanar floor.
@@ -506,6 +535,26 @@ pub(super) fn prepare_structures_with_details(
     floor_details: &BTreeMap<u32, FloorDetail>,
     room_surfaces: &RoomSurfaces,
     wall_heights: &BTreeMap<u32, WallHeights>,
+) -> Result<Option<Structures>> {
+    prepare_with_openings(
+        lot,
+        roofs,
+        wall_finishes,
+        floor_details,
+        room_surfaces,
+        wall_heights,
+        &[],
+    )
+}
+
+pub(super) fn prepare_with_openings(
+    lot: &LotSpec,
+    roofs: &RoofDetails,
+    wall_finishes: &BTreeMap<u32, [u32; 2]>,
+    floor_details: &BTreeMap<u32, FloorDetail>,
+    room_surfaces: &RoomSurfaces,
+    wall_heights: &BTreeMap<u32, WallHeights>,
+    openings: &[floor_openings::Rectangle],
 ) -> Result<Option<Structures>> {
     lot.validate()?;
     let elevations: BTreeMap<_, _> = lot
@@ -710,13 +759,20 @@ pub(super) fn prepare_structures_with_details(
             }
         }
     }
+    let mut roof_edits = roof_edits::RoofEdits::new(roofs);
+    let mut slab_faces = BTreeMap::new();
     for floor in &lot.floors {
         let elevation = elevations[&floor.level];
         let detail = floor_details.get(&floor.id);
         let heights = detail
             .and_then(|detail| detail.elevations)
             .unwrap_or([elevation; 4]);
-        let sectors = detail.and_then(|detail| detail.sectors);
+        let flat = roofs.flat.get(&floor.id).copied();
+        // A deck or an object can protect only one sector even when all
+        // four sectors originally used the same flat-roof finish.
+        let sectors = detail
+            .and_then(|detail| detail.sectors)
+            .or_else(|| flat.map(|_| [Some(floor.material); 4]));
         let interior = room_surfaces.interior_floor(floor.level, floor.bounds);
         let min = grid_point(floor.bounds.min, lot.cell_size);
         let max = grid_point(floor.bounds.max, lot.cell_size);
@@ -724,42 +780,72 @@ pub(super) fn prepare_structures_with_details(
         let positions = std::array::from_fn::<_, 4, _>(|i| {
             xyz(min + (max - min) * Vec2::from_array(uv[i]), heights[i])
         });
-        let mut face = |positions: &[Vec3], uv: &[[f32; 2]], material| {
-            let first = mesh.indices.len();
-            push_face(&mut mesh, positions, uv);
-            push_part(
-                &mut mesh,
-                &mut parts,
-                first,
-                StructurePart {
-                    kind: StructureKind::Floor,
-                    id: floor.id,
-                    level: floor.level,
-                    material,
-                    cut_plane: None,
-                    facing: None,
-                    stub: false,
-                    under: None,
-                    lighting: room_lighting(interior),
-                },
-            );
-        };
-        if let Some(sectors) = sectors {
+        let mut face =
+            |positions: &[Vec3], uv: &[[f32; 2]], material, sectors: u8, top: Option<bool>| {
+                let ordinal = parts.len();
+                let first = mesh.indices.len();
+                floor_openings::push(&mut mesh, positions, uv, floor.level, openings);
+                push_part(
+                    &mut mesh,
+                    &mut parts,
+                    first,
+                    StructurePart {
+                        kind: StructureKind::Floor,
+                        id: floor.id,
+                        level: floor.level,
+                        material,
+                        cut_plane: None,
+                        facing: None,
+                        stub: false,
+                        under: None,
+                        lighting: room_lighting(interior),
+                    },
+                );
+                if parts.len() > ordinal {
+                    if let Some(top) = top {
+                        let height =
+                            positions.iter().map(|p| p.y).sum::<f32>() / positions.len() as f32;
+                        slab_faces.insert(ordinal, (height, top));
+                    }
+                    if let Some((tile, bits)) = flat.filter(|(_, bits)| sectors & *bits != 0) {
+                        roof_edits.watch_flat(ordinal, tile, sectors & bits);
+                    }
+                }
+            };
+        let ceiling = detail.map_or([None; 4], |d| d.ceiling);
+        if sectors.is_some() || ceiling.iter().any(Option::is_some) {
+            let sectors = sectors.unwrap_or([Some(floor.material); 4]);
             let mut center = (positions[0] + positions[2]) * 0.5;
             if let Some(y) = detail.and_then(|item| item.center_elevation) {
                 center.y = y;
             }
-            for ([a, b], material) in [[3, 0], [2, 3], [1, 2], [0, 1]].into_iter().zip(sectors) {
+            for (sector, (([a, b], material), underside)) in [[3, 0], [2, 3], [1, 2], [0, 1]]
+                .into_iter()
+                .zip(sectors)
+                .zip(ceiling)
+                .enumerate()
+            {
                 if let Some(material) = material {
                     face(
                         &[positions[a], positions[b], center],
                         &[uv[a], uv[b], [0.5, 0.5]],
                         material,
+                        1 << sector,
+                        underside.map(|_| true),
                     );
+                    if let Some(lower) = underside {
+                        face(
+                            &[positions[b], positions[a], center],
+                            &[uv[b], uv[a], [0.5, 0.5]],
+                            lower,
+                            1 << sector,
+                            Some(false),
+                        );
+                    }
                 }
             }
         } else {
-            face(&positions, &uv, floor.material);
+            face(&positions, &uv, floor.material, 0xf, None);
         }
     }
     for roof in &lot.roofs {
@@ -786,53 +872,55 @@ pub(super) fn prepare_structures_with_details(
                 lighting: PartLighting::Exterior,
             },
         );
-        // Near gable ends are wall graph edges with their own finishes and a sloped cap.
-        for wall in roofs.near.iter().filter(|wall| wall.roof_id == roof.id) {
-            let (from, to) = (
-                grid_point(wall.from, lot.cell_size),
-                grid_point(wall.to, lot.cell_size),
-            );
-            let normal = (to - from).perp().normalize();
-            let finishes = wall_finishes.get(&wall.id).copied().unwrap_or([0; 2]);
-            for (side, material) in finishes.into_iter().enumerate() {
-                let first = mesh.indices.len();
-                wall.side_faces(&mut mesh, lot.cell_size, side);
-                push_part(
-                    &mut mesh,
-                    &mut parts,
-                    first,
-                    StructurePart {
-                        kind: StructureKind::Gable,
-                        id: roof.id,
-                        level: wall.level,
-                        material,
-                        cut_plane: None,
-                        facing: Some((from, normal, side == 0)),
-                        stub: false,
-                        under: None,
-                        lighting: PartLighting::Exterior,
-                    },
-                );
-            }
+    }
+    // Near gable ends are wall graph edges with their own finishes and a sloped cap.
+    for wall in &roofs.near {
+        let (from, to) = (
+            grid_point(wall.from, lot.cell_size),
+            grid_point(wall.to, lot.cell_size),
+        );
+        let normal = (to - from).perp().normalize();
+        let finishes = wall_finishes.get(&wall.id).copied().unwrap_or([0; 2]);
+        for (side, material) in finishes.into_iter().enumerate() {
             let first = mesh.indices.len();
-            wall.cap(&mut mesh, lot.cell_size);
+            wall.side_faces(&mut mesh, lot.cell_size, side);
             push_part(
                 &mut mesh,
                 &mut parts,
                 first,
                 StructurePart {
                     kind: StructureKind::Gable,
-                    id: roof.id,
+                    id: wall.roof_id,
                     level: wall.level,
-                    material: cap_material,
+                    material,
                     cut_plane: None,
-                    facing: None,
+                    facing: Some((from, normal, side == 0)),
                     stub: false,
                     under: None,
-                    lighting: PartLighting::WallTop,
+                    lighting: PartLighting::Exterior,
                 },
             );
         }
+        let first = mesh.indices.len();
+        wall.cap(&mut mesh, lot.cell_size);
+        push_part(
+            &mut mesh,
+            &mut parts,
+            first,
+            StructurePart {
+                kind: StructureKind::Gable,
+                id: wall.roof_id,
+                level: wall.level,
+                material: cap_material,
+                cut_plane: None,
+                facing: None,
+                stub: false,
+                under: None,
+                lighting: PartLighting::WallTop,
+            },
+        );
+    }
+    for roof in &lot.roofs {
         for walls in roofs.walls.iter().filter(|walls| walls.roof_id == roof.id) {
             baked.insert(walls.material);
             let first = mesh.indices.len();
@@ -887,9 +975,11 @@ pub(super) fn prepare_structures_with_details(
         start.min(end)
     });
     Ok(Some(Structures {
+        slab_faces,
         materials,
         mesh: prepare_mesh(&mesh)?,
         parts,
+        roof_edits,
         cutaway: cutaway::WallGrid::new(lot),
         elevations,
         ground: lot
@@ -1801,6 +1891,7 @@ mod tests {
                 &BTreeMap::from([(
                     floor.id,
                     FloorDetail {
+                        ceiling: [None; 4],
                         elevations: Some(heights),
                         center_elevation,
                         sectors: Some([Some(floor.material), None, None, None]),

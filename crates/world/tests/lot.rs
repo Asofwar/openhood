@@ -47,6 +47,33 @@ fn ground_edits_preserve_characters_and_reject_mismatched_grids() -> anyhow::Res
     Ok(())
 }
 
+#[test]
+fn demolition_retains_the_ground_and_published_character() -> anyhow::Result<()> {
+    let mut scene = LotScene::default();
+    scene.replace_json(&serde_json::to_vec(&fixture())?)?;
+    scene.publish_character(CharacterFrame {
+        id: 42,
+        tick: 77,
+        level: 2,
+        position: [1., 3., 1.],
+        palette: vec![[0.; 16]],
+    })?;
+    let before = scene.snapshot().unwrap();
+    let ground = scene.clear_building();
+    let after = scene.snapshot().unwrap();
+    after.validate()?;
+    assert_eq!(after.levels, [ground]);
+    assert_eq!(after.terrain.heights, before.terrain.heights);
+    assert_eq!(after.terrain.material, before.terrain.material);
+    assert!(after.terrain.layers.is_empty());
+    assert!(after.walls.is_empty() && after.floors.is_empty() && after.roofs.is_empty());
+    assert!(after.objects.is_empty() && after.rooms.is_empty());
+    let actor = scene.character(42).unwrap();
+    assert_eq!((actor.tick, actor.level), (77, ground.id));
+    assert_eq!(scene.clear_building(), ground);
+    Ok(())
+}
+
 fn fixture() -> Value {
     json!({
         "version": 1,

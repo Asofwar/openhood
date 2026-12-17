@@ -28,6 +28,55 @@ fn lot(id: u64) -> DestinationShape {
 }
 
 #[test]
+fn copying_owns_separate_goal_lists_even_if_the_original_slot_is_reused() {
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _world = mount(vec![]);
+    assert_eq!(copy(0x2500_0001, true), 0);
+    let first = create(8, 9);
+    assert!(add(first, 10, 1., Some(None), lot(20)));
+    let second = copy(first, false);
+    let third = copy(second, true);
+    assert_eq!(goal(first), goal(second));
+    assert_eq!(goal(first), goal(third));
+    clear(second);
+    assert!(goal(second).destinations.is_empty());
+    release_object(first, 0x25);
+    assert_eq!(copy(first, true), 0);
+    let reused = create(11, 9);
+    clear(reused);
+    assert_eq!(goal(third).destinations[0].shape, lot(20));
+    assert!(goal(reused).destinations.is_empty());
+}
+
+#[test]
+fn substitution_retains_the_recipient_and_rebuilds_its_goal_list() {
+    use crate::saved_native_reader::route_lists::{insert, substitute};
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _world = mount(vec![]);
+    let src = create(1, 0x101);
+    let dst = create(2, 0x102);
+    assert!(add(src, 10, 1., Some(None), lot(53)));
+    assert!(add(dst, 20, 1., Some(None), lot(54)));
+    assert!(substitute(dst, src));
+    assert!(substitute(dst, dst));
+    assert!(!substitute(dst, u32::MAX));
+    insert(dst, 0, src);
+    clear(src);
+    assert_eq!(goal(dst).destinations[0].shape, lot(53));
+    assert_eq!(
+        with_route(dst, |r| (r.follower(), r.plan_state().path_type)),
+        Some((2, 0x102))
+    );
+    with_route(dst, |r| r.group.route_members = true).unwrap();
+    assert!(!substitute(dst, src));
+    assert!(substitute(dst, dst));
+}
+
+#[test]
 fn script_slots_are_reused_without_becoming_save_ordinals_or_reviving_handles() {
     let _fixture = TEST_WORLD
         .lock()

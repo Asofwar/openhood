@@ -1,6 +1,42 @@
 use super::*;
 
 #[test]
+fn scene_box_uses_its_center_zoom_and_orientation_independently_of_the_head() -> Result<()> {
+    let mut scene = UiSimSceneV2 {
+        head: UiSimHeadV1 {
+            size: [256., 128.],
+            camera: UiSimCameraV1 {
+                horizontal_fov: 60.,
+                depths: [0.1, 100.],
+                half_edge: 0.2,
+                lift: 0.03,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        view: UiSimViewV2 {
+            mode: abi::UI_FRAME_BOUND,
+            angles: [std::f32::consts::FRAC_PI_2, 0., 0.],
+            bounds: [[-1., 0., 0.], [1., 2., 2.]],
+            zoom: 1.,
+        },
+    };
+    let body = scene_camera(Vec3::ZERO, scene)?;
+    assert_eq!(body.target(), [0., 1., 1.]);
+    assert!((body.direction()[0] + 1.).abs() < 1e-5);
+    scene.view.zoom *= 2.;
+    scene.view.mode = abi::UI_FRAME_ALL;
+    let farther = scene_camera(Vec3::Y, scene)?;
+    assert!((farther.eye()[0] - body.eye()[0] * 2.).abs() < 1e-5);
+    scene.view.mode = abi::UI_FRAME_HEAD;
+    scene.view.angles = [0., std::f32::consts::FRAC_PI_2, 0.4];
+    let head = scene_camera(Vec3::Y, scene)?;
+    assert!((head.target()[1] - 1.03).abs() < 1e-5);
+    assert!((head.direction()[0] + 0.4f32.sin()).abs() < 1e-5);
+    Ok(())
+}
+
+#[test]
 fn private_fit_tracks_the_animated_head_and_keeps_distance_across_aspects() -> Result<()> {
     let joint = Vec3::new(0.4, 1.45, -0.02);
     let mut fit = UiSimCameraV1 {
@@ -78,6 +114,7 @@ fn head_mask_uses_rest_positions_and_follows_a_moving_skin() -> Result<()> {
             &[Mat4::from_translation(Vec3::X * dx)],
         )?;
         let draw = HeadDraw {
+            lights: None,
             mesh: &mesh,
             skin: &skin,
             radius,
@@ -96,6 +133,7 @@ fn head_mask_uses_rest_positions_and_follows_a_moving_skin() -> Result<()> {
     // All three vertices are outside the smaller sphere. A per-pixel sphere
     // test would incorrectly retain the middle of this triangle.
     assert_eq!(sample(0.14, false, 0., 0., 0., 48)?, [0; 4]);
+    assert_eq!(sample(-1., true, 10., 10., 0., 48)?, color);
     assert_eq!(sample(0.2, false, 0., 0., 0.45, 74)?, color);
     assert_eq!(sample(0.2, false, 0., 0., 0.45, 48)?, [0; 4]);
     assert_eq!(sample(0., true, -0.2, -0.1, 0., 48)?, color);
@@ -122,6 +160,7 @@ fn head_mask_uses_rest_positions_and_follows_a_moving_skin() -> Result<()> {
         )?;
         skinning.dispatch(&device, &queue, &bind, &[Mat4::IDENTITY])?;
         let draw = HeadDraw {
+            lights: None,
             mesh: &cutout,
             skin: &bind,
             radius: 0.2,

@@ -11,6 +11,18 @@ fn forecast(front: f32, radius: f32) -> Prediction {
     }
 }
 
+#[test]
+fn broad_phase_includes_rear_samples_but_only_active_samples_are_probed() {
+    let mut field = forecast(0., 0.25);
+    field.range(2.);
+    assert!(field.bounds().is_none());
+    field.push([-2., 0., 0.], false);
+    field.push([2., 0., 0.], true);
+    assert_eq!(field.bounds(), Some(([0.; 3], 2.5)));
+    assert_eq!(field.active(), &[[2., 0., 0.]]);
+    assert_eq!(field.points().len(), 2);
+}
+
 fn corner() -> RoutingPath {
     let mut path = RoutingPath {
         nodes: vec![
@@ -139,6 +151,37 @@ fn the_retained_track_uses_the_most_recent_points_and_the_distance_threshold() {
     forecast.set_species(0x100);
     forecast.remember([9., 0., 0.]);
     assert!(forecast.history.is_empty());
+}
+
+#[test]
+fn activity_changes_resize_history_from_the_oldest_end() {
+    let mut p = forecast(0., 0.15);
+    let mut shape = oh_world::native_objects::vehicle::Clearance {
+        offsets: [1.5, 3.],
+        radius: 0.25,
+        sides: [1.; 4],
+        separation: 0.,
+        extended: true,
+        history: 15,
+    };
+    p.clearance(shape);
+    assert_eq!([p.front, p.radius], [1.5, 0.25]);
+    for i in 0..18 {
+        p.remember([i as f32, 0., 0.]);
+    }
+    assert_eq!(p.history.len(), 15);
+    shape.history = 10;
+    p.clearance(shape);
+    assert_eq!(p.history[0][0], 8.);
+    assert_eq!(p.history.last().unwrap()[0], 17.);
+    shape.extended = false;
+    p.clearance(shape);
+    assert!(p.history.is_empty());
+    shape.extended = true;
+    shape.history = 0;
+    p.clearance(shape);
+    p.remember(ZERO);
+    assert!(p.history.is_empty());
 }
 
 #[test]

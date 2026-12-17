@@ -651,37 +651,47 @@ impl Roads {
         }
     }
 
-    /// For a request without an object, use the nearer side of the nearest road
-    /// if it is connected. Place at ground height facing along the road.
-    /// `Ok(None)` means no place was found. `Err(())` means ground height is unavailable.
+    /// Retest a rejected pose one metre farther along the unit tangent,
+    /// recomputing the nearest road and the side at each attempt.
     pub(crate) fn place_on_road(
         &self,
         position: [f32; 3],
         kind: u32,
         mut ground: impl FnMut(f32, f32) -> Option<f32>,
+        mut accepted: impl FnMut(RoadPlace) -> Result<bool, ()>,
     ) -> Result<Option<RoadPlace>, ()> {
-        let query = [position[0], position[2]];
-        let Some((road, t)) = self.nearest_road(query, kind) else {
-            return Ok(None);
-        };
-        // Without a neighbour the attempt repeats with the same point
-        // until the limit of 20 and fails.
-        if !self.connected(road) {
-            return Ok(None);
+        let mut query = [position[0], position[2]];
+        for _ in 0..20 {
+            let Some((road, t)) = self.nearest_road(query, kind) else {
+                return Ok(None);
+            };
+            // Without a neighbour the attempt repeats with the same point
+            // until the limit of 20 and fails.
+            if !self.connected(road) {
+                return Ok(None);
+            }
+            let curve = &self.roads[road];
+            let offset = Self::lane_offset(kind);
+            let centre = curve.polynomial(t);
+            let tangent = curve.derivatives(t).0;
+            let length = tangent[1] * tangent[1] + tangent[0] * tangent[0];
+            if length.partial_cmp(&MIN_TANGENT_SQUARED) != Some(std::cmp::Ordering::Greater) {
+                return Ok(None);
+            }
+            let direction = unit_tangent(tangent);
+            let place = place_beside(centre, direction, query, offset, &mut |[x, z], _| {
+                ground(x, z).ok_or(())
+            })?;
+            if accepted(place)? {
+                return Ok(Some(place));
+            }
+            query = [
+                place.position[0] + direction[0],
+                place.position[2] + direction[1],
+            ];
+            ground(query[0], query[1]).ok_or(())?;
         }
-        let curve = &self.roads[road];
-        let offset = Self::lane_offset(kind);
-        let centre = curve.polynomial(t);
-        let tangent = curve.derivatives(t).0;
-        let length = tangent[1] * tangent[1] + tangent[0] * tangent[0];
-        if length.partial_cmp(&MIN_TANGENT_SQUARED) != Some(std::cmp::Ordering::Greater) {
-            return Ok(None);
-        }
-        let direction = unit_tangent(tangent);
-        place_beside(centre, direction, query, offset, &mut |[x, z], _| {
-            ground(x, z).ok_or(())
-        })
-        .map(Some)
+        Ok(None)
     }
 }
 
@@ -876,17 +886,6 @@ impl Roads {
         best.0
     }
 
-    /// Whether a bridge may hold the point: its curve's box holds it and the
-    /// nearest curve point lies past an end, or within a road width. Such a
-    /// place needs the bridge deck height, which OpenHood does not model.
-    pub(crate) fn near_bridge(&self, point: [f32; 2]) -> bool {
-        self.network.bridges.iter().any(|bridge| {
-            self.network
-                .spline(bridge.spline)
-                .is_some_and(|spline| curve_may_hold(&Curve::new(spline), point))
-        })
-    }
-
     /// Whether the deck of some bridge may give the height at `point`, set
     /// up or not. A bridge's search uses its spline, which the bridge's
     /// setup replaces by the straight line between the bridge object's
@@ -933,7 +932,7 @@ impl Roads {
         kind: u32,
         count: u32,
         spacing: f32,
-        mut ground: impl FnMut(f32, f32) -> Option<f32>,
+        mut ground: impl FnMut([f32; 2], bool) -> Result<f32, ()>,
         mut valid: impl FnMut([f32; 3]) -> Result<bool, ()>,
     ) -> Result<(Vec<RoadPlace>, bool), ()> {
         if !spacing.is_finite() || spacing <= 0. || !position.iter().all(|v| v.is_finite()) {
@@ -994,7 +993,7 @@ impl Roads {
         position: [f32; 3],
         offset: f32,
         spacing: f32,
-        ground: &mut impl FnMut(f32, f32) -> Option<f32>,
+        ground: &mut impl FnMut([f32; 2], bool) -> Result<f32, ()>,
         valid: &mut impl FnMut([f32; 3]) -> Result<bool, ()>,
         found: &mut Vec<(f32, RoadPlace)>,
     ) -> Result<(), ()> {
@@ -1021,9 +1020,7 @@ impl Roads {
             if !direction.iter().all(|value| value.is_finite()) {
                 return Err(());
             }
-            let place = place_beside(point, direction, query, offset, &mut |[x, z], _| {
-                ground(x, z).ok_or(())
-            })?;
+            let place = place_beside(point, direction, query, offset, ground)?;
             let d = [0, 1, 2].map(|axis| position[axis] - place.position[axis]);
             let distance = (d[2] * d[2] + d[1] * d[1]) + d[0] * d[0];
             if valid(place.position)? {
@@ -1102,7 +1099,7 @@ mod tests {
             Vec::new(),
         ));
         let place = roads
-            .place_on_road([15., 0., 3.], 4, |_, _| Some(2.))
+            .place_on_road([15., 0., 3.], 4, |_, _| Some(2.), |_| Ok(true))
             .unwrap()
             .unwrap();
         let close = |a: [f32; 3], b: [f32; 3]| (0..3).all(|i| (a[i] - b[i]).abs() < 1e-5);
@@ -1119,7 +1116,7 @@ mod tests {
             "{y} {w}"
         );
         let other = roads
-            .place_on_road([15., 0., -3.], 0, |_, _| Some(2.))
+            .place_on_road([15., 0., -3.], 0, |_, _| Some(2.), |_| Ok(true))
             .unwrap()
             .unwrap();
         assert!(
@@ -1128,15 +1125,53 @@ mod tests {
             other.position
         );
         assert!(roads
-            .place_on_road([15., 0., 3.], 3, |_, _| Some(0.))
+            .place_on_road([15., 0., 3.], 3, |_, _| Some(0.), |_| Ok(true))
             .unwrap()
             .is_none());
-        assert!(roads.place_on_road([15., 0., 3.], 4, |_, _| None).is_err());
+        assert!(roads
+            .place_on_road([15., 0., 3.], 4, |_, _| None, |_| Ok(true))
+            .is_err());
         let alone = Roads::new(network(vec![straight([0., 0.], [30., 0.])], Vec::new()));
         assert!(alone
-            .place_on_road([15., 0., 3.], 4, |_, _| Some(0.))
+            .place_on_road([15., 0., 3.], 4, |_, _| Some(0.), |_| Ok(true))
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn a_rejected_object_pose_moves_the_search_forward_up_to_twenty_attempts() {
+        let roads = Roads::new(network(
+            vec![linked(straight([0., 0.], [60., 0.]))],
+            Vec::new(),
+        ));
+        let mut xs = Vec::new();
+        let pose = roads
+            .place_on_road(
+                [15., 0., 3.],
+                4,
+                |_, _| Some(1.),
+                |place| {
+                    xs.push(place.position[0]);
+                    Ok(xs.len() == 3)
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert!((pose.position[0] - 17.).abs() < 1e-3);
+        let mut calls = 0;
+        assert!(roads
+            .place_on_road(
+                [15., 0., -3.],
+                0,
+                |_, _| Some(1.),
+                |_| {
+                    calls += 1;
+                    Ok(false)
+                }
+            )
+            .unwrap()
+            .is_none());
+        assert_eq!(calls, 20);
     }
 
     #[test]
@@ -1463,7 +1498,7 @@ mod places_tests {
             ..WorldRoads::default()
         });
         let (places, enough) = roads
-            .places_on_road([15., 0., 3.], 4, 3, 5., |_, _| Some(1.), |_| Ok(true))
+            .places_on_road([15., 0., 3.], 4, 3, 5., |_, _| Ok(1.), |_| Ok(true))
             .unwrap();
         assert!(enough);
         let xs: Vec<f32> = places.iter().map(|place| place.position[0]).collect();
@@ -1483,17 +1518,17 @@ mod places_tests {
                 4,
                 3,
                 5.,
-                |_, _| Some(1.),
+                |_, _| Ok(1.),
                 |position| Ok(position[0] < 10.),
             )
             .unwrap();
         assert!(!enough);
         assert_eq!(places.len(), 2);
         assert!(roads
-            .places_on_road([15., 0., 3.], 4, 3, 5., |_, _| Some(1.), |_| Err(()))
+            .places_on_road([15., 0., 3.], 4, 3, 5., |_, _| Ok(1.), |_| Err(()))
             .is_err());
         assert!(roads
-            .places_on_road([15., 0., 3.], 4, 3, 0., |_, _| Some(1.), |_| Ok(true))
+            .places_on_road([15., 0., 3.], 4, 3, 0., |_, _| Ok(1.), |_| Ok(true))
             .is_err());
     }
 
@@ -1537,7 +1572,7 @@ mod places_tests {
             ..WorldRoads::default()
         });
         let (places, enough) = alone
-            .places_on_road([15., 0., 3.], 4, 2, 5., |_, _| Some(0.), |_| Ok(true))
+            .places_on_road([15., 0., 3.], 4, 2, 5., |_, _| Ok(0.), |_| Ok(true))
             .unwrap();
         assert!(places.is_empty() && !enough);
     }

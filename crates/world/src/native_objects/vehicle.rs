@@ -13,6 +13,63 @@ pub struct RouteSoundSpec {
     pub stop: Vec<u16>,
 }
 
+/// Dimensions and associations of a local Steering avoidance field.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Clearance {
+    /// Current collision radius.
+    pub radius: f32,
+    /// Forward and rear distances along the local path axis.
+    pub offsets: [f32; 2],
+    /// Local body extents in +X, +Z, -X, -Z order.
+    pub sides: [f32; 4],
+    /// Spacing contributed by a paired actor.
+    pub separation: f32,
+    /// Select the extended footprint instead of a round one.
+    pub extended: bool,
+    /// Number of entries retained by the local controller.
+    pub history: u32,
+}
+
+/// User options of the steering controller's local avoidance field.
+/// These are component state, independent of the current route's filter.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AvoidanceSettings {
+    /// Raw multiplier used by the neighbor search.
+    pub range_scale: f32,
+    /// Smoothed contribution, limited to the unit interval.
+    pub smoothing: f32,
+    /// Advanced local avoidance enabled by the script.
+    pub advanced: bool,
+    /// Allow the moving controller to handle an encountered obstruction.
+    pub handle_obstructions: bool,
+    /// Geometry adapted to the current activity.
+    pub clearance: Option<Clearance>,
+    /// Active swimming override.
+    pub snorkeling: bool,
+    /// Whether this actor is driving a paired motion.
+    pub paired: bool,
+    /// The partner whose shape supplies the combined clearance.
+    pub partner: u64,
+}
+
+/// One slot in a multi-actor animation. Empty slots retain their ordinal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RouteMember {
+    /// Saved or runtime identity, with zero reserved for an empty slot.
+    pub guid: u64,
+    /// Style, age, gender and species in that order.
+    pub spec: [u32; 4],
+}
+
+/// Steering keeps its own group when scripts edit or destroy a route.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RouteGroup {
+    /// Additional animation controllers in managed array order.
+    pub members: Vec<RouteMember>,
+    /// Route the other actors as requested by the multi-actor start.
+    pub route_members: bool,
+}
+
 /// Steering settings retained independently of the active locomotion body.
 #[derive(Clone, Component, Debug, PartialEq)]
 pub struct VehicleRouteSettings {
@@ -24,6 +81,14 @@ pub struct VehicleRouteSettings {
     pub fade_priority: u32,
     /// Whether the scripts mark this vehicle as a player object.
     pub is_player_object: bool,
+    /// Steering option bits stored separately from the route's options.
+    pub steering_options: u32,
+    /// Script-controlled avoidance field parameters.
+    pub avoidance: AvoidanceSettings,
+    /// Style, age, gender and species of the most recent animation specification.
+    pub animation_spec: [u32; 4],
+    /// Actors submitted with the most recent grouped animation.
+    pub group: RouteGroup,
     /// Driving events passed to the locomotion body.
     pub audio: RouteSoundSpec,
 }
@@ -33,6 +98,22 @@ static DEFAULT_SETTINGS: VehicleRouteSettings = VehicleRouteSettings {
     acceleration: 5.0,
     fade_priority: 0,
     is_player_object: false,
+    steering_options: 0,
+    animation_spec: [0; 4],
+    group: RouteGroup {
+        members: Vec::new(),
+        route_members: false,
+    },
+    avoidance: AvoidanceSettings {
+        range_scale: 1.,
+        smoothing: 0.,
+        advanced: false,
+        handle_obstructions: true,
+        clearance: None,
+        snorkeling: false,
+        paired: false,
+        partner: 0,
+    },
     audio: RouteSoundSpec {
         start_loop: Vec::new(),
         stop: Vec::new(),
@@ -49,6 +130,22 @@ pub enum VehicleRouteUpdate {
     FadePriority(u32),
     /// Sets or clears the player flag on the Steering agent.
     PlayerObject(bool),
+    /// Change only the selected steering bits.
+    SteeringOption(u32, bool),
+    /// Assign the avoidance range multiplier without clamping.
+    AvoidanceRange(f32),
+    /// Limit the new smoothing value on assignment.
+    AvoidanceSmoothing(f32),
+    /// Switch advanced local avoidance.
+    AdvancedAvoidance(bool),
+    /// Change local obstacle handling.
+    HandleObstructions(bool),
+    /// Replace the local shape and activity flags together.
+    Avoidance(AvoidanceSettings),
+    /// Publish new animation flags before refreshing body dimensions.
+    AnimationSpec([u32; 4]),
+    /// Replace both parallel input arrays and the start option as a unit.
+    Group(RouteGroup),
     /// Changes the pair of driving event names without starting playback.
     Sound(RouteSoundSpec),
 }
@@ -82,6 +179,27 @@ impl NativeObjects {
             VehicleRouteUpdate::FadePriority(value) => settings.fade_priority = value,
             VehicleRouteUpdate::PlayerObject(value) => settings.is_player_object = value,
             VehicleRouteUpdate::Sound(value) => settings.audio = value,
+            VehicleRouteUpdate::SteeringOption(bits, on) => {
+                // The original guard is a signed comparison against four.
+                if (bits as i32) < 4 {
+                    if on {
+                        settings.steering_options |= bits;
+                    } else {
+                        settings.steering_options &= !bits;
+                    }
+                }
+            }
+            VehicleRouteUpdate::AvoidanceRange(value) => settings.avoidance.range_scale = value,
+            VehicleRouteUpdate::AvoidanceSmoothing(value) => {
+                settings.avoidance.smoothing = value.clamp(0., 1.)
+            }
+            VehicleRouteUpdate::Avoidance(value) => settings.avoidance = value,
+            VehicleRouteUpdate::AnimationSpec(value) => settings.animation_spec = value,
+            VehicleRouteUpdate::Group(value) => settings.group = value,
+            VehicleRouteUpdate::AdvancedAvoidance(value) => settings.avoidance.advanced = value,
+            VehicleRouteUpdate::HandleObstructions(value) => {
+                settings.avoidance.handle_obstructions = value
+            }
         }
     }
 

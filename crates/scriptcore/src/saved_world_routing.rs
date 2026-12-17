@@ -19,6 +19,7 @@ use crate::{
 };
 
 mod blocker;
+pub(crate) mod rails;
 mod shape_spaces;
 mod stairs;
 #[cfg(test)]
@@ -29,6 +30,8 @@ use shape_spaces::LotShapeSpaces;
 pub(crate) use walk::tests::fixture as routing_fixture;
 
 pub(crate) struct SavedWorldRouting {
+    /// Lots whose ground or registered shapes changed since the last world build.
+    pub(crate) dirty_lots: std::collections::BTreeSet<u64>,
     /// Prepared once the saved package provides object footprints and slots.
     pub(crate) grid: crate::route_search::planner::world_grid::WorldGrid,
     pub(crate) graph: world_routing::Graph,
@@ -44,6 +47,7 @@ pub(crate) struct SavedWorldRouting {
     pub(crate) ponds: Vec<world_pond::WorldPond>,
     /// The world's road network, when it has one.
     pub(crate) roads: Option<crate::road_network::Roads>,
+    pub(crate) rails: rails::Rails,
     pub(crate) lots: Vec<lot_routing::LotPlacement>,
     portals: HashMap<u64, Vec<lot_routing::PortalCost>>,
     /// Portal lock flag of each lot routing record (`LotRouting+0x8F`).
@@ -64,6 +68,27 @@ pub(crate) struct SavedWorldRouting {
 /// Closed polygons in lot XZ coordinates.
 type Outline = Vec<Vec<[f32; 2]>>;
 
+/// Validate a replacement before the package and live object roster change.
+#[cfg(native_stubs)]
+pub(crate) struct ClearedLot {
+    placement: lot_routing::LotPlacement,
+    portals: Vec<lot_routing::PortalCost>,
+    spaces: LotShapeSpaces,
+}
+
+#[cfg(native_stubs)]
+impl ClearedLot {
+    pub(crate) fn read(id: u64, bytes: &[u8]) -> Result<Self> {
+        let lot = lot_routing::parse(bytes)?;
+        ensure!(lot.placement().id() == id, "cleared lot id mismatch");
+        Ok(Self {
+            placement: lot.placement(),
+            portals: lot.portal_costs()?,
+            spaces: LotShapeSpaces::read(&lot)?,
+        })
+    }
+}
+
 /// Largest per-axis distance at which a saved outline vertex matches a rebuilt one.
 ///
 /// Saved outline vertices differ from the transformed FTPT vertices by up to
@@ -71,6 +96,59 @@ type Outline = Vec<Vec<[f32; 2]>>;
 pub(crate) const OUTLINE_TOLERANCE: f32 = 0.02;
 
 impl SavedWorldRouting {
+    #[cfg(native_stubs)]
+    pub(crate) fn clear_building(
+        &mut self,
+        id: u64,
+        owners: &std::collections::BTreeSet<u64>,
+        replacement: Option<ClearedLot>,
+    ) {
+        self.stairs
+            .retain(|&(lot, owner), _| lot != id && !owners.contains(&owner));
+        for portals in self.portals.values_mut() {
+            portals.retain(|p| !owners.contains(&p.owner));
+        }
+        self.outlines.retain(|&(lot, _), _| lot != id);
+        for &owner in owners {
+            self.remove_owner_shapes(owner);
+        }
+        if let Some(next) = replacement {
+            self.shape_spaces.insert(id, next.spaces);
+            self.portals.insert(id, next.portals);
+            self.portal_locks.insert(id, false);
+            if let Some(placement) = self.lots.iter_mut().find(|lot| lot.id() == id) {
+                *placement = next.placement;
+            }
+        }
+    }
+
+    #[cfg(native_stubs)]
+    pub(crate) fn add_lot(&mut self, data: &[u8]) -> Result<()> {
+        let routing = lot_routing::parse(data)?;
+        let placement = routing.placement();
+        let id = placement.id();
+        ensure!(
+            !self.lots.iter().any(|p| p.id() == id),
+            "duplicate routing lot"
+        );
+        let spaces = LotShapeSpaces::read(&routing)?;
+        let portals = routing.portal_costs()?;
+        self.lots.push(placement);
+        self.shape_spaces.insert(id, spaces);
+        self.portals.insert(id, portals);
+        self.portal_locks.insert(id, false);
+        Ok(())
+    }
+
+    #[cfg(native_stubs)]
+    pub(crate) fn forget_lot(&mut self, id: u64) {
+        self.lots.retain(|p| p.id() != id);
+        self.portal_locks.remove(&id);
+        self.portals.remove(&id);
+        self.shape_spaces.remove(&id);
+        self.stairs.retain(|(lot, _), _| *lot != id);
+    }
+
     pub(crate) fn removed_owners(&self) -> &HashSet<u64> {
         &self.removed_owners
     }
@@ -178,12 +256,13 @@ impl SavedWorldRouting {
     /// The owner still has routing shapes, portals or a stair on some lot.
     pub(super) fn has_owner(&self, owner: u64) -> bool {
         (!self.removed_owners.contains(&owner)
-            && self.shape_spaces.values().any(|spaces| {
-                spaces
-                    .geometry
-                    .object_shapes()
-                    .any(|shape| shape.owner == owner)
-            }))
+            && (self.blockers.exterior_info(owner).is_some()
+                || self.shape_spaces.values().any(|spaces| {
+                    spaces
+                        .geometry
+                        .object_shapes()
+                        .any(|shape| shape.owner == owner)
+                })))
             || self
                 .portals
                 .values()
@@ -235,6 +314,43 @@ impl SavedWorldRouting {
             self.invalidate_world_owner(owner);
             self.blockers.resolved(owner);
         }
+    }
+
+    pub(super) fn is_stair(
+        &self,
+        owner: u64,
+        lot: Option<u64>,
+        locate: impl FnOnce() -> Option<u64>,
+    ) -> bool {
+        owner != 0
+            && lot
+                .or_else(locate)
+                .is_some_and(|lot| self.modular_stair(lot, owner).is_some())
+    }
+
+    pub(crate) fn edit_stair(
+        &mut self,
+        lot: u64,
+        stair: oh_formats::lot::ModularStairPlacement,
+        portals: &[lot_routing::PortalCost],
+        active: bool,
+    ) {
+        let owner = stair.owner;
+        self.remove_portals(lot, owner);
+        if active {
+            self.stairs.insert((lot, owner), stair);
+            for &portal in portals {
+                self.add_portal(lot, portal);
+            }
+        } else {
+            self.stairs.remove(&(lot, owner));
+        }
+    }
+
+    pub(crate) fn stair_lanes(
+        stair: &oh_formats::lot::ModularStairPlacement,
+    ) -> Option<Vec<lot_routing::PortalCost>> {
+        stairs::lanes(stair)
     }
 
     pub(super) fn modular_stair(
@@ -309,6 +425,17 @@ impl SavedWorldRouting {
         changed
     }
 
+    pub(super) fn remove_portal_pair(&mut self, lot: u64, pair: lot_routing::PortalCost) -> bool {
+        let Some(portals) = self.portals.get_mut(&lot) else {
+            return false;
+        };
+        let Some(index) = portals.iter().position(|p| *p == pair) else {
+            return false;
+        };
+        portals.swap_remove(index);
+        true
+    }
+
     pub(super) fn remove_portals(&mut self, lot: u64, owner: u64) -> bool {
         let Some(portals) = self.portals.get_mut(&lot) else {
             return false;
@@ -343,10 +470,11 @@ impl SavedWorldRouting {
         let components = Components::new(&graph);
         let bounds = world_bounds::parse(&load(world_bounds::TYPE_ID)?)?;
         let heightmap = world_heightmap::WorldHeightmap::parse(&load(world_heightmap::TYPE_ID)?)?;
-        let terrain = crate::route_search::height::terrain::Terrain::read(
+        let terrain = crate::route_search::height::terrain::Terrain::read_named(
             slot.active_world(),
             installed,
             &heightmap,
+            slot.active_world_name(),
         )?;
         let extents = load(WORLD_DESCRIPTION)
             .ok()
@@ -421,8 +549,10 @@ impl SavedWorldRouting {
             "saved lots are missing routing locations"
         );
         Ok(Self {
+            dirty_lots: Default::default(),
             grid: Default::default(),
             stairs: stairs::read(saved),
+            rails: rails::Rails::load(saved, installed, &terrain),
             graph,
             components,
             bounds,

@@ -101,7 +101,36 @@ fn composed_layers_match_a_linear_light_reference() -> anyhow::Result<()> {
         reference_color(pixel, [true; 3], [0, 1, 2], false),
     );
     assert_ne!(linear_pixel, composed);
+    assert!(compositor.downsample(&device, &queue, &linear).is_err());
     drop(linear);
+    {
+        let source = PreparedTexture {
+            size: [2, 2],
+            row_pitch: 8,
+            layout: PixelLayout::Rgba8,
+            data: vec![255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 0, 0, 0, 255, 0],
+        };
+        let map = compositor.compose(
+            &device,
+            &queue,
+            &Recipe {
+                slot,
+                base: &source,
+                layers: &[],
+            },
+        )?;
+        let reduced = compositor.downsample(&device, &queue, &map)?;
+        assert_eq!(reduced.slot(), slot);
+        assert_eq!(
+            [reduced.texture().width(), reduced.texture().height()],
+            [1, 1]
+        );
+        near(
+            read_pixel(&device, &queue, reduced.texture())?,
+            [188, 188, 0, 128],
+        );
+        assert_eq!(compositor.resident_bytes(), 4 + 16 + 4);
+    }
     let renderer = PreviewRenderer::new(&device, &queue);
     let (bindings, draws) = renderer.bind_character_colors(
         &device,

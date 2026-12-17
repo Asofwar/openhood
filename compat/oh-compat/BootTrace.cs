@@ -18,11 +18,15 @@ namespace OpenHood.Compat
         private const int StartupTicks = 8;
         private const byte StartupComplete = 1;
         private const byte EnterNotInWorld = 2;
+        private const byte StartupYield = 4;
         private static readonly ReadSavedObjects savedObjectReader = ReadObjects;
+        private static readonly WriteSavedObjects savedObjectWriter = WriteObjects;
         private static readonly ReleaseSavedObjectReader releaseSavedObjectReader = ReleaseSavedObjects;
         private static readonly LookupSavedProxy savedProxyLookup = FindSavedProxy;
         private static readonly LookupSavedQuery savedQueryLookup = FindSavedQuery;
         private static readonly LookupSavedQueryCount savedQueryCountLookup = CountSavedQuery;
+        private static readonly SlotPlacementLookup slotPlacementLookup = CheckSlotPlacement;
+        private static Func<ulong, ulong, uint, uint> handToolPlacement;
         private static readonly CreateObjectProxy createObjectProxy = CreateSavedObjectProxy;
         private static readonly RemoveObjectProxy removeObjectProxy = RemoveSavedObjectProxy;
         private static readonly UTF8Encoding objectClassEncoding = new UTF8Encoding(false, true);
@@ -88,6 +92,12 @@ namespace OpenHood.Compat
         private delegate int ReleaseSavedObjectReader(uint nativeReaderHandle);
 
         [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+        private delegate int WriteSavedObjects(uint reader, uint writer, uint stream, IntPtr links, int count);
+
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_save_enable_object_writer", ExactSpelling = true)]
+        private static extern int EnableSavedObjectWriter(IntPtr write);
+
+        [UnmanagedFunctionPointer(CallingConvention.Winapi)]
         private delegate IntPtr LookupSavedProxy(ulong guid, int preInit);
 
         [UnmanagedFunctionPointer(CallingConvention.Winapi)]
@@ -97,6 +107,9 @@ namespace OpenHood.Compat
         [UnmanagedFunctionPointer(CallingConvention.Winapi)]
         private delegate uint LookupSavedQueryCount(IntPtr typeToken, IntPtr ids, int count, int confirmedCount,
             out int status);
+
+        [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+        private delegate int SlotPlacementLookup(ulong child, ulong owner, uint name, out uint result);
 
         [UnmanagedFunctionPointer(CallingConvention.Winapi)]
         private delegate int CreateObjectProxy(ulong guid, IntPtr classBytes, UIntPtr classLength);
@@ -135,6 +148,9 @@ namespace OpenHood.Compat
 
         [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_save_enable_query_count_lookup", ExactSpelling = true)]
         private static extern int EnableSavedQueryCountLookup(IntPtr callback);
+
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_save_enable_slot_placement", ExactSpelling = true)]
+        private static extern int EnableSlotPlacement(IntPtr callback);
 
         [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_object_create_enable", ExactSpelling = true)]
         private static extern int EnableObjectFactory(IntPtr create, IntPtr remove);
@@ -182,6 +198,12 @@ namespace OpenHood.Compat
         [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_save_stop_thumbnails", ExactSpelling = true)]
         private static extern void StopThumbnails();
 
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_thumbnail_pregeneration_step", ExactSpelling = true)]
+        private static extern int ThumbnailPregenerationStep();
+
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "ThumbnailManager_GetPregenerationStatus", ExactSpelling = true)]
+        private static extern ulong ThumbnailPregenerationStatus();
+
         [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_save_update_sacs", ExactSpelling = true)]
         private static extern ulong UpdateSavedSacs();
 
@@ -203,14 +225,14 @@ namespace OpenHood.Compat
             {
                 bool profile = UsesTracy() && !SavedProfileRequested() && !LiveWindowRequested();
                 if (!profile)
-                    return RunStartup();
+                    return StartAndGenerateThumbnails();
 
                 WaitForProfile();
                 ProfileWorkload(1);
                 byte[] report;
                 try
                 {
-                    report = RunStartup();
+                    report = StartAndGenerateThumbnails();
                 }
                 finally
                 {
@@ -337,10 +359,47 @@ namespace OpenHood.Compat
             return Environment.GetEnvironmentVariable("OPENHOOD_BOOT_PROFILE") == "1";
         }
 
+        private static bool ThumbnailGenerationRequested()
+        {
+            return Environment.GetEnvironmentVariable("OPENHOOD_BOOT_GENERATE_THUMBNAILS") != null;
+        }
+
+        private static byte[] StartAndGenerateThumbnails()
+        {
+            byte[] result = RunStartup();
+            if (result.Length != 0 || !ThumbnailGenerationRequested())
+                return result;
+
+            Stage("generate selected catalog thumbnails");
+            int timeout = ManagedTaskBridge.StartupTimeoutMillis();
+            while (true)
+            {
+                int next = ThumbnailPregenerationStep();
+                if (next < 0)
+                    throw new InvalidOperationException("Unable to prepare the thumbnail catalog.");
+                if (next == 0)
+                    break;
+                if (next == 2)
+                {
+                    ManagedTaskBridge.AdvanceAtMost(ManagedTaskBridge.Now(), InitialTickDispatchLimit, timeout);
+                    ManagedTaskBridge.CheckFailures();
+                    ResourceBridge.CheckFailures();
+                }
+            }
+            ulong status = ThumbnailPregenerationStatus();
+            const ulong mask = (1UL << 20) - 1;
+            Stage("processed " + (status & mask) + " thumbnail requests, generated "
+                + ((status >> 40) & mask) + " of " + ((status >> 20) & mask) + " sizes");
+            return result;
+        }
+
         private static byte[] RunStartup()
         {
             Stage("mount installed resources for managed lookups");
+            DelegateLeaseBridge.Enable();
             ResourceBridge.Enable();
+            SerializerBridge.Enable();
+            WorldEventBridge.Enable();
             Stage("bind script window events");
             UiEventBridge.Enable();
             SacsEventBridge.Enable();
@@ -359,6 +418,9 @@ namespace OpenHood.Compat
 
             Assembly scriptCore = Assembly.Load("ScriptCore");
             Construct(scriptCore, "ScriptCore.Simulator");
+            // Startup tasks can create a FastStreamWriter before a save is selected.
+            // The stream provider must outlive those writers, including their finalizers.
+            Construct(scriptCore, "ScriptCore.StreamHost");
             Construct(scriptCore, "ScriptCore.LocalizedStringService");
             Construct(scriptCore, "ScriptCore.EAText");
             Construct(scriptCore, "ScriptCore.NameGuidMapService");
@@ -368,6 +430,8 @@ namespace OpenHood.Compat
             Construct(scriptCore, "ScriptCore.GameUtils");
             Construct(scriptCore, "ScriptCore.CameraController");
             Construct(scriptCore, "ScriptCore.LoadSaveManager");
+            if (!SavedTaskResume.Enabled && ThumbnailGenerationRequested())
+                Construct(scriptCore, "ScriptCore.ThumbnailManager");
             if (SavedTaskResume.Enabled)
             {
                 Construct(scriptCore, "ScriptCore.CacheManager");
@@ -385,7 +449,10 @@ namespace OpenHood.Compat
             Construct(scriptCore, "ScriptCore.CASUtils");
             Construct(scriptCore, "ScriptCore.DeviceConfig");
             Construct(scriptCore, "ScriptCore.Audio");
+            Construct(scriptCore, "ScriptCore.AutomationUtils");
+            Construct(scriptCore, "ScriptCore.DebugDraw");
             Construct(scriptCore, "ScriptCore.VideoRecorder");
+            VideoSettingsMarshaler.EnableNotifications(scriptCore);
             Construct(scriptCore, "ScriptCore.UserToolUtils");
             Construct(scriptCore, "ScriptCore.Slots");
             Construct(scriptCore, "ScriptCore.Animation");
@@ -413,13 +480,18 @@ namespace OpenHood.Compat
             Invoke(simInterface, "Sims3.SimIFace.Simulator", "OnPostInit");
             string selectedSave = Environment.GetEnvironmentVariable("OPENHOOD_BOOT_SAVE");
             Stage("bind the managed simulation clock to scheduler ticks");
-            ManagedTaskBridge.EnableSimClock(gameplay.GetType("Sims3.Gameplay.Utilities.SimClock", true));
+            ManagedTaskBridge.EnableSimClock(gameplay.GetType("Sims3.Gameplay.Utilities.SimClock", true),
+                scriptCore.GetType("ScriptCore.Simulator", true));
             bool startupSent = false;
             int startupTimeout = ManagedTaskBridge.StartupTimeoutMillis();
-            for (long tick = 0; tick < StartupTicks; ++tick)
+            var clock = Stopwatch.StartNew();
+            for (long tick = 0; tick < StartupTicks; )
             {
+                long remaining = startupTimeout - clock.ElapsedMilliseconds;
+                if (remaining <= 0)
+                    throw new TimeoutException("Startup did not finish within " + startupTimeout + " ms at tick " + tick + ".");
                 Stage("dispatch startup tasks at game tick " + tick);
-                int dispatched = ManagedTaskBridge.AdvanceAtMost(tick, InitialTickDispatchLimit, startupTimeout);
+                int dispatched = ManagedTaskBridge.AdvanceAtMost(tick, InitialTickDispatchLimit, (int)remaining);
                 ManagedTaskBridge.VerifySimClock();
                 ResourceBridge.CheckFailures();
                 int worldStatus = WorldLoadStatus();
@@ -441,11 +513,12 @@ namespace OpenHood.Compat
                 byte events = TakeNativeEvents();
                 if ((events & StartupComplete) != 0 && !startupSent)
                 {
-                    Invoke(simInterface, "Sims3.SimIFace.World", "OnStartupApp");
+                    WorldEventBridge.Notify(0, () => Invoke(simInterface, "Sims3.SimIFace.World", "OnStartupApp"));
                     startupSent = true;
                 }
                 if ((events & EnterNotInWorld) != 0)
-                    Invoke(simInterface, "Sims3.SimIFace.World", "OnEnterNotInWorld");
+                    WorldEventBridge.Notify(1, () => Invoke(simInterface, "Sims3.SimIFace.World", "OnEnterNotInWorld"));
+                tick = NextStartupTick(tick, events);
             }
 
             if (!string.IsNullOrEmpty(selectedSave)
@@ -457,9 +530,15 @@ namespace OpenHood.Compat
             return new byte[0];
         }
 
+        // A loader can yield once per group of initializers. The next permit
+        // resumes that work without consuming another simulation tick.
+        private static long NextStartupTick(long tick, byte events)
+        {
+            return events == StartupYield ? tick : tick + 1;
+        }
+
         private static byte[] CheckSelectedSave(Assembly scriptCore, string selectedSave)
         {
-            Construct(scriptCore, "ScriptCore.StreamHost");
             Type manager = scriptCore.GetType("ScriptCore.LoadSaveManager", true);
             beginLoadObjects = manager.GetMethod("BeginLoadObjects",
                 BindingFlags.Static | BindingFlags.NonPublic, null,
@@ -476,6 +555,16 @@ namespace OpenHood.Compat
                 throw new InvalidOperationException("Unable to initialize the saved query lookup.");
             if (EnableSavedQueryCountLookup(Marshal.GetFunctionPointerForDelegate(savedQueryCountLookup)) != 1)
                 throw new InvalidOperationException("Unable to initialize the saved query count lookup.");
+            var worldType = Assembly.Load("SimIFace").GetType("Sims3.SimIFace.World", true);
+            var placement = worldType.GetMethod("HandToolAllowPlacementInSlot",
+                BindingFlags.NonPublic | BindingFlags.Static | BindingFlags.DeclaredOnly | BindingFlags.ExactBinding,
+                null, new[] { typeof(ulong), typeof(ulong), typeof(uint) }, null);
+            if (placement == null || placement.ReturnType != typeof(uint))
+                throw new MissingMethodException(worldType.FullName, "HandToolAllowPlacementInSlot");
+            handToolPlacement = (Func<ulong, ulong, uint, uint>)Delegate.CreateDelegate(
+                typeof(Func<ulong, ulong, uint, uint>), placement);
+            if (EnableSlotPlacement(Marshal.GetFunctionPointerForDelegate(slotPlacementLookup)) != 1)
+                throw new InvalidOperationException("Unable to initialize the slot placement callback.");
             RouteLockBridge.EnableCallbacks();
             if (EnableObjectFactory(Marshal.GetFunctionPointerForDelegate(createObjectProxy),
                 Marshal.GetFunctionPointerForDelegate(removeObjectProxy)) != 1)
@@ -483,6 +572,8 @@ namespace OpenHood.Compat
             if (EnableSavedObjectReader(Marshal.GetFunctionPointerForDelegate(savedObjectReader),
                 Marshal.GetFunctionPointerForDelegate(releaseSavedObjectReader)) != 1)
                 throw new InvalidOperationException("Unable to initialize the saved object reader.");
+            if (EnableSavedObjectWriter(Marshal.GetFunctionPointerForDelegate(savedObjectWriter)) != 1)
+                throw new InvalidOperationException("Unable to initialize the object graph writer.");
 
             Stage("open selected save through LoadSaveManager");
             uint handle = CreateLoadSaveFileInfo(selectedSave);
@@ -581,13 +672,13 @@ namespace OpenHood.Compat
             if (!scope.Activation.Notify(scope.Readiness, payload, producer,
                 count =>
                 {
-                    SavedWorldNotification(world, "OnFinishedLoadingSaveGame", new[] { typeof(uint) }).Invoke(null, new object[] { count });
+                    WorldEventBridge.Notify(10, () => SavedWorldNotification(world, "OnFinishedLoadingSaveGame", new[] { typeof(uint) }).Invoke(null, new object[] { count }), count);
                     CheckSavedActivationCallbacks(scope);
                     Stage("delivered original World.OnFinishedLoadingSaveGame (" + count + ")");
                 },
                 () =>
                 {
-                    SavedWorldNotification(world, "OnWorldLoadFinished", Type.EmptyTypes).Invoke(null, null);
+                    WorldEventBridge.Notify(7, () => SavedWorldNotification(world, "OnWorldLoadFinished", Type.EmptyTypes).Invoke(null, null));
                     CheckSavedActivationCallbacks(scope);
                     Stage("delivered original World.OnWorldLoadFinished");
                 }))
@@ -651,6 +742,61 @@ namespace OpenHood.Compat
             }
         }
 
+        // Every row is a GUID followed by two signed 32-bit ordinals. Groups
+        // start a run of objects. The managed writer owns the new OBJS indices.
+        private static int WriteObjects(uint reader, uint writer, uint stream, IntPtr links, int count)
+        {
+            var scope = Volatile.Read(ref postLoadProxyScope);
+            if (reader == 0 || scope == null || scope.Reader != reader || Volatile.Read(ref scope.Prepared)
+                || links == IntPtr.Zero || count <= 0 || count > int.MaxValue / 16)
+                return 0;
+            try
+            {
+                Type manager = beginLoadObjects.DeclaringType;
+                var begin = SaveDelegate<Action<uint>>(manager, "BeginSaveObjects", typeof(uint));
+                var group = SaveDelegate<Func<ulong, int>>(manager, "SaveObjectGroup", typeof(ulong));
+                var save = SaveDelegate<Func<ulong, int>>(manager, "SaveObject", typeof(ulong));
+                var stack = SaveDelegate<Func<ulong, int>>(manager, "SaveObjectStack", typeof(ulong));
+                var end = SaveDelegate<Func<uint, bool>>(manager, "EndSaveObjects", typeof(uint));
+                bool complete = false;
+                begin(writer);
+                try
+                {
+                    for (int index = 0; index < count; ++index)
+                    {
+                        int offset = 16 * index;
+                        ulong id = unchecked((ulong)Marshal.ReadInt64(links, offset));
+                        bool header = Marshal.ReadInt32(links, offset + 8) == -2;
+                        int record = header ? group(id) : save(id);
+                        if (record < 0)
+                            throw new InvalidOperationException("Missing managed object during save.");
+                        int task = header ? -1 : stack(id);
+                        Marshal.WriteInt32(links, offset + 8, record);
+                        Marshal.WriteInt32(links, offset + 12, task);
+                    }
+                }
+                finally
+                {
+                    complete = end(stream);
+                }
+                return complete && ReferenceEquals(scope, Volatile.Read(ref postLoadProxyScope)) ? 1 : 0;
+            }
+            catch (Exception error)
+            {
+                Stage("Managed save failed (" + error.GetType().Name + ")");
+                return 0;
+            }
+        }
+
+        private static T SaveDelegate<T>(Type type, string method, Type argument) where T : class
+        {
+            var target = type.GetMethod(method, BindingFlags.Static | BindingFlags.NonPublic
+                | BindingFlags.Public | BindingFlags.ExactBinding, null, new[] { argument }, null);
+            if (target == null)
+                throw new MissingMethodException(type.FullName, method);
+            return (T)(object)Delegate.CreateDelegate(typeof(T), target);
+        }
+
         private static int ReadObjects(uint streamHandle, uint nativeReaderHandle, int householdRecord, ulong householdId,
             ulong lotId, IntPtr memberIds, int memberCount, IntPtr scriptBindings, int bindingCount,
             ulong globalGroup, IntPtr savedLots, int savedLotCount, int deferredCatalogChanges)
@@ -667,7 +813,7 @@ namespace OpenHood.Compat
                 Assembly gameplay = Assembly.Load("Sims3GameplaySystems");
                 if (nativeReaderHandle != 0)
                 {
-                    Invoke(simInterface, "Sims3.SimIFace.World", "OnWorldLoadStarted");
+                    WorldEventBridge.Notify(5, () => Invoke(simInterface, "Sims3.SimIFace.World", "OnWorldLoadStarted"));
                     PrepareSavedLots(simInterface, gameplay, globalGroup, savedLots, savedLotCount);
                     readiness.Block();
                     readiness.ObserveDeferredCatalogChanges(deferredCatalogChanges);
@@ -756,7 +902,7 @@ namespace OpenHood.Compat
             VerifyRegisteredLot(getLot, ulong.MaxValue, false);
             foreach (var lot in lots)
             {
-                lotAdded.Invoke(null, new object[] { lot.Key, lot.Value });
+                WorldEventBridge.Notify(13, () => lotAdded.Invoke(null, new object[] { lot.Key, lot.Value }), lot.Key, lot.Value);
                 VerifyRegisteredLot(getLot, lot.Key, lot.Value);
             }
             ManagedTaskBridge.CheckFailures();
@@ -1790,6 +1936,24 @@ namespace OpenHood.Compat
             }
         }
 
+        private static int CheckSlotPlacement(ulong child, ulong owner, uint name, out uint result)
+        {
+            result = 0;
+            var scope = Volatile.Read(ref postLoadProxyScope);
+            try
+            {
+                result = handToolPlacement(child, owner, name);
+                return 1;
+            }
+            catch (Exception error)
+            {
+                // Never unwind through a native callback.
+                if (scope != null)
+                    Interlocked.CompareExchange(ref scope.LookupFailure, error, null);
+                return 0;
+            }
+        }
+
         private static IntPtr FindSavedProxy(ulong guid, int preInit)
         {
             SavedProxyScope scope = Volatile.Read(ref postLoadProxyScope);
@@ -2042,15 +2206,40 @@ namespace OpenHood.Compat
             heads[bucket] = row;
         }
 
+        [ThreadStatic]
+        private static Dictionary<Type, Dictionary<string, FieldInfo>> reflectionFields;
+
+        internal static void ClearReflectionCache()
+        {
+            reflectionFields = null;
+        }
+
         internal static object ReadField(object owner, string name)
         {
             const BindingFlags flags = BindingFlags.DeclaredOnly | BindingFlags.Instance
                 | BindingFlags.Public | BindingFlags.NonPublic;
-            for (Type type = owner == null ? null : owner.GetType(); type != null; type = type.BaseType)
+            var runtime = owner == null ? null : owner.GetType();
+            if (runtime != null)
             {
-                FieldInfo field = type.GetField(name, flags);
-                if (field != null)
+                if (reflectionFields == null)
+                    reflectionFields = new Dictionary<Type, Dictionary<string, FieldInfo>>();
+                Dictionary<string, FieldInfo> fields;
+                if (!reflectionFields.TryGetValue(runtime, out fields))
+                {
+                    fields = new Dictionary<string, FieldInfo>(StringComparer.Ordinal);
+                    reflectionFields.Add(runtime, fields);
+                }
+                FieldInfo field;
+                if (fields.TryGetValue(name, out field))
                     return field.GetValue(owner);
+                for (Type type = runtime; type != null; type = type.BaseType)
+                {
+                    field = type.GetField(name, flags);
+                    if (field == null)
+                        continue;
+                    fields.Add(name, field);
+                    return field.GetValue(owner);
+                }
             }
             throw new InvalidOperationException("A required managed field is unavailable: " + name);
         }

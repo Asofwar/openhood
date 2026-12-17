@@ -88,6 +88,121 @@ fn distinguishes_legacy_formats_and_unknown_versions() {
     ));
 }
 
+fn ik_fixture(joints: &[u32], span: u32) -> Vec<u8> {
+    let mut data = fixture(4);
+    data[4..8].copy_from_slice(&2u32.to_le_bytes());
+    data.truncate(data.len() - 4);
+    data.extend(1u32.to_le_bytes());
+    append_chain(&mut data, joints, span, u32::MAX, 0);
+    data
+}
+
+fn append_chain(data: &mut Vec<u8>, joints: &[u32], span: u32, pole: u32, world: u32) {
+    let mut words = vec![joints.len() as u32];
+    words.extend_from_slice(joints);
+    let mut info = [u32::MAX; 11];
+    info[0] = 1;
+    info[10] = world;
+    words.extend(info);
+    words.extend([pole, 0, 1, span]);
+    for word in words {
+        data.extend(word.to_le_bytes());
+    }
+}
+
+#[test]
+fn reads_ik_positions_without_compacting_the_info_slots() {
+    let bytes = ik_fixture(&[1, 0], 0);
+    let (rig, chains) = rig::parse_with_ik(&bytes).unwrap();
+    assert_eq!((rig.major, rig.minor), (4, 2));
+    assert_eq!(rig.name, "example");
+    assert_eq!(rig.bones, rig::parse(&bytes).unwrap().bones);
+    assert_eq!(chains.len(), 1);
+    let chain = &chains[0];
+    assert_eq!(chain.bones, [1, 0]);
+    assert_eq!(chain.info[0], Some(1));
+    assert_eq!(chain.info[1..10], [None; 9]);
+    assert_eq!(chain.info[10], Some(0));
+    assert_eq!(chain.pole, None);
+    assert_eq!(chain.slot, Some(0));
+    assert_eq!(chain.slot_offset, Some(1));
+    // Only later descendants can extend the contiguous update interval.
+    assert_eq!(chain.span, 0);
+}
+
+#[test]
+fn reads_multiple_chains_and_resolves_an_omitted_span_over_nested_descendants() {
+    let mut data = Vec::new();
+    for word in [4u32, 2, 3] {
+        data.extend(word.to_le_bytes());
+    }
+    for (id, parent) in [1i32, -1, 0].into_iter().enumerate() {
+        for v in [0f32, 0., 0., 0., 0., 0., 1., 1., 1., 1.] {
+            data.extend(v.to_le_bytes());
+        }
+        for word in [0u32, u32::MAX, parent as u32, id as u32, 0] {
+            data.extend(word.to_le_bytes());
+        }
+    }
+    data.extend(0u32.to_le_bytes()); // empty rig name
+    data.extend(2u32.to_le_bytes());
+    append_chain(&mut data, &[0], 0, u32::MAX, 0);
+    let first_span = data.len() - 4;
+    append_chain(&mut data, &[1], 0, 1, 2);
+    let (_, chains) = rig::parse_with_ik(&data).unwrap();
+    assert_eq!(chains.len(), 2);
+    assert_eq!(chains[0].bones, [0]);
+    assert_eq!(chains[0].span, 2);
+    assert_eq!(chains[1].bones, [1]);
+    assert_eq!(chains[1].span, 1);
+    assert_eq!(chains[1].info[10], Some(2));
+    assert_eq!(chains[1].pole, Some(1));
+    data[first_span..first_span + 4].copy_from_slice(&1u32.to_le_bytes());
+    assert_eq!(rig::parse_with_ik(&data).unwrap().1[0].span, 1);
+}
+
+#[test]
+fn ordinary_pose_reads_ignore_ik_but_the_ik_reader_checks_all_fields() {
+    use rig::IkError;
+    for major in [3, 4] {
+        let data = fixture(major);
+        let (parsed, chains) = rig::parse_with_ik(&data).unwrap();
+        assert_eq!(parsed.major, major);
+        assert!(chains.is_empty());
+    }
+    let bytes = ik_fixture(&[0], 0);
+    let start = fixture(4).len() - 4;
+    for end in start..bytes.len() {
+        assert!(rig::parse(&bytes[..end]).is_ok());
+        assert!(rig::parse_with_ik(&bytes[..end]).is_err(), "end={end}");
+    }
+    for (word, bad) in [
+        (0, u32::MAX),
+        (1, u32::MAX),
+        (1, 0),
+        (2, u32::MAX),
+        (2, 2),
+        (3, 2),
+        (13, 2),
+        (14, 2),
+        (15, 2),
+        (16, 2),
+        (17, 2),
+        (17, u32::MAX),
+    ] {
+        let mut data = bytes.clone();
+        let index = start + word * 4;
+        data[index..index + 4].copy_from_slice(&bad.to_le_bytes());
+        assert!(rig::parse_with_ik(&data).is_err(), "field={word} bad={bad}");
+    }
+    let mut cyclic = bytes;
+    cyclic[127..131].copy_from_slice(&0i32.to_le_bytes());
+    assert!(matches!(
+        rig::parse_with_ik(&cyclic),
+        Err(IkError::Cycle(_))
+    ));
+}
+
 proptest! {
     #[test]
     fn arbitrary_bytes_do_not_panic(
@@ -106,5 +221,16 @@ proptest! {
             bones[offset % length] = byte;
         }
         let _ = rig::parse(&bones);
+        let _ = rig::parse_with_ik(&bones);
+        let mut row = ik_fixture(&[1, 0], 0);
+        let start = fixture(4).len() - 4;
+        let n = row.len() - start;
+        for (i, b) in clear[8..].iter().enumerate() {
+            row[start + i % n] ^= b;
+        }
+        let _ = rig::parse_with_ik(&row);
+        row.truncate(start);
+        row.extend(&clear[8..]);
+        let _ = rig::parse_with_ik(&row);
     }
 }

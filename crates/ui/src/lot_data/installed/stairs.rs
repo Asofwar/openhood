@@ -20,6 +20,8 @@ use super::{grid_point, rendered_level, resource, ObjectAppearance, PLATFORM_WAL
 
 #[derive(Default)]
 pub(in crate::lot_data) struct Stairs {
+    edited: bool,
+    empty_finishes: std::collections::BTreeSet<u16>,
     flights: Vec<Flight>,
     styles: BTreeMap<u16, Tgi>,
     finishes: BTreeMap<u16, (Tgi, Recipe)>,
@@ -33,6 +35,7 @@ struct Flight {
 }
 
 struct Piece {
+    railing: Option<u32>,
     position: [f32; 3],
     style: ModularStyle,
     part: Part,
@@ -62,6 +65,7 @@ pub(super) fn read(
         return Ok(stairs);
     };
     let groups = lot::parse_modular_stair_groups(&package.read(entry)?)?;
+    stairs.edited = package.is_edited(entry);
     if groups.is_empty() {
         return Ok(stairs);
     }
@@ -142,47 +146,57 @@ fn flight(
     let mut pieces = Vec::new();
     // Each mesh is authored with its origin at the low end and +X uphill.
     // Visit whole tiles from the top, then the remaining quarter-tile treads.
-    let mut row = |start: Vec2, mut y: f32, style: ModularStyle, kind: Part| {
-        let mut p = start;
-        if kind == Part::Rail {
-            pieces.push(Piece {
-                position: [p.x, y, p.y],
-                style,
-                part: Part::Post,
-            });
-        }
-        for n in (0..count / 4).map(|_| 4).chain((0..count % 4).map(|_| 1)) {
-            let next = p + down * (n as f32 * 0.25);
-            y -= n as f32 * 0.1875;
-            let part = match (kind, n) {
-                (Part::Tile, 1) => Part::Step,
-                (Part::Rail, 1) => Part::ShortRail,
-                _ => kind,
-            };
-            if part != Part::Trim || !edge(p, next, level.id, false) {
+    let mut row =
+        |start: Vec2, mut y: f32, style: ModularStyle, kind: Part, railing: Option<u32>| {
+            let mut p = start;
+            if kind == Part::Rail {
                 pieces.push(Piece {
-                    position: [next.x, y, next.y],
+                    railing,
+                    position: [p.x, y, p.y],
                     style,
-                    part,
+                    part: Part::Post,
                 });
             }
-            p = next;
-        }
-        if kind == Part::Rail {
-            pieces.push(Piece {
-                position: [p.x, y, p.y],
-                style,
-                part: Part::Post,
-            });
-        }
-    };
+            for n in (0..count / 4).map(|_| 4).chain((0..count % 4).map(|_| 1)) {
+                let next = p + down * (n as f32 * 0.25);
+                y -= n as f32 * 0.1875;
+                let part = match (kind, n) {
+                    (Part::Tile, 1) => Part::Step,
+                    (Part::Rail, 1) => Part::ShortRail,
+                    _ => kind,
+                };
+                if part != Part::Trim || !edge(p, next, level.id, false) {
+                    pieces.push(Piece {
+                        railing,
+                        position: [next.x, y, next.y],
+                        style,
+                        part,
+                    });
+                }
+                p = next;
+            }
+            if kind == Part::Rail {
+                pieces.push(Piece {
+                    railing,
+                    position: [p.x, y, p.y],
+                    style,
+                    part: Part::Post,
+                });
+            }
+        };
     for lane in 0..width {
         let corner = from + across * lane as f32;
         ensure!(
             !edge(corner, corner + across, upper, true),
             "stair adjoins a platform"
         );
-        row(corner + across * 0.5, top(corner)?, group.style, Part::Tile);
+        row(
+            corner + across * 0.5,
+            top(corner)?,
+            group.style,
+            Part::Tile,
+            None,
+        );
     }
     // Test both inset corners on the lower floor; room zero is outdoors.
     let inset = (to - from).signum() * 0.1;
@@ -193,7 +207,13 @@ fn flight(
         && room(from + inset) == room(to - inset)
     {
         for side in [0., width as f32] {
-            row(from + across * side, top(from)?, group.style, Part::Trim);
+            row(
+                from + across * side,
+                top(from)?,
+                group.style,
+                Part::Trim,
+                None,
+            );
         }
     }
     for rail in &group.railings {
@@ -203,7 +223,7 @@ fn flight(
             (0. ..=width as f32).contains(&lateral) && (anchor - from).dot(down) == 0.,
             "railing is outside the flight"
         );
-        row(anchor, top(anchor)?, rail.style, Part::Rail);
+        row(anchor, top(anchor)?, rail.style, Part::Rail, Some(rail.id));
     }
     Ok(Flight {
         owner: stair.owner,
@@ -227,6 +247,10 @@ impl Stairs {
             let Some([id, _, _]) = style.finishes else {
                 continue;
             };
+            if keys.get(&id).is_some_and(|key| key.type_id == 0) {
+                self.empty_finishes.insert(id);
+                continue;
+            }
             if let Entry::Vacant(entry) = self.finishes.entry(id) {
                 if let Some(program) = recipe(id) {
                     entry.insert(program);
@@ -309,10 +333,13 @@ impl Stairs {
         for flight in self.flights {
             // Resolve every required part before changing the original placement.
             let build = || -> Result<_> {
-                let index = owners
-                    .remove(&flight.owner)
-                    .flatten()
-                    .context("no unique stair owner")?;
+                // Live helpers are held by ScriptCore. Their object row is
+                // absent from the old on-disk placement list until save.
+                let index = match owners.remove(&flight.owner) {
+                    Some(Some(index)) => Some(index),
+                    None if self.edited => None,
+                    _ => bail!("no unique stair owner"),
+                };
                 let mut pieces = Vec::new();
                 for piece in flight.pieces {
                     let style = piece.style;
@@ -337,6 +364,7 @@ impl Stairs {
                     let link = link.context("missing stair component")?;
                     let diffuse = style
                         .finishes
+                        .filter(|[id, _, _]| !self.empty_finishes.contains(id))
                         .map(|[id, _, _]| {
                             self.finishes
                                 .get(&id)
@@ -344,11 +372,12 @@ impl Stairs {
                                 .context("unresolved stair diffuse")
                         })
                         .transpose()?;
-                    let id = if pieces.is_empty() {
+                    let id = if let Some(index) = index.filter(|_| pieces.is_empty()) {
                         spec.objects[index].id
                     } else {
+                        let increment = pieces.len() + usize::from(index.is_none());
                         last_id
-                            .checked_add(u32::try_from(pieces.len())?)
+                            .checked_add(u32::try_from(increment)?)
                             .context("stair placement ID overflow")?
                     };
                     pieces.push((
@@ -362,6 +391,7 @@ impl Stairs {
                             scale: 1.,
                         },
                         diffuse,
+                        piece.railing,
                     ));
                 }
                 Ok((index, pieces))
@@ -369,9 +399,11 @@ impl Stairs {
             match build() {
                 Err(error) => issues.push(format!("Stair owner {:016X}: {error:#}", flight.owner)),
                 Ok((index, pieces)) => {
-                    let hideable = appearance.hideable.contains(&spec.objects[index].id);
-                    for (piece, diffuse) in pieces {
+                    let hideable =
+                        index.is_none_or(|i| appearance.hideable.contains(&spec.objects[i].id));
+                    for (piece, diffuse, railing) in pieces {
                         let id = piece.id;
+                        appearance.stair_parts.insert(id, (flight.owner, railing));
                         appearance.native_ids.insert(id, flight.owner);
                         if hideable {
                             appearance.hideable.insert(id);
@@ -381,7 +413,7 @@ impl Stairs {
                         } else {
                             appearance.diffuse.remove(&id);
                         }
-                        if id == spec.objects[index].id {
+                        if let Some(index) = index.filter(|&i| id == spec.objects[i].id) {
                             spec.objects[index] = piece;
                         } else {
                             last_id = id;

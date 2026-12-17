@@ -239,6 +239,12 @@ pub struct CameraView {
     gamma_curve: Option<GammaCurve>,
     bloom_high_resolution: Option<bool>,
     sun_color: Option<[f32; 3]>,
+    pub(super) probe_light: [f32; 3],
+    pub(super) fallback_sun: f32,
+    pub(super) lot_tint: [f32; 4],
+    pub(super) black_light: [[f32; 4]; 2],
+    pub(super) bloom_ramp: [f32; 2],
+    pub(super) area_fog: bool,
 }
 
 impl CameraView {
@@ -365,7 +371,32 @@ impl CameraView {
             gamma_curve: None,
             bloom_high_resolution: None,
             sun_color: None,
+            probe_light: [1., 0., 0.],
+            fallback_sun: 1.,
+            lot_tint: [1., 1., 1., 0.],
+            black_light: [[0.; 4]; 2],
+            bloom_ramp: [-1.; 2],
+            area_fog: false,
         }
+    }
+
+    /// Supply an explicit camera up axis, including roll at the poles.
+    /// Apply projection offsets after setting this axis.
+    pub fn with_up_axis(mut self, up: [f32; 3]) -> Result<Self> {
+        let up = Vec3::from_array(up);
+        ensure!(
+            self.direction.cross(up).try_normalize().is_some(),
+            "invalid camera up axis"
+        );
+        let [near, far] = self.depths;
+        let matrix = Mat4::perspective_rh(self.fov_y, self.aspect, near, far)
+            * Mat4::look_to_rh(Vec3::from_array(self.eye), self.direction, up);
+        let rows = matrix.transpose();
+        self.view_axes = [rows.x_axis.truncate(), rows.y_axis.truncate()];
+        self.matrix = matrix.to_cols_array_2d();
+        self.frustum = ViewFrustum::from_projection(self.matrix);
+        ensure!(self.frustum.is_some(), "invalid oriented camera projection");
+        Ok(self)
     }
 
     /// Moves the perspective window right and up at unit depth. The scene
@@ -400,6 +431,66 @@ impl CameraView {
     /// Returns the fog settings carried by this camera.
     pub fn terrain_fog(&self) -> Option<TerrainFog> {
         self.terrain_fog
+    }
+
+    /// Interpolate only the air fog distances, retaining any underwater
+    /// tint and sky profile. A clear camera starts at its far clip plane.
+    pub fn with_area_fog(mut self, planes: [f32; 2], weight: f32) -> Self {
+        if weight <= 0.
+            || planes[0] < 0.
+            || planes[1] <= planes[0]
+            || !planes.iter().all(|v| v.is_finite())
+            || !weight.is_finite()
+        {
+            return self;
+        }
+        let horizon = self
+            .sky_gradient
+            .map_or_else(|| self.sun_color(), |sky| sky.colors[0]);
+        let mut fog = self.terrain_fog.unwrap_or(TerrainFog {
+            parameters: [self.depths[1], self.depths[1] + planes[1], 1.],
+            horizon: horizon.map(|c| c.clamp(0., 1.)),
+            underwater: [[0.; 4]; 2],
+        });
+        let t = weight.min(1.);
+        for (distance, target) in fog.parameters.iter_mut().zip(planes) {
+            *distance = (1. - t) * *distance + t * target;
+        }
+        if fog.parameters[1] > fog.parameters[0] {
+            self.terrain_fog = Some(fog);
+            self.area_fog = true;
+        }
+        self
+    }
+
+    /// Sets the ambient scale after filtering the diffuse probe. The
+    /// unprobed lighting path has a white sun, independent of sky color.
+    /// The bloom ramp is threshold and gain, disabled for negative values.
+    pub fn with_light_profile(mut self, ambient: f32, sun: f32, bloom_ramp: [f32; 2]) -> Self {
+        if ambient.is_finite() && ambient >= 0. {
+            self.probe_light[0] = ambient;
+        }
+        if sun.is_finite() && sun >= 0. {
+            self.fallback_sun = sun;
+        }
+        self.bloom_ramp = bloom_ramp;
+        self
+    }
+
+    /// Limits the lot highlight to the current parcel in lot-local space.
+    pub fn with_lot_tint(mut self, extent: [f32; 2], color: [f32; 3]) -> Self {
+        self.probe_light[1..].copy_from_slice(&extent);
+        let [r, g, b] = color;
+        self.lot_tint = [r, g, b, f32::from(u8::from(color != [1.; 3]))];
+        self
+    }
+
+    /// Installed room-effect response and emission coefficients.
+    pub fn with_black_light(mut self, coefficients: [[f32; 4]; 2]) -> Self {
+        if coefficients.iter().flatten().all(|v| v.is_finite()) {
+            self.black_light = coefficients;
+        }
+        self
     }
 
     /// Enables the authored sky background for this camera.
@@ -506,7 +597,7 @@ pub struct Instance {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub(super) struct InstanceTransform {
     position_scale: [f32; 4],
     sin_cos: [f32; 2],
@@ -515,6 +606,7 @@ pub(super) struct InstanceTransform {
     interior_light: [f32; 4],
     interior_direct: [f32; 3],
     interior_direction: [f32; 3],
+    pub(super) waterline: f32,
 }
 
 #[repr(C)]
@@ -533,6 +625,7 @@ impl Instance {
             interior_light: [0.; 4],
             interior_direct: [0.; 3],
             interior_direction: [0.; 3],
+            waterline: f32::MIN,
         },
         billboard: BillboardInstance {
             primary_uv: [0., 0., 1., 1.],
@@ -556,6 +649,19 @@ impl Instance {
         }
     }
 
+    /// Stretch an upright mesh along Y without widening it. The transform
+    /// stores a common scale and the two coefficients of its horizontal
+    /// rotation. Compensate both coefficients to keep X/Z unchanged.
+    pub fn with_vertical_scale(mut self, factor: f32) -> Self {
+        if factor.is_finite() && factor > 0. && !self.is_meteor_shadow() {
+            self.transform.position_scale[3] *= factor;
+            for coefficient in &mut self.transform.sin_cos {
+                *coefficient /= factor;
+            }
+        }
+        self
+    }
+
     /// A rotating depth-only caster. The basis is already in the receiving scene's axes.
     pub fn meteor_shadow(position: [f32; 3], scale: f32, [x, y, z]: [[f32; 3]; 3]) -> Self {
         let mut instance = Self::new(position, scale, 0.);
@@ -568,6 +674,24 @@ impl Instance {
     /// Whether the lighting attributes instead hold the meteor's rotation basis.
     pub fn is_meteor_shadow(&self) -> bool {
         self.transform.interior_light[3] < 0.
+    }
+
+    /// Outdoor instances use their spare room-light attributes for tint,
+    /// snow, leaf loss and foliage color. Indoor instances keep their
+    /// directional rig and apply the highlight to the ambient component.
+    pub fn with_weather(mut self, highlight: [f32; 3], weights: [f32; 3]) -> Self {
+        if self.is_meteor_shadow() {
+            return self;
+        }
+        if self.transform.interior_light[3] == 0. {
+            self.transform.interior_light[..3].copy_from_slice(&highlight);
+            self.transform.interior_direct = weights.map(|v| v.clamp(0., 1.));
+        } else {
+            for (channel, add) in self.transform.interior_light.iter_mut().zip(highlight) {
+                *channel += add;
+            }
+        }
+        self
     }
 
     /// Lights the instance as an object inside a room: the minimum-level object shader
@@ -640,7 +764,14 @@ impl Instance {
     }
 
     pub(super) fn transform_radius(&self, radius: f32) -> f32 {
-        self.transform.position_scale[3].abs() * radius
+        let [sin, cos] = self.transform.sin_cos;
+        let horizontal = sin * sin + cos * cos;
+        let stretch = if horizontal > 1.00001 {
+            horizontal.sqrt()
+        } else {
+            1.
+        };
+        self.transform.position_scale[3].abs() * stretch * radius
     }
 
     /// Applies the same transform used by the vertex shader.
@@ -667,6 +798,19 @@ impl Instance {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changing_post_height_preserves_footprint_and_conservative_bounds() {
+        let base = Instance::new([3., 1., 4.], 1., 0.7);
+        for factor in [0.25, 2.] {
+            let post = base.with_vertical_scale(factor);
+            let [x, _, z] = base.transform_point([1., 3., -2.]);
+            let [px, py, pz] = post.transform_point([1., 3., -2.]);
+            assert!((x - px).abs() < 1e-5 && (z - pz).abs() < 1e-5);
+            assert!((py - 1. - 3. * factor).abs() < 1e-5);
+            assert!((post.transform_radius(1.) - factor.max(1.)).abs() < 1e-5);
+        }
+    }
 
     #[test]
     fn projection_offset_preserves_pose_and_depth_and_shifts_the_frustum() -> Result<()> {
@@ -699,12 +843,28 @@ mod tests {
     }
 
     #[test]
+    fn seasonal_attributes_share_the_instance_stream_without_overwriting_indoor_lights() {
+        let outdoor = Instance::IDENTITY.with_weather([0.25; 3], [2., -1., 0.75]);
+        assert_eq!(outdoor.interior_light(), None);
+        assert_eq!(outdoor.transform.interior_light, [0.25, 0.25, 0.25, 0.]);
+        assert_eq!(outdoor.transform.interior_direct, [1., 0., 0.75]);
+        let indoor = Instance::IDENTITY
+            .with_object_light([0.25; 3], [0.5; 3], [0., 1., 0.])
+            .with_weather([0.25; 3], [1.; 3]);
+        assert_eq!(indoor.interior_light(), Some([0.5; 3]));
+        assert_eq!(indoor.transform.interior_direct, [0.5; 3]);
+        assert_eq!(indoor.transform.interior_direction, [0., 1., 0.]);
+    }
+
+    #[test]
     fn meteor_transform_carries_a_full_basis_without_room_lighting() {
         let basis = [Vec3::Y, Vec3::Z, Vec3::X].map(|v| v.to_array());
         let caster = Instance::meteor_shadow([2., 4., 6.], 2., basis);
         assert!(caster.is_meteor_shadow());
         assert_eq!(caster.interior_light(), None);
         assert_eq!(caster.transform_point([1., 2., 3.]), [8., 6., 10.]);
+        let weather = caster.with_weather([1.; 3], [1.; 3]);
+        assert_eq!(weather.transform_point([1., 2., 3.]), [8., 6., 10.]);
         assert!(!Instance::IDENTITY
             .with_interior_light([0.; 3])
             .is_meteor_shadow());
@@ -738,6 +898,21 @@ mod tests {
         }
         assert!(camera.world_planes(origin.to_array(), f32::NAN).is_none());
         assert!(camera.world_planes([f32::INFINITY; 3], yaw).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn local_fog_only_blends_air_planes_and_preserves_submerged_rendering() -> Result<()> {
+        let base = TerrainFog::new([10., 100., 1.5], [0.2, 0.6, 0.8])?
+            .with_underwater(4., 2., 1., [0.1; 3])?;
+        let camera = CameraView::look_at([0.; 3], [0., 0., -1.], 1., [0.1, 1000.])?
+            .with_terrain_fog(base)
+            .with_area_fog([2., 20.], 0.25)
+            .with_area_fog([8., 0.], 1.);
+        let blended = camera.terrain_fog().unwrap();
+        assert_eq!(blended.parameters, [8., 80., 1.5]);
+        assert_eq!(blended.horizon, base.horizon);
+        assert_eq!(blended.underwater, base.underwater);
         Ok(())
     }
 

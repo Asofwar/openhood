@@ -12,6 +12,9 @@ use super::{
     Tgi, READERS,
 };
 
+pub(crate) mod procedural;
+pub(crate) mod random;
+
 type Register = extern "system" fn(*mut c_void) -> i32;
 type Finished = extern "system" fn(u64) -> i32;
 static CALLBACKS: OnceLock<(Register, Finished)> = OnceLock::new();
@@ -64,6 +67,16 @@ pub(crate) fn dispatch_finished(guid: u64) -> bool {
     }
 }
 
+/// A sequence stores the bit on the currently running node and on the
+/// last queued node. Setting it on an empty priority cannot affect future clips.
+pub(crate) fn set_interruptible(object: u64, priority: u32, enabled: bool) {
+    let _ = with_components(object, |c| {
+        if let Some(animation) = c.animation_mut() {
+            animation.mark_interruptible(priority, enabled);
+        }
+    });
+}
+
 pub(crate) fn play_animation(guid: u64, priority: u32, key: [u8; 16], speed: f32, yielding: bool) {
     let known = with_components(guid, |components| {
         let Some(tracks) = components.animation_mut() else {
@@ -80,6 +93,7 @@ pub(crate) fn play_animation(guid: u64, priority: u32, key: [u8; 16], speed: f32
 
 pub(crate) fn advance(seconds: f32, unscaled: f32) -> bool {
     let mut finished = Vec::new();
+    let mut offsets = Vec::new();
     {
         let Ok(mut readers) = READERS.lock() else {
             return false;
@@ -92,12 +106,25 @@ pub(crate) fn advance(seconds: f32, unscaled: f32) -> bool {
                 if !tracks.advance_frame(seconds, unscaled) {
                     continue;
                 }
+                let offset = std::mem::take(&mut tracks.playback.movement);
+                if offset != [0.; 3] {
+                    offsets.push((owner, offset));
+                }
                 let count = tracks.take_finished();
                 if count != 0 {
                     finished.push((owner, count));
                 }
             }
         }
+        // Apply after iterating the components so manager changes and
+        // attached children see one complete movement for this owner.
+        for (owner, offset) in offsets {
+            if procedural::move_owner(reader, owner, offset).is_none() {
+                super::super::record_unimplemented_in(reader, procedural::ENTRY);
+            }
+        }
+        #[cfg(native_stubs)]
+        super::super::slot_links::advance(reader);
     }
     let mut ok = true;
     for (owner, count) in finished {
@@ -131,6 +158,8 @@ struct Actor {
     seconds: f32,
     looping: bool,
     notify: bool,
+    interruptible: bool,
+    procedural: Option<procedural::Motion>,
 }
 
 impl Actor {
@@ -145,6 +174,8 @@ impl Actor {
             seconds: 0.,
             looping,
             notify,
+            interruptible: true,
+            procedural: None,
         })
     }
 
@@ -171,11 +202,13 @@ impl Actor {
 struct Track {
     // A route controller already sampled this priority for the current tick.
     route: Option<u64>,
+    random: Option<Box<random::Sequence>>,
     current: Option<Actor>,
     next: Option<Actor>,
     // The SACS actor holds only a weak reference. Finishing or replacing
     // a clip releases its own waiter, including same-key replacements.
     sacs: Option<Arc<ActiveClip>>,
+    next_sacs: Option<Arc<ActiveClip>>,
 }
 
 impl Track {
@@ -192,6 +225,7 @@ impl Track {
 pub(super) struct Playback {
     tracks: BTreeMap<u32, Track>,
     finished: usize,
+    movement: [f32; 3],
 }
 
 fn replace_sample(
@@ -219,12 +253,34 @@ fn replace_sample(
     *samples = updated.into();
 }
 
+#[cfg(native_stubs)]
+impl super::SavedComponents {
+    pub(in crate::saved_native_reader) fn active_clip_samples(&self) -> Option<Vec<SimSampleV1>> {
+        let t = self.animation.as_ref()?;
+        let mut samples = t
+            .samples
+            .iter()
+            .filter(|s| {
+                t.occupied.contains(&s.priority)
+                    && t.playback.tracks.get(&s.priority).map_or(true, |track| {
+                        track.current.is_some() || track.random.is_some() || track.route.is_some()
+                    })
+            })
+            .copied()
+            .collect::<Vec<_>>();
+        samples.sort_by_key(|s| s.priority);
+        Some(samples)
+    }
+}
+
 impl AnimationTracks {
     pub(super) fn has_live_pose(&self) -> bool {
-        self.playback
-            .tracks
-            .keys()
-            .any(|&priority| self.has(priority))
+        self.transform.is_some()
+            || self
+                .playback
+                .tracks
+                .keys()
+                .any(|&priority| self.has(priority))
     }
 
     fn take_finished(&mut self) -> usize {
@@ -232,6 +288,9 @@ impl AnimationTracks {
     }
 
     fn replace(&mut self, priority: u32, actor: Option<Actor>, clip: Option<Tgi>) {
+        if priority == super::transform::PRIORITY {
+            self.transform = None
+        }
         let track = Track {
             current: actor,
             ..Track::default()
@@ -287,6 +346,7 @@ impl AnimationTracks {
             if let Some(current) = &mut track.current {
                 current.looping = false;
             }
+            track.next_sacs = None;
             if let Some(previous) = track.next.replace(actor) {
                 self.playback.finished += usize::from(previous.notify);
             }
@@ -296,6 +356,7 @@ impl AnimationTracks {
         }
     }
 
+    #[cfg(test)]
     pub(in crate::saved_native_reader) fn start(
         &mut self,
         key: Tgi,
@@ -312,10 +373,50 @@ impl AnimationTracks {
     }
 
     pub(in crate::saved_native_reader) fn stop(&mut self, priority: u32) {
+        if priority == super::transform::PRIORITY {
+            self.transform = None
+        }
         if let Some(track) = self.playback.tracks.remove(&priority) {
             self.playback.finished += track.cancellations();
         }
         replace_sample(&mut self.samples, &mut self.occupied, priority, None);
+    }
+
+    fn mark_interruptible(&mut self, priority: u32, enabled: bool) {
+        if let Some(track) = self.playback.tracks.get_mut(&priority) {
+            for node in track.current.iter_mut().chain(&mut track.next) {
+                node.interruptible = enabled;
+            }
+        }
+    }
+
+    fn queue_sacs(&mut self, priority: u32, actor: Actor, flags: u32, ticket: Arc<ActiveClip>) {
+        if let Some(track) = self.playback.tracks.get_mut(&priority) {
+            if flags & 1 != 0 && track.current.as_ref().is_some_and(|a| !a.interruptible) {
+                if let Some(previous) = track.next.replace(actor) {
+                    self.playback.finished += usize::from(previous.notify);
+                }
+                track.next_sacs = Some(ticket);
+                return;
+            }
+        }
+        let key = actor.contributes();
+        self.replace(priority, Some(actor), key);
+        if let Some(track) = self.playback.tracks.get_mut(&priority) {
+            Self::apply_mask(&mut self.samples, priority, &ticket);
+            track.sacs = Some(ticket);
+        }
+    }
+
+    fn apply_mask(samples: &mut Arc<[SimSampleV1]>, priority: u32, ticket: &ActiveClip) {
+        if let Some(mask) = ticket.mask {
+            if let Some(sample) = Arc::make_mut(samples)
+                .iter_mut()
+                .find(|s| s.priority == priority)
+            {
+                sample.mask = mask.into();
+            }
+        }
     }
 
     pub(super) fn start_sacs(
@@ -323,29 +424,21 @@ impl AnimationTracks {
         key: Tgi,
         priority: u32,
         speed: f32,
+        flags: u32,
         ticket: Arc<ActiveClip>,
     ) -> bool {
         // A looping JAZZ state selects another node after this clip
         // completes. The individual controller plays through once.
-        if !self.start(key, priority, speed, false) {
-            return false;
-        }
-        let Some(track) = self.playback.tracks.get_mut(&priority) else {
+        let Ok(actor) = Actor::load(key, speed, false, false) else {
             return false;
         };
-        if let Some(mask) = ticket.mask {
-            if let Some(sample) = Arc::make_mut(&mut self.samples)
-                .iter_mut()
-                .find(|s| s.priority == priority)
-            {
-                sample.mask = mask.into();
-            }
-        }
-        track.sacs = Some(ticket);
-        true
+        let resolved = actor.duration.is_some();
+        self.queue_sacs(priority, actor, flags, ticket);
+        resolved
     }
 
     pub(in crate::saved_native_reader) fn cancel_playback(&mut self) {
+        self.transform = None;
         self.playback.finished += self
             .playback
             .tracks
@@ -353,6 +446,7 @@ impl AnimationTracks {
             .map(Track::cancellations)
             .sum::<usize>();
         self.playback.tracks.clear();
+        self.playback.movement = [0.; 3];
     }
 
     // A frozen controller must not expire or promote a queued successor.
@@ -370,9 +464,22 @@ impl AnimationTracks {
     }
 
     pub(in crate::saved_native_reader) fn advance(&mut self, seconds: f32) {
+        if let Some(controller) = self.transform.as_mut() {
+            controller.advance()
+        }
+        self.bind_pose = false;
         for (&priority, track) in &mut self.playback.tracks {
             if track.route.is_some() {
                 continue;
+            }
+            if let Some(sequence) = track.random.as_mut() {
+                sequence.advance(seconds);
+                sequence.publish(&mut self.samples, priority);
+                if !sequence.drained() {
+                    continue;
+                }
+                track.random = None;
+                self.occupied.remove(&priority);
             }
             // A track tests remaining time before forwarding the interval to
             // its actor. The last evaluation survives as the held pose.
@@ -394,6 +501,10 @@ impl AnimationTracks {
                     next.contributes(),
                 );
                 track.current = Some(next);
+                track.sacs = track.next_sacs.take();
+                if let Some(ticket) = &track.sacs {
+                    Self::apply_mask(&mut self.samples, priority, ticket);
+                }
             }
             let Some(actor) = &mut track.current else {
                 continue;
@@ -401,6 +512,11 @@ impl AnimationTracks {
             let Some(end) = actor.duration else { continue };
             let delta = seconds * actor.speed;
             if delta > 0. {
+                if let Some(path) = actor.procedural.as_mut() {
+                    for (component, d) in self.playback.movement.iter_mut().zip(path.step(delta)) {
+                        *component += d;
+                    }
+                }
                 actor.seconds += delta;
                 // Crossing the endpoint sends completion during this update.
                 // Landing on it exactly leaves completion for the next one.

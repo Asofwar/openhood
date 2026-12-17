@@ -33,7 +33,8 @@ fn installed_imports_bind_to_rust_and_emit_a_trace() -> Result<()> {
         .arg(trace_file)
         .assert()
         .success()
-        .stdout(contains("Calls: 8"))
+        .stdout(contains("Calls: 10"))
+        .stdout(contains("World_SetUpdateLightRigsImpl"))
         .stdout(contains("StreamHost_WriteStringUTF8"))
         .stdout(contains("VideoRecorder_GetSettings"))
         .stdout(contains("VideoRecorder_GetStatus"));

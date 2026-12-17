@@ -74,7 +74,7 @@ pub(super) fn covers(
 }
 
 #[cfg(native_stubs)]
-fn saved_resource(package: &Package, key: Tgi) -> Result<Option<Cow<'_, [u8]>>> {
+pub(crate) fn saved_resource(package: &Package, key: Tgi) -> Result<Option<Cow<'_, [u8]>>> {
     let mut entries = package.entries().iter().filter(|entry| entry.tgi == key);
     let Some(entry) = entries.next() else {
         return Ok(None);

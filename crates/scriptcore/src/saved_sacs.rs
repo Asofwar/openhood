@@ -10,7 +10,10 @@ use oh_formats::save_native::sacs::{Driver, GraphDefinitions};
 use crate::saved_event_queues::{Event, SavedEventQueue};
 
 mod clip_names;
+mod props;
 mod request;
+#[cfg(native_stubs)]
+pub(super) use props::Scene;
 #[cfg(any(native_stubs, test))]
 pub(super) use request::TrackChange;
 pub(super) use request::{Bridge, Frame};
@@ -62,15 +65,26 @@ pub(crate) struct ActiveClip {
     pub mask: Option<Tgi>,
 }
 
+#[cfg(any(native_stubs, test))]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Parameter {
+    Unopened,
+    Hash(u32),
+    Text(String),
+}
+
 /// Owned driver with independent live bindings and shared graph declarations.
 pub(crate) struct SavedDriver {
     actors: BTreeMap<u32, request::Playback>,
+    walkers: Vec<u32>,
     selected_actor: u32,
     source: DriverSource,
     graph: Arc<GraphDefinitions>,
     bindings: BTreeMap<u32, u64>,
+    owned_props: BTreeSet<u32>,
     mirrored: BTreeSet<u32>,
     parameters: BTreeMap<u32, u32>,
+    parameter_order: Vec<u32>,
     text_parameters: BTreeMap<u32, String>,
     event_queue: Option<Arc<SavedEventQueue>>,
     filters: Vec<EventFilter>,
@@ -91,21 +105,31 @@ impl SavedDriver {
         );
 
         let mut parameters = BTreeMap::new();
+        let mut parameter_order = Vec::new();
         for &(name, value) in &saved.parameters {
-            if graph.parameters.contains_key(&name) {
-                parameters.insert(name, value);
+            if graph.parameters.contains_key(&name) && parameters.insert(name, value).is_none() {
+                parameter_order.push(name);
             }
         }
         let mut text_parameters = BTreeMap::new();
         for (name, units) in &saved.text_parameters {
             if graph.parameters.contains_key(name) {
-                parameters.insert(*name, text_number(units)?);
+                if parameters.insert(*name, text_number(units)?).is_none() {
+                    parameter_order.push(*name);
+                }
                 text_parameters.insert(*name, clip_names::decode(units)?);
             }
         }
         Ok(Self {
             actors: BTreeMap::new(),
+            walkers: saved.actors.iter().map(|a| a.name).collect(),
             selected_actor: saved.selected_actor,
+            owned_props: saved
+                .actors
+                .iter()
+                .filter(|actor| actor.object != 0 && actor.version & 1 != 0)
+                .map(|actor| actor.name)
+                .collect(),
             mirrored: saved
                 .actors
                 .iter()
@@ -116,6 +140,7 @@ impl SavedDriver {
             graph,
             bindings,
             parameters,
+            parameter_order,
             text_parameters,
             event_queue: None,
             filters: Vec::new(),
@@ -136,6 +161,7 @@ impl SavedDriver {
     pub(crate) fn new_runtime(key: Tgi, graph: Arc<GraphDefinitions>, priority: i32) -> Self {
         Self {
             actors: BTreeMap::new(),
+            walkers: Vec::new(),
             selected_actor: 0,
             source: DriverSource::Runtime {
                 key,
@@ -150,8 +176,10 @@ impl SavedDriver {
             },
             graph,
             bindings: BTreeMap::new(),
+            owned_props: BTreeSet::new(),
             mirrored: BTreeSet::new(),
             parameters: BTreeMap::new(),
+            parameter_order: Vec::new(),
             text_parameters: BTreeMap::new(),
             event_queue: None,
             filters: Vec::new(),
@@ -184,6 +212,9 @@ impl SavedDriver {
         // A direct entry resets its own playback. Other actors still need
         // the full decision pass to arbitrate changes to their tracks.
         if self.actors.keys().any(|&other| other != actor) {
+            return None;
+        }
+        if self.owned_props.contains(&actor) {
             return None;
         }
         let (key, first) = match &self.source {
@@ -298,6 +329,7 @@ impl SavedDriver {
             .collect();
         if let DriverSource::Runtime { active, clips, .. } = &mut self.source {
             *active = Some(entry);
+            self.actors.remove(&entry.actor);
             *clips = started;
         }
         true
@@ -308,12 +340,37 @@ impl SavedDriver {
         self.graph.actors.contains(&name)
     }
 
+    /// Discard an optimized initial entry as well as the actor's ordinary
+    /// playback. A delayed pre-reset pose must not reclaim the same actor.
+    #[cfg(native_stubs)]
+    pub(crate) fn unbind_for_reset(&mut self, name: u32) -> Option<u64> {
+        if let DriverSource::Runtime {
+            pending,
+            active,
+            clips,
+            ..
+        } = &mut self.source
+        {
+            if pending.is_some_and(|entry| entry.actor == name) {
+                *pending = None;
+            }
+            if active.is_some_and(|entry| entry.actor == name) {
+                *active = None;
+                clips.clear();
+            }
+        }
+        self.set_actor(name, 0)
+    }
+
     /// Records the resolved object associated with a declared actor.
-    pub(crate) fn set_actor(&mut self, name: u32, object: u64) {
+    pub(crate) fn set_actor(&mut self, name: u32, object: u64) -> Option<u64> {
+        let mut retired = None;
         if self.has_actor(name) {
             if self.bindings.get(&name) != Some(&object) {
                 self.actors.remove(&name);
+                retired = self.release_role(name);
             }
+            self.remember_walker(name);
             self.bindings.insert(name, object);
             if let DriverSource::Saved(saved) = &mut self.source {
                 if let Some(actor) = saved.actors.iter_mut().find(|actor| actor.name == name) {
@@ -321,6 +378,38 @@ impl SavedDriver {
                 }
             }
         }
+        retired
+    }
+
+    fn open_parameter(&mut self, name: u32, value: u32) -> &mut u32 {
+        self.parameters.entry(name).or_insert_with(|| {
+            self.parameter_order.push(name);
+            value
+        })
+    }
+
+    #[cfg(any(native_stubs, test))]
+    pub(crate) fn parameter_name(&self, index: u32) -> Option<u32> {
+        self.parameter_order.get(index as usize).copied()
+    }
+
+    #[cfg(any(native_stubs, test))]
+    pub(crate) fn parameter_value(&self, hash: u32) -> Parameter {
+        let Some(&key) = self.parameters.get(&hash) else {
+            return Parameter::Unopened;
+        };
+        if let Some(value) = self.text_parameters.get(&hash) {
+            return Parameter::Text(value.clone());
+        }
+        Parameter::Hash(if key == 0 {
+            self.graph
+                .parameters
+                .get(&hash)
+                .copied()
+                .unwrap_or_default()
+        } else {
+            key
+        })
     }
 
     /// Reads a numeric parameter and materializes its declared slot as needed.
@@ -328,7 +417,7 @@ impl SavedDriver {
         let Some(&default) = self.graph.parameters.get(&name) else {
             return 0;
         };
-        let value = self.parameters.entry(name).or_insert(0);
+        let value = self.open_parameter(name, 0);
         match *value {
             0 => default,
             value => value,
@@ -338,7 +427,7 @@ impl SavedDriver {
     /// Updates a declared parameter, replacing its textual state.
     pub(crate) fn set_param(&mut self, name: u32, value: u32) {
         if self.graph.parameters.contains_key(&name) {
-            self.parameters.insert(name, value);
+            *self.open_parameter(name, value) = value;
             self.text_parameters.remove(&name);
             if let DriverSource::Saved(saved) = &mut self.source {
                 saved
@@ -498,6 +587,27 @@ mod tests {
             text_parameters: vec![(11, "Name (0x2b4)".encode_utf16().collect())],
         };
         SavedDriver::new(saved, graph)
+    }
+
+    #[test]
+    #[cfg(native_stubs)]
+    fn persisted_driver_includes_rebound_actors_and_replaced_parameters() -> Result<()> {
+        use oh_formats::save_native::{sacs, write, NativePayload};
+        let mut driver = fixture()?;
+        let _ = driver.set_actor(23, 925);
+        driver.set_param(11, 58);
+        let state = driver.persisted(|_| None).unwrap();
+        let bytes = write::driver(&state)?;
+        let read = sacs::parse_driver(NativePayload {
+            type_id: sacs::DRIVER_TYPE,
+            bytes: &bytes,
+        })?;
+        assert_eq!(read, state);
+        assert_eq!(read.actors[1].object, 925);
+        assert!(read.parameters.contains(&(11, 58)));
+        assert!(read.parameters.contains(&(15, 79)));
+        assert!(read.text_parameters.is_empty());
+        Ok(())
     }
 
     #[test]
@@ -957,6 +1067,21 @@ mod tests {
         assert!(old.upgrade().is_none());
         driver.attach_queue(None);
         assert!(!driver.queue_valid());
+        Ok(())
+    }
+
+    #[test]
+    fn parameter_read_order_survives_replacement_and_missing_slots() -> Result<()> {
+        let mut d = fixture()?;
+        let index = d.num_params();
+        assert_eq!(d.parameter_value(13), Parameter::Unopened);
+        d.set_param(13, 25);
+        d.set_param_text(13, Some(&[65]))?;
+        assert_eq!(d.parameter_name(index), Some(13));
+        assert_eq!(d.parameter_value(13), Parameter::Text(String::from("A")));
+        d.set_param(13, 0);
+        assert_eq!(d.parameter_value(13), Parameter::Hash(14));
+        assert_eq!(d.num_params(), index + 1);
         Ok(())
     }
 

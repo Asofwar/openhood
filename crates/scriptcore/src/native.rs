@@ -8,6 +8,11 @@ use serde_json::Value;
 
 use crate::{TraceFilter, TraceWriter};
 
+pub(crate) mod cas;
+pub(crate) mod delegate;
+pub(crate) mod safearray;
+pub(crate) mod variant;
+
 static TRACE: OnceLock<Option<TraceWriter<File>>> = OnceLock::new();
 static TRACE_ERROR: OnceLock<()> = OnceLock::new();
 const MAX_TRACE_STRING: usize = 4096;
@@ -49,12 +54,19 @@ impl Services {
             .unwrap_or_default()
     }
 
+    pub(super) fn social_state(&self) -> u32 {
+        self.status().social_state
+    }
+
     pub(super) fn is_logged_in(&self) -> i8 {
         let status = self.status();
         i8::from(status.social_state == 8 && status.session_usable != 0)
     }
 
     pub(super) fn recording_status(&self) -> u32 {
+        if let Some(status) = crate::recording::status() {
+            return status;
+        }
         match self.status().recorder_state {
             state @ 1..=4 => state,
             _ => 0,
@@ -90,6 +102,13 @@ pub(super) fn record_native_call(
     }
 }
 
+pub(crate) fn tracing(class: &str, function: &str) -> bool {
+    TRACE
+        .get()
+        .and_then(Option::as_ref)
+        .is_some_and(|writer| writer.matches(class, function))
+}
+
 pub(super) fn vector3_argument(bytes: [u8; 12]) -> Value {
     serde_json::json!(read_vector3(bytes))
 }
@@ -113,6 +132,25 @@ pub(super) fn read_vector3(bytes: [u8; 12]) -> [f32; 3] {
                 .expect("vector component"),
         )
     })
+}
+
+/// # Safety
+/// A non-null pointer refers to a managed PathData passed by reference.
+/// The alignment holes before the object ID and after the vector may be uninitialized.
+pub(super) unsafe fn set_route_path_data(handle: u32, data: *mut core::ffi::c_void) {
+    if data.is_null() {
+        return;
+    }
+    let words = data.cast::<u32>();
+    // SAFETY: read the fields individually so neither padding word is touched.
+    let (hash, owner, point) = unsafe {
+        (
+            words.read_unaligned(),
+            words.add(2).cast::<[u32; 2]>().read_unaligned(),
+            words.add(4).cast::<[f32; 3]>().read_unaligned(),
+        )
+    };
+    crate::saved_native_reader::set_path_data(handle, hash, owner, point);
 }
 
 pub(super) fn write_vector3(components: [f32; 3]) -> [u8; 12] {
@@ -216,14 +254,22 @@ pub(super) unsafe fn combo_box_generic(
 /// `UIManager_AddTriggerHookImpl` registers a named trigger for the window and mode.
 ///
 /// A non-null pointer must reference a NUL-terminated UTF-16 string owned by Mono.
-pub(super) unsafe fn add_trigger_hook(handle: u32, name: *const u16, mode: i32) -> u32 {
+pub(super) unsafe fn add_trigger_hook(
+    handle: u32,
+    name: *const u16,
+    mode: i32,
+    priority: i32,
+    modal: i32,
+) -> u32 {
     let name =
         unsafe { read_string(name, usize::MAX) }.map(|units| String::from_utf16_lossy(&units));
-    name.and_then(|name| crate::windows::add_trigger_hook(handle, &name, mode))
-        .unwrap_or_else(|| {
-            crate::saved_native_reader::record_initialization_stub("UIManager_AddTriggerHookImpl");
-            0
-        })
+    name.and_then(|name| {
+        crate::windows::add_trigger_hook(handle, &name, mode, priority, modal != 0)
+    })
+    .unwrap_or_else(|| {
+        crate::saved_native_reader::record_initialization_stub("UIManager_AddTriggerHookImpl");
+        0
+    })
 }
 
 /// Records the two event names passed to native car locomotion.
@@ -281,6 +327,15 @@ pub(crate) unsafe fn color_words(buffer: *const core::ffi::c_void) -> Option<[u3
     })
 }
 
+/// A color preset exposes four named channels. The managed caller may
+/// supply a prefix of those channels but there is no fifth property.
+pub(crate) unsafe fn tattoo_colors(buffer: *const core::ffi::c_void) -> Option<Vec<u32>> {
+    if buffer.is_null() || !(1..=4).contains(&unsafe { buffer.cast::<i32>().read_unaligned() }) {
+        return None;
+    }
+    unsafe { counted_array(buffer) }.flatten()
+}
+
 /// A missing hash list, like an invalid count, cannot define a slot goal.
 pub(crate) unsafe fn route_slot_hashes(buffer: *const core::ffi::c_void) -> Option<Vec<u32>> {
     unsafe { counted_array(buffer) }.flatten()
@@ -292,6 +347,23 @@ pub(crate) unsafe fn route_slot_hashes(buffer: *const core::ffi::c_void) -> Opti
 /// A non-null pointer must reference a count followed by that many packed u64s.
 pub(crate) unsafe fn object_ids(buffer: *const core::ffi::c_void) -> Option<Option<Vec<u64>>> {
     unsafe { counted_array(buffer) }
+}
+
+pub(crate) mod route_arrays;
+
+/// The spec count comes from whole groups of four words. Extra GUIDs and
+/// an incomplete tail do not produce new actors. Reject a short GUID array
+/// before mutating a route instead of indexing past the managed allocation.
+///
+/// # Safety
+/// Each non-null input must contain a signed count and its packed elements.
+pub(crate) unsafe fn route_members(
+    packed: *const core::ffi::c_void,
+    guids: *const core::ffi::c_void,
+) -> Option<Vec<oh_world::native_objects::vehicle::RouteMember>> {
+    let words = unsafe { counted_array::<u32>(packed) }?.unwrap_or_default();
+    let ids = unsafe { object_ids(guids) }?.unwrap_or_default();
+    route_arrays::companions(&words, &ids)
 }
 
 /// The matching managed marshaler allocates one i32 count followed by that many T values.
@@ -361,6 +433,12 @@ pub(crate) unsafe fn model_name_hash(pointer: *const u16) -> u32 {
     let Some(units) = (unsafe { read_string(pointer, usize::MAX) }) else {
         return 0;
     };
+    model_hash(units)
+}
+
+pub(crate) use model_hash as group_name_hash;
+
+pub(crate) fn model_hash(units: impl IntoIterator<Item = u16>) -> u32 {
     let hash = units.into_iter().fold(0x811c9dc5u32, |h, unit| {
         let lower = u8::try_from(unit).map_or(unit, |byte| u16::from(byte.to_ascii_lowercase()));
         h.wrapping_mul(0x01000193) ^ u32::from(lower)
@@ -497,6 +575,105 @@ pub(super) unsafe fn write_route_vector(
     i8::from(vector.is_some())
 }
 
+/// Read both values before touching either output. Inactive queries must
+/// preserve the caller's vectors, even when the object itself exists.
+///
+/// # Safety
+/// Each non-null output must be a writable three-float managed vector.
+pub(super) unsafe fn write_routing_motion(
+    guid: u64,
+    position: *mut core::ffi::c_void,
+    velocity: *mut core::ffi::c_void,
+) -> i8 {
+    let Some([point, speed]) = crate::saved_native_reader::routing_motion(guid) else {
+        return 0;
+    };
+    for (output, value) in [(position, point), (velocity, speed)] {
+        if !output.is_null() {
+            unsafe { output.cast::<[f32; 3]>().write_unaligned(value) };
+        }
+    }
+    1
+}
+
+/// In the supported release this query always copies the input point
+/// to the caller and reports that no displacement was necessary.
+/// The output, when present, is a writable managed Vector3.
+pub(super) unsafe fn place_destination_point(
+    input: [u8; 12],
+    output: *mut core::ffi::c_void,
+) -> i8 {
+    if !output.is_null() {
+        unsafe { output.cast::<[u8; 12]>().write_unaligned(input) };
+    }
+    0
+}
+
+pub(super) unsafe fn near_shore(id: u64, to: *mut core::ffi::c_void) -> i8 {
+    if to.is_null() {
+        return 0;
+    }
+    // SAFETY: The caller supplies a pointer to one Vector3, read only.
+    let end = unsafe { to.cast::<[f32; 3]>().read_unaligned() };
+    i8::from(crate::saved_native_reader::lot_queries::near_shore(id, end))
+}
+
+pub(super) unsafe fn nearby_swim(
+    start: [u8; 12],
+    distance: f32,
+    minimum: f32,
+    out: *mut core::ffi::c_void,
+) -> i8 {
+    let Some(p) = crate::saved_native_reader::lot_queries::nearby_swim(
+        read_vector3(start),
+        distance,
+        minimum,
+    ) else {
+        return 0;
+    };
+    if !out.is_null() {
+        // SAFETY: The import supplies writable storage for one Vector3.
+        unsafe { out.cast::<[f32; 3]>().write_unaligned(p) }
+    }
+    1
+}
+
+pub(super) unsafe fn nearest_swim(
+    start: [u8; 12],
+    land: *mut core::ffi::c_void,
+    water: *mut core::ffi::c_void,
+) -> i8 {
+    let Some([p, q]) = crate::saved_native_reader::lot_queries::nearest_swim(read_vector3(start))
+    else {
+        return 0;
+    };
+    for (out, point) in [(land, p), (water, q)] {
+        if !out.is_null() {
+            // SAFETY: each out argument is storage for a managed Vector3.
+            unsafe { out.cast::<[f32; 3]>().write_unaligned(point) }
+        }
+    }
+    1
+}
+
+/// The two output vectors remain untouched when the world has no matching rail.
+/// Non-null pointers are writable, possibly unaligned Vector3 buffers.
+pub(super) unsafe fn write_rail_pose(
+    owner: u64,
+    start: i32,
+    end: i32,
+    pos: *mut core::ffi::c_void,
+    dir: *mut core::ffi::c_void,
+) {
+    if let Some([p, d]) = crate::saved_native_reader::rail_pose(owner, start, end) {
+        for (out, value) in [(pos, p), (dir, d)] {
+            if !out.is_null() {
+                unsafe { out.cast::<[f32; 3]>().write_unaligned(value) }
+            }
+        }
+    }
+}
+
 /// `Route_GetDestPoint` returns true for a valid subpath and writes its
 /// endpoint if the output pointer is non-null. An unknown route or a route
 /// without a valid subpath returns false and leaves the output untouched.
@@ -574,6 +751,30 @@ pub(super) unsafe fn find_place_on_road(
     1
 }
 
+/// Non-null pointers must have room for two Vector2 values and a signed
+/// byte, respectively. Mono may pass unaligned or aliased output fields.
+pub(super) unsafe fn write_footprint_extents(
+    guid: u64,
+    name: u32,
+    min: *mut core::ffi::c_void,
+    max: *mut core::ffi::c_void,
+    level: *mut core::ffi::c_void,
+) -> i8 {
+    let Some(result) = crate::saved_native_reader::footprints::extents(guid, name) else {
+        return 0;
+    };
+    if !level.is_null() {
+        unsafe { level.cast::<i8>().write_unaligned(result.level) };
+    }
+    if !min.is_null() {
+        unsafe { min.cast::<[f32; 2]>().write_unaligned(result.min) };
+    }
+    if !max.is_null() {
+        unsafe { max.cast::<[f32; 2]>().write_unaligned(result.max) };
+    }
+    i8::from(result.found)
+}
+
 /// Writes the scoped saved location supported by the reader.
 ///
 /// Non-null pointers must be writable out parameters supplied by Mono.
@@ -626,6 +827,16 @@ pub(super) fn check_mounted_route_samples(handle: u32, alias: u32) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn destination_placement_copies_all_lanes_even_when_unchanged() {
+        let input = super::write_vector3([-0., 3., f32::from_bits(0x7fc0_1122)]);
+        let mut bytes = [0x55u8; 14];
+        let changed =
+            unsafe { super::place_destination_point(input, bytes[1..].as_mut_ptr().cast()) };
+        assert_eq!(changed, 0);
+        assert_eq!(&bytes[1..13], &input);
+        assert_eq!([bytes[0], bytes[13]], [0x55; 2]);
+    }
     use super::{model_name_hash, steering_label, wide_argument, wide_path, MAX_TRACE_STRING};
     use std::os::windows::ffi::OsStrExt;
 
@@ -673,6 +884,22 @@ mod tests {
     }
 
     #[test]
+    fn companion_buffers_keep_zero_slots_and_ignore_partial_specs() {
+        let words = [9u32, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+        let ids = [2u32, 0, 0, 0x1234, 0xabcd];
+        let decode = |ids: &[u32]| unsafe {
+            super::route_members(words.as_ptr().cast(), ids.as_ptr().cast())
+        };
+        let list = decode(&ids).unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].guid, 0);
+        assert_eq!(list[1].guid, 0xabcd_0000_1234);
+        assert_eq!(list[1].spec, [5, 6, 7, 8]);
+        assert!(decode(&[1, 2, 3]).is_none());
+        assert!(decode(&[u32::MAX]).is_none());
+    }
+
+    #[test]
     fn route_slot_hashes_keep_the_high_bit_and_the_input_order() {
         let values = [3_u32, u32::MAX, 0, 0x8000_0020];
         // SAFETY: each buffer contains the advertised number of elements.
@@ -706,6 +933,22 @@ mod tests {
             assert_eq!(super::route_rooms(std::ptr::null()), Some(None));
             assert_eq!(super::route_rooms([-1_i32].as_ptr().cast()), None);
         }
+    }
+
+    #[test]
+    fn inactive_motion_preserves_both_vector_outputs() {
+        let mut p = [9u8; 13];
+        let mut v = [1u8; 13];
+        let ok = unsafe {
+            super::write_routing_motion(
+                0,
+                p.as_mut_ptr().add(1).cast(),
+                v.as_mut_ptr().add(1).cast(),
+            )
+        };
+        assert_eq!(ok, 0);
+        assert_eq!(p, [9; 13]);
+        assert_eq!(v, [1; 13]);
     }
 
     #[test]

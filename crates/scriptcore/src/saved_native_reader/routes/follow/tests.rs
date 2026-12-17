@@ -48,6 +48,47 @@ pub(in crate::saved_native_reader::routes) fn mounted(
     assert!(stop(reader, handle, 0));
     assert!(stop(reader, alias, 1));
     super::super::obstruction::tests::moving(reader, guid);
+    let before = &reader.routes.followers[&guid];
+    let run = before.run;
+    let distance = before.motion.distance();
+    let old_paths = Arc::clone(&before.paths);
+    let mut changed = spec;
+    changed[0] = 17;
+    let companion = RouteMember {
+        guid: 0,
+        spec: [8, 0, 0, 0],
+    };
+    update_members(reader, alias, changed, vec![companion]).unwrap();
+    assert_eq!(
+        reader
+            .world
+            .vehicle_route_settings(guid)
+            .unwrap()
+            .group
+            .members,
+        [companion]
+    );
+    update_spec(reader, alias, changed).unwrap();
+    assert!(reader
+        .world
+        .vehicle_route_settings(guid)
+        .unwrap()
+        .group
+        .members
+        .is_empty());
+    let after = &reader.routes.followers[&guid];
+    assert_eq!(after.run, run);
+    assert_eq!(after.motion.distance(), distance);
+    assert!(Arc::ptr_eq(&old_paths, &after.paths));
+    assert_eq!(after.animation.spec()[0], 17);
+    assert_eq!(
+        reader
+            .world
+            .vehicle_route_settings(guid)
+            .unwrap()
+            .animation_spec[0],
+        17
+    );
     let follower = &reader.routes.followers[&guid];
     assert_eq!(follower.body, Body::Bicycle);
     let settings = reader.world.vehicle_route_settings(guid).unwrap();

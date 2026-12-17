@@ -637,7 +637,7 @@ fn a_scene_wheel_event_carries_the_signed_delta_without_generating_a_click() {
     };
     let packets = std::mem::take(&mut lock(&windows).input.queue);
     for packet in packets {
-        router.pointer(packet);
+        router.dispatch(packet);
     }
     assert_eq!(events.take(), [(9, scene, -60, -60, 1)]);
     assert_eq!(router.slot(0).focus, None);

@@ -10,6 +10,14 @@ type ResultSink = extern "system" fn(*mut c_void, u64, u64, u32, u32) -> i32;
 static SINK: OnceLock<ResultSink> = OnceLock::new();
 static PRODUCER: RwLock<Option<PhotoProducerV1>> = RwLock::new(None);
 
+/// The result sink boxes a ResourceKey on the waiting P/Invoke stack.
+pub(crate) fn deliver_key(callback: *mut c_void, caller: u64, key: oh_dbpf::Tgi) -> bool {
+    !callback.is_null()
+        && SINK
+            .get()
+            .is_some_and(|sink| sink(callback, caller, key.instance, key.type_id, key.group) == 1)
+}
+
 #[no_mangle]
 pub extern "system" fn oh_enable_photo_results_v1(sink: Option<ResultSink>) -> i32 {
     i32::from(sink.is_some_and(|sink| SINK.set(sink).is_ok()))

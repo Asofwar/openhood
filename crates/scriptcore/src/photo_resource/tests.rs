@@ -15,6 +15,16 @@ fn fixture() -> Vec<u8> {
 }
 
 #[test]
+fn wide_picture_keeps_the_final_two_by_one_level() -> Result<()> {
+    let data = encode_image(&vec![255; 512 * 256 * 4], [512, 256])?;
+    let dds = texture::parse(&data)?;
+    assert_eq!(dds.mips()[8].dimensions(), (2, 1));
+    assert_eq!(dds.mips()[9].dimensions(), (1, 1));
+    assert_eq!(dds.to_rgba8(9)?, vec![255; 4]);
+    Ok(())
+}
+
+#[test]
 fn photo_roundtrip_preserves_orientation_and_every_level() -> Result<()> {
     let data = encode(&fixture())?;
     assert_eq!(data.len(), 174_904);

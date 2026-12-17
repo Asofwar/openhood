@@ -1,4 +1,4 @@
-//! Integer tile search on an ordinary lot.
+//! Integer tile search on a lot, including a stationary houseboat deck.
 
 use super::{Search, Unsupported};
 
@@ -6,6 +6,7 @@ pub(super) struct LotSearch {
     offsets: Search,
     pub(super) origin: [i32; 2],
     size: [i32; 2],
+    border: i32,
     scale: i32,
     outside: u32,
 }
@@ -14,6 +15,7 @@ impl LotSearch {
     /// Use the inset anchor for offsets and the original point for distances.
     pub(super) fn new(
         [x, z]: [f32; 2],
+        [cx, cz]: [f32; 2],
         size: [u32; 2],
         direction: i32,
         initial: i32,
@@ -26,7 +28,7 @@ impl LotSearch {
         }
         let side = size[0].max(size[1]);
         let size = size.map(|n| n as i32);
-        let offsets = Search::new([x, 0., z], direction, initial.max(0) & 7, radius, side)?;
+        let offsets = Search::new([cx, 0., cz], direction, initial.max(0) & 7, radius, side)?;
         Ok(Self {
             offsets,
             origin: [
@@ -34,9 +36,20 @@ impl LotSearch {
                 (z as i32).clamp(1, size[1] - 2),
             ],
             size,
+            border: 0,
             scale,
             outside: 0,
         })
+    }
+
+    /// The first tile has an extra inset beyond the unplayable outer ring.
+    /// Apply the upper limit first: on a four-wide deck the result is 2.
+    pub(super) fn on_houseboat(mut self) -> Self {
+        self.border = 1;
+        for (origin, side) in self.origin.iter_mut().zip(self.size) {
+            *origin = (*origin).min(side - 3).max(2);
+        }
+        self
     }
 }
 
@@ -56,7 +69,9 @@ impl Iterator for LotSearch {
             }
             let x = self.origin[0] + i;
             let z = self.origin[1] + j;
-            if !(0..width).contains(&x) || !(0..depth).contains(&z) {
+            if !(self.border..width - self.border).contains(&x)
+                || !(self.border..depth - self.border).contains(&z)
+            {
                 self.outside += 1;
                 continue;
             }
@@ -139,7 +154,7 @@ mod tests {
     #[test]
     fn radius_uses_the_corner_and_the_unclamped_fractional_start() {
         let search = |radius| {
-            LotSearch::new([0.75, 2.], [6, 5], -1, -1, 1, radius)
+            LotSearch::new([0.75, 2.], [0.75, 2.], [6, 5], -1, -1, 1, radius)
                 .unwrap()
                 .collect::<Vec<_>>()
         };
@@ -150,7 +165,7 @@ mod tests {
 
     #[test]
     fn the_anchor_is_inset_but_the_rest_of_the_lot_is_reachable() {
-        let mut search = LotSearch::new([6., 0.1], [6, 5], -1, -1, 1, f32::MAX).unwrap();
+        let mut search = LotSearch::new([6., 0.1], [6., 0.1], [6, 5], -1, -1, 1, f32::MAX).unwrap();
         assert_eq!(search.origin, [4, 1]);
         assert_eq!(
             search.by_ref().take(4).collect::<Vec<_>>(),
@@ -160,13 +175,38 @@ mod tests {
     }
 
     #[test]
+    fn a_houseboat_starts_two_cells_in_and_can_use_the_entire_inner_deck() {
+        let deck = |start| {
+            LotSearch::new(start, start, [6, 4], -1, -1, 1, f32::MAX)
+                .unwrap()
+                .on_houseboat()
+        };
+        assert_eq!(deck([6., 4.]).origin, [3, 2]);
+        let mut search = deck([0., 0.]);
+        assert_eq!(search.origin, [2, 2]);
+        assert_eq!(search.next(), Some([2, 2]));
+        let mut rest = search.collect::<Vec<_>>();
+        rest.sort_unstable();
+        assert_eq!(
+            rest,
+            [[1, 1], [1, 2], [2, 1], [3, 1], [3, 2], [4, 1], [4, 2]]
+        );
+        // A ray raised at the far edge can still return to the near edge.
+        let ray = LotSearch::new([6., 0.], [6., 0.], [6, 4], 0, -1, 1, f32::MAX)
+            .unwrap()
+            .on_houseboat()
+            .collect::<Vec<_>>();
+        assert_eq!(ray, [[3, 2], [4, 2], [2, 2], [1, 2]]);
+    }
+
+    #[test]
     fn rays_alternate_at_the_requested_step_past_the_shorter_edge() {
-        let search = LotSearch::new([2., 2.], [10, 6], 0, -1, 2, 1_000_001.).unwrap();
+        let search = LotSearch::new([2., 2.], [2., 2.], [10, 6], 0, -1, 2, 1_000_001.).unwrap();
         assert_eq!(
             search.collect::<Vec<_>>(),
             [[2, 2], [4, 2], [0, 2], [6, 2], [8, 2]]
         );
-        assert!(LotSearch::new([2., 2.], [10, 6], 0, -1, 0, 10.).is_err());
+        assert!(LotSearch::new([2., 2.], [2., 2.], [10, 6], 0, -1, 0, 10.).is_err());
     }
 
     #[test]

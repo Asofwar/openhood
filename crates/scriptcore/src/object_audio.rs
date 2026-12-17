@@ -50,6 +50,7 @@ pub(crate) struct Resident {
 }
 
 struct Samples {
+    looped: bool,
     clips: Vec<ResidentPcm>,
     deck: Mutex<Deck>,
     /// Mix groups whose gain, pause and stop reach the event's voices.
@@ -157,6 +158,9 @@ impl Resident {
         handle: u32,
     ) {
         sounds.limit_voices(owner, handle, self.polyphony);
+        if self.playlist || self.samples.looped {
+            sounds.set_continuing(owner, handle);
+        }
         if self.playlist {
             sounds.set_playlist(owner, handle);
         }
@@ -441,9 +445,17 @@ fn slider_gain(level: Option<i32>, mute: Option<i32>) -> f32 {
 /// A unique integer entry of the `[Options]` section of `Options.ini`
 /// within `valid`.
 fn profile_option(name: &[u8], valid: std::ops::RangeInclusive<i32>) -> Option<i32> {
+    #[cfg(native_stubs)]
+    let applied = crate::device_config::read_profile()?;
+    #[cfg(native_stubs)]
+    let data = applied.as_bytes();
+    #[cfg(not(native_stubs))]
     let profile = std::env::var_os("OPENHOOD_USER_DIR")?;
-    let data = std::fs::read(std::path::Path::new(&profile).join("Options.ini")).ok()?;
-    let data = data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&data);
+    #[cfg(not(native_stubs))]
+    let bytes = std::fs::read(std::path::Path::new(&profile).join("Options.ini")).ok()?;
+    #[cfg(not(native_stubs))]
+    let data = bytes.as_slice();
+    let data = data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(data);
     let mut in_options = false;
     let mut quality = None;
     for line in data.split(|b| *b == b'\n') {
@@ -655,8 +667,41 @@ fn resident_source(vfs: &Vfs, descriptor: Tgi, tuning: &audio_tuning::Tuning) ->
             .context("invalid resident PCM")?,
         );
     }
+    event_voice(vfs, descriptor, tuning, clips, gain, spatial)
+}
+
+#[cfg(native_stubs)]
+pub(super) fn music(vfs: &Vfs, clip: ResidentPcm) -> Result<Resident> {
+    let EventStream::Present(resource) = event_stream(vfs, "base_mp3")? else {
+        anyhow::bail!("missing music event");
+    };
+    let descriptor = resource.tgi();
+    let tuning = inherited(vfs, descriptor)?.context("invalid music event")?;
+    if let Some(required) = tuning.minimum_quality {
+        anyhow::ensure!(
+            mixer_quality().is_some_and(|current| current >= required),
+            "music event rejected"
+        );
+    }
+    let gain = tuning.gain.unwrap_or(1.);
+    anyhow::ensure!(gain >= 0. && gain.is_finite(), "invalid music gain");
+    match event_voice(vfs, descriptor, &tuning, vec![clip], gain, None)? {
+        Source::Resident(voice) => Ok(voice),
+        _ => anyhow::bail!("invalid music voice"),
+    }
+}
+
+fn event_voice(
+    vfs: &Vfs,
+    descriptor: Tgi,
+    tuning: &audio_tuning::Tuning,
+    clips: Vec<ResidentPcm>,
+    gain: f32,
+    spatial: Option<oh_audio::Spatial>,
+) -> Result<Source> {
     Ok(Source::Resident(Resident {
         samples: Arc::new(Samples {
+            looped: tuning.out_of_range.unwrap_or(false),
             deck: Mutex::new(Deck::new(clips.len(), descriptor.instance)),
             clips,
             groups: tuning.groups.clone().unwrap_or_default(),

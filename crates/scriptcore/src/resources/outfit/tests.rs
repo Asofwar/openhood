@@ -7,6 +7,36 @@ extern "system" {
 }
 
 #[test]
+fn dump_visits_both_channels_in_atlas_order_and_ignores_stale_handles() {
+    let key = |instance| Tgi {
+        type_id: types::TXTC,
+        group: 0,
+        instance,
+    };
+    let parts = [1, 2].map(|instance| Tgi {
+        type_id: types::CASP,
+        ..key(instance)
+    });
+    let mut data = parsed(0x2410, &parts);
+    data.parts[0].material_pairs = vec![[None, None]; 6];
+    data.parts[0].material_pairs[1] = [Some(key(5)), Some(key(6))];
+    data.parts[0].material_pairs[4] = [None, Some(key(5))];
+    data.parts[0].material_pairs[5] = [Some(key(99)), None];
+    data.parts[1].material_pairs = vec![[Some(key(2)), None]];
+    let h = resources::register_sim_outfit(data, None);
+    let mut seen = Vec::new();
+    visit_materials(h, |slot, atlas, channel, k| {
+        seen.push((slot, atlas, channel, k.instance))
+    });
+    assert_eq!(
+        seen,
+        [(0, 1, 0, 5), (0, 1, 1, 6), (0, 4, 1, 5), (1, 0, 0, 2)]
+    );
+    resources::sim_outfit_free(h);
+    visit_materials(h, |_, _, _, _| panic!("stale handle"));
+}
+
+#[test]
 fn sim_outfit_morph_writes_preserve_bits_and_other_channels_until_release() {
     let mut data = parsed(0x2410, &[]);
     data.appearance.body_weights = Some([0.25, 0.5, 0.75]);

@@ -1,18 +1,18 @@
 //! Room-marker seeds of the kinds OpenHood models, keyed by kind, lot and source object.
 //!
-//! Kind 2 marks black-light rooms and kind 3 public rooms. Both keep the
+//! Fog, tomb, black-light, public and strobe markers each keep their own
 //! sorted list of distinct non-zero rooms that the seeds lie in.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 
 #[derive(Default)]
 pub(crate) struct RoomMarkers {
     lots: HashMap<(u32, u64), LotMarkers>,
-    unresolved: HashSet<(u32, u64)>,
 }
 
 /// Seed kinds with a modelled room list.
-pub(crate) const MODELLED_KINDS: [u32; 2] = [2, 3];
+#[cfg(native_stubs)]
+pub(crate) const MODELLED_KINDS: [u32; 5] = [0, 1, 2, 3, 4];
 
 #[derive(Default)]
 struct LotMarkers {
@@ -37,6 +37,18 @@ impl LotMarkers {
 }
 
 impl RoomMarkers {
+    #[cfg(native_stubs)]
+    pub(crate) fn clear_building(&mut self, id: u64, owners: &BTreeSet<u64>) {
+        self.lots.retain(|&(_, lot), markers| {
+            if lot == id {
+                return false;
+            }
+            markers.seeds.retain(|owner, _| !owners.contains(owner));
+            markers.refresh();
+            !markers.seeds.is_empty()
+        });
+    }
+
     /// Adds or moves a seed. The result is the changed, sorted list of marked rooms.
     pub(crate) fn set(
         &mut self,
@@ -53,37 +65,34 @@ impl RoomMarkers {
     }
 
     /// Removes a seed. The result is the changed, sorted list of marked rooms.
+    #[cfg(test)]
     pub(crate) fn clear(&mut self, kind: u32, lot: u64, object: u64) -> Option<&BTreeSet<i16>> {
         let markers = self.lots.get_mut(&(kind, lot))?;
         markers.seeds.remove(&object)?;
         markers.refresh()
     }
 
-    /// Records a seed whose lot or room could not be reconstructed.
-    pub(crate) fn record_unresolved(&mut self, kind: u32, object: u64) {
-        self.unresolved.insert((kind, object));
-    }
-
     /// Sorted marked rooms of one kind on a lot.
-    #[cfg(test)]
     pub(crate) fn rooms(&self, kind: u32, lot: u64) -> Option<&BTreeSet<i16>> {
         self.lots.get(&(kind, lot)).map(|markers| &markers.rooms)
     }
 
-    /// Reports whether a clear could succeed on the original seed map without a resolved lot.
-    pub(crate) fn clear_needs_location(&self, kind: u32, object: u64, lot_known: bool) -> bool {
-        self.unresolved.contains(&(kind, object))
-            || !lot_known
-                && self.lots.iter().any(|(&(seeds_kind, _), lot)| {
-                    seeds_kind == kind && lot.seeds.contains_key(&object)
-                })
+    /// Strobe delays belong to the former room of a removed seed.
+    pub(crate) fn remove_scene_seed(&mut self, kind: u32, object: u64) -> Option<(u64, i16)> {
+        for (&(k, lot), markers) in &mut self.lots {
+            if k == kind {
+                if let Some(room) = markers.seeds.remove(&object) {
+                    markers.refresh();
+                    return Some((lot, room));
+                }
+            }
+        }
+        None
     }
 
-    /// Any modelled kind still holds a seed of the object that its teardown would clear.
-    pub(crate) fn needs_teardown(&self, object: u64) -> bool {
-        MODELLED_KINDS
-            .iter()
-            .any(|&kind| self.clear_needs_location(kind, object, false))
+    #[cfg(native_stubs)]
+    pub(crate) fn remove_lot(&mut self, lot: u64) {
+        self.lots.retain(|(_, owner), _| *owner != lot);
     }
 }
 
@@ -109,17 +118,14 @@ mod tests {
     }
 
     #[test]
-    fn requires_evidence_for_objects_with_a_previous_seed() {
+    fn removing_an_owner_uses_the_previous_lot_and_keeps_other_kinds() {
         let mut markers = RoomMarkers::default();
-        assert!(!markers.clear_needs_location(2, 1, false));
         markers.set(2, 7, 1, 3);
-        assert!(markers.clear_needs_location(2, 1, false));
-        assert!(!markers.clear_needs_location(2, 1, true));
-        markers.record_unresolved(2, 2);
-        assert!(markers.clear_needs_location(2, 2, false));
-        assert!(markers.clear_needs_location(2, 2, true));
-        assert!(!markers.clear_needs_location(3, 1, false));
-        assert!(markers.needs_teardown(1));
+        markers.set(3, 7, 1, 5);
+        assert_eq!(markers.remove_scene_seed(2, 1), Some((7, 3)));
+        assert_eq!(markers.remove_scene_seed(2, 1), None);
+        assert_eq!(markers.rooms(2, 7), Some(&BTreeSet::new()));
+        assert_eq!(markers.rooms(3, 7), Some(&BTreeSet::from([5])));
     }
 
     #[test]

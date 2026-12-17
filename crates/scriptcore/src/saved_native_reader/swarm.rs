@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::{Arc, LazyLock, Mutex},
 };
 
@@ -10,14 +10,19 @@ use oh_world::{
     particles::{ParticlePose, ParticleRandom},
 };
 pub(super) mod attachment;
+mod beam;
 mod emitter;
 mod graph;
 #[cfg(test)]
 mod installed_slots;
 mod meta;
+mod model;
+pub(crate) mod parameters;
 mod ribbon;
 mod sequence;
 mod surface;
+pub(crate) mod target;
+pub(crate) mod textures;
 mod trace;
 
 use oh_world::native_objects::{
@@ -114,17 +119,37 @@ pub(crate) fn set_frame(guid: u64, position: [f32; 3], forward: [f32; 3], up: [f
 }
 
 pub(crate) fn set_color_scale(guid: u64, scale: [f32; 3]) -> i8 {
+    parameters::color_scale(guid, scale)
+}
+
+pub(crate) fn set_pick_overrider(guid: u64, target: u64) -> i8 {
     let Ok(mut readers) = READERS.lock() else {
         return 0;
     };
     let Some(reader) = readers.active.as_mut() else {
         return 0;
     };
-    if reader.world.set_effect_color_scale(guid, scale).is_some() {
+    if reader
+        .world
+        .set_effect_pick_overrider(guid, target)
+        .is_some()
+    {
         return 1;
     }
-    mark_unrestored(reader, guid, "Swarm_SetEffectColorScale");
+    mark_unrestored(reader, guid, "Swarm_SetPickOverriderId");
     0
+}
+
+/// Resolve a single hop against the current scene before locking the window.
+pub(crate) fn pick_override(guid: u64) -> Option<(u64, bool)> {
+    let readers = READERS.lock().ok()?;
+    let world = &readers.active.as_ref()?.world;
+    let target = world.effect(guid)?.pick_overrider;
+    if target == 0 {
+        return None;
+    }
+    let object = world.get(world.handle_for_guid(target)?)?;
+    Some((target, object.spatial.sim))
 }
 
 pub(crate) fn set_auto_destroy(guid: u64, enabled: bool) {
@@ -138,8 +163,27 @@ pub(crate) fn set_auto_destroy(guid: u64, enabled: bool) {
         mark_unrestored(reader, guid, "Swarm_SetAutoDestroy");
         return;
     };
+    if let Some(block) = reader.particle_scene.parameters.get_mut(&guid) {
+        block.stop_on_hide = enabled;
+    }
     if let Some(instance) = reader.particle_scene.instances.get_mut(&guid) {
         instance.sync_auto_destroy(effect, &mut reader.sounds);
+    }
+}
+
+pub(crate) fn set_never_hide(guid: u64, enabled: bool) {
+    let Ok(mut readers) = READERS.lock() else {
+        return;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return;
+    };
+    let Some(effect) = reader.world.set_effect_never_hide(guid, enabled) else {
+        mark_unrestored(reader, guid, "Swarm_SetNeverHide");
+        return;
+    };
+    if let Some(instance) = reader.particle_scene.instances.get_mut(&guid) {
+        instance.apply_visibility(effect, &mut reader.sounds);
     }
 }
 
@@ -188,7 +232,13 @@ pub(crate) fn transition(guid: u64, command: EffectCommand) -> i8 {
                     if pending.is_some() {
                         instance.attachment = pending;
                     }
-                    instance.sync_auto_destroy(effect, &mut reader.sounds);
+                    let stop_on_hide = effect.auto_destroy
+                        || reader
+                            .particle_scene
+                            .parameters
+                            .get(&guid)
+                            .is_some_and(|p| p.stop_on_hide);
+                    instance.sync_hide_latch(effect, stop_on_hide, &mut reader.sounds);
                 }
             }
             if let Err(error) = result {
@@ -220,8 +270,17 @@ struct Instance {
 
 impl Instance {
     fn sync_auto_destroy(&mut self, effect: &Effect, mixer: &mut oh_audio::ObjectSounds) {
+        self.sync_hide_latch(effect, effect.auto_destroy, mixer);
+    }
+
+    fn sync_hide_latch(
+        &mut self,
+        effect: &Effect,
+        latch: bool,
+        mixer: &mut oh_audio::ObjectSounds,
+    ) {
         self.apply_visibility(effect, mixer);
-        if effect.auto_destroy && self.runtime.accepts_parameters() {
+        if latch && self.runtime.accepts_parameters() {
             // Parameter 5 latches on the visual even if the component is later reset.
             self.stop_on_hide = Some(effect.hide_events());
             if effect.hidden {
@@ -250,6 +309,12 @@ pub(super) struct Scene {
     traced: std::sync::OnceLock<()>,
     view: Option<graph::View>,
     instances: BTreeMap<u64, Instance>,
+    textures: BTreeMap<u64, textures::Overrides>,
+    parameters: BTreeMap<u64, parameters::Block>,
+    /// The privacy material is a scene operation. It uses neither a particle
+    /// image nor an emitter's lifetime, and stays active during asset loads.
+    mosaics: BTreeSet<u64>,
+    targets: BTreeMap<u64, target::Target>,
     failed_starts: HashMap<u64, String>,
     sources: Sources,
     buildings: HashMap<u64, Option<Arc<surface::Building>>>,
@@ -347,6 +412,17 @@ impl Scene {
         if name.is_empty() {
             return Ok(());
         }
+        if name.eq_ignore_ascii_case("simcensorfx") {
+            match command {
+                EffectCommand::Start { .. } => {
+                    self.mosaics.insert(guid);
+                }
+                EffectCommand::Stop { .. } => {
+                    self.mosaics.remove(&guid);
+                }
+            }
+            return Ok(());
+        }
         match command {
             EffectCommand::Start {
                 transition: 0,
@@ -362,7 +438,13 @@ impl Scene {
                 {
                     use graph::Host;
                     let source = host.effect(name)?.context("missing Swarm effect")?;
-                    let runtime = graph::Graph::new(source, &mut host)?;
+                    let mut runtime = graph::Graph::new(source, &mut host)?;
+                    if let Some(block) = self.parameters.get(&guid) {
+                        block.apply(&mut runtime);
+                    }
+                    if let Some(frame) = self.targets.get(&guid).and_then(|target| target.frame) {
+                        runtime.set_target(frame);
+                    }
                     slot.insert(Instance {
                         runtime,
                         attachment: None,
@@ -376,6 +458,9 @@ impl Scene {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     instance.runtime.start(mixer, pose, &mut random)?;
+                }
+                if let Some(params) = self.textures.get_mut(&guid) {
+                    params.start();
                 }
                 self.failed_starts.remove(&guid);
             }
@@ -434,6 +519,10 @@ impl Scene {
             instance.runtime.stop(true, mixer);
         }
         self.failed_starts.remove(&guid);
+        self.textures.remove(&guid);
+        self.parameters.remove(&guid);
+        self.mosaics.remove(&guid);
+        self.targets.remove(&guid);
     }
 
     pub(super) fn advance(
@@ -475,7 +564,13 @@ impl Scene {
                     instance.frame_error = error;
                 }
             }
-            instance.detached.is_none() || instance.runtime.is_live()
+            let keep = instance.detached.is_none() || instance.runtime.is_live();
+            if !keep {
+                self.textures.remove(&guid);
+                self.parameters.remove(&guid);
+                self.targets.remove(&guid);
+            }
+            keep
         });
     }
 }
@@ -523,6 +618,96 @@ pub extern "C" fn openhood_visit_particle_frame_v4(
 
 #[allow(unsafe_code)]
 #[no_mangle]
+pub extern "C" fn openhood_visit_particle_frame_v5(
+    sprite: Option<crate::particle_frame::ParticleVisitorV4>,
+    model: Option<crate::particle_frame::TimedModelVisitorV1>,
+    context: *mut std::ffi::c_void,
+) -> isize {
+    let Some(sprite) = sprite else { return -1 };
+    visit_combined(|packet, _, _| sprite(context, packet), model, None, context)
+}
+
+#[allow(unsafe_code)]
+#[no_mangle]
+pub extern "C" fn openhood_visit_particle_frame_v6(
+    sprite: Option<crate::particle_frame::ParticleVisitorV5>,
+    model: Option<crate::particle_frame::TimedModelVisitorV1>,
+    context: *mut std::ffi::c_void,
+) -> isize {
+    let Some(sprite) = sprite else { return -1 };
+    visit_combined(
+        |packet, image, _| sprite(context, packet, image),
+        model,
+        None,
+        context,
+    )
+}
+
+#[allow(unsafe_code)]
+#[no_mangle]
+pub extern "C" fn openhood_visit_particle_frame_v7(
+    sprite: Option<crate::particle_frame::ParticleVisitorV6>,
+    model: Option<crate::particle_frame::TimedModelVisitorV1>,
+    mosaic: Option<crate::particle_frame::MosaicVisitorV1>,
+    context: *mut std::ffi::c_void,
+) -> isize {
+    let Some(sprite) = sprite else { return -1 };
+    let Some(mosaic) = mosaic else { return -1 };
+    visit_combined(
+        |packet, image, batch| sprite(context, packet, image, batch),
+        model,
+        Some(mosaic),
+        context,
+    )
+}
+
+fn visit_combined(
+    sprite: impl Fn(
+        &crate::particle_frame::ParticlePacketV4,
+        *const crate::particle_frame::ParticleImageV1,
+        i32,
+    ),
+    model: Option<crate::particle_frame::TimedModelVisitorV1>,
+    mosaic: Option<crate::particle_frame::MosaicVisitorV1>,
+    context: *mut std::ffi::c_void,
+) -> isize {
+    let Some(model) = model else { return -1 };
+    let seconds = crate::game_time::shader_seconds();
+    let Some(PublishedFrame {
+        sprites,
+        models,
+        mosaics,
+        incomplete,
+    }) = snapshot_frame()
+    else {
+        return -1;
+    };
+    let mut count = sprites.len() + models.len();
+    if let Some(visit) = mosaic {
+        for actor in mosaics {
+            visit(context, actor);
+            count += 1;
+        }
+    }
+    for packet in &models {
+        model(context, packet, seconds);
+    }
+    for (packet, _, _, image, batch) in &sprites {
+        let descriptor = image.as_deref().map(textures::Image::packet);
+        let image = descriptor
+            .as_ref()
+            .map_or(std::ptr::null(), std::ptr::from_ref);
+        sprite(packet, image, *batch);
+    }
+    if incomplete {
+        -2
+    } else {
+        count as isize
+    }
+}
+
+#[allow(unsafe_code)]
+#[no_mangle]
 pub extern "C" fn openhood_visit_particle_models_v1(
     visit: Option<crate::particle_frame::ParticleModelVisitorV1>,
     context: *mut std::ffi::c_void,
@@ -549,7 +734,7 @@ fn visit_particle_frame(
         return -1;
     };
     let mut count = 0;
-    for (packet, _keep_textures_alive, _) in &sprites {
+    for (packet, ..) in &sprites {
         if include_ribbons || packet.ribbon == 0 {
             visit(packet);
             count += 1;
@@ -582,6 +767,8 @@ type SpritePackets = Vec<(
     crate::particle_frame::ParticlePacketV4,
     Arc<oh_assets::swarm::LoadedParticleEffect>,
     DrawOrder,
+    Option<Arc<textures::Image>>,
+    i32,
 )>;
 
 /// A stable copy of the current frame's sprites and model particles, and
@@ -591,17 +778,51 @@ fn particle_frame() -> Option<(
     Vec<crate::particle_frame::ParticleModelPacketV1>,
     bool,
 )> {
+    let snapshot = snapshot_frame()?;
+    Some((snapshot.sprites, snapshot.models, snapshot.incomplete))
+}
+
+struct PublishedFrame {
+    sprites: SpritePackets,
+    models: Vec<crate::particle_frame::ParticleModelPacketV1>,
+    mosaics: Vec<u64>,
+    incomplete: bool,
+}
+
+fn snapshot_frame() -> Option<PublishedFrame> {
     use crate::particle_frame::{
         ParticleModelPacketV1, ParticlePacketV1, ParticlePacketV2, ParticlePacketV3,
         ParticlePacketV4,
     };
     let mut snapshot = Vec::new();
     let mut models = Vec::new();
+    let mut mosaics = Vec::new();
     let mut incomplete = false;
     let mut groups = None;
     {
         let readers = READERS.lock().ok()?;
         let reader = readers.active.as_ref()?;
+        for guid in &reader.particle_scene.mosaics {
+            let actor = reader
+                .particle_scene
+                .parameters
+                .get(guid)
+                .and_then(parameters::Block::mosaic_actor)
+                .filter(|id| {
+                    reader
+                        .world
+                        .handle_for_guid(*id)
+                        .and_then(|handle| reader.world.get(handle))
+                        .is_some_and(|actor| actor.spatial.sim)
+                })
+                .or_else(|| {
+                    let handle = reader.world.handle_for_guid(*guid)?;
+                    let parent = reader.world.get(handle)?.transform?.parent?.guid;
+                    let target = reader.world.get(reader.world.handle_for_guid(parent)?)?;
+                    target.spatial.sim.then_some(parent)
+                });
+            mosaics.push(actor.unwrap_or_default());
+        }
         incomplete |= reader
             .particle_scene
             .failed_starts
@@ -633,6 +854,11 @@ fn particle_frame() -> Option<(
                         .filter(|g| reader.lot_ids.contains(g))
                 })
                 .unwrap_or_default();
+            let overrides = reader
+                .particle_scene
+                .textures
+                .get(&guid)
+                .filter(|_| instance.runtime.accepts_parameters());
             let mut drawables = Vec::new();
             instance.runtime.visit([1.; 4], &mut |source, particle| {
                 drawables.push((source, particle))
@@ -708,6 +934,16 @@ fn particle_frame() -> Option<(
                         particle.sort_center,
                         reader.particle_scene.view?.eye,
                     ),
+                    overrides.and_then(|state| {
+                        let set = particle.override_set?;
+                        // Of the strip components, only beams have a selector.
+                        if particle.ribbon.is_some() {
+                            state.lookup_beam(set)
+                        } else {
+                            state.lookup(set)
+                        }
+                    }),
+                    particle.batch_id,
                 ));
             }
         }
@@ -722,8 +958,13 @@ fn particle_frame() -> Option<(
     if let Some(groups) = groups {
         trace::report(groups);
     }
-    snapshot.sort_by_key(|(_, _, order)| *order);
-    Some((snapshot, models, incomplete))
+    snapshot.sort_by_key(|(_, _, order, ..)| *order);
+    Some(PublishedFrame {
+        sprites: snapshot,
+        models,
+        mosaics,
+        incomplete,
+    })
 }
 
 #[cfg(test)]
@@ -747,6 +988,77 @@ mod tests {
         ];
         sprites.sort_by_key(|(layer, center, _)| draw_order(*layer, *center, [0.; 3]));
         assert_eq!(sprites.map(|s| s.2), [5, 7, 8, 6, 3, 4, 1, 2]);
+    }
+
+    #[test]
+    #[ignore = "requires the installed base Swarm library and audio"]
+    #[allow(unsafe_code)]
+    fn installed_beetle_frame_visits_models_and_masks_after_unlocking() -> Result<()> {
+        use crate::particle_frame::{ParticleModelPacketV1, ParticlePacketV4};
+        use std::ffi::c_void;
+        let _fixture = super::super::TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _reader = super::super::SavedNativeReader::mount(
+            NativeObjects::from_saved([])?,
+            [],
+            vec![],
+            7,
+            vec![],
+            HashMap::new(),
+            None,
+        )?;
+        ensure!(openhood_set_swarm_view_v1(0., 0., -4., 0., 0., 1.) == 1);
+        let guid = create(Some("beetleLightFree".into()));
+        set_frame(guid, [0.; 3], [0., 0., 1.], [0., 1., 0.]);
+        ensure!(
+            transition(
+                guid,
+                EffectCommand::Start {
+                    transition: 0,
+                    notify: false
+                }
+            ) == 1
+        );
+        {
+            let mut readers = READERS.lock().unwrap();
+            let reader = readers.active.as_mut().context("active reader")?;
+            for _ in 0..360 {
+                reader
+                    .particle_scene
+                    .advance(1. / 30., &reader.world, &mut reader.sounds, &|_| Some(0));
+            }
+        }
+        extern "C" fn model(ctx: *mut c_void, packet: *const ParticleModelPacketV1, time: f32) {
+            // SAFETY: the fixture lends the counts and the visit lends a live packet.
+            let (counts, p) = unsafe { (&mut *ctx.cast::<[isize; 2]>(), &*packet) };
+            if p.model_type == oh_formats::types::MODL
+                && time.is_finite()
+                && has_started(p.owner) == 1
+            {
+                counts[0] += 1;
+            }
+        }
+        extern "C" fn sprite(ctx: *mut c_void, packet: *const ParticlePacketV4) {
+            // SAFETY: both pointers live through this synchronous call.
+            let (counts, p) =
+                unsafe { (&mut *ctx.cast::<[isize; 2]>(), &(*packet).base.base.base) };
+            if p.flags == 0x80 && !p.pixels.is_null() && has_started(p.owner) == 1 {
+                counts[1] += 1;
+            }
+        }
+        let mut counts = [0isize; 2];
+        let context = std::ptr::from_mut(&mut counts).cast();
+        let total = openhood_visit_particle_frame_v5(Some(sprite), Some(model), context);
+        assert!(counts[0] > 0 && counts[1] > 0);
+        assert_eq!(total, counts[0] + counts[1]);
+        let masks = counts[1];
+        assert_eq!(
+            openhood_visit_particle_frame_v4(Some(sprite), context),
+            masks
+        );
+        assert_eq!(counts[1], masks * 2);
+        Ok(())
     }
 
     #[test]
@@ -793,7 +1105,7 @@ mod tests {
             let (packets, _, incomplete) = particle_frame().context("frame")?;
             ensure!(!incomplete);
             ensure!(packets.windows(2).all(|pair| pair[0].2 <= pair[1].2));
-            layers.extend(packets.iter().map(|(p, _, _)| p.base.base.base.layer));
+            layers.extend(packets.iter().map(|(p, ..)| p.base.base.base.layer));
         }
         bail!("unowned burst did not expire")
     }
@@ -887,9 +1199,84 @@ mod tests {
             visit_v3(context, &packet.base);
         }
         ensure!(openhood_visit_particle_frame_v4(Some(visit_v4), ctx) == count && ok);
+        let set = {
+            let (frame, _, _) = particle_frame().context("missing test frame")?;
+            let (sprite, source, ..) = frame.first().context("missing test sprite")?;
+            let primary = sprite.base.base.base.primary;
+            source
+                .effect
+                .emitters
+                .iter()
+                .find(|e| e.draw.primary == primary)
+                .context("missing test emitter")?
+                .override_set
+        };
+        // Supply a synthetic reference. No install-specific texture hash or
+        // package bytes are needed to test forwarding and ownership.
+        ensure!(textures::set(guid, &[(718, i32::from(set), 39)]) == 1);
+        #[allow(unsafe_code)]
+        extern "C" fn sprite_v6(
+            context: *mut std::ffi::c_void,
+            packet: *const crate::particle_frame::ParticlePacketV4,
+            image: *const crate::particle_frame::ParticleImageV1,
+        ) {
+            // SAFETY: the snapshot borrows both descriptors synchronously.
+            let (packet, image, ok) =
+                unsafe { (&*packet, image.as_ref(), &mut *context.cast::<bool>()) };
+            *ok &= has_started(packet.base.base.base.owner) == 1
+                && image.is_some_and(|i| {
+                    i.image.key.instance == 718
+                        && i.image.key.group == 39
+                        && i.bytes.is_null()
+                        && i.len == 0
+                });
+        }
+        extern "C" fn no_models(
+            _: *mut std::ffi::c_void,
+            _: *const crate::particle_frame::ParticleModelPacketV1,
+            _: f32,
+        ) {
+        }
+        ensure!(
+            openhood_visit_particle_frame_v6(Some(sprite_v6), Some(no_models), ctx) == count && ok
+        );
+        ensure!(parameters::integers(guid, 6, Some(Some(vec![-27]))) == 1);
+        #[allow(unsafe_code)]
+        extern "C" fn sprite_v7(
+            context: *mut std::ffi::c_void,
+            packet: *const crate::particle_frame::ParticlePacketV4,
+            image: *const crate::particle_frame::ParticleImageV1,
+            batch_id: i32,
+        ) {
+            sprite_v6(context, packet, image);
+            // SAFETY: the synchronous visitor still owns the test flag.
+            let ok = unsafe { &mut *context.cast::<bool>() };
+            *ok &= batch_id == -27;
+        }
+        extern "C" fn no_mosaics(_: *mut std::ffi::c_void, _: u64) {}
+        ensure!(
+            openhood_visit_particle_frame_v7(
+                Some(sprite_v7),
+                Some(no_models),
+                Some(no_mosaics),
+                ctx
+            ) == count
+                && ok
+        );
+        ensure!(openhood_visit_particle_frame_v1(Some(visit), ctx) == count && ok);
         ensure!(transition(guid, EffectCommand::Stop { transition: 1 }) == 1);
         ensure!(openhood_visit_particle_frame_v1(Some(visit), ctx) == 0);
         ensure!(super::super::destroy_dynamic(guid) == Some(false));
+        ensure!(textures::set(guid, &[(711, i32::from(set), 4)]) == 0);
+        ensure!(!READERS
+            .lock()
+            .map_err(|_| anyhow::anyhow!("reader lock"))?
+            .active
+            .as_ref()
+            .context("active reader")?
+            .particle_scene
+            .textures
+            .contains_key(&guid));
         ensure!(
             transition(
                 guid,

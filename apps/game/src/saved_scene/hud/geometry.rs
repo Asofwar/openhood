@@ -20,6 +20,19 @@ pub(super) struct Plane {
     pub(super) local_clip: Rect,
 }
 
+/// Keep an edge's constant coordinate exact. Even two equal endpoints can
+/// drift by one ULP when weighted separately, crossing a clipping boundary.
+pub(super) fn edge_point(a: Pos2, b: Pos2, t: f32) -> Pos2 {
+    let coordinate = |start: f32, end: f32| {
+        if start == end {
+            start
+        } else {
+            egui::lerp(start..=end, t)
+        }
+    };
+    egui::pos2(coordinate(a.x, b.x), coordinate(a.y, b.y))
+}
+
 impl Plane {
     pub(super) fn new(
         viewport: Rect,
@@ -69,7 +82,7 @@ impl Plane {
     pub(super) fn point(&self, local: Pos2) -> Pos2 {
         let [tl, tr, br, bl] = self.corners;
         let uv = local.to_vec2() / self.size;
-        tl.lerp(tr, uv.x).lerp(bl.lerp(br, uv.x), uv.y)
+        edge_point(edge_point(tl, tr, uv.x), edge_point(bl, br, uv.x), uv.y)
     }
 
     pub(super) fn quad(&self, mesh: &mut Mesh, area: Rect, uv: Rect, color: Color32) {
@@ -145,6 +158,34 @@ mod tests {
             Color32::from_rgba_unmultiplied(255, 0, 0, 64)
         );
         assert_eq!(tint(0x00ff_ffff, u32::MAX), Color32::TRANSPARENT);
+    }
+
+    #[test]
+    fn projected_edges_retain_their_constant_coordinate_after_reflection_or_rotation() {
+        for (corners, local, expected) in [
+            (
+                [[32., 0.], [0., 0.], [0., 24.], [32., 24.]],
+                egui::pos2(4., 2.),
+                egui::pos2(28., 2.),
+            ),
+            (
+                [[24., 0.], [24., 32.], [0., 32.], [0., 0.]],
+                egui::pos2(28., 2.),
+                egui::pos2(22., 28.),
+            ),
+        ] {
+            let plane = Plane::new(
+                rect([0., 0., 32., 32.]),
+                [32., 32.],
+                corners,
+                [32., 24.],
+                [0., 0., 32., 32.],
+                [4., 0., 28., 24.],
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(plane.point(local), expected);
+        }
     }
 
     #[test]

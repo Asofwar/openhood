@@ -24,6 +24,92 @@ fn children(world: &NativeObjects, owner: u64, slot: u32) -> Vec<u64> {
     world.slot_children(owner, slot).collect()
 }
 
+fn seat(guid: u64) -> NativeParent {
+    NativeParent {
+        guid,
+        slot_hash: SEAT,
+        flags: [1, 0],
+    }
+}
+
+#[test]
+fn live_seat_tracks_motion_and_releases_the_world_pose() -> Result<()> {
+    use crate::native_objects::SlotAttachment::*;
+    let mut world = NativeObjects::from_saved([owner(1), owner(3)])?;
+    let mut vehicle = owner(2);
+    vehicle.spatial.steering = true;
+    let car = world.insert_dynamic(vehicle)?;
+    assert_eq!(world.attach_to_slot(1, seat(2), SLOT, true), Some(Attached));
+    assert_eq!(world.slot_occupant(2, SEAT), Some(1));
+    assert_eq!(world.world_pose(1).unwrap().position, [1., 4., 4.]);
+    assert!(world.set_dynamic_position(car, [5., 6., 7.]));
+    assert_eq!(world.world_pose(1).unwrap().position, [5., 8., 8.]);
+    let rotation = [0., 1., 0., 0.];
+    assert_eq!(world.set_dynamic_rotation(car, rotation), Some(true));
+    assert_eq!(world.world_pose(1).unwrap().position, [5., 8., 6.]);
+    assert_eq!(
+        world.set_route_pose(2, [2., 3., 4.], rotation, |_, _| None),
+        Some(true)
+    );
+    assert_eq!(world.world_pose(1).unwrap().position, [2., 5., 3.]);
+    let pose = world.saved_world_transform(1).unwrap();
+    assert_eq!(world.detach_from_parent(1), Some(true));
+    assert_eq!(world.slot_occupant(2, SEAT), None);
+    assert!(world.set_dynamic_position(car, [6., 8., 10.]));
+    assert_eq!(world.saved_world_transform(1), Some(pose));
+    Ok(())
+}
+
+#[test]
+fn slot_transfer_is_atomic_and_moves_the_whole_chain_once() -> Result<()> {
+    use crate::native_objects::SlotAttachment::*;
+    let mut world = NativeObjects::from_saved_with_slots(
+        [owner(1), child(2, 1, SEAT, [1, 0]), owner(3)],
+        [((1, SEAT), SLOT)],
+    )?;
+    let bag = world.insert_dynamic(owner(4))?;
+    assert_eq!(world.attach_to_slot(4, seat(2), SLOT, true), Some(Attached));
+    let original = world.world_pose(4).unwrap().position;
+    assert_eq!(world.attach_to_slot(1, seat(4), SLOT, true), Some(Cycle));
+    assert_eq!(world.attach_to_slot(4, seat(1), SLOT, true), Some(Occupied));
+    assert_eq!(
+        world.attach_to_slot(2, seat(3), SLOT, false),
+        Some(NotContainment)
+    );
+    world.set_slot_enabled(3, SEAT, false);
+    assert_eq!(world.attach_to_slot(2, seat(3), SLOT, true), Some(Disabled));
+    assert_eq!(world.world_pose(4).unwrap().position, original);
+    assert_eq!(world.slot_occupant(1, SEAT), Some(2));
+    world.set_slot_enabled(3, SEAT, true);
+    assert_eq!(world.attach_to_slot(2, seat(3), SLOT, true), Some(Attached));
+    assert_eq!(world.slot_occupant(1, SEAT), None);
+    assert_eq!(world.slot_occupant(3, SEAT), Some(2));
+    world.set_slot_enabled(3, SEAT, false);
+    let free = NativeParent {
+        flags: [0, 0],
+        ..seat(3)
+    };
+    assert_eq!(world.attach_to_slot(2, free, SLOT, true), Some(Unchanged));
+    assert_eq!(world.slot_occupant(3, SEAT), Some(2));
+    assert_eq!(world.set_saved_position(3, [10., 9., 5.]), Some(true));
+    assert_eq!(world.world_pose(4).unwrap().position, [11., 13., 6.]);
+    assert_eq!(world.detach_from_parent(4), Some(true));
+    assert_eq!(
+        world.get(bag).unwrap().world_position(),
+        Some([11., 13., 6.])
+    );
+    assert_eq!(world.attach_to_slot(4, seat(2), SLOT, true), Some(Attached));
+    assert_eq!(children(&world, 2, SEAT), [4]);
+    assert_eq!(world.detach_from_parent(4), Some(true));
+    world.set_slot_enabled(3, SEAT, true);
+    assert_eq!(world.attach_to_slot(4, free, SLOT, false), Some(Attached));
+    assert_eq!(children(&world, 3, SEAT), [2, 4]);
+    assert_eq!(world.slot_occupant(3, SEAT), Some(2));
+    assert!(world.remove_dynamic(bag));
+    assert_eq!(children(&world, 3, SEAT), [2]);
+    Ok(())
+}
+
 #[test]
 fn parent_visibility_uses_the_immediate_parent_and_propagates_only_changed_bits() -> Result<()> {
     use crate::native_objects::appearance::Appearance;
@@ -244,11 +330,20 @@ fn effects_follow_attachment_order_with_no_duplicate_for_an_offset_update() -> R
     assert!(world.attach_effect_to_saved_slot(4, offset, frame));
     assert!(world.attach_effect_to_saved_slot(3, offset, frame));
     assert!(!world.effect(4).unwrap().hidden);
+    assert!(world.set_effect_never_hide(1, true).is_none());
+    assert!(world.set_effect_never_hide(3, true).is_some());
     world.advance_material_blends(0.);
     assert!(world.effect(4).unwrap().hidden);
+    assert!(!world.effect(3).unwrap().hidden);
+    assert_eq!(world.effect(3).unwrap().hide_events(), 0);
+    assert!(world.set_effect_never_hide(3, false).unwrap().hidden);
+    assert_eq!(world.effect(3).unwrap().hide_events(), 1);
+    assert!(!world.set_effect_never_hide(3, true).unwrap().hidden);
     assert!(!world.object_hidden(4));
     assert!(world.set_object_visible(1, true));
     world.advance_material_blends(0.);
+    assert!(!world.set_effect_never_hide(3, false).unwrap().hidden);
+    assert_eq!(world.effect(3).unwrap().hide_events(), 1);
     assert!(!world.effect(3).unwrap().hidden);
     assert!(!world.effect(4).unwrap().hidden);
     assert!(world.set_object_visible(1, false));

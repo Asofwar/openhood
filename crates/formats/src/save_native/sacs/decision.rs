@@ -6,6 +6,7 @@ const STATE_TYPE: u32 = 0x02ee_dafe;
 const PARAMETER_TYPE: u32 = 0x02ee_db46;
 const STOP_TYPE: u32 = 0x0344_d438;
 const NEXT_TYPE: u32 = 0x02ee_ebdc;
+const PROP_TYPE: u32 = 0x02ee_ebdd;
 const ACTOR_OPERATION_TYPE: u32 = 0x02ee_ebde;
 const SELECT_TYPE: u32 = 0x02ee_db92;
 const RANDOM_TYPE: u32 = 0x02ee_db70;
@@ -41,6 +42,17 @@ pub struct State {
 pub enum Action {
     /// Select the actor's next state.
     Next(u32),
+    /// Bind a native prop before running the linked actions.
+    Prop {
+        /// Target role. A null reference only forwards links.
+        actor: Option<u32>,
+        /// Name of the parameter overriding the resource key.
+        parameter: Option<u32>,
+        /// Authored resource, before applying the prop type alias.
+        resource: Tgi,
+        /// Outgoing decision references.
+        links: Vec<u32>,
+    },
     /// Apply the mirror setting before the linked actions run.
     Mirror {
         /// Actor name hash.
@@ -78,6 +90,8 @@ pub enum Action {
         priority: u32,
         /// Speed as raw float bits.
         speed: u32,
+        /// Additional decisions to select during the same state entry.
+        links: Vec<u32>,
     },
 }
 
@@ -163,6 +177,24 @@ fn action(graph: &rcol::Rcol<'_>, link: u32) -> Result<Action, rcol::Error> {
         (NEXT_TYPE, b"SNSN", 0x101) => {
             Action::Next(name(graph, data.word()?, STATE_TYPE, b"S_St")?)
         }
+        (PROP_TYPE, b"Prop", 0x100) => {
+            let actor = match data.word()? {
+                0 => None,
+                link => Some(name(graph, link, ACTOR_DEFINITION_TYPE, b"S_AD")?),
+            };
+            let parameter = match data.word()? {
+                0 => None,
+                link => Some(name(graph, link, PARAMETER_TYPE, b"S_PD")?),
+            };
+            let resource = data.itg()?;
+            data.skip(16)?;
+            Action::Prop {
+                actor,
+                parameter,
+                resource,
+                links: references(&mut data)?,
+            }
+        }
         (ACTOR_OPERATION_TYPE, b"AcOp", 0x100) => {
             let actor = name(graph, data.word()?, ACTOR_DEFINITION_TYPE, b"S_AD")?;
             if data.word()? != 1 {
@@ -216,9 +248,6 @@ fn action(graph: &rcol::Rcol<'_>, link: u32) -> Result<Action, rcol::Error> {
             };
             data.skip(28)?;
             sentinel(&mut data)?;
-            if data.word()? != 0 {
-                return Err(rcol::Error::Invalid("JAZZ playback successors"));
-            }
             Action::Animate {
                 actor,
                 clip,
@@ -226,6 +255,7 @@ fn action(graph: &rcol::Rcol<'_>, link: u32) -> Result<Action, rcol::Error> {
                 flags,
                 priority,
                 speed,
+                links: references(&mut data)?,
             }
         }
         _ => return Err(rcol::Error::Invalid("JAZZ action")),
@@ -267,7 +297,6 @@ impl State {
         sentinel(&mut data)?;
         let mut seen = BTreeSet::new();
         if !data.remaining().is_empty()
-            || roots.is_empty() != nodes.is_empty()
             || roots
                 .iter()
                 .any(|root| !nodes.contains_key(root) || !seen.insert(root))
@@ -280,7 +309,9 @@ impl State {
                     .iter()
                     .flat_map(|(_, links)| links)
                     .any(|id| !nodes.contains_key(id)),
-                Action::Mirror { links, .. } => links.iter().any(|id| !nodes.contains_key(id)),
+                Action::Mirror { links, .. }
+                | Action::Animate { links, .. }
+                | Action::Prop { links, .. } => links.iter().any(|id| !nodes.contains_key(id)),
                 _ => false,
             };
             if invalid {
@@ -311,8 +342,9 @@ impl State {
                     clip: Some(ClipSource::Key(clip)),
                     mask: None,
                     flags,
+                    ref links,
                     ..
-                } => Some(PlayNode { actor, clip, flags }),
+                } if links.is_empty() => Some(PlayNode { actor, clip, flags }),
                 _ => None,
             })
             .collect()

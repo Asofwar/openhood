@@ -1,4 +1,4 @@
-//! Retains the explicitly selected slot until the compatibility probe releases it.
+//! Save information handles retain the name independently of a load or menu request.
 
 use std::{
     collections::HashMap,
@@ -8,11 +8,15 @@ use std::{
 };
 
 use anyhow::{anyhow, ensure, Context, Result};
+
+#[allow(unsafe_code)]
+mod write;
 use oh_dbpf::Tgi;
 use oh_formats::{lot, save_objects, types};
 use oh_world::native_objects::{
     NativeGroupFrame, NativeObjectState, NativeObjects, NativeParent, NativeTransform,
 };
+pub(crate) use write::{save_game, save_world};
 
 use crate::{
     resources,
@@ -34,17 +38,97 @@ pub(crate) fn configured_slot_matches(name: &std::ffi::OsStr) -> bool {
     std::env::var_os("OPENHOOD_BOOT_SAVE").is_some_and(|path| !path.is_empty() && path == name)
 }
 
+type Name = std::sync::Arc<std::ffi::OsString>;
 struct SaveHandles {
-    last_id: u32,
-    selected: Option<(u32, IndexedSaveSlot)>,
+    names: crate::host_handles::Table<Name>,
+    current: Option<Name>,
+    guid: u64,
+    generation: u64,
 }
-
 static SAVES: Mutex<SaveHandles> = Mutex::new(SaveHandles {
-    last_id: 0,
-    selected: None,
+    names: crate::host_handles::Table::new(),
+    current: None,
+    guid: 0,
+    generation: 0,
 });
 
+/// A script may query the selected name during deserialization, release its
+/// own handle, or explicitly reset the location. Roll back a failed load only
+/// while it is still the owner of the current selection.
+struct Selection {
+    previous: Option<Name>,
+    previous_guid: u64,
+    generation: u64,
+    prepared: bool,
+}
+
+impl Selection {
+    fn enter(name: Name, guid: Option<u64>) -> Self {
+        let mut saves = SAVES.lock().unwrap_or_else(PoisonError::into_inner);
+        saves.generation = saves.generation.wrapping_add(1);
+        let previous_guid = saves.guid;
+        if let Some(value) = guid {
+            saves.guid = value;
+        }
+        Self {
+            previous: saves.current.replace(name),
+            previous_guid,
+            generation: saves.generation,
+            prepared: false,
+        }
+    }
+}
+impl Drop for Selection {
+    fn drop(&mut self) {
+        if !self.prepared {
+            let mut saves = SAVES.lock().unwrap_or_else(PoisonError::into_inner);
+            if saves.generation == self.generation {
+                saves.current = self.previous.take();
+                saves.guid = self.previous_guid;
+            }
+        }
+    }
+}
+
+pub(crate) fn game_guid() -> u64 {
+    SAVES.lock().unwrap_or_else(PoisonError::into_inner).guid
+}
+
+pub(crate) fn reset_location() {
+    let guid = crate::download_content::generate_guid();
+    let mut prepared = PREPARED_SAVE.lock().unwrap_or_else(PoisonError::into_inner);
+    {
+        let mut saves = SAVES.lock().unwrap_or_else(PoisonError::into_inner);
+        saves.current = None;
+        saves.guid = guid;
+        saves.generation = saves.generation.wrapping_add(1);
+    }
+    let result = crate::save_changes::reset_current(guid);
+    if let (Some(world), Ok(Some((current, previous)))) = (prepared.as_mut(), &result) {
+        // The active NHD may still be mounted from a travel revision. Keep
+        // its input directory available to Save As after clearing the name.
+        if &world.source == current {
+            world.source = previous.clone();
+        }
+    }
+    drop(prepared);
+    if let Err(e) = result {
+        crate::saved_native_reader::record_unimplemented("LoadSaveManager_ResetSaveLocation_Impl");
+        eprintln!("Cannot reset current save location: {e:#}");
+    }
+}
+
+pub(crate) fn household_lot() -> u64 {
+    PREPARED_SAVE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .map_or(0, |world| world.household_lot)
+}
+
 struct PreparedSave {
+    source: std::path::PathBuf,
+    household_lot: u64,
     managed: ManagedSaveLease,
     reader: SavedNativeReader,
     objn_substitutions: Option<u32>,
@@ -111,38 +195,52 @@ pub(super) fn unload_prepared_world(handle: u32) -> bool {
 }
 
 pub(crate) fn create(id: Option<&std::ffi::OsStr>) -> u32 {
-    if !id.is_some_and(configured_slot_matches) {
-        return 0;
-    }
-    let Some(path) = std::env::var_os("OPENHOOD_BOOT_SAVE") else {
+    let Some(id) = id.filter(|text| !text.is_empty()) else {
         return 0;
     };
-    let Ok(mut saves) = SAVES.lock() else {
+    SAVES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .names
+        .insert(std::sync::Arc::new(id.to_owned()))
+}
+
+pub(crate) fn release(id: u32) -> i8 {
+    SAVES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .names
+        .remove(&id);
+    1
+}
+
+pub(crate) fn identifier(id: u32) -> *mut std::ffi::c_void {
+    use std::os::windows::ffi::OsStrExt;
+    let Some(name) = SAVES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .names
+        .get(&id)
+        .cloned()
+    else {
+        return std::ptr::null_mut();
+    };
+    let units = name.encode_wide().collect::<Vec<_>>();
+    resources::task_string(&units, 0u16).map_or(std::ptr::null_mut(), |p| p.cast())
+}
+
+pub(crate) fn current() -> u32 {
+    let mut saves = SAVES.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(active) = saves.current.clone() else {
         return 0;
     };
-    if saves.selected.is_some() {
-        return 0;
-    }
-    let Some(next_id) = saves.last_id.checked_add(1) else {
-        return 0;
-    };
-    let slot = match IndexedSaveSlot::open(Path::new(&path)) {
-        Ok(slot) => slot,
-        Err(error) => {
-            let _ = writeln!(
-                io::stderr().lock(),
-                "Cannot index the selected save slot: {error:#}"
-            );
-            return 0;
-        }
-    };
-    let Ok(lots) = index_lots(slot.active_world()) else {
-        let _ = writeln!(
-            io::stderr().lock(),
-            "Cannot parse lot descriptions in the selected save world."
-        );
-        return 0;
-    };
+    saves.names.insert(active)
+}
+
+fn index(name: &std::ffi::OsStr) -> Result<IndexedSaveSlot> {
+    let path = crate::save_changes::resolve(name).context("unknown save name")?;
+    let slot = IndexedSaveSlot::open(Path::new(&path)).context("open selected save slot")?;
+    let lots = index_lots(slot.active_world()).context("index saved lots")?;
     let _ = writeln!(
         io::stdout().lock(),
         "BOOT_STAGE\tIndexed local save ({} world containers, {} DBPF containers, {} entries; selected world: {} lot locations, {} lot descriptions)",
@@ -152,20 +250,7 @@ pub(crate) fn create(id: Option<&std::ffi::OsStr>) -> u32 {
         lots.lot_locations,
         lots.lot_descriptions
     );
-    saves.last_id = next_id;
-    saves.selected = Some((next_id, slot));
-    next_id
-}
-
-pub(crate) fn release(id: u32) -> i8 {
-    let Ok(mut saves) = SAVES.lock() else {
-        return 0;
-    };
-    if !matches!(&saves.selected, Some((active, _)) if *active == id) {
-        return 0;
-    }
-    saves.selected = None;
-    1
+    Ok(slot)
 }
 
 pub(crate) fn load(id: u32) -> i8 {
@@ -187,14 +272,16 @@ fn read_saved_objects(id: u32) -> Result<()> {
             .is_none(),
         "unload the already prepared save before opening another world"
     );
-    let saves = SAVES
+    let name = SAVES
         .lock()
-        .map_err(|_| anyhow!("save lock was poisoned"))?;
-    let (_, slot) = saves
-        .selected
-        .as_ref()
-        .filter(|(active, _)| *active == id)
-        .context("invalid selected save handle")?;
+        .map_err(|_| anyhow!("save lock was poisoned"))?
+        .names
+        .get(&id)
+        .cloned()
+        .context("invalid save handle")?;
+    let indexed = index(&name)?;
+    let source = crate::save_changes::resolve(&name).context("selected slot was removed")?;
+    let slot = &indexed;
     let household = slot
         .active_household()
         .context("read active household metadata")?;
@@ -254,7 +341,21 @@ fn read_saved_objects(id: u32) -> Result<()> {
         mount.add_travel_photos(travel)?;
     }
     save_resource_scope::set_file_name(slot.active_world_file_name());
+    match crate::world_load::metadata::for_save(slot) {
+        Ok(key) => save_resource_scope::set_world_name_key(key),
+        Err(error) => eprintln!("Cannot read the active world's localization key: {error:#}"),
+    }
+    if let (Some(db), Some(name)) = (
+        save_resource_scope::companions(),
+        slot.active_world_file_name(),
+    ) {
+        db.write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .mount(&name, slot.companion_packages());
+    }
     if let Some(staged) = &native_reader {
+        crate::saved_native_reader::camera::flight::load(staged.reader.handle(), slot);
+        crate::saved_native_reader::world_weather::load_profiles(staged.reader.handle(), slot);
         if let Err(error) = staged
             .reader
             .initialize_grid(slot.active_world(), world_identity)
@@ -267,8 +368,8 @@ fn read_saved_objects(id: u32) -> Result<()> {
     }
     {
         resources::read_saved_lot(lot_key).context("read active lot from the mounted save")?;
-        // The stream and mount retain their data throughout managed reentry.
-        drop(saves);
+        let mut selection = Selection::enter(name, slot.game_guid()?);
+        // Neither the slot registry nor a world lock is held across managed reentry.
         let status = save_stream_bridge::read_objects(
             &stream,
             native_reader.as_ref().map(|world| &world.reader),
@@ -289,6 +390,8 @@ fn read_saved_objects(id: u32) -> Result<()> {
         if let Some(managed) = managed {
             let handle = reader.handle();
             *PREPARED_SAVE.lock().unwrap_or_else(PoisonError::into_inner) = Some(PreparedSave {
+                source,
+                household_lot: household.lot_id,
                 managed,
                 reader,
                 objn_substitutions: objn_substitutions.filter(|_| verification.is_ok()),
@@ -302,6 +405,7 @@ fn read_saved_objects(id: u32) -> Result<()> {
                 }
                 return Err(error);
             }
+            selection.prepared = true;
             let _ = writeln!(
                 io::stdout().lock(),
                 "BOOT_STAGE\tPrepared saved world retained for deferred save completion and scene readiness"
@@ -410,6 +514,18 @@ struct SavedLotFootprint {
 }
 
 impl SavedLotFootprint {
+    fn parse(bytes: &[u8]) -> Result<Self> {
+        let desc = lot::parse_description(bytes)?;
+        Ok(Self {
+            frame: NativeGroupFrame {
+                origin: desc.origin,
+                heading: desc.heading,
+            },
+            dimensions: desc.dimensions,
+            level_range: desc.level_range,
+        })
+    }
+
     fn local_position(self, position: [f32; 3]) -> [f32; 2] {
         let x = position[0] - self.frame.origin[0];
         let z = position[2] - self.frame.origin[2];
@@ -558,7 +674,7 @@ pub(super) fn wall_between_tiles(
 
 /// A crossing requires overlapping boxes and wall ends on opposite sides of
 /// (or on) the query line. Query ends must lie strictly on opposite sides of the wall.
-fn segment_crosses_wall(query: [[f32; 2]; 2], wall: [[f32; 2]; 2]) -> bool {
+pub(super) fn segment_crosses_wall(query: [[f32; 2]; 2], wall: [[f32; 2]; 2]) -> bool {
     let [p, q] = query;
     let [a, b] = wall;
     for axis in 0..2 {
@@ -930,24 +1046,10 @@ pub(super) fn lot_location_at_floor_on_lot(
     ))
 }
 
-/// What a Location update writes for an object on an ordinary saved lot:
-/// the lot-local X and Z, the level the floor search picks with its floor
-/// test off, and the room of definition 2, which is 0 off the room grid.
-/// Points in a room are refused: the update first asks whether the point
-/// lies in a pool, which OpenHood does not answer.
-pub(super) fn object_location_on_lot(
-    package: &oh_dbpf::Package,
-    lot_id: u64,
-    position: [f32; 3],
-) -> Result<([f32; 2], i32, i16)> {
-    let (local, level, room) = lot_point_level(package, lot_id, position, 2, false)?;
-    let room = room.unwrap_or(0);
-    ensure!(
-        room == 0,
-        "pool test for a point in a room is not supported"
-    );
-    Ok((local, level, room))
-}
+#[cfg(any(native_stubs, test))]
+mod object_placement;
+#[cfg(native_stubs)]
+pub(super) use object_placement::object_location_on_lot;
 
 /// The level search shared by the floor queries: levels from the highest
 /// down, each taken when the point lies above its floor less 0.075 and,
@@ -1228,6 +1330,31 @@ impl PuddleLot {
 }
 
 impl PuddleLot {
+    /// The renderer can reuse one decoded set of grids for the entire
+    /// lot. The point query and the scene use identical shelter rules.
+    pub(super) fn ground_snow(&self, part: crate::rain_puddles::Part) -> bool {
+        self.room_at(part)
+            .is_some_and(|room| self.outdoor_room(room))
+            && self.snow_open(part)
+    }
+
+    /// Falling leaves test the roof at and above the cell and all higher
+    /// floor sectors. The sea and the wetness map do not enter this test.
+    pub(super) fn uncovered_for_leaves(&self, part: crate::rain_puddles::Part) -> bool {
+        let centre = crate::rain_puddles::part_centre(part.tile, part.sector);
+        !(part.level..=self.level_range[1]).any(|level| {
+            (level > part.level && self.floor_at(crate::rain_puddles::Part { level, ..part }))
+                || crate::roof_volumes::covers(
+                    &self.package,
+                    self.lot_id,
+                    self.dimensions,
+                    centre,
+                    level,
+                )
+                .is_ok_and(|covered| covered == Some(true))
+        })
+    }
+
     /// Snow may lie on the part: not below ground, not a ground sector sunk
     /// under the lot terrain, and not an outdoor floor sheltered by a roof
     /// on its level or above or by a floor above. On the ground floor only
@@ -1454,6 +1581,7 @@ impl WallSource<'_> {
         let roof = lot::parse_roof(&package.read(entry)?)?;
         let mut kinds: HashMap<u16, Option<u32>> = HashMap::new();
         let mut roofs = Vec::new();
+        let mut profiles = None;
         for piece in &roof.pieces {
             let kind = *kinds.entry(piece.shape_ref).or_insert_with(|| {
                 let key = keys
@@ -1480,6 +1608,16 @@ impl WallSource<'_> {
                 level,
                 shape,
                 base,
+                radial: Default::default(),
+                profiles: if matches!(shape.kind, 18..=29) {
+                    profiles
+                        .get_or_insert_with(|| {
+                            crate::roof_surface::load_profiles(roof.pagoda_curve).ok()
+                        })
+                        .clone()
+                } else {
+                    None
+                },
             });
         }
         Ok(roofs)
@@ -1495,7 +1633,7 @@ impl crate::lot_walls::WallFloors for WallSource<'_> {
     /// wall's level; none under ground.
     fn roof(&self, level: i32, point: [f32; 2]) -> crate::lot_walls::Roof {
         use crate::lot_walls::Roof;
-        use crate::roof_surface::{surface, Surface};
+        use crate::roof_surface::{surface_with_profiles, Surface};
         if level < 0 {
             return Roof::None;
         }
@@ -1503,7 +1641,7 @@ impl crate::lot_walls::WallFloors for WallSource<'_> {
         let mut highest: Option<f32> = None;
         for piece in self.roofs.iter().filter(|piece| piece.level == level) {
             let Some(base) = piece.base else { continue };
-            match surface(piece.shape, base, size, point) {
+            match surface_with_profiles(piece.shape, base, size, point, piece.profiles.as_ref()) {
                 Surface::Outside => {}
                 Surface::At(height) => {
                     highest = Some(highest.map_or(height, |top| top.max(height)));
@@ -1646,7 +1784,7 @@ impl crate::rain_puddles::PuddleLot for PuddleLot {
 }
 
 /// Name, description and address keys from a saved lot's descriptor.
-pub(super) fn lot_text_keys(package: &oh_dbpf::Package, lot_id: u64) -> Result<[String; 3]> {
+pub(super) fn lot_text_keys(package: &oh_dbpf::Package, lot_id: u64) -> Result<[(u64, String); 3]> {
     let bytes = read_lot_resource(
         package,
         Tgi {
@@ -1655,13 +1793,19 @@ pub(super) fn lot_text_keys(package: &oh_dbpf::Package, lot_id: u64) -> Result<[
             instance: lot_id,
         },
     )?;
-    Ok(lot::parse_description(&bytes)?.text_keys)
+    let descriptor = lot::parse_description(&bytes)?;
+    let [name, description, address] = descriptor.text_keys;
+    let [n, d, a] = descriptor.text_ids;
+    Ok([(n, name), (d, description), (a, address)])
 }
 
-/// Class, subtype and mode flags of a saved lot, as TS3W loads them from its descriptor.
+/// Classification, vista and mode flags loaded from a saved lot descriptor.
 pub(super) struct LotKind {
     pub(super) class: u32,
     pub(super) subtype: u32,
+    pub(super) beautiful_vista: f32,
+    pub(super) dimensions: [u32; 2],
+    pub(super) additional_property_value: f32,
     pub(super) build_buy_enabled: bool,
     pub(super) houseboat: bool,
 }
@@ -1702,6 +1846,9 @@ pub(super) fn lot_kind(package: &oh_dbpf::Package, lot_id: u64) -> Result<LotKin
     Ok(LotKind {
         class: desc.class,
         subtype: desc.subtype.unwrap_or(0),
+        beautiful_vista: desc.beautiful_vista,
+        dimensions: desc.dimensions,
+        additional_property_value: desc.additional_property_value,
         build_buy_enabled: desc.build_buy_enabled,
         houseboat: desc.houseboat,
     })
@@ -1716,7 +1863,7 @@ pub(super) struct DoorRoomPose {
 
 /// Rotates a cutout segment by the object's eighth turns. Odd turns mirror one
 /// coordinate according to the segment direction and add the caller's pair index.
-fn rotate_door_segment([a, b]: [[f32; 2]; 2], octant: i32, index: u32) -> [[f32; 2]; 2] {
+pub(super) fn rotate_door_segment([a, b]: [[f32; 2]; 2], octant: i32, index: u32) -> [[f32; 2]; 2] {
     let t = index as f32;
     let [[ax, az], [bx, bz]] = [a, b];
     let flip = (bx > ax) != (az > 0.0);
@@ -2004,18 +2151,7 @@ pub(super) fn dynamic_floor_location(
         group: 0,
         instance: id,
     };
-    let lot = save_resource_scope::with_resource(&key, |data| {
-        let desc = lot::parse_description(data)?;
-        Ok(SavedLotFootprint {
-            frame: NativeGroupFrame {
-                origin: desc.origin,
-                heading: desc.heading,
-            },
-            dimensions: desc.dimensions,
-            level_range: desc.level_range,
-        })
-    })
-    .ok()??;
+    let lot = save_resource_scope::with_resource(&key, SavedLotFootprint::parse).ok()??;
     let local = lot.local_position(position);
     let height_key = lot::floors::height_grid_key(id);
     let level = save_resource_scope::with_resource(&height_key, |bytes| {
@@ -2113,6 +2249,42 @@ fn saved_room_bytes(world: &oh_dbpf::Package, id: u64) -> Option<std::borrow::Co
         return None;
     }
     world.read(entry).ok()
+}
+
+/// A read-only snapshot for locating many placements on a known level.
+/// The package can be released before entering any script callback.
+#[cfg(native_stubs)]
+pub(super) struct LotRooms {
+    footprint: SavedLotFootprint,
+    bytes: Option<Vec<u8>>,
+}
+
+#[cfg(native_stubs)]
+impl LotRooms {
+    pub(super) fn read(world: &oh_dbpf::Package, id: u64) -> Option<Self> {
+        let data = read_lot_resource(
+            world,
+            Tgi {
+                type_id: types::LDES,
+                group: 0,
+                instance: id,
+            },
+        )
+        .ok()?;
+        Some(Self {
+            footprint: SavedLotFootprint::parse(&data).ok()?,
+            bytes: saved_room_bytes(world, id).map(|v| v.into_owned()),
+        })
+    }
+
+    pub(super) fn locate(&self, position: [f32; 3], level: i32) -> ([f32; 2], Option<i16>) {
+        let local = self.footprint.local_position(position);
+        let room = self
+            .bytes
+            .as_deref()
+            .and_then(|b| self.footprint.room(b, local, level));
+        (local, room)
+    }
 }
 
 fn saved_lot_at_position(
@@ -2682,6 +2854,35 @@ mod tests {
     use super::*;
 
     mod lot_surfaces;
+
+    #[cfg(native_stubs)]
+    #[test]
+    fn split_plant_instances_use_their_own_sector_and_signed_level() {
+        let mut bytes: Vec<_> = [1u32, 1, 1, 2]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        bytes.extend(
+            [1i16, 2, 3, 4, 7, 8, 9, 10]
+                .into_iter()
+                .flat_map(i16::to_le_bytes),
+        );
+        let grid = LotRooms {
+            footprint: SavedLotFootprint {
+                frame: NativeGroupFrame {
+                    origin: [8., 2., 4.],
+                    heading: 0.,
+                },
+                dimensions: [1, 1],
+                level_range: [-1, 0],
+            },
+            bytes: Some(bytes),
+        };
+        assert_eq!(grid.locate([8.5, 2., 4.25], 0), ([0.5, 0.25], Some(7)));
+        assert_eq!(grid.locate([8.25, 2., 4.5], 0).1, Some(10));
+        assert_eq!(grid.locate([8.25, 2., 4.5], -1).1, Some(4));
+        assert_eq!(grid.locate([8.25, 2., 4.5], 1).1, None);
+    }
 
     #[test]
     fn tile_rooms_take_the_corner_sector_and_wrap_coordinates_to_a_byte() -> Result<()> {
@@ -3674,6 +3875,12 @@ mod tests {
                 .modular_stair(group, guid)
                 .context("missing modular stair")?;
             assert_eq!([placement.from.level, placement.to.level], levels);
+            assert!(routing.is_stair(guid, Some(group), || panic!(
+                "group already supplies the lot"
+            )));
+            assert!(routing.is_stair(guid, None, || Some(group)));
+            assert!(!routing.is_stair(guid, Some(0), || Some(group)));
+            assert!(!routing.is_stair(0, Some(group), || None));
             if let Some(n) = lanes {
                 assert_eq!(routing.portals_for_owner(group, guid).count(), n);
             }

@@ -2,6 +2,28 @@
 
 const WORDS: usize = 624;
 
+// The deterministic flag belongs to native planning jobs. Changing it must
+// not rewrite the simulator command line or restart the managed MT stream.
+#[cfg(native_stubs)]
+static DETERMINISTIC: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[cfg(native_stubs)]
+pub(super) fn set_deterministic(enabled: bool) {
+    DETERMINISTIC.store(
+        if enabled { 2 } else { 1 },
+        std::sync::atomic::Ordering::Release,
+    );
+}
+
+#[cfg(native_stubs)]
+pub(super) fn deterministic() -> bool {
+    match DETERMINISTIC.load(std::sync::atomic::Ordering::Acquire) {
+        0 => configured_seed().is_some(),
+        1 => false,
+        _ => true,
+    }
+}
+
 #[cfg(all(native_stubs, target_arch = "x86_64"))]
 #[allow(unsafe_code)]
 pub(super) fn clock_seed() -> u32 {

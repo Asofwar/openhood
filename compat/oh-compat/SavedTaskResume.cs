@@ -22,7 +22,7 @@ namespace OpenHood.Compat
         private sealed class Resume
         {
             internal readonly object Proxy;
-            internal readonly SavedTaskStack Stack;
+            internal SavedTaskStack Stack;
             internal readonly long Deadline;
 
             internal Resume(object proxy, SavedTaskStack stack, long deadline)
@@ -131,6 +131,44 @@ namespace OpenHood.Compat
         {
             lock (pending)
                 return pending.ContainsKey(id);
+        }
+
+        internal static SavedTaskFrame[] Snapshot(ulong id)
+        {
+            lock (pending)
+            {
+                Resume resume;
+                return pending.TryGetValue(id, out resume) ? resume.Stack.Frames : null;
+            }
+        }
+
+        // A continuation can embed a default value or the address of a by-ref argument.
+        // Rebuild those bindings atomically when an installed slot actually changes.
+        internal static bool Replace(ulong id, SavedTaskFrame[] expected, int frame, int field, object value)
+        {
+            lock (pending)
+            {
+                Resume resume;
+                if (!pending.TryGetValue(id, out resume) || resume.Stack.Frames != expected)
+                    return false;
+                var current = expected[frame];
+                object previous = current.Values[field];
+                var reference = previous as SavedTaskReference;
+                if (ReferenceEquals(previous, value)
+                    || (reference != null && reference.SameSlot(value as SavedTaskReference)))
+                    return true;
+                var values = (object[])current.Values.Clone();
+                values[field] = value;
+                var frames = (SavedTaskFrame[])expected.Clone();
+                frames[frame] = new SavedTaskFrame(current.Method, current.Word, current.This, values, current.Evaluation)
+                    { Template = current.Template };
+                string reason;
+                var replacement = SavedTaskStack.Create(frames, SavedTaskLayout.Find, out reason);
+                if (replacement == null)
+                    return false;
+                resume.Stack = replacement;
+                return true;
+            }
         }
 
         // A restored stack already has a suspended call even when the new
@@ -248,14 +286,16 @@ namespace OpenHood.Compat
                     reason = "frame " + index + " has no method";
                     return null;
                 }
-                if (BootTrace.ReadField(frame, "mFields") != null)
+                var fields = BootTrace.ReadField(frame, "mFields") as Array;
+                if (fields != null && fields.Length != (data[index] == null ? 0 : data[index].Length))
                 {
-                    reason = "frame " + index + " has field descriptions";
+                    reason = "frame " + index + " has inconsistent field descriptions";
                     return null;
                 }
                 object word = BootTrace.ReadField(frame, "mIPOffset");
                 list.Add(new SavedTaskFrame(method, SavedWord(word), thisObject,
-                    Convert(data[index]), Convert(BootTrace.ReadField(frame, "mEvalStack") as object[])));
+                    Convert(data[index]), Convert(BootTrace.ReadField(frame, "mEvalStack") as object[]))
+                    { Template = frame });
             }
 
             proxy = list[0].This;
@@ -278,7 +318,7 @@ namespace OpenHood.Compat
             return 0;
         }
 
-        private static MethodBase ResolveMethod(object value, object thisObject)
+        internal static MethodBase ResolveMethod(object value, object thisObject)
         {
             if (!(value is RuntimeMethodHandle))
                 return null;

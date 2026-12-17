@@ -52,6 +52,7 @@ fn a_photo_frames_a_posed_offscreen_actor_without_advancing_the_live_view() -> R
         7,
         Actor {
             guid,
+            coverage: Default::default(),
             outfit: Tgi {
                 type_id: 0,
                 group: 0,

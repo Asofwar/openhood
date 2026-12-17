@@ -6,6 +6,31 @@ use std::ffi::c_void;
 pub type SetDisplayModeV1 = extern "system" fn(u32, u32, u32, u8);
 pub const SET_DISPLAY_MODE_SYMBOL_V1: &[u8] = b"oh_set_display_mode_v1\0";
 
+/// Script requests for the presentation owner. Width zero means no
+/// outstanding mode change. Refresh is the preferred frequency in Hz.
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug, Eq, PartialEq)]
+pub struct UiControlV1 {
+    pub quit: u32,
+    pub width: u32,
+    pub height: u32,
+    pub refresh: u32,
+    pub fullscreen: u32,
+}
+/// Drain at most one coalesced request on the window thread.
+pub type TakeUiControlV1 = extern "system" fn() -> UiControlV1;
+
+/// Rendering flags and the screen effect selected by the active world.
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SceneSettingsV1 {
+    pub no_render: u32,
+    pub no_fill: u32,
+    pub style: u32,
+}
+pub type GetSceneSettingsV1 = extern "system" fn() -> SceneSettingsV1;
+pub const TAKE_UI_CONTROL_SYMBOL_V1: &[u8] = b"oh_take_ui_control_v1\0";
+
 /// Live client area in physical pixels. May enter script handlers synchronously.
 /// Call from the script owner before admitting pointer events for this frame.
 pub type ResizeUiV1 = extern "system" fn(u32, u32);
@@ -103,6 +128,11 @@ pub struct LivePointerV1 {
 pub type GetLivePointerV1 = unsafe extern "C" fn(*mut LivePointerV1) -> i32;
 pub const LIVE_POINTER_SYMBOL_V1: &[u8] = b"oh_get_live_pointer_v1\0";
 
+/// Take the pending cursor target in physical client pixels. Returns one
+/// when both coordinates have been written, zero if no request is pending.
+pub type TakeCursorPositionV1 = unsafe extern "C" fn(*mut [i32; 2]) -> i32;
+pub const TAKE_CURSOR_POSITION_SYMBOL_V1: &[u8] = b"oh_take_cursor_position_v1\0";
+
 /// Ordered input from an interactive viewport, in fractions of its width and height.
 /// Positions outside the viewport are meaningful while a control holds capture.
 #[repr(C)]
@@ -127,3 +157,9 @@ impl UiMouseV1 {
 /// and must not also begin a manual camera drag. Other accepted packets return one.
 pub type QueueUiMouseV1 = extern "C" fn(UiMouseV1) -> i32;
 pub const QUEUE_UI_MOUSE_SYMBOL_V1: &[u8] = b"oh_queue_ui_mouse_v1\0";
+
+/// Windows virtual key, modifier mask, pressed (0 or 1). Key zero on release
+/// cancels held keyboard triggers after a focus loss. Returns 0 on invalid
+/// input, 1 on admission, 2 when the live UI owns the key press.
+pub type QueueUiKeyV1 = extern "C" fn(i32, i32, u8) -> i32;
+pub const QUEUE_UI_KEY_SYMBOL_V1: &[u8] = b"oh_queue_ui_key_v1\0";

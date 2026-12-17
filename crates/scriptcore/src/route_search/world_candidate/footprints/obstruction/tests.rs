@@ -16,6 +16,52 @@ fn check(lot: Fixture, test: impl FnOnce(&mut SavedSearchWorld<'_>)) {
 }
 
 #[test]
+fn changing_the_profile_accumulates_crossings_once_per_path() {
+    use crate::route_search::planner::path::{PathNode, RoutingPath};
+    let mut lot = Fixture::on_floor(0);
+    let sim = lot.outlined_shape(20, &SQUARE);
+    let shape = lot.outlined_shape(1, &SQUARE);
+    let skip = lot.outlined_shape(9, &SQUARE);
+    lot.leaf(0, &[sim, shape, skip].map(|id| (id, u64::MAX)));
+    check(lot, |world| {
+        let mut path = RoutingPath {
+            nodes: vec![
+                PathNode {
+                    point: [0., 5., 0.5, 0.],
+                    direction: [1., 0., 0., 1.],
+                    length: 1.,
+                    ..Default::default()
+                };
+                2
+            ],
+            profile_obstacles: vec![33],
+            ..Default::default()
+        };
+        let crossed = world.profile_obstacles(&path, 0x101).unwrap();
+        assert_eq!(crossed, [33, 102]);
+        path.profile_obstacles = crossed;
+        assert_eq!(world.profile_obstacles(&path, 0x101).unwrap(), [33, 102]);
+    });
+}
+
+#[test]
+fn point_query_filters_both_owner_types_and_distinguishes_an_empty_lot_from_outside() {
+    let mut lot = Fixture::on_floor(0);
+    let other = lot.outlined_shape(9, &SQUARE);
+    let object = lot.outlined_shape(1, &SQUARE);
+    let sim = lot.outlined_shape(20, &SQUARE);
+    lot.leaf(0, &[sim, object, other].map(|id| (id, u64::MAX)));
+    check(lot, |world| {
+        assert_eq!(world.lot_obstruction(HERE, 0, 0), Ok(Some(102)));
+        world.filter.end_turn_ignored = vec![103];
+        assert_eq!(world.lot_obstruction(HERE, 102, 0), Ok(Some(103)));
+        world.filter.ignored = vec![103];
+        assert_eq!(world.lot_obstruction(HERE, 102, 0), Ok(Some(0)));
+        assert_eq!(world.lot_obstruction([20., 5., 0.5], 0, 0), Ok(None));
+    });
+}
+
+#[test]
 fn sim_occupation_checks_contours_on_the_supporting_floor() {
     let mut lot = Fixture::on_floor(0);
     let sim = lot.outlined_shape(20, &SQUARE);
@@ -272,4 +318,23 @@ fn idle_uses_the_current_room_before_the_shape_under_the_point() {
         assert_eq!(query(None), Ok(64));
         assert_eq!(query(Some((0, 0))), Ok(16));
     });
+}
+
+#[cfg(native_stubs)]
+#[test]
+fn an_idle_agent_outside_the_world_does_not_fail_the_point_check() {
+    use crate::route_search::world::tests::object;
+    let objects = [(3, true), (5, false)].map(|(guid, placed)| {
+        let mut obj = object(guid, HERE, Some(0));
+        obj.spatial.steering = true;
+        obj.spatial.steering_kind = 1;
+        if !placed {
+            obj.transform = None;
+        }
+        obj
+    });
+    let objects = NativeObjects::from_saved(objects).unwrap();
+    let package = lot_package(0., [0, 0]);
+    let world = SavedSearchWorld::new(&objects, &package, [0x77], None, &|_, _| Some(0.)).unwrap();
+    assert_eq!(world.idle_agent(HERE, &[], None, |_| false), Ok(3));
 }

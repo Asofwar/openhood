@@ -6,6 +6,9 @@ use oh_formats::save_native::sacs::ClipSource;
 use oh_formats::save_native::sacs::{Action, State};
 use std::collections::{BTreeSet, VecDeque};
 
+#[cfg(native_stubs)]
+mod snapshot;
+
 const CLEAR: u32 = 1;
 const INTERRUPT: u32 = 2;
 const SHORTEST: u32 = 4;
@@ -28,6 +31,7 @@ const CONTROL_ACTIVE_ACTORS: u32 = 1;
 pub(crate) struct Frame {
     pub events: Vec<Event>,
     pub changes: Vec<TrackChange>,
+    pub retired_props: Vec<u64>,
     #[cfg(native_stubs)]
     pub changed: BTreeSet<u64>,
     pub bridge: Option<(u32, u32)>,
@@ -76,6 +80,7 @@ pub(super) struct Playback {
     destination: Option<Request>,
     returning: u32,
     queue: VecDeque<Request>,
+    control: u32,
     playing: bool,
     tracks: BTreeMap<(u64, u32), std::sync::Weak<ActiveClip>>,
     callbacks: Vec<(u32, Bridge)>,
@@ -100,6 +105,7 @@ impl Playback {
                 .iter()
                 .map(|&(state, flags)| Request { state, flags })
                 .collect(),
+            control: actor.control,
             playing: matches!(actor.control, 1..=3 | 7),
             callbacks: actor
                 .operations
@@ -196,13 +202,83 @@ impl SavedDriver {
         }
     }
 
+    /// Keep walker creation order, independent of hash order. A wildcard
+    /// pause returns on the first refusal, without rolling earlier roles back.
+    pub(super) fn remember_walker(&mut self, actor: u32) {
+        if !self.walkers.contains(&actor) {
+            self.walkers.push(actor);
+        }
+    }
+
+    #[cfg(any(native_stubs, test))]
+    pub(crate) fn can_pause(&self, actor: u32) -> bool {
+        actor == 0 || self.walkers.contains(&actor)
+    }
+
+    #[cfg(any(native_stubs, test))]
+    fn change_pause(&mut self, name: u32, pause: bool) -> bool {
+        let mut p = self.take_playback(name);
+        let accepted = !pause || p.control != 4;
+        if pause && accepted {
+            p.control = 6;
+            // Release the graph's link to the executing node. This is not
+            // an Animation.Stop: the controller still owns its current pose.
+            p.last_played = 0;
+            p.tracks.clear();
+            p.playing = false;
+        } else if !pause && p.control == 6 {
+            p.control = 0;
+            // A saved suspended actor can already be between two graph edges.
+            p.dirty |= (p.pending != 0 && self.pending_entry() != Some(name)
+                || p.destination.is_some())
+                && !p.destination.is_some_and(|r| r.flags & WAIT_BRIDGE != 0);
+        }
+        self.actors.insert(name, p);
+        accepted
+    }
+
+    #[cfg(any(native_stubs, test))]
+    pub(crate) fn set_paused(&mut self, name: u32, pause: bool) -> bool {
+        if name != 0 {
+            if !self.has_actor(name) {
+                return false;
+            }
+            self.remember_walker(name);
+            return self.change_pause(name, pause);
+        }
+        for index in 0..self.walkers.len() {
+            if !self.change_pause(self.walkers[index], pause) {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub(crate) fn suspended(&self) -> bool {
+        self.actors.values().any(|p| p.control == 6)
+    }
+
+    pub(crate) fn pending_entry(&self) -> Option<u32> {
+        match &self.source {
+            DriverSource::Runtime { pending, .. } => pending.map(|entry| entry.actor),
+            DriverSource::Saved(_) => None,
+        }
+    }
+
+    pub(crate) fn entry_suspended(&self) -> bool {
+        self.pending_entry()
+            .and_then(|actor| self.actors.get(&actor))
+            .is_some_and(|p| p.control == 6)
+    }
+
     pub(crate) fn needs_update(&self) -> bool {
-        self.actors.values().any(|p| p.dirty)
+        self.actors.values().any(|p| p.dirty && p.control != 6)
     }
 
     pub(crate) fn ready(&self) -> bool {
         self.actors.values().any(|p| {
             p.dirty
+                && p.control != 6
                 && (!p.playing
                     || p.destination
                         .is_some_and(|r| r.flags & (INTERRUPT | NO_WAIT) != 0))
@@ -249,6 +325,7 @@ impl SavedDriver {
     }
 
     pub(super) fn select_entry_actor(&mut self, actor: u32, flags: u32) {
+        self.remember_walker(actor);
         if flags & SYNC == 0 {
             self.selected_actor = 0;
         } else if self.selected_actor == 0 {
@@ -277,6 +354,9 @@ impl SavedDriver {
             return true;
         }
         self.select_entry_actor(actor, definition.flags);
+        if let Some(object) = self.release_role(actor) {
+            out.retired_props.push(object);
+        }
         let mut playback = Playback {
             pending: state,
             returning: state,
@@ -297,6 +377,7 @@ impl SavedDriver {
 
     pub(crate) fn request(&mut self, actor: u32, state: u32, flags: u32, out: &mut Frame) -> i32 {
         if state == RESET {
+            out.retired_props.extend(self.take_props());
             for object in self.bindings.values().copied().filter(|&guid| guid != 0) {
                 out.changes.push(TrackChange::StopAll { object });
             }
@@ -335,6 +416,7 @@ impl SavedDriver {
             return -5;
         }
         let mut playback = self.take_playback(actor);
+        self.remember_walker(actor);
         let result = self.enqueue(actor, &mut playback, state, flags, out);
         self.actors.insert(actor, playback);
         result
@@ -458,22 +540,31 @@ impl SavedDriver {
         });
     }
 
-    /// A pass consumes one pending state per actor. A decision can nominate
-    /// the next state but must not recursively enter it on the same pass.
+    #[cfg(test)]
     pub(crate) fn advance(
         &mut self,
         out: &mut Frame,
         is_live: impl Fn(u64) -> bool,
-        mut random: impl FnMut() -> f64,
+        random: impl FnMut() -> f64,
     ) -> bool {
+        self.advance_in(out, &mut (is_live, random))
+    }
+
+    /// A pass consumes one pending state per actor. A decision can nominate
+    /// the next state but must not recursively enter it on the same pass.
+    pub(crate) fn advance_in(&mut self, out: &mut Frame, scene: &mut dyn props::Scene) -> bool {
         use std::ops::Bound::{Excluded, Unbounded};
         let mut ok = true;
         // Keep every other actor visible to decisions, even if it runs later.
         let mut start = Unbounded;
-        while let Some((&actor, _)) = self.actors.range((start, Unbounded)).find(|(_, p)| p.dirty) {
+        while let Some((&actor, _)) = self
+            .actors
+            .range((start, Unbounded))
+            .find(|(_, p)| p.dirty && p.control != 6)
+        {
             start = Excluded(actor);
             let mut playback = self.take_playback(actor);
-            if !self.advance_actor(actor, &mut playback, out, &is_live, &mut random) {
+            if !self.advance_actor(actor, &mut playback, out, scene) {
                 playback.dirty = false;
                 ok = false;
             }
@@ -487,8 +578,7 @@ impl SavedDriver {
         actor: u32,
         p: &mut Playback,
         out: &mut Frame,
-        is_live: &impl Fn(u64) -> bool,
-        random: &mut impl FnMut() -> f64,
+        scene: &mut dyn props::Scene,
     ) -> bool {
         let flags = p.destination.map_or(NORMAL, |r| r.flags);
         let graph = Arc::clone(&self.graph);
@@ -531,7 +621,7 @@ impl SavedDriver {
             self.selected_actor = 0;
         }
         let mut changes = Vec::new();
-        let Some(next) = self.decide(actor, state, &mut changes, is_live, random) else {
+        let Some(next) = self.decide_in(actor, state, &mut changes, scene) else {
             self.emit(&mut out.events, 1, (-7_i32) as u32);
             return false;
         };
@@ -631,52 +721,37 @@ impl SavedDriver {
         self.emit(&mut out.events, 5, id);
     }
 
-    fn decide(
-        &mut self,
-        owner: u32,
-        state: &State,
-        changes: &mut Vec<TrackChange>,
-        is_live: &impl Fn(u64) -> bool,
-        random: &mut impl FnMut() -> f64,
-    ) -> Option<Option<u32>> {
-        let mut pending = state.roots.iter().rev().copied().collect::<Vec<_>>();
-        let mut seen = BTreeSet::new();
-        let mut mirrored = self.mirrored.clone();
-        let mut next = None;
-        while let Some(reference) = pending.pop() {
-            if !seen.insert(reference) {
-                return None;
-            }
-            match state.nodes.get(&reference)? {
+    /// The prepass records the execution queue. A node stays in the pending
+    /// set until after its links are added, but can be queued again later.
+    fn select_actions(&self, state: &State, random: &mut impl FnMut() -> f64) -> Option<Vec<u32>> {
+        // Bound repeated visits on malformed graphs or a random cycle that
+        // never takes its exit. First visits always fit regardless of size.
+        const MAX_REVISITS: usize = 1 << 16;
+        let limit = state.nodes.len().saturating_add(MAX_REVISITS);
+        let mut selected = state.roots.clone();
+        let mut pending = selected.iter().copied().collect::<BTreeSet<_>>();
+        let mut cursor = 0;
+        while let Some(&reference) = selected.get(cursor) {
+            let links: &[u32] = match state.nodes.get(&reference)? {
                 Action::Next(target) => {
                     if !self.graph.states.contains(target) {
                         return None;
                     }
-                    next = Some(*target);
+                    &[]
                 }
-                Action::Mirror {
-                    actor,
-                    enabled,
-                    links,
-                } => {
-                    if self.can_control(owner, *actor) {
-                        if *enabled {
-                            mirrored.insert(*actor);
-                        } else {
-                            mirrored.remove(actor);
-                        }
-                    }
-                    pending.extend(links.iter().rev().copied());
-                }
+                Action::Mirror { links, .. }
+                | Action::Animate { links, .. }
+                | Action::Prop { links, .. } => links,
                 Action::Select { parameter, cases } => {
                     let value = self
                         .parameters
                         .get(parameter)
                         .filter(|&&v| v != 0)
                         .or_else(|| self.graph.parameters.get(parameter))?;
-                    if let Some((_, links)) = cases.iter().find(|(id, _)| id == value) {
-                        pending.extend(links.iter().rev().copied());
-                    }
+                    cases
+                        .iter()
+                        .find(|(id, _)| id == value)
+                        .map_or(&[][..], |(_, links)| links.as_slice())
                 }
                 Action::Random { choices, .. } => {
                     let sum = choices.iter().try_fold(0., |acc, (bits, _)| {
@@ -688,7 +763,68 @@ impl SavedDriver {
                         value -= f64::from(f32::from_bits(*bits));
                         value < 0.
                     })?;
-                    pending.extend(links.iter().rev().copied());
+                    links
+                }
+            };
+            // Native hash buckets depend on process-local pointer values.
+            // Keep file order as the stable tie-break for pending peers.
+            selected.extend(links.iter().copied().filter(|id| pending.insert(*id)));
+            if selected.len() > limit {
+                return None;
+            }
+            pending.remove(&reference);
+            cursor += 1;
+        }
+        Some(selected)
+    }
+
+    #[cfg(test)]
+    fn decide(
+        &mut self,
+        owner: u32,
+        state: &State,
+        changes: &mut Vec<TrackChange>,
+        is_live: &impl Fn(u64) -> bool,
+        random: &mut impl FnMut() -> f64,
+    ) -> Option<Option<u32>> {
+        self.decide_in(owner, state, changes, &mut (is_live, random))
+    }
+
+    fn decide_in(
+        &mut self,
+        owner: u32,
+        state: &State,
+        changes: &mut Vec<TrackChange>,
+        scene: &mut dyn props::Scene,
+    ) -> Option<Option<u32>> {
+        let mut mirrored = self.mirrored.clone();
+        let mut staged = Vec::new();
+        let mut next = None;
+        let selected = self.select_actions(state, &mut || scene.random())?;
+        let mut props = props::Props::new(scene);
+        for reference in selected {
+            match state.nodes.get(&reference)? {
+                Action::Next(target) => next = Some(*target),
+                Action::Select { .. } | Action::Random { .. } => {}
+                Action::Prop {
+                    actor,
+                    parameter,
+                    resource,
+                    ..
+                } => {
+                    if let Some(actor) = actor.filter(|&actor| self.can_control(owner, actor)) {
+                        props.bind(self, owner, actor, *parameter, *resource)?;
+                    }
+                }
+                Action::Mirror { actor, enabled, .. } => {
+                    if !self.can_control(owner, *actor) {
+                        continue;
+                    }
+                    if *enabled {
+                        mirrored.insert(*actor);
+                    } else {
+                        mirrored.remove(actor);
+                    }
                 }
                 Action::Animate {
                     actor,
@@ -697,15 +833,20 @@ impl SavedDriver {
                     flags,
                     priority,
                     speed,
+                    ..
                 } => {
                     let actor = actor.unwrap_or(owner);
                     if !self.can_control(owner, actor) {
                         continue;
                     }
-                    let object = *self.bindings.get(&actor)?;
-                    if object == 0 || !is_live(object) {
-                        return None;
-                    }
+                    let Some(object) = props.live_binding(self, actor) else {
+                        // Play and Stop need a target, but a declared role can
+                        // be vacant. Its links already took part in selection.
+                        if !self.has_actor(actor) {
+                            return None;
+                        }
+                        continue;
+                    };
                     let priority = self.animation_priority(*flags, *priority);
                     let change = if let Some(clip) = clip {
                         let speed = f32::from_bits(*speed);
@@ -737,11 +878,13 @@ impl SavedDriver {
                     } else {
                         TrackChange::Stop { object, priority }
                     };
-                    changes.push(change);
+                    staged.push(change);
                 }
             }
         }
+        props.commit(self);
         self.mirrored = mirrored;
+        changes.extend(staged);
         Some(next)
     }
 }

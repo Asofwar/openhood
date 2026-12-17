@@ -177,6 +177,35 @@ impl Deck {
         anyhow::bail!("foundation catalog unavailable")
     }
 
+    /// A single sector suffices for the lot-wide construction query.
+    #[cfg(native_stubs)]
+    pub(crate) fn has_foundation(&self) -> Result<bool, Unsupported> {
+        let Some(grid) = self.layer()? else {
+            return Ok(false);
+        };
+        let [width, depth, levels] = grid.dimensions();
+        for layer in 0..levels {
+            for x in 0..width {
+                for z in 0..depth {
+                    let products = grid
+                        .products([x as i32, z as i32], layer)
+                        .ok_or(Unsupported)?;
+                    for product in products {
+                        if product != -1
+                            && matches!(
+                                self.kind(product).map_err(|_| Unsupported)?,
+                                Some(1 | 2 | 7..=9)
+                            )
+                        {
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
     /// Product kind shared by all four sectors of a tile.
     pub(crate) fn material(&self, tile: [i32; 2], level: i32) -> Result<Option<u32>, Unsupported> {
         self.sector_material(tile, level, 15, false)
@@ -205,6 +234,28 @@ impl Deck {
             self.kind(product)
         })
         .map_err(|_| Unsupported)
+    }
+
+    /// A placed sector still reserves its floor when the catalog product
+    /// is unavailable. This query reads the saved product ID directly.
+    #[cfg(native_stubs)]
+    pub(crate) fn occupied_sectors(&self, tile: [i32; 2], level: i32) -> Result<u8, Unsupported> {
+        let Some(layer) = self.layer()? else {
+            return Ok(0);
+        };
+        if level < self.levels[0] || level > self.levels[1] {
+            return Ok(0);
+        }
+        let products = layer
+            .products(tile, (level - self.levels[0]) as u32)
+            .ok_or(Unsupported)?;
+        let mut mask = 0;
+        for (sector, product) in products.into_iter().enumerate() {
+            if product != -1 {
+                mask |= 1 << sector;
+            }
+        }
+        Ok(mask)
     }
 
     /// A deck excludes pool and fountain products. A missing catalog record

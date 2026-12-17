@@ -39,9 +39,11 @@ namespace OpenHood.Compat
 
         internal static void TrackOriginal(byte[] image, ReaderParameters reader)
         {
+            // Assembly signatures also need the original bytes when
+            // resuming saved task stacks is disabled.
+            SavedTaskLayout.Register(image);
             if (!enabled)
                 return;
-            SavedTaskLayout.Register(image);
             using (var stream = new MemoryStream(image, false))
             using (var assembly = AssemblyDefinition.ReadAssembly(stream, reader))
                 images[assembly.Name.Name] = image;
@@ -183,22 +185,16 @@ namespace OpenHood.Compat
         }
 
         /// <summary>
-        /// After the original reference patch, a stack is either committed or rejected. The native
-        /// context transfer that follows in the original body is not used.
+        /// Let the native context transfer validate the complete field table before
+        /// scheduling the continuation. The original slot writes still follow it.
         /// </summary>
         private static void PatchRestore(MethodDefinition method)
         {
             Instruction original = At(method, 0x43, OpCodes.Ldarg_1);
             var il = method.Body.GetILProcessor();
-            var rejected = il.Create(OpCodes.Ldc_I4_0);
             il.InsertBefore(original, il.Create(OpCodes.Ldarg_0));
-            il.InsertBefore(original, il.Create(OpCodes.Ldarg_1));
-            il.InsertBefore(original, il.Create(OpCodes.Call, Helper(method, "TryRestore")));
-            il.InsertBefore(original, il.Create(OpCodes.Brfalse, rejected));
-            il.InsertBefore(original, il.Create(OpCodes.Ldc_I4_1));
-            il.InsertBefore(original, il.Create(OpCodes.Ret));
-            il.InsertBefore(original, rejected);
-            il.InsertBefore(original, il.Create(OpCodes.Ret));
+            il.InsertBefore(original, il.Create(OpCodes.Call,
+                method.Module.ImportReference(typeof(TaskControlBridge).GetMethod("StageRestore"))));
         }
 
         /// <summary>A worker that waited for its restore continues the committed stack instead of resetting.</summary>

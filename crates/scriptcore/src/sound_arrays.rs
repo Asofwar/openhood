@@ -80,8 +80,107 @@ unsafe fn wide(pointer: *const u16) -> Option<String> {
     Some(String::from_utf16_lossy(&units))
 }
 
+/// # Safety
+/// The alias borrows UTF-16 text and the counted slot-marshaler buffer.
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+pub(crate) unsafe fn start(
+    label: *const u16,
+    names: *const u16,
+    objects: *const std::ffi::c_void,
+) -> u32 {
+    // SAFETY: All three pointers belong to the live call.
+    let (label, names, ids) =
+        unsafe { (wide(label), wide(names), crate::native::object_ids(objects)) };
+    let Some(Some(ids)) = ids else {
+        return 0;
+    };
+    crate::saved_native_reader::sound_arrays::start(
+        &label.unwrap_or_default(),
+        &names.unwrap_or_default(),
+        &ids,
+    )
+}
+
+/// # Safety
+/// Like start, the input is the custom counted array, never a SAFEARRAY.
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+pub(crate) unsafe fn update(id: u32, names: *const u16, objects: *const std::ffi::c_void) -> i8 {
+    // SAFETY: The call lends both buffers exclusively for this read.
+    let (names, ids) = unsafe { (wide(names), crate::native::object_ids(objects)) };
+    let Some(ids) = ids else {
+        return 1;
+    };
+    i8::from(crate::saved_native_reader::sound_arrays::update(
+        id,
+        &names.unwrap_or_default(),
+        &ids.unwrap_or_default(),
+    ))
+}
+
 /// Most children an array takes.
 pub(crate) const MAX_CHILDREN: usize = 8;
+
+/// The original imports use a SAFEARRAY of UInt64 and skip runs of
+/// commas when looking for the next event. Keep only the requested
+/// children. The mixer must never run while caller storage is locked.
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+unsafe fn original_arguments(
+    names: *const u16,
+    objects: *mut std::ffi::c_void,
+) -> Option<(String, Vec<u64>)> {
+    // SAFETY: the caller borrows both arguments until the import returns.
+    let objects = unsafe {
+        crate::native::safearray::with_ref::<u64, _>(objects, |ids| {
+            (1..=MAX_CHILDREN)
+                .contains(&ids.len())
+                .then(|| ids.to_vec())
+        })
+    }??;
+    let names = unsafe { wide(names) }?;
+    let events: Vec<_> = names
+        .split(',')
+        .filter(|s| !s.is_empty())
+        .take(objects.len())
+        .collect();
+    (events.len() == objects.len()).then(|| (events.join(","), objects))
+}
+
+/// Start a group from borrowed UTF-16 strings and an Automation ID array.
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+pub(crate) unsafe fn start_original(
+    label: *const u16,
+    names: *const u16,
+    objects: *mut std::ffi::c_void,
+) -> u32 {
+    let Some((names, objects)) = (unsafe { original_arguments(names, objects) }) else {
+        return 0;
+    };
+    let label = unsafe { wide(label) }.unwrap_or_default();
+    crate::saved_native_reader::sound_arrays::start(&label, &names, &objects)
+}
+
+/// Reject malformed groups before the existing mixer processes the update.
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+pub(crate) unsafe fn update_original(
+    id: u32,
+    names: *const u16,
+    objects: *mut std::ffi::c_void,
+) -> i8 {
+    if id == 0 {
+        return 0;
+    }
+    let Some((names, objects)) = (unsafe { original_arguments(names, objects) }) else {
+        return 0;
+    };
+    i8::from(crate::saved_native_reader::sound_arrays::update(
+        id, &names, &objects,
+    ))
+}
 
 /// The children the script asks for: event names joined by commas, paired
 /// in order with the object IDs. `None` without children, with more than
@@ -141,6 +240,32 @@ pub(crate) fn change(current: &[(u64, String)], requested: Vec<(u64, String)>) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(native_stubs)]
+    #[allow(unsafe_code)]
+    #[test]
+    fn original_arrays_require_one_nonempty_name_per_64_bit_object() {
+        use crate::native::safearray;
+        let objects = safearray::allocate(&[u64::MAX, 1u64 << 41]).unwrap();
+        let wrong = safearray::allocate(&[0i64]).unwrap();
+        let many = safearray::allocate(&[1u64; MAX_CHILDREN + 1]).unwrap();
+        let names: Vec<_> = ",a,,b,c\0".encode_utf16().collect();
+        let short: Vec<_> = "a,,\0".encode_utf16().collect();
+        // SAFETY: the test owns the arrays and both terminated UTF-16 strings.
+        unsafe {
+            assert_eq!(
+                original_arguments(names.as_ptr(), objects),
+                Some(("a,b".to_owned(), vec![u64::MAX, 1u64 << 41]))
+            );
+            assert_eq!(update_original(0, names.as_ptr(), objects), 0);
+            assert_eq!(update_original(1, short.as_ptr(), objects), 0);
+            assert_eq!(update_original(1, names.as_ptr(), wrong), 0);
+            assert_eq!(start_original(std::ptr::null(), names.as_ptr(), many), 0);
+            safearray::release(objects).unwrap();
+            safearray::release(wrong).unwrap();
+            safearray::release(many).unwrap();
+        }
+    }
 
     fn set(items: &[(u64, &str)]) -> Vec<(u64, String)> {
         items.iter().map(|&(o, n)| (o, n.to_owned())).collect()

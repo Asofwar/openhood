@@ -1,0 +1,181 @@
+//! Scheduler checks for TaskControl. The managed thunk owns all object roots,
+//! boxed frames and typed field operations. No GC reference lives in Rust.
+
+use super::{oh_task_current, tasks, valid_id, yielding};
+use oh_scripthost::scheduler::Suspension;
+use std::collections::BTreeSet;
+use std::ffi::c_void;
+use std::ptr::null_mut;
+use std::sync::{Mutex, OnceLock};
+
+type Pointer = *mut c_void;
+type Dispatch = extern "system" fn(u32, u64, Pointer, Pointer, i32, u32) -> Pointer;
+static DISPATCH: OnceLock<Dispatch> = OnceLock::new();
+static NATIVE_WAITS: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
+
+#[repr(u32)]
+enum Operation {
+    Get = 1,
+    Methods,
+    Set,
+    GetValue,
+    SetValue,
+    Resolve,
+    Link,
+    Checksum,
+    Capture,
+    Resume,
+    ChecksumHandle,
+}
+
+/// Install the rooted managed callback before starting any script workers.
+#[no_mangle]
+pub extern "system" fn oh_task_set_control(callback: Option<Dispatch>) -> i32 {
+    match callback {
+        Some(callback) if DISPATCH.set(callback).is_ok() => 1,
+        _ => -1,
+    }
+}
+
+fn invoke(operation: Operation, id: u64, a: Pointer, b: Pointer) -> Pointer {
+    DISPATCH.get().map_or(null_mut(), |callback| {
+        callback(operation as u32, id, a, b, 0, 0)
+    })
+}
+
+pub(super) struct Snapshot {
+    id: u64,
+    native: bool,
+}
+
+impl Drop for Snapshot {
+    fn drop(&mut self) {
+        if self.native {
+            NATIVE_WAITS
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .remove(&self.id);
+        }
+        invoke(Operation::Resume, self.id, null_mut(), null_mut());
+    }
+}
+
+/// Called on the yielding thread outside its worker borrow and the scheduler lock.
+pub(super) fn capture() -> Option<Snapshot> {
+    let id = oh_task_current();
+    if !valid_id(id) || invoke(Operation::Capture, id, null_mut(), null_mut()).is_null() {
+        return None;
+    }
+    Some(Snapshot { id, native: false })
+}
+
+/// A native wait can span several polling passes. Borrow the incoming callback
+/// only while Mono turns it back into a rooted delegate on the calling thread.
+pub(super) fn capture_native(callback: Pointer) -> Option<Snapshot> {
+    let dispatch = DISPATCH.get()?;
+    let id = oh_task_current();
+    if !valid_id(id) || !NATIVE_WAITS.lock().ok()?.insert(id) {
+        return None;
+    }
+    if dispatch(Operation::Capture as u32, id, callback, null_mut(), 0, 1).is_null() {
+        NATIVE_WAITS.lock().ok()?.remove(&id);
+        return None;
+    }
+    Some(Snapshot { id, native: true })
+}
+
+pub(crate) fn get(id: u64, methods_only: i32, context: Pointer) -> i32 {
+    let (Some(dispatch), Ok(state)) = (DISPATCH.get(), tasks().runtime.suspension(id)) else {
+        return 0;
+    };
+    if context.is_null() || id == oh_task_current() {
+        return 0;
+    }
+    // The managed adapter initializes the output to the empty context. An
+    // absent stack is a successful query, unlike an invalid self-inspection.
+    let ticks = match state {
+        None => return 1,
+        Some(Suspension::Ready | Suspension::External) => -1,
+        Some(Suspension::Sleeping(ticks)) => i32::try_from(ticks).unwrap_or(i32::MAX),
+        Some(Suspension::Waiting) => -2,
+    };
+    let handle = if NATIVE_WAITS.lock().is_ok_and(|waits| waits.contains(&id)) {
+        let handle = yielding::external();
+        if handle == 0 {
+            return 0;
+        }
+        handle
+    } else {
+        0
+    };
+    let op = if methods_only != 0 {
+        Operation::Methods
+    } else {
+        Operation::Get
+    };
+    let success = !dispatch(op as u32, id, context, null_mut(), ticks, handle).is_null();
+    if !success && handle != 0 {
+        yielding::release(handle);
+    }
+    i32::from(success)
+}
+
+pub(crate) fn set(id: u64, context: Pointer) -> i32 {
+    if context.is_null()
+        || !valid_id(id)
+        || id == oh_task_current()
+        || !matches!(
+            tasks().runtime.suspension(id),
+            Ok(Some(Suspension::Waiting))
+        )
+    {
+        return 0;
+    }
+    i32::from(!invoke(Operation::Set, id, context, null_mut()).is_null())
+}
+
+fn field(id: u64, operation: Operation, target: Pointer, input: Pointer) -> Pointer {
+    if target.is_null()
+        || !valid_id(id)
+        || id == oh_task_current()
+        || !matches!(tasks().runtime.suspension(id), Ok(Some(_)))
+    {
+        return null_mut();
+    }
+    invoke(operation, id, target, input)
+}
+
+pub(crate) fn get_value(id: u64, slot: Pointer) -> Pointer {
+    field(id, Operation::GetValue, slot, null_mut())
+}
+
+pub(crate) fn set_value(id: u64, slot: Pointer, value: Pointer) {
+    field(id, Operation::SetValue, slot, value);
+}
+
+pub(crate) fn resolve(id: u64, slot: Pointer) -> i32 {
+    i32::from(!field(id, Operation::Resolve, slot, null_mut()).is_null())
+}
+
+pub(crate) fn link(id: u64, slot: Pointer, source: Pointer) {
+    if !source.is_null() {
+        field(id, Operation::Link, slot, source);
+    }
+}
+
+pub(crate) fn checksum(method: Pointer, output: Pointer) -> i32 {
+    checksum_for(Operation::Checksum, method, output)
+}
+
+/// The original symbol receives RuntimeMethodHandle.Value. Never dereference it
+/// or use it as a function pointer. The managed bridge resolves its identity.
+pub(crate) fn checksum_handle(method: Pointer, output: Pointer) -> i32 {
+    checksum_for(Operation::ChecksumHandle, method, output)
+}
+
+fn checksum_for(operation: Operation, method: Pointer, output: Pointer) -> i32 {
+    if method.is_null() || output.is_null() {
+        return 0;
+    }
+    i32::from(!invoke(operation, 0, method, output).is_null())
+}

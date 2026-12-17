@@ -256,6 +256,13 @@ impl EdgeWorld for Boundary<'_, '_> {
     fn anchor(&self, level: i32) -> Result<Option<Point>, Unsupported> {
         let world = self.map.world;
         let lot_id = self.map.id();
+        #[cfg(native_stubs)]
+        if let Some(reader) = world.reader {
+            let entrance = reader.portal_edits.entrance(lot_id);
+            if entrance.enabled {
+                return Ok(Some([entrance.point[0], entrance.point[2]]));
+            }
+        }
         if world.grids(lot_id)?.water.is_none() {
             return Ok(None);
         }

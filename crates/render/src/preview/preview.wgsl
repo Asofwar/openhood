@@ -11,11 +11,19 @@ struct VertexOutput {
     // Per-vertex Phong light and the instance's room membership.
     @location(8) interior_light: vec3<f32>,
     @location(9) @interpolate(flat) interior_flag: f32,
+    @location(10) @interpolate(flat) waterline: f32,
+    @location(11) @interpolate(flat) weather: vec3<f32>,
 }
 
 @group(0) @binding(0) var<uniform> view_projection: mat4x4<f32>;
 @group(1) @binding(0) var diffuse: texture_2d<f32>;
 @group(1) @binding(1) var diffuse_sampler: sampler;
+struct AuthoredMaterial {
+    bloom_and_tint: vec4<f32>,
+    alpha_test: vec4<f32>,
+}
+@group(1) @binding(4) var<uniform> authored_material: AuthoredMaterial;
+@group(1) @binding(6) var material_aux: texture_2d<f32>;
 
 fn rotate_y(v: vec3<f32>, sin_cos: vec2<f32>) -> vec3<f32> {
     return vec3(sin_cos.y * v.x + sin_cos.x * v.z, v.y, sin_cos.y * v.z - sin_cos.x * v.x);
@@ -26,9 +34,17 @@ fn transform_vertex(
     uv: vec2<f32>, secondary_uv: vec2<f32>, billboard: vec2<f32>,
 ) -> VertexOutput {
     let world = position_scale.xyz + position_scale.w * rotate_y(position, sin_cos);
+    var world_normal = rotate_y(normal, sin_cos);
+    let horizontal_squared = dot(sin_cos, sin_cos);
+    // A vertically scaled post uses reciprocal horizontal coefficients.
+    // Apply the inverse transpose for its normals, preserving zero vectors.
+    if abs(horizontal_squared - 1.0) > 0.00001 && dot(normal, normal) > 0.0 {
+        world_normal.y *= horizontal_squared;
+        world_normal = normalize(world_normal);
+    }
     return VertexOutput(
         view_projection * vec4<f32>(world, 1.0),
-        rotate_y(normal, sin_cos),
+        world_normal,
         uv,
         world,
         secondary_uv,
@@ -38,6 +54,8 @@ fn transform_vertex(
         0.0,
         vec3(0.0),
         0.0,
+        -3.4028234e38,
+        vec3(0.0),
     );
 }
 
@@ -56,9 +74,16 @@ fn vertex(
     @location(3) position_scale: vec4<f32>, @location(4) sin_cos: vec2<f32>,
     @location(10) interior_light: vec4<f32>,
     @location(11) direct: vec3<f32>, @location(12) direction: vec3<f32>,
+    @location(13) waterline: f32,
 ) -> VertexOutput {
     var output = transform_vertex(position, normal, position_scale, sin_cos, uv, uv, vec2(0.0, 0.3));
-    output.interior_light = object_light(output.normal, interior_light.rgb, direct, direction);
+    output.waterline = waterline;
+    if interior_light.w == 0.0 {
+        output.interior_light = interior_light.rgb;
+        output.weather = direct;
+    } else {
+        output.interior_light = object_light(output.normal, interior_light.rgb, direct, direction);
+    }
     output.interior_flag = interior_light.w;
     return output;
 }
@@ -80,7 +105,12 @@ fn billboard_vertex(
         mix(secondary_uv.xy, secondary_uv.zw, uv),
         billboard,
     );
-    output.interior_light = object_light(output.normal, interior_light.rgb, direct, direction);
+    if interior_light.w == 0.0 {
+        output.interior_light = interior_light.rgb;
+        output.weather = direct;
+    } else {
+        output.interior_light = object_light(output.normal, interior_light.rgb, direct, direction);
+    }
     output.interior_flag = interior_light.w;
     return output;
 }
@@ -105,10 +135,21 @@ fn sample_diffuse(input: VertexOutput) -> vec4<f32> {
     return primary;
 }
 
+// An object overlay shares the diffuse UVs. Its alpha interpolates all
+// four channels before the existing lighting and cutout tests.
+fn sample_object_color(input: VertexOutput) -> vec4<f32> {
+    let base = sample_diffuse(input);
+    if authored_material.alpha_test.w < 0.0 {
+        let layer = textureSample(material_aux, diffuse_sampler, input.uv);
+        return mix(base, layer, layer.a);
+    }
+    return base;
+}
+
 fn shade_oriented(
     input: VertexOutput, front: bool, light: vec3<f32>, visibility: f32, handedness: f32,
 ) -> vec4<f32> {
-    return shade_material(input, sample_diffuse(input), front, light, visibility, handedness);
+    return shade_material(input, sample_object_color(input), front, light, visibility, handedness);
 }
 
 fn shade_material(

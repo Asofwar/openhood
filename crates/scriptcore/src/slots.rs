@@ -17,6 +17,90 @@ use oh_world::native_objects::{
 
 use crate::{resources, save_resource_scope, saved_native_reader};
 
+pub(super) use saved_native_reader::slot_links::{attach_to_slot, can_attach};
+
+/// The host stores the direct-bone discriminator in a single byte. A
+/// missing child does not write through the caller's pointer.
+pub(super) unsafe fn parent_slot(child: u64, bone: *mut c_void) -> u32 {
+    let Some(parent) = saved_native_reader::parent_attachment(child) else {
+        return 0;
+    };
+    if !bone.is_null() {
+        // SAFETY: the caller passes a writable by-reference Boolean.
+        unsafe {
+            bone.cast::<u8>()
+                .write(u8::from(parent.is_some_and(|p| p.flags[1] != 0)))
+        };
+    }
+    parent.map_or(0, |p| p.slot_hash)
+}
+
+unsafe fn read_offset(
+    [translation, axis]: [*const c_void; 2],
+    radians: f32,
+    parent: NativeParent,
+) -> Result<NativeTransform> {
+    // SAFETY: both by-reference vectors are readable for twelve bytes.
+    // Reading byte arrays avoids an alignment requirement on the Mono side.
+    let position = unsafe { translation.cast::<[u8; 12]>().as_ref() }
+        .context("missing attachment translation")?;
+    let axis = unsafe { axis.cast::<[u8; 12]>().as_ref() }.context("missing attachment axis")?;
+    let position = crate::native::read_vector3(*position);
+    ensure!(
+        position.iter().all(|v| v.is_finite()),
+        "invalid attachment translation"
+    );
+    let rotation = attachment_rotation(crate::native::read_vector3(*axis), radians)?;
+    Ok(NativeTransform {
+        position,
+        rotation,
+        parent: Some(parent),
+    })
+}
+
+/// Direct joints use the rig's name hash, independently of the RSLT table.
+pub(super) unsafe fn attach_to_bone_with_offset(
+    child: u64,
+    parent: u64,
+    bone: u32,
+    [occupy, force]: [u8; 2],
+    offset: [*const c_void; 2],
+    radians: f32,
+) -> i32 {
+    let link = NativeParent {
+        guid: parent,
+        slot_hash: bone,
+        flags: [u8::from(occupy != 0), 1],
+    };
+    // SAFETY: these are the two Vector3 references from the native entry.
+    let Ok(local) = (unsafe { read_offset(offset, radians, link) }) else {
+        saved_native_reader::record_unimplemented("Slots_AttachToBoneWithOffsetImpl");
+        return 2;
+    };
+    saved_native_reader::slot_links::attach_bone(child, local, force != 0)
+}
+
+/// A query never acquires the slot or resets the parent's pose.
+pub(super) unsafe fn can_attach_with_offset(
+    child: u64,
+    parent: u64,
+    name: u32,
+    coords: [*const c_void; 2],
+    radians: f32,
+) -> i32 {
+    let link = NativeParent {
+        guid: parent,
+        slot_hash: name,
+        flags: [0, 0],
+    };
+    // SAFETY: these are the two Vector3 references borrowed by the import.
+    let Ok(offset) = (unsafe { read_offset(coords, radians, link) }) else {
+        saved_native_reader::record_unimplemented("Slots_CanAttachToSlotWithOffsetImpl");
+        return 2;
+    };
+    can_attach(child, parent, name, Some(offset))
+}
+
 pub(super) enum SlotCategory {
     Routing,
     Containment,
@@ -44,6 +128,7 @@ impl SlotCategory {
 #[link(name = "ole32")]
 extern "system" {
     fn CoTaskMemAlloc(bytes: usize) -> *mut c_void;
+    fn CoTaskMemFree(block: *mut c_void);
 }
 
 pub(super) fn read_slot_resource<T>(key: Tgi, decode: impl Fn(&[u8]) -> Result<T>) -> Result<T> {
@@ -72,21 +157,38 @@ pub(crate) fn find_slot_resource<T>(
 ///
 /// A saved component can name an RSLT key that no package provides. Such a
 /// component has no static rows, so the result is the same `null` as an empty table.
-fn slot_name_words(category: &SlotCategory, resource: Option<&[u8]>) -> Result<*mut c_void> {
+fn name_array(
+    category: &SlotCategory,
+    resource: Option<&[u8]>,
+    allocate: fn(&[u32]) -> Result<*mut c_void>,
+) -> Result<*mut c_void> {
     match resource {
-        Some(bytes) => allocate_words(&category.parse_names(bytes)?),
+        Some(bytes) => allocate(&category.parse_names(bytes)?),
         None => Ok(ptr::null_mut()),
     }
 }
 
 /// Returns a count-prefixed uint32 array owned by the custom Mono result marshaler.
 pub(super) fn slot_names(guid: u64, category: SlotCategory) -> *mut c_void {
+    names_with(guid, category, allocate_words)
+}
+
+/// The original engine import transfers a SAFEARRAY(VT_UI4) to its caller.
+pub(super) fn native_slot_names(guid: u64, category: SlotCategory) -> *mut c_void {
+    names_with(guid, category, crate::native::safearray::allocate)
+}
+
+fn names_with(
+    guid: u64,
+    category: SlotCategory,
+    allocate: fn(&[u32]) -> Result<*mut c_void>,
+) -> *mut c_void {
     let Some(key) = saved_native_reader::object_slot_resource(guid) else {
         return ptr::null_mut();
     };
     // An absent table is not a failure: the component simply has no static slots.
-    let result = find_slot_resource(key, |bytes| slot_name_words(&category, Some(bytes)))
-        .and_then(|buffer| buffer.map_or_else(|| slot_name_words(&category, None), Ok));
+    let result = find_slot_resource(key, |bytes| name_array(&category, Some(bytes), allocate))
+        .map(|buffer| buffer.unwrap_or(ptr::null_mut()));
     match result {
         Ok(buffer) => buffer,
         Err(error) => {
@@ -116,13 +218,22 @@ fn slot_frame(guid: u64, name: u32) -> Result<Option<[[f32; 4]; 4]>> {
     let Some((key, pose)) = saved_native_reader::object_slot_pose(guid) else {
         return Ok(None);
     };
+    let Some(slot) = find_slot_resource(key, |bytes| {
+        Ok(lot::parse_slot_table(bytes)?.named_slot(name).copied())
+    })?
+    .flatten() else {
+        return Ok(None);
+    };
     let pose = pose.context("unresolved slot owner pose")?;
-    let local = read_slot_resource(key, |bytes| {
-        lot::parse_slot_table(bytes)?
-            .static_placement_matrix(name)
-            .context("unresolved static slot matrix")
-    })?;
-    let frame = pose.transform_affine(local);
+    let mut local = crate::route_search::world_slots::local_matrix(&slot);
+    // Water-relative containment slots override local Y after the RSLT adjustment.
+    if slot.flags.unwrap_or_default() & 0x0080_0000 != 0 {
+        let sea = saved_native_reader::ponds::with_water(|world| world.routing.sea_level)
+            .flatten()
+            .context("missing water-relative slot sea level")?;
+        local[3][1] = sea - pose.position[1];
+    }
+    let frame = pose.transform_affine(std::array::from_fn(|axis| local.map(|row| row[axis])));
     ensure!(
         frame.iter().flatten().all(|value| value.is_finite()),
         "non-finite world slot matrix"
@@ -138,15 +249,32 @@ fn slot_frame(guid: u64, name: u32) -> Result<Option<[[f32; 4]; 4]>> {
     })))
 }
 
-pub(super) fn slot_position(guid: u64, name: u32, floor_query: u32, _option: u8) -> [f32; 3] {
-    match slot_frame(guid, name) {
-        Ok(Some(frame)) if floor_query == 0 => [frame[3][0], frame[3][1], frame[3][2]],
-        Ok(None) => [0.0; 3],
-        _ => {
-            saved_native_reader::record_unimplemented("Slots_GetPositionOfSlotImpl");
-            [0.0; 3]
-        }
-    }
+pub(super) fn slot_position(
+    guid: u64,
+    name: u32,
+    age_gender_species: u32,
+    is_exit_slot: u8,
+) -> [f32; 3] {
+    let position = || -> Result<[f32; 3]> {
+        let Some(frame) = slot_frame(guid, name)? else {
+            return Ok([0.0; 3]);
+        };
+        let [x, y, z, _] = saved_native_reader::rooms::portal_slot(
+            guid,
+            frame[3],
+            age_gender_species,
+            is_exit_slot != 0,
+        )?;
+        Ok([x, y, z])
+    };
+    position().unwrap_or_else(|error| {
+        saved_native_reader::record_unimplemented("Slots_GetPositionOfSlotImpl");
+        let _ = writeln!(
+            io::stderr().lock(),
+            "Cannot resolve slot {name:08X} on {guid:016X}: {error:#}"
+        );
+        [0.0; 3]
+    })
 }
 
 pub(super) fn slot_matrix(guid: u64, name: u32) -> [u8; 64] {
@@ -188,35 +316,18 @@ pub(super) unsafe fn attach_to_slot_with_offset(
             occupy_slot == 0 && force_bind_pose <= 1,
             "unsupported attachment flags"
         );
-        let translation = unsafe { translation.cast::<[u8; 12]>().as_ref() }
-            .context("missing attachment translation")?;
-        let axis =
-            unsafe { axis.cast::<[u8; 12]>().as_ref() }.context("missing attachment axis")?;
-        let position = crate::native::read_vector3(*translation);
-        let axis = crate::native::read_vector3(*axis);
-        ensure!(
-            position.iter().all(|v| v.is_finite()),
-            "invalid attachment translation"
-        );
-        let rotation = attachment_rotation(axis, radians)?;
+        let link = NativeParent {
+            guid: parent,
+            slot_hash: name,
+            flags: [occupy_slot, 0],
+        };
+        // SAFETY: the caller supplied both by-reference vectors.
+        let local = unsafe { read_offset([translation, axis], radians, link) }?;
         let Some(mut slot) = read_slot_resource(key, |bytes| attachment_frame(bytes, name))? else {
             return Ok(false);
         };
         slot.resting_bone_frame = resolve_resting_slot_bone(parent, slot.bone_hash);
-        saved_native_reader::attach_effect_to_slot(
-            child,
-            key,
-            NativeTransform {
-                position,
-                rotation,
-                parent: Some(NativeParent {
-                    guid: parent,
-                    slot_hash: name,
-                    flags: [occupy_slot, 0],
-                }),
-            },
-            slot,
-        )
+        saved_native_reader::attach_effect_to_slot(child, key, local, slot)
     };
     match attach() {
         Ok(attached) => i32::from(attached),
@@ -298,6 +409,24 @@ pub(super) fn allocate_words(names: &[u32]) -> Result<*mut c_void> {
     if names.is_empty() {
         return Ok(ptr::null_mut());
     }
+    allocate_counted_words(names)
+}
+
+/// Allocate both results before transferring either of them to Mono.
+pub(crate) fn allocate_word_pair(a: &[u32], b: &[u32]) -> Result<(*mut c_void, *mut c_void)> {
+    let first = allocate_counted_words(a)?;
+    match allocate_counted_words(b) {
+        Ok(second) => Ok((first, second)),
+        Err(error) => {
+            // SAFETY: the first block still belongs to us on this path.
+            unsafe { CoTaskMemFree(first) };
+            Err(error)
+        }
+    }
+}
+
+/// A primary footprint with no areas still returns an allocated zero count.
+pub(crate) fn allocate_counted_words(names: &[u32]) -> Result<*mut c_void> {
     ensure!(
         names.len() < i32::MAX as usize / size_of::<u32>(),
         "slot names exceed Mono array size"
@@ -317,25 +446,35 @@ pub(super) fn allocate_words(names: &[u32]) -> Result<*mut c_void> {
 mod tests {
     use super::*;
 
-    extern "system" {
-        fn CoTaskMemFree(block: *mut c_void);
+    /// Builds a one-chunk RCOL holding one routing, containment or FX row.
+    fn table(name: u32, bone: u32, counts: [u32; 3]) -> Vec<u8> {
+        adjusted_table(name, bone, counts, 0, None)
     }
 
-    /// Builds a one-chunk RCOL holding one routing, containment or FX row.
-    fn table(name: u32, bone: u32, [routing, containment, fx]: [u32; 3]) -> Vec<u8> {
+    fn adjusted_table(
+        name: u32,
+        bone: u32,
+        [routing, containment, fx]: [u32; 3],
+        flags: u32,
+        offset: Option<[f32; 6]>,
+    ) -> Vec<u8> {
         let mut chunk = b"RSLT".to_vec();
         for word in [4u32, routing, containment, fx, 0, 0, name, bone] {
             chunk.extend_from_slice(&word.to_le_bytes());
         }
         if containment != 0 {
-            chunk.extend_from_slice(&0u32.to_le_bytes());
+            chunk.extend_from_slice(&flags.to_le_bytes());
         }
         for value in [
             1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 2.5, 0.0, 0.0, 1.0, 0.0,
         ] {
             chunk.extend_from_slice(&value.to_le_bytes());
         }
-        chunk.extend_from_slice(&0u32.to_le_bytes());
+        chunk.extend_from_slice(&u32::from(offset.is_some()).to_le_bytes());
+        if let Some(offset) = offset {
+            chunk.extend(0u32.to_le_bytes());
+            chunk.extend(offset.into_iter().flat_map(f32::to_le_bytes));
+        }
         let mut bytes = Vec::new();
         for word in [
             3,
@@ -357,6 +496,190 @@ mod tests {
     }
 
     #[test]
+    fn plain_attachment_reports_native_codes_and_updates_script_queries() -> Result<()> {
+        use crate::saved_native_reader::{
+            add_object_to_managers, detach_from_parent, enable_slot, object_display_position,
+            parent_id, stage_object, SavedNativeReader, TEST_WORLD,
+        };
+        use oh_dbpf::{Package, PackageWriter};
+        use oh_world::native_objects::{appearance::Appearance, NativeObjects};
+        let _guard = TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = Tgi {
+            type_id: lot::RSLT_TYPE,
+            group: 0,
+            instance: 10,
+        };
+        let mut writer = PackageWriter::new();
+        writer.add(key, &table(7, 0, [0, 1, 0]), false)?;
+        let fx_key = Tgi {
+            instance: 14,
+            ..key
+        };
+        writer.add(fx_key, &table(8, 42, [0, 0, 1]), false)?;
+        let package = Package::from_bytes(writer.finish()?)?;
+        let _save = save_resource_scope::mount_saved_world(package.into(), None, None)?;
+        let reader = SavedNativeReader::mount(
+            NativeObjects::from_saved([])?,
+            [],
+            vec![],
+            1,
+            vec![],
+            Default::default(),
+            None,
+        )?;
+        let stage = |slots| -> Result<u64> {
+            let object = stage_object(
+                Tgi {
+                    type_id: oh_formats::types::OBJK,
+                    ..key
+                },
+                None,
+                slots,
+                None,
+                true,
+                Appearance::from_catalog(false, false),
+            )?;
+            assert_eq!(
+                add_object_to_managers(object.guid, 1, [4., 6., 2.], [0., 0., 1.]),
+                1
+            );
+            Ok(object.guid)
+        };
+        let rider = stage(Some(Some(key)))?;
+        let owner = stage(Some(Some(key)))?;
+        let other = stage(None)?;
+        let empty = stage(Some(None))?;
+        assert_eq!(can_attach(0, 0, 7, None), 1001);
+        assert_eq!(can_attach(rider, 0, 7, None), 1002);
+        assert_eq!(can_attach(rider, other, 7, None), 3);
+        assert_eq!(can_attach(rider, empty, 7, None), 4);
+        assert_eq!(can_attach(rider, owner, 8, None), 4);
+        // The fixture has no catalog mask. Even the zero offset query
+        // must check it without attaching the rider.
+        let zero = [0.0f32; 3];
+        let xyz = zero.as_ptr().cast();
+        assert_eq!(
+            unsafe { can_attach_with_offset(rider, owner, 7, [xyz, xyz], 0.) },
+            11
+        );
+        assert_eq!(parent_id(rider), 0);
+        assert_eq!(attach_to_slot(0, 0, 7, 1, 0), 1001);
+        assert_eq!(attach_to_slot(rider, 0, 7, 1, 0), 1002);
+        assert_eq!(attach_to_slot(rider, other, 7, 1, 0), 3);
+        assert_eq!(attach_to_slot(rider, empty, 7, 1, 0), 4);
+        let mut output = [255u8; 2];
+        // SAFETY: the first byte is the by-reference output, the second a guard.
+        assert_eq!(unsafe { parent_slot(0, output.as_mut_ptr().cast()) }, 0);
+        assert_eq!(output, [255, 255]);
+        assert_eq!(unsafe { parent_slot(rider, output.as_mut_ptr().cast()) }, 0);
+        assert_eq!(output, [0, 255]);
+        assert_eq!(attach_to_slot(rider, owner, 8, 1, 0), 4);
+        assert_eq!(enable_slot(owner, 7, 0), 1);
+        assert_eq!(attach_to_slot(rider, owner, 7, 1, 0), 4);
+        assert_eq!(can_attach(rider, owner, 7, None), 4);
+        assert_eq!(enable_slot(owner, 7, 1), 1);
+        assert_eq!(attach_to_slot(rider, owner, 7, 1, 0), 0);
+        assert_eq!(parent_id(rider), owner);
+        assert_eq!(unsafe { parent_slot(rider, output.as_mut_ptr().cast()) }, 7);
+        assert_eq!(output, [0, 255]);
+        assert_eq!(object_display_position(rider), [4., 8.5, 2.]);
+        assert_eq!(attach_to_slot(rider, owner, 7, 0, 0), 1);
+        assert_eq!(can_attach(other, owner, 7, None), 9);
+        assert_eq!(can_attach(rider, owner, 7, None), 11);
+        assert_eq!(parent_id(rider), owner);
+        assert_eq!(attach_to_slot(other, owner, 7, 1, 0), 6);
+        assert_eq!(attach_to_slot(owner, rider, 7, 1, 0), 7);
+        assert_eq!(detach_from_parent(rider), 1);
+        assert_eq!(parent_id(rider), 0);
+        assert_eq!(object_display_position(rider), [4., 8.5, 2.]);
+        assert_eq!(attach_to_slot(other, owner, 7, 1, 1), 0);
+        assert!(saved_native_reader::destroy_dynamic(owner).is_some());
+        assert_eq!(parent_id(other), 0);
+
+        // Both rejections happen before the absent joint would be needed.
+        let fx = stage(Some(Some(fx_key)))?;
+        assert_eq!(attach_to_slot(other, fx, 8, 1, 0), 5);
+        assert_eq!(can_attach(other, fx, 8, None), 5);
+        assert_eq!(enable_slot(fx, 8, 0), 1);
+        assert_eq!(attach_to_slot(other, fx, 8, 0, 0), 4);
+        assert!(reader.unsupported_calls()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn slot_position_keeps_the_world_point_without_a_portal() -> Result<()> {
+        use crate::saved_native_reader::{
+            add_object_to_managers, stage_object, SavedNativeReader, TEST_WORLD,
+        };
+        use oh_dbpf::{Package, PackageWriter};
+        use oh_world::native_objects::{appearance::Appearance, NativeObjects};
+
+        let _guard = TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let slot_key = |i: usize| Tgi {
+            type_id: lot::RSLT_TYPE,
+            group: 0,
+            instance: 3 + i as u64,
+        };
+        let mut writer = PackageWriter::new();
+        let offset = Some([2.0, 1.5, 3.0, 0.0, 0.0, 0.0]);
+        let rows = [
+            (table(7, 3, [1, 0, 0]), [4.0, 8.5, 2.0]),
+            (adjusted_table(7, 0, [0, 0, 1], 0, offset), [6.0, 10.0, 5.0]),
+            (
+                adjusted_table(7, 0, [0, 1, 0], 0x0080_0000, offset),
+                [6.0, 13.0, 5.0],
+            ),
+        ];
+        for (i, (bytes, _)) in rows.iter().enumerate() {
+            writer.add(slot_key(i), bytes, false)?;
+        }
+        let package = Package::from_bytes(writer.finish()?)?;
+        let _mount = save_resource_scope::mount_saved_world(package.into(), None, None)?;
+        let mut routing = crate::saved_world_routing::routing_fixture(0, false);
+        routing.sea_level = Some(13.0);
+        let reader = SavedNativeReader::mount(
+            NativeObjects::from_saved([])?,
+            [],
+            vec![],
+            1,
+            vec![],
+            Default::default(),
+            Some(routing),
+        )?;
+        for (i, (_, expected)) in rows.into_iter().enumerate() {
+            let key = slot_key(i);
+            let target = stage_object(
+                Tgi {
+                    type_id: oh_formats::types::OBJK,
+                    ..key
+                },
+                None,
+                Some(Some(key)),
+                None,
+                true,
+                Appearance::from_catalog(false, false),
+            )?;
+            assert_eq!(
+                add_object_to_managers(target.guid, 1, [4.0, 6.0, 2.0], [0.0, 0.0, 1.0]),
+                1
+            );
+            for (ags, exit) in [(0, 0), (0x2108, 0), (0x2108, 1)] {
+                assert_eq!(slot_position(target.guid, 7, ags, exit), expected);
+            }
+            let matrix = slot_matrix(target.guid, 7);
+            assert_eq!(matrix[48..60], expected.map(f32::to_le_bytes).concat());
+            assert_eq!(slot_position(target.guid, 0, 0x2108, 0), [0.0; 3]);
+            assert_eq!(slot_position(target.guid, 8, 0x2108, 0), [0.0; 3]);
+        }
+        assert!(reader.unsupported_calls()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn bone_slots_do_not_reapply_their_model_space_matrix() -> Result<()> {
         for row in [[0, 1, 0], [0, 0, 1]] {
             let bound = attachment_frame(&table(1, 3, row), 1)?.unwrap();
@@ -375,25 +698,47 @@ mod tests {
 
     #[test]
     fn absent_slot_table_yields_no_names() {
-        let buffer = slot_name_words(&SlotCategory::Containment, None).unwrap();
+        let buffer = name_array(&SlotCategory::Containment, None, allocate_words).unwrap();
         assert!(buffer.is_null());
     }
 
     #[test]
     fn present_slot_table_yields_counted_names() {
         let bytes = table(0x0123_4567, 0, [0, 1, 0]);
-        let buffer = slot_name_words(&SlotCategory::Containment, Some(&bytes)).unwrap();
+        let buffer = name_array(&SlotCategory::Containment, Some(&bytes), allocate_words).unwrap();
         assert!(!buffer.is_null());
         let words = unsafe { std::slice::from_raw_parts(buffer.cast::<u32>(), 2) }.to_vec();
         unsafe { CoTaskMemFree(buffer) };
         assert_eq!(words, [1, 0x0123_4567]);
-        assert!(slot_name_words(&SlotCategory::Routing, Some(&bytes))
-            .unwrap()
-            .is_null());
+        assert!(
+            name_array(&SlotCategory::Routing, Some(&bytes), allocate_words)
+                .unwrap()
+                .is_null()
+        );
     }
 
     #[test]
     fn malformed_slot_table_is_still_an_error() {
-        assert!(slot_name_words(&SlotCategory::Containment, Some(b"RCOL")).is_err());
+        assert!(name_array(&SlotCategory::Containment, Some(b"RCOL"), allocate_words).is_err());
+    }
+
+    #[test]
+    fn direct_slot_exports_transfer_unsigned_name_arrays() -> Result<()> {
+        use crate::native::safearray;
+        for (category, rows) in [
+            (SlotCategory::Routing, [1, 0, 0]),
+            (SlotCategory::Containment, [0, 1, 0]),
+        ] {
+            let bytes = table(0x8123_4567, 0, rows);
+            let array = name_array(&category, Some(&bytes), safearray::allocate)?;
+            assert!(!array.is_null());
+            // SAFETY: The original result belongs to this caller until destruction.
+            let names = unsafe { safearray::read::<u32>(array) };
+            unsafe { safearray::destroy(array) };
+            assert_eq!(names, Some(Some(vec![0x8123_4567])));
+            assert!(name_array(&category, None, safearray::allocate)?.is_null());
+            assert!(name_array(&category, Some(b"RCOL"), safearray::allocate).is_err());
+        }
+        Ok(())
     }
 }

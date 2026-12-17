@@ -25,9 +25,35 @@ namespace OpenHood.Compat
         [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_audio_enable_finished", ExactSpelling = true)]
         private static extern int EnableNative(IntPtr callback);
 
+        [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+        private delegate void RegisterSink(uint operation, uint soundId, IntPtr a, IntPtr b, IntPtr c, IntPtr d);
+        private static readonly RegisterSink registerSink = RegisterTokens;
+
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_audio_enable_registration_v1", ExactSpelling = true)]
+        private static extern int EnableRegistration(IntPtr callback);
+
+        private static void RegisterTokens(uint operation, uint soundId, IntPtr a, IntPtr b, IntPtr c, IntPtr d)
+        {
+            try
+            {
+                var handles = OpaqueReferenceMarshaler.GetInstance(string.Empty);
+                if (operation == 0)
+                    Register(soundId, handles.MarshalNativeToManaged(a) as Delegate);
+                else if (operation == 1)
+                    AudioModifierBridge.Register(handles.MarshalNativeToManaged(a) as Delegate,
+                        handles.MarshalNativeToManaged(b) as Delegate, handles.MarshalNativeToManaged(c) as Delegate,
+                        handles.MarshalNativeToManaged(d) as Delegate);
+            }
+            catch (Exception error)
+            {
+                Console.Error.WriteLine("Could not register audio delegates. " + error.Message);
+            }
+        }
+
         internal static void Enable()
         {
-            if (EnableNative(Marshal.GetFunctionPointerForDelegate(sink)) != 1)
+            if (EnableNative(Marshal.GetFunctionPointerForDelegate(sink)) != 1
+                || EnableRegistration(Marshal.GetFunctionPointerForDelegate(registerSink)) != 1)
                 throw new InvalidOperationException("Unable to initialize the sound callback bridge.");
         }
 
@@ -74,6 +100,7 @@ namespace OpenHood.Compat
             if (type == null)
                 return false;
             var import = type.Methods.SingleOrDefault(method => method.Name == Import
+                && method.PInvokeInfo != null && method.PInvokeInfo.EntryPoint == Import
                 && method.IsStatic && method.IsPInvokeImpl && method.ReturnType.FullName == "System.Void"
                 && method.Parameters.Count == 2
                 && method.Parameters[0].ParameterType.FullName == "System.UInt32"

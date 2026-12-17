@@ -1,6 +1,7 @@
 //! Native game executable and isolated host for installed game assemblies.
 
 mod app;
+mod automation_exit;
 mod city;
 mod process_memory;
 #[allow(unsafe_code)]
@@ -40,10 +41,14 @@ struct Args {
     /// Start the isolated managed host and record its boot report.
     #[arg(long, conflicts_with_all = ["load", "tuning_install", "city", "script_boot_child"])]
     script_boot_trace: bool,
+    /// Prebuild selected thumbnail categories and products in the isolated host.
+    #[arg(long = "generateThumbnails", alias = "generate-thumbnails", requires = "script_boot_trace",
+        num_args = 0..=1, default_missing_value = "base", value_name = "CATEGORIES.PRODUCTS")]
+    generate_thumbnails: Option<String>,
     /// Write the boot trace and report to a new directory.
     #[arg(long, requires = "script_boot_trace", value_name = "DIRECTORY")]
     script_boot_output: Option<PathBuf>,
-    /// Maximum run time in seconds (default: 30 for startup, 3600 for live or saved profiles).
+    /// Maximum run time in seconds (30 for ordinary startup, 3600 for live, saved or thumbnail runs).
     #[arg(long, requires = "script_boot_trace", value_parser = clap::value_parser!(u64).range(1..=(i32::MAX as u64 / 1000)))]
     script_boot_seconds: Option<u64>,
     /// Pass an installed world name to the original startup sequence.
@@ -81,7 +86,10 @@ struct Args {
 
 impl Args {
     fn boot_timeout(&self) -> Duration {
-        let default = if self.script_boot_saved_profile || self.script_boot_live {
+        let default = if self.script_boot_saved_profile
+            || self.script_boot_live
+            || self.generate_thumbnails.is_some()
+        {
             3600
         } else {
             30
@@ -90,8 +98,41 @@ impl Args {
     }
 }
 
+fn thumbnail_switch(value: std::ffi::OsString) -> std::ffi::OsString {
+    let Some(text) = value.to_str() else {
+        return value;
+    };
+    let Some(option) = text.strip_prefix(['-', '/']) else {
+        return value;
+    };
+    let (name, selection) = option.split_once([':', '=']).unwrap_or((option, "base"));
+    if name.eq_ignore_ascii_case("generateThumbnails") {
+        let selection = if selection.is_empty() {
+            "base"
+        } else {
+            selection
+        };
+        return format!("--generateThumbnails={selection}").into();
+    }
+    value
+}
+
 fn main() -> Result<()> {
-    let args = Args::parse();
+    let result = run();
+    if let Some(code) = result
+        .as_ref()
+        .err()
+        .and_then(|e| e.downcast_ref::<automation_exit::Code>())
+    {
+        // The session and supervisor have both unwound. ExitCode::from(u8)
+        // cannot represent the signed 32-bit code of the Windows host.
+        std::process::exit(code.0);
+    }
+    result
+}
+
+fn run() -> Result<()> {
+    let args = Args::parse_from(std::env::args_os().map(thumbnail_switch));
     if args.script_boot_trace {
         if let Some(world) = args.script_boot_world.as_deref() {
             oh_scriptcore::validate_world_selection(world)?;
@@ -112,6 +153,7 @@ fn main() -> Result<()> {
                 saved: args.script_boot_saved_profile,
                 live: args.script_boot_live,
                 seed: args.script_boot_seed,
+                generate_thumbnails: args.generate_thumbnails,
             },
         );
     }
@@ -174,6 +216,26 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thumbnail_mode_accepts_an_original_switch_and_an_explicit_timeout() {
+        let mut args = vec![
+            "openhood",
+            "--script-boot-trace",
+            "-generateThumbnails:CAS.EP05",
+        ];
+        let parse = |args: &[&str]| {
+            Args::try_parse_from(args.iter().map(|arg| thumbnail_switch((*arg).into()))).unwrap()
+        };
+        let selected = parse(&args);
+        assert_eq!(selected.generate_thumbnails.as_deref(), Some("CAS.EP05"));
+        assert_eq!(selected.boot_timeout().as_secs(), 3600);
+        args[2] = "--generateThumbnails";
+        args.extend(["--script-boot-seconds", "900"]);
+        let base = parse(&args);
+        assert_eq!(base.generate_thumbnails.as_deref(), Some("base"));
+        assert_eq!(base.boot_timeout().as_secs(), 900);
+    }
 
     #[test]
     fn saved_profile_allows_time_for_fifty_game_hours() {

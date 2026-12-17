@@ -10,11 +10,51 @@ use crate::route_plan::{FollowerPose, ReplanRoute, RouteSearch, Unsupported};
 mod create;
 mod follower;
 #[cfg(native_stubs)]
+pub(crate) mod lists;
+#[cfg(native_stubs)]
 pub(crate) mod paths;
 #[cfg(native_stubs)]
 pub(crate) mod progress;
 #[cfg(native_stubs)]
 pub(crate) mod selection;
+
+#[cfg(any(native_stubs, test))]
+fn remove_first(items: &mut Vec<u64>, id: u64) {
+    if let Some(index) = items.iter().position(|&item| item == id) {
+        items.remove(index);
+    }
+}
+
+#[cfg(native_stubs)]
+pub(crate) fn ignored_objects(handle: u32, end_turn: bool) -> *mut core::ffi::c_void {
+    export_ignored(handle, end_turn, crate::slots::allocate_words)
+}
+
+#[cfg(native_stubs)]
+pub(crate) fn native_ignored_objects(handle: u32, end_turn: bool) -> *mut core::ffi::c_void {
+    export_ignored(handle, end_turn, crate::native::safearray::allocate_pairs)
+}
+
+#[cfg(native_stubs)]
+fn export_ignored(
+    handle: u32,
+    end_turn: bool,
+    allocate: impl FnOnce(&[u32]) -> anyhow::Result<*mut core::ffi::c_void>,
+) -> *mut core::ffi::c_void {
+    let Some(words) =
+        crate::saved_native_reader::with_route(handle, |route| route.ignored_words(end_turn))
+    else {
+        return core::ptr::null_mut();
+    };
+    allocate(&words).unwrap_or_else(|_| {
+        crate::saved_native_reader::record_unimplemented(if end_turn {
+            "Route_GetObjectsToIgnoreForRouteEndTurn"
+        } else {
+            "Route_GetObjectsToIgnoreForRoute"
+        });
+        core::ptr::null_mut()
+    })
+}
 
 /// A route registered by the loader or created by scripts. Its destination
 /// retains the same goal after the native save reader drops its reference.
@@ -31,9 +71,11 @@ pub(crate) struct SavedRoute {
     meta_type: u32,
     /// Subpaths, path type, active flag and replan counter of the frame.
     plan: PlanState,
-    /// Style, age, gender and species from the most recent single-object start.
+    /// Style, age, gender and species from the most recent start or update.
     #[cfg(native_stubs)]
     animation_spec: [u8; 16],
+    #[cfg(native_stubs)]
+    pub(crate) group: oh_world::native_objects::vehicle::RouteGroup,
     #[cfg(native_stubs)]
     reported_position: Option<[f32; 3]>,
     #[cfg(native_stubs)]
@@ -50,6 +92,11 @@ pub(crate) struct PlanSnapshot {
 }
 
 impl SavedRoute {
+    #[cfg(native_stubs)]
+    pub(crate) fn persisted(&self) -> (&Route, Option<&Arc<RouteGoal>>) {
+        (&self.route, self.goal.as_ref())
+    }
+
     pub(crate) fn from_payloads(route: Route, goal: Option<Arc<RouteGoal>>) -> Self {
         Self {
             route,
@@ -60,6 +107,8 @@ impl SavedRoute {
             plan: PlanState::default(),
             #[cfg(native_stubs)]
             animation_spec: [0; 16],
+            #[cfg(native_stubs)]
+            group: Default::default(),
             #[cfg(native_stubs)]
             reported_position: None,
             #[cfg(native_stubs)]
@@ -112,6 +161,53 @@ impl SavedRoute {
         if !ignored.contains(&owner) {
             ignored.push(owner);
         }
+    }
+
+    #[cfg(any(native_stubs, test))]
+    pub(super) fn add_end_turn_ignore(&mut self, owner: u64) {
+        let list = &mut self.route.filter.trailing_list;
+        if !list.contains(&owner) {
+            list.push(owner);
+        }
+    }
+
+    #[cfg(any(native_stubs, test))]
+    pub(super) fn clear_end_turn_ignore(&mut self) {
+        self.route.filter.trailing_list.clear();
+    }
+
+    #[cfg(any(native_stubs, test))]
+    pub(super) fn remove_ignored_object(&mut self, owner: u64, end_turn: bool) {
+        let filter = &mut self.route.filter;
+        let items = if end_turn {
+            &mut filter.trailing_list
+        } else {
+            &mut filter.leading_lists[1]
+        };
+        remove_first(items, owner);
+    }
+
+    #[cfg(any(native_stubs, test))]
+    fn ignored_words(&self, end_turn: bool) -> Vec<u32> {
+        let filter = &self.route.filter;
+        let list = if end_turn {
+            &filter.trailing_list
+        } else {
+            &filter.leading_lists[1]
+        };
+        list.iter()
+            .flat_map(|&id| [id as u32, (id >> 32) as u32])
+            .collect()
+    }
+
+    #[cfg(any(native_stubs, test))]
+    pub(super) fn allow_portal(&mut self, portal: u64) {
+        remove_first(&mut self.forbidden_portals, portal);
+    }
+
+    #[cfg(any(native_stubs, test))]
+    pub(super) fn set_preferred_portal(&mut self, portal: u64) {
+        self.route.filter.trailing_object = portal;
     }
 
     #[cfg(any(native_stubs, test))]
@@ -344,8 +440,13 @@ impl SavedRoute {
 
     /// The animation argument is recorded even when there is no path to start.
     #[cfg(native_stubs)]
-    pub(crate) fn prepare_start(&mut self, spec: [u8; 16]) -> (&mut PlanState, u64) {
+    pub(crate) fn set_animation_spec(&mut self, spec: [u8; 16]) {
         self.animation_spec = spec;
+    }
+
+    #[cfg(native_stubs)]
+    pub(crate) fn prepare_start(&mut self, spec: [u8; 16]) -> (&mut PlanState, u64) {
+        self.set_animation_spec(spec);
         (&mut self.plan, self.route.filter.leading_objects[0])
     }
 
@@ -435,6 +536,33 @@ pub(crate) mod tests {
         }
         assert_eq!(route.route.filter.leading_lists, [vec![9], vec![7, 3]]);
         assert_eq!(route.route.filter.trailing_list, [23]);
+    }
+
+    #[test]
+    fn removing_one_ignored_owner_preserves_order_duplicates_and_other_lists() {
+        let mut route = fixture(None);
+        route.route.filter.leading_lists[1] = vec![5, 4, 5, 2];
+        route.remove_ignored_object(5, false);
+        route.remove_ignored_object(999, false);
+        assert_eq!(route.ignored_words(false), [4, 0, 5, 0, 2, 0]);
+        for id in [23, 0, 0xdead_beef_1234_5678, 0] {
+            route.add_end_turn_ignore(id);
+        }
+        assert_eq!(
+            route.ignored_words(true),
+            [23, 0, 0, 0, 0x1234_5678, 0xdead_beef]
+        );
+        route.remove_ignored_object(23, true);
+        assert_eq!(route.ignored_words(true), [0, 0, 0x1234_5678, 0xdead_beef]);
+        route.clear_end_turn_ignore();
+        assert!(route.ignored_words(true).is_empty());
+        assert_eq!(route.route.filter.leading_lists[1], [4, 5, 2]);
+        route.forbid_portal(23);
+        route.forbid_portal(0);
+        route.set_preferred_portal(23);
+        route.allow_portal(23);
+        assert_eq!(route.forbidden_portals, [0]);
+        assert_eq!(route.route.filter.trailing_object, 23);
     }
 
     #[test]

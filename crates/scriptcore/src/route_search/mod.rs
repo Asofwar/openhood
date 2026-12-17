@@ -19,12 +19,18 @@ pub(crate) mod goal_lot;
 pub(crate) mod goal_point;
 pub(crate) mod goal_slot;
 pub(crate) mod height;
+#[cfg(native_stubs)]
+mod landing;
 pub(crate) mod options;
 pub(crate) mod planner;
 pub(crate) mod point;
 pub(crate) mod portal_edits;
 pub(crate) mod radial;
 pub(crate) mod scoring;
+#[cfg(native_stubs)]
+mod shoreline;
+#[cfg(native_stubs)]
+pub(crate) mod swim;
 pub(crate) mod world;
 pub(crate) mod world_callbacks;
 pub(crate) mod world_candidate;

@@ -86,6 +86,7 @@ pub const SET_VIEW_SYMBOL_V1: &[u8] = b"openhood_set_swarm_view_v1\0";
 /// particle size applied, and its draw inputs. A model missing from the
 /// resource index draws nothing, as in TS3W.
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct ParticleModelPacketV1 {
     pub owner: u64,
     pub lot_id: u64,
@@ -110,3 +111,44 @@ pub type ParticleModelVisitorV1 = extern "C" fn(*mut c_void, *const ParticleMode
 pub type VisitParticleModelsV1 =
     extern "C" fn(Option<ParticleModelVisitorV1>, *mut c_void) -> isize;
 pub const MODELS_SYMBOL_V1: &[u8] = b"openhood_visit_particle_models_v1\0";
+
+/// V5 visits both kinds of geometry from one snapshot. Animated models share
+/// the frame's simulation-scaled shader clock, in seconds. The return count
+/// sums both callbacks. Error values and pointer lifetimes are unchanged.
+pub type TimedModelVisitorV1 = extern "C" fn(*mut c_void, *const ParticleModelPacketV1, f32);
+pub type VisitParticleFrameV5 =
+    extern "C" fn(Option<ParticleVisitorV4>, Option<TimedModelVisitorV1>, *mut c_void) -> isize;
+pub const SYMBOL_V5: &[u8] = b"openhood_visit_particle_frame_v5\0";
+
+/// Borrowed replacement for one sprite. No pointer survives the visitor call.
+/// State 0 names an installed texture, 2 carries encoded image bytes, and 3
+/// requests rendering the named subject in the receiving scene.
+#[repr(C)]
+pub struct ParticleImageV1 {
+    pub image: crate::ui_image_frame::UiImageV1,
+    pub bytes: *const u8,
+    pub len: usize,
+}
+
+/// V6 leaves the source material intact. A null image uses its original pixels.
+pub type ParticleVisitorV5 =
+    extern "C" fn(*mut c_void, *const ParticlePacketV4, *const ParticleImageV1);
+pub type VisitParticleFrameV6 =
+    extern "C" fn(Option<ParticleVisitorV5>, Option<TimedModelVisitorV1>, *mut c_void) -> isize;
+pub const SYMBOL_V6: &[u8] = b"openhood_visit_particle_frame_v6\0";
+
+/// V7 also supplies the signed batch discriminator of the sprite emitter.
+/// A different value prevents adjacent draws from sharing a GPU draw call.
+/// Image and model packet layouts, lifetimes and return codes are unchanged.
+pub type ParticleVisitorV6 =
+    extern "C" fn(*mut c_void, *const ParticlePacketV4, *const ParticleImageV1, i32);
+/// Target of a privacy material. Zero means that no actor is bound yet.
+pub type MosaicVisitorV1 = extern "C" fn(*mut c_void, u64);
+/// Includes each active mosaic in the visit count, even with no sprite images.
+pub type VisitParticleFrameV7 = extern "C" fn(
+    Option<ParticleVisitorV6>,
+    Option<TimedModelVisitorV1>,
+    Option<MosaicVisitorV1>,
+    *mut c_void,
+) -> isize;
+pub const SYMBOL_V7: &[u8] = b"openhood_visit_particle_frame_v7\0";

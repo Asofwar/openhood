@@ -85,6 +85,7 @@ impl SavedRoute {
                     travelled: self.travelled,
                     remaining: self.distance_remaining(),
                     data: [0; 2],
+                    ..Event::default()
                 })
             }
             Notice::Segment(from, to) => (15, [from, to], [0.; 3]),
@@ -115,6 +116,7 @@ impl SavedRoute {
             travelled: self.travelled,
             remaining,
             data,
+            ..Event::default()
         })
     }
 }

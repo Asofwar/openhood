@@ -4,7 +4,7 @@ use glam::Mat4;
 use oh_anim::Skeleton;
 use oh_dbpf::Tgi;
 use oh_formats::morphs::BoneDelta;
-use oh_scriptcore::sim_frame::{pose, JointRotationV1, SimSampleV1};
+use oh_scriptcore::sim_frame::{pose, JointRotationV1, JointTranslationV1, SimSampleV1};
 use oh_vfs::Vfs;
 
 use super::read;
@@ -28,12 +28,13 @@ impl Rig {
         vfs: &Vfs,
         samples: &[SimSampleV1],
         rotations: &[JointRotationV1],
+        translations: &[JointTranslationV1],
         placement: Mat4,
     ) -> Result<Vec<Mat4>> {
         let pose = pose::sample_pose(&self.skeleton, samples, &self.adjustments, |key| {
             read(vfs, key)
         })?;
-        let pose = pose::apply_rotations(&self.skeleton, pose, rotations)?;
+        let pose = pose::apply_joint_overrides(&self.skeleton, pose, rotations, translations)?;
         Ok(pose
             .skinning()
             .iter()

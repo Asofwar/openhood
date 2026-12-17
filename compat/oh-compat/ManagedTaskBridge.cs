@@ -18,12 +18,147 @@ namespace OpenHood.Compat
         private static readonly StringBuilder trace = new StringBuilder();
         private static readonly LegacyRegistration legacyRegistration = RegisterLegacy;
         private static readonly LegacyRemoval legacyRemoval = RemoveLegacy;
+        private static readonly LegacyLookup legacyLookup = FindLegacy;
         private static readonly Dictionary<ulong, LegacyTask> legacyTasks = new Dictionary<ulong, LegacyTask>();
         private static readonly Queue<ulong> pendingRemovals = new Queue<ulong>();
         private static readonly Queue<ulong> pendingIdleRemovals = new Queue<ulong>();
         private static readonly Dictionary<Thread, Removal> removals = new Dictionary<Thread, Removal>();
         private static readonly TickPublisher tickPublisher = PublishSimClockTick;
-        private static FieldInfo simClockTick;
+        [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+        private delegate int EnumQuery(IntPtr token, ulong value, IntPtr buffer, int capacity);
+        private static readonly EnumQuery enumQuery = ResolveConstant;
+
+        private static int ResolveConstant(IntPtr token, ulong value, IntPtr buffer, int capacity)
+        {
+            try
+            {
+                var type = OpaqueReferenceMarshaler.GetInstance(string.Empty).MarshalNativeToManaged(token) as Type;
+                if (type == null)
+                    return -1;
+                string name = EnumSimpleHash.ConstantName(type, value);
+                if (name == null)
+                    return 0;
+                byte[] bytes = Encoding.UTF8.GetBytes(name);
+                if (bytes.Length <= capacity && buffer != IntPtr.Zero)
+                    Marshal.Copy(bytes, 0, buffer, bytes.Length);
+                return bytes.Length;
+            }
+            catch (Exception error)
+            {
+                Console.Error.WriteLine("Cannot resolve enum field: " + error);
+                return -1;
+            }
+        }
+
+        [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+        private delegate int CommandDispatch(int op, uint key, IntPtr data, UIntPtr size);
+        private static readonly CommandDispatch commandDispatch = DispatchCommand;
+        private static readonly Dictionary<uint, Delegate> commands = new Dictionary<uint, Delegate>();
+
+        private static int DispatchCommand(int op, uint key, IntPtr data, UIntPtr size)
+        {
+            try
+            {
+                Delegate handler;
+                lock (commands)
+                {
+                    if (op == 1)
+                    {
+                        var input = OpaqueReferenceMarshaler.GetInstance(string.Empty);
+                        commands[key] = (Delegate)input.MarshalNativeToManaged(data);
+                        return 1;
+                    }
+                    if (op == 2)
+                    {
+                        commands.Remove(key);
+                        return 1;
+                    }
+                    if (op != 3 || !commands.TryGetValue(key, out handler) || handler == null)
+                        return 0;
+                }
+                byte[] bytes = new byte[checked((int)size.ToUInt64())];
+                if (bytes.Length > 0)
+                    Marshal.Copy(data, bytes, 0, bytes.Length);
+                var args = new List<object>();
+                using (var input = new System.IO.BinaryReader(new System.IO.MemoryStream(bytes, false)))
+                {
+                    while (input.BaseStream.Position < bytes.Length)
+                    {
+                        switch (input.ReadByte())
+                        {
+                            case 1: args.Add(input.ReadUInt64()); break;
+                            case 2: args.Add(input.ReadInt64()); break;
+                            case 3: args.Add(input.ReadSingle()); break;
+                            case 4: args.Add(input.ReadInt32()); break;
+                            case 5: args.Add(true); break;
+                            case 6: args.Add(false); break;
+                            case 7:
+                                int length = input.ReadInt32();
+                                if (length < 0 || length > (bytes.Length - input.BaseStream.Position) / 2)
+                                    return -1;
+                                var text = new char[length];
+                                for (int n = 0; n < length; ++n)
+                                    text[n] = (char)input.ReadUInt16();
+                                args.Add(new string(text));
+                                break;
+                            default: return -1;
+                        }
+                    }
+                }
+                // The callback takes a single Object[] argument and can issue
+                // further commands. The queue acceptance result is already final.
+                handler.DynamicInvoke(new object[] { args.ToArray() });
+                return 1;
+            }
+            catch (Exception error)
+            {
+                Console.Error.WriteLine("Command dispatch failed: " + error);
+                return -1;
+            }
+        }
+
+        [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+        private delegate int ServiceInvoke(int kind, IntPtr token, uint a, uint b, long id, IntPtr text, int length);
+        private static readonly ServiceInvoke serviceInvoke = InvokeService;
+        private static readonly Delegate[] serviceDelegates = new Delegate[4];
+
+        private static int InvokeService(int kind, IntPtr token, uint a, uint b, long id, IntPtr text, int length)
+        {
+            try
+            {
+                Delegate handler;
+                lock (serviceDelegates)
+                {
+                    if (kind < 0)
+                    {
+                        var input = OpaqueReferenceMarshaler.GetInstance(string.Empty);
+                        serviceDelegates[-kind - 1] = (Delegate)input.MarshalNativeToManaged(token);
+                        return 1;
+                    }
+                    handler = serviceDelegates[kind - 1];
+                }
+                if (handler == null)
+                    return 0;
+                if (kind == 3)
+                {
+                    handler.DynamicInvoke(a, b, checked((uint)id));
+                    return 1;
+                }
+                if (kind == 4)
+                    return (bool)handler.DynamicInvoke(a, b, id) ? 1 : 0;
+                string caption = length == 0 ? string.Empty : Marshal.PtrToStringUni(text, length);
+                return (bool)handler.DynamicInvoke(caption) ? 1 : 0;
+            }
+            catch (Exception error)
+            {
+                Console.Error.WriteLine("Service callback failed: " + error.GetType().Name);
+                return -1;
+            }
+        }
+
+        private static readonly HeapSize heapSize = () => GC.GetTotalMemory(false);
+        private static readonly ClearReflection clearReflection = BootTrace.ClearReflectionCache;
+        private static TickFields tickFields;
         private static Func<float?> sampleCalendar;
         private static Exception firstClockFailure;
         private static long nextManagedId = 1023;
@@ -42,7 +177,105 @@ namespace OpenHood.Compat
         private delegate int LegacyRemoval(ulong id);
 
         [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+        private delegate IntPtr LegacyLookup(ulong id);
+
+        [UnmanagedFunctionPointer(CallingConvention.Winapi)]
         private delegate int TickPublisher(ulong tick);
+
+        [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+        private delegate long HeapSize();
+
+        [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+        private delegate void ClearReflection();
+
+        [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+        private delegate int YieldDispatch(ulong task, IntPtr filter, IntPtr method, IntPtr call);
+
+        private static readonly YieldDispatch dispatchYield = ObserveYield;
+        private static volatile YieldAnalysis analysis;
+        [ThreadStatic] private static bool analyzing;
+
+        private sealed class YieldAnalysis
+        {
+            internal Delegate Filter, Method, Call;
+            private readonly Dictionary<ulong, bool> tasks = new Dictionary<ulong, bool>();
+            private readonly Dictionary<RuntimeMethodHandle, int> methods = new Dictionary<RuntimeMethodHandle, int>();
+
+            internal void Observe(ulong id)
+            {
+                if (Call == null)
+                    return;
+                bool include = true;
+                if (Filter != null && !tasks.TryGetValue(id, out include))
+                {
+                    include = (bool)Filter.DynamicInvoke(id);
+                    tasks[id] = include;
+                }
+                if (Method != null)
+                {
+                    // The saved task lists frames from the outermost managed
+                    // entry towards the yield. Exclude scheduler infrastructure.
+                    var stack = new StackTrace(false);
+                    bool accepted = false;
+                    for (int index = stack.FrameCount - 1; index >= 0; --index)
+                    {
+                        var item = stack.GetFrame(index).GetMethod();
+                        if (item == null || item.DeclaringType == null)
+                            continue;
+                        var assembly = item.DeclaringType.Assembly;
+                        if (assembly == typeof(ManagedTaskBridge).Assembly || assembly == typeof(object).Assembly)
+                            continue;
+                        RuntimeMethodHandle key = item.MethodHandle;
+                        int mode;
+                        if (!methods.TryGetValue(key, out mode))
+                        {
+                            mode = Convert.ToInt32(Method.DynamicInvoke(key), CultureInfo.InvariantCulture);
+                            methods[key] = mode;
+                        }
+                        if (mode == 0 || mode == 1)
+                        {
+                            accepted = mode == 1;
+                            break;
+                        }
+                    }
+                    include &= accepted;
+                }
+                if (include && ReferenceEquals(this, analysis))
+                    Call.DynamicInvoke(id);
+            }
+        }
+
+        // Registration runs before the marshaler releases the argument
+        // handles. Keep the delegates themselves until the next disable.
+        private static int ObserveYield(ulong id, IntPtr task, IntPtr method, IntPtr call)
+        {
+            try
+            {
+                if (id == 0)
+                {
+                    var input = OpaqueReferenceMarshaler.GetInstance(string.Empty);
+                    analysis = call == IntPtr.Zero ? null : new YieldAnalysis {
+                        Filter = (Delegate)input.MarshalNativeToManaged(task),
+                        Method = (Delegate)input.MarshalNativeToManaged(method),
+                        Call = (Delegate)input.MarshalNativeToManaged(call)
+                    };
+                    return 1;
+                }
+                var active = analysis;
+                if (active != null && !analyzing)
+                {
+                    analyzing = true;
+                    try { active.Observe(id); }
+                    finally { analyzing = false; }
+                }
+                return 1;
+            }
+            catch (Exception error)
+            {
+                Console.Error.WriteLine("Yield observer failed: " + error);
+                return 0;
+            }
+        }
 
         /// <summary>Registers the managed callback used to accept locally loaded task proxies.</summary>
         public static bool EnableLegacyRegistration()
@@ -51,26 +284,57 @@ namespace OpenHood.Compat
             RequireSuccess(Native.SetLegacyRegistration(callback), "bind legacy registration");
             RequireSuccess(Native.SetLegacyRemoval(Marshal.GetFunctionPointerForDelegate(legacyRemoval)),
                 "bind legacy removal");
+            RequireSuccess(Native.SetLegacyLookup(Marshal.GetFunctionPointerForDelegate(legacyLookup)),
+                "bind legacy lookup");
+            RequireSuccess(Native.SetManagedObservers(Marshal.GetFunctionPointerForDelegate(heapSize),
+                Marshal.GetFunctionPointerForDelegate(clearReflection)), "bind managed runtime observations");
+            RequireSuccess(Native.SetYieldDispatch(Marshal.GetFunctionPointerForDelegate(dispatchYield)),
+                "bind yield observer");
+            RequireSuccess(TaskControlBridge.Register(), "bind task context operations");
+            RequireSuccess(Native.SetEnumQuery(Marshal.GetFunctionPointerForDelegate(enumQuery)),
+                "bind enum field lookup");
+            RequireSuccess(Native.SetCommandDispatch(Marshal.GetFunctionPointerForDelegate(commandDispatch)),
+                "bind script commands");
+            RequireSuccess(Native.SetServiceInvoke(Marshal.GetFunctionPointerForDelegate(serviceInvoke)),
+                "bind service notifications");
             return true;
         }
 
-        internal static void EnableSimClock(Type simClockType)
+        // Simulator.TicksElapsed and the gameplay calendar read distinct statics.
+        // Publish both before the scheduler releases a worker.
+        private sealed class TickFields
         {
-            const BindingFlags flags = BindingFlags.DeclaredOnly | BindingFlags.Static | BindingFlags.NonPublic;
-            FieldInfo field = simClockType.GetField("sSimTickCnt", flags);
-            if (field == null || field.FieldType != typeof(long) || field.IsInitOnly || field.IsLiteral)
-                throw new MissingFieldException(simClockType.FullName, "sSimTickCnt");
+            internal readonly FieldInfo Simulator;
+            internal readonly FieldInfo Calendar;
 
+            internal TickFields(Type simClockType, Type simulatorType)
+            {
+                Simulator = Bind(simulatorType);
+                Calendar = Bind(simClockType);
+            }
+
+            private static FieldInfo Bind(Type owner)
+            {
+                const BindingFlags flags = BindingFlags.DeclaredOnly | BindingFlags.Static | BindingFlags.NonPublic;
+                FieldInfo field = owner.GetField("sSimTickCnt", flags);
+                if (field == null || field.FieldType != typeof(long) || field.IsInitOnly || field.IsLiteral)
+                    throw new MissingFieldException(owner.FullName, "sSimTickCnt");
+                // A type initializer must not run under the native scheduler lock.
+                RuntimeHelpers.RunClassConstructor(owner.TypeHandle);
+                return field;
+            }
+        }
+
+        internal static void EnableSimClock(Type simClockType, Type simulatorType)
+        {
+            var fields = new TickFields(simClockType, simulatorType);
             var sample = BindCalendar(simClockType);
-
-            // Finish initialization before reflection can run under the native scheduler lock.
-            RuntimeHelpers.RunClassConstructor(simClockType.TypeHandle);
             IntPtr callback = Marshal.GetFunctionPointerForDelegate(tickPublisher);
             lock (dispatchSync)
             {
-                if (simClockTick != null)
+                if (tickFields != null)
                     throw new InvalidOperationException("The managed simulation clock is already bound.");
-                Volatile.Write(ref simClockTick, field);
+                Volatile.Write(ref tickFields, fields);
                 try
                 {
                     RequireSuccess(Native.SetTickPublisher(callback), "bind managed simulation clock");
@@ -78,7 +342,7 @@ namespace OpenHood.Compat
                 }
                 catch
                 {
-                    Volatile.Write(ref simClockTick, null);
+                    Volatile.Write(ref tickFields, null);
                     throw;
                 }
             }
@@ -88,7 +352,10 @@ namespace OpenHood.Compat
         {
             try
             {
-                Volatile.Read(ref simClockTick).SetValue(null, checked((long)tick));
+                TickFields fields = Volatile.Read(ref tickFields);
+                object value = checked((long)tick);
+                fields.Simulator.SetValue(null, value);
+                fields.Calendar.SetValue(null, value);
                 return 1;
             }
             catch (Exception error)
@@ -135,8 +402,10 @@ namespace OpenHood.Compat
 
         internal static void VerifySimClock()
         {
-            FieldInfo field = Volatile.Read(ref simClockTick);
-            if (field == null || (long)field.GetValue(null) != Now())
+            TickFields fields = Volatile.Read(ref tickFields);
+            long now = Now();
+            if (fields == null || (long)fields.Simulator.GetValue(null) != now
+                || (long)fields.Calendar.GetValue(null) != now)
                 throw new InvalidOperationException("The managed simulation clock differs from the scheduler.");
         }
 
@@ -187,10 +456,25 @@ namespace OpenHood.Compat
                 {
                     if (allocateId)
                         id = checked((ulong)++nextManagedId);
-                    status = legacyTasks.ContainsKey(id) ? 0
-                        : createdExecution != 0 ? Native.RegisterCreated(id, createdExecution)
-                        : legacyTask != null && legacyTask.Repeat ? Native.RegisterIdle(id) : Native.Register(id);
+                    if (legacyTasks.ContainsKey(id))
+                        status = 0;
+                    // ExecuteType.None owns an immediately visible proxy but no worker.
+                    else if (legacyTask != null && legacyTask.Simulate == null)
+                    {
+                        assignId(id);
+                        legacyTasks.Add(id, legacyTask);
+                        worker = null;
+                        return id;
+                    }
+                    else
+                        status = createdExecution != 0 ? Native.RegisterCreated(id, createdExecution)
+                            : legacyTask != null && legacyTask.Repeat ? Native.RegisterIdle(id) : Native.Register(id);
                 } while (allocateId && status == 0);
+                if (status == 0 && legacyTask != null)
+                {
+                    worker = null;
+                    return 0;
+                }
                 RequireSuccess(status, "register");
                 try
                 {
@@ -471,8 +755,8 @@ namespace OpenHood.Compat
         {
             ulong id = CurrentTask();
             var seconds = SampleWorldSeconds();
-            int result = seconds.HasValue ? Native.WaitTimedSavedFrame(lotId, seconds.Value)
-                : Native.WaitSavedFrame(lotId);
+            int result = TaskControlBridge.Wait(callback, "GameUtils_WaitForFrameEvaluation", () => seconds.HasValue
+                ? Native.WaitTimedSavedFrame(lotId, seconds.Value) : Native.WaitSavedFrame(lotId));
             if (result == -1)
                 throw new TaskCancelled();
             if (result < 0)
@@ -484,7 +768,7 @@ namespace OpenHood.Compat
         public static void WaitForDetailedLots(Delegate callback, ulong lotId, uint flags)
         {
             ulong id = CurrentTask();
-            int result = Native.WaitDetailedLots(lotId, flags);
+            int result = TaskControlBridge.Wait(callback, "World_WaitForDetailedLots", () => Native.WaitDetailedLots(lotId, flags));
             if (result == -1)
                 throw new TaskCancelled();
             if (result == -3)
@@ -501,7 +785,7 @@ namespace OpenHood.Compat
             ulong id = CurrentTask();
             // TS3W waits for scene nodes of the masked types whose model is still building.
             // The native side polls the assembly of the saved Sim models on every pass.
-            int result = Native.WaitSceneReadiness(mask);
+            int result = TaskControlBridge.Wait(callback, "GameUtils_WaitForSceneReadiness", () => Native.WaitSceneReadiness(mask));
             if (result == -1)
                 throw new TaskCancelled();
             if (result != 1)
@@ -599,6 +883,24 @@ namespace OpenHood.Compat
             }
         }
 
+        private static IntPtr FindLegacy(ulong id)
+        {
+            try
+            {
+                lock (dispatchSync)
+                {
+                    LegacyTask task;
+                    return legacyTasks.TryGetValue(id, out task)
+                        ? OpaqueReferenceMarshaler.TransferResult(task.Target) : IntPtr.Zero;
+                }
+            }
+            catch (Exception error)
+            {
+                ReportFailure(id, error);
+                return IntPtr.Zero;
+            }
+        }
+
         private static int RemoveLegacy(ulong id)
         {
             try
@@ -642,7 +944,7 @@ namespace OpenHood.Compat
                     task = legacyTasks[id];
                 }
                 bool inCall = task.InCall;
-                bool reset = RetireRemoved(id, task.Worker);
+                bool reset = task.Worker != null && RetireRemoved(id, task.Worker);
                 try
                 {
                     if (inCall && !reset)
@@ -667,7 +969,7 @@ namespace OpenHood.Compat
                 if (proxy == IntPtr.Zero)
                     throw new ArgumentException("Expected an IUnknown task proxy.", "proxy");
 
-                // The caller owns the incoming IUnknown. The action retains its managed target.
+                // The caller owns the incoming IUnknown. The registry holds the managed target.
                 object task = Marshal.GetObjectForIUnknown(proxy);
                 foreach (Type contract in task.GetType().GetInterfaces())
                 {
@@ -678,26 +980,16 @@ namespace OpenHood.Compat
                     if (simulate == null || simulate.ReturnType != typeof(void))
                         break;
 
-                    var action = (Action)Delegate.CreateDelegate(typeof(Action), task, simulate);
                     int execution = Convert.ToInt32(contract.GetProperty("ExecuteType").GetValue(task, null));
-                    LegacyTask legacyTask = null;
-                    if (execution >= 2 && execution <= 4)
+                    if (execution < 1 || execution > 4)
+                        throw new InvalidOperationException("Invalid ITask execution mode.");
+                    var legacyTask = new LegacyTask { Target = (IDisposable)task };
+                    if (execution != 1)
                     {
-                        legacyTask = new LegacyTask
-                        {
-                            Repeat = execution == 4,
-                            Simulate = action,
-                            Stop = (Action)Delegate.CreateDelegate(typeof(Action), task,
-                                contract.GetMethod("Stop", Type.EmptyTypes)),
-                            Target = (IDisposable)task
-                        };
-                        action = legacyTask.Run;
-                    }
-                    Thread worker;
-                    if (id != 0)
-                    {
-                        StartCore(id, action, null, out worker, legacyTask: legacyTask);
-                        return 1;
+                        legacyTask.Repeat = execution == 4;
+                        legacyTask.Simulate = (Action)Delegate.CreateDelegate(typeof(Action), task, simulate);
+                        legacyTask.Stop = (Action)Delegate.CreateDelegate(typeof(Action), task,
+                            contract.GetMethod("Stop", Type.EmptyTypes));
                     }
 
                     PropertyInfo objectId = contract.GetProperty("ObjectId");
@@ -706,18 +998,19 @@ namespace OpenHood.Compat
                     object previous = objectId.GetValue(task, null);
                     try
                     {
-                        StartCore(0, action, assigned =>
+                        Thread worker;
+                        ulong registered = StartCore(id, legacyTask.Run, assigned =>
                         {
                             object guid = Activator.CreateInstance(objectId.PropertyType, new object[] { assigned });
                             objectId.SetValue(task, guid, null);
                         }, out worker, legacyTask: legacyTask);
+                        return registered == 0 ? 0 : 1;
                     }
                     catch
                     {
                         objectId.SetValue(task, previous, null);
                         throw;
                     }
-                    return 1;
                 }
                 throw new InvalidOperationException("Task proxy did not expose ITask.Simulate().");
             }
@@ -823,6 +1116,18 @@ namespace OpenHood.Compat
         {
             private const string Module = "OpenHoodTaskBridge";
 
+            [DllImport(Module, EntryPoint = "oh_task_set_yield_dispatch", ExactSpelling = true)]
+            internal static extern int SetYieldDispatch(IntPtr callback);
+
+            [DllImport(Module, EntryPoint = "oh_enum_set_query", ExactSpelling = true)]
+            internal static extern int SetEnumQuery(IntPtr callback);
+
+            [DllImport(Module, EntryPoint = "oh_command_set_dispatch", ExactSpelling = true)]
+            internal static extern int SetCommandDispatch(IntPtr callback);
+
+            [DllImport(Module, EntryPoint = "oh_service_set_invoke_v1", ExactSpelling = true)]
+            internal static extern int SetServiceInvoke(IntPtr callback);
+
             [DllImport(Module, EntryPoint = "oh_task_register", ExactSpelling = true)]
             internal static extern int Register(ulong id);
 
@@ -864,6 +1169,12 @@ namespace OpenHood.Compat
 
             [DllImport(Module, EntryPoint = "oh_task_set_legacy_removal", ExactSpelling = true)]
             internal static extern int SetLegacyRemoval(IntPtr callback);
+
+            [DllImport(Module, EntryPoint = "oh_task_set_legacy_lookup", ExactSpelling = true)]
+            internal static extern int SetLegacyLookup(IntPtr callback);
+
+            [DllImport(Module, EntryPoint = "oh_task_set_managed_observers", ExactSpelling = true)]
+            internal static extern int SetManagedObservers(IntPtr size, IntPtr clear);
 
             [DllImport(Module, EntryPoint = "oh_task_set_tick_publisher", ExactSpelling = true)]
             internal static extern int SetTickPublisher(IntPtr callback);

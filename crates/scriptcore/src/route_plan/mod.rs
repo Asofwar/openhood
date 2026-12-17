@@ -201,6 +201,9 @@ pub(crate) struct PlanState {
     pub(crate) following: Option<usize>,
     pub(crate) loop_start: Option<usize>,
     pub(crate) progress: Vec<PathProgress>,
+    /// Only lists populated by cross-route insertion have shared entries.
+    #[cfg(native_stubs)]
+    pub(crate) shared_paths: Vec<Option<Arc<()>>>,
     /// Loading leaves the path type zero. `Route_CreateRoute` supplies age,
     /// gender and species flags.
     pub(crate) path_type: u32,
@@ -366,6 +369,8 @@ impl ReplanRoute<'_> {
         self.state.following = None;
         self.state.loop_start = None;
         self.state.progress.clear();
+        #[cfg(native_stubs)]
+        self.state.shared_paths.clear();
         self.state.end = None;
         self.route_words[1] = 0;
         self.route_words[2] = 0;

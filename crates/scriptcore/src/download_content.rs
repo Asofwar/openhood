@@ -8,8 +8,64 @@ use std::sync::{
 };
 
 #[cfg(native_stubs)]
+mod archive;
+#[cfg(native_stubs)]
+mod bins;
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+pub(crate) mod challenges;
+#[cfg(native_stubs)]
+pub(crate) mod collections;
+#[cfg(native_stubs)]
+mod directory;
+#[cfg(native_stubs)]
+pub(crate) mod disk;
+#[cfg(native_stubs)]
 pub(crate) mod export_bin;
+#[cfg(native_stubs)]
+pub(crate) mod featured;
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+pub(crate) mod household;
+#[cfg(native_stubs)]
+pub(crate) mod install;
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+pub(crate) mod inventory;
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+pub(crate) mod launcher;
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+pub(crate) mod lot_bin;
+#[cfg(native_stubs)]
+mod objects;
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+pub(crate) mod original;
 mod package_info;
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+pub(crate) mod packages;
+#[cfg(native_stubs)]
+pub(crate) mod profile_data;
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+pub(crate) mod publish;
+#[cfg(native_stubs)]
+pub(crate) mod relocate;
+#[cfg(native_stubs)]
+mod remap;
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+pub(crate) mod sim_storage;
+#[cfg(native_stubs)]
+pub(crate) mod source;
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+mod streams;
+#[cfg(native_stubs)]
+pub(crate) mod travel;
 
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]

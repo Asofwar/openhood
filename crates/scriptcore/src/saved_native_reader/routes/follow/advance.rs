@@ -78,7 +78,7 @@ impl Segments {
         index: usize,
         simple: bool,
     ) -> Result<Vec<[u32; 2]>, Unsupported> {
-        if !path.interest_segments.is_empty() {
+        if !path.interests.is_empty() {
             return Err(Unsupported);
         }
         let segment = path.nodes.get(index).ok_or(Unsupported)?.segment;
@@ -106,7 +106,23 @@ impl Segments {
     }
 }
 
-fn transform(reader: &Reader, guid: u64) -> Result<NativeTransform, Unsupported> {
+/// Name the step that stopped a follower, so a failed pass is never silent.
+fn stage<T>(
+    reader: &Reader,
+    guid: u64,
+    name: &str,
+    result: Result<T, Unsupported>,
+) -> Result<T, Unsupported> {
+    if result.is_err() && reader.routes.trace.is_some() {
+        let _ = writeln!(
+            std::io::stderr(),
+            "ROUTE_FAIL follower={guid:016X} stage={name}"
+        );
+    }
+    result
+}
+
+pub(super) fn transform(reader: &Reader, guid: u64) -> Result<NativeTransform, Unsupported> {
     reader
         .world
         .saved_world_transform(guid)
@@ -117,6 +133,23 @@ fn transform(reader: &Reader, guid: u64) -> Result<NativeTransform, Unsupported>
                 .world_transform()
         })
         .ok_or(Unsupported)
+}
+
+/// Steering outlives the route payload's active bit during a stop
+/// callback. Resolve the controller and the current object transform
+/// under one reader guard, without advancing or projecting the path.
+pub(crate) fn routing_motion(guid: u64) -> Option<[[f32; 3]; 2]> {
+    if guid == 0 {
+        return None;
+    }
+    let readers = READERS.lock().ok()?;
+    let reader = readers.active.as_ref()?;
+    let actor = reader.routes.followers.get(&guid)?;
+    reader.world.vehicle_route_settings(guid)?;
+    Some([
+        transform(reader, guid).ok()?.position,
+        actor.motion.velocity(),
+    ])
 }
 
 fn blocked(reader: &Reader, guid: u64) -> Result<bool, Unsupported> {
@@ -218,6 +251,12 @@ fn refresh_visibility(reader: &mut Reader, guid: u64) -> Result<(), Unsupported>
     actor.body = next;
     actor.motion = motion;
     actor.animation = animation;
+    if next == Body::Animated {
+        if let Some(settings) = reader.world.vehicle_route_settings(guid) {
+            let group = settings.group.clone();
+            super::companions::configure(reader, &group);
+        }
+    }
     route_animation::set_body(reader, guid, next == Body::Simple);
     Ok(())
 }
@@ -227,6 +266,7 @@ fn changes(reader: &mut Reader, guid: u64, seconds: f32) -> Result<Vec<[u32; 2]>
     let path = actor.paths.get(actor.index).ok_or(Unsupported)?;
     let simple = actor.body == Body::Simple;
     let mut controller = actor.motion.clone();
+    controller.refresh_clearance(reader, guid);
     // Only a simple controller derives its index from the current pose.
     // Keep the body untouched until all callbacks have had a chance to stop it.
     let index = if simple {
@@ -251,6 +291,7 @@ fn advance(
     let actor = &reader.routes.followers[&guid];
     let path = actor.paths.get(actor.index).ok_or(Unsupported)?;
     let mut motion = actor.motion.clone();
+    motion.refresh_clearance(reader, guid);
     let owned = reader
         .components
         .get_mut(&guid)
@@ -260,8 +301,15 @@ fn advance(
     if actor.body != Body::Simple {
         motion.controller_index(path)?;
     }
-    let p = motion.step(path, seconds, actor.stop.mode, old.position, old.rotation)?;
-    let lost = placement::apply(reader, guid, p.position, p.rotation)?;
+    let step = motion.step(path, seconds, actor.stop.mode, old.position, old.rotation);
+    let p = stage(reader, guid, "step", step)?;
+    let applied = placement::apply(reader, guid, p.position, p.rotation);
+    let lost = stage(reader, guid, "placement", applied)?;
+    if let Some(clock) = motion.rail_clock() {
+        reader
+            .world
+            .save_rail_clock(guid, (!p.finished).then_some(clock));
+    }
     let actor = reader.routes.followers.get_mut(&guid).ok_or(Unsupported)?;
     if let Some(samples) = motion.take_samples() {
         if reader.routes.trace.is_some() {
@@ -280,14 +328,27 @@ fn advance(
             .and_then(|c| c.animation_mut())
             .ok_or(Unsupported)?
             .route_samples(actor.run, &samples);
+        if let Some(line) = motion.timeline() {
+            for (id, pose) in line.group_poses() {
+                if let Some(tracks) = reader
+                    .components
+                    .get_mut(&id)
+                    .and_then(|c| c.animation_mut())
+                {
+                    tracks.route_samples(actor.run, pose);
+                }
+            }
+        }
     }
     if motion.detached_idle() {
-        if let Some(tracks) = reader
-            .components
-            .get_mut(&guid)
-            .and_then(|c| c.animation_mut())
-        {
-            tracks.release_route(actor.run);
+        for id in std::iter::once(guid).chain(actor.animation.members.iter().map(|m| m.guid)) {
+            if let Some(tracks) = reader
+                .components
+                .get_mut(&id)
+                .and_then(|c| c.animation_mut())
+            {
+                tracks.release_route(actor.run);
+            }
         }
     }
     actor.motion = motion;
@@ -400,13 +461,19 @@ impl Run {
         send: &mut impl FnMut(Event) -> Result<(), Unsupported>,
     ) -> Result<(), Unsupported> {
         if self.with(|r| {
-            refresh_visibility(r, self.guid)?;
-            blocked(r, self.guid)
+            let visible = refresh_visibility(r, self.guid);
+            stage(r, self.guid, "visibility", visible)?;
+            let blocked = blocked(r, self.guid);
+            stage(r, self.guid, "blocked", blocked)
         })? == Some(true)
         {
             self.report(Notice::Obstructed, send)?;
         }
-        let Some(changes) = self.with(|r| changes(r, self.guid, seconds))? else {
+        let Some(changes) = self.with(|r| {
+            let changes = changes(r, self.guid, seconds);
+            stage(r, self.guid, "changes", changes)
+        })?
+        else {
             return Ok(());
         };
         for [from, to] in changes {
@@ -451,14 +518,7 @@ impl Run {
                     .then(|| self.event(r, Notice::Destination))
                     .transpose()?;
                 route_animation::clear_body(r, self.guid);
-                if let Some(tracks) = r
-                    .components
-                    .get_mut(&self.guid)
-                    .and_then(|c| c.animation_mut())
-                {
-                    tracks.release_route(self.id);
-                }
-                r.routes.followers.remove(&self.guid);
+                super::detach(r, self.guid);
                 Ok(event)
             })?;
             if let Some(event) = arrival.flatten() {
@@ -504,6 +564,9 @@ pub(crate) fn advance_routes(time: u64, seconds: f32) -> bool {
     if !seconds.is_finite() || seconds <= 0. {
         return false;
     }
+    if !super::stairs::advance(seconds) {
+        return false;
+    }
     let Ok(runs) = runs() else {
         return false;
     };
@@ -512,6 +575,13 @@ pub(crate) fn advance_routes(time: u64, seconds: f32) -> bool {
             // A failing arrival callback has no follower left to look up.
             if let Ok(mut readers) = READERS.lock() {
                 if let Some(reader) = readers.active.as_mut().filter(|r| r.handle == run.mount) {
+                    if reader.routes.trace.is_some() {
+                        let _ = writeln!(
+                            std::io::stderr(),
+                            "ROUTE_FAIL follower={:016X} stage=play time={time}",
+                            run.guid
+                        );
+                    }
                     record_unimplemented_in(reader, "Route_AdvanceFollowingRoute");
                 }
             }

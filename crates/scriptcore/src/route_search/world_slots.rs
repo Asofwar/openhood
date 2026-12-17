@@ -50,6 +50,17 @@ impl SavedSearchWorld<'_> {
         object: u64,
         slot_type: u32,
     ) -> Result<[f32; 4], Unsupported> {
+        self.portal_slot(point, object, slot_type, false)
+    }
+
+    /// Resolve either the entering or the exiting end for the slot's path type.
+    pub(crate) fn portal_slot(
+        &self,
+        point: [f32; 4],
+        object: u64,
+        slot_type: u32,
+        is_exit: bool,
+    ) -> Result<[f32; 4], Unsupported> {
         if slot_type == 0 {
             return Ok(point);
         }
@@ -85,7 +96,7 @@ impl SavedSearchWorld<'_> {
         };
         let first = portal.ends[0];
         let side = first.level == level && matches(local.x, first.x) && matches(local.z, first.z);
-        let [x, z] = world(portal.end(Some(slot_type), side, false));
+        let [x, z] = world(portal.end(Some(slot_type), side, is_exit));
         Ok([x, y, z, w])
     }
 
@@ -283,7 +294,7 @@ mod tests {
             ends: [end(0.0, 0.0), end(1.0, 1.0)],
             permissions: 2,
             variants: vec![PortalVariant {
-                mask: 1,
+                mask: 1 | 0x108,
                 points: [
                     end(shift, 0.5),
                     end(2.0, 1.0),
@@ -308,6 +319,15 @@ mod tests {
         assert_eq!(snap(1.0, 8.1, 1.0, 0x101), [1.0, 8.1, 1.0, 17.0]);
         assert_eq!(snap(1.001, 5.0, 1.0, 0x102), [1.0, 5.0, 1.0, 17.0]);
         assert_eq!(snap(1.001, 5.0, 1.0, 0), [1.001, 5.0, 1.0, 17.0]);
+        let endpoint = |x, z, exit| {
+            world
+                .portal_slot([x, 5.2, z, 17.0], 24, 0x2108, exit)
+                .unwrap()
+        };
+        assert_eq!(endpoint(0.0, 0.0, false), [0.2, 5.2, 0.5, 17.0]);
+        assert_eq!(endpoint(0.0, 0.0, true), [1.0, 5.2, 2.0, 17.0]);
+        assert_eq!(endpoint(1.0, 1.0, false), [1.5, 5.2, 0.3, 17.0]);
+        assert_eq!(endpoint(1.0, 1.0, true), [2.0, 5.2, 1.0, 17.0]);
     }
 
     #[test]

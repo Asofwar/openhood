@@ -9,8 +9,17 @@ use crate::saved_sacs::{Bridge, Frame, SavedDriver};
 
 #[cfg(any(native_stubs, test))]
 pub(crate) mod acquire;
+#[cfg(native_stubs)]
+pub(crate) mod cas_reset;
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+pub(crate) mod clips;
 #[cfg_attr(native_stubs, allow(unsafe_code))]
 pub(crate) mod composite;
+#[cfg(native_stubs)]
+pub(super) mod props;
+#[cfg(native_stubs)]
+pub(crate) mod strings;
 
 const REQUEST: &str = "SACS_RequestStateImpl";
 const ENSURE_ANIMATION: u32 = 0x200;
@@ -28,6 +37,29 @@ pub(crate) fn set_text(handle: u32, name: u32, value: Option<Vec<u16>>) {
     {
         record_unimplemented("SACS_SetParamStringImpl");
     }
+}
+
+#[cfg(native_stubs)]
+pub(crate) fn can_pause(handle: u32, actor: u32) -> i8 {
+    i8::from(super::with_driver(handle, |d| d.can_pause(actor)).unwrap_or(false))
+}
+
+#[cfg(native_stubs)]
+pub(crate) fn pause(handle: u32, actor: u32, pause: bool) -> i8 {
+    let Ok(mut readers) = READERS.lock() else {
+        return 0;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return 0;
+    };
+    let Some(d) = driver(reader, handle) else {
+        return 0;
+    };
+    let accepted = d.set_paused(actor, pause);
+    if !pause && (d.needs_update() || d.pending_entry().is_some() && !d.entry_suspended()) {
+        schedule(reader, handle);
+    }
+    i8::from(accepted)
 }
 
 pub(super) fn random_stream() -> NativeRandom {
@@ -50,6 +82,8 @@ fn schedule(reader: &mut Reader, handle: u32) {
 }
 
 fn commit(reader: &mut Reader, frame: &mut Frame) {
+    #[cfg(native_stubs)]
+    props::retire(reader, frame.retired_props.drain(..));
     for bridge in frame.release.drain(..) {
         let (handle, actor) = match bridge {
             Bridge::Live(handle, actor) => (handle, actor),
@@ -149,6 +183,8 @@ pub(crate) fn enter_sacs_state(handle: u32, actor: u32, state: u32) {
             if driver.needs_update() {
                 schedule(reader, handle);
             }
+            #[cfg(native_stubs)]
+            props::retire(reader, frame.retired_props.drain(..));
         } else {
             unsupported(reader, SACS_ENTER_STATE);
         }
@@ -202,6 +238,33 @@ fn advance_now(reader: &mut Reader, handle: u32, frame: &mut Frame) {
     advance_driver(reader, handle, frame);
 }
 
+/// Components enumerate their existing drivers in acquisition order.
+#[cfg(native_stubs)]
+pub(super) fn first_driver(reader: &Reader, guid: u64, key: oh_dbpf::Tgi) -> Option<u32> {
+    for &index in reader.sacs_drivers.get(&guid).into_iter().flatten() {
+        let Ok(index) = usize::try_from(index) else {
+            continue;
+        };
+        if let Some(Some(super::SavedPayload::Driver(item))) = reader.payloads.get(index) {
+            if item.definition().0 == key {
+                return reader
+                    .object_handles
+                    .iter()
+                    .find_map(|(&handle, &slot)| (slot == index).then_some(handle));
+            }
+        }
+    }
+    // Runtime slots are allocated in order. Priority is not part of the key.
+    reader
+        .runtime_driver_hosts
+        .iter()
+        .filter_map(|(&handle, &host)| {
+            (host == guid && reader.runtime_drivers.get(&handle)?.definition().0 == key)
+                .then_some(handle)
+        })
+        .min()
+}
+
 /// A private head scene requests the first matching graph's already queued
 /// pose even on a paused frame. It never enters or requests a state itself.
 #[cfg(native_stubs)]
@@ -238,17 +301,41 @@ pub(crate) fn update_sacs() -> usize {
 }
 
 fn advance_driver(reader: &mut Reader, handle: u32, frame: &mut Frame) -> bool {
-    let world = &reader.world;
-    let Some(driver) = live_driver(
-        &mut reader.runtime_drivers,
-        &reader.object_handles,
-        &mut reader.payloads,
-        handle,
-    ) else {
+    // While this driver is executing, a Prop may add components to the
+    // same world. Keep the reader lock and return the driver to its slot
+    // before delivering callbacks or advancing another handle.
+    if let Some(mut driver) = reader.runtime_drivers.remove(&handle) {
+        let ok = run_driver(reader, handle, frame, &mut driver);
+        reader.runtime_drivers.insert(handle, driver);
+        return ok;
+    }
+    let Some(&ordinal) = reader.object_handles.get(&handle) else {
         return false;
     };
+    let Some(payload @ Some(super::SavedPayload::Driver(_))) = reader.payloads.get_mut(ordinal)
+    else {
+        return false;
+    };
+    let Some(super::SavedPayload::Driver(mut driver)) = payload.take() else {
+        unreachable!()
+    };
+    let ok = run_driver(reader, handle, frame, &mut driver);
+    reader.payloads[ordinal] = Some(super::SavedPayload::Driver(driver));
+    ok
+}
+
+fn run_driver(
+    reader: &mut Reader,
+    handle: u32,
+    frame: &mut Frame,
+    driver: &mut SavedDriver,
+) -> bool {
+    let world = &reader.world;
     let live = |guid| world.handle_for_guid(guid).is_some();
     if !driver.needs_update() {
+        if driver.entry_suspended() || driver.pending_entry().is_none() && driver.suspended() {
+            return true;
+        }
         if driver.apply_initial_enter(live) {
             return true;
         }
@@ -258,7 +345,11 @@ fn advance_driver(reader: &mut Reader, handle: u32, frame: &mut Frame) -> bool {
     // The manager retries a driver while it asks for another immediate
     // update. Unconsumed work after ten passes goes back on the next frame.
     for _ in 0..10 {
-        if !driver.advance(frame, live, || reader.sacs_random.unit()) {
+        #[cfg(native_stubs)]
+        let ok = driver.advance_in(frame, reader);
+        #[cfg(not(native_stubs))]
+        let ok = driver.advance(frame, live, || reader.sacs_random.unit());
+        if !ok {
             unsupported(reader, REQUEST);
             return false;
         }

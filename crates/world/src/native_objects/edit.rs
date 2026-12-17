@@ -1,0 +1,73 @@
+//! A Transform stores a local offset while an object occupies a slot.
+//! An edit to the world pose never changes that edge or its occupancy.
+
+use super::{
+    attachment::NativeSlotFrame, compose, motion::turned, Affine, NativeObjects, NativeTransform,
+    SavedPose,
+};
+
+impl NativeObjects {
+    fn binding(&self, handle: u32, owner: u64) -> Option<(SavedPose, Affine)> {
+        let parent = self.handle_for_guid(owner)?;
+        let pose = self.pose_for_handle(parent)?;
+        let entity = self.entity_for_handle(handle)?;
+        if let Some(slot) = self.world.get::<NativeSlotFrame>(entity) {
+            let frame = if slot.bone_hash == 0 {
+                slot.matrix
+            } else {
+                compose(&slot.resting_bone_frame?, &slot.matrix)
+            };
+            return Some((pose, frame));
+        }
+        let &(_, frame) = self
+            .saved_children
+            .get(&parent)?
+            .iter()
+            .find(|(child, _)| *child == handle)?;
+        Some((pose, frame))
+    }
+
+    /// The current local transform and the world-space reference frame
+    /// used to turn a requested world transform into a new local offset.
+    pub fn edit_frame(&self, guid: u64) -> Option<(NativeTransform, Option<NativeTransform>)> {
+        let handle = self.handle_for_guid(guid)?;
+        let state = self.get(handle)?;
+        let local = state.transform?;
+        let Some(parent) = local.parent else {
+            return Some((state.world_transform()?, None));
+        };
+        let (owner, slot) = self.binding(handle, parent.guid)?;
+        Some((
+            local,
+            Some(
+                owner
+                    .transform
+                    .compose_child(NativeTransform::from_slot(&slot)),
+            ),
+        ))
+    }
+
+    /// Write the pose computed in the current reference frame. Resolve
+    /// and validate the complete subtree before modifying any component.
+    pub fn write_edit_pose(&mut self, guid: u64, local: NativeTransform) -> Option<()> {
+        let handle = self.handle_for_guid(guid)?;
+        if self.get(handle)?.transform?.parent != local.parent {
+            return None;
+        }
+        let pose = if let Some(parent) = local.parent {
+            let (owner, slot) = self.binding(handle, parent.guid)?;
+            owner.child(&slot, local)
+        } else {
+            SavedPose::root(local)
+        };
+        self.replace_subtree(handle, local, pose)
+    }
+}
+
+impl NativeTransform {
+    /// The orientation-only setter compares quaternion distance after
+    /// sign alignment. A matrix write instead compares each component.
+    pub fn rotation_changes(self, rotation: [f32; 4]) -> bool {
+        turned(self.rotation, rotation)
+    }
+}

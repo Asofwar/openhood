@@ -9,7 +9,12 @@ use super::{ComplateString, Error, Reader};
 use crate::character_materials::{Complate, Pattern};
 
 mod xml;
+pub use xml::design_presets_equal;
+pub use xml::resource_key as material_key;
+pub use xml::TattooPreset;
+pub use xml::{encode_inline_design, remap_design_keys};
 pub use xml::{material_value_words, material_xml, replace_material_colors};
+pub use xml::{replace_preset_colors, replace_required_color};
 
 struct Node {
     template: Option<Tgi>,
@@ -101,6 +106,17 @@ pub(crate) fn compiled_preset_xml(
     }
     let root = node(&mut Reader(&data[4..]), keys, 0)?;
     Ok(Some(xml::compiled(root)))
+}
+
+pub(super) fn object_xml(mut block: Reader<'_>, keys: &[Option<Tgi>]) -> Result<Vec<u16>, Error> {
+    let root = node(&mut block, keys, 0)?;
+    Ok(xml::compiled(root))
+}
+
+pub(super) fn text_inputs(data: &[u8]) -> Result<super::Material, Error> {
+    let units = material_xml(data);
+    let text = String::from_utf16(&units).map_err(|_| Error::Invalid("object material text"))?;
+    xml::inputs(&text).ok_or(Error::Invalid("object material XML"))
 }
 
 fn node(input: &mut Reader<'_>, keys: &[Option<Tgi>], depth: usize) -> Result<Node, Error> {

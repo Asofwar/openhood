@@ -157,16 +157,17 @@ impl RoutingPath {
         for node in &mut self.nodes[index..] {
             node.segment = node.segment.wrapping_add(1);
         }
-        for number in &mut self.interest_segments {
-            if *number > group {
-                *number = number.wrapping_add(1);
+        for point in &mut self.interests {
+            if point.segment > group {
+                point.segment = point.segment.wrapping_add(1);
             }
         }
         self.mark_end_groups();
+        self.interests.sort_by_key(|point| point.segment);
         self.nodes[index].segment
     }
 
-    fn mark_end_groups(&mut self) {
+    pub(crate) fn mark_end_groups(&mut self) {
         let mut current = self.nodes.last().map(|node| node.segment);
         let mut flags = 8;
         for node in self.nodes.iter_mut().rev() {

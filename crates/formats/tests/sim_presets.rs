@@ -114,6 +114,22 @@ fn check_morph_copy(source: &[u8]) {
         source
     );
     assert!(presets::copy_simo_with_morph_weights(&source[..source.len() - 1], weights).is_err());
+    let mut edits = presets::OutfitEdits::default();
+    let units = "α🌿".encode_utf16().collect::<Vec<_>>();
+    edits.presets.insert(0, units.clone().into());
+    let snapshot = edits.snapshot(source).unwrap();
+    let edited = presets::parse_simo(&snapshot).unwrap();
+    assert_eq!(
+        edited.xml_preset(0).unwrap().xml_utf16le,
+        units
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(edited.parts[0].key, before.parts[0].key);
+    assert_eq!(edited.dependencies, before.dependencies);
+    assert_eq!(edited.face_blends.len(), before.face_blends.len());
+    assert_eq!(edited.binary_presets.len(), before.binary_presets.len());
 }
 
 #[test]
@@ -192,7 +208,7 @@ fn compiled_materials_require_unambiguous_slot_order_and_keys() {
     let mut parsed = presets::parse_simo(&outfit(0)).unwrap();
     assert!(
         parsed.material(0).is_none(),
-        "renderer requires a complete homogeneous prefix"
+        "two presets cannot represent one part"
     );
     assert_eq!(parsed.preset_keys[0], Some(key(types::CASP, 1)));
     parsed.xml.clear();

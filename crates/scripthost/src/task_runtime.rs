@@ -137,6 +137,11 @@ impl TaskRuntime {
         Ok(self.shared.lock()?.scheduler.now())
     }
 
+    /// Sample the pending permit and current time under the same scheduler lock.
+    pub fn suspension(&self, id: TaskId) -> Result<Option<crate::scheduler::Suspension>> {
+        Ok(self.shared.lock()?.scheduler.suspension(id))
+    }
+
     /// Readmits deferred workers at the current simulation tick.
     pub fn begin_pass(&self) -> Result<()> {
         self.shared.lock()?.scheduler.begin_pass()?;

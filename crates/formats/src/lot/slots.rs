@@ -56,6 +56,19 @@ impl SlotTable {
             .find(|slot| slot.name_hash == name)
     }
 
+    /// A bone selector searches slots with a joint binding. Routing slots
+    /// carry a static matrix even when a bone hash is present in the file.
+    pub fn bone_slot(&self, bone: u32) -> Option<&StaticSlot> {
+        if bone == 0 {
+            return None;
+        }
+        self.containment
+            .iter()
+            .chain(&self.effects)
+            .chain(&self.other)
+            .find(|slot| slot.bone_hash == bone)
+    }
+
     /// Resolves a static attachment using the runtime's routing-before-containment lookup.
     ///
     /// Rows requiring slot offsets or live floor geometry remain unsupported.

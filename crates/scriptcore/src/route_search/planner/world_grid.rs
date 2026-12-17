@@ -42,6 +42,8 @@ pub(crate) struct WorldGrid {
     pub(crate) classes: [Vec<u8>; CLASS_MASKS.len() + 1],
     pub(crate) marks: BTreeMap<(u64, u64), Vec<usize>>,
     pub(crate) shores: Vec<Shore>,
+    #[cfg(native_stubs)]
+    pub(crate) lot_shores: Option<BTreeMap<u64, Vec<(u32, u32)>>>,
     pub(crate) blocked: blocked::BlockedCells,
 }
 
@@ -81,6 +83,13 @@ impl WorldGrid {
     /// The stored region, including the shoreline marker.
     pub(crate) fn region(&self, cell: u32) -> u8 {
         self.record(cell)[0]
+    }
+
+    /// The script asks for equal region bytes, including zero and the
+    /// shore marker. An absent grid cannot answer a comparison.
+    #[cfg(any(native_stubs, test))]
+    pub(crate) fn same_water_body(&self, [x, _, z]: [f32; 3], [u, _, v]: [f32; 3]) -> bool {
+        !self.cells.is_empty() && self.region(self.cell([x, z])) == self.region(self.cell([u, v]))
     }
 
     /// Number of cells visited when the region was filled.

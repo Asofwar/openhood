@@ -36,6 +36,19 @@ pub(super) struct Part {
     pub(super) bindings: BTreeMap<u32, Material>,
 }
 
+pub(crate) fn recipe(key: Tgi) -> Option<Arc<Recipe>> {
+    let builders = super::BUILDERS.lock().ok()?;
+    builders.values().flat_map(|b| &b.parts).find_map(|part| {
+        part.channels
+            .iter()
+            .flatten()
+            .flatten()
+            .chain(part.bindings.values())
+            .find(|m| m.key == key && m.recipe.is_some())
+            .and_then(|m| m.recipe.clone())
+    })
+}
+
 impl Part {
     pub(super) fn materials(&self) -> [[Tgi; 2]; 5] {
         const EMPTY: Tgi = Tgi {
@@ -117,6 +130,7 @@ fn reset(handle: u32, clear_object_id: bool) {
         b.dirty = 0x3_ffff;
         b.dirty_atlases = [super::ALL_ATLASES; 2];
         if clear_object_id {
+            b.animation.detach();
             b.object_id = 0;
         }
     });

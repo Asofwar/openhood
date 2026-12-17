@@ -8,6 +8,11 @@ use super::{
 #[cfg(test)]
 mod tests;
 
+#[cfg(native_stubs)]
+mod connections;
+#[cfg(native_stubs)]
+pub(crate) use connections::smooth_connections;
+
 pub(super) trait SmoothWorld: ShortcutWorld {
     fn blocked(
         &self,
@@ -93,6 +98,16 @@ fn allowance(
 ) -> Result<f32, Unsupported> {
     let p = point(xz(a), i32::from(a.level));
     let q = point(xz(b), i32::from(b.level));
+    corridor(world, p, q, lots)
+}
+
+fn corridor(
+    world: &impl SmoothWorld,
+    p: PlanPoint,
+    q: PlanPoint,
+    lots: [Option<Lot>; 2],
+) -> Result<f32, Unsupported> {
+    let (a, b) = ([p.x, p.z], [q.x, q.z]);
     let compatible = match lots {
         [Some(lot), None] => p.level == i32::from(lot.special) && q.level == 0,
         [None, Some(lot)] => q.level == i32::from(lot.special) && p.level == 0,
@@ -110,13 +125,13 @@ fn allowance(
             width = radius;
         }
     } else {
-        let [dx, dz] = delta(xz(a), xz(b));
+        let [dx, dz] = delta(a, b);
         let normal = unit([dz, -dx]);
         for radius in [0.25, 0.5] {
             let free = |distance| {
                 world.passable(
-                    point(offset(xz(a), normal, distance), p.level),
-                    point(offset(xz(b), normal, distance), q.level),
+                    point(offset(a, normal, distance), p.level),
+                    point(offset(b, normal, distance), q.level),
                 )
             };
             if !free(radius)? || !free(-radius)? {

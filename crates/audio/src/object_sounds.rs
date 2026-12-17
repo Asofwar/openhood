@@ -161,6 +161,8 @@ impl Fader {
 struct Mix {
     /// The groups of the event (`groups`), by name hash.
     groups: Vec<u32>,
+    /// The event's explicit loop or playlist flag, independent of sample loops.
+    continuing: bool,
     /// `None` until the script sets the factor.
     gain: Option<f32>,
     pitch: Option<f32>,
@@ -191,6 +193,7 @@ impl Mix {
 /// above zero. Groups have no bus of their own.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Group {
+    disabled: bool,
     gain: f32,
     pitch: f32,
     pauses: u32,
@@ -199,6 +202,7 @@ struct Group {
 impl Default for Group {
     fn default() -> Self {
         Self {
+            disabled: false,
             gain: 1.,
             pitch: 1.,
             pauses: 0,
@@ -286,6 +290,8 @@ impl Sound {
 
 /// Session-wide object sound IDs and the owner records that refer to them.
 pub struct ObjectSounds {
+    /// Suppresses only this mixer's output. Sources and completions keep time.
+    output_muted: bool,
     free: VecDeque<u32>,
     next_effect: u32,
     completions: VecDeque<u32>,
@@ -319,6 +325,7 @@ fn panners(mode: OutputMode) -> [Option<Pan2D1>; 7] {
 impl Default for ObjectSounds {
     fn default() -> Self {
         Self {
+            output_muted: false,
             free: (1..=MIXER_HANDLES).collect(),
             next_effect: MIXER_HANDLES + 1,
             completions: VecDeque::new(),
@@ -602,6 +609,9 @@ impl ObjectSounds {
         }) else {
             return false;
         };
+        if self.disabled(index) {
+            return self.submit_unavailable_for(owner, handle);
+        }
         let sound = &mut self.sounds[index];
         if let Some(position) = position.filter(|p| p.iter().all(|x| x.is_finite())) {
             sound.effect_position = Some(position);
@@ -967,6 +977,9 @@ impl ObjectSounds {
     /// one of lower priority. Without such a voice the start is refused. A
     /// stopped voice completes as a stopped play does.
     fn admit(&mut self, index: usize, priority: f32, out_of_range: bool) -> bool {
+        if self.disabled(index) {
+            return false;
+        }
         let sound = &mut self.sounds[index];
         sound.priority = priority;
         sound.age = 0;
@@ -1134,6 +1147,15 @@ impl ObjectSounds {
 
     /// Start a decoded 48 kHz mono clip using its resolved repeat mode.
     pub fn play_reserved(&mut self, owner: u64, handle: u32, clip: Clip, looping: bool) -> bool {
+        if let Some(index) = self
+            .sounds
+            .iter()
+            .position(|s| s.handle == handle && s.owner == Some(owner))
+        {
+            if self.disabled(index) {
+                return self.submit_unavailable(owner, handle);
+            }
+        }
         self.submit(
             Some(owner),
             handle,
@@ -1393,6 +1415,31 @@ impl ObjectSounds {
         true
     }
 
+    /// Mark an event as one the mixer can hold across group disabling.
+    pub fn set_continuing(&mut self, owner: Option<u64>, handle: u32) {
+        if let Some(sound) = self
+            .sounds
+            .iter_mut()
+            .find(|s| s.owner == owner && s.handle == handle && matches!(s.state, State::Reserved))
+        {
+            sound.mix.continuing = true;
+        }
+    }
+
+    fn disabled(&self, index: usize) -> bool {
+        self.sounds[index]
+            .mix
+            .groups
+            .iter()
+            .any(|key| self.groups.get(key).is_some_and(|g| g.disabled))
+    }
+
+    /// Disabling a group prevents new plays. In-flight loops and playlists
+    /// pause under a separate reason, independent of script pause counts.
+    pub fn enable_group(&mut self, group: u32, enable: bool) {
+        self.groups.entry(group).or_default().disabled = !enable;
+    }
+
     /// Create a mix group (the mixer's system groups) with unit factors.
     pub fn add_group(&mut self, group: u32) {
         self.groups.entry(group).or_default();
@@ -1484,7 +1531,7 @@ impl ObjectSounds {
         let mut paused = mix.pauses > 0;
         for group in mix.groups.iter().filter_map(|id| groups.get(id)) {
             gain *= group.gain;
-            paused |= group.pauses > 0;
+            paused |= group.pauses > 0 || (group.disabled && mix.continuing);
         }
         (gain, paused)
     }
@@ -1566,6 +1613,12 @@ impl ObjectSounds {
         self.mode
     }
 
+    /// Mute all commands, including music and existing tails, without changing
+    /// group gains, per-object mute state or playback positions.
+    pub fn set_output_muted(&mut self, muted: bool) {
+        self.output_muted = muted;
+    }
+
     /// Mix into a 48 kHz stereo buffer. In a multichannel layout the mix is
     /// folded down as the PC output stage does (see [`fold_to_stereo`]).
     pub fn render(&mut self, output: &mut [[f32; 2]]) {
@@ -1575,6 +1628,9 @@ impl ObjectSounds {
         for out in output {
             frame.fill(0.);
             self.mix_frame(&mut frame);
+            if self.output_muted {
+                continue;
+            }
             let [l, r] = fold_to_stereo(mode, &frame);
             out[0] += l;
             out[1] += r;
@@ -1587,6 +1643,15 @@ impl ObjectSounds {
     pub fn render_interleaved(&mut self, output: &mut [f32]) {
         let channels = self.mode.channels();
         self.update_gains();
+        if self.output_muted {
+            let mut discard = std::mem::take(&mut self.frame);
+            for _ in output.chunks_exact(channels) {
+                discard.fill(0.);
+                self.mix_frame(&mut discard);
+            }
+            self.frame = discard;
+            return;
+        }
         for frame in output.chunks_exact_mut(channels) {
             self.mix_frame(frame);
         }
@@ -1863,6 +1928,32 @@ mod tests {
             right: [1., 0., 0.],
             forward: [0., 0., 1.],
         }
+    }
+
+    #[test]
+    fn disabled_groups_refuse_new_plays_and_hold_only_continuing_events() {
+        let mut s = ObjectSounds::default();
+        let clip = ResidentPcm::new(vec![0.2; 400].into(), 48000, None).unwrap();
+        for i in 0..2 {
+            let h = s.reserve_event(7, if i == 0 { "a" } else { "b" }, false);
+            assert!(s.set_groups(Some(7), h, vec![77]));
+            if i == 0 {
+                s.set_continuing(Some(7), h);
+            }
+            assert!(s.play_resident(7, h, clip.clone(), 1.));
+        }
+        s.enable_group(77, false);
+        assert!(ObjectSounds::mix_factors(&s.groups, &s.sounds[0].mix).1);
+        assert!(!ObjectSounds::mix_factors(&s.groups, &s.sounds[1].mix).1);
+        let h = s.reserve_event(8, "c", false);
+        s.set_groups(Some(8), h, vec![77]);
+        assert!(s.play_resident(8, h, clip, 1.));
+        assert!(!s.is_active(h));
+        s.pause_group(77, true);
+        s.enable_group(77, true);
+        assert!(ObjectSounds::mix_factors(&s.groups, &s.sounds[0].mix).1);
+        s.pause_group(77, false);
+        assert!(!ObjectSounds::mix_factors(&s.groups, &s.sounds[0].mix).1);
     }
 
     #[test]

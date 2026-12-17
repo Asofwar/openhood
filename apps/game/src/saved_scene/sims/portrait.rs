@@ -176,8 +176,19 @@ fn vector<const N: usize>(value: &str) -> Result<[f32; N]> {
     Ok(result)
 }
 
-fn camera(ini: &[u8], section: &str, jaw: Vec3, size: [u32; 2]) -> Result<CameraView> {
+struct Lens {
+    scale: f32,
+    direction: Vec3,
+    offset: Vec3,
+    fov: f32,
+    near: [f32; 2],
+    far: [f32; 2],
+    fit: bool,
+}
+
+fn lens(ini: &[u8], section: u32) -> Result<Option<Lens>> {
     let mut active = false;
+    let mut found = false;
     let mut scale = 1f32;
     let mut direction = None;
     let mut up = Vec3::Y;
@@ -192,7 +203,8 @@ fn camera(ini: &[u8], section: &str, jaw: Vec3, size: [u32; 2]) -> Result<Camera
     {
         let line = line.split(';').next().unwrap_or_default().trim();
         if let Some(name) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            active = name.trim().eq_ignore_ascii_case(section);
+            active = name_hash(name.trim()) == section;
+            found |= active;
         } else if active {
             let Some((key, value)) = line.split_once('=') else {
                 continue;
@@ -215,37 +227,244 @@ fn camera(ini: &[u8], section: &str, jaw: Vec3, size: [u32; 2]) -> Result<Camera
             }
         }
     }
+    if !found {
+        return Ok(None);
+    }
     ensure!(
-        fit && scale > 0. && up == Vec3::Y && near[0] <= near[1] && far[0] <= far[1],
+        scale.is_finite() && scale > 0. && up == Vec3::Y && near[0] <= near[1] && far[0] <= far[1],
         "invalid portrait camera {section}"
     );
     let direction = direction
         .and_then(Vec3::try_normalize)
         .context("missing camera view")?;
     let fov = fov.context("missing portrait field of view")?;
+    Ok(Some(Lens {
+        scale,
+        direction,
+        offset,
+        fov,
+        near,
+        far,
+        fit,
+    }))
+}
+
+fn camera(ini: &[u8], section: &str, jaw: Vec3, size: [u32; 2]) -> Result<CameraView> {
+    // The head camera fits a cube with 0.15-unit half edges around the animated jaw.
+    camera_for_radius(ini, section, jaw, size, Vec3::splat(0.15).length())
+}
+
+fn camera_for_radius(
+    ini: &[u8],
+    section: &str,
+    jaw: Vec3,
+    size: [u32; 2],
+    radius: f32,
+) -> Result<CameraView> {
+    let lens = lens(ini, name_hash(section))?.context("missing portrait camera")?;
+    ensure!(lens.fit, "expected a fitted portrait camera");
     let target = if section.eq_ignore_ascii_case("DefaultSimHead") {
         jaw
     } else {
-        jaw + offset
+        jaw + lens.offset
     };
-    // Bounds are a cube centered on the animated jaw, with 0.15-unit half edges.
-    let radius = Vec3::splat(0.15).length();
-    let distance = radius / (0.5 * fov).sin() * scale;
-    let eye = target - direction * distance;
-    let depths = [
-        ((distance - radius) * 0.99).clamp(near[0], near[1]),
-        ((distance + radius) * 1.01).clamp(far[0], far[1]),
-    ];
-    CameraView::look_at_with_horizontal_fov(
-        eye.into(),
-        target.into(),
-        size[0] as f32 / size[1] as f32,
-        depths,
-        fov,
-    )
+    lens.view(target, radius, size)
+}
+
+impl Lens {
+    fn view(&self, center: Vec3, radius: f32, size: [u32; 2]) -> Result<CameraView> {
+        let (eye, target, distance) = if self.fit {
+            let distance = radius / (0.5 * self.fov).sin() * self.scale;
+            (center - self.direction * distance, center, distance)
+        } else {
+            (
+                self.offset,
+                self.offset + self.direction,
+                (center - self.offset).dot(self.direction),
+            )
+        };
+        let depths = [
+            ((distance - radius) * 0.99).clamp(self.near[0], self.near[1]),
+            ((distance + radius) * 1.01).clamp(self.far[0], self.far[1]),
+        ];
+        CameraView::look_at_with_horizontal_fov(
+            eye.into(),
+            target.into(),
+            size[0] as f32 / size[1] as f32,
+            depths,
+            self.fov,
+        )
+    }
+}
+
+pub(in crate::saved_scene) mod group;
+mod occult;
+mod packed;
+pub(in crate::saved_scene) use packed::Packed;
+
+struct SampleVertex([f32; 3], oh_render::preview::Influence);
+
+// Some catalog items, such as makeup, are material overlays and have no
+// triangles of their own. In that case use the matching underlying body.
+fn catalog_vertices(model: &model::Model, body: u32) -> Vec<SampleVertex> {
+    let mut selected = vec![false; model.mesh.vertices.len()];
+    let has_category = |id| {
+        model
+            .appearance
+            .materials
+            .iter()
+            .any(|material| material.category == id)
+    };
+    let category = if body == 0 || has_category(body) {
+        body
+    } else if matches!(body,1..=3|10..=12|16..=23|26..=31|35|38) && has_category(3) {
+        3
+    } else {
+        0
+    };
+    for (material, range) in model.appearance.materials.iter().zip(&model.mesh.parts) {
+        if category != 0 && material.category != category {
+            continue;
+        }
+        for &index in &model.mesh.triangles[range.start as usize..range.end as usize] {
+            selected[index as usize] = true;
+        }
+    }
+    model
+        .mesh
+        .vertices
+        .iter()
+        .zip(&model.influences)
+        .zip(selected)
+        .filter_map(|((vertex, &influence), include)| {
+            include.then_some(SampleVertex(vertex.position, influence))
+        })
+        .collect()
+}
+
+fn catalog_bounds(vertices: &[SampleVertex], palette: &[Mat4]) -> Result<(Vec3, f32)> {
+    let mut low = Vec3::splat(f32::INFINITY);
+    let mut high = Vec3::splat(f32::NEG_INFINITY);
+    for SampleVertex(position, influence) in vertices {
+        let point = Vec3::from_array(
+            influence
+                .posed_position(*position, palette)
+                .context("CAS thumbnail joint outside palette")?,
+        );
+        ensure!(point.is_finite(), "invalid CAS thumbnail vertex");
+        low = low.min(point);
+        high = high.max(point);
+    }
+    let radius = (high - low).length() * 0.5;
+    ensure!(
+        radius.is_finite() && radius > 0.,
+        "empty CAS thumbnail selection"
+    );
+    Ok(((high + low) * 0.5, radius))
 }
 
 impl Scene {
+    fn prepared(
+        actor: &Actor,
+        pipelines: &Pipelines,
+        vfs: &Vfs,
+        request: oh_scriptcore::thumbnail_frame::PortraitV1,
+        gpu: Gpu<'_>,
+        catalog: Option<&[SampleVertex]>,
+    ) -> Result<(CameraView, Skinning)> {
+        let key = if let Some(pose) = request.pose.key() {
+            pose
+        } else {
+            clip(request.age_gender, request.index, |key| {
+                vfs.get(key).is_some()
+            })?
+        };
+        let sample = SimSampleV1 {
+            clip_instance: key.instance,
+            clip_group: key.group,
+            weight: 1.,
+            ..Default::default()
+        };
+        let rig = &actor.rig;
+        let pose = abi::pose::sample_pose(&rig.skeleton, &[sample], &rig.adjustments, |key| {
+            read(vfs, key)
+        })?;
+        let mut palette = pose.skinning().to_vec();
+        palette.push(Mat4::IDENTITY);
+        let view = if let Some(vertices) = catalog {
+            let (center, radius) = catalog_bounds(vertices, &palette)?;
+            camera_for_radius(
+                &read(vfs, CAMERAS)?,
+                "DefaultCASPart",
+                center,
+                request.extent,
+                radius,
+            )?
+        } else {
+            let joint = rig
+                .skeleton
+                .slot(name_hash("b__Jaw__"))
+                .context("no jaw in portrait rig")?;
+            let jaw = pose.world()[joint].w_axis.truncate();
+            let (key, section) = camera_section(request.age_gender, request.camera);
+            camera(&read(vfs, key)?, &section, jaw, request.extent)?
+        };
+        let skin = pipelines.skinning.separate_pose(gpu.0, &actor.skin);
+        pipelines.skinning.dispatch(gpu.0, gpu.1, &skin, &palette)?;
+        Ok((view, skin))
+    }
+
+    pub(in crate::saved_scene) fn export_portrait(
+        &mut self,
+        request: oh_scriptcore::thumbnail_frame::PortraitV1,
+        bytes: &[u8],
+        packed: Option<&Packed>,
+        server: &oh_assets::AssetServer,
+        gpu: Gpu<'_>,
+        preview: &PreviewRenderer,
+    ) -> Result<Vec<u8>> {
+        let key = request.outfit.key().context("missing portrait outfit")?;
+        let vfs = server.vfs();
+        let model = if let Some(packed) = packed {
+            packed.unpack(vfs)?
+        } else {
+            let outfit = oh_formats::sim_presets::parse_simo(bytes)?;
+            let character = oh_assets::game_character::from_outfit(vfs, key, outfit)?;
+            let selected =
+                oh_assets::character_assembly::request_installed(server, &character.spec)?;
+            while selected.is_pending() {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let scene = selected.scene().context("outfit assembly did not finish")?;
+            abi::with_model(&character, bytes, &scene, request.rig.key(), vfs, |data| {
+                // SAFETY: The local model visitor owns all borrowed components for this call.
+                unsafe { model::Model::copy(data, vfs) }
+            })??
+        };
+        let pipelines = Pipelines::get(&mut self.pipelines, gpu.0)?;
+        let catalog = oh_scriptcore::thumbnail_frame::cas_camera_body(request.camera)
+            .map(|body| catalog_vertices(&model, body));
+        let [low, high, flags] = request.occult;
+        let mut model = model;
+        let style = occult::Style {
+            state: u32::from_le_bytes([low, high, flags, 0]),
+            shaders: std::mem::take(&mut model.shaders),
+        };
+        let (actor, mut mesh) =
+            pipelines.upload_for_extent(key.instance, model, vfs, gpu, preview, request.extent)?;
+        let (view, skin) =
+            Self::prepared(&actor, pipelines, vfs, request, gpu, catalog.as_deref())?;
+        let profile = if matches!(request.age_gender & 0xcf00, 0 | 0x100) {
+            "ThumbnailSim"
+        } else {
+            "ThumbnailPet"
+        };
+        style.apply(&mut mesh, profile, &view, vfs, gpu, preview)?;
+        let target = RenderTarget::new(gpu.0, request.extent);
+        preview.draw_portrait(gpu.0, gpu.1, &target, &mesh, &skin, &view)?;
+        readback(gpu, &target)
+    }
+
     pub(in crate::saved_scene) fn publish_models(&self, models: &mut Vec<ModelId>) {
         models.clear();
         models.extend(self.actors.iter().map(|(&handle, actor)| ModelId {
@@ -269,31 +488,21 @@ impl Scene {
             .filter(|a| a.guid == model.guid && a.outfit == model.outfit)
             .context("portrait model is no longer resident")?;
         let pipelines = self.pipelines.as_ref().context("missing Sim pipelines")?;
-        let vfs = lot.asset_vfs();
-        let key = clip(request.age_gender, request.pose, |key| {
-            vfs.get(key).is_some()
-        })?;
-        let sample = SimSampleV1 {
-            clip_instance: key.instance,
-            clip_group: key.group,
-            weight: 1.,
-            ..Default::default()
-        };
-        let rig = &actor.rig;
-        let pose = abi::pose::sample_pose(&rig.skeleton, &[sample], &rig.adjustments, |key| {
-            read(vfs, key)
-        })?;
-        let joint = rig
-            .skeleton
-            .slot(name_hash("b__Jaw__"))
-            .context("no jaw in portrait rig")?;
-        let jaw = pose.world()[joint].w_axis.truncate();
-        let (key, section) = camera_section(request.age_gender, request.camera);
-        let view = camera(&read(vfs, key)?, &section, jaw, request.extent)?;
-        let mut palette = pose.skinning().to_vec();
-        palette.push(Mat4::IDENTITY);
-        let skin = pipelines.skinning.separate_pose(gpu.0, &actor.skin);
-        pipelines.skinning.dispatch(gpu.0, gpu.1, &skin, &palette)?;
+        let (view, skin) = Self::prepared(
+            actor,
+            pipelines,
+            lot.asset_vfs(),
+            oh_scriptcore::thumbnail_frame::PortraitV1 {
+                outfit: model.outfit.into(),
+                age_gender: request.age_gender,
+                index: request.pose,
+                camera: request.camera,
+                extent: request.extent,
+                ..Default::default()
+            },
+            gpu,
+            None,
+        )?;
         let mesh = lot
             .actor_mesh_mut(model.handle)
             .context("missing portrait geometry")?;

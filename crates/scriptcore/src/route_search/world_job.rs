@@ -94,7 +94,7 @@ impl JobWorld for SavedSearchWorld<'_> {
     }
 
     fn deterministic(&self) -> bool {
-        crate::random::configured_seed().is_some()
+        crate::random::deterministic()
     }
 
     fn timestamp(&self) -> u32 {

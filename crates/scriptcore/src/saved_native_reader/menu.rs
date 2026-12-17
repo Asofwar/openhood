@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use oh_dbpf::Tgi;
 
-use super::{component_queries::PIE_MENU_POSE, sacs, Reader, SavedPayload, READERS};
+use super::{component_queries::PIE_MENU_POSE, sacs, Reader, READERS};
 use crate::sim_frame::pose::PieMenuV1;
 
 mod profile;
@@ -20,29 +20,7 @@ fn idle_graph() -> Tgi {
 }
 
 fn idle_driver(reader: &Reader, guid: u64) -> Option<u32> {
-    let key = idle_graph();
-    for &index in reader.sacs_drivers.get(&guid).into_iter().flatten() {
-        let Ok(index) = usize::try_from(index) else {
-            continue;
-        };
-        if let Some(Some(SavedPayload::Driver(item))) = reader.payloads.get(index) {
-            if item.definition().0 == key {
-                return reader
-                    .object_handles
-                    .iter()
-                    .find_map(|(&handle, &slot)| (slot == index).then_some(handle));
-            }
-        }
-    }
-    // Runtime slots are allocated in order. Priority is not part of the key.
-    reader
-        .runtime_driver_hosts
-        .iter()
-        .filter_map(|(&handle, &host)| {
-            (host == guid && reader.runtime_drivers.get(&handle)?.definition().0 == key)
-                .then_some(handle)
-        })
-        .min()
+    sacs::first_driver(reader, guid, idle_graph())
 }
 
 pub(crate) fn install(guid: u64) {
@@ -159,6 +137,10 @@ pub fn pie_menu(guid: u64, age_gender_species: u32) -> Option<PieMenuV1> {
 /// Resolve the installed camera fit for this outfit's age and species.
 pub(crate) fn camera(ags: u32) -> Option<crate::sim_frame::UiSimCameraV1> {
     Some(profile::installed()?.camera.as_ref()?.for_flags(ags))
+}
+
+pub(crate) fn bounds_camera() -> Option<crate::sim_frame::UiSimCameraV1> {
+    profile::installed()?.camera.as_ref()?.for_bounds()
 }
 
 fn parameters(guid: u64, age_gender_species: u32, profile: &Profile) -> Option<PieMenuV1> {

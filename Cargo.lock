@@ -2562,6 +2562,9 @@ name = "oh-scriptcore"
 version = "0.0.1"
 dependencies = [
  "anyhow",
+ "flate2",
+ "glam",
+ "image",
  "oh-anim",
  "oh-assets",
  "oh-audio",
@@ -2578,6 +2581,7 @@ dependencies = [
  "tempfile",
  "tracy-client",
  "unicode-linebreak",
+ "vello_cpu",
  "windows-sys 0.61.2",
 ]
 

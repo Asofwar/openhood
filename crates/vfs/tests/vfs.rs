@@ -41,6 +41,8 @@ fn higher_priority_wins_and_types_are_indexed() {
     .unwrap();
     assert_eq!(vfs.len(), 2);
     assert_eq!(vfs.overrides(), 1);
+    assert!(vfs.package_wins_all(&KEY).unwrap());
+    assert!(!vfs.package_wins_all(&OTHER).unwrap());
     assert_eq!(
         vfs.iter_type(KEY.type_id)
             .map(|entry| entry.tgi())
@@ -53,6 +55,33 @@ fn higher_priority_wins_and_types_are_indexed() {
         vfs.read(&vfs.get(&OTHER).unwrap()).unwrap(),
         std::borrow::Cow::Borrowed(_)
     ));
+}
+
+#[test]
+fn physical_copies_survive_a_cache_hit_and_exclude_other_groups() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("index");
+    let other = Tgi { group: 2, ..KEY };
+    let mut sources = Vec::new();
+    for (priority, bytes) in [(0, b"base"), (9, b"high"), (1, b"next")] {
+        let path = dir.path().join(format!("{priority}.package"));
+        package(
+            &path,
+            &[(KEY, bytes, priority == 1), (other, b"other", false)],
+        );
+        sources.push(Source::new(path, priority));
+    }
+    for hit in [false, true] {
+        let vfs = Vfs::with_cache(sources.clone(), &cache).unwrap();
+        assert_eq!(vfs.cache_hit(), hit);
+        assert_eq!(vfs.copy_count(&KEY).unwrap(), 3);
+        assert_eq!(vfs.copy_count(&OTHER).unwrap(), 0);
+        for (index, bytes) in [b"high", b"next", b"base"].into_iter().enumerate() {
+            assert_eq!(vfs.read_copy(&KEY, index).unwrap().unwrap().as_ref(), bytes);
+        }
+        assert!(vfs.read_copy(&KEY, 3).unwrap().is_none());
+        assert_eq!(vfs.read(&vfs.get(&KEY).unwrap()).unwrap().as_ref(), b"high");
+    }
 }
 
 #[test]
@@ -162,6 +191,10 @@ fn discovers_addons_and_applies_mod_config_priorities() {
     let (path, product) = vfs.source(&store).unwrap();
     assert!(path.ends_with("DCCache/custom.dbc"));
     assert_eq!(product, "DCCache");
+    assert!(vfs.has_source(&KEY, |s| s == "EP10").unwrap());
+    assert!(vfs.has_source(&KEY, |s| s == "Mods").unwrap());
+    assert!(!vfs.has_source(&KEY, |s| s == "DCCache").unwrap());
+    assert!(vfs.has_source(&OTHER, |s| s == "DCCache").unwrap());
     assert_eq!(
         vfs.read(&vfs.get(&KEY).unwrap()).unwrap().as_ref(),
         b"override"

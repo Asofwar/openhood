@@ -13,6 +13,7 @@ public static class BootTraceTests
 {
     public static int Main()
     {
+        CheckStartupProgress();
         Assembly fixture = typeof(BootTraceTests).Assembly;
         var prepare = typeof(BootTrace).GetMethod("PrepareSavedLots", BindingFlags.Static | BindingFlags.NonPublic);
         var findAlarm = typeof(BootTrace).GetMethod("GetSavedGlobalAlarm", BindingFlags.Static | BindingFlags.NonPublic);
@@ -895,6 +896,20 @@ public static class BootTraceTests
         {
             return error.InnerException is InvalidOperationException;
         }
+    }
+
+    private static void CheckStartupProgress()
+    {
+        var method = typeof(BootTrace).GetMethod("NextStartupTick", BindingFlags.Static | BindingFlags.NonPublic);
+        var next = (Func<long, byte, long>)Delegate.CreateDelegate(typeof(Func<long, byte, long>), method);
+        long tick = 0;
+        for (int i = 0; i < 25; ++i)
+            tick = next(tick, 4);
+        Require(tick == 0, "startup yields stay on the loader tick");
+        Require(next(tick, 1) == 1 && next(1, 2) == 2 && next(2, 0) == 3,
+            "startup completion and normal passes advance the clock");
+        Require(next(3, 5) == 4 && next(4, 6) == 5,
+            "a concurrent transition wins over a progress notification");
     }
 
     private static void Require(bool success, string scenario)

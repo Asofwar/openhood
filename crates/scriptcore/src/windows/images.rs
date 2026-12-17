@@ -21,11 +21,39 @@ pub(super) const HIT_MASK: u32 = 0x0f3c_000d;
 /// Extra drawable fields are separate from the window's own background.
 pub(super) fn auxiliary_owners(property: u32) -> &'static [u32] {
     match property {
-        0xeec2_a001 => &[DIALOG_CLASS, 0x03aa_4148],
+        0xeec2_a001 => &[DIALOG_CLASS, 0x03aa_4148, 0x6f38_282b],
+        0xeec2_c010 => &[0x6f38_282b],
+        0x302a_0005 | 0x302a_0006 | 0x302a_000d | 0x302a_000e => &[0xf02a_ff4b],
         0xaf58_f7d7 | 0xaf58_f7d9 => &[COMBO_BOX_CLASS],
         0x0ff1_173b | 0x0ff1_173c => &[TEXT_EDIT_CLASS],
         _ => &[],
     }
+}
+
+/// Window classes whose constructors leave the background and their
+/// auxiliary drawable fields null until a layout supplies an object.
+pub(super) fn known_window(class: u32) -> bool {
+    use super::{
+        BUTTON_CLASS, CUSTOM_PROXY_CLASSES, GRID_CLASS, ICON_BUTTON_CLASS, SCENE_MANAGER_CLASS,
+        SCROLLBAR_CLASS, TEXT_CLASS, WINDOW_CLASS,
+    };
+    matches!(
+        class,
+        WINDOW_CLASS
+            | BUTTON_CLASS
+            | SCROLLBAR_CLASS
+            | TEXT_EDIT_CLASS
+            | DIALOG_CLASS
+            | COMBO_BOX_CLASS
+            | TEXT_CLASS
+            | GRID_CLASS
+            | ICON_BUTTON_CLASS
+            | SCENE_MANAGER_CLASS
+            | 0x2f00_bdb3
+            | 0x4f06_3bb3
+            | 0x6f38_282b
+            | 0xf02a_ff4b
+    ) || CUSTOM_PROXY_CLASSES.contains(&class)
 }
 
 /// A scalar window property or an indexed component of a composite.
@@ -61,7 +89,13 @@ impl DrawableHandle {
 #[derive(Debug, PartialEq)]
 pub(super) enum ImageObject {
     Bitmap(Tgi),
+    /// A decoded source need not exist in the active world. Retain its
+    /// encoded bytes as long as a script or drawable owns the UI handle.
+    Encoded(std::sync::Arc<[u8]>),
+    CaptureFailed,
     HitMask(Tgi),
+    #[cfg(native_stubs)]
+    Composited(Tgi, std::sync::Arc<[u8]>),
     Thumbnail(Box<super::thumbnails::Thumbnail>),
 }
 
@@ -104,6 +138,7 @@ pub(super) struct DrawableObject {
     pub(super) children: Vec<Option<Box<DrawableObject>>>,
     pub(super) glow: Option<u32>,
     pub(super) style: super::image_frame::DrawStyle,
+    pub(super) frame: Option<Box<super::frame_border::Border>>,
 }
 
 impl DrawableObject {
@@ -114,7 +149,8 @@ impl DrawableObject {
             images: BTreeMap::new(),
             children: Vec::new(),
             glow: None,
-            style: super::image_frame::DrawStyle::default(),
+            style: super::image_frame::DrawStyle::for_class(class),
+            frame: (class == super::frame_border::CLASS).then(Box::default),
         }
     }
 
@@ -162,6 +198,25 @@ fn fixed_image_field(class: u32, property: u32) -> Option<usize> {
     })
 }
 
+/// Classes for which the image fields have been enumerated. An unknown
+/// property on one of these descriptors is an ordinary failed lookup. An
+/// unfamiliar class may still expose a field supplied by its layout.
+pub(super) fn known_drawable(class: u32) -> bool {
+    matches!(
+        class,
+        MULTI_DRAWABLE
+            | 0xb03c_196f
+            | 0xaf3a_9e26
+            | 0x2f3a_dc5d
+            | 0xcf3c_4eae
+            | 0xbf7b_fe30
+            | 0x0f03_4637
+            | 0x6f0c_7aea
+            | 0x2f55_2cce
+            | 0xef03_4604
+    )
+}
+
 /// A layout key `type:group:instance` in hexadecimal; an empty key is a
 /// null image.
 pub(super) fn parse_image_key(text: &str) -> ImageSlot {
@@ -189,6 +244,35 @@ pub(super) fn parse_image_key(text: &str) -> ImageSlot {
 }
 
 impl WindowRegistry {
+    /// Outer None means the registered object or its field cannot yet be
+    /// interpreted. A missing receiver, field or index is a completed lookup
+    /// with no writable slot. Host handles are registry IDs, so the object
+    /// table selects the receiver interface.
+    fn image_slot(
+        &mut self,
+        handle: u32,
+        property: u32,
+        index: u32,
+    ) -> Option<Option<&mut ImageSlot>> {
+        if !self.drawables.contains_key(&handle) {
+            if self
+                .windows
+                .get(&handle)
+                .is_some_and(|window| !known_window(window.class))
+            {
+                return None;
+            }
+            return Some(None);
+        }
+        let object = self.drawable_object(handle)?;
+        if !object.images.contains_key(&property)
+            && fixed_image_field(object.class, property).is_none()
+        {
+            return known_drawable(object.class).then_some(None);
+        }
+        Some(object.field_mut(property)?.get_mut(index as usize))
+    }
+
     /// One reference for the new object's first owner (a script or a slot).
     pub(super) fn register_image(&mut self, source: ImageObject) -> Option<u32> {
         let handle = self.allocate()?;
@@ -246,6 +330,11 @@ impl WindowRegistry {
     /// Move any retained subtree into its handle entry without moving or
     /// duplicating individual images. Its children still belong to it.
     pub(super) fn release_window_drawables(&mut self, window: &mut super::Window) {
+        for cell in window.grid.cells.values_mut() {
+            if let Some(image) = cell.image.take() {
+                self.release_image(image);
+            }
+        }
         let roots = std::mem::take(&mut window.properties)
             .into_values()
             .filter_map(|value| match value {
@@ -317,15 +406,70 @@ enum Found {
     Load(Tgi),
 }
 
+/// Match the HUD's actual readers, including image types whose content is
+/// identified by its signature. Malformed input is a normal reader failure.
+/// Unsupported encodings and decoder limits still need host diagnostics.
+fn decodable(type_id: u32, bytes: &[u8]) -> Option<bool> {
+    use oh_formats::texture::{self, Error};
+    if bytes.is_empty() || bytes == [0] {
+        return Some(false);
+    }
+    if bytes.starts_with(b"DDS ") {
+        return match texture::parse(bytes) {
+            Ok(texture) => {
+                let (width, height) = texture.mips().first()?.dimensions();
+                (width <= 16384 && height <= 16384).then_some(true)
+            }
+            Err(Error::PixelFormat { .. } | Error::Layout(_) | Error::Size) => None,
+            Err(_) => Some(false),
+        };
+    }
+    let kind = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        0x2f7d_0004
+    } else if bytes.starts_with(b"\xff\xd8\xff") {
+        0x2f7d_0002
+    } else if matches!(type_id, 0x2f7d_0002 | 0x2f7d_0004 | 0x2f7d_0006) {
+        type_id
+    } else if type_id == 0x00b2_d882 {
+        return Some(false);
+    } else {
+        return None;
+    };
+    match super::image_services::decode(kind, bytes) {
+        Ok(_) => Some(true),
+        Err(error) => match error.downcast_ref::<image::ImageError>()? {
+            image::ImageError::Decoding(_) | image::ImageError::IoError(_) => Some(false),
+            _ => None,
+        },
+    }
+}
+
+/// Resolve exactly the selected key and release resource locks before
+/// handing out an image handle. A menu can load a save image before the
+/// installation index exists. A miss is definitive only after it exists.
+pub(super) fn readable(key: &Tgi) -> Option<bool> {
+    if key.type_id == super::BUILT_IMAGE_TYPE {
+        return match crate::download_content::featured::thumbnail(*key).ok()? {
+            Some(bytes) => decodable(oh_formats::types::IMAG_PNG, &bytes),
+            None => Some(false),
+        };
+    }
+    if crate::save_resource_scope::household_image_evicted(*key) {
+        return Some(false);
+    }
+    match super::thumbnails::with_bytes(*key, |bytes| Ok(decodable(key.type_id, bytes))).ok()? {
+        Some(outcome) => outcome,
+        None => crate::resources::installed_resource_exists(key).map(|_| false),
+    }
+}
+
 fn find_image(
     registry: &mut WindowRegistry,
     handle: u32,
     property: u32,
     index: u32,
 ) -> Option<Found> {
-    let object = registry.drawable_object(handle)?;
-    let slots = object.field_mut(property)?;
-    let Some(slot) = slots.get(index as usize) else {
+    let Some(slot) = registry.image_slot(handle, property, index)? else {
         return Some(Found::Handle(0));
     };
     match *slot {
@@ -339,8 +483,8 @@ fn find_image(
 /// `UIManager_GetImagePropertyImpl` looks up the field in the class table.
 /// Each in-range image keeps its registered handle (slot `0xC8`, prefix
 /// `0x30`). Empty or out-of-range elements return 0, as do missing resources
-/// and types the factory cannot read. An unknown object, field or resource
-/// lookup returns `None`.
+/// and types the factory cannot read. An unresolved object, class descriptor
+/// or resource lookup returns `None`.
 pub(super) fn image_property_with(
     windows: &std::sync::Mutex<WindowRegistry>,
     exists: &dyn Fn(&Tgi) -> Option<bool>,
@@ -387,9 +531,8 @@ pub(super) fn image_property_with(
 }
 
 /// `UIManager_SetImagePropertyImpl` resolves the image handle (slot `0xCC`, 0
-/// clears the image) and stores it for an in-range index. The class hook at
-/// `+0x1C` has no effect for drawable classes. An unknown object, field or
-/// handle returns `None`.
+/// clears the image) and stores it for an in-range index. An invalid handle
+/// also resolves to null. The class hook has no effect for drawable classes.
 pub(super) fn set_image_property_with(
     registry: &mut WindowRegistry,
     handle: u32,
@@ -397,39 +540,34 @@ pub(super) fn set_image_property_with(
     index: u32,
     image: u32,
 ) -> Option<()> {
-    let value = if image == 0 {
-        ImageSlot::Null
-    } else {
-        let is_mask = matches!(registry.images.get(&image)?.source, ImageObject::HitMask(_));
-        if is_mask == (property == HIT_MASK) {
-            ImageSlot::Object(image)
-        } else {
-            ImageSlot::Null
-        }
+    let Some(&mut previous) = registry.image_slot(handle, property, index)? else {
+        return Some(());
     };
-    let slots = registry.drawable_object(handle)?.field_mut(property)?;
-    if let Some(slot) = slots.get_mut(index as usize) {
-        let previous = std::mem::replace(slot, value);
-        if previous != value {
-            if let ImageSlot::Object(handle) = value {
-                registry.retain_image(handle)?;
-            }
-            if let ImageSlot::Object(handle) = previous {
-                registry.release_image(handle);
-            }
+    let value = match registry.images.get(&image) {
+        Some(registered)
+            if matches!(registered.source, ImageObject::HitMask(_)) == (property == HIT_MASK) =>
+        {
+            ImageSlot::Object(image)
         }
+        _ => ImageSlot::Null,
+    };
+    if previous == value {
+        return Some(());
+    }
+    // Acquire the replacement before dropping the field's old reference.
+    // There is no lock release or structural change between slot lookups.
+    if let ImageSlot::Object(new) = value {
+        registry.retain_image(new)?;
+    }
+    *registry.image_slot(handle, property, index)?? = value;
+    if let ImageSlot::Object(old) = previous {
+        registry.release_image(old);
     }
     Some(())
 }
 
 pub(crate) fn image_property(handle: u32, property: u32, index: u32) -> Option<u32> {
-    image_property_with(
-        &WINDOWS,
-        &crate::resources::image_resource_exists,
-        handle,
-        property,
-        index,
-    )
+    image_property_with(&WINDOWS, &readable, handle, property, index)
 }
 
 pub(crate) fn set_image_property(handle: u32, property: u32, index: u32, image: u32) -> bool {
@@ -439,6 +577,45 @@ pub(crate) fn set_image_property(handle: u32, property: u32, index: u32, image: 
 /// DestroyUIImage and DestroyUIHitMask release the reference acquired by the script.
 pub(crate) fn destroy_image(handle: u32) {
     lock(&WINDOWS).release_image(handle);
+}
+
+/// The cached entry owns one reference. Drawables or script wrappers may
+/// independently retain it after a design session releases the entry.
+#[cfg(native_stubs)]
+pub(crate) fn composited_image(key: Tgi, png: Vec<u8>) -> u32 {
+    lock(&WINDOWS)
+        .register_image(ImageObject::Composited(key, png.into()))
+        .unwrap_or_default()
+}
+
+#[cfg(native_stubs)]
+pub(crate) fn retain_image(handle: u32) -> u32 {
+    lock(&WINDOWS).retain_image(handle).unwrap_or_default()
+}
+
+/// A local export can retain the encoded image after its UI owner is released.
+#[cfg(native_stubs)]
+pub(crate) fn composited_png(handle: u32) -> Option<std::sync::Arc<[u8]>> {
+    let registry = lock(&WINDOWS);
+    match &registry.images.get(&handle)?.source {
+        ImageObject::Composited(_, data) if !data.is_empty() => Some(data.clone()),
+        _ => None,
+    }
+}
+
+/// Change the image's resource key with its content so a cached HUD
+/// texture can never hide a new recipe published under the same handle.
+#[cfg(native_stubs)]
+pub(crate) fn replace_composited_image(handle: u32, key: Tgi, png: Vec<u8>) -> bool {
+    let mut registry = lock(&WINDOWS);
+    let Some(image) = registry.images.get_mut(&handle) else {
+        return false;
+    };
+    if !matches!(image.source, ImageObject::Composited(..)) {
+        return false;
+    }
+    image.source = ImageObject::Composited(key, png.into());
+    true
 }
 
 pub(crate) fn destroy_drawable(handle: u32) {
@@ -494,6 +671,11 @@ mod tests {
         for (class, properties) in [
             (0x0f0b_8b73u32, &[0xeec2_a001u32][..]),
             (0x03aa_4148, &[0xeec2_a001][..]),
+            (0x6f38_282b, &[0xeec2_a001, 0xeec2_c010][..]),
+            (
+                0xf02a_ff4b,
+                &[0x302a_0005, 0x302a_0006, 0x302a_000d, 0x302a_000e][..],
+            ),
             (0xaf55_2c4b, &[0xaf58_f7d7, 0xaf58_f7d9][..]),
             (0x6f42_b4f0, &[0x0ff1_173b, 0x0ff1_173c][..]),
         ] {
@@ -566,7 +748,7 @@ mod tests {
             assert_eq!(lookup(property, count), Some(0));
         }
         assert_eq!(lookup(0x0f3c_000d, 0), Some(0));
-        assert_eq!(lookup(0x0f3c_0010, 0), None);
+        assert_eq!(lookup(0x0f3c_0010, 0), Some(0));
     }
 
     fn from_layout(bytes: &[u8]) -> (Mutex<WindowRegistry>, u32) {
@@ -668,7 +850,7 @@ mod tests {
         assert_ne!(image, 0);
         assert_eq!(
             drawable_property_with(&mut lock(&windows), icon, 0x0f3a_c75f, 0),
-            None
+            Some(0)
         );
         let mut registry = lock(&windows);
         let layout = *registry.layouts.keys().next().unwrap();
@@ -739,14 +921,14 @@ mod tests {
             image_property_with(&windows, &installed, handle, MASK, 0),
             Some(0)
         );
-        // An unknown field and an unknown handle.
+        // An absent field on a known class and an invalid receiver.
         assert_eq!(
             image_property_with(&windows, &installed, handle, 0x0f3a_c75e, 0),
-            None
+            Some(0)
         );
         assert_eq!(
             image_property_with(&windows, &installed, 0xdead, IMAGE, 0),
-            None
+            Some(0)
         );
     }
 
@@ -765,7 +947,7 @@ mod tests {
         assert!(!registry.images.contains_key(&image));
         assert_eq!(
             set_image_property_with(&mut registry, handle, IMAGE, 0, image),
-            None
+            Some(())
         );
     }
 
@@ -824,14 +1006,10 @@ mod tests {
             set_image_property_with(&mut registry, handle, IMAGE, 0, image),
             Some(())
         );
-        // Past the count nothing changes; an unknown image is not modelled.
+        // Past the count even an invalid replacement is ignored.
         assert_eq!(
-            set_image_property_with(&mut registry, handle, IMAGE, 1, image),
+            set_image_property_with(&mut registry, handle, IMAGE, 1, 0xdead),
             Some(())
-        );
-        assert_eq!(
-            set_image_property_with(&mut registry, handle, IMAGE, 0, 0xdead),
-            None
         );
         drop(registry);
         let never = |_: &Tgi| -> Option<bool> { unreachable!() };
@@ -839,10 +1017,78 @@ mod tests {
             image_property_with(&windows, &never, handle, IMAGE, 0),
             Some(image)
         );
-        set_image_property_with(&mut lock(&windows), handle, IMAGE, 0, 0).unwrap();
+        let mut registry = lock(&windows);
+        registry.release_image(image);
+        registry.release_image(image);
+        assert!(registry.images.contains_key(&image));
+        set_image_property_with(&mut registry, handle, IMAGE, 0, 0xdead).unwrap();
+        assert!(!registry.images.contains_key(&image));
+        drop(registry);
         assert_eq!(
             image_property_with(&windows, &never, handle, IMAGE, 0),
             Some(0)
         );
+    }
+
+    #[test]
+    fn empty_and_broken_resources_are_distinct_from_an_unknown_encoding() {
+        let png = oh_formats::types::IMAG_PNG;
+        assert_eq!(decodable(png, &[0]), Some(false));
+        assert_eq!(decodable(png, b"\x89PNG\r\n\x1a\n"), Some(false));
+        assert_eq!(decodable(0x00b2_d882, b"DDS "), Some(false));
+        assert_eq!(decodable(u32::MAX, b"unrecognized payload"), None);
+        let mut writer = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::new(1, 1)
+            .write_to(&mut writer, image::ImageFormat::Png)
+            .unwrap();
+        for kind in [png, u32::MAX, 0x0580_a2ce] {
+            assert_eq!(decodable(kind, writer.get_ref()), Some(true));
+        }
+    }
+
+    #[test]
+    fn invalid_handles_and_absent_fields_do_not_hide_unknown_layouts() {
+        let (windows, handle) = drawable(0xdead_beef, &[(IMAGE, vec![ImageSlot::Null])]);
+        let never = |_: &Tgi| -> Option<bool> { unreachable!() };
+        let get = |receiver, property| image_property_with(&windows, &never, receiver, property, 0);
+        assert_eq!(get(handle, IMAGE), Some(0));
+        assert_eq!(get(handle, MASK), None);
+        let mut registry = lock(&windows);
+        assert_eq!(
+            set_image_property_with(&mut registry, handle, MASK, 0, 0),
+            None
+        );
+        for receiver in [0, super::super::MAIN_WINDOW, u32::MAX] {
+            assert_eq!(
+                drawable_property_with(&mut registry, receiver, DRAWABLE_PROPERTY, 0),
+                Some(0)
+            );
+            assert_eq!(
+                set_image_property_with(&mut registry, receiver, IMAGE, 0, 123),
+                Some(())
+            );
+        }
+        let (unknown, _) = registry.create(0xdead_beef).unwrap();
+        assert_eq!(
+            drawable_property_with(&mut registry, unknown, DRAWABLE_PROPERTY, 0),
+            None
+        );
+        assert_eq!(
+            set_image_property_with(&mut registry, unknown, IMAGE, 0, 0),
+            None
+        );
+        for class in [
+            super::super::TEXT_CLASS,
+            0x2f00_bdb3,
+            0x4f06_3bb3,
+            0x6f38_282b,
+            0xf02a_ff4b,
+        ] {
+            let (window, _) = registry.create(class).unwrap();
+            assert_eq!(
+                drawable_property_with(&mut registry, window, DRAWABLE_PROPERTY, 0),
+                Some(0)
+            );
+        }
     }
 }

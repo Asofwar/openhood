@@ -372,10 +372,12 @@ pub(super) fn model(resource: Tgi) -> Result<Option<Vec<ColorLod>>> {
             });
         }
         lods.push(ColorLod {
+            media_parts: Box::default(),
             source: resource,
             id,
             key: key(types::MLOD, resource.instance * 10 + u64::from(id)),
             source_groups: (0..palette.len()).map(Some).collect(),
+            overlay_slots: Box::default(),
             mesh: prepare_mesh(&mesh)?,
             placement_diffuse: vec![false; palette.len()],
             mirror_parts: Vec::new(),

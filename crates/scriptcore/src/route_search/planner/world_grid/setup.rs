@@ -76,6 +76,60 @@ impl PreparedGrid {
 }
 
 impl WorldGrid {
+    #[cfg(native_stubs)]
+    /// In addition to world waypoints, land cells have a local shore
+    /// inside a lot. Use the first eligible neighbour per land cell.
+    fn internal_shores(
+        &mut self,
+        world: &SavedSearchWorld<'_>,
+        coast: &Coast<'_>,
+    ) -> Result<(), Unsupported> {
+        let width = self.width as i32;
+        let mut links = std::collections::BTreeMap::<u64, Vec<(u32, u32)>>::new();
+        for (i, &[region, flags]) in self.cells.iter().enumerate() {
+            if region != 0 || flags & 1 == 0 {
+                continue;
+            }
+            let land = i as u32;
+            let [x, z] = self.center(land);
+            if !(coast.on_lot)([x, z]) {
+                continue;
+            }
+            let Some(lot) = world.lot_containing(x, z)? else {
+                continue;
+            };
+            if lot.id == 0 {
+                continue;
+            }
+
+            for offset in [-width, -1, 1, width] {
+                let water = land.wrapping_add_signed(offset);
+                if self.flags(water) & 1 == 0 || matches!(self.region(water), 0 | 127) {
+                    continue;
+                }
+                let p @ [u, v] = self.center(water);
+                if !world
+                    .lot_containing(u, v)?
+                    .is_some_and(|other| other.id == lot.id)
+                {
+                    continue;
+                }
+                let h = world.ground_sample([x, z], 0, true, false, true)?;
+                let level = world.ground_sample([u, v], 0, true, false, true)?;
+                if level <= h - 1.
+                    || level >= coast.sea && !(coast.pond)(p)?
+                    || !(coast.can_wade)(p)?
+                {
+                    continue;
+                }
+                links.entry(lot.id).or_default().push((land, water));
+                break;
+            }
+        }
+        self.lot_shores = Some(links);
+        Ok(())
+    }
+
     pub(crate) fn build(
         world: &SavedSearchWorld<'_>,
         identity: WorldIdentity,
@@ -160,6 +214,11 @@ impl WorldGrid {
                 routing.components.key(&routing.graph, i)
             })
             .map_err(|Unsupported| anyhow::anyhow!("cannot link water routes to the land graph"))?;
+        // A missing local water sample only invalidates swimming queries.
+        #[cfg(native_stubs)]
+        if grid.internal_shores(world, &coast).is_err() {
+            grid.lot_shores = None;
+        }
         Ok(PreparedGrid { grid, usage })
     }
 

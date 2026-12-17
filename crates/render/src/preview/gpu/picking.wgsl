@@ -5,7 +5,6 @@ struct PickView {
     ray: vec4<f32>,
 }
 @group(2) @binding(0) var<uniform> pick_view: PickView;
-@group(1) @binding(4) var<uniform> material: array<vec4<f32>, 2>;
 @group(1) @binding(5) var authored_sampler: sampler;
 @group(1) @binding(7) var<uniform> sea_parameters: array<vec4<f32>, 3>;
 
@@ -23,6 +22,19 @@ fn pick_vertex(v: VertexOutput, key: u32) -> PickVertex {
     let crop = pick_view.crop;
     let xy = (v.position.xy - crop.xy * v.position.w) * crop.zw;
     return PickVertex(vec4(xy, v.position.zw), v.world, v.uv, v.secondary_uv, v.billboard.x, key);
+}
+
+@vertex
+fn pick_sprite(
+    @location(0) position: vec4<f32>, @location(1) uv: vec2<f32>,
+    @location(2) color: vec4<f32>, @builtin(instance_index) slot: u32,
+) -> PickVertex {
+    var v: VertexOutput;
+    v.position = view_projection * position;
+    v.world = position.xyz;
+    v.uv = uv;
+    v.secondary_uv = vec2(color.a, 0.0);
+    return pick_vertex(v, slot);
 }
 
 @vertex
@@ -71,6 +83,8 @@ fn pick_sea(
 }
 
 fn picked(v: PickVertex) -> vec4<u32> {
+    // A coverage pass needs only the winning owner, with one ray per pixel.
+    if pick_view.ray.w != 0.0 { return vec4<u32>(0u, 0u, 0u, v.key); }
     // Rasterization snaps projected vertices to a subpixel grid. Intersect the
     // unrounded camera ray with the visible triangle's plane to recover its position.
     let ray = pick_view.ray.xyz;
@@ -80,6 +94,14 @@ fn picked(v: PickVertex) -> vec4<u32> {
     if denominator == 0.0 { discard; }
     let distance = dot(normal, v.world - eye) / denominator;
     return vec4(bitcast<vec3<u32>>(eye + ray * distance), v.key);
+}
+
+@fragment
+fn pick_mask(v: PickVertex) -> @location(0) vec4<u32> {
+    let alpha = textureSample(diffuse, diffuse_sampler, v.uv).a * v.secondary.x;
+    let hit = picked(v);
+    if alpha < 0.1 { discard; }
+    return hit;
 }
 
 @fragment
@@ -104,7 +126,7 @@ fn pick_baked(v: PickVertex) -> @location(0) vec4<u32> {
 
 @fragment
 fn pick_fullbright(v: PickVertex) -> @location(0) vec4<u32> {
-    let alpha_test = material[1];
+    let alpha_test = authored_material.alpha_test;
     let threshold = select(0.3, alpha_test.x, alpha_test.y != 0.0);
     let alpha = textureSample(diffuse, authored_sampler, v.uv).a;
     let hit = picked(v);

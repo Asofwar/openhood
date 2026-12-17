@@ -101,12 +101,125 @@ enum Segment {
 }
 
 impl SavedSearchWorld<'_> {
+    /// A caller-provided point already has world coordinates. Its lot and
+    /// level belong to that point, even if the target is across a lot edge.
+    #[cfg(any(native_stubs, test))]
+    pub(crate) fn direct_point(
+        &self,
+        object: u64,
+        point: [f32; 3],
+        reference: u64,
+        path_type: u32,
+    ) -> Result<i32, Unsupported> {
+        if !self.object_exists(object) {
+            return Ok(0);
+        }
+        let [primary, secondary] = self.filter.options;
+        let lot = self.lot_containing(point[0], point[2])?.map(|l| l.id);
+        let level = self.level_of_point(point)?;
+        let result = self.slot_obstruction(&SlotGoalCheck {
+            object,
+            point: RoutePoint::at(point, level),
+            lot,
+            reference,
+            path_type,
+            options: RouteOptions { primary, secondary },
+            blocking: false,
+        })?;
+        Ok(i32::from(result.code))
+    }
+
+    /// Standalone query. Its level comes from the position, but the sector
+    /// and pool checks belong to the slot owner's current group.
+    #[cfg(any(native_stubs, test))]
+    pub(crate) fn direct_slot(
+        &self,
+        object: u64,
+        name: u32,
+        check_for_sims: bool,
+        reference: u64,
+        path_type: u32,
+        is_exit: bool,
+    ) -> Result<i32, Unsupported> {
+        use crate::route_search::SearchWorld;
+
+        let Some(matrix) = self.slot_matrix(object, name)? else {
+            return Ok(8);
+        };
+        let Some((rotation, origin)) = self.transform(object)? else {
+            return Ok(8);
+        };
+        let raw = position(matrix[3], &object_matrix(rotation, origin));
+        let [x, y, z, _] = self.portal_slot(raw, object, path_type, is_exit)?;
+        let level = self.level_of_point([x, y, z])?;
+        let lot = self
+            .objects
+            .handle_for_guid(object)
+            .and_then(|handle| self.objects.get(handle))
+            .and_then(|state| self.lot(state.group));
+        let [primary, secondary] = self.filter.options;
+        let options = RouteOptions { primary, secondary };
+        if let Some(lot) = lot {
+            let local = lot.local([x, y, z]);
+            if !lot.supports_slot(local, level)? {
+                return Ok(8);
+            }
+            if self.is_pool_owner(lot.id, object)? {
+                return Ok(0);
+            }
+            if options.primary(primary::DISABLE_PLANNING_AS_PEDESTRIAN)
+                && lot.in_pool(local, level)?
+            {
+                return Ok(8);
+            }
+        }
+        let result = self.slot_obstruction(&SlotGoalCheck {
+            object,
+            point: RoutePoint {
+                position: [x, y, z, 1.],
+                weight: 100.,
+                level,
+                slot_hash: name,
+                ..Default::default()
+            },
+            lot: lot.map(|lot| lot.id),
+            path_type,
+            options,
+            blocking: check_for_sims,
+            reference,
+        })?;
+        Ok(i32::from(result.code))
+    }
+
+    #[cfg(any(native_stubs, test))]
+    fn is_pool_owner(&self, lot: u64, object: u64) -> Result<bool, Unsupported> {
+        let key = Tgi {
+            type_id: managers::POOLS_TYPE,
+            group: 0,
+            instance: lot,
+        };
+        let Some(entry) = self.package.entries().iter().find(|entry| entry.tgi == key) else {
+            return Ok(false);
+        };
+        let bytes = self.package.read(entry).map_err(|_| Unsupported)?;
+        let owners = managers::pool_owners(&bytes).map_err(|_| Unsupported)?;
+        Ok(owners.contains(&object))
+    }
+
     pub(in crate::route_search) fn slot_goal(
         &self,
         check: &SlotGoalCheck,
     ) -> Result<SlotGoalVerdict, Unsupported> {
+        let result = self.slot_obstruction(check)?;
+        Ok(SlotGoalVerdict {
+            blocked: result.code != 0,
+            blocker: result.owner,
+        })
+    }
+
+    fn slot_obstruction(&self, check: &SlotGoalCheck) -> Result<Obstruction, Unsupported> {
         if !self.object_exists(check.object) {
-            return Ok(SlotGoalVerdict::default());
+            return Ok(Obstruction::CLEAR);
         }
         self.trace_stage("goal.slots.check");
         let wall_mounted = !check.options.primary(OVERRIDE)
@@ -127,10 +240,7 @@ impl SavedSearchWorld<'_> {
         if tests.people {
             result.record(self.slot_people(check, None)?);
         }
-        Ok(SlotGoalVerdict {
-            blocked: result.code != 0,
-            blocker: result.owner,
-        })
+        Ok(result)
     }
 
     fn slot_geometry(&self, check: &SlotGoalCheck) -> Result<Obstruction, Unsupported> {

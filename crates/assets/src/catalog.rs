@@ -93,7 +93,7 @@ pub struct Catalog<'a> {
 }
 
 /// Shared strings for one locale in an installation.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Localization(Arc<HashMap<u64, String>>);
 
 impl Localization {

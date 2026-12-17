@@ -39,6 +39,7 @@ resource_types! {
     ANIM = 0x63A3_3EA7 => "ANIM",
     CASP = 0x034A_EECB => "CASP",
     TONE = 0x0354_796A => "TONE",
+    SKIN_TONE_PRESET = 0x7268_3C15 => "SkinTonePreset",
     BONE_DELTA = 0x0355_E0A6 => "BOND",
     HAIR_TONE = 0x0355_5BA8 => "TONE",
     TRACK_MASK = 0x0332_60E3 => "TkMk",

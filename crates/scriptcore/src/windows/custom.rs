@@ -7,7 +7,9 @@ use super::{lock, PropertyValue, Window, WindowRegistry};
 
 type Retain = extern "system" fn(*mut c_void, *mut c_void) -> usize;
 type Apply = extern "system" fn(usize, u32, u32, u16, *const c_void, i32) -> i32;
+type Read = extern "system" fn(usize, u32, u32, u16) -> i32;
 type Release = extern "system" fn(usize);
+type Getter = Arc<dyn Fn(u32, u32) -> bool + Send + Sync>;
 type Setter = Arc<dyn Fn(u32, u32, &PropertyValue) -> bool + Send + Sync>;
 
 struct Bridge {
@@ -17,6 +19,14 @@ struct Bridge {
 }
 
 static BRIDGE: OnceLock<Bridge> = OnceLock::new();
+static READER: OnceLock<Read> = OnceLock::new();
+
+/// Install the managed getter independently of the existing setter ABI.
+#[allow(unsafe_code)]
+#[no_mangle]
+pub extern "system" fn oh_ui_enable_property_getter_v1(read: Option<Read>) -> i32 {
+    i32::from(read.is_some_and(|f| READER.set(f).is_ok()))
+}
 
 /// Install the rooted callbacks for the two managed property delegates.
 #[allow(unsafe_code)]
@@ -41,7 +51,7 @@ pub extern "system" fn oh_ui_enable_properties(
 }
 
 /// The caller owns the IUnknown arguments only during registration. Mono
-/// keeps a strong reference to each delegate until the last write completes.
+/// keeps both references until the last invocation or queued write completes.
 struct Delegates {
     bridge: &'static Bridge,
     token: usize,
@@ -83,32 +93,139 @@ impl Delegates {
 
 pub(super) struct CustomProperty {
     pub(super) kind: u16,
+    pub(super) getter: Option<Getter>,
     pub(super) setter: Option<Setter>,
 }
 
 impl CustomProperty {
     pub(super) fn bind(kind: u16, get: *mut c_void, set: *mut c_void) -> Self {
-        let setter = if set.is_null() {
+        let pair = if get.is_null() && set.is_null() {
             None
         } else {
             BRIDGE.get().and_then(|bridge| {
                 let token = (bridge.retain)(get, set);
-                if token == 0 {
-                    return None;
-                }
-                let pair = Delegates { bridge, token };
-                Some(Arc::new(move |window, property, value: &PropertyValue| {
-                    pair.apply(window, property, kind, value)
-                }) as Setter)
+                (token != 0).then(|| Arc::new(Delegates { bridge, token }))
             })
         };
-        if !set.is_null() && setter.is_none() {
+        if (!set.is_null() || !get.is_null()) && pair.is_none() {
             crate::saved_native_reader::record_initialization_stub(
                 "UIManager_RegisterCustomControlDelegatesImpl",
             );
         }
-        Self { kind, setter }
+        let getter = (!get.is_null()).then(|| {
+            let pair = pair.clone();
+            Arc::new(move |window, property| {
+                pair.as_ref()
+                    .zip(READER.get())
+                    .is_some_and(|(pair, read)| read(pair.token, window, property, kind) == 1)
+            }) as Getter
+        });
+        let setter = (!set.is_null()).then(|| {
+            Arc::new(move |window, property, value: &PropertyValue| {
+                pair.as_ref()
+                    .is_some_and(|pair| pair.apply(window, property, kind, value))
+            }) as Setter
+        });
+        Self {
+            kind,
+            getter,
+            setter,
+        }
     }
+}
+
+/// The custom accessor invokes the script but reports no readable value to
+/// the generic caller. Scalars therefore return zero and output buffers stay
+/// unchanged. A failed bridge remains an error distinct from a native miss.
+pub(super) fn get_word(
+    windows: &Mutex<WindowRegistry>,
+    handle: u32,
+    property: u32,
+) -> Option<Option<u32>> {
+    let getter = {
+        let r = lock(windows);
+        let entry = r.windows.get(&handle)?.custom_properties.get(&property)?;
+        if entry.kind & 0x8000 != 0 {
+            return Some(Some(0));
+        }
+        entry.getter.clone()
+    };
+    Some(match getter {
+        Some(get) if !get(handle, property) => None,
+        _ => Some(0),
+    })
+}
+
+/// The class descriptor specifies how to consume the input words. Only
+/// destinations that fit the supplied numeric storage are accessible.
+pub(super) fn set_word(
+    windows: &Mutex<WindowRegistry>,
+    events: &dyn Fn(super::UiEvent),
+    handle: u32,
+    property: u32,
+    first: u32,
+) -> Option<bool> {
+    set_channels(windows, events, handle, property, first, None)
+}
+
+pub(super) fn set_channels(
+    windows: &Mutex<WindowRegistry>,
+    events: &dyn Fn(super::UiEvent),
+    handle: u32,
+    property: u32,
+    first: u32,
+    second: Option<u32>,
+) -> Option<bool> {
+    let mut r = lock(windows);
+    let window = r.windows.get_mut(&handle)?;
+    let entry = window.custom_properties.get(&property)?;
+    let instance = window.instance;
+    let mut sent = Vec::new();
+    if let Some(setter) = entry.setter.clone().filter(|_| entry.kind & 0x8000 == 0) {
+        let wide = |high: u32| u64::from(first) | (u64::from(high) << 32);
+        let value = match (entry.kind & 0xfff, second) {
+            (2, _) => PropertyValue::Bool(first as u8 != 0),
+            (3, _) => PropertyValue::I8(first as i8),
+            (4, _) => PropertyValue::I16(first as i16),
+            (5, _) => PropertyValue::Signed(first as i32),
+            (6, Some(high)) => PropertyValue::I64(wide(high) as i64),
+            (7, _) => PropertyValue::U8(first as u8),
+            (8, _) => PropertyValue::U16(first as u16),
+            (9, _) => PropertyValue::Unsigned(first),
+            (10, Some(high)) => PropertyValue::U64(wide(high)),
+            (11, _) => PropertyValue::Float(f32::from_bits(first)),
+            (17, Some(y)) => PropertyValue::Point([first, y].map(f32::from_bits)),
+            _ => return Some(false),
+        };
+        if !window.loaded {
+            window.pending_properties.push(Pending {
+                property,
+                setter,
+                value,
+            });
+        } else {
+            // Retain the delegate across a reentrant call, then recheck
+            // the window before delivering its class change notification.
+            drop(r);
+            if !setter(handle, property, &value) {
+                return Some(false);
+            }
+            drop(setter);
+            r = lock(windows);
+        }
+    }
+    if let Some(window) = r
+        .windows
+        .get_mut(&handle)
+        .filter(|w| w.instance == instance)
+    {
+        super::field_changed(window, handle, super::Owner::Window, &mut sent);
+        r.invalidate(handle);
+        if !sent.is_empty() {
+            super::deliver(windows, r, events, handle, sent);
+        }
+    }
+    Some(true)
 }
 
 pub(super) struct Pending {
@@ -225,6 +342,7 @@ mod tests {
                             property,
                             CustomProperty {
                                 kind: 9,
+                                getter: None,
                                 setter: Some(Arc::new(setter)),
                             },
                         );
@@ -295,6 +413,7 @@ mod tests {
                         u32::from(kind),
                         CustomProperty {
                             kind,
+                            getter: None,
                             setter: Some(Arc::new(move |_, _, value| {
                                 received.lock().unwrap().push(value.clone());
                                 true
@@ -338,6 +457,7 @@ mod tests {
                     88,
                     CustomProperty {
                         kind: 9,
+                        getter: None,
                         setter: Some(Arc::new(|_, _, _| panic!("detached setter"))),
                     },
                 );
@@ -362,6 +482,7 @@ mod tests {
             88,
             CustomProperty {
                 kind: 9,
+                getter: None,
                 setter: None,
             },
         );
@@ -419,13 +540,18 @@ mod tests {
                         id,
                         CustomProperty {
                             kind,
+                            getter: None,
                             setter: Some(Arc::new(setter)),
                         },
                     );
                     registry.register_delegates(
                         event.source,
                         id,
-                        CustomProperty { kind, setter: None },
+                        CustomProperty {
+                            kind,
+                            getter: None,
+                            setter: None,
+                        },
                     );
                 }
             } else if event.kind == LOAD_EVENT {

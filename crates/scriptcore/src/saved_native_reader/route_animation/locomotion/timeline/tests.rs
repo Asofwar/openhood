@@ -58,6 +58,24 @@ impl Timeline {
 }
 
 #[test]
+fn retargeting_finishes_the_current_clip_and_preserves_its_clock() {
+    let mut line = timeline(3);
+    let first = line.frame(request(5.), 0.25).unwrap().unwrap();
+    assert_eq!(first.phase, Phase::Start);
+    let next = timeline(0);
+    let expected = Arc::clone(&next.program);
+    let old = Arc::clone(&line.program);
+    line.retarget(next);
+    assert!(Arc::ptr_eq(&old, &line.program));
+    let last = line.frame(request(4.5), 0.25).unwrap().unwrap();
+    assert_eq!(last.phase, Phase::Start);
+    assert_eq!(last.samples[0].seconds, 0.5);
+    let _ = line.frame(request(4.), 0.1).unwrap();
+    assert!(Arc::ptr_eq(&expected, &line.program));
+    assert!(line.pending.is_none());
+}
+
+#[test]
 fn start_repeat_stop_and_the_terminal_sample_are_distinct_frames() {
     let mut line = timeline(3);
     for (i, phase) in [Phase::Start, Phase::Cycle, Phase::Stop]

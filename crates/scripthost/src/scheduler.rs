@@ -98,6 +98,19 @@ enum Pending {
     Deferred(u64),
 }
 
+/// A worker's suspension state at the scheduler's current tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Suspension {
+    /// Ready for dispatch or deferred to the next pass.
+    Ready,
+    /// The delay remaining until the scheduled permit.
+    Sleeping(u64),
+    /// Parked until another task wakes it.
+    Waiting,
+    /// A native operation has released the permit.
+    External,
+}
+
 /// How a task enters the native simulation phases.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum FirstPermit {
@@ -145,6 +158,22 @@ impl Scheduler {
     /// Returns the current absolute simulation tick.
     pub fn now(&self) -> u64 {
         self.now
+    }
+
+    /// Inspect a suspended task without reordering or dispatching its permit.
+    pub fn suspension(&self, id: TaskId) -> Option<Suspension> {
+        match self.pending.get(&id) {
+            Some(Pending::Sleeping((until, ..))) => {
+                Some(Suspension::Sleeping(until.saturating_sub(self.now)))
+            }
+            Some(Pending::Waiting) => Some(Suspension::Waiting),
+            Some(Pending::External) => Some(Suspension::External),
+            Some(Pending::Ready(_) | Pending::Deferred(_)) => Some(Suspension::Ready),
+            None if self.running != Some(id) && self.created.contains_key(&id) => {
+                Some(Suspension::Ready)
+            }
+            None => None,
+        }
     }
 
     /// Returns the task currently permitted to execute, if any.
@@ -481,7 +510,7 @@ impl Scheduler {
 
 #[cfg(test)]
 mod tests {
-    use super::{ScheduleError, Scheduler, TaskId};
+    use super::{ScheduleError, Scheduler, Suspension, TaskId};
 
     #[test]
     fn initialization_grants_only_its_own_task_without_advancing_time() {
@@ -501,6 +530,24 @@ mod tests {
         scheduler.finish(7).unwrap();
         assert_eq!(scheduler.cancel(7), Ok(false));
         assert_eq!(scheduler.dispatch(31), Ok(Some(4)));
+    }
+
+    #[test]
+    fn reports_the_remaining_delay_without_rescheduling() {
+        let mut scheduler = Scheduler::new(5);
+        scheduler.enqueue(17).unwrap();
+        assert_eq!(scheduler.suspension(17), Some(Suspension::Ready));
+        assert_eq!(scheduler.dispatch(5).unwrap(), Some(17));
+        assert_eq!(scheduler.suspension(17), None);
+        scheduler.sleep(17, 10).unwrap();
+        assert_eq!(scheduler.dispatch(9).unwrap(), None);
+        assert_eq!(scheduler.suspension(17), Some(Suspension::Sleeping(6)));
+        assert!(scheduler.wake(17).unwrap());
+        assert_eq!(scheduler.dispatch(9).unwrap(), Some(17));
+        scheduler.wait(17).unwrap();
+        assert_eq!(scheduler.suspension(17), Some(Suspension::Waiting));
+        scheduler.cancel(17).unwrap();
+        assert_eq!(scheduler.suspension(17), None);
     }
 
     #[test]

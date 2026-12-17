@@ -36,6 +36,23 @@ fn exempt(flags: u32, categories: u32) -> bool {
     flags & 0xa_0000 != 0 || categories & 0x800 != 0
 }
 
+/// Slope and depth sample the same rotated XZ rectangle. With no model
+/// the fallback square stays parallel to the world axes.
+pub(in crate::saved_native_reader) fn corners(
+    [x, z]: [f32; 2],
+    bounds: Option<Bounds>,
+    rotation: [f32; 4],
+) -> impl Iterator<Item = [f32; 2]> {
+    (0..4).map(move |i| {
+        let [dx, _, dz] = if let Some(corners) = bounds {
+            rotate_vector(rotation, [corners[i / 2][0], 0., corners[i % 2][2]])
+        } else {
+            [(i / 2) as f32 - 0.5, 0., (i % 2) as f32 - 0.5]
+        };
+        [x + dx, z + dz]
+    })
+}
+
 pub(in crate::saved_native_reader) fn flat(
     [x, _, z]: [f32; 3],
     rotation: [f32; 4],
@@ -44,13 +61,8 @@ pub(in crate::saved_native_reader) fn flat(
     mut ground: impl FnMut([f32; 2]) -> Result<f32, Unsupported>,
 ) -> Result<bool, Unsupported> {
     let center = ground([x, z])?;
-    for i in 0..4 {
-        let [dx, _, dz] = if let Some(corners) = bounds {
-            rotate_vector(rotation, [corners[i / 2][0], 0., corners[i % 2][2]])
-        } else {
-            [(i / 2) as f32 - 0.5, 0., (i % 2) as f32 - 0.5]
-        };
-        let corner = ground([x + dx, z + dz])?;
+    for point in corners([x, z], bounds, rotation) {
+        let corner = ground(point)?;
         if (f64::from(corner) - f64::from(center)).abs() > f64::from(limit) {
             return Ok(false);
         }
@@ -59,7 +71,7 @@ pub(in crate::saved_native_reader) fn flat(
 }
 
 #[cfg(native_stubs)]
-fn mounted_limit() -> Result<f32, Unsupported> {
+pub(in crate::saved_native_reader) fn mounted_limit() -> Result<f32, Unsupported> {
     use crate::{clouds, resources, save_resource_scope};
 
     let key = oh_dbpf::Tgi {

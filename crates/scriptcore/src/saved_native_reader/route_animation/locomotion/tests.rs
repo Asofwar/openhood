@@ -465,6 +465,26 @@ fn animated_body_measures_full_clips_and_uses_the_last_designated_distance_pivot
 }
 
 #[test]
+fn transitions_check_both_ordered_progressions_and_filter_the_target() {
+    let table = fixture(
+        r#"
+        <WalkstyleProgressions>
+          <Progression><Style name="a"/><Style name="b" skipFor="cd"/></Progression>
+          <Progression><Style name="b"/><Style name="c"/></Progression>
+        </WalkstyleProgressions>
+    "#,
+    );
+    let [a, b, c, other] = ["a", "b", "c", "other"].map(name_hash);
+    assert!(table.connects(b, c, HUMAN | 32));
+    assert!(table.connects(c, b, HUMAN | 32));
+    assert!(!table.connects(a, c, HUMAN | 32));
+    assert!(table.connects(a, b, 0x404));
+    assert!(!table.connects(b, b, 0x404));
+    assert!(table.connects(b, b, HUMAN | 32));
+    assert!(!table.connects(other, other, HUMAN | 32));
+}
+
+#[test]
 fn animated_progression_uses_the_first_start_and_stop_then_adds_only_descending_steps() {
     let table = fixture(
         r#"

@@ -132,6 +132,16 @@ namespace OpenHood.Compat
             WriteString(output, import.CharSet.ToString());
             output.Append(",\"result_marshal\":");
             WriteMarshal(output, resultMarshal);
+            if (resultMarshal != null && resultMarshal.Value == UnmanagedType.CustomMarshaler)
+            {
+                // Mono lowers both strings and arrays with a custom marshaler
+                // to ptr. Preserve the actual types for the original export.
+                output.Append(",\"result_type\":");
+                WriteString(output, method.ReturnType.FullName);
+                output.Append(",\"result_marshaler\":");
+                var custom = resultMarshal.MarshalTypeRef;
+                WriteString(output, custom == null ? resultMarshal.MarshalType : custom.FullName);
+            }
             output.Append(",\"opaque_reference_result\":")
                 .Append(NeedsOpaqueReference(method.ReturnType, resultMarshal) ? "true" : "false");
             output.Append('}');
@@ -166,14 +176,16 @@ namespace OpenHood.Compat
         private static string LowerType(Type type, MarshalAsAttribute marshal, CharSet charSet,
             bool isReturn)
         {
+            // UI.ChangeLocale declares a return marshaler even though its
+            // managed signature has no return value.
+            if (type == typeof(void) && isReturn)
+                return "void";
             if (type.IsByRef)
                 return "ptr";
             if (marshal != null && marshal.Value == UnmanagedType.CustomMarshaler)
                 return "ptr";
             if (type.IsEnum)
                 type = Enum.GetUnderlyingType(type);
-            if (type == typeof(void) && isReturn)
-                return "void";
             if (type == typeof(bool))
                 return LowerBoolean(marshal);
             // Classic Mono emits the scalar as declared. Its scalar and char

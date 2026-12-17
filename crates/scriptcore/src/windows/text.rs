@@ -29,6 +29,9 @@ const STYLESHEET: u32 = 0x025c_90a6;
 const FONT: u32 = 0x062e_9ee0;
 const DPI: f32 = 96.;
 
+mod headline;
+pub(crate) use headline::headline as effect_headline;
+
 #[derive(Clone, Default)]
 struct Style {
     family: String,
@@ -260,6 +263,12 @@ pub(super) struct Sheet {
 }
 
 impl Sheet {
+    fn load_configured(read: impl Fn(Tgi) -> Option<Vec<u8>>) -> Result<Self> {
+        let locale =
+            String::from_utf16_lossy(&game_locale::service_locale(&game_locale::configured()));
+        Self::load(&locale, read).with_context(|| format!("stylesheet {locale}"))
+    }
+
     pub(super) fn load(locale: &str, read: impl Fn(Tgi) -> Option<Vec<u8>>) -> Result<Self> {
         let bytes =
             read(resource(STYLESHEET, sheet_name(locale))).context("missing UI stylesheet")?;
@@ -325,18 +334,20 @@ pub(super) struct TextMetrics<'a> {
     faces: &'a [Face],
 }
 
-pub(super) fn style_metrics(id: u32) -> Option<TextMetrics<'static>> {
+fn installed_sheet() -> Option<&'static Sheet> {
     static SHEET: OnceLock<Sheet> = OnceLock::new();
     if SHEET.get().is_none() {
-        let locale =
-            String::from_utf16_lossy(&game_locale::service_locale(&game_locale::configured()));
-        let sheet = Sheet::load(&locale, |key| {
+        let sheet = Sheet::load_configured(|key| {
             Some(crate::resources::installed_bytes(key).ok()??.into_owned())
         })
         .ok()?;
         let _ = SHEET.set(sheet);
     }
-    SHEET.get()?.metrics(id)
+    SHEET.get()
+}
+
+pub(super) fn style_metrics(id: u32) -> Option<TextMetrics<'static>> {
+    installed_sheet()?.metrics(id)
 }
 
 /// Use the same locale, package precedence and loaded faces as text measurement.
@@ -530,13 +541,25 @@ fn resize_with(
     store_area(windows, events, handle, area)
 }
 
+/// Standalone font tests have no managed XML host to mount the boot VFS.
+/// Keep their real UI package local to each test, outside the process cache.
+#[cfg(test)]
+fn installed_ui_reader() -> Result<impl Fn(Tgi) -> Option<Vec<u8>>> {
+    let game = std::env::var_os("OPENHOOD_GAME_DIR").context("OPENHOOD_GAME_DIR")?;
+    let package =
+        oh_dbpf::Package::open(std::path::Path::new(&game).join("Game/Bin/UI/UI.package"))?;
+    Ok(move |key| {
+        let entry = package.entries().iter().find(|entry| entry.tgi == key)?;
+        Some(package.read(entry).ok()?.into_owned())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::windows::{
         add_child, AREA_CHANGE_MESSAGE, AREA_PROPERTY, MAIN_WINDOW, TEXT_CLASS, WINDOW_CLASS,
     };
-    use oh_dbpf::Package;
     use std::cell::RefCell;
 
     #[test]
@@ -699,12 +722,7 @@ mod tests {
     #[test]
     #[ignore = "reads only Game/Bin/UI/UI.package from the local installation"]
     fn installed_styles_measure_the_text_controls_in_the_boot_trace() -> Result<()> {
-        let game = std::env::var_os("OPENHOOD_GAME_DIR").context("OPENHOOD_GAME_DIR")?;
-        let package = Package::open(std::path::Path::new(&game).join("Game/Bin/UI/UI.package"))?;
-        let read = |key: Tgi| {
-            let entry = package.entries().iter().find(|entry| entry.tgi == key)?;
-            Some(package.read(entry).ok()?.into_owned())
-        };
+        let read = &installed_ui_reader()?;
         for locale in [
             "ru-ru", "en-us", "ja-jp", "zh-cn", "zh-tw", "ko-kr", "th-th",
         ] {

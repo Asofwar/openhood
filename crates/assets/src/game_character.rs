@@ -26,10 +26,11 @@ mod pelt;
 pub use eyes::{EyePaint, EyeTint, FaceLayer};
 pub use pelt::{AnimalBody, Hair, PetCoat};
 
-const BODY_MORPHS: [(&str, casp::Role); 3] = [
+const BODY_MORPHS: [(&str, casp::Role); 4] = [
     ("body_fat", casp::Role::Fat),
     ("body_fit", casp::Role::Fit),
     ("body_thin", casp::Role::Thin),
+    ("body_special", casp::Role::Special),
 ];
 
 /// Image and fabric inputs for a supported clothing color composition.
@@ -276,7 +277,13 @@ pub fn from_outfit(
             }
         }
     }
-    let weights = outfit.appearance.body_weights.unwrap_or_default();
+    let [fat, fit, thin] = outfit.appearance.body_weights.unwrap_or_default();
+    let weights = [
+        fat,
+        fit,
+        thin,
+        outfit.appearance.morph_d.unwrap_or_default(),
+    ];
     let morphs = BODY_MORPHS
         .into_iter()
         .zip(weights)

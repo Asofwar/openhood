@@ -14,15 +14,18 @@ pub struct HeadLights {
 pub struct HeadDraw<'a> {
     pub mesh: &'a GpuMesh,
     pub skin: &'a Skinning,
+    /// Negative skips the interaction-menu cut for normal CAS scenes.
     pub radius: f32,
     pub fade_y: f32,
     pub fade_z: f32,
     pub pet: bool,
+    pub lights: Option<&'a BindGroup>,
 }
 
 pub struct HeadPipeline {
     pipeline: RenderPipeline,
     lights: BindGroup,
+    light_layout: BindGroupLayout,
 }
 
 impl HeadPipeline {
@@ -50,19 +53,7 @@ impl HeadPipeline {
             ],
             immediate_size: 0,
         });
-        let uniform = device.create_buffer_init(&util::BufferInitDescriptor {
-            label: Some("Menu light rig"),
-            contents: bytemuck::bytes_of(lights),
-            usage: BufferUsages::UNIFORM,
-        });
-        let lights = device.create_bind_group(&BindGroupDescriptor {
-            label: Some("Menu light rig"),
-            layout: &light_layout,
-            entries: &[BindGroupEntry {
-                binding: 0,
-                resource: uniform.as_entire_binding(),
-            }],
-        });
+        let lights = Self::bind(device, &light_layout, lights);
         let module = device.create_shader_module(ShaderModuleDescriptor {
             label: Some("Menu scene"),
             source: ShaderSource::Wgsl(include_str!("heads.wgsl").into()),
@@ -106,7 +97,32 @@ impl HeadPipeline {
             multiview_mask: None,
             cache: None,
         });
-        Self { pipeline, lights }
+        Self {
+            pipeline,
+            lights,
+            light_layout,
+        }
+    }
+
+    fn bind(device: &Device, light_layout: &BindGroupLayout, lights: &HeadLights) -> BindGroup {
+        let uniform = device.create_buffer_init(&util::BufferInitDescriptor {
+            label: Some("Menu light rig"),
+            contents: bytemuck::bytes_of(lights),
+            usage: BufferUsages::UNIFORM,
+        });
+        device.create_bind_group(&BindGroupDescriptor {
+            label: Some("Menu light rig"),
+            layout: light_layout,
+            entries: &[BindGroupEntry {
+                binding: 0,
+                resource: uniform.as_entire_binding(),
+            }],
+        })
+    }
+
+    /// Profiles share one pipeline. Bind each profile at most once per scene.
+    pub fn bind_lights(&self, device: &Device, lights: &HeadLights) -> BindGroup {
+        Self::bind(device, &self.light_layout, lights)
     }
 
     /// Render all attachments into one independent depth buffer.
@@ -165,9 +181,9 @@ impl HeadPipeline {
             });
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &renderer.view, &[]);
-            pass.set_bind_group(2, &self.lights, &[]);
             pass.set_vertex_buffer(2, params.slice(..));
             for (index, actor) in actors.iter().enumerate() {
+                pass.set_bind_group(2, actor.lights.unwrap_or(&self.lights), &[]);
                 let instance = u32::try_from(index)?;
                 let mesh = actor.mesh;
                 pass.set_vertex_buffer(0, actor.skin.vertices().slice(..));

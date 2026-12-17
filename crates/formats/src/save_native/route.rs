@@ -7,10 +7,10 @@ pub const ROUTE_TYPE: u32 = 0x0535_970A;
 /// Native type of a route goal list in the saved world.
 pub const ROUTE_GOAL_TYPE: u32 = 0x0535_96FB;
 
-const POINT: u32 = 0x0721_6AB6;
-const LOT: u32 = 0x0721_6ABF;
-const RADIAL: u32 = 0x0721_6A82;
-const SLOTS: u32 = 0x0721_6AAD;
+pub(super) const POINT: u32 = 0x0721_6AB6;
+pub(super) const LOT: u32 = 0x0721_6ABF;
+pub(super) const RADIAL: u32 = 0x0721_6A82;
+pub(super) const SLOTS: u32 = 0x0721_6AAD;
 
 /// Saved native route, retaining serialized fields whose runtime meaning is still unknown.
 #[derive(Debug, PartialEq)]
@@ -46,7 +46,7 @@ impl Route {
 }
 
 /// Route filter record version 5.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Filter {
     /// Primary and secondary option banks, followed by the follower's lock key.
     pub leading_objects: [u64; 3],

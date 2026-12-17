@@ -51,6 +51,15 @@ impl LotPortalWorld<'_> {
         cache
     }
 
+    #[cfg(native_stubs)]
+    pub(crate) fn refresh_entrance(&self, lot: &mut LotConnectivity) -> Result<(), Unsupported> {
+        if lot.edge_count == 0 {
+            lot.main_entrance = -1;
+            return Ok(());
+        }
+        boundary::refresh(self, lot)
+    }
+
     pub(crate) fn rebuild(&self, lot: &mut LotConnectivity) -> Result<bool, Unsupported> {
         if lot.lot_id != self.id() {
             return Err(Unsupported);

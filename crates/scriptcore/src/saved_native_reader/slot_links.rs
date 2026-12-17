@@ -5,6 +5,21 @@ use super::{NativeObjects, READERS};
 use super::{Reader, SavedPlacedLocation};
 
 #[cfg(native_stubs)]
+mod attach;
+#[cfg(native_stubs)]
+mod clearance;
+#[cfg(native_stubs)]
+pub(super) use clearance::tool_slots;
+#[cfg(native_stubs)]
+mod placement;
+#[cfg(native_stubs)]
+pub(super) use attach::{advance, refresh_owner, restore_attachment, Joint};
+#[cfg(native_stubs)]
+pub(crate) use attach::{attach_bone, attach_to_slot, set_rig};
+#[cfg(native_stubs)]
+pub(crate) use placement::can_attach;
+
+#[cfg(native_stubs)]
 fn child_words(world: &NativeObjects, owner: u64, name: u32) -> Vec<u32> {
     world
         .slot_children(owner, name)
@@ -15,14 +30,29 @@ fn child_words(world: &NativeObjects, owner: u64, name: u32) -> Vec<u32> {
 /// The Mono result marshaler consumes a word count and pairs of little-endian words.
 #[cfg(native_stubs)]
 pub(crate) fn children(owner: u64, name: u32) -> *mut core::ffi::c_void {
+    with_children(|world| crate::slots::allocate_words(&child_words(world, owner, name)))
+}
+
+/// The original engine ABI counts GUIDs, not individual 32-bit words.
+#[cfg(native_stubs)]
+pub(crate) fn native_children(owner: u64, name: u32) -> *mut core::ffi::c_void {
+    with_children(|world| {
+        let ids = world.slot_children(owner, name).collect::<Vec<_>>();
+        crate::native::safearray::allocate(&ids)
+    })
+}
+
+#[cfg(native_stubs)]
+fn with_children(
+    encode: impl FnOnce(&NativeObjects) -> anyhow::Result<*mut core::ffi::c_void>,
+) -> *mut core::ffi::c_void {
     let Ok(mut readers) = READERS.lock() else {
         return core::ptr::null_mut();
     };
     let Some(reader) = readers.active.as_mut() else {
         return core::ptr::null_mut();
     };
-    let words = child_words(&reader.world, owner, name);
-    crate::slots::allocate_words(&words).unwrap_or_else(|_| {
+    encode(&reader.world).unwrap_or_else(|_| {
         super::record_unimplemented_in(reader, "Slots_GetChildrenImpl");
         core::ptr::null_mut()
     })
@@ -113,16 +143,23 @@ pub(super) fn detach(reader: &mut Reader, guid: u64) -> Option<bool> {
 }
 
 fn after_detach(reader: &mut Reader, guid: u64) {
+    let placed = own_location(reader, guid);
+    propagate(reader, guid, placed, false);
+}
+
+fn propagate(reader: &mut Reader, guid: u64, placed: Option<SavedPlacedLocation>, blocked: bool) {
     reader.query_revision = reader.query_revision.wrapping_add(1);
     #[cfg(native_stubs)]
-    reader.particle_scene.forget_attachment(guid);
-    let placed = own_location(reader, guid);
+    {
+        reader.particle_scene.forget_attachment(guid);
+        reader.slot_joints.remove(&guid);
+    }
     #[cfg(native_stubs)]
     let seasons = crate::resources::installed_product_flags() & 0x8000 != 0;
     #[cfg(not(native_stubs))]
     let seasons = false;
-    let mut pending = vec![(guid, true, true)];
-    while let Some((id, location_changed, snow_changed)) = pending.pop() {
+    let mut pending = vec![(guid, true, Some(blocked))];
+    while let Some((id, location_changed, parent_snow)) = pending.pop() {
         let has_location = location_changed
             && reader
                 .world
@@ -138,16 +175,21 @@ fn after_detach(reader: &mut Reader, guid: u64) {
                 reader.locations.remove(&id);
             }
         }
-        // Removing the parent reason can only switch a blocked aggregate to clear.
-        let snow_cleared = snow_changed
-            && reader.world.has_visual_state(id)
-            && reader.world.inherit_parent_snow(id, None, false, seasons) == Some(true);
-        if has_location || snow_cleared {
+        let snow = parent_snow.and_then(|blocked| {
+            if reader.world.has_visual_state(id)
+                && reader.world.inherit_parent_snow(id, None, blocked, seasons) == Some(true)
+            {
+                reader.world.snow_blocked(id)
+            } else {
+                None
+            }
+        });
+        if has_location || snow.is_some() {
             pending.extend(
                 reader
                     .world
                     .children(id)
-                    .map(|child| (child.guid, has_location, snow_cleared)),
+                    .map(|child| (child.guid, has_location, snow)),
             );
         }
     }

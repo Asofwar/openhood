@@ -22,7 +22,7 @@ impl WorldIdentity {
     };
 }
 
-fn stored_identity(package: &Package) -> Result<Option<WorldIdentity>> {
+pub(crate) fn stored_identity(package: &Package) -> Result<Option<WorldIdentity>> {
     let mut entries = package
         .entries()
         .iter()
@@ -46,7 +46,7 @@ fn stored_identity(package: &Package) -> Result<Option<WorldIdentity>> {
 }
 
 // The shipping executable recognizes these legacy package names when the identifier is absent.
-fn legacy_name(stem: &str) -> i32 {
+pub(crate) fn legacy_name(stem: &str) -> i32 {
     [
         ("Sunset Valley", 0x0859_db3c),
         ("Riverview", 0x0859_db43),
@@ -58,7 +58,7 @@ fn legacy_name(stem: &str) -> i32 {
     .map_or(0, |(_, id)| *id)
 }
 
-fn resolve_world_type(name: i32, stored_type: i32) -> i32 {
+pub(crate) fn resolve_world_type(name: i32, stored_type: i32) -> i32 {
     if stored_type != -1 {
         return stored_type;
     }

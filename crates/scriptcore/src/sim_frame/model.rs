@@ -15,10 +15,28 @@ pub fn with_model<T>(
     vfs: &Vfs,
     visit: impl FnOnce(&SimModelV2) -> T,
 ) -> Result<T> {
+    with_adjustments(
+        character,
+        outfit_bytes,
+        scene,
+        rig,
+        vfs,
+        character.bone_morphs(vfs).adjustments,
+        visit,
+    )
+}
+
+pub(crate) fn with_adjustments<T>(
+    character: &GameCharacter,
+    outfit_bytes: &[u8],
+    scene: &CharacterScene,
+    rig: Option<Tgi>,
+    vfs: &Vfs,
+    adjustments: Vec<oh_assets::morphs::WeightedBoneDelta>,
+    visit: impl FnOnce(&SimModelV2) -> T,
+) -> Result<T> {
     let shape = character.deform(vfs, scene)?;
-    let deltas: Vec<_> = character
-        .bone_morphs(vfs)
-        .adjustments
+    let deltas: Vec<_> = adjustments
         .into_iter()
         .map(|adjustment| {
             let delta = adjustment.delta;
@@ -71,6 +89,7 @@ pub fn with_model<T>(
         meshes.push(SimMeshV1 {
             part: mesh.part.into(),
             category: part.category.0,
+            shader: geom.material.as_ref().map_or(0, |m| m.shader),
             diffuse: diffuse.map(Into::into).unwrap_or_default(),
             overlay: overlay.map(Into::into).unwrap_or_default(),
             positions: mesh.positions.as_ref().into(),

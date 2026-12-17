@@ -55,6 +55,99 @@ fn preset(text: &str) -> Vec<u16> {
 }
 
 #[test]
+#[allow(unsafe_code)]
+fn automation_recipes_borrow_only_byte_arrays() -> anyhow::Result<()> {
+    use crate::native::{cas, safearray};
+    let h = create();
+    let key = managed_key_bytes(Some(PART));
+    assert!(parts::add(h, key));
+    with(h, |b| b.dirty = 0);
+    let bytes = 1u64.to_le_bytes();
+    let wrong_kind = safearray::allocate(&[1u64])?;
+    let valid = safearray::allocate(&bytes)?;
+    // SAFETY: the test retains each descriptor through its use and releases
+    // both before inspecting the recipe retained by the builder.
+    unsafe {
+        cas::set_compositor(h, key, 2, true, 3, wrong_kind);
+        safearray::destroy(wrong_kind);
+        assert!(!with(h, |b| b.parts[0].bindings.contains_key(&3)));
+        cas::set_compositor(h, key, 2, true, 4, valid);
+        assert_eq!(safearray::read::<u8>(valid), Some(Some(bytes.to_vec())));
+        safearray::destroy(valid);
+    }
+    with(h, |b| {
+        assert!(b.parts[0].bindings[&4].recipe.is_some());
+        assert_eq!(b.dirty_atlases, [0, 2]);
+    });
+    free(h);
+    Ok(())
+}
+
+#[test]
+fn byte_stream_reuses_fabric_and_binds_by_argument_mask() {
+    let h = create();
+    let key = managed_key_bytes(Some(PART));
+    let data = [1, 0, 0, 0, 0, 0, 0, 0];
+    assert!(parts::add(h, key));
+    let fabric = pattern_key(h, key, 17);
+    with(h, |b| b.dirty = 0);
+    set_compositor(h, key, 0x20, false, 18, &data);
+    set_compositor(h, key, 3, true, 18, &data[..7]);
+    set_compositor(h, [0; 16], 2, true, 18, &data);
+    with(h, |b| {
+        assert_eq!(b.dirty, 0);
+        assert_eq!(b.parts[0].bindings.len(), 1);
+    });
+    set_compositor(h, key, 0, false, 17, &data);
+    assert_eq!(pattern_key(h, key, 17), fabric);
+    set_compositor(h, key, 0b1100, true, 18, &data);
+    with(h, |b| {
+        assert_eq!(b.dirty, 0x300);
+        assert_eq!(b.dirty_atlases, [0, 0b1100]);
+        let part = &b.parts[0];
+        assert!(part.bindings[&17].recipe.is_some());
+        assert!(part.channels[0].iter().all(Option::is_none));
+        let material = part.channels[1][2].as_ref().unwrap();
+        assert_eq!(material.key, part.bindings[&18].key);
+        assert_eq!(material.key.type_id, types::TXTC);
+        assert_eq!(material.recipe.as_ref().unwrap().part_type, 0);
+        assert!(part.channels[1][3].is_none());
+    });
+    free(h);
+}
+
+#[test]
+fn direct_pattern_lookup_reserves_the_key_used_by_later_compilation() {
+    let h = create();
+    let key = managed_key_bytes(Some(PART));
+    let id = hash("pieceLining");
+    let get = || pattern_key(h, key, id);
+    assert_eq!(get(), [0; 16]);
+    assert!(parts::add(h, key));
+    assert!(parts::add(h, key));
+    let other = managed_key_bytes(Some(Tgi {
+        group: 0x4500_0009,
+        ..PART
+    }));
+    assert_eq!(pattern_key(h, other, id), [0; 16]);
+    let first = get();
+    assert_eq!(resources::managed_key(first).type_id, types::TXTF);
+    let seed = with(h, |b| b.material_seed);
+    assert_eq!(get(), first);
+    assert_eq!(with(h, |b| b.material_seed), seed);
+    assert!(apply_with(h, PART, &preset(PRESET), load, |_| false));
+    assert_eq!(get(), first);
+    with(h, |b| {
+        assert!(b.parts[0].bindings[&id].recipe.is_some());
+        assert!(b.parts[1].bindings.is_empty());
+    });
+    parts::remove(h, key);
+    assert_ne!(get(), first);
+    free(h);
+    assert_eq!(get(), [0; 16]);
+}
+
+#[test]
 fn a_complete_recipe_is_bound_to_the_first_matching_key_and_reuses_its_names() {
     let h = create();
     let key = managed_key_bytes(Some(PART));

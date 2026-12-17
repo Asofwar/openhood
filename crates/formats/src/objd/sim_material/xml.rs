@@ -10,6 +10,11 @@ use quick_xml::{Reader, XmlVersion};
 
 use super::{Node, Property};
 
+mod inline;
+mod tattoo;
+pub use inline::encode_inline_design;
+pub use tattoo::TattooPreset;
+
 const FNV_PRIME: u32 = 0x0100_0193;
 const NULL_KEY: Tgi = Tgi {
     type_id: 0,
@@ -34,6 +39,31 @@ pub fn material_xml(xml_utf16le: &[u8]) -> Vec<u16> {
     serialize(material)
 }
 
+/// Compare the typed value IDs at each level in native set order.
+/// Template names, resource keys and pattern variables are not values.
+pub fn design_presets_equal(left: Option<&[u16]>, right: Option<&[u16]>) -> bool {
+    fn same(a: &Material, b: &Material) -> bool {
+        let ids = |m: &Material| {
+            m.values
+                .iter()
+                .map(|value| value.order)
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        a.patterns.len() == b.patterns.len()
+            && ids(a) == ids(b)
+            && a.patterns.iter().zip(&b.patterns).all(|(a, b)| same(a, b))
+    }
+    let (Some(left), Some(right)) = (left, right) else {
+        return left.is_none() && right.is_none();
+    };
+    let mut names = Names::default();
+    let mut parse = |units: &[u16]| read_with_names(&String::from_utf16(units).ok()?, &mut names);
+    match (parse(left), parse(right)) {
+        (Some(a), Some(b)) => same(&a, &b),
+        _ => false,
+    }
+}
+
 /// Read a word from each named property of a design preset. A lookup uses
 /// the first value in unsigned value-ID order and never descends into patterns.
 /// Absent properties and values shorter than four bytes have no word.
@@ -47,7 +77,7 @@ pub fn material_value_words<const N: usize>(xml: &str, keys: [&str; N]) -> [Opti
             .iter()
             .filter(|value| value.name == key)
             .min_by_key(|value| value.order)
-            .and_then(|value| value.word)
+            .and_then(Value::word)
     })
 }
 
@@ -59,13 +89,48 @@ pub fn replace_material_colors<'a, const N: usize>(
     names: [&str; N],
     colors: [u32; N],
 ) -> Option<std::borrow::Cow<'a, [u16]>> {
+    replace_colors(original, names, colors, ColorTarget::Builder)
+}
+
+/// A detached preset returns the changes already made when a later
+/// channel is absent. There is no builder to update in this mode.
+pub fn replace_preset_colors<'a, const N: usize>(
+    original: &'a [u16],
+    names: [&str; N],
+    colors: [u32; N],
+) -> Option<std::borrow::Cow<'a, [u16]>> {
+    replace_colors(original, names, colors, ColorTarget::Detached)
+}
+
+/// The one-channel builder requires the named property to exist.
+pub fn replace_required_color<'a>(
+    original: &'a [u16],
+    name: &str,
+    color: u32,
+) -> Option<std::borrow::Cow<'a, [u16]>> {
+    replace_colors(original, [name], [color], ColorTarget::Required)
+}
+
+#[derive(PartialEq)]
+enum ColorTarget {
+    Builder,
+    Detached,
+    Required,
+}
+
+fn replace_colors<'a, const N: usize>(
+    original: &'a [u16],
+    names: [&str; N],
+    colors: [u32; N],
+    target: ColorTarget,
+) -> Option<std::borrow::Cow<'a, [u16]>> {
     use std::borrow::Cow;
     let mut ids = Names::default();
     let Some(mut material) = String::from_utf16(original)
         .ok()
         .and_then(|xml| read_with_names(&xml, &mut ids))
     else {
-        return Some(Cow::Borrowed(original));
+        return (target != ColorTarget::Required).then_some(Cow::Borrowed(original));
     };
     let mut changed = false;
     for (name, color) in names.into_iter().zip(colors) {
@@ -77,20 +142,26 @@ pub fn replace_material_colors<'a, const N: usize>(
             .min_by_key(|(_, v)| v.order);
         if !changed
             && first
-                .and_then(|(_, v)| v.word)
-                .map_or(true, |word| word == color)
+                .and_then(|(_, v)| v.word())
+                .map_or(target != ColorTarget::Required, |word| word == color)
         {
             continue;
         }
-        let (index, _) = first?;
+        let Some((index, _)) = first else {
+            if target == ColorTarget::Detached && changed {
+                break;
+            }
+            return None;
+        };
         let order = value_id(ids.intern(name), 2, &color.to_le_bytes());
         material.values.remove(index);
         if !material.values.iter().any(|v| v.order == order) {
             material.values.push(Value {
+                kind: 2,
                 order,
                 name: name.to_owned(),
                 text: format_numbers(&rgba(color.to_le_bytes())),
-                word: Some(color),
+                bytes: color.to_le_bytes().to_vec(),
             });
         }
         changed = true;
@@ -146,11 +217,12 @@ struct Material {
 }
 
 struct Value {
+    kind: u32,
     order: u32,
     name: String,
     text: String,
     // Preserve the typed input for queries before XML formatting rounds it.
-    word: Option<u32>,
+    bytes: Vec<u8>,
 }
 
 impl From<Node> for Material {
@@ -170,10 +242,12 @@ impl From<Node> for Material {
                     Property::Flag(flag) => (flag != 0).to_string(),
                 };
                 Value {
+                    // A presentation-only value, never sent to the binary writer.
+                    kind: 0,
                     order: index as u32,
                     name,
                     text,
-                    word: None,
+                    bytes: Vec::new(),
                 }
             })
             .collect();
@@ -185,6 +259,53 @@ impl From<Node> for Material {
             patterns: node.patterns.into_iter().map(Self::from).collect(),
         }
     }
+}
+
+/// Translate template and texture keys in one pass. A package's original
+/// keys and the local mounted keys may overlap, including in child patterns.
+pub fn remap_design_keys(xml: &[u16], keys: &BTreeMap<Tgi, Tgi>) -> Option<Vec<u16>> {
+    fn visit(node: &mut Material, keys: &BTreeMap<Tgi, Tgi>) {
+        if let Some(&key) = keys.get(&node.resource) {
+            node.resource = key;
+        }
+        for value in &mut node.values {
+            if let Some(key) = resource_key(&value.text).and_then(|k| keys.get(&k)) {
+                value.text = format!("key:{key}");
+            }
+        }
+        for child in &mut node.patterns {
+            visit(child, keys);
+        }
+    }
+    let mut material = read(&String::from_utf16(xml).ok()?)?;
+    visit(&mut material, keys);
+    Some(serialize(material))
+}
+
+pub(super) fn inputs(text: &str) -> Option<crate::objd::Material> {
+    use crate::{objd, types};
+    fn visit(node: &Material, out: &mut objd::Material) {
+        if node.resource.type_id == types::XML && !out.templates.contains(&node.resource) {
+            out.templates.push(node.resource)
+        }
+        for value in &node.values {
+            let Some(key) = resource_key(&value.text) else {
+                continue;
+            };
+            if matches!(key.type_id, types::DDS | types::IMAG_PNG | types::TXTC) {
+                out.textures.push(key);
+                if objd::is_diffuse_input(objd::ComplateString::Inline(value.name.as_bytes())) {
+                    out.diffuse.push(key);
+                }
+            }
+        }
+        for child in &node.patterns {
+            visit(child, out)
+        }
+    }
+    let mut out = objd::Material::default();
+    visit(&read(text)?, &mut out);
+    Some(out)
 }
 
 fn read(xml: &str) -> Option<Material> {
@@ -330,7 +451,7 @@ impl Material {
     }
 }
 
-fn resource_key(text: &str) -> Option<Tgi> {
+pub fn resource_key(text: &str) -> Option<Tgi> {
     // The separators are mandatory. Each field consumes its leading hex digits.
     fn field(text: &str) -> u64 {
         let text = text.trim_start();
@@ -385,6 +506,10 @@ fn value_id(key: u32, kind: u32, payload: &[u8]) -> u32 {
 }
 
 impl Value {
+    fn word(&self) -> Option<u32> {
+        self.bytes.first_chunk().copied().map(u32::from_le_bytes)
+    }
+
     fn parse(name: String, value: String, names: &mut Names) -> Option<Self> {
         let key = names.intern(&name);
         let mut payload = Vec::new();
@@ -406,16 +531,13 @@ impl Value {
         };
         // Value IDs use FNV-1 seeded with one, over the type byte, the
         // interned key and the in-memory bytes of the typed value.
-        let word = payload
-            .get(..4)
-            .and_then(|raw| raw.try_into().ok())
-            .map(u32::from_le_bytes);
         let order = value_id(key, kind, &payload);
         Some(Self {
+            kind,
             order,
             name,
             text,
-            word,
+            bytes: payload,
         })
     }
 }
@@ -488,6 +610,30 @@ fn format_numbers(components: &[f32]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn design_comparison_uses_shared_names_and_recurses_in_pattern_order() {
+        let compare = |a: &str, b: &str| {
+            let input = |s: &str| s.encode_utf16().collect::<Vec<_>>();
+            design_presets_equal(Some(&input(a)), Some(&input(b)))
+        };
+        let a = r#"<complate name="A"><value key="Mix" value="0.5"/><value key="Flag" value="true"/></complate>"#;
+        let b = r#"<complate name="B"><value key="Flag" value="TRUE"/><value key="Mix" value="0.5000"/></complate>"#;
+        assert!(compare(a, b));
+        assert!(!compare(a, &b.replace("Mix", "mix")));
+        assert!(!compare(a, &b.replace("0.5000", "0.50001")));
+        let top = |first, second| {
+            format!(
+                r#"<complate name="A"><pattern name="P"><value key="V" value="{first}"/></pattern><pattern name="P"><value key="V" value="{second}"/></pattern></complate>"#
+            )
+        };
+        assert!(!compare(&top(1, 2), &top(2, 1)));
+        assert!(compare(&top(1, 2), &top(1, 2)));
+        assert!(design_presets_equal(None, None));
+        assert!(!design_presets_equal(None, Some(&[])));
+        assert!(!compare("", ""));
+        assert!(!compare("<broken", "<broken"));
+    }
 
     #[test]
     fn unchanged_hair_preserves_original_text_and_missing_early_keys() {

@@ -58,6 +58,43 @@ fn named_blends_resolve_the_inline_geometry_and_indexed_keys() {
 }
 
 #[test]
+fn control_versions_preserve_both_directions_and_signed_order() {
+    let keys = [key(types::FACE), key(types::PET_BLEND)];
+    for version in 1..=3 {
+        let mut body = Vec::new();
+        let label = 0x1234_5678_9abc_def0_u64.to_le_bytes();
+        if version == 3 {
+            body.extend(label);
+        }
+        words(&mut body, &[2, 1, 0]);
+        if version < 3 {
+            body.extend(label);
+        }
+        body.push(2);
+        words(&mut body, &[4, 8]);
+        if version >= 2 {
+            words(&mut body, &[(-2_i32) as u32]);
+        }
+        let bytes = keyed(version, &body, &keys, 0);
+        let control = morphs::parse_blend_unit(&bytes).unwrap();
+        assert_eq!(control.localization, u64::from_le_bytes(label));
+        assert_eq!(control.keys, [keys[1], keys[0]]);
+        assert!(control.bidirectional);
+        assert_eq!((control.region, control.category), (4, 8));
+        assert_eq!(control.sort_index, if version == 1 { 0 } else { -2 });
+        for n in 0..bytes.len() {
+            assert!(morphs::parse_blend_unit(&bytes[..n]).is_err());
+        }
+    }
+    for indices in [vec![0], vec![3, 0, 0, 1], vec![1, 2], vec![1, u32::MAX]] {
+        let mut body = vec![0; 8];
+        words(&mut body, &indices);
+        body.extend([0; 13]);
+        assert!(morphs::parse_blend_unit(&keyed(3, &body, &keys, 0)).is_err());
+    }
+}
+
+#[test]
 fn fur_blends_use_the_unbiased_table_size_and_have_no_direct_key() {
     let name: Vec<_> = "Ω".repeat(64).encode_utf16().collect();
     let mut body = vec![0x80, 1];

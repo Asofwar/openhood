@@ -5,7 +5,7 @@ use super::{
     Unsupported,
 };
 use crate::{
-    saved_native_reader::route_animation::{Request, Timeline},
+    saved_native_reader::route_animation::{angle, Request, Timeline},
     sim_frame::SimSampleV1,
 };
 use oh_world::native_objects::{rotate_vector, NativeTransform};
@@ -20,24 +20,11 @@ const NO_CORRECTIONS: u64 = 1 << 49;
 pub(super) struct Animated {
     pub(super) timeline: Timeline,
     pub(super) distance: f32,
+    pub(super) velocity: Point,
     pub(super) samples: Option<Vec<SimSampleV1>>,
-    prediction: Prediction,
+    pub(super) prediction: Prediction,
     rear: f32,
     options: u64,
-}
-
-fn angle([x, _, z]: Point, [dx, _, dz]: Point) -> f32 {
-    let norm = ((x * x + z * z) * (dx * dx + dz * dz)).sqrt();
-    if norm <= f32::EPSILON {
-        return 0.;
-    }
-    let cos = ((z * dz + x * dx) / norm).clamp(-1., 1.);
-    let radians = f64::from(cos).acos() as f32;
-    if z * dx - x * dz < 0. {
-        -radians
-    } else {
-        radians
-    }
 }
 
 fn face(from: Rotation, dir: Point, seconds: f32, limited: bool) -> Rotation {
@@ -98,8 +85,19 @@ impl Animated {
             options,
             prediction,
             distance: 0.,
+            velocity: [0.; 3],
             samples: None,
         }
+    }
+
+    pub(super) fn update_animation(
+        &mut self,
+        animation: &super::Animation,
+    ) -> Result<(), Unsupported> {
+        self.timeline.retarget(animation.timeline()?);
+        self.rear = animation.animated_rear();
+        self.prediction.update_dimensions(animation);
+        Ok(())
     }
 
     pub(super) fn setup(&mut self, reader: &Reader, guid: u64) -> Result<(), Unsupported> {
@@ -207,6 +205,14 @@ impl Animated {
                 progress.rotation = terminal(path).unwrap_or(rotation);
             }
             return Ok(progress);
+        };
+        // The animation component reports its own world-space root
+        // motion before Steering projects the body back onto the path.
+        self.velocity = if seconds > 0. {
+            let inverse = 1. / seconds;
+            rotate_vector(rotation, frame.local().0).map(|d| d * inverse)
+        } else {
+            [0.; 3]
         };
         match frame.path_distance() {
             Some(length) if length > 0. => {

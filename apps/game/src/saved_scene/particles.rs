@@ -9,16 +9,20 @@ use std::{
 use anyhow::{ensure, Context, Result};
 use oh_render::preview::{
     wgpu, CameraView, ParticlePass, ParticleSprite, ParticleVelocityBasis, PixelLayout,
-    PreparedTexture, SceneLight,
+    PreparedTexture, PreviewRenderer, SceneLight,
 };
 use oh_scriptcore::particle_frame::{
-    ParticlePacketV1, ParticlePacketV2, ParticlePacketV3, ParticlePacketV4, SetParticleViewV1,
-    VisitParticleFrameV1, VisitParticleFrameV2, VisitParticleFrameV3, VisitParticleFrameV4,
-    SET_VIEW_SYMBOL_V1, SYMBOL_V1, SYMBOL_V2, SYMBOL_V3, SYMBOL_V4,
+    ParticleImageV1, ParticlePacketV1, ParticlePacketV2, ParticlePacketV3, ParticlePacketV4,
+    SetParticleViewV1, VisitParticleFrameV1, VisitParticleFrameV2, VisitParticleFrameV3,
+    VisitParticleFrameV4, VisitParticleFrameV5, VisitParticleFrameV6, VisitParticleFrameV7,
+    SET_VIEW_SYMBOL_V1, SYMBOL_V1, SYMBOL_V2, SYMBOL_V3, SYMBOL_V4, SYMBOL_V5, SYMBOL_V6,
+    SYMBOL_V7,
 };
 use oh_ui::lot_data::viewer::OpenLot;
 use oh_world::particles::RibbonQuad;
 
+mod images;
+mod models;
 mod projection;
 use projection::Projection;
 
@@ -34,13 +38,22 @@ enum Reader {
     V2(VisitParticleFrameV2),
     V3(VisitParticleFrameV3),
     V4(VisitParticleFrameV4),
+    V5(VisitParticleFrameV5),
+    V6(VisitParticleFrameV6),
+    V7(VisitParticleFrameV7),
 }
 
 impl Source {
     pub(super) fn load(library: &libloading::Library) -> Result<Self> {
         // SAFETY: the ScriptCore DLL defines these versioned function signatures.
         unsafe {
-            let reader = if let Ok(visitor) = library.get::<VisitParticleFrameV4>(SYMBOL_V4) {
+            let reader = if let Ok(visitor) = library.get::<VisitParticleFrameV7>(SYMBOL_V7) {
+                Reader::V7(*visitor)
+            } else if let Ok(visitor) = library.get::<VisitParticleFrameV6>(SYMBOL_V6) {
+                Reader::V6(*visitor)
+            } else if let Ok(visitor) = library.get::<VisitParticleFrameV5>(SYMBOL_V5) {
+                Reader::V5(*visitor)
+            } else if let Ok(visitor) = library.get::<VisitParticleFrameV4>(SYMBOL_V4) {
                 Reader::V4(*visitor)
             } else if let Ok(visitor) = library.get::<VisitParticleFrameV3>(SYMBOL_V3) {
                 Reader::V3(*visitor)
@@ -65,6 +78,9 @@ impl Source {
 #[derive(Default)]
 pub(super) struct SceneParticles {
     gpu: Option<ParticlePass>,
+    mosaic_targets: BTreeSet<u64>,
+    models: models::Cache,
+    images: images::Cache,
     telemetry: FrameTelemetry,
     reported_states: BTreeSet<(bool, bool, bool, bool)>,
     traced_lots: BTreeSet<u64>,
@@ -80,15 +96,20 @@ struct FrameTelemetry {
 }
 
 impl SceneParticles {
+    pub(super) fn photo_mosaics(&self, sims: &super::sims::Scene) -> Vec<Option<[[f32; 3]; 2]>> {
+        sims.mosaic_bounds(&self.mosaic_targets)
+    }
+
     pub(super) fn prepare(
         &mut self,
         source: Source,
         lot_id: u64,
-        (lot, actors): (&OpenLot, &super::sims::ParticleAnchors),
+        (lot, sims): (&mut OpenLot, &super::sims::Scene),
         camera: &CameraView,
         light: SceneLight,
-        (device, queue): (&wgpu::Device, &wgpu::Queue),
+        (device, queue, preview): (&wgpu::Device, &wgpu::Queue, &PreviewRenderer),
     ) -> Result<Option<&ParticlePass>> {
+        let actors = &sims.particle_anchors;
         if let (Some(set_view), Some(([x, y, z], [dx, dy, dz]))) =
             (source.set_view, lot.camera_world_view(camera))
         {
@@ -118,20 +139,35 @@ impl SceneParticles {
                     .0
             },
         };
-        let Some(frame) = Frame::read(
+        let mut frame = match Frame::read(
             source.reader,
             lot_id,
             trace,
             projection,
             &|world, require_inside| lot.particle_position(world, require_inside),
-        )?
-        else {
-            self.telemetry = FrameTelemetry::default();
-            return Ok(None);
+        )? {
+            Some(frame) => frame,
+            None if !self.mosaic_targets.is_empty() => Frame {
+                mosaic_targets: self.mosaic_targets.clone(),
+                unresolved_emitters: true,
+                ..Default::default()
+            },
+            None => {
+                self.telemetry = FrameTelemetry::default();
+                return Ok(None);
+            }
         };
+        self.images
+            .resolve(&mut frame, lot, sims, (device, queue, preview))?;
+        let draws = self
+            .models
+            .prepare(lot.asset_vfs(), (device, queue, preview), &mut frame)?;
+        self.mosaic_targets = frame.mosaic_targets;
+        let mosaics = sims.mosaic_bounds(&self.mosaic_targets);
+        let submitted = frame.sprites.len() + frame.masks.len() + draws.len() + mosaics.len();
         self.telemetry = FrameTelemetry {
             available: true,
-            submitted: frame.sprites.len(),
+            submitted,
             unsupported: frame.unsupported,
             unresolved: frame.unresolved_emitters,
         };
@@ -151,12 +187,21 @@ impl SceneParticles {
                 let _ = writeln!(out, "PARTICLE_LOT lot={lot_id:016X} owner={owner:016X} primary={texture:016X} supported={supported} count={count}");
             }
         }
-        if frame.sprites.is_empty() {
+        if submitted == 0 && self.gpu.is_none() {
             return Ok(None);
         }
         let gpu = self.gpu.get_or_insert_with(|| ParticlePass::new(device));
-        gpu.prepare(device, queue, camera, &frame.sprites, &frame.images)?;
-        Ok(Some(gpu))
+        gpu.set_mosaics(mosaics);
+        gpu.prepare_models(device, queue, draws)?;
+        gpu.prepare_with_masks(
+            device,
+            queue,
+            camera,
+            &frame.sprites,
+            &frame.masks,
+            &frame.images,
+        )?;
+        Ok((submitted != 0).then_some(gpu))
     }
 
     pub(super) fn report_completed(&mut self, lot_id: u64) {
@@ -179,8 +224,12 @@ impl SceneParticles {
 #[derive(Default)]
 struct Frame {
     traced: BTreeMap<(u64, u64, bool), usize>,
+    mosaic_targets: BTreeSet<u64>,
     sprites: Vec<ParticleSprite>,
+    masks: Vec<(u64, ParticleSprite)>,
+    models: Vec<models::Placed>,
     images: BTreeMap<(u32, u32, u64), PreparedTexture>,
+    requests: BTreeMap<(u32, u32, u64), oh_scriptcore::ui_image_frame::UiImageV1>,
     unsupported: usize,
     unresolved_emitters: bool,
 }
@@ -218,6 +267,14 @@ impl Frame {
             Reader::V2(read) => read(Some(visit_v2), context),
             Reader::V3(read) => read(Some(visit_v3), context),
             Reader::V4(read) => read(Some(visit_v4), context),
+            Reader::V5(read) => read(Some(visit_v4), Some(models::visit), context),
+            Reader::V6(read) => read(Some(visit_v5), Some(models::visit), context),
+            Reader::V7(read) => read(
+                Some(visit_v6),
+                Some(models::visit),
+                Some(visit_mosaic),
+                context,
+            ),
         };
         if let Some(error) = collector.error {
             return Err(error);
@@ -237,11 +294,18 @@ impl Frame {
     }
 }
 
+extern "C" fn visit_mosaic(context: *mut c_void, actor: u64) {
+    receive(context, |state| {
+        state.frame.mosaic_targets.insert(actor);
+        Ok(())
+    });
+}
+
 extern "C" fn visit(context: *mut c_void, packet: *const ParticlePacketV1) {
     receive(context, |state| {
         // SAFETY: the synchronous visitor borrows this V1 packet for one call.
         let packet = unsafe { packet.as_ref() }.context("null native particle packet")?;
-        state.push(packet, None, 0, None)
+        state.push(packet, None, 0, None, None, -1)
     });
 }
 
@@ -249,7 +313,7 @@ extern "C" fn visit_v2(context: *mut c_void, packet: *const ParticlePacketV2) {
     receive(context, |state| {
         // SAFETY: the synchronous visitor borrows this V2 packet for one call.
         let packet = unsafe { packet.as_ref() }.context("null native particle packet")?;
-        state.push(&packet.base, Some(packet), 0, None)
+        state.push(&packet.base, Some(packet), 0, None, None, -1)
     });
 }
 
@@ -262,11 +326,30 @@ extern "C" fn visit_v3(context: *mut c_void, packet: *const ParticlePacketV3) {
             Some(&packet.base),
             packet.attached_to,
             None,
+            None,
+            -1,
         )
     });
 }
 
 extern "C" fn visit_v4(context: *mut c_void, packet: *const ParticlePacketV4) {
+    visit_v5(context, packet, std::ptr::null())
+}
+
+extern "C" fn visit_v5(
+    context: *mut c_void,
+    packet: *const ParticlePacketV4,
+    image: *const ParticleImageV1,
+) {
+    visit_v6(context, packet, image, -1)
+}
+
+extern "C" fn visit_v6(
+    context: *mut c_void,
+    packet: *const ParticlePacketV4,
+    image: *const ParticleImageV1,
+    batch_id: i32,
+) {
     receive(context, |state| {
         // SAFETY: the synchronous visitor borrows this V4 packet for one call.
         let packet = unsafe { packet.as_ref() }.context("null native particle packet")?;
@@ -277,6 +360,9 @@ extern "C" fn visit_v4(context: *mut c_void, packet: *const ParticlePacketV4) {
             Some(&v3.base),
             v3.attached_to,
             (packet.ribbon == 1).then_some(&packet.quad),
+            // SAFETY: V6 and V7 borrow a descriptor for this call or pass null.
+            unsafe { image.as_ref() },
+            batch_id,
         )
     });
 }
@@ -302,6 +388,8 @@ impl Collector<'_> {
         v2: Option<&ParticlePacketV2>,
         parent: u64,
         quad: Option<&RibbonQuad>,
+        image: Option<&ParticleImageV1>,
+        batch_id: i32,
     ) -> Result<()> {
         if packet.lot_id != 0 && self.lot_id != packet.lot_id {
             return Ok(());
@@ -321,7 +409,14 @@ impl Collector<'_> {
             self.frame.unsupported += 1;
             return Ok(());
         };
-        let key = (packet.texture_type, packet.texture_group, packet.primary);
+        let key = if let Some(image) = image {
+            let Some(key) = self.frame.override_image(image)? else {
+                return Ok(());
+            };
+            key
+        } else {
+            (packet.texture_type, packet.texture_group, packet.primary)
+        };
         ensure!(
             packet
                 .color
@@ -332,27 +427,30 @@ impl Collector<'_> {
                 .all(f32::is_finite),
             "nonfinite native particle appearance"
         );
-        if let std::collections::btree_map::Entry::Vacant(entry) = self.frame.images.entry(key) {
-            let row_pitch = packet
-                .width
-                .checked_mul(4)
-                .context("particle texture pitch overflow")?;
-            let bytes = usize::try_from(u64::from(row_pitch) * u64::from(packet.height))?;
-            ensure!(
-                bytes > 0
-                    && bytes <= isize::MAX as usize
-                    && bytes == packet.pixel_bytes
-                    && !packet.pixels.is_null(),
-                "invalid native RGBA particle texture"
-            );
-            // SAFETY: the DLL guarantees a readable RGBA span for this callback only.
-            let data = unsafe { std::slice::from_raw_parts(packet.pixels, bytes) }.to_vec();
-            entry.insert(PreparedTexture {
-                data,
-                size: [packet.width, packet.height],
-                row_pitch,
-                layout: PixelLayout::Rgba8,
-            });
+        if image.is_none() {
+            if let std::collections::btree_map::Entry::Vacant(entry) = self.frame.images.entry(key)
+            {
+                let row_pitch = packet
+                    .width
+                    .checked_mul(4)
+                    .context("particle texture pitch overflow")?;
+                let bytes = usize::try_from(u64::from(row_pitch) * u64::from(packet.height))?;
+                ensure!(
+                    bytes > 0
+                        && bytes <= isize::MAX as usize
+                        && bytes == packet.pixel_bytes
+                        && !packet.pixels.is_null(),
+                    "invalid native RGBA particle texture"
+                );
+                // SAFETY: the DLL guarantees a readable RGBA span for this callback only.
+                let data = unsafe { std::slice::from_raw_parts(packet.pixels, bytes) }.to_vec();
+                entry.insert(PreparedTexture {
+                    data,
+                    size: [packet.width, packet.height],
+                    row_pitch,
+                    layout: PixelLayout::Rgba8,
+                });
+            }
         }
         let ribbon = if let Some(quad) = quad {
             let mut vertices = [([0.; 3], [0.; 4]); 4];
@@ -369,8 +467,9 @@ impl Collector<'_> {
         } else {
             None
         };
-        self.frame.sprites.push(ParticleSprite {
+        let sprite = ParticleSprite {
             key,
+            batch_id,
             additive: packet.mode == 0xc4,
             ribbon,
             position,
@@ -380,7 +479,12 @@ impl Collector<'_> {
             light: draw.light,
             uv: packet.uv,
             color: packet.color,
-        });
+        };
+        if packet.flags & 0x80 != 0 {
+            self.frame.masks.push((packet.owner, sprite));
+        } else {
+            self.frame.sprites.push(sprite);
+        }
         Ok(())
     }
 }
@@ -461,6 +565,50 @@ mod tests {
         let sprite = &frame.sprites[0];
         assert_eq!(sprite.position, [0., 2., 3.]);
         assert_eq!(frame.images[&sprite.key].data, [200, 100, 50, 150]);
+        Ok(())
+    }
+
+    #[test]
+    fn picking_preserves_owner_and_emitter_axes_without_lighting_or_color() -> Result<()> {
+        extern "C" fn masks(visitor: Option<ParticleVisitorV2>, context: *mut c_void) -> isize {
+            let visit = visitor.unwrap();
+            let pixels = [11, 22, 33, 44];
+            let mut base = sprite(&pixels);
+            base.flags = 0x80;
+            base.owner = (1 << 56) | 9;
+            base.mode = 0xc0;
+            base.rotation = 1.2;
+            let mut packet = ParticlePacketV2 {
+                base,
+                velocity: [0.; 3],
+                velocity_stretch: 0.,
+                align_mode: 1,
+                emitter_axes: [[0., 0., 1.], [0., 1., 0.]],
+            };
+            visit(context, &packet);
+            packet.base.owner = 9;
+            visit(context, &packet);
+            packet.base.flags |= 0x4000;
+            visit(context, &packet);
+            3
+        }
+        let mut view = projection();
+        view.local_vector = &|p| glam::Vec3::new(p.z, p.y, -p.x);
+        let frame = Frame::read(Reader::V2(masks), 1, false, view, &|p, _| Some(p))?
+            .context("expected masks")?;
+        assert!(frame.sprites.is_empty());
+        assert_eq!(frame.unsupported, 1);
+        assert_eq!(frame.images.len(), 1);
+        assert_eq!(frame.masks.len(), 2);
+        assert_eq!(frame.masks[0].0, (1 << 56) | 9);
+        assert_eq!(frame.masks[1].0, 9);
+        let mask = &frame.masks[0].1;
+        assert_eq!(mask.rotation, 1.2);
+        assert_eq!(
+            mask.velocity_basis.as_ref().unwrap().axes,
+            [[1., 0., 0.], [0., 1., 0.]]
+        );
+        assert_eq!(mask.light, None);
         Ok(())
     }
 
@@ -548,6 +696,146 @@ mod tests {
         for sprite in frame.sprites {
             assert_eq!(sprite.light, Some([0.1, 0.2, 0.3]));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn v7_discerns_batch_ids_without_changing_texture_or_owner() -> Result<()> {
+        extern "C" fn mixed(
+            visitor: Option<oh_scriptcore::particle_frame::ParticleVisitorV6>,
+            _: Option<oh_scriptcore::particle_frame::TimedModelVisitorV1>,
+            mosaic: Option<oh_scriptcore::particle_frame::MosaicVisitorV1>,
+            context: *mut c_void,
+        ) -> isize {
+            let visit = visitor.unwrap();
+            let pixels = [255; 4];
+            let mut packet = ParticlePacketV4 {
+                base: ParticlePacketV3 {
+                    base: ParticlePacketV2 {
+                        base: sprite(&pixels),
+                        velocity: [0.; 3],
+                        velocity_stretch: 0.,
+                        align_mode: 0,
+                        emitter_axes: [[0.; 3]; 2],
+                    },
+                    attached_to: 15,
+                },
+                ribbon: 0,
+                quad: RibbonQuad::default(),
+            };
+            for batch in [7, -5] {
+                visit(context, &packet, std::ptr::null(), batch);
+            }
+            // PickParticle uses the alpha draw mode, unlike the additive sprites.
+            packet.base.base.base.mode = 0xc0;
+            packet.base.base.base.flags = 0x80;
+            visit(context, &packet, std::ptr::null(), 17);
+            mosaic.unwrap()(context, 0x8765_4321_fedc_ba98);
+            4
+        }
+        let frame =
+            Frame::read(Reader::V7(mixed), 1, false, projection(), &|p, _| Some(p))?.unwrap();
+        assert_eq!(
+            frame.mosaic_targets,
+            BTreeSet::from([0x8765_4321_fedc_ba98])
+        );
+        assert_eq!(frame.unsupported, 0);
+        assert_eq!(frame.images.len(), 1);
+        assert_eq!(frame.sprites.len(), 2);
+        assert!(frame.sprites.iter().all(|sprite| sprite.additive));
+        assert_eq!(frame.sprites[0].key, frame.sprites[1].key);
+        assert_eq!(
+            [frame.sprites[0].batch_id, frame.sprites[1].batch_id],
+            [7, -5]
+        );
+        assert_eq!(frame.masks.len(), 1);
+        let (owner, mask) = &frame.masks[0];
+        assert_eq!((*owner, mask.batch_id), (9, 17));
+        assert_eq!(mask.key, frame.sprites[0].key);
+        assert!(!mask.additive);
+        Ok(())
+    }
+
+    #[test]
+    fn v6_keeps_the_authored_draw_and_copies_overridden_images_during_the_visit() -> Result<()> {
+        use image::{codecs::png::PngEncoder, ExtendedColorType, ImageEncoder};
+        use oh_scriptcore::ui_image_frame::{UiImageKeyV1, UiImageV1};
+        extern "C" fn mixed(
+            visitor: Option<oh_scriptcore::particle_frame::ParticleVisitorV5>,
+            _: Option<oh_scriptcore::particle_frame::TimedModelVisitorV1>,
+            context: *mut c_void,
+        ) -> isize {
+            let visit = visitor.unwrap();
+            let pixels = [255; 4];
+            let mut packet = ParticlePacketV4 {
+                base: ParticlePacketV3 {
+                    base: ParticlePacketV2 {
+                        base: sprite(&pixels),
+                        velocity: [0.; 3],
+                        velocity_stretch: 0.,
+                        align_mode: 0,
+                        emitter_axes: [[0.; 3]; 2],
+                    },
+                    attached_to: 15,
+                },
+                ribbon: 0,
+                quad: RibbonQuad::default(),
+            };
+            visit(context, &packet, std::ptr::null());
+            let mut png = Vec::new();
+            PngEncoder::new(&mut png)
+                .write_image(&[25, 50, 75, 128], 1, 1, ExtendedColorType::Rgba8)
+                .unwrap();
+            let mut image = ParticleImageV1 {
+                image: UiImageV1 {
+                    thumbnail_state: 2,
+                    key: UiImageKeyV1 {
+                        type_id: 1,
+                        group: 2,
+                        instance: 3,
+                    },
+                    ..Default::default()
+                },
+                bytes: png.as_ptr(),
+                len: png.len(),
+            };
+            visit(context, &packet, &image);
+            png.fill(0);
+            packet.base.base.base.flags = 0x80;
+            packet.base.base.base.mode = 0xc0;
+            image.image.thumbnail_state = 3;
+            image.image.key.instance = 4;
+            image.bytes = std::ptr::null();
+            image.len = 0;
+            visit(context, &packet, &image);
+            image.image.thumbnail_state = 0;
+            image.image.key = UiImageKeyV1 {
+                type_id: oh_formats::types::DDS,
+                group: 12,
+                instance: 5,
+            };
+            visit(context, &packet, &image);
+            image.image.key.instance = 0;
+            visit(context, &packet, &image);
+            5
+        }
+        let mut frame =
+            Frame::read(Reader::V6(mixed), 1, false, projection(), &|p, _| Some(p))?.unwrap();
+        assert!(frame.sprites.iter().all(|sprite| sprite.batch_id == -1));
+        assert_eq!(frame.sprites.len(), 2);
+        assert_eq!(frame.images[&frame.sprites[0].key].data, [255; 4]);
+        assert_eq!(frame.sprites[1].key, (1, 2, 3));
+        assert_eq!(frame.images[&(1, 2, 3)].data, [25, 50, 75, 128]);
+        assert_eq!(frame.masks.len(), 2);
+        assert_eq!(frame.requests[&(1, 2, 4)].thumbnail_state, 3);
+        assert_eq!(
+            frame.requests[&(oh_formats::types::DDS, 12, 5)].thumbnail_state,
+            0
+        );
+        frame.discard_missing();
+        assert!(frame.masks.is_empty());
+        assert!(frame.unresolved_emitters);
+        assert_eq!(frame.sprites.len(), 2);
         Ok(())
     }
 

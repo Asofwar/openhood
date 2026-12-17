@@ -21,12 +21,39 @@ namespace OpenHood.Compat
         [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_sacs_enable_acquisition", ExactSpelling = true)]
         private static extern int EnableAcquisition(IntPtr callback);
 
+        [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+        private delegate int ClipSink(IntPtr callback, ulong task, IntPtr handle);
+        private static readonly ClipSink clipSink = DispatchClip;
+
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_sacs_enable_clip_info", ExactSpelling = true)]
+        private static extern int EnableClips(IntPtr callback);
+
+        private static int DispatchClip(IntPtr callback, ulong task, IntPtr handle)
+        {
+            if (callback == IntPtr.Zero)
+                return 0;
+            try
+            {
+                const int pointer = 6;
+                var target = (Delegate)Marshal.GetObjectForIUnknown(callback);
+                target.DynamicInvoke(task, handle, pointer, false);
+                return 1;
+            }
+            catch (Exception error)
+            {
+                Console.Error.WriteLine("Unable to deliver a clip list. " + error);
+                return 0;
+            }
+        }
+
         internal static void Enable()
         {
             if (EnableNative(Marshal.GetFunctionPointerForDelegate(sink)) != 1)
                 throw new InvalidOperationException("Unable to initialize the SACS event bridge.");
             if (EnableAcquisition(Marshal.GetFunctionPointerForDelegate(acquired)) != 1)
                 throw new InvalidOperationException("Unable to initialize SACS driver acquisition.");
+            if (EnableClips(Marshal.GetFunctionPointerForDelegate(clipSink)) != 1)
+                throw new InvalidOperationException("Unable to initialize SACS clip snapshots.");
         }
 
         private static int DispatchAcquisition(IntPtr callback, ulong task, uint result)

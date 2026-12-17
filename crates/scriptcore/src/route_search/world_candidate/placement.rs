@@ -266,8 +266,12 @@ impl SavedSearchWorld<'_> {
         Ok(Projection {
             tile_exempt: !state.spatial.sim && footprint.allows_tile_overlap(),
             areas: areas
+                .flat_map(|(points, intersection)| {
+                    crate::saved_native_reader::footprints::instances(reader, object, points)
+                        .map(move |p| (p, intersection))
+                })
                 .filter_map(|(points, intersection)| {
-                    let points = project(points, [location.x, location.z], angle, offset);
+                    let points = project(&points, [location.x, location.z], angle, offset);
                     Some(Area {
                         bounds: bounds(&points)?,
                         points,
@@ -278,7 +282,38 @@ impl SavedSearchWorld<'_> {
         })
     }
 
-    pub(in crate::route_search) fn placement_outlines(
+    #[cfg(native_stubs)]
+    pub(crate) fn hypothetical_outline(
+        &self,
+        object: u64,
+        points: &[Point],
+        origin: Point,
+        angle: f32,
+        flags: u32,
+    ) -> Result<Vec<Point>, Unsupported> {
+        let offset = if diagonal_angle(angle) {
+            self.diagonal_pivot(object, flags)?
+        } else {
+            [0.; 2]
+        };
+        Ok(project(points, origin, angle, offset))
+    }
+
+    #[cfg(native_stubs)]
+    pub(crate) fn pair_outlines(
+        &self,
+        object: u64,
+        level: i32,
+    ) -> Result<Vec<(Vec<Point>, u32)>, Unsupported> {
+        Ok(self
+            .projection(object, level, 5, true)?
+            .areas
+            .into_iter()
+            .map(|a| (a.points, a.intersection))
+            .collect())
+    }
+
+    pub(crate) fn placement_outlines(
         &self,
         object: u64,
         level: i32,
@@ -375,7 +410,7 @@ impl SavedSearchWorld<'_> {
     }
 
     /// Portal checks observe every registered placement, irrespective of OBJD.
-    pub(in crate::route_search) fn lot_placement_ids(
+    pub(crate) fn lot_placement_ids(
         &self,
         lot: u64,
         polygon: &[Point],
@@ -395,12 +430,27 @@ impl SavedSearchWorld<'_> {
         whole_tile: bool,
         ignore: impl Fn(u64) -> bool,
     ) -> Result<bool, Unsupported> {
+        Ok(self
+            .sim_placement_blocker(lot, polygon, level, whole_tile, ignore)?
+            .is_some())
+    }
+
+    /// Retain the owner's complete ID for the placement error data.
+    #[cfg(native_stubs)]
+    pub(crate) fn sim_placement_blocker(
+        &self,
+        lot: u64,
+        polygon: &[Point],
+        level: i32,
+        whole_tile: bool,
+        ignore: impl Fn(u64) -> bool,
+    ) -> Result<Option<u64>, Unsupported> {
         let hits = self.intersections(lot, polygon, level, false, |object, area| {
             if ignore(object.owner) {
                 return Ok(None);
             }
             if whole_tile {
-                return Ok((!object.projection.tile_exempt).then_some(()));
+                return Ok((!object.projection.tile_exempt).then_some(object.owner));
             }
             let mask = area.intersection;
             if mask & 4 != 0 {
@@ -416,9 +466,9 @@ impl SavedSearchWorld<'_> {
                     return Ok(None);
                 }
             }
-            Ok(Some(()))
+            Ok(Some(object.owner))
         })?;
-        Ok(!hits.is_empty())
+        Ok(hits.into_iter().next())
     }
 
     fn intersections<T>(

@@ -16,12 +16,16 @@ use crate::sim_frame::SimSampleV1;
 
 pub(crate) mod outfit;
 pub(crate) mod playback;
+#[cfg(native_stubs)]
+pub(crate) mod texture;
+pub(crate) mod transform;
 
 const SIM_POSE_PROCESSING: u32 = 1 << 10;
 pub(super) const PIE_MENU_POSE: u32 = 1 << 12;
 pub(super) const LOOK_ATS_HIDDEN: u32 = 1 << 13;
 pub(super) const RUNS_IN_REALTIME: u32 = 1 << 31;
 const DISCONTINUOUS_PARENTING_OFF: u32 = 1 << 17;
+const LARGE_ANIMAL_OFF: u32 = 1 << 18;
 const SCUBA: u32 = 1 << 19;
 const SCUBA_ROUTE: u32 = 1 << 20;
 const SCUBA_NON_SIMPLE_BODY: u32 = 1 << 21;
@@ -33,6 +37,10 @@ pub(crate) struct AnimationTracks {
     occupied: BTreeSet<u32>,
     samples: Arc<[SimSampleV1]>,
     playback: playback::Playback,
+    transform: Option<Box<transform::Controller>>,
+    forced: u8,
+    // The renderer can reset the current skeleton independently of its controllers.
+    bind_pose: bool,
     /// Live flags initialized when the Animation component is constructed.
     flags: u32,
 }
@@ -43,6 +51,9 @@ impl Default for AnimationTracks {
             occupied: BTreeSet::new(),
             samples: Arc::default(),
             playback: playback::Playback::default(),
+            transform: None,
+            forced: 0,
+            bind_pose: false,
             flags: 8,
         }
     }
@@ -76,16 +87,42 @@ impl AnimationTracks {
 /// Saved component state of one placement.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct SavedComponents {
+    #[cfg(native_stubs)]
+    pub(super) rig_request: Option<Tgi>,
+    pub(super) elevation: f32,
+    pub(super) script_class: Option<Arc<str>>,
     pub(super) tree: Option<Box<super::route_candidates::Tree>>,
     /// Present when the placement has an Animation component.
     animation: Option<AnimationTracks>,
     /// Present when the placement has a Sim component; `None` inside is a null outfit key.
-    sim_outfit: Option<Option<Tgi>>,
+    pub(super) sim_outfit: Option<Option<Tgi>>,
+    pub(super) transfer: Option<Box<super::inventory::Extras>>,
     /// Kept independently of the active outfit, including across save/load.
-    delayed_outfit: Option<Tgi>,
+    pub(super) delayed_outfit: Option<Tgi>,
 }
 
 impl SavedComponents {
+    // Component constructors run first. The copy only imports the rig's
+    // two creation options, the active Sim outfit and static resources.
+    pub(super) fn copy_for_clone(&self) -> Self {
+        let mut fresh = Self {
+            elevation: self.elevation,
+            #[cfg(native_stubs)]
+            rig_request: self.rig_request,
+            tree: self.tree.clone(),
+            transfer: self.transfer.clone(),
+            sim_outfit: self.sim_outfit,
+            ..Self::created_object(self.animation.is_some())
+        };
+        if let Some(flags) = self.animation_flags() {
+            fresh.apply_animation_options(
+                flags & RUNS_IN_REALTIME != 0,
+                flags & SIM_POSE_PROCESSING != 0,
+            );
+        }
+        fresh
+    }
+
     pub(super) fn created_object(animation: bool) -> Self {
         Self {
             animation: animation.then(AnimationTracks::default),
@@ -129,6 +166,11 @@ impl SavedComponents {
             }),
             sim_outfit: object.sim_component.then_some(object.sim_outfit),
             delayed_outfit: object.delayed_outfit,
+            elevation: object.elevation,
+            #[cfg(native_stubs)]
+            rig_request: None,
+            script_class: object.script_class.clone(),
+            transfer: object.transfer.clone(),
             tree: object
                 .plants
                 .as_ref()
@@ -175,9 +217,10 @@ impl SavedComponents {
                 priority,
                 speed,
                 ticket,
+                flags,
                 ..
             } => {
-                return tracks.start_sacs(clip, priority, speed, ticket);
+                return tracks.start_sacs(clip, priority, speed, flags, ticket);
             }
         }
         true
@@ -218,10 +261,21 @@ impl SavedComponents {
         self.animation.as_ref().map(|tracks| tracks.flags)
     }
 
+    #[cfg(native_stubs)]
+    pub(super) fn reset_bind_pose(&mut self) {
+        if let Some(tracks) = self.animation.as_mut() {
+            tracks.bind_pose = true;
+        }
+    }
+
     pub(super) fn samples(&self) -> Option<Arc<[SimSampleV1]>> {
-        self.animation
-            .as_ref()
-            .map(|tracks| Arc::clone(&tracks.samples))
+        self.animation.as_ref().map(|tracks| {
+            if tracks.bind_pose {
+                Arc::default()
+            } else {
+                Arc::clone(&tracks.samples)
+            }
+        })
     }
 
     #[cfg(native_stubs)]
@@ -272,6 +326,15 @@ fn with_components<R>(guid: u64, read: impl FnOnce(&mut SavedComponents) -> R) -
         Some(components) => Known::Saved(read(components)),
         None => Known::Unmodelled,
     }
+}
+
+pub(crate) fn measure_displacement(id: u64, bytes: [u8; 16]) -> [f32; 3] {
+    let component = with_components(id, |c| c.has_animation_component());
+    if !matches!(component, Known::Saved(true)) {
+        return [0.; 3];
+    }
+    // Resource resolution is outside READERS and does not install a track.
+    super::route_animation::displacement(key_from_bytes(bytes)).unwrap_or([0.; 3])
 }
 
 /// `Animation_HasAnimation`: a present controller on the track with this priority.
@@ -327,6 +390,52 @@ pub(crate) fn force_discontinuous_on_parenting(guid: u64, enabled: bool) {
     });
     if matches!(known, Known::Unmodelled) {
         record_unimplemented("Animation_EnableDisableForceDiscontinuousOnParenting");
+    }
+}
+
+/// Disabling this evaluator sets the negative bit in Animation, independently
+/// of the adjacent parenting and diving options.
+pub(crate) fn large_animal_node(guid: u64, enabled: bool) {
+    let Ok(mut readers) = READERS.lock() else {
+        return;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return;
+    };
+    if let Some(anim) = reader
+        .components
+        .get_mut(&guid)
+        .and_then(SavedComponents::animation_mut)
+    {
+        anim.set_flag(LARGE_ANIMAL_OFF, !enabled);
+    }
+}
+
+/// Reset the skeleton without cancelling a controller or its pending
+/// completion. The variant with rotation also levels the Transform, even
+/// when the object has no Animation component.
+pub(crate) fn reset_bind_pose(guid: u64, level: bool) {
+    let Ok(mut readers) = READERS.lock() else {
+        return;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return;
+    };
+    let Some(handle) = reader.world.handle_for_guid(guid) else {
+        return;
+    };
+    if level
+        && reader
+            .world
+            .get(handle)
+            .is_some_and(|o| o.transform.is_some())
+        && super::motion::level_pose(reader, guid).is_none()
+    {
+        super::record_unimplemented_in(reader, "World_ObjectResetBindPoseWithRotation");
+    }
+    if let Some(c) = reader.components.get_mut(&guid) {
+        c.reset_bind_pose();
+        super::slot_links::refresh_owner(reader, guid);
     }
 }
 
@@ -642,12 +751,16 @@ pub(crate) enum LotText {
     /// The localized name, or its key when the locale has no string for it.
     Name,
     NameKey,
+    Description,
+    DescriptionKey,
+    Address,
     AddressKey,
 }
 
 /// 64-bit FNV-1 over the lowercase UTF-16 units of a localization key.
-pub(crate) fn localization_hash(key: &str) -> u64 {
-    key.encode_utf16()
+pub(super) fn localization_hash(key: &[u16]) -> u64 {
+    key.iter()
+        .copied()
         .fold(0xcbf2_9ce4_8422_2325_u64, |hash, unit| {
             let lower = char::from_u32(u32::from(unit))
                 .filter(char::is_ascii_uppercase)
@@ -656,48 +769,69 @@ pub(crate) fn localization_hash(key: &str) -> u64 {
         })
 }
 
-/// Text of a lot, or `None` for an unknown lot.
-pub(crate) fn lot_text(lot: u64, text: LotText) -> Option<String> {
-    let entry = match text {
-        LotText::Name => "World_GetLotName",
-        LotText::NameKey => "World_GetLotNameKey",
-        LotText::AddressKey => "World_GetLotAddressKey",
-    };
+/// An unknown lot has no value. Keep it distinct from an unreadable descriptor
+/// of a known lot so each query can report the latter under its own name.
+fn known_lot_value<T>(
+    lot: u64,
+    read: impl FnOnce(&oh_dbpf::Package, u64) -> anyhow::Result<T>,
+) -> Option<Option<T>> {
     let known = READERS
         .lock()
         .ok()?
         .active
         .as_ref()
         .is_some_and(|reader| reader.lot_ids.contains(&lot));
-    if !known {
-        return None;
-    }
-    let keys = crate::save_resource_scope::active_package()
-        .ok()
-        .flatten()
-        .and_then(|package| crate::save_handles::lot_text_keys(&package, lot).ok());
-    let Some([name, _, address]) = keys else {
-        record_unimplemented(entry);
-        return None;
-    };
-    Some(match text {
-        LotText::NameKey => name,
-        LotText::AddressKey => address,
-        LotText::Name if name.is_empty() => name,
-        LotText::Name => match localized(localization_hash(&name)) {
-            Some(Some(localized)) => localized,
-            Some(None) => name,
-            None => {
-                record_unimplemented(entry);
-                name
-            }
-        },
+    known.then(|| {
+        crate::save_resource_scope::active_package()
+            .ok()
+            .flatten()
+            .and_then(|package| read(&package, lot).ok())
     })
+}
+
+/// Text of a lot, or `None` for an unknown lot.
+pub(crate) fn lot_text(lot: u64, text: LotText) -> Option<Vec<u16>> {
+    let (index, translate, entry) = match text {
+        LotText::Name => (0, true, "World_GetLotName"),
+        LotText::NameKey => (0, false, "World_GetLotNameKey"),
+        LotText::Description => (1, true, "World_GetLotDescription"),
+        LotText::DescriptionKey => (1, false, "World_GetLotDescriptionKey"),
+        LotText::Address => (2, true, "World_GetLotAddress"),
+        LotText::AddressKey => (2, false, "World_GetLotAddressKey"),
+    };
+    let (hash, units) = if let Some(value) = super::lot_state::text(lot, index) {
+        value
+    } else {
+        let Some(keys) = known_lot_value(lot, crate::save_handles::lot_text_keys)? else {
+            record_unimplemented(entry);
+            return None;
+        };
+        let (hash, value) = &keys[index];
+        (*hash, value.encode_utf16().collect())
+    };
+    if translate && !units.is_empty() {
+        match localized(hash) {
+            Some(Some(value)) => return Some(value.encode_utf16().collect()),
+            Some(None) => {}
+            None => record_unimplemented(entry),
+        }
+    }
+    Some(units)
+}
+
+/// The native query returns the stored float directly, or zero for an unknown lot.
+pub(crate) fn lot_beautiful_vista(lot: u64) -> f32 {
+    super::lot_state::kind(lot, "World_GetLotBeautifulVistaBuf", |kind| {
+        kind.beautiful_vista
+    })
+    .flatten()
+    .unwrap_or_default()
 }
 
 /// Which descriptor value a lot query returns.
 #[derive(Clone, Copy)]
 pub(crate) enum LotKindQuery {
+    Class,
     ResidentialSubtype,
     CommercialSubtype,
     BuildBuyEnabled,
@@ -709,56 +843,31 @@ pub(crate) enum LotKindQuery {
 /// which defaults to enabled.
 pub(crate) fn lot_kind(lot: u64, query: LotKindQuery) -> u32 {
     let entry = match query {
+        LotKindQuery::Class => "World_GetLotType",
         LotKindQuery::ResidentialSubtype => "World_GetResidentialLotSubType",
         LotKindQuery::CommercialSubtype => "World_GetCommercialLotSubType",
         LotKindQuery::BuildBuyEnabled => "World_GetLotBuildBuyEnabledFlag",
         LotKindQuery::Houseboat => "World_IsHouseboatLotImpl",
     };
-    let known = READERS
-        .lock()
-        .ok()
-        .and_then(|readers| {
-            readers
-                .active
-                .as_ref()
-                .map(|reader| reader.lot_ids.contains(&lot))
-        })
-        .unwrap_or(false);
-    if !known {
-        return u32::from(matches!(query, LotKindQuery::BuildBuyEnabled));
-    }
-    let kind = crate::save_resource_scope::active_package()
-        .ok()
-        .flatten()
-        .and_then(|package| crate::save_handles::lot_kind(&package, lot).ok());
-    let Some(kind) = kind else {
-        record_unimplemented(entry);
-        return 0;
-    };
-    match query {
+    super::lot_state::kind(lot, entry, |kind| match query {
+        LotKindQuery::Class => kind.class,
         LotKindQuery::ResidentialSubtype if kind.class == 0 => kind.subtype,
         LotKindQuery::CommercialSubtype if kind.class == 1 => kind.subtype,
         LotKindQuery::ResidentialSubtype | LotKindQuery::CommercialSubtype => 0,
         LotKindQuery::BuildBuyEnabled => u32::from(kind.build_buy_enabled),
         LotKindQuery::Houseboat => u32::from(kind.houseboat),
-    }
+    })
+    .unwrap_or(Some(u32::from(matches!(
+        query,
+        LotKindQuery::BuildBuyEnabled
+    ))))
+    .unwrap_or_default()
 }
 
 /// The frame of a known lot; `None` for an unknown lot, `Some(None)` when its
 /// descriptor cannot be read.
 fn known_lot_frame(lot: u64) -> Option<Option<(NativeGroupFrame, [u32; 2])>> {
-    let known = READERS
-        .lock()
-        .ok()?
-        .active
-        .as_ref()
-        .is_some_and(|reader| reader.lot_ids.contains(&lot));
-    known.then(|| {
-        crate::save_resource_scope::active_package()
-            .ok()
-            .flatten()
-            .and_then(|package| crate::save_handles::lot_frame(&package, lot).ok())
-    })
+    known_lot_value(lot, crate::save_handles::lot_frame)
 }
 
 /// Converts lot-local X/Z to world X/Z. Round the sine and cosine of the
@@ -868,7 +977,7 @@ pub(crate) fn lot_save_file_name(lot: u64) -> *const u16 {
 }
 
 /// Looks a key up in the game's locale; `None` when the tables cannot be loaded.
-fn localized(key: u64) -> Option<Option<String>> {
+pub(crate) fn localized(key: u64) -> Option<Option<String>> {
     static STRINGS: OnceLock<Option<oh_assets::catalog::Localization>> = OnceLock::new();
     let strings = STRINGS.get_or_init(|| {
         let locale = oh_formats::stbl::locale_id(&crate::game_locale::configured())?;
@@ -884,10 +993,9 @@ fn localized(key: u64) -> Option<Option<String>> {
 
 /// Returns a lot text as a Mono-owned wide string, or null.
 pub(crate) fn lot_text_string(lot: u64, text: LotText) -> *mut c_void {
-    let Some(value) = lot_text(lot, text) else {
+    let Some(units) = lot_text(lot, text) else {
         return std::ptr::null_mut();
     };
-    let units = value.encode_utf16().collect::<Vec<_>>();
     crate::resources::task_string(&units, 0u16).map_or(std::ptr::null_mut(), |value| value.cast())
 }
 
@@ -918,6 +1026,81 @@ mod tests {
             transform: None,
         }))?;
         SavedNativeReader::mount(objects, [], vec![], 13, vec![], Default::default(), None)
+    }
+
+    #[test]
+    #[ignore = "requires the Aurora Skies P01 saved world"]
+    fn mounted_world_returns_the_original_vista_of_each_lot() -> anyhow::Result<()> {
+        use anyhow::Context;
+        use oh_formats::{lot, types};
+
+        let _serial = TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let path =
+            std::env::var_os("OPENHOOD_TEST_SAVE_WORLD").context("missing P01 save world")?;
+        let package = Arc::new(oh_dbpf::Package::open(std::path::PathBuf::from(path))?);
+        let _world = crate::save_resource_scope::mount_saved_world(package.clone(), None, None)?;
+        let _mounted = mount([])?;
+        let mut positive = false;
+        for entry in package
+            .entries()
+            .iter()
+            .filter(|entry| entry.tgi.type_id == types::LDES && entry.tgi.group == 0)
+        {
+            let id = entry.tgi.instance;
+            let data = package.read(entry)?;
+            let description = lot::parse_description(&data)?;
+            let expected = description.beautiful_vista;
+            READERS
+                .lock()
+                .unwrap()
+                .active
+                .as_mut()
+                .unwrap()
+                .lot_ids
+                .insert(id);
+            assert_eq!(lot_beautiful_vista(id), expected);
+            assert_eq!(
+                super::super::lot_state::additional(id).to_bits(),
+                description.additional_property_value.to_bits()
+            );
+            positive |= expected > 0.0;
+        }
+        assert!(positive);
+        Ok(())
+    }
+
+    #[test]
+    fn speedtree_count_distinguishes_unknown_and_non_tree_owners() -> anyhow::Result<()> {
+        use crate::saved_native_reader::plant_bounds::tree_count;
+        let _serial = TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mounted = mount([31])?;
+        assert_eq!(tree_count(30), 0);
+        assert_eq!(tree_count(31), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_lots_have_no_vista_text_or_frame_but_allow_build_buy() -> anyhow::Result<()> {
+        let _serial = TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mounted = mount([])?;
+        let lot = 0x1_0000_0009;
+        assert_eq!(lot_beautiful_vista(lot), 0.0);
+        assert_eq!(lot_text(lot, LotText::Name), None);
+        assert_eq!(lot_text(lot, LotText::DescriptionKey), None);
+        super::super::lot_state::set_name(lot, true, Some(vec![3]));
+        assert_eq!(lot_text(lot, LotText::Description), None);
+        assert!(known_lot_frame(lot).is_none());
+        assert_eq!(lot_kind(lot, LotKindQuery::BuildBuyEnabled), 1);
+        assert_eq!(lot_kind(lot, LotKindQuery::Class), 0);
+        super::super::lot_state::set_class(lot, 1);
+        assert_eq!(lot_kind(lot, LotKindQuery::Class), 0);
+        Ok(())
     }
 
     #[test]
@@ -984,6 +1167,58 @@ mod tests {
         assert!(on_roof(at(0x32)));
         assert!(!on_roof(at(0x92)));
         assert!(!on_roof(None));
+    }
+
+    #[cfg(native_stubs)]
+    #[test]
+    fn reset_entries_leave_the_controller_and_other_flags_intact() -> anyhow::Result<()> {
+        let _serial = TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mounted = mount([11, 12])?;
+        {
+            let mut readers = READERS.lock().unwrap();
+            let state = &mut readers.active.as_mut().unwrap().components;
+            state.insert(11, SavedComponents::created_object(true));
+            state.insert(12, SavedComponents::created_object(false));
+        }
+        play_pose(11, 7, [1; 16]);
+        large_animal_node(11, false);
+        large_animal_node(12, false);
+        reset_bind_pose(11, true);
+        reset_bind_pose(12, false);
+        assert_eq!(has_animation(11, 7), 1);
+        let inspect = || {
+            let readers = READERS.lock().unwrap();
+            let state = &readers.active.as_ref().unwrap().components;
+            assert_eq!(state[&12].animation_flags(), None);
+            (
+                state[&11].animation_flags(),
+                state[&11].samples().unwrap().len(),
+            )
+        };
+        assert_eq!(inspect(), (Some(8 | LARGE_ANIMAL_OFF), 0));
+        large_animal_node(11, true);
+        reset_bind_pose(99, true);
+        assert_eq!(inspect(), (Some(8), 0));
+        assert!(mounted.unsupported_calls()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_bind_pose_reset_retains_the_controller_for_the_next_update() {
+        let mut actor = SavedComponents::created_object(true);
+        actor
+            .animation_mut()
+            .unwrap()
+            .hold(5, key_from_bytes([1; 16]));
+        let initial = actor.samples().unwrap();
+        assert_eq!(initial.len(), 1);
+        actor.reset_bind_pose();
+        assert!(actor.samples().unwrap().is_empty());
+        assert!(actor.animation_mut().unwrap().has(5));
+        actor.animation_mut().unwrap().advance(0.125);
+        assert_eq!(actor.samples(), Some(initial));
     }
 
     #[test]
@@ -1080,6 +1315,28 @@ mod tests {
     }
 
     #[test]
+    fn clone_does_not_inherit_tracks_or_deferred_swaps() {
+        let outfit = key_from_bytes([8; 16]);
+        let mut source = SavedComponents::created_sim(outfit, true);
+        source.apply_animation_options(true, true);
+        source.set_look_ats_hidden(true);
+        source
+            .animation_mut()
+            .unwrap()
+            .hold(17, key_from_bytes([9; 16]));
+        source.delayed_outfit = Some(key_from_bytes([7; 16]));
+        let copy = source.copy_for_clone();
+        assert_eq!(copy.sim_outfit, Some(Some(outfit)));
+        assert_eq!(copy.delayed_outfit, None);
+        assert_eq!(
+            copy.animation_flags(),
+            Some(8 | RUNS_IN_REALTIME | SIM_POSE_PROCESSING)
+        );
+        assert!(!copy.has_pose());
+        assert!(source.has_pose());
+    }
+
+    #[test]
     fn look_at_visibility_only_changes_bit_thirteen_of_an_existing_animation() {
         let mut object = SavedComponents::default();
         object.set_look_ats_hidden(true);
@@ -1132,13 +1389,48 @@ mod tests {
     }
 
     #[test]
+    fn changed_names_and_descriptions_preserve_utf16_and_empty_values() -> anyhow::Result<()> {
+        let _serial = TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mounted = mount([])?;
+        let id = 0x1_0000_0102;
+        READERS
+            .lock()
+            .unwrap()
+            .active
+            .as_mut()
+            .unwrap()
+            .lot_ids
+            .insert(id);
+        let write = super::super::lot_state::set_name;
+        write(id, false, Some(vec![0x41, 0xd800]));
+        write(id, true, Some(vec![0x42]));
+        assert_eq!(lot_text(id, LotText::NameKey), Some(vec![0x41, 0xd800]));
+        assert_eq!(lot_text(id, LotText::DescriptionKey), Some(vec![0x42]));
+        write(id, true, None);
+        assert_eq!(lot_text(id, LotText::Description), Some(Vec::new()));
+        write(id, false, Some(Vec::new()));
+        assert_eq!(lot_text(id, LotText::Name), Some(Vec::new()));
+        Ok(())
+    }
+
+    #[test]
     fn hashes_localization_keys_case_insensitively() {
         assert_eq!(
-            localization_hash("DOT08_World/Occupied/LotName:Lot12"),
+            localization_hash(
+                &"DOT08_World/Occupied/LotName:Lot12"
+                    .encode_utf16()
+                    .collect::<Vec<_>>()
+            ),
             0xa3bc_80f0_84ad_ab21
         );
         assert_eq!(
-            localization_hash("dot08_world/occupied/lotname:lot12"),
+            localization_hash(
+                &"dot08_world/occupied/lotname:lot12"
+                    .encode_utf16()
+                    .collect::<Vec<_>>()
+            ),
             0xa3bc_80f0_84ad_ab21
         );
     }

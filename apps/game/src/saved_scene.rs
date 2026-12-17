@@ -17,19 +17,24 @@ use oh_render::preview::{
 };
 use oh_scriptcore::{
     floor_marks::{VisitFloorMarksV1, VISIT_FLOOR_MARKS_V1},
-    lot_focus::{GetLotFocusV1, LotFocusV1, GET_LOT_FOCUS_SYMBOL_V1},
+    lot_focus::{
+        CopyRoofRisesV1, DrawLotRoofV1, GetDarkLotV1, GetLotFocusV1, LotFocusV1, RoofBuffersV1,
+        COPY_ROOF_RISES_SYMBOL_V1, DARK_LOT_SYMBOL_V1, DRAW_LOT_ROOF_SYMBOL_V1,
+        GET_LOT_FOCUS_SYMBOL_V1,
+    },
     lot_terrain::{CopyLotTerrainV1, COPY_LOT_TERRAIN_SYMBOL_V1},
+    lot_weather::{VisitLotWeatherV1, VISIT_LOT_WEATHER_V1},
     photo_frame::{SetPhotoProducerV1, SET_PHOTO_PRODUCER_V1},
     saved_camera::{
-        GetSavedCameraV2, GetWallCutawayFocusV1, SavedCameraFrame, SavedCameraView,
-        GET_SAVED_CAMERA_SYMBOL_V2, GET_WALL_CUTAWAY_FOCUS_SYMBOL_V1,
+        GetSavedCameraV4, GetWallCutawayFocusV1, SavedCameraProjection, SavedCameraView,
+        GET_SAVED_CAMERA_SYMBOL_V4, GET_WALL_CUTAWAY_FOCUS_SYMBOL_V1,
     },
     ui_frame::{SetDisplayModeV1, SET_DISPLAY_MODE_SYMBOL_V1},
     SavedLotSelection,
 };
 use oh_ui::lot_data::{
     structures::{BuildingView, RoofVisibility},
-    viewer::{open_lot_with_install, LotFrameOptions, LotFrameStatus, LotParticles, OpenLot},
+    viewer::{open_lot_with_edits, LotFrameOptions, LotFrameStatus, LotParticles, OpenLot},
 };
 use oh_world::lot_detail::{
     Components, Poll, Registry as LotDetails, Request as DetailRequest, Status, OBJECT, SIM,
@@ -40,14 +45,24 @@ const ASSET_BUDGET: usize = 256 * 1024 * 1024;
 
 mod clocks;
 mod created_models;
+mod debug_lines;
+mod export_portrait;
 mod floor_marks;
 mod hud;
+mod lot_build;
+mod lot_edits;
+mod lot_thumbnail;
 mod materials;
+mod media;
 mod particles;
 mod photo;
 mod photo_queue;
 mod pick;
+mod recording;
+mod screen_effect;
 mod sims;
+pub(super) mod startup_thumbnails;
+mod weather;
 mod window;
 
 pub(super) use window::{LiveWindow, WindowDriver};
@@ -88,26 +103,80 @@ pub(crate) fn synthetic_submissions(library: &Path, count: usize) -> Result<()> 
 
 #[derive(Clone, Copy)]
 struct LiveSceneSources {
+    media: oh_scriptcore::model_frame::media::VisitSceneMediaV1,
+    compositor_revision: extern "system" fn(u64) -> u64,
+    coverage_epoch: extern "system" fn() -> u64,
+    publish_coverage: unsafe extern "system" fn(u64, *const u64, usize),
     scene_draw: extern "system" fn() -> i32,
+    debug_lines: oh_scriptcore::debug_frame::VisitDebugFrameV1,
+    present_recording: oh_scriptcore::recording_frame::PresentSceneV1,
+    scene_settings: oh_scriptcore::ui_frame::GetSceneSettingsV1,
     sims: sims::Source,
-    heads: oh_scriptcore::sim_frame::VisitUiSimFrameV1,
+    pool_surface: oh_scriptcore::sim_frame::GetPoolSurfaceV1,
+    heads: sims::private::Source,
     created_models: oh_scriptcore::model_frame::VisitModelFrameV2,
+    tool_model: extern "system" fn() -> u64,
     slot_models: oh_scriptcore::model_frame::VisitSlotModelsV1,
     particle_jet: oh_scriptcore::model_frame::GetParticleJetV1,
     floor_marks: VisitFloorMarksV1,
     particles: particles::Source,
     pick: pick::Source,
     focus: GetLotFocusV1,
+    lot_edits: oh_scriptcore::lot_terrain::VisitLotEditsV1,
+    dark_lot: GetDarkLotV1,
+    draw_roof: DrawLotRoofV1,
+    roof_rises: CopyRoofRisesV1,
+    weather: VisitLotWeatherV1,
     terrain: CopyLotTerrainV1,
+    build: oh_scriptcore::lot_build::VisitBuildV1,
     clocks: oh_scriptcore::clock_frame::VisitClockFrameV1,
-    materials: oh_scriptcore::model_frame::materials::VisitObjectMaterialsV1,
-    camera: GetSavedCameraV2,
+    positions: oh_scriptcore::clock_frame::VisitPositionFrameV1,
+    materials: materials::Source,
+    camera: GetSavedCameraV4,
     photo_trace: oh_scriptcore::photo_frame::TracePhotoV1,
     wall_focus: GetWallCutawayFocusV1,
     submission: Option<SubmissionMarker>,
 }
 
 impl LiveSceneSources {
+    /// Apply the same live structural revisions to the viewport and to a
+    /// temporary lot used for all views of a thumbnail request.
+    fn refresh_structure(
+        &self,
+        lot: &mut OpenLot,
+        lot_id: u64,
+        (device, queue, preview): (&wgpu::Device, &wgpu::Queue, &PreviewRenderer),
+    ) -> Result<()> {
+        lot.refresh_build(device, queue, preview, |previous| {
+            lot_build::read(self.build, lot_id, previous)
+        })?;
+        lot.refresh_finishes(
+            (device, queue, preview),
+            |previous| self.materials.surfaces(lot_id, previous),
+            |key| self.materials.design_image(key),
+        )?;
+        lot.refresh_roofs(device, |previous, ids, rises, curve, tiles, erased| {
+            let target = RoofBuffersV1 {
+                count: ids.len(),
+                ids: ids.as_ptr(),
+                rises: rises.as_mut_ptr(),
+                curve,
+                floor_count: tiles.len(),
+                floor_tiles: tiles.as_ptr(),
+                erased: erased.as_mut_ptr(),
+            };
+            // SAFETY: each pair of slices has the same length and
+            // remains borrowed while the matching live DLL is loaded.
+            unsafe { (self.roof_rises)(lot_id, previous, &target) }
+        })?;
+        lot.refresh_terrain(device, |previous, [width, depth], vertices| {
+            // SAFETY: the renderer supplies one float per vertex, including
+            // the far row and column, and keeps the DLL loaded for the call.
+            unsafe { (self.terrain)(lot_id, previous, width, depth, vertices.as_mut_ptr()) }
+        })?;
+        Ok(())
+    }
+
     fn load(library: &libloading::Library) -> Result<Self> {
         let particles = particles::Source::load(library)?;
         // SAFETY: the versioned export returns one ParticleJetFrameV1 by value.
@@ -135,8 +204,15 @@ impl LiveSceneSources {
             )
         }
         .context("find the live clock frame visitor")?;
-        // SAFETY: the DLL's versioned camera export writes one SavedCameraFrame.
-        let camera = *unsafe { library.get::<GetSavedCameraV2>(GET_SAVED_CAMERA_SYMBOL_V2) }
+        // SAFETY: This is the corresponding synchronous position visitor.
+        let positions = *unsafe {
+            library.get::<oh_scriptcore::clock_frame::VisitPositionFrameV1>(
+                b"oh_saved_visit_position_frame_v1",
+            )
+        }
+        .context("find the live bone position visitor")?;
+        // SAFETY: the DLL's versioned camera export writes one SavedCameraProjection.
+        let camera = *unsafe { library.get::<GetSavedCameraV4>(GET_SAVED_CAMERA_SYMBOL_V4) }
             .context("find the active world camera")?;
         // SAFETY: the versioned export traces a borrowed batch in the active reader.
         let photo_trace = *unsafe {
@@ -160,17 +236,62 @@ impl LiveSceneSources {
         };
         Ok(Self {
             scene_draw,
+            debug_lines: debug_lines::load(library)?,
+            // SAFETY: the getter and publisher are versioned exports of the same DLL.
+            coverage_epoch: *unsafe { library.get(b"oh_coverage_epoch_v1\0") }?,
+            publish_coverage: *unsafe { library.get(b"oh_publish_coverage_v1\0") }?,
+            present_recording: recording::load_present(library)?,
+            // SAFETY: this export returns a fixed-size C struct by value.
+            scene_settings: *unsafe {
+                library.get::<oh_scriptcore::ui_frame::GetSceneSettingsV1>(b"oh_scene_settings_v1")
+            }
+            .context("find the live scene settings")?,
             sims: sims::load(library)?,
+            // SAFETY: the versioned symbol takes the node GUID and returns one float.
+            pool_surface: *unsafe {
+                library.get::<oh_scriptcore::sim_frame::GetPoolSurfaceV1>(
+                    oh_scriptcore::sim_frame::GET_POOL_SURFACE_V1,
+                )
+            }
+            .context("find the Sim pool clip plane")?,
             heads: sims::private::load(library)?,
+            // SAFETY: the scene library exposes a synchronous scalar query.
+            dark_lot: *unsafe { library.get::<GetDarkLotV1>(DARK_LOT_SYMBOL_V1) }
+                .context("find the lot ambient switch")?,
+            // SAFETY: the script host owns this synchronous per-lot query.
+            draw_roof: *unsafe { library.get::<DrawLotRoofV1>(DRAW_LOT_ROOF_SYMBOL_V1) }
+                .context("find the lot roof visibility switch")?,
+            roof_rises: *unsafe { library.get::<CopyRoofRisesV1>(COPY_ROOF_RISES_SYMBOL_V1) }
+                .context("find the live roof pitch getter")?,
+            // SAFETY: the weather visitor borrows plain records only during the callback.
+            weather: *unsafe { library.get::<VisitLotWeatherV1>(VISIT_LOT_WEATHER_V1) }
+                .context("find the live lot weather visitor")?,
             created_models: created_models::load(library)?,
+            // SAFETY: both versioned exports belong to the loaded world runtime.
+            media: *unsafe { library.get(b"oh_saved_visit_scene_media_v1\0") }?,
+            compositor_revision: *unsafe { library.get(b"oh_saved_lot_compositor_revision_v1\0") }?,
+            // SAFETY: the synchronous query returns the held model's GUID or zero.
+            tool_model: *unsafe { library.get(b"oh_saved_tool_model_v1") }
+                .context("find the held object query")?,
             slot_models: created_models::load_slots(library)?,
             particle_jet,
             floor_marks,
             particles,
             pick: pick::Source::load(library)?,
             focus,
+            // SAFETY: this versioned export visits borrowed lot resources synchronously.
+            lot_edits: *unsafe { library.get(oh_scriptcore::lot_terrain::VISIT_LOT_EDITS_V1) }
+                .context("find the live lot resource visitor")?,
             terrain,
+            // SAFETY: the synchronous callback copies the versioned opening rows.
+            build: *unsafe {
+                library.get::<oh_scriptcore::lot_build::VisitBuildV1>(
+                    oh_scriptcore::lot_build::VISIT_BUILD_V1,
+                )
+            }
+            .context("find the live lot geometry visitor")?,
             clocks,
+            positions,
             materials: materials::load(library)?,
             camera,
             photo_trace,
@@ -189,8 +310,8 @@ impl LiveSceneSources {
         }
     }
 
-    fn applied_camera(self) -> Result<Option<SavedCameraFrame>> {
-        let mut frame = SavedCameraFrame::default();
+    fn applied_camera(self) -> Result<Option<SavedCameraProjection>> {
+        let mut frame = SavedCameraProjection::default();
         // SAFETY: the output lives through this synchronous call and the worker
         // is joined before the library containing the export can be released.
         match unsafe { (self.camera)(&mut frame) } {
@@ -228,12 +349,17 @@ static REQUESTS: Mutex<Option<SceneRequests>> = Mutex::new(None);
 
 /// Keeps the producer registered on the same native library that Mono imports.
 pub(super) struct SavedSceneBinding {
+    _lot_thumbnails: lot_thumbnail::Registration,
     setter: SetFrameProducer,
     set_photo: SetPhotoProducerV1,
+    set_tcc: oh_scriptcore::sim_frame::SetCasTexturesV1,
+    set_portrait: oh_scriptcore::thumbnail_frame::SetPortraitProducerV1,
+    set_group_portrait: oh_scriptcore::thumbnail_frame::SetGroupPortraitProducerV1,
     set_display: SetDisplayModeV1,
     detail_status_setter: SetSceneMonitor,
     detail_priority_setter: SetLotDetailCallback,
     _worker: SavedSceneWorker,
+    _recording: recording::Binding,
     // Join the worker before releasing its native function pointers.
     library: Arc<libloading::Library>,
 }
@@ -287,6 +413,24 @@ impl SavedSceneBinding {
         // SAFETY: This registration function belongs to the same native library.
         let set_photo = *unsafe { library.get::<SetPhotoProducerV1>(SET_PHOTO_PRODUCER_V1) }
             .context("find the memory photo registration export")?;
+        use oh_scriptcore::sim_frame::{SetCasTexturesV1, SET_CAS_TEXTURES_V1};
+        // SAFETY: Shared registration ABI. The worker is joined before library unload.
+        let set_tcc = *unsafe { library.get::<SetCasTexturesV1>(SET_CAS_TEXTURES_V1) }
+            .context("find the CAS texture registration export")?;
+        use oh_scriptcore::thumbnail_frame::{SetPortraitProducerV1, SET_PORTRAIT_PRODUCER_V1};
+        // SAFETY: Shared registration ABI. The worker is joined before library unload.
+        let set_portrait =
+            *unsafe { library.get::<SetPortraitProducerV1>(SET_PORTRAIT_PRODUCER_V1) }
+                .context("find the outfit portrait registration export")?;
+        use oh_scriptcore::thumbnail_frame::{
+            SetGroupPortraitProducerV1, SET_GROUP_PORTRAIT_PRODUCER_V1,
+        };
+        // SAFETY: Both sides use the same versioned request and visitor ABI.
+        let set_group_portrait =
+            *unsafe { library.get::<SetGroupPortraitProducerV1>(SET_GROUP_PORTRAIT_PRODUCER_V1) }
+                .context("find the group portrait registration export")?;
+        let recording = recording::Binding::attach(&library)?;
+        let lot_thumbnails = lot_thumbnail::Registration::attach(&library)?;
         let worker = SavedSceneWorker::start(game, save, Some(sources), spatial_readiness)?;
         let mut requests = REQUESTS
             .lock()
@@ -318,16 +462,48 @@ impl SavedSceneBinding {
             requests.take();
             anyhow::bail!("native library rejected memory photo registration");
         }
+        if set_tcc(Some(sims::tcc::produce)) != 1 {
+            set_photo(None);
+            (detail_priority_setter)(None);
+            (detail_status_setter)(None);
+            (setter)(None);
+            requests.take();
+            anyhow::bail!("native library rejected CAS texture registration");
+        }
+        if set_portrait(Some(export_portrait::produce)) != 1 {
+            set_tcc(None);
+            set_photo(None);
+            (detail_priority_setter)(None);
+            (detail_status_setter)(None);
+            (setter)(None);
+            requests.take();
+            anyhow::bail!("native library rejected outfit portrait registration");
+        }
+        if set_group_portrait(Some(sims::portrait::group::produce)) != 1 {
+            set_portrait(None);
+            set_tcc(None);
+            set_photo(None);
+            (detail_priority_setter)(None);
+            (detail_status_setter)(None);
+            (setter)(None);
+            requests.take();
+            anyhow::bail!("native library rejected group portrait registration");
+        }
         // The offscreen texture has no presentation clock or fullscreen surface.
         set_display(FRAME_SIZE[0], FRAME_SIZE[1], 0, 0);
         Ok(Self {
+            _lot_thumbnails: lot_thumbnails,
             setter,
             set_photo,
+            set_tcc,
+            set_portrait,
+            set_group_portrait,
             set_display,
             detail_status_setter,
             detail_priority_setter,
             library: Arc::new(library),
             _worker: worker,
+            _recording: recording,
         })
     }
 }
@@ -335,6 +511,9 @@ impl SavedSceneBinding {
 impl Drop for SavedSceneBinding {
     fn drop(&mut self) {
         // Unregister waits until any native frame callback has returned.
+        (self.set_group_portrait)(None);
+        (self.set_portrait)(None);
+        (self.set_tcc)(None);
         (self.set_photo)(None);
         (self.setter)(None);
         (self.set_display)(0, 0, 0, 0);
@@ -445,7 +624,14 @@ struct FrameRequest {
 
 enum SceneRequest {
     Frame(FrameRequest),
+    LotThumbnail(
+        oh_scriptcore::lot_thumbnail_frame::LotThumbnailV1,
+        Sender<Result<Vec<u8>>>,
+    ),
+    CasTextures(sims::tcc::Request),
     Portrait(sims::portrait::Request, Sender<Result<Vec<u8>>>),
+    GroupPortrait(sims::portrait::group::Request, Sender<Result<Vec<u8>>>),
+    ExportPortrait(export_portrait::Request, Sender<Result<Vec<u8>>>),
     Photo(photo_queue::Request, Sender<Result<Vec<u8>>>),
     Window(
         hud::Source,
@@ -518,6 +704,16 @@ impl SavedSceneWorker {
                 )
             })
             .collect();
+        Self::start_with_lots(game, live, spatial_readiness, active_lot, selections)
+    }
+
+    fn start_with_lots(
+        game: &Path,
+        live: Option<LiveSceneSources>,
+        spatial_readiness: LotSpatialReadiness,
+        active_lot: u64,
+        selections: BTreeMap<u64, SavedLotSelection>,
+    ) -> Result<Self> {
         let details = Arc::new(Mutex::new(LotDetails::new(
             selections.keys().copied(),
             active_lot,
@@ -529,6 +725,9 @@ impl SavedSceneWorker {
             .name("saved-lot-renderer".to_owned())
             .spawn(move || {
                 let mut renderer = None;
+                let mut thumbnail = lot_thumbnail::Snapshot::default();
+                let mut portrait_filters=export_portrait::Filters::default();
+                let mut gallery = startup_thumbnails::Assets::default();
                 for message in incoming {
                     match message {
                         SceneRequest::Window(source, camera, set_display, reply) => {
@@ -541,11 +740,51 @@ impl SavedSceneWorker {
                             });
                             let _ = reply.send(result);
                         }
+                        SceneRequest::LotThumbnail(frame, reply) => {
+                            let result = catch_unwind(AssertUnwindSafe(|| {
+                                let selection = selections.get(&frame.lot).context("unknown thumbnail lot")?;
+                                thumbnail.render(saved_renderer(&mut renderer)?, &game, selection, live, frame)
+                            })).unwrap_or_else(|_| Err(anyhow::anyhow!("lot thumbnail renderer panicked")));
+                            let _ = reply.send(result);
+                        }
+                        SceneRequest::CasTextures(request) => {
+                            request.execute(saved_renderer(&mut renderer), &game, active_lot);
+                        }
                         SceneRequest::Photo(request, reply) => {
                             let result = catch_unwind(AssertUnwindSafe(|| {
                                 let renderer = saved_renderer(&mut renderer)?;
                                 renderer.capture_photo(active_lot, request.style, &request.subjects, live.map(|source| source.photo_trace))
                             })).unwrap_or_else(|_| Err(anyhow::anyhow!("photo renderer panicked")));
+                            let _ = reply.send(result);
+                        }
+                        SceneRequest::GroupPortrait(request, reply) => {
+                            let result = catch_unwind(AssertUnwindSafe(|| {
+                                let renderer = saved_renderer(&mut renderer)?;
+                                let (assets, sims) = gallery.sources(&game, renderer.lots.get_mut(&active_lot)
+                                    .map(|(_, lot, sims)| (lot.character_assets(), sims)))?;
+                                let validation = renderer.device.push_error_scope(wgpu::ErrorFilter::Validation);
+                                let pixels = sims.group_portrait(request, assets.vfs(), (&renderer.device, &renderer.queue), &renderer.preview);
+                                if let Some(error) = pollster::block_on(validation.pop()) {
+                                    return Err(error).context("validate group portrait GPU work");
+                                }
+                                pixels
+                            })).unwrap_or_else(|_| Err(anyhow::anyhow!("group portrait renderer panicked")));
+                            let _ = reply.send(result);
+                        }
+                        SceneRequest::ExportPortrait(request, reply) => {
+                            let result = catch_unwind(AssertUnwindSafe(|| {
+                                let renderer = saved_renderer(&mut renderer)?;
+                                let (assets, sims) = gallery.sources(&game, renderer.lots.get_mut(&active_lot)
+                                    .map(|(_, lot, sims)| (lot.character_assets(), sims)))?;
+                                let validation = renderer.device.push_error_scope(wgpu::ErrorFilter::Validation);
+                                let pixels = sims.export_portrait(request.frame, &request.bytes, request.model.as_deref(), assets, (&renderer.device, &renderer.queue), &renderer.preview);
+                                if let Some(error) = pollster::block_on(validation.pop()) {
+                                    return Err(error).context("validate portrait GPU work");
+                                }
+                                let mut pixels=pixels?;
+                                portrait_filters.apply(&game, request.frame.technique,&mut pixels)?;
+                                Ok(pixels)
+                            })).unwrap_or_else(|_| Err(anyhow::anyhow!("portrait renderer panicked")));
                             let _ = reply.send(result);
                         }
                         SceneRequest::Portrait(request, reply) => {
@@ -807,8 +1046,11 @@ struct SavedSceneRenderer {
     queue: wgpu::Queue,
     preview: PreviewRenderer,
     renderer: SceneRenderer,
+    screen_effect: Option<Result<screen_effect::ScreenEffect, String>>,
     target: RenderTarget,
+    detail_target: Option<RenderTarget>,
     lots: BTreeMap<u64, (u64, OpenLot, sims::Scene)>,
+    compositor_revisions: BTreeMap<u64, u64>,
     live_shadows: Option<bool>,
     particles: particles::SceneParticles,
     frames: u64,
@@ -839,8 +1081,11 @@ impl SavedSceneRenderer {
             queue,
             preview,
             renderer,
+            screen_effect: None,
             target,
+            detail_target: None,
             lots: BTreeMap::new(),
+            compositor_revisions: BTreeMap::new(),
             live_shadows: None,
             particles: Default::default(),
             frames: 0,
@@ -855,16 +1100,30 @@ impl SavedSceneRenderer {
         live: Option<(LiveSceneSources, Option<f32>)>,
     ) -> Result<CompletedSavedFrame> {
         let lot_id = selection.key.instance;
-        if !matches!(self.lots.get(&lot_id), Some((current, ..)) if *current == revision) {
+        let weather = live
+            .map(|(sources, _)| weather::read(sources.weather, lot_id))
+            .transpose()?
+            .unwrap_or_default();
+        let environment = weather.environment;
+        // Finishes and object recipes share this lot's asset server. Rebind
+        // them together, leaving unrelated lots and their caches untouched.
+        let generation = live.map_or(0, |(sources, _)| (sources.compositor_revision)(lot_id));
+        if self.compositor_revisions.get(&lot_id) != Some(&generation)
+            || !matches!(self.lots.get(&lot_id), Some((current, lot, _)) if *current == revision && lot.shell_revision() == environment.shell_revision)
+        {
             let path = selection
                 .world
                 .to_str()
                 .context("saved world path is not Unicode")?;
             let preset = format!("world:{path}#{}", selection.key);
+            let edits = match live {
+                Some((sources, _)) => lot_edits::read(sources.lot_edits, lot_id)?,
+                None => Vec::new(),
+            };
             let validation = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-            let loaded = open_lot_with_install(
+            let loaded = open_lot_with_edits(
                 &preset,
-                &[],
+                (&[], edits),
                 (Some(game), None),
                 0,
                 ASSET_BUDGET,
@@ -880,8 +1139,12 @@ impl SavedSceneRenderer {
                     sims::Scene::default(),
                 ),
             );
+            self.compositor_revisions.insert(lot_id, generation);
         }
         let scene_visible = live.map_or(true, |(sources, _)| (sources.scene_draw)() != 0);
+        let settings = live
+            .map(|(sources, _)| (sources.scene_settings)())
+            .unwrap_or_default();
         let focus = match live {
             Some((sources, _)) => sources.lot_focus()?,
             None => None,
@@ -897,30 +1160,33 @@ impl SavedSceneRenderer {
             .map(|(sources, _)| created_models::read(sources.created_models, lot_id))
             .transpose()?
             .unwrap_or_default();
-        let poses = match live {
+        let mut poses = match live {
             Some((sources, Some(seconds))) => clocks::read(sources.clocks, lot_id, seconds)?,
             _ => Vec::new(),
         };
-        let bound = live
-            .map(|(sources, _)| materials::read(sources.materials, lot.material_owners()))
-            .transpose()?
-            .unwrap_or_default();
-        lot.set_object_materials(&bound);
-        lot.set_clock_poses(&poses);
-        lot.set_focus_visibility(focus.map_or(true, |state| {
-            state.visible(lot_id, lot.houseboat, focused_houseboat)
-        }));
         if let Some((sources, _)) = live {
-            lot.refresh_terrain(&self.device, |previous, [width, depth], vertices| {
-                // SAFETY: the renderer supplies one float per vertex, including
-                // the far row and column, and keeps the DLL loaded for the call.
-                unsafe { (sources.terrain)(lot_id, previous, width, depth, vertices.as_mut_ptr()) }
-            })?;
+            clocks::positions(sources.positions, lot_id, &mut poses)?;
+        }
+        lot.set_clock_poses(&poses);
+        lot.set_weather(weather);
+        lot.set_focus_visibility(
+            environment.force_visibility != 0
+                || focus.map_or(true, |state| {
+                    state.visible(lot_id, lot.houseboat, focused_houseboat)
+                }),
+        );
+        if let Some((sources, _)) = live {
+            lot.set_dark_lot((sources.dark_lot)(lot_id) != 0);
+            sources.refresh_structure(lot, lot_id, (&self.device, &self.queue, &self.preview))?;
         }
         let frame = match live {
             Some((sources, Some(_))) => sources.applied_camera()?,
             _ => None,
         };
+        let cas = frame.is_some_and(|frame| frame.cas != 0);
+        if cas {
+            lot.set_focus_visibility(true);
+        }
         let mut viewport = self
             .window
             .as_ref()
@@ -939,6 +1205,7 @@ impl SavedSceneRenderer {
             _ => None,
         };
         let validation = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        sims.pool_surface = live.map(|(sources, _)| sources.pool_surface);
         let focus = sims.prepare(
             live.map(|(sources, _)| sources.sims),
             lot_id,
@@ -964,6 +1231,25 @@ impl SavedSceneRenderer {
         slots.retain(|slot| sims.particle_anchors.contains_key(&slot.actor));
         lot.set_slot_models(&self.device, &self.preview, &slots, &mut created)?;
         lot.set_created_models(&self.device, &created)?;
+        if let Some((sources, _)) = live {
+            media::publish(sources.media, lot, &created)?;
+        }
+        lot.set_tool_model(live.map_or(0, |(sources, _)| (sources.tool_model)()));
+        let (bound, overlays) = live
+            .map(|(sources, _)| sources.materials.snapshot(lot.material_owners(), &created))
+            .transpose()?
+            .unwrap_or_default();
+        lot.set_design_images(&bound, |key| match live {
+            Some((sources, _)) => sources.materials.design_image(key),
+            None => Ok(None),
+        })?;
+        lot.set_object_materials(&bound);
+        lot.set_object_overlays(&overlays);
+        let suppressed = live
+            .map(|(sources, _)| sources.materials.suppressed(lot.material_owners()))
+            .transpose()?
+            .unwrap_or_default();
+        lot.set_suppressed_models(&suppressed);
         let jet_rate = |guid| {
             let jet = live.map_or_else(Default::default, |(sources, _)| {
                 (sources.particle_jet)(guid)
@@ -975,17 +1261,35 @@ impl SavedSceneRenderer {
                 .transpose()?
                 .unwrap_or_default(),
         )?;
+        let has_ui = viewport.is_some();
         let (target, camera, view) = if let Some(viewport) = &mut viewport {
             viewport.prepare(lot, frame, focus)?
         } else {
             let camera = match frame {
+                Some(frame) if cas => window::cas_camera(lot, frame, self.target.size)?,
                 Some(frame) => lot
-                    .view_from_world_pose(frame.pose.eye, frame.pose.target, self.target.size)?
-                    .with_projection_offset(frame.projection_offset)?,
+                    .view_from_world_lens(
+                        frame.optics.pose.eye,
+                        frame.optics.pose.target,
+                        self.target.size,
+                        frame.optics.lens(),
+                    )?
+                    .with_projection_offset(frame.optics.projection_offset)?,
                 None => lot.start.view(self.target.size)?,
             };
-            (&self.target, camera, BuildingView::Exterior)
+            // Untimed detail scans must not overwrite the last displayed
+            // offscreen texture while a scripted image request is pending.
+            let target = if matches!(live, Some((_, Some(_)))) {
+                &self.target
+            } else {
+                &*self
+                    .detail_target
+                    .get_or_insert_with(|| RenderTarget::new(&self.device, FRAME_SIZE))
+            };
+            (target, camera, BuildingView::Exterior)
         };
+        let camera = lot.weather_camera(camera)?;
+        let view = lot.weather_view(view);
         let wall_focus = live.and_then(|(sources, _)| {
             cutaway_point(
                 view,
@@ -1002,42 +1306,101 @@ impl SavedSceneRenderer {
             };
             oh_assets::camera_profile::render_shadows_enabled(game, Path::new(&user))
         });
-        let particle_pass = match live {
+        let particle_pass = match live.filter(|_| !cas) {
             Some((sources, _world_seconds)) => self.particles.prepare(
                 sources.particles,
                 lot_id,
-                (lot, &sims.particle_anchors),
+                (lot, sims),
                 &camera,
                 light,
-                (&self.device, &self.queue),
+                (&self.device, &self.queue, &self.preview),
             )?,
             None => None,
         };
         lot.set_pick_cursor(pick.as_ref().map(|request| request.uv));
+        let coverage = live.and_then(|(sources, _)| {
+            let epoch = (sources.coverage_epoch)();
+            (epoch != 0).then_some((epoch, sources.publish_coverage))
+        });
+        lot.set_capture_coverage(coverage.is_some());
         let submission = live
             .and_then(|(sources, _)| sources.submission)
             .map(Submission::begin);
-        let frame = lot.draw_with_particle_sources(
-            (&self.device, &self.queue),
-            &self.preview,
-            &self.renderer,
-            target,
-            &camera,
-            (
-                &LotFrameOptions {
-                    view,
-                    roofs: RoofVisibility::ExteriorOnly,
-                    light,
-                },
-                LotParticles {
-                    swarm: particle_pass,
-                    jet_rate: Some(&jet_rate),
-                },
-            ),
-        );
+        self.renderer
+            .debug_draw_mode(settings.no_render != 0, settings.no_fill != 0);
+        let options = LotFrameOptions {
+            view,
+            roofs: if live.is_some_and(|(sources, _)| (sources.draw_roof)(lot_id) == 0) {
+                RoofVisibility::Hidden
+            } else {
+                RoofVisibility::ExteriorOnly
+            },
+            light,
+        };
+        let frame = if cas {
+            lot.draw_cas(
+                (&self.device, &self.queue),
+                &self.preview,
+                &self.renderer,
+                target,
+                &camera,
+                &options,
+            )
+        } else {
+            lot.draw_with_particle_sources(
+                (&self.device, &self.queue),
+                &self.preview,
+                &self.renderer,
+                target,
+                &camera,
+                (
+                    &options,
+                    LotParticles {
+                        swarm: particle_pass,
+                        jet_rate: Some(&jet_rate),
+                    },
+                ),
+            )
+        };
+        self.renderer.debug_draw_mode(false, false);
+        if frame.is_ok() && settings.style != 0 && settings.no_render == 0 && settings.no_fill == 0
+        {
+            let effect = self.screen_effect.get_or_insert_with(|| {
+                screen_effect::ScreenEffect::new(game, lot.asset_vfs(), &self.device, &self.queue)
+                    .map_err(|error| {
+                        let message = format!("Cannot load installed screen effect: {error:#}");
+                        let _ = writeln!(io::stderr().lock(), "{message}");
+                        message
+                    })
+            });
+            if let Ok(effect) = effect {
+                effect.draw(&self.device, &self.queue, target, settings.style);
+            }
+        }
+        if let Some((sources, Some(_))) =
+            live.filter(|_| frame.is_ok() && scene_visible && settings.no_render == 0)
+        {
+            let segments = debug_lines::read(sources.debug_lines, lot);
+            self.preview
+                .draw_debug_lines(&self.device, &self.queue, target, &camera, &segments);
+        }
         drop(submission);
         finish_gpu_work(&self.device, validation)?;
         let (status, _) = frame.context("draw the active saved lot")?;
+        if let Some((epoch, publish)) = coverage {
+            let words = lot.object_coverage()?;
+            // SAFETY: the synchronous publisher copies these words before returning.
+            unsafe { publish(epoch, words.as_ptr(), words.len()) };
+        }
+        if let Some((sources, Some(_))) = live {
+            recording::present(
+                sources.present_recording,
+                &self.device,
+                &self.queue,
+                target,
+                has_ui,
+            );
+        }
         if let Some(request) = pick {
             request.publish(lot.picked()?)?;
         }

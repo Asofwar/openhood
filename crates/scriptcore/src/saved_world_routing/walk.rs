@@ -333,6 +333,7 @@ pub(crate) mod tests {
             ],
         };
         SavedWorldRouting {
+            dirty_lots: Default::default(),
             grid: Default::default(),
             components: super::super::Components::new(&graph),
             graph,
@@ -343,6 +344,7 @@ pub(crate) mod tests {
             sea_level: None,
             ponds: Vec::new(),
             roads: None,
+            rails: Default::default(),
             lots: Vec::new(),
             portals: Default::default(),
             portal_locks: Default::default(),

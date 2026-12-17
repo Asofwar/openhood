@@ -20,17 +20,19 @@ fn facing(mut delta: Vector, is_sim: bool) -> Option<[f32; 4]> {
 #[derive(Clone, Debug)]
 pub(super) struct Simple {
     speed: f32,
+    pub(super) velocity: Vector,
     rear: f32,
     is_sim: bool,
     distance: f32,
     pending_end: bool,
-    prediction: Option<Prediction>,
+    pub(super) prediction: Option<Prediction>,
 }
 
 impl Simple {
     pub(super) fn new(speed: f32, rear: f32, prediction: Option<Prediction>) -> Self {
         Self {
             speed,
+            velocity: [0.; 3],
             rear,
             is_sim: false,
             distance: 0.,
@@ -45,6 +47,14 @@ impl Simple {
 
     pub(super) fn distance(&self) -> f32 {
         self.distance
+    }
+
+    pub(super) fn update_animation(&mut self, animation: &super::Animation) {
+        self.speed = animation.speed;
+        self.rear = animation.rear();
+        if let Some(prediction) = &mut self.prediction {
+            prediction.update_dimensions(animation);
+        }
     }
 
     pub(super) fn setup(&mut self, reader: &Reader, guid: u64) -> Result<(), Unsupported> {
@@ -150,6 +160,12 @@ impl Simple {
         if squared(delta).sqrt() >= squared(remaining).sqrt() {
             delta = remaining;
         }
+        self.velocity = if seconds > 0. {
+            let inverse = 1. / seconds;
+            delta.map(|d| d * inverse)
+        } else {
+            [0.; 3]
+        };
         progress.position = std::array::from_fn(|i| position[i] + delta[i]);
         progress.rotation = facing(delta, self.is_sim).unwrap_or(rotation);
         Ok(progress)

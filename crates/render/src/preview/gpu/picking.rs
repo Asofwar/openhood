@@ -15,6 +15,8 @@ pub enum PickedGeometry {
     },
     /// Absolute index into the shared transform stream, including the batch offset.
     Instance(usize),
+    /// Full scene owner of a pick-only Swarm sprite.
+    Particle(u64),
 }
 
 /// Position in the renderer's scene space before conversion to game coordinates.
@@ -24,7 +26,30 @@ pub struct PickSample {
     pub position: [f32; 3],
 }
 
-type Readback = Arc<OnceLock<Result<[u32; 4]>>>;
+enum Hits {
+    Pixel([u32; 4]),
+    Coverage(std::collections::BTreeMap<u32, [u8; 4]>),
+}
+
+type Readback = Arc<OnceLock<Result<Hits>>>;
+
+/// Bounds of fragments passing both alpha and depth tests, in screen bytes.
+fn coverage_bounds(bytes: &[u8]) -> Hits {
+    let mut bounds = std::collections::BTreeMap::<u32, [u8; 4]>::new();
+    for (index, pixel) in bytes.as_chunks::<16>().0.iter().enumerate() {
+        let id = u32::from_ne_bytes([pixel[12], pixel[13], pixel[14], pixel[15]]);
+        if id == 0 {
+            continue;
+        }
+        let (x, y) = (index as u8, (index >> 8) as u8);
+        let rect = bounds.entry(id).or_insert([x, y, x, y]);
+        rect[0] = rect[0].min(x);
+        rect[1] = rect[1].min(y);
+        rect[2] = rect[2].max(x);
+        rect[3] = rect[3].max(y);
+    }
+    Hits::Coverage(bounds)
+}
 
 /// Replays the visible geometry at the pointed pixel. All attachments,
 /// pipelines and the 16-byte readback live across requests, outside the idle path.
@@ -47,11 +72,21 @@ struct Pipelines {
     fullbright_surface: RenderPipeline,
     fullbright_instance: RenderPipeline,
     water: RenderPipeline,
+    particle: RenderPipeline,
 }
 
 impl ScenePicker {
     /// Create lazily on first input, using the scene's material and view layouts.
     pub fn new(device: &Device, preview: &PreviewRenderer) -> Self {
+        Self::with_side(device, preview, 1)
+    }
+
+    /// The photographic extent uses one sample per representable screen byte.
+    pub fn for_coverage(device: &Device, preview: &PreviewRenderer) -> Self {
+        Self::with_side(device, preview, 256)
+    }
+
+    fn with_side(device: &Device, preview: &PreviewRenderer, side: u32) -> Self {
         let crop = device.create_buffer(&BufferDescriptor {
             label: Some("Pick viewport"),
             size: 48,
@@ -81,17 +116,17 @@ impl ScenePicker {
         });
         let color = image(
             device,
-            [1, 1],
+            [side; 2],
             HIT,
             TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
         );
-        let depth = image(device, [1, 1], DEPTH, TextureUsages::RENDER_ATTACHMENT);
+        let depth = image(device, [side; 2], DEPTH, TextureUsages::RENDER_ATTACHMENT);
         Self {
             color: color.create_view(&Default::default()),
             depth: depth.create_view(&Default::default()),
             readback: device.create_buffer(&BufferDescriptor {
                 label: Some("Scene pick result"),
-                size: 16,
+                size: 16 * u64::from(side).pow(2),
                 usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             }),
@@ -108,11 +143,24 @@ impl ScenePicker {
     /// the readback. The pointer uses normalized coordinates from the upper left.
     pub fn submit(
         &mut self,
+        gpu: (&Device, &Queue),
+        preview: &PreviewRenderer,
+        view: (&CameraView, [u32; 2], Option<&SceneProbe>),
+        scene: &SceneBatches<'_>,
+        cursor: [f32; 2],
+    ) -> Result<()> {
+        self.submit_with_particles(gpu, preview, view, scene, cursor, None)
+    }
+
+    /// Include dedicated Swarm pick masks in the same one-pixel depth pass.
+    pub fn submit_with_particles(
+        &mut self,
         (device, queue): (&Device, &Queue),
         preview: &PreviewRenderer,
         (camera, size, probe): (&CameraView, [u32; 2], Option<&SceneProbe>),
         scene: &SceneBatches<'_>,
         [u, v]: [f32; 2],
+        particles: Option<&ParticlePass>,
     ) -> Result<()> {
         ensure!(
             self.pending
@@ -126,12 +174,17 @@ impl ScenePicker {
         );
         let [width, height] = size.map(|pixels| pixels as f32);
         let center = |value: f32, pixels: f32| ((value * pixels).floor() + 0.5) / pixels;
-        let crop = [
-            2.0 * center(u, width) - 1.0,
-            1.0 - 2.0 * center(v, height),
-            width,
-            height,
-        ];
+        let coverage = self.color.texture().width() > 1;
+        let crop = if coverage {
+            [0., 0., 1., 1.]
+        } else {
+            [
+                2.0 * center(u, width) - 1.0,
+                1.0 - 2.0 * center(v, height),
+                width,
+                height,
+            ]
+        };
         let [x, y, z] = camera.eye();
         // Intersect the two clip-space planes x/w=u and y/w=v in scene space.
         let mut m = glam::Mat4::from_cols_array_2d(&camera.matrix).transpose();
@@ -140,7 +193,7 @@ impl ScenePicker {
         let ray = horizontal
             .truncate()
             .cross(vertical.truncate())
-            .extend(0.0)
+            .extend(if coverage { 1. } else { 0. })
             .to_array();
         m.x_axis = horizontal * crop[2];
         m.y_axis = vertical * crop[3];
@@ -174,13 +227,21 @@ impl ScenePicker {
                 probe: probe.and_then(SceneProbe::captured_cube).is_some(),
             };
             draw.scene(scene)?;
+            if let Some(particles) = particles {
+                particles.draw_masks(&mut draw.pass, &self.pipelines.particle, |owner| {
+                    register(draw.slots, PickedGeometry::Particle(owner))
+                })?;
+            }
         }
         let color = self.color.texture();
         encoder.copy_texture_to_buffer(
             color.as_image_copy(),
             TexelCopyBufferInfo {
                 buffer: &self.readback,
-                layout: Default::default(),
+                layout: TexelCopyBufferLayout {
+                    bytes_per_row: coverage.then(|| color.width() * 16),
+                    ..Default::default()
+                },
             },
             color.size(),
         );
@@ -189,10 +250,13 @@ impl ScenePicker {
         let pixel = self.readback.clone();
         encoder.map_buffer_on_submit(&self.readback, MapMode::Read, .., move |status| {
             let result = status.map_err(anyhow::Error::from).and_then(|()| {
-                let words = pixel
-                    .slice(..)
-                    .get_mapped_range()
-                    .map(|v| bytemuck::pod_read_unaligned(&v));
+                let words = pixel.slice(..).get_mapped_range().map(|v| {
+                    if coverage {
+                        coverage_bounds(&v)
+                    } else {
+                        Hits::Pixel(bytemuck::pod_read_unaligned(&v))
+                    }
+                });
                 pixel.unmap();
                 Ok(words?)
             });
@@ -207,12 +271,36 @@ impl ScenePicker {
         let Some(pending) = &self.pending else {
             return Ok(None);
         };
-        let words = pending
+        let Hits::Pixel(words) = pending
             .get()
             .context("pick is still pending")?
             .as_ref()
-            .map_err(|error| anyhow::anyhow!("read scene pick: {error}"))?;
+            .map_err(|error| anyhow::anyhow!("read scene pick: {error}"))?
+        else {
+            anyhow::bail!("coverage does not contain a cursor position")
+        };
         decode(*words, &self.surfaces)
+    }
+
+    /// Visit rectangles as inclusive [left, top, right, bottom] in the 0..=255 grid.
+    pub fn visit_coverage(&self, mut visit: impl FnMut(PickedGeometry, [u8; 4])) -> Result<()> {
+        let Some(pending) = &self.pending else {
+            return Ok(());
+        };
+        let Hits::Coverage(rows) = pending
+            .get()
+            .context("coverage is still pending")?
+            .as_ref()
+            .map_err(|e| anyhow::anyhow!("read scene coverage: {e}"))?
+        else {
+            anyhow::bail!("cursor sample does not contain scene coverage")
+        };
+        for (&id, &bounds) in rows {
+            if let Some(hit) = decode([0, 0, 0, id], &self.surfaces)? {
+                visit(hit.geometry, bounds);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -233,6 +321,20 @@ fn decode([x, y, z, key]: [u32; 4], slots: &[PickedGeometry]) -> Result<Option<P
         "invalid pick position"
     );
     Ok(Some(PickSample { geometry, position }))
+}
+
+#[test]
+fn coverage_unites_surviving_fragments_without_the_background() {
+    let mut pixels = vec![[0u32; 4]; 512];
+    pixels[1][3] = INSTANCE;
+    pixels[256 + 4][3] = INSTANCE;
+    pixels[255][3] = 7;
+    let Hits::Coverage(rects) = coverage_bounds(bytemuck::cast_slice(&pixels)) else {
+        panic!()
+    };
+    assert_eq!(rects.len(), 2);
+    assert_eq!(rects[&INSTANCE], [1, 0, 4, 1]);
+    assert_eq!(rects[&7], [255, 0, 255, 0]);
 }
 
 enum Stream {
@@ -424,15 +526,13 @@ impl PickDraw<'_, '_> {
             return Ok(());
         }
         let instances = match stream {
-            Stream::Surface(index) => {
-                self.slots.push(PickedGeometry::Surface {
+            Stream::Surface(index) => register(
+                self.slots,
+                PickedGeometry::Surface {
                     index: *index,
                     part,
-                });
-                let slot = u32::try_from(self.slots.len())?;
-                ensure!(slot < INSTANCE, "surface pick key overflow");
-                slot..slot + 1
-            }
+                },
+            )?,
             Stream::Instances(instances) => {
                 ensure!(instances.end <= INSTANCE, "instance pick key overflow");
                 instances.clone()
@@ -441,6 +541,13 @@ impl PickDraw<'_, '_> {
         self.pass.draw_indexed(range.clone(), 0, instances);
         Ok(())
     }
+}
+
+fn register(slots: &mut Vec<PickedGeometry>, geometry: PickedGeometry) -> Result<Range<u32>> {
+    slots.push(geometry);
+    let slot = u32::try_from(slots.len())?;
+    ensure!(slot < INSTANCE, "scene pick key overflow");
+    Ok(slot..slot + 1)
 }
 
 impl Pipelines {
@@ -464,7 +571,8 @@ impl Pipelines {
         };
         let regular = layout(&preview.material_layout);
         let sea = layout(&preview.sea_layout);
-        let pipeline = |layout, vertex, fragment, count| {
+        let particle = layout(&ParticlePass::atlas_layout(device));
+        let pipeline = |layout, vertex, fragment, buffers: &[Option<VertexBufferLayout<'_>>]| {
             device.create_render_pipeline(&RenderPipelineDescriptor {
                 label: Some(fragment),
                 layout: Some(layout),
@@ -472,7 +580,7 @@ impl Pipelines {
                     module: &shader,
                     entry_point: Some(vertex),
                     compilation_options: Default::default(),
-                    buffers: &vertex_layouts(true)[..count],
+                    buffers,
                 },
                 primitive: PrimitiveState::default(),
                 depth_stencil: Some(DepthStencilState {
@@ -497,14 +605,23 @@ impl Pipelines {
                 cache: None,
             })
         };
+        let meshes = vertex_layouts(true);
+        let mesh =
+            |layout, vertex, fragment, count| pipeline(layout, vertex, fragment, &meshes[..count]);
         Self {
-            surface: pipeline(&regular, "pick_surface", "pick_material", 1),
-            baked: pipeline(&regular, "pick_surface", "pick_baked", 1),
-            instance: pipeline(&regular, "pick_instance", "pick_material", 2),
-            atlas: pipeline(&regular, "pick_atlas", "pick_material", 3),
-            fullbright_surface: pipeline(&regular, "pick_surface", "pick_fullbright", 1),
-            fullbright_instance: pipeline(&regular, "pick_instance", "pick_fullbright", 2),
-            water: pipeline(&sea, "pick_sea", "pick_water", 1),
+            surface: mesh(&regular, "pick_surface", "pick_material", 1),
+            baked: mesh(&regular, "pick_surface", "pick_baked", 1),
+            instance: mesh(&regular, "pick_instance", "pick_material", 2),
+            atlas: mesh(&regular, "pick_atlas", "pick_material", 3),
+            fullbright_surface: mesh(&regular, "pick_surface", "pick_fullbright", 1),
+            fullbright_instance: mesh(&regular, "pick_instance", "pick_fullbright", 2),
+            water: mesh(&sea, "pick_sea", "pick_water", 1),
+            particle: pipeline(
+                &particle,
+                "pick_sprite",
+                "pick_mask",
+                &[Some(ParticlePass::vertex_layout())],
+            ),
         }
     }
 }

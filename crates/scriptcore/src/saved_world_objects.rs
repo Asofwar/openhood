@@ -12,7 +12,7 @@ use oh_world::native_objects::{NativeLocation, NativeSpatialComponents};
 pub(crate) mod deferred_scripts;
 mod manager_order;
 #[cfg(native_stubs)]
-pub(crate) use manager_order::world_layers;
+pub(crate) use manager_order::{edit_lot_manager, world_layers};
 pub(crate) mod resource_substitutions;
 
 /// Manager traversal in world order, including the global layer last.
@@ -23,7 +23,7 @@ pub(crate) fn placement_order(package: &Package) -> Result<Vec<u64>> {
 
 const OBJN: u32 = 0x4D1A_5589;
 const LOT_KEYS: u32 = 0x05ED_1226;
-const LOT_KEYS_GROUP: u32 = 0x00F0_B54D;
+pub(crate) const LOT_KEYS_GROUP: u32 = 0x00F0_B54D;
 const SCRIPT: u32 = 0x2317_7498;
 const SIM: u32 = 0x2270_6efa;
 const STEERING: u32 = 0x61bd_317c;
@@ -70,6 +70,8 @@ pub(crate) struct SavedWorldObject {
     pub(crate) plants: Option<lot::PlantGroup>,
     pub(crate) transform: Option<PlacementTransform>,
     pub(crate) location: Option<NativeLocation>,
+    #[cfg(native_stubs)]
+    pub(crate) elevation: f32,
     pub(crate) spatial: NativeSpatialComponents,
     pub(crate) lighting_dimmer: Option<f32>,
     pub(crate) sacs: bool,
@@ -83,6 +85,8 @@ pub(crate) struct SavedWorldObject {
     pub(crate) sim_component: bool,
     pub(crate) model_material: Option<u32>,
     pub(crate) model_source: Option<Tgi>,
+    #[cfg(native_stubs)]
+    pub(crate) transfer: Option<Box<crate::saved_native_reader::inventory::Extras>>,
     #[cfg(native_stubs)]
     pub(crate) model_bounds: Option<lot::ModelBounds>,
     #[cfg(native_stubs)]
@@ -106,6 +110,8 @@ pub(crate) struct SavedWorldObject {
     /// Saved Footprint component state; `None` without the component or with an unknown key ordinal.
     #[cfg(native_stubs)]
     pub(crate) footprint: Option<crate::footprints::SavedFootprint>,
+    #[cfg(native_stubs)]
+    pub(crate) script_class: Option<std::sync::Arc<str>>,
     pub(crate) script: Option<SavedScriptLink>,
 }
 
@@ -322,6 +328,8 @@ fn join_placement(
     group_id: u64,
     placement: Placement<'_>,
 ) -> Result<SavedWorldObject> {
+    #[cfg(native_stubs)]
+    let transfer = crate::saved_native_reader::inventory::from_placement(&placement, keys);
     let prefix = placement.prefix;
     ensure!(prefix.id != 0, "saved object GUID is null");
     ensure!(
@@ -367,6 +375,8 @@ fn join_placement(
         #[cfg(native_stubs)]
         plants: placement.plants,
         transform: placement.transform,
+        #[cfg(native_stubs)]
+        elevation: placement.location_elevation.unwrap_or_default(),
         location: placement.location.map(|location| NativeLocation {
             flags: location.flags,
             x: location.x,
@@ -401,6 +411,8 @@ fn join_placement(
         lighting_dimmer: placement.lighting_dimmer,
         model_material: placement.model_material,
         #[cfg(native_stubs)]
+        transfer,
+        #[cfg(native_stubs)]
         model_bounds: placement.model_bounds,
         #[cfg(native_stubs)]
         animation_rig: placement
@@ -434,6 +446,8 @@ fn join_placement(
         visual_state: placement.visual_state,
         #[cfg(native_stubs)]
         visual_state_flags: placement.visual_state_flags,
+        #[cfg(native_stubs)]
+        script_class: placement.script.map(|s| s.class_name.into()),
         #[cfg(native_stubs)]
         footprint: placement.footprint.and_then(|footprint| {
             let key = |ordinal| resolve_key(keys, ordinal).ok();

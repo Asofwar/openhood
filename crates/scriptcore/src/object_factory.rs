@@ -54,22 +54,80 @@ pub unsafe extern "system" fn oh_object_create(
     overrides: *const u8,
     length: usize,
 ) -> u64 {
-    let result = catch_unwind(|| {
-        ensure!(
-            !overrides.is_null() && (4..=1024 * 1024).contains(&length),
-            "invalid object override buffer"
-        );
-        let bytes = unsafe { std::slice::from_raw_parts(overrides, length) };
-        create_object(
-            Tgi {
-                instance,
-                group,
-                type_id,
-            },
-            bytes,
-        )
+    let key = Tgi {
+        instance,
+        group,
+        type_id,
+    };
+    let guid = if length == 0 {
+        create_pinned(key, &[])
+    } else if overrides.is_null() || length > i32::MAX as usize {
+        reader::record_unimplemented(ENTRY_POINT);
+        0
+    } else {
+        // SAFETY: The bridge pins the managed array for this call.
+        create_pinned(key, unsafe {
+            std::slice::from_raw_parts(overrides, length)
+        })
+    };
+    crate::record_native_call("ScriptCore.Simulator", ENTRY_POINT, || {
+        vec![
+            instance.into(),
+            group.into(),
+            type_id.into(),
+            length.into(),
+            guid.into(),
+        ]
     });
-    let guid = match result {
+    guid
+}
+
+/// # Safety
+/// The original import borrows a nullable, one-dimensional SAFEARRAY of bytes.
+pub(crate) unsafe fn create_from_array(
+    instance: u64,
+    group: u32,
+    type_id: u32,
+    array: *mut std::ffi::c_void,
+) -> u64 {
+    // SAFETY: read copies the bytes and releases the lock before invoking script code.
+    let Some(bytes) = (unsafe { crate::native::safearray::read::<u8>(array) }) else {
+        return 0;
+    };
+    create_pinned(
+        Tgi {
+            instance,
+            group,
+            type_id,
+        },
+        bytes.as_deref().unwrap_or_default(),
+    )
+}
+
+/// # Safety
+/// The alias supplies a nullable StreamBufferMarshaler byte descriptor.
+pub(crate) unsafe fn create_from_buffer(
+    instance: u64,
+    group: u32,
+    type_id: u32,
+    raw: *const std::ffi::c_void,
+) -> u64 {
+    let key = Tgi {
+        instance,
+        group,
+        type_id,
+    };
+    if raw.is_null() {
+        return create_pinned(key, &[]);
+    }
+    // SAFETY: the marshaler holds the pin through proxy construction.
+    unsafe {
+        crate::save_stream_bridge::buffers::with_bytes(raw, |bytes| create_pinned(key, bytes))
+    }
+}
+
+pub(crate) fn create_pinned(key: Tgi, bytes: &[u8]) -> u64 {
+    match catch_unwind(|| create_object(key, bytes)) {
         Ok(Ok(guid)) => guid.unwrap_or(0),
         Ok(Err(error)) => {
             reader::record_unimplemented(ENTRY_POINT);
@@ -83,17 +141,7 @@ pub unsafe extern "system" fn oh_object_create(
             reader::record_unimplemented(ENTRY_POINT);
             0
         }
-    };
-    crate::record_native_call("ScriptCore.Simulator", ENTRY_POINT, || {
-        vec![
-            instance.into(),
-            group.into(),
-            type_id.into(),
-            length.into(),
-            guid.into(),
-        ]
-    });
-    guid
+    }
 }
 
 pub(crate) fn disable_script(guid: u64) {
@@ -143,7 +191,13 @@ pub(crate) fn destroy(guid: u64) {
     }
 }
 
-fn remove_managed_proxy(guid: u64, entry: &'static str) {
+pub(crate) fn create_clone_proxy(guid: u64, script: &reader::CreatedScript) -> bool {
+    CALLBACKS.get().is_some_and(|callbacks| {
+        (callbacks.create)(guid, script.class_name.as_ptr(), script.class_name.len()) == 1
+    })
+}
+
+pub(crate) fn remove_managed_proxy(guid: u64, entry: &'static str) {
     if !CALLBACKS
         .get()
         .is_some_and(|callbacks| (callbacks.remove)(guid) == 1)
@@ -172,6 +226,10 @@ fn override_id(name: &str) -> u32 {
 
 impl<'a> CatalogOverrides<'a> {
     fn parse(bytes: &'a [u8]) -> Result<Self> {
+        // An omitted array and an empty array both skip the property reader.
+        if bytes.is_empty() {
+            return Ok(Self::default());
+        }
         const SCRIPT_CLASS: u32 = 0xbe0e_9060;
         const SCRIPT_UNREFRESHABLE: u32 = 0x4a7d_8096;
         const RUNS_IN_REALTIME: u32 = 0xf084_b899;
@@ -217,9 +275,34 @@ impl<'a> CatalogOverrides<'a> {
 }
 
 fn create_object(key: Tgi, bytes: &[u8]) -> Result<Option<u64>> {
-    let callbacks = CALLBACKS
-        .get()
-        .context("managed object factory is unavailable")?;
+    create_catalog(key, CatalogOverrides::parse(bytes)?, None)
+}
+
+pub(crate) fn import_object(
+    id: u64,
+    key: Tgi,
+    script_class: Option<&str>,
+    outfit: Option<Tgi>,
+) -> bool {
+    let overrides = CatalogOverrides {
+        script_class,
+        outfit,
+        ..Default::default()
+    };
+    create_catalog(key, overrides, Some(id)).is_ok_and(|result| result == Some(id))
+}
+
+fn create_catalog(
+    key: Tgi,
+    overrides: CatalogOverrides<'_>,
+    reserved: Option<u64>,
+) -> Result<Option<u64>> {
+    if reserved.is_none() {
+        ensure!(
+            CALLBACKS.get().is_some(),
+            "managed object factory is unavailable"
+        );
+    }
     ensure!(
         key.type_id == types::OBJD,
         "unsupported object catalog key {key}"
@@ -227,44 +310,25 @@ fn create_object(key: Tgi, bytes: &[u8]) -> Result<Option<u64>> {
     let Some(catalog) = catalog_resource(key)? else {
         return Ok(None);
     };
-    let overrides = CatalogOverrides::parse(bytes)?;
     let objk = objd::parse(&catalog)?
         .model_link
         .filter(|key| key.type_id == types::OBJK)
         .context("catalog object has no OBJK link")?;
     let object_key = catalog_resource(objk)?.context("missing catalog OBJK")?;
-    let script = overrides.script(objd::parse_objk_script_class(&object_key)?)?;
-    let visual = objd::parse_objk(&object_key)?;
-    let slots = objd::objk_has_component(&object_key, SLOT_COMPONENT)?
-        .then(|| catalog_slot_resource(&object_key, visual))
-        .transpose()?;
-    let has_transform = objd::objk_has_component(&object_key, TRANSFORM_COMPONENT)?;
-    let has_model = objd::objk_has_component(&object_key, 0x2954_E734)?;
-    let animation = objd::objk_has_component(&object_key, 0xEE17_C6AD)?;
-    let sacs = objd::objk_has_component(&object_key, 0x3AE9_A8E7)?;
-    let receivers = reader::scene_entry::Receivers {
-        realtime: overrides.realtime,
-        sim_pose: overrides.sim_pose,
-        physics: objd::objk_has_component(&object_key, 0x1A8F_EB14)?,
-        audio: objd::objk_has_component(&object_key, 0x3FC4_0859)?,
-        effect: objd::objk_has_component(&object_key, 0x80D9_1E9E)?,
-        tree: objd::objk_has_component(&object_key, 0xC602_CD31)?,
-        allow_hiding: objd::parse_objk_allows_hiding(&object_key)?.unwrap_or(true),
-    };
-    // The visual state descriptor tests Effect, Model and Script.
-    let has_visual = has_model
-        || receivers.effect
-        || objd::objk_has_component(&object_key, 0x2317_7498)?
-        || objd::objk_has_component(&object_key, 0x50B3_D17C)?;
-    // The Model component takes its key from the OBJK `modelKey`.
-    let appearance = oh_world::native_objects::appearance::Appearance {
-        model_source: visual.filter(|_| has_model),
-        ..oh_world::native_objects::appearance::Appearance::from_catalog(has_model, has_visual)
-    };
-    // The Footprint component reads both resources from OBJK properties.
-    let footprint = objd::objk_has_component(&object_key, 0xC807_312A)?
-        .then(|| objd::parse_objk_footprint_keys(&object_key))
-        .transpose()?;
+    let class = objd::parse_objk_script_class(&object_key)?;
+    let script =
+        if reserved.is_some() && overrides.script_class.or(class).map_or(true, str::is_empty) {
+            None
+        } else {
+            Some(overrides.script(class)?)
+        };
+    let (model, receivers, mut components) = catalog_parts(
+        &object_key,
+        overrides.realtime,
+        overrides.sim_pose,
+        overrides.rig,
+    )?;
+    let visual = model.visual;
     // Creation data overrides properties only on components that receive it.
     // A failure proxy, for example, can receive the original Sim arguments.
     let sim = if objd::objk_has_component(&object_key, 0x2270_6EFA)? {
@@ -280,46 +344,24 @@ fn create_object(key: Tgi, bytes: &[u8]) -> Result<Option<u64>> {
         Some(reader::CreatedSim {
             rig: overrides.rig,
             outfit: overrides.outfit,
-            animation,
+            animation: objd::objk_has_component(&object_key, 0xEE17_C6AD)?,
             steering,
-            model: has_model,
-            sacs,
+            model: model.appearance.material.is_some(),
+            sacs: components.sacs,
             physics: receivers.physics,
         })
     } else {
         None
     };
-    let components = if sim.is_some() {
-        // Sim staging resolves the rig against the active outfit.
-        reader::CatalogAnimation::default()
-    } else {
-        let animation_rig = if animation {
-            // A supplied key replaces the model reference. A null key
-            // leaves the Animation component present without a rig.
-            Some(match overrides.rig {
-                Some(key) => (key.type_id == types::RIG).then_some(key),
-                None => catalog_visual_resource(visual, types::RIG)?,
-            })
-        } else {
-            None
-        };
-        reader::CatalogAnimation {
-            sacs,
-            animation_rig,
+    if sim.is_some() {
+        components = reader::CatalogAnimation::default();
+    }
+    let object = reader::stage_import(key, model, components, reserved)?;
+    if let Some(script) = &script {
+        if let Err(error) = reader::stage_script(object, script.clone()) {
+            reader::rollback_object(object);
+            return Err(error);
         }
-    };
-    let object = reader::stage_catalog_object(
-        key,
-        visual,
-        slots,
-        footprint,
-        has_transform,
-        appearance,
-        components,
-    )?;
-    if let Err(error) = reader::stage_script(object, script.clone()) {
-        reader::rollback_object(object);
-        return Err(error);
     }
     if let Some(sim) = sim {
         if let Err(error) = reader::stage_sim(object, sim) {
@@ -334,11 +376,9 @@ fn create_object(key: Tgi, bytes: &[u8]) -> Result<Option<u64>> {
     if let Some(materials) = visual.and_then(|visual| catalog_materials(visual).ok()) {
         reader::bind_catalog_materials(object, materials);
     }
-    if (callbacks.create)(
-        object.guid,
-        script.class_name.as_ptr(),
-        script.class_name.len(),
-    ) != 1
+    if script
+        .as_ref()
+        .is_some_and(|s| !create_clone_proxy(object.guid, s))
     {
         reader::rollback_object(object);
         return Ok(None);
@@ -346,12 +386,94 @@ fn create_object(key: Tgi, bytes: &[u8]) -> Result<Option<u64>> {
     if reader::publish_object(object) {
         return Ok(Some(object.guid));
     }
-    (callbacks.remove)(object.guid);
+    if script.is_some() {
+        remove_managed_proxy(object.guid, "Simulator_CreateObjectImpl");
+    }
     reader::rollback_object(object);
     anyhow::bail!("object scope changed while creating {key}")
 }
 
-fn catalog_materials(
+/// Catalog construction and scriptless JAZZ props use the same OBJK components.
+pub(super) fn catalog_parts(
+    object_key: &[u8],
+    realtime: bool,
+    sim_pose: bool,
+    rig: Option<Tgi>,
+) -> Result<(
+    reader::CatalogModel,
+    reader::scene_entry::Receivers,
+    reader::CatalogAnimation,
+)> {
+    let visual = objd::parse_objk(object_key)?;
+    let has_transform = objd::objk_has_component(object_key, TRANSFORM_COMPONENT)?;
+    // Every Transform implies Slot. A typed slotKey also requests the
+    // component, even when the property explicitly suppresses the table.
+    let slots = match objd::parse_objk_slot_key(object_key)? {
+        Some(key) => {
+            ensure!(
+                key.map_or(true, |key| key.type_id == oh_formats::lot::RSLT_TYPE),
+                "invalid catalog slot key {key:?}"
+            );
+            Some(key)
+        }
+        None if has_transform || objd::objk_has_component(object_key, SLOT_COMPONENT)? => {
+            Some(catalog_visual_resource(visual, oh_formats::lot::RSLT_TYPE)?)
+        }
+        None => None,
+    };
+    let has_model = objd::objk_has_component(object_key, 0x2954_E734)?;
+    let animation = objd::objk_has_component(object_key, 0xEE17_C6AD)?;
+    let sacs = objd::objk_has_component(object_key, 0x3AE9_A8E7)?;
+    let receivers = reader::scene_entry::Receivers {
+        realtime,
+        sim_pose,
+        physics: objd::objk_has_component(object_key, 0x1A8F_EB14)?,
+        audio: objd::objk_has_component(object_key, 0x3FC4_0859)?,
+        effect: objd::objk_has_component(object_key, 0x80D9_1E9E)?,
+        tree: objd::objk_has_component(object_key, 0xC602_CD31)?,
+        allow_hiding: objd::parse_objk_allows_hiding(object_key)?.unwrap_or(true),
+    };
+    // The visual state descriptor tests Effect, Model and Script.
+    let has_visual = has_model
+        || receivers.effect
+        || objd::objk_has_component(object_key, 0x2317_7498)?
+        || objd::objk_has_component(object_key, 0x50B3_D17C)?;
+    // The Model component takes its key from the OBJK `modelKey`.
+    let appearance = oh_world::native_objects::appearance::Appearance {
+        model_source: visual.filter(|_| has_model),
+        ..oh_world::native_objects::appearance::Appearance::from_catalog(has_model, has_visual)
+    };
+    // The Footprint component reads both resources from OBJK properties.
+    let footprint = objd::objk_has_component(object_key, 0xC807_312A)?
+        .then(|| objd::parse_objk_footprint_keys(object_key))
+        .transpose()?;
+    let animation_rig = if animation && !objd::objk_has_component(object_key, 0x2270_6EFA)? {
+        // An explicit rig wins. A null key leaves Animation present without
+        // a rig. A Sim resolves its rig separately against the active outfit.
+        Some(match rig {
+            Some(key) => (key.type_id == types::RIG).then_some(key),
+            None => catalog_visual_resource(visual, types::RIG)?,
+        })
+    } else {
+        None
+    };
+    Ok((
+        reader::CatalogModel {
+            visual,
+            slots,
+            footprint,
+            has_transform,
+            appearance,
+        },
+        receivers,
+        reader::CatalogAnimation {
+            sacs,
+            animation_rig,
+        },
+    ))
+}
+
+pub(super) fn catalog_materials(
     visual: Tgi,
 ) -> Result<oh_world::native_objects::appearance::CatalogMaterials> {
     // The player's package mount is immutable for the life of this host.
@@ -443,19 +565,6 @@ pub(super) fn catalog_resource(key: Tgi) -> Result<Option<std::borrow::Cow<'stat
     }
 }
 
-fn catalog_slot_resource(object: &[u8], visual: Option<Tgi>) -> Result<Option<Tgi>> {
-    use oh_formats::lot::RSLT_TYPE;
-
-    if let Some(key) = objd::parse_objk_slot_key(object)? {
-        ensure!(
-            key.map_or(true, |key| key.type_id == RSLT_TYPE),
-            "invalid catalog slot key {key:?}"
-        );
-        return Ok(key);
-    }
-    catalog_visual_resource(visual, RSLT_TYPE)
-}
-
 fn catalog_visual_resource(visual: Option<Tgi>, type_id: u32) -> Result<Option<Tgi>> {
     let Some(visual) = visual.filter(|key| key.type_id == types::VPXY) else {
         return Ok(None);
@@ -475,12 +584,65 @@ fn catalog_visual_resource(visual: Option<Tgi>, type_id: u32) -> Result<Option<T
 mod tests {
     use super::*;
 
+    #[test]
+    fn create_array_rejects_non_byte_input_and_preserves_the_callers_array() {
+        use crate::native::safearray;
+        let wrong = safearray::allocate(&[777_u16]).unwrap();
+        // SAFETY: the test owns a valid descriptor of a different element type.
+        unsafe {
+            assert_eq!(create_from_array(1, 2, 3, wrong), 0);
+            assert_eq!(safearray::read::<u16>(wrong), Some(Some(vec![777])));
+            safearray::destroy(wrong);
+        }
+    }
+
+    #[test]
+    fn omitted_creation_data_uses_catalog_defaults_but_rejects_truncated_counts() {
+        for data in [&[][..], &[0, 0, 0, 0]] {
+            let args = CatalogOverrides::parse(data).unwrap();
+            let script = args.script(Some("Catalog.Class")).unwrap();
+            assert_eq!(&*script.class_name, "Catalog.Class");
+            assert!(script.allow_catalog_class_update);
+            assert!(args.rig.is_none() && args.outfit.is_none());
+        }
+        for len in 1..4 {
+            assert!(CatalogOverrides::parse(&[0; 3][..len]).is_err());
+        }
+    }
+
     fn entry(bytes: &mut Vec<u8>, name: &[u8], value: Tgi) {
         bytes.extend([1, name.len() as u8]);
         bytes.extend(name);
         bytes.extend(value.instance.to_le_bytes());
         bytes.extend(value.group.to_le_bytes());
         bytes.extend(value.type_id.to_le_bytes());
+    }
+
+    #[test]
+    fn slot_component_follows_transform_or_an_explicit_slot_key() -> Result<()> {
+        for (component, property, expected) in [
+            (TRANSFORM_COMPONENT, false, Some(None)),
+            (SLOT_COMPONENT, false, Some(None)),
+            (0, true, Some(None)),
+            (0, false, None),
+        ] {
+            let mut data = 7_u32.to_le_bytes().to_vec();
+            data.resize(12, 0);
+            data.push(u8::from(component != 0));
+            if component != 0 {
+                data.extend(component.to_le_bytes());
+            }
+            data.push(u8::from(property));
+            if property {
+                data.extend(7_u32.to_le_bytes());
+                data.extend(b"slotKey\x01");
+                data.extend(u32::MAX.to_le_bytes());
+            }
+            let offset = data.len() as u32 - 8;
+            data[4..8].copy_from_slice(&offset.to_le_bytes());
+            assert_eq!(catalog_parts(&data, false, false, None)?.0.slots, expected);
+        }
+        Ok(())
     }
 
     #[test]

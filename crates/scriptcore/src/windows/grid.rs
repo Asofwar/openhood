@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
+use super::management;
 use super::{
     add_child, bar_set_field, bar_set_value, deliver, family, first_change_flag, lock, move_window,
     set_flag, store_area, window_event, Family, UiEvent, Window, WindowRegistry, BUTTON_STATE_FLAG,
@@ -12,6 +13,9 @@ use super::{
     SCROLLBAR_TOP, SCROLLBAR_VISIBLE, STATE_MESSAGE, WINDOW_CLASS,
 };
 use super::{hud::FILL_COLOR, PropertyValue};
+
+pub(crate) mod cell_text;
+mod commands;
 
 pub(super) const GRID_FLAGS_PROPERTY: u32 = 0xeec2_b000;
 pub(super) const GRID_GUTTERS_PROPERTY: u32 = 0xeec2_b001;
@@ -63,6 +67,8 @@ const SCOPE_TOLERANCE: f32 = 1.525_878_9e-5;
 /// the jump table by the operation minus one.
 pub(super) const GRID_SCROLL_CELL_H: u32 = 1;
 pub(super) const GRID_SCROLL_CELL_V: u32 = 2;
+pub(super) const GRID_SCROLL_PAGE_H: u32 = 3;
+pub(super) const GRID_SCROLL_PAGE_V: u32 = 4;
 pub(super) const GRID_SCROLL_TO_COLUMN: u32 = 5;
 pub(super) const GRID_SCROLL_TO_ROW: u32 = 6;
 pub(super) const GRID_SCROLL_TO_CELL: u32 = 7;
@@ -74,6 +80,8 @@ pub(super) const GRID_CLEAR_CELL: u32 = 12;
 pub(super) const GRID_CLEAR_ALL_CELLS: u32 = 13;
 pub(super) const GRID_GET_CELL_WINDOW: u32 = 14;
 pub(super) const GRID_SET_CELL_WINDOW: u32 = 15;
+pub(super) const GRID_GET_CELL_IMAGE: u32 = 16;
+pub(super) const GRID_SET_CELL_IMAGE: u32 = 17;
 pub(super) const GRID_GET_COLUMN_WIDTH: u32 = 18;
 pub(super) const GRID_SET_COLUMN_WIDTH: u32 = 19;
 pub(super) const GRID_GET_ROW_HEIGHT: u32 = 20;
@@ -82,8 +90,11 @@ pub(super) const GRID_GET_EXTRA_DATA: u32 = 22;
 pub(super) const GRID_SET_EXTRA_DATA: u32 = 23;
 pub(super) const GRID_MAKE_CELL_VISIBLE: u32 = 24;
 pub(super) const GRID_IS_CELL_VISIBLE: u32 = 25;
+pub(super) const GRID_DELETE_COLUMNS: u32 = 26;
+pub(super) const GRID_DELETE_ROWS: u32 = 27;
 pub(super) const GRID_GET_FIRST_VISIBLE_CELL: u32 = 28;
 pub(super) const GRID_SET_FIRST_VISIBLE_CELL: u32 = 29;
+pub(super) const GRID_CURSOR_HIT_TEST: u32 = 30;
 pub(super) const GRID_ADD_TO_SELECTION: u32 = 31;
 pub(super) const GRID_GET_VISIBLE_COUNT: u32 = 32;
 pub(super) const GRID_REFRESH: u32 = 33;
@@ -91,6 +102,8 @@ pub(super) const GRID_REFRESH: u32 = 33;
 /// background colours, in pairs from 34 to 41.
 pub(super) const GRID_COLORS: std::ops::RangeInclusive<u32> = 34..=41;
 pub(super) const GRID_IS_CELL_SELECTED: u32 = 42;
+/// Per-cell background overrides in plain, disabled, highlighted, selected order.
+pub(super) const GRID_CELL_COLORS: std::ops::RangeInclusive<u32> = 43..=46;
 pub(super) const GRID_SCROLL_UNITS_H: u32 = 47;
 pub(super) const GRID_SCROLL_UNITS_V: u32 = 48;
 pub(super) const GRID_HORIZONTAL_SCROLL_METRICS: u32 = 49;
@@ -101,12 +114,23 @@ const DETACH_MESSAGE: u32 = 0x11;
 
 /// One cell of the table (`+0x380`, 0x1C bytes): kind 1 holds a window
 /// (`+0xC`) with its stretch flags (`+0x18` bits 1 and 2), kind 0 only the
-/// extra data (`+0x14`).
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// extra data (`+0x14`). An image cell retains one image handle. Text payloads
+/// live in the grid's sparse label table.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct Cell {
     pub(super) window: Option<u32>,
     pub(super) stretch: [bool; 2],
     pub(super) data: u32,
+    pub(super) image: Option<u32>,
+    pub(super) bitmap_size: Option<[f32; 2]>,
+    pub(super) colors: [Option<u32>; 4],
+    pub(super) area: Option<[f32; 4]>,
+}
+
+impl Cell {
+    pub(super) fn paints(&self) -> bool {
+        self.image.is_some() || self.colors.iter().any(Option::is_some)
+    }
 }
 
 /// The size of a column (`+0x320`) or row (`+0x350`): the size set through
@@ -121,16 +145,22 @@ pub(super) struct Track {
 /// Fields of DefaultCellFormat used by grid layout and colour accessors.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct CellFormat {
+    pub(super) text_style: u32,
+    pub(super) wrapping: i8,
     pub(super) alignment: [i8; 2],
     /// Plain, selected, highlighted and disabled backgrounds.
     pub(super) colors: [u32; 4],
+    pub(super) text_colors: [u32; 4],
 }
 
 impl Default for CellFormat {
     fn default() -> Self {
         Self {
+            text_style: 1,
+            wrapping: 1,
             alignment: [2, 6],
-            colors: [0; 4],
+            colors: [u32::MAX, 0xff00_0000, 0xff00_0000, u32::MAX],
+            text_colors: [0xff00_0000, u32::MAX, u32::MAX, 0xffc0_c0c0],
         }
     }
 }
@@ -262,7 +292,7 @@ fn grid_scroll_to(grid: &mut GridState, axis: usize, mut cell: i32, count: i32, 
     };
     if let Some(limit) = limit {
         if cell >= limit {
-            cell = limit - 1;
+            cell = limit.wrapping_sub(1);
         }
     }
     if axis == 1 && cell <= 0 {
@@ -324,6 +354,48 @@ impl WindowRegistry {
         Some(())
     }
 
+    /// A script can remove any child, including the grid's internal windows.
+    /// Drop the corresponding links before a detached handle can be released.
+    pub(super) fn unlink_grid_child(&mut self, parent: u32, child: u32) {
+        if let Some(grid) = self.grid_mut(parent) {
+            if grid.inner == Some(child) {
+                grid.inner = None;
+                let cells = std::mem::take(&mut grid.cells);
+                grid.selected.clear();
+                for track in grid.rows.values_mut().chain(grid.columns.values_mut()) {
+                    track.cached = UNSET;
+                }
+                self.grid_text.remove(&parent);
+                for image in cells.into_values().filter_map(|cell| cell.image) {
+                    self.release_image(image);
+                }
+            } else {
+                for bar in &mut grid.bars {
+                    if *bar == Some(child) {
+                        *bar = None;
+                    }
+                }
+            }
+            return;
+        }
+        let Some(owner) = self.windows.get(&parent).and_then(|window| window.parent) else {
+            return;
+        };
+        if let Some(grid) = self
+            .grid_mut(owner)
+            .filter(|grid| grid.inner == Some(parent))
+        {
+            for cell in grid
+                .cells
+                .values_mut()
+                .filter(|cell| cell.window == Some(child))
+            {
+                cell.window = None;
+                cell.stretch = [false; 2];
+            }
+        }
+    }
+
     fn grid_window(&self, handle: u32) -> Option<&Window> {
         self.windows
             .get(&handle)
@@ -353,7 +425,7 @@ impl WindowRegistry {
 
     /// Slot `0x20` excludes the header row (flag 8), header column (flag
     /// `0x10`) and the grid's own bars from the cell area.
-    fn client_area(&self, grid: u32) -> Option<[f32; 4]> {
+    pub(super) fn client_area(&self, grid: u32) -> Option<[f32; 4]> {
         let window = self.grid_window(grid)?;
         let flags = word(window, GRID_FLAGS_PROPERTY, GRID_DEFAULT_FLAGS);
         let mut area = self.cell_area(grid)?;
@@ -389,6 +461,7 @@ impl WindowRegistry {
                 let area = self.windows.get(cell)?.actual?;
                 area[axis + 2] - area[axis]
             }
+            Some(cell) if cell.image.is_some() => self.grid_image_size(cell)?[axis],
             _ => default,
         };
         Some(wide_sum(gutters[axis + 2], gutters[axis]) + f64::from(content))
@@ -590,7 +663,7 @@ pub(super) fn detach(windows: &Mutex<WindowRegistry>, events: &dyn Fn(UiEvent), 
     if let Some(window) = registry.windows.get_mut(&handle) {
         window.attached = false;
         if window.remove_trigger_procedures() {
-            registry.hooks.retain(|_, (owner, _)| *owner != handle);
+            registry.triggers.forget(handle);
         }
         registry.sync_tick(handle);
         registry.input.forget(handle);
@@ -599,7 +672,8 @@ pub(super) fn detach(windows: &Mutex<WindowRegistry>, events: &dyn Fn(UiEvent), 
 }
 
 /// Unlink the child, detach it if its parent is attached, then clear its
-/// parent.
+/// parent. A grid releases the cell slot but keeps the window available for
+/// reuse. Destructive operations handle the window's lifetime separately.
 pub(super) fn remove_child(
     windows: &Mutex<WindowRegistry>,
     events: &dyn Fn(UiEvent),
@@ -608,23 +682,32 @@ pub(super) fn remove_child(
 ) {
     let attached = {
         let mut registry = lock(windows);
+        // An earlier detach callback in a batch may have moved this window.
+        if registry.windows.get(&child).and_then(|w| w.parent) != Some(parent) {
+            return;
+        }
         let Some(window) = registry.windows.get_mut(&parent) else {
             return;
         };
-        window.children.retain(|&handle| handle != child);
+        let Some(index) = window.children.iter().position(|&handle| handle == child) else {
+            return;
+        };
+        window.children.remove(index);
         window.attached
     };
     if attached {
         detach(windows, events, child);
     }
     if let Some(window) = lock(windows).windows.get_mut(&child) {
-        window.parent = None;
+        if window.parent == Some(parent) {
+            window.parent = None;
+        }
     }
 }
 
 /// Change a window flag via slot `0x74`. Release the lock before sending
 /// messages.
-fn change_flag(
+pub(super) fn change_flag(
     windows: &Mutex<WindowRegistry>,
     events: &dyn Fn(UiEvent),
     handle: u32,
@@ -637,7 +720,7 @@ fn change_flag(
     };
     let mut sent = Vec::new();
     set_flag(window, handle, bit, on, &mut sent);
-    deliver(registry, events, handle, sent);
+    deliver(windows, registry, events, handle, sent);
 }
 
 /// The layout dirty byte (`+0x258`): the first change since the last
@@ -647,7 +730,7 @@ fn mark_dirty(windows: &Mutex<WindowRegistry>, events: &dyn Fn(UiEvent), grid: u
     if let Some(window) = registry.windows.get_mut(&grid) {
         let mut sent = Vec::new();
         first_change_flag(window, grid, &mut sent);
-        deliver(registry, events, grid, sent);
+        deliver(windows, registry, events, grid, sent);
     }
 }
 
@@ -697,8 +780,17 @@ fn clear_cell(
     select_cell(windows, events, grid, column, row, false)?;
     let (cell, inner) = {
         let mut registry = lock(windows);
+        registry.remove_cell_text(grid, (column, row));
         let state = registry.grid_mut(grid)?;
-        (state.cells.remove(&(column, row)), state.inner)
+        let cell = state.cells.remove(&(column, row));
+        let inner = state.inner;
+        if cell.is_some() {
+            state.invalidate_cell_size((column, row));
+        }
+        if let Some(image) = cell.and_then(|cell| cell.image) {
+            registry.release_image(image);
+        }
+        (cell, inner)
     };
     let Some(cell) = cell else {
         return Some(false);
@@ -708,6 +800,28 @@ fn clear_cell(
     }
     mark_dirty(windows, events, grid);
     Some(true)
+}
+
+/// After DestroyAllChildren the grid stays empty until it next needs an
+/// inner window. Reattach through the normal lifecycle outside the lock.
+fn ensure_inner(
+    windows: &Mutex<WindowRegistry>,
+    events: &dyn Fn(UiEvent),
+    grid: u32,
+) -> Option<u32> {
+    let (inner, attached) = {
+        let mut r = lock(windows);
+        if let Some(inner) = r.grid_window(grid)?.grid.inner {
+            return Some(inner);
+        }
+        r.add_grid_cell_window(grid)?;
+        let window = r.grid_window(grid)?;
+        (window.grid.inner?, window.attached)
+    };
+    if attached {
+        super::attach(windows, events, inner);
+    }
+    Some(inner)
 }
 
 /// `SetCellWindow` (slot `0x1EC`) replaces or clears a cell's window.
@@ -724,7 +838,10 @@ fn set_cell_window(
     let (column, row) = {
         let registry = lock(windows);
         let state = &registry.grid_window(grid)?.grid;
-        if window != 0 && state.cells.values().any(|cell| cell.window == Some(window)) {
+        if window != 0
+            && (!management::accepts_child(&registry, state.inner.unwrap_or(grid), window)
+                || state.cells.values().any(|cell| cell.window == Some(window)))
+        {
             return Some(false);
         }
         state.resolve_cell(column, row)
@@ -746,11 +863,13 @@ fn set_cell_window(
         clear_cell(windows, events, grid, column, row)?;
         return Some(true);
     }
+    ensure_inner(windows, events, grid)?;
     let inner = {
         let mut registry = lock(windows);
         if !registry.windows.contains_key(&window) {
-            return None;
+            return Some(false);
         }
+        registry.remove_cell_text(grid, (column, row));
         let state = registry.grid_mut(grid)?;
         let old = state.cells.get(&(column, row)).copied();
         if old.is_none() {
@@ -759,16 +878,22 @@ fn set_cell_window(
                 track.cached = UNSET;
             }
         }
-        let data = old.map_or(0, |cell| cell.data);
         state.cells.insert(
             (column, row),
             Cell {
                 window: Some(window),
                 stretch: [stretch; 2],
-                data,
+                image: None,
+                bitmap_size: None,
+                ..old.unwrap_or_default()
             },
         );
-        (old.and_then(|cell| cell.window), state.inner)
+        let inner = state.inner;
+        if let Some(image) = old.and_then(|cell| cell.image) {
+            state.invalidate_cell_size((column, row));
+            registry.release_image(image);
+        }
+        (old.and_then(|cell| cell.window), inner)
     };
     let (old, inner) = inner;
     // Remove the old window while keeping the cell entry.
@@ -778,7 +903,30 @@ fn set_cell_window(
     // Add the window to the inner window (slot `0xDC`) for attachment, then
     // place it in the cell.
     let inner = inner?;
-    add_child(windows, events, inner, window);
+    // A detach callback can remove the destination or install a new cell.
+    let still_ours = |registry: &WindowRegistry| {
+        registry
+            .grid_window(grid)
+            .and_then(|w| w.grid.cells.get(&(column, row)))
+            .is_some_and(|cell| cell.window == Some(window))
+    };
+    if !still_ours(&lock(windows)) {
+        return Some(false);
+    }
+    management::link_with(windows, events, inner, window);
+    {
+        let mut registry = lock(windows);
+        if !still_ours(&registry) {
+            return Some(false);
+        }
+        if registry.windows.get(&window).and_then(|w| w.parent) != Some(inner) {
+            if let Some(cell) = registry.grid_mut(grid)?.cells.get_mut(&(column, row)) {
+                cell.window = None;
+                cell.stretch = [false; 2];
+            }
+            return Some(false);
+        }
+    }
     let placed = place_cell(windows, events, grid, column, row);
     mark_dirty(windows, events, grid);
     placed?;
@@ -808,16 +956,44 @@ fn clear_all_cells(
         }
     };
     if let Some((c0, c1, r0, r1)) = bounds {
-        let area =
-            (i64::from(c1) - i64::from(c0) + 1).checked_mul(i64::from(r1) - i64::from(r0) + 1)?;
-        // A sparse table this wide would take TS3W millions of steps.
-        if area > i64::from(MAX_MEASURED_TRACKS) * 16 {
-            return None;
-        }
-        for column in c0..=c1 {
-            for row in r0..=r1 {
-                clear_cell(windows, events, grid, column, row)?;
+        use std::ops::{
+            Bound::{Excluded, Included},
+            RangeBounds,
+        };
+        // Empty, unselected coordinates have no effect. A sparse table can
+        // span the whole index range. Look up the next occupied position
+        // again after each callback, keeping the original bounds.
+        let mut start = Included((c0, r0));
+        loop {
+            let next = {
+                let registry = lock(windows);
+                let Some(window) = registry.grid_window(grid) else {
+                    return Some(false);
+                };
+                let state = &window.grid;
+                let range = (start, Included((c1, r1)));
+                let occupied = state
+                    .cells
+                    .range(range)
+                    .map(|(&key, _)| key)
+                    .find(|&(_, row)| (r0..=r1).contains(&row));
+                let selected = state.selected.iter().filter_map(|&(column, row)| {
+                    let key = match state.selection[0] {
+                        0 => (column, r0),
+                        1 => (c0, row),
+                        2 => (column, row),
+                        _ => return None,
+                    };
+                    (range.contains(&key) && (r0..=r1).contains(&key.1)).then_some(key)
+                });
+                occupied.into_iter().chain(selected).min()
+            };
+            let Some(key) = next else { break };
+            clear_cell(windows, events, grid, key.0, key.1)?;
+            if key == (c1, r1) {
+                break;
             }
+            start = Excluded(key);
         }
     }
     clear_selection(windows, events, grid)?;
@@ -1076,7 +1252,7 @@ fn update_bars(
                 bar_set_field(window, bar, key, field, false, &mut sent)?;
             }
             bar_set_value(window, bar, value, false, &mut sent)?;
-            deliver(registry, events, bar, sent);
+            deliver(windows, registry, events, bar, sent);
         }
         let area = lock(windows).grid_bar_area(grid, axis)?;
         if !store_area(windows, events, bar, area) {
@@ -1111,13 +1287,8 @@ fn refresh_inner(
     grid: u32,
     outermost: bool,
 ) -> Option<bool> {
-    let (area, inner) = {
-        let registry = lock(windows);
-        (
-            registry.inner_area(grid)?,
-            registry.grid_window(grid)?.grid.inner?,
-        )
-    };
+    let area = lock(windows).inner_area(grid)?;
+    let inner = ensure_inner(windows, events, grid)?;
     if !store_area(windows, events, inner, area) {
         return None;
     }
@@ -1127,6 +1298,7 @@ fn refresh_inner(
     }
     let mut placed = Some(());
     if outermost {
+        lock(windows).layout_text_cells(grid);
         // Native layout visits cell windows in object address order. OpenHood
         // uses handle order.
         let mut cells: Vec<(u32, (i32, i32))> = lock(windows)
@@ -1152,7 +1324,7 @@ fn refresh_inner(
 
 /// Slot `0xE4` matches a selected column (rule 0), row (1) or exact cell (2).
 /// Other rules select nothing.
-fn is_selected(state: &GridState, column: i32, row: i32) -> bool {
+pub(super) fn is_selected(state: &GridState, column: i32, row: i32) -> bool {
     let matches = |&(c, r): &(i32, i32)| match state.selection[0] {
         0 => c == column,
         1 => r == row,
@@ -1201,7 +1373,7 @@ fn forward_state(
                 ..window_event(cell, STATE_MESSAGE, new as i32)
             });
         }
-        deliver(registry, events, cell, sent);
+        deliver(windows, registry, events, cell, sent);
         button
     };
     if button {
@@ -1625,6 +1797,7 @@ pub(super) fn grid_generic_with(
                 (rows, flags & GRID_DRAW_PAST_LAST_ROW != 0)
             };
             grid_scroll_to(registry.grid_mut(handle)?, axis, *first, count, past);
+            registry.layout_text_cells(handle);
             Some(true)
         }
         // A kind 1 cell returns its window.
@@ -1711,9 +1884,8 @@ pub(super) fn grid_generic_with(
                             state.cells.insert(
                                 (*first, *second),
                                 Cell {
-                                    window: None,
-                                    stretch: [false; 2],
                                     data,
+                                    ..Cell::default()
                                 },
                             );
                         }
@@ -1742,9 +1914,20 @@ pub(super) fn grid_generic_with(
             }
             Some(true)
         }
-        // Scroll the column first, then the row. The native result is the low
-        // byte of the final call's pointer or window flags. The bridge returns
-        // true.
+        GRID_GET_CELL_IMAGE => {
+            let Some(image) = window
+                .grid
+                .cells
+                .get(&(*first, *second))
+                .and_then(|cell| cell.image)
+            else {
+                return Some(false);
+            };
+            *third = registry.retain_image(image)?;
+            Some(true)
+        }
+        GRID_CURSOR_HIT_TEST => registry.grid_hit_test(handle, first, second, third),
+        // The wrapper reports success after scrolling both axes.
         GRID_SCROLL_TO_CELL => {
             let state = registry.grid_mut(handle)?;
             grid_scroll_to(
@@ -1761,6 +1944,7 @@ pub(super) fn grid_generic_with(
                 rows,
                 flags & GRID_DRAW_PAST_LAST_ROW != 0,
             );
+            registry.layout_text_cells(handle);
             Some(true)
         }
         // Use horizontal measurements for 49 and vertical for 50.
@@ -1820,6 +2004,20 @@ pub(super) fn grid_generic_events(
         return Some(false);
     }
     match operation {
+        GRID_SET_CELL_IMAGE => {
+            commands::set_image(windows, events, handle, *first, *second, *third)
+        }
+        GRID_DELETE_COLUMNS | GRID_DELETE_ROWS => commands::delete(
+            windows,
+            events,
+            handle,
+            usize::from(operation == GRID_DELETE_ROWS),
+            *first,
+            *second,
+        ),
+        code if GRID_CELL_COLORS.contains(&code) => {
+            commands::set_color(&mut lock(windows), handle, (*first, *second), code, *third)
+        }
         GRID_CLEAR_CELL => clear_cell(windows, events, handle, *first, *second),
         GRID_CLEAR_ALL_CELLS => clear_all_cells(windows, events, handle),
         // `c` must be a window handle (native prefix `0x30`). A nonzero `f`
@@ -1856,6 +2054,10 @@ pub(super) fn grid_generic_events(
         GRID_ADD_TO_SELECTION => select_cell(windows, events, handle, *first, *second, *third != 0),
         GRID_SCROLL_CELL_H => scroll_cells(windows, events, handle, 0, *first),
         GRID_SCROLL_CELL_V => scroll_cells(windows, events, handle, 1, *first),
+        GRID_SCROLL_PAGE_H | GRID_SCROLL_PAGE_V => {
+            let axis = usize::from(operation == GRID_SCROLL_PAGE_V);
+            scroll_cells(windows, events, handle, axis, first.wrapping_mul(4))
+        }
         GRID_SCROLL_UNITS_H => scroll_units(windows, events, handle, 0, *first),
         GRID_SCROLL_UNITS_V => scroll_units(windows, events, handle, 1, *first),
         GRID_MAKE_CELL_VISIBLE => make_cell_visible(windows, events, handle, *first, *second),
@@ -1874,6 +2076,8 @@ pub(super) fn grid_generic_events(
 
 #[cfg(test)]
 mod tests {
+    mod operations;
+
     use std::cell::RefCell;
 
     use super::super::{
@@ -2174,10 +2378,12 @@ mod tests {
             <prop propid="0xeec1b005" type="rectf" value="0,0,180,70"/>
             <prop propid="0xeec2b010" type="struct">
               <struct cls="CellFormat">
+                <prop propid="1" type="uint32" value="123"/>
                 <prop propid="2" type="uint32" count="8">
                   <value>1</value><value>2</value><value>3</value><value>4</value>
                   <value>5</value><value>6</value><value>7</value><value>0x8</value>
                 </prop>
+                <prop propid="3" type="int8" value="0"/>
                 <prop propid="4" type="int8" value="4"/>
                 <prop propid="5" type="int8" value="5"/>
               </struct>
@@ -2188,10 +2394,11 @@ mod tests {
         let events = |_: UiEvent| {};
         let layout = build_layout(&windows, &events, &graph, Some(MAIN_WINDOW)).unwrap();
         let grid = lock(&windows).exported_window(layout, 1).unwrap();
-        assert_eq!(
-            lock(&windows).windows[&grid].grid.format.colors,
-            [2, 8, 6, 4]
-        );
+        let format = lock(&windows).windows[&grid].grid.format;
+        assert_eq!(format.colors, [2, 8, 6, 4]);
+        assert_eq!(format.text_colors, [1, 7, 5, 3]);
+        assert_eq!(format.text_style, 123);
+        assert_eq!(format.wrapping, 0);
         let cell = cell_window(&windows, [40.0, 10.0]);
         assert_eq!(
             set_cell_window(&windows, &events, grid, 0, 0, cell, false),
@@ -2512,11 +2719,14 @@ mod tests {
             run(GRID_GET_FIRST_VISIBLE_CELL, 9, 9, 7),
             (Some(true), 1, 0, 7, 0.0)
         );
-        // Background colours start at zero; each has its own field.
-        assert_eq!(run(39, 0, 0, 7).3, 0);
+        // The constructor clears these fields before initializing the
+        // default format. Each state has its own background.
+        assert_eq!(run(35, 0, 0, 7).3, u32::MAX);
+        assert_eq!(run(37, 0, 0, 7).3, 0xff00_0000);
+        assert_eq!(run(39, 0, 0, 7).3, 0xff00_0000);
         assert_eq!(run(38, 0, 0, 7).0, Some(true));
         assert_eq!(run(39, 0, 0, 0).3, 7);
-        assert_eq!(run(41, 0, 0, 7).3, 0);
+        assert_eq!(run(41, 0, 0, 7).3, u32::MAX);
         assert_eq!(truncate_to_i32(f32::NAN), i32::MIN);
         assert_eq!(truncate_to_i32(-2.9), -2);
         assert_eq!(truncate_to_low_u32(-1.5), u32::MAX);

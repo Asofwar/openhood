@@ -8,7 +8,7 @@ use std::{
 
 use oh_dbpf::Tgi;
 use oh_formats::{
-    character_materials::{parse_comp, CompNode},
+    character_materials::{parse_comp, parse_recipe, CompNode, Recipe},
     types,
 };
 
@@ -21,6 +21,37 @@ use template::Template;
 mod expression;
 mod step;
 mod template;
+
+/// Compile the same template graph for a world object's diffuse and
+/// specular destinations, without creating or mutating a CAS builder.
+#[cfg(native_stubs)]
+pub(crate) fn design_programs(
+    xml: &[u16],
+    mut allocate: impl FnMut() -> Option<Tgi>,
+) -> Option<Vec<(u32, Option<Tgi>, Recipe)>> {
+    let vfs = resources::player_vfs().ok()?;
+    let template = Template::read(xml, &|key| {
+        let bytes = vfs.read(&vfs.get(&key)?).ok()?;
+        parse_comp(&bytes).ok()
+    })?;
+    let keys: BTreeMap<_, _> = template
+        .pattern_ids()
+        .map(|id| Some((id, allocate()?)))
+        .collect::<Option<_>>()?;
+    let mut programs = Vec::new();
+    for output in template.compile(&keys)? {
+        let fabric = keys.get(&output.name).copied();
+        let id = if fabric.is_some() {
+            output.name
+        } else if output.specular {
+            0xad52_8a60
+        } else {
+            oh_formats::rcol::DIFFUSE_MAP
+        };
+        programs.push((id, fabric, output.recipe));
+    }
+    Some(programs)
+}
 
 const EMPTY: Tgi = Tgi {
     type_id: 0,
@@ -68,6 +99,143 @@ fn allocate(state: &mut u32, type_id: u32, occupied: impl Fn(&Tgi) -> bool) -> T
     key
 }
 
+fn active_keys(builders: &BTreeMap<u32, super::Builder>) -> BTreeSet<Tgi> {
+    builders
+        .values()
+        .flat_map(|b| &b.parts)
+        .flat_map(|part| {
+            part.channels
+                .iter()
+                .flatten()
+                .flatten()
+                .chain(part.bindings.values())
+        })
+        .filter(|m| m.recipe.is_some())
+        .map(|m| m.key)
+        .collect()
+}
+
+fn reserve(
+    part: &mut super::parts::Part,
+    seed: &mut u32,
+    id: u32,
+    type_id: u32,
+    active: &mut BTreeSet<Tgi>,
+    occupied: impl Fn(&Tgi) -> bool,
+) -> Tgi {
+    part.bindings
+        .entry(id)
+        .or_insert_with(|| {
+            let key = allocate(seed, type_id, |key| active.contains(key) || occupied(key));
+            active.insert(key);
+            Material { key, recipe: None }
+        })
+        .key
+}
+
+/// GetPatternKey reserves a fabric key even before the design compiles.
+/// The delegate argument is unused by this synchronous lookup.
+pub(crate) fn pattern_key(handle: u32, key: [u8; 16], id: u32) -> [u8; 16] {
+    let key = resources::managed_key(key);
+    let mut builders = BUILDERS.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(part) = builders
+        .get(&handle)
+        .and_then(|b| b.parts.iter().find(|p| p.key == key))
+    else {
+        return [0; 16];
+    };
+    if let Some(found) = part.bindings.get(&id) {
+        return resources::managed_key_bytes(Some(found.key));
+    }
+    let mut active = active_keys(&builders);
+    let builder = builders.get_mut(&handle).expect("locked builder");
+    let part = builder
+        .parts
+        .iter_mut()
+        .find(|p| p.key == key)
+        .expect("locked part");
+    let reserved = reserve(
+        part,
+        &mut builder.material_seed,
+        id,
+        types::TXTF,
+        &mut active,
+        resources::resource_exists_by_key,
+    );
+    resources::managed_key_bytes(Some(reserved))
+}
+
+fn resource_type(mask: u32) -> u32 {
+    if mask == 0 {
+        types::TXTF
+    } else {
+        types::TXTC
+    }
+}
+
+fn install(
+    part: &mut super::parts::Part,
+    dirty: &mut u32,
+    atlases: &mut [u32; 2],
+    name: u32,
+    mask: u32,
+    specular: bool,
+    recipe: Recipe,
+) {
+    let slot = usize::from(specular);
+    let material = part.bindings.get_mut(&name).expect("reserved material");
+    material.recipe = Some(Arc::new(recipe));
+    *dirty |= 0x100 << slot;
+    if mask != 0 {
+        part.channels[slot][mask.trailing_zeros() as usize] = Some(material.clone());
+        atlases[slot] |= mask;
+    }
+}
+
+/// Script calls choose the output channel explicitly. The serialized
+/// part type describes the recipe and may differ from the attachment.
+pub(crate) fn set_compositor(
+    handle: u32,
+    key: [u8; 16],
+    mask: u32,
+    specular: bool,
+    name: u32,
+    data: &[u8],
+) {
+    if data.is_empty() || (mask != 0 && mask & super::ALL_ATLASES == 0) {
+        return;
+    }
+    let Ok(recipe) = parse_recipe(data) else {
+        return;
+    };
+    let key = resources::managed_key(key);
+    let mut builders = BUILDERS.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut active = active_keys(&builders);
+    let Some(builder) = builders.get_mut(&handle) else {
+        return;
+    };
+    let Some(part) = builder.parts.iter_mut().find(|p| p.key == key) else {
+        return;
+    };
+    reserve(
+        part,
+        &mut builder.material_seed,
+        name,
+        resource_type(mask),
+        &mut active,
+        resources::resource_exists_by_key,
+    );
+    install(
+        part,
+        &mut builder.dirty,
+        &mut builder.dirty_atlases,
+        name,
+        mask,
+        specular,
+        recipe,
+    );
+}
+
 fn apply_with(
     handle: u32,
     key: Tgi,
@@ -83,19 +251,7 @@ fn apply_with(
         return false;
     };
     let mut builders = BUILDERS.lock().unwrap_or_else(PoisonError::into_inner);
-    let mut active = builders
-        .values()
-        .flat_map(|b| &b.parts)
-        .flat_map(|part| {
-            part.channels
-                .iter()
-                .flatten()
-                .flatten()
-                .chain(part.bindings.values())
-        })
-        .filter(|m| m.recipe.is_some())
-        .map(|m| m.key)
-        .collect::<BTreeSet<_>>();
+    let mut active = active_keys(&builders);
     let Some(builder) = builders.get_mut(&handle) else {
         return false;
     };
@@ -109,16 +265,14 @@ fn apply_with(
     // Pattern names reserve fabric keys before any root recipe reads them.
     // Applying another design reuses the key of an existing name.
     let mut binding = |id, type_id| {
-        part.bindings
-            .entry(id)
-            .or_insert_with(|| {
-                let key = allocate(&mut builder.material_seed, type_id, |key| {
-                    active.contains(key) || occupied(key)
-                });
-                active.insert(key);
-                Material { key, recipe: None }
-            })
-            .key
+        reserve(
+            part,
+            &mut builder.material_seed,
+            id,
+            type_id,
+            &mut active,
+            &occupied,
+        )
     };
     let keys: BTreeMap<_, _> = template
         .pattern_ids()
@@ -128,29 +282,21 @@ fn apply_with(
         return false;
     };
     for output in &destinations {
-        let type_id = if output.recipe.part_type == 0 {
-            types::TXTF
-        } else {
-            types::TXTC
-        };
-        binding(output.name, type_id);
+        binding(output.name, resource_type(output.recipe.part_type));
     }
 
     // No channels change until every destination, including child fabrics,
     // has compiled. The separate SetPartPreset operation owns the XML.
     for output in destinations {
-        let slot = usize::from(output.specular);
-        let mask = output.recipe.part_type;
-        let material = part
-            .bindings
-            .get_mut(&output.name)
-            .expect("reserved material");
-        material.recipe = Some(Arc::new(output.recipe));
-        builder.dirty |= 0x100 << slot;
-        if mask != 0 {
-            part.channels[slot][mask.trailing_zeros() as usize] = Some(material.clone());
-            builder.dirty_atlases[slot] |= mask;
-        }
+        install(
+            part,
+            &mut builder.dirty,
+            &mut builder.dirty_atlases,
+            output.name,
+            output.recipe.part_type,
+            output.specular,
+            output.recipe,
+        );
     }
     true
 }

@@ -19,14 +19,18 @@ use types::XML;
 
 use crate::name_guid_lookup::NameGuidLookup;
 use crate::save_resource_scope;
+use crate::sim_builder::user_outfits;
 use oh_vfs::{GameInstall, Vfs};
 
 mod cas_catalog;
 mod cas_defaults;
+pub(crate) mod name_map;
 pub(crate) mod part_data;
 mod preset_xml;
-mod user_presets;
-pub(crate) use cas_catalog::{replacement_cas_part, select_cas_part};
+pub(crate) mod skin;
+pub(crate) mod tcc;
+pub(crate) mod user_presets;
+pub(crate) use cas_catalog::{replacement_cas_part, select_cas_part, thumbnail_cas_part};
 
 const MAX_XML_BYTES: usize = 64 * 1024 * 1024;
 pub(super) const PRODUCT_PACKS: [&str; 20] = [
@@ -35,6 +39,8 @@ pub(super) const PRODUCT_PACKS: [&str; 20] = [
 ];
 
 type XmlParser = extern "system" fn(*const u8, usize) -> *mut c_void;
+
+pub(crate) mod game_paths;
 
 struct XmlResources {
     vfs: Vfs,
@@ -91,6 +97,12 @@ fn configure(parser: Option<XmlParser>) -> Result<()> {
             product_flags,
         })
         .map_err(|_| anyhow!("XML lookup already enabled"))
+}
+
+/// Publish the product index at the same point as the resource view used
+/// by GetProduct. A failed or incomplete mount never exposes this view.
+pub(super) fn catalog_index() -> Option<&'static Vfs> {
+    XML_RESOURCES.get().map(|resources| &resources.vfs)
 }
 
 fn installed_name_guids() -> Option<&'static NameGuidLookup> {
@@ -165,6 +177,10 @@ pub(super) fn deleted_audio_stream(vfs: &Vfs, name: &str) -> Result<bool> {
 }
 
 pub(super) fn find_installed_resource(key: Tgi) -> Result<Option<Cow<'static, [u8]>>> {
+    #[cfg(native_stubs)]
+    if let Some(bytes) = crate::download_content::install::resource(key) {
+        return Ok(Some(Cow::Owned(bytes)));
+    }
     let vfs = &XML_RESOURCES
         .get()
         .context("installed resources are unavailable")?
@@ -239,16 +255,35 @@ pub(crate) fn steering_sides(flags: u32) -> Result<[f32; 4]> {
         .context("unresolved steering body extents")
 }
 
-/// Reads the installed CAS definitions once and returns the Steam Rect ABI bytes.
+/// The avoidance footprint and foot boundary use different columns of the
+/// same selected CAS row, and may resolve independently across packages.
 pub(crate) fn dynamic_avoidance_rect(flags: u32) -> [u8; 16] {
+    species_rect(
+        flags,
+        "RouteManager_GetDynamicAvoidanceFootprintRectForAgeSpecies",
+        DynamicAvoidanceDefinitions::sides,
+    )
+}
+
+pub(crate) fn foot_boundary_rect(flags: u32) -> [u8; 16] {
+    species_rect(
+        flags,
+        "RouteManager_GetFootBoundaryRectForAgeSpecies",
+        DynamicAvoidanceDefinitions::rect,
+    )
+}
+
+fn species_rect(
+    flags: u32,
+    name: &'static str,
+    get: fn(&DynamicAvoidanceDefinitions, u32) -> Option<[f32; 4]>,
+) -> [u8; 16] {
     let Some(resources) = XML_RESOURCES.get() else {
         return [0; 16];
     };
-    let Some(rect) = routing_dimensions(resources).and_then(|definitions| definitions.rect(flags))
+    let Some(rect) = routing_dimensions(resources).and_then(|definitions| get(definitions, flags))
     else {
-        crate::saved_native_reader::record_unimplemented(
-            "RouteManager_GetDynamicAvoidanceFootprintRectForAgeSpecies",
-        );
+        crate::saved_native_reader::record_unimplemented(name);
         return [0; 16];
     };
     let mut bytes = [0; 16];
@@ -267,6 +302,13 @@ pub(crate) fn installed_product_flags() -> u32 {
 
 /// Supplies an explicitly selected installed world to the original command-line facade.
 pub(crate) fn command_line_switch(flag: &str) -> *mut c_void {
+    if flag.eq_ignore_ascii_case("generateThumbnails") {
+        let Some(selection) = env::var_os("OPENHOOD_BOOT_GENERATE_THUMBNAILS") else {
+            return null_mut();
+        };
+        let units = selection.encode_wide().collect::<Vec<_>>();
+        return task_string(&units, 0u16).map_or(null_mut(), |value| value.cast());
+    }
     if flag.eq_ignore_ascii_case("SimulatorRandomSeed") {
         let Some(seed) = crate::random::configured_seed() else {
             return null_mut();
@@ -356,14 +398,15 @@ static SIM_OUTFITS: Mutex<Vec<LoadedOutfit>> = Mutex::new(Vec::new());
 struct LoadedOutfit {
     handles: Vec<u32>,
     source: Option<(Tgi, save_resource_scope::OutfitOrigin)>,
+    bytes: Arc<[u8]>,
     rig: Option<Tgi>,
     data: Arc<sim_presets::Outfit>,
-    weights: Option<[f32; 4]>,
+    edits: sim_presets::OutfitEdits,
 }
 
 impl LoadedOutfit {
     fn morphs(&self) -> [f32; 4] {
-        self.weights.unwrap_or_else(|| {
+        self.edits.weights.unwrap_or_else(|| {
             let appearance = &self.data.appearance;
             let [a, b, c] = appearance.body_weights.unwrap_or_default();
             [a, b, c, appearance.morph_d.unwrap_or_default()]
@@ -393,14 +436,15 @@ pub(crate) fn sim_outfit_rig_key(handle: u32) -> [u8; 16] {
 pub(super) fn with_outfit<R>(key: Tgi, read: impl Fn(&[u8]) -> Result<R>) -> Result<R> {
     with_outfit_source(key, |bytes, origin| {
         let source = (key, origin);
-        let weights = SIM_OUTFITS
+        let edits = SIM_OUTFITS
             .lock()
             .map_err(|_| anyhow!("outfit handle lock is poisoned"))?
             .iter()
             .find(|entry| entry.source.as_ref() == Some(&source))
-            .and_then(|entry| entry.weights);
-        match weights {
-            Some(weights) => read(&sim_presets::copy_simo_with_morph_weights(bytes, weights)?),
+            .filter(|entry| !entry.edits.is_empty())
+            .map(|entry| entry.edits.clone());
+        match edits {
+            Some(edits) => read(&edits.snapshot(bytes)?),
             None => read(bytes),
         }
     })
@@ -410,9 +454,18 @@ fn with_outfit_source<R>(
     key: Tgi,
     read: impl Fn(&[u8], save_resource_scope::OutfitOrigin) -> Result<R>,
 ) -> Result<R> {
-    ensure!(key.type_id == types::SIMO, "outfit key {key} is not a SIMO");
+    ensure!(
+        user_outfits::is_outfit(key.type_id),
+        "invalid outfit key {key}"
+    );
     if let Some(value) = save_resource_scope::with_outfit_origin(&key, &read)? {
         return Ok(value);
+    }
+    if let Some(data) = user_outfits::data(key) {
+        return read(
+            &data,
+            save_resource_scope::OutfitOrigin::Cached(Arc::downgrade(&data)),
+        );
     }
     with_installed_cas_resource(key, |bytes| {
         read(bytes, save_resource_scope::OutfitOrigin::Installed)
@@ -428,6 +481,14 @@ fn with_cas_resource<R>(key: Tgi, read: impl Fn(&[u8]) -> Result<R>) -> Result<R
 }
 
 fn with_installed_cas_resource<R>(key: Tgi, read: impl FnOnce(&[u8]) -> Result<R>) -> Result<R> {
+    #[cfg(native_stubs)]
+    if let Some(data) = crate::download_content::source::saved_resource(key) {
+        return read(&data);
+    }
+    ensure!(
+        !user_presets::removed_color(key),
+        "removed color resource {key}"
+    );
     let vfs = player_vfs()?;
     let entry = vfs
         .get(&key)
@@ -441,7 +502,16 @@ pub(crate) fn color_info(resource_key: [u8; 16]) -> *mut c_void {
     with_cas_resource(managed_key(resource_key), counted_bytes).unwrap_or(null_mut())
 }
 
-fn counted_bytes(data: &[u8]) -> Result<*mut c_void> {
+/// Native callers own a VT_UI1 SAFEARRAY, including for empty streams.
+pub(crate) fn raw_color_info(resource_key: [u8; 16]) -> *mut c_void {
+    with_cas_resource(
+        managed_key(resource_key),
+        crate::native::safearray::allocate_allow_empty,
+    )
+    .unwrap_or(null_mut())
+}
+
+pub(crate) fn counted_bytes(data: &[u8]) -> Result<*mut c_void> {
     let length = data
         .len()
         .checked_add(size_of::<i32>())
@@ -478,6 +548,7 @@ pub(crate) fn sim_outfit_load(resource_key: [u8; 16]) -> u32 {
             outfit,
             outfit_rig(flags),
             Some((key, origin)),
+            bytes,
         ))
     })
     .unwrap_or_default()
@@ -485,13 +556,14 @@ pub(crate) fn sim_outfit_load(resource_key: [u8; 16]) -> u32 {
 
 #[cfg(test)]
 fn register_sim_outfit(data: sim_presets::Outfit, rig: Option<Tgi>) -> u32 {
-    register_outfit_source(data, rig, None)
+    register_outfit_source(data, rig, None, &[])
 }
 
 fn register_outfit_source(
     data: sim_presets::Outfit,
     rig: Option<Tgi>,
     source: Option<(Tgi, save_resource_scope::OutfitOrigin)>,
+    bytes: &[u8],
 ) -> u32 {
     let Ok(mut outfits) = SIM_OUTFITS.lock() else {
         return 0;
@@ -509,9 +581,10 @@ fn register_outfit_source(
     outfits.push(LoadedOutfit {
         handles: vec![handle],
         source,
+        bytes: Arc::from(bytes),
         rig,
         data: Arc::new(data),
-        weights: None,
+        edits: sim_presets::OutfitEdits::default(),
     });
     handle
 }
@@ -587,22 +660,48 @@ pub(crate) fn installed_resource_exists(key: &Tgi) -> Option<bool> {
 
 /// The UI can also load memory images before any save is written.
 pub(crate) fn image_resource_exists(key: &Tgi) -> Option<bool> {
-    if crate::photo_resource::is_photo(key) && save_resource_scope::contains(key) {
+    #[cfg(native_stubs)]
+    if crate::thumbnail_manager::pregeneration::packed(*key).is_some() {
+        return Some(true);
+    }
+    if crate::household_thumbnails::is_image(*key) {
+        if save_resource_scope::household_image_evicted(*key) {
+            return Some(false);
+        }
+        if save_resource_scope::contains(key) {
+            return Some(true);
+        }
+    }
+    if (crate::photo_resource::is_photo(key)
+        || crate::recording::is_video(key)
+        || crate::sculpture::is_sculpture(key))
+        && save_resource_scope::contains(key)
+    {
         return Some(true);
     }
     installed_resource_exists(key)
 }
 
 fn resource_packages(type_id: u32) -> Option<&'static Vfs> {
-    if matches!(type_id, types::CASP | types::SIMO) {
+    if type_id == types::CASP
+        || user_outfits::is_outfit(type_id)
+        || user_presets::color_type(type_id)
+    {
         return player_vfs().ok();
     }
     XML_RESOURCES.get().map(|resources| &resources.vfs)
 }
 
 pub(crate) fn resource_exists_by_key(key: &Tgi) -> bool {
+    #[cfg(native_stubs)]
+    if crate::download_content::install::contains(key) {
+        return true;
+    }
     (key.type_id != XML && save_resource_scope::contains(key))
-        || resource_packages(key.type_id).is_some_and(|packages| packages.get(key).is_some())
+        || user_outfits::contains(key)
+        || user_presets::has_color(*key)
+        || (!user_presets::removed_color(*key)
+            && resource_packages(key.type_id).is_some_and(|packages| packages.get(key).is_some()))
 }
 
 pub(crate) fn read_saved_lot(lot_key: Tgi) -> Result<()> {
@@ -716,26 +815,82 @@ pub(crate) fn keys_of_type(type_id: u32) -> Vec<Tgi> {
         .flat_map(|vfs| vfs.iter_type(type_id))
         .map(|row| row.tgi())
         .collect();
+    if user_outfits::is_outfit(type_id) {
+        keys.extend(user_outfits::keys(type_id));
+    }
+    if user_presets::color_type(type_id) {
+        keys.retain(|&k| !user_presets::removed_color(k));
+        keys.extend(user_presets::color_keys(type_id));
+    }
     if type_id != XML {
         keys.extend(save_resource_scope::keys_of_type(type_id));
     }
     keys
 }
 
-/// Answers `Simulator_CountResources` for an installed key.
-///
-/// The stock function lists every mounted entry matching the key and returns
-/// how many it found. Its only caller discards the result, so OpenHood
-/// reports whether the winning key exists without counting shadowed copies.
+/// The manager compares the instance low word before the high word,
+/// then group and type. The output slot advances even for a failed load.
+fn simulation_words(mut keys: Vec<Tgi>, mut readable: impl FnMut(Tgi) -> bool) -> Vec<u32> {
+    keys.sort_unstable_by_key(|k| (k.instance as u32, k.instance >> 32, k.group, k.type_id));
+    keys.dedup();
+    let mut words = Vec::with_capacity(keys.len() * 2);
+    for key in keys {
+        let value = if readable(key) { key.instance } else { 0 };
+        words.extend([value as u32, (value >> 32) as u32]);
+    }
+    words
+}
+
+fn mounted_simulation_words() -> Result<Vec<u32>> {
+    let vfs = player_vfs()?;
+    let mut keys: Vec<_> = vfs
+        .iter_type(types::OBJK)
+        .map(|entry| entry.tgi())
+        .collect();
+    keys.extend(save_resource_scope::keys_of_type(types::OBJK));
+    let words = simulation_words(keys, |key| {
+        let valid = |data: &[u8]| oh_formats::objd::parse_objk_visibility(data).is_ok();
+        if save_resource_scope::contains(&key) {
+            return save_resource_scope::with_resource(&key, |data| Ok(valid(data)))
+                .ok()
+                .flatten()
+                .unwrap_or(false);
+        }
+        vfs.get(&key)
+            .and_then(|item| vfs.read(&item).ok())
+            .is_some_and(|data| valid(&data))
+    });
+    Ok(words)
+}
+
+pub(crate) fn simulation_keys() -> *mut c_void {
+    mounted_simulation_words()
+        .and_then(|words| crate::slots::allocate_counted_words(&words))
+        .unwrap_or(null_mut())
+}
+
+pub(crate) fn simulation_keys_array() -> *mut c_void {
+    mounted_simulation_words()
+        .and_then(|words| crate::native::safearray::allocate_pairs(&words))
+        .unwrap_or_else(|error| {
+            let _ = writeln!(
+                io::stderr().lock(),
+                "Cannot return simulation keys: {error:#}"
+            );
+            null_mut()
+        })
+}
+
+/// One slot per mounted database, in the same order as the indexed reads.
 pub(crate) fn count_resources(instance: u64, group: u32, type_id: u32) -> u32 {
     let key = Tgi {
         type_id,
         group,
         instance,
     };
-    let saved = (crate::photo_resource::is_photo(&key) || type_id == types::SIMO)
-        && save_resource_scope::contains(&key);
+    let saved = type_id != XML && save_resource_scope::contains(&key);
     u32::from(saved)
+        + u32::from(user_outfits::contains(&key))
         + resource_packages(type_id)
             .map_or(0, |vfs| counted_resource(vfs, type_id, group, instance))
 }
@@ -746,7 +901,89 @@ fn counted_resource(vfs: &Vfs, type_id: u32, group: u32, instance: u64) -> u32 {
         group,
         instance,
     };
-    u32::from(vfs.get(&key).is_some())
+    vfs.copy_count(&key).unwrap_or_else(|error| {
+        eprintln!("Cannot count sources of {key}: {error:#}");
+        0
+    }) as u32
+}
+
+fn indexed_bytes(index: u32, key: Tgi) -> Result<Option<Cow<'static, [u8]>>> {
+    let mut index = index as usize;
+    if key.type_id != XML && save_resource_scope::contains(&key) {
+        if index == 0 {
+            return save_resource_scope::with_resource(&key, |data| {
+                ensure!(
+                    (1..=MAX_XML_BYTES).contains(&data.len()),
+                    "unsupported saved XML size"
+                );
+                Ok(Cow::Owned(data.to_vec()))
+            });
+        }
+        index -= 1;
+    }
+    if user_outfits::contains(&key) {
+        if index == 0 {
+            return Ok(user_outfits::data(key).map(|bytes| Cow::Owned(bytes.to_vec())));
+        }
+        index -= 1;
+    }
+    let Some(vfs) = resource_packages(key.type_id) else {
+        return Ok(None);
+    };
+    let Some(bytes) = vfs.read_copy(&key, index)? else {
+        return Ok(None);
+    };
+    ensure!(
+        (1..=MAX_XML_BYTES).contains(&bytes.len()),
+        "unsupported indexed XML size"
+    );
+    Ok(Some(bytes))
+}
+
+fn nth_xml<R: Default>(index: u32, key: Tgi, read: impl FnOnce(&[u8]) -> Result<R>) -> R {
+    match indexed_bytes(index, key).and_then(|bytes| bytes.as_deref().map(read).transpose()) {
+        Ok(value) => value.unwrap_or_default(),
+        Err(error) => {
+            if !matches!(
+                error.downcast_ref::<oh_dbpf::DbpfError>(),
+                Some(oh_dbpf::DbpfError::NoResourceStream(_))
+            ) {
+                eprintln!("Cannot read XML copy {index} of {key}: {error:#}");
+            }
+            R::default()
+        }
+    }
+}
+
+pub(crate) fn nth_document(index: u32, instance: u64, group: u32, type_id: u32) -> *mut c_void {
+    let Some(resources) = XML_RESOURCES.get() else {
+        return null_mut();
+    };
+    nth_xml(
+        index,
+        Tgi {
+            type_id,
+            group,
+            instance,
+        },
+        |bytes| Ok((resources.parser)(bytes.as_ptr(), bytes.len())),
+    )
+}
+
+pub(crate) fn nth_string(index: u32, instance: u64, group: u32, type_id: u32) -> *const u8 {
+    nth_xml(
+        index,
+        Tgi {
+            type_id,
+            group,
+            instance,
+        },
+        |bytes| {
+            let text = decode_xml_text(bytes)?;
+            ensure!(!text.contains('\0'), "XML text contains a null character");
+            Ok(task_string(text.as_bytes(), 0)? as *const u8)
+        },
+    )
 }
 
 pub(crate) fn task_string<T: Copy>(units: &[T], terminator: T) -> Result<*mut T> {
@@ -1030,6 +1267,7 @@ mod tests {
 
     #[test]
     fn color_info_copies_the_exact_saved_stream_into_an_owned_byte_array() -> anyhow::Result<()> {
+        use crate::native::safearray;
         use oh_dbpf::{Package, PackageWriter};
         use std::sync::Arc;
         extern "system" {
@@ -1051,8 +1289,15 @@ mod tests {
         let package = Arc::new(Package::from_bytes(writer.finish()?)?);
         let world = crate::save_resource_scope::mount_saved_world(package, None, None)?;
         let block = super::color_info(super::managed_key_bytes(Some(key)));
+        let raw = super::raw_color_info(super::managed_key_bytes(Some(key)));
         drop(world);
         assert!(!block.is_null());
+        assert!(!raw.is_null());
+        // SAFETY: only the test owns the newly returned array, which is
+        // independent of the DBPF mapping that has just been released.
+        let copy = unsafe { safearray::read::<u8>(raw) };
+        unsafe { safearray::destroy(raw) };
+        assert_eq!(copy, Some(Some(bytes.to_vec())));
         let empty = super::counted_bytes(&[])?;
         // Both calls transfer ownership of one allocation, independent of the mount.
         unsafe {
@@ -1063,6 +1308,29 @@ mod tests {
             CoTaskMemFree(empty);
         }
         Ok(())
+    }
+
+    #[test]
+    fn simulator_compares_instance_words_and_keeps_unreadable_slots() {
+        let key = |instance, group| Tgi {
+            instance,
+            group,
+            type_id: types::OBJK,
+        };
+        let low = key(2, 0);
+        let high = key(0x1_0000_0001, 4);
+        let other = key(high.instance, 3);
+        let values = super::simulation_words(vec![low, high, other, low], |k| k != high);
+        assert_eq!(values, [1, 1, 0, 0, 2, 0]);
+        let array = crate::native::safearray::allocate_pairs(&values).unwrap();
+        // SAFETY: the caller owns this array through the read and releases it once.
+        unsafe {
+            assert_eq!(
+                crate::native::safearray::read::<u64>(array),
+                Some(Some(vec![other.instance, 0, low.instance])),
+            );
+            crate::native::safearray::destroy(array);
+        }
     }
 
     #[test]

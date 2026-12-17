@@ -1,7 +1,10 @@
 //! Private interaction-menu models use the live controllers, without a lot
 //! placement, a world camera or a thumbnail pose.
 use super::*;
-use abi::{UiSimCameraV1, UiSimHeadV1, VisitUiSimFrameV1};
+use abi::{
+    UiSimCameraV1, UiSimHeadV1, UiSimSceneV2, UiSimViewV2, VisitUiSimFrameV1, VisitUiSimFrameV2,
+};
+use glam::Quat;
 use oh_formats::audio_tuning::name_hash;
 use oh_render::preview::{CameraView, HeadDraw, HeadPipeline, RenderTarget};
 
@@ -12,12 +15,35 @@ mod tests;
 
 pub(in crate::saved_scene) type Images = BTreeMap<u32, wgpu::TextureView>;
 
-pub(in crate::saved_scene) fn load(library: &libloading::Library) -> Result<VisitUiSimFrameV1> {
-    // SAFETY: the scene worker keeps this versioned, synchronous visitor mapped.
-    Ok(
-        *unsafe { library.get::<VisitUiSimFrameV1>(abi::UI_SIM_SYMBOL_V1) }
-            .context("find the private Sim frame visitor")?,
-    )
+#[derive(Clone, Copy)]
+enum Visitor {
+    Menu(VisitUiSimFrameV1),
+    Scene(VisitUiSimFrameV2),
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::saved_scene) struct Source {
+    frame: Visitor,
+    light: abi::ReadLightRigV1,
+}
+
+pub(in crate::saved_scene) fn load(library: &libloading::Library) -> Result<Source> {
+    // SAFETY: the scene worker holds the library for both synchronous calls.
+    Ok(Source {
+        frame: unsafe {
+            if let Ok(visit) = library.get::<VisitUiSimFrameV2>(abi::UI_SIM_SYMBOL_V2) {
+                Visitor::Scene(*visit)
+            } else {
+                Visitor::Menu(
+                    *library
+                        .get::<VisitUiSimFrameV1>(abi::UI_SIM_SYMBOL_V1)
+                        .context("find the private Sim frame visitor")?,
+                )
+            }
+        },
+        light: *unsafe { library.get::<abi::ReadLightRigV1>(abi::LIGHT_RIG_SYMBOL_V1) }
+            .context("find object lighting")?,
+    })
 }
 
 extern "system" fn accept_head(
@@ -25,14 +51,34 @@ extern "system" fn accept_head(
     actor: *const SimActorV2,
     head: *const UiSimHeadV1,
 ) {
-    receive(context, actor, Some(head));
+    // SAFETY: the V1 visitor lends a single immutable descriptor.
+    let Some(head) = (unsafe { head.as_ref() }) else {
+        return receive(context, actor, Some(std::ptr::null()));
+    };
+    let scene = UiSimSceneV2 {
+        head: *head,
+        view: UiSimViewV2 {
+            mode: abi::UI_FRAME_MENU,
+            ..Default::default()
+        },
+    };
+    receive(context, actor, Some(&scene));
+}
+
+extern "system" fn accept_scene(
+    context: *mut c_void,
+    actor: *const SimActorV2,
+    scene: *const UiSimSceneV2,
+) {
+    receive(context, actor, Some(scene));
 }
 
 #[derive(PartialEq)]
 struct Stamp {
     handle: u32,
     guid: u64,
-    head: UiSimHeadV1,
+    scene: UiSimSceneV2,
+    light: u32,
     samples: Vec<SimSampleV1>,
 }
 
@@ -46,6 +92,7 @@ pub(super) struct Cache {
     actors: BTreeMap<u32, (Actor, GpuMesh)>,
     windows: BTreeMap<u32, Window>,
     pipeline: Option<HeadPipeline>,
+    lights: BTreeMap<u32, Option<wgpu::BindGroup>>,
 }
 
 fn camera(head: Vec3, fit: UiSimCameraV1, size: [f32; 2]) -> Result<CameraView> {
@@ -67,16 +114,56 @@ fn camera(head: Vec3, fit: UiSimCameraV1, size: [f32; 2]) -> Result<CameraView> 
     )
 }
 
+fn scene_camera(anchor: Vec3, scene: UiSimSceneV2) -> Result<CameraView> {
+    let UiSimSceneV2 { head, view } = scene;
+    let fit = head.camera;
+    if view.mode == abi::UI_FRAME_MENU {
+        return camera(anchor, fit, head.size);
+    }
+    let (target, corner) = match view.mode {
+        abi::UI_FRAME_HEAD => (
+            anchor + Vec3::Y * fit.lift,
+            anchor + Vec3::splat(fit.half_edge),
+        ),
+        abi::UI_FRAME_ALL | abi::UI_FRAME_BOUND => {
+            let [min, max] = view.bounds.map(Vec3::from_array);
+            ((min + max) * 0.5, max)
+        }
+        _ => anyhow::bail!("invalid Sim scene framing mode"),
+    };
+    let aspect = head.size[0] / head.size[1];
+    let fov = fit.horizontal_fov.to_radians();
+    let half_angle = ((0.5 * fov).tan() / aspect.max(1.)).atan();
+    let radius = target.distance(corner);
+    let distance = (view.zoom * radius / half_angle.sin()).max(radius + fit.depths[0]);
+    let [yaw, pitch, roll] = view.angles;
+    let rotation =
+        Quat::from_rotation_z(roll) * Quat::from_rotation_y(yaw) * Quat::from_rotation_x(pitch);
+    let eye = target + (rotation * Vec3::Z) * distance;
+    CameraView::look_at_with_horizontal_fov(
+        eye.to_array(),
+        target.to_array(),
+        aspect,
+        fit.depths,
+        fov,
+    )?
+    .with_up_axis((rotation * Vec3::Y).to_array())
+}
+
 impl Scene {
     pub(in crate::saved_scene) fn prepare_heads(
         &mut self,
-        source: VisitUiSimFrameV1,
+        source: Source,
         vfs: &Vfs,
         gpu: Gpu<'_>,
         preview: &PreviewRenderer,
     ) -> Result<Images> {
         self.prepare_heads_with(
-            |need, sink, context| source(Some(need), Some(sink), context),
+            |need, sink, context| match source.frame {
+                Visitor::Menu(visit) => visit(Some(need), Some(accept_head), context),
+                Visitor::Scene(visit) => visit(Some(need), Some(sink), context),
+            },
+            |guid| (source.light)(guid),
             vfs,
             gpu,
             preview,
@@ -85,7 +172,8 @@ impl Scene {
 
     fn prepare_heads_with(
         &mut self,
-        source: impl FnOnce(abi::NeedSimModelV1, abi::UiSimSinkV1, *mut c_void) -> i32,
+        source: impl FnOnce(abi::NeedSimModelV1, abi::UiSimSinkV2, *mut c_void) -> i32,
+        light_for: impl Fn(u64) -> u32,
         vfs: &Vfs,
         gpu: Gpu<'_>,
         preview: &PreviewRenderer,
@@ -107,7 +195,7 @@ impl Scene {
         };
         let count = source(
             need_model,
-            accept_head,
+            accept_scene,
             std::ptr::from_mut(&mut collector).cast(),
         );
         if let Some(error) = collector.error {
@@ -131,27 +219,39 @@ impl Scene {
             cache.pipeline = Some(HeadPipeline::new(gpu.0, preview, &lights));
         }
         let pipeline = cache.pipeline.as_ref().context("missing menu pipeline")?;
-        for group in heads.chunk_by(|a, b| a.1.window == b.1.window) {
-            let (_, first) = group[0];
+        for group in heads.chunk_by(|a, b| a.1.head.window == b.1.head.window) {
+            let first = group[0].1.head;
             let extent = first
                 .extent
                 .map(|n| n.min(gpu.0.limits().max_texture_dimension_2d));
             let mut stamp = Vec::with_capacity(group.len());
-            for &(handle, head) in group {
+            for &(handle, scene) in group {
+                let head = scene.head;
                 let input = inputs.remove(&handle).context("orphan head descriptor")?;
                 ensure!(
                     first.size == head.size && first.extent == head.extent,
                     "changing menu viewport"
                 );
                 if let Some(model) = input.model {
-                    let built = pipelines.upload(input.guid, model, vfs, gpu, preview)?;
+                    let built = pipelines
+                        .upload_for_extent(input.guid, model, vfs, gpu, preview, extent)?;
                     cache.actors.insert(handle, built);
                 }
+                let light = light_for(input.guid);
+                if light != 0 {
+                    if let std::collections::btree_map::Entry::Vacant(entry) =
+                        cache.lights.entry(light)
+                    {
+                        let profile = oh_ui::lot_data::installed::custom_head_lights(vfs, light)?;
+                        entry.insert(profile.map(|v| pipeline.bind_lights(gpu.0, &v)));
+                    }
+                }
                 stamp.push(Stamp {
+                    light,
                     handle,
                     guid: input.guid,
-                    head,
-                    samples: input.samples,
+                    scene,
+                    samples: input.pose.samples,
                 });
             }
             let window = cache.windows.entry(first.window).or_insert_with(|| Window {
@@ -171,7 +271,7 @@ impl Scene {
                         .get(&item.handle)
                         .context("missing menu actor")?;
                     let rig = &actor.rig;
-                    let pie = item.head.pie;
+                    let pie = item.scene.head.pie;
                     let pose = abi::pose::sample_pie_pose(
                         &rig.skeleton,
                         &item.samples,
@@ -179,13 +279,13 @@ impl Scene {
                         |key| read(vfs, key),
                         pie,
                     )?;
-                    let flags = item.head.age_gender_species;
+                    let flags = item.scene.head.age_gender_species;
                     if view.is_none() {
                         let anchor = rig
                             .skeleton
                             .slot(name_hash("b__Head__"))
                             .map_or(Vec3::ZERO, |slot| pose.world()[slot].w_axis.truncate());
-                        view = Some(camera(anchor, item.head.camera, first.size)?);
+                        view = Some(scene_camera(anchor, item.scene)?);
                     }
                     let mut palette = pose.skinning().to_vec();
                     palette.push(Mat4::IDENTITY);
@@ -193,9 +293,14 @@ impl Scene {
                         .skinning
                         .dispatch(gpu.0, gpu.1, &actor.skin, &palette)?;
                     draws.push(HeadDraw {
+                        lights: cache.lights.get(&item.light).and_then(Option::as_ref),
                         mesh,
                         skin: &actor.skin,
-                        radius: pie.radius,
+                        radius: if item.scene.view.mode == abi::UI_FRAME_MENU {
+                            pie.radius
+                        } else {
+                            -1.
+                        },
                         fade_y: pie.fade_y,
                         fade_z: pie.fade_z,
                         pet: !matches!(flags & 0xcf00, 0 | 0x100),

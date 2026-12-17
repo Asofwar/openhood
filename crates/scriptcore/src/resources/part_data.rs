@@ -1,4 +1,4 @@
-//! Read-only CAS part presets. The public list is indexed from zero, but
+//! CAS part presets. The public list is indexed from zero, but
 //! ownership queries resolve a persistent preset identifier.
 
 use std::{ffi::c_void, ptr::null_mut};
@@ -54,8 +54,20 @@ fn with_presets<R>(bytes: [u8; 16], read: impl FnOnce(Presets<'_>) -> R) -> Opti
     let part = casp::parse(&bytes).ok()?;
     Some(read(Presets {
         embedded: &part.presets,
-        user: user_presets::for_part(key),
+        user: &user_presets::for_part(key),
     }))
+}
+
+/// The retail resource service starts with debug key-name maps disabled.
+/// It labels even an unknown part by the two halves of its instance.
+fn instance_label(key: [u8; 16]) -> String {
+    let id = managed_key(key).instance;
+    format!("{:08x}'{:08x}", id >> 32, id as u32)
+}
+
+pub(crate) fn name(key: [u8; 16]) -> *mut c_void {
+    let units = instance_label(key).encode_utf16().collect::<Vec<_>>();
+    task_string(&units, 0u16).map_or(null_mut(), |s| s.cast())
 }
 
 pub(crate) fn count(key: [u8; 16]) -> u32 {
@@ -70,6 +82,23 @@ pub(crate) fn id(key: [u8; 16], index: u32) -> u32 {
 
 pub(crate) fn is_user(key: [u8; 16], id: u32) -> bool {
     with_presets(key, |rows| rows.is_user(id)).unwrap_or_default()
+}
+
+pub(crate) fn add(key: [u8; 16], preset: Option<Vec<u16>>) -> u32 {
+    let Some(xml) = preset else { return 0 };
+    with_presets(key, |rows| {
+        let built_in = u32::try_from(rows.embedded.len()).ok()?;
+        let (_, index) = user_presets::append(managed_key(key), xml, 0, 0)?;
+        built_in.checked_add(index)
+    })
+    .flatten()
+    .unwrap_or(u32::MAX)
+}
+
+pub(crate) fn remove(key: [u8; 16], id: u32) {
+    // Validation of the part is independent of the ownership-query bit.
+    // Only an exact match in its separate user section can be removed.
+    let _ = with_presets(key, |_| user_presets::remove(managed_key(key), id));
 }
 
 pub(crate) fn text(key: [u8; 16], index: u32) -> *mut c_void {
@@ -97,6 +126,8 @@ mod tests {
         ];
         let original: Vec<u16> = "Проверка 🌲".encode_utf16().collect();
         let user = [user_presets::Preset {
+            content_type: 0,
+            subsort: 0,
             id: USER_ID | 42,
             xml: original.clone(),
         }];
@@ -116,6 +147,16 @@ mod tests {
         assert!(!rows.is_user(USER_ID | 41));
         assert!(!rows.is_user(2));
         assert!(!rows.is_user(22));
+    }
+
+    #[test]
+    fn retail_name_is_independent_of_existence_type_and_group() {
+        let mut key = [0xff; 16];
+        key[8..].copy_from_slice(&0xabcd_ef01_0000_affe_u64.to_le_bytes());
+        assert_eq!(instance_label(key), "abcdef01'0000affe");
+        key[..8].fill(0);
+        assert_eq!(instance_label(key), "abcdef01'0000affe");
+        assert_eq!(instance_label([0; 16]), "00000000'00000000");
     }
 
     #[test]

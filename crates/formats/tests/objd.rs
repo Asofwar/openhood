@@ -15,6 +15,8 @@ fn reads_localization_and_model_link_from_catalog_entry() {
     let bytes = keyed_resource(0x21, body, &[OBJK]);
     let object = objd::parse(&bytes).unwrap();
     assert_eq!(object.name_key, 0x1234);
+    assert_eq!(object.description_key, 0x5678);
+    assert_eq!(object.catalog_status, 1);
     assert_eq!(object.internal_name, "Fixture");
     assert_eq!(object.price, 42.5);
     assert_eq!(object.function_categories, 0x800);
@@ -27,15 +29,65 @@ fn reads_localization_and_model_link_from_catalog_entry() {
 }
 
 #[test]
+fn modular_key_indices_reorder_and_repeat_entries() {
+    let other = Tgi {
+        instance: 52,
+        ..OBJK
+    };
+    let mut body = 7u16.to_le_bytes().to_vec();
+    body.extend(3u16.to_le_bytes());
+    body.extend([1u32, 0, 1].into_iter().flat_map(u32::to_le_bytes));
+    let mut bytes = 1u16.to_le_bytes().to_vec();
+    bytes.extend(&keyed_resource(0, body, &[OBJK, other])[4..]);
+    let item = objd::modular_object(&bytes).unwrap();
+    assert_eq!(item.kind, 7);
+    assert_eq!(item.keys, [other, OBJK, other]);
+    bytes[14] = 2;
+    assert!(objd::modular_object(&bytes).is_err());
+}
+
+#[test]
+fn both_preset_encodings_keep_the_following_id_aligned() {
+    let original =
+        r#"<preset><complate name="a" reskey="key:0333406c:00000000:0000000000000055"/></preset>"#;
+    let units: Vec<u16> = original.encode_utf16().collect();
+    let mut body = 2u32.to_le_bytes().to_vec();
+    body.push(0);
+    body.extend((units.len() as u32).to_le_bytes());
+    body.extend(units.iter().flat_map(|u| u.to_le_bytes()));
+    body.extend(41u32.to_le_bytes());
+    let block = vec![0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let mut binary = 0x42u16.to_le_bytes().to_vec();
+    binary.extend(&keyed_resource(0, block, &[OBJK])[4..]);
+    body.push(1);
+    body.extend((binary.len() as u32).to_le_bytes());
+    body.extend(binary);
+    body.extend(99u32.to_le_bytes());
+    catalog_fields(&mut body, 0x21);
+    let bytes = keyed_resource(0x21, body, &[OBJK]);
+    let product = objd::catalog_entry(&bytes).unwrap();
+    assert_eq!(product.preset_ids, [41, 99]);
+    for i in 0..2 {
+        let text = objd::object_preset_xml(&bytes, i).unwrap().unwrap();
+        assert!(String::from_utf16(&text).unwrap().contains("<preset>"));
+    }
+    assert_eq!(objd::object_preset_xml(&bytes, 2).unwrap(), None);
+}
+
+#[test]
 fn reads_model_link_without_decoding_the_material_preset() {
     let mut body = 1u32.to_le_bytes().to_vec();
     body.push(1);
     body.extend(1u32.to_le_bytes()); // Declared preset size.
     body.push(0); // Preset payload too short for a Complate.
-    body.extend(0u32.to_le_bytes()); // Preset trailer.
+    body.extend(0x0004_0001u32.to_le_bytes()); // Stable preset ID.
     catalog_fields(&mut body, 0x21);
     let bytes = keyed_resource(0x21, body, &[OBJK]);
     assert!(objd::parse(&bytes).is_err());
+    assert_eq!(
+        objd::catalog_entry(&bytes).unwrap().preset_ids,
+        [0x0004_0001]
+    );
     assert_eq!(objd::model_link(&bytes), Ok(Some(OBJK)));
     assert_eq!(
         objd::model_link_and_routing(&bytes),
@@ -55,9 +107,20 @@ fn reads_the_fire_type_between_environment_score_and_theft_flags() {
         body[score..score + 4].copy_from_slice(&9.5f32.to_le_bytes());
         body[score + 4..score + 8].copy_from_slice(&fire_type.to_le_bytes());
         body[score + 8..score + 10].copy_from_slice(&[1, 1]);
+        body[score + 10..score + 14].copy_from_slice(&(-11i32).to_le_bytes());
+        body[score + 15] = 1;
+        body[score + 16..score + 20].copy_from_slice(&0xa012_3456u32.to_le_bytes());
+        let levels = flags + if version >= 0x1a { 20 } else { 16 };
+        body[levels..levels + 4].copy_from_slice(&3u32.to_le_bytes());
         let bytes = keyed_resource(version, body, &[OBJK]);
         let object = objd::parse(&bytes).unwrap();
         assert_eq!(object.fire_type, fire_type);
+        assert_eq!(object.environment_score, 9.5);
+        assert!(object.stealable && object.repossessable);
+        assert_eq!(object.sort_priority, -11);
+        assert_eq!(object.product_set, 0xa012_3456);
+        assert!(object.visible_in_world_builder);
+        assert_eq!(object.levels, 3);
         assert_eq!(object.model_link, Some(OBJK));
     }
 }
@@ -343,7 +406,7 @@ fn distinguishes_complate_texture_inputs() {
             .unwrap()
             .to_le_bytes(),
     );
-    material.extend(0u16.to_le_bytes());
+    material.extend(0x42u16.to_le_bytes()); // Binary Complate tag.
     material.extend(u32::try_from(4 + block.len()).unwrap().to_le_bytes());
     material.extend(u32::try_from(keys.len()).unwrap().to_le_bytes());
     material.extend(block);
@@ -670,6 +733,7 @@ proptest! {
     fn malformed_catalog_resources_never_panic(data in prop::collection::vec(any::<u8>(), 0..512)) {
         let _ = objd::parse(&data);
         let _ = objd::thumbnail_instance(&data);
+        let _ = objd::moodlets(&data);
         let _ = objd::parse_inline_material(&data, &[]);
         let _ = objd::parse_objk(&data);
         let _ = objd::parse_vpxy(&data);
@@ -719,6 +783,104 @@ fn placed_catalog_fields(
     body.extend(0x800u32.to_le_bytes());
     body.extend([0; 28]); // Subcategories and build category.
     flags_offset
+}
+
+#[test]
+fn slot_mask_follows_the_versioned_catalog_tail() {
+    for (version, size) in [
+        (0x16, 4),
+        (0x17, 16),
+        (0x18, 28),
+        (0x19, 32),
+        (0x1a, 32),
+        (0x1b, 36),
+        (0x1c, 36),
+        (0x1d, 40),
+        (0x1e, 44),
+        (0x1f, 60),
+        (0x20, 64),
+        (0x21, 72),
+    ] {
+        let mut body = 0u32.to_le_bytes().to_vec();
+        placed_catalog_fields(&mut body, version, 0, 2);
+        if version < 0x1c {
+            body.truncate(body.len() - 8);
+        }
+        let mut tail = vec![0xa5; size];
+        if version >= 0x18 {
+            let count = match version {
+                0x21 => 28,
+                0x20 => 20,
+                _ => 16,
+            };
+            tail[count..count + 4].copy_from_slice(&2u32.to_le_bytes());
+        }
+        body.extend(tail);
+        let prefix = keyed_resource(version, body.clone(), &[OBJK]);
+        assert!(objd::parse(&prefix).is_ok());
+        assert!(objd::slot_placement_flags(&prefix).is_err());
+        body.extend(0x0200_0048u32.to_le_bytes());
+        body.extend(0xdead_beefu32.to_le_bytes());
+        assert_eq!(
+            objd::slot_placement_flags(&keyed_resource(version, body, &[OBJK])).unwrap(),
+            0x0200_0048,
+            "version {version:x}"
+        );
+    }
+}
+
+#[test]
+fn sound_fields_follow_the_mask_and_stay_out_of_the_key_table() {
+    let mut body = 0u32.to_le_bytes().to_vec();
+    placed_catalog_fields(&mut body, 0x21, 0, 1);
+    body.extend([0; 28 + 4 + 16 + 16 + 4]);
+    for word in ["xy", "z"] {
+        body.push((2 * word.len()) as u8);
+        body.extend(word.encode_utf16().flat_map(u16::to_be_bytes));
+    }
+    let fields = objd::sound_types(&keyed_resource(0x21, body.clone(), &[OBJK])).unwrap();
+    assert_eq!(
+        (fields.surface.as_str(), fields.source.as_str()),
+        ("xy", "z")
+    );
+    body.pop();
+    assert!(objd::sound_types(&keyed_resource(0x21, body, &[OBJK])).is_err());
+}
+
+#[test]
+fn effect_id_terminates_the_query_but_not_the_counted_record() {
+    let mut body = 0u32.to_le_bytes().to_vec();
+    placed_catalog_fields(&mut body, 0x21, 0, 1);
+    body.extend([0; 28 + 4 + 16 + 16 + 4]);
+    body.extend([2, 0, b'a', 0]);
+    let base = body.len();
+    body.extend(
+        [14u32, 0, 4, 11, u32::MAX, 11, 0, 0, 4, 7, 3, 0]
+            .into_iter()
+            .flat_map(u32::to_le_bytes),
+    );
+    let bytes = keyed_resource(0x21, body.clone(), &[OBJK]);
+    let effects = objd::moodlets(&bytes).unwrap();
+    assert_eq!((effects.icon, effects.degree), (14, 0));
+    assert_eq!(
+        effects.effects().collect::<Vec<_>>(),
+        [[11, u32::MAX], [11, 0]]
+    );
+    assert_eq!(objd::fallback_object(&bytes).unwrap(), Some(OBJK));
+    body.truncate(base + 12 + 3 * 8);
+    assert!(objd::moodlets(&keyed_resource(0x21, body.clone(), &[OBJK])).is_err());
+    body[base + 8..base + 12].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(objd::moodlets(&keyed_resource(0x21, body, &[OBJK])).is_err());
+}
+
+#[test]
+fn slot_mask_cannot_walk_a_bad_shell_count_into_the_key_table() {
+    let mut body = 0u32.to_le_bytes().to_vec();
+    placed_catalog_fields(&mut body, 0x21, 0, 1);
+    body.extend([0; 28]);
+    body.extend(u32::MAX.to_le_bytes());
+    let bytes = keyed_resource(0x21, body, &[OBJK]);
+    assert!(objd::slot_placement_flags(&bytes).is_err());
 }
 
 fn keyed_resource(version: u32, body: Vec<u8>, keys: &[Tgi]) -> Vec<u8> {

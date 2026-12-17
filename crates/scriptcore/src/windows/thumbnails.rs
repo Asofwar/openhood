@@ -11,7 +11,10 @@ use super::{lock, ImageObject, WindowRegistry, WINDOWS};
 use crate::household_thumbnails::FIRST_IMAGE;
 use crate::parallel::{TickJobs, Ticket, WorkerPool};
 use crate::saved_native_reader::component_queries::{thumbnail_template, ThumbnailTemplate};
+use crate::ui_image_frame::{UiImageV1, PRIVATE_THUMBNAIL};
 use crate::{resources, save_resource_scope};
+
+mod ui;
 
 const SIZES: Tgi = Tgi {
     type_id: 0x1f88_6ead,
@@ -82,11 +85,19 @@ impl Sizes {
     fn extent(&self, key: Tgi, size: usize) -> [u32; 2] {
         let section = match key.type_id & !3 {
             0x0580_a2cc | 0x5437_2470 => SIM,
-            0x0580_a2b4 => OBJECT,
+            0x0580_a2b4 | 0x2653_e3c8 | 0x5de9_dba0 | 0x2d42_84f0 => OBJECT,
+            0x0589_dc44 => 0x6143_7143,
+            0x05b1_7698 | 0x05b1_b524 => OBJECT,
+            0x7aed_2fc0 => 0x7a28_a359,
+            0xad36_6f94 => 0x703e_7dae,
             0x626f_60cc => 0x6283_ae8a,
             0xd84e_7fc4 | 0xf6a0_b710 => 0x8c8a_aca8,
             FIRST_IMAGE | 0x9a6b_ff0c => 0xae0b_beee,
             0x56fe_4680 => 0x9a3a_ee83,
+            0x4638_d6d0 => 0x37bf_840d,
+            0x85aa_4520 => 0xd510_1efc,
+            0x0e99_21f0 => 0x0e98_d566,
+            0x7461_adb0 => 0x6912_f019,
             0x0cc0_ec90 => return [200; 2],
             0xdc0_fb990 => return [64 << size; 2],
             _ => DEFAULT,
@@ -115,6 +126,100 @@ pub(super) struct Request {
     pub(super) placeholder: u32,
     do_not_cache: bool,
     additional_sizes: u32,
+}
+
+#[cfg(native_stubs)]
+pub(crate) fn portrait_target(
+    source: Tgi,
+    index: i32,
+    size: u32,
+    camera: i32,
+    technique: i32,
+    template: u64,
+) -> Option<(Tgi, [u32; 2])> {
+    let key = make_key(source, index, size, camera, technique, template, None)?;
+    Some((key, Sizes::installed()?.extent(key, size as usize)))
+}
+
+#[cfg(native_stubs)]
+pub(crate) fn pregeneration_target(
+    source: Tgi,
+    index: i32,
+    size: u32,
+    camera: i32,
+    replacement: Option<u64>,
+) -> Option<(Tgi, [u32; 2])> {
+    let key = make_key(source, index, size, camera, 0, 0, replacement)?;
+    Some((key, Sizes::installed()?.extent(key, size as usize)))
+}
+
+pub(crate) fn database_key(
+    source: Tgi,
+    index: i32,
+    size: i32,
+    camera: i32,
+    technique: i32,
+) -> Option<Tgi> {
+    let replacement = if source.type_id == types::OBJD {
+        let catalog = Tgi {
+            group: source.group & 0xff00_0000,
+            ..source
+        };
+        with_bytes(catalog, |bytes| Ok(objd::thumbnail_instance(bytes)?))
+            .ok()
+            .flatten()
+            .flatten()
+    } else {
+        None
+    };
+    make_key(
+        source,
+        index,
+        size.try_into().ok()?,
+        camera,
+        technique,
+        0,
+        replacement,
+    )
+}
+
+fn make_key(
+    source: Tgi,
+    index: i32,
+    size: u32,
+    camera: i32,
+    technique: i32,
+    template: u64,
+    replacement: Option<u64>,
+) -> Option<Tgi> {
+    if size > 3 {
+        return None;
+    }
+    Request {
+        source,
+        template,
+        index,
+        age_gender: 0,
+        size,
+        live_update: false,
+        camera,
+        technique,
+        geometry: 0,
+        material: 0,
+        placeholder: 0,
+        do_not_cache: false,
+        additional_sizes: 0,
+    }
+    .key(size, replacement)
+}
+
+pub(crate) fn image_exists(key: Tgi) -> bool {
+    matches!(key.type_id & !3, 0x0cc0_ec90 | 0xdc0_fb990)
+        || with_bytes(key, |_| Ok(())).is_ok_and(|v| v.is_some())
+}
+
+pub(crate) fn packed_image(key: Tgi) -> Option<Vec<u8>> {
+    with_bytes(key, |data| Ok(data.to_vec())).ok().flatten()
 }
 
 impl Request {
@@ -161,11 +266,30 @@ impl Request {
                     0x0580_a2b4 + size
                 }
             }
-            types::CASP | types::COMPOUND_BLEND | 0x93d8_4841 => {
+            objd::build::FENCE => 0x2653_e3c8 + size,
+            types::STAIR_STYLE => 0x5de9_dba0 + size,
+            types::RAILING_STYLE => 0x2d42_84f0 + size,
+            oh_formats::catalog_wall::FINISH_TYPE => 0x0589_dc44 + size,
+            oh_formats::catalog_foundation::TYPE => types::IMAG_PNG,
+            types::MODL if key.group == 0x02c3_bdf7 => 0x7aed_2fc0 + size,
+            types::MODL => {
+                let state = self
+                    .material
+                    .to_le_bytes()
+                    .into_iter()
+                    .fold(self.geometry, |hash, byte| {
+                        hash.wrapping_mul(0x0100_0193) ^ u32::from(byte)
+                    });
+                key.instance = u64::from(key.instance as u32) | (u64::from(state) << 32);
+                0xad36_6f94 + size
+            }
+            objd::build::FIREPLACE => 0x05b1_7698 + size,
+            objd::build::PAINT => 0x05b1_b524 + size,
+            types::CASP | types::COMPOUND_BLEND | types::FUR_BLEND => {
                 group = self.index.max(0) as u32;
                 0x626f_60cc + size
             }
-            0x0355_5ba8 => 0x626f_60cc + size,
+            types::HAIR_TONE | types::FACE | types::SKIN_TONE_PRESET => 0x626f_60cc + size,
             0x04f8_8964 => {
                 group = camera;
                 0x5437_2470 + size.min(2)
@@ -175,6 +299,14 @@ impl Request {
                 0x0580_a2cc + size
             }
             0x0b3a_415e => FIRST_IMAGE + size,
+            types::DDS => match key.group {
+                0x0272_2299 => 0x4638_d6d0 + size,
+                0x0276_a838 | 0x02bd_69a0 => 0x56fe_4680 + size,
+                0x024b_9fca => 0x85aa_4520 + size,
+                0x0e99_28a8 => 0x0e99_21f0 + size,
+                0x0233_c64c => 0x7461_adb0 + size,
+                _ => return None,
+            },
             0x0276_a838 | 0x02bd_69a0 => 0x56fe_4680 + size,
             0x436f_ee4c => 0xd84e_7fc4 + size,
             0x9a6b_ff0c | 0xf6a0_b710 | CUSTOM => key.type_id + size,
@@ -214,14 +346,51 @@ pub(super) struct Thumbnail {
 }
 
 impl Thumbnail {
+    pub(super) fn describe(&self, layer: &mut UiImageV1) {
+        let request = &self.request;
+        let primary = &self.variants[0];
+        if !primary.cache {
+            layer.flags |= PRIVATE_THUMBNAIL;
+        }
+        layer.thumbnail_state = match primary.state {
+            State::Pending => 1,
+            State::Packed(_) => 2,
+            State::NeedsRender => 3,
+            State::Failed => 4,
+        };
+        layer.world = self.owner;
+        layer.source = request.source.into();
+        layer.template = request.template;
+        layer.pose = request.index;
+        layer.camera = request.camera;
+        layer.technique = request.technique;
+        layer.age_gender = request.age_gender;
+        layer.geometry = request.geometry;
+        layer.material = request.material;
+        layer.live_update = u32::from(request.live_update);
+        layer.extent = primary.extent;
+        layer.texture = primary.texture;
+    }
+
     fn new(owner: u32, request: Request, sizes: &Sizes, replacement: Option<u64>) -> Option<Self> {
+        Self::with_keys(owner, request, sizes, |request, size| {
+            request.key(size, replacement)
+        })
+    }
+
+    fn with_keys(
+        owner: u32,
+        request: Request,
+        sizes: &Sizes,
+        resolve: impl Fn(&Request, u32) -> Option<Tgi>,
+    ) -> Option<Self> {
         if request.size > 3 {
             return None;
         }
         let mut variants = Vec::new();
         let extra = (0..4).filter(|size| request.additional_sizes & (1 << size) != 0);
         for size in std::iter::once(request.size).chain(extra) {
-            let key = request.key(size, replacement)?;
+            let key = resolve(&request, size)?;
             let extent = sizes.extent(key, size as usize);
             variants.push(Variant {
                 key,
@@ -242,11 +411,31 @@ impl Thumbnail {
 /// Read from the mounted world first (including its retained Sim outfits),
 /// then from the same installation archive view used by the UI.
 pub(super) fn with_bytes<T>(key: Tgi, read: impl Fn(&[u8]) -> Result<T>) -> Result<Option<T>> {
+    if save_resource_scope::household_image_evicted(key) {
+        return Ok(None);
+    }
     if let Some(value) = save_resource_scope::with_resource(&key, &read)? {
         return Ok(Some(value));
     }
-    if save_resource_scope::household_image_evicted(key) {
-        return Ok(None);
+    if key.type_id == super::BUILT_IMAGE_TYPE {
+        if let Some(data) = crate::download_content::featured::thumbnail(key)? {
+            return read(&data).map(Some);
+        }
+    }
+    #[cfg(native_stubs)]
+    if let Some(bytes) = crate::thumbnail_manager::pregeneration::packed(key) {
+        return read(&bytes).map(Some);
+    }
+    if key.type_id & !3 == 0x5437_2470 {
+        if let Some(data) = crate::download_content::travel::read_sim(&key) {
+            return read(&data).map(Some);
+        }
+    }
+    #[cfg(native_stubs)]
+    if matches!(key.type_id, types::SIMO | 0x0580_a2cc..=0x0580_a2cf) {
+        if let Some(data) = crate::download_content::source::saved_resource(key) {
+            return read(&data).map(Some);
+        }
     }
     resources::installed_bytes(key)?
         .map(|bytes| read(&bytes))
@@ -320,6 +509,16 @@ impl Queue {
     }
 
     fn invalidate(&mut self, owner: u32, package: Arc<oh_dbpf::Package>, keys: Vec<Tgi>) {
+        self.invalidate_variants(owner, package, keys, false);
+    }
+
+    fn invalidate_variants(
+        &mut self,
+        owner: u32,
+        package: Arc<oh_dbpf::Package>,
+        keys: Vec<Tgi>,
+        expire: bool,
+    ) {
         for &key in &keys {
             self.shared.remove(&(owner, key));
         }
@@ -327,7 +526,7 @@ impl Queue {
         // this command must not reuse the result of a read submitted before it.
         let ticket = self.jobs.submit(self.tick, 1, move || {
             if thumbnail_template(0).is_some_and(|(current, _)| current == owner) {
-                save_resource_scope::invalidate_household_images(&package, &keys);
+                save_resource_scope::invalidate_images(&package, &keys, expire);
             }
             Completion::Invalidated
         });
@@ -369,10 +568,21 @@ fn queue() -> std::sync::MutexGuard<'static, Queue> {
 }
 
 pub(crate) fn invalidate_household_images(keys: Vec<Tgi>) {
+    invalidate_images(keys, false);
+}
+
+pub(crate) fn invalidate_images(keys: Vec<Tgi>, expire: bool) {
+    if keys.is_empty() {
+        return;
+    }
     if let (Some((owner, _)), Ok(Some(package))) =
         (thumbnail_template(0), save_resource_scope::active_package())
     {
-        queue().invalidate(owner, package, keys);
+        if expire {
+            queue().invalidate_variants(owner, package, keys, true)
+        } else {
+            queue().invalidate(owner, package, keys)
+        }
     }
 }
 
@@ -385,8 +595,8 @@ impl WindowRegistry {
         let placeholder = image.request.placeholder;
         if placeholder != 0 {
             if matches!(
-                self.images.get(&placeholder)?.source,
-                ImageObject::HitMask(_)
+                self.images.get(&placeholder).map(|image| &image.source),
+                None | Some(ImageObject::HitMask(_))
             ) {
                 image.request.placeholder = 0;
             } else {
@@ -416,7 +626,14 @@ impl WindowRegistry {
 }
 
 pub(crate) fn process_thumbnails() {
-    let completed = queue().drain();
+    let mut completed = queue().drain();
+    for (targets, state) in &mut completed {
+        if matches!(state, State::NeedsRender) {
+            if let Some(rendered) = super::image_services::complete_cas(targets) {
+                *state = rendered;
+            }
+        }
+    }
     if !completed.is_empty() {
         lock(&WINDOWS).publish_thumbnails(completed);
     }
@@ -439,12 +656,17 @@ pub(crate) fn thumbnail_image(
     do_not_cache: bool,
     additional_sizes: u32,
 ) -> Option<u32> {
-    let mut request = Request {
+    // The primary size indexes a four-element table. Reject invalid enum
+    // values before converting them to an index or consulting the archives.
+    if !(0..=3).contains(&size) || !crate::thumbnail_manager::is_active() {
+        return Some(0);
+    }
+    let Some(thumbnail) = ui::prepare(Request {
         source: resources::managed_key(key),
         template,
         index,
         age_gender,
-        size: u32::try_from(size).ok()?,
+        size: size as u32,
         live_update,
         camera,
         technique,
@@ -453,16 +675,56 @@ pub(crate) fn thumbnail_image(
         placeholder,
         do_not_cache,
         additional_sizes,
-    };
-    let (owner, template) = thumbnail_template(template)?;
-    if !request.resolve(template) {
+    })?
+    else {
         return Some(0);
+    };
+    #[cfg(native_stubs)]
+    {
+        use crate::thumbnail_manager::pregeneration::{collect, Target};
+        let request = &thumbnail.request;
+        collect(|| {
+            thumbnail.variants.iter().map(move |variant| Target {
+                source: request.source,
+                key: variant.key,
+                extent: variant.extent,
+                age_gender: request.age_gender,
+                preset: request.index,
+                camera: request.camera,
+                technique: request.technique,
+                geometry: request.geometry,
+                material: request.material,
+            })
+        });
+    }
+    let mut queue = queue();
+    let mut registry = lock(&WINDOWS);
+    let handle = registry.register_thumbnail(thumbnail)?;
+    if let ImageObject::Thumbnail(image) = &registry.images.get(&handle)?.source {
+        queue.submit(handle, image, load);
+    }
+    Some(handle)
+}
+
+/// A missing template object is a completed lookup with a null result.
+/// A missing reader for a registered component remains an unresolved request.
+fn subject(mut request: Request) -> Option<Option<(u32, Request)>> {
+    let (owner, template) = thumbnail_template(request.template)?;
+    if !request.resolve(template) {
+        return Some(None);
     }
     if request.template != 0 && request.source.type_id == types::SIMO {
         if let Some(flags) = with_bytes(request.source, outfit_flags).ok()? {
             request.age_gender = flags;
         }
     }
+    Some(Some((owner, request)))
+}
+
+fn prepare(request: Request) -> Option<Option<Thumbnail>> {
+    let Some((owner, request)) = subject(request)? else {
+        return Some(None);
+    };
     let replacement = if request.source.type_id == types::OBJD {
         let mut catalog = request.source;
         catalog.group &= 0xff00_0000;
@@ -472,14 +734,57 @@ pub(crate) fn thumbnail_image(
     } else {
         None
     };
-    let thumbnail = Thumbnail::new(owner, request, Sizes::installed()?, replacement)?;
-    let mut queue = queue();
-    let mut registry = lock(&WINDOWS);
-    let handle = registry.register_thumbnail(thumbnail)?;
-    if let ImageObject::Thumbnail(image) = &registry.images.get(&handle)?.source {
-        queue.submit(handle, image, load);
-    }
-    Some(handle)
+    Some(Some(Thumbnail::new(
+        owner,
+        request,
+        Sizes::installed()?,
+        replacement,
+    )?))
+}
+
+/// An effect owns its image directly. No managed window or UI queue ticket
+/// is created for a particle emitter.
+#[cfg(native_stubs)]
+pub(crate) fn effect_thumbnail(
+    key: [u8; 16],
+    template: u64,
+    index: i32,
+    size: i32,
+    geometry: u32,
+    material: u32,
+) -> Option<Option<crate::saved_native_reader::swarm::textures::Image>> {
+    let Some(mut thumb) = prepare(Request {
+        source: resources::managed_key(key),
+        template,
+        index,
+        size: size.try_into().ok()?,
+        age_gender: 0,
+        live_update: false,
+        camera: 0,
+        technique: 0,
+        geometry,
+        material,
+        placeholder: 0,
+        do_not_cache: false,
+        additional_sizes: 0,
+    })?
+    else {
+        return Some(None);
+    };
+    let primary = thumb.variants.first_mut()?;
+    let bytes = load(thumb.owner, primary.key).ok()?;
+    primary.state = bytes
+        .as_ref()
+        .map_or(State::NeedsRender, |data| State::Packed(Arc::clone(data)));
+    let mut layer = UiImageV1 {
+        key: primary.key.into(),
+        ..Default::default()
+    };
+    thumb.describe(&mut layer);
+    Some(Some(crate::saved_native_reader::swarm::textures::Image {
+        layer,
+        bytes,
+    }))
 }
 
 #[cfg(test)]

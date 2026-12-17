@@ -21,9 +21,10 @@ pub(super) struct Vehicle {
     distance: Option<f32>,
     initial_distance: f32,
     speed: f32,
+    pub(super) velocity: Point,
     limit: f32,
     acceleration: f32,
-    prediction: Option<Prediction>,
+    pub(super) prediction: Option<Prediction>,
 }
 
 impl Vehicle {
@@ -39,9 +40,18 @@ impl Vehicle {
             distance: None,
             initial_distance: 0.,
             speed: 0.,
+            velocity: [0.; 3],
             limit,
             acceleration,
             prediction,
+        }
+    }
+
+    pub(super) fn update_animation(&mut self, animation: &super::Animation) {
+        self.limit = animation.speed;
+        self.acceleration = animation.acceleration;
+        if let Some(prediction) = &mut self.prediction {
+            prediction.update_dimensions(animation);
         }
     }
 
@@ -71,6 +81,18 @@ impl Vehicle {
 
     pub(super) fn distance(&self) -> f32 {
         self.distance.unwrap_or(self.initial_distance)
+    }
+
+    pub(super) fn forecast_offset(&self) -> f32 {
+        if self.kind == Body::Paddleboat {
+            if self.distance.is_some() {
+                self.front_offset
+            } else {
+                2.
+            }
+        } else {
+            0.
+        }
     }
 
     pub(super) fn step(
@@ -139,6 +161,9 @@ impl Vehicle {
                 .as_ref()
                 .and_then(|p| p.target(step))
                 .unwrap_or(target);
+            let [x, y, z] = std::array::from_fn(|i| target[i] - front[i]);
+            let (direction, _) = segments::normalize([x, y, z, 0.]);
+            self.velocity = from_fn(|i| direction[i] * speed);
             place(&mut progress, front, target, self.front_offset);
             self.speed = speed;
         }

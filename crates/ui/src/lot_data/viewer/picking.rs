@@ -75,7 +75,10 @@ pub(super) struct ScenePicking {
     submitted_eye: Option<[f32; 3]>,
     surfaces: Vec<Surface>,
     placements: Vec<usize>,
+    held: Option<usize>,
     picker: Option<ScenePicker>,
+    coverage: Option<ScenePicker>,
+    collect_coverage: bool,
 }
 
 impl ScenePicking {
@@ -99,19 +102,19 @@ impl ScenePicking {
     }
 
     pub(super) fn surface(&mut self, surface: Surface) {
-        if self.cursor.is_some() {
+        if self.cursor.is_some() || self.collect_coverage {
             self.surfaces.push(surface);
         }
     }
 
     pub(super) fn world_terrain(&mut self, count: usize) {
-        if self.cursor.is_some() {
+        if self.cursor.is_some() || self.collect_coverage {
             self.surfaces.resize(count, Surface::WorldTerrain);
         }
     }
 
     pub(super) fn placements(&mut self) -> Option<&mut Vec<usize>> {
-        self.cursor.map(|_| &mut self.placements)
+        (self.cursor.is_some() || self.collect_coverage).then_some(&mut self.placements)
     }
 
     pub(super) fn submit(
@@ -120,26 +123,122 @@ impl ScenePicking {
         preview: &PreviewRenderer,
         view: (&CameraView, [u32; 2], Option<&SceneProbe>),
         batches: &SceneBatches<'_>,
+        particles: Option<&oh_render::preview::ParticlePass>,
     ) -> Result<()> {
-        let Some(cursor) = self.cursor.take() else {
+        if self.cursor.is_none() && !self.collect_coverage {
             return Ok(());
-        };
+        }
         ensure!(
             self.surfaces.len() == batches.surfaces.len()
                 && self.placements.len()
                     == batches.objects.as_ref().map_or(0, |o| o.transforms.len()),
             "pick metadata does not match visible geometry"
         );
+        if self.collect_coverage {
+            self.coverage
+                .get_or_insert_with(|| ScenePicker::for_coverage(gpu.0, preview))
+                .submit_with_particles(gpu, preview, view, batches, [0.5; 2], particles)?;
+        }
+        let Some(cursor) = self.cursor.take() else {
+            return Ok(());
+        };
         let picker = self
             .picker
             .get_or_insert_with(|| ScenePicker::new(gpu.0, preview));
-        picker.submit(gpu, preview, view, batches, cursor)?;
+        let mut draws = Vec::new();
+        let visible;
+        let batches = if let (Some(held), Some(objects)) = (self.held, batches.objects.as_ref()) {
+            use oh_render::preview::{InstanceBatch, SceneInstances};
+            // Split affected draws without compacting the transform stream.
+            // All remaining instance keys still index the original placements.
+            for batch in objects.batches {
+                let mut start = batch.instances.start;
+                for index in batch.instances.clone() {
+                    if self.placements.get(index as usize) == Some(&held) {
+                        if start < index {
+                            draws.push(InstanceBatch {
+                                mesh: batch.mesh,
+                                instances: start..index,
+                            });
+                        }
+                        start = index + 1;
+                    }
+                }
+                if start < batch.instances.end {
+                    draws.push(InstanceBatch {
+                        mesh: batch.mesh,
+                        instances: start..batch.instances.end,
+                    });
+                }
+            }
+            visible = SceneBatches {
+                surfaces: batches.surfaces,
+                objects: Some(SceneInstances {
+                    buffer: objects.buffer,
+                    transforms: objects.transforms,
+                    batches: &draws,
+                    individual_draws: objects.individual_draws,
+                }),
+            };
+            &visible
+        } else {
+            batches
+        };
+        picker.submit_with_particles(gpu, preview, view, batches, cursor, particles)?;
         self.submitted_eye = Some(view.0.eye());
         Ok(())
     }
 }
 
 impl OpenLot {
+    /// Collect visible object and actor extents independently of the cursor.
+    pub fn set_capture_coverage(&mut self, enabled: bool) {
+        self.picking.collect_coverage = enabled;
+        if !enabled {
+            self.picking.coverage = None;
+        }
+    }
+
+    /// Alternating simulation GUIDs and packed XYWH values for the completed view.
+    pub fn object_coverage(&self) -> Result<Vec<u64>> {
+        let mut owners = BTreeMap::<u64, [u8; 4]>::new();
+        let Some(picker) = &self.picking.coverage else {
+            return Ok(Vec::new());
+        };
+        picker.visit_coverage(|geometry, rect| {
+            let Some((SceneHitKind::Object | SceneHitKind::Sim, id, _)) =
+                self.picked_owner(geometry)
+            else {
+                return;
+            };
+            if id == 0 {
+                return;
+            }
+            let target = owners.entry(id).or_insert(rect);
+            target[0] = target[0].min(rect[0]);
+            target[1] = target[1].min(rect[1]);
+            target[2] = target[2].max(rect[2]);
+            target[3] = target[3].max(rect[3]);
+        })?;
+        Ok(owners
+            .into_iter()
+            .flat_map(|(id, [x, y, r, b])| {
+                let packed = u32::from_be_bytes([
+                    x,
+                    y,
+                    (r - x).saturating_add(1),
+                    (b - y).saturating_add(1),
+                ]);
+                [id, u64::from(packed)]
+            })
+            .collect())
+    }
+
+    /// The hand preview draws in the main view but never occludes its drop target.
+    pub fn set_tool_model(&mut self, guid: u64) {
+        self.picking.held = self.objects.index_of_guid(guid);
+    }
+
     /// Arm the next visible view. Coordinates start at the upper left.
     pub fn set_pick_cursor(&mut self, cursor: Option<[f32; 2]>) {
         self.picking.request(cursor);
@@ -182,6 +281,7 @@ impl OpenLot {
         let state = &self.picking;
         let signed = |level| self.lot_lighting_lowest_level.checked_add_unsigned(level);
         Some(match geometry {
+            PickedGeometry::Particle(owner) => (Kind::Object, owner, None),
             PickedGeometry::Instance(index) => {
                 let (owner, level) = self.objects.pick_owner(*state.placements.get(index)?)?;
                 (Kind::Object, owner, signed(level))

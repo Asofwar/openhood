@@ -11,24 +11,30 @@ use crate::{
     saved_native_reader::{sight, y_rotation},
 };
 
+#[cfg(native_stubs)]
+mod picking;
 #[cfg(test)]
 mod tests;
+
+mod screen;
+pub(crate) use screen::position;
 
 type Point = [f32; 3];
 
 #[derive(Clone, Copy)]
 struct Projection {
     aspect: f32,
+    pixels: [f32; 2],
     profile: InstalledCameraProfile,
 }
 
 impl Projection {
     fn load() -> Option<Self> {
         let root = PathBuf::from(env::var_os("OPENHOOD_USER_DIR").filter(|dir| !dir.is_empty())?);
-        let options = fs::read(root.join("Options.ini")).ok()?;
+        let options = crate::device_config::read_profile()?;
         let defaults = fs::read(root.join("DeviceConfig.log")).unwrap_or_default();
         Self::parse(
-            &String::from_utf8_lossy(&options),
+            &options,
             &String::from_utf8_lossy(&defaults),
             crate::device_config::rules()?,
         )
@@ -43,32 +49,48 @@ impl Projection {
         let quality = DrawDistance::from_settings(options, defaults)?;
         Some(Self {
             aspect: width as f32 / height as f32,
+            pixels: [width as f32, height as f32],
             profile: InstalledCameraProfile::parse(rules, quality).ok()?,
         })
     }
 
+    #[cfg(test)]
     fn frustum(
         self,
         camera: SavedCameraView,
         map: bool,
         [x, y]: [f32; 2],
     ) -> Option<ScreenCameraPlanes> {
+        self.frustum_lens(camera, map, [x, y], WORLD_FOV, None)
+    }
+    fn frustum_lens(
+        self,
+        camera: SavedCameraView,
+        map: bool,
+        [x, y]: [f32; 2],
+        fov: f32,
+        cas: Option<(Point, [f32; 2])>,
+    ) -> Option<ScreenCameraPlanes> {
         let direction = difference(camera.target, camera.eye);
         let focus = length(direction);
-        let [near, far] = if map {
+        let [near, far] = if let Some((_, depths)) = cas {
+            depths
+        } else if map {
             self.profile.map_clipping_planes()?
         } else {
             self.profile.clipping_planes(focus)
         };
         let forward = direction.map(|x| x / focus);
-        let vertical = if forward[1].abs() > 0.999 {
+        let vertical = if let Some((up, _)) = cas {
+            up
+        } else if forward[1].abs() > 0.999 {
             [0., 0., 1.]
         } else {
             [0., 1., 0.]
         };
         let right = unit(cross(forward, vertical));
         let up = cross(right, forward);
-        let horizontal = (WORLD_FOV * 0.5).tan();
+        let horizontal = (fov * 0.5).tan();
         let vertical = horizontal / self.aspect;
         let plane =
             |[x, y, z]: Point, distance: f32| [x, y, z, -(dot([x, y, z], camera.eye) + distance)];
@@ -110,6 +132,9 @@ pub(crate) fn distant_clip_planes() -> Option<[f32; 2]> {
 }
 
 impl Visibility {
+    pub(in crate::saved_native_reader) fn reload_profile(&mut self) {
+        self.projection = Projection::load();
+    }
     pub(in crate::saved_native_reader) fn load() -> Self {
         Self {
             projection: Projection::load(),
@@ -147,8 +172,28 @@ impl Visibility {
         reader: &Reader,
     ) -> Result<ScreenCameraPlanes, Unsupported> {
         self.projection
-            .and_then(|projection| {
-                projection.frustum(camera, reader.camera_map, reader.camera_shake.offset)
+            .and_then(|mut projection| {
+                let cas = reader.cas_scene.camera();
+                if cas {
+                    if let Some([width, height]) = crate::device_config::render_size() {
+                        projection.aspect = width as f32 / height as f32;
+                    }
+                }
+                projection.frustum_lens(
+                    camera,
+                    !cas && reader.camera_map,
+                    if cas {
+                        [0.; 2]
+                    } else {
+                        reader.camera_shake.offset
+                    },
+                    super::photo::lens(reader).unwrap_or(WORLD_FOV),
+                    if cas {
+                        reader.camera_controls.cas.projection()
+                    } else {
+                        None
+                    },
+                )
             })
             .ok_or(Unsupported)
     }
@@ -221,6 +266,15 @@ fn steering_position(
 }
 
 fn sphere(reader: &Reader, guid: u64, steering: bool) -> Result<Option<Sphere>, Unsupported> {
+    sphere_at(reader, guid, steering, None)
+}
+
+fn sphere_at(
+    reader: &Reader,
+    guid: u64,
+    steering: bool,
+    point: Option<Point>,
+) -> Result<Option<Sphere>, Unsupported> {
     let Some(object) = reader
         .world
         .handle_for_guid(guid)
@@ -231,7 +285,10 @@ fn sphere(reader: &Reader, guid: u64, steering: bool) -> Result<Option<Sphere>, 
     if object.transform.is_none() {
         return Ok(None);
     }
-    let mut position = reader.world.world_pose(guid).ok_or(Unsupported)?.position;
+    let mut position = match point {
+        Some(p) => p,
+        None => reader.world.world_pose(guid).ok_or(Unsupported)?.position,
+    };
     if steering {
         position = steering_position(reader, object, position)?;
     }
@@ -254,6 +311,9 @@ fn sphere(reader: &Reader, guid: u64, steering: bool) -> Result<Option<Sphere>, 
 }
 
 pub(super) fn on_screen(reader: &Reader, guid: u64) -> Result<bool, Unsupported> {
+    if !reader.cas_scene.world(guid) {
+        return Ok(false);
+    }
     let visibility = &reader.camera_visibility;
     if visibility.manual.is_none() && reader.applied_camera.is_none() {
         return Ok(false);
@@ -271,7 +331,10 @@ pub(in crate::saved_native_reader) fn sphere_on_screen(
     radius: f32,
 ) -> Result<bool, Unsupported> {
     let visibility = &reader.camera_visibility;
-    let view = match (visibility.manual, reader.applied_camera) {
+    let view = match (
+        visibility.manual.filter(|_| !reader.cas_scene.camera()),
+        reader.applied_camera,
+    ) {
         (Some(manual), _) => manual,
         (None, Some(camera)) => visibility.script_view(camera, reader)?,
         (None, None) => return Ok(false),
@@ -283,10 +346,18 @@ pub(in crate::saved_native_reader) fn sphere_on_screen(
 }
 
 pub(super) fn steering_visible(reader: &Reader, guid: u64) -> Result<bool, Unsupported> {
+    steering_at(reader, guid, None)
+}
+
+pub(super) fn steering_at(
+    reader: &Reader,
+    guid: u64,
+    point: Option<Point>,
+) -> Result<bool, Unsupported> {
     let Some(camera) = reader.applied_camera else {
         return Ok(false);
     };
-    let Some(mut sphere) = sphere(reader, guid, true)? else {
+    let Some(mut sphere) = sphere_at(reader, guid, true, point)? else {
         return Ok(false);
     };
     sphere.radius *= 3.;

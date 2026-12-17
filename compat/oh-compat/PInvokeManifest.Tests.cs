@@ -33,8 +33,20 @@ internal static class PInvokeManifestTests
     [return: MarshalAs(UnmanagedType.BStr)]
     private static extern string BStr([MarshalAs(UnmanagedType.BStr)] string input);
 
+    [DllImport("Sims3Common", EntryPoint = "TextResult")]
+    [return: MarshalAs(UnmanagedType.CustomMarshaler, MarshalTypeRef = typeof(OpaqueReferenceMarshaler))]
+    private static extern string TextResult();
+
+    [DllImport("Sims3Common", EntryPoint = "ArrayResult")]
+    [return: MarshalAs(UnmanagedType.CustomMarshaler, MarshalTypeRef = typeof(OpaqueReferenceMarshaler))]
+    private static extern uint[] ArrayResult();
+
     [DllImport("OtherLibrary")]
     private static extern int SkipMe();
+
+    [DllImport("UTFConnector", EntryPoint = "VoidWithMarshal")]
+    [return: MarshalAs(UnmanagedType.CustomMarshaler, MarshalTypeRef = typeof(PInvokeManifestTests))]
+    private static extern void VoidWithMarshal([MarshalAs(UnmanagedType.LPWStr)] string locale);
 
     private static void Main()
     {
@@ -46,6 +58,7 @@ internal static class PInvokeManifestTests
         Require(json, "\"module\":\"UTFConnector\"");
         Require(json, "\"entry_point\":\"Probe\",\"result\":\"i8\"");
         Require(json, "\"entry_point\":\"MakeTriple\",\"result\":\"aggregate:12\"");
+        Require(json, "\"entry_point\":\"VoidWithMarshal\",\"result\":\"void\"");
         Require(json, "\"entry_point\":\"Opaque\",\"result\":\"ptr\"");
         Require(json, "\"name\":\"text\",\"kind\":\"wstr\"");
         Require(json, "\"name\":\"text\",\"kind\":\"cstr\"");
@@ -59,6 +72,11 @@ internal static class PInvokeManifestTests
         Require(json, "\"name\":\"scalar\",\"kind\":\"i32\",\"marshal\":\"R8\"");
         Require(json, "\"entry_point\":\"BStr\",\"result\":\"bstr\"");
         Require(json, "\"name\":\"input\",\"kind\":\"bstr\"");
+        Require(json, "\"entry_point\":\"TextResult\",\"result\":\"ptr\"");
+        Require(json, "\"entry_point\":\"ArrayResult\",\"result\":\"ptr\"");
+        foreach (var type in new[] { "System.String", "System.UInt32[]" })
+            Require(json, "\"result_marshal\":\"CustomMarshaler\",\"result_type\":\"" + type
+                + "\",\"result_marshaler\":\"" + typeof(OpaqueReferenceMarshaler).FullName);
         if (json.Contains("\"error\":\""))
             throw new InvalidOperationException("Synthetic declaration was rejected: " + json);
         if (json.Contains("SkipMe"))

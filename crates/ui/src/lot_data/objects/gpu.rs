@@ -12,7 +12,7 @@ use oh_render::preview::{
 
 use super::{clocks::PosedClock, BatchKey, ObjectFrame, TextureFrame};
 use crate::viewer_data::ColorLod;
-use oh_render::preview::{Influence, Skinning, SkinningPipeline, Vertex};
+use oh_render::preview::{Influence, SceneSurface, Skinning, SkinningPipeline, Vertex};
 
 /// Counters for one draw and the cache's resident resource payload.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -122,7 +122,13 @@ impl<'a> CachePlan<'a> {
             let model = &frame.models[&group.key];
             let lod = &model.lods[group.lod_index];
             let key = group.batch_key(model);
-            let image_keys: BTreeSet<_> = group.colors.iter().flatten().copied().collect();
+            let image_keys: BTreeSet<_> = group
+                .colors
+                .iter()
+                .chain(&group.overlays)
+                .flatten()
+                .copied()
+                .collect();
             let mesh_bytes = if self.meshes.contains_key(&key) {
                 0
             } else {
@@ -362,6 +368,19 @@ impl LotObjectGpu {
             .filter(|(key, _)| !self.images.contains_key(*key))
             .map(|(_, (bytes, _))| *bytes)
             .sum();
+        // Scene images carry a distinct revision in the high-bit namespace.
+        // Drop superseded video frames without waiting for budget pressure.
+        self.images.retain(|key, _| {
+            key.index & super::media::LIVE_BIT == 0 || shared.images.contains_key(key)
+        });
+        // Bind groups also retain references to their sampled images.
+        self.meshes.retain(|key, _| {
+            !key.colors
+                .iter()
+                .flatten()
+                .any(|image| image.index & super::media::LIVE_BIT != 0)
+                || shared.meshes.contains_key(key)
+        });
         if self
             .resident_bytes()
             .saturating_add(new_mesh_bytes)
@@ -398,16 +417,34 @@ impl LotObjectGpu {
             let assignments: Vec<_> = key
                 .colors
                 .iter()
-                .map(|image| {
-                    image.map(|key| {
-                        *indices.entry(key).or_insert_with(|| {
-                            slots.push(&self.images[&key].0);
+                .enumerate()
+                .map(|(part, image)| {
+                    let overlay = key.overlays.get(part).copied().flatten();
+                    image.map(|base| {
+                        *indices.entry((base, overlay)).or_insert_with(|| {
+                            let style = if key.video == Some(base.key) {
+                                SceneSurface::Screen
+                            } else if let Some((_, ice, bits)) =
+                                key.sculpture.filter(|s| s.0 == base.key)
+                            {
+                                SceneSurface::Sculpture {
+                                    ice,
+                                    parameters: bits.map(f32::from_bits),
+                                }
+                            } else {
+                                SceneSurface::Object
+                            };
+                            slots.push((
+                                &self.images[&base].0,
+                                overlay.map(|image| &self.images[&image].0),
+                                style,
+                            ));
                             slots.len() - 1
                         })
                     })
                 })
                 .collect();
-            let materials = renderer.bind_images(slots);
+            let materials = renderer.bind_scene_images(device, slots);
             let (assignments, ramps) = assignments
                 .split_at_checked(lod.mesh.parts.len())
                 .ok_or_else(|| anyhow::anyhow!("incomplete model texture bindings"))?;
@@ -435,6 +472,15 @@ impl LotObjectGpu {
                     None,
                 )
             };
+            if key.burned_glass {
+                // BurnedWindowGlass produces a degenerate clip position for
+                // every vertex. Retain the window frame around the opening.
+                for (part, slot) in lod.media_parts.iter().enumerate() {
+                    if slot.glass {
+                        mesh.suppress_part(part);
+                    }
+                }
+            }
             if !key.meteor && !lod.particle_jets.is_empty() {
                 renderer.set_mesh_particle_jets(device, &mut mesh, &lod.particle_jets, ramps)?;
             }
@@ -704,6 +750,7 @@ mod tests {
             lod_index: 0,
             distance: 0.,
             surface: Default::default(),
+            overlays: Vec::new(),
             colors: vec![Some(TextureFrame {
                 key: authored,
                 index: 1,
@@ -904,6 +951,7 @@ mod tests {
             };
             let rig = "8EAF13DE:00000000:47FE78D410D24705".parse()?;
             objects.set_clock_poses(&[ClockPose {
+                translations: Vec::new(),
                 guid,
                 rig,
                 rotations: vec![

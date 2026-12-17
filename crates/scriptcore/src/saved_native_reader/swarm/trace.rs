@@ -18,7 +18,7 @@ pub(super) fn collect(reader: &Reader, packets: &SpritePackets) -> Groups {
         .iter()
         .filter_map(|(name, source)| Some((Arc::as_ptr(source.as_ref().ok()?.as_ref()?), name)))
         .collect::<BTreeMap<_, _>>();
-    for (drawable, source, _) in packets {
+    for (drawable, source, ..) in packets {
         let sprite = &drawable.base;
         let packet = &sprite.base;
         let p = &packet.base;

@@ -103,10 +103,10 @@ impl NativeObjects {
         {
             return false;
         }
-        let Some(child) = self
-            .handle_for_guid(guid)
-            .and_then(|handle| self.dynamic.get(&handle))
-        else {
+        let Some(handle) = self.handle_for_guid(guid) else {
+            return false;
+        };
+        let Some(child) = self.dynamic.get(&handle) else {
             return false;
         };
         let entity = child.entity;
@@ -120,7 +120,7 @@ impl NativeObjects {
         let changed = previous.parent != offset.parent;
         if changed {
             if let Some(old) = previous.parent {
-                self.links.remove(guid, old);
+                self.forget_link(handle, guid, old);
             }
             self.links.attach(guid, parent);
         }

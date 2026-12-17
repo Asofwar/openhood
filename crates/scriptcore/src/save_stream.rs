@@ -1,7 +1,11 @@
-//! Scoped read-only byte stream for the persisted script graph.
+//! Scoped save graph reader and managed memory streams.
 
+pub(crate) mod memory;
+pub(crate) mod utf8;
+
+use memory::{Kind, Stream};
+use std::collections::BTreeMap;
 use std::io::Cursor;
-use std::str;
 use std::sync::{Mutex, PoisonError};
 
 pub(crate) const EOF: i32 = -1;
@@ -13,13 +17,19 @@ pub(crate) const OUT_OF_RANGE: i32 = -7;
 const MAX_UTF8_BYTES: usize = 0x10000;
 
 struct Streams {
+    #[cfg(native_stubs)]
+    output: Option<(u32, Option<Vec<u8>>)>,
     last_id: u32,
-    active: Option<(u32, Cursor<Vec<u8>>)>,
+    graph: Option<u32>,
+    handles: BTreeMap<u32, Stream>,
 }
 
 static STREAMS: Mutex<Streams> = Mutex::new(Streams {
+    #[cfg(native_stubs)]
+    output: None,
     last_id: 0,
-    active: None,
+    graph: None,
+    handles: BTreeMap::new(),
 });
 
 /// Owns a temporary stream handle and closes it even if the reader returns early.
@@ -30,14 +40,12 @@ pub(crate) struct SaveStream {
 impl SaveStream {
     /// Makes owned graph bytes available to a reader at position zero.
     pub(crate) fn open(bytes: Vec<u8>) -> Result<Self, i32> {
-        i32::try_from(bytes.len()).map_err(|_| OUT_OF_RANGE)?;
         let mut streams = STREAMS.lock().map_err(|_| IO_ERROR)?;
-        if streams.active.is_some() {
+        if streams.graph.is_some() {
             return Err(IO_ERROR);
         }
-        let id = streams.last_id.checked_add(1).ok_or(IO_ERROR)?;
-        streams.last_id = id;
-        streams.active = Some((id, Cursor::new(bytes)));
+        let id = streams.insert(bytes, Kind::Graph)?;
+        streams.graph = Some(id);
         Ok(Self { id })
     }
 
@@ -58,23 +66,66 @@ fn with_cursor<T>(
     read: impl FnOnce(&mut Cursor<Vec<u8>>) -> Result<T, i32>,
 ) -> Result<T, i32> {
     let mut streams = STREAMS.lock().map_err(|_| IO_ERROR)?;
-    let (_, cursor) = streams
-        .active
-        .as_mut()
-        .filter(|(active_id, _)| *active_id == id)
-        .ok_or(CLOSED)?;
-    read(cursor)
+    let stream = streams.handles.get_mut(&id).ok_or(CLOSED)?;
+    read(&mut stream.cursor)
 }
 
 /// Closes the indicated stream without affecting any newer handle.
 pub(crate) fn close(id: u32) {
     let mut streams = STREAMS.lock().unwrap_or_else(PoisonError::into_inner);
-    if streams
-        .active
-        .as_ref()
-        .is_some_and(|(active_id, _)| *active_id == id)
-    {
-        streams.active = None;
+    if streams.graph == Some(id) {
+        streams.graph = None;
+    }
+    let _stream = streams.handles.remove(&id);
+    #[cfg(native_stubs)]
+    if let (Some(stream), Some((owner, bytes))) = (_stream, streams.output.as_mut()) {
+        if *owner == id {
+            *bytes = Some(stream.cursor.into_inner());
+        }
+    }
+}
+
+/// EndSaveObjects disposes the stream before returning to its caller.
+/// Keep only this writer's closed bytes until its native owner takes them.
+#[cfg(native_stubs)]
+pub(crate) struct GraphOutput(u32);
+
+#[cfg(native_stubs)]
+impl GraphOutput {
+    pub(crate) fn create() -> Option<Self> {
+        let mut streams = STREAMS.lock().ok()?;
+        if streams.output.is_some() {
+            return None;
+        }
+        let id = streams.insert(Vec::new(), Kind::Growable).ok()?;
+        streams.output = Some((id, None));
+        Some(Self(id))
+    }
+
+    pub(crate) fn id(&self) -> u32 {
+        self.0
+    }
+
+    pub(crate) fn finish(self) -> Option<Vec<u8>> {
+        close(self.0);
+        let mut streams = STREAMS.lock().ok()?;
+        streams
+            .output
+            .as_mut()
+            .filter(|(id, _)| *id == self.0)?
+            .1
+            .take()
+    }
+}
+
+#[cfg(native_stubs)]
+impl Drop for GraphOutput {
+    fn drop(&mut self) {
+        let mut streams = STREAMS.lock().unwrap_or_else(PoisonError::into_inner);
+        streams.handles.remove(&self.0);
+        if streams.output.as_ref().is_some_and(|(id, _)| *id == self.0) {
+            streams.output = None;
+        }
     }
 }
 
@@ -85,62 +136,13 @@ pub(crate) fn read_exact<const N: usize>(id: u32) -> Result<[u8; N], i32> {
     Ok(output)
 }
 
-/// Fills the destination and advances the cursor only if the entire span exists.
+/// A short read consumes the available bytes, then reports end of stream.
 pub(crate) fn read_into(id: u32, output: &mut [u8]) -> Result<(), i32> {
-    read_value(id, |remaining| {
-        output.copy_from_slice(remaining.get(..output.len()).ok_or(EOF)?);
-        Ok((output.len(), ()))
-    })
-}
-
-/// Reads a UTF-8 string prefixed with its byte length in least-significant-first 7-bit groups.
-pub(crate) fn read_utf8(id: u32) -> Result<String, i32> {
-    read_value(id, |remaining| {
-        let mut length = 0usize;
-        for index in 0..5 {
-            let byte = *remaining.get(index).ok_or(EOF)?;
-            if index == 4 && byte > 7 {
-                return Err(INVALID_DATA);
-            }
-            length |= usize::from(byte & 0x7f) << (index * 7);
-            if byte < 0x80 {
-                if length > MAX_UTF8_BYTES {
-                    return Err(INVALID_DATA);
-                }
-                let prefix_size = index + 1;
-                let end = prefix_size + length;
-                let text = remaining.get(prefix_size..end).ok_or(EOF)?;
-                let value = str::from_utf8(text).map_err(|_| INVALID_DATA)?.to_owned();
-                return Ok((end, value));
-            }
-        }
-        Err(INVALID_DATA)
-    })
-}
-
-/// Reads an unprefixed UTF-8 scalar that fits in one UTF-16 code unit.
-pub(crate) fn read_char_utf8(id: u32) -> Result<u16, i32> {
-    read_value(id, |remaining| {
-        let width = match *remaining.first().ok_or(EOF)? {
-            0..=0x7f => 1,
-            0xc2..=0xdf => 2,
-            0xe0..=0xef => 3,
-            _ => return Err(INVALID_DATA),
-        };
-        let bytes = remaining.get(..width).ok_or(EOF)?;
-        let text = str::from_utf8(bytes).map_err(|_| INVALID_DATA)?;
-        let value = text.chars().next().ok_or(INVALID_DATA)?;
-        Ok((width, value as u16))
-    })
-}
-
-fn read_value<T>(id: u32, decode: impl FnOnce(&[u8]) -> Result<(usize, T), i32>) -> Result<T, i32> {
-    with_cursor(id, |cursor| {
-        let start = cursor.position() as usize;
-        let (length, value) = decode(&cursor.get_ref()[start..])?;
-        cursor.set_position((start + length) as u64);
-        Ok(value)
-    })
+    if memory::read(id, output)? == output.len() {
+        Ok(())
+    } else {
+        Err(EOF)
+    }
 }
 
 /// Returns the length of the active stream, in bytes.
@@ -155,21 +157,13 @@ pub(crate) fn position(id: u32) -> Result<i32, i32> {
 
 /// Sets an offset relative to the beginning, current offset or end.
 pub(crate) fn seek(id: u32, offset: i32, origin: i32) -> Result<i32, i32> {
-    with_cursor(id, |cursor| {
-        let len = cursor.get_ref().len() as i64;
-        let base = match origin {
-            0 => 0,
-            1 => cursor.position() as i64,
-            2 => len,
-            _ => return Err(OUT_OF_RANGE),
-        };
-        let target = base + i64::from(offset);
-        if !(0..=len).contains(&target) {
-            return Err(OUT_OF_RANGE);
-        }
-        cursor.set_position(target as u64);
-        Ok(target as i32)
-    })
+    STREAMS
+        .lock()
+        .map_err(|_| IO_ERROR)?
+        .handles
+        .get_mut(&id)
+        .ok_or(CLOSED)?
+        .seek(offset, origin)
 }
 
 #[cfg(test)]
@@ -177,6 +171,24 @@ mod tests {
     use std::panic::catch_unwind;
 
     use super::*;
+
+    #[cfg(native_stubs)]
+    #[test]
+    fn object_writer_retains_only_its_own_closed_stream() {
+        let stream = GraphOutput::create().unwrap();
+        let id = stream.id();
+        assert!(GraphOutput::create().is_none());
+        assert_eq!(memory::write(id, b"managed"), 0);
+        close(id);
+        assert_eq!(size(id), Err(CLOSED));
+        close(id);
+        assert_eq!(stream.finish().unwrap(), b"managed");
+        let cancelled = GraphOutput::create().unwrap();
+        let id = cancelled.id();
+        drop(cancelled);
+        assert_eq!(size(id), Err(CLOSED));
+        assert!(GraphOutput::create().is_some());
+    }
 
     #[test]
     fn reads_seeks_and_closes_only_the_current_stream() -> Result<(), i32> {
@@ -197,8 +209,9 @@ mod tests {
 
         let mut output = [0xaa; 2];
         assert_eq!(read_into(id, &mut output), Err(EOF));
-        assert_eq!(output, [0xaa; 2]);
-        assert_eq!(position(id), Ok(3));
+        assert_eq!(output, [4, 0xaa]);
+        assert_eq!(position(id), Ok(4));
+        assert_eq!(seek(id, -1, 1), Ok(3));
         assert_eq!(read_exact::<1>(id), Ok([4]));
         assert_eq!(read_exact::<1>(id), Err(EOF));
         assert_eq!(read_exact::<0>(id), Ok([]));
@@ -218,26 +231,32 @@ mod tests {
         encoded.extend([3, b'a', 0, b'b', 0xe2, 0x82, 0xac, 0xe2]);
         let text = SaveStream::open(encoded)?;
         let text_id = text.id();
-        assert_eq!(read_utf8(text_id), Ok("x".repeat(128)));
-        assert_eq!(read_utf8(text_id), Ok("a\0b".to_owned()));
-        assert_eq!(read_char_utf8(text_id), Ok(0x20ac));
-        assert_eq!(read_char_utf8(text_id), Err(EOF));
-        assert_eq!(position(text_id), Ok(137));
+        assert_eq!(
+            utf8::read_text(text_id),
+            Ok(Some(vec![u16::from(b'x'); 128]))
+        );
+        assert_eq!(utf8::read_text(text_id), Ok(Some(vec![97, 0, 98])));
+        let mut word = [0];
+        assert_eq!(utf8::read_chars(text_id, &mut word), Ok(1));
+        assert_eq!(word, [0x20ac]);
+        assert_eq!(utf8::read_one(text_id), Err(EOF));
+        assert_eq!(position(text_id), Ok(138));
         drop(text);
 
         for bytes in [vec![0x80, 0x80, 0x80, 0x80, 0x08], vec![1, 0xff]] {
+            let length = bytes.len() as i32;
             let invalid = SaveStream::open(bytes)?;
-            assert_eq!(read_utf8(invalid.id()), Err(INVALID_DATA));
-            assert_eq!(position(invalid.id()), Ok(0));
+            assert_eq!(utf8::read_text(invalid.id()), Err(INVALID_DATA));
+            assert_eq!(position(invalid.id()), Ok(length));
         }
         let missing = SaveStream::open(vec![2, b'a'])?;
-        assert_eq!(read_utf8(missing.id()), Err(EOF));
-        assert_eq!(position(missing.id()), Ok(0));
+        assert_eq!(utf8::read_text(missing.id()), Err(EOF));
+        assert_eq!(position(missing.id()), Ok(2));
         drop(missing);
 
         let supplementary = SaveStream::open("😀".as_bytes().to_owned())?;
-        assert_eq!(read_char_utf8(supplementary.id()), Err(INVALID_DATA));
-        assert_eq!(position(supplementary.id()), Ok(0));
+        assert_eq!(utf8::read_one(supplementary.id()), Err(EOF));
+        assert_eq!(position(supplementary.id()), Ok(4));
         drop(supplementary);
 
         assert!(catch_unwind(|| {

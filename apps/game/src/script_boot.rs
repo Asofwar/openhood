@@ -79,6 +79,12 @@ pub(crate) fn run() -> Result<()> {
         .map(|save| SavedSceneBinding::attach(&library, &root, save))
         .transpose()
         .context("attach the saved-lot frame producer")?;
+    let _catalog =
+        if save.is_none() && std::env::var_os("OPENHOOD_BOOT_GENERATE_THUMBNAILS").is_some() {
+            Some(crate::saved_scene::startup_thumbnails::Registration::attach(&library, &root)?)
+        } else {
+            None
+        };
 
     stage("enter managed boot")?;
     let live = std::env::var_os("OPENHOOD_BOOT_LIVE").is_some_and(|value| value == "1");
@@ -94,14 +100,15 @@ pub(crate) fn run() -> Result<()> {
             .as_ref()
             .context("live simulation requires OPENHOOD_BOOT_SAVE")?;
         boot_result(host.invoke_static(BOOT_TRACE, "Run", &[])?)?;
-        return run_saved_session(
+        run_saved_session(
             &mut host,
             &library,
             scene,
             live,
             saved_profile.as_deref(),
             profile_path.as_deref(),
-        );
+        )?;
+        return crate::automation_exit::finish(&library);
     }
     if profile_path.is_some() {
         if std::env::var_os("OPENHOOD_BOOT_PROFILE").is_some_and(|value| value == "1") {
@@ -137,7 +144,8 @@ pub(crate) fn run() -> Result<()> {
     if let Some((path, memory)) = memory? {
         write_profile(&path, &memory)?;
     }
-    boot_result(result?)
+    boot_result(result?)?;
+    crate::automation_exit::finish(&library)
 }
 
 fn run_saved_session(
@@ -268,7 +276,7 @@ fn write_profile(path: &Path, value: &impl Serialize) -> Result<()> {
     Ok(())
 }
 
-fn stage(name: &str) -> Result<()> {
+pub(crate) fn stage(name: &str) -> Result<()> {
     let mut output = io::stdout().lock();
     writeln!(output, "BOOT_STAGE\t{name}")?;
     output.flush().context("flush boot stage")

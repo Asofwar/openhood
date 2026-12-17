@@ -17,6 +17,7 @@ pub struct ClockPose {
     pub guid: u64,
     pub rig: Tgi,
     pub rotations: Vec<(u32, [f32; 4])>,
+    pub translations: Vec<(u32, [f32; 3])>,
 }
 
 pub(super) struct PosedClock {
@@ -75,7 +76,7 @@ impl ClockBindings {
             })
             .clone()?;
         let matrices = skin
-            .palette(&pose.rotations)
+            .palette_with_positions(&pose.rotations, &pose.translations)
             .map_err(|error| Arc::from(format!("Clock pose {:016X}: {error:#}", pose.guid)))?;
         Ok(Some(PosedClock {
             guid: pose.guid,

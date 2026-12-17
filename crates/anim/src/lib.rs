@@ -5,6 +5,8 @@
 mod clip;
 /// Authored courtyard character and sample clips.
 pub mod demo;
+/// Resolve and solve IK targets on a sampled local pose.
+pub mod ik;
 /// Procedural gaze layered onto a sampled local pose.
 pub mod look_at;
 mod object_skin;

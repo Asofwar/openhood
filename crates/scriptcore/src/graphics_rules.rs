@@ -9,6 +9,7 @@
 #![cfg_attr(not(native_stubs), allow(dead_code))]
 
 use std::collections::HashMap;
+pub(crate) mod options;
 
 use anyhow::{bail, ensure, Context, Result};
 
@@ -75,6 +76,14 @@ enum Branch {
 /// `elseif`, `else`, `endif`) of the rules over the given machine variables.
 /// Other statements assign nothing and are skipped.
 pub(crate) fn run(rules: &str, machine: Variables) -> Result<Variables> {
+    run_with(rules, machine, |_, _, _, _| Ok(()))
+}
+
+fn run_with(
+    rules: &str,
+    machine: Variables,
+    mut visit: impl FnMut(&str, &str, &Variables, bool) -> Result<()>,
+) -> Result<Variables> {
     let mut variables = machine;
     let mut chains: Vec<Branch> = Vec::new();
     for (number, line) in rules.lines().enumerate() {
@@ -135,6 +144,7 @@ pub(crate) fn run(rules: &str, machine: Variables) -> Result<Variables> {
                 };
                 variables.insert(name.to_owned(), value);
             }
+            _ if running => visit(word, rest, &variables, unknown).with_context(context)?,
             _ => {}
         }
     }
@@ -472,8 +482,16 @@ fn call(function: &str, arguments: Vec<Known>) -> Result<Known> {
             value.number().context("round of a non-number")?.round() as i64,
         )),
         ("match", [text, pattern]) => Some(Value::Bool(glob(&text.text(), &pattern.text()))),
-        // The driver version comparison is not modelled.
-        ("versionLessThan", [_, _]) => None,
+        ("versionLessThan", [a, b]) => {
+            let version = |value: &Value| {
+                let mut numbers = [0u32; 4];
+                for (slot, part) in numbers.iter_mut().zip(value.text().split('.')) {
+                    *slot = part.parse().ok()?;
+                }
+                Some(numbers)
+            };
+            version(a).zip(version(b)).map(|(a, b)| Value::Bool(a < b))
+        }
         _ => bail!("unsupported GraphicsRules function {function}"),
     })
 }
@@ -518,8 +536,8 @@ pub(crate) struct Processor {
 }
 
 /// `DeviceConfig_GetProcessorLevel` converts the resulting `cpuLevel` with `atol`.
-pub(crate) fn processor_level(rules: &str, processor: &Processor) -> Result<Option<i32>> {
-    let machine: Variables = [
+pub(crate) fn processor_inputs(processor: &Processor) -> Variables {
+    [
         ("cpu", Value::Text(processor.vendor.clone())),
         ("cpuSpeed", Value::Int(processor.speed)),
         ("cpuCount", Value::Int(processor.count)),
@@ -530,7 +548,11 @@ pub(crate) fn processor_level(rules: &str, processor: &Processor) -> Result<Opti
     ]
     .into_iter()
     .map(|(name, value)| (name.to_owned(), Some(value)))
-    .collect();
+    .collect()
+}
+
+pub(crate) fn processor_level(rules: &str, processor: &Processor) -> Result<Option<i32>> {
+    let machine = processor_inputs(processor);
     let variables = run(rules, machine)?;
     Ok(variables
         .get("cpuLevel")

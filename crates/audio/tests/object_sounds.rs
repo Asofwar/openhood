@@ -6,6 +6,25 @@ use oh_audio::{
 use std::sync::Arc;
 
 #[test]
+fn global_mute_leaves_other_mixes_untouched_and_does_not_pause_voices() {
+    let source = ResidentPcm::new(Arc::from([0.125, 0.25, 0.5, 0.75]), 48_000, Some(0)).unwrap();
+    let mut sounds = ObjectSounds::default();
+    let id = sounds.reserve(1, "loop");
+    assert!(sounds.play_resident(1, id, source, 1.));
+    sounds.set_output_muted(true);
+    let mut stereo = [[0.2; 2]; 1];
+    sounds.render(&mut stereo);
+    assert_eq!(stereo, [[0.2; 2]; 1]);
+    let mut interleaved = [0.3; 2];
+    sounds.render_interleaved(&mut interleaved);
+    assert_eq!(interleaved, [0.3; 2]);
+    sounds.set_output_muted(false);
+    let mut output = [[0.; 2]; 2];
+    sounds.render(&mut output);
+    assert_dry(&output, &[0.5, 0.75]);
+}
+
+#[test]
 fn native_clock_preserves_subframe_phase_at_loops_and_after_headless_skips() {
     let source = ResidentPcm::new(Arc::from([0., 0.75, 0.]), 32_000, Some(1)).unwrap();
     let make = || {

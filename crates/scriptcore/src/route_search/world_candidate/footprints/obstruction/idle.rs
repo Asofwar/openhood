@@ -38,22 +38,33 @@ impl SavedSearchWorld<'_> {
                     continue;
                 }
             }
-            let pose = self
+            // An agent outside the world, without a pose, cannot occupy the point.
+            let Some(pose) = self
                 .objects
                 .saved_world_transform(guid)
                 .or_else(|| object.world_transform())
-                .ok_or(Unsupported)?;
+            else {
+                trace_failure(guid, "transform");
+                continue;
+            };
             if covers(
                 point,
                 source.map(|(_, position)| position),
                 pose.position,
                 pose.rotation,
-                steering_sides(guid)?,
+                steering_sides(guid).inspect_err(|_| trace_failure(guid, "sides"))?,
             ) {
                 return Ok(guid);
             }
         }
         Ok(0)
+    }
+}
+
+/// Name an idle agent that has no pose (skipped) or no size (fails the query).
+fn trace_failure(guid: u64, what: &str) {
+    if std::env::var_os("OPENHOOD_ROUTE_TRACE").is_some() {
+        eprintln!("ROUTE_IDLE agent={guid:016X} missing={what}");
     }
 }
 

@@ -4,7 +4,7 @@ use oh_dbpf::Tgi;
 
 use super::{finite_float, read_inline_preset, table, CompositorPreset, Error, KeyTable, Reader};
 use crate::{
-    character_materials::{read_step, EmbeddedRecipe, Recipe, Step},
+    character_materials::{parse_recipe, read_step, EmbeddedRecipe, Recipe, Step},
     speedtree, types,
 };
 
@@ -141,6 +141,8 @@ pub struct Placement<'a> {
     pub transform: Option<PlacementTransform>,
     /// Saved Location component, when present.
     pub location: Option<PlacementLocation>,
+    /// The stored elevation offset in both supported Location versions.
+    pub location_elevation: Option<f32>,
     /// Lot-local yaw in radians, saved only by Location version four.
     pub location_angle: Option<f32>,
     /// Physics component's persisted line-of-sight visibility; version zero defaults to true.
@@ -164,6 +166,8 @@ pub struct Placement<'a> {
     pub model_preset: Option<CompositorPreset<'a>>,
     /// Selected Model material-state hash, including zero when explicitly stored.
     pub model_material: Option<u32>,
+    /// Combined model selector bits, kept when transferring this component.
+    pub model_flags: u32,
     /// Model component resource ordinals loaded into native +8, +0x18 and +0x28.
     pub model_keys: Option<[u16; 3]>,
     /// Bounds saved with the Model component, including a point at the origin.
@@ -194,6 +198,28 @@ pub struct Placement<'a> {
 }
 
 impl Placement<'_> {
+    /// The model's first auxiliary key names the diffuse output. Portable
+    /// programs can draw an image directly and need no multiplier pass.
+    /// Older compact programs may have no bound output and use the pass
+    /// signature below instead.
+    pub fn model_diffuse_recipe(
+        &self,
+        keys: &KeyTable<'_>,
+        rules: &BTreeMap<u32, Step>,
+    ) -> Result<Option<(Tgi, Recipe)>, Error> {
+        if let Some(key) = self.model_keys.and_then(|row| keys.keys.get(&row[1])) {
+            if let Some(&(_, raw)) = self.texture_recipes.iter().find(|(k, _)| k == key) {
+                if key.type_id == types::TXTC {
+                    if let Ok(mut recipe) = parse_recipe(raw) {
+                        self.attach_fabrics(&mut recipe, rules)?;
+                        return Ok(Some((*key, recipe)));
+                    }
+                }
+            }
+        }
+        self.diffuse_recipe(rules)
+    }
+
     /// Resolves the compact diffuse recipe and the fabrics referenced by its draw steps.
     /// The diffuse program is identified by the image pass that modulates the color atlas.
     pub fn diffuse_recipe(
@@ -205,40 +231,49 @@ impl Placement<'_> {
             if key.type_id != types::TXTC {
                 continue;
             }
-            let mut recipe = compact_recipe(raw, rules)?;
+            let mut recipe = compact_recipe(raw, rules).or_else(|_| parse_recipe(raw))?;
             if !recipe.steps.iter().any(is_diffuse_multiplier) {
                 continue;
             }
             if result.is_some() {
                 return Err(Error::Invalid("multiple object diffuse recipes"));
             }
-            let mut seen = BTreeSet::new();
-            for step in &recipe.steps {
-                if step.id != Some(0x0342_10a5) {
-                    continue;
-                }
-                let fabric_key = step
-                    .references
-                    .iter()
-                    .find(|reference| reference.property == 0xdcff_6d7b)
-                    .and_then(|reference| reference.key)
-                    .filter(|key| key.type_id == types::TXTF)
-                    .ok_or(Error::Invalid("object diffuse fabric reference"))?;
-                if seen.insert(fabric_key) {
-                    let (_, bytes) = self
-                        .texture_recipes
-                        .iter()
-                        .find(|(key, _)| *key == fabric_key)
-                        .ok_or(Error::Invalid("missing inline object fabric"))?;
-                    recipe.embedded.push(EmbeddedRecipe {
-                        key: Some(fabric_key),
-                        recipe: compact_recipe(bytes, rules)?,
-                    });
-                }
-            }
+            self.attach_fabrics(&mut recipe, rules)?;
             result = Some((key, recipe));
         }
         Ok(result)
+    }
+
+    fn attach_fabrics(
+        &self,
+        recipe: &mut Recipe,
+        rules: &BTreeMap<u32, Step>,
+    ) -> Result<(), Error> {
+        let mut seen: BTreeSet<_> = recipe.embedded.iter().filter_map(|v| v.key).collect();
+        for step in &recipe.steps {
+            if step.id != Some(0x0342_10a5) {
+                continue;
+            }
+            let fabric_key = step
+                .references
+                .iter()
+                .find(|reference| reference.property == 0xdcff_6d7b)
+                .and_then(|reference| reference.key)
+                .filter(|key| key.type_id == types::TXTF)
+                .ok_or(Error::Invalid("object diffuse fabric reference"))?;
+            if seen.insert(fabric_key) {
+                let (_, bytes) = self
+                    .texture_recipes
+                    .iter()
+                    .find(|(key, _)| *key == fabric_key)
+                    .ok_or(Error::Invalid("missing inline object fabric"))?;
+                recipe.embedded.push(EmbeddedRecipe {
+                    key: Some(fabric_key),
+                    recipe: compact_recipe(bytes, rules).or_else(|_| parse_recipe(bytes))?,
+                });
+            }
+        }
+        Ok(())
     }
 }
 
@@ -343,6 +378,25 @@ impl<'a> Placements<'a> {
         keys: &KeyTable<'_>,
         mut visit: impl FnMut(Placement<'a>),
     ) -> Result<(), Error> {
+        self.read_parts::<false>(keys, |record, _| visit(record))
+    }
+
+    /// Yields validated component boundaries for a lossless rewrite, in the
+    /// same order as the component identifiers in the record prefix.
+    pub fn read_record_parts(
+        &self,
+        keys: &KeyTable<'_>,
+        visit: impl FnMut(Placement<'a>, &[&'a [u8]]),
+    ) -> Result<(), Error> {
+        self.read_parts::<true>(keys, visit)
+    }
+
+    fn read_parts<const KEEP: bool>(
+        &self,
+        keys: &KeyTable<'_>,
+        mut visit: impl FnMut(Placement<'a>, &[&'a [u8]]),
+    ) -> Result<(), Error> {
+        let mut parts = Vec::new();
         let mut records = self.records;
         for record in 0..self.record_count {
             let (prefix, components) = parse_placement_prefix(records)?;
@@ -350,6 +404,7 @@ impl<'a> Placements<'a> {
             let mut transform = None;
             let mut location = None;
             let mut location_angle = None;
+            let mut location_elevation = None;
             let mut physics_visible_for_los = None;
             let mut lighting_dimmer = None;
             let mut lighting_ref = None;
@@ -360,6 +415,7 @@ impl<'a> Placements<'a> {
             let mut texture_recipes = Vec::new();
             let mut model_preset = None;
             let mut model_material = None;
+            let mut model_flags = 0;
             let mut model_keys = None;
             let mut model_bounds = None;
             let mut animation_ref = None;
@@ -372,7 +428,9 @@ impl<'a> Placements<'a> {
             let mut visual_state_flags = None;
             let mut script = None;
             let mut footprint = None;
+            parts.clear();
             for hash in &prefix.components {
+                let start = reader.remaining();
                 let version = self
                     .component_versions
                     .get(hash)
@@ -392,6 +450,7 @@ impl<'a> Placements<'a> {
                         read_model(&mut reader, version, keys, &mut texture_recipes).map(|model| {
                             model_preset = model.preset;
                             model_material = Some(model.material);
+                            model_flags = model.flags;
                             model_keys = Some(model.keys);
                             model_bounds = Some(model.bounds);
                         })
@@ -461,9 +520,10 @@ impl<'a> Placements<'a> {
                         })
                         .map_err(Error::from),
                     (LOCATION_COMPONENT, 3 | 4) => {
-                        read_location(&mut reader, version).map(|(value, angle)| {
+                        read_location(&mut reader, version).map(|(value, elevation, angle)| {
                             location = Some(value);
                             location_angle = angle;
+                            location_elevation = Some(elevation);
                         })
                     }
                     (0xc602_cd31, 0) => {
@@ -480,36 +540,44 @@ impl<'a> Placements<'a> {
                     version,
                     source: Box::new(source),
                 })?;
+                if KEEP {
+                    parts.push(&start[..start.len() - reader.remaining().len()]);
+                }
             }
-            visit(Placement {
-                prefix,
-                transform,
-                location,
-                location_angle,
-                physics_visible_for_los,
-                lighting_dimmer,
-                lighting_ref,
-                lighting_color,
-                plants,
-                slots_ref,
-                steering_kind,
-                texture_recipes,
-                model_preset,
-                model_material,
-                model_keys,
-                model_bounds,
-                animation_ref,
-                animation_controller_count,
-                animation_tracks,
-                animation_samples,
-                sacs_drivers,
-                sim_outfit_refs,
-                visual_state,
-                visual_state_flags,
-                script,
-                footprint,
-                record_bytes: &records[..records.len() - reader.remaining().len()],
-            });
+            visit(
+                Placement {
+                    prefix,
+                    transform,
+                    location,
+                    location_angle,
+                    location_elevation,
+                    physics_visible_for_los,
+                    lighting_dimmer,
+                    lighting_ref,
+                    lighting_color,
+                    plants,
+                    slots_ref,
+                    steering_kind,
+                    texture_recipes,
+                    model_preset,
+                    model_flags,
+                    model_material,
+                    model_keys,
+                    model_bounds,
+                    animation_ref,
+                    animation_controller_count,
+                    animation_tracks,
+                    animation_samples,
+                    sacs_drivers,
+                    sim_outfit_refs,
+                    visual_state,
+                    visual_state_flags,
+                    script,
+                    footprint,
+                    record_bytes: &records[..records.len() - reader.remaining().len()],
+                },
+                &parts,
+            );
             records = reader.remaining();
         }
         if records.len() != 4 {
@@ -738,20 +806,20 @@ fn read_footprint(reader: &mut Reader<'_>) -> Result<PlacementFootprint, Error> 
 fn read_location(
     reader: &mut Reader<'_>,
     version: u16,
-) -> Result<(PlacementLocation, Option<f32>), Error> {
+) -> Result<(PlacementLocation, f32, Option<f32>), Error> {
     let location = PlacementLocation {
         flags: u32::from_le_bytes(reader.array()?),
         x: f32::from_le_bytes(reader.array()?),
         z: f32::from_le_bytes(reader.array()?),
         level: i32::from_le_bytes(reader.array()?),
     };
-    reader.take(4)?;
+    let elevation = f32::from_le_bytes(reader.array()?);
     let angle = if version == 4 {
         Some(f32::from_le_bytes(reader.array()?))
     } else {
         None
     };
-    Ok((location, angle))
+    Ok((location, elevation, angle))
 }
 
 /// For each SACS row, the loader skips `columns` words and adds the
@@ -809,6 +877,7 @@ fn skip_component(reader: &mut Reader<'_>, hash: u32, version: u16) -> Result<()
 struct PlacementModel<'a> {
     preset: Option<CompositorPreset<'a>>,
     material: u32,
+    flags: u32,
     keys: [u16; 3],
     bounds: ModelBounds,
 }
@@ -853,7 +922,7 @@ fn read_model<'a>(
         .then(|| read_inline_preset(reader, preset, None))
         .transpose()?
         .filter(|preset| !preset.material.is_empty());
-    reader.skip(4)?;
+    let flags = reader.word()?;
     let material = reader.word()?;
     let [proxy_state] = reader.array()?;
     let mut corners = [[0.; 3]; 2];
@@ -864,6 +933,7 @@ fn read_model<'a>(
     Ok(PlacementModel {
         preset: model_preset,
         material,
+        flags,
         keys: model_keys,
         bounds: ModelBounds {
             proxy_state,
@@ -1044,6 +1114,8 @@ mod tests {
             let location = found[0].location.unwrap();
             assert_eq!(found[0].location_angle, (version == 4).then_some(0.001));
             assert_eq!(found[1].location_angle, None);
+            assert_eq!(found[0].location_elevation, Some(1.25));
+            assert_eq!(found[1].location_elevation, None);
             assert_eq!(
                 (location.flags, location.x, location.z, location.level),
                 (32, 12.5, -6.25, -2)
@@ -1294,6 +1366,7 @@ mod tests {
             steering_kind: None,
             location: None,
             location_angle: None,
+            location_elevation: None,
             physics_visible_for_los: None,
             lighting_dimmer: None,
             lighting_ref: None,
@@ -1301,6 +1374,7 @@ mod tests {
             texture_recipes: vec![(specular, &second), (fabric, &nested), (diffuse, &first)],
             model_preset: None,
             model_material: None,
+            model_flags: 0,
             model_keys: None,
             model_bounds: None,
             animation_ref: None,
@@ -1322,6 +1396,31 @@ mod tests {
         assert_eq!(recipe.embedded[0].recipe.steps[0].id, Some(0x9cd1_269d));
         placement.texture_recipes.remove(1);
         assert!(placement.diffuse_recipe(&rules).is_err());
+        // A newly saved model may use complete property streams instead of
+        // compact rule IDs. Its assigned diffuse channel wins even when it
+        // has no multiplier or the first TXTC is the specular channel.
+        let portable =
+            crate::character_materials::encode_recipe(&compact_recipe(&second, &rules).unwrap())
+                .unwrap();
+        let fabric_data =
+            crate::character_materials::encode_recipe(&compact_recipe(&nested, &rules).unwrap())
+                .unwrap();
+        let mut keys = keys;
+        keys.keys.insert(9, diffuse);
+        placement.model_keys = Some([1, 9, 2]);
+        placement.texture_recipes = vec![
+            (specular, &first),
+            (diffuse, &portable),
+            (fabric, &fabric_data),
+        ];
+        let (bound, program) = placement
+            .model_diffuse_recipe(&keys, &rules)
+            .unwrap()
+            .unwrap();
+        assert_eq!(bound, diffuse);
+        assert_eq!(program.steps[0].id, Some(0x0342_10a5));
+        assert_eq!(program.embedded[0].key, Some(fabric));
+        assert_eq!(program.embedded[0].recipe.steps[0].id, Some(0x9cd1_269d));
         for len in 0..first.len() {
             assert!(compact_recipe(&first[..len], &rules).is_err());
         }

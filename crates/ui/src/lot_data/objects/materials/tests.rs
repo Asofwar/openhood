@@ -62,15 +62,23 @@ impl Pair {
         let mut assets = AssetServer::new(Vfs::new(Vec::new())?, 1, 8 << 20)?;
         assets.register(|_, key| {
             let mut lods = demo::model(key)?.unwrap();
-            for lod in &mut lods {
+            for (i, lod) in lods.iter_mut().enumerate() {
                 lod.source_groups = vec![Some(3), Some(7)].into();
+                lod.overlay_slots = vec![None, None].into();
+                lod.overlay_slots[i] = Some(crate::viewer_data::OverlaySlot { authored: None });
                 lod.placement_diffuse[0] = true;
                 lod.colors[0][0].type_id = types::TXTC;
             }
             Ok(LoadedAsset::new(ObjectModel { lods, radius: 2. }, 1))
         })?;
         assets.register(|_, key| {
-            let image = demo::texture(key).context("unexpected texture key")?;
+            let image = if let 6 | 7 = key.instance {
+                let mut layer = demo::texture(texture(key, 4)).unwrap();
+                layer.data[3] = if key.instance == 6 { 0 } else { 128 };
+                layer
+            } else {
+                demo::texture(key).context("unexpected texture key")?
+            };
             Ok(LoadedAsset::new(ObjectImage::Static(image), 4))
         })?;
         let view = |z| CameraView::look_at([5., 1.2, z], [5., 0.5, 5.], 1., [0.1, 50.]);
@@ -143,6 +151,96 @@ fn colors(frame: &ObjectFrame, index: usize) -> Vec<u64> {
 }
 
 #[test]
+fn scratch_follows_its_owner_across_lods_without_replacing_named_colors() -> Result<()> {
+    let mut pair = Pair::new()?;
+    let [near, far] = pair.keys;
+    let scratch = ObjectOverlay {
+        guid: FIRST,
+        group: None,
+        diffuse: Some(texture(near, 4)),
+        specular: Some(texture(near, 999)),
+    };
+    let named = ObjectOverlay {
+        group: Some((near, 3)),
+        diffuse: Some(texture(near, 1)),
+        ..scratch
+    };
+    let changes = pair.changes();
+    pair.objects.set_object_overlays(&[scratch, named]);
+    let overlays = |frame: &ObjectFrame, i| {
+        frame
+            .groups
+            .iter()
+            .find(|g| g.instances.iter().any(|p| p.placement_index == i))
+            .unwrap()
+            .overlays
+            .iter()
+            .map(|t| t.map(|t| t.key.instance))
+            .collect::<Vec<_>>()
+    };
+    for (i, expected) in [[Some(4), None], [None, Some(4)], [Some(4), None]]
+        .into_iter()
+        .enumerate()
+    {
+        let frame = pair.frame(i % 2, &changes)?;
+        assert_eq!(overlays(&frame, 0), expected);
+        assert!(overlays(&frame, 1).is_empty());
+        assert_eq!(colors(&frame, 0), if i % 2 == 0 { [5, 3] } else { [2, 1] });
+    }
+    pair.objects.set_object_overlays(&[named]);
+    assert_eq!(overlays(&pair.frame(0, &[])?, 0), [Some(1), None]);
+    assert!(overlays(&pair.frame(1, &[])?, 0).is_empty());
+    let wrong_group = ObjectOverlay {
+        group: Some((far, 3)),
+        ..named
+    };
+    let spec_only = ObjectOverlay {
+        diffuse: None,
+        ..scratch
+    };
+    pair.objects.set_object_overlays(&[wrong_group, spec_only]);
+    assert_eq!(pair.frame(1, &[])?.groups.len(), 1);
+    pair.objects.set_object_overlays(&[]);
+    assert_eq!(pair.frame(0, &[])?.groups.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn a_composed_design_follows_the_owner_and_releases_the_base_map() -> Result<()> {
+    let mut pair = Pair::new()?;
+    let key = Tgi {
+        type_id: types::IMAG_PNG,
+        group: 0,
+        instance: 91,
+    };
+    pair.objects.design_images().insert(
+        key,
+        Arc::new(PreparedTexture {
+            size: [1, 1],
+            row_pitch: 4,
+            layout: oh_render::preview::PixelLayout::Rgba8,
+            data: vec![255; 4],
+        }),
+    );
+    let row = ObjectMaterial {
+        guid: FIRST,
+        lod: Tgi {
+            type_id: 0,
+            group: 0,
+            instance: 0,
+        },
+        group: 0,
+        diffuse: key,
+    };
+    let changed = pair.frame(0, &[row])?;
+    assert_eq!(colors(&changed, 0), [91, 3]);
+    assert_eq!(colors(&changed, 1), [2, 3]);
+    pair.objects.design_images().clear();
+    assert_eq!(colors(&pair.frame(0, &[])?, 0), [2, 3]);
+    Ok(())
+}
+
+#[test]
 fn a_material_follows_its_owner_lod_and_group_then_restores_the_preset() -> Result<()> {
     let mut pair = Pair::new()?;
     assert_eq!(pair.objects.material_owners(), [FIRST, SECOND]);
@@ -169,6 +267,44 @@ fn a_material_follows_its_owner_lod_and_group_then_restores_the_preset() -> Resu
     let reset = pair.frame(0, &[named_default])?;
     assert_eq!(reset.groups.len(), 1);
     assert_eq!(colors(&reset, 0), [2, 3]);
+    Ok(())
+}
+
+#[test]
+fn an_empty_variant_clears_the_base_map_and_a_fixup_requires_compatible_types() -> Result<()> {
+    let mut lod = demo::model(Tgi {
+        instance: 2,
+        ..demo::MISSING_MODEL
+    })?
+    .unwrap()
+    .remove(0);
+    let authored = texture(lod.key, 3);
+    let modified = texture(lod.key, 4);
+    lod.overlay_slots = vec![
+        Some(crate::viewer_data::OverlaySlot {
+            authored: Some(authored),
+        }),
+        None,
+    ]
+    .into();
+    let mut surface = Surface::default();
+    assert_eq!(surface.overlay(&lod, 0), Some(authored));
+    let state = surface.overlays.get_or_insert_default();
+    Arc::make_mut(state).scratch = Some(Tgi {
+        type_id: types::TXTC,
+        ..modified
+    });
+    assert_eq!(surface.overlay(&lod, 0), Some(authored));
+    let state = Arc::make_mut(surface.overlays.as_mut().unwrap());
+    state.scratch = Some(modified);
+    assert_eq!(surface.overlay(&lod, 0), Some(modified));
+    assert_eq!(surface.overlay(&lod, 1), None);
+    let state = Arc::make_mut(surface.overlays.as_mut().unwrap());
+    state.scratch = None;
+    state
+        .selected
+        .insert((lod.key, lod.source_groups[0].unwrap()), None);
+    assert_eq!(surface.overlay(&lod, 0), None);
     Ok(())
 }
 

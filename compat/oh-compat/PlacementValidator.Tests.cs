@@ -19,7 +19,7 @@ internal static class PlacementValidatorTests
             throw new InvalidOperationException(name);
     }
 
-    private static void CheckBinding()
+    private static void CheckBinding(bool depth)
     {
         using (var assembly = AssemblyDefinition.CreateAssembly(
             new AssemblyNameDefinition("ScriptCore", new Version(1, 0)), "ScriptCore.dll", ModuleKind.Dll))
@@ -32,12 +32,19 @@ internal static class PlacementValidatorTests
             module.ModuleReferences.Add(native);
             var method = new MethodDefinition("Place", MethodAttributes.Static | MethodAttributes.PInvokeImpl,
                 module.TypeSystem.Boolean);
-            method.PInvokeInfo = new PInvokeInfo(PInvokeAttributes.CallConvCdecl, "World_FindGoodLocation", native);
-            for (int i = 0; i < 15; ++i)
+            method.PInvokeInfo = new PInvokeInfo(PInvokeAttributes.CallConvCdecl,
+                depth ? "World_FindGoodLocationAtCustomDepth" : "World_FindGoodLocation", native);
+            for (int i = 0; i < (depth ? 17 : 15); ++i)
                 method.Parameters.Add(new ParameterDefinition(i == 8
-                    ? module.ImportReference(typeof(Delegate)) : module.TypeSystem.Int32));
+                    ? module.ImportReference(typeof(Delegate)) : i == 9 && depth
+                    ? module.ImportReference(typeof(ulong[])) : module.TypeSystem.Int32));
             method.Parameters[8].MarshalInfo = new MarshalInfo(NativeType.IntF);
             method.Parameters[8].HasFieldMarshal = true;
+            if (depth)
+            {
+                method.Parameters[9].MarshalInfo = new SafeArrayMarshalInfo { ElementType = VariantType.UI8 };
+                method.Parameters[9].HasFieldMarshal = true;
+            }
             world.Methods.Add(method);
             assembly.Write(image);
             PInvokeRedirect.Configure(Encoding.UTF8.GetBytes("ScriptCore\t"
@@ -50,15 +57,68 @@ internal static class PlacementValidatorTests
                 var info = after.Parameters[8].MarshalInfo as CustomMarshalInfo;
                 Require(info != null && info.ManagedType.FullName == typeof(PlacementValidator).FullName,
                     "placement validator marshaler missing");
-                Require(after.PInvokeInfo.EntryPoint == "oh_place" && !after.Parameters[9].HasMarshalInfo,
-                    "redirect changed adjacent argument");
+                Require(after.PInvokeInfo.EntryPoint == "oh_place", "placement alias missing");
+                if (depth)
+                {
+                    var ids = after.Parameters[9].MarshalInfo as CustomMarshalInfo;
+                    Require(ids != null && ids.ManagedType.FullName == typeof(SlotNamesMarshaler).FullName
+                        && ids.Cookie == "object-ids", "placement exclusions lost");
+                }
+                else
+                    Require(!after.Parameters[9].HasMarshalInfo, "redirect changed adjacent argument");
             }
+        }
+    }
+
+    private static void CheckOriginalInterfaces(Check listener)
+    {
+        var bridge = typeof(OpaqueReferenceMarshaler).Assembly.GetType(
+            "OpenHood.Compat.DelegateLeaseBridge", true);
+        const System.Reflection.BindingFlags flags =
+            System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic;
+        var acquire = bridge.GetMethod("Acquire", flags);
+        var release = bridge.GetMethod("Release", flags);
+        var handles = OpaqueReferenceMarshaler.GetInstance(string.Empty);
+        IntPtr original = Marshal.GetIUnknownForObject(listener);
+        try
+        {
+            IntPtr token = (IntPtr)acquire.Invoke(null, new object[] { 0u, original });
+            Require(token != IntPtr.Zero, "missing original delegate token");
+            try
+            {
+                Require(object.ReferenceEquals(listener, handles.MarshalNativeToManaged(token)),
+                    "unexpected callback identity");
+            }
+            finally
+            {
+                release.Invoke(null, new object[] { 0u, token });
+            }
+            Require(handles.MarshalNativeToManaged(token) == null, "leaked temporary delegate");
+            IntPtr state = (IntPtr)acquire.Invoke(null, new object[] { 1u, original });
+            Require(state != IntPtr.Zero, "missing original placement descriptor");
+            try
+            {
+                var address = Marshal.ReadIntPtr(state, IntPtr.Size);
+                var check = Marshal.GetDelegateForFunctionPointer(address, typeof(Test));
+                Require((int)check.DynamicInvoke(2f, 3f, 5f, 7f) == 1, "wrong original placement arguments");
+            }
+            finally
+            {
+                release.Invoke(null, new object[] { 1u, state });
+            }
+            Require(object.ReferenceEquals(listener, Marshal.GetObjectForIUnknown(original)),
+                "original caller lost its delegate");
+        }
+        finally
+        {
+            Marshal.Release(original);
         }
     }
 
     public static int Main()
     {
-        CheckBinding();
+        CheckBinding(false);
+        CheckBinding(true);
         var marshal = PlacementValidator.GetInstance(string.Empty);
         Require(marshal.MarshalManagedToNative(null) == IntPtr.Zero, "null validator");
         Check listener = (x, y, z, angle) =>
@@ -67,6 +127,7 @@ internal static class PlacementValidatorTests
                 throw new InvalidOperationException("synthetic rejection");
             return x == 2 && y == 3 && z == 5 && angle == 7;
         };
+        CheckOriginalInterfaces(listener);
         IntPtr state = marshal.MarshalManagedToNative(listener);
         try
         {

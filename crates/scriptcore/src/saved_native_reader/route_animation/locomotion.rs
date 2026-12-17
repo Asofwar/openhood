@@ -20,7 +20,11 @@ use crate::clip_ids;
 
 mod animated;
 mod cycle;
+mod estimate;
+pub(crate) use estimate::estimated_travel_time;
 mod fit;
+mod stairs;
+pub(in crate::saved_native_reader) use stairs::StairMotion;
 mod timeline;
 pub(super) use animated::Animated;
 use animated::Member;
@@ -105,6 +109,14 @@ enum Phase {
     Turn,
     SpeedInto,
     SlowOutOf,
+    StepLeft,
+    StepRight,
+    StopLeft,
+    StopRight,
+    TurnLeft,
+    TurnRight,
+    OneStep,
+    TwoSteps,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -118,6 +130,7 @@ struct Variant {
 #[derive(Default)]
 struct Table {
     styles: BTreeMap<u32, Vec<Variant>>,
+    stairs: BTreeMap<(u32, i32), Vec<stairs::Definition>>,
     cycles: Vec<Cycle>,
     progressions: Vec<Vec<Member>>,
 }
@@ -172,6 +185,14 @@ impl Table {
             (Phase::Turn, row.turn),
             (Phase::SpeedInto, row.speed_into),
             (Phase::SlowOutOf, row.slow_out_of),
+            (Phase::StepLeft, row.step_left),
+            (Phase::StepRight, row.step_right),
+            (Phase::StopLeft, row.stop_left),
+            (Phase::StopRight, row.stop_right),
+            (Phase::TurnLeft, row.turn_left),
+            (Phase::TurnRight, row.turn_right),
+            (Phase::OneStep, row.one_step),
+            (Phase::TwoSteps, row.two_steps),
         ] {
             let Some(name) = name else { continue };
             let hash = name_hash(&name);
@@ -235,8 +256,25 @@ impl Table {
                 Section::Style(style) if style.products & products != 0 => {
                     let style_id = style.name.as_deref().map_or(0, name_hash);
                     let mut rows = Vec::new();
-                    for row in style.variants.into_iter().filter(|v| v.direction.is_none()) {
-                        rows.push(table.variant(style_id, row, &mut names, &exists));
+                    for row in style.variants {
+                        let Some(direction) = row.direction.as_deref() else {
+                            rows.push(table.variant(style_id, row, &mut names, &exists));
+                            continue;
+                        };
+                        let direction = match direction {
+                            "down" => 0,
+                            "up" => 1,
+                            "downExitLeft" => 2,
+                            "downExitRight" => 3,
+                            _ => continue,
+                        };
+                        let flags = [row.skip_one_step, row.skip_two_steps, row.mirror_stop];
+                        let variant = table.variant(style_id, row, &mut names, &exists);
+                        table
+                            .stairs
+                            .entry((style_id, direction))
+                            .or_default()
+                            .push(stairs::Definition { variant, flags });
                     }
                     table.styles.insert(style_id, rows);
                 }
@@ -280,6 +318,10 @@ fn table() -> Result<&'static Arc<Table>, Unsupported> {
         .get_or_init(|| Table::load(vfs, products).map(Arc::new))
         .as_ref()
         .map_err(|_| Unsupported)
+}
+
+pub(super) fn can_transition(from: u32, to: u32, mask: u32) -> Result<bool, Unsupported> {
+    Ok(table()?.connects(from, to, mask))
 }
 
 pub(super) fn minimum_distance(spec: [u32; 4]) -> Result<f32, Unsupported> {

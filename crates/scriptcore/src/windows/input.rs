@@ -6,8 +6,10 @@ mod button;
 mod combo_box;
 mod focus;
 mod hit;
+mod scroll;
 #[cfg(test)]
 mod tests;
+mod trigger_dispatch;
 
 pub(crate) use focus::{get_capture, get_focus, release_capture, set_capture, set_focus};
 pub(super) use hit::window_at;
@@ -42,11 +44,26 @@ struct Slot {
 #[derive(Default)]
 pub(super) struct Input {
     slots: [Slot; 10],
-    queue: Vec<UiMouseV1>,
+    queue: Vec<Packet>,
+    trigger_capture: Option<u32>,
+    scroll_press: Option<scroll::Press>,
     popup: Option<Box<combo_box::Popup>>,
 }
 
+enum Packet {
+    Mouse(UiMouseV1),
+    Key {
+        code: i32,
+        modifiers: i32,
+        pressed: bool,
+    },
+}
+
 impl Input {
+    pub(super) fn focused(&self, context: usize) -> Option<u32> {
+        self.slots.get(context)?.focus
+    }
+
     pub(super) fn cursor_owner(&self, under_pointer: u32) -> u32 {
         let mouse = self.slots[MOUSE];
         mouse
@@ -56,6 +73,10 @@ impl Input {
     }
 
     pub(super) fn forget(&mut self, handle: u32) {
+        self.cancel_scroll(handle);
+        if self.trigger_capture == Some(handle) {
+            self.trigger_capture = None;
+        }
         for slot in &mut self.slots {
             if slot.capture == Some(handle) {
                 slot.capture = None;
@@ -92,6 +113,17 @@ pub(super) fn command(
 ) {
     let router = Router { windows, callback };
     loop {
+        if event.kind == scroll_window::CHANGED
+            && scroll_window::command(
+                windows,
+                &|event| {
+                    callback(event);
+                },
+                event,
+            )
+        {
+            return;
+        }
         if router.handled(event) {
             return;
         }
@@ -132,7 +164,9 @@ impl Router<'_> {
             self.focus(MOUSE, None);
             self.capture(MOUSE, None, false);
             let mut r = lock(self.windows);
-            r.cursor.pointer = None;
+            r.triggers.cancel(true);
+            r.input.trigger_capture = None;
+            r.cursor.clear_pointer();
             r.pointer_window(0);
             return;
         }
@@ -141,6 +175,7 @@ impl Router<'_> {
         };
         let inside = input.position.iter().all(|n| (0.0..1.0).contains(n));
         let hit = inside.then(|| self.hit(point)).flatten();
+        let hit = lock(self.windows).modal_target(hit);
         {
             let mut r = lock(self.windows);
             let handle = hit.unwrap_or(0);
@@ -155,6 +190,7 @@ impl Router<'_> {
                 root_size,
                 scene,
             });
+            r.cursor.recenter();
         }
         if self.combo_pointer(input, point, hit) {
             return;
@@ -194,7 +230,23 @@ impl Router<'_> {
                 third: input.modifiers,
                 area: [x, y, 0., 0.],
             };
-            if self.handled(event) || self.button(window, input.kind) || self.combo_control(event) {
+            if input.kind == UP && lock(self.windows).debug_names.is_label(window) {
+                grid::change_flag(
+                    self.windows,
+                    &|e| {
+                        self.script(e);
+                    },
+                    window,
+                    1,
+                    false,
+                );
+            }
+            if self.trigger_pointer(window, event)
+                || self.handled(event)
+                || self.scroll_control(event)
+                || self.button(window, input.kind)
+                || self.combo_control(event)
+            {
                 return;
             }
             let r = lock(self.windows);
@@ -232,7 +284,7 @@ fn queue_with(windows: &Mutex<WindowRegistry>, input: UiMouseV1) -> i32 {
     }
     let mut r = lock(windows);
     let hud_press = input.kind == DOWN && r.hud_press(input.position);
-    r.input.queue.push(input);
+    r.input.queue.push(Packet::Mouse(input));
     1 + i32::from(hud_press)
 }
 
@@ -242,7 +294,7 @@ impl WindowRegistry {
     fn hud_press(&self, position: [f32; 2]) -> bool {
         let target = self.input.slots[MOUSE].capture.or_else(|| {
             let [_, _, w, h] = hud::display_area(self)?;
-            hud::window_at(self, [position[0] * w, position[1] * h])
+            self.modal_target(hud::window_at(self, [position[0] * w, position[1] * h]))
         });
         target
             .filter(|&handle| handle != MAIN_WINDOW)
@@ -255,8 +307,9 @@ pub(super) fn process() {
     let queue = std::mem::take(&mut lock(&WINDOWS).input.queue);
     let router = router();
     for input in queue {
-        router.pointer(input);
+        router.dispatch(input);
     }
+    router.held_arrow(std::time::Instant::now());
 }
 
 /// Called after the children detach but while the parent link still exists.

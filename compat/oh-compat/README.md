@@ -37,13 +37,13 @@ $shim = Join-Path $shimOut 'oh-compat.dll'
 $test = Join-Path $shimOut 'oh-compat-tests.exe'
 $sources = @(
     'AssemblyRewriter.cs', 'MemoryAssemblyResolver.cs', 'PriorityQueue.cs',
-    'PInvokeManifest.cs', 'PInvokeRedirect.cs', 'OpaqueReferenceMarshaler.cs', 'NativeProbe.cs',
+    'PInvokeManifest.cs', 'PInvokeRedirect.cs', 'OpaqueReferenceMarshaler.cs', 'SerializerBridge.cs', 'WorldEventBridge.cs', 'NativeProbe.cs',
     'ManagedTaskBridge.cs', 'TaskProbe.cs', 'BootTrace.cs', 'ResourceBridge.cs', 'UiEventBridge.cs',
     'CameraFollowBridge.cs', 'PhotoBridge.cs', 'SacsEventBridge.cs', 'AnimationPlaybackBridge.cs', 'CasModelBridge.cs',
-    'SavedTaskResume.cs', 'SavedTaskRewrite.cs', 'SavedProfileClock.cs', 'SavedProfileSpeed.cs',
+    'SavedTaskResume.cs', 'SavedTaskRewrite.cs', 'TaskControlBridge.cs', 'OriginalScriptImports.cs', 'TaskFrameCapture.cs', 'SavedProfileClock.cs', 'SavedProfileSpeed.cs',
     'SavedProfileFrameDriver.cs',
     'RouteLockBridge.cs', 'FootprintBridge.cs', 'PuddleBridge.cs', 'PondBridge.cs', 'RoadPlacesBridge.cs', 'AudioCallbackBridge.cs', 'AudioModifierBridge.cs', 'SoundArrayBridge.cs',
-    'VideoSettingsMarshaler.cs', 'SlotNamesMarshaler.cs', 'FloatArrayMarshaler.cs', 'RouteRoomMarshaler.cs', 'PlacementValidator.cs', 'WorldReadyBarrier.cs',
+    'VideoSettingsMarshaler.cs', 'SlotNamesMarshaler.cs', 'StreamBufferMarshaler.cs', 'FloatArrayMarshaler.cs', 'RouteRoomMarshaler.cs', 'PlacementValidator.cs', 'WorldReadyBarrier.cs',
     'TaskPassBudget.cs', 'HostCulture.cs', 'EnumSimpleHash.cs', 'MintLayout.cs',
     'SavedTaskStack.cs', 'SavedTaskLayout.cs', 'MethodReplacement.cs', 'ReplacementGate.cs',
     'ReplacementValues.cs', 'ReplacementCatalog.cs', 'ReplacementBench.cs', 'ParserReplacements.cs',
@@ -53,8 +53,13 @@ $sources = @(
 rtk proxy $mono $mcs -sdk:4.5 -langversion:5 -warnaserror -target:library "-r:$cecil" "-out:$shim" @sources
 if ($LASTEXITCODE -ne 0) { throw 'oh-compat build failed' }
 
+$encoder = Join-Path $shimOut 'oh-vp6.exe'
+$encoderSource = (Resolve-Path -LiteralPath 'compat\oh-vp6\VideoEncoder.cs').Path
+rtk proxy $mono $mcs -sdk:4.5 -langversion:5 -warnaserror -platform:x86 -target:exe "-out:$encoder" $encoderSource
+if ($LASTEXITCODE -ne 0) { throw 'oh-vp6 build failed' }
+
 Copy-Item -LiteralPath $cecil -Destination (Join-Path $shimOut 'Mono.Cecil.dll')
-foreach ($fixture in @('Tests.cs', 'PInvokeManifest.Tests.cs', 'PInvokeRedirect.Tests.cs', 'PlacementValidator.Tests.cs', 'BootTrace.Tests.cs', 'UiEventBridge.Tests.cs', 'PhotoBridge.Tests.cs', 'SacsEventBridge.Tests.cs', 'AnimationPlaybackBridge.Tests.cs', 'CasModelBridge.Tests.cs', 'SavedProfileClock.Tests.cs', 'TaskPassBudget.Tests.cs', 'HostCulture.Tests.cs', 'EnumSimpleHash.Tests.cs', 'MintLayout.Tests.cs', 'SavedTaskStack.Tests.cs', 'RouteLockBridge.Tests.cs', 'MethodReplacement.Tests.cs', 'Replacements.Tests.cs')) {
+foreach ($fixture in @('Tests.cs', 'PInvokeManifest.Tests.cs', 'PInvokeRedirect.Tests.cs', 'PlacementValidator.Tests.cs', 'BootTrace.Tests.cs', 'UiEventBridge.Tests.cs', 'PhotoBridge.Tests.cs', 'SacsEventBridge.Tests.cs', 'AnimationPlaybackBridge.Tests.cs', 'CasModelBridge.Tests.cs', 'SavedProfileClock.Tests.cs', 'TaskPassBudget.Tests.cs', 'HostCulture.Tests.cs', 'EnumSimpleHash.Tests.cs', 'MintLayout.Tests.cs', 'SavedTaskStack.Tests.cs', 'TaskFrameCapture.Tests.cs', 'RouteLockBridge.Tests.cs', 'MethodReplacement.Tests.cs', 'Replacements.Tests.cs')) {
     $testSource = (Resolve-Path -LiteralPath (Join-Path 'compat\oh-compat' $fixture)).Path
     rtk proxy $mono $mcs -sdk:4.5 -langversion:5 -warnaserror "-r:$cecil" "-r:$shim" "-out:$test" $testSource
     if ($LASTEXITCODE -ne 0) { throw "oh-compat test compilation failed for $fixture" }
@@ -67,7 +72,7 @@ foreach ($fixture in @('Tests.cs', 'PInvokeManifest.Tests.cs', 'PInvokeRedirect.
 
 ### Восстановление и повторное выполнение задач с нативным планировщиком
 
-Для проверок `SavedTaskResume.Tests.cs` и `LegacyTask.Tests.cs` требуется [библиотека с нативными привязками](../../docs/script-host.md#нативные-импорты-и-проверка-s04).
+Для проверок `SavedTaskResume.Tests.cs`, `LegacyTask.Tests.cs` и `OriginalScriptImports.Tests.cs` требуется [библиотека с нативными привязками](../../docs/script-host.md#нативные-импорты-и-проверка-s04).
 После её сборки продолжите в той же сессии PowerShell. Mono ищет библиотеку
 по имени импорта `OpenHoodTaskBridge` рядом с тестовой сборкой.
 
@@ -76,7 +81,7 @@ if (-not $env:OPENHOOD_NATIVE_LIBRARY -or -not (Test-Path -LiteralPath $env:OPEN
     throw 'Set OPENHOOD_NATIVE_LIBRARY to the built oh_scriptcore.dll'
 }
 Copy-Item -LiteralPath $env:OPENHOOD_NATIVE_LIBRARY -Destination (Join-Path $shimOut 'OpenHoodTaskBridge.dll')
-foreach ($fixture in @('SavedTaskResume.Tests.cs', 'LegacyTask.Tests.cs')) {
+foreach ($fixture in @('SavedTaskResume.Tests.cs', 'LegacyTask.Tests.cs', 'OriginalScriptImports.Tests.cs')) {
     $testSource = (Resolve-Path -LiteralPath (Join-Path 'compat\oh-compat' $fixture)).Path
     rtk proxy $mono $mcs -sdk:4.5 -langversion:5 -warnaserror "-r:$cecil" "-r:$shim" "-out:$test" $testSource
     if ($LASTEXITCODE -ne 0) { throw "oh-compat test compilation failed for $fixture" }
@@ -86,6 +91,13 @@ foreach ($fixture in @('SavedTaskResume.Tests.cs', 'LegacyTask.Tests.cs')) {
 ```
 
 ## Время сохранённой сцены
+
+Перед запуском задачи `ManagedTaskBridge` передаёт исходный тик планировщика
+в `ScriptCore.Simulator` и в `Sims3.Gameplay.Utilities.SimClock`.
+Первый счётчик нужен для ожиданий скриптов. Только второй участвует в
+расчёте календарной даты. `LegacyTask.Tests.cs` проверяет время на входе
+в задачу, на пустом интервале, сразу после пробуждения и за пределами
+32-битного диапазона.
 
 Для кадра активной семьи мост читает `SimClock.CurrentTicks` после прохода планировщика. Этот getter включает стартовое время мира, счётчик симулятора и поправку календаря. Обработчик времени суток в 1.67.2 берёт целый остаток от деления на 54 000 и умножает его на 1,6 для получения секунд игровых суток.
 

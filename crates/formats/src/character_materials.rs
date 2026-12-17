@@ -2,12 +2,16 @@ use oh_dbpf::Tgi;
 
 use crate::rcol::{self, reader::Reader};
 
+mod hsv;
+pub use hsv::HsvVolume;
 mod comp;
 mod complate;
+mod encode;
 mod pattern;
 mod pelt;
 pub use comp::{parse_comp, CompNode};
 pub use complate::{parse_complate, Complate, Pattern, PatternSlot};
+pub use encode::{encode_lot_step, encode_recipe};
 pub use pattern::{parse_pattern_paint, PatternColor, PatternPaint};
 pub use pelt::{MarkingPlacement, PeltPaint};
 
@@ -51,14 +55,14 @@ pub struct StepParameter {
 }
 
 /// An inline recipe and the key used to address it in its parent.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct EmbeddedRecipe {
     pub key: Option<Tgi>,
     pub recipe: Recipe,
 }
 
 /// A diagnosed texture recipe. Its operation sequence is kept in source order.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Recipe {
     pub version: u32,
     pub pattern_size: u32,
@@ -81,29 +85,32 @@ fn read_recipe(data: &[u8], depth: u8, parent_keys: Option<&[Tgi]>) -> Result<Re
     }
     let mut header = Reader::new(data, "TXTC header");
     let version = header.word()?;
-    if !(6..=8).contains(&version) {
+    if !(1..=8).contains(&version) {
         return Err(Error::Version {
             kind: "TXTC",
             version,
         });
     }
-    let body_bytes = header.count()?;
-    let mut body = Reader::new(header.take(body_bytes)?, "TXTC body");
-    let count = byte(&mut header)?;
-    let local_keys = table(header, usize::from(count), |reader| {
-        Ok(Tgi {
-            instance: u64::from_le_bytes(reader.array()?),
-            group: reader.word()?,
-            type_id: reader.word()?,
-        })
-    })?;
+    let (mut body, local_keys) = if version >= 6 {
+        let body_bytes = header.count()?;
+        let body = Reader::new(header.take(body_bytes)?, "TXTC body");
+        let count = usize::from(byte(&mut header)?);
+        (body, table(header, count, inline_key)?)
+    } else {
+        (header, Vec::new())
+    };
+    let indexed = version >= 6 || parent_keys.is_some();
     let keys = parent_keys.unwrap_or(&local_keys);
     let mut embedded = Vec::new();
     if version >= 7 {
         for _ in 0..byte(&mut body)? {
-            let key = short_key(keys, byte(&mut body)?)?;
-            let size = body
-                .count()?
+            let index = byte(&mut body)?;
+            let length = body.count()?;
+            if length == 0 {
+                continue;
+            }
+            let key = short_key(keys, index)?;
+            let size = length
                 .checked_sub(3)
                 .ok_or(Error::Invalid("TXTC embedded size"))?;
             let recipe = read_recipe(body.take(size)?, depth + 1, Some(keys))?;
@@ -111,18 +118,33 @@ fn read_recipe(data: &[u8], depth: u8, parent_keys: Option<&[Tgi]>) -> Result<Re
             body.skip(3)?;
         }
     }
-    let pattern_size = body.word()?;
-    let part_type = body.word()?;
-    body.skip(1)?;
-    let count = body.count()?;
-    if version >= 8 {
+    let pattern_size = if version >= 3 { body.word()? } else { 0 };
+    let part_type = if version >= 4 { body.word()? } else { 0 };
+    if version >= 5 {
         body.skip(1)?;
     }
-    let mut steps = Vec::new();
+    let count = body.count()?;
+    if count > 64 {
+        return Err(Error::Invalid("TXTC step count"));
+    }
+    // Precompiled step handles require an owning runtime. A standalone
+    // byte stream carries the portable property form of the steps.
+    if version >= 8 && byte(&mut body)? != 0 {
+        return Err(Error::Invalid("TXTC precompiled steps"));
+    }
+    let mut steps = Vec::with_capacity(count);
     for _ in 0..count {
         steps.push(read_step(&mut body, |reader| {
-            short_key(keys, byte(reader)?)
+            if indexed {
+                short_key(keys, byte(reader)?)
+            } else {
+                let key = inline_key(reader)?;
+                Ok((key.type_id != 0).then_some(key))
+            }
         })?);
+    }
+    if matches!(version, 2 | 3) {
+        read_legacy_names(&mut body)?;
     }
     if !body.remaining().is_empty() {
         return Err(Error::Invalid("TXTC body size"));
@@ -133,6 +155,39 @@ fn read_recipe(data: &[u8], depth: u8, parent_keys: Option<&[Tgi]>) -> Result<Re
         part_type,
         steps,
         embedded,
+    })
+}
+
+fn inline_key(reader: &mut Reader<'_>) -> Result<Tgi, Error> {
+    Ok(Tgi {
+        instance: u64::from_le_bytes(reader.array()?),
+        group: reader.word()?,
+        type_id: reader.word()?,
+    })
+}
+
+fn read_legacy_names(body: &mut Reader<'_>) -> Result<(), Error> {
+    let mut length = usize::from(u16::from_le_bytes(body.array()?));
+    if length == 0 {
+        return Ok(());
+    }
+    loop {
+        body.skip(length)?;
+        if u64::from_le_bytes(body.array()?) == 0 {
+            return Ok(());
+        }
+        length = usize::from(u16::from_le_bytes(body.array()?));
+    }
+}
+
+fn scalar_size(property: u32, encoding: u8) -> Result<usize, Error> {
+    Ok(match encoding {
+        0 | 1 | 5 => 1,
+        2 | 6 => 2,
+        3 | 7 | 9 => 4,
+        4 | 8 => 8,
+        10 | 11 => 16,
+        _ => return Err(Error::Property { property, encoding }),
     })
 }
 
@@ -150,14 +205,12 @@ pub(crate) fn read_step(
         if property == 0 {
             return Ok(result);
         }
-        body.skip(1)?;
+        if byte(body)? != 0 {
+            // A deleted property has neither an encoding nor a payload.
+            continue;
+        }
         let encoding = byte(body)?;
         let length = match encoding {
-            0 | 1 | 5 => 1,
-            2 | 6 => 2,
-            3 | 7 | 9 => 4,
-            4 | 8 => 8,
-            10 | 11 => 16,
             12 => {
                 result.references.push(PropertyReference {
                     property,
@@ -166,7 +219,7 @@ pub(crate) fn read_step(
                 continue;
             }
             13 => usize::from(u16::from_le_bytes(body.array()?)),
-            _ => return Err(Error::Property { property, encoding }),
+            _ => scalar_size(property, encoding)?,
         };
         let value = body.take(length)?;
         if encoding == 7 && property == 0x6877_20a6 {
@@ -190,12 +243,22 @@ pub struct ToneMaps {
     pub keys: [Option<Tgi>; 7],
 }
 
+/// One shader record in file order. Multiple records can share the same
+/// applicability flags even if they are separated by another group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ToneColor {
+    pub applicability: u32,
+    pub shader: [u32; 3],
+    pub genetic: bool,
+}
+
 /// Skin tone references without shader interpretation.
 #[derive(Debug)]
 pub struct Tone {
     pub version: u32,
     pub ramp: Option<Tgi>,
     pub subsurface_ramp: Option<Tgi>,
+    pub colors: Vec<ToneColor>,
     pub maps: Vec<ToneMaps>,
     pub dominant: bool,
 }
@@ -233,51 +296,72 @@ impl Tone {
     }
 }
 
-/// Reads the ramp and texture reference slots of PC skin tone versions 4 and 6.
+/// Read PC skin tones. Version 2 uses inline instance/group/type keys.
+/// The later formats index a trailing type/group/instance directory.
 pub fn parse_tone(data: &[u8]) -> Result<Tone, Error> {
     if data == [0] {
         return Err(Error::Placeholder);
     }
     let mut header = Reader::new(data, "TONE header");
     let version = header.word()?;
-    let slots = match version {
-        4 => 5,
-        6 => 7,
-        _ => {
-            return Err(Error::Version {
-                kind: "TONE",
-                version,
+    if !(2..=6).contains(&version) {
+        return Err(Error::Version {
+            kind: "TONE",
+            version,
+        });
+    }
+    let slots = usize::try_from(version + 1).expect("TONE version").max(4);
+    let (mut body, keys) = if version == 2 {
+        (header, Vec::new())
+    } else {
+        let offset = header.count()?;
+        let size = header.count()?;
+        let size_before_table = offset
+            .checked_sub(4)
+            .ok_or(Error::Invalid("TONE table offset"))?;
+        let body = Reader::new(header.take(size_before_table)?, "TONE body");
+        if header.remaining().len() != size {
+            return Err(Error::Invalid("TONE table size"));
+        }
+        let count = header.count()?;
+        let keys = table(header, count, |reader| {
+            Ok(Tgi {
+                type_id: reader.word()?,
+                group: reader.word()?,
+                instance: u64::from_le_bytes(reader.array()?),
             })
+        })?;
+        (body, keys)
+    };
+    let shaders = body.count()?;
+    if shaders > body.remaining().len() / 17 {
+        return Err(Error::Invalid("TONE color count"));
+    }
+    let mut colors = Vec::with_capacity(shaders);
+    for _ in 0..shaders {
+        colors.push(ToneColor {
+            applicability: body.word()?,
+            shader: [body.word()?, body.word()?, body.word()?],
+            genetic: byte(&mut body)? != 0,
+        });
+    }
+    let texture_key = |r: &mut Reader<'_>| -> Result<Option<Tgi>, Error> {
+        if version == 2 {
+            let key = inline_key(r)?;
+            Ok((key.type_id != 0).then_some(key))
+        } else {
+            lookup(&keys, r.word()?, u32::MAX)
         }
     };
-    let offset = header.count()?;
-    let size = header.count()?;
-    let size_before_table = offset
-        .checked_sub(4)
-        .ok_or(Error::Invalid("TONE table offset"))?;
-    let mut body = Reader::new(header.take(size_before_table)?, "TONE body");
-    if header.remaining().len() != size {
-        return Err(Error::Invalid("TONE table size"));
-    }
-    let count = header.count()?;
-    let keys = table(header, count, |reader| {
-        Ok(Tgi {
-            type_id: reader.word()?,
-            group: reader.word()?,
-            instance: u64::from_le_bytes(reader.array()?),
-        })
-    })?;
-    let shaders = body.count()?;
-    body.skip_items(shaders, 17)?;
-    let ramp = lookup(&keys, body.word()?, u32::MAX)?;
-    let subsurface_ramp = lookup(&keys, body.word()?, u32::MAX)?;
+    let ramp = texture_key(&mut body)?;
+    let subsurface_ramp = texture_key(&mut body)?;
     let mut maps = Vec::new();
     for _ in 0..body.count()? {
         let applicability = body.word()?;
         let region = body.word()?;
         let mut textures = [None; 7];
         for texture in &mut textures[..slots] {
-            *texture = lookup(&keys, body.word()?, u32::MAX)?;
+            *texture = texture_key(&mut body)?;
         }
         maps.push(ToneMaps {
             applicability,
@@ -293,6 +377,7 @@ pub fn parse_tone(data: &[u8]) -> Result<Tone, Error> {
         version,
         ramp,
         subsurface_ramp,
+        colors,
         maps,
         dominant,
     })

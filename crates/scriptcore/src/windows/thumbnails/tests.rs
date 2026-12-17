@@ -1,5 +1,21 @@
 use super::*;
 
+#[test]
+fn model_thumbnail_preserves_the_low_word_and_hashes_material_bytes_after_geometry() {
+    let mut req = request();
+    req.source = key(types::MODL, 1);
+    req.material = 0x12_00_00_00;
+    req.geometry = 0;
+    let result = req.key(2, None).unwrap();
+    assert_eq!(result.type_id, 0xad36_6f96);
+    assert_eq!(result.instance, 0x0000_0012_90ab_cdef);
+    assert_eq!(result.group, 1);
+    req.geometry = 1;
+    assert_ne!(req.key(2, None), Some(result));
+    req.source.group = 0x02c3_bdf7;
+    assert_eq!(req.key(0, None), Some(key(0x7aed_2fc0, 0x02c3_bdf7)));
+}
+
 fn key(type_id: u32, group: u32) -> Tgi {
     Tgi {
         type_id,
@@ -24,6 +40,98 @@ fn request() -> Request {
         do_not_cache: false,
         additional_sizes: 0,
     }
+}
+
+#[test]
+fn ui_image_keys_use_dds_groups_and_the_full_source_identity() {
+    let mut req = request();
+    for (group, first) in [
+        (0x0272_2299, 0x4638_d6d0),
+        (0x024b_9fca, 0x85aa_4520),
+        (0x0276_a838, 0x56fe_4680),
+        (0x02bd_69a0, 0x56fe_4680),
+        (0x0e99_28a8, 0x0e99_21f0),
+        (0x0233_c64c, 0x7461_adb0),
+    ] {
+        req.source = key(types::DDS, group);
+        for size in 0..4 {
+            assert_eq!(
+                ui::image_key(&req, size, None, |_| unreachable!()),
+                Some(key(first + size, group))
+            );
+        }
+    }
+    for kind in [types::DDS, 0x0276_a838, 0x1234_5678] {
+        req.source = key(kind, 3);
+        assert_eq!(
+            ui::image_key(&req, 3, None, |_| unreachable!()),
+            Some(key(types::IMAG_PNG, 3))
+        );
+    }
+}
+
+#[test]
+fn ui_catalog_replacements_take_precedence_over_size_specific_readers() {
+    let mut req = request();
+    for (source, first) in [
+        (objd::build::FENCE, 0x2653_e3c8),
+        (types::STAIR_STYLE, 0x5de9_dba0),
+        (types::RAILING_STYLE, 0x2d42_84f0),
+        (oh_formats::catalog_wall::FINISH_TYPE, 0x0589_dc44),
+        (objd::build::FIREPLACE, 0x05b1_7698),
+    ] {
+        req.source = key(source, 0xab00_0555);
+        assert_eq!(ui::catalog(req.source), Some(key(source, 0xab00_0000)));
+        assert_eq!(
+            ui::image_key(&req, 2, None, |_| unreachable!()),
+            Some(key(first + 2, req.source.group))
+        );
+        assert_eq!(
+            ui::image_key(&req, 2, Some(77), |_| unreachable!()),
+            Some(Tgi {
+                instance: 77,
+                ..key(CUSTOM + 2, 0xab00_0000)
+            })
+        );
+    }
+    req.source = key(types::ROOF_PATTERN, 0xfe00_0200);
+    assert_eq!(ui::catalog(req.source), Some(req.source));
+    req.source = key(types::MODL, 0x02c3_bdf7);
+    let expected = key(CUSTOM + 1, 0);
+    assert_eq!(
+        ui::image_key(&req, 1, None, |key| Some(key == expected)),
+        Some(expected)
+    );
+    assert_eq!(ui::image_key(&req, 1, None, |_| None), None);
+}
+
+#[test]
+fn ui_invalid_sizes_do_not_index_the_table_or_queue_jobs() {
+    for size in [-1, 4, i32::MIN, i32::MAX] {
+        assert_eq!(
+            thumbnail_image([0; 16], 0, 0, 0, size, false, 0, 0, 0, 0, 0, false, 0),
+            Some(0)
+        );
+    }
+}
+
+#[test]
+fn stale_or_mask_placeholders_never_prevent_a_thumbnail_request() {
+    let mut registry = WindowRegistry::new();
+    let mask = registry
+        .register_image(ImageObject::HitMask(key(types::IMAG_PNG, 0)))
+        .unwrap();
+    for placeholder in [u32::MAX, mask] {
+        let mut req = request();
+        req.placeholder = placeholder;
+        let image = Thumbnail::new(7, req, &Sizes::default(), None).unwrap();
+        let handle = registry.register_thumbnail(image).unwrap();
+        assert_eq!(thumbnail(&registry, handle).request.placeholder, 0);
+        registry.release_image(handle);
+        assert!(registry.images.contains_key(&mask));
+    }
+    registry.release_image(mask);
+    assert!(registry.images.is_empty());
 }
 
 #[test]
@@ -65,6 +173,34 @@ fn missing_templates_fail_and_objects_replace_the_description() {
             ..key(0x2e75_c764, 0x9900_0000)
         })
     );
+}
+
+#[test]
+fn build_styles_preserve_the_selected_design_group_and_use_their_own_size_class() {
+    let mut sizes = Sizes::default();
+    sizes.0.insert(OBJECT, [Some([32, 27]); 4]);
+    sizes.0.insert(0x6143_7143, [Some([19, 34]); 4]);
+    let mut req = request();
+    for (kind, base, expected) in [
+        (objd::build::FENCE, 0x2653_e3c8, [32, 27]),
+        (types::STAIR_STYLE, 0x5de9_dba0, [32, 27]),
+        (types::RAILING_STYLE, 0x2d42_84f0, [32, 27]),
+        (oh_formats::catalog_wall::FINISH_TYPE, 0x0589_dc44, [19, 34]),
+    ] {
+        req.source = key(kind, 0x8080_0041);
+        for size in 0..4 {
+            let image = req.key(size, None).unwrap();
+            assert_eq!(image, key(base + size, req.source.group));
+            assert_eq!(sizes.extent(image, size as usize), expected);
+        }
+    }
+    req.source = key(oh_formats::catalog_foundation::TYPE, 0x2012_3456);
+    for size in 0..4 {
+        assert_eq!(
+            req.key(size, None),
+            Some(key(types::IMAG_PNG, req.source.group))
+        );
+    }
 }
 
 #[test]

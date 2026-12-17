@@ -175,13 +175,50 @@ pub fn pie_menu_lights(vfs: &Vfs) -> Result<oh_render::preview::HeadLights> {
     menu_lights(std::str::from_utf8(&bytes)?)
 }
 
+/// Resolve a per-object light rig without assuming a fixed list of
+/// expansion pack profiles. A missing key leaves the camera default active.
+pub fn custom_head_lights(vfs: &Vfs, id: u32) -> Result<Option<oh_render::preview::HeadLights>> {
+    let bytes = installed_rigs(vfs)?;
+    named_lights(std::str::from_utf8(&bytes)?, id)
+}
+
+/// Expansions add thumbnail profiles in their own resource groups.
+pub fn portrait_lights(vfs: &Vfs, profile: &str) -> Result<Option<oh_render::preview::HeadLights>> {
+    let id = oh_world::lot_lighting::light_rig_id(profile.encode_utf16());
+    for entry in vfs.instance_matches(0x1f88_6ead, 0xb835_0818_0dd9_e97f) {
+        let bytes = vfs.read(&entry)?;
+        if let Some(lights) = named_lights(std::str::from_utf8(&bytes)?, id)? {
+            return Ok(Some(lights));
+        }
+    }
+    Ok(None)
+}
+
+fn named_lights(text: &str, id: u32) -> Result<Option<oh_render::preview::HeadLights>> {
+    for line in text.trim_start_matches('\u{feff}').lines() {
+        let section = line
+            .split([';', '#', '/'])
+            .next()
+            .unwrap_or_default()
+            .trim();
+        let Some(name) = section.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+            continue;
+        };
+        if oh_world::lot_lighting::light_rig_id(name.encode_utf16()) == id {
+            return profile_lights(text, section).map(Some);
+        }
+    }
+    Ok(None)
+}
+
 fn menu_lights(text: &str) -> Result<oh_render::preview::HeadLights> {
+    profile_lights(text, "[PieMenu]")
+}
+
+fn profile_lights(text: &str, section: &str) -> Result<oh_render::preview::HeadLights> {
     let mut lights = oh_render::preview::HeadLights::default();
     for (base, prefix) in [(0, ""), (4, "vertex")] {
-        for (i, light) in light_rig(text, "[PieMenu]", prefix)?
-            .into_iter()
-            .enumerate()
-        {
+        for (i, light) in light_rig(text, section, prefix)?.into_iter().enumerate() {
             let [x, y, z] = light.direction;
             let [r, g, b] = light.color;
             lights.directions[base + i] = [x, y, z, 0.];
@@ -643,6 +680,9 @@ mod tests {
         assert_eq!(lights.colors[0], [0.25, 0., 0., 0.]);
         assert_eq!(lights.colors[4], [0., 0., 2., 0.]);
         assert!(menu_lights("[NoLight]").is_err());
+        let selected = named_lights(source, 0x8ed0_d624).unwrap().unwrap();
+        assert_eq!(selected.colors, lights.colors);
+        assert!(named_lights(source, 0x3a97_a3bc).unwrap().is_none());
     }
 
     #[test]

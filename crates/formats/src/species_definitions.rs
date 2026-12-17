@@ -289,7 +289,7 @@ impl DynamicAvoidanceDefinitions {
             .rig
     }
 
-    /// Returns the two consecutive Vector2 values in the native Rect layout.
+    /// Returns the two consecutive foot boundary Vector2 values in the native Rect layout.
     /// Returns `None` when the selected row differs between resources and depends on mount order.
     pub fn rect(&self, flags: u32) -> Option<[f32; 4]> {
         self.selected(flags)
@@ -416,6 +416,7 @@ mod tests {
         let b = fixture(&[(0x520, [0.110, 0.222, 1.5, 0.002, 2.])]);
         let table = DynamicAvoidanceDefinitions::read([a.as_slice()]).unwrap();
         assert_eq!(table.sides(0x520), Some([0.111, 0.222, 1.5, 0.002]));
+        assert_eq!(table.rect(0x520), Some([0.; 4]));
         assert_eq!(table.sides(0x420), Some([0.25; 4]));
         let mixed = DynamicAvoidanceDefinitions::read([a.as_slice(), &b]).unwrap();
         assert_eq!(mixed.sides(0x520), None);
@@ -467,7 +468,7 @@ mod tests {
     }
 
     #[test]
-    fn selects_and_packs_dynamic_avoidance_rect() {
+    fn selects_and_packs_foot_boundary_rect() {
         fn resource(rows: &[(u32, [f32; 3])]) -> Vec<u8> {
             let keys = rows
                 .iter()

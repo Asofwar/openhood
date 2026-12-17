@@ -7,6 +7,8 @@ use crate::{
 };
 
 pub(crate) mod pools;
+#[cfg(native_stubs)]
+pub(crate) mod tiles;
 
 #[cfg(native_stubs)]
 pub(super) fn with_world<T>(
@@ -43,6 +45,13 @@ fn lot_query<T: Default>(
     })
 }
 
+#[cfg(native_stubs)]
+pub(crate) fn nearest_swim(start: [f32; 3]) -> Option<[[f32; 3]; 2]> {
+    query_world("World_GetNearestSwimmingPoint", |reader, world| {
+        world.nearest_swim(start, &reader.discovery)
+    })
+}
+
 fn interior_point(world: &SavedSearchWorld<'_>, lot: &LotView) -> Result<[f32; 3], Unsupported> {
     let [a, b, c, d] = lot.corners();
     // Average the stored corners in reverse boundary order before sampling
@@ -52,7 +61,81 @@ fn interior_point(world: &SavedSearchWorld<'_>, lot: &LotView) -> Result<[f32; 3
 }
 
 #[cfg(native_stubs)]
+pub(crate) fn nearby_swim([x, _, z]: [f32; 3], distance: f32, minimum: f32) -> Option<[f32; 3]> {
+    query_world("World_FindNearbyPointToSwimTo", |_, world| {
+        world.nearby_swim([x, z], distance, minimum)
+    })
+}
+
+#[cfg(native_stubs)]
+fn query_world<T: Default>(
+    name: &'static str,
+    query: impl FnOnce(&super::Reader, &SavedSearchWorld<'_>) -> Result<T, Unsupported>,
+) -> T {
+    let read = || {
+        let package = crate::save_resource_scope::active_package().map_err(|_| Unsupported)?;
+        let readers = super::READERS.lock().map_err(|_| Unsupported)?;
+        let Some(reader) = readers.active.as_ref() else {
+            return Ok(T::default());
+        };
+        with_world(reader, package.as_deref(), |world| query(reader, world))
+    };
+    read().unwrap_or_else(|_| {
+        super::record_unimplemented(name);
+        T::default()
+    })
+}
+
+#[cfg(native_stubs)]
+pub(crate) fn near_shore(id: u64, to: [f32; 3]) -> bool {
+    query_world("World_IsSimNearShoreline", |reader, world| {
+        let Some(pose) = reader.world.current_rigid_transform(id) else {
+            return Ok(false);
+        };
+        world.near_shore(pose.position, to, super::steering_flags(id)?)
+    })
+}
+
+#[cfg(native_stubs)]
+pub(crate) fn on_hill(id: u64) -> bool {
+    use super::{offscreen_road::slope, placement::mounted};
+    query_world("World_IsSimOnHill", |reader, world| {
+        let Some(subject) = reader
+            .world
+            .handle_for_guid(id)
+            .and_then(|h| reader.world.get(h))
+        else {
+            return Ok(false);
+        };
+        let Some(pose) = reader.world.current_rigid_transform(id) else {
+            return Ok(false);
+        };
+        // This query uses the model rectangle even for sims which would
+        // be exempt from slope checks during object placement.
+        let bounds = mounted::model_bounds(reader, subject)?;
+        slope::flat(
+            pose.position,
+            pose.rotation,
+            bounds,
+            slope::mounted_limit()?,
+            |p| world.ground_sample(p, 0, true, false, false),
+        )
+        .map(|flat| !flat)
+    })
+}
+
+#[cfg(native_stubs)]
+pub(crate) fn sim_routable(x: f32, z: f32) -> bool {
+    routable(x, z, true)
+}
+
+#[cfg(native_stubs)]
 pub(crate) fn camera_routable(x: f32, z: f32) -> bool {
+    routable(x, z, false)
+}
+
+#[cfg(native_stubs)]
+fn routable(x: f32, z: f32, sim: bool) -> bool {
     let read = || {
         let package = crate::save_resource_scope::active_package().map_err(|_| Unsupported)?;
         let readers = super::READERS.lock().map_err(|_| Unsupported)?;
@@ -61,6 +144,11 @@ pub(crate) fn camera_routable(x: f32, z: f32) -> bool {
         };
         let routing = reader.routing.as_ref().ok_or(Unsupported)?;
         let [left, near, right, far] = routing.extents.ok_or(Unsupported)?;
+        let far = if sim && crate::resources::installed_product_flags() & 0x40000 != 0 {
+            far + 2048.
+        } else {
+            far
+        };
         if !(left..right).contains(&x) || !(near..far).contains(&z) {
             return Ok(false);
         }
@@ -71,7 +159,7 @@ pub(crate) fn camera_routable(x: f32, z: f32) -> bool {
             || routing
                 .bounds
                 .value([x.floor() as usize, z.floor() as usize])
-                != Some(255)
+                .map_or(true, |mark| mark < if sim { 128 } else { 255 })
         {
             return Ok(true);
         }
@@ -80,7 +168,11 @@ pub(crate) fn camera_routable(x: f32, z: f32) -> bool {
         })
     };
     read().unwrap_or_else(|_| {
-        super::record_unimplemented("World_IsCameraRoutableImpl");
+        super::record_unimplemented(if sim {
+            "World_IsSimRoutableImpl"
+        } else {
+            "World_IsCameraRoutableImpl"
+        });
         false
     })
 }
@@ -251,6 +343,9 @@ mod tests {
         assert!(camera_routable(2., 1.));
         assert!(!camera_routable(2.01, 1.));
         assert!(camera_routable(3.99, 1.99));
+        assert!(!sim_routable(3.99, 1.99));
+        assert!(sim_routable(2., 1.));
+        assert!(!sim_routable(2.01, 1.));
         assert!(!camera_routable(4., 1.));
         assert!(camera_routable(4., 2.));
         for (x, z) in [

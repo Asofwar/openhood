@@ -12,11 +12,127 @@ use std::time::Duration;
 const ERROR: i32 = -1;
 const TICK_ERROR: u64 = u64::MAX;
 
+pub(crate) mod control;
+pub(crate) mod requests;
+pub mod yielding;
+
 static TASKS: OnceLock<NativeTasks> = OnceLock::new();
 type LegacyRegistration = extern "system" fn(*mut c_void, u64) -> i32;
 static LEGACY_REGISTRATION: OnceLock<LegacyRegistration> = OnceLock::new();
 type LegacyRemoval = extern "system" fn(u64) -> i32;
 static LEGACY_REMOVAL: OnceLock<LegacyRemoval> = OnceLock::new();
+type LegacyLookup = extern "system" fn(u64) -> *mut c_void;
+static LEGACY_LOOKUP: OnceLock<LegacyLookup> = OnceLock::new();
+type HeapSize = extern "system" fn() -> i64;
+type ClearReflection = extern "system" fn();
+static OBSERVERS: OnceLock<(HeapSize, ClearReflection)> = OnceLock::new();
+static YIELDING_DISABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+type YieldDispatch = extern "system" fn(u64, *mut c_void, *mut c_void, *mut c_void) -> i32;
+static YIELD_DISPATCH: OnceLock<YieldDispatch> = OnceLock::new();
+static OBSERVE_YIELDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[no_mangle]
+pub extern "system" fn oh_task_set_yield_dispatch(callback: Option<YieldDispatch>) -> i32 {
+    match callback {
+        Some(callback) if YIELD_DISPATCH.set(callback).is_ok() => 1,
+        _ => ERROR,
+    }
+}
+
+/// # Safety
+/// The three arguments are borrowed COM interfaces for managed delegates or null.
+pub(crate) unsafe fn configure_analysis_interfaces(
+    task: *mut c_void,
+    method: *mut c_void,
+    call: *mut c_void,
+) {
+    use crate::native::delegate::Token;
+    // SAFETY: all three interfaces remain valid until this call returns.
+    let tokens = [task, method, call].map(|p| unsafe { Token::borrow(p) });
+    let [Some(task), Some(method), Some(call)] = tokens else {
+        crate::saved_native_reader::record_unimplemented("Simulator_EnableYieldAnalysis");
+        return;
+    };
+    // The managed dispatch roots the delegates before the three tokens drop.
+    configure_analysis(
+        task.get() as *mut c_void,
+        method.get() as *mut c_void,
+        call.get() as *mut c_void,
+    );
+}
+
+pub(crate) fn configure_analysis(task: *mut c_void, method: *mut c_void, call: *mut c_void) {
+    use std::sync::atomic::Ordering;
+    OBSERVE_YIELDS.store(false, Ordering::Release);
+    if let Some(dispatch) = YIELD_DISPATCH.get() {
+        if dispatch(0, task, method, call) == 1 {
+            OBSERVE_YIELDS.store(!call.is_null(), Ordering::Release);
+            return;
+        }
+    } else if call.is_null() {
+        return;
+    }
+    crate::saved_native_reader::record_unimplemented("Simulator_EnableYieldAnalysis");
+}
+
+pub(crate) fn stop_analysis() {
+    let nil = std::ptr::null_mut();
+    configure_analysis(nil, nil, nil);
+}
+
+/// Report the script operation once, before any polling passes release
+/// the permit. Neither the worker borrow nor a scheduler lock spans Mono.
+fn analyze_yield() {
+    if !OBSERVE_YIELDS.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let id = oh_task_current();
+    if id == 0 {
+        return;
+    }
+    if let Some(dispatch) = YIELD_DISPATCH.get() {
+        let nil = std::ptr::null_mut();
+        if dispatch(id, nil, nil, nil) != 1 {
+            crate::saved_native_reader::record_unimplemented("Simulator_EnableYieldAnalysis");
+        }
+    }
+}
+
+/// Both thunks remain rooted until the host unloads.
+#[no_mangle]
+pub extern "system" fn oh_task_set_managed_observers(
+    size: Option<HeapSize>,
+    clear: Option<ClearReflection>,
+) -> i32 {
+    match size.zip(clear) {
+        Some(callbacks) if OBSERVERS.set(callbacks).is_ok() => 1,
+        _ => ERROR,
+    }
+}
+
+pub(crate) fn managed_bytes() -> i64 {
+    OBSERVERS.get().map_or_else(
+        || {
+            crate::saved_native_reader::record_unimplemented("Simulator_GetUsedBytesImpl");
+            0
+        },
+        |(size, _)| size() as u32 as i64,
+    )
+}
+
+pub(crate) fn clear_reflection_cache() {
+    if let Some((_, clear)) = OBSERVERS.get() {
+        clear();
+    } else {
+        crate::saved_native_reader::record_unimplemented("Simulator_ClearReflectionCache");
+    }
+}
+
+pub(crate) fn disable_yielding(disabled: bool) {
+    YIELDING_DISABLED.store(disabled, std::sync::atomic::Ordering::Relaxed);
+}
+
 type TickPublisher = extern "system" fn(u64) -> i32;
 static TICK_PUBLISHER: OnceLock<TickPublisher> = OnceLock::new();
 
@@ -147,6 +263,21 @@ pub(crate) fn remove_legacy_proxy(id: u64) -> Result<bool, ()> {
     }
 }
 
+/// Registers the lookup for ITask instances added directly by Simulator.AddObject.
+#[no_mangle]
+pub extern "system" fn oh_task_set_legacy_lookup(callback: Option<LegacyLookup>) -> i32 {
+    native(ERROR, || match callback {
+        Some(callback) if LEGACY_LOOKUP.set(callback).is_ok() => 1,
+        _ => ERROR,
+    })
+}
+
+pub(crate) fn legacy_proxy(id: u64) -> *mut c_void {
+    LEGACY_LOOKUP
+        .get()
+        .map_or(std::ptr::null_mut(), |lookup| lookup(id))
+}
+
 /// Installs the managed clock publisher for the process lifetime.
 ///
 /// The callback returns one on success and must neither call the scheduler
@@ -161,9 +292,14 @@ pub extern "system" fn oh_task_set_tick_publisher(callback: Option<TickPublisher
 
 /// Forwards a COM proxy borrowed from the legacy caller for this synchronous call.
 pub(crate) fn oh_task_add_legacy_proxy(proxy: *mut c_void, id: u64) -> i32 {
-    native(ERROR, || match LEGACY_REGISTRATION.get() {
-        Some(register) if !proxy.is_null() => register(proxy, id),
-        _ => ERROR,
+    native(ERROR, || {
+        if id != 0 && crate::simulator_table::contains_world_task(id) {
+            return 0;
+        }
+        match LEGACY_REGISTRATION.get() {
+            Some(register) if !proxy.is_null() => register(proxy, id),
+            _ => ERROR,
+        }
     })
 }
 
@@ -287,13 +423,27 @@ pub extern "system" fn oh_task_begin_pass() -> i32 {
     native(ERROR, || {
         let pass = tasks().runtime.begin_pass();
         if pass.is_ok() {
+            #[cfg(native_stubs)]
+            crate::runtime_stats::simulation_pass();
+            #[cfg(native_stubs)]
+            crate::commands::advance();
+            #[cfg(native_stubs)]
+            crate::windows::services::advance();
+            #[cfg(native_stubs)]
+            crate::online::events::advance();
             crate::saved_native_reader::process_sound_completions();
+            #[cfg(native_stubs)]
+            crate::user_tools::input::advance();
             #[cfg(native_stubs)]
             crate::sim_models::swap::advance();
             #[cfg(native_stubs)]
             crate::windows::map_tags::advance_simulation();
             #[cfg(native_stubs)]
             crate::windows::process_thumbnails();
+            #[cfg(native_stubs)]
+            crate::thumbnail_manager::preparation::advance();
+            #[cfg(native_stubs)]
+            crate::design::advance();
             if tasks()
                 .runtime
                 .publish_created(crate::simulator_table::step)
@@ -387,6 +537,7 @@ pub extern "system" fn oh_task_finish() -> i32 {
 pub extern "system" fn oh_task_sleep(delay: u32) -> i8 {
     #[cfg(feature = "tracy")]
     let _profile = crate::profile::native_call("oh-scriptcore::oh_task_sleep");
+    let _snapshot = control::capture();
     suspend(|task| task.sleep(u64::from(delay)))
 }
 
@@ -399,6 +550,7 @@ pub extern "system" fn oh_task_yield_pass() -> i8 {
 /// Releases the running permit until explicitly woken or cancelled.
 #[no_mangle]
 pub extern "system" fn oh_task_park() -> i8 {
+    let _snapshot = control::capture();
     suspend(RunningTask::wait)
 }
 
@@ -431,6 +583,7 @@ fn wait_saved_frame(lot_id: u64, render: impl FnOnce() -> u64) -> i8 {
     if lot_id == 0 || !crate::saved_frames::has_frame_producer() {
         return 0;
     }
+    analyze_yield();
     match external(render) {
         Some(0) => -2,
         Some(_) => 1,
@@ -441,6 +594,7 @@ fn wait_saved_frame(lot_id: u64, render: impl FnOnce() -> u64) -> i8 {
 /// Release the permit while doing independent work. The caller may touch
 /// the live world again only after this worker is dispatched a second time.
 pub(crate) fn external<T>(operation: impl FnOnce() -> T) -> Option<T> {
+    let _snapshot = control::capture_native(std::ptr::null_mut());
     let mut result = None;
     suspend(|task| {
         result = task.external(operation)?;
@@ -456,6 +610,8 @@ pub extern "system" fn oh_task_wait_detailed_lots(lot_id: u64, flags: u32) -> i8
     crate::record_native_call("OpenHoodTaskBridge", "oh_task_wait_detailed_lots", || {
         vec![lot_id.into(), flags.into()]
     });
+    analyze_yield();
+    let _snapshot = control::capture_native(std::ptr::null_mut());
     let mut after = 0;
     loop {
         // TS3W registers a monitor and suspends before the manager is queried.
@@ -489,6 +645,8 @@ const SCENE_READINESS_TIMEOUT: std::time::Duration = std::time::Duration::from_s
 /// in either case. A Sim node finishes building once its model is assembled.
 #[no_mangle]
 pub extern "system" fn oh_task_wait_scene_readiness(mask: u32) -> i8 {
+    analyze_yield();
+    let _snapshot = control::capture_native(std::ptr::null_mut());
     use std::io::Write;
     crate::record_native_call("OpenHoodTaskBridge", "oh_task_wait_scene_readiness", || {
         vec![mask.into()]
@@ -518,6 +676,13 @@ pub extern "system" fn oh_task_wait_scene_readiness(mask: u32) -> i8 {
 /// The original adapter uses zero for a yield and reserves the upper delay range for a wake.
 pub(crate) fn legacy_sleep(delay: u32) -> i8 {
     const PARKED_SLEEP: u32 = 0xffff_fc17;
+    // This is a gate on script yields. Scheduler coordination such as
+    // releasing a permit for a frame or retiring a worker is independent.
+    if YIELDING_DISABLED.load(std::sync::atomic::Ordering::Relaxed) {
+        return 1;
+    }
+    analyze_yield();
+    let _snapshot = control::capture();
     match delay {
         0 => oh_task_yield_pass(),
         PARKED_SLEEP.. => suspend(RunningTask::wait),

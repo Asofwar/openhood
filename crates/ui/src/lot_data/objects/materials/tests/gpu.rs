@@ -3,6 +3,8 @@ use super::*;
 use crate::lot_data::objects::LotObjectGpu;
 use oh_render::preview::{wgpu, PreviewRenderer, RenderTarget};
 
+mod overlays;
+
 struct View {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -39,9 +41,18 @@ impl View {
         assert_eq!(stats.omitted_by_budget, 0);
         assert_eq!(stats.batches, frame.groups.len());
         assert!(stats.draw_calls > 0);
+        self.read(&target, validation)
+    }
+
+    fn read(&self, target: &RenderTarget, validation: wgpu::ErrorScopeGuard) -> Result<Vec<u8>> {
+        let [width, height] = target.size;
+        ensure!(
+            (4 * width).is_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT),
+            "unaligned readback"
+        );
         let pixels = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("saved material readback"),
-            size: (4 * SIDE * SIDE).into(),
+            size: (4 * width * height).into(),
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
@@ -51,7 +62,7 @@ impl View {
             wgpu::TexelCopyBufferInfo {
                 buffer: &pixels,
                 layout: wgpu::TexelCopyBufferLayout {
-                    bytes_per_row: Some(4 * SIDE),
+                    bytes_per_row: Some(4 * width),
                     ..Default::default()
                 },
             },
@@ -60,10 +71,9 @@ impl View {
         encoder.map_buffer_on_submit(&pixels, wgpu::MapMode::Read, .., |result| result.unwrap());
         self.queue.submit([encoder.finish()]);
         self.device.poll(wgpu::PollType::wait_indefinitely())?;
-        ensure!(
-            pollster::block_on(validation.pop()).is_none(),
-            "material draw failed validation"
-        );
+        if let Some(error) = pollster::block_on(validation.pop()) {
+            return Err(error).context("material draw failed validation");
+        }
         let bytes = pixels.slice(..).get_mapped_range()?.to_vec();
         Ok(bytes)
     }

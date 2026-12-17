@@ -1,5 +1,6 @@
 //! Drawable sampling and image resources exported to the HUD.
 mod controls;
+mod uint32;
 
 use anyhow::Result;
 use controls::Control;
@@ -37,6 +38,7 @@ pub(super) struct DrawStyle {
     scale: [f32; 2],
     scale_type: u32,
     pub(super) area: [f32; 4],
+    bevel_width: f32,
     tiling: u32,
     pub(super) colors: [u32; 8],
     glow_type: u32,
@@ -52,6 +54,7 @@ impl Default for DrawStyle {
             scale: [1.; 2],
             scale_type: 1,
             area: [0.; 4],
+            bevel_width: 6.,
             tiling: 0,
             colors: [u32::MAX; 8],
             glow_type: 0,
@@ -72,6 +75,7 @@ impl DrawStyle {
         match (class, property) {
             (STANDARD, 0xef3c_000a) => self.scale_type = number(value)?,
             (STANDARD, 0xef3c_000b) => self.scale = point()?,
+            (STANDARD, 0x0f3c_000e) => self.bevel_width = scalar(text)?,
             (STANDARD, 0x0f3c_0010) => self.glow_type = number(value)?,
             (STANDARD, 0x0f3c_0012) => self.glow_scale = point()?,
             (STANDARD, 0x0f3c_0013) => self.glow_color = number(value)?,
@@ -208,6 +212,11 @@ impl WindowRegistry {
     fn registered_key(&self, handle: u32) -> Option<UiImageKeyV1> {
         let key = match &self.images.get(&handle)?.source {
             ImageObject::Bitmap(key) | ImageObject::HitMask(key) => *key,
+            ImageObject::Encoded(_) | ImageObject::CaptureFailed => {
+                super::image_services::owned_key(handle)
+            }
+            #[cfg(native_stubs)]
+            ImageObject::Composited(key, _) => *key,
             ImageObject::Thumbnail(image) => image.variants.first()?.key,
         };
         Some(key.into())
@@ -224,33 +233,18 @@ impl WindowRegistry {
             uv: [0., 0., 1., 1.],
             ..UiImageV1::default()
         };
+        match self.images.get(&field.handle).map(|v| &v.source) {
+            Some(ImageObject::Encoded(bytes)) if bytes.is_empty() => layer.thumbnail_state = 1,
+            Some(ImageObject::CaptureFailed) => layer.thumbnail_state = 4,
+            _ => {}
+        }
         if let Some(ImageObject::Thumbnail(image)) =
             self.images.get(&field.handle).map(|v| &v.source)
         {
-            let request = &image.request;
-            let primary = &image.variants[0];
-            if !primary.cache {
-                layer.flags |= PRIVATE_THUMBNAIL;
-            }
-            layer.thumbnail_state = match primary.state {
-                State::Pending => 1,
-                State::Packed(_) => 2,
-                State::NeedsRender => 3,
-                State::Failed => 4,
-            };
-            layer.world = image.owner;
-            layer.source = request.source.into();
-            layer.placeholder = self.registered_key(request.placeholder).unwrap_or_default();
-            layer.template = request.template;
-            layer.pose = request.index;
-            layer.camera = request.camera;
-            layer.technique = request.technique;
-            layer.age_gender = request.age_gender;
-            layer.geometry = request.geometry;
-            layer.material = request.material;
-            layer.live_update = u32::from(request.live_update);
-            layer.extent = primary.extent;
-            layer.texture = primary.texture;
+            image.describe(&mut layer);
+            layer.placeholder = self
+                .registered_key(image.request.placeholder)
+                .unwrap_or_default();
         }
         layer
     }
@@ -304,6 +298,28 @@ impl WindowRegistry {
                 object = child;
             }
             let class = object.class;
+            if let Some(frame) = object.frame.as_ref() {
+                let style = candidates(state)
+                    .iter()
+                    .map(|&i| frame.states[i])
+                    .find(|s| s.style != 0)
+                    .unwrap_or(frame.states[0]);
+                parts.push((
+                    component,
+                    UiImageV1 {
+                        drawable: object.handle.unwrap_or_default(),
+                        class_id: class,
+                        property: super::frame_border::STATES,
+                        index: style.style,
+                        state,
+                        color: style.color,
+                        background_color: frame.outline,
+                        scale_area: frame.width,
+                        ..UiImageV1::default()
+                    },
+                ));
+                continue;
+            }
             let style = &object.style;
             let field = |property, indices: &[usize]| self.field(object, property, indices, exists);
             let key = |property, indices: &[usize]| {
@@ -424,6 +440,10 @@ impl WindowRegistry {
         }
     }
 
+    pub(super) fn frame_border(&self, handle: u32) -> Option<&super::frame_border::Border> {
+        self.view(handle)?.1.frame.as_deref()
+    }
+
     fn snapshot(&self, handle: u32, exists: &dyn Fn(&Tgi) -> bool) -> Option<Snapshot> {
         if let Some(window) = self.windows.get(&handle) {
             if window.scene_manager {
@@ -483,6 +503,27 @@ pub(crate) fn image_layers(handle: u32) -> Option<Vec<UiImageV1>> {
     Some(snapshot.position())
 }
 
+/// Measure the first component in its normal state, before stretching or
+/// tiling. An atlas contributes one frame, not the width of the entire strip.
+pub(super) fn button_size(handle: u32) -> Option<[f32; 2]> {
+    let image = {
+        let registry = lock(&WINDOWS);
+        let window = registry.windows.get(&handle)?;
+        let PropertyValue::Drawable(root) = window.properties.get(&DRAWABLE_PROPERTY)? else {
+            return None;
+        };
+        let mut control = Control::read(window);
+        control.state = 0;
+        let snapshot = registry.drawable_layers(control, root, Some(0), &|key| {
+            crate::resources::image_resource_exists(key) == Some(true)
+        });
+        snapshot.parts.into_iter().next()?.1
+    };
+    let [w, h] = controls::dimensions(image.key)?;
+    let [l, t, r, b] = image.uv;
+    Some([w * (r - l), h * (b - t)])
+}
+
 /// Hit testing must use the same atlas dimensions as the painter. Read
 /// resource dimensions only after releasing the window registry.
 pub(super) fn scrollbar_regions(
@@ -503,6 +544,27 @@ pub(super) fn scrollbar_regions(
 }
 
 pub(crate) fn visit_image_bytes(key: Tgi, send: impl Fn(&[u8])) -> Result<Option<()>> {
+    if let Some(bytes) = super::image_services::owned_bytes(key) {
+        send(&bytes);
+        return Ok(Some(()));
+    }
+    #[cfg(native_stubs)]
+    if key.type_id == oh_formats::types::IMAG_PNG {
+        let data = lock(&WINDOWS)
+            .images
+            .values()
+            .find_map(|image| match &image.source {
+                ImageObject::Composited(id, bytes) if *id == key => Some(Arc::clone(bytes)),
+                _ => None,
+            });
+        if let Some(bytes) = data.or_else(|| crate::design::image_bytes(key).map(Arc::from)) {
+            if bytes.is_empty() {
+                return Ok(None);
+            }
+            send(&bytes);
+            return Ok(Some(()));
+        }
+    }
     if !FACTORY_IMAGE_TYPES.contains(&key.type_id)
         && !crate::save_resource_scope::household_image_evicted(key)
     {
@@ -518,6 +580,7 @@ pub(crate) fn visit_image_bytes(key: Tgi, send: impl Fn(&[u8])) -> Result<Option
     }
     if !FACTORY_IMAGE_TYPES.contains(&key.type_id)
         && !super::READER_IMAGE_TYPES.contains(&(key.type_id & !3))
+        && key.type_id != super::BUILT_IMAGE_TYPE
         && super::hit_mask_type(key.type_id) != Some(true)
     {
         return Ok(None);
@@ -527,6 +590,8 @@ pub(crate) fn visit_image_bytes(key: Tgi, send: impl Fn(&[u8])) -> Result<Option
         Ok(())
     })
 }
+
+mod float_fields;
 
 #[cfg(test)]
 mod tests;

@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
 
@@ -10,6 +10,7 @@ use oh_formats::{lot, objd, rcol, texture, types};
 use oh_render::preview::{PixelLayout, PreparedTexture};
 use oh_vfs::Vfs;
 use oh_world::lot::{AssetKey, Axis, GridRect, LotSpec, MaterialSpec, RoofShape, RoofSpec};
+use oh_world::lot_roof::{Piece, Profiles, RoofShape as SavedShape};
 
 use super::{
     grid_point,
@@ -21,6 +22,8 @@ use crate::lot_data::structures::{GableWall, RoofDetails, RoofSurface, RoofWallF
 
 const DISTANCE_MODEL_GROUP: u32 = 0x00b0_c507;
 
+mod edited;
+
 pub(crate) struct UpperEdge {
     /// Wall graph edge ID, which also keys the edge's side finishes.
     pub id: u32,
@@ -30,6 +33,8 @@ pub(crate) struct UpperEdge {
 
 pub(crate) struct RoofResources {
     roof: lot::Roof,
+    edited: bool,
+    flat: Result<BTreeMap<[u32; 3], u8>>,
     keys: BTreeMap<u16, Tgi>,
     instance: u64,
     world: PathBuf,
@@ -56,10 +61,14 @@ pub(crate) fn read(
     heights: &lot::HeightGrid<'_>,
     lowest_level: i32,
 ) -> Result<RoofResources> {
-    let roof = lot::parse_roof(&resource(
-        package,
-        lot::companion_key(key, types::LOT_ROOF),
-    )?)?;
+    let roof_key = lot::companion_key(key, types::LOT_ROOF);
+    let entry = package
+        .entries()
+        .iter()
+        .find(|entry| entry.tgi == roof_key)
+        .context("missing roof resource")?;
+    let edited = package.is_edited(entry);
+    let roof = lot::parse_roof(&package.read(entry)?)?;
     let bytes = resource(package, lot::companion_key(key, types::LOT_KEYS))?;
     let keys = lot::parse_key_table(&bytes)?.keys;
     let size = heights.size.map(|nodes| nodes - 1);
@@ -72,12 +81,19 @@ pub(crate) fn read(
                 return None;
             }
             let layer = u32::try_from(start.checked_sub(lowest_level)?).ok()?;
-            let [x, z] = grid_point(piece.start, size)?;
+            let corner = if edited {
+                piece.start.map(f32::floor)
+            } else {
+                piece.start
+            };
+            let [x, z] = grid_point(corner, size)?;
             Some((layer, heights.sample(layer, x, z)?))
         })
         .collect();
     Ok(RoofResources {
         roof,
+        edited,
+        flat: flat_tiles(package, key, &keys, lowest_level),
         keys,
         instance: key.instance,
         world: world.to_path_buf(),
@@ -86,11 +102,67 @@ pub(crate) fn read(
     })
 }
 
+fn flat_tiles(
+    package: &Package,
+    lot: Tgi,
+    keys: &BTreeMap<u16, Tgi>,
+    low: i32,
+) -> Result<BTreeMap<[u32; 3], u8>> {
+    let mut result = BTreeMap::new();
+    let product = oh_world::lot_roof::flat_finish_key();
+    if !keys.values().any(|&key| key == product) {
+        return Ok(result);
+    }
+    let flat: BTreeSet<_> = super::finishes::floor_finish_palette(package, lot)?
+        .into_iter()
+        .filter_map(|(id, entry)| {
+            (id != 0 && keys.get(&entry.key_ordinals[0]) == Some(&product)).then_some(id)
+        })
+        .collect();
+    if flat.is_empty() {
+        return Ok(result);
+    }
+    let bytes = super::finishes::floor_pattern_data(package, lot)?;
+    let patterns = lot::floors::PatternLayer::parse(&bytes)?;
+    let [width, depth, layers] = patterns.dimensions();
+    for layer in low.saturating_neg().max(0) as u32..layers {
+        for x in 0..width {
+            for z in 0..depth {
+                let cell = patterns
+                    .tile([x, z], layer)
+                    .context("invalid flat roof tile")?;
+                let mut bits = 0;
+                for (sector, pattern) in cell.into_iter().enumerate() {
+                    if flat.contains(&pattern) {
+                        bits |= 1 << sector;
+                    }
+                }
+                if bits != 0 {
+                    result.insert([layer, x, z], bits);
+                }
+            }
+        }
+    }
+    Ok(result)
+}
+
 impl RoofResources {
     /// Imports the supported roof shapes and identifies a gable with a verified atlas.
     pub(crate) fn apply(&self, world: &mut LotSpec, vfs: &Vfs) -> (Vec<String>, RoofDetails) {
         let mut issues = Vec::new();
         let mut details = RoofDetails::default();
+        match &self.flat {
+            Ok(flat) => {
+                for floor in &world.floors {
+                    let [x, z] = floor.bounds.min;
+                    let tile = [floor.level, x, z];
+                    if let Some(&bits) = flat.get(&tile) {
+                        details.flat.insert(floor.id, (tile, bits));
+                    }
+                }
+            }
+            Err(error) => issues.push(format!("Flat roof: {error:#}")),
+        }
         let mut saved_surfaces = Vec::new();
         for (piece, elevation) in self.roof.pieces.iter().zip(&self.elevations) {
             let style = match self.style(vfs, piece) {
@@ -100,16 +172,41 @@ impl RoofResources {
                     continue;
                 }
             };
-            if self.is_saved_world() && style.flags == 0 && matches!(style.kind, 1 | 5 | 6) {
-                let verified = (|| -> Result<_> {
-                    let (level, base) = elevation.context("missing authored roof elevation")?;
-                    let grid = RoofSurfaceGrid::new(world.size, piece, style.kind, base)?
-                        .context("unsupported authored roof grid")?;
-                    Ok((piece.id, level, grid))
+            let size = world.size.map(|d| d as f32);
+            let projection = |base| {
+                Piece::new(
+                    SavedShape {
+                        kind: style.kind,
+                        start: piece.start,
+                        end: piece.end,
+                        rise: piece.height,
+                        square_ridge_x: self.roof.square_ridge_x,
+                    },
+                    piece.floors[0],
+                    base,
+                    size,
+                )
+            };
+            if self.edited {
+                // The lot-wide distance atlas predates this construction.
+                // Rebuild directly from the active catalog and grid.
+                let surface = (|| -> Result<()> {
+                    let (level, base) = elevation.context("missing edited roof elevation")?;
+                    let shape = projection(base).context("invalid edited roof shape")?;
+                    self.load_profiles(&mut details, &shape, vfs)?;
+                    let texture = self.top_texture(vfs, style)?;
+                    edited::append(
+                        world,
+                        &mut details,
+                        piece.id,
+                        level,
+                        shape,
+                        texture,
+                        check_gable_atlas(vfs, texture).is_ok(),
+                    )
                 })();
-                match verified {
-                    Ok(surface) => saved_surfaces.push(surface),
-                    Err(error) => issues.push(format!("Roof {}: {error:#}", piece.id)),
+                if let Err(error) = surface {
+                    issues.push(format!("Roof {}: {error:#}", piece.id));
                 }
                 continue;
             }
@@ -129,7 +226,35 @@ impl RoofResources {
                             Err(error) => issues.push(format!("Roof {} atlas: {error:#}", roof.id)),
                         }
                     }
+                    if let Some(shape) = world
+                        .levels
+                        .iter()
+                        .find(|level| level.id == roof.level)
+                        .and_then(|level| projection(level.elevation))
+                    {
+                        details.pieces.insert(piece.id, shape);
+                    }
                     world.roofs.push(roof);
+                }
+                Err(_)
+                    if self.is_saved_world()
+                        && style.flags == 0
+                        && matches!(style.kind, 1..=14 | 17..=30) =>
+                {
+                    let verified = (|| -> Result<_> {
+                        let (level, base) = elevation.context("missing authored roof elevation")?;
+                        let shape = projection(base).context("invalid authored roof shape")?;
+                        self.load_profiles(&mut details, &shape, vfs)?;
+                        // Preserve the stricter grid-node and cell-diagonal
+                        // proof for saves already matched by this decoder.
+                        let grid = RoofSurfaceGrid::new(world.size, piece, style.kind, base)?;
+                        details.pieces.insert(piece.id, shape);
+                        Ok((piece.id, level, grid))
+                    })();
+                    match verified {
+                        Ok(surface) => saved_surfaces.push(surface),
+                        Err(error) => issues.push(format!("Roof {}: {error:#}", piece.id)),
+                    }
                 }
                 Err(error) => issues.push(format!("Roof {}: {error:#}", piece.id)),
             }
@@ -169,7 +294,7 @@ impl RoofResources {
     fn saved_surface_faces(
         &self,
         world: &mut LotSpec,
-        grids: Vec<(u32, u32, RoofSurfaceGrid)>,
+        grids: Vec<(u32, u32, Option<RoofSurfaceGrid>)>,
         details: &mut RoofDetails,
         issues: &mut Vec<String>,
     ) -> Result<()> {
@@ -201,13 +326,19 @@ impl RoofResources {
                 let indices = triangle.map(|index| index as usize);
                 let positions = indices.map(|index| model.mesh.positions[index]);
                 let [a, b, c] = positions.map(Vec3::from_array);
-                if (b - a).cross(c - a).y <= 0. || (a.y == b.y && b.y == c.y) {
+                if (b - a).cross(c - a).y <= 0. {
                     continue;
                 }
-                if let Some(ordinal) = grids
-                    .iter()
-                    .position(|(_, _, grid)| matches_surface(grid, positions))
-                {
+                let flat = a.y == b.y && b.y == c.y;
+                if let Some(ordinal) = grids.iter().position(|(id, _, grid)| match grid {
+                    Some(grid) => !flat && matches_surface(grid, positions),
+                    None => matches_profiled_surface(
+                        &details.pieces[id],
+                        details.profiles.as_ref(),
+                        positions,
+                        flat,
+                    ),
+                }) {
                     surfaces[ordinal]
                         .faces
                         .push((positions, indices.map(|index| model.mesh.uvs[index])));
@@ -429,6 +560,10 @@ impl RoofResources {
                 overhang: 0.5,
             },
         };
+        Ok((roof, self.top_texture(vfs, style)?))
+    }
+
+    fn top_texture(&self, vfs: &Vfs, style: objd::RoofStyle) -> Result<Tgi> {
         let pattern = self
             .key(self.roof.material_refs[0], types::ROOF_PATTERN)
             .or(style.default_pattern)
@@ -445,7 +580,31 @@ impl RoofResources {
             .into_iter()
             .find(|binding| binding.parameter == rcol::DIFFUSE_MAP)
             .context("missing roof top diffuse map")?;
-        Ok((roof, texture.texture))
+        Ok(texture.texture)
+    }
+
+    fn load_profiles(&self, details: &mut RoofDetails, shape: &Piece, vfs: &Vfs) -> Result<()> {
+        if matches!(shape.shape.kind, 18..=29) && details.profiles.is_none() {
+            let ini = read_catalog(vfs, Profiles::key())?;
+            details.profiles = Some(Profiles::parse(
+                std::str::from_utf8(&ini)?,
+                self.roof.pagoda_curve,
+            ));
+        }
+        Ok(())
+    }
+
+    pub(in crate::lot_data) fn active_gables(
+        &self,
+        world: &mut LotSpec,
+        edges: &[UpperEdge],
+        finishes: &BTreeMap<u32, [u32; 2]>,
+        details: &RoofDetails,
+    ) -> Result<Gables> {
+        if self.edited {
+            return Ok(edited::gables(world, edges, finishes, details));
+        }
+        self.gable_walls(world, edges, finishes)
     }
 
     fn style(&self, vfs: &Vfs, piece: &lot::RoofPiece) -> Result<objd::RoofStyle> {
@@ -461,6 +620,29 @@ impl RoofResources {
             .copied()
             .filter(|key| key.type_id == type_id)
     }
+}
+
+/// The distance mesh stores the original atlas coordinates. Accept a
+/// triangle only when all its vertices lie on this exact physical slope.
+/// A curved surface can bow away from the chord between its vertices.
+fn matches_profiled_surface(
+    piece: &Piece,
+    profiles: Option<&Profiles>,
+    points: [[f32; 3]; 3],
+    flat: bool,
+) -> bool {
+    if flat && !matches!(piece.shape.kind, 4 | 17 | 27..=30) {
+        return false;
+    }
+    let matches = |[x, y, z]: [f32; 3]| {
+        piece.covers([x, z])
+            && piece
+                .height([x, z], profiles)
+                .is_some_and(|h| (h - y).abs() < 0.001)
+    };
+    points.into_iter().all(matches)
+        && (!flat
+            || matches((points.map(Vec3::from_array).into_iter().sum::<Vec3>() / 3.).to_array()))
 }
 
 fn matches_surface(grid: &RoofSurfaceGrid, points: [[f32; 3]; 3]) -> bool {

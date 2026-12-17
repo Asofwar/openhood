@@ -11,6 +11,19 @@ pub(super) struct TerrainUpdate {
 }
 
 impl TerrainUpdate {
+    /// A cleared lot has no floor cells hiding portions of the ground.
+    pub(super) fn clear_holes(&mut self, initial: &[f32]) -> Result<PreparedMesh> {
+        self.holes.fill(false);
+        if self.revision == 0 {
+            ensure!(
+                self.vertices.len() == initial.len(),
+                "incompatible restored terrain"
+            );
+            self.vertices.copy_from_slice(initial);
+        }
+        terrain::TerrainGrid::new(self.size, self.cell_size, &self.vertices)?
+            .mesh_with_holes(16, &self.holes)
+    }
     pub(super) fn new(size: [u32; 2], cell_size: f32, holes: Vec<bool>) -> Self {
         let [width, depth] = size;
         Self {

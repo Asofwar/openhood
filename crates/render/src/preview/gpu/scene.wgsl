@@ -13,6 +13,10 @@ struct SceneLight {
     diffuse_probe: vec4<f32>,
     raw_color: vec4<f32>,
     sun_color: vec4<f32>,
+    // Ambient scale, parcel width/depth and local fog flag.
+    probe_light: vec4<f32>,
+    lot_tint: vec4<f32>,
+    black_light: array<vec4<f32>, 2>,
 }
 
 @group(2) @binding(0) var<uniform> sunlight: SceneLight;
@@ -22,13 +26,7 @@ struct SceneLight {
 @group(2) @binding(5) var terrain_shadow_sampler: sampler_comparison;
 @group(2) @binding(6) var exterior_diffuse_cube: texture_cube<f32>;
 @group(2) @binding(7) var exterior_diffuse_sampler: sampler;
-struct AuthoredMaterial {
-    bloom_and_tint: vec4<f32>,
-    alpha_test: vec4<f32>,
-}
-@group(1) @binding(4) var<uniform> authored_material: AuthoredMaterial;
 @group(1) @binding(5) var material_bloom_sampler: sampler;
-@group(1) @binding(6) var baked_lot_ao: texture_2d<f32>;
 
 fn authored_bloom_alpha(alpha: f32) -> f32 {
     return clamp(alpha * authored_material.bloom_and_tint.x * 0.5, 0.0, 1.0);
@@ -87,7 +85,13 @@ fn far_light_visibility(position: vec3<f32>, alpha: f32, weight: f32) -> f32 {
 }
 
 fn encode_scene_lighting(color: vec3<f32>, bloom_alpha: f32) -> vec4<f32> {
-    let alpha = select(1.0, bloom_alpha, sunlight.raw_color.y != 0.0);
+    var weight = bloom_alpha;
+    if sunlight.raw_color.z >= 0.0 && sunlight.raw_color.w >= 0.0 {
+        let peak = max(color.r, max(color.g, color.b));
+        let ramp = max(peak - sunlight.raw_color.z, 0.0) * sunlight.raw_color.w;
+        weight = max(weight, min(ramp, 1.0));
+    }
+    let alpha = select(1.0, weight, sunlight.raw_color.y != 0.0);
     if sunlight.raw_color.x != 0.0 {
         return vec4(color, alpha);
     }
@@ -101,7 +105,20 @@ fn shade_scene_material(
     let lit = shade_material_linear(
         input, color, front, sunlight.toward_light.xyz, visibility, handedness, vec3(0.0),
     );
+    if input.world.y < input.waterline { discard; }
     return encode_scene_lighting(lit, bloom_alpha);
+}
+
+fn adjusted_probe(rgb: vec3<f32>) -> vec3<f32> {
+    return rgb * sunlight.probe_light.x;
+}
+
+fn parcel_color(input: VertexOutput, rgb: vec3<f32>) -> vec3<f32> {
+    let point = input.world.xz;
+    if sunlight.lot_tint.w > 0.0 && all(point >= vec2(0.0)) && all(point <= sunlight.probe_light.yz) {
+        return rgb * sunlight.lot_tint.rgb;
+    }
+    return rgb;
 }
 
 // Lights a main-pass surface with the exterior rig once the diffuse probe exists:
@@ -110,21 +127,22 @@ fn shade_exterior_material(
     input: VertexOutput, color: vec4<f32>, front: bool, visibility: f32,
     direct_subtraction: vec3<f32>,
 ) -> vec3<f32> {
-    if sunlight.diffuse_probe.x <= 0.0 {
-        return shade_material_linear(
-            input, color, front, sunlight.toward_light.xyz, visibility, 1.0, direct_subtraction,
-        );
-    }
     let face_normal = cross(dpdy(input.world), dpdx(input.world));
     let normal = normalize(select(face_normal, input.normal, dot(input.normal, input.normal) > 0.0001));
     let lot_normal = select(-normal, normal, front);
     if color.a < 0.3 { discard; }
-    let direct = max(dot(lot_normal, sunlight.toward_light.xyz), 0.0) * sunlight.sun_color.rgb;
+    let cosine = max(dot(lot_normal, sunlight.toward_light.xyz), 0.0);
+    if sunlight.diffuse_probe.x <= 0.0 {
+        let fallback = 0.58 * cosine * sunlight.sun_color.w;
+        return color.rgb * (0.42 * sunlight.probe_light.x + fallback * visibility)
+            - direct_subtraction * fallback;
+    }
+    let direct = cosine * sunlight.sun_color.rgb;
     let ambient = textureSampleLevel(
         exterior_diffuse_cube, exterior_diffuse_sampler,
         rotate_y(lot_normal, sunlight.diffuse_probe.yz), 0.0,
     ).rgb * sunlight.diffuse_probe.x;
-    return color.rgb * (ambient + direct * visibility) - direct_subtraction * direct;
+    return color.rgb * (adjusted_probe(ambient) + direct * visibility) - direct_subtraction * direct;
 }
 
 // Lights a wall top cap like the game's WallTop effect: the exterior light of an
@@ -138,6 +156,52 @@ fn shade_wall_top(input: VertexOutput, color: vec4<f32>) -> vec3<f32> {
     return mix(color.rgb * light, sunlight.terrain_fog_color.rgb, fog);
 }
 
+// The model exported by a capture has normals and UVs but does not
+// retain tangents. Derive a frame from the actual deformed triangle.
+fn sculpture_lighting(
+    input: VertexOutput, front: bool, color: vec3<f32>, visibility: f32, ice: bool,
+) -> vec3<f32> {
+    let px = dpdx(input.world);
+    let py = dpdy(input.world);
+    let ux = dpdx(input.uv);
+    let uy = dpdy(input.uv);
+    let det = ux.x * uy.y - ux.y * uy.x;
+    let face = cross(py, px);
+    let side = select(-1.0, 1.0, front);
+    var normal = side * normalize(select(face, input.normal, dot(input.normal,input.normal) > 0.0001));
+    let params = authored_material.bloom_and_tint.yzw;
+    if authored_material.alpha_test.w > 0.0 {
+        let encoded = textureSample(material_aux, diffuse_sampler, input.uv);
+        var bump = encoded.ab * params.x + vec2(params.y);
+        if ice || params.x == 0.0 {
+            bump = 2.0 * encoded.ab - vec2(1.0);
+        }
+        let along = (px * uy.y - py * ux.y) * sign(det);
+        let tangent = along - normal * dot(normal, along);
+        if abs(det) > 1e-10 && dot(tangent, tangent) > 1e-12 {
+            let t = normalize(tangent);
+            let b = cross(normal, t) * side * sign(det);
+            let z = sqrt(max(0.0, 1.0 - dot(bump,bump)));
+            normal = normalize(t * bump.x - b * bump.y + normal * z);
+        }
+    }
+    let ambient = exterior_lighting(normal, rotate_y(normal,sunlight.diffuse_probe.yz), visibility);
+    let light = select(ambient, 2.0 * input.interior_light, input.interior_flag != 0.0);
+    let toward_eye = normalize(sunlight.camera_eye.xyz - input.world);
+    let reflected = reflect(-toward_eye,normal);
+    let fresnel = 1.0 - clamp(dot(toward_eye, normal), 0.0, 1.0);
+    let probe = textureSampleLevel(
+        exterior_diffuse_cube, exterior_diffuse_sampler,
+        rotate_y(reflected,sunlight.diffuse_probe.yz), 0.0,
+    ).rgb * sunlight.diffuse_probe.x;
+    if ice {
+        let tint = select(vec3(1.0), params, any(params != vec3(0.0)));
+        let detail = authored_material.alpha_test.x * (color.r - 0.5);
+        return mix(tint * light, probe, clamp(fresnel + detail,0.0,1.0));
+    }
+    return color * light + probe * (fresnel * fresnel * fresnel);
+}
+
 @fragment
 fn shaded_scene(input: VertexOutput, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     var bloom_alpha = 0.0;
@@ -145,11 +209,27 @@ fn shaded_scene(input: VertexOutput, @builtin(front_facing) front: bool) -> @loc
         let alpha = textureSample(diffuse, material_bloom_sampler, input.uv).a;
         bloom_alpha = authored_bloom_alpha(alpha);
     }
-    let color = sample_diffuse(input);
+    var color = sample_object_color(input);
+    // Only tree instances carry a leaf/color blend. Preserve trunk pixels
+    // by weighting the green component of the installed diffuse atlas.
+    let foliage = clamp((color.g - min(color.r, color.b)) / max(color.g, 0.0001), 0.0, 1.0);
+    color = vec4(mix(color.rgb, color.grb, foliage * input.weather.z),
+        color.a * (1.0 - foliage * input.weather.y));
+    if input.weather.x > 0.0 {
+        let upward = clamp(select(-input.normal.y, input.normal.y, front), 0.0, 1.0);
+        color = vec4(mix(color.rgb, vec3(1.0), upward * input.weather.x), color.a);
+    }
     let visibility = light_visibility(input.world);
     let lighting = authored_material.alpha_test.z;
+    if lighting == 3.0 {
+        return encode_scene_lighting(color.rgb, bloom_alpha);
+    }
+    if lighting == 4.0 || lighting == 5.0 {
+        let result = sculpture_lighting(input, front, color.rgb, visibility, lighting == 5.0);
+        return encode_scene_lighting(result, bloom_alpha);
+    }
     if lighting == 2.0 {
-        return encode_scene_lighting(shade_wall_top(input, color), bloom_alpha);
+        return encode_scene_lighting(parcel_color(input, shade_wall_top(input, color)), bloom_alpha);
     }
     var lit: vec3<f32>;
     if input.interior_flag != 0.0 {
@@ -165,9 +245,14 @@ fn shaded_scene(input: VertexOutput, @builtin(front_facing) front: bool) -> @loc
             input, color, front, sunlight.toward_light.xyz, visibility, 1.0, vec3(0.0),
         );
     } else {
-        lit = shade_exterior_material(input, color, front, visibility, vec3(0.0));
+        lit = shade_exterior_material(input, color, front, visibility, vec3(0.0)) + input.interior_light;
+        if sunlight.probe_light.w > 0.0 {
+            let fog = terrain_fog_weight(distance(sunlight.camera_eye.xyz, input.world));
+            lit = mix(lit, sunlight.terrain_fog_color.rgb, fog);
+        }
     }
-    return encode_scene_lighting(lit, bloom_alpha);
+    if input.world.y < input.waterline { discard; }
+    return encode_scene_lighting(parcel_color(input, lit), bloom_alpha);
 }
 
 @vertex
@@ -189,11 +274,23 @@ fn interior_vertex(
 fn shaded_interior(input: VertexOutput) -> @location(0) vec4<f32> {
     let color = textureSample(diffuse, diffuse_sampler, input.uv);
     let light = textureSampleLevel(
-        baked_lot_ao, material_bloom_sampler, input.secondary_uv * authored_material.alpha_test.w, 0.0,
+        material_aux, material_bloom_sampler, input.secondary_uv * authored_material.alpha_test.w, 0.0,
     );
     if color.a < 0.3 { discard; }
     let ambient = authored_material.bloom_and_tint.yzw;
-    return encode_scene_lighting(color.rgb * (light.rgb + light.a * ambient), 0.0);
+    var incident = light.rgb + light.a * ambient;
+    let flash = authored_material.alpha_test.y;
+    var bloom = 0.5 * flash;
+    let response = sunlight.black_light[0];
+    if authored_material.alpha_test.x > 0.0 && response.x > 0.0 {
+        let emission = sunlight.black_light[1];
+        let reflectance = clamp(dot(color.rgb, vec3(response.x)) + response.y, 0.0, 1.0);
+        let strength = reflectance * dot(incident, vec3(response.z));
+        incident = incident * response.w + strength * (emission.yyz - incident * emission.x);
+        bloom += strength;
+    }
+    let rgb = mix(color.rgb * incident, color.rgb, flash);
+    return encode_scene_lighting(parcel_color(input, rgb), clamp(bloom, 0.0, 1.0));
 }
 
 struct FullBrightOutput {
@@ -230,8 +327,11 @@ fn shaded_fullbright(input: FullBrightOutput) -> @location(0) vec4<f32> {
 
 @fragment
 fn shaded_probe(input: VertexOutput, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    if authored_material.alpha_test.z == 3.0 {
+        return encode_scene_lighting(sample_object_color(input).rgb, 0.0);
+    }
     // Cubemap faces use left-handed views, which reverse winding on screen.
-    return shade_scene_material(input, sample_diffuse(input), !front, 1.0, -1.0, 0.0);
+    return shade_scene_material(input, sample_object_color(input), !front, 1.0, -1.0, 0.0);
 }
 
 fn exterior_lighting(lot_normal: vec3<f32>, world_normal: vec3<f32>, visibility: f32) -> vec3<f32> {
@@ -241,21 +341,21 @@ fn exterior_lighting(lot_normal: vec3<f32>, world_normal: vec3<f32>, visibility:
         let ambient = textureSampleLevel(
             exterior_diffuse_cube, exterior_diffuse_sampler, world_normal, 0.0,
         ).rgb * ambient_scale;
-        return ambient + direct * sunlight.sun_color.rgb;
+        return adjusted_probe(ambient) + direct * sunlight.sun_color.rgb;
     }
-    return vec3(0.42 + 0.58 * direct);
+    return vec3(0.42 * sunlight.probe_light.x + 0.58 * direct * sunlight.sun_color.w);
 }
 
 @fragment
 fn shaded_baked_lot(input: VertexOutput, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let albedo = textureSample(diffuse, diffuse_sampler, input.uv);
-    let occlusion = textureSample(baked_lot_ao, diffuse_sampler, input.uv).a;
+    let occlusion = textureSample(material_aux, diffuse_sampler, input.uv).a;
     let face_normal = select(-1.0, 1.0, front) * cross(dpdy(input.world), dpdx(input.world));
     let lot_normal = normalize(select(face_normal, input.normal, dot(input.normal, input.normal) > 0.0001));
     if albedo.a < 0.5 { discard; }
     let world_normal = rotate_y(lot_normal, sunlight.diffuse_probe.yz);
     let lit = albedo.rgb * (0.5 + 0.5 * occlusion) * exterior_lighting(lot_normal, world_normal, 1.0);
-    return encode_scene_lighting(mix(lit, sunlight.terrain_fog_color.rgb, input.terrain_fog), 0.0);
+    return encode_scene_lighting(mix(parcel_color(input, lit), sunlight.terrain_fog_color.rgb, input.terrain_fog), 0.0);
 }
 
 fn terrain_fog_weight(eye_distance: f32) -> f32 {
@@ -307,7 +407,7 @@ fn shaded_baked_terrain_fog(input: VertexOutput, @builtin(front_facing) front: b
     let lit = shade_exterior_material(
         input, sample_diffuse(input), front, light_visibility(input.world), vec3(0.0),
     );
-    return encode_terrain_fog(lit, input.terrain_fog, input.terrain_water_depth, 1.0);
+    return encode_terrain_fog(parcel_color(input, lit), input.terrain_fog, input.terrain_water_depth, 1.0);
 }
 
 @group(3) @binding(0) var terrain_colors: texture_2d_array<f32>;
@@ -547,7 +647,7 @@ fn shaded_terrain_scene(input: VertexOutput, @builtin(front_facing) front: bool)
     // The terrain bloom pipeline multiplies destination alpha by this factor.
     let bloom_alpha = select(1.0, 0.0, terrain.far_world);
     return encode_terrain_fog(
-        lit + terrain.mapped_light, input.terrain_fog, input.terrain_water_depth, bloom_alpha,
+        parcel_color(input, lit + terrain.mapped_light), input.terrain_fog, input.terrain_water_depth, bloom_alpha,
     );
 }
 

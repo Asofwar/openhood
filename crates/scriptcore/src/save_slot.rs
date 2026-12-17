@@ -18,7 +18,7 @@ const SAVE_METADATA_FILE: &str = "Meta.data";
 const MAX_WORLD_MARKER_BYTES: usize = 1024;
 const MAX_HOUSEHOLD_METADATA_BYTES: u32 = 1024 * 1024;
 #[cfg(any(native_stubs, test))]
-const SAVE_OBJECTS_KEY: Tgi = Tgi {
+pub(crate) const SAVE_OBJECTS_KEY: Tgi = Tgi {
     type_id: save_objects::RESOURCE_TYPE,
     group: 0,
     instance: 1,
@@ -83,15 +83,33 @@ impl SavedLotSelection {
 impl IndexedSaveSlot {
     /// Opens the direct world and companion containers and resolves the active world.
     pub(crate) fn open(path: &Path) -> Result<Self> {
+        #[cfg(native_stubs)]
+        let private_revision = crate::save_changes::old_revision(path);
+        #[cfg(not(native_stubs))]
+        let private_revision = false;
         ensure!(
-            path.extension()
-                .is_some_and(|extension| extension.eq_ignore_ascii_case("sims3")),
+            private_revision
+                || path
+                    .extension()
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("sims3")),
             "expected a .sims3 save directory"
         );
         let mut worlds = Vec::new();
         let mut companions = Vec::new();
         let mut marker = None;
         let mut metadata = None;
+        let open_package = |file: &Path| {
+            // A live CurrentGame loader must not hold a FILE_SHARE_READ
+            // mapping on the directory that the next travel save rotates.
+            #[cfg(native_stubs)]
+            if path
+                .file_name()
+                .is_some_and(|n| n.eq_ignore_ascii_case(crate::save_changes::CURRENT))
+            {
+                return Package::from_bytes(fs::read(file)?);
+            }
+            Package::open(file)
+        };
         for entry in fs::read_dir(path).context("open save directory")? {
             let entry = entry.context("list save directory")?;
             let file_type = entry.file_type().context("inspect save directory entry")?;
@@ -118,14 +136,14 @@ impl IndexedSaveSlot {
                 continue;
             };
             if extension.eq_ignore_ascii_case("nhd") {
-                let world = Package::open(&file).context("open save world container")?;
+                let world = open_package(&file).context("open save world container")?;
                 ensure!(!world.entries().is_empty(), "save world container is empty");
                 worlds.push(SlotPackage {
                     path: file,
                     package: Arc::new(world),
                 });
             } else if extension.eq_ignore_ascii_case("package") {
-                let package = Package::open(&file).context("open save companion container")?;
+                let package = open_package(&file).context("open save companion container")?;
                 companions.push(SlotPackage {
                     path: file,
                     package: Arc::new(package),
@@ -184,6 +202,14 @@ impl IndexedSaveSlot {
         Arc::clone(&self.worlds[self.active_world].package)
     }
 
+    #[cfg(native_stubs)]
+    pub(crate) fn game_guid(&self) -> Result<Option<u64>> {
+        match self.active_world_resource(save_metadata::WORLD_FILE_KEY, "saved world header")? {
+            Some(bytes) => Ok(save_metadata::parse_game_guid(&bytes)?),
+            None => Ok(None),
+        }
+    }
+
     #[cfg(any(native_stubs, test))]
     pub(crate) fn active_world_objects(&self) -> Result<Cow<'_, [u8]>> {
         self.active_world_resource(SAVE_OBJECTS_KEY, "saved script object graph")?
@@ -215,26 +241,40 @@ impl IndexedSaveSlot {
     }
 
     pub(crate) fn active_household(&self) -> Result<save_metadata::ActiveHousehold> {
-        let metadata =
-            self.read_household_metadata(|key| key.type_id == save_metadata::RESOURCE_TYPE)?;
-        Ok(metadata.active_household)
+        self.read_metadata(
+            |key| key.type_id == save_metadata::RESOURCE_TYPE,
+            save_metadata::parse_active_household,
+        )
     }
 
     #[cfg(native_stubs)]
     pub(crate) fn household_metadata(&self) -> Result<save_metadata::HouseholdMetadata> {
-        self.read_household_metadata(|key| {
-            *key == Tgi {
-                type_id: save_metadata::RESOURCE_TYPE,
-                group: 0,
-                instance: 1,
-            }
-        })
+        Ok(self.menu_metadata()?.0.household)
     }
 
-    fn read_household_metadata(
+    #[cfg(native_stubs)]
+    pub(crate) fn menu_metadata(&self) -> Result<(save_metadata::MenuMetadata, &Path)> {
+        let info = self.read_metadata(Self::menu_key, save_metadata::parse_menu_metadata)?;
+        Ok((
+            info,
+            self.metadata.as_deref().context("save has no Meta.data")?,
+        ))
+    }
+
+    #[cfg(native_stubs)]
+    fn menu_key(key: &Tgi) -> bool {
+        *key == Tgi {
+            type_id: save_metadata::RESOURCE_TYPE,
+            group: 0,
+            instance: 1,
+        }
+    }
+
+    fn read_metadata<T>(
         &self,
         matches: impl Fn(&Tgi) -> bool,
-    ) -> Result<save_metadata::HouseholdMetadata> {
+        parse: impl FnOnce(&[u8]) -> std::result::Result<T, save_metadata::Error>,
+    ) -> Result<T> {
         let path = self.metadata.as_deref().context("save has no Meta.data")?;
         let package = Package::open(path).context("open save metadata package")?;
         let mut entries = package.entries().iter().filter(|entry| matches(&entry.tgi));
@@ -254,11 +294,20 @@ impl IndexedSaveSlot {
         let bytes = package
             .read(entry)
             .context("read active household metadata")?;
-        save_metadata::parse_household_metadata(&bytes).context("parse active household metadata")
+        parse(&bytes).context("parse active household metadata")
     }
 
     pub(crate) fn active_lot_key(&self, lot_id: u64) -> Option<Tgi> {
         lot_key(self.active_world(), lot_id)
+    }
+
+    #[cfg(native_stubs)]
+    pub(crate) fn companion_packages(
+        &self,
+    ) -> impl Iterator<Item = (std::ffi::OsString, Arc<Package>)> + '_ {
+        self.companions
+            .iter()
+            .filter_map(|item| Some((item.path.file_name()?.to_owned(), Arc::clone(&item.package))))
     }
 
     #[cfg(native_stubs)]
@@ -544,7 +593,22 @@ mod tests {
         write_metadata(2)?;
         assert!(slot.active_household().is_err());
         #[cfg(native_stubs)]
-        assert_eq!(slot.household_metadata()?.active_household, household);
+        {
+            assert_eq!(slot.household_metadata()?.active_household, household);
+            let (menu, path) = slot.menu_metadata()?;
+            assert_eq!(path, meta_path.as_path());
+            assert!(menu.versions.iter().all(String::is_empty));
+            assert!(menu.home_world.is_empty());
+            let mut truncated = PackageWriter::new();
+            truncated.add(
+                Tgi { instance: 1, ..key },
+                &payload[..payload.len() - 1],
+                true,
+            )?;
+            fs::write(&meta_path, truncated.finish()?)?;
+            assert!(slot.household_metadata().is_err());
+            assert_eq!(slot.active_household()?, household);
+        }
         Ok(())
     }
 

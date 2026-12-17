@@ -8,7 +8,39 @@ use oh_dbpf::Tgi;
 mod model;
 pub mod pose;
 pub use crate::clip_ids::clip_instance_from_name;
+#[cfg(native_stubs)]
+pub(crate) use model::with_adjustments;
 pub use model::with_model;
+
+/// Returns the active pool surface in world coordinates, or NaN for a
+/// scene node without a pool clip plane.
+pub type GetPoolSurfaceV1 = extern "system" fn(u64) -> f32;
+pub const GET_POOL_SURFACE_V1: &[u8] = b"oh_sim_pool_surface_v1\0";
+
+/// The CAS compositor's per-frame index uniforms and body slot map.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CasMaterialV1 {
+    pub mode: u32,
+    pub highlight: f32,
+    pub selection: f32,
+    pub pick_slots: [u8; 61],
+    pub reserved: [u8; 3],
+}
+
+pub const CAS_MATERIAL_SYMBOL_V1: &[u8] = b"oh_cas_material_v1\0";
+#[allow(unsafe_code)]
+pub type ReadCasMaterialV1 = unsafe extern "system" fn(u64, u32, *mut CasMaterialV1) -> i32;
+
+/// Queue a SIMO snapshot, finish the lower-resolution levels, or query the queue.
+pub const TCC_BUILD: u32 = 1;
+pub const TCC_GENERATE: u32 = 2;
+pub const TCC_PENDING: u32 = 3;
+pub const SET_CAS_TEXTURES_V1: &[u8] = b"oh_set_cas_textures_v1\0";
+/// The worker must copy the SIMO before returning. The other operations take no bytes.
+#[allow(unsafe_code)]
+pub type CasTexturesV1 = unsafe extern "system" fn(u32, SimKeyV1, *const u8, usize) -> i32;
+pub type SetCasTexturesV1 = extern "system" fn(Option<CasTexturesV1>) -> i32;
 
 /// Key in native type, group and instance order. All zeroes denote no resource.
 #[repr(C)]
@@ -97,6 +129,8 @@ pub struct SimDeltaV1 {
 pub struct SimMeshV1 {
     pub part: SimKeyV1,
     pub category: u32,
+    /// GEOM surface family, in the existing alignment space before diffuse.
+    pub shader: u32,
     pub diffuse: SimKeyV1,
     pub overlay: SimKeyV1,
     pub positions: SimArrayV1<[f32; 3]>,
@@ -188,6 +222,45 @@ pub type VisitSimFrameV3 =
     extern "system" fn(u64, Option<NeedSimModelV1>, Option<SimSinkV3>, *mut c_void) -> i32;
 pub const SYMBOL_V3: &[u8] = b"oh_saved_visit_sim_frame_v3\0";
 
+/// Final parent-local XYZ position after CLIP and BOND, in RIG file order.
+/// This replaces the sampled translation rather than adding a displacement.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct JointTranslationV1 {
+    pub index: u32,
+    pub translation: [f32; 3],
+}
+
+/// V3 placement, model and rotations with independently selected joint positions.
+/// Both arrays belong to the current model handle and expire with the callback.
+#[repr(C)]
+pub struct SimActorV4 {
+    pub base: SimActorV3,
+    pub translations: SimArrayV1<JointTranslationV1>,
+}
+
+/// Receives one borrowed V4 snapshot.
+pub type SimSinkV4 = extern "system" fn(*mut c_void, *const SimActorV4);
+/// Returns the placement count or a negative value on error.
+pub type VisitSimFrameV4 =
+    extern "system" fn(u64, Option<NeedSimModelV1>, Option<SimSinkV4>, *mut c_void) -> i32;
+pub const SYMBOL_V4: &[u8] = b"oh_saved_visit_sim_frame_v4\0";
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn actor_records_extend_the_previous_abi_without_reordering_it() {
+    use std::mem::offset_of;
+    assert_eq!(size_of::<SimActorV2>(), 96);
+    assert_eq!(offset_of!(SimActorV3, base), 0);
+    assert_eq!(offset_of!(SimActorV3, rotations), 96);
+    assert_eq!(size_of::<SimActorV3>(), 112);
+    assert_eq!(offset_of!(SimActorV4, base), 0);
+    assert_eq!(offset_of!(SimActorV4, translations), 112);
+    assert_eq!(size_of::<SimActorV4>(), 128);
+    assert_eq!(offset_of!(JointTranslationV1, translation), 4);
+    assert_eq!(size_of::<JointTranslationV1>(), 16);
+}
+
 /// Private scene fit for one age and species. The field of view is in degrees.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -219,6 +292,55 @@ pub type UiSimSinkV1 = extern "system" fn(*mut c_void, *const SimActorV2, *const
 pub type VisitUiSimFrameV1 =
     extern "system" fn(Option<NeedSimModelV1>, Option<UiSimSinkV1>, *mut c_void) -> i32;
 pub const UI_SIM_SYMBOL_V1: &[u8] = b"oh_visit_ui_sim_frame_v1\0";
+
+/// Interaction-menu head, with the material mask and procedural gaze.
+pub const UI_FRAME_MENU: u32 = 1;
+/// Focus on the animated head without cutting the rest of the mesh.
+pub const UI_FRAME_HEAD: u32 = 2;
+/// Fit the union of the scene model bounds.
+pub const UI_FRAME_ALL: u32 = 3;
+/// Fit the supplied model-space box.
+pub const UI_FRAME_BOUND: u32 = 4;
+
+/// Parameters of one private scene. Mode zero means no framing request.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UiSimViewV2 {
+    pub mode: u32,
+    /// Yaw, pitch and roll in radians.
+    pub angles: [f32; 3],
+    pub zoom: f32,
+    pub bounds: [[f32; 3]; 2],
+}
+
+impl Default for UiSimViewV2 {
+    fn default() -> Self {
+        Self {
+            mode: 0,
+            angles: [0.; 3],
+            zoom: 1.,
+            bounds: [[0.; 3]; 2],
+        }
+    }
+}
+
+/// Complete camera and actor snapshot, including the V1 viewport prefix.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct UiSimSceneV2 {
+    pub head: UiSimHeadV1,
+    pub view: UiSimViewV2,
+}
+
+/// Pointers are borrowed for the duration of this synchronous callback.
+pub type UiSimSinkV2 = extern "system" fn(*mut c_void, *const SimActorV2, *const UiSimSceneV2);
+/// Like V1, including unmasked head, full-model and explicit-bounds views.
+pub type VisitUiSimFrameV2 =
+    extern "system" fn(Option<NeedSimModelV1>, Option<UiSimSinkV2>, *mut c_void) -> i32;
+pub const UI_SIM_SYMBOL_V2: &[u8] = b"oh_visit_ui_sim_frame_v2\0";
+
+pub type ReadLightRigV1 = extern "system" fn(u64) -> u32;
+pub const LIGHT_RIG_SYMBOL_V1: &[u8] = b"oh_object_light_rig_v1\0";
 
 #[cfg(any(native_stubs, test))]
 pub(crate) mod publish;

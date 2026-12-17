@@ -50,6 +50,14 @@ fn slot(name_hash: u32, x: f32) -> StaticSlot {
 }
 
 fn with_shapes(categories: &[i8], run: impl FnOnce(&mut SavedSearchWorld<'_>)) {
+    with_lot(&lot_package(0., [0, 0]), categories, run);
+}
+
+fn with_lot(
+    package: &oh_dbpf::Package,
+    categories: &[i8],
+    run: impl FnOnce(&mut SavedSearchWorld<'_>),
+) {
     let mut fixture = Fixture::on_floor(0);
     let entries: Vec<_> = categories
         .iter()
@@ -57,6 +65,7 @@ fn with_shapes(categories: &[i8], run: impl FnOnce(&mut SavedSearchWorld<'_>)) {
         .collect();
     fixture.leaf(0, &entries);
     let mut target = object(41, [1.75, 5.0, 0.5], Some(0));
+    target.group = 0x77;
     target.slot_resource = Some(TABLE);
     target.catalog = Some(CATALOG);
     let mut objects = NativeObjects::from_saved([
@@ -66,9 +75,8 @@ fn with_shapes(categories: &[i8], run: impl FnOnce(&mut SavedSearchWorld<'_>)) {
     ])
     .unwrap();
     objects.set_slot_enabled(41, APPROACH_SLOT, false);
-    let package = lot_package(0.0, [0, 0]);
     let mut world =
-        SavedSearchWorld::new(&objects, &package, [0x77], None, &|_, _| Some(0.0)).unwrap();
+        SavedSearchWorld::new(&objects, package, [0x77], None, &|_, _| Some(0.0)).unwrap();
     world.portals = vec![(0x77, fixture.lot())].into();
     world.slots.catalogs.borrow_mut().insert(CATALOG, None);
     world
@@ -77,6 +85,241 @@ fn with_shapes(categories: &[i8], run: impl FnOnce(&mut SavedSearchWorld<'_>)) {
         .borrow_mut()
         .insert(TABLE, vec![slot(1, -1.5)]);
     run(&mut world);
+}
+
+fn slot_package(sectors: u8, pool_owner: Option<u64>) -> oh_dbpf::Package {
+    let base = lot_package(0., [0, 0]);
+    let mut writer = oh_dbpf::PackageWriter::new();
+    for entry in base.entries() {
+        let mut data = base.read(entry).unwrap();
+        if entry.tgi == oh_formats::lot::floors::floor_mask_key(0x77) {
+            data.to_mut()[16..20].fill(sectors);
+        }
+        writer.add(entry.tgi, &data, false).unwrap();
+    }
+    if let Some(owner) = pool_owner {
+        let mut deck = [1i32, 2, 2, 2].map(i32::to_le_bytes).concat();
+        deck.extend([9i32; 4].map(i32::to_le_bytes).concat());
+        deck.extend([-1i32; 28].map(i32::to_le_bytes).concat());
+        writer
+            .add(
+                oh_formats::lot::floors::deck_foundation_key(0x77),
+                &deck,
+                false,
+            )
+            .unwrap();
+        let key = Tgi {
+            type_id: managers::POOLS_TYPE,
+            group: 0,
+            instance: 0x77,
+        };
+        let mut bytes = [7u32, 1].map(u32::to_le_bytes).concat();
+        bytes.extend([0; 6]);
+        bytes.extend(owner.to_le_bytes());
+        writer.add(key, &bytes, false).unwrap();
+    }
+    oh_dbpf::Package::from_bytes(writer.finish().unwrap()).unwrap()
+}
+
+#[test]
+fn direct_slot_requires_an_enabled_matching_row_even_for_zero() {
+    with_lot(&slot_package(15, None), &[], |world| {
+        let query =
+            |object, name, path, exit| world.direct_slot(object, name, true, 101, path, exit);
+        assert_eq!(query(99, 1, 0, false), Ok(8));
+        assert_eq!(query(101, 1, 0, false), Ok(8));
+        for (path, exit) in [(0, false), (0x2108, false), (0x2108, true)] {
+            assert_eq!(query(41, 0, path, exit), Ok(8));
+        }
+        world.slots.tables.borrow_mut().insert(
+            TABLE,
+            vec![slot(APPROACH_SLOT, -1.5), slot(0, -1.5), slot(0, 0.25)],
+        );
+        assert_eq!(query(41, APPROACH_SLOT, 0, false), Ok(8));
+        assert_eq!(query(41, 0, 0, false), Ok(0));
+    });
+}
+
+#[test]
+fn arbitrary_point_preserves_blocking_reason_without_slot_lookup() {
+    with_lot(&slot_package(15, None), &[1], |world| {
+        let point = [0.25, 5., 0.5];
+        world.slots.tables.borrow_mut().insert(TABLE, Vec::new());
+        assert_eq!(world.direct_point(41, point, 102, 0), Ok(3));
+        assert_eq!(world.direct_point(41, point, 101, 0), Ok(0));
+        assert_eq!(world.direct_point(900, point, 0, 0), Ok(0));
+        world.filter.options = [OVERRIDE, 0];
+        assert_eq!(world.direct_point(41, point, 0, 0), Ok(0));
+    });
+}
+
+#[test]
+fn direct_slot_preserves_numeric_reasons_filter_and_reference() {
+    let package = slot_package(15, None);
+    for (category, code) in [(1, 3), (12, 4), (9, 6), (10, 7)] {
+        with_lot(&package, &[category], |world| {
+            assert_eq!(world.direct_slot(41, 1, false, 0, 0, false), Ok(code));
+            world.filter.options = [OVERRIDE, u64::MAX];
+            assert_eq!(world.direct_slot(41, 1, false, 0, 0, false), Ok(0));
+        });
+    }
+    with_lot(&package, &[1], |world| {
+        assert_eq!(world.direct_slot(41, 1, true, 101, 0, false), Ok(0));
+        assert_eq!(world.direct_slot(41, 1, true, 102, 0, false), Ok(3));
+        world.filter.options[0] = PASS_THROUGH_OBJECTS;
+        assert_eq!(world.direct_slot(41, 1, false, 0, 0, false), Ok(0));
+    });
+}
+
+#[cfg(native_stubs)]
+#[test]
+fn mounted_direct_slot_uses_real_rows_and_the_independent_people_switch() -> anyhow::Result<()> {
+    use crate::saved_native_reader::{
+        set_human_spatial, slot_obstruction, SavedNativeReader, TEST_WORLD,
+    };
+
+    let _serial = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut chunk = b"RSLT".to_vec();
+    chunk.extend([4u32, 1, 0, 0, 0, 0, 17, 0].map(u32::to_le_bytes).concat());
+    chunk.extend(
+        slot(17, 1.)
+            .matrix
+            .into_iter()
+            .flatten()
+            .flat_map(f32::to_le_bytes),
+    );
+    chunk.extend(0u32.to_le_bytes());
+    let mut bytes = [
+        3,
+        1,
+        0,
+        0,
+        1,
+        1,
+        0,
+        TABLE.type_id,
+        0,
+        44,
+        chunk.len() as u32,
+    ]
+    .map(u32::to_le_bytes)
+    .concat();
+    bytes.extend(chunk);
+    let mut writer = oh_dbpf::PackageWriter::new();
+    writer.add(TABLE, &bytes, true)?;
+    let invalid = Tgi {
+        instance: 10,
+        ..TABLE
+    };
+    writer.add(invalid, b"broken", false)?;
+    let _mount = crate::save_resource_scope::mount_saved_world(
+        oh_dbpf::Package::from_bytes(writer.finish()?)?.into(),
+        None,
+        None,
+    )?;
+    let mut target = object(41, [3., 1., 1.], None);
+    target.slot_resource = Some(TABLE);
+    let mut broken = object(42, [3., 1., 1.], None);
+    broken.slot_resource = Some(invalid);
+    let mut occupant = object(43, [4., 1., 1.], None);
+    occupant.spatial.steering = true;
+    occupant.spatial.steering_kind = 1;
+    occupant.spatial.sim = true;
+    occupant.spatial.query_visible = true;
+    occupant.spatial.physics_visible_for_los = Some(true);
+    occupant.managed_record = Some(0);
+    let reader = SavedNativeReader::mount(
+        NativeObjects::from_saved([target, broken, occupant])?,
+        [],
+        vec![],
+        1,
+        vec![],
+        Default::default(),
+        Some(crate::saved_world_routing::routing_fixture(0, false)),
+    )?;
+    assert_eq!(set_human_spatial(43), 1);
+    for (path, exit) in [(0, false), (0x2108, false), (0x2108, true)] {
+        assert_eq!(slot_obstruction(41, 0, true, [0; 2], 43, path, exit), 8);
+    }
+    let ask = |people, flags, ignored| {
+        slot_obstruction(
+            41,
+            17,
+            people,
+            [OVERRIDE | 0x20000 | flags, 0],
+            ignored,
+            0,
+            false,
+        )
+    };
+    assert_eq!(ask(false, 0, 0), 0);
+    assert_eq!(ask(true, 0, 0), 1);
+    assert_eq!(ask(false, primary::BLOCKED_BY_PEOPLE, 0), 1);
+    assert_eq!(ask(true, 0, 43), 0);
+    assert!(reader.unsupported_calls()?.is_empty());
+    assert_eq!(slot_obstruction(42, 17, false, [0; 2], 0, 0, false), 8);
+    assert_eq!(
+        reader.unsupported_calls()?["RouteManager_IsSlotUnobstructed"],
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn direct_slot_needs_a_floor_sector_before_the_pool_owner_exemption() {
+    for (mask, owner, expected) in [(7, 41, 8), (8, 41, 0), (8, 42, 3)] {
+        with_lot(&slot_package(mask, Some(owner)), &[1], |world| {
+            world.lots[0].deck.cache_kind(9, Some(3));
+            assert_eq!(world.direct_slot(41, 1, false, 0, 0, false), Ok(expected));
+            world.filter.options[0] = primary::DISABLE_PLANNING_AS_PEDESTRIAN;
+            let in_pool = if expected == 0 { 0 } else { 8 };
+            assert_eq!(world.direct_slot(41, 1, false, 0, 0, false), Ok(in_pool));
+        });
+    }
+    with_lot(&slot_package(15, None), &[], |world| {
+        world.filter.options[0] = OVERRIDE;
+        for (offset, expected) in [(0.25, 8), (0.5, 0), (-1.75, 0)] {
+            world
+                .slots
+                .tables
+                .borrow_mut()
+                .insert(TABLE, vec![slot(1, offset)]);
+            assert_eq!(world.direct_slot(41, 1, false, 0, 0, false), Ok(expected));
+        }
+    });
+}
+
+#[test]
+fn direct_slot_checks_the_chosen_end_after_portal_alignment() {
+    use crate::route_search::planner::{
+        portal_cost::{PortalObject, PortalVariant},
+        portal_search::NodePoint,
+    };
+    with_lot(&slot_package(8, None), &[], |world| {
+        let end = |x| NodePoint {
+            x,
+            z: 0.5,
+            level: 0,
+        };
+        let portal = PortalObject {
+            owner: 41,
+            ends: [end(0.25), end(1.5)],
+            permissions: 2,
+            variants: vec![PortalVariant {
+                mask: 0x108,
+                points: [end(0.25), end(1.5), end(1.5), end(0.75)],
+            }],
+            ..Default::default()
+        };
+        let tables = &mut std::sync::Arc::get_mut(&mut world.portals).unwrap()[0].1;
+        tables.connectivity.portal_list = vec![portal.into()];
+        world.filter.options[0] = OVERRIDE;
+        assert_eq!(world.direct_slot(41, 1, false, 0, 0, true), Ok(0));
+        assert_eq!(world.direct_slot(41, 1, false, 0, 0x2108, false), Ok(0));
+        assert_eq!(world.direct_slot(41, 1, false, 0, 0x2108, true), Ok(8));
+    });
 }
 
 #[test]

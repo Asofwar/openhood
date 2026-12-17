@@ -6,12 +6,19 @@ use glam::{Mat4, Vec3};
 use std::{collections::BTreeMap, ops::Range};
 use wgpu::{util::DeviceExt, *};
 
+pub(super) mod models;
+mod mosaic;
+pub use models::{ParticleModel, ParticleModelDraw};
+
 type TextureKey = (u32, u32, u64);
 type StripVertex = ([f32; 3], [f32; 4]);
+type Batch<T> = (TextureKey, (T, i32), Range<u32>);
 
 /// One live Swarm sprite in the coordinate frame of the lot camera.
 pub struct ParticleSprite {
     pub key: (u32, u32, u64),
+    /// Adjacent sprites with different Swarm batch IDs require separate draws.
+    pub batch_id: i32,
     pub position: [f32; 3],
     pub size: [f32; 2],
     pub rotation: f32,
@@ -110,29 +117,41 @@ impl ParticleSprite {
 
 /// Prepared GPU draws for the particle layer of the main color pass.
 pub struct ParticlePass {
+    mosaic: mosaic::Pass,
+    models: models::Models,
     alpha: RenderPipeline,
     additive: RenderPipeline,
     layout: BindGroupLayout,
     sampler: Sampler,
     images: BTreeMap<TextureKey, BindGroup>,
     vertices: Option<Buffer>,
-    batches: Vec<(TextureKey, bool, Range<u32>)>,
+    batches: Vec<Batch<bool>>,
+    masks: Vec<Batch<u64>>,
+}
+
+fn append_batch<T: Eq>(
+    batches: &mut Vec<Batch<T>>,
+    texture: TextureKey,
+    state: (T, i32),
+    vertices: Range<u32>,
+) {
+    match batches.last_mut() {
+        Some((key, previous, range)) if *key == texture && *previous == state => {
+            range.end = vertices.end;
+        }
+        _ => batches.push((texture, state, vertices)),
+    }
 }
 
 impl ParticlePass {
-    /// Both blend equations use the same textures, light and depth test.
-    pub fn new(device: &Device) -> Self {
-        let shader = device.create_shader_module(ShaderModuleDescriptor {
-            label: Some("Swarm particle sprite"),
-            source: ShaderSource::Wgsl(include_str!("particles.wgsl").into()),
-        });
+    pub(in crate::preview::gpu) fn atlas_layout(device: &Device) -> BindGroupLayout {
         let entry = |binding, ty| BindGroupLayoutEntry {
             binding,
             visibility: ShaderStages::FRAGMENT,
             ty,
             count: None,
         };
-        let layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+        device.create_bind_group_layout(&BindGroupLayoutDescriptor {
             label: Some("Swarm atlas bindings"),
             entries: &[
                 entry(
@@ -145,6 +164,25 @@ impl ParticlePass {
                 ),
                 entry(1, BindingType::Sampler(SamplerBindingType::Filtering)),
             ],
+        })
+    }
+
+    pub(in crate::preview::gpu) fn vertex_layout() -> VertexBufferLayout<'static> {
+        const ATTRIBUTES: [VertexAttribute; 4] =
+            vertex_attr_array![0 => Float32x4, 1 => Float32x2, 2 => Float32x4, 3 => Float32x4];
+        VertexBufferLayout {
+            array_stride: std::mem::size_of::<Vertex>() as u64,
+            step_mode: VertexStepMode::Vertex,
+            attributes: &ATTRIBUTES,
+        }
+    }
+
+    /// Both blend equations use the same textures, light and depth test.
+    pub fn new(device: &Device) -> Self {
+        let layout = Self::atlas_layout(device);
+        let shader = device.create_shader_module(ShaderModuleDescriptor {
+            label: Some("Swarm particle sprite"),
+            source: ShaderSource::Wgsl(include_str!("particles.wgsl").into()),
         });
         let shared = device.create_pipeline_layout(&PipelineLayoutDescriptor {
             label: Some("Swarm particle layout"),
@@ -164,13 +202,7 @@ impl ParticlePass {
                     module: &shader,
                     entry_point: Some("vertex"),
                     compilation_options: Default::default(),
-                    buffers: &[Some(VertexBufferLayout {
-                        array_stride: std::mem::size_of::<Vertex>() as u64,
-                        step_mode: VertexStepMode::Vertex,
-                        attributes: &vertex_attr_array![
-                            0 => Float32x4, 1 => Float32x2, 2 => Float32x4, 3 => Float32x4
-                        ],
-                    })],
+                    buffers: &[Some(Self::vertex_layout())],
                 },
                 primitive: PrimitiveState::default(),
                 depth_stencil: Some(DepthStencilState {
@@ -205,6 +237,8 @@ impl ParticlePass {
             ..Default::default()
         });
         Self {
+            mosaic: mosaic::Pass::default(),
+            models: models::Models::default(),
             alpha: pipeline("Swarm alpha particles", BlendFactor::OneMinusSrcAlpha),
             additive: pipeline("Swarm additive particles", BlendFactor::One),
             layout,
@@ -212,6 +246,7 @@ impl ParticlePass {
             images: BTreeMap::new(),
             vertices: None,
             batches: Vec::new(),
+            masks: Vec::new(),
         }
     }
 
@@ -224,9 +259,23 @@ impl ParticlePass {
         sprites: &[ParticleSprite],
         images: &BTreeMap<TextureKey, PreparedTexture>,
     ) -> Result<()> {
+        self.prepare_with_masks(device, queue, camera, sprites, &[], images)
+    }
+
+    /// Pick-only sprites share the atlas cache but retain their full scene owner.
+    pub fn prepare_with_masks(
+        &mut self,
+        device: &Device,
+        queue: &Queue,
+        camera: &CameraView,
+        sprites: &[ParticleSprite],
+        masks: &[(u64, ParticleSprite)],
+        images: &BTreeMap<TextureKey, PreparedTexture>,
+    ) -> Result<()> {
         self.batches.clear();
+        self.masks.clear();
         self.images.retain(|key, _| images.contains_key(key));
-        if sprites.is_empty() {
+        if sprites.is_empty() && masks.is_empty() {
             return Ok(());
         }
         let matrix = Mat4::from_cols_array_2d(&camera.matrix);
@@ -236,7 +285,11 @@ impl ParticlePass {
             stretch: 0.,
         };
         let mut vertices = Vec::new();
-        for sprite in sprites {
+        for (sprite, owner) in sprites
+            .iter()
+            .map(|s| (s, None))
+            .chain(masks.iter().map(|(id, s)| (s, Some(*id))))
+        {
             let image = images
                 .get(&sprite.key)
                 .context("particle image is missing")?;
@@ -267,15 +320,28 @@ impl ParticlePass {
                 }));
             }
             let first = u32::try_from(vertices.len())?;
-            vertices.extend(sprite.vertices(matrix, &camera_basis));
+            // The pick shader needs the lot-space position for ray intersection.
+            let transform = if owner.is_some() {
+                Mat4::IDENTITY
+            } else {
+                matrix
+            };
+            vertices.extend(sprite.vertices(transform, &camera_basis));
             let end = u32::try_from(vertices.len())?;
-            match self.batches.last_mut() {
-                Some((key, additive, range))
-                    if *key == sprite.key && *additive == sprite.additive =>
-                {
-                    range.end = end
-                }
-                _ => self.batches.push((sprite.key, sprite.additive, first..end)),
+            if let Some(owner) = owner {
+                append_batch(
+                    &mut self.masks,
+                    sprite.key,
+                    (owner, sprite.batch_id),
+                    first..end,
+                );
+            } else {
+                append_batch(
+                    &mut self.batches,
+                    sprite.key,
+                    (sprite.additive, sprite.batch_id),
+                    first..end,
+                );
             }
         }
         let bytes = bytemuck::cast_slice(&vertices);
@@ -295,6 +361,30 @@ impl ParticlePass {
         Ok(())
     }
 
+    pub(in crate::preview::gpu) fn draw_masks(
+        &self,
+        pass: &mut RenderPass<'_>,
+        pipeline: &RenderPipeline,
+        mut register: impl FnMut(u64) -> Result<Range<u32>>,
+    ) -> Result<()> {
+        if self.masks.is_empty() {
+            return Ok(());
+        }
+        pass.set_pipeline(pipeline);
+        pass.set_vertex_buffer(
+            0,
+            self.vertices
+                .as_ref()
+                .context("missing particle masks")?
+                .slice(..),
+        );
+        for (key, (owner, _), range) in &self.masks {
+            pass.set_bind_group(1, &self.images[key], &[]);
+            pass.draw(range.clone(), register(*owner)?);
+        }
+        Ok(())
+    }
+
     pub(super) fn draw(&self, pass: &mut RenderPass<'_>) {
         if self.batches.is_empty() {
             return;
@@ -304,7 +394,7 @@ impl ParticlePass {
             0,
             self.vertices.as_ref().expect("prepared vertices").slice(..),
         );
-        for (key, additive, range) in &self.batches {
+        for (key, (additive, _), range) in &self.batches {
             pass.set_pipeline(if *additive {
                 &self.additive
             } else {
@@ -320,6 +410,24 @@ impl ParticlePass {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sprite_batches_require_the_same_discriminator_and_draw_state() {
+        let mut batches = Vec::new();
+        let texture = (0, 0, 7);
+        for (i, state) in [(false, 2), (false, 2), (false, 3), (true, 3), (false, 2)]
+            .into_iter()
+            .enumerate()
+        {
+            let start = i as u32 * 6;
+            append_batch(&mut batches, texture, state, start..start + 6);
+        }
+        assert_eq!(batches.len(), 4);
+        assert_eq!(batches[0], (texture, (false, 2), 0..12));
+        assert_eq!(batches[1], (texture, (false, 3), 12..18));
+        assert_eq!(batches[2], (texture, (true, 3), 18..24));
+        assert_eq!(batches[3], (texture, (false, 2), 24..30));
+    }
 
     #[test]
     fn particle_camera_axes_do_not_rotate_with_projection_offset() -> Result<()> {
@@ -345,6 +453,7 @@ mod tests {
         ];
         let sprite = ParticleSprite {
             key: (0, 0, 1),
+            batch_id: -1,
             position: [0.; 3],
             size: [0.; 2],
             rotation: 0.,

@@ -12,7 +12,18 @@ pub(crate) const VALIDATION: Tgi = Tgi {
 };
 
 pub(crate) fn is_image(key: Tgi) -> bool {
-    key.group == 0 && key.type_id & !3 == FIRST_IMAGE
+    matches!(
+        key.type_id & !3,
+        FIRST_IMAGE
+            | 0x0580_a2cc
+            | 0xd84e_7fc4
+            | 0x4638_d6d0
+            | 0x56fe_4680
+            | 0x85aa_4520
+            | 0x0e99_21f0
+            | 0x7aed_2fc0
+            | 0x7461_adb0
+    )
 }
 
 /// The description uses household_id. Each target already has an explicit
@@ -46,13 +57,42 @@ pub(crate) fn reset() {
 
 /// The mounted world selects the original package for validated images.
 /// Other keys refer to images generated in the world itself.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Index {
     valid: HashSet<Tgi>,
     evicted: HashSet<Tgi>,
+    revisions: std::collections::HashMap<Tgi, u64>,
 }
 
 impl Index {
+    /// Entries not owned by the household thumbnail service, and any
+    /// trailing data, remain byte-for-byte identical to the saved index.
+    pub(crate) fn updated_validation(&self, data: &[u8]) -> Option<Vec<u8>> {
+        if self.revisions.is_empty() || data.get(..4)? != 0x100u32.to_le_bytes() {
+            return None;
+        }
+        let count = u32::from_le_bytes(data.get(4..8)?.try_into().ok()?) as usize;
+        let records = data[8..].get(..count.checked_mul(16)?)?;
+        let mut out = data[..8].to_vec();
+        for record in records.chunks_exact(16) {
+            let key = Tgi {
+                type_id: u32::from_le_bytes(record[..4].try_into().ok()?),
+                group: u32::from_le_bytes(record[4..8].try_into().ok()?),
+                instance: u64::from_le_bytes(record[8..].try_into().ok()?),
+            };
+            if !is_image(key) || self.valid.contains(&key) {
+                out.extend(record);
+            }
+        }
+        let kept = u32::try_from((out.len() - 8) / 16).ok()?;
+        if kept as usize == count {
+            return None;
+        }
+        out[4..8].copy_from_slice(&kept.to_le_bytes());
+        out.extend(&data[8 + records.len()..]);
+        Some(out)
+    }
+
     pub(crate) fn parse(bytes: &[u8]) -> Option<Self> {
         let [version, count] = [
             u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?),
@@ -79,8 +119,28 @@ impl Index {
     /// A validated copy loses its validation first. Only a key that was
     /// already unvalidated selects the writable world database for deletion.
     pub(crate) fn invalidate(&mut self, key: Tgi) -> bool {
-        self.evicted.insert(key);
+        self.expire(key);
         !self.valid.remove(&key)
+    }
+
+    pub(crate) fn revision(&self, key: Tgi) -> u64 {
+        self.revisions.get(&key).copied().unwrap_or_default()
+    }
+
+    pub(crate) fn publish(&mut self, key: Tgi, revision: u64) -> bool {
+        if self.revision(key) != revision {
+            return false;
+        }
+        self.revisions.insert(key, revision.wrapping_add(1));
+        self.valid.remove(&key);
+        self.evicted.remove(&key);
+        true
+    }
+
+    pub(crate) fn expire(&mut self, key: Tgi) {
+        self.revisions
+            .insert(key, self.revision(key).wrapping_add(1));
+        self.evicted.insert(key);
     }
 
     pub(crate) fn evicted(&self, key: &Tgi) -> bool {
@@ -110,6 +170,20 @@ mod tests {
         assert_eq!(targets(true, 0, 0, 15).len(), 4);
         assert!(targets(false, 12, cache, 15).is_empty());
         assert!(targets(true, 12, cache, !15).is_empty());
+    }
+
+    #[test]
+    fn stale_render_cannot_restore_an_evicted_image() {
+        let key = targets(true, 2, 3, 1)[0];
+        let mut index = Index::default();
+        let old = index.revision(key);
+        index.expire(key);
+        assert!(!index.publish(key, old));
+        assert!(index.evicted(&key));
+        let new = index.revision(key);
+        assert!(index.publish(key, new));
+        assert!(!index.evicted(&key));
+        assert!(!index.publish(key, new));
     }
 
     #[test]

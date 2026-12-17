@@ -15,7 +15,7 @@ use callbacks::Callback;
 
 /// Geometry crosses the DLL boundary under an opaque, nonzero cache handle.
 /// The placement handle and GUID stay unchanged when the outfit changes.
-pub(super) fn next_frame_handle() -> u32 {
+pub(crate) fn next_frame_handle() -> u32 {
     static NEXT: AtomicU32 = AtomicU32::new(1);
     NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
         .expect("Sim frame handle space exhausted")
@@ -25,6 +25,23 @@ pub(super) fn next_frame_handle() -> u32 {
 pub(super) struct Replacement {
     result: Arc<OnceLock<State>>,
     callback: Option<Callback>,
+}
+
+/// A completed delayed request may still own its old scene model until
+/// the script accepts it. This does not keep the request queue busy.
+pub(crate) fn service_pending() -> bool {
+    let models = MODELS.lock().unwrap_or_else(PoisonError::into_inner);
+    models.as_ref().is_some_and(|registry| {
+        registry
+            .nodes
+            .values()
+            .any(|node| matches!(node, State::Building))
+            || registry
+                .delayed
+                .values()
+                .chain(registry.activating.values())
+                .any(|next| next.result.get().is_none())
+    })
 }
 
 impl Replacement {
@@ -41,6 +58,35 @@ impl Replacement {
         if let Some(callback) = self.callback.take() {
             callback.ready(owner, guid);
         }
+    }
+}
+
+/// Install an already assembled model without opening a SIMO or dispatching
+/// an outfit job. A delayed assignment is ready on its first simulation tick.
+pub(crate) fn install(
+    owner: u32,
+    guid: u64,
+    model: Option<Arc<super::Model>>,
+    deferred: bool,
+    callback: Option<Callback>,
+) {
+    let mut models = MODELS.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(registry) = models.as_mut().filter(|r| r.owner == owner) else {
+        return;
+    };
+    let state = model.map_or(State::Failed, State::Built);
+    let node = registry.nodes.entry(guid).or_insert(State::Failed);
+    if deferred {
+        registry.delayed.insert(
+            guid,
+            Replacement {
+                result: Arc::new(OnceLock::from(state)),
+                callback,
+            },
+        );
+    } else {
+        registry.activating.remove(&guid);
+        *node = state;
     }
 }
 

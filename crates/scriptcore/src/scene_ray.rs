@@ -37,7 +37,7 @@ impl Ray {
         })
     }
 
-    fn in_frame(self, (origin, heading): ([f32; 3], f32)) -> Self {
+    pub(crate) fn in_frame(self, (origin, heading): ([f32; 3], f32)) -> Self {
         let (sin, cos) = heading.sin_cos();
         // Inverse of the lot frame: world = origin + (cos·x + sin·z, y, −sin·x + cos·z).
         let to_local = |[x, y, z]: [f32; 3]| [cos * x - sin * z, y, sin * x + cos * z];
@@ -161,6 +161,30 @@ pub(crate) fn terrain_hit(ray: Ray, terrain: &impl Terrain) -> Option<f32> {
 /// meeting at its centre; a triangle counts only where the lot has a floor
 /// on that part and level.
 pub(crate) fn lot_hit(ray: Ray, lot: &impl FloorLot) -> Option<f32> {
+    lot_intersection(ray, lot, true, |_, _, _, _| true)
+}
+
+/// A physical sight ray starting on a floor can still meet a higher floor.
+pub(crate) fn lot_hit_ahead(ray: Ray, lot: &impl FloorLot) -> Option<f32> {
+    lot_intersection(ray, lot, false, |_, _, _, _| true)
+}
+
+/// Reject individual intersections without stopping the ray at the
+/// rejected tile. The point supplied to the filter is lot-local.
+pub(crate) fn lot_hit_where(
+    ray: Ray,
+    lot: &impl FloorLot,
+    accept: impl FnMut(i32, [i32; 2], u8, [f32; 3]) -> bool,
+) -> Option<f32> {
+    lot_intersection(ray, lot, true, accept)
+}
+
+fn lot_intersection(
+    ray: Ray,
+    lot: &impl FloorLot,
+    include_origin: bool,
+    mut accept: impl FnMut(i32, [i32; 2], u8, [f32; 3]) -> bool,
+) -> Option<f32> {
     let local = ray.in_frame(lot.frame());
     let [width, depth] = lot.dimensions();
     let [low, high] = lot.levels();
@@ -187,7 +211,11 @@ pub(crate) fn lot_hit(ray: Ray, lot: &impl FloorLot) -> Option<f32> {
                 let Some(t) = triangle_hit(local, [m, edge[0], edge[1]]) else {
                     continue;
                 };
-                if nearest.is_none_or_greater(t) && lot.has_floor(level, [x, z], sector) {
+                if (include_origin || t > 0.)
+                    && nearest.is_none_or_greater(t)
+                    && lot.has_floor(level, [x, z], sector)
+                    && accept(level, [x, z], sector, local.at(t))
+                {
                     nearest = Some(t);
                 }
             }
@@ -254,7 +282,7 @@ pub(crate) fn wall_hit<'a>(
 }
 
 /// Slab test of the segment against the wall's box, in the box's own axes.
-fn box_hit(from: [f32; 3], to: [f32; 3], wall: &WallBox) -> Option<f32> {
+pub(crate) fn box_hit(from: [f32; 3], to: [f32; 3], wall: &WallBox) -> Option<f32> {
     let along = [wall.b[0] - wall.a[0], wall.b[1] - wall.a[1]];
     let length = (along[0] * along[0] + along[1] * along[1]).sqrt();
     if !(length > 0. && wall.top > wall.bottom) {
@@ -451,6 +479,19 @@ mod tests {
 
     fn down_at(x: f32, z: f32) -> Ray {
         Ray::view([x, 50., z], [x, 0., z]).unwrap()
+    }
+
+    #[test]
+    fn standing_on_a_floor_does_not_hide_a_ceiling_from_a_sight_ray() {
+        let lot = Lot {
+            origin: [0.; 3],
+            heading: 0.,
+            floors: vec![0., 3.],
+            parts: vec![(1, [0, 0], 1)],
+        };
+        let ray = Ray::view([0.5, 0., 0.25], [0.5, 30., 0.25]).unwrap();
+        assert_eq!(lot_hit(ray, &lot), Some(0.));
+        assert_eq!(lot_hit_ahead(ray, &lot), Some(3.));
     }
 
     #[test]

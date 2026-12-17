@@ -344,7 +344,7 @@ fn scene_manager_draws_its_scene_separately_and_keeps_its_children() -> Result<(
     assert!(events.borrow().contains(&load_event(LOAD_EVENT, scene)));
     registry.windows.get_mut(&scene).unwrap().scene = Some(Box::new(scene::Scene {
         objects: vec![0x1_0000_0001, 5],
-        head: None,
+        view: Default::default(),
     }));
     assert!(head_windows(&registry).is_empty());
     registry
@@ -354,7 +354,8 @@ fn scene_manager_draws_its_scene_separately_and_keeps_its_children() -> Result<(
         .scene
         .as_mut()
         .unwrap()
-        .head = Some([-2., 3.]);
+        .view
+        .mode = crate::sim_frame::UI_FRAME_MENU;
     let frame = snapshot(&registry).unwrap();
     assert_eq!(frame.len(), 2);
     assert_eq!(frame[0].window.handle, scene);

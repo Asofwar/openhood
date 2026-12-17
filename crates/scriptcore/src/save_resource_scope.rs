@@ -9,6 +9,9 @@ use oh_formats::{saved_outfits, types};
 
 use crate::{sky_time::SkyTimes, world_name::WorldIdentity};
 
+#[cfg(native_stubs)]
+pub(crate) mod pictures;
+
 #[derive(Clone)]
 enum Resource {
     Bytes(Arc<[u8]>),
@@ -21,12 +24,17 @@ struct SavedWorld {
     #[cfg(native_stubs)]
     household_thumbnails: crate::household_thumbnails::Index,
     photos: HashMap<Tgi, Resource>,
+    imported: HashMap<Tgi, Resource>,
+    #[cfg(native_stubs)]
+    companions: Arc<std::sync::RwLock<crate::download_content::travel::Companions>>,
     identity: Option<WorldIdentity>,
     sky_times: Option<SkyTimes>,
     /// File name of the package the world was read from, as TS3W's resource
     /// manager names it (`Package::vt+0x28` without its directory).
     #[cfg_attr(not(native_stubs), allow(dead_code))]
     file_name: Option<String>,
+    #[cfg(native_stubs)]
+    name_key: Option<Arc<[u16]>>,
     /// The Sim service starts with restored outfits and owns new CAS entries.
     outfits: Arc<OnceLock<Mutex<OutfitTable>>>,
 }
@@ -55,7 +63,7 @@ impl Drop for SavedWorldMount {
 
 #[cfg(native_stubs)]
 impl SavedWorldMount {
-    /// Retain only indexed memory photographs. Decoding runs on first access.
+    /// Retain travel resources by key. Decoding runs on first access.
     pub(crate) fn add_travel_photos(&self, package: Arc<Package>) -> Result<()> {
         let mut mounted = SAVED_WORLD
             .lock()
@@ -64,7 +72,9 @@ impl SavedWorldMount {
             .as_mut()
             .context("no active world for travel photos")?;
         for (index, entry) in package.entries().iter().enumerate() {
-            if crate::photo_resource::is_photo(&entry.tgi)
+            if (crate::photo_resource::is_photo(&entry.tgi)
+                || crate::recording::is_video(&entry.tgi)
+                || crate::sculpture::is_sculpture(&entry.tgi))
                 && entry.has_stream()
                 && !world.entries.contains_key(&entry.tgi)
             {
@@ -108,9 +118,14 @@ pub(crate) fn mount_saved_world(
             #[cfg(native_stubs)]
             household_thumbnails,
             photos: HashMap::new(),
+            imported: HashMap::new(),
+            #[cfg(native_stubs)]
+            companions: Arc::default(),
             identity,
             sky_times,
             file_name: None,
+            #[cfg(native_stubs)]
+            name_key: None,
             outfits: Arc::default(),
         });
     }
@@ -119,7 +134,7 @@ pub(crate) fn mount_saved_world(
 
 /// Update only the in-memory index. Held images and the package stay intact.
 #[cfg(native_stubs)]
-pub(crate) fn invalidate_household_images(package: &Arc<Package>, keys: &[Tgi]) {
+pub(crate) fn invalidate_images(package: &Arc<Package>, keys: &[Tgi], expire: bool) {
     let mut mounted = SAVED_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
     let Some(world) = mounted
         .as_mut()
@@ -128,21 +143,58 @@ pub(crate) fn invalidate_household_images(package: &Arc<Package>, keys: &[Tgi]) 
         return;
     };
     for &key in keys {
-        if crate::household_thumbnails::is_image(key) && world.household_thumbnails.invalidate(key)
-        {
+        if expire {
+            world.household_thumbnails.expire(key);
+        } else if world.household_thumbnails.invalidate(key) {
             world.entries.remove(&key);
+            world.imported.remove(&key);
         }
     }
 }
 
 #[cfg(native_stubs)]
+pub(crate) fn thumbnail_revision(owner: &Arc<Package>, key: Tgi) -> Option<u64> {
+    SAVED_WORLD
+        .lock()
+        .ok()?
+        .as_ref()
+        .filter(|world| Arc::ptr_eq(&world.package, owner))
+        .map(|world| world.household_thumbnails.revision(key))
+}
+
+#[cfg(native_stubs)]
+pub(crate) fn publish_thumbnail(
+    owner: &Arc<Package>,
+    key: Tgi,
+    revision: u64,
+    data: Vec<u8>,
+) -> bool {
+    let mut mount = SAVED_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(world) = mount.as_mut().filter(|w| Arc::ptr_eq(owner, &w.package)) else {
+        return false;
+    };
+    if data.is_empty() || !world.household_thumbnails.publish(key, revision) {
+        return false;
+    }
+    world.entries.remove(&key);
+    world.imported.insert(key, Resource::Bytes(data.into()));
+    true
+}
+
+#[cfg(native_stubs)]
 pub(crate) fn household_image_evicted(key: Tgi) -> bool {
-    crate::household_thumbnails::is_image(key)
-        && SAVED_WORLD
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-            .is_some_and(|world| world.household_thumbnails.evicted(&key))
+    SAVED_WORLD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .is_some_and(|world| world.household_thumbnails.evicted(&key))
+}
+
+#[cfg(native_stubs)]
+pub(crate) fn companions(
+) -> Option<Arc<std::sync::RwLock<crate::download_content::travel::Companions>>> {
+    let guard = SAVED_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    guard.as_ref().map(|w| Arc::clone(&w.companions))
 }
 
 /// Records the file name of the mounted world package.
@@ -152,6 +204,19 @@ pub(crate) fn set_file_name(name: Option<String>) {
     if let Some(world) = mounted.as_mut() {
         world.file_name = name;
     }
+}
+
+#[cfg(native_stubs)]
+pub(crate) fn set_world_name_key(key: Option<Arc<[u16]>>) {
+    let mut mounted = SAVED_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(world) = mounted.as_mut() {
+        world.name_key = key;
+    }
+}
+
+#[cfg(native_stubs)]
+pub(crate) fn world_name_key() -> Option<Arc<[u16]>> {
+    SAVED_WORLD.lock().ok()?.as_ref()?.name_key.clone()
 }
 
 /// The file name of the mounted world package, if known.
@@ -186,9 +251,11 @@ pub(crate) fn sky_times() -> Option<SkyTimes> {
 /// Checks whether a precise key exists in the mounted save world.
 pub(crate) fn contains(key: &Tgi) -> bool {
     SAVED_WORLD.lock().is_ok_and(|mounted| {
-        mounted
-            .as_ref()
-            .is_some_and(|world| world.entries.contains_key(key) || world.photos.contains_key(key))
+        mounted.as_ref().is_some_and(|world| {
+            world.entries.contains_key(key)
+                || world.imported.contains_key(key)
+                || world.photos.contains_key(key)
+        })
     }) || saved_outfit(key).is_some()
 }
 
@@ -225,6 +292,53 @@ fn with_outfits<R>(read: impl FnOnce(&mut OutfitTable, &Arc<Package>) -> R) -> O
     });
     let mut entries = cache.lock().unwrap_or_else(PoisonError::into_inner);
     Some(read(&mut entries, &package))
+}
+
+/// Publish one remapped set into the world that owns the initiating script.
+/// Never expose half an import to a concurrent resource lookup.
+#[cfg(native_stubs)]
+pub(crate) fn import_resources(
+    owner: &Arc<Package>,
+    records: std::collections::BTreeMap<Tgi, Vec<u8>>,
+) -> Result<()> {
+    if records.is_empty() {
+        return Ok(());
+    }
+    with_outfits(|outfits, package| {
+        let mut mount = SAVED_WORLD
+            .lock()
+            .map_err(|_| anyhow!("saved world mount lock is poisoned"))?;
+        let world = mount.as_mut().context("import world was unloaded")?;
+        ensure!(
+            Arc::ptr_eq(owner, &world.package) && Arc::ptr_eq(owner, package),
+            "stale content import"
+        );
+        for key in records.keys() {
+            ensure!(
+                !world.entries.contains_key(key)
+                    && !world.imported.contains_key(key)
+                    && !world.photos.contains_key(key)
+                    && !outfits.contains_key(key),
+                "content key collision"
+            );
+        }
+        for (key, data) in records {
+            let bytes: Arc<[u8]> = Arc::from(data);
+            if key.type_id == types::SIMO {
+                outfits.insert(
+                    key,
+                    CachedOutfit {
+                        bytes,
+                        references: 0,
+                    },
+                );
+            } else {
+                world.imported.insert(key, Resource::Bytes(bytes));
+            }
+        }
+        Ok(())
+    })
+    .context("no active world for imported resources")?
 }
 
 /// Keep dynamic keys disjoint from the package, restored outfits and other builders.
@@ -321,6 +435,7 @@ pub(crate) fn keys_of_type(type_id: u32) -> Vec<Tgi> {
                     .entries
                     .keys()
                     .chain(world.photos.keys())
+                    .chain(world.imported.keys())
                     .filter(|key| key.type_id == type_id)
                     .copied()
                     .collect()
@@ -340,6 +455,190 @@ pub(crate) fn active_package() -> Result<Option<Arc<Package>>> {
         .lock()
         .map_err(|_| anyhow!("saved world mount lock is poisoned"))?;
     Ok(mounted.as_ref().map(|world| Arc::clone(&world.package)))
+}
+
+#[cfg(native_stubs)]
+pub(crate) struct Changes {
+    pub(crate) resources: std::collections::BTreeMap<Tgi, Vec<u8>>,
+    pub(crate) omitted: std::collections::BTreeSet<Tgi>,
+    pub(crate) photos: std::collections::BTreeMap<Tgi, Option<Arc<[u8]>>>,
+}
+
+/// Capture cached changes without holding the mount across a DBPF decode.
+#[cfg(native_stubs)]
+pub(crate) fn changes(owner: &Arc<Package>) -> Result<Changes> {
+    let (mut state, imported, outfits, thumbnails) = {
+        let mount = SAVED_WORLD
+            .lock()
+            .map_err(|_| anyhow!("saved world lock poisoned"))?;
+        let world = mount
+            .as_ref()
+            .filter(|w| Arc::ptr_eq(owner, &w.package))
+            .context("stale package snapshot")?;
+        let state = Changes {
+            resources: Default::default(),
+            omitted: owner
+                .entries()
+                .iter()
+                .filter_map(|entry| {
+                    (!world.entries.contains_key(&entry.tgi) && entry.has_stream())
+                        .then_some(entry.tgi)
+                })
+                .collect(),
+            photos: world
+                .photos
+                .iter()
+                .map(|(&key, resource)| {
+                    let data = match resource {
+                        Resource::Bytes(bytes) => Some(Arc::clone(bytes)),
+                        // A retained DBPF entry is copied directly by the companion writer.
+                        Resource::Entry(_, _) => None,
+                    };
+                    (key, data)
+                })
+                .chain(
+                    world
+                        .entries
+                        .keys()
+                        .filter(|key| crate::photo_resource::is_photo(key))
+                        .map(|&key| (key, None)),
+                )
+                .collect(),
+        };
+        (
+            state,
+            world.imported.clone(),
+            Arc::clone(&world.outfits),
+            world.household_thumbnails.clone(),
+        )
+    };
+    let validation = crate::household_thumbnails::VALIDATION;
+    if let Some(entry) = owner
+        .entries()
+        .iter()
+        .find(|e| e.tgi == validation && e.has_stream())
+    {
+        if let Some(bytes) = thumbnails.updated_validation(&owner.read(entry)?) {
+            state.resources.insert(validation, bytes);
+        }
+    }
+    for (key, record) in imported {
+        let bytes = match record {
+            Resource::Bytes(bytes) => bytes.to_vec(),
+            Resource::Entry(package, index) => {
+                package.read(&package.entries()[index])?.into_owned()
+            }
+        };
+        state.resources.insert(key, bytes);
+    }
+    if let Some(cache) = outfits.get() {
+        let original = read_saved_outfits(owner)?;
+        let cached: std::collections::BTreeMap<_, _> = cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|(&key, item)| (key, Arc::clone(&item.bytes)))
+            .collect();
+        if original.len() != cached.len()
+            || cached
+                .iter()
+                .any(|(key, bytes)| original.get(key) != Some(bytes))
+        {
+            rewrite_outfits(owner, cached, &mut state)?;
+        }
+    }
+    crate::design::save_resources(owner, &mut state.resources)?;
+    Ok(state)
+}
+
+/// Retain existing chunk boundaries where possible. A new outfit can refer
+/// to an old world key, even when that key belongs to another service.
+#[cfg(native_stubs)]
+fn rewrite_outfits(
+    package: &Package,
+    mut cached: std::collections::BTreeMap<Tgi, Arc<[u8]>>,
+    changes: &mut Changes,
+) -> Result<()> {
+    let entries = package
+        .entries()
+        .iter()
+        .map(|entry| (entry.tgi, entry))
+        .collect::<HashMap<_, _>>();
+    let table = entries
+        .get(&saved_outfits::KEY_TABLE)
+        .map(|entry| package.read(entry))
+        .transpose()?;
+    let mut writer = saved_outfits::OutfitWriter::new(table.as_deref())?;
+    let mut next = saved_outfits::FIRST_OUTFIT_CHUNK;
+    let chunk_key = |instance| Tgi {
+        type_id: saved_outfits::STREAM_TYPE,
+        group: 0,
+        instance,
+    };
+    if let Some(table) = table {
+        let ids = saved_outfits::parse_key_ids(&table)?;
+        while let Some(entry) = entries.get(&chunk_key(next)) {
+            let data = package.read(entry)?;
+            let old = saved_outfits::parse_outfit_chunk(&data, &ids)?;
+            let mut dirty = false;
+            let mut kept = Vec::with_capacity(old.len());
+            for (key, previous) in old {
+                match cached.remove(&key) {
+                    Some(bytes) => {
+                        dirty |= bytes.as_ref() != previous.as_slice();
+                        kept.push((key, bytes));
+                    }
+                    None => dirty = true,
+                }
+            }
+            if dirty {
+                let bytes = writer.chunk(kept.iter().map(|(key, value)| (*key, value.as_ref())))?;
+                changes.resources.insert(chunk_key(next), bytes);
+            }
+            next = next.checked_add(1).context("outfit stream exhausted")?;
+        }
+    }
+    if !cached.is_empty() {
+        let data = writer.chunk(cached.iter().map(|(key, value)| (*key, value.as_ref())))?;
+        changes.resources.insert(chunk_key(next), data);
+    }
+    changes
+        .resources
+        .insert(saved_outfits::KEY_TABLE, writer.finish());
+    Ok(())
+}
+
+/// Install a precomputed resource snapshot after the caller has reserved
+/// all output buffers. Update only the keys touched by this edit, retaining
+/// thumbnail deletions and cached local resources.
+#[cfg(native_stubs)]
+pub(crate) fn install_lot(
+    previous: &Arc<Package>,
+    next: Package,
+    changed: &std::collections::BTreeSet<Tgi>,
+    allocate: impl FnOnce() -> Option<()>,
+) -> Option<()> {
+    let mut mounted = SAVED_WORLD.lock().ok()?;
+    let world = mounted.as_mut()?;
+    if !Arc::ptr_eq(previous, &world.package) || !previous.shares_backing(&next) {
+        return None;
+    }
+    let next = Arc::new(next);
+    allocate()?;
+    for (i, entry) in next
+        .entries()
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| changed.contains(&e.tgi))
+    {
+        if entry.has_stream() {
+            world.entries.insert(entry.tgi, i);
+        } else {
+            world.entries.remove(&entry.tgi);
+        }
+    }
+    world.package = next;
+    Some(())
 }
 
 /// Publish related grid edits in a single snapshot. Concurrent readers may
@@ -377,8 +676,7 @@ pub(crate) fn delete_photo(key: &Tgi) -> bool {
 
 /// Publish the complete image atomically in the world that requested it.
 #[cfg(native_stubs)]
-pub(crate) fn add_photo(package: &Arc<Package>, mut key: Tgi, bytes: Vec<u8>) -> Result<Tgi> {
-    let data = Arc::from(bytes);
+pub(crate) fn add_photo(package: &Arc<Package>, mut key: Tgi, mut bytes: Vec<u8>) -> Result<Tgi> {
     let mut mounted = SAVED_WORLD
         .lock()
         .map_err(|_| anyhow!("saved world mount lock is poisoned"))?;
@@ -388,11 +686,18 @@ pub(crate) fn add_photo(package: &Arc<Package>, mut key: Tgi, bytes: Vec<u8>) ->
         .context("photo capture world was unloaded")?;
     while world.entries.contains_key(&key)
         || world.photos.contains_key(&key)
+        || world.imported.contains_key(&key)
         || crate::resources::installed_resource_exists(&key) == Some(true)
     {
         key.instance = key.instance.wrapping_add(1);
     }
-    world.photos.insert(key, Resource::Bytes(data));
+    if crate::sculpture::is_sculpture(&key) {
+        ensure!(
+            crate::sculpture::identify(&mut bytes, key),
+            "invalid sculpture resource"
+        );
+    }
+    world.photos.insert(key, Resource::Bytes(Arc::from(bytes)));
     Ok(key)
 }
 
@@ -453,6 +758,7 @@ fn read_resource<R>(
                 .get(key)
                 .map(|&index| Resource::Entry(Arc::clone(&world.package), index))
                 .or_else(|| world.photos.get(key).cloned())
+                .or_else(|| world.imported.get(key).cloned())
         })
     };
     let Some(resource) = resource.or_else(|| saved_outfit(key).map(Resource::Bytes)) else {

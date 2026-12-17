@@ -10,6 +10,7 @@ const SPHERE_AREA: f32 = 4.0 * std::f32::consts::PI;
 const LUMINANCE: Vec3 = Vec3::new(0.21, 0.67, 0.12);
 const STOCK_SATURATION: f32 = 0.4;
 const STOCK_INTENSITY: f32 = 0.5;
+pub(super) const STOCK_FILTER: [f32; 2] = [STOCK_SATURATION, STOCK_INTENSITY];
 
 /// Reconstructs the stock exterior diffuse probe from its unfiltered RGBA8 capture.
 ///
@@ -20,6 +21,7 @@ pub(super) fn prepare(
     size: u32,
     dome_top: [f32; 3],
     dome_bottom: [f32; 3],
+    filter: [f32; 2],
 ) -> Result<PreparedCube> {
     ensure!((1..=512).contains(&size), "invalid diffuse capture size");
     let side = size as usize;
@@ -36,7 +38,7 @@ pub(super) fn prepare(
     );
     let dome_top = Vec3::from_array(dome_top);
     let dome_bottom = Vec3::from_array(dome_bottom);
-    let coefficients = integrate(faces, side);
+    let coefficients = integrate(faces, side, filter);
     let faces = std::array::from_fn(|face| {
         let mut data = Vec::with_capacity(4 * DIFFUSE_SIDE * DIFFUSE_SIDE);
         for y in 0..DIFFUSE_SIDE {
@@ -64,7 +66,7 @@ pub(super) fn prepare(
     Ok(PreparedCube { faces })
 }
 
-fn integrate(faces: &[Vec<[u8; 4]>; 6], size: usize) -> [Vec3; SH_TERMS] {
+fn integrate(faces: &[Vec<[u8; 4]>; 6], size: usize, filter: [f32; 2]) -> [Vec3; SH_TERMS] {
     let mut coefficients = [Vec3::ZERO; SH_TERMS];
     let mut area_sum = 0.0;
     for y in 0..PARABOLOID_SIDE {
@@ -84,7 +86,7 @@ fn integrate(faces: &[Vec<[u8; 4]>; 6], size: usize) -> [Vec3; SH_TERMS] {
                 / (1.0 + radius_squared);
             for direction in [direction, -direction] {
                 let lookup = quantized_direction(direction);
-                let pixel = paraboloid_color(sample_cube(faces, size, lookup));
+                let pixel = paraboloid_color(sample_cube(faces, size, lookup), filter);
                 for (coefficient, term) in coefficients.iter_mut().zip(sh_basis(direction)) {
                     *coefficient += pixel * (area * term);
                 }
@@ -99,9 +101,9 @@ fn quantized_direction(direction: Vec3) -> Vec3 {
     Vec3::from_array(encoded.map(|value| f32::from(value as u8))) * (2.0 / 255.0) - 1.0
 }
 
-fn paraboloid_color(rgb: Vec3) -> Vec3 {
+fn paraboloid_color(rgb: Vec3, [saturation, intensity]: [f32; 2]) -> Vec3 {
     let gray = Vec3::splat(rgb.dot(LUMINANCE));
-    let filtered = gray.lerp(rgb, STOCK_SATURATION) * STOCK_INTENSITY;
+    let filtered = gray.lerp(rgb, saturation) * intensity;
     Vec3::from_array(
         filtered
             .to_array()
@@ -232,7 +234,8 @@ mod tests {
     #[test]
     fn integrates_a_constant_field_and_adds_the_exterior_dome() -> Result<()> {
         let red = std::array::from_fn(|_| vec![[255, 0, 0, 255]; 4]);
-        let coefficients = integrate(&red, 2);
+        let coefficients = integrate(&red, 2, STOCK_FILTER);
+        assert_eq!(paraboloid_color(Vec3::X * 255., [1., 1.]), Vec3::X * 255.);
         let expected = Vec3::new(67.0, 16.0, 16.0);
         assert!(
             (coefficients[0] * sh_basis(Vec3::Z)[0] - expected)
@@ -247,7 +250,7 @@ mod tests {
         let black = std::array::from_fn(|_| vec![[0, 0, 0, 255]; 4]);
         let top = [100.0 / 255.0; 3];
         let bottom = [80.0 / 255.0; 3];
-        let probe = prepare(&black, 2, top, bottom)?;
+        let probe = prepare(&black, 2, top, bottom, STOCK_FILTER)?;
         for face in &probe.faces {
             assert_eq!(face.len(), 1);
             assert_eq!(face[0].size, [32; 2]);
@@ -269,9 +272,9 @@ mod tests {
     #[test]
     fn rejects_invalid_face_sizes_and_dome_colors() {
         let faces = std::array::from_fn(|_| vec![[0, 0, 0, 255]; 4]);
-        assert!(prepare(&faces, 0, [0.0; 3], [0.0; 3]).is_err());
-        assert!(prepare(&faces, 3, [0.0; 3], [0.0; 3]).is_err());
-        assert!(prepare(&faces, 2, [f32::NAN; 3], [0.0; 3]).is_err());
-        assert!(prepare(&faces, 2, [0.0; 3], [1.5; 3]).is_err());
+        assert!(prepare(&faces, 0, [0.0; 3], [0.0; 3], STOCK_FILTER).is_err());
+        assert!(prepare(&faces, 3, [0.0; 3], [0.0; 3], STOCK_FILTER).is_err());
+        assert!(prepare(&faces, 2, [f32::NAN; 3], [0.0; 3], STOCK_FILTER).is_err());
+        assert!(prepare(&faces, 2, [0.0; 3], [1.5; 3], STOCK_FILTER).is_err());
     }
 }

@@ -71,6 +71,41 @@ fn active_proxies(
 }
 
 impl WorldBlockers {
+    /// A direct world shape is already in world coordinates. Only geometry
+    /// crossing from a lot into the world gets the extra lot-edge margin.
+    #[cfg(native_stubs)]
+    pub(crate) fn add_exterior(
+        &mut self,
+        owner: u64,
+        sim: bool,
+        selector: i8,
+        contours: Vec<Vec<Point>>,
+    ) -> Result<(), Unsupported> {
+        if owner == 0 {
+            return Err(Unsupported);
+        }
+        if !contours.iter().all(Vec::is_empty) {
+            let bounds = bounds_of(&contours)?;
+            self.insert(Blocker {
+                lot: 0,
+                source: owner,
+                key: owner,
+                mask: u64::MAX,
+                subject: 0,
+                selector,
+                owner_kind: if sim {
+                    ShapeOwner::Sim
+                } else {
+                    ShapeOwner::Object
+                },
+                bounds,
+                contours,
+            });
+        }
+        self.exterior.insert(owner, (sim, selector));
+        Ok(())
+    }
+
     /// The caller has selected an object on the lot's base level, or its
     /// level-specific aggregate. References are visited through that shape.
     pub(crate) fn add_lot_shape(
@@ -170,6 +205,7 @@ impl WorldBlockers {
             self.insert(Blocker {
                 key,
                 source: shape.owner,
+                selector: shape.selector(),
                 mask,
                 lot: placement.id(),
                 subject,

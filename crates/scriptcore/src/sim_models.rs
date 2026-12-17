@@ -11,21 +11,51 @@ use std::time::Duration;
 use anyhow::{ensure, Context, Result};
 use oh_assets::{character_assembly, game_character, AssetServer};
 use oh_dbpf::Tgi;
-use oh_formats::{sim_presets, types};
+use oh_formats::sim_presets;
+#[cfg(any(not(native_stubs), test))]
+use oh_formats::types;
 
+#[cfg(native_stubs)]
+pub(crate) mod shape;
 #[cfg(native_stubs)]
 pub(crate) mod swap;
 
 pub(crate) const SIM_SCENE_TYPE: u32 = oh_world::lot_detail::SIM;
 
 /// The selected GEOM assets outlive the request and the worker pool.
+#[derive(Clone)]
 pub(crate) struct Model {
     /// Frame cache identity of this immutable geometry, including across outfit changes.
     #[cfg(native_stubs)]
     pub(crate) frame_handle: u32,
-    pub(crate) outfit_bytes: Vec<u8>,
-    pub(crate) character: game_character::GameCharacter,
-    pub(crate) scene: character_assembly::CharacterScene,
+    pub(crate) outfit_bytes: Arc<[u8]>,
+    pub(crate) character: Arc<game_character::GameCharacter>,
+    pub(crate) scene: Arc<character_assembly::CharacterScene>,
+    #[cfg(native_stubs)]
+    pub(crate) pose: Option<Arc<crate::sim_builder::bones::Pose>>,
+    #[cfg(native_stubs)]
+    pub(crate) cas_material: Option<crate::sim_builder::picking::Material>,
+}
+
+impl Model {
+    pub(crate) fn rig(&self, fallback: Option<Tgi>) -> Option<Tgi> {
+        #[cfg(native_stubs)]
+        if let Some(pose) = &self.pose {
+            return Some(pose.rig);
+        }
+        fallback
+    }
+
+    pub(crate) fn adjustments(
+        &self,
+        vfs: &oh_vfs::Vfs,
+    ) -> Vec<oh_assets::morphs::WeightedBoneDelta> {
+        #[cfg(native_stubs)]
+        if let Some(pose) = &self.pose {
+            return pose.adjustments();
+        }
+        self.character.bone_morphs(vfs).adjustments
+    }
 }
 
 /// Outcome of a node's model, as the model node's validation sees it.
@@ -51,6 +81,12 @@ impl State {
 struct Registry {
     owner: u32,
     nodes: BTreeMap<u64, State>,
+    #[cfg(native_stubs)]
+    pool_surfaces: BTreeMap<u64, f32>,
+    /// Outstanding copies by destination. Only the initial worker result
+    /// flows to a copy. Swaps and cancellation stay local to each node.
+    #[cfg(native_stubs)]
+    copies: BTreeMap<u64, u64>,
     #[cfg(native_stubs)]
     delayed: BTreeMap<u64, swap::Replacement>,
     #[cfg(native_stubs)]
@@ -129,8 +165,12 @@ fn register(owner: u32, nodes: impl IntoIterator<Item = (u64, State)>) -> mpsc::
     let nodes = nodes.into_iter().collect();
     let (created, requests) = mpsc::channel();
     *MODELS.lock().unwrap_or_else(PoisonError::into_inner) = Some(Registry {
+        #[cfg(native_stubs)]
+        copies: BTreeMap::new(),
         owner,
         nodes,
+        #[cfg(native_stubs)]
+        pool_surfaces: BTreeMap::new(),
         #[cfg(native_stubs)]
         delayed: BTreeMap::new(),
         #[cfg(native_stubs)]
@@ -166,15 +206,52 @@ pub(crate) fn add(owner: u32, sim: SavedSim) -> Result<()> {
     Ok(())
 }
 
+#[cfg(native_stubs)]
+pub(crate) fn copy_node(owner: u32, source: u64, target: u64) -> Result<()> {
+    let mut models = MODELS.lock().unwrap_or_else(PoisonError::into_inner);
+    let registry = models
+        .as_mut()
+        .filter(|r| r.owner == owner)
+        .context("model world changed")?;
+    ensure!(
+        !registry.nodes.contains_key(&target),
+        "duplicate clone model"
+    );
+    let state = registry
+        .nodes
+        .get(&source)
+        .context("missing Sim model")?
+        .clone();
+    if matches!(state, State::Building) {
+        let worker = registry.copies.get(&source).copied().unwrap_or(source);
+        registry.copies.insert(target, worker);
+    }
+    registry.nodes.insert(target, state);
+    Ok(())
+}
+
 fn finish(owner: u32, guid: u64, state: State) {
     let mut models = MODELS.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(node) = models
-        .as_mut()
-        .filter(|registry| registry.owner == owner)
-        .and_then(|registry| registry.nodes.get_mut(&guid))
-    {
-        *node = state;
-    }
+    let Some(registry) = models.as_mut().filter(|r| r.owner == owner) else {
+        return;
+    };
+    let nodes = &mut registry.nodes;
+    let mut assign = |id: u64| {
+        if let Some(node) = nodes.get_mut(&id) {
+            if matches!(node, State::Building) {
+                *node = state.clone();
+            }
+        }
+    };
+    assign(guid);
+    #[cfg(native_stubs)]
+    registry.copies.retain(|&target, worker| {
+        if *worker != guid {
+            return true;
+        }
+        assign(target);
+        false
+    });
 }
 
 /// Captures only selected nodes, in full GUID order. The caller already owns
@@ -200,6 +277,40 @@ pub(crate) fn pending_any(ids: &[u64]) -> bool {
     })
 }
 
+/// Fetch uniforms per frame, including changes made after mesh upload.
+///
+/// # Safety
+/// A non-null pointer must be writable for one CasMaterialV1.
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "system" fn oh_cas_material_v1(
+    guid: u64,
+    frame: u32,
+    output: *mut crate::sim_frame::CasMaterialV1,
+) -> i32 {
+    if output.is_null() {
+        return 0;
+    }
+    let models = MODELS.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(State::Built(model)) = models.as_ref().and_then(|r| r.nodes.get(&guid)) else {
+        return 0;
+    };
+    let Some(parameters) = model
+        .cas_material
+        .as_ref()
+        .filter(|_| model.frame_handle == frame)
+    else {
+        return 0;
+    };
+    let value = *parameters.read().unwrap_or_else(PoisonError::into_inner);
+    // SAFETY: the caller supplied storage for this version of the record.
+    unsafe {
+        output.write_unaligned(value);
+    }
+    1
+}
+
 /// Borrow the outfit of a loaded Sim without keeping the registry locked
 /// while evaluating the character's bone adjustments and animation.
 #[cfg(native_stubs)]
@@ -222,6 +333,51 @@ pub(crate) fn abort_delayed(owner: u32, guid: u64) {
     }
 }
 
+/// The pool notification is directed to a scene node, never a replacement
+/// model or an object which has not joined the scene yet.
+#[cfg(native_stubs)]
+pub(crate) fn set_in_pool(guid: u64, enabled: bool, height: f32) {
+    let mut models = MODELS.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(scene) = models.as_mut().filter(|r| r.nodes.contains_key(&guid)) else {
+        return;
+    };
+    if enabled && height.is_finite() {
+        scene.pool_surfaces.insert(guid, height);
+    } else {
+        scene.pool_surfaces.remove(&guid);
+    }
+}
+
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+#[no_mangle]
+pub extern "system" fn oh_sim_pool_surface_v1(guid: u64) -> f32 {
+    MODELS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .and_then(|r| r.pool_surfaces.get(&guid))
+        .copied()
+        .unwrap_or(f32::NAN)
+}
+
+#[cfg(all(test, native_stubs))]
+#[test]
+fn pool_surface_follows_scene_node_lifetime() {
+    let _guard = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+    let _receiver = begin(721, [88]);
+    set_in_pool(80, true, 13.);
+    assert!(oh_sim_pool_surface_v1(80).is_nan());
+    set_in_pool(88, true, 1.5);
+    assert_eq!(oh_sim_pool_surface_v1(88), 1.5);
+    set_in_pool(88, false, 1.5);
+    assert!(oh_sim_pool_surface_v1(88).is_nan());
+    set_in_pool(88, true, -1.5);
+    forget(88);
+    assert!(oh_sim_pool_surface_v1(88).is_nan());
+    clear(721);
+}
+
 /// Drops the node of an object that left the world; its scene node goes with it.
 pub(crate) fn forget(guid: u64) {
     if let Some(registry) = MODELS
@@ -231,9 +387,12 @@ pub(crate) fn forget(guid: u64) {
     {
         registry.nodes.remove(&guid);
         #[cfg(native_stubs)]
+        registry.copies.remove(&guid);
+        #[cfg(native_stubs)]
         {
             registry.delayed.remove(&guid);
             registry.activating.remove(&guid);
+            registry.pool_surfaces.remove(&guid);
         }
     }
 }
@@ -282,9 +441,21 @@ fn request(server: &AssetServer, sim: &SavedSim) -> Result<Pending> {
     let key = sim
         .outfit
         .context("the Sim component holds a null outfit key")?;
-    ensure!(key.type_id == types::SIMO, "outfit key {key} is not a SIMO");
+    #[cfg(native_stubs)]
+    let valid_type = crate::sim_builder::user_outfits::is_outfit(key.type_id);
+    #[cfg(not(native_stubs))]
+    let valid_type = key.type_id == types::SIMO;
+    ensure!(valid_type, "invalid outfit key {key}");
+    #[cfg(native_stubs)]
+    let user = sim
+        .bytes
+        .is_none()
+        .then(|| crate::sim_builder::user_outfits::data(key))
+        .flatten();
+    #[cfg(not(native_stubs))]
+    let user: Option<Arc<[u8]>> = None;
     let installed;
-    let bytes = if let Some(bytes) = sim.bytes.as_deref() {
+    let bytes = if let Some(bytes) = sim.bytes.as_deref().or(user.as_deref()) {
         bytes
     } else {
         let vfs = server.vfs();
@@ -362,9 +533,13 @@ fn drain(mut pending: Vec<Pending>, summary: &mut Summary, mut deliver: impl FnM
                 State::Built(Arc::new(Model {
                     #[cfg(native_stubs)]
                     frame_handle: swap::next_frame_handle(),
-                    outfit_bytes: queued.outfit_bytes,
-                    character: queued.character,
-                    scene,
+                    outfit_bytes: queued.outfit_bytes.into(),
+                    character: Arc::new(queued.character),
+                    scene: Arc::new(scene),
+                    #[cfg(native_stubs)]
+                    pose: None,
+                    #[cfg(native_stubs)]
+                    cas_material: None,
                 }))
             } else {
                 report(queued.guid, "no part has a drawable mesh");
@@ -471,6 +646,25 @@ pub(crate) mod tests {
             group: 0,
             instance,
         }
+    }
+
+    #[cfg(native_stubs)]
+    #[test]
+    fn pending_copies_share_an_initial_result_after_the_original_is_released() -> Result<()> {
+        let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        let _requests = begin(58, [1]);
+        copy_node(58, 1, 2)?;
+        copy_node(58, 2, 3)?;
+        assert!(copy_node(59, 1, 4).is_err());
+        forget(1);
+        forget(2);
+        finish(58, 1, State::Failed);
+        assert_eq!(
+            snapshot(58, |id, s| Some((id, s.frame_status()))),
+            [(3, crate::sim_frame::FAILED)]
+        );
+        clear(58);
+        Ok(())
     }
 
     #[cfg(native_stubs)]
@@ -707,7 +901,8 @@ pub(crate) mod tests {
     fn visit_retained_model(model: Arc<Model>, vfs: &Vfs) -> Result<()> {
         use crate::sim_frame::{
             publish::{visit_nodes, Node, Sink},
-            JointRotationV1, SimActorV2, SimActorV3, SimSampleV1, READY,
+            JointRotationV1, JointTranslationV1, SimActorV2, SimActorV3, SimActorV4, SimSampleV1,
+            READY,
         };
         use std::ffi::c_void;
         #[derive(Default)]
@@ -716,6 +911,7 @@ pub(crate) mod tests {
             uploads: Vec<(u32, usize, usize)>,
             outfit: Vec<u8>,
             rotations: Vec<JointRotationV1>,
+            translations: Vec<JointTranslationV1>,
         }
         extern "system" fn cached(_: *mut c_void, _: u64, _: u32) -> i32 {
             0
@@ -753,6 +949,17 @@ pub(crate) mod tests {
                     .extend_from_slice(std::slice::from_raw_parts(changes.data, changes.len));
             }
         }
+        extern "system" fn complete(ctx: *mut c_void, frame: *const SimActorV4) {
+            // SAFETY: visit_nodes borrows all three records and slices for this call.
+            unsafe {
+                let frame = &*frame;
+                live(ctx, &frame.base);
+                let changes = &frame.translations;
+                (*ctx.cast::<Visits>())
+                    .translations
+                    .extend_from_slice(std::slice::from_raw_parts(changes.data, changes.len));
+            }
+        }
         let first = JointRotationV1 {
             index: 0,
             rotation: [0., 1., 0., 0.],
@@ -760,6 +967,14 @@ pub(crate) mod tests {
         let second = JointRotationV1 {
             index: 0,
             rotation: [0., 0., 1., 0.],
+        };
+        let start = JointTranslationV1 {
+            index: 0,
+            translation: [1., 2., 3.],
+        };
+        let end = JointTranslationV1 {
+            index: 0,
+            translation: [2., 1., 3.],
         };
         let mut nodes = [Node {
             guid: 0x1_0000_0004,
@@ -773,6 +988,7 @@ pub(crate) mod tests {
                 ..Default::default()
             }]),
             rotations: Arc::from([first]),
+            translations: Arc::from([start]),
             rig: Some(key(types::RIG, 23)),
         }];
         let mut visits = Visits::default();
@@ -815,6 +1031,28 @@ pub(crate) mod tests {
         assert_eq!(visits.seen, [(0x1_0000_0004, 7, READY, 23); 2]);
         assert_eq!(visits.uploads, [(3, 3, 3)]);
         assert_eq!(visits.rotations, [first, second]);
+        assert!(visits.translations.is_empty());
+        let mut visits = Visits::default();
+        let context = std::ptr::from_mut(&mut visits).cast();
+        assert_eq!(
+            visit_nodes(&nodes, || Ok(vfs), None, Sink::V4(complete), context)?,
+            1
+        );
+        nodes[0].translations = Arc::from([end]);
+        assert_eq!(
+            visit_nodes(
+                &nodes,
+                || unreachable!(),
+                Some(cached),
+                Sink::V4(complete),
+                context
+            )?,
+            1
+        );
+        assert_eq!(visits.seen, [(0x1_0000_0004, 7, READY, 23); 2]);
+        assert_eq!(visits.uploads, [(3, 3, 3)]);
+        assert_eq!(visits.rotations, [second; 2]);
+        assert_eq!(visits.translations, [start, end]);
         Ok(())
     }
 

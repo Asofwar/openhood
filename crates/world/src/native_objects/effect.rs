@@ -1,6 +1,6 @@
 use bevy_ecs::component::Component;
 
-use super::{affine, NativeGroupFrame, NativeObjectState, NativeObjects, NativeWorldPose};
+use super::{NativeGroupFrame, NativeObjectState, NativeObjects, SavedPose};
 use oh_dbpf::Tgi;
 
 pub const EFFECT_OBJECT: u32 = 0x2da1_8f83;
@@ -16,8 +16,12 @@ pub struct Effect {
     pub(super) hide_events: u32,
     /// The scene can suppress rendering while the emitter remains active.
     pub hidden: bool,
+    scene_hidden: bool,
+    never_hide: bool,
     /// The last colour scale sent to the effect (Swarm parameter 6).
     pub color_scale: Option<[f32; 3]>,
+    /// A nonzero GUID is resolved in the scene when picking, even before playback.
+    pub pick_overrider: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,7 +38,10 @@ impl Effect {
             auto_destroy: false,
             hide_events: 0,
             hidden: false,
+            scene_hidden: false,
+            never_hide: false,
             color_scale: None,
+            pick_overrider: 0,
         }
     }
 
@@ -56,6 +63,15 @@ impl Effect {
     /// Number of hide notifications since the visual component was created.
     pub fn hide_events(&self) -> u32 {
         self.hide_events
+    }
+
+    pub(super) fn set_scene_hidden(&mut self, hidden: bool) {
+        self.scene_hidden = hidden;
+        let effective = hidden && !self.never_hide;
+        if effective && !self.hidden {
+            self.hide_events = self.hide_events.wrapping_add(1);
+        }
+        self.hidden = effective;
     }
 
     /// Effect+0x18 bit zero gates publication, independently of the scene receiver.
@@ -116,7 +132,7 @@ impl NativeObjects {
         };
         transform.position = position;
         transform.rotation = rotation;
-        dynamic.pose = Some(NativeWorldPose::from_affine(affine(transform)));
+        dynamic.pose = Some(SavedPose::root(transform));
         state.group_origin = [0.; 3];
         state.group_heading = 0.;
         state.destination_frame = Some(NativeGroupFrame::default());
@@ -131,10 +147,11 @@ impl NativeObjects {
         else {
             return false;
         };
-        effect.hidden = self
+        let hidden = self
             .world
             .get::<super::appearance::Appearance>(entity)
             .is_some_and(super::appearance::Appearance::scene_hidden);
+        effect.set_scene_hidden(hidden);
         self.world.entity_mut(entity).insert(effect);
         true
     }
@@ -144,12 +161,32 @@ impl NativeObjects {
             .get(self.entity_for_handle(self.handle_for_guid(guid)?)?)
     }
 
+    /// Override only the visual's visibility, keeping the last scene message.
+    pub fn set_effect_never_hide(&mut self, guid: u64, enabled: bool) -> Option<&Effect> {
+        let entity = self.entity_for_handle(self.handle_for_guid(guid)?)?;
+        let mut effect = self.world.get_mut::<Effect>(entity)?;
+        if effect.never_hide != enabled {
+            effect.never_hide = enabled;
+            let hidden = effect.scene_hidden;
+            effect.set_scene_hidden(hidden);
+            self.bump_revision();
+        }
+        self.world.get(entity)
+    }
+
     /// `Swarm_SetEffectColorScale` sends parameter 6 to the effect component.
     /// Returns `None` when the object has no such component.
     pub fn set_effect_color_scale(&mut self, guid: u64, scale: [f32; 3]) -> Option<()> {
         self.bump_revision();
         let entity = self.entity_for_handle(self.handle_for_guid(guid)?)?;
         self.world.get_mut::<Effect>(entity)?.color_scale = Some(scale);
+        Some(())
+    }
+
+    pub fn set_effect_pick_overrider(&mut self, guid: u64, target: u64) -> Option<()> {
+        let entity = self.entity_for_handle(self.handle_for_guid(guid)?)?;
+        self.world.get_mut::<Effect>(entity)?.pick_overrider = target;
+        self.bump_revision();
         Some(())
     }
 

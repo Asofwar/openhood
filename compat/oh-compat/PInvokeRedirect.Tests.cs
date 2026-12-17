@@ -6,6 +6,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Xml;
 using Mono.Cecil;
+using OpCodes = Mono.Cecil.Cil.OpCodes;
 using OpenHood.Compat;
 
 internal static class PInvokeRedirectTests
@@ -78,16 +79,25 @@ internal static class PInvokeRedirectTests
         marshaler.CleanUpNativeData(pointer);
         Require(marshaler.MarshalNativeToManaged(pointer) == null, "released owned handle");
         CheckXmlResult(marshaler);
+        CheckUiLocalization();
         CheckWideStringResult("CASUtils", "CASUtils_CompoundBlendGetNameImpl", 1);
         CheckWideStringResult("CASUtils", "CASUtils_PartDataGetPresetImpl", 2);
         CheckWideStringResult("UIManager", "UIManager_GetStringPropertyImpl", 2);
+        CheckWideStringResult("UIManager", "UIManager_GetWorldNameMetadataImpl", 1);
+        CheckWideStringResult("UIManager", "UIManager_GetWorldMetadataImpl", 6);
+        CheckWideStringResult("UIManager", "UIManager_GetSaveGameMetadataImpl", 3);
+        CheckWideStringResult("UIManager", "UIManager_GetCustomMusicInfoImpl", 1);
         CheckWideStringResult("UIManager", "UIManager_ComboBoxGetValueImpl", 2);
+        CheckWideStringResult("UserToolUtils", "UserToolUtils_FeaturedItemGenericImpl", 9);
+        CheckStorefrontArrays();
+        CheckWideStringResult("UIManager", "UIManager_GridGetCellTextValueImpl", 3);
         CheckWideStringResult("CASUtils", "CASUtils_FacialBlendGetNameImpl", 1);
         CheckWideStringResult("CASUtils", "CASUtils_SimOutfitGetPartPresetImpl", 2);
         CheckWideStringResult("DownloadContent", "DownloadContent_GetExportBinPackageNamesImpl", 0);
         CheckWideStringResult("DownloadContent", "DownloadContent_GetExportBinPackageInfoImpl", 1);
         CheckWideStringResult("GameUtils", "GameUtils_WorldFileSearchGetCurrentImpl", 1);
         CheckWideStringResult("World", "World_GetWorldFileName", 0);
+        CheckWideStringResult("World", "World_GetWorldNameKey", 0);
         CheckWideStringResult("World", "World_GetFloorSurfaceTypeImpl", 2);
         CheckCameraFollowEvent();
         CheckSlotNamesResult();
@@ -96,6 +106,10 @@ internal static class PInvokeRedirectTests
         CheckColorInfoResult();
         CheckHairInjection();
         CheckRoomIdAliases();
+        CheckPlacementOutputs();
+        CheckRoofPositions(false);
+        CheckRoofPositions(true);
+        CheckStreamBuffers();
         CheckFloatArrayArgument();
         CheckCameraShake();
         CheckRouteGoalArguments();
@@ -105,8 +119,85 @@ internal static class PInvokeRedirectTests
         CheckPuddleBuffer();
         CheckPondIdBuffer();
         CheckRoadPlacesBuffer();
+        CheckWideStringResult("UTFConnectorUIManager", "UIManager_GetStringPropertyImpl", 2, "UTFConnector.dll");
+        CheckWideStringResult("UTFConnectorUIManager", "UIManager_ComboBoxGetValueImpl", 2, "utfconnector");
+        CheckWideStringResult("UTFConnectorSimulator", "Simulator_CreateScriptErrorFileImpl", 1, "UTFConnector");
+        CheckWideStringResult("UTFConnectorSimulator", "Simulator_CreateDnPExportFileImpl", 1);
+        CheckWideStringResult("UTFConnectorSimulator", "Simulator_CreateExportFileImpl", 2);
+        CheckConnectorAdapters(null);
+        CheckConnectorAdapters("palette");
+        CheckConnectorAdapters("thumbnail");
+        CheckConnectorAdapters("reset");
         Console.WriteLine("P/Invoke adjustments passed.");
         return 0;
+    }
+
+    private static void CheckStorefrontArrays()
+    {
+        using (var fixture = AssemblyDefinition.CreateAssembly(
+            new AssemblyNameDefinition("ScriptCore", new Version(1, 0)), "ScriptCore.dll", ModuleKind.Dll))
+        using (var image = new MemoryStream())
+        {
+            var module = fixture.MainModule;
+            var owner = new TypeDefinition("ScriptCore", "UserToolUtils",
+                Mono.Cecil.TypeAttributes.Public, module.TypeSystem.Object);
+            var variant = new TypeDefinition("ScriptCore", "StringFromVariantMarshaler",
+                Mono.Cecil.TypeAttributes.Public, module.TypeSystem.Object);
+            module.Types.Add(owner);
+            module.Types.Add(variant);
+            var native = new ModuleReference("Sims3Common.dll");
+            module.ModuleReferences.Add(native);
+            var u = module.TypeSystem.UInt32;
+            var wide = module.TypeSystem.UInt64;
+            var b = module.TypeSystem.Boolean;
+            Action<string, TypeReference, TypeReference[]> add = (name, result, args) =>
+            {
+                var method = new MethodDefinition(name, Mono.Cecil.MethodAttributes.Static
+                    | Mono.Cecil.MethodAttributes.PInvokeImpl, new ArrayType(result));
+                method.PInvokeInfo = new PInvokeInfo(PInvokeAttributes.CallConvCdecl,
+                    "UserToolUtils_" + name + "Impl", native);
+                foreach (var arg in args)
+                    method.Parameters.Add(new ParameterDefinition(arg));
+                method.MethodReturnType.MarshalInfo = new CustomMarshalInfo { ManagedType = variant };
+                method.MethodReturnType.HasFieldMarshal = true;
+                owner.Methods.Add(method);
+            };
+            add("GetFeaturedCASItemsListFiltered", wide, new[] { u, u, u, u, b });
+            add("GetFeaturedItemsListFiltered", wide, new[] { u, u, wide, wide, wide, wide, u, u });
+            add("GetFeaturedItemsList", wide, new[] { u });
+            add("GetFeaturedMainMenuItemsList", wide, new TypeReference[0]);
+            add("GetTNSFeatureItem", wide, new TypeReference[0]);
+            add("GetTNSListFeatureItems", wide, new TypeReference[0]);
+            add("GetMoodletEffectTextIds", u, new[] { u, wide, u });
+            add("GetMoodletEffectTextValues", u, new[] { u, wide, u });
+            fixture.Write(image);
+            var aliases = new StringBuilder();
+            foreach (var method in owner.Methods)
+                aliases.Append("ScriptCore\t").Append(method.MetadataToken.ToInt32().ToString(CultureInfo.InvariantCulture))
+                    .Append("\toh_").Append(method.Name).Append('\n');
+            PInvokeRedirect.Configure(Encoding.UTF8.GetBytes(aliases.ToString()));
+            var rewritten = PInvokeRedirect.Rewrite(image.ToArray());
+            Require(PInvokeRedirect.Clear(), "featured and moodlet aliases consumed");
+            using (var output = AssemblyDefinition.ReadAssembly(new MemoryStream(rewritten)))
+            {
+                foreach (var method in output.MainModule.GetType("ScriptCore.UserToolUtils").Methods)
+                {
+                    var info = method.MethodReturnType.MarshalInfo as CustomMarshalInfo;
+                    var cookie = method.ReturnType.FullName == "System.UInt64[]" ? "featured-items" : string.Empty;
+                    Require(info != null && info.ManagedType.FullName == typeof(SlotNamesMarshaler).FullName
+                        && (info.Cookie ?? string.Empty) == cookie && method.PInvokeInfo.EntryPoint == "oh_" + method.Name,
+                        "storefront array ABI " + method.Name);
+                }
+            }
+        }
+        var reader = SlotNamesMarshaler.GetInstance("featured-items");
+        var buffer = Marshal.AllocCoTaskMem(3 * sizeof(int));
+        Marshal.Copy(new[] { 2, -1, int.MinValue }, 0, buffer, 3);
+        var ids = (ulong[])reader.MarshalNativeToManaged(buffer);
+        Require(ids.Length == 1 && ids[0] == 0x80000000FFFFFFFFUL, "full featured IDs");
+        var empty = Marshal.AllocCoTaskMem(sizeof(int));
+        Marshal.WriteInt32(empty, 0);
+        Require(((ulong[])reader.MarshalNativeToManaged(empty)).Length == 0, "empty featured list");
     }
 
     private static void CheckCameraFollowEvent()
@@ -134,7 +225,200 @@ internal static class PInvokeRedirectTests
             && !Sims3.SimIFace.CameraController.MaxZoom, "camera leaves normal zoom limit");
     }
 
-    private static void CheckWideStringResult(string typeName, string entryPoint, int arguments)
+    private static void CheckUiLocalization()
+    {
+        using (var fixture = AssemblyDefinition.CreateAssembly(
+            new AssemblyNameDefinition("UI", new Version(1, 0)), "UI.dll", ModuleKind.Dll))
+        using (var image = new MemoryStream())
+        {
+            var module = fixture.MainModule;
+            var service = new TypeDefinition("Sims3.UI", "LocalizedStringService",
+                Mono.Cecil.TypeAttributes.Public, module.TypeSystem.Object);
+            module.Types.Add(service);
+            var variant = new TypeDefinition("Sims3.UI", "StringFromVariantMarshaler",
+                Mono.Cecil.TypeAttributes.Public, module.TypeSystem.Object);
+            module.Types.Add(variant);
+            var native = new ModuleReference("UTFConnector.dll");
+            module.ModuleReferences.Add(native);
+            var names = new[] { "GetLocalizedStringByUInt64", "GetLocalizedStringByString",
+                "GetLocalizedStringByStringKey", "ChangeLocale" };
+            for (int i = 0; i < names.Length; i++)
+            {
+                var method = new MethodDefinition(names[i],
+                    Mono.Cecil.MethodAttributes.Static | Mono.Cecil.MethodAttributes.PInvokeImpl,
+                    i == 3 ? module.TypeSystem.Void : module.TypeSystem.String);
+                method.PInvokeInfo = new PInvokeInfo(PInvokeAttributes.CallConvCdecl,
+                    "LocalizedStringService_" + names[i], native);
+                var key = new ParameterDefinition(i == 0 ? module.TypeSystem.UInt64 : module.TypeSystem.String);
+                if (i != 0)
+                {
+                    key.MarshalInfo = new MarshalInfo(NativeType.LPWStr);
+                    key.HasFieldMarshal = true;
+                }
+                method.Parameters.Add(key);
+                method.MethodReturnType.MarshalInfo = new CustomMarshalInfo { ManagedType = variant };
+                method.MethodReturnType.HasFieldMarshal = true;
+                service.Methods.Add(method);
+            }
+            fixture.Write(image);
+            var aliases = new StringBuilder();
+            foreach (var method in service.Methods)
+                aliases.Append("UI\t").Append(method.MetadataToken.ToInt32().ToString(CultureInfo.InvariantCulture))
+                    .Append("\toh_").Append(method.Name).Append('\n');
+            PInvokeRedirect.Configure(Encoding.UTF8.GetBytes(aliases.ToString()));
+            var rewritten = PInvokeRedirect.Rewrite(image.ToArray());
+            Require(PInvokeRedirect.Clear(), "UI localization aliases consumed");
+            using (var output = AssemblyDefinition.ReadAssembly(new MemoryStream(rewritten)))
+            {
+                var methods = output.MainModule.GetType("Sims3.UI.LocalizedStringService").Methods;
+                for (int i = 0; i < names.Length; i++)
+                {
+                    var method = methods[i];
+                    Require(method.PInvokeInfo.EntryPoint == "oh_" + names[i], "UI localization alias");
+                    Require(i == 0 ? method.Parameters[0].ParameterType.MetadataType == MetadataType.UInt64
+                        : method.Parameters[0].MarshalInfo.NativeType == NativeType.LPWStr, "UI key ABI");
+                    Require(i == 3 ? method.ReturnType.MetadataType == MetadataType.Void
+                        && !method.MethodReturnType.HasMarshalInfo
+                        : method.MethodReturnType.MarshalInfo.NativeType == NativeType.LPWStr, "UI result ABI");
+                }
+            }
+        }
+    }
+
+    private static MethodDefinition ConnectorMethod(TypeDefinition owner, ModuleReference library, string entry,
+        TypeReference result, params TypeReference[] arguments)
+    {
+        var method = new MethodDefinition(entry, Mono.Cecil.MethodAttributes.Static
+            | Mono.Cecil.MethodAttributes.PInvokeImpl, result);
+        method.PInvokeInfo = new PInvokeInfo(PInvokeAttributes.CallConvWinapi, entry, library);
+        foreach (var argument in arguments)
+            method.Parameters.Add(new ParameterDefinition(argument));
+        owner.Methods.Add(method);
+        return method;
+    }
+
+    private static void CheckConnectorAdapters(string invalid)
+    {
+        using (var fixture = AssemblyDefinition.CreateAssembly(
+            new AssemblyNameDefinition("ScriptCore", new Version(1, 0)), "ScriptCore.dll", ModuleKind.Dll))
+        using (var image = new MemoryStream())
+        {
+            var module = fixture.MainModule;
+            var ts = module.TypeSystem;
+            var native = new ModuleReference("UTFConnector.dll");
+            var common = new ModuleReference("Sims3Common.dll");
+            module.ModuleReferences.Add(native);
+            module.ModuleReferences.Add(common);
+            var facade = new AssemblyNameReference("SimIFace", new Version(1, 0));
+            module.AssemblyReferences.Add(facade);
+            Func<string, TypeReference> face = name => new TypeReference("Sims3.SimIFace", name, module, facade);
+            var ui = new TypeDefinition("ScriptCore", "UTFConnectorUIManager", Mono.Cecil.TypeAttributes.Public, ts.Object);
+            var sim = new TypeDefinition("ScriptCore", "UTFConnectorSimulator", Mono.Cecil.TypeAttributes.Public, ts.Object);
+            var variant = new TypeDefinition("ScriptCore", "StringFromVariantMarshaler", Mono.Cecil.TypeAttributes.Public, ts.Object);
+            module.Types.Add(ui);
+            module.Types.Add(sim);
+            module.Types.Add(variant);
+            var palette = ConnectorMethod(ui, native, "UIManager_GetColorPickerSwatchesImpl",
+                new ArrayType(ts.UInt32), ts.UInt64);
+            palette.MethodReturnType.MarshalInfo = invalid == "palette"
+                ? (MarshalInfo)new SafeArrayMarshalInfo { ElementType = (VariantType)23 }
+                : new CustomMarshalInfo { ManagedType = variant };
+            palette.MethodReturnType.HasFieldMarshal = true;
+            var pixel = ConnectorMethod(ui, native, "UIManager_PickPixelImpl",
+                new ArrayType(ts.Single), face("ResourceKey"), ts.Single, ts.Single);
+            pixel.MethodReturnType.MarshalInfo = new SafeArrayMarshalInfo { ElementType = VariantType.R4 };
+            pixel.MethodReturnType.HasFieldMarshal = true;
+            ConnectorMethod(ui, native, "UIManager_GetCASThumbnailImageImpl", ts.UInt32,
+                face("ResourceKey"), ts.Int32, ts.UInt32, ts.UInt32,
+                invalid == "thumbnail" ? face("ThumbnailSize") : ts.Boolean,
+                invalid == "thumbnail" ? ts.Boolean : face("ThumbnailSize"));
+            var wrongDll = ConnectorMethod(ui, common, "UIManager_GetStringPropertyImpl", ts.String, ts.UInt32, ts.UInt32);
+            wrongDll.MethodReturnType.MarshalInfo = new CustomMarshalInfo { ManagedType = variant };
+            wrongDll.MethodReturnType.HasFieldMarshal = true;
+
+            var create = ConnectorMethod(sim, native, "Simulator_CreateObjectImpl",
+                ts.UInt64, ts.UInt64, ts.UInt32, ts.UInt32, new ArrayType(ts.Byte));
+            create.Parameters[3].MarshalInfo = new SafeArrayMarshalInfo { ElementType = VariantType.None };
+            create.Parameters[3].HasFieldMarshal = true;
+            var keys = ConnectorMethod(sim, native, "Simulator_GetAllSimulationObjectKeysImpl", new ArrayType(ts.UInt64));
+            keys.MethodReturnType.MarshalInfo = new SafeArrayMarshalInfo { ElementType = VariantType.UI8 };
+            keys.MethodReturnType.HasFieldMarshal = true;
+            ConnectorMethod(sim, native, "Simulator_AppendToScriptErrorFileImpl", ts.Boolean, ts.UInt32, new ArrayType(ts.Char));
+            var yield = ConnectorMethod(sim, native, "Simulator_EnableYieldAnalysis", ts.Void,
+                face("YieldAnalysisTaskHandler"), face("YieldAnalysisMethodHandler"), face("YieldAnalysisCallHandler"));
+            foreach (var arg in yield.Parameters)
+            {
+                arg.MarshalInfo = new MarshalInfo(NativeType.IntF);
+                arg.HasFieldMarshal = true;
+            }
+            var task = ConnectorMethod(sim, native, "Simulator_GetTaskImpl", face("ITask"), ts.UInt64, ts.Boolean);
+            var wait = ConnectorMethod(sim, native, "Simulator_SleepImpl", ts.Boolean, ts.UInt32);
+            wait.MethodReturnType.MarshalInfo = new MarshalInfo(NativeType.I1);
+            wait.MethodReturnType.HasFieldMarshal = true;
+            var sleep = new MethodDefinition("Sleep", Mono.Cecil.MethodAttributes.Public, ts.Void);
+            sleep.Parameters.Add(new ParameterDefinition(ts.UInt32));
+            sim.Methods.Add(sleep);
+            var il = sleep.Body.GetILProcessor();
+            var done = il.Create(OpCodes.Ret);
+            il.Emit(OpCodes.Ldarg_1);
+            il.Emit(OpCodes.Call, wait);
+            il.Emit(invalid == "reset" ? OpCodes.Brtrue_S : OpCodes.Brfalse_S, done);
+            il.Emit(OpCodes.Newobj, new MethodReference(".ctor", ts.Void, face("ResetException")) { HasThis = true });
+            il.Emit(OpCodes.Throw);
+            il.Append(done);
+            fixture.Write(image);
+            var aliases = new StringBuilder();
+            foreach (var owner in new[] { ui, sim })
+                foreach (var method in owner.Methods)
+                    if (method.IsPInvokeImpl)
+                        aliases.Append("ScriptCore\t").Append(method.MetadataToken.ToInt32().ToString(CultureInfo.InvariantCulture))
+                            .Append("\toh_").Append(method.Name).Append(method == task ? "\t0\t" : "\t\t")
+                            .Append(method.PInvokeInfo.Module.Name).Append('\t').Append(method.PInvokeInfo.EntryPoint).Append('\n');
+            PInvokeRedirect.Configure(Encoding.UTF8.GetBytes(aliases.ToString()));
+            if (invalid != null)
+            {
+                Require(Throws<InvalidOperationException>(() => PInvokeRedirect.Rewrite(image.ToArray())),
+                    "reject malformed connector " + invalid);
+                Require(!PInvokeRedirect.Clear(), "malformed connector aliases unconsumed");
+                return;
+            }
+            var rewritten = PInvokeRedirect.Rewrite(image.ToArray());
+            Require(PInvokeRedirect.Clear(), "all connector aliases consumed");
+            using (var output = AssemblyDefinition.ReadAssembly(new MemoryStream(rewritten)))
+            {
+                var images = output.MainModule.GetType(ui.FullName).Methods;
+                var simulation = output.MainModule.GetType(sim.FullName).Methods;
+                var swatches = (CustomMarshalInfo)images[0].MethodReturnType.MarshalInfo;
+                var rgba = (CustomMarshalInfo)images[1].MethodReturnType.MarshalInfo;
+                Require(swatches.ManagedType.FullName == typeof(SlotNamesMarshaler).FullName
+                    && string.IsNullOrEmpty(swatches.Cookie), "connector variant swatches use counted words");
+                Require(rgba.ManagedType.FullName == typeof(FloatArrayMarshaler).FullName
+                    && rgba.Cookie == "result", "connector pixel values use counted floats");
+                Require(images[2].Parameters[4].ParameterType.MetadataType == MetadataType.Boolean
+                    && images[2].Parameters[5].ParameterType.FullName == "Sims3.SimIFace.ThumbnailSize",
+                    "the native alias receives the original managed thumbnail order");
+                Require(((CustomMarshalInfo)images[3].MethodReturnType.MarshalInfo).ManagedType.FullName == variant.FullName,
+                    "a connector UI declaration on the wrong module is not adapted");
+                Require(((CustomMarshalInfo)simulation[0].Parameters[3].MarshalInfo).Cookie == "bytes", "connector creation bytes");
+                Require(((CustomMarshalInfo)simulation[1].MethodReturnType.MarshalInfo).Cookie == "simulation-keys",
+                    "connector resource keys");
+                Require(((CustomMarshalInfo)simulation[2].Parameters[1].MarshalInfo).Cookie == "chars", "connector error text");
+                foreach (var arg in simulation[3].Parameters)
+                    Require(IsOpaque(arg.MarshalInfo), "connector yield delegate");
+                Require(IsOpaque(simulation[4].MethodReturnType.MarshalInfo), "connector task result");
+                Require(simulation[5].PInvokeInfo.EntryPoint == "oh_Simulator_SleepImpl"
+                    && simulation[5].PInvokeInfo.Module.Name == native.Name, "connector sleep keeps module and token alias");
+                var code = simulation[6].Body.Instructions;
+                Require(code[2].OpCode == OpCodes.Brfalse_S && code[2].Operand == code[5]
+                    && code[3].OpCode == OpCodes.Ldtoken && ((TypeReference)code[3].Operand).FullName == "Sims3.SimIFace.ResetException"
+                    && code[4].OpCode == OpCodes.Call && ((MethodReference)code[4].Operand).Name == "InterruptRemovedSleep"
+                    && code[5].OpCode == OpCodes.Ret, "connector sleep checks worker removal on true only");
+            }
+        }
+    }
+
+    private static void CheckWideStringResult(string typeName, string entryPoint, int arguments,
+        string originalModule = "Sims3Common.dll")
     {
         using (var fixture = AssemblyDefinition.CreateAssembly(
             new AssemblyNameDefinition("ScriptCore", new Version(1, 0)), "ScriptCore.dll", ModuleKind.Dll))
@@ -146,7 +430,7 @@ internal static class PInvokeRedirectTests
             var variant = new TypeDefinition("ScriptCore", "StringFromVariantMarshaler",
                 Mono.Cecil.TypeAttributes.Public, module.TypeSystem.Object);
             module.Types.Add(variant);
-            var native = new ModuleReference("Sims3Common.dll");
+            var native = new ModuleReference(originalModule);
             module.ModuleReferences.Add(native);
             var getter = new MethodDefinition("Get", Mono.Cecil.MethodAttributes.Static
                 | Mono.Cecil.MethodAttributes.PInvokeImpl, module.TypeSystem.String);
@@ -347,6 +631,162 @@ internal static class PInvokeRedirectTests
         Require(Throws<MarshalDirectiveException>(() => marshaler.MarshalNativeToManaged(bad)), "invalid byte count");
     }
 
+    private static void CheckStreamBuffers()
+    {
+        var bytes = StreamBufferMarshaler.GetInstance("bytes");
+        Require(bytes.MarshalManagedToNative(null) == IntPtr.Zero, "null stream buffer");
+        var data = new byte[] { 1, 2, 3, 4 };
+        var block = bytes.MarshalManagedToNative(data);
+        try
+        {
+            Require(Marshal.ReadIntPtr(block, IntPtr.Size).ToInt32() == 4, "stream buffer count");
+            Marshal.WriteByte(Marshal.ReadIntPtr(block), 2, 42);
+            Require(data[2] == 42, "stream writes target the original array");
+        }
+        finally { bytes.CleanUpNativeData(block); }
+        var chars = StreamBufferMarshaler.GetInstance("chars");
+        Require(Throws<MarshalDirectiveException>(() => chars.MarshalManagedToNative(data)), "stream buffer type");
+        char[] units = new[] { 'A', '\u03a9' };
+        block = chars.MarshalManagedToNative(units);
+        try
+        {
+            Require(Marshal.ReadIntPtr(block, IntPtr.Size).ToInt32() == 2
+                && Marshal.ReadInt16(Marshal.ReadIntPtr(block), 2) == units[1], "UTF16 storage");
+        }
+        finally { chars.CleanUpNativeData(block); }
+    }
+
+    private static void CheckRoofPositions(bool above)
+    {
+        using (var fixture = AssemblyDefinition.CreateAssembly(
+            new AssemblyNameDefinition("ScriptCore", new Version(1, 0)), "ScriptCore.dll", ModuleKind.Dll))
+        using (var image = new MemoryStream())
+        {
+            var module = fixture.MainModule;
+            var ts = module.TypeSystem;
+            var world = new TypeDefinition("ScriptCore", "World", Mono.Cecil.TypeAttributes.Public, ts.Object);
+            module.Types.Add(world);
+            var native = new ModuleReference("Sims3Common");
+            module.ModuleReferences.Add(native);
+            var import = new MethodDefinition(above ? "World_FindPointsOnRoofsAbove" : "World_FindPointsOnRoofs",
+                Mono.Cecil.MethodAttributes.Static | Mono.Cecil.MethodAttributes.PInvokeImpl, ts.Boolean);
+            import.PInvokeInfo = new PInvokeInfo(PInvokeAttributes.CallConvCdecl, import.Name, native);
+            world.Methods.Add(import);
+            var caller = new MethodDefinition("Request", Mono.Cecil.MethodAttributes.Static, ts.Boolean);
+            world.Methods.Add(caller);
+            var il = caller.Body.GetILProcessor();
+            TypeReference positions = new ByReferenceType(new ArrayType(ts.Single));
+            foreach (var type in new[] { ts.UInt64, above ? positions : ts.UInt32, positions })
+            {
+                var argument = new ParameterDefinition(type);
+                if (type == positions)
+                {
+                    argument.MarshalInfo = new SafeArrayMarshalInfo { ElementType = VariantType.R4 };
+                    argument.HasFieldMarshal = true;
+                }
+                import.Parameters.Add(argument);
+                var copy = new ParameterDefinition(type);
+                caller.Parameters.Add(copy);
+                il.Emit(Mono.Cecil.Cil.OpCodes.Ldarg, copy);
+            }
+            il.Emit(Mono.Cecil.Cil.OpCodes.Call, import);
+            il.Emit(Mono.Cecil.Cil.OpCodes.Ret);
+            fixture.Write(image);
+            PInvokeRedirect.Configure(Encoding.UTF8.GetBytes("ScriptCore\t"
+                + import.MetadataToken.ToInt32().ToString(CultureInfo.InvariantCulture) + "\toh_roof\n"));
+            var rewritten = PInvokeRedirect.Rewrite(image.ToArray());
+            Require(PInvokeRedirect.Clear(), "roof alias consumed");
+            using (var result = AssemblyDefinition.ReadAssembly(new MemoryStream(rewritten)))
+            {
+                var methods = result.MainModule.GetType("ScriptCore.World").Methods;
+                var args = methods[0].Parameters;
+                Require(args[2].ParameterType.FullName == "System.IntPtr&" && !args[2].HasMarshalInfo,
+                    "native roof output");
+                Require(methods[1].Parameters[2].ParameterType.FullName == "System.Single[]&", "managed roof output");
+                if (above)
+                {
+                    var shape = args[1].MarshalInfo as CustomMarshalInfo;
+                    Require(args[1].ParameterType.FullName == "System.Single[]" && shape != null
+                        && shape.ManagedType.Name == "FloatArrayMarshaler", "borrowed roof seeds");
+                }
+                else
+                    Require(args[1].ParameterType.MetadataType == MetadataType.UInt32, "point count");
+                int loads = 0;
+                int transfers = 0;
+                foreach (var instruction in methods[1].Body.Instructions)
+                {
+                    if (instruction.OpCode == Mono.Cecil.Cil.OpCodes.Ldind_Ref) ++loads;
+                    var target = instruction.Operand as MethodReference;
+                    if (target != null && target.Name == "AdoptRoadValues") ++transfers;
+                }
+                Require(loads == (above ? 1 : 0) && transfers == 1, "one roof result, seed input only");
+            }
+        }
+    }
+
+    private static void CheckPlacementOutputs()
+    {
+        using (var fixture = AssemblyDefinition.CreateAssembly(
+            new AssemblyNameDefinition("ScriptCore", new Version(1, 0)), "ScriptCore.dll", ModuleKind.Dll))
+        using (var image = new MemoryStream())
+        {
+            var module = fixture.MainModule;
+            var world = new TypeDefinition("ScriptCore", "World", Mono.Cecil.TypeAttributes.Public, module.TypeSystem.Object);
+            module.Types.Add(world);
+            var native = new ModuleReference("Sims3Common.dll");
+            module.ModuleReferences.Add(native);
+            var ts = module.TypeSystem;
+            var import = new MethodDefinition("World_TestObjectPlacementPE", Mono.Cecil.MethodAttributes.Static
+                | Mono.Cecil.MethodAttributes.PInvokeImpl, ts.Boolean);
+            import.PInvokeInfo = new PInvokeInfo(PInvokeAttributes.CallConvCdecl, import.Name, native);
+            world.Methods.Add(import);
+            var wrapper = new MethodDefinition("Wrapper", Mono.Cecil.MethodAttributes.Static, ts.Boolean);
+            world.Methods.Add(wrapper);
+            var il = wrapper.Body.GetILProcessor();
+            var output = new ByReferenceType(new ArrayType(ts.UInt64));
+            foreach (var type in new TypeReference[] { ts.UInt64, ts.UInt32, new ByReferenceType(ts.Single),
+                ts.UInt32, new ByReferenceType(ts.UInt32), output, output })
+            {
+                var parameter = new ParameterDefinition(type);
+                if (type == output)
+                {
+                    parameter.MarshalInfo = new SafeArrayMarshalInfo { ElementType = VariantType.UI8 };
+                    parameter.HasFieldMarshal = true;
+                }
+                import.Parameters.Add(parameter);
+                var copy = new ParameterDefinition(type);
+                wrapper.Parameters.Add(copy);
+                il.Emit(Mono.Cecil.Cil.OpCodes.Ldarg, copy);
+            }
+            il.Emit(Mono.Cecil.Cil.OpCodes.Call, import);
+            il.Emit(Mono.Cecil.Cil.OpCodes.Ret);
+            fixture.Write(image);
+            PInvokeRedirect.Configure(Encoding.UTF8.GetBytes("ScriptCore\t"
+                + import.MetadataToken.ToInt32().ToString(CultureInfo.InvariantCulture) + "\toh_pe\n"));
+            var rewritten = PInvokeRedirect.Rewrite(image.ToArray());
+            Require(PInvokeRedirect.Clear(), "placement alias consumed");
+            using (var result = AssemblyDefinition.ReadAssembly(new MemoryStream(rewritten)))
+            {
+                var methods = result.MainModule.GetType("ScriptCore.World").Methods;
+                for (int i = 5; i < 7; ++i)
+                {
+                    Require(methods[0].Parameters[i].ParameterType.FullName == "System.IntPtr&"
+                        && !methods[0].Parameters[i].HasMarshalInfo, "native placement output");
+                    Require(methods[1].Parameters[i].ParameterType.FullName == "System.UInt64[]&",
+                        "managed placement output remains an array");
+                }
+                int transfers = 0;
+                foreach (var instruction in methods[1].Body.Instructions)
+                {
+                    var target = instruction.Operand as MethodReference;
+                    if (target != null && target.Name == "AdoptPlacementValues")
+                        ++transfers;
+                }
+                Require(transfers == 2, "one adoption per placement output");
+            }
+        }
+    }
+
     private static void CheckRoomIdAliases()
     {
         using (var fixture = AssemblyDefinition.CreateAssembly(
@@ -360,17 +800,44 @@ internal static class PInvokeRedirectTests
             module.Types.Add(definition);
             var native = new ModuleReference("Sims3Common.dll");
             module.ModuleReferences.Add(native);
-            foreach (string name in new[] { "GetDoorRooms", "GetConnectedRooms", "GetInsideRoomsAtLevel" })
+            var flags = new TypeDefinition("Sims3.SimIFace", "FloorFeatureFlags", Mono.Cecil.TypeAttributes.Public);
+            module.Types.Add(flags);
+            foreach (string name in new[] { "GetDoorRooms", "GetConnectedRooms", "GetInsideRoomsAtLevel", "GetTilesWithFloorFeatures" })
             {
+                bool tiles = name == "GetTilesWithFloorFeatures";
                 var method = new MethodDefinition(name, Mono.Cecil.MethodAttributes.Static
-                    | Mono.Cecil.MethodAttributes.PInvokeImpl, new ArrayType(module.TypeSystem.Int32));
+                    | Mono.Cecil.MethodAttributes.PInvokeImpl, new ArrayType(tiles ? module.TypeSystem.UInt64 : module.TypeSystem.Int32));
                 method.PInvokeInfo = new PInvokeInfo(PInvokeAttributes.CallConvCdecl, "World_" + name + "Impl", native);
                 method.Parameters.Add(new ParameterDefinition(module.TypeSystem.UInt64));
-                if (name != "GetDoorRooms")
+                if (name != "GetDoorRooms" && !tiles)
                     method.Parameters.Add(new ParameterDefinition(module.TypeSystem.Int32));
                 method.Parameters.Add(new ParameterDefinition(name == "GetConnectedRooms" ? module.TypeSystem.Int32 : definition));
-                method.MethodReturnType.MarshalInfo = new SafeArrayMarshalInfo { ElementType = VariantType.I4 };
+                if (tiles)
+                {
+                    method.Parameters.Add(new ParameterDefinition(flags));
+                    method.Parameters.Add(new ParameterDefinition(module.TypeSystem.UInt16));
+                }
+                method.MethodReturnType.MarshalInfo = new SafeArrayMarshalInfo { ElementType = tiles ? VariantType.UI8 : VariantType.I4 };
                 method.MethodReturnType.HasFieldMarshal = true;
+                world.Methods.Add(method);
+            }
+            foreach (bool set in new[] { false, true })
+            {
+                var name = set ? "SetGameObjTuningData" : "GetGameObjTuningData";
+                var method = new MethodDefinition(name, Mono.Cecil.MethodAttributes.Static
+                    | Mono.Cecil.MethodAttributes.PInvokeImpl,
+                    set ? module.TypeSystem.Void : new ArrayType(module.TypeSystem.Byte));
+                method.PInvokeInfo = new PInvokeInfo(PInvokeAttributes.CallConvCdecl, "World_" + name + "Impl", native);
+                method.Parameters.Add(new ParameterDefinition(module.TypeSystem.UInt64));
+                var shape = new SafeArrayMarshalInfo { ElementType = VariantType.UI1 };
+                if (set)
+                    method.Parameters.Add(new ParameterDefinition(new ArrayType(module.TypeSystem.Byte))
+                        { MarshalInfo = shape, HasFieldMarshal = true });
+                else
+                {
+                    method.MethodReturnType.MarshalInfo = shape;
+                    method.MethodReturnType.HasFieldMarshal = true;
+                }
                 world.Methods.Add(method);
             }
             fixture.Write(image);
@@ -385,8 +852,17 @@ internal static class PInvokeRedirectTests
             {
                 foreach (var method in output.MainModule.GetType("ScriptCore.World").Methods)
                 {
+                    if (method.Name == "SetGameObjTuningData")
+                    {
+                        var input = method.Parameters[1].MarshalInfo as CustomMarshalInfo;
+                        Require(input != null && input.Cookie == "bytes"
+                            && input.ManagedType.FullName == typeof(StreamBufferMarshaler).FullName, method.Name);
+                        continue;
+                    }
                     var info = method.MethodReturnType.MarshalInfo as CustomMarshalInfo;
-                    Require(info != null && info.Cookie == "room-ids"
+                    string cookie = method.Name == "GetGameObjTuningData" ? "stream-result"
+                        : method.Name == "GetTilesWithFloorFeatures" ? "floor-tiles" : "room-ids";
+                    Require(info != null && info.Cookie == cookie
                         && info.ManagedType.FullName == typeof(SlotNamesMarshaler).FullName, method.Name);
                 }
             }
@@ -402,6 +878,13 @@ internal static class PInvokeRedirectTests
         var rooms = (int[])marshaler.MarshalNativeToManaged(buffer);
         Require(rooms.Length == 3 && rooms[0] == -1 && rooms[1] == 0 && rooms[2] == 5,
             "door results preserve direction and signed IDs");
+        var tiles = SlotNamesMarshaler.GetInstance("floor-tiles");
+        Require(tiles.MarshalNativeToManaged(IntPtr.Zero) == null, "no floor features");
+        buffer = Marshal.AllocCoTaskMem(sizeof(int) * 5);
+        Marshal.Copy(new[] { 4, 0x00020001, unchecked((int)0x8123ffff), 0, 0 }, 0, buffer, 5);
+        var packed = (ulong[])tiles.MarshalNativeToManaged(buffer);
+        Require(packed.Length == 2 && packed[0] == 0x8123ffff00020001UL && packed[1] == 0,
+            "packed floor locations preserve both signed fields and a zero tile");
     }
 
     private static void CheckRouteGoalArguments()

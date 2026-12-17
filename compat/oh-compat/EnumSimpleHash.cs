@@ -30,7 +30,7 @@ namespace OpenHood.Compat
             return Fnv1(Name(type, value));
         }
 
-        private static string ConstantName(Type type, ulong value)
+        internal static string ConstantName(Type type, ulong value)
         {
             if (type == null || !type.IsEnum)
                 return null;

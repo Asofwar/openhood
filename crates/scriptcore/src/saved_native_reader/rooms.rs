@@ -1,9 +1,18 @@
 //! Queries on a mounted lot's portal tables and room grids.
 
+pub(crate) mod arrays;
+pub(crate) mod build;
+pub(crate) mod changes;
+pub(crate) mod demolition;
+#[cfg(native_stubs)]
+pub(crate) mod design;
+pub(crate) mod entrance;
 pub(crate) mod features;
 mod finishes;
 mod information;
+pub(crate) mod owners;
 pub(crate) mod surface;
+pub(crate) mod terrain_surface;
 #[cfg(test)]
 mod tests;
 
@@ -34,7 +43,7 @@ use crate::{
 fn query<T: Default>(
     name: &'static str,
     lot: u64,
-    f: impl FnOnce(&mut Reader, &Package) -> Result<T>,
+    f: impl FnOnce(&mut Reader, &std::sync::Arc<Package>) -> Result<T>,
 ) -> T {
     let run = || -> Result<T> {
         let package = crate::save_resource_scope::active_package()?;
@@ -44,7 +53,7 @@ fn query<T: Default>(
         let Some(reader) = readers.active.as_mut().filter(|r| r.lot_ids.contains(&lot)) else {
             return Ok(T::default());
         };
-        f(reader, package.as_deref().context("missing lot resources")?)
+        f(reader, package.as_ref().context("missing lot resources")?)
     };
     run().unwrap_or_else(|_| {
         record_unimplemented(name);
@@ -127,6 +136,40 @@ fn portals<T: Default>(
     f(&map)
 }
 
+/// Resolve a slot against the current portal table of its owner's lot.
+/// An unplaced owner, like a world without lot routing, keeps the world point.
+pub(crate) fn portal_slot(
+    object: u64,
+    point: [f32; 4],
+    age_gender_species: u32,
+    is_exit: bool,
+) -> Result<[f32; 4]> {
+    if age_gender_species == 0 {
+        return Ok(point);
+    }
+    let package = crate::save_resource_scope::active_package()?;
+    let readers = READERS
+        .lock()
+        .map_err(|_| anyhow!("saved reader lock poisoned"))?;
+    let Some(reader) = readers.active.as_ref() else {
+        return Ok(point);
+    };
+    let Some(location) = reader.locations.get(&object) else {
+        return Ok(point);
+    };
+    if reader.routing.is_none() || !reader.lot_ids.contains(&location.lot) {
+        return Ok(point);
+    }
+    let package = package.as_deref().context("missing slot lot resources")?;
+    let snapped = portals(reader, package, location.lot, |map| {
+        map.world
+            .portal_slot(point, object, age_gender_species, is_exit)
+            .map(Some)
+            .map_err(|_| anyhow!("cannot resolve portal slot"))
+    })?;
+    Ok(snapped.unwrap_or(point))
+}
+
 pub(crate) fn front_door(lot: u64, mode: u32) -> u64 {
     query("World_GetLotFrontDoorImpl", lot, |reader, package| {
         portals(reader, package, lot, |map| Ok(map.lot.front_door(mode)))
@@ -142,6 +185,10 @@ fn routing_area(room: i32, level: i32) -> u16 {
 }
 
 pub(crate) fn connected(lot: u64, room: i32, level: i32) -> *mut c_void {
+    connected_to(lot, room, level, crate::slots::allocate_words)
+}
+
+pub(crate) fn connected_to(lot: u64, room: i32, level: i32, write: arrays::Writer) -> *mut c_void {
     query("World_GetConnectedRoomsImpl", lot, |reader, package| {
         let area = routing_area(room, level);
         portals(reader, package, lot, |map| {
@@ -152,7 +199,7 @@ pub(crate) fn connected(lot: u64, room: i32, level: i32) -> *mut c_void {
                 .prepared(area)
                 .map_err(|_| anyhow!("cannot refresh room links"))?;
             let rooms = table.adjacent_rooms(area).context("lost room area")?;
-            crate::slots::allocate_words(&rooms)
+            write(&rooms)
         })
     })
 }
@@ -297,6 +344,15 @@ fn inside_ids(
 }
 
 pub(crate) fn inside(id: u64, level: i32, definition: i32) -> *mut c_void {
+    inside_to(id, level, definition, crate::slots::allocate_words)
+}
+
+pub(crate) fn inside_to(
+    id: u64,
+    level: i32,
+    definition: i32,
+    write: arrays::Writer,
+) -> *mut c_void {
     query("World_GetInsideRoomsAtLevelImpl", id, |_, package| {
         let lot = Lot::read(package, id)?;
         let bytes = lot.grid(definition)?;
@@ -315,7 +371,7 @@ pub(crate) fn inside(id: u64, level: i32, definition: i32) -> *mut c_void {
             level,
             mask.as_ref(),
         )?;
-        crate::slots::allocate_words(&ids)
+        write(&ids)
     })
 }
 

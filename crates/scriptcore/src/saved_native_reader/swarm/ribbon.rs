@@ -13,6 +13,7 @@ use super::meta::{sample, sample_color, split, transform_point};
 
 const CAMERA_STRIP: u32 = (1 << 3) | (1 << 7);
 const HOLD: u32 = 1 << 8;
+const EXPLICIT_POINTS: u32 = 1;
 
 #[derive(Clone, Copy)]
 struct Mark {
@@ -39,6 +40,26 @@ struct History {
 }
 
 impl History {
+    fn replace(&mut self, row: &Ribbon, owner: &ParticlePose, points: &[f32]) {
+        self.marks.clear();
+        self.fraction = 0.;
+        self.marks.extend(points.chunks_exact(3).map(|p| Mark {
+            center: super::parameters::local_point(owner, [-p[0], p[2], p[1]]),
+            alpha: 1.,
+        }));
+        let Some(head) = self.marks.front() else {
+            return;
+        };
+        self.head = head.center;
+        self.full =
+            row.flags & EXPLICIT_POINTS != 0 || self.marks.len() > row.segment_count as usize;
+        if !self.full {
+            if let Some(tail) = self.marks.back().copied() {
+                self.marks.push_back(tail);
+            }
+        }
+    }
+
     fn update(&mut self, row: &Ribbon, center: [f32; 3], dt: f32) {
         self.head = center;
         let current = Mark { center, alpha: 1. };
@@ -88,6 +109,8 @@ impl History {
 pub(super) struct Trail {
     effect: Arc<ParticleEffect>,
     index: usize,
+    controls: super::parameters::Controls,
+    points: Option<Box<[f32]>>,
     history: History,
     active: bool,
     lifetime: Option<f32>,
@@ -108,7 +131,7 @@ impl Trail {
     ) -> Result<Self> {
         let row = &effect.ribbons[index];
         ensure!(
-            row.flags & !HOLD == CAMERA_STRIP
+            row.flags & !(HOLD | EXPLICIT_POINTS) == CAMERA_STRIP
                 && row.directional_force == [0.; 3]
                 && row.wind == 0.
                 && row.gravity == 0.
@@ -124,7 +147,7 @@ impl Trail {
             "invalid ribbon length or lifetime"
         );
         ensure!(
-            placement.flags == 0
+            placement.flags & !(8 | 16 | 32) == 0
                 && placement.app_flags_mask == 0
                 && placement.selection_group == 0
                 && placement.time_scale == 1.
@@ -135,6 +158,8 @@ impl Trail {
         Ok(Self {
             effect,
             index,
+            controls: Default::default(),
+            points: None,
             history: History::default(),
             active: false,
             lifetime: None,
@@ -146,6 +171,15 @@ impl Trail {
             forward: [0.; 3],
             lod: [1.; 3],
         })
+    }
+
+    pub(super) fn floats(&mut self, id: i32, values: &[f32]) {
+        match (id, values) {
+            (2, [scale, ..]) => self.controls.size = *scale,
+            (5 | 6, _) => self.controls.floats(id, values, 0),
+            (14, _) => self.points = Some(values.into()),
+            _ => {}
+        }
     }
 
     pub(super) fn start(&mut self, rng: &mut ParticleRandom) {
@@ -189,7 +223,11 @@ impl Trail {
         self.forward = view.forward;
         self.lod = lod;
         self.slip += row.slip_uv_speed * 30. / row.segment_count as f32 * seconds;
-        self.history.update(row, local.map(|r| r[3]), seconds);
+        if let Some(points) = self.points.take() {
+            self.history.replace(row, &owner, &points);
+        } else if row.flags & EXPLICIT_POINTS == 0 {
+            self.history.update(row, local.map(|r| r[3]), seconds);
+        }
     }
 
     pub(super) fn visit<'a>(
@@ -198,7 +236,7 @@ impl Trail {
         tint: [f32; 4],
         visit: &mut dyn FnMut(&'a Arc<LoadedParticleEffect>, ParticleDrawable<'a>),
     ) {
-        if !self.active || self.history.marks.is_empty() {
+        if !self.active || self.history.marks.len() < 2 {
             return;
         }
         let Some(lifetime) = self.lifetime else {
@@ -207,8 +245,12 @@ impl Trail {
         let row = &self.effect.ribbons[self.index];
         let phase = self.age / lifetime;
         let color = sample_color(&row.color, phase);
-        let alpha = self.alpha * self.lod[2] * tint[3] * sample(&row.alpha, phase, 1.);
-        let scale = split(&self.owner).1 * self.size * self.lod[1];
+        let alpha = self.alpha
+            * self.lod[2]
+            * tint[3]
+            * sample(&row.alpha, phase, 1.)
+            * self.controls.alpha;
+        let scale = split(&self.owner).1 * self.size * self.lod[1] * self.controls.size;
         let center = |i| transform_point(&self.owner, self.history.sample(i).center);
         let points = self
             .history
@@ -244,7 +286,10 @@ impl Trail {
             let length_color = sample_color(&row.length_color, t);
             let mut rgba = [0.; 4];
             for channel in 0..3 {
-                rgba[channel] = tint[channel] * color[channel] * length_color[channel];
+                rgba[channel] = tint[channel]
+                    * color[channel]
+                    * length_color[channel]
+                    * self.controls.color[channel];
             }
             rgba[3] = alpha
                 * self.history.sample(i).alpha
@@ -256,6 +301,8 @@ impl Trail {
                     visit(
                         source,
                         ParticleDrawable {
+                            batch_id: -1,
+                            override_set: None,
                             sort_center,
                             position: std::array::from_fn(|axis| {
                                 (start[axis] + current[axis]) * 0.5

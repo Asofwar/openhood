@@ -3,9 +3,13 @@ use oh_formats::lot::ModelBounds;
 
 use super::NativeObjects;
 
+mod color;
 mod jet_rate;
+mod scratch;
 mod visibility;
+pub use color::{ColorMessage, ColorMessage as OpacityMessage, ModelColor};
 pub use jet_rate::JetRate;
+pub use scratch::SCRATCH_FIXUP;
 
 pub(super) struct SceneMessage {
     entity: bevy_ecs::entity::Entity,
@@ -14,7 +18,9 @@ pub(super) struct SceneMessage {
 
 enum SceneAction {
     Register(bool),
+    Scratch(bool),
     Visibility(bool),
+    SuppressModel(bool),
     Blend {
         target: f32,
         duration: f32,
@@ -23,18 +29,7 @@ enum SceneAction {
     Material(u32),
     Geometry(u32),
     Opacity(OpacityMessage),
-}
-
-/// VisualState posts opacity message `048A2325` to the scene with
-/// the fade duration, the force flag, the start colour (the RGB with the
-/// alpha of the third argument, which `World_ObjectSetOpacity` passes as 0)
-/// and the target colour.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct OpacityMessage {
-    pub duration: f32,
-    pub force: bool,
-    pub start_argb: u32,
-    pub target_argb: u32,
+    Tint(ColorMessage),
 }
 
 /// Render-facing material weight after scene updates, indexed by the full saved GUID.
@@ -45,6 +40,8 @@ pub struct ModelDrawState {
     pub in_default_scene: bool,
     /// Visibility from the object, its parent and the scene gates, independent of registration.
     pub hidden: bool,
+    /// Suppress this mesh alone. Do not hide attached effects or children.
+    pub do_not_draw: bool,
     pub propagate_fade: bool,
     /// Scene model flag `0x20` keeps the model fully opaque during fades.
     pub never_fade: bool,
@@ -56,9 +53,10 @@ pub struct ModelDrawState {
     /// Whether the stored tan fixup uses the female (kind 10) coloration.
     pub tan_fixup_female: bool,
     pub blend_weight: Option<f32>,
-    /// The last opacity message delivered to the scene model. How the scene
-    /// interpolates it is not reproduced yet.
+    /// The last opacity message delivered to the scene model.
     pub opacity: Option<OpacityMessage>,
+    /// Current scene color, which can trail the packed VisualState target.
+    pub color: ModelColor,
     pub revision: u64,
     /// Per-group shader inputs selected from the model's MTST.
     pub bound_materials: Vec<oh_formats::rcol::MaterialVariant>,
@@ -135,6 +133,8 @@ pub struct Appearance {
 
 #[derive(Clone, Copy, Debug)]
 pub struct VisualState {
+    /// Zero means use the scene's lighting.
+    pub light_rig: u32,
     visibility: visibility::Flags,
     pub propagate_fade: bool,
     /// VisualState bit `0x200`, set by `World_ObjectSetNeverFade`.
@@ -142,6 +142,7 @@ pub struct VisualState {
     /// VisualState bit `0x40`: the object lies on the world's active lot.
     /// The loader clears it. The lot object traversal sets it.
     pub on_active_lot: bool,
+    pub do_not_draw: bool,
     /// The ghost look last requested: its type, then the Sim's age, gender
     /// and species. A type above zero sets the ghost flag (`0x10000`).
     pub ghost: [u32; 2],
@@ -200,10 +201,12 @@ impl Appearance {
             bounds_source: None,
             material,
             visual: visual.map(|(geometry, argb)| VisualState {
+                light_rig: 0,
                 visibility: visibility::Flags::catalog(),
                 propagate_fade: false,
                 never_fade: false,
                 on_active_lot: false,
+                do_not_draw: false,
                 ghost: [0; 2],
                 snow_blockers: 0,
                 geometry,
@@ -244,18 +247,31 @@ impl Appearance {
                     }
                 }
             }
-            Command::Opacity { target, duration } => {
+            Command::Opacity { target, duration }
+            | Command::OpacityTransition {
+                target, duration, ..
+            } => {
                 if let Some(visual) = self.visual.as_mut() {
-                    // The VisualState opacity quantizer rounds ties to even at its f32
-                    // exponent. Keep the three existing color channels.
-                    let packed = (target * 0.99609375 + 49152.)
-                        .to_bits()
-                        .wrapping_sub(0x47400000) as i32;
-                    let argb = (visual.argb & 0x00ff_ffff) | ((packed.clamp(0, 255) as u32) << 24);
-                    if visual.argb != argb {
+                    let argb =
+                        (visual.argb & 0x00ff_ffff) | (u32::from(color::channel(target)) << 24);
+                    let start = match command {
+                        Command::OpacityTransition { start, .. } => Some(color::channel(start)),
+                        _ => None,
+                    };
+                    if start.is_some() || visual.argb != argb {
+                        dirty.opacity_start = start;
                         visual.argb = argb;
                         dirty.opacity = Some(duration);
                     }
+                }
+            }
+            Command::ColorTint {
+                rgb,
+                duration,
+                explicit,
+            } => {
+                if let Some(visual) = self.visual.as_mut() {
+                    dirty.tint = color::set_tint(&mut visual.argb, rgb, duration, explicit);
                 }
             }
         }
@@ -274,6 +290,16 @@ pub enum Command {
         target: f32,
         duration: f32,
     },
+    OpacityTransition {
+        start: f32,
+        duration: f32,
+        target: f32,
+    },
+    ColorTint {
+        rgb: [f32; 3],
+        duration: f32,
+        explicit: bool,
+    },
 }
 
 #[derive(Default, Debug, PartialEq)]
@@ -281,6 +307,9 @@ pub struct Changes {
     pub material: bool,
     pub geometry: bool,
     pub opacity: Option<f32>,
+    /// Packed explicit starting alpha, including zero for a forced fade-in.
+    pub opacity_start: Option<u8>,
+    pub tint: Option<ColorMessage>,
     pub blend: Option<(f32, f32, bool)>,
 }
 
@@ -300,6 +329,25 @@ impl NativeObjects {
             .and_then(|h| self.entity_for_handle(h))
             .and_then(|e| self.world.get::<Appearance>(e))
             .is_some_and(|a| a.visual.is_some())
+    }
+
+    /// An explicit rig survives a model replacement on this object.
+    pub fn light_rig(&self, owner: u64) -> Option<u32> {
+        let entity = self.entity_for_handle(self.handle_for_guid(owner)?)?;
+        Some(self.world.get::<Appearance>(entity)?.visual?.light_rig)
+    }
+
+    /// Only a changed rig publishes a new draw state.
+    pub fn set_light_rig(&mut self, owner: u64, id: u32) -> Option<bool> {
+        let entity = self.entity_for_handle(self.handle_for_guid(owner)?)?;
+        let mut appearance = self.world.get_mut::<Appearance>(entity)?;
+        let visual = appearance.visual.as_mut()?;
+        if visual.light_rig == id {
+            return Some(false);
+        }
+        visual.light_rig = id;
+        self.bump_revision();
+        Some(true)
     }
 
     /// `World_ObjectSetGhostState` stores the ghost look in VisualState.
@@ -334,6 +382,24 @@ impl NativeObjects {
         self.set_fade_flag(owner, enabled, FadeFlag::Propagate)
     }
 
+    /// A model-only gate. Visibility of the object for queries and slot
+    /// propagation is deliberately separate.
+    pub fn set_model_suppressed(&mut self, owner: u64, suppressed: bool) -> Option<bool> {
+        let entity = self.entity_for_handle(self.handle_for_guid(owner)?)?;
+        let mut state = self.world.get_mut::<Appearance>(entity)?;
+        let visual = state.visual.as_mut()?;
+        if visual.do_not_draw == suppressed {
+            return Some(false);
+        }
+        visual.do_not_draw = suppressed;
+        self.material_messages.push_back(SceneMessage {
+            entity,
+            action: SceneAction::SuppressModel(suppressed),
+        });
+        self.bump_revision();
+        Some(true)
+    }
+
     /// Stores VisualState bit `0x40`. A change resends the object's visibility
     /// state to the scene. Returns `None` without a VisualState, otherwise
     /// whether the bit changed.
@@ -346,9 +412,11 @@ impl NativeObjects {
             return Some(false);
         }
         visual.on_active_lot = on;
-        if let Some(mut draw) = self.world.get_mut::<ModelDrawState>(entity) {
-            draw.revision = draw.revision.wrapping_add(1);
-        }
+        let shown = visual.visibility.shown();
+        self.material_messages.push_back(SceneMessage {
+            entity,
+            action: SceneAction::Visibility(shown),
+        });
         Some(true)
     }
 
@@ -356,6 +424,15 @@ impl NativeObjects {
     pub fn on_active_lot(&self, owner: u64) -> Option<bool> {
         let entity = self.entity_for_handle(self.handle_for_guid(owner)?)?;
         Some(self.world.get::<Appearance>(entity)?.visual?.on_active_lot)
+    }
+
+    /// VisualState's ghost flag is independent of visibility and alpha.
+    pub fn is_ghost(&self, owner: u64) -> bool {
+        self.handle_for_guid(owner)
+            .and_then(|h| self.entity_for_handle(h))
+            .and_then(|e| self.world.get::<Appearance>(e))
+            .and_then(|a| a.visual)
+            .is_some_and(|v| v.ghost[0] != 0)
     }
 
     /// `World_ObjectSetNeverFade` toggles VisualState bit `0x200`, which the
@@ -583,6 +660,29 @@ impl NativeObjects {
         Some(changed)
     }
 
+    /// Copy model resources independently of transient visibility, scene
+    /// membership, shader switches, fades and inherited parent state.
+    pub fn copy_model_components(&mut self, source: u64, target: u64) {
+        let Some(entity) = self
+            .handle_for_guid(source)
+            .and_then(|id| self.entity_for_handle(id))
+        else {
+            return;
+        };
+        if let Some(original) = self.world.get::<Appearance>(entity).copied() {
+            let mut fresh =
+                Appearance::from_catalog(original.material.is_some(), original.visual.is_some());
+            fresh.material = original.material;
+            fresh.model_source = original.model_source;
+            fresh.saved_model_bounds = original.saved_model_bounds;
+            fresh.bounds_source = original.bounds_source;
+            self.restore_appearance(target, fresh);
+        }
+        if let Some(materials) = self.catalog_bindings(source).cloned() {
+            self.bind_catalog_materials(target, materials);
+        }
+    }
+
     pub fn restore_appearance(&mut self, owner: u64, appearance: Appearance) {
         self.bump_revision();
         let Some(handle) = self.handle_for_guid(owner) else {
@@ -600,6 +700,11 @@ impl NativeObjects {
                 self.world.entity_mut(entity).insert(ModelDrawState {
                     in_default_scene: !self.dynamic.contains_key(&handle),
                     hidden: appearance.scene_hidden(),
+                    do_not_draw: appearance.visual.is_some_and(|v| v.do_not_draw),
+                    color: appearance
+                        .visual
+                        .map(|v| ModelColor::new(v.argb))
+                        .unwrap_or_default(),
                     ..Default::default()
                 });
             }
@@ -620,14 +725,20 @@ impl NativeObjects {
         };
         let changes = state.apply(command);
         let material = state.material;
+        if let Some(tint) = changes.tint {
+            self.material_messages.push_back(SceneMessage {
+                entity,
+                action: SceneAction::Tint(tint),
+            });
+        }
         if let (Some(visual), Some(duration)) = (state.visual, changes.opacity) {
             let rgb = visual.argb & 0x00ff_ffff;
             self.material_messages.push_back(SceneMessage {
                 entity,
                 action: SceneAction::Opacity(OpacityMessage {
                     duration,
-                    force: false,
-                    start_argb: rgb,
+                    force: changes.opacity_start.is_some(),
+                    start_argb: rgb | (u32::from(changes.opacity_start.unwrap_or_default()) << 24),
                     target_argb: visual.argb,
                 }),
             });
@@ -762,15 +873,20 @@ impl NativeObjects {
     /// Re-register an existing model with the default scene at the next frame.
     /// A queued message belongs to this entity only, even if its GUID is reused.
     pub fn queue_model_scene_entry(&mut self, owner: u64) -> bool {
-        self.queue_registration(owner, true)
+        self.queue_model_action(owner, SceneAction::Register(true))
     }
 
     /// Post the null-scene registration without destroying the model or its pose.
     pub fn queue_model_scene_exit(&mut self, owner: u64) -> bool {
-        self.queue_registration(owner, false)
+        self.queue_model_action(owner, SceneAction::Register(false))
     }
 
-    fn queue_registration(&mut self, owner: u64, active: bool) -> bool {
+    /// Modulate the live model without overwriting its VisualState target.
+    pub fn queue_model_opacity(&mut self, owner: u64, opacity: OpacityMessage) -> bool {
+        self.queue_model_action(owner, SceneAction::Opacity(opacity))
+    }
+
+    fn queue_model_action(&mut self, owner: u64, action: SceneAction) -> bool {
         let Some(entity) = self
             .handle_for_guid(owner)
             .and_then(|handle| self.entity_for_handle(handle))
@@ -778,10 +894,8 @@ impl NativeObjects {
         else {
             return false;
         };
-        self.material_messages.push_back(SceneMessage {
-            entity,
-            action: SceneAction::Register(active),
-        });
+        self.material_messages
+            .push_back(SceneMessage { entity, action });
         true
     }
 
@@ -795,25 +909,34 @@ impl NativeObjects {
                 reset,
             } = message.action
             else {
+                if let SceneAction::Opacity(color) | SceneAction::Tint(color) = message.action {
+                    self.deliver_color(
+                        message.entity,
+                        color,
+                        matches!(message.action, SceneAction::Opacity(_)),
+                    );
+                    continue;
+                }
                 if matches!(
                     message.action,
-                    SceneAction::Register(_) | SceneAction::Visibility(_) | SceneAction::Opacity(_)
+                    SceneAction::Register(_)
+                        | SceneAction::Visibility(_)
+                        | SceneAction::Scratch(_)
+                        | SceneAction::SuppressModel(_)
                 ) {
                     if let SceneAction::Visibility(shown) = message.action {
                         if let Some(mut effect) =
                             self.world.get_mut::<super::effect::Effect>(message.entity)
                         {
-                            effect.hidden = !shown;
-                            if !shown {
-                                effect.hide_events = effect.hide_events.wrapping_add(1);
-                            }
+                            effect.set_scene_hidden(!shown);
                         }
                     }
                     if let Some(mut draw) = self.world.get_mut::<ModelDrawState>(message.entity) {
                         match message.action {
-                            SceneAction::Opacity(opacity) => draw.opacity = Some(opacity),
                             SceneAction::Register(active) => draw.in_default_scene = active,
+                            SceneAction::Scratch(enabled) => draw.set_scratch(enabled),
                             SceneAction::Visibility(shown) => draw.hidden = !shown,
+                            SceneAction::SuppressModel(value) => draw.do_not_draw = value,
                             _ => unreachable!(),
                         }
                         // Re-entry revalidates the same node without replacing its model.
@@ -855,8 +978,11 @@ impl NativeObjects {
                         draw.bound_geometry = groups;
                     }
                     SceneAction::Blend { .. }
+                    | SceneAction::Scratch(_)
                     | SceneAction::Visibility(_)
+                    | SceneAction::SuppressModel(_)
                     | SceneAction::Opacity(_)
+                    | SceneAction::Tint(_)
                     | SceneAction::Register(_) => {
                         unreachable!()
                     }
@@ -878,6 +1004,7 @@ impl NativeObjects {
                     .insert(MaterialBlend::new(target, duration, reset, current));
             }
         }
+        self.advance_colors(seconds);
         let mut completed = Vec::new();
         for (entity, mut blend, mut draw) in self
             .world

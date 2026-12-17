@@ -4,20 +4,29 @@
 use super::{fit, Arc, Phase, Playing, Request, Stage, Style, Timeline, Unsupported};
 use std::f32::consts::FRAC_PI_4;
 
-fn turn_time(angle: f32, species: u32) -> Result<f32, Unsupported> {
+pub(in super::super) fn turn_time(angle: f32, species: u32) -> Result<f32, Unsupported> {
     // Human turning uses linear interpolation in octants. The time at
     // each boundary follows a quadratic in the number of octants.
     let scale = match species {
         s if super::human(s) => 1.,
         0x200 | 0x600 => 4.,
-        0x300 | 0x400 | 0x500 | 0x700 | 0x800 => 2.5,
-        _ => return Err(Unsupported),
+        _ => 2.5,
     };
     let radians = angle.abs();
     let low = (radians / FRAC_PI_4).floor().min(3.);
     let high = (low + 1.).min(3.);
     let time = |x: f32| {
-        if x == 0. && scale == 4. {
+        // Watercraft have a separate zero-turn cost. Houseboats turn
+        // at twenty degrees per second after the first octant.
+        if matches!(species, 0x4100 | 0x4200 | 0x4300 | 0xf00) {
+            if x == 0. {
+                2.
+            } else if species == 0xf00 {
+                (1.66 * x).min(4.975)
+            } else {
+                x * 45. / 20.
+            }
+        } else if x == 0. && scale == 4. {
             0.7
         } else {
             scale * (4. + x * (9. - x)) / 40.
@@ -210,6 +219,7 @@ impl Timeline {
         self.active = Some(Playing {
             phase,
             track: Arc::new(track),
+            group: self.group_tracks(phase, style, axes)?,
             clock: 0.,
             rate,
             gain,

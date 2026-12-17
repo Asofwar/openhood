@@ -102,7 +102,7 @@ fn restores_ceiling_light_dimmer_and_resource_from_its_saved_placement() {
 
 #[test]
 fn reads_common_descriptors_and_keeps_uninterpreted_tail() {
-    for version in [31u16, 32, 35, 39, 43, 45, 69] {
+    for version in [31u16, 32, 35, 38, 39, 43, 44, 45, 56, 57, 65, 67, 69] {
         let bytes = descriptor(version);
         let lot = lot::parse_description(&bytes).unwrap();
         assert_eq!(lot.version, version);
@@ -112,10 +112,13 @@ fn reads_common_descriptors_and_keeps_uninterpreted_tail() {
         assert_eq!(lot.display_level, 3);
         assert_eq!(lot.class, 1);
         assert_eq!(lot.subtype, (version >= 35).then_some(9));
+        assert_eq!(lot.beautiful_vista, 7.25);
+        assert_eq!(lot.additional_property_value, 0.75);
         assert_eq!(lot.build_buy_enabled, version < 34);
         assert_eq!(lot.houseboat, version >= 62);
         assert!(lot.tail.ends_with(&[7, 8]));
         assert_eq!(lot.text_keys, ["N", "", "A"]);
+        assert_eq!(lot.text_ids, [11, 22, 0x1_0000_0003]);
         for end in 0..bytes.len() - 2 {
             assert!(lot::parse_description(&bytes[..end]).is_err());
         }
@@ -366,6 +369,50 @@ fn terrain_layers_preserve_texture_order() {
 }
 
 #[test]
+fn version_13_terrain_layers_keep_two_trailer_words_even_when_empty() {
+    let layers = [(31u16, 1700u32), (12, 52)];
+    for records in [&layers[..0], &layers[..]] {
+        let mut bytes = Vec::new();
+        let count = records.len() as u32;
+        words(&mut bytes, &[13, count]);
+        for &(texture, coverage) in records {
+            bytes.extend(texture.to_le_bytes());
+            words(&mut bytes, &[coverage]);
+        }
+        words(&mut bytes, &[u32::MAX, count]);
+        let parsed = lot::parse_terrain_layers(&bytes).unwrap();
+        assert_eq!(parsed.version, 13);
+        assert_eq!(parsed.saved_word, None);
+        assert_eq!(parsed.trailer, [u32::MAX, count]);
+        assert_eq!(
+            parsed
+                .layers
+                .iter()
+                .map(|layer| (layer.texture_ref, layer.coverage_count))
+                .collect::<Vec<_>>(),
+            records
+        );
+        for end in 0..bytes.len() {
+            assert!(lot::parse_terrain_layers(&bytes[..end]).is_err());
+        }
+        bytes.push(0);
+        assert!(lot::parse_terrain_layers(&bytes).is_err());
+    }
+}
+
+#[test]
+fn unknown_terrain_layer_versions_reject_an_otherwise_valid_header() {
+    for version in [11, 15] {
+        let mut bytes = Vec::new();
+        words(&mut bytes, &[version, 0, u32::MAX, 0]);
+        assert!(matches!(
+            lot::parse_terrain_layers(&bytes),
+            Err(lot::Error::Version { version: found, .. }) if found == version
+        ));
+    }
+}
+
+#[test]
 fn saved_terrain_layers_insert_one_word_between_the_trailer_words() {
     let mut bytes = Vec::new();
     words(&mut bytes, &[14, 1]);
@@ -380,7 +427,7 @@ fn saved_terrain_layers_insert_one_word_between_the_trailer_words() {
     for end in 0..bytes.len() {
         assert!(lot::parse_terrain_layers(&bytes[..end]).is_err());
     }
-    // A version-12 header cannot carry the extra word, and other versions are rejected.
+    // Neither world version can carry the extra word from a save.
     bytes[0] = 12;
     assert!(lot::parse_terrain_layers(&bytes).is_err());
     bytes[0] = 13;
@@ -546,7 +593,11 @@ fn descriptor(version: u16) -> Vec<u8> {
 
 fn descriptor_with(version: u16, class: u32, subtype: u32) -> Vec<u8> {
     let mut bytes = version.to_le_bytes().to_vec();
-    bytes.extend([0; 24]);
+    bytes.extend(
+        [11u64, 22, 0x1_0000_0003]
+            .into_iter()
+            .flat_map(u64::to_le_bytes),
+    );
     words(&mut bytes, &[2]);
     bytes.extend([b'O', 0, b'H', 0]);
     if version >= 32 {
@@ -566,7 +617,7 @@ fn descriptor_with(version: u16, class: u32, subtype: u32) -> Vec<u8> {
     if version >= 35 {
         words(&mut bytes, &[subtype]);
     }
-    bytes.extend([0; 12]);
+    words(&mut bytes, &[7.25f32.to_bits(), 0.75f32.to_bits(), 9]);
     if version >= 34 {
         bytes.push(0); // Build and buy disabled.
     }

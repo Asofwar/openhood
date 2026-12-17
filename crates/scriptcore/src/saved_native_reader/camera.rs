@@ -5,11 +5,18 @@ use crate::saved_camera::{
 use super::{record_initialization_stub, record_unimplemented_in, Reader, READERS};
 use std::sync::OnceLock;
 
+pub(crate) mod cas;
+pub(crate) mod controller;
+pub(crate) mod flight;
 pub(crate) mod map;
+pub(crate) mod motion;
+pub(crate) mod photo;
 pub(crate) mod shake;
+pub(crate) mod tether;
 pub(super) mod transition;
+pub(crate) mod travel;
 mod visibility;
-pub(crate) use visibility::distant_clip_planes;
+pub(crate) use visibility::{distant_clip_planes, position as screen_position};
 pub(super) use visibility::{sphere_on_screen, Visibility};
 
 type FollowSink = extern "system" fn(u64, u32);
@@ -115,7 +122,39 @@ pub(crate) fn disable_object_follow() {
     }
 }
 
+pub(crate) fn unlock() {
+    if controller::main_mode(|state| state.locked = false) {
+        disable_object_follow();
+    }
+}
+
+pub(crate) fn lock(guid: u64, offset: [f32; 3], zoom: f32, pitch: f32, yaw: f32, duration: f32) {
+    if !controller::main_mode(|state| state.locked = false) {
+        return;
+    }
+    begin_follow(guid, offset, Some(duration));
+    map::lerp(zoom, pitch, yaw, duration);
+    let changed = READERS.lock().is_ok_and(|mut readers| {
+        let Some(r) = readers
+            .active
+            .as_mut()
+            .filter(|r| r.camera_controller_type == MAIN_CONTROLLER)
+        else {
+            return false;
+        };
+        r.camera_controls.locked = true;
+        std::mem::take(&mut r.camera_map)
+    });
+    if changed {
+        map::notify_mode(false);
+    }
+}
+
 pub(crate) fn enable_object_follow(guid: u64, offset: [f32; 3]) {
+    begin_follow(guid, offset, None);
+}
+
+fn begin_follow(guid: u64, offset: [f32; 3], move_time: Option<f32>) {
     disable_object_follow();
     {
         let Ok(mut readers) = READERS.lock() else {
@@ -136,6 +175,20 @@ pub(crate) fn enable_object_follow(guid: u64, offset: [f32; 3]) {
         });
     }
     notify(guid, true);
+    // Follow callbacks can detach the camera or select a different object.
+    if let Some(duration) = move_time {
+        let target = READERS.lock().ok().and_then(|readers| {
+            let r = readers.active.as_ref()?;
+            let follow = r.camera_follow.filter(|f| !f.closing && f.guid == guid)?;
+            Some(follow.target(r))
+        });
+        match target {
+            Some(Some(point)) => travel::to_follow(point, duration),
+            Some(None) => disable_object_follow(),
+            None => {}
+        }
+        return;
+    }
     let lost = READERS
         .lock()
         .is_ok_and(|mut readers| readers.active.as_mut().is_some_and(update_follow));
@@ -156,10 +209,18 @@ pub(super) fn update_follow(reader: &mut Reader) -> bool {
     let Some(camera) = reader.applied_camera else {
         return false;
     };
-    if follow.closing || camera.target == target {
+    if follow.closing
+        || (reader.camera_controls.locked && reader.camera_travel.is_some())
+        || camera.target == target
+    {
         return false;
     }
     let eye = std::array::from_fn(|axis| target[axis] + (camera.eye[axis] - camera.target[axis]));
+    if reader.camera_controls.stairs
+        && travel::step_follow(reader, camera, SavedCameraView { eye, target })
+    {
+        return false;
+    }
     if !apply_pose(reader, eye, target) {
         record_unimplemented_in(reader, "Camera_EnableObjectFollow");
         return true;
@@ -167,7 +228,7 @@ pub(super) fn update_follow(reader: &mut Reader) -> bool {
     false
 }
 
-fn apply_pose(reader: &mut Reader, eye: [f32; 3], target: [f32; 3]) -> bool {
+pub(super) fn apply_pose(reader: &mut Reader, eye: [f32; 3], target: [f32; 3]) -> bool {
     let forward = std::array::from_fn(|axis| target[axis] - eye[axis]);
     if !reader.particle_scene.set_view(eye, forward) {
         return false;
@@ -194,6 +255,7 @@ pub(crate) fn set_position_and_target(eye: [f32; 3], target: [f32; 3]) {
         }
         // A restored or scripted pose replaces even an off-axis sky focus.
         reader.camera_transition = transition::Transition::default();
+        reader.camera_travel = None;
         true
     });
     if !accepted {
@@ -206,6 +268,18 @@ pub(crate) fn set_position_and_target(eye: [f32; 3], target: [f32; 3]) {
 pub(crate) struct CameraTuning {
     pub(crate) values: Vec<f32>,
     pub(crate) flag: bool,
+}
+
+// Mode values can arrive while the startup scripts run, before any
+// Reader exists. Preserve the current domain's controller configuration.
+type Modes = std::collections::BTreeMap<u32, CameraTuning>;
+static MODES: std::sync::Mutex<Modes> = std::sync::Mutex::new(Modes::new());
+
+pub(super) fn initial_tuning() -> Modes {
+    MODES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
 }
 
 /// `Camera_LoadTuning` passes the script's values
@@ -221,14 +295,16 @@ pub(crate) fn load_tuning(kind: u32, values: Option<Option<Vec<f32>>>, flag: i8)
         return;
     }
     let accepted = READERS.lock().is_ok_and(|mut readers| {
+        let tuning = CameraTuning {
+            values: values.unwrap_or_default(),
+            flag: flag != 0,
+        };
+        MODES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(kind, tuning.clone());
         if let Some(reader) = readers.active.as_mut() {
-            reader.camera_tuning.insert(
-                kind,
-                CameraTuning {
-                    values: values.unwrap_or_default(),
-                    flag: flag != 0,
-                },
-            );
+            reader.camera_tuning.insert(kind, tuning);
         }
         true
     });
@@ -264,6 +340,14 @@ pub(crate) fn object_on_screen(guid: u64) -> i8 {
             0
         }
     }
+}
+
+pub(super) fn steering_at(
+    reader: &Reader,
+    guid: u64,
+    point: [f32; 3],
+) -> Result<bool, crate::route_plan::Unsupported> {
+    visibility::steering_at(reader, guid, Some(point))
 }
 
 /// Body selection uses a larger sphere and the simulation camera only.
@@ -312,12 +396,98 @@ fn publish_manual(planes: Option<ScreenCameraPlanes>, pose: Option<SavedCameraVi
 fn with_controller<T>(read: impl FnOnce(SavedCameraView, [f32; 3]) -> T) -> Option<T> {
     let readers = READERS.lock().ok()?;
     let reader = readers.active.as_ref()?;
+    if reader.camera_controller_type == cas::CONTROLLER {
+        let pose = reader.applied_camera?;
+        return Some(read(pose, pose.target));
+    }
     if let Some(pose) = reader.camera_visibility.manual_pose() {
         // The free camera has no scripted orbit or independent sky projection.
         return Some(read(pose, pose.target));
     }
     let pose = reader.applied_camera?;
     Some(read(pose, reader.camera_transition.centre(pose)))
+}
+
+pub(crate) fn orientation() -> [f32; 2] {
+    with_controller(transition::orientation)
+        .flatten()
+        .unwrap_or_default()
+}
+
+pub(crate) fn inverted(key: &str) -> i8 {
+    i8::from(crate::device_config::get_property(Some(key.into()), 0) != 0)
+}
+
+/// # Safety
+/// The script supplies two writable float outputs. Leave them unchanged
+/// before the main controller has received its limits.
+#[allow(unsafe_code)]
+pub(crate) unsafe fn regular_limits(low: *mut std::ffi::c_void, high: *mut std::ffi::c_void) {
+    let Ok(readers) = READERS.lock() else {
+        return;
+    };
+    let Some(values) = readers
+        .active
+        .as_ref()
+        .and_then(|r| r.camera_tuning.get(&0))
+        .and_then(|t| t.values.get(49..=51))
+    else {
+        return;
+    };
+    for (out, value) in [(low, values[0]), (high, values[2])] {
+        if !out.is_null() {
+            // SAFETY: the caller supplies one writable float at each address.
+            unsafe { out.cast::<f32>().write_unaligned(value) };
+        }
+    }
+}
+
+/// Project the sight line onto the horizontal plane at the object's
+/// elevation. A sky-facing camera mirrors its vertical component. For
+/// a level camera the plane intersection is undefined.
+fn projected_distance(view: SavedCameraView, point: [f32; 3]) -> f32 {
+    let [x, y, z]: [f32; 3] = std::array::from_fn(|i| view.target[i] - view.eye[i]);
+    if y == 0. {
+        return f32::MAX;
+    }
+    let scale = (point[1] - view.eye[1]) / -y.abs();
+    let dx = point[0] - (view.eye[0] + x * scale);
+    let dz = point[2] - (view.eye[2] + z * scale);
+    (dz * dz + dx * dx).sqrt()
+}
+
+pub(crate) fn distance_to_object(guid: u64) -> f32 {
+    let Ok(readers) = READERS.lock() else {
+        return 0.;
+    };
+    let Some(reader) = readers.active.as_ref() else {
+        return 0.;
+    };
+    let Some(view) = reader
+        .camera_visibility
+        .manual_pose()
+        .or(reader.applied_camera)
+    else {
+        return 0.;
+    };
+    reader.world.world_pose(guid).map_or(f32::MAX, |pose| {
+        projected_distance(view, pose.transform_point([0.; 3]))
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn object_plane_changes_camera_distance_even_with_the_same_horizontal_point() {
+    let mut view = SavedCameraView {
+        eye: [1., 12., 14.],
+        target: [1., 2., 4.],
+    };
+    assert_eq!(projected_distance(view, [4., 2., 8.]), 5.);
+    assert_eq!(projected_distance(view, [4., 6., 8.]), 3.);
+    view.target[1] = 22.;
+    assert_eq!(projected_distance(view, [4., 6., 8.]), 3.);
+    view.target[1] = 12.;
+    assert_eq!(projected_distance(view, [4., 6., 8.]), f32::MAX);
 }
 
 /// Position of the active controller's eye in world space.
@@ -389,6 +559,60 @@ pub unsafe extern "C" fn openhood_get_saved_camera_v2(out: *mut SavedCameraFrame
         projection_offset: reader.camera_shake.offset,
     };
     unsafe { out.write_unaligned(frame) };
+    1
+}
+
+/// Reads a pose, displacement and controller field of view in one lock.
+///
+/// # Safety
+/// A non-null output is writable for one SavedCameraOptics.
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn openhood_get_saved_camera_v3(
+    out: *mut crate::saved_camera::SavedCameraOptics,
+) -> i32 {
+    if out.is_null() {
+        return 0;
+    }
+    let Some(frame) = projection() else { return 0 };
+    unsafe { out.write_unaligned(frame.optics) }
+    1
+}
+
+fn projection() -> Option<crate::saved_camera::SavedCameraProjection> {
+    let readers = READERS.lock().ok()?;
+    let r = readers.active.as_ref()?;
+    let cas = r.cas_scene.camera();
+    let (up, depths) = cas
+        .then(|| r.camera_controls.cas.projection())
+        .flatten()
+        .unwrap_or(([0., 1., 0.], [0.; 2]));
+    Some(crate::saved_camera::SavedCameraProjection {
+        optics: crate::saved_camera::SavedCameraOptics {
+            pose: r.applied_camera?,
+            projection_offset: if cas { [0.; 2] } else { r.camera_shake.offset },
+            horizontal_fov: photo::lens(r).unwrap_or(0.),
+        },
+        cas: u32::from(cas),
+        up,
+        depths,
+    })
+}
+
+/// Reads the lens, pose, clip range and active channel from one world snapshot.
+///
+/// # Safety
+/// A non-null output is writable for one SavedCameraProjection.
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn openhood_get_saved_camera_v4(
+    out: *mut crate::saved_camera::SavedCameraProjection,
+) -> i32 {
+    if out.is_null() {
+        return 0;
+    }
+    let Some(frame) = projection() else { return 0 };
+    unsafe { out.write_unaligned(frame) }
     1
 }
 
@@ -485,6 +709,42 @@ mod tests {
             }),
             location: None,
         }
+    }
+
+    #[test]
+    fn follow_lock_releases_the_old_object_and_leaves_map_view() -> anyhow::Result<()> {
+        let _guard = TEST_WORLD.lock().unwrap_or_else(|e| e.into_inner());
+        let world = NativeObjects::from_saved([object(14, Some([20., 8., 5.]))])?;
+        let _mount =
+            SavedNativeReader::mount(world, [], vec![], 1, vec![], Default::default(), None)?;
+        set_position_and_target([0., 4., 8.], [1., 0., 2.]);
+        READERS.lock().unwrap().active.as_mut().unwrap().camera_map = true;
+        lock(14, [0., 1., 0.], 4., -20., 30., 0.3);
+        assert_eq!(object_follow_id(), 14);
+        assert_eq!(is_map_view_mode_enabled(), 0);
+        assert!(
+            READERS
+                .lock()
+                .unwrap()
+                .active
+                .as_ref()
+                .unwrap()
+                .camera_controls
+                .locked
+        );
+        unlock();
+        assert_eq!(object_follow_id(), 0);
+        assert!(
+            !READERS
+                .lock()
+                .unwrap()
+                .active
+                .as_ref()
+                .unwrap()
+                .camera_controls
+                .locked
+        );
+        Ok(())
     }
 
     #[test]

@@ -1,5 +1,5 @@
 use anyhow::{ensure, Result};
-use glam::{Mat3, Mat4, Vec4};
+use glam::{Mat3, Mat4, Vec3, Vec4};
 use wgpu::{util::DeviceExt, *};
 
 use super::{GpuMaterials, GpuMesh, PreparedMesh, PreviewRenderer};
@@ -15,6 +15,30 @@ pub struct Influence {
 }
 
 impl Influence {
+    /// Project a single catalog vertex with the same normalized weights as
+    /// the GPU. Used to fit a thumbnail before submitting the character draw.
+    pub fn posed_position(&self, position: [f32; 3], palette: &[Mat4]) -> Option<[f32; 3]> {
+        if self.weights == [0.; 4] {
+            return Some(position);
+        }
+        let mut point = Vec4::ZERO;
+        let vertex = Vec4::new(position[0], position[1], position[2], 1.);
+        for (joint, weight) in self.joints.into_iter().zip(self.weights) {
+            if weight > 0. {
+                point += (*palette.get(joint as usize)? * vertex) * weight;
+            }
+        }
+        Some(point.truncate().to_array())
+    }
+
+    /// Joints contributing to this vertex's position, including a rigid binding.
+    pub fn active_joints(&self) -> impl Iterator<Item = usize> {
+        self.joints
+            .into_iter()
+            .zip(self.weights)
+            .filter_map(|(slot, weight)| (weight > 0.).then_some(slot as usize))
+    }
+
     /// Validates every slot and normalizes positive weights. All zeros preserve the vertex.
     pub fn new(joints: [u32; 4], weights: [f32; 4], joint_count: usize) -> Result<Self> {
         ensure!(
@@ -35,6 +59,39 @@ impl Influence {
         };
         Ok(Self { joints, weights })
     }
+
+    /// Evaluate one skinned position for fitting cameras to a captured pose.
+    pub fn position(&self, vertex: [f32; 3], palette: &[Mat4]) -> Result<Vec3> {
+        let vertex = Vec3::from_array(vertex);
+        let mut result = Vec3::ZERO;
+        if self.weights == [0.; 4] {
+            return Ok(vertex);
+        }
+        for (joint, weight) in self.joints.into_iter().zip(self.weights) {
+            if weight > 0. {
+                let matrix = palette
+                    .get(joint as usize)
+                    .ok_or_else(|| anyhow::anyhow!("joint outside camera palette"))?;
+                result += matrix.transform_point3(vertex) * weight;
+            }
+        }
+        ensure!(result.is_finite(), "invalid skinned position");
+        Ok(result)
+    }
+}
+
+#[test]
+fn camera_positions_share_normalized_influences_and_rigid_vertices() -> Result<()> {
+    let influence = Influence::new([0, 1, 1, 0], [2., 2., 0., 0.], 2)?;
+    let palette = [Mat4::IDENTITY, Mat4::from_translation(2. * Vec3::X)];
+    assert_eq!(
+        influence.position([0., 1., 0.], &palette)?,
+        Vec3::new(1., 1., 0.)
+    );
+    assert!(influence.position([0.; 3], &palette[..1]).is_err());
+    let rigid = Influence::new([0; 4], [0.; 4], 1)?;
+    assert_eq!(rigid.position([0., 1., 0.], &palette)?, Vec3::Y);
+    Ok(())
 }
 
 #[repr(C)]

@@ -7,11 +7,17 @@ use std::{
 
 use crate::resource_handle;
 
+pub(crate) mod animation;
 pub(crate) mod apply_preset;
 pub(crate) mod blends;
+pub(crate) mod bones;
 pub(crate) mod cache;
 mod hair;
+pub(crate) mod model;
+pub(crate) mod part_cache;
 pub(crate) mod parts;
+pub(crate) mod picking;
+pub(crate) mod user_outfits;
 
 pub(crate) use hair::legacy_outfit_colors;
 
@@ -37,11 +43,14 @@ struct Builder {
     fur_map: [u8; 16],
     facial_blends: VecDeque<blends::Weight>,
     parts: Vec<parts::Part>,
+    part_cache: Option<part_cache::Cache>,
+    model: model::Pipeline,
+    picking: picking::State,
     material_seed: u32,
     object_id: u64,
     dirty: u32,
     dirty_atlases: [u32; 2],
-    rig_dirty: bool,
+    animation: animation::Phase,
 }
 
 impl Builder {
@@ -128,6 +137,11 @@ pub(crate) fn set_skin_tone(handle: u32, key: [u8; 16]) {
         b.dirty_atlases[0] |= ALL_ATLASES;
         b.dirty |= 0x101;
     });
+}
+
+pub(crate) fn skin_ramp(handle: u32) -> [u8; 16] {
+    let key = with(handle, |builder| builder.skin_tone);
+    crate::resources::skin::ramp(key)
 }
 
 pub(crate) fn set_skin_tone_index(handle: u32, index: f32) {
@@ -242,11 +256,11 @@ pub(crate) fn clear_facial_blends(handle: u32) {
 }
 
 pub(crate) fn is_dirty(handle: u32) -> bool {
-    with(handle, |b| b.dirty != 0)
+    with(handle, |b| b.dirty != 0 || b.model.pending())
 }
 
 pub(crate) fn is_rig_dirty(handle: u32) -> bool {
-    with(handle, |b| b.rig_dirty)
+    with(handle, |b| b.animation.dirty())
 }
 
 #[cfg(test)]

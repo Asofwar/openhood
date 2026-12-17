@@ -31,6 +31,9 @@ impl SavedRoute {
             return;
         }
         plan.subpaths = Arc::from(&plan.subpaths[1..]);
+        if !plan.shared_paths.is_empty() {
+            plan.shared_paths.remove(0);
+        }
         if !plan.progress.is_empty() {
             plan.progress.remove(0);
         }

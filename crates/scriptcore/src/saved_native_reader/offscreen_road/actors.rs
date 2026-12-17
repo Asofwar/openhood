@@ -37,20 +37,28 @@ fn body(reader: &super::super::Reader, owner: u64) -> Result<Option<IndexItem>, 
 }
 
 #[cfg(native_stubs)]
-pub(in crate::saved_native_reader) fn followers_allow(
+pub(in crate::saved_native_reader) fn blocking_follower(
     reader: &super::super::Reader,
     subject: u64,
     ignored: &[u64],
     place: RoadPlace,
     bounds: Option<slope::Bounds>,
-) -> Result<bool, Unsupported> {
-    let moving = others(
-        subject,
-        ignored,
-        reader.routes.followers.keys().copied(),
-        |id| body(reader, id),
-    );
-    clear(place, bounds, &moving)
+) -> Result<Option<u64>, Unsupported> {
+    let (half, center) = query_box(place, bounds);
+    let mut result = Ok(None);
+    for &id in reader.routes.followers.keys() {
+        if id == subject || ignored.contains(&id) {
+            continue;
+        }
+        match body(reader, id) {
+            Ok(Some(body)) if body.overlaps_box(half, center, place.rotation) => {
+                return Ok(Some(id))
+            }
+            Ok(_) => {}
+            Err(Unsupported) => result = Err(Unsupported),
+        }
+    }
+    result
 }
 
 impl Actor {
@@ -113,17 +121,22 @@ impl Actor {
     }
 }
 
-fn clear(
-    place: RoadPlace,
-    bounds: Option<slope::Bounds>,
-    moving: &[Result<IndexItem, Unsupported>],
-) -> Result<bool, Unsupported> {
+fn query_box(place: RoadPlace, bounds: Option<slope::Bounds>) -> ([f32; 3], [f32; 3]) {
     let mut center = place.position;
     let mut half = [1.; 3];
     if let Some([low, high]) = bounds {
         half = std::array::from_fn(|i| (high[i] - low[i]) * 0.5);
         center[1] += half[1];
     }
+    (half, center)
+}
+
+fn clear(
+    place: RoadPlace,
+    bounds: Option<slope::Bounds>,
+    moving: &[Result<IndexItem, Unsupported>],
+) -> Result<bool, Unsupported> {
+    let (half, center) = query_box(place, bounds);
     let mut result = Ok(true);
     for other in moving {
         match other {

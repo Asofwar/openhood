@@ -6,7 +6,7 @@
 use std::{ffi::c_void, sync::Mutex};
 
 #[cfg(native_stubs)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct DisplayMode {
     width: u32,
     height: u32,
@@ -16,6 +16,17 @@ struct DisplayMode {
 
 #[cfg(native_stubs)]
 static DISPLAY: Mutex<Option<DisplayMode>> = Mutex::new(None);
+
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+pub(crate) mod video;
+
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+pub(crate) mod state;
+
+#[cfg(any(native_stubs, test))]
+pub(crate) mod media;
 
 /// The live 3D render target can have a different aspect from the UI layout.
 #[cfg(native_stubs)]
@@ -43,7 +54,16 @@ pub extern "system" fn oh_set_display_mode_v1(
         refresh,
         fullscreen: u8::from(fullscreen != 0),
     });
-    *DISPLAY.lock().unwrap_or_else(|e| e.into_inner()) = mode;
+    let old = std::mem::replace(
+        &mut *DISPLAY.lock().unwrap_or_else(|e| e.into_inner()),
+        mode,
+    );
+    if let (Some(old), Some(new)) = (old, mode) {
+        if old != new {
+            let values = |m: DisplayMode| [m.width, m.height, m.refresh, u32::from(m.fullscreen)];
+            crate::windows::services::display_changed(values(old), values(new));
+        }
+    }
 }
 
 /// The three by-reference integers precede a single I1 flag. With no
@@ -88,6 +108,7 @@ pub(crate) fn declared_options(rules: &str) -> Vec<&str> {
         .collect()
 }
 
+#[cfg(test)]
 /// Outcome of reading one option.
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) enum OptionValue {
@@ -95,7 +116,7 @@ pub(crate) enum OptionValue {
     Undeclared,
     /// The stored profile value.
     Value(u32),
-    /// The value would come from the rules' defaults, which are not evaluated.
+    /// The profile does not select a valid setting. Consult the active rule defaults.
     Unresolved,
 }
 
@@ -133,6 +154,11 @@ fn property_value(profile: Option<&str>, name: &str, fallback: i32) -> i32 {
     let Some(text) = profile.and_then(|profile| profile_entries(profile, name).last()) else {
         return fallback;
     };
+    decimal(text)
+}
+
+fn decimal(text: &str) -> i32 {
+    let text = text.trim_start();
     let sign = if text.starts_with('-') { -1 } else { 1 };
     text.strip_prefix(['+', '-'])
         .unwrap_or(text)
@@ -146,20 +172,20 @@ fn property_value(profile: Option<&str>, name: &str, fallback: i32) -> i32 {
 }
 
 #[cfg(native_stubs)]
-fn read_profile() -> Option<String> {
-    let dir = std::env::var_os("OPENHOOD_USER_DIR")?;
-    let bytes = std::fs::read(std::path::Path::new(&dir).join("Options.ini")).ok()?;
-    Some(String::from_utf8_lossy(&bytes).into_owned())
-}
+pub(crate) mod profile;
+
+#[cfg(native_stubs)]
+pub(crate) use profile::read as read_profile;
 
 #[cfg(native_stubs)]
 pub(crate) fn get_property(name: Option<std::ffi::OsString>, fallback: i32) -> i32 {
     let Some(key) = name.as_deref().and_then(std::ffi::OsStr::to_str) else {
         return fallback;
     };
-    property_value(read_profile().as_deref(), key, fallback)
+    state::property(key).unwrap_or_else(|| property_value(read_profile().as_deref(), key, fallback))
 }
 
+#[cfg(test)]
 /// Looks up an option by its exact declared name.
 pub(crate) fn option_value(rules: &str, profile: Option<&str>, name: &str) -> OptionValue {
     if !declared_options(rules).contains(&name) {
@@ -294,25 +320,7 @@ pub(crate) unsafe fn get_option(
     name: Option<std::ffi::OsString>,
     value: *mut core::ffi::c_void,
 ) -> i8 {
-    const ENTRY: &str = "DeviceConfig_GetOption";
-    let (Some(rules), Some(name)) = (rules(), name.and_then(|n| n.into_string().ok())) else {
-        crate::saved_native_reader::record_unimplemented(ENTRY);
-        return 0;
-    };
-    let profile = read_profile();
-    match option_value(rules, profile.as_deref(), &name) {
-        OptionValue::Undeclared => 0,
-        OptionValue::Value(stored) => {
-            if let Some(out) = unsafe { value.cast::<u32>().as_mut() } {
-                *out = stored;
-            }
-            1
-        }
-        OptionValue::Unresolved => {
-            crate::saved_native_reader::record_unimplemented(ENTRY);
-            0
-        }
-    }
+    unsafe { state::option(name, value, false) }
 }
 
 #[cfg(test)]

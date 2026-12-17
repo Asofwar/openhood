@@ -33,6 +33,8 @@ internal static class Tests
         RepairsBothObjectCreationReturnStacks();
         RedirectsOnlyCountedLockKeyImports();
         RedirectsTheFootprintEnableImport();
+        FootprintOutputsKeepAbsentAndEmptyArraysDistinct();
+        PlacementArraysPreserveEachReferenceSeparately();
         ForwardsOriginalFrameCallback();
         var unrelated = CreateFixture(false);
         Check(ReferenceEquals(AssemblyRewriter.Rewrite(unrelated), unrelated), "unaffected image");
@@ -280,6 +282,41 @@ internal static class Tests
                 }
             }
         }
+    }
+
+    private static void PlacementArraysPreserveEachReferenceSeparately()
+    {
+        ulong[] types = new ulong[] { 3 };
+        ulong[] data = new ulong[] { 7 };
+        IntPtr block = Marshal.AllocCoTaskMem(12);
+        Marshal.WriteInt32(block, 2);
+        Marshal.WriteInt64(block, 4, unchecked((long)0xfedcba9876543210UL));
+        SlotNamesMarshaler.AdoptPlacementValues(ref types, block);
+        SlotNamesMarshaler.AdoptPlacementValues(ref data, IntPtr.Zero);
+        Check(types.Length == 1 && types[0] == 0xfedcba9876543210UL, "untruncated placement output");
+        Check(data.Length == 1 && data[0] == 7, "untouched second array");
+        block = Marshal.AllocCoTaskMem(4);
+        Marshal.WriteInt32(block, 0);
+        SlotNamesMarshaler.AdoptPlacementValues(ref data, block);
+        Check(data.Length == 0, "explicit empty placement output");
+    }
+
+    private static void FootprintOutputsKeepAbsentAndEmptyArraysDistinct()
+    {
+        var names = SlotNamesMarshaler.GetInstance("footprint-names");
+        Check(names.MarshalNativeToManaged(IntPtr.Zero) == null, "absent footprint");
+        var empty = Marshal.AllocCoTaskMem(4);
+        Marshal.WriteInt32(empty, 0);
+        Check(((uint[])names.MarshalNativeToManaged(empty)).Length == 0, "empty primary resource");
+        int[] original = new[] { -9 };
+        int[] output = original;
+        SlotNamesMarshaler.AdoptIndices(ref output, IntPtr.Zero);
+        Check(ReferenceEquals(original, output), "no hit preserves the reference");
+        var buffer = Marshal.AllocCoTaskMem(16);
+        Marshal.Copy(new[] { 3, 2, 2, 5 }, 0, buffer, 4);
+        SlotNamesMarshaler.AdoptIndices(ref output, buffer);
+        Check(output.Length == 3 && output[0] == 2 && output[1] == 2 && output[2] == 5,
+            "one index for each polygon hit");
     }
 
     private static void RedirectsTheFootprintEnableImport()

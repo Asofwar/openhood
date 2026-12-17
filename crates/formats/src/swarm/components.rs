@@ -438,19 +438,27 @@ pub struct Ribbon {
     pub map_repulse_strength: f32,
 }
 
-/// A sprite row. Most field meanings are not established, so they keep neutral names.
+/// A kind 15 beam. The original public reader named this record Sprite.
 #[derive(Debug, PartialEq)]
 pub struct Sprite {
     pub flags: u32,
+    /// Segment count followed by the secondary subdivision word.
     pub words: [u32; 2],
+    /// Seconds per cycle.
     pub value: f32,
+    /// Cycle count, or zero for continuous animation.
     pub short: u16,
+    /// Width over the cycle.
     pub curve: Curve,
     pub color: ColorCurve,
+    /// Opacity over the cycle.
     pub second_curve: Curve,
-    pub scalars: [f32; 3],
+    /// Texture scroll and repetitions, followed by fade-in and fade-out rates.
+    pub scalars: [f32; 4],
+    /// Local start and end points, both little endian.
     pub vectors: [[f32; 3]; 2],
-    pub parameters: [f32; 16],
+    /// Endpoint tangent angles and lengths, angular animation and noise.
+    pub parameters: [f32; 15],
     pub draw: ParticleDraw,
     pub trailing: u8,
 }
@@ -1465,9 +1473,10 @@ mod tests {
             .curve(1.0)
             .colors(1.0)
             .curve(1.0)
-            .fs(3, 0.0)
-            .le(6, 0.0)
-            .fs(16, 0.25)
+            .fs(4, 0.5)
+            .le(3, -2.)
+            .le(3, 3.)
+            .fs(15, 0.25)
             .draw(0x44)
             .u8(6);
         let Component::Sprite(sprite) = read(15, 2, sprite) else {
@@ -1477,7 +1486,9 @@ mod tests {
             (sprite.words, sprite.short, sprite.trailing),
             ([2, 3], 5, 6)
         );
-        assert_eq!(sprite.parameters, [0.25; 16]);
+        assert_eq!(sprite.scalars, [0.5; 4]);
+        assert_eq!(sprite.vectors, [[-2.; 3], [3.; 3]]);
+        assert_eq!(sprite.parameters, [0.25; 15]);
     }
 
     #[test]

@@ -38,6 +38,7 @@ struct Blocker {
     mask: u64,
     subject: u64,
     owner_kind: ShapeOwner,
+    selector: i8,
     bounds: Bounds,
     contours: Vec<Vec<Point>>,
 }
@@ -94,6 +95,7 @@ pub(crate) struct WorldBlockers {
     buckets: Vec<Vec<usize>>,
     entries: Vec<Blocker>,
     stale: HashSet<u64>,
+    exterior: std::collections::HashMap<u64, (bool, i8)>,
 }
 
 struct Query<'a> {
@@ -123,6 +125,7 @@ impl WorldBlockers {
             buckets: vec![Vec::new(); len],
             entries: Vec::new(),
             stale: HashSet::new(),
+            exterior: Default::default(),
         })
     }
 
@@ -177,6 +180,7 @@ impl WorldBlockers {
     /// even references whose query key is the complement of the owner.
     pub(crate) fn invalidate(&mut self, source: u64, mut clear: impl FnMut(u64, u64, u64)) {
         self.stale.insert(source);
+        self.exterior.remove(&source);
         let previous = self.entries.len();
         self.entries.retain(|entry| {
             if entry.source == source {
@@ -194,6 +198,10 @@ impl WorldBlockers {
                 }
             }
         }
+    }
+
+    pub(crate) fn exterior_info(&self, owner: u64) -> Option<(bool, i8)> {
+        self.exterior.get(&owner).copied()
     }
 
     pub(crate) fn resolved(&mut self, source: u64) {
@@ -257,6 +265,31 @@ impl WorldBlockers {
         hits.sort_unstable_by_key(|&(lot, owner)| (owner, lot));
         hits.dedup_by_key(|entry| entry.1);
         Ok(hits)
+    }
+
+    /// The spatial index also contains outlines extending past lot
+    /// boundaries. Only a matching external registration supplies a result.
+    pub(crate) fn outside_obstruction(
+        &self,
+        point: Point,
+        radius: f32,
+        follower: u64,
+        path_type: u32,
+        ignored: &[u64],
+        above_sea: impl Fn(Point) -> Result<bool, Unsupported>,
+    ) -> Result<u64, Unsupported> {
+        let overlaps = self.point_overlaps(point, radius, true, follower, path_type, above_sea)?;
+        for (_, owner) in overlaps {
+            if owner != follower
+                && !ignored.contains(&owner)
+                && self.entries.iter().any(|shape| {
+                    shape.lot == 0 && shape.owner() == owner && matches!(shape.selector, 1 | 20)
+                })
+            {
+                return Ok(owner);
+            }
+        }
+        Ok(0)
     }
 
     pub(crate) fn point_blocked(

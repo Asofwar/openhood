@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Reflection;
 using System.Runtime.InteropServices;
 
@@ -12,9 +13,28 @@ namespace OpenHood.Compat
         private static readonly UiEventSink sink = Dispatch;
         private static readonly RetainSink retain = RetainProperties;
         private static readonly ApplySink apply = ApplyProperty;
+        private static readonly ReadSink read = ReadProperty;
         private static readonly ReleaseSink release = ReleaseProperties;
         private static readonly ICustomMarshaler properties = OpaqueReferenceMarshaler.GetInstance(null);
         private static MethodInfo processEvent;
+        private static readonly InstallCallbacksSink install = InstallCallbacks;
+        private static readonly RetainActionSink hold = RetainAction;
+        private static readonly NotificationSink notify = Notify;
+        private static volatile Delegate[] registered;
+        private static readonly object gate = new object();
+        private static Delegate nextScreen;
+        private static readonly Dictionary<uint, KeyValuePair<Delegate, ulong>> captures
+            = new Dictionary<uint, KeyValuePair<Delegate, ulong>>();
+
+        [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+        private delegate int InstallCallbacksSink(IntPtr borrowed);
+        [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+        private delegate int RetainActionSink(uint image, IntPtr borrowed, ulong task);
+        [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+        private delegate int NotificationSink(int kind, uint handle, IntPtr data, int count);
+
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_ui_enable_services_v1", ExactSpelling = true)]
+        private static extern int EnableServices(IntPtr register, IntPtr retainAction, IntPtr notification);
 
         [UnmanagedFunctionPointer(CallingConvention.Winapi)]
         private delegate int UiEventSink(uint window, uint type, uint source, uint destination,
@@ -28,18 +48,137 @@ namespace OpenHood.Compat
         [UnmanagedFunctionPointer(CallingConvention.Winapi)]
         private delegate int ApplySink(IntPtr token, uint window, uint property, ushort kind, IntPtr data, int size);
         [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+        private delegate int ReadSink(IntPtr token, uint window, uint property, ushort kind);
+        [UnmanagedFunctionPointer(CallingConvention.Winapi)]
         private delegate void ReleaseSink(IntPtr token);
 
         [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_ui_enable_properties", ExactSpelling = true)]
         private static extern int EnableProperties(IntPtr retainCallback, IntPtr applyCallback, IntPtr releaseCallback);
 
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_ui_enable_property_getter_v1", ExactSpelling = true)]
+        private static extern int EnableGetter(IntPtr callback);
+
         internal static void Enable()
         {
             if (EnableNative(Marshal.GetFunctionPointerForDelegate(sink)) != 1)
                 throw new InvalidOperationException("Unable to initialize the UI event bridge.");
+            if (EnableServices(Marshal.GetFunctionPointerForDelegate(install),
+                Marshal.GetFunctionPointerForDelegate(hold), Marshal.GetFunctionPointerForDelegate(notify)) != 1)
+                throw new InvalidOperationException("Unable to initialize UI service callbacks.");
             if (EnableProperties(Marshal.GetFunctionPointerForDelegate(retain),
                 Marshal.GetFunctionPointerForDelegate(apply), Marshal.GetFunctionPointerForDelegate(release)) != 1)
                 throw new InvalidOperationException("Unable to initialize the UI property bridge.");
+            if (EnableGetter(Marshal.GetFunctionPointerForDelegate(read)) != 1)
+                throw new InvalidOperationException("Unable to initialize the UI getter bridge.");
+        }
+
+        // All IUnknowns belong to the P/Invoke caller. Publish one complete
+        // group of managed delegates, including an explicit all-null group.
+        private static Delegate Borrow(IntPtr value)
+        {
+            return value == IntPtr.Zero ? null : (Delegate)Marshal.GetObjectForIUnknown(value);
+        }
+
+        private static int InstallCallbacks(IntPtr borrowed)
+        {
+            try
+            {
+                var callbacks = new Delegate[7];
+                for (int i = 0; i < callbacks.Length; ++i)
+                    callbacks[i] = Borrow(Marshal.ReadIntPtr(borrowed, i * IntPtr.Size));
+                registered = callbacks;
+                return 1;
+            }
+            catch (Exception error)
+            {
+                Console.Error.WriteLine("Unable to register UI callbacks: " + error);
+                return 0;
+            }
+        }
+
+        private static int RetainAction(uint image, IntPtr borrowed, ulong task)
+        {
+            try
+            {
+                Delegate action = Borrow(borrowed);
+                lock (gate)
+                {
+                    if (image == 0)
+                        nextScreen = action;
+                    else if (action != null)
+                        captures.Add(image, new KeyValuePair<Delegate, ulong>(action, task));
+                }
+                return 1;
+            }
+            catch (Exception error)
+            {
+                Console.Error.WriteLine("Unable to retain UI action: " + error);
+                return 0;
+            }
+        }
+
+        // Service notifications are dispatched on the simulator thread.
+        // Remove one-shot delegates first: their handlers may enqueue more.
+        private static int Notify(int kind, uint handle, IntPtr data, int count)
+        {
+            try
+            {
+                Delegate callback;
+                object[] args;
+                if (kind == 7)
+                {
+                    lock (gate) { callback = nextScreen; nextScreen = null; }
+                    args = new object[0];
+                }
+                else if (kind == 8)
+                {
+                    KeyValuePair<Delegate, ulong> entry;
+                    lock (gate)
+                    {
+                        if (!captures.TryGetValue(handle, out entry))
+                            return 0;
+                        captures.Remove(handle);
+                    }
+                    callback = entry.Key;
+                    args = new object[] { entry.Value, null, 0, false };
+                }
+                else
+                {
+                    Delegate[] callbacks = registered;
+                    if (callbacks == null || kind < 1 || kind > 6 || callbacks[kind] == null)
+                        return 0;
+                    callback = callbacks[kind];
+                    if (kind == 1)
+                        args = new object[0];
+                    else if (kind == 2)
+                    {
+                        if (count != 10 || data == IntPtr.Zero)
+                            return -1;
+                        args = new object[10];
+                        for (int i = 0; i < args.Length; ++i)
+                        {
+                            uint value = unchecked((uint)Marshal.ReadInt32(data, i * sizeof(int)));
+                            args[i] = i == 3 || i == 7 ? (object)(value != 0) : value;
+                        }
+                    }
+                    else if (kind == 3)
+                        args = new object[] { handle };
+                    else
+                    {
+                        string text = count == 0 ? string.Empty : Marshal.PtrToStringUni(data, count);
+                        args = kind == 5 ? new object[] { unchecked((int)handle), text } : new object[] { text };
+                    }
+                }
+                if (callback == null)
+                    return 0;
+                callback.DynamicInvoke(args);
+                return 1;
+            }
+            catch (Exception error)
+            {
+                Report(unchecked((uint)kind), handle, error);
+                return -1;
+            }
         }
 
         // The P/Invoke caller owns both IUnknowns. Keep their managed targets, since
@@ -64,6 +203,31 @@ namespace OpenHood.Compat
         private static void ReleaseProperties(IntPtr token)
         {
             properties.CleanUpNativeData(token);
+        }
+
+        // A custom getter runs synchronously. The class accessor never
+        // publishes its temporary result through a generic property read.
+        // The status here indicates whether the managed invocation ran.
+        private static int ReadProperty(IntPtr token, uint window, uint property, ushort kind)
+        {
+            try
+            {
+                var pair = (Delegate[])properties.MarshalNativeToManaged(token);
+                var getter = pair[0];
+                var signature = getter.GetType().GetMethod("Invoke");
+                if (signature == null || signature.GetParameters().Length != 0 || signature.ReturnType == typeof(void))
+                    throw new ArgumentException("Expected a parameterless UI property getter.");
+                getter.DynamicInvoke(new object[0]);
+                return 1;
+            }
+            catch (Exception error)
+            {
+                while (error is TargetInvocationException && error.InnerException != null)
+                    error = error.InnerException;
+                Console.Error.WriteLine("UI property getter " + property + " on window " + window
+                    + " (type " + kind + ") failed. " + error);
+                return 0;
+            }
         }
 
         // Only contiguous float fields may consume a point or rectangle.
@@ -140,13 +304,17 @@ namespace OpenHood.Compat
         {
             try
             {
-                MethodInfo method = processEvent ?? (processEvent = Find());
+                Delegate[] callbacks = registered;
+                if (callbacks != null && callbacks[0] == null)
+                    return 0;
                 var arguments = new object[]
                 {
                     window, type, source, destination, arg1, arg2, arg3,
                     left, top, right, bottom, type == 19, null
                 };
-                object handled = method.Invoke(null, arguments);
+                object handled = callbacks == null
+                    ? (processEvent ?? (processEvent = Find())).Invoke(null, arguments)
+                    : callbacks[0].DynamicInvoke(arguments);
                 int status = handled is bool && (bool)handled ? 1 : 0;
                 return type == 19 && (bool)arguments[11] ? status | 2 : status;
             }

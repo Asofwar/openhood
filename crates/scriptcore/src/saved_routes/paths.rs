@@ -7,6 +7,11 @@ use crate::{
 };
 use oh_world::native_objects::rotate_vector;
 
+mod append;
+mod edits;
+mod replace;
+pub(crate) use edits::Edit;
+
 #[cfg(test)]
 mod tests;
 
@@ -84,6 +89,66 @@ impl SavedRoute {
             }
         }
         data
+    }
+
+    pub(crate) fn set_profile(&mut self, profile: u32) -> std::sync::Arc<[RoutingPath]> {
+        self.plan.path_type = profile;
+        std::sync::Arc::clone(&self.plan.subpaths)
+    }
+
+    pub(crate) fn set_profile_obstacles(&mut self, owners: Vec<Vec<u64>>) {
+        for (path, refreshed) in std::sync::Arc::make_mut(&mut self.plan.subpaths)
+            .iter_mut()
+            .zip(owners)
+        {
+            path.profile_obstacles = refreshed;
+        }
+    }
+
+    pub(crate) fn set_path_data(&mut self, hash: u32, owner: [u32; 2], [x, y, z]: [f32; 3]) {
+        for path in std::sync::Arc::make_mut(&mut self.plan.subpaths) {
+            path.hash = hash;
+            path.fields = owner;
+            path.vector = [x, y, z, x];
+        }
+    }
+
+    pub(crate) fn set_path_end_orientation(&mut self, index: u32, rotation: [f32; 4]) {
+        let i = index as usize;
+        if i < self.plan.subpaths.len() {
+            std::sync::Arc::make_mut(&mut self.plan.subpaths)[i].rotation = rotation;
+        }
+    }
+
+    pub(crate) fn interest_count(&self) -> u32 {
+        self.current_path()
+            .map_or(0, |path| path.interests.len() as u32)
+    }
+
+    /// RouteInterestPoint uses three packed XYZ vectors. No SIMD padding
+    /// separates them, and the object GUID begins at byte 40.
+    pub(crate) fn interest_point(&self, index: u32) -> [u8; 64] {
+        let mut bytes = [0; 64];
+        let Some(point) = self
+            .current_path()
+            .and_then(|path| path.interests.get(index as usize))
+        else {
+            return bytes;
+        };
+        bytes[..4].copy_from_slice(&point.kind.to_le_bytes());
+        for (out, xyz) in
+            bytes[4..40]
+                .chunks_exact_mut(12)
+                .zip([point.location, point.source, point.direction])
+        {
+            out.copy_from_slice(&crate::native::write_vector3(xyz));
+        }
+        bytes[40..48].copy_from_slice(&point.object.to_le_bytes());
+        bytes[48..52].copy_from_slice(&point.data[0].to_le_bytes());
+        bytes[52..56].copy_from_slice(&point.data[1].to_le_bytes());
+        bytes[56..60].copy_from_slice(&point.segment.to_le_bytes());
+        bytes[60..].copy_from_slice(&point.distance.to_le_bytes());
+        bytes
     }
 
     pub(crate) fn num_segments(&self) -> u32 {

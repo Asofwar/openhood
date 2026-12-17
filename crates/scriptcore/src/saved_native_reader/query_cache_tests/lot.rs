@@ -60,6 +60,63 @@ fn a_moving_global_sim_keeps_a_known_zero_lot_even_with_a_saved_level() {
 }
 
 #[test]
+fn removing_a_global_owner_releases_its_lot_shapes_before_destroy() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let owner = placed(17, [30., 0., 40.5], Default::default(), None);
+    let world = NativeObjects::from_saved([owner])?;
+    let lot = 5;
+    let mounted = SavedNativeReader::mount(
+        world,
+        [],
+        Vec::new(),
+        GLOBAL,
+        vec![SavedLotBinding {
+            id: lot,
+            editable: 1,
+            reserved: 0,
+        }],
+        HashMap::from([(17, SavedPlacedLocation { lot, ..at(Some(0)) })]),
+        None,
+    )?;
+    let handle = mounted.handle();
+    assert!(begin_initialization(handle));
+    assert!(begin_pending_adds(handle));
+    assert!(set_publication_order(handle, &[17]));
+    let mut routing = crate::saved_world_routing::SavedWorldRouting::shoreline_fixture()?;
+    routing.restore_saved_shapes(17);
+    assert!(routing.has_owner(17));
+    let link = |world: &crate::saved_world_routing::SavedWorldRouting| {
+        world.grid.link(42, 1, false, false, false)
+    };
+    assert_eq!(link(&routing), u32::MAX);
+    let shore = routing.grid.cell([30., 40.5]);
+    READERS.lock().unwrap().active.as_mut().unwrap().routing = Some(routing);
+
+    assert_eq!(object_manager_id(17), GLOBAL);
+    check(lot, -1, &[17], &[]);
+    remove_object_from_manager(17);
+    assert_eq!(object_manager_id(17), 0);
+    check(lot, -1, &[], &[]);
+    let released = {
+        let readers = READERS.lock().unwrap();
+        let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+        (
+            routing.owner_removed(17),
+            routing.has_owner(17),
+            link(routing),
+        )
+    };
+    assert_eq!(released, (true, false, shore));
+    assert_eq!(destroy_saved(17)?, Some(true));
+    assert_eq!(destroy_saved(17)?, None);
+    report_unmanaged(READERS.lock().unwrap().active.as_mut().unwrap());
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+#[test]
 fn single_registration_only_appends_an_unmanaged_object_to_the_global_list() {
     let _fixture = TEST_WORLD
         .lock()

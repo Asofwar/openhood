@@ -3,22 +3,24 @@
 use crate::route_plan::Unsupported;
 
 #[cfg(native_stubs)]
+mod depth;
+#[cfg(native_stubs)]
 #[allow(unsafe_code)]
 mod interop;
 mod lot;
 #[cfg(native_stubs)]
 mod lot_mounted;
 #[cfg(native_stubs)]
-mod mounted;
+pub(super) mod mounted;
 mod platform;
 #[cfg(native_stubs)]
 mod subject;
 #[cfg(native_stubs)]
-pub(crate) use interop::find_good_location;
+pub(crate) use interop::{find_at_depth, find_good_location, PlacementCall};
 #[cfg(native_stubs)]
 pub(crate) use platform::is_on_platform;
 #[cfg(native_stubs)]
-pub(super) use subject::{PlacementSubject, PlacementTest};
+pub(super) use subject::{support_failure, PlacementSubject, PlacementTest, Refusal};
 #[cfg(test)]
 mod tests;
 
@@ -167,13 +169,13 @@ impl Search {
         }
     }
 
-    fn find_placement(
+    fn find_placement<T>(
         &mut self,
-        mut next_free: impl FnMut(&mut Self) -> Result<Option<Pose>, Unsupported>,
-        mut validate: impl FnMut(Pose) -> Result<bool, Unsupported>,
+        mut next_free: impl FnMut(&mut Self) -> Result<Option<T>, Unsupported>,
+        mut finish: impl FnMut(T) -> Result<Option<Pose>, Unsupported>,
     ) -> Result<Option<Pose>, Unsupported> {
-        while let Some(point) = next_free(self)? {
-            if validate(point)? {
+        while let Some(probe) = next_free(self)? {
+            if let Some(point) = finish(probe)? {
                 return Ok(Some(point));
             }
         }

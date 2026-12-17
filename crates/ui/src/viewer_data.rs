@@ -12,6 +12,9 @@ use oh_vfs::Vfs;
 use crate::lot_data::installed::vegetation;
 
 pub(crate) mod object_recipe;
+mod thumbnail;
+pub use thumbnail::load_thumbnail;
+mod thumbnail_design;
 
 /// One model search result.
 pub struct CatalogItem {
@@ -78,6 +81,16 @@ pub fn load_preview(
     options: TextureOptions,
 ) -> Result<ModelPreview> {
     let (model, name, lods) = load_geometry(vfs, catalog, key)?;
+    Ok(prepare_preview(vfs, model, name, lods, options))
+}
+
+fn prepare_preview(
+    vfs: &Vfs,
+    model: Tgi,
+    name: String,
+    lods: Vec<ColorLod>,
+    options: TextureOptions,
+) -> ModelPreview {
     let mut preview = ModelPreview {
         model,
         name,
@@ -103,15 +116,19 @@ pub fn load_preview(
             mirror_parts: lod.mirror_parts,
         });
     }
-    Ok(preview)
+    preview
 }
 
 pub(crate) struct ColorLod {
+    /// Which MATD or MLOD group accepts a live scene input.
+    pub media_parts: Box<[MediaPart]>,
     pub source: Tgi,
     pub id: u32,
     pub key: Tgi,
     /// Authored groups with a color slot, in prepared part order.
     pub source_groups: Box<[Option<usize>]>,
+    /// Groups with a diffuse overlay sampler in the minimum object profile.
+    pub overlay_slots: Box<[Option<OverlaySlot>]>,
     pub mesh: PreparedMesh,
     pub colors: Vec<Vec<Tgi>>,
     pub fullbright_parts: Box<[Option<PartFullBright>]>,
@@ -120,6 +137,84 @@ pub(crate) struct ColorLod {
     pub placement_diffuse: Vec<bool>,
     pub mirror_parts: Vec<usize>,
     pub vertical_billboard: Option<vegetation::VerticalBillboard>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct MediaPart {
+    pub glass: bool,
+    pub video: bool,
+    pub painting: bool,
+    pub reveal: Option<Tgi>,
+}
+
+impl MediaPart {
+    fn from_mesh(mesh: &rcol::Mesh, index: usize) -> Self {
+        let Some(part) = mesh.parts.get(index) else {
+            return Self::default();
+        };
+        // The mesh name is FNV32, the external MATD instance FNV64.
+        let matches = |name: &str| {
+            let mut group = 0x811c_9dc5u32;
+            let mut material = 0xcbf2_9ce4_8422_2325u64;
+            for byte in name.bytes().map(|c| c.to_ascii_lowercase()) {
+                group = group.wrapping_mul(0x0100_0193) ^ u32::from(byte);
+                material = material.wrapping_mul(0x100_0000_01b3) ^ u64::from(byte);
+            }
+            part.name == group || part.materials.iter().any(|key| key.instance == material)
+        };
+        Self {
+            glass: mesh.part_shader(index) == Some(0x81dd_204d),
+            video: [
+                "tvScreen",
+                "tvScreenLOD",
+                "tvScreen_LOD1",
+                "tvScreenMesh",
+                "tvScreenMesh1",
+                "tvScreenMeshLOD",
+                "tvScreenMeshLOD1",
+                "tvScreen1",
+                "tvScreen2",
+                "monitorScreen",
+            ]
+            .into_iter()
+            .any(matches),
+            painting: matches("Painting")
+                || matches("PaintingCanvas")
+                || matches("photoReveal")
+                || matches("frameReveal")
+                || mesh.part_shader(index) == Some(0xaa49_5821),
+            // RevealMap stores the intermediate canvas stages, one per channel.
+            reveal: part
+                .textures
+                .iter()
+                .find(|binding| binding.parameter == 0xf3f2_2ac4)
+                .map(|binding| binding.texture),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct OverlaySlot {
+    pub authored: Option<Tgi>,
+}
+
+impl OverlaySlot {
+    fn from_part(mesh: &rcol::Mesh, part: usize) -> Option<Self> {
+        const PHONG: u32 = 0xb910_5a6d;
+        const PHONG_ALPHA: u32 = 0xfc5f_c212;
+        const LARGE_OBJECT_BODY: u32 = 0x8144_00db;
+        const LARGE_OBJECT_FLOOR: u32 = 0xc327_9d7b;
+        const RUG: u32 = 0x2a72_b9a1;
+        const COUNTERS: u32 = 0xa417_2f62;
+        match mesh.part_shader(part)? {
+            PHONG | PHONG_ALPHA | LARGE_OBJECT_BODY | LARGE_OBJECT_FLOOR | RUG | COUNTERS => {
+                Some(Self {
+                    authored: mesh.part_overlays.get(part).copied().flatten(),
+                })
+            }
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -146,7 +241,7 @@ pub fn load_default_specular_probe(
 }
 
 /// Resolves and decodes the installed CAS diffuse cubemap within the given byte budget.
-pub(crate) fn load_default_diffuse_probe(
+pub fn load_default_diffuse_probe(
     vfs: &Vfs,
     max_dimension: u32,
     budget: u64,
@@ -255,7 +350,12 @@ pub(crate) fn load_geometry(
     let mut seen_lods = BTreeSet::new();
     let mut last_error = None;
     for model in models {
-        if model.type_id == types::SPT2 {
+        if matches!(model.type_id, types::SPT2 | oh_formats::speedtree::SPT) {
+            // Direct catalog _SPT links use the same authored billboard bounds as SPT2 links.
+            let model = Tgi {
+                type_id: types::SPT2,
+                ..model
+            };
             match vegetation::load(vfs, model) {
                 Ok(lod) if seen_lods.insert(lod.key) => {
                     if lods.is_empty() {
@@ -294,6 +394,9 @@ pub(crate) fn load_geometry(
                 .iter()
                 .enumerate()
                 .map(|(part, &group)| accepts_preset(part).then_some(group))
+                .collect();
+            let overlay_slots = (0..mesh.parts.len())
+                .map(|part| OverlaySlot::from_part(&lod.mesh, part))
                 .collect();
             let fullbright_parts: Box<[_]> = (0..mesh.parts.len())
                 .map(|index| {
@@ -363,6 +466,9 @@ pub(crate) fn load_geometry(
             for jet in &lod.mesh.particle_jets {
                 colors[jet.part] = jet.material.texture.into_iter().collect();
             }
+            let media_parts = (0..mesh.parts.len())
+                .map(|part| MediaPart::from_mesh(&lod.mesh, part))
+                .collect();
             let vertex_colors = if fullbright_parts
                 .iter()
                 .flatten()
@@ -373,10 +479,12 @@ pub(crate) fn load_geometry(
                 Box::default()
             };
             lods.push(ColorLod {
+                media_parts,
                 source: model,
                 id: lod.id,
                 key: lod.key,
                 source_groups,
+                overlay_slots,
                 mesh,
                 colors,
                 fullbright_parts,
@@ -590,6 +698,92 @@ mod tests {
             "{parts} jet parts, {lods} draws across loaded LODs, {} textures",
             textures.len()
         );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires OPENHOOD_SAVED_LOT_NHD, OPENHOOD_GAME_DIR and OPENHOOD_USER_DIR"]
+    fn saved_direct_speedtree_models_use_their_authored_billboards() -> Result<()> {
+        let path = |name| {
+            std::env::var_os(name)
+                .map(PathBuf::from)
+                .with_context(|| format!("missing {name}"))
+        };
+        let game = path("OPENHOOD_GAME_DIR")?;
+        let user = path("OPENHOOD_USER_DIR")?;
+        let nhd = path("OPENHOOD_SAVED_LOT_NHD")?;
+        let install = GameInstall::discover_with_user_content(&game, Some(&user))?;
+        let mut sources = install.sources().to_vec();
+        sources.push(oh_vfs::Source::new(
+            user.join("InstalledWorlds/Aurora Skies.world"),
+            -1,
+        ));
+        sources.push(oh_vfs::Source::new(&nhd, 0));
+        let vfs = Vfs::new(sources)?;
+        let catalog = Catalog::new(&vfs, 0)?;
+        let imported = crate::lot_data::installed::read_lot(
+            &nhd,
+            "D063545B:00000000:AE66005049690AF0".parse()?,
+        )?;
+        let keys: BTreeSet<_> = imported
+            .spec
+            .objects
+            .into_iter()
+            .map(|object| object.model.0)
+            .collect();
+        let mut ready = 0;
+        let mut unbaked = 0;
+        for key in keys.into_iter().filter(|key| key.type_id == types::OBJD) {
+            let (_, object) = catalog.describe(key)?;
+            if object.speedtree.is_some() {
+                continue;
+            }
+            let models = object
+                .model_link
+                .map_or_else(Vec::new, |link| catalog.model_keys(link));
+            let [spt] = models.as_slice() else { continue };
+            if spt.type_id != oh_formats::speedtree::SPT {
+                continue;
+            }
+            let source = vfs.get(spt).with_context(|| format!("missing {spt}"))?;
+            let atlas = oh_formats::speedtree::billboard(&vfs.read(&source)?, spt.group)?;
+            if let Some(atlas) = atlas {
+                let (model, _, lods) = load_geometry(&vfs, &catalog, key)?;
+                assert_eq!(
+                    model,
+                    Tgi {
+                        type_id: types::SPT2,
+                        ..*spt
+                    }
+                );
+                let [lod] = lods.as_slice() else {
+                    anyhow::bail!("expected the one authored billboard for {key}");
+                };
+                let billboard = lod
+                    .vertical_billboard
+                    .as_ref()
+                    .context("missing authored billboard")?;
+                assert_eq!(billboard.frames, atlas.frames);
+                assert_eq!(lod.colors, [vec![atlas.texture]]);
+                let image = read_texture(
+                    &vfs,
+                    atlas.texture,
+                    TextureOptions {
+                        bc: false,
+                        max_dimension: 4096,
+                    },
+                )?;
+                assert!(!image.data.is_empty());
+                ready += 1;
+            } else {
+                let Err(error) = load_geometry(&vfs, &catalog, key) else {
+                    anyhow::bail!("unexpected baked billboard for {key}");
+                };
+                assert!(format!("{error:#}").contains("has no baked vertical billboard"));
+                unbaked += 1;
+            }
+        }
+        assert_eq!((ready, unbaked), (4, 7));
         Ok(())
     }
 

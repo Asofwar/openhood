@@ -4,12 +4,13 @@ use std::time::Instant;
 
 // Installed TS3W applies the game scale after capping the performance-counter interval.
 const MAX_FRAME_SECONDS: f32 = 1.0 / 6.0;
-const TICK_SECONDS: f32 = 1.0 / 30.0;
+pub(crate) const TICK_SECONDS: f32 = 1.0 / 30.0;
 const MAX_TICKS_PER_FRAME: u32 = 10;
 const MAX_PENDING_TICKS: u32 = 20;
 
 struct LiveClock {
     last_frame: Instant,
+    average_seconds: f32,
     horizon: u64,
     pending_seconds: f32,
     // Consumed once by real-time Animation components, even on pause.
@@ -43,6 +44,7 @@ impl GameTime {
         }
         self.live = Some(LiveClock {
             last_frame: now,
+            average_seconds: 0.,
             horizon,
             pending_seconds: 0.0,
             frame_seconds: 0.0,
@@ -63,10 +65,9 @@ impl GameTime {
 
     fn next_frame(&mut self, now: Instant) -> Option<u64> {
         let live = self.live.as_mut()?;
-        let seconds = now
-            .saturating_duration_since(live.last_frame)
-            .as_secs_f32()
-            .min(MAX_FRAME_SECONDS);
+        let elapsed = now.saturating_duration_since(live.last_frame).as_secs_f32();
+        live.average_seconds += 0.05 * (elapsed - live.average_seconds);
+        let seconds = elapsed.min(MAX_FRAME_SECONDS);
         live.last_frame = now;
         live.frame_seconds = seconds;
         if !self.paused && self.scale > 0.0 {
@@ -92,6 +93,20 @@ impl GameTime {
 }
 
 static GAME_TIME: Mutex<GameTime> = Mutex::new(GameTime::new());
+#[cfg(any(native_stubs, test))]
+fn frame_rate(time: &GameTime) -> f32 {
+    let seconds = time.live.as_ref().map_or(0., |clock| clock.average_seconds);
+    if seconds > 1.0e-5 {
+        seconds.recip()
+    } else {
+        0.
+    }
+}
+
+#[cfg(native_stubs)]
+pub(crate) fn fps() -> f32 {
+    frame_rate(&state())
+}
 
 #[cfg(native_stubs)]
 pub(crate) fn dispatch_simulation(runtime: &TaskRuntime) -> bool {
@@ -212,6 +227,19 @@ mod tests {
     use super::*;
     use oh_scripthost::scheduler::FirstPermit;
     use std::time::Duration;
+
+    #[test]
+    fn frame_rate_uses_unscaled_wall_time_on_pause_including_long_frames() {
+        let mut time = GameTime::new();
+        let start = Instant::now();
+        assert_eq!(frame_rate(&time), 0.);
+        assert!(time.start(0, start));
+        time.paused = true;
+        time.next_frame(start + Duration::from_secs(1));
+        assert_eq!(frame_rate(&time), 20.);
+        time.next_frame(start + Duration::from_millis(1050));
+        assert_eq!(frame_rate(&time), 20.);
+    }
 
     #[test]
     fn shader_time_uses_the_scaled_interval_before_tick_rounding_and_wraps() {

@@ -17,6 +17,18 @@ pub(in crate::lot_data) struct CreatedPlacement {
 }
 
 impl Placement {
+    fn set_pose(&mut self, (point, yaw, level, in_room): (Vec3, f32, u32, bool)) {
+        if (self.position, self.yaw, self.level, self.in_room) == (point, yaw, level, in_room) {
+            return;
+        }
+        self.position = point;
+        self.yaw = yaw;
+        self.level = level;
+        self.in_room = in_room;
+        self.transform = Instance::new(point.to_array(), self.scale, yaw);
+        self.light_generation = None;
+    }
+
     fn update_meteor(&mut self, pose: Option<(f32, Mat3)>) {
         if let Some((scale, basis)) = pose {
             // Scaling happens after model selection. Keep the original size for LOD.
@@ -37,9 +49,34 @@ impl LotObjects {
         nodes: &[CreatedPlacement],
     ) -> Result<usize> {
         let authored = self.placements.len() - self.created_count;
-        if self.created_count == 0 && nodes.is_empty() {
+        if self.created_count == 0 && nodes.is_empty() && self.authored_poses.is_empty() {
             return Ok(authored);
         }
+        // A picked-up saved model has a live transform but keeps its authored
+        // ID, scale, wall binding and material. Removing the preview restores
+        // the original pose unless the world published its committed move.
+        let mut created = Vec::new();
+        let mut previous = std::mem::take(&mut self.authored_poses);
+        for node in nodes {
+            if let Some(&index) = self
+                .authored_indices
+                .get(&node.guid)
+                .filter(|&&i| i < authored)
+            {
+                let p = &mut self.placements[index];
+                let origin = previous
+                    .remove(&index)
+                    .unwrap_or((p.position, p.yaw, p.level, p.in_room));
+                self.authored_poses.insert(index, origin);
+                p.set_pose((node.position, node.yaw, node.level, node.in_room));
+            } else {
+                created.push(*node);
+            }
+        }
+        for (index, origin) in previous {
+            self.placements[index].set_pose(origin);
+        }
+        let nodes = &created[..];
         let base = self.placements[..authored]
             .iter()
             .map(|p| p.id)
@@ -120,6 +157,33 @@ impl LotObjects {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_preview_moves_one_saved_model_and_cancel_restores_its_pose() -> Result<()> {
+        let lot = crate::lot_data::demo::courtyard();
+        let mut objects = LotObjects::new(&lot, 50.)?;
+        let original = objects.placements[0].clone();
+        objects.bind_native_ids(&BTreeMap::from([(original.id, 77)]), &BTreeSet::new());
+        let count = objects.placements.len();
+        let preview = CreatedPlacement {
+            guid: 77,
+            handle: 130,
+            key: original.key,
+            position: original.position + Vec3::X,
+            yaw: original.yaw + 0.5,
+            level: original.level,
+            in_room: original.in_room,
+            allow_hiding: false,
+            meteor: None,
+        };
+        assert_eq!(objects.set_created_models(&[preview])?, count);
+        assert_eq!(objects.placements[0].position, preview.position);
+        assert_eq!(objects.placements[0].id, original.id);
+        assert_eq!(objects.set_created_models(&[])?, count);
+        assert_eq!(objects.placements[0].position, original.position);
+        assert_eq!(objects.placements[0].yaw, original.yaw);
+        Ok(())
+    }
 
     #[test]
     fn meteor_reset_restores_the_same_placement_without_touching_its_neighbor() -> Result<()> {

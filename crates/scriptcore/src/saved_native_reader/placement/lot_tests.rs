@@ -40,7 +40,34 @@ fn words(values: &[u32]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
-fn package([x, y, z, heading]: [f32; 4]) -> (Arc<Package>, lot_routing::LotPlacement) {
+fn catalog_definition(version: u32, placement: &[u32]) -> Vec<u8> {
+    let mut body = words(&[0]); // No material presets.
+    if version >= 0x16 {
+        body.push(0); // Empty instance name.
+    }
+    // The common product has its own version, independent of the OBJD version.
+    body.extend(words(&[12, 0, 0, 0, 0])); // Version and two 64-bit string keys.
+    body.extend([0; 2]); // Empty internal name and description.
+    body.extend(words(&[0; 3])); // Price and two product fields.
+    body.push(0); // Catalog status.
+    body.extend(0u64.to_le_bytes()); // Thumbnail.
+    body.push(0);
+    body.extend(words(&[0; 2])); // Environment score and fire type.
+    body.extend([0; 2]); // Stealable and repossessable.
+    body.extend(words(&[0; 2])); // Sort priority and model link.
+    assert_eq!(placement.len(), if version >= 0x1a { 6 } else { 5 });
+    body.extend(words(placement));
+    body.extend([0; 2]); // No wall cutouts or script.
+    body.extend(words(&[0; 9])); // Diagonal link, ambience, categories and masks.
+    let mut definition = words(&[version, 4 + body.len() as u32, 0]);
+    definition.extend(body);
+    definition
+}
+
+fn package(
+    [x, y, z, heading]: [f32; 4],
+    houseboat: bool,
+) -> (Arc<Package>, lot_routing::LotPlacement) {
     let mut writer = PackageWriter::new();
     let key = |type_id, group| Tgi {
         type_id,
@@ -59,7 +86,8 @@ fn package([x, y, z, heading]: [f32; 4]) -> (Arc<Package>, lot_routing::LotPlace
         0,
         0,
     ]));
-    desc.extend([0; 63]);
+    desc.extend([0; 62]);
+    desc.push(u8::from(houseboat));
     writer.add(key(types::LDES, 0), &desc, false).unwrap();
     let mut floor = words(&[1, 7, 5, 1]);
     floor.extend(words(&[0; 35]));
@@ -67,14 +95,42 @@ fn package([x, y, z, heading]: [f32; 4]) -> (Arc<Package>, lot_routing::LotPlace
         .add(lot::floors::height_grid_key(LOT), &floor, false)
         .unwrap();
     let mut mask = words(&[1, 6, 4, 1]);
-    mask.extend([15; 24]);
-    mask[16 + 2 * 4] = 0;
+    if houseboat {
+        // A 6 x 4 deck uses the inner 4 x 2 cells. The final row and column
+        // of the pattern grid are padding. Remove one sector at (4, 1).
+        let mut patterns = words(&[1, 7, 5, 1]);
+        for x in 0..=6 {
+            for z in 0..=4 {
+                let vertex = x == 6 || z == 4;
+                let interior = (1..5).contains(&x) && (1..3).contains(&z);
+                if !vertex {
+                    mask.push(if interior { 0xff } else { 0xf0 });
+                }
+                for sector in 0..4 {
+                    let covered = (vertex || interior) && (x, z, sector) != (4, 1, 0);
+                    patterns.extend((if covered { 2u16 } else { 0 }).to_le_bytes());
+                }
+            }
+        }
+        writer
+            .add(lot::floors::floor_pattern_key(LOT), &patterns, false)
+            .unwrap();
+    } else {
+        mask.extend([15; 24]);
+        mask[16 + 2 * 4] = 0;
+    }
     writer
         .add(lot::floors::floor_mask_key(LOT), &mask, false)
         .unwrap();
     let mut deck = words(&[1, 6, 4, 1]);
     for cell in 0..24 {
-        deck.extend(words(&[if cell == 3 * 4 + 2 { 41 } else { u32::MAX }; 4]));
+        deck.extend(words(
+            &[if !houseboat && cell == 3 * 4 + 2 {
+                41
+            } else {
+                u32::MAX
+            }; 4],
+        ));
     }
     writer
         .add(lot::floors::deck_foundation_key(LOT), &deck, false)
@@ -124,12 +180,7 @@ fn package([x, y, z, heading]: [f32; 4]) -> (Arc<Package>, lot_routing::LotPlace
         .add(key(types::LOT_LOCATION, 0), &bytes, false)
         .unwrap();
     let placement = lot_routing::parse(&bytes).unwrap().placement();
-    // An empty catalog header, no materials or keys, ordinary Sim placement flags.
-    let mut body = vec![0; 66];
-    body.extend(words(&[2, 0, 0x1c, 0, 0]));
-    body.extend([0; 38]);
-    let mut definition = words(&[0x15, 4 + body.len() as u32, 0]);
-    definition.extend(body);
+    let definition = catalog_definition(0x15, &[2, 0, 0x1c, 0, 0]);
     let profile = oh_formats::objd::routing(&definition).unwrap();
     assert_eq!((profile.object_flags, profile.movement_flags), (2, 0x1c));
     writer.add(DEFINITION, &definition, false).unwrap();
@@ -151,20 +202,19 @@ fn package([x, y, z, heading]: [f32; 4]) -> (Arc<Package>, lot_routing::LotPlace
     ]);
     table.extend(effect);
     writer.add(SLOTS, &table, false).unwrap();
-    let mut body = vec![0; 66];
-    body.extend(words(&[0; 5]));
-    body.extend([0; 38]);
-    let mut definition = words(&[0x15, 4 + body.len() as u32, 0]);
-    definition.extend(body);
+    let definition = catalog_definition(0x15, &[0; 5]);
     writer.add(FREE_MODEL, &definition, false).unwrap();
     for (key, wall) in [(MOVABLE_MODEL, 0), (WALL_MODEL, 2)] {
-        // The extended catalog header includes the instance name and a
-        // second flags word before the wall and movement fields.
-        let mut body = vec![0; 67];
-        body.extend(words(&[0x3_0000, 0x2000, wall, 0x10, 0, 0]));
-        body.extend([0; 38]);
-        let mut definition = words(&[0x1a, 4 + body.len() as u32, 0]);
-        definition.extend(body);
+        let definition = catalog_definition(0x1a, &[0x3_0000, 0x2000, wall, 0x10, 0, 0]);
+        let profile = oh_formats::objd::routing(&definition).unwrap();
+        assert_eq!(
+            (profile.object_flags, profile.secondary_flags),
+            (0x3_0000, 0x2000)
+        );
+        assert_eq!(
+            (profile.wall_placement, profile.movement_flags),
+            (wall, 0x10)
+        );
         writer.add(key, &definition, false).unwrap();
     }
     (
@@ -194,14 +244,24 @@ fn with_lot(run: impl FnOnce(&Package)) {
 }
 
 fn with_lot_frame(frame: [f32; 4], run: impl FnOnce(&Package)) {
+    with_lot_kind(frame, false, run)
+}
+
+fn with_lot_kind(frame: [f32; 4], houseboat: bool, run: impl FnOnce(&Package)) {
     use crate::{footprints::FootprintState, saved_native_reader::footprints::ObjectFootprint};
     use oh_formats::footprint::{Area, Footprint};
     let _guard = TEST_WORLD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let (package, lot) = package(frame);
+    let (package, lot) = package(frame, houseboat);
     let _resources = mount_saved_world(package.clone(), None, None).unwrap();
     let mut routing = routing_fixture(7, false);
+    let (terrain, heights) = crate::saved_native_reader::routes::direct_test::flat_ground();
+    routing.terrain =
+        crate::route_search::height::terrain::Terrain::read(&terrain, &terrain, &heights).unwrap();
+    routing.heightmap = heights;
+    routing.extents = Some([0., 0., 16., 16.]);
+    routing.sea_level = Some(0.);
     routing.lots.push(lot);
     routing.portal_locks.insert(LOT, false);
     let sim = NativeObjectState {
@@ -481,6 +541,196 @@ fn a_rotated_platform_lifts_the_answer_only_after_validation() {
 }
 
 #[test]
+fn houseboat_direct_search_uses_the_stationary_frame_and_only_the_inner_tiles() {
+    // The stationary lot is outside the world's main 16 x 16 terrain.
+    with_lot_kind([8., 3., 24., 0.], true, |package| {
+        let mut query = request();
+        query.flags = 2 | 0x8_0000;
+        query.start = [8.25, 3., 24.25];
+        query.lot.room = 9;
+        query.lot.platform = 17;
+        assert_eq!(
+            mounted::find(query, Some(package), |_, _| Ok(true)),
+            Ok(Some(([10.5, 3., 26.5], 0.)))
+        );
+        let mut model = model_request(FREE_MODEL);
+        model.start = [8.25, 3., 24.25];
+        model.lot.facings = 1;
+        model.radius = 10.;
+        let mut points = Vec::new();
+        let answer = mounted::find(model, Some(package), |[x, _, z], _| {
+            points.push([x as i32 - 8, z as i32 - 24]);
+            Ok(false)
+        });
+        assert_eq!(answer, Ok(None));
+        assert_eq!(points[0], [2, 2]);
+        points.sort_unstable();
+        // One diagonal wall occupies tile (2, 1). The model has no contour.
+        assert_eq!(
+            points,
+            [[1, 1], [1, 2], [2, 2], [3, 1], [3, 2], [4, 1], [4, 2]]
+        );
+    });
+}
+
+#[test]
+#[allow(unsafe_code)]
+fn a_houseboat_pose_requires_the_covered_sectors_without_moving_the_anchor() {
+    use crate::saved_native_reader::placement_pqi;
+    use std::ptr::null;
+
+    with_lot_kind([0., 5., 0., 0.], true, |_| {
+        let rotation = [0_f32, 0., 0., 1.];
+        let at = |x, z| {
+            let point = [x, 5_f32, z];
+            unsafe {
+                placement_pqi::test(
+                    7,
+                    0,
+                    null(),
+                    point.as_ptr().cast(),
+                    rotation.as_ptr().cast(),
+                )
+            }
+        };
+        // Tangency is allowed. One centimetre farther crosses the unbuilt rim.
+        assert_eq!(at(1.25, 1.5), 1);
+        assert_eq!(at(1.24, 1.5), 0);
+        assert_eq!(at(0.5, 1.5), 0);
+        assert_eq!(at(4.5, 1.5), 0);
+        assert_eq!(at(4.5, 2.5), 1);
+        assert!(READERS
+            .lock()
+            .unwrap()
+            .active
+            .as_ref()
+            .unwrap()
+            .unimplemented
+            .is_empty());
+    });
+}
+
+#[test]
+fn crossing_a_houseboat_keeps_the_world_sequence() {
+    with_lot_kind([6., 1., 8., 0.], true, |package| {
+        let collect = |world_only| {
+            let mut query = request();
+            query.start = [5.75, 20., 9.25];
+            query.flags = 0;
+            query.radius = 2.;
+            query.world_only = world_only;
+            let mut seen = Vec::new();
+            assert_eq!(
+                mounted::find(query, Some(package), |point, _| {
+                    seen.push(point);
+                    Ok(false)
+                }),
+                Ok(None)
+            );
+            seen
+        };
+        let points = collect(false);
+        assert!(points.contains(&[6.75, 1., 9.25]));
+        assert_eq!(points, collect(true));
+    });
+}
+
+#[test]
+fn world_rejection_searches_the_crossed_lot_before_the_next_world_step() {
+    with_lot_frame([6., 1., 8., 0.], |package| {
+        let mut query = request();
+        query.start = [5.75, 20., 9.25];
+        query.flags = 0;
+        query.radius = 2.;
+        let mut seen = Vec::new();
+        let result = mounted::find(query, Some(package), |point, _| {
+            assert!(READERS.try_lock().is_ok());
+            seen.push(point);
+            Ok(point[0].fract() == 0.5)
+        });
+        assert_eq!(
+            seen,
+            [[5.75, 1., 9.25], [6.75, 1., 9.25], [7.5, 1., 9.5]],
+            "{result:?}",
+        );
+        assert_eq!(result.unwrap().unwrap().0, seen[2]);
+    });
+}
+
+#[test]
+fn a_crossing_keeps_the_original_radius_and_exhausts_each_lot_once() {
+    with_lot_frame([6., 1., 8., 0.], |package| {
+        let collect = |world_only, radius| {
+            let mut query = request();
+            query.start = [5.75, 20., 9.25];
+            query.flags = 0;
+            query.radius = radius;
+            query.world_only = world_only;
+            let mut seen = Vec::new();
+            let result = mounted::find(query, Some(package), |point, _| {
+                assert!(READERS.try_lock().is_ok());
+                seen.push(point);
+                Ok(false)
+            });
+            assert_eq!(result, Ok(None));
+            seen
+        };
+        let only = collect(true, 2.);
+        let all = collect(false, 2.);
+        let is_world = |p: &&[f32; 3]| p[0].fract() == 0.75;
+        assert_eq!(only.len(), 13);
+        assert_eq!(
+            all.iter().filter(is_world).copied().collect::<Vec<_>>(),
+            only
+        );
+        let lot = all
+            .iter()
+            .filter(|p| !is_world(p))
+            .copied()
+            .collect::<Vec<_>>();
+        assert!(!lot.is_empty());
+        assert_eq!(all[2..2 + lot.len()], lot);
+        for (i, p) in lot.iter().enumerate() {
+            assert!(!lot[..i].contains(p));
+        }
+        // The first tile is 1.27 m from the original center, but just 0.35 m
+        // from the crossing. A radius of 1 m excludes it.
+        let narrow = collect(false, 1.);
+        assert!(!narrow.contains(&[7.5, 1., 9.5]));
+        assert!(narrow.contains(&[6.5, 1., 9.5]));
+    });
+}
+
+#[test]
+fn a_world_hit_and_a_callback_error_both_preempt_lot_probes() {
+    with_lot_frame([6., 1., 8., 0.], |package| {
+        for error in [false, true] {
+            let mut query = request();
+            query.start = [5.75, 1., 9.25];
+            query.flags = 0;
+            query.lot.has_ignored = true;
+            let mut calls = 0;
+            let result = mounted::find(query, Some(package), |[x, _, _], _| {
+                calls += 1;
+                if x < 6. {
+                    Ok(false)
+                } else if error {
+                    Err(Unsupported)
+                } else {
+                    Ok(true)
+                }
+            });
+            assert_eq!(calls, 2);
+            if error {
+                assert_eq!(result, Err(Unsupported));
+            } else {
+                assert_eq!(result.unwrap().unwrap().0, [6.75, 1., 9.25]);
+            }
+        }
+    });
+}
+
+#[test]
 fn a_model_without_a_footprint_does_not_inherit_the_sim_outline() {
     with_lot(|package| {
         let query = model_request(FREE_MODEL);
@@ -582,6 +832,32 @@ fn mismatched_anchor_and_unsupported_queries_have_different_outcomes() {
             mounted::find(query, Some(package), |_, _| unreachable!()),
             Err(Unsupported)
         );
+    });
+}
+
+#[test]
+fn custom_depth_on_a_lot_tests_the_floor_and_keeps_its_height() {
+    with_lot(|package| {
+        READERS
+            .lock()
+            .unwrap()
+            .active
+            .as_mut()
+            .unwrap()
+            .routing
+            .as_mut()
+            .unwrap()
+            .sea_level = Some(6.);
+        let place = |range| {
+            let mut query = request();
+            query.start = [1., 5., 1.];
+            query.radius = 0.;
+            query.flags = super::depth::CUSTOM;
+            query.lot.depth = range;
+            mounted::find(query, Some(package), |_, _| Ok(true))
+        };
+        assert_eq!(place([0., 1.]), Ok(None));
+        assert_eq!(place([1., 2.]), Ok(Some(([1.5, 5., 1.5], 0.))));
     });
 }
 
@@ -694,6 +970,65 @@ fn placement_pqi_tests_the_supplied_pose_and_only_skips_matching_guids() {
 
 #[test]
 #[allow(unsafe_code)]
+fn automation_placement_borrows_exclusions_and_keeps_success_outputs() {
+    use crate::native::safearray;
+    use crate::saved_native_reader::{footprints::ObjectFootprint, placement_pqi};
+    use std::{
+        ffi::c_void,
+        ptr::{addr_of_mut, null_mut},
+    };
+
+    with_lot(|_| {
+        {
+            let mut readers = READERS.lock().unwrap();
+            let reader = readers.active.as_mut().unwrap();
+            let Some(ObjectFootprint::Loaded(obstacle)) = reader.footprints.get_mut(&8) else {
+                unreachable!()
+            };
+            assert!(obstacle.enable(3, true));
+        }
+        let point = [1.5_f32, 5., 0.5];
+        let rotation = [0_f32, 0., 0., 1.];
+        let mut count = u32::MAX;
+        let mut kinds = null_mut::<c_void>();
+        let mut owners = null_mut::<c_void>();
+        let n = addr_of_mut!(count).cast();
+        let k = addr_of_mut!(kinds).cast();
+        let o = addr_of_mut!(owners).cast();
+        // SAFETY: all three output slots stay initialized and live until the
+        // final call, and the caller releases each surviving descriptor.
+        let test = |ignored| unsafe {
+            placement_pqi::diagnose_automation(
+                "World_TestObjectPlacementPQEI",
+                7,
+                0,
+                ignored,
+                point.as_ptr().cast(),
+                rotation.as_ptr().cast(),
+                placement_pqi::errors::Outputs::new(1, n, k, o, false),
+            )
+        };
+        assert_eq!(test(null_mut()), 0);
+        assert_eq!(count, 1);
+        let previous = (kinds, owners);
+        let ignored = safearray::allocate(&[8_u64]).unwrap();
+        count = 42;
+        assert_eq!(test(ignored), 1);
+        assert_eq!(count, 42);
+        assert_eq!((kinds, owners), previous);
+        unsafe {
+            assert_eq!(safearray::read::<u64>(kinds), Some(Some(vec![0x11])));
+            assert_eq!(safearray::read::<u64>(owners), Some(Some(vec![8])));
+            assert_eq!(safearray::read::<u64>(ignored), Some(Some(vec![8])));
+            for descriptor in [kinds, owners, ignored] {
+                safearray::destroy(descriptor);
+            }
+        }
+    });
+}
+
+#[test]
+#[allow(unsafe_code)]
 fn placement_pqi_checks_the_supplied_outline_without_searching_for_a_clear_tile() {
     use crate::saved_native_reader::placement_pqi;
     use std::ptr::null;
@@ -739,6 +1074,59 @@ fn placement_pqi_distinguishes_missing_inputs_from_unsupported_constraints() {
             assert_eq!(placement_pqi::test(u64::MAX, 0, bad, pointer, null()), 0);
             assert_eq!(placement_pqi::test(7, 0, bad, null(), null()), 0);
             assert_eq!(placement_pqi::test(7, 0, null(), pointer, null()), 1);
+            let mut count = 7u32;
+            let mut types = std::ptr::null_mut::<std::ffi::c_void>();
+            let mut data = std::ptr::null_mut::<std::ffi::c_void>();
+            let output = placement_pqi::errors::Outputs::new(
+                7,
+                std::ptr::addr_of_mut!(count).cast(),
+                std::ptr::addr_of_mut!(types).cast(),
+                std::ptr::addr_of_mut!(data).cast(),
+                false,
+            );
+            assert_eq!(
+                placement_pqi::diagnose(
+                    "World_TestObjectPlacementPQE",
+                    7,
+                    0,
+                    null(),
+                    pointer,
+                    null(),
+                    output
+                ),
+                1
+            );
+            assert_eq!(count, 7);
+            assert!(types.is_null() && data.is_null());
+            let rotation = [0.0f32, 0.0, 0.0, 1.0];
+            for (method, argument) in [
+                ("World_TestObjectPlacementP", null()),
+                ("World_TestObjectPlacementPQ", rotation.as_ptr().cast()),
+            ] {
+                assert_eq!(
+                    placement_pqi::pose(method, 7, 0, null(), pointer, argument),
+                    1
+                );
+                assert_eq!(
+                    placement_pqi::pose(method, 7, 0, null(), null(), argument),
+                    0
+                );
+                assert_eq!(
+                    placement_pqi::pose(method, 7, 0x200, null(), pointer, argument),
+                    0
+                );
+                assert_eq!(
+                    READERS
+                        .lock()
+                        .unwrap()
+                        .active
+                        .as_ref()
+                        .unwrap()
+                        .unimplemented
+                        .get(method),
+                    Some(&1)
+                );
+            }
             assert_eq!(placement_pqi::test(7, 0x200, null(), pointer, null()), 0);
             assert_eq!(placement_pqi::test(7, 0, bad, pointer, null()), 0);
         }

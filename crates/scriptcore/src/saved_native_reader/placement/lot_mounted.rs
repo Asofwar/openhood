@@ -1,8 +1,9 @@
 //! Lot-local placement over saved surfaces and routing geometry.
 
 use super::{
+    depth,
     lot::{facings, LotSearch, Rooms},
-    mounted::{angle_step, draw_facing, Request},
+    mounted::{angle_step, draw_facing, material, model_bounds, Request},
     PlacementSubject, PlacementTest, Unsupported, BRIDGES, ROUTABLE, SIDEWALKS, STREETS,
 };
 use crate::{
@@ -12,7 +13,7 @@ use crate::{
         world_lot::{LotPoint, LotView},
         SearchWorld,
     },
-    saved_native_reader::{ground_height, Reader, READERS},
+    saved_native_reader::{ground_height, offscreen_road::slope, Reader, READERS},
 };
 use oh_dbpf::{Package, Tgi};
 use oh_formats::{lot, types};
@@ -25,8 +26,19 @@ mod tests;
 
 const CHECK_TILE: u32 = 4;
 const ALTERNATE_AREAS: u32 = 0x40;
-const LOT_FLAGS: u32 =
-    2 | CHECK_TILE | 8 | ROUTABLE | ALTERNATE_AREAS | STREETS | SIDEWALKS | BRIDGES | 0x8_0000;
+const MATERIAL: u32 = 0x800 | 0x1000 | 0x2_0000;
+const LOT_FLAGS: u32 = 2
+    | CHECK_TILE
+    | 8
+    | ROUTABLE
+    | ALTERNATE_AREAS
+    | STREETS
+    | SIDEWALKS
+    | BRIDGES
+    | 0x8_0000
+    | MATERIAL
+    | depth::OCEAN
+    | depth::CUSTOM;
 type Hit = ([f32; 3], f32);
 
 struct Probe {
@@ -39,6 +51,7 @@ pub(super) struct Placement {
     lot: u64,
     heading: f32,
     base: u32,
+    bounds: Option<slope::Bounds>,
     subject: PlacementSubject,
     tiles: LotSearch,
     rooms: Rooms,
@@ -82,8 +95,12 @@ impl Placement {
         subject: &NativeObjectState,
         world: &SavedSearchWorld<'_>,
         lot: &LotView,
+        anchor: [f32; 3],
     ) -> Result<Option<Self>, Unsupported> {
         let options = &request.lot;
+        if request.flags & depth::POND != 0 {
+            return Ok(None);
+        }
         // The alternate area mask affects whole-tile and footprint tests.
         // An ordinary model with neither test never consults that mask.
         if request.flags & !LOT_FLAGS != 0
@@ -91,7 +108,6 @@ impl Placement {
                 && (subject.spatial.sim || request.flags & CHECK_TILE != 0))
             || options.has_ignored
             || request.initial >= 0
-            || lot.houseboat
             || (options.facings != 0 && options.facings & 255 == 0)
         {
             return Err(Unsupported);
@@ -99,7 +115,8 @@ impl Placement {
         if subject.location.is_none() {
             return Ok(None);
         }
-        let start = lot.local(request.start);
+        let start = lot.local(anchor);
+        let center = lot.local(request.start);
         let level = lot.nearest_level(start, false)?;
         if level < 0 {
             return Err(Unsupported);
@@ -108,12 +125,18 @@ impl Placement {
             crate::save_handles::lot_frame(package, lot.id).map_err(|_| Unsupported)?;
         let tiles = LotSearch::new(
             [start.x, start.z],
+            [center.x, center.z],
             size,
             request.direction,
             request.initial,
             options.scale,
             request.radius,
         )?;
+        let tiles = if lot.houseboat {
+            tiles.on_houseboat()
+        } else {
+            tiles
+        };
         let corner = tiles.origin.map(|v| v as f32);
         let Some(rooms) = Rooms::new(request.flags, options.room, options.platform, |kind| {
             world.placement_room(lot.id, level, corner, kind)
@@ -122,12 +145,18 @@ impl Placement {
             return Ok(None);
         };
         let profile = PlacementSubject::new(reader, subject.guid, level)?;
+        let bounds = if request.flags & (depth::OCEAN | depth::CUSTOM) != 0 {
+            model_bounds(reader, subject)?
+        } else {
+            None
+        };
         let angle = world.placement_angle(subject.guid, lot.id, frame.heading)?;
         let base = (angle / angle_step()).round_ties_even() as i32 as u32 & 7;
         Ok(Some(Self {
             lot: lot.id,
             heading: frame.heading,
             base,
+            bounds,
             subject: profile,
             tiles,
             rooms,
@@ -151,7 +180,9 @@ impl Placement {
         {
             // The script may move or remove objects. The next batch reads a
             // fresh placement cache and the new routing state after a refusal.
-            if validate(position, angle)? {
+            if material(handle, package, request.flags, position, true)?
+                && validate(position, angle)?
+            {
                 position[1] += lift;
                 return Ok(Some((position, angle + self.heading)));
             }
@@ -202,7 +233,9 @@ impl Placement {
             let [x, z] = tile.map(|v| v as f32);
             let square = [[x, z], [x + 1., z], [x + 1., z + 1.], [x, z + 1.]];
             if request.flags & CHECK_TILE != 0
-                && world.sim_placement_blocked(self.lot, &square, level, true, |_| false)?
+                && world.sim_placement_blocked(self.lot, &square, level, true, |id| {
+                    request.lot.ignored.contains(&id)
+                })?
             {
                 continue;
             }
@@ -233,19 +266,47 @@ impl Placement {
             let position = lot.world_tile_center(tile, storey, |_| {
                 unreachable!("the search only yields tiles inside the lot")
             })?;
+            let sample = if request.flags & depth::CUSTOM != 0 {
+                let Some(sample) = depth::Depth::probe(
+                    &world,
+                    [position[0], position[2]],
+                    true,
+                    self.bounds,
+                    request.lot.depth,
+                )?
+                else {
+                    continue;
+                };
+                Some(sample)
+            } else {
+                None
+            };
+            if request.flags & (MATERIAL | depth::OCEAN) == depth::OCEAN {
+                if let Some(angle) =
+                    depth::ocean_angle(reader, &world, position, self.bounds, true)?
+                {
+                    self.base = (angle / angle_step()).round_ties_even() as i32 as u32 & 7;
+                }
+            }
             for facing in facings(
                 self.base,
                 request.lot.facings,
                 request.flags,
                 draw_facing(true),
             ) {
+                if let Some(sample) = &sample {
+                    let slot = if request.lot.facings == 0 { 0 } else { facing };
+                    if !sample.fits(&world, slot)? {
+                        continue;
+                    }
+                }
                 let angle = facing as f32 * angle_step();
                 let test = PlacementTest {
                     lot: self.lot,
                     local: centre,
                     angle,
                     routable,
-                    ignored: &[],
+                    ignored: &request.lot.ignored,
                 };
                 if !self.subject.can_place(&world, test)? {
                     continue;

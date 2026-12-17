@@ -15,12 +15,14 @@ pub(crate) struct Node {
     pub rig: Option<Tgi>,
     pub samples: Arc<[SimSampleV1]>,
     pub rotations: Arc<[JointRotationV1]>,
+    pub translations: Arc<[JointTranslationV1]>,
     pub state: State,
 }
 
 pub(crate) enum Sink {
     V2(SimSinkV2),
     V3(SimSinkV3),
+    V4(SimSinkV4),
 }
 
 pub(crate) fn visit_nodes<'a>(
@@ -35,13 +37,18 @@ pub(crate) fn visit_nodes<'a>(
         vfs,
         |node| need.map_or(true, |need| need(context, node.guid, node.handle) != 0),
         |actor, node| {
+            let frame = SimActorV3 {
+                base: actor,
+                rotations: node.rotations.as_ref().into(),
+            };
             match sink {
-                Sink::V2(sink) => sink(context, &actor),
-                Sink::V3(sink) => sink(
+                Sink::V2(sink) => sink(context, &frame.base),
+                Sink::V3(sink) => sink(context, &frame),
+                Sink::V4(sink) => sink(
                     context,
-                    &SimActorV3 {
-                        base: actor,
-                        rotations: node.rotations.as_ref().into(),
+                    &SimActorV4 {
+                        base: frame,
+                        translations: node.translations.as_ref().into(),
                     },
                 ),
             }
@@ -73,12 +80,14 @@ fn publish<'a>(
         };
         if let State::Built(model) = &node.state {
             if status == READY && need(node) {
-                with_model(
+                let vfs = vfs()?;
+                super::model::with_adjustments(
                     &model.character,
                     &model.outfit_bytes,
                     &model.scene,
-                    node.rig,
-                    vfs()?,
+                    model.rig(node.rig),
+                    vfs,
+                    model.adjustments(vfs),
                     |data| {
                         actor.model = data;
                         send(actor, node)
@@ -93,18 +102,54 @@ fn publish<'a>(
     Ok(count)
 }
 
+#[cfg(native_stubs)]
+#[derive(Clone, Copy)]
+enum PrivateSink {
+    Menu(UiSimSinkV1),
+    Scene(UiSimSinkV2),
+}
+
+#[cfg(native_stubs)]
+fn scene_bounds(nodes: &[Node]) -> Option<[[f32; 3]; 2]> {
+    nodes
+        .iter()
+        .filter_map(|node| {
+            let State::Built(model) = &node.state else {
+                return None;
+            };
+            let bounds = model.scene.bounds?;
+            Some([bounds.min, bounds.max])
+        })
+        .reduce(|[low, high], [min, max]| {
+            [
+                std::array::from_fn(|i| low[i].min(min[i])),
+                std::array::from_fn(|i| high[i].max(max[i])),
+            ]
+        })
+}
+
 /// A menu Sim can exist without a world placement. Take the windows, models
 /// and animation state in separate snapshots before entering the host.
 #[cfg(native_stubs)]
 fn visit_heads(
     need: Option<NeedSimModelV1>,
-    sink: UiSimSinkV1,
+    sink: PrivateSink,
     context: *mut c_void,
 ) -> Result<i32> {
     let mut count = 0i32;
     for window in crate::windows::scene::head_windows() {
+        let mut view = window.view;
+        let menu = view.mode == UI_FRAME_MENU;
+        if !menu && matches!(sink, PrivateSink::Menu(_)) {
+            continue;
+        }
         let nodes = crate::saved_native_reader::private_sim_frame(&window.objects)
             .context("read private Sim models")?;
+        if view.mode == UI_FRAME_ALL {
+            if let Some(bounds) = scene_bounds(&nodes) {
+                view.bounds = bounds;
+            }
+        }
         let visited = publish(
             &nodes,
             crate::resources::player_vfs,
@@ -119,13 +164,24 @@ fn visit_heads(
                 if let State::Built(model) = &node.state {
                     head.age_gender_species =
                         model.character.outfit.appearance.age_gender_species();
-                    head.camera = crate::saved_native_reader::menu::camera(head.age_gender_species)
-                        .context("read private Sim camera")?;
-                    head.pie =
-                        crate::saved_native_reader::pie_menu(actor.guid, head.age_gender_species)
-                            .context("read menu pose and mask")?;
+                    head.camera = if matches!(view.mode, UI_FRAME_ALL | UI_FRAME_BOUND) {
+                        crate::saved_native_reader::menu::bounds_camera()
+                    } else {
+                        crate::saved_native_reader::menu::camera(head.age_gender_species)
+                    }
+                    .context("read private Sim camera")?;
+                    if menu {
+                        head.pie = crate::saved_native_reader::pie_menu(
+                            actor.guid,
+                            head.age_gender_species,
+                        )
+                        .context("read menu pose and mask")?;
+                    }
                 }
-                sink(context, &actor, &head);
+                match sink {
+                    PrivateSink::Menu(send) => send(context, &actor, &head),
+                    PrivateSink::Scene(send) => send(context, &actor, &UiSimSceneV2 { head, view }),
+                }
                 Ok(())
             },
         )?;
@@ -145,6 +201,24 @@ pub extern "system" fn oh_visit_ui_sim_frame_v1(
     context: *mut c_void,
 ) -> i32 {
     let Some(sink) = sink else { return -1 };
+    visit_private(need, PrivateSink::Menu(sink), context)
+}
+
+/// Publish all scene managers, preserving the active view and orientation.
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+#[no_mangle]
+pub extern "system" fn oh_visit_ui_sim_frame_v2(
+    need: Option<NeedSimModelV1>,
+    sink: Option<UiSimSinkV2>,
+    context: *mut c_void,
+) -> i32 {
+    let Some(sink) = sink else { return -1 };
+    visit_private(need, PrivateSink::Scene(sink), context)
+}
+
+#[cfg(native_stubs)]
+fn visit_private(need: Option<NeedSimModelV1>, sink: PrivateSink, context: *mut c_void) -> i32 {
     std::panic::catch_unwind(|| {
         visit_heads(need, sink, context).unwrap_or_else(|error| {
             eprintln!("UI Sim frame: {error:#}");
@@ -178,6 +252,19 @@ pub extern "system" fn oh_saved_visit_sim_frame_v3(
     context: *mut c_void,
 ) -> i32 {
     visit_lot(lot, need, sink.map(Sink::V3), context)
+}
+
+/// Publish final joint positions alongside the V3 snapshot, even for cached models.
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+#[no_mangle]
+pub extern "system" fn oh_saved_visit_sim_frame_v4(
+    lot: u64,
+    need: Option<NeedSimModelV1>,
+    sink: Option<SimSinkV4>,
+    context: *mut c_void,
+) -> i32 {
+    visit_lot(lot, need, sink.map(Sink::V4), context)
 }
 
 #[cfg(native_stubs)]

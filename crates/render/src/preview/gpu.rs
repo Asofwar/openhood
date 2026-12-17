@@ -11,10 +11,12 @@ use super::{
 use crate::character_material::{ComposedMaterial, ComposedTexture, Map, MaterialSlot};
 use crate::gpu_texture::{image, upload};
 
+mod debug_lines;
 mod drop_shadow;
 mod heads;
 mod particle_jet;
 mod picking;
+mod portrait;
 mod scene;
 mod sea;
 mod skinning;
@@ -22,11 +24,12 @@ mod terrain_paint;
 mod world_terrain;
 pub use heads::{HeadDraw, HeadLights, HeadPipeline};
 pub use picking::{PickSample, PickedGeometry, ScenePicker};
+pub use portrait::{PortraitProgram, PortraitSurface};
 pub use scene::{
-    BurntFloor, BurntMaterial, BurntVertex, IndicatorDraw, ParticlePass, ParticleSprite,
-    ParticleVelocityBasis, PendingSceneTiming, PreparedTerrainShadow, SceneBatches, SceneEffects,
-    SceneInstances, SceneLight, SceneProbe, SceneRenderer, SceneTimes, StaticBatch,
-    TerrainShadowFrame,
+    BurntFloor, BurntMaterial, BurntVertex, IndicatorDraw, ParticleModel, ParticleModelDraw,
+    ParticlePass, ParticleSprite, ParticleVelocityBasis, PendingSceneTiming, PreparedTerrainShadow,
+    SceneBatches, SceneEffects, SceneInstances, SceneLight, SceneProbe, SceneRenderer, SceneTimes,
+    StaticBatch, TerrainShadowFrame,
 };
 pub use sea::{SeaMaterialSource, SeaProfile};
 pub use skinning::{Influence, Skinning, SkinningPipeline};
@@ -40,7 +43,7 @@ const COLOR: TextureFormat = TextureFormat::Rgba8Unorm;
 const DEPTH: TextureFormat = TextureFormat::Depth24Plus;
 const ATTRIBUTES: [VertexAttribute; 3] =
     vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2];
-const INSTANCE_ATTRIBUTES: [VertexAttribute; 5] = vertex_attr_array![3 => Float32x4, 4 => Float32x2, 10 => Float32x4, 11 => Float32x3, 12 => Float32x3];
+const INSTANCE_ATTRIBUTES: [VertexAttribute; 6] = vertex_attr_array![3 => Float32x4, 4 => Float32x2, 10 => Float32x4, 11 => Float32x3, 12 => Float32x3, 13 => Float32];
 const BILLBOARD_ATTRIBUTES: [VertexAttribute; 3] =
     vertex_attr_array![5 => Float32x4, 6 => Float32x4, 7 => Float32x2];
 const FULLBRIGHT_ATTRIBUTES: [VertexAttribute; 1] = vertex_attr_array![8 => Float32x3];
@@ -100,8 +103,9 @@ impl OrbitCamera {
 /// Model geometry and material bindings resident on the GPU.
 pub struct GpuMesh {
     vertex: Buffer,
-    /// Identity transform with room illumination for already skinned vertices.
-    room_instance: Option<([[f32; 3]; 3], Buffer)>,
+    portrait: Vec<Option<BindGroup>>,
+    /// Lighting and waterline for a character already skinned into lot space.
+    room_instance: Option<(InstanceTransform, Buffer)>,
     vertex_count: usize,
     triangles: Buffer,
     lines: Buffer,
@@ -134,6 +138,7 @@ struct FullBrightMesh {
 struct InteriorLightmapMesh {
     uvs: Buffer,
     parts: Vec<Option<BindGroup>>,
+    effects: Vec<(u32, Buffer, [f32; 2])>,
 }
 
 /// Light-map binding of one room floor or wall draw range.
@@ -141,6 +146,8 @@ struct InteriorLightmapMesh {
 pub struct InteriorLightmapPart {
     /// Index into the light maps passed with the parts.
     pub lightmap: usize,
+    /// Resolved room for this draw range, absent outside a room.
+    pub room: Option<u32>,
     /// `InteriorBuildingAmbientColor` of the room the surface belongs to, linear RGB.
     pub ambient: [f32; 3],
     /// Factor that turns the stored second UV set into light-map coordinates:
@@ -184,12 +191,53 @@ pub enum MirrorMode {
 }
 
 impl GpuMesh {
+    /// Restore the terrain cells exposed by demolition while preserving
+    /// the lot's material and terrain paint bindings.
+    pub fn restore_ground_cells(&mut self, device: &Device, mesh: &PreparedMesh) -> Result<()> {
+        ensure!(
+            mesh.parts.len() == self.draws.len(),
+            "mismatched terrain materials"
+        );
+        let buffer = |label: &str, data: &[u32]| {
+            device.create_buffer_init(&util::BufferInitDescriptor {
+                label: Some(label),
+                contents: bytemuck::cast_slice(data),
+                usage: BufferUsages::INDEX,
+            })
+        };
+        self.triangles = buffer("Restored ground triangles", &mesh.triangles);
+        self.lines = buffer("Restored ground lines", &mesh.lines);
+        // The base texture already carries world ground. Keep live world
+        // sampling when available, but drop every authored local layer.
+        self.terrain_paint = self.terrain_paint.take().and_then(|mut paint| {
+            paint.binding = paint.world_only()?.binding;
+            Some(paint)
+        });
+        self.draws.clone_from(&mesh.parts);
+        self.vertex_count = mesh.vertices.len();
+        self.update_terrain_vertices(device, mesh)
+    }
+
+    /// Omit one draw in this uploaded variant, retaining every other part's
+    /// ordinal for color, picking, shadow and reflection passes.
+    pub fn suppress_part(&mut self, part: usize) {
+        if let Some(range) = self.draws.get_mut(part) {
+            range.end = range.start;
+        }
+    }
+
     /// Refresh a fixed lot grid while retaining its indices, material bindings
     /// and terrain paint textures. The updated bounds also feed scene picking.
     pub fn update_terrain_vertices(&mut self, device: &Device, mesh: &PreparedMesh) -> Result<()> {
+        self.update_lot_vertices(device, mesh)
+    }
+
+    /// Replace positions and normals of a fixed-topology lot mesh while
+    /// keeping its draw ranges, index buffers, light maps and textures.
+    pub fn update_lot_vertices(&mut self, device: &Device, mesh: &PreparedMesh) -> Result<()> {
         ensure!(
             mesh.vertices.len() == self.vertex_count && mesh.parts == self.draws,
-            "terrain edit changed mesh topology"
+            "lot edit changed mesh topology"
         );
         self.vertex = device.create_buffer_init(&util::BufferInitDescriptor {
             label: Some("Edited lot vertices"),
@@ -210,23 +258,43 @@ impl GpuMesh {
         queue: &Queue,
         light: Option<[[f32; 3]; 3]>,
     ) -> Result<()> {
-        let Some(light) = light else {
+        self.set_character_light(device, queue, light, None)
+    }
+
+    /// Update illumination and the optional pool clip plane together so
+    /// exterior characters can have a waterline without room lighting.
+    pub fn set_character_light(
+        &mut self,
+        device: &Device,
+        queue: &Queue,
+        light: Option<[[f32; 3]; 3]>,
+        waterline: Option<f32>,
+    ) -> Result<()> {
+        if light.is_none() && waterline.is_none() {
             self.room_instance = None;
             return Ok(());
-        };
-        ensure!(
-            light.iter().flatten().all(|x| x.is_finite()),
-            "invalid room light"
-        );
-        let [ambient, direct, direction] = light;
-        let transform = Instance::IDENTITY
-            .with_object_light(ambient, direct, direction)
-            .transform;
+        }
+        let mut instance = Instance::IDENTITY;
+        if let Some([ambient, direct, direction]) = light {
+            ensure!(
+                [ambient, direct, direction]
+                    .iter()
+                    .flatten()
+                    .all(|x| x.is_finite()),
+                "invalid room light"
+            );
+            instance = instance.with_object_light(ambient, direct, direction);
+        }
+        let mut transform = instance.transform;
+        if let Some(y) = waterline {
+            ensure!(y.is_finite(), "invalid pool plane");
+            transform.waterline = y;
+        }
         let bytes = bytemuck::bytes_of(&transform);
         if let Some((prev, buffer)) = &mut self.room_instance {
-            if *prev != light {
+            if *prev != transform {
                 queue.write_buffer(buffer, 0, bytes);
-                *prev = light;
+                *prev = transform;
             }
         } else {
             let buffer = device.create_buffer_init(&util::BufferInitDescriptor {
@@ -234,7 +302,7 @@ impl GpuMesh {
                 contents: bytes,
                 usage: BufferUsages::VERTEX | BufferUsages::COPY_DST,
             });
-            self.room_instance = Some((light, buffer));
+            self.room_instance = Some((transform, buffer));
         }
         Ok(())
     }
@@ -408,6 +476,17 @@ pub struct GpuImage {
     view: TextureView,
 }
 
+/// Role of the second sampler when resolving a live object material.
+#[derive(Clone, Copy, Debug)]
+pub enum SceneSurface {
+    /// Optional dirt overlay.
+    Object,
+    /// Emissive movie frame.
+    Screen,
+    /// Color or ice noise and an optional authored bump map.
+    Sculpture { ice: bool, parameters: [f32; 4] },
+}
+
 /// One uploaded static reflection probe, shared across meshes and detail levels.
 pub struct GpuCube(BindGroup);
 
@@ -573,6 +652,7 @@ impl InstanceDraw {
 }
 
 /// Color and depth attachments for the model viewport.
+#[derive(Clone)]
 pub struct RenderTarget {
     pub color: TextureView,
     depth: TextureView,
@@ -601,12 +681,14 @@ impl RenderTarget {
 
 /// Preview pipelines sharing geometry, camera and texture bindings.
 pub struct PreviewRenderer {
+    portrait: std::sync::OnceLock<portrait::Pipeline>,
     jet_layout: BindGroupLayout,
     jet_instances: std::sync::Mutex<Option<Buffer>>,
     filled: RenderPipeline,
     filled_billboards: RenderPipeline,
     drop_shadow: RenderPipeline,
     wire: RenderPipeline,
+    debug_lines: std::sync::OnceLock<RenderPipeline>,
     mirrors: MirrorPipeline,
     matrix: Buffer,
     view: BindGroup,
@@ -619,6 +701,7 @@ pub struct PreviewRenderer {
     sampler: Sampler,
     bloom_sampler: Sampler,
     no_bloom: Buffer,
+    overlay_params: Buffer,
     neutral: BindGroup,
     neutral_view: TextureView,
     identity: Buffer,
@@ -638,7 +721,7 @@ struct MirrorPipeline {
 enum Draw<'a> {
     Wire(&'a GpuMesh),
     Solid(&'a GpuMesh, Option<&'a [usize]>),
-    Portrait(&'a GpuMesh, &'a Skinning),
+    Portrait(&'a [(&'a GpuMesh, Option<&'a Skinning>)]),
     Instances(&'a InstanceBuffer, &'a [InstanceBatch<'a>]),
 }
 
@@ -812,6 +895,7 @@ impl PreviewRenderer {
             filled_billboards,
             drop_shadow,
             wire,
+            debug_lines: Default::default(),
             mirrors,
             matrix,
             view,
@@ -832,8 +916,16 @@ impl PreviewRenderer {
             sampler,
             bloom_sampler,
             no_bloom,
+            // The auxiliary slot uses a positive UV scale for lightmaps.
+            // A negative scale selects a same-UV object overlay.
+            overlay_params: device.create_buffer_init(&util::BufferInitDescriptor {
+                label: Some("Object diffuse overlay parameters"),
+                contents: bytemuck::bytes_of(&[[0.0f32, 1., 1., 1.], [0., 0., 0., -1.]]),
+                usage: BufferUsages::UNIFORM,
+            }),
             neutral,
             neutral_view,
+            portrait: Default::default(),
             identity,
         }
     }
@@ -884,6 +976,81 @@ impl PreviewRenderer {
     pub fn bind_images<'a>(&self, images: impl IntoIterator<Item = &'a GpuImage>) -> GpuMaterials {
         GpuMaterials {
             bindings: images.into_iter().cloned().collect(),
+            _composed: Arc::from([]),
+            _terrain: None,
+        }
+    }
+
+    /// Bind the selected diffuse image and optional DirtOverlay without copying pixels.
+    pub fn bind_object_images<'a>(
+        &self,
+        device: &Device,
+        slots: impl IntoIterator<Item = (&'a GpuImage, Option<&'a GpuImage>)>,
+    ) -> GpuMaterials {
+        self.bind_scene_images(
+            device,
+            slots
+                .into_iter()
+                .map(|(base, overlay)| (base, overlay, SceneSurface::Object)),
+        )
+    }
+
+    /// Bind video frames and sculpture materials to their existing draw
+    /// slots, sharing the uploaded image with all other object variants.
+    pub fn bind_scene_images<'a>(
+        &self,
+        device: &Device,
+        slots: impl IntoIterator<Item = (&'a GpuImage, Option<&'a GpuImage>, SceneSurface)>,
+    ) -> GpuMaterials {
+        let bindings = slots
+            .into_iter()
+            .map(|(base, overlay, style)| {
+                let params = match style {
+                    SceneSurface::Object if overlay.is_none() => return base.clone(),
+                    SceneSurface::Object => None,
+                    SceneSurface::Screen => Some([[0.0f32; 4], [0., 0., 3., 0.]]),
+                    SceneSurface::Sculpture {
+                        parameters: [x, y, z, a],
+                        ice,
+                    } => {
+                        let mode = if ice { 5. } else { 4. };
+                        let has_normal = if overlay.is_some() { 1. } else { 0. };
+                        Some([[0., x, y, z], [a, 0., mode, has_normal]])
+                    }
+                };
+                let uniform = params.map(|values| {
+                    device.create_buffer_init(&util::BufferInitDescriptor {
+                        label: Some("Live scene material"),
+                        contents: bytemuck::bytes_of(&values),
+                        usage: BufferUsages::UNIFORM,
+                    })
+                });
+                let aux = match (style, overlay) {
+                    (SceneSurface::Sculpture { .. }, Some(normal)) => {
+                        let tex = normal.view.texture();
+                        tex.create_view(&TextureViewDescriptor {
+                            label: Some("Sculpture normal data"),
+                            format: Some(tex.format().remove_srgb_suffix()),
+                            ..Default::default()
+                        })
+                    }
+                    (_, Some(layer)) => layer.view.clone(),
+                    (_, None) => self.neutral_view.clone(),
+                };
+                GpuImage {
+                    view: base.view.clone(),
+                    binding: material_binding(
+                        device,
+                        &self.material_layout,
+                        (&self.sampler, &self.bloom_sampler),
+                        (&base.view, &aux),
+                        uniform.as_ref().unwrap_or(&self.overlay_params),
+                    ),
+                }
+            })
+            .collect();
+        GpuMaterials {
+            bindings,
             _composed: Arc::from([]),
             _terrain: None,
         }
@@ -1092,6 +1259,7 @@ impl PreviewRenderer {
                 }),
             "invalid interior light-map parts"
         );
+        let mut effects = Vec::new();
         let parts: Vec<_> = parts
             .iter()
             .zip(&mesh.part_images)
@@ -1101,9 +1269,9 @@ impl PreviewRenderer {
                 let params = device.create_buffer_init(&util::BufferInitDescriptor {
                     label: Some("Preview interior light-map material"),
                     contents: bytemuck::bytes_of(&[[0.0f32, r, g, b], [0., 0., 1., part.uv_scale]]),
-                    usage: BufferUsages::UNIFORM,
+                    usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
                 });
-                Some(material_binding(
+                let binding = material_binding(
                     device,
                     &self.material_layout,
                     (&self.sampler, &self.bloom_sampler),
@@ -1112,7 +1280,11 @@ impl PreviewRenderer {
                         &lightmaps[part.lightmap].view,
                     ),
                     &params,
-                ))
+                );
+                if let Some(room) = part.room {
+                    effects.push((room, params, [0.; 2]));
+                }
+                Some(binding)
             })
             .collect();
         if parts.iter().all(Option::is_none) {
@@ -1124,8 +1296,33 @@ impl PreviewRenderer {
             contents: bytemuck::cast_slice(uvs),
             usage: BufferUsages::VERTEX,
         });
-        mesh.interior_lightmaps = Some(InteriorLightmapMesh { uvs, parts });
+        mesh.interior_lightmaps = Some(InteriorLightmapMesh {
+            uvs,
+            parts,
+            effects,
+        });
         Ok(())
+    }
+
+    /// Update only the two per-room material channels that changed. The
+    /// atlas, draw ranges and all the ordinary light values stay resident.
+    pub fn set_mesh_room_effects(
+        &self,
+        queue: &Queue,
+        mesh: &mut GpuMesh,
+        mut shading: impl FnMut(u32) -> (bool, f32),
+    ) {
+        let Some(maps) = &mut mesh.interior_lightmaps else {
+            return;
+        };
+        for (room, buffer, last) in &mut maps.effects {
+            let (black, flash) = shading(*room);
+            let next = [f32::from(u8::from(black)), flash.clamp(0., 1.)];
+            if *last != next {
+                queue.write_buffer(buffer, 16, bytemuck::bytes_of(&next));
+                *last = next;
+            }
+        }
     }
 
     /// Attaches unlit FullBright materials to the selected draw ordinals.
@@ -1414,6 +1611,7 @@ impl PreviewRenderer {
         Ok(GpuMesh {
             vertex,
             room_instance: None,
+            portrait: Vec::new(),
             vertex_count: mesh.vertices.len(),
             triangles,
             lines,
@@ -1509,11 +1707,26 @@ impl PreviewRenderer {
         pose: &Skinning,
         view: &CameraView,
     ) -> Result<()> {
-        ensure!(
-            mesh.vertex.size() == pose.vertices().size(),
-            "mismatched portrait mesh"
-        );
-        self.draw_frame(device, queue, target, view, Draw::Portrait(mesh, pose));
+        self.draw_group_portrait(device, queue, target, &[(mesh, Some(pose))], view)
+    }
+
+    /// Keep all posed characters and static backdrop models in one depth pass.
+    pub fn draw_group_portrait(
+        &self,
+        device: &Device,
+        queue: &Queue,
+        target: &RenderTarget,
+        models: &[(&GpuMesh, Option<&Skinning>)],
+        view: &CameraView,
+    ) -> Result<()> {
+        ensure!(!models.is_empty(), "empty portrait scene");
+        for &(mesh, pose) in models {
+            ensure!(
+                pose.is_none_or(|skin| mesh.vertex.size() == skin.vertices().size()),
+                "mismatched portrait mesh"
+            );
+        }
+        self.draw_frame(device, queue, target, view, Draw::Portrait(models));
         Ok(())
     }
 
@@ -1562,15 +1775,28 @@ impl PreviewRenderer {
             });
             pass.set_bind_group(0, &self.view, &[]);
             match draw {
-                Draw::Portrait(mesh, pose) => {
-                    pass.set_vertex_buffer(0, pose.vertices().slice(..));
+                Draw::Portrait(models) => {
                     pass.set_vertex_buffer(1, self.identity.slice(..));
-                    pass.set_pipeline(&self.filled);
-                    pass.set_index_buffer(mesh.triangles.slice(..), IndexFormat::Uint32);
-                    for (part, range) in mesh.draws.iter().enumerate() {
-                        if mesh.has_solid_part(part) {
-                            pass.set_bind_group(1, self.solid_binding(mesh, part, false), &[]);
-                            pass.draw_indexed(range.clone(), 0, 0..1);
+                    for &(mesh, pose) in models {
+                        let vertices = pose.map_or(&mesh.vertex, Skinning::vertices);
+                        pass.set_vertex_buffer(0, vertices.slice(..));
+                        pass.set_index_buffer(mesh.triangles.slice(..), IndexFormat::Uint32);
+                        for (part, range) in mesh.draws.iter().enumerate() {
+                            if mesh.has_solid_part(part) {
+                                if let Some((binding, pipeline)) = mesh
+                                    .portrait
+                                    .get(part)
+                                    .and_then(Option::as_ref)
+                                    .zip(self.portrait.get())
+                                {
+                                    pass.set_pipeline(&pipeline.render);
+                                    pass.set_bind_group(2, binding, &[]);
+                                } else {
+                                    pass.set_pipeline(&self.filled);
+                                }
+                                pass.set_bind_group(1, self.solid_binding(mesh, part, false), &[]);
+                                pass.draw_indexed(range.clone(), 0, 0..1);
+                            }
                         }
                     }
                 }
@@ -2004,6 +2230,7 @@ fn pipeline(
             compilation_options: Default::default(),
             targets: &[Some(ColorTargetState {
                 write_mask,
+                blend: (fragment == "portrait_surface").then_some(BlendState::ALPHA_BLENDING),
                 ..COLOR.into()
             })],
         }),
@@ -2126,7 +2353,7 @@ fn material_binding(
     device: &Device,
     layout: &BindGroupLayout,
     (sampler, bloom_sampler): (&Sampler, &Sampler),
-    (view, ao_view): (&TextureView, &TextureView),
+    (view, auxiliary): (&TextureView, &TextureView),
     bloom: &Buffer,
 ) -> BindGroup {
     device.create_bind_group(&BindGroupDescriptor {
@@ -2151,7 +2378,7 @@ fn material_binding(
             },
             BindGroupEntry {
                 binding: 6,
-                resource: BindingResource::TextureView(ao_view),
+                resource: BindingResource::TextureView(auxiliary),
             },
         ],
     })
@@ -2163,17 +2390,73 @@ mod tests {
 
     #[test]
     fn billboard_inputs_keep_the_regular_transform_stream_unchanged() -> Result<()> {
-        assert_eq!(InstanceBuffer::allocation_bytes(40, false)?, 2560);
-        assert_eq!(InstanceBuffer::allocation_bytes(40, true)?, 4160);
-        let instance = Instance::new([1.0, 2.0, 3.0], 2.0, 0.4);
+        // The shared stream includes the pool clip plane. Only the two
+        // atlas rectangles and blend/depth pair use the optional stream.
+        assert_eq!(InstanceBuffer::allocation_bytes(40, false)?, 2720);
+        assert_eq!(InstanceBuffer::allocation_bytes(40, true)?, 4320);
+        let yaw = 0.4f32;
+        let (sin, cos) = yaw.sin_cos();
+        let mut instance = Instance::new([1.0, 2.0, 3.0], 4.0, yaw).with_object_light(
+            [5., 6., 7.],
+            [8., 9., 10.],
+            [11., 12., 13.],
+        );
+        instance.transform.waterline = 14.;
         let framed =
-            instance.with_billboard_frames([0.0, 0.0, 0.5, 1.0], [0.5, 0.0, 1.0, 1.0], 0.0, 0.6);
+            instance.with_billboard_frames([0.0, 0.1, 0.5, 0.8], [0.5, 0.2, 1.0, 0.9], 0.3, 0.6);
         assert!(!instance.uses_billboard_frames());
         assert!(framed.uses_billboard_frames());
         assert_eq!(
             bytemuck::bytes_of(&instance.transform),
+            bytemuck::bytes_of(&[
+                1., 2., 3., 4., sin, cos, 5., 6., 7., 1., 8., 9., 10., 11., 12., 13., 14.,
+            ]),
+        );
+        assert_eq!(
+            bytemuck::bytes_of(&instance.transform),
             bytemuck::bytes_of(&framed.transform),
         );
+        assert_eq!(
+            bytemuck::bytes_of(&framed.billboard),
+            bytemuck::bytes_of(&[0.0f32, 0.1, 0.5, 0.8, 0.5, 0.2, 1.0, 0.9, 0.3, 0.6]),
+        );
         Ok(())
+    }
+
+    #[test]
+    fn instance_vertex_layouts_match_the_packed_streams() {
+        use VertexFormat::{Float32, Float32x2, Float32x3, Float32x4};
+        let check =
+            |layout: &VertexBufferLayout<'_>, stride: u64, fields: &[(u32, u64, VertexFormat)]| {
+                assert_eq!(layout.step_mode, VertexStepMode::Instance);
+                assert_eq!(layout.array_stride, stride);
+                assert_eq!(layout.attributes.len(), fields.len());
+                for (attr, expected) in layout.attributes.iter().zip(fields) {
+                    assert_eq!((attr.shader_location, attr.offset, attr.format), *expected);
+                }
+            };
+        for billboards in [false, true] {
+            let [_, transform, atlas] = vertex_layouts(billboards);
+            check(
+                &transform.unwrap(),
+                68,
+                &[
+                    (3, 0, Float32x4),
+                    (4, 16, Float32x2),
+                    (10, 24, Float32x4),
+                    (11, 40, Float32x3),
+                    (12, 52, Float32x3),
+                    (13, 64, Float32),
+                ],
+            );
+            assert_eq!(atlas.is_some(), billboards);
+            if let Some(layout) = atlas {
+                check(
+                    &layout,
+                    40,
+                    &[(5, 0, Float32x4), (6, 16, Float32x4), (7, 32, Float32x2)],
+                );
+            }
+        }
     }
 }

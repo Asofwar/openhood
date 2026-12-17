@@ -3,8 +3,8 @@
 
 use super::{
     ground_height, map_tag,
-    offscreen_road::{followers_allow, slope},
-    placement::{PlacementSubject, PlacementTest, ROUTABLE},
+    offscreen_road::{blocking_follower, slope},
+    placement::{PlacementSubject, PlacementTest, Refusal, ROUTABLE},
     Reader, READERS,
 };
 use crate::{
@@ -20,12 +20,13 @@ use crate::{
 use oh_world::native_objects::{rotate_vector, NativeObjectState};
 use std::ffi::c_void;
 
+pub(crate) mod errors;
+
 const ENTRY: &str = "World_TestObjectPlacementPQI";
 const SKIP_SLOPE: u32 = 0x20_0000;
-const CHECK_DEPTH: u32 = 0x40_0000;
-const SURFACE_FILTER: u32 = 0x800 | 0x1000 | 0x2_0000;
+const CHECK_POND: u32 = 0x40_0000;
 const LOT_CONSTRAINTS: u32 =
-    0x40 | 0x200 | 0x2000 | 0x8000 | 0x1_0000 | 0x4_0000 | 0x10_0000 | 0x200_0000 | SURFACE_FILTER;
+    0x40 | 0x200 | 0x2000 | 0x8000 | 0x1_0000 | 0x4_0000 | 0x10_0000 | 0x200_0000;
 
 /// The supplied quaternion turns +Z. The game levels that direction before
 /// comparing it with +Z, then subtracts the lot heading from the signed turn.
@@ -38,7 +39,19 @@ fn local_angle(rotation: [f32; 4], heading: f32) -> f32 {
     signed_angle(once([0., 0., 1., 0.]), once(normalize([x, 0., z, 0.]))) - heading
 }
 
-fn place(
+/// First identify the pond under the origin. A bridge removes a point
+/// from the pond even when the water surface is higher than the ground.
+fn in_one_pond(
+    pose: RoadPlace,
+    bounds: Option<slope::Bounds>,
+    mut at: impl FnMut([f32; 2]) -> Option<usize>,
+) -> bool {
+    let [x, _, z] = pose.position;
+    let Some(pond) = at([x, z]) else { return false };
+    slope::corners([x, z], bounds, pose.rotation).all(|point| at(point) == Some(pond))
+}
+
+pub(super) fn place(
     reader: &Reader,
     package: &oh_dbpf::Package,
     object: &NativeObjectState,
@@ -46,6 +59,17 @@ fn place(
     ignored: &[u64],
     pose: RoadPlace,
 ) -> Result<bool, Unsupported> {
+    Ok(refusal(reader, package, object, options, ignored, pose)?.is_none())
+}
+
+fn refusal(
+    reader: &Reader,
+    package: &oh_dbpf::Package,
+    object: &NativeObjectState,
+    options: u32,
+    ignored: &[u64],
+    pose: RoadPlace,
+) -> Result<Option<Refusal>, Unsupported> {
     let [x, _, z] = pose.position;
     let ground = |x, z| ground_height(reader, package, x, z);
     let world = SavedSearchWorld::from_routing(
@@ -75,7 +99,7 @@ fn place(
         .lot_containing(x, z)?
         .filter(|_| object.location.is_some())
     {
-        if lot.houseboat || options & LOT_CONSTRAINTS != 0 {
+        if options & LOT_CONSTRAINTS != 0 {
             return Err(Unsupported);
         }
         let point = lot.local(pose.position);
@@ -89,8 +113,10 @@ fn place(
             routable: options & ROUTABLE != 0,
             ignored,
         };
-        if !PlacementSubject::new(reader, object.guid, level)?.can_place(&world, query)? {
-            return Ok(false);
+        if let Some(reason) =
+            PlacementSubject::new(reader, object.guid, level)?.refusal(&world, query)?
+        {
+            return Ok(Some(reason));
         }
     } else {
         if options & SKIP_SLOPE == 0 {
@@ -98,21 +124,27 @@ fn place(
                 if !slope::flat(pose.position, pose.rotation, model()?, limit, |xz| {
                     world.ground_sample(xz, 0, true, false, false)
                 })? {
-                    return Ok(false);
+                    return Ok(Some(Refusal::Slope));
                 }
             }
         }
-        if options & CHECK_DEPTH != 0 {
-            return Err(Unsupported);
+        if options & CHECK_POND != 0 {
+            let water = super::ponds::SavedWater::new(
+                reader,
+                reader.routing.as_ref().ok_or(Unsupported)?,
+                Some(package),
+            );
+            if !in_one_pond(pose, model()?, |point| {
+                crate::pond_water::pond_at(&water, point, true)
+            }) {
+                return Ok(Some(Refusal::Pond));
+            }
         }
     }
-    if !followers_allow(reader, object.guid, ignored, pose, model()?)? {
-        return Ok(false);
+    if let Some(id) = blocking_follower(reader, object.guid, ignored, pose, model()?)? {
+        return Ok(Some(Refusal::Follower(id)));
     }
-    if options & SURFACE_FILTER != 0 {
-        return Err(Unsupported);
-    }
-    Ok(true)
+    Ok(None)
 }
 
 /// A non-null pointer borrows one packed Vector3 or Quaternion for this import.
@@ -129,28 +161,110 @@ pub(crate) unsafe fn test(
     position: *const c_void,
     rotation: *const c_void,
 ) -> i8 {
+    // SAFETY: all borrowed buffers are passed through unchanged.
+    unsafe { pose(ENTRY, guid, options, ids, position, rotation) }
+}
+
+pub(crate) unsafe fn pose(
+    entry: &'static str,
+    guid: u64,
+    options: u32,
+    ids: *const c_void,
+    position: *const c_void,
+    rotation: *const c_void,
+) -> i8 {
+    // SAFETY: overloads without error outputs borrow the same input buffers.
+    unsafe { diagnose(entry, guid, options, ids, position, rotation, None) }
+}
+
+pub(crate) unsafe fn diagnose(
+    entry: &'static str,
+    guid: u64,
+    options: u32,
+    ids: *const c_void,
+    position: *const c_void,
+    rotation: *const c_void,
+    outputs: Option<errors::Outputs>,
+) -> i8 {
+    unsafe {
+        evaluate(
+            entry,
+            guid,
+            options,
+            Arrays::Counted(ids),
+            position,
+            rotation,
+            outputs,
+        )
+    }
+}
+
+/// The original exports borrow a UI8 vector and update two SAFEARRAY** refs.
+///
+/// # Safety
+/// Non-null arguments must follow the installed Automation signature.
+pub(crate) unsafe fn diagnose_automation(
+    entry: &'static str,
+    guid: u64,
+    options: u32,
+    ids: *mut c_void,
+    position: *const c_void,
+    rotation: *const c_void,
+    outputs: Option<errors::Outputs>,
+) -> i8 {
+    unsafe {
+        evaluate(
+            entry,
+            guid,
+            options,
+            Arrays::Automation(ids),
+            position,
+            rotation,
+            outputs,
+        )
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Arrays {
+    Counted(*const c_void),
+    Automation(*mut c_void),
+}
+
+unsafe fn evaluate(
+    entry: &'static str,
+    guid: u64,
+    options: u32,
+    arrays: Arrays,
+    position: *const c_void,
+    rotation: *const c_void,
+    outputs: Option<errors::Outputs>,
+) -> i8 {
     let result = (|| {
-        let readers = READERS.lock().map_err(|_| Unsupported)?;
-        let Some(reader) = readers.active.as_ref() else {
-            return Ok(false);
+        let mut readers = READERS.lock().map_err(|_| Unsupported)?;
+        let Some(reader) = readers.active.as_mut() else {
+            return Ok(Some(Refusal::InvalidInput));
         };
         let Some(object) = reader
             .world
             .handle_for_guid(guid)
             .and_then(|h| reader.world.get(h))
         else {
-            return Ok(false);
+            return Ok(Some(Refusal::InvalidInput));
         };
         let Some(position) = (unsafe { vector::<3>(position) }) else {
-            return Ok(false);
+            return Ok(Some(Refusal::InvalidInput));
         };
-        let ignored = unsafe { crate::native::object_ids(ids) }.ok_or(Unsupported)?;
+        let ignored = match arrays {
+            Arrays::Counted(ids) => unsafe { crate::native::object_ids(ids) },
+            Arrays::Automation(ids) => unsafe { crate::native::safearray::read::<u64>(ids) },
+        }
+        .ok_or(Unsupported)?;
         let rotation = unsafe { vector::<4>(rotation) }
             .or_else(|| {
                 reader
                     .world
-                    .saved_world_transform(guid)
-                    .or_else(|| object.world_transform())
+                    .current_rigid_transform(guid)
                     .map(|transform| transform.rotation)
             })
             .ok_or(Unsupported)?;
@@ -160,19 +274,57 @@ pub(crate) unsafe fn test(
         let package = crate::save_resource_scope::active_package()
             .map_err(|_| Unsupported)?
             .ok_or(Unsupported)?;
-        place(
+        let polygon = object.location.is_some() && object.spatial.sim;
+        let result = refusal(
             reader,
             &package,
             object,
             options,
             ignored.as_deref().unwrap_or_default(),
             RoadPlace { position, rotation },
-        )
+        )?;
+        let Some(filter) = super::rooms::terrain_surface::Filter::from_options(options) else {
+            return Ok(result);
+        };
+        // The area test follows floor support and precedes object overlap.
+        // A world check occurs only after all geometry and follower tests pass.
+        if polygon
+            && matches!(
+                result,
+                None | Some(Refusal::Overlap(_) | Refusal::NoRoute | Refusal::Follower(_))
+            )
+            && !filter
+                .allows(reader, &package, position, true)
+                .map_err(|_| Unsupported)?
+        {
+            return Ok(Some(Refusal::Material));
+        }
+        if result.is_none()
+            && !filter
+                .allows(reader, &package, position, false)
+                .map_err(|_| Unsupported)?
+        {
+            return Ok(Some(Refusal::Material));
+        }
+        Ok(result)
     })();
     match result {
-        Ok(allowed) => i8::from(allowed),
+        Ok(None) => 1,
+        Ok(Some(reason)) => {
+            if let Some(outputs) = outputs {
+                // SAFETY: the caller lends the output buffers for this call.
+                let written = match arrays {
+                    Arrays::Counted(_) => unsafe { outputs.write(reason) },
+                    Arrays::Automation(_) => unsafe { outputs.write_automation(reason) },
+                };
+                if written.is_err() {
+                    super::record_unimplemented(entry)
+                }
+            }
+            0
+        }
         Err(Unsupported) => {
-            super::record_unimplemented(ENTRY);
+            super::record_unimplemented(entry);
             0
         }
     }
@@ -182,6 +334,32 @@ pub(crate) unsafe fn test(
 mod tests {
     use super::*;
     use std::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_2};
+
+    #[test]
+    fn pond_requires_the_center_and_all_corners_in_one_body() {
+        let pose = RoadPlace {
+            position: [8., 6., 12.],
+            rotation: [0., 1., 0., 0.],
+        };
+        assert!(!in_one_pond(pose, None, |_| None));
+        assert!(!in_one_pond(pose, None, |[x, z]| (x != 8. || z != 12.).then_some(0)));
+        assert!(!in_one_pond(pose, None, |[x, z]| Some(usize::from(
+            x > 8. && z < 12.
+        ))));
+        let mut points = Vec::new();
+        assert!(in_one_pond(
+            pose,
+            Some([[1., -3., 2.], [3., 6., 4.]]),
+            |point| {
+                points.push(point);
+                Some(4)
+            }
+        ));
+        assert_eq!(
+            points,
+            [[8., 12.], [7., 10.], [7., 8.], [5., 10.], [5., 8.]]
+        );
+    }
 
     #[test]
     fn yaw_is_measured_from_positive_z_before_subtracting_the_lot_heading() {

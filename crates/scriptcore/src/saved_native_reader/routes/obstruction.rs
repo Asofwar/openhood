@@ -5,6 +5,7 @@ use super::{
     ground_height, Reader, RouteFilter, SavedPayload, SavedRoute, SavedSearchWorld, Unsupported,
 };
 use crate::route_search::planner::{path::RoutingPath, portal_state::PlanParams};
+use crate::route_search::SearchWorld;
 use crate::saved_native_reader::{record_unimplemented_in, READERS};
 
 mod waiting;
@@ -16,6 +17,7 @@ pub(super) mod tests;
 enum Query {
     Routable([f32; 3]),
     Sim([f32; 3]),
+    WorldOrLot([f32; 3]),
     Point([f32; 3]),
     Destination,
 }
@@ -104,6 +106,14 @@ fn resolve(reader: &Reader, handle: u32, query: Query) -> Result<u64, Unsupporte
                 world.sim_obstruction(position, route.follower(), plan.path_type)
             });
         }
+        Query::WorldOrLot(position) => {
+            if reader.routing.is_none() {
+                return Ok(0);
+            }
+            return query_world(reader, route.filter_copy(), |world| {
+                world.world_or_lot_obstruction(position, route.follower(), plan.path_type)
+            });
+        }
         Query::Point(position) => position,
         Query::Destination => {
             let Some(path) = plan.subpaths.last() else {
@@ -147,7 +157,7 @@ fn obstruction(
     })
 }
 
-fn query_world<T>(
+pub(in crate::saved_native_reader) fn query_world<T>(
     reader: &Reader,
     filter: RouteFilter,
     check: impl FnOnce(&SavedSearchWorld<'_>) -> Result<T, Unsupported>,
@@ -183,12 +193,121 @@ fn run(handle: u32, query: Query, name: &'static str) -> u64 {
     })
 }
 
+pub(crate) fn object_obstruction(
+    object: u64,
+    point: [f32; 3],
+    options: [u64; 2],
+    ignored: u64,
+    path_type: u32,
+) -> i32 {
+    let Ok(mut readers) = READERS.lock() else {
+        return 8;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return 8;
+    };
+    if !point.into_iter().all(f32::is_finite) {
+        return 8;
+    }
+    let filter = RouteFilter {
+        options,
+        ..Default::default()
+    };
+    query_world(reader, filter, |world| {
+        let reason = world.direct_point(object, point, ignored, path_type)?;
+        world.world_failure()?;
+        Ok(reason)
+    })
+    .unwrap_or_else(|Unsupported| {
+        record_unimplemented_in(reader, "RouteManager_IsRouteToObjectUnobstructed");
+        8
+    })
+}
+
+/// Test one routing slot without creating or reusing a route. The ignored
+/// object is a separate reference, never the follower of the temporary filter.
+pub(crate) fn slot_obstruction(
+    object: u64,
+    name: u32,
+    check_for_sims: bool,
+    options: [u64; 2],
+    ignored: u64,
+    path_type: u32,
+    is_exit: bool,
+) -> i32 {
+    let Ok(mut readers) = READERS.lock() else {
+        return 8;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return 8;
+    };
+    if !reader.world.slot_enabled(object, name) {
+        return 8;
+    }
+    let filter = RouteFilter {
+        options,
+        ..Default::default()
+    };
+    query_world(reader, filter, |world| {
+        let code = world.direct_slot(object, name, check_for_sims, ignored, path_type, is_exit)?;
+        world.world_failure()?;
+        Ok(code)
+    })
+    .unwrap_or_else(|Unsupported| {
+        record_unimplemented_in(reader, "RouteManager_IsSlotUnobstructed");
+        8
+    })
+}
+
+pub(crate) fn set_route_profile(handle: u32, profile: u32) {
+    use super::follow::update_path;
+    let Ok(mut readers) = READERS.lock() else {
+        return;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return;
+    };
+    let Some(paths) = update_path(reader, handle, |r| r.set_profile(profile)) else {
+        return;
+    };
+    if paths.iter().all(|p| p.nodes.is_empty()) || reader.routing.is_none() {
+        return;
+    }
+    let owners = query_world(reader, RouteFilter::default(), |world| {
+        paths
+            .iter()
+            .map(|p| world.profile_obstacles(p, profile))
+            .collect::<Result<Vec<_>, _>>()
+    });
+    match owners {
+        Ok(owners) => {
+            if paths
+                .iter()
+                .zip(&owners)
+                .any(|(p, next)| &p.profile_obstacles != next)
+            {
+                drop(paths);
+                update_path(reader, handle, |r| r.set_profile_obstacles(owners));
+            }
+        }
+        Err(Unsupported) => record_unimplemented_in(reader, "Route_SetAGS"),
+    }
+}
+
 pub(crate) fn route_point_routable(handle: u32, position: [f32; 3]) -> bool {
     run(handle, Query::Routable(position), "Route_IsPointRoutable") != 0
 }
 
 pub(crate) fn route_sim_obstruction(handle: u32, position: [f32; 3]) -> u64 {
     run(handle, Query::Sim(position), "Route_IsPointObstructedBySim")
+}
+
+pub(crate) fn obstruction_at_world_or_lot_point(handle: u32, position: [f32; 3]) -> u64 {
+    run(
+        handle,
+        Query::WorldOrLot(position),
+        "Route_GetObstructionAtWorldOrLotPoint",
+    )
 }
 
 pub(crate) fn route_point_obstruction(handle: u32, position: [f32; 3]) -> u64 {

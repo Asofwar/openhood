@@ -3,6 +3,7 @@
 mod constraints;
 #[cfg(test)]
 mod tests;
+pub(super) mod tools;
 
 use std::sync::Arc;
 
@@ -27,6 +28,15 @@ pub(super) struct Surface {
 }
 
 impl Surface {
+    pub(super) fn restored(reader: &Reader, id: u64, bytes: &[u8], size: [u32; 2]) -> Result<Self> {
+        let mut surface = Self::read(&HeightGrid::parse(bytes)?, 0, size)?;
+        surface.revision = reader
+            .terrain_edits
+            .get(&id)
+            .map_or(1, |previous| previous.revision + 1);
+        Ok(surface)
+    }
+
     fn read(grid: &HeightGrid<'_>, layer: u32, size: [u32; 2]) -> Result<Self> {
         let [width, depth] = size;
         let vertices = (0..=depth)
@@ -164,6 +174,10 @@ fn edit(
     let edits = std::iter::once((ground_key, ground.clone()))
         .chain(water.as_ref().map(|w| (water_key, w.clone())));
     save_resource_scope::replace_grids(package, edits)?;
+    reader.query_revision = reader.query_revision.wrapping_add(1);
+    if let Some(routing) = &mut reader.routing {
+        routing.dirty_lots.insert(id);
+    }
     reader
         .routes
         .cache

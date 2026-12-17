@@ -31,9 +31,11 @@ use clocks::{ClockBindings, PosedClock};
 pub(super) use created::CreatedPlacement;
 mod gpu;
 mod materials;
+mod media;
 use animation::TextureSequence;
 pub use gpu::{LotObjectGpu, ObjectDrawStats, PreparedObjectDraw};
-pub use materials::ObjectMaterial;
+pub use materials::{ObjectMaterial, ObjectOverlay};
+pub use media::{LiveMedia, MediaCommand};
 
 pub(super) struct ObjectModel {
     pub(super) lods: Vec<ColorLod>,
@@ -92,6 +94,7 @@ pub(super) fn open(
     let localization = Catalog::new(&vfs, locale)?.localization();
     let mut server = AssetServer::with_resident_limit(vfs, workers, budget_bytes)?;
     register_decoders(&mut server, localization, textures, demo, recipes)?;
+    oh_assets::character_assembly::register(&mut server)?;
     Ok(server)
 }
 
@@ -130,6 +133,8 @@ fn register_decoders(
                     + std::mem::size_of_val(lod.mesh.indicators.as_slice())
                     + std::mem::size_of_val(lod.mesh.parts.as_slice())
                     + std::mem::size_of_val(lod.source_groups.as_ref())
+                    + std::mem::size_of_val(lod.overlay_slots.as_ref())
+                    + std::mem::size_of_val(lod.media_parts.as_ref())
                     + std::mem::size_of_val(lod.colors.as_slice())
                     + std::mem::size_of_val(lod.fullbright_parts.as_ref())
                     + std::mem::size_of_val(lod.particle_jets.as_slice())
@@ -253,6 +258,7 @@ pub struct ObjectGroup {
     distance: f32,
     surface: materials::Surface,
     colors: Vec<Option<TextureFrame>>,
+    overlays: Vec<Option<TextureFrame>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -263,11 +269,15 @@ struct TextureFrame {
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct BatchKey {
+    burned_glass: bool,
+    sculpture: Option<(Tgi, bool, [u32; 4])>,
+    video: Option<Tgi>,
     clock: Option<(u64, Tgi, usize)>,
     meteor: bool,
     mesh: Tgi,
     lod: u32,
     colors: Vec<Option<TextureFrame>>,
+    overlays: Vec<Option<TextureFrame>>,
     fullbright_placement: Option<Tgi>,
 }
 
@@ -308,6 +318,9 @@ impl ObjectGroup {
                 })
         });
         BatchKey {
+            burned_glass: self.surface.burned_glass,
+            sculpture: self.surface.sculpture,
+            video: self.surface.video,
             meteor: self.meteor,
             clock: self
                 .clock
@@ -316,6 +329,7 @@ impl ObjectGroup {
             mesh: lod.key,
             lod: self.lod,
             colors: self.colors.clone(),
+            overlays: self.overlays.clone(),
             fullbright_placement,
         }
     }
@@ -329,8 +343,10 @@ pub struct ObjectFrame {
     pub groups: Vec<ObjectGroup>,
     pub objects: BTreeMap<u32, ObjectStatus>,
     pub missing_textures: BTreeMap<Tgi, Arc<str>>,
-    models: BTreeMap<Tgi, AssetRef<ObjectModel>>,
+    models: BTreeMap<Tgi, media::FrameModel>,
+    live_images: BTreeMap<TextureFrame, Arc<PreparedTexture>>,
     images: BTreeMap<Tgi, SceneImage>,
+    designs: BTreeMap<Tgi, Arc<PreparedTexture>>,
     resident_images: BTreeMap<TextureFrame, u64>,
 }
 
@@ -361,6 +377,10 @@ impl ObjectFrame {
     fn planned_image(&self, frame: TextureFrame) -> (u64, Option<&PreparedTexture>) {
         if let Some(&bytes) = self.resident_images.get(&frame) {
             (bytes, None)
+        } else if let Some(image) = self.live_images.get(&frame) {
+            (image.srgb_upload_bytes(), Some(image))
+        } else if let Some(image) = self.designs.get(&frame.key) {
+            (image.srgb_upload_bytes(), Some(image.as_ref()))
         } else {
             let image = self.images[&frame.key].value.frame(frame.index);
             (image.srgb_upload_bytes(), Some(image))
@@ -378,11 +398,14 @@ impl ObjectFrame {
 /// Object placements, shared resource leases, and stable LOD state for one lot.
 #[derive(Clone)]
 pub struct LotObjects {
+    media: media::Bindings,
     clock_bindings: ClockBindings,
     materials: materials::Bindings,
     placements: Vec<Placement>,
     /// The trailing placements are the latest published catalog models.
     created_count: usize,
+    authored_indices: BTreeMap<u64, usize>,
+    authored_poses: BTreeMap<usize, (Vec3, f32, u32, bool)>,
     models: BTreeMap<Tgi, Handle<ObjectModel>>,
     /// Requested replacements survive culling while the previous LOD remains bound.
     switching_lods: BTreeMap<u32, usize>,
@@ -391,8 +414,11 @@ pub struct LotObjects {
     world_heading: f32,
     /// Placement IDs of objects hidden with lowered walls.
     wall_objects: BTreeSet<u32>,
+    hidden_doors: BTreeSet<u32>,
     hide_wall_objects: bool,
     focus_visible: bool,
+    lot_visible: [bool; 2],
+    exterior_lod: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -412,7 +438,10 @@ impl LotObjects {
         );
         let mut result = Self {
             placements: Vec::new(),
+            media: media::Bindings::default(),
             created_count: 0,
+            authored_indices: BTreeMap::new(),
+            authored_poses: BTreeMap::new(),
             clock_bindings: ClockBindings::default(),
             materials: materials::Bindings::default(),
             models: BTreeMap::new(),
@@ -421,8 +450,11 @@ impl LotObjects {
             lod_distance,
             world_heading: 0.,
             wall_objects: BTreeSet::new(),
+            hidden_doors: BTreeSet::new(),
             hide_wall_objects: false,
             focus_visible: true,
+            lot_visible: [true; 2],
+            exterior_lod: false,
         };
         result.extend_lot(lot, Vec3::ZERO, |id| id);
         Ok(result)
@@ -441,9 +473,25 @@ impl LotObjects {
         }
     }
 
-    pub(super) fn bind_native_ids(&mut self, ids: &BTreeMap<u32, u64>, hideable: &BTreeSet<u32>) {
+    pub(super) fn scale_stilts(&mut self, scales: &BTreeMap<u32, f32>) {
+        if scales.is_empty() {
+            return;
+        }
         for placement in &mut self.placements {
+            if let Some(&factor) = scales.get(&placement.id) {
+                placement.transform = placement.transform.with_vertical_scale(factor);
+                placement.scale *= factor.max(1.);
+            }
+        }
+    }
+
+    pub(super) fn bind_native_ids(&mut self, ids: &BTreeMap<u32, u64>, hideable: &BTreeSet<u32>) {
+        self.authored_indices.clear();
+        for (index, placement) in self.placements.iter_mut().enumerate() {
             placement.native_id = ids.get(&placement.id).copied();
+            if let Some(guid) = placement.native_id {
+                self.authored_indices.insert(guid, index);
+            }
             placement.allow_hiding = hideable.contains(&placement.id);
         }
         self.materials
@@ -453,6 +501,19 @@ impl LotObjects {
     pub(super) fn pick_owner(&self, index: usize) -> Option<(u64, u32)> {
         let placement = self.placements.get(index)?;
         Some((placement.native_id.unwrap_or_default(), placement.level))
+    }
+
+    pub(super) fn index_of_guid(&self, guid: u64) -> Option<usize> {
+        if guid == 0 {
+            return None;
+        }
+        self.authored_indices.get(&guid).copied().or_else(|| {
+            let first = self.placements.len() - self.created_count;
+            self.placements[first..]
+                .iter()
+                .position(|p| p.native_id == Some(guid))
+                .map(|i| first + i)
+        })
     }
 
     /// Inspect resident models without culling against the last camera or
@@ -480,6 +541,61 @@ impl LotObjects {
 
     pub(super) fn set_focus_visibility(&mut self, visible: bool) {
         self.focus_visible = visible;
+    }
+
+    pub(super) fn set_lot_visibility(&mut self, inside: bool, outside: bool) {
+        self.lot_visible = [inside, outside];
+    }
+
+    pub(super) fn set_exterior_lod(&mut self, shell: bool) {
+        self.exterior_lod = shell;
+    }
+
+    /// Keep the original placement transform intact so clearing a highlight
+    /// or the entire season restores the previous object on the next frame.
+    pub(super) fn apply_weather(
+        &self,
+        frame: &mut ObjectFrame,
+        weather: &oh_world::lot_weather::Snapshot,
+    ) {
+        let env = weather.environment;
+        if weather.models.is_empty()
+            && env.snow == 0.
+            && env.foliage_color == 0.
+            && env.leaf_loss == 0.
+        {
+            return;
+        }
+        for instance in frame
+            .groups
+            .iter_mut()
+            .flat_map(|group| &mut group.instances)
+        {
+            let placement = &self.placements[instance.placement_index];
+            let model = placement.native_id.and_then(|guid| {
+                let index = weather
+                    .models
+                    .binary_search_by_key(&guid, |model| model.guid)
+                    .ok()?;
+                weather.models.get(index)
+            });
+            let color = if model.is_some_and(|m| m.highlight != 0) {
+                [1.; 3]
+            } else {
+                [0.; 3]
+            };
+            let snow = if placement.in_room || model.is_some_and(|m| m.exclude_snow != 0) {
+                0.
+            } else {
+                env.snow
+            };
+            let weights = if instance.transform.uses_billboard_frames() {
+                [snow, env.leaf_loss, env.foliage_color]
+            } else {
+                [snow, 0., 0.]
+            };
+            instance.transform = instance.transform.with_weather(color, weights);
+        }
     }
 
     /// An attached particle group uses the same light anchor across all
@@ -565,6 +681,20 @@ impl LotObjects {
         self.hide_wall_objects = hide;
     }
 
+    pub(super) fn set_hidden_doors(&mut self, ids: BTreeSet<u32>) {
+        self.hidden_doors = ids;
+    }
+
+    /// The dynamically published tail has its own lifetime. Discard
+    /// saved placements when the lot manager has removed the building.
+    pub(super) fn clear_saved_placements(&mut self) {
+        let end = self.placements.len().saturating_sub(self.created_count);
+        self.placements.drain(..end);
+        self.wall_objects.clear();
+        self.hidden_doors.clear();
+        self.switching_lods.clear();
+    }
+
     pub(super) fn set_clock_poses(&mut self, poses: &[ClockPose]) {
         self.clock_bindings.set(poses);
     }
@@ -605,6 +735,8 @@ impl LotObjects {
     ) {
         self.placements.clear();
         self.created_count = 0;
+        self.authored_indices.clear();
+        self.authored_poses.clear();
         let mut ids = 1..;
         for (lot, origin) in lots {
             self.extend_lot(lot, origin, |_| ids.next().unwrap());
@@ -733,14 +865,16 @@ impl LotObjects {
         levels: Option<&[u32]>,
         visible: impl Fn(CullVolume) -> bool,
     ) -> (ObjectFrame, BTreeSet<Tgi>) {
-        let mut frame = ObjectFrame::default();
+        let mut frame = ObjectFrame {
+            designs: self.materials.images.clone(),
+            ..Default::default()
+        };
         let server = assets.server;
+        self.media.prepare(server, &mut frame);
         let mut distances: BTreeMap<Tgi, f32> = BTreeMap::new();
-        for placement in self
-            .placements
-            .iter()
-            .filter(|placement| !self.models.contains_key(&placement.key))
-        {
+        for placement in self.placements.iter().filter(|placement| {
+            !self.models.contains_key(&placement.key) && !frame.models.contains_key(&placement.key)
+        }) {
             distances
                 .entry(placement.key)
                 .and_modify(|distance| {
@@ -762,7 +896,10 @@ impl LotObjects {
                     missing_models.insert(key, error);
                 }
                 AssetState::Ready(model) => {
-                    frame.models.insert(key, model);
+                    frame
+                        .models
+                        .entry(key)
+                        .or_insert(media::FrameModel::Catalog(model));
                 }
             }
         }
@@ -787,7 +924,10 @@ impl LotObjects {
             }
             let status = if levels.is_some_and(|levels| !levels.contains(&placement.level))
                 || (self.hide_wall_objects && self.wall_objects.contains(&placement.id))
+                || self.hidden_doors.contains(&placement.id)
                 || (!self.focus_visible && placement.allow_hiding)
+                || !self.lot_visible[usize::from(!placement.in_room)]
+                || self.materials.suppressed(placement.native_id)
             {
                 ObjectStatus::Hidden
             } else if let Some(model) = model {
@@ -811,12 +951,16 @@ impl LotObjects {
                 // Probe captures have no dynamic shadow map of their own.
                 let meteor = placement.transform.is_meteor_shadow();
                 if (meteor && world_direction.is_some()) || (!meteor && visible(volume)) {
-                    let lod = select_lod(
-                        placement.lod,
-                        model.lods.len(),
-                        distance / placement.scale,
-                        self.lod_distance,
-                    );
+                    let lod = if self.exterior_lod {
+                        model.lods.len() - 1
+                    } else {
+                        select_lod(
+                            placement.lod,
+                            model.lods.len(),
+                            distance / placement.scale,
+                            self.lod_distance,
+                        )
+                    };
                     let transform = if let Some(atlas) = model.lods[lod]
                         .vertical_billboard
                         .as_ref()
@@ -858,7 +1002,7 @@ impl LotObjects {
                         model,
                         lod,
                         distance,
-                        self.materials.surface(placement, model.lods[lod].key),
+                        self.surface(placement, model.lods[lod].key),
                         ObjectInstance {
                             id: placement.id,
                             model: placement.key,
@@ -884,7 +1028,7 @@ impl LotObjects {
                         model,
                         lod,
                         eye.distance(placement.position),
-                        self.materials.surface(placement, model.lods[lod].key),
+                        self.surface(placement, model.lods[lod].key),
                         ObjectInstance {
                             id: placement.id,
                             model: placement.key,
@@ -905,6 +1049,7 @@ impl LotObjects {
         for mut group in groups {
             let resolved = resolve_colors(
                 &mut group,
+                &self.media,
                 assets,
                 &mut frame,
                 &mut self.images,
@@ -963,7 +1108,7 @@ impl LotObjects {
                             model,
                             previous,
                             eye.distance(placement.position),
-                            self.materials.surface(placement, model.lods[previous].key),
+                            self.surface(placement, model.lods[previous].key),
                             instance,
                         );
                     }
@@ -973,6 +1118,7 @@ impl LotObjects {
         for mut group in fallback.into_values() {
             if resolve_colors(
                 &mut group,
+                &self.media,
                 assets,
                 &mut frame,
                 &mut self.images,
@@ -1038,6 +1184,7 @@ fn add_to_group(
             surface,
             instances: Vec::new(),
             colors: Vec::new(),
+            overlays: Vec::new(),
         });
     group.distance = group.distance.min(distance);
     group.instances.push(instance);
@@ -1045,6 +1192,7 @@ fn add_to_group(
 
 fn resolve_colors(
     group: &mut ObjectGroup,
+    media: &media::Bindings,
     assets: FrameAssets<'_>,
     frame: &mut ObjectFrame,
     handles: &mut BTreeMap<Tgi, ImageRequest>,
@@ -1068,10 +1216,44 @@ fn resolve_colors(
         .particle_jets
         .iter()
         .map(|jet| (jet.material.ramp.as_slice(), false));
-    for (index, (candidates, placement_diffuse)) in parts.chain(ramps).enumerate() {
-        let sources = group
+    // The overlay uses a second sampler. It must not replace the saved preset
+    // or be treated as one of the jet's optional ramps.
+    let overlays: Vec<_> = (0..lod.mesh.parts.len())
+        .map(|part| {
+            if let Some((color, ..)) = group.surface.sculpture {
+                if media.replacement(group.surface.media, lod, part) == Some(color) {
+                    return group.surface.normal;
+                }
+            }
+            group.surface.overlay(lod, part)
+        })
+        .collect();
+    let base_count = lod.colors.len() + lod.particle_jets.len();
+    let layers = overlays.iter().map(|key| (key.as_slice(), false));
+    for (index, (candidates, placement_diffuse)) in parts.chain(ramps).chain(layers).enumerate() {
+        if index < lod.colors.len() {
+            if group.surface.burned_glass
+                && lod.media_parts.get(index).is_some_and(|part| part.glass)
+            {
+                group.colors.push(None);
+                continue;
+            }
+            if let Some((texture, image)) =
+                media.texture(group.surface.media, lod, index, assets.server.vfs())
+            {
+                frame
+                    .live_images
+                    .entry(texture)
+                    .or_insert_with(|| Arc::clone(image));
+                group.colors.push(Some(texture));
+                continue;
+            }
+        }
+        let replacement = media.replacement(group.surface.media, lod, index);
+        let authored = group
             .surface
             .sources(lod, index, placement_diffuse, candidates);
+        let sources = replacement.into_iter().chain(authored);
         let mut color = None;
         for key in sources {
             active.insert(key);
@@ -1084,6 +1266,10 @@ fn resolve_colors(
                     request.handle.discard();
                 }
                 frame.resident_images.insert(texture, bytes);
+                color = Some(texture);
+                break;
+            }
+            if frame.designs.contains_key(&key) {
                 color = Some(texture);
                 break;
             }
@@ -1130,7 +1316,12 @@ fn resolve_colors(
             });
             break;
         }
-        group.colors.push(color);
+        if index < base_count {
+            group.colors.push(color);
+        } else if color.is_some() && group.colors[index - base_count].is_some() {
+            group.overlays.resize(lod.mesh.parts.len(), None);
+            group.overlays[index - base_count] = color;
+        }
     }
     ready
 }
@@ -1430,6 +1621,17 @@ mod tests {
         let restored = frame(&mut objects);
         assert!(!matches!(restored.objects[&id], ObjectStatus::Hidden));
         assert!(matches!(restored.objects[&u32::MAX], ObjectStatus::Hidden));
+        objects.hide_wall_objects(false);
+        objects.set_lot_visibility(false, false);
+        assert!(matches!(
+            frame(&mut objects).objects[&id],
+            ObjectStatus::Hidden
+        ));
+        objects.set_lot_visibility(true, true);
+        assert!(!matches!(
+            frame(&mut objects).objects[&id],
+            ObjectStatus::Hidden
+        ));
         Ok(())
     }
 

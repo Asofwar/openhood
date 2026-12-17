@@ -18,8 +18,8 @@ use oh_ui::{
 };
 
 use super::{
-    hud, sims::Focus, CompletedSavedFrame, SavedCameraFrame, SavedCameraView, SavedSceneRenderer,
-    Status, WgpuSetupExisting,
+    hud, sims::Focus, CompletedSavedFrame, SavedCameraProjection, SavedCameraView,
+    SavedSceneRenderer, Status, WgpuSetupExisting,
 };
 
 /// Shared only by the window and the saved-lot render worker. Detail requests
@@ -124,6 +124,30 @@ pub(super) struct Viewport {
     last_progress: Option<(bool, bool, usize, Status, Status)>,
 }
 
+pub(super) fn cas_camera(
+    lot: &OpenLot,
+    frame: SavedCameraProjection,
+    size: [u32; 2],
+) -> Result<CameraView> {
+    let pose = frame.optics.pose;
+    let Some(fov) = frame.optics.lens().filter(|_| frame.depths[0] > 0.) else {
+        return lot.view_from_world_lens(pose.eye, pose.target, size, frame.optics.lens());
+    };
+    let local = |p| {
+        lot.particle_position(p, false)
+            .context("invalid CAS camera origin")
+    };
+    let up = lot.world_vector_to_lot(Vec3::from_array(frame.up));
+    CameraView::look_at_with_horizontal_fov(
+        local(pose.eye)?,
+        local(pose.target)?,
+        size[0] as f32 / size[1] as f32,
+        frame.depths,
+        fov,
+    )?
+    .with_up_axis(up.to_array())
+}
+
 impl Viewport {
     fn attach_camera(&mut self, camera: Option<ManualCamera>, profile_target: Option<i64>) {
         self.manual = camera.filter(|_| profile_target.is_none());
@@ -140,15 +164,26 @@ impl Viewport {
     pub(super) fn prepare(
         &mut self,
         lot: &OpenLot,
-        frame: Option<SavedCameraFrame>,
+        frame: Option<SavedCameraProjection>,
         focus: Option<Focus>,
     ) -> Result<(&RenderTarget, CameraView, BuildingView)> {
         // An optical displacement alone must not reset a user's free camera.
-        let pose = frame.map(|frame| frame.pose);
         let (target, _) = self
             .image
             .as_ref()
             .context("live viewport has no render target")?;
+        if let Some(cas) = frame.filter(|f| f.cas != 0) {
+            if let Some(manual) = &mut self.manual {
+                manual.publish(None)?;
+            }
+            return Ok((
+                target,
+                cas_camera(lot, cas, target.size)?,
+                BuildingView::Exterior,
+            ));
+        }
+        let frame = frame.map(|frame| frame.optics);
+        let pose = frame.map(|frame| frame.pose);
         let tracking = self.follow.as_ref().is_some_and(|f| f.active.is_some());
         if self.camera.is_none()
             || (!tracking && self.pose != pose)
@@ -209,7 +244,12 @@ impl Viewport {
         let camera = match (pose, self.free_camera) {
             // Preserve the game's complete view, including near-vertical poses
             // outside the range of the interactive free camera.
-            (Some(pose), false) => lot.view_from_world_pose(pose.eye, pose.target, target.size)?,
+            (Some(pose), false) => lot.view_from_world_lens(
+                pose.eye,
+                pose.target,
+                target.size,
+                frame.and_then(|f| f.lens()),
+            )?,
             _ => self
                 .camera
                 .context("active lot has no camera")?
@@ -356,6 +396,12 @@ impl LiveWindow {
         };
         let mut result = Ok(0);
         let surface = self.surface.clone();
+        let recording = self
+            .manual
+            .as_ref()
+            .and_then(|camera| camera._library.clone())
+            .map(super::recording::Viewport::load)
+            .transpose()?;
         surface.lock()?.attach_camera(self.manual, target);
         let run = eframe::run_native(
             "OpenHood · Live",
@@ -369,10 +415,21 @@ impl LiveWindow {
                     gpu,
                     surface: self.surface,
                     hud: hud::Layer::for_window(self.source, target.is_none()),
+                    recording,
                     driver,
                     target,
                     result: &mut result,
                     last_minute: None,
+                    clock: std::time::Instant::now(),
+                    samples: std::env::var_os("OPENHOOD_LIVE_INTERVALS")
+                        .map(|p| {
+                            std::fs::OpenOptions::new()
+                                .create_new(true)
+                                .write(true)
+                                .open(p)
+                        })
+                        .transpose()?
+                        .map(std::io::BufWriter::new),
                 }))
             }),
         )
@@ -388,21 +445,26 @@ struct LiveApp<'a> {
     gpu: egui_wgpu::RenderState,
     surface: Surface,
     hud: hud::Layer,
+    recording: Option<super::recording::Viewport>,
     driver: &'a mut dyn WindowDriver,
     target: Option<i64>,
     result: &'a mut Result<i64>,
     last_minute: Option<u32>,
+    clock: std::time::Instant,
+    samples: Option<std::io::BufWriter<std::fs::File>>,
 }
 
 impl LiveApp<'_> {
     fn frame(&mut self, ui: &mut egui::Ui) -> Result<i64> {
+        let start = self.clock.elapsed().as_micros();
         let (rect, response) = ui.allocate_exact_size(
             ui.available_size().max(egui::vec2(1., 1.)),
             egui::Sense::click_and_drag(),
         );
         let id = {
             let mut viewport = self.surface.lock()?;
-            ensure_viewport(ui, &self.gpu, &mut viewport.image, rect);
+            let render_rect = self.hud.render_rect(ui, rect);
+            ensure_viewport(ui, &self.gpu, &mut viewport.image, render_rect);
             let (target, id) = viewport
                 .image
                 .as_ref()
@@ -431,7 +493,9 @@ impl LiveApp<'_> {
                 follow.selected = selected;
             }
         }
+        let before = self.clock.elapsed().as_micros();
         let ticks = self.driver.advance(speed)?;
+        let after = self.clock.elapsed().as_micros();
         let (seconds, scene_hidden) = {
             let viewport = self.surface.lock()?;
             self.hud.set_portrait_models(&viewport.portrait_models);
@@ -456,7 +520,26 @@ impl LiveApp<'_> {
         if !scene_hidden {
             paint_viewport(ui, rect, id);
         }
+        let prepared = self.clock.elapsed().as_micros();
         self.hud.paint(ui, rect)?;
+        if let Some(recording) = &self.recording {
+            recording.request(ui.ctx());
+        }
+        let end = self.clock.elapsed().as_micros();
+        if let Some(file) = self.samples.as_mut() {
+            use std::io::Write;
+            let ctx = ui.ctx();
+            let frame = ctx.cumulative_frame_nr();
+            let pass = ctx.current_pass_index();
+            let discard = u8::from(ctx.will_discard());
+            let hidden = u8::from(scene_hidden);
+            let width = rect.width() * ctx.pixels_per_point();
+            let height = rect.height() * ctx.pixels_per_point();
+            writeln!(file, "{frame},{pass},{discard},{hidden},{width},{height},{ticks},{seconds},{speed},{start},{before},{after},{prepared},{end}")?;
+            if frame % 32 == 0 {
+                file.flush()?;
+            }
+        }
         Ok(ticks)
     }
 }
@@ -464,6 +547,7 @@ impl LiveApp<'_> {
 impl eframe::App for LiveApp<'_> {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         if self.result.is_err()
+            || self.hud.apply_control(ui)
             || self
                 .target
                 .is_some_and(|limit| self.result.as_ref().is_ok_and(|ticks| *ticks >= limit))
@@ -789,10 +873,13 @@ mod tests {
             gpu,
             surface: window.surface,
             hud: hud::Layer::new(window.source),
+            recording: None,
             driver: &mut render,
             target: Some(112_500),
             result: &mut result,
             last_minute: None,
+            clock: std::time::Instant::now(),
+            samples: None,
         };
         let mut step = || {
             let mut status = None;

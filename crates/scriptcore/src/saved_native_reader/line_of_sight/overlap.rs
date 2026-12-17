@@ -21,6 +21,31 @@ fn relative([x, y, z, w]: Rotation, [i, j, k, s]: Rotation) -> Rotation {
 }
 
 impl IndexItem {
+    /// Footprint and placement range queries include the record's radius.
+    #[cfg(native_stubs)]
+    pub(in crate::saved_native_reader) fn touches_range(
+        &self,
+        exact: bool,
+        center: Point,
+        radius: f32,
+    ) -> Option<bool> {
+        use crate::saved_native_reader::{record_within, rounding_margin};
+        let drop = match self.shape {
+            Shape::Capsule { half_height, .. } => -half_height,
+            Shape::Box { .. } => 0.,
+        };
+        let squared = radius * radius;
+        // Preserve the separately rounded cross term at a sphere tangency.
+        let cross = (f64::from(self.bound_squared * squared).sqrt() * 2.) as f32;
+        let limit = cross + (self.bound_squared + squared);
+        let margin = if exact {
+            0.
+        } else {
+            rounding_margin(self.center)
+        };
+        record_within(self.center, drop, center, limit, limit.sqrt(), margin)
+    }
+
     /// Placement tests use the body regardless of its display or sight flags.
     pub(in crate::saved_native_reader) fn overlaps_box(
         &self,

@@ -55,9 +55,11 @@ fn lookup(handle: u32) -> Option<Arc<Blend>> {
 }
 
 pub(crate) fn free(handle: u32) {
-    if handles().remove(&handle).is_some() {
-        resource_handle::release(handle);
-    }
+    crate::blend_unit::free(handle);
+}
+
+pub(crate) fn remove(handle: u32) -> bool {
+    handles().remove(&handle).is_some()
 }
 
 pub(crate) fn name(handle: u32) -> *mut c_void {
@@ -101,7 +103,7 @@ fn species(flags: u32) -> u32 {
     }
 }
 
-fn matches_flags(blend: &Blend, requested: u32) -> bool {
+pub(crate) fn matches_flags(blend: &Blend, requested: u32) -> bool {
     let wanted = species(requested);
     for (_, flags) in entries(blend) {
         if requested & !flags & 0x307f != 0 {

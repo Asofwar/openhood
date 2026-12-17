@@ -447,6 +447,30 @@ pub(crate) struct PathObstacle {
     pub(crate) level: i32,
 }
 
+/// One path notification in traversal order. The event payload survives
+/// segment splits and renumbering; its distance is local to the path.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct InterestPoint {
+    pub(crate) kind: u32,
+    pub(crate) location: [f32; 3],
+    pub(crate) source: [f32; 3],
+    pub(crate) direction: [f32; 3],
+    pub(crate) object: u64,
+    pub(crate) data: [u32; 2],
+    pub(crate) segment: u32,
+    pub(crate) distance: f32,
+}
+
+#[cfg(test)]
+impl InterestPoint {
+    pub(crate) fn on(segment: u32) -> Self {
+        Self {
+            segment,
+            ..Self::default()
+        }
+    }
+}
+
 /// One subpath of the route list `+0xE0`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct RoutingPath {
@@ -459,8 +483,9 @@ pub(crate) struct RoutingPath {
     pub(crate) rotation: [f32; 4],
     /// `+0xD0`: obstacles of a failed plan.
     pub(crate) obstacles: Vec<PathObstacle>,
-    /// `+0x58` of each interest point, in list order.
-    pub(crate) interest_segments: Vec<u32>,
+    pub(crate) interests: Vec<InterestPoint>,
+    /// Owners already crossed when a script changed the traveller's profile.
+    pub(crate) profile_obstacles: Vec<u64>,
     /// `+0x8C`
     pub(crate) length: f32,
     /// `+0x94`: planner status of the subpath.
@@ -484,9 +509,9 @@ impl RoutingPath {
                     number = number.wrapping_add(1);
                 }
                 if old != number {
-                    for segment in &mut self.interest_segments {
-                        if *segment == old {
-                            *segment = number;
+                    for point in &mut self.interests {
+                        if point.segment == old {
+                            point.segment = number;
                         }
                     }
                 }
@@ -602,7 +627,11 @@ mod tests {
                 node(1.0, 7),
                 node(3.0, 2),
             ],
-            interest_segments: vec![7, 2, 9],
+            interests: vec![
+                InterestPoint::on(7),
+                InterestPoint::on(2),
+                InterestPoint::on(9),
+            ],
             ..RoutingPath::default()
         };
         path.finalize();
@@ -614,14 +643,14 @@ mod tests {
         assert_eq!(starts, [0.0, 1.5, 3.5, 3.75, 4.75]);
         assert_eq!(path.length, 7.75);
         // Group 7 became 1 at node 2; nothing else was renamed.
-        assert_eq!(path.interest_segments, [1, 2, 9]);
+        assert_eq!(path.interests, [1, 2, 9].map(InterestPoint::on));
     }
 
     #[test]
     fn a_first_node_outside_group_zero_keeps_number_zero() {
         let mut path = RoutingPath {
             nodes: vec![node(1.0, 4), node(1.0, 4), node(1.0, 0)],
-            interest_segments: vec![4, 0],
+            interests: vec![InterestPoint::on(4), InterestPoint::on(0)],
             ..RoutingPath::default()
         };
         path.finalize();
@@ -630,7 +659,7 @@ mod tests {
         // node 0 and opens group 1; node 2 (old 0) differs from 1 and opens
         // group 2, renaming every 0 — including the former 4 — to 2.
         assert_eq!(segments, [0, 1, 2]);
-        assert_eq!(path.interest_segments, [2, 2]);
+        assert_eq!(path.interests, [2, 2].map(InterestPoint::on));
     }
 
     #[test]

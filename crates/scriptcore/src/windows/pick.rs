@@ -35,6 +35,26 @@ impl Default for Snapshot {
     }
 }
 
+/// Bind a forwarded tool event to the matching live view. A delayed sample
+/// from another window or position cannot be used to edit an object.
+pub(crate) fn tool_hit(point: [i32; 2]) -> Option<(u32, u64, [f32; 3])> {
+    let registry = lock(&WINDOWS);
+    let pointer = registry.cursor.pointer?;
+    if pointer.scene != 1 || pointer.position.map(|p| p.floor() as i32) != point {
+        return None;
+    }
+    let window = registry
+        .windows
+        .get(&pointer.handle)
+        .filter(|window| window.attached)?;
+    let sample = window.scene_pick.as_deref()?;
+    (sample.kind != kind::NONE && sample.point == point).then_some((
+        sample.kind,
+        sample.object,
+        sample.world,
+    ))
+}
+
 fn road_kind(
     surface: u32,
     point: [f32; 2],
@@ -49,7 +69,7 @@ fn road_kind(
     }
 }
 
-fn publish(registry: &Mutex<WindowRegistry>, sample: ScenePickV1) -> i32 {
+fn publish(registry: &Mutex<WindowRegistry>, mut sample: ScenePickV1) -> i32 {
     let pointer = sample.pointer;
     if pointer.scene != 1
         || !sample.world.into_iter().all(f32::is_finite)
@@ -60,6 +80,16 @@ fn publish(registry: &Mutex<WindowRegistry>, sample: ScenePickV1) -> i32 {
             .all(|(p, size)| size.is_finite() && (0.0..size).contains(&p))
     {
         return -1;
+    }
+    if sample.kind == kind::OBJECT {
+        if let Some((target, is_sim)) =
+            crate::saved_native_reader::swarm::pick_override(sample.object)
+        {
+            sample.object = target;
+            if is_sim {
+                sample.kind = kind::SIM;
+            }
+        }
     }
     let [x, _, z] = sample.world;
     // Finish spatial queries before locking the window tree. No road

@@ -16,7 +16,9 @@ mod installed;
 #[cfg(test)]
 mod tests;
 
+mod members;
 mod schedule;
+pub(super) use schedule::turn_time;
 
 type Measure = fn(Tgi, bool) -> Result<Motion, Unsupported>;
 type Load = fn(Tgi) -> Result<Clip<'static>, Unsupported>;
@@ -88,6 +90,7 @@ pub(in crate::saved_native_reader) struct Request {
 struct Playing {
     phase: Phase,
     track: Arc<Track>,
+    group: members::Tracks,
     clock: f32,
     rate: f32,
     gain: f32,
@@ -136,6 +139,7 @@ impl Playing {
         let end = (self.clock + seconds * self.rate).min(self.track.duration());
         let mut samples = Vec::new();
         let delta = self.track.frame(self.clock, end, &mut samples)?;
+        self.group.sample(self.clock, end, self.track.duration())?;
         self.clock = end;
         Ok(Frame {
             phase: self.phase,
@@ -160,6 +164,8 @@ enum Stage {
 #[derive(Clone)]
 pub(in crate::saved_native_reader) struct Timeline {
     program: Arc<Program>,
+    pending: Option<Arc<Program>>,
+    members: Vec<(u64, Arc<Program>)>,
     stage: Stage,
     current: usize,
     target: usize,
@@ -203,6 +209,8 @@ impl Timeline {
         });
         Ok(Self {
             program,
+            pending: None,
+            members: Vec::new(),
             stage: Stage::Begin,
             current: 0,
             target,
@@ -216,6 +224,43 @@ impl Timeline {
             stopping: None,
             last_correction: None,
         })
+    }
+
+    /// Keep the current clip and its phase listener together. The next
+    /// scheduling boundary can select new transitions without restarting.
+    pub(in crate::saved_native_reader) fn retarget(&mut self, next: Self) {
+        self.members = next.members;
+        if let Some(active) = &mut self.active {
+            active.group.retain(&self.members);
+        }
+        self.pending = Some(next.program);
+        if self.active.is_none() {
+            self.apply_pending();
+        }
+    }
+
+    fn apply_pending(&mut self) {
+        let Some(next) = self.pending.take() else {
+            return;
+        };
+        let previous = &self.program.profile;
+        let style = previous
+            .progression
+            .get(self.current)
+            .map_or(previous.variant.style, |step| step.style);
+        self.current = next
+            .profile
+            .progression
+            .iter()
+            .position(|item| item.style == style)
+            .unwrap_or(0);
+        self.target = if self.stopping.is_none() {
+            next.profile.target
+        } else {
+            0
+        };
+        self.program = next;
+        self.restore();
     }
 
     pub(in crate::saved_native_reader) fn trace(&self) -> Option<Trace> {
@@ -247,6 +292,7 @@ impl Timeline {
 
     pub(in crate::saved_native_reader) fn interrupted(&mut self) {
         self.active = None;
+        self.apply_pending();
         self.restore();
     }
 
@@ -283,6 +329,7 @@ impl Timeline {
             self.stop(mode);
         }
         if self.active.is_none() {
+            self.apply_pending();
             self.schedule(request)?;
         }
         self.active

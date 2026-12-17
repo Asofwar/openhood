@@ -67,7 +67,8 @@ pub fn load_particle_effect(vfs: &Vfs, name: &str) -> Result<Option<LoadedPartic
         .iter()
         .map(|e| (&e.draw, e.flags & MODEL_PARTICLES != 0));
     let ribbons = effect.ribbons.iter().map(|r| (&r.draw, false));
-    for (draw, model) in particles.chain(ribbons) {
+    let beams = effect.beams.iter().map(|r| (&r.draw, false));
+    for (draw, model) in particles.chain(ribbons).chain(beams) {
         ensure!(draw.format == 0, "unsupported Swarm draw resource format");
         let primary = draw.primary;
         if model || textures.contains_key(&primary) {
@@ -78,7 +79,7 @@ pub fn load_particle_effect(vfs: &Vfs, name: &str) -> Result<Option<LoadedPartic
         } else {
             Some(primary)
         };
-        textures.insert(primary, load_image(vfs, image)?);
+        textures.insert(primary, load_particle_image(vfs, image, 0)?);
     }
     Ok(Some(LoadedParticleEffect {
         effect: Arc::new(effect),
@@ -87,17 +88,21 @@ pub fn load_particle_effect(vfs: &Vfs, name: &str) -> Result<Option<LoadedPartic
 }
 
 /// Decodes an image, or the default image when it is not indexed.
-fn load_image(vfs: &Vfs, instance: Option<u64>) -> Result<ParticleTexture> {
-    let dds = |instance| Tgi {
+pub fn load_particle_image(
+    vfs: &Vfs,
+    instance: Option<u64>,
+    group: u32,
+) -> Result<ParticleTexture> {
+    let dds = |instance, group| Tgi {
         type_id: types::DDS,
-        group: 0,
+        group,
         instance,
     };
-    let found = instance.and_then(|i| vfs.get(&dds(i)).map(|r| (dds(i), r)));
+    let found = instance.and_then(|i| vfs.get(&dds(i, group)).map(|r| (dds(i, group), r)));
     let (key, resource) = match found {
         Some(found) => found,
         None => {
-            let key = dds(DEFAULT_PARTICLE_IMAGE);
+            let key = dds(DEFAULT_PARTICLE_IMAGE, 0);
             let resource = vfs
                 .get(&key)
                 .with_context(|| format!("missing default particle image {key}"))?;

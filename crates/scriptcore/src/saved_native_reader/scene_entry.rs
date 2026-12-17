@@ -25,6 +25,14 @@ pub(crate) fn configure(object: StagedObject, receivers: Receivers) -> Result<()
         .as_mut()
         .filter(|reader| reader.handle == object.reader)
         .context("the catalog object's world has changed")?;
+    configure_in(reader, object, receivers)
+}
+
+pub(super) fn configure_in(
+    reader: &mut Reader,
+    object: StagedObject,
+    receivers: Receivers,
+) -> Result<()> {
     let dynamic = reader
         .dynamic
         .get_mut(&object.guid)
@@ -132,6 +140,8 @@ pub(super) fn location(reader: &Reader, guid: u64) -> Option<&SavedPlacedLocatio
 }
 
 pub(super) fn forget(reader: &mut Reader, guid: u64) {
+    reader.scene_media.forget(guid);
+    crate::design::forget(guid);
     reader.look_at.forget(guid);
     crate::windows::scene::remove(guid);
     reader.spatial_guids.retain(|&candidate| candidate != guid);
@@ -142,14 +152,63 @@ pub(super) fn forget(reader: &mut Reader, guid: u64) {
 /// A created model only becomes visible once the scene pump consumes its
 /// registration and the managed constructor has committed the reservation.
 pub(super) fn visible(reader: &Reader, guid: u64) -> bool {
-    let visible = reader
-        .world
-        .model_draw_state(guid)
-        .map(|node| node.in_default_scene && !node.hidden);
+    let visible = reader.world.model_draw_state(guid).map(|node| {
+        node.in_default_scene && (!node.hidden || crate::scene_picture::force_visibility())
+    });
     match reader.dynamic.get(&guid) {
         Some(object) => object.published && visible == Some(true),
         None => visible.unwrap_or(true),
     }
+}
+
+pub(super) fn model_visible(reader: &Reader, guid: u64) -> bool {
+    if !reader.cas_scene.world(guid) {
+        return false;
+    }
+    let state = reader.world.model_draw_state(guid);
+    if reader.cas_scene.camera() {
+        return reader
+            .dynamic
+            .get(&guid)
+            .map_or(true, |object| object.published)
+            && !state.is_some_and(|m| m.do_not_draw || m.hidden);
+    }
+    visible(reader, guid)
+        && !reader.hand.hides(guid)
+        && super::lot_state::modes::model_visible(reader, guid)
+        && !state.is_some_and(|m| m.do_not_draw)
+}
+
+/// A CAS room and the models attached to it share a scene-local base plane.
+/// They do not need a saved Location or a floor in a lot's spatial index.
+pub(super) fn draw_floor(reader: &Reader, guid: u64, lot: u64) -> Option<(i32, i32)> {
+    if reader.cas_scene.camera() {
+        return reader.cas_scene.world(guid).then_some((0, -1));
+    }
+    let at = location(reader, guid).filter(|at| at.lot == lot)?;
+    Some((at.level, i32::from(at.room.unwrap_or(-1))))
+}
+
+pub(crate) fn suppressed_models(owners: &[u64]) -> Option<Vec<u64>> {
+    let readers = READERS.lock().ok()?;
+    let Some(reader) = &readers.active else {
+        return Some(Vec::new());
+    };
+    Some(
+        owners
+            .iter()
+            .copied()
+            .filter(|&guid| {
+                !reader.cas_scene.world(guid)
+                    || reader.hand.hides(guid)
+                    || reader.tool_history.removed.contains(&guid)
+                    || reader
+                        .world
+                        .model_draw_state(guid)
+                        .is_some_and(|m| m.do_not_draw)
+            })
+            .collect(),
+    )
 }
 
 pub(crate) fn particle_jet(guid: u64) -> crate::model_frame::ParticleJetFrameV1 {
@@ -176,41 +235,125 @@ pub(crate) fn object_materials(
     let Some(reader) = &readers.active else {
         return Some(Vec::new());
     };
-    crate::model_frame::materials::collect(owners, |guid| reader.world.model_draw_state(guid))
+    let mut rows =
+        crate::model_frame::materials::collect(owners, |guid| reader.world.model_draw_state(guid))?;
+    drop(readers);
+    // Zero LOD binds the composed preset to recolourable model parts.
+    rows.extend(
+        crate::design::object_textures(owners)
+            .into_iter()
+            .map(
+                |(guid, key)| crate::model_frame::materials::ObjectMaterialV1 {
+                    guid,
+                    lod_type: 0,
+                    lod_group: 0,
+                    lod_instance: 0,
+                    mesh_group: 0,
+                    diffuse_type: key.type_id,
+                    diffuse_group: key.group,
+                    diffuse_instance: key.instance,
+                },
+            ),
+    );
+    Some(rows)
+}
+
+pub(crate) fn object_overlays(
+    owners: &[u64],
+) -> Option<Vec<crate::model_frame::materials::ObjectOverlayV1>> {
+    let readers = READERS.lock().ok()?;
+    let Some(reader) = &readers.active else {
+        return Some(Vec::new());
+    };
+    crate::model_frame::materials::collect_overlays(owners, |guid| {
+        reader.world.model_draw_state(guid)
+    })
 }
 
 pub(crate) fn frame(lot: u64) -> Option<Vec<CreatedModelV2>> {
     use oh_world::native_objects::appearance::METEOR_SHADOW;
     let now = crate::game_time::shader_seconds();
+    let preview = crate::user_tools::input::preview_target().filter(|(owner, ..)| *owner == lot);
     let readers = READERS.lock().ok()?;
     let Some(reader) = &readers.active else {
         return Some(Vec::new());
     };
+    let preview = preview.filter(|_| !reader.cas_scene.camera());
     let mut nodes = reader
         .dynamic
-        .iter()
-        .filter_map(|(&guid, dynamic)| {
-            let location = location(reader, guid).filter(|location| location.lot == lot)?;
+        .keys()
+        .chain(
+            reader
+                .tool_history
+                .relocated
+                .iter()
+                .filter(|id| !reader.dynamic.contains_key(*id)),
+        )
+        .copied()
+        .chain(preview.map(|(_, id, ..)| id).filter(|id| {
+            !reader.dynamic.contains_key(id) && !reader.tool_history.relocated.contains(id)
+        }))
+        .filter_map(|guid| {
             let handle = reader.world.handle_for_guid(guid)?;
             let object = reader.world.get(handle)?;
-            if object.spatial.sim || !object.spatial.model || !visible(reader, guid) {
+            if object.spatial.sim
+                || !object.spatial.model
+                || reader.tool_history.removed.contains(&guid)
+            {
                 return None;
             }
             let key = reader.world.saved_model_source(guid)?;
-            let pose = reader.world.world_pose(guid)?;
+            let dynamic = reader.dynamic.get(&guid);
+            let (world, level, room) =
+                if let Some((_, _, pose)) = preview.filter(|(_, id, ..)| *id == guid) {
+                    // A newly bought model is already published but has not entered
+                    // the lot manager. Render it without registering a footprint.
+                    if dynamic.is_some_and(|d| !d.published) || reader.hand.hides(guid) {
+                        return None;
+                    }
+                    let axis = |v| oh_world::native_objects::rotate_vector(pose.rotation, v);
+                    let world = [
+                        axis([1., 0., 0.]),
+                        axis([0., 1., 0.]),
+                        axis([0., 0., 1.]),
+                        pose.position,
+                    ];
+                    let (level, room) = pose
+                        .parent
+                        .and_then(|parent| location(reader, parent.guid))
+                        .map(|l| (l.level, l.room))
+                        .or_else(|| {
+                            crate::save_handles::dynamic_floor_location(lot, pose.position)
+                                .map(|(_, l)| (l.level, l.room))
+                        })
+                        .or_else(|| location(reader, guid).map(|l| (l.level, l.room)))
+                        .unwrap_or((0, None));
+                    (world, level, i32::from(room.unwrap_or(-1)))
+                } else {
+                    let (level, room) = draw_floor(reader, guid, lot)?;
+                    if !model_visible(reader, guid) {
+                        return None;
+                    }
+                    let pose = reader.world.world_pose(guid)?;
+                    (
+                        [pose.x_axis(), pose.up, pose.z_axis(), pose.position],
+                        level,
+                        room,
+                    )
+                };
             // Location event 0x11 copies Location bit 0 to VisualState bit 2.
-            let allow_hiding =
-                !dynamic.disallow_hiding && object.location.is_some_and(|v| v.flags & 1 != 0);
+            let allow_hiding = !dynamic.is_some_and(|d| d.disallow_hiding)
+                && object.location.is_some_and(|v| v.flags & 1 != 0);
             let model = CreatedModelV1 {
                 guid,
                 handle,
                 instance: key.instance,
                 type_id: key.type_id,
                 group: key.group,
-                level: location.level,
-                room: i32::from(location.room.unwrap_or(-1)),
+                level,
+                room,
                 allow_hiding: u32::from(allow_hiding),
-                world: [pose.x_axis(), pose.up, pose.z_axis(), pose.position],
+                world,
             };
             let shadow = reader
                 .world
@@ -250,7 +393,7 @@ pub(crate) fn slot_models(lot: u64) -> Option<Vec<SlotModelV1>> {
     for (actor, level) in actors {
         for child in world.children(actor) {
             let guid = child.guid;
-            if !child.spatial.model || child.spatial.sim || !visible(reader, guid) {
+            if !child.spatial.model || child.spatial.sim || !model_visible(reader, guid) {
                 continue;
             }
             let key = match reader.visual_bindings.get(&guid) {
@@ -268,7 +411,7 @@ pub(crate) fn slot_models(lot: u64) -> Option<Vec<SlotModelV1>> {
                 type_id: key.type_id,
                 group: key.group,
                 level,
-                argb: world.visual_argb(guid).unwrap_or(u32::MAX),
+                argb: world.scene_argb(guid).unwrap_or(u32::MAX),
                 shader_seconds,
                 world: [pose.x_axis(), pose.up, pose.z_axis(), pose.position],
             });
@@ -531,6 +674,77 @@ mod tests {
         assert_eq!(object_materials(&[guid]).unwrap().len(), 1);
         pump();
         assert!(object_materials(&[guid]).unwrap().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn scratch_object_delivers_the_texture_pair_and_releases_the_lock() -> Result<()> {
+        use crate::model_frame::materials::{oh_saved_visit_object_overlays_v1, ObjectOverlayV1};
+        use std::ffi::c_void;
+
+        let _lock = reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _world = reader::SavedNativeReader::mount(
+            NativeObjects::from_saved([])?,
+            [],
+            vec![],
+            71,
+            vec![],
+            Default::default(),
+            None,
+        )?;
+        let guid = reserve(false)?.guid;
+        let ids = [0, guid, guid];
+        reader::scratch_object(0, true);
+        reader::scratch_object(guid, true);
+        assert!(object_overlays(&ids).unwrap().is_empty());
+        pump();
+        assert!(object_overlays(&[0]).unwrap().is_empty());
+
+        extern "system" fn receive(context: *mut c_void, row: *const ObjectOverlayV1) {
+            if READERS.try_lock().is_ok() {
+                // SAFETY: the caller lends an Option and the visitor lends a row.
+                unsafe { *context.cast::<Option<ObjectOverlayV1>>() = Some(*row) };
+            }
+        }
+        let mut overlay = None;
+        // SAFETY: the ID slice and the output slot outlive this synchronous visit.
+        let count = unsafe {
+            oh_saved_visit_object_overlays_v1(
+                ids.as_ptr(),
+                ids.len(),
+                Some(receive),
+                (&mut overlay as *mut Option<ObjectOverlayV1>).cast(),
+            )
+        };
+        assert_eq!(count, 1);
+        assert_eq!(
+            overlay,
+            Some(ObjectOverlayV1 {
+                guid,
+                diffuse_type: types::DDS,
+                diffuse_group: 0,
+                diffuse_instance: 0x338f_4f11_ded1_1442,
+                specular_type: types::DDS,
+                specular_group: 0,
+                specular_instance: 0x338f_4f11_ded1_1455,
+                ..Default::default()
+            })
+        );
+        reader::scratch_object(guid, false);
+        assert_eq!(object_overlays(&ids).unwrap(), [overlay.unwrap()]);
+        pump();
+        assert!(object_overlays(&ids).unwrap().is_empty());
+        assert!(READERS
+            .lock()
+            .unwrap()
+            .active
+            .as_ref()
+            .unwrap()
+            .unimplemented
+            .is_empty());
         Ok(())
     }
 

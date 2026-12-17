@@ -149,6 +149,17 @@ pub(crate) fn sea_level() -> f32 {
     with_water(|world| world.sea_level().unwrap_or(pond_water::NO_WATER)).unwrap_or(0.)
 }
 
+pub(crate) fn same_water_body(a: [f32; 3], b: [f32; 3]) -> bool {
+    let Ok(readers) = READERS.lock() else {
+        return false;
+    };
+    readers
+        .active
+        .as_ref()
+        .and_then(|r| r.routing.as_ref())
+        .is_some_and(|r| r.grid.same_water_body(a, b))
+}
+
 /// Runs a query against the mounted save's water.
 pub(crate) fn with_water<T>(query: impl FnOnce(&SavedWater<'_>) -> T) -> Option<T> {
     let package = crate::save_resource_scope::active_package().ok()?;
@@ -209,7 +220,7 @@ pub(crate) fn pond_ids(lot: u64) -> Option<Vec<u32>> {
     if lot == 0 {
         return with_water(|water| (1..=water.ponds().len() as u32).collect());
     }
-    lot_ponds(lot).map(|ponds| ponds.iter().map(|pond| pond.id).collect())
+    lot_ponds(lot).map(|ponds| ponds.iter().map(|pond| positive_id(pond.id)).collect())
 }
 
 /// Representative positions for `World_FindPondRepresentativePositions`:
@@ -221,6 +232,88 @@ pub(crate) fn pond_positions(lot: u64) -> Option<Vec<f32>> {
     }
     let ponds = lot_ponds(lot)?;
     (!ponds.is_empty()).then(|| ponds.iter().flat_map(|pond| pond.position).collect())
+}
+
+fn positive_id(stored: u32) -> u32 {
+    (stored as i32).max(0) as u32
+}
+
+/// Only a known pond list can be published with zero length. Missing
+/// positions and unknown lots leave the caller's previous array alone.
+///
+/// # Safety
+/// A non-null output points to a writable ref SAFEARRAY argument.
+#[allow(unsafe_code)]
+pub(crate) unsafe fn publish_automation<T: crate::native::safearray::Element>(
+    output: *mut c_void,
+    values: Option<Vec<T>>,
+    entry: &'static str,
+) -> i8 {
+    if output.is_null() {
+        return 0;
+    }
+    let Some(values) = values else {
+        return 0;
+    };
+    // SAFETY: the caller owns the original descriptor in this pointer slot.
+    if unsafe { crate::native::safearray::replace_allow_empty(output, &values) }.is_err() {
+        super::record_unimplemented(entry);
+        return 0;
+    }
+    1
+}
+
+/// A rewritten ref array points to one temporary native pointer. A miss
+/// leaves the managed reference alone. A successful call transfers a
+/// CoTaskMem buffer to the corresponding array consumer.
+///
+/// # Safety
+/// A non-null output must be the writable pointer slot created by the bridge.
+#[allow(unsafe_code)]
+pub(crate) unsafe fn publish_array(
+    lot: u64,
+    output: *mut c_void,
+    read: extern "system" fn(u64) -> *mut c_void,
+) -> i8 {
+    if output.is_null() {
+        return 0;
+    }
+    let block = read(lot);
+    if block.is_null() {
+        return 0;
+    }
+    unsafe { output.cast::<*mut c_void>().write_unaligned(block) };
+    1
+}
+
+#[cfg(test)]
+#[test]
+#[allow(unsafe_code)]
+fn arrays_keep_the_old_value_on_a_miss_and_publish_real_empty_pond_ids() {
+    use crate::native::safearray;
+    let mut array = safearray::allocate(&[11u32]).unwrap();
+    let original = array;
+    let slot = (&mut array as *mut *mut c_void).cast::<c_void>();
+    let entry = "World_GetAllPondIds";
+    // SAFETY: this test owns both the descriptor and its pointer slot.
+    unsafe {
+        assert_eq!(publish_automation::<u32>(slot, None, entry), 0);
+        assert_eq!(array, original);
+        assert_eq!(publish_automation(slot, Some(Vec::<u32>::new()), entry), 1);
+        assert_eq!(safearray::read::<u32>(array), Some(Some(Vec::new())));
+        assert_eq!(publish_automation(slot, Some(vec![6u32, 21]), entry), 1);
+        assert_eq!(safearray::read::<u32>(array), Some(Some(vec![6, 21])));
+        safearray::destroy(array);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn lot_ids_use_signed_nonnegative_values() {
+    assert_eq!(
+        [0, 7, 0x7fff_ffff, 0x8000_0000, u32::MAX].map(positive_id),
+        [0, 7, 0x7fff_ffff, 0, 0]
+    );
 }
 
 /// Bridge for the managed `World_GetAllPondIds` wrapper: a buffer of words

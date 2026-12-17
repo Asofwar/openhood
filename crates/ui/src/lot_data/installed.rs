@@ -27,11 +27,12 @@ pub(super) mod roads;
 mod roof_grid;
 pub(super) mod roofs;
 pub(super) mod room_lights;
-pub use room_lights::pie_menu_lights;
+pub use room_lights::{custom_head_lights, pie_menu_lights, portrait_lights};
 mod rooms;
 pub(super) mod sea_material;
 pub(super) mod sea_mesh;
 mod stairs;
+mod stilts;
 pub(super) mod terrain_lod;
 pub(crate) mod vegetation;
 mod wall_lighting;
@@ -175,8 +176,28 @@ pub(super) fn read_lot_with_ground_context(
     key: Tgi,
     base_world: Option<&Path>,
 ) -> Result<InstalledLot> {
+    read_lot_edit(world, key, base_world, Vec::new())
+}
+
+pub(super) fn read_lot_edit(
+    world: &Path,
+    key: Tgi,
+    base_world: Option<&Path>,
+    edits: Vec<(Tgi, Option<Vec<u8>>)>,
+) -> Result<InstalledLot> {
     ensure!(key.type_id == types::LDES, "expected an LDES key");
     let package = Package::open(world).with_context(|| format!("open {}", world.display()))?;
+    let package = if edits.is_empty() {
+        package
+    } else {
+        ensure!(
+            edits
+                .iter()
+                .all(|(asset, _)| asset.instance == key.instance),
+            "mixed lot snapshot"
+        );
+        package.with_overlay(edits)?
+    };
     let descriptor = resource(&package, key)?;
     let descriptor = lot::parse_description(&descriptor)?;
     ensure!(descriptor.class == 0, "expected a residential lot ({key})");
@@ -444,6 +465,7 @@ pub(super) fn apply_surface_finishes(
         .copied()
         .chain(bindings.walls.values().flatten().flatten().copied())
         .chain(bindings.floor_faces.values().flatten().flatten().copied())
+        .chain(bindings.ceilings.values().flatten().flatten().copied())
         .collect();
     for (ordinal, (key, recipe)) in bindings.recipes {
         if !used.contains(&ordinal) {
@@ -481,10 +503,27 @@ pub(super) fn apply_surface_finishes(
                 })
             })
         });
-        if elevations.is_some() || sectors.is_some() {
+        let sectors = sectors.or_else(|| {
+            bindings.floor_faces.get(&floor.id).map(|ids| {
+                ids.map(|id| {
+                    Some(
+                        id.and_then(|i| materials.get(&i).copied())
+                            .unwrap_or(floor.material),
+                    )
+                })
+            })
+        });
+        let ceiling = bindings
+            .ceilings
+            .get(&floor.id)
+            .copied()
+            .unwrap_or([None; 4])
+            .map(|id| id.and_then(|i| materials.get(&i).copied()));
+        if elevations.is_some() || sectors.is_some() || ceiling.iter().any(Option::is_some) {
             appearance.floors.insert(
                 floor.id,
                 super::structures::FloorDetail {
+                    ceiling,
                     elevations,
                     sectors,
                     center_elevation: ground_floors.centers.get(&floor.id).copied(),
@@ -848,6 +887,9 @@ fn read_terrain_paint(package: &Package, key: Tgi, spec: &mut LotSpec) -> Result
 
 #[derive(Default)]
 pub(super) struct ObjectAppearance {
+    pub stilt_parts: BTreeMap<u32, u32>,
+    pub stilt_scale: BTreeMap<u32, f32>,
+    pub stair_parts: BTreeMap<u32, (u64, Option<u32>)>,
     pub native_ids: BTreeMap<u32, u64>,
     pub hideable: BTreeSet<u32>,
     pub wall_locations: BTreeMap<u32, lot::PlacementLocation>,
@@ -939,7 +981,7 @@ fn read_objects(
             }
         }
         if let Ok(rules) = &rules {
-            if let Ok(Some((key, recipe))) = placement.diffuse_recipe(rules) {
+            if let Ok(Some((key, recipe))) = placement.model_diffuse_recipe(&keys, rules) {
                 recipes.recipes.entry(key).or_insert(recipe);
                 recipes.diffuse.insert(index, key);
             }

@@ -73,8 +73,21 @@ fn read_resource(package: &Package, key: Tgi) -> Result<Option<Vec<u8>>, Unsuppo
 
 impl LotView {
     /// Lot dimensions along its local X and Z axes.
-    pub(super) fn dimensions(&self) -> [f32; 2] {
+    pub(crate) fn dimensions(&self) -> [f32; 2] {
         [self.width as i32 as f32, self.depth as i32 as f32]
+    }
+
+    /// Inclusive range of signed building levels.
+    #[cfg(native_stubs)]
+    pub(crate) fn level_range(&self) -> [i32; 2] {
+        [self.lowest, self.highest]
+    }
+
+    /// Convert a local building point, including its elevation, to world space.
+    #[cfg(native_stubs)]
+    pub(crate) fn world_point(&self, point: LotPoint) -> [f32; 3] {
+        let [x, z] = self.world_xz([point.x, point.z]);
+        [x, point.y + self.origin[1], z]
     }
 
     /// Convert a local position to world X/Z, including points outside the lot.
@@ -503,6 +516,26 @@ impl LotView {
         self.floor_in_sectors(tile, level, 15)
     }
 
+    /// Elevated bank placement checks occupancy before looking at surface patterns.
+    pub(super) fn shore_floor(&self, tile: [i32; 2], level: i32) -> Result<bool, Unsupported> {
+        let Some(layer) = self.layer(level) else {
+            return Ok(false);
+        };
+        let mask = lot::floors::FloorMask::parse(self.mask.as_deref().ok_or(Unsupported)?)
+            .map_err(|_| Unsupported)?;
+        Ok(mask.sectors(tile, layer).unwrap_or(0) & 15 != 0)
+    }
+
+    /// At level zero the outer ring of a floating lot is outside its deck,
+    /// even when the pattern grid carries filled padding at the far edges.
+    fn floor_tile_layer(&self, tile: [i32; 2], level: i32) -> Option<u32> {
+        let border = i32::from(level == 0 && self.houseboat);
+        self.layer(level).filter(|_| {
+            (border..self.width as i32 - border).contains(&tile[0])
+                && (border..self.depth as i32 - border).contains(&tile[1])
+        })
+    }
+
     /// The floor query accepts a mask of sectors. Vertical shelter checks
     /// ask for one, whereas the level search asks for the whole cell.
     pub(crate) fn floor_in_sectors(
@@ -512,10 +545,7 @@ impl LotView {
         sectors: u8,
     ) -> Result<bool, Unsupported> {
         let ground = level == 0 && !self.houseboat;
-        let border = i32::from(level == 0 && self.houseboat);
-        let inside = (border..self.width as i32 - border).contains(&tile[0])
-            && (border..self.depth as i32 - border).contains(&tile[1]);
-        let Some(layer) = self.layer(level).filter(|_| inside) else {
+        let Some(layer) = self.floor_tile_layer(tile, level) else {
             return Ok(ground);
         };
         let mask_bytes = self.mask.as_deref().ok_or(Unsupported)?;
@@ -542,15 +572,54 @@ impl LotView {
         self.deck.is_deck([x, z], level)
     }
 
-    /// All sectors touched by the placement polygon need a supporting floor.
+    /// Inside the closed lot bounds an approach point must land on an actual
+    /// tile sector. The far edges are in the lot but have no tile of their own.
+    #[cfg(any(native_stubs, test))]
+    pub(super) fn supports_slot(&self, point: LotPoint, level: i32) -> Result<bool, Unsupported> {
+        if !self.contains(point) || self.layer(level).is_none() {
+            return Ok(true);
+        }
+        if point.x >= self.width as f32 || point.z >= self.depth as f32 {
+            return Ok(false);
+        }
+        let tile = [point.x.floor() as i32, point.z.floor() as i32];
+        let sector = super::height::foundation::sector_mask([point.x.fract(), point.z.fract()]);
+        Ok(self.placement_floor(tile, level, sector)? && !self.curved_pool(point, level)?)
+    }
+
+    /// The build query checks the finish before cutouts, and omits a
+    /// pool's surface even when the layer above it has been painted.
     #[cfg(native_stubs)]
+    pub(crate) fn solid_tile(&self, tile: [i32; 2], level: i32) -> Result<bool, Unsupported> {
+        let border = i32::from(level == 0 && self.houseboat);
+        if !(border..self.width as i32 - border).contains(&tile[0])
+            || !(border..self.depth as i32 - border).contains(&tile[1])
+            || self.layer(level).is_none()
+        {
+            return Ok(false);
+        }
+        if level != 0 || self.houseboat {
+            let grid =
+                lot::floors::FloorPatterns::parse(self.patterns.as_deref().ok_or(Unsupported)?)
+                    .map_err(|_| Unsupported)?;
+            let layer = self.layer(level).ok_or(Unsupported)?;
+            if !(0..4).any(|s| grid.pattern(tile, layer, s).is_some_and(|p| p != 0)) {
+                return Ok(false);
+            }
+        }
+        let below = i32::from((level as i8).wrapping_sub(1));
+        Ok(!matches!(self.foundation_kind(tile, below)?, Some(3 | 6)))
+    }
+
+    /// All sectors touched by the placement polygon need a supporting floor.
+    #[cfg(any(native_stubs, test))]
     pub(crate) fn placement_floor(
         &self,
         tile: [i32; 2],
         level: i32,
         required: u8,
     ) -> Result<bool, Unsupported> {
-        let Some(layer) = self.layer(level) else {
+        let Some(layer) = self.floor_tile_layer(tile, level) else {
             return Ok(false);
         };
         let mask = lot::floors::FloorMask::parse(self.mask.as_deref().ok_or(Unsupported)?)
@@ -558,7 +627,7 @@ impl LotView {
         if mask.sectors(tile, layer).ok_or(Unsupported)? & required != required {
             return Ok(false);
         }
-        if level == 0 {
+        if level == 0 && !self.houseboat {
             return Ok(true);
         }
         let patterns =
@@ -583,7 +652,7 @@ impl LotView {
         self.deck.material(tile, level)
     }
 
-    pub(super) fn fountain(&self, point: LotPoint, level: i32) -> Result<bool, Unsupported> {
+    pub(crate) fn fountain(&self, point: LotPoint, level: i32) -> Result<bool, Unsupported> {
         self.deck.fountain([point.x, point.z], level)
     }
 
@@ -934,6 +1003,43 @@ pub(crate) mod tests {
         assert_eq!(lot.floor_present(center, 0), Ok(true));
         lot.patterns.as_mut().unwrap()[16..].fill(0);
         assert_eq!(lot.floor_present(center, 0), Ok(false));
+    }
+
+    #[test]
+    fn placement_requires_every_touched_sector_of_the_deck() {
+        let mut lot = view(0., [0; 2]);
+        lot.houseboat = true;
+        lot.width = 4;
+        lot.depth = 4;
+        let grid = |side: u32| {
+            [1_u32, side, side, 2]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>()
+        };
+        let mut mask = grid(4);
+        mask.extend([0xff; 32]);
+        mask[16 + 4 + 1] = 0xfd;
+        lot.mask = Some(mask);
+        lot.patterns = None;
+        // The outer ring is rejected before an unavailable pattern is read.
+        for cell in [[0, 1], [1, 0], [3, 2], [2, 3]] {
+            assert_eq!(lot.placement_floor(cell, 0, 1), Ok(false));
+        }
+        assert_eq!(lot.placement_floor([1, 1], 0, 2), Ok(false));
+        assert_eq!(lot.placement_floor([1, 1], 0, 1), Err(Unsupported));
+        let mut patterns = grid(5);
+        patterns.extend(2_u16.to_le_bytes().repeat(50 * 4));
+        let gap = 16 + (5 + 1) * 8 + 4;
+        patterns[gap..gap + 2].fill(0);
+        lot.patterns = Some(patterns);
+        assert_eq!(lot.placement_floor([1, 1], 0, 1 | 8), Ok(true));
+        assert_eq!(lot.placement_floor([1, 1], 0, 1 | 4), Ok(false));
+        assert_eq!(lot.placement_floor([2, 2], 0, 15), Ok(true));
+        assert_eq!(lot.placement_floor([0, 1], 1, 15), Ok(true));
+        lot.houseboat = false;
+        assert_eq!(lot.placement_floor([1, 1], 0, 4), Ok(true));
+        assert_eq!(lot.placement_floor([0, 1], 0, 15), Ok(true));
     }
 
     #[test]

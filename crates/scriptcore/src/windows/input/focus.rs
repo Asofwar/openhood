@@ -92,6 +92,15 @@ impl Router<'_> {
         let mut notification =
             window_event(window, if gained { ACQUIRED } else { LOST }, context as i32);
         loop {
+            {
+                let mut r = lock(self.windows);
+                if r.windows
+                    .get(&notification.window)
+                    .is_some_and(|w| w.layouts.contains(&LayoutProc::Hook { keys: true }))
+                {
+                    r.triggers.focus(notification.window, gained);
+                }
+            }
             if self.handled(notification) {
                 return;
             }
@@ -163,6 +172,14 @@ impl Router<'_> {
             });
         };
         if let Some(h) = old {
+            if context == MOUSE {
+                let mut r = lock(self.windows);
+                r.input.cancel_scroll(h);
+                if r.input.trigger_capture == Some(h) {
+                    r.input.trigger_capture = None;
+                    r.triggers.cancel(true);
+                }
+            }
             notify(h);
             if self.slot(context).capture.is_some() {
                 return;

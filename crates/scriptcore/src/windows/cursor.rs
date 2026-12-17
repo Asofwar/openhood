@@ -95,6 +95,10 @@ fn installed_hardware() -> Option<BTreeMap<u32, UiCursorV1>> {
 pub(super) struct Manager {
     hover: Option<u32>,
     pub(super) pointer: Option<crate::ui_frame::LivePointerV1>,
+    pub(super) pending_position: Option<[i32; 2]>,
+    pub(super) rotation_origin: Option<[f32; 2]>,
+    pub(super) rotation_last: Option<[f32; 2]>,
+    freeze_origin: Option<[f32; 2]>,
     base: u32,
     override_id: u32,
     active: Option<UiCursorV1>,
@@ -102,6 +106,43 @@ pub(super) struct Manager {
 }
 
 impl Manager {
+    pub(super) fn freeze(&mut self, on: bool) {
+        if on {
+            let Some(pointer) = self.pointer else { return };
+            self.freeze_origin.get_or_insert(pointer.position);
+            self.recenter();
+        } else if let Some(origin) = self.freeze_origin.take() {
+            self.request_position(origin);
+        }
+    }
+
+    pub(super) fn recenter(&mut self) {
+        if self.freeze_origin.is_some() {
+            if let Some(pointer) = self.pointer {
+                let center = pointer.root_size.map(|size| (size * 0.5).round_ties_even());
+                if center != pointer.position {
+                    self.request_position(center);
+                }
+            }
+        }
+    }
+
+    /// A platform request changes the observed position only when the host
+    /// supplies its next pointer event. Keep the last target for this frame.
+    pub(super) fn request_position(&mut self, point: [f32; 2]) {
+        if self.pointer.is_some() && point.iter().all(|v| v.is_finite()) {
+            self.pending_position = Some(point.map(|v| v.round_ties_even() as i32));
+        }
+    }
+
+    pub(super) fn clear_pointer(&mut self) {
+        self.pointer = None;
+        self.freeze_origin = None;
+        self.rotation_origin = None;
+        self.rotation_last = None;
+        self.pending_position = None;
+    }
+
     pub(super) fn active_window(&self) -> Option<u32> {
         self.active
             .map(|cursor| cursor.window)
@@ -113,7 +154,7 @@ impl Manager {
             self.hover = None;
         }
         if self.pointer.is_some_and(|pointer| pointer.handle == window) {
-            self.pointer = None;
+            self.clear_pointer();
         }
     }
 }
@@ -179,6 +220,9 @@ impl WindowRegistry {
     }
 
     pub(super) fn pointer_window(&mut self, handle: u32) -> UiCursorV1 {
+        if self.cursor.rotation_origin.is_some() || self.cursor.freeze_origin.is_some() {
+            return UiCursorV1::default();
+        }
         let hover = self.windows.contains_key(&handle).then_some(handle);
         if self.cursor.hover != hover {
             self.cursor.hover = hover;
@@ -250,7 +294,7 @@ pub unsafe extern "C" fn oh_update_ui_cursor_v1(window: u32, out: *mut UiCursorV
         return 0;
     }
     let mut registry = lock(&WINDOWS);
-    registry.cursor.pointer = None;
+    registry.cursor.clear_pointer();
     let cursor = registry.pointer_window(window);
     // SAFETY: the caller provides the output storage for this synchronous call.
     unsafe { out.write_unaligned(cursor) };
@@ -269,6 +313,54 @@ mod tests {
             .unwrap()
             .properties
             .insert(CURSOR_PROPERTY, PropertyValue::Unsigned(id));
+    }
+
+    #[test]
+    fn freeze_keeps_the_first_origin_until_release_or_focus_loss() {
+        let mut cursor = Manager::default();
+        cursor.freeze(true);
+        assert_eq!(cursor.pending_position, None);
+        cursor.pointer = Some(crate::ui_frame::LivePointerV1 {
+            position: [26., 14.],
+            root_size: [1280., 720.],
+            ..Default::default()
+        });
+        cursor.freeze(true);
+        assert_eq!(cursor.pending_position.take(), Some([640, 360]));
+        cursor.pointer.as_mut().unwrap().position = [629., 352.];
+        cursor.freeze(true);
+        cursor.freeze(false);
+        assert_eq!(cursor.pending_position.take(), Some([26, 14]));
+        cursor.freeze(true);
+        cursor.clear_pointer();
+        cursor.freeze(false);
+        assert_eq!(cursor.pending_position, None);
+    }
+
+    #[test]
+    fn cursor_request_waits_for_input_and_preserves_the_last_hit() {
+        let mut cursor = Manager::default();
+        cursor.request_position([10.0, 15.0]);
+        assert_eq!(cursor.pending_position, None);
+
+        let hit = crate::ui_frame::LivePointerV1 {
+            handle: 7,
+            position: [25.25, 50.75],
+            root_size: [1024., 768.],
+            scene: 1,
+        };
+        cursor.pointer = Some(hit);
+        cursor.request_position([8.5, 11.5]);
+        assert_eq!(cursor.pending_position, Some([8, 12]));
+        cursor.request_position([10.75, 3.25]);
+        cursor.request_position([f32::NAN, 1.]);
+        cursor.request_position([1., f32::INFINITY]);
+        assert_eq!(cursor.pending_position.take(), Some([11, 3]));
+        assert_eq!(cursor.pointer, Some(hit));
+        cursor.request_position([-1.5, 12.5]);
+        assert_eq!(cursor.pending_position, Some([-2, 12]));
+        cursor.forget_window(hit.handle);
+        assert!(cursor.pending_position.is_none());
     }
 
     #[test]

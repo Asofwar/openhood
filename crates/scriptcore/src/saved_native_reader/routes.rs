@@ -24,9 +24,13 @@ use crate::{
 
 type Outcome = Result<[u8; RESULT_SIZE], Unsupported>;
 
+pub(crate) mod avoidance;
 pub(crate) mod create;
+pub(crate) mod display;
+pub(crate) mod events;
 pub(super) mod follow;
 pub(super) mod obstruction;
+pub(super) mod slot_portals;
 
 /// Tracing must never wait for a reader while recording a native call.
 /// With route tracing enabled include the live animation graph identities.
@@ -89,12 +93,18 @@ pub(crate) fn route_start_argument(handle: u32, spec: [u8; 16]) -> serde_json::V
 
 pub(super) struct State {
     pub(super) cache: SearchCache,
+    /// Water coverage must be recomputed even when a deleted lot no longer
+    /// has a portal entry or a dirty elevation grid.
+    pub(super) layout_changed: bool,
     pub(super) followers: BTreeMap<u64, follow::Follower>,
+    stairs: BTreeMap<u64, follow::stairs::Traverse>,
     pub(super) intervals: BTreeMap<u64, follow::TravelClock>,
     run_id: u64,
     random: RefCell<NativeRandom>,
     goal_locations: RefCell<BTreeMap<usize, GoalLocation>>,
     free_route_slots: Vec<usize>,
+    display: display::Options,
+    events: events::Arguments,
     completed: u64,
     trace: Option<Trace>,
 }
@@ -104,15 +114,24 @@ impl State {
         let seed = crate::random::configured_seed().unwrap_or_else(crate::random::clock_seed);
         Self {
             cache: SearchCache::default(),
+            layout_changed: false,
             followers: BTreeMap::new(),
+            stairs: BTreeMap::new(),
             intervals: BTreeMap::new(),
             run_id: 0,
             random: RefCell::new(NativeRandom::new(seed)),
             goal_locations: RefCell::default(),
             free_route_slots: Vec::new(),
+            display: display::Options::default(),
+            events: events::Arguments::default(),
             completed: 0,
             trace: Trace::new(std::env::var("OPENHOOD_ROUTE_TRACE").as_deref().ok()),
         }
+    }
+
+    pub(super) fn invalidate_lot_layout(&mut self) {
+        self.cache = SearchCache::default();
+        self.layout_changed = true;
     }
 }
 

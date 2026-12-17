@@ -11,6 +11,100 @@ const FRAME: [[f32; 4]; 3] = [[1., 0., 0., 2.], [0., 1., 0., 1.], [0., 0., 1., 3
 const RIDER: u64 = 0x8000_0001_0000_0003;
 const SEAT: u32 = 0x9012_0011;
 
+#[cfg(native_stubs)]
+#[test]
+fn rig_change_distinguishes_a_missing_object_component_and_resource() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let world = NativeObjects::from_saved([object(1, None)])?;
+    let _mount = SavedNativeReader::mount(world, [], vec![], 42, vec![], Default::default(), None)?;
+    let key = oh_dbpf::Tgi {
+        type_id: 0,
+        group: 0,
+        instance: 0,
+    };
+    assert_eq!(super::set_rig(5, key), -9);
+    assert_eq!(super::set_rig(1, key), -8);
+    {
+        let mut readers = READERS.lock().unwrap();
+        let r = readers.active.as_mut().unwrap();
+        r.components.insert(
+            1,
+            super::super::component_queries::SavedComponents::created_object(true),
+        );
+        r.animation_rigs.insert(
+            1,
+            (
+                oh_dbpf::Tgi {
+                    type_id: oh_formats::types::RIG,
+                    ..key
+                },
+                true,
+            ),
+        );
+    }
+    assert_eq!(super::set_rig(1, key), 0);
+    let readers = READERS.lock().unwrap();
+    let r = readers.active.as_ref().unwrap();
+    assert!(!r.animation_rigs.contains_key(&1));
+    assert_eq!(r.components[&1].rig_request, Some(key));
+    Ok(())
+}
+
+#[cfg(native_stubs)]
+#[test]
+fn highlight_changes_only_its_visual_flag_and_only_on_transitions() -> anyhow::Result<()> {
+    let mut world = NativeObjects::from_saved([object(1, None)])?;
+    world.restore_appearance(1, Appearance::from_catalog(true, true));
+    let flags = |world: &NativeObjects| {
+        world
+            .inventory_appearance(1)
+            .unwrap()
+            .visual
+            .unwrap()
+            .inventory_flags()
+    };
+    let initial = flags(&world);
+    assert!(!world.set_object_highlight(2, true));
+    assert!(world.set_object_highlight(1, true));
+    assert_eq!(flags(&world), initial | 2);
+    let revision = world.revision();
+    assert!(!world.set_object_highlight(1, true));
+    assert_eq!(world.revision(), revision);
+    assert!(world.set_object_highlight(1, false));
+    assert_eq!(flags(&world), initial);
+    Ok(())
+}
+
+#[cfg(native_stubs)]
+#[test]
+fn object_snow_distinguishes_parent_catalog_and_script_exclusions() -> anyhow::Result<()> {
+    use super::super::snow::allows;
+    let mut parent = object(1, None);
+    parent.catalog = Some(oh_dbpf::Tgi {
+        type_id: oh_formats::types::OBJD,
+        group: 0,
+        instance: 11,
+    });
+    let mut world =
+        NativeObjects::from_saved_with_slots([parent, object(2, Some(1))], [((1, SEAT), FRAME)])?;
+    for id in [1, 2] {
+        world.restore_appearance(id, Appearance::from_catalog(true, true));
+    }
+    assert!(allows(&world, 0, false, |_| true));
+    assert!(!allows(&world, 2, false, |key| key.instance == 11));
+    assert!(allows(&world, 2, true, |_| panic!(
+        "unexpected OBJD lookup"
+    )));
+    assert!(allows(&world, 2, false, |_| false));
+    world.set_leaf_snow(1, false, true);
+    assert!(!allows(&world, 1, true, |_| false));
+    assert!(!allows(&world, 2, false, |_| false));
+    assert!(allows(&world, 2, true, |_| false));
+    Ok(())
+}
+
 fn object(guid: u64, parent: Option<u64>) -> NativeObjectState {
     NativeObjectState {
         guid,
@@ -515,6 +609,18 @@ fn detach_updates_script_queries_and_removes_inherited_state() -> anyhow::Result
         let world = &readers.active.as_ref().unwrap().world;
         assert_eq!(super::child_words(world, 1, SEAT), [3, 0x8000_0001]);
     }
+    #[cfg(native_stubs)]
+    #[allow(unsafe_code)]
+    {
+        use crate::native::safearray;
+        let array = super::native_children(1, SEAT);
+        assert!(!array.is_null());
+        // SAFETY: This caller owns the returned SAFEARRAY until destruction.
+        let children = unsafe { safearray::read::<u64>(array) };
+        unsafe { safearray::destroy(array) };
+        assert_eq!(children, Some(Some(vec![RIDER])));
+        assert!(super::native_children(1, 0).is_null());
+    }
     assert_eq!(detach_from_parent(RIDER), 1);
     assert_eq!(parent_id(RIDER), 0);
     assert_eq!(parent_id(3), RIDER);
@@ -527,6 +633,7 @@ fn detach_updates_script_queries_and_removes_inherited_state() -> anyhow::Result
             0
         );
         assert!(super::children(1, SEAT).is_null());
+        assert!(super::native_children(1, SEAT).is_null());
     }
     {
         let readers = READERS.lock().unwrap();
@@ -587,6 +694,74 @@ fn detached_owner_restores_its_own_lot_and_preserves_a_catalog_snow_block() -> a
 }
 
 #[cfg(native_stubs)]
+#[cfg(native_stubs)]
+#[test]
+#[ignore = "requires the installed vehicle catalog, slot table and rig"]
+fn installed_catalog_vehicle_accepts_a_saved_passenger() -> anyhow::Result<()> {
+    use super::super::{add_object_to_managers, stage_catalog_object};
+    use crate::{object_factory, slots::attach_to_slot};
+    use anyhow::Context;
+    use oh_formats::{objd, types};
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let world = NativeObjects::from_saved([object(RIDER, None)])?;
+    let mounted =
+        SavedNativeReader::mount(world, [], vec![], 42, vec![], Default::default(), None)?;
+    let vehicle = oh_dbpf::Tgi {
+        type_id: types::OBJD,
+        group: 0,
+        instance: 0xaa2,
+    };
+    let definition = object_factory::saved_or_catalog(vehicle)?.context("missing definition")?;
+    let link = objd::parse(&definition)?
+        .model_link
+        .context("missing object key")?;
+    let bytes = object_factory::saved_or_catalog(link)?.context("missing catalog key")?;
+    let (model, _, animation) = object_factory::catalog_parts(&bytes, false, false, None)?;
+    let slots = model
+        .slots
+        .flatten()
+        .context("missing implicit slot table")?;
+    let joint = crate::slots::read_slot_resource(slots, |bytes| {
+        let table = oh_formats::lot::parse_slot_table(bytes)?;
+        Ok(table
+            .named_slot(0xa820_f8a7)
+            .context("missing seat")?
+            .bone_hash)
+    })?;
+    let rig = animation
+        .animation_rig
+        .flatten()
+        .context("missing vehicle rig")?;
+    let bytes = object_factory::saved_or_catalog(rig)?.context("missing skeleton")?;
+    let frame = oh_world::native_objects::attachment::resting_bone_frame(
+        &oh_formats::rig::parse(&bytes)?,
+        joint,
+    )
+    .context("missing joint")?;
+    let owner = stage_catalog_object(vehicle, model, animation)?.guid;
+    assert_eq!(
+        add_object_to_managers(owner, 42, [2., 3., 4.], [0., 0., 1.]),
+        1
+    );
+    assert_eq!(attach_to_slot(RIDER, owner, 0xa820_f8a7, 1, 0), 0);
+    assert_eq!(parent_id(RIDER), owner);
+    let point = {
+        let readers = READERS.lock().unwrap();
+        let world = &readers.active.as_ref().unwrap().world;
+        assert_eq!(world.slot_occupant(owner, 0xa820_f8a7), Some(RIDER));
+        let expected = world.world_pose(owner).unwrap().transform_affine(frame);
+        let point = world.world_pose(RIDER).unwrap().position;
+        assert_eq!(point, expected.map(|row| row[3]));
+        point
+    };
+    assert_eq!(detach_from_parent(RIDER), 1);
+    assert_eq!(super::super::object_display_position(RIDER), point);
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires the installed bicycle slot table"]
 fn installed_bicycle_seat_has_a_resolved_static_pose() -> anyhow::Result<()> {

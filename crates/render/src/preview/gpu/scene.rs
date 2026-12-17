@@ -20,7 +20,9 @@ mod gamma;
 mod indicator;
 pub use indicator::IndicatorDraw;
 mod particles;
-pub use particles::{ParticlePass, ParticleSprite, ParticleVelocityBasis};
+pub use particles::{
+    ParticleModel, ParticleModelDraw, ParticlePass, ParticleSprite, ParticleVelocityBasis,
+};
 mod probe;
 mod probe_mips;
 mod resources;
@@ -138,6 +140,8 @@ pub struct SceneEffects<'a> {
 
 /// Draws authored surfaces and object instances with a common directional light.
 pub struct SceneRenderer {
+    no_render: bool,
+    no_fill: bool,
     settings: CascadeSettings,
     resources: Resources,
     terrain_shadow: Mutex<()>,
@@ -157,11 +161,20 @@ impl SceneRenderer {
             "shadow maps exceed device limits"
         );
         Ok(Self {
+            no_render: false,
+            no_fill: false,
             settings,
             resources: Resources::new(device, preview, settings.resolution),
             terrain_shadow: Mutex::new(()),
             indicators: Mutex::new(None),
         })
+    }
+
+    /// Disable the main scene submission or retain all its draws while
+    /// excluding every fragment from the color passes.
+    pub fn debug_draw_mode(&mut self, no_render: bool, no_fill: bool) {
+        self.no_render = no_render;
+        self.no_fill = no_fill;
     }
 
     /// Draws the same visible surfaces into the shadow and color passes.
@@ -401,6 +414,9 @@ impl SceneRenderer {
     ) -> Result<Option<PendingSceneTiming>> {
         #[cfg(feature = "tracy")]
         let _frame = crate::profiling::scene_frame();
+        if self.no_render {
+            return Ok(None);
+        }
         ensure!(probe_yaw.is_finite(), "invalid reflection probe yaw");
         let mut inline = None;
         let mut prepared = None;
@@ -479,10 +495,17 @@ impl SceneRenderer {
             raw_color: [
                 u8::from(gamma.is_some()) as f32,
                 u8::from(bloom.is_some()) as f32,
-                0.,
-                0.,
+                camera.bloom_ramp[0],
+                camera.bloom_ramp[1],
             ],
-            sun_color: Vec3::from_array(camera.sun_color()).extend(1.).to_array(),
+            sun_color: Vec3::from_array(camera.sun_color())
+                .extend(camera.fallback_sun)
+                .to_array(),
+            probe_light: Vec3::from_array(camera.probe_light)
+                .extend(u8::from(camera.area_fog) as f32)
+                .to_array(),
+            lot_tint: camera.lot_tint,
+            black_light: camera.black_light,
         };
         let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
             label: Some("Lot frame"),
@@ -574,6 +597,9 @@ impl SceneRenderer {
                     .as_ref()
                     .map(|queries| queries.writes(shadow_passes)),
             );
+            if self.no_fill {
+                pass.set_scissor_rect(0, 0, 0, 0);
+            }
             if let Some((sky, vertex_count)) = sky {
                 sky.draw(&mut pass, vertex_count);
             }
@@ -591,6 +617,9 @@ impl SceneRenderer {
                         .map(|_| (&self.resources.fullbright, &self.resources.interior)),
                 ),
             );
+            if let Some(particles) = effects.particles {
+                particles.draw_models(&mut pass, &self.resources.particle_models);
+            }
             draw_batches(
                 preview,
                 &mut pass,
@@ -670,10 +699,16 @@ impl SceneRenderer {
                 StoreOp::Discard,
                 None,
             );
+            if self.no_fill {
+                pass.set_scissor_rect(0, 0, 0, 0);
+            }
             pipeline.draw(&mut pass, preview, cube, draws);
             if let Some(particles) = effects.particles {
                 particles.draw(&mut pass);
             }
+        }
+        if let Some(particles) = effects.particles {
+            particles.draw_mosaics(device, &mut encoder, color, camera);
         }
         if let Some(gamma) = gamma {
             gamma.draw(device, &mut encoder, &target.color, bloom);

@@ -70,6 +70,7 @@ fn queue_graph(guid: u64, key: Tgi, priority: i32, clip: Option<Tgi>) -> u32 {
                     flags: 1,
                     priority: 11,
                     speed: 1.5f32.to_bits(),
+                    links: vec![],
                 },
             );
         } else {

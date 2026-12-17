@@ -2,6 +2,7 @@
 
 use std::ffi::OsString;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::sync::{Arc, LazyLock, OnceLock, RwLock};
 
 const HKEY_LOCAL_MACHINE: isize = 0x8000_0002_u32 as i32 as isize;
 const RRF_RT_REG_SZ: u32 = 0x0000_0002;
@@ -9,6 +10,14 @@ const RRF_SUBKEY_WOW6432KEY: u32 = 0x0002_0000;
 
 #[link(name = "advapi32")]
 extern "system" {
+    fn RegOpenKeyExW(
+        key: isize,
+        path: *const u16,
+        options: u32,
+        access: u32,
+        result: *mut isize,
+    ) -> i32;
+    fn RegCloseKey(key: isize) -> i32;
     fn RegGetValueW(
         key: isize,
         subkey: *const u16,
@@ -25,6 +34,46 @@ fn wide(text: &str) -> Vec<u16> {
         .encode_wide()
         .chain([0])
         .collect()
+}
+
+/// Steam 1.67 checks the existence of the 32-bit registration subkey.
+/// The registration value itself is never queried.
+#[allow(unsafe_code)]
+pub(crate) fn valid_installation() -> i8 {
+    if !crate::device_config::state::config_flag("InstallationRequired", true) {
+        return 1;
+    }
+    let key = wide(r"SOFTWARE\Electronic Arts\Sims(Steam)\The Sims 3\ergc");
+    let mut opened = 0;
+    const READ_32: u32 = 0x20019 | 0x200;
+    // SAFETY: Key is terminated, output is writable, only close successful opens.
+    if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, key.as_ptr(), 0, READ_32, &mut opened) } != 0 {
+        return 0;
+    }
+    unsafe { RegCloseKey(opened) };
+    1
+}
+
+/// Reads one machine preference as stored by a 32-bit installer.
+#[allow(unsafe_code)]
+pub(crate) fn registry_dword(subkey: &str, value: &str) -> Option<u32> {
+    const RRF_RT_REG_DWORD: u32 = 0x10;
+    let (subkey, value) = (wide(subkey), wide(value));
+    let mut word = 0u32;
+    let mut bytes = 4;
+    // SAFETY: both strings are terminated. The output holds a DWORD.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            subkey.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6432KEY,
+            std::ptr::null_mut(),
+            std::ptr::from_mut(&mut word).cast(),
+            &mut bytes,
+        )
+    };
+    (status == 0 && bytes == 4).then_some(word)
 }
 
 /// Reads a string value from the 32-bit view of `HKEY_LOCAL_MACHINE`.
@@ -57,7 +106,7 @@ fn registry_string(subkey: &str, value: &str) -> Option<String> {
 }
 
 /// `OPENHOOD_LOCALE`, then the installer's `Locale` value, then `en-US`.
-pub(crate) fn configured() -> String {
+fn installed_locale() -> String {
     if let Some(locale) = std::env::var_os("OPENHOOD_LOCALE")
         .and_then(|value| value.into_string().ok())
         .filter(|value| !value.is_empty())
@@ -72,6 +121,67 @@ pub(crate) fn configured() -> String {
     .find_map(|key| registry_string(key, "Locale"))
     .filter(|value| !value.is_empty())
     .unwrap_or_else(|| "en-US".to_owned())
+}
+
+/// Readers retain a single locale and its tables for the whole lookup.
+/// A change does not wait for outstanding reads or hold a lock during VFS I/O.
+struct Service {
+    locale: String,
+    strings: OnceLock<LocalizedStrings>,
+}
+
+impl Service {
+    fn new(locale: String) -> Self {
+        Self {
+            locale,
+            strings: OnceLock::new(),
+        }
+    }
+
+    fn name(&self) -> String {
+        String::from_utf16_lossy(&service_locale(&self.locale))
+    }
+
+    fn strings(&self) -> Option<&LocalizedStrings> {
+        if let Some(loaded) = self.strings.get() {
+            return Some(loaded);
+        }
+        let vfs = crate::resources::player_vfs().ok()?;
+        Some(
+            self.strings
+                .get_or_init(|| LocalizedStrings::from_vfs(&self.name(), vfs)),
+        )
+    }
+
+    fn select(current: &mut Arc<Self>, requested: Option<&[u16]>) {
+        let requested = requested.map_or_else(|| "en-us".to_owned(), String::from_utf16_lossy);
+        if locale_index(&current.name()) != locale_index(&requested.to_ascii_lowercase()) {
+            *current = Arc::new(Self::new(String::from_utf16_lossy(&service_locale(
+                &requested,
+            ))));
+        }
+    }
+}
+
+static ACTIVE: LazyLock<RwLock<Arc<Service>>> =
+    LazyLock::new(|| RwLock::new(Arc::new(Service::new(installed_locale()))));
+
+fn active() -> Arc<Service> {
+    ACTIVE
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+pub(crate) fn configured() -> String {
+    active().locale.clone()
+}
+
+pub(crate) fn change_locale(locale: Option<Vec<u16>>) {
+    let mut active = ACTIVE
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    Service::select(&mut active, locale.as_deref());
 }
 
 /// `LocalizedStringService_GetLocale` returns up to five UTF-16 units of
@@ -224,10 +334,28 @@ pub(crate) fn string_key(name: &[u16]) -> u64 {
     })
 }
 
-fn load_strings() -> Option<LocalizedStrings> {
-    let locale = String::from_utf16_lossy(&service_locale(&configured()));
-    let vfs = crate::resources::player_vfs().ok()?;
-    Some(LocalizedStrings::from_vfs(&locale, vfs))
+/// In a localized resource key the type and group are hexadecimal. The instance
+/// can also be written as two words with eight digits after the apostrophe.
+pub(crate) fn key_instance(key: &str) -> Option<u64> {
+    fn hex(word: &str) -> Option<u64> {
+        let word = word.trim_ascii_start();
+        let word = word
+            .strip_prefix("0x")
+            .or_else(|| word.strip_prefix("0X"))
+            .unwrap_or(word);
+        u64::from_str_radix(word, 16).ok()
+    }
+    let (kind, rest) = key.split_once(':')?;
+    let (group, instance) = rest.split_once(':')?;
+    hex(kind)?;
+    hex(group)?;
+    let instance = instance.trim_ascii_start().split(' ').next()?;
+    if let Some((high, low)) = instance.split_once('\'') {
+        let high = u32::try_from(hex(high)?).ok()?;
+        let low = u32::try_from(hex(low)?).ok().filter(|_| low.len() == 8)?;
+        return Some(u64::from(high) << 32 | u64::from(low));
+    }
+    hex(instance)
 }
 
 impl LocalizedStrings {
@@ -262,18 +390,16 @@ const EMPTY_TABLE: [u8; 17] = [
     b'S', b'T', b'B', b'L', 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 ];
 
-fn strings() -> Option<&'static LocalizedStrings> {
-    static STRINGS: std::sync::OnceLock<Option<LocalizedStrings>> = std::sync::OnceLock::new();
-    STRINGS.get_or_init(load_strings).as_ref()
-}
-
 pub(crate) fn layout_string(key: u64) -> String {
-    strings().map_or_else(String::new, |strings| strings.layout_text(key))
+    active()
+        .strings()
+        .map_or_else(String::new, |strings| strings.layout_text(key))
 }
 
 /// `LocalizedStringService_GetLocalizedStringByUInt64`.
 pub(crate) fn localized_string(key: u64) -> *mut std::ffi::c_void {
-    let Some(strings) = strings() else {
+    let service = active();
+    let Some(strings) = service.strings() else {
         crate::saved_native_reader::record_initialization_stub(
             "LocalizedStringService_GetLocalizedStringByUInt64",
         );
@@ -282,10 +408,18 @@ pub(crate) fn localized_string(key: u64) -> *mut std::ffi::c_void {
     managed(&strings.text(key).encode_utf16().collect::<Vec<_>>())
 }
 
+/// A malformed UI resource key is distinct from a missing translation.
+pub(crate) fn localized_string_by_key(key: Option<Vec<u16>>) -> *mut std::ffi::c_void {
+    key.as_deref()
+        .and_then(|text| key_instance(&String::from_utf16_lossy(text)))
+        .map_or(std::ptr::null_mut(), localized_string)
+}
+
 /// `LocalizedStringService_GetLocalizedStringByString` hashes the supplied name
 /// before looking up the localized text.
 pub(crate) fn localized_string_by_name(name: &[u16]) -> *mut std::ffi::c_void {
-    let Some(strings) = strings() else {
+    let service = active();
+    let Some(strings) = service.strings() else {
         crate::saved_native_reader::record_initialization_stub(
             "LocalizedStringService_GetLocalizedStringByString",
         );
@@ -348,6 +482,39 @@ mod tests {
         let japanese = LocalizedStrings::new("ja-jp", &tables);
         assert_eq!(japanese.layout_text(1), "A\nB\u{a0}C©");
         assert_eq!(japanese.layout_text(2), "\nD\u{a0}(C)&amp;");
+    }
+
+    #[test]
+    fn resource_keys_resolve_instances_without_hashing_names() {
+        use super::key_instance;
+        let expected = Some(0x1234_5678_9abc_def0);
+        assert_eq!(key_instance("1:f:123456789abcdef0"), expected);
+        assert_eq!(key_instance("0xa:0:12345678'9AbCdef0 note"), expected);
+        assert_eq!(key_instance("1:0:123456789'9abcdef0"), None);
+        assert_eq!(key_instance("1:0:0'1"), None);
+        assert_eq!(key_instance("Ui/Example"), None);
+        assert!(super::localized_string_by_key(None).is_null());
+        assert!(super::localized_string_by_key(Some(vec![])).is_null());
+    }
+
+    #[test]
+    fn changing_language_replaces_tables_without_invalidating_existing_readers() {
+        use super::{Arc, Service};
+        let mut active = Arc::new(Service::new("ru-RU".to_owned()));
+        let reader = active.clone();
+        let ru = table(&[(1, "Текст")]);
+        active
+            .strings
+            .get_or_init(|| LocalizedStrings::new("ru-ru", [&ru]));
+        let request = |name: &str| name.encode_utf16().collect::<Vec<_>>();
+        Service::select(&mut active, Some(&request("RU-ru")));
+        assert!(Arc::ptr_eq(&active, &reader));
+        Service::select(&mut active, Some(&request("de-DE")));
+        assert_eq!(active.name(), "de-de");
+        assert!(active.strings.get().is_none());
+        assert_eq!(reader.strings().unwrap().text(1), "Текст");
+        Service::select(&mut active, None);
+        assert_eq!(active.name(), "en-us");
     }
 
     #[test]

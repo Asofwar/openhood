@@ -26,10 +26,12 @@ pub(crate) const AREA_ROUTING: u32 = 0x2;
 
 /// Placement properties of a single object-local outline.
 #[derive(Clone, Debug, PartialEq)]
-struct AreaShape {
-    points: Vec<[f32; 2]>,
-    level: i8,
+pub(crate) struct AreaShape {
+    pub(crate) points: Vec<[f32; 2]>,
+    pub(crate) level: i8,
+    pub(crate) bounds: [f32; 4],
     intersection: u32,
+    surface_type: u32,
     surface_attributes: u32,
 }
 
@@ -45,13 +47,20 @@ struct AreaList {
 /// Both lists of a footprint component after its resources were read.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct FootprintState {
+    /// Cloning rebuilds authored masks from the keys, even after a live edit.
+    pub(crate) resources: [Option<Tgi>; 2],
     pub(crate) registered: bool,
     pub(crate) angle: Option<f32>,
     lists: [AreaList; 2],
+    primary_present: bool,
     saved: [Vec<u32>; 2],
 }
 
 impl FootprintState {
+    #[cfg(native_stubs)]
+    pub(crate) fn area_states(&self) -> [Vec<u32>; 2] {
+        self.lists.each_ref().map(|list| list.states.clone())
+    }
     /// Joins saved flags with the placement areas of the first resource and
     /// the slot areas of the second. Returns `None` when a list cannot be matched.
     ///
@@ -83,7 +92,9 @@ impl FootprintState {
                     .map(|area| AreaShape {
                         points: area.points.clone(),
                         level: area.level_offset,
+                        bounds: area.bounds,
                         intersection: area.intersection,
+                        surface_type: area.surface_type,
                         surface_attributes: area.surface_attributes,
                     })
                     .collect(),
@@ -92,6 +103,8 @@ impl FootprintState {
         }
         Some(Self {
             registered: saved.registered,
+            resources: saved.resources,
+            primary_present: placement.is_some(),
             angle: saved.angle,
             lists,
             saved: kept,
@@ -204,6 +217,35 @@ impl FootprintState {
             .map(|(shape, _)| shape.points.as_slice())
     }
 
+    /// Only the primary placement list supplies hashes. Keep first occurrence
+    /// order and distinguish a missing resource from one with zero areas.
+    #[cfg(any(native_stubs, test))]
+    pub(crate) fn primary_names(&self) -> Option<Vec<u32>> {
+        if !self.primary_present {
+            return None;
+        }
+        let mut names = Vec::new();
+        for &name in &self.lists[0].names {
+            if !names.contains(&name) {
+                names.push(name)
+            }
+        }
+        Some(names)
+    }
+
+    /// Named queries combine both lists in order, even when the
+    /// corresponding flags are clear. An empty named polygon still counts.
+    #[cfg(native_stubs)]
+    pub(crate) fn named_areas(&self, name: u32) -> impl Iterator<Item = &AreaShape> {
+        self.lists.iter().flat_map(move |list| {
+            list.names
+                .iter()
+                .zip(&list.shapes)
+                .filter(move |(&key, _)| key == name)
+                .map(|(_, shape)| shape)
+        })
+    }
+
     /// The Sim fallback is used only when neither list contains an
     /// enabled placement area, regardless of registration or floor.
     #[cfg(native_stubs)]
@@ -232,6 +274,33 @@ impl FootprintState {
         any
     }
 
+    /// Removing a ground-level floor can expose terrain under any
+    /// placement area. Upstairs, every enabled placement area at the
+    /// affected offset must accept a surface other than the floor.
+    #[cfg(native_stubs)]
+    pub(crate) fn allows_floor_removal(&self, offset: Option<i32>) -> bool {
+        const ACTIVE: u32 = AREA_ENABLED | 1;
+        let mut any = false;
+        for list in &self.lists {
+            for (&flags, area) in list.states.iter().zip(&list.shapes) {
+                if flags & ACTIVE != ACTIVE {
+                    continue;
+                }
+                match offset {
+                    None if area.surface_type & 0x21 != 0 => return true,
+                    Some(level) if level == i32::from(area.level) => {
+                        if area.surface_type & 0x60 == 0 {
+                            return false;
+                        }
+                        any = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        any
+    }
+
     /// An intersection exemption on any active placement area applies
     /// to the owner's preliminary whole-tile check.
     #[cfg(native_stubs)]
@@ -242,6 +311,37 @@ impl FootprintState {
                 flags & ACTIVE_PLACEMENT == ACTIVE_PLACEMENT && shape.intersection & 4 != 0
             })
         })
+    }
+
+    /// Neighboring slots use all active placement polygons. Height is
+    /// checked at the two origins before iterating either component.
+    #[cfg(native_stubs)]
+    pub(crate) fn slot_obstacles(&self) -> impl Iterator<Item = &AreaShape> {
+        const ACTIVE: u32 = AREA_ENABLED | 1;
+        self.lists.iter().flat_map(|list| {
+            list.shapes
+                .iter()
+                .zip(&list.states)
+                .filter_map(|(shape, flags)| {
+                    (flags & ACTIVE == ACTIVE
+                        && shape.intersection & 4 == 0
+                        && !shape.points.is_empty())
+                    .then_some(shape)
+                })
+        })
+    }
+
+    #[cfg(native_stubs)]
+    pub(crate) fn placement_levels(&self, mask: u32) -> Vec<i8> {
+        let mut out = Vec::new();
+        for list in &self.lists {
+            for (area, &flags) in list.shapes.iter().zip(&list.states) {
+                if flags & mask == mask && !area.points.is_empty() && !out.contains(&area.level) {
+                    out.push(area.level)
+                }
+            }
+        }
+        out
     }
 
     /// Both lists are queried with all required bits in their current flags.
@@ -290,7 +390,7 @@ pub(crate) fn load_created(resources: [Option<Tgi>; 2]) -> anyhow::Result<Option
 }
 
 #[cfg(native_stubs)]
-fn read_resources(keys: [Option<Tgi>; 2]) -> anyhow::Result<[Option<Footprint>; 2]> {
+pub(crate) fn read_resources(keys: [Option<Tgi>; 2]) -> anyhow::Result<[Option<Footprint>; 2]> {
     use crate::{resources, save_resource_scope};
     use anyhow::{ensure, Context};
 
@@ -356,6 +456,43 @@ mod tests {
         }
     }
 
+    #[cfg(native_stubs)]
+    #[test]
+    fn removing_the_floor_needs_every_enabled_area_only_on_the_affected_upper_level() {
+        let mut a = area(1, 5);
+        a.surface_type = 0x40;
+        let mut b = area(2, 5);
+        b.surface_type = 1;
+        let mut c = area(3, 5);
+        c.level_offset = 1;
+        c.surface_attributes = 0x60;
+        let primary = resource(vec![a, b, c], vec![]);
+        let mut state = FootprintState::created([None; 2], [Some(&primary), None]).unwrap();
+        assert!(state.allows_floor_removal(None));
+        assert!(!state.allows_floor_removal(Some(0)));
+        assert!(!state.allows_floor_removal(Some(1)));
+        assert!(state.enable(2, false));
+        assert!(!state.allows_floor_removal(None));
+        assert!(state.allows_floor_removal(Some(0)));
+        assert!(!state.allows_floor_removal(Some(-1)));
+    }
+
+    #[test]
+    fn hashes_keep_the_primary_list_order_including_zero_and_disabled_areas() {
+        let primary = resource(
+            vec![area(10, 0), area(0, 1), area(10, 4), area(7, 0)],
+            vec![],
+        );
+        let slots = resource(vec![], vec![area(99, 0)]);
+        let make = |first: Option<&Footprint>| {
+            FootprintState::created([None; 2], [first, Some(&slots)])
+                .unwrap()
+                .primary_names()
+        };
+        assert_eq!(make(Some(&primary)), Some(vec![10, 0, 7]));
+        assert_eq!(make(Some(&slots)), Some(Vec::new()));
+        assert_eq!(make(None), None);
+    }
     #[test]
     fn placement_surface_checks_require_a_nonempty_set_of_current_areas() {
         let mut raised = area(1, 5);

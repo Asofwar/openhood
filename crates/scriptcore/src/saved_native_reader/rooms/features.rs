@@ -6,21 +6,26 @@ use anyhow::{ensure, Context, Result};
 use oh_dbpf::{Package, Tgi};
 use oh_formats::{lot, types};
 
-use super::{query, resource, Lot, Reader};
+use super::{query, resource, Lot, Reader, RoomGrid};
+use crate::saved_native_reader::puddles::TileRain;
 
 mod burns;
+pub(crate) mod leaves;
 #[cfg(test)]
 mod tests;
 
 pub(crate) use burns::frame;
 const PUDDLE: u8 = 1;
 const BURNT: u8 = 2;
+const LEAVES: u8 = 8;
+const RAIN: i32 = 4;
 type Point = [i32; 3];
 
 #[derive(Clone, Copy, Default)]
 struct Cell {
     flags: u8,
     coverage: u16,
+    leaves: u8,
 }
 
 pub(crate) struct Grid {
@@ -76,7 +81,14 @@ impl Grid {
                         if flags & BURNT != 0 {
                             grid.burns.restore(point);
                         }
-                        cells.insert(point, Cell { flags, coverage });
+                        cells.insert(
+                            point,
+                            Cell {
+                                flags,
+                                coverage,
+                                leaves: 0,
+                            },
+                        );
                     }
                 }
             }
@@ -123,6 +135,9 @@ impl Grid {
             if flags & PUDDLE != 0 {
                 cell.coverage = u16::MAX;
             }
+            if flags & LEAVES != 0 {
+                cell.leaves = 0;
+            }
             cell.flags &= !flags;
             if cell.flags == 0 {
                 cells.remove(&point);
@@ -141,6 +156,36 @@ impl Grid {
         self.contains(point)
             && (i32::from(cell.flags) & flags) == flags
             && (flags & i32::from(PUDDLE) == 0 || cell.coverage & mask != 0)
+    }
+
+    // One pair of little-endian words per LotLocation. The room belongs
+    // to sector one even when the other quarters are in different rooms.
+    fn tile_words(
+        &self,
+        rooms: &RoomGrid<'_>,
+        flags: i32,
+        mask: u16,
+        mut rain: impl FnMut([i32; 2]) -> Result<bool>,
+    ) -> Result<Vec<u32>> {
+        let mut words = Vec::new();
+        let [width, depth] = self.size;
+        for layer in 0..rooms.levels {
+            let level = self.levels[0] + layer as i32;
+            for x in 0..width {
+                for z in 0..depth {
+                    let stored = self.has([x as i32, z as i32, level], flags, mask);
+                    if !stored && flags & RAIN == 0 {
+                        continue;
+                    }
+                    let room = rooms.cell(layer, x, z).context("missing room cell")?[0];
+                    if stored || (room == 0 && rain([x as i32, z as i32])?) {
+                        words.push(x | (z << 16));
+                        words.push(u32::from(level as u16) | (u32::from(room) << 16));
+                    }
+                }
+            }
+        }
+        Ok(words)
     }
 
     fn mask(&self, point: Point) -> u16 {
@@ -183,6 +228,45 @@ pub(crate) fn has(id: u64, location: [u8; 12], flags: i32, mask: u16) -> i8 {
             mask,
         )))
     })
+}
+
+pub(crate) fn tiles(id: u64, definition: i32, flags: i32, mask: u16) -> *mut std::ffi::c_void {
+    tiles_to(id, definition, flags, mask, crate::slots::allocate_words)
+}
+
+pub(crate) fn tiles_to(
+    id: u64,
+    definition: i32,
+    flags: i32,
+    mask: u16,
+    write: super::arrays::Writer,
+) -> *mut std::ffi::c_void {
+    query(
+        "World_GetTilesWithFloorFeaturesImpl",
+        id,
+        |reader, package| {
+            let sea = reader
+                .routing
+                .as_ref()
+                .and_then(|routing| routing.sea_level);
+            let grid = mounted(reader, package, id)?;
+            let weather = if flags & RAIN != 0 {
+                TileRain::mounted(package, id, sea)?
+            } else {
+                None
+            };
+            if grid.cells.is_none() && weather.is_none() {
+                return Ok(std::ptr::null_mut());
+            }
+            let bytes = Lot::read(package, id)?.grid(definition)?;
+            let rooms = lot::room_grid::parse(&bytes)?;
+            let words = grid.tile_words(&rooms, flags, mask, |xz| match &weather {
+                Some(rain) => rain.at_corner(xz),
+                None => Ok(false),
+            })?;
+            write(&words)
+        },
+    )
 }
 
 // The PC accessor reads puddle coverage regardless of the requested feature.

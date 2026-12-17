@@ -18,6 +18,36 @@ public static class UiEventBridgeTests
     }
 
     private static readonly Type Bridge = typeof(BootTrace).Assembly.GetType("OpenHood.Compat.UiEventBridge", true);
+    private delegate Position GetPosition();
+
+    private static void CheckGetter()
+    {
+        int calls = 0;
+        GetPosition get = delegate { ++calls; return new Position { X = 4, Y = 7 }; };
+        IntPtr pointer = Marshal.GetIUnknownForObject(get);
+        IntPtr token;
+        try
+        {
+            token = (IntPtr)Invoke("RetainProperties", pointer, IntPtr.Zero);
+        }
+        finally
+        {
+            Marshal.Release(pointer);
+        }
+        try
+        {
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            if ((int)Invoke("ReadProperty", token, 41u, 52u, (ushort)17) != 1 || calls != 1)
+                throw new InvalidOperationException("The UI getter did not run once.");
+        }
+        finally
+        {
+            Invoke("ReleaseProperties", token);
+        }
+        if (OpaqueReferenceMarshaler.GetInstance(null).MarshalNativeToManaged(token) != null)
+            throw new InvalidOperationException("Released UI getter is still rooted.");
+    }
 
     private static object Invoke(string name, params object[] args)
     {
@@ -87,9 +117,49 @@ public static class UiEventBridgeTests
         }
     }
 
+    private static void CheckRegistration()
+    {
+        uint closed = 0;
+        int swaps = 0;
+        IntPtr table = Marshal.AllocCoTaskMem(7 * IntPtr.Size);
+        try
+        {
+            for (int i = 0; i < 7; ++i)
+                Marshal.WriteIntPtr(table, i * IntPtr.Size, IntPtr.Zero);
+            IntPtr proxy = Marshal.GetIUnknownForObject(new Action<uint>(value => closed = value));
+            try
+            {
+                Marshal.WriteIntPtr(table, 3 * IntPtr.Size, proxy);
+                if ((int)Invoke("InstallCallbacks", table) != 1)
+                    throw new InvalidOperationException("Failed to register UI callbacks.");
+            }
+            finally { Marshal.Release(proxy); }
+            if ((int)Invoke("Notify", 3, 42u, IntPtr.Zero, 0) != 1 || closed != 42)
+                throw new InvalidOperationException("Missing window close callback.");
+            Marshal.WriteIntPtr(table, 3 * IntPtr.Size, IntPtr.Zero);
+            if ((int)Invoke("InstallCallbacks", table) != 1
+                || (int)Invoke("Notify", 3, 73u, IntPtr.Zero, 0) != 0 || closed != 42)
+                throw new InvalidOperationException("Closing a window called a stale callback.");
+
+            proxy = Marshal.GetIUnknownForObject(new Action(() => ++swaps));
+            try
+            {
+                if ((int)Invoke("RetainAction", 0u, proxy, 0UL) != 1)
+                    throw new InvalidOperationException("Failed to retain the load screen action.");
+            }
+            finally { Marshal.Release(proxy); }
+            if ((int)Invoke("Notify", 7, 0u, IntPtr.Zero, 0) != 1
+                || (int)Invoke("Notify", 7, 0u, IntPtr.Zero, 0) != 0 || swaps != 1)
+                throw new InvalidOperationException("Load screen callback must run exactly once.");
+        }
+        finally { Marshal.FreeCoTaskMem(table); }
+    }
+
     public static int Main()
     {
         CheckDispatch();
+        CheckRegistration();
+        CheckGetter();
         bool flag = false;
         sbyte narrow = 0;
         short medium = 0;

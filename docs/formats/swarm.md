@@ -32,7 +32,7 @@ row 4778. The emitter references the original image
 `00B2D882:00000000:794456948D5D8EF7` in FullBuild2. The asset loader
 decodes that image through the normal DDS path and retains its alpha
 and the original draw flags. The visual graph reader resolves particle,
-sound, nested visual, metaparticle, sequence and ribbon commands. Rows of every
+sound, nested visual, metaparticle, sequence, model, ribbon and beam commands. Rows of every
 other section are typed by the component reader below, but the graph
 does not use them yet.
 Non-image draw formats require further support.
@@ -178,7 +178,14 @@ particle owns a running child visual.
   heavy drag use one trapezoidal step. Other rows use substeps of at most
   1/15 s: position, walks (re-drawn when their timers run out), global
   force, attractor pull from the strength curve, and drag. The attractor
-  kills a particle inside its kill range.
+  kills a particle inside its kill range. Flag bit 25 guides the particle
+  from its current position and velocity to the next point on a cubic
+  Hermite arc. When the target exceeds the reset speed times the remaining
+  interval the particle age returns to the previous point's time.
+  After the last timed point motion continues under the ordinary forces.
+  Bit 26 samples the path directly by age and takes precedence over bit 25.
+  Parameter 14 supplies a replacement path. Otherwise each particle uses
+  the path of the state in which it was born.
 - **Child visuals.** Each child is placed at its
   particle position. It is scaled by the size curve, the particle
   variation and the size parameter. Alignment 0 turns it about local up
@@ -340,7 +347,7 @@ Steam 1.67.2 library all 30 669 rows of the 14 sections are read this way:
 | 12 | Fast particle | 1 | 0 |
 | 13 | Distribute | 1 | 1 |
 | 14 | Ribbon | 2 | 120 |
-| 15 | Sprite | 2 | 9 |
+| 15 | Beam (Sprite in the reader) | 2 | 9 |
 
 Kind 10 does not occur. Byte order follows the general rule: integers,
 scalars and scalar curves are big-endian; vectors, ranges, bounding boxes,
@@ -395,7 +402,13 @@ Kind-specific content:
   16-bit cubemap reference.
 - Model (8): flags, model instance, size, color, alpha, a list of animated
   channels (length range, curve, curve variation, speed scale, channel and
-  mode bytes), material instance and override set.
+  mode bytes), material instance and override set. A visual command of this
+  type attaches one model to its transform without a particle emitter.
+  The six installed rows have no animation channels or separate material.
+  Each occurrence has independent size, tint, opacity and model overrides.
+  The frame visitor supplies the model key and transform to the same MODL
+  consumer as model particles. The renderer still requires its supported
+  ParticleAnim material and skips absent keys.
 - Screen (9): mode, flags, color, strength and distance curves, lifetime,
   delay, falloff, distance base, texture, filter passes (kind, destination,
   source and a byte parameter list), temporary buffers (screen ratio and
@@ -419,10 +432,14 @@ Kind-specific content:
   start- and end-edge alpha, segment count and length, draw reference, UV
   tiling, two slip speeds, UV repeat (version 2; one before), directional
   force, wind, gravity, emit-color and force map IDs and map repulsion.
-- Sprite (15): field meanings are not established. The row holds flags,
-  two words, a float, a 16-bit value, a scalar, color and second scalar
-  curve, three floats, two vectors, sixteen floats, a draw reference and a
-  final byte. OpenHood keeps them under neutral names.
+- Beam (15) contains flags, two subdivision words, the cycle length and a
+  16-bit cycle count. Width, RGB and opacity curves are followed by texture
+  scroll, repeats and two fade rates. These four big-endian floats precede
+  two little-endian endpoint vectors. Fifteen big-endian floats include
+  tangent angles and lengths, angular motion and noise controls. A draw
+  reference and the texture override selector finish the row. The runtime
+  generates a camera-facing strip along a cubic Hermite curve. Its endpoints
+  can be updated independently while the visual plays.
 
 Field names and order were checked against the independent parser cited
 above and against the installed library. Synthetic tests cover every kind,

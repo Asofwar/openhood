@@ -27,6 +27,7 @@ pub(crate) struct Capture {
     pub(crate) saved: bool,
     pub(crate) live: bool,
     pub(crate) seed: Option<u32>,
+    pub(crate) generate_thumbnails: Option<String>,
 }
 
 pub(crate) fn run(
@@ -86,6 +87,11 @@ pub(crate) fn run(
     } else {
         command.env_remove("OPENHOOD_BOOT_RANDOM_SEED");
     }
+    if let Some(selection) = capture.generate_thumbnails.as_deref() {
+        command.env("OPENHOOD_BOOT_GENERATE_THUMBNAILS", selection);
+    } else {
+        command.env_remove("OPENHOOD_BOOT_GENERATE_THUMBNAILS");
+    }
     if let Some(world) = world {
         command.env("OPENHOOD_BOOT_WORLD", world);
     } else {
@@ -143,13 +149,7 @@ pub(crate) fn run(
         let _ = child.wait();
     }
     let stop = stopped?;
-    let recording = if matches!(stop, Stop::Exited(status) if status.success()) {
-        recorder
-            .map(|mut recorder| recorder.finish(&saved_profile_path))
-            .transpose()
-    } else {
-        Ok(None)
-    };
+    let recording = finish_recording(recorder, stop, &saved_profile_path);
 
     let stage = last_stage(&mut stdout)?;
     let diagnostic = diagnostic_tail(&mut stderr)?;
@@ -172,6 +172,10 @@ pub(crate) fn run(
         writeln!(report, "\nNo completed 50-hour profiling window.")?;
     }
     match &recording {
+        Ok(Some(())) if !stop.succeeded() => writeln!(
+            report,
+            "\nTracy saved an incomplete session (profile.tracy, partial-cpu.csv). This is diagnostic data only."
+        )?,
         Ok(Some(())) => writeln!(
             report,
             "\nTracy capture and exports verified (profile.tracy, cpu.csv, cpu-timeline.csv)."
@@ -214,9 +218,12 @@ pub(crate) fn run(
         println!("Native trace: {}", trace_path.display());
     }
     summary?;
-    recording.with_context(|| format!("verify Tracy recording, see {}", report_path.display()))?;
-    if (capture.saved || capture.live) && !matches!(stop, Stop::Exited(status) if status.success())
-    {
+    if let Stop::Exited(status) = stop {
+        if let Some(code) = crate::automation_exit::requested(stage.as_deref(), status.code()) {
+            return Err(code.into());
+        }
+    }
+    if (capture.saved || capture.live) && !stop.succeeded() {
         let detail = diagnostic
             .lines()
             .find(|line| line.starts_with("Could not restore the selected save: "))
@@ -224,6 +231,7 @@ pub(crate) fn run(
             .unwrap_or(&outcome);
         anyhow::bail!("{detail}\nReport: {}", report_path.display());
     }
+    recording.with_context(|| format!("verify Tracy recording, see {}", report_path.display()))?;
     if capture.saved {
         ensure!(
             saved_profile_path.is_file(),
@@ -244,7 +252,7 @@ pub(crate) fn run(
         println!("Process memory: {}", memory_path.display());
     }
     ensure!(
-        save.is_none() || matches!(stop, Stop::Exited(status) if status.success()),
+        save.is_none() || stop.succeeded(),
         "managed save boot failed. See {}",
         report_path.display()
     );
@@ -275,10 +283,30 @@ fn resolve_save_directory(path: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
+fn finish_recording(
+    recorder: Option<tracy::Recorder>,
+    stop: Stop,
+    saved_profile_path: &Path,
+) -> Result<Option<()>> {
+    // A stopped producer can still have a collector writing the trace.
+    // Let it finish before Drop reaps the process, even on a timeout.
+    let profile = stop.succeeded().then_some(saved_profile_path);
+    recorder
+        .filter(|recorder| profile.is_some() || recorder.started())
+        .map(|mut recorder| recorder.finish(profile))
+        .transpose()
+}
+
 #[derive(Clone, Copy)]
 enum Stop {
     Exited(ExitStatus),
     TimedOut,
+}
+
+impl Stop {
+    fn succeeded(self) -> bool {
+        matches!(self, Self::Exited(status) if status.success())
+    }
 }
 
 fn wait_for_child(

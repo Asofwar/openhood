@@ -1,0 +1,318 @@
+//! Staged, keyed edits of the lot's structure. This keeps the graph, tile
+//! grids and their key ordinals in one snapshot throughout undo and redo.
+
+mod floors;
+mod roof;
+mod rooms;
+mod stairs;
+mod walls;
+
+use super::{Reader, READERS};
+use crate::save_resource_scope;
+use anyhow::{ensure, Context, Result};
+use oh_dbpf::{Package, Tgi};
+use oh_formats::{lot, lot_routing::LotPlacement, types};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
+
+fn bytes(package: &Package, key: Tgi) -> Result<Option<Vec<u8>>> {
+    package
+        .entries()
+        .iter()
+        .find(|item| item.tgi == key && item.has_stream())
+        .map(|item| package.read(item).map(|data| data.into_owned()))
+        .transpose()
+        .map_err(Into::into)
+}
+
+struct Stream {
+    key: Tgi,
+    before: Option<Vec<u8>>,
+    after: Vec<u8>,
+}
+
+pub(super) struct Change {
+    pub(super) lot: u64,
+    roof_tool: bool,
+    stair: Option<stairs::Path>,
+    streams: Vec<Stream>,
+    rooms: BTreeSet<i32>,
+}
+
+impl Change {
+    pub(super) fn touches(&self, type_id: u32) -> bool {
+        self.streams.iter().any(|item| item.key.type_id == type_id)
+    }
+
+    pub(super) fn apply(&self, reader: &mut Reader, redo: bool) -> Result<()> {
+        ensure!(
+            reader.lot_ids.contains(&self.lot),
+            "structure outside current world"
+        );
+        let package = save_resource_scope::active_package()?.context("missing lot package")?;
+        let mut edited = BTreeSet::new();
+        let mut data = Vec::with_capacity(self.streams.len());
+        let mut roof = self.roof_tool.then_some(false);
+        for item in &self.streams {
+            let expected = if redo {
+                item.before.as_deref()
+            } else {
+                Some(item.after.as_slice())
+            };
+            ensure!(
+                bytes(&package, item.key)?.as_deref() == expected,
+                "stale lot structure"
+            );
+            edited.insert(item.key);
+            if item.key.type_id == types::LOT_ROOF {
+                let previous = item.before.as_deref().map(lot::parse_roof).transpose()?;
+                let previous_count = previous.map_or(0, |roof| roof.pieces.len());
+                let next_count = lot::parse_roof(&item.after)?.pieces.len();
+                let (from, to) = if redo {
+                    (previous_count, next_count)
+                } else {
+                    (next_count, previous_count)
+                };
+                roof = Some(from != 0 && to == 0);
+            }
+            data.push((
+                item.key,
+                if redo {
+                    Some(item.after.clone())
+                } else {
+                    item.before.clone()
+                },
+            ));
+        }
+        let next = package.with_overlay(data)?;
+        save_resource_scope::install_lot(&package, next, &edited, || {
+            if let Some(stair) = &self.stair {
+                stair.update(reader, self.lot, redo)?;
+            }
+            Some(())
+        })
+        .context("concurrent lot edit")?;
+        if let Some(removed) = roof {
+            crate::saved_native_reader::roofs::invalidate(reader, self.lot, removed);
+        }
+        reader.routes.cache = Default::default();
+        reader.terrain_surfaces = Default::default();
+        for &room in &self.rooms {
+            reader.portal_edits.mark_room(self.lot, room);
+        }
+        reader.query_revision = reader.query_revision.wrapping_add(1);
+        Ok(())
+    }
+
+    pub(super) fn publish(&self, redo: bool) -> Result<()> {
+        let mut readers = READERS
+            .lock()
+            .map_err(|_| anyhow::anyhow!("reader unavailable"))?;
+        self.apply(readers.active.as_mut().context("missing reader")?, redo)
+    }
+}
+
+pub(crate) fn submit_roof(previous: &Arc<Package>, lot: u64, edits: Vec<(Tgi, Vec<u8>)>) -> bool {
+    if !crate::user_tools::running()
+        || super::lot() != Some(lot)
+        || !super::play_mode().is_some_and(crate::user_tools::PlayMode::editor)
+    {
+        return false;
+    }
+    let mut changed = BTreeSet::new();
+    let mut streams = Vec::new();
+    for (key, after) in edits {
+        if key.instance != lot || !changed.insert(key) {
+            return false;
+        }
+        let Ok(before) = bytes(previous, key) else {
+            return false;
+        };
+        if before.as_ref() != Some(&after) {
+            streams.push(Stream { key, before, after });
+        }
+    }
+    !streams.is_empty()
+        && super::history::structure(Change {
+            lot,
+            roof_tool: true,
+            stair: None,
+            streams,
+            rooms: BTreeSet::new(),
+        })
+}
+
+pub(super) struct Workspace {
+    lot: u64,
+    roof_tool: bool,
+    stair: Option<stairs::Path>,
+    package: Arc<Package>,
+    pub(super) plot: LotPlacement,
+    pub(super) size: [u32; 2],
+    pub(super) levels: [i32; 2],
+    heights: Vec<u8>,
+    keys: BTreeMap<Tgi, u16>,
+    key_data: Vec<u8>,
+    old_count: usize,
+    key_additions: Vec<(Tgi, u16)>,
+    streams: BTreeMap<Tgi, Vec<u8>>,
+    rooms: BTreeSet<i32>,
+    walls: Vec<walls::Segment>,
+    floor_palette: Option<floors::Palette>,
+}
+
+impl Workspace {
+    pub(super) fn open(id: u64) -> Result<Self> {
+        let package = save_resource_scope::active_package()?.context("missing save")?;
+        let plot = READERS
+            .lock()
+            .ok()
+            .and_then(|readers| {
+                readers
+                    .active
+                    .as_ref()?
+                    .routing
+                    .as_ref()?
+                    .lots
+                    .iter()
+                    .find(|lot| lot.id() == id)
+                    .copied()
+            })
+            .context("missing active lot transform")?;
+        let key = |type_id| Tgi {
+            type_id,
+            group: 0,
+            instance: id,
+        };
+        let raw = bytes(&package, key(types::LDES))?.context("missing lot descriptor")?;
+        let desc = lot::parse_description(&raw)?;
+        ensure!(desc.build_buy_enabled, "lot does not permit build/buy");
+        let heights =
+            bytes(&package, lot::floors::height_grid_key(id))?.context("missing elevations")?;
+        let dims = lot::floors::HeightGrid::parse(&heights)?.dimensions();
+        ensure!(
+            [dims[0] - 1, dims[1] - 1] == desc.dimensions,
+            "misaligned elevation grid"
+        );
+        let key_data = bytes(&package, key(types::LOT_KEYS))?.context("missing lot key table")?;
+        let table = lot::parse_key_table(&key_data)?;
+        let old_count = table.keys.len();
+        let keys = table
+            .keys
+            .into_iter()
+            .map(|(index, key)| (key, index))
+            .collect();
+        Ok(Self {
+            lot: id,
+            roof_tool: false,
+            stair: None,
+            package,
+            plot,
+            size: desc.dimensions,
+            levels: desc.level_range,
+            heights,
+            keys,
+            key_data,
+            old_count,
+            key_additions: Vec::new(),
+            streams: BTreeMap::new(),
+            rooms: BTreeSet::new(),
+            walls: Vec::new(),
+            floor_palette: None,
+        })
+    }
+
+    fn key(&self, type_id: u32, group: u32) -> Tgi {
+        Tgi {
+            type_id,
+            group,
+            instance: self.lot,
+        }
+    }
+
+    fn ordinal(&mut self, key: Tgi) -> Result<u16> {
+        if let Some(&id) = self.keys.get(&key) {
+            return Ok(id);
+        }
+        let occupied = lot::parse_key_table(&self.key_data)?.keys;
+        // Zero is the absence sentinel for several style fields. Keep any
+        // authored mapping intact, but never allocate zero for a new product.
+        let next = (1..u16::MAX)
+            .find(|n| !occupied.contains_key(n) && !self.key_additions.iter().any(|(_, i)| i == n))
+            .context("lot key table full")?;
+        self.key_additions.push((key, next));
+        self.keys.insert(key, next);
+        Ok(next)
+    }
+
+    pub(super) fn layer(&self, level: i32) -> Result<u32> {
+        ensure!(
+            (self.levels[0]..=self.levels[1]).contains(&level),
+            "level outside lot"
+        );
+        Ok(u32::try_from(i64::from(level) - i64::from(self.levels[0]))?)
+    }
+
+    pub(super) fn point(&self, [x, z]: [f32; 2], level: i32) -> Result<[f32; 3]> {
+        let height = lot::floors::HeightGrid::parse(&self.heights)?
+            .height([x, z], self.layer(level)?)
+            .context("point outside elevation grid")? as f32;
+        Ok(self.plot.local_to_world([x, height, z]))
+    }
+
+    pub(super) fn level_at(&self, point: [f32; 3]) -> Result<i32> {
+        let at = self.plot.world_to_local(point);
+        lot::floors::HeightGrid::parse(&self.heights)?
+            .level_at(at, self.levels[0], None)
+            .context("point outside lot levels")
+    }
+
+    fn stream(&mut self, key: Tgi) -> Result<&mut Vec<u8>> {
+        if let std::collections::btree_map::Entry::Vacant(entry) = self.streams.entry(key) {
+            entry.insert(bytes(&self.package, key)?.context("missing lot stream")?);
+        }
+        self.streams
+            .get_mut(&key)
+            .context("missing staged resource")
+    }
+
+    pub(super) fn finish(mut self) -> Result<Option<Change>> {
+        if !self.walls.is_empty() {
+            self.finish_walls()?;
+        }
+        if let Some(palette) = self.floor_palette.take() {
+            palette.write(&mut self)?;
+        }
+        if !self.key_additions.is_empty() {
+            let key = self.key(types::LOT_KEYS, 0);
+            let mut table = self.key_data;
+            let count = u32::try_from(self.old_count + self.key_additions.len())?;
+            table[3..7].copy_from_slice(&count.to_le_bytes());
+            let tail = table.split_off(7 + 18 * self.old_count);
+            for (asset, index) in self.key_additions {
+                table.extend(asset.type_id.to_le_bytes());
+                table.extend(asset.group.to_le_bytes());
+                table.extend(asset.instance.to_le_bytes());
+                table.extend(index.to_le_bytes());
+            }
+            table.extend(tail);
+            self.streams.insert(key, table);
+        }
+        let mut streams = Vec::new();
+        for (key, after) in self.streams {
+            let before = bytes(&self.package, key)?;
+            if before.as_ref() != Some(&after) {
+                streams.push(Stream { key, before, after });
+            }
+        }
+        Ok((!streams.is_empty()).then_some(Change {
+            lot: self.lot,
+            roof_tool: self.roof_tool,
+            stair: self.stair,
+            streams,
+            rooms: self.rooms,
+        }))
+    }
+}

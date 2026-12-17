@@ -1,6 +1,9 @@
 use oh_dbpf::Tgi;
 
 use crate::{rcol, types};
+pub mod build;
+mod design_resource;
+pub use design_resource::{design_resource, encode_design_resource};
 
 /// A malformed object catalog record or model link.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -20,9 +23,12 @@ pub struct Material {
 }
 
 /// Catalog properties read from an OBJD record.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Object {
     pub name_key: u64,
+    pub description_key: u64,
+    /// Inline UTF-16 description used by products without a localized key.
+    pub description: Vec<u16>,
     pub internal_name: String,
     /// The version 0x16 instance name, read before the common block; empty
     /// in older records. TS3W keeps it apart from the internal name.
@@ -30,6 +36,16 @@ pub struct Object {
     pub price: f32,
     /// Full BuildBuyProduct fire type from the common catalog block.
     pub fire_type: u32,
+    pub environment_score: f32,
+    pub catalog_status: u8,
+    pub stealable: bool,
+    pub repossessable: bool,
+    pub sort_priority: i32,
+    pub product_set: u32,
+    pub visible_in_world_builder: bool,
+    pub levels: u32,
+    pub build: Option<build::BuildFields>,
+    pub finish: Option<FinishProduct>,
     pub show_in_catalog: bool,
     /// Instance of the catalog thumbnail override, if the record specifies one.
     pub thumbnail_instance: Option<u64>,
@@ -41,8 +57,12 @@ pub struct Object {
     pub room_categories: u32,
     /// First 64-bit mask after the room and function categories.
     pub first_subcategories: u64,
+    /// The second function mask is absent before OBJD version 0x1c.
+    pub second_subcategories: u64,
     pub build_categories: u32,
     pub model_link: Option<Tgi>,
+    /// Alternate OBJD used to select a diagonal product's model.
+    pub diagonal_product: Option<Tgi>,
     /// Building surface affected when the object leaves or reaches a spatial configuration.
     pub cutout: Option<Cutout>,
     /// Name hash of the ambient emitter type the object registers with the
@@ -52,6 +72,8 @@ pub struct Object {
     /// The sole nonzero SpeedTree key in the catalog record, if present.
     pub speedtree: Option<Tgi>,
     pub materials: Vec<Material>,
+    /// Stable ids in material order, available without decoding payloads.
+    pub preset_ids: Vec<u32>,
     pub wall_cutouts: Vec<DirectedWallCutout>,
     /// Wall placement word: the fourth u32 from the end of the placement block after the
     /// OBJK index (word 1 of 5 before version `0x1A`, word 2 of 6 from it).
@@ -76,6 +98,75 @@ pub const FENCE_GATE: u32 = 0x1000;
 pub enum Cutout {
     Wall,
     Floor,
+}
+
+/// A textured opening in a floor, located relative to the owner's Location.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FloorCutout {
+    pub mask: Option<Tgi>,
+    pub storey: i32,
+    pub size: [f32; 2],
+    pub offset: [f32; 2],
+}
+
+/// Reads the rectangle and mask without interpreting unrelated object presets.
+pub fn floor_cutout(data: &[u8]) -> Result<Option<FloorCutout>, Error> {
+    let (product, version, mut body) = catalog_parts(data, false)?;
+    if product.object_flags & (1 << 25) == 0 || version < 0x17 {
+        return Ok(None);
+    }
+    let (_, _, keys) = keyed(data, false)?;
+    body.skip(4)?;
+    let mask = lookup(&keys, body.count()?)?;
+    floor_rect(version, mask, body).map(Some)
+}
+
+fn floor_rect(version: u32, mask: Option<Tgi>, mut body: Reader<'_>) -> Result<FloorCutout, Error> {
+    let storey = body.word()? as i32;
+    let length = f32::from_bits(body.word()?);
+    let width = if version >= 0x20 {
+        f32::from_bits(body.word()?)
+    } else {
+        length
+    };
+    let size = [length, width];
+    let offset = if version >= 0x21 {
+        [f32::from_bits(body.word()?), f32::from_bits(body.word()?)]
+    } else {
+        [0.; 2]
+    };
+    if !size.into_iter().all(|x| x.is_finite() && x > 0.) || !offset.into_iter().all(f32::is_finite)
+    {
+        return Err(Error::Invalid("floor cutout bounds"));
+    }
+    Ok(FloorCutout {
+        mask,
+        storey,
+        size,
+        offset,
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn floor_mask_size_and_offset_follow_catalog_version() {
+    let bytes: Vec<_> = [
+        1u32,
+        3f32.to_bits(),
+        4f32.to_bits(),
+        (-1f32).to_bits(),
+        2f32.to_bits(),
+    ]
+    .into_iter()
+    .flat_map(u32::to_le_bytes)
+    .collect();
+    let square = floor_rect(26, None, Reader(&bytes[..8])).unwrap();
+    assert_eq!(square.size, [3., 3.]);
+    assert_eq!(square.offset, [0.; 2]);
+    let rect = floor_rect(33, None, Reader(&bytes)).unwrap();
+    assert_eq!(rect.size, [3., 4.]);
+    assert_eq!(rect.offset, [-1., 2.]);
+    assert!(floor_rect(33, None, Reader(&bytes[..12])).is_err());
 }
 
 /// One directed wall cutout segment in catalog coordinates.
@@ -196,12 +287,285 @@ pub fn catalog_blocks_water(data: &[u8]) -> Result<bool, Error> {
         && object.first_subcategories & EXCLUDED == 0)
 }
 
+/// Product icon and counted effect rows following the two catalog sound names.
+#[derive(Debug, Default)]
+pub struct Moodlets<'a> {
+    /// First 32-bit selector, or zero on pre-0x13 products.
+    pub icon: u32,
+    /// Second 32-bit selector.
+    pub degree: u32,
+    rows: &'a [u8],
+}
+
+impl Moodlets<'_> {
+    /// Ordered [text ID, raw value] pairs up to the first empty ID.
+    pub fn effects(&self) -> impl Iterator<Item = [u32; 2]> + '_ {
+        self.rows
+            .chunks_exact(8)
+            .map(|row| {
+                std::array::from_fn(|column| {
+                    u32::from_le_bytes(std::array::from_fn(|i| row[4 * column + i]))
+                })
+            })
+            .take_while(|pair| pair[0] != 0)
+    }
+}
+
+fn after_sounds(data: &[u8]) -> Result<Reader<'_>, Error> {
+    let mut body = placement_tail(data)?.1;
+    body.skip(4)?;
+    body.catalog_string()?;
+    body.catalog_string()?;
+    Ok(body)
+}
+
+fn read_moodlets<'a>(body: &mut Reader<'a>) -> Result<Moodlets<'a>, Error> {
+    let icon = body.word()?;
+    let degree = body.word()?;
+    let size = body.count()?.checked_mul(8).ok_or(Error::Truncated)?;
+    Ok(Moodlets {
+        icon,
+        degree,
+        rows: body.take(size)?,
+    })
+}
+
+/// Read the optional 0x13 product extension without copying its effect rows.
+pub fn moodlets(data: &[u8]) -> Result<Moodlets<'_>, Error> {
+    if Reader(data).word()? < 0x13 {
+        catalog_entry(data)?;
+        return Ok(Moodlets::default());
+    }
+    read_moodlets(&mut after_sounds(data)?)
+}
+
+/// Replacement object used when a catalog product cannot be imported.
+pub fn fallback_object(data: &[u8]) -> Result<Option<Tgi>, Error> {
+    let (version, _, keys) = keyed(data, false)?;
+    if version < 0x12 {
+        return Ok(None);
+    }
+    let mut body = after_sounds(data)?;
+    if version >= 0x13 {
+        read_moodlets(&mut body)?;
+    }
+    lookup(&keys, body.count()?)
+}
+
+/// The containment mask is serialized after optional cutout, shell and
+/// blueprint fields. Prefix-only queries do not need this part of the record.
+pub fn slot_placement_flags(data: &[u8]) -> Result<u32, Error> {
+    placement_tail(data)?.1.word()
+}
+
+/// Object event suffixes after the placement mask. Pattern channels may
+/// replace the generic surface unless the product fixes it explicitly.
+#[derive(Debug, Eq, PartialEq)]
+pub struct SoundTypes {
+    pub surface: String,
+    pub source: String,
+    pub fixed: bool,
+}
+
+pub fn sound_types(data: &[u8]) -> Result<SoundTypes, Error> {
+    let (flags, mut body) = placement_tail(data)?;
+    body.skip(4)?;
+    Ok(SoundTypes {
+        surface: body.catalog_string()?,
+        source: body.catalog_string()?,
+        fixed: flags & (1 << 22) != 0,
+    })
+}
+
+/// Template references in a standalone object design.
+pub fn design_inputs(data: &[u8]) -> Result<Material, Error> {
+    parse_material(Reader(design_resource::payload(data)?))
+}
+
+fn placement_tail(data: &[u8]) -> Result<(u32, Reader<'_>), Error> {
+    let (product, version, mut body) = catalog_parts(data, false)?;
+    body.skip(4)?; // cutout texture
+    if version >= 0x17 {
+        body.skip(12)?; // floor texture, storey and length
+        if version >= 0x20 {
+            body.skip(4)?;
+        } // width
+        if version >= 0x21 {
+            body.skip(8)?;
+        } // horizontal offsets
+    }
+    if version >= 0x18 {
+        let hashes = body.count()?;
+        body.skip(hashes.checked_mul(4).ok_or(Error::Truncated)?)?;
+    }
+    for since in [0x19, 0x1b, 0x1d, 0x1e] {
+        if version >= since {
+            body.skip(4)?;
+        }
+    }
+    if version >= 0x1f {
+        body.skip(16)?;
+    } // blueprint icon bounds
+    Ok((product.object_flags, body))
+}
+
 fn parse_catalog(data: &[u8], decode_presets: bool) -> Result<Object, Error> {
+    catalog_parts(data, decode_presets).map(|(object, _, _)| object)
+}
+
+/// Extra order fields follow the stable preset id in a floor or wall finish.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FinishPreset {
+    pub subsort: u32,
+    pub group: u32,
+    pub order: u32,
+}
+#[derive(Debug, Default)]
+pub struct FinishProduct {
+    pub kind: u32,
+    pub category: u32,
+    pub presets: Vec<FinishPreset>,
+}
+
+fn finish_preset<'a>(
+    body: &mut Reader<'a>,
+    version: u32,
+) -> Result<(u32, Reader<'a>, FinishPreset), Error> {
+    let (id, data) = read_preset(body, version >= 11)?;
+    let subsort = if version >= 10 { body.word()? } else { 0 };
+    let (group, order) = if version >= 12 {
+        (body.word()?, body.word()?)
+    } else {
+        (0, 0)
+    };
+    Ok((
+        id,
+        data,
+        FinishPreset {
+            subsort,
+            group,
+            order,
+        },
+    ))
+}
+
+pub fn finish_product(bytes: &[u8]) -> Result<Object, Error> {
+    let (version, mut body, keys) = keyed(bytes, false)?;
+    let mut presets = Vec::new();
+    let mut ids = Vec::new();
+    for _ in 0..body.count()? {
+        let (id, _, values) = finish_preset(&mut body, version)?;
+        ids.push(id);
+        presets.push(values);
+    }
+    let mut product = common_product(&mut body, String::new())?;
+    let kind = body.word()?;
+    product.model_link = lookup(&keys, body.count()?)?;
+    let category = body.word()?;
+    product.finish = Some(FinishProduct {
+        kind,
+        category,
+        presets,
+    });
+    product.preset_ids = ids;
+    Ok(product)
+}
+
+pub fn finish_presets_xml(bytes: &[u8]) -> Result<Vec<PresetXml>, Error> {
+    let (version, mut body, _) = keyed(bytes, false)?;
+    let mut designs = Vec::new();
+    for _ in 0..body.count()? {
+        let (id, preset, _) = finish_preset(&mut body, version)?;
+        designs.push((id, design_xml(preset.0).ok()));
+    }
+    Ok(designs)
+}
+
+fn common_product(body: &mut Reader<'_>, instance_name: String) -> Result<Object, Error> {
+    const EMPTY: u64 = 0xcbf2_9ce4_8422_2325;
+    let version = body.word()?;
+    let (mut name_key, mut description_key) = if version >= 10 {
+        (body.long()?, body.long()?)
+    } else {
+        (EMPTY, EMPTY)
+    };
+    let mut internal_name = body.catalog_string()?;
+    if internal_name.is_empty() {
+        internal_name = instance_name.clone();
+    }
+    let description = body
+        .catalog_bytes()?
+        .chunks_exact(2)
+        .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+        .collect();
+    let price = f32::from_bits(body.word()?);
+    if !price.is_finite() {
+        return Err(Error::Invalid("catalog price"));
+    }
+    body.skip(8)?;
+    let mut catalog_status = body.byte()?;
+    if version < 5 {
+        catalog_status |= if catalog_status & 2 != 0 { 16 } else { 32 };
+    }
+    if version < 6 {
+        body.catalog_bytes()?;
+    }
+    let thumb = body.long()?;
+    if version < 9 {
+        body.skip(8)?;
+    }
+    body.skip(1)?;
+    let environment_score = if version >= 3 {
+        f32::from_bits(body.word()?)
+    } else {
+        0.
+    };
+    let fire_type = if version >= 7 { body.word()? } else { 0 };
+    let stealable = version >= 8 && body.byte()? != 0;
+    let repossessable = version >= 11 && body.byte()? != 0;
+    let sort_priority = if version >= 12 {
+        body.word()? as i32
+    } else {
+        0
+    };
+    if (4..10).contains(&version) {
+        name_key = body.long()?;
+        description_key = body.long()?;
+    }
+    if version >= 13 {
+        body.skip(1)?;
+    }
+    let visible_in_world_builder = version >= 14 && body.byte()? != 0;
+    let product_set = if version >= 15 { body.word()? } else { 0 };
+    Ok(Object {
+        name_key,
+        description_key,
+        description,
+        internal_name,
+        instance_name,
+        price,
+        environment_score,
+        fire_type,
+        stealable,
+        repossessable,
+        sort_priority,
+        product_set,
+        visible_in_world_builder,
+        catalog_status,
+        show_in_catalog: catalog_status & 1 != 0,
+        thumbnail_instance: (thumb != 0).then_some(thumb),
+        ..Object::default()
+    })
+}
+
+fn catalog_parts(data: &[u8], decode_presets: bool) -> Result<(Object, u32, Reader<'_>), Error> {
     let (version, mut body, keys) = keyed(data, false)?;
     let material_count = body.count()?;
     let mut materials = Vec::new();
+    let mut preset_ids = Vec::new();
     for _ in 0..material_count {
-        let preset = material_preset(&mut body)?;
+        let (id, preset) = material_preset(&mut body, version)?;
+        preset_ids.push(id);
         if decode_presets {
             materials.push(parse_material(preset)?);
         }
@@ -211,28 +575,7 @@ fn parse_catalog(data: &[u8], decode_presets: bool) -> Result<Object, Error> {
     } else {
         String::new()
     };
-    let common_version = body.word()?;
-    let name_key = body.long()?;
-    body.skip(8)?; // Description key.
-    let mut internal_name = body.catalog_string()?;
-    if internal_name.is_empty() {
-        internal_name = instance_name.clone();
-    }
-    body.catalog_bytes()?; // Description.
-    let price = f32::from_bits(body.word()?);
-    if !price.is_finite() {
-        return Err(Error::Invalid("catalog price"));
-    }
-    body.skip(8)?; // Niceness and crap scores.
-    let show_in_catalog = body.byte()? & 1 != 0;
-    let thumbnail_instance = body.long()?;
-    body.skip(1 + 4)?; // Reserved byte and environment score.
-    let fire_type = body.word()?;
-    body.skip(2 + 4)?; // Theft and repossession flags, then the next product word.
-    body.skip(usize::from(common_version >= 0x0d) + usize::from(common_version >= 0x0e))?;
-    if common_version >= 0x0f {
-        body.skip(4)?;
-    }
+    let common = common_product(&mut body, instance_name)?;
 
     let model_link = lookup(&keys, body.count()?)?;
     let placement = body.take(if version >= 0x1a { 24 } else { 20 })?;
@@ -246,6 +589,7 @@ fn parse_catalog(data: &[u8], decode_presets: bool) -> Result<Object, Error> {
         u32::from_le_bytes(std::array::from_fn(|i| placement[placement.len() - 16 + i]));
     let movement_flags =
         u32::from_le_bytes(std::array::from_fn(|i| placement[placement.len() - 12 + i]));
+    let levels = u32::from_le_bytes(std::array::from_fn(|i| placement[placement.len() - 4 + i]));
     let cutouts = usize::from(body.byte()?);
     let wall_cutouts = body
         .take(cutouts * 24)?
@@ -269,15 +613,21 @@ fn parse_catalog(data: &[u8], decode_presets: bool) -> Result<Object, Error> {
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
-    body.skip(5)?; // Script flag and diagonal model index.
+    body.skip(1)?; // Script flag.
+    let diagonal_product = keys
+        .get(body.count()?)
+        .copied()
+        .filter(|key| key.type_id == types::OBJD && key.instance != 0);
     let ambience = body.word()?;
     let room_categories = body.word()?;
     let function_categories = body.word()?;
     let first_subcategories = body.long()?;
-    if version >= 0x1c {
-        body.skip(8)?;
-    }
-    let placement_masks = u64::from(body.word()?) | u64::from(body.word()?) << 32;
+    let second_subcategories = if version >= 0x1c { body.long()? } else { 0 };
+    let placement_masks = if version >= 0x14 {
+        body.long()?
+    } else {
+        first_subcategories
+    };
     let build_categories = body.word()?;
     let mut plants = keys
         .into_iter()
@@ -285,14 +635,9 @@ fn parse_catalog(data: &[u8], decode_presets: bool) -> Result<Object, Error> {
     let speedtree = plants
         .next()
         .filter(|first| plants.all(|key| key == *first));
-    Ok(Object {
-        name_key,
-        internal_name,
-        instance_name,
-        price,
-        fire_type,
-        show_in_catalog,
-        thumbnail_instance: (thumbnail_instance != 0).then_some(thumbnail_instance),
+    let object = Object {
+        levels,
+        second_subcategories,
         object_flags,
         secondary_flags,
         function_categories,
@@ -300,6 +645,7 @@ fn parse_catalog(data: &[u8], decode_presets: bool) -> Result<Object, Error> {
         first_subcategories,
         build_categories,
         model_link,
+        diagonal_product,
         cutout: if cutouts > 0 {
             Some(Cutout::Wall)
         } else if object_flags & (1 << 25) != 0 {
@@ -310,11 +656,43 @@ fn parse_catalog(data: &[u8], decode_presets: bool) -> Result<Object, Error> {
         ambience,
         speedtree,
         materials,
+        preset_ids,
         wall_cutouts,
         wall_placement,
         movement_flags,
         placement_masks,
-    })
+        ..common
+    };
+    Ok((object, version, body))
+}
+
+pub const MODULAR_OBJECT: u32 = 0xcf9a_4ace;
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct ModularObject {
+    pub kind: u16,
+    pub keys: Vec<Tgi>,
+}
+
+/// A modular object's version and element count are both 16-bit values.
+/// Its indices are words, with repeats and a possible non-identity order.
+pub fn modular_object(bytes: &[u8]) -> Result<ModularObject, Error> {
+    let mut reader = Reader(bytes);
+    if u16::from_le_bytes(reader.array()?) == 0 {
+        return Err(Error::Invalid("modular object version"));
+    }
+    let (mut data, table) = key_section(reader, false)?;
+    let kind = u16::from_le_bytes(data.array()?);
+    let count = u16::from_le_bytes(data.array()?);
+    let mut keys = Vec::new();
+    for _ in 0..count {
+        keys.push(
+            *table
+                .get(data.count()?)
+                .ok_or(Error::Invalid("modular object key index"))?,
+        );
+    }
+    Ok(ModularObject { kind, keys })
 }
 
 /// Visual proxies for one tile, a single step, and the side cap or railing post.
@@ -652,20 +1030,86 @@ fn read_vpxy(data: &[u8]) -> Result<(Vec<VisualReference>, Reader<'_>), Error> {
     Ok((references, body))
 }
 
-fn material_preset<'a>(body: &mut Reader<'a>) -> Result<Reader<'a>, Error> {
-    if body.byte()? != 1 {
-        body.skip(4)?;
-    }
-    let size = body.count()?;
+fn material_preset<'a>(body: &mut Reader<'a>, version: u32) -> Result<(u32, Reader<'a>), Error> {
+    read_preset(body, version >= 0x15)
+}
+
+fn read_preset<'a>(body: &mut Reader<'a>, has_tag: bool) -> Result<(u32, Reader<'a>), Error> {
+    let binary = has_tag && body.byte()? != 0;
+    let length = body.count()?;
+    // The binary branch counts bytes. The text stream counts UTF-16 units.
+    let size = if binary {
+        length
+    } else {
+        length.checked_mul(2).ok_or(Error::Truncated)?
+    };
     let preset = Reader(body.take(size)?);
-    body.skip(4)?; // Preset trailer.
-    Ok(preset)
+    let id = body.word()?;
+    Ok((id, preset))
+}
+
+/// Render a single installed design. Decoding another preset is unnecessary.
+pub fn object_preset_xml(bytes: &[u8], index: usize) -> Result<Option<Vec<u16>>, Error> {
+    let (version, mut body, _) = keyed(bytes, false)?;
+    if index >= body.count()? {
+        return Ok(None);
+    }
+    for _ in 0..index {
+        material_preset(&mut body, version)?;
+    }
+    let (_, preset) = material_preset(&mut body, version)?;
+    design_xml(preset.0).map(Some)
+}
+
+pub type PresetXml = (u32, Option<Vec<u16>>);
+
+/// Visit all designs in stream order. Preserve each id even if the
+/// corresponding payload is unreadable and the next record is intact.
+pub fn object_presets_xml(bytes: &[u8]) -> Result<Vec<PresetXml>, Error> {
+    let (version, mut body, _) = keyed(bytes, false)?;
+    let mut designs = Vec::new();
+    for _ in 0..body.count()? {
+        let (id, preset) = material_preset(&mut body, version)?;
+        designs.push((id, design_xml(preset.0).ok()));
+    }
+    Ok(designs)
+}
+
+/// Expand either a standalone binary design or the text form stored in
+/// older object resources.
+pub fn design_xml(bytes: &[u8]) -> Result<Vec<u16>, Error> {
+    let bytes = design_resource::payload(bytes)?;
+    if bytes.len() >= 2 && bytes.first() == Some(&b'B') {
+        let (block, keys) = key_section(Reader(&bytes[2..]), false)?;
+        let keys = keys
+            .into_iter()
+            .map(|key| (key.type_id != 0).then_some(key))
+            .collect::<Vec<_>>();
+        sim_material::object_xml(block, &keys)
+    } else {
+        Ok(material_xml(bytes))
+    }
 }
 
 fn parse_material(mut preset: Reader<'_>) -> Result<Material, Error> {
+    if preset.0.first() != Some(&b'B') {
+        return sim_material::text_inputs(preset.0);
+    }
     preset.skip(2)?;
     let (block, keys) = key_section(preset, false)?;
     parse_complate(block, &keys, false)
+}
+
+/// Expand a lot's inline design with the surrounding table's resolved keys.
+/// The first two bytes identify a binary Complate. The container length
+/// at offset 2 includes a four-byte zero trailer following the tree.
+pub fn inline_design_xml(body: &[u8], keys: &[Tgi]) -> Result<Vec<u16>, Error> {
+    let tree = inline_design_tree(body)?;
+    let keys = keys
+        .iter()
+        .map(|key| (key.type_id != 0).then_some(*key))
+        .collect::<Vec<_>>();
+    sim_material::object_xml(tree, &keys)
 }
 
 /// Reads a lot's inline Complate material using the supplied resource keys.
@@ -675,6 +1119,10 @@ fn parse_material(mut preset: Reader<'_>) -> Result<Material, Error> {
 /// offset 10 and its four-byte zero trailer. The keys are in the order used
 /// by the node stream's one-byte key indices.
 pub fn parse_inline_material(body: &[u8], keys: &[Tgi]) -> Result<Material, Error> {
+    parse_complate(inline_design_tree(body)?, keys, true)
+}
+
+fn inline_design_tree(body: &[u8]) -> Result<Reader<'_>, Error> {
     let mut body = Reader(body);
     if u16::from_le_bytes(body.array()?) != 0x42 {
         return Err(Error::Invalid("inline Complate tag"));
@@ -690,7 +1138,7 @@ pub fn parse_inline_material(body: &[u8], keys: &[Tgi]) -> Result<Material, Erro
     if body.word()? != 0 {
         return Err(Error::Invalid("inline Complate trailer"));
     }
-    parse_complate(block, keys, true)
+    Ok(block)
 }
 
 fn parse_complate(
@@ -809,8 +1257,14 @@ fn key_section(mut reader: Reader<'_>, ignore_size: bool) -> Result<(Reader<'_>,
 }
 
 mod sim_material;
+pub use sim_material::design_presets_equal;
+pub use sim_material::encode_inline_design;
+pub use sim_material::material_key;
+pub use sim_material::remap_design_keys;
+pub use sim_material::TattooPreset;
 pub(crate) use sim_material::{compiled_preset_xml, parse_sim_material};
 pub use sim_material::{material_value_words, material_xml, replace_material_colors};
+pub use sim_material::{replace_preset_colors, replace_required_color};
 
 enum ComplateString<'a> {
     Token(u8),

@@ -107,6 +107,7 @@ impl ComposedMaterial {
 pub struct Compositor {
     layer: RenderPipeline,
     color: RenderPipeline,
+    reduce: RenderPipeline,
     data: RenderPipeline,
     budget: usize,
     resident: Arc<Mutex<usize>>,
@@ -135,6 +136,13 @@ impl Compositor {
                 None,
             ),
             data: pipeline(device, &shader, "resolve", TextureFormat::Rgba8Unorm, None),
+            reduce: pipeline(
+                device,
+                &shader,
+                "reduce",
+                TextureFormat::Rgba8UnormSrgb,
+                None,
+            ),
             budget: budget_bytes,
             resident: Arc::new(Mutex::new(0)),
         }
@@ -259,6 +267,63 @@ impl Compositor {
             texture: output,
             skipped,
             _allocation: allocation,
+        })
+    }
+
+    /// Produce a separately bindable half-size map from a composed color slot.
+    /// RGB is filtered in linear light with coverage from the straight-alpha source.
+    pub fn downsample(
+        &self,
+        device: &Device,
+        queue: &Queue,
+        source: &ComposedMaterial,
+    ) -> Result<ComposedMaterial> {
+        ensure!(
+            source.slot.map == Map::Color,
+            "expected a character color texture"
+        );
+        let input = source.texture();
+        let size = [input.width(), input.height()].map(|edge| (edge / 2).max(1));
+        let bytes = (size[0] as usize)
+            .checked_mul(size[1] as usize)
+            .and_then(|n| n.checked_mul(4))
+            .context("reduced texture size overflow")?;
+        let allocation = Arc::new(self.reserve(bytes)?);
+        let texture = image(
+            device,
+            size,
+            TextureFormat::Rgba8UnormSrgb,
+            TextureUsages::RENDER_ATTACHMENT
+                | TextureUsages::TEXTURE_BINDING
+                | TextureUsages::COPY_SRC,
+        );
+        let view = input.create_view(&Default::default());
+        let binding = device.create_bind_group(&BindGroupDescriptor {
+            label: Some("Reduce character color"),
+            layout: &self.reduce.get_bind_group_layout(0),
+            entries: &[texture_binding(0, &view)],
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        draw(
+            &mut encoder,
+            &texture.create_view(&Default::default()),
+            &self.reduce,
+            &[binding],
+        );
+        queue.submit([encoder.finish()]);
+        let submitted = (source.output._allocation.clone(), allocation.clone());
+        queue.on_submitted_work_done(move || drop(submitted));
+        Ok(ComposedMaterial {
+            slot: source.slot,
+            output: ComposedTexture {
+                texture,
+                skipped: source
+                    .skipped()
+                    .iter()
+                    .map(|layer| SkippedLayer { index: layer.index })
+                    .collect(),
+                _allocation: allocation,
+            },
         })
     }
 

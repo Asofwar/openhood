@@ -73,6 +73,9 @@ impl Choice<'_> {
 }
 
 impl Track {
+    pub(in super::super) fn movement(&self) -> Delta {
+        self.movement
+    }
     pub(in super::super) fn mirrors(&self, out: &mut Vec<bool>) {
         match &self.source {
             Source::Clip { mirror, .. } => out.push(*mirror),

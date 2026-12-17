@@ -124,10 +124,12 @@ pub(crate) fn load(vfs: &Vfs, model: Tgi) -> Result<ColorLod> {
         ..Mesh::default()
     })?;
     Ok(ColorLod {
+        media_parts: Box::default(),
         source: model,
         id: 0,
         key: model,
         source_groups: Box::default(),
+        overlay_slots: Box::default(),
         mesh,
         colors: vec![vec![atlas.texture]],
         placement_diffuse: vec![false],

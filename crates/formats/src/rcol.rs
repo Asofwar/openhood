@@ -14,12 +14,14 @@ pub mod vrtf;
 
 pub(crate) mod material;
 mod mesh;
+mod particle_anim;
 mod particle_jet;
 pub(crate) mod reader;
 mod skin;
 
 pub use material::{IndicatorMaterial, MaterialVariant};
 pub use mesh::{FullBrightMaterial, Mesh, MeshPart, TextureBinding};
+pub use particle_anim::{AnimMaterial, AnimVertex, ParticleAnimation, PARTICLE_ANIM_SHADER};
 pub use particle_jet::{JetMaterial, JetVertex, ParticleJet, PARTICLE_JET_SHADER};
 pub use skin::{MeshSkin, SkinJoint};
 
@@ -27,6 +29,10 @@ use reader::Reader;
 
 /// MATD shader parameter for a diffuse color map.
 pub const DIFFUSE_MAP: u32 = 0x6CC0_FD85;
+
+/// MATD color and specular overlay textures on object materials.
+pub const DIRT_OVERLAY: u32 = 0x4837_2E62;
+pub const OVERLAY_SPEC: u32 = 0x31FD_8F0A;
 
 /// MATD material and texture parameter of the projected contact shadow.
 pub const DROP_SHADOW_SHADER: u32 = 0xC09C_7582;

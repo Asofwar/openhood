@@ -59,6 +59,7 @@ namespace OpenHood.Compat
             string second)
         {
             return type.Methods.SingleOrDefault(method => method.Name == name
+                && method.PInvokeInfo != null && method.PInvokeInfo.EntryPoint == name
                 && method.IsStatic && method.IsPInvokeImpl && method.ReturnType.FullName == result
                 && method.Parameters.Count == 3
                 && method.Parameters[0].ParameterType.FullName == first

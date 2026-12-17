@@ -42,6 +42,15 @@ pub(crate) struct ImageSection {
 }
 
 pub(crate) fn section(file: &mut (impl Read + Seek), source: Section) -> Result<ImageSection> {
+    section_extent(file, source).map(|(section, _)| section)
+}
+
+/// Also return the declared virtual length, including zero-initialized
+/// variables for which no bytes are present in the image file.
+pub(crate) fn section_extent(
+    file: &mut (impl Read + Seek),
+    source: Section,
+) -> Result<(ImageSection, u32)> {
     let len = file.seek(SeekFrom::End(0))?;
     let mut dos = [0; 64];
     file.rewind()?;
@@ -96,10 +105,11 @@ pub(crate) fn section(file: &mut (impl Read + Seek), source: Section) -> Result<
             let address = base
                 .checked_add(word(&entry, 12))
                 .context("image address overflow")?;
-            section = Some((start, size.min(word(&entry, 8)), address));
+            let extent = word(&entry, 8);
+            section = Some((start, size.min(extent), address, extent));
         }
     }
-    let (start, size, address) = section.context("missing image section")?;
+    let (start, size, address, extent) = section.context("missing image section")?;
     file.seek(SeekFrom::Start(start))?;
     let mut data = Vec::new();
     file.take(u64::from(size)).read_to_end(&mut data)?;
@@ -109,10 +119,10 @@ pub(crate) fn section(file: &mut (impl Read + Seek), source: Section) -> Result<
         bytes: data,
     };
     ensure!(
-        size > 0 && image.address.checked_add(size - 1).is_some(),
+        size > 0 && image.address.checked_add(extent - 1).is_some(),
         "invalid image section extent"
     );
-    Ok(image)
+    Ok((image, extent))
 }
 
 pub(crate) fn word(bytes: &[u8], offset: usize) -> u32 {

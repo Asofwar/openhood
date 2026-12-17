@@ -1,0 +1,372 @@
+//! Main controller eye and target movement. A long pan uses a second
+//! trajectory for the minimum eye elevation. Orbit changes have their
+//! own timer and keep following the moving centre.
+use super::{
+    super::{ground_height, Reader},
+    apply_pose, disable_object_follow, map, transition, SavedCameraView, READERS,
+};
+
+fn horizontal(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let x = a[0] - b[0];
+    let z = a[2] - b[2];
+    (x * x + z * z).sqrt()
+}
+
+fn ease(fraction: f32, power: f32) -> f32 {
+    (1. - (1. - f64::from(fraction.clamp(0., 1.))).powf(f64::from(power))) as f32
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Lift {
+    height: f32,
+    up_until: f32,
+    down_from: f32,
+    rise: f32,
+    fall: f32,
+}
+
+impl Lift {
+    fn new(start: f32, end: f32, excess: f32, duration: f32, settings: &[f32]) -> Option<Self> {
+        let height = (settings[81] + excess * settings[82]).min(settings[83]);
+        if settings[84] <= 0. || settings[85] <= 0. {
+            return None;
+        }
+        let rise = (height - start).max(0.) / settings[84];
+        let fall = (height - end).max(0.) / settings[85];
+        let scale = if rise + fall > duration {
+            duration / (rise + fall)
+        } else {
+            1.
+        };
+        Some(Self {
+            height: height * scale,
+            up_until: rise * scale,
+            down_from: duration - fall * scale,
+            rise: settings[86],
+            fall: settings[87],
+        })
+    }
+    fn at(self, elapsed: f32, duration: f32, start: f32, end: f32) -> f32 {
+        if elapsed <= self.up_until && self.up_until > 0. {
+            start + (self.height - start) * ease(elapsed / self.up_until, self.rise)
+        } else if elapsed > self.down_from && self.down_from < duration {
+            self.height
+                + (end - self.height)
+                    * ease(
+                        (elapsed - self.down_from) / (duration - self.down_from),
+                        self.fall,
+                    )
+        } else {
+            self.height
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(in crate::saved_native_reader) struct Travel {
+    from: SavedCameraView,
+    to: SavedCameraView,
+    elapsed: f32,
+    duration: f32,
+    lift: Option<Lift>,
+}
+
+impl Travel {
+    fn sample(&mut self, seconds: f32) -> SavedCameraView {
+        self.elapsed += seconds;
+        if self.elapsed >= self.duration || self.duration <= 0. {
+            return self.to;
+        }
+        let amount = ease(self.elapsed / self.duration, 3.);
+        let interpolate = |a: [f32; 3], b: [f32; 3]| {
+            std::array::from_fn::<_, 3, _>(|i| a[i] + (b[i] - a[i]) * amount)
+        };
+        let mut eye = interpolate(self.from.eye, self.to.eye);
+        if let Some(lift) = self.lift {
+            eye[1] = eye[1].max(lift.at(
+                self.elapsed,
+                self.duration,
+                self.from.eye[1],
+                self.to.eye[1],
+            ));
+        }
+        SavedCameraView {
+            eye,
+            target: interpolate(self.from.target, self.to.target),
+        }
+    }
+}
+
+fn elevation(
+    reader: &Reader,
+    package: Option<&oh_dbpf::Package>,
+    p: [f32; 3],
+) -> Option<(f32, bool)> {
+    let ground = package
+        .and_then(|data| ground_height(reader, data, p[0], p[2]))
+        .or_else(|| reader.routing.as_ref()?.heightmap.sample_height(p[0], p[2]))?;
+    let sea = reader.routing.as_ref()?.sea_level;
+    Some(
+        sea.filter(|&s| s > ground)
+            .map_or((ground, false), |s| (s, true)),
+    )
+}
+
+fn clamp_view(
+    reader: &Reader,
+    package: Option<&oh_dbpf::Package>,
+    t: &[f32],
+    align_target: bool,
+    view: &mut SavedCameraView,
+) -> Option<bool> {
+    let distance = transition::separation(view.eye, view.target);
+    if distance <= 0. || !distance.is_finite() {
+        return None;
+    }
+    let map = distance + 2. > t[52];
+    let zoom = if reader.camera_controls.plop {
+        distance.min(t[52])
+    } else if map {
+        t[52]
+    } else {
+        distance.min(t[51])
+    };
+    for i in 0..3 {
+        view.eye[i] = view.target[i] - (view.target[i] - view.eye[i]) * (zoom / distance);
+    }
+    let floor = elevation(reader, package, view.eye);
+    if align_target {
+        if let Some((height, _)) = elevation(reader, package, view.target) {
+            let delta = height + t[45] - view.target[1];
+            view.target[1] += delta;
+            view.eye[1] += delta;
+        }
+    }
+    if let Some((height, water)) = floor {
+        let weight = t[if water { 89 } else { 88 }];
+        let y = if map {
+            view.eye[1]
+        } else {
+            (view.target[1] * weight + view.eye[1] * (1. - weight)).min(view.eye[1])
+        };
+        let correction = (height + t[46] - y).max(0.);
+        view.eye[1] += correction;
+        view.target[1] += correction;
+    }
+    Some(map)
+}
+
+pub(super) fn step_follow(reader: &mut Reader, from: SavedCameraView, to: SavedCameraView) -> bool {
+    let Some(&duration) = reader.camera_tuning.get(&0).and_then(|t| t.values.get(93)) else {
+        return false;
+    };
+    if !duration.is_finite() || duration <= 0. {
+        return false;
+    }
+    if reader.camera_travel.is_some_and(|p| {
+        [0, 2]
+            .into_iter()
+            .all(|i| (p.to.target[i] - to.target[i]).abs() <= 1. / 65536.)
+    }) {
+        return true;
+    }
+    reader.camera_travel = Some(Travel {
+        from,
+        to,
+        duration,
+        elapsed: 0.,
+        lift: None,
+    });
+    true
+}
+
+pub(crate) fn request(eye: Option<[f32; 3]>, target: [f32; 3], duration: f32, swing: bool) {
+    schedule(eye, target, duration, swing, false)
+}
+pub(super) fn to_follow(target: [f32; 3], duration: f32) {
+    schedule(None, target, duration, true, true)
+}
+
+fn schedule(eye: Option<[f32; 3]>, target: [f32; 3], duration: f32, swing: bool, following: bool) {
+    if !duration.is_finite()
+        || !target
+            .iter()
+            .chain(eye.iter().flatten())
+            .all(|v| v.is_finite())
+    {
+        return;
+    }
+    let package = crate::save_resource_scope::active_package().ok().flatten();
+    let (handle, from, to) = {
+        let Ok(readers) = READERS.lock() else {
+            return;
+        };
+        let Some(reader) = readers.active.as_ref() else {
+            return;
+        };
+        if reader.camera_controls.locked {
+            return;
+        }
+        let Some(current) = reader.applied_camera else {
+            return;
+        };
+        let centre = reader.camera_transition.centre(current);
+        let prior = reader.camera_travel.map_or(
+            SavedCameraView {
+                eye: current.eye,
+                target: centre,
+            },
+            |travel| travel.to,
+        );
+        if reader.camera_travel.is_some()
+            && [0, 2]
+                .into_iter()
+                .all(|i| (prior.target[i] - target[i]).abs() <= 1. / 65536.)
+        {
+            return;
+        }
+        let from = SavedCameraView {
+            eye: current.eye,
+            target: if swing { current.target } else { centre },
+        };
+        let eye = eye.unwrap_or_else(|| {
+            std::array::from_fn(|i| (target[i] + prior.eye[i]) - prior.target[i])
+        });
+        (reader.handle, from, SavedCameraView { eye, target })
+    };
+    // A stop notification can replace the active world or the follow target.
+    if !following {
+        disable_object_follow();
+    }
+    let changed = {
+        let Ok(mut readers) = READERS.lock() else {
+            return;
+        };
+        let Some(reader) = readers.active.as_mut().filter(|r| r.handle == handle) else {
+            return;
+        };
+        let Some(t) = reader
+            .camera_tuning
+            .get(&0)
+            .map(|t| t.values.as_slice())
+            .filter(|t| t.len() == 95)
+        else {
+            return;
+        };
+        let mut to = to;
+        let Some(mode) = clamp_view(reader, package.as_deref(), t, !following, &mut to) else {
+            return;
+        };
+        let mut duration = duration;
+        let mut lift = None;
+        if !reader.camera_map && horizontal(from.target, to.target) > t[78] {
+            let extra = horizontal(from.eye, to.eye) - t[78];
+            duration = t[79] + extra * t[80];
+            if duration > 0. {
+                lift = Lift::new(from.eye[1], to.eye[1], extra, duration, t);
+            }
+        }
+        if duration < 0. || !duration.is_finite() {
+            return;
+        }
+        reader.camera_travel = Some(Travel {
+            from,
+            to,
+            elapsed: 0.,
+            duration,
+            lift,
+        });
+        reader.camera_transition.clear_sky();
+        let changed = reader.camera_map != mode;
+        reader.camera_map = mode;
+        changed.then_some(mode)
+    };
+    if let Some(enabled) = changed {
+        map::notify_mode(enabled);
+    }
+}
+
+pub(crate) fn finish() {
+    if let Ok(mut readers) = READERS.lock() {
+        if let Some(reader) = readers.active.as_mut() {
+            if let Some(travel) = reader.camera_travel.as_mut() {
+                if travel.duration > 0. {
+                    travel.elapsed = travel.duration - 0.001;
+                }
+            }
+            reader.camera_transition.finish();
+        }
+    }
+}
+
+pub(in crate::saved_native_reader) fn advance(reader: &mut Reader, seconds: f32) -> Option<bool> {
+    let mut path = reader.camera_travel.take()?;
+    let previous = reader.applied_camera?;
+    let next = path.sample(seconds);
+    if !apply_pose(reader, next.eye, next.target) {
+        return None;
+    }
+    if path.elapsed < path.duration {
+        reader.camera_travel = Some(path);
+    }
+    let max = *reader.camera_tuning.get(&0)?.values.get(51)?;
+    let at_limit =
+        |view: SavedCameraView| (transition::separation(view.eye, view.target) - max).abs() <= 0.01;
+    let now = at_limit(next);
+    (at_limit(previous) != now).then_some(now)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn eye_and_target_share_a_clock_and_end_at_the_requested_pose() {
+        let from = SavedCameraView {
+            eye: [0., 2., 0.],
+            target: [0.; 3],
+        };
+        let to = SavedCameraView {
+            eye: [8., 2., 0.],
+            target: [8., 0., 0.],
+        };
+        let mut path = Travel {
+            from,
+            to,
+            elapsed: 0.,
+            duration: 2.,
+            lift: None,
+        };
+        let sample = path.sample(1.);
+        assert_eq!(sample.eye, [7., 2., 0.]);
+        assert_eq!(sample.target, [7., 0., 0.]);
+        assert_eq!(path.sample(1.).eye, to.eye);
+    }
+    #[test]
+    fn elevation_envelope_does_not_move_the_aim_point() {
+        let from = SavedCameraView {
+            eye: [0., 2., 0.],
+            target: [0.; 3],
+        };
+        let to = SavedCameraView {
+            eye: [80., 2., 0.],
+            target: [80., 0., 0.],
+        };
+        let lift = Lift {
+            height: 10.,
+            up_until: 1.,
+            down_from: 3.,
+            rise: 2.,
+            fall: 2.,
+        };
+        let mut travel = Travel {
+            from,
+            to,
+            duration: 4.,
+            elapsed: 0.,
+            lift: Some(lift),
+        };
+        assert_eq!(travel.sample(0.5).eye[1], 8.);
+        assert_eq!(travel.sample(1.5).target, [70., 0., 0.]);
+        assert_eq!(travel.sample(2.).eye, to.eye);
+    }
+}

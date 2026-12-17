@@ -7,122 +7,128 @@
 
 #![cfg_attr(not(native_stubs), allow(dead_code))]
 
-use oh_formats::world_routing::Graph;
+// The independent graph walker now serves as a reference for the world
+// blocker geometry. Live queries use the planner's mounted register.
+#[cfg(test)]
+mod reference {
+    use super::outline_holds;
+    use oh_formats::world_routing::Graph;
 
-/// Tile side in metres.
-const TILE_SIZE: f32 = 32.;
-/// Quantization of a vertex position inside its tile.
-const VERTEX_STEP: f32 = 0.125;
-/// Vertex kind that starts an obstacle outline.
-const OBSTACLE_KIND: u16 = 0x0E;
-/// Distance from an outline's edge that still counts as inside.
-const EDGE_TOLERANCE: f32 = 0.001_337;
-/// Longest outline accepted before the data counts as malformed.
-const MAX_OUTLINE: usize = 4096;
+    /// Tile side in metres.
+    const TILE_SIZE: f32 = 32.;
+    /// Quantization of a vertex position inside its tile.
+    const VERTEX_STEP: f32 = 0.125;
+    /// Vertex kind that starts an obstacle outline.
+    const OBSTACLE_KIND: u16 = 0x0E;
+    /// Distance from an outline's edge that still counts as inside.
+    pub(super) const EDGE_TOLERANCE: f32 = 0.001_337;
+    /// Longest outline accepted before the data counts as malformed.
+    const MAX_OUTLINE: usize = 4096;
 
-/// Obstacle outlines by tile, built from the routing graph.
-pub(crate) struct Obstacles<'a> {
-    graph: &'a Graph,
-    origin: [f32; 2],
-    /// First node of each tile in the graph's tile order, and the end.
-    starts: Vec<usize>,
-}
+    /// Obstacle outlines by tile, built from the routing graph.
+    pub(crate) struct Obstacles<'a> {
+        graph: &'a Graph,
+        origin: [f32; 2],
+        /// First node of each tile in the graph's tile order, and the end.
+        starts: Vec<usize>,
+    }
 
-impl<'a> Obstacles<'a> {
-    /// `origin` is the world's minimum X and Z, where tile (0, 0) starts.
-    pub(crate) fn new(graph: &'a Graph, origin: [f32; 2]) -> Option<Self> {
-        let [columns, rows] = graph.dimensions.map(|value| value as usize);
-        let tiles = columns.checked_mul(rows)?;
-        let mut starts = Vec::with_capacity(tiles + 1);
-        let mut node = 0;
-        for tile in 0..tiles {
+    impl<'a> Obstacles<'a> {
+        /// `origin` is the world's minimum X and Z, where tile (0, 0) starts.
+        pub(crate) fn new(graph: &'a Graph, origin: [f32; 2]) -> Option<Self> {
+            let [columns, rows] = graph.dimensions.map(|value| value as usize);
+            let tiles = columns.checked_mul(rows)?;
+            let mut starts = Vec::with_capacity(tiles + 1);
+            let mut node = 0;
+            for tile in 0..tiles {
+                starts.push(node);
+                while graph
+                    .nodes
+                    .get(node)
+                    .is_some_and(|vertex| tile_index(vertex.tile, columns) == Some(tile))
+                {
+                    node += 1;
+                }
+            }
             starts.push(node);
-            while graph
-                .nodes
-                .get(node)
-                .is_some_and(|vertex| tile_index(vertex.tile, columns) == Some(tile))
-            {
-                node += 1;
-            }
+            (node == graph.nodes.len()).then_some(Self {
+                graph,
+                origin,
+                starts,
+            })
         }
-        starts.push(node);
-        (node == graph.nodes.len()).then_some(Self {
-            graph,
-            origin,
-            starts,
-        })
-    }
 
-    fn vertex(&self, node: usize) -> [f32; 2] {
-        let vertex = &self.graph.nodes[node];
-        [0, 1].map(|axis| {
-            self.origin[axis]
-                + TILE_SIZE * vertex.tile[axis] as f32
-                + VERTEX_STEP * f32::from(vertex.point[axis])
-        })
-    }
-
-    /// The outlines of one tile in vertex order; `None` when an outline
-    /// does not close.
-    pub(crate) fn tile(&self, tile: usize) -> Option<Vec<Vec<[f32; 2]>>> {
-        let (first, end) = (*self.starts.get(tile)?, *self.starts.get(tile + 1)?);
-        let mut outlines = Vec::new();
-        let mut node = first;
-        while node < end {
-            if self.graph.nodes[node].usage & 0x1F != OBSTACLE_KIND {
-                node += 1;
-                continue;
-            }
-            let start_tile = self.graph.nodes[node].tile;
-            let mut outline = vec![self.vertex(node)];
-            let mut same_tile = 0;
-            let mut current = node;
-            loop {
-                let next = self.graph.nodes[current].edges.first()?.target;
-                if next == node {
-                    break;
-                }
-                if outline.len() >= MAX_OUTLINE {
-                    return None;
-                }
-                if self.graph.nodes[next].tile == start_tile {
-                    same_tile += 1;
-                }
-                outline.push(self.vertex(next));
-                current = next;
-            }
-            outlines.push(outline);
-            // Vertices of the same tile are taken as used by this outline.
-            node += 1 + same_tile;
+        fn vertex(&self, node: usize) -> [f32; 2] {
+            let vertex = &self.graph.nodes[node];
+            [0, 1].map(|axis| {
+                self.origin[axis]
+                    + TILE_SIZE * vertex.tile[axis] as f32
+                    + VERTEX_STEP * f32::from(vertex.point[axis])
+            })
         }
-        Some(outlines)
-    }
 
-    /// Whether an obstacle of the point's tile or of its neighbours along X
-    /// holds the point; `None` when an outline is malformed.
-    pub(crate) fn blocks(&self, [x, z]: [f32; 2]) -> Option<bool> {
-        let [columns, rows] = self.graph.dimensions.map(i64::from);
-        let column = ((x - self.origin[0]) / TILE_SIZE).trunc() as i64;
-        let row = ((z - self.origin[1]) / TILE_SIZE).trunc() as i64;
-        let index = column + row * columns;
-        for tile in [index, index - 1, index + 1] {
-            if tile < 0 || tile >= columns * rows {
-                continue;
+        /// The outlines of one tile in vertex order; `None` when an outline
+        /// does not close.
+        pub(crate) fn tile(&self, tile: usize) -> Option<Vec<Vec<[f32; 2]>>> {
+            let (first, end) = (*self.starts.get(tile)?, *self.starts.get(tile + 1)?);
+            let mut outlines = Vec::new();
+            let mut node = first;
+            while node < end {
+                if self.graph.nodes[node].usage & 0x1F != OBSTACLE_KIND {
+                    node += 1;
+                    continue;
+                }
+                let start_tile = self.graph.nodes[node].tile;
+                let mut outline = vec![self.vertex(node)];
+                let mut same_tile = 0;
+                let mut current = node;
+                loop {
+                    let next = self.graph.nodes[current].edges.first()?.target;
+                    if next == node {
+                        break;
+                    }
+                    if outline.len() >= MAX_OUTLINE {
+                        return None;
+                    }
+                    if self.graph.nodes[next].tile == start_tile {
+                        same_tile += 1;
+                    }
+                    outline.push(self.vertex(next));
+                    current = next;
+                }
+                outlines.push(outline);
+                // Vertices of the same tile are taken as used by this outline.
+                node += 1 + same_tile;
             }
-            for outline in self.tile(tile as usize)? {
-                if outline_holds(&outline, [x, z]) {
-                    return Some(true);
+            Some(outlines)
+        }
+
+        /// Whether an obstacle of the point's tile or of its neighbours along X
+        /// holds the point; `None` when an outline is malformed.
+        pub(crate) fn blocks(&self, [x, z]: [f32; 2]) -> Option<bool> {
+            let [columns, rows] = self.graph.dimensions.map(i64::from);
+            let column = ((x - self.origin[0]) / TILE_SIZE).trunc() as i64;
+            let row = ((z - self.origin[1]) / TILE_SIZE).trunc() as i64;
+            let index = column + row * columns;
+            for tile in [index, index - 1, index + 1] {
+                if tile < 0 || tile >= columns * rows {
+                    continue;
+                }
+                for outline in self.tile(tile as usize)? {
+                    if outline_holds(&outline, [x, z]) {
+                        return Some(true);
+                    }
                 }
             }
+            Some(false)
         }
-        Some(false)
     }
-}
 
-fn tile_index([column, row]: [u32; 2], columns: usize) -> Option<usize> {
-    (row as usize)
-        .checked_mul(columns)?
-        .checked_add(column as usize)
+    fn tile_index([column, row]: [u32; 2], columns: usize) -> Option<usize> {
+        (row as usize)
+            .checked_mul(columns)?
+            .checked_add(column as usize)
+    }
 }
 
 /// Odd number of crossings to the right, edges taken half-open in Z.
@@ -144,9 +150,10 @@ pub(crate) fn outline_contains(outline: &[[f32; 2]], [x, z]: [f32; 2]) -> bool {
     inside
 }
 
+#[cfg(test)]
 /// Whether the point is inside the outline or within tolerance of an edge.
 pub(crate) fn outline_holds(outline: &[[f32; 2]], [x, z]: [f32; 2]) -> bool {
-    outline_within_radius(outline, [x, z], EDGE_TOLERANCE)
+    outline_within_radius(outline, [x, z], reference::EDGE_TOLERANCE)
 }
 
 /// The radius includes the circle boundary and both ends of every edge.
@@ -181,8 +188,9 @@ pub(crate) fn outline_within_radius(outline: &[[f32; 2]], [x, z]: [f32; 2], radi
 
 #[cfg(test)]
 mod tests {
+    use super::reference::Obstacles;
     use super::*;
-    use oh_formats::world_routing::{Edge, Node};
+    use oh_formats::world_routing::{Edge, Graph, Node};
 
     fn node(tile: [u32; 2], point: [u8; 2], usage: u16, next: usize) -> Node {
         Node {

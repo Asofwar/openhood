@@ -101,7 +101,42 @@
 загрузке `ScriptCore` в памяти меняет маршалинг результата на `LPWStr` и
 возвращает буфер, выделенный `CoTaskMemAlloc`, который освобождает Mono.
 
+## Импорты UI
+
+По метаданным `UI.dll` у `Sims3.UI.LocalizedStringService` четыре импорта
+`UTFConnector.dll`. В локальной сборке Steam 1.67.2.024037 получатель
+`ColumnControl.Localize` использует этот сервис, когда не задана модель
+локализации. Совпадение имён двух экспортов с `ScriptCore` не объединяет их
+управляемые объявления. Для каждого вызова важны сборка и токен метода.
+
+| Метод | Сигнатура | Поведение |
+| --- | --- | --- |
+| LocalizedStringService_GetLocalizedStringByUInt64 | string(uint64) | Читает таблицы общей службы по числовому ключу. |
+| LocalizedStringService_GetLocalizedStringByString | string(string) | Вычисляет FNV-1 имени и ищет результат по числовому ключу. |
+| LocalizedStringService_GetLocalizedStringByStringKey | string(string) | Разбирает шестнадцатеричный ключ ресурса и ищет его экземпляр. |
+| LocalizedStringService_ChangeLocale | void(string) | Меняет текущую локаль и таблицы службы на время работы процесса. |
+
+Как и в LAYO, ключ имеет вид `тип:группа:экземпляр`. Допустимы единое
+64-битное число или две части с апострофом между ними и восемью цифрами
+в младшей части, а также комментарий после пробела. Ошибка разбора даёт
+`null`. Для корректного ключа без перевода результатом остаётся пустая строка.
+
+Служба сравнивает номера языка без учёта регистра имени. При совпадении
+номеров сохраняет действующий язык. При смене номера последующие запросы
+строк, локали и логотипа видят новую локаль. Для `null` используется
+`en-us`. Значения установщика при этом не меняются.
+
+Строковые аргументы трёх методов имеют тип `LPWStr`. Исходный маршалер
+`Sims3.UI.StringFromVariantMarshaler` читает и освобождает `VARIANT`.
+Для трёх строковых результатов OpenHood заменяет его в памяти на `LPWStr`
+с тем же владением буфером, что у `ScriptCore`. Исходные символы трёх
+методов поиска возвращают `VARIANT` с `BSTR` в блоке, который вызывающая
+сторона освобождает через `VariantClear` и `FreeHGlobal`. На результате `ChangeLocale`
+есть лишний дескриптор маршалинга. В сигнатуре CLR у метода нет результата,
+поэтому в манифесте и на границе с родным кодом используется `void`.
+
 ## Статус
 
 `GetLocalizedStringByUInt64`, `GetLocalizedStringByString`, `GetLocale`,
-`GetLocalizedLogoSuffix` и `GetLocalizedLogoSuffixEP` реализованы в `crates/scriptcore/src/game_locale.rs`.
+`GetLocalizedLogoSuffix`, `GetLocalizedLogoSuffixEP` и все четыре импорта
+`UI` реализованы в `crates/scriptcore/src/game_locale.rs`.

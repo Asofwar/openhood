@@ -75,6 +75,7 @@ fn original_junk_glint_adds_color_and_respects_lot_depth() -> Result<()> {
             .iter()
             .map(|&height| ParticleSprite {
                 key,
+                batch_id: -1,
                 additive: true,
                 ribbon: None,
                 position: [2., height, 2.],
@@ -174,6 +175,7 @@ fn original_junk_glint_adds_color_and_respects_lot_depth() -> Result<()> {
     let mut silhouette = |speed| -> Result<(usize, usize)> {
         let sprite = ParticleSprite {
             key,
+            batch_id: -1,
             additive: true,
             ribbon: None,
             position: [2., 0.5, 2.],
@@ -240,6 +242,7 @@ fn original_junk_glint_adds_color_and_respects_lot_depth() -> Result<()> {
     let mixed = |strip_first: bool, particles: &mut ParticlePass| -> Result<[u8; 4]> {
         let marker = ParticleSprite {
             key: (0, 0, 1),
+            batch_id: -1,
             position: [2., 0.5, 2.],
             size: [1.; 2],
             rotation: 0.,
@@ -252,6 +255,7 @@ fn original_junk_glint_adds_color_and_respects_lot_depth() -> Result<()> {
         };
         let strip = ParticleSprite {
             key: marker.key,
+            batch_id: marker.batch_id,
             position: marker.position,
             size: [0.; 2],
             rotation: 0.,

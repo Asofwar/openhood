@@ -22,13 +22,37 @@ const CAMERA: SavedCameraView = SavedCameraView {
     target: [0., 0., -10.],
 };
 
-fn projection() -> Projection {
+pub(super) fn projection() -> Projection {
     Projection::parse(
         "[options]\nresolution=1600 800 60\ndrawdistance=3",
         "",
         RULES,
     )
     .unwrap()
+}
+
+#[test]
+fn cas_frustum_preserves_roll_and_uses_its_own_clip_planes() {
+    let camera = projection()
+        .frustum_lens(
+            CAMERA,
+            true,
+            [0.; 2],
+            std::f32::consts::FRAC_PI_2,
+            Some(([1., 0., 0.], [0.5, 7.])),
+        )
+        .unwrap();
+    let sees = |center| {
+        Sphere {
+            center,
+            radius: 0.01,
+        }
+        .intersects(camera)
+    };
+    assert!(sees([0., 1.5, -2.]));
+    assert!(!sees([1.5, 0., -2.]));
+    assert!(!sees([0., 0., -0.25]));
+    assert!(!sees([0., 0., -8.]));
 }
 
 fn mount(

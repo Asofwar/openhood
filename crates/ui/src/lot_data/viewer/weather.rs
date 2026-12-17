@@ -1,0 +1,167 @@
+//! Apply live lot state to the main and reflection passes. Neither the
+//! script callback nor a pointer into its data is retained here.
+use anyhow::Result;
+use oh_render::preview::{CameraView, GammaCurve, PartLighting};
+use oh_world::lot_weather::{AreaFog, Snapshot};
+
+use super::{interior_lightmaps::LightmapRooms, BuildingView, CharacterFrame, OpenLot, Structures};
+
+mod black_light;
+mod overlays;
+pub(super) use overlays::Pass;
+
+#[derive(Default)]
+pub(super) struct Weather {
+    pub(super) state: Snapshot,
+    overlays: overlays::Overlays,
+    black_light: Option<[[f32; 4]; 2]>,
+}
+
+impl Weather {
+    pub(super) fn exterior(&self) -> bool {
+        self.state.environment.show_exterior != 0
+    }
+
+    fn visible(&self, inside: bool) -> bool {
+        if inside {
+            self.state.environment.show_interior != 0
+        } else {
+            self.exterior()
+        }
+    }
+
+    pub(super) fn actor(&self, actor: Option<&CharacterFrame>, rooms: &LightmapRooms) -> bool {
+        let env = self.state.environment;
+        if env.use_shell != 0 {
+            return false;
+        }
+        if env.show_interior == env.show_exterior {
+            return env.show_interior != 0;
+        }
+        let inside = actor.is_some_and(|frame| {
+            let [x, _, z] = frame.position;
+            rooms.floor(frame.level, [x, z]).is_some()
+        });
+        self.visible(inside)
+    }
+
+    pub(super) fn filter(&self, structures: &Structures, visible: &mut Vec<usize>) {
+        if !self.exterior() || !self.visible(true) {
+            visible.retain(|&index| {
+                self.visible(structures.parts()[index].lighting == PartLighting::Interior)
+            });
+        }
+    }
+}
+
+impl OpenLot {
+    /// Generation of the loaded lot exterior, independent of save revision.
+    pub fn shell_revision(&self) -> u64 {
+        self.weather.state.environment.shell_revision
+    }
+
+    /// An invalidated save atlas cannot describe the updated lot. For that
+    /// case the exterior is rebuilt from the current structures and the
+    /// coarsest available models, including newly created placements.
+    pub fn weather_view(&self, requested: BuildingView) -> BuildingView {
+        let env = self.weather.state.environment;
+        if env.use_shell == 0 {
+            requested
+        } else if self.has_saved_exterior()
+            && (env.shell_revision == 0 || self.structures.is_none())
+        {
+            BuildingView::SavedExterior
+        } else {
+            BuildingView::Exterior
+        }
+    }
+
+    /// Install the complete live snapshot, including an empty snapshot
+    /// when returning to the static viewer.
+    pub fn set_weather(&mut self, mut state: Snapshot) {
+        state.models.sort_unstable_by_key(|model| model.guid);
+        if state.environment.use_shell != 0 {
+            state.environment.show_interior = 0;
+        }
+        let env = state.environment;
+        if let Some(job) = &mut self.lot_lighting {
+            job.set_room_effects(&state.rooms, env.elapsed, env.fog_fade_ms);
+        }
+        if !self.minspec_shaders
+            && self.weather.black_light.is_none()
+            && state.rooms.iter().any(|room| room.black_light != 0)
+        {
+            self.weather.black_light = Some(black_light::load().unwrap_or_else(|error| {
+                self.structure_issues
+                    .push(format!("Black light: {error:#}"));
+                [[0.; 4]; 2]
+            }));
+        }
+        let (inside, outside) = (env.show_interior != 0, env.show_exterior != 0);
+        self.objects.set_lot_visibility(inside, outside);
+        self.objects.set_exterior_lod(env.use_shell != 0);
+        if let Some(probe) = &mut self.exterior_probe {
+            probe.objects.set_lot_visibility(inside, outside);
+            probe.objects.set_exterior_lod(env.use_shell != 0);
+            let old = self.weather.state.environment;
+            let changed = probe
+                .target
+                .set_diffuse_filter([env.lighting.probe_saturation, env.lighting.probe_intensity]);
+            if changed
+                || old.show_interior != env.show_interior
+                || old.show_exterior != env.show_exterior
+            {
+                probe.requested_at = None;
+            }
+        }
+        self.weather
+            .overlays
+            .invalidate(&self.weather.state, &state);
+        self.weather.state = state;
+    }
+
+    /// Apply script lighting to a newly projected view. Fog emitters are
+    /// in world coordinates while the scene camera is lot-local.
+    pub fn weather_camera(&self, mut camera: CameraView) -> Result<CameraView> {
+        let state = &self.weather.state;
+        if let Some(coefficients) = self.weather.black_light {
+            camera = camera.with_black_light(coefficients);
+        }
+        let light = state.environment.lighting;
+        if let Some((planes, weight)) = self
+            .camera_world_pose(&camera)
+            .and_then(|(eye, _)| AreaFog::blend(&state.areas, eye, state.environment.hour))
+        {
+            camera = camera.with_area_fog(planes, weight);
+        }
+        if light.sunlight != 1. {
+            let sun = camera.sun_color().map(|value| value * light.sunlight);
+            camera = camera.with_sun_color(sun);
+        }
+        let bloom = self
+            .profile_bloom
+            .filter(|_| light.bloom_threshold >= 0. && light.bloom_intensity >= 0.);
+        if light.gamma.iter().any(|v| *v > 0.) || bloom.is_some() {
+            let mut gamma = camera.gamma_curve().map_or(
+                super::installed::daylight::DEFAULT_GAMMA,
+                GammaCurve::channels,
+            );
+            for (channel, value) in gamma.iter_mut().zip(light.gamma) {
+                if value > 0. {
+                    *channel = value;
+                }
+            }
+            camera = camera.with_gamma_curve(GammaCurve::new(gamma)?);
+            if let Some(high) = bloom {
+                camera = camera.with_bloom(high);
+            }
+        }
+        Ok(camera
+            .with_lot_tint(self.lot_extent, state.environment.highlight)
+            .with_light_profile(
+                light.ambient,
+                light.sunlight,
+                [light.bloom_threshold, light.bloom_intensity],
+            ))
+    }
+}

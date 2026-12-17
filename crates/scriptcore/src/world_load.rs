@@ -1,6 +1,9 @@
 //! Read-only world package indexing for the managed bootstrap.
 
 #[cfg(native_stubs)]
+pub(crate) mod metadata;
+
+#[cfg(native_stubs)]
 use std::collections::HashSet;
 use std::env;
 use std::io::{self, Write};
@@ -43,7 +46,10 @@ pub(crate) fn request(name: &std::ffi::OsStr) {
     // finished stale world while this request is still resolving.
     store(None);
     #[cfg(native_stubs)]
-    let selected_save = crate::save_handles::configured_slot_matches(name);
+    let selected_save = Path::new(name)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("sims3"))
+        && crate::save_changes::resolve(name).is_some();
     #[cfg(not(native_stubs))]
     let selected_save = false;
     if selected_save {
@@ -152,6 +158,8 @@ fn index_world(name: &str) -> Result<IndexedWorld> {
         path.starts_with(root),
         "world source is outside the installation"
     );
+    #[cfg(native_stubs)]
+    let path = crate::save_changes::edited_world(&path)?;
     let package =
         Package::open(&path).with_context(|| format!("open world package {}", path.display()))?;
     let lots = index_lots(&package)?;
@@ -168,6 +176,27 @@ pub(crate) fn open_saved_world_base(slot: &IndexedSaveSlot) -> Result<Package> {
     let name = slot
         .active_world_name()
         .context("save world file has no installed-world name")?;
+    let path = installed_world_path(name)?;
+    let package = Package::open(&path).context("open the save's installed world")?;
+    let installed: HashSet<_> = package
+        .entries()
+        .iter()
+        .filter(|entry| entry.tgi.type_id == types::LDES)
+        .map(|entry| entry.tgi)
+        .collect();
+    ensure!(
+        slot.active_world()
+            .entries()
+            .iter()
+            .any(|entry| installed.contains(&entry.tgi)),
+        "the save and installed world share no lot descriptors"
+    );
+    Ok(package)
+}
+
+/// Resolve a player-selected world through configured installation sources only.
+#[cfg(native_stubs)]
+pub(crate) fn installed_world_path(name: &str) -> Result<PathBuf> {
     let root = env::var_os("OPENHOOD_GAME_DIR")
         .filter(|path| !path.is_empty())
         .context("set OPENHOOD_GAME_DIR")?;
@@ -193,21 +222,7 @@ pub(crate) fn open_saved_world_base(slot: &IndexedSaveSlot) -> Result<Package> {
         path.starts_with(&root) || user_worlds.is_some_and(|dir| path.starts_with(dir)),
         "saved world source is outside the configured world directories"
     );
-    let package = Package::open(&path).context("open the save's installed world")?;
-    let installed: HashSet<_> = package
-        .entries()
-        .iter()
-        .filter(|entry| entry.tgi.type_id == types::LDES)
-        .map(|entry| entry.tgi)
-        .collect();
-    ensure!(
-        slot.active_world()
-            .entries()
-            .iter()
-            .any(|entry| installed.contains(&entry.tgi)),
-        "the save and installed world share no lot descriptors"
-    );
-    Ok(package)
+    crate::save_changes::edited_world(&path)
 }
 
 /// Counts lot locations and validates each lot descriptor in a world package.

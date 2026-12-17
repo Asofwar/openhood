@@ -36,6 +36,30 @@ namespace Sims3.SimIFace
 
 namespace ScriptCore
 {
+    public struct TaskField
+    {
+        public int mIndex;
+        public RuntimeTypeHandle mTypeHandle;
+    }
+
+    public struct TaskFrame
+    {
+        public RuntimeMethodHandle mMethodHandle;
+        public uint mMethodChecksum, mIPOffset, mSPOffset;
+        public ScriptProxy mThisObj;
+        public TaskField[] mFields;
+        public object[] mEvalStack;
+    }
+
+    public struct TaskContext
+    {
+        public RuntimeMethodHandle mYieldedMethodHandle;
+        public TaskFrame[] mFrames;
+        public int mSleepTicks;
+        public Delegate mYieldCallback;
+        public uint mNativeYieldCall;
+    }
+
     public sealed class ScriptProxy : Sims3.SimIFace.ITask
     {
         public sealed class GuidValue
@@ -117,24 +141,6 @@ public static class SavedTaskResumeTests
         public object mNativeYieldingCall = null;
     }
 
-    private sealed class TaskContext
-    {
-        public int mSleepTicks;
-        public Frame[] mFrames;
-        public object mYieldCallback = null;
-        public uint mNativeYieldCall = 0;
-        public RuntimeMethodHandle mYieldedMethodHandle = default(RuntimeMethodHandle);
-    }
-
-    private sealed class Frame
-    {
-        public ScriptProxy mThisObj;
-        public RuntimeMethodHandle mMethodHandle = simulate.MethodHandle;
-        public uint mIPOffset;
-        public object mFields = null;
-        public object[] mEvalStack = null;
-    }
-
     public static void Main()
     {
         Require(AssemblyRewriter.EnableSavedTaskContinuations(), "continuations enabled");
@@ -151,6 +157,7 @@ public static class SavedTaskResumeTests
         }
         var scopeType = typeof(BootTrace).GetNestedType("SavedProxyScope", BindingFlags.NonPublic);
         scope = Activator.CreateInstance(scopeType, Instance, null, new object[] { proxies, null }, null);
+        ManagedTaskBridge.EnableLegacyRegistration();
         VerifySavedTimersAndWakes();
         VerifyPartialPass();
         VerifyLateRejection();
@@ -169,7 +176,21 @@ public static class SavedTaskResumeTests
     private static void VerifySavedTimersAndWakes()
     {
         var ready = Restore(31, -1);
-        var timed = Restore(32, 4);
+        var timed = Restore(32, 4, false, "RestoreViaTaskControl");
+        TaskContext context;
+        Require(OriginalScriptImports.GetTaskContext(32, true, out context)
+            && context.mSleepTicks == 4 && context.mFrames.Length == 1
+            && context.mFrames[0].mThisObj == timed
+            && context.mFrames[0].mMethodHandle.Equals(simulate.MethodHandle)
+            && context.mFrames[0].mFields == null, "methods-only context crosses the original export");
+        uint checksum;
+        Require(OriginalScriptImports.GetMethodChecksum(simulate, out checksum)
+            && OriginalScriptImports.GetTaskContext(32, false, out context)
+            && context.mFrames[0].mIPOffset == afterSleep
+            && context.mFrames[0].mMethodChecksum == checksum,
+            "the original handle and the full frame identify the same method body");
+        Require(!OriginalScriptImports.SetTaskContext(32, ref context),
+            "a sleeping worker cannot accept a second pending stack");
         var early = Restore(33, 9);
         var parked = Restore(34, -2);
         Require(ManagedTaskBridge.AdvanceTo(2) == 1, "only the ready stack ran");
@@ -323,7 +344,6 @@ public static class SavedTaskResumeTests
 
     private static void VerifyThreadedChildRemoval(Action<uint> sleep, MethodInfo remove)
     {
-        ManagedTaskBridge.EnableLegacyRegistration();
         var update = new ScriptProxy { ExecuteType = 3 };
         Sims3.SimIFace.Simulator.Wait = ticks => sleep(0);
         try
@@ -549,13 +569,29 @@ public static class SavedTaskResumeTests
     private static ScriptProxy NewProxy(ulong id, int ticks, bool invalidWord)
     {
         var proxy = new ScriptProxy { ObjectId = new ScriptProxy.GuidValue(id) };
-        var frame = new Frame { mThisObj = proxy, mIPOffset = invalidWord ? uint.MaxValue : afterSleep };
+        var frame = new TaskFrame { mThisObj = proxy, mMethodHandle = simulate.MethodHandle,
+            mIPOffset = invalidWord ? uint.MaxValue : afterSleep };
         proxy.mSavedTaskContext = new Context
         {
             mTaskContext = new TaskContext { mSleepTicks = ticks, mFrames = new[] { frame } }
         };
         proxies.Add(id, proxy);
         return proxy;
+    }
+
+    private static bool RestoreViaTaskControl(ulong id)
+    {
+        var proxy = (ScriptProxy)proxies[id];
+        var source = (Context)proxy.mSavedTaskContext;
+        TaskControlBridge.StageRestore(source);
+        try
+        {
+            return OriginalScriptImports.SetTaskContext(id, ref source.mTaskContext);
+        }
+        finally
+        {
+            proxy.mSavedTaskContext = null;
+        }
     }
 
     private static bool RestoreObjectStack(ulong id)

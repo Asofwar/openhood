@@ -12,9 +12,10 @@ use anyhow::{ensure, Context, Result};
 use eframe::egui::{self, Mesh, Painter, Rect, TextureHandle, TextureOptions};
 use oh_scriptcore::{
     ui_frame::{
-        QueueUiMouseV1, ResizeUiV1, UiCursorV1, UiWindowV1, VisitUiFontV1, VisitUiFrameV1,
-        VisitUiPointerFrameV1, QUEUE_UI_MOUSE_SYMBOL_V1, RESIZE_UI_SYMBOL_V1, UI_FONT_SYMBOL_V1,
-        UI_FRAME_SYMBOL_V1, UI_POINTER_FRAME_SYMBOL_V1,
+        QueueUiKeyV1, QueueUiMouseV1, ResizeUiV1, TakeCursorPositionV1, UiCursorV1, UiWindowV1,
+        VisitUiFontV1, VisitUiFrameV1, VisitUiPointerFrameV1, QUEUE_UI_KEY_SYMBOL_V1,
+        QUEUE_UI_MOUSE_SYMBOL_V1, RESIZE_UI_SYMBOL_V1, TAKE_CURSOR_POSITION_SYMBOL_V1,
+        UI_FONT_SYMBOL_V1, UI_FRAME_SYMBOL_V1, UI_POINTER_FRAME_SYMBOL_V1,
     },
     ui_image_frame::{UiImageKeyV1 as Key, UiImageV1, VisitUiImageBytesV1, VisitUiImageV1},
 };
@@ -22,6 +23,7 @@ use oh_scriptcore::{
 mod bitmap;
 mod cursor;
 mod drawable;
+mod frame_border;
 mod geometry;
 mod heads;
 mod mouse;
@@ -30,15 +32,19 @@ mod portraits;
 mod tests;
 mod text;
 
+pub(super) use bitmap::particle_image;
 use bitmap::Bitmap;
 use geometry::{tint, Plane};
 
 pub(super) struct Source {
     resize: ResizeUiV1,
+    control: Option<oh_scriptcore::ui_frame::TakeUiControlV1>,
     windows: VisitUiFrameV1,
     font: Option<VisitUiFontV1>,
     pointer: Option<VisitUiPointerFrameV1>,
     queue_mouse: Option<QueueUiMouseV1>,
+    queue_key: Option<QueueUiKeyV1>,
+    take_cursor: Option<TakeCursorPositionV1>,
     images: VisitUiImageV1,
     bytes: VisitUiImageBytesV1,
     _library: Option<Arc<libloading::Library>>,
@@ -53,6 +59,13 @@ impl Source {
                 resize: *library
                     .get::<ResizeUiV1>(RESIZE_UI_SYMBOL_V1)
                     .context("find the live UI client resize callback")?,
+                control: Some(
+                    *library
+                        .get::<oh_scriptcore::ui_frame::TakeUiControlV1>(
+                            oh_scriptcore::ui_frame::TAKE_UI_CONTROL_SYMBOL_V1,
+                        )
+                        .context("find the live UI display request reader")?,
+                ),
                 windows: *library
                     .get::<VisitUiFrameV1>(UI_FRAME_SYMBOL_V1)
                     .context("find the live UI window visitor")?,
@@ -65,11 +78,19 @@ impl Source {
                         .get::<VisitUiPointerFrameV1>(UI_POINTER_FRAME_SYMBOL_V1)
                         .context("find the live UI pointer visitor")?,
                 ),
+                take_cursor: library
+                    .get::<TakeCursorPositionV1>(TAKE_CURSOR_POSITION_SYMBOL_V1)
+                    .ok()
+                    .map(|take| *take),
                 queue_mouse: Some(
                     *library
                         .get::<QueueUiMouseV1>(QUEUE_UI_MOUSE_SYMBOL_V1)
                         .context("find the live UI mouse queue")?,
                 ),
+                queue_key: library
+                    .get::<QueueUiKeyV1>(QUEUE_UI_KEY_SYMBOL_V1)
+                    .ok()
+                    .map(|queue| *queue),
                 images: *library
                     .get::<VisitUiImageV1>(b"oh_visit_ui_image_v1")
                     .context("find the live drawable visitor")?,
@@ -172,10 +193,13 @@ impl Source {
         }
         Self {
             resize,
+            control: None,
             windows,
             font: None,
             pointer: None,
             queue_mouse: None,
+            queue_key: None,
+            take_cursor: None,
             images,
             bytes,
             _library: None,
@@ -203,6 +227,7 @@ struct Counts {
 
 pub(super) struct Layer {
     source: Source,
+    fullscreen_extent: Option<[u32; 2]>,
     portraits: portraits::Cache,
     heads: heads::Textures,
     textures: HashMap<(Key, Key), Texture>,
@@ -214,6 +239,47 @@ pub(super) struct Layer {
 }
 
 impl Layer {
+    /// Resize in physical pixels, accounting for the viewport's scale.
+    /// Refresh and fullscreen notifications use the device's actual mode.
+    pub(super) fn apply_control(&mut self, ui: &egui::Ui) -> bool {
+        let Some(take) = self.source.control else {
+            return false;
+        };
+        let control = take();
+        if control.quit != 0 {
+            return true;
+        }
+        let limit = ui.input(|input| input.max_texture_side);
+        if [control.width, control.height]
+            .iter()
+            .all(|&n| n != 0 && n as usize <= limit)
+        {
+            self.fullscreen_extent =
+                (control.fullscreen != 0).then_some([control.width, control.height]);
+            let size = egui::vec2(control.width as f32, control.height as f32)
+                / ui.ctx().pixels_per_point();
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::Fullscreen(control.fullscreen != 0));
+            if control.fullscreen == 0 {
+                ui.ctx()
+                    .send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+            }
+        }
+        false
+    }
+
+    /// A borderless window can span the monitor while rendering the game's
+    /// chosen pixel dimensions. Paint and hit testing use the same mapping.
+    pub(super) fn render_rect(&self, ui: &egui::Ui, viewport: Rect) -> Rect {
+        match self.fullscreen_extent {
+            Some([w, h]) if ui.input(|input| input.viewport().fullscreen != Some(false)) => {
+                let size = egui::vec2(w as f32, h as f32) / ui.ctx().pixels_per_point();
+                Rect::from_min_size(viewport.min, size)
+            }
+            _ => viewport,
+        }
+    }
+
     pub(super) fn set_portrait_models(&mut self, models: &[super::sims::portrait::ModelId]) {
         self.portraits.models.clear();
         self.portraits.models.extend_from_slice(models);
@@ -223,6 +289,8 @@ impl Layer {
         if !interactive {
             source.pointer = None;
             source.queue_mouse = None;
+            source.queue_key = None;
+            source.take_cursor = None;
         }
         Self::new(source)
     }
@@ -230,6 +298,7 @@ impl Layer {
     pub(super) fn new(source: Source) -> Self {
         Self {
             source,
+            fullscreen_extent: None,
             portraits: Default::default(),
             heads: Default::default(),
             textures: HashMap::new(),
@@ -242,6 +311,7 @@ impl Layer {
     }
 
     pub(super) fn paint(&mut self, ui: &egui::Ui, viewport: Rect) -> Result<()> {
+        self.apply_cursor_request(ui, viewport);
         let visit = self.source.windows;
         let pointer = self.source.pointer;
         let mut frame = Frame {
@@ -397,6 +467,11 @@ impl Frame<'_> {
             };
             if key != Key::default() || layer.thumbnail_state == 3 {
                 self.draw_image(&painter, &plane, window.color, &layer, key, false)?;
+            } else if layer.class_id == frame_border::CLASS {
+                if let Some(mesh) = frame_border::draw(&plane, &layer, window.color) {
+                    painter.add(mesh);
+                    self.counts.fills += 1;
+                }
             } else if layer.class_id == drawable::DIALOG && layer.index == 0 {
                 let color = tint(layer.background_color, window.color);
                 if color.a() != 0 {

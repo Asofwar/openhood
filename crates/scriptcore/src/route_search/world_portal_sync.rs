@@ -33,12 +33,24 @@ impl super::world::SavedSearchWorld<'_> {
             let lot = &mut current.connectivity;
             lot.lock_callbacks = enabled;
             if let Some(changes) = changes {
-                if replay(lot, edits, changes, |node| {
+                if let Some(snapshot) = &changes.rebuilt {
+                    lot.clone_from(snapshot.as_ref());
+                    lot.lock_callbacks = enabled;
+                    current.main_entrance = lot.main_entrance;
+                    continue;
+                }
+                let structural = replay(lot, edits, changes, |node| {
                     self.grids(*id)?.portal_area(node)
-                })? {
+                })?;
+                changes.entrance.apply(lot);
+                if structural || changes.entrance.refresh_boundary {
                     let view = self.lot_portals(*id, None).ok_or(Unsupported)?;
-                    if !view.rebuild(lot)? {
-                        return Err(Unsupported);
+                    if structural {
+                        if !view.rebuild(lot)? {
+                            return Err(Unsupported);
+                        }
+                    } else {
+                        view.refresh_entrance(lot)?;
                     }
                     current.main_entrance = lot.main_entrance;
                 }
@@ -96,16 +108,19 @@ fn instantiate(
 
 /// A portal is shared by the lot list and up to two area tables. Preserve
 /// this identity even when the serialized table and lot list differ in order.
-fn update_costs(lot: &mut LotConnectivity, costs: &BTreeMap<u64, f32>) {
-    if costs.is_empty() {
+fn update_properties(lot: &mut LotConnectivity, edits: &LotEdits) {
+    if edits.costs.is_empty() && edits.permissions.is_empty() {
         return;
     }
     let mut replacements = BTreeMap::new();
     let mut update = |reference: &mut Arc<PortalObject>| {
-        if let Some(&cost) = costs.get(&reference.owner) {
+        let cost = edits.costs.get(&reference.owner);
+        let permissions = edits.permissions.get(&reference.owner);
+        if cost.is_some() || permissions.is_some() {
             let replacement = replacements.entry(reference.id).or_insert_with(|| {
                 Arc::new(PortalObject {
-                    cost,
+                    cost: cost.copied().unwrap_or(reference.cost),
+                    permissions: permissions.copied().unwrap_or(reference.permissions),
                     ..(**reference).clone()
                 })
             });
@@ -131,10 +146,23 @@ fn invalidate(lot: &mut LotConnectivity, sides: [u16; 2]) {
     }
 }
 
-fn remove(lot: &mut LotConnectivity, owner: u64) {
+fn remove(
+    lot: &mut LotConnectivity,
+    owner: u64,
+    pair: Option<oh_formats::lot_routing::PortalCost>,
+) {
     let mut index = 0;
     while index < lot.portal_list.len() {
-        if lot.portal_list[index].owner != owner {
+        let portal = &lot.portal_list[index];
+        if portal.owner != owner
+            || pair.is_some_and(|p| {
+                portal
+                    .ends
+                    .iter()
+                    .zip([p.start, p.end])
+                    .any(|(a, b)| a.level != b.level || a.x != b.x || a.z != b.z)
+            })
+        {
             index += 1;
             continue;
         }
@@ -150,6 +178,9 @@ fn remove(lot: &mut LotConnectivity, owner: u64) {
             lot.footprints.retain(|f| !ids.contains(&f.id));
             lot.removed_footprints.extend(ids);
         }
+        if pair.is_some() {
+            break;
+        }
     }
 }
 
@@ -160,10 +191,17 @@ fn replay(
     changes: &LotEdits,
     locate: impl Fn(NodePoint) -> Result<u16, Unsupported>,
 ) -> Result<bool, Unsupported> {
-    update_costs(lot, &changes.costs);
+    update_properties(lot, changes);
+    for &area in &changes.dirty_areas {
+        if let Some(record) = lot.areas.get_mut(usize::from(area)) {
+            record.connected = false;
+            lot.tunnels_built = false;
+        }
+    }
     for &change in &changes.changes {
         match change {
-            Change::Remove(owner) => remove(lot, owner),
+            Change::Remove(owner) => remove(lot, owner, None),
+            Change::RemovePair(pair) => remove(lot, pair.owner, Some(pair)),
             Change::Add(index) => {
                 let source = edits.added.get(index).ok_or(Unsupported)?;
                 let portal = instantiate(source, index, lot.shared_area, &locate)?;
@@ -215,6 +253,27 @@ mod tests {
         lot.areas[5].internal = vec![second];
         lot.areas[7].portals = vec![Some(third)];
         lot
+    }
+
+    #[test]
+    fn masks_are_shared_by_lot_and_area_views_without_changing_other_owners() {
+        let mut current = lot();
+        let mut edits = PortalEdits::default();
+        edits.set_cost(9, 88, 9.);
+        edits.set_permissions(9, 88, 0x100);
+        let other = current.portal_list[2].permissions;
+        assert_eq!(
+            replay(&mut current, &edits, &edits.lots[&9], |_| panic!()),
+            Ok(false)
+        );
+        assert_eq!(current.portal_list[0].permissions, 0x100);
+        assert_eq!(current.portal_list[0].cost, 9.);
+        assert_eq!(current.areas[5].internal[0].permissions, 0x100);
+        assert_eq!(current.portal_list[2].permissions, other);
+        assert!(Arc::ptr_eq(
+            &current.portal_list[0],
+            current.areas[4].portals[0].as_ref().unwrap()
+        ));
     }
 
     #[test]

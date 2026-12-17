@@ -18,6 +18,12 @@ pub extern "system" fn oh_camera_enable_map_events(sink: Option<MapSink>) -> i32
     i32::from(sink.is_some_and(|sink| MAP_EVENTS.set(sink).is_ok()))
 }
 
+pub(super) fn controller_event(event: u32, value: u32) {
+    if let Some(sink) = MAP_EVENTS.get() {
+        sink(event, value);
+    }
+}
+
 fn notify(event: u32, enabled: bool) {
     if !MAP_EVENTS
         .get()
@@ -29,6 +35,10 @@ fn notify(event: u32, enabled: bool) {
             "OnCameraAtMaxZoom"
         });
     }
+}
+
+pub(super) fn notify_mode(enabled: bool) {
+    notify(MAP_VIEW_ENABLED, enabled);
 }
 
 pub(crate) fn enable(seconds: f32) {

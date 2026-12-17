@@ -9,7 +9,8 @@ use oh_formats::{
 };
 use oh_render::{
     character_material::{
-        apply_hat, prepare_skin_tone, Compositor, Layer, Map, MaterialSlot, Recipe,
+        apply_hat, prepare_skin_tone, ComposedMaterial, Compositor, Layer, Map, MaterialSlot,
+        Recipe,
     },
     preview::{prepare_texture, GpuMaterials, PreparedTexture, PreviewRenderer},
 };
@@ -21,6 +22,22 @@ use super::{read, Gpu};
 pub(super) struct Appearance {
     pub character: oh_assets::game_character::GameCharacter,
     pub materials: Vec<Material>,
+    pub bytes: Arc<[u8]>,
+}
+
+pub(super) struct Colors {
+    pub maps: Vec<Arc<ComposedMaterial>>,
+    pub slots: Vec<MaterialSlot>,
+}
+
+impl Colors {
+    pub fn bind(
+        &self,
+        gpu: Gpu<'_>,
+        renderer: &PreviewRenderer,
+    ) -> Result<(GpuMaterials, Vec<Option<usize>>)> {
+        renderer.bind_character_colors(gpu.0, &self.maps, &self.slots)
+    }
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -92,10 +109,19 @@ impl Appearance {
     pub fn upload(
         &self,
         vfs: &Vfs,
-        (device, queue): Gpu<'_>,
+        gpu: Gpu<'_>,
         renderer: &PreviewRenderer,
         compositor: &Compositor,
     ) -> Result<(GpuMaterials, Vec<Option<usize>>)> {
+        self.compose(vfs, gpu, compositor)?.bind(gpu, renderer)
+    }
+
+    pub fn compose(
+        &self,
+        vfs: &Vfs,
+        (device, queue): Gpu<'_>,
+        compositor: &Compositor,
+    ) -> Result<Colors> {
         let appearance = &self.character.outfit.appearance;
         let paint = CharacterPaint(vfs);
         let mut warnings = Vec::new();
@@ -191,6 +217,9 @@ impl Appearance {
             )?;
             colors.push(Arc::new(color));
         }
-        renderer.bind_character_colors(device, &colors, &slots)
+        Ok(Colors {
+            maps: colors,
+            slots,
+        })
     }
 }

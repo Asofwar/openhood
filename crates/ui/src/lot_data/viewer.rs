@@ -39,8 +39,8 @@ use super::{
     objects::{self, LotObjectGpu, LotObjects, ObjectStatus},
     prepare_terrain_with_holes,
     structures::{
-        self, prepare_structures_with_details, BuildingView, RoofDetails, RoofVisibility,
-        StructureKind, Structures,
+        self, prepare_with_openings, BuildingView, RoofDetails, RoofVisibility, StructureKind,
+        Structures,
     },
 };
 use crate::viewer_data::{
@@ -448,11 +448,14 @@ pub struct OpenLot {
     streets: Option<WorldContextMesh>,
     clear_noon_lighting: bool,
     minspec_shaders: bool,
+    profile_bloom: Option<bool>,
     neighborhood_lods: Vec<WorldContextMesh>,
     saved_exterior: Option<WorldContextMesh>,
     world_terrain_selection: Option<WorldTerrainSelection>,
     world_terrain_shadow: Option<WorldTerrainShadow>,
     structures: Option<(Structures, GpuMesh)>,
+    build: Option<build_update::Building>,
+    finishes_live: Option<finishes_live::Building>,
     wall_geometry: LotDetailStatus,
     lot_lighting: Option<oh_world::lot_lighting_job::LotLightingJob>,
     /// Solver level of lot level 0 for [`Self::lot_lighting`]: the lot's lowest level.
@@ -466,6 +469,7 @@ pub struct OpenLot {
     object_gpu: LotObjectGpu,
     indicators: indicators::Indicators,
     floor_marks: floor_marks::FloorMarks,
+    weather: weather::Weather,
     individual_object_draws: bool,
     probe_yaw: f32,
     exterior_probe: Option<ExteriorProbe>,
@@ -496,6 +500,30 @@ pub fn open_lot(
 pub fn open_lot_with_install(
     preset: &str,
     sources: &[PathBuf],
+    roots: (Option<&Path>, Option<&Path>),
+    locale: u8,
+    budget: usize,
+    gpu: (&wgpu::Device, &wgpu::Queue),
+    preview: &PreviewRenderer,
+) -> Result<OpenLot> {
+    open_lot_with_edits(
+        preset,
+        (sources, Vec::new()),
+        roots,
+        locale,
+        budget,
+        gpu,
+        preview,
+    )
+}
+
+/// Decoded overrides keyed by lot resource. Missing bytes remove an existing entry.
+pub type LotEdits = Vec<(Tgi, Option<Vec<u8>>)>;
+
+/// The live world supplies decoded lot resources that supersede the on-disk save.
+pub fn open_lot_with_edits(
+    preset: &str,
+    (sources, edits): (&[PathBuf], LotEdits),
     (game_dir, user_dir): (Option<&Path>, Option<&Path>),
     locale: u8,
     budget: usize,
@@ -533,7 +561,7 @@ pub fn open_lot_with_install(
         let installed_paths: Vec<_> = mounts.iter().map(|s| s.path().to_owned()).collect();
         let (base_world, explicit_index) = select_base_world(world, sources, &installed_paths);
         base_world_index = explicit_index;
-        let imported = installed::read_lot_with_ground_context(world, key.parse()?, base_world)?;
+        let imported = installed::read_lot_edit(world, key.parse()?, base_world, edits)?;
         scene.replace(imported.spec)?;
         issues.extend(imported.issues);
         installed_parts = Some(imported.catalog);
@@ -690,6 +718,8 @@ fn prepare_open_lot(
     let mut terrain_openings = Vec::new();
     let mut lot_lighting_display_level = 0;
     let mut on_wall = BTreeSet::new();
+    let mut saved_openings = installed::openings::Saved::default();
+    let mut geometry = installed::openings::Geometry::default();
     let installed_settings = installed_parts
         .as_ref()
         .map(|_| TerrainLod::from_user_dir());
@@ -714,7 +744,9 @@ fn prepare_open_lot(
         houseboat = parts.houseboat;
         world_origin = Some(parts.origin);
         object_appearance = parts.object_appearance;
-        finishes = installed::apply_surface_finishes(&mut lot, parts.finishes, parts.ground_floors);
+        let mut bindings = parts.finishes;
+        let stilts = std::mem::take(&mut bindings.stilts);
+        finishes = installed::apply_surface_finishes(&mut lot, bindings, parts.ground_floors);
         wall_heights = parts.wall_heights;
         wall_geometry = parts.wall_geometry;
         if let Some(ground) = parts.world_ground {
@@ -733,6 +765,7 @@ fn prepare_open_lot(
         }
         structure_issues.extend(parts.attachments.apply(&mut lot, &vfs));
         structure_issues.extend(parts.stairs.apply(&mut lot, &vfs, &mut object_appearance));
+        structure_issues.extend(stilts.apply(&mut lot, &vfs, &mut object_appearance));
         lot_lighting_lowest_level = parts.lowest_level;
         terrain_openings = parts.terrain_openings;
         lot_lighting_display_level = parts.display_level;
@@ -760,12 +793,16 @@ fn prepare_open_lot(
         } else if !lot.walls.is_empty() && wall_geometry == LotDetailStatus::Complete {
             wall_geometry = LotDetailStatus::Unknown;
         }
-        let (opening_issues, hanging) = installed::openings::apply(
-            &mut lot,
+        let (saved, hanging, mut opening_issues) = installed::openings::collect(
+            &lot,
             &vfs,
             parts.lowest_level,
             &object_appearance.wall_locations,
+            &object_appearance.native_ids,
         );
+        saved_openings = saved;
+        geometry = saved_openings.apply(&mut lot, &vfs, parts.lowest_level, &[]);
+        opening_issues.append(&mut geometry.issues);
         if !opening_issues.is_empty() && wall_geometry == LotDetailStatus::Complete {
             wall_geometry = LotDetailStatus::Unknown;
         }
@@ -775,7 +812,7 @@ fn prepare_open_lot(
             let (issues, details) = roof.apply(&mut lot, &vfs);
             structure_issues.extend(issues);
             roof_details = details;
-            match roof.gable_walls(&mut lot, &parts.upper_edges, &finishes.walls) {
+            match roof.active_gables(&mut lot, &parts.upper_edges, &finishes.walls, &roof_details) {
                 Ok(gables) => {
                     roof_details.walls = gables.walls;
                     roof_details.near = gables.near;
@@ -817,31 +854,7 @@ fn prepare_open_lot(
         )?
     };
     let load_texture = |key, options: TextureOptions| {
-        if let Some((atlas, image)) = &roof_details.gable_atlas {
-            if key == *atlas {
-                anyhow::ensure!(
-                    image.size.iter().all(|&side| side <= options.max_dimension),
-                    "texture exceeds the GPU limit"
-                );
-                return Ok(PreparedTexture {
-                    size: image.size,
-                    row_pitch: image.row_pitch,
-                    layout: image.layout,
-                    data: image.data.clone(),
-                });
-            }
-        }
-        if let Some((atlas, bytes)) = &roof_details.atlas {
-            if key == *atlas {
-                return decode_image(bytes, options);
-            }
-        }
-        match finishes.recipes.get(&key) {
-            Some(recipe) => {
-                crate::viewer_data::object_recipe::compose_program(assets.vfs(), recipe, options)
-            }
-            None => objects::read_image(assets.vfs(), key, options),
-        }
+        build_update::material(&roof_details, &finishes, assets.vfs(), key, options)
     };
     let mut paint_blends = BTreeMap::new();
     // Ground under coplanar floors would share their depth; the floors replace it.
@@ -1297,13 +1310,14 @@ fn prepare_open_lot(
             }
         }
     }
-    let structures = prepare_structures_with_details(
+    let structures = prepare_with_openings(
         &lot,
         &roof_details,
         &finishes.walls,
         &finishes.floors,
         &room_surfaces,
         &wall_heights,
+        &geometry.floors,
     )?
     .map(|structures| -> Result<_> {
         // Room light maps follow on the first frame, see `OpenLot::refresh_interior_lightmaps`.
@@ -1336,6 +1350,7 @@ fn prepare_open_lot(
     objects.set_world_heading(world_heading.unwrap_or_default());
     objects.bind_native_ids(&object_appearance.native_ids, &object_appearance.hideable);
     objects.apply_placement_appearance(&object_appearance.diffuse, &object_appearance.plant_models);
+    objects.scale_stilts(&object_appearance.stilt_scale);
     objects.set_wall_objects(on_wall);
     let minspec_shaders = installed_settings.is_some_and(TerrainLod::force_minspec_shaders);
     let mirror_mode = if minspec_shaders {
@@ -1363,6 +1378,7 @@ fn prepare_open_lot(
                 &object_appearance.diffuse,
                 &object_appearance.plant_models,
             );
+            objects.scale_stilts(&object_appearance.stilt_scale);
             let target = SceneProbe::new(device, preview, 64)?;
             object_gpu.reserve_scene_probe(target.resident_bytes())?;
             Ok(ExteriorProbe {
@@ -1434,6 +1450,7 @@ fn prepare_open_lot(
         streets,
         clear_noon_lighting: false,
         minspec_shaders,
+        profile_bloom: installed_settings.and_then(TerrainLod::bloom_high_resolution),
         neighborhood_lods,
         saved_exterior,
         world_terrain_selection,
@@ -1446,11 +1463,32 @@ fn prepare_open_lot(
         interior_lightmaps: interior_lightmaps::UploadedLightmaps::new(
             interior_lightmaps::LightmapRooms::new(&room_surfaces),
         ),
+        build: installed_lot_instance.map(|_| build_update::Building {
+            roof_details,
+            finishes,
+            room_surfaces,
+            wall_heights,
+            textures,
+            saved: saved_openings,
+            doors: geometry.doors,
+            revision: 0,
+            force: false,
+            overrides: Vec::new(),
+            cleared: false,
+        }),
+        finishes_live: installed_lot_instance.map(|_| finishes_live::Building {
+            revision: 0,
+            active: Vec::new(),
+            built: 0,
+            stairs: object_appearance.stair_parts,
+            stilts: object_appearance.stilt_parts,
+        }),
         objects,
         assets,
         object_gpu,
         indicators: indicators::Indicators::default(),
         floor_marks: floor_marks::FloorMarks::default(),
+        weather: weather::Weather::default(),
         individual_object_draws: false,
         probe_yaw: world_heading.unwrap_or_default(),
         houseboat,
@@ -1941,13 +1979,17 @@ fn read_live_paint(
     Ok((mask_size, mips))
 }
 
+mod build_update;
 mod created_models;
+mod finishes_live;
+pub use finishes_live::SurfaceMaterial;
 mod floor_marks;
 mod indicators;
 mod photo;
 mod picking;
 mod terrain_update;
-pub use super::objects::{ClockPose, ObjectMaterial};
+mod weather;
+pub use super::objects::{ClockPose, LiveMedia, MediaCommand, ObjectMaterial, ObjectOverlay};
 pub use created_models::CreatedModel;
 pub use floor_marks::FloorTile;
 pub use indicators::SlotModel;
@@ -1967,6 +2009,7 @@ pub struct LotParticles<'a> {
 
 enum ScenePass<'a> {
     Live(Option<LotParticles<'a>>),
+    Cas,
     Photograph,
 }
 
@@ -1980,6 +2023,7 @@ impl ScenePass<'_> {
         // Only the live camera retains its sub-metre shadow anchor across frames.
         let projection = match self {
             Self::Live(_) => shadow.camera.projection(camera, light),
+            Self::Cas => return None,
             Self::Photograph => TerrainShadowCamera::default().projection(camera, light),
         }?;
         Some(TerrainShadowFrame {
@@ -2057,11 +2101,68 @@ impl OpenLot {
         self.objects.material_owners()
     }
 
+    /// Start a complete media snapshot. Its previous leases allow the visitor
+    /// to skip unchanged frames and meshes, even for large portraits.
+    pub fn begin_scene_media(&self) -> LiveMedia {
+        self.objects.begin_scene_media()
+    }
+
+    pub fn set_scene_media(&mut self, media: LiveMedia) {
+        if let Some(probe) = &mut self.exterior_probe {
+            probe.objects.set_scene_media(&media);
+        }
+        self.objects.set_scene_media(&media);
+    }
+
+    /// Load an immutable design image once and share it between both views.
+    /// Replaced keys disappear with the next material snapshot.
+    pub fn set_design_images(
+        &mut self,
+        rows: &[ObjectMaterial],
+        mut load: impl FnMut(Tgi) -> Result<Option<PreparedTexture>>,
+    ) -> Result<()> {
+        let keys: BTreeSet<_> = rows
+            .iter()
+            .filter(|row| row.lod.type_id == 0)
+            .map(|row| row.diffuse)
+            .chain(self.objects.design_stairs().values().copied())
+            .collect();
+        let images = self.objects.design_images();
+        images.retain(|key, _| keys.contains(key));
+        for key in keys {
+            if let std::collections::btree_map::Entry::Vacant(entry) = images.entry(key) {
+                if let Some(image) = load(key)? {
+                    entry.insert(std::sync::Arc::new(image));
+                }
+            }
+        }
+        if let Some(probe) = &mut self.exterior_probe {
+            probe.objects.design_images().clone_from(images);
+        }
+        Ok(())
+    }
+
     /// A complete snapshot. Absent entries resume using their saved color preset.
     pub fn set_object_materials(&mut self, materials: &[ObjectMaterial]) {
         self.objects.set_object_materials(materials);
         if let Some(probe) = &mut self.exterior_probe {
             probe.objects.set_object_materials(materials);
+        }
+    }
+
+    /// Replace the per-mesh suppression list without detaching an object's children.
+    pub fn set_suppressed_models(&mut self, ids: &[u64]) {
+        self.objects.set_suppressed_models(ids);
+        if let Some(probe) = &mut self.exterior_probe {
+            probe.objects.set_suppressed_models(ids);
+        }
+    }
+
+    /// Replace live scratch and selected material maps in both views of the lot.
+    pub fn set_object_overlays(&mut self, overlays: &[ObjectOverlay]) {
+        self.objects.set_object_overlays(overlays);
+        if let Some(probe) = &mut self.exterior_probe {
+            probe.objects.set_object_overlays(overlays);
         }
     }
 
@@ -2078,6 +2179,13 @@ impl OpenLot {
         self.objects.set_clock_poses(poses);
         if let Some(probe) = &mut self.exterior_probe {
             probe.objects.set_clock_poses(poses);
+        }
+    }
+
+    /// Switch the ambient baseline without unloading geometry or losing daylight.
+    pub fn set_dark_lot(&mut self, enabled: bool) {
+        if let Some(job) = &mut self.lot_lighting {
+            job.set_dark_lot(enabled);
         }
     }
 
@@ -2348,9 +2456,28 @@ impl OpenLot {
         self.structures.as_ref().map(|(structures, _)| structures)
     }
 
+    /// Repitch the imported slopes and their gable ends once per edit.
+    pub fn refresh_roofs(
+        &mut self,
+        device: &wgpu::Device,
+        copy: impl FnOnce(u64, &[u32], &mut [f32], &mut u32, &[[u32; 3]], &mut [u8]) -> u64,
+    ) -> Result<()> {
+        if let Some((structures, gpu)) = &mut self.structures {
+            if structures.refresh_roofs(device, gpu, copy)? {
+                self.weather.changed_structure();
+            }
+        }
+        Ok(())
+    }
+
     /// Reads the same ECS lot used to prepare terrain and other render assets.
     pub fn simulation_lot(&mut self) -> Option<LotSpec> {
         self.scene.snapshot()
+    }
+
+    /// Shared part decoders for transient character previews.
+    pub fn character_assets(&self) -> &AssetServer {
+        &self.assets
     }
 
     /// Borrows this lot's package mount, with the same installation and user overrides.
@@ -2419,6 +2546,11 @@ impl OpenLot {
                     self.interior_lightmaps.invalidate();
                     return Err(error);
                 }
+            }
+        }
+        if !self.minspec_shaders {
+            if let (Some(job), Some((_, mesh))) = (&self.lot_lighting, &mut self.structures) {
+                preview.set_mesh_room_effects(queue, mesh, |room| job.room_shading(room));
             }
         }
         Ok(())
@@ -2525,6 +2657,17 @@ impl OpenLot {
         target: [f32; 3],
         size: [u32; 2],
     ) -> Result<CameraView> {
+        self.view_from_world_lens(eye, target, size, None)
+    }
+
+    /// A live scripted camera may override the usual horizontal field of view.
+    pub fn view_from_world_lens(
+        &self,
+        eye: [f32; 3],
+        target: [f32; 3],
+        size: [u32; 2],
+        lens: Option<f32>,
+    ) -> Result<CameraView> {
         let local = |world| {
             self.particle_position(world, false)
                 .map(Vec3::from_array)
@@ -2532,7 +2675,8 @@ impl OpenLot {
         };
         let eye = local(eye)?;
         let target = local(target)?;
-        self.start.view_at(eye, target, eye.distance(target), size)
+        self.start
+            .project(eye, target, eye.distance(target), size, lens)
     }
 
     /// Converts the displayed lot camera's planes into the saved world's coordinates.
@@ -2605,6 +2749,27 @@ impl OpenLot {
         )
     }
 
+    /// Draw only the room and actors selected by the CAS scene channel.
+    /// Keep the lot and its display lists intact for the return to the world.
+    pub fn draw_cas(
+        &mut self,
+        gpu: (&wgpu::Device, &wgpu::Queue),
+        preview: &PreviewRenderer,
+        renderer: &SceneRenderer,
+        target: &RenderTarget,
+        camera: &CameraView,
+        options: &LotFrameOptions,
+    ) -> Result<(LotFrameStatus, Option<PendingSceneTiming>)> {
+        self.draw_view(
+            gpu,
+            preview,
+            renderer,
+            target,
+            camera,
+            (options, ScenePass::Cas),
+        )
+    }
+
     fn draw_view(
         &mut self,
         gpu: (&wgpu::Device, &wgpu::Queue),
@@ -2615,7 +2780,9 @@ impl OpenLot {
         (options, pass): (&LotFrameOptions, ScenePass<'_>),
     ) -> Result<(LotFrameStatus, Option<PendingSceneTiming>)> {
         self.picking.begin_frame();
+        let ground_level = self.level_id(0);
         let live = matches!(pass, ScenePass::Live(_));
+        let cas = matches!(pass, ScenePass::Cas);
         let LotParticles {
             swarm: particles,
             jet_rate,
@@ -2625,17 +2792,19 @@ impl OpenLot {
                 self.refresh_interior_lightmaps(gpu, preview)?;
                 particles.unwrap_or_default()
             }
-            ScenePass::Photograph => LotParticles::default(),
+            ScenePass::Photograph | ScenePass::Cas => LotParticles::default(),
         };
-        let solver = self.lot_lighting.as_ref().map(|job| {
+        let solver = self.lot_lighting.as_ref().filter(|_| !cas).map(|job| {
             interior_lightmap_solver::SolverLightmaps::new(job, self.lot_lighting_lowest_level)
         });
-        let lighting_redraw = (!self.interior_lightmaps_ready()).then_some(Duration::ZERO);
+        let lighting_redraw = (!cas && !self.interior_lightmaps_ready()).then_some(Duration::ZERO);
         let world_terrain_near_chunks = self
             .world_terrain_selection
             .as_mut()
+            .filter(|_| !cas)
             .map(|selection| selection.update(gpu.1, &self.terrain, camera));
-        let uses_distant_terrain = options.light.shadows
+        let uses_distant_terrain = !cas
+            && options.light.shadows
             && (self
                 .world_terrain_selection
                 .as_ref()
@@ -2663,19 +2832,23 @@ impl OpenLot {
                 + self.distant_terrain.len()
                 + self.neighborhood_lods.len(),
         );
-        surfaces.push(terrain);
-        self.picking.surface(Surface::LotTerrain);
-        if options.view == BuildingView::SavedExterior {
+        if !cas {
+            surfaces.push(terrain);
+            self.picking.surface(Surface::LotTerrain);
+        }
+        if !cas && options.view == BuildingView::SavedExterior {
             let shell = self
                 .saved_exterior
                 .as_ref()
                 .context("missing saved exterior model")?;
-            surfaces.push(StaticBatch {
-                mesh: &shell.mesh,
-                parts: None,
-            });
-            self.picking.surface(Surface::Shell);
-        } else if let Some((structures, mesh)) = &self.structures {
+            if self.weather.exterior() {
+                surfaces.push(StaticBatch {
+                    mesh: &shell.mesh,
+                    parts: None,
+                });
+                self.picking.surface(Surface::Shell);
+            }
+        } else if let Some((structures, mesh)) = self.structures.as_ref().filter(|_| !cas) {
             structures.visible_parts_with_focus(
                 camera.eye(),
                 options.view,
@@ -2683,6 +2856,7 @@ impl OpenLot {
                 self.wall_cutaway_focus,
                 &mut self.visible_parts,
             )?;
+            self.weather.filter(structures, &mut self.visible_parts);
             surfaces.push(StaticBatch {
                 mesh,
                 parts: Some(&self.visible_parts),
@@ -2713,6 +2887,9 @@ impl OpenLot {
         for (&id, (mesh, visible)) in &self.characters {
             if options.view != BuildingView::SavedExterior
                 && *visible
+                && self
+                    .weather
+                    .actor(self.scene.character(id), &self.interior_lightmaps.rooms)
                 && selected
                     .zip(self.scene.character(id))
                     .is_none_or(|(levels, frame)| levels.contains(&frame.level))
@@ -2725,7 +2902,7 @@ impl OpenLot {
         // Every building view keeps the exterior probe: exterior surfaces of an opened
         // level are lit like those of the full building, while room surfaces choose
         // their own model in the shader.
-        let exterior = options.view != BuildingView::SavedExterior;
+        let exterior = !cas && options.view != BuildingView::SavedExterior;
         if let Some(probe) = self.exterior_probe.as_mut().filter(|_| live) {
             if exterior {
                 if let Err(error) = probe.target.prepare_diffuse_fallback(gpu) {
@@ -2762,6 +2939,7 @@ impl OpenLot {
                         source,
                     );
                 }
+                probe.objects.apply_weather(&mut frame, &self.weather.state);
                 if let Some(read) = jet_rate {
                     probe.objects.apply_particle_jet_rates(&mut frame, read);
                 }
@@ -2793,14 +2971,21 @@ impl OpenLot {
                         RoofVisibility::Always,
                         &mut visible_parts,
                     )?;
+                    self.weather.filter(structures, &mut visible_parts);
                     capture_surfaces.push(StaticBatch {
                         mesh,
                         parts: Some(&visible_parts),
                     });
                 }
-                capture_surfaces.extend(self.characters.values().filter_map(|(mesh, visible)| {
-                    visible.then_some(StaticBatch { mesh, parts: None })
-                }));
+                capture_surfaces.extend(self.characters.iter().filter_map(
+                    |(&id, (mesh, visible))| {
+                        (*visible
+                            && self
+                                .weather
+                                .actor(self.scene.character(id), &self.interior_lightmaps.rooms))
+                        .then_some(StaticBatch { mesh, parts: None })
+                    },
+                ));
                 let prepared = self.object_gpu.prepare(gpu, preview, &frame)?;
                 let submitted =
                     renderer.capture_probe(
@@ -2833,15 +3018,20 @@ impl OpenLot {
         let captured_probe = exterior_probe
             .filter(|probe| probe.target.is_ready())
             .map(|probe| &probe.target);
-        let probe_redraw = self.exterior_probe.as_ref().and_then(|probe| {
-            if probe.target.is_pending() {
-                Some(Duration::from_millis(16))
-            } else {
-                exterior.then(|| probe.until_capture().max(Duration::from_millis(16)))
-            }
-        });
+        let probe_redraw = self
+            .exterior_probe
+            .as_ref()
+            .filter(|_| !cas)
+            .and_then(|probe| {
+                if probe.target.is_pending() {
+                    Some(Duration::from_millis(16))
+                } else {
+                    exterior.then(|| probe.until_capture().max(Duration::from_millis(16)))
+                }
+            });
         let shadow_frustum =
             world_shadow.and_then(|shadow| ViewFrustum::from_projection(shadow.projection));
+        self.objects.hide_unbound(cas);
         let (casters, mut frame) = if options.view == BuildingView::SavedExterior {
             (
                 shadow_frustum
@@ -2852,6 +3042,11 @@ impl OpenLot {
         } else {
             self.objects
                 .hide_wall_objects(matches!(options.view, BuildingView::WallsDown(_)));
+            if let Some(build) = &self.build {
+                self.objects.set_hidden_doors(
+                    build.hidden_doors(self.structures.as_ref().map(|s| &s.0), &self.visible_parts),
+                );
+            }
             self.objects.update_with_terrain_shadow(
                 &self.assets,
                 camera,
@@ -2865,6 +3060,7 @@ impl OpenLot {
             self.objects
                 .apply_interior_light(&mut frame, &self.interior_lightmaps.rooms, source);
         }
+        self.objects.apply_weather(&mut frame, &self.weather.state);
         if let Some(read) = jet_rate {
             self.objects.apply_particle_jet_rates(&mut frame, read);
         }
@@ -2887,19 +3083,40 @@ impl OpenLot {
             Vec::new()
         };
         indicators.retain(|draw| draw.visible(camera));
-        let burnt = self.floor_marks.draws(
-            gpu,
-            preview,
-            renderer,
-            self.assets.vfs(),
-            (
-                &self.interior_lightmaps.rooms,
-                solver
-                    .as_ref()
-                    .map(|s| s as &dyn interior_lightmaps::LightmapSource),
-            ),
-            selected,
-        )?;
+        let ground_visible =
+            selected.is_none_or(|levels| ground_level.is_some_and(|level| levels.contains(&level)));
+        let mut burnt = if cas {
+            Vec::new()
+        } else {
+            self.floor_marks.draws(
+                gpu,
+                preview,
+                renderer,
+                self.assets.vfs(),
+                (
+                    &self.interior_lightmaps.rooms,
+                    solver
+                        .as_ref()
+                        .map(|s| s as &dyn interior_lightmaps::LightmapSource),
+                ),
+                selected,
+            )?
+        };
+        if !cas {
+            burnt.extend(self.weather.draws(weather::Pass {
+                gpu,
+                renderer,
+                vfs: self.assets.vfs(),
+                structures: self.structures.as_ref().map(|(structures, _)| structures),
+                ground_visible,
+                roof_visible: match options.roofs {
+                    RoofVisibility::Always => true,
+                    RoofVisibility::ExteriorOnly => options.view.opened_level().is_none(),
+                    RoofVisibility::Hidden => false,
+                },
+                issues: &mut self.structure_issues,
+            }));
+        }
         let (prepared, prepared_casters) = self.object_gpu.prepare_with_terrain_shadow(
             gpu,
             preview,
@@ -2943,7 +3160,7 @@ impl OpenLot {
         let used_world_terrain_shadow = terrain_shadow.is_some();
         let local_surface_count = surfaces.len();
         surfaces.extend(exterior_terrain_batches(
-            &self.exterior_terrain,
+            if cas { &[] } else { &self.exterior_terrain },
             world_terrain_near_chunks.unwrap_or_default(),
             |bounds| camera.aabb_visible(bounds),
         ));
@@ -2951,21 +3168,28 @@ impl OpenLot {
         surfaces.extend(
             self.distant_terrain
                 .iter()
+                .filter(|_| !cas)
                 .filter_map(|mesh| mesh.batch_if_visible(|bounds| camera.aabb_visible(bounds))),
         );
         let distant_world_terrain_mesh_draws = surfaces.len() - overlap_end;
         let world_terrain_mesh_draws = surfaces.len() - local_surface_count;
         let local_and_terrain_count = surfaces.len();
         self.picking.world_terrain(local_and_terrain_count);
-        surfaces.extend(self.neighborhood_lods.iter().filter_map(|mesh| {
-            let batch = mesh.batch_if_visible(|bounds| camera.aabb_visible(bounds))?;
-            self.picking.surface(Surface::Neighbor(mesh.lot));
-            Some(batch)
-        }));
+        surfaces.extend(
+            self.neighborhood_lods
+                .iter()
+                .filter(|_| !cas)
+                .filter_map(|mesh| {
+                    let batch = mesh.batch_if_visible(|bounds| camera.aabb_visible(bounds))?;
+                    self.picking.surface(Surface::Neighbor(mesh.lot));
+                    Some(batch)
+                }),
+        );
         let neighborhood_lod_draws = surfaces.len() - local_and_terrain_count;
         let streets = self
             .streets
             .as_ref()
+            .filter(|_| !cas)
             .and_then(|mesh| mesh.batch_if_visible(|bounds| camera.aabb_visible(bounds)));
         let streets_drawn = streets.is_some();
         if streets_drawn {
@@ -2975,6 +3199,7 @@ impl OpenLot {
         let sea = self
             .sea
             .as_ref()
+            .filter(|_| !cas)
             .filter(|sea| self.clear_noon_lighting && camera.eye()[1] > sea.surface_y)
             .and_then(|sea| {
                 sea.surface
@@ -3009,8 +3234,13 @@ impl OpenLot {
                 },
             ),
         )?;
-        self.picking
-            .submit(gpu, preview, (camera, target.size, probe), &batches)?;
+        self.picking.submit(
+            gpu,
+            preview,
+            (camera, target.size, probe),
+            &batches,
+            particles,
+        )?;
         let metrics = self.assets.metrics();
         let mut status = LotFrameStatus {
             actors_drawn,

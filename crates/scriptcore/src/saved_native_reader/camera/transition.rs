@@ -90,6 +90,11 @@ pub(super) fn separation(eye: [f32; 3], point: [f32; 3]) -> f32 {
     (z * z + y * y + x * x).sqrt()
 }
 
+pub(super) fn orientation(view: SavedCameraView, centre: [f32; 3]) -> Option<[f32; 2]> {
+    let orbit = Orbit::from_view(view, centre)?;
+    Some([orbit.pitch.to_degrees(), orbit.yaw.to_degrees()])
+}
+
 impl Orbit {
     fn from_view(view: SavedCameraView, centre: [f32; 3]) -> Option<Self> {
         let [x, y, z]: [f32; 3] = std::array::from_fn(|i| view.target[i] - view.eye[i]);
@@ -231,6 +236,17 @@ pub(in crate::saved_native_reader) struct Transition {
 }
 
 impl Transition {
+    pub(super) fn clear_sky(&mut self) {
+        self.sky = None;
+    }
+    pub(super) fn finish(&mut self) {
+        if let Some(curve) = self.curve.as_mut() {
+            if curve.duration > 0. {
+                curve.elapsed = curve.duration - 0.001;
+            }
+        }
+    }
+
     pub(super) fn centre(&self, view: SavedCameraView) -> [f32; 3] {
         match self.sky {
             None => view.target,
@@ -391,7 +407,6 @@ impl Transition {
         true
     }
 
-    #[cfg(test)]
     pub(super) fn active(&self) -> bool {
         self.curve.is_some()
     }
@@ -417,10 +432,38 @@ impl Transition {
         let current = Orbit::from_view(view, centre)?;
         let sample = curve.sample(current, seconds);
         let orbit = sample.unwrap_or_else(|| curve.settled(current));
-        let limits = curve.limits.at(orbit.distance);
+        let result = self.project(centre, orbit, curve.limits)?;
+        self.curve = sample.map(|_| curve);
+        Some(result)
+    }
+
+    pub(super) fn input(
+        &mut self,
+        view: SavedCameraView,
+        tuning: &CameraTuning,
+        distance: f32,
+        [pitch, yaw]: [f32; 2],
+    ) -> Option<SavedCameraView> {
+        let centre = self.centre(view);
+        let mut orbit = Orbit::from_view(view, centre)?;
+        orbit.distance = distance;
+        orbit.pitch += pitch;
+        orbit.yaw = (orbit.yaw + yaw).rem_euclid(std::f32::consts::TAU);
+        let pose = self.project(centre, orbit, Limits::read(tuning)?)?;
+        self.curve = None;
+        Some(pose)
+    }
+
+    fn project(
+        &mut self,
+        centre: [f32; 3],
+        orbit: Orbit,
+        config: Limits,
+    ) -> Option<SavedCameraView> {
+        let limits = config.at(orbit.distance);
         let pitch = limits.constrain(orbit.pitch);
-        let sky = curve.limits.look_at_sky && pitch - limits.horizon > 0.001;
-        let physical = if sky || !curve.limits.look_at_sky {
+        let sky = config.look_at_sky && pitch - limits.horizon > 0.001;
+        let physical = if sky || !config.look_at_sky {
             pitch.min(limits.horizon)
         } else {
             pitch
@@ -441,7 +484,6 @@ impl Transition {
             return None;
         }
         self.sky = sky.then_some(SkyView { centre, target });
-        self.curve = sample.map(|_| curve);
         Some(result)
     }
 }

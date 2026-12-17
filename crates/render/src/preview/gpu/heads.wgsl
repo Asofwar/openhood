@@ -36,7 +36,8 @@ fn vertex(
     let relative = source - vec3(0., mask.y, 0.);
     let human = mask.x - length(relative);
     let pet = select(relative.y, source.z - mask.z, relative.y > 0.);
-    return Head(camera * vec4(position, 1.), normal, uv, select(human, pet, mask.w != 0.),
+    let coverage = select(select(human, pet, mask.w != 0.), 1., mask.x < 0.);
+    return Head(camera * vec4(position, 1.), normal, uv, coverage,
         illuminate(normal, 4u, 1.));
 }
 
