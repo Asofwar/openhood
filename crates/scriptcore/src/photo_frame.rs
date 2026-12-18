@@ -5,7 +5,8 @@
 pub const PHOTO_BYTES: usize = 512 * 512 * 4;
 
 /// All pointers are borrowed for one call. The renderer writes a complete
-/// top-down RGBA8 frame on success (1). Failure (0) leaves no valid image.
+/// top-down RGBA8 frame on success (1). Any other status leaves no valid
+/// image: [`PHOTO_WAIT_EXPIRED`], [`PHOTO_WAIT_ABORTED`], or 0 for the rest.
 pub type PhotoProducerV1 = unsafe extern "system" fn(
     style: u32,
     subjects: *const u64,
@@ -13,6 +14,11 @@ pub type PhotoProducerV1 = unsafe extern "system" fn(
     rgba: *mut u8,
     size: usize,
 ) -> i32;
+
+/// No model of a subject arrived within the frames the scene waits.
+pub const PHOTO_WAIT_EXPIRED: i32 = 2;
+/// The scene stopped serving frames while the photo waited for a model.
+pub const PHOTO_WAIT_ABORTED: i32 = 3;
 
 pub type SetPhotoProducerV1 = extern "system" fn(Option<PhotoProducerV1>) -> i32;
 pub const SET_PHOTO_PRODUCER_V1: &[u8] = b"oh_set_photo_producer_v1\0";

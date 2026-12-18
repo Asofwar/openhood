@@ -615,7 +615,7 @@ fn level_query_height(y: f32) -> f32 {
     }
 }
 
-fn lot_fail_line(
+pub(super) fn lot_fail_line(
     entry: &str,
     check: impl std::fmt::Display,
     [x, y, z]: [f32; 3],
@@ -1672,6 +1672,29 @@ mod tests {
             assert_eq!(level_query_height(y), f32::MIN);
         }
         assert_eq!(level_query_height(3.25), 3.25);
+    }
+
+    #[test]
+    fn a_routing_rectangle_without_the_half_tile_margin_refuses_the_lot_search() {
+        use crate::saved_native_reader::frame_candidates;
+
+        let whole = [-0.5, -0.5, 30.5, 20.5];
+        assert_eq!(
+            frame_candidates([(7, whole, false), (9, whole, true)].into_iter()),
+            Ok(vec![9])
+        );
+        for odd in [
+            [0.0, -0.5, 30.5, 20.5],
+            [-0.5, 0.0, 30.5, 20.5],
+            [-0.5, -0.5, 30.0, 20.5],
+            [-0.5, -0.5, 30.5, 20.25],
+        ] {
+            // The odd rectangle refuses even when the point is far from it.
+            assert_eq!(
+                frame_candidates([(9, whole, true), (7, odd, false)].into_iter()),
+                Err("lot_bounds lot=0000000000000007".to_owned())
+            );
+        }
     }
 
     #[test]

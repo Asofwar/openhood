@@ -4588,6 +4588,8 @@ fn every_border_point_a_lot_frame_holds_gets_a_lot_location() -> Result<()> {
                         continue;
                     }
                     held += 1;
+                    // The padded routing rectangle must preselect what the frame holds.
+                    assert!(placement.contains_world_xz(position), "{id:016X}");
                     lot_location_on_lot(&package, id, position, 2)
                         .with_context(|| format!("lot {id:016X} at {position:?}"))?;
                 }

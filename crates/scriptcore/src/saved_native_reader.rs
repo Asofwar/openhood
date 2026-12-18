@@ -3564,15 +3564,17 @@ fn saved_frame_lot(position: [f32; 3]) -> Result<Option<SavedPointLot>, String> 
     else {
         return Ok(None);
     };
-    let readers = READERS.lock().map_err(|_| "reader_lock".to_owned())?;
-    let reader = readers.active.as_ref().ok_or("no_reader")?;
-    let routing = reader.routing.as_ref().ok_or("no_routing")?;
+    let candidates = {
+        let readers = READERS.lock().map_err(|_| "reader_lock".to_owned())?;
+        let reader = readers.active.as_ref().ok_or("no_reader")?;
+        let routing = reader.routing.as_ref().ok_or("no_routing")?;
+        frame_candidates(routing.lots.iter().map(|lot| {
+            let near = lot.contains_world_xz([x, 0.0, z]);
+            (lot.id(), lot.local_bounds(), near)
+        }))?
+    };
     let mut selected = None;
-    for lot in &routing.lots {
-        if !lot.contains_world_xz([x, 0.0, z]) {
-            continue;
-        }
-        let id = lot.id();
+    for id in candidates {
         let holds = crate::save_handles::lot_frame_holds(&package, id, position)
             .map_err(|error| format!("lot_frame lot={id:016X} error=\"{error:#}\""))?;
         if holds {
@@ -3584,16 +3586,45 @@ fn saved_frame_lot(position: [f32; 3]) -> Result<Option<SavedPointLot>, String> 
     Ok(selected.map(|lot| (package, lot)))
 }
 
+/// The lots whose padded routing rectangle is near the point, from each
+/// lot's id, routing bounds and nearness. The preselection is sound only
+/// while every rectangle carries the half-tile margin around whole tiles,
+/// so any other rectangle refuses the query, whichever lot it belongs to.
+#[cfg(native_stubs)]
+fn frame_candidates(lots: impl Iterator<Item = (u64, [f32; 4], bool)>) -> Result<Vec<u64>, String> {
+    let mut near_lots = Vec::new();
+    for (id, [min_x, min_z, max_x, max_z], near) in lots {
+        let (width, depth) = (max_x - 0.5, max_z - 0.5);
+        if min_x != -0.5 || min_z != -0.5 || width.fract() != 0.0 || depth.fract() != 0.0 {
+            return Err(format!("lot_bounds lot={id:016X}"));
+        }
+        if near {
+            near_lots.push(id);
+        }
+    }
+    Ok(near_lots)
+}
+
+/// `World_GetRoomIdAtPosImpl` finds the lot as `World_GetLotLocationImpl`
+/// does, by the lot's own frame.
 #[cfg(native_stubs)]
 pub(crate) fn room_at_position(position: [f32; 3], definition: i32) -> i16 {
-    let room = || -> Option<i16> {
-        let Some((package, lot)) = saved_point_lot(position)? else {
-            return Some(-1);
+    const ENTRY: &str = "World_GetRoomIdAtPosImpl";
+    let room = || -> Result<i16, String> {
+        let Some((package, lot)) = saved_frame_lot(position)? else {
+            return Ok(-1);
         };
-        crate::save_handles::room_at_lot_position(&package, lot, position, definition).ok()
+        crate::save_handles::room_at_lot_position(&package, lot, position, definition)
+            .map_err(|error| format!("lot_query lot={lot:016X} error=\"{error:#}\""))
     };
-    room().unwrap_or_else(|| {
-        record_unimplemented("World_GetRoomIdAtPosImpl");
+    room().unwrap_or_else(|check| {
+        if sacs::query_trace() {
+            eprintln!(
+                "{}",
+                component_queries::lot_fail_line(ENTRY, check, position, definition)
+            );
+        }
+        record_unimplemented(ENTRY);
         -1
     })
 }

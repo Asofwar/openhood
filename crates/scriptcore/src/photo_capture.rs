@@ -1,8 +1,8 @@
 //! One managed photo request owns both the wait and the result. The camera
 //! runs on the application's scene worker while other script tasks can run.
 
-use crate::photo_frame::{PhotoProducerV1, PHOTO_BYTES};
-use anyhow::{ensure, Context, Result};
+use crate::photo_frame::{PhotoProducerV1, PHOTO_BYTES, PHOTO_WAIT_ABORTED, PHOTO_WAIT_EXPIRED};
+use anyhow::Result;
 use std::ffi::c_void;
 use std::sync::{OnceLock, RwLock};
 
@@ -36,11 +36,30 @@ pub extern "system" fn oh_set_photo_producer_v1(producer: Option<PhotoProducerV1
     1
 }
 
-fn render(style: u32, subjects: &[u64]) -> Result<Vec<u8>> {
+/// The `PHOTO_FAIL` check and the error of a producer status other than 1.
+fn producer_refusal(status: i32) -> Refusal {
+    let (check, error) = match status {
+        PHOTO_WAIT_EXPIRED => (
+            "wait_expired",
+            "no model of a photo subject arrived in time",
+        ),
+        PHOTO_WAIT_ABORTED => (
+            "wait_aborted",
+            "the scene stopped while a photo waited for a model",
+        ),
+        _ => ("render", "scene could not capture a photo"),
+    };
+    (check, anyhow::anyhow!(error))
+}
+
+/// A refusing check and its error.
+type Refusal = (&'static str, anyhow::Error);
+
+fn render(style: u32, subjects: &[u64]) -> Result<Vec<u8>, Refusal> {
     let guard = PRODUCER
         .read()
-        .map_err(|_| anyhow::anyhow!("poisoned photo producer"))?;
-    let produce = guard.context("no saved scene for a photo")?;
+        .map_err(|_| ("render", anyhow::anyhow!("poisoned photo producer")))?;
+    let produce = guard.ok_or_else(|| ("render", anyhow::anyhow!("no saved scene for a photo")))?;
     let mut image = vec![0; PHOTO_BYTES];
     // SAFETY: Both arrays live until the producer returns. The registration
     // read lock keeps the application callback alive for the same interval.
@@ -53,7 +72,9 @@ fn render(style: u32, subjects: &[u64]) -> Result<Vec<u8>> {
             image.len(),
         )
     };
-    ensure!(status == 1, "scene could not capture a photo");
+    if status != 1 {
+        return Err(producer_refusal(status));
+    }
     Ok(image)
 }
 
@@ -101,11 +122,11 @@ pub(crate) fn request(style: u32, subjects: Option<Option<Vec<u64>>>, callback: 
     let Some(photo) = crate::tasks::external(|| render(style, ids)) else {
         return;
     };
-    let rendered = photo.is_ok();
-    let result = photo.and_then(|image| crate::photo_resource::store(&image));
+    let result = photo
+        .and_then(|image| crate::photo_resource::store(&image).map_err(|error| ("store", error)));
     let (instance, type_id, group) = match &result {
         Ok(key) => (key.instance, key.type_id, key.group),
-        Err(error) => {
+        Err((_, error)) => {
             use std::io::Write;
             let _ = writeln!(
                 std::io::stderr().lock(),
@@ -117,10 +138,7 @@ pub(crate) fn request(style: u32, subjects: Option<Option<Vec<u64>>>, callback: 
     // The borrowed delegate is valid only on the resumed P/Invoke stack.
     let delivered = sink(callback, caller, instance, type_id, group);
     match &result {
-        Err(error) => refuse(
-            if rendered { "store" } else { "render" },
-            &format!(" error=\"{error:#}\""),
-        ),
+        Err((check, error)) => refuse(check, &format!(" error=\"{error:#}\"")),
         Ok(_) if delivered != 1 => refuse("deliver", &format!(" status={delivered}")),
         Ok(_) => {}
     }
@@ -165,6 +183,15 @@ mod tests {
             photo_fail_line("subject_array", 3, None, ""),
             "PHOTO_FAIL entry=World_CapturePhoto check=subject_array style=3 subjects=invalid"
         );
+    }
+
+    #[test]
+    fn an_ended_wait_is_a_refusal_of_its_own() {
+        let check = |status| producer_refusal(status).0;
+        assert_eq!(check(PHOTO_WAIT_EXPIRED), "wait_expired");
+        assert_eq!(check(PHOTO_WAIT_ABORTED), "wait_aborted");
+        assert_eq!(check(0), "render");
+        assert_eq!(check(-7), "render");
     }
 
     #[test]
