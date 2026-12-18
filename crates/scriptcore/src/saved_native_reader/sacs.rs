@@ -25,7 +25,7 @@ const REQUEST: &str = "SACS_RequestStateImpl";
 
 /// Read once: track changes are committed every frame.
 #[cfg(native_stubs)]
-fn query_trace() -> bool {
+pub(crate) fn query_trace() -> bool {
     static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *TRACE.get_or_init(|| std::env::var_os("OPENHOOD_QUERY_TRACE").is_some())
 }

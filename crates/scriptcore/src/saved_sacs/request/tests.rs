@@ -151,6 +151,38 @@ fn a_restored_playing_actor_without_a_live_clip_does_not_wait_for_it() {
     );
 }
 
+fn restored_playing_in_public_state() -> SavedDriver {
+    let mut driver = fixture();
+    let DriverSource::Saved(saved) = &mut driver.source else {
+        unreachable!()
+    };
+    saved.actors[0].states = [3, 3, 0, 0, 3, 0];
+    saved.actors[0].flags = NORMAL;
+    saved.actors[0].control = 2;
+    subscribe(&mut driver);
+    driver
+}
+
+#[test]
+fn a_restored_wait_in_a_public_state_completes_it_before_the_next_state() {
+    let mut driver = restored_playing_in_public_state();
+    let mut out = Frame::default();
+    assert_eq!(driver.request(22, 4, 0x1c0, &mut out), 0);
+    assert_eq!(events(&mut out), [(10, 22), (10, 4)]);
+    assert!(driver.advance(&mut out, |_| true, || 0.));
+    assert_eq!(events(&mut out), [(7, 2), (5, 22), (3, 4), (7, 2), (5, 22)]);
+}
+
+#[test]
+fn an_interrupting_request_ends_a_restored_wait_without_completing_it() {
+    let mut driver = restored_playing_in_public_state();
+    let mut out = Frame::default();
+    assert_eq!(driver.request(22, 4, INTERRUPT | NORMAL, &mut out), 0);
+    out.events.clear();
+    assert!(driver.advance(&mut out, |_| true, || 0.));
+    assert_eq!(events(&mut out), [(3, 4), (7, 2), (5, 22)]);
+}
+
 #[test]
 fn an_active_actor_keeps_its_tracks_without_losing_the_owners_following_actions() {
     let mut driver = fixture();
