@@ -6697,8 +6697,8 @@ impl RangeRecord {
         }
     }
 
-    /// The nearer distance from `query` to the centre or the lowered
-    /// centre, when the record has a position. Diagnostics only.
+    /// The distance from `query` to the segment between the centre and the
+    /// lowered centre, when the record has a position. Diagnostics only.
     fn distance(&self, query: [f32; 3]) -> Option<f32> {
         let from = |centre: [f32; 3]| {
             let [dx, dy, dz] = [0, 1, 2].map(|i| centre[i] - query[i]);
@@ -6709,7 +6709,8 @@ impl RangeRecord {
             | Self::Unshaped(sight::UnshapedReach::Unknown | sight::UnshapedReach::Absent) => None,
             Self::Measured { centre, drop, .. } => {
                 let [x, y, z] = *centre;
-                Some(from(*centre).min(from([x, y + drop, z])))
+                let (low, high) = (y.min(y + drop), y.max(y + drop));
+                Some(from([x, query[1].clamp(low, high), z]))
             }
             Self::Unshaped(sight::UnshapedReach::Point(point, _)) => Some(from(*point)),
         }
@@ -6920,7 +6921,7 @@ mod tests {
 
     #[cfg(native_stubs)]
     #[test]
-    fn a_capsule_reports_the_nearer_of_its_two_centres() {
+    fn a_capsule_measures_to_the_segment_between_its_centres() {
         use super::{sight::UnshapedReach, RangeRecord};
         let capsule = RangeRecord::Measured {
             centre: [0., 2.5, 0.],
@@ -6930,6 +6931,8 @@ mod tests {
         };
         assert_eq!(capsule.distance([0., 0., 0.]), Some(1.5));
         assert_eq!(capsule.distance([0., 3., 0.]), Some(0.5));
+        // Beside the segment the vertical offset does not count.
+        assert_eq!(capsule.distance([0.75, 2., 0.]), Some(0.75));
         let unknown = RangeRecord::Unshaped(UnshapedReach::Unknown);
         assert_eq!(unknown.distance([0.; 3]), None);
     }

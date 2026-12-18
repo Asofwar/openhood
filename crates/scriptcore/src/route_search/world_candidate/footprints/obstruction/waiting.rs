@@ -60,7 +60,9 @@ impl SavedSearchWorld<'_> {
         };
         if let Some(lot) = lot {
             let local = lot.local(position);
-            if lot.contains(local) {
+            // Without a door table the step is skipped for any room.
+            let portals = self.portals.iter().find(|(id, _)| *id == lot.id);
+            if let Some((_, portals)) = portals.filter(|_| lot.contains(local)) {
                 let nearest = lot
                     .nearest_level(local, false)
                     .map_err(refused("room_level"))?;
@@ -68,10 +70,8 @@ impl SavedSearchWorld<'_> {
                     .grids(lot.id)
                     .and_then(|grids| grids.region(0, [local.x, local.z], nearest))
                     .map_err(refused("room"))?;
-                if let Some((_, portals)) = self.portals.iter().find(|(id, _)| *id == lot.id) {
-                    if in_doorway(&portals.connectivity, room, level, position, radius) {
-                        return Ok(64);
-                    }
+                if in_doorway(&portals.connectivity, room, level, position, radius) {
+                    return Ok(64);
                 }
             }
         }
