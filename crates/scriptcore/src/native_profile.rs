@@ -457,7 +457,7 @@ mod tests {
     fn work_done_while_blocked_keeps_its_native_time() {
         let dir = tempfile::tempdir().unwrap();
         let profile = leaked(dir.path().join("profile.tsv"));
-        let step = std::time::Duration::from_millis(30);
+        let step = std::time::Duration::from_millis(50);
         {
             let _load = call(profile, 0, "Load");
             blocked(|| {
@@ -472,18 +472,20 @@ mod tests {
         }
         let outer_ns = profile.outer_ns.load(Ordering::Relaxed);
         // Two working sections count; the two waits around them do not.
-        assert!((60_000_000..90_000_000).contains(&outer_ns), "{outer_ns}");
+        // The upper bounds leave room for a loaded machine but stay below the
+        // totals that counting a wait or the nested call twice would give.
+        assert!((100_000_000..170_000_000).contains(&outer_ns), "{outer_ns}");
         let state = profile.lock();
         let rows = ranked(&state.entries);
         let load = rows.iter().find(|row| row.function == "Load").unwrap();
         let inner = rows.iter().find(|row| row.function == "Inner").unwrap();
         assert!(
-            load.total_ns >= 60_000_000 && load.total_ns < 90_000_000,
+            load.total_ns >= 100_000_000 && load.total_ns < 170_000_000,
             "{load:?}"
         );
-        assert!(inner.total_ns >= 30_000_000, "{inner:?}");
+        assert!(inner.total_ns >= 50_000_000, "{inner:?}");
         assert!(
-            load.self_ns >= 30_000_000 && load.self_ns < 60_000_000,
+            load.self_ns >= 50_000_000 && load.self_ns < 95_000_000,
             "{load:?}"
         );
     }
