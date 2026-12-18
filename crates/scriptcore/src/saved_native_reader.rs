@@ -6708,9 +6708,14 @@ impl RangeRecord {
             Self::Never
             | Self::Unshaped(sight::UnshapedReach::Unknown | sight::UnshapedReach::Absent) => None,
             Self::Measured { centre, drop, .. } => {
+                // A non-finite centre has no measurable distance; `clamp`
+                // would also panic on a NaN bound.
+                if !centre.iter().all(|value| value.is_finite()) {
+                    return None;
+                }
                 let [x, y, z] = *centre;
                 let (low, high) = (y.min(y + drop), y.max(y + drop));
-                Some(from([x, query[1].clamp(low, high), z]))
+                Some(from([x, query[1].max(low).min(high), z]))
             }
             Self::Unshaped(sight::UnshapedReach::Point(point, _)) => Some(from(*point)),
         }
@@ -6933,6 +6938,13 @@ mod tests {
         assert_eq!(capsule.distance([0., 3., 0.]), Some(0.5));
         // Beside the segment the vertical offset does not count.
         assert_eq!(capsule.distance([0.75, 2., 0.]), Some(0.75));
+        let lost = RangeRecord::Measured {
+            centre: [0., f32::NAN, 0.],
+            drop: -1.,
+            margin: f32::INFINITY,
+            node: None,
+        };
+        assert_eq!(lost.distance([0.; 3]), None);
         let unknown = RangeRecord::Unshaped(UnshapedReach::Unknown);
         assert_eq!(unknown.distance([0.; 3]), None);
     }
