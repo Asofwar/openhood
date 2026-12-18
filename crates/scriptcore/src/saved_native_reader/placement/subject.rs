@@ -96,6 +96,7 @@ impl PlacementSubject {
         let (areas, extent) = placement_areas(reader, subject)?;
         if areas.is_empty() {
             ordinary_subject(subject, level)?;
+            car_build_restriction(reader, subject)?;
         }
         let children = effect_children(reader, subject)?;
         let own = if areas.is_empty() {
@@ -344,6 +345,32 @@ pub(super) fn model_box(reader: &Reader, subject: &NativeObjectState) -> Option<
     map_tag::local_bounds(reader, subject).ok().map(|_| true)
 }
 
+/// In an editor with the building restriction on, the original sends a car
+/// (Steering type 2) through the general zone rule of the whole-object
+/// check under an extra condition that is not analysed. Other non-Sim
+/// steered models take the any-zone answer.
+pub(super) fn car_build_restriction(
+    reader: &Reader,
+    subject: &NativeObjectState,
+) -> Result<(), Unsupported> {
+    let spatial = &subject.spatial;
+    if spatial.steering
+        && spatial.steering_kind == 2
+        && !spatial.sim
+        && modes::is_restricted()
+        && reader.play_mode.editor()
+    {
+        return refuse("subject_catalog", || {
+            format!(
+                "object={:016X} objd={:?} reason=car_build_restriction",
+                subject.guid,
+                subject.catalog.map(|key| key.instance)
+            )
+        });
+    }
+    Ok(())
+}
+
 /// Own areas are tested only for the catalog whose placement path is
 /// established: the UFO abduction jig and objects with the same placement
 /// words. Every other catalog, and every area outside the analysed
@@ -482,6 +509,8 @@ pub(super) fn ordinary_subject(subject: &NativeObjectState, level: i32) -> Resul
         // The lot test reads Steering only to waive the building zone check
         // for a non-Sim, so a steered model follows the model rules below.
         // Placement without a model, or of an effect, is not analysed.
+        // Own areas still refuse Steering: their per-area checks are
+        // analysed only for the abduction jig catalog, not for vehicles.
         let unanalysed = if !subject.spatial.model {
             Some("no_model")
         } else if subject.spatial.effect {

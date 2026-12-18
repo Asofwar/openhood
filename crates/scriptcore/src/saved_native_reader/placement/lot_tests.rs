@@ -889,6 +889,46 @@ fn a_steered_model_follows_the_ordinary_model_rules() {
 }
 
 #[test]
+fn a_car_without_own_areas_is_refused_under_the_editor_build_restriction() {
+    use crate::{saved_native_reader::lot_state::modes, user_tools::PlayMode};
+    with_lot(|_| {
+        let mut readers = READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        let sim = reader
+            .world
+            .handle_for_guid(7)
+            .and_then(|h| reader.world.get(h))
+            .unwrap()
+            .clone();
+        let object = |kind| NativeObjectState {
+            guid: 40,
+            catalog: Some(FREE_MODEL),
+            spatial: NativeSpatialComponents {
+                model: true,
+                steering: true,
+                steering_kind: kind,
+                ..Default::default()
+            },
+            ..sim.clone()
+        };
+        let check = |reader: &crate::saved_native_reader::Reader, kind| {
+            crate::saved_native_reader::placement::subject::car_build_restriction(
+                reader,
+                &object(kind),
+            )
+        };
+        assert!(modes::is_restricted());
+        assert_eq!(check(reader, 2), Ok(()));
+        reader.play_mode = PlayMode::Build;
+        // The car's extra zone condition is not analysed.
+        assert_eq!(check(reader, 2), Err(Unsupported));
+        // Any other steered model takes the any-zone answer.
+        assert_eq!(check(reader, 3), Ok(()));
+        reader.play_mode = PlayMode::Live;
+    });
+}
+
+#[test]
 fn a_room_of_definition_three_is_not_enough_for_a_platform() {
     with_lot(|_| {
         for point in [[0.5, 5., 0.5], [6., 5., 4.], [7., 5., 4.]] {
