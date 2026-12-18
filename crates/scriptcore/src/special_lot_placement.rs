@@ -268,7 +268,8 @@ impl CatalogPlacement {
     /// Whether the lot placement test at level 0 reduces, for this object,
     /// to the lot bounds, the level range and the room check: no footprint,
     /// no wall placement or cutouts, and none of the flags whose checks
-    /// OpenHood does not model.
+    /// OpenHood does not model. Higher storeys add two conditions that the
+    /// caller tests separately.
     pub(crate) fn only_rooms_matter(&self) -> bool {
         const OBJECT_FLAGS: u32 = 0x400 | 0x10_0000 | 0x200_0000 | 0x400_0000 | 0x4000_0000;
         const SECONDARY_FLAGS: u32 = 0x20 | 0x40;

@@ -484,6 +484,9 @@ fn effect_children(reader: &Reader, subject: &NativeObjectState) -> Result<Vec<u
         .collect()
 }
 
+/// Secondary OBJD flag that tests the storey below a point above level 0.
+const STOREY_BELOW: u32 = 0x2;
+
 pub(super) fn ordinary_subject(subject: &NativeObjectState, level: i32) -> Result<(), Unsupported> {
     let fail = |reason: &str| {
         refuse("subject_catalog", || {
@@ -496,11 +499,10 @@ pub(super) fn ordinary_subject(subject: &NativeObjectState, level: i32) -> Resul
     let Some(key) = subject.catalog.filter(|key| key.type_id == types::OBJD) else {
         return fail("no_objd");
     };
-    let Some(Ok(profile)) = crate::object_factory::saved_or_catalog(key)
-        .ok()
-        .flatten()
-        .map(|data| objd::parse(&data))
-    else {
+    let Some(data) = crate::object_factory::saved_or_catalog(key).ok().flatten() else {
+        return fail("unreadable_objd");
+    };
+    let Ok(profile) = objd::parse(&data) else {
         return fail("unreadable_objd");
     };
     let ordinary = if subject.spatial.sim {
@@ -529,10 +531,14 @@ pub(super) fn ordinary_subject(subject: &NativeObjectState, level: i32) -> Resul
                 )
             });
         }
-        // On the ground floor the same catalog conditions apply as for
-        // objects placed along lot edges. Movement flags do not create an
-        // area or add a constraint without the corresponding placement mask.
-        if level == 0 && !subject.spatial.footprint {
+        // On every storey the same catalog conditions apply as for objects
+        // placed along lot edges. Movement flags do not create an area or
+        // add a constraint without the corresponding placement mask. Above
+        // the ground floor secondary flag 1 adds a test of the storey below,
+        // and on level 1 the key added in OBJD version 0x19 selects a test
+        // that is not analysed. Every installed catalog with that key is
+        // already refused by its object flags.
+        if level >= 0 && !subject.spatial.footprint {
             let catalog = CatalogPlacement {
                 object_flags: profile.object_flags,
                 secondary_flags: profile.secondary_flags,
@@ -542,12 +548,18 @@ pub(super) fn ordinary_subject(subject: &NativeObjectState, level: i32) -> Resul
                 placement_masks: profile.placement_masks,
                 footprint: subject.spatial.footprint,
             };
-            if catalog.only_rooms_matter() {
+            let storey_below = level > 0 && profile.secondary_flags & STOREY_BELOW != 0;
+            let level_key = level == 1
+                && match objd::has_level_one_key(&data) {
+                    Ok(set) => set,
+                    Err(_) => return fail("unreadable_objd"),
+                };
+            if catalog.only_rooms_matter() && !storey_below && !level_key {
                 return Ok(());
             }
             return refuse("subject_catalog", || {
                 format!(
-                    "object={:016X} level={level} objd={:016X} flags={:#x}/{:#x} wall={:#x} cutouts={} masks={:#x} build={:#x}",
+                    "object={:016X} level={level} objd={:016X} flags={:#x}/{:#x} wall={:#x} cutouts={} masks={:#x} build={:#x} level_key={level_key}",
                     subject.guid,
                     key.instance,
                     profile.object_flags,
