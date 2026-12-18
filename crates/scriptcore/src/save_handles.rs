@@ -1479,6 +1479,29 @@ impl PuddleLot {
         Ok(self.building_surfaces(modes, false)?.0)
     }
 
+    /// Every edge of the wall graph the physics reads, whatever its
+    /// catalog product, with each level it stands on.
+    pub(super) fn wall_graph_edges(&self) -> Result<Vec<([[f32; 2]; 2], i32)>> {
+        let graph = lot::parse_walls(&read_lot_resource(
+            &self.package,
+            Tgi {
+                type_id: types::LOT_WALL,
+                group: WALL_QUERY_GRAPH_GROUP,
+                instance: self.lot_id,
+            },
+        )?)?;
+        let mut edges = Vec::new();
+        for edge in &graph.edges {
+            let [first, second] = edge.vertices.map(|id| &graph.vertices[&id]);
+            let ends = [first.position, second.position];
+            edges.push((ends, first.floor));
+            if second.floor != first.floor {
+                edges.push((ends, second.floor));
+            }
+        }
+        Ok(edges)
+    }
+
     /// Route rays intersect the roof itself. The sound focus only needs
     /// optional roof heights for the walls below.
     pub(super) fn building_surfaces(
@@ -3369,6 +3392,15 @@ mod tests {
         );
         let unsupported = staged.reader.unsupported_calls()?;
         assert_eq!(unsupported.get("World_CanSeeObjectImpl"), None);
+        // The `walk-ag` line meets the same wall by its corner, where the
+        // wall it borders is a little nearer than the one along the corner.
+        let walker = 0x8B09_0051_4BB8_3B00;
+        crate::saved_native_reader::set_object_position(walker, [1473.789, 10.985588, 1518.1079]);
+        let eye = [1472.7656, 12.676253, 1516.837];
+        assert_eq!(
+            crate::saved_native_reader::sight_answer(eye, walker, true),
+            Ok(false)
+        );
         // Through the opening of that window the passage stays unsupported:
         // which window the wall's tile lists first is not reproduced.
         crate::saved_native_reader::set_object_position(target, [1474.665, 10.985173, 1516.25]);

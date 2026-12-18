@@ -122,6 +122,9 @@ struct Record {
 struct Building {
     floors: PuddleLot,
     walls: Vec<WallBox>,
+    /// Every edge of the lot's wall graph with its level, the walls the
+    /// scene leaves out included.
+    graph: Vec<([[f32; 2]; 2], i32)>,
     roofs: Vec<scene_ray::roofs::Roof>,
 }
 
@@ -343,7 +346,10 @@ impl<C: FnMut(Tgi) -> anyhow::Result<Option<u32>>> SightWorld for SceneSight<'_,
             return Ok(None);
         }
         let Some(spot) = scene.wall_spot(reader, hit.point).map_err(fail)? else {
-            return Ok(None);
+            // Without a wall the original would turn the eye along an empty
+            // wall; how it handles that is not analysed.
+            scene.refuse("window without wall", hit.guid);
+            return Err(los::Unsupported);
         };
         let wall = scene.wall_direction(reader, &spot).map_err(fail)?;
         window::eye_past(wall, eye, self.goal, hit.point).map_err(|reason| {
@@ -636,9 +642,13 @@ impl RouteScene {
                             let (walls, roofs) = floors
                                 .building_surfaces(modes, true)
                                 .map_err(|_| self.refuse("lot walls and roofs", id))?;
+                            let graph = floors
+                                .wall_graph_edges()
+                                .map_err(|_| self.refuse("lot walls and roofs", id))?;
                             Some(Building {
                                 floors,
                                 walls,
+                                graph,
                                 roofs,
                             })
                         }
@@ -809,25 +819,33 @@ impl RouteScene {
             terrain,
         )
         .map_err(|reason| self.refuse(reason, id))?;
-        let walls = building
-            .walls
-            .iter()
-            .filter(|wall| wall.level == level)
-            .map(|wall| [wall.a, wall.b]);
-        match window::nearest_wall([hit[0], hit[2]], walls) {
-            Ok(Some(ends)) => Ok(Some(WallSpot {
-                index,
-                lot: id,
-                ends,
-                hit,
-            })),
-            // TS3W then searches the level below, around the same tile.
-            Ok(None) if building.walls.iter().any(|wall| wall.level < level) => {
-                Err(self.refuse("wall search", id))
+        // Without a wall around the point TS3W searches the level below,
+        // down to the lowest one.
+        for level in (floors.levels()[0]..=level).rev() {
+            let walls = building
+                .walls
+                .iter()
+                .filter(|wall| wall.level == level)
+                .map(|wall| [wall.a, wall.b]);
+            let graph = building
+                .graph
+                .iter()
+                .filter(|&&(_, at)| at == level)
+                .map(|&(ends, _)| ends);
+            match window::nearest_wall([hit[0], hit[2]], walls, graph) {
+                Ok(Some(ends)) => {
+                    return Ok(Some(WallSpot {
+                        index,
+                        lot: id,
+                        ends,
+                        hit,
+                    }))
+                }
+                Ok(None) => {}
+                Err(reason) => return Err(self.refuse(reason, id)),
             }
-            Ok(None) => Ok(None),
-            Err(reason) => Err(self.refuse(reason, id)),
         }
+        Ok(None)
     }
 
     /// The world direction from the first end of the spot's wall to the
