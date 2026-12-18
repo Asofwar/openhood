@@ -669,6 +669,18 @@ fn a_runtime_joint_link_across_groups_stays_open() {
     crate::simulator_table::install(
         SimulatorTables::after_pending_adds(reader.handle(), &[0x50, 0x51]).unwrap(),
     );
+    let rig = Tgi {
+        type_id: oh_formats::types::RIG,
+        group: 0,
+        instance: 0x5151,
+    };
+    {
+        let mut readers = READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        reader.animation_rigs.insert(0x50, (rig, false));
+    }
+    // The rig's bones reach at most one metre from its root.
+    sight::seed_bone_reach(rig, 1, 1.0);
     let (near, _) = ranged([760., 1.5, 762.], 0.1);
     assert!(near.confirmed.is_empty());
     assert_eq!(near.uncertain, [0x51]);
@@ -676,6 +688,10 @@ fn a_runtime_joint_link_across_groups_stays_open() {
         chain_gap_of(0x51).as_deref(),
         Some("joint:0000000000000051@0000000000000063->0000000000000050@0000000000000039")
     );
+    // The body stays within the bone's reach, the local offset and the box
+    // centre's offset of the holder, so a far query answers.
+    assert_eq!(confirmed_near([770., 0., 760.]), Some(vec![]));
+    assert_eq!(confirmed_near([763.4, 0., 760.]), None);
 }
 
 #[test]
@@ -797,4 +813,50 @@ fn a_joint_slot_child_records_the_static_slot_frame() {
     set_object_position(0x70, [800., 0., 790.]);
     assert_eq!(confirmed_near([800., 2.5, 793.]), Some(vec![0x71]));
     assert_eq!(confirmed_near([790., 2.5, 793.]), Some(vec![]));
+}
+
+#[test]
+fn a_joint_slot_child_in_its_holders_group_is_cast_at_the_static_frame() {
+    use oh_world::native_objects::{appearance::Appearance, NativeParent, SlotAttachment};
+
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let model = NativeSpatialComponents {
+        model: true,
+        physics_visible_for_los: Some(true),
+        query_visible: true,
+        ..Default::default()
+    };
+    let holder = NativeSpatialComponents {
+        slots: true,
+        ..Default::default()
+    };
+    let mut child = placed(0x73, [780., 1., 780.], model, None);
+    child.group = LOTS[0];
+    let mut root = placed(0x72, [790., 0., 790.], holder, None);
+    root.group = LOTS[0];
+    let mut world = NativeObjects::from_saved([child, root]).unwrap();
+    world.restore_appearance(0x73, Appearance::from_catalog(true, true));
+    let local = NativeTransform {
+        position: [0.; 3],
+        rotation: [0., 0., 0., 1.],
+        parent: Some(NativeParent {
+            guid: 0x72,
+            slot_hash: 1,
+            flags: [0, 0],
+        }),
+    };
+    let animated = [[1., 0., 0., 0.], [0., 1., 0., 1.], [0., 0., 1., 0.]];
+    let record = [[1., 0., 0., 0.], [0., 1., 0., 2.], [0., 0., 1., 3.]];
+    assert_eq!(
+        world.attach_with_record(0x73, local, animated, record, false, false),
+        Some(SlotAttachment::Attached)
+    );
+    let _reader = mount(world, HashMap::new());
+    let readers = READERS.lock().unwrap();
+    let reader = readers.active.as_ref().unwrap();
+    // Rays and sight test the body, not the shown pose.
+    let state = sight::bridge::ray_state(reader, 0x73).unwrap();
+    assert_eq!(state.position, [790., 2., 793.]);
 }

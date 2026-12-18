@@ -208,8 +208,13 @@ impl NativeObjects {
 
     /// Whether the child's body composes a static slot frame of its own.
     pub fn has_record_frame(&self, guid: u64) -> bool {
-        self.handle_for_guid(guid)
-            .is_some_and(|handle| self.record_frames.contains_key(&handle))
+        self.record_frame(guid).is_some()
+    }
+
+    /// The static slot frame the child's body composes, if it has its own.
+    pub fn record_frame(&self, guid: u64) -> Option<[[f32; 4]; 3]> {
+        let handle = self.handle_for_guid(guid)?;
+        self.record_frames.get(&handle).copied()
     }
 
     /// `record` is the static frame the body composes; `None` keeps an
@@ -293,7 +298,11 @@ impl NativeObjects {
         if children[index].1 == frame {
             return Some(false);
         }
-        let pose = self.pose_for_handle(owner)?.child(&frame, local);
+        let pose = self.pose_for_handle(owner)?.recorded_child(
+            &frame,
+            self.record_frames.get(&child),
+            local,
+        );
         self.replace_subtree(child, local, pose)?;
         self.saved_children
             .get_mut(&owner)

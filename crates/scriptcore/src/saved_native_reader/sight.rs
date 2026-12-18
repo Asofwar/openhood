@@ -141,6 +141,35 @@ pub(super) fn resolve_bounds<E: Copy, K: PartialEq, R: AsRef<[u8]>, X>(
     oh_formats::objd::parse_vpxy_bounds(bytes.as_ref()).map_err(|_| BoundsFailure::Parse)
 }
 
+/// Upper bound of how far the bone with `hash` stands from its rig's root:
+/// the lengths of the rest translations along its chain, each scaled by the
+/// largest stretch of the bones above it. Rotations keep lengths, so any
+/// pose that only turns the chain's bones stays within it. `None` for a
+/// missing bone, a broken chain or a non-finite value.
+pub(super) fn chain_reach(bones: &[oh_formats::rig::Bone<'_>], hash: u32) -> Option<f32> {
+    let stretch = |bone: &oh_formats::rig::Bone<'_>| {
+        let diagonal = bone.scale.iter().fold(1f32, |most, v| most.max(v.abs()));
+        let shear = bone.scale_shear.map_or(0., |rows| {
+            rows.iter().flatten().map(|v| v * v).sum::<f32>().sqrt()
+        });
+        diagonal.max(shear)
+    };
+    let mut index = bones.iter().position(|bone| bone.hash == hash)?;
+    let mut reach = 0f32;
+    for _ in 0..bones.len() {
+        let bone = &bones[index];
+        let length = bone.translation.iter().map(|v| v * v).sum::<f32>().sqrt();
+        // The translation moves in the frame of the bones above it.
+        reach += length;
+        let Some(parent) = bone.parent else {
+            return reach.is_finite().then_some(reach);
+        };
+        index = parent;
+        reach *= stretch(bones.get(index)?);
+    }
+    None
+}
+
 #[cfg(native_stubs)]
 pub(super) mod bridge {
     use super::super::line_of_sight::IndexItem;
@@ -301,9 +330,10 @@ pub(super) mod bridge {
             // record, wherever it stands.
             return UnshapedReach::Absent;
         }
-        let state = match loaded_chain(reader, guid) {
+        let chain = loaded_chain(reader, guid);
+        let state = match chain {
             Ok(LoadedChain::Unlinked) => unlinked_state(reader, object),
-            Ok(LoadedChain::Above) | Err(ChainGap::Skipped { .. } | ChainGap::Joint { .. }) => {
+            Ok(LoadedChain::Above) | Err(ChainGap::Skipped { .. }) => {
                 return UnshapedReach::Unknown
             }
             _ => state(reader, guid),
@@ -311,6 +341,24 @@ pub(super) mod bridge {
         let Some(state) = state else {
             return UnshapedReach::Unknown;
         };
+        let reach = visible_reach(reader, guid, object, state);
+        match (chain, reach) {
+            (Err(ChainGap::Joint { .. }), UnshapedReach::Point(centre, extra)) => {
+                joint_reach(reader, guid, centre, extra).unwrap_or(UnshapedReach::Unknown)
+            }
+            _ => reach,
+        }
+    }
+
+    /// The reach of an object's body at the pose `state`.
+    fn visible_reach(
+        reader: &Reader,
+        guid: u64,
+        object: &NativeObjectState,
+        state: BodyState,
+    ) -> UnshapedReach {
+        let sim = object.spatial.sim || reader.spatial_shapes.contains_key(&guid);
+        let spatial = &object.spatial;
         if sim || (!spatial.model && !spatial.effect) {
             // A Sim without a restored shape, or a plant [`tree_record`]
             // could not place.
@@ -331,6 +379,104 @@ pub(super) mod bridge {
         match body(source, state) {
             Some(item) => UnshapedReach::Point(item.center, 0.0),
             None => UnshapedReach::Absent,
+        }
+    }
+
+    /// Widens the reach of a body whose chain crosses a joint link OpenHood
+    /// cannot place. Above each such link the chain is walked to the first
+    /// object whose record is known. Every link adds how far a child's
+    /// record can stand from its parent's: a static frame keeps the shown
+    /// distance, a slot's own static frame and a bone add the frame's reach
+    /// and the local offset. `centre` and `extra` are measured at the shown
+    /// pose; the box centre keeps its offset from the object's origin.
+    fn joint_reach(
+        reader: &Reader,
+        guid: u64,
+        centre: [f32; 3],
+        extra: f32,
+    ) -> Option<UnshapedReach> {
+        let world = &reader.world;
+        let mut reach = extra + distance(centre, state(reader, guid)?.position);
+        let mut current = guid;
+        for _ in 0..world.len() {
+            match loaded_chain(reader, current) {
+                Ok(LoadedChain::Linked) => {
+                    let (anchor, _) = query_state(reader, current)?;
+                    return Some(UnshapedReach::Point(anchor.position, reach));
+                }
+                Ok(LoadedChain::Unlinked) => {
+                    let object = world.get(world.handle_for_guid(current)?)?;
+                    let anchor = unlinked_state(reader, object)?;
+                    return Some(UnshapedReach::Point(anchor.position, reach));
+                }
+                Err(ChainGap::Joint { .. }) => {}
+                _ => return None,
+            }
+            let (parent, hop) = link_reach(reader, current)?;
+            reach += hop;
+            current = parent;
+        }
+        None
+    }
+
+    /// The parent of `guid` and how far `guid`'s record can stand from the
+    /// parent's record.
+    fn link_reach(reader: &Reader, guid: u64) -> Option<(u64, f32)> {
+        let world = &reader.world;
+        let local = world.get(world.handle_for_guid(guid)?)?.transform?;
+        let parent = local.parent?;
+        let offset = length(local.position);
+        let frame = if let Some(record) = world.record_frame(guid) {
+            length([record[0][3], record[1][3], record[2][3]])
+        } else if reader.slot_joints.contains_key(&guid) && parent.flags[1] == 0 {
+            // An animated slot without a static frame of its own.
+            return None;
+        } else if parent.flags[1] != 0 {
+            // The bone's frame comes from the parent's rig once; see Queries.md.
+            let &(rig, _) = reader.animation_rigs.get(&parent.guid)?;
+            bone_reach(rig, parent.slot_hash)?
+        } else {
+            let shown = distance(
+                state(reader, guid)?.position,
+                state(reader, parent.guid)?.position,
+            );
+            return Some((parent.guid, shown));
+        };
+        Some((parent.guid, frame + offset))
+    }
+
+    fn length(v: [f32; 3]) -> f32 {
+        v.iter().map(|x| x * x).sum::<f32>().sqrt()
+    }
+
+    fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
+        length(std::array::from_fn(|axis| a[axis] - b[axis]))
+    }
+
+    type BoneReaches = Mutex<HashMap<(Tgi, u32), Option<f32>>>;
+
+    fn bone_reaches() -> &'static BoneReaches {
+        static CACHE: OnceLock<BoneReaches> = OnceLock::new();
+        CACHE.get_or_init(Default::default)
+    }
+
+    /// [`chain_reach`] of a bone in the rig `rig`. A failed read is not
+    /// cached, so a later query tries again.
+    fn bone_reach(rig: Tgi, bone: u32) -> Option<f32> {
+        if let Some(found) = bone_reaches().lock().ok()?.get(&(rig, bone)) {
+            return *found;
+        }
+        let data = crate::object_factory::saved_or_catalog(rig).ok()?;
+        let reach =
+            data.and_then(|data| chain_reach(&oh_formats::rig::parse(&data).ok()?.bones, bone));
+        bone_reaches().lock().ok()?.insert((rig, bone), reach);
+        reach
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_bone_reach(rig: Tgi, bone: u32, reach: f32) {
+        if let Ok(mut cache) = bone_reaches().lock() {
+            cache.insert((rig, bone), Some(reach));
         }
     }
 
@@ -402,7 +548,7 @@ pub(super) mod bridge {
     /// times the local pose, and animation alone never moves it. Its own
     /// Transform is not the pose OpenHood keeps, so a chain above such a
     /// child, and a link made directly to a bone, stay unknown across
-    /// groups. The original
+    /// groups; [`unshaped_reach`] bounds them. The original
     /// skips the attachment's Transform event in an internal Transform state
     /// that is not analysed; OpenHood assumes it is not set.
     fn loaded_chain(reader: &Reader, guid: u64) -> Result<LoadedChain, ChainGap> {
@@ -562,6 +708,8 @@ pub(super) mod bridge {
     }
 }
 
+#[cfg(all(native_stubs, test))]
+pub(crate) use bridge::seed_bone_reach;
 #[cfg(native_stubs)]
 pub(crate) use bridge::{
     can_see_object, chain_gap, model_box_record, sim_record, tree_record, unshaped_in_range,
@@ -571,6 +719,32 @@ pub(crate) use bridge::{
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bone_reach_sums_its_chain_scaled_by_the_bones_above() {
+        let bone = |parent, hash, translation: [f32; 3], scale| oh_formats::rig::Bone {
+            name: "".into(),
+            parent,
+            hash,
+            translation,
+            rotation: [0., 0., 0., 1.],
+            scale,
+            scale_shear: None,
+            inverse_bind: None,
+        };
+        let bones = [
+            bone(None, 1, [0., 1., 0.], [2., 1., 1.]),
+            bone(Some(0), 2, [0., 0., 2.], [3., 3., 3.]),
+            bone(Some(1), 3, [0., 0., 0.], [1., 1., 1.]),
+        ];
+        assert_eq!(chain_reach(&bones, 1), Some(1.));
+        // The root's stretch of two doubles the child's two metres.
+        assert_eq!(chain_reach(&bones, 2), Some(5.));
+        assert_eq!(chain_reach(&bones, 3), Some(5.));
+        assert_eq!(chain_reach(&bones, 4), None);
+        let looped = [bone(Some(0), 1, [1., 0., 0.], [1., 1., 1.])];
+        assert_eq!(chain_reach(&looped, 1), None);
+    }
 
     /// Entries are (key, payload); reading returns the payload or fails.
     fn resolve(

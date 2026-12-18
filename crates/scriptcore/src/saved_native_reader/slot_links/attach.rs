@@ -442,6 +442,8 @@ fn attach(
     );
     let before = super::super::motion::subtree_insertions(reader, child);
     // The body composes the slot's static frame, not the joint's pose.
+    // `attachment_slot` refused rows with an authored adjustment or a
+    // height correction, so the static frame is the whole record frame.
     let status = match (offset, &joint) {
         (offset, Some(_)) => {
             let identity = NativeTransform {
