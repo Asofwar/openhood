@@ -687,6 +687,68 @@ mod tests {
     }
 
     #[test]
+    fn offset_attachment_to_a_bone_row_of_a_created_parent_without_a_rig_uses_the_record_frame(
+    ) -> Result<()> {
+        use crate::saved_native_reader::{
+            add_object_to_managers, object_display_position, parent_id, stage_object, swarm,
+            SavedNativeReader, TEST_WORLD,
+        };
+        use oh_dbpf::{Package, PackageWriter};
+        use oh_world::native_objects::{appearance::Appearance, NativeObjects};
+        let _guard = TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = Tgi {
+            type_id: lot::RSLT_TYPE,
+            group: 0,
+            instance: 16,
+        };
+        let mut writer = PackageWriter::new();
+        // One FX row that names a bone; its record matrix lifts by 2.5.
+        writer.add(key, &table(8, 42, [0, 0, 1]), false)?;
+        let package = Package::from_bytes(writer.finish()?)?;
+        let _save = save_resource_scope::mount_saved_world(package.into(), None, None)?;
+        let reader = SavedNativeReader::mount(
+            NativeObjects::from_saved([])?,
+            [],
+            vec![],
+            1,
+            vec![],
+            Default::default(),
+            None,
+        )?;
+        // A catalog object without an Animation component has no rig.
+        let lamp = stage_object(
+            Tgi {
+                type_id: oh_formats::types::OBJK,
+                ..key
+            },
+            None,
+            Some(Some(key)),
+            None,
+            true,
+            Appearance::from_catalog(false, false),
+        )?
+        .guid;
+        assert_eq!(
+            add_object_to_managers(lamp, 1, [4., 6., 2.], [0., 0., 1.]),
+            1
+        );
+        let glow = swarm::create(Some("openhoodGlow".into()));
+        let shift = [0.0f32, 0.5, 0.0];
+        let axis = [0.0f32; 3];
+        let offset = [shift.as_ptr().cast(), axis.as_ptr().cast()];
+        // SAFETY: both vectors outlive the calls.
+        let attach = || unsafe { attach_to_slot_with_offset(glow, lamp, 8, [0, 1], offset, 0.) };
+        assert_eq!(attach(), 1);
+        assert_eq!(parent_id(glow), lamp);
+        assert_eq!(object_display_position(glow), [4., 9., 2.]);
+        assert_eq!(attach(), 0);
+        assert!(reader.unsupported_calls()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn slot_position_keeps_the_world_point_without_a_portal() -> Result<()> {
         use crate::saved_native_reader::{
             add_object_to_managers, stage_object, SavedNativeReader, TEST_WORLD,

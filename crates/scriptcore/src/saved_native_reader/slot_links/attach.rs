@@ -426,16 +426,26 @@ fn attach(
         return Ok(status_code(status));
     }
     let slot = table
-        .attachment_slot(name)?
-        .context("missing attachment frame")?;
+        .attachment_slot(name)
+        .map_err(anyhow::Error::from)
+        .and_then(|slot| slot.context("missing attachment frame"))
+        .with_context(|| format!("slot table {key}"))?;
     let routing = table.routing.iter().any(|row| row.name_hash == name);
+    // The native attachment never reads the rig: the record always takes
+    // the static row frame. Only a parent with a rig also gets an animated
+    // visible frame; without one the record frame is the whole pose.
     let joint = if routing || slot.bone_hash == 0 {
         None
     } else {
-        Some(Joint::new(reader, link, slot.bone_hash).context("missing slot rig")?)
+        Joint::new(reader, link, slot.bone_hash)
     };
     let frame = match &joint {
-        Some(joint) => joint.frame(reader)?,
+        Some(joint) => joint.frame(reader).with_context(|| {
+            format!(
+                "bone {:08X} of rig {} in slot table {key}",
+                slot.bone_hash, joint.rig
+            )
+        })?,
         None => slot.matrix,
     };
     ensure!(
