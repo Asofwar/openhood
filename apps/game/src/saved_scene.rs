@@ -536,6 +536,15 @@ impl Drop for SavedSceneBinding {
         (self.set_group_portrait)(None);
         (self.set_portrait)(None);
         (self.set_tcc)(None);
+        // A photo waiting for a model holds the producer registration that
+        // the next call waits for, and no frame will release it now.
+        if let Some(requests) = REQUESTS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+        {
+            let _ = requests.sender.send(SceneRequest::AbandonPhotos);
+        }
         (self.set_photo)(None);
         (self.setter)(None);
         (self.set_display)(0, 0, 0, 0);
@@ -667,6 +676,8 @@ enum SceneRequest {
     /// Redraw the live window's last scene for a new camera, between steps
     /// or while one runs. Reads no native state.
     Redraw,
+    /// The scene is being detached: answer every waiting photo and park no more.
+    AbandonPhotos,
 }
 
 /// The HUD runs after the scene update and never holds a surface or script
@@ -753,6 +764,7 @@ impl SavedSceneWorker {
                 let mut thumbnail = lot_thumbnail::Snapshot::default();
                 let mut portrait_filters=export_portrait::Filters::default();
                 let mut gallery = startup_thumbnails::Assets::default();
+                let mut waiting_photos = photo_queue::Waiting::default();
                 for message in incoming {
                     match message {
                         SceneRequest::Window(source, camera, set_display, reply) => {
@@ -776,11 +788,19 @@ impl SavedSceneWorker {
                             request.execute(saved_renderer(&mut renderer), &game, active_lot);
                         }
                         SceneRequest::Photo(request, reply) => {
-                            let result = catch_unwind(AssertUnwindSafe(|| {
-                                let renderer = saved_renderer(&mut renderer)?;
-                                renderer.capture_photo(active_lot, request.style, &request.subjects, live.map(|source| source.photo_trace))
-                            })).unwrap_or_else(|_| Err(anyhow::anyhow!("photo renderer panicked")));
-                            let _ = reply.send(result);
+                            // Without live frames no model can arrive later.
+                            let ready = live.is_none()
+                                || photo_queue::cannot_wait(&request)
+                                || has_photo_subject(&renderer, active_lot, &request.subjects);
+                            let subjects = request.subjects.clone();
+                            if let Some((request, reply)) = waiting_photos.offer(request, reply, ready) {
+                                let _ = reply.send(capture_photo(&mut renderer, active_lot, &request, live));
+                            } else {
+                                let _ = writeln!(io::stderr().lock(), "Photo capture waits for a model of subjects {subjects:X?}");
+                            }
+                        }
+                        SceneRequest::AbandonPhotos => {
+                            end_photo_waits(waiting_photos.close(), photo_queue::WaitEnded::Aborted);
                         }
                         SceneRequest::GroupPortrait(request, reply) => {
                             let result = catch_unwind(AssertUnwindSafe(|| {
@@ -865,7 +885,20 @@ impl SavedSceneWorker {
                                     spatial_readiness,
                                 );
                             }
+                            let (drawn, lot_id) = (result.is_ok(), request.lot_id);
                             let _ = request.reply.send(result);
+                            if !drawn {
+                                // No later frame is promised, and a waiting photo blocks detach.
+                                end_photo_waits(waiting_photos.abandon(), photo_queue::WaitEnded::Aborted);
+                            } else if live.is_some() && lot_id == active_lot {
+                                let released = waiting_photos.after_frame(|subjects| {
+                                    has_photo_subject(&renderer, active_lot, subjects)
+                                });
+                                for (request, reply) in released.capture {
+                                    let _ = reply.send(capture_photo(&mut renderer, active_lot, &request, live));
+                                }
+                                end_photo_waits(released.expired, photo_queue::WaitEnded::Expired);
+                            }
                         }
                         SceneRequest::Detail(request) => {
                             let current = worker_details
@@ -1047,6 +1080,42 @@ fn draw_lot(
             Err(anyhow::anyhow!("saved scene renderer panicked"))
         }
     }
+}
+
+/// Whether the opened renderer holds a model of any photo subject.
+fn has_photo_subject(
+    renderer: &Option<std::result::Result<SavedSceneRenderer, String>>,
+    active_lot: u64,
+    subjects: &[u64],
+) -> bool {
+    matches!(renderer, Some(Ok(renderer)) if renderer.has_photo_subject(active_lot, subjects))
+}
+
+/// Answers photos that left the wait without a capture.
+fn end_photo_waits(
+    photos: Vec<(photo_queue::Request, Sender<Result<Vec<u8>>>)>,
+    ended: photo_queue::WaitEnded,
+) {
+    for (_, reply) in photos {
+        let _ = reply.send(Err(ended.into()));
+    }
+}
+
+fn capture_photo(
+    renderer: &mut Option<std::result::Result<SavedSceneRenderer, String>>,
+    active_lot: u64,
+    request: &photo_queue::Request,
+    live: Option<LiveSceneSources>,
+) -> Result<Vec<u8>> {
+    catch_unwind(AssertUnwindSafe(|| {
+        saved_renderer(renderer)?.capture_photo(
+            active_lot,
+            request.style,
+            &request.subjects,
+            live.map(|source| source.photo_trace),
+        )
+    }))
+    .unwrap_or_else(|_| Err(anyhow::anyhow!("photo renderer panicked")))
 }
 
 fn saved_renderer(

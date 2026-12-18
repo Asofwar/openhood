@@ -10,7 +10,7 @@ use std::sync::{Arc, OnceLock};
 use oh_dbpf::Tgi;
 use oh_world::native_objects::NativeGroupFrame;
 
-use super::{record_unimplemented, saved_point_lot, READERS};
+use super::{record_unimplemented, saved_frame_lot, saved_point_lot, READERS};
 use crate::saved_world_objects::SavedWorldObject;
 use crate::sim_frame::SimSampleV1;
 
@@ -603,6 +603,27 @@ pub(crate) fn lot_location_at_floor(position: [f32; 3], out: *mut c_void, defini
     locate_on_lot(position, out, definition, true)
 }
 
+/// The height the level search compares for a `World_GetLotLocationImpl`
+/// position. TS3W picks the lot from X and Z alone, and a height that is not
+/// finite fails every floor comparison, which leaves the lot's lowest level.
+/// A finite height below every floor takes the same path here.
+fn level_query_height(y: f32) -> f32 {
+    if y.is_finite() {
+        y
+    } else {
+        f32::MIN
+    }
+}
+
+pub(super) fn lot_fail_line(
+    entry: &str,
+    check: impl std::fmt::Display,
+    [x, y, z]: [f32; 3],
+    definition: i32,
+) -> String {
+    format!("LOT_FAIL entry={entry} check={check} position={x},{y},{z} definition={definition}")
+}
+
 fn locate_on_lot(position: [f32; 3], out: *mut c_void, definition: i32, at_floor: bool) -> u64 {
     let entry = if at_floor {
         "World_GetLotLocationAtFloorImpl"
@@ -615,38 +636,43 @@ fn locate_on_lot(position: [f32; 3], out: *mut c_void, definition: i32, at_floor
         level: 0,
         room: 0,
     };
-    let Some(found) = saved_point_lot(position) else {
+    // Counts the refusal and names its check under `OPENHOOD_QUERY_TRACE`.
+    let refuse = |check: std::fmt::Arguments<'_>| {
+        if crate::saved_native_reader::sacs::query_trace() {
+            eprintln!("{}", lot_fail_line(entry, check, position, definition));
+        }
         record_unimplemented(entry);
         write_lot_location(out, outside, false);
-        return 0;
+        0
     };
-    let Some((package, lot)) = found else {
-        write_lot_location(out, outside, false);
-        return 0;
+    let [x, y, z] = position;
+    let query = if at_floor {
+        position
+    } else {
+        [x, level_query_height(y), z]
+    };
+    let (package, lot) = match saved_frame_lot(query) {
+        Ok(Some(found)) => found,
+        Ok(None) => {
+            write_lot_location(out, outside, false);
+            return 0;
+        }
+        Err(check) => return refuse(format_args!("{check}")),
     };
     let located = if at_floor {
-        crate::save_handles::lot_location_at_floor_on_lot(&package, lot, position, definition)
+        crate::save_handles::lot_location_at_floor_on_lot(&package, lot, query, definition)
     } else {
-        crate::save_handles::lot_location_on_lot(&package, lot, position, definition)
+        crate::save_handles::lot_location_on_lot(&package, lot, query, definition)
     };
-    let located = located.ok().and_then(|([x, z], level, room)| {
-        Some(LotLocation {
-            x,
-            z,
-            level: i8::try_from(level).ok()?,
-            room,
-        })
-    });
     match located {
-        Some(location) => {
-            write_lot_location(out, location, true);
-            lot
-        }
-        None => {
-            record_unimplemented(entry);
-            write_lot_location(out, outside, false);
-            0
-        }
+        Ok(([x, z], level, room)) => match i8::try_from(level) {
+            Ok(level) => {
+                write_lot_location(out, LotLocation { x, z, level, room }, true);
+                lot
+            }
+            Err(_) => refuse(format_args!("level_byte lot={lot:016X} level={level}")),
+        },
+        Err(error) => refuse(format_args!("lot_query lot={lot:016X} error=\"{error:#}\"")),
     }
 }
 
@@ -1623,6 +1649,51 @@ mod tests {
             world_position(id, [0xff; 12], bytes[1..].as_mut_ptr().cast());
             assert_eq!(bytes[1..13], [0; 12]);
             assert_eq!([bytes[0], bytes[13]], [0xaa; 2]);
+        }
+    }
+
+    #[test]
+    fn a_lot_refusal_line_names_the_check_and_the_inputs() {
+        assert_eq!(
+            lot_fail_line(
+                "World_GetLotLocationImpl",
+                format_args!("two_lots lots={:016X},{:016X}", 7, 9),
+                [1.5, f32::NAN, -2.0],
+                2
+            ),
+            "LOT_FAIL entry=World_GetLotLocationImpl check=two_lots \
+             lots=0000000000000007,0000000000000009 position=1.5,NaN,-2 definition=2"
+        );
+    }
+
+    #[test]
+    fn a_height_that_is_not_finite_selects_the_lowest_level() {
+        for y in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(level_query_height(y), f32::MIN);
+        }
+        assert_eq!(level_query_height(3.25), 3.25);
+    }
+
+    #[test]
+    fn a_routing_rectangle_without_the_half_tile_margin_refuses_the_lot_search() {
+        use crate::saved_native_reader::frame_candidates;
+
+        let whole = [-0.5, -0.5, 30.5, 20.5];
+        assert_eq!(
+            frame_candidates([(7, whole, false), (9, whole, true)].into_iter()),
+            Ok(vec![9])
+        );
+        for odd in [
+            [0.0, -0.5, 30.5, 20.5],
+            [-0.5, 0.0, 30.5, 20.5],
+            [-0.5, -0.5, 30.0, 20.5],
+            [-0.5, -0.5, 30.5, 20.25],
+        ] {
+            // The odd rectangle refuses even when the point is far from it.
+            assert_eq!(
+                frame_candidates([(9, whole, true), (7, odd, false)].into_iter()),
+                Err("lot_bounds lot=0000000000000007".to_owned())
+            );
         }
     }
 

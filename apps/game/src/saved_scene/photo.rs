@@ -122,6 +122,22 @@ fn subject(gpu: Gpu<'_>, lot: &OpenLot, sims: &sims::Scene, guid: u64) -> Result
 }
 
 impl SavedSceneRenderer {
+    /// Whether the active lot holds a model of any photo subject. The test
+    /// follows the choice [`subject`] makes, without touching the GPU.
+    pub(super) fn has_photo_subject(&self, active_lot: u64, subjects: &[u64]) -> bool {
+        let Some((_, lot, sims)) = self.lots.get(&active_lot) else {
+            return false;
+        };
+        subjects.iter().any(|&guid| {
+            if let Some((id, ..)) = sims.photo_actor(guid) {
+                return lot.photo_character(id).is_some();
+            }
+            let mut found = false;
+            lot.visit_photo_models(|owner, _, _, _| found |= owner == Some(guid));
+            found
+        })
+    }
+
     pub(super) fn capture_photo(
         &mut self,
         active_lot: u64,
@@ -158,16 +174,27 @@ impl SavedSceneRenderer {
         let gpu = (&self.device, &self.queue);
         let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let result = (|| {
-            let mut actors = Vec::new();
+            let (mut actors, mut absent) = (Vec::new(), Vec::new());
             for &guid in subjects {
-                if let Some(actor) = subject(gpu, lot, sims, guid)? {
-                    actors.push(actor);
+                match subject(gpu, lot, sims, guid)? {
+                    Some(actor) => actors.push(actor),
+                    None => absent.push(guid),
                 }
             }
             ensure!(
                 !actors.is_empty(),
                 "no resident model for photo subjects {subjects:X?}"
             );
+            if !absent.is_empty() {
+                use std::io::Write;
+                // A lot id never has a model; a Sim without one is left out.
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "Photo frames {} of {} subjects, no model of {absent:X?}",
+                    actors.len(),
+                    subjects.len()
+                );
+            }
             let view = camera::frame(lot, &actors, table, trace)?;
             let target = RenderTarget::new(&self.device, [512; 2]);
             lot.draw_photo(gpu, &self.preview, &self.renderer, &target, &view)?;
