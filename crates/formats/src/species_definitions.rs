@@ -543,7 +543,7 @@ impl DynamicAvoidanceDefinitions {
     /// Every value [`Self::sides`] can return: the default body, then each
     /// row in key order. `None` stands for a row without sides.
     pub fn every_sides(&self) -> impl Iterator<Item = Option<[f32; 4]>> + '_ {
-        std::iter::once(Some([DEFAULT_SIDE; 4])).chain(self.0.values().map(|row| row.sides))
+        std::iter::once(Some([DEFAULT_SIDE; 4])).chain(self.rows.values().map(|row| row.sides))
     }
 }
 
