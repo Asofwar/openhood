@@ -102,12 +102,17 @@ impl Link {
 
 impl Server {
     /// Runs requests on the calling thread until the window drops its link.
+    ///
+    /// Returns the ticks of the last successful step, or zero before the
+    /// first. A failed step ends the service and is returned here whether or
+    /// not the window still reads its copy, so a dying window cannot lose it.
     pub(super) fn serve(
         self,
         driver: &mut dyn WindowDriver,
         surface: &Surface,
         profile: Option<NativeProfile>,
-    ) {
+    ) -> Result<i64> {
+        let mut ticks = 0;
         for request in self.requests {
             match request {
                 Request::Resize(resize, [width, height], done) => {
@@ -115,14 +120,45 @@ impl Server {
                     let _ = done.send(());
                 }
                 Request::Step { speed, follow } => {
-                    let result = step(driver, surface, speed, follow, profile);
-                    if self.completed.send(result).is_err() {
-                        return;
+                    match step(driver, surface, speed, follow, profile) {
+                        Ok(done) => {
+                            ticks = done.ticks;
+                            if self.completed.send(Ok(done)).is_err() {
+                                break;
+                            }
+                        }
+                        Err(error) => {
+                            let _ = self.completed.send(Err(anyhow::anyhow!("{error:#}")));
+                            return Err(error);
+                        }
                     }
                 }
             }
         }
+        Ok(ticks)
     }
+}
+
+/// Runs the session from `ticks` to `limit` on the calling thread after its
+/// window is gone. Every step keeps the window's contract: no speed command,
+/// and the active lot must deliver a timed frame.
+pub(super) fn finish_without_window(
+    driver: &mut dyn WindowDriver,
+    surface: &Surface,
+    profile: Option<NativeProfile>,
+    mut ticks: i64,
+    limit: i64,
+) -> Result<i64> {
+    while ticks < limit {
+        surface.lock()?.completed_seconds = None;
+        ticks = step(driver, surface, -1, false, profile)?.ticks;
+        let seconds = surface
+            .lock()?
+            .completed_seconds
+            .context("the active lot did not deliver a timed live frame")?;
+        ensure!(seconds.is_finite(), "invalid saved game clock");
+    }
+    Ok(ticks)
 }
 
 fn step(
@@ -254,7 +290,7 @@ mod tests {
                 };
                 Ok((frames, started.elapsed(), done.ticks))
             });
-            server.serve(&mut driver, &surface, None);
+            server.serve(&mut driver, &surface, None)?;
             window.join().unwrap()
         })?;
         let (frames, elapsed, ticks) = window;
@@ -284,11 +320,93 @@ mod tests {
                     }
                 }
             });
-            server.serve(&mut driver, &surface, None);
+            // The server keeps the failure even though the window took a copy.
+            let served = server.serve(&mut driver, &surface, None).unwrap_err();
+            assert!(format!("{served:#}").contains("No completed rendered frame"));
             window.join().unwrap()
         });
         assert!(format!("{error:#}").contains("No completed rendered frame"));
         Ok(())
+    }
+
+    /// Advances 25 ticks a step and reports a timed frame like the render worker.
+    struct Timed {
+        surface: Surface,
+        ticks: i64,
+        speeds: Vec<i32>,
+        frames: bool,
+    }
+
+    impl WindowDriver for Timed {
+        fn advance(&mut self, speed: i32) -> Result<i64> {
+            self.speeds.push(speed);
+            self.ticks += 25;
+            if self.frames {
+                self.surface.lock()?.completed_seconds = Some(self.ticks as f32);
+            }
+            Ok(self.ticks)
+        }
+
+        fn selected_actor(&mut self) -> Result<Option<u64>> {
+            anyhow::bail!("a session without a window follows no Sim")
+        }
+    }
+
+    #[test]
+    fn a_window_that_dies_mid_step_leaves_the_session_to_finish_without_it() -> Result<()> {
+        let surface = Surface::new(7, no_display);
+        let (mut link, server) = pair();
+        let mut driver = Timed {
+            surface: surface.clone(),
+            ticks: 0,
+            speeds: Vec::new(),
+            frames: true,
+        };
+        let ticks = thread::scope(|scope| {
+            let window = scope.spawn(move || {
+                link.launch(2, false).unwrap();
+                while link.poll().unwrap().is_none() {
+                    thread::yield_now();
+                }
+                link.launch(-1, false).unwrap();
+                // The window is lost while its second step is in flight.
+                drop(link);
+            });
+            let ticks = server.serve(&mut driver, &surface, None);
+            window.join().unwrap();
+            ticks
+        })?;
+        assert_eq!(ticks, 50);
+        assert_eq!(
+            finish_without_window(&mut driver, &surface, None, ticks, 120)?,
+            125
+        );
+        assert_eq!(driver.speeds, [2, -1, -1, -1, -1]);
+        // A step without a rendered frame still ends the session.
+        driver.frames = false;
+        let error = finish_without_window(&mut driver, &surface, None, 125, 200).unwrap_err();
+        assert!(error.to_string().contains("timed live frame"));
+        // A reached limit runs nothing.
+        assert_eq!(
+            finish_without_window(&mut driver, &surface, None, 200, 200)?,
+            200
+        );
+        assert_eq!(driver.speeds.len(), 6);
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_step_is_returned_by_the_server_while_the_window_ignores_it() {
+        let surface = Surface::new(7, no_display);
+        let (mut link, server) = pair();
+        let mut driver = slow(Duration::from_millis(20));
+        driver.fail = true;
+        link.launch(-1, false).unwrap();
+        // A window that is closing or unwinding still holds its link but no
+        // longer polls it: the failure must not stay unread in the channel.
+        let error = server.serve(&mut driver, &surface, None).unwrap_err();
+        assert!(format!("{error:#}").contains("No completed rendered frame"));
+        assert!(link.in_flight());
     }
 
     #[test]
@@ -315,7 +433,7 @@ mod tests {
                 anyhow::ensure!(link.resize(resize, [800, 600]).is_ok());
                 Ok(())
             });
-            server.serve(&mut driver, &surface, None);
+            server.serve(&mut driver, &surface, None)?;
             window.join().unwrap()
         })?;
         let order = ORDER.lock().unwrap();
@@ -371,7 +489,12 @@ mod tests {
         let surface = Surface::new(7, no_display);
         let (link, server) = pair();
         drop(link);
-        server.serve(&mut slow(Duration::ZERO), &surface, None);
+        assert_eq!(
+            server
+                .serve(&mut slow(Duration::ZERO), &surface, None)
+                .unwrap(),
+            0
+        );
         let (mut link, server) = pair();
         link.launch(-1, false).unwrap();
         drop(server);

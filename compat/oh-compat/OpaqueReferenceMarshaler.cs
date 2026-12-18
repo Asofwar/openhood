@@ -17,6 +17,8 @@ namespace OpenHood.Compat
 
         private static readonly AcquireSink acquire = Acquire;
         private static readonly ReleaseSink release = Release;
+        // Delegates whose native entry point was handed to a native slot.
+        private static readonly List<Delegate> callable = new List<Delegate>();
 
         [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_enable_delegate_tokens_v1", ExactSpelling = true)]
         private static extern int EnableNative(IntPtr acquireSink, IntPtr releaseSink);
@@ -47,6 +49,17 @@ namespace OpenHood.Compat
                 var callback = Marshal.GetObjectForIUnknown(borrowed) as Delegate;
                 if (callback == null)
                     throw new MarshalDirectiveException("Expected a managed delegate interface.");
+                if (kind == 2)
+                {
+                    // The native slot keeps the entry point without a release.
+                    lock (callable)
+                    {
+                        // A repeated registration must not grow the list.
+                        if (!callable.Exists(kept => ReferenceEquals(kept, callback)))
+                            callable.Add(callback);
+                    }
+                    return Marshal.GetFunctionPointerForDelegate(callback);
+                }
                 return Select(kind).MarshalManagedToNative(callback);
             }
             catch (Exception error)
@@ -58,6 +71,8 @@ namespace OpenHood.Compat
 
         private static void Release(uint kind, IntPtr token)
         {
+            if (kind == 2)
+                return;
             try
             {
                 Select(kind).CleanUpNativeData(token);

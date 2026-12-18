@@ -198,8 +198,10 @@ fn prepare(request: Request) -> bool {
         return false;
     }
     let [first, second, last] = request.values;
-    // SAFETY: ScriptCore roots its PrepareThumbnailObjectCallback until
-    // shutdown. This call runs on the script thread outside all queue locks.
+    // SAFETY: the slot holds the native entry point of the rooted
+    // PrepareThumbnailObjectCallback, `bool(u64, u64, i32, u32, u32, i32,
+    // u32, u32)` with a four-byte result. This call runs on the script
+    // thread outside all queue locks.
     let callback: Prepare = unsafe { std::mem::transmute(address) };
     unsafe {
         callback(

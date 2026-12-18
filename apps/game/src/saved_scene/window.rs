@@ -466,6 +466,53 @@ pub(crate) struct LiveWindow {
     pub(super) worker: Option<Sender<SceneRequest>>,
 }
 
+/// Latches the loss of the GPU device that the window shares with the render
+/// worker. egui's renderer panics on its next buffer upload to a lost device,
+/// so the window must stop painting as soon as the latch is set.
+#[derive(Clone, Default)]
+struct DeviceLoss(Arc<AtomicBool>);
+
+impl DeviceLoss {
+    /// Takes the device's only loss callback and logs the loss once.
+    fn watch(device: &super::wgpu::Device) -> Self {
+        let loss = Self::default();
+        let lost = loss.0.clone();
+        device.set_device_lost_callback(move |reason, message| {
+            if !lost.swap(true, Ordering::AcqRel) {
+                eprintln!("LIVE_WINDOW_DEVICE_LOST reason={reason:?} message={message}");
+            }
+        });
+        loss
+    }
+
+    fn is_lost(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+/// How a session goes on once its window thread has ended.
+#[derive(Debug, PartialEq, Eq)]
+enum AfterWindow {
+    /// The window closed in order, or with the session's own failure.
+    Done,
+    /// The window was lost; a session with a target runs on without it.
+    Continue,
+    /// The window was lost and nothing else can drive an interactive session.
+    Fail,
+}
+
+impl AfterWindow {
+    /// `closed` is the window's own result, absent when its thread panicked.
+    fn decide(closed: Option<&Result<i64>>, lost: bool, target: Option<i64>) -> Self {
+        match (closed, target) {
+            (Some(Err(_)), _) => Self::Done,
+            (Some(Ok(_)), _) if !lost => Self::Done,
+            (_, Some(_)) => Self::Continue,
+            (_, None) => Self::Fail,
+        }
+    }
+}
+
 /// The script library's `OPENHOOD_NATIVE_PROFILE` frame hooks. The binding
 /// keeps the library mapped for the window's lifetime.
 #[derive(Clone, Copy)]
@@ -557,6 +604,8 @@ impl LiveWindow {
             .transpose()?;
         surface.lock()?.attach_camera(self.manual, target);
         let (link, server) = step::pair();
+        let loss = DeviceLoss::watch(&self.setup.device);
+        let window_loss = loss.clone();
         let (setup, window_surface, source, worker) =
             (self.setup, self.surface, self.source, self.worker);
         let run = std::thread::scope(|scope| {
@@ -592,6 +641,7 @@ impl LiveWindow {
                             );
                             app.recording = recording;
                             app.worker = worker;
+                            app.device = window_loss;
                             app.samples = std::env::var_os("OPENHOOD_LIVE_INTERVALS")
                                 .map(|p| {
                                     std::fs::OpenOptions::new()
@@ -608,10 +658,32 @@ impl LiveWindow {
                     run.and(result)
                 })
                 .context("start the live window thread")?;
-            server.serve(driver, &surface, native_profile);
-            window
-                .join()
-                .map_err(|_| anyhow::anyhow!("the live window thread panicked"))?
+            let served = server.serve(driver, &surface, native_profile);
+            // A panic of the window thread ends the window, never the process.
+            let closed = window.join().ok();
+            let (lost, panicked) = (loss.is_lost(), closed.is_none());
+            match AfterWindow::decide(closed.as_ref(), lost, target) {
+                // A step failure that the window did not report is still one.
+                AfterWindow::Done => closed
+                    .context("the live window thread panicked")?
+                    .and_then(|ticks| served.map(|_| ticks)),
+                AfterWindow::Continue => {
+                    let (ticks, limit) = (served?, target.unwrap_or(0));
+                    let line = format!(
+                        "LIVE_WINDOW_LOST device_lost={lost} panicked={panicked} ticks={ticks} target={limit} continue=headless"
+                    );
+                    eprintln!("{line}");
+                    println!("BOOT_STAGE\t{line}");
+                    step::finish_without_window(driver, &surface, native_profile, ticks, limit)
+                }
+                AfterWindow::Fail => {
+                    served?;
+                    if panicked {
+                        anyhow::bail!("the live window thread panicked")
+                    }
+                    anyhow::bail!("the GPU device was lost and the live window closed")
+                }
+            }
         });
         (surface.set_display)(super::FRAME_SIZE[0], super::FRAME_SIZE[1], 0, 0);
         surface.lock()?.manual.take();
@@ -640,6 +712,7 @@ struct LiveApp<'a> {
     last_minute: Option<u32>,
     clock: std::time::Instant,
     samples: Option<std::io::BufWriter<std::fs::File>>,
+    device: DeviceLoss,
 }
 
 impl<'a> LiveApp<'a> {
@@ -666,6 +739,7 @@ impl<'a> LiveApp<'a> {
             last_minute: None,
             clock: std::time::Instant::now(),
             samples: None,
+            device: DeviceLoss::default(),
         }
     }
 
@@ -825,9 +899,13 @@ impl<'a> LiveApp<'a> {
     }
 }
 
-impl eframe::App for LiveApp<'_> {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        if self.result.is_err() {
+impl LiveApp<'_> {
+    /// One egui pass of the window.
+    fn pass(&mut self, ui: &mut egui::Ui) {
+        // After a device loss this pass adds no shape, so egui's renderer has
+        // nothing to upload, and the window closes. `LiveWindow::run` decides
+        // whether the session goes on without it.
+        if self.result.is_err() || self.device.is_lost() {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
@@ -841,6 +919,12 @@ impl eframe::App for LiveApp<'_> {
             Err(error) => *self.result = Err(error),
         }
         ui.ctx().request_repaint();
+    }
+}
+
+impl eframe::App for LiveApp<'_> {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.pass(ui);
     }
 }
 
@@ -879,6 +963,110 @@ mod tests {
             *MODES.lock().unwrap(),
             [[1632, 918, 60, 0], [1920, 1080, 144, 1], [800, 600, 0, 0]]
         );
+    }
+
+    #[test]
+    fn a_lost_window_continues_only_a_session_with_a_target() {
+        use AfterWindow::{Continue, Done, Fail};
+        let (closed, failed) = (Ok(50), Err(anyhow::anyhow!("step failed")));
+        // An orderly close and the session's own failure end the session.
+        assert_eq!(AfterWindow::decide(Some(&closed), false, Some(100)), Done);
+        assert_eq!(AfterWindow::decide(Some(&closed), false, None), Done);
+        assert_eq!(AfterWindow::decide(Some(&failed), true, Some(100)), Done);
+        // A lost device or a window panic leaves a P01 run to finish headless.
+        assert_eq!(
+            AfterWindow::decide(Some(&closed), true, Some(100)),
+            Continue
+        );
+        assert_eq!(AfterWindow::decide(None, false, Some(100)), Continue);
+        assert_eq!(AfterWindow::decide(None, true, Some(100)), Continue);
+        // Nothing can drive an interactive session without its window.
+        assert_eq!(AfterWindow::decide(Some(&closed), true, None), Fail);
+        assert_eq!(AfterWindow::decide(None, false, None), Fail);
+    }
+
+    #[test]
+    #[ignore = "requires a wgpu adapter, destroys only its own device"]
+    fn a_lost_device_closes_the_window_before_egui_can_panic() -> Result<()> {
+        use crate::saved_scene::wgpu;
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+        let renderer = SavedSceneRenderer::open()?;
+        let loss = DeviceLoss::watch(&renderer.device);
+        extern "system" fn display(_: u32, _: u32, _: u32, _: u8) {}
+        let surface = Surface::new(7, display);
+        let window = LiveWindow::new(&renderer, &surface, hud::Source::empty_fixture(), None);
+        let gpu = pollster::block_on(egui_wgpu::RenderState::create(
+            &egui_wgpu::WgpuConfiguration {
+                wgpu_setup: window.setup.into(),
+                ..Default::default()
+            },
+            &renderer.instance,
+            None,
+            Default::default(),
+        ))?;
+        let ctx = egui::Context::default();
+        let screen = egui_wgpu::ScreenDescriptor {
+            size_in_pixels: [320, 180],
+            pixels_per_point: 1.,
+        };
+        // Uploads one pass the way eframe does after `App::ui`.
+        let upload = |mut output: egui::FullOutput| {
+            output.textures_delta.clear();
+            let jobs = ctx.tessellate(output.shapes, output.pixels_per_point);
+            let indices: usize = jobs
+                .iter()
+                .map(|job| match &job.primitive {
+                    egui::epaint::Primitive::Mesh(mesh) => mesh.indices.len(),
+                    _ => 0,
+                })
+                .sum();
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            let upload = catch_unwind(AssertUnwindSafe(|| {
+                gpu.renderer.write().update_buffers(
+                    &gpu.device,
+                    &gpu.queue,
+                    &mut encoder,
+                    &jobs,
+                    &screen,
+                );
+            }));
+            (indices, upload.is_ok())
+        };
+        let painted = |ui: &mut egui::Ui| {
+            ui.painter()
+                .rect_filled(ui.max_rect(), 0., egui::Color32::WHITE);
+        };
+        assert!(upload(ctx.run_ui(Default::default(), painted)).1);
+        assert!(!loss.is_lost());
+
+        renderer.device.destroy();
+        let _ = renderer.device.poll(wgpu::PollType::Poll);
+        assert!(loss.is_lost(), "the loss callback did not run");
+        // The live incident: any painted pass panics inside egui's renderer.
+        let (indices, uploaded) = upload(ctx.run_ui(Default::default(), painted));
+        assert!(indices > 0 && !uploaded, "egui uploaded to a lost device");
+
+        // The window's own pass paints nothing, uploads nothing and closes.
+        let (link, _server) = step::pair();
+        let mut result = Ok(0);
+        let mut app = LiveApp::new(
+            gpu.clone(),
+            window.surface,
+            hud::Layer::new(window.source),
+            link,
+            Some(100),
+            &mut result,
+        );
+        app.device = loss.clone();
+        let output = ctx.run_ui(Default::default(), |ui| app.pass(ui));
+        let closes = output
+            .viewport_output
+            .values()
+            .any(|viewport| viewport.commands.contains(&egui::ViewportCommand::Close));
+        assert!(closes, "the window stays open on a lost device");
+        assert_eq!(upload(output), (0, true));
+        assert!(!app.link.in_flight());
+        Ok(())
     }
 
     #[test]
@@ -1250,7 +1438,7 @@ mod tests {
                 };
                 (frames, completed, error, app.last_minute)
             });
-            server.serve(&mut render, &surface, None);
+            server.serve(&mut render, &surface, None).unwrap();
             window.join().unwrap()
         });
         assert!(

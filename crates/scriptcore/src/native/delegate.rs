@@ -23,6 +23,7 @@ pub extern "system" fn oh_enable_delegate_tokens_v1(
 enum Kind {
     Reference = 0,
     Placement = 1,
+    Callable = 2,
 }
 
 // The lease cannot move to another thread. A native call may copy the
@@ -99,10 +100,66 @@ impl Placement {
     }
 }
 
+/// Resolves a delegate interface to the native entry point of that
+/// delegate. The bridge roots the delegate for the life of the process, so
+/// the entry point is never released. A null interface gives a null entry.
+///
+/// # Safety
+/// The original import lends a live managed delegate interface or null.
+pub(crate) unsafe fn callable(interface: *mut c_void) -> Option<*mut c_void> {
+    callable_through(interface, BRIDGE.get())
+}
+
+fn callable_through(
+    interface: *mut c_void,
+    bridge: Option<&(Acquire, Release)>,
+) -> Option<*mut c_void> {
+    if interface.is_null() {
+        return Some(ptr::null_mut());
+    }
+    let &(acquire, _) = bridge?;
+    let entry = acquire(Kind::Callable as u32, interface);
+    (!entry.is_null()).then_some(entry)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn a_callable_entry_is_resolved_by_the_bridge_and_never_released() {
+        static RELEASED: AtomicUsize = AtomicUsize::new(0);
+        static ENTRY: u8 = 0;
+        extern "system" fn acquire(kind: u32, _: *mut c_void) -> *mut c_void {
+            if kind == Kind::Callable as u32 {
+                ptr::addr_of!(ENTRY).cast_mut().cast()
+            } else {
+                ptr::null_mut()
+            }
+        }
+        extern "system" fn refuse(_: u32, _: *mut c_void) -> *mut c_void {
+            ptr::null_mut()
+        }
+        extern "system" fn release(_: u32, _: *mut c_void) {
+            RELEASED.fetch_add(1, Ordering::Relaxed);
+        }
+        let mut input = 0u8;
+        let interface = ptr::from_mut(&mut input).cast::<c_void>();
+        let entry = ptr::addr_of!(ENTRY).cast_mut().cast::<c_void>();
+        assert_eq!(
+            callable_through(ptr::null_mut(), None),
+            Some(ptr::null_mut())
+        );
+        // The interface itself is data and must never be returned as code.
+        assert_eq!(callable_through(interface, None), None);
+        assert_eq!(callable_through(interface, Some(&(refuse, release))), None);
+        assert_eq!(
+            callable_through(interface, Some(&(acquire, release))),
+            Some(entry)
+        );
+        assert_eq!(RELEASED.load(Ordering::Relaxed), 0);
+    }
 
     #[test]
     fn only_the_temporary_result_is_released_once() {
