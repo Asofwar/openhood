@@ -1145,9 +1145,7 @@ fn object_spec(
     position: Vec3,
     rotation: Quat,
 ) -> Option<ObjectSpec> {
-    if (rotation.length_squared() - 1.).abs() > 0.001
-        || rotation.x.abs().max(rotation.z.abs()) > 0.001
-    {
+    if !rotation.is_finite() || (rotation.length_squared() - 1.).abs() > 0.001 {
         return None;
     }
     if !(0. ..=size[0] as f32).contains(&position.x)
@@ -1157,13 +1155,23 @@ fn object_spec(
         return None;
     }
     let forward = rotation * Vec3::Z;
+    let yaw = forward.x.atan2(forward.z);
+    // An upright object keeps the plain yaw transform; anything else carries
+    // the rotation left after its yaw.
+    let upright = rotation.x.abs().max(rotation.z.abs()) <= 0.001;
+    let tilt = (!upright).then(|| {
+        (Quat::from_rotation_y(-yaw) * rotation)
+            .normalize()
+            .to_array()
+    });
     Some(ObjectSpec {
         id,
         level,
         room: None,
         model: AssetKey(model),
         position: position.to_array(),
-        yaw: forward.x.atan2(forward.z),
+        yaw,
+        tilt,
         scale: 1.,
     })
 }
@@ -1180,6 +1188,27 @@ fn resource(package: &Package, key: Tgi) -> Result<Cow<'_, [u8]>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn object_spec_keeps_a_tilt_after_the_yaw_and_no_tilt_for_upright_objects() {
+        let model = Tgi {
+            type_id: types::MODL,
+            group: 0,
+            instance: 1,
+        };
+        let spec = |rotation| object_spec([10, 10], 1, 0, model, Vec3::new(1., 0., 1.), rotation);
+        let upright = spec(Quat::from_rotation_y(0.4)).unwrap();
+        assert!((upright.yaw - 0.4).abs() < 1e-6);
+        assert_eq!(upright.tilt, None);
+        let lying = Quat::from_rotation_y(0.4) * Quat::from_rotation_x(0.6);
+        let tilted = spec(lying).unwrap();
+        let tilt = Quat::from_array(tilted.tilt.unwrap());
+        assert!(
+            (Quat::from_rotation_y(tilted.yaw) * tilt).abs_diff_eq(lying, 1e-5)
+                || (Quat::from_rotation_y(tilted.yaw) * tilt).abs_diff_eq(-lying, 1e-5)
+        );
+        assert!(spec(lying * 2.).is_none());
+    }
 
     #[test]
     fn terrain_uses_signed_zero_and_preserves_openings_above_lower_storeys() -> Result<()> {

@@ -7,21 +7,37 @@ use super::{graphics_options, read_graphics_rules, rule_lines};
 /// Reads the installed dynamic-shadow setting for the selected profile.
 /// A missing profile or a selection without a shadow property leaves the caller's setting intact.
 pub fn render_shadows_enabled(game: &Path, user: &Path) -> Result<Option<bool>> {
+    selected_flag(game, user, "RenderShadowsEnabled")
+}
+
+/// Reads whether the selected profile draws the active lot's objects with
+/// their most detailed LOD at any distance (`ForceActiveLotObjectsToHighLOD`).
+/// A missing profile or property leaves the caller's setting intact.
+pub fn active_lot_objects_high_lod(game: &Path, user: &Path) -> Result<Option<bool>> {
+    selected_flag(game, user, "ForceActiveLotObjectsToHighLOD")
+}
+
+fn selected_flag(game: &Path, user: &Path, property: &str) -> Result<Option<bool>> {
     let options = fs::read_to_string(user.join("Options.ini")).unwrap_or_default();
     let defaults = fs::read_to_string(user.join("DeviceConfig.log")).unwrap_or_default();
     if options.is_empty() && defaults.is_empty() {
         return Ok(None);
     }
-    read_graphics_rules(game, "RenderShadowsEnabled", |rules| {
-        parse_shadows(rules, &options, &defaults)
+    read_graphics_rules(game, property, |rules| {
+        parse_flag(rules, property, &options, &defaults)
     })
 }
 
-// Device defaults already contain the hardware choice. Only the installed
-// setting numbers and their literal shadow properties are needed here.
+#[cfg(test)]
 fn parse_shadows(rules: &str, options: &str, defaults: &str) -> Result<Option<bool>> {
+    parse_flag(rules, "RenderShadowsEnabled", options, defaults)
+}
+
+// Device defaults already contain the hardware choice. Only the installed
+// setting numbers and their literal boolean properties are needed here.
+fn parse_flag(rules: &str, property: &str, options: &str, defaults: &str) -> Result<Option<bool>> {
     let mut symbols = BTreeMap::new();
-    let mut shadows = None;
+    let mut flag = None;
     let mut lines = rule_lines(rules);
     while let Some(line) = lines.next() {
         let mut words = line.split_whitespace();
@@ -53,12 +69,14 @@ fn parse_shadows(rules: &str, options: &str, defaults: &str) -> Result<Option<bo
                         settings.entry(number).or_insert(None);
                     }
                 }
-                (Some("prop"), Some("$ConfigGroup"), Some("RenderShadowsEnabled")) => {
-                    let number = setting.context("unknown shadow setting number")?;
-                    let value = words.next().context("missing RenderShadowsEnabled value")?;
+                (Some("prop"), Some("$ConfigGroup"), Some(name)) if name == property => {
+                    let number = setting.with_context(|| format!("unknown {property} setting"))?;
+                    let value = words
+                        .next()
+                        .with_context(|| format!("missing {property} value"))?;
                     ensure!(
                         settings.insert(number, Some(value)).flatten().is_none(),
-                        "duplicate RenderShadowsEnabled in {option} setting {number}"
+                        "duplicate {property} in {option} setting {number}"
                     );
                 }
                 _ => {}
@@ -73,14 +91,14 @@ fn parse_shadows(rules: &str, options: &str, defaults: &str) -> Result<Option<bo
             .filter_map(|(_, value)| settings.get(&value.parse::<i32>().ok()?))
             .last();
         if let Some(Some(value)) = selected {
-            shadows = Some(
+            flag = Some(
                 value
                     .parse()
-                    .context("invalid RenderShadowsEnabled value")?,
+                    .with_context(|| format!("invalid {property} value"))?,
             );
         }
     }
-    Ok(shadows)
+    Ok(flag)
 }
 
 #[cfg(test)]
@@ -135,6 +153,39 @@ end
             Some(false)
         );
         assert_eq!(parse_shadows(RULES, "AdvancedRendering=8", "")?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn texture_quality_selects_the_active_lot_high_lod_flag() -> Result<()> {
+        let rules = r#"
+seti Low 1
+seti Medium 2
+option TextureQuality
+    setting $Low
+        prop $ConfigGroup DropTexMipsOnLoad 1
+        prop $ConfigGroup ForceActiveLotObjectsToHighLOD false
+    setting $Medium
+        prop $ConfigGroup ForceActiveLotObjectsToHighLOD true
+end
+"#;
+        let flag = |options| parse_flag(rules, "ForceActiveLotObjectsToHighLOD", options, "");
+        assert_eq!(flag("TextureQuality=1")?, Some(false));
+        assert_eq!(flag("texturequality = 2")?, Some(true));
+        assert_eq!(flag("TextureQuality=7")?, None);
+        assert_eq!(flag("")?, None);
+        let root = tempfile::tempdir()?;
+        let bin = root.path().join("Game/Bin");
+        fs::create_dir_all(&bin)?;
+        fs::write(bin.join("GraphicsRules.sgr"), rules)?;
+        fs::write(
+            root.path().join("Options.ini"),
+            "[options]\ntexturequality = 2\n",
+        )?;
+        assert_eq!(
+            active_lot_objects_high_lod(root.path(), root.path())?,
+            Some(true)
+        );
         Ok(())
     }
 

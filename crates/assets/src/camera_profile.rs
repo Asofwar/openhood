@@ -3,7 +3,7 @@ use std::{fs, path::Path};
 use anyhow::{ensure, Context, Result};
 
 mod shadows;
-pub use shadows::render_shadows_enabled;
+pub use shadows::{active_lot_objects_high_lod, render_shadows_enabled};
 
 fn read_graphics_rules<T>(
     root: &Path,

@@ -8,7 +8,7 @@
 
 #![cfg_attr(not(native_stubs), allow(dead_code))]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 /// The display level state of one lot.
@@ -85,6 +85,8 @@ impl DisplayLevels {
 #[derive(Debug, Default)]
 struct State {
     lots: HashMap<u64, DisplayLevels>,
+    /// Lots whose save holds no display levels, so polling skips the parse.
+    unloadable: HashSet<u64>,
     active: Option<u64>,
 }
 
@@ -94,6 +96,43 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 pub(crate) fn reset() {
     if let Ok(mut state) = STATE.lock() {
         *state = Some(State::default());
+    }
+}
+
+/// Like [`with_lot`], but remembers a lot whose levels `load` could not read
+/// (`Some(None)`) until the world remounts or the lot is removed. `None` from
+/// `load` means its source is not ready yet and is not remembered.
+pub(crate) fn with_cached_lot<T>(
+    lot: u64,
+    load: impl FnOnce() -> Option<Option<DisplayLevels>>,
+    query: impl FnOnce(&mut DisplayLevels) -> T,
+) -> Option<T> {
+    STATE
+        .lock()
+        .ok()?
+        .get_or_insert_with(State::default)
+        .cached(lot, load, query)
+}
+
+impl State {
+    fn cached<T>(
+        &mut self,
+        lot: u64,
+        load: impl FnOnce() -> Option<Option<DisplayLevels>>,
+        query: impl FnOnce(&mut DisplayLevels) -> T,
+    ) -> Option<T> {
+        if !self.lots.contains_key(&lot) {
+            if self.unloadable.contains(&lot) {
+                return None;
+            }
+            let levels = load()?;
+            let Some(levels) = levels else {
+                self.unloadable.insert(lot);
+                return None;
+            };
+            self.lots.insert(lot, levels);
+        }
+        self.lots.get_mut(&lot).map(query)
     }
 }
 
@@ -129,6 +168,7 @@ pub(crate) fn remove_lot(id: u64) {
     if let Ok(mut state) = STATE.lock() {
         if let Some(current) = state.as_mut() {
             current.lots.remove(&id);
+            current.unloadable.remove(&id);
             if current.active == Some(id) {
                 current.active = Some(0);
             }
@@ -144,6 +184,32 @@ pub(crate) fn active_notification() -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lot_without_levels_is_parsed_once_and_an_unready_source_again() {
+        let mut state = State::default();
+        let levels = DisplayLevels::loaded(1, [0, 1], false);
+        let loads = std::cell::Cell::new(0);
+        let read = |state: &mut State, result| {
+            state.cached(
+                4,
+                || {
+                    loads.set(loads.get() + 1);
+                    result
+                },
+                |l| l.current,
+            )
+        };
+        // The source is not ready: nothing is remembered.
+        assert_eq!(read(&mut state, None), None);
+        assert_eq!(read(&mut state, Some(None)), None);
+        assert_eq!(read(&mut state, Some(Some(levels))), None);
+        assert_eq!(loads.get(), 2);
+        let mut ready = State::default();
+        assert_eq!(read(&mut ready, Some(Some(levels))), Some(1));
+        assert_eq!(read(&mut ready, Some(None)), Some(1));
+        assert_eq!(loads.get(), 3);
+    }
 
     #[test]
     fn loading_keeps_the_saved_level_unclamped() {

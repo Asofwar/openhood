@@ -29,6 +29,7 @@ mod created;
 pub use clocks::ClockPose;
 use clocks::{ClockBindings, PosedClock};
 pub(super) use created::CreatedPlacement;
+use created::Pose;
 mod gpu;
 mod materials;
 mod media;
@@ -204,9 +205,21 @@ struct Placement {
     position: Vec3,
     scale: f32,
     yaw: f32,
+    /// The rotation before the yaw of a model that does not stand upright.
+    tilt: Option<Quat>,
     transform: Instance,
     lod: Option<usize>,
     diffuse: Option<Tgi>,
+}
+
+/// The instance of a placement. A tilt rotates the model before its yaw;
+/// without one the instance is the plain upright transform.
+fn placement_instance(position: Vec3, scale: f32, yaw: f32, tilt: Option<Quat>) -> Instance {
+    let instance = Instance::new(position.to_array(), scale, yaw);
+    match tilt {
+        Some(tilt) => instance.with_tilt(tilt.to_array()),
+        None => instance,
+    }
 }
 
 enum CullVolume {
@@ -405,7 +418,7 @@ pub struct LotObjects {
     /// The trailing placements are the latest published catalog models.
     created_count: usize,
     authored_indices: BTreeMap<u64, usize>,
-    authored_poses: BTreeMap<usize, (Vec3, f32, u32, bool)>,
+    authored_poses: BTreeMap<usize, Pose>,
     models: BTreeMap<Tgi, Handle<ObjectModel>>,
     /// Requested replacements survive culling while the previous LOD remains bound.
     switching_lods: BTreeMap<u32, usize>,
@@ -419,6 +432,8 @@ pub struct LotObjects {
     focus_visible: bool,
     lot_visible: [bool; 2],
     exterior_lod: bool,
+    /// Every placement uses its most detailed LOD.
+    force_high_lod: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -455,6 +470,7 @@ impl LotObjects {
             focus_visible: true,
             lot_visible: [true; 2],
             exterior_lod: false,
+            force_high_lod: false,
         };
         result.extend_lot(lot, Vec3::ZERO, |id| id);
         Ok(result)
@@ -549,6 +565,22 @@ impl LotObjects {
 
     pub(super) fn set_exterior_lod(&mut self, shell: bool) {
         self.exterior_lod = shell;
+    }
+
+    /// Draws every placement with its most detailed LOD, as the game does
+    /// for the active lot's objects when its texture setting asks for it.
+    #[cfg(test)]
+    pub(super) fn placements_len(&self) -> usize {
+        self.placements.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn created_transform_point(&self, index: usize, point: [f32; 3]) -> [f32; 3] {
+        self.placements[index].transform.transform_point(point)
+    }
+
+    pub(super) fn set_force_high_lod(&mut self, force: bool) {
+        self.force_high_lod = force;
     }
 
     /// Keep the original placement transform intact so clearing a highlight
@@ -770,7 +802,13 @@ impl LotObjects {
                 position,
                 scale: object.scale,
                 yaw: object.yaw,
-                transform: Instance::new(position.to_array(), object.scale, object.yaw),
+                tilt: object.tilt.map(Quat::from_array),
+                transform: placement_instance(
+                    position,
+                    object.scale,
+                    object.yaw,
+                    object.tilt.map(Quat::from_array),
+                ),
                 lod: None,
                 diffuse: None,
             }
@@ -953,10 +991,13 @@ impl LotObjects {
                 if (meteor && world_direction.is_some()) || (!meteor && visible(volume)) {
                     let lod = if self.exterior_lod {
                         model.lods.len() - 1
+                    } else if self.force_high_lod {
+                        0
                     } else {
                         select_lod(
                             placement.lod,
                             model.lods.len(),
+                            |index| model.lods[index].distances,
                             distance / placement.scale,
                             self.lod_distance,
                         )
@@ -1326,7 +1367,32 @@ fn resolve_colors(
     ready
 }
 
-fn select_lod(previous: Option<usize>, count: usize, distance: f32, first: f32) -> usize {
+/// Picks the LOD drawn at a camera distance. A model whose every LOD has an
+/// authored, non-empty distance range keeps the current LOD while its range
+/// holds the distance; the ranges overlap, which keeps a switch from
+/// flickering. Otherwise the LOD changes at `first` and at each doubling of it.
+fn select_lod(
+    previous: Option<usize>,
+    count: usize,
+    range: impl Fn(usize) -> Option<[f32; 2]>,
+    distance: f32,
+    first: f32,
+) -> usize {
+    let authored = |index| range(index).is_some_and(|[near, far]: [f32; 2]| far > near);
+    if count > 0 && (0..count).all(authored) {
+        let holds =
+            |index: usize| range(index).is_some_and(|[near, far]| (near..=far).contains(&distance));
+        if let Some(lod) = previous.filter(|&lod| lod < count && holds(lod)) {
+            return lod;
+        }
+        return (0..count).find(|&index| holds(index)).unwrap_or_else(|| {
+            // Outside every range: the farthest LOD that starts before the distance.
+            (0..count)
+                .rev()
+                .find(|&index| range(index).is_some_and(|[near, _]| near <= distance))
+                .unwrap_or(0)
+        });
+    }
     let (mut lod, enter, leave) = previous.map_or((0, 1., 1.), |lod| (lod, 1.1, 0.9));
     while lod + 1 < count && distance > first * 2f32.powi(lod as i32) * enter {
         lod += 1;
@@ -1341,6 +1407,35 @@ fn select_lod(previous: Option<usize>, count: usize, distance: f32, first: f32) 
 mod tests {
     use super::*;
     use oh_vfs::GameInstall;
+
+    #[test]
+    fn authored_ranges_keep_the_detailed_lod_until_the_model_switches() {
+        // The common two-LOD object: detailed to 200 m, coarse from 150 m.
+        let two = [Some([0., 200.]), Some([150., f32::MAX])];
+        let pick = |previous, distance| select_lod(previous, 2, |i| two[i], distance, 32.);
+        assert_eq!(pick(None, 40.), 0);
+        assert_eq!(pick(Some(0), 120.), 0);
+        assert_eq!(pick(Some(0), 199.), 0);
+        assert_eq!(pick(Some(0), 210.), 1);
+        assert_eq!(pick(Some(1), 170.), 1);
+        assert_eq!(pick(Some(1), 140.), 0);
+        assert_eq!(pick(None, 170.), 0);
+        // A gap between ranges keeps the farthest LOD that has started.
+        let gap = [Some([0., 10.]), Some([20., 30.])];
+        assert_eq!(select_lod(None, 2, |i| gap[i], 15., 32.), 0);
+        assert_eq!(select_lod(None, 2, |i| gap[i], 40., 32.), 1);
+        // Without authored ranges the doubling distances still apply.
+        let none = |_| None;
+        assert_eq!(select_lod(None, 3, none, 40., 32.), 1);
+        assert_eq!(select_lod(None, 3, none, 70., 32.), 2);
+        let mixed = [Some([0., 200.]), None];
+        assert_eq!(select_lod(None, 2, |i| mixed[i], 40., 32.), 1);
+        // Empty ranges carry no distances either.
+        let empty = [Some([0., 0.]), Some([0., 0.])];
+        assert_eq!(select_lod(None, 2, |i| empty[i], 40., 32.), 1);
+        assert_eq!(select_lod(None, 2, |i| empty[i], 20., 32.), 0);
+        assert_eq!(select_lod(None, 1, |_| Some([0., 0.]), 40., 32.), 0);
+    }
     use std::path::PathBuf;
     use std::sync::Mutex;
 

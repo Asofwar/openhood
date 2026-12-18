@@ -14,6 +14,8 @@ const SHADOW_LOD: u32 = 0x0001_0000;
 pub struct ModelLod {
     pub id: u32,
     pub key: Tgi,
+    /// Camera distances at which a MODL draws this LOD; none for a bare MLOD.
+    pub distances: Option<[f32; 2]>,
     pub mesh: rcol::Mesh,
 }
 
@@ -41,6 +43,7 @@ pub fn visit_model_lods(vfs: &Vfs, key: Tgi, mut visit: impl FnMut(ModelLod)) ->
         visit(ModelLod {
             id: key.group & SHADOW_LOD,
             key,
+            distances: None,
             mesh: graph.decode_mesh()?,
         });
     } else {
@@ -51,6 +54,7 @@ pub fn visit_model_lods(vfs: &Vfs, key: Tgi, mut visit: impl FnMut(ModelLod)) ->
                 visit(ModelLod {
                     id: lod.id,
                     key: lod.target,
+                    distances: Some(lod.distances),
                     mesh,
                 });
             }

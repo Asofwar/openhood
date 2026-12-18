@@ -121,6 +121,7 @@ impl Set {
                     model: AssetKey(mesh),
                     position: [x, bottom - level.elevation, z],
                     yaw: post.yaw,
+                    tilt: None,
                     scale: 1.,
                 });
                 appearance.stilt_parts.insert(id, group.id);

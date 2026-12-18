@@ -222,6 +222,7 @@ impl Rcol<'_> {
                 Ok(modl::Lod {
                     id: raw.id,
                     flags: raw.flags,
+                    distances: [raw.min_z, raw.max_z],
                     target,
                     reference: raw.reference,
                 })

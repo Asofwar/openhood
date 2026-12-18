@@ -51,9 +51,9 @@ fn pick_surface(
 fn pick_instance(
     @location(0) position: vec3<f32>, @location(2) uv: vec2<f32>,
     @location(3) transform: vec4<f32>, @location(4) yaw: vec2<f32>,
-    @builtin(instance_index) index: u32,
+    @location(14) rotation: vec4<f32>, @builtin(instance_index) index: u32,
 ) -> PickVertex {
-    let v = transform_vertex(position, vec3(0.0), transform, yaw, uv, uv, vec2(0.0));
+    let v = transform_vertex(tilt(position, rotation), vec3(0.0), transform, yaw, uv, uv, vec2(0.0));
     return pick_vertex(v, index | 0x80000000u);
 }
 
@@ -62,9 +62,10 @@ fn pick_atlas(
     @location(0) position: vec3<f32>, @location(2) uv: vec2<f32>,
     @location(3) transform: vec4<f32>, @location(4) yaw: vec2<f32>,
     @location(5) first: vec4<f32>, @location(6) second: vec4<f32>,
-    @location(7) billboard: vec2<f32>, @builtin(instance_index) index: u32,
+    @location(7) billboard: vec2<f32>, @location(14) rotation: vec4<f32>,
+    @builtin(instance_index) index: u32,
 ) -> PickVertex {
-    let v = transform_vertex(position, vec3(0.0), transform, yaw,
+    let v = transform_vertex(tilt(position, rotation), vec3(0.0), transform, yaw,
         mix(first.xy, first.zw, uv), mix(second.xy, second.zw, uv), billboard);
     return pick_vertex(v, index | 0x80000000u);
 }

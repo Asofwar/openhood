@@ -1,6 +1,6 @@
 //! Convert live scene nodes to the same coordinate space as the lot's saved objects.
 use anyhow::{ensure, Context, Result};
-use glam::{Mat3, Vec3};
+use glam::{Mat3, Quat, Vec3};
 use oh_dbpf::Tgi;
 use oh_render::preview::wgpu;
 
@@ -39,30 +39,17 @@ impl OpenLot {
                 .context("invalid created model world position")?;
             let axis = |i: usize| self.world_vector_to_lot(Vec3::from_array(node.world[i]));
             let basis = Mat3::from_cols(axis(0), axis(1), axis(2));
-            let meteor = node
-                .meteor
-                .map(|data| {
-                    // The technique's default rotation axis is (1, 1, 1) in world space.
-                    meteor_pose(data, basis, self.world_vector_to_lot(Vec3::ONE).normalize())
-                })
-                .transpose()
-                .with_context(|| format!("meteor model {:016X}", node.guid))?;
-            let yaw = if meteor.is_some() {
-                basis.z_axis.x.atan2(basis.z_axis.z)
-            } else {
-                instance_yaw(basis).with_context(|| format!("created model {:016X}", node.guid))?
-            };
-            local.push(CreatedPlacement {
-                guid: node.guid,
-                handle: node.handle,
-                key: node.key,
-                position: Vec3::from_array(position),
-                yaw,
-                level,
-                in_room: node.in_room,
-                allow_hiding: node.allow_hiding,
-                meteor,
-            });
+            // The technique's default rotation axis is (1, 1, 1) in world space.
+            let meteor_axis = self.world_vector_to_lot(Vec3::ONE).normalize();
+            match place(node, level, Vec3::from_array(position), basis, meteor_axis) {
+                Ok(placement) => local.push(placement),
+                // One model the stream cannot draw must not cost the whole frame.
+                Err(error) => {
+                    if self.unplaced_models.insert(node.guid) {
+                        eprintln!("Skipped created model: {error:#}");
+                    }
+                }
+            }
         }
         let count = self.objects.set_created_models(&local)?;
         if let Some(probe) = &mut self.exterior_probe {
@@ -70,6 +57,42 @@ impl OpenLot {
         }
         self.object_gpu.reserve_instances(device, count)
     }
+}
+
+/// The lot placement of one created model, or why it cannot be drawn. The
+/// error names the model and its published world basis.
+fn place(
+    node: &CreatedModel,
+    level: u32,
+    position: Vec3,
+    basis: Mat3,
+    meteor_axis: Vec3,
+) -> Result<CreatedPlacement> {
+    let pose = match node.meteor {
+        Some(data) => meteor_pose(data, basis, meteor_axis)
+            .map(|meteor| (1., basis.z_axis.x.atan2(basis.z_axis.z), None, Some(meteor))),
+        None => instance_pose(basis).map(|(scale, yaw, tilt)| (scale, yaw, tilt, None)),
+    };
+    let (scale, yaw, tilt, meteor) = pose.with_context(|| {
+        let [x, y, z, _] = node.world;
+        format!(
+            "created model {:016X} with world basis columns {x:?} {y:?} {z:?}",
+            node.guid
+        )
+    })?;
+    Ok(CreatedPlacement {
+        guid: node.guid,
+        handle: node.handle,
+        key: node.key,
+        position,
+        scale,
+        yaw,
+        tilt,
+        level,
+        in_room: node.in_room,
+        allow_hiding: node.allow_hiding,
+        meteor,
+    })
 }
 
 fn meteor_pose(data: [f32; 8], basis: Mat3, axis: Vec3) -> Result<(f32, Mat3)> {
@@ -93,15 +116,30 @@ fn meteor_pose(data: [f32; 8], basis: Mat3, axis: Vec3) -> Result<(f32, Mat3)> {
     Ok((scale, rotated))
 }
 
-fn instance_yaw(basis: Mat3) -> Result<f32> {
-    // The shared object shader accepts the same upright transforms as installed::object_spec.
-    ensure!(basis.is_finite(), "invalid model basis");
-    let yaw = basis.z_axis.x.atan2(basis.z_axis.z);
+/// Splits a rotation with a uniform scale into the scale, the yaw of its
+/// forward axis and the tilt applied before it. An unscaled upright model
+/// keeps exactly the instance it had before scales and tilts existed.
+fn instance_pose(basis: Mat3) -> Result<(f32, f32, Option<Quat>)> {
+    let mut scale = basis.determinant().cbrt();
     ensure!(
-        basis.abs_diff_eq(Mat3::from_rotation_y(yaw), 0.001),
-        "the lot instance stream requires an upright model"
+        basis.is_finite() && scale.is_finite() && scale > 1e-6,
+        "the model basis is singular or mirrored"
     );
-    Ok(yaw)
+    if (scale - 1.).abs() < 1e-4 {
+        scale = 1.;
+    }
+    let rotation = basis * scale.recip();
+    ensure!(
+        (rotation.transpose() * rotation).abs_diff_eq(Mat3::IDENTITY, 0.001),
+        "the model basis is not a rotation with a uniform scale"
+    );
+    let yaw = rotation.z_axis.x.atan2(rotation.z_axis.z);
+    let heading = Mat3::from_rotation_y(yaw);
+    if rotation.abs_diff_eq(heading, 0.001) {
+        return Ok((scale, yaw, None));
+    }
+    let tilt = Quat::from_mat3(&(heading.transpose() * rotation)).normalize();
+    Ok((scale, yaw, Some(tilt)))
 }
 
 #[cfg(test)]
@@ -142,14 +180,72 @@ mod tests {
     }
 
     #[test]
+    fn a_scaled_model_is_placed_at_its_size_and_a_sheared_one_is_reported_alone() -> Result<()> {
+        use crate::lot_data::objects::LotObjects;
+        let lot = crate::lot_data::demo::courtyard();
+        let mut objects = LotObjects::new(&lot, 50.)?;
+        let count = objects.placements_len();
+        let node = |guid, handle, basis: Mat3| CreatedModel {
+            guid,
+            handle,
+            key: lot.objects[0].model.0,
+            world: [
+                basis.x_axis.to_array(),
+                basis.y_axis.to_array(),
+                basis.z_axis.to_array(),
+                [12., 2., 14.],
+            ],
+            level: 0,
+            in_room: false,
+            allow_hiding: false,
+            meteor: None,
+        };
+        let at = |node: &CreatedModel| {
+            let basis = Mat3::from_cols_array_2d(&[node.world[0], node.world[1], node.world[2]]);
+            place(
+                node,
+                lot.levels[0].id,
+                Vec3::new(12., 2., 14.),
+                basis,
+                Vec3::Y,
+            )
+        };
+        let scaled = at(&node(1, 1, Mat3::from_rotation_y(0.5) * 2.))?;
+        assert_eq!(scaled.scale, 2.);
+        assert!((scaled.yaw - 0.5).abs() < 1e-6 && scaled.tilt.is_none());
+        let mut shear = Mat3::IDENTITY;
+        shear.y_axis.x = 0.2;
+        let error = format!("{:#}", at(&node(2, 2, shear)).unwrap_err());
+        assert!(error.contains("0000000000000002") && error.contains("[0.2, 1.0, 0.0]"));
+        // The scaled model alone reaches the lot and draws at twice its size.
+        assert_eq!(objects.set_created_models(&[scaled])?, count + 1);
+        let tip = objects.created_transform_point(count, [0., 1., 0.]);
+        assert!(Vec3::from_array(tip).abs_diff_eq(Vec3::new(12., 4., 14.), 1e-5));
+        Ok(())
+    }
+
+    #[test]
     fn world_heading_is_removed_before_yaw_reaches_the_instance() -> Result<()> {
         let lot = Mat3::from_rotation_y(1.3);
         let world = lot * Mat3::from_rotation_y(-0.7);
-        assert!((instance_yaw(lot.transpose() * world)? + 0.7).abs() < 1.0e-6);
-        assert!(instance_yaw(Mat3::from_rotation_x(0.6)).is_err());
-        let scaled = Mat3::from_diagonal(Vec3::new(0.95, 1., 1. / 0.95));
-        assert!(instance_yaw(scaled).is_err());
-        assert!(instance_yaw(Mat3::ZERO).is_err());
+        let (scale, yaw, tilt) = instance_pose(lot.transpose() * world)?;
+        assert_eq!(scale, 1.);
+        assert!((yaw + 0.7).abs() < 1.0e-6);
+        assert_eq!(tilt, None);
+        // A lying model keeps its heading and carries the rest as a tilt.
+        let lying = Mat3::from_rotation_y(0.4) * Mat3::from_rotation_x(0.6);
+        let (_, yaw, tilt) = instance_pose(lying)?;
+        let tilt = tilt.context("a tilted model needs a tilt")?;
+        assert!((Mat3::from_rotation_y(yaw) * Mat3::from_quat(tilt)).abs_diff_eq(lying, 1e-5));
+        // Straight up or down along Z still decomposes.
+        let (_, yaw, tilt) = instance_pose(Mat3::from_rotation_x(std::f32::consts::FRAC_PI_2))?;
+        let tilt = tilt.context("a vertical model needs a tilt")?;
+        assert!((Mat3::from_rotation_y(yaw) * Mat3::from_quat(tilt))
+            .abs_diff_eq(Mat3::from_rotation_x(std::f32::consts::FRAC_PI_2), 1e-5));
+        let stretched = Mat3::from_diagonal(Vec3::new(0.95, 1., 1. / 0.95));
+        assert!(instance_pose(stretched).is_err());
+        assert!(instance_pose(Mat3::from_diagonal(Vec3::new(-1., 1., 1.))).is_err());
+        assert!(instance_pose(Mat3::ZERO).is_err());
         Ok(())
     }
 

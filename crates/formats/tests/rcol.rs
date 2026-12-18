@@ -163,7 +163,10 @@ fn a_skipped_empty_group_does_not_renumber_material_slots() {
 fn resolves_external_model_lods_without_loading_during_parse() {
     let mut modl = tagged(b"MODL", &[0x102, 1]);
     push(&mut modl, &[0; 9]);
-    push(&mut modl, &[0x3000_0001, 0, 2, 0, 0]);
+    push(
+        &mut modl,
+        &[0x3000_0001, 0, 2, 150f32.to_bits(), f32::MAX.to_bits()],
+    );
     let lod_key = key(types::MLOD, 8);
     let mut bytes = container(1, &[(types::MODL, modl)], &[lod_key]);
     bytes[..4].copy_from_slice(&1u32.to_le_bytes());
@@ -171,6 +174,7 @@ fn resolves_external_model_lods_without_loading_during_parse() {
     let lods = model.lods().unwrap();
     assert_eq!(lods[0].target, lod_key);
     assert!(lods[0].is_external());
+    assert_eq!(lods[0].distances, [150., f32::MAX]);
     let mesh = model
         .decode_lod(&lods[0], |tgi| (tgi == lod_key).then(triangle))
         .unwrap();

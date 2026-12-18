@@ -586,7 +586,7 @@ impl CameraView {
     }
 }
 
-/// GPU instance data for upright scene objects and depth-only meteor casters.
+/// GPU instance data for scene objects and depth-only meteor casters.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct Instance {
@@ -607,6 +607,9 @@ pub(super) struct InstanceTransform {
     interior_direct: [f32; 3],
     interior_direction: [f32; 3],
     pub(super) waterline: f32,
+    /// Unit quaternion (x, y, z, w) applied before the yaw. The identity
+    /// keeps an upright model's vertices exactly as without it.
+    tilt: [f32; 4],
 }
 
 #[repr(C)]
@@ -626,6 +629,7 @@ impl Instance {
             interior_direct: [0.; 3],
             interior_direction: [0.; 3],
             waterline: f32::MIN,
+            tilt: [0., 0., 0., 1.],
         },
         billboard: BillboardInstance {
             primary_uv: [0., 0., 1., 1.],
@@ -647,6 +651,15 @@ impl Instance {
             },
             ..Self::IDENTITY
         }
+    }
+
+    /// Rotates the model by a unit quaternion (x, y, z, w) before its yaw,
+    /// for an object that does not stand upright. A meteor keeps its basis.
+    pub fn with_tilt(mut self, tilt: [f32; 4]) -> Self {
+        if !self.is_meteor_shadow() {
+            self.transform.tilt = tilt;
+        }
+        self
     }
 
     /// Stretch an upright mesh along Y without widening it. The transform
@@ -787,12 +800,24 @@ impl Instance {
                             + z * self.transform.interior_direction[i])
             });
         }
+        let [x, y, z] = tilt_vector(self.transform.tilt, [x, y, z]);
         [
             dx + scale * (cos * x + sin * z),
             dy + scale * y,
             dz + scale * (cos * z - sin * x),
         ]
     }
+}
+
+/// The shader's quaternion rotation, in the same operation order.
+fn tilt_vector([qx, qy, qz, w]: [f32; 4], v: [f32; 3]) -> [f32; 3] {
+    let cross = |[ax, ay, az]: [f32; 3], [bx, by, bz]: [f32; 3]| {
+        [ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx]
+    };
+    let q = [qx, qy, qz];
+    let t = cross(q, v).map(|c| 2. * c);
+    let u = cross(q, t);
+    std::array::from_fn(|i| v[i] + w * t[i] + u[i])
 }
 
 #[cfg(test)]
@@ -854,6 +879,27 @@ mod tests {
         assert_eq!(indoor.interior_light(), Some([0.5; 3]));
         assert_eq!(indoor.transform.interior_direct, [0.5; 3]);
         assert_eq!(indoor.transform.interior_direction, [0., 1., 0.]);
+    }
+
+    #[test]
+    fn a_tilt_rotates_the_model_before_its_yaw_and_leaves_upright_models_alone() {
+        let upright = Instance::new([1., 2., 3.], 2., 0.7);
+        assert_eq!(
+            upright.with_tilt(Quat::IDENTITY.to_array()).transform,
+            upright.transform
+        );
+        let tilt = Quat::from_rotation_x(0.6) * Quat::from_rotation_z(-0.3);
+        let tilted = upright.with_tilt(tilt.to_array());
+        let point = Vec3::new(0.5, -1., 2.);
+        let expected = Vec3::new(1., 2., 3.) + 2. * (Quat::from_rotation_y(0.7) * tilt * point);
+        let actual = Vec3::from_array(tilted.transform_point(point.to_array()));
+        assert!(actual.abs_diff_eq(expected, 1e-5), "{actual} {expected}");
+        assert!((tilted.transform_radius(1.5) - 3.).abs() < 1e-6);
+        // Room light and weather share the stream without touching the tilt.
+        let lit = tilted
+            .with_interior_light([0.5; 3])
+            .with_weather([0.1; 3], [1.; 3]);
+        assert_eq!(lit.transform_point(point.to_array()), actual.to_array());
     }
 
     #[test]

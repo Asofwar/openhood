@@ -6,8 +6,11 @@ use anyhow::{ensure, Context, Result};
 use eframe::{egui, egui_wgpu};
 use glam::Vec3;
 use oh_render::preview::{CameraView, RenderTarget};
-use oh_scriptcore::saved_camera::{
-    ManualCameraView, ScreenCameraPlanes, SetManualCameraV2, SET_MANUAL_CAMERA_SYMBOL_V2,
+use oh_scriptcore::{
+    lot_focus::{LiveViewV1, ShownLevel, WallMode},
+    saved_camera::{
+        ManualCameraView, ScreenCameraPlanes, SetManualCameraV2, SET_MANUAL_CAMERA_SYMBOL_V2,
+    },
 };
 use oh_ui::{
     lot_data::{
@@ -120,6 +123,10 @@ pub(super) struct Viewport {
     follow: Option<Follow>,
     floors_below_roof: usize,
     levels: usize,
+    /// The last wall tool and level the game reported for this lot.
+    game_view: Option<(u32, u32, i32)>,
+    /// A floor key overrides the game's view until the game changes it.
+    keyboard_floors: bool,
     completed_seconds: Option<f32>,
     last_progress: Option<(bool, bool, usize, Status, Status)>,
 }
@@ -161,12 +168,19 @@ impl Viewport {
         self.follow.as_ref()?.selected
     }
 
+    /// Returns the target, the camera, the building view and whether walls
+    /// in front of the cutaway point may be cut. `live` is the game's view of
+    /// this lot; without it the keyboard floor shortcuts choose the view.
     pub(super) fn prepare(
         &mut self,
         lot: &OpenLot,
         frame: Option<SavedCameraProjection>,
         focus: Option<Focus>,
-    ) -> Result<(&RenderTarget, CameraView, BuildingView)> {
+        live: Option<LiveViewV1>,
+    ) -> Result<(&RenderTarget, CameraView, BuildingView, bool)> {
+        let game = self
+            .follow_game(live)
+            .and_then(|live| game_view(live, |level| lot.level_id(level)));
         // An optical displacement alone must not reset a user's free camera.
         let (target, _) = self
             .image
@@ -180,6 +194,7 @@ impl Viewport {
                 target,
                 cas_camera(lot, cas, target.size)?,
                 BuildingView::Exterior,
+                false,
             ));
         }
         let frame = frame.map(|frame| frame.optics);
@@ -223,7 +238,7 @@ impl Viewport {
                     focus.level
                 );
             }
-            BuildingView::WallsDown(focus.level)
+            game.unwrap_or((BuildingView::WallsDown(focus.level), false))
         } else {
             if let Some(follow) = &mut self.follow {
                 if follow.active.take().is_some() {
@@ -232,15 +247,18 @@ impl Viewport {
                     );
                 }
             }
-            match self
-                .levels
-                .checked_sub(self.floors_below_roof)
-                .and_then(|i| lot.levels.get(i))
-            {
-                Some(level) => BuildingView::Cutaway(level.id),
-                None => BuildingView::Exterior,
-            }
+            game.unwrap_or_else(|| {
+                match self
+                    .levels
+                    .checked_sub(self.floors_below_roof)
+                    .and_then(|i| lot.levels.get(i))
+                {
+                    Some(level) => (BuildingView::Cutaway(level.id), true),
+                    None => (BuildingView::Exterior, true),
+                }
+            })
         };
+        let (view, cut) = view;
         let camera = match (pose, self.free_camera) {
             // Preserve the game's complete view, including near-vertical poses
             // outside the range of the interactive free camera.
@@ -275,7 +293,18 @@ impl Viewport {
             };
             manual.publish(view)?;
         }
-        Ok((target, camera, view))
+        Ok((target, camera, view, cut))
+    }
+
+    /// The game's view unless a floor key has overridden it since the game
+    /// last changed its wall tool or level.
+    fn follow_game(&mut self, live: Option<LiveViewV1>) -> Option<LiveViewV1> {
+        let live = live?;
+        let key = (live.tool, live.has_levels, live.current);
+        if self.game_view.replace(key) != Some(key) {
+            self.keyboard_floors = false;
+        }
+        (!self.keyboard_floors).then_some(live)
     }
 
     pub(super) fn report(&mut self, frame: &CompletedSavedFrame, seconds: Option<f32>) {
@@ -312,11 +341,14 @@ impl Viewport {
                 self.follow = None;
                 self.camera = None;
                 self.floors_below_roof = 0;
+                self.keyboard_floors = false;
             } else if input.key_pressed(egui::Key::PageDown) {
                 self.follow = None;
+                self.keyboard_floors = true;
                 self.floors_below_roof = (self.floors_below_roof + 1).min(self.levels);
             } else if input.key_pressed(egui::Key::PageUp) {
                 self.follow = None;
+                self.keyboard_floors = true;
                 self.floors_below_roof = self.floors_below_roof.saturating_sub(1);
             } else if input.key_pressed(egui::Key::F) && self.follow.is_none() {
                 self.follow = Some(Follow::default());
@@ -342,6 +374,30 @@ impl Viewport {
             .map_or(-1, |index| index as i32)
         })
     }
+}
+
+/// The building view for the game's wall mode and shown level, and whether
+/// walls may be cut at the cutaway point. `level_id` maps a signed lot level
+/// to a rendered level. `None` when the game's state does not name a view.
+fn game_view(
+    live: LiveViewV1,
+    level_id: impl Fn(i32) -> Option<u32>,
+) -> Option<(BuildingView, bool)> {
+    let mode = live.wall_mode()?;
+    Some(match (live.shown_level()?, mode) {
+        // Lowered walls hide the roof; other modes show the whole building.
+        (ShownLevel::Roof, WallMode::Down) => (BuildingView::WallsDown(level_id(live.max)?), false),
+        (ShownLevel::Roof, WallMode::Up | WallMode::Cutaway) => (BuildingView::Exterior, false),
+        (ShownLevel::Floor(level), WallMode::Up) => {
+            (BuildingView::Cutaway(level_id(level)?), false)
+        }
+        (ShownLevel::Floor(level), WallMode::Cutaway) => {
+            (BuildingView::Cutaway(level_id(level)?), true)
+        }
+        (ShownLevel::Floor(level), WallMode::Down) => {
+            (BuildingView::WallsDown(level_id(level)?), false)
+        }
+    })
 }
 
 fn focus_camera(camera: &mut LotCamera, center: Vec3) -> Result<()> {
@@ -773,6 +829,64 @@ mod tests {
         Ok(())
     }
 
+    fn live(tool: u32, current: i32) -> LiveViewV1 {
+        LiveViewV1 {
+            lot: 7,
+            tool,
+            has_levels: 1,
+            current,
+            min: -1,
+            max: 1,
+        }
+    }
+
+    #[test]
+    fn the_game_wall_mode_and_level_choose_the_building_view() {
+        // Rendered ids of the signed levels -1, 0 and 1.
+        let id = |level: i32| (-1..=1).contains(&level).then_some((level + 11) as u32);
+        let view = |tool, current| game_view(live(tool, current), id);
+        assert_eq!(view(300, 0), Some((BuildingView::Cutaway(11), false)));
+        assert_eq!(view(302, 0), Some((BuildingView::Cutaway(11), true)));
+        assert_eq!(view(301, 0), Some((BuildingView::WallsDown(11), false)));
+        assert_eq!(view(302, -1), Some((BuildingView::Cutaway(10), true)));
+        assert_eq!(view(300, 1), Some((BuildingView::Cutaway(12), false)));
+        // One above the highest level shows the roof unless walls are lowered.
+        assert_eq!(view(300, 2), Some((BuildingView::Exterior, false)));
+        assert_eq!(view(302, 2), Some((BuildingView::Exterior, false)));
+        assert_eq!(view(301, 2), Some((BuildingView::WallsDown(12), false)));
+        // Another tool or an unknown level leaves the view to the window.
+        assert_eq!(view(51, 0), None);
+        assert_eq!(game_view(live(300, 0), |_| None), None);
+        let unknown = LiveViewV1 {
+            has_levels: 0,
+            ..live(300, 0)
+        };
+        assert_eq!(game_view(unknown, id), None);
+    }
+
+    #[test]
+    fn floor_keys_override_the_game_view_until_the_game_changes_it() {
+        let mut viewport = Viewport {
+            levels: 3,
+            ..Default::default()
+        };
+        assert_eq!(viewport.follow_game(None), None);
+        assert_eq!(viewport.follow_game(Some(live(302, 0))), Some(live(302, 0)));
+        command(&mut viewport, egui::Key::PageDown);
+        assert_eq!(viewport.follow_game(Some(live(302, 0))), None);
+        assert_eq!(viewport.floors_below_roof, 1);
+        // A new wall mode from the HUD takes the view back.
+        assert_eq!(viewport.follow_game(Some(live(301, 0))), Some(live(301, 0)));
+        command(&mut viewport, egui::Key::PageUp);
+        assert_eq!(viewport.follow_game(Some(live(301, 0))), None);
+        // So does a floor change.
+        assert_eq!(viewport.follow_game(Some(live(301, 1))), Some(live(301, 1)));
+        command(&mut viewport, egui::Key::PageDown);
+        assert_eq!(viewport.follow_game(Some(live(301, 1))), None);
+        command(&mut viewport, egui::Key::Home);
+        assert_eq!(viewport.follow_game(Some(live(301, 1))), Some(live(301, 1)));
+    }
+
     #[test]
     fn focus_is_opt_in_and_movement_floor_and_home_cancel_it() {
         let mut viewport = Viewport {
@@ -814,28 +928,28 @@ mod tests {
             )),
             ..Default::default()
         };
-        let (_, saved, view) = viewport.prepare(&lot, None, None)?;
+        let (_, saved, view, _) = viewport.prepare(&lot, None, None, None)?;
         assert_eq!(view, BuildingView::Exterior);
         command(&mut viewport, egui::Key::F);
         viewport.follow.as_mut().unwrap().selected = Some(42);
-        let (_, waiting, view) = viewport.prepare(&lot, None, None)?;
+        let (_, waiting, view, _) = viewport.prepare(&lot, None, None, None)?;
         assert_eq!(waiting.eye(), saved.eye());
         assert_eq!(view, BuildingView::Exterior);
         let point = Focus {
             center: Vec3::new(3., 1., 4.),
             level: lot.levels[0].id,
         };
-        let (_, followed, view) = viewport.prepare(&lot, None, Some(point))?;
+        let (_, followed, view, _) = viewport.prepare(&lot, None, Some(point), None)?;
         assert_eq!(view, BuildingView::WallsDown(point.level));
         assert!(Vec3::from_array(followed.target()).distance(point.center) < 0.0001);
-        let (_, missing, view) = viewport.prepare(&lot, None, None)?;
+        let (_, missing, view, _) = viewport.prepare(&lot, None, None, None)?;
         assert_eq!(missing.eye(), saved.eye());
         assert_eq!(view, BuildingView::Exterior);
         assert_eq!(viewport.selected_actor(), Some(42));
-        let (_, _, view) = viewport.prepare(&lot, None, Some(point))?;
+        let (_, _, view, _) = viewport.prepare(&lot, None, Some(point), None)?;
         assert_eq!(view, BuildingView::WallsDown(point.level));
         command(&mut viewport, egui::Key::Home);
-        let (_, restored, view) = viewport.prepare(&lot, None, None)?;
+        let (_, restored, view, _) = viewport.prepare(&lot, None, None, None)?;
         assert_eq!(restored.target(), saved.target());
         assert_eq!(restored.eye(), saved.eye());
         assert_eq!(view, BuildingView::Exterior);
@@ -878,7 +992,7 @@ mod tests {
             count += 1;
             if count == 1 {
                 let mut viewport = surface.lock()?;
-                let (target, camera, view) = viewport.prepare(&lot, None, None)?;
+                let (target, camera, view, _) = viewport.prepare(&lot, None, None, None)?;
                 assert_eq!(view, BuildingView::Exterior);
                 assert_eq!(target.size, [320, 180]);
                 let (status, _) = lot.draw(

@@ -59,3 +59,118 @@ pub(crate) fn set_active_lot(lot: u64) {
     super::lot_state::modes::refresh_entrance();
     crate::user_tools::active_lot_changed();
 }
+
+/// The live view of the active lot: the world's user tool and the lot's
+/// display level. `None` when no world is mounted.
+#[cfg(native_stubs)]
+pub(crate) fn live_view() -> Option<crate::lot_focus::LiveViewV1> {
+    let lot = display_levels::active().unwrap_or(0);
+    // Read the levels before the reader lock, in the order of the weather snapshot.
+    let levels = (lot != 0)
+        .then(|| {
+            // Polled every frame: a save without levels is parsed once.
+            display_levels::with_cached_lot(
+                lot,
+                || {
+                    let package = crate::save_resource_scope::active_package().ok()??;
+                    Some(load(&package, lot))
+                },
+                |levels| *levels,
+            )
+        })
+        .flatten();
+    let tool = super::READERS.lock().ok()?.active.as_ref()?.tool;
+    Some(live_view_of(lot, tool, levels))
+}
+
+#[cfg_attr(not(native_stubs), allow(dead_code))]
+fn live_view_of(
+    lot: u64,
+    tool: u32,
+    levels: Option<DisplayLevels>,
+) -> crate::lot_focus::LiveViewV1 {
+    let levels = levels.filter(|_| lot != 0);
+    crate::lot_focus::LiveViewV1 {
+        lot,
+        tool,
+        has_levels: u32::from(levels.is_some()),
+        current: levels.map_or(0, |levels| levels.current),
+        min: levels.map_or(0, |levels| levels.min),
+        max: levels.map_or(0, |levels| levels.max),
+    }
+}
+
+/// # Safety
+///
+/// A non-null output must be writable for one `LiveViewV1`.
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn openhood_get_live_view_v1(out: *mut crate::lot_focus::LiveViewV1) -> i32 {
+    if out.is_null() {
+        return 0;
+    }
+    let Some(view) = live_view() else {
+        return 0;
+    };
+    // SAFETY: the caller provides output storage for a complete snapshot.
+    unsafe { out.write_unaligned(view) };
+    1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_view_reports_levels_only_for_an_active_lot() {
+        let levels = DisplayLevels::loaded(1, [-1, 2], true);
+        let view = live_view_of(9, 301, Some(levels));
+        assert_eq!(
+            (view.lot, view.tool, view.has_levels),
+            (9, 301, 1),
+            "{view:?}"
+        );
+        assert_eq!([view.current, view.min, view.max], [1, -1, 2]);
+        let none = live_view_of(0, 300, Some(levels));
+        assert_eq!((none.lot, none.tool, none.has_levels), (0, 300, 0));
+        assert_eq!(live_view_of(9, 302, None).has_levels, 0);
+    }
+
+    #[cfg(native_stubs)]
+    #[test]
+    fn live_view_follows_the_hud_wall_tool_and_the_active_level() -> anyhow::Result<()> {
+        use super::super::{SavedNativeReader, TEST_WORLD};
+        use crate::lot_focus::{ShownLevel, WallMode};
+        let _guard = TEST_WORLD.lock().unwrap_or_else(|error| error.into_inner());
+        crate::user_tools::shutdown_manager();
+        let _mounted = SavedNativeReader::mount(
+            oh_world::native_objects::NativeObjects::from_saved([])?,
+            [],
+            vec![],
+            1,
+            vec![],
+            Default::default(),
+            None,
+        )?;
+        display_levels::reset();
+        let view = live_view().expect("a mounted world reports its view");
+        assert_eq!(view.wall_mode(), Some(WallMode::Cutaway));
+        assert_eq!(view.shown_level(), None);
+        display_levels::with_lot(9, || Some(DisplayLevels::loaded(1, [0, 1], true)), |_| ());
+        display_levels::set_active(9);
+        crate::user_tools::init_manager();
+        crate::user_tools::generic(301);
+        let view = live_view().expect("a mounted world reports its view");
+        assert_eq!(view.wall_mode(), Some(WallMode::Down));
+        assert_eq!(view.shown_level(), Some(ShownLevel::Floor(1)));
+        display_levels::with_lot(9, || None, |levels| levels.change(true));
+        crate::user_tools::generic(300);
+        let view = live_view().expect("a mounted world reports its view");
+        assert_eq!(view.wall_mode(), Some(WallMode::Up));
+        assert_eq!(view.shown_level(), Some(ShownLevel::Roof));
+        crate::user_tools::shutdown_manager();
+        display_levels::reset();
+        Ok(())
+    }
+}

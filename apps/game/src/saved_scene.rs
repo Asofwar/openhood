@@ -18,9 +18,9 @@ use oh_render::preview::{
 use oh_scriptcore::{
     floor_marks::{VisitFloorMarksV1, VISIT_FLOOR_MARKS_V1},
     lot_focus::{
-        CopyRoofRisesV1, DrawLotRoofV1, GetDarkLotV1, GetLotFocusV1, LotFocusV1, RoofBuffersV1,
-        COPY_ROOF_RISES_SYMBOL_V1, DARK_LOT_SYMBOL_V1, DRAW_LOT_ROOF_SYMBOL_V1,
-        GET_LOT_FOCUS_SYMBOL_V1,
+        CopyRoofRisesV1, DrawLotRoofV1, GetDarkLotV1, GetLiveViewV1, GetLotFocusV1, LiveViewV1,
+        LotFocusV1, RoofBuffersV1, COPY_ROOF_RISES_SYMBOL_V1, DARK_LOT_SYMBOL_V1,
+        DRAW_LOT_ROOF_SYMBOL_V1, GET_LIVE_VIEW_SYMBOL_V1, GET_LOT_FOCUS_SYMBOL_V1,
     },
     lot_terrain::{CopyLotTerrainV1, COPY_LOT_TERRAIN_SYMBOL_V1},
     lot_weather::{VisitLotWeatherV1, VISIT_LOT_WEATHER_V1},
@@ -122,6 +122,7 @@ struct LiveSceneSources {
     particles: particles::Source,
     pick: pick::Source,
     focus: GetLotFocusV1,
+    live_view: GetLiveViewV1,
     lot_edits: oh_scriptcore::lot_terrain::VisitLotEditsV1,
     dark_lot: GetDarkLotV1,
     draw_roof: DrawLotRoofV1,
@@ -194,6 +195,9 @@ impl LiveSceneSources {
         // SAFETY: the versioned getter writes one LotFocusV1 synchronously.
         let focus = *unsafe { library.get::<GetLotFocusV1>(GET_LOT_FOCUS_SYMBOL_V1) }
             .context("find the active and focused lot getter")?;
+        // SAFETY: the versioned getter writes one LiveViewV1 synchronously.
+        let live_view = *unsafe { library.get::<GetLiveViewV1>(GET_LIVE_VIEW_SYMBOL_V1) }
+            .context("find the live wall mode and display level")?;
         // SAFETY: the versioned exporter synchronously fills one lot grid.
         let terrain = *unsafe { library.get::<CopyLotTerrainV1>(COPY_LOT_TERRAIN_SYMBOL_V1) }
             .context("find the live lot terrain getter")?;
@@ -279,6 +283,7 @@ impl LiveSceneSources {
             particles,
             pick: pick::Source::load(library)?,
             focus,
+            live_view,
             // SAFETY: this versioned export visits borrowed lot resources synchronously.
             lot_edits: *unsafe { library.get(oh_scriptcore::lot_terrain::VISIT_LOT_EDITS_V1) }
                 .context("find the live lot resource visitor")?,
@@ -307,6 +312,16 @@ impl LiveSceneSources {
             0 => Ok(None),
             1 => Ok(Some(state)),
             status => anyhow::bail!("cannot read the live lot selection (status {status})"),
+        }
+    }
+
+    fn live_view(self) -> Result<Option<LiveViewV1>> {
+        let mut state = LiveViewV1::default();
+        // SAFETY: this worker keeps the DLL loaded throughout the call.
+        match unsafe { (self.live_view)(&mut state) } {
+            0 => Ok(None),
+            1 => Ok(Some(state)),
+            status => anyhow::bail!("cannot read the live view (status {status})"),
         }
     }
 
@@ -1022,6 +1037,18 @@ fn saved_renderer(
         .map_err(|error| anyhow::anyhow!("{error}"))
 }
 
+/// Whether the user's graphics profile draws the active lot's objects with
+/// their most detailed LOD. Without a profile the game's distance ranges apply.
+fn active_lot_high_lod(game: &Path) -> Result<bool> {
+    let Some(user) = std::env::var_os("OPENHOOD_USER_DIR").filter(|dir| !dir.is_empty()) else {
+        return Ok(false);
+    };
+    Ok(
+        oh_assets::camera_profile::active_lot_objects_high_lod(game, Path::new(&user))?
+            .unwrap_or(false),
+    )
+}
+
 fn frame_light(
     live: bool,
     cached: &mut Option<bool>,
@@ -1054,6 +1081,8 @@ struct SavedSceneRenderer {
     lots: BTreeMap<u64, (u64, OpenLot, sims::Scene)>,
     compositor_revisions: BTreeMap<u64, u64>,
     live_shadows: Option<bool>,
+    /// The installed `ForceActiveLotObjectsToHighLOD` choice, read once.
+    active_lot_high_lod: Option<bool>,
     particles: particles::SceneParticles,
     frames: u64,
 }
@@ -1089,6 +1118,7 @@ impl SavedSceneRenderer {
             lots: BTreeMap::new(),
             compositor_revisions: BTreeMap::new(),
             live_shadows: None,
+            active_lot_high_lod: None,
             particles: Default::default(),
             frames: 0,
         })
@@ -1177,6 +1207,15 @@ impl SavedSceneRenderer {
                     state.visible(lot_id, lot.houseboat, focused_houseboat)
                 }),
         );
+        let high_lod = live.is_some()
+            && focus.is_some_and(|state| state.active == lot_id)
+            && *self.active_lot_high_lod.get_or_insert_with(|| {
+                active_lot_high_lod(game).unwrap_or_else(|error| {
+                    eprintln!("Could not select the active lot object detail: {error:#}");
+                    false
+                })
+            });
+        lot.set_force_high_lod(high_lod);
         if let Some((sources, _)) = live {
             lot.set_dark_lot((sources.dark_lot)(lot_id) != 0);
             sources.refresh_structure(lot, lot_id, (&self.device, &self.queue, &self.preview))?;
@@ -1264,8 +1303,12 @@ impl SavedSceneRenderer {
                 .unwrap_or_default(),
         )?;
         let has_ui = viewport.is_some();
-        let (target, camera, view) = if let Some(viewport) = &mut viewport {
-            viewport.prepare(lot, frame, focus)?
+        let (target, camera, view, cut) = if let Some(viewport) = &mut viewport {
+            let game = match live {
+                Some((sources, _)) => sources.live_view()?.filter(|view| view.lot == lot_id),
+                None => None,
+            };
+            viewport.prepare(lot, frame, focus, game)?
         } else {
             let camera = match frame {
                 Some(frame) if cas => window::cas_camera(lot, frame, self.target.size)?,
@@ -1288,11 +1331,11 @@ impl SavedSceneRenderer {
                     .detail_target
                     .get_or_insert_with(|| RenderTarget::new(&self.device, FRAME_SIZE))
             };
-            (target, camera, BuildingView::Exterior)
+            (target, camera, BuildingView::Exterior, false)
         };
         let camera = lot.weather_camera(camera)?;
         let view = lot.weather_view(view);
-        let wall_focus = live.and_then(|(sources, _)| {
+        let wall_focus = live.filter(|_| cut).and_then(|(sources, _)| {
             cutaway_point(
                 view,
                 lot_id,

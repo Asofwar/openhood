@@ -178,6 +178,10 @@ pub struct ObjectSpec {
     pub model: AssetKey,
     pub position: [f32; 3],
     pub yaw: f32,
+    /// Unit quaternion (x, y, z, w) applied before the yaw to an object that
+    /// does not stand upright.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tilt: Option<[f32; 4]>,
     #[serde(default = "unit_scale")]
     pub scale: f32,
 }
