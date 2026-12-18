@@ -45,11 +45,78 @@ pub(crate) mod writer;
 #[cfg(test)]
 pub(super) static TEST_WORLD: Mutex<()> = Mutex::new(());
 
-static READERS: Mutex<Readers> = Mutex::new(Readers {
+static READERS: ReaderLock = ReaderLock::new(Readers {
     last_slot: 0,
     last_object_slot: 0,
     active: None,
 });
+
+/// The process-wide saved reader behind a mutex that counts the
+/// acquisitions which may change it. A route search re-reads the world
+/// after a managed portal callback unless the count shows that nothing
+/// could have changed it in the meantime.
+struct ReaderLock {
+    readers: Mutex<Readers>,
+    writes: std::sync::atomic::AtomicU64,
+}
+
+impl ReaderLock {
+    const fn new(readers: Readers) -> Self {
+        Self {
+            readers: Mutex::new(readers),
+            writes: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    #[track_caller]
+    fn lock(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, Readers>> {
+        self.wrote();
+        self.readers.lock()
+    }
+
+    #[track_caller]
+    fn try_lock(&self) -> std::sync::TryLockResult<std::sync::MutexGuard<'_, Readers>> {
+        let guard = self.readers.try_lock();
+        if guard.is_ok() {
+            self.wrote();
+        }
+        guard
+    }
+
+    /// Locks for reading. The caller may change nothing a route search
+    /// reads, also through the reader's cells; only caches whose contents
+    /// follow from what they cache may fill.
+    fn read(&self) -> std::sync::LockResult<ReadGuard<'_>> {
+        self.readers
+            .lock()
+            .map(ReadGuard)
+            .map_err(|poisoned| PoisonError::new(ReadGuard(poisoned.into_inner())))
+    }
+
+    /// Acquisitions with [`Self::lock`] and [`Self::try_lock`] so far.
+    #[cfg(native_stubs)]
+    fn writes(&self) -> u64 {
+        self.writes.load(Ordering::SeqCst)
+    }
+
+    #[track_caller]
+    fn wrote(&self) {
+        self.writes.fetch_add(1, Ordering::SeqCst);
+        #[cfg(native_stubs)]
+        routes::note_reader_lock(std::panic::Location::caller());
+    }
+}
+
+/// A [`ReaderLock::read`] guard, without mutable access.
+struct ReadGuard<'a>(std::sync::MutexGuard<'a, Readers>);
+
+impl std::ops::Deref for ReadGuard<'_> {
+    type Target = Readers;
+
+    fn deref(&self) -> &Readers {
+        &self.0
+    }
+}
 
 #[cfg(native_stubs)]
 pub(super) type ProxyLookup = extern "system" fn(u64, i32) -> *mut c_void;
@@ -1298,25 +1365,25 @@ pub(crate) fn room_at_lot_location(lot: u64, location: [u8; 12], definition: i32
         ])
     };
     let package = crate::save_resource_scope::active_package().ok().flatten();
-    let Ok(mut readers) = READERS.lock() else {
-        return -1;
+    let room = {
+        let Ok(readers) = READERS.read() else {
+            return -1;
+        };
+        let Some(reader) = readers.active.as_ref() else {
+            return -1;
+        };
+        if !reader.lot_ids.contains(&lot) {
+            return -1;
+        }
+        let tile = [word(0), word(4)];
+        package.as_deref().map(|package| {
+            crate::save_handles::room_at_lot_tile(package, lot, tile, location[8] as i8, definition)
+        })
     };
-    let Some(reader) = readers.active.as_mut() else {
-        return -1;
-    };
-    if !reader.lot_ids.contains(&lot) {
-        return -1;
-    }
-    let tile = [word(0), word(4)];
-    match package.as_deref().map(|package| {
-        crate::save_handles::room_at_lot_tile(package, lot, tile, location[8] as i8, definition)
-    }) {
+    match room {
         Some(Ok(room)) => room,
         _ => {
-            *reader
-                .unimplemented
-                .entry("World_GetRoomIdImpl")
-                .or_default() += 1;
+            record_unimplemented("World_GetRoomIdImpl");
             -1
         }
     }
@@ -1902,7 +1969,7 @@ pub(super) fn release_object(handle: u32, expected_tag: u32) {
 }
 
 fn with_object<R>(guid: u64, read: impl FnOnce(&NativeObjectState) -> R) -> Option<R> {
-    let readers = READERS.lock().ok()?;
+    let readers = READERS.read().ok()?;
     let world = &readers.active.as_ref()?.world;
     world.get(world.handle_for_guid(guid)?).map(read)
 }
@@ -3467,7 +3534,7 @@ pub(crate) fn door_rooms_to(
         };
         let (catalog, lot, pose) = {
             let readers = READERS
-                .lock()
+                .read()
                 .map_err(|_| anyhow!("saved reader lock is poisoned"))?;
             let reader = readers.active.as_ref().context("missing saved reader")?;
             let Some(handle) = reader.world.handle_for_guid(guid) else {
@@ -5220,7 +5287,7 @@ fn manager_joiners(
 #[cfg(native_stubs)]
 pub(crate) fn object_position(guid: u64) -> [f32; 3] {
     let position = (|| {
-        let readers = READERS.lock().ok()?;
+        let readers = READERS.read().ok()?;
         let reader = readers.active.as_ref()?;
         if let Some(dynamic) = reader.dynamic.get(&guid) {
             return Some(Some(if dynamic.has_transform {
