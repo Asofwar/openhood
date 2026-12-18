@@ -71,8 +71,17 @@ fn catalog_definition(version: u32, placement: &[u32]) -> Vec<u8> {
 fn package(
     [x, y, z, heading]: [f32; 4],
     houseboat: bool,
+    stairs: Option<&[u8]>,
 ) -> (Arc<Package>, lot_routing::LotPlacement) {
     let mut writer = PackageWriter::new();
+    if let Some(stairs) = stairs {
+        let key = Tgi {
+            type_id: lot::MODULAR_STAIRS_TYPE,
+            group: 0,
+            instance: LOT,
+        };
+        writer.add(key, stairs, false).unwrap();
+    }
     let key = |type_id, group| Tgi {
         type_id,
         group,
@@ -269,12 +278,33 @@ fn with_lot_frame(frame: [f32; 4], run: impl FnOnce(&Package)) {
 }
 
 fn with_lot_kind(frame: [f32; 4], houseboat: bool, run: impl FnOnce(&Package)) {
+    with_lot_scene(frame, houseboat, &Scene::default(), run)
+}
+
+/// Changes to the standard lot fixture.
+struct Scene<'a> {
+    /// World position of the Sim (GUID 7).
+    sim: [f32; 3],
+    /// The lot's saved modular stairs resource.
+    stairs: Option<&'a [u8]>,
+}
+
+impl Default for Scene<'_> {
+    fn default() -> Self {
+        Self {
+            sim: [8., 5., 6.],
+            stairs: None,
+        }
+    }
+}
+
+fn with_lot_scene(frame: [f32; 4], houseboat: bool, scene: &Scene, run: impl FnOnce(&Package)) {
     use crate::{footprints::FootprintState, saved_native_reader::footprints::ObjectFootprint};
     use oh_formats::footprint::{Area, Footprint};
     let _guard = TEST_WORLD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let (package, lot) = package(frame, houseboat);
+    let (package, lot) = package(frame, houseboat, scene.stairs);
     let _resources = mount_saved_world(package.clone(), None, None).unwrap();
     let mut routing = routing_fixture(7, false);
     let (terrain, heights) = crate::saved_native_reader::routes::direct_test::flat_ground();
@@ -306,14 +336,14 @@ fn with_lot_kind(frame: [f32; 4], houseboat: bool, run: impl FnOnce(&Package)) {
         slot_resource: None,
         managed_record: Some(1),
         transform: Some(NativeTransform {
-            position: [8., 5., 6.],
+            position: scene.sim,
             rotation: [0., 0., 0., 1.],
             parent: None,
         }),
         location: Some(NativeLocation {
             flags: 0,
-            x: 8.,
-            z: 6.,
+            x: scene.sim[0],
+            z: scene.sim[2],
             level: i32::MAX,
         }),
     };
@@ -1672,4 +1702,146 @@ fn the_lot_search_asks_managed_code_and_tests_the_tile_again() {
         assert!(!asked.is_empty());
         assert!(asked.iter().all(|&(a, b, _)| (a, b) == (jig, other)));
     });
+}
+
+/// The PQI answer for the jig at `point` without exclusions, and the stage
+/// of the refusal it left, if any.
+#[allow(unsafe_code)]
+fn jig_answer(jig: u64, point: [f32; 3]) -> (i8, Option<String>) {
+    use crate::saved_native_reader::{placement::REFUSED, placement_pqi};
+    REFUSED.with(|refused| refused.borrow_mut().take());
+    let rotation = [0_f32, 0., 0., 1.];
+    // StreetsAndSidewalks with AllowOffLot, not Routable.
+    let answer = unsafe {
+        placement_pqi::test(
+            jig,
+            0x4_0180,
+            std::ptr::null(),
+            point.as_ptr().cast(),
+            rotation.as_ptr().cast(),
+        )
+    };
+    (answer, REFUSED.with(|refused| refused.borrow_mut().take()))
+}
+
+/// Gives the jig the flat model box of the game's UFO jig, as wide as its
+/// areas here.
+fn flat_jig(jig: u64) {
+    use oh_formats::lot::ModelBounds;
+    use oh_world::native_objects::appearance::Appearance;
+    let mut readers = READERS.lock().unwrap();
+    readers.active.as_mut().unwrap().world.restore_appearance(
+        jig,
+        Appearance {
+            saved_model_bounds: Some(ModelBounds {
+                proxy_state: 0,
+                corners: [[-0.4, 0., -0.4], [0.4, 0., 0.4]],
+            }),
+            ..Appearance::from_saved(Some(0), None)
+        },
+    );
+}
+
+/// Gives the fixture's two Sims (7 and the slot owner 9) a human body.
+fn human_sims() {
+    use crate::saved_native_reader::SavedSpatialShape;
+    let mut readers = READERS.lock().unwrap();
+    let reader = readers.active.as_mut().unwrap();
+    for guid in [7, 9] {
+        reader.spatial_shapes.insert(guid, SavedSpatialShape::Human);
+    }
+}
+
+fn unsupported_pqi() -> Option<usize> {
+    READERS
+        .lock()
+        .unwrap()
+        .active
+        .as_ref()
+        .unwrap()
+        .unimplemented
+        .get("World_TestObjectPlacementPQI")
+        .copied()
+}
+
+/// A free outdoor spot of the fixture for the jig: no wall, object, floor
+/// or room under its areas.
+const FREE_SPOT: [f32; 3] = [0.5, 5., 2.5];
+
+#[test]
+fn own_areas_answer_one_on_a_free_spot_without_sims_or_stairs() {
+    with_lot(|_| {
+        let jig = jig_request();
+        flat_jig(jig);
+        human_sims();
+        // Every stage is answered: the flat model clears the height check,
+        // the lot keeps no stairs and the only Sims stand far away.
+        assert_eq!(jig_answer(jig, FREE_SPOT), (1, None));
+        assert_eq!(unsupported_pqi(), None);
+    });
+}
+
+#[test]
+fn a_sim_within_the_query_radius_is_an_unanswered_check() {
+    let scene = Scene {
+        // The query circle of the 0.8 m areas has a radius of 0.71 m, the
+        // human body reaches 1.25 m further.
+        sim: [1.5, 5., 4.],
+        ..Scene::default()
+    };
+    with_lot_scene([0., 5., 0., 0.], false, &scene, |_| {
+        let jig = jig_request();
+        flat_jig(jig);
+        human_sims();
+        assert_eq!(
+            jig_answer(jig, FREE_SPOT),
+            (0, Some("area_world_objects".to_owned()))
+        );
+        assert_eq!(unsupported_pqi(), Some(1));
+    });
+    let scene = Scene {
+        sim: [2.5, 5., 4.],
+        ..Scene::default()
+    };
+    with_lot_scene([0., 5., 0., 0.], false, &scene, |_| {
+        let jig = jig_request();
+        flat_jig(jig);
+        human_sims();
+        assert_eq!(jig_answer(jig, FREE_SPOT), (1, None));
+    });
+}
+
+#[test]
+fn a_stair_flight_within_a_metre_is_an_unanswered_check() {
+    let flight = |x: f32| {
+        let mut bytes = words(&[6, 1, 42]);
+        bytes.extend([7u16, 3, 5, 9].into_iter().flat_map(u16::to_le_bytes));
+        bytes.extend(123u64.to_le_bytes());
+        bytes.extend(words(&[4]));
+        bytes.extend(words(&[
+            x.to_bits(),
+            0,
+            0,
+            (x + 1.).to_bits(),
+            3f32.to_bits(),
+            0,
+        ]));
+        bytes.extend(words(&[0, 0]));
+        bytes
+    };
+    // The jig's areas reach 0.4 m and its whole footprint 0.57 m around
+    // the spot at x 0.5; a flight from x 2.0 comes within one metre.
+    for (x, answer) in [(2., (0, Some("area_stairs".to_owned()))), (2.2, (1, None))] {
+        let stairs = flight(x);
+        let scene = Scene {
+            stairs: Some(&stairs),
+            ..Scene::default()
+        };
+        with_lot_scene([0., 5., 0., 0.], false, &scene, |_| {
+            let jig = jig_request();
+            flat_jig(jig);
+            human_sims();
+            assert_eq!(jig_answer(jig, FREE_SPOT), answer, "flight at x {x}");
+        });
+    }
 }

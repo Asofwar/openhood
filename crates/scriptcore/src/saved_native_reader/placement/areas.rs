@@ -21,7 +21,7 @@ use crate::{
     },
     saved_native_reader::{
         footprints::{scripted, tile_sims},
-        Reader,
+        sight, sim_shape, Reader,
     },
     special_lot_placement::CatalogPlacement,
 };
@@ -53,6 +53,9 @@ pub(super) struct OwnAreas {
     pub(super) model: Option<bool>,
     /// Bottom and top of the model box, when it is readable.
     pub(super) heights: Option<[f32; 2]>,
+    /// Radius around the position that holds the model box and the stored
+    /// box of every area in any facing, when the model box is readable.
+    pub(super) reach: Option<f32>,
     /// Catalog room flag that exempts the subject from the height check.
     pub(super) clearance_exempt: bool,
     /// The subject's Script component allows a managed overlap exception.
@@ -353,9 +356,26 @@ impl OwnAreas {
                 Some(false) => {
                     verdict.fail(Some((0xe8, 0)), "area_stairs", || detail("no model bounds"))
                 }
-                // Without flights neither stair test can meet anything.
-                Some(true) if !lot_has_stairs(world.package(), test.lot)? => {}
-                _ => verdict.unknown("area_stairs", || detail("stair flights")),
+                Some(true) => {
+                    let flights = stair_flights(world.package(), test.lot)?;
+                    match self.reach {
+                        // Without flights neither stair test can meet anything.
+                        _ if flights.is_empty() => {}
+                        None => verdict.unknown("area_stairs", || detail("model bounds")),
+                        Some(reach) => {
+                            let region =
+                                stair_region(shape, test.local, reach).ok_or(Unsupported)?;
+                            if let Some(flight) =
+                                flights.iter().find(|&&flight| flight_near(flight, region))
+                            {
+                                verdict.unknown("area_stairs", || {
+                                    detail(&format!("flight={flight:?}"))
+                                });
+                            }
+                        }
+                    }
+                }
+                None => verdict.unknown("area_stairs", || detail("model bounds")),
             }
         }
         if test.routable {
@@ -489,9 +509,51 @@ impl OwnAreas {
             }
             Err(Unsupported) => verdict.unknown("area_sim", || detail("bodies")),
         }
-        verdict.unknown("area_world_objects", || detail("world index"));
+        // The world index adds Sim bodies near the area's tiles on the lot.
+        // Each one is tested like any other Sim, which is not analysed.
+        let [x, z, radius] = sim_disc(shape, lot.dimensions()).ok_or(Unsupported)?;
+        let centre = lot.world_xz([x, z]);
+        let near = reader.world.iter().find(|object| {
+            object.spatial.sim
+                && !ignore(object.guid)
+                && sim_reaches(reader, object.guid, centre, radius) != Some(false)
+        });
+        if let Some(object) = near {
+            verdict.unknown("area_world_objects", || {
+                detail(&format!("sim={:016X}", object.guid))
+            });
+        }
         Ok(())
     }
+}
+
+/// Whether a Sim's body can be found by the area's Sim query around the
+/// world `centre` with `radius`. The query admits a body whose centre or
+/// foot point lies within the radius plus its bounding radius. The vertical
+/// distance and the visibility flag are left out, so `Some(false)` is only
+/// given for a body that no query height or state can reach. A body without
+/// an exact pose is `None`.
+fn sim_reaches(reader: &Reader, guid: u64, [x, z]: [f32; 2], radius: f32) -> Option<bool> {
+    let shape = sim_shape(reader, guid)?;
+    let (body, exact) = sight::sim_record(reader, guid, shape)?;
+    if !exact {
+        return None;
+    }
+    let [dx, dz] = [body.center[0] - x, body.center[2] - z];
+    // A tolerance for the rounding of the squared sums of the original.
+    Some((dx * dx + dz * dz).sqrt() <= radius + body.bound_squared.sqrt() + 1e-3)
+}
+
+/// Centre `[x, z]` and radius of the original's Sim query for an area:
+/// the circle through the corners of the whole tiles under its box, once
+/// they are clamped to the lot.
+fn sim_disc(shape: &[[f32; 2]], [width, depth]: [f32; 2]) -> Option<[f32; 3]> {
+    let [left, top, right, bottom] = bounds(shape)?;
+    let clamp = |v: f32, size: f32| v.clamp(0., size);
+    let [x0, x1] = [clamp(left.floor(), width), clamp(right.ceil(), width)];
+    let [z0, z1] = [clamp(top.floor(), depth), clamp(bottom.ceil(), depth)];
+    let [dx, dz] = [(x1 - x0) * 0.5, (z1 - z0) * 0.5];
+    Some([(x0 + x1) * 0.5, (z0 + z1) * 0.5, (dx * dx + dz * dz).sqrt()])
 }
 
 /// What the catalog and state of an overlapped object decide before the
@@ -610,20 +672,53 @@ fn corner_clearance(
     Ok(true)
 }
 
-/// Whether the lot keeps any modular stair flight. The original tests
-/// the area against the lot's flight table, which this resource saves.
-fn lot_has_stairs(package: &Package, lot: u64) -> Result<bool, Unsupported> {
+/// The lot-local box `[left, top, right, bottom]` between the two saved
+/// ends of every modular stair flight. The original tests the area against
+/// the lot's flight table, which this resource saves.
+fn stair_flights(package: &Package, lot: u64) -> Result<Vec<[f32; 4]>, Unsupported> {
     let key = oh_dbpf::Tgi {
         type_id: lot::MODULAR_STAIRS_TYPE,
         group: 0,
         instance: lot,
     };
     let Some(entry) = package.entries().iter().find(|entry| entry.tgi == key) else {
-        return Ok(false);
+        return Ok(Vec::new());
     };
     let bytes = package.read(entry).map_err(|_| Unsupported)?;
     let flights = lot::parse_modular_stairs(&bytes).map_err(|_| Unsupported)?;
-    Ok(!flights.is_empty())
+    Ok(flights
+        .iter()
+        .map(|flight| {
+            let [a, b] = [flight.from, flight.to];
+            [a.x.min(b.x), a.z.min(b.z), a.x.max(b.x), a.z.max(b.z)]
+        })
+        .collect())
+}
+
+/// Every stair test of the original starts from the flight's box or from
+/// a landing that reaches one metre past it, so a flight whose box grown by
+/// one metre misses `region` cannot fail the area.
+fn flight_near(flight: [f32; 4], region: [f32; 4]) -> bool {
+    const LANDING: f32 = 1.;
+    let [left, top, right, bottom] = flight;
+    region[0] <= right + LANDING
+        && left - LANDING <= region[2]
+        && region[1] <= bottom + LANDING
+        && top - LANDING <= region[3]
+}
+
+/// The box that holds both the area and the object's own box, which the
+/// stair test uses instead of the area for some catalogs and objects.
+/// `reach` bounds the object box around its position in any facing.
+fn stair_region(shape: &[[f32; 2]], local: [f32; 2], reach: f32) -> Option<[f32; 4]> {
+    let [left, top, right, bottom] = bounds(shape)?;
+    let [x, z] = local;
+    Some([
+        left.min(x - reach),
+        top.min(z - reach),
+        right.max(x + reach),
+        bottom.max(z + reach),
+    ])
 }
 
 #[cfg(test)]
@@ -707,7 +802,7 @@ mod tests {
     }
 
     #[test]
-    fn a_lot_without_saved_flights_has_no_stairs() {
+    fn saved_flights_give_their_boxes() {
         use oh_dbpf::PackageWriter;
         let package = |stairs: Option<Vec<u8>>| {
             let mut writer = PackageWriter::new();
@@ -724,22 +819,76 @@ mod tests {
         let words =
             |values: &[u32]| -> Vec<u8> { values.iter().flat_map(|v| v.to_le_bytes()).collect() };
         // An emptied table keeps its header: version, flights, railings.
-        assert_eq!(lot_has_stairs(&package(None), 0x49), Ok(false));
+        assert_eq!(stair_flights(&package(None), 0x49), Ok(Vec::new()));
         assert_eq!(
-            lot_has_stairs(&package(Some(words(&[6, 0, 0]))), 0x49),
-            Ok(false)
+            stair_flights(&package(Some(words(&[6, 0, 0]))), 0x49),
+            Ok(Vec::new())
         );
         let mut flight = words(&[6, 1, 42]);
         flight.extend([7u16, 3, 5, 9].into_iter().flat_map(u16::to_le_bytes));
         flight.extend(123u64.to_le_bytes());
         flight.extend(4u32.to_le_bytes());
-        flight.extend([0; 24]);
+        // Both ends with their levels; the box spans them in any order.
+        flight.extend(
+            [
+                14f32.to_bits(),
+                34f32.to_bits(),
+                1,
+                14.25f32.to_bits(),
+                32f32.to_bits(),
+                0,
+            ]
+            .into_iter()
+            .flat_map(u32::to_le_bytes),
+        );
         flight.extend(0u32.to_le_bytes());
         flight.extend(0u32.to_le_bytes());
-        assert_eq!(lot_has_stairs(&package(Some(flight)), 0x49), Ok(true));
         assert_eq!(
-            lot_has_stairs(&package(Some(words(&[9]))), 0x49),
+            stair_flights(&package(Some(flight)), 0x49),
+            Ok(vec![[14., 32., 14.25, 34.]])
+        );
+        assert_eq!(
+            stair_flights(&package(Some(words(&[9]))), 0x49),
             Err(Unsupported)
+        );
+    }
+
+    #[test]
+    fn the_sim_query_covers_the_whole_tiles_of_the_area_within_the_lot() {
+        let shape = [[29.6, -2.5], [33.2, -2.5], [33.2, 3.5], [29.6, 3.5]];
+        // Tiles 29..32 by 0..4 after clamping to the 32 by 40 lot.
+        let [x, z, radius] = sim_disc(&shape, [32., 40.]).unwrap();
+        assert_eq!([x, z], [30.5, 2.]);
+        assert!((radius - 0.5 * (9_f32 + 16.).sqrt()).abs() < 1e-6);
+        // An area wholly off the lot still queries around its clamped edge.
+        assert_eq!(
+            sim_disc(&[[33., 1.], [35., 1.], [35., 2.], [33., 2.]], [32., 40.]),
+            Some([32., 1.5, 0.5])
+        );
+    }
+
+    #[test]
+    fn a_flight_meets_only_a_box_within_one_metre() {
+        let flight = [14., 32., 14.25, 34.];
+        // A landing reaches one metre past an end of the flight.
+        assert!(flight_near(flight, [15., 30., 16., 31.]));
+        assert!(flight_near(flight, [15.25, 35., 16., 36.]));
+        assert!(!flight_near(flight, [15.3, 30., 16., 36.]));
+        assert!(!flight_near(flight, [10., 20., 20., 30.9]));
+        assert!(flight_near(flight, [10., 20., 20., 40.]));
+    }
+
+    #[test]
+    fn the_stair_region_covers_the_object_box_in_every_facing() {
+        let shape = [[30., 0.], [33., 0.], [33., 1.], [30., 1.]];
+        // The object box reaches two metres from the position at most.
+        assert_eq!(
+            stair_region(&shape, [31.5, 0.5], 2.),
+            Some([29.5, -1.5, 33.5, 2.5])
+        );
+        assert_eq!(
+            stair_region(&shape, [31.5, 0.5], 0.5),
+            Some([30., 0., 33., 1.])
         );
     }
 
@@ -771,8 +920,9 @@ mod tests {
     }
 
     /// Sector, room and wall stages of the UFO abduction jig at the mailbox
-    /// of the P01 home lot, for the 16 poses of the live run. Objects,
-    /// heights and stairs need the mounted reader and are not probed here.
+    /// of the P01 home lot, for the 16 poses of the live run, and the boxes
+    /// of the lot's stair flights. Objects and heights need the mounted
+    /// reader and are not probed here.
     #[test]
     #[ignore = "requires OPENHOOD_SAVED_LOT_NHD pointing to the Aurora Skies P01 save"]
     fn saved_jig_poses_at_the_home_mailbox() {
@@ -799,6 +949,9 @@ mod tests {
             "lot range={:?} local={centre:?} level={level} heading={heading}",
             lot.level_range()
         );
+        for flight in stair_flights(&package, HOME).unwrap() {
+            println!("flight={flight:?}");
+        }
         let square = [[-3., -3.], [3., -3.], [3., 3.], [-3., 3.]];
         let areas = [
             (0x0583_6EF7u32, 1, AIR),
