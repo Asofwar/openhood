@@ -2333,6 +2333,7 @@ pub(super) fn stage_object(
             footprint,
             has_transform,
             appearance,
+            steering: None,
         },
         Default::default(),
     )
@@ -2354,6 +2355,8 @@ pub(super) struct CatalogModel {
     pub(super) footprint: Option<[Option<Tgi>; 2]>,
     pub(super) has_transform: bool,
     pub(super) appearance: oh_world::native_objects::appearance::Appearance,
+    /// Steering type of a catalog Steering component, if the object has one.
+    pub(super) steering: Option<u32>,
 }
 
 #[cfg(any(native_stubs, test))]
@@ -2406,6 +2409,7 @@ fn stage_identified_object(
         footprint,
         has_transform,
         appearance,
+        steering,
     } = model;
     let guid = match reserved {
         Some(id) => {
@@ -2434,6 +2438,8 @@ fn stage_identified_object(
             slots: slots.is_some(),
             footprint: footprint.is_some(),
             model: appearance.material.is_some(),
+            steering: steering.is_some(),
+            steering_kind: steering.unwrap_or_default(),
             ..Default::default()
         },
         lighting_dimmer: None,

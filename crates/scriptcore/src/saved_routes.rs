@@ -237,7 +237,6 @@ impl SavedRoute {
         self.meta_type = meta_type;
     }
 
-    #[cfg(native_stubs)]
     /// Follower GUID, route `+0x40`.
     pub(crate) fn follower(&self) -> u64 {
         self.route.object_fields[0]
@@ -433,9 +432,21 @@ impl SavedRoute {
             .filter(|&i| i < self.plan.subpaths.len());
     }
 
-    /// Record the managed action result on this route.
+    /// Record the managed action result on this route. Scripts report it
+    /// once a route's actions have finished; `OPENHOOD_ROUTE_TRACE` prints it
+    /// with the follower, the meta type and the subpaths left unconsumed.
     pub(crate) fn set_action_result(&mut self, result: u32) {
         self.action_result = result;
+        if std::env::var_os("OPENHOOD_ROUTE_TRACE").is_some() {
+            use std::io::Write;
+            let _ = writeln!(
+                std::io::stderr(),
+                "ROUTE_RESULT follower={:016X} meta={} result={result:08X} paths={}",
+                self.follower(),
+                self.meta_type,
+                self.plan.subpaths.len()
+            );
+        }
     }
 
     /// The animation argument is recorded even when there is no path to start.
