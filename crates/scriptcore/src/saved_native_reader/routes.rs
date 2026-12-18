@@ -184,6 +184,21 @@ fn search(
     calls: Option<&PortalCalls>,
     run: impl FnOnce(&mut TsRouteSearch<'_, SavedSearchWorld<'_>>) -> Outcome,
 ) -> Attempt {
+    crate::native_profile::stage("route.world");
+    let attempt = search_world(reader, package, filter, goal, random, calls, run);
+    crate::native_profile::stage_end();
+    attempt
+}
+
+fn search_world(
+    reader: &Reader,
+    package: Option<&Package>,
+    filter: RouteFilter,
+    goal: Option<usize>,
+    random: &mut NativeRandom,
+    calls: Option<&PortalCalls>,
+    run: impl FnOnce(&mut TsRouteSearch<'_, SavedSearchWorld<'_>>) -> Outcome,
+) -> Attempt {
     let Some(package) = package else {
         return Attempt::unavailable("world.package");
     };
@@ -492,6 +507,9 @@ pub(super) fn summarize(reader: &Reader) {
 
 #[cfg(test)]
 pub(super) mod direct_test;
+
+#[cfg(test)]
+pub(crate) mod speed;
 
 #[cfg(test)]
 pub(super) mod tests {

@@ -3361,6 +3361,113 @@ mod tests {
         assert!(lease.release(|_| panic!("a released reader cannot be released again")));
     }
 
+    /// Plans every saved route from its follower and from the other
+    /// followers' positions, timing each plan. With `OPENHOOD_ROUTE_GOLDEN`
+    /// set, the exact results are written to that file when it is absent
+    /// and must equal it otherwise. `OPENHOOD_ROUTE_STARTS` limits the
+    /// starts per route (default 8).
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+    fn saved_route_plans_match_the_golden_record() -> Result<()> {
+        extern "system" fn no_xml(_: *const u8, _: usize) -> *mut std::ffi::c_void {
+            std::ptr::null_mut()
+        }
+        assert_eq!(crate::resources::oh_xml_enable(Some(no_xml)), 1);
+        let path = std::env::var_os("OPENHOOD_BOOT_SAVE").context("missing save slot")?;
+        let slot = IndexedSaveSlot::open(std::path::Path::new(&path))?;
+        let bytes = slot.active_world_objects()?;
+        let graph = save_objects::parse(&bytes)?;
+        let saved = saved_world_objects::parse(slot.active_world(), &graph)?;
+        let identity = crate::world_name::for_save(&slot).ok();
+        let _mount =
+            save_resource_scope::mount_saved_world(slot.active_world_package(), identity, None)?;
+        let staged = stage_native_world(saved, &slot, &graph)?;
+        staged
+            .reader
+            .initialize_grid(slot.active_world(), identity)?;
+        let starts = std::env::var("OPENHOOD_ROUTE_STARTS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(8);
+        let rounds: usize = std::env::var("OPENHOOD_ROUTE_ROUNDS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(1);
+        let render = |records: &[crate::saved_native_reader::route_speed::PlanRecord]| {
+            let mut text = String::new();
+            for record in records {
+                use std::fmt::Write as _;
+                let _ = writeln!(
+                    text,
+                    "slot={} start={:?} passes={} {}",
+                    record.slot, record.start, record.passes, record.text
+                );
+            }
+            text
+        };
+        let mut text = String::new();
+        let mut fastest: Vec<std::time::Duration> = Vec::new();
+        let mut totals = Vec::new();
+        for round in 0..rounds.max(1) {
+            let started = std::time::Instant::now();
+            let records = crate::saved_native_reader::route_speed::plan_saved_routes(starts);
+            totals.push(started.elapsed());
+            assert!(!records.is_empty());
+            let rendered = render(&records);
+            if round == 0 {
+                text = rendered;
+                fastest = records.iter().map(|record| record.elapsed).collect();
+                for record in &records {
+                    println!(
+                        "ROUTE_SPEED slot={} start={:?} passes={} ms={:.3}",
+                        record.slot,
+                        record.start,
+                        record.passes,
+                        record.elapsed.as_secs_f64() * 1e3
+                    );
+                }
+            } else {
+                assert!(rendered == text, "round {round} planned differently");
+                for (best, record) in fastest.iter_mut().zip(&records) {
+                    *best = (*best).min(record.elapsed);
+                }
+            }
+        }
+        crate::native_profile::oh_native_profile_flush_v1();
+        let records = &fastest;
+        let total = totals.iter().min().copied().unwrap_or_default();
+        let mut times = fastest.clone();
+        times.sort_unstable();
+        let median = times.get(times.len() / 2).copied().unwrap_or_default();
+        let slowest = times.last().copied().unwrap_or_default();
+        println!(
+            "ROUTE_SPEED_TOTAL plans={} rounds={} total_ms={:.1} median_ms={:.3} max_ms={:.3} round_ms={:?}",
+            records.len(),
+            totals.len(),
+            total.as_secs_f64() * 1e3,
+            median.as_secs_f64() * 1e3,
+            slowest.as_secs_f64() * 1e3,
+            totals
+                .iter()
+                .map(|t| (t.as_secs_f64() * 1e3).round())
+                .collect::<Vec<_>>()
+        );
+        assert!(!records.is_empty());
+        if let Some(golden) = std::env::var_os("OPENHOOD_ROUTE_GOLDEN") {
+            match std::fs::read_to_string(&golden) {
+                Ok(expected) => {
+                    let first = expected.lines().zip(text.lines()).position(|(a, b)| a != b);
+                    assert!(
+                        expected == text,
+                        "plans differ from the golden record at line {first:?}"
+                    );
+                }
+                Err(_) => std::fs::write(&golden, &text)?,
+            }
+        }
+        Ok(())
+    }
+
     /// The `walk-ad` stop at tick 7247: a Sim looks at another one through
     /// a wall one metre beside a window. The window box does not cover the
     /// hit, so the wall ends the line.

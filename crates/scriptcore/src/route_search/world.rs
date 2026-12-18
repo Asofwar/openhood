@@ -69,6 +69,31 @@ impl SearchCache {
         }
     }
 
+    /// The lot tables with the routing's shape edits applied. The edits
+    /// only change with [`SavedWorldRouting::shape_revisions`], so searches
+    /// share one copy until a revision or this cache changes.
+    pub(crate) fn edited_portals(
+        &self,
+        routing: &crate::saved_world_routing::SavedWorldRouting,
+    ) -> Option<Arc<[(u64, LotPortals)]>> {
+        let data = self.0.get()?.as_ref()?;
+        let revisions = routing.shape_revisions();
+        let mut edited = data
+            .edited
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(edited) = edited.as_ref().filter(|e| e.revisions == revisions) {
+            return Some(Arc::clone(&edited.portals));
+        }
+        let mut portals = Arc::clone(&data.portals);
+        super::geometry::apply_updates(&mut portals, routing);
+        *edited = Some(EditedPortals {
+            revisions,
+            portals: Arc::clone(&portals),
+        });
+        Some(portals)
+    }
+
     /// The Location of a moved object. Like the lot query, take the first
     /// lot in cell order whose closed rectangle in its own LDES frame holds
     /// the point; `None` outside every lot. Then select the level without the
@@ -198,6 +223,15 @@ struct SavedLots {
     cells: Arc<OnceLock<super::height::LotCells>>,
     portals: Arc<[(u64, LotPortals)]>,
     grids: Arc<[LotGrids]>,
+    /// `portals` with the routing's shape edits, for those revisions.
+    #[cfg(native_stubs)]
+    edited: std::sync::Mutex<Option<EditedPortals>>,
+}
+
+#[cfg(native_stubs)]
+struct EditedPortals {
+    revisions: [u64; 3],
+    portals: Arc<[(u64, LotPortals)]>,
 }
 
 /// The routing job's private, sorted copy of the route's lists.
@@ -272,6 +306,7 @@ impl SavedLots {
             cells: Default::default(),
             portals: Arc::new([]),
             grids: Arc::new([]),
+            edited: std::sync::Mutex::default(),
         }
     }
 
@@ -307,6 +342,8 @@ impl SavedLots {
             cells: Default::default(),
             portals,
             grids,
+            #[cfg(native_stubs)]
+            edited: std::sync::Mutex::default(),
         })
     }
 }
@@ -414,7 +451,7 @@ impl<'a> SavedSearchWorld<'a> {
         world.candidate.sources = sources;
         world.filter = filter;
         world.callbacks = calls;
-        super::geometry::apply_updates(&mut world.portals, routing);
+        world.portals = cache.edited_portals(routing)?;
         if world.refresh_portals().is_err() {
             world.trace_stage("portal.refresh");
             world.fail(());
@@ -424,6 +461,7 @@ impl<'a> SavedSearchWorld<'a> {
 
     /// Retain the first failed operation when a query must return a neutral value.
     pub(crate) fn trace_stage(&self, stage: &'static str) {
+        crate::native_profile::stage(stage);
         if !self.failed.get() {
             self.stage.set(stage);
         }
@@ -835,6 +873,26 @@ pub(super) mod tests {
         assert_eq!(world.lot_goal_points(0x77, false), Err(Unsupported));
         assert_eq!(world.lot_goal_points(5, false), Ok(None));
         assert!(SavedSearchWorld::new(&objects, &package, [0x78], None, &ground).is_none());
+    }
+
+    #[cfg(native_stubs)]
+    #[test]
+    fn searches_share_the_edited_lot_tables_until_a_shape_edit() {
+        let package = lot_package(0.0, [0; 2]);
+        let cache = SearchCache::of_lots(&package, [0x77]);
+        let mut routing = crate::saved_world_routing::routing_fixture(1, false);
+        let first = cache.edited_portals(&routing).unwrap();
+        assert!(Arc::ptr_eq(
+            &first,
+            &cache.edited_portals(&routing).unwrap()
+        ));
+        routing.set_footprint_registration(0x55, false);
+        let edited = cache.edited_portals(&routing).unwrap();
+        assert!(!Arc::ptr_eq(&first, &edited));
+        assert!(Arc::ptr_eq(
+            &edited,
+            &cache.edited_portals(&routing).unwrap()
+        ));
     }
 
     #[cfg(native_stubs)]

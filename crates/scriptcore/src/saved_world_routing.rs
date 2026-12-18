@@ -29,6 +29,43 @@ use shape_spaces::LotShapeSpaces;
 #[cfg(test)]
 pub(crate) use walk::tests::fixture as routing_fixture;
 
+/// A set with the revision of its last mutable access. Revisions come
+/// from one process-wide counter, so a set with an unchanged revision is
+/// unchanged, whichever routing it belongs to.
+pub(crate) struct Tracked<T> {
+    value: T,
+    revision: u64,
+}
+
+fn next_revision() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+impl<T: Default> Default for Tracked<T> {
+    fn default() -> Self {
+        Self {
+            value: T::default(),
+            revision: next_revision(),
+        }
+    }
+}
+
+impl<T> std::ops::Deref for Tracked<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.value
+    }
+}
+
+impl<T> std::ops::DerefMut for Tracked<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.revision = next_revision();
+        &mut self.value
+    }
+}
+
 pub(crate) struct SavedWorldRouting {
     /// Lots whose ground or registered shapes changed since the last world build.
     pub(crate) dirty_lots: std::collections::BTreeSet<u64>,
@@ -55,11 +92,11 @@ pub(crate) struct SavedWorldRouting {
     shape_spaces: HashMap<u64, LotShapeSpaces>,
     stairs: HashMap<(u64, u64), oh_formats::lot::ModularStairPlacement>,
     /// Owners whose footprint flags differ from those their saved shapes were built from.
-    stale_shapes: HashSet<u64>,
+    stale_shapes: Tracked<HashSet<u64>>,
     /// Owners whose shapes left the navigation spaces with their object manager or footprint.
-    removed_owners: HashSet<u64>,
+    removed_owners: Tracked<HashSet<u64>>,
     /// Rebuilt first-group outlines in lot coordinates, by lot and shape index.
-    outlines: HashMap<(u64, u32), Outline>,
+    outlines: Tracked<HashMap<(u64, u32), Outline>>,
     /// Outlines rebuilt from the footprint flags, in lot coordinates at the
     /// pose they were rebuilt in. A move projects these (or the cached saved
     /// group) anew, as the original does, rather than the last moved outline.
@@ -164,6 +201,16 @@ impl SavedWorldRouting {
 
     pub(crate) fn outlines(&self) -> &HashMap<(u64, u32), Outline> {
         &self.outlines
+    }
+
+    /// Changes whenever [`Self::removed_owners`], [`Self::stale_shapes`] or
+    /// [`Self::outlines`] may have changed.
+    pub(crate) fn shape_revisions(&self) -> [u64; 3] {
+        [
+            self.removed_owners.revision,
+            self.stale_shapes.revision,
+            self.outlines.revision,
+        ]
     }
 
     /// The owner's flags equal the saved ones again, so its saved shapes apply.
@@ -687,9 +734,9 @@ impl SavedWorldRouting {
             portals,
             portal_locks,
             shape_spaces,
-            stale_shapes: HashSet::new(),
-            removed_owners: HashSet::new(),
-            outlines: HashMap::new(),
+            stale_shapes: Tracked::default(),
+            removed_owners: Tracked::default(),
+            outlines: Tracked::default(),
             base_outlines: HashMap::new(),
             blockers,
             world_shapes,
@@ -805,6 +852,18 @@ fn add_new_portal(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_a_mutable_access_changes_a_tracked_revision() {
+        let mut set = super::Tracked::<std::collections::HashSet<u64>>::default();
+        let other = super::Tracked::<std::collections::HashSet<u64>>::default();
+        assert_ne!(set.revision, other.revision);
+        let created = set.revision;
+        assert!(!set.contains(&1));
+        assert_eq!(set.revision, created);
+        set.insert(1);
+        assert!(set.revision > created);
+    }
+
     use super::same_outlines;
 
     #[test]
