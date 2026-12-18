@@ -416,6 +416,9 @@ pub struct NativeObjects {
     by_handle: Vec<Entity>,
     world_poses: Vec<Option<SavedPose>>,
     saved_children: SavedChildren,
+    /// Static slot frames that bodies compose in place of an animated joint
+    /// frame, by child handle.
+    record_frames: HashMap<u32, Affine>,
     /// Saved placement data by saved index, unchanged by later edits.
     saved: Vec<SavedPlacement>,
     links: slot_links::Links,
@@ -546,6 +549,7 @@ impl NativeObjects {
             by_handle,
             world_poses,
             saved_children,
+            record_frames: HashMap::new(),
             saved,
             links,
             dynamic: BTreeMap::new(),

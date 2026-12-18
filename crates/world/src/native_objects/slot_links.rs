@@ -166,6 +166,7 @@ impl NativeObjects {
                 parent: Some(parent),
             },
             frame,
+            None,
             containment,
             false,
         )
@@ -180,14 +181,50 @@ impl NativeObjects {
         frame: super::Affine,
         containment: bool,
     ) -> Option<SlotAttachment> {
-        self.attach_local(guid, local, frame, containment, true)
+        self.attach_local(guid, local, frame, None, containment, true)
     }
 
+    /// Bind a child to a slot whose visual frame follows an animated joint
+    /// while its physics body composes the slot's static `record` frame.
+    /// `replace_offset` as for [`Self::attach_with_offset`].
+    pub fn attach_with_record(
+        &mut self,
+        guid: u64,
+        local: NativeTransform,
+        frame: super::Affine,
+        record: super::Affine,
+        containment: bool,
+        replace_offset: bool,
+    ) -> Option<SlotAttachment> {
+        self.attach_local(
+            guid,
+            local,
+            frame,
+            Some(record),
+            containment,
+            replace_offset,
+        )
+    }
+
+    /// Whether the child's body composes a static slot frame of its own.
+    pub fn has_record_frame(&self, guid: u64) -> bool {
+        self.record_frame(guid).is_some()
+    }
+
+    /// The static slot frame the child's body composes, if it has its own.
+    pub fn record_frame(&self, guid: u64) -> Option<[[f32; 4]; 3]> {
+        let handle = self.handle_for_guid(guid)?;
+        self.record_frames.get(&handle).copied()
+    }
+
+    /// `record` is the static frame the body composes; `None` keeps an
+    /// unchanged attachment's frame and gives a new one the slot frame.
     fn attach_local(
         &mut self,
         guid: u64,
         mut local: NativeTransform,
         frame: super::Affine,
+        record: Option<super::Affine>,
         containment: bool,
         replace_offset: bool,
     ) -> Option<SlotAttachment> {
@@ -208,19 +245,30 @@ impl NativeObjects {
                 .get(&owner)?
                 .iter()
                 .position(|&(handle, _)| handle == child)?;
-            let pose = self.pose_for_handle(owner)?.child(&frame, local);
+            let record = record.or_else(|| self.record_frames.get(&child).copied());
+            let pose = self
+                .pose_for_handle(owner)?
+                .recorded_child(&frame, record.as_ref(), local);
             self.replace_subtree(child, local, pose)?;
             self.saved_children
                 .get_mut(&owner)
                 .expect("validated attachment")[index]
                 .1 = frame;
+            if let Some(record) = record {
+                self.record_frames.insert(child, record);
+            }
             return Some(status);
         }
-        let pose = self.pose_for_handle(owner)?.child(&frame, local);
+        let pose = self
+            .pose_for_handle(owner)?
+            .recorded_child(&frame, record.as_ref(), local);
         self.replace_subtree(child, local, pose)?;
         if let Some(old) = old {
             self.forget_link(child, guid, old);
             self.world.entity_mut(entity).remove::<NativeSlotFrame>();
+        }
+        if let Some(record) = record {
+            self.record_frames.insert(child, record);
         }
         self.saved_children
             .entry(owner)
@@ -250,7 +298,11 @@ impl NativeObjects {
         if children[index].1 == frame {
             return Some(false);
         }
-        let pose = self.pose_for_handle(owner)?.child(&frame, local);
+        let pose = self.pose_for_handle(owner)?.recorded_child(
+            &frame,
+            self.record_frames.get(&child),
+            local,
+        );
         self.replace_subtree(child, local, pose)?;
         self.saved_children
             .get_mut(&owner)
@@ -261,6 +313,7 @@ impl NativeObjects {
 
     pub(super) fn forget_link(&mut self, child: u32, guid: u64, parent: NativeParent) {
         self.links.remove(guid, parent);
+        self.record_frames.remove(&child);
         if let Some(owner) = self.handle_for_guid(parent.guid) {
             if let Some(children) = self.saved_children.get_mut(&owner) {
                 children.retain(|&(handle, _)| handle != child);
