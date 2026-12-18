@@ -15,7 +15,7 @@ use crate::{
         goal_adjustment::GoalLocation,
         scoring::NativeRandom,
         world::{RouteFilter, SavedSearchWorld, SearchCache},
-        world_callbacks::{PortalCalls, PortalQuery},
+        world_callbacks::{LockHistory, PortalCalls, PortalQuery},
         world_candidate::WorldSources,
         SearchWorld, TsRouteSearch,
     },
@@ -352,7 +352,8 @@ fn dispatch(
     mut run: impl FnMut(&Reader, &PortalCalls) -> Outcome,
     mut invoke: impl FnMut(PortalQuery) -> Result<u32, Unsupported>,
 ) -> [u8; RESULT_SIZE] {
-    let mut calls = PortalCalls::new(crate::random::clock_seed());
+    static HISTORY: std::sync::Mutex<LockHistory> = std::sync::Mutex::new(LockHistory::new());
+    let mut calls = PortalCalls::new(crate::random::clock_seed()).with_history(&HISTORY);
     let mut owner = None;
     loop {
         let Ok(mut readers) = super::READERS.lock() else {
