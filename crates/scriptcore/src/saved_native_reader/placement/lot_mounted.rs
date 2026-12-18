@@ -4,7 +4,7 @@ use super::{
     depth,
     lot::{facings, LotSearch, Rooms},
     mounted::{angle_step, draw_facing, material, model_bounds, Request},
-    refuse, PlacementSubject, PlacementTest, Unsupported, ALLOW_OFF_LOT, BRIDGES, ROUTABLE,
+    refuse, PlacementSubject, PlacementTest, Step, Unsupported, ALLOW_OFF_LOT, BRIDGES, ROUTABLE,
     SIDEWALKS, STREETS,
 };
 use crate::{
@@ -62,6 +62,8 @@ pub(super) struct Placement {
     walls: OnceCell<Result<HashSet<[i32; 2]>, Unsupported>>,
     /// A candidate to test again once managed code has answered its questions.
     replay: Option<Replay>,
+    /// Tiles taken from the search so far, for the trace.
+    tried: u32,
 }
 
 /// The tile, its drawn first facing and the facing that raised a question.
@@ -111,6 +113,14 @@ impl Placement {
         anchor: [f32; 3],
     ) -> Result<Option<Self>, Unsupported> {
         let options = &request.lot;
+        let about = |level: Option<i32>| {
+            move || {
+                format!(
+                    "object={:016X} flags={:#x} start={:?} lot={:016X} level={level:?} candidates=0",
+                    subject.guid, request.flags, request.start, lot.id
+                )
+            }
+        };
         if request.flags & depth::POND != 0 {
             return Ok(None);
         }
@@ -138,7 +148,7 @@ impl Placement {
         }
         let start = lot.local(anchor);
         let center = lot.local(request.start);
-        let level = lot.nearest_level(start, false)?;
+        let level = Step::LotStartLevel.named(lot.nearest_level(start, false), about(None))?;
         if level < 0 {
             return refuse("lot_level", || {
                 format!(
@@ -147,8 +157,11 @@ impl Placement {
                 )
             });
         }
-        let (frame, size) =
-            crate::save_handles::lot_frame(package, lot.id).map_err(|_| Unsupported)?;
+        let at = Some(level);
+        let (frame, size) = Step::LotFrame.named(
+            crate::save_handles::lot_frame(package, lot.id).map_err(|_| Unsupported),
+            about(at),
+        )?;
         let tiles = LotSearch::new(
             [start.x, start.z],
             [center.x, center.z],
@@ -157,26 +170,29 @@ impl Placement {
             request.initial,
             options.scale,
             request.radius,
-        )?;
+        );
+        let tiles = Step::LotTiles.named(tiles, about(at))?;
         let tiles = if lot.houseboat {
             tiles.on_houseboat()
         } else {
             tiles
         };
         let corner = tiles.origin.map(|v| v as f32);
-        let Some(rooms) = Rooms::new(request.flags, options.room, options.platform, |kind| {
+        let rooms = Rooms::new(request.flags, options.room, options.platform, |kind| {
             world.placement_room(lot.id, level, corner, kind)
-        })?
-        else {
+        });
+        let Some(rooms) = Step::LotStartRoom.named(rooms, about(at))? else {
             return Ok(None);
         };
-        let profile = PlacementSubject::new(reader, subject.guid, level)?;
+        let profile = PlacementSubject::new(reader, subject.guid, level);
+        let profile = Step::LotSubject.named(profile, about(at))?;
         let bounds = if request.flags & (depth::OCEAN | depth::CUSTOM) != 0 {
-            model_bounds(reader, subject)?
+            Step::LotBounds.named(model_bounds(reader, subject), about(at))?
         } else {
             None
         };
-        let angle = world.placement_angle(subject.guid, lot.id, frame.heading)?;
+        let angle = world.placement_angle(subject.guid, lot.id, frame.heading);
+        let angle = Step::LotAngle.named(angle, about(at))?;
         let base = (angle / angle_step()).round_ties_even() as i32 as u32 & 7;
         Ok(Some(Self {
             lot: lot.id,
@@ -188,6 +204,7 @@ impl Placement {
             rooms,
             walls: OnceCell::new(),
             replay: None,
+            tried: 0,
         }))
     }
 
@@ -216,13 +233,24 @@ impl Placement {
             };
             // The script may move or remove objects. The next batch reads a
             // fresh placement cache and the new routing state after a refusal.
-            if material(handle, package, request.flags, position, true)?
-                && validate(position, angle)?
+            let about = || format!("{} candidates={}", self.about(request), self.tried);
+            if Step::LotMaterial.named(
+                material(handle, package, request.flags, position, true),
+                about,
+            )? && Step::LotValidator.named(validate(position, angle), about)?
             {
                 position[1] += lift;
                 return Ok(Some((position, angle + self.heading)));
             }
         })
+    }
+
+    /// The inputs of the search for the line that names a refusing step.
+    fn about(&self, request: &Request) -> String {
+        format!(
+            "object={:016X} flags={:#x} start={:?} lot={:016X} level={}",
+            request.object, request.flags, request.start, self.lot, self.subject.level
+        )
     }
 
     fn next_free(
@@ -231,12 +259,16 @@ impl Placement {
         package: &Package,
         handle: u32,
     ) -> Result<Option<Probe>, Unsupported> {
-        let readers = READERS.lock().map_err(|_| Unsupported)?;
+        let tried = std::cell::Cell::new(self.tried);
+        let line = self.about(request);
+        let about = || format!("{line} candidates={}", tried.get());
+        let readers = Step::LotReader.named(READERS.lock().map_err(|_| Unsupported), about)?;
         let reader = readers
             .active
             .as_ref()
             .filter(|r| r.handle == handle)
-            .ok_or(Unsupported)?;
+            .ok_or(Unsupported);
+        let reader = Step::LotReader.named(reader, about)?;
         if reader.world.handle_for_guid(request.object).is_none() {
             return Ok(None);
         }
@@ -250,11 +282,12 @@ impl Placement {
             RouteFilter::default(),
             None,
         )
-        .ok_or(Unsupported)?;
-        world.world_failure()?;
-        let lot = world.lot(self.lot).ok_or(Unsupported)?;
+        .ok_or(Unsupported);
+        let world = Step::LotMap.named(world, about)?;
+        Step::LotMap.named(world.world_failure(), about)?;
+        let lot = Step::LotMap.named(world.lot(self.lot).ok_or(Unsupported), about)?;
         let level = self.subject.level;
-        let storey = i8::try_from(level).map_err(|_| Unsupported)?;
+        let storey = Step::LotStorey.named(i8::try_from(level).map_err(|_| Unsupported), about)?;
         let routable = request.flags & ROUTABLE != 0;
         // TemporaryPlacement switches the whole-tile test to routing areas.
         let tile_areas = if request.flags & ALTERNATE_AREAS != 0 {
@@ -266,33 +299,34 @@ impl Placement {
             Some(replay) => Some((replay.tile, Some((replay.start, replay.index)))),
             None => self.tiles.next().map(|tile| (tile, None)),
         } {
+            self.tried += 1;
+            tried.set(self.tried);
             let walls = self
                 .walls
                 .get_or_init(|| diagonals(package, self.lot, level))
                 .as_ref()
-                .map_err(|_| Unsupported)?;
+                .map_err(|_| Unsupported);
+            let walls = Step::LotWalls.named(walls, about)?;
             if walls.contains(&tile) {
                 continue;
             }
             let [x, z] = tile.map(|v| v as f32);
             let square = [[x, z], [x + 1., z], [x + 1., z + 1.], [x, z + 1.]];
             if request.flags & CHECK_TILE != 0
-                && world.sim_placement_blocked(
-                    self.lot,
-                    &square,
-                    level,
-                    true,
-                    tile_areas,
-                    |id| request.lot.ignored.contains(&id),
+                && Step::LotTileBlocked.named(
+                    world.sim_placement_blocked(self.lot, &square, level, true, tile_areas, |id| {
+                        request.lot.ignored.contains(&id)
+                    }),
+                    about,
                 )?
             {
                 continue;
             }
             let centre = [x + 0.5, z + 0.5];
-            if !self
+            let allowed = self
                 .rooms
-                .allows(|kind| world.placement_room(self.lot, level, centre, kind))?
-            {
+                .allows(|kind| world.placement_room(self.lot, level, centre, kind));
+            if !Step::LotRoom.named(allowed, about)? {
                 continue;
             }
             let point = LotPoint {
@@ -302,28 +336,30 @@ impl Placement {
             };
             if routable {
                 let [wx, wz] = lot.world_xz(centre);
-                let route_point = [wx, lot.floor_at(point, level, true)?, wz];
-                if !world.placement_centre_clear(self.lot, route_point, level)? {
+                let floor = Step::LotFloor.named(lot.floor_at(point, level, true), about)?;
+                let clear = world.placement_centre_clear(self.lot, [wx, floor, wz], level);
+                if !Step::LotCentreClear.named(clear, about)? {
                     continue;
                 }
             }
-            if lot.curved_pool(point, level)? {
+            if Step::LotPool.named(lot.curved_pool(point, level), about)? {
                 continue;
             }
             // The full transform used for validation and output adds the
             // origin before the sine terms, changing the rounding order.
             let position = lot.world_tile_center(tile, storey, |_| {
                 unreachable!("the search only yields tiles inside the lot")
-            })?;
+            });
+            let position = Step::LotTileCentre.named(position, about)?;
             let sample = if request.flags & depth::CUSTOM != 0 {
-                let Some(sample) = depth::Depth::probe(
+                let probe = depth::Depth::probe(
                     &world,
                     [position[0], position[2]],
                     true,
                     self.bounds,
                     request.lot.depth,
-                )?
-                else {
+                );
+                let Some(sample) = Step::LotDepth.named(probe, about)? else {
                     continue;
                 };
                 Some(sample)
@@ -331,9 +367,8 @@ impl Placement {
                 None
             };
             if request.flags & (MATERIAL | depth::OCEAN) == depth::OCEAN {
-                if let Some(angle) =
-                    depth::ocean_angle(reader, &world, position, self.bounds, true)?
-                {
+                let ocean = depth::ocean_angle(reader, &world, position, self.bounds, true);
+                if let Some(angle) = Step::LotOcean.named(ocean, about)? {
                     self.base = (angle / angle_step()).round_ties_even() as i32 as u32 & 7;
                 }
             }
@@ -345,7 +380,7 @@ impl Placement {
             {
                 if let Some(sample) = &sample {
                     let slot = if request.lot.facings == 0 { 0 } else { facing };
-                    if !sample.fits(&world, slot)? {
+                    if !Step::LotDepthFit.named(sample.fits(&world, slot), about)? {
                         continue;
                     }
                 }
@@ -365,12 +400,13 @@ impl Placement {
                     self.replay = Some(Replay { tile, start, index });
                     return Ok(None);
                 }
-                if !placed? {
+                if !Step::LotContour.named(placed, about)? {
                     continue;
                 }
                 // The validator gets the unadjusted floor. The returned
                 // position includes the platform offset for plain models.
-                let lift = if !self.subject.sim_outline && lot.deck.fountain(centre, level)? {
+                let fountain = || Step::LotFountain.named(lot.deck.fountain(centre, level), about);
+                let lift = if !self.subject.sim_outline && fountain()? {
                     0.1875
                 } else {
                     0.

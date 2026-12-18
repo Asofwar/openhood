@@ -1261,6 +1261,43 @@ fn placement_pqi_checks_the_supplied_outline_without_searching_for_a_clear_tile(
 }
 
 #[test]
+fn every_search_step_names_its_refusal_in_the_trace() {
+    use crate::saved_native_reader::placement::{trace_line, Step, STEPS};
+    use std::collections::HashSet;
+
+    STEPS.with(|steps| steps.borrow_mut().clear());
+    let about = || "object=F000000000008C50 flags=0x56 candidates=3".to_owned();
+    let mut names = HashSet::new();
+    for step in Step::ALL {
+        assert!(step.named(Ok(1), about).is_ok());
+        assert!(step.named::<u8>(Err(Unsupported), about).is_err());
+        let name = step.name();
+        assert!(name.starts_with("search_world_") || name.starts_with("search_lot_"));
+        assert!(names.insert(name), "{name} names two steps");
+        assert_eq!(
+            trace_line(name, &about()),
+            format!("PLACEMENT_FAIL stage={name} {}", about())
+        );
+    }
+    // Only the refusals were recorded, each under its own step.
+    assert_eq!(STEPS.with(|steps| steps.take()), Step::ALL);
+}
+
+#[test]
+fn a_refusal_inside_the_lot_search_is_recorded_under_its_step() {
+    use crate::saved_native_reader::placement::{Step, STEPS};
+
+    with_lot(|package| {
+        STEPS.with(|steps| steps.borrow_mut().clear());
+        let query = model_request(MOVABLE_MODEL);
+        // The validator refuses the first tile the search offers.
+        let found = mounted::find(query, Some(package), |_, _| Err(Unsupported));
+        assert!(found.is_err());
+        assert_eq!(STEPS.with(|steps| steps.take()), [Step::LotValidator]);
+    });
+}
+
+#[test]
 #[allow(unsafe_code)]
 fn placement_pqi_accepts_a_pose_off_the_world_plane() {
     use crate::saved_native_reader::placement_pqi;

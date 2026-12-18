@@ -48,8 +48,13 @@ pub(super) const ALLOW_OFF_LOT: u32 = 0x4_0000;
 #[cfg(native_stubs)]
 pub(super) fn trace(stage: &str, detail: impl FnOnce() -> String) {
     if std::env::var_os("OPENHOOD_QUERY_TRACE").is_some() {
-        eprintln!("PLACEMENT_FAIL stage={stage} {}", detail());
+        eprintln!("{}", trace_line(stage, &detail()));
     }
+}
+
+#[cfg(native_stubs)]
+fn trace_line(stage: &str, detail: &str) -> String {
+    format!("PLACEMENT_FAIL stage={stage} {detail}")
 }
 
 /// Leave an unsupported placement rule diagnosable, then refuse it.
@@ -61,8 +66,152 @@ pub(super) fn refuse<T>(stage: &str, detail: impl FnOnce() -> String) -> Result<
     Err(Unsupported)
 }
 
+/// Where a placement search stands when a rule below it refuses. The step
+/// names the refusal in the trace; the answer stays a refusal.
+#[cfg(native_stubs)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Step {
+    WorldReader,
+    WorldPackage,
+    WorldStartLot,
+    WorldExtents,
+    WorldSearch,
+    WorldMap,
+    WorldGround,
+    WorldCandidate,
+    WorldCrossing,
+    WorldMaterial,
+    WorldValidator,
+    WorldCrossedLot,
+    LotStartLevel,
+    LotFrame,
+    LotTiles,
+    LotStartRoom,
+    LotSubject,
+    LotBounds,
+    LotAngle,
+    LotReader,
+    LotMap,
+    LotStorey,
+    LotWalls,
+    LotTileBlocked,
+    LotRoom,
+    LotFloor,
+    LotCentreClear,
+    LotPool,
+    LotTileCentre,
+    LotDepth,
+    LotOcean,
+    LotDepthFit,
+    LotContour,
+    LotFountain,
+    LotMaterial,
+    LotValidator,
+}
+
+#[cfg(native_stubs)]
+impl Step {
+    #[cfg(test)]
+    pub(super) const ALL: [Self; 36] = [
+        Self::WorldReader,
+        Self::WorldPackage,
+        Self::WorldStartLot,
+        Self::WorldExtents,
+        Self::WorldSearch,
+        Self::WorldMap,
+        Self::WorldGround,
+        Self::WorldCandidate,
+        Self::WorldCrossing,
+        Self::WorldMaterial,
+        Self::WorldValidator,
+        Self::WorldCrossedLot,
+        Self::LotStartLevel,
+        Self::LotFrame,
+        Self::LotTiles,
+        Self::LotStartRoom,
+        Self::LotSubject,
+        Self::LotBounds,
+        Self::LotAngle,
+        Self::LotReader,
+        Self::LotMap,
+        Self::LotStorey,
+        Self::LotWalls,
+        Self::LotTileBlocked,
+        Self::LotRoom,
+        Self::LotFloor,
+        Self::LotCentreClear,
+        Self::LotPool,
+        Self::LotTileCentre,
+        Self::LotDepth,
+        Self::LotOcean,
+        Self::LotDepthFit,
+        Self::LotContour,
+        Self::LotFountain,
+        Self::LotMaterial,
+        Self::LotValidator,
+    ];
+
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::WorldReader => "search_world_reader",
+            Self::WorldPackage => "search_world_package",
+            Self::WorldStartLot => "search_world_start_lot",
+            Self::WorldExtents => "search_world_extents",
+            Self::WorldSearch => "search_world_offsets",
+            Self::WorldMap => "search_world_map",
+            Self::WorldGround => "search_world_ground",
+            Self::WorldCandidate => "search_world_candidate",
+            Self::WorldCrossing => "search_world_crossing",
+            Self::WorldMaterial => "search_world_material",
+            Self::WorldValidator => "search_world_validator",
+            Self::WorldCrossedLot => "search_world_crossed_lot",
+            Self::LotStartLevel => "search_lot_start_level",
+            Self::LotFrame => "search_lot_frame",
+            Self::LotTiles => "search_lot_tiles",
+            Self::LotStartRoom => "search_lot_start_room",
+            Self::LotSubject => "search_lot_subject",
+            Self::LotBounds => "search_lot_bounds",
+            Self::LotAngle => "search_lot_angle",
+            Self::LotReader => "search_lot_reader",
+            Self::LotMap => "search_lot_map",
+            Self::LotStorey => "search_lot_storey",
+            Self::LotWalls => "search_lot_walls",
+            Self::LotTileBlocked => "search_lot_tile_blocked",
+            Self::LotRoom => "search_lot_room",
+            Self::LotFloor => "search_lot_floor",
+            Self::LotCentreClear => "search_lot_centre_clear",
+            Self::LotPool => "search_lot_pool",
+            Self::LotTileCentre => "search_lot_tile_centre",
+            Self::LotDepth => "search_lot_depth",
+            Self::LotOcean => "search_lot_ocean",
+            Self::LotDepthFit => "search_lot_depth_fit",
+            Self::LotContour => "search_lot_contour",
+            Self::LotFountain => "search_lot_fountain",
+            Self::LotMaterial => "search_lot_material",
+            Self::LotValidator => "search_lot_validator",
+        }
+    }
+
+    /// Passes the result on, tracing a refusal under this step's name.
+    pub(super) fn named<T>(
+        self,
+        result: Result<T, Unsupported>,
+        about: impl FnOnce() -> String,
+    ) -> Result<T, Unsupported> {
+        if result.is_err() {
+            #[cfg(test)]
+            STEPS.with(|steps| steps.borrow_mut().push(self));
+            trace(self.name(), about);
+        }
+        result
+    }
+}
+
 #[cfg(all(native_stubs, test))]
 thread_local! {
+    /// The steps that refused on this thread, for tests.
+    pub(super) static STEPS: std::cell::RefCell<Vec<Step>> =
+        const { std::cell::RefCell::new(Vec::new()) };
     /// The stage of the last refusal on this thread, for tests.
     pub(super) static REFUSED: std::cell::RefCell<Option<String>> =
         const { std::cell::RefCell::new(None) };

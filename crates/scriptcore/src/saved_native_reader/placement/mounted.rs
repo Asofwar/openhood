@@ -6,8 +6,8 @@ use super::super::{
     with_query_cache, NativeObjectState, RangeCache, RangeRecord, Reader, READERS,
 };
 use super::{
-    depth, lot_mounted, slope_facing, Candidate, Pose, Search, Unsupported, ROUTABLE, SIDEWALKS,
-    STREETS,
+    depth, lot_mounted, slope_facing, Candidate, Pose, Search, Step, Unsupported, ROUTABLE,
+    SIDEWALKS, STREETS,
 };
 use crate::route_search::{
     candidate::CandidateWorld,
@@ -372,9 +372,16 @@ pub(super) fn find(
     package: Option<&oh_dbpf::Package>,
     mut validate: impl FnMut([f32; 3], f32) -> Result<bool, Unsupported>,
 ) -> Result<Option<([f32; 3], f32)>, Unsupported> {
+    // Points taken from the world search so far, for the trace.
+    let probed = Cell::new(0_u32);
+    let line = format!(
+        "object={:016X} flags={:#x} start={:?} lot=none level=0",
+        request.object, request.flags, request.start
+    );
+    let about = || format!("{line} candidates={}", probed.get());
     let (handle, lot, extents) = {
-        let readers = READERS.lock().map_err(|_| Unsupported)?;
-        let reader = readers.active.as_ref().ok_or(Unsupported)?;
+        let readers = Step::WorldReader.named(READERS.lock().map_err(|_| Unsupported), about)?;
+        let reader = Step::WorldReader.named(readers.active.as_ref().ok_or(Unsupported), about)?;
         let Some(subject) = reader
             .world
             .handle_for_guid(request.object)
@@ -382,7 +389,7 @@ pub(super) fn find(
         else {
             return Ok(None);
         };
-        let package = package.ok_or(Unsupported)?;
+        let package = Step::WorldPackage.named(package.ok_or(Unsupported), about)?;
         let [x, _, z] = request.start;
         if request.flags & ROUTABLE != 0 && (!x.is_finite() || !z.is_finite()) {
             // The facing draw precedes the search. No finite offset can reach a
@@ -395,8 +402,9 @@ pub(super) fn find(
             let ground = |x, z| ground_height(reader, package, x, z);
             let world =
                 SavedSearchWorld::for_lot_queries(reader, package, &reader.routes.cache, &ground)
-                    .ok_or(Unsupported)?;
-            if let Some(lot) = world.lot_containing(x, z)? {
+                    .ok_or(Unsupported);
+            let world = Step::WorldStartLot.named(world, about)?;
+            if let Some(lot) = Step::WorldStartLot.named(world.lot_containing(x, z), about)? {
                 search = lot_mounted::Placement::new(
                     &request,
                     package,
@@ -417,30 +425,33 @@ pub(super) fn find(
             reader.routing.as_ref().and_then(|w| w.extents),
         )
     };
-    let package = package.ok_or(Unsupported)?;
+    let package = Step::WorldPackage.named(package.ok_or(Unsupported), about)?;
     if let Some(search) = lot {
         return search.find(&request, package, handle, validate);
     }
-    let [x0, z0, x1, z1] = extents.ok_or(Unsupported)?;
+    let [x0, z0, x1, z1] = Step::WorldExtents.named(extents.ok_or(Unsupported), about)?;
     let side = (x1 - x0).max(z1 - z0) as u32;
-    let mut probes = Search::new(
+    let probes = Search::new(
         request.start,
         request.direction,
         request.initial,
         request.radius,
         side,
-    )?;
+    );
+    let mut probes = Step::WorldSearch.named(probes, about)?;
     let initial = draw_facing(false);
     let mut tried = HashSet::new();
     probes.find_placement(
         |points| {
             // Release READERS before invoking a script that may call us again.
-            let readers = READERS.lock().map_err(|_| Unsupported)?;
+            let readers =
+                Step::WorldReader.named(READERS.lock().map_err(|_| Unsupported), about)?;
             let reader = readers
                 .active
                 .as_ref()
                 .filter(|r| r.handle == handle)
-                .ok_or(Unsupported)?;
+                .ok_or(Unsupported);
+            let reader = Step::WorldReader.named(reader, about)?;
             let ground = |x, z| ground_height(reader, package, x, z);
             let world = SavedSearchWorld::from_routing(
                 reader,
@@ -451,8 +462,9 @@ pub(super) fn find(
                 RouteFilter::default(),
                 None,
             )
-            .ok_or(Unsupported)?;
-            world.world_failure()?;
+            .ok_or(Unsupported);
+            let world = Step::WorldMap.named(world, about)?;
+            Step::WorldMap.named(world.world_failure(), about)?;
             // A validator can change the set of objects between probes.
             let Some(subject) = reader
                 .world
@@ -463,15 +475,18 @@ pub(super) fn find(
             };
             let cache = ProbeCache::default();
             for [x, z] in points {
-                let y = world.ground_sample([x, z], 0, true, true, false)?;
+                probed.set(probed.get() + 1);
+                let y = world.ground_sample([x, z], 0, true, true, false);
+                let y = Step::WorldGround.named(y, about)?;
                 let anchor = [x, y, z];
-                let pose = candidate(reader, &cache, subject, &world, &request, initial, anchor)?;
+                let pose = candidate(reader, &cache, subject, &world, &request, initial, anchor);
+                let pose = Step::WorldCandidate.named(pose, about)?;
                 // A crossing invokes plain lot placement with zero depth limits.
                 let crossing = if request.world_only || request.flags & depth::CUSTOM != 0 {
                     None
                 } else {
-                    world
-                        .lot_containing(x, z)?
+                    Step::WorldCrossing
+                        .named(world.lot_containing(x, z), about)?
                         // A stationary houseboat can be the initial lot but
                         // does not divert a search already walking the world.
                         .filter(|lot| !lot.houseboat && tried.insert(lot.id))
@@ -489,8 +504,10 @@ pub(super) fn find(
                 ocean,
             }) = probe.pose
             {
-                if material(handle, package, request.flags, position, false)?
-                    && validate(position, angle)?
+                if Step::WorldMaterial.named(
+                    material(handle, package, request.flags, position, false),
+                    about,
+                )? && Step::WorldValidator.named(validate(position, angle), about)?
                 {
                     return Ok(Some((position, ocean.unwrap_or(angle))));
                 }
@@ -506,7 +523,8 @@ pub(super) fn find(
                     },
                     ..request
                 };
-                if let Some(search) = crossed_lot(&crossed, package, handle, id, anchor)? {
+                let lot = crossed_lot(&crossed, package, handle, id, anchor);
+                if let Some(search) = Step::WorldCrossedLot.named(lot, about)? {
                     return search.find(&crossed, package, handle, &mut validate);
                 }
             }

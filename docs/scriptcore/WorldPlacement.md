@@ -615,7 +615,25 @@ OpenHood проверяет собственные области только �
 При заданной переменной `OPENHOOD_QUERY_TRACE` каждый неподдержанный
 вызов поиска и проверки PQI печатает в stderr итоговую строку
 `PLACEMENT_FAIL` с `stage=search` или `stage=pqi`: объект, признаки,
-начальное направление и исходную точку или позу. Для названных правил
+начальное направление и исходную точку или позу. Перед итоговой строкой
+поиска печатается строка шага, на котором возник отказ: объект, маска,
+исходная точка, участок, этаж и число уже взятых кандидатов
+(`candidates`). Шаги мирового поиска: `search_world_reader`,
+`search_world_package`, `search_world_start_lot`, `search_world_extents`,
+`search_world_offsets`, `search_world_map`, `search_world_ground`,
+`search_world_candidate`, `search_world_crossing`,
+`search_world_material`, `search_world_validator`,
+`search_world_crossed_lot`. Шаги поиска на участке:
+`search_lot_start_level`, `search_lot_frame`, `search_lot_tiles`,
+`search_lot_start_room`, `search_lot_subject`, `search_lot_bounds`,
+`search_lot_angle`, `search_lot_reader`, `search_lot_map`,
+`search_lot_storey`, `search_lot_walls`, `search_lot_tile_blocked`
+(занятость клетки при бите `0x4`), `search_lot_room`,
+`search_lot_floor` и `search_lot_centre_clear` (центр клетки при
+`0x10`), `search_lot_pool`, `search_lot_tile_centre`,
+`search_lot_depth`, `search_lot_ocean`, `search_lot_depth_fit`,
+`search_lot_contour`, `search_lot_fountain`, `search_lot_material`,
+`search_lot_validator`. Имя шага на ответ не влияет. Для названных правил
 участка перед ней печатается строка с этим правилом: признаки поиска
 (`lot_options`, `pqi_lot_options`), выход контура персонажа за участок
 при `AllowOffLot` (`pqi_off_lot`), отрицательный этаж (`lot_level`,
@@ -625,7 +643,7 @@ OpenHood проверяет собственные области только �
 собственная область вне разобранного каталога (`subject_area`) и её проверки
 (`area_*`, `whole_*`), вложение (`subject_children`)
 и тело с неизвестным положением (`world_occupancy`). Остальные причины,
-например ошибка чтения ресурса участка, отдельной строки не получают.
+например ошибку чтения ресурса участка, называет только строка шага.
 
 Синтетические тесты проверяют порядок обхода, ограничения по расстоянию,
 занятость, отказы делегата и сохранение выходных значений. В сборке
