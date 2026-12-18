@@ -301,7 +301,9 @@ pub fn parse(bytes: &[u8]) -> Result<Tuning, Error> {
                     return Ok(());
                 }
                 SAMPLES => {
-                    if (kind, flags) != (REFERENCE, 0x009C) {
+                    // The voice tests only the array bits of the flags, so
+                    // both array encodings of a reference list are a list.
+                    if kind != REFERENCE || flags & 0x30 == 0 {
                         return Err(layout());
                     }
                     let mut samples = Vec::with_capacity(length);
@@ -660,6 +662,30 @@ mod tests {
         assert_eq!(primitives[0].target, crate::audio_layers::name_hash("gain"));
         assert_eq!(primitives[0].input, "zoomlevel");
         assert_eq!(primitives[0].curve, Some(vec![0., 0., 1., 1.]));
+    }
+
+    #[test]
+    fn reads_a_sample_list_with_either_array_flag() {
+        let sample = |flags: u16| {
+            let mut bytes = 1u32.to_be_bytes().to_vec();
+            bytes.extend(SAMPLES.to_be_bytes());
+            bytes.extend(REFERENCE.to_be_bytes());
+            bytes.extend(flags.to_be_bytes());
+            bytes.extend(1u32.to_be_bytes());
+            bytes.extend(16u32.to_be_bytes());
+            bytes.extend(0x77u64.to_le_bytes());
+            bytes.extend(u32::MAX.to_le_bytes());
+            bytes.extend(0x5800_0000u32.to_le_bytes());
+            bytes
+        };
+        let expected = Some(vec![Tgi {
+            type_id: u32::MAX,
+            group: 0x5800_0000,
+            instance: 0x77,
+        }]);
+        // The voice only tests the array bits (`0x30`) of the flags.
+        assert_eq!(parse(&sample(0x009C)).unwrap().samples, expected);
+        assert_eq!(parse(&sample(0x001C)).unwrap().samples, expected);
     }
 
     #[test]

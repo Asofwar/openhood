@@ -13,6 +13,8 @@ const PROPERTY_SET: u32 = 0x02B9_F662;
 
 pub(super) enum EventStream {
     Deleted,
+    /// No package has a record of this name.
+    Unknown,
     Present(ResourceRef),
     /// Names the check that has no established answer.
     Unsupported(&'static str),
@@ -22,6 +24,10 @@ pub(super) enum EventStream {
 pub(super) enum Source {
     Deleted,
     QualityRejected,
+    /// The play fails before a voice exists: the event name is unknown, or
+    /// a positional event lacks a distance limit. The sound keeps its ID
+    /// and completes at once.
+    Unplayable,
     Resident(Resident),
     /// Names the check that has no established answer.
     Unsupported(&'static str),
@@ -233,6 +239,37 @@ impl Resident {
     }
 }
 
+#[cfg(all(test, native_stubs))]
+impl Resident {
+    /// A one-sample silent event, positional when `spatial` is given.
+    pub(crate) fn silent(spatial: Option<oh_audio::Spatial>) -> Self {
+        let clip = ResidentPcm::new(vec![0.; 16].into(), oh_audio::SAMPLE_RATE, None)
+            .expect("valid silent PCM");
+        Self {
+            samples: Arc::new(Samples {
+                looped: false,
+                deck: Mutex::new(Deck::new(1, 1)),
+                clips: vec![clip],
+                groups: Vec::new(),
+                pitch: 1.,
+                mummy_lowpass: None,
+                vox: false,
+                shift_curve: None,
+                age_curve: None,
+            }),
+            gain: 1.,
+            spatial,
+            polyphony: oh_audio::Polyphony::default(),
+            probability: 1.,
+            random_gain: None,
+            playlist: false,
+            primitives: Vec::new(),
+            early_fade: None,
+            envelope: oh_audio::Envelope::default(),
+        }
+    }
+}
+
 /// A play sounds when the roll is at most the probability; the gain then
 /// takes `min + r * (max - min)` of a random gain range.
 fn roll(
@@ -270,7 +307,8 @@ pub(super) fn event_stream(vfs: &Vfs, name: &str) -> Result<EventStream> {
     Ok(match catalog_record(vfs, event)? {
         CatalogRecord::Present(resource, _) => EventStream::Present(resource),
         CatalogRecord::Deleted => EventStream::Deleted,
-        CatalogRecord::Missing => EventStream::Unsupported("missing_event"),
+        CatalogRecord::Missing => EventStream::Unknown,
+        CatalogRecord::Unreadable => EventStream::Unsupported("unreadable_event"),
     })
 }
 
@@ -283,7 +321,7 @@ pub(crate) fn modifiers_table(vfs: &Vfs) -> Result<Option<audio_tuning::Modifier
             audio_tuning::Modifiers::parse(bytes).ok()
         })? {
             CatalogRecord::Present(_, table) => Some(table),
-            CatalogRecord::Deleted | CatalogRecord::Missing => None,
+            CatalogRecord::Deleted | CatalogRecord::Missing | CatalogRecord::Unreadable => None,
         },
     )
 }
@@ -293,7 +331,10 @@ pub(super) enum CatalogRecord<T = audio_tuning::Tuning> {
     Present(ResourceRef, T),
     /// Every copy of the record was removed by a suppression marker.
     Deleted,
+    /// No package has a record with this instance.
     Missing,
+    /// A copy exists that `load` rejects, and none loads.
+    Unreadable,
 }
 
 /// The tuning record of an event or parent; see [`catalog_search`].
@@ -323,7 +364,9 @@ fn catalog_search<T>(
         }
     }
     // A record that no copy could load is not modelled as a silent event.
-    Ok(if deleted && !unreadable {
+    Ok(if unreadable {
+        CatalogRecord::Unreadable
+    } else if deleted {
         CatalogRecord::Deleted
     } else {
         CatalogRecord::Missing
@@ -486,6 +529,7 @@ fn profile_option(name: &[u8], valid: std::ops::RangeInclusive<i32>) -> Option<i
 pub(super) fn resolve(vfs: &Vfs, name: &str, quality: Option<i32>) -> Result<Source> {
     let descriptor = match event_stream(vfs, name)? {
         EventStream::Deleted => return Ok(Source::Deleted),
+        EventStream::Unknown => return Ok(Source::Unplayable),
         EventStream::Unsupported(check) => return Ok(Source::Unsupported(check)),
         EventStream::Present(resource) => resource,
     };
@@ -506,7 +550,8 @@ pub(crate) fn resolve_instance(vfs: &Vfs, instance: u64, quality: Option<i32>) -
     match catalog_record(vfs, key)? {
         CatalogRecord::Present(resource, _) => resolve_descriptor(vfs, resource.tgi(), quality),
         CatalogRecord::Deleted => Ok(Source::Deleted),
-        CatalogRecord::Missing => Ok(Source::Unsupported("missing_event")),
+        CatalogRecord::Missing => Ok(Source::Unplayable),
+        CatalogRecord::Unreadable => Ok(Source::Unsupported("unreadable_event")),
     }
 }
 
@@ -525,9 +570,37 @@ fn resolve_descriptor(vfs: &Vfs, descriptor: Tgi, quality: Option<i32>) -> Resul
     resident_source(vfs, descriptor, &tuning)
 }
 
-/// Inherits missing event properties from successive parent records.
+/// Name of the record every event falls back to: a property that neither
+/// the event nor its parents define is read from this record's chain.
+const DEFAULT_EVENT: &str = "sound";
+
+/// The event's properties as its voice reads them: its own, then those of
+/// successive parent records, then those of the [`DEFAULT_EVENT`] record.
 /// Returns `None` when a parent is a separately supplied property set.
 pub(super) fn inherited(vfs: &Vfs, key: Tgi) -> Result<Option<audio_tuning::Tuning>> {
+    let Some(mut tuning) = parent_chain(vfs, key)? else {
+        return Ok(None);
+    };
+    let default = Tgi {
+        type_id: key.type_id,
+        ..audio_tuning::event_key(DEFAULT_EVENT)
+    };
+    if default.instance != key.instance
+        && matches!(catalog_record(vfs, default)?, CatalogRecord::Present(..))
+    {
+        let Some(fallback) = parent_chain(vfs, default)? else {
+            return Ok(None);
+        };
+        let parent = tuning.parent;
+        tuning.inherit(fallback);
+        tuning.parent = parent;
+    }
+    Ok(Some(tuning))
+}
+
+/// Inherits missing event properties from successive parent records.
+/// Returns `None` when a parent is a separately supplied property set.
+fn parent_chain(vfs: &Vfs, key: Tgi) -> Result<Option<audio_tuning::Tuning>> {
     let CatalogRecord::Present(_, mut tuning) = catalog_record(vfs, key)? else {
         anyhow::bail!("missing audio tuning");
     };
@@ -549,14 +622,16 @@ pub(super) fn inherited(vfs: &Vfs, key: Tgi) -> Result<Option<audio_tuning::Tuni
         // parent: absent properties then keep their defaults.
         match catalog_record(vfs, parent)? {
             CatalogRecord::Present(_, parent) => tuning.inherit(parent),
-            CatalogRecord::Deleted | CatalogRecord::Missing => tuning.parent = None,
+            CatalogRecord::Deleted | CatalogRecord::Missing | CatalogRecord::Unreadable => {
+                tuning.parent = None;
+            }
         }
     }
     Ok(Some(tuning))
 }
 
-/// Positional voices require both distance limits. Distance filters apply
-/// at mixer quality 2 and above. A missing or invalid response curve leaves
+/// Positional voices require both distance limits and get `None` without
+/// them. Distance filters apply at mixer quality 2 and above. A missing or invalid response curve leaves
 /// the corresponding filter disabled.
 fn spatial(
     tuning: &audio_tuning::Tuning,
@@ -620,8 +695,9 @@ fn resident_source(vfs: &Vfs, descriptor: Tgi, tuning: &audio_tuning::Tuning) ->
     let Some(gain) = tuning.gain.filter(|n| *n >= 0.) else {
         return Ok(Source::Unsupported("gain"));
     };
+    // A positional event without both limits fails to play.
     let Some(spatial) = spatial(tuning, mixer_quality()) else {
-        return Ok(Source::Unsupported("distance_limits"));
+        return Ok(Source::Unplayable);
     };
     let mut clips = Vec::with_capacity(samples.len());
     for sample in samples {
@@ -1515,6 +1591,7 @@ mod tests {
             let found = match catalog_record(&vfs, key)? {
                 CatalogRecord::Deleted => "deleted",
                 CatalogRecord::Missing => "missing",
+                CatalogRecord::Unreadable => "unreadable",
                 CatalogRecord::Present(resource, _) => {
                     if resource.tgi().group != base.group {
                         *counts.entry("pack copy wins").or_default() += 1;
@@ -1566,6 +1643,50 @@ mod tests {
             println!("broken chain: {count} x {reason} (first {first:016X})");
         }
         assert!(broken.is_empty());
+        Ok(())
+    }
+
+    /// The events the scout-g session refused: two fire loops whose sample
+    /// list uses the other array flag, and a sting that takes its distance
+    /// limits from the default record. Prints only counts.
+    #[test]
+    #[ignore = "requires local Steam 1.67.2 game content"]
+    fn installed_fire_loops_and_motive_sting_resolve() -> Result<()> {
+        let game = std::path::PathBuf::from(
+            std::env::var_os("OPENHOOD_GAME_DIR").context("set OPENHOOD_GAME_DIR")?,
+        );
+        let install = oh_vfs::GameInstall::discover_with_user_content(&game, None)?;
+        let scratch = tempfile::tempdir()?;
+        let vfs = Vfs::with_cache(install.sources().to_vec(), &scratch.path().join("index"))?;
+        let default = inherited(&vfs, audio_tuning::event_key(DEFAULT_EVENT))?
+            .context("the default record loads")?;
+        assert_eq!(
+            (default.min_distance, default.max_distance),
+            (Some(1.), Some(100.))
+        );
+        for name in ["fire_burn_small_lp", "fire_burn_medium_lp"] {
+            let Source::Resident(voice) = resolve(&vfs, name, Some(3))? else {
+                anyhow::bail!("{name} does not resolve to a voice");
+            };
+            println!("{name}: {} samples", voice.samples.clips.len());
+        }
+        let Source::Resident(sting) = resolve(&vfs, "sting_motive_failure", Some(3))? else {
+            anyhow::bail!("the sting does not resolve to a voice");
+        };
+        let spatial = sting.spatial.context("the sting is positional")?;
+        assert_eq!(
+            spatial,
+            oh_audio::Spatial {
+                lowpass: spatial.lowpass.clone(),
+                highpass: spatial.highpass.clone(),
+                priority: spatial.priority.clone(),
+                ..oh_audio::Spatial::new(1., 100., 1., false)
+            }
+        );
+        assert!(matches!(
+            resolve(&vfs, "r40_no_such_event", Some(3))?,
+            Source::Unplayable
+        ));
         Ok(())
     }
 
@@ -1625,6 +1746,118 @@ mod tests {
             );
             assert!(!layers.is_empty());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn properties_absent_from_the_chain_come_from_the_default_record() -> Result<()> {
+        let scratch = tempfile::tempdir()?;
+        let event = audio_tuning::event_key("sting_test");
+        let parent = Tgi {
+            instance: 0x5D81,
+            ..event
+        };
+        let mut samples = 1u32.to_be_bytes().to_vec();
+        samples.extend(16u32.to_be_bytes());
+        samples.extend(0x77u64.to_le_bytes());
+        samples.extend(u32::MAX.to_le_bytes());
+        samples.extend(0u32.to_le_bytes());
+        let mut parent_ref = 1u32.to_be_bytes().to_vec();
+        parent_ref.extend(16u32.to_be_bytes());
+        parent_ref.extend(parent_value(parent.instance));
+        let child = tuning_record(&[
+            (0x25DF_0108, 0x0D, 0, &0.685f32.to_be_bytes()),
+            (0x701E_D91E, 0x03E8, 0x001C, &samples),
+            (0x5F63_17D5, 0x03E8, 0x001C, &parent_ref),
+        ]);
+        let positional = tuning_record(&[(0x12D2_A4D4, 1, 0, &[1])]);
+        let default = tuning_record(&[
+            (0x25DF_0108, 0x0D, 0, &1f32.to_be_bytes()),
+            (0x0F61_6B72, 0x0D, 0, &1f32.to_be_bytes()),
+            (0x0359_3710, 0x0D, 0, &100f32.to_be_bytes()),
+            (0xBAF7_F4F9, 0x0A, 0, &20u32.to_be_bytes()),
+            (
+                0x07F2_8ACC,
+                0x0A,
+                0,
+                &audio_tuning::POLYPHONY_STEAL.to_be_bytes(),
+            ),
+        ]);
+        let write = |name: &str, entries: &[(Tgi, &[u8])]| -> Result<PackageSource> {
+            let mut package = PackageWriter::new();
+            for (key, bytes) in entries {
+                package.add(*key, bytes, false)?;
+            }
+            let file = scratch.path().join(name);
+            std::fs::write(&file, package.finish()?)?;
+            Ok(PackageSource::new(file, 0))
+        };
+        let events = write("events.package", &[(event, &child), (parent, &positional)])?;
+        let default_key = audio_tuning::event_key("sound");
+        let defaults = write("defaults.package", &[(default_key, &default)])?;
+
+        // Without the default record a positional event has no limits, and
+        // its play fails before any sample is looked up.
+        let alone = Vfs::new(vec![events.clone()])?;
+        let tuning = inherited(&alone, event)?.context("chain resolves")?;
+        assert_eq!((tuning.min_distance, tuning.max_distance), (None, None));
+        assert!(matches!(
+            resolve(&alone, "sting_test", Some(3))?,
+            Source::Unplayable
+        ));
+
+        let vfs = Vfs::new(vec![events, defaults])?;
+        let tuning = inherited(&vfs, event)?.context("chain resolves")?;
+        assert_eq!(tuning.gain, Some(0.685));
+        assert_eq!(tuning.positional, Some(true));
+        assert_eq!(
+            (tuning.min_distance, tuning.max_distance),
+            (Some(1.), Some(100.))
+        );
+        assert_eq!(
+            polyphony(&tuning, u32::MAX),
+            oh_audio::Polyphony {
+                limit: 20,
+                steal: true,
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            spatial(&tuning, Some(1)),
+            Some(Some(oh_audio::Spatial::new(1., 100., 1., false)))
+        );
+        // The default record is its own last resort.
+        let own = inherited(&vfs, default_key)?.context("default resolves")?;
+        assert_eq!(own.positional, None);
+        assert_eq!(own.max_distance, Some(100.));
+        Ok(())
+    }
+
+    #[test]
+    fn an_unknown_event_fails_to_play_and_an_unreadable_one_stays_unsupported() -> Result<()> {
+        let scratch = tempfile::tempdir()?;
+        let broken = audio_tuning::event_key("broken_test");
+        let mut package = PackageWriter::new();
+        package.add(broken, &[0, 0, 0, 9], false)?;
+        let file = scratch.path().join("broken.package");
+        std::fs::write(&file, package.finish()?)?;
+        let vfs = Vfs::new(vec![PackageSource::new(file, 0)])?;
+        assert!(matches!(
+            resolve(&vfs, "no_such_event", Some(3))?,
+            Source::Unplayable
+        ));
+        assert!(matches!(
+            resolve_instance(&vfs, 0x1234, Some(3))?,
+            Source::Unplayable
+        ));
+        assert!(matches!(
+            resolve(&vfs, "broken_test", Some(3))?,
+            Source::Unsupported("unreadable_event")
+        ));
+        assert!(matches!(
+            resolve_instance(&vfs, broken.instance, Some(3))?,
+            Source::Unsupported("unreadable_event")
+        ));
         Ok(())
     }
 
