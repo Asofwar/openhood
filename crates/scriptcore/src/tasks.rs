@@ -597,7 +597,8 @@ pub(crate) fn external<T>(operation: impl FnOnce() -> T) -> Option<T> {
     let _snapshot = control::capture_native(std::ptr::null_mut());
     let mut result = None;
     suspend(|task| {
-        result = task.external(operation)?;
+        // Only the permit waits around the operation are scheduler time.
+        result = task.external(|| crate::native_profile::working(operation))?;
         Ok(result.is_some())
     });
     result

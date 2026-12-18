@@ -37,6 +37,8 @@ static PROFILE: OnceLock<Option<Profile>> = OnceLock::new();
 thread_local! {
     /// One accumulator per open generated call on this thread.
     static NESTED: RefCell<Vec<Open>> = const { RefCell::new(Vec::new()) };
+    /// Total time of [`working`] sections on this thread.
+    static WORKED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Time inside an open call that is not its own.
@@ -150,24 +152,47 @@ impl Drop for Call {
     }
 }
 
-/// Runs a scheduler suspension of the current task worker. Its duration
-/// is excluded from the open generated calls on this thread.
-pub(crate) fn blocked<T>(operation: impl FnOnce() -> T) -> T {
+fn open_call() -> bool {
     // Calls are open only while the profile is on.
-    let open = NESTED
+    NESTED
         .try_with(|nested| !nested.borrow().is_empty())
-        .unwrap_or(false);
-    if !open {
+        .unwrap_or(false)
+}
+
+fn worked() -> u64 {
+    WORKED.try_with(std::cell::Cell::get).unwrap_or(0)
+}
+
+/// Runs a scheduler suspension of the current task worker. Its duration,
+/// less any [`working`] section inside it, is excluded from the open
+/// generated calls on this thread.
+pub(crate) fn blocked<T>(operation: impl FnOnce() -> T) -> T {
+    if !open_call() {
         return operation();
     }
+    let worked_before = worked();
     let start = Instant::now();
     let result = operation();
-    let waited = saturating_ns(start.elapsed());
+    let waited =
+        saturating_ns(start.elapsed()).saturating_sub(worked().saturating_sub(worked_before));
     let _ = NESTED.try_with(|nested| {
         if let Some(top) = nested.borrow_mut().last_mut() {
             top.blocked = top.blocked.saturating_add(waited);
         }
     });
+    result
+}
+
+/// Native work done inside [`blocked`] with the task's permit released,
+/// such as an external render or load. It stays in the open call's time.
+pub(crate) fn working<T>(operation: impl FnOnce() -> T) -> T {
+    if !open_call() {
+        return operation();
+    }
+    let start = Instant::now();
+    let result = operation();
+    let elapsed = saturating_ns(start.elapsed());
+    let _ = WORKED.try_with(|worked| worked.set(worked.get().saturating_add(elapsed)));
     result
 }
 
@@ -426,6 +451,41 @@ mod tests {
         }
         drop(state);
         NESTED.with(|nested| assert!(nested.borrow().is_empty()));
+    }
+
+    #[test]
+    fn work_done_while_blocked_keeps_its_native_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = leaked(dir.path().join("profile.tsv"));
+        let step = std::time::Duration::from_millis(30);
+        {
+            let _load = call(profile, 0, "Load");
+            blocked(|| {
+                std::thread::sleep(step);
+                working(|| {
+                    let _inner = call(profile, 1, "Inner");
+                    std::thread::sleep(step);
+                });
+                working(|| std::thread::sleep(step));
+                std::thread::sleep(step);
+            });
+        }
+        let outer_ns = profile.outer_ns.load(Ordering::Relaxed);
+        // Two working sections count; the two waits around them do not.
+        assert!((60_000_000..90_000_000).contains(&outer_ns), "{outer_ns}");
+        let state = profile.lock();
+        let rows = ranked(&state.entries);
+        let load = rows.iter().find(|row| row.function == "Load").unwrap();
+        let inner = rows.iter().find(|row| row.function == "Inner").unwrap();
+        assert!(
+            load.total_ns >= 60_000_000 && load.total_ns < 90_000_000,
+            "{load:?}"
+        );
+        assert!(inner.total_ns >= 30_000_000, "{inner:?}");
+        assert!(
+            load.self_ns >= 30_000_000 && load.self_ns < 60_000_000,
+            "{load:?}"
+        );
     }
 
     #[test]
