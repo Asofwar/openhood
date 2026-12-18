@@ -196,6 +196,8 @@ pub(crate) struct RouteScene {
     levels: RefCell<HashMap<u64, i32>>,
     refusal: Cell<Option<Refusal>>,
     catalogued: OnceCell<Vec<(u64, Option<Point>)>>,
+    /// Whether refusals trace extra lines (`OPENHOOD_QUERY_TRACE`).
+    trace: bool,
 }
 
 /// The OBJD or OBJK key an object's catalog product is found by.
@@ -470,6 +472,7 @@ impl Reader {
     fn scene_for(&self, mask: u32) -> RouteScene {
         let mut scene = RouteScene {
             mask,
+            trace: std::env::var_os("OPENHOOD_QUERY_TRACE").is_some(),
             ..RouteScene::default()
         };
         let mut indexed = Vec::new();
@@ -716,6 +719,8 @@ impl RouteScene {
                 consider(distance, 0x9_0008, id);
             }
         }
+        // The unknown bodies may trace, which borrows the buildings again.
+        drop(buildings);
         if uncertain.0 < limit {
             return Err(self.refuse("roof uncertain", uncertain.1));
         }
@@ -793,9 +798,7 @@ impl RouteScene {
         center: Point,
         reach: f32,
     ) {
-        if std::env::var_os("OPENHOOD_QUERY_TRACE").is_none()
-            || !self.buildings.borrow_mut().unshaped.insert(owner)
-        {
+        if !self.trace || !self.buildings.borrow_mut().unshaped.insert(owner) {
             return;
         }
         let object = reader
@@ -1377,6 +1380,27 @@ mod tests {
                 })
                 .collect()
         })
+    }
+
+    #[test]
+    fn an_unknown_body_refuses_and_traces_once() {
+        bridge_tests::mounted(Vec::new(), &[], |_| {
+            let readers = READERS.lock().unwrap();
+            let reader = readers.active.as_ref().unwrap();
+            let mut scene = reader.scene_for(SIGHT);
+            scene.trace = true;
+            scene
+                .unknown
+                .push((77, 0, i32::MAX, [f32::NAN, 2., 30.], sight::UNSHAPED_REACH));
+            for _ in 0..2 {
+                scene.begin_query();
+                assert!(scene
+                    .cast(reader, [30., 2., 30.], [40., 2., 30.], None)
+                    .is_err());
+                assert_eq!(scene.refusal(), Some(("unknown body", 77)));
+            }
+            assert!(scene.buildings.borrow().unshaped.contains(&77));
+        });
     }
 
     #[test]

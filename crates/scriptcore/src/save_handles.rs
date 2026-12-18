@@ -1486,9 +1486,9 @@ impl PuddleLot {
     /// Every edge of the two wall maps TS3W searches for the wall at a
     /// sight hit, whatever its catalog product: the wall graph the physics
     /// reads and the sixth graph (group `0x2E7B01`, walls of decks and
-    /// foundations), each end with its level. A lot saved without the
-    /// sixth graph is taken to have none; TS3W builds it empty for lots
-    /// older than version 11.
+    /// foundations), each end with its level. A lot saved without either
+    /// graph fails: TS3W builds the sixth one empty for lots older than
+    /// version 11, which OpenHood does not tell apart.
     pub(super) fn wall_graph_edges(&self) -> Result<Vec<WallGraphEdge>> {
         let mut edges = Vec::new();
         for group in [WALL_QUERY_GRAPH_GROUP, PLATFORM_WALL_GRAPH_GROUP] {
@@ -1497,11 +1497,6 @@ impl PuddleLot {
                 group,
                 instance: self.lot_id,
             };
-            if group == PLATFORM_WALL_GRAPH_GROUP
-                && !self.package.entries().iter().any(|entry| entry.tgi == key)
-            {
-                continue;
-            }
             let graph = lot::parse_walls(&read_lot_resource(&self.package, key)?)?;
             for edge in &graph.edges {
                 edges.push(edge.vertices.map(|id| {

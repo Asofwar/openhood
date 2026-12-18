@@ -121,7 +121,8 @@ fn search_walls(point: Flat, level: i32, graph: &[[Vertex; 2]]) -> Vec<[Flat; 2]
 /// hash set and swaps a wall's ends when the point lies to its right. The
 /// hit OpenHood computes may differ from TS3W's by [`HIT_DOUBT`], so every
 /// wall that wins, ties included, for a point that far around the hit, or
-/// that comes within that distance of the winner, is returned, with both
+/// that comes within the diagonal of that grid step of the winner, is
+/// returned, with both
 /// orders of its ends when the point may lie on its line. The caller must
 /// reach the same answer with each of them. A point whose search may find
 /// a wall or none refuses.
@@ -143,7 +144,7 @@ pub(super) fn nearest_walls(
                 .iter()
                 .map(|&wall| squared_distance(near, wall).sqrt())
                 .fold(f32::INFINITY, f32::min)
-                + HIT_DOUBT;
+                + HIT_DOUBT * std::f32::consts::SQRT_2;
             for [a, b] in walls {
                 if squared_distance(near, [a, b]).sqrt() > reach {
                     continue;
