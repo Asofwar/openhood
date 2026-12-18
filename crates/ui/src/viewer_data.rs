@@ -125,6 +125,8 @@ pub(crate) struct ColorLod {
     pub source: Tgi,
     pub id: u32,
     pub key: Tgi,
+    /// Camera distances at which the model draws this LOD, when authored.
+    pub distances: Option<[f32; 2]>,
     /// Authored groups with a color slot, in prepared part order.
     pub source_groups: Box<[Option<usize>]>,
     /// Groups with a diffuse overlay sampler in the minimum object profile.
@@ -483,6 +485,7 @@ pub(crate) fn load_geometry(
                 source: model,
                 id: lod.id,
                 key: lod.key,
+                distances: lod.distances,
                 source_groups,
                 overlay_slots,
                 mesh,

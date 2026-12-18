@@ -128,6 +128,7 @@ pub(crate) fn load(vfs: &Vfs, model: Tgi) -> Result<ColorLod> {
         source: model,
         id: 0,
         key: model,
+        distances: None,
         source_groups: Box::default(),
         overlay_slots: Box::default(),
         mesh,

@@ -2174,6 +2174,15 @@ impl OpenLot {
         }
     }
 
+    /// Draws every object with its most detailed LOD regardless of distance,
+    /// as the game does for the active lot when its texture quality asks for it.
+    pub fn set_force_high_lod(&mut self, force: bool) {
+        self.objects.set_force_high_lod(force);
+        if let Some(probe) = &mut self.exterior_probe {
+            probe.objects.set_force_high_lod(force);
+        }
+    }
+
     /// Replaces this frame's live controllers. Unbound placements keep sharing their authored mesh.
     pub fn set_clock_poses(&mut self, poses: &[ClockPose]) {
         self.objects.set_clock_poses(poses);

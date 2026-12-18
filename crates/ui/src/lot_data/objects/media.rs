@@ -275,6 +275,7 @@ fn decode_model(key: Tgi, bytes: &[u8]) -> Result<ObjectModel> {
                 type_id: types::MLOD,
                 ..key
             },
+            distances: Some(lod.distances),
             source_groups: (0..count).map(Some).collect(),
             overlay_slots: Box::default(),
             media_parts: Box::default(),

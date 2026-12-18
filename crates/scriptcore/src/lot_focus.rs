@@ -54,9 +54,104 @@ pub struct RoofBuffersV1 {
 pub type CopyRoofRisesV1 = unsafe extern "C" fn(u64, u64, *const RoofBuffersV1) -> u64;
 pub const COPY_ROOF_RISES_SYMBOL_V1: &[u8] = b"oh_copy_roof_rises_v1\0";
 
+/// How the walls of the active lot are shown, as the last wall view tool set it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WallMode {
+    Up,
+    Down,
+    Cutaway,
+}
+
+/// What the HUD last asked of the active lot: its wall view tool and the
+/// display level returned by `World_LotGetDisplayLevelInfoImpl`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct LiveViewV1 {
+    /// The active lot; zero when no lot is active.
+    pub lot: u64,
+    /// The world's user tool: 300 walls up, 301 walls down, 302 cutaway.
+    pub tool: u32,
+    /// One when the level fields below hold the lot's display state.
+    pub has_levels: u32,
+    /// The shown level; above `max` the roof level shows the whole building.
+    pub current: i32,
+    pub min: i32,
+    pub max: i32,
+}
+
+/// The level a live lot shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShownLevel {
+    /// Every floor and the roof.
+    Roof,
+    /// A signed lot level and the floors below it.
+    Floor(i32),
+}
+
+impl LiveViewV1 {
+    /// The wall mode of the user tool, if it is one of the wall view tools.
+    pub fn wall_mode(self) -> Option<WallMode> {
+        match self.tool {
+            300 => Some(WallMode::Up),
+            301 => Some(WallMode::Down),
+            302 => Some(WallMode::Cutaway),
+            _ => None,
+        }
+    }
+
+    /// The shown level of the active lot, if its display state is known.
+    pub fn shown_level(self) -> Option<ShownLevel> {
+        if self.has_levels != 1 || self.lot == 0 || self.min > self.max {
+            return None;
+        }
+        Some(if self.current > self.max {
+            ShownLevel::Roof
+        } else {
+            ShownLevel::Floor(self.current.max(self.min))
+        })
+    }
+}
+
+/// Writes the active lot's view state and returns 1, or returns 0 when no
+/// world is loaded.
+pub type GetLiveViewV1 = unsafe extern "C" fn(*mut LiveViewV1) -> i32;
+pub const GET_LIVE_VIEW_SYMBOL_V1: &[u8] = b"openhood_get_live_view_v1\0";
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_view_decodes_the_wall_tools_and_the_roof_level() {
+        let mut view = LiveViewV1 {
+            lot: 5,
+            tool: 300,
+            has_levels: 1,
+            current: 2,
+            min: -1,
+            max: 1,
+        };
+        assert_eq!(view.wall_mode(), Some(WallMode::Up));
+        assert_eq!(view.shown_level(), Some(ShownLevel::Roof));
+        view.tool = 301;
+        view.current = 1;
+        assert_eq!(view.wall_mode(), Some(WallMode::Down));
+        assert_eq!(view.shown_level(), Some(ShownLevel::Floor(1)));
+        view.tool = 302;
+        view.current = -1;
+        assert_eq!(view.wall_mode(), Some(WallMode::Cutaway));
+        assert_eq!(view.shown_level(), Some(ShownLevel::Floor(-1)));
+        // A saved level below the range shows the lowest floor.
+        view.current = -3;
+        assert_eq!(view.shown_level(), Some(ShownLevel::Floor(-1)));
+        view.tool = 303;
+        assert_eq!(view.wall_mode(), None);
+        view.has_levels = 0;
+        assert_eq!(view.shown_level(), None);
+        view.has_levels = 1;
+        view.lot = 0;
+        assert_eq!(view.shown_level(), None);
+    }
 
     #[test]
     fn focus_obeys_the_setting_residency_and_houseboat_exception() {

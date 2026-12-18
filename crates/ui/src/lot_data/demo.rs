@@ -376,6 +376,7 @@ pub(super) fn model(resource: Tgi) -> Result<Option<Vec<ColorLod>>> {
             source: resource,
             id,
             key: key(types::MLOD, resource.instance * 10 + u64::from(id)),
+            distances: None,
             source_groups: (0..palette.len()).map(Some).collect(),
             overlay_slots: Box::default(),
             mesh: prepare_mesh(&mesh)?,

@@ -3,12 +3,14 @@ use oh_dbpf::Tgi;
 use super::{reader::Reader, Error};
 
 /// One model LOD with its package or internal chunk key.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Lod {
     /// Detail-level ID including any shadow bits.
     pub id: u32,
     /// The model's LOD flags.
     pub flags: u32,
+    /// Nearest and farthest camera distance at which the LOD is drawn.
+    pub distances: [f32; 2],
     /// Resolved key for the MLOD.
     pub target: Tgi,
     pub(super) reference: u32,
@@ -30,9 +32,9 @@ pub struct LodLink {
     pub flags: u32,
     /// Detail-level ID including any shadow bits.
     pub id: u32,
-    /// Minimum Z for the LOD bounds.
+    /// Nearest camera distance at which the LOD is drawn (bytes 12..16).
     pub min_z: f32,
-    /// Maximum Z for the LOD bounds.
+    /// Farthest camera distance at which the LOD is drawn (bytes 16..20).
     pub max_z: f32,
 }
 
