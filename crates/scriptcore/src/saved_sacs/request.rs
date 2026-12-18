@@ -585,18 +585,17 @@ impl SavedDriver {
         if p.playing && !p.tracks.is_empty() {
             p.tracks.retain(|_, track| track.strong_count() != 0);
             if p.tracks.is_empty() {
+                self.finish_wait(actor, p, &graph, out);
+            }
+        } else if p.playing {
+            // A restored actor can carry the playing word without any clip
+            // of this session behind it. Nothing remains to wait for: it
+            // completes like a finished clip, or an interrupt just ends it.
+            self.trace_restored_wait(actor, p);
+            if flags & (INTERRUPT | NO_WAIT) == 0 {
+                self.finish_wait(actor, p, &graph, out);
+            } else {
                 p.playing = false;
-                if let Some(state) = graph
-                    .transitions
-                    .get(&p.current)
-                    .filter(|state| state.flags & 0x3f != 0)
-                {
-                    self.done(actor, state, out);
-                }
-                if p.destination.is_none() && p.loop_state == 0 && p.pending == 0 {
-                    self.emit(&mut out.events, 11, self.actor_id(actor));
-                    self.emit(&mut out.events, 11, p.current);
-                }
             }
         }
         if p.playing && flags & (INTERRUPT | NO_WAIT) == 0 {
@@ -704,6 +703,42 @@ impl SavedDriver {
             self.emit(&mut out.events, 11, p.current);
         }
         true
+    }
+
+    fn finish_wait(
+        &mut self,
+        actor: u32,
+        p: &mut Playback,
+        graph: &GraphDefinitions,
+        out: &mut Frame,
+    ) {
+        p.playing = false;
+        if let Some(state) = graph
+            .transitions
+            .get(&p.current)
+            .filter(|state| state.flags & 0x3f != 0)
+        {
+            self.done(actor, state, out);
+        }
+        if p.destination.is_none() && p.loop_state == 0 && p.pending == 0 {
+            self.emit(&mut out.events, 11, self.actor_id(actor));
+            self.emit(&mut out.events, 11, p.current);
+        }
+    }
+
+    /// Names a restored wait that no clip of this session can end.
+    fn trace_restored_wait(&self, actor: u32, p: &Playback) {
+        #[cfg(native_stubs)]
+        if crate::saved_native_reader::sacs::query_trace() {
+            let graph = self.definition().0;
+            eprintln!(
+                "SACS_RESTORED_WAIT graph={:08X}:{:08X}:{:016X} actor={actor:08X} current={:08X} pending={:08X} control={} destination={:?}",
+                graph.type_id, graph.group, graph.instance, p.current, p.pending, p.control,
+                p.destination.map(|r| (r.state, r.flags))
+            );
+        }
+        #[cfg(not(native_stubs))]
+        let _ = (actor, p);
     }
 
     fn done(&mut self, actor: u32, state: &State, out: &mut Frame) {
