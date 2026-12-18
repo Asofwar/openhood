@@ -302,16 +302,19 @@ const WALL_AT_ONCE: f32 = 1e-10;
 /// Where the segment first enters a wall of any lot, as [`wall_hit`]
 /// finds it, but with the walls TS3W's spatial index keeps: a wall box the
 /// segment starts in has its entry behind the start and is not met. A
-/// segment with no run along the wall (walls turn only about the vertical,
-/// so a vertical one has none in both frames) leaves the first slab unset,
-/// and the box is met at once. A run along the wall too small to tell from
-/// rounding, a start near a face, and a start over the wall's plan whose
-/// top is not restored are doubtful.
+/// vertical segment has no run along the wall (walls turn only about the
+/// vertical) and leaves the first slab unset, so the box is met at once.
+/// For any other segment, a run along the wall too small to tell from
+/// TS3W's rotation (zero included), a start near a face, and a start over
+/// the wall's plan whose top is not restored are doubtful.
 pub(crate) fn index_wall_hit<'a>(
     start: [f32; 3],
     end: [f32; 3],
     lots: impl IntoIterator<Item = &'a WallLot<'a>>,
 ) -> Result<Option<f32>, WallDoubt> {
+    // Walls turn only about the vertical, so only a vertical segment has
+    // exactly no run along a wall in TS3W's frame too.
+    let vertical = start[0] == end[0] && start[2] == end[2];
     let mut nearest: Option<f32> = None;
     for lot in lots {
         let (origin, heading) = lot.frame;
@@ -339,7 +342,7 @@ pub(crate) fn index_wall_hit<'a>(
             }
             let hit = if start > 0. {
                 let length = direction.iter().map(|d| d * d).sum::<f32>().sqrt();
-                if direction[0] == 0. && length > 0. {
+                if vertical && length > 0. {
                     Some(WALL_AT_ONCE / length)
                 } else if length > 0. && direction[0].abs() / length <= WALL_ACROSS_DOUBT {
                     return Err(WallDoubt);
@@ -734,19 +737,17 @@ mod tests {
             index_wall_hit([0.01, 2., 0.], [0.02, 0., 0.3], [&lot]),
             Ok(None)
         );
-        // With no run along the wall the first slab leaves the bounds
-        // unset, and the box is met at once: straight up or across.
-        for end in [[0.01, 30., 0.], [1., 1., 0.]] {
-            let t = index_wall_hit([0.01, 1., 0.], end, [&lot])
-                .unwrap()
-                .unwrap();
-            assert!(t > 0. && t < 1e-9);
+        // A vertical segment has no run along the wall in either frame: the
+        // first slab leaves the bounds unset, and the box is met at once.
+        let t = index_wall_hit([0.01, 1., 0.], [0.01, 30., 0.], [&lot])
+            .unwrap()
+            .unwrap();
+        assert!(t > 0. && t < 1e-9);
+        // Any other run along the wall too small to tell from TS3W's
+        // rotation, zero here included, is doubtful.
+        for end in [[1., 1., 0.], [1., 1., 1e-6]] {
+            assert_eq!(index_wall_hit([0.01, 1., 0.], end, [&lot]), Err(WallDoubt));
         }
-        // A run along the wall too small to tell from rounding is doubtful.
-        assert_eq!(
-            index_wall_hit([0.01, 1., 0.], [1., 1., 1e-6], [&lot]),
-            Err(WallDoubt)
-        );
         // Near a face the entry may round either way.
         for start in [[-0.075, 1., 0.], [-0.0755, 1., 0.], [0.01, 2.9995, 0.]] {
             assert_eq!(index_wall_hit(start, [1., 1., 0.3], [&lot]), Err(WallDoubt));
