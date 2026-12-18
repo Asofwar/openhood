@@ -15,7 +15,7 @@ use crate::{
         goal_adjustment::GoalLocation,
         scoring::NativeRandom,
         world::{RouteFilter, SavedSearchWorld, SearchCache},
-        world_callbacks::{LockHistory, PortalCalls, PortalQuery},
+        world_callbacks::{Batch, BatchEnd, LockHistory, PortalCalls, PortalQuery},
         world_candidate::WorldSources,
         SearchWorld, TsRouteSearch,
     },
@@ -375,20 +375,7 @@ fn dispatch(
             // Held since the pass began, so nothing has changed the world.
             let writes = super::READERS.writes();
             drop(readers);
-            let _callback = Callback::enter();
-            calls.answer(
-                |query| {
-                    crate::native_profile::tally("portal.asked");
-                    invoke(query)
-                },
-                || {
-                    let unchanged = super::READERS.writes() == writes;
-                    if !unchanged {
-                        crate::native_profile::tally("portal.changed");
-                    }
-                    unchanged
-                },
-            );
+            ask_batch(&mut calls, writes, &mut invoke);
             continue;
         }
         reader.routes.completed = reader.routes.completed.wrapping_add(1);
@@ -407,9 +394,46 @@ fn dispatch(
     }
 }
 
+/// Asks the managed handler the questions of a guessed pass, as long as no
+/// reader acquisition since `writes`, taken while the pass still held the
+/// reader, may have changed the world. Counts, with the native profile's
+/// stages, the questions and why the batch ended; a world change is told
+/// apart by whether this thread's callbacks or another thread took the
+/// reader.
+pub(super) fn ask_batch(
+    calls: &mut PortalCalls,
+    writes: u64,
+    mut invoke: impl FnMut(PortalQuery) -> Result<u32, Unsupported>,
+) -> Batch {
+    let own = CALLBACK_WRITES.with(Cell::get);
+    let elsewhere = Cell::new(false);
+    let _callback = Callback::enter();
+    let batch = calls.answer(
+        |query| {
+            crate::native_profile::tally("portal.asked");
+            invoke(query)
+        },
+        || {
+            let total = super::READERS.writes().wrapping_sub(writes);
+            let mine = CALLBACK_WRITES.with(Cell::get).wrapping_sub(own);
+            elsewhere.set(total != mine);
+            total == 0
+        },
+    );
+    crate::native_profile::tally(match batch.end {
+        BatchEnd::Done => "portal.batch.done",
+        BatchEnd::Mismatch => "portal.batch.mismatch",
+        BatchEnd::Changed if elsewhere.get() => "portal.batch.changed-elsewhere",
+        BatchEnd::Changed => "portal.batch.changed",
+    });
+    batch
+}
+
 thread_local! {
     /// Whether this thread is in a managed portal callback of a route.
     static IN_CALLBACK: Cell<bool> = const { Cell::new(false) };
+    /// Reader acquisitions this thread's portal callbacks made.
+    static CALLBACK_WRITES: Cell<u64> = const { Cell::new(0) };
 }
 
 /// Marks a thread's managed portal callbacks until dropped.
@@ -433,6 +457,7 @@ impl Drop for Callback {
 /// since it makes the next question wait for a new pass.
 pub(super) fn note_reader_lock(at: &'static std::panic::Location<'static>) {
     if IN_CALLBACK.try_with(Cell::get).unwrap_or(false) {
+        let _ = CALLBACK_WRITES.try_with(|count| count.set(count.get().wrapping_add(1)));
         crate::native_profile::tally_at("portal.reader-lock", at);
     }
 }
@@ -704,7 +729,12 @@ pub(super) mod tests {
     /// after a pass, by a thread that waited for the reader during it or by
     /// the handler itself, ends the batch: the guessed second question is
     /// never asked unless a new pass asks it again.
-    pub(crate) fn check_batch_stops_on_a_world_change() {
+    pub(crate) fn check_batch_stops_on_a_world_change(guid: u64) {
+        // The natives the game's lock handler calls per question only read.
+        let writes = super::super::READERS.writes();
+        super::super::get_task(guid, 0);
+        super::super::parent_id(guid);
+        assert_eq!(super::super::READERS.writes(), writes);
         const KEY: &str = "R20 batch test";
         let first = PortalQuery {
             lot: 6,

@@ -1565,10 +1565,23 @@ EnablePondPlanning или PassThroughWalls. «Следы подпутей» = 1 
 поток, который ждал `READERS` во время прохода, попадает в счёт только
 после него и прерывает список. Метод `read` даёт только чтение и не считается; им пользуются
 нативные функции, которые ничего не меняют в данных поиска:
-`Objects_GetPosition`, `World_GetDoorRoomsImpl`, `World_GetRoomIdImpl` и
-функции на `with_object`, например `Slots_GetParentIdImpl`. Другие
-изменения состояния, которое читает поиск, идут только через `READERS`;
-пакет мира и настройки неизменны после загрузки.
+`Objects_GetPosition`, `World_GetDoorRoomsImpl`, `World_GetRoomIdImpl`,
+`Simulator_GetTaskImpl` (через `can_get_proxy`) и функции на `with_object`,
+например `Slots_GetParentIdImpl`. Другие изменения состояния, которое читает
+поиск, идут только через `READERS`; пакет мира и настройки неизменны после
+загрузки.
+
+Обработчик игры на каждый вопрос ищет прокси сима и портала
+(`ObjectGuid.ObjectFromId` → `Simulator_GetTaskImpl`) и участок двери через
+её родителя (`GameObject.LotCurrent` → `Slots_GetParentIdImpl`). Если хотя
+бы одна из этих функций берёт `lock`, пакет обрывается на первом вопросе и
+выигрыша нет, а проход с догадками остаётся дороже обычного: он идёт до
+конца поиска. Так было в первой версии пакетов, где `can_get_proxy` брала
+`lock`: в живом прогоне 96 % пакетов прерывались после первого вопроса.
+Причину окончания пакета показывают строки профиля этапов
+`portal.batch.done`, `portal.batch.mismatch` (ответ не совпал с догадкой),
+`portal.batch.changed` (блокировку взял сам обработчик) и
+`portal.batch.changed-elsewhere` (её взял другой поток).
 
 ### Проверка точки
 

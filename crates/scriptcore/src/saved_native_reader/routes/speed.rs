@@ -35,6 +35,7 @@ pub(crate) fn plan_saved_routes(max_starts: usize) -> Vec<PlanRecord> {
     let package = crate::save_resource_scope::active_package().ok().flatten();
     let mut readers = super::super::READERS.lock().expect("reader lock");
     let reader = readers.active.as_mut().expect("mounted reader");
+    // The reader is released while the lock handler runs, as in the game.
     *reader.routes.random.get_mut() = NativeRandom::new(1);
     reader.routes.goal_locations.get_mut().clear();
     // Scripts request handles for saved payloads; give each route one.
@@ -59,32 +60,32 @@ pub(crate) fn plan_saved_routes(max_starts: usize) -> Vec<PlanRecord> {
         }
     }
     let mut edits = Edits::new(reader, &starts);
+    drop(readers);
     starts.truncate(max_starts);
     let mut records = Vec::new();
     for (slot, handle) in routes {
         let requests = std::iter::once(Request::Plan)
             .chain(starts.iter().copied().map(Request::ReplanFromPosition));
         for request in requests {
-            records.push(plan_once(reader, package.as_deref(), slot, handle, request));
+            records.push(plan_once(package.as_deref(), slot, handle, request));
+            let mut readers = super::super::READERS.lock().expect("reader lock");
+            let reader = readers.active.as_mut().expect("mounted reader");
             edits.between_plans(reader, records.len());
         }
     }
     records
 }
 
-fn plan_once(
-    reader: &Reader,
-    package: Option<&Package>,
-    slot: usize,
-    handle: u32,
-    request: Request,
-) -> PlanRecord {
-    let Some(Some(SavedPayload::Route(route))) = reader.payloads.get(slot) else {
-        unreachable!("filtered to route payloads");
+fn plan_once(package: Option<&Package>, slot: usize, handle: u32, request: Request) -> PlanRecord {
+    let lock = || super::super::READERS.lock().expect("reader lock");
+    let (previous, random, goals) = {
+        let readers = lock();
+        let reader = readers.active.as_ref().expect("mounted reader");
+        let previous = route_at(reader, slot).borrow().snapshot();
+        let random = reader.routes.random.borrow().clone();
+        let goals = reader.routes.goal_locations.borrow().clone();
+        (previous, random, goals)
     };
-    let previous = route.borrow().snapshot();
-    let random = reader.routes.random.borrow().clone();
-    let goals = reader.routes.goal_locations.borrow().clone();
     static HISTORY: std::sync::Mutex<LockHistory> = std::sync::Mutex::new(LockHistory::new());
     let mut calls = PortalCalls::new(7).with_history(&HISTORY);
     let mut passes = 0;
@@ -92,15 +93,22 @@ fn plan_once(
     let mut last;
     let outcome = loop {
         passes += 1;
+        let readers = lock();
+        let reader = readers.active.as_ref().expect("mounted reader");
         let pass = Instant::now();
         let outcome = run_plan(reader, package, handle, request, &calls);
         last = pass.elapsed();
         if calls.pending().is_none() || passes == 512 {
             break outcome;
         }
-        calls.answer(|query| Ok(answer(query)), || true);
+        let writes = super::super::READERS.writes();
+        drop(readers);
+        ask_batch(&mut calls, writes, handler);
     };
     let elapsed = started.elapsed();
+    let readers = lock();
+    let reader = readers.active.as_ref().expect("mounted reader");
+    let route = route_at(reader, slot);
     let text = {
         let route = route.borrow();
         format!(
@@ -125,6 +133,23 @@ fn plan_once(
         last,
         text,
     }
+}
+
+fn route_at(reader: &Reader, slot: usize) -> &RefCell<Box<SavedRoute>> {
+    let Some(Some(SavedPayload::Route(route))) = reader.payloads.get(slot) else {
+        unreachable!("filtered to route payloads");
+    };
+    route
+}
+
+/// The managed lock handler: like the game's, it looks up the proxies of
+/// the routing Sim and the portal and the portal's parent through the
+/// natives, then answers.
+fn handler(query: PortalQuery) -> Result<u32, Unsupported> {
+    super::super::get_task(query.router, 0);
+    super::super::get_task(query.owner, 0);
+    super::super::parent_id(query.owner);
+    Ok(answer(query))
 }
 
 /// The managed answer: zero, or by `OPENHOOD_ROUTE_LOCKS` the query's

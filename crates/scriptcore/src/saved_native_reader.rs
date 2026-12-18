@@ -2924,7 +2924,9 @@ fn release_sacs_drivers(reader: &mut Reader, guid: u64) {
 
 #[cfg(any(native_stubs, test))]
 fn can_get_proxy(guid: u64, pre_init: bool) -> bool {
-    let Ok(readers) = READERS.lock() else {
+    // Managed portal lock handlers look up two proxies per question; a
+    // read leaves the batch of questions open.
+    let Ok(readers) = READERS.read() else {
         return false;
     };
     let Some(reader) = readers.active.as_ref() else {
@@ -7702,7 +7704,7 @@ mod tests {
             drop(readers);
             routes::follow::check_mounted_motion(route, guid);
             routes::tests::check_reentrant_portal_event(route);
-            routes::tests::check_batch_stops_on_a_world_change();
+            routes::tests::check_batch_stops_on_a_world_change(guid);
         }
         assert_eq!(with_driver(driver, |item| item.param(3)), Some(7));
         let appearance =
