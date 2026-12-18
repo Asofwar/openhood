@@ -2727,10 +2727,10 @@ fn native_forwarder(
                 Scalar("i32"), &[], "i32::from(crate::download_content::export_bin::has_hidden())",
             ),
             ("ScriptCore.ThumbnailManager", "ThumbnailManager_SetCallbacks") => (
-                Void, &[Pointer, Pointer], "crate::thumbnail_manager::set_callbacks(_arg0 as usize, _arg1 as usize);",
+                Void, &[Pointer, Pointer], "unsafe { crate::thumbnail_manager::set_callback_interfaces(_arg0, _arg1) };",
             ),
             ("ScriptCore.DownloadContent", "DownloadContent_SetSimSavedCallbackImpl") => (
-                Void, &[Pointer], "crate::download_content::set_sim_saved_callback(_arg0);",
+                Void, &[Pointer], "unsafe { crate::download_content::set_sim_saved_callback_interface(_arg0) };",
             ),
             ("ScriptCore.DownloadContent", "DownloadContent_GenerateGUIDImpl") => (
                 Scalar("u64"), &[], "crate::download_content::generate_guid()",
@@ -5633,14 +5633,14 @@ mod tests {
                 "ThumbnailManager_SetCallbacks",
                 "void",
                 json!([{"name":"prepare","kind":"ptr"},{"name":"pregenerate","kind":"ptr"}]),
-                "crate::thumbnail_manager::set_callbacks(_arg0 as usize, _arg1 as usize)",
+                "unsafe { crate::thumbnail_manager::set_callback_interfaces(_arg0, _arg1) }",
             ),
             (
                 "ScriptCore.DownloadContent",
                 "DownloadContent_SetSimSavedCallbackImpl",
                 "void",
                 json!([{"name":"callback","kind":"ptr"}]),
-                "crate::download_content::set_sim_saved_callback(_arg0)",
+                "unsafe { crate::download_content::set_sim_saved_callback_interface(_arg0) }",
             ),
             (
                 "ScriptCore.DownloadContent",
@@ -6163,6 +6163,41 @@ mod tests {
                 !generated.rust_source.contains("record_initialization_stub"),
                 "{entry}"
             );
+        }
+    }
+
+    /// The original imports lend these delegates as COM interfaces. A symbol
+    /// that stored the interface would later call data as code.
+    #[test]
+    fn no_symbol_stores_a_lent_delegate_interface_as_a_callback() {
+        for (class, entry, arguments, resolve, raw) in [
+            (
+                "ScriptCore.DownloadContent",
+                "DownloadContent_SetSimSavedCallbackImpl",
+                json!([{"name": "callback", "kind": "ptr"}]),
+                "set_sim_saved_callback_interface(_arg0)",
+                "set_sim_saved_callback(",
+            ),
+            (
+                "ScriptCore.ThumbnailManager",
+                "ThumbnailManager_SetCallbacks",
+                json!([{"name": "prepare", "kind": "ptr"}, {"name": "start", "kind": "ptr"}]),
+                "set_callback_interfaces(_arg0, _arg1)",
+                "set_callbacks(",
+            ),
+        ] {
+            // Two MethodDefs force an alias for each next to the original symbol.
+            let declarations = [0x0600_0001, 0x0600_0002].map(|token| {
+                let mut declaration = import(token, "Sims3Common.dll", entry, "void");
+                declaration["assembly"] = json!("ScriptCore");
+                declaration["class"] = json!(class);
+                declaration["arguments"] = arguments.clone();
+                declaration
+            });
+            let generated = generate_stubs(&json!(declarations).to_string()).unwrap();
+            assert_eq!(generated.aliases.len(), 2, "{entry}");
+            assert_eq!(generated.rust_source.matches(resolve).count(), 3, "{entry}");
+            assert!(!generated.rust_source.contains(raw), "{entry}");
         }
     }
 

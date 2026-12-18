@@ -278,12 +278,13 @@ fn save_trip(mut transfer: Transfer, outfit: Tgi, mut key: Tgi) -> Option<Tgi> {
     Some(key)
 }
 
-/// # Safety
-/// The function pointer is the SimSavedCallback delegate rooted by ScriptCore.
+/// Reports a stored Sim to the rooted SimSavedCallback, whose managed
+/// signature is `void(u64 instance, u32 type, u32 group)`.
 fn saved(key: Tgi) {
     let callback = super::SIM_SAVED_CALLBACK.load(std::sync::atomic::Ordering::Acquire);
     if !callback.is_null() {
-        // SAFETY: SetSimSavedCallback registers this exact ABI. Do not hold
+        // SAFETY: the slot holds the delegate's native entry point, never the
+        // lent COM interface, and that entry has this exact ABI. Do not hold
         // the package registry or a writer lock across managed reentry.
         let notify: unsafe extern "system" fn(u64, u32, u32) =
             unsafe { std::mem::transmute(callback) };

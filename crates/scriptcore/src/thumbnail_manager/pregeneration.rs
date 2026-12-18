@@ -163,8 +163,9 @@ fn start(flags: u32) -> Option<Session> {
     }
     if callback != 0 {
         type Start = unsafe extern "system" fn(u32) -> u32;
-        // SAFETY: ScriptCore registers and roots this delegate. Dispatch is on
-        // the simulation thread, with no queue, window or manager lock held.
+        // SAFETY: the slot holds the native entry point of the rooted
+        // StartPregenerationCallback, `u32(u32)`. Dispatch is on the
+        // simulation thread, with no queue, window or manager lock held.
         let invoke: Start = unsafe { std::mem::transmute(callback) };
         MANAGED.set(Some(Vec::new()));
         let count = unsafe { invoke(flags) };

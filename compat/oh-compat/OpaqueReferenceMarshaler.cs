@@ -53,7 +53,11 @@ namespace OpenHood.Compat
                 {
                     // The native slot keeps the entry point without a release.
                     lock (callable)
-                        callable.Add(callback);
+                    {
+                        // A repeated registration must not grow the list.
+                        if (!callable.Exists(kept => ReferenceEquals(kept, callback)))
+                            callable.Add(callback);
+                    }
                     return Marshal.GetFunctionPointerForDelegate(callback);
                 }
                 return Select(kind).MarshalManagedToNative(callback);
