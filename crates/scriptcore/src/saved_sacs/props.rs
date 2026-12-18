@@ -255,10 +255,17 @@ mod tests {
         let mut frame = Frame::default();
         assert!(driver.enter(22, 1, &mut frame).is_ok());
         assert_eq!(frame.retired_props, [801]);
+        let release = crate::saved_sacs::EnterRelease {
+            actor: 22,
+            object: 801,
+            state: 1,
+        };
+        assert_eq!(frame.enter_releases, [release]);
         assert_eq!(driver.set_actor(22, 802), None);
         let mut frame = Frame::default();
         assert!(driver.enter(22, 1, &mut frame).is_ok());
         assert!(frame.retired_props.is_empty());
+        assert!(frame.enter_releases.is_empty());
         assert_eq!(driver.bindings[&22], 802);
     }
 }

@@ -27,11 +27,21 @@ const KEEP_RETURN: u32 = 32;
 const SYNC: u32 = 64;
 const CONTROL_ACTIVE_ACTORS: u32 = 1;
 
+/// A created prop taken back because its role entered a state anew.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct EnterRelease {
+    pub actor: u32,
+    pub object: u64,
+    pub state: u32,
+}
+
 #[derive(Default)]
 pub(crate) struct Frame {
     pub events: Vec<Event>,
     pub changes: Vec<TrackChange>,
     pub retired_props: Vec<u64>,
+    /// Created props that entering a state took back; also in `retired_props`.
+    pub enter_releases: Vec<EnterRelease>,
     #[cfg(native_stubs)]
     pub changed: BTreeSet<u64>,
     pub bridge: Option<(u32, u32)>,
@@ -466,6 +476,11 @@ impl SavedDriver {
         self.select_entry_actor(actor, definition.flags);
         if let Some(object) = self.release_created(actor) {
             out.retired_props.push(object);
+            out.enter_releases.push(EnterRelease {
+                actor,
+                object,
+                state,
+            });
         }
         let mut playback = Playback {
             pending: state,

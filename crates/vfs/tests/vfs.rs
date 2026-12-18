@@ -378,3 +378,51 @@ fn type_by_precedence_meets_higher_packages_first_in_index_order() {
         ]
     );
 }
+
+#[test]
+fn a_lookup_opens_the_paired_key_only_when_the_exact_one_is_absent() {
+    const CLIP: u32 = 0x6b20_c4f3;
+    const MODL: u32 = 0x0166_1233;
+    let key = |type_id, group, instance| Tgi {
+        type_id,
+        group,
+        instance,
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().join("a.package");
+    package(
+        &base,
+        &[
+            (key(CLIP, 0x0800_0000, 1), b"paired", false),
+            (key(CLIP, 0, 2), b"exact", false),
+            (key(CLIP, 0x0800_0000, 2), b"twin", false),
+            (key(CLIP, 0x0200_0000, 3), b"other", false),
+            (key(CLIP, 0x4800_0000, 4), b"upper", false),
+            (key(MODL, 0x0800_0000, 0x0800_0005), b"model", false),
+        ],
+    );
+    let vfs = Vfs::new(vec![Source::new(base, 0)]).unwrap();
+    let read = |asked: Tgi| {
+        vfs.find(&asked)
+            .map(|found| (found.tgi(), vfs.read(&found).unwrap().into_owned()))
+    };
+    // The exact lookup still misses a resource kept only under its pair.
+    assert!(vfs.get(&key(CLIP, 0, 1)).is_none());
+    assert_eq!(
+        read(key(CLIP, 0, 1)),
+        Some((key(CLIP, 0x0800_0000, 1), b"paired".to_vec()))
+    );
+    assert_eq!(
+        read(key(CLIP, 0, 2)),
+        Some((key(CLIP, 0, 2), b"exact".to_vec()))
+    );
+    assert_eq!(read(key(CLIP, 0, 3)), None);
+    assert_eq!(read(key(CLIP, 0x4000_0000, 4)), None);
+    // A model type pairs a small instance together with the group.
+    assert_eq!(
+        read(key(MODL, 0, 5)).map(|found| found.1),
+        Some(b"model".to_vec())
+    );
+    assert_eq!(read(key(CLIP, 0, 0x0800_0005)), None);
+    assert_eq!(vfs.iter().count(), vfs.len());
+}

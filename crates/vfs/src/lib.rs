@@ -54,6 +54,39 @@ impl Source {
     }
 }
 
+/// Bit 27 separates a group, and for a few types an instance, from its pair.
+const PAIR_BIT: u32 = 0x0800_0000;
+
+/// Types whose paired key flips the bit in a small instance as well: VPXY,
+/// MODL, MLOD and two types without a name here.
+const PAIRED_INSTANCE_TYPES: [u32; 5] = [
+    0x7368_84f1,
+    0x0166_1233,
+    0x01d1_0f34,
+    0x94c5_d14a,
+    0x00ae_6c67,
+];
+
+/// The only other key that can stand in for `key` in a lookup: the same key
+/// with bit 27 of the group flipped, and for the model types bit 27 of an
+/// instance below it as well. A group with a top nibble has no pair.
+pub fn paired_key(key: Tgi) -> Option<Tgi> {
+    if key.group & 0xf000_0000 != 0 {
+        return None;
+    }
+    let small = key.instance < u64::from(PAIR_BIT);
+    let instance = if small && PAIRED_INSTANCE_TYPES.contains(&key.type_id) {
+        key.instance ^ u64::from(PAIR_BIT)
+    } else {
+        key.instance
+    };
+    Some(Tgi {
+        group: key.group ^ PAIR_BIT,
+        instance,
+        ..key
+    })
+}
+
 /// A resource selected by the VFS index.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ResourceRef {
@@ -189,6 +222,20 @@ impl Vfs {
             .binary_search_by_key(tgi, |row| row.tgi)
             .ok()
             .map(|index| self.rows[index])
+    }
+
+    /// Finds the resource a lookup of the key opens, by the rule of the
+    /// original's resource manager: the exact key if any package has it,
+    /// otherwise its [`paired_key`]. A load and an existence check both
+    /// follow this rule; see `docs/formats/resource-lookup.md`.
+    pub fn find(&self, tgi: &Tgi) -> Option<ResourceRef> {
+        self.get(tgi)
+            .or_else(|| paired_key(*tgi).and_then(|pair| self.get(&pair)))
+    }
+
+    /// Iterates over every winning resource in key order.
+    pub fn iter(&self) -> impl Iterator<Item = ResourceRef> + '_ {
+        self.rows.iter().copied()
     }
 
     /// Returns the winning package path and source label for an indexed resource.

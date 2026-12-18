@@ -39,6 +39,15 @@ fn mount() -> anyhow::Result<SavedNativeReader> {
         let mut item = SavedComponents::created_object(guid != NO_ANIMATION);
         item.apply_animation_options(true, true);
         reader.components.insert(guid, item);
+        // An Animation component without a rig is refused every role.
+        if guid != NO_ANIMATION {
+            let rig = Tgi {
+                type_id: oh_formats::types::RIG,
+                group: 0,
+                instance: guid,
+            };
+            reader.animation_rigs.insert(guid, (rig, false));
+        }
     }
     Ok(mounted)
 }
