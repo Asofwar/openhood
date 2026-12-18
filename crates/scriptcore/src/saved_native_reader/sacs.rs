@@ -130,6 +130,25 @@ impl Origin {
 /// One line per refusal: the entry point it is counted under, the code
 /// path, the driver and the request of the call, then the failing check.
 fn fail_line(entry: &str, origin: &Origin, detail: std::fmt::Arguments<'_>) -> String {
+    trace_line("SACS_FAIL", entry, origin, detail)
+}
+
+/// A `Prop` node whose definition no mounted package has. The node creates
+/// nothing and the pass goes on, so this is a notice and counts nothing.
+#[cfg(any(native_stubs, test))]
+pub(super) fn absent_prop_line(origin: &Origin, key: Tgi) -> String {
+    trace_line(
+        "SACS_PROP_ABSENT",
+        REQUEST,
+        origin,
+        format_args!(
+            "resource={:08X}:{:08X}:{:016X}",
+            key.type_id, key.group, key.instance
+        ),
+    )
+}
+
+fn trace_line(tag: &str, entry: &str, origin: &Origin, detail: std::fmt::Arguments<'_>) -> String {
     let graph = origin.graph.map_or_else(
         || "none".to_owned(),
         |key| {
@@ -141,7 +160,7 @@ fn fail_line(entry: &str, origin: &Origin, detail: std::fmt::Arguments<'_>) -> S
     );
     let dot = if origin.step.is_empty() { "" } else { "." };
     format!(
-        "SACS_FAIL entry={entry} path={}{dot}{} graph={graph} handle={:08X} req_actor={:08X} \
+        "{tag} entry={entry} path={}{dot}{} graph={graph} handle={:08X} req_actor={:08X} \
          req_state={:08X} req_flags={:08X} {detail}",
         origin.path, origin.step, origin.handle, origin.actor, origin.state, origin.flags
     )
@@ -541,6 +560,22 @@ mod tests {
                 "SACS_FAIL entry={SACS_ENTER_STATE} path=update.advance graph=none \
                  handle=20000047 req_actor=050C5D67 req_state=C7CA73EA req_flags=000001C0 x"
             )
+        );
+    }
+
+    #[test]
+    fn an_absent_prop_notice_names_the_call_and_the_requested_key() {
+        let origin = Origin::detached("update", 7, None).step("create_prop");
+        let key = Tgi {
+            type_id: 0x02dc_343f,
+            group: 0x0100_0000,
+            instance: 0xf_4fc1,
+        };
+        assert_eq!(
+            absent_prop_line(&origin, key),
+            "SACS_PROP_ABSENT entry=SACS_RequestStateImpl path=update.create_prop graph=none \
+             handle=00000007 req_actor=00000000 req_state=00000000 req_flags=00000000 \
+             resource=02DC343F:01000000:00000000000F4FC1"
         );
     }
 

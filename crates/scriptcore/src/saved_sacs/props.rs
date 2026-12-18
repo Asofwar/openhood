@@ -8,13 +8,16 @@ use super::{SavedDriver, Tgi};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum PropOutcome {
     Created(u64),
-    /// The lookup found no such object. The original's node creates nothing
-    /// when its resource manager returns none, but which keys that lookup
-    /// accepts is not established, so the pass is refused by name.
+    /// No mounted package has the definition under the key or its paired
+    /// group. The node then creates nothing, leaves the role as it was and
+    /// posts no event; the pass goes on.
     Absent,
     /// The scene could not build an object that exists.
     Refused,
 }
+
+/// The scene could not build a prop whose definition exists.
+pub(super) struct Refused;
 
 /// All mutation takes place during a single borrowed world update.
 pub(crate) trait Scene {
@@ -84,7 +87,7 @@ impl<'a> Props<'a> {
         actor: u32,
         parameter: Option<u32>,
         resource: Tgi,
-    ) -> Result<(), PropOutcome> {
+    ) -> Result<(), Refused> {
         if !driver.has_actor(actor)
             || driver.bindings.get(&actor).is_some_and(|&guid| guid != 0)
                 && !driver.owned_props.contains(&actor)
@@ -94,12 +97,11 @@ impl<'a> Props<'a> {
         let owner = self.live_binding(driver, owner).unwrap_or(0);
         let name = parameter.and_then(|id| driver.text_parameters.get(&id).map(String::as_str));
         match self.scene.create_prop(owner, resource, name) {
-            PropOutcome::Created(guid) => {
-                self.staged.push((actor, guid));
-                Ok(())
-            }
-            refused => Err(refused),
+            PropOutcome::Created(guid) => self.staged.push((actor, guid)),
+            PropOutcome::Absent => {}
+            PropOutcome::Refused => return Err(Refused),
         }
+        Ok(())
     }
 
     pub(super) fn commit(mut self, driver: &mut SavedDriver) {

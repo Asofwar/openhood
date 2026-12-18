@@ -8,6 +8,7 @@ use super::Origin;
 use crate::{
     object_factory,
     saved_sacs::{PropOutcome, Scene},
+    saved_world_objects::resource_substitutions::first_installed,
 };
 use anyhow::{ensure, Context, Result};
 use oh_dbpf::Tgi;
@@ -62,11 +63,16 @@ impl Scene for DriverScene<'_> {
         let origin = self.origin.step("create_prop");
         let created = (|| {
             let key = object_key(key, name).context("unsupported prop resource type")?;
-            // The driver names this refusal `Prop.resource_absent`.
-            let Some(data) = object_factory::saved_or_catalog(key)? else {
+            let Some((found, data)) = first_installed(key, object_factory::saved_or_catalog)?
+            else {
+                // Not a refusal, but a prop that never appears must leave a
+                // line in an ordinary run: once for each key.
+                if self.reader.absent_props.insert(key) {
+                    eprintln!("{}", super::absent_prop_line(&origin, key));
+                }
                 return Ok(PropOutcome::Absent);
             };
-            create(self.reader, owner, key, &data, &origin).map(PropOutcome::Created)
+            create(self.reader, owner, found, &data, &origin).map(PropOutcome::Created)
         })();
         created.unwrap_or_else(|error: anyhow::Error| {
             eprintln!("Cannot create JAZZ prop {key}: {error:#}");
@@ -165,4 +171,66 @@ fn create(reader: &mut Reader, owner: u64, key: Tgi, data: &[u8], origin: &Origi
         retire_prop(reader, guid, origin);
     }
     registered
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oh_formats::save_native::sacs::{self, Action};
+    use std::collections::BTreeMap;
+
+    /// Every fixed `Prop` key of the install's JAZZ graphs, looked up the
+    /// way a running node does. Prints counters and keys only.
+    #[test]
+    #[ignore = "uses the installed game through the player mount"]
+    fn installed_prop_definitions_are_looked_up_through_the_player_mount() -> Result<()> {
+        let vfs = crate::resources::player_vfs()?;
+        let mut props: BTreeMap<Tgi, (usize, bool)> = BTreeMap::new();
+        let mut graphs = 0;
+        for entry in vfs.iter_type(sacs::GRAPH_TYPE) {
+            let graph = sacs::parse_graph_definitions(&vfs.read(&entry)?)?;
+            graphs += 1;
+            for node in graph.transitions.values().flat_map(|s| s.nodes.values()) {
+                if let Action::Prop {
+                    parameter,
+                    resource,
+                    ..
+                } = node
+                {
+                    let seen = props.entry(*resource).or_default();
+                    seen.0 += 1;
+                    seen.1 |= parameter.is_some();
+                }
+            }
+        }
+        let (mut nodes, mut paired, mut absent_nodes, mut absent_keys) = (0, 0, 0, 0);
+        let mut keys = 0;
+        for (&resource, &(count, named)) in &props {
+            let Some(key) = object_key(resource, None) else {
+                eprintln!("R36P other {resource} nodes={count}");
+                continue;
+            };
+            keys += 1;
+            nodes += count;
+            match first_installed(key, object_factory::saved_or_catalog)? {
+                Some((found, _)) if found == key => {}
+                Some((found, _)) => {
+                    paired += 1;
+                    eprintln!("R36P paired {key} found={found} nodes={count}");
+                }
+                None => {
+                    absent_keys += 1;
+                    absent_nodes += count;
+                    eprintln!("R36P absent {key} nodes={count} named={named}");
+                }
+            }
+        }
+        eprintln!(
+            "R36P resources={} graphs={graphs} nodes={nodes} keys={keys} paired_keys={paired} \
+             absent_nodes={absent_nodes} absent_keys={absent_keys}",
+            vfs.len()
+        );
+        ensure!(nodes != 0, "the install has no Prop nodes");
+        Ok(())
+    }
 }
