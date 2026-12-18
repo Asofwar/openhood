@@ -932,7 +932,9 @@ impl SavedSceneWorker {
                                 // A failed redraw leaves the last step's image; the next
                                 // step's frame reports any persistent renderer failure.
                                 if let Err(error) = result {
-                                    let _ = writeln!(io::stderr().lock(), "Saved scene redraw failed: {error:#}");
+                                    if !std::mem::replace(&mut renderer.redraw_failed, true) {
+                                        let _ = writeln!(io::stderr().lock(), "Saved scene redraw failed: {error:#}");
+                                    }
                                 }
                             }
                         }
@@ -1106,6 +1108,8 @@ struct SavedSceneRenderer {
     frames: u64,
     /// What the last live window frame drew, for camera-only redraws.
     last_view: Option<LastView>,
+    /// A redraw failure was reported; cleared by the next live frame.
+    redraw_failed: bool,
 }
 
 /// The inputs of the last live window frame that came from native state.
@@ -1155,6 +1159,7 @@ impl SavedSceneRenderer {
             particles: Default::default(),
             frames: 0,
             last_view: None,
+            redraw_failed: false,
         })
     }
 
@@ -1503,6 +1508,7 @@ impl SavedSceneRenderer {
                 .frames
                 .checked_add(1)
                 .context("saved frame counter overflowed")?;
+            self.redraw_failed = false;
         }
         let frame = CompletedSavedFrame {
             number: self.frames,

@@ -434,3 +434,65 @@ fn a_scene_drag_does_not_turn_into_a_hud_drag_at_the_edge() -> Result<()> {
     assert_eq!(PACKETS.take().len(), 3);
     Ok(())
 }
+
+#[test]
+fn a_press_after_a_resize_during_a_step_waits_for_the_resize() -> Result<()> {
+    thread_local! {
+        static LOG: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+    extern "system" fn resize(width: u32, height: u32) {
+        LOG.with(|log| log.borrow_mut().push(format!("resize {width}x{height}")));
+    }
+    extern "C" fn mouse(packet: UiMouseV1) -> i32 {
+        LOG.with(|log| log.borrow_mut().push(format!("mouse {}", packet.kind)));
+        1
+    }
+    let mut hud = Layer::new(Source {
+        resize,
+        queue_mouse: Some(mouse),
+        ..Source::empty_fixture()
+    });
+    let ctx = egui::Context::default();
+    let mut frame = |size: f32, events: Vec<egui::Event>, boundary: bool| -> Result<bool> {
+        let rect = Rect::from_min_size(egui::pos2(0., 0.), egui::vec2(size, size / 2.));
+        let mut result = None;
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                result = Some(if boundary {
+                    hud.begin_frame(ui, rect, crate::saved_scene::hud::resize_directly)
+                } else {
+                    hud.queue_input_during_step(ui, rect)
+                });
+            },
+        );
+        output.textures_delta.clear();
+        result.unwrap()
+    };
+    let click = || vec![press(egui::PointerButton::Primary, true, 10.)];
+    let take = || LOG.with(|log| log.take());
+    frame(400., Vec::new(), true)?;
+    assert_eq!(take(), ["resize 400x200"]);
+    // Same size during the step: the press is queued at once.
+    frame(400., click(), false)?;
+    assert_eq!(take(), [format!("mouse {}", UiMouseV1::DOWN)]);
+    // The window grew during the step: nothing reaches the old layout.
+    frame(600., click(), false)?;
+    frame(600., Vec::new(), false)?;
+    assert!(take().is_empty());
+    frame(600., Vec::new(), true)?;
+    assert_eq!(
+        take(),
+        [
+            "resize 600x300".to_owned(),
+            format!("mouse {}", UiMouseV1::DOWN)
+        ]
+    );
+    // After the resize, input during a step flows directly again.
+    frame(600., click(), false)?;
+    assert_eq!(take(), [format!("mouse {}", UiMouseV1::DOWN)]);
+    Ok(())
+}

@@ -153,15 +153,34 @@ fn step(
 }
 
 /// Speed keys pressed while a step runs. Each step receives at most one
-/// command, as when every window frame ran one step, so two pause presses
-/// still toggle twice.
+/// command, as when every window frame ran one step. A later speed replaces
+/// an earlier one and two adjacent pause toggles cancel, so at most three
+/// commands wait: a pause, the latest speed and another pause.
 #[derive(Default)]
 pub(super) struct SpeedKeys(VecDeque<i32>);
 
 impl SpeedKeys {
     pub(super) fn press(&mut self, speed: i32) {
-        if speed != -1 {
-            self.0.push_back(speed);
+        match speed {
+            -1 => {}
+            0 if self.0.back() == Some(&0) => {
+                self.0.pop_back();
+            }
+            0 => self.0.push_back(0),
+            _ => {
+                self.0.retain(|&queued| queued == 0);
+                // Removing the old speed can leave two toggles side by side.
+                let mut kept = VecDeque::with_capacity(self.0.len() + 1);
+                for pause in self.0.drain(..) {
+                    if kept.back() == Some(&pause) {
+                        kept.pop_back();
+                    } else {
+                        kept.push_back(pause);
+                    }
+                }
+                kept.push_back(speed);
+                self.0 = kept;
+            }
         }
     }
 
@@ -317,17 +336,34 @@ mod tests {
         Ok(())
     }
 
+    fn drain(keys: &mut SpeedKeys) -> Vec<i32> {
+        std::iter::from_fn(|| Some(keys.next()).filter(|&s| s != -1)).collect()
+    }
+
     #[test]
     fn speed_keys_pressed_during_a_step_reach_later_steps_one_at_a_time() {
         let mut keys = SpeedKeys::default();
-        keys.press(-1);
-        keys.press(0);
-        keys.press(0);
-        keys.press(2);
-        assert_eq!(
-            [keys.next(), keys.next(), keys.next(), keys.next()],
-            [0, 0, 2, -1]
-        );
+        for speed in [-1, 2, 0, 3] {
+            keys.press(speed);
+        }
+        assert_eq!(drain(&mut keys), [0, 3]);
+        assert_eq!(keys.next(), -1);
+        // Three pauses toggle once; a pause after the speed still applies.
+        for speed in [0, 0, 0, 1, 0] {
+            keys.press(speed);
+        }
+        assert_eq!(drain(&mut keys), [0, 1, 0]);
+    }
+
+    #[test]
+    fn held_speed_keys_stay_bounded_and_keep_the_toggle_parity() {
+        let mut keys = SpeedKeys::default();
+        for n in 0..1000 {
+            keys.press([0, 1, 0, 2, 3, 0][n % 6]);
+            assert!(keys.0.len() <= 3, "{:?}", keys.0);
+        }
+        // 500 pause presses toggle an even number of times; 2 came last.
+        assert_eq!(drain(&mut keys), [2]);
     }
 
     #[test]

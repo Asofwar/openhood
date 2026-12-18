@@ -500,12 +500,25 @@ impl NativeProfile {
 fn event_loop_on_any_thread(builder: &mut eframe::EventLoopBuilder<eframe::UserEvent>) {
     #[cfg(windows)]
     winit::platform::windows::EventLoopBuilderExtWindows::with_any_thread(builder, true);
-    #[cfg(all(unix, not(target_os = "macos")))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    ))]
     {
         winit::platform::x11::EventLoopBuilderExtX11::with_any_thread(builder, true);
         winit::platform::wayland::EventLoopBuilderExtWayland::with_any_thread(builder, true);
     }
-    #[cfg(not(any(windows, all(unix, not(target_os = "macos")))))]
+    #[cfg(not(any(
+        windows,
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    )))]
     let _ = builder;
 }
 
@@ -777,7 +790,7 @@ impl<'a> LiveApp<'a> {
             speed = self.speeds.next();
             self.link.launch(speed, follow)?;
         } else {
-            let hud_drag = self.hud.queue_input(ui, rect)?;
+            let hud_drag = self.hud.queue_input_during_step(ui, rect)?;
             let redraw = {
                 let mut viewport = self.surface.lock()?;
                 if self.target.is_none() {

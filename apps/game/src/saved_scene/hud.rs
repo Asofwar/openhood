@@ -240,6 +240,10 @@ pub(super) struct Layer {
     recorded: Vec<egui::epaint::ClippedShape>,
     /// The cursor descriptor of the last live paint.
     last_cursor: Option<UiCursorV1>,
+    /// The client size last passed to `oh_resize_ui_v1`.
+    applied: Option<[u32; 2]>,
+    /// Input held during a step until the next resize.
+    held: Vec<egui::Event>,
 }
 
 impl Layer {
@@ -313,6 +317,8 @@ impl Layer {
             mouse: Default::default(),
             recorded: Vec::new(),
             last_cursor: None,
+            applied: None,
+            held: Vec::new(),
         }
     }
 
