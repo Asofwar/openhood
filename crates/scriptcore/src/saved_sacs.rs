@@ -478,6 +478,14 @@ impl SavedDriver {
         }
     }
 
+    /// Whether a one-shot filter with exactly this key is registered.
+    #[cfg(any(native_stubs, test))]
+    pub(crate) fn has_one_shot_filter(&self, key: [u32; 3]) -> bool {
+        self.filters
+            .iter()
+            .any(|filter| filter.one_shot && filter.key == key)
+    }
+
     /// Records the three-field filter key and its persistence for the event dispatcher.
     pub(crate) fn update_event_filter(
         &mut self,
