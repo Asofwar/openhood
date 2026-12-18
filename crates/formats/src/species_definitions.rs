@@ -634,7 +634,7 @@ mod tests {
         ]);
         let all = DynamicAvoidanceDefinitions::read([table.as_slice()]).unwrap();
         let rig = |name: &str| rig_key(name.as_bytes()).unwrap();
-        // Five built-in rows complete the table, which then has 23 buckets;
+        // Six built-in rows complete the table, which then has 23 buckets;
         // the row in the lowest one is found first.
         assert_eq!(all.sides(0x108), Some(human));
         assert_eq!(all.rig_flags(rig("aurig")), Some(0x108));

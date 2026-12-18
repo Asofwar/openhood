@@ -110,7 +110,7 @@ fn stage_found(
     super::set_sim_flags(guid, bytes.as_deref().and_then(super::outfit_flags));
     // A Sim's Steering reads the row of the Animation component's rig, never the outfit.
     if sim.steering == Some(1) {
-        super::set_steering_flags(guid, rig.map_or(Ok(0), rig_flags));
+        super::set_steering_flags(guid, rig, rig_flags);
     }
     if sim.model {
         sim_models::add(
@@ -538,6 +538,61 @@ mod tests {
         )?;
         assert_eq!(reader::steering_flags(guid), Ok(0));
         reader::rollback_object(car);
+        Ok(())
+    }
+
+    #[test]
+    fn a_created_boat_with_sim_steering_reads_its_rig() -> Result<()> {
+        let _world = reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let _mounted = reader::SavedNativeReader::mount(
+            NativeObjects::from_saved([])?,
+            [],
+            Vec::new(),
+            77,
+            Vec::new(),
+            Default::default(),
+            None,
+        )?;
+        let catalog = Tgi {
+            type_id: types::OBJD,
+            group: 0,
+            instance: 34,
+        };
+        let stage = |steering, rig| {
+            reader::stage_catalog_object(
+                catalog,
+                reader::CatalogModel {
+                    visual: None,
+                    slots: None,
+                    footprint: None,
+                    has_transform: true,
+                    appearance: Appearance::from_catalog(false, false),
+                    steering: Some(steering),
+                    lighting: None,
+                },
+                reader::CatalogAnimation {
+                    sacs: false,
+                    animation_rig: Some(rig),
+                },
+            )
+        };
+        // The record holds the rig, not a settled zero: with no table mounted
+        // here the flags are unknown, and a world save would refuse them.
+        let boat = stage(1, Some(RIG))?;
+        assert_eq!(
+            reader::steering_source(boat.guid),
+            Err(resources::SteeringRefusal::SpeciesTable)
+        );
+        reader::rollback_object(boat);
+        assert_eq!(reader::steering_source(boat.guid), Ok(0));
+        // Other kinds and an Animation component without a rig keep zero.
+        for (steering, rig) in [(4, Some(RIG)), (1, None)] {
+            let other = stage(steering, rig)?;
+            assert_eq!(reader::steering_source(other.guid), Ok(0));
+            reader::rollback_object(other);
+        }
         Ok(())
     }
 

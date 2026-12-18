@@ -2558,6 +2558,10 @@ fn stage_identified_object(
         );
         if let Some(Some(rig)) = animation.animation_rig {
             reader.animation_rigs.insert(guid, (rig, false));
+            // A Sim-kind Steering of any catalog object reads the row of this rig.
+            if steering == Some(1) {
+                set_steering_flags(guid, Some(rig), crate::resources::rig_steering_flags);
+            }
         }
     } else {
         // The OBJK lists every component, so a missing Animation or SACS is
@@ -5681,8 +5685,9 @@ enum SteeringFlags {
     Refused(crate::resources::SteeringRefusal),
 }
 
-/// Flags of the Steering components that have any. The component never
-/// reads them from the outfit; one without an entry keeps zero.
+/// Flags of the Steering components that have any: every saved one and
+/// each created Sim-kind one with a rig. The component never reads them
+/// from the outfit; one without an entry keeps zero.
 #[cfg(native_stubs)]
 static STEERING_FLAGS: Mutex<BTreeMap<u64, SteeringFlags>> = Mutex::new(BTreeMap::new());
 
@@ -5729,12 +5734,21 @@ pub(crate) fn set_sim_flags(guid: u64, flags: Option<u32>) {
     }
 }
 
-/// A created Sim's Steering component, with the flags its rig gave.
+/// A created Sim-kind Steering component, which reads the row of the
+/// Animation component's rig and keeps zero without one. While the table
+/// is not mounted the rig is kept and asked again on each request.
 #[cfg(native_stubs)]
-fn set_steering_flags(guid: u64, flags: Result<u32, crate::resources::SteeringRefusal>) {
-    let flags = match flags {
-        Ok(flags) => SteeringFlags::Known(flags),
-        Err(refusal) => SteeringFlags::Refused(refusal),
+fn set_steering_flags(
+    guid: u64,
+    rig: Option<Tgi>,
+    rig_flags: impl FnOnce(Tgi) -> Result<u32, crate::resources::SteeringRefusal>,
+) {
+    use crate::resources::SteeringRefusal;
+    let flags = match rig.map(|rig| (rig, rig_flags(rig))) {
+        None => SteeringFlags::Known(0),
+        Some((_, Ok(flags))) => SteeringFlags::Known(flags),
+        Some((rig, Err(SteeringRefusal::SpeciesTable))) => SteeringFlags::Rig(rig),
+        Some((_, Err(refusal))) => SteeringFlags::Refused(refusal),
     };
     STEERING_FLAGS
         .lock()
@@ -5768,19 +5782,25 @@ pub(crate) fn steering_flags(guid: u64) -> Result<u32, crate::route_plan::Unsupp
     })
 }
 
-/// [`steering_flags`] with the cause of a refusal.
+/// [`steering_flags`] with the cause of a refusal and without a trace line.
 #[cfg(native_stubs)]
-fn steering_source(guid: u64) -> Result<u32, crate::resources::SteeringRefusal> {
-    let mut all = STEERING_FLAGS
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    match all.get(&guid).copied() {
+pub(crate) fn steering_source(guid: u64) -> Result<u32, crate::resources::SteeringRefusal> {
+    let all = || {
+        STEERING_FLAGS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    };
+    let known = all().get(&guid).copied();
+    match known {
         None => Ok(0),
         Some(SteeringFlags::Known(flags)) => Ok(flags),
         Some(SteeringFlags::Refused(refusal)) => Err(refusal),
         Some(SteeringFlags::Rig(rig)) => {
+            // The first lookup may read the table, so it runs unlocked.
             let flags = crate::resources::rig_steering_flags(rig)?;
-            all.insert(guid, SteeringFlags::Known(flags));
+            if let Some(entry) = all().get_mut(&guid) {
+                *entry = SteeringFlags::Known(flags);
+            }
             Ok(flags)
         }
     }

@@ -459,9 +459,9 @@ pub(super) fn encode(
                     || (version == 6 && bytes.len() < 25)
                 {
                     let flags = if version == 6 {
-                        crate::saved_native_reader::steering_flags(id)
-                            .ok()
-                            .context("unresolved Steering flags")?
+                        crate::saved_native_reader::steering_source(id).map_err(|refusal| {
+                            anyhow::anyhow!("unresolved Steering flags: {}", refusal.reason())
+                        })?
                     } else {
                         0
                     };
