@@ -3338,6 +3338,54 @@ mod tests {
         assert!(lease.release(|_| panic!("a released reader cannot be released again")));
     }
 
+    /// The `walk-ad` stop at tick 7247: a Sim looks at another one through
+    /// a wall one metre beside a window. The window box does not cover the
+    /// hit, so the wall ends the line.
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE"]
+    fn a_wall_beside_a_window_hides_the_sim_behind_it() -> Result<()> {
+        extern "system" fn no_xml(_: *const u8, _: usize) -> *mut std::ffi::c_void {
+            std::ptr::null_mut()
+        }
+        assert_eq!(crate::resources::oh_xml_enable(Some(no_xml)), 1);
+        let path = std::env::var_os("OPENHOOD_BOOT_SAVE").context("missing save slot")?;
+        let slot = IndexedSaveSlot::open(std::path::Path::new(&path))?;
+        let bytes = slot.active_world_objects()?;
+        let graph = save_objects::parse(&bytes)?;
+        let saved = saved_world_objects::parse(slot.active_world(), &graph)?;
+        let identity = crate::world_name::for_save(&slot).ok();
+        let _mount =
+            save_resource_scope::mount_saved_world(slot.active_world_package(), identity, None)?;
+        let staged = stage_native_world(saved, &slot, &graph)?;
+        staged
+            .reader
+            .initialize_grid(slot.active_world(), identity)?;
+        let target = 0x8B09_0051_4BB8_4020;
+        crate::saved_native_reader::set_object_position(target, [1472.4323, 10.985173, 1515.8339]);
+        let eye = [1473.785, 12.676636, 1518.1128];
+        assert_eq!(
+            crate::saved_native_reader::can_see_object(eye, target, true),
+            0
+        );
+        let unsupported = staged.reader.unsupported_calls()?;
+        assert_eq!(unsupported.get("World_CanSeeObjectImpl"), None);
+        // Through the opening of that window the passage stays unsupported:
+        // which window the wall's tile lists first is not reproduced.
+        crate::saved_native_reader::set_object_position(target, [1474.665, 10.985173, 1516.25]);
+        let eye = [1475.1061, 12.688, 1517.8026];
+        assert_eq!(
+            crate::saved_native_reader::sight_answer(eye, target, true),
+            Err(Some(("window in wall", 0x3BCF_0050_4B67_0540)))
+        );
+        assert_eq!(
+            crate::saved_native_reader::can_see_object(eye, target, true),
+            0
+        );
+        let unsupported = staged.reader.unsupported_calls()?;
+        assert_eq!(unsupported.get("World_CanSeeObjectImpl"), Some(&1));
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires the P01 Aurora Skies save"]
     fn bookshelf_saved_books_have_no_slot_table() -> Result<()> {
