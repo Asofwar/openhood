@@ -7,7 +7,11 @@
 //! when no other check fails. See `docs/scriptcore/WorldPlacement.md`,
 //! section «Собственные области объекта».
 
-use super::{refuse, subject::inside, trace, PlacementTest, Refusal, Unsupported};
+use super::{
+    refuse,
+    subject::{inside, model_box},
+    trace, PlacementTest, Refusal, Unsupported,
+};
 use crate::{
     route_search::{
         planner::world_grid::{bounds, overlap},
@@ -15,7 +19,11 @@ use crate::{
         world_candidate::OtherAreas,
         world_lot::{AreaSector, LotPoint, LotView},
     },
-    saved_native_reader::Reader,
+    saved_native_reader::{
+        footprints::{scripted, tile_sims},
+        Reader,
+    },
+    special_lot_placement::CatalogPlacement,
 };
 
 /// Surface masks with established sector rules.
@@ -150,6 +158,27 @@ fn sectors(lot: &LotView, level: i32, shape: &[[f32; 2]]) -> Option<Vec<([i32; 2
     Some(out)
 }
 
+/// One area at one position: the inputs shared by its checks.
+struct AreaTest<'w, 'a> {
+    world: &'w SavedSearchWorld<'a>,
+    lot: &'w LotView,
+    test: PlacementTest<'w>,
+    area: &'w OwnArea,
+    /// The area's level.
+    at: i32,
+    shape: Vec<[f32; 2]>,
+    sectors: Vec<([i32; 2], usize)>,
+}
+
+impl AreaTest<'_, '_> {
+    fn detail(&self, owner: u64, what: &str) -> String {
+        format!(
+            "object={owner:016X} lot={:016X} area={:08X} level={} local={:?} angle={} {what}",
+            self.test.lot, self.area.name, self.at, self.test.local, self.test.angle
+        )
+    }
+}
+
 impl OwnAreas {
     pub(super) fn refusal(
         &self,
@@ -178,45 +207,26 @@ impl OwnAreas {
             }
             let shape =
                 world.hypothetical_outline(owner, &area.points, test.local, test.angle, 0)?;
-            let detail = |what: &str| {
-                format!(
-                    "object={owner:016X} lot={:016X} area={name:08X} level={at} local={:?} angle={} {what}",
-                    test.lot, test.local, test.angle
-                )
-            };
-            // AllowOffLot skips the bounds test for catalogs without the
-            // counter rule (object flag 20, build bits 1, 3, 8 and 30).
-            if !test.off_lot && !inside(lot, &shape)? {
-                verdict.fail(Some((2, 0)), "area_outside", || detail(""));
-                continue;
-            }
             let Some(sectors) = sectors(lot, at, &shape) else {
                 return Err(Unsupported);
             };
-            self.surface(
-                &mut verdict,
+            let check = AreaTest {
                 world,
                 lot,
                 test,
                 area,
                 at,
-                sea,
-                &sectors,
-                &detail,
-            )?;
-            self.contents(
-                &mut verdict,
-                reader,
-                world,
-                lot,
-                test,
-                area,
-                at,
-                &shape,
-                &sectors,
-                ignore,
-                &detail,
-            )?;
+                shape,
+                sectors,
+            };
+            // AllowOffLot skips the bounds test for catalogs without the
+            // counter rule (object flag 20, build bits 1, 3, 8 and 30).
+            if !test.off_lot && !inside(lot, &check.shape)? {
+                verdict.fail(Some((2, 0)), "area_outside", || check.detail(owner, ""));
+                continue;
+            }
+            self.surface(&mut verdict, &check, sea)?;
+            self.contents(&mut verdict, reader, &check, ignore)?;
         }
         if self.restricted_editor {
             verdict.unknown("whole_build_restriction", || {
@@ -230,29 +240,30 @@ impl OwnAreas {
     }
 
     /// Sector checks: surface masks, rooms, foundations and platforms.
-    #[allow(clippy::too_many_arguments)]
     fn surface(
         &self,
         verdict: &mut Verdict,
-        world: &SavedSearchWorld<'_>,
-        lot: &LotView,
-        test: PlacementTest<'_>,
-        area: &OwnArea,
-        at: i32,
+        check: &AreaTest,
         sea: f32,
-        sectors: &[([i32; 2], usize)],
-        detail: &dyn Fn(&str) -> String,
     ) -> Result<(), Unsupported> {
-        let mut facts = Vec::with_capacity(sectors.len());
-        for &(tile, side) in sectors {
+        let AreaTest {
+            world,
+            lot,
+            test,
+            area,
+            at,
+            ..
+        } = *check;
+        let detail = |what: &str| check.detail(self.owner, what);
+        let mut facts = Vec::with_capacity(check.sectors.len());
+        for &(tile, side) in &check.sectors {
             facts.push(lot.area_sector(tile, at, side, sea)?);
         }
-        for (&(tile, side), sector) in sectors.iter().zip(&facts) {
+        for (&(tile, side), sector) in check.sectors.iter().zip(&facts) {
             match surface_passes(area.surface, at, lot.special, sector) {
                 Some(true) => {}
                 Some(false) => {
-                    let code = None;
-                    verdict.fail(code, "area_surface", || {
+                    verdict.fail(None, "area_surface", || {
                         detail(&format!("tile={tile:?} sector={side} {sector:?}"))
                     });
                     break;
@@ -268,7 +279,7 @@ impl OwnAreas {
                 }
             }
         }
-        for &(tile, side) in sectors {
+        for &(tile, side) in &check.sectors {
             let room = world.sector_room(test.lot, tile, at, side, 0)?;
             if !room_passes(area.attributes, room) {
                 verdict.fail(None, "area_room", || {
@@ -278,7 +289,8 @@ impl OwnAreas {
             }
         }
         if at >= 0 {
-            if let Some((&(tile, side), _)) = sectors
+            if let Some((&(tile, side), _)) = check
+                .sectors
                 .iter()
                 .zip(&facts)
                 .find(|(_, sector)| sector.sector_kind == Some(2))
@@ -298,78 +310,35 @@ impl OwnAreas {
     }
 
     /// Walls, objects, height, stairs, routing and the pool table.
-    #[allow(clippy::too_many_arguments)]
     fn contents(
         &self,
         verdict: &mut Verdict,
         reader: Option<&Reader>,
-        world: &SavedSearchWorld<'_>,
-        lot: &LotView,
-        test: PlacementTest<'_>,
-        area: &OwnArea,
-        at: i32,
-        shape: &[[f32; 2]],
-        sectors: &[([i32; 2], usize)],
+        check: &AreaTest,
         ignore: impl Fn(u64) -> bool + Copy,
-        detail: &dyn Fn(&str) -> String,
     ) -> Result<(), Unsupported> {
+        let AreaTest {
+            world,
+            lot,
+            test,
+            area,
+            at,
+            ..
+        } = *check;
+        let shape = check.shape.as_slice();
+        let detail = |what: &str| check.detail(self.owner, what);
         let hit = area.intersection;
-        let others = if test.temporary {
-            OtherAreas::Temporary
-        } else {
-            OtherAreas::Placement
-        };
         match world.area_wall_hits(test.lot, shape, at) {
             Ok(0) => {}
             Ok(n) => verdict.unknown("area_wall", || detail(&format!("segments={n}"))),
             Err(Unsupported) => verdict.unknown("area_wall", || detail("graph")),
         }
         if hit & 4 == 0 {
-            match self.model {
-                Some(false) => {}
-                None => verdict.unknown("area_object", || detail("model bounds")),
-                Some(true) if reader.is_none() => {
-                    verdict.unknown("area_object", || detail("no reader"));
-                }
-                Some(true) => {
-                    let reader = reader.ok_or(Unsupported)?;
-                    match world.area_placement_hits(test.lot, shape, at, others, ignore) {
-                        Ok(hits) => {
-                            // The candidate order of the original is not known, so
-                            // name the object only when it is the only one.
-                            let single = hits.len() == 1;
-                            for id in hits {
-                                if self.scripted
-                                    && crate::saved_native_reader::footprints::scripted(reader, id)
-                                {
-                                    // HandToolAllowIntersection decides in managed code.
-                                    verdict.unknown("area_object", || {
-                                        detail(&format!("other={id:016X} script"))
-                                    });
-                                } else {
-                                    let code = single.then_some((0x11, id));
-                                    verdict.fail(code, "area_object", || {
-                                        detail(&format!("other={id:016X}"))
-                                    });
-                                }
-                            }
-                        }
-                        Err(Unsupported) => verdict.unknown("area_object", || detail("placements")),
-                    }
-                    let mut sims = Vec::new();
-                    let limits = bounds(shape).ok_or(Unsupported)?;
-                    match crate::saved_native_reader::footprints::tile_sims(
-                        reader, lot, at, limits, &mut sims,
-                    ) {
-                        Ok(()) => {
-                            if let Some(&id) = sims.iter().find(|&&id| !ignore(id)) {
-                                verdict.unknown("area_sim", || detail(&format!("sim={id:016X}")));
-                            }
-                        }
-                        Err(Unsupported) => verdict.unknown("area_sim", || detail("bodies")),
-                    }
-                    verdict.unknown("area_world_objects", || detail("world index"));
-                }
+            match (self.model, reader) {
+                (Some(false), _) => {}
+                (None, _) => verdict.unknown("area_object", || detail("model bounds")),
+                (Some(true), None) => verdict.unknown("area_object", || detail("no reader")),
+                (Some(true), Some(reader)) => self.objects(verdict, reader, check, ignore)?,
             }
         }
         if !(hit & 0x10 != 0 || self.clearance_exempt || self.model == Some(false)) {
@@ -391,7 +360,7 @@ impl OwnAreas {
             }
         }
         if area.surface & 0x24 == 0 {
-            for &(tile, _) in sectors {
+            for &(tile, _) in &check.sectors {
                 let below = at.wrapping_sub(1);
                 if matches!(lot.foundation_kind(tile, below)?, Some(3 | 6)) {
                     verdict.unknown("area_pool_table", || detail(&format!("tile={tile:?}")));
@@ -401,6 +370,122 @@ impl OwnAreas {
         }
         Ok(())
     }
+
+    /// Other objects, Sims and the world index under the area. The code of
+    /// an object failure stays unnamed until the candidate order of all
+    /// three sources is known.
+    fn objects(
+        &self,
+        verdict: &mut Verdict,
+        reader: &Reader,
+        check: &AreaTest,
+        ignore: impl Fn(u64) -> bool + Copy,
+    ) -> Result<(), Unsupported> {
+        let AreaTest {
+            world,
+            lot,
+            test,
+            at,
+            ..
+        } = *check;
+        let shape = check.shape.as_slice();
+        let detail = |what: &str| check.detail(self.owner, what);
+        let others = if test.temporary {
+            OtherAreas::Temporary
+        } else {
+            OtherAreas::Placement
+        };
+        match world.area_placement_hits(test.lot, shape, at, others, ignore) {
+            Ok(hits) => {
+                for id in hits {
+                    match other_object(reader, world, id)? {
+                        Other::Skip => {}
+                        Other::Unknown(why) => verdict
+                            .unknown("area_object", || detail(&format!("other={id:016X} {why}"))),
+                        Other::Overlap if self.scripted && scripted(reader, id) => {
+                            // HandToolAllowIntersection decides in managed code.
+                            verdict.unknown("area_object", || {
+                                detail(&format!("other={id:016X} script"))
+                            });
+                        }
+                        Other::Overlap => verdict
+                            .fail(None, "area_object", || detail(&format!("other={id:016X}"))),
+                    }
+                }
+            }
+            Err(Unsupported) => verdict.unknown("area_object", || detail("placements")),
+        }
+        let mut sims = Vec::new();
+        let limits = bounds(shape).ok_or(Unsupported)?;
+        match tile_sims(reader, lot, at, limits, &mut sims) {
+            Ok(()) => {
+                if let Some(&id) = sims.iter().find(|&&id| !ignore(id)) {
+                    verdict.unknown("area_sim", || detail(&format!("sim={id:016X}")));
+                }
+            }
+            Err(Unsupported) => verdict.unknown("area_sim", || detail("bodies")),
+        }
+        verdict.unknown("area_world_objects", || detail("world index"));
+        Ok(())
+    }
+}
+
+/// What the catalog and state of an overlapped object decide before the
+/// overlap itself counts.
+enum Other {
+    Skip,
+    Unknown(&'static str),
+    Overlap,
+}
+
+/// The per-object filters of the original for a subject with object flag 17
+/// alone and no build categories or wall placement.
+fn other_object(
+    reader: &Reader,
+    world: &SavedSearchWorld<'_>,
+    id: u64,
+) -> Result<Other, Unsupported> {
+    let state = reader
+        .world
+        .handle_for_guid(id)
+        .and_then(|h| reader.world.get(h))
+        .ok_or(Unsupported)?;
+    if state.spatial.sim {
+        return Ok(Other::Unknown("sim"));
+    }
+    let Some(catalog) = world.catalog(id)? else {
+        return Ok(Other::Skip);
+    };
+    // The slot rule reads a catalog word and slot flags that are not mapped.
+    if state.transform.and_then(|t| t.parent).is_some() {
+        return Ok(Other::Unknown("slot"));
+    }
+    let categories = CatalogPlacement {
+        object_flags: catalog.object_flags,
+        build_categories: catalog.build_categories,
+        ..Default::default()
+    }
+    .categories();
+    let counter = catalog.object_flags & 0x10_0000 != 0 || categories & 0x4000_010a != 0;
+    if !counter && categories & 0x1_0000 == 0 {
+        // A wall-mounted object that is not lifted never meets a floor jig.
+        if categories & 8 == 0 && catalog.wall_placement & 0xc000 == 0xc000 {
+            return Ok(if catalog.object_flags & 0x100_0000 != 0 {
+                Other::Unknown("lifted")
+            } else {
+                Other::Skip
+            });
+        }
+    }
+    // The vertical separation exception is only partly analysed.
+    if catalog.object_flags & 0x400 != 0 || catalog.wall_placement & 0x403f != 0 {
+        return Ok(Other::Unknown("vertical"));
+    }
+    Ok(match model_box(reader, state) {
+        Some(false) => Other::Skip,
+        None => Other::Unknown("model bounds"),
+        Some(true) => Other::Overlap,
+    })
 }
 
 #[cfg(test)]

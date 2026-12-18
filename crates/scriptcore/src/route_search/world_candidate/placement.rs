@@ -31,7 +31,7 @@ pub(in crate::route_search) struct Placement {
 type Floor = Result<Vec<Placement>, Unsupported>;
 
 /// Which flags select another object's areas for an intersection test.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum OtherAreas {
     /// Placement and enabled (`0x5`).
     Placement,
@@ -41,7 +41,8 @@ pub(crate) enum OtherAreas {
     /// areas for catalogs with the counter rule.
     Temporary,
 }
-pub(in crate::route_search) type PlacementCache = RefCell<HashMap<(u64, i32, bool), Floor>>;
+pub(in crate::route_search) type PlacementCache =
+    RefCell<HashMap<(u64, i32, bool, OtherAreas), Floor>>;
 
 impl LotGrids {
     fn touches_grid(&self, [x, z, end_x, end_z]: [f32; 4], level: i32) -> bool {
@@ -53,6 +54,16 @@ impl LotGrids {
         };
         touches(x, end_x, self.width) && touches(z, end_z, self.depth)
     }
+}
+
+/// Build categories as the catalog keeps them in memory.
+fn categories(catalog: &Routing) -> u32 {
+    crate::special_lot_placement::CatalogPlacement {
+        object_flags: catalog.object_flags,
+        build_categories: catalog.build_categories,
+        ..Default::default()
+    }
+    .categories()
 }
 
 fn yaw([_, axis, _, w]: [f32; 4]) -> f32 {
@@ -412,7 +423,7 @@ impl SavedSearchWorld<'_> {
                 OtherAreas::Temporary => {
                     let catalog = self.catalog(state.guid)?.ok_or(Unsupported)?;
                     if catalog.object_flags & 0x10_0000 == 0
-                        && catalog.build_categories & 0x4000_010a != 0
+                        && categories(&catalog) & 0x4000_010a != 0
                     {
                         5
                     } else {
@@ -540,10 +551,10 @@ impl SavedSearchWorld<'_> {
             }
             if mask & 0x300 != 0 {
                 let catalog = self.catalog(object.owner)?.ok_or(Unsupported)?;
+                let categories = categories(&catalog);
                 if mask & 0x100 != 0
-                    && (catalog.object_flags & 0x10_0000 != 0
-                        || catalog.build_categories & 0x4000_010a != 0)
-                    || mask & 0x200 != 0 && catalog.build_categories & 4 != 0
+                    && (catalog.object_flags & 0x10_0000 != 0 || categories & 0x4000_010a != 0)
+                    || mask & 0x200 != 0 && categories & 4 != 0
                 {
                     return Ok(None);
                 }
@@ -565,18 +576,12 @@ impl SavedSearchWorld<'_> {
         if !self.grids(lot)?.touches_grid(limits, level) {
             return Ok(vec![]);
         }
-        let fresh;
         let mut cache = self.candidate.placements.borrow_mut();
-        let objects = if other == OtherAreas::Placement {
-            cache
-                .entry((lot, level, categories_only))
-                .or_insert_with(|| self.collect_placements(lot, level, categories_only, other))
-                .as_ref()
-                .map_err(|_| Unsupported)?
-        } else {
-            fresh = self.collect_placements(lot, level, categories_only, other)?;
-            &fresh
-        };
+        let objects = cache
+            .entry((lot, level, categories_only, other))
+            .or_insert_with(|| self.collect_placements(lot, level, categories_only, other))
+            .as_ref()
+            .map_err(|_| Unsupported)?;
         let mut hits = Vec::new();
         for object in objects {
             for area in &object.projection.areas {
@@ -632,7 +637,7 @@ mod tests {
             .candidate
             .placements
             .borrow_mut()
-            .insert((0x77, 0, true), Ok(placed.clone()));
+            .insert((0x77, 0, true, OtherAreas::Placement), Ok(placed.clone()));
         placed.push(Placement {
             owner: 7,
             flags: 0,
@@ -645,7 +650,7 @@ mod tests {
             .candidate
             .placements
             .borrow_mut()
-            .insert((0x77, 0, false), Ok(placed));
+            .insert((0x77, 0, false, OtherAreas::Placement), Ok(placed));
         let square = [[0.49, 0.49], [0.51, 0.49], [0.51, 0.51], [0.49, 0.51]];
         assert_eq!(
             world.lot_object_flags(0x77, &square, 0),

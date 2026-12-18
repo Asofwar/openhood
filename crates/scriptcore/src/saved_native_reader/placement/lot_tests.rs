@@ -1431,3 +1431,75 @@ fn temporary_placement_tests_whole_tiles_against_routing_areas() {
         );
     });
 }
+
+#[test]
+#[allow(unsafe_code)]
+fn own_areas_skip_an_overlapped_object_without_a_catalog() {
+    use crate::saved_native_reader::placement_pqi;
+    use std::ptr::null;
+
+    with_lot(|_| {
+        let jig = jig_request();
+        block_first_tile();
+        let point = [1.5_f32, 5., 0.5];
+        let rotation = [0_f32, 0., 0., 1.];
+        // The furniture on tile (1, 0) has no OBJD, so the original skips
+        // it and the answer waits for the checks that are not analysed.
+        let result = unsafe {
+            placement_pqi::test(
+                jig,
+                0x4_0180,
+                null(),
+                point.as_ptr().cast(),
+                rotation.as_ptr().cast(),
+            )
+        };
+        let refused = READERS
+            .lock()
+            .unwrap()
+            .active
+            .as_ref()
+            .unwrap()
+            .unimplemented
+            .get("World_TestObjectPlacementPQI")
+            .copied();
+        assert_eq!((result, refused), (0, Some(1)));
+    });
+}
+
+#[test]
+#[allow(unsafe_code)]
+fn temporary_placement_does_not_change_a_model_without_areas() {
+    use crate::saved_native_reader::placement_pqi;
+    use std::ptr::null;
+
+    with_lot(|_| {
+        let model = model_request(MOVABLE_MODEL).object;
+        let at = |flags| {
+            let point = [1.5_f32, 5., 1.5];
+            let rotation = [0_f32, 0., 0., 1.];
+            unsafe {
+                placement_pqi::test(
+                    model,
+                    flags,
+                    null(),
+                    point.as_ptr().cast(),
+                    rotation.as_ptr().cast(),
+                )
+            }
+        };
+        // The bit selects other objects' areas for an outline. A model
+        // without areas has none, so the answer is the plain one.
+        assert_eq!((at(0), at(0x40)), (1, 1));
+        let refused = READERS
+            .lock()
+            .unwrap()
+            .active
+            .as_ref()
+            .unwrap()
+            .unimplemented
+            .get("World_TestObjectPlacementPQI")
+            .copied();
+        assert_eq!(refused, None);
+    });
+}

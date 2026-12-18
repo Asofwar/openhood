@@ -12,7 +12,11 @@ use crate::{
         world_candidate::OtherAreas,
         world_lot::{LotPoint, LotView},
     },
-    saved_native_reader::{footprints::ObjectFootprint, Reader},
+    saved_native_reader::{
+        footprints::{scripted, ObjectFootprint},
+        lot_state::modes,
+        map_tag, Reader,
+    },
     special_lot_placement::CatalogPlacement,
 };
 use oh_formats::{lot, objd, types};
@@ -99,9 +103,8 @@ impl PlacementSubject {
                 owner,
                 model: model_box(reader, subject),
                 clearance_exempt: own_catalog(subject)?.room_categories & 0x800 != 0,
-                scripted: super::super::footprints::scripted(reader, owner),
-                restricted_editor: super::super::lot_state::modes::is_restricted()
-                    && reader.play_mode.editor(),
+                scripted: scripted(reader, owner),
+                restricted_editor: modes::is_restricted() && reader.play_mode.editor(),
                 slotted: !children.is_empty(),
                 areas,
             })
@@ -314,13 +317,11 @@ fn own_catalog(subject: &NativeObjectState) -> Result<objd::Object, Unsupported>
 }
 
 /// Whether the Model component has a box, or `None` when it cannot be read.
-fn model_box(reader: &Reader, subject: &NativeObjectState) -> Option<bool> {
+pub(super) fn model_box(reader: &Reader, subject: &NativeObjectState) -> Option<bool> {
     if !subject.spatial.model {
         return Some(false);
     }
-    super::super::map_tag::local_bounds(reader, subject)
-        .ok()
-        .map(|_| true)
+    map_tag::local_bounds(reader, subject).ok().map(|_| true)
 }
 
 /// Own areas are tested only for the catalog whose placement path is
@@ -388,7 +389,7 @@ fn own_area_subject(
     }
     if let Some(area) = areas.iter().find(|a| {
         !matches!(a.surface, 0x3 | 0x40)
-            || a.intersection & 0x3a2 != 0
+            || a.intersection & !0x8 != 0
             || a.attributes & !7 != 0
             || a.points.is_empty()
     }) {

@@ -239,7 +239,7 @@ pub(crate) struct CatalogPlacement {
 impl CatalogPlacement {
     /// Build categories as the catalog keeps them: none means "other",
     /// which also takes the categories implied by the placement flags.
-    fn categories(&self) -> u32 {
+    pub(crate) fn categories(&self) -> u32 {
         const OTHER: u32 = 0x8000_0000;
         const IMPLIED: [(u32, u32); 8] = [
             (0x8, 0x2),
