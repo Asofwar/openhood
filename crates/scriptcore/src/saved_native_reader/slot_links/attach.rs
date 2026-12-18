@@ -466,7 +466,16 @@ fn attach(
         .attachment_slot(name)
         .map_err(anyhow::Error::from)
         .and_then(|slot| slot.context("missing attachment frame"))
-        .with_context(|| format!("slot table {key}"))?;
+        .with_context(|| {
+            let row = table.named_slot(name);
+            let flags = row
+                .and_then(|row| row.flags)
+                .map_or_else(|| "-".to_owned(), |flags| format!("{flags:#010X}"));
+            let adjustment = row
+                .and_then(|row| row.offset)
+                .map_or_else(|| "-".to_owned(), |offset| format!("{offset:?}"));
+            format!("slot table {key} row flags {flags} adjustment {adjustment}")
+        })?;
     let routing = table.routing.iter().any(|row| row.name_hash == name);
     // The native attachment never reads the rig: the record always takes
     // the static row frame. Only a parent with a rig also gets an animated
