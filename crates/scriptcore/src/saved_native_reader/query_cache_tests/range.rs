@@ -367,6 +367,50 @@ fn range_counts_update_membership_after_the_spatial_cache_is_built() {
     assert_eq!(count_in_range(std::ptr::null_mut(), centre, 3.5), 0);
 }
 
+/// A failed replan leaves `Route.GetDestPoint` with the managed default
+/// `Vector3.Invalid` (all `+inf`), which the obstructed destination
+/// interrupt then pushes Sims around. Every record with a finite centre is
+/// at an infinite squared distance, so the query finds nothing.
+#[test]
+fn an_infinite_centre_reaches_no_record_with_a_finite_centre() {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let shown = NativeSpatialComponents {
+        physics_visible_for_los: Some(true),
+        query_visible: true,
+        tree: true,
+        ..Default::default()
+    };
+    let world = NativeObjects::from_saved([
+        placed(1, [22., 2., 21.], shown, None),
+        placed(2, [25.5, 2., 21.], shown, None),
+    ])
+    .unwrap();
+    let reader = mount(world, HashMap::new());
+    let handle = reader.handle();
+    crate::simulator_table::install(SimulatorTables::after_pending_adds(handle, &[1, 2]).unwrap());
+    let found = |centre: [f32; 3], radius: f32, kind| {
+        range_query_candidates(centre, radius, kind)
+            .map(|candidates| (candidates.confirmed, candidates.uncertain))
+    };
+    let none = Some((vec![], vec![]));
+    let inf = f32::INFINITY;
+    for kind in [QueryKind::Collect, QueryKind::Count] {
+        assert_eq!(found([22., 2., 21.], 0.6, kind), Some((vec![1], vec![])));
+        for centre in [[inf; 3], [-inf, 2., 21.], [22., inf, 21.], [inf, -inf, inf]] {
+            assert_eq!(found(centre, 0.6, kind), none, "{centre:?}");
+            assert_eq!(found(centre, 0., kind), none, "{centre:?}");
+        }
+        // A NaN centre, an infinite radius or one whose square overflows
+        // were not studied and stay refused.
+        assert_eq!(found([f32::NAN, 2., 21.], 0.6, kind), None);
+        assert_eq!(found([inf; 3], inf, kind), None);
+        assert_eq!(found([inf; 3], 1e20, kind), None);
+        assert_eq!(found([inf; 3], -1., kind), None);
+    }
+}
+
 #[test]
 fn slot_children_take_the_pose_their_manager_load_leaves() {
     use oh_world::native_objects::appearance::Appearance;
