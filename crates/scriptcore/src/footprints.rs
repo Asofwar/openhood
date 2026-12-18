@@ -344,6 +344,18 @@ impl FootprintState {
         out
     }
 
+    /// Outlines of both lists whose current flags share a bit with `mask`,
+    /// with their level offsets.
+    pub(crate) fn outlines_with_any(&self, mask: u32) -> impl Iterator<Item = (&[[f32; 2]], i8)> {
+        self.lists.iter().flat_map(move |list| {
+            list.shapes
+                .iter()
+                .zip(&list.states)
+                .filter(move |(_, &flags)| flags & mask != 0)
+                .map(|(shape, _)| (shape.points.as_slice(), shape.level))
+        })
+    }
+
     /// Both lists are queried with all required bits in their current flags.
     /// The signed floor offset belongs to the area.
     pub(crate) fn placement_outlines(
