@@ -29,6 +29,7 @@ mod created;
 pub use clocks::ClockPose;
 use clocks::{ClockBindings, PosedClock};
 pub(super) use created::CreatedPlacement;
+use created::Pose;
 mod gpu;
 mod materials;
 mod media;
@@ -204,9 +205,21 @@ struct Placement {
     position: Vec3,
     scale: f32,
     yaw: f32,
+    /// The rotation before the yaw of a model that does not stand upright.
+    tilt: Option<Quat>,
     transform: Instance,
     lod: Option<usize>,
     diffuse: Option<Tgi>,
+}
+
+/// The instance of a placement. A tilt rotates the model before its yaw;
+/// without one the instance is the plain upright transform.
+fn placement_instance(position: Vec3, scale: f32, yaw: f32, tilt: Option<Quat>) -> Instance {
+    let instance = Instance::new(position.to_array(), scale, yaw);
+    match tilt {
+        Some(tilt) => instance.with_tilt(tilt.to_array()),
+        None => instance,
+    }
 }
 
 enum CullVolume {
@@ -405,7 +418,7 @@ pub struct LotObjects {
     /// The trailing placements are the latest published catalog models.
     created_count: usize,
     authored_indices: BTreeMap<u64, usize>,
-    authored_poses: BTreeMap<usize, (Vec3, f32, u32, bool)>,
+    authored_poses: BTreeMap<usize, Pose>,
     models: BTreeMap<Tgi, Handle<ObjectModel>>,
     /// Requested replacements survive culling while the previous LOD remains bound.
     switching_lods: BTreeMap<u32, usize>,
@@ -779,7 +792,13 @@ impl LotObjects {
                 position,
                 scale: object.scale,
                 yaw: object.yaw,
-                transform: Instance::new(position.to_array(), object.scale, object.yaw),
+                tilt: object.tilt.map(Quat::from_array),
+                transform: placement_instance(
+                    position,
+                    object.scale,
+                    object.yaw,
+                    object.tilt.map(Quat::from_array),
+                ),
                 lod: None,
                 diffuse: None,
             }

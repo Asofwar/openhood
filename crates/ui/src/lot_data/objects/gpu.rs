@@ -1073,6 +1073,7 @@ mod tests {
             key: lot.objects[0].model.0,
             position: Vec3::new(5., 0., 5.),
             yaw: 0.,
+            tilt: None,
             level: lot.levels[0].id,
             in_room: false,
             allow_hiding: false,

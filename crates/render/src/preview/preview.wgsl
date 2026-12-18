@@ -29,6 +29,12 @@ fn rotate_y(v: vec3<f32>, sin_cos: vec2<f32>) -> vec3<f32> {
     return vec3(sin_cos.y * v.x + sin_cos.x * v.z, v.y, sin_cos.y * v.z - sin_cos.x * v.x);
 }
 
+// Rotates by a unit quaternion (x, y, z, w). The identity returns v unchanged.
+fn tilt(v: vec3<f32>, q: vec4<f32>) -> vec3<f32> {
+    let t = 2.0 * cross(q.xyz, v);
+    return v + q.w * t + cross(q.xyz, t);
+}
+
 fn transform_vertex(
     position: vec3<f32>, normal: vec3<f32>, position_scale: vec4<f32>, sin_cos: vec2<f32>,
     uv: vec2<f32>, secondary_uv: vec2<f32>, billboard: vec2<f32>,
@@ -74,9 +80,12 @@ fn vertex(
     @location(3) position_scale: vec4<f32>, @location(4) sin_cos: vec2<f32>,
     @location(10) interior_light: vec4<f32>,
     @location(11) direct: vec3<f32>, @location(12) direction: vec3<f32>,
-    @location(13) waterline: f32,
+    @location(13) waterline: f32, @location(14) rotation: vec4<f32>,
 ) -> VertexOutput {
-    var output = transform_vertex(position, normal, position_scale, sin_cos, uv, uv, vec2(0.0, 0.3));
+    var output = transform_vertex(
+        tilt(position, rotation), tilt(normal, rotation), position_scale, sin_cos, uv, uv,
+        vec2(0.0, 0.3),
+    );
     output.waterline = waterline;
     if interior_light.w == 0.0 {
         output.interior_light = interior_light.rgb;
@@ -95,10 +104,11 @@ fn billboard_vertex(
     @location(5) primary_uv: vec4<f32>, @location(6) secondary_uv: vec4<f32>,
     @location(7) billboard: vec2<f32>, @location(10) interior_light: vec4<f32>,
     @location(11) direct: vec3<f32>, @location(12) direction: vec3<f32>,
+    @location(14) rotation: vec4<f32>,
 ) -> VertexOutput {
     var output = transform_vertex(
-        position,
-        normal,
+        tilt(position, rotation),
+        tilt(normal, rotation),
         position_scale,
         sin_cos,
         mix(primary_uv.xy, primary_uv.zw, uv),

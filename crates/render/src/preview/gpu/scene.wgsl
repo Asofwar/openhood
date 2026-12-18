@@ -259,10 +259,11 @@ fn shaded_scene(input: VertexOutput, @builtin(front_facing) front: bool) -> @loc
 fn interior_vertex(
     @location(0) position: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) uv: vec2<f32>,
     @location(3) position_scale: vec4<f32>, @location(4) sin_cos: vec2<f32>,
-    @location(9) lightmap_uv: vec2<f32>,
+    @location(9) lightmap_uv: vec2<f32>, @location(14) rotation: vec4<f32>,
 ) -> VertexOutput {
     return transform_vertex(
-        position, normal, position_scale, sin_cos, uv, lightmap_uv, vec2(0.0, 0.3),
+        tilt(position, rotation), tilt(normal, rotation), position_scale, sin_cos, uv,
+        lightmap_uv, vec2(0.0, 0.3),
     );
 }
 
@@ -303,9 +304,11 @@ struct FullBrightOutput {
 fn fullbright_vertex(
     @location(0) position: vec3<f32>, @location(2) uv: vec2<f32>,
     @location(3) position_scale: vec4<f32>, @location(4) sin_cos: vec2<f32>,
-    @location(8) tint: vec3<f32>,
+    @location(8) tint: vec3<f32>, @location(14) rotation: vec4<f32>,
 ) -> FullBrightOutput {
-    let vertex = transform_vertex(position, vec3(0.0), position_scale, sin_cos, uv, uv, vec2(0.0, 0.3));
+    let vertex = transform_vertex(
+        tilt(position, rotation), vec3(0.0), position_scale, sin_cos, uv, uv, vec2(0.0, 0.3),
+    );
     return FullBrightOutput(vertex.position, vertex.uv, tint);
 }
 
@@ -395,8 +398,12 @@ fn encode_terrain_fog(lit: vec3<f32>, weight: f32, water_depth: f32, bloom_alpha
 fn terrain_fog_vertex(
     @location(0) position: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) uv: vec2<f32>,
     @location(3) position_scale: vec4<f32>, @location(4) sin_cos: vec2<f32>,
+    @location(14) rotation: vec4<f32>,
 ) -> VertexOutput {
-    var output = transform_vertex(position, normal, position_scale, sin_cos, uv, uv, vec2(0.0, 0.3));
+    var output = transform_vertex(
+        tilt(position, rotation), tilt(normal, rotation), position_scale, sin_cos, uv, uv,
+        vec2(0.0, 0.3),
+    );
     output.terrain_fog = terrain_fog_weight(distance(sunlight.camera_eye.xyz, output.world));
     output.terrain_water_depth = terrain_water_depth(output.world.y);
     return output;
@@ -445,8 +452,12 @@ struct WorldPaint {
 fn terrain_vertex(
     @location(0) position: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) uv: vec2<f32>,
     @location(3) position_scale: vec4<f32>, @location(4) sin_cos: vec2<f32>,
+    @location(14) rotation: vec4<f32>,
 ) -> VertexOutput {
-    var output = transform_vertex(position, normal, position_scale, sin_cos, uv, uv, vec2(0.0, 0.3));
+    var output = transform_vertex(
+        tilt(position, rotation), tilt(normal, rotation), position_scale, sin_cos, uv, uv,
+        vec2(0.0, 0.3),
+    );
     let eye_distance = distance(sunlight.camera_eye.xyz, output.world);
     output.far_light_weight = world_paint.light_params.x - eye_distance;
     output.terrain_fog = terrain_fog_weight(eye_distance);

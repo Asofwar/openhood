@@ -43,7 +43,7 @@ const COLOR: TextureFormat = TextureFormat::Rgba8Unorm;
 const DEPTH: TextureFormat = TextureFormat::Depth24Plus;
 const ATTRIBUTES: [VertexAttribute; 3] =
     vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2];
-const INSTANCE_ATTRIBUTES: [VertexAttribute; 6] = vertex_attr_array![3 => Float32x4, 4 => Float32x2, 10 => Float32x4, 11 => Float32x3, 12 => Float32x3, 13 => Float32];
+const INSTANCE_ATTRIBUTES: [VertexAttribute; 7] = vertex_attr_array![3 => Float32x4, 4 => Float32x2, 10 => Float32x4, 11 => Float32x3, 12 => Float32x3, 13 => Float32, 14 => Float32x4];
 const BILLBOARD_ATTRIBUTES: [VertexAttribute; 3] =
     vertex_attr_array![5 => Float32x4, 6 => Float32x4, 7 => Float32x2];
 const FULLBRIGHT_ATTRIBUTES: [VertexAttribute; 1] = vertex_attr_array![8 => Float32x3];
@@ -2392,8 +2392,8 @@ mod tests {
     fn billboard_inputs_keep_the_regular_transform_stream_unchanged() -> Result<()> {
         // The shared stream includes the pool clip plane. Only the two
         // atlas rectangles and blend/depth pair use the optional stream.
-        assert_eq!(InstanceBuffer::allocation_bytes(40, false)?, 2720);
-        assert_eq!(InstanceBuffer::allocation_bytes(40, true)?, 4320);
+        assert_eq!(InstanceBuffer::allocation_bytes(40, false)?, 3360);
+        assert_eq!(InstanceBuffer::allocation_bytes(40, true)?, 4960);
         let yaw = 0.4f32;
         let (sin, cos) = yaw.sin_cos();
         let mut instance = Instance::new([1.0, 2.0, 3.0], 4.0, yaw).with_object_light(
@@ -2409,7 +2409,8 @@ mod tests {
         assert_eq!(
             bytemuck::bytes_of(&instance.transform),
             bytemuck::bytes_of(&[
-                1., 2., 3., 4., sin, cos, 5., 6., 7., 1., 8., 9., 10., 11., 12., 13., 14.,
+                1., 2., 3., 4., sin, cos, 5., 6., 7., 1., 8., 9., 10., 11., 12., 13., 14., 0., 0.,
+                0., 1.,
             ]),
         );
         assert_eq!(
@@ -2439,7 +2440,7 @@ mod tests {
             let [_, transform, atlas] = vertex_layouts(billboards);
             check(
                 &transform.unwrap(),
-                68,
+                84,
                 &[
                     (3, 0, Float32x4),
                     (4, 16, Float32x2),
@@ -2447,6 +2448,7 @@ mod tests {
                     (11, 40, Float32x3),
                     (12, 52, Float32x3),
                     (13, 64, Float32),
+                    (14, 68, Float32x4),
                 ],
             );
             assert_eq!(atlas.is_some(), billboards);

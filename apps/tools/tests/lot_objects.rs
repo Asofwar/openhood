@@ -352,6 +352,7 @@ fn lot() -> LotSpec {
             model: AssetKey(key(types::MODL, 1)),
             position: [1. + 2. * (id % 6) as f32, 0., 1. + 2. * (id / 6) as f32],
             yaw: (id % 4) as f32 * std::f32::consts::FRAC_PI_2,
+            tilt: None,
             scale: 1.,
         })
         .collect();
@@ -367,6 +368,7 @@ fn lot() -> LotSpec {
             model: AssetKey(key(types::MODL, model)),
             position,
             yaw: 0.,
+            tilt: None,
             scale: 1.,
         });
     }

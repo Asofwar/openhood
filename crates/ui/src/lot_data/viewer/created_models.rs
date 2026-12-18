@@ -1,6 +1,6 @@
 //! Convert live scene nodes to the same coordinate space as the lot's saved objects.
 use anyhow::{ensure, Context, Result};
-use glam::{Mat3, Vec3};
+use glam::{Mat3, Quat, Vec3};
 use oh_dbpf::Tgi;
 use oh_render::preview::wgpu;
 
@@ -47,10 +47,10 @@ impl OpenLot {
                 })
                 .transpose()
                 .with_context(|| format!("meteor model {:016X}", node.guid))?;
-            let yaw = if meteor.is_some() {
-                basis.z_axis.x.atan2(basis.z_axis.z)
+            let (yaw, tilt) = if meteor.is_some() {
+                (basis.z_axis.x.atan2(basis.z_axis.z), None)
             } else {
-                instance_yaw(basis).with_context(|| format!("created model {:016X}", node.guid))?
+                instance_pose(basis).with_context(|| format!("created model {:016X}", node.guid))?
             };
             local.push(CreatedPlacement {
                 guid: node.guid,
@@ -58,6 +58,7 @@ impl OpenLot {
                 key: node.key,
                 position: Vec3::from_array(position),
                 yaw,
+                tilt,
                 level,
                 in_room: node.in_room,
                 allow_hiding: node.allow_hiding,
@@ -93,15 +94,25 @@ fn meteor_pose(data: [f32; 8], basis: Mat3, axis: Vec3) -> Result<(f32, Mat3)> {
     Ok((scale, rotated))
 }
 
-fn instance_yaw(basis: Mat3) -> Result<f32> {
-    // The shared object shader accepts the same upright transforms as installed::object_spec.
-    ensure!(basis.is_finite(), "invalid model basis");
-    let yaw = basis.z_axis.x.atan2(basis.z_axis.z);
+/// Splits a rigid rotation into the yaw of its forward axis and the tilt
+/// applied before it. An upright model has no tilt, so it keeps exactly the
+/// instance it had before tilts existed.
+fn instance_pose(basis: Mat3) -> Result<(f32, Option<Quat>)> {
     ensure!(
-        basis.abs_diff_eq(Mat3::from_rotation_y(yaw), 0.001),
-        "the lot instance stream requires an upright model"
+        basis.is_finite()
+            && (basis.transpose() * basis).abs_diff_eq(Mat3::IDENTITY, 0.001)
+            && basis.determinant() > 0.,
+        "the lot instance stream requires a rigid rotation"
     );
-    Ok(yaw)
+    let yaw = basis.z_axis.x.atan2(basis.z_axis.z);
+    let heading = Mat3::from_rotation_y(yaw);
+    if basis.abs_diff_eq(heading, 0.001) {
+        return Ok((yaw, None));
+    }
+    Ok((
+        yaw,
+        Some(Quat::from_mat3(&(heading.transpose() * basis)).normalize()),
+    ))
 }
 
 #[cfg(test)]
@@ -145,11 +156,23 @@ mod tests {
     fn world_heading_is_removed_before_yaw_reaches_the_instance() -> Result<()> {
         let lot = Mat3::from_rotation_y(1.3);
         let world = lot * Mat3::from_rotation_y(-0.7);
-        assert!((instance_yaw(lot.transpose() * world)? + 0.7).abs() < 1.0e-6);
-        assert!(instance_yaw(Mat3::from_rotation_x(0.6)).is_err());
+        let (yaw, tilt) = instance_pose(lot.transpose() * world)?;
+        assert!((yaw + 0.7).abs() < 1.0e-6);
+        assert_eq!(tilt, None);
+        // A lying model keeps its heading and carries the rest as a tilt.
+        let lying = Mat3::from_rotation_y(0.4) * Mat3::from_rotation_x(0.6);
+        let (yaw, tilt) = instance_pose(lying)?;
+        let tilt = tilt.context("a tilted model needs a tilt")?;
+        assert!((Mat3::from_rotation_y(yaw) * Mat3::from_quat(tilt)).abs_diff_eq(lying, 1e-5));
+        // Straight up or down along Z still decomposes.
+        let (yaw, tilt) = instance_pose(Mat3::from_rotation_x(std::f32::consts::FRAC_PI_2))?;
+        let tilt = tilt.context("a vertical model needs a tilt")?;
+        assert!((Mat3::from_rotation_y(yaw) * Mat3::from_quat(tilt))
+            .abs_diff_eq(Mat3::from_rotation_x(std::f32::consts::FRAC_PI_2), 1e-5));
         let scaled = Mat3::from_diagonal(Vec3::new(0.95, 1., 1. / 0.95));
-        assert!(instance_yaw(scaled).is_err());
-        assert!(instance_yaw(Mat3::ZERO).is_err());
+        assert!(instance_pose(scaled).is_err());
+        assert!(instance_pose(Mat3::from_diagonal(Vec3::new(-1., 1., 1.))).is_err());
+        assert!(instance_pose(Mat3::ZERO).is_err());
         Ok(())
     }
 

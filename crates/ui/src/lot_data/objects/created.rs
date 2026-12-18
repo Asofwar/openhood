@@ -1,7 +1,7 @@
 //! Created objects share the lot's catalog decoder, model leases and instance batches.
-use super::{BTreeMap, BTreeSet, Instance, LotObjects, Placement, Tgi, Vec3};
+use super::{placement_instance, BTreeMap, BTreeSet, Instance, LotObjects, Placement, Tgi, Vec3};
 use anyhow::{ensure, Context, Result};
-use glam::Mat3;
+use glam::{Mat3, Quat};
 
 #[derive(Clone, Copy, Debug)]
 pub(in crate::lot_data) struct CreatedPlacement {
@@ -10,22 +10,33 @@ pub(in crate::lot_data) struct CreatedPlacement {
     pub key: Tgi,
     pub position: Vec3,
     pub yaw: f32,
+    /// The rotation before the yaw of a model that does not stand upright.
+    pub tilt: Option<Quat>,
     pub level: u32,
     pub in_room: bool,
     pub allow_hiding: bool,
     pub meteor: Option<(f32, Mat3)>,
 }
 
+/// Position, yaw, tilt, level and room membership of a placement.
+pub(super) type Pose = (Vec3, f32, Option<Quat>, u32, bool);
+
 impl Placement {
-    fn set_pose(&mut self, (point, yaw, level, in_room): (Vec3, f32, u32, bool)) {
-        if (self.position, self.yaw, self.level, self.in_room) == (point, yaw, level, in_room) {
+    fn pose(&self) -> Pose {
+        (self.position, self.yaw, self.tilt, self.level, self.in_room)
+    }
+
+    fn set_pose(&mut self, pose: Pose) {
+        if self.pose() == pose {
             return;
         }
+        let (point, yaw, tilt, level, in_room) = pose;
         self.position = point;
         self.yaw = yaw;
+        self.tilt = tilt;
         self.level = level;
         self.in_room = in_room;
-        self.transform = Instance::new(point.to_array(), self.scale, yaw);
+        self.transform = placement_instance(point, self.scale, yaw, tilt);
         self.light_generation = None;
     }
 
@@ -35,7 +46,7 @@ impl Placement {
             self.transform =
                 Instance::meteor_shadow(self.position.to_array(), scale, basis.to_cols_array_2d());
         } else if self.transform.is_meteor_shadow() {
-            self.transform = Instance::new(self.position.to_array(), 1., self.yaw);
+            self.transform = placement_instance(self.position, 1., self.yaw, self.tilt);
         } else {
             return;
         }
@@ -64,11 +75,9 @@ impl LotObjects {
                 .filter(|&&i| i < authored)
             {
                 let p = &mut self.placements[index];
-                let origin = previous
-                    .remove(&index)
-                    .unwrap_or((p.position, p.yaw, p.level, p.in_room));
+                let origin = previous.remove(&index).unwrap_or_else(|| p.pose());
                 self.authored_poses.insert(index, origin);
-                p.set_pose((node.position, node.yaw, node.level, node.in_room));
+                p.set_pose((node.position, node.yaw, node.tilt, node.level, node.in_room));
             } else {
                 created.push(*node);
             }
@@ -92,6 +101,7 @@ impl LotObjects {
                         && p.key == node.key
                         && p.position == node.position
                         && p.yaw == node.yaw
+                        && p.tilt == node.tilt
                         && p.level == node.level
                         && p.in_room == node.in_room
                         && p.allow_hiding == node.allow_hiding
@@ -136,7 +146,8 @@ impl LotObjects {
                 position: node.position,
                 scale: 1.,
                 yaw: node.yaw,
-                transform: Instance::new(node.position.to_array(), 1., node.yaw),
+                tilt: node.tilt,
+                transform: placement_instance(node.position, 1., node.yaw, node.tilt),
                 lod,
                 diffuse: None,
             };
@@ -159,6 +170,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_tilted_created_model_keeps_its_tilt_and_an_upright_one_is_unchanged() -> Result<()> {
+        use glam::Quat;
+        let lot = crate::lot_data::demo::courtyard();
+        let mut objects = LotObjects::new(&lot, 50.)?;
+        let count = objects.placements.len();
+        let tilt = Quat::from_rotation_x(0.6);
+        let node = CreatedPlacement {
+            guid: 9,
+            handle: 4,
+            key: lot.objects[0].model.0,
+            position: Vec3::new(12., 2., 14.),
+            yaw: 0.6,
+            tilt: Some(tilt),
+            level: lot.levels[0].id,
+            in_room: false,
+            allow_hiding: false,
+            meteor: None,
+        };
+        let point = |objects: &LotObjects| {
+            Vec3::from_array(
+                objects.placements[count]
+                    .transform
+                    .transform_point([0., 1., 0.]),
+            )
+        };
+        assert_eq!(objects.set_created_models(&[node])?, count + 1);
+        let expected = node.position + Quat::from_rotation_y(0.6) * tilt * Vec3::Y;
+        assert!(point(&objects).abs_diff_eq(expected, 1e-5));
+        // Standing it up again replaces the instance with the plain upright one.
+        let upright = CreatedPlacement { tilt: None, ..node };
+        assert_eq!(objects.set_created_models(&[upright])?, count + 1);
+        let plain = Instance::new(node.position.to_array(), 1., 0.6);
+        assert_eq!(
+            point(&objects).to_array(),
+            plain.transform_point([0., 1., 0.])
+        );
+        Ok(())
+    }
+
+    #[test]
     fn a_preview_moves_one_saved_model_and_cancel_restores_its_pose() -> Result<()> {
         let lot = crate::lot_data::demo::courtyard();
         let mut objects = LotObjects::new(&lot, 50.)?;
@@ -171,6 +222,7 @@ mod tests {
             key: original.key,
             position: original.position + Vec3::X,
             yaw: original.yaw + 0.5,
+            tilt: None,
             level: original.level,
             in_room: original.in_room,
             allow_hiding: false,
@@ -194,6 +246,7 @@ mod tests {
             key: lot.objects[0].model.0,
             position: Vec3::new(12., 2., 14.),
             yaw: 0.6,
+            tilt: None,
             level: lot.levels[0].id,
             in_room: true,
             allow_hiding: false,
@@ -257,6 +310,7 @@ mod tests {
             key: lot.objects[0].model.0,
             position: Vec3::new(1., 2., 3.),
             yaw: 0.,
+            tilt: None,
             level: lot.levels[0].id,
             in_room: true,
             allow_hiding: true,

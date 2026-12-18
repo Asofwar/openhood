@@ -133,6 +133,7 @@ pub fn courtyard() -> LotSpec {
             model: AssetKey(key(types::MLOD, model)),
             position,
             yaw,
+            tilt: None,
             scale,
         })
     };

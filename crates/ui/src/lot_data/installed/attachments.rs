@@ -117,7 +117,8 @@ fn attach(
         scale.abs_diff_eq(Vec3::ONE, 0.001),
         "nonrigid attachment slot"
     );
-    let parent_rotation = Quat::from_rotation_y(parent.yaw);
+    let parent_rotation =
+        Quat::from_rotation_y(parent.yaw) * parent.tilt.map_or(Quat::IDENTITY, Quat::from_array);
     let rotation = parent_rotation * offset_rotation * child.rotation;
     let position = Vec3::from_array(parent.position)
         + parent_rotation * (offset_position + offset_rotation * child.position);

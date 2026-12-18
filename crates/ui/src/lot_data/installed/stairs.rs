@@ -388,6 +388,7 @@ impl Stairs {
                             model: AssetKey(link),
                             position: piece.position,
                             yaw: flight.yaw,
+                            tilt: None,
                             scale: 1.,
                         },
                         diffuse,
