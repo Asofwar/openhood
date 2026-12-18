@@ -688,9 +688,11 @@ fn a_runtime_joint_link_across_groups_stays_open() {
         chain_gap_of(0x51).as_deref(),
         Some("joint:0000000000000051@0000000000000063->0000000000000050@0000000000000039")
     );
-    // The body stays within the bone's reach, the local offset and the box
-    // centre's offset of the holder, so a far query answers.
+    // The body stays within the bone's reach, the root shift of an
+    // animation, the local offset, the link's lag and the box centre's
+    // offset of the holder: 1 + 2 + 2 + 0.02 + 0.5. A far query answers.
     assert_eq!(confirmed_near([770., 0., 760.]), Some(vec![]));
+    assert_eq!(confirmed_near([765.4, 0., 760.]), None);
     assert_eq!(confirmed_near([763.4, 0., 760.]), None);
 }
 

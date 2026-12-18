@@ -141,6 +141,14 @@ pub(super) fn resolve_bounds<E: Copy, K: PartialEq, R: AsRef<[u8]>, X>(
     oh_formats::objd::parse_vpxy_bounds(bytes.as_ref()).map_err(|_| BoundsFailure::Parse)
 }
 
+/// How far a child's record may lag its composed pose per link: a body moves
+/// only past the reinsert tolerance of 0.01 on some axis.
+pub(super) const LINK_LAG: f32 = 0.02;
+/// How far an animation may shift a rig's root from its rest place, as when
+/// a Sim sits or lies down. Added to a bone's reach in case the bone slot's
+/// matrix comes from the current frame rather than the rest pose.
+pub(super) const ROOT_SHIFT: f32 = 2.0;
+
 /// Upper bound of how far the bone with `hash` stands from its rig's root:
 /// the lengths of the rest translations along its chain, each scaled by the
 /// largest stretch of the bones above it. Rotations keep lengths, so any
@@ -434,15 +442,15 @@ pub(super) mod bridge {
         } else if parent.flags[1] != 0 {
             // The bone's frame comes from the parent's rig once; see Queries.md.
             let &(rig, _) = reader.animation_rigs.get(&parent.guid)?;
-            bone_reach(rig, parent.slot_hash)?
+            bone_reach(rig, parent.slot_hash)? + ROOT_SHIFT
         } else {
             let shown = distance(
                 state(reader, guid)?.position,
                 state(reader, parent.guid)?.position,
             );
-            return Some((parent.guid, shown));
+            return Some((parent.guid, shown + LINK_LAG));
         };
-        Some((parent.guid, frame + offset))
+        Some((parent.guid, frame + offset + LINK_LAG))
     }
 
     fn length(v: [f32; 3]) -> f32 {
