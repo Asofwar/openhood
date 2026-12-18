@@ -128,7 +128,10 @@ fn commit(reader: &mut Reader, frame: &mut Frame) {
                 // Play node is skipped. The line names the refusing check.
                 if let Some(change) = trace {
                     let known = reader.components.contains_key(&object);
-                    eprintln!("SACS_FAIL entry={REQUEST} object={object:016X} components={known} check={check} change={change}");
+                    eprintln!(
+                        "SACS_FAIL entry={REQUEST} object={object:016X} components={known} \
+                         check={check} change={change}"
+                    );
                 }
                 unsupported(reader, REQUEST);
             }

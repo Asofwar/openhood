@@ -99,6 +99,9 @@ pub(crate) struct SavedComponents {
     pub(super) transfer: Option<Box<super::inventory::Extras>>,
     /// Kept independently of the active outfit, including across save/load.
     pub(super) delayed_outfit: Option<Tgi>,
+    /// The catalog OBJK listed this object's components, so a missing
+    /// Animation is known. A saved object may have Animation without state.
+    pub(super) catalog: bool,
 }
 
 impl SavedComponents {
@@ -112,6 +115,7 @@ impl SavedComponents {
             tree: self.tree.clone(),
             transfer: self.transfer.clone(),
             sim_outfit: self.sim_outfit,
+            catalog: self.catalog,
             ..Self::created_object(self.animation.is_some())
         };
         if let Some(flags) = self.animation_flags() {
@@ -128,6 +132,19 @@ impl SavedComponents {
             animation: animation.then(AnimationTracks::default),
             ..Self::default()
         }
+    }
+
+    /// Components of an object the catalog factory built from its OBJK.
+    pub(super) fn from_catalog(animation: bool) -> Self {
+        Self {
+            catalog: true,
+            ..Self::created_object(animation)
+        }
+    }
+
+    /// Whether the object is known to have no Animation component.
+    pub(super) fn lacks_animation(&self) -> bool {
+        self.catalog && self.animation.is_none()
     }
 
     /// Creation properties only add flags to a receiving Animation component.
@@ -149,6 +166,14 @@ impl SavedComponents {
         }
     }
 
+    /// A Sim the catalog factory built from its OBJK.
+    pub(super) fn catalog_sim(outfit: Tgi, animation: bool) -> Self {
+        Self {
+            catalog: true,
+            ..Self::created_sim(outfit, animation)
+        }
+    }
+
     pub(crate) fn from_saved(object: &SavedWorldObject) -> Self {
         let animation_component = object.animation_rig.is_some()
             || object.animation_has_controllers
@@ -166,6 +191,8 @@ impl SavedComponents {
             }),
             sim_outfit: object.sim_component.then_some(object.sim_outfit),
             delayed_outfit: object.delayed_outfit,
+            // Saved state lists Animation only with a rig, controllers or tracks.
+            catalog: false,
             elevation: object.elevation,
             #[cfg(native_stubs)]
             rig_request: None,
@@ -1209,13 +1236,25 @@ mod tests {
             oh_world::native_objects::appearance::Appearance::from_catalog(false, false),
         )?
         .guid;
+        // A saved object can have Animation without saved animation state.
+        READERS
+            .lock()
+            .unwrap()
+            .active
+            .as_mut()
+            .unwrap()
+            .components
+            .insert(saved, SavedComponents::created_object(false));
+        let saved_clone = crate::saved_native_reader::object_clone::Preview::new(saved).unwrap();
+        let created_clone =
+            crate::saved_native_reader::object_clone::Preview::new(created).unwrap();
         let mut readers = READERS.lock().unwrap();
         let reader = readers.active.as_mut().unwrap();
         assert!(reader.lacks_animation(created));
-        reader
-            .components
-            .insert(saved, SavedComponents::created_object(false));
+        assert!(reader.lacks_animation(created_clone.guid()));
         assert!(!reader.lacks_animation(saved));
+        assert!(!reader.lacks_animation(saved_clone.guid()));
+        let clone_components = reader.components.get_mut(&saved_clone.guid()).unwrap();
         let play = TrackChange::Play {
             object: created,
             priority: 1,
@@ -1231,10 +1270,10 @@ mod tests {
                 mask: None,
             }),
         };
-        assert_eq!(
-            SavedComponents::created_object(false).apply_sacs(play),
-            Err("no_animation")
-        );
+        // Its Play node therefore still reaches the refusal.
+        assert_eq!(clone_components.apply_sacs(play), Err("no_animation"));
+        drop(readers);
+        drop((saved_clone, created_clone));
         Ok(())
     }
 

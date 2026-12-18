@@ -29,14 +29,12 @@ impl Scene for Reader {
         self.world.handle_for_guid(guid).is_some()
     }
 
-    /// Only a created object's components come from its catalog entry; a
-    /// saved object without saved animation state may still have the component.
+    /// Only components the catalog listed are known; a saved object, or a
+    /// clone of one, may have Animation without saved animation state.
     fn lacks_animation(&self, guid: u64) -> bool {
-        self.dynamic.contains_key(&guid)
-            && self
-                .components
-                .get(&guid)
-                .is_some_and(|components| !components.has_animation_component())
+        self.components
+            .get(&guid)
+            .is_some_and(|components| components.lacks_animation())
     }
 
     fn random(&mut self) -> f64 {
