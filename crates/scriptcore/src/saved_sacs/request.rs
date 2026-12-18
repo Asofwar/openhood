@@ -726,6 +726,21 @@ impl SavedDriver {
         }
     }
 
+    /// Reports a successful waiting request that no later event can end:
+    /// the driver has a queue, schedules no update and emitted no arrival
+    /// for `state`. A managed client that yields on it sleeps until reset.
+    #[cfg(any(native_stubs, test))]
+    pub(crate) fn silent_wait(&self, result: i32, state: u32, flags: u32, out: &Frame) -> bool {
+        result == 0
+            && flags & NO_WAIT == 0
+            && self.queue_valid()
+            && !self.needs_update()
+            && !out
+                .events
+                .iter()
+                .any(|event| event.key[1] == 11 || (event.key[1] == 3 && event.key[2] == state))
+    }
+
     /// Names a restored wait that no clip of this session can end.
     fn trace_restored_wait(&self, actor: u32, p: &Playback) {
         #[cfg(native_stubs)]
