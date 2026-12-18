@@ -2521,8 +2521,8 @@ fn stage_identified_object(
             steering_kind: steering.unwrap_or_default(),
             ..Default::default()
         },
-        // No component requires Lighting, so only the OBJK list creates
-        // it. A new component starts at full dimmer and an unset colour.
+        // The catalog factory decides Lighting (OBJK list or a LITE in the
+        // model). A new component starts at full dimmer and an unset colour.
         lighting_dimmer: (lighting == Some(true)).then_some(1.0),
         sacs: animation.sacs,
         audio: false,
