@@ -18,6 +18,18 @@ const SPECIES_MASK: u32 = 0xCF00;
 const ADULT: u32 = 0x20;
 const HUMAN: u32 = 0x100;
 const ROW_FIELDS_SIZE: usize = 108;
+const CHILD: u32 = 0x4;
+
+/// Rig instances the CAS service replaces before finding a rig's row: two
+/// paddleboat, three speedboat and one water scooter variants.
+const RIG_ALIASES: [(u64, u64); 6] = [
+    (0xb203_a38d_f358_5286, 0x6e85_9730_0ace_a018),
+    (0xea04_bf30_e14b_4b0c, 0x6e85_9730_0ace_a018),
+    (0x2704_0617_0b43_54f8, 0xfdc8_e28d_c93b_4e83),
+    (0x5b1e_434e_c562_1ffc, 0xfdc8_e28d_c93b_4e83),
+    (0x16a8_a48d_4719_8f1c, 0xfdc8_e28d_c93b_4e83),
+    (0x46dd_efef_c7d1_f817, 0x05a9_4e17_7b11_d430),
+];
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -161,6 +173,8 @@ pub struct DynamicAvoidanceDefinitions(BTreeMap<u32, SpeciesRow>);
 
 struct SpeciesRow {
     rig: Option<Tgi>,
+    /// Resources disagree on the rig, so the row may name either.
+    rig_conflict: bool,
     rect: Option<[f32; 4]>,
     steering: Option<[f32; 3]>,
     sides: Option<[f32; 4]>,
@@ -256,6 +270,7 @@ impl DynamicAvoidanceDefinitions {
                     .and_modify(|previous: &mut SpeciesRow| {
                         if previous.rig != rig {
                             previous.rig = None;
+                            previous.rig_conflict = true;
                         }
                         merge(&mut previous.rect, rect);
                         merge(&mut previous.steering, steering);
@@ -263,6 +278,7 @@ impl DynamicAvoidanceDefinitions {
                     })
                     .or_insert(SpeciesRow {
                         rig,
+                        rig_conflict: false,
                         rect: Some(rect),
                         steering: Some(steering),
                         sides: Some(sides),
@@ -287,6 +303,47 @@ impl DynamicAvoidanceDefinitions {
         self.selected(flags)
             .or_else(|| self.selected(flags & AGE_MASK))?
             .rig
+    }
+
+    /// The age and species flags a Steering component of a Sim takes from its
+    /// rig: the key of the row naming that rig, or 0 when no row does.
+    ///
+    /// The original returns the first such row in its hash table. Rows sharing
+    /// a rig are interchangeable when they agree on species, on being a child
+    /// and on every dimension steering reads; otherwise, or when a row's rig
+    /// depends on mount order, the result is `None`.
+    pub fn rig_flags(&self, rig: Tgi) -> Option<u32> {
+        let rig = Tgi {
+            instance: RIG_ALIASES
+                .iter()
+                .find(|(from, _)| *from == rig.instance)
+                .map_or(rig.instance, |&(_, to)| to),
+            ..rig
+        };
+        let traits = |key: u32, row: &SpeciesRow| {
+            (
+                key & SPECIES_MASK,
+                key & AGE_MASK == CHILD,
+                row.rect.map(|v| v.map(f32::to_bits)),
+                row.steering.map(|v| v.map(f32::to_bits)),
+                row.sides.map(|v| v.map(f32::to_bits)),
+            )
+        };
+        let mut found: Option<(u32, _)> = None;
+        for (&key, row) in &self.0 {
+            if row.rig_conflict {
+                return None;
+            }
+            if row.rig != Some(rig) {
+                continue;
+            }
+            match &found {
+                None => found = Some((key, traits(key, row))),
+                Some((_, first)) if *first == traits(key, row) => {}
+                Some(_) => return None,
+            }
+        }
+        Some(found.map_or(0, |(key, _)| key))
     }
 
     /// Returns the two consecutive foot boundary Vector2 values in the native Rect layout.
@@ -362,6 +419,65 @@ mod tests {
         assert_eq!(both.outfit_rig(0x2110), None);
         assert_eq!(both.rig(0), Some(rig));
         assert_eq!(both.rect(0x2110), all.rect(0x2110));
+    }
+
+    /// Like [`fixture`], with a rig name per row.
+    fn named(rows: &[(u32, &str, [f32; 5])]) -> Vec<u8> {
+        let plain = fixture(
+            &rows
+                .iter()
+                .map(|&(key, _, row)| (key, row))
+                .collect::<Vec<_>>(),
+        );
+        let stride = 4 + b"\x03rig\x04pose".len() + ROW_FIELDS_SIZE;
+        let mut bytes = plain[..8].to_vec();
+        for (row, &(_, name, _)) in plain[8..].chunks(stride).zip(rows) {
+            bytes.extend(&row[..4]);
+            bytes.push(name.len() as u8);
+            bytes.extend(name.as_bytes());
+            bytes.extend(&row[8..]);
+        }
+        bytes
+    }
+
+    #[test]
+    fn a_rig_names_the_row_its_steering_reads() {
+        let human = [0.25, 0.25, 0.25, 0.25];
+        let table = named(&[
+            (0x120, "aurig", [0.25, 0.25, 0.25, 0.25, 1.8]),
+            (0x108, "aurig", [0.25, 0.25, 0.25, 0.25, 1.4]),
+            (0x104, "curig", [0.25, 0.25, 0.25, 0.25, 1.1]),
+            (0x420, "adrig", [0.175, 0.5, 0.175, 0.65, 0.8]),
+            (0x440, "adrig", [0.175, 0.5, 0.175, 0.6, 0.5]),
+            (0x320, "acrig", [0.1, 0.225, 0.1, 0.325, 0.5]),
+            (0x720, "acrig", [0.1, 0.225, 0.1, 0.325, 0.4]),
+            (0xc20, "paddleboat_rig", [1.1, 1.9, 1.1, 1.8, 1.]),
+        ]);
+        let all = DynamicAvoidanceDefinitions::read([table.as_slice()]).unwrap();
+        let rig = |name: &str| rig_key(name.as_bytes()).unwrap();
+        // Ages sharing a rig differ only in height, which steering never reads.
+        assert_eq!(all.sides(0x108), Some(human));
+        assert_eq!(all.rig_flags(rig("aurig")), Some(0x108));
+        assert_eq!(all.rig_flags(rig("curig")), Some(0x104));
+        // Which of two different rows the original finds first is not established.
+        assert_eq!(all.rig_flags(rig("adrig")), None);
+        assert_eq!(all.rig_flags(rig("acrig")), None);
+        // A rig without a row gives no flags at all.
+        assert_eq!(all.rig_flags(rig("unknown")), Some(0));
+        let alias = Tgi {
+            instance: 0xb203_a38d_f358_5286,
+            ..rig("paddleboat_rig")
+        };
+        assert_eq!(all.rig_flags(alias), Some(0xc20));
+        let other_type = Tgi {
+            type_id: 0,
+            ..rig("aurig")
+        };
+        assert_eq!(all.rig_flags(other_type), Some(0));
+        // A row whose rig depends on mount order might name any rig.
+        let renamed = named(&[(0x120, "other", [0.25, 0.25, 0.25, 0.25, 1.8])]);
+        let both = DynamicAvoidanceDefinitions::read([table.as_slice(), &renamed]).unwrap();
+        assert_eq!(both.rig_flags(rig("curig")), None);
     }
 
     #[test]

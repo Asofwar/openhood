@@ -5669,10 +5669,11 @@ enum SavedSpatialShape {
 #[cfg(native_stubs)]
 static SAVED_SIM_FLAGS: Mutex<Option<HashMap<u64, Option<u32>>>> = Mutex::new(None);
 
-/// Sims created without their outfit: the species the original steers them
-/// as is not established, so steering refuses them.
+/// Steering flags of Sims created without their outfit, which the Steering
+/// component reads from the rig; `None` when the rows naming that rig
+/// disagree and the original's choice among them is not established.
 #[cfg(native_stubs)]
-static UNREAD_SIM_FLAGS: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
+static RIG_STEERING_FLAGS: Mutex<BTreeMap<u64, Option<u32>>> = Mutex::new(BTreeMap::new());
 
 /// Records the CAS flags of the saved Sims of the world being loaded.
 #[cfg(native_stubs)]
@@ -5680,52 +5681,69 @@ pub(crate) fn set_saved_sim_flags(flags: HashMap<u64, Option<u32>>) {
     if let Ok(mut saved) = SAVED_SIM_FLAGS.lock() {
         *saved = Some(flags);
     }
-    UNREAD_SIM_FLAGS
+    RIG_STEERING_FLAGS
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .clear();
 }
 
 /// A Sim created during play reads its flags from the outfit it was built
-/// with, like a saved Sim; `None` forgets the Sim.
+/// with, like a saved Sim; `None` is a Sim without an outfit.
 #[cfg(native_stubs)]
 fn set_sim_flags(guid: u64, flags: Option<u32>) {
-    UNREAD_SIM_FLAGS
+    forget_sim_flags(guid);
+    if let Ok(mut saved) = SAVED_SIM_FLAGS.lock() {
+        saved.get_or_insert_with(HashMap::new).insert(guid, flags);
+    }
+}
+
+/// A created Sim without an outfit, steered with the flags of its rig.
+#[cfg(native_stubs)]
+fn set_outfitless_sim_flags(guid: u64, steering: Option<u32>) {
+    set_sim_flags(guid, None);
+    RIG_STEERING_FLAGS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(guid, steering);
+}
+
+#[cfg(native_stubs)]
+fn forget_sim_flags(guid: u64) {
+    RIG_STEERING_FLAGS
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .remove(&guid);
     if let Ok(mut saved) = SAVED_SIM_FLAGS.lock() {
-        let all = saved.get_or_insert_with(HashMap::new);
-        match flags {
-            Some(flags) => all.insert(guid, Some(flags)),
-            None => all.remove(&guid),
-        };
+        if let Some(all) = saved.as_mut() {
+            all.remove(&guid);
+        }
     }
-}
-
-/// A created Sim without an outfit; [`set_sim_flags`] with `None` forgets it.
-#[cfg(native_stubs)]
-fn set_unread_sim_flags(guid: u64) {
-    set_sim_flags(guid, None);
-    UNREAD_SIM_FLAGS
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .insert(guid);
 }
 
 /// Read the staged age, gender and species without reacquiring the reader lock.
 #[cfg(native_stubs)]
 pub(crate) fn steering_flags(guid: u64) -> Result<u32, crate::route_plan::Unsupported> {
-    if UNREAD_SIM_FLAGS
+    let rig = RIG_STEERING_FLAGS
         .lock()
         .map_err(|_| crate::route_plan::Unsupported)?
-        .contains(&guid)
-    {
-        if std::env::var_os("OPENHOOD_ROUTE_TRACE").is_some() {
-            eprintln!("ROUTE_FAIL stage=steering reason=unread_outfit guid={guid:016X}");
+        .get(&guid)
+        .copied();
+    match rig {
+        Some(Some(flags)) => return Ok(flags),
+        Some(None) => {
+            if std::env::var_os("OPENHOOD_ROUTE_TRACE").is_some() {
+                eprintln!("ROUTE_FAIL stage=steering reason=shared_rig guid={guid:016X}");
+            }
+            return Err(crate::route_plan::Unsupported);
         }
-        return Err(crate::route_plan::Unsupported);
+        None => {}
     }
+    outfit_sim_flags(guid)
+}
+
+/// The age, gender and species of the outfit a Sim component names; 0 without one.
+#[cfg(native_stubs)]
+fn outfit_sim_flags(guid: u64) -> Result<u32, crate::route_plan::Unsupported> {
     let saved = SAVED_SIM_FLAGS
         .lock()
         .map_err(|_| crate::route_plan::Unsupported)?;
@@ -5740,7 +5758,7 @@ pub(crate) fn steering_flags(guid: u64) -> Result<u32, crate::route_plan::Unsupp
 pub(crate) fn steering_sides(
     guid: u64,
 ) -> Result<Option<[f32; 4]>, crate::route_plan::Unsupported> {
-    let flags = steering_flags(guid)?;
+    let flags = outfit_sim_flags(guid)?;
     if oh_formats::species_definitions::is_human(flags) {
         return Ok(None);
     }
@@ -5779,17 +5797,10 @@ fn shape_for_flags(flags: Option<u32>) -> Option<SavedSpatialShape> {
         .map(SavedSpatialShape::Species)
 }
 
-/// The body of a saved Sim chosen from its outfit, when the world staged it.
-/// A created Sim without an outfit has no known body.
+/// The body of a saved or created Sim chosen from its outfit, when the
+/// world staged it; a Sim without an outfit gets the human capsule.
 #[cfg(native_stubs)]
 fn saved_sim_shape(guid: u64) -> Option<Option<SavedSpatialShape>> {
-    if UNREAD_SIM_FLAGS
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .contains(&guid)
-    {
-        return Some(None);
-    }
     let saved = SAVED_SIM_FLAGS.lock().ok()?;
     let flags = *saved.as_ref()?.get(&guid)?;
     Some(shape_for_flags(flags))
