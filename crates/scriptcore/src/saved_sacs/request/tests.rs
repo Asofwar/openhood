@@ -442,32 +442,46 @@ impl props::Scene for NoProps {
 }
 
 #[test]
-fn a_prop_absent_from_the_install_leaves_its_role_vacant_and_the_pass_goes_on() {
+fn a_prop_whose_resource_is_not_found_is_refused_by_name_and_binds_nothing() {
     let mut driver = fixture();
-    let mut on_prop = playback(Some(11), &[]);
-    if let Action::Animate { actor, .. } = &mut on_prop {
-        *actor = Some(23);
-    }
+    let resource = Tgi {
+        type_id: 0x139f_7591,
+        group: 0,
+        instance: 5,
+    };
     let prop = Action::Prop {
         actor: Some(23),
         parameter: None,
-        resource: Tgi {
-            type_id: 0x139f_7591,
-            group: 0,
-            instance: 5,
-        },
-        links: vec![1],
+        resource,
+        links: vec![],
     };
-    let mut branch = state(0, &[3], vec![prop, on_prop, Action::Next(3)]);
-    branch.roots = vec![0, 2];
+    let mut branch = state(0, &[3], vec![prop, Action::Next(3)]);
+    branch.roots = vec![0, 1];
     let mut changes = Vec::new();
     assert_eq!(
         driver.decide_in(22, &branch, &mut changes, &mut NoProps),
-        Ok(Some(3))
+        Err((
+            Some(0),
+            Check::PropAbsent {
+                actor: 23,
+                resource
+            }
+        ))
     );
-    assert!(changes.is_empty());
     assert!(!driver.bindings.contains_key(&23));
     assert!(driver.owned_props.is_empty());
+    assert_eq!(
+        Check::PropAbsent {
+            actor: 23,
+            resource
+        }
+        .to_string(),
+        "Prop.resource_absent role=00000017 resource=139F7591:00000000:0000000000000005"
+    );
+    assert_eq!(
+        Check::NextState(0x63).to_string(),
+        "SNSN.undeclared_state next=00000063"
+    );
 }
 
 #[test]
@@ -780,6 +794,8 @@ fn installed_playback_roots_select_their_linked_actions_on_entry() -> Result<()>
         .filter(|entry| entry.tgi.type_id == sacs::GRAPH_TYPE)
     {
         let graph = Arc::new(sacs::parse_graph_definitions(&package.read(entry)?)?);
+        // Every declared state of the install has a readable decision graph.
+        assert_eq!(graph.transitions.len(), graph.states.len(), "{}", entry.tgi);
         let driver = SavedDriver::new_runtime(entry.tgi, Arc::clone(&graph), -2);
         for state in graph.transitions.values() {
             let selected = driver.select_actions(state, &mut || 0.5);

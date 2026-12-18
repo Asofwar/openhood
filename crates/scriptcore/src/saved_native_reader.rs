@@ -355,6 +355,9 @@ pub(crate) struct Reader {
     /// reservation has no pending report at the next frame.
     #[cfg(native_stubs)]
     scene_entries: BTreeMap<(u64, &'static str), bool>,
+    /// The call that created each JAZZ prop whose scene entry is pending.
+    #[cfg(native_stubs)]
+    prop_origins: BTreeMap<u64, sacs::Origin>,
     /// Dynamic objects added to an object manager so far.
     #[cfg(native_stubs)]
     manager_adds: u64,
@@ -896,6 +899,8 @@ impl SavedNativeReader {
             unmanaged: BTreeMap::new(),
             #[cfg(native_stubs)]
             scene_entries: BTreeMap::new(),
+            #[cfg(native_stubs)]
+            prop_origins: BTreeMap::new(),
             #[cfg(native_stubs)]
             manager_adds: 0,
             #[cfg(native_stubs)]
@@ -2919,7 +2924,10 @@ fn release_sacs_drivers(reader: &mut Reader, guid: u64) {
     for &ordinal in &saved {
         if let Some(Some(SavedPayload::Driver(driver))) = reader.payloads.get_mut(ordinal as usize)
         {
-            props.extend(driver.take_props());
+            // A restored driver has no handle of its own here.
+            let graph = Some(driver.graph_key());
+            let origin = sacs::Origin::detached("host_destroyed", 0, graph);
+            props.push((origin, driver.take_props().collect::<Vec<_>>()));
         }
     }
     let released =
@@ -2935,13 +2943,15 @@ fn release_sacs_drivers(reader: &mut Reader, guid: u64) {
         let hosted = hosts.get(handle) == Some(&guid);
         if hosted {
             hosts.remove(handle);
-            props.extend(driver.take_props());
+            let graph = Some(driver.graph_key());
+            let origin = sacs::Origin::detached("host_destroyed", *handle, graph);
+            props.push((origin, driver.take_props().collect::<Vec<_>>()));
         }
         !hosted
     });
-    // Every driver hosted by the object is gone; the line names the prop.
-    let origin = sacs::Origin::detached("host_destroyed", 0, None);
-    sacs::props::retire(reader, props, &origin);
+    for (origin, props) in props {
+        sacs::props::retire(reader, props, &origin);
+    }
 }
 
 #[cfg(any(native_stubs, test))]
@@ -3967,8 +3977,9 @@ fn report_unmanaged(reader: &mut Reader) {
     for (&(guid, native), reported) in &mut reader.scene_entries {
         if !*reported {
             *reported = true;
+            let prop = reader.prop_origins.remove(&guid);
             if sacs::query_trace() {
-                eprintln!("{}", sacs::scene_entry_line(native, guid));
+                eprintln!("{}", sacs::scene_entry_line(native, guid, prop.as_ref()));
             }
             let count = reader.unimplemented.entry(native).or_default();
             *count = count.saturating_add(1);

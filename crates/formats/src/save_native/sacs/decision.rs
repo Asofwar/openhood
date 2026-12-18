@@ -12,7 +12,9 @@ const SELECT_TYPE: u32 = 0x02ee_db92;
 const RANDOM_TYPE: u32 = 0x02ee_db70;
 const SENTINEL: u32 = 0xdead_beef;
 const NAMED_CLIP: u32 = 0x02d5_df12;
-/// A longer table makes the original node play nothing.
+/// A longer table makes the original node play nothing while the rest of
+/// its state still runs. Here the whole state stays unread, which is the
+/// stricter refusal; no installed node comes near the limit.
 const MAX_IK_SLOTS: usize = 26;
 
 /// A clip can be fixed at authoring time or named by the current driver.

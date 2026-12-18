@@ -89,6 +89,8 @@ pub(crate) enum Check {
     PlanLimit,
     /// `Prop` could not create its object.
     PropCreate { actor: u32, resource: Tgi },
+    /// `Prop` names a resource the lookup does not find.
+    PropAbsent { actor: u32, resource: Tgi },
     /// `Play` or `Stop` names a role the graph does not declare.
     Actor { play: bool, actor: u32 },
     /// `Play` has a non-finite speed.
@@ -105,22 +107,31 @@ impl std::fmt::Display for Check {
             Self::EntryEvent => f.write_str("entry.event_filter"),
             Self::EntryObject => f.write_str("entry.actor_object"),
             Self::NodeMissing => f.write_str("node.missing"),
-            Self::NextState(state) => write!(f, "SNSN.undeclared_state={state:08X}"),
-            Self::SelectParameter(name) => write!(f, "SoPn.undeclared_parameter={name:08X}"),
+            Self::NextState(state) => write!(f, "SNSN.undeclared_state next={state:08X}"),
+            Self::SelectParameter(name) => {
+                write!(f, "SoPn.undeclared_parameter parameter={name:08X}")
+            }
             Self::RandomWeight => f.write_str("Rand.weight"),
             Self::RandomChoice => f.write_str("Rand.no_choice"),
             Self::PlanLimit => f.write_str("plan.revisit_limit"),
-            Self::PropCreate { actor, resource } => write!(
+            Self::PropCreate { actor, resource } | Self::PropAbsent { actor, resource } => write!(
                 f,
-                "Prop.create role={actor:08X} resource={:08X}:{:08X}:{:016X}",
-                resource.type_id, resource.group, resource.instance
+                "Prop.{} role={actor:08X} resource={:08X}:{:08X}:{:016X}",
+                if matches!(self, Self::PropCreate { .. }) {
+                    "create"
+                } else {
+                    "resource_absent"
+                },
+                resource.type_id,
+                resource.group,
+                resource.instance
             ),
             Self::Actor { play, actor } => write!(
                 f,
-                "{}.undeclared_actor={actor:08X}",
+                "{}.undeclared_actor role={actor:08X}",
                 if play { "Play" } else { "Stop" }
             ),
-            Self::Speed(bits) => write!(f, "Play.speed={bits:08X}"),
+            Self::Speed(bits) => write!(f, "Play.speed bits={bits:08X}"),
             Self::Clip { actor, check } => write!(f, "Play.{check} role={actor:08X}"),
         }
     }
@@ -1037,12 +1048,16 @@ impl SavedDriver {
                     ..
                 } => {
                     if let Some(actor) = actor.filter(|&actor| self.can_control(owner, actor)) {
+                        let resource = *resource;
                         props
-                            .bind(self, owner, actor, *parameter, *resource)
-                            .ok_or(refuse(Check::PropCreate {
-                                actor,
-                                resource: *resource,
-                            }))?;
+                            .bind(self, owner, actor, *parameter, resource)
+                            .map_err(|outcome| {
+                                refuse(if outcome == props::PropOutcome::Absent {
+                                    Check::PropAbsent { actor, resource }
+                                } else {
+                                    Check::PropCreate { actor, resource }
+                                })
+                            })?;
                     }
                 }
                 Action::Mirror { actor, enabled, .. } => {

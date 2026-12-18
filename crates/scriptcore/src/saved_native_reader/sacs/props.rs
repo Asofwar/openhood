@@ -62,10 +62,8 @@ impl Scene for DriverScene<'_> {
         let origin = self.origin.step("create_prop");
         let created = (|| {
             let key = object_key(key, name).context("unsupported prop resource type")?;
+            // The driver names this refusal `Prop.resource_absent`.
             let Some(data) = object_factory::saved_or_catalog(key)? else {
-                if super::query_trace() {
-                    eprintln!("{}", super::absent_prop_line(&origin, key));
-                }
                 return Ok(PropOutcome::Absent);
             };
             create(self.reader, owner, key, &data, &origin).map(PropOutcome::Created)
@@ -82,6 +80,7 @@ impl Scene for DriverScene<'_> {
 }
 
 fn retire_prop(reader: &mut Reader, guid: u64, origin: &Origin) {
+    reader.prop_origins.remove(&guid);
     if reader.dynamic.contains_key(&guid) {
         // The destroyer already printed and counted its own cause.
         if destroy_dynamic_in(reader, guid).is_none() {
@@ -156,6 +155,10 @@ fn create(reader: &mut Reader, owner: u64, key: Tgi, data: &[u8], origin: &Origi
         // A fresh object has no pending sounds from a prior scene exit.
         let pending = scene_entry::enter(reader, guid, super::REQUEST);
         debug_assert!(pending.is_empty());
+        // An entry no receiver took is counted at the frame boundary.
+        if reader.scene_entries.contains_key(&(guid, super::REQUEST)) {
+            reader.prop_origins.insert(guid, *origin);
+        }
         Ok(guid)
     })();
     if registered.is_err() {

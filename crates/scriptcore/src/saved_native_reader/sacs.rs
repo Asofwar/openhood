@@ -87,6 +87,8 @@ fn unsupported(reader: &mut Reader, entry: &'static str) {
 #[derive(Clone, Copy)]
 pub(super) struct Origin {
     path: &'static str,
+    /// The step of the call that refused, empty for the call itself.
+    step: &'static str,
     graph: Option<Tgi>,
     handle: u32,
     actor: u32,
@@ -104,6 +106,7 @@ impl Origin {
     pub(super) fn detached(path: &'static str, handle: u32, graph: Option<Tgi>) -> Self {
         Self {
             path,
+            step: "",
             graph,
             handle,
             actor: 0,
@@ -117,9 +120,9 @@ impl Origin {
         self
     }
 
-    /// The same driver on a later step of the same call.
-    pub(super) fn step(mut self, path: &'static str) -> Self {
-        self.path = path;
+    /// The same call at one of its steps; the call path is kept.
+    pub(super) fn step(mut self, step: &'static str) -> Self {
+        self.step = step;
         self
     }
 }
@@ -136,10 +139,11 @@ fn fail_line(entry: &str, origin: &Origin, detail: std::fmt::Arguments<'_>) -> S
             )
         },
     );
+    let dot = if origin.step.is_empty() { "" } else { "." };
     format!(
-        "SACS_FAIL entry={entry} path={} graph={graph} handle={:08X} req_actor={:08X} \
+        "SACS_FAIL entry={entry} path={}{dot}{} graph={graph} handle={:08X} req_actor={:08X} \
          req_state={:08X} req_flags={:08X} {detail}",
-        origin.path, origin.handle, origin.actor, origin.state, origin.flags
+        origin.path, origin.step, origin.handle, origin.actor, origin.state, origin.flags
     )
 }
 
@@ -157,30 +161,16 @@ pub(super) fn refuse(
     unsupported(reader, entry);
 }
 
-/// Not a refusal: the pass continues with the role left as it was.
-#[cfg(any(native_stubs, test))]
-fn absent_prop_line(origin: &Origin, key: Tgi) -> String {
-    fail_line(
-        REQUEST,
-        origin,
-        format_args!(
-            "check=none resource={:08X}:{:08X}:{:016X}",
-            key.type_id, key.group, key.instance
-        ),
-    )
-    .replacen("SACS_FAIL", "SACS_PROP_ABSENT", 1)
-}
-
 /// A scene receiver that never took the entry of a surviving object is
 /// counted at the frame boundary under the native that created the object.
+/// A JAZZ prop is named with the call that created it.
 #[cfg(any(native_stubs, test))]
-pub(super) fn scene_entry_line(entry: &str, guid: u64) -> String {
-    let tag = if entry == REQUEST {
-        "SACS_FAIL"
-    } else {
-        "SCENE_ENTRY_FAIL"
-    };
-    format!("{tag} entry={entry} path=scene_entry object={guid:016X} check=entry_not_delivered")
+pub(super) fn scene_entry_line(entry: &str, guid: u64, prop: Option<&Origin>) -> String {
+    let detail = format!("object={guid:016X} check=entry_not_delivered");
+    match prop {
+        Some(origin) => fail_line(entry, &origin.step("scene_entry"), format_args!("{detail}")),
+        None => format!("SCENE_ENTRY_FAIL entry={entry} path=scene_entry {detail}"),
+    }
 }
 
 fn refuse_steps(reader: &mut Reader, entry: &'static str, origin: &Origin, steps: &[Refusal]) {
@@ -366,7 +356,7 @@ pub(crate) fn request_state(
         }
         let scheduled = item.needs_update();
         if scheduled && flags & ENSURE_ANIMATION != 0 {
-            advance_now(reader, handle, &mut frame, &origin.step("request.advance"));
+            advance_now(reader, handle, &mut frame, &origin.step("advance"));
         } else if scheduled {
             schedule(reader, handle);
         }
@@ -522,6 +512,7 @@ mod tests {
     fn a_refusal_line_names_the_entry_path_driver_and_request() {
         let origin = Origin {
             path: "update",
+            step: "",
             graph: Some(Tgi {
                 type_id: 0x02d5_df13,
                 group: 0,
@@ -543,46 +534,29 @@ mod tests {
             ..origin
         }
         .request(0x050c_5d67, 0xc7ca_73ea, 0x1c0)
-        .step("request.advance");
+        .step("advance");
         assert_eq!(
             fail_line(SACS_ENTER_STATE, &request, format_args!("x")),
             format!(
-                "SACS_FAIL entry={SACS_ENTER_STATE} path=request.advance graph=none \
+                "SACS_FAIL entry={SACS_ENTER_STATE} path=update.advance graph=none \
                  handle=20000047 req_actor=050C5D67 req_state=C7CA73EA req_flags=000001C0 x"
             )
         );
     }
 
     #[test]
-    fn an_absent_prop_is_traced_without_a_refusal_tag() {
-        let origin = Origin {
-            path: "create_prop",
-            graph: None,
-            handle: 7,
-            actor: 1,
-            state: 2,
-            flags: 3,
-        };
-        let key = Tgi {
-            type_id: 0x02dc_343f,
-            group: 0,
-            instance: 0x3a7,
-        };
+    fn an_undelivered_scene_entry_names_the_call_that_created_a_jazz_prop() {
+        let origin = Origin::detached("update", 7, None).step("create_prop");
         assert_eq!(
-            absent_prop_line(&origin, key),
-            "SACS_PROP_ABSENT entry=SACS_RequestStateImpl path=create_prop graph=none \
-             handle=00000007 req_actor=00000001 req_state=00000002 req_flags=00000003 \
-             check=none resource=02DC343F:00000000:00000000000003A7"
-        );
-    }
-
-    #[test]
-    fn an_undelivered_scene_entry_is_a_sacs_refusal_only_for_a_jazz_prop() {
-        assert_eq!(
-            scene_entry_line(REQUEST, 0xf000_0000_0000_6e10),
-            "SACS_FAIL entry=SACS_RequestStateImpl path=scene_entry \
+            scene_entry_line(REQUEST, 0xf000_0000_0000_6e10, Some(&origin)),
+            "SACS_FAIL entry=SACS_RequestStateImpl path=update.scene_entry graph=none \
+             handle=00000007 req_actor=00000000 req_state=00000000 req_flags=00000000 \
              object=F000000000006E10 check=entry_not_delivered"
         );
-        assert!(scene_entry_line("Other", 1).starts_with("SCENE_ENTRY_FAIL entry=Other "));
+        assert_eq!(
+            scene_entry_line("Other", 1, None),
+            "SCENE_ENTRY_FAIL entry=Other path=scene_entry object=0000000000000001 \
+             check=entry_not_delivered"
+        );
     }
 }
