@@ -582,7 +582,10 @@ impl SavedDriver {
     ) -> bool {
         let flags = p.destination.map_or(NORMAL, |r| r.flags);
         let graph = Arc::clone(&self.graph);
-        if p.playing && !p.tracks.is_empty() {
+        // A restored actor can carry the playing word without any clip of
+        // this session behind it. Nothing remains to wait for, so it
+        // completes like a finished clip instead of waiting forever.
+        if p.playing {
             p.tracks.retain(|_, track| track.strong_count() != 0);
             if p.tracks.is_empty() {
                 p.playing = false;

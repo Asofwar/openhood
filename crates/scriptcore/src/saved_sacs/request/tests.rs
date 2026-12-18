@@ -127,6 +127,31 @@ fn restored_actor_advances_one_edge_at_a_time_and_preserves_its_bindings() {
 }
 
 #[test]
+fn a_restored_playing_actor_without_a_live_clip_does_not_wait_for_it() {
+    // Saved mid-edge with the playing control word, but no controller of
+    // this session runs its clip. A queued request must still be reached.
+    let mut driver = fixture();
+    let DriverSource::Saved(saved) = &mut driver.source else {
+        unreachable!()
+    };
+    saved.actors[0].states = [2, 2, 0, 3, 3, 3];
+    saved.actors[0].flags = NORMAL;
+    saved.actors[0].control = 2;
+    let mut out = Frame::default();
+    subscribe(&mut driver);
+    assert_eq!(driver.request(22, 4, 0x1c0, &mut out), 0);
+    assert!(events(&mut out).is_empty());
+    assert!(driver.advance(&mut out, |_| true, || 0.));
+    assert_eq!(driver.actors[&22].current, 3);
+    assert!(driver.advance(&mut out, |_| true, || 0.));
+    assert_eq!(driver.actors[&22].current, 4);
+    assert_eq!(
+        events(&mut out),
+        [(3, 3), (7, 2), (5, 22), (3, 4), (7, 2), (5, 22)]
+    );
+}
+
+#[test]
 fn an_active_actor_keeps_its_tracks_without_losing_the_owners_following_actions() {
     let mut driver = fixture();
     driver.set_actor(23, 802);
@@ -794,6 +819,55 @@ fn installed_stop_node_and_restored_destinations_drive_real_transitions() -> Res
     out.changes.clear();
     assert!(restored.advance(&mut out, |_| true, || 0.));
     assert_eq!(restored.actors[&x].current, destination);
+    Ok(())
+}
+
+#[test]
+#[ignore = "uses local JAZZ package"]
+fn installed_idle_request_after_a_restored_playing_exit_reaches_standing_idle() -> Result<()> {
+    // The Aurora Skies save stores this Sim's idle walker leaving
+    // standing_idle for standing, with the playing control word.
+    let root = std::env::var("OPENHOOD_GAME_DIR")?;
+    let package =
+        oh_dbpf::Package::open(std::path::Path::new(&root).join("Game/Bin/Jazz/JazzData.package"))?;
+    let entry = package
+        .entries()
+        .iter()
+        .find(|entry| {
+            entry.tgi.type_id == oh_formats::save_native::sacs::GRAPH_TYPE
+                && entry.tgi.instance == 0xe9a2_077e_d456_29ff
+        })
+        .context("installed idle graph")?;
+    let graph = Arc::new(oh_formats::save_native::sacs::parse_graph_definitions(
+        &package.read(entry)?,
+    )?);
+    let DriverSource::Saved(mut saved) = fixture().source else {
+        unreachable!()
+    };
+    let (x, standing, standing_idle) = (0x050c_5d67, 0xa048_2d0d, 0x7c34_5e4e);
+    saved.graph = entry.tgi;
+    saved.priority = Some(-2);
+    saved.actors[0].name = x;
+    saved.actors[0].states = [0xc7ca_73ea, 0xc7ca_73ea, 0, standing, standing, standing];
+    saved.actors[0].flags = NORMAL;
+    saved.actors[0].control = 2;
+    let mut driver = SavedDriver::new(saved, graph)?;
+    subscribe(&mut driver);
+    let mut out = Frame::default();
+    assert_eq!(driver.request(x, standing_idle, 0x1c0, &mut out), 0);
+    for _ in 0..10 {
+        assert!(driver.advance(&mut out, |_| true, || 0.));
+        if !driver.ready() {
+            break;
+        }
+    }
+    let events = events(&mut out);
+    assert!(events.iter().all(|&(subtype, _)| subtype != 4));
+    let arrived = events
+        .iter()
+        .position(|&event| event == (3, standing_idle))
+        .context("standing_idle entered")?;
+    assert!(events[arrived..].contains(&(5, x)));
     Ok(())
 }
 
