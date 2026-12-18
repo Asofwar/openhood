@@ -281,8 +281,73 @@ pub(crate) fn wall_hit<'a>(
     nearest
 }
 
-/// Slab test of the segment against the wall's box, in the box's own axes.
-pub(crate) fn box_hit(from: [f32; 3], to: [f32; 3], wall: &WallBox) -> Option<f32> {
+/// TS3W's spatial index found a wall the segment starts in or on, and
+/// OpenHood cannot tell whether it meets that wall at once or not at all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WallDoubt;
+
+/// How far a start may lie from a wall face, or a segment's unit direction
+/// from the slab across the wall's length, before OpenHood's frame and
+/// TS3W's rounding could disagree.
+const WALL_START_DOUBT: f32 = 1e-4;
+const WALL_ACROSS_DOUBT: f32 = 1e-5;
+
+/// Where the segment first enters a wall of any lot, as [`wall_hit`]
+/// finds it, but with the walls TS3W's spatial index keeps: a wall box the
+/// segment starts in has its entry behind the start and is not met. Only a
+/// segment straight across the wall's length leaves the first slab unset;
+/// then the box is met at once. That case and a start on a face are
+/// doubtful.
+pub(crate) fn index_wall_hit<'a>(
+    start: [f32; 3],
+    end: [f32; 3],
+    lots: impl IntoIterator<Item = &'a WallLot<'a>>,
+) -> Result<Option<f32>, WallDoubt> {
+    let mut nearest: Option<f32> = None;
+    for lot in lots {
+        let (origin, heading) = lot.frame;
+        let (sin, cos) = heading.sin_cos();
+        let to_local = |[x, y, z]: [f32; 3]| [cos * x - sin * z, y, sin * x + cos * z];
+        let from = to_local(std::array::from_fn(|i| start[i] - origin[i]));
+        let to = to_local(std::array::from_fn(|i| end[i] - origin[i]));
+        for wall in lot.walls {
+            if lot.top.is_some_and(|top| wall.level > top) {
+                continue;
+            }
+            let Some((origin, direction, half)) = box_frame(from, to, wall) else {
+                continue;
+            };
+            let depth = (0..3)
+                .map(|axis| half[axis] - origin[axis].abs())
+                .fold(f32::INFINITY, f32::min);
+            if depth.abs() <= WALL_START_DOUBT {
+                return Err(WallDoubt);
+            }
+            if depth > 0. {
+                let length = direction.iter().map(|d| d * d).sum::<f32>().sqrt();
+                if length > 0. && direction[0].abs() / length <= WALL_ACROSS_DOUBT {
+                    return Err(WallDoubt);
+                }
+                continue;
+            }
+            if let Some(t) = box_hit(from, to, wall) {
+                if nearest.is_none_or_greater(t) {
+                    nearest = Some(t);
+                }
+            }
+        }
+    }
+    Ok(nearest)
+}
+
+/// The segment's start relative to the wall box's centre and its run, both
+/// in the box's axes (along the wall, up, across), with the box's half
+/// sizes.
+fn box_frame(
+    from: [f32; 3],
+    to: [f32; 3],
+    wall: &WallBox,
+) -> Option<([f32; 3], [f32; 3], [f32; 3])> {
     let along = [wall.b[0] - wall.a[0], wall.b[1] - wall.a[1]];
     let length = (along[0] * along[0] + along[1] * along[1]).sqrt();
     if !(length > 0. && wall.top > wall.bottom) {
@@ -305,6 +370,12 @@ pub(crate) fn box_hit(from: [f32; 3], to: [f32; 3], wall: &WallBox) -> Option<f3
     let axes = |p: [f32; 3]| [p[0] * u[0] + p[2] * u[1], p[1], p[0] * w[0] + p[2] * w[1]];
     let origin = axes(std::array::from_fn(|i| from[i] - centre[i]));
     let direction = axes(std::array::from_fn(|i| to[i] - from[i]));
+    Some((origin, direction, half))
+}
+
+/// Slab test of the segment against the wall's box, in the box's own axes.
+pub(crate) fn box_hit(from: [f32; 3], to: [f32; 3], wall: &WallBox) -> Option<f32> {
+    let (origin, direction, half) = box_frame(from, to, wall)?;
     let (mut near, mut far) = (1e-10f32, 1e10f32);
     for axis in 0..3 {
         if direction[axis] == 0. {
@@ -607,6 +678,52 @@ mod tests {
         // Starting inside the box hits at once.
         let inside = wall_hit([0., 1., 0.], [1., 1., 0.], [&lot]).unwrap();
         assert!(inside < 1e-6);
+    }
+
+    #[test]
+    fn the_index_misses_a_wall_the_segment_starts_in() {
+        // A wall along z: its box spans x within 0.075 of 0.
+        let wall = WallBox {
+            a: [0., -1.],
+            b: [0., 1.],
+            bottom: 0.,
+            top: 3.,
+            level: 0,
+        };
+        let lot = WallLot {
+            frame: ([0.; 3], 0.),
+            walls: &[wall],
+            top: None,
+        };
+        let t = index_wall_hit([-1., 1., 0.], [1., 1., 0.], [&lot])
+            .unwrap()
+            .unwrap();
+        assert!((t - (1. - 0.075) / 2.).abs() < 1e-6);
+        assert_eq!(
+            index_wall_hit([-1., 1., 0.], [-0.5, 1., 0.], [&lot]),
+            Ok(None)
+        );
+        // From inside, the entry lies behind the start and the box is not
+        // met, whichever way the segment leaves.
+        assert_eq!(
+            index_wall_hit([0.01, 1., 0.], [1., 1., 0.2], [&lot]),
+            Ok(None)
+        );
+        assert_eq!(
+            index_wall_hit([0.01, 2., 0.], [0.02, 0., 0.3], [&lot]),
+            Ok(None)
+        );
+        // Across the wall's length the first slab leaves the bounds unset,
+        // and the box is met at once.
+        assert_eq!(
+            index_wall_hit([0.01, 1., 0.], [1., 1., 0.], [&lot]),
+            Err(WallDoubt)
+        );
+        // On a face the entry may round either way.
+        assert_eq!(
+            index_wall_hit([-0.075, 1., 0.], [1., 1., 0.3], [&lot]),
+            Err(WallDoubt)
+        );
     }
 
     #[test]

@@ -301,10 +301,9 @@ impl<C: FnMut(Tgi) -> anyhow::Result<Option<u32>>> SightWorld for SceneSight<'_,
         }
         Ok(hit)
     }
-    /// The wall's tile on the hit side must hold a catalog window whose
-    /// box covers the hit. A covering window refuses: which objects that
-    /// tile lists, and in which order, is not reproduced. Without one the
-    /// line ends.
+    /// The wall's tile on the hit side must list a catalog window whose
+    /// box covers the hit; then the eye moves past the wall. Without one
+    /// the line ends.
     fn through_wall(
         &mut self,
         hit: &SightHit,
@@ -315,12 +314,6 @@ impl<C: FnMut(Tgi) -> anyhow::Result<Option<u32>>> SightWorld for SceneSight<'_,
         let Some(spot) = scene.wall_spot(self.reader, hit.point).map_err(fail)? else {
             return Ok(None);
         };
-        // The line starts inside the wall. TS3W may not meet a wall from
-        // within, as it does not meet an index box; that is not analysed.
-        if hit.point == eye {
-            scene.refuse("wall at eye", spot.lot);
-            return Err(los::Unsupported);
-        }
         let Some(window) = scene
             .window_over(self.reader, &spot, &mut self.catalog)
             .map_err(fail)?
@@ -683,8 +676,11 @@ impl RouteScene {
                     walls: &building.walls,
                     top,
                 };
-                if let Some(t) = scene_ray::wall_hit(eye, end, [&walls]) {
-                    consider(t * distance2(eye, end).sqrt(), 4, 0);
+                // A wall the line starts in is not met, as by TS3W's index.
+                match scene_ray::index_wall_hit(eye, end, [&walls]) {
+                    Ok(Some(t)) => consider(t * distance2(eye, end).sqrt(), 4, 0),
+                    Ok(None) => {}
+                    Err(scene_ray::WallDoubt) => return Err(self.refuse("wall at eye", id)),
                 }
             }
             let roofs = scene_ray::roofs::intersections(

@@ -3402,23 +3402,22 @@ mod tests {
             Ok(false)
         );
         // Through the opening of that window the line first meets the
-        // window's body, and the eye moved past it still lies inside the
-        // wall: that start is not analysed.
+        // window's body. The eye moved past it lies inside the wall, which
+        // the index then does not meet, and the target is in sight.
         crate::saved_native_reader::set_object_position(target, [1474.665, 10.985173, 1516.25]);
         let eye = [1475.1061, 12.688, 1517.8026];
         assert_eq!(
             crate::saved_native_reader::sight_answer(eye, target, true),
-            Err(Some(("wall at eye", 0xAE66_0050_4969_0620)))
+            Ok(true)
         );
         // The `walk-ah` Sim looks down from inside the wall of a window on
-        // another house. How TS3W meets a wall the line starts in is not
-        // analysed, so the call stays unsupported and names the lot.
+        // another house. The index does not meet that wall.
         let sim = 0x8B09_0051_4BB8_3D20;
         crate::saved_native_reader::set_object_position(sim, [1210.0728, 11.792489, 1576.096]);
         let eye = [1210.079, 13.483537, 1576.0968];
         assert_eq!(
             crate::saved_native_reader::sight_answer(eye, sim, true),
-            Err(Some(("wall at eye", 0xAE66_0050_4969_0A60)))
+            Ok(false)
         );
         Ok(())
     }
