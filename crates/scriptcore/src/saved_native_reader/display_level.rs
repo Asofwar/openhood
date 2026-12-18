@@ -68,11 +68,12 @@ pub(crate) fn live_view() -> Option<crate::lot_focus::LiveViewV1> {
     // Read the levels before the reader lock, in the order of the weather snapshot.
     let levels = (lot != 0)
         .then(|| {
-            display_levels::with_lot(
+            // Polled every frame: a save without levels is parsed once.
+            display_levels::with_cached_lot(
                 lot,
                 || {
                     let package = crate::save_resource_scope::active_package().ok()??;
-                    load(&package, lot)
+                    Some(load(&package, lot))
                 },
                 |levels| *levels,
             )

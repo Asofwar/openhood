@@ -15,9 +15,13 @@ struct ProjectedShadow {
 fn project(
     @location(0) local: vec3<f32>, @location(1) extra: vec3<f32>, @location(2) uv: vec2<f32>,
     @location(3) offset_scale: vec4<f32>, @location(4) angle: vec2<f32>,
+    @location(14) tilt: vec4<f32>,
 ) -> ProjectedShadow {
-    let rotated = vec3<f32>(angle.y * local.x + angle.x * local.z, local.y,
-                            angle.y * local.z - angle.x * local.x);
+    // The instance tilt turns the model before its yaw, as in the object shaders.
+    let t = 2.0 * cross(tilt.xyz, local);
+    let tilted = local + tilt.w * t + cross(tilt.xyz, t);
+    let rotated = vec3<f32>(angle.y * tilted.x + angle.x * tilted.z, tilted.y,
+                            angle.y * tilted.z - angle.x * tilted.x);
     let position = offset_scale.xyz + offset_scale.w * rotated;
     let attenuation = extra.x + distance(position, camera.xyz) * 0.01;
     return ProjectedShadow(view_projection * vec4<f32>(position, 1.0), uv, attenuation);

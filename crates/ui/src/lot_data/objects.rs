@@ -569,6 +569,16 @@ impl LotObjects {
 
     /// Draws every placement with its most detailed LOD, as the game does
     /// for the active lot's objects when its texture setting asks for it.
+    #[cfg(test)]
+    pub(super) fn placements_len(&self) -> usize {
+        self.placements.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn created_transform_point(&self, index: usize, point: [f32; 3]) -> [f32; 3] {
+        self.placements[index].transform.transform_point(point)
+    }
+
     pub(super) fn set_force_high_lod(&mut self, force: bool) {
         self.force_high_lod = force;
     }

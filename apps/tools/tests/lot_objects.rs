@@ -149,7 +149,9 @@ fn gpu_draws_repeated_objects_in_two_batches_under_budget() -> anyhow::Result<()
     let mut objects = LotObjects::new(&lot(), 32.)?;
     let renderer = PreviewRenderer::new(&device, &queue);
     let target = RenderTarget::new(&device, [256, 256]);
-    let mut cache = LotObjectGpu::new(&device, 40, 2048)?;
+    // Budgets count the payload above the reserved instance stream.
+    let stream = InstanceBuffer::allocation_bytes(40, false)?;
+    let mut cache = LotObjectGpu::new(&device, 40, stream + 2048)?;
     let near = camera([6., 16., 24.])?;
     let far = camera([6., 34., 46.])?;
     for (view, mesh_uploads, texture_uploads) in [(&near, 2, 1), (&far, 2, 0), (&near, 0, 0)] {
@@ -164,7 +166,7 @@ fn gpu_draws_repeated_objects_in_two_batches_under_budget() -> anyhow::Result<()
             (mesh_uploads, texture_uploads)
         );
         assert_eq!(stats.omitted_by_budget, 0);
-        assert!(stats.resident_bytes <= 2048);
+        assert!(stats.resident_bytes <= stream + 2048);
         let pixels = support::read_texture(&device, &queue, target.color.texture())?;
         let red = |p: [u8; 4]| p[0] > 120 && p[1] < 20 && p[2] < 20;
         assert!(pixels.iter().filter(|&&p| red(p)).count() > 200);
@@ -184,11 +186,11 @@ fn gpu_draws_repeated_objects_in_two_batches_under_budget() -> anyhow::Result<()
         }
     }
     let frame = ready(&mut objects, &server, &near);
-    let mut capped = LotObjectGpu::new(&device, 40, 1100)?;
+    let mut capped = LotObjectGpu::new(&device, 40, stream + 200)?;
     let partial = capped.draw((&device, &queue), &renderer, &target, &near, &frame)?;
     assert_eq!(partial.draw_calls, 1);
     assert!(partial.omitted_by_budget > 0);
-    assert!(partial.resident_bytes <= 1100);
+    assert!(partial.resident_bytes <= stream + 200);
     assert!(pollster::block_on(validation.pop()).is_none());
     Ok(())
 }

@@ -473,6 +473,8 @@ pub struct OpenLot {
     individual_object_draws: bool,
     probe_yaw: f32,
     exterior_probe: Option<ExteriorProbe>,
+    /// Created models already reported as impossible to place.
+    unplaced_models: BTreeSet<u64>,
     structure_issues: Vec<String>,
     expected_missing: Option<u32>,
     visible_parts: Vec<usize>,
@@ -1493,6 +1495,7 @@ fn prepare_open_lot(
         probe_yaw: world_heading.unwrap_or_default(),
         houseboat,
         exterior_probe,
+        unplaced_models: BTreeSet::new(),
         structure_issues,
         expected_missing,
         visible_parts: Vec::new(),

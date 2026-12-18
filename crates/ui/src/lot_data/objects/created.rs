@@ -9,6 +9,8 @@ pub(in crate::lot_data) struct CreatedPlacement {
     pub handle: u32,
     pub key: Tgi,
     pub position: Vec3,
+    /// The uniform scale of a created model; a moved saved model keeps its own.
+    pub scale: f32,
     pub yaw: f32,
     /// The rotation before the yaw of a model that does not stand upright.
     pub tilt: Option<Quat>,
@@ -46,7 +48,7 @@ impl Placement {
             self.transform =
                 Instance::meteor_shadow(self.position.to_array(), scale, basis.to_cols_array_2d());
         } else if self.transform.is_meteor_shadow() {
-            self.transform = placement_instance(self.position, 1., self.yaw, self.tilt);
+            self.transform = placement_instance(self.position, self.scale, self.yaw, self.tilt);
         } else {
             return;
         }
@@ -100,6 +102,7 @@ impl LotObjects {
                         && p.id.checked_sub(base) == Some(node.handle)
                         && p.key == node.key
                         && p.position == node.position
+                        && p.scale == node.scale
                         && p.yaw == node.yaw
                         && p.tilt == node.tilt
                         && p.level == node.level
@@ -144,10 +147,10 @@ impl LotObjects {
                 light_generation: None,
                 key: node.key,
                 position: node.position,
-                scale: 1.,
+                scale: node.scale,
                 yaw: node.yaw,
                 tilt: node.tilt,
-                transform: placement_instance(node.position, 1., node.yaw, node.tilt),
+                transform: placement_instance(node.position, node.scale, node.yaw, node.tilt),
                 lod,
                 diffuse: None,
             };
@@ -181,6 +184,7 @@ mod tests {
             handle: 4,
             key: lot.objects[0].model.0,
             position: Vec3::new(12., 2., 14.),
+            scale: 1.,
             yaw: 0.6,
             tilt: Some(tilt),
             level: lot.levels[0].id,
@@ -221,6 +225,7 @@ mod tests {
             handle: 130,
             key: original.key,
             position: original.position + Vec3::X,
+            scale: 1.,
             yaw: original.yaw + 0.5,
             tilt: None,
             level: original.level,
@@ -245,6 +250,7 @@ mod tests {
             handle: 6,
             key: lot.objects[0].model.0,
             position: Vec3::new(12., 2., 14.),
+            scale: 1.,
             yaw: 0.6,
             tilt: None,
             level: lot.levels[0].id,
@@ -309,6 +315,7 @@ mod tests {
             handle: 1,
             key: lot.objects[0].model.0,
             position: Vec3::new(1., 2., 3.),
+            scale: 1.,
             yaw: 0.,
             tilt: None,
             level: lot.levels[0].id,
