@@ -418,6 +418,12 @@ pub(super) fn outfit_rig(flags: u32) -> Option<Tgi> {
     routing_dimensions(XML_RESOURCES.get()?)?.outfit_rig(flags)
 }
 
+/// The age and species flags a Sim's Steering component reads from its rig;
+/// `None` when the installed rows do not settle them.
+pub(crate) fn rig_steering_flags(rig: Tgi) -> Option<u32> {
+    routing_dimensions(XML_RESOURCES.get()?)?.rig_flags(rig)
+}
+
 /// The managed return value is type, group, instance, including a zero key on a miss.
 pub(crate) fn sim_rig_key(flags: u32) -> [u8; 16] {
     managed_key_bytes(

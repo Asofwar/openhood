@@ -20,8 +20,8 @@ pub(crate) struct CreatedSim {
 }
 
 /// The original keeps an absent outfit's key and still creates the Sim, so
-/// creation succeeds without one; only what the outfit would decide (steering
-/// species, spatial body) is refused.
+/// creation succeeds without one. The body is then the human capsule and
+/// steering takes its age and species from the rig.
 pub(crate) fn stage_sim(object: StagedObject, sim: CreatedSim) -> Result<()> {
     let requested = sim.outfit.context("Sim component has no outfit")?;
     let found = resources::find_outfit(requested)?;
@@ -33,15 +33,23 @@ pub(crate) fn stage_sim(object: StagedObject, sim: CreatedSim) -> Result<()> {
             })
         })
         .transpose()?;
-    stage_found(object, sim, found.unwrap_or(requested), loaded)
+    stage_found(
+        object,
+        sim,
+        found.unwrap_or(requested),
+        loaded,
+        resources::rig_steering_flags,
+    )
 }
 
-/// `loaded` holds the outfit bytes and their age, gender and species flags.
+/// `loaded` holds the outfit bytes and their age, gender and species flags;
+/// `rig_flags` resolves the steering flags of a rig.
 fn stage_found(
     object: StagedObject,
     sim: CreatedSim,
     outfit: Tgi,
     loaded: Option<(Vec<u8>, u32)>,
+    rig_flags: impl FnOnce(Tgi) -> Option<u32>,
 ) -> Result<()> {
     let flags = loaded.as_ref().map(|(_, flags)| *flags);
     let rig = if sim.animation {
@@ -55,13 +63,11 @@ fn stage_found(
     } else {
         None
     };
-    // Without the outfit the body the original builds is not established, so
-    // the Sim gets no shape and spatial answers near it stay open.
-    let shape = match flags {
-        Some(flags) if sim.physics => {
-            Some(shape_for_flags(Some(flags)).context("no spatial body for the created Sim")?)
-        }
-        _ => None,
+    // Physics picks the body from the outfit and builds the capsule without one.
+    let shape = if sim.physics {
+        Some(shape_for_flags(flags).context("no spatial body for the created Sim")?)
+    } else {
+        None
     };
 
     let mut readers = READERS
@@ -100,15 +106,14 @@ fn stage_found(
             .configure_dynamic_sim(object.handle, components, sim.sacs),
         "cannot bind Sim components"
     );
-    // Steering reads the same CAS flags a saved Sim gets from its outfit. Which
-    // species the original steers a Sim without an outfit as is not established.
+    // Without an outfit, Steering reads the row of the Animation component's rig.
     let bytes = match loaded {
         Some((bytes, _)) => {
             super::set_sim_flags(guid, super::outfit_flags(&bytes));
             Some(bytes)
         }
         None => {
-            super::set_unread_sim_flags(guid);
+            super::set_outfitless_sim_flags(guid, rig.map_or(Some(0), rig_flags));
             None
         }
     };
@@ -142,7 +147,7 @@ pub(super) fn remove(reader: &mut Reader, guid: u64) {
     reader.animation_rigs.remove(&guid);
     reader.spatial_shapes.remove(&guid);
     reader.reset_requests.remove(&guid);
-    super::set_sim_flags(guid, None);
+    super::forget_sim_flags(guid);
     super::release_sacs_drivers(reader, guid);
     if components.is_sim() {
         sim_models::forget(guid);
@@ -394,7 +399,7 @@ mod tests {
     }
 
     #[test]
-    fn a_sim_with_an_absent_outfit_keeps_its_key_and_refuses_its_species() -> Result<()> {
+    fn a_sim_with_an_absent_outfit_gets_the_capsule_and_steers_by_its_rig() -> Result<()> {
         let _world = reader::TEST_WORLD
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
@@ -411,6 +416,15 @@ mod tests {
             None,
         )?;
         let jobs = sim_models::begin(world.handle(), []);
+        let capsule = |guid| {
+            let readers = READERS.lock().unwrap();
+            let reader = readers.active.as_ref().unwrap();
+            (
+                reader.spatial_shapes.get(&guid).copied(),
+                reader::sim_shape(reader, guid),
+            )
+        };
+        let human = Some(reader::SavedSpatialShape::Human);
 
         // Without an explicit rig the age and species that would choose one are unknown.
         let unrigged = reserve()?;
@@ -422,6 +436,7 @@ mod tests {
             },
             OUTFIT,
             None,
+            |_| Some(0x120),
         )
         .unwrap_err();
         assert!(format!("{error:#}").contains("no rig"), "{error:#}");
@@ -429,22 +444,36 @@ mod tests {
 
         let actor = reserve()?;
         let guid = actor.guid;
-        stage_found(actor, request(), OUTFIT, None)?;
+        stage_found(actor, request(), OUTFIT, None, |rig| {
+            assert_eq!(rig, RIG);
+            Some(0x110)
+        })?;
         assert_eq!(
             resources::managed_key(reader::component_queries::outfit(guid)),
             OUTFIT
         );
         assert_eq!(reader::static_slot_rig(guid), Some(RIG));
-        assert!(reader::steering_flags(guid).is_err());
         assert!(jobs.try_recv()?.sim.bytes.is_none());
-        // Neither the body nor a later species association is guessed.
-        assert_eq!(reader::set_human_spatial(guid), 0);
+        // Steering reads the rig; the body and the standing size read the
+        // missing outfit, which gives the human capsule and point check.
+        assert_eq!(reader::steering_flags(guid), Ok(0x110));
+        assert_eq!(reader::steering_sides(guid), Ok(None));
+        assert_eq!(capsule(guid), (human, human));
+        assert_eq!(reader::set_human_spatial(guid), 1);
+        reader::rollback_object(actor);
+        assert_eq!(reader::steering_flags(guid), Ok(0));
+
+        // Rows that share the rig but differ leave only steering unknown.
+        let shared = reserve()?;
+        let guid = shared.guid;
+        stage_found(shared, request(), OUTFIT, None, |_| None)?;
+        assert!(reader::steering_flags(guid).is_err());
+        assert_eq!(reader::steering_sides(guid), Ok(None));
+        assert_eq!(capsule(guid), (human, human));
         reader::route_avoidance::snorkel(guid, true);
         {
             let readers = READERS.lock().unwrap();
             let reader = readers.active.as_ref().unwrap();
-            assert!(!reader.spatial_shapes.contains_key(&guid));
-            assert_eq!(reader::sim_shape(reader, guid), None);
             assert_eq!(
                 reader
                     .unimplemented
@@ -452,8 +481,24 @@ mod tests {
                 Some(&1)
             );
         }
-        reader::rollback_object(actor);
+        reader::rollback_object(shared);
+
+        // Without an Animation component the Steering component finds no rig.
+        let still = reserve()?;
+        let guid = still.guid;
+        stage_found(
+            still,
+            CreatedSim {
+                animation: false,
+                ..request()
+            },
+            OUTFIT,
+            None,
+            |_| unreachable!("no rig to read"),
+        )?;
         assert_eq!(reader::steering_flags(guid), Ok(0));
+        assert_eq!(capsule(guid), (human, human));
+        reader::rollback_object(still);
         Ok(())
     }
 }
