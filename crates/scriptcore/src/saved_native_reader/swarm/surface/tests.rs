@@ -92,6 +92,7 @@ fn an_edge_only_blocks_the_registered_storey_and_the_motion_segment() -> Result<
         bottom: 0.,
         top: 3.,
         level: 0,
+        exact_top: true,
     });
     let start = [0.5, 6., 0.5];
     let end = [1.5, 6., 0.5];

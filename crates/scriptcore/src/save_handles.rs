@@ -3401,20 +3401,30 @@ mod tests {
             crate::saved_native_reader::sight_answer(eye, walker, true),
             Ok(false)
         );
-        // Through the opening of that window the passage stays unsupported:
-        // which window the wall's tile lists first is not reproduced.
+        // Through the opening of that window the line first meets the
+        // window's body. The eye moved past it lies inside the wall, which
+        // the index then does not meet, and the target is in sight.
         crate::saved_native_reader::set_object_position(target, [1474.665, 10.985173, 1516.25]);
         let eye = [1475.1061, 12.688, 1517.8026];
         assert_eq!(
             crate::saved_native_reader::sight_answer(eye, target, true),
-            Err(Some(("window in wall", 0x3BCF_0050_4B67_0540)))
+            Ok(true)
+        );
+        // The `walk-ah` Sim looks down from inside the wall of a window on
+        // another house. The index does not meet that wall.
+        let sim = 0x8B09_0051_4BB8_3D20;
+        crate::saved_native_reader::set_object_position(sim, [1210.0728, 11.792489, 1576.096]);
+        let eye = [1210.079, 13.483537, 1576.0968];
+        assert_eq!(
+            crate::saved_native_reader::sight_answer(eye, sim, true),
+            Ok(false)
         );
         assert_eq!(
-            crate::saved_native_reader::can_see_object(eye, target, true),
+            crate::saved_native_reader::can_see_object(eye, sim, true),
             0
         );
         let unsupported = staged.reader.unsupported_calls()?;
-        assert_eq!(unsupported.get("World_CanSeeObjectImpl"), Some(&1));
+        assert_eq!(unsupported.get("World_CanSeeObjectImpl"), None);
         Ok(())
     }
 

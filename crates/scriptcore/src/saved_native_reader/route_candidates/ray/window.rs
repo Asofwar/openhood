@@ -190,6 +190,116 @@ pub(super) fn covers([low, high]: [Point; 2], [x, z]: Flat, y: f32) -> bool {
         && (low[2]..=high[2]).contains(&z)
 }
 
+/// How far inside an object's box or area TS3W starts the tiles it lists
+/// the object on.
+const TILE_INSET: f32 = 0.025;
+/// OpenHood places an object by its world pose, not by the Location TS3W
+/// reads, so a bound this close to a tile edge leaves the tile in doubt.
+const TILE_DOUBT: f32 = 1e-3;
+
+/// The tile whose object list TS3W searches for a wall with ordered ends:
+/// the tile on the side of the point, or the tile a diagonal crosses.
+pub(super) fn wall_tile([a, b]: [Flat; 2]) -> [i32; 2] {
+    let [ax, az] = a.map(|v| v as i32);
+    let [bx, bz] = b.map(|v| v as i32);
+    match (bz.cmp(&az), bx.cmp(&ax)) {
+        (std::cmp::Ordering::Equal, std::cmp::Ordering::Greater) => [ax, az],
+        (std::cmp::Ordering::Equal, _) => [bx, bz - 1],
+        (std::cmp::Ordering::Less, std::cmp::Ordering::Less) => [bx, bz],
+        (std::cmp::Ordering::Less, _) => [ax, bz],
+        (std::cmp::Ordering::Greater, std::cmp::Ordering::Greater) => [ax, az],
+        (std::cmp::Ordering::Greater, std::cmp::Ordering::Less) => [bx, az],
+        (std::cmp::Ordering::Greater, std::cmp::Ordering::Equal) => [ax - 1, az],
+    }
+}
+
+/// The tiles `[first, end)` along one axis that TS3W lists a span on, or
+/// `None` when a bound lies too close to a tile edge to tell.
+pub(super) fn tile_span(low: f32, high: f32) -> Option<[i32; 2]> {
+    let [low, high] = [low + TILE_INSET, high - TILE_INSET];
+    let doubtful = |v: f32| (v - v.round()).abs() < TILE_DOUBT;
+    if doubtful(low) || doubtful(high) {
+        return None;
+    }
+    Some([low.floor() as i32, high.ceil() as i32])
+}
+
+/// Whether a lot's object list of one tile and level holds an object.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Listing {
+    Listed,
+    /// It may or may not be listed there.
+    Doubtful,
+    Absent,
+}
+
+/// Whether TS3W lists an object on `tile` at `level`. It lists the object
+/// on the tiles under its model box (lot-local `[min, max]` in X and Z,
+/// or the tile under `home` without a model) and under each of its
+/// `areas` (lot-local outlines with their level offsets), on the levels
+/// from its own up to the highest offset. Its catalog may stretch it over
+/// further levels above, which OpenHood does not read. TS3W also takes
+/// areas from a third source OpenHood does not read, so a tile next to
+/// the object's tiles may hold it too.
+pub(super) fn listing(
+    tile: [i32; 2],
+    level: i32,
+    (home, home_level): (Flat, i32),
+    model: Option<[Flat; 2]>,
+    areas: impl IntoIterator<Item = (Vec<Flat>, i8)>,
+) -> Listing {
+    let rect = match model {
+        Some([low, high]) => {
+            let (Some(x), Some(z)) = (tile_span(low[0], high[0]), tile_span(low[1], high[1]))
+            else {
+                return Listing::Doubtful;
+            };
+            [x, z].map(|[first, end]| [first, end.max(first + 1)])
+        }
+        None => home.map(|v| {
+            let first = v.floor() as i32;
+            [first, first + 1]
+        }),
+    };
+    let mut rects = vec![rect];
+    let mut levels = [home_level; 2];
+    for (points, offset) in areas {
+        let Some(&first) = points.first() else {
+            continue;
+        };
+        let [low, high] = points.iter().fold([first; 2], |[low, high], p| {
+            [
+                [low[0].min(p[0]), low[1].min(p[1])],
+                [high[0].max(p[0]), high[1].max(p[1])],
+            ]
+        });
+        let (Some(x), Some(z)) = (tile_span(low[0], high[0]), tile_span(low[1], high[1])) else {
+            return Listing::Doubtful;
+        };
+        if x[0] == x[1] || z[0] == z[1] {
+            continue;
+        }
+        rects.push([x, z]);
+        let at = home_level + i32::from(offset);
+        levels = [levels[0].min(at), levels[1].max(at)];
+    }
+    let [x0, z0] = rects
+        .iter()
+        .fold([i32::MAX; 2], |m, r| [m[0].min(r[0][0]), m[1].min(r[1][0])]);
+    let [x1, z1] = rects
+        .iter()
+        .fold([i32::MIN; 2], |m, r| [m[0].max(r[0][1]), m[1].max(r[1][1])]);
+    let inside =
+        |[x0, z0, x1, z1]: [i32; 4]| (x0..x1).contains(&tile[0]) && (z0..z1).contains(&tile[1]);
+    if !inside([x0 - 1, z0 - 1, x1 + 1, z1 + 1]) {
+        Listing::Absent
+    } else if !inside([x0, z0, x1, z1]) || level < levels[0] || level > levels[1] {
+        Listing::Doubtful
+    } else {
+        Listing::Listed
+    }
+}
+
 /// Where a catalogued object of the lot stands for the window test.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Placement {
@@ -201,44 +311,54 @@ pub(super) enum Placement {
     Unplaced,
 }
 
-/// The window TS3W may test at a wall point: a catalog window whose box
-/// covers the point at the hit's height. Without one TS3W's test fails
-/// whatever the wall's tile lists. `is_window` answers for an object with
-/// a pose (`true`) or without one; its error is a refusal it has already
-/// recorded (`Err(None)`). A window whose box cannot be built refuses with
-/// its reason, and a window without a pose refuses unless a covering
-/// window is found first.
-pub(super) fn covering_window<E>(
+/// The window TS3W tests at a wall point: the first catalog window in the
+/// wall tile's object list, which passes the line when its box covers the
+/// point at the hit's height. The order of that list is the order objects
+/// were added to the lot, which OpenHood does not keep, so every window
+/// the tile may list must agree. `Ok(Some(window))` passes the line,
+/// `Ok(None)` ends it.
+///
+/// `is_window` answers for an object with a pose (`true`) or without one;
+/// its error is a refusal it has already recorded (`Err(None)`). It is
+/// asked only about objects the tile may list.
+pub(super) fn tile_window<E>(
     point: Flat,
     y: f32,
-    objects: impl IntoIterator<Item = (u64, Placement)>,
+    objects: impl IntoIterator<Item = (u64, Placement, Listing)>,
     mut is_window: impl FnMut(u64, bool) -> Result<bool, E>,
 ) -> Result<Option<u64>, Option<(&'static str, u64)>> {
-    let mut window = |guid, placed| is_window(guid, placed).map_err(|_| None);
-    let mut unplaced = None;
-    for (guid, placement) in objects {
-        match placement {
-            Placement::Box(placed) => {
-                if covers(placed, point, y) && window(guid, true)? {
-                    return Ok(Some(guid));
-                }
-            }
-            Placement::Unbuildable(reason) => {
-                if window(guid, true)? {
-                    return Err(Some((reason, guid)));
-                }
-            }
-            Placement::Unplaced => {
-                if window(guid, false)? {
-                    unplaced.get_or_insert(guid);
-                }
-            }
+    let mut listed = Vec::new();
+    let mut doubtful = Vec::new();
+    for (guid, placement, listing) in objects {
+        if listing == Listing::Absent
+            || !is_window(guid, placement != Placement::Unplaced).map_err(|_| None)?
+        {
+            continue;
+        }
+        let covered = match placement {
+            Placement::Box(placed) => covers(placed, point, y),
+            Placement::Unbuildable(reason) => return Err(Some((reason, guid))),
+            Placement::Unplaced => return Err(Some(("window without pose", guid))),
+        };
+        match listing {
+            Listing::Listed => listed.push((guid, covered)),
+            _ => doubtful.push((guid, covered)),
         }
     }
-    match unplaced {
-        Some(guid) => Err(Some(("window without pose", guid))),
-        None => Ok(None),
+    let passes = |&(_, covered): &(u64, bool)| covered;
+    let first_passes = listed.first().is_some_and(passes);
+    if listed.iter().any(|w| passes(w) != first_passes) {
+        let (guid, _) = listed
+            .iter()
+            .find(|w| passes(w))
+            .copied()
+            .unwrap_or(listed[0]);
+        return Err(Some(("window in wall", guid)));
     }
+    if let Some(&(guid, _)) = doubtful.iter().find(|w| passes(w) != first_passes) {
+        return Err(Some(("window tile", guid)));
+    }
+    Ok(first_passes.then(|| listed[0].0))
 }
 
 fn normalised(v: Point) -> (Point, f32) {
@@ -488,39 +608,107 @@ mod tests {
     }
 
     #[test]
-    fn only_a_covering_window_or_an_unknown_one_keeps_the_wall_open() {
-        let over = [[18., 0.8, 2.8], [19.9, 2.6, 3.2]];
-        let beside = [[20., 0.8, 2.8], [21.9, 2.6, 3.2]];
+    fn the_first_window_listed_on_the_tile_decides() {
+        let over = Placement::Box([[18., 0.8, 2.8], [19.9, 2.6, 3.2]]);
+        let beside = Placement::Box([[20., 0.8, 2.8], [21.9, 2.6, 3.2]]);
         let decide =
-            |objects: Vec<(u64, Placement)>| covering_window([18.5, 3.], 1.5, objects, kind);
-        // A window beside the point and a chair over it leave the wall closed.
+            |objects: Vec<(u64, Placement, Listing)>| tile_window([18.5, 3.], 1.5, objects, kind);
+        use Listing::{Absent, Doubtful, Listed};
+        assert_eq!(decide(vec![(1, over, Listed)]), Ok(Some(1)));
+        assert_eq!(decide(vec![(1, beside, Listed)]), Ok(None));
+        assert_eq!(decide(vec![]), Ok(None));
+        // Objects that are no windows or are not listed do not count.
+        assert_eq!(decide(vec![(9, over, Listed), (2, over, Absent)]), Ok(None));
+        // Every window the tile may list must agree.
         assert_eq!(
-            decide(vec![(1, Placement::Box(beside)), (9, Placement::Box(over))]),
-            Ok(None)
+            decide(vec![(1, over, Listed), (3, over, Listed)]),
+            Ok(Some(1))
         );
-        assert_eq!(decide(vec![(2, Placement::Box(over))]), Ok(Some(2)));
-        // A window whose box cannot be built may cover the point.
         assert_eq!(
-            decide(vec![
-                (9, Placement::Unbuildable("window bounds")),
-                (3, Placement::Unbuildable("window pose"))
-            ]),
+            decide(vec![(1, over, Listed), (2, beside, Listed)]),
+            Err(Some(("window in wall", 1)))
+        );
+        assert_eq!(
+            decide(vec![(1, over, Listed), (2, beside, Doubtful)]),
+            Err(Some(("window tile", 2)))
+        );
+        assert_eq!(
+            decide(vec![(1, over, Doubtful)]),
+            Err(Some(("window tile", 1)))
+        );
+        assert_eq!(decide(vec![(2, beside, Doubtful)]), Ok(None));
+        // A listed window without a box, or one without a pose, may
+        // decide either way.
+        assert_eq!(
+            decide(vec![(3, Placement::Unbuildable("window pose"), Doubtful)]),
             Err(Some(("window pose", 3)))
         );
-        // A window without a pose may stand anywhere, but a covering one
-        // is reported first.
         assert_eq!(
-            decide(vec![(4, Placement::Unplaced), (1, Placement::Box(beside))]),
+            decide(vec![(4, Placement::Unplaced, Doubtful), (1, over, Listed)]),
             Err(Some(("window without pose", 4)))
         );
+        assert_eq!(decide(vec![(9, Placement::Unplaced, Doubtful)]), Ok(None));
+        // An unreadable catalog is read only for an object the tile may
+        // list.
+        assert_eq!(decide(vec![(5, over, Absent)]), Ok(None));
+        assert_eq!(decide(vec![(5, beside, Listed)]), Err(None));
+    }
+
+    #[test]
+    fn a_wall_lists_the_tile_on_the_side_of_its_point() {
+        assert_eq!(wall_tile([[17., 3.], [18., 3.]]), [17, 3]);
+        assert_eq!(wall_tile([[18., 3.], [17., 3.]]), [17, 2]);
+        assert_eq!(wall_tile([[4., 16.], [4., 15.]]), [4, 15]);
+        assert_eq!(wall_tile([[4., 15.], [4., 16.]]), [3, 15]);
+        // A diagonal lists the tile it crosses.
+        for diagonal in [
+            [[1., 1.], [0., 0.]],
+            [[0., 0.], [1., 1.]],
+            [[0., 1.], [1., 0.]],
+            [[1., 0.], [0., 1.]],
+        ] {
+            assert_eq!(wall_tile(diagonal), [0, 0]);
+        }
+    }
+
+    #[test]
+    fn an_object_is_listed_on_the_tiles_under_its_box_and_its_areas() {
+        assert_eq!(tile_span(3.842_723, 4.165_507), Some([3, 5]));
+        assert_eq!(tile_span(15.0, 16.0), Some([15, 16]));
+        assert_eq!(tile_span(4.0, 4.01), Some([4, 4]));
+        // A bound beside a tile edge is in doubt.
+        assert_eq!(tile_span(3.975_1, 4.5), None);
+        // The `walk-ah` window.
+        let model = Some([[3.842_723, 15.127_823], [4.165_507, 16.873_123]]);
+        let home = ([4.004, 16.0], 0);
+        let list =
+            |tile, level, areas: Vec<(Vec<Flat>, i8)>| listing(tile, level, home, model, areas);
+        assert_eq!(list([4, 15], 0, vec![]), Listing::Listed);
+        assert_eq!(list([3, 16], 0, vec![]), Listing::Listed);
+        // A tile beside its tiles may hold it through areas OpenHood does
+        // not read.
+        assert_eq!(list([5, 15], 0, vec![]), Listing::Doubtful);
+        assert_eq!(list([2, 14], 0, vec![]), Listing::Doubtful);
+        assert_eq!(list([4, 15], -1, vec![]), Listing::Doubtful);
+        assert_eq!(list([6, 15], 0, vec![]), Listing::Absent);
+        assert_eq!(list([4, 18], 0, vec![]), Listing::Absent);
+        // The catalog may stretch it over the levels above.
+        assert_eq!(list([4, 15], 1, vec![]), Listing::Doubtful);
+        // Areas add their tiles and levels; one narrower than the inset
+        // adds nothing.
+        let area = vec![[4.5, 17.5], [5.5, 17.5], [5.5, 18.5]];
+        assert_eq!(list([5, 17], 0, vec![(area.clone(), 0)]), Listing::Listed);
+        assert_eq!(list([4, 16], 1, vec![(area.clone(), 1)]), Listing::Listed);
         assert_eq!(
-            decide(vec![(4, Placement::Unplaced), (2, Placement::Box(over))]),
-            Ok(Some(2))
+            list([6, 18], 0, vec![(vec![[5.0, 17.5], [5.02, 18.5]], 0)]),
+            Listing::Absent
         );
-        assert_eq!(decide(vec![(9, Placement::Unplaced)]), Ok(None));
-        // An unreadable catalog over the point refuses through the lookup;
-        // away from it the catalog is not read.
-        assert_eq!(decide(vec![(5, Placement::Box(beside))]), Ok(None));
-        assert_eq!(decide(vec![(5, Placement::Box(over))]), Err(None));
+        assert_eq!(
+            list([5, 17], 0, vec![(vec![[5.5, 16.975_2], [6.5, 18.5]], 0)]),
+            Listing::Doubtful
+        );
+        // Without a model the object lists the tile it stands on.
+        assert_eq!(listing([4, 16], 0, home, None, vec![]), Listing::Listed);
+        assert_eq!(listing([2, 16], 0, home, None, vec![]), Listing::Absent);
     }
 }
