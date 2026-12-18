@@ -349,6 +349,13 @@ namespace OpenHood.Compat
             return !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("OPENHOOD_BOOT_SAVED_PROFILE"));
         }
 
+        // Diagnostic only: keep a live session going past unsupported calls and log each new one.
+        // Everything after the first such call rests on a refused answer, so it proves nothing.
+        private static bool LiveContinueRequested()
+        {
+            return Environment.GetEnvironmentVariable("OPENHOOD_LIVE_CONTINUE") == "1";
+        }
+
         private static bool LiveWindowRequested()
         {
             return Environment.GetEnvironmentVariable("OPENHOOD_BOOT_LIVE") == "1";
@@ -625,7 +632,7 @@ namespace OpenHood.Compat
                 () =>
                 {
                     CheckSavedLookupFailure(scope);
-                    if (CanPostLoad(scope.Reader) != 1)
+                    if (CanPostLoad(scope.Reader) != 1 && !LiveContinueRequested())
                         throw new InvalidOperationException("The live saved world requested an unsupported native operation.");
                 }, profile);
         }
