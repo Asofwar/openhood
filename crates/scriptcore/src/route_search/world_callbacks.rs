@@ -89,6 +89,12 @@ impl PortalCalls {
         self
     }
 
+    /// The managed answers obtained so far.
+    #[cfg(test)]
+    pub(crate) fn asked(&self) -> usize {
+        self.answers.len()
+    }
+
     /// The first question the last pass could not answer.
     pub(crate) fn pending(&self) -> Option<PortalQuery> {
         self.guesses.borrow().first().map(|&(query, _)| query)

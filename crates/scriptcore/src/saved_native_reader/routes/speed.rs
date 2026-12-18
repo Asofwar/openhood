@@ -18,6 +18,9 @@ pub(crate) struct PlanRecord {
     pub(crate) slot: usize,
     pub(crate) start: Option<[f32; 3]>,
     pub(crate) passes: usize,
+    /// The managed questions asked, one per pass after the first before
+    /// they were asked in batches.
+    pub(crate) asked: usize,
     pub(crate) elapsed: Duration,
     /// The time of the final pass alone, the cost without replays.
     pub(crate) last: Duration,
@@ -117,6 +120,7 @@ fn plan_once(
             _ => None,
         },
         passes,
+        asked: calls.asked(),
         elapsed,
         last,
         text,
