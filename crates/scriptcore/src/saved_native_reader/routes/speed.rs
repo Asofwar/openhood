@@ -82,7 +82,8 @@ fn plan_once(
     let previous = route.borrow().snapshot();
     let random = reader.routes.random.borrow().clone();
     let goals = reader.routes.goal_locations.borrow().clone();
-    let mut calls = PortalCalls::new(7);
+    static HISTORY: std::sync::Mutex<LockHistory> = std::sync::Mutex::new(LockHistory::new());
+    let mut calls = PortalCalls::new(7).with_history(&HISTORY);
     let mut passes = 0;
     let started = Instant::now();
     let mut last;
