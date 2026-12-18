@@ -533,6 +533,14 @@ impl SavedLotFootprint {
         [cos * x - sin * z, sin * x + cos * z]
     }
 
+    /// Whether the lot's own frame holds the world point: local X and Z lie
+    /// in `[0, width] x [0, depth]`, borders included.
+    fn holds(self, position: [f32; 3]) -> bool {
+        let [x, z] = self.local_position(position);
+        let [width, depth] = self.dimensions;
+        (0.0..=width as f32).contains(&x) && (0.0..=depth as f32).contains(&z)
+    }
+
     fn room(self, bytes: &[u8], local: [f32; 2], level: i32) -> Option<i16> {
         let [low, high] = self.level_range;
         let levels = u32::try_from(high.checked_sub(low)?.checked_add(1)?).ok()?;
@@ -1010,6 +1018,25 @@ pub(super) fn room_at_lot_position(
     definition: i32,
 ) -> Result<i16> {
     Ok(lot_location_on_lot(package, lot_id, position, definition)?.2)
+}
+
+/// Whether the saved lot's own frame holds the world X and Z, the test by
+/// which `World_GetLotLocationImpl` picks the lot. [`lot_location_on_lot`]
+/// derives its local position from the same frame.
+pub(super) fn lot_frame_holds(
+    package: &oh_dbpf::Package,
+    lot_id: u64,
+    position: [f32; 3],
+) -> Result<bool> {
+    let bytes = read_lot_resource(
+        package,
+        Tgi {
+            type_id: types::LDES,
+            group: 0,
+            instance: lot_id,
+        },
+    )?;
+    Ok(SavedLotFootprint::parse(&bytes)?.holds(position))
 }
 
 /// Lot-local tile, level and room of a world position on an ordinary saved lot.
@@ -4481,4 +4508,106 @@ pub(super) fn special_lot(package: &oh_dbpf::Package, lot_id: u64) -> Result<Spe
         heights,
         rooms,
     })
+}
+
+#[cfg(test)]
+#[test]
+fn a_lot_frame_holds_its_border_and_nothing_past_it() {
+    let lot = |heading| SavedLotFootprint {
+        frame: NativeGroupFrame {
+            origin: [100.0, 5.0, 200.0],
+            heading,
+        },
+        dimensions: [30, 20],
+        level_range: [0, 1],
+    };
+    let straight = lot(0.0);
+    for inside in [
+        [100.0, 200.0],
+        [130.0, 220.0],
+        [100.0, 220.0],
+        [115.5, 207.25],
+    ] {
+        assert!(
+            straight.holds([inside[0], f32::NAN, inside[1]]),
+            "{inside:?}"
+        );
+    }
+    for outside in [
+        [99.99999, 210.0],
+        [130.00002, 210.0],
+        [115.0, 199.99998],
+        [115.0, 220.00002],
+        [f32::NAN, 210.0],
+        [115.0, f32::INFINITY],
+    ] {
+        assert!(
+            !straight.holds([outside[0], 5.0, outside[1]]),
+            "{outside:?}"
+        );
+    }
+    // A quarter turn maps world +X onto local +Z.
+    let turned = lot(std::f32::consts::FRAC_PI_2);
+    assert!(turned.holds([110.0, 5.0, 190.0]));
+    assert!(!turned.holds([110.0, 5.0, 210.0]));
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires the Aurora Skies P01 saved world"]
+fn every_border_point_a_lot_frame_holds_gets_a_lot_location() -> Result<()> {
+    let path = std::env::var_os("OPENHOOD_TEST_SAVE_WORLD").context("missing P01 save world")?;
+    let package = oh_dbpf::Package::open(std::path::PathBuf::from(path))?;
+    let (mut lots, mut held, mut rounded_out) = (0, 0, 0);
+    for entry in package
+        .entries()
+        .iter()
+        .filter(|entry| entry.tgi.type_id == types::LOT_LOCATION)
+    {
+        let placement = oh_formats::lot_routing::parse(&package.read(entry)?)?.placement();
+        let id = placement.id();
+        let [.., max_x, max_z] = placement.local_bounds();
+        let (width, depth) = (max_x - 0.5, max_z - 0.5);
+        let height = lot_base_height(&package, id)?;
+        lots += 1;
+        for step in 0..=24 {
+            let along = step as f32 / 24.0;
+            for inset in [0.0, 1e-5, 1e-3] {
+                for local in [
+                    [inset, along * depth],
+                    [width - inset, along * depth],
+                    [along * width, inset],
+                    [along * width, depth - inset],
+                ] {
+                    // The routing matrix places the point; the lot's own
+                    // frame may round it past the border.
+                    let [x, _, z] = placement.local_to_world([local[0], 0.0, local[1]]);
+                    let position = [x, height, z];
+                    if !lot_frame_holds(&package, id, position)? {
+                        rounded_out += 1;
+                        continue;
+                    }
+                    held += 1;
+                    lot_location_on_lot(&package, id, position, 2)
+                        .with_context(|| format!("lot {id:016X} at {position:?}"))?;
+                }
+            }
+        }
+    }
+    println!("lots={lots} held={held} rounded_out={rounded_out}");
+    assert!(lots > 0 && held > 0 && rounded_out > 0);
+    Ok(())
+}
+
+#[cfg(test)]
+fn lot_base_height(package: &oh_dbpf::Package, lot_id: u64) -> Result<f32> {
+    let bytes = read_lot_resource(
+        package,
+        Tgi {
+            type_id: types::LDES,
+            group: 0,
+            instance: lot_id,
+        },
+    )?;
+    Ok(lot::parse_description(&bytes)?.origin[1])
 }

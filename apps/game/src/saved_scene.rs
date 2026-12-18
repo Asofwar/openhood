@@ -753,6 +753,7 @@ impl SavedSceneWorker {
                 let mut thumbnail = lot_thumbnail::Snapshot::default();
                 let mut portrait_filters=export_portrait::Filters::default();
                 let mut gallery = startup_thumbnails::Assets::default();
+                let mut waiting_photos = photo_queue::Waiting::default();
                 for message in incoming {
                     match message {
                         SceneRequest::Window(source, camera, set_display, reply) => {
@@ -776,11 +777,15 @@ impl SavedSceneWorker {
                             request.execute(saved_renderer(&mut renderer), &game, active_lot);
                         }
                         SceneRequest::Photo(request, reply) => {
-                            let result = catch_unwind(AssertUnwindSafe(|| {
-                                let renderer = saved_renderer(&mut renderer)?;
-                                renderer.capture_photo(active_lot, request.style, &request.subjects, live.map(|source| source.photo_trace))
-                            })).unwrap_or_else(|_| Err(anyhow::anyhow!("photo renderer panicked")));
-                            let _ = reply.send(result);
+                            // Without live frames no model can arrive later.
+                            let ready = live.is_none()
+                                || has_photo_subject(&renderer, active_lot, &request.subjects);
+                            if !ready {
+                                let _ = writeln!(io::stderr().lock(), "Photo capture waits for a model of subjects {:X?}", request.subjects);
+                            }
+                            if let Some((request, reply)) = waiting_photos.offer(request, reply, ready) {
+                                let _ = reply.send(capture_photo(&mut renderer, active_lot, &request, live));
+                            }
                         }
                         SceneRequest::GroupPortrait(request, reply) => {
                             let result = catch_unwind(AssertUnwindSafe(|| {
@@ -866,6 +871,14 @@ impl SavedSceneWorker {
                                 );
                             }
                             let _ = request.reply.send(result);
+                            if live.is_some() {
+                                let due = waiting_photos.after_frame(|subjects| {
+                                    has_photo_subject(&renderer, active_lot, subjects)
+                                });
+                                for (request, reply) in due {
+                                    let _ = reply.send(capture_photo(&mut renderer, active_lot, &request, live));
+                                }
+                            }
                         }
                         SceneRequest::Detail(request) => {
                             let current = worker_details
@@ -1047,6 +1060,32 @@ fn draw_lot(
             Err(anyhow::anyhow!("saved scene renderer panicked"))
         }
     }
+}
+
+/// Whether the opened renderer holds a model of any photo subject.
+fn has_photo_subject(
+    renderer: &Option<std::result::Result<SavedSceneRenderer, String>>,
+    active_lot: u64,
+    subjects: &[u64],
+) -> bool {
+    matches!(renderer, Some(Ok(renderer)) if renderer.has_photo_subject(active_lot, subjects))
+}
+
+fn capture_photo(
+    renderer: &mut Option<std::result::Result<SavedSceneRenderer, String>>,
+    active_lot: u64,
+    request: &photo_queue::Request,
+    live: Option<LiveSceneSources>,
+) -> Result<Vec<u8>> {
+    catch_unwind(AssertUnwindSafe(|| {
+        saved_renderer(renderer)?.capture_photo(
+            active_lot,
+            request.style,
+            &request.subjects,
+            live.map(|source| source.photo_trace),
+        )
+    }))
+    .unwrap_or_else(|_| Err(anyhow::anyhow!("photo renderer panicked")))
 }
 
 fn saved_renderer(

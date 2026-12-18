@@ -3545,6 +3545,45 @@ fn saved_point_lot(position: [f32; 3]) -> Option<Option<SavedPointLot>> {
     Some((lot != reader.global_object_group).then_some((package, lot)))
 }
 
+/// The lot `World_GetLotLocationImpl` reports for a world position, or the
+/// name of the check that could not decide it. `Ok(None)` is a point on no lot.
+///
+/// TS3W takes the first lot whose own frame holds X and Z; the height takes
+/// no part. The routing placement, padded by half a tile, only preselects
+/// the lots to test, because its matrix rounds differently at the border.
+/// The order of TS3W's lot list is not established, so a point two frames
+/// hold stays undecided.
+#[cfg(native_stubs)]
+fn saved_frame_lot(position: [f32; 3]) -> Result<Option<SavedPointLot>, String> {
+    let [x, _, z] = position;
+    if !x.is_finite() || !z.is_finite() {
+        return Ok(None);
+    }
+    let Some(package) =
+        crate::save_resource_scope::active_package().map_err(|_| "save_scope".to_owned())?
+    else {
+        return Ok(None);
+    };
+    let readers = READERS.lock().map_err(|_| "reader_lock".to_owned())?;
+    let reader = readers.active.as_ref().ok_or("no_reader")?;
+    let routing = reader.routing.as_ref().ok_or("no_routing")?;
+    let mut selected = None;
+    for lot in &routing.lots {
+        if !lot.contains_world_xz([x, 0.0, z]) {
+            continue;
+        }
+        let id = lot.id();
+        let holds = crate::save_handles::lot_frame_holds(&package, id, position)
+            .map_err(|error| format!("lot_frame lot={id:016X} error=\"{error:#}\""))?;
+        if holds {
+            if let Some(first) = selected.replace(id) {
+                return Err(format!("two_lots lots={first:016X},{id:016X}"));
+            }
+        }
+    }
+    Ok(selected.map(|lot| (package, lot)))
+}
+
 #[cfg(native_stubs)]
 pub(crate) fn room_at_position(position: [f32; 3], definition: i32) -> i16 {
     let room = || -> Option<i16> {

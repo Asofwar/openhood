@@ -122,6 +122,22 @@ fn subject(gpu: Gpu<'_>, lot: &OpenLot, sims: &sims::Scene, guid: u64) -> Result
 }
 
 impl SavedSceneRenderer {
+    /// Whether the active lot holds a model of any photo subject. The test
+    /// follows the choice [`subject`] makes, without touching the GPU.
+    pub(super) fn has_photo_subject(&self, active_lot: u64, subjects: &[u64]) -> bool {
+        let Some((_, lot, sims)) = self.lots.get(&active_lot) else {
+            return false;
+        };
+        subjects.iter().any(|&guid| {
+            if let Some((id, ..)) = sims.photo_actor(guid) {
+                return lot.photo_character(id).is_some();
+            }
+            let mut found = false;
+            lot.visit_photo_models(|owner, _, _, _| found |= owner == Some(guid));
+            found
+        })
+    }
+
     pub(super) fn capture_photo(
         &mut self,
         active_lot: u64,

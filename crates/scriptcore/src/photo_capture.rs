@@ -57,24 +57,51 @@ fn render(style: u32, subjects: &[u64]) -> Result<Vec<u8>> {
     Ok(image)
 }
 
+/// One `PHOTO_FAIL` line: the refusing check, then the request's inputs.
+fn photo_fail_line(check: &str, style: u32, subjects: Option<&[u64]>, detail: &str) -> String {
+    let subjects = subjects.map_or_else(
+        || "invalid".to_owned(),
+        |ids| {
+            let ids: Vec<_> = ids.iter().map(|id| format!("{id:016X}")).collect();
+            format!("[{}]", ids.join(","))
+        },
+    );
+    format!("PHOTO_FAIL entry=World_CapturePhoto check={check} style={style} subjects={subjects}{detail}")
+}
+
 pub(crate) fn request(style: u32, subjects: Option<Option<Vec<u64>>>, callback: *mut c_void) {
     use crate::saved_native_reader::record_unimplemented;
     const IMPORT: &str = "World_CapturePhoto";
     let caller = crate::tasks::oh_task_current();
-    let (Some(subjects), Some(sink)) = (subjects, SINK.get()) else {
+    let subjects = subjects.map(Option::unwrap_or_default);
+    // Counts the refusal and names its check under `OPENHOOD_QUERY_TRACE`.
+    let refuse = |check: &str, detail: &str| {
+        if crate::saved_native_reader::sacs::query_trace() {
+            eprintln!(
+                "{}",
+                photo_fail_line(check, style, subjects.as_deref(), detail)
+            );
+        }
         record_unimplemented(IMPORT);
-        return;
     };
-    if callback.is_null() || caller == 0 {
-        record_unimplemented(IMPORT);
-        return;
+    let Some(ids) = subjects.as_deref() else {
+        return refuse("subject_array", "");
+    };
+    let Some(sink) = SINK.get() else {
+        return refuse("result_sink", "");
+    };
+    if callback.is_null() {
+        return refuse("null_callback", "");
+    }
+    if caller == 0 {
+        return refuse("no_task", "");
     }
     // A cancelled task does not own a result. In particular, it must not
     // create a new resource after the corresponding world was detached.
-    let Some(photo) = crate::tasks::external(|| render(style, &subjects.unwrap_or_default()))
-    else {
+    let Some(photo) = crate::tasks::external(|| render(style, ids)) else {
         return;
     };
+    let rendered = photo.is_ok();
     let result = photo.and_then(|image| crate::photo_resource::store(&image));
     let (instance, type_id, group) = match &result {
         Ok(key) => (key.instance, key.type_id, key.group),
@@ -89,8 +116,13 @@ pub(crate) fn request(style: u32, subjects: Option<Option<Vec<u64>>>, callback: 
     };
     // The borrowed delegate is valid only on the resumed P/Invoke stack.
     let delivered = sink(callback, caller, instance, type_id, group);
-    if result.is_err() || delivered != 1 {
-        record_unimplemented(IMPORT);
+    match &result {
+        Err(error) => refuse(
+            if rendered { "store" } else { "render" },
+            &format!(" error=\"{error:#}\""),
+        ),
+        Ok(_) if delivered != 1 => refuse("deliver", &format!(" status={delivered}")),
+        Ok(_) => {}
     }
 }
 
@@ -115,6 +147,24 @@ mod tests {
         }
         unsafe { out.write_bytes(42, size) };
         1
+    }
+
+    #[test]
+    fn a_photo_refusal_line_names_the_check_and_the_inputs() {
+        assert_eq!(
+            photo_fail_line(
+                "render",
+                0,
+                Some(&[0x880F_00E0_8440_7590, 6]),
+                " error=\"x\""
+            ),
+            "PHOTO_FAIL entry=World_CapturePhoto check=render style=0 \
+             subjects=[880F00E084407590,0000000000000006] error=\"x\""
+        );
+        assert_eq!(
+            photo_fail_line("subject_array", 3, None, ""),
+            "PHOTO_FAIL entry=World_CapturePhoto check=subject_array style=3 subjects=invalid"
+        );
     }
 
     #[test]
