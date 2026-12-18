@@ -64,6 +64,9 @@ pub unsafe extern "system" fn oh_object_create(
         create_pinned(key, &[])
     } else if overrides.is_null() || length > i32::MAX as usize {
         reader::record_unimplemented(ENTRY_POINT);
+        if std::env::var_os("OPENHOOD_QUERY_TRACE").is_some() {
+            eprintln!("CREATE_FAIL key={key} stage=overrides_pointer overrides={length}");
+        }
         0
     } else {
         // SAFETY: The bridge pins the managed array for this call.
@@ -130,16 +133,24 @@ pub(crate) unsafe fn create_from_buffer(
 pub(crate) fn create_pinned(key: Tgi, bytes: &[u8]) -> u64 {
     match catch_unwind(|| create_object(key, bytes)) {
         Ok(Ok(guid)) => guid.unwrap_or(0),
-        Ok(Err(error)) => {
+        Ok(Err(failure)) => {
             reader::record_unimplemented(ENTRY_POINT);
-            let _ = writeln!(
-                io::stderr().lock(),
-                "Cannot create catalog object: {error:#}"
-            );
+            let mut stderr = io::stderr().lock();
+            let _ = writeln!(stderr, "Cannot create catalog object: {:#}", failure.error);
+            if std::env::var_os("OPENHOOD_QUERY_TRACE").is_some() {
+                let _ = writeln!(stderr, "{}", failure.line(key, bytes.len()));
+            }
             0
         }
         Err(_) => {
             reader::record_unimplemented(ENTRY_POINT);
+            if std::env::var_os("OPENHOOD_QUERY_TRACE").is_some() {
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "CREATE_FAIL key={key} stage=panic overrides={}",
+                    bytes.len()
+                );
+            }
             0
         }
     }
@@ -275,8 +286,15 @@ impl<'a> CatalogOverrides<'a> {
     }
 }
 
-fn create_object(key: Tgi, bytes: &[u8]) -> Result<Option<u64>> {
-    create_catalog(key, CatalogOverrides::parse(bytes)?, None)
+fn create_object(key: Tgi, bytes: &[u8]) -> std::result::Result<Option<u64>, CreateFailure> {
+    let overrides = CatalogOverrides::parse(bytes).map_err(|error| CreateFailure {
+        stage: "overrides",
+        error,
+        class: None,
+        outfit: None,
+        rig: None,
+    })?;
+    create_catalog(key, overrides, None)
 }
 
 pub(crate) fn import_object(
@@ -293,50 +311,110 @@ pub(crate) fn import_object(
     create_catalog(key, overrides, Some(id)).is_ok_and(|result| result == Some(id))
 }
 
+/// A refused creation: the check that refused it and the cause.
+struct CreateFailure {
+    stage: &'static str,
+    error: anyhow::Error,
+    class: Option<String>,
+    outfit: Option<Tgi>,
+    rig: Option<Tgi>,
+}
+
+impl CreateFailure {
+    /// One diagnostic line with the catalog key and the creation inputs.
+    fn line(&self, key: Tgi, overrides: usize) -> String {
+        let key_or_dash = |key: Option<Tgi>| key.map_or_else(|| "-".into(), |key| key.to_string());
+        format!(
+            "CREATE_FAIL key={key} stage={} overrides={overrides} class={} outfit={} rig={} error={:#}",
+            self.stage,
+            self.class.as_deref().unwrap_or("-"),
+            key_or_dash(self.outfit),
+            key_or_dash(self.rig),
+            self.error
+        )
+    }
+}
+
+/// Names the check whose error refuses the creation.
+fn at(stage: &'static str) -> impl FnOnce(anyhow::Error) -> (&'static str, anyhow::Error) {
+    move |error| (stage, error)
+}
+
 fn create_catalog(
     key: Tgi,
     overrides: CatalogOverrides<'_>,
     reserved: Option<u64>,
-) -> Result<Option<u64>> {
-    if reserved.is_none() {
-        ensure!(
-            CALLBACKS.get().is_some(),
-            "managed object factory is unavailable"
-        );
-    }
-    ensure!(
-        key.type_id == types::OBJD,
-        "unsupported object catalog key {key}"
+) -> std::result::Result<Option<u64>, CreateFailure> {
+    let (class, outfit, rig) = (
+        overrides.script_class.map(str::to_owned),
+        overrides.outfit,
+        overrides.rig,
     );
-    let Some(catalog) = catalog_resource(key)? else {
+    create_staged(key, overrides, reserved).map_err(|(stage, error)| CreateFailure {
+        stage,
+        error,
+        class,
+        outfit,
+        rig,
+    })
+}
+
+fn create_staged(
+    key: Tgi,
+    overrides: CatalogOverrides<'_>,
+    reserved: Option<u64>,
+) -> std::result::Result<Option<u64>, (&'static str, anyhow::Error)> {
+    if reserved.is_none() && CALLBACKS.get().is_none() {
+        return Err(at("factory")(anyhow::anyhow!(
+            "managed object factory is unavailable"
+        )));
+    }
+    if key.type_id != types::OBJD {
+        return Err(at("catalog_key")(anyhow::anyhow!(
+            "unsupported object catalog key {key}"
+        )));
+    }
+    let Some(catalog) = catalog_resource(key).map_err(at("objd"))? else {
         return Ok(None);
     };
-    let objk = objd::parse(&catalog)?
-        .model_link
-        .filter(|key| key.type_id == types::OBJK)
-        .context("catalog object has no OBJK link")?;
-    let object_key = catalog_resource(objk)?.context("missing catalog OBJK")?;
-    let class = objd::parse_objk_script_class(&object_key)?;
+    let objk = objd::parse(&catalog)
+        .map_err(anyhow::Error::from)
+        .and_then(|objd| {
+            objd.model_link
+                .filter(|key| key.type_id == types::OBJK)
+                .context("catalog object has no OBJK link")
+        })
+        .map_err(at("objd"))?;
+    let object_key = catalog_resource(objk)
+        .and_then(|data| data.context("missing catalog OBJK"))
+        .map_err(at("objk"))?;
+    let class = objd::parse_objk_script_class(&object_key)
+        .map_err(anyhow::Error::from)
+        .map_err(at("objk"))?;
     let script =
         if reserved.is_some() && overrides.script_class.or(class).map_or(true, str::is_empty) {
             None
         } else {
-            Some(overrides.script(class)?)
+            Some(overrides.script(class).map_err(at("script_class"))?)
         };
     let (model, receivers, mut components) = catalog_parts(
         &object_key,
         overrides.realtime,
         overrides.sim_pose,
         overrides.rig,
-    )?;
+    )
+    .map_err(at("components"))?;
     let visual = model.visual;
     // Creation data overrides properties only on components that receive it.
     // A failure proxy, for example, can receive the original Sim arguments.
-    let sim = if objd::objk_has_component(&object_key, 0x2270_6EFA)? {
+    let sim = if objd::objk_has_component(&object_key, 0x2270_6EFA)
+        .map_err(|e| at("components")(e.into()))?
+    {
         Some(reader::CreatedSim {
             rig: overrides.rig,
             outfit: overrides.outfit,
-            animation: objd::objk_has_component(&object_key, 0xEE17_C6AD)?,
+            animation: objd::objk_has_component(&object_key, 0xEE17_C6AD)
+                .map_err(|e| at("components")(e.into()))?,
             steering: model.steering,
             model: model.appearance.material.is_some(),
             sacs: components.sacs,
@@ -348,22 +426,22 @@ fn create_catalog(
     if sim.is_some() {
         components = reader::CatalogAnimation::default();
     }
-    let object = reader::stage_import(key, model, components, reserved)?;
+    let object = reader::stage_import(key, model, components, reserved).map_err(at("stage"))?;
     if let Some(script) = &script {
         if let Err(error) = reader::stage_script(object, script.clone()) {
             reader::rollback_object(object);
-            return Err(error);
+            return Err(at("script")(error));
         }
     }
     if let Some(sim) = sim {
         if let Err(error) = reader::stage_sim(object, sim) {
             reader::rollback_object(object);
-            return Err(error.context("creating Sim components"));
+            return Err(at("sim")(error.context("creating Sim components")));
         }
     }
     if let Err(error) = reader::scene_entry::configure(object, receivers) {
         reader::rollback_object(object);
-        return Err(error.context("binding the scene receivers"));
+        return Err(at("scene")(error.context("binding the scene receivers")));
     }
     if let Some(materials) = visual.and_then(|visual| catalog_materials(visual).ok()) {
         reader::bind_catalog_materials(object, materials);
@@ -382,7 +460,9 @@ fn create_catalog(
         remove_managed_proxy(object.guid, "Simulator_CreateObjectImpl");
     }
     reader::rollback_object(object);
-    anyhow::bail!("object scope changed while creating {key}")
+    Err(at("publish")(anyhow::anyhow!(
+        "object scope changed while creating {key}"
+    )))
 }
 
 /// Catalog construction and scriptless JAZZ props use the same OBJK components.
@@ -614,6 +694,32 @@ pub(crate) mod tests {
         let offset = data.len() as u32 - 8;
         data[4..8].copy_from_slice(&offset.to_le_bytes());
         data
+    }
+
+    #[test]
+    fn a_refused_creation_names_its_check_and_inputs() {
+        let key = Tgi {
+            type_id: 0x0319_E4F1,
+            group: 2,
+            instance: 3,
+        };
+        let outfit = Tgi {
+            type_id: types::SIMO,
+            group: 0,
+            instance: 0x132D_22D8_FA34_CADA,
+        };
+        let overrides = CatalogOverrides {
+            outfit: Some(outfit),
+            ..Default::default()
+        };
+        let failure = create_catalog(key, overrides, Some(5)).unwrap_err();
+        assert_eq!(failure.stage, "catalog_key");
+        assert_eq!(
+            failure.line(key, 12),
+            "CREATE_FAIL key=0319E4F1:00000002:0000000000000003 stage=catalog_key overrides=12 \
+             class=- outfit=025ED6F4:00000000:132D22D8FA34CADA rig=- \
+             error=unsupported object catalog key 0319E4F1:00000002:0000000000000003"
+        );
     }
 
     #[test]
