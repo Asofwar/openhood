@@ -1,4 +1,4 @@
-mod changes;
+pub(crate) mod changes;
 mod filters;
 mod package;
 

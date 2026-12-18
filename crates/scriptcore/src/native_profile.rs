@@ -39,6 +39,54 @@ thread_local! {
     static NESTED: RefCell<Vec<Open>> = const { RefCell::new(Vec::new()) };
     /// Total time of [`working`] sections on this thread.
     static WORKED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The route search stage running on this thread, since when, and the
+    /// stage times not yet handed to the profile.
+    static STAGES: RefCell<Stages> = const {
+        RefCell::new(Stages {
+            current: None,
+            done: Vec::new(),
+        })
+    };
+}
+
+struct Stages {
+    current: Option<(&'static str, Instant)>,
+    done: Vec<Entry>,
+}
+
+impl Stages {
+    fn close(&mut self, now: Instant) {
+        let Some((name, since)) = self.current.take() else {
+            return;
+        };
+        let ns = saturating_ns(now.duration_since(since));
+        let index = match self.done.iter().position(|entry| entry.function == name) {
+            Some(index) => index,
+            None => {
+                self.done.push(Entry {
+                    class: "stage",
+                    function: name,
+                    ..Entry::default()
+                });
+                self.done.len() - 1
+            }
+        };
+        let entry = &mut self.done[index];
+        entry.calls += 1;
+        entry.total_ns = entry.total_ns.saturating_add(ns);
+        entry.self_ns = entry.total_ns;
+        entry.max_ns = entry.max_ns.max(ns);
+    }
+}
+
+/// `OPENHOOD_NATIVE_PROFILE_STAGES=1` adds route search stages to the
+/// profile. They cost a clock read per stage change, so they are separate.
+fn stages_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        PROFILE.get_or_init(Profile::from_env).is_some()
+            && std::env::var_os("OPENHOOD_NATIVE_PROFILE_STAGES").is_some_and(|v| v == "1")
+    })
 }
 
 /// Time inside an open call that is not its own.
@@ -72,6 +120,8 @@ struct Frames {
 struct State {
     /// Indexed by the generated function number.
     entries: Vec<Entry>,
+    /// Wall time of route search stages, see [`stage`].
+    stages: HashMap<&'static str, Entry>,
     frames: Frames,
     frame_log: Option<BufWriter<File>>,
 }
@@ -152,6 +202,77 @@ impl Drop for Call {
     }
 }
 
+/// Starts route search stage `name` on this thread and ends the previous
+/// one. The time between two stage marks goes to the earlier stage, so the
+/// stages of one search add up to its wall time. Nothing happens while the
+/// profile is off.
+#[inline]
+pub(crate) fn stage(name: &'static str) {
+    if !stages_on() {
+        return;
+    }
+    let _ = STAGES.try_with(|stages| {
+        let mut stages = stages.borrow_mut();
+        if stages
+            .current
+            .is_some_and(|(current, _)| std::ptr::eq(current, name))
+        {
+            return;
+        }
+        let now = Instant::now();
+        stages.close(now);
+        stages.current = Some((name, now));
+    });
+}
+
+/// Counts one event, such as a cache hit, as a stage without time.
+#[cfg(native_stubs)]
+pub(crate) fn tally(name: &'static str) {
+    if !stages_on() {
+        return;
+    }
+    let _ = STAGES.try_with(|stages| {
+        let mut stages = stages.borrow_mut();
+        let now = Instant::now();
+        let running = stages.current.take();
+        stages.current = Some((name, now));
+        stages.close(now);
+        stages.current = running;
+    });
+}
+
+/// Runs a route search as stage `name` and its later stages. The stages
+/// end with the search, also when it unwinds.
+#[cfg(native_stubs)]
+pub(crate) fn stages<T>(name: &'static str, search: impl FnOnce() -> T) -> T {
+    struct End;
+    impl Drop for End {
+        fn drop(&mut self) {
+            stage_end();
+        }
+    }
+    stage(name);
+    let _end = End;
+    search()
+}
+
+/// Ends the running route search stage on this thread and hands the
+/// stage times to the profile.
+#[cfg(native_stubs)]
+fn stage_end() {
+    if !stages_on() {
+        return;
+    }
+    let done = STAGES.try_with(|stages| {
+        let mut stages = stages.borrow_mut();
+        stages.close(Instant::now());
+        std::mem::take(&mut stages.done)
+    });
+    if let (Ok(done), Some(profile)) = (done, PROFILE.get_or_init(Profile::from_env)) {
+        profile.add_stages(done);
+    }
+}
+
 fn open_call() -> bool {
     // Calls are open only while the profile is on.
     NESTED
@@ -227,6 +348,7 @@ impl Profile {
             outer_calls: AtomicU64::new(0),
             state: Mutex::new(State {
                 entries: Vec::new(),
+                stages: HashMap::new(),
                 frames: Frames::default(),
                 frame_log,
             }),
@@ -235,6 +357,22 @@ impl Profile {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[cfg(native_stubs)]
+    fn add_stages(&self, done: Vec<Entry>) {
+        let mut state = self.lock();
+        for stage in done {
+            let entry = state.stages.entry(stage.function).or_insert(Entry {
+                class: "stage",
+                function: stage.function,
+                ..Entry::default()
+            });
+            entry.calls += stage.calls;
+            entry.total_ns = entry.total_ns.saturating_add(stage.total_ns);
+            entry.self_ns = entry.total_ns;
+            entry.max_ns = entry.max_ns.max(stage.max_ns);
+        }
     }
 
     fn frame(&self, simulation_us: u64) {
@@ -262,14 +400,15 @@ impl Profile {
     /// the state lock so stubs on other threads are not held up.
     fn write(&self) {
         let _writing = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
-        let (frames, entries) = {
+        let (frames, entries, stages) = {
             let mut state = self.lock();
             if let Some(log) = state.frame_log.as_mut() {
                 let _ = log.flush();
             }
-            (state.frames.clone(), state.entries.clone())
+            let stages: Vec<Entry> = state.stages.values().copied().collect();
+            (state.frames.clone(), state.entries.clone(), stages)
         };
-        let text = render(&frames, &entries);
+        let text = render(&frames, &entries, &stages);
         let mut partial = OsString::from(self.report.as_os_str());
         partial.push(".tmp");
         let partial = PathBuf::from(partial);
@@ -313,7 +452,7 @@ pub(crate) fn ranked(entries: &[Entry]) -> Vec<Entry> {
     ranked
 }
 
-fn render(frames: &Frames, entries: &[Entry]) -> String {
+fn render(frames: &Frames, entries: &[Entry], stages: &[Entry]) -> String {
     use std::fmt::Write as _;
     let ms = |ns: u64| ns as f64 / 1e6;
     let simulation_ns = frames.simulation_us.saturating_mul(1000);
@@ -356,6 +495,20 @@ fn render(frames: &Frames, entries: &[Entry]) -> String {
             entry.function
         );
     }
+    if !stages.is_empty() {
+        let _ = writeln!(text, "stage\ttotal_ms\tcalls\tmean_us\tmax_us\tname");
+        for entry in ranked(stages) {
+            let _ = writeln!(
+                text,
+                "stage\t{:.3}\t{}\t{:.2}\t{:.1}\t{}",
+                ms(entry.total_ns),
+                entry.calls,
+                entry.total_ns as f64 / entry.calls as f64 / 1e3,
+                entry.max_ns as f64 / 1e3,
+                entry.function
+            );
+        }
+    }
     text
 }
 
@@ -381,6 +534,31 @@ mod tests {
 
     fn leaked(report: PathBuf) -> &'static Profile {
         Box::leak(Box::new(Profile::new(report)))
+    }
+
+    #[test]
+    fn a_stage_runs_until_the_next_one_and_repeats_add_up() {
+        let start = Instant::now();
+        let at = |ms| start + std::time::Duration::from_millis(ms);
+        let mut stages = Stages {
+            current: Some(("a", start)),
+            done: Vec::new(),
+        };
+        stages.close(at(2));
+        stages.current = Some(("b", at(2)));
+        stages.close(at(3));
+        stages.current = Some(("a", at(3)));
+        stages.close(at(7));
+        let a = &stages.done[0];
+        assert_eq!(
+            (a.function, a.calls, a.total_ns, a.max_ns),
+            ("a", 2, 6_000_000, 4_000_000)
+        );
+        let b = &stages.done[1];
+        assert_eq!((b.function, b.calls, b.total_ns), ("b", 1, 1_000_000));
+        assert!(stages.current.is_none());
+        stages.close(at(9));
+        assert_eq!(stages.done.len(), 2);
     }
 
     fn call(profile: &'static Profile, slot: u32, function: &'static str) -> Call {

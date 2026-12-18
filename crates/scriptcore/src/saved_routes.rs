@@ -247,6 +247,12 @@ impl SavedRoute {
         &self.plan
     }
 
+    /// Routing words and the second object, which a plan may also write.
+    #[cfg(all(test, native_stubs))]
+    pub(crate) fn snapshot_words(&self) -> ([u32; 3], u64) {
+        (self.route.routing_words, self.route.object_fields[1])
+    }
+
     #[cfg(native_stubs)]
     pub(crate) fn obstruction_exclusions(&self) -> [u64; 2] {
         self.route.object_fields

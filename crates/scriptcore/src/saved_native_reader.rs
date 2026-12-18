@@ -433,6 +433,8 @@ pub(crate) mod menu;
 mod routes;
 #[cfg(native_stubs)]
 pub use menu::pie_menu;
+#[cfg(all(test, native_stubs))]
+pub(crate) use routes::speed as route_speed;
 pub(crate) mod sacs;
 #[cfg(native_stubs)]
 pub(crate) use routes::{

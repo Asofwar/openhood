@@ -120,7 +120,7 @@ fn existing_owner_reuses_the_saved_mask_until_removed() {
     assert_eq!(g.cell(at(0.01, 0.01), &cache).unwrap().unwrap().class, 0);
 }
 
-fn object_lot() -> super::LotGeometry {
+pub(crate) fn object_lot() -> super::LotGeometry {
     let mut f = Fixture::default();
     let ground = f.shape(7, 10, 0, 1.0, 0);
     let object = f.shape(4, 1, 1, 4.0, 0);
