@@ -118,7 +118,7 @@ impl Joint {
 /// The animated joint of a bone row, or `None` when the parent has no rig
 /// and the row's static record frame is the whole pose. A Sim or an object
 /// with an Animation component is expected to have a rig, so that fallback
-/// is traced under `OPENHOOD_QUERY_TRACE`.
+/// is traced once per parent and slot under `OPENHOOD_QUERY_TRACE`.
 pub(super) fn joint_or_record(reader: &Reader, link: NativeParent, bone: u32) -> Option<Joint> {
     let joint = Joint::new(reader, link, bone);
     if joint.is_none() && std::env::var_os("OPENHOOD_QUERY_TRACE").is_some() {
@@ -132,7 +132,17 @@ pub(super) fn joint_or_record(reader: &Reader, link: NativeParent, bone: u32) ->
             .components
             .get(&parent)
             .is_some_and(|c| c.has_animation_component());
-        if sim || animation {
+        // Once per parent and slot, like the joint's wait trace.
+        static TRACED: std::sync::OnceLock<
+            std::sync::Mutex<std::collections::HashSet<(u64, u32)>>,
+        > = std::sync::OnceLock::new();
+        let first = || {
+            TRACED
+                .get_or_init(Default::default)
+                .lock()
+                .is_ok_and(|mut seen| seen.insert((parent, link.slot_hash)))
+        };
+        if (sim || animation) && first() {
             eprintln!(
                 "SLOTS_STATIC parent={parent:016X} slot={:08X} bone={bone:08X} sim={sim} animation={animation}",
                 link.slot_hash
