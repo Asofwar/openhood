@@ -3399,8 +3399,8 @@ mod tests {
                 use std::fmt::Write as _;
                 let _ = writeln!(
                     text,
-                    "slot={} start={:?} passes={} {}",
-                    record.slot, record.start, record.passes, record.text
+                    "slot={} start={:?} asked={} {}",
+                    record.slot, record.start, record.asked, record.text
                 );
             }
             text
@@ -3419,11 +3419,12 @@ mod tests {
                 fastest = records.iter().map(|record| record.elapsed).collect();
                 for record in &records {
                     println!(
-                        "ROUTE_SPEED slot={} start={:?} passes={} ms={:.3}",
+                        "ROUTE_SPEED slot={} start={:?} passes={} ms={:.3} last_ms={:.3}",
                         record.slot,
                         record.start,
                         record.passes,
-                        record.elapsed.as_secs_f64() * 1e3
+                        record.elapsed.as_secs_f64() * 1e3,
+                        record.last.as_secs_f64() * 1e3
                     );
                 }
             } else {

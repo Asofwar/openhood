@@ -5,6 +5,9 @@
 //! follower's position, which gives trips across the neighbourhood with the
 //! real goals and filters. A managed portal question is answered with zero,
 //! the answer a failed lock handler gives, so the passes are reproducible.
+//! With `OPENHOOD_ROUTE_LOCKS=state` it is answered with its initial state
+//! instead, as a handler that keeps a door's setting does, so every portal
+//! of a lot asks in turn; `mixed` discourages half the portals.
 
 use std::time::{Duration, Instant};
 
@@ -15,7 +18,12 @@ pub(crate) struct PlanRecord {
     pub(crate) slot: usize,
     pub(crate) start: Option<[f32; 3]>,
     pub(crate) passes: usize,
+    /// The managed questions asked, one per pass after the first before
+    /// they were asked in batches.
+    pub(crate) asked: usize,
     pub(crate) elapsed: Duration,
+    /// The time of the final pass alone, the cost without replays.
+    pub(crate) last: Duration,
     /// Outcome bytes and every field the plan may write, in `Debug` form.
     pub(crate) text: String,
 }
@@ -27,6 +35,7 @@ pub(crate) fn plan_saved_routes(max_starts: usize) -> Vec<PlanRecord> {
     let package = crate::save_resource_scope::active_package().ok().flatten();
     let mut readers = super::super::READERS.lock().expect("reader lock");
     let reader = readers.active.as_mut().expect("mounted reader");
+    // The reader is released while the lock handler runs, as in the game.
     *reader.routes.random.get_mut() = NativeRandom::new(1);
     reader.routes.goal_locations.get_mut().clear();
     // Scripts request handles for saved payloads; give each route one.
@@ -51,44 +60,55 @@ pub(crate) fn plan_saved_routes(max_starts: usize) -> Vec<PlanRecord> {
         }
     }
     let mut edits = Edits::new(reader, &starts);
+    drop(readers);
     starts.truncate(max_starts);
     let mut records = Vec::new();
     for (slot, handle) in routes {
         let requests = std::iter::once(Request::Plan)
             .chain(starts.iter().copied().map(Request::ReplanFromPosition));
         for request in requests {
-            records.push(plan_once(reader, package.as_deref(), slot, handle, request));
+            records.push(plan_once(package.as_deref(), slot, handle, request));
+            let mut readers = super::super::READERS.lock().expect("reader lock");
+            let reader = readers.active.as_mut().expect("mounted reader");
             edits.between_plans(reader, records.len());
         }
     }
     records
 }
 
-fn plan_once(
-    reader: &Reader,
-    package: Option<&Package>,
-    slot: usize,
-    handle: u32,
-    request: Request,
-) -> PlanRecord {
-    let Some(Some(SavedPayload::Route(route))) = reader.payloads.get(slot) else {
-        unreachable!("filtered to route payloads");
+fn plan_once(package: Option<&Package>, slot: usize, handle: u32, request: Request) -> PlanRecord {
+    let lock = || super::super::READERS.lock().expect("reader lock");
+    let (previous, random, goals) = {
+        let readers = lock();
+        let reader = readers.active.as_ref().expect("mounted reader");
+        let previous = route_at(reader, slot).borrow().snapshot();
+        let random = reader.routes.random.borrow().clone();
+        let goals = reader.routes.goal_locations.borrow().clone();
+        (previous, random, goals)
     };
-    let previous = route.borrow().snapshot();
-    let random = reader.routes.random.borrow().clone();
-    let goals = reader.routes.goal_locations.borrow().clone();
-    let mut calls = PortalCalls::new(7);
+    static HISTORY: std::sync::Mutex<LockHistory> = std::sync::Mutex::new(LockHistory::new());
+    let mut calls = PortalCalls::new(7).with_history(&HISTORY);
     let mut passes = 0;
     let started = Instant::now();
+    let mut last;
     let outcome = loop {
         passes += 1;
+        let readers = lock();
+        let reader = readers.active.as_ref().expect("mounted reader");
+        let pass = Instant::now();
         let outcome = run_plan(reader, package, handle, request, &calls);
-        match calls.pending() {
-            Some(query) if passes < 64 => calls.resume(query, Ok(0)),
-            _ => break outcome,
+        last = pass.elapsed();
+        if calls.pending().is_none() || passes == 512 {
+            break outcome;
         }
+        let writes = super::super::READERS.writes();
+        drop(readers);
+        ask_batch(&mut calls, writes, handler);
     };
     let elapsed = started.elapsed();
+    let readers = lock();
+    let reader = readers.active.as_ref().expect("mounted reader");
+    let route = route_at(reader, slot);
     let text = {
         let route = route.borrow();
         format!(
@@ -108,8 +128,46 @@ fn plan_once(
             _ => None,
         },
         passes,
+        asked: calls.asked(),
         elapsed,
+        last,
         text,
+    }
+}
+
+fn route_at(reader: &Reader, slot: usize) -> &RefCell<Box<SavedRoute>> {
+    let Some(Some(SavedPayload::Route(route))) = reader.payloads.get(slot) else {
+        unreachable!("filtered to route payloads");
+    };
+    route
+}
+
+/// The managed lock handler: like the game's, it looks up the proxies of
+/// the routing Sim and the portal and the portal's parent through the
+/// natives, then answers.
+fn handler(query: PortalQuery) -> Result<u32, Unsupported> {
+    super::super::get_task(query.router, 0);
+    super::super::get_task(query.owner, 0);
+    super::super::parent_id(query.owner);
+    Ok(answer(query))
+}
+
+/// The managed answer: zero, or by `OPENHOOD_ROUTE_LOCKS` the query's
+/// initial state (`state`), or that state for half the portals and
+/// discouraged for the rest (`mixed`), which defeats most guesses.
+fn answer(query: PortalQuery) -> u32 {
+    use crate::route_search::planner::portal_state::{DISCOURAGED, LOCKED, UNLOCKED};
+    static MODE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let mode = *MODE.get_or_init(|| match std::env::var("OPENHOOD_ROUTE_LOCKS").as_deref() {
+        Ok("state") => Some(false),
+        Ok("mixed") => Some(true),
+        _ => None,
+    });
+    match mode {
+        None => 0,
+        Some(true) if (query.owner ^ u64::from(query.from)) & 1 == 1 => DISCOURAGED,
+        Some(_) if query.initially_locked => LOCKED,
+        Some(_) => UNLOCKED,
     }
 }
 
@@ -121,8 +179,8 @@ fn env_number(name: &str) -> Option<usize> {
 
 /// World edits of the benchmark, read once per test process:
 ///
-/// - `OPENHOOD_ROUTE_LOCKS=1` turns on every lot's portal lock callbacks,
-///   as scripts do for lots with locked doors;
+/// - `OPENHOOD_ROUTE_LOCKS=1` (`state`, `mixed`) turns on every lot's portal lock
+///   callbacks, as scripts do for lots with locked doors;
 /// - `OPENHOOD_ROUTE_HIDE=n` hides the footprints of the `n` objects with
 ///   routing shapes nearest to the followers before the first plan, as if
 ///   they were picked up, so plans meet edited lot geometry;
@@ -149,7 +207,9 @@ impl Edits {
         let Some(routing) = reader.routing.as_mut() else {
             return edits;
         };
-        if std::env::var_os("OPENHOOD_ROUTE_LOCKS").is_some_and(|value| value == "1") {
+        if std::env::var_os("OPENHOOD_ROUTE_LOCKS")
+            .is_some_and(|value| ["1", "state", "mixed"].iter().any(|mode| value == *mode))
+        {
             let lots: Vec<u64> = routing.portal_locks.keys().copied().collect();
             for &lot in &lots {
                 routing.set_portal_lock(lot, true);
