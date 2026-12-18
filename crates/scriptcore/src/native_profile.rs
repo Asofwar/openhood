@@ -199,13 +199,19 @@ impl Drop for Call {
         entry.total_ns = entry.total_ns.saturating_add(elapsed);
         entry.self_ns = entry.self_ns.saturating_add(elapsed.saturating_sub(inner));
         entry.max_ns = entry.max_ns.max(elapsed);
+        drop(state);
+        // A stage marked outside a route search, as by a slot or point
+        // query, ends with the native call instead of the next search.
+        #[cfg(native_stubs)]
+        self.profile.close_stages();
     }
 }
 
 /// Starts route search stage `name` on this thread and ends the previous
 /// one. The time between two stage marks goes to the earlier stage, so the
-/// stages of one search add up to its wall time. Nothing happens while the
-/// profile is off.
+/// stages of one search add up to its wall time. The last stage ends with
+/// the search or with the generated call that marked it. Nothing happens
+/// while the profile is off.
 #[inline]
 pub(crate) fn stage(name: &'static str) {
     if !stages_on() {
@@ -241,6 +247,26 @@ pub(crate) fn tally(name: &'static str) {
     });
 }
 
+/// Counts one event as [`tally`] does, named `<what> <file>:<line>` after
+/// a source location.
+#[cfg(native_stubs)]
+pub(crate) fn tally_at(what: &'static str, at: &'static std::panic::Location<'static>) {
+    type Names = HashMap<(&'static str, &'static str, u32), &'static str>;
+    static NAMES: Mutex<Option<Names>> = Mutex::new(None);
+    if !stages_on() {
+        return;
+    }
+    let name = {
+        let mut names = NAMES.lock().unwrap_or_else(PoisonError::into_inner);
+        let names = names.get_or_insert_with(HashMap::new);
+        // One leaked name per counted source line.
+        *names
+            .entry((what, at.file(), at.line()))
+            .or_insert_with(|| format!("{what} {}:{}", at.file(), at.line()).leak())
+    };
+    tally(name);
+}
+
 /// Runs a route search as stage `name` and its later stages. The stages
 /// end with the search, also when it unwinds.
 #[cfg(native_stubs)]
@@ -260,16 +286,8 @@ pub(crate) fn stages<T>(name: &'static str, search: impl FnOnce() -> T) -> T {
 /// stage times to the profile.
 #[cfg(native_stubs)]
 fn stage_end() {
-    if !stages_on() {
-        return;
-    }
-    let done = STAGES.try_with(|stages| {
-        let mut stages = stages.borrow_mut();
-        stages.close(Instant::now());
-        std::mem::take(&mut stages.done)
-    });
-    if let (Ok(done), Some(profile)) = (done, PROFILE.get_or_init(Profile::from_env)) {
-        profile.add_stages(done);
+    if let Some(profile) = PROFILE.get_or_init(Profile::from_env) {
+        profile.close_stages();
     }
 }
 
@@ -357,6 +375,22 @@ impl Profile {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Ends the running stage on this thread and adds the stage times.
+    #[cfg(native_stubs)]
+    fn close_stages(&self) {
+        if !stages_on() {
+            return;
+        }
+        let done = STAGES.try_with(|stages| {
+            let mut stages = stages.borrow_mut();
+            stages.close(Instant::now());
+            std::mem::take(&mut stages.done)
+        });
+        if let Some(done) = done.ok().filter(|done| !done.is_empty()) {
+            self.add_stages(done);
+        }
     }
 
     #[cfg(native_stubs)]

@@ -370,9 +370,24 @@ fn dispatch(
         }
         owner = Some(current);
         let result = run(reader, &calls);
-        if let Some(query) = calls.pending() {
+        if calls.pending().is_some() {
+            // Held since the pass began, so nothing has changed the world.
+            let writes = super::READERS.writes();
             drop(readers);
-            calls.resume(query, invoke(query));
+            let _callback = Callback::enter();
+            calls.answer(
+                |query| {
+                    crate::native_profile::tally("portal.asked");
+                    invoke(query)
+                },
+                || {
+                    let unchanged = super::READERS.writes() == writes;
+                    if !unchanged {
+                        crate::native_profile::tally("portal.changed");
+                    }
+                    unchanged
+                },
+            );
             continue;
         }
         reader.routes.completed = reader.routes.completed.wrapping_add(1);
@@ -388,6 +403,36 @@ fn dispatch(
         }
         super::record_unimplemented_in(reader, entry);
         return replan_unavailable();
+    }
+}
+
+thread_local! {
+    /// Whether this thread is in a managed portal callback of a route.
+    static IN_CALLBACK: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Marks a thread's managed portal callbacks until dropped.
+struct Callback;
+
+impl Callback {
+    fn enter() -> Self {
+        IN_CALLBACK.with(|inside| inside.set(true));
+        Self
+    }
+}
+
+impl Drop for Callback {
+    fn drop(&mut self) {
+        IN_CALLBACK.with(|inside| inside.set(false));
+    }
+}
+
+/// Counts, with the native profile's stages, each reader acquisition
+/// that may change the world during a portal callback by its source line,
+/// since it makes the next question wait for a new pass.
+pub(super) fn note_reader_lock(at: &'static std::panic::Location<'static>) {
+    if IN_CALLBACK.try_with(Cell::get).unwrap_or(false) {
+        crate::native_profile::tally_at("portal.reader-lock", at);
     }
 }
 
@@ -631,8 +676,11 @@ pub(super) mod tests {
             "Route_Replan",
             |_, calls| {
                 timestamps.push(calls.timestamp);
-                assert_eq!(calls.query(query)?, 1);
-                assert_eq!(calls.query(reverse)?, 3);
+                // A pass that guesses an answer is discarded.
+                let answers = [calls.query(query)?, calls.query(reverse)?];
+                if calls.finished() {
+                    assert_eq!(answers, [1, 3]);
+                }
                 Ok(crate::route_plan::result_with_status(16))
             },
             |request| {
