@@ -56,7 +56,7 @@ impl NativeObjects {
         }
         let pose = if let Some(parent) = local.parent {
             let (owner, slot) = self.binding(handle, parent.guid)?;
-            owner.child(&slot, local)
+            owner.recorded_child(&slot, self.record_frames.get(&handle), local)
         } else {
             SavedPose::root(local)
         };

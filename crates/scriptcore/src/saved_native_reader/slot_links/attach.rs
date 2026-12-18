@@ -441,11 +441,25 @@ fn attach(
         "invalid slot frame"
     );
     let before = super::super::motion::subtree_insertions(reader, child);
-    let status = match offset {
-        Some((local, _)) => reader
-            .world
-            .attach_with_offset(child, local, frame, containment),
-        None => reader.world.attach_to_slot(child, link, frame, containment),
+    // The body composes the slot's static frame, not the joint's pose.
+    let status = match (offset, &joint) {
+        (offset, Some(_)) => {
+            let identity = NativeTransform {
+                position: [0.; 3],
+                rotation: [0., 0., 0., 1.],
+                parent: Some(link),
+            };
+            let (local, replace) = offset.map_or((identity, false), |(local, _)| (local, true));
+            reader
+                .world
+                .attach_with_record(child, local, frame, slot.matrix, containment, replace)
+        }
+        (Some((local, _)), None) => {
+            reader
+                .world
+                .attach_with_offset(child, local, frame, containment)
+        }
+        (None, None) => reader.world.attach_to_slot(child, link, frame, containment),
     }
     .context("unresolved attachment hierarchy")?;
     super::super::motion::reindex_moved(reader, before);

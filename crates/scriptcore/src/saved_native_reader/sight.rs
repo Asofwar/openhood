@@ -172,7 +172,14 @@ pub(super) mod bridge {
     /// transforms. The fallback basis lacks the original rounding.
     fn query_state(reader: &Reader, guid: u64) -> Option<(BodyState, bool)> {
         let object = reader.world.get(reader.world.handle_for_guid(guid)?)?;
-        if let Some(transform) = reader.world.spatial_transform(guid) {
+        let attached_body = || {
+            reader
+                .world
+                .has_record_frame(guid)
+                .then(|| reader.world.body_insertion(guid))
+                .flatten()
+        };
+        if let Some(transform) = reader.world.spatial_transform(guid).or_else(attached_body) {
             let state = BodyState {
                 position: transform.position,
                 rotation: transform.rotation,
@@ -296,7 +303,7 @@ pub(super) mod bridge {
         }
         let state = match loaded_chain(reader, guid) {
             Ok(LoadedChain::Unlinked) => unlinked_state(reader, object),
-            Ok(LoadedChain::Above) | Err(ChainGap::Skipped { .. }) => {
+            Ok(LoadedChain::Above) | Err(ChainGap::Skipped { .. } | ChainGap::Joint { .. }) => {
                 return UnshapedReach::Unknown
             }
             _ => state(reader, guid),
@@ -389,9 +396,13 @@ pub(super) mod bridge {
     /// move it along, whatever the groups of the two objects. Two cases stay
     /// unknown. A saved link the load skipped leaves the child a root in the
     /// original; when its pose changes while OpenHood still keeps that
-    /// parent, OpenHood cannot tell a setter from a new attachment. A
-    /// runtime link to an animated joint is known only within one group: how
-    /// the record composes a joint frame is not established. The original
+    /// parent, OpenHood cannot tell a setter from a new attachment. A slot
+    /// that follows an animated joint is attached through the slot's static
+    /// frame: the body stands at the parent's Transform times that frame
+    /// times the local pose, and animation alone never moves it. Its own
+    /// Transform is not the pose OpenHood keeps, so a chain above such a
+    /// child, and a link made directly to a bone, stay unknown across
+    /// groups. The original
     /// skips the attachment's Transform event in an internal Transform state
     /// that is not analysed; OpenHood assumes it is not set.
     fn loaded_chain(reader: &Reader, guid: u64) -> Result<LoadedChain, ChainGap> {
@@ -429,6 +440,10 @@ pub(super) mod bridge {
                     });
                 }
                 None if holder.group == child.group => {}
+                // The body composes the parent's Transform and the slot's
+                // static frame; above the object a joint child's own
+                // Transform is not the pose OpenHood keeps.
+                None if depth == 0 && world.has_record_frame(child.guid) => {}
                 None if parent.flags[1] != 0 || reader.slot_joints.contains_key(&child.guid) => {
                     return Err(ChainGap::Joint {
                         child: child.guid,
@@ -465,7 +480,8 @@ pub(super) mod bridge {
         /// A child whose saved link the load skipped changed its pose while
         /// OpenHood keeps the parent.
         Skipped { child: u64, parent: u64 },
-        /// A runtime link to an animated joint across groups.
+        /// A runtime link to a bone, or a link above the object to an
+        /// animated joint, across groups.
         Joint {
             child: u64,
             parent: u64,

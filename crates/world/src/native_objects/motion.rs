@@ -48,6 +48,24 @@ impl SavedPose {
         }
     }
 
+    /// The child pose whose body composes `record` instead of the slot
+    /// frame, when given.
+    pub(super) fn recorded_child(
+        &self,
+        slot: &Affine,
+        record: Option<&Affine>,
+        local: NativeTransform,
+    ) -> Self {
+        let mut pose = self.child(slot, local);
+        if let Some(record) = record {
+            pose.indexed = self
+                .transform
+                .compose_child(NativeTransform::from_slot(record))
+                .compose_child(local);
+        }
+        pose
+    }
+
     pub(super) fn child(&self, slot: &Affine, local: NativeTransform) -> Self {
         let transform = self
             .transform
@@ -100,8 +118,10 @@ impl NativeObjects {
             .filter_map(move |&(child, slot)| {
                 let state = self.get(child)?;
                 let local = state.transform?;
-                (local.parent?.guid == parent)
-                    .then(|| (child, state.guid, pose.child(&slot, local)))
+                (local.parent?.guid == parent).then(|| {
+                    let record = self.record_frames.get(&child);
+                    (child, state.guid, pose.recorded_child(&slot, record, local))
+                })
             })
     }
 
@@ -197,7 +217,7 @@ impl NativeObjects {
         let guid = self.get(handle)?.guid;
         let updated = local.parent.is_none() || self.get(handle)?.transform != Some(local);
         let insertion = |old: Option<SavedPose>, pose: &SavedPose| match old {
-            Some(old) if updated => index_pose(Some(old.indexed), pose.transform),
+            Some(old) if updated => index_pose(Some(old.indexed), pose.indexed),
             Some(old) => old.indexed,
             None => pose.indexed,
         };
