@@ -1515,8 +1515,9 @@ extern "system" fn overlap_answer(first: u64, second: u64, matrix: &[[f32; 4]; 4
     state.0
 }
 
-/// A scripted model whose placement area lies in the middle of `tile`.
-fn scripted_neighbour(tile: [f32; 2]) -> u64 {
+/// A scripted model with a square placement area of half size `half` in
+/// the middle of `tile`.
+fn scripted_neighbour(tile: [f32; 2], half: f32) -> u64 {
     use crate::{footprints::FootprintState, saved_native_reader::footprints::ObjectFootprint};
     use oh_formats::footprint::{Area, Footprint, AREA_ENABLED};
     let object = model_request(MOVABLE_MODEL).object;
@@ -1532,8 +1533,8 @@ fn scripted_neighbour(tile: [f32; 2]) -> u64 {
             surface_attributes: 0,
             level_offset: 0,
             height: None,
-            bounds: [-0.3, -0.3, 0.3, 0.3],
-            points: vec![[-0.3, -0.3], [0.3, -0.3], [0.3, 0.3], [-0.3, 0.3]],
+            bounds: [-half, -half, half, half],
+            points: vec![[-half, -half], [half, -half], [half, half], [-half, half]],
         }],
         slots: vec![],
     };
@@ -1570,7 +1571,7 @@ fn own_areas_ask_managed_code_about_a_scripted_overlap() {
     crate::script_events::oh_world_intersection_enable_v1(Some(overlap_answer));
     with_lot(|_| {
         let jig = jig_request();
-        let other = scripted_neighbour([1., 0.]);
+        let other = scripted_neighbour([1., 0.], 0.3);
         READERS
             .lock()
             .unwrap()
@@ -1639,7 +1640,9 @@ fn the_lot_search_asks_managed_code_and_tests_the_tile_again() {
     crate::script_events::oh_world_intersection_enable_v1(Some(overlap_answer));
     with_lot(|package| {
         let jig = jig_request();
-        let other = scripted_neighbour([1., 1.]);
+        // It reaches into tiles (1, 0) and (1, 2), whichever the spiral
+        // tests first.
+        let other = scripted_neighbour([1., 1.], 0.7);
         READERS
             .lock()
             .unwrap()
@@ -1653,10 +1656,11 @@ fn the_lot_search_asks_managed_code_and_tests_the_tile_again() {
         *OVERLAP_ANSWER.lock().unwrap() = (0, Vec::new());
         let mut query = request();
         query.object = jig;
-        query.flags = 0x4_0180;
+        // Even facings only: a diagonal outline needs the model width.
+        query.flags = 0x4_0188;
         query.lot.facings = 255;
-        // The refused overlaps fail the first tile in every facing; the next
-        // tile still needs the checks that are not analysed.
+        // The refused overlaps fail a tile in every facing; another tile
+        // still needs the checks that are not analysed.
         assert_eq!(
             mounted::find(query, Some(package), |_, _| Ok(true)),
             Err(Unsupported)
