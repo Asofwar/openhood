@@ -99,6 +99,32 @@ pub(super) fn begin_initialization(handle: u32) -> bool {
     ready
 }
 
+/// The last block line printed, so a continuing session logs each new state once.
+static LAST_BLOCKED: Mutex<Option<String>> = Mutex::new(None);
+
+/// Store `line` as the last printed block and tell whether it differs from the previous one.
+fn changed(last: &mut Option<String>, line: String) -> bool {
+    if last.as_deref() == Some(line.as_str()) {
+        return false;
+    }
+    *last = Some(line);
+    true
+}
+
+#[cfg(test)]
+mod block_line_tests {
+    use super::changed;
+
+    #[test]
+    fn a_repeated_block_line_is_reported_once() {
+        let mut last = None;
+        assert!(changed(&mut last, "a".to_owned()));
+        assert!(!changed(&mut last, "a".to_owned()));
+        assert!(changed(&mut last, "b".to_owned()));
+        assert!(changed(&mut last, "a".to_owned()));
+    }
+}
+
 pub(super) fn can_post_load(handle: u32) -> bool {
     READERS.lock().is_ok_and(|readers| {
         readers.active.as_ref().is_some_and(|reader| {
@@ -107,12 +133,18 @@ pub(super) fn can_post_load(handle: u32) -> bool {
                 #[cfg(native_stubs)]
                 routes::summarize(reader);
                 // Names the operations that stop the saved world, as InitObjects does per object.
-                eprintln!(
+                let line = format!(
                     "Saved world blocked by {} missing and {:?} unrestored payloads and unsupported calls {:?}",
                     reader.unresolved.missing,
                     reader.unresolved.unrestored,
                     reader.unimplemented
                 );
+                // A session that keeps going past a block asks every frame; name each change once.
+                if let Ok(mut last) = LAST_BLOCKED.lock() {
+                    if changed(&mut last, line.clone()) {
+                        eprintln!("{line}");
+                    }
+                }
             }
             reader.handle == handle && ready
         })
