@@ -302,20 +302,12 @@ pub(super) struct LocalTarget {
 }
 
 /// The worker inverts the owner's translation and scale separately. In particular
-/// only the world point is scaled before the two rotations. Without a positive
-/// scale the controller skips the step, which is `None` here.
-pub(super) fn local_target(
-    reader: &Reader,
-    owner: u64,
-    world: [f32; 3],
-) -> Result<Option<LocalTarget>> {
+/// only the world point is scaled before the two rotations. A frame without a
+/// finite inverse, an all-zero one included, is refused with its values.
+pub(super) fn local_target(reader: &Reader, owner: u64, world: [f32; 3]) -> Result<LocalTarget> {
     let frame = pose(reader, owner)?.context("missing LookAt owner")?;
     let axes = [frame.x_axis(), frame.up, frame.z_axis()];
     let scale = axes.map(|[x, y, z]| (z * z + y * y + x * x).sqrt());
-    let length = scale.into_iter().map(|s| s * s).sum::<f32>().sqrt();
-    if length.is_nan() || length <= 0. {
-        return Ok(None);
-    }
     let q = slot_rotation(axes[0], axes[1], axes[2]);
     let factor = inverse_sqrt(norm_squared(q), 2);
     let [x, y, z, w] = q.map(|value| value * factor);
@@ -347,11 +339,11 @@ pub(super) fn local_target(
             frame.position
         );
     }
-    Ok(Some(LocalTarget {
+    Ok(LocalTarget {
         point,
         unscaled,
         scale,
-    }))
+    })
 }
 
 #[cfg(test)]
@@ -635,7 +627,7 @@ mod tests {
         reader.animation_rigs.insert(11, (broken, false));
         assert!(current(reader, 11, 10, 0.25).is_err());
         let world = [7., 10., 33.];
-        let local = local_target(reader, 11, world)?.context("unscaled owner")?;
+        let local = local_target(reader, 11, world)?;
         assert_eq!(local.scale, [1.; 3]);
         for vector in [local.point, local.unscaled] {
             for (actual, expected) in vector.into_iter().zip([3., 6., -3.]) {
@@ -661,7 +653,7 @@ mod tests {
     }
 
     #[test]
-    fn an_owner_without_scale_is_skipped_and_a_flattened_owner_is_refused() -> Result<()> {
+    fn owners_without_a_finite_inverse_frame_are_refused_with_their_values() -> Result<()> {
         let _serial = TEST_WORLD
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -688,7 +680,13 @@ mod tests {
             SavedNativeReader::mount(world, [], vec![], 1, vec![], Default::default(), None)?;
         let readers = READERS.lock().unwrap();
         let reader = readers.active.as_ref().unwrap();
-        assert!(local_target(reader, 12, [20., 16., 40.])?.is_none());
+        let error = local_target(reader, 12, [20., 16., 40.]).unwrap_err();
+        assert_eq!(
+            format!("{error:#}"),
+            "invalid LookAt owner frame of 000000000000000C: position [10.0, 4.0, 30.0] \
+             x [0.0, 0.0, 0.0] up [0.0, 0.0, 0.0] z [0.0, 0.0, 0.0] scale [0.0, 0.0, 0.0] \
+             parent 000000000000000B slot 00000007"
+        );
         let error = local_target(reader, 13, [20., 16., 40.]).unwrap_err();
         assert_eq!(
             format!("{error:#}"),
@@ -725,7 +723,7 @@ mod tests {
             SavedNativeReader::mount(world, [], vec![], 1, vec![], Default::default(), None)?;
         let readers = READERS.lock().unwrap();
         let reader = readers.active.as_ref().unwrap();
-        let target = local_target(reader, 12, [20., 16., 40.])?.context("scaled owner")?;
+        let target = local_target(reader, 12, [20., 16., 40.])?;
         assert_eq!(target.scale, [2., 4., 8.]);
         for (actual, expected) in target
             .point

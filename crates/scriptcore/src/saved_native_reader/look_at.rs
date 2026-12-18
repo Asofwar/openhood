@@ -279,9 +279,17 @@ pub(crate) fn flush(owner: u64, priority: i32) -> i32 {
 /// The script enabled the task whose step could not be evaluated.
 const ENABLED_BY: &str = "LookAt_EnableLookAtTaskImpl";
 
-/// A failed owner keeps its animated pose for the step. It is refused once,
-/// and the other owners and the dispatch pass go on.
+/// A failed owner keeps its animated pose for the step. It is refused once
+/// while it stays queued, and the other owners and the dispatch pass go on.
 pub(super) fn advance(seconds: f32, unscaled: f32) -> bool {
+    advance_with(seconds, unscaled, Queue::animate)
+}
+
+fn advance_with(
+    seconds: f32,
+    unscaled: f32,
+    mut animate: impl FnMut(&mut Queue, &Reader, u64, Option<phase::Target>, f32) -> anyhow::Result<()>,
+) -> bool {
     let (mut failures, ok, angles) = update(|queue, reader, angle| {
         let mut failures = Failures::new();
         for owner in queue.owners() {
@@ -302,7 +310,7 @@ pub(super) fn advance(seconds: f32, unscaled: f32) -> bool {
                 let request = queue.tick(owner, dt, &mut *angle);
                 let target =
                     request.filter(|_| flags & super::component_queries::LOOK_ATS_HIDDEN == 0);
-                if let Err(error) = queue.animate(reader, owner, target, dt) {
+                if let Err(error) = animate(queue, reader, owner, target, dt) {
                     failures.push((owner, format!("{error:#}")));
                 }
             }
