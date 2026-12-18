@@ -72,10 +72,19 @@ impl PlacementSubject {
             .and_then(|h| reader.world.get(h))
             .ok_or(Unsupported)?;
         ordinary_subject(subject, level)?;
-        if has_placement_area(reader, subject)? {
+        let areas = placement_areas(reader, subject)?;
+        if !areas.is_empty() {
+            // The original tests each own area against floor sectors, other
+            // objects, walls and routing. Those rules are not implemented.
             return refuse("subject_area", || {
+                let areas = areas
+                    .iter()
+                    .map(|[name, hit, surface]| format!("{name:08X}/{hit:#x}/{surface:#x}"))
+                    .collect::<Vec<_>>()
+                    .join(",");
                 format!(
-                    "object={owner:016X} level={level} sim={}",
+                    "object={owner:016X} catalog={:?} level={level} sim={} areas={areas}",
+                    subject.catalog.map(|key| key.instance),
                     subject.spatial.sim
                 )
             });
@@ -222,22 +231,25 @@ fn inside(lot: &LotView, shape: &[[f32; 2]]) -> Result<bool, Unsupported> {
 
 /// A missing component and a resolved component with no enabled placement
 /// areas both select the fallback. A missing component record is ambiguous.
-fn has_placement_area(reader: &Reader, subject: &NativeObjectState) -> Result<bool, Unsupported> {
+fn placement_areas(
+    reader: &Reader,
+    subject: &NativeObjectState,
+) -> Result<Vec<[u32; 3]>, Unsupported> {
     let fail = |state: &str| {
         refuse("subject_footprint", || {
             format!("object={:016X} state={state}", subject.guid)
         })
     };
     let resolved = match reader.footprints.get(&subject.guid) {
-        None if !subject.spatial.footprint => return Ok(false),
+        None if !subject.spatial.footprint => return Ok(Vec::new()),
         None => return fail("missing"),
         Some(ObjectFootprint::Unavailable) => return fail("unavailable"),
         Some(ObjectFootprint::Saved(state)) => footprints::load(state.clone()),
         Some(ObjectFootprint::Created(keys, _)) => footprints::load_created(*keys),
-        Some(ObjectFootprint::Loaded(state)) => return Ok(state.has_placement_area()),
+        Some(ObjectFootprint::Loaded(state)) => return Ok(state.active_placement_areas()),
     };
     match resolved {
-        Ok(Some(state)) => Ok(state.has_placement_area()),
+        Ok(Some(state)) => Ok(state.active_placement_areas()),
         Ok(None) => fail("unresolved"),
         Err(_) => fail("unreadable"),
     }
