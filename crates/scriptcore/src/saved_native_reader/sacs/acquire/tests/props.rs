@@ -239,6 +239,41 @@ fn an_object_bound_to_a_prop_role_becomes_the_drivers_prop() -> Result<()> {
 }
 
 #[test]
+fn set_actor_leaves_the_role_to_an_animated_object_without_a_rig() -> Result<()> {
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let world = mount()?;
+    let _resources = resources()?;
+    let handle = fixture();
+    sacs::enter_sacs_state(handle, 22, 1);
+    assert_eq!(sacs::update_sacs(), 1);
+    let first = only_prop();
+    let with_reader = |change: &dyn Fn(&mut Reader)| {
+        change(READERS.lock().unwrap().active.as_mut().unwrap());
+    };
+    with_reader(&|reader| {
+        let animated = component_queries::SavedComponents::from_catalog(true);
+        reader.components.insert(HOST + 1, animated);
+        reader.animation_rigs.remove(&(HOST + 1));
+    });
+    // Neither written nor destroyed: the role keeps the prop of the node.
+    reader::set_driver_actor(handle, 23, HOST + 1);
+    assert_eq!(reader::object_is_valid(first), 1);
+    with_reader(&|reader| {
+        reader.animation_rigs.insert(HOST + 1, (CLIP, false));
+    });
+    reader::set_driver_actor(handle, 23, HOST + 1);
+    assert_eq!(reader::object_is_valid(first), 0);
+    // The role took the object: it goes with the driver.
+    with_reader(&|reader| reader.pending_adds_started = true);
+    release_object(handle, u32::from(DRIVER_TAG));
+    assert_eq!(reader::object_is_valid(HOST + 1), 0);
+    assert!(world.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+#[test]
 fn independent_actor_protection_keeps_the_following_play_and_host_teardown_retires_props(
 ) -> Result<()> {
     let _guard = TEST_WORLD

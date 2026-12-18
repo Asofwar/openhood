@@ -5,7 +5,7 @@ use super::{live_driver, record_unimplemented, Reader, READERS, SACS_ENTER_STATE
 use crate::route_search::scoring::NativeRandom;
 #[cfg(native_stubs)]
 use crate::saved_sacs::TrackChange;
-use crate::saved_sacs::{Bridge, Frame, Refusal, SavedDriver};
+use crate::saved_sacs::{Bridge, EnterRelease, Frame, Refusal, SavedDriver};
 use oh_dbpf::Tgi;
 
 #[cfg(any(native_stubs, test))]
@@ -148,6 +148,65 @@ pub(super) fn absent_prop_line(origin: &Origin, key: Tgi) -> String {
     )
 }
 
+/// `SetActor` with an object: either the role was left alone, or an owned
+/// role gave up `displaced` for an object whose components are not known.
+#[cfg(any(native_stubs, test))]
+pub(super) fn set_actor_line(
+    origin: &Origin,
+    role: u32,
+    object: u64,
+    displaced: Option<u64>,
+    check: &str,
+) -> String {
+    let outcome = match displaced {
+        Some(old) => format!("displaced={old:016X}"),
+        None => "role=kept".to_owned(),
+    };
+    trace_line(
+        "SACS_SET_ACTOR",
+        "SetActor",
+        origin,
+        format_args!("actor={role:08X} object={object:016X} {outcome} check={check}"),
+    )
+}
+
+#[cfg(native_stubs)]
+pub(super) fn trace_set_actor(
+    origin: &Origin,
+    role: u32,
+    object: u64,
+    displaced: Option<u64>,
+    check: &str,
+) {
+    if query_trace() {
+        eprintln!("{}", set_actor_line(origin, role, object, displaced, check));
+    }
+}
+
+/// The approximation of an interrupted pass: entering a state takes back
+/// the prop a `Prop` node created on the actor's role.
+#[cfg(any(native_stubs, test))]
+pub(super) fn enter_release_line(origin: &Origin, release: &EnterRelease) -> String {
+    trace_line(
+        "SACS_ENTER_RELEASE",
+        SACS_ENTER_STATE,
+        origin,
+        format_args!(
+            "actor={:08X} object={:016X} state={:08X} check=interrupted_pass_approximated",
+            release.actor, release.object, release.state
+        ),
+    )
+}
+
+#[cfg(native_stubs)]
+fn trace_enter_releases(frame: &mut Frame, origin: &Origin) {
+    for release in frame.enter_releases.drain(..) {
+        if query_trace() {
+            eprintln!("{}", enter_release_line(origin, &release));
+        }
+    }
+}
+
 fn trace_line(tag: &str, entry: &str, origin: &Origin, detail: std::fmt::Arguments<'_>) -> String {
     let graph = origin.graph.map_or_else(
         || "none".to_owned(),
@@ -208,6 +267,8 @@ fn schedule(reader: &mut Reader, handle: u32) {
 }
 
 fn commit(reader: &mut Reader, frame: &mut Frame, origin: &Origin) {
+    #[cfg(native_stubs)]
+    trace_enter_releases(frame, origin);
     #[cfg(native_stubs)]
     props::retire(reader, frame.retired_props.drain(..), origin);
     #[cfg(not(native_stubs))]
@@ -328,6 +389,8 @@ pub(crate) fn enter_sacs_state(handle: u32, actor: u32, state: u32) {
                     if driver.needs_update() {
                         schedule(reader, handle);
                     }
+                    #[cfg(native_stubs)]
+                    trace_enter_releases(&mut frame, &origin);
                     #[cfg(native_stubs)]
                     props::retire(reader, frame.retired_props.drain(..), &origin);
                 }
@@ -576,6 +639,44 @@ mod tests {
             "SACS_PROP_ABSENT entry=SACS_RequestStateImpl path=update.create_prop graph=none \
              handle=00000007 req_actor=00000000 req_state=00000000 req_flags=00000000 \
              resource=02DC343F:01000000:00000000000F4FC1"
+        );
+    }
+
+    #[test]
+    fn role_notices_name_the_role_the_objects_and_the_check() {
+        let origin = Origin::detached("set_actor", 7, None);
+        assert_eq!(
+            set_actor_line(&origin, 0x17, 0x900, None, "animation_without_rig"),
+            "SACS_SET_ACTOR entry=SetActor path=set_actor graph=none handle=00000007 \
+             req_actor=00000000 req_state=00000000 req_flags=00000000 actor=00000017 \
+             object=0000000000000900 role=kept check=animation_without_rig"
+        );
+        assert_eq!(
+            set_actor_line(
+                &origin,
+                0x17,
+                0x900,
+                Some(0x801),
+                "animation_component_not_known"
+            ),
+            "SACS_SET_ACTOR entry=SetActor path=set_actor graph=none handle=00000007 \
+             req_actor=00000000 req_state=00000000 req_flags=00000000 actor=00000017 \
+             object=0000000000000900 displaced=0000000000000801 \
+             check=animation_component_not_known"
+        );
+        let release = EnterRelease {
+            actor: 0x16,
+            object: 0x801,
+            state: 5,
+        };
+        assert_eq!(
+            enter_release_line(&Origin::detached("enter", 7, None), &release),
+            format!(
+                "SACS_ENTER_RELEASE entry={SACS_ENTER_STATE} path=enter graph=none \
+                 handle=00000007 req_actor=00000000 req_state=00000000 req_flags=00000000 \
+                 actor=00000016 object=0000000000000801 state=00000005 \
+                 check=interrupted_pass_approximated"
+            )
         );
     }
 

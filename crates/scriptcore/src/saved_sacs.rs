@@ -16,7 +16,7 @@ mod request;
 pub(super) use props::{PropOutcome, Scene};
 #[cfg(any(native_stubs, test))]
 pub(super) use request::TrackChange;
-pub(super) use request::{Bridge, Frame, Refusal};
+pub(super) use request::{Bridge, EnterRelease, Frame, Refusal};
 
 pub(crate) const DRIVER_TAG: u8 = 0x20;
 

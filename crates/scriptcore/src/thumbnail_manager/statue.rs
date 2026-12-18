@@ -17,7 +17,7 @@ pub(crate) fn capture(
     let vfs = crate::resources::player_vfs().ok()?;
     let read = |key| {
         let entry = vfs
-            .get(&key)
+            .find(&key)
             .ok_or_else(|| anyhow::anyhow!("missing sculpture input {key}"))?;
         vfs.read(&entry)
     };

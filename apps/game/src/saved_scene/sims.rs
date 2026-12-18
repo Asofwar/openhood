@@ -65,9 +65,11 @@ pub(super) fn load(library: &libloading::Library) -> Result<Source> {
     }
 }
 
+/// A sample names the key the script asked for; the resource may lie under
+/// its paired key, as it does for the original's loader.
 fn read(vfs: &Vfs, key: Tgi) -> Result<Cow<'_, [u8]>> {
     let entry = vfs
-        .get(&key)
+        .find(&key)
         .with_context(|| format!("missing Sim resource {key}"))?;
     vfs.read(&entry)
         .with_context(|| format!("read Sim resource {key}"))

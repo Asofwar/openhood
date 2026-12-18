@@ -1929,6 +1929,15 @@ pub(super) fn set_driver_actor(handle: u32, name: u32, guid: u64) {
     if let Ok(mut readers) = READERS.lock() {
         if let Some(reader) = readers.active.as_mut() {
             let object = reader.world.handle_for_guid(guid).map_or(0, |_| guid);
+            let bind = match object {
+                0 => sacs::props::ActorBind::Write,
+                object => reader.actor_bind(object),
+            };
+            let origin = sacs::Origin::new(reader, "set_actor", handle);
+            if bind == sacs::props::ActorBind::Skip {
+                sacs::trace_set_actor(&origin, name, object, None, "animation_without_rig");
+                return;
+            }
             if let Some(driver) = live_driver(
                 &mut reader.runtime_drivers,
                 &reader.object_handles,
@@ -1936,7 +1945,17 @@ pub(super) fn set_driver_actor(handle: u32, name: u32, guid: u64) {
                 handle,
             ) {
                 let retired = driver.set_actor(name, object);
-                let origin = sacs::Origin::new(reader, "set_actor", handle);
+                if bind == sacs::props::ActorBind::Unknown {
+                    if let Some(old) = retired {
+                        sacs::trace_set_actor(
+                            &origin,
+                            name,
+                            object,
+                            Some(old),
+                            "animation_component_not_known",
+                        );
+                    }
+                }
                 sacs::props::retire(reader, retired, &origin);
             }
         }

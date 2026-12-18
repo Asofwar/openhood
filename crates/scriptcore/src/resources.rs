@@ -185,7 +185,8 @@ pub(super) fn find_installed_resource(key: Tgi) -> Result<Option<Cow<'static, [u
         .get()
         .context("installed resources are unavailable")?
         .vfs;
-    vfs.get(&key)
+    // A lookup opens the key or, when no package has it, its paired key.
+    vfs.find(&key)
         .map(|resource| {
             vfs.read(&resource)
                 .with_context(|| format!("read installed resource {key}"))
@@ -731,9 +732,9 @@ pub(crate) fn resource_exists(resource_key: [u8; 16]) -> i8 {
 /// under the key or its paired key, or `None` before the game lookup is
 /// ready.
 pub(crate) fn installed_resource_exists(key: &Tgi) -> Option<bool> {
-    XML_RESOURCES.get().map(|resources| {
-        crate::manager_key::present(*key, |candidate| resources.vfs.get(candidate).is_some())
-    })
+    XML_RESOURCES
+        .get()
+        .map(|resources| resources.vfs.find(key).is_some())
 }
 
 /// The UI can also load memory images before any save is written.
@@ -1100,8 +1101,10 @@ pub(crate) fn decode_xml_text(bytes: &[u8]) -> Result<Cow<'_, str>> {
     Ok(Cow::Borrowed(str::from_utf8(bytes)?))
 }
 
+/// Reads what a lookup of `key` opens: the key or its paired key, as
+/// [`installed_resource_exists`] answers.
 fn read_resource(resources: &XmlResources, key: Tgi) -> Result<Option<Cow<'_, [u8]>>> {
-    let Some(entry) = resources.vfs.get(&key) else {
+    let Some(entry) = resources.vfs.find(&key) else {
         return Ok(None);
     };
     let bytes = match resources.vfs.read(&entry) {
