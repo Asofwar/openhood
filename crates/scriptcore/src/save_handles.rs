@@ -645,6 +645,10 @@ fn saved_lot_point(
 /// The fifth of the six lot wall graphs (group `0x2E7B1E`), the one
 /// `World_WallExistsBetweenImpl` searches.
 pub(super) const WALL_QUERY_GRAPH_GROUP: u32 = 0x002e_7b1e;
+/// The sixth lot wall graph, the walls of decks and foundations.
+const PLATFORM_WALL_GRAPH_GROUP: u32 = 0x002e_7b01;
+/// A wall graph edge: each end's lot-local tile corner and level.
+pub(super) type WallGraphEdge = [([f32; 2], i32); 2];
 
 /// `World_WallExistsBetweenImpl` tests whether a wall of the saved lot
 /// separates the centres of two tiles. Only walls whose first vertex lies on the
@@ -1479,24 +1483,26 @@ impl PuddleLot {
         Ok(self.building_surfaces(modes, false)?.0)
     }
 
-    /// Every edge of the wall graph the physics reads, whatever its
-    /// catalog product, with each level it stands on.
-    pub(super) fn wall_graph_edges(&self) -> Result<Vec<([[f32; 2]; 2], i32)>> {
-        let graph = lot::parse_walls(&read_lot_resource(
-            &self.package,
-            Tgi {
-                type_id: types::LOT_WALL,
-                group: WALL_QUERY_GRAPH_GROUP,
-                instance: self.lot_id,
-            },
-        )?)?;
+    /// Every edge of the two wall maps TS3W searches for the wall at a
+    /// sight hit, whatever its catalog product: the wall graph the physics
+    /// reads and the sixth graph (group `0x2E7B01`, walls of decks and
+    /// foundations), each end with its level. A lot saved without either
+    /// graph fails: TS3W builds the sixth one empty for lots older than
+    /// version 11, which OpenHood does not tell apart.
+    pub(super) fn wall_graph_edges(&self) -> Result<Vec<WallGraphEdge>> {
         let mut edges = Vec::new();
-        for edge in &graph.edges {
-            let [first, second] = edge.vertices.map(|id| &graph.vertices[&id]);
-            let ends = [first.position, second.position];
-            edges.push((ends, first.floor));
-            if second.floor != first.floor {
-                edges.push((ends, second.floor));
+        for group in [WALL_QUERY_GRAPH_GROUP, PLATFORM_WALL_GRAPH_GROUP] {
+            let key = Tgi {
+                type_id: types::LOT_WALL,
+                group,
+                instance: self.lot_id,
+            };
+            let graph = lot::parse_walls(&read_lot_resource(&self.package, key)?)?;
+            for edge in &graph.edges {
+                edges.push(edge.vertices.map(|id| {
+                    let vertex = &graph.vertices[&id];
+                    (vertex.position, vertex.floor)
+                }));
             }
         }
         Ok(edges)
@@ -3505,6 +3511,22 @@ mod tests {
         let walker = 0x8B09_0051_4BB8_3B00;
         crate::saved_native_reader::set_object_position(walker, [1473.789, 10.985588, 1518.1079]);
         let eye = [1472.7656, 12.676253, 1516.837];
+        assert_eq!(
+            crate::saved_native_reader::sight_answer(eye, walker, true),
+            Ok(false)
+        );
+        // The scout-e line at tick 59121 meets the end of that wall at
+        // the corner, where it is as near as the wall along the corner.
+        // Neither has a window over the hit. The Sims that stood in the
+        // way in the save had walked off by then.
+        for (sim, at) in [
+            (target, [1596.257, 10.972626, 1467.7668]),
+            (0x8B09_0051_4BB8_3B20, [1410.4163, 10.96344, 1610.7463]),
+            (0x8B09_0051_4BB8_3AE0, [1471.1, 10.982161, 1515.1573]),
+        ] {
+            crate::saved_native_reader::set_object_position(sim, at);
+        }
+        let eye = [1471.0986, 12.673208, 1515.1512];
         assert_eq!(
             crate::saved_native_reader::sight_answer(eye, walker, true),
             Ok(false)

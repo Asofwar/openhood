@@ -76,81 +76,106 @@ fn side(point: Flat, [a, b]: [Flat; 2]) -> f32 {
     (b[0] - point[0]) * (a[1] - point[1]) - (b[1] - point[1]) * (a[0] - point[0])
 }
 
-fn same_wall([a, b]: [Flat; 2], [c, d]: [Flat; 2]) -> bool {
-    (a == c && b == d) || (a == d && b == c)
-}
+/// A vertex of a lot wall graph: its lot-local tile corner and level.
+pub(super) type Vertex = ([f32; 2], i32);
 
-/// The wall TS3W finds at a lot-local point among `walls` of one level,
-/// with its ends ordered so that the point lies on the side TS3W expects.
-///
-/// TS3W takes the strictly nearest of the walls on the sides and diagonals
-/// of the point's tile, plus some walls listed at the tile corner nearest
-/// the point. Which walls that corner lists is not analysed, so any other
-/// wall at that corner that might win refuses, as does a tie, since the
-/// order of the search is not reproduced. `Ok(None)` when no wall can take
-/// part; TS3W then searches the level below.
-///
-/// `walls` are the scene's walls of the level; `graph` holds every edge of
-/// the lot's wall graph on that level. TS3W's wall maps may hold an edge
-/// the scene leaves out, such as a wall without collision, so such an edge
-/// on the tile or at the corner that might win refuses too.
-pub(super) fn nearest_wall(
-    point: Flat,
-    walls: impl IntoIterator<Item = [Flat; 2]>,
-    graph: impl IntoIterator<Item = [Flat; 2]>,
-) -> Result<Option<[Flat; 2]>, &'static str> {
-    let walls: Vec<[Flat; 2]> = walls.into_iter().collect();
+/// How far OpenHood's sight hit may lie from the one TS3W computes. The hit
+/// goes through world coordinates up to about 2000 m, where a single
+/// precision step is about 1e-4 m.
+const HIT_DOUBT: f32 = 1e-3;
+
+/// The walls TS3W's search takes part with at a point: the graph edges on
+/// the sides and diagonals of the point's tile, each with its ends in the
+/// order TS3W lists them, and every graph edge at the tile corner nearest
+/// the point, starting at that corner.
+fn search_walls(point: Flat, level: i32, graph: &[[Vertex; 2]]) -> Vec<[Flat; 2]> {
     let tile = point.map(f32::floor);
     let corner = point.map(|v| (v + 0.5).floor());
-    let edges = TILE_WALLS.map(|offsets| offsets.map(|[x, z]| [tile[0] + x, tile[1] + z]));
-    let unseen: Vec<[Flat; 2]> = graph
-        .into_iter()
-        .filter(|&edge| !walls.iter().any(|&wall| same_wall(wall, edge)))
-        .filter(|&edge| edge.contains(&corner) || edges.iter().any(|&e| same_wall(e, edge)))
+    let joined = |a: Vertex, b: Vertex| {
+        graph
+            .iter()
+            .any(|&[c, d]| (a == c && b == d) || (a == d && b == c))
+    };
+    let mut walls: Vec<[Flat; 2]> = TILE_WALLS
+        .iter()
+        .map(|offsets| offsets.map(|[x, z]| [tile[0] + x, tile[1] + z]))
+        .filter(|&[a, b]| joined((a, level), (b, level)))
         .collect();
-    let mut best: Option<([Flat; 2], f32)> = None;
-    let mut tied = false;
-    for edge in edges {
-        if !walls.iter().any(|&wall| same_wall(wall, edge)) {
-            continue;
+    for &[first, second] in graph {
+        if first == (corner, level) {
+            walls.push([corner, second.0]);
         }
-        let distance = squared_distance(point, edge);
-        match best {
-            Some((_, nearest)) if distance > nearest => {}
-            Some((_, nearest)) if distance == nearest => tied = true,
-            _ => {
-                best = Some((edge, distance));
-                tied = false;
+        if second == (corner, level) {
+            walls.push([corner, first.0]);
+        }
+    }
+    walls
+}
+
+/// The walls TS3W may find at a lot-local point on `level`, among the
+/// edges `graph` of the lot's two wall maps, with ends ordered so that the
+/// point lies on the side TS3W expects. Empty when the search finds no
+/// wall there; TS3W then searches the level below.
+///
+/// TS3W takes the strictly nearest of [`search_walls`] in the order of a
+/// hash set and swaps a wall's ends when the point lies to its right. The
+/// hit OpenHood computes may differ from TS3W's by [`HIT_DOUBT`], so every
+/// wall that wins, ties included, for a point that far around the hit, or
+/// that comes within the diagonal of that grid step of the winner, is
+/// returned, with both
+/// orders of its ends when the point may lie on its line. The caller must
+/// reach the same answer with each of them. A point whose search may find
+/// a wall or none refuses.
+pub(super) fn nearest_walls(
+    point: Flat,
+    level: i32,
+    graph: &[[Vertex; 2]],
+) -> Result<Vec<[Flat; 2]>, &'static str> {
+    let mut found: Vec<[Flat; 2]> = Vec::new();
+    let mut empty = None;
+    for dx in [-HIT_DOUBT, 0., HIT_DOUBT] {
+        for dz in [-HIT_DOUBT, 0., HIT_DOUBT] {
+            let near = [point[0] + dx, point[1] + dz];
+            let walls = search_walls(near, level, graph);
+            if *empty.get_or_insert(walls.is_empty()) != walls.is_empty() {
+                return Err("wall search");
+            }
+            let reach = walls
+                .iter()
+                .map(|&wall| squared_distance(near, wall).sqrt())
+                .fold(f32::INFINITY, f32::min)
+                + HIT_DOUBT * std::f32::consts::SQRT_2;
+            for [a, b] in walls {
+                if squared_distance(near, [a, b]).sqrt() > reach {
+                    continue;
+                }
+                let crossing = side(near, [a, b]);
+                let length = ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt();
+                let mut orders = Vec::with_capacity(2);
+                if crossing.abs() <= HIT_DOUBT * length || crossing <= 0. {
+                    orders.push([a, b]);
+                }
+                if crossing.abs() <= HIT_DOUBT * length || crossing > 0. {
+                    orders.push([b, a]);
+                }
+                for wall in orders {
+                    if !found.contains(&wall) {
+                        found.push(wall);
+                    }
+                }
             }
         }
     }
-    let at_corner = walls
-        .iter()
-        .filter(|wall| wall.contains(&corner))
-        .chain(&unseen);
-    let Some((wall, distance)) = best else {
-        return match at_corner.count() {
-            0 => Ok(None),
-            _ => Err("wall search"),
-        };
-    };
-    let crossing = side(point, wall);
-    for &other in at_corner {
-        let doubt = if same_wall(other, wall) {
-            crossing == 0.
-        } else {
-            let [a, b] = other;
-            squared_distance(point, [a, b]).min(squared_distance(point, [b, a])) <= distance
-        };
-        if doubt {
-            return Err("wall search");
-        }
-    }
-    if tied {
-        return Err("wall search");
-    }
-    let [a, b] = wall;
-    Ok(Some(if crossing > 0. { [b, a] } else { [a, b] }))
+    found.sort_by(|a, b| {
+        let key = |w: &[Flat; 2]| [w[0][0], w[0][1], w[1][0], w[1][1]];
+        key(a)
+            .iter()
+            .zip(key(b).iter())
+            .map(|(x, y)| x.total_cmp(y))
+            .find(|order| order.is_ne())
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    Ok(found)
 }
 
 /// The point of the wall line that the window box must cover: the hit
@@ -400,43 +425,48 @@ pub(super) fn eye_past(
 
 #[cfg(test)]
 mod tests {
-    /// The search when the lot's wall graph holds just the scene walls.
+    /// The search on level 0 of a graph that holds just `walls` there.
     fn nearest<const N: usize>(
         point: Flat,
         walls: [[Flat; 2]; N],
-    ) -> Result<Option<[Flat; 2]>, &'static str> {
-        nearest_wall(point, walls, walls)
+    ) -> Result<Vec<[Flat; 2]>, &'static str> {
+        let graph: Vec<[Vertex; 2]> = walls.iter().map(|ends| ends.map(|end| (end, 0))).collect();
+        nearest_walls(point, 0, &graph)
     }
 
     #[test]
-    fn a_graph_wall_missing_from_the_scene_may_win_the_search() {
-        let side = [[17., 3.], [18., 3.]];
+    fn the_search_reads_only_graph_edges_of_its_level() {
+        let side = [([17., 3.], 0), ([18., 3.], 0)];
         let point = [17.05, 2.9];
         assert_eq!(
-            nearest_wall(point, [side], [side]),
-            Ok(Some([[18., 3.], [17., 3.]]))
+            nearest_walls(point, 0, &[side]),
+            Ok(vec![[[18., 3.], [17., 3.]]])
         );
-        // A nearer side of the tile without collision.
+        // A nearer side of the tile in either wall map wins.
+        let nearer = [([17., 2.], 0), ([17., 3.], 0)];
         assert_eq!(
-            nearest_wall(point, [side], [side, [[17., 2.], [17., 3.]]]),
-            Err("wall search")
+            nearest_walls(point, 0, &[side, nearer]),
+            Ok(vec![[[17., 3.], [17., 2.]]])
         );
-        // A farther one, or one away from the tile and its corner, does
-        // not matter.
+        // Edges of another level, or away from the tile and its corner,
+        // take no part.
+        let upper = [([17., 2.], 1), ([17., 3.], 1)];
+        let away = [([15., 2.], 0), ([15., 3.], 0)];
         assert_eq!(
-            nearest_wall(
-                point,
-                [side],
-                [side, [[18., 2.], [18., 3.]], [[15., 2.], [15., 3.]]]
-            ),
-            Ok(Some([[18., 3.], [17., 3.]]))
+            nearest_walls(point, 0, &[side, upper, away]),
+            Ok(vec![[[18., 3.], [17., 3.]]])
         );
-        // Alone it would be TS3W's wall.
         assert_eq!(
-            nearest_wall(point, [], [[[18., 2.], [18., 3.]]]),
-            Err("wall search")
+            nearest_walls(point, 1, &[side, upper]),
+            Ok(vec![[[17., 3.], [17., 2.]]])
         );
-        assert_eq!(nearest_wall(point, [], [[[15., 2.], [15., 3.]]]), Ok(None));
+        assert_eq!(nearest_walls(point, 0, &[away]), Ok(vec![]));
+        // An edge at the corner that leaves the level still starts there.
+        let stair = [([17., 3.], 0), ([17., 2.], 1)];
+        assert_eq!(
+            nearest_walls(point, 0, &[stair]),
+            Ok(vec![[[17., 3.], [17., 2.]]])
+        );
     }
 
     use super::*;
@@ -478,32 +508,40 @@ mod tests {
         ];
         assert_eq!(
             nearest([17.124, 3.075], walls),
-            Ok(Some([[17., 3.], [18., 3.]]))
+            Ok(vec![[[17., 3.], [18., 3.]]])
         );
         assert_eq!(
             nearest([17.124, 2.925], walls),
-            Ok(Some([[18., 3.], [17., 3.]]))
+            Ok(vec![[[18., 3.], [17., 3.]]])
         );
-        // Two sides of the tile equally near: the order of the search
-        // decides.
-        assert_eq!(nearest([17.5, 3.5], walls), Err("wall search"));
-        // Only walls around the tile count; without one the level below
-        // is searched.
-        assert_eq!(nearest([14.5, 3.2], walls), Ok(None));
-        assert_eq!(nearest([14.5, 3.2], []), Ok(None));
-        // A wall at the corner nearest the point may be listed there.
+        // Two sides of the tile equally near: the order of the hash set
+        // decides, so both take part.
+        assert_eq!(
+            nearest([17.5, 3.5], walls),
+            Ok(vec![[[17., 3.], [18., 3.]], [[17., 4.], [17., 3.]]])
+        );
+        // Only walls around the tile and at its nearest corner count;
+        // without one the level below is searched.
+        assert_eq!(nearest([14.5, 3.2], walls), Ok(vec![]));
+        assert_eq!(nearest([14.5, 3.2], []), Ok(vec![]));
+        assert_eq!(
+            nearest([15.6, 3.6], walls),
+            Ok(vec![[[17., 4.], [16., 4.]]])
+        );
+        // Halfway between two corners either may be the nearest one.
         assert_eq!(nearest([15.5, 3.5], walls), Err("wall search"));
         // A diagonal counts as a side of its tile.
         assert_eq!(
             nearest([0.45, 0.6], [[[1., 1.], [0., 0.]]]),
-            Ok(Some([[0., 0.], [1., 1.]]))
+            Ok(vec![[[0., 0.], [1., 1.]]])
         );
     }
 
     #[test]
-    fn a_wall_at_the_nearest_corner_may_take_part_in_the_search() {
+    fn a_wall_at_the_nearest_corner_takes_part_in_the_search() {
         // The `walk-ag` hit beside a corner: the side of the tile is a
-        // little nearer than the wall that only meets its corner.
+        // little nearer than the wall that only meets its corner, but a
+        // hit 0.001 away could reach that wall first.
         let walls = [
             [[16., 4.], [17., 4.]],
             [[15., 4.], [16., 4.]],
@@ -513,24 +551,46 @@ mod tests {
         ];
         assert_eq!(
             nearest([17.000_061, 2.937_622], walls),
-            Ok(Some([[18., 3.], [17., 3.]]))
+            Ok(vec![
+                [[17., 3.], [17., 4.]],
+                [[17., 4.], [17., 3.]],
+                [[18., 3.], [17., 3.]],
+            ])
+        );
+        // The scout-e hit at the end of a wall that meets the corner:
+        // both walls there are equally near.
+        assert_eq!(
+            nearest([16.987_61, 3.], walls),
+            Ok(vec![
+                [[17., 3.], [17., 4.]],
+                [[17., 3.], [18., 3.]],
+                [[18., 3.], [17., 3.]],
+            ])
         );
         // A corner wall farther than the side does not matter.
         let side = [[1., 0.], [1., 1.]];
         let corner = [[1., 1.], [0., 1.]];
         assert_eq!(
-            nearest([1.05, 0.5], [side, corner]),
-            Ok(Some([[1., 1.], [1., 0.]]))
+            nearest([1.05, 0.6], [side, corner]),
+            Ok(vec![[[1., 1.], [1., 0.]]])
         );
-        // A nearer one may win, and alone it may be the only candidate.
+        // A nearer one wins, and alone it is the only one.
         assert_eq!(
-            nearest([1.05, 0.5], [[[2., 0.], [2., 1.]], [[1., 1.], [0., 2.]]]),
-            Err("wall search")
+            nearest([1.05, 0.6], [[[2., 0.], [2., 1.]], [[1., 1.], [0., 2.]]]),
+            Ok(vec![[[1., 1.], [0., 2.]]])
         );
-        assert_eq!(nearest([1.05, 0.5], [corner]), Err("wall search"));
-        // On the wall line the stored order of its ends decides.
+        assert_eq!(
+            nearest([1.05, 0.6], [corner]),
+            Ok(vec![[[1., 1.], [0., 1.]]])
+        );
+        // On the wall line either order of its ends may be taken.
         assert_eq!(
             nearest([0., 0.3], [[[0., 0.], [0., 1.]]]),
+            Ok(vec![[[0., 0.], [0., 1.]], [[0., 1.], [0., 0.]]])
+        );
+        // A hit beside a tile edge may search a tile without walls.
+        assert_eq!(
+            nearest([1.000_5, 0.7], [[[0., 0.], [1., 0.]]]),
             Err("wall search")
         );
     }
