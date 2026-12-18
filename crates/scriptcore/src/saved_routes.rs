@@ -237,7 +237,6 @@ impl SavedRoute {
         self.meta_type = meta_type;
     }
 
-    #[cfg(native_stubs)]
     /// Follower GUID, route `+0x40`.
     pub(crate) fn follower(&self) -> u64 {
         self.route.object_fields[0]
@@ -443,7 +442,7 @@ impl SavedRoute {
             let _ = writeln!(
                 std::io::stderr(),
                 "ROUTE_RESULT follower={:016X} meta={} result={result:08X} paths={}",
-                self.route.object_fields[0],
+                self.follower(),
                 self.meta_type,
                 self.plan.subpaths.len()
             );

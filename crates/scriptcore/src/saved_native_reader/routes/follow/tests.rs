@@ -295,9 +295,10 @@ fn a_created_car_has_the_steering_type_of_its_catalog_component() -> anyhow::Res
     assert!(spatial.steering);
     assert_eq!(spatial.steering_kind, 2);
     assert!(reader.world.vehicle_route_settings(car).is_some());
-    // Without an installed catalog the vehicle's rig stays unresolved, so the
-    // start ends after the Steering check instead of refusing at it.
-    assert_ne!(launch(reader, handle, [0; 16], 0), Ok(Err("steering")));
+    // The start passes every precondition, including Steering. Without an
+    // installed catalog the vehicle body cannot resolve its rig and reports
+    // the gap; the ignored installed test below covers the started body.
+    assert_eq!(launch(reader, handle, [0; 16], 0), Err(Unsupported));
     Ok(())
 }
 
