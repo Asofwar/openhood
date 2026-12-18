@@ -726,6 +726,35 @@ impl SavedDriver {
         }
     }
 
+    /// Reports a successful request that no later event of this driver can
+    /// end: it has a queue, schedules no update, emitted no arrival for
+    /// `state` and no bridge callback is still due for it. The native side
+    /// cannot see whether the managed client waits (the proxy always passes
+    /// `yield = false`), so this is a candidate for a stuck wait, not proof.
+    #[cfg(any(native_stubs, test))]
+    pub(crate) fn silent_wait(
+        &self,
+        result: i32,
+        actor: u32,
+        state: u32,
+        flags: u32,
+        out: &Frame,
+    ) -> bool {
+        let bridged = self.actors.get(&actor).is_some_and(|p| {
+            p.destination
+                .is_some_and(|r| r.state == state && r.flags & WAIT_BRIDGE != 0)
+        });
+        result == 0
+            && !bridged
+            && flags & NO_WAIT == 0
+            && self.queue_valid()
+            && !self.needs_update()
+            && !out
+                .events
+                .iter()
+                .any(|event| event.key[1] == 11 || (event.key[1] == 3 && event.key[2] == state))
+    }
+
     /// Names a restored wait that no clip of this session can end.
     fn trace_restored_wait(&self, actor: u32, p: &Playback) {
         #[cfg(native_stubs)]

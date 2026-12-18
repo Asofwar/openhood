@@ -418,6 +418,7 @@ namespace OpenHood.Compat
 
             Assembly scriptCore = Assembly.Load("ScriptCore");
             Construct(scriptCore, "ScriptCore.Simulator");
+            PublishEventQueueFactory(scriptCore);
             // Startup tasks can create a FastStreamWriter before a save is selected.
             // The stream provider must outlive those writers, including their finalizers.
             Construct(scriptCore, "ScriptCore.StreamHost");
@@ -2294,6 +2295,17 @@ namespace OpenHood.Compat
             Activator.CreateInstance(assembly.GetType(name, true));
             ManagedTaskBridge.CheckFailures();
             ResourceBridge.CheckFailures();
+        }
+
+        // TS3W creates EventQueueInitializer with its other host script objects.
+        // Its type initializer publishes the EventQueue constructor. Without it
+        // a state machine client acquired at run time has no event queue, so a
+        // yielding state request returns at once instead of waiting.
+        private static void PublishEventQueueFactory(Assembly scriptCore)
+        {
+            Construct(scriptCore, "ScriptCore.EventQueueInitializer");
+            if (!(AppDomain.CurrentDomain.GetData("EventQueueCtor") is ConstructorInfo))
+                throw new InvalidOperationException("ScriptCore did not publish the event queue constructor.");
         }
 
         private static void Invoke(Assembly assembly, string typeName, string methodName)

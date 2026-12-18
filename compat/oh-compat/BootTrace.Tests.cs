@@ -66,7 +66,22 @@ public static class BootTraceTests
         VerifyCreationReports();
         VerifyCatalogTaskPublication();
         VerifySavedSpatialTargets(fixture);
+        VerifyEventQueueFactory(fixture);
         return 0;
+    }
+
+    // State machine clients acquired at run time take their event queue from
+    // the constructor that the host-created EventQueueInitializer publishes.
+    private static void VerifyEventQueueFactory(Assembly fixture)
+    {
+        var publish = typeof(BootTrace).GetMethod("PublishEventQueueFactory", BindingFlags.Static | BindingFlags.NonPublic);
+        Require(publish != null, "startup publishes the event queue factory");
+        Require(AppDomain.CurrentDomain.GetData("EventQueueCtor") == null, "the factory is absent before startup");
+        publish.Invoke(null, new object[] { fixture });
+        var factory = AppDomain.CurrentDomain.GetData("EventQueueCtor") as ConstructorInfo;
+        Require(factory != null && factory.DeclaringType == typeof(ScriptCore.EventQueue)
+            && factory.Invoke(new object[0]) is ScriptCore.EventQueue,
+            "a run-time client can create its event queue");
     }
 
     private static void VerifySavedWorldNotifications()
@@ -1109,6 +1124,18 @@ namespace Sims3.SimIFace.CAS
 
 namespace ScriptCore
 {
+    public sealed class EventQueue
+    {
+    }
+
+    public class EventQueueInitializer
+    {
+        static EventQueueInitializer()
+        {
+            AppDomain.CurrentDomain.SetData("EventQueueCtor", typeof(EventQueue).GetConstructor(Type.EmptyTypes));
+        }
+    }
+
     public static class ExceptionTrap
     {
         public static Action<object, Exception> OnScriptError;

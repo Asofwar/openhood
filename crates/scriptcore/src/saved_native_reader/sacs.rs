@@ -232,6 +232,14 @@ pub(crate) fn request_state(
             return -2;
         };
         let result = item.request(actor, state, flags, &mut frame);
+        #[cfg(native_stubs)]
+        if query_trace() && item.silent_wait(result, actor, state, flags, &frame) {
+            let graph = item.definition().0;
+            eprintln!(
+                "SACS_SILENT_WAIT graph={:08X}:{:08X}:{:016X} actor={actor:08X} state={state:08X} flags={flags:08X}",
+                graph.type_id, graph.group, graph.instance
+            );
+        }
         let scheduled = item.needs_update();
         if scheduled && flags & ENSURE_ANIMATION != 0 {
             advance_now(reader, handle, &mut frame);
