@@ -304,19 +304,25 @@ fn an_owner_leaving_every_lot_takes_its_shape_into_the_world() -> anyhow::Result
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mounted = mount_shape_owner()?;
-    // Outside every lot the Location reports lot 0.
-    set_location_lot(0);
-    move_to(35.);
-    assert_outline(&shape_outline(), &shifted(5.));
-    let known = {
+    let owners_at = |point: [f32; 2]| {
         let readers = READERS.lock().unwrap();
         let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
         routing
             .blockers
-            .point_overlaps([1., 1.], 0.5, false, 0, 0, |_| Ok(true))
-            .is_ok()
+            .point_overlaps(point, 0.1, true, 0, 0, |_| Ok(true))
+            .map(|hits| hits.into_iter().map(|(_, owner)| owner).collect::<Vec<_>>())
     };
-    assert!(known, "the moved owner is registered at its new pose");
+    // The fixture lot covers world X 30..32. Protruding past its edge, the
+    // shape is a world blocker on its lot.
+    move_to(31.5);
+    assert_eq!(owners_at([32.2, 40.8]), Ok(vec![17]), "protruding pose");
+    // Outside every lot the Location reports lot 0; at X 40 the whole
+    // outline lies off the lot.
+    set_location_lot(0);
+    move_to(40.);
+    assert_outline(&shape_outline(), &shifted(10.));
+    assert_eq!(owners_at([40.7, 40.8]), Ok(vec![17]), "new pose");
+    assert_eq!(owners_at([32.2, 40.8]), Ok(vec![]), "old pose");
     // Another lot's navigation space cannot take the shape yet.
     set_location_lot(99);
     move_to(36.);

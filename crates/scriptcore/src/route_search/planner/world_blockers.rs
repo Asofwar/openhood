@@ -246,14 +246,20 @@ impl WorldBlockers {
     }
 
     fn require_known(&self, follower: u64, ignored: &[u64]) -> Result<(), Unsupported> {
-        match self.unknown_owner(follower, ignored) {
-            Some(_) => Err(Unsupported),
-            None => Ok(()),
+        if self
+            .stale
+            .keys()
+            .any(|&id| id != follower && !ignored.contains(&id))
+        {
+            Err(Unsupported)
+        } else {
+            Ok(())
         }
     }
 
     /// The lowest owner whose shapes are invalidated and not yet registered
     /// again, other than the follower and the ignored objects.
+    #[cfg_attr(not(native_stubs), allow(dead_code))]
     fn unknown_owner(
         &self,
         follower: u64,
