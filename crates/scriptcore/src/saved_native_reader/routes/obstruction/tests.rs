@@ -117,7 +117,7 @@ pub(in crate::saved_native_reader::routes) fn mounted(
     reader.query_revision += 1;
     assert_eq!(
         waiting::check(reader, actor, || None, 0.25, 0x2110),
-        Err(Unsupported)
+        Err("ignore_ids")
     );
     assert_eq!(
         waiting::check(reader, actor, || Some(Some(vec![actor])), 0.25, 0x2110),

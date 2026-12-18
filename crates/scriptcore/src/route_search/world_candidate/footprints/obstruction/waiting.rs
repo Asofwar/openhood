@@ -34,6 +34,8 @@ pub(super) fn in_doorway(
 }
 
 impl SavedSearchWorld<'_> {
+    /// The lot-side part of `RouteManager_IsOkToIdleAtCurrentLocation`.
+    /// An `Err` names the step OpenHood cannot answer as TS3W would.
     pub(crate) fn idle_rejection(
         &self,
         position: [f32; 3],
@@ -41,19 +43,31 @@ impl SavedSearchWorld<'_> {
         ignored: &[u64],
         radius: f32,
         path_type: u32,
-    ) -> Result<u32, Unsupported> {
+    ) -> Result<u32, &'static str> {
+        let refused = |check| move |Unsupported| check;
         let (lot, level) = if let Some((id, level)) = location {
             (self.lot(id), if level == i32::MAX { 0 } else { level })
-        } else if let Some(lot) = self.lot_containing(position[0], position[2])? {
-            (Some(lot), lot.point_level(position)?)
+        } else if let Some(lot) = self
+            .lot_containing(position[0], position[2])
+            .map_err(refused("lot_level"))?
+        {
+            (
+                Some(lot),
+                lot.point_level(position).map_err(refused("lot_level"))?,
+            )
         } else {
             return Ok(0);
         };
         if let Some(lot) = lot {
             let local = lot.local(position);
             if lot.contains(local) {
-                let nearest = lot.nearest_level(local, false)?;
-                let room = self.grids(lot.id)?.region(0, [local.x, local.z], nearest)?;
+                let nearest = lot
+                    .nearest_level(local, false)
+                    .map_err(refused("room_level"))?;
+                let room = self
+                    .grids(lot.id)
+                    .and_then(|grids| grids.region(0, [local.x, local.z], nearest))
+                    .map_err(refused("room"))?;
                 if let Some((_, portals)) = self.portals.iter().find(|(id, _)| *id == lot.id) {
                     if in_doorway(&portals.connectivity, room, level, position, radius) {
                         return Ok(64);
@@ -65,15 +79,19 @@ impl SavedSearchWorld<'_> {
         // The footprint register belongs to the lot under the point, even
         // when the placement component names a different lot.
         let point = RoutePoint::at(position, level);
-        let Some(handles) = self.route_footprints_near(&point, radius, false, path_type)? else {
+        let Some(handles) = self
+            .route_footprints_near(&point, radius, false, path_type)
+            .map_err(refused("footprints"))?
+        else {
             return Ok(0);
         };
+        let record = refused("footprint_record");
         for handle in handles {
-            if self.footprint(handle)?.record.kind == 5 {
+            if self.footprint(handle).map_err(record)?.record.kind == 5 {
                 if ignored.is_empty() {
                     return Ok(32);
                 }
-                let owner = self.footprint_id(handle)?;
+                let owner = self.footprint_id(handle).map_err(record)?;
                 if ignored.contains(&owner) {
                     continue;
                 }
@@ -84,8 +102,8 @@ impl SavedSearchWorld<'_> {
                     .is_some_and(|object| object.spatial.sim);
                 return Ok(if sim { 4 } else { 32 });
             }
-            if self.footprint_flag(handle)? {
-                match self.footprint_kind(handle)? {
+            if self.footprint_flag(handle).map_err(record)? {
+                match self.footprint_kind(handle).map_err(record)? {
                     1 => return Ok(16),
                     12 | 23 => return Ok(8),
                     _ => {}
