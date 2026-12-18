@@ -219,6 +219,32 @@ fn idle_chooses_the_first_blocking_shape_and_never_excludes_walls_or_furniture()
 }
 
 #[test]
+fn idle_names_the_footprint_register_it_cannot_read() {
+    let objects = NativeObjects::from_saved([]).unwrap();
+    let package = lot_package(0., [0, 0]);
+    let world = SavedSearchWorld::new(&objects, &package, [0x77], None, &|_, _| Some(0.)).unwrap();
+    assert_eq!(
+        world.idle_rejection(HERE, Some((0x77, 0)), &[], 0.25, 0x2110),
+        Err("footprints")
+    );
+}
+
+#[test]
+fn idle_skips_the_room_of_a_lot_without_portals() {
+    let objects = NativeObjects::from_saved([]).unwrap();
+    let package = lot_package(0., [0, 0]);
+    let mut world =
+        SavedSearchWorld::new(&objects, &package, [0x77], None, &|_, _| Some(0.)).unwrap();
+    // Neither the room nor the door table can be resolved. The door step is
+    // skipped without the room; the lot's footprint register is missing too.
+    world.candidate.lots = Vec::new().into();
+    assert_eq!(
+        world.idle_rejection(HERE, Some((0x77, 0)), &[], 0.25, 0x2110),
+        Err("footprints")
+    );
+}
+
+#[test]
 fn idle_checks_the_social_owner_only_for_a_nonempty_ignore_list() {
     use crate::route_search::world::tests::object;
     let mut lot = Fixture::on_floor(0);

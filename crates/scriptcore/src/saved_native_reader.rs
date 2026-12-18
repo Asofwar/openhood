@@ -6697,6 +6697,30 @@ impl RangeRecord {
         }
     }
 
+    /// The distance from `query` to the segment between the centre and the
+    /// lowered centre, when the record has a position. Diagnostics only.
+    fn distance(&self, query: [f32; 3]) -> Option<f32> {
+        let from = |centre: [f32; 3]| {
+            let [dx, dy, dz] = [0, 1, 2].map(|i| centre[i] - query[i]);
+            (dx * dx + dy * dy + dz * dz).sqrt()
+        };
+        match self {
+            Self::Never
+            | Self::Unshaped(sight::UnshapedReach::Unknown | sight::UnshapedReach::Absent) => None,
+            Self::Measured { centre, drop, .. } => {
+                // A non-finite centre has no measurable distance; `clamp`
+                // would also panic on a NaN bound.
+                if !centre.iter().all(|value| value.is_finite()) {
+                    return None;
+                }
+                let [x, y, z] = *centre;
+                let (low, high) = (y.min(y + drop), y.max(y + drop));
+                Some(from([x, query[1].max(low).min(high), z]))
+            }
+            Self::Unshaped(sight::UnshapedReach::Point(point, _)) => Some(from(*point)),
+        }
+    }
+
     /// Where the record can answer anything but "out of range".
     fn reach(&self) -> query_index::Reach {
         use query_index::Reach;
@@ -6898,6 +6922,31 @@ mod tests {
         // A negative sine gives negative zeros, as the native product does.
         let [x, _, z, _] = y_rotation(-1.);
         assert!(x.is_sign_negative() && z.is_sign_negative());
+    }
+
+    #[cfg(native_stubs)]
+    #[test]
+    fn a_capsule_measures_to_the_segment_between_its_centres() {
+        use super::{sight::UnshapedReach, RangeRecord};
+        let capsule = RangeRecord::Measured {
+            centre: [0., 2.5, 0.],
+            drop: -1.,
+            margin: 0.,
+            node: None,
+        };
+        assert_eq!(capsule.distance([0., 0., 0.]), Some(1.5));
+        assert_eq!(capsule.distance([0., 3., 0.]), Some(0.5));
+        // Beside the segment the vertical offset does not count.
+        assert_eq!(capsule.distance([0.75, 2., 0.]), Some(0.75));
+        let lost = RangeRecord::Measured {
+            centre: [0., f32::NAN, 0.],
+            drop: -1.,
+            margin: f32::INFINITY,
+            node: None,
+        };
+        assert_eq!(lost.distance([0.; 3]), None);
+        let unknown = RangeRecord::Unshaped(UnshapedReach::Unknown);
+        assert_eq!(unknown.distance([0.; 3]), None);
     }
 
     #[test]
