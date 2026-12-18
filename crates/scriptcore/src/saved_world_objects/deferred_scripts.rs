@@ -9,7 +9,7 @@ use oh_formats::{objd, save_objects::SavedObjects, types};
 use oh_vfs::Vfs;
 
 use super::{
-    resource_substitutions::{installed_catalog_key, InstalledSignatures, VisualBinding},
+    resource_substitutions::{InstalledSignatures, VisualBinding},
     SavedWorldObject,
 };
 
@@ -54,7 +54,7 @@ pub(crate) fn inspect(
         .map(|entry| (entry.tgi, entry))
         .collect();
     let read = |key| {
-        for key in installed_catalog_key(key) {
+        for key in crate::manager_key::candidates(key) {
             if let Some(entry) = saved_resources.get(&key) {
                 return Ok(Some(world.read(entry)?));
             }

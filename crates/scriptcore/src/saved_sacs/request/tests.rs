@@ -469,7 +469,11 @@ fn a_prop_whose_resource_is_not_found_creates_nothing_and_the_pass_goes_on() {
     assert_eq!(scene.0, 1);
     assert!(!driver.bindings.contains_key(&23));
     assert_eq!(driver.bindings[&22], 801);
-    assert!(driver.owned_props.is_empty());
+    // The empty role became the driver's own before the lookup, so the
+    // object a caller binds to it afterwards is destroyed when displaced.
+    assert_eq!(driver.set_actor(23, 900), None);
+    assert_eq!(driver.set_actor(23, 0), Some(900));
+    assert_eq!(driver.set_actor(22, 0), None);
     assert_eq!(
         Check::NextState(0x63).to_string(),
         "SNSN.undeclared_state next=00000063"

@@ -464,7 +464,7 @@ impl SavedDriver {
             return Ok(());
         }
         self.select_entry_actor(actor, definition.flags);
-        if let Some(object) = self.release_role(actor) {
+        if let Some(object) = self.release_created(actor) {
             out.retired_props.push(object);
         }
         let mut playback = Playback {
@@ -1097,7 +1097,10 @@ impl SavedDriver {
                                         crate::resources::installed_resource_exists(key)
                                     {
                                         return installed
-                                            || crate::save_resource_scope::contains(key);
+                                            || crate::manager_key::present(
+                                                *key,
+                                                crate::save_resource_scope::contains,
+                                            );
                                     }
                                     // Without a mounted catalog the graph can still
                                     // select its primary key. Playback checks it again.

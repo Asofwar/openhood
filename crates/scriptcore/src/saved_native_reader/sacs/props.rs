@@ -8,13 +8,14 @@ use super::Origin;
 use crate::{
     object_factory,
     saved_sacs::{PropOutcome, Scene},
-    saved_world_objects::resource_substitutions::first_installed,
 };
 use anyhow::{ensure, Context, Result};
 use oh_dbpf::Tgi;
 use oh_formats::{objd, types};
 
 const PROP_RESOURCE: u32 = 0x139f_7591;
+/// A composite definition the original also builds props from.
+const COMPOSITE_RESOURCE: u32 = 0x02d6_e559;
 
 fn object_key(mut key: Tgi, name: Option<&str>) -> Option<Tgi> {
     if let Some(name) = name {
@@ -62,15 +63,18 @@ impl Scene for DriverScene<'_> {
     fn create_prop(&mut self, owner: u64, key: Tgi, name: Option<&str>) -> PropOutcome {
         let origin = self.origin.step("create_prop");
         let created = (|| {
-            let key = object_key(key, name).context("unsupported prop resource type")?;
-            let Some((found, data)) = first_installed(key, object_factory::saved_or_catalog)?
-            else {
-                // Not a refusal, but a prop that never appears must leave a
-                // line in an ordinary run: once for each key.
-                if self.reader.absent_props.insert(key) {
-                    eprintln!("{}", super::absent_prop_line(&origin, key));
-                }
-                return Ok(PropOutcome::Absent);
+            let Some(key) = object_key(key, name) else {
+                // The node builds a prop from three resource types and
+                // creates nothing for any other. Two of the three are not
+                // implemented here.
+                ensure!(
+                    !matches!(key.type_id, COMPOSITE_RESOURCE | types::OBJD),
+                    "unsupported prop resource type"
+                );
+                return Ok(absent(self.reader, &origin, key));
+            };
+            let Some((found, data)) = object_factory::find_saved_or_catalog(key)? else {
+                return Ok(absent(self.reader, &origin, key));
             };
             create(self.reader, owner, found, &data, &origin).map(PropOutcome::Created)
         })();
@@ -83,6 +87,15 @@ impl Scene for DriverScene<'_> {
     fn retire_prop(&mut self, guid: u64) {
         retire_prop(self.reader, guid, &self.origin.step("retire_prop"));
     }
+}
+
+/// Not a refusal, but a prop that never appears must leave a line in an
+/// ordinary run: once for each key.
+fn absent(reader: &mut Reader, origin: &Origin, key: Tgi) -> PropOutcome {
+    if reader.absent_props.insert(key) {
+        eprintln!("{}", super::absent_prop_line(origin, key));
+    }
+    PropOutcome::Absent
 }
 
 fn retire_prop(reader: &mut Reader, guid: u64, origin: &Origin) {
@@ -212,7 +225,7 @@ mod tests {
             };
             keys += 1;
             nodes += count;
-            match first_installed(key, object_factory::saved_or_catalog)? {
+            match object_factory::find_saved_or_catalog(key)? {
                 Some((found, _)) if found == key => {}
                 Some((found, _)) => {
                     paired += 1;
@@ -231,6 +244,75 @@ mod tests {
             vfs.len()
         );
         ensure!(nodes != 0, "the install has no Prop nodes");
+        Ok(())
+    }
+    /// How much of the install a lookup reaches only through the paired key:
+    /// the fixed clip keys of `Play` nodes, and for each type the resources
+    /// kept in a bit-27 group whose base twin is missing. Prints counters and
+    /// keys only.
+    #[test]
+    #[ignore = "uses the installed game through the player mount"]
+    fn installed_keys_found_only_through_the_paired_key_are_counted() -> Result<()> {
+        use crate::manager_key::{find, paired_key};
+        use oh_formats::save_native::sacs::ClipSource;
+        use std::collections::BTreeSet;
+
+        let vfs = crate::resources::player_vfs()?;
+        let mut clips: BTreeMap<Tgi, usize> = BTreeMap::new();
+        for entry in vfs.iter_type(sacs::GRAPH_TYPE) {
+            let graph = sacs::parse_graph_definitions(&vfs.read(&entry)?)?;
+            for node in graph.transitions.values().flat_map(|s| s.nodes.values()) {
+                if let Action::Animate {
+                    clip: Some(ClipSource::Key(key)),
+                    ..
+                } = node
+                {
+                    *clips.entry(*key).or_default() += 1;
+                }
+            }
+        }
+        let (mut exact, mut paired, mut absent) = ([0; 2], [0; 2], [0; 2]);
+        for (&key, &nodes) in &clips {
+            let found = find(key, |candidate| Ok(vfs.get(&candidate)))?;
+            let count = match found {
+                Some((under, _)) if under == key => &mut exact,
+                Some((under, _)) => {
+                    eprintln!("R37P clip paired {key} found={under} nodes={nodes}");
+                    &mut paired
+                }
+                None => &mut absent,
+            };
+            count[0] += 1;
+            count[1] += nodes;
+        }
+        eprintln!(
+            "R37P play keys={} exact={exact:?} paired={paired:?} absent_base={absent:?} \
+             (keys, nodes)",
+            clips.len()
+        );
+        let model_types = [
+            ("CLIP", types::CLIP),
+            ("OBJK", types::OBJK),
+            ("OBJD", types::OBJD),
+            ("VPXY", types::VPXY),
+            ("MODL", types::MODL),
+            ("MLOD", types::MLOD),
+            ("94C5D14A", 0x94c5_d14a),
+            ("00AE6C67", 0x00ae_6c67),
+            ("JAZZ", sacs::GRAPH_TYPE),
+        ];
+        for (name, type_id) in model_types {
+            let keys: BTreeSet<Tgi> = vfs.iter_type(type_id).map(|entry| entry.tgi()).collect();
+            let in_pair_group = |key: &&Tgi| key.group & 0xf800_0000 == 0x0800_0000;
+            let alone = |key: &&Tgi| paired_key(**key).is_some_and(|pair| !keys.contains(&pair));
+            let upper = keys.iter().filter(in_pair_group).count();
+            let upper_alone = keys.iter().filter(in_pair_group).filter(alone).count();
+            eprintln!(
+                "R37P type {name} keys={} pair_group={upper} pair_group_without_base={upper_alone}",
+                keys.len()
+            );
+        }
+        ensure!(!clips.is_empty(), "the install has no fixed Play keys");
         Ok(())
     }
 }
