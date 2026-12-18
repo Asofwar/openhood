@@ -50,6 +50,7 @@ fn catalog_animation_and_sacs_are_independent_before_publication() -> Result<()>
                 has_transform: true,
                 appearance: Appearance::from_catalog(true, true),
                 steering: None,
+                lighting: None,
             },
             reader::CatalogAnimation {
                 sacs,

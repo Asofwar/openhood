@@ -556,7 +556,7 @@ impl AmbienceHost for Voices<'_> {
                 crate::resources::player_vfs()
                     .ok()
                     .and_then(|vfs| resolve_instance(vfs, event, mixer_quality()).ok())
-                    .unwrap_or(Source::Unsupported)
+                    .unwrap_or(Source::Unsupported("resolve_error"))
             })
             .clone();
         let Source::Resident(voice) = source else {

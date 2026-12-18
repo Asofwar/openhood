@@ -29,6 +29,10 @@ const ENTRY_POINT: &str = "Simulator_CreateObjectImpl";
 const TRANSFORM_COMPONENT: u32 = 0x54CB_7EBB;
 const SLOT_COMPONENT: u32 = 0x2EF1_E401;
 const STEERING_COMPONENT: u32 = 0x61BD_317C;
+/// FNV-1 of `lighting`. No other component requires it at creation.
+const LIGHTING_COMPONENT: u32 = 0xDA6C_50FD;
+/// The LITE resource whose reference in the model gives the object Lighting.
+const LITE: u32 = 0x03B4_C61D;
 
 /// Roots the caller's synchronous proxy-construction and rollback callbacks.
 #[no_mangle]
@@ -397,13 +401,18 @@ fn create_staged(
         } else {
             Some(overrides.script(class).map_err(at("script_class"))?)
         };
-    let (model, receivers, mut components) = catalog_parts(
+    let (mut model, receivers, mut components) = catalog_parts(
         &object_key,
         overrides.realtime,
         overrides.sim_pose,
         overrides.rig,
     )
     .map_err(at("components"))?;
+    if reserved.is_some() {
+        // An import restores component properties from its own stream,
+        // and the Lighting properties there are not read.
+        model.lighting = None;
+    }
     let visual = model.visual;
     // Creation data overrides properties only on components that receive it.
     // A failure proxy, for example, can receive the original Sim arguments.
@@ -540,6 +549,11 @@ pub(super) fn catalog_parts(
             has_transform,
             appearance,
             steering,
+            lighting: if objd::objk_has_component(object_key, LIGHTING_COMPONENT)? {
+                Some(true)
+            } else {
+                catalog_model_lighting(visual)
+            },
         },
         receivers,
         reader::CatalogAnimation {
@@ -653,6 +667,24 @@ pub(super) fn catalog_resource(key: Tgi) -> Result<Option<std::borrow::Cow<'stat
         }
         Err(error) => Err(error),
     }
+}
+
+/// Catalog creation also adds Lighting when the OBJK `modelKey` VPXY
+/// references a LITE resource. `None` when that cannot be read: a model
+/// that is not a VPXY, or a missing or unreadable VPXY.
+fn catalog_model_lighting(visual: Option<Tgi>) -> Option<bool> {
+    let Some(visual) = visual else {
+        return Some(false);
+    };
+    if visual.type_id != types::VPXY {
+        return None;
+    }
+    model_lighting(&catalog_resource(visual).ok()??)
+}
+
+fn model_lighting(vpxy: &[u8]) -> Option<bool> {
+    let references = objd::parse_vpxy_references(vpxy).ok()?;
+    Some(references.iter().any(|r| r.key.type_id == LITE))
 }
 
 fn catalog_visual_resource(visual: Option<Tgi>, type_id: u32) -> Result<Option<Tgi>> {
@@ -780,6 +812,55 @@ pub(crate) mod tests {
             data[4..8].copy_from_slice(&offset.to_le_bytes());
             assert_eq!(catalog_parts(&data, false, false, None)?.0.slots, expected);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn catalog_lighting_comes_from_the_objk_list_or_a_lite_in_the_model() -> Result<()> {
+        // An OBJK with no properties and the given component list.
+        let objk = |components: &[u32]| {
+            let mut data = 7_u32.to_le_bytes().to_vec();
+            data.resize(12, 0);
+            data.push(components.len() as u8);
+            data.extend(components.iter().flat_map(|c| c.to_le_bytes()));
+            data.push(0);
+            let offset = data.len() as u32 - 8;
+            data[4..8].copy_from_slice(&offset.to_le_bytes());
+            data
+        };
+        let lighting = |components: &[u32]| -> Result<Option<bool>> {
+            Ok(catalog_parts(&objk(components), false, false, None)?
+                .0
+                .lighting)
+        };
+        assert_eq!(lighting(&[LIGHTING_COMPONENT])?, Some(true));
+        assert_eq!(lighting(&[TRANSFORM_COMPONENT])?, Some(false));
+        assert_eq!(lighting(&[])?, Some(false));
+
+        // A VPXY with one single reference to the given key.
+        let vpxy = |key: Tgi| {
+            let body = [1_u8, 1, 0, 0, 0, 0];
+            let mut data = b"VPXY".to_vec();
+            for word in [4_u32, 4 + body.len() as u32, 20] {
+                data.extend(word.to_le_bytes());
+            }
+            data.extend(body);
+            data.extend(1_u32.to_le_bytes());
+            data.extend(key.type_id.to_le_bytes());
+            data.extend(key.group.to_le_bytes());
+            data.extend(key.instance.to_le_bytes());
+            data
+        };
+        let key = |type_id| Tgi {
+            type_id,
+            group: 0,
+            instance: 9,
+        };
+        assert_eq!(model_lighting(&vpxy(key(LITE))), Some(true));
+        assert_eq!(model_lighting(&vpxy(key(types::MODL))), Some(false));
+        assert_eq!(model_lighting(b"VPXY"), None);
+        // A model that is not a VPXY has no established reference list.
+        assert_eq!(catalog_model_lighting(Some(key(types::MODL))), None);
         Ok(())
     }
 

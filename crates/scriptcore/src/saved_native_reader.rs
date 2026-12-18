@@ -2368,6 +2368,8 @@ pub(super) struct CreatedScript {
 #[derive(Default)]
 struct DynamicObject {
     published: bool,
+    /// The creation path established whether the object has Lighting.
+    lighting_known: bool,
     #[cfg(native_stubs)]
     script: Option<CreatedScript>,
     #[cfg(native_stubs)]
@@ -2406,6 +2408,7 @@ pub(super) fn stage_object(
             has_transform,
             appearance,
             steering: None,
+            lighting: None,
         },
         Default::default(),
     )
@@ -2429,6 +2432,9 @@ pub(super) struct CatalogModel {
     pub(super) appearance: oh_world::native_objects::appearance::Appearance,
     /// Steering type of a catalog Steering component, if the object has one.
     pub(super) steering: Option<u32>,
+    /// Whether the OBJK lists Lighting. `None` when the creation path does
+    /// not establish the component list.
+    pub(super) lighting: Option<bool>,
 }
 
 #[cfg(any(native_stubs, test))]
@@ -2482,6 +2488,7 @@ fn stage_identified_object(
         has_transform,
         appearance,
         steering,
+        lighting,
     } = model;
     let guid = match reserved {
         Some(id) => {
@@ -2514,7 +2521,9 @@ fn stage_identified_object(
             steering_kind: steering.unwrap_or_default(),
             ..Default::default()
         },
-        lighting_dimmer: None,
+        // The catalog factory decides Lighting (OBJK list or a LITE in the
+        // model). A new component starts at full dimmer and an unset colour.
+        lighting_dimmer: (lighting == Some(true)).then_some(1.0),
         sacs: animation.sacs,
         audio: false,
         catalog: Some(catalog),
@@ -2566,6 +2575,7 @@ fn stage_identified_object(
         DynamicObject {
             #[cfg(native_stubs)]
             has_transform,
+            lighting_known: lighting.is_some(),
             ..Default::default()
         },
     );
@@ -4000,10 +4010,39 @@ fn resume_object_sounds(world: u32, owner: u64, pending: Vec<(u32, String)>) {
     }
 }
 
+/// The refused object sound request, for the `AUDIO_FAIL` trace line.
 #[cfg(native_stubs)]
-fn unsupported_object_sound(reader: &mut Reader, entry: &'static str) {
-    if INITIALIZING_READER.load(Ordering::Acquire) == reader.handle {
-        record_unimplemented_in(reader, entry);
+struct SoundRequest<'a> {
+    entry: &'static str,
+    owner: u64,
+    target: Option<u64>,
+    name: &'a str,
+    flags: u32,
+}
+
+#[cfg(native_stubs)]
+impl SoundRequest<'_> {
+    /// Count the refused request and, under `OPENHOOD_QUERY_TRACE`, name
+    /// the refusing check with the request's arguments.
+    fn refuse(&self, reader: &mut Reader, check: &str, detail: impl FnOnce() -> String) {
+        if INITIALIZING_READER.load(Ordering::Acquire) != reader.handle {
+            return;
+        }
+        if sacs::query_trace() {
+            eprintln!("{}", self.refusal_line(check, &detail()));
+        }
+        record_unimplemented_in(reader, self.entry);
+    }
+
+    fn refusal_line(&self, check: &str, detail: &str) -> String {
+        let target = self
+            .target
+            .map_or_else(|| "none".to_owned(), |id| format!("{id:016X}"));
+        format!(
+            "AUDIO_FAIL entry={} check={check} object={:016X} target={target} \
+             name={:?} flags={}{detail}",
+            self.entry, self.owner, self.name, self.flags
+        )
     }
 }
 
@@ -4021,6 +4060,14 @@ pub(crate) fn start_target_sound(
     entry: &'static str,
 ) -> u32 {
     let retain = flags == 1;
+    let request = SoundRequest {
+        entry,
+        owner,
+        target,
+        name,
+        flags,
+    };
+    let none = String::new;
     let world = {
         let Ok(mut readers) = READERS.lock() else {
             return 0;
@@ -4032,17 +4079,23 @@ pub(crate) fn start_target_sound(
             // A standalone effect does not pass through catalog setup.
             // Its Transform alone does not establish the Audio contract.
             if reader.world.effect(owner).is_some() {
-                unsupported_object_sound(reader, entry);
+                request.refuse(reader, "effect_audio", none);
             }
             return 0;
         }
-        if flags > 1
-            || name.is_empty()
-            || !name.is_ascii()
-            || name.starts_with("base_tv")
-            || (!retain && name.starts_with("vo_"))
-        {
-            unsupported_object_sound(reader, entry);
+        let check = if flags > 1 {
+            Some("flags")
+        } else if name.is_empty() || !name.is_ascii() {
+            Some("name")
+        } else if name.starts_with("base_tv") {
+            Some("base_tv")
+        } else if !retain && name.starts_with("vo_") {
+            Some("transient_vo")
+        } else {
+            None
+        };
+        if let Some(check) = check {
+            request.refuse(reader, check, none);
             return 0;
         }
         // The component reserves a retained name while inactive. Name
@@ -4063,7 +4116,7 @@ pub(crate) fn start_target_sound(
                 Some(true) => {}
                 Some(false) => return 0,
                 None => {
-                    unsupported_object_sound(reader, entry);
+                    request.refuse(reader, "camera_range_pose", none);
                     return 0;
                 }
             }
@@ -4090,11 +4143,18 @@ fn submit_object_sound(
     entry: &'static str,
 ) -> u32 {
     let owner = pair.owner;
-    let unsupported = |reader: &mut Reader| unsupported_object_sound(reader, entry);
+    let request = SoundRequest {
+        entry,
+        owner,
+        target: pair.target,
+        name,
+        flags: u32::from(retain),
+    };
     // Name modifiers can reenter ScriptCore. Recheck the world and the
     // component after invoking the managed callback without the reader lock.
     let (modified, sim_voice) = crate::sound_modifiers::apply(owner, name, |key| pair.suffix(key));
     let name = modified.as_str();
+    let event = || format!(" event={name:?}");
     let Ok(mut readers) = READERS.lock() else {
         return 0;
     };
@@ -4109,7 +4169,7 @@ fn submit_object_sound(
         return 0;
     }
     if name.is_empty() || !name.is_ascii() {
-        unsupported(reader);
+        request.refuse(reader, "modified_name", event);
         return 0;
     }
     advance_sound_clock(reader);
@@ -4118,6 +4178,7 @@ fn submit_object_sound(
         return 0;
     }
     reader.sounds.start_muted(owner, handle);
+    let mut error = None;
     let source = if let Some(source) = reader.sound_sources.get(name) {
         source.clone()
     } else {
@@ -4129,14 +4190,17 @@ fn submit_object_sound(
                 reader.sound_sources.insert(name.to_owned(), source.clone());
                 source
             }
-            Err(_) => crate::object_audio::Source::Unsupported,
+            Err(e) => {
+                error = Some(e);
+                crate::object_audio::Source::Unsupported("resolve_error")
+            }
         }
     };
     advance_sound_clock(reader);
     match source {
         crate::object_audio::Source::Deleted | crate::object_audio::Source::QualityRejected => {
             if !reader.sounds.submit_unavailable(owner, handle) {
-                unsupported(reader);
+                request.refuse(reader, "unavailable_completion", event);
             }
         }
         crate::object_audio::Source::Resident(voice) => {
@@ -4148,7 +4212,7 @@ fn submit_object_sound(
             // A play its probability refuses completes without a voice.
             let Some(gain) = voice.roll() else {
                 if !reader.sounds.submit_unavailable(owner, handle) {
-                    unsupported(reader);
+                    request.refuse(reader, "unavailable_completion", event);
                 }
                 return handle;
             };
@@ -4171,10 +4235,15 @@ fn submit_object_sound(
                 None => reader.sounds.play_resident(owner, handle, clip, gain),
             };
             if !started {
-                unsupported(reader);
+                request.refuse(reader, "voice", event);
             }
         }
-        crate::object_audio::Source::Unsupported => unsupported(reader),
+        crate::object_audio::Source::Unsupported(check) => match error {
+            Some(error) => request.refuse(reader, check, || {
+                format!(" event={name:?} error={:?}", format!("{error:#}"))
+            }),
+            None => request.refuse(reader, check, event),
+        },
     }
     handle
 }
@@ -4213,7 +4282,7 @@ pub(crate) fn start_sound_at_position(name: &str, position: [f32; 3]) -> u32 {
         let resolved = crate::resources::player_vfs().and_then(|vfs| {
             crate::object_audio::resolve(vfs, name, crate::object_audio::mixer_quality())
         });
-        let source = resolved.unwrap_or(crate::object_audio::Source::Unsupported);
+        let source = resolved.unwrap_or(crate::object_audio::Source::Unsupported("resolve_error"));
         reader.sound_sources.insert(name.to_owned(), source.clone());
         source
     };
@@ -4240,7 +4309,7 @@ pub(crate) fn start_sound_at_position(name: &str, position: [f32; 3]) -> u32 {
                 unsupported(reader);
             }
         }
-        crate::object_audio::Source::Unsupported => unsupported(reader),
+        crate::object_audio::Source::Unsupported(_) => unsupported(reader),
     }
     handle
 }
@@ -4317,7 +4386,7 @@ fn start_global(name: &str, entry: &'static str, create: bool) -> u32 {
         let resolved = crate::resources::player_vfs().and_then(|vfs| {
             crate::object_audio::resolve(vfs, name, crate::object_audio::mixer_quality())
         });
-        let source = resolved.unwrap_or(crate::object_audio::Source::Unsupported);
+        let source = resolved.unwrap_or(crate::object_audio::Source::Unsupported("resolve_error"));
         reader.sound_sources.insert(name.to_owned(), source.clone());
         source
     };
@@ -4340,7 +4409,7 @@ fn start_global(name: &str, entry: &'static str, create: bool) -> u32 {
                 unsupported(reader);
             }
         }
-        crate::object_audio::Source::Unsupported => unsupported(reader),
+        crate::object_audio::Source::Unsupported(_) => unsupported(reader),
     }
     handle
 }
@@ -4530,13 +4599,37 @@ pub(crate) fn light_dimmer(owner: u64) -> f32 {
     let Some(reader) = readers.active.as_mut() else {
         return 0.0;
     };
-    if reader.dynamic.contains_key(&owner) {
-        *reader
-            .unimplemented
-            .entry("World_LightGetDimmerImpl")
-            .or_default() += 1;
-    }
+    count_unknown_light(reader, "World_LightGetDimmerImpl", owner, String::new);
     reader.world.light_dimmer(owner)
+}
+
+/// A created object whose creation path does not establish its component
+/// list may or may not have Lighting. Count the call and, under
+/// `OPENHOOD_QUERY_TRACE`, write a `LIGHT_FAIL` line. The caller still
+/// answers from the entity's own state.
+#[cfg(any(native_stubs, test))]
+fn count_unknown_light(
+    reader: &mut Reader,
+    entry: &'static str,
+    owner: u64,
+    detail: impl FnOnce() -> String,
+) {
+    if !reader
+        .dynamic
+        .get(&owner)
+        .is_some_and(|d| !d.lighting_known)
+    {
+        return;
+    }
+    if std::env::var_os("OPENHOOD_QUERY_TRACE").is_some() {
+        eprintln!("{}", light_refusal_line(entry, owner, &detail()));
+    }
+    *reader.unimplemented.entry(entry).or_default() += 1;
+}
+
+#[cfg(any(native_stubs, test))]
+fn light_refusal_line(entry: &str, owner: u64, detail: &str) -> String {
+    format!("LIGHT_FAIL entry={entry} check=created_components object={owner:016X}{detail}")
 }
 
 #[cfg(any(native_stubs, test))]
@@ -4547,12 +4640,9 @@ pub(crate) fn set_light_dimmer(owner: u64, value: f32) {
     let Some(reader) = readers.active.as_mut() else {
         return;
     };
-    if reader.dynamic.contains_key(&owner) {
-        *reader
-            .unimplemented
-            .entry("World_LightSetDimmerImpl")
-            .or_default() += 1;
-    }
+    count_unknown_light(reader, "World_LightSetDimmerImpl", owner, || {
+        format!(" value={value:?}")
+    });
     reader.world.set_light_dimmer(owner, value);
 }
 
@@ -4564,12 +4654,9 @@ pub(crate) fn set_light_color(owner: u64, red: f32, green: f32, blue: f32) {
     let Some(reader) = readers.active.as_mut() else {
         return;
     };
-    if reader.dynamic.contains_key(&owner) {
-        *reader
-            .unimplemented
-            .entry("World_LightSetColorImpl")
-            .or_default() += 1;
-    }
+    count_unknown_light(reader, "World_LightSetColorImpl", owner, || {
+        format!(" color={:?}", [red, green, blue])
+    });
     reader.world.set_light_color(owner, [red, green, blue]);
 }
 
@@ -6795,6 +6882,9 @@ fn index_node(center: [f32; 3], radius: f32) -> Option<IndexNode> {
 
 #[cfg(all(test, native_stubs))]
 mod object_sound_tests;
+
+#[cfg(test)]
+mod light_tests;
 
 #[cfg(test)]
 mod tests {

@@ -148,7 +148,7 @@ fn start_child(reader: &mut Reader, (object, name): &(u64, String), gain: f32) -
                 .and_then(|vfs| {
                     crate::object_audio::resolve(vfs, name, crate::object_audio::mixer_quality())
                 })
-                .unwrap_or(crate::object_audio::Source::Unsupported);
+                .unwrap_or(crate::object_audio::Source::Unsupported("resolve_error"));
             reader.sound_sources.insert(name.clone(), source.clone());
             source
         }
