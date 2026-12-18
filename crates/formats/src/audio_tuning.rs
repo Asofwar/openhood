@@ -301,9 +301,15 @@ pub fn parse(bytes: &[u8]) -> Result<Tuning, Error> {
                     return Ok(());
                 }
                 SAMPLES => {
-                    // The voice tests only the array bits of the flags, so
-                    // both array encodings of a reference list are a list.
-                    if kind != REFERENCE || flags & 0x30 == 0 {
+                    // A list has flags `0x009C`. Flags `0x001C` are the
+                    // single-key form that the parent uses; only one item
+                    // is known in that form.
+                    let known = match flags {
+                        0x009C => true,
+                        0x001C => length == 1,
+                        _ => false,
+                    };
+                    if kind != REFERENCE || !known {
                         return Err(layout());
                     }
                     let mut samples = Vec::with_capacity(length);
@@ -665,27 +671,35 @@ mod tests {
     }
 
     #[test]
-    fn reads_a_sample_list_with_either_array_flag() {
-        let sample = |flags: u16| {
+    fn reads_samples_as_a_list_or_as_a_single_key() {
+        let sample = |flags: u16, count: u32| {
             let mut bytes = 1u32.to_be_bytes().to_vec();
             bytes.extend(SAMPLES.to_be_bytes());
             bytes.extend(REFERENCE.to_be_bytes());
             bytes.extend(flags.to_be_bytes());
-            bytes.extend(1u32.to_be_bytes());
+            bytes.extend(count.to_be_bytes());
             bytes.extend(16u32.to_be_bytes());
-            bytes.extend(0x77u64.to_le_bytes());
-            bytes.extend(u32::MAX.to_le_bytes());
-            bytes.extend(0x5800_0000u32.to_le_bytes());
+            for _ in 0..count {
+                bytes.extend(0x77u64.to_le_bytes());
+                bytes.extend(u32::MAX.to_le_bytes());
+                bytes.extend(0x5800_0000u32.to_le_bytes());
+            }
             bytes
         };
-        let expected = Some(vec![Tgi {
+        let key = Tgi {
             type_id: u32::MAX,
             group: 0x5800_0000,
             instance: 0x77,
-        }]);
-        // The voice only tests the array bits (`0x30`) of the flags.
-        assert_eq!(parse(&sample(0x009C)).unwrap().samples, expected);
-        assert_eq!(parse(&sample(0x001C)).unwrap().samples, expected);
+        };
+        assert_eq!(parse(&sample(0x009C, 1)).unwrap().samples, Some(vec![key]));
+        assert_eq!(
+            parse(&sample(0x009C, 2)).unwrap().samples,
+            Some(vec![key, key])
+        );
+        // The single-key form, as the parent property is written.
+        assert_eq!(parse(&sample(0x001C, 1)).unwrap().samples, Some(vec![key]));
+        // Its layout with more items is not known.
+        assert!(parse(&sample(0x001C, 2)).is_err());
     }
 
     #[test]

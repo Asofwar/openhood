@@ -285,6 +285,53 @@ fn a_positional_event_started_without_a_position_completes_without_a_voice() -> 
 }
 
 #[test]
+fn a_created_sound_that_cannot_play_ends_only_when_started_by_id() -> Result<()> {
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let mounted = mount()?;
+    update(|reader| {
+        let spatial = oh_audio::Spatial::new(1., 100., 1., false);
+        let sources = [
+            // A created sound has no position, so a positional event fails.
+            (
+                "sting",
+                Source::Resident(crate::object_audio::Resident::silent(Some(spatial))),
+            ),
+            ("no_such_event", Source::Unplayable),
+            ("closed", Source::Deleted),
+            ("rejected", Source::QualityRejected),
+        ];
+        for (name, source) in sources {
+            reader.sound_sources.insert(name.into(), source);
+        }
+    });
+    let ids = ["sting", "no_such_event", "closed", "rejected"].map(create_sound);
+    assert!(ids.iter().all(|&id| id != 0));
+    // The failed create is not a refusal and sends no completion.
+    assert!(can_post_load(mounted.handle()));
+    update(|reader| {
+        reader.sounds.process_completions();
+        assert!(reader.sounds.take_finished().is_empty());
+    });
+    // Starting such an ID finds no sound: it completes without a voice.
+    for id in ids {
+        assert_eq!(start_sound_by_id(id), 1);
+    }
+    update(|reader| {
+        reader.sounds.process_completions();
+        assert_eq!(reader.sounds.take_finished(), ids.map(|id| (id, None)));
+        assert!(ids.iter().all(|&id| !reader.sounds.is_active(id)));
+    });
+    // A second start of the same ID does nothing.
+    assert_eq!(start_sound_by_id(ids[0]), 1);
+    update(|reader| {
+        reader.sounds.process_completions();
+        assert!(reader.sounds.take_finished().is_empty());
+    });
+    assert!(can_post_load(mounted.handle()));
+    Ok(())
+}
+
+#[test]
 fn a_refused_script_sound_is_counted_and_names_its_check() -> Result<()> {
     let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
     let mounted = mount()?;
@@ -294,13 +341,7 @@ fn a_refused_script_sound_is_counted_and_names_its_check() -> Result<()> {
             .insert("odd".into(), Source::Unsupported("no_samples"));
     });
     assert_eq!(start_sound("odd"), 1);
-    // A created sound of an unknown event has no established answer.
-    update(|reader| {
-        reader
-            .sound_sources
-            .insert("no_such_event".into(), Source::Unplayable);
-    });
-    assert_eq!(create_sound("no_such_event"), 2);
+    assert_eq!(create_sound("odd"), 2);
     assert!(!can_post_load(mounted.handle()));
     update(|reader| {
         assert_eq!(reader.unimplemented.get("Audio_StartSoundImpl"), Some(&1));

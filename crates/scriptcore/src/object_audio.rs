@@ -556,8 +556,9 @@ pub(crate) fn resolve_instance(vfs: &Vfs, instance: u64, quality: Option<i32>) -
 }
 
 fn resolve_descriptor(vfs: &Vfs, descriptor: Tgi, quality: Option<i32>) -> Result<Source> {
-    let Some(tuning) = inherited(vfs, descriptor)? else {
-        return Ok(Source::Unsupported("parent_property_set"));
+    let tuning = match inherited(vfs, descriptor)? {
+        Ok(tuning) => tuning,
+        Err(check) => return Ok(Source::Unsupported(check)),
     };
     if let Some(required) = tuning.minimum_quality {
         let Some(current) = quality else {
@@ -576,31 +577,42 @@ const DEFAULT_EVENT: &str = "sound";
 
 /// The event's properties as its voice reads them: its own, then those of
 /// successive parent records, then those of the [`DEFAULT_EVENT`] record.
-/// Returns `None` when a parent is a separately supplied property set.
-pub(super) fn inherited(vfs: &Vfs, key: Tgi) -> Result<Option<audio_tuning::Tuning>> {
-    let Some(mut tuning) = parent_chain(vfs, key)? else {
-        return Ok(None);
+/// The inner error names the check that refuses the chain: a parent that
+/// is a separately supplied property set, or a parent or default record
+/// that exists but is not read.
+pub(super) fn inherited(vfs: &Vfs, key: Tgi) -> Result<Chain> {
+    let mut tuning = match parent_chain(vfs, key)? {
+        Ok(tuning) => tuning,
+        Err(check) => return Ok(Err(check)),
     };
     let default = Tgi {
         type_id: key.type_id,
         ..audio_tuning::event_key(DEFAULT_EVENT)
     };
-    if default.instance != key.instance
-        && matches!(catalog_record(vfs, default)?, CatalogRecord::Present(..))
-    {
-        let Some(fallback) = parent_chain(vfs, default)? else {
-            return Ok(None);
-        };
-        let parent = tuning.parent;
-        tuning.inherit(fallback);
-        tuning.parent = parent;
+    if default.instance == key.instance {
+        return Ok(Ok(tuning));
     }
-    Ok(Some(tuning))
+    match catalog_record(vfs, default)? {
+        CatalogRecord::Present(..) => {
+            let fallback = match parent_chain(vfs, default)? {
+                Ok(fallback) => fallback,
+                Err(check) => return Ok(Err(check)),
+            };
+            let parent = tuning.parent;
+            tuning.inherit(fallback);
+            tuning.parent = parent;
+        }
+        CatalogRecord::Deleted | CatalogRecord::Missing => {}
+        CatalogRecord::Unreadable => return Ok(Err("unreadable_default_event")),
+    }
+    Ok(Ok(tuning))
 }
 
+/// Inherited properties, or the name of the check that refuses them.
+pub(super) type Chain = std::result::Result<audio_tuning::Tuning, &'static str>;
+
 /// Inherits missing event properties from successive parent records.
-/// Returns `None` when a parent is a separately supplied property set.
-fn parent_chain(vfs: &Vfs, key: Tgi) -> Result<Option<audio_tuning::Tuning>> {
+fn parent_chain(vfs: &Vfs, key: Tgi) -> Result<Chain> {
     let CatalogRecord::Present(_, mut tuning) = catalog_record(vfs, key)? else {
         anyhow::bail!("missing audio tuning");
     };
@@ -611,23 +623,22 @@ fn parent_chain(vfs: &Vfs, key: Tgi) -> Result<Option<audio_tuning::Tuning>> {
         if next.type_id != PROPERTY_SET
             || !vfs.instance_matches(PROPERTY_SET, next.instance).is_empty()
         {
-            return Ok(None);
+            return Ok(Err("parent_property_set"));
         }
         anyhow::ensure!(visited.insert(next.instance), "cyclic audio tuning");
         let parent = Tgi {
             type_id: key.type_id,
             ..next
         };
-        // A parent record that fails to load leaves the event without a
-        // parent: absent properties then keep their defaults.
+        // A parent record that is absent leaves the event without a
+        // parent: properties it lacks then come from the default record.
         match catalog_record(vfs, parent)? {
             CatalogRecord::Present(_, parent) => tuning.inherit(parent),
-            CatalogRecord::Deleted | CatalogRecord::Missing | CatalogRecord::Unreadable => {
-                tuning.parent = None;
-            }
+            CatalogRecord::Deleted | CatalogRecord::Missing => tuning.parent = None,
+            CatalogRecord::Unreadable => return Ok(Err("unreadable_parent")),
         }
     }
-    Ok(Some(tuning))
+    Ok(Ok(tuning))
 }
 
 /// Positional voices require both distance limits and get `None` without
@@ -754,7 +765,8 @@ pub(super) fn music(vfs: &Vfs, clip: ResidentPcm) -> Result<Resident> {
         anyhow::bail!("missing music event");
     };
     let descriptor = resource.tgi();
-    let tuning = inherited(vfs, descriptor)?.context("invalid music event")?;
+    let tuning = inherited(vfs, descriptor)?
+        .map_err(|check| anyhow::anyhow!("invalid music event: {check}"))?;
     if let Some(required) = tuning.minimum_quality {
         anyhow::ensure!(
             mixer_quality().is_some_and(|current| current >= required),
@@ -1056,7 +1068,8 @@ pub(crate) fn prepare_swarm_sound(
         instance: event,
         ..audio_tuning::event_key("")
     };
-    let tuning = inherited(vfs, key)?.context("unsupported Swarm property set")?;
+    let tuning = inherited(vfs, key)?
+        .map_err(|check| anyhow::anyhow!("unsupported Swarm sound event: {check}"))?;
     let required = tuning.minimum_quality;
     // Check mixer quality only when the event supplies a minimum.
     if let Some(required) = required {
@@ -1532,11 +1545,11 @@ mod tests {
             panic!("the pack's copy is found");
         };
         assert_eq!(found.tgi(), pack);
-        let tuning = inherited(&vfs, event)?.context("parent in the pack's group")?;
+        let tuning = inherited(&vfs, event)?.map_err(anyhow::Error::msg)?;
         assert_eq!(tuning.gain, Some(0.25));
         // Without the pack the base copy is the event again.
         let vfs = Vfs::new(vec![PackageSource::new(&base, 0)])?;
-        let tuning = inherited(&vfs, pack)?.context("base copy by instance")?;
+        let tuning = inherited(&vfs, pack)?.map_err(anyhow::Error::msg)?;
         assert_eq!(tuning.gain, Some(0.5));
         Ok(())
     }
@@ -1557,7 +1570,7 @@ mod tests {
         let file = scratch.path().join("orphan.package");
         std::fs::write(&file, package.finish()?)?;
         let vfs = Vfs::new(vec![PackageSource::new(file, 0)])?;
-        let tuning = inherited(&vfs, event)?.context("own properties remain")?;
+        let tuning = inherited(&vfs, event)?.map_err(anyhow::Error::msg)?;
         assert_eq!(tuning.gain, Some(0.75));
         assert_eq!(tuning.parent, None);
         assert_eq!(tuning.max_distance, None);
@@ -1597,7 +1610,7 @@ mod tests {
                         *counts.entry("pack copy wins").or_default() += 1;
                     }
                     match inherited(&vfs, resource.tgi()) {
-                        Ok(Some(tuning)) => match tuning.samples.as_deref() {
+                        Ok(Ok(tuning)) => match tuning.samples.as_deref() {
                             Some(samples) if !samples.is_empty() => {
                                 let at = |group| {
                                     samples.iter().all(|sample| {
@@ -1626,7 +1639,7 @@ mod tests {
                             }
                             _ => "no samples",
                         },
-                        Ok(None) => "property set parent",
+                        Ok(Err(check)) => check,
                         Err(error) => {
                             let reason = format!("{error:#}");
                             let seen = broken.entry(reason).or_insert((0, instance));
@@ -1647,7 +1660,7 @@ mod tests {
     }
 
     /// The events the scout-g session refused: two fire loops whose sample
-    /// list uses the other array flag, and a sting that takes its distance
+    /// is written as a single key, and a sting that takes its distance
     /// limits from the default record. Prints only counts.
     #[test]
     #[ignore = "requires local Steam 1.67.2 game content"]
@@ -1658,11 +1671,28 @@ mod tests {
         let install = oh_vfs::GameInstall::discover_with_user_content(&game, None)?;
         let scratch = tempfile::tempdir()?;
         let vfs = Vfs::with_cache(install.sources().to_vec(), &scratch.path().join("index"))?;
-        let default = inherited(&vfs, audio_tuning::event_key(DEFAULT_EVENT))?
-            .context("the default record loads")?;
+        let default =
+            inherited(&vfs, audio_tuning::event_key(DEFAULT_EVENT))?.map_err(anyhow::Error::msg)?;
         assert_eq!(
             (default.min_distance, default.max_distance),
             (Some(1.), Some(100.))
+        );
+        // Every event without its own values gets these.
+        assert_eq!(
+            polyphony(&default, u32::MAX),
+            oh_audio::Polyphony {
+                limit: 20,
+                steal: true,
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            default.lowpass_curve.as_deref(),
+            Some(&[0., 23000., 100., 13000., 800., 1500., 1500., 1000.][..])
+        );
+        assert_eq!(
+            default.priority_curve.as_deref(),
+            Some(&[0., 1., 1., 0.][..])
         );
         for name in ["fire_burn_small_lp", "fire_burn_medium_lp"] {
             let Source::Resident(voice) = resolve(&vfs, name, Some(3))? else {
@@ -1799,7 +1829,7 @@ mod tests {
         // Without the default record a positional event has no limits, and
         // its play fails before any sample is looked up.
         let alone = Vfs::new(vec![events.clone()])?;
-        let tuning = inherited(&alone, event)?.context("chain resolves")?;
+        let tuning = inherited(&alone, event)?.map_err(anyhow::Error::msg)?;
         assert_eq!((tuning.min_distance, tuning.max_distance), (None, None));
         assert!(matches!(
             resolve(&alone, "sting_test", Some(3))?,
@@ -1807,7 +1837,7 @@ mod tests {
         ));
 
         let vfs = Vfs::new(vec![events, defaults])?;
-        let tuning = inherited(&vfs, event)?.context("chain resolves")?;
+        let tuning = inherited(&vfs, event)?.map_err(anyhow::Error::msg)?;
         assert_eq!(tuning.gain, Some(0.685));
         assert_eq!(tuning.positional, Some(true));
         assert_eq!(
@@ -1827,7 +1857,7 @@ mod tests {
             Some(Some(oh_audio::Spatial::new(1., 100., 1., false)))
         );
         // The default record is its own last resort.
-        let own = inherited(&vfs, default_key)?.context("default resolves")?;
+        let own = inherited(&vfs, default_key)?.map_err(anyhow::Error::msg)?;
         assert_eq!(own.positional, None);
         assert_eq!(own.max_distance, Some(100.));
         Ok(())
@@ -1857,6 +1887,59 @@ mod tests {
         assert!(matches!(
             resolve_instance(&vfs, broken.instance, Some(3))?,
             Source::Unsupported("unreadable_event")
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn an_unreadable_parent_or_default_record_is_a_named_refusal() -> Result<()> {
+        let scratch = tempfile::tempdir()?;
+        let event = audio_tuning::event_key("child_test");
+        let parent = Tgi {
+            instance: 0x5D82,
+            ..event
+        };
+        let mut parent_ref = 1u32.to_be_bytes().to_vec();
+        parent_ref.extend(16u32.to_be_bytes());
+        parent_ref.extend(parent_value(parent.instance));
+        let child = tuning_record(&[(0x5F63_17D5, 0x03E8, 0x001C, &parent_ref)]);
+        let plain = tuning_record(&[(0x25DF_0108, 0x0D, 0, &1f32.to_be_bytes())]);
+        let broken: &[u8] = &[0, 0, 0, 9];
+        let default_key = audio_tuning::event_key("sound");
+        let write = |name: &str, entries: &[(Tgi, &[u8])]| -> Result<PackageSource> {
+            let mut package = PackageWriter::new();
+            for (key, bytes) in entries {
+                package.add(*key, bytes, false)?;
+            }
+            let file = scratch.path().join(name);
+            std::fs::write(&file, package.finish()?)?;
+            Ok(PackageSource::new(file, 0))
+        };
+
+        // The parent exists but does not parse: the original reads it, so
+        // its properties are not known to be absent.
+        let vfs = Vfs::new(vec![write(
+            "parent.package",
+            &[(event, &child), (parent, broken), (default_key, &plain)],
+        )?])?;
+        assert!(matches!(
+            resolve(&vfs, "child_test", Some(3))?,
+            Source::Unsupported("unreadable_parent")
+        ));
+
+        // The same for the default record, for an event with no parent.
+        let lone = audio_tuning::event_key("lone_test");
+        let vfs = Vfs::new(vec![write(
+            "default.package",
+            &[(lone, &plain), (default_key, broken)],
+        )?])?;
+        assert!(matches!(
+            resolve(&vfs, "lone_test", Some(3))?,
+            Source::Unsupported("unreadable_default_event")
+        ));
+        assert!(matches!(
+            resolve_instance(&vfs, lone.instance, Some(3))?,
+            Source::Unsupported("unreadable_default_event")
         ));
         Ok(())
     }
@@ -1976,7 +2059,7 @@ mod tests {
         let file = scratch.path().join("chain.package");
         std::fs::write(&file, package.finish()?)?;
         let vfs = Vfs::new(vec![PackageSource::new(file, 0)])?;
-        let tuning = inherited(&vfs, event)?.context("chain resolves")?;
+        let tuning = inherited(&vfs, event)?.map_err(anyhow::Error::msg)?;
         assert_eq!(tuning.gain, Some(0.065));
         assert_eq!(tuning.max_distance, Some(40.));
         assert_eq!(tuning.min_distance, Some(2.));

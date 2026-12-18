@@ -238,9 +238,10 @@ pub(crate) struct Reader {
     #[cfg(native_stubs)]
     sound_sources: HashMap<String, crate::object_audio::Source>,
     /// Sounds made by `Audio_CreateSoundImpl` that wait for
-    /// `Audio_StartSoundByIdImpl`, with their events.
+    /// `Audio_StartSoundByIdImpl`, with the event's name and voice; `None`
+    /// when the create made no sound.
     #[cfg(native_stubs)]
-    created_sounds: HashMap<u32, crate::object_audio::Resident>,
+    created_sounds: HashMap<u32, Option<(String, crate::object_audio::Resident)>>,
     #[cfg(native_stubs)]
     music: HashMap<u32, music::Pending>,
     /// Script sound arrays by ID.
@@ -4385,19 +4386,22 @@ fn script_sound_source(reader: &mut Reader, name: &str) -> (crate::object_audio:
     let resolved = crate::resources::player_vfs().and_then(|vfs| {
         crate::object_audio::resolve(vfs, name, crate::object_audio::mixer_quality())
     });
-    let (source, detail) = match resolved {
-        Ok(source) => (source, String::new()),
+    match resolved {
+        Ok(source) => {
+            reader.sound_sources.insert(name.to_owned(), source.clone());
+            (source, String::new())
+        }
+        // Not cached, so that every refusal carries the error.
         Err(error) => (
             crate::object_audio::Source::Unsupported("resolve_error"),
             format!(" error={:?}", format!("{error:#}")),
         ),
-    };
-    reader.sound_sources.insert(name.to_owned(), source.clone());
-    (source, detail)
+    }
 }
 
 /// `Audio_StartSoundAtPositionImpl` starts a script sound at a world
-/// point, numbered from the same global pool as object sounds. An event the
+/// point. Its ID comes from the pool that object sounds use (the original
+/// numbers script sounds from a separate range). An event the
 /// installation closes or rejects, or one that cannot play, completes at
 /// once, as for object sounds.
 #[cfg(native_stubs)]
@@ -4457,8 +4461,8 @@ pub(crate) fn start_sound_at_position(name: &str, position: [f32; 3]) -> u32 {
 }
 
 /// `Audio_StartSoundImpl`: a script sound with no owner or position (music,
-/// interface and other 2D sounds), numbered from the same global pool as
-/// object sounds and played as a 2D voice. An event the installation closes
+/// interface and other 2D sounds), played as a 2D voice; its ID comes from
+/// the pool of [`start_sound_at_position`]. An event the installation closes
 /// or rejects, an unknown event and a positional event (it has no position
 /// here) keep the ID and complete at once. Zero when the pool is exhausted.
 #[cfg(native_stubs)]
@@ -4468,15 +4472,18 @@ pub(crate) fn start_sound(name: &str) -> u32 {
 
 /// `Audio_CreateSoundImpl`: a sound like [`start_sound`]'s that is made
 /// but not started; `Audio_StartSoundByIdImpl` starts it. It keeps its ID
-/// until it is stopped.
+/// until it is stopped. An event whose [`start_sound`] would complete at
+/// once makes no sound here either, but the ID is returned and nothing is
+/// sent for it until it is started.
 #[cfg(native_stubs)]
 pub(crate) fn create_sound(name: &str) -> u32 {
     start_global(name, "Audio_CreateSoundImpl", true)
 }
 
 /// `Audio_StartSoundByIdImpl`: start a sound made by [`create_sound`],
-/// rolling its probability and random gain now. Any other ID, or a second
-/// start, does nothing. The answer is always true.
+/// rolling its probability and random gain now. An ID whose create made no
+/// sound completes without a voice. Any other ID, or a second start, does
+/// nothing. The answer is always true.
 #[cfg(native_stubs)]
 pub(crate) fn start_sound_by_id(handle: u32) -> i8 {
     let Ok(mut readers) = READERS.lock() else {
@@ -4485,14 +4492,20 @@ pub(crate) fn start_sound_by_id(handle: u32) -> i8 {
     let Some(reader) = readers.active.as_mut() else {
         return 1;
     };
-    let Some(voice) = reader.created_sounds.remove(&handle) else {
+    let Some(created) = reader.created_sounds.remove(&handle) else {
         return 1;
     };
     advance_sound_clock(reader);
+    let Some((name, voice)) = created else {
+        reader.sounds.submit_positioned_unavailable(handle);
+        return 1;
+    };
     let clip = voice.next_clip();
     match voice.roll() {
         Some(gain) => {
-            reader.sounds.play_global(handle, clip, gain);
+            if !reader.sounds.play_global(handle, clip, gain) {
+                refuse_script_sound(reader, "Audio_StartSoundByIdImpl", "voice", &name, "");
+            }
         }
         None => {
             reader.sounds.submit_positioned_unavailable(handle);
@@ -4519,26 +4532,32 @@ fn start_global(name: &str, entry: &'static str, create: bool) -> u32 {
         return 0;
     }
     let (source, detail) = script_sound_source(reader, name);
-    match source {
-        // The create command fails like a play, but what the script then
-        // sees of the ID is not established.
-        crate::object_audio::Source::Unplayable if create => {
-            refuse_script_sound(reader, entry, "created_unplayable", name, "");
+    // A positional event needs a position to play; a script sound made
+    // here has none, so it fails like an event that cannot play.
+    let source = match source {
+        crate::object_audio::Source::Resident(voice) if voice.spatial.is_some() => {
+            crate::object_audio::Source::Unplayable
         }
+        other => other,
+    };
+    match source {
         crate::object_audio::Source::Deleted
         | crate::object_audio::Source::QualityRejected
         | crate::object_audio::Source::Unplayable => {
-            reader.sounds.submit_positioned_unavailable(handle);
-        }
-        // A positional event needs a position to play; a started sound
-        // has none, so its play fails.
-        crate::object_audio::Source::Resident(voice) if !create && voice.spatial.is_some() => {
-            reader.sounds.submit_positioned_unavailable(handle);
+            if create {
+                // A failed create sends nothing; the completion follows
+                // the start of this ID, which then finds no sound.
+                reader.created_sounds.insert(handle, None);
+            } else {
+                reader.sounds.submit_positioned_unavailable(handle);
+            }
         }
         crate::object_audio::Source::Resident(voice) => {
             voice.declare(&mut reader.sounds, None, handle);
             if create {
-                reader.created_sounds.insert(handle, voice);
+                reader
+                    .created_sounds
+                    .insert(handle, Some((name.to_owned(), voice)));
                 return handle;
             }
             let clip = voice.next_clip();
