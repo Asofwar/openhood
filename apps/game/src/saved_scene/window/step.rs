@@ -1,0 +1,344 @@
+//! Hand one simulation step at a time from the window thread to the thread
+//! that owns Mono. The window keeps presenting while a step runs; the step
+//! itself issues the same managed and native calls, in the same order, as
+//! when the window waited for it.
+
+use std::{
+    collections::VecDeque,
+    sync::mpsc::{self, Receiver, Sender, TryRecvError},
+    time::Instant,
+};
+
+use anyhow::{ensure, Context, Result};
+use oh_scriptcore::ui_frame::ResizeUiV1;
+
+use super::{NativeProfile, Surface, WindowDriver};
+
+enum Request {
+    /// `oh_resize_ui_v1` can enter the managed UI, so only the Mono thread calls it.
+    Resize(ResizeUiV1, [u32; 2], Sender<()>),
+    Step {
+        speed: i32,
+        follow: bool,
+    },
+}
+
+/// One finished simulation step, timed on the Mono thread.
+pub(super) struct Completed {
+    pub(super) ticks: i64,
+    pub(super) started: Instant,
+    pub(super) finished: Instant,
+}
+
+/// The window's end of the handoff. At most one step is in flight.
+pub(super) struct Link {
+    requests: Sender<Request>,
+    completed: Receiver<Result<Completed>>,
+    in_flight: bool,
+}
+
+/// The Mono thread's end of the handoff.
+pub(super) struct Server {
+    requests: Receiver<Request>,
+    completed: Sender<Result<Completed>>,
+}
+
+pub(super) fn pair() -> (Link, Server) {
+    let (requests, incoming) = mpsc::channel();
+    let (finished, completed) = mpsc::channel();
+    (
+        Link {
+            requests,
+            completed,
+            in_flight: false,
+        },
+        Server {
+            requests: incoming,
+            completed: finished,
+        },
+    )
+}
+
+impl Link {
+    pub(super) fn in_flight(&self) -> bool {
+        self.in_flight
+    }
+
+    /// Never waits. A failed step is returned as an error, so a render failure
+    /// still ends the session while a slow step only delays the next one.
+    pub(super) fn poll(&mut self) -> Result<Option<Completed>> {
+        if !self.in_flight {
+            return Ok(None);
+        }
+        match self.completed.try_recv() {
+            Ok(result) => {
+                self.in_flight = false;
+                result.map(Some)
+            }
+            Err(TryRecvError::Empty) => Ok(None),
+            Err(TryRecvError::Disconnected) => anyhow::bail!("the simulation thread stopped"),
+        }
+    }
+
+    /// Applies the client size on the Mono thread between steps and waits for it.
+    pub(super) fn resize(&self, resize: ResizeUiV1, size: [u32; 2]) -> Result<()> {
+        ensure!(!self.in_flight, "the UI cannot be resized during a step");
+        let (done, applied) = mpsc::channel();
+        self.requests
+            .send(Request::Resize(resize, size, done))
+            .context("the simulation thread stopped")?;
+        applied.recv().context("the simulation thread stopped")
+    }
+
+    pub(super) fn launch(&mut self, speed: i32, follow: bool) -> Result<()> {
+        ensure!(!self.in_flight, "a simulation step is already running");
+        self.requests
+            .send(Request::Step { speed, follow })
+            .context("the simulation thread stopped")?;
+        self.in_flight = true;
+        Ok(())
+    }
+}
+
+impl Server {
+    /// Runs requests on the calling thread until the window drops its link.
+    pub(super) fn serve(
+        self,
+        driver: &mut dyn WindowDriver,
+        surface: &Surface,
+        profile: Option<NativeProfile>,
+    ) {
+        for request in self.requests {
+            match request {
+                Request::Resize(resize, [width, height], done) => {
+                    resize(width, height);
+                    let _ = done.send(());
+                }
+                Request::Step { speed, follow } => {
+                    let result = step(driver, surface, speed, follow, profile);
+                    if self.completed.send(result).is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn step(
+    driver: &mut dyn WindowDriver,
+    surface: &Surface,
+    speed: i32,
+    follow: bool,
+    profile: Option<NativeProfile>,
+) -> Result<Completed> {
+    if follow {
+        let selected = driver.selected_actor()?;
+        if let Some(follow) = &mut surface.lock()?.follow {
+            follow.selected = selected;
+        }
+    }
+    let started = Instant::now();
+    let ticks = driver.advance(speed)?;
+    let finished = Instant::now();
+    if let Some(profile) = profile {
+        let micros = finished.duration_since(started).as_micros();
+        (profile.frame)(u64::try_from(micros).unwrap_or(u64::MAX));
+    }
+    Ok(Completed {
+        ticks,
+        started,
+        finished,
+    })
+}
+
+/// Speed keys pressed while a step runs. Each step receives at most one
+/// command, as when every window frame ran one step, so two pause presses
+/// still toggle twice.
+#[derive(Default)]
+pub(super) struct SpeedKeys(VecDeque<i32>);
+
+impl SpeedKeys {
+    pub(super) fn press(&mut self, speed: i32) {
+        if speed != -1 {
+            self.0.push_back(speed);
+        }
+    }
+
+    pub(super) fn next(&mut self) -> i32 {
+        self.0.pop_front().unwrap_or(-1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        sync::Mutex,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    extern "system" fn no_display(_: u32, _: u32, _: u32, _: u8) {}
+
+    struct Slow {
+        delay: Duration,
+        speeds: Vec<i32>,
+        calls: Vec<&'static str>,
+        fail: bool,
+    }
+
+    impl WindowDriver for Slow {
+        fn advance(&mut self, speed: i32) -> Result<i64> {
+            self.calls.push("advance");
+            thread::sleep(self.delay);
+            anyhow::ensure!(
+                !self.fail,
+                "No completed rendered frame for the active saved lot."
+            );
+            self.speeds.push(speed);
+            Ok(self.speeds.len() as i64 * 25)
+        }
+
+        fn selected_actor(&mut self) -> Result<Option<u64>> {
+            self.calls.push("selected");
+            Ok(Some(0xf000_0000_0000_0021))
+        }
+    }
+
+    fn slow(delay: Duration) -> Slow {
+        Slow {
+            delay,
+            speeds: Vec::new(),
+            calls: Vec::new(),
+            fail: false,
+        }
+    }
+
+    #[test]
+    fn a_slow_step_does_not_stop_window_frames() -> Result<()> {
+        let surface = Surface::new(7, no_display);
+        let (mut link, server) = pair();
+        let mut driver = slow(Duration::from_millis(400));
+        let window = thread::scope(|scope| {
+            let window = scope.spawn(move || -> Result<(usize, Duration, i64)> {
+                let mut frames = 0;
+                let started = Instant::now();
+                link.launch(3, false)?;
+                let done = loop {
+                    if let Some(done) = link.poll()? {
+                        break done;
+                    }
+                    assert!(link.in_flight());
+                    frames += 1;
+                    thread::sleep(Duration::from_millis(4));
+                };
+                Ok((frames, started.elapsed(), done.ticks))
+            });
+            server.serve(&mut driver, &surface, None);
+            window.join().unwrap()
+        })?;
+        let (frames, elapsed, ticks) = window;
+        assert!(elapsed >= Duration::from_millis(400));
+        // About 100 frames at 4 ms; a frozen loop would see none.
+        assert!(frames >= 30, "only {frames} frames during a 400 ms step");
+        assert_eq!(ticks, 25);
+        assert_eq!(driver.speeds, [3]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_step_surfaces_once_and_a_second_launch_needs_its_result() -> Result<()> {
+        let surface = Surface::new(7, no_display);
+        let (mut link, server) = pair();
+        let mut driver = slow(Duration::from_millis(20));
+        driver.fail = true;
+        let error = thread::scope(|scope| {
+            let window = scope.spawn(move || {
+                link.launch(-1, false).unwrap();
+                assert!(link.launch(-1, false).is_err());
+                loop {
+                    match link.poll() {
+                        Ok(None) => thread::yield_now(),
+                        Ok(Some(_)) => panic!("a failed step reported a frame"),
+                        Err(error) => break error,
+                    }
+                }
+            });
+            server.serve(&mut driver, &surface, None);
+            window.join().unwrap()
+        });
+        assert!(format!("{error:#}").contains("No completed rendered frame"));
+        Ok(())
+    }
+
+    #[test]
+    fn resize_and_selection_run_on_the_mono_thread_before_the_step() -> Result<()> {
+        static ORDER: Mutex<Vec<(String, Option<thread::ThreadId>)>> = Mutex::new(Vec::new());
+        extern "system" fn resize(width: u32, height: u32) {
+            ORDER.lock().unwrap().push((
+                format!("resize {width}x{height}"),
+                Some(thread::current().id()),
+            ));
+        }
+        let surface = Surface::new(7, no_display);
+        surface.lock()?.follow = Some(super::super::Follow::default());
+        let (mut link, server) = pair();
+        let mut driver = slow(Duration::ZERO);
+        let mono = thread::current().id();
+        thread::scope(|scope| {
+            let window = scope.spawn(move || -> Result<()> {
+                link.resize(resize, [1280, 720])?;
+                link.launch(0, true)?;
+                while link.poll()?.is_none() {
+                    thread::yield_now();
+                }
+                anyhow::ensure!(link.resize(resize, [800, 600]).is_ok());
+                Ok(())
+            });
+            server.serve(&mut driver, &surface, None);
+            window.join().unwrap()
+        })?;
+        let order = ORDER.lock().unwrap();
+        assert_eq!(
+            order
+                .iter()
+                .map(|(call, _)| call.as_str())
+                .collect::<Vec<_>>(),
+            ["resize 1280x720", "resize 800x600"]
+        );
+        assert!(order.iter().all(|(_, thread)| *thread == Some(mono)));
+        assert_eq!(driver.calls, ["selected", "advance"]);
+        assert_eq!(driver.speeds, [0]);
+        assert_eq!(
+            surface.lock()?.selected_actor(),
+            Some(0xf000_0000_0000_0021)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn speed_keys_pressed_during_a_step_reach_later_steps_one_at_a_time() {
+        let mut keys = SpeedKeys::default();
+        keys.press(-1);
+        keys.press(0);
+        keys.press(0);
+        keys.press(2);
+        assert_eq!(
+            [keys.next(), keys.next(), keys.next(), keys.next()],
+            [0, 0, 2, -1]
+        );
+    }
+
+    #[test]
+    fn a_closed_window_ends_serving_and_a_stopped_server_fails_the_window() {
+        let surface = Surface::new(7, no_display);
+        let (link, server) = pair();
+        drop(link);
+        server.serve(&mut slow(Duration::ZERO), &surface, None);
+        let (mut link, server) = pair();
+        link.launch(-1, false).unwrap();
+        drop(server);
+        assert!(link.poll().is_err());
+    }
+}

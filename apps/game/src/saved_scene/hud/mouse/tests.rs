@@ -33,7 +33,7 @@ fn submit(layer: &mut Layer, events: Vec<egui::Event>) -> Result<bool> {
             ..Default::default()
         },
         |ui| {
-            result = Some(layer.begin_frame(ui, rect));
+            result = Some(layer.begin_frame(ui, rect, crate::saved_scene::hud::resize_directly));
         },
     );
     output.textures_delta.clear();
@@ -106,7 +106,11 @@ fn a_reserved_command_does_not_reach_manual_camera_controls() -> Result<()> {
             ..Default::default()
         },
         |ui| {
-            result = Some(layer.begin_frame(ui, ui.max_rect()));
+            result = Some(layer.begin_frame(
+                ui,
+                ui.max_rect(),
+                crate::saved_scene::hud::resize_directly,
+            ));
             assert!(!ui.input(|i| i.key_pressed(key)));
         },
     );
@@ -218,7 +222,7 @@ fn fullscreen_uses_game_resolution_for_layout_and_scales_cursor_to_monitor() -> 
     let mut frame = None;
     let mut output = egui::Context::default().run_ui(input, |ui| {
         assert!(!hud.apply_control(ui));
-        frame = Some(hud.begin_frame(ui, rect));
+        frame = Some(hud.begin_frame(ui, rect, crate::saved_scene::hud::resize_directly));
         hud.apply_cursor_request(ui, rect);
     });
     output.textures_delta.clear();
@@ -267,7 +271,7 @@ fn resize_precedes_hit_testing_in_the_same_pixels_as_the_painted_control() -> Re
             .push(press(egui::PointerButton::Primary, true, 100.));
         let mut result = None;
         let mut output = egui::Context::default().run_ui(input, |ui| {
-            result = Some(hud.begin_frame(ui, rect));
+            result = Some(hud.begin_frame(ui, rect, crate::saved_scene::hud::resize_directly));
         });
         output.textures_delta.clear();
         assert!(result.unwrap()?);

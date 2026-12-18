@@ -123,7 +123,7 @@ fn paint(ctx: &egui::Context, layer: &mut Layer) -> Result<egui::FullOutput> {
     let mut output = ctx.run_ui(input, |ui| {
         result = Some(
             layer
-                .begin_frame(ui, rect)
+                .begin_frame(ui, rect, crate::saved_scene::hud::resize_directly)
                 .and_then(|_| layer.paint(ui, rect)),
         );
     });
@@ -243,6 +243,63 @@ fn window_order_clip_and_resource_lifetime_follow_the_bridge() -> Result<()> {
     let _ = paint(&ctx, &mut layer)?;
     assert!(layer.textures.is_empty());
     assert_eq!(layer.last.unwrap().windows, 0);
+    Ok(())
+}
+
+#[test]
+fn a_repaint_during_a_step_shows_the_last_hud_without_calling_the_bridge() -> Result<()> {
+    thread_local! {
+        static VISITS: Cell<usize> = const { Cell::new(0) };
+        static TAKES: Cell<usize> = const { Cell::new(0) };
+    }
+    extern "system" fn counted(sink: Option<UiFrameSinkV1>, ctx: *mut c_void) -> i32 {
+        VISITS.set(VISITS.get() + 1);
+        windows(sink, ctx)
+    }
+    unsafe extern "C" fn take(_: *mut [i32; 2]) -> i32 {
+        TAKES.set(TAKES.get() + 1);
+        0
+    }
+    READS.set(0);
+    let mut layer = Layer::new(Source {
+        windows: counted,
+        images,
+        bytes,
+        take_cursor: Some(take),
+        ..Source::empty_fixture()
+    });
+    let ctx = egui::Context::default();
+    let rect = geometry::rect([0., 0., 320., 180.]);
+    let frame = |live: bool, layer: &mut Layer| -> Result<egui::FullOutput> {
+        let input = egui::RawInput {
+            screen_rect: Some(rect),
+            ..Default::default()
+        };
+        let mut result = None;
+        let mut output = ctx.run_ui(input, |ui| {
+            result = Some(if live {
+                layer.paint(ui, rect)
+            } else {
+                layer.repaint(ui, rect)
+            });
+        });
+        output.textures_delta.clear();
+        result.unwrap()?;
+        Ok(output)
+    };
+    let live = frame(true, &mut layer)?;
+    assert_eq!((VISITS.get(), TAKES.get(), READS.get()), (1, 1, 1));
+    assert!(!live.shapes.is_empty());
+    for _ in 0..3 {
+        let replay = frame(false, &mut layer)?;
+        assert_eq!(replay.shapes, live.shapes);
+    }
+    assert_eq!((VISITS.get(), TAKES.get(), READS.get()), (1, 1, 1));
+    assert_eq!(
+        layer.textures.len(),
+        1,
+        "a replay must keep its textures alive"
+    );
     Ok(())
 }
 

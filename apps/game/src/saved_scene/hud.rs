@@ -236,6 +236,10 @@ pub(super) struct Layer {
     last: Option<Counts>,
     cursor: cursor::State,
     mouse: mouse::State,
+    /// The window shapes of the last live paint, shown again while a step runs.
+    recorded: Vec<egui::epaint::ClippedShape>,
+    /// The cursor descriptor of the last live paint.
+    last_cursor: Option<UiCursorV1>,
 }
 
 impl Layer {
@@ -307,11 +311,17 @@ impl Layer {
             last: None,
             cursor: Default::default(),
             mouse: Default::default(),
+            recorded: Vec::new(),
+            last_cursor: None,
         }
     }
 
     pub(super) fn paint(&mut self, ui: &egui::Ui, viewport: Rect) -> Result<()> {
         self.apply_cursor_request(ui, viewport);
+        let layer = ui.layer_id();
+        let first = ui
+            .ctx()
+            .graphics(|g| g.get(layer).map_or(0, |list| list.all_entries().len()));
         let visit = self.source.windows;
         let pointer = self.source.pointer;
         let mut frame = Frame {
@@ -349,8 +359,14 @@ impl Layer {
             usize::try_from(count).ok() == Some(counts.windows),
             "incomplete live HUD frame"
         );
+        let limit = frame.limit;
+        self.recorded = ui.ctx().graphics(|g| {
+            g.get(layer).map_or_else(Vec::new, |list| {
+                list.all_entries().skip(first).cloned().collect()
+            })
+        });
+        self.last_cursor = pointer.map(|_| cursor);
         if let Some(pos) = position.filter(|_| pointer.is_some()) {
-            let limit = frame.limit;
             self.paint_cursor(ui, viewport, pos, cursor, limit)?;
         }
         // Old handles drop when a window disappears or changes its image.
@@ -364,6 +380,38 @@ impl Layer {
         }
         Ok(())
     }
+}
+
+impl Layer {
+    /// Shows the last live HUD again without any native call that the
+    /// simulation could observe. The cursor follows the pointer; a cursor
+    /// drawn by a script window stays where the last live paint put it.
+    pub(super) fn repaint(&mut self, ui: &egui::Ui, viewport: Rect) -> Result<()> {
+        let layer = ui.layer_id();
+        ui.ctx().graphics_mut(|g| {
+            let list = g.entry(layer);
+            for shape in &self.recorded {
+                list.add(shape.clip_rect, shape.shape.clone());
+            }
+        });
+        let position = ui.input(|input| input.pointer.hover_pos()).filter(|p| {
+            (viewport.left()..viewport.right()).contains(&p.x)
+                && (viewport.top()..viewport.bottom()).contains(&p.y)
+        });
+        if let (Some(cursor), Some(pos)) = (self.last_cursor, position) {
+            let limit = ui
+                .input(|i| i.max_texture_side.try_into())
+                .context("invalid HUD texture limit")?;
+            self.paint_cursor(ui, viewport, pos, cursor, limit)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+pub(super) fn resize_directly(resize: ResizeUiV1, [width, height]: [u32; 2]) -> Result<()> {
+    resize(width, height);
+    Ok(())
 }
 
 struct Frame<'a> {

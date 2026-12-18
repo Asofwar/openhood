@@ -119,19 +119,27 @@ impl Layer {
 
     /// The script owner has published the new display mode and released the
     /// render target. Resize before the first press uses the hit-test tree.
+    /// `resize` runs `oh_resize_ui_v1` on the thread that owns Mono, because
+    /// a new client size can synchronously enter the managed UI.
     pub(in crate::saved_scene) fn begin_frame(
         &mut self,
         ui: &egui::Ui,
         viewport: Rect,
+        resize: impl FnOnce(super::ResizeUiV1, [u32; 2]) -> Result<()>,
     ) -> Result<bool> {
-        let [width, height] = self.client_pixels(ui, viewport);
-        (self.source.resize)(width, height);
-        self.queue_mouse(ui, viewport)
+        resize(self.source.resize, self.client_pixels(ui, viewport))?;
+        self.queue_input(ui, viewport)
     }
 
     /// Keep the camera out of drags that started on a HUD control, including
     /// the release frame. The window manager owns the actual capture state.
-    fn queue_mouse(&mut self, ui: &egui::Ui, viewport: Rect) -> Result<bool> {
+    /// Packets only enter the UI manager's queue; the managed frame dispatches
+    /// them, so this may run while a simulation step is in progress.
+    pub(in crate::saved_scene) fn queue_input(
+        &mut self,
+        ui: &egui::Ui,
+        viewport: Rect,
+    ) -> Result<bool> {
         let Some(queue) = self.source.queue_mouse else {
             return Ok(false);
         };
