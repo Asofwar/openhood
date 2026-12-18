@@ -68,16 +68,19 @@ impl ReaderLock {
         }
     }
 
+    /// Counts the acquisition under the guard, also when poisoned, so a
+    /// thread still waiting when a route pass ends is counted after it.
     #[track_caller]
     fn lock(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, Readers>> {
+        let guard = self.readers.lock();
         self.wrote();
-        self.readers.lock()
+        guard
     }
 
     #[track_caller]
     fn try_lock(&self) -> std::sync::TryLockResult<std::sync::MutexGuard<'_, Readers>> {
         let guard = self.readers.try_lock();
-        if guard.is_ok() {
+        if !matches!(guard, Err(std::sync::TryLockError::WouldBlock)) {
             self.wrote();
         }
         guard
@@ -7699,6 +7702,7 @@ mod tests {
             drop(readers);
             routes::follow::check_mounted_motion(route, guid);
             routes::tests::check_reentrant_portal_event(route);
+            routes::tests::check_batch_stops_on_a_world_change();
         }
         assert_eq!(with_driver(driver, |item| item.param(3)), Some(7));
         let appearance =

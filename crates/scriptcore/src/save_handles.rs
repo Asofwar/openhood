@@ -3399,8 +3399,8 @@ mod tests {
                 use std::fmt::Write as _;
                 let _ = writeln!(
                     text,
-                    "slot={} start={:?} {}",
-                    record.slot, record.start, record.text
+                    "slot={} start={:?} asked={} {}",
+                    record.slot, record.start, record.asked, record.text
                 );
             }
             text

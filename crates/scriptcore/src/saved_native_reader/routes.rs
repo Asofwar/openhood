@@ -700,6 +700,102 @@ pub(super) mod tests {
         assert_eq!(result, crate::route_plan::result_with_status(16));
     }
 
+    /// Uses the active reader from the exclusive mount test. A world change
+    /// after a pass, by a thread that waited for the reader during it or by
+    /// the handler itself, ends the batch: the guessed second question is
+    /// never asked unless a new pass asks it again.
+    pub(crate) fn check_batch_stops_on_a_world_change() {
+        const KEY: &str = "R20 batch test";
+        let first = PortalQuery {
+            lot: 6,
+            router: 3,
+            owner: 41,
+            from: 1,
+            to: 2,
+            initially_locked: false,
+        };
+        let second = |edits: usize| PortalQuery {
+            owner: 100 + edits as u64,
+            ..first
+        };
+        let edits = |reader: &Reader| reader.unimplemented.get(KEY).copied().unwrap_or(0);
+        let edit = || {
+            let mut readers = super::super::READERS.lock().unwrap();
+            *readers
+                .active
+                .as_mut()
+                .unwrap()
+                .unimplemented
+                .entry(KEY)
+                .or_default() += 1;
+        };
+        // Answer every question with the pass's own guess, so only a world
+        // change can end a batch.
+        let waiter = RefCell::new(None);
+        let run = |guessed: &RefCell<Vec<(PortalQuery, u32)>>,
+                   reader: &Reader,
+                   calls: &PortalCalls,
+                   wait: bool| {
+            let questions = [first, second(edits(reader))];
+            for question in questions {
+                let answer = calls.query(question)?;
+                guessed.borrow_mut().push((question, answer));
+            }
+            if wait && edits(reader) == 0 {
+                let (started, ready) = std::sync::mpsc::channel();
+                *waiter.borrow_mut() = Some(std::thread::spawn(move || {
+                    started.send(()).unwrap();
+                    edit();
+                }));
+                ready.recv().unwrap();
+                // Let the thread block on the reader this pass holds.
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Ok(crate::route_plan::result_with_status(16))
+        };
+        let answer = |guessed: &RefCell<Vec<(PortalQuery, u32)>>, query| {
+            let guessed = guessed.borrow();
+            let &(_, value) = guessed.iter().rev().find(|(q, _)| *q == query).unwrap();
+            Ok(value)
+        };
+
+        // A writer that waited during the pass changes the world first.
+        let guessed = RefCell::new(Vec::new());
+        let mut seen = Vec::new();
+        let result = dispatch(
+            "Route_Replan",
+            |reader, calls| run(&guessed, reader, calls, true),
+            |query| {
+                if let Some(thread) = waiter.borrow_mut().take() {
+                    thread.join().unwrap();
+                }
+                seen.push(query);
+                answer(&guessed, query)
+            },
+        );
+        assert_eq!(result, crate::route_plan::result_with_status(16));
+        assert_eq!(seen, [first, second(1)]);
+
+        // The handler changes the world itself.
+        let guessed = RefCell::new(Vec::new());
+        let mut seen = Vec::new();
+        let result = dispatch(
+            "Route_Replan",
+            |reader, calls| run(&guessed, reader, calls, false),
+            |query| {
+                if query == first {
+                    edit();
+                }
+                seen.push(query);
+                answer(&guessed, query)
+            },
+        );
+        assert_eq!(result, crate::route_plan::result_with_status(16));
+        assert_eq!(seen, [first, second(2)]);
+        let mut readers = super::super::READERS.lock().unwrap();
+        readers.active.as_mut().unwrap().unimplemented.remove(KEY);
+    }
+
     #[test]
     fn diagnostics_distinguish_native_rejections_from_unsupported_calls_and_probes() {
         let route = crate::saved_routes::tests::fixture(None);
