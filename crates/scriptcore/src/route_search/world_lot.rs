@@ -95,6 +95,36 @@ impl LotView {
         [x, point.y + self.origin[1], z]
     }
 
+    /// Row-vector matrix of a pose turned by `angle` at `local` on the floor
+    /// of `level`, followed by the lot's own transform.
+    #[cfg(native_stubs)]
+    pub(crate) fn pose_matrix(
+        &self,
+        [x, z]: [f32; 2],
+        angle: f32,
+        level: i32,
+    ) -> Result<[[f32; 4]; 4], Unsupported> {
+        let (s, c) = angle.sin_cos();
+        let [wx, wz] = self.world_xz([x, z]);
+        let y = self.floor_at(LotPoint { x, y: 0., z }, level, false)?;
+        Ok([
+            [
+                c * self.cos - s * self.sin,
+                0.,
+                -(c * self.sin + s * self.cos),
+                0.,
+            ],
+            [0., 1., 0., 0.],
+            [
+                s * self.cos + c * self.sin,
+                0.,
+                c * self.cos - s * self.sin,
+                0.,
+            ],
+            [wx, y, wz, 1.],
+        ])
+    }
+
     /// Convert a local position to world X/Z, including points outside the lot.
     pub(crate) fn world_xz(&self, [x, z]: [f32; 2]) -> [f32; 2] {
         [

@@ -60,6 +60,8 @@ pub(super) struct Placement {
     tiles: LotSearch,
     rooms: Rooms,
     walls: OnceCell<Result<HashSet<[i32; 2]>, Unsupported>>,
+    /// A tile to test again once managed code has answered its questions.
+    replay: Option<[i32; 2]>,
 }
 
 fn diagonals(package: &Package, id: u64, level: i32) -> Result<HashSet<[i32; 2]>, Unsupported> {
@@ -178,6 +180,7 @@ impl Placement {
             tiles,
             rooms,
             walls: OnceCell::new(),
+            replay: None,
         }))
     }
 
@@ -189,12 +192,21 @@ impl Placement {
         handle: u32,
         mut validate: impl FnMut([f32; 3], f32) -> Result<bool, Unsupported>,
     ) -> Result<Option<Hit>, Unsupported> {
-        while let Some(Probe {
-            mut position,
-            angle,
-            lift,
-        }) = self.next_free(request, package, handle)?
-        {
+        super::allowance::scope(|| loop {
+            let probe = self.next_free(request, package, handle)?;
+            // A managed overlap exception is asked without the lock; the
+            // tile that raised it is then tested again.
+            if super::allowance::ask() {
+                continue;
+            }
+            let Some(Probe {
+                mut position,
+                angle,
+                lift,
+            }) = probe
+            else {
+                return Ok(None);
+            };
             // The script may move or remove objects. The next batch reads a
             // fresh placement cache and the new routing state after a refusal.
             if material(handle, package, request.flags, position, true)?
@@ -203,8 +215,7 @@ impl Placement {
                 position[1] += lift;
                 return Ok(Some((position, angle + self.heading)));
             }
-        }
-        Ok(None)
+        })
     }
 
     fn next_free(
@@ -244,7 +255,7 @@ impl Placement {
         } else {
             OtherAreas::Placement
         };
-        for tile in &mut self.tiles {
+        while let Some(tile) = self.replay.take().or_else(|| self.tiles.next()) {
             let walls = self
                 .walls
                 .get_or_init(|| diagonals(package, self.lot, level))
@@ -338,7 +349,12 @@ impl Placement {
                     temporary: request.flags & ALTERNATE_AREAS != 0,
                     ignored: &request.lot.ignored,
                 };
-                if !self.subject.can_place(&world, test)? {
+                let placed = self.subject.can_place(&world, test);
+                if super::allowance::waiting() {
+                    self.replay = Some(tile);
+                    return Ok(None);
+                }
+                if !placed? {
                     continue;
                 }
                 // The validator gets the unadjusted floor. The returned

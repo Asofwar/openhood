@@ -8,7 +8,7 @@
 //! section «Собственные области объекта».
 
 use super::{
-    refuse,
+    allowance, refuse,
     subject::{inside, model_box},
     trace, PlacementTest, Refusal, Unsupported,
 };
@@ -25,6 +25,7 @@ use crate::{
     },
     special_lot_placement::CatalogPlacement,
 };
+use oh_formats::{objd, types};
 
 /// Surface masks with established sector rules.
 const GROUND: u32 = 0x3;
@@ -398,15 +399,27 @@ impl OwnAreas {
         match world.area_placement_hits(test.lot, shape, at, others, ignore) {
             Ok(hits) => {
                 for id in hits {
-                    match other_object(reader, world, id)? {
+                    match other_object(reader, id)? {
                         Other::Skip => {}
                         Other::Unknown(why) => verdict
                             .unknown("area_object", || detail(&format!("other={id:016X} {why}"))),
+                        // A decided answer needs no exception.
+                        Other::Overlap if verdict.fail.is_some() => {}
                         Other::Overlap if self.scripted && scripted(reader, id) => {
-                            // HandToolAllowIntersection decides in managed code.
-                            verdict.unknown("area_object", || {
-                                detail(&format!("other={id:016X} script"))
-                            });
+                            // HandToolAllowIntersection decides in managed code,
+                            // asked for the object's own pose after the lock is
+                            // released. An allowance clears the whole object.
+                            let level = at.wrapping_sub(check.area.offset);
+                            let matrix = lot.pose_matrix(test.local, test.angle, level)?;
+                            match allowance::answer(self.owner, id, matrix) {
+                                Some(true) => {}
+                                Some(false) => verdict.fail(None, "area_object", || {
+                                    detail(&format!("other={id:016X} script"))
+                                }),
+                                None => verdict.unknown("area_object", || {
+                                    detail(&format!("other={id:016X} script"))
+                                }),
+                            }
                         }
                         Other::Overlap => verdict
                             .fail(None, "area_object", || detail(&format!("other={id:016X}"))),
@@ -440,11 +453,7 @@ enum Other {
 
 /// The per-object filters of the original for a subject with object flag 17
 /// alone and no build categories or wall placement.
-fn other_object(
-    reader: &Reader,
-    world: &SavedSearchWorld<'_>,
-    id: u64,
-) -> Result<Other, Unsupported> {
+fn other_object(reader: &Reader, id: u64) -> Result<Other, Unsupported> {
     let state = reader
         .world
         .handle_for_guid(id)
@@ -453,8 +462,16 @@ fn other_object(
     if state.spatial.sim {
         return Ok(Other::Unknown("sim"));
     }
-    let Some(catalog) = world.catalog(id)? else {
+    // Saved custom content keeps its OBJD in the save package.
+    let Some(key) = state.catalog.filter(|key| key.type_id == types::OBJD) else {
         return Ok(Other::Skip);
+    };
+    let Some(catalog) = crate::object_factory::saved_or_catalog(key)
+        .ok()
+        .flatten()
+        .and_then(|data| objd::routing(&data).ok())
+    else {
+        return Ok(Other::Unknown("catalog"));
     };
     // The slot rule reads a catalog word and slot flags that are not mapped.
     if state.transform.and_then(|t| t.parent).is_some() {

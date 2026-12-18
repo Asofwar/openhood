@@ -3,6 +3,8 @@
 use crate::route_plan::Unsupported;
 
 #[cfg(native_stubs)]
+pub(super) mod allowance;
+#[cfg(native_stubs)]
 mod areas;
 #[cfg(native_stubs)]
 mod depth;

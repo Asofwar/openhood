@@ -4,7 +4,9 @@
 use super::{
     ground_height, map_tag,
     offscreen_road::{blocking_follower, slope},
-    placement::{refuse, trace, PlacementSubject, PlacementTest, Refusal, ALLOW_OFF_LOT, ROUTABLE},
+    placement::{
+        allowance, refuse, trace, PlacementSubject, PlacementTest, Refusal, ALLOW_OFF_LOT, ROUTABLE,
+    },
     Reader, READERS,
 };
 use crate::{
@@ -25,6 +27,8 @@ pub(crate) mod errors;
 const ENTRY: &str = "World_TestObjectPlacementPQI";
 /// TemporaryPlacement: other objects are tested with their routing areas.
 const TEMPORARY: u32 = 0x40;
+/// Bound on repeated runs when managed code keeps changing the questions.
+const ASK_ROUNDS: usize = 4;
 const SKIP_SLOPE: u32 = 0x20_0000;
 const CHECK_POND: u32 = 0x40_0000;
 const LOT_CONSTRAINTS: u32 = 0x200 | 0x2000 | 0x8000 | 0x1_0000 | 0x10_0000 | 0x200_0000;
@@ -258,7 +262,7 @@ unsafe fn evaluate(
     outputs: Option<errors::Outputs>,
 ) -> i8 {
     let mut pose = None;
-    let result = (|| {
+    let mut run = || {
         let mut readers = READERS.lock().map_err(|_| Unsupported)?;
         let Some(reader) = readers.active.as_mut() else {
             return Ok(Some(Refusal::InvalidInput));
@@ -326,7 +330,18 @@ unsafe fn evaluate(
             return Ok(Some(Refusal::Material));
         }
         Ok(result)
-    })();
+    };
+    // Managed overlap exceptions are asked between runs, without the lock.
+    let result = allowance::scope(|| {
+        let mut result = run();
+        for _ in 0..ASK_ROUNDS {
+            if !allowance::ask() {
+                break;
+            }
+            result = run();
+        }
+        result
+    });
     match result {
         Ok(None) => 1,
         Ok(Some(reason)) => {

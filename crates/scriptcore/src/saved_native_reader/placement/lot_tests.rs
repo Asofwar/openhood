@@ -1503,3 +1503,165 @@ fn temporary_placement_does_not_change_a_model_without_areas() {
         assert_eq!(refused, None);
     });
 }
+
+/// Managed answers for the overlap exception and the pairs it was asked about.
+static OVERLAP_ANSWER: std::sync::Mutex<(i32, Vec<(u64, u64, [[f32; 4]; 4])>)> =
+    std::sync::Mutex::new((0, Vec::new()));
+
+extern "system" fn overlap_answer(first: u64, second: u64, matrix: &[[f32; 4]; 4]) -> i32 {
+    let mut state = OVERLAP_ANSWER.lock().unwrap();
+    state.1.push((first, second, *matrix));
+    state.0
+}
+
+/// A scripted model whose placement area lies in the middle of `tile`.
+fn scripted_neighbour(tile: [f32; 2]) -> u64 {
+    use crate::{footprints::FootprintState, saved_native_reader::footprints::ObjectFootprint};
+    use oh_formats::footprint::{Area, Footprint, AREA_ENABLED};
+    let object = model_request(MOVABLE_MODEL).object;
+    let resource = Footprint {
+        version: 6,
+        areas: vec![Area {
+            name: 0xB1,
+            priority: 0,
+            flags: 1 | AREA_ENABLED,
+            intersection: 0,
+            surface_type: 1,
+            extra_mask: None,
+            surface_attributes: 0,
+            level_offset: 0,
+            height: None,
+            bounds: [-0.3, -0.3, 0.3, 0.3],
+            points: vec![[-0.3, -0.3], [0.3, -0.3], [0.3, 0.3], [-0.3, 0.3]],
+        }],
+        slots: vec![],
+    };
+    let mut state = FootprintState::created([None; 2], [Some(&resource), None]).unwrap();
+    state.registered = true;
+    state.angle = Some(0.);
+    let mut readers = READERS.lock().unwrap();
+    let reader = readers.active.as_mut().unwrap();
+    let handle = reader.world.handle_for_guid(object).unwrap();
+    let centre = tile.map(|v| v + 0.5);
+    assert!(reader.world.set_dynamic_location(handle, centre, 0));
+    assert!(reader.world.set_dynamic_location_flags(handle, 0x80));
+    reader.locations.insert(
+        object,
+        crate::saved_native_reader::SavedPlacedLocation {
+            lot: LOT,
+            level: 0,
+            room: None,
+        },
+    );
+    reader
+        .footprints
+        .insert(object, ObjectFootprint::Loaded(state));
+    reader.components.entry(object).or_default().script_class = Some("Script".into());
+    object
+}
+
+#[test]
+#[allow(unsafe_code)]
+fn own_areas_ask_managed_code_about_a_scripted_overlap() {
+    use crate::saved_native_reader::placement_pqi;
+    use std::ptr::null;
+
+    crate::script_events::oh_world_intersection_enable_v1(Some(overlap_answer));
+    with_lot(|_| {
+        let jig = jig_request();
+        let other = scripted_neighbour([1., 0.]);
+        READERS
+            .lock()
+            .unwrap()
+            .active
+            .as_mut()
+            .unwrap()
+            .components
+            .entry(jig)
+            .or_default()
+            .script_class = Some("Script".into());
+        let unsupported = || {
+            READERS
+                .lock()
+                .unwrap()
+                .active
+                .as_ref()
+                .unwrap()
+                .unimplemented
+                .get("World_TestObjectPlacementPQI")
+                .copied()
+        };
+        let at = |answer| {
+            *OVERLAP_ANSWER.lock().unwrap() = (answer, Vec::new());
+            let point = [1.5_f32, 5., 0.5];
+            let rotation = [0_f32, 0., 0., 1.];
+            let result = unsafe {
+                placement_pqi::test(
+                    jig,
+                    0x4_0180,
+                    null(),
+                    point.as_ptr().cast(),
+                    rotation.as_ptr().cast(),
+                )
+            };
+            let asked = std::mem::take(&mut OVERLAP_ANSWER.lock().unwrap().1);
+            (result, asked, unsupported())
+        };
+        // A refusal by the script is an established overlap failure.
+        let (result, asked, refused) = at(0);
+        assert_eq!((result, refused), (0, None));
+        assert_eq!(asked.len(), 1);
+        let (first, second, matrix) = asked[0];
+        assert_eq!((first, second), (jig, other));
+        // The jig's own pose on the floor under its position. The angle
+        // keeps the original's estimated inverse square root.
+        let expected = [
+            [1., 0., 0., 0.],
+            [0., 1., 0., 0.],
+            [0., 0., 1., 0.],
+            [1.5, 5., 0.5, 1.],
+        ];
+        let close = matrix
+            .iter()
+            .flatten()
+            .zip(expected.iter().flatten())
+            .all(|(a, b)| (a - b).abs() < 1e-3);
+        assert!(close, "{matrix:?}");
+        // An allowed overlap leaves only the checks after it unanswered.
+        let (result, asked, refused) = at(1);
+        assert_eq!((result, asked.len(), refused), (0, 1, Some(1)));
+    });
+}
+
+#[test]
+fn the_lot_search_asks_managed_code_and_tests_the_tile_again() {
+    crate::script_events::oh_world_intersection_enable_v1(Some(overlap_answer));
+    with_lot(|package| {
+        let jig = jig_request();
+        let other = scripted_neighbour([1., 1.]);
+        READERS
+            .lock()
+            .unwrap()
+            .active
+            .as_mut()
+            .unwrap()
+            .components
+            .entry(jig)
+            .or_default()
+            .script_class = Some("Script".into());
+        *OVERLAP_ANSWER.lock().unwrap() = (0, Vec::new());
+        let mut query = request();
+        query.object = jig;
+        query.flags = 0x4_0180;
+        query.lot.facings = 255;
+        // The refused overlaps fail the first tile in every facing; the next
+        // tile still needs the checks that are not analysed.
+        assert_eq!(
+            mounted::find(query, Some(package), |_, _| Ok(true)),
+            Err(Unsupported)
+        );
+        let asked = std::mem::take(&mut OVERLAP_ANSWER.lock().unwrap().1);
+        assert!(!asked.is_empty());
+        assert!(asked.iter().all(|&(a, b, _)| (a, b) == (jig, other)));
+    });
+}
