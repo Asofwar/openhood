@@ -1,6 +1,6 @@
 //! Version 7 Species Definitions rigs and collision dimensions used by the CAS service.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use oh_dbpf::Tgi;
 
@@ -30,6 +30,128 @@ const RIG_ALIASES: [(u64, u64); 6] = [
     (0x16a8_a48d_4719_8f1c, 0xfdc8_e28d_c93b_4e83),
     (0x46dd_efef_c7d1_f817, 0x05a9_4e17_7b11_d430),
 ];
+
+/// Rows the CAS service adds after loading, in this order, for each key its
+/// row lookup still misses. They carry [`BUILT_IN_ROW`] and the named rig.
+const BUILT_IN_RIGS: [(u32, &[u8]); 9] = [
+    (0x101, b"bubody"),
+    (0x102, b"purig"),
+    (0x104, b"curig"),
+    (0x108, b"aurig"),
+    (0x110, b"aurig"),
+    (0x120, b"aurig"),
+    (0x140, b"aurig"),
+    (0x220, b"ahrig"),
+    (0x420, b"adrig"),
+];
+
+/// Foot rectangle, steering offsets with radius, and sides of a row the
+/// service builds itself; the same numbers answer a lookup without a row.
+const BUILT_IN_ROW: ([f32; 4], [f32; 3], [f32; 4]) = (
+    [0.125, 0.30, 0.125, 1.20],
+    [0., 0., 0.12],
+    [DEFAULT_SIDE; 4],
+);
+
+/// Bucket counts the service's hash table grows through.
+const BUCKET_PRIMES: [usize; 20] = [
+    2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71,
+];
+
+/// More resources than this are not tried in every load order.
+const MAX_ORDERED_RESOURCES: usize = 6;
+
+/// Growth of the hash table that holds the rows: one bucket at first, at
+/// most one row per bucket, and at least twice the buckets on each growth.
+#[derive(Clone, Copy)]
+struct Buckets {
+    count: usize,
+    /// Row count above which the next insertion grows the table.
+    limit: usize,
+}
+
+impl Buckets {
+    const EMPTY: Self = Self { count: 1, limit: 0 };
+
+    /// Makes room before `added` rows join `held` rows. Joining a whole
+    /// resource asks once for all its rows, including keys already held.
+    fn admit(&mut self, held: usize, added: usize) -> Option<()> {
+        let wanted = held + added;
+        if wanted <= self.limit {
+            return Some(());
+        }
+        let current = if self.count == 1 { 0 } else { self.count };
+        if wanted > current {
+            let target = wanted.max(current * 2);
+            self.count = BUCKET_PRIMES.into_iter().find(|&prime| prime >= target)?;
+            self.limit = self.count;
+        } else {
+            self.limit = current;
+        }
+        Some(())
+    }
+}
+
+/// Every bucket count the table can end with. The first resource fills its
+/// own table row by row, each later one joins it whole, and the built-in
+/// rows follow one by one. The load order of the resources is not
+/// established, so every order is tried; `None` when that is not feasible.
+fn bucket_counts(resources: &[BTreeSet<u32>], built_in: usize) -> Option<BTreeSet<usize>> {
+    fn visit(
+        resources: &[BTreeSet<u32>],
+        built_in: usize,
+        loaded: u32,
+        held: &BTreeSet<u32>,
+        buckets: Buckets,
+        found: &mut BTreeSet<usize>,
+    ) -> Option<()> {
+        let mut last = true;
+        for (index, keys) in resources.iter().enumerate() {
+            if loaded & (1 << index) != 0 {
+                continue;
+            }
+            last = false;
+            let mut buckets = buckets;
+            if loaded == 0 {
+                for row in 0..keys.len() {
+                    buckets.admit(row, 1)?;
+                }
+            } else {
+                buckets.admit(held.len(), keys.len())?;
+            }
+            let held = held | keys;
+            visit(
+                resources,
+                built_in,
+                loaded | 1 << index,
+                &held,
+                buckets,
+                found,
+            )?;
+        }
+        if last {
+            let mut buckets = buckets;
+            for row in 0..built_in {
+                buckets.admit(held.len() + row, 1)?;
+            }
+            found.insert(buckets.count);
+        }
+        Some(())
+    }
+    if resources.len() > MAX_ORDERED_RESOURCES {
+        return None;
+    }
+    let mut found = BTreeSet::new();
+    visit(
+        resources,
+        built_in,
+        0,
+        &BTreeSet::new(),
+        Buckets::EMPTY,
+        &mut found,
+    )?;
+    Some(found)
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -169,7 +291,14 @@ fn read_rows<'a>(
 }
 
 /// CAS rigs and dimensions. A conflict in one field leaves the others usable.
-pub struct DynamicAvoidanceDefinitions(BTreeMap<u32, SpeciesRow>);
+pub struct DynamicAvoidanceDefinitions {
+    rows: BTreeMap<u32, SpeciesRow>,
+    /// Keys and rigs of the built-in rows that complete the installed ones.
+    built_in: Vec<(u32, Tgi)>,
+    /// Every bucket count the original's table of these rows can have;
+    /// `None` when they were not enumerated.
+    bucket_counts: Option<BTreeSet<usize>>,
+}
 
 struct SpeciesRow {
     rig: Option<Tgi>,
@@ -245,6 +374,7 @@ impl DynamicAvoidanceDefinitions {
     /// Reads version 7 resources. Within each resource, the last row for a key wins.
     pub fn read<'a>(resources: impl IntoIterator<Item = &'a [u8]>) -> Result<Self, Error> {
         let mut definitions = BTreeMap::new();
+        let mut resource_keys = Vec::new();
         for bytes in resources {
             let mut rows = BTreeMap::new();
             read_rows(bytes, |key, name, fields| {
@@ -264,6 +394,7 @@ impl DynamicAvoidanceDefinitions {
                     ),
                 );
             })?;
+            resource_keys.push(rows.keys().copied().collect());
             for (key, (rig, rect, steering, sides)) in rows {
                 definitions
                     .entry(key)
@@ -285,11 +416,22 @@ impl DynamicAvoidanceDefinitions {
                     });
             }
         }
-        Ok(Self(definitions))
+        let mut table = Self {
+            rows: definitions,
+            built_in: Vec::new(),
+            bucket_counts: None,
+        };
+        table.built_in = BUILT_IN_RIGS
+            .into_iter()
+            .filter(|&(key, _)| table.selected(key).is_none())
+            .filter_map(|(key, name)| Some((key, rig_key(name)?)))
+            .collect();
+        table.bucket_counts = bucket_counts(&resource_keys, table.built_in.len());
+        Ok(table)
     }
 
     fn selected(&self, flags: u32) -> Option<&SpeciesRow> {
-        lookup_keys(flags).iter().find_map(|key| self.0.get(key))
+        lookup_keys(flags).iter().find_map(|key| self.rows.get(key))
     }
 
     /// Resolves a rig from the selected row, without guessing an age or species family.
@@ -305,13 +447,16 @@ impl DynamicAvoidanceDefinitions {
             .rig
     }
 
-    /// The age and species flags a Steering component of a Sim takes from its
-    /// rig: the key of the row naming that rig, or 0 when no row does.
+    /// The age and species flags a Steering component takes from its rig: the
+    /// key of the first row naming that rig, or 0 when no row does.
     ///
-    /// The original returns the first such row in its hash table. Rows sharing
-    /// a rig are interchangeable when they agree on species, on being a child
-    /// and on every dimension steering reads; otherwise, or when a row's rig
-    /// depends on mount order, the result is `None`.
+    /// The original walks its hash table of rows bucket by bucket, and a
+    /// row's bucket is its key modulo the bucket count, so the row in the
+    /// lowest bucket is found first. Rows the walk cannot tell apart (one
+    /// bucket, or bucket counts that disagree) are interchangeable when they
+    /// agree on species, on being a child and on every dimension steering
+    /// reads. Otherwise, or when a row's rig depends on mount order, the
+    /// result is `None`.
     pub fn rig_flags(&self, rig: Tgi) -> Option<u32> {
         let rig = Tgi {
             instance: RIG_ALIASES
@@ -320,30 +465,58 @@ impl DynamicAvoidanceDefinitions {
                 .map_or(rig.instance, |&(_, to)| to),
             ..rig
         };
-        let traits = |key: u32, row: &SpeciesRow| {
-            (
-                key & SPECIES_MASK,
-                key & AGE_MASK == CHILD,
-                row.rect.map(|v| v.map(f32::to_bits)),
-                row.steering.map(|v| v.map(f32::to_bits)),
-                row.sides.map(|v| v.map(f32::to_bits)),
-            )
-        };
-        let mut found: Option<(u32, _)> = None;
-        for (&key, row) in &self.0 {
-            if row.rig_conflict {
-                return None;
-            }
-            if row.rig != Some(rig) {
-                continue;
-            }
-            match &found {
-                None => found = Some((key, traits(key, row))),
-                Some((_, first)) if *first == traits(key, row) => {}
-                Some(_) => return None,
-            }
+        if self.rows.values().any(|row| row.rig_conflict) {
+            return None;
         }
-        Some(found.map_or(0, |(key, _)| key))
+        let bits = |values: [f32; 4]| values.map(f32::to_bits);
+        let (rect, steering, sides) = BUILT_IN_ROW;
+        let built_in = (
+            Some(bits(rect)),
+            Some(steering.map(f32::to_bits)),
+            Some(bits(sides)),
+        );
+        let installed = self.rows.iter().map(|(&key, row)| {
+            let dimensions = (
+                row.rect.map(bits),
+                row.steering.map(|values| values.map(f32::to_bits)),
+                row.sides.map(bits),
+            );
+            (key, row.rig, dimensions)
+        });
+        let added = self
+            .built_in
+            .iter()
+            .map(|&(key, rig)| (key, Some(rig), built_in));
+        let rows: Vec<_> = installed
+            .chain(added)
+            .filter(|&(_, named, _)| named == Some(rig))
+            .map(|(key, _, dimensions)| {
+                (
+                    key,
+                    (key & SPECIES_MASK, key & AGE_MASK == CHILD, dimensions),
+                )
+            })
+            .collect();
+        if rows.is_empty() {
+            return Some(0);
+        }
+        // Each bucket count names the rows of its lowest bucket; without a
+        // known count any row may come first.
+        let mut leading = BTreeMap::new();
+        match &self.bucket_counts {
+            Some(counts) => {
+                for &count in counts {
+                    let bucket = |key: u32| key as usize % count;
+                    let lowest = rows.iter().map(|&(key, _)| bucket(key)).min();
+                    let lowest = rows.iter().filter(|&&(key, _)| Some(bucket(key)) == lowest);
+                    leading.extend(lowest.copied());
+                }
+            }
+            None => leading.extend(rows.iter().copied()),
+        }
+        let mut found = leading.into_iter();
+        let (key, traits) = found.next()?;
+        found.all(|(_, other)| other == traits).then_some(key)
     }
 
     /// Returns the two consecutive foot boundary Vector2 values in the native Rect layout.
@@ -370,7 +543,7 @@ impl DynamicAvoidanceDefinitions {
     /// Every value [`Self::sides`] can return: the default body, then each
     /// row in key order. `None` stands for a row without sides.
     pub fn every_sides(&self) -> impl Iterator<Item = Option<[f32; 4]>> + '_ {
-        std::iter::once(Some([DEFAULT_SIDE; 4])).chain(self.0.values().map(|row| row.sides))
+        std::iter::once(Some([DEFAULT_SIDE; 4])).chain(self.rows.values().map(|row| row.sides))
     }
 }
 
@@ -461,13 +634,13 @@ mod tests {
         ]);
         let all = DynamicAvoidanceDefinitions::read([table.as_slice()]).unwrap();
         let rig = |name: &str| rig_key(name.as_bytes()).unwrap();
-        // Ages sharing a rig differ only in height, which steering never reads.
+        // Six built-in rows complete the table, which then has 23 buckets;
+        // the row in the lowest one is found first.
         assert_eq!(all.sides(0x108), Some(human));
         assert_eq!(all.rig_flags(rig("aurig")), Some(0x108));
         assert_eq!(all.rig_flags(rig("curig")), Some(0x104));
-        // Which of two different rows the original finds first is not established.
-        assert_eq!(all.rig_flags(rig("adrig")), None);
-        assert_eq!(all.rig_flags(rig("acrig")), None);
+        assert_eq!(all.rig_flags(rig("adrig")), Some(0x440));
+        assert_eq!(all.rig_flags(rig("acrig")), Some(0x720));
         // A rig without a row gives no flags at all.
         assert_eq!(all.rig_flags(rig("unknown")), Some(0));
         let alias = Tgi {
@@ -484,6 +657,110 @@ mod tests {
         let renamed = named(&[(0x120, "other", [0.25, 0.25, 0.25, 0.25, 1.8])]);
         let both = DynamicAvoidanceDefinitions::read([table.as_slice(), &renamed]).unwrap();
         assert_eq!(both.rig_flags(rig("curig")), None);
+    }
+
+    /// Rows with these keys, each key with its own dimensions.
+    fn keyed(rows: &[(u32, &str)]) -> Vec<u8> {
+        let rows: Vec<_> = rows
+            .iter()
+            .map(|&(key, name)| (key, name, [key as f32, 0.5, 0.5, 0.5, 1.]))
+            .collect();
+        named(&rows)
+    }
+
+    #[test]
+    fn rows_sharing_a_rig_are_found_in_bucket_order() {
+        let pets = keyed(&[
+            (0x101, "bubody"),
+            (0x102, "purig"),
+            (0x104, "curig"),
+            (0x108, "aurig"),
+            (0x110, "aurig"),
+            (0x120, "aurig"),
+            (0x140, "aurig"),
+            (0x220, "ahrig"),
+            (0x420, "adrig"),
+            (0x320, "acrig"),
+            (0, "qurig"),
+            (0x520, "alrig"),
+            (0x404, "cdrig"),
+            (0x504, "cdrig"),
+            (0x304, "ccrig"),
+            (0x440, "adrig"),
+            (0x540, "alrig"),
+            (0x340, "acrig"),
+            (0x240, "ahrig"),
+            (0x204, "chrig"),
+            (0x620, "abrig"),
+            (0x720, "acrig"),
+            (0x1020, "one"),
+            (0x1120, "two"),
+        ]);
+        let boats: Vec<_> = (0..14)
+            .map(|boat| (0x4020 + boat * 0x100, "boat"))
+            .collect();
+        let boats = keyed(&boats);
+        let rig = |name: &str| rig_key(name.as_bytes()).unwrap();
+        // 24 rows read one by one or 14 rows joined by 24 both end with 47 buckets.
+        for order in [[&pets, &boats], [&boats, &pets]] {
+            let all = DynamicAvoidanceDefinitions::read(order.map(Vec::as_slice)).unwrap();
+            assert_eq!(all.rig_flags(rig("aurig")), Some(0x120));
+            assert_eq!(all.rig_flags(rig("adrig")), Some(0x440));
+            assert_eq!(all.rig_flags(rig("acrig")), Some(0x320));
+            assert_eq!(all.rig_flags(rig("alrig")), Some(0x540));
+            assert_eq!(all.rig_flags(rig("cdrig")), Some(0x504));
+            assert_eq!(all.rig_flags(rig("ahrig")), Some(0x240));
+            assert_eq!(all.rig_flags(rig("boat")), Some(0x4420));
+        }
+    }
+
+    #[test]
+    fn an_unsettled_bucket_order_leaves_differing_rows_unresolved() {
+        let rig = |name: &str| rig_key(name.as_bytes()).unwrap();
+        // Three rows make five buckets, where both dog rows share bucket 1.
+        let tied = keyed(&[(0, "qurig"), (0x420, "adrig"), (0x425, "adrig")]);
+        let all = DynamicAvoidanceDefinitions::read([tied.as_slice()]).unwrap();
+        assert_eq!(all.rig_flags(rig("adrig")), None);
+        assert_eq!(all.rig_flags(rig("qurig")), Some(0));
+        // Rows that agree need no order.
+        let same = named(&[
+            (0, "qurig", [0.5; 5]),
+            (0x420, "adrig", [0.5; 5]),
+            (0x425, "adrig", [0.5; 5]),
+        ]);
+        let all = DynamicAvoidanceDefinitions::read([same.as_slice()]).unwrap();
+        assert_eq!(all.rig_flags(rig("adrig")), Some(0x420));
+
+        // 3 rows joined by 24 make 29 buckets, 24 joined by 3 make 47, and
+        // the two tables find different dog rows first.
+        let small = keyed(&[(0, "qurig"), (0x420, "adrig"), (0x440, "adrig")]);
+        let filler: Vec<_> = (0..24).map(|row| (0x4020 + row * 0x100, "boat")).collect();
+        let filler = keyed(&filler);
+        let both = DynamicAvoidanceDefinitions::read([small.as_slice(), &filler]).unwrap();
+        assert_eq!(both.rig_flags(rig("adrig")), None);
+        assert_eq!(both.rig_flags(rig("qurig")), Some(0));
+    }
+
+    #[test]
+    fn built_in_rows_complete_a_table_without_a_fallback_row() {
+        let rig = |name: &str| rig_key(name.as_bytes()).unwrap();
+        // Nine built-in rows in eleven buckets.
+        let empty = DynamicAvoidanceDefinitions::read([]).unwrap();
+        assert_eq!(empty.rig_flags(rig("aurig")), Some(0x108));
+        assert_eq!(empty.rig_flags(rig("bubody")), Some(0x101));
+        assert_eq!(empty.rig_flags(rig("adrig")), Some(0x420));
+        assert_eq!(empty.rig_flags(rig("qurig")), Some(0));
+        // An installed adult row joins three built-in rows of the same rig,
+        // and a built-in one with other dimensions is found first.
+        let adult = keyed(&[(0x120, "aurig")]);
+        let all = DynamicAvoidanceDefinitions::read([adult.as_slice()]).unwrap();
+        assert_eq!(all.rig_flags(rig("aurig")), Some(0x108));
+        assert_eq!(all.sides(0x108), Some([0.25; 4]));
+        // A fallback row keeps the built-in rows out.
+        let fallback = keyed(&[(0, "qurig"), (0x120, "aurig")]);
+        let all = DynamicAvoidanceDefinitions::read([fallback.as_slice()]).unwrap();
+        assert_eq!(all.rig_flags(rig("aurig")), Some(0x120));
+        assert_eq!(all.rig_flags(rig("adrig")), Some(0));
     }
 
     #[test]

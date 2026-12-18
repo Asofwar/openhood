@@ -20,8 +20,8 @@ pub(crate) struct CreatedSim {
 }
 
 /// The original keeps an absent outfit's key and still creates the Sim, so
-/// creation succeeds without one. The body is then the human capsule and
-/// steering takes its age and species from the rig.
+/// creation succeeds without one. The body is then the human capsule.
+/// Steering takes its age and species from the rig, with or without an outfit.
 pub(crate) fn stage_sim(object: StagedObject, sim: CreatedSim) -> Result<()> {
     let requested = sim.outfit.context("Sim component has no outfit")?;
     let found = resources::find_outfit(requested)?;
@@ -49,7 +49,7 @@ fn stage_found(
     sim: CreatedSim,
     outfit: Tgi,
     loaded: Option<(Vec<u8>, u32)>,
-    rig_flags: impl FnOnce(Tgi) -> Option<u32>,
+    rig_flags: impl FnOnce(Tgi) -> Result<u32, resources::SteeringRefusal>,
 ) -> Result<()> {
     let flags = loaded.as_ref().map(|(_, flags)| *flags);
     let rig = if sim.animation {
@@ -106,17 +106,12 @@ fn stage_found(
             .configure_dynamic_sim(object.handle, components, sim.sacs),
         "cannot bind Sim components"
     );
-    // Without an outfit, Steering reads the row of the Animation component's rig.
-    let bytes = match loaded {
-        Some((bytes, _)) => {
-            super::set_sim_flags(guid, super::outfit_flags(&bytes));
-            Some(bytes)
-        }
-        None => {
-            super::set_outfitless_sim_flags(guid, rig.map_or(Some(0), rig_flags));
-            None
-        }
-    };
+    let bytes = loaded.map(|(bytes, _)| bytes);
+    super::set_sim_flags(guid, bytes.as_deref().and_then(super::outfit_flags));
+    // A Sim's Steering reads the row of the Animation component's rig, never the outfit.
+    if sim.steering == Some(1) {
+        super::set_steering_flags(guid, rig, rig_flags);
+    }
     if sim.model {
         sim_models::add(
             reader.handle,
@@ -249,7 +244,12 @@ mod tests {
         assert_eq!(guids(), [18, cancelled.guid]);
         let staged = resources::with_outfit(OUTFIT, |bytes| Ok(reader::outfit_flags(bytes)))?;
         assert!(staged.is_some_and(|flags| flags != 0));
-        assert_eq!(reader::steering_flags(cancelled.guid), Ok(staged.unwrap()));
+        // No Species Definitions table is mounted here to look the rig up in.
+        assert_eq!(
+            reader::steering_source(cancelled.guid),
+            Err(resources::SteeringRefusal::SpeciesTable)
+        );
+        assert!(reader::steering_flags(cancelled.guid).is_err());
         reader::rollback_object(cancelled);
         assert_eq!(reader::steering_flags(cancelled.guid), Ok(0));
         assert_eq!(guids(), [18]);
@@ -436,7 +436,7 @@ mod tests {
             },
             OUTFIT,
             None,
-            |_| Some(0x120),
+            |_| Ok(0x120),
         )
         .unwrap_err();
         assert!(format!("{error:#}").contains("no rig"), "{error:#}");
@@ -446,7 +446,7 @@ mod tests {
         let guid = actor.guid;
         stage_found(actor, request(), OUTFIT, None, |rig| {
             assert_eq!(rig, RIG);
-            Some(0x110)
+            Ok(0x110)
         })?;
         assert_eq!(
             resources::managed_key(reader::component_queries::outfit(guid)),
@@ -466,7 +466,13 @@ mod tests {
         // Rows that share the rig but differ leave only steering unknown.
         let shared = reserve()?;
         let guid = shared.guid;
-        stage_found(shared, request(), OUTFIT, None, |_| None)?;
+        stage_found(shared, request(), OUTFIT, None, |_| {
+            Err(resources::SteeringRefusal::SharedRig)
+        })?;
+        assert_eq!(
+            reader::steering_source(guid),
+            Err(resources::SteeringRefusal::SharedRig)
+        );
         assert!(reader::steering_flags(guid).is_err());
         assert_eq!(reader::steering_sides(guid), Ok(None));
         assert_eq!(capsule(guid), (human, human));
@@ -499,6 +505,122 @@ mod tests {
         assert_eq!(reader::steering_flags(guid), Ok(0));
         assert_eq!(capsule(guid), (human, human));
         reader::rollback_object(still);
+
+        // With an outfit Steering still reads the rig, whatever age the outfit names.
+        let elder = reserve()?;
+        let guid = elder.guid;
+        stage_found(
+            elder,
+            request(),
+            OUTFIT,
+            Some((Vec::new(), 0x2140)),
+            |rig| {
+                assert_eq!(rig, RIG);
+                Ok(0x120)
+            },
+        )?;
+        assert_eq!(reader::steering_flags(guid), Ok(0x120));
+        reader::rollback_object(elder);
+        assert_eq!(reader::steering_flags(guid), Ok(0));
+
+        // Only the Sim kind of Steering looks its rig up.
+        let car = reserve()?;
+        let guid = car.guid;
+        stage_found(
+            car,
+            CreatedSim {
+                steering: Some(2),
+                ..request()
+            },
+            OUTFIT,
+            None,
+            |_| unreachable!("not a Sim controller"),
+        )?;
+        assert_eq!(reader::steering_flags(guid), Ok(0));
+        reader::rollback_object(car);
         Ok(())
+    }
+
+    #[test]
+    fn a_created_boat_with_sim_steering_reads_its_rig() -> Result<()> {
+        let _world = reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let _mounted = reader::SavedNativeReader::mount(
+            NativeObjects::from_saved([])?,
+            [],
+            Vec::new(),
+            77,
+            Vec::new(),
+            Default::default(),
+            None,
+        )?;
+        let catalog = Tgi {
+            type_id: types::OBJD,
+            group: 0,
+            instance: 34,
+        };
+        let stage = |steering, rig| {
+            reader::stage_catalog_object(
+                catalog,
+                reader::CatalogModel {
+                    visual: None,
+                    slots: None,
+                    footprint: None,
+                    has_transform: true,
+                    appearance: Appearance::from_catalog(false, false),
+                    steering: Some(steering),
+                    lighting: None,
+                },
+                reader::CatalogAnimation {
+                    sacs: false,
+                    animation_rig: Some(rig),
+                },
+            )
+        };
+        // The record holds the rig, not a settled zero: with no table mounted
+        // here the flags are unknown, and a world save would refuse them.
+        let boat = stage(1, Some(RIG))?;
+        assert_eq!(
+            reader::steering_source(boat.guid),
+            Err(resources::SteeringRefusal::SpeciesTable)
+        );
+        reader::rollback_object(boat);
+        assert_eq!(reader::steering_source(boat.guid), Ok(0));
+        // Other kinds and an Animation component without a rig keep zero.
+        for (steering, rig) in [(4, Some(RIG)), (1, None)] {
+            let other = stage(steering, rig)?;
+            assert_eq!(reader::steering_source(other.guid), Ok(0));
+            reader::rollback_object(other);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn saved_steering_keeps_its_flags_and_older_records_read_the_rig() {
+        let _world = reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        reader::set_saved_sim_flags([(1, Some(0x1520))].into());
+        reader::set_saved_steering_flags([
+            (1, Some(0x540), Some(RIG)),
+            (2, None, Some(RIG)),
+            (3, None, None),
+        ]);
+        // The saved word wins over both the outfit and the rig.
+        assert_eq!(reader::steering_flags(1), Ok(0x540));
+        // A record without the word asks the table, which is not mounted here.
+        assert_eq!(
+            reader::steering_source(2),
+            Err(resources::SteeringRefusal::SpeciesTable)
+        );
+        assert_eq!(reader::steering_flags(3), Ok(0));
+        assert_eq!(
+            resources::SteeringRefusal::SpeciesTable.reason(),
+            "species_table"
+        );
+        assert_eq!(resources::SteeringRefusal::SharedRig.reason(), "shared_rig");
+        reader::set_saved_sim_flags(Default::default());
+        assert_eq!(reader::steering_flags(1), Ok(0));
     }
 }
