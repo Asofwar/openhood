@@ -417,6 +417,58 @@ fn the_carry_trace_names_the_cause_poses_and_location() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Drops the owner's cached placement, as detaching an object the global
+/// manager holds does.
+fn forget_location() {
+    let mut readers = READERS.lock().unwrap();
+    readers.active.as_mut().unwrap().locations.remove(&17);
+}
+
+#[test]
+fn a_carried_owner_starts_a_new_footprint_lag_episode() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mounted = mount_shape_owner()?;
+    {
+        let mut readers = READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        reader
+            .footprint_lag
+            .insert(17, crate::saved_native_reader::motion::FootprintLag::Noted);
+    }
+    move_to(31.);
+    assert_outline(&shape_outline(), &shifted(1.));
+    let readers = READERS.lock().unwrap();
+    assert!(!readers
+        .active
+        .as_ref()
+        .unwrap()
+        .footprint_lag
+        .contains_key(&17));
+    drop(readers);
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn an_owner_without_a_cached_placement_carries_by_its_position() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mounted = mount_shape_owner()?;
+    // Still over the fixture lot (world X 30..32): the shape stays on it.
+    forget_location();
+    move_to(31.);
+    assert_outline(&shape_outline(), &shifted(1.));
+    // Off every lot the shape goes into the world.
+    forget_location();
+    move_to(40.);
+    assert_outline(&shape_outline(), &shifted(10.));
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
 #[test]
 fn a_hidden_owner_returns_where_it_stands_after_leaving_its_lot() -> anyhow::Result<()> {
     let _fixture = TEST_WORLD

@@ -291,6 +291,9 @@ pub(crate) struct Reader {
     /// Saved and registered shape poses of moved or hidden routing owners.
     #[cfg(native_stubs)]
     shape_poses: HashMap<u64, motion::ShapePose>,
+    /// Owners moved without carrying their shapes, for the trace only.
+    #[cfg(native_stubs)]
+    footprint_lag: HashMap<u64, motion::FootprintLag>,
     #[cfg(native_stubs)]
     spatial_guids: Vec<u64>,
     // Only the initial segment has native save ordinals. Later slots belong to scripts.
@@ -817,6 +820,8 @@ impl SavedNativeReader {
             tree_bounds: HashMap::new(),
             #[cfg(native_stubs)]
             shape_poses: HashMap::new(),
+            #[cfg(native_stubs)]
+            footprint_lag: HashMap::new(),
             #[cfg(native_stubs)]
             spatial_guids,
             #[cfg(any(native_stubs, test))]
@@ -2548,6 +2553,8 @@ pub(super) fn rollback_object(object: StagedObject) {
                 #[cfg(native_stubs)]
                 reader.footprints.remove(&object.guid);
                 #[cfg(native_stubs)]
+                reader.footprint_lag.remove(&object.guid);
+                #[cfg(native_stubs)]
                 created_sim::remove(reader, object.guid);
                 #[cfg(native_stubs)]
                 scene_entry::forget(reader, object.guid);
@@ -2637,6 +2644,7 @@ fn destroy_dynamic_in(reader: &mut Reader, guid: u64) -> Option<bool> {
     reader.time_controllers.remove(&guid);
     reader.look_bindings.get_mut().remove(&guid);
     reader.footprints.remove(&guid);
+    reader.footprint_lag.remove(&guid);
     reader.tree_bounds.remove(&guid);
     reader.joined_managers.remove(&guid);
     reader.visual_bindings.remove(&guid);
@@ -2758,6 +2766,7 @@ fn destroy_saved_in(reader: &mut Reader, guid: u64) -> Result<Option<bool>> {
     reader.tree_bounds.remove(&guid);
     reader.particle_scene.remove(guid, &mut reader.sounds);
     reader.footprints.remove(&guid);
+    reader.footprint_lag.remove(&guid);
     reader.components.remove(&guid);
     crate::sim_models::forget(guid);
     reader.animation_rigs.remove(&guid);
@@ -3794,6 +3803,7 @@ pub(crate) fn remove_object_from_manager(guid: u64) {
             *count = count.saturating_add(1);
         }
     }
+    reader.footprint_lag.remove(&guid);
     if let Some(dynamic) = reader.dynamic.get_mut(&guid) {
         dynamic.audio_active = false;
         reader.sounds.deactivate(guid);

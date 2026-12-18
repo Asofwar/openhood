@@ -2,6 +2,8 @@
 
 #[cfg(native_stubs)]
 use oh_world::native_objects::NativeWorldPose;
+#[cfg(native_stubs)]
+use std::collections::HashMap;
 
 #[cfg(native_stubs)]
 use super::{
@@ -131,8 +133,8 @@ impl ShapePose {
 }
 
 /// Moves the owner's registered shapes to its current pose. A hidden
-/// footprint keeps its registered pose; showing it again carries the shapes
-/// once from there.
+/// footprint keeps its registered pose; showing it again projects its base
+/// outline once to where the object stands.
 #[cfg(native_stubs)]
 pub(super) fn carry_shapes(reader: &mut Reader, guid: u64) {
     let Some(routing) = reader.routing.as_mut().filter(|r| !r.owner_removed(guid)) else {
@@ -151,7 +153,20 @@ pub(super) fn carry_shapes(reader: &mut Reader, guid: u64) {
         .handle_for_guid(guid)
         .and_then(|handle| reader.world.get(handle)?.location)
         .map(|location| location.level);
-    let lot = reader.locations.get(&guid).map(|placed| placed.lot);
+    // The footprint is registered where the object stands. Without a cached
+    // placement (as after detaching an object the global manager holds) the
+    // lot under its position decides, by the rule route placement uses; lot 0
+    // is outside every lot.
+    let lot = reader
+        .locations
+        .get(&guid)
+        .map(|placed| placed.lot)
+        .or_else(|| {
+            let global = reader.global_object_group;
+            let group =
+                manager_for_position(global, &reader.lot_ids, Some(&*routing), 0, after?.position)?;
+            Some(if group == global { 0 } else { group })
+        });
     let carried = if let Some(exterior) = routing.blockers.exterior_info(guid) {
         let state = match reader.footprints.get(&guid) {
             Some(super::footprints::ObjectFootprint::Loaded(state)) => Some(state),
@@ -184,7 +199,11 @@ pub(super) fn carry_shapes(reader: &mut Reader, guid: u64) {
         }
     };
     match (after, carried) {
-        (Some(after), Ok(())) => poses.registered = after,
+        (Some(after), Ok(())) => {
+            poses.registered = after;
+            // A later uncarried move starts a new lag episode.
+            reader.footprint_lag.remove(&guid);
+        }
         (_, carried) => {
             if let Err(cause) = carried {
                 trace_carry_refused(guid, cause, before, after, lot, level);
@@ -235,6 +254,93 @@ pub(super) fn carry_refused_line(
         lot.map_or("none".to_owned(), |lot| format!("{lot:016X}")),
         level.map_or("none".to_owned(), |level| level.to_string()),
     )
+}
+
+/// How far an owner may stand from its registered shapes before a move that
+/// does not carry them is reported.
+#[cfg(native_stubs)]
+const FOOTPRINT_LAG_DISTANCE: f32 = 0.5;
+
+/// Trace state of an owner moved without carrying its shapes.
+#[cfg(native_stubs)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum FootprintLag {
+    /// Where the shapes of an owner never carried stand.
+    Base([f32; 3]),
+    /// The lag was reported once.
+    Noted,
+}
+
+/// Returns the `footprint_lag` note the first time the owner stands farther
+/// than the threshold (in XZ) from its registered shapes: `registered` for
+/// a carried owner, otherwise the pose before its first uncarried move.
+#[cfg(native_stubs)]
+pub(super) fn note_footprint_lag(
+    lag: &mut HashMap<u64, FootprintLag>,
+    owner: u64,
+    via: &str,
+    registered: Option<[f32; 3]>,
+    before: [f32; 3],
+    pose: [f32; 3],
+) -> Option<String> {
+    let entry = lag.entry(owner).or_insert(FootprintLag::Base(before));
+    let FootprintLag::Base(base) = *entry else {
+        return None;
+    };
+    let from = registered.unwrap_or(base);
+    let distance = (pose[0] - from[0]).hypot(pose[2] - from[2]);
+    if distance <= FOOTPRINT_LAG_DISTANCE {
+        return None;
+    }
+    *entry = FootprintLag::Noted;
+    let [x, y, z] = from;
+    let [a, b, c] = pose;
+    Some(format!(
+        "ROUTE_NOTE stage=footprint_lag owner={owner:016X} via={via} \
+         registered={x},{y},{z} pose={a},{b},{c} distance={distance}"
+    ))
+}
+
+/// World poses of the subtree before a move that does not carry routing
+/// shapes, read only while the route trace is on.
+#[cfg(native_stubs)]
+pub(super) fn lag_bases(reader: &Reader, guid: u64) -> Vec<(u64, [f32; 3])> {
+    if !reader.routes.tracing() {
+        return Vec::new();
+    }
+    subtree_insertions(reader, guid)
+        .into_iter()
+        .filter_map(|(id, _)| Some((id, reader.world.world_pose(id)?.position)))
+        .collect()
+}
+
+/// Reports once per owner a route pose or slot attachment that left its
+/// registered routing shapes behind. Behaviour is unchanged.
+#[cfg(native_stubs)]
+pub(super) fn trace_footprint_lag(reader: &mut Reader, bases: Vec<(u64, [f32; 3])>, via: &str) {
+    for (id, before) in bases {
+        if !reader
+            .routing
+            .as_ref()
+            .is_some_and(|r| r.has_owner(id) && !r.owner_removed(id))
+        {
+            continue;
+        }
+        let Some(pose) = reader.world.world_pose(id) else {
+            continue;
+        };
+        let registered = reader.shape_poses.get(&id).map(|p| p.registered.position);
+        if let Some(line) = note_footprint_lag(
+            &mut reader.footprint_lag,
+            id,
+            via,
+            registered,
+            before,
+            pose.position,
+        ) {
+            eprintln!("{line}");
+        }
+    }
 }
 
 /// The pose keeps its local Y axis vertical.
@@ -529,6 +635,48 @@ fn location_at(
 #[cfg(test)]
 mod tests {
     use super::facing;
+
+    #[cfg(native_stubs)]
+    #[test]
+    fn a_footprint_lag_is_noted_once_past_the_threshold() {
+        use super::{note_footprint_lag, FootprintLag};
+        let mut lag = std::collections::HashMap::new();
+        // Within 0.5 m nothing is noted; the first base stays.
+        let near = note_footprint_lag(&mut lag, 7, "route", None, [1., 0., 1.], [1.3, 5., 1.3]);
+        assert_eq!(near, None);
+        assert_eq!(lag[&7], FootprintLag::Base([1., 0., 1.]));
+        let far = note_footprint_lag(&mut lag, 7, "route", None, [1.3, 5., 1.3], [4., 0., 5.]);
+        assert_eq!(
+            far.as_deref(),
+            Some(
+                "ROUTE_NOTE stage=footprint_lag owner=0000000000000007 via=route \
+                 registered=1,0,1 pose=4,0,5 distance=5"
+            )
+        );
+        assert_eq!(
+            note_footprint_lag(&mut lag, 7, "slot", None, [4., 0., 5.], [9., 0., 9.]),
+            None
+        );
+        // A carried owner compares with its registered pose.
+        let carried = note_footprint_lag(
+            &mut lag,
+            8,
+            "slot",
+            Some([0., 0., 0.]),
+            [5., 0., 5.],
+            [0., 0., 0.4],
+        );
+        assert_eq!(carried, None);
+        let carried = note_footprint_lag(
+            &mut lag,
+            8,
+            "slot",
+            Some([0., 0., 0.]),
+            [5., 0., 5.],
+            [0., 0., 0.6],
+        );
+        assert!(carried.is_some_and(|line| line.contains("via=slot registered=0,0,0 pose=0,0,0.6")));
+    }
     use oh_world::native_objects::rotate_vector;
 
     #[test]
