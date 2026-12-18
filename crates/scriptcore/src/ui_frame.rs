@@ -6,6 +6,14 @@ use std::ffi::c_void;
 pub type SetDisplayModeV1 = extern "system" fn(u32, u32, u32, u8);
 pub const SET_DISPLAY_MODE_SYMBOL_V1: &[u8] = b"oh_set_display_mode_v1\0";
 
+/// Ends one live frame for `OPENHOOD_NATIVE_PROFILE`: the wall time of its
+/// simulation step in microseconds. Does nothing when the profile is off.
+pub type NativeProfileFrameV1 = extern "system" fn(u64);
+pub const NATIVE_PROFILE_FRAME_SYMBOL_V1: &[u8] = b"oh_native_profile_frame_v1\0";
+/// Writes the native profile's table and frame lines now.
+pub type NativeProfileFlushV1 = extern "system" fn();
+pub const NATIVE_PROFILE_FLUSH_SYMBOL_V1: &[u8] = b"oh_native_profile_flush_v1\0";
+
 /// Script requests for the presentation owner. Width zero means no
 /// outstanding mode change. Refresh is the preferred frequency in Hz.
 #[repr(C)]

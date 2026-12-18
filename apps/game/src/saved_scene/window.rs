@@ -362,6 +362,36 @@ pub(crate) struct LiveWindow {
     surface: Surface,
     source: hud::Source,
     manual: Option<ManualCamera>,
+    pub(super) native_profile: Option<NativeProfile>,
+}
+
+/// The script library's `OPENHOOD_NATIVE_PROFILE` frame hooks. The binding
+/// keeps the library mapped for the window's lifetime.
+#[derive(Clone, Copy)]
+pub(super) struct NativeProfile {
+    frame: oh_scriptcore::ui_frame::NativeProfileFrameV1,
+    flush: oh_scriptcore::ui_frame::NativeProfileFlushV1,
+}
+
+impl NativeProfile {
+    /// `None` for a library built before the profile existed.
+    pub(super) fn load(library: &libloading::Library) -> Option<Self> {
+        use oh_scriptcore::ui_frame::{
+            NativeProfileFlushV1, NativeProfileFrameV1, NATIVE_PROFILE_FLUSH_SYMBOL_V1,
+            NATIVE_PROFILE_FRAME_SYMBOL_V1,
+        };
+        // SAFETY: both exports are defined with these types by oh-scriptcore.
+        unsafe {
+            Some(Self {
+                frame: *library
+                    .get::<NativeProfileFrameV1>(NATIVE_PROFILE_FRAME_SYMBOL_V1)
+                    .ok()?,
+                flush: *library
+                    .get::<NativeProfileFlushV1>(NATIVE_PROFILE_FLUSH_SYMBOL_V1)
+                    .ok()?,
+            })
+        }
+    }
 }
 
 impl LiveWindow {
@@ -381,6 +411,7 @@ impl LiveWindow {
             surface: surface.clone(),
             source,
             manual,
+            native_profile: None,
         }
     }
 
@@ -396,6 +427,7 @@ impl LiveWindow {
         };
         let mut result = Ok(0);
         let surface = self.surface.clone();
+        let native_profile = self.native_profile;
         let recording = self
             .manual
             .as_ref()
@@ -421,6 +453,7 @@ impl LiveWindow {
                     result: &mut result,
                     last_minute: None,
                     clock: std::time::Instant::now(),
+                    native_profile,
                     samples: std::env::var_os("OPENHOOD_LIVE_INTERVALS")
                         .map(|p| {
                             std::fs::OpenOptions::new()
@@ -436,6 +469,9 @@ impl LiveWindow {
         .map_err(|error| anyhow::anyhow!("open the live window: {error}"));
         (surface.set_display)(super::FRAME_SIZE[0], super::FRAME_SIZE[1], 0, 0);
         surface.lock()?.manual.take();
+        if let Some(profile) = native_profile {
+            (profile.flush)();
+        }
         run?;
         result
     }
@@ -451,6 +487,7 @@ struct LiveApp<'a> {
     result: &'a mut Result<i64>,
     last_minute: Option<u32>,
     clock: std::time::Instant,
+    native_profile: Option<NativeProfile>,
     samples: Option<std::io::BufWriter<std::fs::File>>,
 }
 
@@ -496,6 +533,9 @@ impl LiveApp<'_> {
         let before = self.clock.elapsed().as_micros();
         let ticks = self.driver.advance(speed)?;
         let after = self.clock.elapsed().as_micros();
+        if let Some(profile) = self.native_profile {
+            (profile.frame)(u64::try_from(after - before).unwrap_or(u64::MAX));
+        }
         let (seconds, scene_hidden) = {
             let viewport = self.surface.lock()?;
             self.hud.set_portrait_models(&viewport.portrait_models);
@@ -879,6 +919,7 @@ mod tests {
             result: &mut result,
             last_minute: None,
             clock: std::time::Instant::now(),
+            native_profile: None,
             samples: None,
         };
         let mut step = || {

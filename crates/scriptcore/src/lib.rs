@@ -50,6 +50,11 @@ mod sculpture;
 #[allow(unsafe_code)]
 mod profile;
 
+// The exports are `no_mangle`; the stubs time every call through it.
+#[cfg(any(native_stubs, test))]
+#[allow(unsafe_code)]
+mod native_profile;
+
 /// Checks the syntax of a world selection before passing it to a resource resolver.
 pub fn validate_world_selection(path: &Path) -> anyhow::Result<()> {
     let mut components = path.components();
