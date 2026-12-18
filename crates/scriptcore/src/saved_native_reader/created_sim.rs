@@ -20,7 +20,8 @@ pub(crate) struct CreatedSim {
 }
 
 /// The original keeps an absent outfit's key and still creates the Sim, so
-/// creation succeeds without one; only what the outfit would decide is refused.
+/// creation succeeds without one; only what the outfit would decide (steering
+/// species, spatial body) is refused.
 pub(crate) fn stage_sim(object: StagedObject, sim: CreatedSim) -> Result<()> {
     let requested = sim.outfit.context("Sim component has no outfit")?;
     let found = resources::find_outfit(requested)?;
@@ -54,11 +55,13 @@ fn stage_found(
     } else {
         None
     };
-    let shape = if sim.physics {
-        // The documented rule gives a Sim without outfit bytes the human capsule.
-        Some(shape_for_flags(flags).context("no spatial body for the created Sim")?)
-    } else {
-        None
+    // Without the outfit the body the original builds is not established, so
+    // the Sim gets no shape and spatial answers near it stay open.
+    let shape = match flags {
+        Some(flags) if sim.physics => {
+            Some(shape_for_flags(Some(flags)).context("no spatial body for the created Sim")?)
+        }
+        _ => None,
     };
 
     let mut readers = READERS
@@ -391,7 +394,7 @@ mod tests {
     }
 
     #[test]
-    fn a_sim_with_an_absent_outfit_keeps_its_key_and_refuses_only_steering() -> Result<()> {
+    fn a_sim_with_an_absent_outfit_keeps_its_key_and_refuses_its_species() -> Result<()> {
         let _world = reader::TEST_WORLD
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
@@ -434,12 +437,19 @@ mod tests {
         assert_eq!(reader::static_slot_rig(guid), Some(RIG));
         assert!(reader::steering_flags(guid).is_err());
         assert!(jobs.try_recv()?.sim.bytes.is_none());
+        // Neither the body nor a later species association is guessed.
+        assert_eq!(reader::set_human_spatial(guid), 0);
+        reader::route_avoidance::snorkel(guid, true);
         {
             let readers = READERS.lock().unwrap();
             let reader = readers.active.as_ref().unwrap();
+            assert!(!reader.spatial_shapes.contains_key(&guid));
+            assert_eq!(reader::sim_shape(reader, guid), None);
             assert_eq!(
-                reader.spatial_shapes.get(&guid),
-                Some(&reader::SavedSpatialShape::Human)
+                reader
+                    .unimplemented
+                    .get("RouteManager_SetAvoidanceFieldForSnorkeling"),
+                Some(&1)
             );
         }
         reader::rollback_object(actor);

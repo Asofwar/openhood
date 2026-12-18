@@ -5562,6 +5562,9 @@ pub(crate) fn steering_flags(guid: u64) -> Result<u32, crate::route_plan::Unsupp
         .map_err(|_| crate::route_plan::Unsupported)?
         .contains(&guid)
     {
+        if std::env::var_os("OPENHOOD_ROUTE_TRACE").is_some() {
+            eprintln!("ROUTE_FAIL stage=steering reason=unread_outfit guid={guid:016X}");
+        }
         return Err(crate::route_plan::Unsupported);
     }
     let saved = SAVED_SIM_FLAGS
@@ -5618,8 +5621,16 @@ fn shape_for_flags(flags: Option<u32>) -> Option<SavedSpatialShape> {
 }
 
 /// The body of a saved Sim chosen from its outfit, when the world staged it.
+/// A created Sim without an outfit has no known body.
 #[cfg(native_stubs)]
 fn saved_sim_shape(guid: u64) -> Option<Option<SavedSpatialShape>> {
+    if UNREAD_SIM_FLAGS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains(&guid)
+    {
+        return Some(None);
+    }
     let saved = SAVED_SIM_FLAGS.lock().ok()?;
     let flags = *saved.as_ref()?.get(&guid)?;
     Some(shape_for_flags(flags))
