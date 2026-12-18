@@ -5,12 +5,15 @@ use crate::route_search::planner::world_grid::point_inside;
 use crate::saved_native_reader::{mark_unsized_agent, steering_sides};
 
 impl SavedSearchWorld<'_> {
+    /// `bodies` lists the sides of every species body an agent can have;
+    /// `None` when they are not all known.
     pub(crate) fn idle_agent(
         &self,
         point: [f32; 3],
         excluded: &[u64],
         source: Option<(u64, [f32; 3])>,
         moving: impl Fn(u64) -> bool,
+        bodies: impl Fn() -> Option<Vec<[f32; 4]>>,
     ) -> Result<u64, Unsupported> {
         // Steering prepends each component on registration. Object handles grow
         // in insertion order, including dynamic objects created after the save.
@@ -47,15 +50,25 @@ impl SavedSearchWorld<'_> {
                 trace_failure(guid, "transform");
                 continue;
             };
+            let sides = match steering_sides(guid) {
+                Ok(sides) => sides,
+                // No body of any kind reaches a point beyond the widest one,
+                // so the agent's own body does not change the answer.
+                Err(_) if widest(&bodies).is_some_and(|w| squared(pose.position, point) > w) => {
+                    continue;
+                }
+                Err(error) => {
+                    trace_failure(guid, "sides");
+                    mark_unsized_agent(guid);
+                    return Err(error);
+                }
+            };
             if covers(
                 point,
                 source.map(|(_, position)| position),
                 pose.position,
                 pose.rotation,
-                steering_sides(guid).inspect_err(|_| {
-                    trace_failure(guid, "sides");
-                    mark_unsized_agent(guid);
-                })?,
+                sides,
             ) {
                 return Ok(guid);
             }
@@ -71,6 +84,29 @@ fn trace_failure(guid: u64, what: &str) {
     }
 }
 
+/// The squared reach a body with these sides can cover; a human has none.
+fn reach(sides: Option<[f32; 4]>) -> f32 {
+    sides.map_or(0.09, |[r, f, l, b]| {
+        let width = l + r;
+        let depth = b + f;
+        (width * width + depth * depth) * 0.5
+    })
+}
+
+/// The largest reach of a human and every listed body, if all are finite.
+fn widest(bodies: impl Fn() -> Option<Vec<[f32; 4]>>) -> Option<f32> {
+    let mut reaches = bodies()?
+        .into_iter()
+        .map(|sides| reach(Some(sides)))
+        .chain([reach(None)]);
+    reaches.try_fold(0_f32, |widest, r| r.is_finite().then_some(widest.max(r)))
+}
+
+fn squared(center: [f32; 3], [x, y, z]: [f32; 3]) -> f32 {
+    let (x, y, z) = (center[0] - x, center[1] - y, center[2] - z);
+    z * z + y * y + x * x
+}
+
 fn covers(
     point: [f32; 3],
     origin: Option<[f32; 3]>,
@@ -78,15 +114,8 @@ fn covers(
     rotation: [f32; 4],
     sides: Option<[f32; 4]>,
 ) -> bool {
-    let limit = sides.map_or(0.09, |[r, f, l, b]| {
-        let width = l + r;
-        let depth = b + f;
-        (width * width + depth * depth) * 0.5
-    });
-    let squared = |[x, y, z]: [f32; 3]| {
-        let (x, y, z) = (center[0] - x, center[1] - y, center[2] - z);
-        z * z + y * y + x * x
-    };
+    let limit = reach(sides);
+    let squared = |at| squared(center, at);
     if origin.is_some_and(|at| squared(at) <= limit) || squared(point) > limit {
         return false;
     }

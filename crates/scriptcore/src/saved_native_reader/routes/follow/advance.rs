@@ -113,16 +113,29 @@ pub(in crate::saved_native_reader) fn fail_traced(reader: &Reader) -> bool {
 
 /// The step of a follower's frame that could not be evaluated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Failure(&'static str);
+struct Failure {
+    stage: &'static str,
+    /// An idle agent without a known body that the obstruction check met.
+    agent: Option<u64>,
+}
 
-impl From<Unsupported> for Failure {
-    fn from(_: Unsupported) -> Self {
-        Self("advance")
+/// Delivery of an event already taken from the follower; it cannot be retried.
+const DELIVER: &str = "deliver";
+
+impl Failure {
+    fn at(stage: &'static str) -> Self {
+        Self { stage, agent: None }
     }
 }
 
-fn at<T>(name: &'static str, result: Result<T, Unsupported>) -> Result<T, Failure> {
-    result.map_err(|_| Failure(name))
+impl From<Unsupported> for Failure {
+    fn from(_: Unsupported) -> Self {
+        Self::at("advance")
+    }
+}
+
+fn at<T>(stage: &'static str, result: Result<T, Unsupported>) -> Result<T, Failure> {
+    result.map_err(|_| Failure::at(stage))
 }
 
 /// A Sim keeps or falls back to a body when the camera test or the new body
@@ -335,6 +348,20 @@ fn advance(
     }
     let step = motion.step(path, seconds, actor.stop.mode, old.position, old.rotation);
     let p = at("step", step)?;
+    // Every lookup that can refuse the step comes before the object moves,
+    // so a retried step starts from the same pose.
+    let samples = motion.take_samples();
+    let animated = reader
+        .components
+        .get(&guid)
+        .is_some_and(|c| c.has_animation_component());
+    let routed = matches!(
+        reader.payloads.get(actor.slot).and_then(Option::as_ref),
+        Some(SavedPayload::Route(_))
+    );
+    if (samples.is_some() && !animated) || !routed {
+        return Err(Unsupported.into());
+    }
     let applied = placement::apply(reader, guid, p.position, p.rotation);
     let lost = at("placement", applied)?;
     if let Some(clock) = motion.rail_clock() {
@@ -343,7 +370,7 @@ fn advance(
             .save_rail_clock(guid, (!p.finished).then_some(clock));
     }
     let actor = reader.routes.followers.get_mut(&guid).ok_or(Unsupported)?;
-    if let Some(samples) = motion.take_samples() {
+    if let Some(samples) = samples {
         if reader.routes.trace.is_some() {
             if let Some(track) = motion.timeline().and_then(|line| line.trace()) {
                 let _ = writeln!(
@@ -481,7 +508,7 @@ impl Run {
         send: &mut impl FnMut(Event) -> Result<(), Unsupported>,
     ) -> Result<(), Failure> {
         if let Some(event) = self.with(|reader| at("event", self.event(reader, notice)))? {
-            at("deliver", send(event))?;
+            at(DELIVER, send(event))?;
         }
         Ok(())
     }
@@ -495,7 +522,10 @@ impl Run {
     ) -> Result<(), Failure> {
         if self.with(|r| {
             at("visibility", refresh_visibility(r, self.guid))?;
-            at("blocked", blocked(r, self.guid))
+            blocked(r, self.guid).map_err(|_| Failure {
+                stage: "blocked",
+                agent: crate::saved_native_reader::take_unsized_agent(),
+            })
         })? == Some(true)
         {
             self.report(Notice::Obstructed, send)?;
@@ -523,7 +553,7 @@ impl Run {
                         .publish_segment(&actor.paths, actor.index, from);
                     Ok::<_, Unsupported>(())
                 })
-                .map_err(|_| Failure("segment"))?;
+                .map_err(|_| Failure::at("segment"))?;
             if accepted.is_none() {
                 return Ok(());
             }
@@ -552,7 +582,7 @@ impl Run {
                 Ok::<_, Failure>(event)
             })?;
             if let Some(event) = arrival.flatten() {
-                at("deliver", send(event))?;
+                at(DELIVER, send(event))?;
             }
         }
         Ok(())
@@ -628,22 +658,27 @@ fn advance_with(
     };
     for run in runs {
         let _ = crate::saved_native_reader::take_unsized_agent();
-        let Err(Failure(stage)) = run.play(time, seconds, send) else {
+        let Err(Failure { stage, agent }) = run.play(time, seconds, send) else {
             continue;
         };
-        let agent = crate::saved_native_reader::take_unsized_agent()
+        let agent = agent
             .map(|guid| format!(" agent={guid:016X}"))
             .unwrap_or_default();
+        // A step that fails before its event is sent leaves the follower
+        // queued; each stage of a run is refused once and the others go on.
+        // A lost event is a transport failure and stops the pass as before.
+        let fatal = stage == DELIVER;
         let Ok(mut readers) = READERS.lock() else {
             return false;
         };
         // A failing arrival callback can leave no follower or reader behind.
         let Some(reader) = readers.active.as_mut().filter(|r| r.handle == run.mount) else {
+            if fatal {
+                return false;
+            }
             continue;
         };
-        // One follower's step must not stop the others or the dispatch pass.
-        // It stays queued; each stage of a run is refused once.
-        if reader.routes.refused.insert((run.guid, run.id, stage)) {
+        if reader.routes.refused.insert((run.guid, run.id, stage)) || fatal {
             if fail_traced(reader) {
                 let _ = writeln!(
                     std::io::stderr(),
@@ -653,14 +688,18 @@ fn advance_with(
             }
             record_unimplemented_in(reader, "Route_AdvanceFollowingRoute");
         }
+        if fatal {
+            return false;
+        }
     }
     if let Ok(mut readers) = READERS.lock() {
         if let Some(reader) = readers.active.as_mut() {
-            let followers = &reader.routes.followers;
-            reader
-                .routes
-                .refused
-                .retain(|(guid, run, _)| followers.get(guid).is_some_and(|f| f.run == *run));
+            let routes = &mut reader.routes;
+            let (followers, stairs) = (&routes.followers, &routes.stairs);
+            routes.refused.retain(|(guid, run, _)| {
+                followers.get(guid).is_some_and(|f| f.run == *run)
+                    || stairs.get(guid).is_some_and(|s| s.run == *run)
+            });
         }
     }
     true

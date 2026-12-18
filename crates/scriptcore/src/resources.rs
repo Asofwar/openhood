@@ -255,6 +255,17 @@ pub(crate) fn steering_sides(flags: u32) -> Result<[f32; 4]> {
         .context("unresolved steering body extents")
 }
 
+/// The sides of every body an agent can take from the installed species
+/// table; `None` without the table or when a row has no sides.
+#[cfg(native_stubs)]
+pub(crate) fn every_steering_sides() -> Option<Vec<[f32; 4]>> {
+    XML_RESOURCES
+        .get()
+        .and_then(routing_dimensions)?
+        .every_sides()
+        .collect()
+}
+
 /// The avoidance footprint and foot boundary use different columns of the
 /// same selected CAS row, and may resolve independently across packages.
 pub(crate) fn dynamic_avoidance_rect(flags: u32) -> [u8; 16] {

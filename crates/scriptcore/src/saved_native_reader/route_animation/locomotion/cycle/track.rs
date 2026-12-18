@@ -7,11 +7,13 @@ use crate::{
 };
 use std::sync::Arc;
 
+#[derive(Clone)]
 pub(in super::super) struct Track {
     movement: Delta,
     source: Source,
 }
 
+#[derive(Clone)]
 enum Source {
     Clip {
         key: Tgi,

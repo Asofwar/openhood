@@ -148,33 +148,50 @@ fn idle_agents_use_reverse_registration_order_and_only_the_main_ignore_list() {
     let mut world =
         SavedSearchWorld::new(&objects, &package, [0x77], None, &|_, _| Some(0.)).unwrap();
     world.filter.end_turn_ignored = vec![3];
-    assert_eq!(world.idle_agent(HERE, &[], None, |_| false), Ok(3));
-    assert_eq!(world.idle_agent(HERE, &[3], None, |_| false), Ok(7));
-    world.filter.ignored = vec![7];
-    assert_eq!(world.idle_agent(HERE, &[], None, |guid| guid == 3), Ok(9));
+    assert_eq!(world.idle_agent(HERE, &[], None, |_| false, || None), Ok(3));
     assert_eq!(
-        world.idle_agent(HERE, &[], Some((8, HERE)), |_| false),
+        world.idle_agent(HERE, &[3], None, |_| false, || None),
+        Ok(7)
+    );
+    world.filter.ignored = vec![7];
+    assert_eq!(
+        world.idle_agent(HERE, &[], None, |guid| guid == 3, || None),
+        Ok(9)
+    );
+    assert_eq!(
+        world.idle_agent(HERE, &[], Some((8, HERE)), |_| false, || None),
         Ok(0)
     );
 }
 
 #[cfg(native_stubs)]
 #[test]
-fn an_idle_agent_without_a_known_body_fails_the_check_and_is_named() {
+fn an_unknown_body_is_skipped_only_beyond_every_known_reach() {
+    use crate::route_plan::Unsupported;
     use crate::route_search::world::tests::object;
     use crate::saved_native_reader::{set_unread_sim_flags, take_unsized_agent};
     const AGENT: u64 = 0xF000_0000_0032_6720;
-    let mut agent = object(AGENT, HERE, Some(0));
+    let mut agent = object(AGENT, [0.; 3], Some(0));
     agent.spatial.steering = true;
     agent.spatial.steering_kind = 1;
     let objects = NativeObjects::from_saved([agent]).unwrap();
     let package = lot_package(0., [0, 0]);
     let world = SavedSearchWorld::new(&objects, &package, [0x77], None, &|_, _| Some(0.)).unwrap();
     set_unread_sim_flags(AGENT);
-    let _ = take_unsized_agent();
-    assert!(world.idle_agent(HERE, &[], None, |_| false).is_err());
-    assert_eq!(take_unsized_agent(), Some(AGENT));
-    assert_eq!(take_unsized_agent(), None);
+    // The widest body below reaches 0.5 squared: ((0.4 + 0.6)² + 0) / 2.
+    let bodies = || Some(vec![[0.25; 4], [0.4, 0., 0.6, 0.]]);
+    let check = |z: f32, bodies: &dyn Fn() -> Option<Vec<[f32; 4]>>| {
+        let _ = take_unsized_agent();
+        let answer = world.idle_agent([0., 0., z], &[], None, |_| false, bodies);
+        (answer, take_unsized_agent())
+    };
+    assert_eq!(check(0.71, &bodies), (Ok(0), None));
+    assert_eq!(check(0.7, &bodies), (Err(Unsupported), Some(AGENT)));
+    assert_eq!(check(5., &|| None), (Err(Unsupported), Some(AGENT)));
+    assert_eq!(
+        check(5., &|| Some(vec![[f32::NAN; 4]])),
+        (Err(Unsupported), Some(AGENT))
+    );
 }
 
 #[cfg(native_stubs)]
@@ -188,7 +205,7 @@ fn the_idle_agent_boundary_uses_the_scaled_quaternion_products() {
     let objects = NativeObjects::from_saved([agent]).unwrap();
     let package = lot_package(0., [0, 0]);
     let world = SavedSearchWorld::new(&objects, &package, [0x77], None, &|_, _| Some(0.)).unwrap();
-    let hit = |z| world.idle_agent([0., 0., z], &[], None, |_| false);
+    let hit = |z| world.idle_agent([0., 0., z], &[], None, |_| false, || None);
     assert_eq!(hit(0.299_999_98), Ok(3));
     assert_eq!(hit(0.3), Ok(0));
 }
@@ -214,11 +231,20 @@ fn only_a_moving_source_checks_the_parent_of_an_idle_agent() {
     let mut world =
         SavedSearchWorld::new(&objects, &package, [0x77], None, &|_, _| Some(0.)).unwrap();
     let source = |id| Some((id, [2., 5., 2.]));
-    assert_eq!(world.idle_agent(HERE, &[], source(1), |_| false), Ok(0));
-    assert_eq!(world.idle_agent(HERE, &[], source(3), |_| false), Ok(2));
+    assert_eq!(
+        world.idle_agent(HERE, &[], source(1), |_| false, || None),
+        Ok(0)
+    );
+    assert_eq!(
+        world.idle_agent(HERE, &[], source(3), |_| false, || None),
+        Ok(2)
+    );
     world.filter.end_turn_ignored = vec![1];
-    assert_eq!(world.idle_agent(HERE, &[], source(3), |_| false), Ok(0));
-    assert_eq!(world.idle_agent(HERE, &[], None, |_| false), Ok(2));
+    assert_eq!(
+        world.idle_agent(HERE, &[], source(3), |_| false, || None),
+        Ok(0)
+    );
+    assert_eq!(world.idle_agent(HERE, &[], None, |_| false, || None), Ok(2));
 }
 
 #[test]
@@ -381,5 +407,5 @@ fn an_idle_agent_outside_the_world_does_not_fail_the_point_check() {
     let objects = NativeObjects::from_saved(objects).unwrap();
     let package = lot_package(0., [0, 0]);
     let world = SavedSearchWorld::new(&objects, &package, [0x77], None, &|_, _| Some(0.)).unwrap();
-    assert_eq!(world.idle_agent(HERE, &[], None, |_| false), Ok(3));
+    assert_eq!(world.idle_agent(HERE, &[], None, |_| false, || None), Ok(3));
 }

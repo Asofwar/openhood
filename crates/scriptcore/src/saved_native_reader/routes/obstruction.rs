@@ -151,9 +151,13 @@ fn obstruction(
         if owner != 0 {
             return Ok(owner);
         }
-        world.idle_agent(position, excluded, source, |guid| {
-            reader.routes.followers.contains_key(&guid)
-        })
+        world.idle_agent(
+            position,
+            excluded,
+            source,
+            |guid| reader.routes.followers.contains_key(&guid),
+            crate::resources::every_steering_sides,
+        )
     })
 }
 
