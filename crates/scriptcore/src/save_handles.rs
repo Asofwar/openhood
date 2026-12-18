@@ -3369,6 +3369,15 @@ mod tests {
         );
         let unsupported = staged.reader.unsupported_calls()?;
         assert_eq!(unsupported.get("World_CanSeeObjectImpl"), None);
+        // The `walk-ag` line meets the same wall by its corner, where the
+        // wall it borders is a little nearer than the one along the corner.
+        let walker = 0x8B09_0051_4BB8_3B00;
+        crate::saved_native_reader::set_object_position(walker, [1473.789, 10.985588, 1518.1079]);
+        let eye = [1472.7656, 12.676253, 1516.837];
+        assert_eq!(
+            crate::saved_native_reader::sight_answer(eye, walker, true),
+            Ok(false)
+        );
         // Through the opening of that window the passage stays unsupported:
         // which window the wall's tile lists first is not reproduced.
         crate::saved_native_reader::set_object_position(target, [1474.665, 10.985173, 1516.25]);

@@ -809,25 +809,28 @@ impl RouteScene {
             terrain,
         )
         .map_err(|reason| self.refuse(reason, id))?;
-        let walls = building
-            .walls
-            .iter()
-            .filter(|wall| wall.level == level)
-            .map(|wall| [wall.a, wall.b]);
-        match window::nearest_wall([hit[0], hit[2]], walls) {
-            Ok(Some(ends)) => Ok(Some(WallSpot {
-                index,
-                lot: id,
-                ends,
-                hit,
-            })),
-            // TS3W then searches the level below, around the same tile.
-            Ok(None) if building.walls.iter().any(|wall| wall.level < level) => {
-                Err(self.refuse("wall search", id))
+        // Without a wall around the point TS3W searches the level below,
+        // down to the lowest one.
+        for level in (floors.levels()[0]..=level).rev() {
+            let walls = building
+                .walls
+                .iter()
+                .filter(|wall| wall.level == level)
+                .map(|wall| [wall.a, wall.b]);
+            match window::nearest_wall([hit[0], hit[2]], walls) {
+                Ok(Some(ends)) => {
+                    return Ok(Some(WallSpot {
+                        index,
+                        lot: id,
+                        ends,
+                        hit,
+                    }))
+                }
+                Ok(None) => {}
+                Err(reason) => return Err(self.refuse(reason, id)),
             }
-            Ok(None) => Ok(None),
-            Err(reason) => Err(self.refuse(reason, id)),
         }
+        Ok(None)
     }
 
     /// The world direction from the first end of the spot's wall to the
