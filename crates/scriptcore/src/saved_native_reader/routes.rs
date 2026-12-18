@@ -15,7 +15,7 @@ use crate::{
         goal_adjustment::GoalLocation,
         scoring::NativeRandom,
         world::{RouteFilter, SavedSearchWorld, SearchCache},
-        world_callbacks::{PortalCalls, PortalQuery},
+        world_callbacks::{LockHistory, PortalCalls, PortalQuery},
         world_candidate::WorldSources,
         SearchWorld, TsRouteSearch,
     },
@@ -352,7 +352,8 @@ fn dispatch(
     mut run: impl FnMut(&Reader, &PortalCalls) -> Outcome,
     mut invoke: impl FnMut(PortalQuery) -> Result<u32, Unsupported>,
 ) -> [u8; RESULT_SIZE] {
-    let mut calls = PortalCalls::new(crate::random::clock_seed());
+    static HISTORY: std::sync::Mutex<LockHistory> = std::sync::Mutex::new(LockHistory::new());
+    let mut calls = PortalCalls::new(crate::random::clock_seed()).with_history(&HISTORY);
     let mut owner = None;
     loop {
         let Ok(mut readers) = super::READERS.lock() else {
@@ -370,9 +371,24 @@ fn dispatch(
         }
         owner = Some(current);
         let result = run(reader, &calls);
-        if let Some(query) = calls.pending() {
+        if calls.pending().is_some() {
+            // Held since the pass began, so nothing has changed the world.
+            let writes = super::READERS.writes();
             drop(readers);
-            calls.resume(query, invoke(query));
+            let _callback = Callback::enter();
+            calls.answer(
+                |query| {
+                    crate::native_profile::tally("portal.asked");
+                    invoke(query)
+                },
+                || {
+                    let unchanged = super::READERS.writes() == writes;
+                    if !unchanged {
+                        crate::native_profile::tally("portal.changed");
+                    }
+                    unchanged
+                },
+            );
             continue;
         }
         reader.routes.completed = reader.routes.completed.wrapping_add(1);
@@ -388,6 +404,36 @@ fn dispatch(
         }
         super::record_unimplemented_in(reader, entry);
         return replan_unavailable();
+    }
+}
+
+thread_local! {
+    /// Whether this thread is in a managed portal callback of a route.
+    static IN_CALLBACK: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Marks a thread's managed portal callbacks until dropped.
+struct Callback;
+
+impl Callback {
+    fn enter() -> Self {
+        IN_CALLBACK.with(|inside| inside.set(true));
+        Self
+    }
+}
+
+impl Drop for Callback {
+    fn drop(&mut self) {
+        IN_CALLBACK.with(|inside| inside.set(false));
+    }
+}
+
+/// Counts, with the native profile's stages, each reader acquisition
+/// that may change the world during a portal callback by its source line,
+/// since it makes the next question wait for a new pass.
+pub(super) fn note_reader_lock(at: &'static std::panic::Location<'static>) {
+    if IN_CALLBACK.try_with(Cell::get).unwrap_or(false) {
+        crate::native_profile::tally_at("portal.reader-lock", at);
     }
 }
 
@@ -631,8 +677,11 @@ pub(super) mod tests {
             "Route_Replan",
             |_, calls| {
                 timestamps.push(calls.timestamp);
-                assert_eq!(calls.query(query)?, 1);
-                assert_eq!(calls.query(reverse)?, 3);
+                // A pass that guesses an answer is discarded.
+                let answers = [calls.query(query)?, calls.query(reverse)?];
+                if calls.finished() {
+                    assert_eq!(answers, [1, 3]);
+                }
                 Ok(crate::route_plan::result_with_status(16))
             },
             |request| {
@@ -649,6 +698,102 @@ pub(super) mod tests {
         assert_eq!(seen, [query, reverse]);
         assert_eq!(timestamps, [timestamps[0]; 3]);
         assert_eq!(result, crate::route_plan::result_with_status(16));
+    }
+
+    /// Uses the active reader from the exclusive mount test. A world change
+    /// after a pass, by a thread that waited for the reader during it or by
+    /// the handler itself, ends the batch: the guessed second question is
+    /// never asked unless a new pass asks it again.
+    pub(crate) fn check_batch_stops_on_a_world_change() {
+        const KEY: &str = "R20 batch test";
+        let first = PortalQuery {
+            lot: 6,
+            router: 3,
+            owner: 41,
+            from: 1,
+            to: 2,
+            initially_locked: false,
+        };
+        let second = |edits: usize| PortalQuery {
+            owner: 100 + edits as u64,
+            ..first
+        };
+        let edits = |reader: &Reader| reader.unimplemented.get(KEY).copied().unwrap_or(0);
+        let edit = || {
+            let mut readers = super::super::READERS.lock().unwrap();
+            *readers
+                .active
+                .as_mut()
+                .unwrap()
+                .unimplemented
+                .entry(KEY)
+                .or_default() += 1;
+        };
+        // Answer every question with the pass's own guess, so only a world
+        // change can end a batch.
+        let waiter = RefCell::new(None);
+        let run = |guessed: &RefCell<Vec<(PortalQuery, u32)>>,
+                   reader: &Reader,
+                   calls: &PortalCalls,
+                   wait: bool| {
+            let questions = [first, second(edits(reader))];
+            for question in questions {
+                let answer = calls.query(question)?;
+                guessed.borrow_mut().push((question, answer));
+            }
+            if wait && edits(reader) == 0 {
+                let (started, ready) = std::sync::mpsc::channel();
+                *waiter.borrow_mut() = Some(std::thread::spawn(move || {
+                    started.send(()).unwrap();
+                    edit();
+                }));
+                ready.recv().unwrap();
+                // Let the thread block on the reader this pass holds.
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Ok(crate::route_plan::result_with_status(16))
+        };
+        let answer = |guessed: &RefCell<Vec<(PortalQuery, u32)>>, query| {
+            let guessed = guessed.borrow();
+            let &(_, value) = guessed.iter().rev().find(|(q, _)| *q == query).unwrap();
+            Ok(value)
+        };
+
+        // A writer that waited during the pass changes the world first.
+        let guessed = RefCell::new(Vec::new());
+        let mut seen = Vec::new();
+        let result = dispatch(
+            "Route_Replan",
+            |reader, calls| run(&guessed, reader, calls, true),
+            |query| {
+                if let Some(thread) = waiter.borrow_mut().take() {
+                    thread.join().unwrap();
+                }
+                seen.push(query);
+                answer(&guessed, query)
+            },
+        );
+        assert_eq!(result, crate::route_plan::result_with_status(16));
+        assert_eq!(seen, [first, second(1)]);
+
+        // The handler changes the world itself.
+        let guessed = RefCell::new(Vec::new());
+        let mut seen = Vec::new();
+        let result = dispatch(
+            "Route_Replan",
+            |reader, calls| run(&guessed, reader, calls, false),
+            |query| {
+                if query == first {
+                    edit();
+                }
+                seen.push(query);
+                answer(&guessed, query)
+            },
+        );
+        assert_eq!(result, crate::route_plan::result_with_status(16));
+        assert_eq!(seen, [first, second(2)]);
+        let mut readers = super::super::READERS.lock().unwrap();
+        readers.active.as_mut().unwrap().unimplemented.remove(KEY);
     }
 
     #[test]

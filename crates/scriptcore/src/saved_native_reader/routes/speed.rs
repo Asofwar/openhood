@@ -5,6 +5,9 @@
 //! follower's position, which gives trips across the neighbourhood with the
 //! real goals and filters. A managed portal question is answered with zero,
 //! the answer a failed lock handler gives, so the passes are reproducible.
+//! With `OPENHOOD_ROUTE_LOCKS=state` it is answered with its initial state
+//! instead, as a handler that keeps a door's setting does, so every portal
+//! of a lot asks in turn; `mixed` discourages half the portals.
 
 use std::time::{Duration, Instant};
 
@@ -15,7 +18,12 @@ pub(crate) struct PlanRecord {
     pub(crate) slot: usize,
     pub(crate) start: Option<[f32; 3]>,
     pub(crate) passes: usize,
+    /// The managed questions asked, one per pass after the first before
+    /// they were asked in batches.
+    pub(crate) asked: usize,
     pub(crate) elapsed: Duration,
+    /// The time of the final pass alone, the cost without replays.
+    pub(crate) last: Duration,
     /// Outcome bytes and every field the plan may write, in `Debug` form.
     pub(crate) text: String,
 }
@@ -77,16 +85,20 @@ fn plan_once(
     let previous = route.borrow().snapshot();
     let random = reader.routes.random.borrow().clone();
     let goals = reader.routes.goal_locations.borrow().clone();
-    let mut calls = PortalCalls::new(7);
+    static HISTORY: std::sync::Mutex<LockHistory> = std::sync::Mutex::new(LockHistory::new());
+    let mut calls = PortalCalls::new(7).with_history(&HISTORY);
     let mut passes = 0;
     let started = Instant::now();
+    let mut last;
     let outcome = loop {
         passes += 1;
+        let pass = Instant::now();
         let outcome = run_plan(reader, package, handle, request, &calls);
-        match calls.pending() {
-            Some(query) if passes < 64 => calls.resume(query, Ok(0)),
-            _ => break outcome,
+        last = pass.elapsed();
+        if calls.pending().is_none() || passes == 512 {
+            break outcome;
         }
+        calls.answer(|query| Ok(answer(query)), || true);
     };
     let elapsed = started.elapsed();
     let text = {
@@ -108,8 +120,29 @@ fn plan_once(
             _ => None,
         },
         passes,
+        asked: calls.asked(),
         elapsed,
+        last,
         text,
+    }
+}
+
+/// The managed answer: zero, or by `OPENHOOD_ROUTE_LOCKS` the query's
+/// initial state (`state`), or that state for half the portals and
+/// discouraged for the rest (`mixed`), which defeats most guesses.
+fn answer(query: PortalQuery) -> u32 {
+    use crate::route_search::planner::portal_state::{DISCOURAGED, LOCKED, UNLOCKED};
+    static MODE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let mode = *MODE.get_or_init(|| match std::env::var("OPENHOOD_ROUTE_LOCKS").as_deref() {
+        Ok("state") => Some(false),
+        Ok("mixed") => Some(true),
+        _ => None,
+    });
+    match mode {
+        None => 0,
+        Some(true) if (query.owner ^ u64::from(query.from)) & 1 == 1 => DISCOURAGED,
+        Some(_) if query.initially_locked => LOCKED,
+        Some(_) => UNLOCKED,
     }
 }
 
@@ -121,8 +154,8 @@ fn env_number(name: &str) -> Option<usize> {
 
 /// World edits of the benchmark, read once per test process:
 ///
-/// - `OPENHOOD_ROUTE_LOCKS=1` turns on every lot's portal lock callbacks,
-///   as scripts do for lots with locked doors;
+/// - `OPENHOOD_ROUTE_LOCKS=1` (`state`, `mixed`) turns on every lot's portal lock
+///   callbacks, as scripts do for lots with locked doors;
 /// - `OPENHOOD_ROUTE_HIDE=n` hides the footprints of the `n` objects with
 ///   routing shapes nearest to the followers before the first plan, as if
 ///   they were picked up, so plans meet edited lot geometry;
@@ -149,7 +182,9 @@ impl Edits {
         let Some(routing) = reader.routing.as_mut() else {
             return edits;
         };
-        if std::env::var_os("OPENHOOD_ROUTE_LOCKS").is_some_and(|value| value == "1") {
+        if std::env::var_os("OPENHOOD_ROUTE_LOCKS")
+            .is_some_and(|value| ["1", "state", "mixed"].iter().any(|mode| value == *mode))
+        {
             let lots: Vec<u64> = routing.portal_locks.keys().copied().collect();
             for &lot in &lots {
                 routing.set_portal_lock(lot, true);
