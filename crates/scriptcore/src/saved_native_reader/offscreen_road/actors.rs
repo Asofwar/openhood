@@ -61,6 +61,26 @@ pub(in crate::saved_native_reader) fn blocking_follower(
     result
 }
 
+/// The first other active follower whose body does not have a finite
+/// reach. The bounding test turns away every box centred off the number
+/// line only for a finite reach.
+#[cfg(native_stubs)]
+pub(in crate::saved_native_reader) fn unbounded_follower(
+    reader: &super::super::Reader,
+    subject: u64,
+    ignored: &[u64],
+) -> Result<Option<u64>, Unsupported> {
+    for &id in reader.routes.followers.keys() {
+        if id == subject || ignored.contains(&id) {
+            continue;
+        }
+        if body(reader, id)?.is_some_and(|body| !body.bound_squared.is_finite()) {
+            return Ok(Some(id));
+        }
+    }
+    Ok(None)
+}
+
 impl Actor {
     #[cfg(native_stubs)]
     pub(super) fn read(

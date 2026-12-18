@@ -3,7 +3,7 @@
 
 use super::{
     ground_height, map_tag,
-    offscreen_road::{blocking_follower, slope},
+    offscreen_road::{blocking_follower, slope, unbounded_follower},
     placement::{
         allowance, refuse, trace, PlacementSubject, PlacementTest, Refusal, ALLOW_OFF_LOT, ROUTABLE,
     },
@@ -253,6 +253,32 @@ enum Arrays {
     Automation(*mut c_void),
 }
 
+/// A pose whose X or Z is not a finite number. No lot holds such a point
+/// and every ground sample there reads the off-world height, so the slope
+/// test passes for any outline. The bounding test of a moving body then
+/// rejects the box before its shape is asked.
+fn off_plane(
+    reader: &Reader,
+    subject: u64,
+    options: u32,
+    ignored: &[u64],
+    pose: RoadPlace,
+) -> Result<Option<Refusal>, Unsupported> {
+    let [x, _, z] = pose.position;
+    let detail = |what: &str| format!("object={subject:016X} flags={options:#x} {what}");
+    if (x.is_finite() && z.is_finite()) || !pose.rotation.iter().all(|n| n.is_finite()) {
+        return refuse("pqi_nonfinite", || detail("height or rotation"));
+    }
+    let surface = super::rooms::terrain_surface::Filter::from_options(options).is_some();
+    if options & CHECK_POND != 0 || surface {
+        return refuse("pqi_nonfinite", || detail("pond or surface test"));
+    }
+    if let Some(id) = unbounded_follower(reader, subject, ignored)? {
+        return refuse("pqi_nonfinite", || detail(&format!("follower={id:016X}")));
+    }
+    Ok(None)
+}
+
 unsafe fn evaluate(
     entry: &'static str,
     guid: u64,
@@ -293,7 +319,13 @@ unsafe fn evaluate(
             .ok_or(Unsupported)?;
         pose = Some((position, rotation));
         if !position.iter().chain(&rotation).all(|n| n.is_finite()) {
-            return Err(Unsupported);
+            return off_plane(
+                reader,
+                guid,
+                options,
+                ignored.as_deref().unwrap_or_default(),
+                RoadPlace { position, rotation },
+            );
         }
         let package = crate::save_resource_scope::active_package()
             .map_err(|_| Unsupported)?

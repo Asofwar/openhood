@@ -2,7 +2,7 @@
 
 mod actors;
 #[cfg(native_stubs)]
-pub(super) use actors::blocking_follower;
+pub(super) use actors::{blocking_follower, unbounded_follower};
 pub(super) mod slope;
 
 #[cfg(test)]

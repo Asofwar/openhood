@@ -494,8 +494,9 @@ impl Reader {
             let mut add = |item: IndexItem| {
                 let reach = item.bound_squared.sqrt();
                 let Some(node) = index_node(item.center, reach) else {
-                    // The index placement is unknown, so the record may occlude.
-                    scene.unknown.push((owner, lot, level, item.center, reach));
+                    // The index refuses the record, and rays only walk the
+                    // index. A model without geometry is one: its empty box
+                    // makes the reach infinite.
                     return;
                 };
                 indexed.push((
@@ -1400,6 +1401,43 @@ mod tests {
                 assert_eq!(scene.refusal(), Some(("unknown body", 77)));
             }
             assert!(scene.buildings.borrow().unshaped.contains(&77));
+        });
+    }
+
+    #[test]
+    fn a_body_the_index_cannot_hold_stops_no_ray() {
+        // A model without geometry has an empty box, from the largest float
+        // down to its negative, so its body reaches infinitely far. The
+        // second model stands below the index. The index takes neither, and
+        // rays only walk the index.
+        let proxy = |instance| Tgi {
+            type_id: types::VPXY,
+            group: 1,
+            instance,
+        };
+        let empty = proxy(0x39_0001);
+        sight::bridge::remember_bounds(empty, [[f32::MAX; 3], [-f32::MAX; 3]]);
+        let mut jig = bridge_tests::object(77, [35., 2., 30.], false);
+        jig.visual = Some(empty);
+        let mut buried = bridge_tests::object(78, [36., -20., 30.], false);
+        buried.visual = Some(proxy(0));
+        let mut chair = bridge_tests::object(79, [38., 2., 30.], false);
+        chair.visual = Some(proxy(0));
+        bridge_tests::mounted(vec![jig, buried, chair], &[], |_| {
+            let readers = READERS.lock().unwrap();
+            let reader = readers.active.as_ref().unwrap();
+            let reach = reader.shape_for_ray(77).unwrap().unwrap().bound_squared;
+            assert_eq!(reach, f32::INFINITY);
+            let mut scene = reader.scene_for(SIGHT);
+            let held: Vec<u64> = scene.records.iter().map(|record| record.owner).collect();
+            assert_eq!(held, [79]);
+            assert!(scene.unknown.is_empty());
+            scene.begin_query();
+            let hit = scene
+                .cast(reader, [30., 2.5, 30.], [40., 2.5, 30.], None)
+                .unwrap();
+            assert_eq!(hit.map(|hit| hit.guid), Some(79));
+            assert_eq!(scene.refusal(), None);
         });
     }
 
