@@ -343,6 +343,7 @@ pub(in crate::saved_native_reader) fn clear_at(
             routable: false,
             off_lot: false,
             temporary: false,
+            height: 0.,
             ignored: &[],
         };
         let mut hits = Vec::new();
@@ -468,6 +469,7 @@ fn inspect(first: u64, second: u64, m: [f32; 16]) -> Option<Decision> {
             routable: false,
             off_lot: false,
             temporary: false,
+            height: 0.,
             ignored: &[],
         };
         let target = if b.spatial.sim {

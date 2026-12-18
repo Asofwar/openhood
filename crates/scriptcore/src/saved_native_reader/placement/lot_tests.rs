@@ -519,6 +519,7 @@ fn placement_tests_the_whole_outline_and_only_ignores_named_obstacles() {
                     routable: false,
                     off_lot: false,
                     temporary: false,
+                    height: 0.,
                     ignored,
                 },
             )

@@ -50,6 +50,8 @@ pub(super) struct OwnAreas {
     pub(super) areas: Vec<OwnArea>,
     /// Whether the Model component has a box; `None` when it is unreadable.
     pub(super) model: Option<bool>,
+    /// Bottom and top of the model box, when it is readable.
+    pub(super) heights: Option<[f32; 2]>,
     /// Catalog room flag that exempts the subject from the height check.
     pub(super) clearance_exempt: bool,
     /// The subject's Script component allows a managed overlap exception.
@@ -343,7 +345,7 @@ impl OwnAreas {
             }
         }
         if !(hit & 0x10 != 0 || self.clearance_exempt || self.model == Some(false)) {
-            verdict.unknown("area_clearance", || detail("roof and storey height"));
+            self.clearance(verdict, check)?;
         }
         if hit & 0x40 == 0 {
             match self.model {
@@ -367,6 +369,52 @@ impl OwnAreas {
                     verdict.unknown("area_pool_table", || detail(&format!("tile={tile:?}")));
                     break;
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// Free height over the four corners of the area's box at the
+    /// subject's level. A roof item over a corner fails only when its top
+    /// lies 0.1 m inside the model's height range, so a model lower than
+    /// 0.2 m is never stopped by a roof and needs no roof data.
+    fn clearance(&self, verdict: &mut Verdict, check: &AreaTest) -> Result<(), Unsupported> {
+        let detail = |what: &str| check.detail(self.owner, what);
+        let Some([bottom, top]) = self.heights else {
+            verdict.unknown("area_clearance", || detail("model bounds"));
+            return Ok(());
+        };
+        let [low, high] = [bottom, top].map(|y| check.test.height + y);
+        // Rounding of the floor sum is kept off the boundary.
+        if high - low >= 0.2 - 1e-4 {
+            verdict.unknown("area_clearance", || {
+                detail(&format!("roof range={low}..{high}"))
+            });
+            return Ok(());
+        }
+        let lot = check.lot;
+        let level = check.at.wrapping_sub(check.area.offset);
+        let [left, top_z, right, bottom_z] = bounds(&check.shape).ok_or(Unsupported)?;
+        let [_, highest] = lot.level_range();
+        for [x, z] in [
+            [left, top_z],
+            [left, bottom_z],
+            [right, bottom_z],
+            [right, top_z],
+        ] {
+            let point = LotPoint { x, y: 0., z };
+            let tile = [x.floor() as i32, z.floor() as i32];
+            let corner = Corner {
+                level,
+                highest,
+                pool: matches!(lot.foundation_kind(tile, level)?, Some(3 | 6)),
+                inside: lot.contains(point),
+            };
+            if !corner_clearance(&corner, high, |at| lot.floor_at(point, at, false))? {
+                verdict.unknown("area_clearance", || {
+                    detail(&format!("corner=[{x}, {z}] height={high}"))
+                });
+                break;
             }
         }
         Ok(())
@@ -505,6 +553,60 @@ fn other_object(reader: &Reader, id: u64) -> Result<Other, Unsupported> {
     })
 }
 
+/// What the lot says under one corner for the height check.
+struct Corner {
+    /// The subject's level.
+    level: i32,
+    /// The lot's top level.
+    highest: i32,
+    /// The tile under the corner has a pool foundation (kind 3 or 6).
+    pool: bool,
+    /// The corner lies on the lot.
+    inside: bool,
+}
+
+/// The original's free-height test at one corner of an area's box, outside
+/// any roof: `high` is the subject's height above its floor plus the top of
+/// its model box, `floor` the floor height of a level. Every failure of
+/// the original needs the sector kind or the floor-above query, which are
+/// not mapped to saved data, so `false` means only that the corner is not
+/// answered.
+fn corner_clearance(
+    corner: &Corner,
+    high: f32,
+    floor: impl Fn(i32) -> Result<f32, Unsupported>,
+) -> Result<bool, Unsupported> {
+    if corner.pool || !corner.inside {
+        return Ok(true);
+    }
+    let level = corner.level;
+    if level != 0 && high < 3. {
+        // A low model passes before the sector kind is read.
+        return Ok(high < 1.125);
+    }
+    let storeys = match level {
+        0.. => (f64::from(high * (1. / 3.)).ceil() as i32).clamp(1, 3),
+        -1 => 1,
+        _ => return Ok(false),
+    };
+    let base = floor(level)?;
+    for i in 1..=storeys {
+        let above = level + i;
+        if above > corner.highest {
+            return Ok(true);
+        }
+        let taller = if level < 0 {
+            high > i as f32 * 3.
+        } else {
+            high > floor(above)? - base
+        };
+        if taller {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -544,6 +646,45 @@ mod tests {
         assert_eq!(surface_passes(GROUND, 0, false, &pool), Some(false));
         assert_eq!(surface_passes(GROUND, 1, false, &dry), Some(false));
         assert_eq!(surface_passes(GROUND, 0, true, &dry), None);
+    }
+
+    #[test]
+    fn a_low_model_clears_every_storey_outside_roofs() {
+        let floors = |level: i32| Ok(level as f32 * 3.);
+        let at = |level, highest| Corner {
+            level,
+            highest,
+            pool: false,
+            inside: true,
+        };
+        // Ground floor with a storey above: the storey is three metres up.
+        assert_eq!(corner_clearance(&at(0, 2), 0., floors), Ok(true));
+        assert_eq!(corner_clearance(&at(0, 2), 2.9, floors), Ok(true));
+        // Taller than the storey: the floor-above query decides.
+        assert_eq!(corner_clearance(&at(0, 2), 3.5, floors), Ok(false));
+        // Nothing above the top storey.
+        assert_eq!(corner_clearance(&at(2, 2), 5., floors), Ok(true));
+        // An upper storey below 1.125 m passes without the sector kind.
+        assert_eq!(corner_clearance(&at(1, 2), 1., floors), Ok(true));
+        assert_eq!(corner_clearance(&at(1, 2), 2., floors), Ok(false));
+        // A pool tile or a corner off the lot passes at once.
+        let pool = Corner {
+            pool: true,
+            ..at(0, 2)
+        };
+        assert_eq!(corner_clearance(&pool, 9., floors), Ok(true));
+        let off = Corner {
+            inside: false,
+            ..at(0, 2)
+        };
+        assert_eq!(corner_clearance(&off, 9., floors), Ok(true));
+        // Below ground the same sector rule applies under three metres;
+        // from there one storey up is checked only above three metres.
+        assert_eq!(corner_clearance(&at(-1, 2), 1., floors), Ok(true));
+        assert_eq!(corner_clearance(&at(-1, 2), 3., floors), Ok(true));
+        assert_eq!(corner_clearance(&at(-1, 2), 4., floors), Ok(false));
+        assert_eq!(corner_clearance(&at(-2, 2), 0., floors), Ok(true));
+        assert_eq!(corner_clearance(&at(-2, 2), 3.5, floors), Ok(false));
     }
 
     #[test]

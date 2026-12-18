@@ -123,6 +123,7 @@ fn refusal(
             routable: options & ROUTABLE != 0,
             off_lot: options & ALLOW_OFF_LOT != 0,
             temporary: options & TEMPORARY != 0,
+            height: pose.position[1] - lot.floor_at(point, level, false)?,
             ignored,
         };
         let subject = PlacementSubject::new(reader, object.guid, level)?;

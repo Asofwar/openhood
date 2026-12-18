@@ -347,6 +347,7 @@ impl Placement {
                     routable,
                     off_lot: request.flags & ALLOW_OFF_LOT != 0,
                     temporary: request.flags & ALTERNATE_AREAS != 0,
+                    height: 0.,
                     ignored: &request.lot.ignored,
                 };
                 let placed = self.subject.can_place(&world, test);
