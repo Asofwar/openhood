@@ -209,10 +209,11 @@ impl SavedWorldRouting {
             return false;
         };
         self.outlines.insert(key, outline.clone());
-        self.base_outlines.insert(key, outline);
         if !self.refresh_world_owner(owner) {
             return false;
         }
+        // The base changes only with a registered outline, as its pose does.
+        self.base_outlines.insert(key, outline);
         self.stale_shapes.remove(&owner);
         true
     }

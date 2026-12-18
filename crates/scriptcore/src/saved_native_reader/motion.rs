@@ -256,8 +256,11 @@ fn rigid_step(
     let [a, _, b] = before.x_axis();
     let [c, _, d] = before.z_axis();
     let determinant = a * d - b * c;
-    // A nearly edge-on projection would magnify the outline's rounding.
-    let scale = (a * a + b * b).sqrt() * (c * c + d * d).sqrt();
+    // A nearly edge-on projection would magnify the outline's rounding. For
+    // unit axes the determinant is the vertical part of the up axis, so it
+    // is compared with the squared length of the longer projected axis;
+    // the angle between the projected axes alone misses foreshortening.
+    let scale = (a * a + b * b).max(c * c + d * d);
     if !determinant.is_finite() || determinant.abs() < 1e-3 * scale || scale == 0. {
         return None;
     }
@@ -548,6 +551,33 @@ mod tests {
         assert!(facing([0.; 3]).is_none());
         assert!(facing([0., 1., 0.]).is_none());
         assert!(facing([f32::NAN, 0., 1.]).is_none());
+    }
+
+    #[cfg(native_stubs)]
+    #[test]
+    fn a_nearly_edge_on_base_pose_is_singular() -> anyhow::Result<()> {
+        use super::super::*;
+        use super::rigid_step;
+        // Turned by `angle` about the local X axis.
+        let tilted = |guid, angle: f32| {
+            let mut object = body(guid, [3., 0., 4.]);
+            let (s, c) = (angle / 2.).sin_cos();
+            object.transform.as_mut().unwrap().rotation = [s, 0., 0., c];
+            object
+        };
+        let world = NativeObjects::from_saved([
+            tilted(1, 1.5701),
+            tilted(2, std::f32::consts::FRAC_PI_2),
+            tilted(3, 1.5),
+            tilted(4, 0.),
+        ])?;
+        let at = |guid| world.world_pose(guid).unwrap();
+        assert!(rigid_step(at(1), at(4)).is_none());
+        assert!(rigid_step(at(2), at(4)).is_none());
+        assert!(rigid_step(at(3), at(4)).is_some());
+        // An edge-on new pose only collapses the projection.
+        assert!(rigid_step(at(4), at(2)).is_some());
+        Ok(())
     }
 
     #[cfg(native_stubs)]
