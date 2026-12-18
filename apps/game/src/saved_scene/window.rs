@@ -661,17 +661,28 @@ impl LiveWindow {
             let served = server.serve(driver, &surface, native_profile);
             // A panic of the window thread ends the window, never the process.
             let closed = window.join().ok();
-            match AfterWindow::decide(closed.as_ref(), loss.is_lost(), target) {
-                AfterWindow::Done => closed.context("the live window thread panicked")?,
+            let (lost, panicked) = (loss.is_lost(), closed.is_none());
+            match AfterWindow::decide(closed.as_ref(), lost, target) {
+                // A step failure that the window did not report is still one.
+                AfterWindow::Done => closed
+                    .context("the live window thread panicked")?
+                    .and_then(|ticks| served.map(|_| ticks)),
                 AfterWindow::Continue => {
                     let (ticks, limit) = (served?, target.unwrap_or(0));
-                    eprintln!("LIVE_WINDOW_LOST ticks={ticks} target={limit} continue=headless");
+                    let line = format!(
+                        "LIVE_WINDOW_LOST device_lost={lost} panicked={panicked} ticks={ticks} target={limit} continue=headless"
+                    );
+                    eprintln!("{line}");
+                    println!("BOOT_STAGE\t{line}");
                     step::finish_without_window(driver, &surface, native_profile, ticks, limit)
                 }
-                AfterWindow::Fail if closed.is_some() => {
+                AfterWindow::Fail => {
+                    served?;
+                    if panicked {
+                        anyhow::bail!("the live window thread panicked")
+                    }
                     anyhow::bail!("the GPU device was lost and the live window closed")
                 }
-                AfterWindow::Fail => anyhow::bail!("the live window thread panicked"),
             }
         });
         (surface.set_display)(super::FRAME_SIZE[0], super::FRAME_SIZE[1], 0, 0);

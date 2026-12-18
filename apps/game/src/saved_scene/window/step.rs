@@ -104,8 +104,8 @@ impl Server {
     /// Runs requests on the calling thread until the window drops its link.
     ///
     /// Returns the ticks of the last successful step, or zero before the
-    /// first. A step whose result the window no longer took is returned
-    /// here instead, so its failure is not lost with the window.
+    /// first. A failed step ends the service and is returned here whether or
+    /// not the window still reads its copy, so a dying window cannot lose it.
     pub(super) fn serve(
         self,
         driver: &mut dyn WindowDriver,
@@ -120,12 +120,17 @@ impl Server {
                     let _ = done.send(());
                 }
                 Request::Step { speed, follow } => {
-                    let result = step(driver, surface, speed, follow, profile);
-                    if let Ok(done) = &result {
-                        ticks = done.ticks;
-                    }
-                    if let Err(mpsc::SendError(result)) = self.completed.send(result) {
-                        return result.map(|done| done.ticks);
+                    match step(driver, surface, speed, follow, profile) {
+                        Ok(done) => {
+                            ticks = done.ticks;
+                            if self.completed.send(Ok(done)).is_err() {
+                                break;
+                            }
+                        }
+                        Err(error) => {
+                            let _ = self.completed.send(Err(anyhow::anyhow!("{error:#}")));
+                            return Err(error);
+                        }
                     }
                 }
             }
@@ -315,8 +320,9 @@ mod tests {
                     }
                 }
             });
-            // The window took the failure, so the server reports no ticks.
-            assert_eq!(server.serve(&mut driver, &surface, None).unwrap(), 0);
+            // The server keeps the failure even though the window took a copy.
+            let served = server.serve(&mut driver, &surface, None).unwrap_err();
+            assert!(format!("{served:#}").contains("No completed rendered frame"));
             window.join().unwrap()
         });
         assert!(format!("{error:#}").contains("No completed rendered frame"));
@@ -390,15 +396,17 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_step_the_window_never_took_is_returned_by_the_server() {
+    fn a_failed_step_is_returned_by_the_server_while_the_window_ignores_it() {
         let surface = Surface::new(7, no_display);
         let (mut link, server) = pair();
         let mut driver = slow(Duration::from_millis(20));
         driver.fail = true;
         link.launch(-1, false).unwrap();
-        drop(link);
+        // A window that is closing or unwinding still holds its link but no
+        // longer polls it: the failure must not stay unread in the channel.
         let error = server.serve(&mut driver, &surface, None).unwrap_err();
         assert!(format!("{error:#}").contains("No completed rendered frame"));
+        assert!(link.in_flight());
     }
 
     #[test]
