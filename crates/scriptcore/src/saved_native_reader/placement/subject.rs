@@ -72,10 +72,19 @@ impl PlacementSubject {
             .and_then(|h| reader.world.get(h))
             .ok_or(Unsupported)?;
         ordinary_subject(subject, level)?;
-        if has_placement_area(reader, subject)? {
+        let areas = placement_areas(reader, subject)?;
+        if !areas.is_empty() {
+            // The original tests each own area against floor sectors, other
+            // objects, walls and routing. Those rules are not implemented.
             return refuse("subject_area", || {
+                let areas = areas
+                    .iter()
+                    .map(|[name, hit, surface]| format!("{name:08X}/{hit:#x}/{surface:#x}"))
+                    .collect::<Vec<_>>()
+                    .join(",");
                 format!(
-                    "object={owner:016X} level={level} sim={}",
+                    "object={owner:016X} catalog={:?} level={level} sim={} areas={areas}",
+                    subject.catalog.map(|key| key.instance),
                     subject.spatial.sim
                 )
             });
@@ -95,6 +104,25 @@ impl PlacementSubject {
         test: PlacementTest<'_>,
     ) -> Result<bool, Unsupported> {
         Ok(self.refusal(world, test)?.is_none())
+    }
+
+    /// A Sim octagon can cross the lot rectangle while its centre stays
+    /// inside. A model without placement areas has no outline to test.
+    /// Earlier centre and level refusals take precedence.
+    pub(in crate::saved_native_reader) fn leaves_lot(
+        &self,
+        world: &SavedSearchWorld<'_>,
+        test: PlacementTest<'_>,
+    ) -> Result<bool, Unsupported> {
+        let lot = world.lot(test.lot).ok_or(Unsupported)?;
+        let [x, z] = test.local;
+        if !self.sim_outline
+            || !lot.contains(LotPoint { x, y: 0., z })
+            || lot.layer(self.level).is_none()
+        {
+            return Ok(false);
+        }
+        Ok(!inside(lot, &test.outline())?)
     }
 
     pub(in crate::saved_native_reader) fn refusal(
@@ -159,15 +187,7 @@ pub(in crate::saved_native_reader) fn support_failure(
 ) -> Result<Option<Refusal>, Unsupported> {
     let limits = bounds(shape).ok_or(Unsupported)?;
     let [left, top, right, bottom] = limits;
-    if !lot.contains(LotPoint {
-        x: left,
-        y: 0.,
-        z: top,
-    }) || !lot.contains(LotPoint {
-        x: right,
-        y: 0.,
-        z: bottom,
-    }) {
+    if !inside(lot, shape)? {
         return Ok(Some(Refusal::Outside));
     }
     for i in left.floor() as i32..right.ceil() as i32 {
@@ -195,24 +215,41 @@ pub(in crate::saved_native_reader) fn support_failure(
     Ok(None)
 }
 
+/// Both corners of the outline's bounding box lie within the lot, edges included.
+fn inside(lot: &LotView, shape: &[[f32; 2]]) -> Result<bool, Unsupported> {
+    let [left, top, right, bottom] = bounds(shape).ok_or(Unsupported)?;
+    Ok(lot.contains(LotPoint {
+        x: left,
+        y: 0.,
+        z: top,
+    }) && lot.contains(LotPoint {
+        x: right,
+        y: 0.,
+        z: bottom,
+    }))
+}
+
 /// A missing component and a resolved component with no enabled placement
 /// areas both select the fallback. A missing component record is ambiguous.
-fn has_placement_area(reader: &Reader, subject: &NativeObjectState) -> Result<bool, Unsupported> {
+fn placement_areas(
+    reader: &Reader,
+    subject: &NativeObjectState,
+) -> Result<Vec<[u32; 3]>, Unsupported> {
     let fail = |state: &str| {
         refuse("subject_footprint", || {
             format!("object={:016X} state={state}", subject.guid)
         })
     };
     let resolved = match reader.footprints.get(&subject.guid) {
-        None if !subject.spatial.footprint => return Ok(false),
+        None if !subject.spatial.footprint => return Ok(Vec::new()),
         None => return fail("missing"),
         Some(ObjectFootprint::Unavailable) => return fail("unavailable"),
         Some(ObjectFootprint::Saved(state)) => footprints::load(state.clone()),
         Some(ObjectFootprint::Created(keys, _)) => footprints::load_created(*keys),
-        Some(ObjectFootprint::Loaded(state)) => return Ok(state.has_placement_area()),
+        Some(ObjectFootprint::Loaded(state)) => return Ok(state.active_placement_areas()),
     };
     match resolved {
-        Ok(Some(state)) => Ok(state.has_placement_area()),
+        Ok(Some(state)) => Ok(state.active_placement_areas()),
         Ok(None) => fail("unresolved"),
         Err(_) => fail("unreadable"),
     }

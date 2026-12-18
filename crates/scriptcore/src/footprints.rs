@@ -256,6 +256,19 @@ impl FootprintState {
             .any(|list| list.states.iter().any(|flags| flags & REQUIRED == REQUIRED))
     }
 
+    /// Name, intersection mask and surface mask of every enabled placement
+    /// area in list order. Placement traces name the areas they refuse.
+    #[cfg(native_stubs)]
+    pub(crate) fn active_placement_areas(&self) -> Vec<[u32; 3]> {
+        const REQUIRED: u32 = AREA_ENABLED | 1;
+        self.lists
+            .iter()
+            .flat_map(|list| list.names.iter().zip(&list.states).zip(&list.shapes))
+            .filter(|((_, &flags), _)| flags & REQUIRED == REQUIRED)
+            .map(|((&name, _), shape)| [name, shape.intersection, shape.surface_type])
+            .collect()
+    }
+
     /// Slope exemptions apply only when at least one active placement
     /// area exists and every such area has the requested surface flag.
     pub(crate) fn all_placement_surfaces(&self, mask: u32) -> bool {
@@ -475,6 +488,24 @@ mod tests {
         assert!(!state.allows_floor_removal(None));
         assert!(state.allows_floor_removal(Some(0)));
         assert!(!state.allows_floor_removal(Some(-1)));
+    }
+
+    #[cfg(native_stubs)]
+    #[test]
+    fn active_placement_areas_list_only_enabled_placement_areas_with_their_masks() {
+        let mut jig = area(0x0583_6EF7, 5);
+        (jig.intersection, jig.surface_type) = (8, 0x40);
+        let mut route = area(2, 6);
+        route.surface_type = 3;
+        let primary = resource(vec![jig, route, area(4, 1), area(3, 5)], vec![]);
+        let mut state = FootprintState::created([None; 2], [Some(&primary), None]).unwrap();
+        assert_eq!(
+            state.active_placement_areas(),
+            [[0x0583_6EF7, 8, 0x40], [3, 0, 0]]
+        );
+        assert!(state.enable(0x0583_6EF7, false));
+        assert_eq!(state.active_placement_areas(), [[3, 0, 0]]);
+        assert!(state.has_placement_area());
     }
 
     #[test]

@@ -4,7 +4,8 @@ use super::{
     depth,
     lot::{facings, LotSearch, Rooms},
     mounted::{angle_step, draw_facing, material, model_bounds, Request},
-    refuse, PlacementSubject, PlacementTest, Unsupported, BRIDGES, ROUTABLE, SIDEWALKS, STREETS,
+    refuse, PlacementSubject, PlacementTest, Unsupported, ALLOW_OFF_LOT, BRIDGES, ROUTABLE,
+    SIDEWALKS, STREETS,
 };
 use crate::{
     route_search::{
@@ -27,6 +28,8 @@ mod tests;
 const CHECK_TILE: u32 = 4;
 const ALTERNATE_AREAS: u32 = 0x40;
 const MATERIAL: u32 = 0x800 | 0x1000 | 0x2_0000;
+// AllowOffLot only exempts an outline from the lot bounds. A Sim octagon at
+// a tile centre stays inside, and an area-free model has no outline.
 const LOT_FLAGS: u32 = 2
     | CHECK_TILE
     | 8
@@ -35,6 +38,7 @@ const LOT_FLAGS: u32 = 2
     | STREETS
     | SIDEWALKS
     | BRIDGES
+    | ALLOW_OFF_LOT
     | 0x8_0000
     | MATERIAL
     | depth::OCEAN

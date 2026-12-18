@@ -36,6 +36,9 @@ const DIRECTIONS: [[i32; 2]; 8] = [
 ];
 
 pub(super) const ROUTABLE: u32 = 0x10;
+/// Lets a placement outline extend past the lot rectangle. See WorldPlacementPQI.md.
+#[cfg(native_stubs)]
+pub(super) const ALLOW_OFF_LOT: u32 = 0x4_0000;
 
 /// Name an unanswered placement under `OPENHOOD_QUERY_TRACE`.
 #[cfg(native_stubs)]
