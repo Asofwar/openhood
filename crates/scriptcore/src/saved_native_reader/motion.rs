@@ -115,6 +115,8 @@ fn pose_changed(reader: &mut Reader, guid: u64, before: Option<NativeWorldPose>)
 pub(super) struct ShapePose {
     pub(super) saved: NativeWorldPose,
     pub(super) registered: NativeWorldPose,
+    /// Where the base outline that a move projects anew was built.
+    pub(super) base: NativeWorldPose,
 }
 
 #[cfg(native_stubs)]
@@ -123,6 +125,7 @@ impl ShapePose {
         Self {
             saved: pose,
             registered: pose,
+            base: pose,
         }
     }
 }
@@ -142,6 +145,13 @@ pub(super) fn carry_shapes(reader: &mut Reader, guid: u64) {
     if after == Some(poses.registered) {
         return;
     }
+    let before = poses.registered;
+    let level = reader
+        .world
+        .handle_for_guid(guid)
+        .and_then(|handle| reader.world.get(handle)?.location)
+        .map(|location| location.level);
+    let lot = reader.locations.get(&guid).map(|placed| placed.lot);
     let carried = if let Some(exterior) = routing.blockers.exterior_info(guid) {
         let state = match reader.footprints.get(&guid) {
             Some(super::footprints::ObjectFootprint::Loaded(state)) => Some(state),
@@ -155,29 +165,76 @@ pub(super) fn carry_shapes(reader: &mut Reader, guid: u64) {
         match (state, after) {
             (Some(state), Some(pose)) => super::footprints::register_moved_exterior(
                 routing, guid, exterior, state, pose, copies,
-            ),
-            _ => false,
+            )
+            .then_some(())
+            .ok_or("exterior_register"),
+            (None, _) => Err("exterior_unloaded"),
+            (_, None) => Err("no_pose"),
         }
     } else {
-        let level = reader
-            .world
-            .handle_for_guid(guid)
-            .and_then(|handle| reader.world.get(handle)?.location)
-            .map(|location| location.level);
-        let lot = reader.locations.get(&guid).map(|placed| placed.lot);
-        let before = poses.registered;
-        match (after, lot.zip(level)) {
-            (Some(after), Some(location)) if upright(&before) && upright(&after) => {
-                rigid_step(before, after)
-                    .is_some_and(|step| routing.move_owner_outline(guid, location, step))
-            }
-            _ => false,
+        match (after, lot, level) {
+            (None, ..) => Err("no_pose"),
+            (_, None, _) => Err("no_lot"),
+            (_, _, None) => Err("no_level"),
+            // The original projects the footprint through the whole
+            // transform, so a tilted pose needs no special case.
+            (Some(after), Some(lot), Some(level)) => rigid_step(poses.base, after)
+                .ok_or("singular")
+                .and_then(|step| routing.move_owner_outline(guid, (lot, level), step)),
         }
     };
-    match after {
-        Some(after) if carried => poses.registered = after,
-        _ => routing.mark_shapes_stale(guid),
+    match (after, carried) {
+        (Some(after), Ok(())) => poses.registered = after,
+        (_, carried) => {
+            if let Err(cause) = carried {
+                trace_carry_refused(guid, cause, before, after, lot, level);
+            }
+            routing.mark_shapes_stale(guid);
+        }
     }
+}
+
+/// `OPENHOOD_ROUTE_TRACE` names why a moved owner's shapes were not carried.
+#[cfg(native_stubs)]
+fn trace_carry_refused(
+    guid: u64,
+    cause: &str,
+    before: NativeWorldPose,
+    after: Option<NativeWorldPose>,
+    lot: Option<u64>,
+    level: Option<i32>,
+) {
+    if std::env::var_os("OPENHOOD_ROUTE_TRACE").is_some() {
+        eprintln!(
+            "{}",
+            carry_refused_line(guid, cause, before, after, lot, level)
+        );
+    }
+}
+
+#[cfg(native_stubs)]
+pub(super) fn carry_refused_line(
+    guid: u64,
+    cause: &str,
+    before: NativeWorldPose,
+    after: Option<NativeWorldPose>,
+    lot: Option<u64>,
+    level: Option<i32>,
+) -> String {
+    let pose = |pose: Option<NativeWorldPose>| {
+        pose.map_or("none".to_owned(), |p| {
+            let [x, y, z] = p.position;
+            let [ux, uy, uz] = p.up;
+            format!("{x},{y},{z}/up:{ux},{uy},{uz}")
+        })
+    };
+    format!(
+        "ROUTE_NOTE stage=carry carry_refused={guid:016X} cause={cause} before={} after={} lot={} level={}",
+        pose(Some(before)),
+        pose(after),
+        lot.map_or("none".to_owned(), |lot| format!("{lot:016X}")),
+        level.map_or("none".to_owned(), |level| level.to_string()),
+    )
 }
 
 /// The pose keeps its local Y axis vertical.
@@ -187,8 +244,10 @@ pub(super) fn upright(pose: &NativeWorldPose) -> bool {
     x.abs() < 1e-4 && (y - 1.0).abs() < 1e-4 && z.abs() < 1e-4
 }
 
-/// Maps a world XZ point attached to an upright object at `before` to the
-/// same object-local point at `after`.
+/// Maps a world XZ point of a footprint at `before` to the same footprint
+/// point at `after`. A footprint point (x, 0, z) is registered at the X and
+/// Z of its image through the whole transform, so the XZ parts of the X and
+/// Z axes are inverted at `before`; `None` when they are (nearly) singular.
 #[cfg(native_stubs)]
 fn rigid_step(
     before: NativeWorldPose,
@@ -197,7 +256,12 @@ fn rigid_step(
     let [a, _, b] = before.x_axis();
     let [c, _, d] = before.z_axis();
     let determinant = a * d - b * c;
-    if determinant == 0. || !determinant.is_finite() {
+    // A nearly edge-on projection would magnify the outline's rounding. For
+    // unit axes the determinant is the vertical part of the up axis, so it
+    // is compared with the squared length of the longer projected axis;
+    // the angle between the projected axes alone misses foreshortening.
+    let scale = (a * a + b * b).max(c * c + d * d);
+    if !determinant.is_finite() || determinant.abs() < 1e-3 * scale || scale == 0. {
         return None;
     }
     let [ox, _, oz] = before.position;
@@ -487,6 +551,33 @@ mod tests {
         assert!(facing([0.; 3]).is_none());
         assert!(facing([0., 1., 0.]).is_none());
         assert!(facing([f32::NAN, 0., 1.]).is_none());
+    }
+
+    #[cfg(native_stubs)]
+    #[test]
+    fn a_nearly_edge_on_base_pose_is_singular() -> anyhow::Result<()> {
+        use super::super::*;
+        use super::rigid_step;
+        // Turned by `angle` about the local X axis.
+        let tilted = |guid, angle: f32| {
+            let mut object = body(guid, [3., 0., 4.]);
+            let (s, c) = (angle / 2.).sin_cos();
+            object.transform.as_mut().unwrap().rotation = [s, 0., 0., c];
+            object
+        };
+        let world = NativeObjects::from_saved([
+            tilted(1, 1.5701),
+            tilted(2, std::f32::consts::FRAC_PI_2),
+            tilted(3, 1.5),
+            tilted(4, 0.),
+        ])?;
+        let at = |guid| world.world_pose(guid).unwrap();
+        assert!(rigid_step(at(1), at(4)).is_none());
+        assert!(rigid_step(at(2), at(4)).is_none());
+        assert!(rigid_step(at(3), at(4)).is_some());
+        // An edge-on new pose only collapses the projection.
+        assert!(rigid_step(at(4), at(2)).is_some());
+        Ok(())
     }
 
     #[cfg(native_stubs)]

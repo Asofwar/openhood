@@ -28,14 +28,52 @@ use super::{
 };
 use crate::{route_plan::Unsupported, saved_world_routing::SavedWorldRouting};
 
+#[cfg(native_stubs)]
+use super::planner::world_blockers::SegmentRefusal;
+
 #[cfg(test)]
 mod tests;
+
+/// Append the `segment_refused` field once per trace.
+#[cfg(native_stubs)]
+fn write_segment_refused(
+    trace: &mut String,
+    cause: SegmentRefusal,
+    from: [f32; 2],
+    to: [f32; 2],
+    water: bool,
+) {
+    use std::fmt::Write;
+    if trace.contains(" segment_refused=") {
+        return;
+    }
+    let _ = write!(
+        trace,
+        " segment_refused={cause},from:{},{},to:{},{},water:{water}",
+        from[0], from[1], to[0], to[1]
+    );
+}
 
 fn edge_key([tile, node]: Waypoint) -> u32 {
     (u32::from(tile) << 16) | u32::from(node)
 }
 
 impl SavedSearchWorld<'_> {
+    /// `OPENHOOD_ROUTE_TRACE` names the cause of the first refused world
+    /// segment query of a plan.
+    #[cfg(native_stubs)]
+    fn trace_segment_refused(
+        &self,
+        cause: SegmentRefusal,
+        from: [f32; 2],
+        to: [f32; 2],
+        water: bool,
+    ) {
+        if let Some(trace) = &self.plan_trace {
+            write_segment_refused(&mut trace.borrow_mut(), cause, from, to, water);
+        }
+    }
+
     pub(super) fn mounted_routing(&self) -> Result<&SavedWorldRouting, Unsupported> {
         self.routing.ok_or(Unsupported)
     }
@@ -356,14 +394,28 @@ impl PathWorld for SavedSearchWorld<'_> {
         water: bool,
     ) -> Result<bool, Unsupported> {
         self.trace_stage("path.segment");
-        self.mounted_routing()?.blockers.segment_blocked(
-            from,
-            to,
-            params,
-            water,
-            &self.filter.ignored,
-            |[x, z]| Ok(self.terrain_height(x, z, 0)? > self.water_height()),
-        )
+        let blockers = &self.mounted_routing()?.blockers;
+        let failed_height = std::cell::Cell::new(None);
+        let answer =
+            blockers.segment_blocked(from, to, params, water, &self.filter.ignored, |[x, z]| {
+                let height = self.terrain_height(x, z, 0);
+                if height.is_err() {
+                    failed_height.set(Some([x, z]));
+                }
+                Ok(height? > self.water_height())
+            });
+        #[cfg(native_stubs)]
+        if answer.is_err() {
+            let cause = blockers.segment_refusal(
+                from,
+                to,
+                params,
+                &self.filter.ignored,
+                failed_height.get(),
+            );
+            self.trace_segment_refused(cause, from, to, water);
+        }
+        answer
     }
 
     fn crossing(

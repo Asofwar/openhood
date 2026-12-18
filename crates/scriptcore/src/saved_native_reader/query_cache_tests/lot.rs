@@ -299,6 +299,125 @@ fn moving_an_owner_carries_its_cached_lot_shape() -> anyhow::Result<()> {
 }
 
 #[test]
+fn an_owner_leaving_every_lot_takes_its_shape_into_the_world() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mounted = mount_shape_owner()?;
+    let owners_at = |point: [f32; 2]| {
+        let readers = READERS.lock().unwrap();
+        let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+        routing
+            .blockers
+            .point_overlaps(point, 0.1, true, 0, 0, |_| Ok(true))
+            .map(|hits| hits.into_iter().map(|(_, owner)| owner).collect::<Vec<_>>())
+    };
+    // The fixture lot covers world X 30..32. Protruding past its edge, the
+    // shape is a world blocker on its lot.
+    move_to(31.5);
+    assert_eq!(owners_at([32.2, 40.8]), Ok(vec![17]), "protruding pose");
+    // Outside every lot the Location reports lot 0; at X 40 the whole
+    // outline lies off the lot.
+    set_location_lot(0);
+    move_to(40.);
+    assert_outline(&shape_outline(), &shifted(10.));
+    assert_eq!(owners_at([40.7, 40.8]), Ok(vec![17]), "new pose");
+    assert_eq!(owners_at([32.2, 40.8]), Ok(vec![]), "old pose");
+    // Another lot's navigation space cannot take the shape yet.
+    set_location_lot(99);
+    move_to(36.);
+    let stale = {
+        let readers = READERS.lock().unwrap();
+        let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+        routing.stale_shapes().contains(&17)
+    };
+    assert!(stale);
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+/// Objects_SetTransform to world X `x`, tilted about the local X axis and
+/// then turned by `yaw` about the world Y axis.
+fn tilt_to(x: f32, angle: f32, yaw: f32) {
+    let (s, c) = angle.sin_cos();
+    let (sy, cy) = yaw.sin_cos();
+    let turn = |[x, y, z]: [f32; 3]| [x * cy + z * sy, y, z * cy - x * sy, 0.];
+    let rows: [[f32; 4]; 4] = [
+        turn([1., 0., 0.]),
+        turn([0., c, s]),
+        turn([0., -s, c]),
+        [x, 0., 40.5, 1.],
+    ];
+    let mut bytes = [0; 64];
+    for (at, value) in rows.into_iter().flatten().enumerate() {
+        bytes[at * 4..at * 4 + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    motion::set_object_transform(17, bytes);
+}
+
+#[test]
+fn a_tilted_owner_projects_its_shape_onto_the_ground() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mounted = mount_shape_owner()?;
+    let projected = || -> anyhow::Result<[[f32; 2]; 4]> {
+        let pose = READERS
+            .lock()
+            .unwrap()
+            .active
+            .as_ref()
+            .unwrap()
+            .world
+            .world_pose(17)
+            .context("tilted pose")?;
+        // The footprint point (x, 0, z) through the whole transform, height dropped.
+        Ok(SAVED_SHAPE.map(|[x, z]| {
+            let [x, _, z] = pose.transform_point([x, 0., z - 0.5]);
+            [x - 30., z - 40.]
+        }))
+    };
+    tilt_to(30.5, 0.5, 0.);
+    assert_outline(&shape_outline(), &projected()?);
+    // Tilt and yaw together mix both axes.
+    tilt_to(31., -0.3, 0.7);
+    assert_outline(&shape_outline(), &projected()?);
+    // Lying on its side collapses the outline to a strip; the next move
+    // projects the footprint anew instead of inverting the strip.
+    tilt_to(30.5, std::f32::consts::FRAC_PI_2, 0.4);
+    assert_outline(&shape_outline(), &projected()?);
+    tilt_to(31., 0.2, -0.5);
+    assert_outline(&shape_outline(), &projected()?);
+    move_to(31.);
+    assert_outline(&shape_outline(), &shifted(1.));
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn the_carry_trace_names_the_cause_poses_and_location() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _mounted = mount_shape_owner()?;
+    let pose = READERS
+        .lock()
+        .unwrap()
+        .active
+        .as_ref()
+        .unwrap()
+        .world
+        .world_pose(17)
+        .context("pose")?;
+    assert_eq!(
+        motion::carry_refused_line(17, "other_lot", pose, None, Some(99), Some(0)),
+        "ROUTE_NOTE stage=carry carry_refused=0000000000000011 cause=other_lot \
+         before=30,0,40.5/up:0,1,0 after=none lot=0000000000000063 level=0"
+    );
+    Ok(())
+}
+
+#[test]
 fn a_hidden_owner_returns_where_it_stands_after_leaving_its_lot() -> anyhow::Result<()> {
     let _fixture = TEST_WORLD
         .lock()

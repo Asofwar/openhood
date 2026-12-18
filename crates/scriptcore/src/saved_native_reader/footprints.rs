@@ -521,6 +521,7 @@ fn mark_shapes(guid: u64, state: &FootprintState, context: ShapeContext<'_>) {
         routing.restore_saved_shapes(guid);
         if let Some(shape_pose) = shape_pose.as_mut() {
             shape_pose.registered = shape_pose.saved;
+            shape_pose.base = shape_pose.saved;
         }
         return;
     }
@@ -530,6 +531,7 @@ fn mark_shapes(guid: u64, state: &FootprintState, context: ShapeContext<'_>) {
             if routing.replace_owner_outline(guid, &world(&saved, true), &current) {
                 if let Some(shape_pose) = shape_pose.as_mut() {
                     shape_pose.registered = pose;
+                    shape_pose.base = pose;
                 }
             }
         }

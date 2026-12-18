@@ -28,6 +28,15 @@ pub(crate) trait ComponentWorld {
         point: NodePoint,
     ) -> Result<Option<i8>, Unsupported>;
     fn has_tree(&self, level: i32) -> bool;
+    /// Diagnostics: [`super::portal_cost::PortalCostWorld::trace_closed`]
+    /// of the portal searches over this lot.
+    fn trace_closed(
+        &self,
+        _portal: &PortalObject,
+        _cause: &'static str,
+        _point: Option<NodePoint>,
+    ) {
+    }
     fn query_state(
         &self,
         cache: &mut PortalCheckCache,

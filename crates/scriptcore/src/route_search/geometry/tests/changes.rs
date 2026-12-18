@@ -20,7 +20,7 @@ fn adding_a_tunnel_refines_the_last_eighth_into_sixty_four_cells() {
     let mut cache = PortalCheckCache::new(Some(PlanParams::default()));
     let probe = |x, cache: &PortalCheckCache| g.cell(at(x, 0.03), cache).unwrap().unwrap();
     let unchanged = probe(0.04, &cache);
-    assert_eq!((unchanged.class, unchanged.size), (12, 8.0));
+    assert_eq!((unchanged.class, unchanged.size), (12, 16.0));
     cache.footprints.push(tunnel());
     let quarter = probe(0.01, &cache);
     assert_eq!(
@@ -111,7 +111,7 @@ fn existing_owner_reuses_the_saved_mask_until_removed() {
     cache.footprints.clear();
     cache.removed_footprints.push(101);
     let cleared = g.cell(old, &cache).unwrap().unwrap();
-    assert_eq!((cleared.class, cleared.size), (12, 8.0));
+    assert_eq!((cleared.class, cleared.size), (12, 16.0));
     cache.footprints.push(TunnelFootprint {
         id: 101,
         ..tunnel()

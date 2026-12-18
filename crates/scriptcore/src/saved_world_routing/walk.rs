@@ -353,6 +353,7 @@ pub(crate) mod tests {
             stale_shapes: Default::default(),
             removed_owners: Default::default(),
             outlines: Default::default(),
+            base_outlines: Default::default(),
             blockers: super::super::WorldBlockers::new([0., 0., 16., 16.]).unwrap(),
             world_shapes: Default::default(),
         }

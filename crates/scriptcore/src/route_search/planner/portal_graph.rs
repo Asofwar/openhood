@@ -147,4 +147,7 @@ impl<W: ComponentWorld + ConnectivityWorld> PortalCostWorld for SearchGraph<'_, 
         cache.flags = original;
         self.resolve(result, None).is_some_and(open_class)
     }
+    fn trace_closed(&self, portal: &PortalObject, cause: &'static str, point: Option<NodePoint>) {
+        self.world.trace_closed(portal, cause, point);
+    }
 }

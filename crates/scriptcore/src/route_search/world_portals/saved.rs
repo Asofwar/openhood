@@ -117,12 +117,32 @@ impl LotPortalWorld<'_> {
         lot.seed_geometry(&mut cache);
         let targets = goals.iter().copied().collect();
         let graph = SearchGraph::new(self, &lot, &mut cache);
-        graph.flood(
+        let answer = graph.flood(
             from,
             &targets,
             &mut BTreeSet::new(),
             request.filter.trailing_object,
-        )
+        )?;
+        #[cfg(native_stubs)]
+        if answer == -1 {
+            self.trace_filter_closed(request, from, goals);
+        }
+        Ok(answer)
+    }
+
+    /// `OPENHOOD_ROUTE_TRACE` lists the first room searches of the goal
+    /// filter that a closed portal stopped, with the follower's start.
+    #[cfg(native_stubs)]
+    fn trace_filter_closed(&self, request: &SearchRequest<'_>, from: u32, goals: &[u32]) {
+        if let Some(trace) = &self.world.plan_trace {
+            write_filter_closed(
+                &mut trace.borrow_mut(),
+                self.lot.connectivity.lot_id,
+                from,
+                goals,
+                request.starts.first().map(|start| start.position),
+            );
+        }
     }
 
     pub(crate) fn point_area(&self, point: PlanPoint) -> Result<u16, Unsupported> {
@@ -316,6 +336,29 @@ impl ComponentWorld for LotPortalWorld<'_> {
             .is_some()
     }
 
+    /// `OPENHOOD_ROUTE_TRACE` lists the first portals that closed an edge
+    /// without a locked state: crossed against one-way, or a closed end.
+    #[cfg(native_stubs)]
+    fn trace_closed(&self, portal: &PortalObject, cause: &'static str, point: Option<NodePoint>) {
+        use std::fmt::Write;
+        const LIMIT: usize = 4;
+        let Some(trace) = &self.world.plan_trace else {
+            return;
+        };
+        let mut trace = trace.borrow_mut();
+        if trace.matches(" portal_closed=").count() >= LIMIT {
+            return;
+        }
+        let entry = format!(" portal_closed=owner:{:016X},cause:{cause}", portal.owner);
+        if trace.contains(&entry) {
+            return;
+        }
+        let _ = write!(trace, "{entry},lot:{:016X}", self.lot.connectivity.lot_id);
+        if let Some(p) = point {
+            let _ = write!(trace, ",at:{},{},{}", p.x, p.z, p.level);
+        }
+    }
+
     fn query_state(
         &self,
         cache: &mut PortalCheckCache,
@@ -456,6 +499,33 @@ impl WalkWorld for LotPortalWorld<'_> {
             });
         }
         Ok(())
+    }
+}
+
+/// Append one `filter_closed` field, at most four per trace.
+#[cfg(native_stubs)]
+fn write_filter_closed(
+    trace: &mut String,
+    lot: u64,
+    from: u32,
+    goals: &[u32],
+    start: Option<[f32; 3]>,
+) {
+    use std::fmt::Write;
+    const LIMIT: usize = 4;
+    if trace.matches(" filter_closed=").count() >= LIMIT {
+        return;
+    }
+    let _ = write!(
+        trace,
+        " filter_closed=lot:{lot:016X},from:{from:X},goals:{}",
+        goals.len()
+    );
+    if let Some(goal) = goals.first() {
+        let _ = write!(trace, ",goal:{goal:X}");
+    }
+    if let Some([x, y, z]) = start {
+        let _ = write!(trace, ",start:{x},{y},{z}");
     }
 }
 

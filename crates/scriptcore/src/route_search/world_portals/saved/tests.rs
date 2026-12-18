@@ -350,3 +350,55 @@ fn route_cache_limits_geometry_and_owner_permissions_to_the_plan() {
         Ok(portal_state::UNLOCKED)
     );
 }
+
+#[cfg(native_stubs)]
+#[test]
+fn the_trace_lists_each_closed_portal_and_cause_once() {
+    let objs = NativeObjects::from_saved([]).unwrap();
+    let package = lot_package(0.0, [0, 0]);
+    let mut world =
+        SavedSearchWorld::new(&objs, &package, [0x77], None, &|_, _| Some(0.0)).unwrap();
+    world.portals = Arc::from([(0x77, exterior(1))]);
+    world.plan_trace = Some(std::cell::RefCell::default());
+    let map = world.lot_portals(0x77, None).unwrap();
+    let portal = PortalObject {
+        owner: 0xAB,
+        ..PortalObject::default()
+    };
+    let at = NodePoint {
+        x: 1.5,
+        z: 2.0,
+        level: 0,
+    };
+    map.trace_closed(&portal, "entry", Some(at));
+    map.trace_closed(&portal, "entry", Some(at));
+    map.trace_closed(&portal, "one_way", None);
+    assert_eq!(
+        world.plan_trace.unwrap().into_inner(),
+        " portal_closed=owner:00000000000000AB,cause:entry,lot:0000000000000077,at:1.5,2,0 \
+         portal_closed=owner:00000000000000AB,cause:one_way,lot:0000000000000077"
+    );
+}
+
+#[cfg(native_stubs)]
+#[test]
+fn the_trace_lists_at_most_four_closed_filter_searches() {
+    let mut trace = String::new();
+    write_filter_closed(
+        &mut trace,
+        0x77,
+        0x13_0001,
+        &[0x4_0001, 0x4_0002],
+        Some([1.5, 2.0, -3.25]),
+    );
+    write_filter_closed(&mut trace, 0x78, 0x4_0000, &[], None);
+    assert_eq!(
+        trace,
+        " filter_closed=lot:0000000000000077,from:130001,goals:2,goal:40001,start:1.5,2,-3.25 \
+         filter_closed=lot:0000000000000078,from:40000,goals:0"
+    );
+    for _ in 0..3 {
+        write_filter_closed(&mut trace, 0x79, 0, &[], None);
+    }
+    assert_eq!(trace.matches(" filter_closed=").count(), 4);
+}
