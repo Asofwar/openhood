@@ -380,9 +380,11 @@ impl SavedSceneBinding {
                 reply,
             ))
             .context("request the saved renderer's GPU for the live window")?;
-        received
+        let mut window = received
             .recv()
-            .context("receive the saved renderer's GPU")?
+            .context("receive the saved renderer's GPU")??;
+        window.native_profile = window::NativeProfile::load(&self.library);
+        Ok(window)
     }
 
     pub(super) fn attach(library: &Path, game: &Path, save: &Path) -> Result<Self> {

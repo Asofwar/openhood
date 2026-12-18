@@ -4500,6 +4500,12 @@ fn emit_function(output: &mut String, import: &ValidatedImport, symbol: &str, in
         "    #[cfg(feature = \"tracy\")]\n    let _profile = crate::profile::native_call({zone:?});"
     )
     .unwrap();
+    writeln!(
+        output,
+        "    let _native_profile = crate::native_profile::enter({index}, {:?}, {:?});",
+        import.row.class, import.row.entry_point
+    )
+    .unwrap();
     if import.trace {
         let arguments = if import.arguments.is_empty() {
             "Vec::new".to_owned()
@@ -4934,6 +4940,11 @@ mod tests {
             ).count(),
             3
         );
+        for index in 0..3 {
+            assert!(generated.rust_source.contains(&format!(
+                "    let _native_profile = crate::native_profile::enter({index}, \"Fixture.Native\", \"Shared\");"
+            )));
+        }
     }
 
     #[test]

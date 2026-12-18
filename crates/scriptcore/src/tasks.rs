@@ -597,7 +597,8 @@ pub(crate) fn external<T>(operation: impl FnOnce() -> T) -> Option<T> {
     let _snapshot = control::capture_native(std::ptr::null_mut());
     let mut result = None;
     suspend(|task| {
-        result = task.external(operation)?;
+        // Only the permit waits around the operation are scheduler time.
+        result = task.external(|| crate::native_profile::working(operation))?;
         Ok(result.is_some())
     });
     result
@@ -713,7 +714,9 @@ fn suspend(operation: impl FnOnce(&mut RunningTask) -> Result<bool, TaskRuntimeE
                 let Some(active) = slot.as_mut().filter(|active| active.granted) else {
                     return 0;
                 };
-                match operation(&mut active.task) {
+                // The worker waits here, often for many frames; that is
+                // not native work for the profile of the calling stub.
+                match crate::native_profile::blocked(|| operation(&mut active.task)) {
                     Ok(granted) => {
                         active.granted = granted;
                         i8::from(granted)
