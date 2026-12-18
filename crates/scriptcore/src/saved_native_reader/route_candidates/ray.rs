@@ -41,6 +41,8 @@ type Point = [f32; 3];
 type Hit = Result<Option<SightHit>, Unsupported>;
 type Lift = Option<(u64, i32)>;
 const SIGHT: u32 = LINE_OF_SIGHT_MASK | ENABLED;
+/// The bodies a wide model's placement box is tested against.
+const PLACEMENT: u32 = ENABLED | 0x70;
 
 /// The spatial index has one group for a tree placement, but a separate
 /// collision volume for each plant. Retain the local translations and scale.
@@ -496,7 +498,11 @@ impl Reader {
                 let Some(node) = index_node(item.center, reach) else {
                     // The index refuses the record, and rays only walk the
                     // index. A model without geometry is one: its empty box
-                    // makes the reach infinite.
+                    // makes the reach infinite. Whether the placement box
+                    // query also walks only the index is not established.
+                    if mask == PLACEMENT {
+                        scene.unknown.push((owner, lot, level, item.center, reach));
+                    }
                     return;
                 };
                 indexed.push((
@@ -1432,6 +1438,11 @@ mod tests {
             let held: Vec<u64> = scene.records.iter().map(|record| record.owner).collect();
             assert_eq!(held, [79]);
             assert!(scene.unknown.is_empty());
+            // The placement box query keeps both as bodies it cannot answer.
+            let boxes = reader.scene_for(PLACEMENT);
+            let mut unknown: Vec<u64> = boxes.unknown.iter().map(|body| body.0).collect();
+            unknown.sort_unstable();
+            assert_eq!(unknown, [77, 78]);
             scene.begin_query();
             let hit = scene
                 .cast(reader, [30., 2.5, 30.], [40., 2.5, 30.], None)

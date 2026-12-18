@@ -617,23 +617,52 @@ OpenHood проверяет собственные области только �
 `PLACEMENT_FAIL` с `stage=search` или `stage=pqi`: объект, признаки,
 начальное направление и исходную точку или позу. Перед итоговой строкой
 поиска печатается строка шага, на котором возник отказ: объект, маска,
-исходная точка, участок, этаж и число уже взятых кандидатов
-(`candidates`). Шаги мирового поиска: `search_world_reader`,
-`search_world_package`, `search_world_start_lot`, `search_world_extents`,
-`search_world_offsets`, `search_world_map`, `search_world_ground`,
-`search_world_candidate`, `search_world_crossing`,
+исходная точка, участок (`lot=none` в мировом поиске), этаж (`level=none`,
+пока он неизвестен) и число взятых из перебора кандидатов (`candidates`;
+клетка, проверенная повторно после вопроса управляемому коду, считается
+один раз). Строка непосредственно перед итоговой называет самое
+внутреннее правило. Текст строки собирается только при отказе.
+
+До поиска: `search_ignored_array` (массив исключений не читается),
+`search_validator_lease` (интерфейс делегата не удалось занять).
+
+Шаги мирового поиска: `search_world_reader_lock`,
+`search_world_no_reader`, `search_world_reader_changed` (мир сменился за
+время вызова делегата), `search_world_package`,
+`search_world_lot_queries`, `search_world_start_lot`,
+`search_world_extents`, `search_world_offsets`, `search_world_map`,
+`search_world_failure`, `search_world_ground`. Проверка кандидата:
+`search_world_routable` (доступность точки), `search_world_pond_height`
+(каталог и уровень воды), `search_world_routing`, `search_world_bounds`
+(габариты модели), `search_world_on_pond`, `search_world_ocean`,
+`search_world_slope_limit`, `search_world_slope`, `search_world_depth`,
+`search_world_depth_fit`, `search_world_bridge`,
+`search_world_wide_occupancy` (занятость для модели шире 1,3 м),
+`search_world_occupancy`. После кандидата: `search_world_crossing`,
 `search_world_material`, `search_world_validator`,
-`search_world_crossed_lot`. Шаги поиска на участке:
-`search_lot_start_level`, `search_lot_frame`, `search_lot_tiles`,
-`search_lot_start_room`, `search_lot_subject`, `search_lot_bounds`,
-`search_lot_angle`, `search_lot_reader`, `search_lot_map`,
-`search_lot_storey`, `search_lot_walls`, `search_lot_tile_blocked`
-(занятость клетки при бите `0x4`), `search_lot_room`,
-`search_lot_floor` и `search_lot_centre_clear` (центр клетки при
-`0x10`), `search_lot_pool`, `search_lot_tile_centre`,
-`search_lot_depth`, `search_lot_ocean`, `search_lot_depth_fit`,
-`search_lot_contour`, `search_lot_fountain`, `search_lot_material`,
-`search_lot_validator`. Имя шага на ответ не влияет. Для названных правил
+`search_world_crossed_lot` (с полем `crossed` — участок перехода).
+
+Шаги поиска на участке: `search_lot_start_level`, `search_lot_frame`,
+`search_lot_tiles`, `search_lot_start_room`, `search_lot_subject`,
+`search_lot_bounds`, `search_lot_angle`, `search_lot_reader_lock`,
+`search_lot_no_reader`, `search_lot_reader_changed`, `search_lot_map`,
+`search_lot_failure`, `search_lot_missing`, `search_lot_storey`,
+`search_lot_walls`, `search_lot_tile_blocked` (занятость клетки при бите
+`0x4`), `search_lot_room`, `search_lot_floor` и
+`search_lot_centre_clear` (центр клетки при `0x10`), `search_lot_pool`,
+`search_lot_tile_centre`, `search_lot_depth`, `search_lot_ocean`,
+`search_lot_depth_fit`, `search_lot_contour`, `search_lot_fountain`,
+`search_lot_material`,
+`search_lot_validator`. Шаги `search_lot_subject`, `search_lot_contour`,
+`search_world_occupancy` и `search_world_crossed_lot` собирательные: они
+печатаются, только если ни одно правило внутри себя не назвало. Имя шага
+на ответ не влияет.
+
+Тело, которое пространственный индекс не принял (центр вне куба индекса
+или бесконечный радиус), в проверке занятости для модели шире 1,3 м
+остаётся неизвестным: рядом с ним вызов не поддержан
+(`search_world_wide_occupancy`). Для лучей такое тело прозрачно, а для
+этого запроса обход только узлов индекса не установлен. Для названных правил
 участка перед ней печатается строка с этим правилом: признаки поиска
 (`lot_options`, `pqi_lot_options`), выход контура персонажа за участок
 при `AllowOffLot` (`pqi_off_lot`), отрицательный этаж (`lot_level`,

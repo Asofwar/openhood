@@ -1260,40 +1260,89 @@ fn placement_pqi_checks_the_supplied_outline_without_searching_for_a_clear_tile(
     });
 }
 
+fn refused_steps() -> Vec<crate::saved_native_reader::placement::Step> {
+    crate::saved_native_reader::placement::STEPS.with(|steps| steps.take())
+}
+
 #[test]
-fn every_search_step_names_its_refusal_in_the_trace() {
-    use crate::saved_native_reader::placement::{trace_line, Step, STEPS};
+fn every_search_step_names_its_refusal_once() {
+    use crate::saved_native_reader::placement::Step;
     use std::collections::HashSet;
 
-    STEPS.with(|steps| steps.borrow_mut().clear());
+    refused_steps();
     let about = || "object=F000000000008C50 flags=0x56 candidates=3".to_owned();
     let mut names = HashSet::new();
-    for step in Step::ALL {
-        assert!(step.named(Ok(1), about).is_ok());
+    for &step in Step::ALL {
+        // The line is only built for a refusal.
+        assert!(step.named(Ok(1), || unreachable!()).is_ok());
         assert!(step.named::<u8>(Err(Unsupported), about).is_err());
         let name = step.name();
-        assert!(name.starts_with("search_world_") || name.starts_with("search_lot_"));
+        assert!(name.starts_with("search_"));
         assert!(names.insert(name), "{name} names two steps");
-        assert_eq!(
-            trace_line(name, &about()),
-            format!("PLACEMENT_FAIL stage={name} {}", about())
-        );
     }
-    // Only the refusals were recorded, each under its own step.
-    assert_eq!(STEPS.with(|steps| steps.take()), Step::ALL);
+    assert_eq!(refused_steps(), Step::ALL);
+    // A covering step stays silent when a rule inside named the refusal.
+    let inner = || Step::LotFloor.named::<u8>(Err(Unsupported), about);
+    assert!(Step::LotContour.covering(inner, about).is_err());
+    assert_eq!(refused_steps(), [Step::LotFloor]);
+    assert!(Step::LotContour
+        .covering::<u8>(|| Err(Unsupported), about)
+        .is_err());
+    assert_eq!(refused_steps(), [Step::LotContour]);
 }
 
 #[test]
 fn a_refusal_inside_the_lot_search_is_recorded_under_its_step() {
-    use crate::saved_native_reader::placement::{Step, STEPS};
+    use crate::saved_native_reader::placement::Step;
 
     with_lot(|package| {
-        STEPS.with(|steps| steps.borrow_mut().clear());
+        refused_steps();
         let query = model_request(MOVABLE_MODEL);
         // The validator refuses the first tile the search offers.
         let found = mounted::find(query, Some(package), |_, _| Err(Unsupported));
-        assert!(found.is_err());
-        assert_eq!(STEPS.with(|steps| steps.take()), [Step::LotValidator]);
+        assert_eq!(found, Err(Unsupported));
+        assert_eq!(refused_steps(), [Step::LotValidator]);
+        // Without the save package the search stops before its first step.
+        assert_eq!(
+            mounted::find(request(), None, |_, _| Ok(true)),
+            Err(Unsupported)
+        );
+        assert_eq!(refused_steps(), [Step::WorldPackage]);
+    });
+}
+
+#[test]
+fn a_refusal_of_the_world_walk_or_a_crossed_lot_is_recorded_under_the_innermost_step() {
+    use crate::saved_native_reader::placement::{Step, REFUSED};
+
+    with_lot_frame([6., 1., 8., 0.], |package| {
+        let walk = |world_only, initial, refuse_lot: bool| {
+            let mut query = request();
+            query.start = [5.75, 20., 9.25];
+            query.flags = 0;
+            query.radius = 2.;
+            query.world_only = world_only;
+            query.initial = initial;
+            refused_steps();
+            REFUSED.with(|refused| refused.borrow_mut().take());
+            let found = mounted::find(query, Some(package), |point, _| {
+                let world = point[0].fract() == 0.75;
+                if world == refuse_lot {
+                    Ok(false)
+                } else {
+                    Err(Unsupported)
+                }
+            });
+            assert_eq!(found, Err(Unsupported));
+            refused_steps()
+        };
+        assert_eq!(walk(true, -1, false), [Step::WorldValidator]);
+        // The walk moves on to the lot, whose own step is the only one named.
+        assert_eq!(walk(false, -1, true), [Step::LotValidator]);
+        // A lot rule that names itself leaves the crossing step silent.
+        assert_eq!(walk(false, 0, true), []);
+        let rule = REFUSED.with(|refused| refused.borrow_mut().take());
+        assert_eq!(rule.as_deref(), Some("lot_options"));
     });
 }
 

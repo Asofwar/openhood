@@ -1,7 +1,7 @@
 //! Lot-local placement over saved surfaces and routing geometry.
 
 use super::{
-    depth,
+    depth, level_text,
     lot::{facings, LotSearch, Rooms},
     mounted::{angle_step, draw_facing, material, model_bounds, Request},
     refuse, PlacementSubject, PlacementTest, Step, Unsupported, ALLOW_OFF_LOT, BRIDGES, ROUTABLE,
@@ -116,8 +116,12 @@ impl Placement {
         let about = |level: Option<i32>| {
             move || {
                 format!(
-                    "object={:016X} flags={:#x} start={:?} lot={:016X} level={level:?} candidates=0",
-                    subject.guid, request.flags, request.start, lot.id
+                    "object={:016X} flags={:#x} start={:?} lot={:016X} level={} candidates=0",
+                    subject.guid,
+                    request.flags,
+                    request.start,
+                    lot.id,
+                    level_text(level)
                 )
             }
         };
@@ -184,8 +188,11 @@ impl Placement {
         let Some(rooms) = Step::LotStartRoom.named(rooms, about(at))? else {
             return Ok(None);
         };
-        let profile = PlacementSubject::new(reader, subject.guid, level);
-        let profile = Step::LotSubject.named(profile, about(at))?;
+        // The subject's own rules name themselves.
+        let profile = Step::LotSubject.covering(
+            || PlacementSubject::new(reader, subject.guid, level),
+            about(at),
+        )?;
         let bounds = if request.flags & (depth::OCEAN | depth::CUSTOM) != 0 {
             Step::LotBounds.named(model_bounds(reader, subject), about(at))?
         } else {
@@ -260,15 +267,22 @@ impl Placement {
         handle: u32,
     ) -> Result<Option<Probe>, Unsupported> {
         let tried = std::cell::Cell::new(self.tried);
-        let line = self.about(request);
-        let about = || format!("{line} candidates={}", tried.get());
-        let readers = Step::LotReader.named(READERS.lock().map_err(|_| Unsupported), about)?;
-        let reader = readers
-            .active
-            .as_ref()
-            .filter(|r| r.handle == handle)
-            .ok_or(Unsupported);
-        let reader = Step::LotReader.named(reader, about)?;
+        let (object, flags, start) = (request.object, request.flags, request.start);
+        let (id, level) = (self.lot, self.subject.level);
+        let about = || {
+            format!(
+                "object={object:016X} flags={flags:#x} start={start:?} lot={id:016X} level={level} candidates={}",
+                tried.get()
+            )
+        };
+        let readers = Step::LotReaderLock.named(READERS.lock().map_err(|_| Unsupported), about)?;
+        let reader = Step::LotNoReader.named(readers.active.as_ref().ok_or(Unsupported), about)?;
+        let reader = Step::LotReaderChanged.named(
+            Some(reader)
+                .filter(|r| r.handle == handle)
+                .ok_or(Unsupported),
+            about,
+        )?;
         if reader.world.handle_for_guid(request.object).is_none() {
             return Ok(None);
         }
@@ -284,9 +298,8 @@ impl Placement {
         )
         .ok_or(Unsupported);
         let world = Step::LotMap.named(world, about)?;
-        Step::LotMap.named(world.world_failure(), about)?;
-        let lot = Step::LotMap.named(world.lot(self.lot).ok_or(Unsupported), about)?;
-        let level = self.subject.level;
+        Step::LotFailure.named(world.world_failure(), about)?;
+        let lot = Step::LotMissing.named(world.lot(self.lot).ok_or(Unsupported), about)?;
         let storey = Step::LotStorey.named(i8::try_from(level).map_err(|_| Unsupported), about)?;
         let routable = request.flags & ROUTABLE != 0;
         // TemporaryPlacement switches the whole-tile test to routing areas.
@@ -297,9 +310,12 @@ impl Placement {
         };
         while let Some((tile, resume)) = match self.replay.take() {
             Some(replay) => Some((replay.tile, Some((replay.start, replay.index)))),
-            None => self.tiles.next().map(|tile| (tile, None)),
+            None => self.tiles.next().map(|tile| {
+                // A tile tested again was counted when it was drawn.
+                self.tried += 1;
+                (tile, None)
+            }),
         } {
-            self.tried += 1;
             tried.set(self.tried);
             let walls = self
                 .walls
@@ -395,12 +411,14 @@ impl Placement {
                     height: 0.,
                     ignored: &request.lot.ignored,
                 };
+                let mark = Step::mark();
                 let placed = self.subject.can_place(&world, test);
                 if super::allowance::waiting() {
                     self.replay = Some(Replay { tile, start, index });
                     return Ok(None);
                 }
-                if !Step::LotContour.named(placed, about)? {
+                // Most contour rules name themselves.
+                if !Step::LotContour.named_since(mark, placed, about)? {
                     continue;
                 }
                 // The validator gets the unadjusted floor. The returned
