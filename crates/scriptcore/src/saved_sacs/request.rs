@@ -726,12 +726,26 @@ impl SavedDriver {
         }
     }
 
-    /// Reports a successful waiting request that no later event can end:
-    /// the driver has a queue, schedules no update and emitted no arrival
-    /// for `state`. A managed client that yields on it sleeps until reset.
+    /// Reports a successful request that no later event of this driver can
+    /// end: it has a queue, schedules no update, emitted no arrival for
+    /// `state` and no bridge callback is still due for it. The native side
+    /// cannot see whether the managed client waits (the proxy always passes
+    /// `yield = false`), so this is a candidate for a stuck wait, not proof.
     #[cfg(any(native_stubs, test))]
-    pub(crate) fn silent_wait(&self, result: i32, state: u32, flags: u32, out: &Frame) -> bool {
+    pub(crate) fn silent_wait(
+        &self,
+        result: i32,
+        actor: u32,
+        state: u32,
+        flags: u32,
+        out: &Frame,
+    ) -> bool {
+        let bridged = self.actors.get(&actor).is_some_and(|p| {
+            p.destination
+                .is_some_and(|r| r.state == state && r.flags & WAIT_BRIDGE != 0)
+        });
         result == 0
+            && !bridged
             && flags & NO_WAIT == 0
             && self.queue_valid()
             && !self.needs_update()

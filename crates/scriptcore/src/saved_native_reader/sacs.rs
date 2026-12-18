@@ -233,7 +233,7 @@ pub(crate) fn request_state(
         };
         let result = item.request(actor, state, flags, &mut frame);
         #[cfg(native_stubs)]
-        if query_trace() && item.silent_wait(result, state, flags, &frame) {
+        if query_trace() && item.silent_wait(result, actor, state, flags, &frame) {
             let graph = item.definition().0;
             eprintln!(
                 "SACS_SILENT_WAIT graph={:08X}:{:08X}:{:016X} actor={actor:08X} state={state:08X} flags={flags:08X}",

@@ -982,13 +982,36 @@ fn a_waiting_request_for_the_looping_state_is_reported_as_silent() {
     let mut out = Frame::default();
     let result = driver.request(22, 3, NORMAL, &mut out);
     assert_eq!(result, 0);
-    assert!(driver.silent_wait(result, 3, NORMAL, &out));
+    assert!(driver.silent_wait(result, 22, 3, NORMAL, &out));
     // Without a wait, or without a queue, nobody can sleep on it.
-    assert!(!driver.silent_wait(result, 3, NORMAL | NO_WAIT, &out));
+    assert!(!driver.silent_wait(result, 22, 3, NORMAL | NO_WAIT, &out));
     let mut other = Frame::default();
     let result = driver.request(22, 5, NORMAL, &mut other);
     assert_eq!(result, 0);
-    assert!(!driver.silent_wait(result, 5, NORMAL, &other));
+    assert!(!driver.silent_wait(result, 22, 5, NORMAL, &other));
     driver.attach_queue(None);
-    assert!(!driver.silent_wait(0, 3, NORMAL, &out));
+    assert!(!driver.silent_wait(0, 22, 3, NORMAL, &out));
+}
+
+#[test]
+fn a_repeated_destination_waiting_on_a_bridge_is_not_silent() {
+    let mut driver = fixture();
+    subscribe(&mut driver);
+    driver.actors.insert(
+        22,
+        Playback {
+            current: 1,
+            destination: Some(Request {
+                state: 3,
+                flags: NORMAL | WAIT_BRIDGE,
+            }),
+            ..Playback::default()
+        },
+    );
+    let mut out = Frame::default();
+    let result = driver.request(22, 3, NORMAL, &mut out);
+    assert_eq!(result, 0);
+    assert!(!driver.needs_update());
+    // The arrival follows the bridge callback, so a waiting client is woken.
+    assert!(!driver.silent_wait(result, 22, 3, NORMAL, &out));
 }
