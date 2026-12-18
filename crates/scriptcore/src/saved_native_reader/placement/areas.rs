@@ -21,7 +21,7 @@ use crate::{
     },
     saved_native_reader::{
         footprints::{scripted, tile_sims},
-        Reader,
+        range_candidates_reference, QueryCandidates, Reader,
     },
     special_lot_placement::CatalogPlacement,
 };
@@ -509,9 +509,41 @@ impl OwnAreas {
             }
             Err(Unsupported) => verdict.unknown("area_sim", || detail("bodies")),
         }
-        verdict.unknown("area_world_objects", || detail("world index"));
+        // The world index adds Sim bodies near the area's tiles on the lot.
+        // Each one is tested like any other Sim, which is not analysed.
+        let [x, z, radius] = sim_disc(shape, lot.dimensions()).ok_or(Unsupported)?;
+        let [wx, wz] = lot.world_xz([x, z]);
+        let floor = lot.floor_at(LotPoint { x, y: 0., z }, at, false)?;
+        let mut sims = QueryCandidates::default();
+        // A pool or platform under the centre lifts it by 2.75 m.
+        for y in [floor, floor + 2.75] {
+            range_candidates_reference(reader, [wx, y, wz], radius, &mut sims);
+        }
+        let near = sims.confirmed.iter().chain(&sims.uncertain).find(|&&id| {
+            !ignore(id)
+                && reader
+                    .world
+                    .handle_for_guid(id)
+                    .and_then(|h| reader.world.get(h))
+                    .is_some_and(|object| object.spatial.sim)
+        });
+        if let Some(id) = near {
+            verdict.unknown("area_world_objects", || detail(&format!("sim={id:016X}")));
+        }
         Ok(())
     }
+}
+
+/// Centre `[x, z]` and radius of the original's Sim query for an area:
+/// the circle through the corners of the whole tiles under its box, once
+/// they are clamped to the lot.
+fn sim_disc(shape: &[[f32; 2]], [width, depth]: [f32; 2]) -> Option<[f32; 3]> {
+    let [left, top, right, bottom] = bounds(shape)?;
+    let clamp = |v: f32, size: f32| v.clamp(0., size);
+    let [x0, x1] = [clamp(left.floor(), width), clamp(right.ceil(), width)];
+    let [z0, z1] = [clamp(top.floor(), depth), clamp(bottom.ceil(), depth)];
+    let [dx, dz] = [(x1 - x0) * 0.5, (z1 - z0) * 0.5];
+    Some([(x0 + x1) * 0.5, (z0 + z1) * 0.5, (dx * dx + dz * dz).sqrt()])
 }
 
 /// What the catalog and state of an overlapped object decide before the
@@ -808,6 +840,20 @@ mod tests {
         assert_eq!(
             stair_flights(&package(Some(words(&[9]))), 0x49),
             Err(Unsupported)
+        );
+    }
+
+    #[test]
+    fn the_sim_query_covers_the_whole_tiles_of_the_area_within_the_lot() {
+        let shape = [[29.6, -2.5], [33.2, -2.5], [33.2, 3.5], [29.6, 3.5]];
+        // Tiles 29..32 by 0..4 after clamping to the 32 by 40 lot.
+        let [x, z, radius] = sim_disc(&shape, [32., 40.]).unwrap();
+        assert_eq!([x, z], [30.5, 2.]);
+        assert!((radius - 0.5 * (9_f32 + 16.).sqrt()).abs() < 1e-6);
+        // An area wholly off the lot still queries around its clamped edge.
+        assert_eq!(
+            sim_disc(&[[33., 1.], [35., 1.], [35., 2.], [33., 2.]], [32., 40.]),
+            Some([32., 1.5, 0.5])
         );
     }
 
