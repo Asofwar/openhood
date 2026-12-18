@@ -20,7 +20,12 @@ use oh_formats::{lot, types};
 
 use crate::route_plan::Unsupported;
 
+#[cfg(native_stubs)]
+mod area_surface;
 mod pools;
+
+#[cfg(native_stubs)]
+pub(crate) use area_surface::AreaSector;
 
 /// Height tolerance applied before comparing levels.
 const FLOOR_SNAP: f32 = 0.075;

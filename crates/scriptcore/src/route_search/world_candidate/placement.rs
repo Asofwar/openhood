@@ -29,6 +29,18 @@ pub(in crate::route_search) struct Placement {
 }
 
 type Floor = Result<Vec<Placement>, Unsupported>;
+
+/// Which flags select another object's areas for an intersection test.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OtherAreas {
+    /// Placement and enabled (`0x5`).
+    Placement,
+    /// Routing and enabled (`0x6`): TemporaryPlacement in the tile test.
+    Routing,
+    /// TemporaryPlacement in an area test: routing areas, except placement
+    /// areas for catalogs with the counter rule.
+    Temporary,
+}
 pub(in crate::route_search) type PlacementCache = RefCell<HashMap<(u64, i32, bool), Floor>>;
 
 impl LotGrids {
@@ -351,7 +363,13 @@ impl SavedSearchWorld<'_> {
         }
     }
 
-    fn collect_placements(&self, lot: u64, level: i32, categories_only: bool) -> Floor {
+    fn collect_placements(
+        &self,
+        lot: u64,
+        level: i32,
+        categories_only: bool,
+        other: OtherAreas,
+    ) -> Floor {
         let mut result = Vec::new();
         for state in self.objects.iter() {
             let Some(location) = state.location.filter(|loc| loc.level != i32::MAX) else {
@@ -388,7 +406,21 @@ impl SavedSearchWorld<'_> {
             } else {
                 0
             };
-            let projection = self.projection(state.guid, level, 5, true)?;
+            let mask = match other {
+                OtherAreas::Placement => 5,
+                OtherAreas::Routing => 6,
+                OtherAreas::Temporary => {
+                    let catalog = self.catalog(state.guid)?.ok_or(Unsupported)?;
+                    if catalog.object_flags & 0x10_0000 == 0
+                        && catalog.build_categories & 0x4000_010a != 0
+                    {
+                        5
+                    } else {
+                        6
+                    }
+                }
+            };
+            let projection = self.projection(state.guid, level, mask, true)?;
             if !projection.areas.is_empty() {
                 result.push(Placement {
                     owner: state.guid,
@@ -406,7 +438,9 @@ impl SavedSearchWorld<'_> {
         polygon: &[Point],
         level: i32,
     ) -> Result<Vec<u32>, Unsupported> {
-        self.intersections(lot, polygon, level, true, |p, _| Ok(Some(p.flags)))
+        self.intersections(lot, polygon, level, true, OtherAreas::Placement, |p, _| {
+            Ok(Some(p.flags))
+        })
     }
 
     /// Portal checks observe every registered placement, irrespective of OBJD.
@@ -416,7 +450,9 @@ impl SavedSearchWorld<'_> {
         polygon: &[Point],
         level: i32,
     ) -> Result<Vec<u64>, Unsupported> {
-        self.intersections(lot, polygon, level, false, |p, _| Ok(Some(p.owner)))
+        self.intersections(lot, polygon, level, false, OtherAreas::Placement, |p, _| {
+            Ok(Some(p.owner))
+        })
     }
 
     /// The early tile test exempts a whole object. Once the facing is known
@@ -428,10 +464,11 @@ impl SavedSearchWorld<'_> {
         polygon: &[Point],
         level: i32,
         whole_tile: bool,
+        other: OtherAreas,
         ignore: impl Fn(u64) -> bool,
     ) -> Result<bool, Unsupported> {
         Ok(self
-            .sim_placement_blocker(lot, polygon, level, whole_tile, ignore)?
+            .sim_placement_blocker(lot, polygon, level, whole_tile, other, ignore)?
             .is_some())
     }
 
@@ -443,13 +480,25 @@ impl SavedSearchWorld<'_> {
         polygon: &[Point],
         level: i32,
         whole_tile: bool,
+        other: OtherAreas,
         ignore: impl Fn(u64) -> bool,
     ) -> Result<Option<u64>, Unsupported> {
-        let hits = self.intersections(lot, polygon, level, false, |object, area| {
+        let hits = self.intersections(lot, polygon, level, false, other, |object, area| {
             if ignore(object.owner) {
                 return Ok(None);
             }
             if whole_tile {
+                // The exemption is established for placement areas only.
+                if other != OtherAreas::Placement
+                    && (object.projection.tile_exempt
+                        || object
+                            .projection
+                            .areas
+                            .iter()
+                            .any(|a| a.intersection & 4 != 0))
+                {
+                    return Err(Unsupported);
+                }
                 return Ok((!object.projection.tile_exempt).then_some(object.owner));
             }
             let mask = area.intersection;
@@ -471,24 +520,63 @@ impl SavedSearchWorld<'_> {
         Ok(hits.into_iter().next())
     }
 
+    #[cfg(native_stubs)]
+    /// Owners of this lot's registered areas selected by `other` on `level`
+    /// that overlap `polygon`, in placement order. Areas that exempt
+    /// themselves from intersections, stacking areas and the two catalog
+    /// exemptions are skipped.
+    pub(crate) fn area_placement_hits(
+        &self,
+        lot: u64,
+        polygon: &[Point],
+        level: i32,
+        other: OtherAreas,
+        ignore: impl Fn(u64) -> bool,
+    ) -> Result<Vec<u64>, Unsupported> {
+        self.intersections(lot, polygon, level, false, other, |object, area| {
+            let mask = area.intersection;
+            if ignore(object.owner) || mask & 0x84 != 0 {
+                return Ok(None);
+            }
+            if mask & 0x300 != 0 {
+                let catalog = self.catalog(object.owner)?.ok_or(Unsupported)?;
+                if mask & 0x100 != 0
+                    && (catalog.object_flags & 0x10_0000 != 0
+                        || catalog.build_categories & 0x4000_010a != 0)
+                    || mask & 0x200 != 0 && catalog.build_categories & 4 != 0
+                {
+                    return Ok(None);
+                }
+            }
+            Ok(Some(object.owner))
+        })
+    }
+
     fn intersections<T>(
         &self,
         lot: u64,
         polygon: &[Point],
         level: i32,
         categories_only: bool,
+        other: OtherAreas,
         select: impl Fn(&Placement, &Area) -> Result<Option<T>, Unsupported>,
     ) -> Result<Vec<T>, Unsupported> {
         let limits = bounds(polygon).ok_or(Unsupported)?;
         if !self.grids(lot)?.touches_grid(limits, level) {
             return Ok(vec![]);
         }
+        let fresh;
         let mut cache = self.candidate.placements.borrow_mut();
-        let objects = cache
-            .entry((lot, level, categories_only))
-            .or_insert_with(|| self.collect_placements(lot, level, categories_only))
-            .as_ref()
-            .map_err(|_| Unsupported)?;
+        let objects = if other == OtherAreas::Placement {
+            cache
+                .entry((lot, level, categories_only))
+                .or_insert_with(|| self.collect_placements(lot, level, categories_only, other))
+                .as_ref()
+                .map_err(|_| Unsupported)?
+        } else {
+            fresh = self.collect_placements(lot, level, categories_only, other)?;
+            &fresh
+        };
         let mut hits = Vec::new();
         for object in objects {
             for area in &object.projection.areas {

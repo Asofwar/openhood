@@ -19,6 +19,8 @@ mod overlap;
 pub(crate) mod pair;
 pub(crate) mod social;
 pub(crate) use neighbours::overlapping_objects;
+#[cfg(native_stubs)]
+pub(in crate::saved_native_reader) use neighbours::{scripted, tile_sims};
 
 pub(crate) fn instances<'a>(
     reader: &'a super::Reader,

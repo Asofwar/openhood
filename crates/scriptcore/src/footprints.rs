@@ -35,6 +35,21 @@ pub(crate) struct AreaShape {
     surface_attributes: u32,
 }
 
+#[cfg(native_stubs)]
+impl AreaShape {
+    pub(crate) fn intersection(&self) -> u32 {
+        self.intersection
+    }
+
+    pub(crate) fn surface_type(&self) -> u32 {
+        self.surface_type
+    }
+
+    pub(crate) fn surface_attributes(&self) -> u32 {
+        self.surface_attributes
+    }
+}
+
 /// Area names, authored flags, current flags and object-local outlines of one list.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct AreaList {
@@ -256,16 +271,16 @@ impl FootprintState {
             .any(|list| list.states.iter().any(|flags| flags & REQUIRED == REQUIRED))
     }
 
-    /// Name, intersection mask and surface mask of every enabled placement
-    /// area in list order. Placement traces name the areas they refuse.
+    /// Every enabled placement area in list order with its name, as the
+    /// placement test visits them.
     #[cfg(native_stubs)]
-    pub(crate) fn active_placement_areas(&self) -> Vec<[u32; 3]> {
+    pub(crate) fn active_placement_shapes(&self) -> Vec<(u32, &AreaShape)> {
         const REQUIRED: u32 = AREA_ENABLED | 1;
         self.lists
             .iter()
             .flat_map(|list| list.names.iter().zip(&list.states).zip(&list.shapes))
             .filter(|((_, &flags), _)| flags & REQUIRED == REQUIRED)
-            .map(|((&name, _), shape)| [name, shape.intersection, shape.surface_type])
+            .map(|((&name, _), shape)| (name, shape))
             .collect()
     }
 
@@ -505,19 +520,23 @@ mod tests {
 
     #[cfg(native_stubs)]
     #[test]
-    fn active_placement_areas_list_only_enabled_placement_areas_with_their_masks() {
+    fn active_placement_shapes_list_only_enabled_placement_areas_with_their_masks() {
         let mut jig = area(0x0583_6EF7, 5);
         (jig.intersection, jig.surface_type) = (8, 0x40);
         let mut route = area(2, 6);
         route.surface_type = 3;
         let primary = resource(vec![jig, route, area(4, 1), area(3, 5)], vec![]);
         let mut state = FootprintState::created([None; 2], [Some(&primary), None]).unwrap();
-        assert_eq!(
-            state.active_placement_areas(),
-            [[0x0583_6EF7, 8, 0x40], [3, 0, 0]]
-        );
+        let masks = |state: &FootprintState| {
+            state
+                .active_placement_shapes()
+                .into_iter()
+                .map(|(name, a)| [name, a.intersection(), a.surface_type()])
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(masks(&state), [[0x0583_6EF7, 8, 0x40], [3, 0, 0]]);
         assert!(state.enable(0x0583_6EF7, false));
-        assert_eq!(state.active_placement_areas(), [[3, 0, 0]]);
+        assert_eq!(masks(&state), [[3, 0, 0]]);
         assert!(state.has_placement_area());
     }
 

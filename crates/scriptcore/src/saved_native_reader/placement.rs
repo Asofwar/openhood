@@ -3,6 +3,8 @@
 use crate::route_plan::Unsupported;
 
 #[cfg(native_stubs)]
+mod areas;
+#[cfg(native_stubs)]
 mod depth;
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]

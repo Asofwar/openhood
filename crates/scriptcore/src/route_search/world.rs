@@ -312,6 +312,18 @@ impl SavedLots {
 }
 
 impl<'a> SavedSearchWorld<'a> {
+    /// The mounted reader behind a saved-world search, when there is one.
+    #[cfg(native_stubs)]
+    pub(crate) fn reader(&self) -> Option<&'a crate::saved_native_reader::Reader> {
+        self.reader
+    }
+
+    /// World sea height, or the dry-world value without world water.
+    #[cfg(native_stubs)]
+    pub(crate) fn sea_height(&self) -> f32 {
+        self.sea_level.unwrap_or(NO_WATER_HEIGHT)
+    }
+
     fn from_lots(
         objects: &'a NativeObjects,
         package: &'a Package,

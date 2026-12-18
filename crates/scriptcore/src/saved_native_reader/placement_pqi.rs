@@ -23,9 +23,11 @@ use std::ffi::c_void;
 pub(crate) mod errors;
 
 const ENTRY: &str = "World_TestObjectPlacementPQI";
+/// TemporaryPlacement: other objects are tested with their routing areas.
+const TEMPORARY: u32 = 0x40;
 const SKIP_SLOPE: u32 = 0x20_0000;
 const CHECK_POND: u32 = 0x40_0000;
-const LOT_CONSTRAINTS: u32 = 0x40 | 0x200 | 0x2000 | 0x8000 | 0x1_0000 | 0x10_0000 | 0x200_0000;
+const LOT_CONSTRAINTS: u32 = 0x200 | 0x2000 | 0x8000 | 0x1_0000 | 0x10_0000 | 0x200_0000;
 
 /// The supplied quaternion turns +Z. The game levels that direction before
 /// comparing it with +Z, then subtracts the lot heading from the signed turn.
@@ -115,6 +117,8 @@ fn refusal(
             local: [point.x, point.z],
             angle: local_angle(pose.rotation, frame.heading),
             routable: options & ROUTABLE != 0,
+            off_lot: options & ALLOW_OFF_LOT != 0,
+            temporary: options & TEMPORARY != 0,
             ignored,
         };
         let subject = PlacementSubject::new(reader, object.guid, level)?;

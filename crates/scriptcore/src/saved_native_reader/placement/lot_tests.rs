@@ -31,6 +31,10 @@ const WALL_MODEL: Tgi = Tgi {
     instance: 104,
     ..DEFINITION
 };
+const JIG_MODEL: Tgi = Tgi {
+    instance: 105,
+    ..DEFINITION
+};
 const SLOTS: Tgi = Tgi {
     type_id: lot::RSLT_TYPE,
     ..DEFINITION
@@ -118,6 +122,12 @@ fn package(
     } else {
         mask.extend([15; 24]);
         mask[16 + 2 * 4] = 0;
+        // No painted floor anywhere on the ground.
+        let mut patterns = words(&[1, 7, 5, 1]);
+        patterns.extend([0; 7 * 5 * 4 * 2]);
+        writer
+            .add(lot::floors::floor_pattern_key(LOT), &patterns, false)
+            .unwrap();
     }
     writer
         .add(lot::floors::floor_mask_key(LOT), &mask, false)
@@ -134,6 +144,14 @@ fn package(
     }
     writer
         .add(lot::floors::deck_foundation_key(LOT), &deck, false)
+        .unwrap();
+    // Definition 0 has one room, on the last tile (5, 3).
+    let mut rooms = words(&[1, 6, 4, 1]);
+    for cell in 0..24 {
+        rooms.extend((if cell == 23 { 21i16 } else { 0 }).to_le_bytes().repeat(4));
+    }
+    writer
+        .add(lot::rooms::definition_key(LOT, 0), &rooms, false)
         .unwrap();
     for (kind, room) in [(2, 9i16), (3, 17i16)] {
         let mut grid = words(&[1, 6, 4, 1]);
@@ -204,6 +222,9 @@ fn package(
     writer.add(SLOTS, &table, false).unwrap();
     let definition = catalog_definition(0x15, &[0; 5]);
     writer.add(FREE_MODEL, &definition, false).unwrap();
+    // The placement words of the UFO abduction jig.
+    let definition = catalog_definition(0x1a, &[0x2_0000, 0, 0, 0x1c, 0, 0]);
+    writer.add(JIG_MODEL, &definition, false).unwrap();
     for (key, wall) in [(MOVABLE_MODEL, 0), (WALL_MODEL, 2)] {
         let definition = catalog_definition(0x1a, &[0x3_0000, 0x2000, wall, 0x10, 0, 0]);
         let profile = oh_formats::objd::routing(&definition).unwrap();
@@ -496,6 +517,8 @@ fn placement_tests_the_whole_outline_and_only_ignores_named_obstacles() {
                     local,
                     angle: 0.,
                     routable: false,
+                    off_lot: false,
+                    temporary: false,
                     ignored,
                 },
             )
@@ -1289,5 +1312,122 @@ fn the_original_standard_import_borrows_a_safearray_of_exclusions() {
         assert_eq!(standard_search(StandardAutomation, null_mut()), (1, NEXT));
         let readers = READERS.lock().unwrap();
         assert!(readers.active.as_ref().unwrap().unimplemented.is_empty());
+    });
+}
+
+/// A jig-like model: an outside ground area and an air area one storey up.
+fn jig_request() -> u64 {
+    use crate::{footprints::FootprintState, saved_native_reader::footprints::ObjectFootprint};
+    use oh_formats::footprint::{Area, Footprint, AREA_ENABLED};
+    let object = model_request(JIG_MODEL).object;
+    let area = |name, level_offset, surface_type| Area {
+        name,
+        priority: 0,
+        flags: 1 | AREA_ENABLED,
+        intersection: 8,
+        surface_type,
+        extra_mask: None,
+        surface_attributes: 2,
+        level_offset,
+        height: None,
+        bounds: [-0.4, -0.4, 0.4, 0.4],
+        points: vec![[-0.4, -0.4], [0.4, -0.4], [0.4, 0.4], [-0.4, 0.4]],
+    };
+    let resource = Footprint {
+        version: 6,
+        areas: vec![area(0xA1, 1, 0x40), area(0xA3, 0, 3)],
+        slots: vec![],
+    };
+    let state = FootprintState::created([None; 2], [Some(&resource), None]).unwrap();
+    READERS
+        .lock()
+        .unwrap()
+        .active
+        .as_mut()
+        .unwrap()
+        .footprints
+        .insert(object, ObjectFootprint::Loaded(state));
+    object
+}
+
+#[test]
+#[allow(unsafe_code)]
+fn own_areas_answer_an_established_failure_and_name_an_unanswered_check() {
+    use crate::saved_native_reader::placement_pqi;
+    use std::ptr::null;
+
+    // StreetsAndSidewalks with and without AllowOffLot, not Routable.
+    const OFF_LOT: u32 = 0x4_0180;
+    with_lot(|_| {
+        let jig = jig_request();
+        let at = |flags, point: [f32; 3]| {
+            let rotation = [0_f32, 0., 0., 1.];
+            unsafe {
+                placement_pqi::test(
+                    jig,
+                    flags,
+                    null(),
+                    point.as_ptr().cast(),
+                    rotation.as_ptr().cast(),
+                )
+            }
+        };
+        let unsupported = || {
+            READERS
+                .lock()
+                .unwrap()
+                .active
+                .as_ref()
+                .unwrap()
+                .unimplemented
+                .get("World_TestObjectPlacementPQI")
+                .copied()
+        };
+        // The outside ground area covers a room sector.
+        assert_eq!(at(OFF_LOT, [5.5, 5., 3.5]), 0);
+        // TemporaryPlacement changes only which areas of other objects count.
+        assert_eq!(at(OFF_LOT | 0x40, [5.5, 5., 3.5]), 0);
+        // The outline crosses the lot edge without AllowOffLot.
+        assert_eq!(at(0x180, [0.2, 5., 2.5]), 0);
+        assert_eq!(unsupported(), None);
+        // A clear outdoor spot still needs the unanswered height, stair
+        // and object checks.
+        assert_eq!(at(OFF_LOT, [0.5, 5., 2.5]), 0);
+        assert_eq!(unsupported(), Some(1));
+    });
+}
+
+#[test]
+fn temporary_placement_tests_whole_tiles_against_routing_areas() {
+    use crate::saved_native_reader::footprints::ObjectFootprint;
+    with_lot(|package| {
+        {
+            let mut readers = READERS.lock().unwrap();
+            let reader = readers.active.as_mut().unwrap();
+            let Some(ObjectFootprint::Loaded(state)) = reader.footprints.get_mut(&8) else {
+                unreachable!()
+            };
+            // A placement area without the routing bit on tile (1, 0).
+            assert!(state.enable(3, true));
+        }
+        // The delegate accepts only the furnished tile (1, 0).
+        let target = [1.5, 5., 0.5];
+        let search = |flags| {
+            let mut query = model_request(MOVABLE_MODEL);
+            query.flags = flags;
+            mounted::find(query, Some(package), |point, _| Ok(point == target))
+                .map(|found| found.map(|(point, _)| point))
+        };
+        // PreferEmptyTiles skips it. With TemporaryPlacement the furniture
+        // has no routing area for the whole-tile test to hit.
+        assert_ne!(search(4), Ok(Some(target)));
+        assert_eq!(search(0x44), Ok(Some(target)));
+        // A Sim outline with TemporaryPlacement stays unsupported.
+        let mut sim = request();
+        sim.flags = 0x50;
+        assert_eq!(
+            mounted::find(sim, Some(package), |_, _| Ok(true)),
+            Err(Unsupported)
+        );
     });
 }

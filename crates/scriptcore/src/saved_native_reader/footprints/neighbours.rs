@@ -21,14 +21,14 @@ struct Snapshot {
     found: Vec<(u64, bool)>,
 }
 
-pub(super) fn scripted(r: &Reader, id: u64) -> bool {
+pub(in crate::saved_native_reader) fn scripted(r: &Reader, id: u64) -> bool {
     r.components
         .get(&id)
         .is_some_and(|c| c.script_class.is_some())
         || r.dynamic.get(&id).is_some_and(|d| d.script.is_some())
 }
 
-pub(super) fn tile_sims(
+pub(in crate::saved_native_reader) fn tile_sims(
     reader: &Reader,
     lot: &LotView,
     level: i32,

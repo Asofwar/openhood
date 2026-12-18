@@ -11,9 +11,11 @@ extern "system" {
 
 /// The retail error set keeps the first entry for the requested position.
 /// The additional indexes by type, position and object are not enumerated.
-fn pair(reason: Refusal) -> Option<(u64, u64)> {
-    Some(match reason {
-        Refusal::Material => return None,
+/// An own-area failure without an established pair cannot be reported.
+fn pair(reason: Refusal) -> Result<Option<(u64, u64)>, Unsupported> {
+    Ok(Some(match reason {
+        Refusal::Material => return Ok(None),
+        Refusal::Area { code, .. } => return code.map(Some).ok_or(Unsupported),
         Refusal::Pond => (0x3d, 0),
         Refusal::InvalidInput => (0, 0),
         Refusal::Outside => (2, 0),
@@ -22,7 +24,7 @@ fn pair(reason: Refusal) -> Option<(u64, u64)> {
         Refusal::Follower(id) | Refusal::Overlap(id) => (0x11, id),
         Refusal::MissingFloor(owner) => (0x34, owner),
         Refusal::NoRoute => (0xe8, 0),
-    })
+    }))
 }
 
 pub(crate) struct Outputs {
@@ -53,7 +55,7 @@ impl Outputs {
     }
 
     pub(super) unsafe fn write(self, reason: Refusal) -> Result<(), Unsupported> {
-        let value = pair(reason);
+        let value = pair(reason)?;
         let block = |id: Option<u64>| {
             let words = id.map(|n| [n as u32, (n >> 32) as u32]);
             allocate_counted_words(words.as_ref().map_or(&[][..], |v| &v[..]))
@@ -81,7 +83,7 @@ impl Outputs {
     /// Both ref variables are initialized on entry. The position-only
     /// overload aliases them, so only the final (data) value is observable.
     pub(super) unsafe fn write_automation(self, reason: Refusal) -> Result<(), Unsupported> {
-        let value = pair(reason);
+        let value = pair(reason)?;
         let data = value.map(|(_, owner)| owner);
         if self.types == self.data {
             unsafe { safearray::replace_allow_empty(self.data.cast(), data.as_slice()) }
@@ -124,15 +126,18 @@ mod tests {
 
     #[test]
     fn missing_inputs_and_geometry_errors_have_no_obstructing_object() {
-        assert_eq!(pair(Refusal::InvalidInput), Some((0, 0)));
-        assert_eq!(pair(Refusal::MissingFloor(75)), Some((52, 75)));
-        assert_eq!(pair(Refusal::Overlap(99)), Some((17, 99)));
-        assert_eq!(pair(Refusal::NoRoute), Some((232, 0)));
-        assert_eq!(pair(Refusal::Outside), Some((2, 0)));
-        assert_eq!(pair(Refusal::MissingLevel), Some((3, 0)));
-        assert_eq!(pair(Refusal::Slope), Some((63, 0)));
-        assert_eq!(pair(Refusal::Pond), Some((61, 0)));
-        assert_eq!(pair(Refusal::Material), None);
+        assert_eq!(pair(Refusal::InvalidInput).unwrap(), Some((0, 0)));
+        assert_eq!(pair(Refusal::MissingFloor(75)).unwrap(), Some((52, 75)));
+        assert_eq!(pair(Refusal::Overlap(99)).unwrap(), Some((17, 99)));
+        assert_eq!(pair(Refusal::NoRoute).unwrap(), Some((232, 0)));
+        assert_eq!(pair(Refusal::Outside).unwrap(), Some((2, 0)));
+        assert_eq!(pair(Refusal::MissingLevel).unwrap(), Some((3, 0)));
+        assert_eq!(pair(Refusal::Slope).unwrap(), Some((63, 0)));
+        assert_eq!(pair(Refusal::Pond).unwrap(), Some((61, 0)));
+        assert_eq!(pair(Refusal::Material).unwrap(), None);
+        let area = |code| Refusal::Area { code, owner: 5 };
+        assert_eq!(pair(area(Some((0x11, 8)))).unwrap(), Some((0x11, 8)));
+        assert!(pair(area(None)).is_err());
     }
 
     #[test]
