@@ -336,13 +336,16 @@ fn an_owner_leaving_every_lot_takes_its_shape_into_the_world() -> anyhow::Result
     Ok(())
 }
 
-/// Objects_SetTransform to world X `x`, tilted about the local X axis.
-fn tilt_to(x: f32, angle: f32) {
+/// Objects_SetTransform to world X `x`, tilted about the local X axis and
+/// then turned by `yaw` about the world Y axis.
+fn tilt_to(x: f32, angle: f32, yaw: f32) {
     let (s, c) = angle.sin_cos();
+    let (sy, cy) = yaw.sin_cos();
+    let turn = |[x, y, z]: [f32; 3]| [x * cy + z * sy, y, z * cy - x * sy, 0.];
     let rows: [[f32; 4]; 4] = [
-        [1., 0., 0., 0.],
-        [0., c, s, 0.],
-        [0., -s, c, 0.],
+        turn([1., 0., 0.]),
+        turn([0., c, s]),
+        turn([0., -s, c]),
         [x, 0., 40.5, 1.],
     ];
     let mut bytes = [0; 64];
@@ -374,10 +377,16 @@ fn a_tilted_owner_projects_its_shape_onto_the_ground() -> anyhow::Result<()> {
             [x - 30., z - 40.]
         }))
     };
-    tilt_to(30.5, 0.5);
+    tilt_to(30.5, 0.5, 0.);
     assert_outline(&shape_outline(), &projected()?);
-    // A second tilted move starts from the tilted registration.
-    tilt_to(31., -0.3);
+    // Tilt and yaw together mix both axes.
+    tilt_to(31., -0.3, 0.7);
+    assert_outline(&shape_outline(), &projected()?);
+    // Lying on its side collapses the outline to a strip; the next move
+    // projects the footprint anew instead of inverting the strip.
+    tilt_to(30.5, std::f32::consts::FRAC_PI_2, 0.4);
+    assert_outline(&shape_outline(), &projected()?);
+    tilt_to(31., 0.2, -0.5);
     assert_outline(&shape_outline(), &projected()?);
     move_to(31.);
     assert_outline(&shape_outline(), &shifted(1.));

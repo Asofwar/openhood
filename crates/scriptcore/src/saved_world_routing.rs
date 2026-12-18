@@ -60,6 +60,10 @@ pub(crate) struct SavedWorldRouting {
     removed_owners: HashSet<u64>,
     /// Rebuilt first-group outlines in lot coordinates, by lot and shape index.
     outlines: HashMap<(u64, u32), Outline>,
+    /// Outlines rebuilt from the footprint flags, in lot coordinates at the
+    /// pose they were rebuilt in. A move projects these (or the cached saved
+    /// group) anew, as the original does, rather than the last moved outline.
+    base_outlines: HashMap<(u64, u32), Outline>,
     /// Lot footprints that reach into the world.
     pub(crate) blockers: WorldBlockers,
     world_shapes: HashMap<u64, world_blockers::OwnerShapes>,
@@ -109,6 +113,7 @@ impl SavedWorldRouting {
             portals.retain(|p| !owners.contains(&p.owner));
         }
         self.outlines.retain(|&(lot, _), _| lot != id);
+        self.base_outlines.retain(|&(lot, _), _| lot != id);
         for &owner in owners {
             self.remove_owner_shapes(owner);
         }
@@ -165,6 +170,7 @@ impl SavedWorldRouting {
     #[track_caller]
     pub(crate) fn restore_saved_shapes(&mut self, owner: u64) {
         self.mark_shapes_stale(owner);
+        self.forget_base_outline(owner);
         if self.refresh_world_owner(owner) {
             self.stale_shapes.remove(&owner);
         }
@@ -202,7 +208,8 @@ impl SavedWorldRouting {
         let Some((key, outline)) = replaced else {
             return false;
         };
-        self.outlines.insert(key, outline);
+        self.outlines.insert(key, outline.clone());
+        self.base_outlines.insert(key, outline);
         if !self.refresh_world_owner(owner) {
             return false;
         }
@@ -210,13 +217,24 @@ impl SavedWorldRouting {
         true
     }
 
+    fn forget_base_outline(&mut self, owner: u64) {
+        let shape_spaces = &self.shape_spaces;
+        self.base_outlines.retain(|&(lot, index), _| {
+            shape_spaces
+                .get(&lot)
+                .and_then(|spaces| spaces.geometry.owner(index))
+                != Some(owner)
+        });
+    }
+
     /// Carries the owner's only object shape with its object.
     ///
-    /// The original registers the footprint again at the object's new pose.
-    /// For an upright move this equals moving the registered first-group
-    /// outline rigidly: `step` maps a world XZ point from the old pose to the
-    /// new one. The object's Location must stay on the shape's lot and
-    /// level, or leave every lot. Owners whose shapes cannot be carried stay
+    /// The original registers the footprint again at the object's new pose
+    /// by projecting it through the whole transform. `step` maps a world XZ
+    /// point of the base outline (the cached saved group, or the outline last
+    /// rebuilt from the flags) from the pose it was built in to the new pose.
+    /// The object's Location must stay on the shape's lot and level, or
+    /// leave every lot. Owners whose shapes cannot be carried stay
     /// unusable, as after an unresolved flag change.
     #[track_caller]
     pub(crate) fn move_owner_outline(
@@ -275,7 +293,7 @@ impl SavedWorldRouting {
             return Err("stale");
         }
         let key = (lot_id, shape.index);
-        let current = match self.outlines.get(&key) {
+        let current = match self.base_outlines.get(&key) {
             Some(outline) => outline,
             None => {
                 &shape
@@ -388,6 +406,7 @@ impl SavedWorldRouting {
             return false;
         }
         self.mark_shapes_stale(owner);
+        self.forget_base_outline(owner);
         self.stale_shapes.remove(&owner);
         self.removed_owners.insert(owner);
         self.blockers.resolved(owner);
@@ -670,6 +689,7 @@ impl SavedWorldRouting {
             stale_shapes: HashSet::new(),
             removed_owners: HashSet::new(),
             outlines: HashMap::new(),
+            base_outlines: HashMap::new(),
             blockers,
             world_shapes,
         })

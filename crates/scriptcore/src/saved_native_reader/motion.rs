@@ -115,6 +115,8 @@ fn pose_changed(reader: &mut Reader, guid: u64, before: Option<NativeWorldPose>)
 pub(super) struct ShapePose {
     pub(super) saved: NativeWorldPose,
     pub(super) registered: NativeWorldPose,
+    /// Where the base outline that a move projects anew was built.
+    pub(super) base: NativeWorldPose,
 }
 
 #[cfg(native_stubs)]
@@ -123,6 +125,7 @@ impl ShapePose {
         Self {
             saved: pose,
             registered: pose,
+            base: pose,
         }
     }
 }
@@ -175,7 +178,7 @@ pub(super) fn carry_shapes(reader: &mut Reader, guid: u64) {
             (_, _, None) => Err("no_level"),
             // The original projects the footprint through the whole
             // transform, so a tilted pose needs no special case.
-            (Some(after), Some(lot), Some(level)) => rigid_step(before, after)
+            (Some(after), Some(lot), Some(level)) => rigid_step(poses.base, after)
                 .ok_or("singular")
                 .and_then(|step| routing.move_owner_outline(guid, (lot, level), step)),
         }
@@ -244,7 +247,7 @@ pub(super) fn upright(pose: &NativeWorldPose) -> bool {
 /// Maps a world XZ point of a footprint at `before` to the same footprint
 /// point at `after`. A footprint point (x, 0, z) is registered at the X and
 /// Z of its image through the whole transform, so the XZ parts of the X and
-/// Z axes are inverted at `before`; `None` when they are singular.
+/// Z axes are inverted at `before`; `None` when they are (nearly) singular.
 #[cfg(native_stubs)]
 fn rigid_step(
     before: NativeWorldPose,
@@ -253,7 +256,9 @@ fn rigid_step(
     let [a, _, b] = before.x_axis();
     let [c, _, d] = before.z_axis();
     let determinant = a * d - b * c;
-    if determinant == 0. || !determinant.is_finite() {
+    // A nearly edge-on projection would magnify the outline's rounding.
+    let scale = (a * a + b * b).sqrt() * (c * c + d * d).sqrt();
+    if !determinant.is_finite() || determinant.abs() < 1e-3 * scale || scale == 0. {
         return None;
     }
     let [ox, _, oz] = before.position;
