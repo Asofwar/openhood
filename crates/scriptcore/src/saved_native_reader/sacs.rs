@@ -390,7 +390,7 @@ fn advance_now(reader: &mut Reader, handle: u32, frame: &mut Frame, origin: &Ori
     reader
         .pending_sacs_entries
         .retain(|previous| *previous != handle);
-    advance_driver(reader, handle, frame, origin);
+    advance_driver(reader, handle, frame, origin, true);
 }
 
 /// Components enumerate their existing drivers in acquisition order.
@@ -447,7 +447,7 @@ pub(crate) fn update_sacs() -> usize {
         };
         for handle in std::mem::take(&mut reader.pending_sacs_entries) {
             let origin = Origin::new(reader, "update", handle);
-            if advance_driver(reader, handle, &mut frame, &origin) {
+            if advance_driver(reader, handle, &mut frame, &origin, false) {
                 applied += 1;
             }
             commit(reader, &mut frame, &origin);
@@ -457,12 +457,19 @@ pub(crate) fn update_sacs() -> usize {
     applied
 }
 
-fn advance_driver(reader: &mut Reader, handle: u32, frame: &mut Frame, origin: &Origin) -> bool {
+/// `direct` marks a pass made inside a native call instead of the frame pass.
+fn advance_driver(
+    reader: &mut Reader,
+    handle: u32,
+    frame: &mut Frame,
+    origin: &Origin,
+    direct: bool,
+) -> bool {
     // While this driver is executing, a Prop may add components to the
     // same world. Keep the reader lock and return the driver to its slot
     // before delivering callbacks or advancing another handle.
     if let Some(mut driver) = reader.runtime_drivers.remove(&handle) {
-        let ok = run_driver(reader, handle, frame, &mut driver, origin);
+        let ok = run_driver(reader, handle, frame, &mut driver, origin, direct);
         reader.runtime_drivers.insert(handle, driver);
         return ok;
     }
@@ -476,7 +483,7 @@ fn advance_driver(reader: &mut Reader, handle: u32, frame: &mut Frame, origin: &
     let Some(super::SavedPayload::Driver(mut driver)) = payload.take() else {
         unreachable!()
     };
-    let ok = run_driver(reader, handle, frame, &mut driver, origin);
+    let ok = run_driver(reader, handle, frame, &mut driver, origin, direct);
     reader.payloads[ordinal] = Some(super::SavedPayload::Driver(driver));
     ok
 }
@@ -487,6 +494,7 @@ fn run_driver(
     frame: &mut Frame,
     driver: &mut SavedDriver,
     origin: &Origin,
+    direct: bool,
 ) -> bool {
     let world = &reader.world;
     let live = |guid| world.handle_for_guid(guid).is_some();
@@ -503,19 +511,14 @@ fn run_driver(
         };
     }
     // The manager retries a driver while it asks for another immediate
-    // update. Unconsumed work after ten passes goes back on the next frame.
-    for _ in 0..10 {
-        #[cfg(native_stubs)]
-        let advanced = driver.advance_in(frame, &mut props::DriverScene { reader, origin });
-        #[cfg(not(native_stubs))]
-        let advanced = driver.advance_in(frame, &mut (live, || reader.sacs_random.unit()));
-        if let Err(steps) = advanced {
-            refuse_steps(reader, REQUEST, origin, &steps);
-            return false;
-        }
-        if !driver.ready() {
-            break;
-        }
+    // update. Unconsumed work goes back on the next frame.
+    #[cfg(native_stubs)]
+    let advanced = driver.run_pass(frame, &mut props::DriverScene { reader, origin }, direct);
+    #[cfg(not(native_stubs))]
+    let advanced = driver.run_pass(frame, &mut (live, || reader.sacs_random.unit()), direct);
+    if let Err(steps) = advanced {
+        refuse_steps(reader, REQUEST, origin, &steps);
+        return false;
     }
     if driver.needs_update() {
         schedule(reader, handle);
