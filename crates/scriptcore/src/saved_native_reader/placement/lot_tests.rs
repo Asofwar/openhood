@@ -1260,6 +1260,144 @@ fn placement_pqi_checks_the_supplied_outline_without_searching_for_a_clear_tile(
     });
 }
 
+fn refused_steps() -> Vec<crate::saved_native_reader::placement::Step> {
+    crate::saved_native_reader::placement::STEPS.with(|steps| steps.take())
+}
+
+#[test]
+fn every_search_step_names_its_refusal_once() {
+    use crate::saved_native_reader::placement::Step;
+    use std::collections::HashSet;
+
+    refused_steps();
+    let about = || "object=F000000000008C50 flags=0x56 candidates=3".to_owned();
+    let mut names = HashSet::new();
+    for &step in Step::ALL {
+        // The line is only built for a refusal.
+        assert!(step.named(Ok(1), || unreachable!()).is_ok());
+        assert!(step.named::<u8>(Err(Unsupported), about).is_err());
+        let name = step.name();
+        assert!(name.starts_with("search_"));
+        assert!(names.insert(name), "{name} names two steps");
+    }
+    assert_eq!(refused_steps(), Step::ALL);
+    // A covering step stays silent when a rule inside named the refusal.
+    let inner = || Step::LotFloor.named::<u8>(Err(Unsupported), about);
+    assert!(Step::LotContour.covering(inner, about).is_err());
+    assert_eq!(refused_steps(), [Step::LotFloor]);
+    assert!(Step::LotContour
+        .covering::<u8>(|| Err(Unsupported), about)
+        .is_err());
+    assert_eq!(refused_steps(), [Step::LotContour]);
+}
+
+#[test]
+fn a_refusal_inside_the_lot_search_is_recorded_under_its_step() {
+    use crate::saved_native_reader::placement::Step;
+
+    with_lot(|package| {
+        refused_steps();
+        let query = model_request(MOVABLE_MODEL);
+        // The validator refuses the first tile the search offers.
+        let found = mounted::find(query, Some(package), |_, _| Err(Unsupported));
+        assert_eq!(found, Err(Unsupported));
+        assert_eq!(refused_steps(), [Step::LotValidator]);
+        // Without the save package the search stops before its first step.
+        assert_eq!(
+            mounted::find(request(), None, |_, _| Ok(true)),
+            Err(Unsupported)
+        );
+        assert_eq!(refused_steps(), [Step::WorldPackage]);
+    });
+}
+
+#[test]
+fn a_refusal_of_the_world_walk_or_a_crossed_lot_is_recorded_under_the_innermost_step() {
+    use crate::saved_native_reader::placement::{Step, REFUSED};
+
+    with_lot_frame([6., 1., 8., 0.], |package| {
+        let walk = |world_only, initial, refuse_lot: bool| {
+            let mut query = request();
+            query.start = [5.75, 20., 9.25];
+            query.flags = 0;
+            query.radius = 2.;
+            query.world_only = world_only;
+            query.initial = initial;
+            refused_steps();
+            REFUSED.with(|refused| refused.borrow_mut().take());
+            let found = mounted::find(query, Some(package), |point, _| {
+                let world = point[0].fract() == 0.75;
+                if world == refuse_lot {
+                    Ok(false)
+                } else {
+                    Err(Unsupported)
+                }
+            });
+            assert_eq!(found, Err(Unsupported));
+            refused_steps()
+        };
+        assert_eq!(walk(true, -1, false), [Step::WorldValidator]);
+        // The walk moves on to the lot, whose own step is the only one named.
+        assert_eq!(walk(false, -1, true), [Step::LotValidator]);
+        // A lot rule that names itself leaves the crossing step silent.
+        assert_eq!(walk(false, 0, true), []);
+        let rule = REFUSED.with(|refused| refused.borrow_mut().take());
+        assert_eq!(rule.as_deref(), Some("lot_options"));
+    });
+}
+
+#[test]
+#[allow(unsafe_code)]
+fn placement_pqi_accepts_a_pose_off_the_world_plane() {
+    use crate::saved_native_reader::placement_pqi;
+    use std::ptr::null;
+
+    const INF: f32 = f32::INFINITY;
+    with_lot(|_| {
+        let model = model_request(MOVABLE_MODEL).object;
+        let at = |object, flags, point: [f32; 3]| {
+            let rotation = [0_f32, 0.8902196, 0., -0.4555317];
+            unsafe {
+                placement_pqi::test(
+                    object,
+                    flags,
+                    null(),
+                    point.as_ptr().cast(),
+                    rotation.as_ptr().cast(),
+                )
+            }
+        };
+        let unsupported = || {
+            READERS
+                .lock()
+                .unwrap()
+                .active
+                .as_ref()
+                .unwrap()
+                .unimplemented
+                .get("World_TestObjectPlacementPQI")
+                .copied()
+        };
+        // FindGoodLocationNearby from Vector3.Invalid snaps Y to -100 and
+        // asks for a routable pose. No lot holds such a point, every
+        // height sample there is -100, and no moving body reaches it.
+        for point in [[INF, -100., INF], [-INF, 5., 1.5], [1.5, INF, f32::NAN]] {
+            for object in [model, 7] {
+                assert_eq!(at(object, 0x10, point), 1);
+                assert_eq!(at(object, 0x20_0010, point), 1);
+            }
+        }
+        assert_eq!(unsupported(), None);
+        // The pond and surface tests at such a point are not established,
+        // and neither is a height that is not a number above the world.
+        for flags in [0x40_0000, 0x800, 0x1000, 0x2_0000] {
+            assert_eq!(at(model, flags, [INF, -100., INF]), 0);
+        }
+        assert_eq!(at(model, 0x10, [1.5, f32::NAN, 1.5]), 0);
+        assert_eq!(unsupported(), Some(5));
+    });
+}
+
 #[test]
 #[allow(unsafe_code)]
 fn allow_off_lot_only_matters_for_an_outline_that_leaves_the_lot() {

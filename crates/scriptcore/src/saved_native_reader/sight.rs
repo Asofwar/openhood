@@ -259,6 +259,19 @@ pub(super) mod bridge {
         Some((state.position, exact))
     }
 
+    type CachedBounds = Option<[[f32; 3]; 2]>;
+
+    fn bounds_cache() -> &'static Mutex<HashMap<Tgi, CachedBounds>> {
+        static CACHE: OnceLock<Mutex<HashMap<Tgi, CachedBounds>>> = OnceLock::new();
+        CACHE.get_or_init(Default::default)
+    }
+
+    /// Gives a model key the bounds of a proxy a test cannot mount.
+    #[cfg(test)]
+    pub(in crate::saved_native_reader) fn remember_bounds(key: Tgi, bounds: [[f32; 3]; 2]) {
+        bounds_cache().lock().unwrap().insert(key, Some(bounds));
+    }
+
     /// VPXY bounds by model key; `None` when the proxy cannot be read.
     ///
     /// Saved keys name group 0 while the installed proxies sit in group 1,
@@ -267,12 +280,10 @@ pub(super) mod bridge {
     /// A null key keeps the Model component's initial bounds. A failed mount
     /// or read is not cached, so a later query tries again.
     pub(in crate::saved_native_reader) fn model_bounds(key: Tgi) -> Option<[[f32; 3]; 2]> {
-        type Bounds = Option<[[f32; 3]; 2]>;
-        static CACHE: OnceLock<Mutex<HashMap<Tgi, Bounds>>> = OnceLock::new();
         if key.instance == 0 {
             return Some(INITIAL_MODEL_BOUNDS);
         }
-        let cache = CACHE.get_or_init(Default::default);
+        let cache = bounds_cache();
         if let Some(found) = cache.lock().ok()?.get(&key) {
             return *found;
         }

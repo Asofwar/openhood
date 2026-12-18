@@ -48,8 +48,13 @@ pub(super) const ALLOW_OFF_LOT: u32 = 0x4_0000;
 #[cfg(native_stubs)]
 pub(super) fn trace(stage: &str, detail: impl FnOnce() -> String) {
     if std::env::var_os("OPENHOOD_QUERY_TRACE").is_some() {
-        eprintln!("PLACEMENT_FAIL stage={stage} {}", detail());
+        eprintln!("{}", trace_line(stage, &detail()));
     }
+}
+
+#[cfg(native_stubs)]
+fn trace_line(stage: &str, detail: &str) -> String {
+    format!("PLACEMENT_FAIL stage={stage} {detail}")
 }
 
 /// Leave an unsupported placement rule diagnosable, then refuse it.
@@ -57,12 +62,165 @@ pub(super) fn trace(stage: &str, detail: impl FnOnce() -> String) {
 pub(super) fn refuse<T>(stage: &str, detail: impl FnOnce() -> String) -> Result<T, Unsupported> {
     #[cfg(test)]
     REFUSED.with(|refused| *refused.borrow_mut() = Some(stage.to_owned()));
+    NAMED.set(NAMED.get() + 1);
     trace(stage, detail);
     Err(Unsupported)
 }
 
+/// Where a placement search stands when a rule below it refuses. The step
+/// names the refusal in the trace; the answer stays a refusal.
+#[cfg(native_stubs)]
+macro_rules! steps {
+    ($($variant:ident => $name:literal,)*) => {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        pub(super) enum Step {
+            $($variant,)*
+        }
+
+        impl Step {
+            #[cfg(test)]
+            pub(super) const ALL: &'static [Self] = &[$(Self::$variant,)*];
+
+            pub(super) fn name(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $name,)*
+                }
+            }
+        }
+    };
+}
+
+#[cfg(native_stubs)]
+steps! {
+    IgnoredArray => "search_ignored_array",
+    ValidatorLease => "search_validator_lease",
+    WorldReaderLock => "search_world_reader_lock",
+    WorldNoReader => "search_world_no_reader",
+    WorldReaderChanged => "search_world_reader_changed",
+    WorldPackage => "search_world_package",
+    WorldLotQueries => "search_world_lot_queries",
+    WorldStartLot => "search_world_start_lot",
+    WorldExtents => "search_world_extents",
+    WorldSearch => "search_world_offsets",
+    WorldMap => "search_world_map",
+    WorldFailure => "search_world_failure",
+    WorldGround => "search_world_ground",
+    WorldRoutable => "search_world_routable",
+    WorldPondHeight => "search_world_pond_height",
+    WorldRouting => "search_world_routing",
+    WorldBounds => "search_world_bounds",
+    WorldOnPond => "search_world_on_pond",
+    WorldOcean => "search_world_ocean",
+    WorldSlopeLimit => "search_world_slope_limit",
+    WorldSlope => "search_world_slope",
+    WorldDepth => "search_world_depth",
+    WorldDepthFit => "search_world_depth_fit",
+    WorldBridge => "search_world_bridge",
+    WorldWideOccupancy => "search_world_wide_occupancy",
+    WorldOccupancy => "search_world_occupancy",
+    WorldCrossing => "search_world_crossing",
+    WorldMaterial => "search_world_material",
+    WorldValidator => "search_world_validator",
+    WorldCrossedLot => "search_world_crossed_lot",
+    LotStartLevel => "search_lot_start_level",
+    LotFrame => "search_lot_frame",
+    LotTiles => "search_lot_tiles",
+    LotStartRoom => "search_lot_start_room",
+    LotSubject => "search_lot_subject",
+    LotBounds => "search_lot_bounds",
+    LotAngle => "search_lot_angle",
+    LotReaderLock => "search_lot_reader_lock",
+    LotNoReader => "search_lot_no_reader",
+    LotReaderChanged => "search_lot_reader_changed",
+    LotMap => "search_lot_map",
+    LotFailure => "search_lot_failure",
+    LotMissing => "search_lot_missing",
+    LotStorey => "search_lot_storey",
+    LotWalls => "search_lot_walls",
+    LotTileBlocked => "search_lot_tile_blocked",
+    LotRoom => "search_lot_room",
+    LotFloor => "search_lot_floor",
+    LotCentreClear => "search_lot_centre_clear",
+    LotPool => "search_lot_pool",
+    LotTileCentre => "search_lot_tile_centre",
+    LotDepth => "search_lot_depth",
+    LotOcean => "search_lot_ocean",
+    LotDepthFit => "search_lot_depth_fit",
+    LotContour => "search_lot_contour",
+    LotFountain => "search_lot_fountain",
+    LotMaterial => "search_lot_material",
+    LotValidator => "search_lot_validator",
+}
+
+#[cfg(native_stubs)]
+thread_local! {
+    /// Refusals named on this thread so far.
+    static NAMED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(native_stubs)]
+impl Step {
+    /// Passes the result on, tracing a refusal under this step's name.
+    pub(super) fn named<T>(
+        self,
+        result: Result<T, Unsupported>,
+        about: impl FnOnce() -> String,
+    ) -> Result<T, Unsupported> {
+        if result.is_err() {
+            self.report(about);
+        }
+        result
+    }
+
+    /// Names a refusal of `run` unless a rule inside it already did, so
+    /// the last line before the final one is the innermost.
+    pub(super) fn covering<T>(
+        self,
+        run: impl FnOnce() -> Result<T, Unsupported>,
+        about: impl FnOnce() -> String,
+    ) -> Result<T, Unsupported> {
+        let mark = Self::mark();
+        self.named_since(mark, run(), about)
+    }
+
+    /// The count of refusals named so far, for [`Self::named_since`].
+    pub(super) fn mark() -> u64 {
+        NAMED.get()
+    }
+
+    /// Names a refusal that no rule has named since `mark`.
+    pub(super) fn named_since<T>(
+        self,
+        mark: u64,
+        result: Result<T, Unsupported>,
+        about: impl FnOnce() -> String,
+    ) -> Result<T, Unsupported> {
+        if result.is_err() && NAMED.get() == mark {
+            self.report(about);
+        }
+        result
+    }
+
+    /// Traces a refusal that has no result to pass on.
+    pub(super) fn report(self, about: impl FnOnce() -> String) {
+        NAMED.set(NAMED.get() + 1);
+        #[cfg(test)]
+        STEPS.with(|steps| steps.borrow_mut().push(self));
+        trace(self.name(), about);
+    }
+}
+
+/// The level in a trace line, or `none` before it is known.
+#[cfg(native_stubs)]
+pub(super) fn level_text(level: Option<i32>) -> String {
+    level.map_or_else(|| "none".to_owned(), |level| level.to_string())
+}
+
 #[cfg(all(native_stubs, test))]
 thread_local! {
+    /// The steps that refused on this thread, for tests.
+    pub(super) static STEPS: std::cell::RefCell<Vec<Step>> =
+        const { std::cell::RefCell::new(Vec::new()) };
     /// The stage of the last refusal on this thread, for tests.
     pub(super) static REFUSED: std::cell::RefCell<Option<String>> =
         const { std::cell::RefCell::new(None) };

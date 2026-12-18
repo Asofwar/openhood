@@ -1,6 +1,6 @@
 //! Mono owns the callback descriptor and output storage for this call only.
 
-use super::{mounted, Unsupported};
+use super::{mounted, Step, Unsupported};
 use std::ffi::c_void;
 
 type Validator = unsafe extern "system" fn(f32, f32, f32, f32) -> i32;
@@ -132,7 +132,13 @@ pub(crate) unsafe fn find_at_depth(
             crate::native::safearray::read::<u64>(ignored)
         }),
     };
+    let about = || {
+        format!(
+            "entry={entry} object={object:016X} flags={flags:#x} start={start:?} lot=none level=none candidates=0"
+        )
+    };
     let Some(ids) = ids else {
+        Step::IgnoredArray.report(about);
         super::super::record_unimplemented(entry);
         return 0;
     };
@@ -140,6 +146,7 @@ pub(crate) unsafe fn find_at_depth(
     // Keep its managed callback rooted until the entire synchronous search ends.
     let adapted = if from_interface {
         let Some(lease) = (unsafe { crate::native::delegate::Placement::borrow(check) }) else {
+            Step::ValidatorLease.report(about);
             super::super::record_unimplemented(entry);
             return 0;
         };

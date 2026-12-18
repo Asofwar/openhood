@@ -64,7 +64,12 @@ impl IndexItem {
             rotate_vector(inverse(rotation), delta)
         };
         let reach = self.bound_squared.sqrt();
-        if (0..3).any(|i| local[i] + half[i] < -reach || local[i] - half[i] > reach) {
+        // The box must reach the sphere from below, which a NaN cannot.
+        let misses = |i: usize| {
+            let reaches = -reach <= local[i] + half[i];
+            !reaches || reach < local[i] - half[i]
+        };
+        if (0..3).any(misses) {
             return false;
         }
         let inv = inverse(self.rotation);
@@ -197,6 +202,31 @@ mod tests {
         );
         assert!(ball.overlaps_box([1., 0., 1.], [0., 0.25, 0.], IDENTITY));
         assert!(!ball.overlaps_box([1., 0., 1.], [0., 0.25001, 0.], IDENTITY));
+    }
+
+    #[test]
+    fn a_box_off_the_number_line_touches_no_body() {
+        // The bounding test asks whether the box reaches the body's sphere
+        // from below and does not start above it; neither holds for a
+        // centre that is not a number.
+        const INF: f32 = f32::INFINITY;
+        let capsule = body(
+            Shape::Capsule {
+                radius: 0.25,
+                half_height: 1.,
+            },
+            1.5625,
+        );
+        let cuboid = body(Shape::Box { half: [1.; 3] }, 3.);
+        for item in [capsule, cuboid] {
+            for center in [[INF, -100., INF], [-INF, 0., 0.], [0., 0., f32::NAN]] {
+                for rotation in [IDENTITY, TURN] {
+                    assert!(!item.overlaps_box([0.5; 3], center, rotation));
+                    // An empty model box has negative infinite halves.
+                    assert!(!item.overlaps_box([-INF; 3], center, rotation));
+                }
+            }
+        }
     }
 
     #[test]

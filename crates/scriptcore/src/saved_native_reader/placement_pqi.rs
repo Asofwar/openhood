@@ -3,7 +3,7 @@
 
 use super::{
     ground_height, map_tag,
-    offscreen_road::{blocking_follower, slope},
+    offscreen_road::{blocking_follower, slope, unbounded_follower},
     placement::{
         allowance, refuse, trace, PlacementSubject, PlacementTest, Refusal, ALLOW_OFF_LOT, ROUTABLE,
     },
@@ -253,6 +253,51 @@ enum Arrays {
     Automation(*mut c_void),
 }
 
+/// Whether a half extent of the model box is positive infinity. Such an
+/// axis can pass the bounding test of a moving body for a centre off the
+/// number line, and the shape test behind it is not established.
+fn open_box([low, high]: slope::Bounds) -> bool {
+    (0..3).any(|i| (high[i] - low[i]) * 0.5 == f32::INFINITY)
+}
+
+/// A pose whose X or Z is not a finite number. No lot holds such a point
+/// and every ground sample there reads the off-world height, so the slope
+/// test passes for any outline. The bounding test of a moving body then
+/// rejects the box before its shape is asked.
+///
+/// The box is the subject's model box. A half extent of positive infinity
+/// can leave an axis the bounding test does not reject.
+fn off_plane(
+    reader: &Reader,
+    object: &NativeObjectState,
+    options: u32,
+    ignored: &[u64],
+    pose: RoadPlace,
+) -> Result<Option<Refusal>, Unsupported> {
+    let subject = object.guid;
+    let [x, _, z] = pose.position;
+    let detail = |what: &str| format!("object={subject:016X} flags={options:#x} {what}");
+    if (x.is_finite() && z.is_finite()) || !pose.rotation.iter().all(|n| n.is_finite()) {
+        return refuse("pqi_nonfinite", || detail("height or rotation"));
+    }
+    let surface = super::rooms::terrain_surface::Filter::from_options(options).is_some();
+    if options & CHECK_POND != 0 || surface {
+        return refuse("pqi_nonfinite", || detail("pond or surface test"));
+    }
+    if object.spatial.model {
+        let Ok([low, high]) = map_tag::local_bounds(reader, object) else {
+            return refuse("pqi_nonfinite", || detail("subject bounds unread"));
+        };
+        if open_box([low, high]) {
+            return refuse("pqi_nonfinite", || detail("subject bounds"));
+        }
+    }
+    if let Some(id) = unbounded_follower(reader, subject, ignored) {
+        return refuse("pqi_nonfinite", || detail(&format!("follower={id:016X}")));
+    }
+    Ok(None)
+}
+
 unsafe fn evaluate(
     entry: &'static str,
     guid: u64,
@@ -293,7 +338,13 @@ unsafe fn evaluate(
             .ok_or(Unsupported)?;
         pose = Some((position, rotation));
         if !position.iter().chain(&rotation).all(|n| n.is_finite()) {
-            return Err(Unsupported);
+            return off_plane(
+                reader,
+                object,
+                options,
+                ignored.as_deref().unwrap_or_default(),
+                RoadPlace { position, rotation },
+            );
         }
         let package = crate::save_resource_scope::active_package()
             .map_err(|_| Unsupported)?
@@ -371,6 +422,16 @@ unsafe fn evaluate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_box_wider_than_the_float_range_has_an_open_half() {
+        assert!(open_box([[-f32::MAX; 3], [f32::MAX; 3]]));
+        assert!(open_box([[0., -f32::MAX, 0.], [1., f32::MAX, 1.]]));
+        // An empty box has negative infinite halves, which the test rejects.
+        assert!(!open_box([[f32::MAX; 3], [-f32::MAX; 3]]));
+        assert!(!open_box([[f32::NAN; 3], [1.; 3]]));
+        assert!(!open_box([[-0.5, 0., -0.5], [0.5, 1., 0.5]]));
+    }
     use std::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_2};
 
     #[test]

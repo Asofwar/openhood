@@ -1,6 +1,6 @@
 //! A placement range includes body radii and does not require sight visibility.
 
-use super::{distance2, manager_of_object, Point, Reader, RouteScene, Unsupported, ENABLED};
+use super::{distance2, manager_of_object, Point, Reader, RouteScene, Unsupported, PLACEMENT};
 use crate::saved_native_reader::{
     offscreen_road::slope::Bounds,
     query_index::{Reach, SpatialGrid},
@@ -18,7 +18,7 @@ impl PlacementBodies {
         subject: u64,
         ignored: &[u64],
     ) -> Self {
-        let mut scene = reader.scene_for(ENABLED | 0x70);
+        let mut scene = reader.scene_for(PLACEMENT);
         let include = |owner: u64, level| {
             owner != subject
                 && level != i32::MIN
