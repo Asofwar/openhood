@@ -436,19 +436,23 @@ thread_local! {
     static CALLBACK_WRITES: Cell<u64> = const { Cell::new(0) };
 }
 
-/// Marks a thread's managed portal callbacks until dropped.
-struct Callback;
+/// Marks a thread's managed portal callbacks until dropped. A route plan
+/// nested in a handler restores the outer handler's mark when it ends.
+struct Callback {
+    outer: bool,
+}
 
 impl Callback {
     fn enter() -> Self {
-        IN_CALLBACK.with(|inside| inside.set(true));
-        Self
+        Self {
+            outer: IN_CALLBACK.with(|inside| inside.replace(true)),
+        }
     }
 }
 
 impl Drop for Callback {
     fn drop(&mut self) {
-        IN_CALLBACK.with(|inside| inside.set(false));
+        IN_CALLBACK.with(|inside| inside.set(self.outer));
     }
 }
 
@@ -824,6 +828,19 @@ pub(super) mod tests {
         assert_eq!(seen, [first, second(2)]);
         let mut readers = super::super::READERS.lock().unwrap();
         readers.active.as_mut().unwrap().unimplemented.remove(KEY);
+    }
+
+    #[test]
+    fn a_nested_callback_keeps_the_outer_mark() {
+        let inside = || IN_CALLBACK.with(Cell::get);
+        let outer = Callback::enter();
+        {
+            let _nested = Callback::enter();
+            assert!(inside());
+        }
+        assert!(inside());
+        drop(outer);
+        assert!(!inside());
     }
 
     #[test]

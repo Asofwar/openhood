@@ -1581,7 +1581,9 @@ EnablePondPlanning или PassThroughWalls. «Следы подпутей» = 1 
 Причину окончания пакета показывают строки профиля этапов
 `portal.batch.done`, `portal.batch.mismatch` (ответ не совпал с догадкой),
 `portal.batch.changed` (блокировку взял сам обработчик) и
-`portal.batch.changed-elsewhere` (её взял другой поток).
+`portal.batch.changed-elsewhere` (её взял другой поток). Если блокировку
+взяли и обработчик, и другой поток, пакет считается в
+`portal.batch.changed-elsewhere`.
 
 ### Проверка точки
 
