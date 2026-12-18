@@ -423,8 +423,8 @@ impl props::Scene for Unanimated {
     }
 }
 
-/// A scene whose install lacks every prop object.
-struct NoProps;
+/// A scene whose install lacks every prop object; counts the lookups.
+struct NoProps(u32);
 
 impl props::Scene for NoProps {
     fn live(&self, _: u64) -> bool {
@@ -434,6 +434,7 @@ impl props::Scene for NoProps {
         0.
     }
     fn create_prop(&mut self, _: u64, _: Tgi, _: Option<&str>) -> props::PropOutcome {
+        self.0 += 1;
         props::PropOutcome::Absent
     }
     fn retire_prop(&mut self, _: u64) {
@@ -442,42 +443,33 @@ impl props::Scene for NoProps {
 }
 
 #[test]
-fn a_prop_whose_resource_is_not_found_is_refused_by_name_and_binds_nothing() {
+fn a_prop_whose_resource_is_not_found_creates_nothing_and_the_pass_goes_on() {
     let mut driver = fixture();
     let resource = Tgi {
         type_id: 0x139f_7591,
         group: 0,
         instance: 5,
     };
-    let prop = Action::Prop {
-        actor: Some(23),
+    let prop = |actor| Action::Prop {
+        actor: Some(actor),
         parameter: None,
         resource,
         links: vec![],
     };
-    let mut branch = state(0, &[3], vec![prop, Action::Next(3)]);
-    branch.roots = vec![0, 1];
+    // Role 22 holds an object the caller bound; role 23 is empty.
+    let mut branch = state(0, &[3], vec![prop(23), prop(22), Action::Next(3)]);
+    branch.roots = vec![0, 1, 2];
     let mut changes = Vec::new();
+    let mut scene = NoProps(0);
     assert_eq!(
-        driver.decide_in(22, &branch, &mut changes, &mut NoProps),
-        Err((
-            Some(0),
-            Check::PropAbsent {
-                actor: 23,
-                resource
-            }
-        ))
+        driver.decide_in(22, &branch, &mut changes, &mut scene),
+        Ok(Some(3))
     );
+    // Only the empty role asked for an object.
+    assert_eq!(scene.0, 1);
     assert!(!driver.bindings.contains_key(&23));
+    assert_eq!(driver.bindings[&22], 801);
     assert!(driver.owned_props.is_empty());
-    assert_eq!(
-        Check::PropAbsent {
-            actor: 23,
-            resource
-        }
-        .to_string(),
-        "Prop.resource_absent role=00000017 resource=139F7591:00000000:0000000000000005"
-    );
     assert_eq!(
         Check::NextState(0x63).to_string(),
         "SNSN.undeclared_state next=00000063"

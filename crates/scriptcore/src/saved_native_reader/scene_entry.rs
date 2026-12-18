@@ -147,6 +147,7 @@ pub(super) fn forget(reader: &mut Reader, guid: u64) {
     reader.spatial_guids.retain(|&candidate| candidate != guid);
     reader.unmanaged.remove(&guid);
     reader.scene_entries.retain(|(owner, _), _| *owner != guid);
+    reader.prop_origins.remove(&guid);
 }
 
 /// A created model only becomes visible once the scene pump consumes its
@@ -868,6 +869,40 @@ mod tests {
             .unwrap()
             .unimplemented
             .is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn forgetting_an_object_drops_its_pending_entry_and_the_prop_call_that_made_it() -> Result<()> {
+        let _lock = reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _world = reader::SavedNativeReader::mount(
+            NativeObjects::from_saved([])?,
+            [],
+            vec![],
+            71,
+            vec![],
+            Default::default(),
+            None,
+        )?;
+        let guid = reserve(false)?.guid;
+        let mut readers = READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        reader.scene_entries.insert((guid, "Test"), false);
+        reader.scene_entries.insert((guid + 1, "Test"), false);
+        let origin = reader::sacs::Origin::detached("update", 7, None);
+        reader.prop_origins.insert(guid, origin);
+        reader.prop_origins.insert(guid + 1, origin);
+        forget(reader, guid);
+        assert_eq!(
+            reader.scene_entries.keys().collect::<Vec<_>>(),
+            [&(guid + 1, "Test")]
+        );
+        assert_eq!(
+            reader.prop_origins.keys().collect::<Vec<_>>(),
+            [&(guid + 1)]
+        );
         Ok(())
     }
 

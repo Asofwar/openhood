@@ -358,6 +358,9 @@ pub(crate) struct Reader {
     /// The call that created each JAZZ prop whose scene entry is pending.
     #[cfg(native_stubs)]
     prop_origins: BTreeMap<u64, sacs::Origin>,
+    /// `Prop` definitions already reported as absent from the install.
+    #[cfg(native_stubs)]
+    absent_props: BTreeSet<Tgi>,
     /// Dynamic objects added to an object manager so far.
     #[cfg(native_stubs)]
     manager_adds: u64,
@@ -901,6 +904,8 @@ impl SavedNativeReader {
             scene_entries: BTreeMap::new(),
             #[cfg(native_stubs)]
             prop_origins: BTreeMap::new(),
+            #[cfg(native_stubs)]
+            absent_props: BTreeSet::new(),
             #[cfg(native_stubs)]
             manager_adds: 0,
             #[cfg(native_stubs)]

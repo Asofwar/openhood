@@ -89,8 +89,6 @@ pub(crate) enum Check {
     PlanLimit,
     /// `Prop` could not create its object.
     PropCreate { actor: u32, resource: Tgi },
-    /// `Prop` names a resource the lookup does not find.
-    PropAbsent { actor: u32, resource: Tgi },
     /// `Play` or `Stop` names a role the graph does not declare.
     Actor { play: bool, actor: u32 },
     /// `Play` has a non-finite speed.
@@ -114,17 +112,10 @@ impl std::fmt::Display for Check {
             Self::RandomWeight => f.write_str("Rand.weight"),
             Self::RandomChoice => f.write_str("Rand.no_choice"),
             Self::PlanLimit => f.write_str("plan.revisit_limit"),
-            Self::PropCreate { actor, resource } | Self::PropAbsent { actor, resource } => write!(
+            Self::PropCreate { actor, resource } => write!(
                 f,
-                "Prop.{} role={actor:08X} resource={:08X}:{:08X}:{:016X}",
-                if matches!(self, Self::PropCreate { .. }) {
-                    "create"
-                } else {
-                    "resource_absent"
-                },
-                resource.type_id,
-                resource.group,
-                resource.instance
+                "Prop.create role={actor:08X} resource={:08X}:{:08X}:{:016X}",
+                resource.type_id, resource.group, resource.instance
             ),
             Self::Actor { play, actor } => write!(
                 f,
@@ -1051,12 +1042,8 @@ impl SavedDriver {
                         let resource = *resource;
                         props
                             .bind(self, owner, actor, *parameter, resource)
-                            .map_err(|outcome| {
-                                refuse(if outcome == props::PropOutcome::Absent {
-                                    Check::PropAbsent { actor, resource }
-                                } else {
-                                    Check::PropCreate { actor, resource }
-                                })
+                            .map_err(|props::Refused| {
+                                refuse(Check::PropCreate { actor, resource })
                             })?;
                     }
                 }

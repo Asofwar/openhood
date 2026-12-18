@@ -212,12 +212,31 @@ pub(crate) fn uses_modern_group_reader(world_load_version: u16) -> bool {
     world_load_version >= 7
 }
 
+/// The keys the resource manager tries for `key`: the key itself, then, for
+/// a group without a top nibble, the same key with bit 27 of the group
+/// flipped. No other group, type or instance stands in.
 pub(super) fn installed_catalog_key(key: Tgi) -> impl Iterator<Item = Tgi> {
     let paired = (key.group & 0xf000_0000 == 0).then_some(Tgi {
         group: key.group ^ 0x0800_0000,
         ..key
     });
     std::iter::once(key).chain(paired)
+}
+
+/// The resource the manager opens for `key`, with the key it was found
+/// under: the first of [`installed_catalog_key`] that `read` has.
+// Only the mounted world looks a prop definition up.
+#[cfg_attr(not(native_stubs), allow(dead_code))]
+pub(crate) fn first_installed<T>(
+    key: Tgi,
+    mut read: impl FnMut(Tgi) -> Result<Option<T>>,
+) -> Result<Option<(Tgi, T)>> {
+    for candidate in installed_catalog_key(key) {
+        if let Some(data) = read(candidate)? {
+            return Ok(Some((candidate, data)));
+        }
+    }
+    Ok(None)
 }
 
 pub(crate) fn audit(
@@ -428,6 +447,41 @@ mod tests {
 
     use super::*;
     use crate::{save_slot::IndexedSaveSlot, saved_world_objects};
+
+    #[test]
+    fn a_lookup_retries_the_paired_group_only_below_the_top_nibble() -> Result<()> {
+        let key = |group| Tgi {
+            type_id: types::OBJK,
+            group,
+            instance: 0x98_96f5,
+        };
+        let found = |present: u32, asked: u32| {
+            first_installed(key(asked), |candidate| {
+                Ok((candidate == key(present)).then_some(candidate.group))
+            })
+        };
+        // The requested key wins; a miss retries with bit 27 of the group
+        // flipped, in either direction.
+        assert_eq!(found(0, 0)?, Some((key(0), 0)));
+        assert_eq!(
+            found(0x0800_0000, 0)?,
+            Some((key(0x0800_0000), 0x0800_0000))
+        );
+        assert_eq!(
+            found(0x0100_0000, 0x0900_0000)?.map(|hit| hit.0),
+            Some(key(0x0100_0000))
+        );
+        // No other group stands in, and a group with a top nibble is exact.
+        assert_eq!(found(0x0200_0000, 0)?, None);
+        assert_eq!(found(0x4000_0000, 0x4800_0000)?, None);
+        assert_eq!(found(0x7800_0000, 0x7000_0000)?, None);
+        // A failed read is not a miss.
+        assert!(first_installed(key(0), |_| -> Result<Option<()>> {
+            anyhow::bail!("unreadable")
+        })
+        .is_err());
+        Ok(())
+    }
 
     #[test]
     fn alternate_catalog_is_used_only_after_both_native_checks_fail() -> Result<()> {
