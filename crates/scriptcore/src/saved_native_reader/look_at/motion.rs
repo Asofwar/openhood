@@ -61,7 +61,13 @@ impl Motion {
         }
         // The animator retains a world point, not local coordinates. Reproject
         // even when the owner is moving during release.
-        let aim = look_target::local_target(reader, owner, self.point)?;
+        let Some(aim) = look_target::local_target(reader, owner, self.point)? else {
+            // The original controller leaves this step's pose untouched.
+            self.handle = model.frame_handle;
+            self.rotations = Arc::default();
+            self.translations = Arc::default();
+            return Ok(());
+        };
         let parameters = Parameters::from_words(rates.words, rates.extra)
             .with_head_target(aim.unscaled, aim.scale);
         let updates = look_target::with_pose(reader, owner, |skeleton, pose| {
@@ -145,6 +151,28 @@ impl super::Queue {
             .frame(reader, owner, target, dt)
             .with_context(|| format!("look-at pose of {owner:016X}"))
     }
+}
+
+#[test]
+fn a_refused_owner_loses_its_joints_and_is_reported_once() {
+    let mut queue = super::Queue::default();
+    let turn = JointRotationV1 {
+        index: 1,
+        rotation: [0., 0., 0., 1.],
+    };
+    queue.motion.insert(
+        42,
+        Motion {
+            handle: 7,
+            rotations: Arc::from([turn]),
+            ..Default::default()
+        },
+    );
+    assert!(queue.refuse(42));
+    assert!(queue.rotations(42, 7).is_empty());
+    assert!(!queue.refuse(42));
+    queue.forget(42);
+    assert!(queue.refuse(42));
 }
 
 #[test]

@@ -2,7 +2,7 @@
 //! its handle. Disjoint joint masks can advance on the same controller.
 
 use super::{Event, Phase, Task};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default)]
 struct Track {
@@ -16,6 +16,7 @@ pub(in crate::saved_native_reader) struct Queue {
     tracks: BTreeMap<u64, Track>,
     pub(super) motion: BTreeMap<u64, super::motion::Motion>,
     pub(super) events: Vec<(u32, Event)>,
+    refused: BTreeSet<u64>,
 }
 
 impl Queue {
@@ -74,7 +75,15 @@ impl Queue {
         registered
     }
 
+    /// Drop the owner's joint changes for this step. True only the first
+    /// time, so each owner is reported once while it stays in the queue.
+    pub(super) fn refuse(&mut self, owner: u64) -> bool {
+        self.motion.remove(&owner);
+        self.refused.insert(owner)
+    }
+
     pub(in crate::saved_native_reader) fn forget(&mut self, owner: u64) {
+        self.refused.remove(&owner);
         self.tracks.remove(&owner);
         self.motion.remove(&owner);
         self.tasks.retain(|_, task| task.owner != owner);

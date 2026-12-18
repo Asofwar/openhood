@@ -214,23 +214,27 @@ fn angle(reader: &Reader, task: &Task) -> anyhow::Result<Option<f32>> {
     Ok(arc(pose.position, pose.z_axis(), point))
 }
 
+/// Failed target angles come back with their owners. The caller decides
+/// whether they refuse its own call or only the owner's step.
+type Failures = Vec<(u64, String)>;
+
 fn update<T: Default>(
     run: impl FnOnce(&mut Queue, &Reader, &mut dyn FnMut(&Task) -> Option<f32>) -> T,
-) -> (T, bool) {
+) -> (T, bool, Failures) {
     let mut ok = true;
+    let mut failures = Failures::new();
     let (value, events) = {
         let Ok(mut readers) = READERS.lock() else {
-            return (T::default(), false);
+            return (T::default(), false, failures);
         };
         let Some(reader) = readers.active.as_mut() else {
-            return (T::default(), true);
+            return (T::default(), true, failures);
         };
         let mut queue = std::mem::take(&mut reader.look_at);
         let value = run(&mut queue, reader, &mut |task| match angle(reader, task) {
             Ok(arc) => arc,
             Err(error) => {
-                eprintln!("Look-at target for {:016X}: {error:#}", task.owner);
-                ok = false;
+                failures.push((task.owner, format!("look-at target: {error:#}")));
                 None
             }
         });
@@ -243,31 +247,43 @@ fn update<T: Default>(
             .get()
             .is_some_and(|(_, deliver)| deliver(id, event as i32) == 1);
     }
-    (value, ok)
+    (value, ok, failures)
+}
+
+fn refused(ok: bool, failures: Failures) -> bool {
+    for (owner, reason) in &failures {
+        eprintln!("Look-at for {owner:016X}: {reason}");
+    }
+    !ok || !failures.is_empty()
 }
 
 pub(crate) fn stop(id: u32, immediate: bool) {
-    let (_, ok) = update(|queue, _, angle| {
+    let (_, ok, failures) = update(|queue, _, angle| {
         if queue.public(id).is_some() {
             queue.stop(id, immediate, angle);
         }
     });
-    if !ok {
+    if refused(ok, failures) {
         record_unimplemented("LookAt_StopLookAtTaskImpl");
     }
 }
 
 pub(crate) fn flush(owner: u64, priority: i32) -> i32 {
-    let (count, ok) = update(|queue, _, angle| queue.flush(owner, priority, angle));
-    if !ok {
+    let (count, ok, failures) = update(|queue, _, angle| queue.flush(owner, priority, angle));
+    if refused(ok, failures) {
         record_unimplemented("LookAt_FlushLookAtQueueImpl");
     }
     count
 }
 
+/// The script enabled the task whose step could not be evaluated.
+const ENABLED_BY: &str = "LookAt_EnableLookAtTaskImpl";
+
+/// A failed owner keeps its animated pose for the step. It is refused once,
+/// and the other owners and the dispatch pass go on.
 pub(super) fn advance(seconds: f32, unscaled: f32) -> bool {
-    let (failed, ok) = update(|queue, reader, angle| {
-        let mut failed = false;
+    let (mut failures, ok, angles) = update(|queue, reader, angle| {
+        let mut failures = Failures::new();
         for owner in queue.owners() {
             let Some(flags) = reader
                 .components
@@ -287,12 +303,26 @@ pub(super) fn advance(seconds: f32, unscaled: f32) -> bool {
                 let target =
                     request.filter(|_| flags & super::component_queries::LOOK_ATS_HIDDEN == 0);
                 if let Err(error) = queue.animate(reader, owner, target, dt) {
-                    eprintln!("Animation: {error:#}");
-                    failed = true;
+                    failures.push((owner, format!("{error:#}")));
                 }
             }
         }
-        failed
+        failures
     });
-    ok && !failed
+    failures.extend(angles);
+    if !failures.is_empty() {
+        let Ok(mut readers) = READERS.lock() else {
+            return false;
+        };
+        let Some(reader) = readers.active.as_mut() else {
+            return ok;
+        };
+        for (owner, reason) in failures {
+            if reader.look_at.refuse(owner) {
+                eprintln!("LOOKAT_SKIP owner={owner:016X} entry={ENABLED_BY} reason={reason}");
+                record_unimplemented_in(reader, ENABLED_BY);
+            }
+        }
+    }
+    ok
 }
