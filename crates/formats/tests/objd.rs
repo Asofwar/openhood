@@ -830,6 +830,55 @@ fn slot_mask_follows_the_versioned_catalog_tail() {
 }
 
 #[test]
+fn level_one_key_follows_the_shell_hashes() {
+    // The lot test compares all sixteen bytes, so a zero type still counts.
+    let level = Tgi {
+        type_id: 0,
+        group: 0,
+        instance: 7,
+    };
+    let empty = Tgi {
+        type_id: 0,
+        group: 0,
+        instance: 0,
+    };
+    for version in [0x16, 0x17, 0x18, 0x19, 0x1a, 0x1c, 0x20, 0x21] {
+        let mut body = 0u32.to_le_bytes().to_vec();
+        placed_catalog_fields(&mut body, version, 0, 0);
+        if version < 0x1c {
+            body.truncate(body.len() - 8);
+        }
+        body.extend(0u32.to_le_bytes()); // Cutout texture.
+        if version >= 0x17 {
+            body.extend([0; 12]);
+            if version >= 0x20 {
+                body.extend([0; 4]);
+            }
+            if version >= 0x21 {
+                body.extend([0; 8]);
+            }
+        }
+        if version >= 0x18 {
+            body.extend(1u32.to_le_bytes());
+            body.extend(0xabcdu32.to_le_bytes());
+        }
+        body.extend(1u32.to_le_bytes());
+        let read = |body: &[u8], key| {
+            objd::has_level_one_key(&keyed_resource(version, body.to_vec(), &[OBJK, key]))
+        };
+        assert_eq!(read(&body, level).unwrap(), version >= 0x19, "{version:x}");
+        assert!(!read(&body, empty).unwrap(), "{version:x}");
+        if version >= 0x19 {
+            let last = body.len() - 4;
+            body[last..].copy_from_slice(&2u32.to_le_bytes());
+            assert!(read(&body, level).is_err(), "{version:x}");
+            body.truncate(last);
+            assert!(read(&body, level).is_err(), "{version:x}");
+        }
+    }
+}
+
+#[test]
 fn sound_fields_follow_the_mask_and_stay_out_of_the_key_table() {
     let mut body = 0u32.to_le_bytes().to_vec();
     placed_catalog_fields(&mut body, 0x21, 0, 1);

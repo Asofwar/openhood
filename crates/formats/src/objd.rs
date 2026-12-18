@@ -382,8 +382,24 @@ pub fn design_inputs(data: &[u8]) -> Result<Material, Error> {
     parse_material(Reader(design_resource::payload(data)?))
 }
 
-fn placement_tail(data: &[u8]) -> Result<(u32, Reader<'_>), Error> {
-    let (product, version, mut body) = catalog_parts(data, false)?;
+/// Whether the catalog key added in version `0x19`, after the shell state
+/// hashes, is set. The lot placement test compares all sixteen bytes with
+/// an empty key, so a zero type with another nonzero field still counts.
+/// Earlier versions have no such key.
+pub fn has_level_one_key(data: &[u8]) -> Result<bool, Error> {
+    let (_, version, mut body) = catalog_parts(data, false)?;
+    if version < 0x19 {
+        return Ok(false);
+    }
+    skip_to_extended_keys(&mut body, version)?;
+    let index = body.count()?;
+    let (_, _, keys) = keyed(data, false)?;
+    let key = keys.get(index).ok_or(Error::Invalid("key index"))?;
+    Ok(key.type_id != 0 || key.group != 0 || key.instance != 0)
+}
+
+/// Cutout texture, floor cutout fields and shell state hashes.
+fn skip_to_extended_keys(body: &mut Reader<'_>, version: u32) -> Result<(), Error> {
     body.skip(4)?; // cutout texture
     if version >= 0x17 {
         body.skip(12)?; // floor texture, storey and length
@@ -398,6 +414,12 @@ fn placement_tail(data: &[u8]) -> Result<(u32, Reader<'_>), Error> {
         let hashes = body.count()?;
         body.skip(hashes.checked_mul(4).ok_or(Error::Truncated)?)?;
     }
+    Ok(())
+}
+
+fn placement_tail(data: &[u8]) -> Result<(u32, Reader<'_>), Error> {
+    let (product, version, mut body) = catalog_parts(data, false)?;
+    skip_to_extended_keys(&mut body, version)?;
     for since in [0x19, 0x1b, 0x1d, 0x1e] {
         if version >= since {
             body.skip(4)?;

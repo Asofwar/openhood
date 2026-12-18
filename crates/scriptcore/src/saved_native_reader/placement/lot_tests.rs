@@ -35,6 +35,21 @@ const JIG_MODEL: Tgi = Tgi {
     instance: 105,
     ..DEFINITION
 };
+/// Secondary flag 1 asks for a check of the storey below.
+const STOREY_MODEL: Tgi = Tgi {
+    instance: 106,
+    ..DEFINITION
+};
+/// Sets the catalog key that version 0x19 adds.
+const LEVEL_KEY_MODEL: Tgi = Tgi {
+    instance: 107,
+    ..DEFINITION
+};
+/// The placement words of the inventing scrap catalog.
+const SCRAP_MODEL: Tgi = Tgi {
+    instance: 108,
+    ..DEFINITION
+};
 const SLOTS: Tgi = Tgi {
     type_id: lot::RSLT_TYPE,
     ..DEFINITION
@@ -45,6 +60,13 @@ fn words(values: &[u32]) -> Vec<u8> {
 }
 
 fn catalog_definition(version: u32, placement: &[u32]) -> Vec<u8> {
+    level_key_definition(version, placement, 0)
+}
+
+/// From version 0x19 the record ends with the floor cutout fields, an
+/// empty shell hash list and the index of a key, here key 1 of a table
+/// whose key 0 is empty. A zero `level_key` leaves key 1 empty as well.
+fn level_key_definition(version: u32, placement: &[u32], level_key: u32) -> Vec<u8> {
     let mut body = words(&[0]); // No material presets.
     if version >= 0x16 {
         body.push(0); // Empty instance name.
@@ -63,8 +85,16 @@ fn catalog_definition(version: u32, placement: &[u32]) -> Vec<u8> {
     body.extend(words(placement));
     body.extend([0; 2]); // No wall cutouts or script.
     body.extend(words(&[0; 9])); // Diagonal link, ambience, categories and masks.
-    let mut definition = words(&[version, 4 + body.len() as u32, 0]);
+    if version < 0x19 {
+        let mut definition = words(&[version, 4 + body.len() as u32, 0]);
+        definition.extend(body);
+        return definition;
+    }
+    body.extend(words(&[0, 0, 0, 0, 0, 1]));
+    let mut definition = words(&[version, 4 + body.len() as u32, 36]);
     definition.extend(body);
+    let kind = if level_key == 0 { 0 } else { types::OBJD };
+    definition.extend(words(&[2, 0, 0, 0, 0, kind, 0, level_key, 0]));
     definition
 }
 
@@ -234,6 +264,13 @@ fn package(
     // The placement words of the UFO abduction jig.
     let definition = catalog_definition(0x1a, &[0x2_0000, 0, 0, 0x1c, 0, 0]);
     writer.add(JIG_MODEL, &definition, false).unwrap();
+    let definition = catalog_definition(0x1a, &[0x3_0000, 0x2002, 0, 0x10, 0, 0]);
+    writer.add(STOREY_MODEL, &definition, false).unwrap();
+    let definition = level_key_definition(0x1a, &[0x3_0000, 0x2000, 0, 0x10, 0, 0], 7);
+    assert!(oh_formats::objd::has_level_one_key(&definition).unwrap());
+    writer.add(LEVEL_KEY_MODEL, &definition, false).unwrap();
+    let definition = catalog_definition(0x16, &[0x1_0000, 0, 0x10, 0, 1]);
+    writer.add(SCRAP_MODEL, &definition, false).unwrap();
     for (key, wall) in [(MOVABLE_MODEL, 0), (WALL_MODEL, 2)] {
         let definition = catalog_definition(0x1a, &[0x3_0000, 0x2000, wall, 0x10, 0, 0]);
         let profile = oh_formats::objd::routing(&definition).unwrap();
@@ -245,6 +282,7 @@ fn package(
             (profile.wall_placement, profile.movement_flags),
             (wall, 0x10)
         );
+        assert!(!oh_formats::objd::has_level_one_key(&definition).unwrap());
         writer.add(key, &definition, false).unwrap();
     }
     (
@@ -825,17 +863,35 @@ fn a_catalog_model_without_placement_areas_still_tests_the_tile_and_route_centre
 }
 
 #[test]
-fn ground_floor_catalog_rules_do_not_leak_to_another_storey() {
+fn catalog_rules_without_a_footprint_hold_on_upper_storeys() {
     with_lot(|_| {
-        let model = model_request(MOVABLE_MODEL).object;
-        let plain = model_request(FREE_MODEL).object;
+        let [model, plain, scrap, storey, keyed, wall] = [
+            MOVABLE_MODEL,
+            FREE_MODEL,
+            SCRAP_MODEL,
+            STOREY_MODEL,
+            LEVEL_KEY_MODEL,
+            WALL_MODEL,
+        ]
+        .map(|key| model_request(key).object);
         let readers = READERS.lock().unwrap();
         let reader = readers.active.as_ref().unwrap();
         let accepts = |id, level| super::PlacementSubject::new(reader, id, level).is_ok();
-        assert!(accepts(model, 0));
-        assert!(!accepts(model, 1));
+        for level in [0, 1, 2] {
+            assert!(accepts(model, level), "{level}");
+            assert!(accepts(plain, level), "{level}");
+            assert!(accepts(scrap, level), "{level}");
+            assert!(!accepts(wall, level), "{level}");
+        }
         assert!(!accepts(model, -1));
-        assert!(accepts(plain, 1));
+        // The storey below is checked above the ground floor.
+        assert!(accepts(storey, 0));
+        assert!(!accepts(storey, 1));
+        assert!(!accepts(storey, 2));
+        // The extra key matters on level 1 only.
+        assert!(accepts(keyed, 0));
+        assert!(!accepts(keyed, 1));
+        assert!(accepts(keyed, 2));
     });
 }
 
@@ -870,7 +926,8 @@ fn a_steered_model_follows_the_ordinary_model_rules() {
         // The lot test reads Steering only to waive the building zone check.
         assert_eq!(check(FREE_MODEL, steered, 1), Ok(()));
         assert_eq!(check(MOVABLE_MODEL, steered, 0), Ok(()));
-        assert_eq!(check(MOVABLE_MODEL, steered, 1), Err(Unsupported));
+        assert_eq!(check(MOVABLE_MODEL, steered, 1), Ok(()));
+        assert_eq!(check(WALL_MODEL, steered, 1), Err(Unsupported));
         // A subject without a model, or an effect, stays an exact refusal.
         let unanalysed = [
             NativeSpatialComponents {
