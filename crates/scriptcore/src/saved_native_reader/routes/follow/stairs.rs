@@ -23,6 +23,7 @@ pub extern "system" fn oh_stair_callback_v1(callback: Option<Completed>) -> i32 
     i32::from(callback.is_some_and(|f| COMPLETED.set(f).is_ok()))
 }
 
+#[derive(Clone)]
 struct Portal {
     owner: u64,
     direction: i32,
@@ -95,8 +96,9 @@ impl Portal {
     }
 }
 
+#[derive(Clone)]
 pub(in crate::saved_native_reader) struct Traverse {
-    run: u64,
+    pub(super) run: u64,
     portal: Portal,
     motion: StairMotion,
     from: NativeTransform,
@@ -244,6 +246,9 @@ pub(super) fn detach(reader: &mut Reader, id: u64) {
     }
 }
 
+/// A step that cannot be evaluated is refused once for its pass, which stays
+/// queued unchanged and is retried; the portal is not completed. A failed
+/// completion callback is a transport failure and stops the dispatch pass.
 pub(super) fn advance(seconds: f32) -> bool {
     let mut finished = Vec::new();
     let mut lost = false;
@@ -256,6 +261,7 @@ pub(super) fn advance(seconds: f32) -> bool {
             return true;
         };
         for (id, mut actor) in std::mem::take(&mut reader.routes.stairs).into_iter().rev() {
+            let before = actor.clone();
             let mut samples = Vec::new();
             let step = actor.motion.tick(
                 seconds,
@@ -265,6 +271,14 @@ pub(super) fn advance(seconds: f32) -> bool {
                 &mut samples,
             );
             let update = step.and_then(|(pose, done)| {
+                // Look up the tracks before moving, so a refused step changes nothing.
+                let animated = reader
+                    .components
+                    .get(&id)
+                    .is_some_and(|c| c.has_animation_component());
+                if !done && !animated {
+                    return Err(Unsupported);
+                }
                 lost |= placement::apply(reader, id, pose.position, pose.rotation)?;
                 if !done {
                     reader
@@ -276,21 +290,31 @@ pub(super) fn advance(seconds: f32) -> bool {
                 }
                 Ok(done)
             });
-            if matches!(update, Ok(false)) {
-                reader.routes.stairs.insert(id, actor);
-                continue;
-            }
-            if update.is_err() {
-                valid = false;
-                fail(reader, id, "stairs-step");
-                crate::saved_native_reader::record_unimplemented_in(
-                    reader,
-                    "RouteManager_BeginPortalRouting",
-                );
+            match update {
+                Ok(false) => {
+                    reader.routes.stairs.insert(id, actor);
+                    continue;
+                }
+                Err(Unsupported) => {
+                    if reader
+                        .routes
+                        .refused
+                        .insert((id, before.run, "stairs-step"))
+                    {
+                        fail(reader, id, "stairs-step");
+                        crate::saved_native_reader::record_unimplemented_in(
+                            reader,
+                            "RouteManager_BeginPortalRouting",
+                        );
+                    }
+                    reader.routes.stairs.insert(id, before);
+                    continue;
+                }
+                Ok(true) => {}
             }
             release(reader, id, actor.run);
-            let success = update.is_ok()
-                && (!actor.motion.returning() || actor.portal.slots[0] == actor.portal.slots[1]);
+            let success =
+                !actor.motion.returning() || actor.portal.slots[0] == actor.portal.slots[1];
             finished.push((actor.portal.owner, id, success));
         }
     }

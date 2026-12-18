@@ -366,6 +366,12 @@ impl DynamicAvoidanceDefinitions {
         self.selected(flags)
             .map_or(Some([DEFAULT_SIDE; 4]), |row| row.sides)
     }
+
+    /// Every value [`Self::sides`] can return: the default body, then each
+    /// row in key order. `None` stands for a row without sides.
+    pub fn every_sides(&self) -> impl Iterator<Item = Option<[f32; 4]>> + '_ {
+        std::iter::once(Some([DEFAULT_SIDE; 4])).chain(self.0.values().map(|row| row.sides))
+    }
 }
 
 #[cfg(test)]
@@ -538,6 +544,22 @@ mod tests {
         assert_eq!(mixed.sides(0x520), None);
         assert!(mixed.steering(0x520).is_some());
         assert!(mixed.rect(0x520).is_some());
+    }
+
+    #[test]
+    fn every_sides_lists_the_default_body_then_each_row() {
+        let a = fixture(&[(0x520, [0.111, 0.222, 1.5, 0.002, 2.])]);
+        let b = fixture(&[(0x520, [0.110, 0.222, 1.5, 0.002, 2.])]);
+        let table = DynamicAvoidanceDefinitions::read([a.as_slice()]).unwrap();
+        assert_eq!(
+            table.every_sides().collect::<Vec<_>>(),
+            [Some([0.25; 4]), Some([0.111, 0.222, 1.5, 0.002])]
+        );
+        let mixed = DynamicAvoidanceDefinitions::read([a.as_slice(), &b]).unwrap();
+        assert_eq!(
+            mixed.every_sides().collect::<Vec<_>>(),
+            [Some([0.25; 4]), None]
+        );
     }
 
     #[test]

@@ -111,20 +111,35 @@ pub(in crate::saved_native_reader) fn fail_traced(reader: &Reader) -> bool {
     reader.routes.trace.is_some() || std::env::var_os("OPENHOOD_QUERY_TRACE").is_some()
 }
 
-/// Name the step that stopped a follower, so a failed pass is never silent.
-fn stage<T>(
-    reader: &Reader,
-    guid: u64,
-    name: &str,
-    result: Result<T, Unsupported>,
-) -> Result<T, Unsupported> {
-    if result.is_err() && fail_traced(reader) {
-        let _ = writeln!(
-            std::io::stderr(),
-            "ROUTE_FAIL follower={guid:016X} stage={name}"
-        );
+/// The step of a follower's frame that could not be evaluated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Failure {
+    stage: &'static str,
+    /// An idle agent without a known body that the obstruction check met.
+    agent: Option<u64>,
+}
+
+/// Delivery of an event already taken from the follower; it cannot be retried.
+const DELIVER: &str = "deliver";
+
+/// Stages that always run after an event of the frame was sent: accepting a
+/// sent segment, and the arrival that follows the step's notices.
+const AFTER_SEND: [&str; 3] = [DELIVER, "segment", "arrival"];
+
+impl Failure {
+    fn at(stage: &'static str) -> Self {
+        Self { stage, agent: None }
     }
-    result
+}
+
+impl From<Unsupported> for Failure {
+    fn from(_: Unsupported) -> Self {
+        Self::at("advance")
+    }
+}
+
+fn at<T>(stage: &'static str, result: Result<T, Unsupported>) -> Result<T, Failure> {
+    result.map_err(|_| Failure::at(stage))
 }
 
 /// A Sim keeps or falls back to a body when the camera test or the new body
@@ -320,7 +335,7 @@ fn advance(
     guid: u64,
     seconds: f32,
     time: u64,
-) -> Result<(Progress, Option<Notice>, bool), Unsupported> {
+) -> Result<(Progress, Option<Notice>, bool), Failure> {
     let old = transform(reader, guid)?;
     let actor = &reader.routes.followers[&guid];
     let path = actor.paths.get(actor.index).ok_or(Unsupported)?;
@@ -336,16 +351,30 @@ fn advance(
         motion.controller_index(path)?;
     }
     let step = motion.step(path, seconds, actor.stop.mode, old.position, old.rotation);
-    let p = stage(reader, guid, "step", step)?;
+    let p = at("step", step)?;
+    // Every lookup that can refuse the step comes before the object moves,
+    // so a retried step starts from the same pose.
+    let samples = motion.take_samples();
+    let animated = reader
+        .components
+        .get(&guid)
+        .is_some_and(|c| c.has_animation_component());
+    let routed = matches!(
+        reader.payloads.get(actor.slot).and_then(Option::as_ref),
+        Some(SavedPayload::Route(_))
+    );
+    if (samples.is_some() && !animated) || !routed {
+        return Err(Unsupported.into());
+    }
     let applied = placement::apply(reader, guid, p.position, p.rotation);
-    let lost = stage(reader, guid, "placement", applied)?;
+    let lost = at("placement", applied)?;
     if let Some(clock) = motion.rail_clock() {
         reader
             .world
             .save_rail_clock(guid, (!p.finished).then_some(clock));
     }
     let actor = reader.routes.followers.get_mut(&guid).ok_or(Unsupported)?;
-    if let Some(samples) = motion.take_samples() {
+    if let Some(samples) = samples {
         if reader.routes.trace.is_some() {
             if let Some(track) = motion.timeline().and_then(|line| line.trace()) {
                 let _ = writeln!(
@@ -435,10 +464,10 @@ struct Run {
 }
 
 impl Run {
-    fn with<T>(
+    fn with<T, E: From<Unsupported>>(
         &self,
-        f: impl FnOnce(&mut Reader) -> Result<T, Unsupported>,
-    ) -> Result<Option<T>, Unsupported> {
+        f: impl FnOnce(&mut Reader) -> Result<T, E>,
+    ) -> Result<Option<T>, E> {
         let mut readers = READERS.lock().map_err(|_| Unsupported)?;
         let Some(reader) = readers.active.as_mut().filter(|r| r.handle == self.mount) else {
             return Ok(None);
@@ -481,54 +510,54 @@ impl Run {
         &self,
         notice: Notice,
         send: &mut impl FnMut(Event) -> Result<(), Unsupported>,
-    ) -> Result<(), Unsupported> {
-        if let Some(event) = self.with(|reader| self.event(reader, notice))? {
-            send(event)?;
+    ) -> Result<(), Failure> {
+        if let Some(event) = self.with(|reader| at("event", self.event(reader, notice)))? {
+            at(DELIVER, send(event))?;
         }
         Ok(())
     }
 
+    /// A failed step leaves the follower queued; its effects so far stay.
     fn play(
         &self,
         time: u64,
         seconds: f32,
         send: &mut impl FnMut(Event) -> Result<(), Unsupported>,
-    ) -> Result<(), Unsupported> {
+    ) -> Result<(), Failure> {
         if self.with(|r| {
-            let visible = refresh_visibility(r, self.guid);
-            stage(r, self.guid, "visibility", visible)?;
-            let blocked = blocked(r, self.guid);
-            stage(r, self.guid, "blocked", blocked)
+            at("visibility", refresh_visibility(r, self.guid))?;
+            blocked(r, self.guid).map_err(|_| Failure {
+                stage: "blocked",
+                agent: crate::saved_native_reader::take_unsized_agent(),
+            })
         })? == Some(true)
         {
             self.report(Notice::Obstructed, send)?;
         }
-        let Some(changes) = self.with(|r| {
-            let changes = changes(r, self.guid, seconds);
-            stage(r, self.guid, "changes", changes)
-        })?
-        else {
+        let Some(changes) = self.with(|r| at("changes", changes(r, self.guid, seconds)))? else {
             return Ok(());
         };
         for [from, to] in changes {
             self.report(Notice::Segment(from, to), send)?;
-            let accepted = self.with(|reader| {
-                let actor = reader
-                    .routes
-                    .followers
-                    .get_mut(&self.guid)
-                    .ok_or(Unsupported)?;
-                let Some(SavedPayload::Route(route)) =
-                    reader.payloads.get_mut(actor.slot).and_then(Option::as_mut)
-                else {
-                    return Err(Unsupported);
-                };
-                actor.segments.accept(from);
-                route
-                    .get_mut()
-                    .publish_segment(&actor.paths, actor.index, from);
-                Ok(())
-            })?;
+            let accepted = self
+                .with(|reader| {
+                    let actor = reader
+                        .routes
+                        .followers
+                        .get_mut(&self.guid)
+                        .ok_or(Unsupported)?;
+                    let Some(SavedPayload::Route(route)) =
+                        reader.payloads.get_mut(actor.slot).and_then(Option::as_mut)
+                    else {
+                        return Err(Unsupported);
+                    };
+                    actor.segments.accept(from);
+                    route
+                        .get_mut()
+                        .publish_segment(&actor.paths, actor.index, from);
+                    Ok::<_, Unsupported>(())
+                })
+                .map_err(|_| Failure::at("segment"))?;
             if accepted.is_none() {
                 return Ok(());
             }
@@ -550,13 +579,14 @@ impl Run {
                 let event = progress
                     .finished
                     .then(|| self.event(r, Notice::Destination))
-                    .transpose()?;
+                    .transpose();
+                let event = at("arrival", event)?;
                 route_animation::clear_body(r, self.guid);
                 super::detach(r, self.guid);
-                Ok(event)
+                Ok::<_, Failure>(event)
             })?;
             if let Some(event) = arrival.flatten() {
-                send(event)?;
+                at(DELIVER, send(event))?;
             }
         }
         Ok(())
@@ -613,6 +643,14 @@ fn runs() -> Result<Vec<Run>, Unsupported> {
 }
 
 pub(crate) fn advance_routes(time: u64, seconds: f32) -> bool {
+    advance_with(time, seconds, &mut Event::deliver)
+}
+
+fn advance_with(
+    time: u64,
+    seconds: f32,
+    send: &mut impl FnMut(Event) -> Result<(), Unsupported>,
+) -> bool {
     if !seconds.is_finite() || seconds <= 0. {
         return false;
     }
@@ -623,21 +661,55 @@ pub(crate) fn advance_routes(time: u64, seconds: f32) -> bool {
         return false;
     };
     for run in runs {
-        if run.play(time, seconds, &mut Event::deliver).is_err() {
-            // A failing arrival callback has no follower left to look up.
-            if let Ok(mut readers) = READERS.lock() {
-                if let Some(reader) = readers.active.as_mut().filter(|r| r.handle == run.mount) {
-                    if reader.routes.trace.is_some() {
-                        let _ = writeln!(
-                            std::io::stderr(),
-                            "ROUTE_FAIL follower={:016X} stage=play time={time}",
-                            run.guid
-                        );
-                    }
-                    record_unimplemented_in(reader, "Route_AdvanceFollowingRoute");
-                }
-            }
+        let _ = crate::saved_native_reader::take_unsized_agent();
+        let mut sent = false;
+        let played = run.play(time, seconds, &mut |event| {
+            sent = true;
+            send(event)
+        });
+        let Err(Failure { stage, agent }) = played else {
+            continue;
+        };
+        let agent = agent
+            .map(|guid| format!(" agent={guid:016X}"))
+            .unwrap_or_default();
+        // A step that fails before any event of the frame is sent leaves the
+        // follower queued; each stage of a run is refused once and the others
+        // go on. After a send a retry would repeat or lose the script's view,
+        // so such a failure stops the pass as before.
+        let fatal = sent || AFTER_SEND.contains(&stage);
+        let Ok(mut readers) = READERS.lock() else {
             return false;
+        };
+        // A failing arrival callback can leave no follower or reader behind.
+        let Some(reader) = readers.active.as_mut().filter(|r| r.handle == run.mount) else {
+            if fatal {
+                return false;
+            }
+            continue;
+        };
+        if reader.routes.refused.insert((run.guid, run.id, stage)) || fatal {
+            if fail_traced(reader) {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "ROUTE_FAIL follower={:016X} stage={stage} time={time}{agent}",
+                    run.guid
+                );
+            }
+            record_unimplemented_in(reader, "Route_AdvanceFollowingRoute");
+        }
+        if fatal {
+            return false;
+        }
+    }
+    if let Ok(mut readers) = READERS.lock() {
+        if let Some(reader) = readers.active.as_mut() {
+            let routes = &mut reader.routes;
+            let (followers, stairs) = (&routes.followers, &routes.stairs);
+            routes.refused.retain(|(guid, run, _)| {
+                followers.get(guid).is_some_and(|f| f.run == *run)
+                    || stairs.get(guid).is_some_and(|s| s.run == *run)
+            });
         }
     }
     true

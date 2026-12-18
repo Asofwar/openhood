@@ -72,6 +72,7 @@ impl Definition {
 }
 
 /// Owns the clock for one follower. The shared table keeps only immutable clips.
+#[derive(Clone)]
 pub(in crate::saved_native_reader) struct StairMotion {
     spec: [u32; 4],
     direction: i32,

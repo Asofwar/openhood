@@ -560,3 +560,126 @@ fn destroying_an_object_forgets_its_follower_stairs_and_clock() -> anyhow::Resul
     assert_eq!(left, [0; 3]);
     Ok(())
 }
+
+#[test]
+fn a_failing_follower_is_refused_once_and_the_others_still_move() -> anyhow::Result<()> {
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (moving, broken) = (216, 217);
+    let origin = [1000., 0., 0.];
+    let world =
+        NativeObjects::from_saved([walker(moving, origin), walker(broken, [1003., 0., 0.])])?;
+    let route = bicycle_route(moving);
+    let SavedPayload::Route(payload) = &route else {
+        unreachable!()
+    };
+    let paths = {
+        let mut payload = payload.borrow_mut();
+        let (plan, _) = payload.prepare_start([0; 16]);
+        plan.active = true;
+        plan.following = Some(0);
+        Arc::clone(&plan.subpaths)
+    };
+    let routing = crate::saved_world_routing::routing_fixture(7, false);
+    // The broken follower names a payload slot that holds no route.
+    let _mount = SavedNativeReader::mount(
+        world,
+        [],
+        vec![Some(route), None],
+        99,
+        vec![],
+        Default::default(),
+        Some(routing),
+    )?;
+    {
+        let mut readers = READERS.lock().unwrap();
+        let r = readers.active.as_mut().unwrap();
+        r.camera_visibility.test_view();
+        for (guid, slot) in [(moving, 0), (broken, 1)] {
+            r.components.insert(
+                guid,
+                SavedComponents::created_sim(
+                    oh_dbpf::Tgi {
+                        type_id: 0,
+                        group: 0,
+                        instance: 1,
+                    },
+                    true,
+                ),
+            );
+            r.routes.followers.insert(
+                guid,
+                Follower {
+                    slot,
+                    run: 1,
+                    motion: Motion::synthetic(3),
+                    segments: Segments::new(false, None),
+                    paths: Arc::clone(&paths),
+                    index: 0,
+                    body: Body::Animated,
+                    animation: Timeline::test_animation(3),
+                    flags: 3,
+                    options: 0,
+                    stop: Default::default(),
+                },
+            );
+        }
+    }
+    camera::set_position_and_target([1000., 0., -10.], origin);
+    let position = || {
+        let readers = READERS.lock().unwrap();
+        transform(readers.active.as_ref().unwrap(), moving)
+            .unwrap()
+            .position
+    };
+    let start = position();
+    let refusals = || {
+        READERS
+            .lock()
+            .unwrap()
+            .active
+            .as_ref()
+            .unwrap()
+            .unimplemented["Route_AdvanceFollowingRoute"]
+    };
+    // A lost event is a transport failure and still stops the pass.
+    assert!(!advance_with(1, 0.125, &mut |_| Err(Unsupported)));
+    assert_eq!(refusals(), 2);
+    assert_eq!(position(), start);
+    assert!(advance_with(2, 0.125, &mut |_| Ok(())));
+    let first = position();
+    assert!(advance_with(3, 0.125, &mut |_| Ok(())));
+    assert!(first[2] > start[2] && position()[2] > first[2]);
+    // The refused follower stays queued and its stage is refused once per run.
+    assert_eq!(refusals(), 2);
+    let broken_run = || {
+        runs()
+            .unwrap()
+            .into_iter()
+            .find(|run| run.guid == broken)
+            .unwrap()
+    };
+    crate::saved_native_reader::mark_unsized_agent(0x6720);
+    assert_eq!(
+        broken_run().play(4, 0.125, &mut |_| Ok(())),
+        Err(Failure {
+            stage: "blocked",
+            agent: Some(0x6720),
+        })
+    );
+    READERS
+        .lock()
+        .unwrap()
+        .active
+        .as_mut()
+        .unwrap()
+        .routes
+        .followers
+        .get_mut(&broken)
+        .unwrap()
+        .run = 2;
+    assert!(advance_with(5, 0.125, &mut |_| Ok(())));
+    assert_eq!(refusals(), 3);
+    Ok(())
+}
