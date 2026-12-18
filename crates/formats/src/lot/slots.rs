@@ -98,7 +98,9 @@ impl SlotTable {
             .chain(&self.effects)
             .find(|slot| slot.name_hash == name);
         match slot {
-            Some(slot) if slot.offset.is_some() || slot.flags.unwrap_or(0) & 0x4080_0000 != 0 => {
+            // Bit 30 of a containment row only selects the link kind the
+            // native world receives; the attached pose does not read it.
+            Some(slot) if slot.offset.is_some() || slot.flags.unwrap_or(0) & 0x0080_0000 != 0 => {
                 Err(Error::Invalid("unsupported attachment slot adjustment"))
             }
             None if self.other.iter().any(|slot| slot.name_hash == name) => {
@@ -338,6 +340,27 @@ mod tests {
                 .static_placement_matrix(33),
             Some(FIRST_MATRIX)
         );
+    }
+
+    #[test]
+    fn only_the_height_flag_refuses_a_containment_attachment_frame() {
+        let table = |flags: u32| {
+            let mut chunk = b"RSLT".to_vec();
+            for word in [4u32, 0, 1, 0, 0, 0, 33, 7, flags] {
+                chunk.extend_from_slice(&word.to_le_bytes());
+            }
+            for value in FIRST_MATRIX.into_iter().flatten() {
+                chunk.extend_from_slice(&value.to_le_bytes());
+            }
+            chunk.extend_from_slice(&0u32.to_le_bytes());
+            parse_slot_table(&rcol(&chunk)).unwrap()
+        };
+        // The horse plumb bob row: bit 30 only selects how the world links bodies.
+        let saddle = table(0x4000_0001);
+        let slot = saddle.attachment_slot(33).unwrap().unwrap();
+        assert_eq!((slot.bone_hash, slot.matrix), (7, FIRST_MATRIX));
+        assert!(table(0x0080_0001).attachment_slot(33).is_err());
+        assert!(table(0x4080_0001).attachment_slot(33).is_err());
     }
 
     #[test]
