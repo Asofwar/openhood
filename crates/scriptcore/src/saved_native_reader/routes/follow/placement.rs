@@ -273,6 +273,17 @@ mod tests {
         )?;
         let mut readers = READERS.lock().unwrap();
         let reader = readers.active.as_mut().unwrap();
+        // The premise: the routing frame still puts the point on the lot.
+        assert_eq!(
+            super::manager_for_position(
+                GLOBAL,
+                &reader.lot_ids,
+                reader.routing.as_ref(),
+                0,
+                [1., 5., 2.001]
+            ),
+            Some(EDGE_LOT)
+        );
         let rotation = [0., 0., 0., 1.];
         assert!(super::apply(reader, 1, [1., 5., 2.001], rotation).is_ok());
         assert_eq!(

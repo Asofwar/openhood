@@ -171,7 +171,8 @@ pub(crate) struct LotLocation {
 #[cfg(native_stubs)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct LocationFailure {
-    /// `cache` (lots but no mounted package to read them), `level` or
+    /// `cache` (no lot views: routing lots without a mounted package, or a
+    /// lot whose LDES or placement order could not be read), `level` or
     /// `grids`.
     pub(crate) step: &'static str,
     pub(crate) lot: Option<u64>,
