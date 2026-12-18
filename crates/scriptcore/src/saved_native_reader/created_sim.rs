@@ -19,17 +19,35 @@ pub(crate) struct CreatedSim {
     pub(crate) physics: bool,
 }
 
+/// The original keeps an absent outfit's key and still creates the Sim, so
+/// creation succeeds without one; only what the outfit would decide is refused.
 pub(crate) fn stage_sim(object: StagedObject, sim: CreatedSim) -> Result<()> {
-    let outfit = sim.outfit.context("Sim component has no outfit")?;
-    let (bytes, flags) = resources::with_outfit(outfit, |bytes| {
-        let outfit = sim_presets::parse_simo(bytes)?;
-        Ok((bytes.to_vec(), outfit.appearance.age_gender_species()))
-    })?;
+    let requested = sim.outfit.context("Sim component has no outfit")?;
+    let found = resources::find_outfit(requested)?;
+    let loaded = found
+        .map(|key| {
+            resources::with_outfit(key, |bytes| {
+                let outfit = sim_presets::parse_simo(bytes)?;
+                Ok((bytes.to_vec(), outfit.appearance.age_gender_species()))
+            })
+        })
+        .transpose()?;
+    stage_found(object, sim, found.unwrap_or(requested), loaded)
+}
+
+/// `loaded` holds the outfit bytes and their age, gender and species flags.
+fn stage_found(
+    object: StagedObject,
+    sim: CreatedSim,
+    outfit: Tgi,
+    loaded: Option<(Vec<u8>, u32)>,
+) -> Result<()> {
+    let flags = loaded.as_ref().map(|(_, flags)| *flags);
     let rig = if sim.animation {
         let key = sim
             .rig
             .filter(|key| key.type_id != 0 || key.group != 0 || key.instance != 0)
-            .or_else(|| resources::outfit_rig(flags))
+            .or_else(|| flags.and_then(resources::outfit_rig))
             .context("no rig for the created Sim")?;
         ensure!(key.type_id == types::RIG, "invalid Sim rig {key}");
         Some(key)
@@ -37,7 +55,8 @@ pub(crate) fn stage_sim(object: StagedObject, sim: CreatedSim) -> Result<()> {
         None
     };
     let shape = if sim.physics {
-        Some(shape_for_flags(Some(flags)).context("no spatial body for the created Sim")?)
+        // The documented rule gives a Sim without outfit bytes the human capsule.
+        Some(shape_for_flags(flags).context("no spatial body for the created Sim")?)
     } else {
         None
     };
@@ -78,15 +97,25 @@ pub(crate) fn stage_sim(object: StagedObject, sim: CreatedSim) -> Result<()> {
             .configure_dynamic_sim(object.handle, components, sim.sacs),
         "cannot bind Sim components"
     );
-    // Steering reads the same CAS flags a saved Sim gets from its outfit.
-    super::set_sim_flags(guid, super::outfit_flags(&bytes));
+    // Steering reads the same CAS flags a saved Sim gets from its outfit. Which
+    // species the original steers a Sim without an outfit as is not established.
+    let bytes = match loaded {
+        Some((bytes, _)) => {
+            super::set_sim_flags(guid, super::outfit_flags(&bytes));
+            Some(bytes)
+        }
+        None => {
+            super::set_unread_sim_flags(guid);
+            None
+        }
+    };
     if sim.model {
         sim_models::add(
             reader.handle,
             sim_models::SavedSim {
                 guid,
                 outfit: Some(outfit),
-                bytes: Some(bytes),
+                bytes,
             },
         )?;
     }
@@ -358,6 +387,63 @@ mod tests {
             assert!(!reader.spatial_shapes.contains_key(&id));
             assert!(!reader.spatial_guids.contains(&id));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_sim_with_an_absent_outfit_keeps_its_key_and_refuses_only_steering() -> Result<()> {
+        let _world = reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let _models = sim_models::SERIAL
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let world = reader::SavedNativeReader::mount(
+            NativeObjects::from_saved([])?,
+            [],
+            Vec::new(),
+            77,
+            Vec::new(),
+            Default::default(),
+            None,
+        )?;
+        let jobs = sim_models::begin(world.handle(), []);
+
+        // Without an explicit rig the age and species that would choose one are unknown.
+        let unrigged = reserve()?;
+        let error = stage_found(
+            unrigged,
+            CreatedSim {
+                rig: None,
+                ..request()
+            },
+            OUTFIT,
+            None,
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("no rig"), "{error:#}");
+        reader::rollback_object(unrigged);
+
+        let actor = reserve()?;
+        let guid = actor.guid;
+        stage_found(actor, request(), OUTFIT, None)?;
+        assert_eq!(
+            resources::managed_key(reader::component_queries::outfit(guid)),
+            OUTFIT
+        );
+        assert_eq!(reader::static_slot_rig(guid), Some(RIG));
+        assert!(reader::steering_flags(guid).is_err());
+        assert!(jobs.try_recv()?.sim.bytes.is_none());
+        {
+            let readers = READERS.lock().unwrap();
+            let reader = readers.active.as_ref().unwrap();
+            assert_eq!(
+                reader.spatial_shapes.get(&guid),
+                Some(&reader::SavedSpatialShape::Human)
+            );
+        }
+        reader::rollback_object(actor);
+        assert_eq!(reader::steering_flags(guid), Ok(0));
         Ok(())
     }
 }
