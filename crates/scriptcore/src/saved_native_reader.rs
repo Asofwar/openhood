@@ -2552,6 +2552,7 @@ pub(super) fn rollback_object(object: StagedObject) {
                 reader.look_bindings.get_mut().remove(&object.guid);
                 #[cfg(native_stubs)]
                 reader.footprints.remove(&object.guid);
+                #[cfg(native_stubs)]
                 reader.footprint_lag.remove(&object.guid);
                 #[cfg(native_stubs)]
                 created_sim::remove(reader, object.guid);
