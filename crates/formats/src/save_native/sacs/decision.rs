@@ -12,6 +12,10 @@ const SELECT_TYPE: u32 = 0x02ee_db92;
 const RANDOM_TYPE: u32 = 0x02ee_db70;
 const SENTINEL: u32 = 0xdead_beef;
 const NAMED_CLIP: u32 = 0x02d5_df12;
+/// A longer table makes the original node play nothing while the rest of
+/// its state still runs. Here the whole state stays unread, which is the
+/// stricter refusal; no installed node comes near the limit.
+const MAX_IK_SLOTS: usize = 26;
 
 /// A clip can be fixed at authoring time or named by the current driver.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -129,7 +133,18 @@ fn clip_source(data: &mut Reader<'_>) -> Result<(ClipSource, Option<Tgi>), rcol:
         crate::types::TRACK_MASK => Some(mask),
         _ => return Err(rcol::Error::Invalid("JAZZ clip mask")),
     };
-    data.skip(20)?;
+    // IK targets of the clip that the node redirects: slots of 16 bytes
+    // after a 16-byte header, then pairs naming an actor and the text
+    // parameter appended to its slot names. They only reach the animation
+    // request, so playback fields do not depend on them.
+    let slots = data.count()?;
+    if slots > MAX_IK_SLOTS {
+        return Err(rcol::Error::Invalid("JAZZ IK slot table"));
+    }
+    data.skip(12)?;
+    data.skip_items(slots, 16)?;
+    let suffixes = data.count()?;
+    data.skip_items(suffixes, 8)?;
     sentinel(data)?;
     data.skip(16)?;
     let count = data.count()?;

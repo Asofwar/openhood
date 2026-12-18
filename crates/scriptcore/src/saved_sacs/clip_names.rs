@@ -37,30 +37,38 @@ impl SavedDriver {
         Ok(())
     }
 
-    fn expand_name(&self, mut template: &str) -> Option<String> {
+    /// The error names the step that left the template without a name.
+    fn expand_name(&self, mut template: &str) -> Result<String, &'static str> {
         let mut expanded = String::with_capacity(template.len());
         while let Some((literal, rest)) = template.split_once('{') {
             expanded.push_str(literal);
-            let (slot, tail) = rest.split_once('}')?;
+            let (slot, tail) = rest.split_once('}').ok_or("clip_template_brace")?;
             if slot.contains('{') {
-                return None;
+                return Err("clip_template_brace");
             }
             if !slot.is_empty() {
                 let key = slot.strip_suffix('?').unwrap_or(slot);
-                let name = text_number(&key.encode_utf16().collect::<Vec<_>>()).ok()?;
-                let value = self.text_parameters.get(&name)?;
+                let name = text_number(&key.encode_utf16().collect::<Vec<_>>())
+                    .map_err(|_| "clip_template_parameter_name")?;
+                let value = self
+                    .text_parameters
+                    .get(&name)
+                    .ok_or("clip_template_parameter_without_text")?;
                 if value.is_empty() && !slot.ends_with('?') {
-                    return None;
+                    return Err("clip_template_parameter_empty");
                 }
                 expanded.push_str(value);
             }
             template = tail;
         }
         expanded.push_str(template);
-        (!expanded.is_empty()).then_some(expanded)
+        if expanded.is_empty() {
+            return Err("clip_template_empty_name");
+        }
+        Ok(expanded)
     }
 
-    fn clip_base(&mut self, template: &str) -> Option<(Tgi, bool, bool)> {
+    fn clip_base(&mut self, template: &str) -> Result<(Tgi, bool, bool), &'static str> {
         let version = self.param(PRODUCT_VERSION);
         let name = self.expand_name(template)?;
         let group = if version.is_power_of_two() && version <= 1 << 20 {
@@ -77,9 +85,10 @@ impl SavedDriver {
         let base = Tgi {
             type_id: oh_formats::types::CLIP,
             group,
-            instance: crate::clip_ids::clip_instance_for_ages(&name, 0, 0)?,
+            instance: crate::clip_ids::clip_instance_for_ages(&name, 0, 0)
+                .ok_or("clip_name_hash")?,
         };
-        Some((base, pair, name.starts_with("o_")))
+        Ok((base, pair, name.starts_with("o_")))
     }
 
     fn role(&mut self, age: u32, species: u32) -> Role {
@@ -91,6 +100,7 @@ impl SavedDriver {
 
     /// The actor that drives the state is significant for plays on props.
     /// A fixed key contains the normalized base, just like an expanded template.
+    /// The error names the step that found no clip.
     pub(super) fn resolve_clip(
         &mut self,
         owner: u32,
@@ -98,7 +108,7 @@ impl SavedDriver {
         flags: u32,
         source: &ClipSource,
         mut exists: impl FnMut(&Tgi) -> bool,
-    ) -> Option<Tgi> {
+    ) -> Result<Tgi, &'static str> {
         let (mut base, pair, use_x) = match source {
             ClipSource::Key(key) => (*key, flags & 0x800 != 0, flags & 0x2000 != 0),
             ClipSource::Template(template) => self.clip_base(template)?,
@@ -117,22 +127,25 @@ impl SavedDriver {
             Variants::single(single)
         };
         if let Some(key) = variants.lookup(base, &mut exists) {
-            return Some(key);
+            return Ok(key);
         }
         // Only a name assembled from parameters is retried in the base group.
         if matches!(source, ClipSource::Template(_)) && base.group != 0 {
             base.group = 0;
             if let Some(key) = variants.lookup(base, &mut exists) {
-                return Some(key);
+                return Ok(key);
             }
         }
         // Use the installed diagnostic animation only for a bound actor.
         // If it too is unavailable, the request must report the failure.
         if self.bindings.get(&role).copied().unwrap_or_default() == 0 {
-            return None;
+            return Err("clip_absent_for_unbound_role");
         }
-        base.instance = crate::clip_ids::clip_instance_from_name("a_missingAnimation_demo")?;
-        variants.lookup(base, &mut exists)
+        base.instance = crate::clip_ids::clip_instance_from_name("a_missingAnimation_demo")
+            .ok_or("clip_name_hash")?;
+        variants
+            .lookup(base, &mut exists)
+            .ok_or("clip_and_missing_animation_absent")
     }
 }
 
@@ -263,13 +276,15 @@ mod tests {
     use std::sync::Arc;
 
     fn named(driver: &mut SavedDriver, actor: u32, template: &str) -> Option<Tgi> {
-        driver.resolve_clip(
-            actor,
-            actor,
-            0,
-            &ClipSource::Template(template.to_owned()),
-            |_| true,
-        )
+        driver
+            .resolve_clip(
+                actor,
+                actor,
+                0,
+                &ClipSource::Template(template.to_owned()),
+                |_| true,
+            )
+            .ok()
     }
 
     #[test]
@@ -318,7 +333,7 @@ mod tests {
                 seen,
                 names.map(|name| clip_instance_from_name(name).unwrap())
             );
-            assert_eq!(selected, Some(key));
+            assert_eq!(selected, Ok(key));
         }
         key.instance = clip_instance_from_name("a_fixture").unwrap();
         let source = ClipSource::Key(key);
@@ -359,9 +374,17 @@ mod tests {
             group: 7,
             ..selected
         });
-        assert!(driver
-            .resolve_clip(X, X, 0, &fixed, |key| key.group == 0)
-            .is_none());
+        assert_eq!(
+            driver.resolve_clip(X, X, 0, &fixed, |key| key.group == 0),
+            Err("clip_absent_for_unbound_role")
+        );
+        driver.set_actor(22, 0);
+        Arc::get_mut(&mut driver.graph).unwrap().actors.insert(X);
+        driver.set_actor(X, 801);
+        assert_eq!(
+            driver.resolve_clip(X, X, 0, &fixed, |key| key.group == 0),
+            Err("clip_and_missing_animation_absent")
+        );
         Ok(())
     }
 
@@ -393,22 +416,30 @@ mod tests {
         let mut driver = fixture()?;
         assert_eq!(
             driver.expand_name("a_{0xb}_x").as_deref(),
-            Some("a_Name (0x2b4)_x")
+            Ok("a_Name (0x2b4)_x")
         );
         driver.set_param_text(11, Some(&"ABC\0ignored".encode_utf16().collect::<Vec<_>>()))?;
         driver.set_param_text(11, None)?;
         assert_eq!(driver.param(11), 0x439c_2f4b);
-        assert_eq!(driver.expand_name("{0xb}_x").as_deref(), Some("ABC_x"));
+        assert_eq!(driver.expand_name("{0xb}_x").as_deref(), Ok("ABC_x"));
         assert!(driver.set_param_text(11, Some(&[0xd800])).is_err());
         assert_eq!(driver.param(11), 0x439c_2f4b);
         driver.set_param(11, 77);
-        assert!(driver.expand_name("{0xb}_x").is_none());
-        assert!(driver.expand_name("{0xb?}_x").is_none());
+        let without_text = Err("clip_template_parameter_without_text");
+        assert_eq!(driver.expand_name("{0xb}_x"), without_text);
+        assert_eq!(driver.expand_name("{0xb?}_x"), without_text);
         driver.set_param_text(11, Some(&[]))?;
-        assert!(driver.expand_name("{0xb}_x").is_none());
-        assert_eq!(driver.expand_name("a_{0xb?}x").as_deref(), Some("a_x"));
-        assert!(driver.expand_name("{0xb").is_none());
-        assert!(driver.expand_name("{{0xb}").is_none());
+        assert_eq!(
+            driver.expand_name("{0xb}_x"),
+            Err("clip_template_parameter_empty")
+        );
+        assert_eq!(driver.expand_name("a_{0xb?}x").as_deref(), Ok("a_x"));
+        assert_eq!(driver.expand_name("{0xb"), Err("clip_template_brace"));
+        assert_eq!(driver.expand_name("{{0xb}"), Err("clip_template_brace"));
+        assert_eq!(
+            driver.expand_name("{0xb?}"),
+            Err("clip_template_empty_name")
+        );
         Ok(())
     }
 

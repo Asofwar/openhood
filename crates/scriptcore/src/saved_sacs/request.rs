@@ -63,6 +63,118 @@ pub(crate) enum TrackChange {
     },
 }
 
+/// The check that stopped an entry or a decision pass. Each variant is one
+/// place where OpenHood refuses instead of guessing the original's result.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Check {
+    /// The state is declared, but its decision graph was not read.
+    StateGraph,
+    /// A queued initial entry found no entry to commit.
+    NoPendingEntry,
+    /// A queued initial entry would post an event the sink can observe.
+    EntryEvent,
+    /// A queued initial entry plays on an unbound or dead object.
+    EntryObject,
+    /// A selected reference has no node in the state.
+    NodeMissing,
+    /// `SNSN` names a state the graph does not declare.
+    NextState(u32),
+    /// `SoPn` reads a parameter the graph does not declare.
+    SelectParameter(u32),
+    /// `Rand` has a negative or non-finite weight.
+    RandomWeight,
+    /// `Rand` weights select no branch.
+    RandomChoice,
+    /// The plan grew past the revisit limit.
+    PlanLimit,
+    /// `Prop` could not create its object.
+    PropCreate { actor: u32, resource: Tgi },
+    /// `Prop` names a resource the lookup does not find.
+    PropAbsent { actor: u32, resource: Tgi },
+    /// `Play` or `Stop` names a role the graph does not declare.
+    Actor { play: bool, actor: u32 },
+    /// `Play` has a non-finite speed.
+    Speed(u32),
+    /// `Play` found no clip; the inner check names the step.
+    Clip { actor: u32, check: &'static str },
+}
+
+impl std::fmt::Display for Check {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            Self::StateGraph => f.write_str("state.decision_graph_unread"),
+            Self::NoPendingEntry => f.write_str("entry.none_pending"),
+            Self::EntryEvent => f.write_str("entry.event_filter"),
+            Self::EntryObject => f.write_str("entry.actor_object"),
+            Self::NodeMissing => f.write_str("node.missing"),
+            Self::NextState(state) => write!(f, "SNSN.undeclared_state next={state:08X}"),
+            Self::SelectParameter(name) => {
+                write!(f, "SoPn.undeclared_parameter parameter={name:08X}")
+            }
+            Self::RandomWeight => f.write_str("Rand.weight"),
+            Self::RandomChoice => f.write_str("Rand.no_choice"),
+            Self::PlanLimit => f.write_str("plan.revisit_limit"),
+            Self::PropCreate { actor, resource } | Self::PropAbsent { actor, resource } => write!(
+                f,
+                "Prop.{} role={actor:08X} resource={:08X}:{:08X}:{:016X}",
+                if matches!(self, Self::PropCreate { .. }) {
+                    "create"
+                } else {
+                    "resource_absent"
+                },
+                resource.type_id,
+                resource.group,
+                resource.instance
+            ),
+            Self::Actor { play, actor } => write!(
+                f,
+                "{}.undeclared_actor role={actor:08X}",
+                if play { "Play" } else { "Stop" }
+            ),
+            Self::Speed(bits) => write!(f, "Play.speed bits={bits:08X}"),
+            Self::Clip { actor, check } => write!(f, "Play.{check} role={actor:08X}"),
+        }
+    }
+}
+
+/// One refused entry or transition with the inputs that led to it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Refusal {
+    /// The actor whose state was being entered.
+    pub actor: u32,
+    /// The object bound to that actor, zero when vacant.
+    pub object: u64,
+    /// The state the actor stood in.
+    pub current: u32,
+    /// The state being entered.
+    pub state: u32,
+    /// The requested destination, zero without one.
+    pub target: u32,
+    /// Flags of the request that set the destination.
+    pub flags: u32,
+    /// The decision node that failed, when one was reached.
+    pub node: Option<u32>,
+    pub check: Check,
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "actor={:08X} object={:016X} current={:08X} state={:08X} target={:08X} flags={:08X} node=",
+            self.actor, self.object, self.current, self.state, self.target, self.flags
+        )?;
+        match self.node {
+            Some(node) => write!(f, "{node:08X}")?,
+            None => f.write_str("none")?,
+        }
+        write!(f, " check={}", self.check)
+    }
+}
+
+/// A failed decision step: the node reached, if any, and its check.
+type Step = (Option<u32>, Check);
+
 #[derive(Clone, Copy, Debug)]
 struct Request {
     state: u32,
@@ -335,23 +447,30 @@ impl SavedDriver {
 
     /// Reset only the entering actor. Other restored actors and graph
     /// parameter overrides retain their live state.
-    pub(crate) fn enter(&mut self, actor: u32, state: u32, out: &mut Frame) -> bool {
+    pub(crate) fn enter(&mut self, actor: u32, state: u32, out: &mut Frame) -> Result<(), Refusal> {
         if !self.graph.states.contains(&state) {
             if self.has_actor(actor) {
                 self.emit(&mut out.events, 1, (-3_i32) as u32);
             }
-            return true;
+            return Ok(());
         }
         let Some(definition) = self.graph.transitions.get(&state) else {
-            return false;
+            return Err(Refusal {
+                actor,
+                object: self.bindings.get(&actor).copied().unwrap_or_default(),
+                current: 0,
+                state,
+                target: state,
+                flags: NORMAL,
+                node: None,
+                check: Check::StateGraph,
+            });
         };
         if !self.has_actor(actor) {
             for name in self.graph.actors.clone() {
-                if !self.enter(name, state, out) {
-                    return false;
-                }
+                self.enter(name, state, out)?;
             }
-            return true;
+            return Ok(());
         }
         self.select_entry_actor(actor, definition.flags);
         if let Some(object) = self.release_role(actor) {
@@ -372,7 +491,7 @@ impl SavedDriver {
             out,
         );
         self.actors.insert(actor, playback);
-        true
+        Ok(())
     }
 
     pub(crate) fn request(&mut self, actor: u32, state: u32, flags: u32, out: &mut Frame) -> i32 {
@@ -547,14 +666,21 @@ impl SavedDriver {
         is_live: impl Fn(u64) -> bool,
         random: impl FnMut() -> f64,
     ) -> bool {
-        self.advance_in(out, &mut (is_live, random))
+        self.advance_in(out, &mut (is_live, random)).is_ok()
     }
 
     /// A pass consumes one pending state per actor. A decision can nominate
     /// the next state but must not recursively enter it on the same pass.
-    pub(crate) fn advance_in(&mut self, out: &mut Frame, scene: &mut dyn props::Scene) -> bool {
+    ///
+    /// Every dirty actor still gets its pass when another one is refused;
+    /// the error lists each refusal in actor order.
+    pub(crate) fn advance_in(
+        &mut self,
+        out: &mut Frame,
+        scene: &mut dyn props::Scene,
+    ) -> Result<(), Vec<Refusal>> {
         use std::ops::Bound::{Excluded, Unbounded};
-        let mut ok = true;
+        let mut refusals = Vec::new();
         // Keep every other actor visible to decisions, even if it runs later.
         let mut start = Unbounded;
         while let Some((&actor, _)) = self
@@ -564,13 +690,31 @@ impl SavedDriver {
         {
             start = Excluded(actor);
             let mut playback = self.take_playback(actor);
-            if !self.advance_actor(actor, &mut playback, out, scene) {
+            let (current, entering) = (playback.current, playback.pending);
+            if let Err((node, check)) = self.advance_actor(actor, &mut playback, out, scene) {
                 playback.dirty = false;
-                ok = false;
+                refusals.push(Refusal {
+                    actor,
+                    object: self.bindings.get(&actor).copied().unwrap_or_default(),
+                    current,
+                    state: if entering != 0 {
+                        entering
+                    } else {
+                        playback.pending
+                    },
+                    target: playback.destination.map_or(0, |r| r.state),
+                    flags: playback.destination.map_or(NORMAL, |r| r.flags),
+                    node,
+                    check,
+                });
             }
             self.actors.insert(actor, playback);
         }
-        ok
+        if refusals.is_empty() {
+            Ok(())
+        } else {
+            Err(refusals)
+        }
     }
 
     fn advance_actor(
@@ -579,7 +723,7 @@ impl SavedDriver {
         p: &mut Playback,
         out: &mut Frame,
         scene: &mut dyn props::Scene,
-    ) -> bool {
+    ) -> Result<(), Step> {
         let flags = p.destination.map_or(NORMAL, |r| r.flags);
         let graph = Arc::clone(&self.graph);
         if p.playing && !p.tracks.is_empty() {
@@ -601,7 +745,7 @@ impl SavedDriver {
         if p.playing && flags & (INTERRUPT | NO_WAIT) == 0 {
             self.emit(&mut out.events, 4, self.actor_id(actor));
             self.emit(&mut out.events, 4, p.current);
-            return true;
+            return Ok(());
         }
         if p.pending == 0 {
             if let Some(request) = p.destination {
@@ -610,19 +754,22 @@ impl SavedDriver {
         }
         if p.pending == 0 {
             p.dirty = false;
-            return true;
+            return Ok(());
         }
         let Some(state) = graph.transitions.get(&p.pending) else {
             self.emit(&mut out.events, 1, (-7_i32) as u32);
-            return false;
+            return Err((None, Check::StateGraph));
         };
         if state.flags & SYNC == 0 {
             self.selected_actor = 0;
         }
         let mut changes = Vec::new();
-        let Some(next) = self.decide_in(actor, state, &mut changes, scene) else {
-            self.emit(&mut out.events, 1, (-7_i32) as u32);
-            return false;
+        let next = match self.decide_in(actor, state, &mut changes, scene) {
+            Ok(next) => next,
+            Err(step) => {
+                self.emit(&mut out.events, 1, (-7_i32) as u32);
+                return Err(step);
+            }
         };
         p.current = std::mem::take(&mut p.pending);
         Self::notify_bridge(p, p.current, state.flags & ONE_SHOT != 0, out);
@@ -702,7 +849,7 @@ impl SavedDriver {
             self.emit(&mut out.events, 11, self.actor_id(actor));
             self.emit(&mut out.events, 11, p.current);
         }
-        true
+        Ok(())
     }
 
     fn finish_wait(
@@ -789,7 +936,11 @@ impl SavedDriver {
 
     /// The prepass records the execution queue. A node stays in the pending
     /// set until after its links are added, but can be queued again later.
-    fn select_actions(&self, state: &State, random: &mut impl FnMut() -> f64) -> Option<Vec<u32>> {
+    fn select_actions(
+        &self,
+        state: &State,
+        random: &mut impl FnMut() -> f64,
+    ) -> Result<Vec<u32>, Step> {
         // Bound repeated visits on malformed graphs or a random cycle that
         // never takes its exit. First visits always fit regardless of size.
         const MAX_REVISITS: usize = 1 << 16;
@@ -798,10 +949,15 @@ impl SavedDriver {
         let mut pending = selected.iter().copied().collect::<BTreeSet<_>>();
         let mut cursor = 0;
         while let Some(&reference) = selected.get(cursor) {
-            let links: &[u32] = match state.nodes.get(&reference)? {
+            let refuse = |check| (Some(reference), check);
+            let node = state
+                .nodes
+                .get(&reference)
+                .ok_or(refuse(Check::NodeMissing))?;
+            let links: &[u32] = match node {
                 Action::Next(target) => {
                     if !self.graph.states.contains(target) {
-                        return None;
+                        return Err(refuse(Check::NextState(*target)));
                     }
                     &[]
                 }
@@ -813,22 +969,29 @@ impl SavedDriver {
                         .parameters
                         .get(parameter)
                         .filter(|&&v| v != 0)
-                        .or_else(|| self.graph.parameters.get(parameter))?;
+                        .or_else(|| self.graph.parameters.get(parameter))
+                        .ok_or(refuse(Check::SelectParameter(*parameter)))?;
                     cases
                         .iter()
                         .find(|(id, _)| id == value)
                         .map_or(&[][..], |(_, links)| links.as_slice())
                 }
                 Action::Random { choices, .. } => {
-                    let sum = choices.iter().try_fold(0., |acc, (bits, _)| {
-                        let weight = f32::from_bits(*bits);
-                        (weight.is_finite() && weight >= 0.).then_some(acc + f64::from(weight))
-                    })?;
+                    let sum = choices
+                        .iter()
+                        .try_fold(0., |acc, (bits, _)| {
+                            let weight = f32::from_bits(*bits);
+                            (weight.is_finite() && weight >= 0.).then_some(acc + f64::from(weight))
+                        })
+                        .ok_or(refuse(Check::RandomWeight))?;
                     let mut value = random() * sum;
-                    let (_, links) = choices.iter().find(|(bits, _)| {
-                        value -= f64::from(f32::from_bits(*bits));
-                        value < 0.
-                    })?;
+                    let (_, links) = choices
+                        .iter()
+                        .find(|(bits, _)| {
+                            value -= f64::from(f32::from_bits(*bits));
+                            value < 0.
+                        })
+                        .ok_or(refuse(Check::RandomChoice))?;
                     links
                 }
             };
@@ -836,12 +999,12 @@ impl SavedDriver {
             // Keep file order as the stable tie-break for pending peers.
             selected.extend(links.iter().copied().filter(|id| pending.insert(*id)));
             if selected.len() > limit {
-                return None;
+                return Err(refuse(Check::PlanLimit));
             }
             pending.remove(&reference);
             cursor += 1;
         }
-        Some(selected)
+        Ok(selected)
     }
 
     #[cfg(test)]
@@ -854,6 +1017,7 @@ impl SavedDriver {
         random: &mut impl FnMut() -> f64,
     ) -> Option<Option<u32>> {
         self.decide_in(owner, state, changes, &mut (is_live, random))
+            .ok()
     }
 
     fn decide_in(
@@ -862,14 +1026,19 @@ impl SavedDriver {
         state: &State,
         changes: &mut Vec<TrackChange>,
         scene: &mut dyn props::Scene,
-    ) -> Option<Option<u32>> {
+    ) -> Result<Option<u32>, Step> {
         let mut mirrored = self.mirrored.clone();
         let mut staged = Vec::new();
         let mut next = None;
         let selected = self.select_actions(state, &mut || scene.random())?;
         let mut props = props::Props::new(scene);
         for reference in selected {
-            match state.nodes.get(&reference)? {
+            let refuse = |check| (Some(reference), check);
+            let node = state
+                .nodes
+                .get(&reference)
+                .ok_or(refuse(Check::NodeMissing))?;
+            match node {
                 Action::Next(target) => next = Some(*target),
                 Action::Select { .. } | Action::Random { .. } => {}
                 Action::Prop {
@@ -879,7 +1048,16 @@ impl SavedDriver {
                     ..
                 } => {
                     if let Some(actor) = actor.filter(|&actor| self.can_control(owner, actor)) {
-                        props.bind(self, owner, actor, *parameter, *resource)?;
+                        let resource = *resource;
+                        props
+                            .bind(self, owner, actor, *parameter, resource)
+                            .map_err(|outcome| {
+                                refuse(if outcome == props::PropOutcome::Absent {
+                                    Check::PropAbsent { actor, resource }
+                                } else {
+                                    Check::PropCreate { actor, resource }
+                                })
+                            })?;
                     }
                 }
                 Action::Mirror { actor, enabled, .. } => {
@@ -909,7 +1087,10 @@ impl SavedDriver {
                         // Play and Stop need a target, but a declared role can
                         // be vacant. Its links already took part in selection.
                         if !self.has_actor(actor) {
-                            return None;
+                            return Err(refuse(Check::Actor {
+                                play: clip.is_some(),
+                                actor,
+                            }));
                         }
                         continue;
                     };
@@ -917,23 +1098,26 @@ impl SavedDriver {
                     let change = if let Some(clip) = clip {
                         let speed = f32::from_bits(*speed);
                         if !speed.is_finite() {
-                            return None;
+                            return Err(refuse(Check::Speed(speed.to_bits())));
                         }
                         TrackChange::Play {
                             object,
                             priority,
-                            clip: self.resolve_clip(owner, actor, *flags, clip, |key| {
-                                #[cfg(native_stubs)]
-                                if let Some(installed) =
-                                    crate::resources::installed_resource_exists(key)
-                                {
-                                    return installed || crate::save_resource_scope::contains(key);
-                                }
-                                // Without a mounted catalog the graph can still
-                                // select its primary key. Playback checks it again.
-                                let _ = key;
-                                true
-                            })?,
+                            clip: self
+                                .resolve_clip(owner, actor, *flags, clip, |key| {
+                                    #[cfg(native_stubs)]
+                                    if let Some(installed) =
+                                        crate::resources::installed_resource_exists(key)
+                                    {
+                                        return installed
+                                            || crate::save_resource_scope::contains(key);
+                                    }
+                                    // Without a mounted catalog the graph can still
+                                    // select its primary key. Playback checks it again.
+                                    let _ = key;
+                                    true
+                                })
+                                .map_err(|check| refuse(Check::Clip { actor, check }))?,
                             speed,
                             flags: *flags,
                             ticket: Arc::new(ActiveClip {
@@ -954,7 +1138,7 @@ impl SavedDriver {
         props.commit(self);
         self.mirrored = mirrored;
         changes.extend(staged);
-        Some(next)
+        Ok(next)
     }
 }
 

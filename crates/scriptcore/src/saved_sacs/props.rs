@@ -2,11 +2,25 @@
 
 use super::{SavedDriver, Tgi};
 
+/// What the scene made of a `Prop` node.
+// Only the mounted world builds objects; plain tests have no factory.
+#[cfg_attr(not(native_stubs), allow(dead_code))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PropOutcome {
+    Created(u64),
+    /// The lookup found no such object. The original's node creates nothing
+    /// when its resource manager returns none, but which keys that lookup
+    /// accepts is not established, so the pass is refused by name.
+    Absent,
+    /// The scene could not build an object that exists.
+    Refused,
+}
+
 /// All mutation takes place during a single borrowed world update.
 pub(crate) trait Scene {
     fn live(&self, guid: u64) -> bool;
     fn random(&mut self) -> f64;
-    fn create_prop(&mut self, owner: u64, key: Tgi, override_name: Option<&str>) -> Option<u64>;
+    fn create_prop(&mut self, owner: u64, key: Tgi, override_name: Option<&str>) -> PropOutcome;
     fn retire_prop(&mut self, guid: u64);
     /// Whether `guid` is known to have no Animation component. The original
     /// skips a Play node on such an actor without starting or awaiting a clip.
@@ -70,18 +84,22 @@ impl<'a> Props<'a> {
         actor: u32,
         parameter: Option<u32>,
         resource: Tgi,
-    ) -> Option<()> {
+    ) -> Result<(), PropOutcome> {
         if !driver.has_actor(actor)
             || driver.bindings.get(&actor).is_some_and(|&guid| guid != 0)
                 && !driver.owned_props.contains(&actor)
         {
-            return Some(());
+            return Ok(());
         }
         let owner = self.live_binding(driver, owner).unwrap_or(0);
         let name = parameter.and_then(|id| driver.text_parameters.get(&id).map(String::as_str));
-        let guid = self.scene.create_prop(owner, resource, name)?;
-        self.staged.push((actor, guid));
-        Some(())
+        match self.scene.create_prop(owner, resource, name) {
+            PropOutcome::Created(guid) => {
+                self.staged.push((actor, guid));
+                Ok(())
+            }
+            refused => Err(refused),
+        }
     }
 
     pub(super) fn commit(mut self, driver: &mut SavedDriver) {
@@ -113,7 +131,7 @@ impl<L: Fn(u64) -> bool, R: FnMut() -> f64> Scene for (L, R) {
     fn random(&mut self) -> f64 {
         self.1()
     }
-    fn create_prop(&mut self, _: u64, _: Tgi, _: Option<&str>) -> Option<u64> {
+    fn create_prop(&mut self, _: u64, _: Tgi, _: Option<&str>) -> PropOutcome {
         unreachable!("no object factory in a track-only test")
     }
     fn retire_prop(&mut self, _: u64) {

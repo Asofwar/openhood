@@ -215,8 +215,8 @@ fn an_active_actor_keeps_its_tracks_without_losing_the_owners_following_actions(
         .transitions
         .insert(1, branch);
     let mut out = Frame::default();
-    assert!(driver.enter(22, 1, &mut out));
-    assert!(driver.enter(23, 3, &mut out));
+    assert!(driver.enter(22, 1, &mut out).is_ok());
+    assert!(driver.enter(23, 3, &mut out).is_ok());
     assert!(driver.advance(&mut out, |object| object == 801, || 0.));
     assert!(!driver.mirrored.contains(&23));
     assert!(matches!(
@@ -264,11 +264,11 @@ fn synchronized_runtime_entry_allows_group_control_until_an_independent_entry() 
         .flags |= SYNC;
     let mut driver = SavedDriver::new_runtime(source.definition().0, source.graph, 0);
     let mut out = Frame::default();
-    assert!(driver.enter(22, 1, &mut out));
+    assert!(driver.enter(22, 1, &mut out).is_ok());
     assert!(!driver.can_control(23, 22));
-    assert!(driver.enter(23, 3, &mut out));
+    assert!(driver.enter(23, 3, &mut out).is_ok());
     assert!(driver.can_control(23, 22));
-    assert!(driver.enter(23, 1, &mut out));
+    assert!(driver.enter(23, 1, &mut out).is_ok());
     assert!(!driver.can_control(23, 22));
 }
 
@@ -367,7 +367,7 @@ fn play_stop_and_replacement_share_the_entry_but_next_waits_for_the_last_track()
         .transitions
         .insert(2, branch);
     let mut frame = Frame::default();
-    assert!(driver.enter(22, 2, &mut frame));
+    assert!(driver.enter(22, 2, &mut frame).is_ok());
     assert!(driver.advance(&mut frame, |_| true, || 0.));
     let [TrackChange::Play {
         object: 801,
@@ -412,7 +412,7 @@ impl props::Scene for Unanimated {
     fn random(&mut self) -> f64 {
         0.
     }
-    fn create_prop(&mut self, _: u64, _: Tgi, _: Option<&str>) -> Option<u64> {
+    fn create_prop(&mut self, _: u64, _: Tgi, _: Option<&str>) -> props::PropOutcome {
         unreachable!("no object factory")
     }
     fn retire_prop(&mut self, _: u64) {
@@ -421,6 +421,67 @@ impl props::Scene for Unanimated {
     fn lacks_animation(&self, guid: u64) -> bool {
         guid == self.bare
     }
+}
+
+/// A scene whose install lacks every prop object.
+struct NoProps;
+
+impl props::Scene for NoProps {
+    fn live(&self, _: u64) -> bool {
+        true
+    }
+    fn random(&mut self) -> f64 {
+        0.
+    }
+    fn create_prop(&mut self, _: u64, _: Tgi, _: Option<&str>) -> props::PropOutcome {
+        props::PropOutcome::Absent
+    }
+    fn retire_prop(&mut self, _: u64) {
+        unreachable!("nothing was created")
+    }
+}
+
+#[test]
+fn a_prop_whose_resource_is_not_found_is_refused_by_name_and_binds_nothing() {
+    let mut driver = fixture();
+    let resource = Tgi {
+        type_id: 0x139f_7591,
+        group: 0,
+        instance: 5,
+    };
+    let prop = Action::Prop {
+        actor: Some(23),
+        parameter: None,
+        resource,
+        links: vec![],
+    };
+    let mut branch = state(0, &[3], vec![prop, Action::Next(3)]);
+    branch.roots = vec![0, 1];
+    let mut changes = Vec::new();
+    assert_eq!(
+        driver.decide_in(22, &branch, &mut changes, &mut NoProps),
+        Err((
+            Some(0),
+            Check::PropAbsent {
+                actor: 23,
+                resource
+            }
+        ))
+    );
+    assert!(!driver.bindings.contains_key(&23));
+    assert!(driver.owned_props.is_empty());
+    assert_eq!(
+        Check::PropAbsent {
+            actor: 23,
+            resource
+        }
+        .to_string(),
+        "Prop.resource_absent role=00000017 resource=139F7591:00000000:0000000000000005"
+    );
+    assert_eq!(
+        Check::NextState(0x63).to_string(),
+        "SNSN.undeclared_state next=00000063"
+    );
 }
 
 #[test]
@@ -434,14 +495,14 @@ fn play_on_an_object_without_animation_is_skipped_and_not_awaited() {
         .insert(2, branch);
     let mut frame = Frame::default();
     let mut scene = Unanimated { bare: 801 };
-    assert!(driver.enter(22, 2, &mut frame));
-    assert!(driver.advance_in(&mut frame, &mut scene));
+    assert!(driver.enter(22, 2, &mut frame).is_ok());
+    assert!(driver.advance_in(&mut frame, &mut scene).is_ok());
     assert!(frame.changes.is_empty());
     let actor = &driver.actors[&22];
     assert_eq!((actor.current, actor.pending), (2, 3));
     assert!(!actor.playing && actor.tracks.is_empty());
     assert_eq!(actor.last_played, 0);
-    assert!(driver.advance_in(&mut frame, &mut scene));
+    assert!(driver.advance_in(&mut frame, &mut scene).is_ok());
     assert_eq!(driver.actors[&22].current, 3);
 }
 
@@ -733,11 +794,13 @@ fn installed_playback_roots_select_their_linked_actions_on_entry() -> Result<()>
         .filter(|entry| entry.tgi.type_id == sacs::GRAPH_TYPE)
     {
         let graph = Arc::new(sacs::parse_graph_definitions(&package.read(entry)?)?);
+        // Every declared state of the install has a readable decision graph.
+        assert_eq!(graph.transitions.len(), graph.states.len(), "{}", entry.tgi);
         let driver = SavedDriver::new_runtime(entry.tgi, Arc::clone(&graph), -2);
         for state in graph.transitions.values() {
             let selected = driver.select_actions(state, &mut || 0.5);
             if state.roots.is_empty() {
-                assert_eq!(selected, Some(vec![]));
+                assert_eq!(selected, Ok(vec![]));
             }
             for root in &state.roots {
                 let Action::Animate { clip, links, .. } = &state.nodes[root] else {
@@ -746,7 +809,10 @@ fn installed_playback_roots_select_their_linked_actions_on_entry() -> Result<()>
                 if links.is_empty() {
                     continue;
                 }
-                let plan = selected.as_ref().context("playback continuation plan")?;
+                let plan = selected
+                    .as_ref()
+                    .ok()
+                    .context("playback continuation plan")?;
                 assert!(links.iter().all(|link| plan.contains(link)));
                 if clip.is_some() {
                     plays += 1;
@@ -789,7 +855,7 @@ fn installed_stop_node_and_restored_destinations_drive_real_transitions() -> Res
     let mut runtime = SavedDriver::new_runtime(key, facial, -2);
     assert_eq!(runtime.default_priority(), 17_500);
     runtime.set_actor(x, 801);
-    assert!(runtime.enter(x, 0x8d31_b469, &mut out));
+    assert!(runtime.enter(x, 0x8d31_b469, &mut out).is_ok());
     assert!(runtime.advance(&mut out, |_| true, || 0.));
     assert_eq!(runtime.request(x, 0x490f_64f3, 0x46, &mut out), 0);
     assert!(runtime.advance(&mut out, |_| true, || 0.));
@@ -850,7 +916,7 @@ fn installed_stop_node_and_restored_destinations_drive_real_transitions() -> Res
     let destination = 0x7c34_5e4e;
     let mut new_actor = SavedDriver::new_runtime(key, Arc::clone(&definition), -2);
     new_actor.set_actor(x, 802);
-    assert!(new_actor.enter(x, exit, &mut out));
+    assert!(new_actor.enter(x, exit, &mut out).is_ok());
     assert!(new_actor.advance(&mut out, |_| true, || 0.));
     assert_eq!(new_actor.actors[&x].current, exit);
     let mut restored = restored(key, definition, [exit, 0xc7ca_73ea, 0, 0, exit, 0], 0)?;
@@ -957,7 +1023,7 @@ fn runtime_enter_and_request_share_state_and_allow_a_queued_destination() {
     driver.set_actor(22, 801);
     assert_eq!(driver.request(90, 2, 0, &mut out), -5);
     assert_eq!(driver.request(22, 3, 0, &mut out), -1);
-    assert!(driver.enter(22, 1, &mut out));
+    assert!(driver.enter(22, 1, &mut out).is_ok());
     assert_eq!(driver.request(22, 99, 0, &mut out), -3);
     assert_eq!(driver.request(22, 3, 0, &mut out), 0);
     assert_eq!(events(&mut out), [(10, 22), (10, 1)]);
@@ -1091,4 +1157,174 @@ fn a_repeated_destination_waiting_on_a_bridge_is_not_silent() {
     assert!(!driver.needs_update());
     // The arrival follows the bridge callback, so a waiting client is woken.
     assert!(!driver.silent_wait(result, 22, 3, NORMAL, &out));
+}
+
+/// Enters state 2 of the fixture with `nodes` as its decision graph and
+/// returns what the pass refused.
+fn refused(nodes: Vec<Action>, random: f64) -> Vec<Refusal> {
+    let mut driver = fixture();
+    Arc::get_mut(&mut driver.graph)
+        .unwrap()
+        .transitions
+        .insert(2, state(0, &[3], nodes));
+    let mut out = Frame::default();
+    assert_eq!(driver.request(22, 3, NORMAL | REENTER, &mut out), 0);
+    let refusals = driver
+        .advance_in(&mut out, &mut (|_| true, || random))
+        .expect_err("the decision must be refused");
+    assert!(!driver.needs_update());
+    refusals
+}
+
+fn refusal(node: Option<u32>, check: Check) -> Vec<Refusal> {
+    vec![Refusal {
+        actor: 22,
+        object: 801,
+        current: 1,
+        state: 2,
+        target: 3,
+        flags: NORMAL | REENTER,
+        node,
+        check,
+    }]
+}
+
+#[test]
+fn a_refused_decision_names_its_node_and_check() {
+    let random = |weights: &[f32]| Action::Random {
+        flags: 0,
+        choices: weights.iter().map(|w| (w.to_bits(), vec![])).collect(),
+    };
+    let animate = |actor, clip: Option<ClipSource>, speed: f32| Action::Animate {
+        actor: Some(actor),
+        clip,
+        mask: None,
+        flags: 0,
+        priority: 0,
+        speed: speed.to_bits(),
+        links: vec![],
+    };
+    let key = ClipSource::Key(Tgi {
+        type_id: oh_formats::types::CLIP,
+        group: 0,
+        instance: 1,
+    });
+    let cases = [
+        (vec![Action::Next(99)], Check::NextState(99)),
+        (
+            vec![Action::Select {
+                parameter: 77,
+                cases: vec![],
+            }],
+            Check::SelectParameter(77),
+        ),
+        (vec![random(&[1., -1.])], Check::RandomWeight),
+        (vec![random(&[0., 0.])], Check::RandomChoice),
+        (
+            vec![animate(77, None, 1.)],
+            Check::Actor {
+                play: false,
+                actor: 77,
+            },
+        ),
+        (
+            vec![animate(22, Some(key), f32::NAN)],
+            Check::Speed(f32::NAN.to_bits()),
+        ),
+        (
+            vec![animate(
+                22,
+                Some(ClipSource::Template("a_{0xd}_x".to_owned())),
+                1.,
+            )],
+            Check::Clip {
+                actor: 22,
+                check: "clip_template_parameter_without_text",
+            },
+        ),
+    ];
+    for (nodes, check) in cases {
+        assert_eq!(refused(nodes, 0.), refusal(Some(0), check));
+    }
+}
+
+#[test]
+fn a_refused_decision_names_the_node_reached_through_links() {
+    let mut first = playback(None, &[1]);
+    if let Action::Animate { actor, .. } = &mut first {
+        *actor = Some(22);
+    }
+    let mut nodes = state(0, &[3], vec![first, Action::Next(99)]);
+    nodes.roots = vec![0];
+    let mut driver = fixture();
+    Arc::get_mut(&mut driver.graph)
+        .unwrap()
+        .transitions
+        .insert(2, nodes);
+    let mut out = Frame::default();
+    assert_eq!(driver.request(22, 3, NORMAL | REENTER, &mut out), 0);
+    assert_eq!(
+        driver.advance_in(&mut out, &mut (|_| true, || 0.)),
+        Err(refusal(Some(1), Check::NextState(99)))
+    );
+}
+
+#[test]
+fn a_state_without_a_read_decision_graph_is_named_on_entry_and_on_the_way() {
+    let mut driver = fixture();
+    Arc::get_mut(&mut driver.graph)
+        .unwrap()
+        .transitions
+        .remove(&2);
+    let mut out = Frame::default();
+    assert_eq!(
+        driver.enter(22, 2, &mut out),
+        Err(Refusal {
+            actor: 22,
+            object: 801,
+            current: 0,
+            state: 2,
+            target: 2,
+            flags: NORMAL,
+            node: None,
+            check: Check::StateGraph,
+        })
+    );
+    // A destination behind it has no path, so nothing is entered or refused.
+    assert_eq!(driver.request(22, 3, NORMAL | REENTER, &mut out), 0);
+    assert_eq!(driver.advance_in(&mut out, &mut (|_| true, || 0.)), Ok(()));
+    // Requested itself, the state is reached and its entry refused.
+    assert_eq!(driver.request(22, 2, NORMAL | CLEAR, &mut out), 0);
+    let refusals = driver
+        .advance_in(&mut out, &mut (|_| true, || 0.))
+        .unwrap_err();
+    assert_eq!(refusals.len(), 1);
+    assert_eq!(
+        (refusals[0].state, refusals[0].target, refusals[0].check),
+        (2, 2, Check::StateGraph)
+    );
+}
+
+#[test]
+fn a_refusal_prints_every_input_in_one_line() {
+    let line = Refusal {
+        actor: 0x050c_5d67,
+        object: 0x8b09_0051_4bb8_3d20,
+        current: 0xa048_2d0d,
+        state: 0xc7ca_73ea,
+        target: 0xd1fe_865e,
+        flags: 0x1c0,
+        node: Some(0x1000_0005),
+        check: Check::Clip {
+            actor: 0x050c_5d66,
+            check: "clip_template_parameter_empty",
+        },
+    }
+    .to_string();
+    assert_eq!(
+        line,
+        "actor=050C5D67 object=8B0900514BB83D20 current=A0482D0D state=C7CA73EA \
+         target=D1FE865E flags=000001C0 node=10000005 \
+         check=Play.clip_template_parameter_empty role=050C5D66"
+    );
 }

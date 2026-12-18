@@ -4,7 +4,11 @@ use super::super::{
     component_queries::RUNS_IN_REALTIME, destroy_dynamic_in, destroy_saved_in,
     register_created_object, scene_entry, stage_catalog_object_in, Reader,
 };
-use crate::{object_factory, saved_sacs::Scene};
+use super::Origin;
+use crate::{
+    object_factory,
+    saved_sacs::{PropOutcome, Scene},
+};
 use anyhow::{ensure, Context, Result};
 use oh_dbpf::Tgi;
 use oh_formats::{objd, types};
@@ -24,60 +28,91 @@ fn object_key(mut key: Tgi, name: Option<&str>) -> Option<Tgi> {
     (key.type_id == types::OBJK).then_some(key)
 }
 
-impl Scene for Reader {
-    fn live(&self, guid: u64) -> bool {
-        self.world.handle_for_guid(guid).is_some()
-    }
-
+impl Reader {
     /// Only components the catalog listed are known; a saved object, or a
     /// clone of one, may have Animation without saved animation state.
-    fn lacks_animation(&self, guid: u64) -> bool {
+    pub(in crate::saved_native_reader) fn lacks_animation(&self, guid: u64) -> bool {
         self.components
             .get(&guid)
             .is_some_and(|components| components.lacks_animation())
     }
+}
 
-    fn random(&mut self) -> f64 {
-        self.sacs_random.unit()
+/// The scene a driver sees while it advances for `origin`.
+pub(in crate::saved_native_reader) struct DriverScene<'a> {
+    pub reader: &'a mut Reader,
+    pub origin: &'a Origin,
+}
+
+impl Scene for DriverScene<'_> {
+    fn live(&self, guid: u64) -> bool {
+        self.reader.world.handle_for_guid(guid).is_some()
     }
 
-    fn create_prop(&mut self, owner: u64, key: Tgi, name: Option<&str>) -> Option<u64> {
+    fn lacks_animation(&self, guid: u64) -> bool {
+        self.reader.lacks_animation(guid)
+    }
+
+    fn random(&mut self) -> f64 {
+        self.reader.sacs_random.unit()
+    }
+
+    /// The driver names the refused `Prop` node; this line adds the cause.
+    fn create_prop(&mut self, owner: u64, key: Tgi, name: Option<&str>) -> PropOutcome {
+        let origin = self.origin.step("create_prop");
         let created = (|| {
             let key = object_key(key, name).context("unsupported prop resource type")?;
-            let data = object_factory::saved_or_catalog(key)?.context("missing prop OBJK")?;
-            create(self, owner, key, &data)
+            // The driver names this refusal `Prop.resource_absent`.
+            let Some(data) = object_factory::saved_or_catalog(key)? else {
+                return Ok(PropOutcome::Absent);
+            };
+            create(self.reader, owner, key, &data, &origin).map(PropOutcome::Created)
         })();
-        match created {
-            Ok(guid) => Some(guid),
-            Err(error) => {
-                eprintln!("Cannot create JAZZ prop {key}: {error:#}");
-                None
-            }
-        }
+        created.unwrap_or_else(|error: anyhow::Error| {
+            eprintln!("Cannot create JAZZ prop {key}: {error:#}");
+            PropOutcome::Refused
+        })
     }
 
     fn retire_prop(&mut self, guid: u64) {
-        if self.dynamic.contains_key(&guid) {
-            if destroy_dynamic_in(self, guid).is_none() {
-                super::unsupported(self, super::REQUEST);
-            }
-        } else if let Err(error) = destroy_saved_in(self, guid) {
-            eprintln!("Cannot retire JAZZ prop {guid:016x}: {error:#}");
-            super::unsupported(self, super::REQUEST);
+        retire_prop(self.reader, guid, &self.origin.step("retire_prop"));
+    }
+}
+
+fn retire_prop(reader: &mut Reader, guid: u64, origin: &Origin) {
+    reader.prop_origins.remove(&guid);
+    if reader.dynamic.contains_key(&guid) {
+        // The destroyer already printed and counted its own cause.
+        if destroy_dynamic_in(reader, guid).is_none() {
+            super::refuse(
+                reader,
+                super::REQUEST,
+                origin,
+                format_args!("object={guid:016X} check=destroy_created_object"),
+            );
         }
+    } else if let Err(error) = destroy_saved_in(reader, guid) {
+        eprintln!("Cannot retire JAZZ prop {guid:016x}: {error:#}");
+        super::refuse(
+            reader,
+            super::REQUEST,
+            origin,
+            format_args!("object={guid:016X} check=destroy_saved_object"),
+        );
     }
 }
 
 pub(in crate::saved_native_reader) fn retire(
     reader: &mut Reader,
     objects: impl IntoIterator<Item = u64>,
+    origin: &Origin,
 ) {
     for object in objects {
-        reader.retire_prop(object);
+        retire_prop(reader, object, origin);
     }
 }
 
-fn create(reader: &mut Reader, owner: u64, key: Tgi, data: &[u8]) -> Result<u64> {
+fn create(reader: &mut Reader, owner: u64, key: Tgi, data: &[u8], origin: &Origin) -> Result<u64> {
     ensure!(
         reader.global_object_group != 0,
         "missing global object manager"
@@ -120,10 +155,14 @@ fn create(reader: &mut Reader, owner: u64, key: Tgi, data: &[u8]) -> Result<u64>
         // A fresh object has no pending sounds from a prior scene exit.
         let pending = scene_entry::enter(reader, guid, super::REQUEST);
         debug_assert!(pending.is_empty());
+        // An entry no receiver took is counted at the frame boundary.
+        if reader.scene_entries.contains_key(&(guid, super::REQUEST)) {
+            reader.prop_origins.insert(guid, *origin);
+        }
         Ok(guid)
     })();
     if registered.is_err() {
-        reader.retire_prop(guid);
+        retire_prop(reader, guid, origin);
     }
     registered
 }

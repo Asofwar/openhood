@@ -5,7 +5,8 @@ use super::{live_driver, record_unimplemented, Reader, READERS, SACS_ENTER_STATE
 use crate::route_search::scoring::NativeRandom;
 #[cfg(native_stubs)]
 use crate::saved_sacs::TrackChange;
-use crate::saved_sacs::{Bridge, Frame, SavedDriver};
+use crate::saved_sacs::{Bridge, Frame, Refusal, SavedDriver};
+use oh_dbpf::Tgi;
 
 #[cfg(any(native_stubs, test))]
 pub(crate) mod acquire;
@@ -24,7 +25,6 @@ pub(crate) mod strings;
 const REQUEST: &str = "SACS_RequestStateImpl";
 
 /// Read once: track changes are committed every frame.
-#[cfg(native_stubs)]
 pub(crate) fn query_trace() -> bool {
     static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *TRACE.get_or_init(|| std::env::var_os("OPENHOOD_QUERY_TRACE").is_some())
@@ -82,15 +82,117 @@ fn unsupported(reader: &mut Reader, entry: &'static str) {
     *count = count.saturating_add(1);
 }
 
+/// The call a refusal is counted for. An update pass also finishes work
+/// that earlier requests queued, so it knows the driver but no request.
+#[derive(Clone, Copy)]
+pub(super) struct Origin {
+    path: &'static str,
+    /// The step of the call that refused, empty for the call itself.
+    step: &'static str,
+    graph: Option<Tgi>,
+    handle: u32,
+    actor: u32,
+    state: u32,
+    flags: u32,
+}
+
+impl Origin {
+    pub(super) fn new(reader: &mut Reader, path: &'static str, handle: u32) -> Self {
+        let graph = driver(reader, handle).map(|driver| driver.graph_key());
+        Self::detached(path, handle, graph)
+    }
+
+    /// For a driver that has already left the reader, or for several.
+    pub(super) fn detached(path: &'static str, handle: u32, graph: Option<Tgi>) -> Self {
+        Self {
+            path,
+            step: "",
+            graph,
+            handle,
+            actor: 0,
+            state: 0,
+            flags: 0,
+        }
+    }
+
+    fn request(mut self, actor: u32, state: u32, flags: u32) -> Self {
+        (self.actor, self.state, self.flags) = (actor, state, flags);
+        self
+    }
+
+    /// The same call at one of its steps; the call path is kept.
+    pub(super) fn step(mut self, step: &'static str) -> Self {
+        self.step = step;
+        self
+    }
+}
+
+/// One line per refusal: the entry point it is counted under, the code
+/// path, the driver and the request of the call, then the failing check.
+fn fail_line(entry: &str, origin: &Origin, detail: std::fmt::Arguments<'_>) -> String {
+    let graph = origin.graph.map_or_else(
+        || "none".to_owned(),
+        |key| {
+            format!(
+                "{:08X}:{:08X}:{:016X}",
+                key.type_id, key.group, key.instance
+            )
+        },
+    );
+    let dot = if origin.step.is_empty() { "" } else { "." };
+    format!(
+        "SACS_FAIL entry={entry} path={}{dot}{} graph={graph} handle={:08X} req_actor={:08X} \
+         req_state={:08X} req_flags={:08X} {detail}",
+        origin.path, origin.step, origin.handle, origin.actor, origin.state, origin.flags
+    )
+}
+
+/// Counts the refusal and names it when `OPENHOOD_QUERY_TRACE` is set.
+#[cfg(native_stubs)]
+pub(super) fn refuse(
+    reader: &mut Reader,
+    entry: &'static str,
+    origin: &Origin,
+    detail: std::fmt::Arguments<'_>,
+) {
+    if query_trace() {
+        eprintln!("{}", fail_line(entry, origin, detail));
+    }
+    unsupported(reader, entry);
+}
+
+/// A scene receiver that never took the entry of a surviving object is
+/// counted at the frame boundary under the native that created the object.
+/// A JAZZ prop is named with the call that created it.
+#[cfg(any(native_stubs, test))]
+pub(super) fn scene_entry_line(entry: &str, guid: u64, prop: Option<&Origin>) -> String {
+    let detail = format!("object={guid:016X} check=entry_not_delivered");
+    match prop {
+        Some(origin) => fail_line(entry, &origin.step("scene_entry"), format_args!("{detail}")),
+        None => format!("SCENE_ENTRY_FAIL entry={entry} path=scene_entry {detail}"),
+    }
+}
+
+fn refuse_steps(reader: &mut Reader, entry: &'static str, origin: &Origin, steps: &[Refusal]) {
+    if query_trace() {
+        for step in steps {
+            eprintln!("{}", fail_line(entry, origin, format_args!("{step}")));
+        }
+    }
+    unsupported(reader, entry);
+}
+
 fn schedule(reader: &mut Reader, handle: u32) {
     if !reader.pending_sacs_entries.contains(&handle) {
         reader.pending_sacs_entries.push(handle);
     }
 }
 
-fn commit(reader: &mut Reader, frame: &mut Frame) {
+fn commit(reader: &mut Reader, frame: &mut Frame, origin: &Origin) {
     #[cfg(native_stubs)]
-    props::retire(reader, frame.retired_props.drain(..));
+    props::retire(reader, frame.retired_props.drain(..), origin);
+    #[cfg(not(native_stubs))]
+    let _ = origin;
     for bridge in frame.release.drain(..) {
         let (handle, actor) = match bridge {
             Bridge::Live(handle, actor) => (handle, actor),
@@ -126,14 +228,16 @@ fn commit(reader: &mut Reader, frame: &mut Frame) {
             if reader.world.handle_for_guid(object).is_some() {
                 // A created object without Animation never gets here: its
                 // Play node is skipped. The line names the refusing check.
-                if let Some(change) = trace {
-                    let known = reader.components.contains_key(&object);
-                    eprintln!(
-                        "SACS_FAIL entry={REQUEST} object={object:016X} components={known} \
-                         check={check} change={change}"
-                    );
-                }
-                unsupported(reader, REQUEST);
+                let known = reader.components.contains_key(&object);
+                let change = trace.unwrap_or_default();
+                refuse(
+                    reader,
+                    REQUEST,
+                    &origin.step("track"),
+                    format_args!(
+                        "object={object:016X} components={known} check={check} change={change}"
+                    ),
+                );
             }
         }
     }
@@ -171,6 +275,7 @@ pub(crate) fn enter_sacs_state(handle: u32, actor: u32, state: u32) {
         let Some(reader) = readers.active.as_mut() else {
             return;
         };
+        let origin = Origin::new(reader, "enter", handle).request(actor, state, 0);
         let world = &reader.world;
         // A newly created model has no restored pose. Its entry has to drive
         // the Animation controller through the graph's Play nodes.
@@ -198,14 +303,17 @@ pub(crate) fn enter_sacs_state(handle: u32, actor: u32, state: u32) {
                 .is_some()
         {
             schedule(reader, handle);
-        } else if driver.enter(actor, state, &mut frame) {
-            if driver.needs_update() {
-                schedule(reader, handle);
-            }
-            #[cfg(native_stubs)]
-            props::retire(reader, frame.retired_props.drain(..));
         } else {
-            unsupported(reader, SACS_ENTER_STATE);
+            match driver.enter(actor, state, &mut frame) {
+                Ok(()) => {
+                    if driver.needs_update() {
+                        schedule(reader, handle);
+                    }
+                    #[cfg(native_stubs)]
+                    props::retire(reader, frame.retired_props.drain(..), &origin);
+                }
+                Err(step) => refuse_steps(reader, SACS_ENTER_STATE, &origin, &[step]),
+            }
         }
     }
     deliver(frame);
@@ -233,6 +341,7 @@ pub(crate) fn request_state(
         if bridge_actor != 0 && driver(reader, bridge).is_some() {
             frame.bridge = Some((bridge, bridge_actor));
         }
+        let origin = Origin::new(reader, "request", handle).request(actor, state, flags);
         let Some(item) = driver(reader, handle) else {
             return -2;
         };
@@ -247,22 +356,22 @@ pub(crate) fn request_state(
         }
         let scheduled = item.needs_update();
         if scheduled && flags & ENSURE_ANIMATION != 0 {
-            advance_now(reader, handle, &mut frame);
+            advance_now(reader, handle, &mut frame, &origin.step("advance"));
         } else if scheduled {
             schedule(reader, handle);
         }
-        commit(reader, &mut frame);
+        commit(reader, &mut frame, &origin);
         result
     };
     deliver(frame);
     result
 }
 
-fn advance_now(reader: &mut Reader, handle: u32, frame: &mut Frame) {
+fn advance_now(reader: &mut Reader, handle: u32, frame: &mut Frame, origin: &Origin) {
     reader
         .pending_sacs_entries
         .retain(|previous| *previous != handle);
-    advance_driver(reader, handle, frame);
+    advance_driver(reader, handle, frame, origin);
 }
 
 /// Components enumerate their existing drivers in acquisition order.
@@ -300,8 +409,9 @@ pub(super) fn ensure_animation(reader: &mut Reader, handle: u32) -> Frame {
     if reader.pending_sacs_entries.contains(&handle)
         || driver(reader, handle).is_some_and(|item| item.needs_update())
     {
-        advance_now(reader, handle, &mut frame);
-        commit(reader, &mut frame);
+        let origin = Origin::new(reader, "ensure_animation", handle);
+        advance_now(reader, handle, &mut frame, &origin);
+        commit(reader, &mut frame, &origin);
     }
     frame
 }
@@ -317,22 +427,23 @@ pub(crate) fn update_sacs() -> usize {
             return 0;
         };
         for handle in std::mem::take(&mut reader.pending_sacs_entries) {
-            if advance_driver(reader, handle, &mut frame) {
+            let origin = Origin::new(reader, "update", handle);
+            if advance_driver(reader, handle, &mut frame, &origin) {
                 applied += 1;
             }
-            commit(reader, &mut frame);
+            commit(reader, &mut frame, &origin);
         }
     }
     deliver(frame);
     applied
 }
 
-fn advance_driver(reader: &mut Reader, handle: u32, frame: &mut Frame) -> bool {
+fn advance_driver(reader: &mut Reader, handle: u32, frame: &mut Frame, origin: &Origin) -> bool {
     // While this driver is executing, a Prop may add components to the
     // same world. Keep the reader lock and return the driver to its slot
     // before delivering callbacks or advancing another handle.
     if let Some(mut driver) = reader.runtime_drivers.remove(&handle) {
-        let ok = run_driver(reader, handle, frame, &mut driver);
+        let ok = run_driver(reader, handle, frame, &mut driver, origin);
         reader.runtime_drivers.insert(handle, driver);
         return ok;
     }
@@ -346,7 +457,7 @@ fn advance_driver(reader: &mut Reader, handle: u32, frame: &mut Frame) -> bool {
     let Some(super::SavedPayload::Driver(mut driver)) = payload.take() else {
         unreachable!()
     };
-    let ok = run_driver(reader, handle, frame, &mut driver);
+    let ok = run_driver(reader, handle, frame, &mut driver, origin);
     reader.payloads[ordinal] = Some(super::SavedPayload::Driver(driver));
     ok
 }
@@ -356,6 +467,7 @@ fn run_driver(
     handle: u32,
     frame: &mut Frame,
     driver: &mut SavedDriver,
+    origin: &Origin,
 ) -> bool {
     let world = &reader.world;
     let live = |guid| world.handle_for_guid(guid).is_some();
@@ -363,21 +475,23 @@ fn run_driver(
         if driver.entry_suspended() || driver.pending_entry().is_none() && driver.suspended() {
             return true;
         }
-        if driver.apply_initial_enter(live) {
-            return true;
-        }
-        unsupported(reader, SACS_ENTER_STATE);
-        return false;
+        return match driver.apply_initial_enter(live) {
+            Ok(()) => true,
+            Err(step) => {
+                refuse_steps(reader, SACS_ENTER_STATE, origin, &[step]);
+                false
+            }
+        };
     }
     // The manager retries a driver while it asks for another immediate
     // update. Unconsumed work after ten passes goes back on the next frame.
     for _ in 0..10 {
         #[cfg(native_stubs)]
-        let ok = driver.advance_in(frame, reader);
+        let advanced = driver.advance_in(frame, &mut props::DriverScene { reader, origin });
         #[cfg(not(native_stubs))]
-        let ok = driver.advance(frame, live, || reader.sacs_random.unit());
-        if !ok {
-            unsupported(reader, REQUEST);
+        let advanced = driver.advance_in(frame, &mut (live, || reader.sacs_random.unit()));
+        if let Err(steps) = advanced {
+            refuse_steps(reader, REQUEST, origin, &steps);
             return false;
         }
         if !driver.ready() {
@@ -388,4 +502,61 @@ fn run_driver(
         schedule(reader, handle);
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refusal_line_names_the_entry_path_driver_and_request() {
+        let origin = Origin {
+            path: "update",
+            step: "",
+            graph: Some(Tgi {
+                type_id: 0x02d5_df13,
+                group: 0,
+                instance: 0xe9a2_077e_d456_29ff,
+            }),
+            handle: 0x2000_0047,
+            actor: 0,
+            state: 0,
+            flags: 0,
+        };
+        assert_eq!(
+            fail_line(REQUEST, &origin, format_args!("check=state")),
+            "SACS_FAIL entry=SACS_RequestStateImpl path=update \
+             graph=02D5DF13:00000000:E9A2077ED45629FF handle=20000047 req_actor=00000000 \
+             req_state=00000000 req_flags=00000000 check=state"
+        );
+        let request = Origin {
+            graph: None,
+            ..origin
+        }
+        .request(0x050c_5d67, 0xc7ca_73ea, 0x1c0)
+        .step("advance");
+        assert_eq!(
+            fail_line(SACS_ENTER_STATE, &request, format_args!("x")),
+            format!(
+                "SACS_FAIL entry={SACS_ENTER_STATE} path=update.advance graph=none \
+                 handle=20000047 req_actor=050C5D67 req_state=C7CA73EA req_flags=000001C0 x"
+            )
+        );
+    }
+
+    #[test]
+    fn an_undelivered_scene_entry_names_the_call_that_created_a_jazz_prop() {
+        let origin = Origin::detached("update", 7, None).step("create_prop");
+        assert_eq!(
+            scene_entry_line(REQUEST, 0xf000_0000_0000_6e10, Some(&origin)),
+            "SACS_FAIL entry=SACS_RequestStateImpl path=update.scene_entry graph=none \
+             handle=00000007 req_actor=00000000 req_state=00000000 req_flags=00000000 \
+             object=F000000000006E10 check=entry_not_delivered"
+        );
+        assert_eq!(
+            scene_entry_line("Other", 1, None),
+            "SCENE_ENTRY_FAIL entry=Other path=scene_entry object=0000000000000001 \
+             check=entry_not_delivered"
+        );
+    }
 }

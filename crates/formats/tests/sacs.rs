@@ -273,6 +273,53 @@ fn play_words(actor: u32, successors: u32) -> Vec<u32> {
     words
 }
 
+/// Inserts the IK slot table and the slot suffix list of a `Play` node.
+fn with_ik_lists(mut words: Vec<u32>, slots: &[[u32; 4]], suffixes: &[[u32; 2]]) -> Vec<u32> {
+    let mut lists = vec![slots.len() as u32, 0, 0, 0];
+    lists.extend(slots.iter().flatten());
+    lists.push(suffixes.len() as u32);
+    lists.extend(suffixes.iter().flatten());
+    words.splice(9..14, lists);
+    words
+}
+
+#[test]
+fn play_node_with_ik_slots_and_suffixes_keeps_its_playback_fields() {
+    let parse =
+        |words: &[u32]| sacs::parse_graph_definitions(&play_graph(0x103, words, b"/DGN")).unwrap();
+    let plain = parse(&play_words(0x1000_0001, 0));
+    let slots = [
+        [1, 2, 0xc011_5a9e, 0xbc9c_8316],
+        [0, 0, 0x050c_5d67, 0xe75f_9bd4],
+    ];
+    let suffixes = [[0xf778_d4b5, 0x60d5_d98e], [0xd64c_7765, 0x3cfb_64d2]];
+    for words in [
+        with_ik_lists(play_words(0x1000_0001, 0), &slots, &[]),
+        with_ik_lists(play_words(0x1000_0001, 0), &[], &suffixes),
+        with_ik_lists(play_words(0x1000_0001, 0), &slots, &suffixes),
+        with_ik_lists(play_words(0x1000_0001, 0), &[[0; 4]; 26], &[]),
+    ] {
+        let graph = parse(&words);
+        assert_eq!(graph.transitions, plain.transitions);
+        assert_eq!(graph.play_states, plain.play_states);
+    }
+}
+
+#[test]
+fn play_node_with_an_oversized_or_cut_ik_list_is_not_executable() {
+    let parse =
+        |words: &[u32]| sacs::parse_graph_definitions(&play_graph(0x103, words, b"/DGN")).unwrap();
+    // The original copies at most 26 slots; a longer table plays nothing.
+    let oversized = with_ik_lists(play_words(0x1000_0001, 0), &[[0; 4]; 27], &[]);
+    assert!(parse(&oversized).transitions.is_empty());
+    let mut cut_slots = with_ik_lists(play_words(0x1000_0001, 0), &[[0; 4]], &[]);
+    cut_slots[9] = 2;
+    assert!(parse(&cut_slots).transitions.is_empty());
+    let mut cut_suffixes = with_ik_lists(play_words(0x1000_0001, 0), &[], &[[1, 2]]);
+    cut_suffixes[13] = u32::MAX;
+    assert!(parse(&cut_suffixes).transitions.is_empty());
+}
+
 #[test]
 fn playback_links_are_local_decisions_and_disable_the_direct_entry_path() {
     let mut play = play_words(0, 2);

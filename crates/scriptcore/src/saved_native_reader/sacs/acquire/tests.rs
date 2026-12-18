@@ -465,7 +465,7 @@ fn installed_yielding_request_loads_the_graph_for_the_first_live_host() -> Resul
             driver.set_param(0xb142_6b5f, 0x3a61_89a6);
         }
         let mut frame = crate::saved_sacs::Frame::default();
-        assert!(driver.enter(x, 0x8d31_b469, &mut frame));
+        assert!(driver.enter(x, 0x8d31_b469, &mut frame).is_ok());
         assert!(driver.advance(&mut frame, |id| id == HOST, || 0.));
         assert!(frame.changes.is_empty());
         assert!(!driver.needs_update());
