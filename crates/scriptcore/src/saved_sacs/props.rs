@@ -8,6 +8,11 @@ pub(crate) trait Scene {
     fn random(&mut self) -> f64;
     fn create_prop(&mut self, owner: u64, key: Tgi, override_name: Option<&str>) -> Option<u64>;
     fn retire_prop(&mut self, guid: u64);
+    /// Whether `guid` is known to have no Animation component. The original
+    /// skips a Play node on such an actor without starting or awaiting a clip.
+    fn lacks_animation(&self, _guid: u64) -> bool {
+        false
+    }
 }
 
 impl SavedDriver {
@@ -47,6 +52,10 @@ impl<'a> Props<'a> {
             .find_map(|&(role, object)| (role == actor).then_some(object))
             .or_else(|| driver.bindings.get(&actor).copied())
             .filter(|&object| object != 0)
+    }
+
+    pub(super) fn lacks_animation(&self, object: u64) -> bool {
+        self.scene.lacks_animation(object)
     }
 
     pub(super) fn live_binding(&self, driver: &SavedDriver, actor: u32) -> Option<u64> {

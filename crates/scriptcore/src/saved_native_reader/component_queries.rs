@@ -99,6 +99,9 @@ pub(crate) struct SavedComponents {
     pub(super) transfer: Option<Box<super::inventory::Extras>>,
     /// Kept independently of the active outfit, including across save/load.
     pub(super) delayed_outfit: Option<Tgi>,
+    /// The catalog OBJK listed this object's components, so a missing
+    /// Animation is known. A saved object may have Animation without state.
+    pub(super) catalog: bool,
 }
 
 impl SavedComponents {
@@ -112,6 +115,7 @@ impl SavedComponents {
             tree: self.tree.clone(),
             transfer: self.transfer.clone(),
             sim_outfit: self.sim_outfit,
+            catalog: self.catalog,
             ..Self::created_object(self.animation.is_some())
         };
         if let Some(flags) = self.animation_flags() {
@@ -128,6 +132,19 @@ impl SavedComponents {
             animation: animation.then(AnimationTracks::default),
             ..Self::default()
         }
+    }
+
+    /// Components of an object the catalog factory built from its OBJK.
+    pub(super) fn from_catalog(animation: bool) -> Self {
+        Self {
+            catalog: true,
+            ..Self::created_object(animation)
+        }
+    }
+
+    /// Whether the object is known to have no Animation component.
+    pub(super) fn lacks_animation(&self) -> bool {
+        self.catalog && self.animation.is_none()
     }
 
     /// Creation properties only add flags to a receiving Animation component.
@@ -149,6 +166,14 @@ impl SavedComponents {
         }
     }
 
+    /// A Sim the catalog factory built from its OBJK.
+    pub(super) fn catalog_sim(outfit: Tgi, animation: bool) -> Self {
+        Self {
+            catalog: true,
+            ..Self::created_sim(outfit, animation)
+        }
+    }
+
     pub(crate) fn from_saved(object: &SavedWorldObject) -> Self {
         let animation_component = object.animation_rig.is_some()
             || object.animation_has_controllers
@@ -166,6 +191,8 @@ impl SavedComponents {
             }),
             sim_outfit: object.sim_component.then_some(object.sim_outfit),
             delayed_outfit: object.delayed_outfit,
+            // Saved state lists Animation only with a rig, controllers or tracks.
+            catalog: false,
             elevation: object.elevation,
             #[cfg(native_stubs)]
             rig_request: None,
@@ -199,10 +226,17 @@ impl SavedComponents {
         }
     }
 
-    pub(super) fn apply_sacs(&mut self, change: crate::saved_sacs::TrackChange) -> bool {
+    /// `Err` names the check that refused a clip.
+    pub(super) fn apply_sacs(
+        &mut self,
+        change: crate::saved_sacs::TrackChange,
+    ) -> Result<(), &'static str> {
         use crate::saved_sacs::TrackChange;
         let Some(tracks) = self.animation.as_mut() else {
-            return !matches!(change, TrackChange::Play { .. });
+            return match change {
+                TrackChange::Play { .. } => Err("no_animation"),
+                _ => Ok(()),
+            };
         };
         match change {
             TrackChange::StopAll { .. } => tracks.stop_all(),
@@ -223,7 +257,7 @@ impl SavedComponents {
                 return tracks.start_sacs(clip, priority, speed, flags, ticket);
             }
         }
-        true
+        Ok(())
     }
 
     fn set_scuba(&mut self, enabled: bool) {
@@ -1176,6 +1210,70 @@ mod tests {
             .unimplemented
             .clone();
         assert!(unsupported.is_empty(), "{unsupported:?}");
+        Ok(())
+    }
+
+    #[cfg(native_stubs)]
+    #[test]
+    fn only_a_created_object_is_known_to_lack_animation_for_a_play_node() -> anyhow::Result<()> {
+        use crate::saved_sacs::{ActiveClip, Scene, TrackChange};
+        let _serial = TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let saved = 0x51;
+        let _mounted = mount([saved])?;
+        let catalog = Tgi {
+            type_id: oh_formats::types::OBJD,
+            group: 0,
+            instance: 0x59,
+        };
+        let created = crate::saved_native_reader::stage_object(
+            catalog,
+            None,
+            None,
+            None,
+            true,
+            oh_world::native_objects::appearance::Appearance::from_catalog(false, false),
+        )?
+        .guid;
+        // A saved object can have Animation without saved animation state.
+        READERS
+            .lock()
+            .unwrap()
+            .active
+            .as_mut()
+            .unwrap()
+            .components
+            .insert(saved, SavedComponents::created_object(false));
+        let saved_clone = crate::saved_native_reader::object_clone::Preview::new(saved).unwrap();
+        let created_clone =
+            crate::saved_native_reader::object_clone::Preview::new(created).unwrap();
+        let mut readers = READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        assert!(reader.lacks_animation(created));
+        assert!(reader.lacks_animation(created_clone.guid()));
+        assert!(!reader.lacks_animation(saved));
+        assert!(!reader.lacks_animation(saved_clone.guid()));
+        let clone_components = reader.components.get_mut(&saved_clone.guid()).unwrap();
+        let play = TrackChange::Play {
+            object: created,
+            priority: 1,
+            clip: Tgi {
+                type_id: oh_formats::types::CLIP,
+                group: 0,
+                instance: 1,
+            },
+            speed: 1.,
+            flags: 0,
+            ticket: std::sync::Arc::new(ActiveClip {
+                mirrored: false,
+                mask: None,
+            }),
+        };
+        // Its Play node therefore still reaches the refusal.
+        assert_eq!(clone_components.apply_sacs(play), Err("no_animation"));
+        drop(readers);
+        drop((saved_clone, created_clone));
         Ok(())
     }
 

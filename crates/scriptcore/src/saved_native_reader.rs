@@ -2545,7 +2545,7 @@ fn stage_identified_object(
     if animation.sacs || animation.animation_rig.is_some() {
         reader.components.insert(
             guid,
-            component_queries::SavedComponents::created_object(animation.animation_rig.is_some()),
+            component_queries::SavedComponents::from_catalog(animation.animation_rig.is_some()),
         );
         if let Some(Some(rig)) = animation.animation_rig {
             reader.animation_rigs.insert(guid, (rig, false));
@@ -2553,7 +2553,7 @@ fn stage_identified_object(
     } else {
         // The OBJK lists every component, so a missing Animation or SACS is
         // known: component queries answer as for any object without them.
-        reader.components.entry(guid).or_default();
+        reader.components.entry(guid).or_default().catalog = true;
     }
     #[cfg(native_stubs)]
     if let Some(keys) = footprint {

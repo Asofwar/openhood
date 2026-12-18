@@ -29,6 +29,14 @@ impl Scene for Reader {
         self.world.handle_for_guid(guid).is_some()
     }
 
+    /// Only components the catalog listed are known; a saved object, or a
+    /// clone of one, may have Animation without saved animation state.
+    fn lacks_animation(&self, guid: u64) -> bool {
+        self.components
+            .get(&guid)
+            .is_some_and(|components| components.lacks_animation())
+    }
+
     fn random(&mut self) -> f64 {
         self.sacs_random.unit()
     }

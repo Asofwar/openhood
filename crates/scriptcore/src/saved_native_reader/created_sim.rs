@@ -82,7 +82,7 @@ fn stage_found(
             && reader
                 .components
                 .get(&guid)
-                .map_or(true, |c| *c == SavedComponents::default()),
+                .map_or(true, |c| *c == SavedComponents::from_catalog(false)),
         "the Sim is not a new reservation"
     );
     let components = NativeSpatialComponents {
@@ -124,7 +124,7 @@ fn stage_found(
     }
     reader
         .components
-        .insert(guid, SavedComponents::created_sim(outfit, sim.animation));
+        .insert(guid, SavedComponents::catalog_sim(outfit, sim.animation));
     if let Some(rig) = rig {
         reader.animation_rigs.insert(guid, (rig, false));
     }
