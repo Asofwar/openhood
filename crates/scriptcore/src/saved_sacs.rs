@@ -86,6 +86,8 @@ pub(crate) struct SavedDriver {
     parameters: BTreeMap<u32, u32>,
     parameter_order: Vec<u32>,
     text_parameters: BTreeMap<u32, String>,
+    /// An actor came to rest in a looping state during the last update.
+    loop_settled: bool,
     event_queue: Option<Arc<SavedEventQueue>>,
     filters: Vec<EventFilter>,
 }
@@ -142,6 +144,7 @@ impl SavedDriver {
             parameters,
             parameter_order,
             text_parameters,
+            loop_settled: false,
             event_queue: None,
             filters: Vec::new(),
         })
@@ -185,6 +188,7 @@ impl SavedDriver {
             parameters: BTreeMap::new(),
             parameter_order: Vec::new(),
             text_parameters: BTreeMap::new(),
+            loop_settled: false,
             event_queue: None,
             filters: Vec::new(),
         }

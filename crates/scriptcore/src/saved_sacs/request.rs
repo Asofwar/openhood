@@ -660,6 +660,39 @@ impl SavedDriver {
         self.advance_in(out, &mut (is_live, random)).is_ok()
     }
 
+    /// Repeats the update while the driver asks for another one at once.
+    /// Work left after ten updates stays for the next frame.
+    ///
+    /// The update that follows an arrival in a looping state advances
+    /// nobody. In the frame pass it puts the driver back for the next
+    /// frame, so a script answers the arrival before the state's own
+    /// continuation runs. A `direct` pass, made inside a native call,
+    /// spends that update and goes on.
+    pub(crate) fn run_pass(
+        &mut self,
+        out: &mut Frame,
+        scene: &mut dyn props::Scene,
+        direct: bool,
+    ) -> Result<(), Vec<Refusal>> {
+        let mut updates = 0;
+        while updates < 10 {
+            updates += 1;
+            let advanced = self.advance_in(out, scene);
+            let settled = std::mem::take(&mut self.loop_settled);
+            advanced?;
+            if settled {
+                if !direct {
+                    break;
+                }
+                updates += 1;
+            }
+            if !self.ready() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// A pass consumes one pending state per actor. A decision can nominate
     /// the next state but must not recursively enter it on the same pass.
     ///
@@ -793,6 +826,7 @@ impl SavedDriver {
         }
         if state.flags & LOOP != 0 && p.destination.is_none() {
             p.loop_state = p.current;
+            self.loop_settled = true;
         }
         for change in changes {
             match change {
