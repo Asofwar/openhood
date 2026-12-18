@@ -122,9 +122,10 @@ struct Record {
 struct Building {
     floors: PuddleLot,
     walls: Vec<WallBox>,
-    /// Every edge of the lot's wall graph with its level, the walls the
-    /// scene leaves out included.
-    graph: Vec<([[f32; 2]; 2], i32)>,
+    /// Every edge of the lot's two wall maps TS3W searches at a sight
+    /// hit, each end with its level; the walls the scene leaves out
+    /// included.
+    graph: Vec<[window::Vertex; 2]>,
     roofs: Vec<scene_ray::roofs::Roof>,
 }
 
@@ -141,6 +142,8 @@ pub(crate) struct Buildings {
     windows: HashMap<Tgi, bool>,
     /// Unplaced objects already traced as unreadable.
     unreadable: std::collections::HashSet<u64>,
+    /// Bodies OpenHood cannot shape already traced as refusing a cast.
+    unshaped: std::collections::HashSet<u64>,
 }
 
 impl Buildings {
@@ -311,20 +314,28 @@ impl<C: FnMut(Tgi) -> anyhow::Result<Option<u32>>> SightWorld for SceneSight<'_,
     ) -> Result<Option<Point>, los::Unsupported> {
         let scene = self.scene;
         let fail = |_| los::Unsupported;
-        let Some(spot) = scene.wall_spot(self.reader, hit.point).map_err(fail)? else {
+        let spots = scene.wall_spot(self.reader, hit.point).map_err(fail)?;
+        if spots.is_empty() {
             return Ok(None);
-        };
-        let Some(window) = scene
-            .window_over(self.reader, &spot, &mut self.catalog)
-            .map_err(fail)?
-        else {
-            return Ok(None);
-        };
-        let wall = scene.wall_direction(self.reader, &spot).map_err(fail)?;
-        window::eye_past(wall, eye, self.goal, hit.point).map_err(|reason| {
-            scene.refuse(reason, window);
-            los::Unsupported
-        })
+        }
+        let mut answers = Vec::with_capacity(spots.len());
+        for spot in &spots {
+            let answer = match scene
+                .window_over(self.reader, spot, &mut self.catalog)
+                .map_err(fail)?
+            {
+                None => None,
+                Some(window) => {
+                    let wall = scene.wall_direction(self.reader, spot).map_err(fail)?;
+                    window::eye_past(wall, eye, self.goal, hit.point).map_err(|reason| {
+                        scene.refuse(reason, window);
+                        los::Unsupported
+                    })?
+                }
+            };
+            answers.push(answer);
+        }
+        scene.agreed(&spots, answers).map_err(fail)
     }
     /// A catalog window body standing on a lot by a wall moves the eye past
     /// that wall; every other body ends the line.
@@ -343,17 +354,24 @@ impl<C: FnMut(Tgi) -> anyhow::Result<Option<u32>>> SightWorld for SceneSight<'_,
         {
             return Ok(None);
         }
-        let Some(spot) = scene.wall_spot(reader, hit.point).map_err(fail)? else {
+        let spots = scene.wall_spot(reader, hit.point).map_err(fail)?;
+        if spots.is_empty() {
             // Without a wall the original would turn the eye along an empty
             // wall; how it handles that is not analysed.
             scene.refuse("window without wall", hit.guid);
             return Err(los::Unsupported);
-        };
-        let wall = scene.wall_direction(reader, &spot).map_err(fail)?;
-        window::eye_past(wall, eye, self.goal, hit.point).map_err(|reason| {
-            scene.refuse(reason, hit.guid);
-            los::Unsupported
-        })
+        }
+        let mut answers = Vec::with_capacity(spots.len());
+        for spot in &spots {
+            let wall = scene.wall_direction(reader, spot).map_err(fail)?;
+            answers.push(
+                window::eye_past(wall, eye, self.goal, hit.point).map_err(|reason| {
+                    scene.refuse(reason, hit.guid);
+                    los::Unsupported
+                })?,
+            );
+        }
+        scene.agreed(&spots, answers).map_err(fail)
     }
     fn open_floor(&mut self, _: Point) -> Result<bool, los::Unsupported> {
         Ok(false)
@@ -708,6 +726,7 @@ impl RouteScene {
             if distance.partial_cmp(&(reach * reach)) != Some(Ordering::Greater)
                 && (floor == i32::MAX || floor <= level(lot)?)
             {
+                self.trace_unknown(reader, owner, (lot, floor), at, reach);
                 return Err(self.refuse("unknown body", owner));
             }
         }
@@ -763,6 +782,37 @@ impl RouteScene {
         }
     }
 
+    /// Traces, once per object, a body OpenHood cannot shape the first time
+    /// it refuses a cast: where the scene keeps it, how far it may reach,
+    /// and what the object is.
+    fn trace_unknown(
+        &self,
+        reader: &Reader,
+        owner: u64,
+        at: (u64, i32),
+        center: Point,
+        reach: f32,
+    ) {
+        if std::env::var_os("OPENHOOD_QUERY_TRACE").is_none()
+            || !self.buildings.borrow_mut().unshaped.insert(owner)
+        {
+            return;
+        }
+        let object = reader
+            .world
+            .handle_for_guid(owner)
+            .and_then(|handle| reader.world.get(handle));
+        let spatial = object.map(|object| object.spatial);
+        let catalog = object.and_then(|object| object.catalog);
+        let pose = reader.world.world_pose(owner).map(|pose| pose.position);
+        let (lot, level) = at;
+        eprintln!(
+            "SIGHT_UNKNOWN_BODY guid={owner:016X} lot={lot:016X} level={level} \
+             center={center:?} reach={reach} pose={pose:?} catalog={catalog:?} \
+             spatial={spatial:?}"
+        );
+    }
+
     /// Objects with a catalog key and their world positions, read once per
     /// scene.
     fn catalogued(&self, reader: &Reader) -> &[(u64, Option<Point>)] {
@@ -804,12 +854,13 @@ impl RouteScene {
         Ok(found)
     }
 
-    /// The wall TS3W tests for a window at a sight hit: the nearest wall of
-    /// the level the hit stands on. `None` off every lot and on a lot
-    /// without walls at that level or below.
-    fn wall_spot(&self, reader: &Reader, point: Point) -> Result<Option<WallSpot>, Unsupported> {
+    /// The walls TS3W may test for a window at a sight hit, as
+    /// [`window::nearest_walls`] finds them on the level the hit stands
+    /// on or the nearest level below with one. Empty off every lot and on a
+    /// lot without walls at that level or below.
+    fn wall_spot(&self, reader: &Reader, point: Point) -> Result<Vec<WallSpot>, Unsupported> {
         let Some((index, hit)) = self.lot_at(reader, point)? else {
-            return Ok(None);
+            return Ok(Vec::new());
         };
         let routing = reader
             .routing
@@ -819,7 +870,7 @@ impl RouteScene {
         let id = lot.id();
         let buildings = self.buildings.borrow();
         let Some(Some(building)) = buildings.lots.get(&id) else {
-            return Ok(None);
+            return Ok(Vec::new());
         };
         let floors = &building.floors;
         let terrain = routing
@@ -836,31 +887,36 @@ impl RouteScene {
         // Without a wall around the point TS3W searches the level below,
         // down to the lowest one.
         for level in (floors.levels()[0]..=level).rev() {
-            let walls = building
-                .walls
-                .iter()
-                .filter(|wall| wall.level == level)
-                .map(|wall| [wall.a, wall.b]);
-            let graph = building
-                .graph
-                .iter()
-                .filter(|&&(_, at)| at == level)
-                .map(|&(ends, _)| ends);
-            match window::nearest_wall([hit[0], hit[2]], walls, graph) {
-                Ok(Some(ends)) => {
-                    return Ok(Some(WallSpot {
+            let walls = window::nearest_walls([hit[0], hit[2]], level, &building.graph)
+                .map_err(|reason| self.refuse(reason, id))?;
+            if !walls.is_empty() {
+                return Ok(walls
+                    .into_iter()
+                    .map(|ends| WallSpot {
                         index,
                         lot: id,
                         level,
                         ends,
                         hit,
-                    }))
-                }
-                Ok(None) => {}
-                Err(reason) => return Err(self.refuse(reason, id)),
+                    })
+                    .collect());
             }
         }
-        Ok(None)
+        Ok(Vec::new())
+    }
+
+    /// The one answer every wall TS3W may have found gives; a refusal of
+    /// the wall search when they differ.
+    fn agreed<T: PartialEq + Copy>(
+        &self,
+        spots: &[WallSpot],
+        answers: Vec<T>,
+    ) -> Result<T, Unsupported> {
+        let lot = spots.first().map_or(0, |spot| spot.lot);
+        match answers.split_first() {
+            Some((&first, rest)) if rest.iter().all(|&answer| answer == first) => Ok(first),
+            _ => Err(self.refuse("wall search", lot)),
+        }
     }
 
     /// The world direction from the first end of the spot's wall to the
@@ -1235,6 +1291,25 @@ mod tests {
         buildings.lots.insert(7, None);
         buildings.keep_for(&Arc::new(flat_ground().0), Some(2.));
         assert!(buildings.lots.is_empty());
+    }
+
+    #[test]
+    fn every_wall_the_search_may_find_must_give_the_same_answer() {
+        let scene = RouteScene::default();
+        let spot = |x| WallSpot {
+            index: 0,
+            lot: 9,
+            level: 0,
+            ends: [[x, 0.], [x, 1.]],
+            hit: [0.; 3],
+        };
+        let spots = [spot(1.), spot(2.)];
+        assert_eq!(scene.agreed(&spots, vec![None::<Point>, None]), Ok(None));
+        assert_eq!(scene.refusal(), None);
+        let past = Some([1., 2., 3.]);
+        assert_eq!(scene.agreed(&spots, vec![past, past]), Ok(past));
+        assert!(scene.agreed(&spots, vec![past, None]).is_err());
+        assert_eq!(scene.refusal(), Some(("wall search", 9)));
     }
 
     /// Objects carry catalog keys by instance: 1 a window, 2 a chair, 3 a
