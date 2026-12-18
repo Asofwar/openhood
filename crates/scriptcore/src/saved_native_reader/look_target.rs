@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use anyhow::{anyhow, ensure, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use oh_dbpf::Tgi;
 use oh_formats::lot::{parse_slot_table, StaticSlot};
 use oh_world::native_objects::{
@@ -302,29 +302,43 @@ pub(super) struct LocalTarget {
 }
 
 /// The worker inverts the owner's translation and scale separately. In particular
-/// only the world point is scaled before the two rotations.
+/// only the world point is scaled before the two rotations. A frame without a
+/// finite inverse, an all-zero one included, is refused with its values.
 pub(super) fn local_target(reader: &Reader, owner: u64, world: [f32; 3]) -> Result<LocalTarget> {
     let frame = pose(reader, owner)?.context("missing LookAt owner")?;
     let axes = [frame.x_axis(), frame.up, frame.z_axis()];
+    let scale = axes.map(|[x, y, z]| (z * z + y * y + x * x).sqrt());
     let q = slot_rotation(axes[0], axes[1], axes[2]);
     let factor = inverse_sqrt(norm_squared(q), 2);
     let [x, y, z, w] = q.map(|value| value * factor);
     let inv_norm = reciprocal(norm_squared([x, y, z, w]));
     let inv = [-x, -y, -z, w].map(|value| value * inv_norm);
-    let scale = axes.map(|[x, y, z]| (z * z + y * y + x * x).sqrt());
     let scaled = std::array::from_fn(|i| world[i] * reciprocal(scale[i]));
     let point = rotate_vector(inv, scaled);
     let origin = rotate_vector(inv, frame.position);
     let point: [f32; 3] = std::array::from_fn(|i| point[i] - origin[i]);
     let unscaled = rotate_vector(inv, std::array::from_fn(|i| world[i] - frame.position[i]));
-    ensure!(
-        point
-            .into_iter()
-            .chain(unscaled)
-            .chain(scale)
-            .all(f32::is_finite),
-        "invalid LookAt owner frame"
-    );
+    if !point
+        .into_iter()
+        .chain(unscaled)
+        .chain(scale)
+        .all(f32::is_finite)
+    {
+        let parent = reader
+            .world
+            .handle_for_guid(owner)
+            .and_then(|handle| reader.world.get(handle)?.transform?.parent)
+            .map_or_else(
+                || "none".to_owned(),
+                |p| format!("{:016X} slot {:08X}", p.guid, p.slot_hash),
+            );
+        let [x, up, z] = axes;
+        bail!(
+            "invalid LookAt owner frame of {owner:016X}: position {:?} x {x:?} up {up:?} \
+             z {z:?} scale {scale:?} parent {parent}",
+            frame.position
+        );
+    }
     Ok(LocalTarget {
         point,
         unscaled,
@@ -635,6 +649,51 @@ mod tests {
         let reader = readers.active.as_ref().unwrap();
         assert!(!reader.look_bindings.borrow().contains_key(&11));
         assert_eq!(current(reader, 11, 10, 0.25)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn owners_without_a_finite_inverse_frame_are_refused_with_their_values() -> Result<()> {
+        let _serial = TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let child = |guid, slot_hash| NativeObjectState {
+            guid,
+            transform: Some(NativeTransform {
+                position: [0.; 3],
+                rotation: [0., 0., 0., 1.],
+                parent: Some(oh_world::native_objects::NativeParent {
+                    guid: 11,
+                    slot_hash,
+                    flags: [1, 0],
+                }),
+            }),
+            ..owner()
+        };
+        let flat = [[0.; 4]; 3];
+        let flattened = [[0., 0., 0., 0.], [0., 4., 0., 0.], [0., 0., 8., 0.]];
+        let world = NativeObjects::from_saved_with_slots(
+            [owner(), child(12, 7), child(13, 8)],
+            [((11, 7), flat), ((11, 8), flattened)],
+        )?;
+        let _mounted =
+            SavedNativeReader::mount(world, [], vec![], 1, vec![], Default::default(), None)?;
+        let readers = READERS.lock().unwrap();
+        let reader = readers.active.as_ref().unwrap();
+        let error = local_target(reader, 12, [20., 16., 40.]).unwrap_err();
+        assert_eq!(
+            format!("{error:#}"),
+            "invalid LookAt owner frame of 000000000000000C: position [10.0, 4.0, 30.0] \
+             x [0.0, 0.0, 0.0] up [0.0, 0.0, 0.0] z [0.0, 0.0, 0.0] scale [0.0, 0.0, 0.0] \
+             parent 000000000000000B slot 00000007"
+        );
+        let error = local_target(reader, 13, [20., 16., 40.]).unwrap_err();
+        assert_eq!(
+            format!("{error:#}"),
+            "invalid LookAt owner frame of 000000000000000D: position [10.0, 4.0, 30.0] \
+             x [0.0, 0.0, 0.0] up [0.0, 4.0, 0.0] z [0.0, 0.0, -8.0] scale [0.0, 4.0, 8.0] \
+             parent 000000000000000B slot 00000008"
+        );
         Ok(())
     }
 

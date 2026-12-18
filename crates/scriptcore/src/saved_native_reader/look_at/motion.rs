@@ -148,6 +148,89 @@ impl super::Queue {
 }
 
 #[test]
+fn a_refused_owner_loses_its_joints_and_is_reported_once() {
+    let mut queue = super::Queue::default();
+    let turn = JointRotationV1 {
+        index: 1,
+        rotation: [0., 0., 0., 1.],
+    };
+    queue.motion.insert(
+        42,
+        Motion {
+            handle: 7,
+            rotations: Arc::from([turn]),
+            ..Default::default()
+        },
+    );
+    assert!(queue.refuse(42));
+    assert!(queue.rotations(42, 7).is_empty());
+    assert!(!queue.refuse(42));
+    queue.forget(42);
+    assert!(queue.refuse(42));
+}
+
+#[test]
+fn a_failed_owner_is_refused_once_and_the_pass_goes_on() -> Result<()> {
+    use super::super::{
+        component_queries::SavedComponents, NativeObjects, SavedNativeReader, READERS, TEST_WORLD,
+    };
+    const BAD: u64 = 0x1234_0000_0001;
+    const GOOD: u64 = 0x1235_0000_0001;
+    let _serial = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let world = NativeObjects::from_saved([])?;
+    let mounted = SavedNativeReader::mount(world, [], vec![], 1, vec![], Default::default(), None)?;
+    let turn = JointRotationV1 {
+        index: 1,
+        rotation: [0., 0., 0., 1.],
+    };
+    let step = |reinsert: bool| {
+        let mut readers = READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        for owner in [BAD, GOOD] {
+            reader.components.insert(
+                owner,
+                SavedComponents::created_sim(
+                    Tgi {
+                        type_id: 1,
+                        group: 2,
+                        instance: 3,
+                    },
+                    true,
+                ),
+            );
+        }
+        if reinsert {
+            reader.look_at.motion.insert(BAD, Motion::default());
+            reader.look_at.motion.entry(GOOD).or_insert_with(|| Motion {
+                handle: 7,
+                rotations: Arc::from([turn]),
+                ..Default::default()
+            });
+        }
+    };
+    let animate = |_: &mut super::Queue, _: &Reader, owner, _, _| -> Result<()> {
+        anyhow::ensure!(owner != BAD, "invalid LookAt owner frame of {owner:016X}");
+        Ok(())
+    };
+    for _ in 0..2 {
+        step(true);
+        assert!(super::advance_with(0.25, 0.25, animate));
+    }
+    let readers = READERS.lock().unwrap();
+    let queue = &readers.active.as_ref().unwrap().look_at;
+    assert_eq!(queue.rotations(GOOD, 7).as_ref(), &[turn]);
+    assert!(queue.rotations(BAD, 0).is_empty());
+    drop(readers);
+    assert_eq!(
+        mounted.unsupported_calls()?.get(super::ENABLED_BY),
+        Some(&1)
+    );
+    Ok(())
+}
+
+#[test]
 fn translations_stay_with_the_actor_and_model_that_produced_them() {
     let mut queue = super::Queue::default();
     let position = JointTranslationV1 {
