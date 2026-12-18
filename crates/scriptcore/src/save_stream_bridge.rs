@@ -130,6 +130,15 @@ pub extern "system" fn oh_save_can_post_load(handle: u32) -> i32 {
     i32::from(saved_native_reader::can_post_load(handle))
 }
 
+/// Tells a diagnostic live session to keep going past unsupported calls.
+///
+/// Read natively so the check does not depend on how the managed runtime
+/// sees the process environment.
+#[no_mangle]
+pub extern "system" fn oh_live_continue() -> i32 {
+    i32::from(std::env::var_os("OPENHOOD_LIVE_CONTINUE").is_some_and(|value| value == "1"))
+}
+
 /// Starts checking every unimplemented import during the original InitObjects pass.
 #[no_mangle]
 pub extern "system" fn oh_save_begin_initialization(handle: u32) -> i32 {
