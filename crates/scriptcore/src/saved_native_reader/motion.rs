@@ -131,10 +131,26 @@ impl ShapePose {
 }
 
 /// Moves the owner's registered shapes to its current pose. A hidden
-/// footprint keeps its registered pose; showing it again carries the shapes
-/// once from there.
+/// footprint keeps its registered pose; showing it again projects its base
+/// outline once to where the object stands.
 #[cfg(native_stubs)]
 pub(super) fn carry_shapes(reader: &mut Reader, guid: u64) {
+    // The footprint is registered where the object stands. Without a cached
+    // placement (as after attaching to a parent that has none) the lot under
+    // its position decides, by the rule route placement uses; lot 0 is
+    // outside every lot.
+    let lot = reader.locations.get(&guid).map(|placed| placed.lot).or_else(|| {
+        let position = reader.world.world_pose(guid)?.position;
+        let global = reader.global_object_group;
+        let group = manager_for_position(
+            global,
+            &reader.lot_ids,
+            reader.routing.as_ref(),
+            0,
+            position,
+        )?;
+        Some(if group == global { 0 } else { group })
+    });
     let Some(routing) = reader.routing.as_mut().filter(|r| !r.owner_removed(guid)) else {
         return;
     };
@@ -151,7 +167,6 @@ pub(super) fn carry_shapes(reader: &mut Reader, guid: u64) {
         .handle_for_guid(guid)
         .and_then(|handle| reader.world.get(handle)?.location)
         .map(|location| location.level);
-    let lot = reader.locations.get(&guid).map(|placed| placed.lot);
     let carried = if let Some(exterior) = routing.blockers.exterior_info(guid) {
         let state = match reader.footprints.get(&guid) {
             Some(super::footprints::ObjectFootprint::Loaded(state)) => Some(state),
