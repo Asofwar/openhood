@@ -5669,26 +5669,58 @@ enum SavedSpatialShape {
 #[cfg(native_stubs)]
 static SAVED_SIM_FLAGS: Mutex<Option<HashMap<u64, Option<u32>>>> = Mutex::new(None);
 
-/// Steering flags of Sims created without their outfit, which the Steering
-/// component reads from the rig; `None` when the rows naming that rig
-/// disagree and the original's choice among them is not established.
+/// Where the age and species flags of a Steering component come from.
 #[cfg(native_stubs)]
-static RIG_STEERING_FLAGS: Mutex<BTreeMap<u64, Option<u32>>> = Mutex::new(BTreeMap::new());
+#[derive(Clone, Copy)]
+enum SteeringFlags {
+    /// Stored in the saved component, or found by the rig.
+    Known(u32),
+    /// A saved component older than the stored flags, which finds them by
+    /// this rig; looked up when first asked, once the table is mounted.
+    Rig(Tgi),
+    Refused(crate::resources::SteeringRefusal),
+}
 
-/// Records the CAS flags of the saved Sims of the world being loaded.
+/// Flags of the Steering components that have any. The component never
+/// reads them from the outfit; one without an entry keeps zero.
+#[cfg(native_stubs)]
+static STEERING_FLAGS: Mutex<BTreeMap<u64, SteeringFlags>> = Mutex::new(BTreeMap::new());
+
+/// Records the CAS flags of the saved Sims of the world being loaded, and
+/// drops the Steering flags of the previous world.
 #[cfg(native_stubs)]
 pub(crate) fn set_saved_sim_flags(flags: HashMap<u64, Option<u32>>) {
     if let Ok(mut saved) = SAVED_SIM_FLAGS.lock() {
         *saved = Some(flags);
     }
-    RIG_STEERING_FLAGS
+    STEERING_FLAGS
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .clear();
 }
 
-/// A Sim created during play reads its flags from the outfit it was built
-/// with, like a saved Sim; `None` is a Sim without an outfit.
+/// Records each saved Steering component of the world being loaded with the
+/// flags it stores, if any, and the rig of the object's Animation component.
+#[cfg(native_stubs)]
+pub(crate) fn set_saved_steering_flags(
+    components: impl IntoIterator<Item = (u64, Option<u32>, Option<Tgi>)>,
+) {
+    let components = components.into_iter().map(|(guid, stored, rig)| {
+        let flags = match (stored, rig) {
+            (Some(flags), _) => SteeringFlags::Known(flags),
+            (None, Some(rig)) => SteeringFlags::Rig(rig),
+            (None, None) => SteeringFlags::Known(0),
+        };
+        (guid, flags)
+    });
+    STEERING_FLAGS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .extend(components);
+}
+
+/// A Sim created during play takes its body flags from the outfit it was
+/// built with, like a saved Sim; `None` is a Sim without an outfit.
 #[cfg(native_stubs)]
 pub(crate) fn set_sim_flags(guid: u64, flags: Option<u32>) {
     forget_sim_flags(guid);
@@ -5697,19 +5729,22 @@ pub(crate) fn set_sim_flags(guid: u64, flags: Option<u32>) {
     }
 }
 
-/// A created Sim without an outfit, steered with the flags of its rig.
+/// A created Sim's Steering component, with the flags its rig gave.
 #[cfg(native_stubs)]
-fn set_outfitless_sim_flags(guid: u64, steering: Option<u32>) {
-    set_sim_flags(guid, None);
-    RIG_STEERING_FLAGS
+fn set_steering_flags(guid: u64, flags: Result<u32, crate::resources::SteeringRefusal>) {
+    let flags = match flags {
+        Ok(flags) => SteeringFlags::Known(flags),
+        Err(refusal) => SteeringFlags::Refused(refusal),
+    };
+    STEERING_FLAGS
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .insert(guid, steering);
+        .insert(guid, flags);
 }
 
 #[cfg(native_stubs)]
 pub(crate) fn forget_sim_flags(guid: u64) {
-    RIG_STEERING_FLAGS
+    STEERING_FLAGS
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .remove(&guid);
@@ -5720,25 +5755,35 @@ pub(crate) fn forget_sim_flags(guid: u64) {
     }
 }
 
-/// Read the staged age, gender and species without reacquiring the reader lock.
+/// The age and species flags of an object's Steering component, read
+/// without reacquiring the reader lock.
 #[cfg(native_stubs)]
 pub(crate) fn steering_flags(guid: u64) -> Result<u32, crate::route_plan::Unsupported> {
-    let rig = RIG_STEERING_FLAGS
-        .lock()
-        .map_err(|_| crate::route_plan::Unsupported)?
-        .get(&guid)
-        .copied();
-    match rig {
-        Some(Some(flags)) => return Ok(flags),
-        Some(None) => {
-            if std::env::var_os("OPENHOOD_ROUTE_TRACE").is_some() {
-                eprintln!("ROUTE_FAIL stage=steering reason=shared_rig guid={guid:016X}");
-            }
-            return Err(crate::route_plan::Unsupported);
+    steering_source(guid).map_err(|refusal| {
+        if std::env::var_os("OPENHOOD_ROUTE_TRACE").is_some() {
+            let reason = refusal.reason();
+            eprintln!("ROUTE_FAIL stage=steering reason={reason} guid={guid:016X}");
         }
-        None => {}
+        crate::route_plan::Unsupported
+    })
+}
+
+/// [`steering_flags`] with the cause of a refusal.
+#[cfg(native_stubs)]
+fn steering_source(guid: u64) -> Result<u32, crate::resources::SteeringRefusal> {
+    let mut all = STEERING_FLAGS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    match all.get(&guid).copied() {
+        None => Ok(0),
+        Some(SteeringFlags::Known(flags)) => Ok(flags),
+        Some(SteeringFlags::Refused(refusal)) => Err(refusal),
+        Some(SteeringFlags::Rig(rig)) => {
+            let flags = crate::resources::rig_steering_flags(rig)?;
+            all.insert(guid, SteeringFlags::Known(flags));
+            Ok(flags)
+        }
     }
-    outfit_sim_flags(guid)
 }
 
 /// The age, gender and species of the outfit a Sim component names; 0 without one.

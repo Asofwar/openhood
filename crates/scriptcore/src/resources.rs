@@ -429,10 +429,33 @@ pub(super) fn outfit_rig(flags: u32) -> Option<Tgi> {
     routing_dimensions(XML_RESOURCES.get()?)?.outfit_rig(flags)
 }
 
-/// The age and species flags a Sim's Steering component reads from its rig;
-/// `None` when the installed rows do not settle them.
-pub(crate) fn rig_steering_flags(rig: Tgi) -> Option<u32> {
-    routing_dimensions(XML_RESOURCES.get()?)?.rig_flags(rig)
+/// Why the age and species flags of a Steering component are not known.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SteeringRefusal {
+    /// The Species Definitions table is not mounted or cannot be read.
+    SpeciesTable,
+    /// The rows naming the rig differ and which one comes first is not settled.
+    SharedRig,
+}
+
+impl SteeringRefusal {
+    /// The `reason=` value of the route trace.
+    pub(crate) fn reason(self) -> &'static str {
+        match self {
+            Self::SpeciesTable => "species_table",
+            Self::SharedRig => "shared_rig",
+        }
+    }
+}
+
+/// The age and species flags a Sim's Steering component reads from its rig.
+pub(crate) fn rig_steering_flags(rig: Tgi) -> Result<u32, SteeringRefusal> {
+    XML_RESOURCES
+        .get()
+        .and_then(routing_dimensions)
+        .ok_or(SteeringRefusal::SpeciesTable)?
+        .rig_flags(rig)
+        .ok_or(SteeringRefusal::SharedRig)
 }
 
 /// The managed return value is type, group, instance, including a zero key on a miss.

@@ -2878,6 +2878,14 @@ fn stage_native_world(
             })
             .collect(),
     );
+    // Steering keeps the flags it was saved with, whatever the outfit says.
+    crate::saved_native_reader::set_saved_steering_flags(
+        saved
+            .objects
+            .iter()
+            .filter(|object| object.spatial.steering)
+            .map(|object| (object.guid, object.steering_flags, object.animation_rig)),
+    );
     crate::sim_models::start(handles.handle(), sims);
     handles.set_footprints(
         saved

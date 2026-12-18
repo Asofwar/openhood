@@ -83,6 +83,10 @@ pub(crate) struct SavedWorldObject {
     pub(crate) effect: bool,
     #[cfg(native_stubs)]
     pub(crate) sim_component: bool,
+    /// Age and species flags the saved Steering component stores; `None`
+    /// without the component or in a record older than version 6.
+    #[cfg(native_stubs)]
+    pub(crate) steering_flags: Option<u32>,
     pub(crate) model_material: Option<u32>,
     pub(crate) model_source: Option<Tgi>,
     #[cfg(native_stubs)]
@@ -408,6 +412,8 @@ fn join_placement(
         effect: prefix.components.contains(&EFFECT),
         #[cfg(native_stubs)]
         sim_component: prefix.components.contains(&0x2270_6efa),
+        #[cfg(native_stubs)]
+        steering_flags: placement.steering_flags,
         lighting_dimmer: placement.lighting_dimmer,
         model_material: placement.model_material,
         #[cfg(native_stubs)]

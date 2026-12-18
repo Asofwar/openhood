@@ -121,6 +121,23 @@ fn location(reader: &Reader, obj: &NativeObjectState, version: u16, old: &[u8]) 
     Ok(data)
 }
 
+/// The Steering record of a component created during play: its kind, from
+/// version 6 its age and species flags after one word, no pose.
+fn new_steering(kind: u32, flags: u32, version: u16) -> Vec<u8> {
+    let mut bytes = kind.to_le_bytes().to_vec();
+    if version == 6 {
+        bytes.extend([0; 4]);
+        bytes.extend(flags.to_le_bytes());
+    }
+    if version >= 2 {
+        bytes.push(0);
+    }
+    if version == 6 {
+        bytes.extend([0; 12]);
+    }
+    bytes
+}
+
 fn footprint(reader: &Reader, id: u64, keys: &mut Keys, old: &[u8]) -> Result<Option<Vec<u8>>> {
     let (registered, resources, states) = match reader.footprints.get(&id) {
         Some(ObjectFootprint::Saved(f)) => (f.registered, f.resources, f.states.clone()),
@@ -441,16 +458,14 @@ pub(super) fn encode(
                     || (version == 1 && bytes.len() != 4)
                     || (version == 6 && bytes.len() < 25)
                 {
-                    *bytes = obj.spatial.steering_kind.to_le_bytes().to_vec();
-                    if version == 6 {
-                        bytes.extend([0; 8]);
-                    }
-                    if version >= 2 {
-                        bytes.push(0);
-                    }
-                    if version == 6 {
-                        bytes.extend([0; 12]);
-                    }
+                    let flags = if version == 6 {
+                        crate::saved_native_reader::steering_flags(id)
+                            .ok()
+                            .context("unresolved Steering flags")?
+                    } else {
+                        0
+                    };
+                    *bytes = new_steering(obj.spatial.steering_kind, flags, version);
                 }
             }
             TREE if bytes.is_empty() => {
@@ -476,4 +491,18 @@ pub(super) fn encode(
         }
     }
     Ok(parts)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_new_steering_record_stores_the_flags_after_the_second_word() {
+        let record = super::new_steering(1, 0x440, 6);
+        assert_eq!(record.len(), 25);
+        assert_eq!(record[..4], 1u32.to_le_bytes());
+        assert_eq!(record[8..12], 0x440u32.to_le_bytes());
+        assert!(record[12..].iter().all(|&byte| byte == 0));
+        assert_eq!(super::new_steering(3, 0x440, 2), [3, 0, 0, 0, 0]);
+        assert_eq!(super::new_steering(3, 0x440, 1), [3, 0, 0, 0]);
+    }
 }

@@ -149,6 +149,9 @@ pub struct Placement<'a> {
     pub physics_visible_for_los: Option<bool>,
     /// First word of the Steering payload. Kind 1 participates in slot avoidance.
     pub steering_kind: Option<u32>,
+    /// Age and species flags the version 6 Steering payload stores; older
+    /// payloads have none and the component derives them from its rig.
+    pub steering_flags: Option<u32>,
     /// Saved dimmer from the version 2 Lighting component.
     pub lighting_dimmer: Option<f32>,
     /// Lot key ordinal of the Lighting component's resource.
@@ -412,6 +415,7 @@ impl<'a> Placements<'a> {
             let mut plants = None;
             let mut slots_ref = None;
             let mut steering_kind = None;
+            let mut steering_flags = None;
             let mut texture_recipes = Vec::new();
             let mut model_preset = None;
             let mut model_material = None;
@@ -493,7 +497,10 @@ impl<'a> Placements<'a> {
                         Ok(())
                     }
                     (STEERING_COMPONENT, 1 | 2 | 6) => {
-                        read_steering(&mut reader, version).map(|kind| steering_kind = Some(kind))
+                        read_steering(&mut reader, version).map(|(kind, flags)| {
+                            steering_kind = Some(kind);
+                            steering_flags = flags;
+                        })
                     }
                     (PHYSICS_COMPONENT, 1) => reader
                         .array()
@@ -558,6 +565,7 @@ impl<'a> Placements<'a> {
                     plants,
                     slots_ref,
                     steering_kind,
+                    steering_flags,
                     texture_recipes,
                     model_preset,
                     model_flags,
@@ -843,18 +851,22 @@ fn read_sacs(reader: &mut Reader<'_>) -> Result<Vec<i32>, Error> {
         .collect()
 }
 
-fn read_steering(reader: &mut Reader<'_>, version: u16) -> Result<u32, Error> {
+/// Returns the Steering kind and, from version 6, the saved age and species flags.
+fn read_steering(reader: &mut Reader<'_>, version: u16) -> Result<(u32, Option<u32>), Error> {
     let kind = u32::from_le_bytes(reader.array()?);
-    if version == 6 {
-        reader.skip(8)?;
-    }
+    let flags = if version == 6 {
+        reader.skip(4)?;
+        Some(u32::from_le_bytes(reader.array()?))
+    } else {
+        None
+    };
     if version >= 2 && reader.array::<1>()?[0] != 0 {
         reader.skip(28)?;
     }
     if version == 6 {
         reader.skip(12)?;
     }
-    Ok(kind)
+    Ok((kind, flags))
 }
 
 fn skip_component(reader: &mut Reader<'_>, hash: u32, version: u16) -> Result<(), Error> {
@@ -1144,7 +1156,9 @@ mod tests {
         first.extend(9u32.to_le_bytes());
 
         let mut second = record(id + 1, &[STEERING_COMPONENT]);
-        second.extend([0; 25]);
+        second.extend([0; 8]);
+        second.extend(0x440u32.to_le_bytes());
+        second.extend([0; 13]);
         let records = [first.as_slice(), second.as_slice(), &[0; 4]].concat();
         let data = without_trailer(
             &records,
@@ -1176,6 +1190,8 @@ mod tests {
         assert_eq!(found[1].prefix.id, id + 1);
         assert_eq!(found[1].record_bytes, second);
         assert_eq!(found[1].steering_kind, Some(0));
+        assert_eq!(found[0].steering_flags, Some(0));
+        assert_eq!(found[1].steering_flags, Some(0x440));
         assert_eq!(found[1].script, None);
     }
 
@@ -1233,9 +1249,13 @@ mod tests {
             if version >= 2 {
                 data[if version == 6 { 12 } else { 4 }] = flag;
             }
+            if version == 6 {
+                data[8..12].copy_from_slice(&0x420u32.to_le_bytes());
+            }
             data[length] = 0xa7;
             let mut reader = Reader::new(&data, "saved steering");
-            assert_eq!(read_steering(&mut reader, version).unwrap(), 3);
+            let flags = (version == 6).then_some(0x420);
+            assert_eq!(read_steering(&mut reader, version).unwrap(), (3, flags));
             assert_eq!(reader.remaining(), [0xa7]);
             let mut truncated = Reader::new(&data[..length - 1], "saved steering");
             assert!(read_steering(&mut truncated, version).is_err());
@@ -1364,6 +1384,7 @@ mod tests {
             plants: None,
             slots_ref: None,
             steering_kind: None,
+            steering_flags: None,
             location: None,
             location_angle: None,
             location_elevation: None,
