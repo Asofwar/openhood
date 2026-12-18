@@ -1479,6 +1479,29 @@ impl PuddleLot {
         Ok(self.building_surfaces(modes, false)?.0)
     }
 
+    /// Every edge of the wall graph the physics reads, whatever its
+    /// catalog product, with each level it stands on.
+    pub(super) fn wall_graph_edges(&self) -> Result<Vec<([[f32; 2]; 2], i32)>> {
+        let graph = lot::parse_walls(&read_lot_resource(
+            &self.package,
+            Tgi {
+                type_id: types::LOT_WALL,
+                group: WALL_QUERY_GRAPH_GROUP,
+                instance: self.lot_id,
+            },
+        )?)?;
+        let mut edges = Vec::new();
+        for edge in &graph.edges {
+            let [first, second] = edge.vertices.map(|id| &graph.vertices[&id]);
+            let ends = [first.position, second.position];
+            edges.push((ends, first.floor));
+            if second.floor != first.floor {
+                edges.push((ends, second.floor));
+            }
+        }
+        Ok(edges)
+    }
+
     /// Route rays intersect the roof itself. The sound focus only needs
     /// optional roof heights for the walls below.
     pub(super) fn building_surfaces(
