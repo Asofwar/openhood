@@ -69,19 +69,19 @@ pub(crate) fn snorkel(guid: u64, enable: bool) {
         return;
     };
     let mut field = settings.avoidance;
+    let entry = if enable {
+        "RouteManager_SetAvoidanceFieldForSnorkeling"
+    } else {
+        "RouteManager_ResetAvoidanceFieldForSnorkeling"
+    };
+    // A Sim whose species is unknown has no known clearance either.
     let Ok(flags) = steering_flags(guid) else {
+        record_unimplemented_in(reader, entry);
         return;
     };
     if flags != 0 {
         let Some(base) = normal(flags) else {
-            record_unimplemented_in(
-                reader,
-                if enable {
-                    "RouteManager_SetAvoidanceFieldForSnorkeling"
-                } else {
-                    "RouteManager_ResetAvoidanceFieldForSnorkeling"
-                },
-            );
+            record_unimplemented_in(reader, entry);
             return;
         };
         field.clearance = Some(if enable {

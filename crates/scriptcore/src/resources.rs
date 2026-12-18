@@ -450,6 +450,43 @@ pub(super) fn with_outfit<R>(key: Tgi, read: impl Fn(&[u8]) -> Result<R>) -> Res
     })
 }
 
+/// The key a Sim component keeps for a requested outfit. An absent outfit is
+/// looked up once more with the group's top byte folded into its low bits;
+/// `None` when neither key names a resource, and the component then keeps the
+/// requested key.
+pub(super) fn find_outfit(key: Tgi) -> Result<Option<Tgi>> {
+    find_outfit_in(key, outfit_present)
+}
+
+fn find_outfit_in(key: Tgi, present: impl Fn(Tgi) -> Result<bool>) -> Result<Option<Tgi>> {
+    if present(key)? {
+        return Ok(Some(key));
+    }
+    let retry = Tgi {
+        group: (key.group & 0x00FF_FFFF) ^ (key.group >> 24),
+        ..key
+    };
+    Ok((retry != key && present(retry)?).then_some(retry))
+}
+
+/// Whether [`with_outfit`] finds the outfit in any of its sources.
+fn outfit_present(key: Tgi) -> Result<bool> {
+    ensure!(
+        user_outfits::is_outfit(key.type_id),
+        "invalid outfit key {key}"
+    );
+    if save_resource_scope::with_outfit_origin(&key, |_, _| Ok(()))?.is_some()
+        || user_outfits::data(key).is_some()
+    {
+        return Ok(true);
+    }
+    #[cfg(native_stubs)]
+    if crate::download_content::source::saved_resource(key).is_some() {
+        return Ok(true);
+    }
+    Ok(player_vfs()?.get(&key).is_some())
+}
+
 fn with_outfit_source<R>(
     key: Tgi,
     read: impl Fn(&[u8], save_resource_scope::OutfitOrigin) -> Result<R>,
@@ -1372,5 +1409,22 @@ mod tests {
         assert_eq!(decode_xml_text(b"\xff\xfe<\0a\0/\0>\0").unwrap(), "<a/>");
         assert_eq!(decode_xml_text(b"\xfe\xff\0<\0a\0/\0>").unwrap(), "<a/>");
         assert!(decode_xml_text(b"\xff\xfe<").is_err());
+    }
+
+    #[test]
+    fn an_absent_outfit_is_retried_once_with_the_folded_group() {
+        let key = |group| Tgi {
+            type_id: types::SIMO,
+            group,
+            instance: 7,
+        };
+        let present = |found: &'static [u32]| move |key: Tgi| Ok(found.contains(&key.group));
+        let find = |group, found| super::find_outfit_in(key(group), present(found)).unwrap();
+        assert_eq!(find(0x0200_0001, &[0x0200_0001]), Some(key(0x0200_0001)));
+        assert_eq!(find(0x0200_0001, &[0x0000_0003]), Some(key(0x0000_0003)));
+        assert_eq!(find(0x0200_0001, &[]), None);
+        assert_eq!(find(0, &[]), None);
+        let failing = |_: Tgi| anyhow::bail!("unreadable source");
+        assert!(super::find_outfit_in(key(1), failing).is_err());
     }
 }
