@@ -173,15 +173,11 @@ pub(super) fn carry_shapes(reader: &mut Reader, guid: u64) {
             (None, ..) => Err("no_pose"),
             (_, None, _) => Err("no_lot"),
             (_, _, None) => Err("no_level"),
-            (Some(after), Some(lot), Some(level)) => {
-                if !upright(&before) || !upright(&after) {
-                    Err("not_upright")
-                } else {
-                    rigid_step(before, after)
-                        .ok_or("singular")
-                        .and_then(|step| routing.move_owner_outline(guid, (lot, level), step))
-                }
-            }
+            // The original projects the footprint through the whole
+            // transform, so a tilted pose needs no special case.
+            (Some(after), Some(lot), Some(level)) => rigid_step(before, after)
+                .ok_or("singular")
+                .and_then(|step| routing.move_owner_outline(guid, (lot, level), step)),
         }
     };
     match (after, carried) {
@@ -225,7 +221,8 @@ pub(super) fn carry_refused_line(
     let pose = |pose: Option<NativeWorldPose>| {
         pose.map_or("none".to_owned(), |p| {
             let [x, y, z] = p.position;
-            format!("{x},{y},{z}/upright:{}", upright(&p))
+            let [ux, uy, uz] = p.up;
+            format!("{x},{y},{z}/up:{ux},{uy},{uz}")
         })
     };
     format!(
@@ -244,8 +241,10 @@ pub(super) fn upright(pose: &NativeWorldPose) -> bool {
     x.abs() < 1e-4 && (y - 1.0).abs() < 1e-4 && z.abs() < 1e-4
 }
 
-/// Maps a world XZ point attached to an upright object at `before` to the
-/// same object-local point at `after`.
+/// Maps a world XZ point of a footprint at `before` to the same footprint
+/// point at `after`. A footprint point (x, 0, z) is registered at the X and
+/// Z of its image through the whole transform, so the XZ parts of the X and
+/// Z axes are inverted at `before`; `None` when they are singular.
 #[cfg(native_stubs)]
 fn rigid_step(
     before: NativeWorldPose,

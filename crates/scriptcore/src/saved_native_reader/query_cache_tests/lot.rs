@@ -336,6 +336,55 @@ fn an_owner_leaving_every_lot_takes_its_shape_into_the_world() -> anyhow::Result
     Ok(())
 }
 
+/// Objects_SetTransform to world X `x`, tilted about the local X axis.
+fn tilt_to(x: f32, angle: f32) {
+    let (s, c) = angle.sin_cos();
+    let rows: [[f32; 4]; 4] = [
+        [1., 0., 0., 0.],
+        [0., c, s, 0.],
+        [0., -s, c, 0.],
+        [x, 0., 40.5, 1.],
+    ];
+    let mut bytes = [0; 64];
+    for (at, value) in rows.into_iter().flatten().enumerate() {
+        bytes[at * 4..at * 4 + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    motion::set_object_transform(17, bytes);
+}
+
+#[test]
+fn a_tilted_owner_projects_its_shape_onto_the_ground() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mounted = mount_shape_owner()?;
+    let projected = || -> anyhow::Result<[[f32; 2]; 4]> {
+        let pose = READERS
+            .lock()
+            .unwrap()
+            .active
+            .as_ref()
+            .unwrap()
+            .world
+            .world_pose(17)
+            .context("tilted pose")?;
+        // The footprint point (x, 0, z) through the whole transform, height dropped.
+        Ok(SAVED_SHAPE.map(|[x, z]| {
+            let [x, _, z] = pose.transform_point([x, 0., z - 0.5]);
+            [x - 30., z - 40.]
+        }))
+    };
+    tilt_to(30.5, 0.5);
+    assert_outline(&shape_outline(), &projected()?);
+    // A second tilted move starts from the tilted registration.
+    tilt_to(31., -0.3);
+    assert_outline(&shape_outline(), &projected()?);
+    move_to(31.);
+    assert_outline(&shape_outline(), &shifted(1.));
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
 #[test]
 fn the_carry_trace_names_the_cause_poses_and_location() -> anyhow::Result<()> {
     let _fixture = TEST_WORLD
@@ -354,7 +403,7 @@ fn the_carry_trace_names_the_cause_poses_and_location() -> anyhow::Result<()> {
     assert_eq!(
         motion::carry_refused_line(17, "other_lot", pose, None, Some(99), Some(0)),
         "ROUTE_NOTE stage=carry carry_refused=0000000000000011 cause=other_lot \
-         before=30,0,40.5/upright:true after=none lot=0000000000000063 level=0"
+         before=30,0,40.5/up:0,1,0 after=none lot=0000000000000063 level=0"
     );
     Ok(())
 }
