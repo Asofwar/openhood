@@ -127,6 +127,7 @@ pub(crate) fn preview(guid: u64) -> Option<StagedObject> {
             has_transform: true,
             slots: None,
             footprint: None,
+            steering: None,
         },
         Default::default(),
     )

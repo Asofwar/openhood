@@ -236,3 +236,95 @@ fn camera_visibility_only_changes_the_sim_body() {
         assert_eq!(Body::select(kind, false), expected);
     }
 }
+
+/// Stage a catalog vehicle from its OBJK and hand it a one-subpath route,
+/// as a vehicle action does after the walking subpath of a trip.
+fn hand_route_to_catalog_vehicle(objk: &[u8], catalog: oh_dbpf::Tgi) -> anyhow::Result<(u32, u64)> {
+    use super::super::super::{add_object_to_managers, stage_catalog_object, with_route};
+    let (model, _, animation) = crate::object_factory::catalog_parts(objk, false, false, None)?;
+    let car = stage_catalog_object(catalog, model, animation)?.guid;
+    assert_eq!(
+        add_object_to_managers(car, 59, [0., 0., -1.], [0., 0., 1.]),
+        1
+    );
+    let handle = super::super::create::create(0x10003, 0);
+    with_route(handle, |route| {
+        route.set_follower(car);
+        let plan = route.prepare_start([0; 16]).0;
+        plan.subpaths = Arc::from([segment()]);
+        plan.end = Some(RouteEnd {
+            position: [1., 0., 0.],
+            forward: None,
+        });
+    })
+    .ok_or_else(|| anyhow::anyhow!("route handle"))?;
+    Ok((handle, car))
+}
+
+fn mount_empty() -> anyhow::Result<super::super::super::SavedNativeReader> {
+    super::super::super::SavedNativeReader::mount(
+        NativeObjects::from_saved([])?,
+        [],
+        vec![],
+        59,
+        vec![],
+        Default::default(),
+        None,
+    )
+}
+
+/// A walk-or-drive route hands its vehicle subpath to a car the script has
+/// just created. Its catalog Steering component must pass the start check.
+#[test]
+fn a_created_car_has_the_steering_type_of_its_catalog_component() -> anyhow::Result<()> {
+    let _guard = super::super::super::TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _world = mount_empty()?;
+    let catalog = oh_dbpf::Tgi {
+        type_id: oh_formats::types::OBJD,
+        group: 0,
+        instance: 0xAA2,
+    };
+    let objk = crate::object_factory::tests::steering_objk(Some("Car"));
+    let (handle, car) = hand_route_to_catalog_vehicle(&objk, catalog)?;
+    let mut readers = READERS.lock().unwrap();
+    let reader = readers.active.as_mut().unwrap();
+    let object = reader.world.get(reader.world.handle_for_guid(car).unwrap());
+    let spatial = &object.unwrap().spatial;
+    assert!(spatial.steering);
+    assert_eq!(spatial.steering_kind, 2);
+    assert!(reader.world.vehicle_route_settings(car).is_some());
+    // Without an installed catalog the vehicle's rig stays unresolved, so the
+    // start ends after the Steering check instead of refusing at it.
+    assert_ne!(launch(reader, handle, [0; 16], 0), Ok(Err("steering")));
+    Ok(())
+}
+
+/// The original taxi from the installed catalog follows the vehicle subpath.
+#[test]
+#[ignore = "requires OPENHOOD_GAME_DIR with the base game catalog"]
+fn installed_taxi_follows_a_route_handed_to_it() -> anyhow::Result<()> {
+    use anyhow::Context;
+    let _guard = super::super::super::TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _world = mount_empty()?;
+    let taxi = oh_dbpf::Tgi {
+        type_id: oh_formats::types::OBJD,
+        group: 0,
+        instance: 0xAA2,
+    };
+    let definition =
+        crate::object_factory::saved_or_catalog(taxi)?.context("missing taxi definition")?;
+    let link = oh_formats::objd::parse(&definition)?
+        .model_link
+        .context("missing taxi object key")?;
+    let objk = crate::object_factory::saved_or_catalog(link)?.context("missing taxi OBJK")?;
+    let (handle, car) = hand_route_to_catalog_vehicle(&objk, taxi)?;
+    assert!(start_route(handle, [0; 16], 0));
+    let readers = READERS.lock().unwrap();
+    let reader = readers.active.as_ref().unwrap();
+    assert_eq!(reader.routes.followers[&car].body, Body::Car);
+    Ok(())
+}

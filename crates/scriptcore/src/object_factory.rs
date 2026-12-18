@@ -28,6 +28,7 @@ static CALLBACKS: OnceLock<Callbacks> = OnceLock::new();
 const ENTRY_POINT: &str = "Simulator_CreateObjectImpl";
 const TRANSFORM_COMPONENT: u32 = 0x54CB_7EBB;
 const SLOT_COMPONENT: u32 = 0x2EF1_E401;
+const STEERING_COMPONENT: u32 = 0x61BD_317C;
 
 /// Roots the caller's synchronous proxy-construction and rollback callbacks.
 #[no_mangle]
@@ -332,20 +333,11 @@ fn create_catalog(
     // Creation data overrides properties only on components that receive it.
     // A failure proxy, for example, can receive the original Sim arguments.
     let sim = if objd::objk_has_component(&object_key, 0x2270_6EFA)? {
-        let steering = if objd::objk_has_component(&object_key, 0x61BD_317C)? {
-            Some(match objd::parse_objk_steering_instance(&object_key)? {
-                Some("Sim") => 1,
-                None => 0,
-                Some(other) => anyhow::bail!("unsupported Sim steering instance {other}"),
-            })
-        } else {
-            None
-        };
         Some(reader::CreatedSim {
             rig: overrides.rig,
             outfit: overrides.outfit,
             animation: objd::objk_has_component(&object_key, 0xEE17_C6AD)?,
-            steering,
+            steering: model.steering,
             model: model.appearance.material.is_some(),
             sacs: components.sacs,
             physics: receivers.physics,
@@ -423,6 +415,9 @@ pub(super) fn catalog_parts(
     };
     let has_model = objd::objk_has_component(object_key, 0x2954_E734)?;
     let animation = objd::objk_has_component(object_key, 0xEE17_C6AD)?;
+    let steering = objd::objk_has_component(object_key, STEERING_COMPONENT)?
+        .then(|| steering_kind(objd::parse_objk_steering_instance(object_key)?))
+        .transpose()?;
     let sacs = objd::objk_has_component(object_key, 0x3AE9_A8E7)?;
     let receivers = reader::scene_entry::Receivers {
         realtime,
@@ -464,6 +459,7 @@ pub(super) fn catalog_parts(
             footprint,
             has_transform,
             appearance,
+            steering,
         },
         receivers,
         reader::CatalogAnimation {
@@ -471,6 +467,20 @@ pub(super) fn catalog_parts(
             animation_rig,
         },
     ))
+}
+
+/// Steering type that a catalog Steering component takes from the OBJK
+/// `steeringInstance` name. A component without the name has type 0.
+fn steering_kind(instance: Option<&str>) -> Result<u32> {
+    Ok(match instance {
+        None => 0,
+        Some("Sim" | "GameSim" | "AnimatedBoat") => 1,
+        Some("Car") => 2,
+        Some("Bicycle") => 3,
+        Some("Paddleboat") => 4,
+        Some("Rail") => 5,
+        Some(other) => anyhow::bail!("unsupported steering instance {other}"),
+    })
 }
 
 pub(super) fn catalog_materials(
@@ -581,8 +591,30 @@ fn catalog_visual_resource(visual: Option<Tgi>, type_id: u32) -> Result<Option<T
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// An OBJK with Transform and Steering components and an optional
+    /// `steeringInstance` name, as the catalog factory reads it.
+    pub(crate) fn steering_objk(instance: Option<&str>) -> Vec<u8> {
+        let mut data = 7_u32.to_le_bytes().to_vec();
+        data.resize(12, 0);
+        data.push(2);
+        data.extend(TRANSFORM_COMPONENT.to_le_bytes());
+        data.extend(STEERING_COMPONENT.to_le_bytes());
+        data.push(u8::from(instance.is_some()));
+        if let Some(name) = instance {
+            let key = "steeringInstance";
+            data.extend((key.len() as u32).to_le_bytes());
+            data.extend(key.as_bytes());
+            data.push(3);
+            data.extend((name.len() as u32).to_le_bytes());
+            data.extend(name.as_bytes());
+        }
+        let offset = data.len() as u32 - 8;
+        data[4..8].copy_from_slice(&offset.to_le_bytes());
+        data
+    }
 
     #[test]
     fn create_array_rejects_non_byte_input_and_preserves_the_callers_array() {
@@ -642,6 +674,30 @@ mod tests {
             data[4..8].copy_from_slice(&offset.to_le_bytes());
             assert_eq!(catalog_parts(&data, false, false, None)?.0.slots, expected);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn catalog_steering_takes_its_type_from_the_instance_name() -> Result<()> {
+        for (name, kind) in [
+            (None, 0),
+            (Some("Sim"), 1),
+            (Some("GameSim"), 1),
+            (Some("AnimatedBoat"), 1),
+            (Some("Car"), 2),
+            (Some("Bicycle"), 3),
+            (Some("Paddleboat"), 4),
+            (Some("Rail"), 5),
+        ] {
+            let (model, _, _) = catalog_parts(&steering_objk(name), false, false, None)?;
+            assert_eq!(model.steering, Some(kind));
+        }
+        assert!(catalog_parts(&steering_objk(Some("Glider")), false, false, None).is_err());
+        let mut data = 7_u32.to_le_bytes().to_vec();
+        data.resize(12, 0);
+        data.extend([0, 0]);
+        data[4..8].copy_from_slice(&6_u32.to_le_bytes());
+        assert_eq!(catalog_parts(&data, false, false, None)?.0.steering, None);
         Ok(())
     }
 

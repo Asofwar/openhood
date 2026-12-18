@@ -198,18 +198,29 @@ fn build(
     Ok((animation, motion))
 }
 
+#[cfg(test)]
 fn start(
     reader: &mut Reader,
     handle: u32,
     spec: [u8; 16],
     flags: u32,
 ) -> Result<bool, Unsupported> {
+    launch(reader, handle, spec, flags).map(|started| started.is_ok())
+}
+
+/// Start a follower, or name the precondition that refused the route.
+fn launch(
+    reader: &mut Reader,
+    handle: u32,
+    spec: [u8; 16],
+    flags: u32,
+) -> Result<Result<(), &'static str>, Unsupported> {
     let Some(&slot) = reader.object_handles.get(&handle) else {
-        return Ok(false);
+        return Ok(Err("handle"));
     };
     let Some(SavedPayload::Route(route)) = reader.payloads.get(slot).and_then(Option::as_ref)
     else {
-        return Ok(false);
+        return Ok(Err("payload"));
     };
     let mut route = route.try_borrow_mut().map_err(|_| Unsupported)?;
     let guid = route.follower();
@@ -220,22 +231,26 @@ fn start(
         .handle_for_guid(guid)
         .and_then(|h| reader.world.get(h))
     else {
-        return Ok(false);
+        return Ok(Err("follower"));
     };
     let Some(end) = plan.end else {
-        return Ok(false);
+        return Ok(Err("end"));
     };
     let Some(index) = plan.current_index() else {
-        return Ok(false);
+        return Ok(Err("index"));
     };
-    if !object.spatial.steering
-        || !plan
-            .subpaths
-            .get(index)
-            .is_some_and(|p| !p.nodes.is_empty())
-        || !plan.subpaths.last().is_some_and(|p| !p.nodes.is_empty())
+    if !object.spatial.steering {
+        return Ok(Err("steering"));
+    }
+    if !plan
+        .subpaths
+        .get(index)
+        .is_some_and(|p| !p.nodes.is_empty())
     {
-        return Ok(false);
+        return Ok(Err("path"));
+    }
+    if !plan.subpaths.last().is_some_and(|p| !p.nodes.is_empty()) {
+        return Ok(Err("last_path"));
     }
     let kind = object.spatial.steering_kind;
     let mut fallback: Option<&'static str> = None;
@@ -310,7 +325,7 @@ fn start(
     detach(reader, guid);
     companions::publish(reader, guid, group, body == Body::Animated);
     reader.routes.followers.insert(guid, follower);
-    Ok(true)
+    Ok(Ok(()))
 }
 
 /// The standalone update targets the route's current owner and leaves the
@@ -451,26 +466,59 @@ fn begin(handle: u32, spec: [u8; 16], flags: u32, group: Option<RouteGroup>) -> 
             route.get_mut().group = group;
         }
     }
-    let result = start(reader, handle, spec, flags);
+    let result = launch(reader, handle, spec, flags);
     if reader.routes.trace.is_some() {
-        let slot = reader
-            .object_handles
-            .get(&handle)
-            .map_or_else(|| "unknown".to_owned(), ToString::to_string);
-        let _ =
-            writeln!(
-            std::io::stderr(),
-            "ROUTE_BEGIN handle={handle:08X} slot={slot} started={} unsupported={} followers={}",
-            matches!(result, Ok(true)), result.is_err(), reader.routes.followers.len()
-        );
+        trace_begin(reader, handle, &result);
     }
     match result {
-        Ok(started) => started,
+        Ok(started) => started.is_ok(),
         Err(Unsupported) => {
             super::super::record_unimplemented_in(reader, name);
             false
         }
     }
+}
+
+/// `ROUTE_BEGIN` names the follower, its Steering type, the movement type of
+/// the selected subpath and, for a refused start, the failed precondition.
+fn trace_begin(reader: &Reader, handle: u32, result: &Result<Result<(), &str>, Unsupported>) {
+    let slot = reader.object_handles.get(&handle).copied();
+    let route = slot
+        .and_then(|slot| reader.payloads.get(slot)?.as_ref())
+        .and_then(|payload| match payload {
+            SavedPayload::Route(route) => route.try_borrow().ok(),
+            _ => None,
+        });
+    let (follower, path, meta) = route.map_or((0, 0, 0), |route| {
+        let plan = route.plan_state();
+        let path = plan
+            .current_index()
+            .and_then(|i| plan.subpaths.get(i))
+            .map_or(0, |p| p.hash);
+        (route.follower(), path, route.meta_type())
+    });
+    let steering = reader
+        .world
+        .handle_for_guid(follower)
+        .and_then(|h| reader.world.get(h))
+        .map(|object| (object.spatial.steering, object.spatial.steering_kind));
+    let steering = match steering {
+        Some((true, kind)) => kind.to_string(),
+        Some((false, _)) => "none".to_owned(),
+        None => "missing".to_owned(),
+    };
+    let refused = match result {
+        Ok(Err(reason)) => format!(" refused={reason}"),
+        _ => String::new(),
+    };
+    let _ = writeln!(
+        std::io::stderr(),
+        "ROUTE_BEGIN handle={handle:08X} slot={} started={} unsupported={} followers={} follower={follower:016X} steering={steering} path={path:08X} meta={meta}{refused}",
+        slot.map_or_else(|| "unknown".to_owned(), |s| s.to_string()),
+        matches!(result, Ok(Ok(()))),
+        result.is_err(),
+        reader.routes.followers.len()
+    );
 }
 
 fn stop(reader: &mut Reader, handle: u32, mode: i32) -> bool {
