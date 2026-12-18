@@ -6176,12 +6176,20 @@ fn range_query_candidates(
     if radius < 0.0 {
         return None;
     }
-    if !radius.is_finite() || !center.into_iter().all(f32::is_finite) {
+    // An infinite centre with a finite squared radius is measured like any
+    // other: the game tests each record of the root node at an infinite
+    // distance and prunes every child square. A NaN centre, an infinite
+    // radius and an overflowing square were not studied.
+    let infinite = center.into_iter().any(f32::is_infinite);
+    if !radius.is_finite()
+        || center.into_iter().any(f32::is_nan)
+        || (infinite && !(radius * radius).is_finite())
+    {
         let entry = match kind {
             QueryKind::Collect => "Query_GetObjectsInRange",
             QueryKind::Count => "Query_CountObjectsInRange",
         };
-        // How the index walks a non-finite query circle is not known yet.
+        // How the index walks such a query circle is not known yet.
         if std::env::var_os("OPENHOOD_QUERY_TRACE").is_some() {
             eprintln!(
                 "QUERY_FAIL entry={entry} reason=non_finite center={center:?} radius={radius}"
@@ -6593,6 +6601,15 @@ fn record_within(
     if margin == 0.0 {
         return Some(inside);
     }
+    // An infinite query is infinitely far from a finite centre, however
+    // the game rounds that centre, so only the limit decides.
+    let infinite = query.iter().any(|value| value.is_infinite());
+    if infinite && centre.iter().chain(&query).all(|value| !value.is_nan()) {
+        return centre
+            .iter()
+            .all(|value| value.is_finite())
+            .then_some(inside);
+    }
     let nearest = f64::from(upper.min(lower)).sqrt();
     if !nearest.is_finite() || !radius.is_finite() {
         return None;
@@ -6721,6 +6738,21 @@ mod tests {
         );
         assert_eq!(
             record_in_range([f32::NAN, 0.0, 10.0], 0.0, query, 3.0, margin),
+            None
+        );
+        // An infinite query is infinitely far from any finite centre,
+        // whatever the rounding of that centre.
+        let infinite = [f32::INFINITY, 0.0, f32::NEG_INFINITY];
+        assert_eq!(
+            record_in_range([13.0, 0.0, 10.0], -0.9, infinite, 3.0, margin),
+            Some(false)
+        );
+        assert_eq!(
+            record_in_range([f32::NAN, 0.0, 10.0], 0.0, infinite, 3.0, margin),
+            None
+        );
+        assert_eq!(
+            record_in_range([13.0, 0.0, 10.0], 0.0, [f32::NAN; 3], 3.0, margin),
             None
         );
     }
