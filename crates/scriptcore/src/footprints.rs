@@ -346,6 +346,7 @@ impl FootprintState {
 
     /// Outlines of both lists whose current flags share a bit with `mask`,
     /// with their level offsets.
+    #[cfg(native_stubs)]
     pub(crate) fn outlines_with_any(&self, mask: u32) -> impl Iterator<Item = (&[[f32; 2]], i8)> {
         self.lists.iter().flat_map(move |list| {
             list.shapes
