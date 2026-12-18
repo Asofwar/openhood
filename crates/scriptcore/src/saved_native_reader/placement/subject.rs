@@ -93,7 +93,7 @@ impl PlacementSubject {
             .handle_for_guid(owner)
             .and_then(|h| reader.world.get(h))
             .ok_or(Unsupported)?;
-        let areas = placement_areas(reader, subject)?;
+        let (areas, extent) = placement_areas(reader, subject)?;
         if areas.is_empty() {
             ordinary_subject(subject, level)?;
         }
@@ -102,15 +102,24 @@ impl PlacementSubject {
             None
         } else {
             own_area_subject(subject, level, &areas)?;
+            let model = subject
+                .spatial
+                .model
+                .then(|| map_tag::local_bounds(reader, subject).ok())
+                .flatten();
             Some(OwnAreas {
                 owner,
                 model: model_box(reader, subject),
-                heights: subject
-                    .spatial
-                    .model
-                    .then(|| map_tag::local_bounds(reader, subject).ok())
-                    .flatten()
-                    .map(|[low, high]| [low[1], high[1]]),
+                heights: model.map(|[low, high]| [low[1], high[1]]),
+                // Every corner of a box within `most` of each axis lies
+                // within this radius of the origin.
+                reach: model.map(|[low, high]| {
+                    let most = low
+                        .iter()
+                        .chain(&high)
+                        .fold(extent, |most, v| most.max(v.abs()));
+                    most * std::f32::consts::SQRT_2
+                }),
                 clearance_exempt: own_catalog(subject)?.room_categories & 0x800 != 0,
                 scripted: scripted(reader, owner),
                 restricted_editor: modes::is_restricted() && reader.play_mode.editor(),
@@ -277,17 +286,18 @@ pub(super) fn inside(lot: &LotView, shape: &[[f32; 2]]) -> Result<bool, Unsuppor
 
 /// A missing component and a resolved component with no enabled placement
 /// areas both select the fallback. A missing component record is ambiguous.
+/// The enabled placement areas and the footprint extent of every area.
 fn placement_areas(
     reader: &Reader,
     subject: &NativeObjectState,
-) -> Result<Vec<OwnArea>, Unsupported> {
+) -> Result<(Vec<OwnArea>, f32), Unsupported> {
     let fail = |state: &str| {
         refuse("subject_footprint", || {
             format!("object={:016X} state={state}", subject.guid)
         })
     };
     let collect = |state: &footprints::FootprintState| {
-        state
+        let areas = state
             .active_placement_shapes()
             .into_iter()
             .map(|(name, shape)| OwnArea {
@@ -298,10 +308,11 @@ fn placement_areas(
                 surface: shape.surface_type(),
                 attributes: shape.surface_attributes(),
             })
-            .collect()
+            .collect();
+        (areas, state.extent())
     };
     let resolved = match reader.footprints.get(&subject.guid) {
-        None if !subject.spatial.footprint => return Ok(Vec::new()),
+        None if !subject.spatial.footprint => return Ok((Vec::new(), 0.)),
         None => return fail("missing"),
         Some(ObjectFootprint::Unavailable) => return fail("unavailable"),
         Some(ObjectFootprint::Saved(state)) => footprints::load(state.clone()),
