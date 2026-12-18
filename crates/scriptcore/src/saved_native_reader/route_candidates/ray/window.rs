@@ -238,7 +238,9 @@ pub(super) enum Listing {
 /// or the tile under `home` without a model) and under each of its
 /// `areas` (lot-local outlines with their level offsets), on the levels
 /// from its own up to the highest offset. Its catalog may stretch it over
-/// further levels above, which OpenHood does not read.
+/// further levels above, which OpenHood does not read. TS3W also takes
+/// areas from a third source OpenHood does not read, so a tile next to
+/// the object's tiles may hold it too.
 pub(super) fn listing(
     tile: [i32; 2],
     level: i32,
@@ -287,9 +289,11 @@ pub(super) fn listing(
     let [x1, z1] = rects
         .iter()
         .fold([i32::MIN; 2], |m, r| [m[0].max(r[0][1]), m[1].max(r[1][1])]);
-    if !(x0..x1).contains(&tile[0]) || !(z0..z1).contains(&tile[1]) || level < levels[0] {
+    let inside =
+        |[x0, z0, x1, z1]: [i32; 4]| (x0..x1).contains(&tile[0]) && (z0..z1).contains(&tile[1]);
+    if !inside([x0 - 1, z0 - 1, x1 + 1, z1 + 1]) {
         Listing::Absent
-    } else if level > levels[1] {
+    } else if !inside([x0, z0, x1, z1]) || level < levels[0] || level > levels[1] {
         Listing::Doubtful
     } else {
         Listing::Listed
@@ -681,8 +685,13 @@ mod tests {
             |tile, level, areas: Vec<(Vec<Flat>, i8)>| listing(tile, level, home, model, areas);
         assert_eq!(list([4, 15], 0, vec![]), Listing::Listed);
         assert_eq!(list([3, 16], 0, vec![]), Listing::Listed);
-        assert_eq!(list([5, 15], 0, vec![]), Listing::Absent);
-        assert_eq!(list([4, 15], -1, vec![]), Listing::Absent);
+        // A tile beside its tiles may hold it through areas OpenHood does
+        // not read.
+        assert_eq!(list([5, 15], 0, vec![]), Listing::Doubtful);
+        assert_eq!(list([2, 14], 0, vec![]), Listing::Doubtful);
+        assert_eq!(list([4, 15], -1, vec![]), Listing::Doubtful);
+        assert_eq!(list([6, 15], 0, vec![]), Listing::Absent);
+        assert_eq!(list([4, 18], 0, vec![]), Listing::Absent);
         // The catalog may stretch it over the levels above.
         assert_eq!(list([4, 15], 1, vec![]), Listing::Doubtful);
         // Areas add their tiles and levels; one narrower than the inset
@@ -691,7 +700,7 @@ mod tests {
         assert_eq!(list([5, 17], 0, vec![(area.clone(), 0)]), Listing::Listed);
         assert_eq!(list([4, 16], 1, vec![(area.clone(), 1)]), Listing::Listed);
         assert_eq!(
-            list([5, 17], 0, vec![(vec![[5.0, 17.5], [5.02, 18.5]], 0)]),
+            list([6, 18], 0, vec![(vec![[5.0, 17.5], [5.02, 18.5]], 0)]),
             Listing::Absent
         );
         assert_eq!(
@@ -700,6 +709,6 @@ mod tests {
         );
         // Without a model the object lists the tile it stands on.
         assert_eq!(listing([4, 16], 0, home, None, vec![]), Listing::Listed);
-        assert_eq!(listing([3, 16], 0, home, None, vec![]), Listing::Absent);
+        assert_eq!(listing([2, 16], 0, home, None, vec![]), Listing::Absent);
     }
 }

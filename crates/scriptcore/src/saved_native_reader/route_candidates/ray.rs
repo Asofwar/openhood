@@ -315,6 +315,12 @@ impl<C: FnMut(Tgi) -> anyhow::Result<Option<u32>>> SightWorld for SceneSight<'_,
         let Some(spot) = scene.wall_spot(self.reader, hit.point).map_err(fail)? else {
             return Ok(None);
         };
+        // The line starts inside the wall. TS3W may not meet a wall from
+        // within, as it does not meet an index box; that is not analysed.
+        if hit.point == eye {
+            scene.refuse("wall at eye", spot.lot);
+            return Err(los::Unsupported);
+        }
         let Some(window) = scene
             .window_over(self.reader, &spot, &mut self.catalog)
             .map_err(fail)?
@@ -743,6 +749,14 @@ impl RouteScene {
         Ok(window)
     }
 
+    /// Whether the object's catalog product is already known to be no
+    /// window.
+    fn known_no_window(&self, reader: &Reader, owner: u64) -> bool {
+        catalog_key(reader, owner).map_or(true, |key| {
+            self.buildings.borrow().windows.get(&key) == Some(&false)
+        })
+    }
+
     /// Traces, once per object, an unplaced product whose catalog cannot be
     /// read and which is therefore taken to be no window.
     fn trace_unreadable(&self, guid: u64, error: &anyhow::Error) {
@@ -1010,15 +1024,20 @@ impl RouteScene {
                 objects.push((guid, window::Placement::Unplaced, window::Listing::Doubtful));
                 continue;
             };
-            if reader.ray_lot(guid) != Some(spot.lot)
-                || matches!(self.is_window(reader, guid, catalog), Ok(false))
+            if reader.ray_lot(guid) != Some(spot.lot) || self.known_no_window(reader, guid) {
+                continue;
+            }
+            // Only an object the tile may list has its catalog read, and an
+            // unreadable one refuses only then, in `tile_window`.
+            let listing = self.listing(reader, spot, guid, position, tile);
+            if listing == window::Listing::Absent
+                || matches!(self.window_product(reader, guid, catalog), Ok(false))
             {
                 continue;
             }
             let placement = self
                 .window_box(reader, spot, guid, position)
                 .map_or_else(window::Placement::Unbuildable, window::Placement::Box);
-            let listing = self.listing(reader, spot, guid, position, tile);
             objects.push((guid, placement, listing));
         }
         let is_window = |guid, placed| {
