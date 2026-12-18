@@ -3374,6 +3374,10 @@ mod tests {
         crate::saved_native_reader::set_object_position(target, [1474.665, 10.985173, 1516.25]);
         let eye = [1475.1061, 12.688, 1517.8026];
         assert_eq!(
+            crate::saved_native_reader::sight_answer(eye, target, true),
+            Err(Some(("window in wall", 0x3BCF_0050_4B67_0540)))
+        );
+        assert_eq!(
             crate::saved_native_reader::can_see_object(eye, target, true),
             0
         );

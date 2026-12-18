@@ -10,17 +10,19 @@ type Flat = [f32; 2];
 const LEVEL_SLACK: f32 = 0.075;
 /// Distance the new eye keeps from the wall plane, measured across it.
 const PAST_WALL: f32 = 0.2;
-/// OpenHood refuses when the lot terrain may decide the level, because it
-/// takes the lot terrain from the world height map.
+/// OpenHood takes the lot terrain from the world height map, so it accepts
+/// an upper level only this far above that terrain plus the slack.
 const TERRAIN_DOUBT: f32 = 0.5;
 /// Two walls closer to the point than this to each other leave the choice
 /// to the original's search order, which is not reproduced.
 const TIE: f32 = 1e-5;
 
 /// The level a lot-local point stands on: the highest level whose floor
-/// lies below the point plus [`LEVEL_SLACK`]. A level above the ground
-/// also needs the point above the terrain plus the slack. Without such a
-/// level the lowest one is taken.
+/// lies below the point plus [`LEVEL_SLACK`]; without one, the lowest.
+/// TS3W tests a level above the ground against the lot terrain only for
+/// some lots, which are not told apart. So an upper level is taken when the
+/// point is clearly above the terrain, and refused when the terrain could
+/// reject it.
 pub(super) fn point_level(
     [lowest, highest]: [i32; 2],
     y: f32,
@@ -36,12 +38,11 @@ pub(super) fn point_level(
             return Ok(level);
         }
         let terrain = terrain.ok_or("wall level")? + LEVEL_SLACK;
-        if (y - terrain).abs() < TERRAIN_DOUBT {
-            return Err("wall level");
-        }
-        if terrain < y {
-            return Ok(level);
-        }
+        return if y - terrain >= TERRAIN_DOUBT {
+            Ok(level)
+        } else {
+            Err("wall level")
+        };
     }
     Ok(lowest)
 }
@@ -142,6 +143,57 @@ pub(super) fn covers([low, high]: [Point; 2], [x, z]: Flat, y: f32) -> bool {
         && (low[2]..=high[2]).contains(&z)
 }
 
+/// Where a catalogued object of the lot stands for the window test.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Placement {
+    /// Its lot-local window box.
+    Box([Point; 2]),
+    /// It has a pose, but its box cannot be built, for this reason.
+    Unbuildable(&'static str),
+    /// It has no world pose and may stand anywhere.
+    Unplaced,
+}
+
+/// The window TS3W may test at a wall point: a catalog window whose box
+/// covers the point at the hit's height. Without one TS3W's test fails
+/// whatever the wall's tile lists. `is_window` answers for an object with
+/// a pose (`true`) or without one; its error is a refusal it has already
+/// recorded (`Err(None)`). A window whose box cannot be built refuses with
+/// its reason, and a window without a pose refuses unless a covering
+/// window is found first.
+pub(super) fn covering_window<E>(
+    point: Flat,
+    y: f32,
+    objects: impl IntoIterator<Item = (u64, Placement)>,
+    mut is_window: impl FnMut(u64, bool) -> Result<bool, E>,
+) -> Result<Option<u64>, Option<(&'static str, u64)>> {
+    let mut window = |guid, placed| is_window(guid, placed).map_err(|_| None);
+    let mut unplaced = None;
+    for (guid, placement) in objects {
+        match placement {
+            Placement::Box(placed) => {
+                if covers(placed, point, y) && window(guid, true)? {
+                    return Ok(Some(guid));
+                }
+            }
+            Placement::Unbuildable(reason) => {
+                if window(guid, true)? {
+                    return Err(Some((reason, guid)));
+                }
+            }
+            Placement::Unplaced => {
+                if window(guid, false)? {
+                    unplaced.get_or_insert(guid);
+                }
+            }
+        }
+    }
+    match unplaced {
+        Some(guid) => Err(Some(("window without pose", guid))),
+        None => Ok(None),
+    }
+}
+
 fn normalised(v: Point) -> (Point, f32) {
     let inverse = 1. / (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
     (v.map(|c| c * inverse), inverse)
@@ -197,8 +249,10 @@ mod tests {
         assert_eq!(level(2.93, Some(0.)), Ok(1));
         assert_eq!(level(7.2, Some(0.)), Ok(2));
         assert_eq!(level(-2., Some(0.)), Ok(0));
-        // Upper levels need the point above the terrain.
-        assert_eq!(level(3.5, Some(5.)), Ok(0));
+        // Upper levels need the point above the terrain; TS3W skips that
+        // test for some lots, so a floor the terrain rejects refuses.
+        assert_eq!(level(4.2, Some(0.)), Ok(1));
+        assert_eq!(level(3.5, Some(5.)), Err("wall level"));
         assert_eq!(level(3.5, Some(3.2)), Err("wall level"));
         assert_eq!(level(3.5, None), Err("wall level"));
         assert_eq!(
@@ -289,5 +343,51 @@ mod tests {
             eye_past(wall, [0., 1., 0.], [3., 1., 0.], [1., 1., 0.]),
             Err("window step")
         );
+    }
+
+    /// Objects 1–4 are windows, 9 is not, 5 has an unreadable catalog.
+    fn kind(guid: u64, _: bool) -> Result<bool, ()> {
+        match guid {
+            1..=4 => Ok(true),
+            5 => Err(()),
+            _ => Ok(false),
+        }
+    }
+
+    #[test]
+    fn only_a_covering_window_or_an_unknown_one_keeps_the_wall_open() {
+        let over = [[18., 0.8, 2.8], [19.9, 2.6, 3.2]];
+        let beside = [[20., 0.8, 2.8], [21.9, 2.6, 3.2]];
+        let decide =
+            |objects: Vec<(u64, Placement)>| covering_window([18.5, 3.], 1.5, objects, kind);
+        // A window beside the point and a chair over it leave the wall closed.
+        assert_eq!(
+            decide(vec![(1, Placement::Box(beside)), (9, Placement::Box(over))]),
+            Ok(None)
+        );
+        assert_eq!(decide(vec![(2, Placement::Box(over))]), Ok(Some(2)));
+        // A window whose box cannot be built may cover the point.
+        assert_eq!(
+            decide(vec![
+                (9, Placement::Unbuildable("window bounds")),
+                (3, Placement::Unbuildable("window pose"))
+            ]),
+            Err(Some(("window pose", 3)))
+        );
+        // A window without a pose may stand anywhere, but a covering one
+        // is reported first.
+        assert_eq!(
+            decide(vec![(4, Placement::Unplaced), (1, Placement::Box(beside))]),
+            Err(Some(("window without pose", 4)))
+        );
+        assert_eq!(
+            decide(vec![(4, Placement::Unplaced), (2, Placement::Box(over))]),
+            Ok(Some(2))
+        );
+        assert_eq!(decide(vec![(9, Placement::Unplaced)]), Ok(None));
+        // An unreadable catalog over the point refuses through the lookup;
+        // away from it the catalog is not read.
+        assert_eq!(decide(vec![(5, Placement::Box(beside))]), Ok(None));
+        assert_eq!(decide(vec![(5, Placement::Box(over))]), Err(None));
     }
 }

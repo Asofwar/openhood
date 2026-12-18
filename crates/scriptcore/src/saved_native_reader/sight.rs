@@ -682,6 +682,38 @@ pub(super) mod bridge {
         })
     }
 
+    /// The answer of one sight query, or why it was refused and the object
+    /// or lot the refusal concerns.
+    fn answer(
+        reader: &mut Reader,
+        eye: [f32; 3],
+        target: u64,
+        pass_through: bool,
+    ) -> Result<bool, Option<(&'static str, u64)>> {
+        if !eye.into_iter().all(f32::is_finite) {
+            return Err(Some(("non-finite eye", 0)));
+        }
+        with_query_cache(reader, |cache| {
+            let scene = cache.sight_scene(reader, false);
+            scene
+                .sees(reader, eye, target, pass_through)
+                .map_err(|_| scene.refusal())
+        })
+    }
+
+    /// [`can_see_object`] without recording a refusal: the answer or the
+    /// refusal itself.
+    #[cfg(test)]
+    pub(crate) fn sight_answer(
+        eye: [f32; 3],
+        target: u64,
+        pass_through: bool,
+    ) -> Result<bool, Option<(&'static str, u64)>> {
+        let mut readers = READERS.lock().map_err(|_| None)?;
+        let reader = readers.active.as_mut().ok_or(None)?;
+        answer(reader, eye, target, pass_through)
+    }
+
     /// `World_CanSeeObjectImpl` tests visibility from `eye` to the target
     /// object. `pass_through` lets windows pass the line.
     pub(crate) fn can_see_object(eye: [f32; 3], target: u64, pass_through: bool) -> i8 {
@@ -691,17 +723,7 @@ pub(super) mod bridge {
         let Some(reader) = readers.active.as_mut() else {
             return 0;
         };
-        let answer = if eye.into_iter().all(f32::is_finite) {
-            with_query_cache(reader, |cache| {
-                let scene = cache.sight_scene(reader, false);
-                scene
-                    .sees(reader, eye, target, pass_through)
-                    .map_err(|_| scene.refusal())
-            })
-        } else {
-            Err(Some(("non-finite eye", 0)))
-        };
-        match answer {
+        match answer(reader, eye, target, pass_through) {
             Ok(seen) => i8::from(seen),
             Err(refusal) => {
                 refused_sight(
@@ -716,13 +738,13 @@ pub(super) mod bridge {
     }
 }
 
-#[cfg(all(native_stubs, test))]
-pub(crate) use bridge::seed_bone_reach;
 #[cfg(native_stubs)]
 pub(crate) use bridge::{
     can_see_object, chain_gap, model_box_record, sim_record, tree_record, unshaped_in_range,
     unshaped_reach,
 };
+#[cfg(all(native_stubs, test))]
+pub(crate) use bridge::{seed_bone_reach, sight_answer};
 
 #[cfg(test)]
 mod tests {

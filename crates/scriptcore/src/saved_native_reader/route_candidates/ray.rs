@@ -897,10 +897,14 @@ impl RouteScene {
     }
 
     /// A catalog window of the spot's lot whose box covers the wall point
-    /// at the hit's height. Any such window may be the one TS3W tests, so it
-    /// is returned for a refusal; without one TS3W's test fails whatever
-    /// the tile lists. A window whose box cannot be built refuses, and so
-    /// does a readable window without a pose, which may stand anywhere.
+    /// at the hit's height, as [`window::covering_window`] decides. Any
+    /// such window may be the one TS3W tests, so it is returned for a
+    /// refusal.
+    ///
+    /// TS3W takes the objects listed in the wall's tile of the lot, and how
+    /// the lot fills those lists is not analysed. OpenHood takes every
+    /// object whose Location lot is the spot's lot, assuming a tile lists
+    /// only objects of its own lot.
     fn window_over(
         &self,
         reader: &Reader,
@@ -908,42 +912,38 @@ impl RouteScene {
         catalog: &mut impl FnMut(Tgi) -> anyhow::Result<Option<u32>>,
     ) -> Result<Option<u64>, Unsupported> {
         let point = window::wall_point(spot.ends, [spot.hit[0], spot.hit[2]]);
-        let mut unplaced = None;
-        for &(guid, position) in self.catalogued(reader) {
-            let Some(position) = position else {
-                // Only a readable window without a pose may stand here; an
-                // unreadable product anywhere else must not refuse every wall.
-                // Risk: if it is an unplaced window, the wall reads as closed.
-                match self.window_product(reader, guid, catalog) {
-                    Ok(true) => {
-                        unplaced.get_or_insert(guid);
-                    }
-                    Ok(false) => {}
-                    Err(error) => self.trace_unreadable(guid, &error),
-                }
-                continue;
-            };
-            if reader.ray_lot(guid) != Some(spot.lot) {
-                continue;
+        let objects =
+            self.catalogued(reader)
+                .iter()
+                .filter_map(|&(guid, position)| match position {
+                    None => Some((guid, window::Placement::Unplaced)),
+                    Some(_) if reader.ray_lot(guid) != Some(spot.lot) => None,
+                    Some(position) => Some((
+                        guid,
+                        self.window_box(reader, spot, guid, position)
+                            .map_or_else(window::Placement::Unbuildable, window::Placement::Box),
+                    )),
+                });
+        let is_window = |guid, placed| {
+            if placed {
+                return self.is_window(reader, guid, catalog);
             }
-            match self.window_box(reader, spot, guid, position) {
-                Ok(placed) if !window::covers(placed, point, spot.hit[1]) => continue,
-                Ok(_) => {}
-                Err(reason) => {
-                    if self.is_window(reader, guid, catalog)? {
-                        return Err(self.refuse(reason, guid));
-                    }
-                    continue;
-                }
+            // Only a readable window without a pose may stand here; an
+            // unreadable product anywhere else must not refuse every wall.
+            // Risk: if it is an unplaced window, the wall reads as closed.
+            Ok(self
+                .window_product(reader, guid, catalog)
+                .unwrap_or_else(|error| {
+                    self.trace_unreadable(guid, &error);
+                    false
+                }))
+        };
+        window::covering_window(point, spot.hit[1], objects, is_window).map_err(|refusal| {
+            match refusal {
+                Some((reason, guid)) => self.refuse(reason, guid),
+                None => Unsupported,
             }
-            if self.is_window(reader, guid, catalog)? {
-                return Ok(Some(guid));
-            }
-        }
-        match unplaced {
-            Some(guid) => Err(self.refuse("window without pose", guid)),
-            None => Ok(None),
-        }
+        })
     }
 
     pub(crate) fn first_hit(
