@@ -457,7 +457,7 @@ fn effect_children(reader: &Reader, subject: &NativeObjectState) -> Result<Vec<u
         .collect()
 }
 
-fn ordinary_subject(subject: &NativeObjectState, level: i32) -> Result<(), Unsupported> {
+pub(super) fn ordinary_subject(subject: &NativeObjectState, level: i32) -> Result<(), Unsupported> {
     let fail = |reason: &str| {
         refuse("subject_catalog", || {
             format!("object={:016X} level={level} reason={reason}", subject.guid)
@@ -479,8 +479,26 @@ fn ordinary_subject(subject: &NativeObjectState, level: i32) -> Result<(), Unsup
     let ordinary = if subject.spatial.sim {
         profile.object_flags == 2 && matches!(profile.movement_flags, 0 | 0x1c)
     } else {
-        if !subject.spatial.model || subject.spatial.steering || subject.spatial.effect {
-            return fail("components");
+        // The lot test reads Steering only to waive the building zone check
+        // for a non-Sim, so a steered model follows the model rules below.
+        // Placement without a model, or of an effect, is not analysed.
+        let unanalysed = if !subject.spatial.model {
+            Some("no_model")
+        } else if subject.spatial.effect {
+            Some("effect")
+        } else {
+            None
+        };
+        if let Some(reason) = unanalysed {
+            return refuse("subject_catalog", || {
+                format!(
+                    "object={:016X} level={level} objd={:016X} reason={reason} steering={}/{}",
+                    subject.guid,
+                    key.instance,
+                    subject.spatial.steering,
+                    subject.spatial.steering_kind
+                )
+            });
         }
         // On the ground floor the same catalog conditions apply as for
         // objects placed along lot edges. Movement flags do not create an

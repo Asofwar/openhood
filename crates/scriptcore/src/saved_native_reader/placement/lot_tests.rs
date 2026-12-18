@@ -840,6 +840,55 @@ fn ground_floor_catalog_rules_do_not_leak_to_another_storey() {
 }
 
 #[test]
+fn a_steered_model_follows_the_ordinary_model_rules() {
+    with_lot(|_| {
+        let readers = READERS.lock().unwrap();
+        let reader = readers.active.as_ref().unwrap();
+        let sim = reader
+            .world
+            .handle_for_guid(7)
+            .and_then(|h| reader.world.get(h))
+            .unwrap();
+        let object = |catalog, spatial| NativeObjectState {
+            guid: 40,
+            catalog: Some(catalog),
+            spatial,
+            ..sim.clone()
+        };
+        let steered = NativeSpatialComponents {
+            model: true,
+            steering: true,
+            steering_kind: 2,
+            ..Default::default()
+        };
+        let check = |catalog, spatial, level| {
+            crate::saved_native_reader::placement::subject::ordinary_subject(
+                &object(catalog, spatial),
+                level,
+            )
+        };
+        // The lot test reads Steering only to waive the building zone check.
+        assert_eq!(check(FREE_MODEL, steered, 1), Ok(()));
+        assert_eq!(check(MOVABLE_MODEL, steered, 0), Ok(()));
+        assert_eq!(check(MOVABLE_MODEL, steered, 1), Err(Unsupported));
+        // A subject without a model, or an effect, stays an exact refusal.
+        let unanalysed = [
+            NativeSpatialComponents {
+                model: false,
+                ..steered
+            },
+            NativeSpatialComponents {
+                effect: true,
+                ..steered
+            },
+        ];
+        for spatial in unanalysed {
+            assert_eq!(check(FREE_MODEL, spatial, 0), Err(Unsupported));
+        }
+    });
+}
+
+#[test]
 fn a_room_of_definition_three_is_not_enough_for_a_platform() {
     with_lot(|_| {
         for point in [[0.5, 5., 0.5], [6., 5., 4.], [7., 5., 4.]] {
