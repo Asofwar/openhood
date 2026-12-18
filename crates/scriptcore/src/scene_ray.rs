@@ -242,6 +242,9 @@ pub(crate) struct WallBox {
     /// The level the wall stands on; levels above the lot's shown one are
     /// switched off.
     pub(crate) level: i32,
+    /// Whether `top` is the wall's own top rather than a stand-in for a
+    /// roof OpenHood does not restore.
+    pub(crate) exact_top: bool,
 }
 
 /// The walls of one lot and where the lot lies in the world.
@@ -288,16 +291,22 @@ pub(crate) struct WallDoubt;
 
 /// How far a start may lie from a wall face, or a segment's unit direction
 /// from the slab across the wall's length, before OpenHood's frame and
-/// TS3W's rounding could disagree.
-const WALL_START_DOUBT: f32 = 1e-4;
+/// TS3W's rounding could disagree. World coordinates run to about 2000 m,
+/// where a single-precision step is about 1e-4 m.
+const WALL_START_DOUBT: f32 = 1e-3;
 const WALL_ACROSS_DOUBT: f32 = 1e-5;
+/// The distance at which TS3W's box meets a segment with no run along the
+/// wall: the initial near bound of its slab test.
+const WALL_AT_ONCE: f32 = 1e-10;
 
 /// Where the segment first enters a wall of any lot, as [`wall_hit`]
 /// finds it, but with the walls TS3W's spatial index keeps: a wall box the
-/// segment starts in has its entry behind the start and is not met. Only a
-/// segment straight across the wall's length leaves the first slab unset;
-/// then the box is met at once. That case and a start on a face are
-/// doubtful.
+/// segment starts in has its entry behind the start and is not met. A
+/// segment with no run along the wall (walls turn only about the vertical,
+/// so a vertical one has none in both frames) leaves the first slab unset,
+/// and the box is met at once. A run along the wall too small to tell from
+/// rounding, a start near a face, and a start over the wall's plan whose
+/// top is not restored are doubtful.
 pub(crate) fn index_wall_hit<'a>(
     start: [f32; 3],
     end: [f32; 3],
@@ -317,20 +326,30 @@ pub(crate) fn index_wall_hit<'a>(
             let Some((origin, direction, half)) = box_frame(from, to, wall) else {
                 continue;
             };
-            let depth = (0..3)
-                .map(|axis| half[axis] - origin[axis].abs())
-                .fold(f32::INFINITY, f32::min);
-            if depth.abs() <= WALL_START_DOUBT {
+            let depth = |axes: &[usize]| {
+                axes.iter()
+                    .map(|&axis| half[axis] - origin[axis].abs())
+                    .fold(f32::INFINITY, f32::min)
+            };
+            let plan = depth(&[0, 2]);
+            let start = depth(&[0, 1, 2]);
+            let rough = !wall.exact_top && plan > -WALL_START_DOUBT && origin[1] > -half[1];
+            if start.abs() <= WALL_START_DOUBT || rough {
                 return Err(WallDoubt);
             }
-            if depth > 0. {
+            let hit = if start > 0. {
                 let length = direction.iter().map(|d| d * d).sum::<f32>().sqrt();
-                if length > 0. && direction[0].abs() / length <= WALL_ACROSS_DOUBT {
+                if direction[0] == 0. && length > 0. {
+                    Some(WALL_AT_ONCE / length)
+                } else if length > 0. && direction[0].abs() / length <= WALL_ACROSS_DOUBT {
                     return Err(WallDoubt);
+                } else {
+                    None
                 }
-                continue;
-            }
-            if let Some(t) = box_hit(from, to, wall) {
+            } else {
+                box_hit(from, to, wall)
+            };
+            if let Some(t) = hit {
                 if nearest.is_none_or_greater(t) {
                     nearest = Some(t);
                 }
@@ -663,6 +682,7 @@ mod tests {
             bottom: 0.,
             top: 3.,
             level: 0,
+            exact_top: true,
         };
         let lot = WallLot {
             frame: ([0.; 3], 0.),
@@ -689,6 +709,7 @@ mod tests {
             bottom: 0.,
             top: 3.,
             level: 0,
+            exact_top: true,
         };
         let lot = WallLot {
             frame: ([0.; 3], 0.),
@@ -713,17 +734,42 @@ mod tests {
             index_wall_hit([0.01, 2., 0.], [0.02, 0., 0.3], [&lot]),
             Ok(None)
         );
-        // Across the wall's length the first slab leaves the bounds unset,
-        // and the box is met at once.
+        // With no run along the wall the first slab leaves the bounds
+        // unset, and the box is met at once: straight up or across.
+        for end in [[0.01, 30., 0.], [1., 1., 0.]] {
+            let t = index_wall_hit([0.01, 1., 0.], end, [&lot])
+                .unwrap()
+                .unwrap();
+            assert!(t > 0. && t < 1e-9);
+        }
+        // A run along the wall too small to tell from rounding is doubtful.
         assert_eq!(
-            index_wall_hit([0.01, 1., 0.], [1., 1., 0.], [&lot]),
+            index_wall_hit([0.01, 1., 0.], [1., 1., 1e-6], [&lot]),
             Err(WallDoubt)
         );
-        // On a face the entry may round either way.
-        assert_eq!(
-            index_wall_hit([-0.075, 1., 0.], [1., 1., 0.3], [&lot]),
-            Err(WallDoubt)
-        );
+        // Near a face the entry may round either way.
+        for start in [[-0.075, 1., 0.], [-0.0755, 1., 0.], [0.01, 2.9995, 0.]] {
+            assert_eq!(index_wall_hit(start, [1., 1., 0.3], [&lot]), Err(WallDoubt));
+        }
+        // Over the wall's plan, a top that is not restored may hold the
+        // start; elsewhere it does not matter.
+        let rough = WallBox {
+            exact_top: false,
+            ..wall
+        };
+        let rough = WallLot {
+            walls: &[rough],
+            ..lot
+        };
+        for start in [[0.01, 2., 0.], [0.01, 3.5, 0.]] {
+            assert_eq!(
+                index_wall_hit(start, [1., 1., 0.3], [&rough]),
+                Err(WallDoubt)
+            );
+        }
+        assert!(index_wall_hit([-1., 1., 0.], [1., 1., 0.], [&rough])
+            .unwrap()
+            .is_some());
     }
 
     #[test]
@@ -734,6 +780,7 @@ mod tests {
             bottom: 0.,
             top: 3.,
             level: 1,
+            exact_top: true,
         };
         let hidden = WallLot {
             frame: ([0.; 3], 0.),

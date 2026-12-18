@@ -72,14 +72,15 @@ pub(crate) fn extended_floor(
     Some(sample(nearest)? + STOREY * (level - nearest) as f32)
 }
 
-/// The top of a wall at one point from its height rule; `None` for rules
-/// that give no wall.
+/// The top of a wall at one point from its height rule, and whether it is
+/// the rule's own top rather than the next floor standing in for a roof
+/// that is not restored; `None` for rules that give no wall.
 pub(crate) fn wall_top(
     mode: u32,
     floors: &impl WallFloors,
     level: i32,
     point: [f32; 2],
-) -> Option<f32> {
+) -> Option<(f32, bool)> {
     let floor = floors.floor(level, point)?;
     let next = || floors.floor(level + 1, point);
     let top = match mode {
@@ -88,14 +89,14 @@ pub(crate) fn wall_top(
         2 => match floors.roof(level, point) {
             Roof::At(roof) => (roof - UNDER_ROOF).max(floor),
             Roof::None => floor + ROOFLESS,
-            Roof::Unresolved => next()?,
+            Roof::Unresolved => return Some((next()? - TOP_MARGIN, false)),
         },
-        4 => return Some(next()? - BEAM),
+        4 => return Some((next()? - BEAM, true)),
         5 => floor + 2. * STOREY,
         7 => floor + 1.,
         _ => return None,
     };
-    Some(top - TOP_MARGIN)
+    Some((top - TOP_MARGIN, true))
 }
 
 /// The box of a wall edge; `None` when its rule gives no height or the top
@@ -105,11 +106,13 @@ pub(crate) fn wall_box(segment: WallSegment, floors: &impl WallFloors) -> Option
     let [la, lb] = segment.levels;
     let bottom = floors.floor(la, a)?.min(floors.floor(lb, b)?);
     let middle = [(a[0] + b[0]) / 2., (a[1] + b[1]) / 2.];
-    let top = [(la, a), (lb, b), (la, middle)]
+    let tops = [(la, a), (lb, b), (la, middle)]
         .into_iter()
         .map(|(level, point)| wall_top(segment.mode, floors, level, point))
-        .collect::<Option<Vec<_>>>()?
-        .into_iter()
+        .collect::<Option<Vec<_>>>()?;
+    let top = tops
+        .iter()
+        .map(|&(top, _)| top)
         .fold(f32::NEG_INFINITY, f32::max);
     (top > bottom).then_some(WallBox {
         a,
@@ -117,6 +120,7 @@ pub(crate) fn wall_box(segment: WallSegment, floors: &impl WallFloors) -> Option
         bottom,
         top,
         level: la,
+        exact_top: tops.iter().all(|&(_, exact)| exact),
     })
 }
 

@@ -212,6 +212,7 @@ mod tests {
             bottom: 0.,
             top: 3.,
             level: 0,
+            exact_top: true,
         };
         let ends = endpoints(&Deck, &wall, [0.5, 2., 0.075]).unwrap();
         assert_eq!(ends, [[0., 0., 0.], [1., 0.1, 0.]]);

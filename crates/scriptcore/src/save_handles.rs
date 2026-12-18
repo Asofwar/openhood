@@ -3419,6 +3419,12 @@ mod tests {
             crate::saved_native_reader::sight_answer(eye, sim, true),
             Ok(false)
         );
+        assert_eq!(
+            crate::saved_native_reader::can_see_object(eye, sim, true),
+            0
+        );
+        let unsupported = staged.reader.unsupported_calls()?;
+        assert_eq!(unsupported.get("World_CanSeeObjectImpl"), None);
         Ok(())
     }
 
