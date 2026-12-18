@@ -244,10 +244,11 @@ pub(super) fn detach(reader: &mut Reader, id: u64) {
     }
 }
 
+/// A failed traversal is refused and completed for its own actor only; the
+/// dispatch pass goes on. `false` means the reader lock was lost.
 pub(super) fn advance(seconds: f32) -> bool {
     let mut finished = Vec::new();
     let mut lost = false;
-    let mut valid = true;
     {
         let Ok(mut readers) = READERS.lock() else {
             return false;
@@ -281,7 +282,6 @@ pub(super) fn advance(seconds: f32) -> bool {
                 continue;
             }
             if update.is_err() {
-                valid = false;
                 fail(reader, id, "stairs-step");
                 crate::saved_native_reader::record_unimplemented_in(
                     reader,
@@ -302,7 +302,6 @@ pub(super) fn advance(seconds: f32) -> bool {
             .get()
             .is_some_and(|notify| notify(stairs, actor, u8::from(success)) == 1)
         {
-            valid = false;
             if let Ok(mut readers) = READERS.lock() {
                 if let Some(reader) = readers.active.as_mut() {
                     fail(reader, actor, "stairs-completed");
@@ -314,7 +313,7 @@ pub(super) fn advance(seconds: f32) -> bool {
             }
         }
     }
-    valid
+    true
 }
 
 fn fail(reader: &Reader, id: u64, stage: &str) {

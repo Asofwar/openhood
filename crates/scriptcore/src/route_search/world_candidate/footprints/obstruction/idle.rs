@@ -2,7 +2,7 @@
 use super::{SavedSearchWorld, Unsupported};
 use crate::route_search::goal_slot::object_matrix;
 use crate::route_search::planner::world_grid::point_inside;
-use crate::saved_native_reader::steering_sides;
+use crate::saved_native_reader::{mark_unsized_agent, steering_sides};
 
 impl SavedSearchWorld<'_> {
     pub(crate) fn idle_agent(
@@ -52,7 +52,10 @@ impl SavedSearchWorld<'_> {
                 source.map(|(_, position)| position),
                 pose.position,
                 pose.rotation,
-                steering_sides(guid).inspect_err(|_| trace_failure(guid, "sides"))?,
+                steering_sides(guid).inspect_err(|_| {
+                    trace_failure(guid, "sides");
+                    mark_unsized_agent(guid);
+                })?,
             ) {
                 return Ok(guid);
             }

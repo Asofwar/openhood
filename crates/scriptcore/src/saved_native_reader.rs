@@ -5690,7 +5690,7 @@ pub(crate) fn set_saved_sim_flags(flags: HashMap<u64, Option<u32>>) {
 /// A Sim created during play reads its flags from the outfit it was built
 /// with, like a saved Sim; `None` is a Sim without an outfit.
 #[cfg(native_stubs)]
-fn set_sim_flags(guid: u64, flags: Option<u32>) {
+pub(crate) fn set_sim_flags(guid: u64, flags: Option<u32>) {
     forget_sim_flags(guid);
     if let Ok(mut saved) = SAVED_SIM_FLAGS.lock() {
         saved.get_or_insert_with(HashMap::new).insert(guid, flags);
@@ -5708,7 +5708,7 @@ fn set_outfitless_sim_flags(guid: u64, steering: Option<u32>) {
 }
 
 #[cfg(native_stubs)]
-fn forget_sim_flags(guid: u64) {
+pub(crate) fn forget_sim_flags(guid: u64) {
     RIG_STEERING_FLAGS
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -5751,6 +5751,24 @@ fn outfit_sim_flags(guid: u64) -> Result<u32, crate::route_plan::Unsupported> {
         .as_ref()
         .and_then(|all| all.get(&guid).copied().flatten())
         .unwrap_or_default())
+}
+
+#[cfg(native_stubs)]
+thread_local! {
+    static UNSIZED_AGENT: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Remember the idle agent whose size failed a point check on this thread,
+/// so the refused follower step can name it.
+#[cfg(native_stubs)]
+pub(crate) fn mark_unsized_agent(guid: u64) {
+    UNSIZED_AGENT.with(|agent| agent.set(Some(guid)));
+}
+
+/// The agent recorded by [`mark_unsized_agent`]; taking it clears it.
+#[cfg(native_stubs)]
+pub(crate) fn take_unsized_agent() -> Option<u64> {
+    UNSIZED_AGENT.with(std::cell::Cell::take)
 }
 
 /// Humans and agents without an outfit use a fixed distance check.

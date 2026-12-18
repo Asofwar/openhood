@@ -560,3 +560,88 @@ fn destroying_an_object_forgets_its_follower_stairs_and_clock() -> anyhow::Resul
     assert_eq!(left, [0; 3]);
     Ok(())
 }
+
+#[test]
+fn a_failing_follower_is_refused_once_and_the_others_still_move() -> anyhow::Result<()> {
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (moving, broken) = (216, 217);
+    let origin = [1000., 0., 0.];
+    let world =
+        NativeObjects::from_saved([walker(moving, origin), walker(broken, [1003., 0., 0.])])?;
+    let route = bicycle_route(moving);
+    let SavedPayload::Route(payload) = &route else {
+        unreachable!()
+    };
+    let paths = {
+        let mut payload = payload.borrow_mut();
+        let (plan, _) = payload.prepare_start([0; 16]);
+        plan.active = true;
+        plan.following = Some(0);
+        Arc::clone(&plan.subpaths)
+    };
+    let routing = crate::saved_world_routing::routing_fixture(7, false);
+    // The broken follower names a payload slot that holds no route.
+    let _mount = SavedNativeReader::mount(
+        world,
+        [],
+        vec![Some(route), None],
+        99,
+        vec![],
+        Default::default(),
+        Some(routing),
+    )?;
+    {
+        let mut readers = READERS.lock().unwrap();
+        let r = readers.active.as_mut().unwrap();
+        r.camera_visibility.test_view();
+        for (guid, slot) in [(moving, 0), (broken, 1)] {
+            r.components.insert(
+                guid,
+                SavedComponents::created_sim(
+                    oh_dbpf::Tgi {
+                        type_id: 0,
+                        group: 0,
+                        instance: 1,
+                    },
+                    true,
+                ),
+            );
+            r.routes.followers.insert(
+                guid,
+                Follower {
+                    slot,
+                    run: 1,
+                    motion: Motion::synthetic(3),
+                    segments: Segments::new(false, None),
+                    paths: Arc::clone(&paths),
+                    index: 0,
+                    body: Body::Animated,
+                    animation: Timeline::test_animation(3),
+                    flags: 3,
+                    options: 0,
+                    stop: Default::default(),
+                },
+            );
+        }
+    }
+    camera::set_position_and_target([1000., 0., -10.], origin);
+    let position = || {
+        let readers = READERS.lock().unwrap();
+        transform(readers.active.as_ref().unwrap(), moving)
+            .unwrap()
+            .position
+    };
+    let start = position();
+    assert!(advance_with(1, 0.125, &mut |_| Ok(())));
+    let first = position();
+    assert!(advance_with(2, 0.125, &mut |_| Ok(())));
+    assert!(first[2] > start[2] && position()[2] > first[2]);
+    let readers = READERS.lock().unwrap();
+    let r = readers.active.as_ref().unwrap();
+    // The refused follower stays queued for the next frame.
+    assert_eq!(r.routes.followers[&broken].run, 1);
+    assert_eq!(r.unimplemented.get("Route_AdvanceFollowingRoute"), Some(&1));
+    Ok(())
+}

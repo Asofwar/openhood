@@ -160,6 +160,25 @@ fn idle_agents_use_reverse_registration_order_and_only_the_main_ignore_list() {
 
 #[cfg(native_stubs)]
 #[test]
+fn an_idle_agent_without_a_known_body_fails_the_check_and_is_named() {
+    use crate::route_search::world::tests::object;
+    use crate::saved_native_reader::{set_unread_sim_flags, take_unsized_agent};
+    const AGENT: u64 = 0xF000_0000_0032_6720;
+    let mut agent = object(AGENT, HERE, Some(0));
+    agent.spatial.steering = true;
+    agent.spatial.steering_kind = 1;
+    let objects = NativeObjects::from_saved([agent]).unwrap();
+    let package = lot_package(0., [0, 0]);
+    let world = SavedSearchWorld::new(&objects, &package, [0x77], None, &|_, _| Some(0.)).unwrap();
+    set_unread_sim_flags(AGENT);
+    let _ = take_unsized_agent();
+    assert!(world.idle_agent(HERE, &[], None, |_| false).is_err());
+    assert_eq!(take_unsized_agent(), Some(AGENT));
+    assert_eq!(take_unsized_agent(), None);
+}
+
+#[cfg(native_stubs)]
+#[test]
 fn the_idle_agent_boundary_uses_the_scaled_quaternion_products() {
     use crate::route_search::world::tests::object;
     let mut agent = object(3, [0.; 3], Some(0));
