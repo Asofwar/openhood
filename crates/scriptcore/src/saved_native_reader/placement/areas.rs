@@ -25,7 +25,8 @@ use crate::{
     },
     special_lot_placement::CatalogPlacement,
 };
-use oh_formats::{objd, types};
+use oh_dbpf::Package;
+use oh_formats::{lot, objd, types};
 
 /// Surface masks with established sector rules.
 const GROUND: u32 = 0x3;
@@ -352,6 +353,8 @@ impl OwnAreas {
                 Some(false) => {
                     verdict.fail(Some((0xe8, 0)), "area_stairs", || detail("no model bounds"))
                 }
+                // Without flights neither stair test can meet anything.
+                Some(true) if !lot_has_stairs(world.package(), test.lot)? => {}
                 _ => verdict.unknown("area_stairs", || detail("stair flights")),
             }
         }
@@ -607,6 +610,22 @@ fn corner_clearance(
     Ok(true)
 }
 
+/// Whether the lot keeps any modular stair flight. The original tests
+/// the area against the lot's flight table, which this resource saves.
+fn lot_has_stairs(package: &Package, lot: u64) -> Result<bool, Unsupported> {
+    let key = oh_dbpf::Tgi {
+        type_id: lot::MODULAR_STAIRS_TYPE,
+        group: 0,
+        instance: lot,
+    };
+    let Some(entry) = package.entries().iter().find(|entry| entry.tgi == key) else {
+        return Ok(false);
+    };
+    let bytes = package.read(entry).map_err(|_| Unsupported)?;
+    let flights = lot::parse_modular_stairs(&bytes).map_err(|_| Unsupported)?;
+    Ok(!flights.is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -685,6 +704,43 @@ mod tests {
         assert_eq!(corner_clearance(&at(-1, 2), 4., floors), Ok(false));
         assert_eq!(corner_clearance(&at(-2, 2), 0., floors), Ok(true));
         assert_eq!(corner_clearance(&at(-2, 2), 3.5, floors), Ok(false));
+    }
+
+    #[test]
+    fn a_lot_without_saved_flights_has_no_stairs() {
+        use oh_dbpf::PackageWriter;
+        let package = |stairs: Option<Vec<u8>>| {
+            let mut writer = PackageWriter::new();
+            if let Some(bytes) = stairs {
+                let key = oh_dbpf::Tgi {
+                    type_id: lot::MODULAR_STAIRS_TYPE,
+                    group: 0,
+                    instance: 0x49,
+                };
+                writer.add(key, &bytes, false).unwrap();
+            }
+            Package::from_bytes(writer.finish().unwrap()).unwrap()
+        };
+        let words =
+            |values: &[u32]| -> Vec<u8> { values.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        // An emptied table keeps its header: version, flights, railings.
+        assert_eq!(lot_has_stairs(&package(None), 0x49), Ok(false));
+        assert_eq!(
+            lot_has_stairs(&package(Some(words(&[6, 0, 0]))), 0x49),
+            Ok(false)
+        );
+        let mut flight = words(&[6, 1, 42]);
+        flight.extend([7u16, 3, 5, 9].into_iter().flat_map(u16::to_le_bytes));
+        flight.extend(123u64.to_le_bytes());
+        flight.extend(4u32.to_le_bytes());
+        flight.extend([0; 24]);
+        flight.extend(0u32.to_le_bytes());
+        flight.extend(0u32.to_le_bytes());
+        assert_eq!(lot_has_stairs(&package(Some(flight)), 0x49), Ok(true));
+        assert_eq!(
+            lot_has_stairs(&package(Some(words(&[9]))), 0x49),
+            Err(Unsupported)
+        );
     }
 
     #[test]
