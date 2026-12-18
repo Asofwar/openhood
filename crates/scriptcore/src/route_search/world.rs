@@ -83,8 +83,10 @@ impl SearchCache {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(edited) = edited.as_ref().filter(|e| e.revisions == revisions) {
+            crate::native_profile::tally("cache.edited.hit");
             return Some(Arc::clone(&edited.portals));
         }
+        crate::native_profile::tally("cache.edited.miss");
         let mut portals = Arc::clone(&data.portals);
         super::geometry::apply_updates(&mut portals, routing);
         *edited = Some(EditedPortals {
@@ -878,17 +880,37 @@ pub(super) mod tests {
     #[cfg(native_stubs)]
     #[test]
     fn searches_share_the_edited_lot_tables_until_a_shape_edit() {
-        let package = lot_package(0.0, [0; 2]);
-        let cache = SearchCache::of_lots(&package, [0x77]);
+        use crate::route_search::geometry::tests::{changes::object_lot, Fixture};
+        let mut lot = Fixture::default().lot();
+        lot.geometry = Some(object_lot());
+        let base: Arc<[(u64, LotPortals)]> = vec![(0x77, lot)].into();
+        let cache = SearchCache(OnceLock::from(Some(SavedLots {
+            portals: Arc::clone(&base),
+            ..SavedLots::empty()
+        })));
         let mut routing = crate::saved_world_routing::routing_fixture(1, false);
+        let fresh = |routing: &crate::saved_world_routing::SavedWorldRouting| {
+            let mut portals = Arc::clone(&base);
+            super::super::geometry::apply_updates(&mut portals, routing);
+            portals
+        };
         let first = cache.edited_portals(&routing).unwrap();
+        assert_eq!(first, fresh(&routing));
         assert!(Arc::ptr_eq(
             &first,
             &cache.edited_portals(&routing).unwrap()
         ));
-        routing.set_footprint_registration(0x55, false);
+        // Owner 102 has the object shape and its proxy on lot 0x77.
+        routing.set_footprint_registration(102, false);
         let edited = cache.edited_portals(&routing).unwrap();
-        assert!(!Arc::ptr_eq(&first, &edited));
+        assert_ne!(edited, first);
+        assert_eq!(edited, fresh(&routing));
+        assert!(Arc::ptr_eq(
+            &edited,
+            &cache.edited_portals(&routing).unwrap()
+        ));
+        // A repeated edit changes nothing and keeps the shared copy.
+        routing.set_footprint_registration(102, false);
         assert!(Arc::ptr_eq(
             &edited,
             &cache.edited_portals(&routing).unwrap()

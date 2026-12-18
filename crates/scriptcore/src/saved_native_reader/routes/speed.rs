@@ -37,8 +37,6 @@ pub(crate) fn plan_saved_routes(max_starts: usize) -> Vec<PlanRecord> {
     for &(slot, handle) in &routes {
         reader.object_handles.insert(handle, slot);
     }
-    hide_footprints(reader);
-    let reader = &*reader;
     // Each follower's position is a start for every other route.
     let mut starts: Vec<[f32; 3]> = Vec::new();
     for &(slot, _) in &routes {
@@ -52,6 +50,7 @@ pub(crate) fn plan_saved_routes(max_starts: usize) -> Vec<PlanRecord> {
             }
         }
     }
+    let mut edits = Edits::new(reader, &starts);
     starts.truncate(max_starts);
     let mut records = Vec::new();
     for (slot, handle) in routes {
@@ -59,6 +58,7 @@ pub(crate) fn plan_saved_routes(max_starts: usize) -> Vec<PlanRecord> {
             .chain(starts.iter().copied().map(Request::ReplanFromPosition));
         for request in requests {
             records.push(plan_once(reader, package.as_deref(), slot, handle, request));
+            edits.between_plans(reader, records.len());
         }
     }
     records
@@ -113,45 +113,91 @@ fn plan_once(
     }
 }
 
-/// `OPENHOOD_ROUTE_HIDE=n` hides the footprints of the first `n` objects
-/// that have routing shapes, like a live world after objects were picked
-/// up: every plan then sees edited lot geometry.
-fn hide_footprints(reader: &mut Reader) {
-    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if DONE.swap(true, std::sync::atomic::Ordering::Relaxed) {
-        return;
-    }
-    // `OPENHOOD_ROUTE_LOCKS=1` turns on every lot's portal lock callbacks,
-    // as scripts do for lots with locked doors.
-    if std::env::var_os("OPENHOOD_ROUTE_LOCKS").is_some() {
-        if let Some(routing) = reader.routing.as_mut() {
+fn env_number(name: &str) -> Option<usize> {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.parse().ok())
+}
+
+/// World edits of the benchmark, read once per test process:
+///
+/// - `OPENHOOD_ROUTE_LOCKS=1` turns on every lot's portal lock callbacks,
+///   as scripts do for lots with locked doors;
+/// - `OPENHOOD_ROUTE_HIDE=n` hides the footprints of the `n` objects with
+///   routing shapes nearest to the followers before the first plan, as if
+///   they were picked up, so plans meet edited lot geometry;
+/// - `OPENHOOD_ROUTE_EDIT_EVERY=k` hides the next nearest object after
+///   every `k` plans, so later plans must see a changed lot table.
+struct Edits {
+    owners: Vec<u64>,
+    every: Option<usize>,
+}
+
+impl Edits {
+    fn new(reader: &mut Reader, followers: &[[f32; 3]]) -> Self {
+        static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let every = env_number("OPENHOOD_ROUTE_EDIT_EVERY").filter(|&k| k > 0);
+        let mut edits = Self {
+            owners: Vec::new(),
+            every,
+        };
+        // Later rounds plan in the world the first round left.
+        if STARTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            edits.every = None;
+            return edits;
+        }
+        let Some(routing) = reader.routing.as_mut() else {
+            return edits;
+        };
+        if std::env::var_os("OPENHOOD_ROUTE_LOCKS").is_some_and(|value| value == "1") {
             let lots: Vec<u64> = routing.portal_locks.keys().copied().collect();
             for &lot in &lots {
                 routing.set_portal_lock(lot, true);
             }
             println!("ROUTE_SPEED_LOCKED {}", lots.len());
         }
-    }
-    let Some(count) = std::env::var("OPENHOOD_ROUTE_HIDE")
-        .ok()
-        .and_then(|value| value.parse::<usize>().ok())
-    else {
-        return;
-    };
-    let Some(routing) = reader.routing.as_mut() else {
-        return;
-    };
-    let mut hidden = 0;
-    for handle in 0..u32::try_from(reader.world.len() * 2).unwrap_or(u32::MAX) {
-        if hidden == count {
-            break;
+        let mut nearest: Vec<(f32, u64)> = (0..u32::try_from(reader.world.len() * 2)
+            .unwrap_or(u32::MAX))
+            .filter_map(|handle| reader.world.get(handle))
+            .filter(|object| routing.has_owner(object.guid))
+            .filter_map(|object| {
+                let [x, _, z] = object.world_position()?;
+                let distance = followers
+                    .iter()
+                    .map(|[fx, _, fz]| (fx - x).hypot(fz - z))
+                    .fold(f32::INFINITY, f32::min);
+                Some((distance, object.guid))
+            })
+            .collect();
+        nearest.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        edits.owners = nearest.into_iter().map(|(_, guid)| guid).collect();
+        let mut hidden = 0;
+        for _ in 0..env_number("OPENHOOD_ROUTE_HIDE").unwrap_or(0) {
+            hidden += usize::from(edits.hide_next(reader));
         }
-        let Some(guid) = reader.world.get(handle).map(|object| object.guid) else {
-            continue;
+        if hidden > 0 {
+            println!("ROUTE_SPEED_HIDDEN {hidden}");
+        }
+        edits
+    }
+
+    /// Hides the nearest object that still has shapes.
+    fn hide_next(&mut self, reader: &mut Reader) -> bool {
+        let Some(routing) = reader.routing.as_mut() else {
+            return false;
         };
-        if routing.has_owner(guid) && routing.remove_owner_shapes(guid) {
-            hidden += 1;
+        while !self.owners.is_empty() {
+            let owner = self.owners.remove(0);
+            if routing.remove_owner_shapes(owner) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn between_plans(&mut self, reader: &mut Reader, done: usize) {
+        if self.every.is_some_and(|every| done % every == 0) && self.hide_next(reader) {
+            println!("ROUTE_SPEED_EDIT after={done}");
         }
     }
-    println!("ROUTE_SPEED_HIDDEN {hidden}");
 }

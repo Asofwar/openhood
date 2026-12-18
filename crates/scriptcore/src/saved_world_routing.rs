@@ -51,6 +51,25 @@ impl<T: Default> Default for Tracked<T> {
     }
 }
 
+// A no-op edit keeps the revision, so searches keep sharing their tables.
+impl<T: Eq + std::hash::Hash> Tracked<HashSet<T>> {
+    fn insert(&mut self, value: T) -> bool {
+        !self.value.contains(&value) && std::ops::DerefMut::deref_mut(self).insert(value)
+    }
+
+    fn remove(&mut self, value: &T) -> bool {
+        self.value.contains(value) && std::ops::DerefMut::deref_mut(self).remove(value)
+    }
+}
+
+impl<K: Eq + std::hash::Hash, V> Tracked<HashMap<K, V>> {
+    fn retain(&mut self, mut keep: impl FnMut(&K, &mut V) -> bool) {
+        if self.value.iter_mut().any(|(key, value)| !keep(key, value)) {
+            std::ops::DerefMut::deref_mut(self).retain(keep);
+        }
+    }
+}
+
 impl<T> std::ops::Deref for Tracked<T> {
     type Target = T;
 
@@ -852,19 +871,31 @@ fn add_new_portal(
 
 #[cfg(test)]
 mod tests {
+    use super::same_outlines;
+
     #[test]
-    fn only_a_mutable_access_changes_a_tracked_revision() {
+    fn only_a_change_moves_a_tracked_revision() {
         let mut set = super::Tracked::<std::collections::HashSet<u64>>::default();
         let other = super::Tracked::<std::collections::HashSet<u64>>::default();
         assert_ne!(set.revision, other.revision);
         let created = set.revision;
         assert!(!set.contains(&1));
         assert_eq!(set.revision, created);
+        assert!(!set.remove(&1));
+        assert_eq!(set.revision, created);
         set.insert(1);
-        assert!(set.revision > created);
+        let inserted = set.revision;
+        assert!(inserted > created);
+        assert!(!set.insert(1));
+        assert_eq!(set.revision, inserted);
+        let mut map = super::Tracked::<std::collections::HashMap<u64, u8>>::default();
+        map.insert(1, 2);
+        let filled = map.revision;
+        map.retain(|_, _| true);
+        assert_eq!(map.revision, filled);
+        map.retain(|&key, _| key != 1);
+        assert!(map.revision > filled && map.is_empty());
     }
-
-    use super::same_outlines;
 
     #[test]
     fn matches_outlines_by_vertex_sets_within_tolerance() {

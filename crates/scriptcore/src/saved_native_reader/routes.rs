@@ -184,10 +184,9 @@ fn search(
     calls: Option<&PortalCalls>,
     run: impl FnOnce(&mut TsRouteSearch<'_, SavedSearchWorld<'_>>) -> Outcome,
 ) -> Attempt {
-    crate::native_profile::stage("route.world");
-    let attempt = search_world(reader, package, filter, goal, random, calls, run);
-    crate::native_profile::stage_end();
-    attempt
+    crate::native_profile::stages("route.world", || {
+        search_world(reader, package, filter, goal, random, calls, run)
+    })
 }
 
 fn search_world(

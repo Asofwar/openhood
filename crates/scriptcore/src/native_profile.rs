@@ -60,11 +60,7 @@ impl Stages {
             return;
         };
         let ns = saturating_ns(now.duration_since(since));
-        let index = match self
-            .done
-            .iter()
-            .position(|entry| std::ptr::eq(entry.function, name) || entry.function == name)
-        {
+        let index = match self.done.iter().position(|entry| entry.function == name) {
             Some(index) => index,
             None => {
                 self.done.push(Entry {
@@ -229,10 +225,41 @@ pub(crate) fn stage(name: &'static str) {
     });
 }
 
+/// Counts one event, such as a cache hit, as a stage without time.
+#[cfg(native_stubs)]
+pub(crate) fn tally(name: &'static str) {
+    if !stages_on() {
+        return;
+    }
+    let _ = STAGES.try_with(|stages| {
+        let mut stages = stages.borrow_mut();
+        let now = Instant::now();
+        let running = stages.current.take();
+        stages.current = Some((name, now));
+        stages.close(now);
+        stages.current = running;
+    });
+}
+
+/// Runs a route search as stage `name` and its later stages. The stages
+/// end with the search, also when it unwinds.
+#[cfg(native_stubs)]
+pub(crate) fn stages<T>(name: &'static str, search: impl FnOnce() -> T) -> T {
+    struct End;
+    impl Drop for End {
+        fn drop(&mut self) {
+            stage_end();
+        }
+    }
+    stage(name);
+    let _end = End;
+    search()
+}
+
 /// Ends the running route search stage on this thread and hands the
 /// stage times to the profile.
 #[cfg(native_stubs)]
-pub(crate) fn stage_end() {
+fn stage_end() {
     if !stages_on() {
         return;
     }
