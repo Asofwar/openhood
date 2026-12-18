@@ -1,6 +1,14 @@
 //! Present live saved-world frames without a second renderer or a CPU readback.
+//!
+//! The window runs on its own thread at the display rate. The thread that
+//! owns Mono runs one simulation step at a time, and the window shows the
+//! scene and HUD of the last completed step meanwhile.
 
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc::Sender,
+    Arc, Mutex, MutexGuard,
+};
 
 use anyhow::{ensure, Context, Result};
 use eframe::{egui, egui_wgpu};
@@ -22,8 +30,10 @@ use oh_ui::{
 
 use super::{
     hud, sims::Focus, CompletedSavedFrame, SavedCameraProjection, SavedCameraView,
-    SavedSceneRenderer, Status, WgpuSetupExisting,
+    SavedSceneRenderer, SceneRequest, Status, WgpuSetupExisting,
 };
+
+mod step;
 
 /// Shared only by the window and the saved-lot render worker. Detail requests
 /// for other lots must never overwrite the displayed household frame.
@@ -32,6 +42,7 @@ pub(super) struct Surface {
     pub(super) lot: u64,
     set_display: super::SetDisplayModeV1,
     viewport: Arc<Mutex<Viewport>>,
+    redraw_queued: Arc<AtomicBool>,
 }
 
 impl Surface {
@@ -40,7 +51,23 @@ impl Surface {
             lot,
             set_display,
             viewport: Arc::default(),
+            redraw_queued: Arc::default(),
         }
+    }
+
+    /// Asks the render worker for one camera-only redraw unless one is queued.
+    fn request_redraw(&self, worker: &Sender<SceneRequest>) -> Result<()> {
+        if !self.redraw_queued.swap(true, Ordering::AcqRel) {
+            worker
+                .send(SceneRequest::Redraw)
+                .context("the saved-lot render worker stopped")?;
+        }
+        Ok(())
+    }
+
+    /// Called by the render worker before it reads the view to redraw.
+    pub(super) fn take_redraw(&self) {
+        self.redraw_queued.store(false, Ordering::Release);
     }
 
     fn publish_display(&self, [width, height]: [u32; 2], info: &egui::ViewportInfo) {
@@ -129,6 +156,10 @@ pub(super) struct Viewport {
     keyboard_floors: bool,
     completed_seconds: Option<f32>,
     last_progress: Option<(bool, bool, usize, Status, Status)>,
+    /// Changes whenever the window's own view input changes the picture.
+    view_revision: u64,
+    /// The view revision of the image currently in the render target.
+    pub(super) drawn_revision: u64,
 }
 
 pub(super) fn cas_camera(
@@ -160,6 +191,10 @@ impl Viewport {
         self.manual = camera.filter(|_| profile_target.is_none());
     }
 
+    pub(super) fn view_revision(&self) -> u64 {
+        self.view_revision
+    }
+
     pub(super) fn interactive(&self) -> bool {
         self.manual.is_some()
     }
@@ -171,23 +206,27 @@ impl Viewport {
     /// Returns the target, the camera, the building view and whether walls
     /// in front of the cutaway point may be cut. `live` is the game's view of
     /// this lot; without it the keyboard floor shortcuts choose the view.
+    /// `publish` hands the manual view to ScriptCore. Only a frame produced by
+    /// the simulation step publishes; a camera-only redraw never does.
     pub(super) fn prepare(
         &mut self,
         lot: &OpenLot,
         frame: Option<SavedCameraProjection>,
         focus: Option<Focus>,
         live: Option<LiveViewV1>,
+        publish: bool,
     ) -> Result<(&RenderTarget, CameraView, BuildingView, bool)> {
         let game = self
             .follow_game(live)
             .and_then(|live| game_view(live, |level| lot.level_id(level)));
+        self.drawn_revision = self.view_revision;
         // An optical displacement alone must not reset a user's free camera.
         let (target, _) = self
             .image
             .as_ref()
             .context("live viewport has no render target")?;
         if let Some(cas) = frame.filter(|f| f.cas != 0) {
-            if let Some(manual) = &mut self.manual {
+            if let Some(manual) = self.manual.as_mut().filter(|_| publish) {
                 manual.publish(None)?;
             }
             return Ok((
@@ -275,7 +314,7 @@ impl Viewport {
         };
         let camera =
             camera.with_projection_offset(frame.map_or([0.; 2], |f| f.projection_offset))?;
-        if let Some(manual) = &mut self.manual {
+        if let Some(manual) = self.manual.as_mut().filter(|_| publish) {
             let view = if self.free_camera {
                 let (eye, target) = lot
                     .camera_world_pose(&camera)
@@ -334,6 +373,7 @@ impl Viewport {
             if response.dragged() || camera.eye != eye {
                 self.follow = None;
                 self.free_camera = true;
+                self.view_revision += 1;
             }
         }
         ui.input(|input| {
@@ -342,14 +382,17 @@ impl Viewport {
                 self.camera = None;
                 self.floors_below_roof = 0;
                 self.keyboard_floors = false;
+                self.view_revision += 1;
             } else if input.key_pressed(egui::Key::PageDown) {
                 self.follow = None;
                 self.keyboard_floors = true;
                 self.floors_below_roof = (self.floors_below_roof + 1).min(self.levels);
+                self.view_revision += 1;
             } else if input.key_pressed(egui::Key::PageUp) {
                 self.follow = None;
                 self.keyboard_floors = true;
                 self.floors_below_roof = self.floors_below_roof.saturating_sub(1);
+                self.view_revision += 1;
             } else if input.key_pressed(egui::Key::F) && self.follow.is_none() {
                 self.follow = Some(Follow::default());
                 println!("BOOT_STAGE\tLive camera requested the selected Sim");
@@ -419,6 +462,8 @@ pub(crate) struct LiveWindow {
     source: hud::Source,
     manual: Option<ManualCamera>,
     pub(super) native_profile: Option<NativeProfile>,
+    /// The render worker's queue, for camera-only redraws during a step.
+    pub(super) worker: Option<Sender<SceneRequest>>,
 }
 
 /// The script library's `OPENHOOD_NATIVE_PROFILE` frame hooks. The binding
@@ -450,6 +495,33 @@ impl NativeProfile {
     }
 }
 
+/// winit refuses an event loop off the main thread unless asked. The main
+/// thread owns Mono, so the window gets a thread of its own.
+fn event_loop_on_any_thread(builder: &mut eframe::EventLoopBuilder<eframe::UserEvent>) {
+    #[cfg(windows)]
+    winit::platform::windows::EventLoopBuilderExtWindows::with_any_thread(builder, true);
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    ))]
+    {
+        winit::platform::x11::EventLoopBuilderExtX11::with_any_thread(builder, true);
+        winit::platform::wayland::EventLoopBuilderExtWayland::with_any_thread(builder, true);
+    }
+    #[cfg(not(any(
+        windows,
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    )))]
+    let _ = builder;
+}
+
 impl LiveWindow {
     pub(super) fn new(
         renderer: &SavedSceneRenderer,
@@ -468,20 +540,13 @@ impl LiveWindow {
             source,
             manual,
             native_profile: None,
+            worker: None,
         }
     }
 
+    /// Runs the window on a new thread and serves its simulation steps on
+    /// the calling thread, which must be the thread that owns Mono.
     pub(crate) fn run(self, target: Option<i64>, driver: &mut dyn WindowDriver) -> Result<i64> {
-        let options = eframe::NativeOptions {
-            renderer: eframe::Renderer::Wgpu,
-            viewport: egui::ViewportBuilder::default().with_inner_size([1280., 720.]),
-            wgpu_options: egui_wgpu::WgpuConfiguration {
-                wgpu_setup: self.setup.into(),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut result = Ok(0);
         let surface = self.surface.clone();
         let native_profile = self.native_profile;
         let recording = self
@@ -491,45 +556,69 @@ impl LiveWindow {
             .map(super::recording::Viewport::load)
             .transpose()?;
         surface.lock()?.attach_camera(self.manual, target);
-        let run = eframe::run_native(
-            "OpenHood · Live",
-            options,
-            Box::new(|cc| {
-                let gpu = cc
-                    .wgpu_render_state
-                    .clone()
-                    .context("live window requires wgpu")?;
-                Ok(Box::new(LiveApp {
-                    gpu,
-                    surface: self.surface,
-                    hud: hud::Layer::for_window(self.source, target.is_none()),
-                    recording,
-                    driver,
-                    target,
-                    result: &mut result,
-                    last_minute: None,
-                    clock: std::time::Instant::now(),
-                    native_profile,
-                    samples: std::env::var_os("OPENHOOD_LIVE_INTERVALS")
-                        .map(|p| {
-                            std::fs::OpenOptions::new()
-                                .create_new(true)
-                                .write(true)
-                                .open(p)
-                        })
-                        .transpose()?
-                        .map(std::io::BufWriter::new),
-                }))
-            }),
-        )
-        .map_err(|error| anyhow::anyhow!("open the live window: {error}"));
+        let (link, server) = step::pair();
+        let (setup, window_surface, source, worker) =
+            (self.setup, self.surface, self.source, self.worker);
+        let run = std::thread::scope(|scope| {
+            let window = std::thread::Builder::new()
+                .name("live-window".to_owned())
+                .spawn_scoped(scope, move || {
+                    let options = eframe::NativeOptions {
+                        renderer: eframe::Renderer::Wgpu,
+                        viewport: egui::ViewportBuilder::default().with_inner_size([1280., 720.]),
+                        wgpu_options: egui_wgpu::WgpuConfiguration {
+                            wgpu_setup: setup.into(),
+                            ..Default::default()
+                        },
+                        event_loop_builder: Some(Box::new(event_loop_on_any_thread)),
+                        ..Default::default()
+                    };
+                    let mut result = Ok(0);
+                    let run = eframe::run_native(
+                        "OpenHood · Live",
+                        options,
+                        Box::new(|cc| {
+                            let gpu = cc
+                                .wgpu_render_state
+                                .clone()
+                                .context("live window requires wgpu")?;
+                            let mut app = LiveApp::new(
+                                gpu,
+                                window_surface,
+                                hud::Layer::for_window(source, target.is_none()),
+                                link,
+                                target,
+                                &mut result,
+                            );
+                            app.recording = recording;
+                            app.worker = worker;
+                            app.samples = std::env::var_os("OPENHOOD_LIVE_INTERVALS")
+                                .map(|p| {
+                                    std::fs::OpenOptions::new()
+                                        .create_new(true)
+                                        .write(true)
+                                        .open(p)
+                                })
+                                .transpose()?
+                                .map(std::io::BufWriter::new);
+                            Ok(Box::new(app))
+                        }),
+                    )
+                    .map_err(|error| anyhow::anyhow!("open the live window: {error}"));
+                    run.and(result)
+                })
+                .context("start the live window thread")?;
+            server.serve(driver, &surface, native_profile);
+            window
+                .join()
+                .map_err(|_| anyhow::anyhow!("the live window thread panicked"))?
+        });
         (surface.set_display)(super::FRAME_SIZE[0], super::FRAME_SIZE[1], 0, 0);
         surface.lock()?.manual.take();
         if let Some(profile) = native_profile {
             (profile.flush)();
         }
-        run?;
-        result
+        run
     }
 }
 
@@ -538,60 +627,73 @@ struct LiveApp<'a> {
     surface: Surface,
     hud: hud::Layer,
     recording: Option<super::recording::Viewport>,
-    driver: &'a mut dyn WindowDriver,
+    link: step::Link,
+    speeds: step::SpeedKeys,
+    worker: Option<Sender<SceneRequest>>,
     target: Option<i64>,
+    /// The ticks of the last completed step, or the session's failure.
     result: &'a mut Result<i64>,
+    /// The last completed step's game clock and scene visibility.
+    shown: Option<(f32, bool)>,
+    /// The last completed step's start and end on `clock`, in microseconds.
+    step_times: (u128, u128),
     last_minute: Option<u32>,
     clock: std::time::Instant,
-    native_profile: Option<NativeProfile>,
     samples: Option<std::io::BufWriter<std::fs::File>>,
 }
 
-impl LiveApp<'_> {
-    fn frame(&mut self, ui: &mut egui::Ui) -> Result<i64> {
-        let start = self.clock.elapsed().as_micros();
-        let (rect, response) = ui.allocate_exact_size(
-            ui.available_size().max(egui::vec2(1., 1.)),
-            egui::Sense::click_and_drag(),
-        );
-        let id = {
-            let mut viewport = self.surface.lock()?;
-            let render_rect = self.hud.render_rect(ui, rect);
-            ensure_viewport(ui, &self.gpu, &mut viewport.image, render_rect);
-            let (target, id) = viewport
-                .image
-                .as_ref()
-                .context("allocate a live render target")?;
-            ui.input(|input| self.surface.publish_display(target.size, input.viewport()));
-            *id
-        };
-        // Resizing the UI can synchronously re-enter the managed scripts.
-        let hud_drag = self.hud.begin_frame(ui, rect)?;
-        let (speed, follow) = {
-            let mut viewport = self.surface.lock()?;
-            let speed = if self.target.is_some() {
-                -1
-            } else {
-                viewport.controls(ui, &response, hud_drag)
-            };
-            viewport.completed_seconds = None;
-            (speed, self.target.is_none() && viewport.follow.is_some())
-        };
+impl<'a> LiveApp<'a> {
+    fn new(
+        gpu: egui_wgpu::RenderState,
+        surface: Surface,
+        hud: hud::Layer,
+        link: step::Link,
+        target: Option<i64>,
+        result: &'a mut Result<i64>,
+    ) -> Self {
+        Self {
+            gpu,
+            surface,
+            hud,
+            recording: None,
+            link,
+            speeds: Default::default(),
+            worker: None,
+            target,
+            result,
+            shown: None,
+            step_times: (0, 0),
+            last_minute: None,
+            clock: std::time::Instant::now(),
+            samples: None,
+        }
+    }
 
-        // The managed frame calls back into our worker. Never wait for Mono
-        // while holding the surface it needs to draw the frame.
-        if follow {
-            let selected = self.driver.selected_actor()?;
-            if let Some(follow) = &mut self.surface.lock()?.follow {
-                follow.selected = selected;
-            }
+    fn micros(&self, at: std::time::Instant) -> u128 {
+        at.saturating_duration_since(self.clock).as_micros()
+    }
+
+    /// Sizes the render target for this frame. A new target is blank until
+    /// the next frame or redraw fills it.
+    fn target(&mut self, ui: &egui::Ui, rect: egui::Rect) -> Result<egui::TextureId> {
+        let mut viewport = self.surface.lock()?;
+        let render_rect = self.hud.render_rect(ui, rect);
+        let before = viewport.image.as_ref().map(|(t, id)| (t.size, *id));
+        ensure_viewport(ui, &self.gpu, &mut viewport.image, render_rect);
+        let (target, id) = viewport
+            .image
+            .as_ref()
+            .context("allocate a live render target")?;
+        let (size, id) = (target.size, *id);
+        if before != Some((size, id)) {
+            viewport.view_revision += 1;
         }
-        let before = self.clock.elapsed().as_micros();
-        let ticks = self.driver.advance(speed)?;
-        let after = self.clock.elapsed().as_micros();
-        if let Some(profile) = self.native_profile {
-            (profile.frame)(u64::try_from(after - before).unwrap_or(u64::MAX));
-        }
+        Ok(id)
+    }
+
+    /// Applies a completed step: the same checks and HUD inputs that used to
+    /// follow `advance` in the same window frame.
+    fn complete(&mut self, ui: &egui::Ui, done: &step::Completed) -> Result<()> {
         let (seconds, scene_hidden) = {
             let viewport = self.surface.lock()?;
             self.hud.set_portrait_models(&viewport.portrait_models);
@@ -602,6 +704,9 @@ impl LiveApp<'_> {
             (seconds, viewport.scene_hidden)
         };
         ensure!(seconds.is_finite(), "invalid saved game clock");
+        *self.result = Ok(done.ticks);
+        self.shown = Some((seconds, scene_hidden));
+        self.step_times = (self.micros(done.started), self.micros(done.finished));
         let minute = (seconds.rem_euclid(86_400.) / 60.) as u32;
         if self.last_minute != Some(minute) {
             self.last_minute = Some(minute);
@@ -613,13 +718,90 @@ impl LiveApp<'_> {
                     minute % 60
                 )));
         }
-        if !scene_hidden {
+        Ok(())
+    }
+
+    /// One window frame. Returns `true` when the session should close.
+    ///
+    /// On a frame that completes a step (and on the first frame) the native
+    /// calls keep the order of the former one-step-per-frame loop:
+    /// HUD paint, control request, display mode, resize, input, then the
+    /// next step. Other frames show the last completed scene and HUD, queue
+    /// input for the next step and redraw the scene only for camera changes.
+    fn frame(&mut self, ui: &mut egui::Ui) -> Result<bool> {
+        let start = self.clock.elapsed().as_micros();
+        let (rect, response) = ui.allocate_exact_size(
+            ui.available_size().max(egui::vec2(1., 1.)),
+            egui::Sense::click_and_drag(),
+        );
+        let completed = self.link.poll()?;
+        if let Some(done) = &completed {
+            self.complete(ui, done)?;
+        }
+        let boundary = !self.link.in_flight();
+        let id = self.target(ui, rect)?;
+        if let Some((_, false)) = self.shown {
             paint_viewport(ui, rect, id);
         }
+        if completed.is_some() {
+            self.hud.paint(ui, rect)?;
+            if let Some(recording) = &self.recording {
+                recording.request(ui.ctx());
+            }
+        } else if self.shown.is_some() {
+            self.hud.repaint(ui, rect)?;
+        }
         let prepared = self.clock.elapsed().as_micros();
-        self.hud.paint(ui, rect)?;
-        if let Some(recording) = &self.recording {
-            recording.request(ui.ctx());
+        let mut speed = -1;
+        if boundary {
+            if self.hud.apply_control(ui)
+                || self
+                    .target
+                    .is_some_and(|limit| self.result.as_ref().is_ok_and(|ticks| *ticks >= limit))
+            {
+                return Ok(true);
+            }
+            self.target(ui, rect)?;
+            {
+                let viewport = self.surface.lock()?;
+                let (target, _) = viewport
+                    .image
+                    .as_ref()
+                    .context("allocate a live render target")?;
+                ui.input(|input| self.surface.publish_display(target.size, input.viewport()));
+            }
+            // Resizing the UI can synchronously re-enter the managed scripts,
+            // so the Mono thread applies it before this frame's input.
+            let link = &self.link;
+            let hud_drag = self
+                .hud
+                .begin_frame(ui, rect, |resize, size| link.resize(resize, size))?;
+            let follow = {
+                let mut viewport = self.surface.lock()?;
+                if self.target.is_none() {
+                    self.speeds
+                        .press(viewport.controls(ui, &response, hud_drag));
+                }
+                viewport.completed_seconds = None;
+                self.target.is_none() && viewport.follow.is_some()
+            };
+            // The step calls back into the render worker. Never wait for Mono
+            // while holding the surface it needs to draw the frame.
+            speed = self.speeds.next();
+            self.link.launch(speed, follow)?;
+        } else {
+            let hud_drag = self.hud.queue_input_during_step(ui, rect)?;
+            let redraw = {
+                let mut viewport = self.surface.lock()?;
+                if self.target.is_none() {
+                    self.speeds
+                        .press(viewport.controls(ui, &response, hud_drag));
+                }
+                self.shown.is_some() && viewport.view_revision != viewport.drawn_revision
+            };
+            if let Some(worker) = self.worker.as_ref().filter(|_| redraw) {
+                self.surface.request_redraw(worker)?;
+            }
         }
         let end = self.clock.elapsed().as_micros();
         if let Some(file) = self.samples.as_mut() {
@@ -628,33 +810,36 @@ impl LiveApp<'_> {
             let frame = ctx.cumulative_frame_nr();
             let pass = ctx.current_pass_index();
             let discard = u8::from(ctx.will_discard());
-            let hidden = u8::from(scene_hidden);
+            let (seconds, hidden) = self.shown.unwrap_or((f32::NAN, false));
+            let hidden = u8::from(hidden);
+            let ticks = self.result.as_ref().copied().unwrap_or(-1);
             let width = rect.width() * ctx.pixels_per_point();
             let height = rect.height() * ctx.pixels_per_point();
+            let (before, after) = self.step_times;
             writeln!(file, "{frame},{pass},{discard},{hidden},{width},{height},{ticks},{seconds},{speed},{start},{before},{after},{prepared},{end}")?;
             if frame % 32 == 0 {
                 file.flush()?;
             }
         }
-        Ok(ticks)
+        Ok(false)
     }
 }
 
 impl eframe::App for LiveApp<'_> {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        if self.result.is_err()
-            || self.hud.apply_control(ui)
-            || self
-                .target
-                .is_some_and(|limit| self.result.as_ref().is_ok_and(|ticks| *ticks >= limit))
-        {
+        if self.result.is_err() {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
-        *self.result = egui::CentralPanel::default()
+        let close = egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ui, |ui| self.frame(ui))
             .inner;
+        match close {
+            Ok(false) => {}
+            Ok(true) => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
+            Err(error) => *self.result = Err(error),
+        }
         ui.ctx().request_repaint();
     }
 }
@@ -928,28 +1113,28 @@ mod tests {
             )),
             ..Default::default()
         };
-        let (_, saved, view, _) = viewport.prepare(&lot, None, None, None)?;
+        let (_, saved, view, _) = viewport.prepare(&lot, None, None, None, true)?;
         assert_eq!(view, BuildingView::Exterior);
         command(&mut viewport, egui::Key::F);
         viewport.follow.as_mut().unwrap().selected = Some(42);
-        let (_, waiting, view, _) = viewport.prepare(&lot, None, None, None)?;
+        let (_, waiting, view, _) = viewport.prepare(&lot, None, None, None, true)?;
         assert_eq!(waiting.eye(), saved.eye());
         assert_eq!(view, BuildingView::Exterior);
         let point = Focus {
             center: Vec3::new(3., 1., 4.),
             level: lot.levels[0].id,
         };
-        let (_, followed, view, _) = viewport.prepare(&lot, None, Some(point), None)?;
+        let (_, followed, view, _) = viewport.prepare(&lot, None, Some(point), None, true)?;
         assert_eq!(view, BuildingView::WallsDown(point.level));
         assert!(Vec3::from_array(followed.target()).distance(point.center) < 0.0001);
-        let (_, missing, view, _) = viewport.prepare(&lot, None, None, None)?;
+        let (_, missing, view, _) = viewport.prepare(&lot, None, None, None, true)?;
         assert_eq!(missing.eye(), saved.eye());
         assert_eq!(view, BuildingView::Exterior);
         assert_eq!(viewport.selected_actor(), Some(42));
-        let (_, _, view, _) = viewport.prepare(&lot, None, Some(point), None)?;
+        let (_, _, view, _) = viewport.prepare(&lot, None, Some(point), None, true)?;
         assert_eq!(view, BuildingView::WallsDown(point.level));
         command(&mut viewport, egui::Key::Home);
-        let (_, restored, view, _) = viewport.prepare(&lot, None, None, None)?;
+        let (_, restored, view, _) = viewport.prepare(&lot, None, None, None, true)?;
         assert_eq!(restored.target(), saved.target());
         assert_eq!(restored.eye(), saved.eye());
         assert_eq!(view, BuildingView::Exterior);
@@ -991,8 +1176,10 @@ mod tests {
             assert_eq!(*DISPLAY.lock().unwrap(), Some((320, 180, 0, 0)));
             count += 1;
             if count == 1 {
+                // A slow step: the window must keep producing frames meanwhile.
+                std::thread::sleep(std::time::Duration::from_millis(300));
                 let mut viewport = surface.lock()?;
-                let (target, camera, view, _) = viewport.prepare(&lot, None, None, None)?;
+                let (target, camera, view, _) = viewport.prepare(&lot, None, None, None, true)?;
                 assert_eq!(view, BuildingView::Exterior);
                 assert_eq!(target.size, [320, 180]);
                 let (status, _) = lot.draw(
@@ -1021,39 +1208,112 @@ mod tests {
             }
             Ok(count)
         });
-        let ctx = egui::Context::default();
-        let mut result = Ok(0);
-        let mut app = LiveApp {
-            gpu,
-            surface: window.surface,
-            hud: hud::Layer::new(window.source),
-            recording: None,
-            driver: &mut render,
-            target: Some(112_500),
-            result: &mut result,
-            last_minute: None,
-            clock: std::time::Instant::now(),
-            native_profile: None,
-            samples: None,
-        };
-        let mut step = || {
-            let mut status = None;
-            let input = egui::RawInput {
-                events: vec![press(egui::Key::F), press(egui::Key::Num3)],
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(320., 180.),
-                )),
-                ..Default::default()
-            };
-            let mut output = ctx.run_ui(input, |ui| status = Some(app.frame(ui)));
-            output.textures_delta.clear();
-            status.unwrap()
-        };
-        assert_eq!(step()?, 1);
-        let error = step().unwrap_err();
+        let (link, server) = step::pair();
+        let (source, window_surface) = (window.source, window.surface);
+        let (frames, completed, error, minute) = std::thread::scope(|scope| {
+            let window = scope.spawn(move || {
+                let ctx = egui::Context::default();
+                let mut result = Ok(0);
+                let mut app = LiveApp::new(
+                    gpu,
+                    window_surface,
+                    hud::Layer::new(source),
+                    link,
+                    Some(112_500),
+                    &mut result,
+                );
+                let mut frames = 0;
+                let mut completed = Vec::new();
+                let error = loop {
+                    let mut status = None;
+                    let input = egui::RawInput {
+                        events: vec![press(egui::Key::F), press(egui::Key::Num3)],
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(320., 180.),
+                        )),
+                        ..Default::default()
+                    };
+                    let mut output = ctx.run_ui(input, |ui| status = Some(app.frame(ui)));
+                    output.textures_delta.clear();
+                    frames += 1;
+                    match status.unwrap() {
+                        Ok(close) => assert!(!close),
+                        Err(error) => break error,
+                    }
+                    if let Some(ticks) = app.result.as_ref().ok().copied() {
+                        if completed.last() != Some(&ticks) {
+                            completed.push(ticks);
+                        }
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                };
+                (frames, completed, error, app.last_minute)
+            });
+            server.serve(&mut render, &surface, None);
+            window.join().unwrap()
+        });
+        assert!(
+            frames >= 20,
+            "only {frames} window frames around a 300 ms step"
+        );
+        assert_eq!(completed, [0, 1]);
         assert!(error.to_string().contains("timed live frame"));
-        assert_eq!(app.last_minute, Some(120));
+        assert_eq!(minute, Some(120));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a wgpu adapter, uses only an offscreen synthetic lot"]
+    fn a_camera_redraw_uses_only_the_last_live_frame() -> Result<()> {
+        use crate::saved_scene::{sims, sims::portrait::readback, LastView};
+        extern "system" fn display(_: u32, _: u32, _: u32, _: u8) {}
+        let mut renderer = SavedSceneRenderer::open()?;
+        let surface = Surface::new(7, display);
+        renderer.window = Some(surface.clone());
+        assert!(!renderer.redraw()?, "no live frame to redraw yet");
+        let lot = open_courtyard(
+            demo::courtyard(),
+            (&renderer.device, &renderer.queue),
+            &renderer.preview,
+        )?;
+        renderer.lots.insert(7, (0, lot, sims::Scene::default()));
+        surface.lock()?.image = Some((
+            RenderTarget::new(&renderer.device, [160, 90]),
+            egui::TextureId::default(),
+        ));
+        renderer.last_view = Some(LastView {
+            lot: 7,
+            camera: None,
+            focus: None,
+            // The wall mode cached from the live frame, not read from the DLL.
+            live_view: Some(live(302, 0)),
+            roofs: RoofVisibility::ExteriorOnly,
+            light: SceneLight::default(),
+            settings: Default::default(),
+        });
+        let pixels = |renderer: &SavedSceneRenderer| -> Result<Vec<u8>> {
+            let viewport = surface.lock()?;
+            let (target, _) = viewport.image.as_ref().unwrap();
+            readback((&renderer.device, &renderer.queue), target)
+        };
+        assert!(renderer.redraw()?);
+        assert_eq!(surface.lock()?.game_view, Some((302, 1, 0)));
+        let first = pixels(&renderer)?;
+        {
+            let mut viewport = surface.lock()?;
+            let camera = viewport.camera.as_mut().unwrap();
+            camera.walk(1., 0., 2., 1.5);
+            camera.look(60., 0.);
+            viewport.free_camera = true;
+            viewport.view_revision += 1;
+            assert_ne!(viewport.view_revision, viewport.drawn_revision);
+        }
+        assert!(renderer.redraw()?);
+        let viewport = surface.lock()?;
+        assert_eq!(viewport.view_revision, viewport.drawn_revision);
+        drop(viewport);
+        assert_ne!(pixels(&renderer)?, first, "the moved camera was not drawn");
         Ok(())
     }
 }

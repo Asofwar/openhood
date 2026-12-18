@@ -399,6 +399,11 @@ impl SavedSceneBinding {
             .recv()
             .context("receive the saved renderer's GPU")??;
         window.native_profile = window::NativeProfile::load(&self.library);
+        window.worker = self
+            ._worker
+            .requests
+            .as_ref()
+            .map(|requests| requests.sender.clone());
         Ok(window)
     }
 
@@ -659,6 +664,9 @@ enum SceneRequest {
     Detail(DetailRequest),
     Nodes(DetailRequest),
     Evict(u64),
+    /// Redraw the live window's last scene for a new camera, between steps
+    /// or while one runs. Reads no native state.
+    Redraw,
 }
 
 /// The HUD runs after the scene update and never holds a surface or script
@@ -917,6 +925,19 @@ impl SavedSceneWorker {
                                 renderer.lots.remove(&lot);
                             }
                         }
+                        SceneRequest::Redraw => {
+                            if let Some(Ok(renderer)) = &mut renderer {
+                                let result = catch_unwind(AssertUnwindSafe(|| renderer.redraw()))
+                                    .unwrap_or_else(|_| Err(anyhow::anyhow!("saved scene redraw panicked")));
+                                // A failed redraw leaves the last step's image; the next
+                                // step's frame reports any persistent renderer failure.
+                                if let Err(error) = result {
+                                    if !std::mem::replace(&mut renderer.redraw_failed, true) {
+                                        let _ = writeln!(io::stderr().lock(), "Saved scene redraw failed: {error:#}");
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             })
@@ -1085,6 +1106,22 @@ struct SavedSceneRenderer {
     active_lot_high_lod: Option<bool>,
     particles: particles::SceneParticles,
     frames: u64,
+    /// What the last live window frame drew, for camera-only redraws.
+    last_view: Option<LastView>,
+    /// A redraw failure was reported; cleared by the next live frame.
+    redraw_failed: bool,
+}
+
+/// The inputs of the last live window frame that came from native state.
+#[derive(Clone, Copy)]
+struct LastView {
+    lot: u64,
+    camera: Option<SavedCameraProjection>,
+    focus: Option<sims::Focus>,
+    live_view: Option<LiveViewV1>,
+    roofs: RoofVisibility,
+    light: SceneLight,
+    settings: oh_scriptcore::ui_frame::SceneSettingsV1,
 }
 
 impl SavedSceneRenderer {
@@ -1121,6 +1158,8 @@ impl SavedSceneRenderer {
             active_lot_high_lod: None,
             particles: Default::default(),
             frames: 0,
+            last_view: None,
+            redraw_failed: false,
         })
     }
 
@@ -1303,12 +1342,14 @@ impl SavedSceneRenderer {
                 .unwrap_or_default(),
         )?;
         let has_ui = viewport.is_some();
+        let applied = frame;
+        let mut live_view = None;
         let (target, camera, view, cut) = if let Some(viewport) = &mut viewport {
-            let game = match live {
+            live_view = match live {
                 Some((sources, _)) => sources.live_view()?.filter(|view| view.lot == lot_id),
                 None => None,
             };
-            viewport.prepare(lot, frame, focus, game)?
+            viewport.prepare(lot, frame, focus, live_view, true)?
         } else {
             let camera = match frame {
                 Some(frame) if cas => window::cas_camera(lot, frame, self.target.size)?,
@@ -1382,6 +1423,17 @@ impl SavedSceneRenderer {
             },
             light,
         };
+        if has_ui {
+            self.last_view = Some(LastView {
+                lot: lot_id,
+                camera: applied,
+                focus,
+                live_view,
+                roofs: options.roofs,
+                light,
+                settings,
+            });
+        }
         let frame = if cas {
             lot.draw_cas(
                 (&self.device, &self.queue),
@@ -1456,6 +1508,7 @@ impl SavedSceneRenderer {
                 .frames
                 .checked_add(1)
                 .context("saved frame counter overflowed")?;
+            self.redraw_failed = false;
         }
         let frame = CompletedSavedFrame {
             number: self.frames,
@@ -1471,6 +1524,80 @@ impl SavedSceneRenderer {
             viewport.report(&frame, live.and_then(|(_, seconds)| seconds));
         }
         Ok(frame)
+    }
+}
+
+impl SavedSceneRenderer {
+    /// Draws the window's last live scene again for the window's current
+    /// camera. Everything native comes from the last live frame: no reader,
+    /// UI, camera, particle or pick export is called, so a step running on
+    /// the Mono thread observes nothing. Particles, debug lines and the
+    /// pick wait for the next live frame. Returns whether an image was drawn.
+    fn redraw(&mut self) -> Result<bool> {
+        let Some(window) = self.window.as_ref() else {
+            return Ok(false);
+        };
+        window.take_redraw();
+        let mut viewport = window.lock()?;
+        let Some(last) = self.last_view.filter(|last| last.lot == window.lot) else {
+            viewport.drawn_revision = viewport.view_revision();
+            return Ok(false);
+        };
+        let Some((_, lot, _)) = self.lots.get_mut(&last.lot) else {
+            viewport.drawn_revision = viewport.view_revision();
+            return Ok(false);
+        };
+        let cas = last.camera.is_some_and(|camera| camera.cas != 0);
+        // The game's wall mode and level from the last live frame: the DLL is
+        // not read again while a step may be changing it.
+        let (target, camera, view, _) =
+            viewport.prepare(lot, last.camera, last.focus, last.live_view, false)?;
+        let camera = lot.weather_camera(camera)?;
+        let options = LotFrameOptions {
+            view: lot.weather_view(view),
+            roofs: last.roofs,
+            light: last.light,
+        };
+        let settings = last.settings;
+        let validation = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        self.renderer
+            .debug_draw_mode(settings.no_render != 0, settings.no_fill != 0);
+        let gpu = (&self.device, &self.queue);
+        let frame = if cas {
+            lot.draw_cas(
+                gpu,
+                &self.preview,
+                &self.renderer,
+                target,
+                &camera,
+                &options,
+            )
+        } else {
+            lot.draw_with_particle_sources(
+                gpu,
+                &self.preview,
+                &self.renderer,
+                target,
+                &camera,
+                (
+                    &options,
+                    LotParticles {
+                        swarm: None,
+                        jet_rate: None,
+                    },
+                ),
+            )
+        };
+        self.renderer.debug_draw_mode(false, false);
+        if frame.is_ok() && settings.style != 0 && settings.no_render == 0 && settings.no_fill == 0
+        {
+            if let Some(Ok(effect)) = &self.screen_effect {
+                effect.draw(&self.device, &self.queue, target, settings.style);
+            }
+        }
+        finish_gpu_work(&self.device, validation)?;
+        frame.context("redraw the saved lot for the window camera")?;
+        Ok(true)
     }
 }
 

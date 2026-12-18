@@ -78,6 +78,20 @@ fn key(button: PointerButton) -> (i32, i32) {
     }
 }
 
+/// The events `queue_input` forwards to the UI manager.
+fn queued(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::ModifiersChanged(_)
+            | Event::Key { .. }
+            | Event::PointerMoved(_)
+            | Event::MouseWheel { .. }
+            | Event::PointerButton { .. }
+            | Event::PointerGone
+            | Event::WindowFocused(false)
+    )
+}
+
 impl Layer {
     /// Cursor requests use the integer pixel extent passed to the UI manager.
     fn client_pixels(&self, ui: &egui::Ui, viewport: Rect) -> [u32; 2] {
@@ -119,19 +133,50 @@ impl Layer {
 
     /// The script owner has published the new display mode and released the
     /// render target. Resize before the first press uses the hit-test tree.
+    /// `resize` runs `oh_resize_ui_v1` on the thread that owns Mono, because
+    /// a new client size can synchronously enter the managed UI.
     pub(in crate::saved_scene) fn begin_frame(
         &mut self,
         ui: &egui::Ui,
         viewport: Rect,
+        resize: impl FnOnce(super::ResizeUiV1, [u32; 2]) -> Result<()>,
     ) -> Result<bool> {
-        let [width, height] = self.client_pixels(ui, viewport);
-        (self.source.resize)(width, height);
-        self.queue_mouse(ui, viewport)
+        let size = self.client_pixels(ui, viewport);
+        resize(self.source.resize, size)?;
+        self.applied = Some(size);
+        self.queue_input(ui, viewport)
+    }
+
+    /// Input during a simulation step. Packets are queued at once unless the
+    /// client size changed since the last resize: managed code would parse
+    /// them in this step against the old layout, so from then on input waits
+    /// for the next `begin_frame`, which applies the resize first.
+    pub(in crate::saved_scene) fn queue_input_during_step(
+        &mut self,
+        ui: &egui::Ui,
+        viewport: Rect,
+    ) -> Result<bool> {
+        if self.held.is_empty() && self.applied == Some(self.client_pixels(ui, viewport)) {
+            return self.queue_input(ui, viewport);
+        }
+        if self.source.queue_mouse.is_some() && ui.ctx().current_pass_index() == 0 {
+            ui.input(|input| {
+                self.held
+                    .extend(input.raw.events.iter().filter(|e| queued(e)).cloned());
+            });
+        }
+        Ok(self.mouse.hud_buttons != 0)
     }
 
     /// Keep the camera out of drags that started on a HUD control, including
     /// the release frame. The window manager owns the actual capture state.
-    fn queue_mouse(&mut self, ui: &egui::Ui, viewport: Rect) -> Result<bool> {
+    /// Packets only enter the UI manager's queue; the managed frame dispatches
+    /// them, so this may run while a simulation step is in progress.
+    pub(in crate::saved_scene) fn queue_input(
+        &mut self,
+        ui: &egui::Ui,
+        viewport: Rect,
+    ) -> Result<bool> {
         let Some(queue) = self.source.queue_mouse else {
             return Ok(false);
         };
@@ -139,9 +184,10 @@ impl Layer {
         if ui.ctx().current_pass_index() != 0 {
             return Ok(hud_drag);
         }
+        let held = std::mem::take(&mut self.held);
         ui.ctx().input_mut(|input| {
             let mut consume = Vec::new();
-            for event in &input.raw.events {
+            for event in held.iter().chain(&input.raw.events) {
                 let (kind, pos, key, modifiers) = match *event {
                     Event::ModifiersChanged(modifiers) => {
                         if let Some(send) = self.source.queue_key {
