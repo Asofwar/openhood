@@ -979,6 +979,8 @@ fn a_waiting_request_for_the_looping_state_is_reported_as_silent() {
             ..Playback::default()
         },
     );
+    // A yielding managed client registers its one-shot filter first.
+    driver.update_event_filter(0, 8, 3, 0);
     let mut out = Frame::default();
     let result = driver.request(22, 3, NORMAL, &mut out);
     assert_eq!(result, 0);
@@ -991,6 +993,36 @@ fn a_waiting_request_for_the_looping_state_is_reported_as_silent() {
     assert!(!driver.silent_wait(result, 22, 5, NORMAL, &other));
     driver.attach_queue(None);
     assert!(!driver.silent_wait(0, 22, 3, NORMAL, &out));
+}
+
+#[test]
+fn a_request_from_a_client_that_does_not_yield_is_not_reported_as_silent() {
+    let mut driver = fixture();
+    subscribe(&mut driver);
+    driver.actors.insert(
+        22,
+        Playback {
+            current: 3,
+            loop_state: 3,
+            ..Playback::default()
+        },
+    );
+    // `RequestState(yield: false, ...)` registers no filters of its own,
+    // so the answer without events leaves nobody asleep.
+    let mut out = Frame::default();
+    let result = driver.request(22, 3, NORMAL, &mut out);
+    assert_eq!(result, 0);
+    assert!(out.events.is_empty());
+    assert!(!driver.needs_update());
+    assert!(!driver.silent_wait(result, 22, 3, NORMAL, &out));
+    // A one-shot filter for another state belongs to a different wait.
+    driver.update_event_filter(0, 8, 5, 0);
+    assert!(!driver.silent_wait(result, 22, 3, NORMAL, &out));
+    // A persistent key with the same fields is not the yielding marker.
+    driver.update_event_filter(0, 8, 3, 1);
+    assert!(!driver.silent_wait(result, 22, 3, NORMAL, &out));
+    driver.update_event_filter(0, 8, 3, 0);
+    assert!(driver.silent_wait(result, 22, 3, NORMAL, &out));
 }
 
 #[test]

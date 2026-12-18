@@ -728,9 +728,10 @@ impl SavedDriver {
 
     /// Reports a successful request that no later event of this driver can
     /// end: it has a queue, schedules no update, emitted no arrival for
-    /// `state` and no bridge callback is still due for it. The native side
-    /// cannot see whether the managed client waits (the proxy always passes
-    /// `yield = false`), so this is a candidate for a stuck wait, not proof.
+    /// `state` and no bridge callback is still due for it. The proxy always
+    /// passes `yield = false`; a yielding managed client is recognised by
+    /// the one-shot `(0, 8, state)` filter it registers before the call and
+    /// removes only after its wait. Requests without it wake nobody.
     #[cfg(any(native_stubs, test))]
     pub(crate) fn silent_wait(
         &self,
@@ -748,6 +749,7 @@ impl SavedDriver {
             && !bridged
             && flags & NO_WAIT == 0
             && self.queue_valid()
+            && self.has_one_shot_filter([0, 8, state])
             && !self.needs_update()
             && !out
                 .events
