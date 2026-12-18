@@ -45,6 +45,7 @@ pub(super) fn body(class: &str, entry: &str) -> Option<&'static str> {
         ("ScriptCore.DownloadContent", "DownloadContent_ImportLotContentsImpl") => "unsafe { crate::download_content::original::place(_arg0, _arg1, _arg2, _arg3, [_arg4, _arg5, _arg6]) }",
         ("ScriptCore.DownloadContent", "DownloadContent_ImportSimDescriptionImpl") => "unsafe { crate::download_content::original::import(crate::download_content::original::Source::Sim(_arg0.0), [_arg1, _arg2, _arg3]) }",
         ("ScriptCore.DownloadContent", "DownloadContent_SaveCustomSim") => "unsafe { crate::download_content::original::save_sim([_arg0, _arg1, _arg2], crate::wide_path(_arg3), _arg4.0, _arg5, _arg6) }",
+        ("ScriptCore.DownloadContent", "DownloadContent_SetSimSavedCallbackImpl") => "unsafe { crate::download_content::set_sim_saved_callback_interface(_arg0) };",
         ("ScriptCore.DownloadContent", "DownloadContent_SaveTravelSim") => "unsafe { crate::download_content::original::save_travel([_arg0, _arg1, _arg2], _arg3.0, _arg4) }",
         ("ScriptCore.DownloadContent", "DownloadContent_StoreHouseholdContentsImpl") => "unsafe { crate::download_content::original::store_household(_arg0, [_arg1, _arg2, _arg3]) }",
         ("ScriptCore.DownloadContent", "DownloadContent_StoreInventoryImpl") => "unsafe { crate::download_content::original::store_inventory([_arg0, _arg1, _arg2]) }",

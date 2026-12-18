@@ -79,6 +79,24 @@ pub(crate) fn set_sim_saved_callback(callback: *mut std::ffi::c_void) {
     SIM_SAVED_CALLBACK.store(callback, Ordering::Release);
 }
 
+/// The original import lends the delegate as a COM interface, which is data
+/// and cannot be called. The slot receives the delegate's native entry point,
+/// or is cleared when the entry point cannot be resolved.
+///
+/// # Safety
+/// `interface` is null or a live managed delegate interface for this call.
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+pub(crate) unsafe fn set_sim_saved_callback_interface(interface: *mut std::ffi::c_void) {
+    // SAFETY: guaranteed by the original P/Invoke signature.
+    let entry = unsafe { crate::native::delegate::callable(interface) };
+    if entry.is_none() {
+        eprintln!("DownloadContent_SetSimSavedCallbackImpl could not resolve the delegate");
+        crate::saved_native_reader::record_unimplemented("DownloadContent_SetSimSavedCallbackImpl");
+    }
+    set_sim_saved_callback(entry.unwrap_or(std::ptr::null_mut()));
+}
+
 #[cfg(native_stubs)]
 pub(crate) fn generate_guid() -> u64 {
     SOURCE.next().unwrap_or_else(|| {

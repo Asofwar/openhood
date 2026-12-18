@@ -101,6 +101,13 @@ internal static class PlacementValidatorTests
             {
                 release.Invoke(null, new object[] { 1u, state });
             }
+            IntPtr entry = (IntPtr)acquire.Invoke(null, new object[] { 2u, original });
+            Require(entry != IntPtr.Zero && entry != original, "missing original callable entry");
+            release.Invoke(null, new object[] { 2u, entry });
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            var call = Marshal.GetDelegateForFunctionPointer(entry, typeof(Check));
+            Require((bool)call.DynamicInvoke(2f, 3f, 5f, 7f), "wrong original callable arguments");
             Require(object.ReferenceEquals(listener, Marshal.GetObjectForIUnknown(original)),
                 "original caller lost its delegate");
         }
