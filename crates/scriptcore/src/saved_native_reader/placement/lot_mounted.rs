@@ -60,6 +60,15 @@ pub(super) struct Placement {
     tiles: LotSearch,
     rooms: Rooms,
     walls: OnceCell<Result<HashSet<[i32; 2]>, Unsupported>>,
+    /// A candidate to test again once managed code has answered its questions.
+    replay: Option<Replay>,
+}
+
+/// The tile, its drawn first facing and the facing that raised a question.
+struct Replay {
+    tile: [i32; 2],
+    start: u32,
+    index: usize,
 }
 
 fn diagonals(package: &Package, id: u64, level: i32) -> Result<HashSet<[i32; 2]>, Unsupported> {
@@ -178,6 +187,7 @@ impl Placement {
             tiles,
             rooms,
             walls: OnceCell::new(),
+            replay: None,
         }))
     }
 
@@ -189,12 +199,21 @@ impl Placement {
         handle: u32,
         mut validate: impl FnMut([f32; 3], f32) -> Result<bool, Unsupported>,
     ) -> Result<Option<Hit>, Unsupported> {
-        while let Some(Probe {
-            mut position,
-            angle,
-            lift,
-        }) = self.next_free(request, package, handle)?
-        {
+        super::allowance::scope(|| loop {
+            let probe = self.next_free(request, package, handle)?;
+            // A managed overlap exception is asked without the lock; the
+            // tile that raised it is then tested again.
+            if super::allowance::ask() {
+                continue;
+            }
+            let Some(Probe {
+                mut position,
+                angle,
+                lift,
+            }) = probe
+            else {
+                return Ok(None);
+            };
             // The script may move or remove objects. The next batch reads a
             // fresh placement cache and the new routing state after a refusal.
             if material(handle, package, request.flags, position, true)?
@@ -203,8 +222,7 @@ impl Placement {
                 position[1] += lift;
                 return Ok(Some((position, angle + self.heading)));
             }
-        }
-        Ok(None)
+        })
     }
 
     fn next_free(
@@ -244,7 +262,10 @@ impl Placement {
         } else {
             OtherAreas::Placement
         };
-        for tile in &mut self.tiles {
+        while let Some((tile, resume)) = match self.replay.take() {
+            Some(replay) => Some((replay.tile, Some((replay.start, replay.index)))),
+            None => self.tiles.next().map(|tile| (tile, None)),
+        } {
             let walls = self
                 .walls
                 .get_or_init(|| diagonals(package, self.lot, level))
@@ -316,12 +337,12 @@ impl Placement {
                     self.base = (angle / angle_step()).round_ties_even() as i32 as u32 & 7;
                 }
             }
-            for facing in facings(
-                self.base,
-                request.lot.facings,
-                request.flags,
-                draw_facing(true),
-            ) {
+            // A tested-again tile keeps its draw and resumes at its question.
+            let (start, skip) = resume.unwrap_or_else(|| (draw_facing(true), 0));
+            for (index, facing) in facings(self.base, request.lot.facings, request.flags, start)
+                .enumerate()
+                .skip(skip)
+            {
                 if let Some(sample) = &sample {
                     let slot = if request.lot.facings == 0 { 0 } else { facing };
                     if !sample.fits(&world, slot)? {
@@ -336,9 +357,15 @@ impl Placement {
                     routable,
                     off_lot: request.flags & ALLOW_OFF_LOT != 0,
                     temporary: request.flags & ALTERNATE_AREAS != 0,
+                    height: 0.,
                     ignored: &request.lot.ignored,
                 };
-                if !self.subject.can_place(&world, test)? {
+                let placed = self.subject.can_place(&world, test);
+                if super::allowance::waiting() {
+                    self.replay = Some(Replay { tile, start, index });
+                    return Ok(None);
+                }
+                if !placed? {
                     continue;
                 }
                 // The validator gets the unadjusted floor. The returned

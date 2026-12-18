@@ -8,7 +8,7 @@
 //! section «Собственные области объекта».
 
 use super::{
-    refuse,
+    allowance, refuse,
     subject::{inside, model_box},
     trace, PlacementTest, Refusal, Unsupported,
 };
@@ -25,6 +25,8 @@ use crate::{
     },
     special_lot_placement::CatalogPlacement,
 };
+use oh_dbpf::Package;
+use oh_formats::{lot, objd, types};
 
 /// Surface masks with established sector rules.
 const GROUND: u32 = 0x3;
@@ -49,6 +51,8 @@ pub(super) struct OwnAreas {
     pub(super) areas: Vec<OwnArea>,
     /// Whether the Model component has a box; `None` when it is unreadable.
     pub(super) model: Option<bool>,
+    /// Bottom and top of the model box, when it is readable.
+    pub(super) heights: Option<[f32; 2]>,
     /// Catalog room flag that exempts the subject from the height check.
     pub(super) clearance_exempt: bool,
     /// The subject's Script component allows a managed overlap exception.
@@ -342,13 +346,15 @@ impl OwnAreas {
             }
         }
         if !(hit & 0x10 != 0 || self.clearance_exempt || self.model == Some(false)) {
-            verdict.unknown("area_clearance", || detail("roof and storey height"));
+            self.clearance(verdict, check)?;
         }
         if hit & 0x40 == 0 {
             match self.model {
                 Some(false) => {
                     verdict.fail(Some((0xe8, 0)), "area_stairs", || detail("no model bounds"))
                 }
+                // Without flights neither stair test can meet anything.
+                Some(true) if !lot_has_stairs(world.package(), test.lot)? => {}
                 _ => verdict.unknown("area_stairs", || detail("stair flights")),
             }
         }
@@ -366,6 +372,52 @@ impl OwnAreas {
                     verdict.unknown("area_pool_table", || detail(&format!("tile={tile:?}")));
                     break;
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// Free height over the four corners of the area's box at the
+    /// subject's level. A roof item over a corner fails only when its top
+    /// lies 0.1 m inside the model's height range, so a model lower than
+    /// 0.2 m is never stopped by a roof and needs no roof data.
+    fn clearance(&self, verdict: &mut Verdict, check: &AreaTest) -> Result<(), Unsupported> {
+        let detail = |what: &str| check.detail(self.owner, what);
+        let Some([bottom, top]) = self.heights else {
+            verdict.unknown("area_clearance", || detail("model bounds"));
+            return Ok(());
+        };
+        let [low, high] = [bottom, top].map(|y| check.test.height + y);
+        // Rounding of the floor sum is kept off the boundary.
+        if high - low >= 0.2 - 1e-4 {
+            verdict.unknown("area_clearance", || {
+                detail(&format!("roof range={low}..{high}"))
+            });
+            return Ok(());
+        }
+        let lot = check.lot;
+        let level = check.at.wrapping_sub(check.area.offset);
+        let [left, top_z, right, bottom_z] = bounds(&check.shape).ok_or(Unsupported)?;
+        let [_, highest] = lot.level_range();
+        for [x, z] in [
+            [left, top_z],
+            [left, bottom_z],
+            [right, bottom_z],
+            [right, top_z],
+        ] {
+            let point = LotPoint { x, y: 0., z };
+            let tile = [x.floor() as i32, z.floor() as i32];
+            let corner = Corner {
+                level,
+                highest,
+                pool: matches!(lot.foundation_kind(tile, level)?, Some(3 | 6)),
+                inside: lot.contains(point),
+            };
+            if !corner_clearance(&corner, high, |at| lot.floor_at(point, at, false))? {
+                verdict.unknown("area_clearance", || {
+                    detail(&format!("corner=[{x}, {z}] height={high}"))
+                });
+                break;
             }
         }
         Ok(())
@@ -398,15 +450,27 @@ impl OwnAreas {
         match world.area_placement_hits(test.lot, shape, at, others, ignore) {
             Ok(hits) => {
                 for id in hits {
-                    match other_object(reader, world, id)? {
+                    match other_object(reader, id)? {
                         Other::Skip => {}
                         Other::Unknown(why) => verdict
                             .unknown("area_object", || detail(&format!("other={id:016X} {why}"))),
+                        // A decided answer needs no exception.
+                        Other::Overlap if verdict.fail.is_some() => {}
                         Other::Overlap if self.scripted && scripted(reader, id) => {
-                            // HandToolAllowIntersection decides in managed code.
-                            verdict.unknown("area_object", || {
-                                detail(&format!("other={id:016X} script"))
-                            });
+                            // HandToolAllowIntersection decides in managed code,
+                            // asked for the object's own pose after the lock is
+                            // released. An allowance clears the whole object.
+                            let level = at.wrapping_sub(check.area.offset);
+                            let matrix = lot.pose_matrix(test.local, test.angle, level)?;
+                            match allowance::answer(self.owner, id, matrix) {
+                                Some(true) => {}
+                                Some(false) => verdict.fail(None, "area_object", || {
+                                    detail(&format!("other={id:016X} script"))
+                                }),
+                                None => verdict.unknown("area_object", || {
+                                    detail(&format!("other={id:016X} script"))
+                                }),
+                            }
                         }
                         Other::Overlap => verdict
                             .fail(None, "area_object", || detail(&format!("other={id:016X}"))),
@@ -440,11 +504,7 @@ enum Other {
 
 /// The per-object filters of the original for a subject with object flag 17
 /// alone and no build categories or wall placement.
-fn other_object(
-    reader: &Reader,
-    world: &SavedSearchWorld<'_>,
-    id: u64,
-) -> Result<Other, Unsupported> {
+fn other_object(reader: &Reader, id: u64) -> Result<Other, Unsupported> {
     let state = reader
         .world
         .handle_for_guid(id)
@@ -453,8 +513,16 @@ fn other_object(
     if state.spatial.sim {
         return Ok(Other::Unknown("sim"));
     }
-    let Some(catalog) = world.catalog(id)? else {
+    // Saved custom content keeps its OBJD in the save package.
+    let Some(key) = state.catalog.filter(|key| key.type_id == types::OBJD) else {
         return Ok(Other::Skip);
+    };
+    let Some(catalog) = crate::object_factory::saved_or_catalog(key)
+        .ok()
+        .flatten()
+        .and_then(|data| objd::routing(&data).ok())
+    else {
+        return Ok(Other::Unknown("catalog"));
     };
     // The slot rule reads a catalog word and slot flags that are not mapped.
     if state.transform.and_then(|t| t.parent).is_some() {
@@ -486,6 +554,76 @@ fn other_object(
         None => Other::Unknown("model bounds"),
         Some(true) => Other::Overlap,
     })
+}
+
+/// What the lot says under one corner for the height check.
+struct Corner {
+    /// The subject's level.
+    level: i32,
+    /// The lot's top level.
+    highest: i32,
+    /// The tile under the corner has a pool foundation (kind 3 or 6).
+    pool: bool,
+    /// The corner lies on the lot.
+    inside: bool,
+}
+
+/// The original's free-height test at one corner of an area's box, outside
+/// any roof: `high` is the subject's height above its floor plus the top of
+/// its model box, `floor` the floor height of a level. Every failure of
+/// the original needs the sector kind or the floor-above query, which are
+/// not mapped to saved data, so `false` means only that the corner is not
+/// answered.
+fn corner_clearance(
+    corner: &Corner,
+    high: f32,
+    floor: impl Fn(i32) -> Result<f32, Unsupported>,
+) -> Result<bool, Unsupported> {
+    if corner.pool || !corner.inside {
+        return Ok(true);
+    }
+    let level = corner.level;
+    if level != 0 && high < 3. {
+        // A low model passes before the sector kind is read.
+        return Ok(high < 1.125);
+    }
+    let storeys = match level {
+        0.. => (f64::from(high * (1. / 3.)).ceil() as i32).clamp(1, 3),
+        -1 => 1,
+        _ => return Ok(false),
+    };
+    let base = floor(level)?;
+    for i in 1..=storeys {
+        let above = level + i;
+        if above > corner.highest {
+            return Ok(true);
+        }
+        let taller = if level < 0 {
+            high > i as f32 * 3.
+        } else {
+            high > floor(above)? - base
+        };
+        if taller {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Whether the lot keeps any modular stair flight. The original tests
+/// the area against the lot's flight table, which this resource saves.
+fn lot_has_stairs(package: &Package, lot: u64) -> Result<bool, Unsupported> {
+    let key = oh_dbpf::Tgi {
+        type_id: lot::MODULAR_STAIRS_TYPE,
+        group: 0,
+        instance: lot,
+    };
+    let Some(entry) = package.entries().iter().find(|entry| entry.tgi == key) else {
+        return Ok(false);
+    };
+    let bytes = package.read(entry).map_err(|_| Unsupported)?;
+    let flights = lot::parse_modular_stairs(&bytes).map_err(|_| Unsupported)?;
+    Ok(!flights.is_empty())
 }
 
 #[cfg(test)]
@@ -527,6 +665,82 @@ mod tests {
         assert_eq!(surface_passes(GROUND, 0, false, &pool), Some(false));
         assert_eq!(surface_passes(GROUND, 1, false, &dry), Some(false));
         assert_eq!(surface_passes(GROUND, 0, true, &dry), None);
+    }
+
+    #[test]
+    fn a_low_model_clears_every_storey_outside_roofs() {
+        let floors = |level: i32| Ok(level as f32 * 3.);
+        let at = |level, highest| Corner {
+            level,
+            highest,
+            pool: false,
+            inside: true,
+        };
+        // Ground floor with a storey above: the storey is three metres up.
+        assert_eq!(corner_clearance(&at(0, 2), 0., floors), Ok(true));
+        assert_eq!(corner_clearance(&at(0, 2), 2.9, floors), Ok(true));
+        // Taller than the storey: the floor-above query decides.
+        assert_eq!(corner_clearance(&at(0, 2), 3.5, floors), Ok(false));
+        // Nothing above the top storey.
+        assert_eq!(corner_clearance(&at(2, 2), 5., floors), Ok(true));
+        // An upper storey below 1.125 m passes without the sector kind.
+        assert_eq!(corner_clearance(&at(1, 2), 1., floors), Ok(true));
+        assert_eq!(corner_clearance(&at(1, 2), 2., floors), Ok(false));
+        // A pool tile or a corner off the lot passes at once.
+        let pool = Corner {
+            pool: true,
+            ..at(0, 2)
+        };
+        assert_eq!(corner_clearance(&pool, 9., floors), Ok(true));
+        let off = Corner {
+            inside: false,
+            ..at(0, 2)
+        };
+        assert_eq!(corner_clearance(&off, 9., floors), Ok(true));
+        // Below ground the same sector rule applies under three metres;
+        // from there one storey up is checked only above three metres.
+        assert_eq!(corner_clearance(&at(-1, 2), 1., floors), Ok(true));
+        assert_eq!(corner_clearance(&at(-1, 2), 3., floors), Ok(true));
+        assert_eq!(corner_clearance(&at(-1, 2), 4., floors), Ok(false));
+        assert_eq!(corner_clearance(&at(-2, 2), 0., floors), Ok(true));
+        assert_eq!(corner_clearance(&at(-2, 2), 3.5, floors), Ok(false));
+    }
+
+    #[test]
+    fn a_lot_without_saved_flights_has_no_stairs() {
+        use oh_dbpf::PackageWriter;
+        let package = |stairs: Option<Vec<u8>>| {
+            let mut writer = PackageWriter::new();
+            if let Some(bytes) = stairs {
+                let key = oh_dbpf::Tgi {
+                    type_id: lot::MODULAR_STAIRS_TYPE,
+                    group: 0,
+                    instance: 0x49,
+                };
+                writer.add(key, &bytes, false).unwrap();
+            }
+            Package::from_bytes(writer.finish().unwrap()).unwrap()
+        };
+        let words =
+            |values: &[u32]| -> Vec<u8> { values.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        // An emptied table keeps its header: version, flights, railings.
+        assert_eq!(lot_has_stairs(&package(None), 0x49), Ok(false));
+        assert_eq!(
+            lot_has_stairs(&package(Some(words(&[6, 0, 0]))), 0x49),
+            Ok(false)
+        );
+        let mut flight = words(&[6, 1, 42]);
+        flight.extend([7u16, 3, 5, 9].into_iter().flat_map(u16::to_le_bytes));
+        flight.extend(123u64.to_le_bytes());
+        flight.extend(4u32.to_le_bytes());
+        flight.extend([0; 24]);
+        flight.extend(0u32.to_le_bytes());
+        flight.extend(0u32.to_le_bytes());
+        assert_eq!(lot_has_stairs(&package(Some(flight)), 0x49), Ok(true));
+        assert_eq!(
+            lot_has_stairs(&package(Some(words(&[9]))), 0x49),
+            Err(Unsupported)
+        );
     }
 
     #[test]

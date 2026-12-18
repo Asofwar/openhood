@@ -318,6 +318,12 @@ impl<'a> SavedSearchWorld<'a> {
         self.reader
     }
 
+    /// The package that supplies the lots' resources.
+    #[cfg(native_stubs)]
+    pub(crate) fn package(&self) -> &'a Package {
+        self.package
+    }
+
     /// World sea height, or the dry-world value without world water.
     #[cfg(native_stubs)]
     pub(crate) fn sea_height(&self) -> f32 {

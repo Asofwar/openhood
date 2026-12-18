@@ -32,6 +32,9 @@ pub(in crate::saved_native_reader) struct PlacementTest<'a> {
     pub(in crate::saved_native_reader) off_lot: bool,
     /// TemporaryPlacement: other objects are tested with their routing areas.
     pub(in crate::saved_native_reader) temporary: bool,
+    /// Height of the tested position above the floor of its level. The lot
+    /// search always tests at the floor.
+    pub(in crate::saved_native_reader) height: f32,
     pub(in crate::saved_native_reader) ignored: &'a [u64],
 }
 
@@ -102,6 +105,12 @@ impl PlacementSubject {
             Some(OwnAreas {
                 owner,
                 model: model_box(reader, subject),
+                heights: subject
+                    .spatial
+                    .model
+                    .then(|| map_tag::local_bounds(reader, subject).ok())
+                    .flatten()
+                    .map(|[low, high]| [low[1], high[1]]),
                 clearance_exempt: own_catalog(subject)?.room_categories & 0x800 != 0,
                 scripted: scripted(reader, owner),
                 restricted_editor: modes::is_restricted() && reader.play_mode.editor(),
