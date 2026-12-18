@@ -351,10 +351,15 @@ namespace OpenHood.Compat
 
         // Diagnostic only: keep a live session going past unsupported calls and log each new one.
         // Everything after the first such call rests on a refused answer, so it proves nothing.
+        private static bool liveContinueAnnounced;
+
         private static bool LiveContinueRequested()
         {
-            return Environment.GetEnvironmentVariable("OPENHOOD_LIVE_CONTINUE") == "1";
+            return LiveContinue() == 1;
         }
+
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_live_continue", ExactSpelling = true)]
+        private static extern int LiveContinue();
 
         private static bool LiveWindowRequested()
         {
@@ -632,8 +637,16 @@ namespace OpenHood.Compat
                 () =>
                 {
                     CheckSavedLookupFailure(scope);
-                    if (CanPostLoad(scope.Reader) != 1 && !LiveContinueRequested())
-                        throw new InvalidOperationException("The live saved world requested an unsupported native operation.");
+                    if (CanPostLoad(scope.Reader) != 1)
+                    {
+                        if (!LiveContinueRequested())
+                            throw new InvalidOperationException("The live saved world requested an unsupported native operation.");
+                        if (!liveContinueAnnounced)
+                        {
+                            liveContinueAnnounced = true;
+                            Console.Error.WriteLine("LIVE_CONTINUE the session keeps going past unsupported calls");
+                        }
+                    }
                 }, profile);
         }
 
