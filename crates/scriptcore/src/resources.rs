@@ -727,12 +727,13 @@ pub(crate) fn resource_exists(resource_key: [u8; 16]) -> i8 {
     i8::from(resource_exists_by_key(&key))
 }
 
-/// Whether the installed packages hold the key, or `None` before the game
-/// lookup is ready.
+/// Whether a lookup of the key finds a resource in the installed packages,
+/// under the key or its paired key, or `None` before the game lookup is
+/// ready.
 pub(crate) fn installed_resource_exists(key: &Tgi) -> Option<bool> {
-    XML_RESOURCES
-        .get()
-        .map(|resources| resources.vfs.get(key).is_some())
+    XML_RESOURCES.get().map(|resources| {
+        crate::manager_key::present(*key, |candidate| resources.vfs.get(candidate).is_some())
+    })
 }
 
 /// The UI can also load memory images before any save is written.

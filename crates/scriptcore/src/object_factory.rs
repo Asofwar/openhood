@@ -598,12 +598,25 @@ pub(super) fn catalog_materials(
     Ok(bindings)
 }
 
+/// The resource a lookup of `key` opens in the save or the player's
+/// packages, by the resource manager's rule: the exact key in either, else
+/// its paired key.
 pub(super) fn saved_or_catalog(key: Tgi) -> Result<Option<std::borrow::Cow<'static, [u8]>>> {
-    if let Some(data) = crate::save_resource_scope::with_resource(&key, |bytes| Ok(bytes.to_vec()))?
-    {
-        return Ok(Some(std::borrow::Cow::Owned(data)));
-    }
-    catalog_resource(key)
+    Ok(find_saved_or_catalog(key)?.map(|(_, data)| data))
+}
+
+/// [`saved_or_catalog`] with the key the resource was found under.
+pub(super) fn find_saved_or_catalog(
+    key: Tgi,
+) -> Result<Option<(Tgi, std::borrow::Cow<'static, [u8]>)>> {
+    crate::manager_key::find(key, |key| {
+        if let Some(data) =
+            crate::save_resource_scope::with_resource(&key, |bytes| Ok(bytes.to_vec()))?
+        {
+            return Ok(Some(std::borrow::Cow::Owned(data)));
+        }
+        catalog_resource(key)
+    })
 }
 
 pub(super) fn read_model_bindings<'a>(
