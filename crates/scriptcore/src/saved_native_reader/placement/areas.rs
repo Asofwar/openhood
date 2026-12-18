@@ -21,7 +21,7 @@ use crate::{
     },
     saved_native_reader::{
         footprints::{scripted, tile_sims},
-        range_candidates_reference, QueryCandidates, Reader,
+        sight, sim_shape, Reader,
     },
     special_lot_placement::CatalogPlacement,
 };
@@ -512,26 +512,36 @@ impl OwnAreas {
         // The world index adds Sim bodies near the area's tiles on the lot.
         // Each one is tested like any other Sim, which is not analysed.
         let [x, z, radius] = sim_disc(shape, lot.dimensions()).ok_or(Unsupported)?;
-        let [wx, wz] = lot.world_xz([x, z]);
-        let floor = lot.floor_at(LotPoint { x, y: 0., z }, at, false)?;
-        let mut sims = QueryCandidates::default();
-        // A pool or platform under the centre lifts it by 2.75 m.
-        for y in [floor, floor + 2.75] {
-            range_candidates_reference(reader, [wx, y, wz], radius, &mut sims);
-        }
-        let near = sims.confirmed.iter().chain(&sims.uncertain).find(|&&id| {
-            !ignore(id)
-                && reader
-                    .world
-                    .handle_for_guid(id)
-                    .and_then(|h| reader.world.get(h))
-                    .is_some_and(|object| object.spatial.sim)
+        let centre = lot.world_xz([x, z]);
+        let near = reader.world.iter().find(|object| {
+            object.spatial.sim
+                && !ignore(object.guid)
+                && sim_reaches(reader, object.guid, centre, radius) != Some(false)
         });
-        if let Some(id) = near {
-            verdict.unknown("area_world_objects", || detail(&format!("sim={id:016X}")));
+        if let Some(object) = near {
+            verdict.unknown("area_world_objects", || {
+                detail(&format!("sim={:016X}", object.guid))
+            });
         }
         Ok(())
     }
+}
+
+/// Whether a Sim's body can be found by the area's Sim query around the
+/// world `centre` with `radius`. The query admits a body whose centre or
+/// foot point lies within the radius plus its bounding radius. The vertical
+/// distance and the visibility flag are left out, so `Some(false)` is only
+/// given for a body that no query height or state can reach. A body without
+/// an exact pose is `None`.
+fn sim_reaches(reader: &Reader, guid: u64, [x, z]: [f32; 2], radius: f32) -> Option<bool> {
+    let shape = sim_shape(reader, guid)?;
+    let (body, exact) = sight::sim_record(reader, guid, shape)?;
+    if !exact {
+        return None;
+    }
+    let [dx, dz] = [body.center[0] - x, body.center[2] - z];
+    // A tolerance for the rounding of the squared sums of the original.
+    Some((dx * dx + dz * dz).sqrt() <= radius + body.bound_squared.sqrt() + 1e-3)
 }
 
 /// Centre `[x, z]` and radius of the original's Sim query for an area:

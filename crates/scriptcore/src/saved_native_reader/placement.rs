@@ -55,8 +55,17 @@ pub(super) fn trace(stage: &str, detail: impl FnOnce() -> String) {
 /// Leave an unsupported placement rule diagnosable, then refuse it.
 #[cfg(native_stubs)]
 pub(super) fn refuse<T>(stage: &str, detail: impl FnOnce() -> String) -> Result<T, Unsupported> {
+    #[cfg(test)]
+    REFUSED.with(|refused| *refused.borrow_mut() = Some(stage.to_owned()));
     trace(stage, detail);
     Err(Unsupported)
+}
+
+#[cfg(all(native_stubs, test))]
+thread_local! {
+    /// The stage of the last refusal on this thread, for tests.
+    pub(super) static REFUSED: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
 }
 const STREETS: u32 = 0x80;
 const SIDEWALKS: u32 = 0x100;
