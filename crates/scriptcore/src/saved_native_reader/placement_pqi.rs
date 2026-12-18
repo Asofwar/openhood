@@ -4,7 +4,7 @@
 use super::{
     ground_height, map_tag,
     offscreen_road::{blocking_follower, slope},
-    placement::{refuse, trace, PlacementSubject, PlacementTest, Refusal, ROUTABLE},
+    placement::{refuse, trace, PlacementSubject, PlacementTest, Refusal, ALLOW_OFF_LOT, ROUTABLE},
     Reader, READERS,
 };
 use crate::{
@@ -25,8 +25,7 @@ pub(crate) mod errors;
 const ENTRY: &str = "World_TestObjectPlacementPQI";
 const SKIP_SLOPE: u32 = 0x20_0000;
 const CHECK_POND: u32 = 0x40_0000;
-const LOT_CONSTRAINTS: u32 =
-    0x40 | 0x200 | 0x2000 | 0x8000 | 0x1_0000 | 0x4_0000 | 0x10_0000 | 0x200_0000;
+const LOT_CONSTRAINTS: u32 = 0x40 | 0x200 | 0x2000 | 0x8000 | 0x1_0000 | 0x10_0000 | 0x200_0000;
 
 /// The supplied quaternion turns +Z. The game levels that direction before
 /// comparing it with +Z, then subtracts the lot heading from the signed turn.
@@ -118,9 +117,18 @@ fn refusal(
             routable: options & ROUTABLE != 0,
             ignored,
         };
-        if let Some(reason) =
-            PlacementSubject::new(reader, object.guid, level)?.refusal(&world, query)?
-        {
+        let subject = PlacementSubject::new(reader, object.guid, level)?;
+        // The bit skips only the bounds test. The remaining checks of an
+        // outline that crosses the lot edge are not established.
+        if options & ALLOW_OFF_LOT != 0 && subject.leaves_lot(&world, query)? {
+            return refuse("pqi_off_lot", || {
+                format!(
+                    "object={:016X} lot={:016X} flags={options:#x} local={:?}",
+                    object.guid, lot.id, query.local
+                )
+            });
+        }
+        if let Some(reason) = subject.refusal(&world, query)? {
             return Ok(Some(reason));
         }
     } else {

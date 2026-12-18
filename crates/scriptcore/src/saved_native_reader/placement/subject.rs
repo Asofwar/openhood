@@ -97,6 +97,25 @@ impl PlacementSubject {
         Ok(self.refusal(world, test)?.is_none())
     }
 
+    /// A Sim octagon can cross the lot rectangle while its centre stays
+    /// inside. A model without placement areas has no outline to test.
+    /// Earlier centre and level refusals take precedence.
+    pub(in crate::saved_native_reader) fn leaves_lot(
+        &self,
+        world: &SavedSearchWorld<'_>,
+        test: PlacementTest<'_>,
+    ) -> Result<bool, Unsupported> {
+        let lot = world.lot(test.lot).ok_or(Unsupported)?;
+        let [x, z] = test.local;
+        if !self.sim_outline
+            || !lot.contains(LotPoint { x, y: 0., z })
+            || lot.layer(self.level).is_none()
+        {
+            return Ok(false);
+        }
+        Ok(!inside(lot, &test.outline())?)
+    }
+
     pub(in crate::saved_native_reader) fn refusal(
         &self,
         world: &SavedSearchWorld<'_>,
@@ -159,15 +178,7 @@ pub(in crate::saved_native_reader) fn support_failure(
 ) -> Result<Option<Refusal>, Unsupported> {
     let limits = bounds(shape).ok_or(Unsupported)?;
     let [left, top, right, bottom] = limits;
-    if !lot.contains(LotPoint {
-        x: left,
-        y: 0.,
-        z: top,
-    }) || !lot.contains(LotPoint {
-        x: right,
-        y: 0.,
-        z: bottom,
-    }) {
+    if !inside(lot, shape)? {
         return Ok(Some(Refusal::Outside));
     }
     for i in left.floor() as i32..right.ceil() as i32 {
@@ -193,6 +204,20 @@ pub(in crate::saved_native_reader) fn support_failure(
         }
     }
     Ok(None)
+}
+
+/// Both corners of the outline's bounding box lie within the lot, edges included.
+fn inside(lot: &LotView, shape: &[[f32; 2]]) -> Result<bool, Unsupported> {
+    let [left, top, right, bottom] = bounds(shape).ok_or(Unsupported)?;
+    Ok(lot.contains(LotPoint {
+        x: left,
+        y: 0.,
+        z: top,
+    }) && lot.contains(LotPoint {
+        x: right,
+        y: 0.,
+        z: bottom,
+    }))
 }
 
 /// A missing component and a resolved component with no enabled placement

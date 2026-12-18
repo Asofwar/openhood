@@ -1062,6 +1062,63 @@ fn placement_pqi_checks_the_supplied_outline_without_searching_for_a_clear_tile(
 
 #[test]
 #[allow(unsafe_code)]
+fn allow_off_lot_only_matters_for_an_outline_that_leaves_the_lot() {
+    use crate::saved_native_reader::placement_pqi;
+    use std::ptr::null;
+
+    // Routable, streets, sidewalks and AllowOffLot, as a UFO jig at a mailbox.
+    const JIG: u32 = 0x4_0190;
+    with_lot(|package| {
+        let model = model_request(MOVABLE_MODEL);
+        let at = |object, flags, point: [f32; 3]| {
+            let rotation = [0_f32, 0., 0., 1.];
+            unsafe {
+                placement_pqi::test(
+                    object,
+                    flags,
+                    null(),
+                    point.as_ptr().cast(),
+                    rotation.as_ptr().cast(),
+                )
+            }
+        };
+        let unsupported = || {
+            READERS
+                .lock()
+                .unwrap()
+                .active
+                .as_ref()
+                .unwrap()
+                .unimplemented
+                .get("World_TestObjectPlacementPQI")
+                .copied()
+        };
+        // A plain model and a Sim octagon inside the lot ignore the bit.
+        assert_eq!(at(model.object, JIG, [1.5, 5., 1.5]), 1);
+        assert_eq!(at(7, JIG, [0.5, 5., 0.5]), at(7, 0x190, [0.5, 5., 0.5]));
+        // The lot search adds StayInRoom and only yields tiles inside the lot.
+        let search = |flags| {
+            let mut query = model_request(MOVABLE_MODEL);
+            query.flags = flags;
+            // The first facing of each tile is random, so compare the point.
+            mounted::find(query, Some(package), |_, _| Ok(true))
+                .map(|found| found.map(|(point, _)| point))
+        };
+        assert_eq!(search(JIG | 2), Ok(Some([2.5, 5., 0.5])));
+        assert_eq!(search(0x192), search(JIG | 2));
+        assert_eq!(unsupported(), None);
+        // The centre is inside the lot, the octagon is not. Without the bit
+        // the bounds test refuses. With it, the original skips that test.
+        let edge = [0.1, 5., 0.5];
+        assert_eq!(at(7, 0, edge), 0);
+        assert_eq!(unsupported(), None);
+        assert_eq!(at(7, JIG, edge), 0);
+        assert_eq!(unsupported(), Some(1));
+    });
+}
+
+#[test]
+#[allow(unsafe_code)]
 fn placement_pqi_distinguishes_missing_inputs_from_unsupported_constraints() {
     use crate::saved_native_reader::placement_pqi;
     use std::ptr::null;
