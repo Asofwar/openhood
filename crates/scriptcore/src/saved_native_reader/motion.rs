@@ -136,21 +136,25 @@ impl ShapePose {
 #[cfg(native_stubs)]
 pub(super) fn carry_shapes(reader: &mut Reader, guid: u64) {
     // The footprint is registered where the object stands. Without a cached
-    // placement (as after attaching to a parent that has none) the lot under
-    // its position decides, by the rule route placement uses; lot 0 is
-    // outside every lot.
-    let lot = reader.locations.get(&guid).map(|placed| placed.lot).or_else(|| {
-        let position = reader.world.world_pose(guid)?.position;
-        let global = reader.global_object_group;
-        let group = manager_for_position(
-            global,
-            &reader.lot_ids,
-            reader.routing.as_ref(),
-            0,
-            position,
-        )?;
-        Some(if group == global { 0 } else { group })
-    });
+    // placement (as after detaching an object the global manager holds) the
+    // lot under its position decides, by the rule route placement uses; lot 0
+    // is outside every lot.
+    let lot = reader
+        .locations
+        .get(&guid)
+        .map(|placed| placed.lot)
+        .or_else(|| {
+            let position = reader.world.world_pose(guid)?.position;
+            let global = reader.global_object_group;
+            let group = manager_for_position(
+                global,
+                &reader.lot_ids,
+                reader.routing.as_ref(),
+                0,
+                position,
+            )?;
+            Some(if group == global { 0 } else { group })
+        });
     let Some(routing) = reader.routing.as_mut().filter(|r| !r.owner_removed(guid)) else {
         return;
     };

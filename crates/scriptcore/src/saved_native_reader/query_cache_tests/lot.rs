@@ -417,8 +417,8 @@ fn the_carry_trace_names_the_cause_poses_and_location() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Drops the owner's cached placement, as an attachment to a parent
-/// without one does.
+/// Drops the owner's cached placement, as detaching an object the global
+/// manager holds does.
 fn forget_location() {
     let mut readers = READERS.lock().unwrap();
     readers.active.as_mut().unwrap().locations.remove(&17);
