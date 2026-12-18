@@ -288,12 +288,14 @@ fn attach_bone_in(
     let Some(frame) = joint.resolve(reader)? else {
         return Ok(NO_BONE);
     };
+    let bases = super::super::motion::lag_bases(reader, child);
     let before = super::super::motion::subtree_insertions(reader, child);
     let status = reader
         .world
         .attach_with_offset(child, local, frame, false)
         .context("unresolved bone attachment")?;
     super::super::motion::reindex_moved(reader, before);
+    super::super::motion::trace_footprint_lag(reader, bases, "slot");
     if status == SlotAttachment::Attached {
         attached(reader, child, link.guid, Some(joint));
     } else if status == SlotAttachment::Unchanged {
@@ -440,6 +442,7 @@ fn attach(
         frame.iter().flatten().all(|v| v.is_finite()),
         "invalid slot frame"
     );
+    let bases = super::super::motion::lag_bases(reader, child);
     let before = super::super::motion::subtree_insertions(reader, child);
     // The body composes the slot's static frame, not the joint's pose.
     // `attachment_slot` refused rows with an authored adjustment or a
@@ -465,6 +468,7 @@ fn attach(
     }
     .context("unresolved attachment hierarchy")?;
     super::super::motion::reindex_moved(reader, before);
+    super::super::motion::trace_footprint_lag(reader, bases, "slot");
     if status == SlotAttachment::Attached {
         attached(reader, child, parent, joint);
     }

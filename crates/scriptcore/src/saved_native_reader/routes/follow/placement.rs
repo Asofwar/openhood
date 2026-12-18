@@ -26,6 +26,7 @@ pub(super) fn apply(
             .handle_for_guid(guid)
             .and_then(|handle| reader.world.get(handle))
             .is_some_and(|object| object.spatial.sim);
+    let bases = crate::saved_native_reader::motion::lag_bases(reader, guid);
     let changed = reader
         .world
         .set_route_pose(guid, position, rotation, |object, _| {
@@ -97,6 +98,7 @@ pub(super) fn apply(
             }
         }
     }
+    crate::saved_native_reader::motion::trace_footprint_lag(reader, bases, "route");
     reader.query_revision = reader.query_revision.wrapping_add(1);
     Ok(camera::update_follow(reader))
 }
