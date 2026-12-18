@@ -15,26 +15,50 @@ pub(crate) fn idle_at_current_location(
         return 0;
     };
     check(reader, guid, ignore_ids, radius, flags).unwrap_or_else(|refused| {
-        if std::env::var_os("OPENHOOD_ROUTE_TRACE").is_some() {
+        if tracing() {
             let position = world_position(reader, guid);
-            eprintln!("{}", refusal_line(guid, refused, radius, flags, position));
+            eprintln!("{}", refusal_line(guid, &refused, radius, flags, position));
         }
         record_unimplemented_in(reader, "RouteManager_IsOkToIdleAtCurrentLocation");
         0
     })
 }
 
+fn tracing() -> bool {
+    std::env::var_os("OPENHOOD_ROUTE_TRACE").is_some()
+}
+
+/// The step of the check OpenHood could not answer. For `sim_range`, and
+/// only while tracing, also the Sim whose range record is uncertain and its
+/// distance from the query point when that can be measured.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Refusal {
+    pub(super) check: &'static str,
+    pub(super) other: Option<(u64, Option<f32>)>,
+}
+
+impl From<&'static str> for Refusal {
+    fn from(check: &'static str) -> Self {
+        Self { check, other: None }
+    }
+}
+
 /// One `IDLE_FAIL` line naming the step of the check OpenHood could not answer.
 fn refusal_line(
     guid: u64,
-    check: &str,
+    refused: &Refusal,
     radius: f32,
     flags: u32,
     position: Option<[f32; 3]>,
 ) -> String {
-    format!(
+    let check = refused.check;
+    let mut line = format!(
         "IDLE_FAIL guid={guid:016X} check={check} radius={radius} flags={flags:08X} position={position:?}"
-    )
+    );
+    if let Some((other, distance)) = refused.other {
+        line += &format!(" other={other:016X} distance={distance:?}");
+    }
+    line
 }
 
 // A saved slot chain composes rigid transforms. Its affine basis can
@@ -55,7 +79,7 @@ pub(super) fn check(
     ignore_ids: impl FnOnce() -> Option<Option<Vec<u64>>>,
     radius: f32,
     flags: u32,
-) -> Result<u32, &'static str> {
+) -> Result<u32, Refusal> {
     if guid == 0 {
         return Ok(0);
     }
@@ -87,7 +111,12 @@ pub(super) fn check(
     }
     if reader
         .route_person_except(position, radius, &ignored, None)
-        .map_err(|Unsupported| "sim_range")?
+        .map_err(|Unsupported| Refusal {
+            check: "sim_range",
+            other: tracing()
+                .then(|| reader.uncertain_route_person(position, radius, &ignored))
+                .flatten(),
+        })?
         .is_some()
     {
         return Ok(4);
@@ -112,22 +141,38 @@ pub(super) fn check(
         Ok(world.idle_rejection(position, location, &ignored, radius, flags))
     })
     .map_err(|Unsupported| "search_world")?
+    .map_err(Refusal::from)
 }
 
 #[cfg(test)]
 mod tests {
+    use super::{refusal_line, Refusal};
+
     #[test]
     fn a_refusal_line_names_the_check_and_its_inputs() {
         assert_eq!(
-            super::refusal_line(
+            refusal_line(
                 0x8B09_0051_4BB8_3EB0,
-                "sim_range",
+                &"room".into(),
                 0.25,
                 0x2110,
                 Some([1.5, 2., -3.])
             ),
-            "IDLE_FAIL guid=8B0900514BB83EB0 check=sim_range radius=0.25 flags=00002110 \
+            "IDLE_FAIL guid=8B0900514BB83EB0 check=room radius=0.25 flags=00002110 \
              position=Some([1.5, 2.0, -3.0])"
+        );
+    }
+
+    #[test]
+    fn a_range_refusal_line_names_the_uncertain_sim_and_its_distance() {
+        let refused = Refusal {
+            check: "sim_range",
+            other: Some((0x42, Some(0.25))),
+        };
+        assert_eq!(
+            refusal_line(7, &refused, 0.25, 0x2110, None),
+            "IDLE_FAIL guid=0000000000000007 check=sim_range radius=0.25 flags=00002110 \
+             position=None other=0000000000000042 distance=Some(0.25)"
         );
     }
 }

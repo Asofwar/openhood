@@ -17,20 +17,28 @@ fn choose(
     (kind, steering): (u32, u32),
     entry: RangeMatch,
 ) -> Result<(), Unsupported> {
-    let (id, near, visible, _) = entry;
-    let classes = if slot_reference.is_some() { 0x60 } else { 0x40 };
-    if ignored.contains(&id)
-        || slot_reference == Some(id)
-        || !visible
-        || kind & classes == 0
-        || (slot_reference.is_some() && steering != 1)
-    {
+    if !eligible(ignored, slot_reference, (kind, steering), &entry) {
         return Ok(());
     }
-    if near.ok_or(Unsupported)? {
+    if entry.1.ok_or(Unsupported)? {
         hits.push(entry);
     }
     Ok(())
+}
+
+/// Whether the range answer of `entry` decides the query at all.
+fn eligible(
+    ignored: &[u64],
+    slot_reference: Option<u64>,
+    (kind, steering): (u32, u32),
+    &(id, _, visible, _): &RangeMatch,
+) -> bool {
+    let classes = if slot_reference.is_some() { 0x60 } else { 0x40 };
+    !(ignored.contains(&id)
+        || slot_reference == Some(id)
+        || !visible
+        || kind & classes == 0
+        || (slot_reference.is_some() && steering != 1))
 }
 
 fn first(hits: Vec<RangeMatch>, ordered: bool) -> Result<Option<u64>, Unsupported> {
@@ -152,6 +160,52 @@ impl Reader {
                 )?;
             }
             first(hits, slot_reference.is_some())
+        })
+    }
+
+    /// The first record that makes [`Self::route_person_except`] (without a
+    /// slot reference) refuse, in the same order, with its distance from
+    /// `center` when OpenHood can measure one. Diagnostics only.
+    pub(super) fn uncertain_route_person(
+        &self,
+        center: [f32; 3],
+        radius: f32,
+        ignored: &[u64],
+    ) -> Option<(u64, Option<f32>)> {
+        with_query_cache(self, |cache| {
+            let range = cache.range(self);
+            let open = |entry: &RangeMatch| {
+                entry.1.is_none() && eligible(ignored, None, self.route_person_kind(entry.0), entry)
+            };
+            let indices: Vec<usize> = match range.grid.candidates(center, radius) {
+                Some(indices) => indices.into_iter().map(|i| i as usize).collect(),
+                None => (0..range.records.len()).collect(),
+            };
+            if let Some(index) = indices
+                .into_iter()
+                .find(|&index| open(&range.evaluate(index, center, radius)))
+            {
+                return Some((range.guids[index], range.records[index].distance(center)));
+            }
+            let mut joined: Vec<_> = self
+                .dynamic
+                .iter()
+                .filter(|(id, object)| {
+                    object.manager.is_some() && !range.spatial.contains(id) && !ignored.contains(id)
+                })
+                .map(|(&id, object)| (object.manager_order, id))
+                .collect();
+            joined.sort_unstable();
+            joined.into_iter().find_map(|(_, id)| {
+                let visible = self
+                    .world
+                    .handle_for_guid(id)
+                    .and_then(|h| self.world.get(h))
+                    .is_some_and(|state| state.spatial.query_visible);
+                let record = RangeRecord::new(self, id);
+                let (near, node) = record.answer(center, radius);
+                open(&(id, near, visible, node)).then(|| (id, record.distance(center)))
+            })
         })
     }
 }

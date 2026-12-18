@@ -103,8 +103,12 @@ pub(in crate::saved_native_reader::routes) fn mounted(
         });
         body
     };
+    // 9 has no pose, so its range record stays open.
+    let mut unplaced = body(9, start);
+    unplaced.transform = None;
     let scene =
-        NativeObjects::from_saved([body(actor, start), body(42, end), body(7, end)]).unwrap();
+        NativeObjects::from_saved([body(actor, start), body(42, end), body(7, end), unplaced])
+            .unwrap();
     let previous_world = std::mem::replace(&mut reader.world, scene);
     let previous_guids = std::mem::replace(&mut reader.spatial_guids, vec![actor, 42, 7]);
     let previous_shapes = std::mem::replace(
@@ -117,7 +121,7 @@ pub(in crate::saved_native_reader::routes) fn mounted(
     reader.query_revision += 1;
     assert_eq!(
         waiting::check(reader, actor, || None, 0.25, 0x2110),
-        Err("ignore_ids")
+        Err("ignore_ids".into())
     );
     assert_eq!(
         waiting::check(reader, actor, || Some(Some(vec![actor])), 0.25, 0x2110),
@@ -140,6 +144,24 @@ pub(in crate::saved_native_reader::routes) fn mounted(
         Ok(0)
     );
     idle_on_a_road(reader, actor);
+    reader.spatial_guids.push(9);
+    reader
+        .spatial_shapes
+        .insert(9, crate::saved_native_reader::SavedSpatialShape::Human);
+    reader.query_revision += 1;
+    assert_eq!(
+        waiting::check(reader, actor, || Some(Some(vec![actor])), 0.25, 0x2110)
+            .map_err(|refused| refused.check),
+        Err("sim_range")
+    );
+    assert_eq!(
+        reader.uncertain_route_person(start, 0.25, &[actor]),
+        Some((9, None))
+    );
+    assert_eq!(
+        reader.uncertain_route_person(start, 0.25, &[actor, 9]),
+        None
+    );
     reader.spatial_guids = previous_guids;
     reader.spatial_shapes = previous_shapes;
     reader.query_revision += 1;

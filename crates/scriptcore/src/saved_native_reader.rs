@@ -6697,6 +6697,24 @@ impl RangeRecord {
         }
     }
 
+    /// The nearer distance from `query` to the centre or the lowered
+    /// centre, when the record has a position. Diagnostics only.
+    fn distance(&self, query: [f32; 3]) -> Option<f32> {
+        let from = |centre: [f32; 3]| {
+            let [dx, dy, dz] = [0, 1, 2].map(|i| centre[i] - query[i]);
+            (dx * dx + dy * dy + dz * dz).sqrt()
+        };
+        match self {
+            Self::Never
+            | Self::Unshaped(sight::UnshapedReach::Unknown | sight::UnshapedReach::Absent) => None,
+            Self::Measured { centre, drop, .. } => {
+                let [x, y, z] = *centre;
+                Some(from(*centre).min(from([x, y + drop, z])))
+            }
+            Self::Unshaped(sight::UnshapedReach::Point(point, _)) => Some(from(*point)),
+        }
+    }
+
     /// Where the record can answer anything but "out of range".
     fn reach(&self) -> query_index::Reach {
         use query_index::Reach;
@@ -6898,6 +6916,22 @@ mod tests {
         // A negative sine gives negative zeros, as the native product does.
         let [x, _, z, _] = y_rotation(-1.);
         assert!(x.is_sign_negative() && z.is_sign_negative());
+    }
+
+    #[cfg(native_stubs)]
+    #[test]
+    fn a_capsule_reports_the_nearer_of_its_two_centres() {
+        use super::{sight::UnshapedReach, RangeRecord};
+        let capsule = RangeRecord::Measured {
+            centre: [0., 2.5, 0.],
+            drop: -1.,
+            margin: 0.,
+            node: None,
+        };
+        assert_eq!(capsule.distance([0., 0., 0.]), Some(1.5));
+        assert_eq!(capsule.distance([0., 3., 0.]), Some(0.5));
+        let unknown = RangeRecord::Unshaped(UnshapedReach::Unknown);
+        assert_eq!(unknown.distance([0.; 3]), None);
     }
 
     #[test]
