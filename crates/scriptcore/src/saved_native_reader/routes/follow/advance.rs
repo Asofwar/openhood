@@ -122,6 +122,10 @@ struct Failure {
 /// Delivery of an event already taken from the follower; it cannot be retried.
 const DELIVER: &str = "deliver";
 
+/// Stages that always run after an event of the frame was sent: accepting a
+/// sent segment, and the arrival that follows the step's notices.
+const AFTER_SEND: [&str; 3] = [DELIVER, "segment", "arrival"];
+
 impl Failure {
     fn at(stage: &'static str) -> Self {
         Self { stage, agent: None }
@@ -658,16 +662,22 @@ fn advance_with(
     };
     for run in runs {
         let _ = crate::saved_native_reader::take_unsized_agent();
-        let Err(Failure { stage, agent }) = run.play(time, seconds, send) else {
+        let mut sent = false;
+        let played = run.play(time, seconds, &mut |event| {
+            sent = true;
+            send(event)
+        });
+        let Err(Failure { stage, agent }) = played else {
             continue;
         };
         let agent = agent
             .map(|guid| format!(" agent={guid:016X}"))
             .unwrap_or_default();
-        // A step that fails before its event is sent leaves the follower
-        // queued; each stage of a run is refused once and the others go on.
-        // A lost event is a transport failure and stops the pass as before.
-        let fatal = stage == DELIVER;
+        // A step that fails before any event of the frame is sent leaves the
+        // follower queued; each stage of a run is refused once and the others
+        // go on. After a send a retry would repeat or lose the script's view,
+        // so such a failure stops the pass as before.
+        let fatal = sent || AFTER_SEND.contains(&stage);
         let Ok(mut readers) = READERS.lock() else {
             return false;
         };

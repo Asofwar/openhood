@@ -169,7 +169,7 @@ fn idle_agents_use_reverse_registration_order_and_only_the_main_ignore_list() {
 fn an_unknown_body_is_skipped_only_beyond_every_known_reach() {
     use crate::route_plan::Unsupported;
     use crate::route_search::world::tests::object;
-    use crate::saved_native_reader::{set_unread_sim_flags, take_unsized_agent};
+    use crate::saved_native_reader::{forget_sim_flags, set_sim_flags, take_unsized_agent};
     const AGENT: u64 = 0xF000_0000_0032_6720;
     let mut agent = object(AGENT, [0.; 3], Some(0));
     agent.spatial.steering = true;
@@ -177,7 +177,9 @@ fn an_unknown_body_is_skipped_only_beyond_every_known_reach() {
     let objects = NativeObjects::from_saved([agent]).unwrap();
     let package = lot_package(0., [0, 0]);
     let world = SavedSearchWorld::new(&objects, &package, [0x77], None, &|_, _| Some(0.)).unwrap();
-    set_unread_sim_flags(AGENT);
+    // A non-human body whose species sides do not resolve: unit tests
+    // install no species table, so its size is unknown.
+    set_sim_flags(AGENT, Some(0x520));
     // The widest body below reaches 0.5 squared: ((0.4 + 0.6)² + 0) / 2.
     let bodies = || Some(vec![[0.25; 4], [0.4, 0., 0.6, 0.]]);
     let check = |z: f32, bodies: &dyn Fn() -> Option<Vec<[f32; 4]>>| {
@@ -192,6 +194,7 @@ fn an_unknown_body_is_skipped_only_beyond_every_known_reach() {
         check(5., &|| Some(vec![[f32::NAN; 4]])),
         (Err(Unsupported), Some(AGENT))
     );
+    forget_sim_flags(AGENT);
 }
 
 #[cfg(native_stubs)]
