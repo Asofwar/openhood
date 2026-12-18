@@ -944,6 +944,9 @@ impl SavedDriver {
                     } else {
                         TrackChange::Stop { object, priority }
                     };
+                    if matches!(change, TrackChange::Play { .. }) && props.lacks_animation(object) {
+                        continue;
+                    }
                     staged.push(change);
                 }
             }

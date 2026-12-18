@@ -199,10 +199,17 @@ impl SavedComponents {
         }
     }
 
-    pub(super) fn apply_sacs(&mut self, change: crate::saved_sacs::TrackChange) -> bool {
+    /// `Err` names the check that refused a clip.
+    pub(super) fn apply_sacs(
+        &mut self,
+        change: crate::saved_sacs::TrackChange,
+    ) -> Result<(), &'static str> {
         use crate::saved_sacs::TrackChange;
         let Some(tracks) = self.animation.as_mut() else {
-            return !matches!(change, TrackChange::Play { .. });
+            return match change {
+                TrackChange::Play { .. } => Err("no_animation"),
+                _ => Ok(()),
+            };
         };
         match change {
             TrackChange::StopAll { .. } => tracks.stop_all(),
@@ -223,7 +230,7 @@ impl SavedComponents {
                 return tracks.start_sacs(clip, priority, speed, flags, ticket);
             }
         }
-        true
+        Ok(())
     }
 
     fn set_scuba(&mut self, enabled: bool) {
@@ -1176,6 +1183,58 @@ mod tests {
             .unimplemented
             .clone();
         assert!(unsupported.is_empty(), "{unsupported:?}");
+        Ok(())
+    }
+
+    #[cfg(native_stubs)]
+    #[test]
+    fn only_a_created_object_is_known_to_lack_animation_for_a_play_node() -> anyhow::Result<()> {
+        use crate::saved_sacs::{ActiveClip, Scene, TrackChange};
+        let _serial = TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let saved = 0x51;
+        let _mounted = mount([saved])?;
+        let catalog = Tgi {
+            type_id: oh_formats::types::OBJD,
+            group: 0,
+            instance: 0x59,
+        };
+        let created = crate::saved_native_reader::stage_object(
+            catalog,
+            None,
+            None,
+            None,
+            true,
+            oh_world::native_objects::appearance::Appearance::from_catalog(false, false),
+        )?
+        .guid;
+        let mut readers = READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        assert!(reader.lacks_animation(created));
+        reader
+            .components
+            .insert(saved, SavedComponents::created_object(false));
+        assert!(!reader.lacks_animation(saved));
+        let play = TrackChange::Play {
+            object: created,
+            priority: 1,
+            clip: Tgi {
+                type_id: oh_formats::types::CLIP,
+                group: 0,
+                instance: 1,
+            },
+            speed: 1.,
+            flags: 0,
+            ticket: std::sync::Arc::new(ActiveClip {
+                mirrored: false,
+                mask: None,
+            }),
+        };
+        assert_eq!(
+            SavedComponents::created_object(false).apply_sacs(play),
+            Err("no_animation")
+        );
         Ok(())
     }
 

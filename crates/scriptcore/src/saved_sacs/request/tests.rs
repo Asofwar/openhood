@@ -400,6 +400,51 @@ fn play_stop_and_replacement_share_the_entry_but_next_waits_for_the_last_track()
     assert_eq!(driver.actors[&22].current, 3);
 }
 
+/// Every object is live; `bare` has no Animation component.
+struct Unanimated {
+    bare: u64,
+}
+
+impl props::Scene for Unanimated {
+    fn live(&self, _: u64) -> bool {
+        true
+    }
+    fn random(&mut self) -> f64 {
+        0.
+    }
+    fn create_prop(&mut self, _: u64, _: Tgi, _: Option<&str>) -> Option<u64> {
+        unreachable!("no object factory")
+    }
+    fn retire_prop(&mut self, _: u64) {
+        unreachable!("no owned objects")
+    }
+    fn lacks_animation(&self, guid: u64) -> bool {
+        guid == self.bare
+    }
+}
+
+#[test]
+fn play_on_an_object_without_animation_is_skipped_and_not_awaited() {
+    let mut driver = fixture();
+    let mut branch = state(3, &[], vec![playback(Some(11), &[]), Action::Next(3)]);
+    branch.roots = vec![0, 1];
+    Arc::get_mut(&mut driver.graph)
+        .unwrap()
+        .transitions
+        .insert(2, branch);
+    let mut frame = Frame::default();
+    let mut scene = Unanimated { bare: 801 };
+    assert!(driver.enter(22, 2, &mut frame));
+    assert!(driver.advance_in(&mut frame, &mut scene));
+    assert!(frame.changes.is_empty());
+    let actor = &driver.actors[&22];
+    assert_eq!((actor.current, actor.pending), (2, 3));
+    assert!(!actor.playing && actor.tracks.is_empty());
+    assert_eq!(actor.last_played, 0);
+    assert!(driver.advance_in(&mut frame, &mut scene));
+    assert_eq!(driver.actors[&22].current, 3);
+}
+
 #[test]
 fn pending_links_coalesce_but_visited_nodes_can_be_selected_again() {
     let mut driver = fixture();

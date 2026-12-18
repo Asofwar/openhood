@@ -426,15 +426,19 @@ impl AnimationTracks {
         speed: f32,
         flags: u32,
         ticket: Arc<ActiveClip>,
-    ) -> bool {
+    ) -> Result<(), &'static str> {
         // A looping JAZZ state selects another node after this clip
         // completes. The individual controller plays through once.
         let Ok(actor) = Actor::load(key, speed, false, false) else {
-            return false;
+            return Err("clip_unreadable");
         };
         let resolved = actor.duration.is_some();
         self.queue_sacs(priority, actor, flags, ticket);
-        resolved
+        if resolved {
+            Ok(())
+        } else {
+            Err("clip_absent")
+        }
     }
 
     pub(in crate::saved_native_reader) fn cancel_playback(&mut self) {
