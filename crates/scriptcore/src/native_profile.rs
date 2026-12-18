@@ -5,6 +5,9 @@
 //! point, the call count and the inclusive, self and maximum time. Self time
 //! excludes nested generated calls on the same thread; time spent in managed
 //! callbacks entered from a native body stays in that body's self time.
+//! Time a task worker spends suspended in the scheduler ([`blocked`]), for
+//! example in `Simulator_SleepImpl`, is excluded from every open call on that
+//! thread: the worker is waiting, not running native code.
 //!
 //! The live window reports each frame's simulation step through
 //! [`oh_native_profile_frame_v1`]. The frame's native time is the sum of the
@@ -13,7 +16,8 @@
 //!
 //! Output: `<path>` is the ranked table, rewritten every [`REPORT_EVERY`]
 //! frames and on [`oh_native_profile_flush_v1`]. `<path>.frames.csv` holds one
-//! line per frame. Without the variable a stub pays one atomic load.
+//! line per frame, buffered and flushed with each table, so a crash loses up
+//! to `REPORT_EVERY - 1` lines. Without the variable a stub pays one atomic load.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -31,8 +35,17 @@ pub(crate) const REPORT_EVERY: u64 = 600;
 static PROFILE: OnceLock<Option<Profile>> = OnceLock::new();
 
 thread_local! {
-    /// Time of nested generated calls, one accumulator per open call.
-    static NESTED: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+    /// One accumulator per open generated call on this thread.
+    static NESTED: RefCell<Vec<Open>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Time inside an open call that is not its own.
+#[derive(Clone, Copy, Default)]
+struct Open {
+    /// Measured time of nested generated calls.
+    nested: u64,
+    /// Time suspended in the scheduler, including nested calls' suspensions.
+    blocked: u64,
 }
 
 /// Accumulated time of one generated function.
@@ -46,7 +59,7 @@ pub(crate) struct Entry {
     pub(crate) max_ns: u64,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Frames {
     count: u64,
     simulation_us: u64,
@@ -63,6 +76,8 @@ struct State {
 
 struct Profile {
     report: PathBuf,
+    /// Serializes table writes, which run outside `state`.
+    writing: Mutex<()>,
     /// Outermost native time and calls since the last frame.
     outer_ns: AtomicU64,
     outer_calls: AtomicU64,
@@ -83,7 +98,9 @@ pub(crate) struct Call {
 pub(crate) fn enter(slot: u32, class: &'static str, function: &'static str) -> Option<Call> {
     let profile = PROFILE.get_or_init(Profile::from_env).as_ref()?;
     // A thread being torn down still runs the call, untimed.
-    NESTED.try_with(|nested| nested.borrow_mut().push(0)).ok()?;
+    NESTED
+        .try_with(|nested| nested.borrow_mut().push(Open::default()))
+        .ok()?;
     Some(Call {
         profile,
         slot,
@@ -95,22 +112,25 @@ pub(crate) fn enter(slot: u32, class: &'static str, function: &'static str) -> O
 
 impl Drop for Call {
     fn drop(&mut self) {
-        let elapsed = saturating_ns(self.start.elapsed());
-        let nested = NESTED
+        let wall = saturating_ns(self.start.elapsed());
+        let (open, outermost) = NESTED
             .try_with(|nested| {
                 let mut nested = nested.borrow_mut();
-                let inner = nested.pop().unwrap_or(0);
+                let open = nested.pop().unwrap_or_default();
+                let elapsed = wall.saturating_sub(open.blocked);
                 let outermost = match nested.last_mut() {
                     Some(parent) => {
-                        *parent = parent.saturating_add(elapsed);
+                        parent.nested = parent.nested.saturating_add(elapsed);
+                        parent.blocked = parent.blocked.saturating_add(open.blocked);
                         false
                     }
                     None => true,
                 };
-                (inner, outermost)
+                (open, outermost)
             })
-            .unwrap_or((0, true));
-        let (inner, outermost) = nested;
+            .unwrap_or((Open::default(), true));
+        let elapsed = wall.saturating_sub(open.blocked);
+        let inner = open.nested;
         if outermost {
             self.profile.outer_ns.fetch_add(elapsed, Ordering::Relaxed);
             self.profile.outer_calls.fetch_add(1, Ordering::Relaxed);
@@ -128,6 +148,27 @@ impl Drop for Call {
         entry.self_ns = entry.self_ns.saturating_add(elapsed.saturating_sub(inner));
         entry.max_ns = entry.max_ns.max(elapsed);
     }
+}
+
+/// Runs a scheduler suspension of the current task worker. Its duration
+/// is excluded from the open generated calls on this thread.
+pub(crate) fn blocked<T>(operation: impl FnOnce() -> T) -> T {
+    // Calls are open only while the profile is on.
+    let open = NESTED
+        .try_with(|nested| !nested.borrow().is_empty())
+        .unwrap_or(false);
+    if !open {
+        return operation();
+    }
+    let start = Instant::now();
+    let result = operation();
+    let waited = saturating_ns(start.elapsed());
+    let _ = NESTED.try_with(|nested| {
+        if let Some(top) = nested.borrow_mut().last_mut() {
+            top.blocked = top.blocked.saturating_add(waited);
+        }
+    });
+    result
 }
 
 impl Profile {
@@ -156,6 +197,7 @@ impl Profile {
         };
         Self {
             report,
+            writing: Mutex::new(()),
             outer_ns: AtomicU64::new(0),
             outer_calls: AtomicU64::new(0),
             state: Mutex::new(State {
@@ -186,16 +228,29 @@ impl Profile {
             let _ = writeln!(log, "{count},{simulation_us},{native_us},{other},{calls}");
         }
         if count % REPORT_EVERY == 0 {
-            self.write(&mut state);
+            drop(state);
+            self.write();
         }
     }
 
-    fn write(&self, state: &mut State) {
-        if let Some(log) = state.frame_log.as_mut() {
-            let _ = log.flush();
-        }
-        let text = render(&state.frames, &state.entries);
-        if let Err(error) = std::fs::write(&self.report, text) {
+    /// Flushes the frame lines, then renders and replaces the table outside
+    /// the state lock so stubs on other threads are not held up.
+    fn write(&self) {
+        let _writing = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
+        let (frames, entries) = {
+            let mut state = self.lock();
+            if let Some(log) = state.frame_log.as_mut() {
+                let _ = log.flush();
+            }
+            (state.frames.clone(), state.entries.clone())
+        };
+        let text = render(&frames, &entries);
+        let mut partial = OsString::from(self.report.as_os_str());
+        partial.push(".tmp");
+        let partial = PathBuf::from(partial);
+        let result =
+            std::fs::write(&partial, text).and_then(|()| std::fs::rename(&partial, &self.report));
+        if let Err(error) = result {
             let _ = writeln!(
                 io::stderr(),
                 "native profile could not write {}: {error}",
@@ -291,8 +346,7 @@ pub extern "system" fn oh_native_profile_frame_v1(simulation_us: u64) {
 #[no_mangle]
 pub extern "system" fn oh_native_profile_flush_v1() {
     if let Some(profile) = PROFILE.get_or_init(Profile::from_env) {
-        let mut state = profile.lock();
-        profile.write(&mut state);
+        profile.write();
     }
 }
 
@@ -305,7 +359,7 @@ mod tests {
     }
 
     fn call(profile: &'static Profile, slot: u32, function: &'static str) -> Call {
-        NESTED.with(|nested| nested.borrow_mut().push(0));
+        NESTED.with(|nested| nested.borrow_mut().push(Open::default()));
         Call {
             profile,
             slot,
@@ -349,6 +403,32 @@ mod tests {
     }
 
     #[test]
+    fn a_scheduler_wait_inside_nested_calls_reaches_no_native_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = leaked(dir.path().join("profile.tsv"));
+        let wait = std::time::Duration::from_millis(40);
+        {
+            let _outer = call(profile, 0, "Simulator_Run");
+            {
+                let _sleep = call(profile, 1, "Simulator_SleepImpl");
+                blocked(|| std::thread::sleep(wait));
+            }
+        }
+        // Outside any open call the wait is simply run.
+        assert_eq!(blocked(|| 7), 7);
+        let outer_ns = profile.outer_ns.load(Ordering::Relaxed);
+        assert!(outer_ns < 20_000_000, "{outer_ns}");
+        let state = profile.lock();
+        for row in ranked(&state.entries) {
+            assert!(row.total_ns < 20_000_000, "{row:?}");
+            assert!(row.self_ns <= row.total_ns, "{row:?}");
+            assert!(row.max_ns < 20_000_000, "{row:?}");
+        }
+        drop(state);
+        NESTED.with(|nested| assert!(nested.borrow().is_empty()));
+    }
+
+    #[test]
     fn frames_split_simulation_time_and_write_the_table() {
         let dir = tempfile::tempdir().unwrap();
         let report = dir.path().join("profile.tsv");
@@ -357,9 +437,8 @@ mod tests {
         profile.outer_ns.store(3_000_000, Ordering::Relaxed);
         profile.frame(10_000);
         profile.frame(500);
-        let mut state = profile.lock();
-        profile.write(&mut state);
-        drop(state);
+        profile.write();
+        assert!(!dir.path().join("profile.tsv.tmp").exists());
         let frames = std::fs::read_to_string(dir.path().join("profile.tsv.frames.csv")).unwrap();
         assert_eq!(
             frames,
