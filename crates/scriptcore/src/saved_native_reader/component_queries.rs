@@ -1216,7 +1216,7 @@ mod tests {
     #[cfg(native_stubs)]
     #[test]
     fn only_a_created_object_is_known_to_lack_animation_for_a_play_node() -> anyhow::Result<()> {
-        use crate::saved_sacs::{ActiveClip, Scene, TrackChange};
+        use crate::saved_sacs::{ActiveClip, TrackChange};
         let _serial = TEST_WORLD
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);

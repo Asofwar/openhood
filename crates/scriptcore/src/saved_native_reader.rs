@@ -1926,7 +1926,8 @@ pub(super) fn set_driver_actor(handle: u32, name: u32, guid: u64) {
                 handle,
             ) {
                 let retired = driver.set_actor(name, object);
-                sacs::props::retire(reader, retired);
+                let origin = sacs::Origin::new(reader, "set_actor", handle);
+                sacs::props::retire(reader, retired, &origin);
             }
         }
     }
@@ -1951,7 +1952,12 @@ pub(super) fn release_object(handle: u32, expected_tag: u32) {
                     #[cfg(native_stubs)]
                     {
                         let mut driver = driver;
-                        sacs::props::retire(reader, driver.take_props());
+                        let origin = sacs::Origin::detached(
+                            "release_driver",
+                            handle,
+                            Some(driver.graph_key()),
+                        );
+                        sacs::props::retire(reader, driver.take_props(), &origin);
                     }
                     #[cfg(not(native_stubs))]
                     drop(driver);
@@ -2933,7 +2939,9 @@ fn release_sacs_drivers(reader: &mut Reader, guid: u64) {
         }
         !hosted
     });
-    sacs::props::retire(reader, props);
+    // Every driver hosted by the object is gone; the line names the prop.
+    let origin = sacs::Origin::detached("host_destroyed", 0, None);
+    sacs::props::retire(reader, props, &origin);
 }
 
 #[cfg(any(native_stubs, test))]
@@ -3956,9 +3964,12 @@ fn report_unmanaged(reader: &mut Reader) {
             .or_default();
         *count = count.saturating_add(fresh);
     }
-    for (&(_, native), reported) in &mut reader.scene_entries {
+    for (&(guid, native), reported) in &mut reader.scene_entries {
         if !*reported {
             *reported = true;
+            if sacs::query_trace() {
+                eprintln!("{}", sacs::scene_entry_line(native, guid));
+            }
             let count = reader.unimplemented.entry(native).or_default();
             *count = count.saturating_add(1);
         }

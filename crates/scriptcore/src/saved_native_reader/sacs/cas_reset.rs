@@ -92,13 +92,14 @@ pub(crate) fn start(owner: u32, guid: u64, flags: u32) -> bool {
         }
         frame.changes.push(TrackChange::StopAll { object: guid });
         frame.retired_props.extend(item.set_actor(actor, guid));
-        let requested = item.enter(actor, enter, &mut frame)
+        let requested = item.enter(actor, enter, &mut frame).is_ok()
             && item.request(actor, loops, 0x40, &mut frame) == 0;
         reader
             .pending_sacs_entries
             .retain(|&queued| queued != handle);
-        let started = requested && advance_driver(reader, handle, &mut frame);
-        commit(reader, &mut frame);
+        let origin = super::Origin::new(reader, "cas_reset", handle);
+        let started = requested && advance_driver(reader, handle, &mut frame, &origin);
+        commit(reader, &mut frame, &origin);
         started
     };
     deliver(frame);
