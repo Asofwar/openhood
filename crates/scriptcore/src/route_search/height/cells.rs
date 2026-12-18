@@ -46,7 +46,7 @@ fn key([x, z]: [i32; 2]) -> i32 {
 }
 
 impl LotCells {
-    fn new(lots: &[LotView], origin: [f32; 2]) -> Self {
+    pub(in crate::route_search) fn new(lots: &[LotView], origin: [f32; 2]) -> Self {
         let mut result = Self {
             origin,
             ..Self::default()
@@ -80,7 +80,10 @@ impl LotCells {
         [0, 1].map(|i| ((f64::from(point[i]) - f64::from(self.origin[i])) / f64::from(SIDE)) as i32)
     }
 
-    fn near(&self, point: [f32; 2]) -> impl Iterator<Item = usize> + '_ {
+    pub(in crate::route_search) fn near(
+        &self,
+        point: [f32; 2],
+    ) -> impl Iterator<Item = usize> + '_ {
         self.at_cell(self.cell(point))
     }
 

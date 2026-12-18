@@ -15,7 +15,17 @@ pub(super) fn apply(
     let mut updates = Vec::new();
     let mut placement = None;
     let mut reason = "pose";
+    let mut failure = None;
     let global = reader.global_object_group;
+    let extents = reader.routing.as_ref().and_then(|routing| routing.extents);
+    // A lot layout change drops the lot views; read them again before the
+    // next search needs them.
+    if let Some(routing) = reader.routing.as_ref() {
+        reader.routes.cache.fill(routing, || {
+            crate::save_resource_scope::active_package().ok().flatten()
+        });
+    }
+    let tracing = reader.routes.trace.is_some();
     // A Sim or an active route follower reports the lot under it but keeps
     // its object manager, together with the objects it carries. This is the
     // `follows` rule of `motion::set_position` (`sim || steering && follower`):
@@ -31,7 +41,7 @@ pub(super) fn apply(
         .world
         .set_route_pose(guid, position, rotation, |object, _| {
             // A passenger's reported lot, room and level follow the root object.
-            let (group, point, level, room) = match placement {
+            let (group, lot, point, level, room) = match placement {
                 Some(entry) => entry,
                 None => {
                     reason = "manager";
@@ -42,20 +52,37 @@ pub(super) fn apply(
                         0,
                         position,
                     )?;
+                    // The Location takes its lot from the LDES frame, which
+                    // can disagree with the routing frame of the manager test
+                    // at a lot edge.
                     reason = "movement_location";
-                    let (point, level, room) = if group == global {
-                        ([position[0], position[2]], 0, Some(-1))
-                    } else {
-                        reader
-                            .routes
-                            .cache
-                            .movement_location(group, position)
-                            .ok()?
+                    let location = reader
+                        .routes
+                        .cache
+                        .movement_location(extents, position)
+                        .inspect_err(|error| failure = Some(*error))
+                        .ok()?;
+                    let entry = match location {
+                        Some(location) => (
+                            group,
+                            location.lot,
+                            location.point,
+                            location.level,
+                            location.room,
+                        ),
+                        None => (group, 0, [position[0], position[2]], 0, Some(-1)),
                     };
-                    *placement.insert((group, point, level, room))
+                    let manager_lot = if group == global { 0 } else { group };
+                    if tracing && manager_lot != entry.1 {
+                        let _ = writeln!(
+                            std::io::stderr(),
+                            "ROUTE_NOTE follower={guid:016X} stage=placement manager={manager_lot:016X} lot={:016X} position={position:?}",
+                            entry.1
+                        );
+                    }
+                    *placement.insert(entry)
                 }
             };
-            let lot = if group == global { 0 } else { group };
             reason = "location";
             let mut flags = object.location?.flags;
             reason = "pose";
@@ -75,10 +102,11 @@ pub(super) fn apply(
         })
         .ok_or(Unsupported)
         .inspect_err(|_| {
-            if reader.routes.trace.is_some() {
+            if tracing {
                 let _ = writeln!(
                     std::io::stderr(),
-                    "ROUTE_FAIL follower={guid:016X} stage=placement reason={reason} position={position:?}"
+                    "ROUTE_FAIL follower={guid:016X} stage=placement reason={reason} position={position:?}{}",
+                    failure.map_or_else(String::new, |failure| format!(" {failure}"))
                 );
             }
         })?;
@@ -105,9 +133,12 @@ pub(super) fn apply(
 
 #[cfg(test)]
 mod tests {
-    use crate::saved_native_reader::{
-        manager_of_object, SavedLotBinding, SavedNativeReader, SavedPlacedLocation, READERS,
-        TEST_WORLD,
+    use crate::{
+        save_resource_scope::mount_saved_world,
+        saved_native_reader::{
+            manager_of_object, SavedLotBinding, SavedNativeReader, SavedPlacedLocation, READERS,
+            TEST_WORLD,
+        },
     };
     use oh_world::native_objects::{
         NativeGroupFrame, NativeLocation, NativeObjectState, NativeObjects,
@@ -197,6 +228,75 @@ mod tests {
         assert_eq!(reader.locations[&1].lot, 0);
         assert_eq!(reader.locations[&1].room, Some(-1));
         assert_eq!(reader.manager_adds, adds);
+        drop(readers);
+        assert!(mounted.unsupported_calls()?.is_empty());
+        Ok(())
+    }
+
+    /// The routing frame of lot `0x77` sits 2 mm further along Z than its
+    /// LDES frame, so a point just past the LDES edge still falls inside the
+    /// routing bounds. The Location takes the lot from the LDES frame.
+    #[test]
+    fn a_point_past_the_lot_edge_in_its_own_frame_reports_no_lot() -> anyhow::Result<()> {
+        use crate::route_search::{geometry::tests::Fixture, world_lot::tests::lot_package};
+        const EDGE_LOT: u64 = 0x77;
+        let _guard = TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _resources =
+            mount_saved_world(std::sync::Arc::new(lot_package(0., [0; 2])), None, None)?;
+        let mut bytes = Fixture::on_floor(0).bytes();
+        let mut put = |at: usize, word: [u8; 4]| bytes[at..at + 4].copy_from_slice(&word);
+        put(20, (EDGE_LOT as u32).to_le_bytes());
+        put(115, (-0.002_f32).to_le_bytes());
+        for (index, value) in [-0.5_f32, -0.5, 2.5, 2.5].into_iter().enumerate() {
+            put(223 + index * 4, value.to_le_bytes());
+        }
+        let mut routing = crate::saved_world_routing::routing_fixture(0, false);
+        routing
+            .lots
+            .push(oh_formats::lot_routing::parse(&bytes)?.placement());
+        let mut sim = walker(1);
+        sim.group = GLOBAL;
+        let mounted = SavedNativeReader::mount(
+            NativeObjects::from_saved([sim])?,
+            [],
+            Vec::new(),
+            GLOBAL,
+            vec![SavedLotBinding {
+                id: EDGE_LOT,
+                editable: 1,
+                reserved: 0,
+            }],
+            HashMap::new(),
+            Some(routing),
+        )?;
+        let mut readers = READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        // The premise: the routing frame still puts the point on the lot.
+        assert_eq!(
+            super::manager_for_position(
+                GLOBAL,
+                &reader.lot_ids,
+                reader.routing.as_ref(),
+                0,
+                [1., 5., 2.001]
+            ),
+            Some(EDGE_LOT)
+        );
+        let rotation = [0., 0., 0., 1.];
+        assert!(super::apply(reader, 1, [1., 5., 2.001], rotation).is_ok());
+        assert_eq!(
+            reader.locations[&1],
+            SavedPlacedLocation {
+                lot: 0,
+                level: 0,
+                room: Some(-1),
+            }
+        );
+        assert!(super::apply(reader, 1, [1., 5., 1.5], rotation).is_ok());
+        assert_eq!(reader.locations[&1].lot, EDGE_LOT);
+        assert_eq!(reader.locations[&1].level, 0);
         drop(readers);
         assert!(mounted.unsupported_calls()?.is_empty());
         Ok(())

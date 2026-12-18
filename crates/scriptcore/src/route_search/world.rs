@@ -69,23 +69,127 @@ impl SearchCache {
         }
     }
 
-    /// Use the standard room definition also used to mount saved objects.
+    /// The Location of a moved object. Like the lot query, take the first
+    /// lot in cell order whose closed rectangle in its own LDES frame holds
+    /// the point; `None` outside every lot. Then select the level without the
+    /// floor test, and read the room from the standard room definition also
+    /// used to mount saved objects. `extents` are the world extents whose
+    /// X/Z minimum anchors the lot cells.
     pub(crate) fn movement_location(
         &self,
-        lot: u64,
+        extents: Option<[f32; 4]>,
         position: [f32; 3],
-    ) -> Result<([f32; 2], i32, Option<i16>), Unsupported> {
-        let data = self.0.get().and_then(Option::as_ref).ok_or(Unsupported)?;
-        let view = data.lots.iter().find(|l| l.id == lot).ok_or(Unsupported)?;
+    ) -> Result<Option<LotLocation>, LocationFailure> {
+        let data = self
+            .0
+            .get()
+            .and_then(Option::as_ref)
+            .ok_or(LocationFailure {
+                step: "cache",
+                lot: None,
+                local: None,
+            })?;
+        let origin = extents.map_or([0., 0.], |[x, z, _, _]| [x, z]);
+        let cells = data
+            .cells
+            .get_or_init(|| super::height::LotCells::new(&data.lots, origin));
+        let [x, _, z] = position;
+        let Some(view) = cells
+            .near([x, z])
+            .map(|index| &data.lots[index])
+            .find(|lot| lot.contains(lot.local([x, 0., z])))
+        else {
+            return Ok(None);
+        };
         let local = view.local(position);
-        let level = view.floor_level_checked(local, false)?;
+        let failure = |step| LocationFailure {
+            step,
+            lot: Some(view.id),
+            local: Some([local.x, local.y, local.z]),
+        };
+        let level = view
+            .floor_level_checked(local, false)
+            .map_err(|Unsupported| failure("level"))?;
         let point = [local.x, local.z];
-        let grids = data.grids.iter().find(|g| g.id == lot).ok_or(Unsupported)?;
+        let grids = data
+            .grids
+            .iter()
+            .find(|g| g.id == view.id)
+            .ok_or_else(|| failure("grids"))?;
         let room = grids
             .room_grid(0)
             .ok()
             .and_then(|rooms| rooms.room(point, view.layer(level)?));
-        Ok((point, level, room))
+        Ok(Some(LotLocation {
+            lot: view.id,
+            point,
+            level,
+            room,
+        }))
+    }
+
+    /// Read the lot views of the routing lots once, as the lot queries of a
+    /// mounted reader do. The package is requested only while none are read,
+    /// and a world without routing lots needs none.
+    pub(crate) fn fill(
+        &self,
+        routing: &crate::saved_world_routing::SavedWorldRouting,
+        package: impl FnOnce() -> Option<Arc<Package>>,
+    ) {
+        if self.0.get().is_some() {
+            return;
+        }
+        if routing.lots.is_empty() {
+            self.0.get_or_init(|| Some(SavedLots::empty()));
+        } else if let Some(package) = package() {
+            let ids = routing.lots.iter().map(|lot| lot.id());
+            self.0.get_or_init(|| SavedLots::read(&package, ids));
+        }
+    }
+
+    /// A cache holding only the given lots, as a mounted reader fills it.
+    #[cfg(test)]
+    pub(crate) fn of_lots(package: &Package, lot_ids: impl IntoIterator<Item = u64>) -> Self {
+        Self(OnceLock::from(SavedLots::read(package, lot_ids)))
+    }
+}
+
+/// The lot part of a moved object's Location.
+#[cfg(native_stubs)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct LotLocation {
+    pub(crate) lot: u64,
+    /// Lot-local X and Z.
+    pub(crate) point: [f32; 2],
+    pub(crate) level: i32,
+    /// `None` when the room grid cannot answer.
+    pub(crate) room: Option<i16>,
+}
+
+/// The step of [`SearchCache::movement_location`] that could not be
+/// answered, with the lot and the lot-local point when they are known.
+#[cfg(native_stubs)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct LocationFailure {
+    /// `cache` (no lot views: routing lots without a mounted package, or a
+    /// lot whose LDES or placement order could not be read), `level` or
+    /// `grids`.
+    pub(crate) step: &'static str,
+    pub(crate) lot: Option<u64>,
+    pub(crate) local: Option<[f32; 3]>,
+}
+
+#[cfg(native_stubs)]
+impl std::fmt::Display for LocationFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "step={}", self.step)?;
+        if let Some(lot) = self.lot {
+            write!(f, " lot={lot:016X}")?;
+        }
+        if let Some(local) = self.local {
+            write!(f, " local={local:?}")?;
+        }
+        Ok(())
     }
 }
 
@@ -161,6 +265,16 @@ pub(crate) struct SavedSearchWorld<'a> {
 }
 
 impl SavedLots {
+    #[cfg(native_stubs)]
+    fn empty() -> Self {
+        Self {
+            lots: Arc::new([]),
+            cells: Default::default(),
+            portals: Arc::new([]),
+            grids: Arc::new([]),
+        }
+    }
+
     fn read(package: &Package, lot_ids: impl IntoIterator<Item = u64>) -> Option<Self> {
         let ids = super::height::ordered_lots(package, lot_ids)?;
         let lots = ids
@@ -703,5 +817,38 @@ pub(super) mod tests {
         assert_eq!(world.lot_goal_points(0x77, false), Err(Unsupported));
         assert_eq!(world.lot_goal_points(5, false), Ok(None));
         assert!(SavedSearchWorld::new(&objects, &package, [0x78], None, &ground).is_none());
+    }
+
+    #[cfg(native_stubs)]
+    #[test]
+    fn movement_location_takes_the_lot_from_its_own_frame_and_names_a_failed_step() {
+        let package = lot_package(0.0, [0; 2]);
+        let cache = SearchCache::of_lots(&package, [0x77]);
+        // The closed 2 by 2 rectangle includes its edge but not a point past it.
+        assert_eq!(cache.movement_location(None, [1.0, 5.0, 2.001]), Ok(None));
+        let edge = cache.movement_location(None, [1.0, 5.0, 2.0]).unwrap();
+        assert_eq!(
+            edge.map(|l| (l.lot, l.point, l.level)),
+            Some((0x77, [1.0, 2.0], 0))
+        );
+        let empty = SearchCache::default().movement_location(None, [1.0, 5.0, 1.0]);
+        assert_eq!(empty.unwrap_err().to_string(), "step=cache");
+        // Without its floor heights the lot cannot select a level.
+        let mut writer = oh_dbpf::PackageWriter::new();
+        for entry in package.entries() {
+            if entry.tgi != oh_formats::lot::floors::height_grid_key(0x77) {
+                writer
+                    .add(entry.tgi, &package.read(entry).unwrap(), false)
+                    .unwrap();
+            }
+        }
+        let package = Package::from_bytes(writer.finish().unwrap()).unwrap();
+        let failure = SearchCache::of_lots(&package, [0x77])
+            .movement_location(None, [1.0, 5.5, 1.5])
+            .unwrap_err();
+        assert_eq!(
+            failure.to_string(),
+            "step=level lot=0000000000000077 local=[1.0, 0.5, 1.5]"
+        );
     }
 }
