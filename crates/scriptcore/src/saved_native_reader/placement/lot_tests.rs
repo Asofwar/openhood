@@ -1505,8 +1505,11 @@ fn temporary_placement_does_not_change_a_model_without_areas() {
     });
 }
 
+/// One managed question: the two object handles and the subject pose matrix.
+type OverlapQuestion = (u64, u64, [[f32; 4]; 4]);
+
 /// Managed answers for the overlap exception and the pairs it was asked about.
-static OVERLAP_ANSWER: std::sync::Mutex<(i32, Vec<(u64, u64, [[f32; 4]; 4])>)> =
+static OVERLAP_ANSWER: std::sync::Mutex<(i32, Vec<OverlapQuestion>)> =
     std::sync::Mutex::new((0, Vec::new()));
 
 extern "system" fn overlap_answer(first: u64, second: u64, matrix: &[[f32; 4]; 4]) -> i32 {
