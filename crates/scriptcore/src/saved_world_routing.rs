@@ -63,9 +63,11 @@ impl<T: Eq + std::hash::Hash> Tracked<HashSet<T>> {
 }
 
 impl<K: Eq + std::hash::Hash, V> Tracked<HashMap<K, V>> {
-    fn retain(&mut self, mut keep: impl FnMut(&K, &mut V) -> bool) {
-        if self.value.iter_mut().any(|(key, value)| !keep(key, value)) {
-            std::ops::DerefMut::deref_mut(self).retain(keep);
+    // The predicate only reads values, so a pass that removes nothing
+    // cannot change the map without a new revision.
+    fn retain(&mut self, mut keep: impl FnMut(&K, &V) -> bool) {
+        if self.value.iter().any(|(key, value)| !keep(key, value)) {
+            std::ops::DerefMut::deref_mut(self).retain(|key, value| keep(key, value));
         }
     }
 }
