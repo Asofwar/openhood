@@ -425,6 +425,33 @@ fn forget_location() {
 }
 
 #[test]
+fn a_carried_owner_starts_a_new_footprint_lag_episode() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mounted = mount_shape_owner()?;
+    {
+        let mut readers = READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        reader
+            .footprint_lag
+            .insert(17, crate::saved_native_reader::motion::FootprintLag::Noted);
+    }
+    move_to(31.);
+    assert_outline(&shape_outline(), &shifted(1.));
+    let readers = READERS.lock().unwrap();
+    assert!(!readers
+        .active
+        .as_ref()
+        .unwrap()
+        .footprint_lag
+        .contains_key(&17));
+    drop(readers);
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+#[test]
 fn an_owner_without_a_cached_placement_carries_by_its_position() -> anyhow::Result<()> {
     let _fixture = TEST_WORLD
         .lock()

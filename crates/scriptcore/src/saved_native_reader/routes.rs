@@ -112,6 +112,11 @@ pub(super) struct State {
 }
 
 impl State {
+    /// Whether `OPENHOOD_ROUTE_TRACE` turned the route trace on.
+    pub(super) fn tracing(&self) -> bool {
+        self.trace.is_some()
+    }
+
     pub(super) fn new() -> Self {
         let seed = crate::random::configured_seed().unwrap_or_else(crate::random::clock_seed);
         Self {

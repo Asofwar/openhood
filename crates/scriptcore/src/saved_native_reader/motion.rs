@@ -199,7 +199,11 @@ pub(super) fn carry_shapes(reader: &mut Reader, guid: u64) {
         }
     };
     match (after, carried) {
-        (Some(after), Ok(())) => poses.registered = after,
+        (Some(after), Ok(())) => {
+            poses.registered = after;
+            // A later uncarried move starts a new lag episode.
+            reader.footprint_lag.remove(&guid);
+        }
         (_, carried) => {
             if let Err(cause) = carried {
                 trace_carry_refused(guid, cause, before, after, lot, level);
@@ -298,10 +302,10 @@ pub(super) fn note_footprint_lag(
 }
 
 /// World poses of the subtree before a move that does not carry routing
-/// shapes, read only when `OPENHOOD_ROUTE_TRACE` is set.
+/// shapes, read only while the route trace is on.
 #[cfg(native_stubs)]
 pub(super) fn lag_bases(reader: &Reader, guid: u64) -> Vec<(u64, [f32; 3])> {
-    if std::env::var_os("OPENHOOD_ROUTE_TRACE").is_none() {
+    if !reader.routes.tracing() {
         return Vec::new();
     }
     subtree_insertions(reader, guid)

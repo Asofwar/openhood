@@ -164,6 +164,7 @@ fn retire(reader: &mut Reader, guid: u64) -> Option<bool> {
             return None;
         }
     }
+    reader.footprint_lag.remove(&guid);
     if reader.dynamic.contains_key(&guid) {
         destroy_dynamic_in(reader, guid)
     } else {
