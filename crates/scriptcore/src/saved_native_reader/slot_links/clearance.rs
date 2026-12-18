@@ -3,7 +3,7 @@
 
 use super::{
     super::{footprints::ObjectFootprint, map_tag, placement_pqi, Reader},
-    attach::Joint,
+    attach::joint_or_record,
 };
 use crate::{
     footprints::{self, FootprintState},
@@ -37,12 +37,14 @@ impl Candidate {
         let row = table
             .attachment_slot(link.slot_hash)?
             .context("missing slot frame")?;
-        let frame = if row.bone_hash == 0 {
-            row.matrix
-        } else {
-            Joint::new(reader, link, row.bone_hash)
-                .context("missing animated slot")?
-                .frame(reader)?
+        // The same rule as the attachment: a rig gives the joint, no rig
+        // leaves the row's static record frame.
+        let frame = match (row.bone_hash != 0)
+            .then(|| joint_or_record(reader, link, row.bone_hash))
+            .flatten()
+        {
+            Some(joint) => joint.frame(reader)?,
+            None => row.matrix,
         };
         let matrix = owner.transform_affine(frame);
         ensure!(
@@ -319,5 +321,72 @@ mod tests {
         assert_eq!(frame.point([0.; 3]), [5., 6., 5.]);
         assert_eq!(frame.point([1., 2., 3.]), [2., 8., 6.]);
         assert_eq!(frame.axis(0), [0., 0., 1.]);
+    }
+
+    /// One containment row naming a bone; its record matrix lifts by 2.5.
+    fn bone_row_table(name: u32, bone: u32) -> Result<SlotTable> {
+        let mut chunk = b"RSLT".to_vec();
+        for word in [4u32, 0, 1, 0, 0, 0, name, bone, 0] {
+            chunk.extend(word.to_le_bytes());
+        }
+        for value in [1.0f32, 0., 0., 0., 0., 1., 0., 2.5, 0., 0., 1., 0.] {
+            chunk.extend(value.to_le_bytes());
+        }
+        chunk.extend(0u32.to_le_bytes());
+        let mut bytes = Vec::new();
+        let header = [3, 1, 0, 0, 1, 1, 0, oh_formats::lot::RSLT_TYPE, 0, 44];
+        for word in header.into_iter().chain([chunk.len() as u32]) {
+            bytes.extend(word.to_le_bytes());
+        }
+        bytes.extend(chunk);
+        Ok(oh_formats::lot::parse_slot_table(&bytes)?)
+    }
+
+    #[test]
+    fn a_bone_row_of_a_parent_without_a_rig_uses_the_record_frame() -> Result<()> {
+        use super::super::super::{
+            add_object_to_managers, stage_object, SavedNativeReader, READERS, TEST_WORLD,
+        };
+        use oh_world::native_objects::{appearance::Appearance, NativeObjects};
+        let _guard = TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mounted = SavedNativeReader::mount(
+            NativeObjects::from_saved([])?,
+            [],
+            vec![],
+            1,
+            vec![],
+            Default::default(),
+            None,
+        )?;
+        let owner = stage_object(
+            oh_dbpf::Tgi {
+                type_id: oh_formats::types::OBJK,
+                group: 0,
+                instance: 18,
+            },
+            None,
+            Some(None),
+            None,
+            true,
+            Appearance::from_catalog(false, false),
+        )?
+        .guid;
+        assert_eq!(
+            add_object_to_managers(owner, 1, [4., 6., 2.], [0., 0., 1.]),
+            1
+        );
+        let table = bone_row_table(7, 42)?;
+        let link = NativeParent {
+            guid: owner,
+            slot_hash: 7,
+            flags: [1, 0],
+        };
+        let readers = READERS.lock().unwrap();
+        let reader = readers.active.as_ref().context("missing reader")?;
+        let frame = Candidate::new(reader, link, None, &table)?;
+        assert_eq!(frame.point([0.; 3]), [4., 8.5, 2.]);
+        Ok(())
     }
 }

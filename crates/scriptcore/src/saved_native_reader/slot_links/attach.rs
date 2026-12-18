@@ -115,6 +115,43 @@ impl Joint {
     }
 }
 
+/// The animated joint of a bone row, or `None` when the parent has no rig
+/// and the row's static record frame is the whole pose. A Sim or an object
+/// with an Animation component is expected to have a rig, so that fallback
+/// is traced once per parent and slot under `OPENHOOD_QUERY_TRACE`.
+pub(super) fn joint_or_record(reader: &Reader, link: NativeParent, bone: u32) -> Option<Joint> {
+    let joint = Joint::new(reader, link, bone);
+    if joint.is_none() && std::env::var_os("OPENHOOD_QUERY_TRACE").is_some() {
+        let parent = link.guid;
+        let sim = reader
+            .world
+            .handle_for_guid(parent)
+            .and_then(|h| reader.world.get(h))
+            .is_some_and(|owner| owner.spatial.sim);
+        let animation = reader
+            .components
+            .get(&parent)
+            .is_some_and(|c| c.has_animation_component());
+        // Once per parent and slot, like the joint's wait trace.
+        static TRACED: std::sync::OnceLock<
+            std::sync::Mutex<std::collections::HashSet<(u64, u32)>>,
+        > = std::sync::OnceLock::new();
+        let first = || {
+            TRACED
+                .get_or_init(Default::default)
+                .lock()
+                .is_ok_and(|mut seen| seen.insert((parent, link.slot_hash)))
+        };
+        if (sim || animation) && first() {
+            eprintln!(
+                "SLOTS_STATIC parent={parent:016X} slot={:08X} bone={bone:08X} sim={sim} animation={animation}",
+                link.slot_hash
+            );
+        }
+    }
+    joint
+}
+
 pub(in crate::saved_native_reader) fn advance(reader: &mut Reader) {
     refresh(reader, None)
 }
@@ -426,16 +463,26 @@ fn attach(
         return Ok(status_code(status));
     }
     let slot = table
-        .attachment_slot(name)?
-        .context("missing attachment frame")?;
+        .attachment_slot(name)
+        .map_err(anyhow::Error::from)
+        .and_then(|slot| slot.context("missing attachment frame"))
+        .with_context(|| format!("slot table {key}"))?;
     let routing = table.routing.iter().any(|row| row.name_hash == name);
+    // The native attachment never reads the rig: the record always takes
+    // the static row frame. Only a parent with a rig also gets an animated
+    // visible frame; without one the record frame is the whole pose.
     let joint = if routing || slot.bone_hash == 0 {
         None
     } else {
-        Some(Joint::new(reader, link, slot.bone_hash).context("missing slot rig")?)
+        joint_or_record(reader, link, slot.bone_hash)
     };
     let frame = match &joint {
-        Some(joint) => joint.frame(reader)?,
+        Some(joint) => joint.frame(reader).with_context(|| {
+            format!(
+                "bone {:08X} of rig {} in slot table {key}",
+                slot.bone_hash, joint.rig
+            )
+        })?,
         None => slot.matrix,
     };
     ensure!(
