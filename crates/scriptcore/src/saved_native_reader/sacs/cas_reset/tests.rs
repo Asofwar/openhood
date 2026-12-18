@@ -57,6 +57,7 @@ fn uses_existing_driver_and_posts_opacity_only_to_the_scene() -> anyhow::Result<
             has_transform: true,
             appearance: Appearance::from_saved(Some(0), Some((0, 0x3212_3456))),
             steering: None,
+            lighting: None,
         },
         reader::CatalogAnimation {
             sacs: true,

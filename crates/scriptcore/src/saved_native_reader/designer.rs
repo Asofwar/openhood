@@ -128,6 +128,7 @@ pub(crate) fn preview(guid: u64) -> Option<StagedObject> {
             slots: None,
             footprint: None,
             steering: None,
+            lighting: None,
         },
         Default::default(),
     )

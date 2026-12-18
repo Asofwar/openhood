@@ -29,6 +29,8 @@ const ENTRY_POINT: &str = "Simulator_CreateObjectImpl";
 const TRANSFORM_COMPONENT: u32 = 0x54CB_7EBB;
 const SLOT_COMPONENT: u32 = 0x2EF1_E401;
 const STEERING_COMPONENT: u32 = 0x61BD_317C;
+/// FNV-1 of `lighting`. No other component requires it at creation.
+const LIGHTING_COMPONENT: u32 = 0xDA6C_50FD;
 
 /// Roots the caller's synchronous proxy-construction and rollback callbacks.
 #[no_mangle]
@@ -397,13 +399,18 @@ fn create_staged(
         } else {
             Some(overrides.script(class).map_err(at("script_class"))?)
         };
-    let (model, receivers, mut components) = catalog_parts(
+    let (mut model, receivers, mut components) = catalog_parts(
         &object_key,
         overrides.realtime,
         overrides.sim_pose,
         overrides.rig,
     )
     .map_err(at("components"))?;
+    if reserved.is_some() {
+        // An import restores component properties from its own stream,
+        // and the Lighting properties there are not read.
+        model.lighting = None;
+    }
     let visual = model.visual;
     // Creation data overrides properties only on components that receive it.
     // A failure proxy, for example, can receive the original Sim arguments.
@@ -540,6 +547,7 @@ pub(super) fn catalog_parts(
             has_transform,
             appearance,
             steering,
+            lighting: Some(objd::objk_has_component(object_key, LIGHTING_COMPONENT)?),
         },
         receivers,
         reader::CatalogAnimation {

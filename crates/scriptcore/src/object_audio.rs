@@ -14,7 +14,8 @@ const PROPERTY_SET: u32 = 0x02B9_F662;
 pub(super) enum EventStream {
     Deleted,
     Present(ResourceRef),
-    Unsupported,
+    /// Names the check that has no established answer.
+    Unsupported(&'static str),
 }
 
 #[derive(Clone)]
@@ -22,7 +23,8 @@ pub(super) enum Source {
     Deleted,
     QualityRejected,
     Resident(Resident),
-    Unsupported,
+    /// Names the check that has no established answer.
+    Unsupported(&'static str),
 }
 
 /// A playable event: its decoded samples, level and distance response.
@@ -263,12 +265,12 @@ pub(super) fn event_stream(vfs: &Vfs, name: &str) -> Result<EventStream> {
         .instance_matches(PROPERTY_SET, event.instance)
         .is_empty()
     {
-        return Ok(EventStream::Unsupported);
+        return Ok(EventStream::Unsupported("property_set"));
     }
     Ok(match catalog_record(vfs, event)? {
         CatalogRecord::Present(resource, _) => EventStream::Present(resource),
         CatalogRecord::Deleted => EventStream::Deleted,
-        CatalogRecord::Missing => EventStream::Unsupported,
+        CatalogRecord::Missing => EventStream::Unsupported("missing_event"),
     })
 }
 
@@ -484,7 +486,7 @@ fn profile_option(name: &[u8], valid: std::ops::RangeInclusive<i32>) -> Option<i
 pub(super) fn resolve(vfs: &Vfs, name: &str, quality: Option<i32>) -> Result<Source> {
     let descriptor = match event_stream(vfs, name)? {
         EventStream::Deleted => return Ok(Source::Deleted),
-        EventStream::Unsupported => return Ok(Source::Unsupported),
+        EventStream::Unsupported(check) => return Ok(Source::Unsupported(check)),
         EventStream::Present(resource) => resource,
     };
     resolve_descriptor(vfs, descriptor.tgi(), quality)
@@ -495,7 +497,7 @@ pub(super) fn resolve(vfs: &Vfs, name: &str, quality: Option<i32>) -> Result<Sou
 #[cfg_attr(not(native_stubs), allow(dead_code))]
 pub(crate) fn resolve_instance(vfs: &Vfs, instance: u64, quality: Option<i32>) -> Result<Source> {
     if !vfs.instance_matches(PROPERTY_SET, instance).is_empty() {
-        return Ok(Source::Unsupported);
+        return Ok(Source::Unsupported("property_set"));
     }
     let key = Tgi {
         instance,
@@ -504,17 +506,17 @@ pub(crate) fn resolve_instance(vfs: &Vfs, instance: u64, quality: Option<i32>) -
     match catalog_record(vfs, key)? {
         CatalogRecord::Present(resource, _) => resolve_descriptor(vfs, resource.tgi(), quality),
         CatalogRecord::Deleted => Ok(Source::Deleted),
-        CatalogRecord::Missing => Ok(Source::Unsupported),
+        CatalogRecord::Missing => Ok(Source::Unsupported("missing_event")),
     }
 }
 
 fn resolve_descriptor(vfs: &Vfs, descriptor: Tgi, quality: Option<i32>) -> Result<Source> {
     let Some(tuning) = inherited(vfs, descriptor)? else {
-        return Ok(Source::Unsupported);
+        return Ok(Source::Unsupported("parent_property_set"));
     };
     if let Some(required) = tuning.minimum_quality {
         let Some(current) = quality else {
-            return Ok(Source::Unsupported);
+            return Ok(Source::Unsupported("unknown_quality"));
         };
         if current < required {
             return Ok(Source::QualityRejected);
@@ -613,18 +615,18 @@ fn sample_group(group: u32) -> u32 {
 
 fn resident_source(vfs: &Vfs, descriptor: Tgi, tuning: &audio_tuning::Tuning) -> Result<Source> {
     let Some(samples) = tuning.samples.as_deref().filter(|s| !s.is_empty()) else {
-        return Ok(Source::Unsupported);
+        return Ok(Source::Unsupported("no_samples"));
     };
     let Some(gain) = tuning.gain.filter(|n| *n >= 0.) else {
-        return Ok(Source::Unsupported);
+        return Ok(Source::Unsupported("gain"));
     };
     let Some(spatial) = spatial(tuning, mixer_quality()) else {
-        return Ok(Source::Unsupported);
+        return Ok(Source::Unsupported("distance_limits"));
     };
     let mut clips = Vec::with_capacity(samples.len());
     for sample in samples {
         if sample.instance == 0 || sample.type_id != u32::MAX {
-            return Ok(Source::Unsupported);
+            return Ok(Source::Unsupported("sample_key"));
         }
         // Check the auxiliary audio resource before loading the resident SNR.
         let key = Tgi {
@@ -639,7 +641,7 @@ fn resident_source(vfs: &Vfs, descriptor: Tgi, tuning: &audio_tuning::Tuning) ->
             })
             .is_some()
         {
-            return Ok(Source::Unsupported);
+            return Ok(Source::Unsupported("auxiliary_resource"));
         }
         let resource = vfs.get(&key).context("missing object sound header")?;
         // The sample's own loop flag decides between a loop and a one-shot

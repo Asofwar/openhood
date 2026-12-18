@@ -101,6 +101,19 @@ ID и сохраняет имена.
 Повторная активация сохранённого объекта после снятия с менеджера
 пока воспроизведена не полностью.
 
+При `OPENHOOD_QUERY_TRACE` каждый неподдержанный вызов
+`Audio_StartObjectSoundImpl` и `Audio_StartObjectSoundWithFlagsImpl`
+печатает строку `AUDIO_FAIL`: точку входа, отказавшую проверку, GUID
+владельца и цели, имя события и флаги, а после модификаторов имени ещё
+итоговое имя (`event=`). Проверки: `effect_audio` (отдельный эффект без
+Audio), `flags`, `name`, `base_tv`, `transient_vo`, `camera_range_pose`
+(нет мировой позиции для проверки расстояния), `modified_name`,
+`unavailable_completion`, `voice` (микшер не создал голос). Если событие
+не разобрано, проверку называет разбор каталога звука: `property_set`,
+`missing_event`, `parent_property_set`, `unknown_quality`, `no_samples`,
+`gain`, `distance_limits`, `sample_key`, `auxiliary_resource` или
+`resolve_error` с текстом ошибки.
+
 В P01 у бассейна `41D200504EEF7010` managed PostLoad запрашивает
 `pool_water_loop` с сохранением имени. Установленная таблица `modifiers`
 не задаёт замену для полного имени или префикса `pool_`. Победивший

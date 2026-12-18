@@ -231,3 +231,29 @@ fn installed_ghost_locomotion_starts_a_positional_voice_without_retaining_it() -
     assert!(can_post_load(mounted.handle()));
     Ok(())
 }
+
+#[test]
+fn a_refused_request_names_the_check_and_its_arguments() {
+    let request = SoundRequest {
+        entry: START,
+        owner: OWNER,
+        target: None,
+        name: "shot",
+        flags: 2,
+    };
+    assert_eq!(
+        request.refusal_line("flags", ""),
+        "AUDIO_FAIL entry=Audio_StartObjectSoundImpl check=flags object=000000000000002A \
+         target=none name=\"shot\" flags=2"
+    );
+    let request = SoundRequest {
+        target: Some(7),
+        flags: 0,
+        ..request
+    };
+    assert_eq!(
+        request.refusal_line("missing_event", " event=\"shot_b\""),
+        "AUDIO_FAIL entry=Audio_StartObjectSoundImpl check=missing_event \
+         object=000000000000002A target=0000000000000007 name=\"shot\" flags=0 event=\"shot_b\""
+    );
+}
