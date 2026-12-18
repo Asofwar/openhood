@@ -341,6 +341,8 @@ pub(in crate::saved_native_reader) fn clear_at(
             local: [point.x, point.z],
             angle: x.atan2(z) - frame.heading,
             routable: false,
+            off_lot: false,
+            temporary: false,
             ignored: &[],
         };
         let mut hits = Vec::new();
@@ -464,6 +466,8 @@ fn inspect(first: u64, second: u64, m: [f32; 16]) -> Option<Decision> {
             local: [position.x, position.z],
             angle: m[8].atan2(m[10]) - frame.heading,
             routable: false,
+            off_lot: false,
+            temporary: false,
             ignored: &[],
         };
         let target = if b.spatial.sim {

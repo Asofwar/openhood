@@ -1,14 +1,22 @@
 //! Lot placement shared by searches and single-position queries.
 
-use super::{refuse, Unsupported};
+use super::{
+    areas::{OwnArea, OwnAreas},
+    refuse, Unsupported,
+};
 use crate::{
     footprints,
     route_search::{
         planner::world_grid::{bounds, overlap},
         world::SavedSearchWorld,
+        world_candidate::OtherAreas,
         world_lot::{LotPoint, LotView},
     },
-    saved_native_reader::{footprints::ObjectFootprint, Reader},
+    saved_native_reader::{
+        footprints::{scripted, ObjectFootprint},
+        lot_state::modes,
+        map_tag, Reader,
+    },
     special_lot_placement::CatalogPlacement,
 };
 use oh_formats::{lot, objd, types};
@@ -20,6 +28,10 @@ pub(in crate::saved_native_reader) struct PlacementTest<'a> {
     pub(in crate::saved_native_reader) local: [f32; 2],
     pub(in crate::saved_native_reader) angle: f32,
     pub(in crate::saved_native_reader) routable: bool,
+    /// AllowOffLot: an outline may cross the lot rectangle.
+    pub(in crate::saved_native_reader) off_lot: bool,
+    /// TemporaryPlacement: other objects are tested with their routing areas.
+    pub(in crate::saved_native_reader) temporary: bool,
     pub(in crate::saved_native_reader) ignored: &'a [u64],
 }
 
@@ -50,6 +62,12 @@ pub(in crate::saved_native_reader) enum Refusal {
     Follower(u64),
     Pond,
     Material,
+    /// An own placement area fails. The diagnostic pair is known only when
+    /// no unanswered check precedes the failure.
+    Area {
+        code: Option<(u64, u64)>,
+        owner: u64,
+    },
 }
 
 /// Keep the catalog and attachment checks out of the per-facing loop.
@@ -58,6 +76,7 @@ pub(in crate::saved_native_reader) struct PlacementSubject {
     children: Vec<u64>,
     pub(super) level: i32,
     pub(super) sim_outline: bool,
+    own: Option<OwnAreas>,
 }
 
 impl PlacementSubject {
@@ -71,30 +90,31 @@ impl PlacementSubject {
             .handle_for_guid(owner)
             .and_then(|h| reader.world.get(h))
             .ok_or(Unsupported)?;
-        ordinary_subject(subject, level)?;
         let areas = placement_areas(reader, subject)?;
-        if !areas.is_empty() {
-            // The original tests each own area against floor sectors, other
-            // objects, walls and routing. Those rules are not implemented.
-            return refuse("subject_area", || {
-                let areas = areas
-                    .iter()
-                    .map(|[name, hit, surface]| format!("{name:08X}/{hit:#x}/{surface:#x}"))
-                    .collect::<Vec<_>>()
-                    .join(",");
-                format!(
-                    "object={owner:016X} catalog={:?} level={level} sim={} areas={areas}",
-                    subject.catalog.map(|key| key.instance),
-                    subject.spatial.sim
-                )
-            });
+        if areas.is_empty() {
+            ordinary_subject(subject, level)?;
         }
         let children = effect_children(reader, subject)?;
+        let own = if areas.is_empty() {
+            None
+        } else {
+            own_area_subject(subject, level, &areas)?;
+            Some(OwnAreas {
+                owner,
+                model: model_box(reader, subject),
+                clearance_exempt: own_catalog(subject)?.room_categories & 0x800 != 0,
+                scripted: scripted(reader, owner),
+                restricted_editor: modes::is_restricted() && reader.play_mode.editor(),
+                slotted: !children.is_empty(),
+                areas,
+            })
+        };
         Ok(Self {
             owner,
             children,
             level,
             sim_outline: subject.spatial.sim,
+            own,
         })
     }
 
@@ -148,8 +168,20 @@ impl PlacementSubject {
                 )
             });
         }
+        let ignore =
+            |id| id == self.owner || self.children.contains(&id) || test.ignored.contains(&id);
+        if let Some(own) = &self.own {
+            return own.refusal(world.reader(), world, lot, test, level, ignore);
+        }
         if !self.sim_outline {
             return Ok(None);
+        }
+        if test.temporary {
+            // The Sim outline is tested against other objects with the
+            // area mask that TemporaryPlacement changes.
+            return refuse("subject_temporary", || {
+                format!("object={:016X} lot={:016X}", self.owner, test.lot)
+            });
         }
         let shape = test.outline();
         if let Some(reason) = support_failure(lot, level, &shape, self.owner)? {
@@ -163,9 +195,14 @@ impl PlacementSubject {
                 )
             });
         }
-        let ignore =
-            |id| id == self.owner || self.children.contains(&id) || test.ignored.contains(&id);
-        if let Some(guid) = world.sim_placement_blocker(test.lot, &shape, level, false, ignore)? {
+        if let Some(guid) = world.sim_placement_blocker(
+            test.lot,
+            &shape,
+            level,
+            false,
+            OtherAreas::Placement,
+            ignore,
+        )? {
             return Ok(Some(Refusal::Overlap(guid)));
         }
         // Routable constrains an existing placement polygon. The extra centre
@@ -216,7 +253,7 @@ pub(in crate::saved_native_reader) fn support_failure(
 }
 
 /// Both corners of the outline's bounding box lie within the lot, edges included.
-fn inside(lot: &LotView, shape: &[[f32; 2]]) -> Result<bool, Unsupported> {
+pub(super) fn inside(lot: &LotView, shape: &[[f32; 2]]) -> Result<bool, Unsupported> {
     let [left, top, right, bottom] = bounds(shape).ok_or(Unsupported)?;
     Ok(lot.contains(LotPoint {
         x: left,
@@ -234,11 +271,25 @@ fn inside(lot: &LotView, shape: &[[f32; 2]]) -> Result<bool, Unsupported> {
 fn placement_areas(
     reader: &Reader,
     subject: &NativeObjectState,
-) -> Result<Vec<[u32; 3]>, Unsupported> {
+) -> Result<Vec<OwnArea>, Unsupported> {
     let fail = |state: &str| {
         refuse("subject_footprint", || {
             format!("object={:016X} state={state}", subject.guid)
         })
+    };
+    let collect = |state: &footprints::FootprintState| {
+        state
+            .active_placement_shapes()
+            .into_iter()
+            .map(|(name, shape)| OwnArea {
+                name,
+                points: shape.points.clone(),
+                offset: i32::from(shape.level),
+                intersection: shape.intersection(),
+                surface: shape.surface_type(),
+                attributes: shape.surface_attributes(),
+            })
+            .collect()
     };
     let resolved = match reader.footprints.get(&subject.guid) {
         None if !subject.spatial.footprint => return Ok(Vec::new()),
@@ -246,13 +297,105 @@ fn placement_areas(
         Some(ObjectFootprint::Unavailable) => return fail("unavailable"),
         Some(ObjectFootprint::Saved(state)) => footprints::load(state.clone()),
         Some(ObjectFootprint::Created(keys, _)) => footprints::load_created(*keys),
-        Some(ObjectFootprint::Loaded(state)) => return Ok(state.active_placement_areas()),
+        Some(ObjectFootprint::Loaded(state)) => return Ok(collect(state)),
     };
     match resolved {
-        Ok(Some(state)) => Ok(state.active_placement_areas()),
+        Ok(Some(state)) => Ok(collect(&state)),
         Ok(None) => fail("unresolved"),
         Err(_) => fail("unreadable"),
     }
+}
+
+/// The subject's OBJD. Callers have already required a readable definition.
+fn own_catalog(subject: &NativeObjectState) -> Result<objd::Object, Unsupported> {
+    subject
+        .catalog
+        .filter(|key| key.type_id == types::OBJD)
+        .and_then(|key| crate::object_factory::saved_or_catalog(key).ok().flatten())
+        .and_then(|data| objd::parse(&data).ok())
+        .ok_or(Unsupported)
+}
+
+/// Whether the Model component has a box, or `None` when it cannot be read.
+pub(super) fn model_box(reader: &Reader, subject: &NativeObjectState) -> Option<bool> {
+    if !subject.spatial.model {
+        return Some(false);
+    }
+    map_tag::local_bounds(reader, subject).ok().map(|_| true)
+}
+
+/// Own areas are tested only for the catalog whose placement path is
+/// established: the UFO abduction jig and objects with the same placement
+/// words. Every other catalog, and every area outside the analysed
+/// surface masks and intersection bits, is refused by name.
+fn own_area_subject(
+    subject: &NativeObjectState,
+    level: i32,
+    areas: &[OwnArea],
+) -> Result<(), Unsupported> {
+    let list = || {
+        areas
+            .iter()
+            .map(|a| {
+                format!(
+                    "{:08X}/{:+}/{:#x}/{:#x}/{:#x}",
+                    a.name, a.offset, a.intersection, a.surface, a.attributes
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let fail = |reason: String| {
+        refuse("subject_area", || {
+            format!(
+                "object={:016X} catalog={:?} level={level} sim={} reason={reason} areas={}",
+                subject.guid,
+                subject.catalog.map(|key| key.instance),
+                subject.spatial.sim,
+                list()
+            )
+        })
+    };
+    if subject.spatial.sim
+        || subject.spatial.tree
+        || subject.spatial.steering
+        || subject.spatial.effect
+    {
+        return fail("components".into());
+    }
+    let Ok(profile) = own_catalog(subject) else {
+        return fail("unreadable_objd".into());
+    };
+    // Object flag 17 alone: no wall, stacking, counter, platform or build
+    // category rule takes part, and the floor-object check is skipped.
+    if profile.object_flags != 0x2_0000
+        || profile.secondary_flags != 0
+        || profile.wall_placement != 0
+        || !profile.wall_cutouts.is_empty()
+        || profile.placement_masks != 0
+        || profile.build_categories != 0
+        || profile.first_subcategories & 0x8000_0000 != 0
+    {
+        return fail(format!(
+            "flags={:#x}/{:#x} wall={:#x} cutouts={} masks={:#x} build={:#x} subcategories={:#x}",
+            profile.object_flags,
+            profile.secondary_flags,
+            profile.wall_placement,
+            profile.wall_cutouts.len(),
+            profile.placement_masks,
+            profile.build_categories,
+            profile.first_subcategories
+        ));
+    }
+    if let Some(area) = areas.iter().find(|a| {
+        !matches!(a.surface, 0x3 | 0x40)
+            || a.intersection & !0x8 != 0
+            || a.attributes & !7 != 0
+            || a.points.is_empty()
+    }) {
+        return fail(format!("area={:08X}", area.name));
+    }
+    Ok(())
 }
 
 /// An effect slot has no containment flags. An effect has no OBJD to

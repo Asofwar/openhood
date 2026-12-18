@@ -13,10 +13,14 @@ use oh_formats::{lot, types, world_pond::WorldPond};
 
 use crate::route_plan::Unsupported;
 
+#[cfg(native_stubs)]
+mod area_queries;
 pub(crate) mod contours;
 mod footprints;
 pub(super) mod map;
 mod placement;
+#[cfg(native_stubs)]
+pub(crate) use placement::OtherAreas;
 mod probe;
 mod water;
 

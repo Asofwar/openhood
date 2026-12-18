@@ -10,7 +10,7 @@ use super::{
 use crate::{
     route_search::{
         world::{RouteFilter, SavedSearchWorld},
-        world_candidate::WorldSources,
+        world_candidate::{OtherAreas, WorldSources},
         world_lot::{LotPoint, LotView},
         SearchWorld,
     },
@@ -108,8 +108,7 @@ impl Placement {
         // The alternate area mask affects whole-tile and footprint tests.
         // An ordinary model with neither test never consults that mask.
         if request.flags & !LOT_FLAGS != 0
-            || (request.flags & ALTERNATE_AREAS != 0
-                && (subject.spatial.sim || request.flags & CHECK_TILE != 0))
+            || (request.flags & ALTERNATE_AREAS != 0 && subject.spatial.sim)
             || request.initial >= 0
             || (options.facings != 0 && options.facings & 255 == 0)
         {
@@ -239,6 +238,12 @@ impl Placement {
         let level = self.subject.level;
         let storey = i8::try_from(level).map_err(|_| Unsupported)?;
         let routable = request.flags & ROUTABLE != 0;
+        // TemporaryPlacement switches the whole-tile test to routing areas.
+        let tile_areas = if request.flags & ALTERNATE_AREAS != 0 {
+            OtherAreas::Routing
+        } else {
+            OtherAreas::Placement
+        };
         for tile in &mut self.tiles {
             let walls = self
                 .walls
@@ -251,9 +256,14 @@ impl Placement {
             let [x, z] = tile.map(|v| v as f32);
             let square = [[x, z], [x + 1., z], [x + 1., z + 1.], [x, z + 1.]];
             if request.flags & CHECK_TILE != 0
-                && world.sim_placement_blocked(self.lot, &square, level, true, |id| {
-                    request.lot.ignored.contains(&id)
-                })?
+                && world.sim_placement_blocked(
+                    self.lot,
+                    &square,
+                    level,
+                    true,
+                    tile_areas,
+                    |id| request.lot.ignored.contains(&id),
+                )?
             {
                 continue;
             }
@@ -324,6 +334,8 @@ impl Placement {
                     local: centre,
                     angle,
                     routable,
+                    off_lot: request.flags & ALLOW_OFF_LOT != 0,
+                    temporary: request.flags & ALTERNATE_AREAS != 0,
                     ignored: &request.lot.ignored,
                 };
                 if !self.subject.can_place(&world, test)? {
