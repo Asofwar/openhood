@@ -1007,6 +1007,98 @@ fn installed_idle_request_after_a_restored_playing_exit_reaches_standing_idle() 
 }
 
 #[test]
+#[ignore = "uses local JAZZ package"]
+fn installed_idle_stops_a_frame_in_standing_idle_before_its_named_clip() -> Result<()> {
+    // A child created during play: `idle` is acquired at run time, the Sim
+    // is on screen. `ChooseStandingIdle` names the clip when standing_idle
+    // is entered, and dynamic_idle plays `{AnimationName}` two edges later.
+    let root = std::env::var("OPENHOOD_GAME_DIR")?;
+    let package =
+        oh_dbpf::Package::open(std::path::Path::new(&root).join("Game/Bin/Jazz/JazzData.package"))?;
+    let entry = package
+        .entries()
+        .iter()
+        .find(|entry| {
+            entry.tgi.type_id == oh_formats::save_native::sacs::GRAPH_TYPE
+                && entry.tgi.instance == 0xe9a2_077e_d456_29ff
+        })
+        .context("installed idle graph")?;
+    let graph = Arc::new(oh_formats::save_native::sacs::parse_graph_definitions(
+        &package.read(entry)?,
+    )?);
+    let (x, standing, standing_idle, dynamic_idle) =
+        (0x050c_5d67, 0xa048_2d0d, 0x7c34_5e4e, 0xc9fb_4bdd);
+    let (age, child, high_lod, yes, name) = (
+        0x1dc8_5dfc,
+        0xfff7_5a95,
+        0xccef_f7c2,
+        0x3a61_89a6,
+        0x2f78_b51c,
+    );
+    let mut driver = SavedDriver::new_runtime(entry.tgi, graph, -2);
+    let mut out = Frame::default();
+    subscribe(&mut driver);
+    driver.set_actor(x, 801);
+    driver.set_param(age, child);
+    driver.set_param(high_lod, yes);
+    assert!(driver.enter(x, standing, &mut out).is_ok());
+    let scene = &mut (|_| true, || 0.);
+    assert_eq!(driver.run_pass(&mut out, scene, false), Ok(()));
+    assert_eq!(driver.request(x, standing_idle, 0x1c0, &mut out), 0);
+    events(&mut out);
+    assert_eq!(driver.run_pass(&mut out, scene, false), Ok(()));
+    assert_eq!(driver.actors[&x].current, standing_idle);
+    assert!(events(&mut out).contains(&(3, standing_idle)));
+    assert!(driver.needs_update());
+    // The managed handler runs between the two frame passes.
+    let text: Vec<_> = "a_idle_neutral_loop_1".encode_utf16().collect();
+    driver.set_param_text(name, Some(&text))?;
+    assert_eq!(driver.run_pass(&mut out, scene, false), Ok(()));
+    assert_eq!(driver.actors[&x].current, dynamic_idle);
+    assert!(out
+        .changes
+        .iter()
+        .any(|change| matches!(change, TrackChange::Play { .. })));
+    Ok(())
+}
+
+#[test]
+fn arrival_in_a_looping_state_ends_a_frame_pass_but_not_a_direct_one() {
+    let arrivals = |out: &mut Frame| events(out).iter().filter(|&&e| e == (3, 4)).count();
+    for direct in [false, true] {
+        let mut driver = fixture();
+        subscribe(&mut driver);
+        driver.actors.insert(
+            22,
+            Playback {
+                current: 3,
+                ..Playback::default()
+            },
+        );
+        let mut out = Frame::default();
+        assert_eq!(driver.request(22, 4, NORMAL, &mut out), 0);
+        let scene = &mut (|_| true, || 0.);
+        assert_eq!(driver.run_pass(&mut out, scene, direct), Ok(()));
+        if direct {
+            // The loop 4 -> 3 -> 4 goes on within the call: of ten updates
+            // each arrival takes two.
+            assert_eq!(arrivals(&mut out), 4);
+            continue;
+        }
+        // State 4 nominates state 3 itself, yet the pass stops on arrival.
+        assert_eq!(driver.actors[&22].current, 4);
+        assert_eq!(arrivals(&mut out), 1);
+        assert!(driver.needs_update());
+        assert_eq!(driver.run_pass(&mut out, scene, false), Ok(()));
+        assert_eq!(driver.actors[&22].current, 4);
+        assert_eq!(
+            events(&mut out),
+            [(3, 3), (7, 2), (5, 22), (3, 4), (7, 2), (5, 22)]
+        );
+    }
+}
+
+#[test]
 fn runtime_enter_and_request_share_state_and_allow_a_queued_destination() {
     let graph = fixture().graph;
     let mut driver = SavedDriver::new_runtime(super::super::FACIAL_IDLE, graph, -2);

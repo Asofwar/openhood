@@ -98,7 +98,7 @@ pub(crate) fn start(owner: u32, guid: u64, flags: u32) -> bool {
             .pending_sacs_entries
             .retain(|&queued| queued != handle);
         let origin = super::Origin::new(reader, "cas_reset", handle);
-        let started = requested && advance_driver(reader, handle, &mut frame, &origin);
+        let started = requested && advance_driver(reader, handle, &mut frame, &origin, true);
         commit(reader, &mut frame, &origin);
         started
     };
