@@ -301,7 +301,15 @@ pub fn parse(bytes: &[u8]) -> Result<Tuning, Error> {
                     return Ok(());
                 }
                 SAMPLES => {
-                    if (kind, flags) != (REFERENCE, 0x009C) {
+                    // A list has flags `0x009C`. Flags `0x001C` are the
+                    // single-key form that the parent uses; only one item
+                    // is known in that form.
+                    let known = match flags {
+                        0x009C => true,
+                        0x001C => length == 1,
+                        _ => false,
+                    };
+                    if kind != REFERENCE || !known {
                         return Err(layout());
                     }
                     let mut samples = Vec::with_capacity(length);
@@ -660,6 +668,38 @@ mod tests {
         assert_eq!(primitives[0].target, crate::audio_layers::name_hash("gain"));
         assert_eq!(primitives[0].input, "zoomlevel");
         assert_eq!(primitives[0].curve, Some(vec![0., 0., 1., 1.]));
+    }
+
+    #[test]
+    fn reads_samples_as_a_list_or_as_a_single_key() {
+        let sample = |flags: u16, count: u32| {
+            let mut bytes = 1u32.to_be_bytes().to_vec();
+            bytes.extend(SAMPLES.to_be_bytes());
+            bytes.extend(REFERENCE.to_be_bytes());
+            bytes.extend(flags.to_be_bytes());
+            bytes.extend(count.to_be_bytes());
+            bytes.extend(16u32.to_be_bytes());
+            for _ in 0..count {
+                bytes.extend(0x77u64.to_le_bytes());
+                bytes.extend(u32::MAX.to_le_bytes());
+                bytes.extend(0x5800_0000u32.to_le_bytes());
+            }
+            bytes
+        };
+        let key = Tgi {
+            type_id: u32::MAX,
+            group: 0x5800_0000,
+            instance: 0x77,
+        };
+        assert_eq!(parse(&sample(0x009C, 1)).unwrap().samples, Some(vec![key]));
+        assert_eq!(
+            parse(&sample(0x009C, 2)).unwrap().samples,
+            Some(vec![key, key])
+        );
+        // The single-key form, as the parent property is written.
+        assert_eq!(parse(&sample(0x001C, 1)).unwrap().samples, Some(vec![key]));
+        // Its layout with more items is not known.
+        assert!(parse(&sample(0x001C, 2)).is_err());
     }
 
     #[test]
