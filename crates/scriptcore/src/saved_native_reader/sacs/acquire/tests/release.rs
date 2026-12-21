@@ -88,13 +88,17 @@ pub(super) fn driver_lives(handle: u32) -> bool {
 }
 
 pub(super) fn playing() -> u64 {
+    clip_on(HOST)
+}
+
+pub(super) fn clip_on(object: u64) -> u64 {
     active(|reader| {
-        let samples = reader.components[&HOST].samples().unwrap_or_default();
+        let samples = reader.components[&object].samples().unwrap_or_default();
         samples.first().map_or(0, |sample| sample.clip_instance)
     })
 }
 
-fn prop() -> u64 {
+pub(super) fn prop() -> u64 {
     active(|reader| {
         assert_eq!(reader.dynamic.len(), 1);
         *reader.dynamic.keys().next().unwrap()

@@ -1655,3 +1655,119 @@ fn a_refusal_prints_every_input_in_one_line() {
          check=Play.clip_template_brace role=050C5D66"
     );
 }
+
+/// The fixture with a clip in state 1, entered by role 22. The clip runs
+/// as long as the returned frame keeps its change.
+fn playing_in_the_first_state(flags: u32) -> (SavedDriver, Frame) {
+    let mut graph = fixture().graph;
+    let play = Action::Animate {
+        actor: None,
+        clip: Some(ClipSource::Key(Tgi {
+            type_id: oh_formats::types::CLIP,
+            group: 0,
+            instance: 99,
+        })),
+        mask: None,
+        flags: 0,
+        priority: 0,
+        speed: 1f32.to_bits(),
+        links: vec![],
+    };
+    Arc::get_mut(&mut graph)
+        .unwrap()
+        .transitions
+        .insert(1, state(flags, &[2], vec![play]));
+    let mut driver = SavedDriver::new_runtime(super::super::FACIAL_IDLE, graph, -2);
+    subscribe(&mut driver);
+    driver.set_actor(22, 801);
+    let mut out = Frame::default();
+    assert!(driver.enter(22, 1, &mut out).is_ok());
+    (driver, out)
+}
+
+fn step(driver: &mut SavedDriver, out: &mut Frame) -> Vec<(u32, u32)> {
+    assert!(driver.advance(out, |_| true, || 0.));
+    events(out)
+}
+
+#[test]
+fn a_clip_that_ends_during_a_bridge_wait_reports_its_end_once() {
+    let (mut driver, mut out) = playing_in_the_first_state(3);
+    step(&mut driver, &mut out);
+    assert_eq!(driver.request(22, 3, NORMAL | WAIT_BRIDGE, &mut out), 0);
+    events(&mut out);
+    // The clip still runs: the wait has no heartbeat, but the frame looks.
+    assert!(driver.needs_update());
+    assert_eq!(step(&mut driver, &mut out), []);
+    out.changes.clear();
+    assert_eq!(step(&mut driver, &mut out), [(7, 2), (5, 22)]);
+    assert!(!driver.needs_update());
+    assert_eq!(step(&mut driver, &mut out), []);
+    assert_eq!(driver.actors[&22].current, 1);
+    assert!(driver.resume_bridge(22));
+    step(&mut driver, &mut out);
+    assert_eq!(driver.actors[&22].current, 2);
+}
+
+#[test]
+fn a_queued_bridge_wait_gives_way_to_the_clip_of_the_state_it_starts_in() {
+    let (mut driver, mut out) = playing_in_the_first_state(3);
+    assert_eq!(driver.request(22, 3, NORMAL | WAIT_BRIDGE, &mut out), 0);
+    step(&mut driver, &mut out);
+    // The role waits for the clip and beats, as without a bridge.
+    assert_eq!(step(&mut driver, &mut out), [(4, 22), (4, 1)]);
+    out.changes.clear();
+    step(&mut driver, &mut out);
+    step(&mut driver, &mut out);
+    assert_eq!(driver.actors[&22].current, 3);
+}
+
+#[test]
+fn a_queued_bridge_wait_stays_in_a_synchronized_state() {
+    let (mut driver, mut out) = playing_in_the_first_state(3 | SYNC);
+    assert_eq!(driver.request(22, 3, NORMAL | WAIT_BRIDGE, &mut out), 0);
+    step(&mut driver, &mut out);
+    out.changes.clear();
+    step(&mut driver, &mut out);
+    assert_eq!(driver.actors[&22].current, 1);
+    assert!(driver.resume_bridge(22));
+    step(&mut driver, &mut out);
+    assert_eq!(driver.actors[&22].current, 2);
+}
+
+#[test]
+fn another_object_in_a_role_keeps_its_transition_and_the_clip_it_waits_for() {
+    let (mut driver, mut out) = playing_in_the_first_state(3);
+    step(&mut driver, &mut out);
+    out.bridge = Some((123, 22));
+    assert_eq!(driver.request(22, 3, NORMAL, &mut out), 0);
+    out.bridge = None;
+    events(&mut out);
+    driver.set_actor(22, 900);
+    // The clip on the old object still holds the role.
+    assert_eq!(step(&mut driver, &mut out), [(4, 22), (4, 1)]);
+    out.changes.clear();
+    step(&mut driver, &mut out);
+    assert_eq!(step(&mut driver, &mut out)[0], (3, 3));
+    assert_eq!(driver.actors[&22].current, 3);
+    assert_eq!(out.release, [Bridge::Live(123, 22)]);
+}
+
+#[test]
+fn a_cleared_restored_role_stands_nowhere() {
+    let mut driver = fixture();
+    let mut out = Frame::default();
+    driver.set_actor(22, 0);
+    assert_eq!(driver.request(22, 3, NORMAL, &mut out), -1);
+}
+
+#[test]
+fn clearing_a_role_that_stands_in_a_state_ends_the_group_mode() {
+    let (mut driver, mut out) = playing_in_the_first_state(3 | SYNC);
+    step(&mut driver, &mut out);
+    // A role that stands nowhere does not lead the group.
+    driver.set_actor(23, 0);
+    assert_ne!(driver.selected_actor, 0);
+    driver.set_actor(22, 0);
+    assert_eq!(driver.selected_actor, 0);
+}

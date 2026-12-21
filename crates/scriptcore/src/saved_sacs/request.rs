@@ -187,6 +187,9 @@ pub(super) struct Playback {
     queue: VecDeque<Request>,
     control: u32,
     playing: bool,
+    /// A clip that no longer holds the actor, which waits for a bridge, but
+    /// whose end is still to be reported.
+    watched: bool,
     tracks: BTreeMap<(u64, u32), std::sync::Weak<ActiveClip>>,
     callbacks: Vec<(u32, Bridge)>,
     dirty: bool,
@@ -225,9 +228,29 @@ impl Playback {
             ..Self::default()
         }
     }
+
+    pub(super) fn into_bridges(self) -> impl Iterator<Item = Bridge> {
+        self.callbacks.into_iter().map(|(_, bridge)| bridge)
+    }
 }
 
 impl SavedDriver {
+    pub(super) fn owes_bridges(&self, actor: u32) -> bool {
+        match self.actors.get(&actor) {
+            Some(playback) => !playback.callbacks.is_empty(),
+            None => !self.playback(actor).callbacks.is_empty(),
+        }
+    }
+
+    /// The actor is in a state or on the way into its first one.
+    pub(super) fn stands(&self, actor: u32) -> bool {
+        let stands = |p: &Playback| p.current != 0 || p.pending != 0;
+        match self.actors.get(&actor) {
+            Some(playback) => stands(playback),
+            None => stands(&self.playback(actor)),
+        }
+    }
+
     fn playback(&self, actor: u32) -> Playback {
         match &self.source {
             DriverSource::Saved(saved) => saved
@@ -252,7 +275,7 @@ impl SavedDriver {
         }
     }
 
-    fn take_playback(&mut self, actor: u32) -> Playback {
+    pub(super) fn take_playback(&mut self, actor: u32) -> Playback {
         self.actors
             .remove(&actor)
             .unwrap_or_else(|| self.playback(actor))
@@ -331,6 +354,7 @@ impl SavedDriver {
             p.last_played = 0;
             p.tracks.clear();
             p.playing = false;
+            p.watched = false;
         } else if !pause && p.control == 6 {
             p.control = 0;
             // A saved suspended actor can already be between two graph edges.
@@ -378,7 +402,9 @@ impl SavedDriver {
     }
 
     pub(crate) fn needs_update(&self) -> bool {
-        self.actors.values().any(|p| p.dirty && p.control != 6)
+        self.actors
+            .values()
+            .any(|p| (p.dirty || p.watched) && p.control != 6)
     }
 
     pub(crate) fn ready(&self) -> bool {
@@ -416,7 +442,10 @@ impl SavedDriver {
         playback.dirty = request.flags & WAIT_BRIDGE == 0;
         // The original keeps one word for what an actor waits for: the bridge
         // replaces the clip, which plays on but holds the actor no longer.
-        playback.playing &= playback.dirty;
+        if !playback.dirty && playback.playing {
+            playback.playing = false;
+            playback.watched = true;
+        }
         if playback.queue.is_empty() {
             self.emit(&mut out.events, 10, actor);
             self.emit(&mut out.events, 10, request.state);
@@ -493,6 +522,7 @@ impl SavedDriver {
             return Ok(());
         }
         let flags = definition.flags;
+        self.clear_walker(actor, out);
         self.promote_entry();
         self.select_entry_actor(actor, flags);
         if let Some(object) = self.release_created(actor) {
@@ -527,14 +557,8 @@ impl SavedDriver {
             for object in self.bindings.values().copied().filter(|&guid| guid != 0) {
                 out.changes.push(TrackChange::StopAll { object });
             }
-            if let DriverSource::Runtime { pending, .. } = &mut self.source {
-                *pending = None;
-            }
             for name in self.graph.actors.clone() {
-                // A reset answers every bridge, wherever its actor stood.
-                let previous = self.take_playback(name);
-                let bridges = previous.callbacks.into_iter().map(|(_, bridge)| bridge);
-                out.release.extend(bridges);
+                self.clear_walker(name, out);
                 self.actors.insert(name, Playback::default());
             }
             return 0;
@@ -546,15 +570,7 @@ impl SavedDriver {
             }
             let mut result = 0;
             for actor in self.graph.actors.clone() {
-                let active = self
-                    .actors
-                    .get(&actor)
-                    .is_some_and(|p| p.current != 0 || p.pending != 0)
-                    || (!self.actors.contains_key(&actor) && {
-                        let p = self.playback(actor);
-                        p.current != 0 || p.pending != 0
-                    });
-                if active {
+                if self.stands(actor) {
                     let code = self.request(actor, state, flags, out);
                     if code != 0 {
                         result = code;
@@ -809,10 +825,15 @@ impl SavedDriver {
         while let Some((&actor, _)) = self
             .actors
             .range((start, Unbounded))
-            .find(|(_, p)| p.dirty && p.control != 6)
+            .find(|(_, p)| (p.dirty || p.watched) && p.control != 6)
         {
             start = Excluded(actor);
             let mut playback = self.take_playback(actor);
+            self.watch_clip(actor, &mut playback, out);
+            if !playback.dirty {
+                self.actors.insert(actor, playback);
+                continue;
+            }
             let (current, entering) = (playback.current, playback.pending);
             if let Err((node, check)) = self.advance_actor(actor, &mut playback, out, scene) {
                 playback.dirty = false;
@@ -901,6 +922,7 @@ impl SavedDriver {
                 out.changes.push(TrackChange::Stop { object, priority });
             }
             p.playing = false;
+            p.watched = false;
         }
         if let Some(destination) = &mut p.destination {
             destination.flags &= !INTERRUPT;
@@ -927,6 +949,7 @@ impl SavedDriver {
             p.loop_state = p.current;
             self.loop_settled = true;
         }
+        let synchronized = self.selected_actor != 0 || state.flags & SYNC != 0;
         for change in changes {
             match change {
                 TrackChange::Play {
@@ -938,10 +961,19 @@ impl SavedDriver {
                     p.last_played = p.current;
                     p.tracks.insert((object, priority), Arc::downgrade(ticket));
                     p.playing = true;
+                    p.watched = false;
+                    // Its clip replaces the wait of a request that started
+                    // from the queue on the way in: nobody has to answer it.
+                    // In a synchronized state that depends on the role and
+                    // the node in ways not reproduced here, so it stays.
+                    if let Some(request) = p.destination.as_mut().filter(|_| !synchronized) {
+                        request.flags &= !WAIT_BRIDGE;
+                    }
                 }
                 TrackChange::Stop { object, priority } => {
                     p.tracks.remove(&(object, priority));
                     p.playing &= !p.tracks.is_empty();
+                    p.watched &= !p.tracks.is_empty();
                 }
                 TrackChange::StopAll { .. } => unreachable!(),
             }
@@ -984,16 +1016,33 @@ impl SavedDriver {
         out: &mut Frame,
     ) {
         p.playing = false;
-        if let Some(state) = graph
-            .transitions
-            .get(&p.current)
-            .filter(|state| state.flags & 0x3f != 0)
-        {
-            self.done(actor, state, out);
-        }
+        self.report_clip(actor, p.current, graph, out);
         if p.destination.is_none() && p.loop_state == 0 && p.pending == 0 {
             self.emit(&mut out.events, 11, self.actor_id(actor));
             self.emit(&mut out.events, 11, p.current);
+        }
+    }
+
+    /// Reports the end of a clip whose actor already waits for something else.
+    fn watch_clip(&mut self, actor: u32, p: &mut Playback, out: &mut Frame) {
+        if !p.watched {
+            return;
+        }
+        p.tracks.retain(|_, track| track.strong_count() != 0);
+        if p.tracks.is_empty() {
+            p.watched = false;
+            let graph = Arc::clone(&self.graph);
+            self.report_clip(actor, p.current, &graph, out);
+        }
+    }
+
+    fn report_clip(&mut self, actor: u32, state: u32, graph: &GraphDefinitions, out: &mut Frame) {
+        if let Some(state) = graph
+            .transitions
+            .get(&state)
+            .filter(|state| state.flags & 0x3f != 0)
+        {
+            self.done(actor, state, out);
         }
     }
 

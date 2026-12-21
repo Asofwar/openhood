@@ -267,7 +267,7 @@ fn schedule(reader: &mut Reader, handle: u32) {
     }
 }
 
-fn commit(reader: &mut Reader, frame: &mut Frame, origin: &Origin) {
+pub(super) fn commit(reader: &mut Reader, frame: &mut Frame, origin: &Origin) {
     #[cfg(native_stubs)]
     trace_enter_releases(frame, origin);
     #[cfg(native_stubs)]
@@ -401,13 +401,10 @@ pub(crate) fn enter_sacs_state(handle: u32, actor: u32, state: u32) {
                     if driver.needs_update() {
                         schedule(reader, handle);
                     }
-                    #[cfg(native_stubs)]
-                    trace_enter_releases(&mut frame, &origin);
-                    #[cfg(native_stubs)]
-                    props::retire(reader, frame.retired_props.drain(..), &origin);
                 }
                 Err(step) => refuse_steps(reader, SACS_ENTER_STATE, &origin, &[step]),
             }
+            commit(reader, &mut frame, &origin);
         }
     }
     deliver(frame);

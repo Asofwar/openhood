@@ -89,14 +89,106 @@ fn a_reset_during_a_clip_answers_its_bridges_and_leaves_nothing_to_do() -> Resul
     Ok(())
 }
 
+/// A source that stands still and owes an answer to a driver that waits.
+/// Returns both, the waiting one last.
+fn owed_answer(graph: Arc<GraphDefinitions>) -> (u32, u32) {
+    let target = acquire_on_host();
+    sacs::enter_sacs_state(target, SOURCE, IDLE);
+    sacs::update_sacs();
+    assert_eq!(request(target, 2, WAIT), 0);
+    let source = acquire_driver_with(HOST, key(3), -2, |_| Ok(Some(graph)));
+    with_driver(source, |driver| {
+        driver.set_actor(SOURCE, HOST);
+        let mut frame = sacs::Frame::default();
+        assert!(driver.enter(SOURCE, IDLE, &mut frame).is_ok());
+    });
+    let code = sacs::request_state(source, SOURCE, 3, WAIT, 0, target, SOURCE);
+    assert_eq!(code, 0);
+    sacs::update_sacs();
+    assert_eq!(playing(), 0);
+    (source, target)
+}
+
 #[test]
-fn replacing_a_scheduled_role_leaves_the_frame_nothing_to_do() -> Result<()> {
+fn a_direct_entry_answers_the_bridges_of_its_role() -> Result<()> {
     world!(world);
+    let (source, _) = owed_answer(graph_with_exit());
+    sacs::enter_sacs_state(source, SOURCE, IDLE);
+    sacs::update_sacs();
+    assert_eq!(playing(), clip(2).instance);
+    assert!(world.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn an_entry_that_could_wait_for_the_frame_answers_too() -> Result<()> {
+    world!(world);
+    let mut graph = graph_with_exit();
+    let definitions = Arc::get_mut(&mut graph).unwrap();
+    definitions.play_states.insert(IDLE, vec![]);
+    let (source, _) = owed_answer(graph);
+    sacs::enter_sacs_state(source, SOURCE, IDLE);
+    sacs::update_sacs();
+    assert_eq!(playing(), clip(2).instance);
+    assert!(world.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn clearing_a_role_answers_its_bridges_and_ends_its_work() -> Result<()> {
+    world!(world);
+    let (source, _) = owed_answer(graph_with_exit());
+    reader::set_driver_actor(source, SOURCE, 0);
+    sacs::update_sacs();
+    assert_eq!(playing(), clip(2).instance);
+    // The role stands nowhere, so there is nothing to leave.
+    assert_eq!(request(source, 3, LEAVE), -1);
+    assert!(world.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn clearing_a_role_drops_its_queued_entry() -> Result<()> {
+    world!(world);
+    let handle = enter_at_the_next_frame();
+    reader::set_driver_actor(handle, SOURCE, 0);
+    sacs::update_sacs();
+    assert_eq!(request(handle, 3, LEAVE), -1);
+    assert_eq!(playing(), 0);
+    assert!(world.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_role_with_another_live_object_finishes_its_transition() -> Result<()> {
+    world!(world);
+    // The first driver leaves a second live object in the world.
+    let other = acquire_on_host();
+    sacs::enter_sacs_state(other, SOURCE, 1);
+    sacs::update_sacs();
+    let cup = prop();
     let handle = acquire_on_host();
     sacs::enter_sacs_state(handle, SOURCE, 2);
     sacs::update_sacs();
-    reader::set_driver_actor(handle, SOURCE, 0);
+    assert_eq!(request(handle, 3, LEAVE), 0);
+    // The cup has no rig, which the native call would refuse.
+    with_driver(handle, |driver| driver.set_actor(SOURCE, cup));
+    next_frame();
+    assert_eq!(clip_on(cup), clip(3).instance);
+    assert!(world.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_bridge_wait_queued_behind_an_entry_ends_with_the_clip() -> Result<()> {
+    world!(world);
+    let handle = enter_at_the_next_frame();
+    assert_eq!(request(handle, 3, WAIT), 0);
     sacs::update_sacs();
+    assert_eq!(playing(), clip(2).instance);
+    // Nobody answers. The clip took the place of the wait.
+    next_frame();
+    assert_eq!(playing(), clip(3).instance);
     assert!(world.unsupported_calls()?.is_empty());
     Ok(())
 }

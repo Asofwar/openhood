@@ -46,6 +46,7 @@ impl SavedDriver {
         self.event_queue = None;
         for playback in self.actors.values_mut() {
             playback.dirty = false;
+            playback.watched = false;
             playback.callbacks.clear();
         }
     }

@@ -1955,9 +1955,10 @@ pub(super) fn set_driver_actor(handle: u32, name: u32, guid: u64) {
                 &mut reader.payloads,
                 handle,
             ) {
-                let retired = driver.set_actor(name, object);
+                let mut frame = crate::saved_sacs::Frame::default();
+                driver.replace_actor(name, object, &mut frame);
                 if bind == sacs::props::ActorBind::Unknown {
-                    if let Some(old) = retired {
+                    for &old in &frame.retired_props {
                         sacs::trace_set_actor(
                             &origin,
                             name,
@@ -1967,7 +1968,7 @@ pub(super) fn set_driver_actor(handle: u32, name: u32, guid: u64) {
                         );
                     }
                 }
-                sacs::props::retire(reader, retired, &origin);
+                sacs::commit(reader, &mut frame, &origin);
             }
         }
     }

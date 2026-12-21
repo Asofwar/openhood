@@ -240,7 +240,8 @@ impl SavedDriver {
         if self.actors.keys().any(|&other| other != actor) {
             return None;
         }
-        if self.created_props.contains(&actor) {
+        // The full entry takes the prop back and answers the owed bridges.
+        if self.created_props.contains(&actor) || self.owes_bridges(actor) {
             return None;
         }
         let (key, first) = match &self.source {
@@ -380,45 +381,69 @@ impl SavedDriver {
         self.graph.actors.contains(&name)
     }
 
-    /// Discard an optimized initial entry as well as the actor's ordinary
-    /// playback. A delayed pre-reset pose must not reclaim the same actor.
-    #[cfg(native_stubs)]
-    pub(crate) fn unbind_for_reset(&mut self, name: u32) -> Option<u64> {
-        if let DriverSource::Runtime {
-            pending,
-            active,
-            clips,
-            ..
-        } = &mut self.source
-        {
-            if pending.is_some_and(|entry| entry.actor == name) {
-                *pending = None;
+    /// Forgets where an actor stands and what it was asked to do, a queued
+    /// first entry included, and answers every bridge it still owes. A
+    /// driver that waits on one would otherwise wait for ever.
+    pub(super) fn clear_walker(&mut self, name: u32, out: &mut request::Frame) {
+        let bridges = self.take_playback(name).into_bridges();
+        out.release.extend(bridges);
+        match &mut self.source {
+            DriverSource::Runtime {
+                pending,
+                active,
+                clips,
+                ..
+            } => {
+                if pending.is_some_and(|entry| entry.actor == name) {
+                    *pending = None;
+                }
+                if active.is_some_and(|entry| entry.actor == name) {
+                    *active = None;
+                    clips.clear();
+                }
             }
-            if active.is_some_and(|entry| entry.actor == name) {
-                *active = None;
-                clips.clear();
-            }
-        }
-        self.set_actor(name, 0)
-    }
-
-    /// Records the resolved object associated with a declared actor.
-    pub(crate) fn set_actor(&mut self, name: u32, object: u64) -> Option<u64> {
-        let mut retired = None;
-        if self.has_actor(name) {
-            if self.bindings.get(&name) != Some(&object) {
-                self.actors.remove(&name);
-                retired = self.displace(name);
-            }
-            self.remember_walker(name);
-            self.bindings.insert(name, object);
-            if let DriverSource::Saved(saved) = &mut self.source {
+            DriverSource::Saved(saved) => {
                 if let Some(actor) = saved.actors.iter_mut().find(|actor| actor.name == name) {
-                    actor.object = object;
+                    actor.states = [0; 6];
+                    actor.control = 0;
+                    actor.queued_states.clear();
+                    actor.operations.retain(|op| op.driver == -1);
                 }
             }
         }
-        retired
+    }
+
+    /// Records the resolved object associated with a declared actor. Another
+    /// object takes the role over where it stands: a clip on the old one still
+    /// holds the actor, later nodes play on the new one. Without an object
+    /// the actor stops standing anywhere.
+    pub(crate) fn replace_actor(&mut self, name: u32, object: u64, out: &mut request::Frame) {
+        if !self.has_actor(name) {
+            return;
+        }
+        if object == 0 {
+            if self.stands(name) {
+                self.selected_actor = 0;
+            }
+            self.clear_walker(name, out);
+        }
+        if self.bindings.get(&name) != Some(&object) {
+            out.retired_props.extend(self.displace(name));
+        }
+        self.remember_walker(name);
+        self.bindings.insert(name, object);
+        if let DriverSource::Saved(saved) = &mut self.source {
+            if let Some(actor) = saved.actors.iter_mut().find(|actor| actor.name == name) {
+                actor.object = object;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_actor(&mut self, name: u32, object: u64) -> Option<u64> {
+        let mut frame = request::Frame::default();
+        self.replace_actor(name, object, &mut frame);
+        frame.retired_props.pop()
     }
 
     fn open_parameter(&mut self, name: u32, value: u32) -> &mut u32 {
