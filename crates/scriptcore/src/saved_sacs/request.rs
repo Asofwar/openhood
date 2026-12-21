@@ -80,12 +80,6 @@ pub(crate) enum TrackChange {
 pub(crate) enum Check {
     /// The state is declared, but its decision graph was not read.
     StateGraph,
-    /// A queued initial entry found no entry to commit.
-    NoPendingEntry,
-    /// A queued initial entry would post an event the sink can observe.
-    EntryEvent,
-    /// A queued initial entry plays on an unbound or dead object.
-    EntryObject,
     /// A selected reference has no node in the state.
     NodeMissing,
     /// `SNSN` names a state the graph does not declare.
@@ -112,9 +106,6 @@ impl std::fmt::Display for Check {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match *self {
             Self::StateGraph => f.write_str("state.decision_graph_unread"),
-            Self::NoPendingEntry => f.write_str("entry.none_pending"),
-            Self::EntryEvent => f.write_str("entry.event_filter"),
-            Self::EntryObject => f.write_str("entry.actor_object"),
             Self::NodeMissing => f.write_str("node.missing"),
             Self::NextState(state) => write!(f, "SNSN.undeclared_state next={state:08X}"),
             Self::SelectParameter(name) => {
@@ -368,6 +359,7 @@ impl SavedDriver {
         true
     }
 
+    #[cfg(test)]
     pub(crate) fn suspended(&self) -> bool {
         self.actors.values().any(|p| p.control == 6)
     }
@@ -422,6 +414,9 @@ impl SavedDriver {
     fn start(&mut self, actor: u32, playback: &mut Playback, request: Request, out: &mut Frame) {
         playback.destination = Some(request);
         playback.dirty = request.flags & WAIT_BRIDGE == 0;
+        // The original keeps one word for what an actor waits for: the bridge
+        // replaces the clip, which plays on but holds the actor no longer.
+        playback.playing &= playback.dirty;
         if playback.queue.is_empty() {
             self.emit(&mut out.events, 10, actor);
             self.emit(&mut out.events, 10, request.state);
@@ -436,6 +431,29 @@ impl SavedDriver {
         } else if flags & KEEP_RETURN == 0 {
             playback.returning = request.state;
         }
+    }
+
+    /// Hands a queued initial entry over to the full pass through the graph,
+    /// with the playback a direct entry leaves.
+    pub(crate) fn promote_entry(&mut self) {
+        let DriverSource::Runtime { pending, .. } = &mut self.source else {
+            return;
+        };
+        let Some(Entry { actor, state, .. }) = pending.take() else {
+            return;
+        };
+        let playback = Playback {
+            pending: state,
+            returning: state,
+            destination: Some(Request {
+                state,
+                flags: NORMAL,
+            }),
+            control: self.actors.get(&actor).map_or(0, |p| p.control),
+            dirty: true,
+            ..Playback::default()
+        };
+        self.actors.insert(actor, playback);
     }
 
     pub(super) fn select_entry_actor(&mut self, actor: u32, flags: u32) {
@@ -474,7 +492,9 @@ impl SavedDriver {
             }
             return Ok(());
         }
-        self.select_entry_actor(actor, definition.flags);
+        let flags = definition.flags;
+        self.promote_entry();
+        self.select_entry_actor(actor, flags);
         if let Some(object) = self.release_created(actor) {
             out.retired_props.push(object);
             out.enter_releases.push(EnterRelease {
@@ -507,14 +527,19 @@ impl SavedDriver {
             for object in self.bindings.values().copied().filter(|&guid| guid != 0) {
                 out.changes.push(TrackChange::StopAll { object });
             }
-            self.actors = self
-                .graph
-                .actors
-                .iter()
-                .map(|&name| (name, Playback::default()))
-                .collect();
+            if let DriverSource::Runtime { pending, .. } = &mut self.source {
+                *pending = None;
+            }
+            for name in self.graph.actors.clone() {
+                // A reset answers every bridge, wherever its actor stood.
+                let previous = self.take_playback(name);
+                let bridges = previous.callbacks.into_iter().map(|(_, bridge)| bridge);
+                out.release.extend(bridges);
+                self.actors.insert(name, Playback::default());
+            }
             return 0;
         }
+        self.promote_entry();
         if actor == 0 {
             if self.selected_actor != 0 {
                 return self.request(self.selected_actor, state, flags, out);
@@ -916,7 +941,7 @@ impl SavedDriver {
                 }
                 TrackChange::Stop { object, priority } => {
                     p.tracks.remove(&(object, priority));
-                    p.playing = !p.tracks.is_empty();
+                    p.playing &= !p.tracks.is_empty();
                 }
                 TrackChange::StopAll { .. } => unreachable!(),
             }

@@ -226,8 +226,9 @@ impl SavedDriver {
     /// graph only starts clips on bound actors.
     ///
     /// Returns whether the driver was newly added to the update list. This
-    /// phase is limited to a driver without an active state, or a restored
-    /// one whose other actors are idle, and to an entry that delivers no event.
+    /// phase is limited to a driver without an active state or another actor's
+    /// queued entry, or a restored one whose other actors are idle, and to an
+    /// entry that delivers no event.
     pub(super) fn queue_initial_enter(
         &mut self,
         actor: u32,
@@ -243,6 +244,10 @@ impl SavedDriver {
             return None;
         }
         let (key, first) = match &self.source {
+            DriverSource::Runtime {
+                pending: Some(entry),
+                ..
+            } if entry.actor != actor => return None,
             DriverSource::Runtime {
                 key,
                 pending,
@@ -333,39 +338,19 @@ impl SavedDriver {
                 })
     }
 
-    /// Commits one queued entry during the separate animation update pass.
-    pub(super) fn apply_initial_enter(
-        &mut self,
-        is_live: impl Fn(u64) -> bool,
-    ) -> Result<(), Refusal> {
-        use request::Check;
-        let mut refusal = Refusal {
-            actor: 0,
-            object: 0,
-            current: 0,
-            state: 0,
-            target: 0,
-            flags: 0,
-            node: None,
-            check: Check::NoPendingEntry,
+    /// Commits a queued entry during the separate animation update pass.
+    /// Returns false without an entry. One that now has to post events or
+    /// lost an object it plays on stays queued for the pass through the graph.
+    pub(super) fn apply_initial_enter(&mut self, is_live: impl Fn(u64) -> bool) -> bool {
+        let DriverSource::Runtime {
+            pending: Some(entry),
+            ..
+        } = self.source
+        else {
+            return false;
         };
-        let DriverSource::Runtime { pending, .. } = &mut self.source else {
-            return Err(refusal);
-        };
-        let Some(entry) = pending.take() else {
-            return Err(refusal);
-        };
-        refusal.actor = entry.actor;
-        refusal.object = entry.object;
-        refusal.state = entry.state;
-        refusal.target = entry.state;
-        if !self.entry_events_are_silent() {
-            refusal.check = Check::EntryEvent;
-            return Err(refusal);
-        }
-        if !self.entry_is_live(entry, &is_live) {
-            refusal.check = Check::EntryObject;
-            return Err(refusal);
+        if !self.entry_events_are_silent() || !self.entry_is_live(entry, &is_live) {
+            return false;
         }
         let started = self
             .graph
@@ -375,12 +360,19 @@ impl SavedDriver {
             .flatten()
             .map(|play| (play.clip, self.bindings[&play.actor.unwrap_or(entry.actor)]))
             .collect();
-        if let DriverSource::Runtime { active, clips, .. } = &mut self.source {
+        if let DriverSource::Runtime {
+            pending,
+            active,
+            clips,
+            ..
+        } = &mut self.source
+        {
+            *pending = None;
             *active = Some(entry);
             self.actors.remove(&entry.actor);
             *clips = started;
         }
-        Ok(())
+        true
     }
 
     /// Checks the declaration, including an actor that has no object.
@@ -773,7 +765,7 @@ mod tests {
                 ..
             }
         ));
-        assert!(driver.apply_initial_enter(is_live).is_ok());
+        assert!(driver.apply_initial_enter(is_live));
         assert!(matches!(
             driver.source,
             DriverSource::Runtime {
@@ -785,7 +777,7 @@ mod tests {
                 ..
             }
         ));
-        assert!(driver.apply_initial_enter(is_live).is_err());
+        assert!(!driver.apply_initial_enter(is_live));
         assert_eq!(
             driver.queue_initial_enter(FACIAL_IDLE_ACTOR, ENTER_STATE, is_live),
             None,
@@ -844,7 +836,7 @@ mod tests {
             &driver.source,
             DriverSource::Runtime { active: None, clips, .. } if clips.is_empty()
         ));
-        assert!(driver.apply_initial_enter(is_live).is_ok());
+        assert!(driver.apply_initial_enter(is_live));
         assert!(matches!(
             &driver.source,
             DriverSource::Runtime { active: Some(Entry { state: POSE, .. }), clips, .. } if clips == &[(clip, 77)]
@@ -855,7 +847,7 @@ mod tests {
         let mut gone = SavedDriver::new_runtime(key, Arc::clone(&graph), -2);
         gone.set_actor(ACTOR, 77);
         assert_eq!(gone.queue_initial_enter(ACTOR, POSE, is_live), Some(true));
-        assert!(gone.apply_initial_enter(|_| false).is_err());
+        assert!(!gone.apply_initial_enter(|_| false));
         assert!(matches!(
             gone.source,
             DriverSource::Runtime { active: None, .. }
@@ -872,7 +864,7 @@ mod tests {
             with_sink.queue_initial_enter(ACTOR, POSE, is_live),
             Some(true)
         );
-        assert!(with_sink.apply_initial_enter(is_live).is_ok());
+        assert!(with_sink.apply_initial_enter(is_live));
         Ok(())
     }
 
@@ -920,7 +912,7 @@ mod tests {
                 ..
             }
         ));
-        assert!(driver.apply_initial_enter(is_live).is_ok());
+        assert!(driver.apply_initial_enter(is_live));
         assert!(matches!(
             &driver.source,
             DriverSource::Runtime { active: Some(Entry { state: 1, .. }), clips, .. } if clips == &[(clip, 801)]
@@ -1006,15 +998,15 @@ mod tests {
             Some(true)
         );
         driver.set_actor(FACIAL_IDLE_ACTOR, 124);
-        assert!(driver.apply_initial_enter(is_live).is_err());
+        assert!(!driver.apply_initial_enter(is_live));
         assert_eq!(
             driver.queue_initial_enter(FACIAL_IDLE_ACTOR, ENTER_STATE, is_live),
-            Some(true)
+            Some(false)
         );
-        assert!(driver.apply_initial_enter(|guid| guid == 123).is_err());
+        assert!(!driver.apply_initial_enter(|guid| guid == 123));
         assert_eq!(
             driver.queue_initial_enter(FACIAL_IDLE_ACTOR, ENTER_STATE, is_live),
-            Some(true)
+            Some(false)
         );
         let queue = create(std::ptr::null_mut());
         driver.attach_queue(retain(queue));
@@ -1023,7 +1015,7 @@ mod tests {
         // takes animation-done events may observe the entry.
         driver.update_event_filter(0, MESSAGE_EVENT, 0, 1);
         driver.update_event_filter(0x50, 5, 0, 1);
-        assert!(driver.apply_initial_enter(is_live).is_err());
+        assert!(!driver.apply_initial_enter(is_live));
         assert_eq!(
             driver.queue_initial_enter(FACIAL_IDLE_ACTOR, ENTER_STATE, is_live),
             None
@@ -1032,10 +1024,13 @@ mod tests {
             driver.source,
             DriverSource::Runtime {
                 active: None,
-                pending: None,
+                pending: Some(_),
                 ..
             }
         ));
+        // The pass through the graph takes the entry over.
+        driver.promote_entry();
+        assert!(driver.pending_entry().is_none() && driver.needs_update());
         Ok(())
     }
 

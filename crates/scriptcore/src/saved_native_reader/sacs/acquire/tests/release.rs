@@ -5,17 +5,17 @@ use super::*;
 use crate::saved_native_reader::{self as reader, component_queries, sacs};
 use oh_formats::save_native::sacs::{Action, ClipSource, State};
 
-const LEAVE: u32 = 0x40;
-const WAIT_BRIDGE: u32 = 0x20;
-const SOURCE: u32 = 22;
-const CUP: u32 = 23;
+pub(super) const LEAVE: u32 = 0x40;
+pub(super) const WAIT_BRIDGE: u32 = 0x20;
+pub(super) const SOURCE: u32 = 22;
+pub(super) const CUP: u32 = 23;
 /// A state without a clip.
-const IDLE: u32 = 6;
+pub(super) const IDLE: u32 = 6;
 /// A state that plays on a role the graph does not declare.
-const BROKEN: u32 = 7;
+pub(super) const BROKEN: u32 = 7;
 
 /// One clip per state, as `resources` mounts them.
-fn clip(state: u32) -> Tgi {
+pub(super) fn clip(state: u32) -> Tgi {
     Tgi {
         type_id: oh_formats::types::CLIP,
         group: 4,
@@ -24,7 +24,7 @@ fn clip(state: u32) -> Tgi {
 }
 
 /// `Enter` (1) creates a prop and plays, `Loop` (2) and `Exit` (3) play.
-fn graph_with_exit() -> Arc<GraphDefinitions> {
+pub(super) fn graph_with_exit() -> Arc<GraphDefinitions> {
     let mut graph = graph();
     let definitions = Arc::get_mut(&mut graph).unwrap();
     definitions.actors.insert(CUP);
@@ -62,7 +62,7 @@ fn graph_with_exit() -> Arc<GraphDefinitions> {
     graph
 }
 
-fn acquire_on_host() -> u32 {
+pub(super) fn acquire_on_host() -> u32 {
     let handle = acquire_driver_with(HOST, key(2), -2, |_| Ok(Some(graph_with_exit())));
     assert_eq!(handle >> 24, u32::from(DRIVER_TAG));
     // Several clients drive this host, which has no rig for `SetActor`.
@@ -77,18 +77,21 @@ fn acquire_on_host() -> u32 {
     handle
 }
 
-fn active<R>(read: impl FnOnce(&mut Reader) -> R) -> R {
+pub(super) fn active<R>(read: impl FnOnce(&mut Reader) -> R) -> R {
     read(READERS.lock().unwrap().active.as_mut().unwrap())
 }
 
-fn driver_lives(handle: u32) -> bool {
+pub(super) fn driver_lives(handle: u32) -> bool {
     active(|reader| {
         reader.runtime_drivers.contains_key(&handle) || reader.object_handles.contains_key(&handle)
     })
 }
 
-fn playing() -> u64 {
-    active(|reader| reader.components[&HOST].samples().unwrap()[0].clip_instance)
+pub(super) fn playing() -> u64 {
+    active(|reader| {
+        let samples = reader.components[&HOST].samples().unwrap_or_default();
+        samples.first().map_or(0, |sample| sample.clip_instance)
+    })
 }
 
 fn prop() -> u64 {
@@ -107,8 +110,9 @@ macro_rules! world {
         let _resources = resources()?;
     };
 }
+pub(super) use world;
 
-fn close(handle: u32) {
+pub(super) fn close(handle: u32) {
     release_object(handle, u32::from(DRIVER_TAG));
 }
 

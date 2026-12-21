@@ -576,17 +576,16 @@ fn run_driver(
 ) -> bool {
     let world = &reader.world;
     let live = |guid| world.handle_for_guid(guid).is_some();
+    let ready = driver.needs_update();
+    if !ready && (driver.entry_suspended() || driver.apply_initial_enter(live)) {
+        return true;
+    }
+    driver.promote_entry();
+    // A call since the last frame can take the work away: a wait on a bridge,
+    // a pause, a reset, a replaced role. The original visits such a driver
+    // too and finds nothing to do.
     if !driver.needs_update() {
-        if driver.entry_suspended() || driver.pending_entry().is_none() && driver.suspended() {
-            return true;
-        }
-        return match driver.apply_initial_enter(live) {
-            Ok(()) => true,
-            Err(step) => {
-                refuse_steps(reader, SACS_ENTER_STATE, origin, &[step]);
-                false
-            }
-        };
+        return true;
     }
     // The manager retries a driver while it asks for another immediate
     // update. Unconsumed work goes back on the next frame.
@@ -594,12 +593,13 @@ fn run_driver(
     let advanced = driver.run_pass(frame, &mut props::DriverScene { reader, origin }, direct);
     #[cfg(not(native_stubs))]
     let advanced = driver.run_pass(frame, &mut (live, || reader.sacs_random.unit()), direct);
+    // A refused role is out of the schedule, the others go on.
+    if driver.needs_update() {
+        schedule(reader, handle);
+    }
     if let Err(steps) = advanced {
         refuse_steps(reader, REQUEST, origin, &steps);
         return false;
-    }
-    if driver.needs_update() {
-        schedule(reader, handle);
     }
     true
 }
