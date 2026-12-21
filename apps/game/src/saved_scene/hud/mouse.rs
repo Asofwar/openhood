@@ -12,48 +12,43 @@ pub(super) struct State {
     hud_buttons: u32,
     modifiers: egui::Modifiers,
     position: Option<egui::Pos2>,
-    keys: Vec<HeldKey>,
-    /// The last wheel notch went to the HUD; egui still smooths it out.
-    hud_wheel: bool,
-    /// Releases that [`Layer::release_lost_buttons`] added after the real
-    /// events of this frame. Only egui needs them.
+    /// Held keys whose press belongs to the game, or waits for a resize to
+    /// find out.
+    claimed: Vec<egui::Key>,
+    /// Physical keys that are down and the name each was pressed under.
+    names: Vec<(egui::Key, egui::Key)>,
+    /// Scrolling of the scene that the camera has not made yet, in points.
+    scroll: f32,
+    /// Releases that [`Layer::prepare_input`] added after the real events of
+    /// this frame. Only egui needs them.
     added: usize,
 }
 
-/// A key between its press and its release.
-struct HeldKey {
-    physical: egui::Key,
-    /// The name egui knows the press by. A modifier or another layout can
-    /// give the release a different one.
-    name: egui::Key,
-    /// The press belongs to the game, or waits for a resize to find out.
-    owned: bool,
+/// The real events of a frame, without `added` releases.
+fn arrived(raw: &egui::RawInput, added: usize) -> &[Event] {
+    &raw.events[..raw.events.len().saturating_sub(added)]
 }
 
-impl State {
-    /// Forgets the presses of a physical key and returns their names.
-    fn take_key(&mut self, physical: egui::Key) -> Vec<egui::Key> {
-        let mut names = Vec::new();
-        self.keys.retain(|held| {
-            let other = held.physical != physical;
-            if !other {
-                names.push(held.name);
-            }
-            other
-        });
-        names
+/// The camera's share of a scene notch, in the points egui would scroll.
+fn scene_scroll(
+    options: &egui::InputOptions,
+    unit: egui::MouseWheelUnit,
+    delta: f32,
+    modifiers: egui::Modifiers,
+    height: f32,
+) -> f32 {
+    // egui zooms or scrolls sideways with these.
+    if modifiers.matches_any(options.zoom_modifier)
+        || modifiers.matches_any(options.horizontal_scroll_modifier)
+    {
+        return 0.;
     }
-
-    fn owns(&self, physical: egui::Key) -> bool {
-        self.keys
-            .iter()
-            .any(|held| held.owned && held.physical == physical)
-    }
-
-    /// The real events of this frame.
-    fn arrived<'a>(&self, raw: &'a egui::RawInput) -> &'a [Event] {
-        &raw.events[..raw.events.len().saturating_sub(self.added)]
-    }
+    delta
+        * match unit {
+            egui::MouseWheelUnit::Point => 1.,
+            egui::MouseWheelUnit::Line => options.line_scroll_speed,
+            egui::MouseWheelUnit::Page => height,
+        }
 }
 
 fn button_bit(button: PointerButton) -> u32 {
@@ -138,31 +133,67 @@ fn queued(event: &Event) -> bool {
 }
 
 impl Layer {
-    /// Hides the keys and the scrolling that belong to the game from the
-    /// window's own controls. The caller puts the returned keys back into
-    /// `keys_down`, because egui tells a repeat from a press by them.
-    pub(in crate::saved_scene) fn hide_owned(&self, ui: &egui::Ui) -> Vec<egui::Key> {
+    /// Hides the claimed keys from the window's own controls and leaves them
+    /// only the scrolling of the scene. egui smooths all notches together, so
+    /// the scene's are smoothed here, at egui's rate. The caller puts the
+    /// returned keys back into `keys_down`, because egui tells a repeat from a
+    /// press by them.
+    pub(in crate::saved_scene) fn hide_owned(&mut self, ui: &egui::Ui) -> Vec<egui::Key> {
         ui.input_mut(|input| {
-            if self.mouse.hud_wheel {
-                input.smooth_scroll_delta = egui::Vec2::ZERO;
+            if self.source.queue_mouse.is_some() {
+                let rest = self.mouse.scroll;
+                let step = if rest.abs() < 1. {
+                    rest
+                } else {
+                    let dt = input.stable_dt.min(0.1);
+                    rest * egui::emath::exponential_smooth_factor(0.9, 0.1, dt)
+                };
+                self.mouse.scroll -= step;
+                input.smooth_scroll_delta = egui::vec2(0., step);
             }
             self.mouse
-                .keys
+                .claimed
                 .iter()
-                .filter(|held| held.owned && input.keys_down.remove(&held.name))
-                .map(|held| held.name)
+                .filter(|&key| input.keys_down.remove(key))
+                .copied()
                 .collect()
         })
     }
 
-    /// A button released over another window after the focus left never
-    /// reports its release, and egui would drag until the next click. The
-    /// game cancels its own capture on the focus loss and gets no release.
-    pub(in crate::saved_scene) fn release_lost_buttons(
+    /// Repairs the raw events before egui derives the held state from them.
+    ///
+    /// Shift or another layout can rename a held key, so its repeats and its
+    /// release keep the name of the press. A button released over another
+    /// window after the focus left never reports its release, and egui would
+    /// drag until the next click. The game cancels its own capture on the
+    /// focus loss and gets no release.
+    pub(in crate::saved_scene) fn prepare_input(
         &mut self,
         ctx: &egui::Context,
         raw: &mut egui::RawInput,
     ) {
+        let names = &mut self.mouse.names;
+        for event in &mut raw.events {
+            match event {
+                Event::Key {
+                    key,
+                    physical_key: Some(physical),
+                    pressed,
+                    ..
+                } => match names.iter().position(|(held, _)| held == physical) {
+                    Some(index) => {
+                        *key = names[index].1;
+                        if !*pressed {
+                            names.swap_remove(index);
+                        }
+                    }
+                    None if *pressed => names.push((*physical, *key)),
+                    None => {}
+                },
+                Event::WindowFocused(false) => names.clear(),
+                _ => {}
+            }
+        }
         self.mouse.added = 0;
         if !raw.events.contains(&Event::WindowFocused(false)) {
             return;
@@ -269,27 +300,18 @@ impl Layer {
         if self.source.queue_mouse.is_some() && ui.ctx().current_pass_index() == 0 {
             let mut hud_drag = self.mouse.hud_buttons != 0;
             ui.input_mut(|input| {
-                for event in self.mouse.arrived(&input.raw) {
+                let arrived = arrived(&input.raw, self.mouse.added);
+                for event in arrived {
                     match *event {
                         Event::Key {
                             key,
-                            physical_key,
                             pressed,
                             repeat: false,
                             ..
                         } => {
-                            let physical = physical_key.unwrap_or(key);
-                            for name in self.mouse.take_key(physical) {
-                                if !pressed {
-                                    input.keys_down.remove(&name);
-                                }
-                            }
+                            self.mouse.claimed.retain(|&other| other != key);
                             if pressed {
-                                self.mouse.keys.push(HeldKey {
-                                    physical,
-                                    name: key,
-                                    owned: true,
-                                });
+                                self.mouse.claimed.push(key);
                             }
                         }
                         Event::PointerButton {
@@ -302,21 +324,18 @@ impl Layer {
                                 self.mouse.hud_buttons &= !button_bit(button);
                             }
                         }
-                        Event::MouseWheel { .. } => self.mouse.hud_wheel = true,
                         _ => {}
                     }
                 }
-                let arrived = self.mouse.arrived(&input.raw);
                 self.held
                     .extend(arrived.iter().filter(|e| queued(e)).cloned());
                 input.events.retain(|event| match event {
                     Event::Key {
                         key,
-                        physical_key,
                         pressed: true,
                         repeat,
                         ..
-                    } => *repeat && !self.mouse.owns(physical_key.unwrap_or(*key)),
+                    } => *repeat && !self.mouse.claimed.contains(key),
                     _ => true,
                 });
             });
@@ -342,12 +361,13 @@ impl Layer {
             return Ok(hud_drag);
         }
         let held = std::mem::take(&mut self.held);
+        let options = ui.ctx().options(|options| options.input_options);
         ui.ctx().input_mut(|input| {
             let mut consume = Vec::new();
             // Presses that waited for the resize and are the window's own.
             let mut returned = Vec::new();
             let waited = held.iter().map(|event| (event, true));
-            let arrived = self.mouse.arrived(&input.raw).iter();
+            let arrived = arrived(&input.raw, self.mouse.added).iter();
             for (event, waited) in waited.chain(arrived.map(|event| (event, false))) {
                 let (kind, pos, key, modifiers) = match *event {
                     Event::ModifiersChanged(modifiers) => {
@@ -374,33 +394,24 @@ impl Layer {
                         repeat,
                     } => {
                         self.mouse.modifiers = modifiers;
-                        let physical = physical_key.unwrap_or(key);
                         if !repeat {
-                            for name in self.mouse.take_key(physical) {
-                                if !pressed && !waited {
-                                    input.keys_down.remove(&name);
-                                }
-                            }
                             let mut owned = false;
-                            if let (Some(send), Some(code)) =
-                                (self.source.queue_key, virtual_key(physical))
-                            {
+                            if let (Some(send), Some(code)) = (
+                                self.source.queue_key,
+                                virtual_key(physical_key.unwrap_or(key)),
+                            ) {
                                 let status = send(code, keyboard(modifiers), u8::from(pressed));
                                 ensure!(status > 0, "the UI manager rejected a key");
                                 owned = status == 2;
                             }
-                            if pressed {
-                                self.mouse.keys.push(HeldKey {
-                                    physical,
-                                    name: key,
-                                    owned,
-                                });
-                                if waited && !owned {
-                                    returned.push(event.clone());
-                                }
+                            self.mouse.claimed.retain(|&other| other != key);
+                            if pressed && owned {
+                                self.mouse.claimed.push(key);
+                            } else if pressed && waited {
+                                returned.push(event.clone());
                             }
                         }
-                        if pressed && self.mouse.owns(physical) {
+                        if pressed && self.mouse.claimed.contains(&key) {
                             consume.push((modifiers, key));
                         }
                         continue;
@@ -412,7 +423,7 @@ impl Layer {
                         modifiers,
                         ..
                     } => {
-                        self.mouse.hud_wheel = false;
+                        // An unknown place or a sideways notch is nobody's.
                         let (Some(pos), Some(delta)) = (self.mouse.position, wheel_delta(delta.y))
                         else {
                             continue;
@@ -421,8 +432,15 @@ impl Layer {
                         (UiMouseV1::WHEEL, pos, delta, modifiers)
                     }
                     // Pixel scrolling never reaches the UI manager.
-                    Event::MouseWheel { .. } => {
-                        self.mouse.hud_wheel = false;
+                    Event::MouseWheel {
+                        unit,
+                        delta,
+                        modifiers,
+                        ..
+                    } => {
+                        let height = viewport.height();
+                        self.mouse.scroll +=
+                            scene_scroll(&options, unit, delta.y, modifiers, height);
                         continue;
                     }
                     Event::PointerButton {
@@ -462,12 +480,13 @@ impl Layer {
                         if matches!(event, Event::PointerGone) {
                             // Leaving the window releases nothing: what began
                             // on the HUD stays there until its own release.
-                            next.keys = std::mem::take(&mut self.mouse.keys);
+                            next.claimed = std::mem::take(&mut self.mouse.claimed);
                             next.modifiers = self.mouse.modifiers;
                             next.hud_buttons = self.mouse.hud_buttons;
-                            next.hud_wheel = self.mouse.hud_wheel;
+                            next.scroll = self.mouse.scroll;
                         }
                         next.added = self.mouse.added;
+                        next.names = std::mem::take(&mut self.mouse.names);
                         self.mouse = next;
                         (
                             UiMouseV1::CANCEL,
@@ -489,7 +508,11 @@ impl Layer {
                 ensure!(status > 0, "the UI manager rejected a mouse input packet");
                 match kind {
                     UiMouseV1::DOWN if status == 2 => self.mouse.hud_buttons |= 1 << (key - 1000),
-                    UiMouseV1::WHEEL => self.mouse.hud_wheel = status == 2,
+                    UiMouseV1::WHEEL if status == 1 => {
+                        let lines = key as f32 / 120.;
+                        let unit = egui::MouseWheelUnit::Line;
+                        self.mouse.scroll += scene_scroll(&options, unit, lines, modifiers, 0.);
+                    }
                     // A press on the scene also ends a claim that waited for a resize.
                     UiMouseV1::DOWN | UiMouseV1::UP => {
                         self.mouse.hud_buttons &= !(1 << (key - 1000))
@@ -501,7 +524,7 @@ impl Layer {
             for (modifiers, key) in consume {
                 input.consume_key(modifiers, key);
             }
-            input.events.extend(returned);
+            input.events.splice(0..0, returned);
             Ok(hud_drag)
         })
     }
