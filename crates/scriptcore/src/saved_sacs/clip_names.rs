@@ -156,6 +156,23 @@ impl SavedDriver {
             .ok_or("clip_and_missing_animation_absent")
     }
 
+    /// Whether `selected` is the diagnostic animation and the node did not ask for it.
+    fn fell_back(&self, source: &ClipSource, selected: Tgi) -> bool {
+        let missing = crate::clip_ids::clip_instance_from_name(MISSING_ANIMATION);
+        let is_missing = |instance| missing.is_some_and(|missing| same_clip(instance, missing));
+        if !is_missing(selected.instance) {
+            return false;
+        }
+        let asked = match source {
+            ClipSource::Key(key) => Some(key.instance),
+            ClipSource::Template(template) => self
+                .expand_name(template)
+                .ok()
+                .and_then(|name| crate::clip_ids::clip_instance_for_ages(&name, 0, 0)),
+        };
+        !asked.is_some_and(is_missing)
+    }
+
     /// Under `OPENHOOD_QUERY_TRACE`, names a Play that ended on the diagnostic
     /// animation: the Sim then plays it with no refusal anywhere in the log.
     /// The first few times for each graph, node and role; `state` is found
@@ -170,7 +187,7 @@ impl SavedDriver {
         selected: Tgi,
     ) {
         static SEEN: Mutex<BTreeMap<(u64, u32, u32), u32>> = Mutex::new(BTreeMap::new());
-        if !crate::saved_native_reader::sacs::query_trace() || !fell_back(source, selected) {
+        if !crate::saved_native_reader::sacs::query_trace() || !self.fell_back(source, selected) {
             return;
         }
         let graph = self.graph_key();
@@ -201,14 +218,6 @@ const TRACE_REPEATS: u32 = 4;
 /// Instances that differ only in the two age bytes name the same clip.
 fn same_clip(a: u64, b: u64) -> bool {
     (a ^ b) << 16 == 0
-}
-
-/// Whether `selected` is the diagnostic animation and the node did not ask for it.
-fn fell_back(source: &ClipSource, selected: Tgi) -> bool {
-    let missing = crate::clip_ids::clip_instance_from_name(MISSING_ANIMATION);
-    let is_missing = |instance| missing.is_some_and(|missing| same_clip(instance, missing));
-    is_missing(selected.instance)
-        && !matches!(source, ClipSource::Key(key) if is_missing(key.instance))
 }
 
 fn missing_animation_line(
@@ -471,7 +480,8 @@ mod tests {
     }
 
     #[test]
-    fn only_a_play_that_fell_back_to_the_missing_animation_is_named() {
+    fn only_a_play_that_fell_back_to_the_missing_animation_is_named() -> Result<()> {
+        let mut driver = fixture()?;
         let clip = |name| Tgi {
             type_id: oh_formats::types::CLIP,
             group: 0,
@@ -482,12 +492,19 @@ mod tests {
             clip("a_missingAnimation_demo"),
         );
         let template = ClipSource::Template("{AnimationName}".to_owned());
-        assert!(fell_back(&template, child));
-        assert!(fell_back(&template, adult));
-        assert!(fell_back(&ClipSource::Key(clip("a_fixture")), child));
-        assert!(!fell_back(&template, clip("c_fixture")));
+        assert!(driver.fell_back(&template, child));
+        assert!(driver.fell_back(&template, adult));
+        assert!(driver.fell_back(&ClipSource::Key(clip("a_fixture")), child));
+        assert!(!driver.fell_back(&template, clip("c_fixture")));
         // A node that names the diagnostic clip itself did not fall back.
-        assert!(!fell_back(&ClipSource::Key(adult), child));
+        assert!(!driver.fell_back(&ClipSource::Key(adult), child));
+        // Neither did a template whose text spells that name.
+        let named = ClipSource::Template("{0xb}".to_owned());
+        assert!(driver.fell_back(&named, adult));
+        let text = MISSING_ANIMATION.encode_utf16().collect::<Vec<_>>();
+        driver.set_param_text(11, Some(&text))?;
+        assert!(!driver.fell_back(&named, child));
+        assert!(!driver.fell_back(&named, adult));
         let graph = Tgi {
             type_id: 0x02d5_df13,
             group: 0,
@@ -500,6 +517,7 @@ mod tests {
              node=1000013A actor=050C5D67 object=F000000000007830 \
              template=\"{AnimationName}\" clip=6B20C4F3:00000000:CAE0E4C3BF24BFFB seen=2/4"
         );
+        Ok(())
     }
 
     #[test]

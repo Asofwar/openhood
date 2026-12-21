@@ -396,10 +396,7 @@ fn installed_graphs_list_every_construct_the_executor_refuses() -> Result<()> {
                 {
                     let check = check.to_string();
                     let (name, detail) = check.split_once(' ').unwrap_or((&check, ""));
-                    // No script has set a text here; `Play.template` counts these.
-                    if name != "Play.clip_template_parameter_without_text" {
-                        row.put(name, detail);
-                    }
+                    row.put(name, detail);
                 }
                 if let Some((name, detail)) = scene.prop.as_deref().and_then(|p| p.split_once('\t'))
                 {
