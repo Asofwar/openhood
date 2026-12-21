@@ -426,6 +426,8 @@ pub struct NativeObjects {
     material_messages: std::collections::VecDeque<appearance::SceneMessage>,
     /// Grows on every mutating call, so callers can cache derived data.
     revision: u64,
+    /// Grows when a present object changes its group.
+    regroupings: u64,
 }
 
 impl NativeObjects {
@@ -482,6 +484,12 @@ impl NativeObjects {
     /// Derived data computed at one revision stays valid while it is the same.
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// A counter that grows whenever a present object changes its group.
+    /// Moves inside a group, new objects and removals leave it alone.
+    pub fn regroupings(&self) -> u64 {
+        self.regroupings
     }
 
     fn bump_revision(&mut self) {
@@ -555,6 +563,7 @@ impl NativeObjects {
             dynamic: BTreeMap::new(),
             material_messages: Default::default(),
             revision: 0,
+            regroupings: 0,
         })
     }
 
@@ -671,7 +680,8 @@ impl NativeObjects {
         let Some(mut state) = self.world.get_mut::<NativeObjectState>(entity) else {
             return false;
         };
-        state.group = group;
+        let regrouped = std::mem::replace(&mut state.group, group) != group;
+        self.regroupings += u64::from(regrouped);
         self.bump_revision();
         true
     }

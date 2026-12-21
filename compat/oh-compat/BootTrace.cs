@@ -473,6 +473,9 @@ namespace OpenHood.Compat
             Construct(scriptCore, "ScriptCore.DebugDraw");
             Construct(scriptCore, "ScriptCore.VideoRecorder");
             VideoSettingsMarshaler.EnableNotifications(scriptCore);
+            // The seasons scripts restore the saved weather while the world starts.
+            // Without this service their task ends on its first call.
+            Construct(scriptCore, "ScriptCore.WeatherControl");
             Construct(scriptCore, "ScriptCore.UserToolUtils");
             Construct(scriptCore, "ScriptCore.Slots");
             Construct(scriptCore, "ScriptCore.Animation");

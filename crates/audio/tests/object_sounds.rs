@@ -666,7 +666,7 @@ fn global_voices_need_no_owner_or_position_and_report_when_they_end() {
     let mut mixer = ObjectSounds::default();
     let handle = mixer.reserve_global("ambient");
     assert!(handle != 0 && mixer.is_active(handle));
-    // A handle reserved for an owner or a point is not a global voice.
+    // A handle reserved for an owner is not a global voice.
     let owned = mixer.reserve(5, "owned");
     let clip = ResidentPcm::new(Arc::from([0.5f32; 480]), 48_000, None).unwrap();
     assert!(!mixer.play_global(owned, clip.clone(), 1.));

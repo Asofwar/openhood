@@ -507,20 +507,19 @@ impl ObjectSounds {
         self.finished.push((handle, None));
     }
 
-    /// Start a resident voice without position on a handle from
-    /// [`Self::reserve_global`]. A voice past its limits completes instead.
+    /// Start a resident voice without position on a handle reserved without
+    /// an owner. A reserved point is dropped: the event does not use it.
+    /// A voice past its limits completes instead.
     pub fn play_global(&mut self, handle: u32, clip: ResidentPcm, gain: f32) -> bool {
         if !gain.is_finite() {
             return false;
         }
         let Some(index) = self.sounds.iter().position(|s| {
-            s.owner.is_none()
-                && s.effect_position.is_none()
-                && s.handle == handle
-                && matches!(s.state, State::Reserved)
+            s.owner.is_none() && s.handle == handle && matches!(s.state, State::Reserved)
         }) else {
             return false;
         };
+        self.sounds[index].effect_position = None;
         if !self.admit(index, gain, false) {
             return self.submit_unavailable_for(None, handle);
         }

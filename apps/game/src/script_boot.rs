@@ -340,6 +340,21 @@ mod tests {
         assert!(startup[..check].contains("Construct(scriptCore, "));
     }
 
+    /// Each service must exist before the first gameplay constructor, because
+    /// its SimIFace wrapper keeps the null it finds on first access.
+    fn assert_constructed_before_gameplay(service: &str) {
+        let boot = include_str!("../../../compat/oh-compat/BootTrace.cs");
+        let startup = &boot[boot.find("byte[] RunStartup()").unwrap()..];
+        let gameplay = startup.find("Construct(gameplay, ").unwrap();
+        let constructed = format!("Construct(scriptCore, \"ScriptCore.{service}\");");
+        assert!(startup[..gameplay].contains(&constructed), "no {service}");
+    }
+
+    #[test]
+    fn startup_constructs_the_weather_service() {
+        assert_constructed_before_gameplay("WeatherControl");
+    }
+
     #[test]
     fn profile_needs_the_complete_interval_and_live_work() {
         let mut run = SavedProfileWindow {

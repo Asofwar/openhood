@@ -15,11 +15,10 @@ use {
 #[cfg(test)]
 mod tests;
 
-/// Read the roof manager once for a vertical query. Resolve a product
-/// only if the scan reaches a piece that needs it.
+/// One lot's roof manager for vertical queries. A product is resolved
+/// only when a scan reaches a piece that needs it.
 #[cfg(native_stubs)]
-pub(crate) struct Roofs<'a> {
-    package: &'a Package,
+pub(crate) struct Roofs {
     id: u64,
     lot: Point,
     roof: Option<lot::Roof>,
@@ -28,8 +27,8 @@ pub(crate) struct Roofs<'a> {
 }
 
 #[cfg(native_stubs)]
-impl<'a> Roofs<'a> {
-    pub(crate) fn read(package: &'a Package, id: u64, size: [u32; 2]) -> Result<Self> {
+impl Roofs {
+    pub(crate) fn read(package: &Package, id: u64, size: [u32; 2]) -> Result<Self> {
         let key = Tgi {
             type_id: types::LOT_ROOF,
             group: 0,
@@ -39,7 +38,6 @@ impl<'a> Roofs<'a> {
             .map(|bytes| lot::parse_roof(&bytes))
             .transpose()?;
         Ok(Self {
-            package,
             id,
             lot: size.map(|n| n as f32),
             roof,
@@ -48,7 +46,14 @@ impl<'a> Roofs<'a> {
         })
     }
 
-    pub(crate) fn covers(&mut self, point: Point, level: i32, eaves: bool) -> Result<bool> {
+    /// `package` is the one these roofs were read from.
+    pub(crate) fn covers(
+        &mut self,
+        package: &Package,
+        point: Point,
+        level: i32,
+        eaves: bool,
+    ) -> Result<bool> {
         let Some(roof) = self.roof.as_ref().filter(|_| level >= 0) else {
             return Ok(false);
         };
@@ -56,7 +61,7 @@ impl<'a> Roofs<'a> {
             let kind = match self.styles.entry(piece.shape_ref) {
                 std::collections::hash_map::Entry::Occupied(value) => *value.get(),
                 std::collections::hash_map::Entry::Vacant(slot) => {
-                    let kind = style_kind(self.package, self.id, &mut self.keys, piece.shape_ref)?;
+                    let kind = style_kind(package, self.id, &mut self.keys, piece.shape_ref)?;
                     *slot.insert(kind)
                 }
             };

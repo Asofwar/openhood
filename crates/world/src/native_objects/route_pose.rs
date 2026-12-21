@@ -94,8 +94,9 @@ impl NativeObjects {
                 state.destination_frame = Some(NativeGroupFrame::default());
             }
             if let Some((group, location)) = location {
-                state.group = group;
+                let regrouped = std::mem::replace(&mut state.group, group) != group;
                 state.location = Some(location);
+                self.regroupings += u64::from(regrouped);
             }
             self.store_pose(handle, pose);
         }
