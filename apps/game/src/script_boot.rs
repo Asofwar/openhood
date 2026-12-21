@@ -325,6 +325,21 @@ mod tests {
         find("Construct(scriptCore, \"ScriptCore.Random\");");
     }
 
+    /// Every service must be constructed before the check, and the check must
+    /// name the gaps before the first gameplay constructor caches a null.
+    #[test]
+    fn startup_names_the_missing_services_before_gameplay_starts() {
+        let boot = include_str!("../../../compat/oh-compat/BootTrace.cs");
+        let startup = &boot[boot.find("byte[] RunStartup()").unwrap()..];
+        let check = startup
+            .find("ScriptServices.Report(simInterface")
+            .expect("startup checks the published services");
+        let gameplay = startup.find("Construct(gameplay, ").unwrap();
+        assert!(check < gameplay);
+        assert!(!startup[check..gameplay].contains("Construct(scriptCore, "));
+        assert!(startup[..check].contains("Construct(scriptCore, "));
+    }
+
     #[test]
     fn profile_needs_the_complete_interval_and_live_work() {
         let mut run = SavedProfileWindow {

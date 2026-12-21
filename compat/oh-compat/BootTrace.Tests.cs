@@ -68,6 +68,7 @@ public static class BootTraceTests
         VerifySavedSpatialTargets(fixture);
         VerifyEventQueueFactory(fixture);
         VerifyRandomGenerator(fixture);
+        VerifyMissingServices(fixture);
         return 0;
     }
 
@@ -80,6 +81,52 @@ public static class BootTraceTests
         publish.Invoke(null, new object[] { fixture });
         Require(AppDomain.CurrentDomain.GetData("RandomGen") is ScriptCore.Random,
             "managed rolls reach the host generator");
+    }
+
+    // A script reads its host service once and keeps null for the whole session,
+    // so startup names every key that has a reader and no publisher.
+    private static void VerifyMissingServices(Assembly fixture)
+    {
+        Require(string.Join(",", ScriptServices.KeysRead(typeof(ServiceReaders)).ToArray())
+            == "ConsoleHost,Queries,RandomGen,TestService", "keys come from the reading code, each once");
+        Require(ScriptServices.KeysRead(typeof(EventQueueUser)).Count == 0, "other calls are not readers");
+
+        var output = new System.IO.StringWriter();
+        Require(ScriptServices.Report(fixture, false, output) > 0, "a missing service is counted");
+        var lines = output.ToString().Replace("\r", "").Split('\n');
+        Require(Array.IndexOf(lines, "SCRIPT_SERVICE_MISSING\tTestService") >= 0, "the missing service is named");
+        Require(!output.ToString().Contains("ConsoleHost") && !output.ToString().Contains("RandomGen")
+            && !output.ToString().Contains("Queries"), "published and accepted keys are not reported");
+
+        output = new System.IO.StringWriter();
+        ScriptServices.Report(fixture, true, output);
+        Require(output.ToString().Contains("SCRIPT_SERVICE_MISSING\tQueries"),
+            "a loaded save needs the services that a bare startup leaves out");
+
+        AppDomain.CurrentDomain.SetData("TestService", new object());
+        output = new System.IO.StringWriter();
+        ScriptServices.Report(fixture, false, output);
+        Require(!output.ToString().Contains("TestService"), "a published service is not reported");
+        Require(Rejects(typeof(ScriptServices).GetMethod("Report"),
+            new object[] { typeof(Mono.Cecil.ModuleDefinition).Assembly, false, output }), "an assembly without readers is an error");
+    }
+
+    private static class ServiceReaders
+    {
+        private static readonly object service = AppDomain.CurrentDomain.GetData("TestService");
+        private static readonly object console = AppDomain.CurrentDomain.GetData("ConsoleHost");
+
+        private static object Again() { return AppDomain.CurrentDomain.GetData("TestService") ?? service ?? console; }
+        private static object Roll() { return AppDomain.CurrentDomain.GetData("RandomGen"); }
+        private static class Nested
+        {
+            internal static object Find() { return AppDomain.CurrentDomain.GetData("Queries"); }
+        }
+    }
+
+    private static class EventQueueUser
+    {
+        private static string Name() { return string.Concat("TestService", Environment.NewLine); }
     }
 
     // State machine clients acquired at run time take their event queue from

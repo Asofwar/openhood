@@ -494,9 +494,10 @@ namespace OpenHood.Compat
                 Construct(scriptCore, "ScriptCore.Objects");
                 Construct(scriptCore, "ScriptCore.Queries");
             }
+            Assembly simInterface = Assembly.Load("SimIFace");
+            ScriptServices.Report(simInterface, SavedTaskResume.Enabled, Console.Out);
             Construct(gameplay, "Sims3.Gameplay.Gameflow");
 
-            Assembly simInterface = Assembly.Load("SimIFace");
             Invoke(simInterface, "Sims3.SimIFace.Simulator", "OnPostInit");
             string selectedSave = Environment.GetEnvironmentVariable("OPENHOOD_BOOT_SAVE");
             Stage("bind the managed simulation clock to scheduler ticks");
