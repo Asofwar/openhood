@@ -68,6 +68,8 @@ foreach ($fixture in @('Tests.cs', 'PInvokeManifest.Tests.cs', 'PInvokeRedirect.
 }
 ```
 
+`SacsEventBridge.Tests.cs` запускает и `cargo test -p oh-scripthost --test compat`. Нужны `OPENHOOD_MONO_DIR` и `OPENHOOD_MONO_CECIL`; без них тест пропускается.
+
 Результаты сборки лежат в `$shimOut`. В репозиторий входят только исходники и синтетические тесты.
 
 ### Восстановление и повторное выполнение задач с нативным планировщиком
