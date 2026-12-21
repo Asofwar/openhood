@@ -63,19 +63,21 @@ pub(in crate::saved_native_reader) fn blocking_follower(
 
 /// The first other active follower whose body is unknown or does not have
 /// a finite reach. The bounding test turns away every box centred off the
-/// number line only for a finite reach.
+/// number line only for a finite reach and a box that is not `open`; an
+/// open box leaves every follower with a body undecided.
 #[cfg(native_stubs)]
 pub(in crate::saved_native_reader) fn unbounded_follower(
     reader: &super::super::Reader,
     subject: u64,
     ignored: &[u64],
+    open: bool,
 ) -> Option<u64> {
     reader.routes.followers.keys().copied().find(|&id| {
         id != subject
             && !ignored.contains(&id)
             && match body(reader, id) {
                 Ok(None) => false,
-                Ok(Some(body)) => !body.bound_squared.is_finite(),
+                Ok(Some(body)) => open || !body.bound_squared.is_finite(),
                 Err(Unsupported) => true,
             }
     })

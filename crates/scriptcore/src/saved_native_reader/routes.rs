@@ -144,6 +144,13 @@ impl State {
         *self.fallbacks.borrow_mut().entry(stage).or_default() += 1;
     }
 
+    /// An object that follows a route without a path, for tests of its body.
+    #[cfg(test)]
+    pub(super) fn add_test_follower(&mut self, guid: u64) {
+        self.followers
+            .insert(guid, follow::Follower::without_paths());
+    }
+
     /// A destroyed object leaves no controller, portal traverse or clock behind.
     pub(super) fn forget(&mut self, guid: u64) {
         self.followers.remove(&guid);

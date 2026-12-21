@@ -417,7 +417,7 @@ impl Placement {
                     self.replay = Some(Replay { tile, start, index });
                     return Ok(None);
                 }
-                // Most contour rules name themselves.
+                // The contour rules name themselves.
                 if !Step::LotContour.named_since(mark, placed, about)? {
                     continue;
                 }

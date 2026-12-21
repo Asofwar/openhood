@@ -1,6 +1,7 @@
 //! Lot placement shared by searches and single-position queries.
 
 use super::{
+    answered,
     areas::{OwnArea, OwnAreas},
     refuse, Unsupported,
 };
@@ -169,7 +170,13 @@ impl PlacementSubject {
         world: &SavedSearchWorld<'_>,
         test: PlacementTest<'_>,
     ) -> Result<Option<Refusal>, Unsupported> {
-        let lot = world.lot(test.lot).ok_or(Unsupported)?;
+        let about = || {
+            format!(
+                "object={:016X} lot={:016X} level={} local={:?} angle={}",
+                self.owner, test.lot, self.level, test.local, test.angle
+            )
+        };
+        let lot = answered("subject_lot", world.lot(test.lot).ok_or(Unsupported), about)?;
         let [x, z] = test.local;
         let point = LotPoint { x, y: 0., z };
         let level = self.level;
@@ -180,12 +187,7 @@ impl PlacementSubject {
             return Ok(Some(Refusal::MissingLevel));
         }
         if level < 0 || !test.angle.is_finite() {
-            return refuse("subject_level", || {
-                format!(
-                    "object={:016X} lot={:016X} level={level} angle={}",
-                    self.owner, test.lot, test.angle
-                )
-            });
+            return refuse("subject_level", about);
         }
         let ignore =
             |id| id == self.owner || self.children.contains(&id) || test.ignored.contains(&id);
@@ -198,38 +200,40 @@ impl PlacementSubject {
         if test.temporary {
             // The Sim outline is tested against other objects with the
             // area mask that TemporaryPlacement changes.
-            return refuse("subject_temporary", || {
-                format!("object={:016X} lot={:016X}", self.owner, test.lot)
-            });
+            return refuse("subject_temporary", about);
         }
         let shape = test.outline();
-        if let Some(reason) = support_failure(lot, level, &shape, self.owner)? {
+        let support = support_failure(lot, level, &shape, self.owner);
+        if let Some(reason) = answered("subject_floor", support, about)? {
             return Ok(Some(reason));
         }
-        if lot.in_pool(point, level - 1)? || lot.deck.fountain(test.local, level)? {
-            return refuse("subject_surface", || {
-                format!(
-                    "object={:016X} lot={:016X} level={level} local={:?}",
-                    self.owner, test.lot, test.local
-                )
-            });
+        if answered("subject_pool", lot.in_pool(point, level - 1), about)?
+            || answered(
+                "subject_fountain",
+                lot.deck.fountain(test.local, level),
+                about,
+            )?
+        {
+            return refuse("subject_surface", about);
         }
-        if let Some(guid) = world.sim_placement_blocker(
+        let blocker = world.sim_placement_blocker(
             test.lot,
             &shape,
             level,
             false,
             OtherAreas::Placement,
             ignore,
-        )? {
+        );
+        if let Some(guid) = answered("subject_overlap", blocker, about)? {
             return Ok(Some(Refusal::Overlap(guid)));
         }
         // Routable constrains an existing placement polygon. The extra centre
         // probe belongs to the tile search, not a supplied pose.
-        Ok(
-            (test.routable && !world.placement_shape_clear(test.lot, level, self.owner, &shape)?)
-                .then_some(Refusal::NoRoute),
-        )
+        if !test.routable {
+            return Ok(None);
+        }
+        let clear = world.placement_shape_clear(test.lot, level, self.owner, &shape);
+        Ok((!answered("subject_route", clear, about)?).then_some(Refusal::NoRoute))
     }
 }
 

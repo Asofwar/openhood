@@ -8,7 +8,7 @@
 //! section «Собственные области объекта».
 
 use super::{
-    allowance, refuse,
+    allowance, answered, refuse,
     subject::{inside, model_box},
     trace, PlacementTest, Refusal, Unsupported,
 };
@@ -212,11 +212,17 @@ impl OwnAreas {
                 }
                 continue;
             }
-            let shape =
-                world.hypothetical_outline(owner, &area.points, test.local, test.angle, 0)?;
-            let Some(sectors) = sectors(lot, at, &shape) else {
-                return Err(Unsupported);
+            let about = || {
+                format!(
+                    "object={owner:016X} lot={:016X} area={name:08X} level={at} local={:?} angle={}",
+                    test.lot, test.local, test.angle
+                )
             };
+            let outline =
+                world.hypothetical_outline(owner, &area.points, test.local, test.angle, 0);
+            let shape = answered("area_outline", outline, about)?;
+            let sectors = sectors(lot, at, &shape).ok_or(Unsupported);
+            let sectors = answered("area_tiles", sectors, about)?;
             let check = AreaTest {
                 world,
                 lot,
@@ -228,7 +234,7 @@ impl OwnAreas {
             };
             // AllowOffLot skips the bounds test for catalogs without the
             // counter rule (object flag 20, build bits 1, 3, 8 and 30).
-            if !test.off_lot && !inside(lot, &check.shape)? {
+            if !test.off_lot && !answered("area_bounds", inside(lot, &check.shape), about)? {
                 verdict.fail(Some((2, 0)), "area_outside", || check.detail(owner, ""));
                 continue;
             }
@@ -264,7 +270,10 @@ impl OwnAreas {
         let detail = |what: &str| check.detail(self.owner, what);
         let mut facts = Vec::with_capacity(check.sectors.len());
         for &(tile, side) in &check.sectors {
-            facts.push(lot.area_sector(tile, at, side, sea)?);
+            let sector = lot.area_sector(tile, at, side, sea);
+            facts.push(answered("area_sector", sector, || {
+                detail(&format!("tile={tile:?} sector={side}"))
+            })?);
         }
         for (&(tile, side), sector) in check.sectors.iter().zip(&facts) {
             match surface_passes(area.surface, at, lot.special, sector) {
@@ -287,7 +296,10 @@ impl OwnAreas {
             }
         }
         for &(tile, side) in &check.sectors {
-            let room = world.sector_room(test.lot, tile, at, side, 0)?;
+            let room = world.sector_room(test.lot, tile, at, side, 0);
+            let room = answered("area_sector_room", room, || {
+                detail(&format!("tile={tile:?} sector={side}"))
+            })?;
             if !room_passes(area.attributes, room) {
                 verdict.fail(None, "area_room", || {
                     detail(&format!("tile={tile:?} sector={side} room={room}"))
@@ -309,7 +321,8 @@ impl OwnAreas {
         }
         // Platform sectors must match the platform under the centre.
         let [x, z] = test.local;
-        let centre = lot.fountain(LotPoint { x, y: 0., z }, at.wrapping_sub(area.offset))?;
+        let centre = lot.fountain(LotPoint { x, y: 0., z }, at.wrapping_sub(area.offset));
+        let centre = answered("area_fountain", centre, || detail(""))?;
         if centre || facts.iter().any(|sector| sector.sector_kind == Some(5)) {
             verdict.unknown("area_platform", || detail(&format!("centre={centre}")));
         }
@@ -357,14 +370,15 @@ impl OwnAreas {
                     verdict.fail(Some((0xe8, 0)), "area_stairs", || detail("no model bounds"))
                 }
                 Some(true) => {
-                    let flights = stair_flights(world.package(), test.lot)?;
+                    let flights = stair_flights(world.package(), test.lot);
+                    let flights = answered("area_stairs_resource", flights, || detail(""))?;
                     match self.reach {
                         // Without flights neither stair test can meet anything.
                         _ if flights.is_empty() => {}
                         None => verdict.unknown("area_stairs", || detail("model bounds")),
                         Some(reach) => {
-                            let region =
-                                stair_region(shape, test.local, reach).ok_or(Unsupported)?;
+                            let region = stair_region(shape, test.local, reach).ok_or(Unsupported);
+                            let region = answered("area_stairs_region", region, || detail(""))?;
                             if let Some(flight) =
                                 flights.iter().find(|&&flight| flight_near(flight, region))
                             {
@@ -388,7 +402,10 @@ impl OwnAreas {
         if area.surface & 0x24 == 0 {
             for &(tile, _) in &check.sectors {
                 let below = at.wrapping_sub(1);
-                if matches!(lot.foundation_kind(tile, below)?, Some(3 | 6)) {
+                let kind = answered("area_deck", lot.foundation_kind(tile, below), || {
+                    detail(&format!("tile={tile:?} below"))
+                })?;
+                if matches!(kind, Some(3 | 6)) {
                     verdict.unknown("area_pool_table", || detail(&format!("tile={tile:?}")));
                     break;
                 }
@@ -417,7 +434,9 @@ impl OwnAreas {
         }
         let lot = check.lot;
         let level = check.at.wrapping_sub(check.area.offset);
-        let [left, top_z, right, bottom_z] = bounds(&check.shape).ok_or(Unsupported)?;
+        let limits = bounds(&check.shape).ok_or(Unsupported);
+        let [left, top_z, right, bottom_z] =
+            answered("area_clearance_bounds", limits, || detail(""))?;
         let [_, highest] = lot.level_range();
         for [x, z] in [
             [left, top_z],
@@ -427,13 +446,21 @@ impl OwnAreas {
         ] {
             let point = LotPoint { x, y: 0., z };
             let tile = [x.floor() as i32, z.floor() as i32];
+            let kind = answered(
+                "area_clearance_deck",
+                lot.foundation_kind(tile, level),
+                || detail(&format!("tile={tile:?}")),
+            )?;
             let corner = Corner {
                 level,
                 highest,
-                pool: matches!(lot.foundation_kind(tile, level)?, Some(3 | 6)),
+                pool: matches!(kind, Some(3 | 6)),
                 inside: lot.contains(point),
             };
-            if !corner_clearance(&corner, high, |at| lot.floor_at(point, at, false))? {
+            let clear = corner_clearance(&corner, high, |at| lot.floor_at(point, at, false));
+            if !answered("area_clearance_floor", clear, || {
+                detail(&format!("corner=[{x}, {z}]"))
+            })? {
                 verdict.unknown("area_clearance", || {
                     detail(&format!("corner=[{x}, {z}] height={high}"))
                 });
@@ -470,7 +497,10 @@ impl OwnAreas {
         match world.area_placement_hits(test.lot, shape, at, others, ignore) {
             Ok(hits) => {
                 for id in hits {
-                    match other_object(reader, id)? {
+                    let other = answered("area_object_state", other_object(reader, id), || {
+                        detail(&format!("other={id:016X}"))
+                    })?;
+                    match other {
                         Other::Skip => {}
                         Other::Unknown(why) => verdict
                             .unknown("area_object", || detail(&format!("other={id:016X} {why}"))),
@@ -481,7 +511,8 @@ impl OwnAreas {
                             // asked for the object's own pose after the lock is
                             // released. An allowance clears the whole object.
                             let level = at.wrapping_sub(check.area.offset);
-                            let matrix = lot.pose_matrix(test.local, test.angle, level)?;
+                            let matrix = lot.pose_matrix(test.local, test.angle, level);
+                            let matrix = answered("area_object_pose", matrix, || detail(""))?;
                             match allowance::answer(self.owner, id, matrix) {
                                 Some(true) => {}
                                 Some(false) => verdict.fail(None, "area_object", || {
@@ -500,7 +531,8 @@ impl OwnAreas {
             Err(Unsupported) => verdict.unknown("area_object", || detail("placements")),
         }
         let mut sims = Vec::new();
-        let limits = bounds(shape).ok_or(Unsupported)?;
+        let limits = bounds(shape).ok_or(Unsupported);
+        let limits = answered("area_sim_bounds", limits, || detail(""))?;
         match tile_sims(reader, lot, at, limits, &mut sims) {
             Ok(()) => {
                 if let Some(&id) = sims.iter().find(|&&id| !ignore(id)) {
@@ -511,7 +543,8 @@ impl OwnAreas {
         }
         // The world index adds Sim bodies near the area's tiles on the lot.
         // Each one is tested like any other Sim, which is not analysed.
-        let [x, z, radius] = sim_disc(shape, lot.dimensions()).ok_or(Unsupported)?;
+        let disc = sim_disc(shape, lot.dimensions()).ok_or(Unsupported);
+        let [x, z, radius] = answered("area_sim_disc", disc, || detail(""))?;
         let centre = lot.world_xz([x, z]);
         let near = reader.world.iter().find(|object| {
             object.spatial.sim

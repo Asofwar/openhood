@@ -496,13 +496,10 @@ impl Reader {
             let mut add = |item: IndexItem| {
                 let reach = item.bound_squared.sqrt();
                 let Some(node) = index_node(item.center, reach) else {
-                    // The index refuses the record, and rays only walk the
-                    // index. A model without geometry is one: its empty box
-                    // makes the reach infinite. Whether the placement box
-                    // query also walks only the index is not established.
-                    if mask == PLACEMENT {
-                        scene.unknown.push((owner, lot, level, item.center, reach));
-                    }
+                    // The index refuses the record, and both the rays and the
+                    // box query of a wide placement only walk the index. A
+                    // model without geometry is one such record: its empty
+                    // box makes the reach infinite.
                     return;
                 };
                 indexed.push((
@@ -1411,7 +1408,7 @@ mod tests {
     }
 
     #[test]
-    fn a_body_the_index_cannot_hold_stops_no_ray() {
+    fn a_body_the_index_cannot_hold_stops_no_ray_and_no_placement() {
         // A model without geometry has an empty box, from the largest float
         // down to its negative, so its body reaches infinitely far. The
         // second model stands below the index. The index takes neither, and
@@ -1438,11 +1435,12 @@ mod tests {
             let held: Vec<u64> = scene.records.iter().map(|record| record.owner).collect();
             assert_eq!(held, [79]);
             assert!(scene.unknown.is_empty());
-            // The placement box query keeps both as bodies it cannot answer.
-            let boxes = reader.scene_for(PLACEMENT);
-            let mut unknown: Vec<u64> = boxes.unknown.iter().map(|body| body.0).collect();
-            unknown.sort_unstable();
-            assert_eq!(unknown, [77, 78]);
+            // The box query of a wide placement walks the same index.
+            let cube = [[-1.; 3], [1.; 3]];
+            let upright = [0., 0., 0., 1.];
+            let boxes = placement::PlacementBodies::new(reader, 0, &[]);
+            assert_eq!(boxes.occupied([35., 2., 30.], cube, upright), Ok(false));
+            assert_eq!(boxes.occupied([38., 2., 30.], cube, upright), Ok(true));
             scene.begin_query();
             let hit = scene
                 .cast(reader, [30., 2.5, 30.], [40., 2.5, 30.], None)

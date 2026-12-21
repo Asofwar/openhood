@@ -83,6 +83,9 @@ impl FootprintState {
     /// Stairs, platforms, pools and built fountains get their placement
     /// areas from the game at run time. The resource in the package is only
     /// a stand-in for them, so its areas would answer with a wrong shape.
+    /// Only the count tells them apart here. A mod that gives an ordinary
+    /// object another number of areas therefore looks the same: the game
+    /// takes the new areas and their flags, this returns `None`.
     ///
     /// Slot words of another count only resize to the areas of the resource;
     /// the added words start at 0.
