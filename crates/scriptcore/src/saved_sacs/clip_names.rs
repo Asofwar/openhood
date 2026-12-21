@@ -37,8 +37,15 @@ impl SavedDriver {
         Ok(())
     }
 
+    /// A slot whose parameter has no text adds nothing, with or without `?`:
+    /// the name is whatever the rest of the template spells, possibly empty.
+    /// A template without a single character is a different case: the
+    /// original requests no clip for it, which is not modelled.
     /// The error names the step that left the template without a name.
     fn expand_name(&self, mut template: &str) -> Result<String, &'static str> {
+        if template.is_empty() {
+            return Err("clip_template_empty_name");
+        }
         let mut expanded = String::with_capacity(template.len());
         while let Some((literal, rest)) = template.split_once('{') {
             expanded.push_str(literal);
@@ -50,21 +57,13 @@ impl SavedDriver {
                 let key = slot.strip_suffix('?').unwrap_or(slot);
                 let name = text_number(&key.encode_utf16().collect::<Vec<_>>())
                     .map_err(|_| "clip_template_parameter_name")?;
-                let value = self
-                    .text_parameters
-                    .get(&name)
-                    .ok_or("clip_template_parameter_without_text")?;
-                if value.is_empty() && !slot.ends_with('?') {
-                    return Err("clip_template_parameter_empty");
+                if let Some(value) = self.text_parameters.get(&name) {
+                    expanded.push_str(value);
                 }
-                expanded.push_str(value);
             }
             template = tail;
         }
         expanded.push_str(template);
-        if expanded.is_empty() {
-            return Err("clip_template_empty_name");
-        }
         Ok(expanded)
     }
 
@@ -424,21 +423,58 @@ mod tests {
         assert_eq!(driver.expand_name("{0xb}_x").as_deref(), Ok("ABC_x"));
         assert!(driver.set_param_text(11, Some(&[0xd800])).is_err());
         assert_eq!(driver.param(11), 0x439c_2f4b);
+        // A numeric write drops the text; the slot then adds nothing.
         driver.set_param(11, 77);
-        let without_text = Err("clip_template_parameter_without_text");
-        assert_eq!(driver.expand_name("{0xb}_x"), without_text);
-        assert_eq!(driver.expand_name("{0xb?}_x"), without_text);
+        assert_eq!(driver.expand_name("{0xb}_x").as_deref(), Ok("_x"));
+        assert_eq!(driver.expand_name("a_{0xb?}_x").as_deref(), Ok("a__x"));
+        assert_eq!(driver.expand_name("a_{0x7777}").as_deref(), Ok("a_"));
         driver.set_param_text(11, Some(&[]))?;
-        assert_eq!(
-            driver.expand_name("{0xb}_x"),
-            Err("clip_template_parameter_empty")
-        );
+        assert_eq!(driver.expand_name("{0xb}_x").as_deref(), Ok("_x"));
         assert_eq!(driver.expand_name("a_{0xb?}x").as_deref(), Ok("a_x"));
         assert_eq!(driver.expand_name("{0xb"), Err("clip_template_brace"));
         assert_eq!(driver.expand_name("{{0xb}"), Err("clip_template_brace"));
+        assert_eq!(driver.expand_name("{0xb?}").as_deref(), Ok(""));
+        assert_eq!(driver.expand_name(""), Err("clip_template_empty_name"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_name_left_empty_by_its_parameter_is_looked_up_as_the_empty_name() -> Result<()> {
+        // FNV-1 64 of no bytes, without the bit that marks an age variant.
+        const EMPTY: u64 = 0x4bf2_9ce4_8422_2325;
+        let mut driver = fixture()?;
+        Arc::get_mut(&mut driver.graph)
+            .unwrap()
+            .parameters
+            .extend([(X_AGE, CHILD), (PRODUCT_VERSION, 4)]);
+        driver.set_param(11, 77);
+        let template = ClipSource::Template("{0xb}".to_owned());
+        let mut seen = Vec::new();
+        let absent = |key: &Tgi| {
+            seen.push((key.group, key.instance));
+            false
+        };
         assert_eq!(
-            driver.expand_name("{0xb?}"),
-            Err("clip_template_empty_name")
+            driver.resolve_clip(X, X, 0, &template, absent),
+            Err("clip_absent_for_unbound_role")
+        );
+        let child = crate::clip_ids::instance_for_ages(EMPTY, CHILD, 0);
+        let family = [(2 << 27, child), (2 << 27, EMPTY), (0, child), (0, EMPTY)];
+        assert_eq!(seen, family);
+        // A bound actor ends on the installed diagnostic animation.
+        driver.set_actor(22, 0);
+        Arc::get_mut(&mut driver.graph).unwrap().actors.insert(X);
+        driver.set_actor(X, 801);
+        let missing = clip_instance_from_name("c_missingAnimation_demo").unwrap();
+        let mut tried = 0;
+        let selected = driver.resolve_clip(X, X, 0, &template, |key| {
+            tried += 1;
+            key.instance == missing
+        });
+        assert_eq!(tried, family.len() + 1);
+        assert_eq!(
+            selected.map(|key| (key.group, key.instance)),
+            Ok((0, missing))
         );
         Ok(())
     }
