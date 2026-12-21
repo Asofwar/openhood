@@ -279,7 +279,12 @@ fn malformed_input_preserves_pose_and_state() {
     let mut words = WORDS;
     words[1] = 0.;
     for (target, elapsed, p) in [
-        ([0., 0., f32::NAN], 0.2, parameters()),
+        ([0.; 3], f32::NAN, parameters()),
+        (
+            [0.; 3],
+            0.2,
+            parameters().with_head_target([0.; 3], [1., 0., 1.]),
+        ),
         ([0.; 3], -0.1, parameters()),
         ([0.; 3], 0.2, Parameters::from_words(words, EXTRA)),
     ] {
@@ -393,6 +398,121 @@ fn coincident_and_opposite_targets_do_not_produce_an_invalid_rotation() {
             if target == Vec3::ZERO {
                 assert_eq!(local, base);
             }
+        }
+    }
+}
+
+// Overflow counts too: the squared length is what stops being finite.
+const LOST: [[f32; 3]; 4] = [
+    [3., f32::NEG_INFINITY, -3.],
+    [f32::INFINITY, -100., f32::INFINITY],
+    [f32::NAN; 3],
+    [0., f32::MAX, 1.],
+];
+
+#[test]
+fn a_lost_direction_returns_a_single_neck_to_the_animation_and_leaves_the_eyes() {
+    let (skeleton, pose) = fixture(HUMAN);
+    for lost in LOST {
+        let mut state = State::default();
+        let mut step = |target, elapsed| {
+            let mut local = pose.clone();
+            state
+                .apply(&skeleton, &mut local, target, true, elapsed, &parameters())
+                .unwrap();
+            (state, local)
+        };
+        let (aimed, _) = step([1., -1., 0.2], 2.);
+        assert!(aimed.yaw > 0.4 && aimed.pitch > 0.1);
+        // The angles close at the usual speed while the weight keeps its ramp.
+        let (closing, local) = step(lost, 0.1);
+        let turn = 2. * WORDS[2].to_radians() * 0.1 / WORDS[1];
+        scalar(closing.yaw, aimed.yaw - turn);
+        scalar(closing.weight, 1.);
+        assert_ne!(local[2], pose[2]);
+        assert_eq!(local[5..], pose[5..]);
+        let (closed, local) = step(lost, 4.);
+        assert_eq!((closed.yaw, closed.pitch), (0., 0.));
+        assert_eq!(local, pose);
+    }
+}
+
+#[test]
+fn a_lost_direction_drives_four_necks_to_the_lower_limits() {
+    let (skeleton, pose) = fixture(ANIMAL);
+    let [turn, _, down, roll] = [5, 6, 7, 8].map(|i| WORDS[i].to_radians());
+    for lost in LOST {
+        for (authored, yaw, pitch) in [
+            (Quat::IDENTITY, -turn, -down),
+            (Quat::from_rotation_y(0.3), -turn - 0.3, -down),
+            (Quat::from_rotation_z(0.2), -turn, -down - 0.2),
+            // The clip is already past the limit: no correction beyond it.
+            (Quat::from_rotation_z(-down - 0.2), -turn, 0.),
+        ] {
+            let mut local = pose.clone();
+            local[5].rotation = authored;
+            let mut state = State::default();
+            state
+                .apply(&skeleton, &mut local, lost, true, 4., &parameters())
+                .unwrap();
+            scalar(state.yaw, yaw);
+            scalar(state.pitch, pitch);
+            scalar(state.roll, -roll);
+            assert_ne!(local[1], pose[1]);
+            assert_eq!(local[6..], pose[6..]);
+        }
+    }
+}
+
+#[test]
+fn a_lost_head_direction_is_judged_on_the_unscaled_displacement() {
+    let (skeleton, pose) = fixture(HUMAN);
+    let mut local = pose.clone();
+    let mut state = State::default();
+    let p = parameters().with_head_target(LOST[0], [2.; 3]);
+    state
+        .apply(&skeleton, &mut local, LOST[0], true, 2., &p)
+        .unwrap();
+    assert_eq!((state.yaw, state.pitch, state.weight), (0., 0., 1.));
+    assert_eq!(local, pose);
+}
+
+#[test]
+fn a_found_direction_continues_from_the_angles_of_the_lost_one() {
+    for (names, target) in [(HUMAN, [1., -1., 0.2]), (ANIMAL, [1., 0.5, -2.])] {
+        let (skeleton, pose) = fixture(names);
+        let step = |state: &mut State, target, elapsed| {
+            let mut local = pose.clone();
+            state
+                .apply(&skeleton, &mut local, target, true, elapsed, &parameters())
+                .unwrap();
+            local
+        };
+        let mut never_lost = State::default();
+        let expected = step(&mut never_lost, target, 9.);
+        for lost in LOST {
+            let mut state = State::default();
+            step(&mut state, lost, 0.5);
+            // The same history written by hand holds nothing of the lost point.
+            let mut finite = State {
+                weight: state.weight,
+                yaw: state.yaw,
+                pitch: state.pitch,
+                roll: state.roll,
+                opposition: 0.,
+            };
+            assert_eq!(
+                step(&mut state, target, 0.1),
+                step(&mut finite, target, 0.1)
+            );
+            assert_eq!(state, finite);
+            assert_ne!(state.yaw, never_lost.yaw);
+            for (joint, expected) in step(&mut state, target, 9.).iter().zip(&expected) {
+                rotation(joint.rotation, expected.rotation);
+            }
+            scalar(state.yaw, never_lost.yaw);
+            scalar(state.pitch, never_lost.pitch);
+            scalar(state.roll, never_lost.roll);
         }
     }
 }

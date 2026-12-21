@@ -141,6 +141,17 @@ fn clock_rebase_keeps_the_turn_and_coincident_points_end_silently() {
         arc([0.; 3], [0., 0., 1.], [5., 0., 0.]),
         Some(std::f32::consts::FRAC_PI_2)
     );
+    // Without a finite distance the clamped cosine is -1: the longest arc.
+    for point in [
+        [f32::INFINITY, -100., f32::INFINITY],
+        [1., f32::NEG_INFINITY, 1.],
+        [f32::NAN; 3],
+    ] {
+        assert_eq!(
+            arc([0.; 3], [0., 0., 1.], point),
+            Some(std::f32::consts::PI)
+        );
+    }
     q.stop(10, false, |_| None);
     assert_eq!(q.tasks[&10].phase, Phase::Finished);
     assert_eq!(q.events, [(10, Event::Towards)]);
