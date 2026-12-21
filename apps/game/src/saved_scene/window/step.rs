@@ -12,7 +12,7 @@ use std::{
 use anyhow::{ensure, Context, Result};
 use oh_scriptcore::ui_frame::ResizeUiV1;
 
-use super::{NativeProfile, Surface, WindowDriver};
+use super::{speed::KeptSpeed, NativeProfile, Surface, WindowDriver};
 
 enum Request {
     /// `oh_resize_ui_v1` can enter the managed UI, so only the Mono thread calls it.
@@ -20,6 +20,7 @@ enum Request {
     Step {
         speed: i32,
         follow: bool,
+        read_speed: bool,
     },
 }
 
@@ -28,6 +29,8 @@ pub(super) struct Completed {
     pub(super) ticks: i64,
     pub(super) started: Instant,
     pub(super) finished: Instant,
+    /// The game's own speed after the step, when the window asked for it.
+    pub(super) speed: Option<i32>,
 }
 
 /// The window's end of the handoff. At most one step is in flight.
@@ -90,10 +93,14 @@ impl Link {
         applied.recv().context("the simulation thread stopped")
     }
 
-    pub(super) fn launch(&mut self, speed: i32, follow: bool) -> Result<()> {
+    pub(super) fn launch(&mut self, speed: i32, follow: bool, read_speed: bool) -> Result<()> {
         ensure!(!self.in_flight, "a simulation step is already running");
         self.requests
-            .send(Request::Step { speed, follow })
+            .send(Request::Step {
+                speed,
+                follow,
+                read_speed,
+            })
             .context("the simulation thread stopped")?;
         self.in_flight = true;
         Ok(())
@@ -119,20 +126,22 @@ impl Server {
                     resize(width, height);
                     let _ = done.send(());
                 }
-                Request::Step { speed, follow } => {
-                    match step(driver, surface, speed, follow, profile) {
-                        Ok(done) => {
-                            ticks = done.ticks;
-                            if self.completed.send(Ok(done)).is_err() {
-                                break;
-                            }
-                        }
-                        Err(error) => {
-                            let _ = self.completed.send(Err(anyhow::anyhow!("{error:#}")));
-                            return Err(error);
+                Request::Step {
+                    speed,
+                    follow,
+                    read_speed,
+                } => match step(driver, surface, speed, follow, read_speed, profile) {
+                    Ok(done) => {
+                        ticks = done.ticks;
+                        if self.completed.send(Ok(done)).is_err() {
+                            break;
                         }
                     }
-                }
+                    Err(error) => {
+                        let _ = self.completed.send(Err(anyhow::anyhow!("{error:#}")));
+                        return Err(error);
+                    }
+                },
             }
         }
         Ok(ticks)
@@ -151,7 +160,7 @@ pub(super) fn finish_without_window(
 ) -> Result<i64> {
     while ticks < limit {
         surface.lock()?.completed_seconds = None;
-        ticks = step(driver, surface, -1, false, profile)?.ticks;
+        ticks = step(driver, surface, -1, false, false, profile)?.ticks;
         let seconds = surface
             .lock()?
             .completed_seconds
@@ -166,6 +175,7 @@ fn step(
     surface: &Surface,
     speed: i32,
     follow: bool,
+    read_speed: bool,
     profile: Option<NativeProfile>,
 ) -> Result<Completed> {
     if follow {
@@ -181,33 +191,40 @@ fn step(
         let micros = finished.duration_since(started).as_micros();
         (profile.frame)(u64::try_from(micros).unwrap_or(u64::MAX));
     }
+    let speed = read_speed.then(|| driver.current_speed()).transpose()?;
     Ok(Completed {
         ticks,
         started,
         finished,
+        speed,
     })
 }
 
 /// Speed keys pressed while a step runs. Each step receives at most one
 /// command, as when every window frame ran one step. A later speed replaces
 /// an earlier one and two adjacent pause toggles cancel, so at most three
-/// commands wait: a pause, the latest speed and another pause.
+/// commands wait: a pause, the latest speed and another pause. Steps without
+/// a key may carry the command of `kept`.
 #[derive(Default)]
-pub(super) struct SpeedKeys(VecDeque<i32>);
+pub(super) struct SpeedKeys {
+    queue: VecDeque<i32>,
+    pub(super) kept: KeptSpeed,
+}
 
 impl SpeedKeys {
     pub(super) fn press(&mut self, speed: i32) {
+        self.kept.pressed(speed);
         match speed {
             -1 => {}
-            0 if self.0.back() == Some(&0) => {
-                self.0.pop_back();
+            0 if self.queue.back() == Some(&0) => {
+                self.queue.pop_back();
             }
-            0 => self.0.push_back(0),
+            0 => self.queue.push_back(0),
             _ => {
-                self.0.retain(|&queued| queued == 0);
+                self.queue.retain(|&queued| queued == 0);
                 // Removing the old speed can leave two toggles side by side.
-                let mut kept = VecDeque::with_capacity(self.0.len() + 1);
-                for pause in self.0.drain(..) {
+                let mut kept = VecDeque::with_capacity(self.queue.len() + 1);
+                for pause in self.queue.drain(..) {
                     if kept.back() == Some(&pause) {
                         kept.pop_back();
                     } else {
@@ -215,13 +232,15 @@ impl SpeedKeys {
                     }
                 }
                 kept.push_back(speed);
-                self.0 = kept;
+                self.queue = kept;
             }
         }
     }
 
     pub(super) fn next(&mut self) -> i32 {
-        self.0.pop_front().unwrap_or(-1)
+        self.queue
+            .pop_front()
+            .unwrap_or_else(|| self.kept.command())
     }
 }
 
@@ -255,6 +274,10 @@ mod tests {
             Ok(self.speeds.len() as i64 * 25)
         }
 
+        fn current_speed(&mut self) -> Result<i32> {
+            anyhow::bail!("the window did not ask for the game's speed")
+        }
+
         fn selected_actor(&mut self) -> Result<Option<u64>> {
             self.calls.push("selected");
             Ok(Some(0xf000_0000_0000_0021))
@@ -279,7 +302,7 @@ mod tests {
             let window = scope.spawn(move || -> Result<(usize, Duration, i64)> {
                 let mut frames = 0;
                 let started = Instant::now();
-                link.launch(3, false)?;
+                link.launch(3, false, false)?;
                 let done = loop {
                     if let Some(done) = link.poll()? {
                         break done;
@@ -310,8 +333,8 @@ mod tests {
         driver.fail = true;
         let error = thread::scope(|scope| {
             let window = scope.spawn(move || {
-                link.launch(-1, false).unwrap();
-                assert!(link.launch(-1, false).is_err());
+                link.launch(-1, false, false).unwrap();
+                assert!(link.launch(-1, false, false).is_err());
                 loop {
                     match link.poll() {
                         Ok(None) => thread::yield_now(),
@@ -347,6 +370,10 @@ mod tests {
             Ok(self.ticks)
         }
 
+        fn current_speed(&mut self) -> Result<i32> {
+            anyhow::bail!("the window did not ask for the game's speed")
+        }
+
         fn selected_actor(&mut self) -> Result<Option<u64>> {
             anyhow::bail!("a session without a window follows no Sim")
         }
@@ -364,11 +391,11 @@ mod tests {
         };
         let ticks = thread::scope(|scope| {
             let window = scope.spawn(move || {
-                link.launch(2, false).unwrap();
+                link.launch(2, false, false).unwrap();
                 while link.poll().unwrap().is_none() {
                     thread::yield_now();
                 }
-                link.launch(-1, false).unwrap();
+                link.launch(-1, false, false).unwrap();
                 // The window is lost while its second step is in flight.
                 drop(link);
             });
@@ -401,7 +428,7 @@ mod tests {
         let (mut link, server) = pair();
         let mut driver = slow(Duration::from_millis(20));
         driver.fail = true;
-        link.launch(-1, false).unwrap();
+        link.launch(-1, false, false).unwrap();
         // A window that is closing or unwinding still holds its link but no
         // longer polls it: the failure must not stay unread in the channel.
         let error = server.serve(&mut driver, &surface, None).unwrap_err();
@@ -426,7 +453,7 @@ mod tests {
         thread::scope(|scope| {
             let window = scope.spawn(move || -> Result<()> {
                 link.resize(resize, [1280, 720])?;
-                link.launch(0, true)?;
+                link.launch(0, true, false)?;
                 while link.poll()?.is_none() {
                     thread::yield_now();
                 }
@@ -478,7 +505,7 @@ mod tests {
         let mut keys = SpeedKeys::default();
         for n in 0..1000 {
             keys.press([0, 1, 0, 2, 3, 0][n % 6]);
-            assert!(keys.0.len() <= 3, "{:?}", keys.0);
+            assert!(keys.queue.len() <= 3, "{:?}", keys.queue);
         }
         // 500 pause presses toggle an even number of times; 2 came last.
         assert_eq!(drain(&mut keys), [2]);
@@ -496,7 +523,7 @@ mod tests {
             0
         );
         let (mut link, server) = pair();
-        link.launch(-1, false).unwrap();
+        link.launch(-1, false, false).unwrap();
         drop(server);
         assert!(link.poll().is_err());
     }

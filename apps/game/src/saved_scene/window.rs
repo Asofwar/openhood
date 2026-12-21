@@ -33,7 +33,10 @@ use super::{
     SavedSceneRenderer, SceneRequest, Status, WgpuSetupExisting,
 };
 
+mod speed;
 mod step;
+
+pub(crate) use speed::requested as requested_speed;
 
 /// Shared only by the window and the saved-lot render worker. Detail requests
 /// for other lots must never overwrite the displayed household frame.
@@ -463,6 +466,8 @@ fn focus_camera(camera: &mut LotCamera, center: Vec3) -> Result<()> {
 
 pub(crate) trait WindowDriver {
     fn advance(&mut self, speed: i32) -> Result<i64>;
+    /// The game's current speed: 0 is a pause, 1 to 4 are Normal to Skip.
+    fn current_speed(&mut self) -> Result<i32>;
     fn selected_actor(&mut self) -> Result<Option<u64>>;
 }
 
@@ -474,6 +479,8 @@ pub(crate) struct LiveWindow {
     pub(super) native_profile: Option<NativeProfile>,
     /// The render worker's queue, for camera-only redraws during a step.
     pub(super) worker: Option<Sender<SceneRequest>>,
+    /// The speed an unattended session keeps, from `OPENHOOD_LIVE_SPEED`.
+    pub(crate) keep_speed: Option<i32>,
 }
 
 /// Latches the loss of the GPU device that the window shares with the render
@@ -598,6 +605,7 @@ impl LiveWindow {
             manual,
             native_profile: None,
             worker: None,
+            keep_speed: None,
         }
     }
 
@@ -614,6 +622,7 @@ impl LiveWindow {
             .transpose()?;
         surface.lock()?.attach_camera(self.manual, target);
         let (link, server) = step::pair();
+        let kept = speed::KeptSpeed::new(self.keep_speed);
         let loss = DeviceLoss::watch(&self.setup.device);
         let window_loss = loss.clone();
         let (setup, window_surface, source, worker) =
@@ -651,6 +660,7 @@ impl LiveWindow {
                             );
                             app.recording = recording;
                             app.worker = worker;
+                            app.speeds.kept = kept;
                             app.device = window_loss;
                             app.samples = std::env::var_os("OPENHOOD_LIVE_INTERVALS")
                                 .map(|p| {
@@ -789,6 +799,9 @@ impl<'a> LiveApp<'a> {
         };
         ensure!(seconds.is_finite(), "invalid saved game clock");
         *self.result = Ok(done.ticks);
+        if let Some(speed) = done.speed {
+            self.speeds.kept.observe(speed);
+        }
         self.shown = Some((seconds, scene_hidden));
         self.step_times = (self.micros(done.started), self.micros(done.finished));
         let minute = (seconds.rem_euclid(86_400.) / 60.) as u32;
@@ -873,7 +886,8 @@ impl<'a> LiveApp<'a> {
             // The step calls back into the render worker. Never wait for Mono
             // while holding the surface it needs to draw the frame.
             speed = self.speeds.next();
-            self.link.launch(speed, follow)?;
+            self.link
+                .launch(speed, follow, self.speeds.kept.is_active())?;
         } else {
             let hud_drag = self.hud.queue_input_during_step(ui, rect)?;
             let redraw = {
@@ -936,6 +950,7 @@ impl LiveApp<'_> {
 
 impl eframe::App for LiveApp<'_> {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        self.speeds.kept.input(&raw.events);
         self.hud.prepare_input(ctx, raw);
     }
 
@@ -1143,6 +1158,10 @@ mod tests {
     impl<F: FnMut(i32) -> Result<i64>> WindowDriver for ProfileDriver<F> {
         fn advance(&mut self, speed: i32) -> Result<i64> {
             (self.0)(speed)
+        }
+
+        fn current_speed(&mut self) -> Result<i32> {
+            anyhow::bail!("profiling must never read the interactive speed")
         }
 
         fn selected_actor(&mut self) -> Result<Option<u64>> {

@@ -148,6 +148,7 @@ public static class SavedProfileClockTests
         Sims3.Gameplay.Gameflow.Locked = false;
         Require((long)prepare.Invoke(null, null) == 112500, "prepare 50 game hours");
         Rejects(() => typeof(BootTrace).GetMethod("SelectedActorGuid").Invoke(null, null));
+        Rejects(() => typeof(BootTrace).GetMethod("CurrentGameSpeed").Invoke(null, null));
         Rejects(() => advance.Invoke(null, new object[] { 1 }));
         Require(frames == 0, "keyboard changes cannot alter a measured run");
         Require(BootTrace.AdvanceSavedFrame(-1) == 28126 && frames == 1, "window advances one real frame");
@@ -174,8 +175,11 @@ public static class SavedProfileClockTests
         prepare.Invoke(null, null);
         Require(Gameflow.LastUserRequest == Speed.Normal && Gameflow.CurrentGameSpeed == Speed.Pause,
             "a transition can keep the interactive window paused at startup");
-        finish.Invoke(null, null);
+        Require(BootTrace.CurrentGameSpeed() == 0, "report the pause the transition kept, not the request");
         Gameflow.Locked = false;
+        controls(3);
+        Require(BootTrace.CurrentGameSpeed() == 3, "report a speed the game accepted");
+        finish.Invoke(null, null);
 
         register.Invoke(null, new object[]
         {

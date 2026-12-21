@@ -10,7 +10,7 @@ use oh_scripthost::{read_legacy_install, ManagedValue, ScriptHost};
 use serde::Serialize;
 
 use crate::process_memory::ProcessMemory;
-use crate::saved_scene::{SavedSceneBinding, WindowDriver};
+use crate::saved_scene::{requested_speed, SavedSceneBinding, WindowDriver};
 
 const BOOT_TRACE: &str = "OpenHood.Compat.BootTrace";
 
@@ -99,12 +99,18 @@ pub(crate) fn run() -> Result<()> {
         let scene = saved_scene
             .as_ref()
             .context("live simulation requires OPENHOOD_BOOT_SAVE")?;
+        // Checked before the long load, not after it.
+        let requested = std::env::var_os("OPENHOOD_LIVE_SPEED");
+        let (keep_speed, warning) = requested_speed(requested.as_deref(), saved_profile.is_some())?;
+        if let Some(warning) = warning {
+            stage(&warning)?;
+        }
         boot_result(host.invoke_static(BOOT_TRACE, "Run", &[])?)?;
         run_saved_session(
             &mut host,
             &library,
             scene,
-            live,
+            live.then_some(keep_speed),
             saved_profile.as_deref(),
             profile_path.as_deref(),
         )?;
@@ -152,7 +158,8 @@ fn run_saved_session(
     host: &mut ScriptHost,
     library: &Path,
     scene: &SavedSceneBinding,
-    live: bool,
+    // `None` runs without a window; the window may keep a requested speed.
+    live: Option<Option<i32>>,
     output: Option<&Path>,
     mono: Option<&Path>,
 ) -> Result<()> {
@@ -167,7 +174,14 @@ fn run_saved_session(
         target_ticks > 0,
         "saved world returned an invalid profiling target"
     );
-    let window = live.then(|| scene.live_window()).transpose()?;
+    let window = live
+        .map(|keep_speed| {
+            scene.live_window().map(|mut window| {
+                window.keep_speed = keep_speed;
+                window
+            })
+        })
+        .transpose()?;
     if mono.is_some() && std::env::var_os("OPENHOOD_BOOT_PROFILE").is_some_and(|value| value == "1")
     {
         host.attach_managed_profile_bridge(library)?;
@@ -220,6 +234,11 @@ fn run_saved_session(
 impl WindowDriver for ScriptHost {
     fn advance(&mut self, speed: i32) -> Result<i64> {
         driver_count(self, "AdvanceSavedFrame", &[ManagedValue::I32(speed)])
+    }
+
+    fn current_speed(&mut self) -> Result<i32> {
+        let speed = driver_count(self, "CurrentGameSpeed", &[])?;
+        i32::try_from(speed).context("the game reported an invalid speed")
     }
 
     fn selected_actor(&mut self) -> Result<Option<u64>> {
