@@ -569,7 +569,7 @@ impl AmbienceHost for Voices<'_> {
                 let spatial = voice.spatial.clone()?;
                 let handle = self
                     .sounds
-                    .reserve_positioned(&name, audio_position(position));
+                    .reserve_ambient(&name, Some(audio_position(position)));
                 if handle == 0 {
                     return None;
                 }
@@ -587,7 +587,7 @@ impl AmbienceHost for Voices<'_> {
                 handle
             }
             None => {
-                let handle = self.sounds.reserve_global(&name);
+                let handle = self.sounds.reserve_ambient(&name, None);
                 if handle == 0 {
                     return None;
                 }
@@ -622,5 +622,21 @@ mod tests {
         assert!(!live_tool());
         tool_changed(0x12C);
         assert!(live_tool());
+    }
+
+    #[test]
+    fn a_layer_voice_is_numbered_with_the_object_sounds() {
+        let mut sounds = ObjectSounds::default();
+        let mut sources = HashMap::from([(
+            7,
+            Source::Resident(crate::object_audio::Resident::silent(None)),
+        )]);
+        let mut host = Voices {
+            sounds: &mut sounds,
+            sources: &mut sources,
+        };
+        assert_eq!(host.start(7, None), Some(1));
+        assert_eq!(sounds.reserve(1, "object"), 2);
+        assert_eq!(sounds.reserve_global("script"), 1001);
     }
 }
