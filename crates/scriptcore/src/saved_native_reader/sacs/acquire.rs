@@ -106,6 +106,8 @@ fn acquire(
     load_graph: impl FnOnce(Tgi) -> Option<Graph>,
     mut notify: Option<impl FnOnce(u32) -> bool>,
 ) -> u32 {
+    #[cfg(native_stubs)]
+    crate::saved_native_reader::meteor_trace::graph(host, key);
     let (world, cached) = {
         let Ok(readers) = READERS.lock() else {
             return 0;

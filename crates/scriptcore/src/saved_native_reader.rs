@@ -507,6 +507,8 @@ pub(crate) use route_animation::{
 #[cfg(native_stubs)]
 pub(crate) mod menu;
 #[cfg(native_stubs)]
+mod meteor_trace;
+#[cfg(native_stubs)]
 mod routes;
 #[cfg(native_stubs)]
 pub use menu::pie_menu;
@@ -4767,6 +4769,9 @@ pub(crate) fn stop_object_sound(owner: u64, handle: Option<u32>) {
 #[cfg(native_stubs)]
 pub(crate) fn set_visual_override(owner: u64, kind: u32, values: Option<Option<Vec<f32>>>) -> i8 {
     let kind = kind as u16;
+    if matches!(kind, 0 | 1) {
+        meteor_trace::shadow(owner, u32::from(kind));
+    }
     let timestamp = (kind == 1).then(crate::game_time::effect_seconds);
     let jet_time = (kind == 9).then(crate::game_time::shader_seconds);
     let Ok(mut readers) = READERS.lock() else {
