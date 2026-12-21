@@ -20,6 +20,8 @@ const REENTER: u32 = 0x100;
 const NO_WAIT: u32 = 0x400;
 const INTERRUPT_LOCAL: u32 = 0x800;
 const RESET: u32 = 0x6629_5bc8;
+/// The control word of an actor that waits for its bridge.
+const CONTROL_BRIDGE: u32 = 5;
 const GROUP_ACTOR: u32 = 0x4220_7261;
 
 const LOOP: u32 = 8;
@@ -210,6 +212,10 @@ pub(super) struct Playback {
 impl Playback {
     fn from_saved(actor: &oh_formats::save_native::sacs::Actor) -> Self {
         let [current, last_played, loop_state, target, returning, pending] = actor.states;
+        // The answer to a bridge, and a clip that replaces the wait, change
+        // only the control word. A flag left behind waits for nothing.
+        let waits = actor.control == CONTROL_BRIDGE;
+        let stale = if waits { 0 } else { WAIT_BRIDGE };
         Self {
             current,
             last_played,
@@ -217,7 +223,7 @@ impl Playback {
             pending,
             destination: (target != 0).then_some(Request {
                 state: target,
-                flags: actor.flags,
+                flags: actor.flags & !stale,
             }),
             returning,
             queue: actor
@@ -225,7 +231,8 @@ impl Playback {
                 .iter()
                 .map(|&(state, flags)| Request { state, flags })
                 .collect(),
-            control: actor.control,
+            // Here the flag of the destination carries the wait.
+            control: if waits { 0 } else { actor.control },
             playing: matches!(actor.control, 1..=3 | 7),
             callbacks: actor
                 .operations

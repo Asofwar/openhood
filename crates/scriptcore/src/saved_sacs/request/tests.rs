@@ -1868,3 +1868,53 @@ fn a_clip_that_only_waits_for_its_end_does_not_hide_a_silent_wait() {
     assert!(driver.needs_update());
     assert!(driver.silent_wait(result, 22, 3, NORMAL, &out));
 }
+
+fn restored_with_a_bridge_flag(control: u32) -> SavedDriver {
+    let mut driver = fixture();
+    let DriverSource::Saved(saved) = &mut driver.source else {
+        unreachable!()
+    };
+    saved.actors[0].states = [1, 1, 0, 3, 3, 2];
+    saved.actors[0].flags = NORMAL | WAIT_BRIDGE;
+    saved.actors[0].control = control;
+    driver
+}
+
+#[test]
+fn a_restored_role_waits_for_a_bridge_only_by_its_control_word() {
+    // The flag stays behind when the bridge has answered or a clip has
+    // replaced the wait. Nobody would answer such a role again.
+    for control in [0, 2] {
+        let mut driver = restored_with_a_bridge_flag(control);
+        let mut out = Frame::default();
+        assert_eq!(driver.request(22, 5, NORMAL, &mut out), 0);
+        assert!(driver.needs_update(), "control {control}");
+        assert!(driver.advance(&mut out, |_| true, || 0.));
+        assert_eq!(driver.actors[&22].current, 2, "control {control}");
+    }
+    let mut driver = restored_with_a_bridge_flag(5);
+    let mut out = Frame::default();
+    assert_eq!(driver.request(22, 5, NORMAL, &mut out), 0);
+    assert!(!driver.needs_update());
+    assert!(driver.resume_bridge(22));
+    assert!(driver.advance(&mut out, |_| true, || 0.));
+    assert_eq!(driver.actors[&22].current, 2);
+}
+
+#[test]
+fn a_bridge_wait_survives_a_save_and_its_answer_does_too() {
+    let mut driver = fixture();
+    let mut out = Frame::default();
+    assert_eq!(driver.request(22, 3, NORMAL | WAIT_BRIDGE, &mut out), 0);
+    let control = |driver: &SavedDriver| {
+        let saved = driver.persisted(|_| None).unwrap();
+        saved.actors[0].control
+    };
+    assert_eq!(control(&driver), 5);
+    let saved = driver.persisted(|_| None).unwrap();
+    let mut restored = SavedDriver::new(saved, Arc::clone(&driver.graph)).unwrap();
+    assert_eq!(restored.request(22, 5, NORMAL, &mut out), 0);
+    assert!(!restored.needs_update());
+    assert!(restored.resume_bridge(22));
+    assert_eq!(control(&restored), 0);
+}

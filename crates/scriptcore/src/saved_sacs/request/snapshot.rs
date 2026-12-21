@@ -1,5 +1,5 @@
 //! Materialize the current actor walkers, retaining opaque saved track data.
-use super::{Bridge, DriverSource, Playback, SavedDriver};
+use super::{Bridge, DriverSource, Playback, SavedDriver, CONTROL_BRIDGE, WAIT_BRIDGE};
 use oh_formats::save_native::sacs::{Actor, Driver, DriverOperation, Track};
 
 impl SavedDriver {
@@ -80,7 +80,12 @@ impl Playback {
             self.pending,
         ];
         actor.flags = self.destination.map_or(0, |v| v.flags);
-        actor.control = self.control;
+        let waits = self.destination.is_some_and(|v| v.flags & WAIT_BRIDGE != 0);
+        actor.control = if waits && self.control != 6 {
+            CONTROL_BRIDGE
+        } else {
+            self.control
+        };
         actor.queued_states = self.queue.iter().map(|q| (q.state, q.flags)).collect();
         actor.operations.retain(|op| op.driver == -1);
         for &(state, bridge) in &self.callbacks {
