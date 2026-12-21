@@ -59,10 +59,32 @@ struct Entry {
 }
 
 /// Per-instance state shared with the animation controller until completion.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Default, PartialEq)]
 pub(crate) struct ActiveClip {
     pub mirrored: bool,
     pub mask: Option<Tgi>,
+    pub end: ClipEnd,
+}
+
+/// Set once a clip has played to its end. It outlives the clip and tells an
+/// end from a clip that was stopped or replaced on the way.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ClipEnd(Arc<std::sync::atomic::AtomicBool>);
+
+impl ClipEnd {
+    pub fn mark(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn reached(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+impl PartialEq for ClipEnd {
+    fn eq(&self, other: &Self) -> bool {
+        self.reached() == other.reached()
+    }
 }
 
 #[cfg(any(native_stubs, test))]
@@ -130,7 +152,7 @@ impl SavedDriver {
             }
         }
         Ok(Self {
-            actors: BTreeMap::new(),
+            actors: request::unscheduled(&saved),
             walkers: saved.actors.iter().map(|a| a.name).collect(),
             selected_actor: saved.selected_actor,
             owned_props: saved

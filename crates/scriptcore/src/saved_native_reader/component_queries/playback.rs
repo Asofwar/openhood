@@ -196,6 +196,9 @@ impl Actor {
     }
 }
 
+/// The original takes a clip as ended for its driver this many seconds early.
+const CLIP_END: f32 = 16. / 30.;
+
 /// No current actor means the priority is holding its last pose. A yielding
 /// request replaces the one pending successor, leaving the current pose intact.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -490,6 +493,9 @@ impl AnimationTracks {
             if let Some(current) = &mut track.current {
                 if current.expired() {
                     self.playback.finished += current.finish();
+                    if let Some(ticket) = &track.sacs {
+                        ticket.end.mark();
+                    }
                     track.sacs = None;
                     track.current = None;
                 }
@@ -522,6 +528,13 @@ impl AnimationTracks {
                     }
                 }
                 actor.seconds += delta;
+                if let Some(ticket) = track
+                    .sacs
+                    .as_ref()
+                    .filter(|_| end - actor.seconds < CLIP_END)
+                {
+                    ticket.end.mark();
+                }
                 // Crossing the endpoint sends completion during this update.
                 // Landing on it exactly leaves completion for the next one.
                 if actor.seconds > end {

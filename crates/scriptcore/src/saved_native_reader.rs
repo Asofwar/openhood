@@ -1785,6 +1785,7 @@ pub(crate) fn load_object(handle: u32, ordinal: i32) -> u32 {
         let handle = (tag << 24) | slot;
         reader.object_handles.insert(handle, ordinal);
         *reader.resolved.entry(type_id).or_default() += 1;
+        sacs::schedule_restored(reader, handle);
         return handle;
     }
     let count = reader.unresolved.unrestored.entry(type_id).or_default();

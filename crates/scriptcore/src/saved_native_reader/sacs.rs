@@ -267,6 +267,13 @@ fn schedule(reader: &mut Reader, handle: u32) {
     }
 }
 
+/// Puts a restored driver on the frame list if it has work of its own.
+pub(super) fn schedule_restored(reader: &mut Reader, handle: u32) {
+    if driver(reader, handle).is_some_and(|item| item.needs_update()) {
+        schedule(reader, handle);
+    }
+}
+
 pub(super) fn commit(reader: &mut Reader, frame: &mut Frame, origin: &Origin) {
     #[cfg(native_stubs)]
     trace_enter_releases(frame, origin);

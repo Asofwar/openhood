@@ -271,11 +271,9 @@ fn a_released_driver_whose_transition_is_refused_does_not_stay() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn a_restored_driver_goes_on_after_its_last_handle_is_closed() -> Result<()> {
+/// A driver on `HOST` saved on the way from state 1 to state 3.
+fn saved_on_the_way(flags: u32) -> Result<SavedDriver> {
     use oh_formats::save_native::sacs::{Actor, Track};
-    world!(world);
-    // Saved on the way from state 1 to state 3.
     let actor = Actor {
         name: SOURCE,
         version: 0,
@@ -283,7 +281,7 @@ fn a_restored_driver_goes_on_after_its_last_handle_is_closed() -> Result<()> {
         extra_options: vec![],
         extension: None,
         states: [1, 1, 0, 3, 1, 2],
-        flags: LEAVE,
+        flags,
         control: 0,
         queued_states: vec![],
         operations: vec![],
@@ -294,7 +292,7 @@ fn a_restored_driver_goes_on_after_its_last_handle_is_closed() -> Result<()> {
             counter: 0,
         },
     };
-    let saved = SavedDriver::new(
+    SavedDriver::new(
         Driver {
             graph: key(2),
             priority: Some(-2),
@@ -307,7 +305,28 @@ fn a_restored_driver_goes_on_after_its_last_handle_is_closed() -> Result<()> {
             text_parameters: vec![],
         },
         graph_with_exit(),
-    )?;
+    )
+}
+
+#[test]
+fn a_role_an_older_build_saved_in_its_bridge_wait_goes_on_once_loaded() -> Result<()> {
+    world!(world);
+    let saved = saved_on_the_way(LEAVE | 0x20)?;
+    close(acquire_on_host());
+    active(|reader| {
+        reader.payloads[0] = Some(SavedPayload::Driver(Box::new(saved)));
+        reader.sacs_drivers.insert(HOST, vec![0]);
+    });
+    reader::load_object(world.handle(), 0);
+    sacs::update_sacs();
+    assert_eq!(playing(), clip(2).instance);
+    Ok(())
+}
+
+#[test]
+fn a_restored_driver_goes_on_after_its_last_handle_is_closed() -> Result<()> {
+    world!(world);
+    let saved = saved_on_the_way(LEAVE)?;
     close(acquire_on_host());
     active(|reader| {
         reader.payloads[0] = Some(SavedPayload::Driver(Box::new(saved)));

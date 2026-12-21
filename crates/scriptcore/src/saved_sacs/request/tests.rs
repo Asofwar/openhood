@@ -1692,8 +1692,17 @@ fn step(driver: &mut SavedDriver, out: &mut Frame) -> Vec<(u32, u32)> {
     events(out)
 }
 
+/// Plays every clip in `out` to its end.
+fn finish(out: &mut Frame) {
+    for change in out.changes.drain(..) {
+        if let TrackChange::Play { ticket, .. } = change {
+            ticket.end.mark();
+        }
+    }
+}
+
 #[test]
-fn a_clip_that_ends_during_a_bridge_wait_reports_its_end_once() {
+fn the_end_of_the_clip_ends_a_bridge_wait_and_is_reported_once() {
     let (mut driver, mut out) = playing_in_the_first_state(3);
     step(&mut driver, &mut out);
     assert_eq!(driver.request(22, 3, NORMAL | WAIT_BRIDGE, &mut out), 0);
@@ -1701,14 +1710,77 @@ fn a_clip_that_ends_during_a_bridge_wait_reports_its_end_once() {
     // The clip still runs: the wait has no heartbeat, but the frame looks.
     assert!(driver.needs_update());
     assert_eq!(step(&mut driver, &mut out), []);
-    out.changes.clear();
-    assert_eq!(step(&mut driver, &mut out), [(7, 2), (5, 22)]);
-    assert!(!driver.needs_update());
-    assert_eq!(step(&mut driver, &mut out), []);
+    finish(&mut out);
+    let ended = step(&mut driver, &mut out);
+    assert_eq!(ended[..2], [(7, 2), (5, 22)]);
+    assert!(!ended[2..].contains(&(5, 22)));
+    assert_eq!(driver.actors[&22].current, 2);
+    // The next completion belongs to the state the role arrives in.
+    assert_eq!(step(&mut driver, &mut out)[0], (3, 3));
+    assert_eq!(driver.actors[&22].current, 3);
+}
+
+#[test]
+fn a_bridge_wait_outlives_a_clip_that_is_cut_short_or_that_no_request_waits_for() {
+    for (flags, ends) in [(NORMAL, false), (0, true)] {
+        let (mut driver, mut out) = playing_in_the_first_state(3);
+        step(&mut driver, &mut out);
+        assert_eq!(driver.request(22, 3, flags | WAIT_BRIDGE, &mut out), 0);
+        events(&mut out);
+        if ends {
+            finish(&mut out);
+        }
+        out.changes.clear();
+        assert_eq!(step(&mut driver, &mut out), [(7, 2), (5, 22)]);
+        assert!(!driver.needs_update());
+        assert_eq!(step(&mut driver, &mut out), []);
+        assert_eq!(driver.actors[&22].current, 1);
+        assert!(driver.resume_bridge(22));
+        step(&mut driver, &mut out);
+        assert_eq!(driver.actors[&22].current, 2);
+    }
+}
+
+#[test]
+fn a_clip_that_ended_before_the_request_does_not_end_its_bridge_wait() {
+    let ticket = ActiveClip::default();
+    ticket.end.mark();
+    let mut driver = fixture();
+    driver.actors.insert(
+        22,
+        Playback {
+            current: 1,
+            // The answer to an earlier wait let the role go on before the end.
+            tracks: [((801, 0), std::sync::Weak::new())].into(),
+            holders: [((801, 0), ticket.end.clone())].into(),
+            ..Playback::default()
+        },
+    );
+    let mut out = Frame::default();
+    assert_eq!(driver.request(22, 3, NORMAL | WAIT_BRIDGE, &mut out), 0);
+    assert!(driver.advance(&mut out, |_| true, || 0.));
     assert_eq!(driver.actors[&22].current, 1);
     assert!(driver.resume_bridge(22));
-    step(&mut driver, &mut out);
-    assert_eq!(driver.actors[&22].current, 2);
+}
+
+#[test]
+#[cfg(native_stubs)]
+fn a_pause_ends_a_bridge_wait() {
+    let mut driver = fixture();
+    let mut out = Frame::default();
+    assert_eq!(driver.request(22, 3, NORMAL | WAIT_BRIDGE, &mut out), 0);
+    assert!(!driver.needs_update());
+    assert!(driver.set_paused(22, true));
+    assert!(!driver.needs_update());
+    // A save in between changes nothing.
+    let saved = driver.persisted(|_| None).unwrap();
+    let mut restored = SavedDriver::new(saved, Arc::clone(&driver.graph)).unwrap();
+    for driver in [&mut driver, &mut restored] {
+        assert!(driver.set_paused(22, false));
+        assert!(driver.needs_update());
+        assert!(driver.advance(&mut out, |_| true, || 0.));
+        assert_eq!(driver.actors[&22].current, 2);
+    }
 }
 
 #[test]
@@ -1745,14 +1817,26 @@ fn leaves_without_the_answer(graph_flags: u32, leader: u32, nodes: Vec<Action>) 
     events(&mut out);
     let entered = step(&mut driver, &mut out);
     assert!(!out.changes.is_empty());
-    let went_on = driver.needs_update();
+    let went_on = !driver.actors[&22]
+        .destination
+        .is_some_and(|r| r.flags & WAIT_BRIDGE != 0);
+    // A clip on the role itself still ends the wait together with itself.
+    let own = out
+        .changes
+        .iter()
+        .any(|change| matches!(change, TrackChange::Play { object: 801, .. }));
     // The bridge holds the role, not the clip: the entry is complete at once.
     let id = if leader == 0 { 22 } else { 0 };
     assert_eq!(entered.contains(&(5, id)), !went_on, "{entered:?}");
-    out.changes.clear();
-    step(&mut driver, &mut out);
-    assert_eq!(driver.actors[&22].current, if went_on { 2 } else { 1 });
-    if !went_on {
+    finish(&mut out);
+    let ended = step(&mut driver, &mut out);
+    assert_eq!(ended.contains(&(5, id)), went_on, "{ended:?}");
+    assert_eq!(
+        driver.actors[&22].current,
+        if went_on || own { 2 } else { 1 }
+    );
+    if !went_on && !own {
+        assert!(!driver.needs_update());
         assert!(driver.resume_bridge(22));
         step(&mut driver, &mut out);
         assert_eq!(driver.actors[&22].current, 2);
@@ -1848,10 +1932,7 @@ fn a_clip_that_only_waits_for_its_end_does_not_hide_a_silent_wait() {
     let mut driver = fixture();
     subscribe(&mut driver);
     driver.update_event_filter(0, 8, 3, 0);
-    let ticket = Arc::new(ActiveClip {
-        mirrored: false,
-        mask: None,
-    });
+    let ticket = Arc::new(ActiveClip::default());
     driver.actors.insert(
         22,
         Playback {
@@ -1877,7 +1958,7 @@ fn restored_with_a_bridge_flag(control: u32) -> SavedDriver {
     saved.actors[0].states = [1, 1, 0, 3, 3, 2];
     saved.actors[0].flags = NORMAL | WAIT_BRIDGE;
     saved.actors[0].control = control;
-    driver
+    SavedDriver::new(saved.clone(), Arc::clone(&driver.graph)).unwrap()
 }
 
 #[test]
@@ -1902,6 +1983,19 @@ fn a_restored_role_waits_for_a_bridge_only_by_its_control_word() {
 }
 
 #[test]
+fn a_role_that_an_older_build_saved_in_its_bridge_wait_goes_on_by_itself() {
+    let mut driver = restored_with_a_bridge_flag(0);
+    let mut out = Frame::default();
+    assert!(driver.needs_update());
+    assert!(driver.advance(&mut out, |_| true, || 0.));
+    assert_eq!(driver.actors[&22].current, 2);
+    for control in [5, 6] {
+        assert!(!restored_with_a_bridge_flag(control).needs_update());
+    }
+}
+
+#[test]
+#[cfg(native_stubs)]
 fn a_bridge_wait_survives_a_save_and_its_answer_does_too() {
     let mut driver = fixture();
     let mut out = Frame::default();
