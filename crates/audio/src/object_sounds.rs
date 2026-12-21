@@ -299,24 +299,37 @@ enum Pool {
 
 /// Free IDs of the three pools. Each is served in order, and a returned ID
 /// goes to the end of its pool.
-struct IdPools([VecDeque<u32>; 3]);
+struct IdPools {
+    free: [VecDeque<u32>; 3],
+    /// Script IDs of stopped sound arrays, given out only when no other
+    /// script ID is free: a script can stop an array again much later, and
+    /// that must not reach another array.
+    retired: VecDeque<u32>,
+}
 
 impl IdPools {
     fn new() -> Self {
-        Self(std::array::from_fn(|pool| {
-            let first = pool as u32 * POOL_IDS + 1;
-            (first..first + POOL_IDS).collect()
-        }))
+        Self {
+            free: std::array::from_fn(|pool| {
+                let first = pool as u32 * POOL_IDS + 1;
+                (first..first + POOL_IDS).collect()
+            }),
+            retired: VecDeque::new(),
+        }
     }
 
     fn take(&mut self, pool: Pool) -> Option<u32> {
-        self.0[pool as usize].pop_front()
+        let id = self.free[pool as usize].pop_front();
+        match pool {
+            Pool::Script => id.or_else(|| self.retired.pop_front()),
+            Pool::Object | Pool::Internal => id,
+        }
     }
 
     /// Return an ID to its pool. Swarm effects number their voices above
     /// the pools; those IDs are not reused.
     fn put(&mut self, handle: u32) {
-        if let Some(pool) = self.0.get_mut(((handle - 1) / POOL_IDS) as usize) {
+        if let Some(pool) = self.free.get_mut(((handle - 1) / POOL_IDS) as usize) {
             pool.push_back(handle);
         }
     }
@@ -474,16 +487,17 @@ impl ObjectSounds {
         handle
     }
 
-    /// Drop an ownerless sound that never started and return its ID,
-    /// without a completion.
-    pub fn release_reserved(&mut self, handle: u32) -> bool {
+    /// Drop the reserved sound that holds a script sound array's ID,
+    /// without a completion. The ID is given out again only when no other
+    /// script ID is free.
+    pub fn release_array(&mut self, handle: u32) -> bool {
         let Some(index) = self.sounds.iter().position(|s| {
             s.handle == handle && s.owner.is_none() && matches!(s.state, State::Reserved)
         }) else {
             return false;
         };
         self.sounds.remove(index);
-        self.ids.put(handle);
+        self.ids.retired.push_back(handle);
         true
     }
 

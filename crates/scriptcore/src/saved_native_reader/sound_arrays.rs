@@ -85,8 +85,9 @@ pub(super) fn forget_finished(arrays: &mut SoundArrays, finished: &[(u32, Option
 }
 
 /// `Audio_StopSoundArrayImpl`: stop every child and release the ID. The
-/// original stops the array but never returns its ID to the pool; OpenHood
-/// does, so that a long session cannot run out of script sound IDs.
+/// original stops the array but never returns its ID to the pool. OpenHood
+/// gives it out again once no other script sound ID is free, so that a long
+/// session cannot run out of them.
 pub(crate) fn stop(id: u32) -> i8 {
     if let Ok(mut readers) = READERS.lock() {
         if let Some(reader) = readers.active.as_mut() {
@@ -95,7 +96,7 @@ pub(crate) fn stop(id: u32) -> i8 {
                 for (_, voice) in array.voices {
                     reader.sounds.stop_handle(voice);
                 }
-                reader.sounds.release_reserved(id);
+                reader.sounds.release_array(id);
             }
         }
     }

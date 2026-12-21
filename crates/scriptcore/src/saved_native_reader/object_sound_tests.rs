@@ -513,7 +513,7 @@ fn an_ended_array_child_does_not_take_a_later_sound_with_its_id_along() -> Resul
         reader.sounds.advance_frames(100);
         assert!(take_finished_sounds(reader).contains(&(child, None)));
         // Every other ID is given out once, then the child's again.
-        while reader.sounds.reserve_internal("later", None) != child {}
+        assert!((0..1000).any(|_| reader.sounds.reserve_internal("later", None) == child));
     });
     assert_eq!(sound_arrays::stop(array), 1);
     update(|reader| assert!(reader.sounds.is_active(child)));

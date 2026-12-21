@@ -1279,3 +1279,18 @@ fn a_stop_ends_a_voice_that_waits_for_the_listener() {
     assert!(!sounds.is_active(id));
     assert_eq!(sounds.take_finished(), [(id, None)]);
 }
+
+#[test]
+fn the_id_of_a_stopped_array_is_given_out_only_when_no_other_is_free() {
+    let mut sounds = ObjectSounds::default();
+    let array = sounds.reserve_global("array");
+    assert!(sounds.release_array(array));
+    for id in array + 1..=2000 {
+        assert_eq!(sounds.reserve_global("script"), id);
+    }
+    // An ID returned later still goes first.
+    assert!(sounds.complete(1500));
+    assert_eq!(sounds.reserve_global("script"), 1500);
+    assert_eq!(sounds.reserve_global("script"), array);
+    assert_eq!(sounds.reserve_global("full"), 0);
+}
