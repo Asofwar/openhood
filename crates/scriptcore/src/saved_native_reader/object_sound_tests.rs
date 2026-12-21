@@ -243,13 +243,13 @@ fn an_unplayable_event_keeps_its_id_and_completes_without_a_refusal() -> Result<
     });
     // An object sound and a script sound of an unknown event.
     assert_eq!(start_object_sound(OWNER, "no_such_event", 1, START), 1);
-    assert_eq!(start_sound("no_such_event"), 2);
-    assert_eq!(start_sound_at_position("no_such_event", [1., 2., 3.]), 3);
+    assert_eq!(start_sound("no_such_event"), 1001);
+    assert_eq!(start_sound_at_position("no_such_event", [1., 2., 3.]), 1002);
     update(|reader| {
         reader.sounds.process_completions();
         assert_eq!(
             reader.sounds.take_finished(),
-            [(1, Some(OWNER)), (2, None), (3, None)]
+            [(1, Some(OWNER)), (1001, None), (1002, None)]
         );
     });
     assert!(can_post_load(mounted.handle()));
@@ -273,7 +273,7 @@ fn a_positional_event_started_without_a_position_completes_without_a_voice() -> 
     });
     let sting = start_sound("sting");
     let flat = start_sound("flat");
-    assert_eq!((sting, flat), (1, 2));
+    assert_eq!((sting, flat), (1001, 1002));
     update(|reader| {
         reader.sounds.process_completions();
         // Only the positional event ended; the flat one is playing.
@@ -321,11 +321,11 @@ fn a_created_sound_that_cannot_play_ends_only_when_started_by_id() -> Result<()>
         assert_eq!(reader.sounds.take_finished(), ids.map(|id| (id, None)));
         assert!(ids.iter().all(|&id| !reader.sounds.is_active(id)));
     });
-    // A second start of the same ID does nothing.
+    // The ID has no sound any more, so a second start ends the same way.
     assert_eq!(start_sound_by_id(ids[0]), 1);
     update(|reader| {
         reader.sounds.process_completions();
-        assert!(reader.sounds.take_finished().is_empty());
+        assert_eq!(reader.sounds.take_finished(), [(ids[0], None)]);
     });
     assert!(can_post_load(mounted.handle()));
     Ok(())
@@ -340,8 +340,8 @@ fn a_refused_script_sound_is_counted_and_names_its_check() -> Result<()> {
             .sound_sources
             .insert("odd".into(), Source::Unsupported("no_samples"));
     });
-    assert_eq!(start_sound("odd"), 1);
-    assert_eq!(create_sound("odd"), 2);
+    assert_eq!(start_sound("odd"), 1001);
+    assert_eq!(create_sound("odd"), 1002);
     assert!(!can_post_load(mounted.handle()));
     update(|reader| {
         assert_eq!(reader.unimplemented.get("Audio_StartSoundImpl"), Some(&1));
@@ -391,4 +391,185 @@ fn a_refused_request_names_the_check_and_its_arguments() {
         "AUDIO_FAIL entry=Audio_StartObjectSoundImpl check=unreadable_event \
          object=000000000000002A target=0000000000000007 name=\"shot\" flags=0 event=\"shot_b\""
     );
+}
+
+fn finished() -> Vec<(u32, Option<u64>)> {
+    let mut ended = Vec::new();
+    update(|reader| {
+        reader.sounds.process_completions();
+        ended = reader.sounds.take_finished();
+    });
+    ended
+}
+
+fn insert_silent(event: &str) {
+    update(|reader| {
+        reader.sound_sources.insert(
+            event.into(),
+            Source::Resident(crate::object_audio::Resident::silent(None)),
+        );
+    });
+}
+
+#[test]
+fn stopping_a_failed_create_leaves_its_id_to_a_later_start() -> Result<()> {
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let mounted = mount()?;
+    update(|reader| {
+        reader
+            .sound_sources
+            .insert("no_such_event".into(), Source::Unplayable);
+    });
+    let id = create_sound("no_such_event");
+    assert_eq!(stop_sound(id), 1);
+    assert!(finished().is_empty());
+    assert_eq!(start_sound_by_id(id), 1);
+    assert_eq!(finished(), [(id, None)]);
+    assert!(can_post_load(mounted.handle()));
+    Ok(())
+}
+
+#[test]
+fn stopping_a_created_sound_completes_it_and_returns_its_id() -> Result<()> {
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let mounted = mount()?;
+    insert_silent("flat");
+    // More sounds than the pool has IDs.
+    for _ in 0..1001 {
+        let id = create_sound("flat");
+        assert_ne!(id, 0);
+        assert_eq!(stop_sound(id), 1);
+        assert_eq!(finished(), [(id, None)]);
+    }
+    update(|reader| assert!(reader.created_sounds.is_empty()));
+    assert!(can_post_load(mounted.handle()));
+    Ok(())
+}
+
+#[test]
+fn starting_an_id_without_a_sound_reports_its_end() -> Result<()> {
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let mounted = mount()?;
+    assert_eq!(start_sound_by_id(1500), 1);
+    assert_eq!(finished(), [(1500, None)]);
+    // The report returns no ID to the pool: the next ones stay in order.
+    insert_silent("flat");
+    assert_eq!(create_sound("flat"), 1001);
+    assert!(can_post_load(mounted.handle()));
+    Ok(())
+}
+
+#[test]
+fn starting_the_id_of_a_live_sound_again_is_a_named_refusal() -> Result<()> {
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let mounted = mount()?;
+    let mut id = 0;
+    update(|reader| id = reader.sounds.reserve_global("live"));
+    assert_eq!(start_sound_by_id(id), 1);
+    assert!(finished().is_empty());
+    assert!(!can_post_load(mounted.handle()));
+    update(|reader| {
+        assert_eq!(
+            reader.unimplemented.get("Audio_StartSoundByIdImpl"),
+            Some(&1)
+        );
+    });
+    drop(mounted);
+    Ok(())
+}
+
+#[test]
+fn a_stopped_sound_array_returns_its_id_without_a_completion() -> Result<()> {
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let mounted = mount()?;
+    // No child of this array finds its object, so only the array has an ID.
+    let first = sound_arrays::start("song", "flat", &[7]);
+    assert_eq!(first, 1001);
+    // An array is no sound: a sound stop with its ID leaves it alone.
+    assert_eq!(stop_sound(first), 1);
+    update(|reader| assert!(reader.sounds.is_active(first)));
+    assert_eq!(sound_arrays::stop(first), 1);
+    for _ in 0..1000 {
+        let id = sound_arrays::start("song", "flat", &[7]);
+        assert_ne!(id, 0);
+        assert_eq!(sound_arrays::stop(id), 1);
+    }
+    assert!(finished().is_empty());
+    assert!(can_post_load(mounted.handle()));
+    Ok(())
+}
+
+#[test]
+fn an_ended_array_child_does_not_take_a_later_sound_with_its_id_along() -> Result<()> {
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let mounted = mount()?;
+    insert_silent("flat");
+    let array = sound_arrays::start("song", "flat", &[OWNER]);
+    let mut child = 0;
+    update(|reader| {
+        // The array's only child has the first internal ID; it ends here.
+        child = reader.sounds.reserve_internal("next", None) - 1;
+        assert!(reader.sounds.is_active(child));
+        reader.sounds.advance_frames(100);
+        assert!(take_finished_sounds(reader).contains(&(child, None)));
+        // Every other ID is given out once, then the child's again.
+        assert!((0..1000).any(|_| reader.sounds.reserve_internal("later", None) == child));
+    });
+    assert_eq!(sound_arrays::stop(array), 1);
+    update(|reader| assert!(reader.sounds.is_active(child)));
+    assert!(can_post_load(mounted.handle()));
+    Ok(())
+}
+
+/// An object in the scene whose looped event has ended by itself.
+fn owner_of_an_ended_loop() -> Result<(u64, u32)> {
+    let owner = create_model(false, true)?;
+    update(|reader| {
+        reader
+            .sound_sources
+            .insert("loop".into(), Source::QualityRejected);
+    });
+    add_object_to_scene(owner);
+    let id = start_object_sound(owner, "loop", 1, START);
+    assert_eq!(finished(), [(id, Some(owner))]);
+    Ok((owner, id))
+}
+
+#[test]
+fn an_ended_loop_stopped_in_the_scene_is_dropped_when_its_object_returns() -> Result<()> {
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let mounted = mount()?;
+    let (owner, id) = owner_of_an_ended_loop()?;
+    stop_object_sound(owner, Some(id));
+    assert!(finished().is_empty());
+    remove_object_from_manager(owner);
+    add_object_to_scene(owner);
+    assert!(finished().is_empty());
+    assert!(can_post_load(mounted.handle()));
+    // None of the object's eight places is taken any more.
+    for _ in 0..8 {
+        assert_ne!(start_object_sound(owner, "loop", 1, START), 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_stop_outside_the_scene_completes_an_ended_loop_and_drops_it() -> Result<()> {
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let mounted = mount()?;
+    // By its ID, and with every sound of the object.
+    for all in [false, true] {
+        let (owner, id) = owner_of_an_ended_loop()?;
+        remove_object_from_manager(owner);
+        stop_object_sound(owner, (!all).then_some(id));
+        assert_eq!(finished(), [(id, Some(owner))]);
+        add_object_to_scene(owner);
+        assert!(finished().is_empty());
+        for _ in 0..8 {
+            assert_ne!(start_object_sound(owner, "loop", 1, START), 0);
+        }
+        finished();
+    }
+    assert!(can_post_load(mounted.handle()));
+    Ok(())
 }

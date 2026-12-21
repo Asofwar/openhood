@@ -8,7 +8,8 @@ use crate::{
     Clip, OutputMode, Pan2D1, ResidentPcm, ResponseCurve, Spatial,
 };
 
-const MIXER_HANDLES: u32 = 1000;
+/// How many IDs each pool holds.
+const POOL_IDS: u32 = 1000;
 const OWNER_LIMIT: usize = 8;
 /// Output frames a positional voice that is out of range waits for the
 /// listener before it fails: five seconds.
@@ -276,15 +277,61 @@ enum State {
 }
 
 impl Sound {
-    /// Object sounds and positioned script sounds take their IDs from the
-    /// global pool; Swarm effects number their own voices above it.
-    fn pooled(&self) -> bool {
-        self.owner.is_some() || self.handle <= MIXER_HANDLES
-    }
-
     fn finish(&mut self) -> bool {
         self.state = State::Finished;
         self.retain_on_finish && !self.event.is_empty()
+    }
+}
+
+/// Whose sounds an ID pool numbers. The pools are consecutive ranges, so
+/// an ID names its pool.
+#[derive(Clone, Copy)]
+enum Pool {
+    /// Sounds of an object's audio component and of the world's ambient
+    /// layers: 1-1000.
+    Object,
+    /// Sounds the scripts start without an owner: 1001-2000.
+    Script,
+    /// Children of the script sound arrays, whose IDs no script sees:
+    /// 2001-3000.
+    Internal,
+}
+
+/// Free IDs of the three pools. Each is served in order, and a returned ID
+/// goes to the end of its pool.
+struct IdPools {
+    free: [VecDeque<u32>; 3],
+    /// Script IDs of stopped sound arrays, given out only when no other
+    /// script ID is free: a script can stop an array again much later, and
+    /// that must not reach another array.
+    retired: VecDeque<u32>,
+}
+
+impl IdPools {
+    fn new() -> Self {
+        Self {
+            free: std::array::from_fn(|pool| {
+                let first = pool as u32 * POOL_IDS + 1;
+                (first..first + POOL_IDS).collect()
+            }),
+            retired: VecDeque::new(),
+        }
+    }
+
+    fn take(&mut self, pool: Pool) -> Option<u32> {
+        let id = self.free[pool as usize].pop_front();
+        match pool {
+            Pool::Script => id.or_else(|| self.retired.pop_front()),
+            Pool::Object | Pool::Internal => id,
+        }
+    }
+
+    /// Return an ID to its pool. Swarm effects number their voices above
+    /// the pools; those IDs are not reused.
+    fn put(&mut self, handle: u32) {
+        if let Some(pool) = self.free.get_mut(((handle - 1) / POOL_IDS) as usize) {
+            pool.push_back(handle);
+        }
     }
 }
 
@@ -292,7 +339,7 @@ impl Sound {
 pub struct ObjectSounds {
     /// Suppresses only this mixer's output. Sources and completions keep time.
     output_muted: bool,
-    free: VecDeque<u32>,
+    ids: IdPools,
     next_effect: u32,
     completions: VecDeque<u32>,
     /// Mix groups by name hash.
@@ -326,8 +373,8 @@ impl Default for ObjectSounds {
     fn default() -> Self {
         Self {
             output_muted: false,
-            free: (1..=MIXER_HANDLES).collect(),
-            next_effect: MIXER_HANDLES + 1,
+            ids: IdPools::new(),
+            next_effect: 3 * POOL_IDS + 1,
             completions: VecDeque::new(),
             groups: HashMap::new(),
             finished: Vec::new(),
@@ -362,12 +409,56 @@ impl ObjectSounds {
         {
             return 0;
         }
-        let Some(handle) = self.free.pop_front() else {
+        self.reserve_in(Pool::Object, Some(owner), name, None, retain_on_finish)
+    }
+
+    /// Reserve a script sound's ID for a sound placed at a point
+    /// (`Audio_StartSoundAtPositionImpl`), outside any object's limit.
+    pub fn reserve_positioned(&mut self, name: &str, position: [f32; 3]) -> u32 {
+        self.reserve_ownerless(Pool::Script, name, Some(position))
+    }
+
+    /// Reserve a script sound's ID for a sound without owner or position.
+    pub fn reserve_global(&mut self, name: &str) -> u32 {
+        self.reserve_ownerless(Pool::Script, name, None)
+    }
+
+    /// Reserve an ID for a world ambient layer's voice, at a point or
+    /// without one. It plays like a sound from [`Self::reserve_positioned`]
+    /// or [`Self::reserve_global`], but shares the pool of object sounds.
+    pub fn reserve_ambient(&mut self, name: &str, position: Option<[f32; 3]>) -> u32 {
+        self.reserve_ownerless(Pool::Object, name, position)
+    }
+
+    /// Reserve an ID for a sound array child's voice, at a point or without
+    /// one. It plays like a sound from [`Self::reserve_positioned`] or
+    /// [`Self::reserve_global`].
+    pub fn reserve_internal(&mut self, name: &str, position: Option<[f32; 3]>) -> u32 {
+        self.reserve_ownerless(Pool::Internal, name, position)
+    }
+
+    fn reserve_ownerless(&mut self, pool: Pool, name: &str, position: Option<[f32; 3]>) -> u32 {
+        if !position.iter().flatten().all(|x| x.is_finite()) {
+            return 0;
+        }
+        self.reserve_in(pool, None, name, position, false)
+    }
+
+    /// Zero when the pool is exhausted.
+    fn reserve_in(
+        &mut self,
+        pool: Pool,
+        owner: Option<u64>,
+        name: &str,
+        position: Option<[f32; 3]>,
+        retain_on_finish: bool,
+    ) -> u32 {
+        let Some(handle) = self.ids.take(pool) else {
             return 0;
         };
         self.sounds.push(Sound {
-            owner: Some(owner),
-            effect_position: None,
+            owner,
+            effect_position: position,
             spatial: None,
             gains: RampedGains::default(),
             filters: Default::default(),
@@ -396,81 +487,24 @@ impl ObjectSounds {
         handle
     }
 
-    /// Reserve a global ID for a script sound placed at a point
-    /// (`Audio_StartSoundAtPositionImpl`), outside any object's limit.
-    pub fn reserve_positioned(&mut self, name: &str, position: [f32; 3]) -> u32 {
-        if !position.iter().all(|x| x.is_finite()) {
-            return 0;
-        }
-        let Some(handle) = self.free.pop_front() else {
-            return 0;
+    /// Drop the reserved sound that holds a script sound array's ID,
+    /// without a completion. The ID is given out again only when no other
+    /// script ID is free.
+    pub fn release_array(&mut self, handle: u32) -> bool {
+        let Some(index) = self.sounds.iter().position(|s| {
+            s.handle == handle && s.owner.is_none() && matches!(s.state, State::Reserved)
+        }) else {
+            return false;
         };
-        self.sounds.push(Sound {
-            owner: None,
-            effect_position: Some(position),
-            spatial: None,
-            gains: RampedGains::default(),
-            filters: Default::default(),
-            handle,
-            event: name.into(),
-            retain_on_finish: false,
-            state: State::Reserved,
-            polyphony: None,
-            priority: 0.,
-            age: 0,
-            gain: 0.,
-            started: 0,
-            parent: None,
-            playlist: false,
-            paused: false,
-            primitives: Vec::new(),
-            early_fade: None,
-            envelope: Envelope::default(),
-            stopping: false,
-            mix: Mix::default(),
-            effect_settings: None,
-            effects: Effects::default(),
-            event_pitch: 1.,
-            shift: None,
-        });
-        handle
+        self.sounds.remove(index);
+        self.ids.retired.push_back(handle);
+        true
     }
 
-    /// Reserve a global ID for a sound without owner or position, such as a
-    /// world ambient layer's voice.
-    pub fn reserve_global(&mut self, name: &str) -> u32 {
-        let Some(handle) = self.free.pop_front() else {
-            return 0;
-        };
-        self.sounds.push(Sound {
-            owner: None,
-            effect_position: None,
-            spatial: None,
-            gains: RampedGains::default(),
-            filters: Default::default(),
-            handle,
-            event: name.into(),
-            retain_on_finish: false,
-            state: State::Reserved,
-            polyphony: None,
-            priority: 0.,
-            age: 0,
-            gain: 0.,
-            started: 0,
-            parent: None,
-            playlist: false,
-            paused: false,
-            primitives: Vec::new(),
-            early_fade: None,
-            envelope: Envelope::default(),
-            stopping: false,
-            mix: Mix::default(),
-            effect_settings: None,
-            effects: Effects::default(),
-            event_pitch: 1.,
-            shift: None,
-        });
-        handle
+    /// Report the end of a start that found no sound under its ID. No ID
+    /// is returned to a pool.
+    pub fn report_missing(&mut self, handle: u32) {
+        self.finished.push((handle, None));
     }
 
     /// Start a resident voice without position on a handle from
@@ -525,7 +559,7 @@ impl ObjectSounds {
             return None;
         }
         // Swarm sends its component identity directly to the audio system.
-        // Its instances do not reserve IDs from the object component pool.
+        // Its instances do not reserve IDs from the pools.
         let handle = self.next_effect;
         self.next_effect = handle.checked_add(1)?;
         let mut voice = Voice::resident(clip, gain);
@@ -1103,7 +1137,17 @@ impl ObjectSounds {
 
     /// Queue retained events on the component's transition back to active.
     /// The caller resolves each pending event again using its original ID.
+    /// An event stopped after its voice had ended has no name any more; its
+    /// record is dropped and its ID returned.
     pub fn reactivate(&mut self, owner: u64) {
+        self.sounds.retain(|s| {
+            let stopped =
+                s.owner == Some(owner) && s.event.is_empty() && matches!(s.state, State::Finished);
+            if stopped {
+                self.ids.put(s.handle);
+            }
+            !stopped
+        });
         for sound in &mut self.sounds {
             if sound.owner == Some(owner)
                 && sound.retain_on_finish
@@ -1188,8 +1232,9 @@ impl ObjectSounds {
         };
         self.completions.retain(|&pending| pending != handle);
         self.finished.push((handle, self.sounds[index].owner));
-        if !self.sounds[index].finish() && self.sounds.remove(index).pooled() {
-            self.free.push_back(handle);
+        if !self.sounds[index].finish() {
+            self.sounds.remove(index);
+            self.ids.put(handle);
         }
         true
     }
@@ -1233,24 +1278,32 @@ impl ObjectSounds {
     }
 
     /// Stop at once; a group voice passes to the latest joined instance.
+    /// A script sound not started yet and a voice waiting for the listener
+    /// end too; an object's reserved event stays for its component.
     fn stop_now(&mut self, index: usize) {
         self.sounds[index].stopping = false;
         match self.sounds[index].state {
+            State::Reserved if self.sounds[index].owner.is_none() => {
+                self.complete_later(index);
+            }
+            State::Waiting { .. } => self.complete_later(index),
             State::Playing(_) => {
                 if !self.hand_on(index) {
-                    let sound = &mut self.sounds[index];
-                    sound.state = State::CompletionPending;
-                    self.completions.push_back(sound.handle);
+                    self.complete_later(index);
                 }
             }
             State::Joined => {
-                let sound = &mut self.sounds[index];
-                sound.parent = None;
-                sound.state = State::CompletionPending;
-                self.completions.push_back(sound.handle);
+                self.sounds[index].parent = None;
+                self.complete_later(index);
             }
             _ => {}
         }
+    }
+
+    fn complete_later(&mut self, index: usize) {
+        let sound = &mut self.sounds[index];
+        sound.state = State::CompletionPending;
+        self.completions.push_back(sound.handle);
     }
 
     /// Cancel an owner's reserved or playing instance.
@@ -1267,6 +1320,28 @@ impl ObjectSounds {
             return self.complete(handle);
         }
         self.stop_handle(handle)
+    }
+
+    /// Stop one sound, or every sound, of an owner outside the active
+    /// scene. A sound without a voice completes at once and is dropped, even
+    /// when its last voice had already ended.
+    pub fn stop_inactive(&mut self, owner: u64, handle: Option<u32>) {
+        let handles: Vec<u32> = self
+            .sounds
+            .iter()
+            .filter(|s| s.owner == Some(owner) && handle.map_or(true, |h| h == s.handle))
+            .map(|s| s.handle)
+            .collect();
+        for handle in handles {
+            self.stop(owner, handle);
+            if self
+                .sounds
+                .iter()
+                .any(|s| s.handle == handle && matches!(s.state, State::Finished))
+            {
+                self.complete(handle);
+            }
+        }
     }
 
     /// Stop an active owner's voices without clearing the saved event names.
@@ -1346,7 +1421,7 @@ impl ObjectSounds {
             if s.owner != Some(owner) {
                 return true;
             }
-            self.free.push_back(s.handle);
+            self.ids.put(s.handle);
             self.completions.retain(|&pending| pending != s.handle);
             false
         });
@@ -1849,9 +1924,7 @@ impl ObjectSounds {
             if s.finish() {
                 return true;
             }
-            if s.pooled() {
-                self.free.push_back(s.handle);
-            }
+            self.ids.put(s.handle);
             false
         });
         for handle in ended {

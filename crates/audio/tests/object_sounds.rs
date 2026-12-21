@@ -1230,3 +1230,67 @@ fn a_shifted_voice_keeps_its_length() {
     mixer.advance_frames(1);
     assert!(!mixer.is_active(handle));
 }
+
+#[test]
+fn object_and_script_sounds_are_numbered_from_separate_pools() {
+    let mut sounds = ObjectSounds::default();
+    assert_eq!(sounds.reserve(1, "object"), 1);
+    assert_eq!(sounds.reserve_global("script"), 1001);
+    assert_eq!(sounds.reserve_positioned("script", [0.; 3]), 1002);
+    // A full object pool leaves the script pool open, and the reverse.
+    for id in 2..=1000 {
+        assert_eq!(sounds.reserve(u64::from(id), "object"), id);
+    }
+    assert_eq!(sounds.reserve(2000, "full"), 0);
+    for id in 1003..=2000 {
+        assert_eq!(sounds.reserve_global("script"), id);
+    }
+    assert_eq!(sounds.reserve_global("full"), 0);
+    // An ID returns to the end of its own pool.
+    assert!(sounds.complete(7) && sounds.complete(1005));
+    assert_eq!(sounds.reserve_global("reused"), 1005);
+    assert_eq!(sounds.reserve(2000, "reused"), 7);
+}
+
+#[test]
+fn a_stop_ends_a_script_sound_that_has_not_started() {
+    let mut sounds = ObjectSounds::default();
+    let created = sounds.reserve_global("created");
+    let kept = sounds.reserve(1, "inactive");
+    assert!(sounds.stop_handle(created) && sounds.stop_handle(kept));
+    sounds.process_completions();
+    assert_eq!(sounds.take_finished(), [(created, None)]);
+    assert!(!sounds.is_active(created));
+    // An object's reserved event waits for its component instead.
+    assert!(sounds.is_active(kept));
+}
+
+#[test]
+fn a_stop_ends_a_voice_that_waits_for_the_listener() {
+    let mut sounds = ObjectSounds::default();
+    sounds.set_listener([0.; 3], [1., 0., 0.], [0., 0., 1.]);
+    let id = sounds.reserve_positioned("far_loop", [50., 0., 0.]);
+    let spatial = Spatial::new(2., 40., 1., false);
+    assert!(sounds.play_spatial(None, id, constant_loop(), 1., spatial, None));
+    assert!(sounds.stop_handle(id));
+    // The listener comes within range after the stop: nothing starts.
+    sounds.set_listener([45., 0., 0.], [1., 0., 0.], [0., 0., 1.]);
+    sounds.advance_frames(1);
+    assert!(!sounds.is_active(id));
+    assert_eq!(sounds.take_finished(), [(id, None)]);
+}
+
+#[test]
+fn the_id_of_a_stopped_array_is_given_out_only_when_no_other_is_free() {
+    let mut sounds = ObjectSounds::default();
+    let array = sounds.reserve_global("array");
+    assert!(sounds.release_array(array));
+    for id in array + 1..=2000 {
+        assert_eq!(sounds.reserve_global("script"), id);
+    }
+    // An ID returned later still goes first.
+    assert!(sounds.complete(1500));
+    assert_eq!(sounds.reserve_global("script"), 1500);
+    assert_eq!(sounds.reserve_global("script"), array);
+    assert_eq!(sounds.reserve_global("full"), 0);
+}

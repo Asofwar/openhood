@@ -1,6 +1,6 @@
 //! Sound array natives over the active mixer.
 //!
-//! An array's ID is taken from the global sound pool and held by a sound
+//! An array's ID is taken from the script sound pool and held by a sound
 //! that never plays; each child is a voice of its own event, placed at its
 //! object's position when the array starts it (the voice does not follow
 //! the object) and scaled by the array's gain.
@@ -15,7 +15,7 @@ pub(crate) struct SoundArray {
     gain: f32,
     /// The children the script asked for, as last applied.
     requested: Vec<(u64, String)>,
-    /// The voices started for them, with their child.
+    /// The voices started for them that have not ended, with their child.
     voices: Vec<((u64, String), u32)>,
 }
 
@@ -72,7 +72,22 @@ pub(crate) fn update(id: u32, names: &str, objects: &[u64]) -> bool {
     true
 }
 
-/// `Audio_StopSoundArrayImpl`: stop every child and release the ID.
+/// Drop the voices that ended from their arrays.
+pub(super) fn forget_finished(arrays: &mut SoundArrays, finished: &[(u32, Option<u64>)]) {
+    if finished.is_empty() {
+        return;
+    }
+    for array in arrays.values_mut() {
+        array
+            .voices
+            .retain(|(_, voice)| finished.iter().all(|(handle, _)| handle != voice));
+    }
+}
+
+/// `Audio_StopSoundArrayImpl`: stop every child and release the ID. The
+/// original stops the array but never returns its ID to the pool. OpenHood
+/// gives it out again once no other script sound ID is free, so that a long
+/// session cannot run out of them.
 pub(crate) fn stop(id: u32) -> i8 {
     if let Ok(mut readers) = READERS.lock() {
         if let Some(reader) = readers.active.as_mut() {
@@ -81,7 +96,7 @@ pub(crate) fn stop(id: u32) -> i8 {
                 for (_, voice) in array.voices {
                     reader.sounds.stop_handle(voice);
                 }
-                reader.sounds.stop_handle(id);
+                reader.sounds.release_array(id);
             }
         }
     }
@@ -157,10 +172,9 @@ fn start_child(reader: &mut Reader, (object, name): &(u64, String), gain: f32) -
         return None;
     };
     let position = crate::object_audio::audio_position(pose.position);
-    let handle = match voice.spatial {
-        Some(_) => reader.sounds.reserve_positioned(name, position),
-        None => reader.sounds.reserve_global(name),
-    };
+    let handle = reader
+        .sounds
+        .reserve_internal(name, voice.spatial.as_ref().map(|_| position));
     if handle == 0 {
         return None;
     }

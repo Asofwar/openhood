@@ -3913,12 +3913,21 @@ fn continue_playlists(reader: &mut Reader) {
     }
 }
 
+/// The sounds that completed since the last call, dropped from the script
+/// sound arrays that started them: their IDs may number other sounds now.
+#[cfg(native_stubs)]
+fn take_finished_sounds(reader: &mut Reader) -> Vec<(u32, Option<u64>)> {
+    let finished = reader.sounds.take_finished();
+    sound_arrays::forget_finished(&mut reader.sound_arrays, &finished);
+    finished
+}
+
 #[cfg(native_stubs)]
 pub(crate) fn loading_audio() {
     let finished = READERS.lock().ok().and_then(|mut readers| {
         let reader = readers.active.as_mut()?;
         advance_sound_clock(reader);
-        Some(reader.sounds.take_finished())
+        Some(take_finished_sounds(reader))
     });
     if let Some(finished) = finished {
         crate::sound_callbacks::deliver(&finished);
@@ -3960,7 +3969,7 @@ pub(crate) fn process_sound_completions() {
             reader.scene_clock = now;
             report_unmanaged(reader);
             completed_videos = scene_media::collect_finished(reader);
-            finished = reader.sounds.take_finished();
+            finished = take_finished_sounds(reader);
         }
     }
     if let Some(id) = flight_completed {
@@ -4419,10 +4428,10 @@ fn script_sound_source(reader: &mut Reader, name: &str) -> (crate::object_audio:
 }
 
 /// `Audio_StartSoundAtPositionImpl` starts a script sound at a world
-/// point. Its ID comes from the pool that object sounds use (the original
-/// numbers script sounds from a separate range). An event the
-/// installation closes or rejects, or one that cannot play, completes at
-/// once, as for object sounds.
+/// point. Its ID comes from the pool of script sounds, apart from object
+/// sounds; zero when that pool is exhausted. An event the installation
+/// closes or rejects, or one that cannot play, completes at once, as for
+/// object sounds.
 #[cfg(native_stubs)]
 pub(crate) fn start_sound_at_position(name: &str, position: [f32; 3]) -> u32 {
     const ENTRY: &str = "Audio_StartSoundAtPositionImpl";
@@ -4491,18 +4500,19 @@ pub(crate) fn start_sound(name: &str) -> u32 {
 
 /// `Audio_CreateSoundImpl`: a sound like [`start_sound`]'s that is made
 /// but not started; `Audio_StartSoundByIdImpl` starts it. It keeps its ID
-/// until it is stopped. An event whose [`start_sound`] would complete at
-/// once makes no sound here either, but the ID is returned and nothing is
-/// sent for it until it is started.
+/// until it is stopped, which completes it. An event whose [`start_sound`]
+/// would complete at once makes no sound here either, but the ID is returned
+/// and nothing is sent for it until it is started.
 #[cfg(native_stubs)]
 pub(crate) fn create_sound(name: &str) -> u32 {
     start_global(name, "Audio_CreateSoundImpl", true)
 }
 
 /// `Audio_StartSoundByIdImpl`: start a sound made by [`create_sound`],
-/// rolling its probability and random gain now. An ID whose create made no
-/// sound completes without a voice. Any other ID, or a second start, does
-/// nothing. The answer is always true.
+/// rolling its probability and random gain now. An ID without a sound (its
+/// create made none, its sound has ended, or it was never given out)
+/// completes without a voice. A second start of a sound that is still there
+/// is refused: the original can restart its voice. The answer is always true.
 #[cfg(native_stubs)]
 pub(crate) fn start_sound_by_id(handle: u32) -> i8 {
     let Ok(mut readers) = READERS.lock() else {
@@ -4511,10 +4521,22 @@ pub(crate) fn start_sound_by_id(handle: u32) -> i8 {
     let Some(reader) = readers.active.as_mut() else {
         return 1;
     };
+    advance_sound_clock(reader);
     let Some(created) = reader.created_sounds.remove(&handle) else {
+        if reader.sounds.is_active(handle) && !reader.sound_arrays.contains_key(&handle) {
+            let detail = format!(" id={handle}");
+            refuse_script_sound(
+                reader,
+                "Audio_StartSoundByIdImpl",
+                "live_sound",
+                "",
+                &detail,
+            );
+        } else {
+            reader.sounds.report_missing(handle);
+        }
         return 1;
     };
-    advance_sound_clock(reader);
     let Some((name, voice)) = created else {
         reader.sounds.submit_positioned_unavailable(handle);
         return 1;
@@ -4596,7 +4618,10 @@ fn start_global(name: &str, entry: &'static str, create: bool) -> u32 {
 }
 
 /// `Audio_StopSoundImpl`: a script stop of the sound with the ID (a fade-out
-/// where its event has one). ID 0 is ignored; the answer is always true.
+/// where its event has one; a sound not started yet completes at once). An ID
+/// without a sound is left as it is: a failed create still completes when
+/// started, and a sound array keeps playing. ID 0 is ignored; the answer is
+/// always true.
 #[cfg(native_stubs)]
 pub(crate) fn stop_sound(handle: u32) -> i8 {
     if handle == 0 {
@@ -4605,12 +4630,22 @@ pub(crate) fn stop_sound(handle: u32) -> i8 {
     if let Ok(mut readers) = READERS.lock() {
         if let Some(reader) = readers.active.as_mut() {
             advance_sound_clock(reader);
-            reader.created_sounds.remove(&handle);
-            reader.music.remove(&handle);
-            reader.sounds.stop_handle(handle);
+            stop_script_sound(reader, handle);
         }
     }
     1
+}
+
+#[cfg(native_stubs)]
+fn stop_script_sound(reader: &mut Reader, handle: u32) {
+    if matches!(reader.created_sounds.get(&handle), Some(None))
+        || reader.sound_arrays.contains_key(&handle)
+    {
+        return;
+    }
+    reader.created_sounds.remove(&handle);
+    reader.music.remove(&handle);
+    reader.sounds.stop_handle(handle);
 }
 
 /// `Audio_MuteAllObjectSoundsImpl`: mute or unmute the object's sounds,
@@ -4686,9 +4721,11 @@ pub(crate) fn stop_object_sound(owner: u64, handle: Option<u32>) {
     };
     if has_audio(reader, owner) {
         advance_sound_clock(reader);
-        if let Some(handle) = handle {
+        if reader.dynamic.get(&owner).is_some_and(|d| !d.audio_active) {
+            reader.sounds.stop_inactive(owner, handle);
+        } else if let Some(handle) = handle {
             if !reader.sounds.stop(owner, handle) {
-                reader.sounds.stop_handle(handle);
+                stop_script_sound(reader, handle);
             }
         } else {
             reader.sounds.stop_all(owner);
