@@ -1138,7 +1138,9 @@ impl ObjectSounds {
     /// Queue retained events on the component's transition back to active.
     /// The caller resolves each pending event again using its original ID.
     /// An event stopped after its voice had ended has no name any more; its
-    /// record is dropped and its ID returned.
+    /// record is dropped and its ID returned. A loop still fading out stays
+    /// silent until the object leaves and returns once more, as the original
+    /// ignores a start under the ID of a sounding loop.
     pub fn reactivate(&mut self, owner: u64) {
         self.sounds.retain(|s| {
             let stopped =
@@ -1384,7 +1386,9 @@ impl ObjectSounds {
         true
     }
 
-    /// Destroy an Audio component and return every ID still owned by it.
+    /// Destroy an Audio component: each of its sounds completes once, in
+    /// the order they were started, whatever its voice does, and returns
+    /// its ID.
     pub fn remove_owner(&mut self, owner: u64) {
         self.muted_owners.remove(&owner);
         for index in 0..self.sounds.len() {
@@ -1421,6 +1425,7 @@ impl ObjectSounds {
             if s.owner != Some(owner) {
                 return true;
             }
+            self.finished.push((s.handle, s.owner));
             self.ids.put(s.handle);
             self.completions.retain(|&pending| pending != s.handle);
             false
@@ -1627,6 +1632,25 @@ impl ObjectSounds {
     /// does not complete.
     pub fn take_finished(&mut self) -> Vec<(u32, Option<u64>)> {
         std::mem::take(&mut self.finished)
+    }
+
+    /// The completions [`Self::take_finished`] would return.
+    pub fn finished(&self) -> &[(u32, Option<u64>)] {
+        &self.finished
+    }
+
+    /// Take only the earliest completion.
+    pub fn take_first_finished(&mut self) -> Option<(u32, Option<u64>)> {
+        (!self.finished.is_empty()).then(|| self.finished.remove(0))
+    }
+
+    /// [`Self::take_finished`] for the sounds of these owners only.
+    pub fn take_finished_of(&mut self, owners: &[u64]) -> Vec<(u32, Option<u64>)> {
+        let (taken, kept) = std::mem::take(&mut self.finished)
+            .into_iter()
+            .partition(|(_, owner)| owner.is_some_and(|owner| owners.contains(&owner)));
+        self.finished = kept;
+        taken
     }
 
     /// Advance the same 48 kHz clock as render without opening an audio device.

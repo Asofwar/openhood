@@ -202,6 +202,7 @@ pub(crate) fn destroy(guid: u64) {
             return;
         }
     };
+    reader::finish_destroyed_sounds(&[guid]);
     if remove_proxy {
         remove_managed_proxy(guid, "Simulator_DestroyObjectImpl");
     }

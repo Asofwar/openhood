@@ -126,6 +126,7 @@ impl Removal {
 
 // Removing a proxy can immediately enter another World call.
 pub(super) fn notify(guids: Vec<u64>) {
+    crate::saved_native_reader::finish_destroyed_sounds(&guids);
     for guid in guids {
         crate::object_factory::remove_managed_proxy(guid, "World_BulldozeLotImpl");
     }

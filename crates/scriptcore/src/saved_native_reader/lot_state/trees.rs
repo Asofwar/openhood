@@ -263,7 +263,10 @@ fn expand(world: u32, lot: u64, owner: Owner, rooms: &LotRooms) {
         Some(proxy)
     };
     match commit() {
-        Some(true) => crate::object_factory::remove_managed_proxy(owner.guid, ENTRY),
+        Some(true) => {
+            super::super::finish_destroyed_sounds(&[owner.guid]);
+            crate::object_factory::remove_managed_proxy(owner.guid, ENTRY)
+        }
         Some(false) => {}
         None => {
             for single in created.into_iter().rev() {
@@ -288,6 +291,7 @@ pub(crate) fn cluster(lot: u64, enabled: bool) {
         if enabled {
             let removed = join(reader, lot, owners);
             drop(readers);
+            super::super::finish_destroyed_sounds(&removed);
             for guid in removed {
                 crate::object_factory::remove_managed_proxy(guid, ENTRY)
             }

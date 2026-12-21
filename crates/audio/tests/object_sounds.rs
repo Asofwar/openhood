@@ -1294,3 +1294,69 @@ fn the_id_of_a_stopped_array_is_given_out_only_when_no_other_is_free() {
     assert_eq!(sounds.reserve_global("script"), array);
     assert_eq!(sounds.reserve_global("full"), 0);
 }
+
+#[test]
+fn removing_an_owner_completes_each_of_its_sounds_once_in_start_order() {
+    let mut sounds = ObjectSounds::default();
+    let waiting = sounds.reserve_event(1, "waiting", true);
+    let fading = sounds.reserve_event(1, "fading", true);
+    let other = sounds.reserve(2, "other");
+    let cut = sounds.reserve(1, "cut");
+    let failed = sounds.reserve(1, "failed");
+    let ended = sounds.reserve_event(1, "ended", true);
+    let envelope = Envelope {
+        attack: 0,
+        release: Some(200),
+    };
+    assert!(sounds.set_envelope(Some(1), fading, envelope));
+    assert!(sounds.play_resident(1, fading, constant_loop(), 1.));
+    assert!(sounds.play_resident(1, cut, constant_loop(), 1.));
+    assert!(sounds.play_resident(2, other, constant_loop(), 1.));
+    // The voice of `ended` is over; its record stays with the object.
+    assert!(sounds.complete(ended));
+    assert_eq!(sounds.take_finished(), [(ended, Some(1))]);
+    // The completion of `failed` is still on its way.
+    assert!(sounds.submit_unavailable(1, failed));
+
+    sounds.remove_owner(1);
+    let removed = [waiting, fading, cut, failed, ended].map(|id| (id, Some(1)));
+    assert_eq!(sounds.take_finished(), removed);
+
+    // Neither the end of the fade nor the queue completes any of them again.
+    sounds.advance_frames(1000);
+    sounds.process_completions();
+    sounds.remove_owner(1);
+    assert!(sounds.take_finished().is_empty());
+    assert!(sounds.is_active(other));
+    // Each ID went back once.
+    let ids: std::collections::HashSet<_> = (0..999)
+        .map(|n| sounds.reserve(100 + n / 8, "next"))
+        .collect();
+    assert_eq!(ids.len(), 999);
+    assert!(!ids.contains(&0) && !ids.contains(&other));
+}
+
+#[test]
+fn a_loop_whose_object_returns_during_its_fade_sounds_again_only_after_the_next_exit() {
+    let mut sounds = ObjectSounds::default();
+    let id = sounds.reserve_event(1, "loop", true);
+    let envelope = Envelope {
+        attack: 0,
+        release: Some(200),
+    };
+    assert!(sounds.set_envelope(Some(1), id, envelope));
+    assert!(sounds.play_resident(1, id, constant_loop(), 1.));
+    sounds.deactivate(1);
+    sounds.advance_frames(100);
+    // The start under the ID of a loop that still sounds changes nothing.
+    sounds.reactivate(1);
+    assert_eq!(sounds.pending(1).count(), 0);
+    assert!(sounds.take_finished().is_empty());
+    sounds.advance_frames(100);
+    sounds.process_completions();
+    assert_eq!(sounds.take_finished(), [(id, Some(1))]);
+    assert_eq!(sounds.pending(1).count(), 0);
+    sounds.deactivate(1);
+    sounds.reactivate(1);
+    assert_eq!(sounds.pending(1).collect::<Vec<_>>(), [(id, "loop")]);
+}
