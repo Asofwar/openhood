@@ -366,7 +366,17 @@ impl Viewport {
         }
     }
 
-    fn controls(&mut self, ui: &egui::Ui, response: &egui::Response, hud_drag: bool) -> i32 {
+    /// The window's own camera, floor and speed input. Input the game owns
+    /// (`hud`, `hud_drag`) does not reach it. Returns the speed commands in
+    /// the order of their presses.
+    fn controls(
+        &mut self,
+        ui: &egui::Ui,
+        response: &egui::Response,
+        hud: &mut hud::Layer,
+        hud_drag: bool,
+    ) -> Vec<i32> {
+        let owned = hud.hide_owned(ui);
         if let Some(camera) = self.camera.as_mut().filter(|_| !hud_drag) {
             let eye = camera.eye;
             lot_camera_input(ui, response, camera);
@@ -376,7 +386,8 @@ impl Viewport {
                 self.view_revision += 1;
             }
         }
-        ui.input(|input| {
+        ui.input_mut(|input| {
+            input.keys_down.extend(owned);
             if input.key_pressed(egui::Key::Home) {
                 self.follow = None;
                 self.camera = None;
@@ -397,24 +408,23 @@ impl Viewport {
                 self.follow = Some(Follow::default());
                 println!("BOOT_STAGE\tLive camera requested the selected Sim");
             }
-            [
-                egui::Key::Num0,
-                egui::Key::Num1,
-                egui::Key::Num2,
-                egui::Key::Num3,
-            ]
-            .into_iter()
-            .position(|key| {
-                // Pause toggles in Gameflow. A held key must not toggle every repeat.
-                input.events.iter().any(|event| {
-                    matches!(
-                        event,
-                        egui::Event::Key { key: pressed, pressed: true, repeat: false, .. }
-                            if *pressed == key
-                    )
-                })
-            })
-            .map_or(-1, |index| index as i32)
+            // Pause toggles in Gameflow. A held key must not toggle every repeat.
+            let speed = |event: &egui::Event| match event {
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    repeat: false,
+                    ..
+                } => match key {
+                    egui::Key::Num0 => Some(0),
+                    egui::Key::Num1 => Some(1),
+                    egui::Key::Num2 => Some(2),
+                    egui::Key::Num3 => Some(3),
+                    _ => None,
+                },
+                _ => None,
+            };
+            input.events.iter().filter_map(speed).collect()
         })
     }
 }
@@ -853,8 +863,9 @@ impl<'a> LiveApp<'a> {
             let follow = {
                 let mut viewport = self.surface.lock()?;
                 if self.target.is_none() {
-                    self.speeds
-                        .press(viewport.controls(ui, &response, hud_drag));
+                    for speed in viewport.controls(ui, &response, &mut self.hud, hud_drag) {
+                        self.speeds.press(speed);
+                    }
                 }
                 viewport.completed_seconds = None;
                 self.target.is_none() && viewport.follow.is_some()
@@ -868,8 +879,9 @@ impl<'a> LiveApp<'a> {
             let redraw = {
                 let mut viewport = self.surface.lock()?;
                 if self.target.is_none() {
-                    self.speeds
-                        .press(viewport.controls(ui, &response, hud_drag));
+                    for speed in viewport.controls(ui, &response, &mut self.hud, hud_drag) {
+                        self.speeds.press(speed);
+                    }
                 }
                 self.shown.is_some() && viewport.view_revision != viewport.drawn_revision
             };
@@ -923,6 +935,10 @@ impl LiveApp<'_> {
 }
 
 impl eframe::App for LiveApp<'_> {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        self.hud.prepare_input(ctx, raw);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.pass(ui);
     }
@@ -932,6 +948,7 @@ impl eframe::App for LiveApp<'_> {
 mod tests {
     use super::*;
     use oh_render::preview::SceneLight;
+    use oh_scriptcore::ui_frame::UiMouseV1;
     use oh_ui::lot_data::{
         demo,
         structures::RoofVisibility,
@@ -1148,15 +1165,16 @@ mod tests {
             events: vec![event],
             ..Default::default()
         };
-        let mut speed = -1;
+        let mut hud = hud::Layer::new(hud::Source::empty_fixture());
+        let mut speeds = Vec::new();
         let mut output = ctx.run_ui(input, |ui| {
             let (_, response) =
                 ui.allocate_exact_size(egui::vec2(320., 180.), egui::Sense::click_and_drag());
             response.request_focus();
-            speed = viewport.controls(ui, &response, false);
+            speeds = viewport.controls(ui, &response, &mut hud, false);
         });
         output.textures_delta.clear();
-        speed
+        speeds.first().copied().unwrap_or(-1)
     }
 
     fn command(viewport: &mut Viewport, key: egui::Key) {
@@ -1180,6 +1198,279 @@ mod tests {
                 *pressed = false;
             }
             assert_eq!(send(release), -1);
+        }
+    }
+
+    /// A live window without a GPU: the input half of `LiveApp::frame`.
+    struct InputRig {
+        ctx: egui::Context,
+        hud: hud::Layer,
+        viewport: Viewport,
+        width: f32,
+    }
+
+    impl InputRig {
+        /// The game owns presses and scrolling on the left half, and keys
+        /// while `owns_key` answers two.
+        fn new(owns_key: extern "C" fn(i32, i32, u8) -> i32) -> Self {
+            extern "C" fn mouse(packet: UiMouseV1) -> i32 {
+                let on_hud = matches!(packet.kind, UiMouseV1::DOWN | UiMouseV1::WHEEL)
+                    && packet.position[0] < 0.5;
+                1 + i32::from(on_hud)
+            }
+            let camera = LotCamera::facing(Vec3::new(0., 2., 8.), Vec3::new(0., 2., 0.));
+            let mut rig = Self {
+                ctx: egui::Context::default(),
+                hud: hud::Layer::new(hud::Source::input_fixture(mouse, owns_key)),
+                viewport: Viewport {
+                    camera: Some(camera),
+                    ..Default::default()
+                },
+                width: 400.,
+            };
+            // egui hit-tests against the previous frame, so lay out once first.
+            rig.frame(true, Vec::new());
+            // Clicking the scene focuses it; the click itself moves nothing.
+            rig.frame(true, vec![button(300., true)]);
+            rig.frame(true, vec![button(300., false)]);
+            assert!(!rig.moved(true, Vec::new()));
+            rig
+        }
+
+        fn frame(&mut self, boundary: bool, events: Vec<egui::Event>) -> Vec<i32> {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1000., 600.),
+                )),
+                events,
+                ..Default::default()
+            };
+            self.hud.prepare_input(&self.ctx, &mut raw);
+            let mut speeds = Vec::new();
+            let mut output = self.ctx.run_ui(raw, |ui| {
+                let rect =
+                    egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(self.width, 200.));
+                let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+                let hud_drag = if boundary {
+                    self.hud.begin_frame(ui, rect, hud::resize_directly)
+                } else {
+                    self.hud.queue_input_during_step(ui, rect)
+                }
+                .unwrap();
+                speeds = self
+                    .viewport
+                    .controls(ui, &response, &mut self.hud, hud_drag);
+            });
+            output.textures_delta.clear();
+            speeds
+        }
+
+        fn moved(&mut self, boundary: bool, events: Vec<egui::Event>) -> bool {
+            let revision = self.viewport.view_revision;
+            self.frame(boundary, events);
+            self.viewport.view_revision != revision
+        }
+    }
+
+    fn button(x: f32, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos: egui::pos2(x, 100.),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn pointer(x: f32) -> egui::Event {
+        egui::Event::PointerMoved(egui::pos2(x, 120.))
+    }
+
+    fn release(key: egui::Key) -> egui::Event {
+        let mut event = press(key);
+        if let egui::Event::Key { pressed, .. } = &mut event {
+            *pressed = false;
+        }
+        event
+    }
+
+    extern "C" fn no_keys(_: i32, _: i32, _: u8) -> i32 {
+        1
+    }
+
+    extern "C" fn all_keys(_: i32, _: i32, pressed: u8) -> i32 {
+        1 + i32::from(pressed)
+    }
+
+    #[test]
+    fn a_held_key_the_game_owns_never_walks_the_camera() {
+        use egui::Key::W;
+        let mut free = InputRig::new(no_keys);
+        assert!(free.moved(true, vec![press(W)]));
+        assert!(free.moved(false, Vec::new()), "the key is still held");
+        assert!(!free.moved(false, vec![release(W)]));
+
+        let mut owned = InputRig::new(all_keys);
+        assert!(!owned.moved(true, vec![press(W)]));
+        assert!(!owned.moved(false, Vec::new()), "the key is still held");
+        assert!(!owned.moved(true, vec![press(W)]), "auto-repeat");
+        assert!(!owned.moved(true, vec![egui::Event::PointerGone]));
+        assert!(!owned.moved(true, vec![release(W)]));
+    }
+
+    #[test]
+    fn a_hud_drag_that_leaves_the_window_never_turns_the_camera() {
+        let mut rig = InputRig::new(no_keys);
+        assert!(!rig.moved(true, vec![button(100., true)]));
+        assert!(!rig.moved(false, vec![pointer(140.)]));
+        assert!(!rig.moved(false, vec![egui::Event::PointerGone, pointer(-20.)]));
+        assert!(!rig.moved(false, vec![pointer(300.)]));
+        assert!(!rig.moved(true, vec![button(300., false)]));
+        // The release ended the claim: a scene drag turns the camera again.
+        rig.frame(true, vec![button(300., true)]);
+        assert!(rig.moved(true, vec![pointer(340.)]));
+    }
+
+    #[test]
+    fn a_button_released_after_the_focus_left_does_not_keep_dragging() {
+        for start in [100., 300.] {
+            let mut rig = InputRig::new(no_keys);
+            rig.frame(true, vec![button(start, true)]);
+            rig.frame(true, vec![pointer(start + 20.)]);
+            // Another window receives the release.
+            rig.frame(true, vec![egui::Event::WindowFocused(false)]);
+            assert!(!rig.ctx.input(|input| input.pointer.any_down()));
+            rig.frame(true, vec![egui::Event::WindowFocused(true)]);
+            assert!(!rig.moved(true, vec![pointer(200.)]));
+            assert!(!rig.moved(true, vec![pointer(350.)]));
+        }
+    }
+
+    fn wheel(x: f32, y: f32) -> egui::Event {
+        egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(x, y),
+            modifiers: egui::Modifiers::NONE,
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+        }
+    }
+
+    #[test]
+    fn scrolling_a_hud_list_does_not_move_the_camera() {
+        let mut rig = InputRig::new(no_keys);
+        assert!(!rig.moved(true, vec![pointer(100.), wheel(0., 1.)]));
+        // egui spreads one notch over several frames.
+        for _ in 0..4 {
+            assert!(!rig.moved(false, Vec::new()));
+        }
+        assert!(!rig.moved(true, vec![pointer(300.)]));
+        let scene = rig.moved(true, vec![wheel(0., 1.)]) | rig.moved(true, Vec::new());
+        assert!(scene, "scene scrolling still moves the camera");
+    }
+
+    #[test]
+    fn every_wheel_notch_keeps_its_own_owner() {
+        let scroll = |first: Vec<egui::Event>, second: Vec<egui::Event>| {
+            let mut rig = InputRig::new(no_keys);
+            rig.frame(true, first);
+            rig.frame(true, second);
+            for _ in 0..60 {
+                rig.frame(true, Vec::new());
+            }
+            rig.viewport.camera.unwrap().eye
+        };
+        let rest = scroll(Vec::new(), Vec::new());
+        // Neither a scene notch nor a horizontal one releases the HUD's rest.
+        let scene = scroll(vec![pointer(100.)], vec![pointer(300.), wheel(0., 1.)]);
+        let both = scroll(
+            vec![pointer(100.), wheel(0., 1.)],
+            vec![pointer(300.), wheel(0., 1.)],
+        );
+        assert!(scene.distance(rest) > 0.1);
+        assert!(both.distance(scene) < 0.0001, "{both} {scene}");
+        let sideways = scroll(
+            vec![pointer(100.), wheel(0., 1.)],
+            vec![pointer(300.), wheel(1., 0.)],
+        );
+        assert!(sideways.distance(rest) < 0.0001);
+        // After a focus loss the pointer's place is unknown until it moves.
+        let unknown = scroll(
+            vec![pointer(100.), egui::Event::WindowFocused(false)],
+            vec![egui::Event::WindowFocused(true), wheel(0., 1.)],
+        );
+        assert!(unknown.distance(rest) < 0.0001);
+    }
+
+    #[test]
+    fn a_repeat_under_another_name_is_the_same_press() {
+        use egui::Key::{Exclamationmark, Num1};
+        static SENT: Mutex<Vec<(i32, u8)>> = Mutex::new(Vec::new());
+        extern "C" fn record(code: i32, _: i32, pressed: u8) -> i32 {
+            SENT.lock().unwrap().push((code, pressed));
+            1
+        }
+        let shifted = || {
+            let mut event = press(Exclamationmark);
+            if let egui::Event::Key { physical_key, .. } = &mut event {
+                *physical_key = Some(Num1);
+            }
+            event
+        };
+        let mut rig = InputRig::new(record);
+        // Shift+1, then Shift is released and 1 repeats under its own name.
+        assert!(rig.frame(true, vec![shifted()]).is_empty());
+        assert!(rig.frame(true, vec![press(Num1)]).is_empty());
+        rig.frame(true, vec![release(Num1)]);
+        assert!(rig.ctx.input(|input| input.keys_down.is_empty()));
+        rig.frame(true, vec![shifted()]);
+        assert_eq!(*SENT.lock().unwrap(), [(49, 1), (49, 0), (49, 1)]);
+    }
+
+    #[test]
+    fn a_press_that_waited_for_a_resize_precedes_newer_ones() {
+        use egui::Key::{Num0, Num3};
+        let mut rig = InputRig::new(no_keys);
+        rig.width = 500.;
+        rig.frame(false, vec![press(Num3), release(Num3)]);
+        assert_eq!(rig.frame(true, vec![press(Num0)]), [3, 0]);
+    }
+
+    #[test]
+    fn a_key_released_under_another_name_is_not_stuck() {
+        use egui::Key::{Exclamationmark, Num1};
+        let mut rig = InputRig::new(no_keys);
+        assert_eq!(rig.frame(true, vec![press(Num1)]), [1]);
+        // Shift renames the key before its release.
+        let mut renamed = release(Exclamationmark);
+        if let egui::Event::Key { physical_key, .. } = &mut renamed {
+            *physical_key = Some(Num1);
+        }
+        rig.frame(true, vec![renamed]);
+        assert!(!rig.ctx.input(|input| input.key_down(Num1)));
+        assert_eq!(rig.frame(true, vec![press(Num1)]), [1]);
+    }
+
+    #[test]
+    fn input_waiting_for_a_resize_reaches_the_window_only_if_the_game_leaves_it() {
+        use egui::Key::{Num0, Num3, W};
+        for (owns, speeds) in [
+            (no_keys as extern "C" fn(_, _, _) -> _, true),
+            (all_keys, false),
+        ] {
+            let mut rig = InputRig::new(owns);
+            // The window grew during the step, so nothing is dispatched yet.
+            rig.width = 500.;
+            let keys = vec![press(Num3), release(Num3), press(Num0), press(W)];
+            assert!(rig.frame(false, keys).is_empty());
+            assert!(!rig.moved(false, vec![button(100., true)]));
+            assert!(!rig.moved(false, vec![pointer(140.)]));
+            let expected: &[i32] = if speeds { &[3, 0] } else { &[] };
+            assert_eq!(rig.frame(true, Vec::new()), expected);
+            assert!(!rig.moved(true, vec![pointer(180.)]), "a HUD drag");
+            rig.frame(true, vec![button(180., false)]);
+            assert_eq!(rig.moved(true, Vec::new()), speeds, "W is still held");
+            assert!(!rig.moved(true, vec![release(W)]));
         }
     }
 

@@ -5864,7 +5864,8 @@ enum SteeringFlags {
 
 /// Flags of the Steering components that have any: every saved one and
 /// each created Sim-kind one with a rig. The component never reads them
-/// from the outfit; one without an entry keeps zero.
+/// from the outfit; one without an entry keeps zero. A clone has no entry:
+/// the game copies the component's kind, not its flags.
 #[cfg(native_stubs)]
 static STEERING_FLAGS: Mutex<BTreeMap<u64, SteeringFlags>> = Mutex::new(BTreeMap::new());
 

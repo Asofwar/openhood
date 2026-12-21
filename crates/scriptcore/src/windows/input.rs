@@ -283,9 +283,9 @@ fn queue_with(windows: &Mutex<WindowRegistry>, input: UiMouseV1) -> i32 {
         return 0;
     }
     let mut r = lock(windows);
-    let hud_press = input.kind == DOWN && r.hud_press(input.position);
+    let on_hud = matches!(input.kind, DOWN | UiMouseV1::WHEEL) && r.hud_press(input.position);
     r.input.queue.push(Packet::Mouse(input));
-    1 + i32::from(hud_press)
+    1 + i32::from(on_hud)
 }
 
 impl WindowRegistry {
