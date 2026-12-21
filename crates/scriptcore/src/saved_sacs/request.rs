@@ -1136,27 +1136,29 @@ impl SavedDriver {
                         if !speed.is_finite() {
                             return Err(refuse(Check::Speed(speed.to_bits())));
                         }
+                        let key = self
+                            .resolve_clip(owner, actor, *flags, clip, |key| {
+                                #[cfg(native_stubs)]
+                                if let Some(installed) =
+                                    crate::resources::installed_resource_exists(key)
+                                {
+                                    return installed
+                                        || crate::manager_key::present(
+                                            *key,
+                                            crate::save_resource_scope::contains,
+                                        );
+                                }
+                                // Without a mounted catalog the graph can still
+                                // select its primary key. Playback checks it again.
+                                let _ = key;
+                                true
+                            })
+                            .map_err(|check| refuse(Check::Clip { actor, check }))?;
+                        self.trace_missing_animation(state, reference, actor, object, clip, key);
                         TrackChange::Play {
                             object,
                             priority,
-                            clip: self
-                                .resolve_clip(owner, actor, *flags, clip, |key| {
-                                    #[cfg(native_stubs)]
-                                    if let Some(installed) =
-                                        crate::resources::installed_resource_exists(key)
-                                    {
-                                        return installed
-                                            || crate::manager_key::present(
-                                                *key,
-                                                crate::save_resource_scope::contains,
-                                            );
-                                    }
-                                    // Without a mounted catalog the graph can still
-                                    // select its primary key. Playback checks it again.
-                                    let _ = key;
-                                    true
-                                })
-                                .map_err(|check| refuse(Check::Clip { actor, check }))?,
+                            clip: key,
                             speed,
                             flags: *flags,
                             ticket: Arc::new(ActiveClip {

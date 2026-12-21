@@ -3,7 +3,9 @@
 use super::{text_number, SavedDriver};
 use anyhow::Result;
 use oh_dbpf::Tgi;
-use oh_formats::save_native::sacs::ClipSource;
+use oh_formats::save_native::sacs::{ClipSource, State};
+use std::collections::BTreeMap;
+use std::sync::Mutex;
 
 const X: u32 = 0x050c_5d67;
 
@@ -37,8 +39,15 @@ impl SavedDriver {
         Ok(())
     }
 
+    /// A slot whose parameter has no text adds nothing, with or without `?`:
+    /// the name is whatever the rest of the template spells, possibly empty.
+    /// A template without a single character is a different case: the
+    /// original requests no clip for it, which is not modelled.
     /// The error names the step that left the template without a name.
     fn expand_name(&self, mut template: &str) -> Result<String, &'static str> {
+        if template.is_empty() {
+            return Err("clip_template_empty_name");
+        }
         let mut expanded = String::with_capacity(template.len());
         while let Some((literal, rest)) = template.split_once('{') {
             expanded.push_str(literal);
@@ -50,21 +59,13 @@ impl SavedDriver {
                 let key = slot.strip_suffix('?').unwrap_or(slot);
                 let name = text_number(&key.encode_utf16().collect::<Vec<_>>())
                     .map_err(|_| "clip_template_parameter_name")?;
-                let value = self
-                    .text_parameters
-                    .get(&name)
-                    .ok_or("clip_template_parameter_without_text")?;
-                if value.is_empty() && !slot.ends_with('?') {
-                    return Err("clip_template_parameter_empty");
+                if let Some(value) = self.text_parameters.get(&name) {
+                    expanded.push_str(value);
                 }
-                expanded.push_str(value);
             }
             template = tail;
         }
         expanded.push_str(template);
-        if expanded.is_empty() {
-            return Err("clip_template_empty_name");
-        }
         Ok(expanded)
     }
 
@@ -141,12 +142,90 @@ impl SavedDriver {
         if self.bindings.get(&role).copied().unwrap_or_default() == 0 {
             return Err("clip_absent_for_unbound_role");
         }
-        base.instance = crate::clip_ids::clip_instance_from_name("a_missingAnimation_demo")
-            .ok_or("clip_name_hash")?;
+        base.instance =
+            crate::clip_ids::clip_instance_from_name(MISSING_ANIMATION).ok_or("clip_name_hash")?;
         variants
             .lookup(base, &mut exists)
             .ok_or("clip_and_missing_animation_absent")
     }
+
+    /// Under `OPENHOOD_QUERY_TRACE`, names a Play that ended on the diagnostic
+    /// animation: the Sim then plays it with no refusal anywhere in the log.
+    /// The first few times for each graph, node and role; `state` is found
+    /// and the line is built only for those.
+    pub(super) fn trace_missing_animation(
+        &self,
+        state: &State,
+        node: u32,
+        actor: u32,
+        object: u64,
+        source: &ClipSource,
+        selected: Tgi,
+    ) {
+        static SEEN: Mutex<BTreeMap<(u64, u32, u32), u32>> = Mutex::new(BTreeMap::new());
+        if !crate::saved_native_reader::sacs::query_trace() || !fell_back(source, selected) {
+            return;
+        }
+        let graph = self.graph_key();
+        let mut seen = SEEN
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let count = seen.entry((graph.instance, node, actor)).or_default();
+        *count += 1;
+        if *count > TRACE_REPEATS {
+            return;
+        }
+        let transitions = &self.graph.transitions;
+        let state = transitions
+            .iter()
+            .find_map(|(&id, other)| std::ptr::eq(other, state).then_some(id))
+            .unwrap_or_default();
+        let place = (graph, state, node, actor, object);
+        eprintln!(
+            "{}",
+            missing_animation_line(place, source, selected, *count)
+        );
+    }
+}
+
+const MISSING_ANIMATION: &str = "a_missingAnimation_demo";
+const TRACE_REPEATS: u32 = 4;
+
+/// Instances that differ only in the two age bytes name the same clip.
+fn same_clip(a: u64, b: u64) -> bool {
+    (a ^ b) << 16 == 0
+}
+
+/// Whether `selected` is the diagnostic animation and the node did not ask for it.
+fn fell_back(source: &ClipSource, selected: Tgi) -> bool {
+    let missing = crate::clip_ids::clip_instance_from_name(MISSING_ANIMATION);
+    let is_missing = |instance| missing.is_some_and(|missing| same_clip(instance, missing));
+    is_missing(selected.instance)
+        && !matches!(source, ClipSource::Key(key) if is_missing(key.instance))
+}
+
+fn missing_animation_line(
+    (graph, state, node, actor, object): (Tgi, u32, u32, u32, u64),
+    source: &ClipSource,
+    selected: Tgi,
+    count: u32,
+) -> String {
+    let key = |key: Tgi| {
+        format!(
+            "{:08X}:{:08X}:{:016X}",
+            key.type_id, key.group, key.instance
+        )
+    };
+    let asked = match source {
+        ClipSource::Key(asked) => format!("key={}", key(*asked)),
+        ClipSource::Template(template) => format!("template={template:?}"),
+    };
+    format!(
+        "SACS_MISSING_ANIMATION graph={} state={state:08X} node={node:08X} actor={actor:08X} \
+         object={object:016X} {asked} clip={} seen={count}/{TRACE_REPEATS}",
+        key(graph),
+        key(selected)
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -389,6 +468,38 @@ mod tests {
     }
 
     #[test]
+    fn only_a_play_that_fell_back_to_the_missing_animation_is_named() {
+        let clip = |name| Tgi {
+            type_id: oh_formats::types::CLIP,
+            group: 0,
+            instance: clip_instance_from_name(name).unwrap(),
+        };
+        let (child, adult) = (
+            clip("c_missingAnimation_demo"),
+            clip("a_missingAnimation_demo"),
+        );
+        let template = ClipSource::Template("{AnimationName}".to_owned());
+        assert!(fell_back(&template, child));
+        assert!(fell_back(&template, adult));
+        assert!(fell_back(&ClipSource::Key(clip("a_fixture")), child));
+        assert!(!fell_back(&template, clip("c_fixture")));
+        // A node that names the diagnostic clip itself did not fall back.
+        assert!(!fell_back(&ClipSource::Key(adult), child));
+        let graph = Tgi {
+            type_id: 0x02d5_df13,
+            group: 0,
+            instance: 0xe9a2_077e_d456_29ff,
+        };
+        let place = (graph, 0xc9fb_4bdd, 0x1000_013a, X, 0xf000_0000_0000_7830);
+        assert_eq!(
+            missing_animation_line(place, &template, child, 2),
+            "SACS_MISSING_ANIMATION graph=02D5DF13:00000000:E9A2077ED45629FF state=C9FB4BDD \
+             node=1000013A actor=050C5D67 object=F000000000007830 \
+             template=\"{AnimationName}\" clip=6B20C4F3:00000000:CAE0E4C3BF24BFFB seen=2/4"
+        );
+    }
+
+    #[test]
     fn a_raccoon_retries_the_cat_variant_after_its_own() {
         let role = Role {
             age: CHILD,
@@ -424,21 +535,58 @@ mod tests {
         assert_eq!(driver.expand_name("{0xb}_x").as_deref(), Ok("ABC_x"));
         assert!(driver.set_param_text(11, Some(&[0xd800])).is_err());
         assert_eq!(driver.param(11), 0x439c_2f4b);
+        // A numeric write drops the text; the slot then adds nothing.
         driver.set_param(11, 77);
-        let without_text = Err("clip_template_parameter_without_text");
-        assert_eq!(driver.expand_name("{0xb}_x"), without_text);
-        assert_eq!(driver.expand_name("{0xb?}_x"), without_text);
+        assert_eq!(driver.expand_name("{0xb}_x").as_deref(), Ok("_x"));
+        assert_eq!(driver.expand_name("a_{0xb?}_x").as_deref(), Ok("a__x"));
+        assert_eq!(driver.expand_name("a_{0x7777}").as_deref(), Ok("a_"));
         driver.set_param_text(11, Some(&[]))?;
-        assert_eq!(
-            driver.expand_name("{0xb}_x"),
-            Err("clip_template_parameter_empty")
-        );
+        assert_eq!(driver.expand_name("{0xb}_x").as_deref(), Ok("_x"));
         assert_eq!(driver.expand_name("a_{0xb?}x").as_deref(), Ok("a_x"));
         assert_eq!(driver.expand_name("{0xb"), Err("clip_template_brace"));
         assert_eq!(driver.expand_name("{{0xb}"), Err("clip_template_brace"));
+        assert_eq!(driver.expand_name("{0xb?}").as_deref(), Ok(""));
+        assert_eq!(driver.expand_name(""), Err("clip_template_empty_name"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_name_left_empty_by_its_parameter_is_looked_up_as_the_empty_name() -> Result<()> {
+        // FNV-1 64 of no bytes, without the bit that marks an age variant.
+        const EMPTY: u64 = 0x4bf2_9ce4_8422_2325;
+        let mut driver = fixture()?;
+        Arc::get_mut(&mut driver.graph)
+            .unwrap()
+            .parameters
+            .extend([(X_AGE, CHILD), (PRODUCT_VERSION, 4)]);
+        driver.set_param(11, 77);
+        let template = ClipSource::Template("{0xb}".to_owned());
+        let mut seen = Vec::new();
+        let absent = |key: &Tgi| {
+            seen.push((key.group, key.instance));
+            false
+        };
         assert_eq!(
-            driver.expand_name("{0xb?}"),
-            Err("clip_template_empty_name")
+            driver.resolve_clip(X, X, 0, &template, absent),
+            Err("clip_absent_for_unbound_role")
+        );
+        let child = crate::clip_ids::instance_for_ages(EMPTY, CHILD, 0);
+        let family = [(2 << 27, child), (2 << 27, EMPTY), (0, child), (0, EMPTY)];
+        assert_eq!(seen, family);
+        // A bound actor ends on the installed diagnostic animation.
+        driver.set_actor(22, 0);
+        Arc::get_mut(&mut driver.graph).unwrap().actors.insert(X);
+        driver.set_actor(X, 801);
+        let missing = clip_instance_from_name("c_missingAnimation_demo").unwrap();
+        let mut tried = 0;
+        let selected = driver.resolve_clip(X, X, 0, &template, |key| {
+            tried += 1;
+            key.instance == missing
+        });
+        assert_eq!(tried, family.len() + 1);
+        assert_eq!(
+            selected.map(|key| (key.group, key.instance)),
+            Ok((0, missing))
         );
         Ok(())
     }

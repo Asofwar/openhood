@@ -1066,6 +1066,138 @@ fn installed_idle_stops_a_frame_in_standing_idle_before_its_named_clip() -> Resu
     Ok(())
 }
 
+/// Every CLIP key in the packages under the install folder.
+fn installed_clips(root: &str) -> Result<std::collections::HashSet<Tgi>> {
+    let mut clips = std::collections::HashSet::new();
+    let mut folders = vec![std::path::PathBuf::from(root)];
+    while let Some(folder) = folders.pop() {
+        for file in std::fs::read_dir(folder)? {
+            let path = file?.path();
+            if path.is_dir() {
+                folders.push(path);
+            } else if path.extension().is_some_and(|e| e == "package") {
+                let Ok(package) = oh_dbpf::Package::open(&path) else {
+                    continue;
+                };
+                let keys = package.entries().iter().map(|entry| entry.tgi);
+                clips.extend(keys.filter(|key| key.type_id == oh_formats::types::CLIP));
+            }
+        }
+    }
+    Ok(clips)
+}
+
+#[test]
+#[ignore = "uses local JAZZ and animation packages"]
+fn installed_idle_without_a_clip_name_resolves_the_missing_animation_clip() -> Result<()> {
+    // `ChooseStandingIdle` returns before it names the clip for a mourning
+    // Sim, so dynamic_idle plays `{AnimationName}` with no text at all.
+    let root = std::env::var("OPENHOOD_GAME_DIR")?;
+    let package =
+        oh_dbpf::Package::open(std::path::Path::new(&root).join("Game/Bin/Jazz/JazzData.package"))?;
+    let entry = package
+        .entries()
+        .iter()
+        .find(|entry| {
+            entry.tgi.type_id == oh_formats::save_native::sacs::GRAPH_TYPE
+                && entry.tgi.instance == 0xe9a2_077e_d456_29ff
+        })
+        .context("installed idle graph")?;
+    let graph = Arc::new(oh_formats::save_native::sacs::parse_graph_definitions(
+        &package.read(entry)?,
+    )?);
+    let clips = installed_clips(&root)?;
+    // No installed clip is named by the empty string, whatever its ages.
+    let empty = 0x4bf2_9ce4_8422_2325_u64;
+    assert!(clips.iter().all(|key| (key.instance ^ empty) << 16 != 0));
+    let (x, standing, standing_idle, dynamic_idle) =
+        (0x050c_5d67, 0xa048_2d0d, 0x7c34_5e4e, 0xc9fb_4bdd);
+    let (age, child, high_lod, yes) = (0x1dc8_5dfc, 0xfff7_5a95, 0xccef_f7c2, 0x3a61_89a6);
+    let mut driver = SavedDriver::new_runtime(entry.tgi, graph, -2);
+    let mut out = Frame::default();
+    subscribe(&mut driver);
+    driver.set_actor(x, 801);
+    driver.set_param(age, child);
+    driver.set_param(high_lod, yes);
+    assert!(driver.enter(x, standing, &mut out).is_ok());
+    let scene = &mut (|_| true, || 0.);
+    assert_eq!(driver.run_pass(&mut out, scene, false), Ok(()));
+    assert_eq!(driver.request(x, standing_idle, 0x1c0, &mut out), 0);
+    assert_eq!(driver.run_pass(&mut out, scene, false), Ok(()));
+    assert_eq!(driver.actors[&x].current, standing_idle);
+    // No handler names the clip between the two frame passes. Without a
+    // mounted catalog the pass takes the first key of the empty name.
+    assert_eq!(driver.run_pass(&mut out, scene, false), Ok(()));
+    assert_eq!(driver.actors[&x].current, dynamic_idle);
+    assert!(!driver.ready());
+    let states = Arc::clone(&driver.graph);
+    let (flags, template) = states.transitions[&dynamic_idle]
+        .nodes
+        .values()
+        .find_map(|node| match node {
+            Action::Animate {
+                clip: Some(clip @ ClipSource::Template(_)),
+                flags,
+                ..
+            } => Some((*flags, clip)),
+            _ => None,
+        })
+        .context("named Play of dynamic_idle")?;
+    let mut tried = Vec::new();
+    let clip = driver.resolve_clip(x, x, flags, template, |key| {
+        tried.push(*key);
+        clips.contains(key)
+    });
+    let name = |name| crate::clip_ids::clip_instance_from_name(name).unwrap();
+    assert_eq!(
+        tried.iter().map(|key| key.instance).collect::<Vec<_>>(),
+        [
+            crate::clip_ids::instance_for_ages(empty, child, 0),
+            empty,
+            name("c_missingAnimation_demo"),
+        ]
+    );
+    assert_eq!(clip, Ok(tried[2]));
+    println!("clips {} missing animation clip {}", clips.len(), tried[2]);
+    Ok(())
+}
+
+#[test]
+fn a_play_whose_name_parameter_has_no_text_looks_up_the_rest_of_the_name() {
+    let play = |template: &str| Action::Animate {
+        actor: Some(22),
+        clip: Some(ClipSource::Template(template.to_owned())),
+        mask: None,
+        flags: 0,
+        priority: 0,
+        speed: 1f32.to_bits(),
+        links: vec![],
+    };
+    // Parameter 13 is declared with a number only, 0x7777 is not declared.
+    for (template, name) in [("a_{0xd}_x", "a__x"), ("a_x{0x7777}", "a_x"), ("{0xd}", "")] {
+        let mut driver = fixture();
+        Arc::get_mut(&mut driver.graph)
+            .unwrap()
+            .transitions
+            .insert(2, state(0, &[3], vec![play(template)]));
+        let mut out = Frame::default();
+        assert_eq!(driver.request(22, 3, NORMAL | REENTER, &mut out), 0);
+        assert_eq!(driver.advance_in(&mut out, &mut (|_| true, || 0.)), Ok(()));
+        let clips: Vec<_> = out
+            .changes
+            .iter()
+            .filter_map(|change| match change {
+                TrackChange::Play { clip, .. } => Some(clip.instance),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            clips,
+            [crate::clip_ids::clip_instance_for_ages(name, 0, 0).unwrap()]
+        );
+    }
+}
+
 #[test]
 fn arrival_in_a_looping_state_ends_a_frame_pass_but_not_a_direct_one() {
     let arrivals = |out: &mut Frame| events(out).iter().filter(|&&e| e == (3, 4)).count();
@@ -1322,12 +1454,12 @@ fn a_refused_decision_names_its_node_and_check() {
         (
             vec![animate(
                 22,
-                Some(ClipSource::Template("a_{0xd}_x".to_owned())),
+                Some(ClipSource::Template("a_{0xd_x".to_owned())),
                 1.,
             )],
             Check::Clip {
                 actor: 22,
-                check: "clip_template_parameter_without_text",
+                check: "clip_template_brace",
             },
         ),
     ];
@@ -1405,7 +1537,7 @@ fn a_refusal_prints_every_input_in_one_line() {
         node: Some(0x1000_0005),
         check: Check::Clip {
             actor: 0x050c_5d66,
-            check: "clip_template_parameter_empty",
+            check: "clip_template_brace",
         },
     }
     .to_string();
@@ -1413,6 +1545,6 @@ fn a_refusal_prints_every_input_in_one_line() {
         line,
         "actor=050C5D67 object=8B0900514BB83D20 current=A0482D0D state=C7CA73EA \
          target=D1FE865E flags=000001C0 node=10000005 \
-         check=Play.clip_template_parameter_empty role=050C5D66"
+         check=Play.clip_template_brace role=050C5D66"
     );
 }
