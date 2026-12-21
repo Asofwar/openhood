@@ -4721,7 +4721,9 @@ pub(crate) fn stop_object_sound(owner: u64, handle: Option<u32>) {
     };
     if has_audio(reader, owner) {
         advance_sound_clock(reader);
-        if let Some(handle) = handle {
+        if reader.dynamic.get(&owner).is_some_and(|d| !d.audio_active) {
+            reader.sounds.stop_inactive(owner, handle);
+        } else if let Some(handle) = handle {
             if !reader.sounds.stop(owner, handle) {
                 stop_script_sound(reader, handle);
             }

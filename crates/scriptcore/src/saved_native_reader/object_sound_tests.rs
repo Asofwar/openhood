@@ -520,3 +520,56 @@ fn an_ended_array_child_does_not_take_a_later_sound_with_its_id_along() -> Resul
     assert!(can_post_load(mounted.handle()));
     Ok(())
 }
+
+/// An object in the scene whose looped event has ended by itself.
+fn owner_of_an_ended_loop() -> Result<(u64, u32)> {
+    let owner = create_model(false, true)?;
+    update(|reader| {
+        reader
+            .sound_sources
+            .insert("loop".into(), Source::QualityRejected);
+    });
+    add_object_to_scene(owner);
+    let id = start_object_sound(owner, "loop", 1, START);
+    assert_eq!(finished(), [(id, Some(owner))]);
+    Ok((owner, id))
+}
+
+#[test]
+fn an_ended_loop_stopped_in_the_scene_is_dropped_when_its_object_returns() -> Result<()> {
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let mounted = mount()?;
+    let (owner, id) = owner_of_an_ended_loop()?;
+    stop_object_sound(owner, Some(id));
+    assert!(finished().is_empty());
+    remove_object_from_manager(owner);
+    add_object_to_scene(owner);
+    assert!(finished().is_empty());
+    assert!(can_post_load(mounted.handle()));
+    // None of the object's eight places is taken any more.
+    for _ in 0..8 {
+        assert_ne!(start_object_sound(owner, "loop", 1, START), 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_stop_outside_the_scene_completes_an_ended_loop_and_drops_it() -> Result<()> {
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let mounted = mount()?;
+    // By its ID, and with every sound of the object.
+    for all in [false, true] {
+        let (owner, id) = owner_of_an_ended_loop()?;
+        remove_object_from_manager(owner);
+        stop_object_sound(owner, (!all).then_some(id));
+        assert_eq!(finished(), [(id, Some(owner))]);
+        add_object_to_scene(owner);
+        assert!(finished().is_empty());
+        for _ in 0..8 {
+            assert_ne!(start_object_sound(owner, "loop", 1, START), 0);
+        }
+        finished();
+    }
+    assert!(can_post_load(mounted.handle()));
+    Ok(())
+}

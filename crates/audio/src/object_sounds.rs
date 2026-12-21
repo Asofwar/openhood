@@ -1137,7 +1137,17 @@ impl ObjectSounds {
 
     /// Queue retained events on the component's transition back to active.
     /// The caller resolves each pending event again using its original ID.
+    /// An event stopped after its voice had ended has no name any more; its
+    /// record is dropped and its ID returned.
     pub fn reactivate(&mut self, owner: u64) {
+        self.sounds.retain(|s| {
+            let stopped =
+                s.owner == Some(owner) && s.event.is_empty() && matches!(s.state, State::Finished);
+            if stopped {
+                self.ids.put(s.handle);
+            }
+            !stopped
+        });
         for sound in &mut self.sounds {
             if sound.owner == Some(owner)
                 && sound.retain_on_finish
@@ -1310,6 +1320,28 @@ impl ObjectSounds {
             return self.complete(handle);
         }
         self.stop_handle(handle)
+    }
+
+    /// Stop one sound, or every sound, of an owner outside the active
+    /// scene. A sound without a voice completes at once and is dropped, even
+    /// when its last voice had already ended.
+    pub fn stop_inactive(&mut self, owner: u64, handle: Option<u32>) {
+        let handles: Vec<u32> = self
+            .sounds
+            .iter()
+            .filter(|s| s.owner == Some(owner) && handle.map_or(true, |h| h == s.handle))
+            .map(|s| s.handle)
+            .collect();
+        for handle in handles {
+            self.stop(owner, handle);
+            if self
+                .sounds
+                .iter()
+                .any(|s| s.handle == handle && matches!(s.state, State::Finished))
+            {
+                self.complete(handle);
+            }
+        }
     }
 
     /// Stop an active owner's voices without clearing the saved event names.
