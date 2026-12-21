@@ -205,6 +205,16 @@ impl Source {
             _library: None,
         }
     }
+
+    /// [`Self::empty_fixture`] with live input queues.
+    #[cfg(test)]
+    pub(super) fn input_fixture(mouse: QueueUiMouseV1, key: QueueUiKeyV1) -> Self {
+        Self {
+            queue_mouse: Some(mouse),
+            queue_key: Some(key),
+            ..Self::empty_fixture()
+        }
+    }
 }
 
 struct Texture {

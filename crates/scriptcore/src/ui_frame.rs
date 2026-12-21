@@ -161,8 +161,9 @@ impl UiMouseV1 {
     pub const WHEEL: u32 = 9;
 }
 
-/// Zero rejects an invalid packet. A press returning two starts on the HUD
-/// and must not also begin a manual camera drag. Other accepted packets return one.
+/// Zero rejects an invalid packet. A press or a wheel notch returning two is on
+/// the HUD and must not also turn or move the manual camera. Other accepted
+/// packets return one.
 pub type QueueUiMouseV1 = extern "C" fn(UiMouseV1) -> i32;
 pub const QUEUE_UI_MOUSE_SYMBOL_V1: &[u8] = b"oh_queue_ui_mouse_v1\0";
 

@@ -654,6 +654,14 @@ fn a_scene_click_is_not_an_hud_drag_but_capture_owns_the_next_press() {
     };
     assert!(!lock(&windows).hud_press([0.8, 0.5]));
     assert!(lock(&windows).hud_press([0.25, 0.5]));
+    // The wheel turns either a HUD list or the camera, never both.
+    for (x, status) in [(0.8, 1), (0.25, 2)] {
+        let wheel = UiMouseV1 {
+            key: 120,
+            ..mouse(UiMouseV1::WHEEL, x)
+        };
+        assert_eq!(queue_with(&windows, wheel), status);
+    }
     router.pointer(mouse(DOWN, 0.25));
     assert_eq!(router.slot(MOUSE).capture, Some(b));
     assert!(lock(&windows).hud_press([0.8, 0.5]));
