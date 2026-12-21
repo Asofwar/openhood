@@ -16,7 +16,7 @@ mod request;
 pub(super) use props::{PropOutcome, Scene};
 #[cfg(any(native_stubs, test))]
 pub(super) use request::TrackChange;
-pub(super) use request::{Bridge, Frame, Refusal};
+pub(super) use request::{Bridge, EnterRelease, Frame, Refusal};
 
 pub(crate) const DRIVER_TAG: u8 = 0x20;
 
@@ -81,7 +81,11 @@ pub(crate) struct SavedDriver {
     source: DriverSource,
     graph: Arc<GraphDefinitions>,
     bindings: BTreeMap<u32, u64>,
+    /// Roles whose object the driver destroys when it is displaced. A
+    /// `Prop` node sets the mark on an empty role; nothing clears it.
     owned_props: BTreeSet<u32>,
+    /// Owned roles whose current object a `Prop` node created.
+    created_props: BTreeSet<u32>,
     mirrored: BTreeSet<u32>,
     parameters: BTreeMap<u32, u32>,
     parameter_order: Vec<u32>,
@@ -127,6 +131,13 @@ impl SavedDriver {
             walkers: saved.actors.iter().map(|a| a.name).collect(),
             selected_actor: saved.selected_actor,
             owned_props: saved
+                .actors
+                .iter()
+                .filter(|actor| actor.version & 1 != 0)
+                .map(|actor| actor.name)
+                .collect(),
+            // The save does not tell a created object from a bound one.
+            created_props: saved
                 .actors
                 .iter()
                 .filter(|actor| actor.object != 0 && actor.version & 1 != 0)
@@ -184,6 +195,7 @@ impl SavedDriver {
             graph,
             bindings: BTreeMap::new(),
             owned_props: BTreeSet::new(),
+            created_props: BTreeSet::new(),
             mirrored: BTreeSet::new(),
             parameters: BTreeMap::new(),
             parameter_order: Vec::new(),
@@ -222,7 +234,7 @@ impl SavedDriver {
         if self.actors.keys().any(|&other| other != actor) {
             return None;
         }
-        if self.owned_props.contains(&actor) {
+        if self.created_props.contains(&actor) {
             return None;
         }
         let (key, first) = match &self.source {
@@ -399,7 +411,7 @@ impl SavedDriver {
         if self.has_actor(name) {
             if self.bindings.get(&name) != Some(&object) {
                 self.actors.remove(&name);
-                retired = self.release_role(name);
+                retired = self.displace(name);
             }
             self.remember_walker(name);
             self.bindings.insert(name, object);

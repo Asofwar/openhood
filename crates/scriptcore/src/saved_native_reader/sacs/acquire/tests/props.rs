@@ -18,6 +18,12 @@ const CLIP: Tgi = Tgi {
     instance: 73,
 };
 
+const RIG: Tgi = Tgi {
+    type_id: types::RIG,
+    group: 0,
+    instance: 74,
+};
+
 fn resources() -> Result<SavedWorldMount> {
     let mut body = vec![7];
     for component in [
@@ -67,6 +73,7 @@ fn resources() -> Result<SavedWorldMount> {
         &component_queries::playback::fixture_clip(5, 0.125),
         false,
     )?;
+    writer.add(RIG, b"rig", false)?;
     mount_saved_world(Package::from_bytes(writer.finish()?)?.into(), None, None)
 }
 
@@ -196,7 +203,7 @@ fn prop_play_replaces_an_owned_object_and_driver_release_retires_the_last_one() 
 }
 
 #[test]
-fn external_bindings_and_null_roles_keep_the_successor_but_never_create_a_prop() -> Result<()> {
+fn an_object_bound_to_a_prop_role_becomes_the_drivers_prop() -> Result<()> {
     let _guard = TEST_WORLD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -206,8 +213,11 @@ fn external_bindings_and_null_roles_keep_the_successor_but_never_create_a_prop()
     sacs::enter_sacs_state(handle, 22, 1);
     assert_eq!(sacs::update_sacs(), 1);
     let first = only_prop();
+    // The node took role 23 for the driver, so the role stays owned.
     reader::set_driver_actor(handle, 23, HOST + 1);
     assert_eq!(reader::object_is_valid(first), 0);
+    // Nodes of a resource type nothing is built from, and nodes without a
+    // role, leave the bound object where it is.
     for state in [4, 5] {
         sacs::enter_sacs_state(handle, 22, state);
         assert_eq!(sacs::update_sacs(), 1);
@@ -219,8 +229,70 @@ fn external_bindings_and_null_roles_keep_the_successor_but_never_create_a_prop()
             CLIP.instance
         );
     }
-    release_object(handle, u32::from(DRIVER_TAG));
     assert_eq!(reader::object_is_valid(HOST + 1), 1);
+    // A saved object can only be destroyed in a published world.
+    READERS
+        .lock()
+        .unwrap()
+        .active
+        .as_mut()
+        .unwrap()
+        .pending_adds_started = true;
+    release_object(handle, u32::from(DRIVER_TAG));
+    assert_eq!(reader::object_is_valid(HOST + 1), 0);
+    assert_eq!(reader::object_is_valid(HOST), 1);
+    assert!(world.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn set_actor_leaves_the_role_to_an_animated_object_without_a_rig() -> Result<()> {
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let world = mount()?;
+    let _resources = resources()?;
+    let handle = fixture();
+    sacs::enter_sacs_state(handle, 22, 1);
+    assert_eq!(sacs::update_sacs(), 1);
+    let first = only_prop();
+    let with_reader = |change: &dyn Fn(&mut Reader)| {
+        change(READERS.lock().unwrap().active.as_mut().unwrap());
+    };
+    with_reader(&|reader| {
+        let animated = component_queries::SavedComponents::from_catalog(true);
+        reader.components.insert(HOST + 1, animated);
+        reader.animation_rigs.remove(&(HOST + 1));
+    });
+    // Neither written nor destroyed: the role keeps the prop of the node.
+    reader::set_driver_actor(handle, 23, HOST + 1);
+    assert_eq!(reader::object_is_valid(first), 1);
+    // A rig key nothing can be loaded from is no rig either.
+    let missing = Tgi {
+        instance: 75,
+        ..RIG
+    };
+    with_reader(&|reader| {
+        reader.animation_rigs.insert(HOST + 1, (missing, false));
+    });
+    reader::set_driver_actor(handle, 23, HOST + 1);
+    assert_eq!(reader::object_is_valid(first), 1);
+    // A failed SetRig releases the rig the object had.
+    with_reader(&|reader| {
+        reader.animation_rigs.insert(HOST + 1, (RIG, false));
+    });
+    assert_eq!(reader::slot_links::set_rig(HOST + 1, missing), 0);
+    reader::set_driver_actor(handle, 23, HOST + 1);
+    assert_eq!(reader::object_is_valid(first), 1);
+    with_reader(&|reader| {
+        reader.animation_rigs.insert(HOST + 1, (RIG, false));
+    });
+    reader::set_driver_actor(handle, 23, HOST + 1);
+    assert_eq!(reader::object_is_valid(first), 0);
+    // The role took the object: it goes with the driver.
+    with_reader(&|reader| reader.pending_adds_started = true);
+    release_object(handle, u32::from(DRIVER_TAG));
+    assert_eq!(reader::object_is_valid(HOST + 1), 0);
     assert!(world.unsupported_calls()?.is_empty());
     Ok(())
 }
@@ -259,7 +331,7 @@ fn independent_actor_protection_keeps_the_following_play_and_host_teardown_retir
 }
 
 #[test]
-fn failed_successor_rolls_back_the_new_prop_and_reset_releases_the_original() -> Result<()> {
+fn a_refused_pass_takes_back_its_new_prop_and_reset_releases_the_original() -> Result<()> {
     let _guard = TEST_WORLD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -269,16 +341,21 @@ fn failed_successor_rolls_back_the_new_prop_and_reset_releases_the_original() ->
     sacs::enter_sacs_state(handle, 22, 1);
     assert_eq!(sacs::update_sacs(), 1);
     let original = only_prop();
-    for state in [3, 4] {
-        sacs::enter_sacs_state(handle, 22, state);
-        assert_eq!(sacs::update_sacs(), 0);
-        assert_eq!(only_prop(), original);
-    }
+    // The successor plays on an undeclared actor: the pass is refused and
+    // the prop it had just created is taken back.
+    sacs::enter_sacs_state(handle, 22, 3);
+    assert_eq!(sacs::update_sacs(), 0);
+    assert_eq!(only_prop(), original);
+    // A node of a resource type nothing is built from creates nothing and
+    // leaves the role's object alone; the pass goes on.
+    sacs::enter_sacs_state(handle, 22, 4);
+    assert_eq!(sacs::update_sacs(), 1);
+    assert_eq!(only_prop(), original);
     assert_eq!(sacs::request_state(handle, 22, 0x6629_5bc8, 0, 0, 0, 0), 0);
     assert_eq!(reader::object_is_valid(original), 0);
     assert_eq!(
         world.unsupported_calls()?.get("SACS_RequestStateImpl"),
-        Some(&2)
+        Some(&1)
     );
     Ok(())
 }

@@ -8,13 +8,14 @@ use super::Origin;
 use crate::{
     object_factory,
     saved_sacs::{PropOutcome, Scene},
-    saved_world_objects::resource_substitutions::first_installed,
 };
 use anyhow::{ensure, Context, Result};
 use oh_dbpf::Tgi;
 use oh_formats::{objd, types};
 
 const PROP_RESOURCE: u32 = 0x139f_7591;
+/// A composite definition the original also builds props from.
+const COMPOSITE_RESOURCE: u32 = 0x02d6_e559;
 
 fn object_key(mut key: Tgi, name: Option<&str>) -> Option<Tgi> {
     if let Some(name) = name {
@@ -36,6 +37,58 @@ impl Reader {
         self.components
             .get(&guid)
             .is_some_and(|components| components.lacks_animation())
+    }
+}
+
+/// What `SetActor` does with a non-empty object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::saved_native_reader) enum ActorBind {
+    /// The role takes the object.
+    Write,
+    /// The role is left as it was: nothing is written and nothing destroyed.
+    Skip,
+    /// Whether the object has an Animation component is not known here.
+    Unknown,
+}
+
+/// `SetActor` leaves the role alone for an object that has an Animation
+/// component without a rig, unless it is a Sim. See the role ownership
+/// section of `docs/scriptcore/SACS.md`.
+pub(in crate::saved_native_reader) fn actor_bind(
+    components: Option<&super::super::component_queries::SavedComponents>,
+    has_rig: bool,
+) -> ActorBind {
+    match components {
+        Some(found) if found.is_sim() => ActorBind::Write,
+        Some(found) if found.has_animation_component() => {
+            if has_rig {
+                ActorBind::Write
+            } else {
+                ActorBind::Skip
+            }
+        }
+        Some(found) if found.lacks_animation() => ActorBind::Write,
+        _ => ActorBind::Unknown,
+    }
+}
+
+/// Whether a lookup of the rig key opens a RIG resource.
+fn rig_exists(rig: Tgi) -> bool {
+    rig.type_id == types::RIG
+        && (crate::manager_key::present(rig, crate::save_resource_scope::contains)
+            || crate::resources::player_vfs().is_ok_and(|vfs| vfs.find(&rig).is_some()))
+}
+
+impl Reader {
+    /// A rig counts only while its resource can be opened. A failed
+    /// `SetRig` has already taken the key away, and a clone has the key of
+    /// its source or none.
+    pub(in crate::saved_native_reader) fn actor_bind(&self, guid: u64) -> ActorBind {
+        let has_rig = self
+            .animation_rigs
+            .get(&guid)
+            .is_some_and(|&(rig, _)| rig_exists(rig));
+        actor_bind(self.components.get(&guid), has_rig)
     }
 }
 
@@ -62,15 +115,18 @@ impl Scene for DriverScene<'_> {
     fn create_prop(&mut self, owner: u64, key: Tgi, name: Option<&str>) -> PropOutcome {
         let origin = self.origin.step("create_prop");
         let created = (|| {
-            let key = object_key(key, name).context("unsupported prop resource type")?;
-            let Some((found, data)) = first_installed(key, object_factory::saved_or_catalog)?
-            else {
-                // Not a refusal, but a prop that never appears must leave a
-                // line in an ordinary run: once for each key.
-                if self.reader.absent_props.insert(key) {
-                    eprintln!("{}", super::absent_prop_line(&origin, key));
-                }
-                return Ok(PropOutcome::Absent);
+            let Some(key) = object_key(key, name) else {
+                // The node builds a prop from three resource types and
+                // creates nothing for any other. Two of the three are not
+                // implemented here.
+                ensure!(
+                    !matches!(key.type_id, COMPOSITE_RESOURCE | types::OBJD),
+                    "unsupported prop resource type"
+                );
+                return Ok(absent(self.reader, &origin, key));
+            };
+            let Some((found, data)) = object_factory::find_saved_or_catalog(key)? else {
+                return Ok(absent(self.reader, &origin, key));
             };
             create(self.reader, owner, found, &data, &origin).map(PropOutcome::Created)
         })();
@@ -83,6 +139,15 @@ impl Scene for DriverScene<'_> {
     fn retire_prop(&mut self, guid: u64) {
         retire_prop(self.reader, guid, &self.origin.step("retire_prop"));
     }
+}
+
+/// Not a refusal, but a prop that never appears must leave a line in an
+/// ordinary run: once for each key.
+fn absent(reader: &mut Reader, origin: &Origin, key: Tgi) -> PropOutcome {
+    if reader.absent_props.insert(key) {
+        eprintln!("{}", super::absent_prop_line(origin, key));
+    }
+    PropOutcome::Absent
 }
 
 fn retire_prop(reader: &mut Reader, guid: u64, origin: &Origin) {
@@ -176,6 +241,37 @@ fn create(reader: &mut Reader, owner: u64, key: Tgi, data: &[u8], origin: &Origi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_animated_object_without_a_rig_is_refused_a_role() {
+        use crate::saved_native_reader::component_queries::SavedComponents;
+        let outfit = Tgi {
+            type_id: 1,
+            group: 2,
+            instance: 3,
+        };
+        let animated = SavedComponents::from_catalog(true);
+        let sim = SavedComponents::catalog_sim(outfit, true);
+        for (components, has_rig, expected) in [
+            (Some(&animated), false, ActorBind::Skip),
+            (Some(&animated), true, ActorBind::Write),
+            (Some(&sim), false, ActorBind::Write),
+            (
+                Some(&SavedComponents::from_catalog(false)),
+                false,
+                ActorBind::Write,
+            ),
+            // A saved object may have Animation without saved state.
+            (
+                Some(&SavedComponents::created_object(false)),
+                false,
+                ActorBind::Unknown,
+            ),
+            (None, false, ActorBind::Unknown),
+        ] {
+            assert_eq!(actor_bind(components, has_rig), expected);
+        }
+    }
     use oh_formats::save_native::sacs::{self, Action};
     use std::collections::BTreeMap;
 
@@ -212,7 +308,7 @@ mod tests {
             };
             keys += 1;
             nodes += count;
-            match first_installed(key, object_factory::saved_or_catalog)? {
+            match object_factory::find_saved_or_catalog(key)? {
                 Some((found, _)) if found == key => {}
                 Some((found, _)) => {
                     paired += 1;
@@ -231,6 +327,108 @@ mod tests {
             vfs.len()
         );
         ensure!(nodes != 0, "the install has no Prop nodes");
+        Ok(())
+    }
+    /// How much of the install a lookup reaches only through the paired key:
+    /// the fixed clip keys of `Play` nodes, and for every type the resources
+    /// kept in a bit-27 group that some base request reaches only through
+    /// the pair. Prints counters and keys only.
+    #[test]
+    #[ignore = "uses the installed game through the player mount"]
+    fn installed_keys_found_only_through_the_paired_key_are_counted() -> Result<()> {
+        use crate::manager_key::paired_key;
+        use oh_formats::save_native::sacs::ClipSource;
+        use std::collections::BTreeSet;
+
+        let vfs = crate::resources::player_vfs()?;
+        let mut clips: BTreeMap<Tgi, usize> = BTreeMap::new();
+        for entry in vfs.iter_type(sacs::GRAPH_TYPE) {
+            let graph = sacs::parse_graph_definitions(&vfs.read(&entry)?)?;
+            for node in graph.transitions.values().flat_map(|s| s.nodes.values()) {
+                if let Action::Animate {
+                    clip: Some(ClipSource::Key(key)),
+                    ..
+                } = node
+                {
+                    *clips.entry(*key).or_default() += 1;
+                }
+            }
+        }
+        let (mut exact, mut paired, mut absent) = ([0; 2], [0; 2], [0; 2]);
+        for (&key, &nodes) in &clips {
+            let count = match vfs.find(&key).map(|found| found.tgi()) {
+                Some(under) if under == key => &mut exact,
+                Some(under) => {
+                    eprintln!("R37P clip paired {key} found={under} nodes={nodes}");
+                    &mut paired
+                }
+                None => &mut absent,
+            };
+            count[0] += 1;
+            count[1] += nodes;
+        }
+        eprintln!(
+            "R37P play keys={} exact={exact:?} paired={paired:?} absent_base={absent:?} \
+             (keys, nodes)",
+            clips.len()
+        );
+        // Every stored key in a bit-27 group, by type: how many of them have
+        // a base request no package answers exactly, so that only the paired
+        // lookup reaches them. A model type pairs the instance as well.
+        let bit = u64::from(0x0800_0000_u32);
+        let keys: BTreeSet<Tgi> = vfs.iter().map(|entry| entry.tgi()).collect();
+        let mut types_seen: BTreeMap<u32, [usize; 3]> = BTreeMap::new();
+        for stored in &keys {
+            let count = types_seen.entry(stored.type_id).or_default();
+            count[0] += 1;
+            if stored.group & 0xf800_0000 != 0x0800_0000 {
+                continue;
+            }
+            count[1] += 1;
+            let request = |instance| Tgi {
+                group: stored.group ^ 0x0800_0000,
+                instance,
+                ..*stored
+            };
+            let requests = [stored.instance, stored.instance ^ bit].map(request);
+            if requests
+                .iter()
+                .any(|asked| paired_key(*asked) == Some(*stored) && !keys.contains(asked))
+            {
+                count[2] += 1;
+            }
+        }
+        for (type_id, [all, pair_group, only_paired]) in &types_seen {
+            if *only_paired != 0 {
+                eprintln!(
+                    "R37P type {type_id:08X} keys={all} pair_group={pair_group} \
+                     only_through_pair={only_paired}"
+                );
+            }
+        }
+        // The fixed keys OpenHood checks for existence and then reads.
+        let asked = [
+            ("thumbnail sizes", 0x1f88_6ead, 0, 0x03f6_2529_d665_a8df),
+            (
+                "deck floor",
+                oh_formats::catalog_wall::FINISH_TYPE,
+                0,
+                crate::clip_ids::name_hash(b"Floor_wood_Planks"),
+            ),
+        ];
+        for (name, type_id, group, instance) in asked {
+            let key = Tgi {
+                type_id,
+                group,
+                instance,
+            };
+            eprintln!(
+                "R37P fixed {name} {key} exact={} found={}",
+                vfs.get(&key).is_some(),
+                vfs.find(&key).is_some()
+            );
+        }
+        ensure!(!clips.is_empty(), "the install has no fixed Play keys");
         Ok(())
     }
 }

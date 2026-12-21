@@ -25,7 +25,7 @@ const HOLE: Tgi = Tgi {
 
 pub(super) fn catalog_resource(key: Tgi) -> Result<Option<Cow<'static, [u8]>>> {
     let vfs = crate::resources::player_vfs()?;
-    vfs.get(&key).map(|entry| vfs.read(&entry)).transpose()
+    vfs.find(&key).map(|entry| vfs.read(&entry)).transpose()
 }
 
 pub(super) fn catalog(lot: &Lot<'_>, product: Tgi) -> Result<Option<Finish>> {

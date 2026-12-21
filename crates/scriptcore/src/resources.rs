@@ -185,7 +185,8 @@ pub(super) fn find_installed_resource(key: Tgi) -> Result<Option<Cow<'static, [u
         .get()
         .context("installed resources are unavailable")?
         .vfs;
-    vfs.get(&key)
+    // A lookup opens the key or, when no package has it, its paired key.
+    vfs.find(&key)
         .map(|resource| {
             vfs.read(&resource)
                 .with_context(|| format!("read installed resource {key}"))
@@ -727,12 +728,13 @@ pub(crate) fn resource_exists(resource_key: [u8; 16]) -> i8 {
     i8::from(resource_exists_by_key(&key))
 }
 
-/// Whether the installed packages hold the key, or `None` before the game
-/// lookup is ready.
+/// Whether a lookup of the key finds a resource in the installed packages,
+/// under the key or its paired key, or `None` before the game lookup is
+/// ready.
 pub(crate) fn installed_resource_exists(key: &Tgi) -> Option<bool> {
     XML_RESOURCES
         .get()
-        .map(|resources| resources.vfs.get(key).is_some())
+        .map(|resources| resources.vfs.find(key).is_some())
 }
 
 /// The UI can also load memory images before any save is written.
@@ -1099,8 +1101,23 @@ pub(crate) fn decode_xml_text(bytes: &[u8]) -> Result<Cow<'_, str>> {
     Ok(Cow::Borrowed(str::from_utf8(bytes)?))
 }
 
+/// Reads the resource stored under exactly `key`. The managed XML loads use
+/// this: like the managed existence check they do not try the paired key.
 fn read_resource(resources: &XmlResources, key: Tgi) -> Result<Option<Cow<'_, [u8]>>> {
-    let Some(entry) = resources.vfs.get(&key) else {
+    read_entry(resources, resources.vfs.get(&key))
+}
+
+/// Reads what a lookup of `key` opens: the key or its paired key, as
+/// [`installed_resource_exists`] answers.
+fn read_lookup(resources: &XmlResources, key: Tgi) -> Result<Option<Cow<'_, [u8]>>> {
+    read_entry(resources, resources.vfs.find(&key))
+}
+
+fn read_entry(
+    resources: &XmlResources,
+    entry: Option<oh_vfs::ResourceRef>,
+) -> Result<Option<Cow<'_, [u8]>>> {
+    let Some(entry) = entry else {
         return Ok(None);
     };
     let bytes = match resources.vfs.read(&entry) {
@@ -1128,7 +1145,7 @@ pub(crate) fn installed_bytes(key: Tgi) -> Result<Option<Cow<'static, [u8]>>> {
     let Some(resources) = XML_RESOURCES.get() else {
         return Ok(None);
     };
-    read_resource(resources, key)
+    read_lookup(resources, key)
 }
 
 #[cfg(test)]
@@ -1251,7 +1268,7 @@ mod tests {
     #[test]
     fn a_suppressed_document_has_no_stream_even_when_a_lower_package_has_xml() -> anyhow::Result<()>
     {
-        use super::{parse_resource, read_resource, XmlResources};
+        use super::{parse_resource, read_lookup, read_resource, XmlResources};
         use oh_dbpf::PackageWriter;
         use oh_vfs::{Source, Vfs};
 
@@ -1274,6 +1291,17 @@ mod tests {
         let mut writer = PackageWriter::new();
         writer.add(key, b"<previous/>", false)?;
         writer.add(active, b"<visible/>", false)?;
+        // `key` also has a pair, and `paired` lies only under its pair.
+        let pair = |key: Tgi| Tgi {
+            group: 0x0800_0000,
+            ..key
+        };
+        let paired = Tgi {
+            instance: 14,
+            ..key
+        };
+        writer.add(pair(key), b"<pair/>", false)?;
+        writer.add(pair(paired), b"<paired/>", false)?;
         std::fs::write(&base, writer.finish()?)?;
         let mut writer = PackageWriter::new();
         writer.add(key, &[0], false)?;
@@ -1300,6 +1328,16 @@ mod tests {
             Some(&b"<visible/>"[..])
         );
         assert!(!parse_resource(&resources, active)?.is_null());
+        // The managed XML load stays exact, as the managed existence check is.
+        assert!(read_resource(&resources, paired)?.is_none());
+        assert!(parse_resource(&resources, paired)?.is_null());
+        // The installed read follows `installed_resource_exists` to the pair,
+        // but an exact record without a stream ends the search.
+        assert_eq!(
+            read_lookup(&resources, paired)?.as_deref(),
+            Some(&b"<paired/>"[..])
+        );
+        assert!(read_lookup(&resources, key)?.is_none());
         Ok(())
     }
 

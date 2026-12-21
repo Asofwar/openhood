@@ -149,6 +149,10 @@ extern "system" fn live_source(
 }
 
 fn held_clip(scratch: &std::path::Path) -> Result<Vfs> {
+    held_clip_in(scratch, 0)
+}
+
+fn held_clip_in(scratch: &std::path::Path, group: u32) -> Result<Vfs> {
     // One held CLIP translation moves the root one unit on X in both frames.
     let mut clip = vec![0; 40];
     clip.extend(b"_S3Clip_");
@@ -164,11 +168,12 @@ fn held_clip(scratch: &std::path::Path) -> Result<Vfs> {
     clip[12..16].copy_from_slice(&28u32.to_le_bytes());
     let key = Tgi {
         type_id: oh_formats::types::CLIP,
-        group: 0,
+        group,
         instance: 9,
     };
     let mut writer = oh_dbpf::PackageWriter::new();
     writer.add(key, &clip, false)?;
+    std::fs::create_dir_all(scratch)?;
     let package = scratch.join("held.package");
     std::fs::write(&package, writer.finish()?)?;
     Vfs::with_cache(
@@ -239,6 +244,28 @@ fn cached_live_actor_reposes_when_only_its_joint_rotation_changes() -> Result<()
     assert_eq!(a[0].w_axis, translated.w_axis);
     assert_eq!(b[0].w_axis, translated.w_axis);
     assert_eq!(palette(&reset)?, [translated, placement]);
+    Ok(())
+}
+
+/// The scripts keep the key they asked for, so a sample names group 0 even
+/// when the clip was found, and lies, under the paired group.
+#[test]
+fn a_sample_poses_from_a_clip_kept_only_under_the_paired_group() -> Result<()> {
+    let scratch = tempfile::tempdir()?;
+    let vfs = held_clip_in(scratch.path(), 0x0800_0000)?;
+    let sample = held_sample();
+    assert_eq!(sample.clip_group, 0);
+    let placement = Mat4::from_translation(Vec3::new(3., 4., 5.));
+    let palette = root_rig()?.palette(&vfs, &[sample], &[], &[], placement)?;
+    assert_eq!(
+        palette,
+        [placement * Mat4::from_translation(Vec3::X), placement]
+    );
+    // A clip no package has under either key still rejects the pose.
+    let other = held_clip_in(&scratch.path().join("other"), 0x0200_0000)?;
+    assert!(root_rig()?
+        .palette(&other, &[sample], &[], &[], placement)
+        .is_err());
     Ok(())
 }
 

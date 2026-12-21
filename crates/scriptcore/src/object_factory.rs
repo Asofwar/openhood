@@ -598,12 +598,30 @@ pub(super) fn catalog_materials(
     Ok(bindings)
 }
 
+/// The resource a lookup of `key` opens in the save or the player's
+/// packages, by the resource manager's rule: the exact key in either, else
+/// its paired key.
 pub(super) fn saved_or_catalog(key: Tgi) -> Result<Option<std::borrow::Cow<'static, [u8]>>> {
-    if let Some(data) = crate::save_resource_scope::with_resource(&key, |bytes| Ok(bytes.to_vec()))?
-    {
-        return Ok(Some(std::borrow::Cow::Owned(data)));
+    Ok(find_saved_or_catalog(key)?.map(|(_, data)| data))
+}
+
+/// [`saved_or_catalog`] with the key the resource was found under.
+pub(super) fn find_saved_or_catalog(
+    key: Tgi,
+) -> Result<Option<(Tgi, std::borrow::Cow<'static, [u8]>)>> {
+    for key in crate::manager_key::candidates(key) {
+        if let Some(data) =
+            crate::save_resource_scope::with_resource(&key, |bytes| Ok(bytes.to_vec()))?
+        {
+            return Ok(Some((key, std::borrow::Cow::Owned(data))));
+        }
+        // A package that has the key ends the search, even without a stream.
+        let vfs = player_vfs()?;
+        if let Some(entry) = vfs.get(&key) {
+            return Ok(read_stream(vfs, &entry)?.map(|data| (key, data)));
+        }
     }
-    catalog_resource(key)
+    Ok(None)
 }
 
 pub(super) fn read_model_bindings<'a>(
@@ -650,12 +668,22 @@ pub(super) fn read_model_bindings<'a>(
     })
 }
 
+/// The resource a lookup of `key` opens in the player's packages: under the
+/// key or, when no package has it, under its paired key.
 pub(super) fn catalog_resource(key: Tgi) -> Result<Option<std::borrow::Cow<'static, [u8]>>> {
     let vfs = player_vfs()?;
-    let Some(entry) = vfs.get(&key) else {
+    let Some(entry) = vfs.find(&key) else {
         return Ok(None);
     };
-    match vfs.read(&entry) {
+    read_stream(vfs, &entry)
+}
+
+/// An index entry without a resource stream reads as no resource.
+fn read_stream(
+    vfs: &'static oh_vfs::Vfs,
+    entry: &oh_vfs::ResourceRef,
+) -> Result<Option<std::borrow::Cow<'static, [u8]>>> {
+    match vfs.read(entry) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(error)
             if matches!(

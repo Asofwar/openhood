@@ -1,4 +1,4 @@
-//! Prop roles belong to the driver, except when explicitly bound by a caller.
+//! A role a `Prop` node took stays the driver's own, whoever binds an object to it later.
 
 use super::{SavedDriver, Tgi};
 
@@ -33,17 +33,38 @@ pub(crate) trait Scene {
 }
 
 impl SavedDriver {
+    /// The objects of every owned role, for a reset and for the end of the
+    /// driver. The roles stay owned: nothing clears that mark at run time.
     pub(crate) fn take_props(&mut self) -> impl Iterator<Item = u64> + '_ {
-        std::mem::take(&mut self.owned_props)
-            .into_iter()
-            .filter_map(|actor| self.bindings.remove(&actor))
+        self.created_props.clear();
+        let Self {
+            owned_props,
+            bindings,
+            ..
+        } = self;
+        owned_props
+            .iter()
+            .filter_map(|actor| bindings.remove(actor))
+            .filter(|&object| object != 0)
     }
 
-    pub(super) fn release_role(&mut self, actor: u32) -> Option<u64> {
-        if self.owned_props.remove(&actor) {
-            return self.bindings.remove(&actor);
+    /// The object a role gives up when another one takes its place. An
+    /// owned role destroys it, whoever bound it, and stays owned.
+    pub(super) fn displace(&mut self, actor: u32) -> Option<u64> {
+        self.created_props.remove(&actor);
+        if !self.owned_props.contains(&actor) {
+            return None;
         }
-        None
+        self.bindings.remove(&actor).filter(|&object| object != 0)
+    }
+
+    /// The object a `Prop` node created in a role that enters a state anew.
+    /// An object the caller bound to an owned role is not given up here.
+    pub(super) fn release_created(&mut self, actor: u32) -> Option<u64> {
+        if !self.created_props.remove(&actor) {
+            return None;
+        }
+        self.bindings.remove(&actor).filter(|&object| object != 0)
     }
 }
 
@@ -52,6 +73,8 @@ impl SavedDriver {
 pub(super) struct Props<'a> {
     scene: &'a mut dyn Scene,
     staged: Vec<(u32, u64)>,
+    /// Roles a node took for the driver, with or without an object.
+    claimed: Vec<u32>,
 }
 
 impl<'a> Props<'a> {
@@ -59,6 +82,7 @@ impl<'a> Props<'a> {
         Self {
             scene,
             staged: Vec::new(),
+            claimed: Vec::new(),
         }
     }
 
@@ -94,6 +118,9 @@ impl<'a> Props<'a> {
         {
             return Ok(());
         }
+        // The node marks a role it may fill as owned before it looks the
+        // definition up, so the mark stays when nothing is created.
+        self.claimed.push(actor);
         let owner = self.live_binding(driver, owner).unwrap_or(0);
         let name = parameter.and_then(|id| driver.text_parameters.get(&id).map(String::as_str));
         match self.scene.create_prop(owner, resource, name) {
@@ -105,13 +132,14 @@ impl<'a> Props<'a> {
     }
 
     pub(super) fn commit(mut self, driver: &mut SavedDriver) {
+        driver.owned_props.extend(self.claimed.drain(..));
         for (actor, guid) in self.staged.drain(..) {
-            if let Some(old) = driver.release_role(actor) {
+            if let Some(old) = driver.displace(actor) {
                 self.scene.retire_prop(old);
             }
             driver.remember_walker(actor);
             driver.bindings.insert(actor, guid);
-            driver.owned_props.insert(actor);
+            driver.created_props.insert(actor);
         }
     }
 }
@@ -143,20 +171,101 @@ impl<L: Fn(u64) -> bool, R: FnMut() -> f64> Scene for (L, R) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{tests::fixture, DriverSource, SavedDriver};
+    use super::super::{request::Frame, tests::fixture, DriverSource, SavedDriver};
+    use oh_formats::save_native::sacs::State;
+    use std::sync::Arc;
 
-    #[test]
-    fn saved_ownership_is_independent_of_mirroring_and_releases_each_prop_once() {
+    /// The saved driver with role 22 saved under `version` and `object`.
+    fn restored(version: u16, object: u64) -> SavedDriver {
         let source = fixture().unwrap();
         let DriverSource::Saved(mut saved) = source.source else {
             unreachable!()
         };
-        saved.actors[0].version = 3;
-        let mut driver = SavedDriver::new(saved, source.graph).unwrap();
+        saved.actors[0].version = version;
+        saved.actors[0].object = object;
+        SavedDriver::new(saved, source.graph).unwrap()
+    }
+
+    #[test]
+    fn saved_ownership_is_independent_of_mirroring_and_releases_each_prop_once() {
+        let mut driver = restored(3, 801);
         driver.set_actor(23, 802);
         assert_eq!(driver.take_props().collect::<Vec<_>>(), [801]);
         assert!(driver.take_props().next().is_none());
         assert_eq!(driver.bindings[&23], 802);
         assert!(driver.mirrored.contains(&22));
+    }
+
+    #[test]
+    fn binding_an_owned_role_destroys_each_object_it_displaces() {
+        let mut driver = restored(1, 801);
+        assert_eq!(driver.set_actor(22, 802), Some(801));
+        // The caller's object took an owned role, so it is a prop as well.
+        assert_eq!(driver.set_actor(22, 803), Some(802));
+        assert_eq!(driver.set_actor(22, 803), None);
+        assert_eq!(driver.set_actor(22, 0), Some(803));
+        assert_eq!(driver.set_actor(22, 0), None);
+    }
+
+    #[test]
+    fn ownership_saved_on_an_empty_role_is_restored() {
+        let mut driver = restored(1, 0);
+        assert_eq!(driver.set_actor(22, 802), None);
+        assert_eq!(driver.set_actor(22, 0), Some(802));
+    }
+
+    #[test]
+    #[cfg(native_stubs)]
+    fn ownership_of_an_empty_role_is_saved() {
+        let driver = restored(1, 0);
+        let saved = driver.persisted(|_| None).unwrap();
+        assert_eq!(
+            (saved.actors[0].version & 1, saved.actors[0].object),
+            (1, 0)
+        );
+    }
+
+    #[test]
+    fn a_reset_destroys_owned_objects_and_leaves_the_roles_owned() {
+        let mut driver = restored(1, 801);
+        driver.set_actor(23, 900);
+        let mut frame = Frame::default();
+        assert_eq!(driver.request(22, 0x6629_5bc8, 0, &mut frame), 0);
+        assert_eq!(frame.retired_props, [801]);
+        assert_eq!(driver.set_actor(22, 802), None);
+        assert_eq!(driver.set_actor(22, 0), Some(802));
+        // Role 23 was never a prop role.
+        assert_eq!(driver.set_actor(23, 0), None);
+    }
+
+    #[test]
+    fn entering_a_state_releases_a_created_prop_but_not_a_bound_object() {
+        let mut driver = restored(1, 801);
+        let empty = State {
+            flags: 0,
+            successors: Vec::new(),
+            overlay: 0,
+            roots: Vec::new(),
+            nodes: Default::default(),
+        };
+        Arc::get_mut(&mut driver.graph)
+            .unwrap()
+            .transitions
+            .insert(1, empty);
+        let mut frame = Frame::default();
+        assert!(driver.enter(22, 1, &mut frame).is_ok());
+        assert_eq!(frame.retired_props, [801]);
+        let release = crate::saved_sacs::EnterRelease {
+            actor: 22,
+            object: 801,
+            state: 1,
+        };
+        assert_eq!(frame.enter_releases, [release]);
+        assert_eq!(driver.set_actor(22, 802), None);
+        let mut frame = Frame::default();
+        assert!(driver.enter(22, 1, &mut frame).is_ok());
+        assert!(frame.retired_props.is_empty());
+        assert!(frame.enter_releases.is_empty());
+        assert_eq!(driver.bindings[&22], 802);
     }
 }
