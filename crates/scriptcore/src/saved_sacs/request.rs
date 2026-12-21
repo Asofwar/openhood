@@ -28,6 +28,11 @@ const KEEP_RETURN: u32 = 32;
 const SYNC: u32 = 64;
 const CONTROL_ACTIVE_ACTORS: u32 = 1;
 
+/// `Play` and `Stop` nodes: which clip of an entry leads it. Both bits
+/// together leave the choice to the other nodes.
+const LEAD: u32 = 0x20;
+const FOLLOW: u32 = 0x40;
+
 /// A created prop taken back because its role entered a state anew.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct EnterRelease {
@@ -172,6 +177,13 @@ type Step = (Option<u32>, Check);
 struct Request {
     state: u32,
     flags: u32,
+}
+
+/// What a pass through the nodes of a state chose.
+struct Decision {
+    next: Option<u32>,
+    /// A clip took the place of whatever the entering actor waited for.
+    waits_for_clip: bool,
 }
 
 /// Mutable state for one actor. A saved actor may already be in the
@@ -402,9 +414,12 @@ impl SavedDriver {
     }
 
     pub(crate) fn needs_update(&self) -> bool {
-        self.actors
-            .values()
-            .any(|p| (p.dirty || p.watched) && p.control != 6)
+        self.moves() || self.actors.values().any(|p| p.watched && p.control != 6)
+    }
+
+    /// An actor has work besides reporting the end of an old clip.
+    fn moves(&self) -> bool {
+        self.actors.values().any(|p| p.dirty && p.control != 6)
     }
 
     pub(crate) fn ready(&self) -> bool {
@@ -908,8 +923,11 @@ impl SavedDriver {
             self.selected_actor = 0;
         }
         let mut changes = Vec::new();
-        let next = match self.decide_in(actor, state, &mut changes, scene) {
-            Ok(next) => next,
+        let Decision {
+            next,
+            waits_for_clip,
+        } = match self.decide_in(actor, state, &mut changes, scene) {
+            Ok(decision) => decision,
             Err(step) => {
                 self.emit(&mut out.events, 1, (-7_i32) as u32);
                 return Err(step);
@@ -949,7 +967,6 @@ impl SavedDriver {
             p.loop_state = p.current;
             self.loop_settled = true;
         }
-        let synchronized = self.selected_actor != 0 || state.flags & SYNC != 0;
         for change in changes {
             match change {
                 TrackChange::Play {
@@ -962,13 +979,6 @@ impl SavedDriver {
                     p.tracks.insert((object, priority), Arc::downgrade(ticket));
                     p.playing = true;
                     p.watched = false;
-                    // Its clip replaces the wait of a request that started
-                    // from the queue on the way in: nobody has to answer it.
-                    // In a synchronized state that depends on the role and
-                    // the node in ways not reproduced here, so it stays.
-                    if let Some(request) = p.destination.as_mut().filter(|_| !synchronized) {
-                        request.flags &= !WAIT_BRIDGE;
-                    }
                 }
                 TrackChange::Stop { object, priority } => {
                     p.tracks.remove(&(object, priority));
@@ -978,6 +988,20 @@ impl SavedDriver {
                 TrackChange::StopAll { .. } => unreachable!(),
             }
             out.changes.push(change);
+        }
+        if let Some(request) = p
+            .destination
+            .as_mut()
+            .filter(|r| r.flags & WAIT_BRIDGE != 0)
+        {
+            // The request started from the queue on the way in. The leading
+            // clip replaces its wait, and nobody has to answer it any more.
+            // Without one the bridge holds the actor and no clip does.
+            if waits_for_clip {
+                request.flags &= !WAIT_BRIDGE;
+            } else {
+                p.playing = false;
+            }
         }
         p.pending = next
             .or_else(|| {
@@ -1070,7 +1094,7 @@ impl SavedDriver {
             && flags & NO_WAIT == 0
             && self.queue_valid()
             && self.has_one_shot_filter([0, 8, state])
-            && !self.needs_update()
+            && !self.moves()
             && !out
                 .events
                 .iter()
@@ -1182,6 +1206,7 @@ impl SavedDriver {
     ) -> Option<Option<u32>> {
         self.decide_in(owner, state, changes, &mut (is_live, random))
             .ok()
+            .map(|decision| decision.next)
     }
 
     fn decide_in(
@@ -1190,10 +1215,12 @@ impl SavedDriver {
         state: &State,
         changes: &mut Vec<TrackChange>,
         scene: &mut dyn props::Scene,
-    ) -> Result<Option<u32>, Step> {
+    ) -> Result<Decision, Step> {
         let mut mirrored = self.mirrored.clone();
         let mut staged = Vec::new();
         let mut next = None;
+        let mut led = false;
+        let mut waits_for_clip = false;
         let selected = self.select_actions(owner, state, &mut || scene.random())?;
         let mut props = props::Props::new(scene);
         for reference in selected {
@@ -1239,6 +1266,7 @@ impl SavedDriver {
                     speed,
                     ..
                 } => {
+                    let named = actor.is_some();
                     let actor = actor.unwrap_or(owner);
                     if !self.can_control(owner, actor) {
                         continue;
@@ -1290,6 +1318,10 @@ impl SavedDriver {
                     if matches!(change, TrackChange::Play { .. }) && props.lacks_animation(object) {
                         continue;
                     }
+                    let plays = matches!(change, TrackChange::Play { .. });
+                    let leads = self.leads(owner, actor, named, plays, *flags, led);
+                    waits_for_clip |= plays && (leads || !self.chooses_leader());
+                    led |= leads;
                     staged.push(change);
                 }
             }
@@ -1297,7 +1329,44 @@ impl SavedDriver {
         props.commit(self);
         self.mirrored = mirrored;
         changes.extend(staged);
-        Ok(next)
+        Ok(Decision {
+            next,
+            waits_for_clip,
+        })
+    }
+
+    /// Whether an entry waits for its leading clip only. Elsewhere the actor
+    /// waits for any clip the entry starts.
+    fn chooses_leader(&self) -> bool {
+        self.graph.flags & CONTROL_ACTIVE_ACTORS != 0 || self.selected_actor != 0
+    }
+
+    /// Whether a `Play` or `Stop` node takes the lead of the entry. `named`
+    /// tells a role the node declares from the entering actor it falls back
+    /// to, `led` whether an earlier node of this pass has the lead.
+    fn leads(
+        &self,
+        owner: u32,
+        actor: u32,
+        named: bool,
+        plays: bool,
+        flags: u32,
+        led: bool,
+    ) -> bool {
+        let choice = flags & (LEAD | FOLLOW);
+        if choice == LEAD | FOLLOW {
+            return false;
+        }
+        if plays {
+            match choice {
+                LEAD => return !led,
+                FOLLOW => return false,
+                _ if self.selected_actor != 0 => return actor == self.selected_actor,
+                _ if self.graph.flags & CONTROL_ACTIVE_ACTORS == 0 => return !led,
+                _ => {}
+            }
+        }
+        !led && (!named || actor == owner)
     }
 }
 

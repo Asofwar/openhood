@@ -179,6 +179,52 @@ fn a_role_with_another_live_object_finishes_its_transition() -> Result<()> {
     Ok(())
 }
 
+/// A role that plays state 2 on a second object, then gets the host for it
+/// with a request for state 3 under way. Returns that object last.
+fn replaced_object_with_a_clip() -> (u32, u64) {
+    let other = acquire_on_host();
+    sacs::enter_sacs_state(other, SOURCE, 1);
+    sacs::update_sacs();
+    let cup = prop();
+    let handle = acquire_on_host();
+    with_driver(handle, |driver| driver.set_actor(SOURCE, cup));
+    sacs::enter_sacs_state(handle, SOURCE, 2);
+    sacs::update_sacs();
+    assert_eq!(clip_on(cup), clip(2).instance);
+    assert_eq!(request(handle, 3, LEAVE), 0);
+    with_driver(handle, |driver| driver.set_actor(SOURCE, HOST));
+    sacs::update_sacs();
+    // The clip on the old object still holds the role.
+    assert_eq!(playing(), clip(1).instance);
+    (handle, cup)
+}
+
+#[test]
+fn a_role_goes_on_when_its_replaced_object_is_destroyed() -> Result<()> {
+    world!(world);
+    let (_, cup) = replaced_object_with_a_clip();
+    assert!(reader::destroy_dynamic(cup).is_some());
+    sacs::update_sacs();
+    assert_eq!(playing(), clip(3).instance);
+    assert!(world.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_role_goes_on_when_the_clip_on_its_replaced_object_is_evicted() -> Result<()> {
+    world!(world);
+    let (_, cup) = replaced_object_with_a_clip();
+    let next = acquire_on_host();
+    with_driver(next, |driver| driver.set_actor(SOURCE, cup));
+    sacs::enter_sacs_state(next, SOURCE, 2);
+    sacs::update_sacs();
+    sacs::update_sacs();
+    assert_eq!(clip_on(cup), clip(2).instance);
+    assert_eq!(playing(), clip(3).instance);
+    assert!(world.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
 #[test]
 fn a_bridge_wait_queued_behind_an_entry_ends_with_the_clip() -> Result<()> {
     world!(world);
