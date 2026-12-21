@@ -611,6 +611,95 @@ mod tests {
     }
 
     #[test]
+    fn a_cancel_after_external_work_releases_the_worker_waiting_for_its_turn() {
+        use crate::scheduler::Suspension;
+        let runtime = TaskRuntime::new(0);
+        let worker = runtime.register(9).unwrap();
+        let (results, result) = mpsc::channel();
+        let thread = thread::spawn(move || {
+            let mut task = worker.wait_for_start().unwrap().unwrap();
+            results.send(task.external(|| 7).unwrap()).unwrap();
+        });
+        assert_eq!(runtime.dispatch(0).unwrap(), Some(9));
+        let start = std::time::Instant::now();
+        while runtime.suspension(9).unwrap() != Some(Suspension::Ready) {
+            assert!(start.elapsed() < TIMEOUT);
+            thread::yield_now();
+        }
+        // The worker waits for its turn as soon as it lets go of the lock.
+        assert!(runtime.cancel(9).unwrap());
+        assert_eq!(result.recv_timeout(TIMEOUT).unwrap(), None);
+        thread.join().unwrap();
+        assert_eq!(runtime.dispatch(0).unwrap(), None);
+    }
+
+    #[test]
+    fn every_release_wakes_the_driver() {
+        type Release = fn(TaskWorker, mpsc::Receiver<()>);
+        fn start(worker: TaskWorker, gate: &mpsc::Receiver<()>) -> RunningTask {
+            let task = worker.wait_for_start().unwrap().unwrap();
+            gate.recv_timeout(TIMEOUT).unwrap();
+            task
+        }
+        let releases: [(&str, Release); 8] = [
+            ("sleep", |worker, gate| {
+                assert!(!start(worker, &gate).sleep(1).unwrap());
+            }),
+            ("yield", |worker, gate| {
+                assert!(!start(worker, &gate).yield_until_next_pass().unwrap());
+            }),
+            ("wait", |worker, gate| {
+                assert!(!start(worker, &gate).wait().unwrap());
+            }),
+            ("external", |worker, gate| {
+                // The work outlasts the driver's wait: the test cancels it.
+                let done = start(worker, &gate).external(|| gate.recv_timeout(2 * TIMEOUT));
+                assert!(done.unwrap().is_none());
+            }),
+            ("finish", |worker, gate| {
+                start(worker, &gate).finish().unwrap();
+            }),
+            ("drop", |worker, gate| drop(start(worker, &gate))),
+            ("panic", |worker, gate| {
+                let _task = start(worker, &gate);
+                // Unwinds without the panic hook's message.
+                std::panic::resume_unwind(Box::new("task failed"));
+            }),
+            ("unstarted", |worker, gate| {
+                gate.recv_timeout(TIMEOUT).unwrap();
+                drop(worker);
+            }),
+        ];
+        let mut late = Vec::new();
+        for (name, release) in releases {
+            let runtime = TaskRuntime::new(0);
+            let worker = runtime.register(1).unwrap();
+            assert_eq!(runtime.dispatch(0).unwrap(), Some(1));
+            let (open, gate) = mpsc::channel();
+            let task = thread::spawn(move || release(worker, gate));
+            let (parking, parked) = mpsc::channel();
+            let waiting = runtime.clone();
+            let driver = thread::spawn(move || {
+                parking.send(()).unwrap();
+                waiting.wait_until_idle(TIMEOUT).unwrap()
+            });
+            parked.recv_timeout(TIMEOUT).unwrap();
+            thread::sleep(Duration::from_millis(50));
+            let released = std::time::Instant::now();
+            open.send(()).unwrap();
+            assert!(driver.join().unwrap(), "{name} kept the permit");
+            // A lost signal still ends as idle, but only after the timeout.
+            if released.elapsed() >= Duration::from_secs(1) {
+                late.push(name);
+            }
+            runtime.cancel(1).unwrap();
+            drop(open);
+            assert_eq!(task.join().is_err(), name == "panic", "{name}");
+        }
+        assert!(late.is_empty(), "the driver slept through {late:?}");
+    }
+
+    #[test]
     fn dispatches_and_resumes_workers_in_deadline_order() {
         let runtime = TaskRuntime::new(0);
         let (events, received) = mpsc::channel();
