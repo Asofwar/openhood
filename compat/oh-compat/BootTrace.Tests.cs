@@ -67,7 +67,19 @@ public static class BootTraceTests
         VerifyCatalogTaskPublication();
         VerifySavedSpatialTargets(fixture);
         VerifyEventQueueFactory(fixture);
+        VerifyRandomGenerator(fixture);
         return 0;
+    }
+
+    // SimIFace answers every roll with zero until the host publishes a generator.
+    private static void VerifyRandomGenerator(Assembly fixture)
+    {
+        var publish = typeof(BootTrace).GetMethod("PublishRandomGenerator", BindingFlags.Static | BindingFlags.NonPublic);
+        Require(publish != null, "startup publishes the script random generator");
+        Require(AppDomain.CurrentDomain.GetData("RandomGen") == null, "the generator is absent before startup");
+        publish.Invoke(null, new object[] { fixture });
+        Require(AppDomain.CurrentDomain.GetData("RandomGen") is ScriptCore.Random,
+            "managed rolls reach the host generator");
     }
 
     // State machine clients acquired at run time take their event queue from
@@ -1133,6 +1145,14 @@ namespace ScriptCore
         static EventQueueInitializer()
         {
             AppDomain.CurrentDomain.SetData("EventQueueCtor", typeof(EventQueue).GetConstructor(Type.EmptyTypes));
+        }
+    }
+
+    public sealed class Random
+    {
+        public Random()
+        {
+            AppDomain.CurrentDomain.SetData("RandomGen", this);
         }
     }
 

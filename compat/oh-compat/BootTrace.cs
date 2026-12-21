@@ -437,6 +437,7 @@ namespace OpenHood.Compat
             Assembly scriptCore = Assembly.Load("ScriptCore");
             Construct(scriptCore, "ScriptCore.Simulator");
             PublishEventQueueFactory(scriptCore);
+            PublishRandomGenerator(scriptCore);
             // Startup tasks can create a FastStreamWriter before a save is selected.
             // The stream provider must outlive those writers, including their finalizers.
             Construct(scriptCore, "ScriptCore.StreamHost");
@@ -2332,6 +2333,15 @@ namespace OpenHood.Compat
             Construct(scriptCore, "ScriptCore.EventQueueInitializer");
             if (!(AppDomain.CurrentDomain.GetData("EventQueueCtor") is ConstructorInfo))
                 throw new InvalidOperationException("ScriptCore did not publish the event queue constructor.");
+        }
+
+        // SimIFace answers every roll with zero while no generator is published.
+        // A zero passes every chance test, however small the chance.
+        private static void PublishRandomGenerator(Assembly scriptCore)
+        {
+            Construct(scriptCore, "ScriptCore.Random");
+            if (AppDomain.CurrentDomain.GetData("RandomGen") == null)
+                throw new InvalidOperationException("ScriptCore did not publish the script random generator.");
         }
 
         private static void Invoke(Assembly assembly, string typeName, string methodName)
