@@ -660,7 +660,7 @@ impl LiveWindow {
                             );
                             app.recording = recording;
                             app.worker = worker;
-                            app.speeds.kept = kept;
+                            app.steps.speeds.kept = kept;
                             app.device = window_loss;
                             app.samples = std::env::var_os("OPENHOOD_LIVE_INTERVALS")
                                 .map(|p| {
@@ -714,13 +714,54 @@ impl LiveWindow {
     }
 }
 
+/// The window's side of the simulation steps: which speed command each step
+/// carries, and what the window learns from its input and the step's result.
+struct Steps {
+    link: step::Link,
+    speeds: step::SpeedKeys,
+}
+
+impl Steps {
+    fn poll(&mut self) -> Result<Option<step::Completed>> {
+        let done = self.link.poll()?;
+        if let Some(speed) = done.as_ref().and_then(|done| done.speed) {
+            self.speeds.kept.observe(speed);
+        }
+        Ok(done)
+    }
+
+    /// Applies the input that `hud` has just dispatched or left to the window.
+    fn input(
+        &mut self,
+        viewport: &mut Viewport,
+        hud: &mut hud::Layer,
+        ui: &egui::Ui,
+        response: &egui::Response,
+        hud_drag: bool,
+    ) {
+        if hud.take_speed_input() {
+            self.speeds.kept.input();
+        }
+        for speed in viewport.controls(ui, response, hud, hud_drag) {
+            self.speeds.press(speed);
+        }
+    }
+
+    /// Starts the next step and returns its speed command, or -1.
+    fn launch(&mut self, follow: bool) -> Result<i32> {
+        let speed = self.speeds.next();
+        self.link
+            .launch(speed, follow, self.speeds.kept.is_active())?;
+        Ok(speed)
+    }
+}
+
 struct LiveApp<'a> {
     gpu: egui_wgpu::RenderState,
     surface: Surface,
     hud: hud::Layer,
     recording: Option<super::recording::Viewport>,
-    link: step::Link,
-    speeds: step::SpeedKeys,
+    steps: Steps,
     worker: Option<Sender<SceneRequest>>,
     target: Option<i64>,
     /// The ticks of the last completed step, or the session's failure.
@@ -749,8 +790,10 @@ impl<'a> LiveApp<'a> {
             surface,
             hud,
             recording: None,
-            link,
-            speeds: Default::default(),
+            steps: Steps {
+                link,
+                speeds: Default::default(),
+            },
             worker: None,
             target,
             result,
@@ -799,9 +842,6 @@ impl<'a> LiveApp<'a> {
         };
         ensure!(seconds.is_finite(), "invalid saved game clock");
         *self.result = Ok(done.ticks);
-        if let Some(speed) = done.speed {
-            self.speeds.kept.observe(speed);
-        }
         self.shown = Some((seconds, scene_hidden));
         self.step_times = (self.micros(done.started), self.micros(done.finished));
         let minute = (seconds.rem_euclid(86_400.) / 60.) as u32;
@@ -831,11 +871,11 @@ impl<'a> LiveApp<'a> {
             ui.available_size().max(egui::vec2(1., 1.)),
             egui::Sense::click_and_drag(),
         );
-        let completed = self.link.poll()?;
+        let completed = self.steps.poll()?;
         if let Some(done) = &completed {
             self.complete(ui, done)?;
         }
-        let boundary = !self.link.in_flight();
+        let boundary = !self.steps.link.in_flight();
         let id = self.target(ui, rect)?;
         if let Some((_, false)) = self.shown {
             paint_viewport(ui, rect, id);
@@ -869,33 +909,29 @@ impl<'a> LiveApp<'a> {
             }
             // Resizing the UI can synchronously re-enter the managed scripts,
             // so the Mono thread applies it before this frame's input.
-            let link = &self.link;
+            let link = &self.steps.link;
             let hud_drag = self
                 .hud
                 .begin_frame(ui, rect, |resize, size| link.resize(resize, size))?;
             let follow = {
                 let mut viewport = self.surface.lock()?;
                 if self.target.is_none() {
-                    for speed in viewport.controls(ui, &response, &mut self.hud, hud_drag) {
-                        self.speeds.press(speed);
-                    }
+                    self.steps
+                        .input(&mut viewport, &mut self.hud, ui, &response, hud_drag);
                 }
                 viewport.completed_seconds = None;
                 self.target.is_none() && viewport.follow.is_some()
             };
             // The step calls back into the render worker. Never wait for Mono
             // while holding the surface it needs to draw the frame.
-            speed = self.speeds.next();
-            self.link
-                .launch(speed, follow, self.speeds.kept.is_active())?;
+            speed = self.steps.launch(follow)?;
         } else {
             let hud_drag = self.hud.queue_input_during_step(ui, rect)?;
             let redraw = {
                 let mut viewport = self.surface.lock()?;
                 if self.target.is_none() {
-                    for speed in viewport.controls(ui, &response, &mut self.hud, hud_drag) {
-                        self.speeds.press(speed);
-                    }
+                    self.steps
+                        .input(&mut viewport, &mut self.hud, ui, &response, hud_drag);
                 }
                 self.shown.is_some() && viewport.view_revision != viewport.drawn_revision
             };
@@ -950,7 +986,6 @@ impl LiveApp<'_> {
 
 impl eframe::App for LiveApp<'_> {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
-        self.speeds.kept.input(&raw.events);
         self.hud.prepare_input(ctx, raw);
     }
 
@@ -961,7 +996,7 @@ impl eframe::App for LiveApp<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{speed::tests::Game, *};
     use oh_render::preview::SceneLight;
     use oh_scriptcore::ui_frame::UiMouseV1;
     use oh_ui::lot_data::{
@@ -1097,7 +1132,7 @@ mod tests {
             .any(|viewport| viewport.commands.contains(&egui::ViewportCommand::Close));
         assert!(closes, "the window stays open on a lost device");
         assert_eq!(upload(output), (0, true));
-        assert!(!app.link.in_flight());
+        assert!(!app.steps.link.in_flight());
         Ok(())
     }
 
@@ -1257,6 +1292,19 @@ mod tests {
         }
 
         fn frame(&mut self, boundary: bool, events: Vec<egui::Event>) -> Vec<i32> {
+            let mut speeds = Vec::new();
+            self.frame_with(boundary, events, |viewport, hud, ui, response, drag| {
+                speeds = viewport.controls(ui, response, hud, drag);
+            });
+            speeds
+        }
+
+        fn frame_with(
+            &mut self,
+            boundary: bool,
+            events: Vec<egui::Event>,
+            mut input: impl FnMut(&mut Viewport, &mut hud::Layer, &egui::Ui, &egui::Response, bool),
+        ) {
             let mut raw = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
@@ -1266,7 +1314,6 @@ mod tests {
                 ..Default::default()
             };
             self.hud.prepare_input(&self.ctx, &mut raw);
-            let mut speeds = Vec::new();
             let mut output = self.ctx.run_ui(raw, |ui| {
                 let rect =
                     egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(self.width, 200.));
@@ -1277,12 +1324,9 @@ mod tests {
                     self.hud.queue_input_during_step(ui, rect)
                 }
                 .unwrap();
-                speeds = self
-                    .viewport
-                    .controls(ui, &response, &mut self.hud, hud_drag);
+                input(&mut self.viewport, &mut self.hud, ui, &response, hud_drag);
             });
             output.textures_delta.clear();
-            speeds
         }
 
         fn moved(&mut self, boundary: bool, events: Vec<egui::Event>) -> bool {
@@ -1453,6 +1497,134 @@ mod tests {
         rig.width = 500.;
         rig.frame(false, vec![press(Num3), release(Num3)]);
         assert_eq!(rig.frame(true, vec![press(Num0)]), [3, 0]);
+    }
+
+    /// `LiveApp` at step boundaries, without its GPU: the same input and step
+    /// code with a real HUD layer, link and server around a fake game.
+    struct SessionRig {
+        input: InputRig,
+        steps: Steps,
+        game: Arc<Mutex<Game>>,
+    }
+
+    impl SessionRig {
+        fn run(owns_key: extern "C" fn(i32, i32, u8) -> i32, test: impl FnOnce(&mut Self)) {
+            extern "system" fn display(_: u32, _: u32, _: u32, _: u8) {}
+            let surface = Surface::new(7, display);
+            let (link, server) = step::pair();
+            let game = Arc::new(Mutex::new(Game::new()));
+            let mut driver = game.clone();
+            std::thread::scope(|scope| {
+                scope.spawn(move || server.serve(&mut driver, &surface, None).unwrap());
+                let mut speeds = step::SpeedKeys::default();
+                speeds.kept = speed::KeptSpeed::new(Some(3));
+                test(&mut Self {
+                    input: InputRig::new(owns_key),
+                    steps: Steps { link, speeds },
+                    game,
+                });
+            });
+        }
+
+        /// One window frame at a boundary and the step it starts. The game
+        /// itself changes to `then` during that step.
+        fn step(&mut self, events: Vec<egui::Event>, then: Option<i32>) {
+            self.game.lock().unwrap().then = then;
+            let steps = &mut self.steps;
+            self.input
+                .frame_with(true, events, |viewport, hud, ui, response, drag| {
+                    steps.input(viewport, hud, ui, response, drag);
+                });
+            steps.launch(false).unwrap();
+            while steps.poll().unwrap().is_none() {
+                std::thread::yield_now();
+            }
+        }
+
+        fn idle(&mut self) -> i32 {
+            for _ in 0..4 {
+                self.step(Vec::new(), None);
+            }
+            self.game.lock().unwrap().speed
+        }
+
+        fn kept(&self) -> bool {
+            self.steps.speeds.kept.is_active()
+        }
+    }
+
+    const HUD: f32 = 100.;
+    const SCENE: f32 = 300.;
+
+    fn click(x: f32) -> Vec<egui::Event> {
+        vec![button(x, true), button(x, false)]
+    }
+
+    #[test]
+    fn leaving_a_pause_keeps_the_requested_speed() {
+        // A paused start that key 0 ends.
+        SessionRig::run(no_keys, |rig| {
+            rig.step(Vec::new(), Some(0));
+            assert_eq!(rig.idle(), 0);
+            rig.step(vec![press(egui::Key::Num0)], None);
+            assert!(rig.kept());
+            assert_eq!(rig.idle(), 3);
+        });
+        // A dialog that opened before the first command; OK restores Normal.
+        SessionRig::run(no_keys, |rig| {
+            rig.step(Vec::new(), Some(0));
+            assert_eq!(rig.idle(), 0);
+            rig.step(click(HUD), Some(1));
+            assert!(rig.kept());
+            assert_eq!(rig.idle(), 3);
+            // The same after the speed was reached and then lowered.
+            rig.step(Vec::new(), Some(0));
+            rig.step(click(HUD), Some(1));
+            assert_eq!(rig.idle(), 3);
+        });
+    }
+
+    #[test]
+    fn input_that_cannot_choose_a_speed_keeps_the_setting() {
+        use egui::Key::{Home, Num5, W};
+        SessionRig::run(no_keys, |rig| {
+            assert_eq!(rig.idle(), 3);
+            for events in [
+                vec![press(W)],
+                vec![press(W)],
+                vec![press(Home)],
+                click(SCENE),
+            ] {
+                rig.step(events, Some(1));
+                assert_eq!(rig.idle(), 3);
+            }
+        });
+        SessionRig::run(all_keys, |rig| {
+            assert_eq!(rig.idle(), 3);
+            rig.step(vec![press(Num5)], Some(1));
+            assert_eq!(rig.idle(), 3);
+        });
+    }
+
+    #[test]
+    fn an_explicit_speed_choice_ends_the_setting() {
+        use egui::Key::{Num1, Num2};
+        // The window's key, the game's own key and a button of its interface.
+        SessionRig::run(no_keys, |rig| {
+            assert_eq!(rig.idle(), 3);
+            rig.step(vec![press(Num2)], None);
+            assert_eq!((rig.idle(), rig.kept()), (2, false));
+        });
+        for (owns, events) in [
+            (all_keys as extern "C" fn(_, _, _) -> _, vec![press(Num1)]),
+            (no_keys, click(HUD)),
+        ] {
+            SessionRig::run(owns, |rig| {
+                assert_eq!(rig.idle(), 3);
+                rig.step(events, Some(1));
+                assert_eq!((rig.idle(), rig.kept()), (1, false));
+            });
+        }
     }
 
     #[test]

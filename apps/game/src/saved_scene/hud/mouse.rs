@@ -22,6 +22,8 @@ pub(super) struct State {
     /// Releases that [`Layer::prepare_input`] added after the real events of
     /// this frame. Only egui needs them.
     added: usize,
+    /// The game's interface took input that can choose a game speed.
+    speed_input: bool,
 }
 
 /// The real events of a frame, without `added` releases.
@@ -133,6 +135,12 @@ fn queued(event: &Event) -> bool {
 }
 
 impl Layer {
+    /// Whether the game took a finished primary click or a key 1 to 3 since
+    /// the last call. The UI manager does not say which control got it.
+    pub(in crate::saved_scene) fn take_speed_input(&mut self) -> bool {
+        std::mem::take(&mut self.mouse.speed_input)
+    }
+
     /// Hides the claimed keys from the window's own controls and leaves them
     /// only the scrolling of the scene. egui smooths all notches together, so
     /// the scene's are smoothed here, at egui's rate. The caller puts the
@@ -406,6 +414,8 @@ impl Layer {
                             }
                             self.mouse.claimed.retain(|&other| other != key);
                             if pressed && owned {
+                                use egui::Key::{Num1, Num2, Num3};
+                                self.mouse.speed_input |= matches!(key, Num1 | Num2 | Num3);
                                 self.mouse.claimed.push(key);
                             } else if pressed && waited {
                                 returned.push(event.clone());
@@ -486,6 +496,7 @@ impl Layer {
                             next.scroll = self.mouse.scroll;
                         }
                         next.added = self.mouse.added;
+                        next.speed_input = self.mouse.speed_input;
                         next.names = std::mem::take(&mut self.mouse.names);
                         self.mouse = next;
                         (
@@ -506,6 +517,15 @@ impl Layer {
                     modifiers: keyboard(modifiers) | self.mouse.held,
                 });
                 ensure!(status > 0, "the UI manager rejected a mouse input packet");
+                let primary = button_bit(PointerButton::Primary);
+                self.mouse.speed_input |= matches!(
+                    event,
+                    Event::PointerButton {
+                        button: PointerButton::Primary,
+                        pressed: false,
+                        ..
+                    }
+                ) && self.mouse.hud_buttons & primary != 0;
                 match kind {
                     UiMouseV1::DOWN if status == 2 => self.mouse.hud_buttons |= 1 << (key - 1000),
                     UiMouseV1::WHEEL if status == 1 => {

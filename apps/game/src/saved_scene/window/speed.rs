@@ -7,7 +7,6 @@
 use std::ffi::OsStr;
 
 use anyhow::{ensure, Result};
-use eframe::egui;
 
 const VARIABLE: &str = "OPENHOOD_LIVE_SPEED";
 const PAUSE: i32 = 0;
@@ -67,17 +66,10 @@ impl KeptSpeed {
         self.requested.is_some()
     }
 
-    /// Notes window input that the game's interface may turn into a speed.
-    pub(super) fn input(&mut self, events: &[egui::Event]) {
-        let acts = |event: &egui::Event| {
-            matches!(
-                event,
-                egui::Event::PointerButton { .. } | egui::Event::Key { pressed: true, .. }
-            )
-        };
-        if events.iter().any(acts) {
-            self.input_steps = INPUT_STEPS;
-        }
+    /// Notes a click or key that the game's interface took and may turn into
+    /// a speed.
+    pub(super) fn input(&mut self) {
+        self.input_steps = INPUT_STEPS;
     }
 
     /// A speed key of the window. A pause toggle keeps the setting.
@@ -87,7 +79,9 @@ impl KeptSpeed {
         }
     }
 
-    /// Takes the game's speed after a completed step.
+    /// Takes the game's speed after a completed step. A lower speed right
+    /// after interface input is the user's choice, except on leaving a pause:
+    /// key 0 or a closed dialog restores a speed that nobody chose.
     pub(super) fn observe(&mut self, current: i32) {
         let Some(requested) = self.requested else {
             return;
@@ -107,7 +101,7 @@ impl KeptSpeed {
                 self.reached = true;
                 log(format_args!("speed {requested} is in effect"));
             }
-        } else if input && before.is_some() {
+        } else if input && before.is_some_and(|before| before != PAUSE) {
             self.release();
         } else {
             log(format_args!(
@@ -151,25 +145,32 @@ fn log(message: std::fmt::Arguments) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::{
         step::{self, SpeedKeys},
         Surface, WindowDriver,
     };
     use super::*;
+    use std::sync::{Arc, Mutex};
 
     /// The part of the game's speed control that the window depends on.
-    struct Game {
-        speed: i32,
+    pub(in super::super) struct Game {
+        pub(in super::super) speed: i32,
+        /// The speed that a second pause command restores.
+        resume: i32,
         locked: bool,
+        /// What the game itself sets during the next step.
+        pub(in super::super) then: Option<i32>,
         /// Commands received, `-1` included.
         commands: Vec<i32>,
     }
 
     impl Game {
-        fn new() -> Self {
+        pub(in super::super) fn new() -> Self {
             Self {
                 speed: 1,
+                resume: 1,
+                then: None,
                 locked: false,
                 commands: Vec::new(),
             }
@@ -184,14 +185,33 @@ mod tests {
     impl WindowDriver for Game {
         fn advance(&mut self, speed: i32) -> Result<i64> {
             self.commands.push(speed);
-            if speed != -1 && !self.locked {
-                self.speed = speed;
+            match speed {
+                -1 => {}
+                _ if self.locked => {}
+                0 if self.speed == 0 => self.speed = self.resume,
+                0 => self.resume = std::mem::replace(&mut self.speed, 0),
+                _ => self.speed = speed,
             }
+            self.speed = self.then.take().unwrap_or(self.speed);
             Ok(self.commands.len() as i64)
         }
 
         fn current_speed(&mut self) -> Result<i32> {
             Ok(self.speed)
+        }
+
+        fn selected_actor(&mut self) -> Result<Option<u64>> {
+            Ok(None)
+        }
+    }
+
+    impl WindowDriver for Arc<Mutex<Game>> {
+        fn advance(&mut self, speed: i32) -> Result<i64> {
+            self.lock().unwrap().advance(speed)
+        }
+
+        fn current_speed(&mut self) -> Result<i32> {
+            self.lock().unwrap().current_speed()
         }
 
         fn selected_actor(&mut self) -> Result<Option<u64>> {
@@ -212,15 +232,6 @@ mod tests {
             if keys.kept.is_active() {
                 keys.kept.observe(game.speed);
             }
-        }
-    }
-
-    fn click(pressed: bool) -> egui::Event {
-        egui::Event::PointerButton {
-            pos: egui::pos2(10., 10.),
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: egui::Modifiers::NONE,
         }
     }
 
@@ -327,12 +338,12 @@ mod tests {
         let (mut keys, mut game) = (keeping(3), Game::new());
         steps(&mut keys, &mut game, 3);
         // Input that changes no speed leaves the setting alone.
-        keys.kept.input(&[click(true), click(false)]);
+        keys.kept.input();
         steps(&mut keys, &mut game, 5);
         game.speed = 1;
         steps(&mut keys, &mut game, 3);
         assert_eq!(game.speed, 3, "the click was long ago");
-        keys.kept.input(&[click(false)]);
+        keys.kept.input();
         steps(&mut keys, &mut game, 1);
         // The step after the click dispatches it.
         game.speed = 1;
