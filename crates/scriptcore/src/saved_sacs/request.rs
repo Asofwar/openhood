@@ -6,6 +6,7 @@ use oh_formats::save_native::sacs::ClipSource;
 use oh_formats::save_native::sacs::{Action, State};
 use std::collections::{BTreeSet, VecDeque};
 
+mod closing;
 #[cfg(native_stubs)]
 mod snapshot;
 

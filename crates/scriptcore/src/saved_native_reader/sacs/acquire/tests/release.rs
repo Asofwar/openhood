@@ -1,0 +1,320 @@
+//! Closing a driver's handle ends only the script's hold on it.
+
+use super::props::{end_clips as next_frame, resources};
+use super::*;
+use crate::saved_native_reader::{self as reader, component_queries, sacs};
+use oh_formats::save_native::sacs::{Action, ClipSource, State};
+
+const LEAVE: u32 = 0x40;
+const WAIT_BRIDGE: u32 = 0x20;
+const SOURCE: u32 = 22;
+const CUP: u32 = 23;
+/// A state without a clip.
+const IDLE: u32 = 6;
+/// A state that plays on a role the graph does not declare.
+const BROKEN: u32 = 7;
+
+/// One clip per state, as `resources` mounts them.
+fn clip(state: u32) -> Tgi {
+    Tgi {
+        type_id: oh_formats::types::CLIP,
+        group: 4,
+        instance: [73, 76, 77][state as usize - 1],
+    }
+}
+
+/// `Enter` (1) creates a prop and plays, `Loop` (2) and `Exit` (3) play.
+fn graph_with_exit() -> Arc<GraphDefinitions> {
+    let mut graph = graph();
+    let definitions = Arc::get_mut(&mut graph).unwrap();
+    definitions.actors.insert(CUP);
+    let play = |actor, state| Action::Animate {
+        actor: Some(actor),
+        clip: Some(ClipSource::Key(clip(state))),
+        mask: None,
+        flags: 0,
+        priority: 0,
+        speed: 1f32.to_bits(),
+        links: vec![],
+    };
+    let prop = Action::Prop {
+        actor: Some(CUP),
+        parameter: None,
+        resource: super::props::PROP,
+        links: vec![2],
+    };
+    let state = |nodes: Vec<(u32, Action)>, successors| State {
+        flags: 2,
+        overlay: 6,
+        successors,
+        roots: nodes.first().map(|&(id, _)| id).into_iter().collect(),
+        nodes: nodes.into_iter().collect(),
+    };
+    definitions.transitions = [
+        (1, state(vec![(1, prop), (2, play(SOURCE, 1))], vec![2])),
+        (2, state(vec![(2, play(SOURCE, 2))], vec![3, BROKEN])),
+        (3, state(vec![(2, play(SOURCE, 3))], vec![])),
+        (IDLE, state(vec![], vec![2])),
+        (BROKEN, state(vec![(2, play(99, 3))], vec![])),
+    ]
+    .into();
+    definitions.states = definitions.transitions.keys().copied().collect();
+    graph
+}
+
+fn acquire_on_host() -> u32 {
+    let handle = acquire_driver_with(HOST, key(2), -2, |_| Ok(Some(graph_with_exit())));
+    assert_eq!(handle >> 24, u32::from(DRIVER_TAG));
+    // Several clients drive this host, which has no rig for `SetActor`.
+    with_driver(handle, |driver| driver.set_actor(SOURCE, HOST));
+    let mut readers = READERS.lock().unwrap();
+    let components = &mut readers.active.as_mut().unwrap().components;
+    components.entry(HOST).or_insert_with(|| {
+        let mut host = component_queries::SavedComponents::created_object(true);
+        host.apply_animation_options(true, false);
+        host
+    });
+    handle
+}
+
+fn active<R>(read: impl FnOnce(&mut Reader) -> R) -> R {
+    read(READERS.lock().unwrap().active.as_mut().unwrap())
+}
+
+fn driver_lives(handle: u32) -> bool {
+    active(|reader| {
+        reader.runtime_drivers.contains_key(&handle) || reader.object_handles.contains_key(&handle)
+    })
+}
+
+fn playing() -> u64 {
+    active(|reader| reader.components[&HOST].samples().unwrap()[0].clip_instance)
+}
+
+fn prop() -> u64 {
+    active(|reader| {
+        assert_eq!(reader.dynamic.len(), 1);
+        *reader.dynamic.keys().next().unwrap()
+    })
+}
+
+macro_rules! world {
+    ($world:ident) => {
+        let _guard = TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let $world = mount()?;
+        let _resources = resources()?;
+    };
+}
+
+fn close(handle: u32) {
+    release_object(handle, u32::from(DRIVER_TAG));
+}
+
+#[test]
+fn a_released_driver_finishes_its_transitions_and_keeps_the_prop_until_the_last_clip() -> Result<()>
+{
+    world!(world);
+    let handle = acquire_on_host();
+    sacs::enter_sacs_state(handle, SOURCE, 1);
+    sacs::update_sacs();
+    let cup = prop();
+    assert_eq!(sacs::request_state(handle, SOURCE, 3, LEAVE, 0, 0, 0), 0);
+    close(handle);
+    // The script is done with the handle.
+    assert!(with_driver(handle, |_| ()).is_none());
+    assert_eq!(sacs::request_state(handle, SOURCE, 2, LEAVE, 0, 0, 0), -2);
+    sacs::enter_sacs_state(handle, SOURCE, IDLE);
+    reader::set_driver_actor(handle, SOURCE, 0);
+    assert_eq!(sacs::pause(handle, SOURCE, true), 0);
+    close(handle);
+    // The driver is not: both remaining states play, prop in hand.
+    for state in [1, 2, 3] {
+        assert_eq!(playing(), clip(state).instance);
+        assert_eq!(reader::object_is_valid(cup), 1, "state {state}");
+        next_frame();
+    }
+    assert_eq!(reader::object_is_valid(cup), 0);
+    assert!(!driver_lives(handle));
+    assert!(!reader::has_pending_sacs());
+    assert_eq!(reader::object_is_valid(HOST), 1);
+    assert!(world.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn an_idle_driver_without_props_goes_with_its_handle() -> Result<()> {
+    world!(world);
+    let handle = acquire_on_host();
+    sacs::enter_sacs_state(handle, SOURCE, 2);
+    sacs::update_sacs();
+    // The arrival took the destination; the clip needs no driver.
+    close(handle);
+    assert!(!driver_lives(handle));
+    assert_eq!(playing(), clip(2).instance);
+    let fresh = acquire_on_host();
+    close(fresh);
+    assert!(!driver_lives(fresh));
+    assert!(world.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_released_source_still_answers_the_driver_that_waits_on_its_bridge() -> Result<()> {
+    world!(world);
+    let source = acquire_on_host();
+    let target = acquire_on_host();
+    sacs::enter_sacs_state(source, SOURCE, 1);
+    sacs::update_sacs();
+    let cup = prop();
+    // The next client waits for the old one to leave before it moves on.
+    sacs::enter_sacs_state(target, SOURCE, IDLE);
+    sacs::update_sacs();
+    let wait = LEAVE | WAIT_BRIDGE;
+    assert_eq!(sacs::request_state(target, SOURCE, 2, wait, 0, 0, 0), 0);
+    assert_eq!(
+        sacs::request_state(source, SOURCE, 3, LEAVE, 0, target, SOURCE),
+        0
+    );
+    close(source);
+    let mut played = Vec::new();
+    for _ in 0..4 {
+        played.push(playing());
+        next_frame();
+    }
+    assert_eq!(played, [73, 76, 77, 76]);
+    assert!(!driver_lives(source));
+    assert_eq!(reader::object_is_valid(cup), 0);
+    assert!(driver_lives(target));
+    assert!(world.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_bridge_to_a_driver_that_is_gone_does_not_spoil_the_save() -> Result<()> {
+    use crate::native_writer::{create, destroy, save_object};
+    world!(world);
+    let source = acquire_on_host();
+    let target = acquire_on_host();
+    sacs::enter_sacs_state(source, SOURCE, 1);
+    sacs::update_sacs();
+    assert_eq!(
+        sacs::request_state(source, SOURCE, 3, LEAVE, 0, target, SOURCE),
+        0
+    );
+    close(target);
+    assert!(!driver_lives(target));
+    let writer = create();
+    assert_eq!(save_object(writer, target), -1);
+    assert_eq!(save_object(writer, source), 0);
+    close(source);
+    // A closed handle names nothing for the script, in a save as well.
+    assert!(driver_lives(source));
+    assert_eq!(save_object(writer, source), -1);
+    destroy(writer);
+    assert!(world.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_released_driver_that_never_goes_idle_leaves_with_its_host() -> Result<()> {
+    world!(world);
+    let handle = acquire_on_host();
+    sacs::enter_sacs_state(handle, SOURCE, 1);
+    sacs::update_sacs();
+    let cup = prop();
+    next_frame();
+    // Nobody answers this bridge.
+    let wait = LEAVE | WAIT_BRIDGE;
+    assert_eq!(sacs::request_state(handle, SOURCE, 3, wait, 0, 0, 0), 0);
+    close(handle);
+    for _ in 0..5 {
+        next_frame();
+    }
+    assert!(driver_lives(handle));
+    assert_eq!(reader::object_is_valid(cup), 1);
+    active(|reader| reader::release_sacs_drivers(reader, HOST));
+    assert!(!driver_lives(handle));
+    assert_eq!(reader::object_is_valid(cup), 0);
+    assert!(active(|reader| reader.closed_drivers.is_empty()));
+    assert!(world.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_released_driver_whose_transition_is_refused_does_not_stay() -> Result<()> {
+    world!(world);
+    let handle = acquire_on_host();
+    sacs::enter_sacs_state(handle, SOURCE, 2);
+    sacs::update_sacs();
+    assert_eq!(
+        sacs::request_state(handle, SOURCE, BROKEN, LEAVE, 0, 0, 0),
+        0
+    );
+    close(handle);
+    assert!(driver_lives(handle));
+    next_frame();
+    assert!(!driver_lives(handle));
+    assert_eq!(
+        world.unsupported_calls()?.get("SACS_RequestStateImpl"),
+        Some(&1)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_restored_driver_goes_on_after_its_last_handle_is_closed() -> Result<()> {
+    use oh_formats::save_native::sacs::{Actor, Track};
+    world!(world);
+    // Saved on the way from state 1 to state 3.
+    let actor = Actor {
+        name: SOURCE,
+        version: 0,
+        object: HOST,
+        extra_options: vec![],
+        extension: None,
+        states: [1, 1, 0, 3, 1, 2],
+        flags: LEAVE,
+        control: 0,
+        queued_states: vec![],
+        operations: vec![],
+        track: Track {
+            flags: [0; 2],
+            options: vec![],
+            layers: vec![],
+            counter: 0,
+        },
+    };
+    let saved = SavedDriver::new(
+        Driver {
+            graph: key(2),
+            priority: Some(-2),
+            header_reserved: 0,
+            extra_options: vec![],
+            actors: vec![actor],
+            selected_actor: 0,
+            parameter_flags: [0; 2],
+            parameters: vec![],
+            text_parameters: vec![],
+        },
+        graph_with_exit(),
+    )?;
+    close(acquire_on_host());
+    active(|reader| {
+        reader.payloads[0] = Some(SavedPayload::Driver(Box::new(saved)));
+        reader.sacs_drivers.insert(HOST, vec![0]);
+    });
+    let [first, second] = [0; 2].map(|n| reader::load_object(world.handle(), n));
+    close(first);
+    assert!(!driver_lives(first));
+    assert!(with_driver(second, |_| ()).is_some());
+    close(second);
+    assert!(with_driver(second, |_| ()).is_none());
+    sacs::update_sacs();
+    assert_eq!(playing(), clip(2).instance);
+    next_frame();
+    assert_eq!(playing(), clip(3).instance);
+    assert!(!driver_lives(second));
+    Ok(())
+}
