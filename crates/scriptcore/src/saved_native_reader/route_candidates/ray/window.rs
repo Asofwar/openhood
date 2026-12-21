@@ -239,11 +239,13 @@ pub(super) fn wall_tile([a, b]: [Flat; 2]) -> [i32; 2] {
 }
 
 /// The tiles `[first, end)` along one axis that TS3W lists a span on, or
-/// `None` when a bound lies too close to a tile edge to tell.
+/// `None` when a bound lies too close to a tile edge to tell or is not a
+/// number line position, as in the box of a model without geometry.
 pub(super) fn tile_span(low: f32, high: f32) -> Option<[i32; 2]> {
     let [low, high] = [low + TILE_INSET, high - TILE_INSET];
-    let doubtful = |v: f32| (v - v.round()).abs() < TILE_DOUBT;
-    if doubtful(low) || doubtful(high) {
+    // An infinite or undefined bound is not clear of an edge either.
+    let clear = |v: f32| (v - v.round()).abs() >= TILE_DOUBT;
+    if !(clear(low) && clear(high)) {
         return None;
     }
     Some([low.floor() as i32, high.ceil() as i32])
@@ -767,6 +769,22 @@ mod tests {
             list([5, 17], 0, vec![(vec![[5.5, 16.975_2], [6.5, 18.5]], 0)]),
             Listing::Doubtful
         );
+        // The empty box of a model without geometry reaches infinitely far
+        // when the object is turned off the axes, and to the largest float
+        // when it is not. TS3W's tiles for it are not established.
+        for (sin, cos) in [(0., 1.), std::f32::consts::FRAC_PI_4.sin_cos()] {
+            let axes = [[cos, 0., -sin], [0., 1., 0.], [sin, 0., cos]];
+            let [low, high] = placed_box([[f32::MAX; 3], [f32::MIN; 3]], axes, [4., 0., 16.]);
+            let model = Some([[low[0], low[2]], [high[0], high[2]]]);
+            for tile in [[4, 16], [90, 3]] {
+                assert_eq!(
+                    listing(tile, 0, home, model, vec![]),
+                    Listing::Doubtful,
+                    "{model:?}"
+                );
+            }
+        }
+        assert_eq!(tile_span(f32::NAN, 4.5), None);
         // Without a model the object lists the tile it stands on.
         assert_eq!(listing([4, 16], 0, home, None, vec![]), Listing::Listed);
         assert_eq!(listing([2, 16], 0, home, None, vec![]), Listing::Absent);

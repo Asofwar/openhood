@@ -177,6 +177,10 @@ fn world_points_use_the_screen_frustum_without_the_steering_cutoff() -> anyhow::
     assert_eq!(query([0., 0., -400.], 1.), Ok(true));
     assert_eq!(query([0., 0., -501.], 1.), Ok(true));
     assert_eq!(query([0., 0., -501.], 0.), Ok(false));
+    // The body of a model without geometry reaches infinitely far: every
+    // place is on screen, even one behind the camera.
+    assert_eq!(query([0., 0., 900.], f32::INFINITY), Ok(true));
+    assert_eq!(query([0., 0., -501.], f32::NAN), Err(Unsupported));
     assert_eq!(query([0., 0., -501.], -1.), Err(Unsupported));
     assert_eq!(query([0., f32::NAN, -400.], 1.), Err(Unsupported));
     Ok(())

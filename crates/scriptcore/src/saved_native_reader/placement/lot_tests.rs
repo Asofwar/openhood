@@ -2184,11 +2184,15 @@ fn a_stair_flight_within_a_metre_is_an_unanswered_check() {
     let near = (0, Some("area_stairs".to_owned()));
     let flat = [[-0.4, 0., -0.4], [0.4, 0., 0.4]];
     let empty = [[f32::MAX; 3], [f32::MIN; 3]];
+    let upended = [[-0.4, 0.5, -0.4], [0.4, -0.5, 0.4]];
     for (corners, x, answer) in [
         (flat, 2., near.clone()),
         (flat, 2.2, (1, None)),
-        (empty, 1.85, near),
+        (empty, 1.85, near.clone()),
         (empty, 2., (1, None)),
+        // A box turned over in height alone still has a floor area, which
+        // may hold the jig's areas.
+        (upended, 2., near),
     ] {
         let stairs = flight(x);
         let scene = Scene {

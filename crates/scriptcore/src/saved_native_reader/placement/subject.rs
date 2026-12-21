@@ -120,7 +120,8 @@ impl PlacementSubject {
                     // area, so the original tests the area alone. Only a
                     // subject with this Location flag always uses the box.
                     let boxed = subject.location.is_some_and(|p| p.flags & 0x20 != 0);
-                    if low[1] > high[1] && !boxed {
+                    let empty = low.iter().zip(&high).all(|(low, high)| low > high);
+                    if empty && !boxed {
                         return f32::NEG_INFINITY;
                     }
                     let most = low
