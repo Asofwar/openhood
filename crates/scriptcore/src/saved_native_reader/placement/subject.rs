@@ -116,6 +116,13 @@ impl PlacementSubject {
                 // Every corner of a box within `most` of each axis lies
                 // within this radius of the origin.
                 reach: model.map(|[low, high]| {
+                    // The empty box of a model without geometry holds no
+                    // area, so the original tests the area alone. Only a
+                    // subject with this Location flag always uses the box.
+                    let boxed = subject.location.is_some_and(|p| p.flags & 0x20 != 0);
+                    if low[1] > high[1] && !boxed {
+                        return f32::NEG_INFINITY;
+                    }
                     let most = low
                         .iter()
                         .chain(&high)
@@ -154,7 +161,8 @@ impl PlacementSubject {
         world: &SavedSearchWorld<'_>,
         test: PlacementTest<'_>,
     ) -> Result<bool, Unsupported> {
-        let lot = world.lot(test.lot).ok_or(Unsupported)?;
+        let about = || self.about(&test);
+        let lot = answered("subject_lot", world.lot(test.lot).ok_or(Unsupported), about)?;
         let [x, z] = test.local;
         if !self.sim_outline
             || !lot.contains(LotPoint { x, y: 0., z })
@@ -162,7 +170,18 @@ impl PlacementSubject {
         {
             return Ok(false);
         }
-        Ok(!inside(lot, &test.outline())?)
+        Ok(!answered(
+            "subject_outline",
+            inside(lot, &test.outline()),
+            about,
+        )?)
+    }
+
+    fn about(&self, test: &PlacementTest<'_>) -> String {
+        format!(
+            "object={:016X} lot={:016X} level={} local={:?} angle={}",
+            self.owner, test.lot, self.level, test.local, test.angle
+        )
     }
 
     pub(in crate::saved_native_reader) fn refusal(
@@ -170,12 +189,7 @@ impl PlacementSubject {
         world: &SavedSearchWorld<'_>,
         test: PlacementTest<'_>,
     ) -> Result<Option<Refusal>, Unsupported> {
-        let about = || {
-            format!(
-                "object={:016X} lot={:016X} level={} local={:?} angle={}",
-                self.owner, test.lot, self.level, test.local, test.angle
-            )
-        };
+        let about = || self.about(&test);
         let lot = answered("subject_lot", world.lot(test.lot).ok_or(Unsupported), about)?;
         let [x, z] = test.local;
         let point = LotPoint { x, y: 0., z };

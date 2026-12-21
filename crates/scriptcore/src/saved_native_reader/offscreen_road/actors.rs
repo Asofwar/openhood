@@ -237,6 +237,21 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_model_box_meets_no_follower() {
+        let mut actor = subject();
+        actor.bounds = Some([[f32::MAX; 3], [f32::MIN; 3]]);
+        actor.moving.push(Ok(body(PLACE.position)));
+        for step in 0..8 {
+            let (s, c) = (step as f32 * std::f32::consts::FRAC_PI_8).sin_cos();
+            let place = RoadPlace {
+                rotation: [0., s, 0., c],
+                ..PLACE
+            };
+            assert_eq!(free(&actor, place), Ok(true), "{step}");
+        }
+    }
+
+    #[test]
     fn a_definite_collision_or_slope_rejection_precedes_an_unresolved_body() {
         let mut actor = subject();
         actor.moving.push(Err(Unsupported));

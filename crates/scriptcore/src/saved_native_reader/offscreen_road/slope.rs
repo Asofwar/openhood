@@ -185,6 +185,23 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_model_box_is_flat_only_where_the_ground_is_missing_too() {
+        let empty = Some([[f32::MAX; 3], [f32::MIN; 3]]);
+        // The corners leave any map, and a turn can make them infinite or
+        // NaN. The ground is missing there like past any other map edge.
+        let ground = |[x, z]: [f32; 2]| {
+            let inside = (0. ..2048.).contains(&x) && (0. ..2048.).contains(&z);
+            Ok(if inside { 11. } else { -100. })
+        };
+        for step in 0..8 {
+            let (s, c) = (step as f32 * std::f32::consts::FRAC_PI_8).sin_cos();
+            let flat = |at| flat(at, [0., s, 0., c], empty, 0.1, ground);
+            assert_eq!(flat([1382., 11., 1506.]), Ok(false), "{step}");
+            assert_eq!(flat([-20000.; 3]), Ok(true), "{step}");
+        }
+    }
+
+    #[test]
     fn unmodelled_objects_use_the_world_square_and_stop_on_the_first_rise() {
         let mut probes = Vec::new();
         let accepted = flat([3., 1., 1.], [0., 1., 0., 0.], None, 0.25, |xz| {

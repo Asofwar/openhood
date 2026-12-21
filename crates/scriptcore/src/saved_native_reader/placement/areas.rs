@@ -742,7 +742,8 @@ fn flight_near(flight: [f32; 4], region: [f32; 4]) -> bool {
 
 /// The box that holds both the area and the object's own box, which the
 /// stair test uses instead of the area for some catalogs and objects.
-/// `reach` bounds the object box around its position in any facing.
+/// `reach` bounds the object box around its position in any facing; negative
+/// infinity leaves the area alone.
 fn stair_region(shape: &[[f32; 2]], local: [f32; 2], reach: f32) -> Option<[f32; 4]> {
     let [left, top, right, bottom] = bounds(shape)?;
     let [x, z] = local;
@@ -921,6 +922,11 @@ mod tests {
         );
         assert_eq!(
             stair_region(&shape, [31.5, 0.5], 0.5),
+            Some([30., 0., 33., 1.])
+        );
+        // An area that does not hold the position is not extended to it.
+        assert_eq!(
+            stair_region(&shape, [40., 9.], f32::NEG_INFINITY),
             Some([30., 0., 33., 1.])
         );
     }

@@ -2071,15 +2071,19 @@ fn jig_answer(jig: u64, point: [f32; 3]) -> (i8, Option<String>) {
 /// Gives the jig the flat model box of the game's UFO jig, as wide as its
 /// areas here.
 fn flat_jig(jig: u64) {
+    set_model_box(jig, [[-0.4, 0., -0.4], [0.4, 0., 0.4]]);
+}
+
+fn set_model_box(object: u64, corners: [[f32; 3]; 2]) {
     use oh_formats::lot::ModelBounds;
     use oh_world::native_objects::appearance::Appearance;
     let mut readers = READERS.lock().unwrap();
     readers.active.as_mut().unwrap().world.restore_appearance(
-        jig,
+        object,
         Appearance {
             saved_model_bounds: Some(ModelBounds {
                 proxy_state: 0,
-                corners: [[-0.4, 0., -0.4], [0.4, 0., 0.4]],
+                corners,
             }),
             ..Appearance::from_saved(Some(0), None)
         },
@@ -2175,7 +2179,17 @@ fn a_stair_flight_within_a_metre_is_an_unanswered_check() {
     };
     // The jig's areas reach 0.4 m and its whole footprint 0.57 m around
     // the spot at x 0.5; a flight from x 2.0 comes within one metre.
-    for (x, answer) in [(2., (0, Some("area_stairs".to_owned()))), (2.2, (1, None))] {
+    // The box of a model without geometry adds nothing to the areas, whose
+    // own reach ends one metre before x 1.9.
+    let near = (0, Some("area_stairs".to_owned()));
+    let flat = [[-0.4, 0., -0.4], [0.4, 0., 0.4]];
+    let empty = [[f32::MAX; 3], [f32::MIN; 3]];
+    for (corners, x, answer) in [
+        (flat, 2., near.clone()),
+        (flat, 2.2, (1, None)),
+        (empty, 1.85, near),
+        (empty, 2., (1, None)),
+    ] {
         let stairs = flight(x);
         let scene = Scene {
             stairs: Some(&stairs),
@@ -2183,9 +2197,13 @@ fn a_stair_flight_within_a_metre_is_an_unanswered_check() {
         };
         with_lot_scene([0., 5., 0., 0.], false, &scene, |_| {
             let jig = jig_request();
-            flat_jig(jig);
+            set_model_box(jig, corners);
             human_sims();
-            assert_eq!(jig_answer(jig, FREE_SPOT), answer, "flight at x {x}");
+            assert_eq!(
+                jig_answer(jig, FREE_SPOT),
+                answer,
+                "flight at x {x}, box {corners:?}"
+            );
         });
     }
 }
@@ -2334,8 +2352,6 @@ fn every_unread_source_of_the_lot_contour_has_its_own_name() {
 
 #[test]
 fn a_boundless_box_off_the_world_plane_only_matters_to_a_moving_body() {
-    use oh_formats::lot::ModelBounds;
-    use oh_world::native_objects::appearance::Appearance;
     const OFF: [f32; 3] = [f32::INFINITY, -100., f32::INFINITY];
     let scene = Scene {
         physics: true,
@@ -2344,19 +2360,7 @@ fn a_boundless_box_off_the_world_plane_only_matters_to_a_moving_body() {
     with_lot_scene([0., 5., 0., 0.], false, &scene, |_| {
         human_sims();
         let model = model_request(MOVABLE_MODEL).object;
-        let bounds = |corners| {
-            let mut readers = READERS.lock().unwrap();
-            readers.active.as_mut().unwrap().world.restore_appearance(
-                model,
-                Appearance {
-                    saved_model_bounds: Some(ModelBounds {
-                        proxy_state: 0,
-                        corners,
-                    }),
-                    ..Appearance::from_saved(Some(0), None)
-                },
-            );
-        };
+        let bounds = |corners| set_model_box(model, corners);
         let follow = |guid| {
             let mut readers = READERS.lock().unwrap();
             let reader = readers.active.as_mut().unwrap();
@@ -2374,6 +2378,55 @@ fn a_boundless_box_off_the_world_plane_only_matters_to_a_moving_body() {
         assert_eq!(routable_answer(model, OFF), refused);
         bounds([[-0.5, 0., -0.5], [0.5, 1., 0.5]]);
         assert_eq!(routable_answer(model, OFF), (1, None));
+        // The box of a model without geometry has a half extent of negative
+        // infinity, which reaches no body at all.
+        bounds([[f32::MAX; 3], [f32::MIN; 3]]);
+        assert_eq!(routable_answer(model, OFF), (1, None));
+        // An unread box may be boundless.
+        bounds([[f32::NAN; 3]; 2]);
+        assert_eq!(routable_answer(model, OFF), refused);
+    });
+    with_lot_scene([0., 5., 0., 0.], false, &scene, |_| {
+        let model = model_request(MOVABLE_MODEL).object;
+        set_model_box(model, [[f32::NAN; 3]; 2]);
+        assert_eq!(routable_answer(model, OFF), (1, None));
+    });
+}
+
+#[test]
+fn an_outline_leaving_the_lot_names_what_it_could_not_read() {
+    use crate::saved_native_reader::placement::REFUSED;
+    with_lot(|package| {
+        let readers = READERS.lock().unwrap();
+        let reader = readers.active.as_ref().unwrap();
+        let world = super::SavedSearchWorld::for_lot_queries(
+            reader,
+            package,
+            &reader.routes.cache,
+            &|_, _| None,
+        )
+        .unwrap();
+        let subject = super::PlacementSubject::new(reader, 7, 0).unwrap();
+        let leaves = |lot| {
+            REFUSED.with(|refused| refused.borrow_mut().take());
+            let answer = subject.leaves_lot(
+                &world,
+                super::PlacementTest {
+                    lot,
+                    local: [0.1, 0.5],
+                    angle: 0.,
+                    routable: true,
+                    off_lot: true,
+                    temporary: false,
+                    height: 0.,
+                    ignored: &[],
+                },
+            );
+            (answer, REFUSED.with(|refused| refused.borrow_mut().take()))
+        };
+        assert_eq!(leaves(LOT), (Ok(true), None));
+        let unread = (Err(Unsupported), Some("subject_lot".to_owned()));
+        assert_eq!(leaves(LOT + 1), unread);
     });
 }
 

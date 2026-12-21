@@ -106,6 +106,9 @@ fn bounds_use_the_midpoint_and_only_nonnegative_half_extents() {
     let sphere = Sphere::from_bounds([10., 20., 30.], [[-2., 5., 2.], [4., -1., 10.]]);
     assert_eq!(sphere.center, [11., 22., 36.]);
     assert_eq!(sphere.radius, 5.);
+    // The box of a model without geometry leaves the object's own point.
+    let empty = Sphere::from_bounds([10., 20., 30.], [[f32::MAX; 3], [f32::MIN; 3]]);
+    assert_eq!((empty.center, empty.radius), ([10., 20., 30.], 0.));
     let mut unit = Sphere {
         center: [1., 0., 0.],
         radius: 0.01,
