@@ -312,6 +312,19 @@ fn configured_path(name: &str) -> Result<PathBuf> {
 mod tests {
     use super::*;
 
+    /// The five checks do not run the C# fixtures, so the startup order that
+    /// `BootTrace.Tests.cs` relies on is also held here.
+    #[test]
+    fn startup_publishes_the_random_generator_before_any_script_can_roll() {
+        let boot = include_str!("../../../compat/oh-compat/BootTrace.cs");
+        let find = |text: &str| boot.find(text).unwrap_or_else(|| panic!("no {text}"));
+        let publish = find("PublishRandomGenerator(scriptCore);");
+        assert!(find("Construct(scriptCore, \"ScriptCore.Simulator\");") < publish);
+        assert!(publish < find("Construct(scriptCore, \"ScriptCore.StreamHost\");"));
+        assert!(publish < find("Construct(gameplay, \"Sims3.Gameplay.Gameflow\");"));
+        find("Construct(scriptCore, \"ScriptCore.Random\");");
+    }
+
     #[test]
     fn profile_needs_the_complete_interval_and_live_work() {
         let mut run = SavedProfileWindow {
