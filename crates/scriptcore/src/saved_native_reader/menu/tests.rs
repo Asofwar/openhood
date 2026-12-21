@@ -11,6 +11,14 @@ const MODEL: u64 = 0x1_0000_002a;
 const OTHER: u64 = 0x2_0000_002a;
 const NO_ANIMATION: u64 = 0x3_0000_002a;
 
+fn rig(guid: u64) -> Tgi {
+    Tgi {
+        type_id: oh_formats::types::RIG,
+        group: 0,
+        instance: guid,
+    }
+}
+
 fn mount() -> anyhow::Result<SavedNativeReader> {
     let objects =
         NativeObjects::from_saved([MODEL, OTHER, NO_ANIMATION].map(|guid| NativeObjectState {
@@ -41,12 +49,7 @@ fn mount() -> anyhow::Result<SavedNativeReader> {
         reader.components.insert(guid, item);
         // An Animation component without a rig is refused every role.
         if guid != NO_ANIMATION {
-            let rig = Tgi {
-                type_id: oh_formats::types::RIG,
-                group: 0,
-                instance: guid,
-            };
-            reader.animation_rigs.insert(guid, (rig, false));
+            reader.animation_rigs.insert(guid, (rig(guid), false));
         }
     }
     Ok(mounted)
@@ -118,6 +121,7 @@ fn paused_install_starts_a_real_clip_and_preserves_its_playback_time() -> anyhow
     };
     let mut writer = PackageWriter::new();
     writer.add(clip, &playback::fixture_clip(9, 0.125), true)?;
+    writer.add(rig(MODEL), b"rig", false)?;
     let package = Arc::new(Package::from_bytes(writer.finish()?)?);
     let _resources = crate::save_resource_scope::mount_saved_world(package, None, None)?;
     let world = mount()?;

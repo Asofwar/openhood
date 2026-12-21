@@ -375,8 +375,9 @@ impl Scene {
         let key = if let Some(pose) = request.pose.key() {
             pose
         } else {
+            // Chosen by the rule the clip is then read by.
             clip(request.age_gender, request.index, |key| {
-                vfs.get(key).is_some()
+                vfs.find(key).is_some()
             })?
         };
         let sample = SimSampleV1 {

@@ -18,6 +18,12 @@ const CLIP: Tgi = Tgi {
     instance: 73,
 };
 
+const RIG: Tgi = Tgi {
+    type_id: types::RIG,
+    group: 0,
+    instance: 74,
+};
+
 fn resources() -> Result<SavedWorldMount> {
     let mut body = vec![7];
     for component in [
@@ -67,6 +73,7 @@ fn resources() -> Result<SavedWorldMount> {
         &component_queries::playback::fixture_clip(5, 0.125),
         false,
     )?;
+    writer.add(RIG, b"rig", false)?;
     mount_saved_world(Package::from_bytes(writer.finish()?)?.into(), None, None)
 }
 
@@ -260,8 +267,25 @@ fn set_actor_leaves_the_role_to_an_animated_object_without_a_rig() -> Result<()>
     // Neither written nor destroyed: the role keeps the prop of the node.
     reader::set_driver_actor(handle, 23, HOST + 1);
     assert_eq!(reader::object_is_valid(first), 1);
+    // A rig key nothing can be loaded from is no rig either.
+    let missing = Tgi {
+        instance: 75,
+        ..RIG
+    };
     with_reader(&|reader| {
-        reader.animation_rigs.insert(HOST + 1, (CLIP, false));
+        reader.animation_rigs.insert(HOST + 1, (missing, false));
+    });
+    reader::set_driver_actor(handle, 23, HOST + 1);
+    assert_eq!(reader::object_is_valid(first), 1);
+    // A failed SetRig releases the rig the object had.
+    with_reader(&|reader| {
+        reader.animation_rigs.insert(HOST + 1, (RIG, false));
+    });
+    assert_eq!(reader::slot_links::set_rig(HOST + 1, missing), 0);
+    reader::set_driver_actor(handle, 23, HOST + 1);
+    assert_eq!(reader::object_is_valid(first), 1);
+    with_reader(&|reader| {
+        reader.animation_rigs.insert(HOST + 1, (RIG, false));
     });
     reader::set_driver_actor(handle, 23, HOST + 1);
     assert_eq!(reader::object_is_valid(first), 0);

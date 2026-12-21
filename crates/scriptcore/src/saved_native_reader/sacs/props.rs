@@ -72,12 +72,23 @@ pub(in crate::saved_native_reader) fn actor_bind(
     }
 }
 
+/// Whether a lookup of the rig key opens a RIG resource.
+fn rig_exists(rig: Tgi) -> bool {
+    rig.type_id == types::RIG
+        && (crate::manager_key::present(rig, crate::save_resource_scope::contains)
+            || crate::resources::player_vfs().is_ok_and(|vfs| vfs.find(&rig).is_some()))
+}
+
 impl Reader {
+    /// A rig counts only while its resource can be opened. A failed
+    /// `SetRig` has already taken the key away, and a clone has the key of
+    /// its source or none.
     pub(in crate::saved_native_reader) fn actor_bind(&self, guid: u64) -> ActorBind {
-        let components = self.components.get(&guid);
-        let has_rig = self.animation_rigs.contains_key(&guid)
-            || components.is_some_and(|found| found.rig_request.is_some());
-        actor_bind(components, has_rig)
+        let has_rig = self
+            .animation_rigs
+            .get(&guid)
+            .is_some_and(|&(rig, _)| rig_exists(rig));
+        actor_bind(self.components.get(&guid), has_rig)
     }
 }
 
