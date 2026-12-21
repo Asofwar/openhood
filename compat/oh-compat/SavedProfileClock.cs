@@ -116,6 +116,7 @@ namespace OpenHood.Compat
         private readonly Action advanceFrame;
         private Action<int> changeSpeed;
         private Func<long> readSelection;
+        private Func<long> readSpeed;
         private SavedProfileClock window;
         private SavedProfileFrameDriver frameDriver;
         private long nextProgress;
@@ -154,6 +155,7 @@ namespace OpenHood.Compat
                 checkFrame();
             });
             installed.changeSpeed = controls;
+            installed.readSpeed = SavedProfileSpeed.BindCurrent(gameplay, simInterface);
             installed.frameDriver = driver;
             return driver;
         }
@@ -182,6 +184,16 @@ namespace OpenHood.Compat
             if (workload.readSelection == null)
                 workload.readSelection = BindSelection(workload.gameplay);
             return workload.readSelection();
+        }
+
+        // The game can refuse a speed command or change the speed itself, so
+        // the window compares its request with this value after each step.
+        internal static long CurrentGameSpeed()
+        {
+            var workload = installed;
+            if (workload == null || workload.window == null || workload.changeSpeed == null)
+                throw new InvalidOperationException("Reading the speed requires a live interactive window.");
+            return workload.readSpeed();
         }
 
         private static Func<long> BindSelection(Assembly gameplay)

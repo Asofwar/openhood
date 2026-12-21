@@ -25,9 +25,7 @@ namespace OpenHood.Compat
             var set = gameflow.GetMethod("SetGameSpeed", publicStatic, null, new[] { speed, context }, null);
             if (set == null || set.ReturnType != typeof(void))
                 throw new MissingMethodException(gameflow.FullName, "SetGameSpeed(GameSpeed, SetGameSpeedContext)");
-            var current = gameflow.GetProperty("CurrentGameSpeed", publicStatic, null, speed, Type.EmptyTypes, null);
-            if (current == null || current.GetGetMethod() == null)
-                throw new MissingMemberException(gameflow.FullName, "CurrentGameSpeed");
+            var current = CurrentSpeed(gameflow, speed);
 
             var source = Enum.Parse(context, requestContext);
             var speeds = new[]
@@ -47,6 +45,22 @@ namespace OpenHood.Compat
                 if (requestContext != "User" && !Equals(current.GetValue(null, null), requested))
                     throw new InvalidOperationException("The original Gameflow did not enter " + requested + " speed.");
             };
+        }
+
+        internal static Func<long> BindCurrent(Assembly gameplay, Assembly simInterface)
+        {
+            var current = CurrentSpeed(gameplay.GetType("Sims3.Gameplay.Gameflow", true),
+                simInterface.GetType("Sims3.SimIFace.Gameflow+GameSpeed", true));
+            return () => Convert.ToInt64(current.GetValue(null, null));
+        }
+
+        private static PropertyInfo CurrentSpeed(Type gameflow, Type speed)
+        {
+            var current = gameflow.GetProperty("CurrentGameSpeed",
+                BindingFlags.Public | BindingFlags.Static | BindingFlags.DeclaredOnly, null, speed, Type.EmptyTypes, null);
+            if (current == null || current.GetGetMethod() == null)
+                throw new MissingMemberException(gameflow.FullName, "CurrentGameSpeed");
+            return current;
         }
     }
 }

@@ -286,6 +286,12 @@ namespace OpenHood.Compat
             return SavedProfileWorkload.SelectedActorGuid();
         }
 
+        /// <summary>Reads the speed the game runs at, for a window that keeps a requested one.</summary>
+        public static long CurrentGameSpeed()
+        {
+            return SavedProfileWorkload.CurrentGameSpeed();
+        }
+
         /// <summary>Runs one frame for the live window. A speed of -1 keeps the current setting.</summary>
         public static long AdvanceSavedFrame(int speed)
         {

@@ -65,7 +65,7 @@ pub(super) mod startup_thumbnails;
 mod weather;
 mod window;
 
-pub(super) use window::{LiveWindow, WindowDriver};
+pub(super) use window::{requested_speed, LiveWindow, WindowDriver};
 
 type SubmissionMarker = extern "system" fn(u8);
 
