@@ -88,9 +88,9 @@ impl Parameters {
                 && self.blend_angle <= FRAC_PI_2,
             "invalid look-at controller values"
         );
-        if let Some((target, scale)) = self.head_target {
+        if let Some((_, scale)) = self.head_target {
             ensure!(
-                target.is_finite() && scale.is_finite() && scale.min_element() > 0.,
+                scale.is_finite() && scale.min_element() > 0.,
                 "invalid look-at owner transform"
             );
         }
@@ -231,6 +231,7 @@ impl Pose<'_> {
         for slot in slots {
             let eye = self.model(slot, false);
             let gaze = eye.rotation * forward;
+            // An eye without a direction has no axis and keeps its animation.
             let direction = (target - eye.translation).normalize_or_zero();
             let Some(axis) = gaze.cross(direction).try_normalize() else {
                 continue;
@@ -346,7 +347,7 @@ fn wrap(angle: f32) -> f32 {
 // correction must never increase the excursion.
 fn limited(delta: f32, current: f32, lo: f32, hi: f32) -> f32 {
     let current = wrap(current);
-    wrap(delta).clamp((lo - current).min(0.), (hi - current).max(0.))
+    delta.clamp((lo - current).min(0.), (hi - current).max(0.))
 }
 
 impl State {
@@ -356,13 +357,15 @@ impl State {
         time: f32,
         head: Quat,
         local_head: Quat,
-        desired: Vec3,
+        desired: Option<Vec3>,
     ) {
         let counter = self.opposition * p.counter_weight;
         let forward = head * Vec3::Z;
         let turn_limit = p.turn_degrees.to_radians();
-        let yaw = projected(forward, desired, Vec3::Y).clamp(-turn_limit, turn_limit);
-        let mut pitch = projected(forward, desired, Vec3::X).clamp(-p.tilt, p.tilt);
+        // A lost direction has no projection either: both goals are zero.
+        let toward = |axis| desired.map_or(0., |to| projected(forward, to, axis));
+        let yaw = toward(Vec3::Y).clamp(-turn_limit, turn_limit);
+        let mut pitch = toward(Vec3::X).clamp(-p.tilt, p.tilt);
         if pitch > 0. {
             let side = yaw.abs() / turn_limit;
             pitch += (pitch * p.side_tilt - pitch) * (side * side);
@@ -374,18 +377,29 @@ impl State {
         self.roll = slew(self.roll, roll, time * (2. * p.roll));
     }
 
-    fn chain_angles(&mut self, p: &Parameters, time: f32, spine: Quat, head: Quat, desired: Vec3) {
+    fn chain_angles(
+        &mut self,
+        p: &Parameters,
+        time: f32,
+        spine: Quat,
+        head: Quat,
+        desired: Option<Vec3>,
+    ) {
         let counter = self.opposition * p.counter_weight;
-        let delta = angles(from_x(head.inverse() * desired));
+        // The limits of this solver take a lost direction for their lower end,
+        // unlike the single neck, which returns to the animation.
+        let [bank, heading, attitude] = desired.map_or([f32::NEG_INFINITY; 3], |to| {
+            angles(from_x(head.inverse() * to)).to_array().map(wrap)
+        });
         let current = angles(head);
-        let pitch = limited(delta.z, current.z, -p.animal_down, p.animal_up);
+        let pitch = limited(attitude, current.z, -p.animal_down, p.animal_up);
         let turn = limited(
-            delta.y,
+            heading,
             current.y - angles(spine).y,
             -p.animal_turn,
             p.animal_turn,
         );
-        let roll = limited(delta.x, current.x, -p.animal_roll, p.animal_roll);
+        let roll = limited(bank, current.x, -p.animal_roll, p.animal_roll);
         self.pitch = slew(
             self.pitch,
             pitch - pitch * counter,
@@ -402,6 +416,8 @@ impl State {
     /// Advance by `elapsed` seconds and update rotations of a fresh sampled pose.
     /// Pass the last resolved target in the owner's current coordinates during
     /// release (`active=false`). Missing joint chains leave the pose unchanged.
+    /// A target without a finite distance is valid. It has no direction: see
+    /// `docs/look-at-pose.md` for the angles each kind of neck then takes.
     pub fn apply(
         &mut self,
         skeleton: &Skeleton,
@@ -415,10 +431,7 @@ impl State {
         p.validate()?;
         let target = Vec3::from_array(target);
         ensure!(
-            target.is_finite()
-                && elapsed.is_finite()
-                && elapsed >= 0.
-                && (elapsed / p.turn_time).is_finite(),
+            elapsed.is_finite() && elapsed >= 0. && (elapsed / p.turn_time).is_finite(),
             "invalid look-at frame"
         );
         ensure!(
@@ -461,7 +474,12 @@ impl State {
         pose.blend = next.weight.min(1. - counter);
         let time = elapsed / p.turn_time;
         let (point, scale) = p.head_target.unwrap_or((target, Vec3::ONE));
-        let aim = |origin: Vec3| (point - origin * scale).normalize_or_zero();
+        let aim = |origin: Vec3| {
+            let to = point - origin * scale;
+            to.length_squared()
+                .is_finite()
+                .then(|| to.normalize_or_zero())
+        };
         let (eyes, eye_axis) = match rig.neck {
             Neck::Single {
                 slot,

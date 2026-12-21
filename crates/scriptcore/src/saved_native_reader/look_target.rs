@@ -246,7 +246,9 @@ pub(super) fn sim_joint(reader: &Reader, target: u64, bone: u32) -> Result<Optio
 }
 
 /// The animator tracks a joint origin, independent of the task's slot offset.
-/// Without a model the caller retains the previous world point.
+/// Without a model the caller retains the previous world point. The point may be
+/// non-finite: a model without geometry has an empty box whose height overflows.
+/// That does not stop the gaze.
 pub(super) fn current(
     reader: &Reader,
     target: u64,
@@ -302,8 +304,10 @@ pub(super) struct LocalTarget {
 }
 
 /// The worker inverts the owner's translation and scale separately. In particular
-/// only the world point is scaled before the two rotations. A frame without a
-/// finite inverse, an all-zero one included, is refused with its values.
+/// only the world point is scaled before the two rotations. A basis without a
+/// finite inverse, an all-zero one included, is refused with its values. The
+/// world point is not judged here: without a finite distance the result has no
+/// direction, which the pose solver answers itself.
 pub(super) fn local_target(reader: &Reader, owner: u64, world: [f32; 3]) -> Result<LocalTarget> {
     let frame = pose(reader, owner)?.context("missing LookAt owner")?;
     let axes = [frame.x_axis(), frame.up, frame.z_axis()];
@@ -313,15 +317,16 @@ pub(super) fn local_target(reader: &Reader, owner: u64, world: [f32; 3]) -> Resu
     let [x, y, z, w] = q.map(|value| value * factor);
     let inv_norm = reciprocal(norm_squared([x, y, z, w]));
     let inv = [-x, -y, -z, w].map(|value| value * inv_norm);
-    let scaled = std::array::from_fn(|i| world[i] * reciprocal(scale[i]));
+    let inv_scale = scale.map(reciprocal);
+    let scaled = std::array::from_fn(|i| world[i] * inv_scale[i]);
     let point = rotate_vector(inv, scaled);
     let origin = rotate_vector(inv, frame.position);
     let point: [f32; 3] = std::array::from_fn(|i| point[i] - origin[i]);
     let unscaled = rotate_vector(inv, std::array::from_fn(|i| world[i] - frame.position[i]));
-    if !point
+    if !inv
         .into_iter()
-        .chain(unscaled)
         .chain(scale)
+        .chain(inv_scale)
         .all(f32::is_finite)
     {
         let parent = reader
@@ -694,6 +699,76 @@ mod tests {
              x [0.0, 0.0, 0.0] up [0.0, 4.0, 0.0] z [0.0, 0.0, -8.0] scale [0.0, 4.0, 8.0] \
              parent 000000000000000B slot 00000008"
         );
+        Ok(())
+    }
+
+    /// The observer of a live refusal and a target whose model has no geometry:
+    /// its VPXY box is the empty sentinel, finite in every corner.
+    #[test]
+    fn an_empty_model_box_gives_a_point_without_a_height_and_no_refusal() -> Result<()> {
+        use oh_formats::lot::ModelBounds;
+        use oh_world::native_objects::appearance::Appearance;
+        let _serial = TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let place = |guid, position, rotation| {
+            let mut object = owner();
+            object.guid = guid;
+            object.spatial.model = true;
+            object.transform = Some(NativeTransform {
+                position,
+                rotation,
+                parent: None,
+            });
+            object
+        };
+        // A plain yaw: x = (0.40672737, 0, 0.9135496).
+        let half = 0.913_549_6_f32.atan2(0.406_727_37) * -0.5;
+        let position = [1352.2295, 11.024658, 1537.4152];
+        let upright = [0., 0., 0., 1.];
+        let mut world = NativeObjects::from_saved([
+            place(11, position, [0., half.sin(), 0., half.cos()]),
+            place(12, [1350., 11., 1537.], upright),
+            place(13, [1350., 11., 1537.], upright),
+        ])?;
+        let unit = [[-0.5, 0., -0.5], [0.5, 1., 0.5]];
+        for (guid, corners) in [(12, [[f32::MAX; 3], [-f32::MAX; 3]]), (13, unit)] {
+            world.restore_appearance(
+                guid,
+                Appearance {
+                    saved_model_bounds: Some(ModelBounds {
+                        proxy_state: 0,
+                        corners,
+                    }),
+                    ..Appearance::from_saved(Some(0), None)
+                },
+            );
+        }
+        let _mounted =
+            SavedNativeReader::mount(world, [], vec![], 1, vec![], Default::default(), None)?;
+        let readers = READERS.lock().unwrap();
+        let reader = readers.active.as_ref().unwrap();
+        let frame = pose(reader, 11)?.unwrap();
+        for (axis, logged) in [
+            (frame.x_axis(), [0.406_727_37, 0., 0.913_549_6]),
+            (frame.z_axis(), [-0.913_549_6, 0., 0.406_727_37]),
+        ] {
+            for (actual, expected) in axis.into_iter().zip(logged) {
+                assert!((actual - expected).abs() < 1e-6, "{axis:?}");
+            }
+        }
+        let at = |target| current(reader, target, 0, 0.75).map(Option::unwrap);
+        assert_eq!(at(12)?, [1350., f32::NEG_INFINITY, 1537.]);
+        assert_eq!(at(13)?, [1350., 11.75, 1537.]);
+        let known = |v: [f32; 3]| v.into_iter().all(f32::is_finite);
+        for (target, finite) in [(13, true), (12, false)] {
+            let local = local_target(reader, 11, at(target)?)?;
+            assert!(local.scale.iter().all(|s| (s - 1.).abs() < 1e-6));
+            assert_eq!(
+                (known(local.point), known(local.unscaled)),
+                (finite, finite)
+            );
+        }
         Ok(())
     }
 

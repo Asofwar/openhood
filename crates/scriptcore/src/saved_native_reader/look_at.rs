@@ -192,8 +192,13 @@ pub(crate) fn target(id: u32) -> u64 {
 fn arc(origin: [f32; 3], forward: [f32; 3], point: [f32; 3]) -> Option<f32> {
     let [x, y, z] = std::array::from_fn(|i| point[i] - origin[i]);
     let length = (x * x + z * z + y * y).sqrt();
-    if !(length > 0. && length.is_finite()) {
+    if length == 0. {
         return None;
+    }
+    // Only a zero distance ends the task. Without a finite one the clamp takes
+    // the unordered cosine for its lower end, so the turn is a half circle.
+    if !length.is_finite() {
+        return Some(std::f32::consts::PI);
     }
     let dot = (x * forward[0] + z * forward[2] + y * forward[1]) / length;
     Some(dot.clamp(-1., 1.).acos())
