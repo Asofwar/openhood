@@ -62,6 +62,7 @@ impl Clip {
 
     /// Adapts a decoded CLIP to the joints that belong to this skeleton.
     /// Scalar targets and rules without keys are omitted from the pose.
+    /// A clip that shares no joint with the skeleton moves nothing.
     pub fn from_resource(decoded: resource::Clip<'_>, skeleton: &Skeleton) -> Result<Self> {
         use resource::Values;
 
@@ -99,10 +100,6 @@ impl Clip {
                 duration = duration.max(time);
             }
         }
-        ensure!(
-            !tracks.is_empty(),
-            "clip has no pose keys for this skeleton"
-        );
         Self::from_tracks(duration, tracks.into_values().collect(), skeleton)
     }
 

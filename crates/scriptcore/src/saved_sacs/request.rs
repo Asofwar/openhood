@@ -1188,14 +1188,8 @@ impl SavedDriver {
                         let key = self
                             .resolve_clip(owner, actor, *flags, clip, |key| {
                                 #[cfg(native_stubs)]
-                                if let Some(installed) =
-                                    crate::resources::installed_resource_exists(key)
-                                {
-                                    return installed
-                                        || crate::manager_key::present(
-                                            *key,
-                                            crate::save_resource_scope::contains,
-                                        );
+                                if let Some(exists) = crate::object_factory::clip_exists(*key) {
+                                    return exists;
                                 }
                                 // Without a mounted catalog the graph can still
                                 // select its primary key. Playback checks it again.

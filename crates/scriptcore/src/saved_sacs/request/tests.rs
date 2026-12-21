@@ -599,6 +599,47 @@ fn each_role_remembers_its_own_random_branches() {
 }
 
 #[test]
+fn the_rarer_a_random_branch_the_longer_it_stays_away() {
+    let choices = |weights: [f32; 2]| weights.map(|w| (w.to_bits(), Vec::new()));
+    // Percent of the last branch and how many latest choices bar it.
+    for (share, depth) in [
+        (4., 4),
+        (5., 3),
+        (9., 3),
+        (10., 2),
+        (14., 2),
+        (15., 1),
+        (19., 1),
+        (20., 0),
+    ] {
+        for age in 0..4 {
+            let mut recent = NO_BRANCHES;
+            recent[age] = 1;
+            let mut draws = [0., 0.99].into_iter();
+            let branch =
+                random_branch(0, &choices([100. - share, share]), &mut recent, &mut || {
+                    draws.next().unwrap()
+                });
+            assert_eq!(branch.unwrap() == 1, age >= depth, "{share} {age}");
+        }
+    }
+    // The flag bars the last branch, so the rare one may not wait for more
+    // choices than there are other branches.
+    let mut recent = [0, 1, 0, 1];
+    let branch = random_branch(1, &choices([97., 3.]), &mut recent, &mut || 0.);
+    assert_eq!(branch.ok(), Some(1));
+    assert_eq!(recent, [1, 0, 1, 0]);
+}
+
+#[test]
+fn a_reset_keeps_the_history_of_random_branches() {
+    let mut driver = fixture();
+    assert_eq!(branches(&mut driver, 22, 1, &[1., 1.], &[0.]), [2]);
+    driver.request(22, RESET, 0, &mut Frame::default());
+    assert_eq!(branches(&mut driver, 22, 1, &[1., 1.], &[0.]), [1]);
+}
+
+#[test]
 fn random_exit_can_revisit_playback_without_committing_an_endless_cycle() {
     let mut driver = fixture();
     let mut branch = state(

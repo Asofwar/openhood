@@ -624,6 +624,21 @@ pub(super) fn find_saved_or_catalog(
     Ok(None)
 }
 
+/// Whether [`find_saved_or_catalog`] would find `key`.
+fn stored(key: Tgi, saved: impl Fn(&Tgi) -> bool, player: Option<&oh_vfs::Vfs>) -> bool {
+    crate::manager_key::present(key, |key| {
+        saved(key) || player.is_some_and(|vfs| vfs.get(key).is_some())
+    })
+}
+
+/// Whether playback would find the clip in the save or the player's
+/// packages, user content included. `None` before the game lookup is ready.
+pub(super) fn clip_exists(key: Tgi) -> Option<bool> {
+    // The player's packages contain the installed ones, which are mounted.
+    let installed = crate::resources::installed_resource_exists(&key)?;
+    Some(installed || stored(key, crate::save_resource_scope::contains, player_vfs().ok()))
+}
+
 pub(super) fn read_model_bindings<'a>(
     visual: Tgi,
     read: impl Fn(Tgi) -> Result<Option<std::borrow::Cow<'a, [u8]>>>,
@@ -733,6 +748,29 @@ fn catalog_visual_resource(visual: Option<Tgi>, type_id: u32) -> Result<Option<T
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn a_clip_only_in_the_players_packages_is_present() -> Result<()> {
+        let clip = |group, instance| Tgi {
+            type_id: types::CLIP,
+            group,
+            instance,
+        };
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("mod.package");
+        let mut writer = oh_dbpf::PackageWriter::new();
+        writer.add(clip(0x0800_0000, 1), b"clip", false)?;
+        std::fs::write(&path, writer.finish()?)?;
+        let player = oh_vfs::Vfs::new(vec![oh_vfs::Source::new(path, 0)])?;
+        let saved = |key: &Tgi| *key == clip(0, 2);
+        assert!(stored(clip(0x0800_0000, 1), saved, Some(&player)));
+        // The paired group finds it too, as reading the clip does.
+        assert!(stored(clip(0, 1), saved, Some(&player)));
+        assert!(stored(clip(0, 2), saved, Some(&player)));
+        assert!(!stored(clip(0, 3), saved, Some(&player)));
+        assert!(!stored(clip(0, 1), saved, None));
+        Ok(())
+    }
 
     /// An OBJK with Transform and Steering components and an optional
     /// `steeringInstance` name, as the catalog factory reads it.

@@ -115,6 +115,7 @@ impl SavedDriver {
             ClipSource::Template(template) => self.clip_base(template)?,
         };
         let role = if matches!(actor, X | Y) { actor } else { owner };
+        let bound = self.bindings.get(&role).copied().unwrap_or_default() != 0;
         let variants = if pair || matches!(role, 0x050c_5d65 | 0x050c_5d68) {
             let x = self.role(X_AGE, X_SPECIES);
             let y = self.role(Y_AGE, Y_SPECIES);
@@ -130,22 +131,22 @@ impl SavedDriver {
         if let Some(key) = variants.lookup(base, &mut exists) {
             return Ok(key);
         }
-        // Only a name assembled from parameters is retried in the base group.
-        if matches!(source, ClipSource::Template(_)) && base.group != 0 {
+        let missing =
+            crate::clip_ids::clip_instance_from_name(MISSING_ANIMATION).ok_or("clip_name_hash")?;
+        // Only a name assembled from parameters is retried in the base group,
+        // and a role without an object ends the search for a name at once.
+        let named = matches!(source, ClipSource::Template(_));
+        if named && base.group != 0 && bound {
             base.group = 0;
             if let Some(key) = variants.lookup(base, &mut exists) {
                 return Ok(key);
             }
         }
-        // Use the installed diagnostic animation only for a bound actor.
-        // If it too is unavailable, the request must report the failure.
-        if self.bindings.get(&role).copied().unwrap_or_default() == 0 {
-            return Err("clip_absent_for_unbound_role");
-        }
-        base.instance = crate::clip_ids::clip_instance_from_name(MISSING_ANIMATION)
-            .ok_or("clip_name_hash")?;
-        if let Some(key) = variants.lookup(base, &mut exists) {
-            return Ok(key);
+        base.instance = missing;
+        if bound || !named {
+            if let Some(key) = variants.lookup(base, &mut exists) {
+                return Ok(key);
+            }
         }
         // An animation request without a clip plays the default clip: the
         // diagnostic one of the base group, whatever the age and species.
@@ -442,6 +443,9 @@ mod tests {
             .unwrap()
             .parameters
             .extend([(X_AGE, CHILD), (PRODUCT_VERSION, 4)]);
+        driver.set_actor(22, 0);
+        Arc::get_mut(&mut driver.graph).unwrap().actors.insert(X);
+        driver.set_actor(X, 801);
         let mut seen = Vec::new();
         let template = ClipSource::Template("a_fixture".to_owned());
         let selected = driver
@@ -459,13 +463,6 @@ mod tests {
             group: 7,
             ..selected
         });
-        assert_eq!(
-            driver.resolve_clip(X, X, 0, &fixed, |key| key.group == 0),
-            Err("clip_absent_for_unbound_role")
-        );
-        driver.set_actor(22, 0);
-        Arc::get_mut(&mut driver.graph).unwrap().actors.insert(X);
-        driver.set_actor(X, 801);
         assert_eq!(
             driver.resolve_clip(X, X, 0, &fixed, |_| false),
             Err("clip_and_missing_animation_absent")
@@ -539,6 +536,58 @@ mod tests {
     }
 
     #[test]
+    fn a_role_without_an_object_also_falls_to_the_default_clip() -> Result<()> {
+        let mut driver = fixture()?;
+        Arc::get_mut(&mut driver.graph)
+            .unwrap()
+            .parameters
+            .extend([(X_AGE, CHILD), (PRODUCT_VERSION, 4)]);
+        assert_eq!(driver.bindings.get(&X).copied().unwrap_or_default(), 0);
+        let group = 2 << 27;
+        let fixed = ClipSource::Key(Tgi {
+            type_id: oh_formats::types::CLIP,
+            group,
+            instance: clip_instance_from_name("a_fixture").unwrap(),
+        });
+        let named = ClipSource::Template("a_fixture".to_owned());
+        let default = (0, "a_missingAnimation_demo");
+        // A name needs the object for the base group and the diagnostic
+        // variants, a ready key does not.
+        for (source, expected) in [
+            (
+                &fixed,
+                &[
+                    (group, "c_fixture"),
+                    (group, "a_fixture"),
+                    (group, "c_missingAnimation_demo"),
+                    (group, "a_missingAnimation_demo"),
+                    default,
+                ][..],
+            ),
+            (
+                &named,
+                &[(group, "c_fixture"), (group, "a_fixture"), default],
+            ),
+        ] {
+            let expected = expected
+                .iter()
+                .map(|&(group, name)| (group, clip_instance_from_name(name).unwrap()))
+                .collect::<Vec<_>>();
+            let mut seen = Vec::new();
+            let selected = driver.resolve_clip(X, X, 0, source, |key| {
+                seen.push((key.group, key.instance));
+                key.group == 0
+            });
+            assert_eq!(seen, expected);
+            assert_eq!(
+                selected.map(|key| (key.group, key.instance)).ok(),
+                expected.last().copied()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn a_raccoon_retries_the_cat_variant_after_its_own() {
         let role = Role {
             age: CHILD,
@@ -607,11 +656,13 @@ mod tests {
         };
         assert_eq!(
             driver.resolve_clip(X, X, 0, &template, absent),
-            Err("clip_absent_for_unbound_role")
+            Err("clip_and_missing_animation_absent")
         );
         let child = crate::clip_ids::instance_for_ages(EMPTY, CHILD, 0);
         let family = [(2 << 27, child), (2 << 27, EMPTY), (0, child), (0, EMPTY)];
-        assert_eq!(seen, family);
+        // Without an object only the default clip follows the product group.
+        let default = clip_instance_from_name(MISSING_ANIMATION).unwrap();
+        assert_eq!(seen, [family[0], family[1], (0, default)]);
         // A bound actor ends on the installed diagnostic animation.
         driver.set_actor(22, 0);
         Arc::get_mut(&mut driver.graph).unwrap().actors.insert(X);

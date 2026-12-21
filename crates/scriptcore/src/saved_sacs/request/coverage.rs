@@ -2,6 +2,19 @@
 //!
 //! Each decision node of each state runs alone through the ordinary
 //! executor, so a row names the same check a live `SACS_FAIL` line would.
+//! Alone, with a new driver and live objects, a node cannot show:
+//! - `entry.*`: a deferred entry does not walk the decision graph;
+//! - `plan.revisit_limit`: the links between nodes are cut;
+//! - `Rand.no_choice` caused by the history, which is empty here;
+//! - `track.*`: no controller takes the track change;
+//! - `Prop.create` past the catalog parts: staging, registration and the
+//!   scene entry, or a prop named by a text parameter;
+//! - the clip of a template: scripts set its text, so `Play.template` only
+//!   counts such nodes and says nothing about their clips.
+//!
+//! A request without a path to its target stops without any refusal, and
+//! the survey does not look for those either.
+//!
 //! The survey prints resource keys, hashes and counters, never contents:
 //! `R49` one finding, `R49G` a graph, `R49K` a clip of a graph, `R49C` totals.
 
@@ -226,6 +239,8 @@ struct Plays {
     found: BTreeSet<Tgi>,
     kinds: BTreeSet<[u32; 2]>,
     diagnostic: BTreeSet<[u32; 2]>,
+    /// The clip an animation request without a clip plays.
+    default: BTreeSet<[u32; 2]>,
     refused: BTreeSet<[u32; 2]>,
 }
 
@@ -294,7 +309,7 @@ fn installed_graphs_list_every_construct_the_executor_refuses() -> Result<()> {
                 for id in reachable_nodes(state, Some(pair)) {
                     let Some(Action::Animate {
                         actor,
-                        clip: Some(clip @ ClipSource::Key(_)),
+                        clip: Some(clip @ ClipSource::Key(base)),
                         flags,
                         ..
                     }) = state.nodes.get(&id)
@@ -322,6 +337,10 @@ fn installed_graphs_list_every_construct_the_executor_refuses() -> Result<()> {
                         Ok(key) if key.instance << 16 != missing << 16 => {
                             play.found.insert(key);
                             play.kinds.insert(kinds);
+                        }
+                        // Diagnostic variants of a ready key keep its group.
+                        Ok(key) if key.group != base.group => {
+                            play.default.insert(kinds);
                         }
                         Ok(_) => {
                             play.diagnostic.insert(kinds);
@@ -377,7 +396,10 @@ fn installed_graphs_list_every_construct_the_executor_refuses() -> Result<()> {
                 {
                     let check = check.to_string();
                     let (name, detail) = check.split_once(' ').unwrap_or((&check, ""));
-                    row.put(name, detail);
+                    // No script has set a text here; `Play.template` counts these.
+                    if name != "Play.clip_template_parameter_without_text" {
+                        row.put(name, detail);
+                    }
                 }
                 if let Some((name, detail)) = scene.prop.as_deref().and_then(|p| p.split_once('\t'))
                 {
@@ -400,6 +422,10 @@ fn installed_graphs_list_every_construct_the_executor_refuses() -> Result<()> {
                         if let Some(mask) = mask.filter(|&mask| installed(vfs, mask).is_none()) {
                             row.put("Play.mask_absent", mask);
                         }
+                        if let Some(ClipSource::Template(template)) = clip {
+                            let slots = template.matches('{').count();
+                            row.put("Play.template", format_args!("slots={slots}"));
+                        }
                         let Some((ClipSource::Key(base), play)) =
                             clip.as_ref().zip(plays.get(&(name, id)))
                         else {
@@ -415,6 +441,7 @@ fn installed_graphs_list_every_construct_the_executor_refuses() -> Result<()> {
                         for (check, kinds) in [
                             ("Play.clip_and_missing_animation_absent", &play.refused),
                             ("Play.diagnostic_animation", &play.diagnostic),
+                            ("Play.default_clip", &play.default),
                         ] {
                             let kinds = kinds.intersection(&supported).collect::<Vec<_>>();
                             if !kinds.is_empty() {
