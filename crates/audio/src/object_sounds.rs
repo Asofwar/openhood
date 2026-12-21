@@ -1634,6 +1634,16 @@ impl ObjectSounds {
         std::mem::take(&mut self.finished)
     }
 
+    /// The completions [`Self::take_finished`] would return.
+    pub fn finished(&self) -> &[(u32, Option<u64>)] {
+        &self.finished
+    }
+
+    /// Take only the earliest completion.
+    pub fn take_first_finished(&mut self) -> Option<(u32, Option<u64>)> {
+        (!self.finished.is_empty()).then(|| self.finished.remove(0))
+    }
+
     /// [`Self::take_finished`] for the sounds of these owners only.
     pub fn take_finished_of(&mut self, owners: &[u64]) -> Vec<(u32, Option<u64>)> {
         let (taken, kept) = std::mem::take(&mut self.finished)

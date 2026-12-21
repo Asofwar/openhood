@@ -3913,13 +3913,30 @@ fn continue_playlists(reader: &mut Reader) {
     }
 }
 
-/// The sounds that completed since the last call, dropped from the script
-/// sound arrays that started them: their IDs may number other sounds now.
+/// Drops the completed sounds from the script sound arrays that started
+/// them, as their IDs may number other sounds now, and counts them.
 #[cfg(native_stubs)]
-fn take_finished_sounds(reader: &mut Reader) -> Vec<(u32, Option<u64>)> {
-    let finished = reader.sounds.take_finished();
-    sound_arrays::forget_finished(&mut reader.sound_arrays, &finished);
-    finished
+fn forget_finished_sounds(reader: &mut Reader) -> usize {
+    let finished = reader.sounds.finished();
+    sound_arrays::forget_finished(&mut reader.sound_arrays, finished);
+    finished.len()
+}
+
+/// Calls the finished callbacks of at most `count` completed sounds. The
+/// rest stay in the mixer meanwhile: a callback that destroys an object
+/// still finds the completions of its sounds there.
+#[cfg(native_stubs)]
+fn deliver_finished_sounds(count: usize) {
+    for _ in 0..count {
+        let next = READERS.lock().ok().and_then(|mut readers| {
+            let reader = readers.active.as_mut()?;
+            reader.sounds.take_first_finished()
+        });
+        let Some(next) = next else {
+            return;
+        };
+        crate::sound_callbacks::deliver(&[next]);
+    }
 }
 
 /// Calls the finished callbacks of the sounds that destroyed objects had.
@@ -3941,18 +3958,16 @@ pub(crate) fn loading_audio() {
     let finished = READERS.lock().ok().and_then(|mut readers| {
         let reader = readers.active.as_mut()?;
         advance_sound_clock(reader);
-        Some(take_finished_sounds(reader))
+        Some(forget_finished_sounds(reader))
     });
-    if let Some(finished) = finished {
-        crate::sound_callbacks::deliver(&finished);
-    }
+    deliver_finished_sounds(finished.unwrap_or(0));
 }
 
 #[cfg(native_stubs)]
 pub(crate) fn process_sound_completions() {
     crate::recording::dispatch_status();
     let pointer_delta = crate::windows::take_camera_delta();
-    let mut finished = Vec::new();
+    let mut finished = 0;
     let mut completed_videos = Vec::new();
     let mut target_lost = false;
     let mut zoom_event = None;
@@ -3983,7 +3998,7 @@ pub(crate) fn process_sound_completions() {
             reader.scene_clock = now;
             report_unmanaged(reader);
             completed_videos = scene_media::collect_finished(reader);
-            finished = take_finished_sounds(reader);
+            finished = forget_finished_sounds(reader);
         }
     }
     if let Some(id) = flight_completed {
@@ -3997,7 +4012,7 @@ pub(crate) fn process_sound_completions() {
     }
     // The scripts' finished callbacks run on the host thread, outside the
     // reader lock: a callback may start the next sound.
-    crate::sound_callbacks::deliver(&finished);
+    deliver_finished_sounds(finished);
     scene_media::deliver_finished(completed_videos);
 }
 

@@ -511,7 +511,8 @@ fn an_ended_array_child_does_not_take_a_later_sound_with_its_id_along() -> Resul
         child = reader.sounds.reserve_internal("next", None) - 1;
         assert!(reader.sounds.is_active(child));
         reader.sounds.advance_frames(100);
-        assert!(take_finished_sounds(reader).contains(&(child, None)));
+        forget_finished_sounds(reader);
+        assert!(reader.sounds.take_finished().contains(&(child, None)));
         // Every other ID is given out once, then the child's again.
         assert!((0..1000).any(|_| reader.sounds.reserve_internal("later", None) == child));
     });
@@ -662,6 +663,9 @@ fn a_loop_nobody_stopped_sounds_again_under_its_id_when_its_object_returns() -> 
 /// proxy was already handed over for its `Dispose`.
 static DELIVERED: Mutex<Vec<(u32, u64, bool)>> = Mutex::new(Vec::new());
 
+/// A sound whose finished callback destroys an object, and that object.
+static DESTROYS: Mutex<Option<(u32, u64)>> = Mutex::new(None);
+
 extern "system" fn deliver_outside_the_lock(id: u32, owner: u64, _: u32) {
     // A callback may call back into the world.
     let readers = READERS.try_lock().expect("the world lock is held");
@@ -671,7 +675,12 @@ extern "system" fn deliver_outside_the_lock(id: u32, owner: u64, _: u32) {
             .unimplemented
             .contains_key("Simulator_DestroyObjectImpl")
     });
+    drop(readers);
     DELIVERED.lock().unwrap().push((id, owner, disposed));
+    let destroys = DESTROYS.lock().unwrap().take_if(|(sound, _)| *sound == id);
+    if let Some((_, object)) = destroys {
+        crate::object_factory::destroy(object);
+    }
 }
 
 #[test]
@@ -692,5 +701,34 @@ fn destroying_an_object_calls_its_finished_callbacks_before_its_script_is_dispos
     assert!(finished().is_empty());
     update(|reader| assert!(reader.sounds.is_active(foreign)));
     drop(mounted);
+    Ok(())
+}
+
+#[test]
+fn a_callback_that_destroys_an_object_does_not_outrun_that_objects_finished_sound() -> Result<()> {
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    crate::sound_callbacks::oh_audio_enable_finished(Some(deliver_outside_the_lock));
+    for pass in [process_sound_completions, loading_audio] {
+        let mounted = mount()?;
+        let (first, first_id) = owner_of_a_sounding_loop()?;
+        let (second, second_id) = owner_of_a_sounding_loop()?;
+        // Both loops end before the pass, and neither leaves a record.
+        stop_object_sound(first, Some(first_id));
+        stop_object_sound(second, Some(second_id));
+        fade_out();
+        update(|reader| reader.sounds.process_completions());
+        DELIVERED.lock().unwrap().clear();
+        *DESTROYS.lock().unwrap() = Some((first_id, second));
+        pass();
+        assert_eq!(
+            *DELIVERED.lock().unwrap(),
+            [(first_id, first, false), (second_id, second, false)]
+        );
+        update(|reader| {
+            assert!(!reader.dynamic.contains_key(&second));
+            assert!(reader.sounds.take_finished().is_empty());
+        });
+        drop(mounted);
+    }
     Ok(())
 }
