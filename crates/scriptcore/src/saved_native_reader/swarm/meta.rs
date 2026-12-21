@@ -498,6 +498,11 @@ impl Meta {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn rocks(&self) -> usize {
+        self.particles.len()
+    }
+
     pub(super) fn is_active(&self) -> bool {
         self.active
     }
@@ -1413,7 +1418,7 @@ pub(super) mod tests {
     }
 
     /// A still particle row: no forces, motion or variation.
-    fn row(flags: u64, component: &str) -> Metaparticle {
+    pub(in super::super) fn row(flags: u64, component: &str) -> Metaparticle {
         Metaparticle {
             flags,
             emit: EmitParams {

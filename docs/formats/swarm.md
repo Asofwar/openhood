@@ -288,12 +288,20 @@ placement, and the owner's pose maps them to the world when they are drawn.
   Type 1, and type 0 with heavy drag, use substeps of 1/100 s with the
   directional force, the attractor (bits 23 and 24) and drag. Other rows use
   one trapezoidal step.
-- **Placement flag 1.** TS3W Steam 1.67.2 copies the placement flags into
-  each child. The visual graph reads
-  bits 1 to 4 of the command and bits 1, 2, 5, 6, 9 and 11 of the child.
-  No code there tests bit 0, and the sound component start
-  reads only its own row. A nested visual or a sound with only this bit set
-  therefore plays as one without it, as in `ep6bubblecolumn_main`.
+- **End of a visual.** TS3W Steam 1.67.2 checks every started visual after
+  the world update. The visual ends, with a hard stop, once none of its
+  components is active, unless its flags carry `0x20`. An ended visual is no
+  longer updated, so a view that leaves a LOD range and comes back does not
+  start it again. A visual with `0x20` keeps running, and its components do
+  start again. A nested visual ends by its own flags. It runs again only when
+  the LOD of the visual that holds it selects it again. A visual that is
+  soft-stopped ends in the same way, with or without `0x20`. In the
+  installed library most looping effects carry the flag and one-shot effects
+  such as `ep2meteorShower` do not.
+- **Placement flag 1.** A component with this bit does not count in that
+  check: its visual ends without waiting for it. The bit changes nothing in
+  how the component itself plays. OpenHood accepts it on emitters, nested
+  visuals and sounds. One case is `ep6bubblecolumn_main`.
 - **Linked emitters.** Placement flag 2 chains
   emitters in command order, and placement flag 4 ends a chain. A particle
   of a linked emitter that lives out its life, or is killed by a cycle,

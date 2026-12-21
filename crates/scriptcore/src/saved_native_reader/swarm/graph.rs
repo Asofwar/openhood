@@ -65,7 +65,26 @@ enum Child {
     Sequence(Box<sequence::Sequence>),
 }
 
+/// One visual of the graph: the root or a nested one. TS3W ends a visual that
+/// is not persistent once none of its components is active, and an ended
+/// visual does not react to LOD changes. A nested visual runs again when the
+/// LOD of its parent selects it again.
+struct Scope {
+    parent: Option<usize>,
+    /// The LOD gates of the visuals around this one.
+    gates: Vec<Gate>,
+    persistent: bool,
+    /// Whether the visual that holds this one waits for it to end.
+    counts: bool,
+    selected: bool,
+    running: bool,
+}
+
 struct Occurrence {
+    /// Index of the visual that holds this component.
+    scope: usize,
+    /// Whether that visual waits for this component to finish.
+    counts: bool,
     parent: ParticlePose,
     force_hard_stop: bool,
     gates: Vec<Gate>,
@@ -143,6 +162,8 @@ impl Gate {
 pub(super) struct Graph {
     source: Arc<LoadedParticleEffect>,
     occurrences: Vec<Occurrence>,
+    /// The root visual first; a nested visual follows the one that holds it.
+    scopes: Vec<Scope>,
     started: bool,
     quality: Option<u8>,
     /// A metaparticle supplies its own local motion separately from the
@@ -176,6 +197,14 @@ impl Graph {
         let mut result = Self {
             source,
             occurrences: Vec::new(),
+            scopes: vec![Scope {
+                parent: None,
+                gates: Vec::new(),
+                persistent: effect.flags & PERSISTENT != 0,
+                counts: true,
+                selected: false,
+                running: false,
+            }],
             started: false,
             particle_pose: None,
             quality: crate::object_audio::player_quality(b"visualeffects")
@@ -186,6 +215,7 @@ impl Graph {
             host,
             &effect,
             &effect.commands,
+            0,
             IDENTITY,
             effect.flags & 0x40 != 0,
             &[],
@@ -201,6 +231,7 @@ impl Graph {
         host: &mut dyn Host,
         effect: &Arc<ParticleEffect>,
         commands: &[VisualCommand],
+        scope: usize,
         parent: ParticlePose,
         force_hard_stop: bool,
         parents: &[Gate],
@@ -301,10 +332,20 @@ impl Graph {
                         node.flags & (1 << 20) == 0,
                         "unsupported nested Swarm distance mode"
                     );
+                    let nested = self.scopes.len();
+                    self.scopes.push(Scope {
+                        parent: Some(scope),
+                        gates: gates.clone(),
+                        persistent: node.flags & PERSISTENT != 0,
+                        counts: placement.flags & PLACEMENT_OPTIONAL == 0,
+                        selected: false,
+                        running: false,
+                    });
                     self.append(
                         host,
                         effect,
                         &node.commands,
+                        nested,
                         compose(parent, local_frame(placement)),
                         force_hard_stop || node.flags & 0x40 != 0,
                         &gates,
@@ -381,6 +422,8 @@ impl Graph {
                 state_group = Some(self.occurrences.len());
             }
             self.occurrences.push(Occurrence {
+                scope,
+                counts: placement.flags & PLACEMENT_OPTIONAL == 0,
                 parent: frame,
                 force_hard_stop,
                 gates,
@@ -413,6 +456,9 @@ impl Graph {
         {
             self.stop(true, mixer);
             return Err(error);
+        }
+        for scope in &mut self.scopes {
+            scope.selected = false;
         }
         self.started = true;
         Ok(())
@@ -516,15 +562,7 @@ impl Graph {
 
     /// Whether any occurrence still emits, plays or shows something.
     pub(super) fn is_live(&self) -> bool {
-        self.occurrences.iter().any(|o| match &o.child {
-            Child::Particles(emitter) => emitter.is_active(),
-            Child::Sound { voice, .. } => voice.is_some(),
-            Child::Meta(meta) => meta.is_active(),
-            Child::Model(model) => model.is_active(),
-            Child::Ribbon(trail) => trail.is_active(),
-            Child::Beam(beam) => beam.is_active(),
-            Child::Sequence(sequence) => sequence.is_active(),
-        })
+        self.occurrences.iter().any(|o| o.child.is_active())
     }
 
     /// Live particles of each emitter occurrence, in authored order.
@@ -566,12 +604,16 @@ impl Graph {
         mixer: &mut ObjectSounds,
         host: &mut dyn Host,
     ) -> Result<()> {
+        if self.started {
+            self.select_scopes(pose, view);
+        }
         for index in 0..self.occurrences.len() {
             let occurrence = &mut self.occurrences[index];
             let scales = occurrence.gates.iter().try_fold([1.; 3], |factor, gate| {
                 let child = gate.sample(pose, view.eye)?;
                 Some(std::array::from_fn(|i| factor[i] * child[i]))
             });
+            let scales = scales.filter(|_| self.scopes[occurrence.scope].running);
             if self.started {
                 match (scales, occurrence.selected) {
                     (Some(_), false) => occurrence.start(mixer, Some(pose), random)?,
@@ -635,7 +677,60 @@ impl Graph {
             }
             self.pass_on(index, Some(random));
         }
+        if self.started {
+            self.end_finished(mixer);
+        }
         Ok(())
+    }
+
+    /// Runs every visual that its parent's LOD has just selected.
+    fn select_scopes(&mut self, pose: ParticlePose, view: View) {
+        for index in 0..self.scopes.len() {
+            let parent = self.scopes[index].parent;
+            let selected = parent.map_or(true, |parent| self.scopes[parent].running)
+                && self.scopes[index]
+                    .gates
+                    .iter()
+                    .all(|gate| gate.sample(pose, view.eye).is_some());
+            let scope = &mut self.scopes[index];
+            if selected != scope.selected {
+                scope.running = selected;
+            }
+            scope.selected = selected;
+        }
+    }
+
+    /// Ends the visuals whose components have all finished, innermost first.
+    fn end_finished(&mut self, mixer: &mut ObjectSounds) {
+        // Whether a visual still has something that keeps it running. One that
+        // its parent's LOD dropped lasts until its components wind down.
+        let mut busy = vec![false; self.scopes.len()];
+        for occurrence in &self.occurrences {
+            busy[occurrence.scope] |= occurrence.counts && occurrence.child.is_active();
+        }
+        for index in (0..self.scopes.len()).rev() {
+            let scope = &mut self.scopes[index];
+            if scope.running && !scope.persistent && !busy[index] {
+                scope.running = false;
+                for member in 0..self.occurrences.len() {
+                    if self.is_within(self.occurrences[member].scope, index) {
+                        self.occurrences[member].selected = false;
+                        self.occurrences[member].stop(true, mixer);
+                        self.pass_on(member, None);
+                    }
+                }
+            }
+            let scope = &self.scopes[index];
+            if let Some(parent) = scope.parent {
+                busy[parent] |= scope.counts && (scope.running || busy[index]);
+            }
+        }
+        self.started = self.scopes[0].running;
+    }
+
+    fn is_within(&self, scope: usize, outer: usize) -> bool {
+        std::iter::successors(Some(scope), |&scope| self.scopes[scope].parent)
+            .any(|scope| scope == outer)
     }
 
     /// Visits every sprite of this graph and the visuals it started, each
@@ -663,6 +758,20 @@ impl Graph {
                 Child::Beam(beam) => beam.visit(&self.source, tint, visit),
                 Child::Sequence(sequence) => sequence.visit(tint, visit),
             }
+        }
+    }
+}
+
+impl Child {
+    fn is_active(&self) -> bool {
+        match self {
+            Self::Particles(emitter) => emitter.is_active(),
+            Self::Sound { voice, .. } => voice.is_some(),
+            Self::Meta(meta) => meta.is_active(),
+            Self::Model(model) => model.is_active(),
+            Self::Ribbon(trail) => trail.is_active(),
+            Self::Beam(beam) => beam.is_active(),
+            Self::Sequence(sequence) => sequence.is_active(),
         }
     }
 }
@@ -717,14 +826,15 @@ impl Occurrence {
     }
 }
 
-/// The child stores placement bit 0, but the graph and its components leave it
-/// unused. TS3W Steam 1.67.2 tests only bits 1, 2, 5, 6, 9 and 11 of the child
-/// flags and bits 1 to 4 of the command flags.
-const PLACEMENT_UNREAD: u32 = 1;
+/// Placement flag: the component does not keep its visual running. Only the
+/// end check of the visual that holds it reads this bit.
+const PLACEMENT_OPTIONAL: u32 = 1;
+/// Visual flag: the visual keeps running after its last component finished.
+const PERSISTENT: u32 = 1 << 5;
 
 fn ensure_neutral_modifiers(p: &ComponentPlacement) -> Result<()> {
     ensure!(
-        p.flags & !(PLACEMENT_UNREAD | 32) == 0
+        p.flags & !(PLACEMENT_OPTIONAL | 32) == 0
             && p.app_flags_mask == 0
             && p.selection_group == 0
             && p.time_scale == 1.
@@ -783,6 +893,7 @@ pub(super) fn compose(a: ParticlePose, b: ParticlePose) -> ParticlePose {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    use oh_formats::swarm::VisualNode;
     use std::collections::{HashMap, HashSet};
 
     /// Named visuals for synthetic graphs and an optional building.
@@ -880,6 +991,49 @@ pub(super) mod tests {
         assert!(launch < hit);
         graph.stop(true, &mut mixer);
         assert!(drawables(&graph).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the installed Ambitions Swarm library and audio"]
+    fn installed_meteor_shower_drops_one_rock_and_ends() -> Result<()> {
+        let mut host = TestHost {
+            installed: true,
+            ..TestHost::default()
+        };
+        let source = host.effect("ep2meteorShower")?.context("shower graph")?;
+        let mut graph = Graph::new(source, &mut host)?;
+        let mut mixer = ObjectSounds::default();
+        let mut random = ParticleRandom::new(1);
+        graph.start(&mut mixer, Some(IDENTITY), &mut random)?;
+        let view = View {
+            eye: [0., 1., -5.],
+            forward: [0., 0., 1.],
+        };
+        let mut audio = [[0.; 2]; 1600];
+        let mut flying = 0;
+        let mut launches = Vec::new();
+        for frame in 0..30 * 120 {
+            graph.advance(1. / 30., IDENTITY, view, &mut random, &mut mixer, &mut host)?;
+            mixer.render(&mut audio);
+            let rocks = graph
+                .occurrences
+                .iter()
+                .map(|o| match &o.child {
+                    Child::Meta(meta) => meta.rocks(),
+                    _ => 0,
+                })
+                .sum::<usize>();
+            if rocks > flying {
+                launches.push(frame);
+            }
+            flying = rocks;
+            if !graph.is_live() {
+                break;
+            }
+        }
+        assert_eq!(launches.len(), 1, "{launches:?}");
+        assert!(!graph.is_live());
         Ok(())
     }
 
@@ -1237,10 +1391,161 @@ pub(super) mod tests {
         Ok(())
     }
 
-    #[test]
-    fn placement_bit_zero_does_not_change_a_nested_visual_or_sound() {
+    const NEAR: f32 = 50.;
+    const FAR: f32 = 150.;
+
+    /// Two one-second cycles of particles that live half a second.
+    fn burst(flags: u32, lod_end: u8) -> VisualCommand {
         let mut placement = super::super::meta::tests::placement();
-        placement.flags = PLACEMENT_UNREAD;
+        placement.flags = flags;
+        placement.lod = [1, lod_end];
+        placement.options = [1, 3];
+        VisualCommand {
+            placement,
+            target: CommandTarget::Metaparticle(0),
+        }
+    }
+
+    fn started(flags: u32, commands: Vec<VisualCommand>, subvisuals: Vec<VisualNode>) -> Stage {
+        let mut host = TestHost::default();
+        host.effects
+            .insert("child".into(), super::super::meta::tests::empty_visual());
+        let row = |cycles| {
+            let mut row = super::super::meta::tests::row(0, "child");
+            row.rate_cycles = cycles;
+            row
+        };
+        let mut effect = super::super::meta::tests::effect_with(vec![row(2), row(0)], Vec::new());
+        effect.flags = flags;
+        effect.lod_distances = vec![0., 100., 200.];
+        effect.commands = commands;
+        effect.subvisuals = subvisuals;
+        let source = Arc::new(LoadedParticleEffect {
+            effect: Arc::new(effect),
+            textures: Default::default(),
+        });
+        let mut stage = Stage {
+            graph: Graph::new(source, &mut host).unwrap(),
+            host,
+            mixer: ObjectSounds::default(),
+            random: ParticleRandom::new(1),
+        };
+        stage
+            .graph
+            .start(&mut stage.mixer, Some(IDENTITY), &mut stage.random)
+            .unwrap();
+        stage
+    }
+
+    struct Stage {
+        graph: Graph,
+        host: TestHost,
+        mixer: ObjectSounds,
+        random: ParticleRandom,
+    }
+
+    impl Stage {
+        /// Advances with the eye at one distance and reports whether anything
+        /// was active after the first update and after the last one.
+        fn watch(&mut self, distance: f32, seconds: u32) -> [bool; 2] {
+            let view = View {
+                eye: [distance, 0., 0.],
+                forward: [-1., 0., 0.],
+            };
+            let live: Vec<bool> = (0..seconds * 10)
+                .map(|_| {
+                    self.graph
+                        .advance(
+                            0.1,
+                            IDENTITY,
+                            view,
+                            &mut self.random,
+                            &mut self.mixer,
+                            &mut self.host,
+                        )
+                        .unwrap();
+                    self.graph.is_live()
+                })
+                .collect();
+            [live[0], live[live.len() - 1]]
+        }
+    }
+
+    #[test]
+    fn a_finished_visual_does_not_restart_when_the_view_returns() {
+        let mut stage = started(0, vec![burst(0, 2)], Vec::new());
+        assert_eq!(stage.watch(NEAR, 5), [true, false]);
+        assert_eq!(stage.watch(FAR, 1), [false, false]);
+        assert_eq!(stage.watch(NEAR, 1), [false, false]);
+    }
+
+    #[test]
+    fn a_finished_visual_can_be_started_again_by_its_owner() {
+        let mut stage = started(0, vec![burst(0, 2)], Vec::new());
+        assert_eq!(stage.watch(NEAR, 5), [true, false]);
+        stage
+            .graph
+            .start(&mut stage.mixer, Some(IDENTITY), &mut stage.random)
+            .unwrap();
+        assert_eq!(stage.watch(NEAR, 5), [true, false]);
+    }
+
+    #[test]
+    fn a_persistent_visual_starts_its_components_again_when_the_view_returns() {
+        let mut stage = started(PERSISTENT, vec![burst(0, 2)], Vec::new());
+        assert_eq!(stage.watch(NEAR, 5), [true, false]);
+        assert_eq!(stage.watch(FAR, 1), [false, false]);
+        assert_eq!(stage.watch(NEAR, 1), [true, true]);
+    }
+
+    fn nested(own_end: u8, parent_end: u8) -> Stage {
+        let mut place = burst(0, parent_end);
+        place.target = CommandTarget::Visual(0);
+        let node = VisualNode {
+            flags: 0,
+            seed: 0,
+            lod_distances: vec![0., 100., 200.],
+            extended_lod_weights: [0.; 3],
+            commands: vec![burst(0, own_end)],
+        };
+        started(PERSISTENT, vec![place], vec![node])
+    }
+
+    #[test]
+    fn a_finished_nested_visual_restarts_only_with_its_parents_lod() {
+        let mut own = nested(2, 3);
+        assert_eq!(own.watch(NEAR, 5), [true, false]);
+        assert_eq!(own.watch(FAR, 1), [false, false]);
+        assert_eq!(own.watch(NEAR, 1), [false, false]);
+        let mut parent = nested(3, 2);
+        assert_eq!(parent.watch(NEAR, 5), [true, false]);
+        assert_eq!(parent.watch(FAR, 1), [false, false]);
+        assert_eq!(parent.watch(NEAR, 1), [true, true]);
+    }
+
+    #[test]
+    fn a_component_with_placement_bit_zero_does_not_keep_its_visual() {
+        for (flags, last) in [(PLACEMENT_OPTIONAL, false), (0, true)] {
+            let mut place = burst(flags, 3);
+            place.target = CommandTarget::Visual(0);
+            let mut endless = burst(0, 3);
+            endless.target = CommandTarget::Metaparticle(1);
+            let node = VisualNode {
+                flags: PERSISTENT,
+                seed: 0,
+                lod_distances: vec![0., 100., 200.],
+                extended_lod_weights: [0.; 3],
+                commands: vec![endless],
+            };
+            let mut stage = started(0, vec![place, burst(0, 3)], vec![node]);
+            assert_eq!(stage.watch(NEAR, 5), [true, last], "{flags}");
+        }
+    }
+
+    #[test]
+    fn placement_bit_zero_is_accepted_on_a_nested_visual_or_sound() {
+        let mut placement = super::super::meta::tests::placement();
+        placement.flags = PLACEMENT_OPTIONAL;
         assert!(ensure_neutral_modifiers(&placement).is_ok());
         // Bit five suppresses the forwarding of parameters independently of transforms.
         placement.flags = 1 << 5;
@@ -1249,7 +1554,7 @@ pub(super) mod tests {
             placement.flags = flags;
             assert!(ensure_neutral_modifiers(&placement).is_err(), "{flags:#x}");
         }
-        placement.flags = PLACEMENT_UNREAD;
+        placement.flags = PLACEMENT_OPTIONAL;
         placement.time_scale = 2.;
         assert!(ensure_neutral_modifiers(&placement).is_err());
     }
