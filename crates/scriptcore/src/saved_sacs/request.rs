@@ -93,7 +93,7 @@ pub(crate) enum Check {
     SelectParameter(u32),
     /// `Rand` has a negative or non-finite weight.
     RandomWeight,
-    /// `Rand` weights select no branch.
+    /// `Rand` has no branch, or its history rejects every draw.
     RandomChoice,
     /// The plan grew past the revisit limit.
     PlanLimit,
@@ -650,6 +650,64 @@ fn next_edge(graph: &GraphDefinitions, from: u32, target: u32, flags: u32) -> Op
     None
 }
 
+/// The last branches a role took at one `Rand` node, newest first.
+pub(super) type RecentBranches = [u8; 4];
+
+/// The original fills an unused history with this index.
+const NO_BRANCHES: RecentBranches = [0x7f; 4];
+
+/// Draws a weighted branch and records it. Weights count from the last
+/// branch down, and the first one takes whatever is left.
+///
+/// Bit zero of `flags` leaves the branch taken last out of the draw. With or
+/// without it a branch below a fifth of the total weight is drawn again
+/// while it is among the latest one to four choices: the rarer, the longer.
+fn random_branch(
+    flags: u32,
+    choices: &[(u32, Vec<u32>)],
+    recent: &mut RecentBranches,
+    random: &mut impl FnMut() -> f64,
+) -> Result<usize, Check> {
+    // The original draws until a branch fits. The bound only ends a draw
+    // that no branch can satisfy, or a constant source of numbers.
+    const MAX_DRAWS: usize = 1 << 12;
+    let weight = |index: usize| f32::from_bits(choices[index].0);
+    let last = choices.len().checked_sub(1).ok_or(Check::RandomChoice)?;
+    let total = (0..=last)
+        .map(weight)
+        .try_fold(0f32, |sum, w| (w.is_finite() && w >= 0.).then_some(sum + w))
+        .ok_or(Check::RandomWeight)?;
+    let skipped = (flags & 1 != 0).then_some(usize::from(recent[0]));
+    let range = total - skipped.filter(|&i| i <= last).map_or(0., weight);
+    for _ in 0..MAX_DRAWS {
+        let mut value = (random() * f64::from(range)) as f32;
+        let mut branch = last;
+        while branch != 0 {
+            if skipped != Some(branch) {
+                value -= weight(branch);
+                if value <= 0. {
+                    break;
+                }
+            }
+            branch -= 1;
+        }
+        let share = weight(branch) / total;
+        let mut depth = [0.2, 0.15, 0.1, 0.05]
+            .iter()
+            .filter(|&&limit| share < limit)
+            .count();
+        if skipped.is_some() {
+            depth = depth.min(last);
+        }
+        if !recent[..depth].iter().any(|&b| usize::from(b) == branch) {
+            recent.rotate_right(1);
+            recent[0] = branch as u8;
+            return Ok(branch);
+        }
+    }
+    Err(Check::RandomChoice)
+}
+
 impl SavedDriver {
     fn notify_bridge(p: &mut Playback, current: u32, one_shot: bool, out: &mut Frame) {
         p.callbacks.retain_mut(|(target, bridge)| {
@@ -977,7 +1035,8 @@ impl SavedDriver {
     /// The prepass records the execution queue. A node stays in the pending
     /// set until after its links are added, but can be queued again later.
     fn select_actions(
-        &self,
+        &mut self,
+        owner: u32,
         state: &State,
         random: &mut impl FnMut() -> f64,
     ) -> Result<Vec<u32>, Step> {
@@ -1016,23 +1075,13 @@ impl SavedDriver {
                         .find(|(id, _)| id == value)
                         .map_or(&[][..], |(_, links)| links.as_slice())
                 }
-                Action::Random { choices, .. } => {
-                    let sum = choices
-                        .iter()
-                        .try_fold(0., |acc, (bits, _)| {
-                            let weight = f32::from_bits(*bits);
-                            (weight.is_finite() && weight >= 0.).then_some(acc + f64::from(weight))
-                        })
-                        .ok_or(refuse(Check::RandomWeight))?;
-                    let mut value = random() * sum;
-                    let (_, links) = choices
-                        .iter()
-                        .find(|(bits, _)| {
-                            value -= f64::from(f32::from_bits(*bits));
-                            value < 0.
-                        })
-                        .ok_or(refuse(Check::RandomChoice))?;
-                    links
+                Action::Random { flags, choices } => {
+                    let recent = self
+                        .random_history
+                        .entry((owner, reference))
+                        .or_insert(NO_BRANCHES);
+                    let branch = random_branch(*flags, choices, recent, random).map_err(refuse)?;
+                    &choices[branch].1
                 }
             };
             // Native hash buckets depend on process-local pointer values.
@@ -1070,7 +1119,7 @@ impl SavedDriver {
         let mut mirrored = self.mirrored.clone();
         let mut staged = Vec::new();
         let mut next = None;
-        let selected = self.select_actions(state, &mut || scene.random())?;
+        let selected = self.select_actions(owner, state, &mut || scene.random())?;
         let mut props = props::Props::new(scene);
         for reference in selected {
             let refuse = |check| (Some(reference), check);
@@ -1183,5 +1232,7 @@ impl SavedDriver {
     }
 }
 
+#[cfg(all(test, native_stubs))]
+mod coverage;
 #[cfg(test)]
 mod tests;
