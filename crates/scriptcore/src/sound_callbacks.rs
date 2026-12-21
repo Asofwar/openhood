@@ -3,8 +3,9 @@
 //! `Audio_SoundFinishedCallbackImpl` takes a managed delegate, which the
 //! native side cannot call. OpenHood's compat layer redirects that import
 //! to a managed table of ID to delegate and roots one managed sink here.
-//! Each completed sound is reported to the sink once, from the host thread
-//! between task passes and outside every native lock; the sink calls and
+//! Each completed sound is reported to the sink once, outside every native
+//! lock: from the host thread between task passes, or for the sounds of a
+//! destroyed object from the call that destroyed it. The sink calls and
 //! forgets the delegate registered for that ID, if any.
 //!
 //! See `docs/scriptcore/Audio.md`, «Уведомление о завершении».

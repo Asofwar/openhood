@@ -573,3 +573,124 @@ fn a_stop_outside_the_scene_completes_an_ended_loop_and_drops_it() -> Result<()>
     assert!(can_post_load(mounted.handle()));
     Ok(())
 }
+
+/// Longer than any test takes: the sound clock follows real time.
+const LONG_FADE: u64 = 60 * 48_000;
+
+/// An object in the scene with a sounding loop that fades out when stopped.
+fn owner_of_a_sounding_loop() -> Result<(u64, u32)> {
+    let owner = create_model(false, true)?;
+    update(|reader| {
+        reader.sound_sources.insert(
+            "hum".into(),
+            Source::Resident(crate::object_audio::Resident::silent_loop(LONG_FADE)),
+        );
+    });
+    add_object_to_scene(owner);
+    let id = start_object_sound(owner, "hum", 1, START);
+    assert_ne!(id, 0);
+    assert!(finished().is_empty());
+    update(|reader| assert!(reader.sounds.is_active(id)));
+    Ok((owner, id))
+}
+
+fn fade_out() {
+    update(|reader| reader.sounds.advance_frames(LONG_FADE));
+}
+
+#[test]
+fn a_stop_during_the_fade_outside_the_scene_completes_once_at_its_end() -> Result<()> {
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let mounted = mount()?;
+    for all in [false, true] {
+        let (owner, id) = owner_of_a_sounding_loop()?;
+        remove_object_from_manager(owner);
+        for _ in 0..2 {
+            stop_object_sound(owner, (!all).then_some(id));
+            assert!(finished().is_empty());
+        }
+        fade_out();
+        assert_eq!(finished(), [(id, Some(owner))]);
+        // The stopped loop is gone: nothing starts when the object returns.
+        add_object_to_scene(owner);
+        update(|reader| assert!(!reader.sounds.is_active(id)));
+        fade_out();
+        assert!(finished().is_empty());
+    }
+    assert!(can_post_load(mounted.handle()));
+    Ok(())
+}
+
+#[test]
+fn a_stop_outside_the_scene_leaves_the_sound_of_another_object_alone() -> Result<()> {
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let mounted = mount()?;
+    let (away, own) = owner_of_a_sounding_loop()?;
+    let (_, foreign) = owner_of_a_sounding_loop()?;
+    remove_object_from_manager(away);
+    stop_object_sound(away, Some(foreign));
+    fade_out();
+    // Only the loop of the object that left has faded out.
+    assert_eq!(finished(), [(own, Some(away))]);
+    update(|reader| assert!(reader.sounds.is_active(foreign)));
+    assert!(can_post_load(mounted.handle()));
+    Ok(())
+}
+
+#[test]
+fn a_loop_nobody_stopped_sounds_again_under_its_id_when_its_object_returns() -> Result<()> {
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let mounted = mount()?;
+    let (owner, id) = owner_of_a_sounding_loop()?;
+    remove_object_from_manager(owner);
+    fade_out();
+    assert_eq!(finished(), [(id, Some(owner))]);
+    add_object_to_scene(owner);
+    // A voice took the record, and only a stop ends it.
+    update(|reader| assert!(reader.sounds.pending(owner).next().is_none()));
+    fade_out();
+    assert!(finished().is_empty());
+    update(|reader| assert!(reader.sounds.is_active(id)));
+    stop_object_sound(owner, Some(id));
+    fade_out();
+    assert_eq!(finished(), [(id, Some(owner))]);
+    assert!(can_post_load(mounted.handle()));
+    Ok(())
+}
+
+/// What the finished sink saw: the sound, its owner and whether the owner's
+/// proxy was already handed over for its `Dispose`.
+static DELIVERED: Mutex<Vec<(u32, u64, bool)>> = Mutex::new(Vec::new());
+
+extern "system" fn deliver_outside_the_lock(id: u32, owner: u64, _: u32) {
+    // A callback may call back into the world.
+    let readers = READERS.try_lock().expect("the world lock is held");
+    // No test hands proxies to managed code, so an attempt is counted here.
+    let disposed = readers.active.as_ref().is_some_and(|reader| {
+        reader
+            .unimplemented
+            .contains_key("Simulator_DestroyObjectImpl")
+    });
+    DELIVERED.lock().unwrap().push((id, owner, disposed));
+}
+
+#[test]
+fn destroying_an_object_calls_its_finished_callbacks_before_its_script_is_disposed() -> Result<()> {
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let mounted = mount()?;
+    crate::sound_callbacks::oh_audio_enable_finished(Some(deliver_outside_the_lock));
+    let (owner, first) = owner_of_a_sounding_loop()?;
+    let second = start_object_sound(owner, "hum", 1, START);
+    let (_, foreign) = owner_of_a_sounding_loop()?;
+    DELIVERED.lock().unwrap().clear();
+    crate::object_factory::destroy(owner);
+    assert_eq!(
+        *DELIVERED.lock().unwrap(),
+        [(first, owner, false), (second, owner, false)]
+    );
+    fade_out();
+    assert!(finished().is_empty());
+    update(|reader| assert!(reader.sounds.is_active(foreign)));
+    drop(mounted);
+    Ok(())
+}

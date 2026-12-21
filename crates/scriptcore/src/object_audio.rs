@@ -268,6 +268,19 @@ impl Resident {
             envelope: oh_audio::Envelope::default(),
         }
     }
+
+    /// A silent loop that fades out over `release` frames when stopped.
+    pub(crate) fn silent_loop(release: u64) -> Self {
+        let mut resident = Self::silent(None);
+        let samples = Arc::get_mut(&mut resident.samples).expect("a new event is not shared");
+        samples.clips = vec![
+            ResidentPcm::new(vec![0.; 16].into(), oh_audio::SAMPLE_RATE, Some(0))
+                .expect("valid silent PCM"),
+        ];
+        resident.envelope.release = Some(release);
+        resident.polyphony.limit = 8;
+        resident
+    }
 }
 
 /// A play sounds when the roll is at most the probability; the gain then

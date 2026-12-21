@@ -3922,6 +3922,20 @@ fn take_finished_sounds(reader: &mut Reader) -> Vec<(u32, Option<u64>)> {
     finished
 }
 
+/// Calls the finished callbacks of the sounds that destroyed objects had.
+/// The original does this while it destroys the object, before the script is
+/// disposed; some callbacks set alarms that only `Dispose` takes back.
+#[cfg(native_stubs)]
+pub(crate) fn finish_destroyed_sounds(owners: &[u64]) {
+    let finished = READERS.lock().ok().and_then(|mut readers| {
+        let reader = readers.active.as_mut()?;
+        Some(reader.sounds.take_finished_of(owners))
+    });
+    if let Some(finished) = finished {
+        crate::sound_callbacks::deliver(&finished);
+    }
+}
+
 #[cfg(native_stubs)]
 pub(crate) fn loading_audio() {
     let finished = READERS.lock().ok().and_then(|mut readers| {
