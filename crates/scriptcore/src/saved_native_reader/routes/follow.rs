@@ -68,6 +68,23 @@ pub(in crate::saved_native_reader) struct Follower {
 }
 
 impl Follower {
+    #[cfg(test)]
+    pub(super) fn without_paths() -> Self {
+        Self {
+            slot: 0,
+            run: 1,
+            motion: motion::Motion::synthetic(3),
+            segments: advance::Segments::new(false, None),
+            paths: Arc::new([]),
+            index: 0,
+            body: Body::Simple,
+            animation: route_animation::Timeline::test_animation(3),
+            flags: 3,
+            options: 0,
+            stop: StopRequest::default(),
+        }
+    }
+
     pub(super) fn stop_distance(&self) -> Option<f32> {
         match self.body {
             Body::Animated => self.animation.stop_distance(),

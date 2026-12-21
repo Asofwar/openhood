@@ -65,26 +65,29 @@ impl Fixture {
         );
     }
 
-    /// An object shape with one outline in its first group.
-    pub(crate) fn object_shape(&mut self, category: i8, vertices: &[[f32; 2]]) -> u32 {
-        let index = self.outline(4, category, vertices);
+    /// An object shape with one outline in each of its groups.
+    pub(crate) fn object_shape(&mut self, category: i8, groups: &[&[[f32; 2]]]) -> u32 {
+        let index = self.outlines(4, category, groups);
         self.shapes.extend([0, 0]);
         index
     }
 
     pub(crate) fn outlined_shape(&mut self, category: i8, vertices: &[[f32; 2]]) -> u32 {
-        self.outline(3, category, vertices)
+        self.outlines(3, category, &[vertices])
     }
 
-    fn outline(&mut self, kind: u32, category: i8, vertices: &[[f32; 2]]) -> u32 {
+    fn outlines(&mut self, kind: u32, category: i8, groups: &[&[[f32; 2]]]) -> u32 {
         use crate::route_search::planner::world_grid::bounds;
 
         self.shape_header(kind, category, 3, 1.0);
         let body = &mut self.shapes;
-        words(body, [1, 1, vertices.len() as u32]);
-        words(body, vertices.iter().flatten().copied().map(f32::to_bits));
-        words(body, bounds(vertices).unwrap().map(f32::to_bits));
-        body.push(1);
+        words(body, [groups.len() as u32]);
+        for vertices in groups {
+            words(body, [1, vertices.len() as u32]);
+            words(body, vertices.iter().flatten().copied().map(f32::to_bits));
+            words(body, bounds(vertices).unwrap().map(f32::to_bits));
+            body.push(1);
+        }
         self.entry(self.count, 0)
     }
 

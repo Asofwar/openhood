@@ -237,10 +237,15 @@ fn package(
     let obstacle = geometry.shape(3, 6, 8, 1., 0);
     let traversable = geometry.shape(3, 9, 1, 1., 0);
     let mut shapes = vec![(obstacle, 1 << 18), (traversable, 1 << 29)];
+    if scene.conditional {
+        let square = [[0., 0.], [6., 0.], [6., 4.], [0., 4.]];
+        shapes.push((geometry.outlined_shape(18, &square), u64::MAX));
+    }
     if scene.generated {
         geometry.owner = Some(8);
-        let square = [[1.25, 0.25], [1.75, 0.25], [1.75, 0.75], [1.25, 0.75]];
-        shapes.push((geometry.object_shape(1, &square), 1 << 18));
+        let square = |x| [[x, 0.25], [x + 0.5, 0.25], [x + 0.5, 0.75], [x, 0.75]];
+        let groups: [&[_]; 2] = [&square(1.25), &square(0.25)];
+        shapes.push((geometry.object_shape(1, &groups), 1 << 18));
     }
     geometry.leaf(0, &shapes);
     let bytes = geometry.bytes();
@@ -312,10 +317,17 @@ fn package(
         assert!(!oh_formats::objd::has_level_one_key(&definition).unwrap());
         writer.add(key, &definition, false).unwrap();
     }
-    (
-        Arc::new(Package::from_bytes(writer.finish().unwrap()).unwrap()),
-        placement,
-    )
+    let mut package = Package::from_bytes(writer.finish().unwrap()).unwrap();
+    if let Some(missing) = scene.missing {
+        assert!(package.entries().iter().any(|entry| entry.tgi == missing));
+        let mut writer = PackageWriter::new();
+        for entry in package.entries().iter().filter(|e| e.tgi != missing) {
+            let bytes = package.read(entry).unwrap();
+            writer.add(entry.tgi, &bytes, false).unwrap();
+        }
+        package = Package::from_bytes(writer.finish().unwrap()).unwrap();
+    }
+    (Arc::new(package), placement)
 }
 
 fn request() -> mounted::Request {
@@ -352,7 +364,14 @@ struct Scene<'a> {
     sim: [f32; 3],
     /// The lot's saved modular stairs resource.
     stairs: Option<&'a [u8]>,
-    /// The furniture has a saved routing shape on tile (1, 0).
+    /// A resource the save package lacks.
+    missing: Option<Tgi>,
+    /// The whole lot lies under a routing shape of selector 18.
+    conditional: bool,
+    /// The Sims have a Physics component.
+    physics: bool,
+    /// The furniture has a saved routing shape on floor 0: an area on tile
+    /// (1, 0) and the step of a stair on tile (0, 0).
     generated: bool,
 }
 
@@ -361,6 +380,9 @@ impl Default for Scene<'_> {
         Self {
             sim: [8., 5., 6.],
             stairs: None,
+            missing: None,
+            conditional: false,
+            physics: false,
             generated: false,
         }
     }
@@ -400,6 +422,7 @@ fn with_lot_scene(frame: [f32; 4], houseboat: bool, scene: &Scene, run: impl FnO
             sim: true,
             model: true,
             steering: true,
+            physics_visible_for_los: scene.physics.then_some(true),
             ..Default::default()
         },
         lighting_dimmer: None,
@@ -2236,8 +2259,127 @@ fn a_placement_area_exempts_its_object_from_the_temporary_whole_tile_test() {
     });
 }
 
+/// The Routable PQI answer at `point` and the stage of its refusal.
+#[allow(unsafe_code)]
+fn routable_answer(object: u64, point: [f32; 3]) -> (i8, Option<String>) {
+    use crate::saved_native_reader::{placement::REFUSED, placement_pqi};
+    REFUSED.with(|refused| refused.borrow_mut().take());
+    let rotation = [0_f32, 0., 0., 1.];
+    let answer = unsafe {
+        placement_pqi::test(
+            object,
+            0x10,
+            std::ptr::null(),
+            point.as_ptr().cast(),
+            rotation.as_ptr().cast(),
+        )
+    };
+    (answer, REFUSED.with(|refused| refused.borrow_mut().take()))
+}
+
+#[test]
+fn every_unread_source_of_the_lot_contour_has_its_own_name() {
+    use crate::saved_native_reader::footprints::ObjectFootprint;
+    let lost = |missing| Scene {
+        missing: Some(missing),
+        ..Scene::default()
+    };
+    let conditional = Scene {
+        conditional: true,
+        ..Scene::default()
+    };
+    let named = |scene: &Scene, jig: bool, unread: bool| {
+        let mut stage = None;
+        with_lot_scene([0., 5., 0., 0.], false, scene, |_| {
+            let subject = if jig {
+                let jig = jig_request();
+                flat_jig(jig);
+                jig
+            } else {
+                7
+            };
+            human_sims();
+            if unread {
+                let mut readers = READERS.lock().unwrap();
+                let reader = readers.active.as_mut().unwrap();
+                reader.footprints.insert(8, ObjectFootprint::Unavailable);
+            }
+            let answer = routable_answer(subject, FREE_SPOT);
+            assert_eq!(answer.0, 0);
+            stage = answer.1;
+        });
+        stage.unwrap_or_default()
+    };
+    let mask = lot::floors::floor_mask_key(LOT);
+    let patterns = lot::floors::floor_pattern_key(LOT);
+    let rooms = lot::rooms::definition_key(LOT, 0);
+    let seen = [
+        named(&lost(mask), false, false),
+        named(&Scene::default(), false, true),
+        named(&conditional, false, false),
+        named(&lost(patterns), true, false),
+        named(&lost(rooms), true, false),
+    ];
+    assert_eq!(
+        seen,
+        [
+            "subject_floor",
+            "subject_overlap",
+            "subject_route",
+            "area_sector",
+            "area_sector_room"
+        ]
+    );
+}
+
+#[test]
+fn a_boundless_box_off_the_world_plane_only_matters_to_a_moving_body() {
+    use oh_formats::lot::ModelBounds;
+    use oh_world::native_objects::appearance::Appearance;
+    const OFF: [f32; 3] = [f32::INFINITY, -100., f32::INFINITY];
+    let scene = Scene {
+        physics: true,
+        ..Scene::default()
+    };
+    with_lot_scene([0., 5., 0., 0.], false, &scene, |_| {
+        human_sims();
+        let model = model_request(MOVABLE_MODEL).object;
+        let bounds = |corners| {
+            let mut readers = READERS.lock().unwrap();
+            readers.active.as_mut().unwrap().world.restore_appearance(
+                model,
+                Appearance {
+                    saved_model_bounds: Some(ModelBounds {
+                        proxy_state: 0,
+                        corners,
+                    }),
+                    ..Appearance::from_saved(Some(0), None)
+                },
+            );
+        };
+        let follow = |guid| {
+            let mut readers = READERS.lock().unwrap();
+            let reader = readers.active.as_mut().unwrap();
+            reader.routes.add_test_follower(guid);
+        };
+        bounds([[-f32::MAX; 3], [f32::MAX; 3]]);
+        // No body moves, so nothing is tested against the box.
+        assert_eq!(routable_answer(model, OFF), (1, None));
+        // The subject's own route does not count.
+        follow(model);
+        assert_eq!(routable_answer(model, OFF), (1, None));
+        // A moving Sim meets the boundless axis: that answer is not known.
+        follow(7);
+        let refused = (0, Some("pqi_nonfinite".to_owned()));
+        assert_eq!(routable_answer(model, OFF), refused);
+        bounds([[-0.5, 0., -0.5], [0.5, 1., 0.5]]);
+        assert_eq!(routable_answer(model, OFF), (1, None));
+    });
+}
+
 #[test]
 fn areas_the_game_generated_come_from_the_saved_routing_shapes() {
+    use crate::route_search::{world::SavedSearchWorld, world_candidate::OtherAreas};
     use crate::{footprints::SavedFootprint, saved_native_reader::footprints::ObjectFootprint};
     let scene = Scene {
         generated: true,
@@ -2260,19 +2402,43 @@ fn areas_the_game_generated_come_from_the_saved_routing_shapes() {
             }
             [4, 0x44].map(|flags| offers_furnished_tile(package, flags))
         };
-        // A platform: one routing area with a shape, two inactive ones.
-        assert_eq!(tile(&[6, 1, 1]), [Ok(true), Ok(false)]);
+        // A routing area, a step and an inactive area.
+        assert_eq!(tile(&[6, 0xE, 1]), [Ok(true), Ok(false)]);
+        {
+            let readers = READERS.lock().unwrap();
+            let reader = readers.active.as_ref().unwrap();
+            let world = SavedSearchWorld::for_lot_queries(
+                reader,
+                package,
+                &reader.routes.cache,
+                &|_, _| None,
+            )
+            .unwrap();
+            // Both areas are obstacles: their mask exempts nothing.
+            for x in [0., 1.] {
+                let square = [[x, 0.], [x + 1., 0.], [x + 1., 1.], [x, 1.]];
+                let hits =
+                    world.area_placement_hits(LOT, &square, 0, OtherAreas::Routing, |_| false);
+                assert_eq!(hits, Ok(vec![8]));
+            }
+            let routing = reader.routing.as_ref().unwrap();
+            let on_floor = |floor| {
+                let areas = routing.generated_areas(LOT, 8, floor, &[6, 0xE, 1]);
+                areas.map(|areas| areas.len())
+            };
+            assert_eq!([0, 1].map(on_floor), [Some(2), Some(0)]);
+        }
         assert_eq!(tile(&[1, 1, 1]), [Ok(true); 2]);
-        // The shapes do not cover two routing areas or the step of a stair.
+        // The shapes describe neither two routing areas nor a missing step.
         assert_eq!(tile(&[6, 6, 1]), [Ok(true), Err(Unsupported)]);
-        assert_eq!(tile(&[0xE, 1, 1]), [Ok(true), Err(Unsupported)]);
+        assert_eq!(tile(&[6, 1, 1]), [Ok(true), Err(Unsupported)]);
         // No saved shape shows a placement area.
-        assert_eq!(tile(&[6, 5, 1]), [Err(Unsupported); 2]);
+        assert_eq!(tile(&[6, 0xE, 5]), [Err(Unsupported); 2]);
         {
             let mut readers = READERS.lock().unwrap();
             let reader = readers.active.as_mut().unwrap();
             reader.routing.as_mut().unwrap().mark_shapes_stale(8);
         }
-        assert_eq!(tile(&[6, 1, 1]), [Ok(true), Err(Unsupported)]);
+        assert_eq!(tile(&[6, 0xE, 1]), [Ok(true), Err(Unsupported)]);
     });
 }

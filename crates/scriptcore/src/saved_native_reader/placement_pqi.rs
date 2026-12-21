@@ -266,7 +266,8 @@ fn open_box([low, high]: slope::Bounds) -> bool {
 /// rejects the box before its shape is asked.
 ///
 /// The box is the subject's model box. A half extent of positive infinity
-/// can leave an axis the bounding test does not reject.
+/// can leave an axis the bounding test does not reject. The box is read for
+/// that test alone, so without another moving body it does not matter.
 fn off_plane(
     reader: &Reader,
     object: &NativeObjectState,
@@ -284,16 +285,11 @@ fn off_plane(
     if options & CHECK_POND != 0 || surface {
         return refuse("pqi_nonfinite", || detail("pond or surface test"));
     }
-    if object.spatial.model {
-        let Ok([low, high]) = map_tag::local_bounds(reader, object) else {
-            return refuse("pqi_nonfinite", || detail("subject bounds unread"));
-        };
-        if open_box([low, high]) {
-            return refuse("pqi_nonfinite", || detail("subject bounds"));
-        }
-    }
-    if let Some(id) = unbounded_follower(reader, subject, ignored) {
-        return refuse("pqi_nonfinite", || detail(&format!("follower={id:016X}")));
+    let open = object.spatial.model && map_tag::local_bounds(reader, object).map_or(true, open_box);
+    if let Some(id) = unbounded_follower(reader, subject, ignored, open) {
+        return refuse("pqi_nonfinite", || {
+            detail(&format!("follower={id:016X} open_box={open}"))
+        });
     }
     Ok(None)
 }

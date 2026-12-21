@@ -67,6 +67,16 @@ pub(super) fn refuse<T>(stage: &str, detail: impl FnOnce() -> String) -> Result<
     Err(Unsupported)
 }
 
+/// Passes on a value that a placement rule reads, naming a refusal by `stage`.
+#[cfg(native_stubs)]
+fn answered<T>(
+    stage: &str,
+    result: Result<T, Unsupported>,
+    detail: impl FnOnce() -> String,
+) -> Result<T, Unsupported> {
+    result.or_else(|_| refuse(stage, detail))
+}
+
 /// Where a placement search stands when a rule below it refuses. The step
 /// names the refusal in the trace; the answer stays a refusal.
 #[cfg(native_stubs)]
