@@ -1,0 +1,466 @@
+//! Offline survey of every installed JAZZ graph.
+//!
+//! Each decision node of each state runs alone through the ordinary
+//! executor, so a row names the same check a live `SACS_FAIL` line would.
+//! Alone, with a new driver and live objects, a node cannot show:
+//! - `entry.*`: a deferred entry does not walk the decision graph;
+//! - `plan.revisit_limit`: the links between nodes are cut;
+//! - `Rand.no_choice` caused by the history, which is empty here;
+//! - `track.*`: no controller takes the track change;
+//! - `Prop.create` past the catalog parts: staging, registration and the
+//!   scene entry, or a prop named by a text parameter;
+//! - the clip of a template: scripts set its text, so `Play.template` only
+//!   counts such nodes and says nothing about their clips.
+//!
+//! A request without a path to its target stops without any refusal, and
+//! the survey does not look for those either.
+//!
+//! The survey prints resource keys, hashes and counters, never contents:
+//! `R49` one finding, `R49G` a graph, `R49K` a clip of a graph, `R49C` totals.
+
+use super::*;
+use anyhow::{Context, Result};
+use oh_dbpf::Tgi;
+use oh_formats::{
+    objd,
+    save_native::sacs::{self, ClipSource},
+    types,
+};
+use std::collections::HashMap;
+
+const X: u32 = 0x050c_5d67;
+const AGE: [u32; 2] = [0x1dc8_5dfc, 0x7c3e_1811];
+const SPECIES: [u32; 2] = [0xc141_335b, 0x22e3_79c2];
+/// Adult, child, toddler.
+const AGES: [u32; 3] = [0xa413_5ff7, 0xfff7_5a95, 0x9f42_02b7];
+/// Human, dog, little dog, cat, horse, deer, raccoon.
+const KINDS: [u32; 7] = [
+    0xe7b5_16cc,
+    0x2095_3c2d,
+    0x94bf_68a1,
+    0x3a97_a3bb,
+    0xe5c4_4e60,
+    0x75d5_b2b9,
+    0x06f9_3328,
+];
+const PROP_ALIAS: u32 = 0x139f_7591;
+const ENTRY: u32 = 2;
+/// Hash of the case name `default`.
+const DEFAULT_CASE: u32 = 0x2ea8_fb98;
+
+fn installed(vfs: &oh_vfs::Vfs, key: Tgi) -> Option<Tgi> {
+    crate::manager_key::candidates(key).find(|key| vfs.get(key).is_some())
+}
+
+fn read(vfs: &oh_vfs::Vfs, key: Tgi) -> Result<Vec<u8>> {
+    let entry = vfs.get(&key).context("absent")?;
+    Ok(vfs.read(&entry)?.into_owned())
+}
+
+/// Every role holds a live object; props are looked up and assembled up to
+/// the point where a world is needed.
+struct Survey<'a> {
+    vfs: &'a oh_vfs::Vfs,
+    prop: Option<String>,
+}
+
+impl props::Scene for Survey<'_> {
+    fn live(&self, _: u64) -> bool {
+        true
+    }
+    fn random(&mut self) -> f64 {
+        0.5
+    }
+    fn create_prop(&mut self, _: u64, mut key: Tgi, _: Option<&str>) -> props::PropOutcome {
+        if key.type_id == PROP_ALIAS {
+            key.type_id = types::OBJK;
+        }
+        let built = if key.type_id != types::OBJK {
+            Err(anyhow::anyhow!("unsupported prop resource type"))
+        } else if let Some(found) = installed(self.vfs, key) {
+            read(self.vfs, found).and_then(|data| {
+                anyhow::ensure!(
+                    !objd::objk_has_component(&data, 0x2270_6efa)?,
+                    "Sim prop requires an outfit"
+                );
+                crate::object_factory::catalog_parts(&data, false, false, None).map(drop)
+            })
+        } else {
+            self.prop = Some(format!("Prop.absent\t{key}"));
+            return props::PropOutcome::Absent;
+        };
+        match built {
+            Ok(()) => props::PropOutcome::Created(9_999),
+            Err(error) => {
+                self.prop = Some(format!("Prop.cause\t{key} {error:#}"));
+                props::PropOutcome::Refused
+            }
+        }
+    }
+    fn retire_prop(&mut self, _: u64) {}
+}
+
+fn links(node: &Action) -> Vec<u32> {
+    match node {
+        Action::Next(_) => Vec::new(),
+        Action::Prop { links, .. }
+        | Action::Mirror { links, .. }
+        | Action::Animate { links, .. } => links.clone(),
+        Action::Select { cases, .. } | Action::Random { choices: cases, .. } => {
+            cases.iter().flat_map(|(_, l)| l).copied().collect()
+        }
+    }
+}
+
+/// The node without its continuations.
+fn alone(node: &Action) -> Action {
+    let mut node = node.clone();
+    match &mut node {
+        Action::Next(_) => {}
+        Action::Prop { links, .. }
+        | Action::Mirror { links, .. }
+        | Action::Animate { links, .. } => links.clear(),
+        Action::Select { cases, .. } | Action::Random { choices: cases, .. } => {
+            cases.iter_mut().for_each(|(_, links)| links.clear());
+        }
+    }
+    node
+}
+
+fn closure(start: impl IntoIterator<Item = u32>, next: impl Fn(u32) -> Vec<u32>) -> BTreeSet<u32> {
+    let mut queue = start.into_iter().collect::<Vec<_>>();
+    let mut seen = BTreeSet::new();
+    while let Some(id) = queue.pop() {
+        if seen.insert(id) {
+            queue.extend(next(id));
+        }
+    }
+    seen
+}
+
+/// Reads one clip the way a started track does.
+fn clip_fault(
+    vfs: &oh_vfs::Vfs,
+    key: Tgi,
+    seen: &mut HashMap<Tgi, Option<String>>,
+) -> Option<String> {
+    seen.entry(key)
+        .or_insert_with(|| {
+            let data = installed(vfs, key)
+                .context("absent")
+                .and_then(|found| read(vfs, found));
+            match data.and_then(|data| Ok(oh_formats::clip::parse(&data).map(drop)?)) {
+                Ok(()) => None,
+                Err(error) => Some(format!("{error:#}")),
+            }
+        })
+        .clone()
+}
+
+/// Graphs, states and the number of nodes behind one check.
+type Count = (BTreeSet<u64>, BTreeSet<(u64, u32)>, usize);
+
+struct Row<'a> {
+    graph: Tgi,
+    state: u32,
+    node: u32,
+    reachable: bool,
+    counts: &'a mut BTreeMap<String, Count>,
+}
+
+impl Row<'_> {
+    fn put(&mut self, check: &str, detail: impl std::fmt::Display) {
+        println!(
+            "R49\t{check}\t{:016X}\t{:08X}\t{:08X}\t{}\t{detail}",
+            self.graph.instance,
+            self.state,
+            self.node,
+            u8::from(self.reachable)
+        );
+        let slot = self.counts.entry(check.to_owned()).or_default();
+        slot.0.insert(self.graph.instance);
+        slot.1.insert((self.graph.instance, self.state));
+        slot.2 += 1;
+    }
+}
+
+/// Age and species of `x` and of `y`. Zero stands for an undeclared parameter.
+type Pair = [(u32, u32); 2];
+
+/// Every pair the graph can be told about.
+fn pairs(graph: &GraphDefinitions) -> Vec<Pair> {
+    let values = |name: u32, all: &[u32]| {
+        if graph.parameters.contains_key(&name) {
+            all.to_vec()
+        } else {
+            vec![0]
+        }
+    };
+    let role = |index: usize| {
+        let ages = values(AGE[index], &AGES);
+        values(SPECIES[index], &KINDS)
+            .into_iter()
+            .flat_map(|kind| ages.iter().map(move |&age| (age, kind)).collect::<Vec<_>>())
+            .collect::<Vec<_>>()
+    };
+    let y = role(1);
+    role(0)
+        .into_iter()
+        .flat_map(|x| y.iter().map(move |&y| [x, y]).collect::<Vec<_>>())
+        .collect()
+}
+
+/// Nodes a pair can reach: a case on its age or species is followed alone.
+fn reachable_nodes(state: &State, pair: Option<Pair>) -> BTreeSet<u32> {
+    let known = |parameter: u32| {
+        let pair = pair?;
+        (0..2).find_map(|i| match parameter {
+            p if p == AGE[i] => Some(pair[i].0),
+            p if p == SPECIES[i] => Some(pair[i].1),
+            _ => None,
+        })
+    };
+    closure(state.roots.iter().copied(), |id| {
+        match state.nodes.get(&id) {
+            Some(Action::Select { parameter, cases }) if known(*parameter).is_some() => cases
+                .iter()
+                .find(|(value, _)| Some(*value) == known(*parameter))
+                .map(|(_, links)| links.clone())
+                .unwrap_or_default(),
+            Some(node) => links(node),
+            None => Vec::new(),
+        }
+    })
+}
+
+/// What one fixed `Play` node finds for the pairs that reach it.
+#[derive(Default)]
+struct Plays {
+    found: BTreeSet<Tgi>,
+    kinds: BTreeSet<[u32; 2]>,
+    diagnostic: BTreeSet<[u32; 2]>,
+    /// The clip an animation request without a clip plays.
+    default: BTreeSet<[u32; 2]>,
+    refused: BTreeSet<[u32; 2]>,
+}
+
+#[test]
+#[ignore = "walks every installed JAZZ graph through the player mount"]
+fn installed_graphs_list_every_construct_the_executor_refuses() -> Result<()> {
+    let vfs = crate::resources::player_vfs()?;
+    let mut counts = BTreeMap::new();
+    let mut clips = HashMap::new();
+    let mut exists = HashMap::new();
+    // Clips by name without the age code kept in the two top bytes.
+    let mut names = HashMap::<u64, Vec<Tgi>>::new();
+    for clip in vfs.iter_type(types::CLIP) {
+        let key = clip.tgi();
+        names.entry(key.instance << 16).or_default().push(key);
+    }
+    let missing = crate::clip_ids::clip_instance_from_name("a_missingAnimation_demo")
+        .context("diagnostic clip name")?;
+    let (mut graphs, mut states, mut nodes, mut live_states) = (0, 0, 0, 0);
+    for entry in vfs.iter_type(sacs::GRAPH_TYPE) {
+        let key = entry.tgi();
+        graphs += 1;
+        let graph = match sacs::parse_graph_definitions(&vfs.read(&entry)?) {
+            Ok(graph) => Arc::new(graph),
+            Err(error) => {
+                Row {
+                    graph: key,
+                    state: 0,
+                    node: 0,
+                    reachable: true,
+                    counts: &mut counts,
+                }
+                .put("graph.unread", error);
+                continue;
+            }
+        };
+        println!(
+            "R49G\t{:016X}\t{:08X}\t{:08X}",
+            key.instance, key.group, graph.name
+        );
+        let entries = graph
+            .transitions
+            .iter()
+            .filter(|(_, state)| state.flags & ENTRY != 0)
+            .map(|(&name, _)| name);
+        let reached = closure(entries, |name| {
+            let Some(state) = graph.transitions.get(&name) else {
+                return Vec::new();
+            };
+            let next = state.nodes.values().filter_map(|node| match node {
+                Action::Next(next) => Some(*next),
+                _ => None,
+            });
+            state.successors.iter().copied().chain(next).collect()
+        });
+        // The usual requester is `x`; a graph without it is entered by any role.
+        let owner = if graph.actors.contains(&X) {
+            X
+        } else {
+            graph.actors.first().copied().unwrap_or(X)
+        };
+        let pairs = pairs(&graph);
+        let mut plays = BTreeMap::<(u32, u32), Plays>::new();
+        for (&name, state) in &graph.transitions {
+            for &pair in &pairs {
+                for id in reachable_nodes(state, Some(pair)) {
+                    let Some(Action::Animate {
+                        actor,
+                        clip: Some(clip @ ClipSource::Key(base)),
+                        flags,
+                        ..
+                    }) = state.nodes.get(&id)
+                    else {
+                        continue;
+                    };
+                    let mut driver = SavedDriver::new_runtime(key, Arc::clone(&graph), -2);
+                    driver.set_actor(owner, 1);
+                    driver.set_actor(0x050c_5d66, 2);
+                    for (index, (age, species)) in pair.into_iter().enumerate() {
+                        for (name, value) in [(AGE[index], age), (SPECIES[index], species)] {
+                            if value != 0 {
+                                driver.set_param(name, value);
+                            }
+                        }
+                    }
+                    let play = plays.entry((name, id)).or_default();
+                    let kinds = pair.map(|(_, kind)| kind);
+                    let actor = actor.unwrap_or(owner);
+                    match driver.resolve_clip(owner, actor, *flags, clip, |key| {
+                        *exists
+                            .entry(*key)
+                            .or_insert_with(|| installed(vfs, *key).is_some())
+                    }) {
+                        Ok(key) if key.instance << 16 != missing << 16 => {
+                            play.found.insert(key);
+                            play.kinds.insert(kinds);
+                        }
+                        // Diagnostic variants of a ready key keep its group.
+                        Ok(key) if key.group != base.group => {
+                            play.default.insert(kinds);
+                        }
+                        Ok(_) => {
+                            play.diagnostic.insert(kinds);
+                        }
+                        Err(_) => {
+                            play.refused.insert(kinds);
+                        }
+                    }
+                }
+            }
+        }
+        // A pair of species none of the graph's clips fit is never sent here.
+        let supported = plays
+            .values()
+            .flat_map(|play| play.kinds.iter().copied())
+            .collect::<BTreeSet<_>>();
+        for &name in &graph.states {
+            states += 1;
+            let reachable = reached.contains(&name);
+            live_states += usize::from(reachable);
+            let mut row = Row {
+                graph: key,
+                state: name,
+                node: 0,
+                reachable,
+                counts: &mut counts,
+            };
+            let Some(state) = graph.transitions.get(&name) else {
+                row.put(&Check::StateGraph.to_string(), "");
+                continue;
+            };
+            for id in reachable_nodes(state, None) {
+                nodes += 1;
+                row.node = id;
+                let node = state.nodes.get(&id).context("checked decision link")?;
+                let mut driver = SavedDriver::new_runtime(key, Arc::clone(&graph), -2);
+                for (index, &actor) in graph.actors.iter().enumerate() {
+                    driver.set_actor(actor, 1 + index as u64);
+                }
+                if matches!(node, Action::Prop { .. }) {
+                    driver.bindings.clear();
+                }
+                let single = State {
+                    flags: state.flags,
+                    successors: Vec::new(),
+                    overlay: state.overlay,
+                    roots: vec![id],
+                    nodes: [(id, alone(node))].into(),
+                };
+                let mut scene = Survey { vfs, prop: None };
+                if let Err((_, check)) =
+                    driver.decide_in(owner, &single, &mut Vec::new(), &mut scene)
+                {
+                    let check = check.to_string();
+                    let (name, detail) = check.split_once(' ').unwrap_or((&check, ""));
+                    row.put(name, detail);
+                }
+                if let Some((name, detail)) = scene.prop.as_deref().and_then(|p| p.split_once('\t'))
+                {
+                    row.put(name, detail);
+                }
+                match node {
+                    Action::Random { flags, choices } => {
+                        if flags & !1 != 0 {
+                            row.put("Rand.unknown_flags", format_args!("{flags:08X}"));
+                        } else if *flags != 0 {
+                            row.put("Rand.flag_1", choices.len());
+                        }
+                    }
+                    Action::Select { parameter, cases } => {
+                        if cases.iter().any(|(value, _)| *value == DEFAULT_CASE) {
+                            row.put("SoPn.default_case", format_args!("{parameter:08X}"));
+                        }
+                    }
+                    Action::Animate { clip, mask, .. } => {
+                        if let Some(mask) = mask.filter(|&mask| installed(vfs, mask).is_none()) {
+                            row.put("Play.mask_absent", mask);
+                        }
+                        if let Some(ClipSource::Template(template)) = clip {
+                            let slots = template.matches('{').count();
+                            row.put("Play.template", format_args!("slots={slots}"));
+                        }
+                        let Some((ClipSource::Key(base), play)) =
+                            clip.as_ref().zip(plays.get(&(name, id)))
+                        else {
+                            continue;
+                        };
+                        if play.found.is_empty() {
+                            let others = names.get(&(base.instance << 16)).map_or(0, Vec::len);
+                            row.put(
+                                "Play.clip_absent_for_every_role",
+                                format_args!("{base} other_ages_or_groups={others}"),
+                            );
+                        }
+                        for (check, kinds) in [
+                            ("Play.clip_and_missing_animation_absent", &play.refused),
+                            ("Play.diagnostic_animation", &play.diagnostic),
+                            ("Play.default_clip", &play.default),
+                        ] {
+                            let kinds = kinds.intersection(&supported).collect::<Vec<_>>();
+                            if !kinds.is_empty() {
+                                row.put(check, format_args!("{base} {kinds:08X?}"));
+                            }
+                        }
+                        for &key in &play.found {
+                            println!("R49K\t{:016X}\t{:016X}", row.graph.instance, key.instance);
+                            if let Some(error) = clip_fault(vfs, key, &mut clips) {
+                                row.put("track.clip_unreadable", format_args!("{key} {error}"));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    for (check, (graphs, states, nodes)) in &counts {
+        println!("R49C\t{check}\t{}\t{}\t{nodes}", graphs.len(), states.len());
+    }
+    println!("R49T\tgraphs={graphs} states={states} reachable_states={live_states} nodes={nodes}");
+    anyhow::ensure!(nodes != 0, "the install has no JAZZ nodes");
+    Ok(())
+}

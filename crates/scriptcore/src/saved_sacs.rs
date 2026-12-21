@@ -90,6 +90,9 @@ pub(crate) struct SavedDriver {
     parameters: BTreeMap<u32, u32>,
     parameter_order: Vec<u32>,
     text_parameters: BTreeMap<u32, String>,
+    /// Branches taken at `Rand` nodes, by role and node. They live as long
+    /// as the driver: neither a reset nor a new state clears them.
+    random_history: BTreeMap<(u32, u32), request::RecentBranches>,
     /// An actor came to rest in a looping state during the last update.
     loop_settled: bool,
     event_queue: Option<Arc<SavedEventQueue>>,
@@ -155,6 +158,7 @@ impl SavedDriver {
             parameters,
             parameter_order,
             text_parameters,
+            random_history: BTreeMap::new(),
             loop_settled: false,
             event_queue: None,
             filters: Vec::new(),
@@ -200,6 +204,7 @@ impl SavedDriver {
             parameters: BTreeMap::new(),
             parameter_order: Vec::new(),
             text_parameters: BTreeMap::new(),
+            random_history: BTreeMap::new(),
             loop_settled: false,
             event_queue: None,
             filters: Vec::new(),

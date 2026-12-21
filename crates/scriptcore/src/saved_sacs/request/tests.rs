@@ -522,14 +522,121 @@ fn pending_links_coalesce_but_visited_nodes_can_be_selected_again() {
     // A self link and repeated links to pending nodes have no effect.
     // The selection of node 1 can enqueue node 2 again after its first turn.
     assert_eq!(
-        driver.select_actions(&branch, &mut || 0.).unwrap(),
+        driver.select_actions(22, &branch, &mut || 0.).unwrap(),
         [0, 2, 1, 3, 2, 3]
     );
     driver.set_param(10, 13);
     assert_eq!(
-        driver.select_actions(&branch, &mut || 0.).unwrap(),
+        driver.select_actions(22, &branch, &mut || 0.).unwrap(),
         [0, 2, 1, 3]
     );
+}
+
+/// Enters a state whose only root is a `Rand` node and names the branch taken.
+fn branches(
+    driver: &mut SavedDriver,
+    role: u32,
+    flags: u32,
+    weights: &[f32],
+    draws: &[f64],
+) -> Vec<u32> {
+    let mut nodes = vec![Action::Random {
+        flags,
+        choices: (1..)
+            .zip(weights)
+            .map(|(link, w)| (w.to_bits(), vec![link]))
+            .collect(),
+    }];
+    nodes.extend(weights.iter().map(|_| playback(None, &[])));
+    let mut state = state(3, &[], nodes);
+    state.roots = vec![0];
+    let mut draws = draws.iter().copied();
+    let mut taken = Vec::new();
+    while draws.len() != 0 {
+        taken.push(
+            driver
+                .select_actions(role, &state, &mut || draws.next().unwrap())
+                .unwrap()[1],
+        );
+    }
+    taken
+}
+
+#[test]
+fn a_random_node_with_the_repeat_flag_never_takes_a_branch_twice_in_a_row() {
+    let mut driver = fixture();
+    // Draws run from the last branch down. The first pass has no history;
+    // later ones share the weight of the two branches not taken last.
+    let taken = branches(&mut driver, 22, 1, &[1., 1., 1.], &[0.; 4]);
+    assert_eq!(taken, [3, 2, 3, 2]);
+    // A single branch is all there is, flag or not.
+    assert_eq!(branches(&mut fixture(), 22, 1, &[1.], &[0.5; 2]), [1, 1]);
+}
+
+#[test]
+fn a_rare_random_branch_waits_for_other_branches_before_it_returns() {
+    // The last branch weighs a tenth, so it stays away for two choices: the
+    // third and fourth draws of zero are rejected and drawn again.
+    let draws = [0., 0., 0.5, 0., 0.5, 0.];
+    let weights = [9., 9., 2.];
+    assert_eq!(
+        branches(&mut fixture(), 22, 0, &weights, &draws),
+        [3, 2, 2, 3]
+    );
+    // Without the flag a common branch may repeat at once.
+    assert_eq!(
+        branches(&mut fixture(), 22, 0, &[1., 1.], &[0.; 3]),
+        [2, 2, 2]
+    );
+}
+
+#[test]
+fn each_role_remembers_its_own_random_branches() {
+    let mut driver = fixture();
+    assert_eq!(branches(&mut driver, 22, 1, &[1., 1.], &[0.]), [2]);
+    assert_eq!(branches(&mut driver, 23, 1, &[1., 1.], &[0.]), [2]);
+    assert_eq!(branches(&mut driver, 22, 1, &[1., 1.], &[0.]), [1]);
+}
+
+#[test]
+fn the_rarer_a_random_branch_the_longer_it_stays_away() {
+    let choices = |weights: [f32; 2]| weights.map(|w| (w.to_bits(), Vec::new()));
+    // Percent of the last branch and how many latest choices bar it.
+    for (share, depth) in [
+        (4., 4),
+        (5., 3),
+        (9., 3),
+        (10., 2),
+        (14., 2),
+        (15., 1),
+        (19., 1),
+        (20., 0),
+    ] {
+        for age in 0..4 {
+            let mut recent = NO_BRANCHES;
+            recent[age] = 1;
+            let mut draws = [0., 0.99].into_iter();
+            let branch =
+                random_branch(0, &choices([100. - share, share]), &mut recent, &mut || {
+                    draws.next().unwrap()
+                });
+            assert_eq!(branch.unwrap() == 1, age >= depth, "{share} {age}");
+        }
+    }
+    // The flag bars the last branch, so the rare one may not wait for more
+    // choices than there are other branches.
+    let mut recent = [0, 1, 0, 1];
+    let branch = random_branch(1, &choices([97., 3.]), &mut recent, &mut || 0.);
+    assert_eq!(branch.ok(), Some(1));
+    assert_eq!(recent, [1, 0, 1, 0]);
+}
+
+#[test]
+fn a_reset_keeps_the_history_of_random_branches() {
+    let mut driver = fixture();
+    assert_eq!(branches(&mut driver, 22, 1, &[1., 1.], &[0.]), [2]);
+    driver.request(22, RESET, 0, &mut Frame::default());
+    assert_eq!(branches(&mut driver, 22, 1, &[1., 1.], &[0.]), [1]);
 }
 
 #[test]
@@ -548,16 +655,16 @@ fn random_exit_can_revisit_playback_without_committing_an_endless_cycle() {
         ],
     );
     branch.roots = vec![0];
-    let mut random = [0.2, 0.3, 0.8].into_iter();
+    let mut random = [0.8, 0.7, 0.2].into_iter();
     assert_eq!(
         driver
-            .select_actions(&branch, &mut || random.next().unwrap())
+            .select_actions(22, &branch, &mut || random.next().unwrap())
             .unwrap(),
         [0, 1, 0, 1, 0, 1, 2]
     );
     let mut changes = Vec::new();
     assert!(driver
-        .decide(22, &branch, &mut changes, &|_| true, &mut || 0.)
+        .decide(22, &branch, &mut changes, &|_| true, &mut || 0.9)
         .is_none());
     assert!(changes.is_empty());
 }
@@ -792,9 +899,9 @@ fn installed_playback_roots_select_their_linked_actions_on_entry() -> Result<()>
         let graph = Arc::new(sacs::parse_graph_definitions(&package.read(entry)?)?);
         // Every declared state of the install has a readable decision graph.
         assert_eq!(graph.transitions.len(), graph.states.len(), "{}", entry.tgi);
-        let driver = SavedDriver::new_runtime(entry.tgi, Arc::clone(&graph), -2);
+        let mut driver = SavedDriver::new_runtime(entry.tgi, Arc::clone(&graph), -2);
         for state in graph.transitions.values() {
-            let selected = driver.select_actions(state, &mut || 0.5);
+            let selected = driver.select_actions(22, state, &mut || 0.5);
             if state.roots.is_empty() {
                 assert_eq!(selected, Ok(vec![]));
             }
@@ -1439,7 +1546,7 @@ fn a_refused_decision_names_its_node_and_check() {
             Check::SelectParameter(77),
         ),
         (vec![random(&[1., -1.])], Check::RandomWeight),
-        (vec![random(&[0., 0.])], Check::RandomChoice),
+        (vec![random(&[])], Check::RandomChoice),
         (
             vec![animate(77, None, 1.)],
             Check::Actor {
