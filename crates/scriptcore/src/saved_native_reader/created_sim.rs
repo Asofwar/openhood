@@ -585,6 +585,22 @@ mod tests {
             reader::steering_source(boat.guid),
             Err(resources::SteeringRefusal::SpeciesTable)
         );
+        // A clone copies the kind alone and never asks for the rig's row.
+        let clone = reader::object_clone::Preview::new(boat.guid).context("clone the boat")?;
+        {
+            let readers = reader::READERS.lock().unwrap();
+            let active = readers.active.as_ref().context("no mounted world")?;
+            let state = active
+                .world
+                .handle_for_guid(clone.guid())
+                .and_then(|handle| active.world.get(handle))
+                .context("the clone is not in the world")?;
+            assert!(state.spatial.steering);
+            assert_eq!(state.spatial.steering_kind, 1);
+            assert_eq!(active.animation_rigs[&clone.guid()].0, RIG);
+        }
+        assert_eq!(reader::steering_source(clone.guid()), Ok(0));
+        drop(clone);
         reader::rollback_object(boat);
         assert_eq!(reader::steering_source(boat.guid), Ok(0));
         // Other kinds and an Animation component without a rig keep zero.
