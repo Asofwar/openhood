@@ -219,6 +219,8 @@ struct Decision {
     next: Option<u32>,
     /// A clip took the place of whatever the entering actor waited for.
     waits_for_clip: bool,
+    /// The clips whose end the entering actor waits for.
+    held: Vec<std::sync::Weak<ActiveClip>>,
 }
 
 /// Mutable state for one actor. A saved actor may already be in the
@@ -241,6 +243,8 @@ pub(super) struct Playback {
     /// The clips among `tracks`, ended ones included, whose end also ends a
     /// bridge wait: the leading one and those on the role itself.
     holders: BTreeMap<(u64, u32), ClipEnd>,
+    /// Tracks the actor started but does not wait for.
+    loose: BTreeSet<(u64, u32)>,
     callbacks: Vec<(u32, Bridge)>,
     dirty: bool,
 }
@@ -317,6 +321,20 @@ impl Playback {
         if let Some((handle, name)) = out.bridge {
             self.callbacks.push((state, Bridge::Live(handle, name)));
         }
+    }
+
+    fn forget_ended_tracks(&mut self) {
+        self.tracks.retain(|_, track| track.strong_count() != 0);
+        self.loose.retain(|key| self.tracks.contains_key(key));
+    }
+
+    fn forget_stopped_holders(&mut self) {
+        self.holders.retain(|key, _| self.tracks.contains_key(key));
+    }
+
+    /// Whether one of the remembered tracks is a clip the actor waits for.
+    fn has_held_track(&self) -> bool {
+        self.tracks.keys().any(|key| !self.loose.contains(key))
     }
 
     pub(super) fn into_bridges(self) -> impl Iterator<Item = Bridge> {
@@ -444,6 +462,7 @@ impl SavedDriver {
             p.last_played = 0;
             p.tracks.clear();
             p.holders.clear();
+            p.loose.clear();
             p.playing = false;
             p.watched = false;
             // The pause takes the place of a bridge wait for good.
@@ -545,9 +564,8 @@ impl SavedDriver {
             playback.watched = true;
         } else if !playback.dirty && !playback.watched {
             // A clip that ended unnoticed is not part of this wait.
-            playback.tracks.retain(|_, t| t.strong_count() != 0);
-            let tracks = &playback.tracks;
-            playback.holders.retain(|key, _| tracks.contains_key(key));
+            playback.forget_ended_tracks();
+            playback.forget_stopped_holders();
         }
         if playback.queue.is_empty() {
             self.emit(&mut out.events, 10, actor);
@@ -1071,10 +1089,10 @@ impl SavedDriver {
     ) -> Result<(), Step> {
         let flags = p.destination.map_or(NORMAL, |r| r.flags);
         let graph = Arc::clone(&self.graph);
-        if p.playing && !p.tracks.is_empty() {
-            p.tracks.retain(|_, track| track.strong_count() != 0);
-            if p.tracks.is_empty() {
-                p.holders.clear();
+        if p.playing && p.has_held_track() {
+            p.forget_ended_tracks();
+            if !p.has_held_track() {
+                p.forget_stopped_holders();
                 self.finish_wait(actor, p, &graph, out);
             }
         } else if p.playing {
@@ -1123,6 +1141,7 @@ impl SavedDriver {
         let Decision {
             next,
             waits_for_clip,
+            held,
         } = match self.decide_in(actor, state, &mut changes, scene) {
             Ok(decision) => decision,
             Err(step) => {
@@ -1140,6 +1159,7 @@ impl SavedDriver {
         }
         if flags & INTERRUPT != 0 {
             out.changes.extend(p.take_clips());
+            p.loose.clear();
             p.playing = false;
             p.watched = false;
         }
@@ -1185,6 +1205,10 @@ impl SavedDriver {
             let again = p.loop_state != 0 && p.current == next;
             own_round && (again || state.successors.contains(&next))
         });
+        if self.chooses_leader() && !held.is_empty() {
+            // The word of an actor names one clip: the new one takes over.
+            p.loose.extend(p.tracks.keys());
+        }
         for change in changes {
             match change {
                 TrackChange::Play {
@@ -1194,22 +1218,31 @@ impl SavedDriver {
                     ..
                 } => {
                     p.last_played = p.current;
-                    p.tracks.insert((object, priority), Arc::downgrade(ticket));
+                    let track = Arc::downgrade(ticket);
                     let own = self.bindings.get(&actor) == Some(&object)
                         && priority == self.animation_priority(0, 0);
-                    if own || waits_for_clip {
+                    let holds = held.iter().any(|clip| clip.ptr_eq(&track));
+                    // Without a leader each start takes the word over.
+                    let named = held.last().is_some_and(|clip| clip.ptr_eq(&track));
+                    if own || named {
                         p.holders.insert((object, priority), ticket.end.clone());
                     } else {
                         p.holders.remove(&(object, priority));
                     }
-                    p.playing = true;
-                    p.watched = false;
+                    if holds {
+                        p.loose.remove(&(object, priority));
+                        p.playing = true;
+                        p.watched = false;
+                    } else {
+                        p.loose.insert((object, priority));
+                    }
+                    p.tracks.insert((object, priority), track);
                 }
                 TrackChange::Stop { object, priority } => {
                     p.tracks.remove(&(object, priority));
                     p.holders.remove(&(object, priority));
-                    p.playing &= !p.tracks.is_empty();
-                    p.watched &= !p.tracks.is_empty();
+                    p.playing &= p.has_held_track();
+                    p.watched &= p.has_held_track();
                 }
                 TrackChange::StopAll { .. } | TrackChange::StopClip { .. } => unreachable!(),
             }
@@ -1289,8 +1322,8 @@ impl SavedDriver {
         }
         // A restored actor has no clip of this session; it counts as ended.
         let restored = p.tracks.is_empty();
-        p.tracks.retain(|_, track| track.strong_count() != 0);
-        if !p.tracks.is_empty() {
+        p.forget_ended_tracks();
+        if p.has_held_track() || p.holders.keys().any(|key| p.tracks.contains_key(key)) {
             return;
         }
         if std::mem::take(&mut p.watched) {
@@ -1307,7 +1340,7 @@ impl SavedDriver {
             if ended && request.flags & NORMAL != 0 {
                 request.flags &= !WAIT_BRIDGE;
                 p.dirty = true;
-            } else {
+            } else if p.tracks.is_empty() {
                 self.trace_wait("SACS_BRIDGE_WAIT", actor, p);
             }
         }
@@ -1475,6 +1508,8 @@ impl SavedDriver {
         let mut next = None;
         let mut led = false;
         let mut waits_for_clip = false;
+        let mut held = Vec::new();
+        let mut leading_stop = None;
         let selected = self.select_actions(owner, state, &mut || scene.random())?;
         let mut props = props::Props::new(scene);
         for reference in selected {
@@ -1576,6 +1611,19 @@ impl SavedDriver {
                     let plays = matches!(change, TrackChange::Play { .. });
                     let leads = self.leads(owner, actor, named, plays, *flags, led);
                     waits_for_clip |= plays && (leads || !self.chooses_leader());
+                    if let TrackChange::Play { ticket, .. } = &change {
+                        let undecided = !leads
+                            && self.leads(owner, actor, named, true, *flags, false)
+                            && leading_stop.is_some_and(|stop| !follows(state, stop, reference));
+                        if undecided {
+                            self.trace_stop_leads(owner, reference);
+                        }
+                        if leads || undecided || !self.chooses_leader() {
+                            held.push(Arc::downgrade(ticket));
+                        }
+                    } else if leads {
+                        leading_stop = Some(reference);
+                    }
                     led |= leads;
                     staged.push(change);
                 }
@@ -1587,7 +1635,24 @@ impl SavedDriver {
         Ok(Decision {
             next,
             waits_for_clip,
+            held,
         })
+    }
+
+    /// Names an entry whose own clip and a stop compete for the lead. The
+    /// original takes them in an order that differs between runs; here the
+    /// actor waits for the clip.
+    fn trace_stop_leads(&self, actor: u32, node: u32) {
+        #[cfg(native_stubs)]
+        if crate::saved_native_reader::sacs::query_trace() {
+            let graph = self.definition().0;
+            eprintln!(
+                "SACS_STOP_LEADS graph={:08X}:{:08X}:{:016X} actor={actor:08X} node={node:08X}",
+                graph.type_id, graph.group, graph.instance
+            );
+        }
+        #[cfg(not(native_stubs))]
+        let _ = (actor, node);
     }
 
     /// Whether an entry waits for its leading clip only. Elsewhere the actor
@@ -1623,6 +1688,28 @@ impl SavedDriver {
         }
         !led && (!named || actor == owner)
     }
+}
+
+/// Whether the links of `from` lead to `node`, so that it always runs later.
+fn follows(state: &State, from: u32, node: u32) -> bool {
+    let mut seen = BTreeSet::new();
+    let mut open = vec![from];
+    while let Some(at) = open.pop() {
+        let mut visit = |links: &[u32]| {
+            open.extend(links.iter().copied().filter(|&link| seen.insert(link)));
+        };
+        match state.nodes.get(&at) {
+            Some(
+                Action::Mirror { links, .. }
+                | Action::Animate { links, .. }
+                | Action::Prop { links, .. },
+            ) => visit(links),
+            Some(Action::Select { cases, .. }) => cases.iter().for_each(|(_, l)| visit(l)),
+            Some(Action::Random { choices, .. }) => choices.iter().for_each(|(_, l)| visit(l)),
+            Some(Action::Next(_)) | None => {}
+        }
+    }
+    seen.contains(&node)
 }
 
 #[cfg(all(test, native_stubs))]

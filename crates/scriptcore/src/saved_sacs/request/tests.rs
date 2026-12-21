@@ -2040,20 +2040,7 @@ fn leaves_without_the_answer(graph_flags: u32, leader: u32, nodes: Vec<Action>) 
 
 #[test]
 fn only_the_leading_clip_of_an_entry_takes_the_place_of_a_queued_bridge_wait() {
-    let node = |actor, flags, instance| Action::Animate {
-        actor,
-        clip: (instance != 0).then_some(ClipSource::Key(Tgi {
-            type_id: oh_formats::types::CLIP,
-            group: 0,
-            instance,
-        })),
-        mask: None,
-        flags,
-        priority: 0,
-        speed: 1f32.to_bits(),
-        links: vec![],
-    };
-    let play = |actor, flags| node(actor, flags, 99);
+    let play = |actor, flags| animate(actor, flags, 99);
     let (own, other) = (Some(22), Some(23));
     let one = |graph, leader, actor, flags| {
         leaves_without_the_answer(graph, leader, vec![play(actor, flags)])
@@ -2080,8 +2067,173 @@ fn only_the_leading_clip_of_an_entry_takes_the_place_of_a_queued_bridge_wait() {
         let nodes = vec![first, play(None, 0)];
         leaves_without_the_answer(CONTROL_ACTIVE_ACTORS, 0, nodes)
     };
-    assert!(!both(node(own, 0, 0)));
-    assert!(both(node(own, 0x60, 0)));
+    assert!(!both(animate(own, 0, 0)));
+    assert!(both(animate(own, 0x60, 0)));
+}
+
+/// A `Play` node of `clip`, or a `Stop` node when `clip` is zero.
+fn animate(actor: Option<u32>, flags: u32, clip: u64) -> Action {
+    Action::Animate {
+        actor,
+        clip: (clip != 0).then_some(ClipSource::Key(Tgi {
+            type_id: oh_formats::types::CLIP,
+            group: 0,
+            instance: clip,
+        })),
+        mask: None,
+        flags,
+        priority: 0,
+        speed: 1f32.to_bits(),
+        links: vec![],
+    }
+}
+
+/// Role 22 enters `first` as state 1 of a graph with `graph_flags`; both
+/// roles are bound. Returns the events of the entry.
+fn entered(graph_flags: u32, first: State) -> (SavedDriver, Frame, Vec<(u32, u32)>) {
+    let mut graph = fixture().graph;
+    let definitions = Arc::get_mut(&mut graph).unwrap();
+    definitions.flags = graph_flags;
+    definitions.transitions.insert(1, first);
+    let mut driver = SavedDriver::new_runtime(super::super::FACIAL_IDLE, graph, -2);
+    subscribe(&mut driver);
+    driver.set_actor(22, 801);
+    driver.set_actor(23, 802);
+    let mut out = Frame::default();
+    assert!(driver.enter(22, 1, &mut out).is_ok());
+    events(&mut out);
+    let entered = step(&mut driver, &mut out);
+    (driver, out, entered)
+}
+
+#[test]
+fn a_clip_on_another_role_does_not_hold_the_entering_one() {
+    let foreign = || state(3, &[2], vec![animate(Some(23), 0, 99)]);
+    let (mut driver, mut out, got) = entered(CONTROL_ACTIVE_ACTORS, foreign());
+    // The entry completes at once and once only.
+    assert_eq!(got, [(3, 1), (7, 2), (5, 22), (11, 22), (11, 1)]);
+    assert_eq!(out.changes.len(), 1);
+    assert_eq!(driver.request(22, 3, NORMAL, &mut out), 0);
+    events(&mut out);
+    assert_eq!(step(&mut driver, &mut out), []);
+    assert_eq!(driver.actors[&22].current, 2);
+    step(&mut driver, &mut out);
+    assert_eq!(driver.actors[&22].current, 3);
+    // The end of the clip is nobody's news.
+    out.changes.clear();
+    assert!(!driver.needs_update());
+    assert_eq!(step(&mut driver, &mut out), []);
+
+    // Any other graph waits for every clip of the entry.
+    let (mut driver, mut out, got) = entered(0, foreign());
+    assert_eq!(got, [(3, 1)]);
+    assert_eq!(step(&mut driver, &mut out), [(4, 22), (4, 1)]);
+    out.changes.clear();
+    let ended = step(&mut driver, &mut out);
+    assert_eq!(ended, [(7, 2), (5, 22), (11, 22), (11, 1)]);
+}
+
+#[test]
+fn a_role_waits_for_its_own_clip_among_several() {
+    let both = || {
+        let nodes = vec![animate(Some(23), 0, 98), animate(None, 0, 99)];
+        state(3, &[2], nodes)
+    };
+    let (mut driver, mut out, got) = entered(CONTROL_ACTIVE_ACTORS, both());
+    assert_eq!(got, [(3, 1)]);
+    // The other clip ends first and moves nobody.
+    out.changes.remove(0);
+    assert_eq!(step(&mut driver, &mut out), [(4, 22), (4, 1)]);
+
+    let (mut driver, mut out, _) = entered(CONTROL_ACTIVE_ACTORS, both());
+    // The own clip ends first and lets the role go.
+    out.changes.remove(1);
+    let ended = step(&mut driver, &mut out);
+    assert_eq!(ended, [(7, 2), (5, 22), (11, 22), (11, 1)]);
+    assert!(!driver.needs_update());
+}
+
+#[test]
+fn a_bridge_wait_ends_with_the_own_clip_while_another_role_still_plays() {
+    let nodes = vec![animate(Some(23), 0, 98), animate(None, 0, 99)];
+    let (mut driver, mut out, _) = entered(CONTROL_ACTIVE_ACTORS, state(3, &[2], nodes));
+    assert_eq!(driver.request(22, 3, NORMAL | WAIT_BRIDGE, &mut out), 0);
+    events(&mut out);
+    assert_eq!(step(&mut driver, &mut out), []);
+    let other = out.changes.remove(0);
+    finish(&mut out);
+    assert_eq!(step(&mut driver, &mut out), [(7, 2), (5, 22)]);
+    assert_eq!(driver.actors[&22].current, 2);
+    drop(other);
+
+    // The end of the other clip alone ends no wait.
+    let nodes = vec![animate(Some(23), 0, 98)];
+    let (mut driver, mut out, _) = entered(CONTROL_ACTIVE_ACTORS, state(3, &[2], nodes));
+    assert_eq!(driver.request(22, 3, NORMAL | WAIT_BRIDGE, &mut out), 0);
+    events(&mut out);
+    finish(&mut out);
+    assert_eq!(step(&mut driver, &mut out), []);
+    assert_eq!(driver.actors[&22].current, 1);
+    assert!(driver.resume_bridge(22));
+}
+
+#[test]
+fn a_bridge_wait_outlives_every_clip_but_the_one_the_word_names() {
+    // Two clips on another role, one of them by a higher layer. The word
+    // names the leading one, and without a leader the last one started.
+    let first = |flags| {
+        let mut upper = animate(Some(23), flags, 99);
+        let Action::Animate { priority, .. } = &mut upper else {
+            unreachable!()
+        };
+        *priority = 1;
+        state(3, &[2], vec![animate(Some(23), 0, 98), upper])
+    };
+    for (graph_flags, first) in [(CONTROL_ACTIVE_ACTORS, first(LEAD)), (0, first(0))] {
+        for named_ends in [true, false] {
+            let (mut driver, mut out, _) = entered(graph_flags, first.clone());
+            assert_eq!(driver.request(22, 3, NORMAL | WAIT_BRIDGE, &mut out), 0);
+            events(&mut out);
+            assert_eq!(out.changes.len(), 2);
+            // The other one is cut short.
+            out.changes.remove(usize::from(!named_ends));
+            finish(&mut out);
+            step(&mut driver, &mut out);
+            let current = driver.actors[&22].current;
+            assert_eq!(current == 1, !named_ends, "{graph_flags} {named_ends}");
+            if !named_ends {
+                assert!(driver.resume_bridge(22));
+                step(&mut driver, &mut out);
+                assert_eq!(driver.actors[&22].current, 2);
+            }
+        }
+    }
+}
+
+#[test]
+fn an_interrupt_stops_a_clip_on_another_role_only_while_it_plays() {
+    for playing in [true, false] {
+        let first = state(3, &[2], vec![animate(Some(23), 0, 99)]);
+        let (mut driver, mut out, _) = entered(CONTROL_ACTIVE_ACTORS, first);
+        let clip = out.changes.pop().filter(|_| playing);
+        assert_eq!(driver.request(22, 3, NORMAL | INTERRUPT, &mut out), 0);
+        step(&mut driver, &mut out);
+        // By then the place of an ended clip may belong to somebody else.
+        assert_eq!(out.changes.len(), usize::from(clip.is_some()));
+    }
+}
+
+#[test]
+fn a_stop_ends_the_wait_for_the_own_clip_only_if_the_graph_puts_it_first() {
+    // Independent nodes: the original has no fixed order, so the clip holds.
+    let nodes = vec![animate(None, 0, 0), animate(None, 0, 99)];
+    let (.., got) = entered(CONTROL_ACTIVE_ACTORS, state(3, &[2], nodes));
+    assert_eq!(got, [(3, 1)]);
+    // The clip follows from the stop, which has the lead for certain.
+    let mut linked = state(3, &[2], vec![playback(None, &[1]), playback(Some(99), &[])]);
+    linked.roots = vec![0];
+    let (.., got) = entered(CONTROL_ACTIVE_ACTORS, linked);
+    assert_eq!(got, [(3, 1), (7, 2), (5, 22), (11, 22), (11, 1)]);
 }
 
 /// The fixture with a loop in state 4 that names 2 next and that no path
