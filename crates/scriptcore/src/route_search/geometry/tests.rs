@@ -28,6 +28,8 @@ pub(crate) struct Fixture {
     nodes: Vec<u8>,
     node_count: u32,
     floor: Option<i32>,
+    /// The owner of the shapes added next, instead of a fresh one.
+    pub(crate) owner: Option<u32>,
 }
 
 fn words(bytes: &mut Vec<u8>, values: impl IntoIterator<Item = u32>) {
@@ -53,7 +55,7 @@ impl Fixture {
                 kind,
                 73,
                 0,
-                100 + self.count,
+                self.owner.unwrap_or(100 + self.count),
                 0,
                 cost.to_bits(),
                 0,
@@ -63,10 +65,21 @@ impl Fixture {
         );
     }
 
+    /// An object shape with one outline in its first group.
+    pub(crate) fn object_shape(&mut self, category: i8, vertices: &[[f32; 2]]) -> u32 {
+        let index = self.outline(4, category, vertices);
+        self.shapes.extend([0, 0]);
+        index
+    }
+
     pub(crate) fn outlined_shape(&mut self, category: i8, vertices: &[[f32; 2]]) -> u32 {
+        self.outline(3, category, vertices)
+    }
+
+    fn outline(&mut self, kind: u32, category: i8, vertices: &[[f32; 2]]) -> u32 {
         use crate::route_search::planner::world_grid::bounds;
 
-        self.shape_header(3, category, 3, 1.0);
+        self.shape_header(kind, category, 3, 1.0);
         let body = &mut self.shapes;
         words(body, [1, 1, vertices.len() as u32]);
         words(body, vertices.iter().flatten().copied().map(f32::to_bits));

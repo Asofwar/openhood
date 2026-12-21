@@ -3,6 +3,9 @@ use std::collections::{HashMap, HashSet};
 use anyhow::{ensure, Result};
 use oh_formats::lot_routing::{Geometry, LevelGeometryRef, LevelMaskNode, LotRouting};
 
+#[cfg(native_stubs)]
+use super::SavedWorldRouting;
+
 pub(super) struct ShapeSpace {
     pub(super) floor: i32,
     pub(super) entries: Vec<LevelGeometryRef>,
@@ -102,6 +105,56 @@ impl LotShapeSpaces {
             self.locks.insert(index, owner);
         }
         self.locks.get(&index) == Some(&owner)
+    }
+}
+
+#[cfg(native_stubs)]
+impl SavedWorldRouting {
+    /// The enabled routing areas that the game generated for `owner`, in lot
+    /// coordinates on `floor`.
+    ///
+    /// Such areas are in no package; the saved shapes keep their polygons.
+    /// The first group holds the areas without flag `0x8`, the second, the
+    /// steps of a stair, those with it. `None` when the shapes are not the
+    /// ones that the saved placement `words` describe.
+    pub(crate) fn generated_areas(
+        &self,
+        lot: u64,
+        owner: u64,
+        floor: i32,
+        words: &[u32],
+    ) -> Option<Vec<&[[f32; 2]]>> {
+        if self.stale_shapes.contains(&owner) || self.owner_removed(owner) {
+            return None;
+        }
+        let spaces = self.shape_spaces.get(&lot)?;
+        let on_floor: HashSet<u32> = spaces
+            .levels
+            .iter()
+            .filter(|space| space.floor == floor)
+            .flat_map(|space| space.entries.iter().map(|entry| entry.geometry_id))
+            .collect();
+        let mut found = [0; 2];
+        let mut areas = Vec::new();
+        for shape in spaces.geometry.object_shapes() {
+            if shape.owner != owner {
+                continue;
+            }
+            if self.outlines.contains_key(&(lot, shape.index)) {
+                return None;
+            }
+            for (group, count) in shape.groups.iter().zip(&mut found) {
+                if !group.cached {
+                    return None;
+                }
+                *count += group.contours.len();
+                if on_floor.contains(&shape.index) {
+                    areas.extend(group.contours.iter().map(Vec::as_slice));
+                }
+            }
+        }
+        let count = |bits| words.iter().filter(|&word| word & 0xE == bits).count();
+        (found == [count(0x6), count(0xE)]).then_some(areas)
     }
 }
 

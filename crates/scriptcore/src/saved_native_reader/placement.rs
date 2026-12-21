@@ -46,7 +46,7 @@ pub(super) const ALLOW_OFF_LOT: u32 = 0x4_0000;
 
 /// Name an unanswered placement under `OPENHOOD_QUERY_TRACE`.
 #[cfg(native_stubs)]
-pub(super) fn trace(stage: &str, detail: impl FnOnce() -> String) {
+pub(crate) fn trace(stage: &str, detail: impl FnOnce() -> String) {
     if std::env::var_os("OPENHOOD_QUERY_TRACE").is_some() {
         eprintln!("{}", trace_line(stage, &detail()));
     }

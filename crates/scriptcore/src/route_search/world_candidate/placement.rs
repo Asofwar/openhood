@@ -237,9 +237,10 @@ impl SavedSearchWorld<'_> {
                 {
                     return Ok(Projection::default());
                 }
-                pending = footprints::load(saved.clone())
-                    .map_err(|_| Unsupported)?
-                    .ok_or(Unsupported)?;
+                match footprints::load(saved.clone()).map_err(|_| Unsupported)? {
+                    Some(state) => pending = state,
+                    None => return self.generated_projection(state, level, mask, &saved.states),
+                }
                 &pending
             }
             Some(ObjectFootprint::Created(keys, registered)) => {
@@ -302,6 +303,46 @@ impl SavedSearchWorld<'_> {
                     })
                 })
                 .collect(),
+        })
+    }
+
+    /// The areas of stairs, platforms, pools and built fountains, which the
+    /// game generates. Every generator gives its routing areas intersection
+    /// mask 8. Placement areas appear in no saved shape, so an active one
+    /// has no answer; without one nothing exempts the object from a tile.
+    #[cfg(native_stubs)]
+    fn generated_projection(
+        &self,
+        state: &oh_world::native_objects::NativeObjectState,
+        level: i32,
+        mask: u32,
+        [placed, slots]: &[Vec<u32>; 2],
+    ) -> Result<Projection, Unsupported> {
+        let active = |words: &[u32], mask| words.iter().any(|word| word & mask == mask);
+        if mask != 6 || active(placed, 5) || active(slots, 6) {
+            return Err(Unsupported);
+        }
+        let reader = self.reader.ok_or(Unsupported)?;
+        let object = state.guid;
+        let lot = reader
+            .locations
+            .get(&object)
+            .map_or(state.group, |entry| entry.lot);
+        let areas = reader
+            .routing
+            .as_ref()
+            .and_then(|routing| routing.generated_areas(lot, object, level, placed))
+            .ok_or(Unsupported)?;
+        let areas = areas.into_iter().filter_map(|points| {
+            Some(Area {
+                bounds: bounds(points)?,
+                points: points.to_vec(),
+                intersection: 8,
+            })
+        });
+        Ok(Projection {
+            tile_exempt: false,
+            areas: areas.collect(),
         })
     }
 
@@ -431,7 +472,20 @@ impl SavedSearchWorld<'_> {
                     }
                 }
             };
-            let projection = self.projection(state.guid, level, mask, true)?;
+            let projection = self.projection(state.guid, level, mask, true);
+            // One unread object leaves the whole floor unanswered, so the
+            // trace names it.
+            #[cfg(native_stubs)]
+            let projection = projection.inspect_err(|_| {
+                crate::saved_native_reader::placement::trace("placed_object", || {
+                    format!(
+                        "object={:016X} lot={lot:016X} level={level} mask={mask:#x} catalog={:?}",
+                        state.guid,
+                        state.catalog.map(|key| key.instance)
+                    )
+                });
+            });
+            let projection = projection?;
             if !projection.areas.is_empty() {
                 result.push(Placement {
                     owner: state.guid,
@@ -499,17 +553,8 @@ impl SavedSearchWorld<'_> {
                 return Ok(None);
             }
             if whole_tile {
-                // The exemption is established for placement areas only.
-                if other != OtherAreas::Placement
-                    && (object.projection.tile_exempt
-                        || object
-                            .projection
-                            .areas
-                            .iter()
-                            .any(|a| a.intersection & 4 != 0))
-                {
-                    return Err(Unsupported);
-                }
+                // Only active placement areas exempt their object, also
+                // when `other` selects the routing areas for the overlap.
                 return Ok((!object.projection.tile_exempt).then_some(object.owner));
             }
             let mask = area.intersection;
