@@ -35,16 +35,8 @@ const ENTRY: u32 = 2;
 /// Hash of the case name `default`.
 const DEFAULT_CASE: u32 = 0x2ea8_fb98;
 
-/// The resource manager retries a missing key in the paired group.
 fn installed(vfs: &oh_vfs::Vfs, key: Tgi) -> Option<Tgi> {
-    let paired = Tgi {
-        group: key.group ^ 0x0800_0000,
-        ..key
-    };
-    [Some(key), (key.group >> 28 == 0).then_some(paired)]
-        .into_iter()
-        .flatten()
-        .find(|key| vfs.get(key).is_some())
+    crate::manager_key::candidates(key).find(|key| vfs.get(key).is_some())
 }
 
 fn read(vfs: &oh_vfs::Vfs, key: Tgi) -> Result<Vec<u8>> {

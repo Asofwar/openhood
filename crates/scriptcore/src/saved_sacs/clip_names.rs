@@ -142,10 +142,16 @@ impl SavedDriver {
         if self.bindings.get(&role).copied().unwrap_or_default() == 0 {
             return Err("clip_absent_for_unbound_role");
         }
-        base.instance =
-            crate::clip_ids::clip_instance_from_name(MISSING_ANIMATION).ok_or("clip_name_hash")?;
-        variants
-            .lookup(base, &mut exists)
+        base.instance = crate::clip_ids::clip_instance_from_name(MISSING_ANIMATION)
+            .ok_or("clip_name_hash")?;
+        if let Some(key) = variants.lookup(base, &mut exists) {
+            return Ok(key);
+        }
+        // An animation request without a clip plays the default clip: the
+        // diagnostic one of the base group, whatever the age and species.
+        base.group = 0;
+        exists(&base)
+            .then_some(base)
             .ok_or("clip_and_missing_animation_absent")
     }
 
@@ -461,7 +467,7 @@ mod tests {
         Arc::get_mut(&mut driver.graph).unwrap().actors.insert(X);
         driver.set_actor(X, 801);
         assert_eq!(
-            driver.resolve_clip(X, X, 0, &fixed, |key| key.group == 0),
+            driver.resolve_clip(X, X, 0, &fixed, |_| false),
             Err("clip_and_missing_animation_absent")
         );
         Ok(())
@@ -497,6 +503,39 @@ mod tests {
              node=1000013A actor=050C5D67 object=F000000000007830 \
              template=\"{AnimationName}\" clip=6B20C4F3:00000000:CAE0E4C3BF24BFFB seen=2/4"
         );
+    }
+
+    #[test]
+    fn a_clip_absent_with_its_diagnostic_variants_falls_to_the_default_clip() -> Result<()> {
+        let mut driver = fixture()?;
+        let graph = Arc::get_mut(&mut driver.graph).unwrap();
+        graph.parameters.insert(X_AGE, CHILD);
+        graph.actors.insert(X);
+        driver.set_actor(X, 801);
+        let fixed = ClipSource::Key(Tgi {
+            type_id: oh_formats::types::CLIP,
+            group: 7,
+            instance: clip_instance_from_name("a_fixture").unwrap(),
+        });
+        let mut seen = Vec::new();
+        let selected = driver.resolve_clip(X, X, 0, &fixed, |key| {
+            seen.push((key.group, key.instance));
+            key.group == 0
+        });
+        let expected = [
+            (7, "c_fixture"),
+            (7, "a_fixture"),
+            (7, "c_missingAnimation_demo"),
+            (7, "a_missingAnimation_demo"),
+            (0, "a_missingAnimation_demo"),
+        ]
+        .map(|(group, name)| (group, clip_instance_from_name(name).unwrap()));
+        assert_eq!(seen, expected);
+        assert_eq!(
+            selected.map(|key| (key.group, key.instance)),
+            Ok(expected[4])
+        );
+        Ok(())
     }
 
     #[test]
