@@ -77,7 +77,15 @@ impl FootprintState {
         self.lists.each_ref().map(|list| list.states.clone())
     }
     /// Joins saved flags with the placement areas of the first resource and
-    /// the slot areas of the second. Returns `None` when a list cannot be matched.
+    /// the slot areas of the second. Returns `None` when the placement words
+    /// belong to other areas than the resource has.
+    ///
+    /// Stairs, platforms, pools and built fountains get their placement
+    /// areas from the game at run time. The resource in the package is only
+    /// a stand-in for them, so its areas would answer with a wrong shape.
+    ///
+    /// Slot words of another count only resize to the areas of the resource;
+    /// the added words start at 0.
     ///
     /// A missing resource leaves the pointer at `+0x28` or `+0x30` null.
     /// The corresponding list stays empty, so its saved flag words are skipped.
@@ -89,14 +97,21 @@ impl FootprintState {
         ];
         let mut lists: [AreaList; 2] = Default::default();
         let mut kept: [Vec<u32>; 2] = Default::default();
-        for (((list, areas), states), kept) in
-            lists.iter_mut().zip(areas).zip(saved.states).zip(&mut kept)
+        for (index, (((list, areas), mut states), kept)) in lists
+            .iter_mut()
+            .zip(areas)
+            .zip(saved.states)
+            .zip(&mut kept)
+            .enumerate()
         {
             let Some(areas) = areas else {
                 continue;
             };
             if areas.len() != states.len() {
-                return None;
+                if index == 0 {
+                    return None;
+                }
+                states.resize(areas.len(), 0);
             }
             *list = AreaList {
                 names: areas.iter().map(|area| area.name).collect(),
@@ -421,7 +436,7 @@ impl FootprintState {
 /// player's packages, and joins them with the saved flags.
 ///
 /// A resource found nowhere leaves its list empty, as in the original.
-/// `Ok(None)` means a resource does not match the saved lists.
+/// `Ok(None)` means the game generated the placement areas at run time.
 #[cfg(native_stubs)]
 pub(crate) fn load(saved: SavedFootprint) -> anyhow::Result<Option<FootprintState>> {
     let [placement, slots] = read_resources(saved.resources)?;
@@ -685,9 +700,19 @@ mod tests {
     }
 
     #[test]
-    fn rejects_lists_that_do_not_match_their_resources() {
-        let placement = resource(vec![area(1, 0x6)], vec![]);
-        assert!(FootprintState::new(saved(vec![], vec![]), [Some(&placement), None]).is_none());
+    fn slot_flags_of_another_length_are_resized_and_generated_areas_rejected() {
+        let placement = resource(vec![area(1, 0x6), area(2, 0x3)], vec![]);
+        let slots = resource(vec![], vec![area(7, 0x4), area(8, 0x4)]);
+        let states = |placed: Vec<u32>, slotted: Vec<u32>| {
+            let resources = [Some(&placement), Some(&slots)];
+            FootprintState::new(saved(placed, slotted), resources)
+                .map(|state| state.lists.map(|list| list.states))
+        };
+        let words = |slotted: Vec<u32>| Some([vec![0x2, 0x7], slotted]);
+        assert_eq!(states(vec![0x2, 0x7], vec![0x4]), words(vec![0x4, 0]));
+        assert_eq!(states(vec![0x2, 0x7], vec![0x4; 3]), words(vec![0x4; 2]));
+        assert_eq!(states(vec![0x6; 3], vec![0x4; 2]), None);
+        assert_eq!(states(vec![], vec![0x4; 2]), None);
         assert!(FootprintState::new(saved(vec![], vec![]), [None, None]).is_some());
     }
 

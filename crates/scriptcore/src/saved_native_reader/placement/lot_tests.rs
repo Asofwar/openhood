@@ -50,6 +50,11 @@ const SCRAP_MODEL: Tgi = Tgi {
     instance: 108,
     ..DEFINITION
 };
+/// A footprint with one placement and routing area, 0.45 m along X.
+const FOOTPRINT: Tgi = Tgi {
+    type_id: oh_formats::footprint::TYPE_ID,
+    ..DEFINITION
+};
 const SLOTS: Tgi = Tgi {
     type_id: lot::RSLT_TYPE,
     ..DEFINITION
@@ -101,10 +106,10 @@ fn level_key_definition(version: u32, placement: &[u32], level_key: u32) -> Vec<
 fn package(
     [x, y, z, heading]: [f32; 4],
     houseboat: bool,
-    stairs: Option<&[u8]>,
+    scene: &Scene,
 ) -> (Arc<Package>, lot_routing::LotPlacement) {
     let mut writer = PackageWriter::new();
-    if let Some(stairs) = stairs {
+    if let Some(stairs) = scene.stairs {
         let key = Tgi {
             type_id: lot::MODULAR_STAIRS_TYPE,
             group: 0,
@@ -231,7 +236,13 @@ fn package(
     let mut geometry = Fixture::on_floor(0);
     let obstacle = geometry.shape(3, 6, 8, 1., 0);
     let traversable = geometry.shape(3, 9, 1, 1., 0);
-    geometry.leaf(0, &[(obstacle, 1 << 18), (traversable, 1 << 29)]);
+    let mut shapes = vec![(obstacle, 1 << 18), (traversable, 1 << 29)];
+    if scene.generated {
+        geometry.owner = Some(8);
+        let square = [[1.25, 0.25], [1.75, 0.25], [1.75, 0.75], [1.25, 0.75]];
+        shapes.push((geometry.object_shape(1, &square), 1 << 18));
+    }
+    geometry.leaf(0, &shapes);
     let bytes = geometry.bytes();
     writer
         .add(key(types::LOT_LOCATION, 0), &bytes, false)
@@ -259,6 +270,22 @@ fn package(
     ]);
     table.extend(effect);
     writer.add(SLOTS, &table, false).unwrap();
+    // One RCOL chunk at offset 44: version 6, one area, no slot areas.
+    let mut area = b"FTPT".to_vec();
+    area.extend(words(&[6]));
+    area.extend([1, 1, 0, 0, 0, 0]);
+    area.extend(words(&[7]));
+    area.push(4);
+    let square = [0.45, 0.3, 0.55, 0.3, 0.55, 0.6, 0.45, 0.6];
+    area.extend(words(&square.map(f32::to_bits)));
+    area.extend(words(&[0, 1, 0]));
+    area.push(0);
+    area.extend(words(&[0.45, 0.3, 0.55, 0.6].map(f32::to_bits)));
+    area.push(0);
+    let kind = FOOTPRINT.type_id;
+    let mut chunk = words(&[3, 1, 0, 0, 1, 1, 0, kind, 0, 44, area.len() as u32]);
+    chunk.extend(area);
+    writer.add(FOOTPRINT, &chunk, false).unwrap();
     let definition = catalog_definition(0x15, &[0; 5]);
     writer.add(FREE_MODEL, &definition, false).unwrap();
     // The placement words of the UFO abduction jig.
@@ -325,6 +352,8 @@ struct Scene<'a> {
     sim: [f32; 3],
     /// The lot's saved modular stairs resource.
     stairs: Option<&'a [u8]>,
+    /// The furniture has a saved routing shape on tile (1, 0).
+    generated: bool,
 }
 
 impl Default for Scene<'_> {
@@ -332,6 +361,7 @@ impl Default for Scene<'_> {
         Self {
             sim: [8., 5., 6.],
             stairs: None,
+            generated: false,
         }
     }
 }
@@ -342,7 +372,7 @@ fn with_lot_scene(frame: [f32; 4], houseboat: bool, scene: &Scene, run: impl FnO
     let _guard = TEST_WORLD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let (package, lot) = package(frame, houseboat, scene.stairs);
+    let (package, lot) = package(frame, houseboat, scene);
     let _resources = mount_saved_world(package.clone(), None, None).unwrap();
     let mut routing = routing_fixture(7, false);
     let (terrain, heights) = crate::saved_native_reader::routes::direct_test::flat_ground();
@@ -353,6 +383,13 @@ fn with_lot_scene(frame: [f32; 4], houseboat: bool, scene: &Scene, run: impl FnO
     routing.sea_level = Some(0.);
     routing.lots.push(lot);
     routing.portal_locks.insert(LOT, false);
+    if scene.generated {
+        let mut key = lot::floors::floor_mask_key(LOT);
+        (key.type_id, key.group) = (types::LOT_LOCATION, 0);
+        let entry = package.entries().iter().find(|e| e.tgi == key).unwrap();
+        routing.lots.clear();
+        routing.add_lot(&package.read(entry).unwrap()).unwrap();
+    }
     let sim = NativeObjectState {
         guid: 7,
         group: 2,
@@ -2128,4 +2165,114 @@ fn a_stair_flight_within_a_metre_is_an_unanswered_check() {
             assert_eq!(jig_answer(jig, FREE_SPOT), answer, "flight at x {x}");
         });
     }
+}
+
+/// Replaces the areas of the furniture (GUID 8) at world X 1.45. Each area
+/// is given by its flags and its intersection bits.
+fn furnish(areas: &[(u32, u32)]) {
+    use crate::{footprints::FootprintState, saved_native_reader::footprints::ObjectFootprint};
+    use oh_formats::footprint::{Area, Footprint, AREA_ENABLED};
+    let resource = Footprint {
+        version: 6,
+        areas: areas
+            .iter()
+            .zip(1..)
+            .map(|(&(flags, intersection), name)| Area {
+                name,
+                priority: 0,
+                flags: flags | AREA_ENABLED,
+                intersection,
+                surface_type: 1,
+                extra_mask: None,
+                surface_attributes: 0,
+                level_offset: 0,
+                height: None,
+                bounds: [0.45, 0.3, 0.55, 0.6],
+                points: vec![[0.45, 0.3], [0.55, 0.3], [0.55, 0.6], [0.45, 0.6]],
+            })
+            .collect(),
+        slots: vec![],
+    };
+    let state = FootprintState::created([None; 2], [Some(&resource), None]).unwrap();
+    let mut readers = READERS.lock().unwrap();
+    let reader = readers.active.as_mut().unwrap();
+    reader.footprints.insert(8, ObjectFootprint::Loaded(state));
+}
+
+/// Whether a model search offers the furnished tile (1, 0). A refusal of
+/// the tile test itself is an error; what follows on other tiles and off
+/// the lot does not matter.
+fn offers_furnished_tile(package: &Package, flags: u32) -> Result<bool, Unsupported> {
+    use crate::saved_native_reader::placement::Step;
+    let mut query = model_request(MOVABLE_MODEL);
+    query.flags = flags;
+    refused_steps();
+    let mut offered = false;
+    let _ = mounted::find(query, Some(package), |point, _| {
+        offered |= point == [1.5, 5., 0.5];
+        Ok(offered)
+    });
+    if refused_steps().contains(&Step::LotTileBlocked) {
+        return Err(Unsupported);
+    }
+    Ok(offered)
+}
+
+#[test]
+fn a_placement_area_exempts_its_object_from_the_temporary_whole_tile_test() {
+    const PLACED: u32 = 1;
+    const ROUTED: u32 = 2;
+    with_lot(|package| {
+        // PreferEmptyTiles, alone and with TemporaryPlacement.
+        let both = || [4, 0x44].map(|flags| offers_furnished_tile(package, flags));
+        furnish(&[(PLACED | ROUTED, 0)]);
+        assert_eq!(both(), [Ok(false); 2]);
+        // One exempt placement area clears the whole object in both modes.
+        furnish(&[(PLACED, 4), (ROUTED, 0)]);
+        assert_eq!(both(), [Ok(true); 2]);
+        // The bit on an area that is only routed exempts nothing.
+        furnish(&[(PLACED, 0), (ROUTED, 4)]);
+        assert_eq!(both(), [Ok(false); 2]);
+    });
+}
+
+#[test]
+fn areas_the_game_generated_come_from_the_saved_routing_shapes() {
+    use crate::{footprints::SavedFootprint, saved_native_reader::footprints::ObjectFootprint};
+    let scene = Scene {
+        generated: true,
+        ..Scene::default()
+    };
+    with_lot_scene([0., 5., 0., 0.], false, &scene, |package| {
+        // The answers without and with TemporaryPlacement. The resource
+        // has one area, so other words describe generated areas.
+        let tile = |words: &[u32]| {
+            let saved = SavedFootprint {
+                registered: true,
+                angle: Some(0.),
+                resources: [Some(FOOTPRINT), None],
+                states: [words.to_vec(), vec![]],
+            };
+            {
+                let mut readers = READERS.lock().unwrap();
+                let reader = readers.active.as_mut().unwrap();
+                reader.footprints.insert(8, ObjectFootprint::Saved(saved));
+            }
+            [4, 0x44].map(|flags| offers_furnished_tile(package, flags))
+        };
+        // A platform: one routing area with a shape, two inactive ones.
+        assert_eq!(tile(&[6, 1, 1]), [Ok(true), Ok(false)]);
+        assert_eq!(tile(&[1, 1, 1]), [Ok(true); 2]);
+        // The shapes do not cover two routing areas or the step of a stair.
+        assert_eq!(tile(&[6, 6, 1]), [Ok(true), Err(Unsupported)]);
+        assert_eq!(tile(&[0xE, 1, 1]), [Ok(true), Err(Unsupported)]);
+        // No saved shape shows a placement area.
+        assert_eq!(tile(&[6, 5, 1]), [Err(Unsupported); 2]);
+        {
+            let mut readers = READERS.lock().unwrap();
+            let reader = readers.active.as_mut().unwrap();
+            reader.routing.as_mut().unwrap().mark_shapes_stale(8);
+        }
+        assert_eq!(tile(&[6, 1, 1]), [Ok(true), Err(Unsupported)]);
+    });
 }
