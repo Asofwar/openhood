@@ -67,7 +67,7 @@ fn fixture() -> SavedDriver {
 
 #[allow(unsafe_code)]
 fn subscribe(driver: &mut SavedDriver) {
-    let handle = unsafe { create(std::ptr::null_mut()) };
+    let handle = create(std::ptr::null_mut());
     driver.attach_queue(retain(handle));
     release(handle);
     driver.update_event_filter(0, 0, 0, 1);

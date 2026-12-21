@@ -1,22 +1,29 @@
 using System;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
 
 namespace OpenHood.Compat
 {
-    // EventQueue owns the private delegate type, so preserve the original
-    // target and signature through its COM callable wrapper.
     internal static class SacsEventBridge
     {
         [UnmanagedFunctionPointer(CallingConvention.Winapi)]
-        private delegate int Sink(IntPtr callback, uint type, uint subtype, uint id, IntPtr message, int length);
+        private delegate int Sink(uint queue, uint type, uint subtype, uint id, IntPtr message, int length);
         private static readonly Sink sink = Dispatch;
+
+        [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+        private delegate int QueueRegistration(uint queue, IntPtr callback);
+        private static readonly QueueRegistration registerQueue = RegisterQueue;
+        // The script's EventQueue owns the delegate. A strong reference here
+        // would keep the queue and its StateMachineClient alive, and only
+        // their finalizers release an abandoned queue and driver.
+        private static readonly Dictionary<uint, WeakReference> queues = new Dictionary<uint, WeakReference>();
 
         [UnmanagedFunctionPointer(CallingConvention.Winapi)]
         private delegate int AcquisitionSink(IntPtr callback, ulong task, uint result);
         private static readonly AcquisitionSink acquired = DispatchAcquisition;
 
         [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_sacs_enable_events", ExactSpelling = true)]
-        private static extern int EnableNative(IntPtr callback);
+        private static extern int EnableNative(IntPtr registration, IntPtr delivery);
 
         [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_sacs_enable_acquisition", ExactSpelling = true)]
         private static extern int EnableAcquisition(IntPtr callback);
@@ -48,7 +55,8 @@ namespace OpenHood.Compat
 
         internal static void Enable()
         {
-            if (EnableNative(Marshal.GetFunctionPointerForDelegate(sink)) != 1)
+            if (EnableNative(Marshal.GetFunctionPointerForDelegate(registerQueue),
+                Marshal.GetFunctionPointerForDelegate(sink)) != 1)
                 throw new InvalidOperationException("Unable to initialize the SACS event bridge.");
             if (EnableAcquisition(Marshal.GetFunctionPointerForDelegate(acquired)) != 1)
                 throw new InvalidOperationException("Unable to initialize SACS driver acquisition.");
@@ -75,13 +83,42 @@ namespace OpenHood.Compat
             }
         }
 
-        private static int Dispatch(IntPtr callback, uint type, uint subtype, uint id, IntPtr message, int length)
+        // Called with the borrowed interface of the import, or with null when
+        // the queue is released, which can happen on the finalizer thread.
+        private static int RegisterQueue(uint queue, IntPtr address)
         {
-            if (callback == IntPtr.Zero || length < 0 || (length != 0 && message == IntPtr.Zero))
+            try
+            {
+                var callback = address == IntPtr.Zero ? null : (Delegate)Marshal.GetObjectForIUnknown(address);
+                lock (queues)
+                {
+                    if (callback == null)
+                        queues.Remove(queue);
+                    else
+                        queues[queue] = new WeakReference(callback);
+                }
+                return 1;
+            }
+            catch (Exception error)
+            {
+                Console.Error.WriteLine("Unable to register an event queue. " + error);
+                return 0;
+            }
+        }
+
+        private static int Dispatch(uint queue, uint type, uint subtype, uint id, IntPtr message, int length)
+        {
+            if (length < 0 || (length != 0 && message == IntPtr.Zero))
                 return 0;
             try
             {
-                var target = (Delegate)Marshal.GetObjectForIUnknown(callback);
+                WeakReference entry;
+                lock (queues)
+                    queues.TryGetValue(queue, out entry);
+                // A released or collected queue has no reader left.
+                var target = entry == null ? null : (Delegate)entry.Target;
+                if (target == null)
+                    return 1;
                 string text = length == 0 ? string.Empty : Marshal.PtrToStringUni(message, length);
                 target.DynamicInvoke(type, subtype, id, text);
                 return 1;

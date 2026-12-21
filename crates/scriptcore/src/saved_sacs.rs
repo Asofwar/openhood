@@ -863,7 +863,7 @@ mod tests {
 
         // The managed wrapper's sink subscribes only to messages on acquire.
         let mut with_sink = SavedDriver::new_runtime(key, graph, -2);
-        let queue = unsafe { create(std::ptr::null_mut()) };
+        let queue = create(std::ptr::null_mut());
         with_sink.attach_queue(retain(queue));
         release(queue);
         with_sink.update_event_filter(0, MESSAGE_EVENT, 0, 1);
@@ -1016,7 +1016,7 @@ mod tests {
             driver.queue_initial_enter(FACIAL_IDLE_ACTOR, ENTER_STATE, is_live),
             Some(true)
         );
-        let queue = unsafe { create(std::ptr::null_mut()) };
+        let queue = create(std::ptr::null_mut());
         driver.attach_queue(retain(queue));
         release(queue);
         // A sink that only takes messages still receives nothing; one that
@@ -1053,7 +1053,7 @@ mod tests {
         driver.emit(&mut out, 3, 10);
         assert!(out.is_empty());
         assert_eq!(driver.filters.len(), 5);
-        let handle = unsafe { create(std::ptr::null_mut()) };
+        let handle = create(std::ptr::null_mut());
         driver.attach_queue(retain(handle));
         driver.emit(&mut out, 3, 10);
         assert_eq!(out.len(), 1);
@@ -1107,8 +1107,8 @@ mod tests {
 
         let mut driver = fixture()?;
         // Null is the supported callback-free form and has no COM pointer to dereference.
-        let first = unsafe { create(std::ptr::null_mut()) };
-        let second = unsafe { create(std::ptr::null_mut()) };
+        let first = create(std::ptr::null_mut());
+        let second = create(std::ptr::null_mut());
         let queue = retain(first).context("first test queue")?;
         let old = Arc::downgrade(&queue);
         driver.attach_queue(Some(queue));
