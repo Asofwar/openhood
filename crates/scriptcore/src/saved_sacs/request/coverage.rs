@@ -144,12 +144,15 @@ fn clip_fault(
         .clone()
 }
 
+/// Graphs, states and the number of nodes behind one check.
+type Count = (BTreeSet<u64>, BTreeSet<(u64, u32)>, usize);
+
 struct Row<'a> {
     graph: Tgi,
     state: u32,
     node: u32,
     reachable: bool,
-    counts: &'a mut BTreeMap<String, (BTreeSet<u64>, BTreeSet<(u64, u32)>, usize)>,
+    counts: &'a mut BTreeMap<String, Count>,
 }
 
 impl Row<'_> {
