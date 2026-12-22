@@ -506,13 +506,17 @@ pub(crate) fn compare_saved_doors() -> (usize, usize, Vec<String>) {
 pub(crate) struct DoorPlans {
     pub(crate) through: [bool; 3],
     pub(crate) found: [bool; 3],
+    /// The door stood above the ground floor.
+    pub(crate) upstairs: bool,
+    /// A storey higher its passages led over that storey.
+    pub(crate) raised: bool,
 }
 
 /// Takes every `step`-th saved door out, puts a new one there, moves, turns
 /// and sells that, and brings the saved door back.
 pub(crate) fn replace_doors(step: usize) -> Vec<DoorPlans> {
     use crate::saved_native_reader::{
-        motion,
+        motion, object_position,
         rooms::{entrance::set_front_door, front_door},
         set_object_position, tool_edit, READERS,
     };
@@ -521,7 +525,8 @@ pub(crate) fn replace_doors(step: usize) -> Vec<DoorPlans> {
         door_portals::saved_doors(readers.active.as_ref().unwrap())
     };
     let mut plans = Vec::new();
-    for (lot, door) in doors.into_iter().step_by(step) {
+    let doors: Vec<_> = doors.into_iter().step_by(step).collect();
+    for (index, &(lot, door)) in doors.iter().enumerate() {
         let saved = passages(lot, door);
         let [start, goal] = saved[0].1;
         let plan = [TracedPlan {
@@ -569,6 +574,20 @@ pub(crate) fn replace_doors(step: usize) -> Vec<DoorPlans> {
         }
         place();
         assert_same(&passages(lot, copy), &saved);
+        set_object_position(copy, [x, y + 3., z]);
+        let higher = passages(lot, copy);
+        assert_eq!(higher.len(), saved.len(), "{door:016X}");
+        let mut levels = higher.iter().zip(&saved);
+        let raised = levels.all(|(higher, saved)| higher.1[0].level == saved.1[0].level + 1);
+        // To the next sampled door on another lot, and back.
+        let next = doors.iter().cycle().skip(index + 1).find(|d| d.0 != lot);
+        let &(other, there) = next.expect("a door on another lot");
+        set_object_position(copy, object_position(there));
+        assert!(passages(lot, copy).is_empty(), "{door:016X}");
+        assert_eq!(passages(other, copy).len(), saved.len(), "{door:016X}");
+        place();
+        assert!(passages(other, copy).is_empty(), "{door:016X}");
+        assert_same(&passages(lot, copy), &saved);
         let sold = tool_edit::suspend(copy);
         assert!(passages(lot, copy).is_empty(), "{door:016X}");
         assert_eq!(front_door(lot, 1), 0);
@@ -583,9 +602,39 @@ pub(crate) fn replace_doors(step: usize) -> Vec<DoorPlans> {
         plans.push(DoorPlans {
             through: [with_saved.0, without.0, with_new.0],
             found: [with_saved.1, without.1, with_new.1],
+            upstairs: start.level > 0,
+            raised,
         });
     }
     plans
+}
+
+/// Moves a door of the lot with the most passages to and fro. Returns the
+/// number of these passages, the times of the moves and that of reading the
+/// tables after each, in milliseconds.
+pub(crate) fn time_door_moves() -> (usize, Vec<f64>, Vec<f64>) {
+    use crate::saved_native_reader::{object_position, set_object_position, READERS};
+    let (count, lot, door) = {
+        let readers = READERS.lock().unwrap();
+        let reader = readers.active.as_ref().unwrap();
+        let routing = reader.routing.as_ref().unwrap();
+        let count = |lot| routing.portal_count(lot);
+        let doors = door_portals::saved_doors(reader).into_iter();
+        let largest = doors.max_by_key(|&(lot, _)| count(lot));
+        let (lot, door) = largest.unwrap();
+        (count(lot), lot, door)
+    };
+    let [x, y, z] = object_position(door);
+    let (mut moves, mut tables) = (Vec::new(), Vec::new());
+    for turn in 0..10 {
+        let start = std::time::Instant::now();
+        set_object_position(door, [x + f32::from(turn % 2 == 0), y, z]);
+        moves.push(start.elapsed().as_secs_f64() * 1e3);
+        let start = std::time::Instant::now();
+        assert!(!passages(lot, door).is_empty());
+        tables.push(start.elapsed().as_secs_f64() * 1e3);
+    }
+    (count, moves, tables)
 }
 
 /// Takes every other owner of a passage out and brings it back. Returns how

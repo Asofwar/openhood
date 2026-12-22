@@ -357,6 +357,8 @@ pub(crate) mod tests {
             removed_owners: Default::default(),
             refused: Default::default(),
             #[cfg(native_stubs)]
+            doors: Default::default(),
+            #[cfg(native_stubs)]
             scripted: Default::default(),
             waiting: Default::default(),
             outlines: Default::default(),

@@ -2,7 +2,8 @@
 //! The reader lock is always released before consulting the script handlers.
 
 use super::{
-    lot_roster, manager_for_position, manager_of_object, motion, slot_links, Reader, READERS,
+    lot_roster, manager_for_position, manager_of_object, motion, routes::door_portals, slot_links,
+    Reader, READERS,
 };
 use crate::{
     catalog_products, display_levels, game_locale,
@@ -535,10 +536,15 @@ fn set_detached_pose(reader: &mut Reader, id: u64, pose: NativeTransform) -> Opt
     if old.parent.is_some() {
         return None;
     }
-    motion::set_position(reader, id, handle, pose.position)?;
-    if old.rotation != pose.rotation && motion::place_pose(reader, id, pose).is_none() {
-        motion::set_position(reader, id, handle, old.position)?;
-        return None;
+    if old.rotation == pose.rotation {
+        return motion::set_position(reader, id, handle, pose.position);
     }
-    Some(())
+    door_portals::follow_once(reader, id, |reader| {
+        motion::set_position(reader, id, handle, pose.position)?;
+        if motion::place_pose(reader, id, pose).is_none() {
+            motion::set_position(reader, id, handle, old.position)?;
+            return None;
+        }
+        Some(())
+    })
 }

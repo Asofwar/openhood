@@ -4,24 +4,41 @@
 //! routing slots each time it registers the footprint of such an object.
 use super::{
     super::{footprints::ObjectFootprint, manager_of_object, Reader},
-    portal_fill::{catalog_record, has_horse_entries, is_door},
+    portal_fill::{catalog_record, has_horse_entries},
     slot_portals::{self, Generated, Marks},
 };
 use crate::{
-    object_factory::override_id,
-    route_plan::Unsupported,
-    route_search::{world::RouteFilter, world_slots::local_matrix},
+    object_factory::override_id, route_plan::Unsupported, route_search::world_slots::local_matrix,
+    saved_world_routing::SavedWorldRouting,
 };
+use oh_dbpf::Tgi;
 use oh_formats::{
     lot::{parse_routing_slots, StaticSlot},
     lot_routing::{PortalCost, PortalEndpoint},
     objd, types,
 };
+use std::{collections::HashMap, sync::Mutex};
 
 /// Logged when the passages of a door cannot be told.
 const PASSAGES: &str = "RouteManager.DoorPortals";
 /// Logged when a door also has entries for horses.
 const HORSES: &str = "RouteManager.DoorHorseEntries";
+
+/// What the engine remembers about doors while the world is mounted.
+#[derive(Default)]
+pub(crate) struct Doors {
+    /// The catalog records read so far, `None` for what is no door.
+    records: Mutex<HashMap<Tgi, Option<objd::Routing>>>,
+    /// A door that is moved and turned in one step, until it is turned.
+    turning: Option<u64>,
+}
+
+/// Whether the engine makes passages where such an object stands. Not so for
+/// garage doors and the like (bit 20): their script adds them when it opens.
+/// [`super::portal_fill`] asks another question, which includes these.
+fn has_passages(record: &objd::Routing) -> bool {
+    record.object_flags & (1 << 20) == 0 && record.build_categories & 0x4000_010a != 0
+}
 
 fn record(reader: &Reader, owner: u64) -> Option<objd::Routing> {
     let object = reader.world.get(reader.world.handle_for_guid(owner)?)?;
@@ -30,7 +47,9 @@ fn record(reader: &Reader, owner: u64) -> Option<objd::Routing> {
         return None;
     }
     let key = object.catalog.filter(|key| key.type_id == types::OBJD)?;
-    catalog_record(key).filter(is_door)
+    let read = || catalog_record(key).filter(has_passages);
+    let mut records = reader.routing.as_ref()?.doors.records.lock().ok()?;
+    *records.entry(key).or_insert_with(read)
 }
 
 /// Whether the engine makes the passages of this object.
@@ -41,9 +60,12 @@ pub(in crate::saved_native_reader) fn owns(reader: &Reader, owner: u64) -> bool 
 /// The footprint of the object was registered where the object stands now.
 ///
 /// A footprint that is merely shown again keeps passages that no longer
-/// match a slot (`shown`); after a move they are removed.
+/// match a slot (`shown`); after a move they are removed. The original never
+/// compares levels. Here a move does, or a door put right above its old place
+/// would keep the passage of the old level.
 pub(in crate::saved_native_reader) fn follow(reader: &mut Reader, owner: u64, shown: bool) {
-    if reader.routing.is_none() {
+    let turning = |routing: &SavedWorldRouting| routing.doors.turning == Some(owner);
+    if reader.routing.as_ref().map_or(true, turning) {
         return;
     }
     let routes = match reader.footprints.get(&owner) {
@@ -71,7 +93,7 @@ pub(in crate::saved_native_reader) fn follow(reader: &mut Reader, owner: u64, sh
     let marks = Marks {
         tag: 0xb828,
         one_way: false,
-        surplus: shown,
+        unmoved: shown,
     };
     let made = passages(reader, owner, lot, &record)
         .and_then(|made| slot_portals::apply(reader, owner, lot, marks, made));
@@ -83,6 +105,25 @@ pub(in crate::saved_native_reader) fn follow(reader: &mut Reader, owner: u64, sh
             "unknown passages, it keeps its old ones",
         );
     }
+}
+
+/// Run `edit`, which moves and then turns the object, and compare its
+/// passages only at the end.
+pub(in crate::saved_native_reader) fn follow_once<T>(
+    reader: &mut Reader,
+    owner: u64,
+    edit: impl FnOnce(&mut Reader) -> T,
+) -> T {
+    let turning = |reader: &mut Reader, owner| {
+        if let Some(routing) = reader.routing.as_mut() {
+            routing.doors.turning = owner;
+        }
+    };
+    turning(reader, Some(owner));
+    let result = edit(reader);
+    turning(reader, None);
+    follow(reader, owner, false);
+    result
 }
 
 fn refuse(reader: &mut Reader, owner: u64, call: &'static str, reason: &str) {
@@ -145,7 +186,7 @@ fn passages(
         .map_err(|_| Unsupported)?
         .unwrap_or_default();
     let pose = reader.world.world_pose(owner).ok_or(Unsupported)?;
-    let made: Vec<_> = super::obstruction::query_world(reader, RouteFilter::default(), |world| {
+    let made: Vec<_> = super::obstruction::query_lots(reader, |world| {
         let view = world.lot(lot).ok_or(Unsupported)?;
         let end = |slot: &StaticSlot| -> Result<PortalEndpoint, Unsupported> {
             let [x, y, z, _] = local_matrix(slot)[3];

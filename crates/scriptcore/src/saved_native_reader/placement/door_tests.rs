@@ -185,3 +185,18 @@ fn a_door_that_leaves_its_lot_takes_its_passage_along() {
         assert_eq!(passages(door), [[0.; 4]; 0]);
     });
 }
+
+/// The script of a garage door adds the passages when it opens.
+#[test]
+fn a_closed_garage_door_has_no_passage() {
+    with_doors(&SINGLE, || {
+        let door = created(GARAGE_MODEL);
+        set_object_position(door, HERE);
+        assert_eq!(passages(door), [[0.; 4]; 0]);
+        set_object_position(door, THERE);
+        assert_eq!(passages(door), [[0.; 4]; 0]);
+        let sold = tool_edit::suspend(door);
+        tool_edit::restore_suspended(sold);
+        assert_eq!(passages(door), [[0.; 4]; 0]);
+    });
+}

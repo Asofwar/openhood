@@ -255,7 +255,7 @@ pub(super) fn has_horse_entries(slots: Option<Tgi>, door: u32) -> bool {
 }
 
 /// Doors, gates, arches and elevator doors, by the catalog.
-pub(super) fn is_door(record: &objd::Routing) -> bool {
+fn is_door(record: &objd::Routing) -> bool {
     record.object_flags & (1 << 20) != 0 || record.build_categories & 0x4000_010a != 0
 }
 

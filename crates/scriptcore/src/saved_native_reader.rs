@@ -560,6 +560,7 @@ pub(crate) mod sacs;
 #[cfg(native_stubs)]
 pub(crate) use routes::{
     avoidance as route_avoidance, create as create_routes, display as route_display,
+    door_portals::Doors,
     events as route_events,
     follow::{
         advance_routes, create_segment_before_route_end, edit_route_segment, find_route_obstacles,

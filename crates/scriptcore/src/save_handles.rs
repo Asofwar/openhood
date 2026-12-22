@@ -3789,6 +3789,19 @@ mod tests {
         assert_eq!(closed, reopened);
         assert_eq!(through[1], 0);
         assert_eq!(through[0], through[2]);
+        let (upstairs, raised) = (count(&|i| plans[i].upstairs), count(&|i| plans[i].raised));
+        println!("{upstairs} doors upstairs, {raised} led over the storey above");
+        assert!(upstairs > 0 && raised > 0);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+    fn times_the_moves_of_a_door_on_the_largest_lot() -> Result<()> {
+        let _mount = mount_p01()?;
+        let timed = crate::saved_native_reader::route_replay::time_door_moves();
+        let (passages, moves, tables) = timed;
+        println!("{passages} passages; ms per move {moves:.1?}, per reading {tables:.1?}");
         Ok(())
     }
 

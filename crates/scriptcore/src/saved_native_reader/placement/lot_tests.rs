@@ -70,6 +70,11 @@ const DOOR_MODEL: Tgi = Tgi {
     instance: 109,
     ..DEFINITION
 };
+/// A door whose script adds its passages, as garage doors do.
+const GARAGE_MODEL: Tgi = Tgi {
+    instance: 110,
+    ..DEFINITION
+};
 /// A footprint with one placement and routing area, 0.45 m along X.
 const FOOTPRINT: Tgi = Tgi {
     type_id: oh_formats::footprint::TYPE_ID,
@@ -337,6 +342,8 @@ fn package(
     writer.add(LEVEL_KEY_MODEL, &definition, false).unwrap();
     let definition = catalog_definition(0x15, &[8, 0, 0, 0, 0]);
     writer.add(DOOR_MODEL, &definition, false).unwrap();
+    let definition = catalog_definition(0x15, &[0x10_0008, 0, 0, 0, 0]);
+    writer.add(GARAGE_MODEL, &definition, false).unwrap();
     let definition = catalog_definition(0x16, &[0x1_0000, 0, 0x10, 0, 1]);
     writer.add(SCRAP_MODEL, &definition, false).unwrap();
     for (key, wall) in [(MOVABLE_MODEL, 0), (WALL_MODEL, 2)] {

@@ -395,8 +395,9 @@ pub(super) fn reconcile(
 pub(super) struct Marks {
     pub(super) tag: u32,
     pub(super) one_way: bool,
-    /// Passages that match nothing stay.
-    pub(super) surplus: bool,
+    /// The object did not move. Passages that match nothing stay, and one at
+    /// the same place matches on any level.
+    pub(super) unmoved: bool,
 }
 
 impl From<Kind> for Marks {
@@ -404,7 +405,7 @@ impl From<Kind> for Marks {
         Self {
             tag: 0xb0c2,
             one_way: kind.one_way(),
-            surplus: false,
+            unmoved: false,
         }
     }
 }
@@ -422,7 +423,11 @@ pub(super) fn apply(
     let mut saved: Vec<_> = routing.portals_for_owner(lot, owner).copied().collect();
     let mut changed = false;
     for candidate in generated {
-        if let Some(i) = saved.iter().position(|p| matches_pair(p, &candidate.pair)) {
+        let same = |p: &PortalCost| match marks.unmoved {
+            true => same_place(p, &candidate.pair),
+            false => matches_pair(p, &candidate.pair),
+        };
+        if let Some(i) = saved.iter().position(same) {
             saved.remove(i);
             continue;
         }
@@ -442,7 +447,7 @@ pub(super) fn apply(
         }
         reader.portal_edits.destroy_handle(handle);
     }
-    if marks.surplus {
+    if marks.unmoved {
         return Ok(changed);
     }
     for pair in saved {
@@ -455,9 +460,13 @@ pub(super) fn apply(
 }
 
 pub(super) fn matches_pair(left: &PortalCost, right: &PortalCost) -> bool {
-    let close = |a: End, b: End| {
-        a.level == b.level && (a.x - b.x).abs() < 0.005 && (a.z - b.z).abs() < 0.005
-    };
+    let levels = |p: &PortalCost| [p.start.level, p.end.level];
+    levels(left) == levels(right) && same_place(left, right)
+}
+
+/// Matches on any level.
+fn same_place(left: &PortalCost, right: &PortalCost) -> bool {
+    let close = |a: End, b: End| (a.x - b.x).abs() < 0.005 && (a.z - b.z).abs() < 0.005;
     left.owner == right.owner && close(left.start, right.start) && close(left.end, right.end)
 }
 
@@ -504,6 +513,9 @@ mod tests {
         b.cost = 19.;
         b.start.x += 0.004;
         assert!(matches_pair(&a, &b));
+        b.start.level = 1;
+        assert!(!matches_pair(&a, &b) && same_place(&a, &b));
+        b.start.level = 0;
         std::mem::swap(&mut b.start, &mut b.end);
         assert!(!matches_pair(&a, &b));
     }

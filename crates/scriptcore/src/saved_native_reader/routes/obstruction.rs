@@ -161,6 +161,22 @@ fn obstruction(
     })
 }
 
+/// Ask about the floors of the lots. The portal tables stay as saved, so no
+/// edit is replayed.
+pub(super) fn query_lots<T>(
+    reader: &Reader,
+    check: impl FnOnce(&SavedSearchWorld<'_>) -> Result<T, Unsupported>,
+) -> Result<T, Unsupported> {
+    let package = crate::save_resource_scope::active_package()
+        .ok()
+        .flatten()
+        .ok_or(Unsupported)?;
+    let ground = |x, z| ground_height(reader, &package, x, z);
+    let cache = &reader.routes.cache;
+    let world = SavedSearchWorld::for_lot_queries(reader, &package, cache, &ground);
+    check(&world.ok_or(Unsupported)?)
+}
+
 pub(in crate::saved_native_reader) fn query_world<T>(
     reader: &Reader,
     filter: RouteFilter,

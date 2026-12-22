@@ -133,6 +133,8 @@ pub(crate) struct SavedWorldRouting {
     /// What was refused to an owner without ending the session. Each is
     /// named in the log once.
     refused: HashSet<(&'static str, u64)>,
+    #[cfg(native_stubs)]
+    pub(crate) doors: crate::saved_native_reader::Doors,
     /// Owners whose footprint flags differ from those their saved shapes were built from.
     stale_shapes: Tracked<HashSet<u64>>,
     /// Stale owners known to have left the place of their shapes.
@@ -850,6 +852,11 @@ impl SavedWorldRouting {
         &self.refused
     }
 
+    #[cfg(test)]
+    pub(crate) fn portal_count(&self, lot: u64) -> usize {
+        self.portals.get(&lot).map_or(0, Vec::len)
+    }
+
     /// Lots and owners of all passages.
     #[cfg(test)]
     pub(crate) fn portal_owners(&self) -> std::collections::BTreeSet<(u64, u64)> {
@@ -1122,6 +1129,8 @@ impl SavedWorldRouting {
             footings,
             removed_owners: Tracked::default(),
             refused: HashSet::new(),
+            #[cfg(native_stubs)]
+            doors: Default::default(),
             #[cfg(native_stubs)]
             scripted: Default::default(),
             waiting: HashSet::new(),
