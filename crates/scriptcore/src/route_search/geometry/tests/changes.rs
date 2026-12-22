@@ -93,6 +93,48 @@ fn insertion_keeps_the_partial_masks_of_a_saved_metre() {
 }
 
 #[test]
+fn four_equal_partial_leaves_merge_into_their_own_quarters() {
+    let mut f = Fixture::default();
+    let floor = f.shape(7, 10, 0, 1.0, 0);
+    let wall = f.shape(3, 5, 9, 1.0, 0);
+    let object = f.shape(3, 5, 8, 1.0, 0);
+    for quarter in [0b1000, 0b0001] {
+        f.branch(quarter);
+    }
+    f.branch(0b1111);
+    // Every metre has a wall over its first quarter and one removed object.
+    for _ in 0..4 {
+        f.leaf(
+            0x00ff_ff00,
+            &[
+                (floor, u64::MAX),
+                (wall, 0x0303_0303_0303_0303),
+                (object, u64::MAX),
+            ],
+        );
+    }
+    let mut g = f.geometry();
+    g.update(
+        &[103].into(),
+        &Default::default(),
+        &Default::default(),
+        &Default::default(),
+    );
+    let cache = PortalCheckCache::default();
+    let cell = |x: f32, z: f32| {
+        let cell = g.cell(at(1.0 + x, 1.0 + z), &cache).unwrap().unwrap();
+        (cell.class, cell.size)
+    };
+    assert_eq!([cell(0.1, 0.1), cell(0.4, 0.1)], [(9, 0.25), (0, 0.25)]);
+    assert_eq!(cell(0.6, 0.6), (0, 0.5));
+    // Only the first quarter decides which squares count as homogeneous, so
+    // one cell speaks for each of the other three.
+    for (x, z) in [(1.6, 0.1), (0.6, 1.6), (1.6, 1.6)] {
+        assert_eq!(cell(x, z), (9, 1.0));
+    }
+}
+
+#[test]
 fn relocating_an_exit_replaces_the_saved_mask_without_marking_a_tunnel() {
     let mut fixture = Fixture::default();
     let saved = fixture.shape(3, 18, 0, 1.0, 0xA00);

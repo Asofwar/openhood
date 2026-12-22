@@ -25,6 +25,16 @@ fn homogeneous(mask: u64) -> u32 {
     header
 }
 
+/// The mask at half the resolution, in the first quarter of a leaf. A cell
+/// is set when any of the four it replaces was.
+fn halved(mask: u64) -> u64 {
+    (0..16)
+        .filter(|cell| mask & (0x0303 << (2 * (cell % 4) + 16 * (cell / 4))) != 0)
+        .fold(0, |quarter, cell| {
+            quarter | 1 << (cell % 4 + 8 * (cell / 4))
+        })
+}
+
 pub(super) fn group(contours: Vec<Vec<[f32; 2]>>) -> ShapeGroup {
     ShapeGroup::new(contours)
 }
@@ -209,18 +219,20 @@ impl Level {
                 if children == [0; 4] {
                     return Change::Empty;
                 }
-                self.nodes[node] = self.merged(children).unwrap_or(Node::Branch(children));
+                self.nodes[node] = self.merge(children).unwrap_or(Node::Branch(children));
                 Change::Modified
             }
         }
     }
 
-    fn merged(&self, children: [u32; 4]) -> Option<Node> {
+    /// Join four leaves with equal entries. The first quarter alone settles
+    /// which squares of the joined leaf count as homogeneous.
+    fn merge(&mut self, children: [u32; 4]) -> Option<Node> {
         if children.contains(&0) {
             return None;
         }
         let first = &self.nodes[children[0] as usize];
-        let Node::Leaf { range, .. } = first else {
+        let Node::Leaf { range, .. } = first.clone() else {
             return None;
         };
         for i in children {
@@ -237,6 +249,20 @@ impl Level {
                 return None;
             }
         }
-        Some(first.clone())
+        let start = self.masks.len();
+        let mut header = HOMOGENEOUS;
+        for index in range {
+            let LevelMaskRef { level_index, mask } = self.masks[index];
+            let quarter = halved(mask);
+            header &= homogeneous(quarter);
+            self.masks.push(LevelMaskRef {
+                level_index,
+                mask: quarter * 0x0000_0011_0000_0011,
+            });
+        }
+        Some(Node::Leaf {
+            header,
+            range: start..self.masks.len(),
+        })
     }
 }
