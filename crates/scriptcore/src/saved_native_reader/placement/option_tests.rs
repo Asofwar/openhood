@@ -555,6 +555,17 @@ fn a_snowman_stands_under_the_open_sky() {
     }
 }
 
+/// The areas of a birthday cake name no ground, so the search for a place on
+/// the floor goes on past every point instead of ending unanswered.
+#[test]
+fn a_cake_has_no_place_on_the_ground() {
+    with_lot(|_| {
+        let cake = on_ground(0, 0.4);
+        assert_eq!(pose_answer(cake, 0, FREE_SPOT), NO);
+        assert_eq!(coded_answer(cake, FREE_SPOT, 0.), (0, Some(vec![0xe9])));
+    });
+}
+
 /// The tile of a door is taken whole, not only the area of the door.
 #[test]
 fn a_child_makes_no_snow_angel_on_the_tile_of_a_door() {

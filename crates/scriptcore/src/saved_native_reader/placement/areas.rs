@@ -161,6 +161,8 @@ pub(super) fn surface_passes(
         && !sector.outside_ring;
     match mask {
         _ if in_sea && sector.sea => Some(true),
+        // No ground at all. Only AllowInSea lets such an object stand.
+        0 if !(in_sea && special) => Some(false),
         // Sea water on a special lot is also read one level up.
         _ if special && (0..=1).contains(&level) => None,
         TERRAIN..=GROUND => Some((mask & TERRAIN != 0 && terrain) || (mask & FLOOR != 0 && floor)),
@@ -171,7 +173,7 @@ pub(super) fn surface_passes(
 
 /// Whether the ground bits of an area's surface have established rules.
 pub(super) fn known_surface(mask: u32) -> bool {
-    matches!(mask & !(OPEN_SKY | CLEAR_TILE), TERRAIN..=GROUND | AIR)
+    mask == 0 || matches!(mask & !(OPEN_SKY | CLEAR_TILE), TERRAIN..=GROUND | AIR)
 }
 
 /// Whether a shown door, gate or entered object other than `owner` has a
@@ -587,7 +589,8 @@ impl OwnAreas {
                     }
                 }
                 Some(false) => {
-                    verdict.fail(None, "area_surface", || {
+                    let code = (area.surface == 0).then_some((0xe9, 0));
+                    verdict.fail(code, "area_surface", || {
                         detail(&format!("tile={tile:?} sector={side} {sector:?}"))
                     });
                     break;
@@ -1710,6 +1713,18 @@ mod tests {
             assert_eq!(surface_passes(mask, 0, true, false, &bare), None);
         }
         assert_eq!(surface_passes(4, 0, false, false, &bare), None);
+    }
+
+    #[test]
+    fn an_area_without_ground_takes_only_the_sea() {
+        let bare = sector();
+        let sea = AreaSector { sea: true, ..bare };
+        for (in_sea, on_sea) in [(false, false), (true, true)] {
+            assert_eq!(surface_passes(0, 0, false, in_sea, &bare), Some(false));
+            assert_eq!(surface_passes(0, 0, false, in_sea, &sea), Some(on_sea));
+        }
+        assert_eq!(surface_passes(0, 0, true, false, &bare), Some(false));
+        assert_eq!(surface_passes(0, 1, true, true, &bare), None);
     }
 
     #[test]
