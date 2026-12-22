@@ -10,7 +10,9 @@ use oh_formats::{lot, objd, rcol, texture, types};
 use oh_render::preview::{PixelLayout, PreparedTexture};
 use oh_vfs::Vfs;
 use oh_world::lot::{AssetKey, Axis, GridRect, LotSpec, MaterialSpec, RoofShape, RoofSpec};
-use oh_world::lot_roof::{Piece, Profiles, RoofShape as SavedShape};
+use oh_world::lot_roof::{
+    current_style_key, missing_style_key, Piece, Profiles, RoofShape as SavedShape,
+};
 
 use super::{
     grid_point,
@@ -687,10 +689,12 @@ impl RoofResources {
     }
 
     fn style(&self, vfs: &Vfs, piece: &lot::RoofPiece) -> Result<objd::RoofStyle> {
-        let key = self
+        let own = self
             .key(piece.shape_ref, types::ROOF_STYLE)
-            .context("missing roof style")?;
-        Ok(objd::parse_roof_style(&read_catalog(vfs, key)?)?)
+            .context("missing roof style");
+        style_or_default(own, |key| {
+            Ok(objd::parse_roof_style(&read_catalog(vfs, key)?)?)
+        })
     }
 
     fn key(&self, ordinal: u16, type_id: u32) -> Option<Tgi> {
@@ -699,6 +703,19 @@ impl RoofResources {
             .copied()
             .filter(|key| key.type_id == type_id)
     }
+}
+
+/// The style of a roof piece with this product key. As in the original, a
+/// piece whose product cannot be found is built from the `Gable` product.
+fn style_or_default(
+    own: Result<Tgi>,
+    read: impl Fn(Tgi) -> Result<objd::RoofStyle>,
+) -> Result<objd::RoofStyle> {
+    own.and_then(|key| read(current_style_key(key)))
+        .or_else(|missing| {
+            read(missing_style_key())
+                .map_err(|error| missing.context(format!("not built, {error:#}")))
+        })
 }
 
 /// The distance mesh stores the original atlas coordinates. Accept a
@@ -1113,6 +1130,42 @@ mod tests {
         assert!(!may_cut(&roof, 0, [[2., 3.], [2., 4.]]));
         assert!(!may_cut(&roof, 1, [[1., 3.], [2., 3.]]));
         assert!(may_cut(&roof, 1, [[0., 0.], [1., 1.]]));
+    }
+
+    #[test]
+    fn a_roof_without_a_product_is_drawn_as_a_gable() {
+        let own = Tgi {
+            type_id: types::ROOF_STYLE,
+            group: 0,
+            instance: 5,
+        };
+        // FNV-64 of the former name, which loading a lot replaces.
+        let former = Tgi {
+            instance: 0x170b_2198_8761_354e,
+            ..own
+        };
+        let tall = current_style_key(former);
+        assert_ne!(tall, former);
+        let kind = |own: Result<Tgi>, installed: &[(Tgi, u32)]| {
+            let read = |key| {
+                let found = installed.iter().find(|(product, _)| *product == key);
+                let &(_, kind) = found.context("not installed")?;
+                Ok(objd::RoofStyle {
+                    kind,
+                    default_pattern: None,
+                    default_floor: None,
+                    default_slope: 0.5,
+                    flags: 0,
+                })
+            };
+            style_or_default(own, read).map(|style| style.kind)
+        };
+        let gable = (missing_style_key(), 1);
+        assert_eq!(kind(Ok(own), &[(own, 5), gable]).unwrap(), 5);
+        assert_eq!(kind(Ok(own), &[gable]).unwrap(), 1);
+        assert_eq!(kind(Err(anyhow::anyhow!("no key")), &[gable]).unwrap(), 1);
+        assert_eq!(kind(Ok(former), &[(tall, 6), gable]).unwrap(), 6);
+        assert!(kind(Ok(own), &[]).is_err());
     }
 
     #[test]
