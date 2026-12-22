@@ -39,16 +39,13 @@ pub(crate) struct UpperEdge {
     pub product: Tgi,
 }
 
-/// The lot's key table and roof pieces, which tell the walls a roof may cut. Without
-/// either of them no wall is cut; [`read`] reports the damage.
+/// The lot's key table and roof pieces, which tell the walls a roof may cut. Either is
+/// empty when it cannot be read; [`read`] reports the damage.
 pub(super) fn cutting(package: &Package, key: Tgi) -> (BTreeMap<u16, Tgi>, Vec<lot::RoofPiece>) {
     let read = |kind| resource(package, lot::companion_key(key, kind));
     let keys = read(types::LOT_KEYS).and_then(|bytes| Ok(lot::parse_key_table(&bytes)?.keys));
     let roofs = read(types::LOT_ROOF).and_then(|bytes| Ok(lot::parse_roof(&bytes)?.pieces));
-    match (keys, roofs) {
-        (Ok(keys), Ok(roofs)) => (keys, roofs),
-        _ => Default::default(),
-    }
+    (keys.unwrap_or_default(), roofs.unwrap_or_default())
 }
 
 /// Whether a wall lies under `roof`. The corners of a diagonal roof do not span its
