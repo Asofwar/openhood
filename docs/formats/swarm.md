@@ -206,7 +206,13 @@ particle owns a running child visual.
   gates each authored record individually, including repeated pairs of
   walls and floors. A hit restores the previous position and applies
   bounce and slide to the updated velocity. A lethal contact preserves
-  the surface index for the corresponding death visual.
+  the surface index for the corresponding death visual. TS3W runs one
+  contact loop for every kind of surface: a death probability between 0 and
+  1 draws a random number per contact, and the death visual starts no
+  matter which surface killed the particle.
+- **Snow.** Surface `0xD567204E` never hits. When one of its flags `0x0E` is
+  set, a birth gets the height of the ground below it: lot floor, bridge or
+  terrain, plus the snow depth, plus the first number of its first point.
 - **Planes.** Surface `0x8E88FAB0` is a quad given by a corner and two
   edges. On the emitter's first update the corners go
   through the component placement as particles are born, and the normal
@@ -215,12 +221,12 @@ particle owns a running child visual.
   moving from the previous position touches the plane inside the quad.
   A sphere that already overlaps the plane from the front
   is pushed back to touching it. The sphere's radius is the surface radius
-  times the owner's world scale and the particle's drawn size.
+  times the scale of the houseboat, if any, and the particle's drawn size.
   The inside test takes the sphere's touching point, drops the normal's
   largest axis and counts edge crossings. A hit particle
   stops with its centre where the sphere touches. Death
   probability 1 then kills it, and the surface's death visual starts at
-  that point under the owner's pose. TS3W hands the visual
+  that point in the world. TS3W hands the visual
   to the world, so OpenHood keeps it with the emitter until it finishes
   and ends it only on a hard stop. Otherwise the normal
   part of its velocity is reversed and scaled by the bounce, and the
@@ -234,7 +240,7 @@ particle owns a running child visual.
   when the emitter is off a lot. Surfaces run in authored order within each
   substep. The next surface sees the previous contact position. A lethal
   contact ends the substep and starts the death visual of that surface at
-  the centre of the sphere in the owner's frame. This is independent of
+  the centre of the sphere in the world. This is independent of
   the metaparticle's own death component. A bounce, expiry or hard stop
   cannot start the surface death visual. The impact can keep drawing
   after the flying child stops.
@@ -257,8 +263,19 @@ at the first element.
 ## Particle emitters
 
 In TS3W 1.67.2, a kind 1 command runs a particle emitter.
-Particles live in the Swarm basis of the effect after the command's own
-placement, and the owner's pose maps them to the world when they are drawn.
+The owner's pose and the command's placement give the emitter its place in
+the world. A particle takes its start position and velocity from there and
+then lives in the world: it does not follow the owner. Only a particle that
+follows a path (physics type 2) is placed anew from the emitter in every
+update, so it goes with the owner. Births share out the
+way that the emitter went since the last update, unless it moved by more
+than one unit, as in a teleport. Wind, gravity and the directional force of
+the row act along the world axes. An attractor goes with the emitter.
+Metaparticles, the particles of the visuals they carry, and trails stay in
+the world too, but metaparticle births are not spread along the way. The
+only exception in TS3W is an effect that belongs to a houseboat: its
+particles live in the basis of the boat. OpenHood does not have that basis
+yet. The data have no flag for local coordinates.
 
 - **Start.** Script starts pass a zero argument, so an emitter
   never prerolls. Start clears the cycle phase, the emission credit and the
@@ -328,10 +345,10 @@ placement, and the owner's pose maps them to the world when they are drawn.
   `birch_leaf` texture (DDS `290777A5194EC6FC`). A sprite whose draw mode
   uses a material draws the material's diffuse map. A model particle always
   keeps its model key, and a model missing from the resources draws nothing.
-- **Not reproduced.** OpenHood rejects rows with world gravity or wind,
-  surfaces other than the two building-level colliders and planes, death
-  probabilities between 0 and 1, hit effects, floor death effects, loop
-  boxes, terrain maps,
+- **Not reproduced.** OpenHood leaves out the rows of a visual (and plays
+  the others) that have world gravity or wind,
+  surfaces other than the two building-level colliders, planes and snow, hit
+  effects, loop boxes, terrain maps,
   and the placement selection and time-scale modifiers. Placement flag 8 has
   no known effect on the emitter and is accepted.
 

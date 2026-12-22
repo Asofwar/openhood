@@ -1,9 +1,8 @@
 //! Kind 1 Swarm components: particle emitters that draw sprites or models.
 //!
 //! `docs/formats/swarm.md` describes the TS3W 1.67.2 particle component.
-//! Particles live in the Swarm basis of the owning effect, after the
-//! component's own placement has been applied, and are drawn through the
-//! owner's pose.
+//! Particles take their start from the owner's pose and the component's
+//! placement, and then live in the world, in the Swarm basis.
 
 // Vector updates index several three-component arrays in step.
 #![allow(clippy::needless_range_loop)]
@@ -21,12 +20,15 @@ use oh_world::particles::{ParticleDrawable, ParticlePose, ParticleRandom};
 
 use oh_audio::ObjectSounds;
 
-use super::graph::{resolve, Host, View};
+use super::graph::{resolve_ownerless, Host, View};
 use super::meta::{
     box_sample, child_pose, ellipsoid, fast_atan2, rotate, sample, sample_color, split, torus,
     transform_point, velocity_frame, Child, Frame, Walk,
 };
-use super::surface::{supported_storey, Surfaces, PLANE_SURFACE, SURFACE_COLLIDES};
+use super::surface::{
+    place_on_ground, report_groundless, supported_snow, supported_storey, Surfaces, PLANE_SURFACE,
+    SURFACE_COLLIDES,
+};
 
 /// Detailed motion integrates in steps of at most a hundredth of a second.
 const STEP: f32 = 0.01;
@@ -134,16 +136,13 @@ pub(super) fn validate(e: &ParticleRecord, placement: &ComponentPlacement) -> Re
     );
     if e.flags & SURFACES != 0 {
         for surface in &env.surfaces {
-            let floor = supported_storey(surface) && surface.death_effect.is_empty();
-            // A plane hit always kills at probability 1 and never at probability 0.
-            // Intermediate probabilities require a draw from the global generator.
             let plane = surface.id == PLANE_SURFACE
                 && surface.flags == SURFACE_COLLIDES
                 && surface.points.len() == 3
-                && surface.collision_radius >= 0.
-                && (surface.death_probability == 0. || surface.death_probability == 1.);
+                && surface.collision_radius >= 0.;
             ensure!(
-                (floor || plane) && surface.hit_effect.is_empty(),
+                (supported_storey(surface) || supported_snow(surface) || plane)
+                    && surface.hit_effect.is_empty(),
                 "unsupported particle surface {:#x}",
                 surface.id
             );
@@ -229,6 +228,34 @@ pub(super) struct Emitter {
     linked: bool,
 }
 
+/// When the last particle of the row is dead at the latest, or `None` if only
+/// a stop ends it.
+pub(super) fn lifespan(e: &ParticleRecord) -> Option<f32> {
+    let endless = e.flags & (MAINTAIN | CLAMP_TO_CYCLE) != 0
+        || e.flags & (BURST | HOLD_LAST_CYCLE) == HOLD_LAST_CYCLE;
+    if endless {
+        return None;
+    }
+    let cycles = [e.rate_period, f32::from(e.rate_cycles)];
+    let burst = e.flags & BURST != 0;
+    emission_span(cycles, burst, e.emit_delay, e.emit_retrigger, e.lifetime)
+}
+
+/// The latest death of a component with `cycles` (their period and number). A
+/// burst fires as its cycle begins and stops with the last one.
+pub(super) fn emission_span(
+    [period, cycles]: [f32; 2],
+    burst: bool,
+    delay: [f32; 2],
+    retrigger: [f32; 2],
+    lifetime: [f32; 2],
+) -> Option<f32> {
+    let pause = if retrigger[0] >= 0. { retrigger[1] } else { 0. };
+    let first = if delay[0] >= 0. { delay[1] } else { pause };
+    let periods = if burst { cycles - 1. } else { cycles };
+    (cycles > 0.).then(|| first + periods * period + (cycles - 1.) * pause + lifetime[1])
+}
+
 impl Emitter {
     pub(super) fn new(
         effect: Arc<ParticleEffect>,
@@ -245,7 +272,7 @@ impl Emitter {
             .environment
             .surfaces
             .iter()
-            .map(|surface| resolve(host, &surface.death_effect))
+            .map(|surface| resolve_ownerless(host, &surface.death_effect))
             .collect::<Result<_>>()?;
         Ok(Self {
             scales: [
@@ -289,8 +316,8 @@ impl Emitter {
     }
 
     /// Hands this emitter's finished particles to the next one in its chain.
-    pub(super) fn set_linked(&mut self) {
-        self.linked = true;
+    pub(super) fn set_linked(&mut self, linked: bool) {
+        self.linked = linked;
     }
 
     fn desc(&self) -> &ParticleRecord {
@@ -442,7 +469,7 @@ impl Emitter {
                 .environment
                 .surfaces
                 .iter()
-                .map(|s| resolve(host, &s.death_effect))
+                .map(|s| resolve_ownerless(host, &s.death_effect))
                 .collect::<Result<_>>()?;
             self.surfaces = None;
             self.index = index;
@@ -540,7 +567,7 @@ impl Emitter {
             }
         }
         if !self.stopping {
-            self.emit_for(dt, origin, previous, frame, view, rng)?;
+            self.emit_for(dt, [previous, origin], frame, view, rng, host)?;
         }
         if self.particles.is_empty() && self.stopping {
             self.active = false;
@@ -565,11 +592,11 @@ impl Emitter {
     fn emit_for(
         &mut self,
         dt: f32,
-        origin: [f32; 3],
-        previous: [f32; 3],
+        way: [[f32; 3]; 2],
         frame: &Frame,
         view: View,
         rng: &mut ParticleRandom,
+        host: &dyn Host,
     ) -> Result<()> {
         let flags = self.desc().flags;
         let preroll = self.desc().preroll;
@@ -585,11 +612,11 @@ impl Emitter {
             time = preroll - 0.01;
         }
         if flags & MAINTAIN != 0 {
-            self.maintain(time, frame, view, rng)
+            self.maintain(time, frame, view, rng, host)
         } else if flags & BURST != 0 {
-            self.burst(time, frame, view, rng)
+            self.burst(time, frame, view, rng, host)
         } else {
-            self.continuous(time, origin, previous, frame, view, rng)
+            self.continuous(time, way, frame, view, rng, host)
         }
     }
 
@@ -687,10 +714,19 @@ impl Emitter {
         frame: &Frame,
         view: View,
         rng: &mut ParticleRandom,
+        host: &dyn Host,
     ) -> Result<()> {
         let mut particle = self.spawn(frame, view, rng)?;
         for (p, s) in particle.position.iter_mut().zip(shift) {
             *p -= s;
+        }
+        let e = self.desc();
+        if e.flags & SURFACES != 0 {
+            let surfaces = &e.environment.surfaces;
+            if let Err(error) = place_on_ground(surfaces, frame, &mut particle.position, host) {
+                report_groundless(&error);
+                return Ok(());
+            }
         }
         self.particles.push(particle);
         let index = self.particles.len() - 1;
@@ -705,11 +741,11 @@ impl Emitter {
     fn continuous(
         &mut self,
         mut remaining: f32,
-        origin: [f32; 3],
-        previous: [f32; 3],
+        [previous, origin]: [[f32; 3]; 2],
         frame: &Frame,
         view: View,
         rng: &mut ParticleRandom,
+        host: &dyn Host,
     ) -> Result<()> {
         let effect = self.effect.clone();
         let e = &effect.emitters[self.index];
@@ -761,7 +797,7 @@ impl Emitter {
                     } else {
                         [0.; 3]
                     };
-                    self.birth(age, shift, frame, view, rng)?;
+                    self.birth(age, shift, frame, view, rng, host)?;
                     age -= spacing;
                 }
             }
@@ -784,6 +820,7 @@ impl Emitter {
         frame: &Frame,
         view: View,
         rng: &mut ParticleRandom,
+        host: &dyn Host,
     ) -> Result<()> {
         let effect = self.effect.clone();
         let e = &effect.emitters[self.index];
@@ -801,7 +838,7 @@ impl Emitter {
             let age = ((self.phase - f64::from(self.cycle)) * period) as f32;
             if e.lifetime[1] * self.controls.life > age {
                 for _ in 0..count {
-                    self.birth(age, [0.; 3], frame, view, rng)?;
+                    self.birth(age, [0.; 3], frame, view, rng, host)?;
                 }
             }
             self.cycle += 1;
@@ -830,6 +867,7 @@ impl Emitter {
         frame: &Frame,
         view: View,
         rng: &mut ParticleRandom,
+        host: &dyn Host,
     ) -> Result<()> {
         let (period, rate) = (self.desc().rate_period, self.desc().rate[0]);
         self.phase += f64::from(dt) / f64::from(period);
@@ -838,7 +876,7 @@ impl Emitter {
         }
         let wanted = (rate * self.emit).ceil() as i64 - self.particles.len() as i64;
         for _ in 0..wanted.max(0) {
-            self.birth(dt, [0.; 3], frame, view, rng)?;
+            self.birth(dt, [0.; 3], frame, view, rng, host)?;
         }
         Ok(())
     }
@@ -1042,7 +1080,7 @@ pub(super) struct Plane {
     offset: f32,
     corners: [[f32; 3]; 4],
     axis: usize,
-    /// The authored radius times the owner's world scale (`+0x110`).
+    /// The authored radius times the scale of the frame (`+0x110`).
     radius: f32,
 }
 
@@ -1166,7 +1204,7 @@ fn detailed(
         return Ok(false);
     }
     // Without its own origin the attractor is compared with the particle
-    // offset by the owner's world position.
+    // offset by the world position of the frame.
     let owner = if e.flags & ATTRACTOR_ORIGIN == 0 {
         let t = frame.pose.map(|row| row[3]);
         [-t[0], t[2], t[1]]
@@ -1543,7 +1581,7 @@ fn axis_angle(a: [f32; 3], angle: f32) -> [[f32; 3]; 3] {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::graph::tests::TestHost;
     use super::super::graph::{Graph, IDENTITY};
     use super::super::meta::tests::{effect_with, placement};
@@ -1555,7 +1593,7 @@ mod tests {
     };
 
     /// A still sprite row: no forces, motion or variation.
-    fn row(flags: u32) -> ParticleRecord {
+    pub(in super::super) fn row(flags: u32) -> ParticleRecord {
         ParticleRecord {
             emitter: ParticleEmitter {
                 flags,
@@ -1746,6 +1784,93 @@ mod tests {
         assert_eq!(e.particles[0].lifetime, 20.);
         assert_eq!(e.particles[0].color, [0., 1., 0.]);
         assert_eq!(e.particles[0].position, [3., 4., 5.]);
+        Ok(())
+    }
+
+    /// A visual with one emitter that never stops.
+    pub(in super::super) fn visual(row: ParticleRecord) -> Arc<LoadedParticleEffect> {
+        let mut effect = effect_with(Vec::new(), Vec::new());
+        effect.emitters = vec![row];
+        effect.commands = vec![VisualCommand {
+            placement: ComponentPlacement {
+                lod: [1, 2],
+                options: [1, 3],
+                ..placement()
+            },
+            target: CommandTarget::Particle(0),
+        }];
+        Arc::new(LoadedParticleEffect {
+            effect: Arc::new(effect),
+            textures: Default::default(),
+        })
+    }
+
+    /// Where the sprites are after each frame of an owner that takes `poses`.
+    fn follow(row: ParticleRecord, dt: f32, poses: &[ParticlePose]) -> Result<Vec<Vec<[f32; 3]>>> {
+        let (mut rng, mut mixer) = (ParticleRandom::new(1), ObjectSounds::default());
+        let mut host = TestHost::default();
+        let mut graph = Graph::new(visual(row), &mut host)?;
+        graph.start(&mut mixer, Some(poses[0]), &mut rng)?;
+        poses
+            .iter()
+            .map(|&pose| {
+                graph.advance(dt, pose, VIEW, &mut rng, &mut mixer, &mut host)?;
+                let mut out = Vec::new();
+                graph.visit([1.; 4], &mut |_, p| out.push(p.position));
+                Ok(out)
+            })
+            .collect()
+    }
+
+    fn at(x: f32) -> ParticlePose {
+        let mut pose = IDENTITY;
+        pose[0][3] = x;
+        pose
+    }
+
+    #[test]
+    fn born_particles_stay_in_the_world_while_their_owner_moves() -> Result<()> {
+        let mut r = row(0);
+        r.emitter.rate = vec![20.];
+        let walk: Vec<_> = (0..=10).map(|i| at(i as f32 * 0.5)).collect();
+        let frames = follow(r, 0.1, &walk)?;
+        for pair in frames.windows(2) {
+            assert_eq!(pair[0], pair[1][..pair[0].len()]);
+        }
+        let last = &frames[10];
+        assert!(last.len() >= 20, "{}", last.len());
+        // Births share out the way of the owner within the frame.
+        for pair in last[3..].windows(2) {
+            assert!((pair[1][0] - pair[0][0] - 0.25).abs() < 0.01, "{last:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn no_particles_are_born_on_the_way_of_a_teleported_owner() -> Result<()> {
+        let mut r = row(0);
+        r.emitter.rate = vec![20.];
+        let frames = follow(r, 0.1, &[at(0.), at(0.), at(50.), at(50.)])?;
+        let last = &frames[3];
+        assert!(last.iter().any(|p| p[0] == 0.) && last.iter().any(|p| p[0] == 50.));
+        assert!(last.iter().all(|p| p[0] == 0. || p[0] == 50.), "{last:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_force_acts_in_the_world_and_a_direction_turns_with_the_owner() -> Result<()> {
+        // Half a turn about the X axis: the owner is upside down.
+        let mut pose = IDENTITY;
+        (pose[1][1], pose[2][2]) = (-1., -1.);
+        let mut r = row(0);
+        r.emitter.directional_force = [0., 0., 1.];
+        let last = follow(r, 0.1, &[pose; 10])?.pop().unwrap_or_default();
+        assert!(last[0][1] > 0.1, "{last:?}");
+        let mut r = row(0);
+        r.emitter.emit_direction = [[0., 0., 1.]; 2];
+        r.emitter.emit_speed = [1.; 2];
+        let last = follow(r, 0.1, &[pose; 10])?.pop().unwrap_or_default();
+        assert!(last[0][1] < -0.1, "{last:?}");
         Ok(())
     }
 
@@ -2021,6 +2146,86 @@ mod tests {
         Ok(())
     }
 
+    /// Its neighbours in the chain are no longer linked across the gap.
+    #[test]
+    fn a_broken_link_is_left_out_of_its_chain() -> Result<()> {
+        let (mut graph, mut host) = broken_chain(1)?;
+        assert!(!graph.gaps.stuck);
+        let (mut rng, mut mixer) = (ParticleRandom::new(1), ObjectSounds::default());
+        graph.start(&mut mixer, Some(IDENTITY), &mut rng)?;
+        // The first two would release the last one after 0.2 and 10 seconds, and
+        // what it received then would live for 10 more.
+        let mut live = Vec::new();
+        for _ in 0..210 {
+            graph.advance(0.1, IDENTITY, VIEW, &mut rng, &mut mixer, &mut host)?;
+            live.push(graph.is_live());
+        }
+        assert!(live[199] && !live[204], "{live:?}");
+
+        let (mut graph, mut host) = broken_chain(0)?;
+        let reason = graph.gaps.missing_end().unwrap();
+        assert!(reason.contains("Swarm particle emitter 1"), "{reason}");
+        graph.start(&mut mixer, Some(IDENTITY), &mut rng)?;
+        for _ in 0..200 {
+            graph.advance(0.1, IDENTITY, VIEW, &mut rng, &mut mixer, &mut host)?;
+        }
+        assert!(graph.is_live(), "only a stop releases it");
+        graph.stop(false, &mut mixer);
+        for _ in 0..3 {
+            graph.advance(0.1, IDENTITY, VIEW, &mut rng, &mut mixer, &mut host)?;
+        }
+        assert!(!graph.is_live());
+        Ok(())
+    }
+
+    /// Three linked emitters. The middle one cannot be reproduced, the last
+    /// one only continues what it is given.
+    fn broken_chain(cycles: u16) -> Result<(Graph, TestHost)> {
+        let mut first = row(BURST);
+        (
+            first.emitter.lifetime,
+            first.emitter.rate,
+            first.emitter.rate_cycles,
+        ) = ([0.2; 2], vec![2.], cycles);
+        let mut heavy = row(MAINTAIN);
+        heavy.emitter.gravity = 1.;
+        let mut last = row(MAINTAIN);
+        last.emitter.rate = vec![0.];
+        let mut effect = effect_with(Vec::new(), Vec::new());
+        effect.emitters = vec![first, heavy, last];
+        let command = |target, flags| VisualCommand {
+            placement: ComponentPlacement {
+                flags,
+                lod: [1, 2],
+                options: [1, 3],
+                ..placement()
+            },
+            target: CommandTarget::Particle(target),
+        };
+        effect.commands = vec![
+            command(0, LINK),
+            command(1, LINK),
+            command(2, LINK | LINK_END),
+        ];
+        let source = Arc::new(LoadedParticleEffect {
+            effect: Arc::new(effect),
+            textures: Default::default(),
+        });
+        let mut host = TestHost::default();
+        let mut graph = Graph::new(source, &mut host)?;
+        let (mut rng, mut mixer) = (ParticleRandom::new(1), ObjectSounds::default());
+        graph.start(&mut mixer, Some(IDENTITY), &mut rng)?;
+        let mut counts = Vec::new();
+        for _ in 0..3 {
+            graph.advance(0.1, IDENTITY, VIEW, &mut rng, &mut mixer, &mut host)?;
+            counts.push(graph.particle_counts());
+        }
+        assert_eq!(counts, [vec![2, 0], vec![0, 0], vec![0, 0]]);
+        assert_eq!(graph.gaps.end.is_none(), cycles > 0);
+        graph.stop(true, &mut mixer);
+        Ok((graph, host))
+    }
+
     #[test]
     fn unreproduced_features_are_rejected() {
         let mut surfaced = row(SURFACES);
@@ -2041,6 +2246,69 @@ mod tests {
         heavy.emitter.gravity = 1.;
         assert!(emitter(heavy).is_err());
         assert!(emitter(row(1 << 26)).is_err());
+    }
+
+    pub(in super::super) fn snow(flags: u32, lift: Option<f32>) -> Surface {
+        Surface {
+            flags,
+            id: super::super::surface::SNOW_SURFACE,
+            bounce: 1.,
+            slide: 1.,
+            collision_radius: 0.,
+            death_probability: 1.,
+            pin_offset: 0.,
+            hit_effect: String::new(),
+            death_effect: String::new(),
+            points: lift.map(|lift| [lift, 0., 0.]).into_iter().collect(),
+        }
+    }
+
+    /// Only the birth is on the ground: later the particle moves as usual.
+    #[test]
+    fn a_snow_surface_puts_a_newborn_particle_on_the_ground_below_it() -> Result<()> {
+        // Two metres along world X, a metre up, three along world Z.
+        let owner = [[1., 0., 0., 2.], [0., 1., 0., 1.], [0., 0., 1., 3.]];
+        let heights = |surface: Surface, ground| -> Result<Vec<f32>> {
+            let mut row = row(SURFACES | BURST);
+            (row.emitter.rate, row.emitter.rate_cycles) = (vec![1.], 1);
+            row.emitter.emit_direction = [[0., 0., 1.]; 2];
+            row.emitter.emit_speed = [1.; 2];
+            row.emitter.lifetime = [10.; 2];
+            row.environment.surfaces = vec![surface];
+            let mut host = TestHost::default();
+            host.ground = ground;
+            let mut graph = Graph::new(visual(row), &mut host)?;
+            let (mut rng, mut mixer) = (ParticleRandom::new(1), ObjectSounds::default());
+            graph.start(&mut mixer, Some(owner), &mut rng)?;
+            let mut heights = Vec::new();
+            for _ in 0..2 {
+                graph.advance(0.25, owner, VIEW, &mut rng, &mut mixer, &mut host)?;
+                graph.visit([1.; 4], &mut |_, d| heights.push(d.position[1]));
+            }
+            Ok(heights)
+        };
+        // 10 + 0.5 * 2 + 0.25 * 3 on the ground.
+        let slope = Some([10., 0.5, 0.25]);
+        let near = |found: Vec<f32>, wanted: [f32; 2]| {
+            let close = found.iter().zip(wanted).all(|(a, b)| (a - b).abs() < 1e-4);
+            assert!(found.len() == 2 && close, "{found:?} {wanted:?}");
+        };
+        near(heights(snow(2, Some(0.125)), slope)?, [12.125, 12.375]);
+        near(heights(snow(2, None), slope)?, [12., 12.25]);
+        // Without a placing flag nobody asks for the ground.
+        near(
+            heights(snow(SURFACE_COLLIDES, Some(5.)), None)?,
+            [1.25, 1.5],
+        );
+        // Without a known ground the particle is not born.
+        assert!(heights(snow(2, None), None)?.is_empty());
+        assert!(emitter({
+            let mut row = row(SURFACES);
+            row.environment.surfaces = vec![snow(16, None)];
+            row
+        })
+        .is_err());
+        Ok(())
     }
 
     #[test]
@@ -2215,7 +2483,31 @@ mod tests {
     }
 
     #[test]
-    fn a_plane_death_visual_starts_where_the_particle_died_and_lingers() -> Result<()> {
+    fn a_death_visual_starts_where_any_surface_killed_the_particle_and_lingers() -> Result<()> {
+        let storey = Surface {
+            id: LEVEL_FLOOR_SURFACE,
+            points: vec![[0.5; 3]],
+            ..lid(1.)
+        };
+        let mut indoors = FRAME;
+        for (row, at) in indoors.pose.iter_mut().zip([0.25, 5., 0.1]) {
+            row[3] = at;
+        }
+        // The storey test puts the particle back to where the substep began.
+        for (surface, frame, heights) in [
+            (lid(1.), FRAME, 0.499..0.501),
+            (storey, indoors, 0.4..0.501),
+        ] {
+            death_visual(surface, &frame, heights)?;
+        }
+        Ok(())
+    }
+
+    fn death_visual(
+        mut surface: Surface,
+        frame: &Frame,
+        heights: std::ops::Range<f32>,
+    ) -> Result<()> {
         // The splash visual holds one emitter whose particles live 10 s.
         let mut splash = effect_with(Vec::new(), Vec::new());
         splash.emitters = vec![row(0)];
@@ -2228,6 +2520,7 @@ mod tests {
             target: CommandTarget::Particle(0),
         }];
         let mut host = TestHost::default();
+        host.lot = Some(Arc::new(super::super::surface::tests::building()?));
         host.effects.insert(
             "splash".into(),
             Arc::new(LoadedParticleEffect {
@@ -2240,20 +2533,21 @@ mod tests {
         r.emitter.physics_type = 1;
         r.emitter.emit_direction = [[0., 0., 1.]; 2];
         r.emitter.emit_speed = [1.; 2];
-        let mut surface = lid(1.);
         surface.death_effect = "splash".into();
         r.environment.surfaces = vec![surface];
         let mut e = Emitter::new(effect(vec![r]), 0, &placement(), &mut host)?;
         let (mut rng, mut mixer) = (ParticleRandom::new(1), ObjectSounds::default());
         e.start(&mut rng);
         for _ in 0..8 {
-            e.advance(0.1, &FRAME, VIEW, &mut rng, &mut mixer, &mut host)?;
+            e.advance(0.1, frame, VIEW, &mut rng, &mut mixer, &mut host)?;
         }
         assert!(e.particles.is_empty());
         assert_eq!(e.lingering.len(), 1);
         let at = e.lingering[0].pose.map(|row| row[3]);
         // The Swarm up axis is the world Y axis.
-        assert!((at[1] - 0.5).abs() < 1e-6 && at[0].abs() < 1e-6, "{at:?}");
+        let origin = frame.pose.map(|row| row[3]);
+        assert!(heights.contains(&(at[1] - origin[1])), "{at:?}");
+        assert!((at[0] - origin[0]).abs() < 1e-6, "{at:?}");
         assert!(e.is_active());
         e.stop(true);
         e.stop_lingering(&mut mixer);

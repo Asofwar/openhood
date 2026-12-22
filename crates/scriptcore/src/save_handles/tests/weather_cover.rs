@@ -54,6 +54,10 @@ fn lot(pieces: &[Piece], floors: &[u32]) -> PuddleLot {
     }
     writer.add(key(types::LOT_KEYS, ID), &keys, false).unwrap();
     writer.add(key(types::LOT_ROOF, ID), &roof, false).unwrap();
+    // An installed game has the gable product. An unreadable one hides it.
+    writer
+        .add(key(types::ROOF_STYLE, GABLE), &[0], false)
+        .unwrap();
     let package = Package::from_bytes(writer.finish().unwrap()).unwrap();
 
     let cells = (SIDE * SIDE) as usize;
@@ -222,10 +226,10 @@ fn each_roof_failure_of_a_lot_is_named_once() {
                 Some(bad) if entry.tgi.type_id == types::LOT_ROOF => bad,
                 _ => &bytes,
             };
-            let tgi = Tgi {
-                instance: id,
-                ..entry.tgi
-            };
+            let mut tgi = entry.tgi;
+            if tgi.instance == ID {
+                tgi.instance = id;
+            }
             writer.add(tgi, bytes, false).unwrap();
         }
         lot.package = Package::from_bytes(writer.finish().unwrap())

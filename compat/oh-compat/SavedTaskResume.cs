@@ -9,6 +9,24 @@ namespace OpenHood.Compat
     /// <summary>Turns saved task contexts into stacks that continue on their worker.</summary>
     public static class SavedTaskResume
     {
+        // Methods of generic types that a context names. This runtime does not find them by handle alone.
+        private static readonly Dictionary<IntPtr, MethodBase> exported = new Dictionary<IntPtr, MethodBase>();
+
+        internal static RuntimeMethodHandle Export(MethodBase method)
+        {
+            var handle = method.MethodHandle;
+            if (method.DeclaringType != null && method.DeclaringType.IsGenericType)
+                lock (exported)
+                    exported[handle.Value] = method;
+            return handle;
+        }
+
+        /// <summary>Finds the method of a frame for the game's save writer.</summary>
+        public static MethodBase MethodFromHandle(RuntimeMethodHandle handle)
+        {
+            return ResolveMethod(handle, null) ?? MethodBase.GetMethodFromHandle(handle);
+        }
+
         private const string NativeModule = "OpenHoodTaskBridge";
         private const int NoSleep = -1;
         private const int ForceReset = -3;
@@ -328,6 +346,12 @@ namespace OpenHood.Compat
             var handle = (RuntimeMethodHandle)value;
             if (handle.Value == IntPtr.Zero)
                 return null;
+            lock (exported)
+            {
+                MethodBase known;
+                if (exported.TryGetValue(handle.Value, out known))
+                    return known;
+            }
             try
             {
                 return MethodBase.GetMethodFromHandle(handle);

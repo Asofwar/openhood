@@ -80,8 +80,8 @@ mod window;
 use device::{Next, Patient, Rebuild, Retry};
 
 pub(super) use window::{
-    interventions, requested_death, requested_follow, requested_speed, requested_weather,
-    LiveDeath, LiveFollow, LiveWeather, LiveWindow, WindowDriver,
+    interventions, requested_death, requested_follow, requested_save, requested_speed,
+    requested_weather, LiveDeath, LiveFollow, LiveWeather, LiveWindow, WindowDriver,
 };
 
 type SubmissionMarker = extern "system" fn(u8);
@@ -2475,12 +2475,16 @@ mod tests {
             // Walls that the reader cannot build leave the lot Unknown or Failed.
             eprintln!("{lot:016X} {:?} after {:.1?}", ask(lot), start.elapsed());
         }
-        // Dropped and asked for again: it opens anew, and the session ends.
-        let mut details = requests.details.lock().unwrap();
-        assert!(details.set_priority(lots[0], 0));
+        // Dropped and asked for again: it opens anew, and the session ends. The
+        // idle worker keeps a lot that is wanted again before it is closed.
+        let prioritize = |priority| {
+            let mut details = requests.details.lock().unwrap();
+            assert!(details.set_priority(lots[0], priority));
+        };
+        prioritize(0);
         requests.sender.send(SceneRequest::Evict(lots[0]))?;
-        assert!(details.set_priority(lots[0], 1));
-        drop(details);
+        thread::sleep(Duration::from_secs(1));
+        prioritize(1);
         for _ in 0..100 {
             assert_eq!(ask(lots[0]), Status::Pending);
             thread::sleep(Duration::from_millis(5));

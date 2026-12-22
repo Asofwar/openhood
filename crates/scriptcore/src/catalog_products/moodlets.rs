@@ -5,12 +5,11 @@ use std::{borrow::Cow, ffi::c_void, ptr};
 use oh_dbpf::Tgi;
 use oh_formats::{objd, types};
 
-use super::{find_product, resolve, resources};
+use super::{resolve, resources};
 
-fn bytes(key: Tgi) -> Option<Cow<'static, [u8]>> {
+pub(super) fn bytes(key: Tgi) -> Option<Cow<'static, [u8]>> {
     match key.type_id {
-        types::OBJD => find_product(key, resources::find_installed_resource),
-        types::OBJK => resolve(key).and_then(|product| match product {
+        types::OBJD | types::OBJK => resolve(key).and_then(|product| match product {
             Some(product) => resources::find_installed_resource(product.key),
             None => Ok(None),
         }),

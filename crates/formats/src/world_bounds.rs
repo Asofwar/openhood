@@ -15,6 +15,15 @@ pub struct WorldBounds {
 }
 
 impl WorldBounds {
+    /// The map of a world that stores none. It restricts nothing: the game
+    /// leaves out a map without a restriction.
+    pub fn open(dimensions: [usize; 2]) -> Self {
+        Self {
+            dimensions,
+            cells: vec![0; dimensions[0] * dimensions[1]],
+        }
+    }
+
     /// Dimensions of the addressable restriction map in cells.
     pub fn dimensions(&self) -> [usize; 2] {
         self.dimensions
@@ -156,6 +165,15 @@ mod tests {
         assert_eq!(bounds.value([1, 16]), Some(0x80));
         assert_eq!(bounds.value([0, 16]), Some(0));
         assert_eq!(bounds.value([32, 0]), None);
+    }
+
+    #[test]
+    fn a_world_without_a_map_is_open_everywhere() {
+        let bounds = WorldBounds::open([32, 16]);
+        assert_eq!(bounds.dimensions(), [32, 16]);
+        assert!(bounds.allows_walk([31, 15]));
+        assert_eq!(bounds.value([31, 15]), Some(0));
+        assert_eq!(bounds.value([31, 16]), None);
     }
 
     #[test]

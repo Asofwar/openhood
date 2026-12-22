@@ -337,6 +337,7 @@ fn send_integers(guid: u64, entry: &'static str, id: i32, values: &[i32]) -> i8 
                 if let Some(instance) = instance {
                     instance.sync_hide_latch(effect, first != 0, &mut reader.sounds);
                 }
+                scene.leave_out_ownerless(guid, effect, &mut reader.sounds);
             }
             return;
         }

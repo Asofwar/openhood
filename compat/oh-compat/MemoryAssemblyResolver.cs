@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using Mono.Cecil;
 
 namespace OpenHood.Compat
@@ -16,6 +17,11 @@ namespace OpenHood.Compat
         internal ReaderParameters Reader()
         {
             return new ReaderParameters { AssemblyResolver = this };
+        }
+
+        internal IEnumerable<ModuleDefinition> Modules
+        {
+            get { return assemblies.Values.Select(assembly => assembly.MainModule); }
         }
 
         internal bool Register(byte[] image)

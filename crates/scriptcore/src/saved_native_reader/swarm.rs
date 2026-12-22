@@ -159,6 +159,9 @@ pub(crate) fn set_auto_destroy(guid: u64, enabled: bool) {
     if let Some(instance) = reader.particle_scene.instances.get_mut(&guid) {
         instance.sync_auto_destroy(effect, &mut reader.sounds);
     }
+    reader
+        .particle_scene
+        .leave_out_ownerless(guid, effect, &mut reader.sounds);
 }
 
 pub(crate) fn set_never_hide(guid: u64, enabled: bool) {
@@ -244,6 +247,9 @@ pub(super) fn transition_in(
                             .is_some_and(|p| p.stop_on_hide);
                     instance.sync_hide_latch(effect, stop_on_hide, &mut reader.sounds);
                 }
+                reader
+                    .particle_scene
+                    .leave_out_ownerless(guid, effect, &mut reader.sounds);
             }
             if let Err(error) = result {
                 let scene = &mut reader.particle_scene;
@@ -260,13 +266,8 @@ pub(super) fn transition_in(
                 {
                     eprintln!("{entry}({guid:#018X}, {name}): {error:#}");
                     *reader.unimplemented.entry(entry).or_default() += 1;
-                } else if scene
-                    .reported_failures
-                    .insert((name.to_ascii_lowercase(), format!("{error:#}")))
-                {
-                    eprintln!(
-                        "SWARM_FAIL entry={entry} effect={guid:#018X} name={name}: {error:#}"
-                    );
+                } else {
+                    scene.report_failure(entry, guid, name, format!("{error:#}"));
                 }
             }
             1
@@ -389,6 +390,9 @@ pub(super) struct Scene {
     buildings: HashMap<u64, Option<Arc<surface::Building>>>,
     /// Names whose visual graphs were built once without error.
     checked: HashSet<String>,
+    /// What the visuals built so far lack, by lowercase name.
+    gaps: HashMap<String, graph::Gaps>,
+    ends: graph::NamedEnds,
     /// Effects started with a request to be told of their end that ended
     /// since the last `take_finished`.
     finished: Vec<u64>,
@@ -396,12 +400,33 @@ pub(super) struct Scene {
     stalled: Vec<(u64, String)>,
 }
 
+/// Height at which a print lies at a world point: the lot floor of its storey,
+/// a bridge or the terrain. The steps of stairs do not count, as in TS3W.
+pub(super) fn snow_ground(reader: &super::Reader, position: [f32; 3]) -> Result<f32> {
+    let package = crate::save_resource_scope::active_package()?;
+    let [x, _, z] = position;
+    let support = super::lot_queries::with_world(reader, package.as_deref(), |world| {
+        let level = match world.lot_containing(x, z)? {
+            Some(lot) => lot.point_level(position)?,
+            None => 0,
+        };
+        world.ground_sample([x, z], level, true, true, false)
+    })
+    .map_err(|_| anyhow::anyhow!("unresolved Swarm ground"))?;
+    let snow = super::snow::drawn_depth(reader, package, position)
+        .context("unresolved Swarm snow depth")?;
+    Ok(support + snow)
+}
+
 /// Loads named visuals for graphs and answers where a point lies.
 struct SceneHost<'a> {
     sources: &'a mut Sources,
     buildings: &'a mut HashMap<u64, Option<Arc<surface::Building>>>,
     checked: &'a mut HashSet<String>,
+    gaps: &'a mut HashMap<String, graph::Gaps>,
+    ends: &'a mut graph::NamedEnds,
     lot_at: Option<&'a dyn Fn([f32; 3]) -> Option<u64>>,
+    ground: Option<&'a dyn Fn([f32; 3]) -> Result<f32>>,
 }
 
 impl graph::Host for SceneHost<'_> {
@@ -426,6 +451,33 @@ impl graph::Host for SceneHost<'_> {
         self.checked.remove(&name.to_ascii_lowercase());
     }
 
+    fn gaps(&self, name: &str) -> Option<&graph::Gaps> {
+        self.gaps.get(&name.to_ascii_lowercase())
+    }
+
+    fn note_gaps(&mut self, name: &str, gaps: &graph::Gaps) {
+        let std::collections::hash_map::Entry::Vacant(slot) =
+            self.gaps.entry(name.to_ascii_lowercase())
+        else {
+            return;
+        };
+        if !gaps.parts.is_empty() {
+            let end = match &gaps.end {
+                Some(_) => "unknown",
+                None => "known",
+            };
+            eprintln!(
+                "SWARM_INCOMPLETE name={name} end={end}: left out {}",
+                gaps.parts.join("; ")
+            );
+        }
+        slot.insert(gaps.clone());
+    }
+
+    fn ends(&mut self) -> &mut graph::NamedEnds {
+        self.ends
+    }
+
     fn lot_at(&self, position: [f32; 3]) -> Result<u64> {
         self.lot_at
             .and_then(|lot_at| lot_at(position))
@@ -440,6 +492,10 @@ impl graph::Host for SceneHost<'_> {
         let found = surface::Building::read(package, lot)?.map(Arc::new);
         self.buildings.insert(lot, found.clone());
         Ok(found)
+    }
+
+    fn snow_ground(&self, position: [f32; 3]) -> Result<f32> {
+        self.ground.context("Swarm point without a ground")?(position)
     }
 }
 
@@ -506,13 +562,17 @@ impl Scene {
                     sources: &mut self.sources,
                     buildings: &mut self.buildings,
                     checked: &mut self.checked,
+                    gaps: &mut self.gaps,
+                    ends: &mut self.ends,
                     lot_at: None,
+                    ground: None,
                 };
                 if let std::collections::btree_map::Entry::Vacant(slot) = self.instances.entry(guid)
                 {
                     use graph::Host;
                     let source = host.effect(name)?.context("missing Swarm effect")?;
                     let mut runtime = graph::Graph::new(source, &mut host)?;
+                    host.note_gaps(name, &runtime.gaps);
                     if let Some(block) = self.parameters.get(&guid) {
                         block.apply(&mut runtime);
                     }
@@ -530,6 +590,10 @@ impl Scene {
                     });
                 }
                 if let Some(instance) = self.instances.get_mut(&guid) {
+                    // A script waits for the end of the complete visual.
+                    if let Some(part) = instance.runtime.gaps.end.as_ref().filter(|_| notify) {
+                        bail!("its end depends on a part that was left out: {part}");
+                    }
                     let mut random = PARTICLE_RANDOM
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -560,6 +624,41 @@ impl Scene {
             _ => bail!("unhandled particle transition {command:?}"),
         }
         Ok(())
+    }
+
+    /// Reports each reason once per effect name.
+    fn report_failure(&mut self, entry: &str, guid: u64, name: &str, reason: String) {
+        let line = format!("SWARM_FAIL entry={entry} effect={guid:#018X} name={name}: {reason}");
+        if self
+            .reported_failures
+            .insert((name.to_ascii_lowercase(), reason))
+        {
+            eprintln!("{line}");
+        }
+    }
+
+    /// An effect that destroys itself after its end has no owner to stop it.
+    /// One that lost its end is left out whole. Scripts ask for this right
+    /// after the start, before the first frame.
+    fn leave_out_ownerless(
+        &mut self,
+        guid: u64,
+        effect: &Effect,
+        mixer: &mut oh_audio::ObjectSounds,
+    ) {
+        let Some(instance) = self.instances.get_mut(&guid) else {
+            return;
+        };
+        let missing_end = instance.runtime.gaps.missing_end();
+        let Some(reason) =
+            missing_end.filter(|_| effect.auto_destroy && instance.runtime.is_started())
+        else {
+            return;
+        };
+        instance.runtime.stop(true, mixer);
+        self.instances.remove(&guid);
+        self.failed_starts.insert(guid, reason.clone());
+        self.report_failure("Swarm_SetAutoDestroy", guid, &effect.name, reason);
     }
 
     /// The effects that ended by themselves and whose last start asked for it.
@@ -616,6 +715,7 @@ impl Scene {
         self.targets.remove(&guid);
     }
 
+    #[cfg(test)]
     pub(super) fn advance(
         &mut self,
         seconds: impl Into<FrameSeconds>,
@@ -623,13 +723,29 @@ impl Scene {
         mixer: &mut oh_audio::ObjectSounds,
         lot_at: &dyn Fn([f32; 3]) -> Option<u64>,
     ) {
+        let ground = |_| anyhow::bail!("no ground in this test");
+        self.advance_over(seconds, world, mixer, lot_at, &ground);
+    }
+
+    /// Advances every effect. `ground` is [`snow_ground`] of the reader.
+    pub(super) fn advance_over(
+        &mut self,
+        seconds: impl Into<FrameSeconds>,
+        world: &NativeObjects,
+        mixer: &mut oh_audio::ObjectSounds,
+        lot_at: &dyn Fn([f32; 3]) -> Option<u64>,
+        ground: &dyn Fn([f32; 3]) -> Result<f32>,
+    ) {
         let Some(eye) = self.view else { return };
         let seconds = seconds.into();
         let mut host = SceneHost {
             sources: &mut self.sources,
             buildings: &mut self.buildings,
             checked: &mut self.checked,
+            gaps: &mut self.gaps,
+            ends: &mut self.ends,
             lot_at: Some(lot_at),
+            ground: Some(ground),
         };
         let mut random = PARTICLE_RANDOM
             .lock()
@@ -948,6 +1064,7 @@ fn snapshot_frame() -> Option<PublishedFrame> {
                 incomplete = true;
                 continue;
             }
+            incomplete |= instance.runtime.gaps.picture && instance.runtime.is_running();
             if effect.is_some_and(|e| e.hidden || instance.pending_hide(e)) {
                 continue;
             }
@@ -1480,6 +1597,159 @@ mod tests {
             let expected = waits.then_some(("Swarm_StartVisualEffect", 1));
             assert_eq!(refused()?, expected.into_iter().collect());
         }
+        Ok(())
+    }
+
+    /// Nobody knows when the complete effect would end.
+    #[test]
+    fn only_an_awaited_effect_is_refused_for_a_part_that_was_left_out() -> Result<()> {
+        use oh_formats::swarm::CommandTarget;
+        let mut rows = [0., 1.].map(|gravity| {
+            let mut row = meta::tests::row(0, "child");
+            row.gravity = gravity;
+            row
+        });
+        rows[0].rate_cycles = 2;
+        rows[1].rate_cycles = 0;
+        let mut effect = meta::tests::effect_with(rows.into(), Vec::new());
+        let mut placement = meta::tests::placement();
+        placement.lod = [1, 2];
+        placement.options = [1, 3];
+        effect.commands = [0, 1]
+            .map(|row| oh_formats::swarm::VisualCommand {
+                placement: placement.clone(),
+                target: CommandTarget::Metaparticle(row),
+            })
+            .into();
+        let source = Arc::new(LoadedParticleEffect {
+            effect: Arc::new(effect),
+            textures: Default::default(),
+        });
+        let burst = Burst::named("burst", |sources| {
+            sources.insert("burst".into(), Ok(Some(source)));
+            sources.insert("child".into(), Ok(Some(meta::tests::empty_visual())));
+        })?;
+        burst.send(EffectCommand::Start {
+            transition: 0,
+            notify: false,
+        });
+        ensure!(burst.reader.unsupported_calls()?.is_empty());
+        ensure!(burst.run(5).is_empty());
+        ensure!(scene(|scene| scene.failed_starts.is_empty()));
+        ensure!(scene(|scene| scene.instances[&burst.guid]
+            .runtime
+            .is_live()));
+        ensure!(
+            particle_frame().context("frame")?.2,
+            "the picture lacks a part"
+        );
+        burst.run(45);
+        burst.send(SOFT);
+        burst.send(NOTIFY);
+        let refused = burst.reader.unsupported_calls()?;
+        assert_eq!(refused.get("Swarm_StartVisualEffect"), Some(&1));
+        Ok(())
+    }
+
+    /// The rest is over after half a second, the complete effect after four.
+    #[test]
+    fn a_script_gets_the_end_that_the_data_of_a_left_out_part_tell() -> Result<()> {
+        let burst = Burst::named("half", |sources| {
+            sources.insert("half".into(), Ok(Some(graph::tests::half_known_visual())));
+        })?;
+        burst.send(NOTIFY);
+        ensure!(burst.run(38).is_empty());
+        assert_eq!(burst.run(4), [burst.guid]);
+        ensure!(burst.run(20).is_empty());
+        ensure!(burst.reader.unsupported_calls()?.is_empty());
+        Ok(())
+    }
+
+    /// A script that lets an effect destroy itself never stops it.
+    #[test]
+    fn a_one_shot_effect_that_lost_its_end_is_left_out_whole() -> Result<()> {
+        for (name, plays) in [("limited", true), ("stuck", false)] {
+            for released in [false, true] {
+                let burst = Burst::named(name, |sources| {
+                    sources.insert("child".into(), Ok(Some(meta::tests::empty_visual())));
+                    for (name, visual) in graph::tests::endless_visuals() {
+                        sources.insert(name.into(), Ok(Some(visual)));
+                    }
+                })?;
+                burst.send(EffectCommand::Start {
+                    transition: 0,
+                    notify: false,
+                });
+                set_auto_destroy(burst.guid, released);
+                let live = || {
+                    scene(|scene| {
+                        let instance = scene.instances.get(&burst.guid);
+                        instance.is_some_and(|i| i.runtime.is_live())
+                    })
+                };
+                burst.run(5);
+                assert_eq!(live(), plays || !released, "{name} {released}");
+                let failed = scene(|scene| scene.failed_starts.get(&burst.guid).cloned());
+                assert_eq!(failed.is_some(), !plays && released);
+                if let Some(reason) = failed {
+                    ensure!(reason.contains("nobody could stop it"), "{reason}");
+                }
+                burst.run(30);
+                assert_eq!(live(), !plays && !released, "{name} {released}");
+                // A stop of an effect that was left out has nothing to do.
+                burst.send(SOFT);
+                burst.run(10);
+                ensure!(!live());
+                ensure!(burst.reader.unsupported_calls()?.is_empty());
+            }
+        }
+        Ok(())
+    }
+
+    /// A script cannot tell the effect that was left out from one that ended.
+    #[test]
+    fn a_left_out_one_shot_effect_answers_like_one_that_ended() -> Result<()> {
+        let answers = |name: &str| -> Result<_> {
+            let burst = Burst::named(name, |sources| {
+                sources.insert("child".into(), Ok(Some(meta::tests::empty_visual())));
+                for (name, visual) in graph::tests::endless_visuals() {
+                    sources.insert(name.into(), Ok(Some(visual)));
+                }
+            })?;
+            let start = EffectCommand::Start {
+                transition: 0,
+                notify: false,
+            };
+            let pose = || {
+                let readers = READERS.lock().unwrap();
+                let world = &readers.active.as_ref().unwrap().world;
+                world.world_pose(burst.guid).is_some()
+            };
+            let mut seen = Vec::new();
+            for _ in 0..2 {
+                burst.send(start);
+                let (sprites, models, _) = particle_frame().context("frame")?;
+                ensure!(sprites.is_empty() && models.is_empty(), "drawn too early");
+                set_auto_destroy(burst.guid, true);
+                burst.run(35);
+                let (sprites, models, _) = particle_frame().context("frame")?;
+                ensure!(sprites.is_empty() && models.is_empty());
+                // A start of an effect that has not been stopped changes nothing.
+                seen.push((
+                    has_started(burst.guid),
+                    transition(burst.guid, start),
+                    pose(),
+                ));
+                seen.push((
+                    transition(burst.guid, SOFT),
+                    has_started(burst.guid),
+                    pose(),
+                ));
+            }
+            ensure!(burst.reader.unsupported_calls()?.is_empty());
+            Ok((seen, super::super::destroy_dynamic(burst.guid)))
+        };
+        assert_eq!(answers("limited")?, answers("stuck")?);
         Ok(())
     }
 

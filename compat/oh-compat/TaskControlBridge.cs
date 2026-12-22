@@ -5,6 +5,7 @@ using System.Linq;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Threading;
 
 namespace OpenHood.Compat
 {
@@ -14,7 +15,7 @@ namespace OpenHood.Compat
         private enum Operation : uint
         {
             Get = 1, Methods, Set, GetValue, SetValue, Resolve, Link, Checksum, Capture, Resume,
-            ChecksumHandle
+            ChecksumHandle, CapturedCalls
         }
 
         [UnmanagedFunctionPointer(CallingConvention.Winapi)]
@@ -59,7 +60,9 @@ namespace OpenHood.Compat
         {
             internal SavedTaskFrame[] Frames;
             internal TaskFrameCapture.Activation[] Active;
+            internal int[] Owners;
             internal bool Complete;
+            internal string Reason;
             internal Delegate Callback;
             internal RuntimeMethodHandle Yielded;
         }
@@ -79,6 +82,8 @@ namespace OpenHood.Compat
         {
             try
             {
+                if (op == Operation.CapturedCalls)
+                    return new IntPtr(TaskFrameCapture.TakeEntered());
                 if (op == Operation.Checksum || op == Operation.ChecksumHandle)
                 {
                     var method = op == Operation.ChecksumHandle
@@ -131,7 +136,7 @@ namespace OpenHood.Compat
                 {
                     if (state == null)
                         return native == 0 ? yes : IntPtr.Zero;
-                    return Export(state, opaque.MarshalNativeToManaged(a), op == Operation.Methods, ticks, native)
+                    return Export(id, state, opaque.MarshalNativeToManaged(a), op == Operation.Methods, ticks, native)
                         ? yes : IntPtr.Zero;
                 }
                 return state == null ? IntPtr.Zero : SlotOperation(op, id, state, a, b);
@@ -156,7 +161,8 @@ namespace OpenHood.Compat
                 if (!live.TryGetValue(id, out snapshot))
                     return null;
                 if (snapshot.Frames == null)
-                    snapshot.Complete = TaskFrameCapture.Describe(snapshot.Active, out snapshot.Frames);
+                    snapshot.Complete = TaskFrameCapture.Describe(snapshot.Active, out snapshot.Frames,
+                        out snapshot.Owners, out snapshot.Reason);
                 return snapshot;
             }
         }
@@ -198,7 +204,8 @@ namespace OpenHood.Compat
             if (body == null)
                 return null;
             return method.GetParameters().Select(parameter => parameter.ParameterType)
-                .Concat(body.LocalVariables.OrderBy(local => local.LocalIndex).Select(local => local.LocalType)).ToArray();
+                .Concat(body.LocalVariables.OrderBy(local => local.LocalIndex).Select(local => local.LocalType)
+                    .Where(type => type != typeof(CaptureDepth))).ToArray();
         }
 
         private static bool Install(ulong id, object context)
@@ -264,12 +271,45 @@ namespace OpenHood.Compat
             return copy;
         }
 
-        private static bool Export(Snapshot snapshot, object context, bool methodsOnly, int ticks, uint native)
+        private static int notKept;
+
+        /// <summary>How many stacks no save of this process could keep.</summary>
+        internal static int NotKept
         {
-            if (context == null || (!methodsOnly && !snapshot.Complete))
+            get { return Volatile.Read(ref notKept); }
+        }
+
+        private static bool Refuse(ulong id, Snapshot snapshot, string reason)
+        {
+            NotKeep(id, snapshot, reason);
+            return false;
+        }
+
+        private static void NotKeep(ulong id, Snapshot snapshot, string reason)
+        {
+            var leaf = snapshot.Frames[snapshot.Frames.Length - 1].Method;
+            Interlocked.Increment(ref notKept);
+            Console.Error.WriteLine("SAVED_TASK_NOT_KEPT object " + id.ToString("X16") + ", waits in "
+                + leaf.DeclaringType.FullName + "." + leaf.Name + ": " + reason);
+        }
+
+        private static bool Export(ulong id, Snapshot snapshot, object context, bool methodsOnly, int ticks, uint native)
+        {
+            if (context == null)
                 return false;
-            if (!methodsOnly && native == 0 && snapshot.Active != null && !SavedTaskStack.CanResume(snapshot.Frames))
-                return false;
+            bool named = false;
+            if (!methodsOnly)
+            {
+                string reason = snapshot.Complete ? null : snapshot.Reason ?? "a wait below a call that is not followed";
+                if (reason == null && native == 0 && snapshot.Active != null)
+                    SavedTaskStack.CanResume(snapshot.Frames, out reason);
+                if (reason != null)
+                    return Refuse(id, snapshot, reason);
+                // The save code asks for the context first and then drops it without a message.
+                named = native != 0;
+                if (named)
+                    NotKeep(id, snapshot, "a wait inside a native call");
+            }
             var frameType = Field(context.GetType(), "mFrames").FieldType.GetElementType();
             var fieldType = Field(frameType, "mFields").FieldType.GetElementType();
             var referenceType = frameType.Assembly.GetType("ScriptCore.TaskFieldReference");
@@ -281,7 +321,7 @@ namespace OpenHood.Compat
                 // Retain the original translator's auxiliary offsets for imported frames.
                 object frame = source.Template != null && source.Template.GetType() == frameType && frameType.IsValueType
                     ? RuntimeHelpers.GetObjectValue(source.Template) : Activator.CreateInstance(frameType);
-                Put(frame, "mMethodHandle", source.Method.MethodHandle);
+                Put(frame, "mMethodHandle", SavedTaskResume.Export(source.Method));
                 Put(frame, "mThisObj", source.This);
                 Put(frame, "mIPOffset", source.Word);
                 Put(frame, "mSPOffset", (uint)source.Evaluation.Length);
@@ -294,7 +334,8 @@ namespace OpenHood.Compat
                     var types = SlotTypes(source.Method);
                     if (types == null || types.Length != source.Values.Length
                         || !AssemblyRewriter.TryGetSavedMethodChecksum(source.Method, out checksum))
-                        return false;
+                        return !named && Refuse(id, snapshot, "frame " + i + " " + source.Method.DeclaringType.FullName
+                            + "." + source.Method.Name + ": unknown slots or checksum");
                     Put(frame, "mMethodChecksum", checksum);
                     var fields = Array.CreateInstance(fieldType, types.Length);
                     for (int index = 0; index < fields.Length; ++index)
@@ -409,7 +450,7 @@ namespace OpenHood.Compat
                 return IntPtr.Zero;
             bool changed = state.Active == null
                 ? SavedTaskResume.Replace(id, frames, target.Frame, target.Field, value)
-                : TaskFrameCapture.Replace(state.Active, frames, target.Frame, target.Field, value);
+                : TaskFrameCapture.Replace(state.Active, state.Owners, frames, target.Frame, target.Field, value);
             return changed ? yes : IntPtr.Zero;
         }
     }
