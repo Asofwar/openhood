@@ -116,6 +116,9 @@ pub struct GraphDefinitions {
     pub flags: u32,
     /// Actor name hashes.
     pub actors: BTreeSet<u32>,
+    /// The role a clip means by a name its events use. The key is both halves
+    /// of the clip's instance joined by xor, then the hash of the name.
+    pub clip_names: BTreeMap<(u32, u32), u32>,
     /// Parameter names and raw default values.
     pub parameters: BTreeMap<u32, u32>,
     /// Graph state name hashes.
@@ -343,8 +346,13 @@ pub fn parse_graph_definitions(bytes: &[u8]) -> Result<GraphDefinitions, Error> 
         .iter()
         .filter_map(|(&name, state)| state.entry_clips().map(|nodes| (name, nodes)))
         .collect();
-    let animation_count = root.count()?;
-    root.skip_items(animation_count, 12)?;
+    let mut clip_names = BTreeMap::new();
+    for _ in 0..root.count()? {
+        let (clip, name, role) = (root.word()?, root.word()?, root.word()?);
+        if clip != 0 && name != 0 && role != 0 {
+            clip_names.insert((clip, name), role);
+        }
+    }
     if root.word()? != 0xdead_beef {
         return Err(Error::Graph("S_SM animation directory"));
     }
@@ -359,6 +367,7 @@ pub fn parse_graph_definitions(bytes: &[u8]) -> Result<GraphDefinitions, Error> 
         name,
         flags,
         actors,
+        clip_names,
         parameters,
         states,
         empty_states,

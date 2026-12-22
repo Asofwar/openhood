@@ -21,11 +21,11 @@ pub(in crate::saved_native_reader) fn resource(frames: u16, step: f32) -> Vec<u8
         48,
         56,
         48,
-        54,
+        53,
     ] {
         body.extend(word.to_le_bytes());
     }
-    body.extend(b"pose\0\0\0\0");
+    body.extend(b"pose\0ma\0");
     let mut bytes = vec![0; 56];
     bytes[8..12].copy_from_slice(&(body.len() as u32).to_le_bytes());
     bytes[12..16].copy_from_slice(&44u32.to_le_bytes());
@@ -256,7 +256,8 @@ fn the_stop_of_one_clip_sends_its_rest_and_the_start_of_the_next() {
 #[test]
 fn a_clip_without_a_readable_table_still_plays() {
     let bytes = resource_with_events(5, 0.125, &[(1, 0.)]);
-    let read = |bytes: &[u8]| PendingEvents::read(key(1), bytes, Some((Listener::Live(7), false)));
+    let clip = ActiveClip::default();
+    let read = |bytes: &[u8]| PendingEvents::read(key(1), bytes, Some((Listener::Live(7), &clip)));
     assert_eq!(read(&bytes).unwrap().0.len(), 1);
     let table = resource(5, 0.125).len();
     let mut damaged = bytes.clone();
@@ -610,6 +611,7 @@ fn drive_jazz(guid: u64, clip: Tgi) -> anyhow::Result<()> {
     };
     let graph = GraphDefinitions {
         flags: 0,
+        clip_names: Default::default(),
         name: 1,
         actors: [4].into(),
         parameters: [(0x5e51_f1a1, 0), (0xa4b4_7a06, 2)].into(),

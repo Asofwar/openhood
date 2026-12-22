@@ -146,8 +146,12 @@ pub(crate) enum RoleAction {
     Destroy {
         role: u32,
     },
-    /// The roles named `object` and `surface` say what sounds and on what.
-    Sound(Arc<str>),
+    /// What sounds and on what, each only if its role has an object.
+    Sound {
+        owner: u32,
+        surface: u32,
+        name: Arc<str>,
+    },
     /// Starts a visual effect that the driver keeps under the name `start`.
     Effect {
         start: u32,
@@ -1755,6 +1759,12 @@ impl SavedDriver {
                             .resolve_clip(owner, actor, *flags, clip, |key| props.has_clip(*key))
                             .map_err(|check| refuse(Check::Clip { actor, check }))?;
                         self.trace_missing_animation(state, reference, actor, object, clip, key);
+                        // A prop this pass creates is bound only after it.
+                        let names = self.event_names(|role| {
+                            self.bindings.contains_key(&role)
+                                || self.owned_props.contains(&role)
+                                || props.live_binding(self, role).is_some()
+                        });
                         TrackChange::Play {
                             object,
                             priority,
@@ -1764,6 +1774,7 @@ impl SavedDriver {
                             ticket: Arc::new(ActiveClip {
                                 mirrored: mirrored.contains(&actor),
                                 mask: *mask,
+                                names,
                                 ..ActiveClip::default()
                             }),
                         }

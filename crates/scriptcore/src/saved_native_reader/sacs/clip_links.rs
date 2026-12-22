@@ -10,10 +10,6 @@ use crate::saved_sacs::{BoneLink, ClipAction, Listener, PreviousLink, RoleAction
 use anyhow::{Context, Result};
 use oh_world::native_objects::{effect::EffectCommand, NativeTransform};
 
-/// Name hashes of the roles a sound event looks for: `object` and `surface`.
-const OBJECT_ROLE: u32 = 0xb61d_e6b4;
-const SURFACE_ROLE: u32 = 0x6d56_a3be;
-
 /// Replaces the roles of an event by the objects that hold them now.
 pub(super) fn resolve(
     reader: &mut Reader,
@@ -68,14 +64,18 @@ pub(super) fn resolve(
             let object = driver.take_prop(role)?;
             Some(ClipAction::Destroy { object })
         }
-        RoleAction::Sound(name) => {
+        RoleAction::Sound {
+            owner,
+            surface,
+            name,
+        } => {
             let mut held = |role| {
                 let object = listening_driver(reader, listener)?.role_object(role)?;
                 reader.world.handle_for_guid(object).map(|_| object)
             };
             Some(ClipAction::Sound {
-                owner: held(OBJECT_ROLE),
-                surface: held(SURFACE_ROLE),
+                owner: held(owner),
+                surface: held(surface),
                 name,
             })
         }

@@ -63,7 +63,11 @@ pub(super) fn graph_with_exit() -> Arc<GraphDefinitions> {
 }
 
 pub(super) fn acquire_on_host() -> u32 {
-    let handle = acquire_driver_with(HOST, key(2), -2, |_| Ok(Some(graph_with_exit())));
+    acquire_graph_on_host(graph_with_exit())
+}
+
+pub(super) fn acquire_graph_on_host(graph: Arc<GraphDefinitions>) -> u32 {
+    let handle = acquire_driver_with(HOST, key(2), -2, |_| Ok(Some(graph)));
     assert_eq!(handle >> 24, u32::from(DRIVER_TAG));
     // Several clients drive this host, which has no rig for `SetActor`.
     with_driver(handle, |driver| driver.set_actor(SOURCE, HOST));

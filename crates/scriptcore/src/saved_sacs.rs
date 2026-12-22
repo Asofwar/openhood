@@ -8,8 +8,10 @@ use oh_dbpf::Tgi;
 use oh_formats::save_native::sacs::{Driver, GraphDefinitions};
 
 use crate::saved_event_queues::{Event, SavedEventQueue};
+use event_names::EventNames;
 
 mod clip_names;
+mod event_names;
 mod props;
 mod request;
 #[cfg(native_stubs)]
@@ -72,6 +74,7 @@ pub(crate) struct ActiveClip {
     pub end: ClipEnd,
     /// Set once if the clip has events that look for roles of its driver.
     pub names_roles: std::sync::OnceLock<()>,
+    pub names: EventNames,
 }
 
 /// Set once a clip has played to its end. It outlives the clip and tells an
@@ -672,6 +675,7 @@ mod tests {
     pub(super) fn fixture() -> Result<SavedDriver> {
         let graph = Arc::new(GraphDefinitions {
             flags: 0,
+            clip_names: Default::default(),
             transitions: Default::default(),
             priority: 0,
             overlay: 0,
@@ -812,6 +816,7 @@ mod tests {
     fn facial_idle_graph(empty: bool) -> Arc<GraphDefinitions> {
         Arc::new(GraphDefinitions {
             flags: 0,
+            clip_names: Default::default(),
             transitions: Default::default(),
             priority: 0,
             overlay: 0,
@@ -878,6 +883,7 @@ mod tests {
         };
         let graph = Arc::new(GraphDefinitions {
             flags: 0,
+            clip_names: Default::default(),
             transitions: Default::default(),
             priority: 0,
             overlay: 0,
@@ -958,6 +964,7 @@ mod tests {
         };
         let graph = Arc::new(GraphDefinitions {
             flags: 0,
+            clip_names: Default::default(),
             transitions: Default::default(),
             priority: 0,
             overlay: 0,

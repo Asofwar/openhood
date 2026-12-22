@@ -8252,6 +8252,7 @@ mod tests {
         );
         let graph = Arc::new(GraphDefinitions {
             flags: 0,
+            clip_names: Default::default(),
             transitions: Default::default(),
             priority: 0,
             overlay: 0,
@@ -8612,6 +8613,7 @@ mod tests {
         let facial = acquire_driver_with(guid, facial_idle, -2, |_| {
             Ok(Some(Arc::new(GraphDefinitions {
                 flags: 0,
+                clip_names: Default::default(),
                 transitions: Default::default(),
                 priority: 0,
                 overlay: 0,
