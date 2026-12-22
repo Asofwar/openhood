@@ -99,6 +99,63 @@ fn a_closed_area_of_the_saved_second_group_is_open_ground() -> anyhow::Result<()
     Ok(())
 }
 
+/// The saved contour of a Sim holds only while it lies around the Sim. A stray
+/// one would follow later moves at the distance that it has now.
+#[test]
+fn a_sim_that_left_its_saved_contour_has_none() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _resources = mount_stage_and_lots(&[(5, 30.)])?;
+    let sim = NativeSpatialComponents {
+        sim: true,
+        footprint: true,
+        ..Default::default()
+    };
+    let mounted = mount_shape_owner_as(sim, 0, None)?;
+    let removed = || routing(|routing| routing.owner_removed(17));
+    record_at(30.7);
+    assert!(load().is_empty());
+    assert!(!removed());
+
+    // Still on its lot, which is one tile wide.
+    record_at(30.1);
+    assert_eq!(load(), [17]);
+    assert!(removed());
+    move_to(30.9);
+    assert!(removed());
+    assert!(!is_stale());
+    // One that comes back lies around the Sim.
+    set_hidden(true);
+    set_hidden(false);
+    assert!(!removed());
+    assert!(!is_stale());
+    let outline = shape_outline().concat();
+    // In the frame of the lot, whose corner is at 30 and 40.
+    for (axis, at) in [(0, 0.9), (1, 0.5)] {
+        let sum: f32 = outline.iter().map(|point| point[axis]).sum();
+        let centre = sum / outline.len() as f32;
+        assert!((centre - at).abs() < 0.01, "{outline:?}");
+    }
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn the_load_tells_which_shapes_could_not_be_built() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _resources = mount_stage_and_lots(&[(5, 30.)])?;
+    let mounted = mount_shape_owner()?;
+    record_at(30.5);
+    change_routing(|routing| routing.drop_fixture_spaces(5));
+    set_location_lot(6);
+    let found = mounted.register_outdated_shapes()?;
+    assert_eq!((found.owners, found.refused), (vec![17], vec![17]));
+    Ok(())
+}
+
 #[test]
 fn an_object_moved_before_the_save_stands_at_its_new_place() -> anyhow::Result<()> {
     let _fixture = TEST_WORLD

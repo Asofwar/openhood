@@ -372,17 +372,21 @@ fn read_saved_objects(id: u32) -> Result<()> {
         // register again, even where they do not fit.
         let start = std::time::Instant::now();
         let built = if write::is_own_world(slot.active_world()) {
-            staged.reader.register_outdated_shapes()
+            staged.reader.register_outdated_shapes().map(Some)
         } else {
-            Ok(0)
+            Ok(None)
         };
         match built {
-            Ok(0) => {}
-            Ok(count) => {
+            Ok(None) => {}
+            Ok(Some(rebuilt)) => {
+                let refused = &rebuilt.refused;
                 let _ = writeln!(
                     io::stderr().lock(),
-                    "Built the routing shapes of {count} saved objects anew in {:.0?}",
-                    start.elapsed()
+                    "Checked the saved routing shapes in {:.0?}: {} did not fit, {} refused {:016X?}",
+                    start.elapsed(),
+                    rebuilt.owners.len(),
+                    refused.len(),
+                    &refused[..refused.len().min(8)]
                 );
             }
             Err(error) => {

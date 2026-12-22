@@ -322,11 +322,19 @@ mod tests {
     /// Loading corrects the routing shapes only in worlds of its own.
     #[test]
     fn a_written_world_is_told_from_one_of_the_original() -> Result<()> {
+        let long = format!("{}.world", "Quiet Harbour ".repeat(8));
+        let even = "a".repeat(200);
+        for name in ["a", "Town.world", "Тихая гавань.world", &long, &even] {
+            tell_written_world(name)?;
+        }
+        Ok(())
+    }
+
+    fn tell_written_world(name: &str) -> Result<()> {
         // A header without the two byte runs and with the longest run of
         // zeros that it can have, which is the best case for packing it.
         let mut header = b"\x01S3\0\x04\0\0\0\x04\0\0\0\0\0\0\0\0".to_vec();
-        let name = "Town.world";
-        header.extend((name.len() as u32).to_le_bytes());
+        header.extend((name.encode_utf16().count() as u32).to_le_bytes());
         header.extend(name.encode_utf16().flat_map(u16::to_le_bytes));
         header.extend([0; 9]);
         assert_eq!(save_metadata::parse_world_file_name(&header)?, name);
@@ -343,7 +351,7 @@ mod tests {
             photos: Default::default(),
         };
         let written = Package::from_bytes(encode_world(&original, None, &changes)?)?;
-        assert!(is_own_world(&written));
+        assert!(is_own_world(&written), "{name}");
         Ok(())
     }
 

@@ -9,6 +9,7 @@ use std::collections::HashMap;
 
 use anyhow::{anyhow, Context, Result};
 use oh_formats::lot_routing::{LotPlacement, ObjectShape};
+use oh_world::native_objects::NativeWorldPose;
 
 use super::{super::motion, with_frames, ObjectFootprint};
 use crate::{
@@ -17,12 +18,20 @@ use crate::{
     saved_world_routing::OUTLINE_TOLERANCE,
 };
 
+/// What the load did about the shapes that did not fit.
+pub(crate) struct Rebuilt {
+    /// The owners of those shapes, in order.
+    pub(crate) owners: Vec<u64>,
+    /// Those among them whose new shape was refused.
+    pub(crate) refused: Vec<u64>,
+}
+
 type Shapes<'a> = Vec<(&'a LotPlacement, &'a ObjectShape)>;
 
 impl SavedNativeReader {
     /// Builds the shapes of the objects that the saved ones do not fit, once
-    /// the world is mounted. Returns how many there were.
-    pub(crate) fn register_outdated_shapes(&self) -> Result<usize> {
+    /// the world is mounted.
+    pub(crate) fn register_outdated_shapes(&self) -> Result<Rebuilt> {
         let mut readers = READERS
             .lock()
             .map_err(|_| anyhow!("native reader lock was poisoned"))?;
@@ -31,17 +40,30 @@ impl SavedNativeReader {
             .as_mut()
             .filter(|reader| reader.handle == self.handle)
             .context("saved native reader was unmounted")?;
-        Ok(register(reader).len())
+        let owners = register(reader);
+        let stale = |guid: &u64| {
+            let routing = reader.routing.as_ref();
+            routing.is_some_and(|r| r.stale_shapes().contains(guid) && !r.owner_removed(*guid))
+        };
+        let refused = owners.iter().copied().filter(stale).collect();
+        Ok(Rebuilt { owners, refused })
     }
 }
 
 /// Builds the shapes of the objects that the saved ones do not fit, takes out
-/// those of objects that are gone, and returns the owners in order.
+/// those of objects that are gone and of Sims that left them, and returns the
+/// owners in order.
 pub(in crate::saved_native_reader) fn register(reader: &mut Reader) -> Vec<u64> {
     let Found {
         outdated,
         gone: mut owners,
+        left,
     } = find(reader);
+    for (guid, pose) in left {
+        owners.push(guid);
+        // Should the contour return, it lies around the Sim.
+        reader.shape_poses.insert(guid, motion::ShapePose::at(pose));
+    }
     if let Some(routing) = reader.routing.as_mut() {
         owners.retain(|&owner| routing.remove_owner_shapes(owner));
     }
@@ -79,6 +101,9 @@ struct Found {
     outdated: Vec<(u64, FootprintState)>,
     /// Owners of saved shapes that no longer exist.
     gone: Vec<u64>,
+    /// Sims that stand outside their saved contour, each with its pose moved
+    /// to the middle of that contour.
+    left: Vec<(u64, NativeWorldPose)>,
 }
 
 fn find(reader: &Reader) -> Found {
@@ -108,6 +133,11 @@ fn find(reader: &Reader) -> Found {
     };
     // Thousands of objects share a few hundred resources.
     let mut resources = HashMap::new();
+    for (&guid, own) in &shapes {
+        if motion::is_sim(reader, guid) && !routing.has_transition(guid) {
+            found.left.extend(left_contour(reader, guid, own));
+        }
+    }
     for (&guid, footprint) in &reader.footprints {
         // A Sim has the shape of its body. The one of a vehicle that is
         // away stays on its parking space.
@@ -159,6 +189,48 @@ fn find(reader: &Reader) -> Found {
     }
     found.outdated.sort_unstable_by_key(|&(guid, _)| guid);
     found
+}
+
+/// The scripts put a contour around a standing Sim, and the save does not tell
+/// whether one that has left it since has another. Without this the old one
+/// would follow every later move at the distance that it has now.
+fn left_contour(
+    reader: &Reader,
+    guid: u64,
+    shapes: &[(&LotPlacement, &ObjectShape)],
+) -> Option<(u64, NativeWorldPose)> {
+    let mut pose = reader.world.transform_pose(guid)?;
+    let (placement, shape) = shapes.first()?;
+    let points = shape.groups.iter().flat_map(|group| &group.contours);
+    let (mut low, mut high) = ([f32::INFINITY; 2], [f32::NEG_INFINITY; 2]);
+    for point in points.flatten() {
+        for axis in 0..2 {
+            low[axis] = low[axis].min(point[axis]);
+            high[axis] = high[axis].max(point[axis]);
+        }
+    }
+    if low[0] > high[0] {
+        return None;
+    }
+    let [x, _, z] = placement.world_to_local(pose.position);
+    let inside = [x, z]
+        .into_iter()
+        .enumerate()
+        .all(|(axis, at)| (low[axis]..=high[axis]).contains(&at));
+    let stays = match motion::standing_place(reader, guid) {
+        (Some(lot), Some(level)) => {
+            let routing = reader.routing.as_ref()?;
+            lot == placement.id() && routing.saved_at(guid, lot, level)
+        }
+        _ => false,
+    };
+    if inside && stays {
+        return None;
+    }
+    let middle = [(low[0] + high[0]) / 2., 0., (low[1] + high[1]) / 2.];
+    let [x, _, z] = placement.local_to_world(middle);
+    pose.position = [x, pose.position[1], z];
+    Some((guid, pose))
 }
 
 /// The saved shapes are those that the footprint gets where the object stands.

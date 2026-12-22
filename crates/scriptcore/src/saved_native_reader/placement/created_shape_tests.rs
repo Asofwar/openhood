@@ -1143,8 +1143,8 @@ fn covers<const N: usize>(guid: u64, lot: &LotPlacement, places: [[f32; 3]; N]) 
     })
 }
 
-/// Those whose shape lies around their own position, in order.
-fn samples() -> Vec<Sample> {
+/// The objects or `sims` whose shape lies around their own position, in order.
+fn samples(sims: bool) -> Vec<Sample> {
     let readers = READERS.lock().unwrap();
     let reader = readers.active.as_ref().unwrap();
     let routing = reader.routing.as_ref().unwrap();
@@ -1163,8 +1163,8 @@ fn samples() -> Vec<Sample> {
         let components = reader.components.get(&guid);
         let grows = components.is_some_and(|c| c.tree.is_some());
         let spatial = &object.spatial;
-        let moves = spatial.sim || spatial.steering || routing.has_transition(guid);
-        if !plain || !loose || !ground || grows || moves {
+        let moves = !sims && spatial.steering || routing.has_transition(guid);
+        if spatial.sim != sims || !plain || !loose || !ground || grows || moves {
             continue;
         }
         let home = reader.world.world_pose(guid).unwrap().position;
@@ -1226,7 +1226,7 @@ fn a_moved_and_a_bought_object_stand_where_they_were_saved() {
     std::fs::create_dir_all(&slot).unwrap();
     let mut saved = None;
     options::with_p01(|_| {
-        let all = samples();
+        let all = samples(false);
         // Every lot takes part, and the bought object is a copy of the last.
         let moved: Vec<_> = all.iter().copied().step_by(all.len() / 100 + 1).collect();
         assert!(moved.len() > 10, "{}", all.len());
@@ -1239,6 +1239,9 @@ fn a_moved_and_a_bought_object_stand_where_they_were_saved() {
             assert_eq!(covers(guid, &sample.lot, [home, other]), [false, true]);
         }
         let model = *moved.last().unwrap();
+        let sims = samples(true);
+        let (walker, waiter) = (sims[0], sims[1]);
+        set_object_position(walker.guid, walker.other);
 
         let (catalog, visual, footprint) = {
             let readers = READERS.lock().unwrap();
@@ -1278,9 +1281,9 @@ fn a_moved_and_a_bought_object_stand_where_they_were_saved() {
                 std::fs::copy(file.path(), target).unwrap();
             }
         }
-        saved = Some((moved, model, id));
+        saved = Some((moved, model, id, [walker, waiter]));
     });
-    let (moved, model, bought) = saved.unwrap();
+    let (moved, model, bought, [walker, waiter]) = saved.unwrap();
     options::with_save(&slot, |_| {
         let stand = || {
             moved.iter().all(|sample| {
@@ -1290,6 +1293,8 @@ fn a_moved_and_a_bought_object_stand_where_they_were_saved() {
         // This is what the routing data of the first save says.
         assert!(!stand());
         assert_eq!(covers(bought, &model.lot, [model.home]), [false]);
+        let around = |sim: &Sample| covers(sim.guid, &sim.lot, [sim.home, sim.other]);
+        assert_eq!(around(&walker), [true, false]);
         let start = std::time::Instant::now();
         let built = {
             let mut readers = READERS.lock().unwrap();
@@ -1308,6 +1313,8 @@ fn a_moved_and_a_bought_object_stand_where_they_were_saved() {
             [true, false]
         );
         assert_eq!(refused, [0; 0]);
+        assert_eq!(around(&walker), [false, false]);
+        assert_eq!(around(&waiter), [true, false]);
         assert!(built.contains(&bought));
         assert!(built.len() < moved.len() + 10);
     });
