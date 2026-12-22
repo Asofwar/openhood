@@ -425,6 +425,11 @@ impl Scene {
         }))
     }
 
+    /// Whether the lot of this scene holds the model with this handle.
+    pub(super) fn holds(&self, handle: u32, guid: u64) -> bool {
+        self.actors.get(&handle).is_some_and(|a| a.guid == guid)
+    }
+
     /// The current deformation, including actors outside the live frustum.
     pub(super) fn photo_actor(
         &self,

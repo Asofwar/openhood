@@ -70,6 +70,27 @@ impl Request {
             extent: layer.extent,
         })
     }
+
+    fn frame(&self) -> oh_scriptcore::thumbnail_frame::PortraitV1 {
+        oh_scriptcore::thumbnail_frame::PortraitV1 {
+            outfit: self.model.outfit.into(),
+            age_gender: self.age_gender,
+            index: self.pose,
+            camera: self.camera,
+            extent: self.extent,
+            ..Default::default()
+        }
+    }
+
+    pub(in crate::saved_scene) fn model(&self) -> ModelId {
+        self.model
+    }
+}
+
+/// The Sim whose model a HUD image needs, if the window has to render it.
+pub(in crate::saved_scene) fn subject(layer: &UiImageV1) -> Option<u64> {
+    (layer.thumbnail_state == 3 && layer.source.type_id == types::SIMO && layer.template != 0)
+        .then_some(layer.template)
 }
 
 fn clip(flags: u32, pose: i32, exists: impl Fn(&Tgi) -> bool) -> Result<Tgi> {
@@ -297,6 +318,7 @@ impl Lens {
     }
 }
 
+pub(in crate::saved_scene) mod elsewhere;
 pub(in crate::saved_scene) mod group;
 mod occult;
 mod packed;
@@ -493,14 +515,7 @@ impl Scene {
             actor,
             pipelines,
             lot.asset_vfs(),
-            oh_scriptcore::thumbnail_frame::PortraitV1 {
-                outfit: model.outfit.into(),
-                age_gender: request.age_gender,
-                index: request.pose,
-                camera: request.camera,
-                extent: request.extent,
-                ..Default::default()
-            },
+            request.frame(),
             gpu,
             None,
         )?;

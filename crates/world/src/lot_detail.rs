@@ -161,17 +161,20 @@ pub struct Request {
 
 /// Owns the requested and installed detail states, independent of the render thread.
 pub struct Registry {
-    active: u64,
+    /// The lot the window shows.
+    shown: u64,
+    /// The lot the window will show once it is open, or zero.
+    coming: u64,
     lots: BTreeMap<u64, Lot>,
 }
 
 impl Registry {
     /// Starts with the selected household's lot requested.
-    pub fn new(lots: impl IntoIterator<Item = u64>, active: u64) -> Self {
+    pub fn new(lots: impl IntoIterator<Item = u64>, shown: u64) -> Self {
         let lots = lots
             .into_iter()
             .map(|id| {
-                let phase = if id == active {
+                let phase = if id == shown {
                     Phase::Pending
                 } else {
                     Phase::Idle
@@ -187,7 +190,11 @@ impl Registry {
                 )
             })
             .collect();
-        Self { active, lots }
+        Self {
+            shown,
+            coming: 0,
+            lots,
+        }
     }
 
     /// Whether the world's lot manager holds `lot`. TS3W's
@@ -201,9 +208,49 @@ impl Registry {
         let Some(state) = self.lots.get_mut(&lot).filter(|_| priority & !7 == 0) else {
             return false;
         };
-        let wanted = lot == self.active || priority != 0;
-        let was_wanted = state.phase != Phase::Idle;
-        if wanted != was_wanted {
+        let previous = std::mem::replace(&mut state.priority, priority);
+        if !self.request(lot) {
+            self.lots.get_mut(&lot).unwrap().priority = previous;
+            return false;
+        }
+        true
+    }
+
+    /// The priority the scripts gave a lot last.
+    pub fn priority(&self, lot: u64) -> u32 {
+        self.lots.get(&lot).map_or(0, |state| state.priority)
+    }
+
+    /// Requests the lot that the window wants to show next; the shown lot
+    /// wants nothing. Returns the lot given up for it, if nobody needs it now.
+    pub fn bring(&mut self, lot: u64) -> Option<u64> {
+        let coming = if lot == self.shown { 0 } else { lot };
+        let previous = std::mem::replace(&mut self.coming, coming);
+        self.request(coming);
+        self.release(previous)
+    }
+
+    /// The window shows `lot` from now on. Returns the lot it showed before,
+    /// if nobody needs it now.
+    pub fn show(&mut self, lot: u64) -> Option<u64> {
+        let previous = std::mem::replace(&mut self.shown, lot);
+        let unused = self.bring(lot);
+        self.request(lot);
+        self.release(previous).or(unused)
+    }
+
+    fn release(&mut self, lot: u64) -> Option<u64> {
+        let requested = |world: &Self| world.requested_revision(lot).is_some();
+        (requested(self) && self.request(lot) && !requested(self)).then_some(lot)
+    }
+
+    /// Starts or ends the detail of a lot as its users come and go.
+    fn request(&mut self, lot: u64) -> bool {
+        let Some(state) = self.lots.get_mut(&lot) else {
+            return false;
+        };
+        let wanted = lot == self.shown || lot == self.coming || state.priority != 0;
+        if wanted != (state.phase != Phase::Idle) {
             let Some(revision) = state.revision.checked_add(1) else {
                 return false;
             };
@@ -213,7 +260,6 @@ impl Registry {
             }
             state.phase = if wanted { Phase::Pending } else { Phase::Idle };
         }
-        state.priority = priority;
         true
     }
 
@@ -341,7 +387,7 @@ impl Registry {
             .filter(|(id, state)| (lot == 0 || **id == lot) && state.phase == Phase::Pending)
             .max_by_key(|(id, state)| {
                 (
-                    if **id == self.active {
+                    if **id == self.shown {
                         4
                     } else {
                         state.priority
@@ -448,6 +494,34 @@ mod tests {
         assert_eq!(world.status(0, 0), Status::Failed);
         assert!(world.set_priority(2, 0));
         assert_eq!(world.status(0, 0), Status::Complete);
+    }
+
+    #[test]
+    fn the_window_requests_the_lots_it_shows_and_gives_the_others_back() {
+        let mut world = Registry::new([1, 2, 3], 1);
+        assert_eq!(world.bring(2), None);
+        assert!(world.requested_revision(2).is_some());
+        // The scripts take back the detail of every other lot on each update.
+        assert!(world.set_priority(2, 0));
+        assert!(world.requested_revision(2).is_some());
+        // The camera changed its mind: the second lot is not needed any more.
+        assert_eq!(world.bring(3), Some(2));
+        assert_eq!(world.bring(3), None);
+        assert_eq!(world.requested_revision(2), None);
+        // The start lot has no owner either once another one is shown.
+        assert_eq!(world.show(3), Some(1));
+        assert_eq!(world.requested_revision(1), None);
+        assert_eq!(world.next_frame(0).unwrap().lot, 3);
+        // A home is kept by the priority the scripts gave it.
+        assert!(world.set_priority(3, 2));
+        assert_eq!(world.priority(3), 2);
+        assert_eq!(world.bring(1), None);
+        assert_eq!(world.show(1), None);
+        assert!(world.requested_revision(3).is_some());
+        assert!(world.set_priority(3, 0));
+        assert_eq!(world.requested_revision(3), None);
+        assert_eq!(world.bring(1), None);
+        assert!(world.requested_revision(1).is_some());
     }
 
     #[test]

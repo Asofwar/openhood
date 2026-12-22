@@ -151,6 +151,19 @@ pub(in crate::saved_native_reader) fn to_world(r: &Reader, id: u64, p: Point) ->
     attachment(r, id).map_or(p, |a| a.display(r).inverse().point(p))
 }
 
+/// Moves a point of the shown world into the frame that the simulation keeps a
+/// houseboat's lot in. A lot that is on no hull leaves it alone.
+#[allow(unsafe_code)]
+#[no_mangle]
+pub extern "system" fn openhood_point_on_houseboat_v1(lot: u64, point: Option<&mut Point>) {
+    let (Some(point), Ok(readers)) = (point, READERS.read()) else {
+        return;
+    };
+    if let Some(reader) = readers.active.as_ref() {
+        *point = to_world(reader, lot, *point);
+    }
+}
+
 /// The optional second output receives a direction, so it skips translation.
 ///
 /// # Safety
