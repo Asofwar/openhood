@@ -21,7 +21,7 @@ pub(super) use request::Place;
 #[cfg(any(native_stubs, test))]
 pub(super) use request::TrackChange;
 #[cfg(native_stubs)]
-pub(super) use request::{BoneLink, RoleAction};
+pub(super) use request::{BoneLink, EffectPlace, RoleAction};
 pub(super) use request::{
     Bridge, ClipAction, ClipEvent, EnterRelease, Frame, Listener, PreviousLink, Refusal,
 };
@@ -74,6 +74,9 @@ pub(crate) struct ActiveClip {
     pub end: ClipEnd,
     /// Set once if the clip has events that look for roles of its driver.
     pub names_roles: std::sync::OnceLock<()>,
+    /// The graph holds its poses: a clip that has ended keeps its effects
+    /// until its track takes another clip or stops.
+    pub holds_pose: bool,
     pub names: EventNames,
 }
 

@@ -1305,7 +1305,7 @@ fn a_playlist_of_a_clip_is_only_reported() -> Result<()> {
             reader.sounds.process_completions();
             assert_eq!(reader.sounds.take_finished(), [(id, Some(OWNER))]);
             assert_eq!(reader.unimplemented.get("Audio_Playlist").copied(), refused);
-            assert_eq!(reader.clip_sound_failures.len(), 1);
+            assert_eq!(reader.clip_failures.len(), 1);
         });
     }
     Ok(())
@@ -1329,7 +1329,7 @@ fn unknown_names_of_clips_are_counted_and_never_refused() -> Result<()> {
         let counted: Vec<_> = reader.unresolved_clip_sounds.iter().collect();
         assert_eq!(counted, [(&"foot_step".to_owned(), &12)]);
         assert!(reader.unimplemented.is_empty());
-        assert!(reader.clip_sound_failures.is_empty());
+        assert!(reader.clip_failures.is_empty());
     });
     Ok(())
 }

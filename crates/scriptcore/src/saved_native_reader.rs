@@ -240,12 +240,15 @@ pub(crate) struct Reader {
     /// Samples already refused because the mixer could not decode them.
     #[cfg(native_stubs)]
     failed_samples: HashSet<String>,
-    /// Names and checks of the clip sounds already reported as unplayable.
+    /// What clips asked for in vain, by name and check, each reported once.
     #[cfg(native_stubs)]
-    clip_sound_failures: HashSet<(String, String)>,
+    clip_failures: HashSet<(String, String)>,
     /// How often clips asked for names the audio tables do not have.
     #[cfg(native_stubs)]
     unresolved_clip_sounds: HashMap<String, u32>,
+    /// Effects that end with their clips.
+    #[cfg(native_stubs)]
+    clip_effects: Vec<sacs::ClipEffect>,
     /// The clips whose events started object sounds, by the sound's ID. An
     /// ID stays here until another object sound takes it.
     #[cfg(native_stubs)]
@@ -844,7 +847,9 @@ impl SavedNativeReader {
             #[cfg(native_stubs)]
             failed_samples: Default::default(),
             #[cfg(native_stubs)]
-            clip_sound_failures: HashSet::new(),
+            clip_failures: HashSet::new(),
+            #[cfg(native_stubs)]
+            clip_effects: Vec::new(),
             #[cfg(native_stubs)]
             unresolved_clip_sounds: HashMap::new(),
             #[cfg(native_stubs)]
@@ -4442,11 +4447,11 @@ fn clip_detail(clip: Tgi) -> String {
     format!(" clip={clip}")
 }
 
-/// Clips repeat, so each of their sounds is reported once.
+/// Clips repeat, so each of their failures is reported once.
 #[cfg(native_stubs)]
 fn is_new_clip_failure(reader: &mut Reader, check: &str, name: &str) -> bool {
     let failure = (name.to_owned(), check.to_owned());
-    reader.clip_sound_failures.insert(failure)
+    reader.clip_failures.insert(failure)
 }
 
 /// Counts a clip's name that the audio tables do not have. The original
