@@ -7,7 +7,7 @@ use std::{
 use anyhow::{ensure, Context, Result};
 use glob::{MatchOptions, Pattern};
 
-use crate::{find_packages, mount_order, Source};
+use crate::{find_packages, mount_order, Source, STORE};
 
 const MATCH_OPTIONS: MatchOptions = MatchOptions {
     case_sensitive: false,
@@ -86,7 +86,9 @@ impl GameInstall {
     /// Adds a user-data directory explicitly supplied by the caller.
     ///
     /// Its Mods directory may define Priority and PackedFile rules in Resource.cfg.
+    /// Like the game, a mount leaves out those of its packages that cannot be opened.
     pub fn with_user_content(mut self, root: &Path) -> Result<Self> {
+        let installed = self.sources.len();
         let root = root
             .canonicalize()
             .with_context(|| format!("cannot resolve {}", root.display()))?;
@@ -116,7 +118,7 @@ impl GameInstall {
             ("Collections", 500),
             ("Library", 500),
             ("InstalledWorlds", 500),
-            ("DCCache", STORE_PRIORITY),
+            (STORE, STORE_PRIORITY),
         ] {
             let path = root.join(name);
             if path.is_dir() {
@@ -124,6 +126,9 @@ impl GameInstall {
                     self.add_file(file, name, priority);
                 }
             }
+        }
+        for source in &mut self.sources[installed..] {
+            source.optional = true;
         }
         Ok(self)
     }
@@ -222,6 +227,7 @@ impl GameInstall {
             path,
             priority,
             label: label.to_owned(),
+            optional: false,
         });
     }
 }

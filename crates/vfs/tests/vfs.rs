@@ -653,3 +653,60 @@ fn a_lookup_opens_the_paired_key_only_when_the_exact_one_is_absent() {
     assert_eq!(read(key(CLIP, 0, 0x0800_0005)), None);
     assert_eq!(vfs.iter().count(), vfs.len());
 }
+
+#[test]
+fn a_damaged_user_package_is_left_out_and_a_damaged_game_package_is_an_error() {
+    let temp = tempfile::tempdir().unwrap();
+    let game = temp.path().join("game");
+    let user = temp.path().join("user");
+    package(&game.join("GameData/a.package"), &[(KEY, b"game", false)]);
+    for (file, bytes) in [("Mods/Packages/b", b"b"), ("Mods/Packages/d", b"d")] {
+        let key = Tgi {
+            instance: u64::from(bytes[0]),
+            ..KEY
+        };
+        package(
+            &user.join(file).with_extension("package"),
+            &[(key, bytes, false), (OTHER, bytes, false)],
+        );
+    }
+    package(&user.join("DCCache/b.dbc"), &[(OTHER, b"store", false)]);
+    let mount = |game: &Path| {
+        let install = GameInstall::discover(game).unwrap();
+        let install = install.with_user_content(&user).unwrap();
+        Vfs::with_cache(install.sources().to_vec(), &temp.path().join("index"))
+    };
+    assert_eq!(mount(&game).unwrap().len(), 4);
+
+    let damaged = [
+        user.join("Mods/Packages/a.package"),
+        user.join("Mods/Packages/c.package"),
+        user.join("DCCache/a.dbc"),
+    ];
+    for path in &damaged {
+        fs::write(path, b"not a package").unwrap();
+    }
+    // The second mount cannot take the index of the first for a complete one.
+    for _ in 0..2 {
+        let vfs = mount(&game).unwrap();
+        assert_eq!(vfs.len(), 4);
+        assert_eq!(vfs.package_counts()["Mods"], 2);
+        assert_eq!(vfs.package_counts()["DCCache"], 1);
+        assert_eq!(vfs.copy_count(&OTHER).unwrap(), 3);
+        assert_eq!(
+            vfs.read_copy(&OTHER, 2).unwrap().unwrap().as_ref(),
+            b"store"
+        );
+        for instance in [KEY.instance, u64::from(b'b'), u64::from(b'd')] {
+            let row = vfs.get(&Tgi { instance, ..KEY }).unwrap();
+            vfs.read(&row).unwrap();
+        }
+        let mut seen = 0;
+        vfs.visit_physical_type(KEY.type_id, |_, _, _| seen += 1)
+            .unwrap();
+        assert_eq!(seen, 3);
+    }
+
+    fs::write(game.join("GameData/b.package"), b"not a package").unwrap();
+    assert!(mount(&game).is_err());
+}

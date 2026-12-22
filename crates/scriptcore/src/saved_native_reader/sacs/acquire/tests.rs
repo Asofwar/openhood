@@ -332,6 +332,51 @@ fn default_priority_uses_the_graph_for_saved_and_new_handles() -> Result<()> {
     Ok(())
 }
 
+/// The answer for a damaged mod graph is that of a missing one. Only a sound
+/// container that cannot be understood here is a refusal.
+#[cfg(native_stubs)]
+#[test]
+fn a_damaged_graph_is_not_loaded_and_an_unknown_one_is_an_error() {
+    let read = |bytes: Vec<u8>| read_graph(key(0), Ok(Some(Cow::Owned(bytes))));
+    assert!(read_graph(key(0), Ok(None)).unwrap().is_none());
+    assert!(read_graph(key(0), Err(anyhow::anyhow!("no stream")))
+        .unwrap()
+        .is_none());
+    assert!(read(b"not a container".to_vec()).unwrap().is_none());
+    // One internal block: a graph without actors, parameters and states.
+    let container = |version: u32| {
+        let mut root = b"S_SM".to_vec();
+        for word in [
+            version,
+            12,
+            0,
+            0,
+            0,
+            0,
+            0xdead_beef,
+            0,
+            17_500,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ] {
+            root.extend(word.to_le_bytes());
+        }
+        let mut bytes = Vec::new();
+        for word in [3, 1, 0, 0, 1, 0, 0, GRAPH_TYPE, 0, 44, root.len() as u32] {
+            bytes.extend(word.to_le_bytes());
+        }
+        bytes.extend(root);
+        bytes
+    };
+    let sound = container(0x202);
+    assert!(read(sound[..60].to_vec()).unwrap().is_none());
+    assert!(read(sound).unwrap().is_some());
+    assert!(read(container(0x203)).is_err());
+}
+
 #[test]
 fn cached_graphs_return_independent_drivers_and_only_cold_requests_yield() -> Result<()> {
     let _guard = TEST_WORLD

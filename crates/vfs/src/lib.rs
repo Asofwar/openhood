@@ -29,7 +29,12 @@ pub struct Source {
     path: PathBuf,
     priority: i32,
     label: String,
+    /// Whether a package that cannot be opened is left out, not an error.
+    optional: bool,
 }
+
+/// The label of the store content. The game mounts it as one database.
+const STORE: &str = "DCCache";
 
 impl Source {
     /// Creates a source. Higher priorities override lower priorities; among
@@ -42,6 +47,7 @@ impl Source {
             path,
             priority,
             label,
+            optional: false,
         }
     }
 
@@ -126,6 +132,7 @@ struct File {
     label: String,
     stamp: Stamp,
     priority: i32,
+    optional: bool,
     package: OnceLock<Package>,
 }
 
@@ -205,30 +212,34 @@ impl Vfs {
     }
 
     fn open(sources: &[Source], path: Option<&Path>, refresh: bool) -> Result<Self> {
-        let (files, package_counts) = collect_files(sources)?;
+        let files = collect_files(sources)?;
         let manifest = cache::manifest(&files);
         if let Some(path) = path.filter(|_| !refresh) {
             if let Ok((rows, overrides)) = cache::load(path, &manifest, files.len()) {
                 return Ok(Self {
+                    package_counts: package_counts(&files),
                     files,
                     rows,
                     overrides,
-                    package_counts,
                     cache_hit: true,
                     shadowed: OnceLock::new(),
                 });
             }
         }
-        let (rows, overrides) = build_index(&files)?;
-        if let Some(path) = path {
+        let packages = files.len();
+        let (files, rows, overrides) = build_index(files)?;
+        // The manifest names every file, so that an index without some of
+        // them is not stored: the next mount tries them again.
+        let complete = files.len() == packages;
+        if let Some(path) = path.filter(|_| complete) {
             cache::save(path, &manifest, &rows, overrides)
                 .with_context(|| format!("cannot save VFS cache {}", path.display()))?;
         }
         Ok(Self {
+            package_counts: package_counts(&files),
             files,
             rows,
             overrides,
-            package_counts,
             cache_hit: false,
             shadowed: OnceLock::new(),
         })
@@ -360,8 +371,15 @@ impl Vfs {
             }
             others.sort_unstable_by_key(|row| (row.tgi, Reverse(row.package), row.entry));
             // A resource database can occur at most once in the result,
-            // even if its physical package has duplicate index entries.
-            others.dedup_by_key(|row| (row.tgi, row.package));
+            // even if its physical package has duplicate index entries. The
+            // files of the store are one database.
+            let store = |row: &ResourceRef| self.files[row.package as usize].label == STORE;
+            others.retain(|row| {
+                !store(row) || !self.get(&row.tgi).is_some_and(|winner| store(&winner))
+            });
+            others.dedup_by(|row, kept| {
+                row.tgi == kept.tgi && (row.package == kept.package || store(row) && store(kept))
+            });
             let _ = self.shadowed.set(others);
         }
         let rows = self.shadowed.get().context("missing resource copy index")?;
@@ -405,7 +423,8 @@ impl Vfs {
             .any(|row| matches(&self.files[row.package as usize].label)))
     }
 
-    /// Number of mounted packages containing this complete key. A deletion
+    /// Number of mounted databases containing this complete key: every package
+    /// is one, and the whole store is one. A deletion
     /// marker has an index entry even though there is no readable stream.
     pub fn copy_count(&self, key: &Tgi) -> Result<usize> {
         Ok(usize::from(self.get(key).is_some()) + self.other_sources(key)?.len())
@@ -512,7 +531,15 @@ impl Vfs {
     }
 }
 
-fn collect_files(sources: &[Source]) -> Result<(Vec<File>, BTreeMap<String, usize>)> {
+fn package_counts(files: &[File]) -> BTreeMap<String, usize> {
+    let mut counts = BTreeMap::new();
+    for file in files {
+        *counts.entry(file.label.clone()).or_default() += 1;
+    }
+    counts
+}
+
+fn collect_files(sources: &[Source]) -> Result<Vec<File>> {
     let mut owners = HashMap::new();
     for (source_id, source) in sources.iter().enumerate() {
         let path = source
@@ -536,21 +563,18 @@ fn collect_files(sources: &[Source]) -> Result<(Vec<File>, BTreeMap<String, usiz
     let mut ordered: Vec<_> = owners.into_iter().collect();
     ordered.sort_by_cached_key(|(path, rule)| (*rule, Reverse(mount_order(path))));
 
-    let mut package_counts = BTreeMap::new();
     let mut files = Vec::with_capacity(ordered.len());
     for (path, (priority, Reverse(source_id))) in ordered {
-        *package_counts
-            .entry(sources[source_id].label.clone())
-            .or_default() += 1;
         files.push(File {
             stamp: Stamp::read(&path)?,
             path,
             label: sources[source_id].label.clone(),
             priority,
+            optional: sources[source_id].optional,
             package: OnceLock::new(),
         });
     }
-    Ok((files, package_counts))
+    Ok(files)
 }
 
 fn assign(
@@ -589,34 +613,49 @@ fn find_packages(path: &Path) -> Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
-fn build_index(files: &[File]) -> Result<(Vec<ResourceRef>, usize)> {
+/// Indexes the files and returns those that belong to the index. A package of
+/// the player that cannot be opened is named in the log and left out.
+fn build_index(files: Vec<File>) -> Result<(Vec<File>, Vec<ResourceRef>, usize)> {
     ensure!(u32::try_from(files.len()).is_ok(), "too many packages");
-    let indices: Result<Vec<_>> = files
+    let indices: Vec<Result<Vec<Tgi>>> = files
         .par_iter()
-        .enumerate()
-        .map(|(package, file)| {
-            let package_index = file.open()?;
-            let entries = package_index.entries();
+        .map(|file| {
+            let package = file.open()?;
+            let entries = package.entries();
             ensure!(
                 u32::try_from(entries.len()).is_ok(),
                 "too many entries in {}",
                 file.path.display()
             );
-            Ok(entries
-                .iter()
-                .enumerate()
-                .map(|(entry, node)| ResourceRef {
-                    tgi: node.tgi,
-                    package: package as u32,
-                    entry: entry as u32,
-                })
-                .collect::<Vec<_>>())
+            Ok(entries.iter().map(|entry| entry.tgi).collect())
         })
         .collect();
-    let mut rows: Vec<_> = indices?.into_iter().flatten().collect();
+    let mut kept = Vec::with_capacity(files.len());
+    let mut rows = Vec::new();
+    for (file, index) in files.into_iter().zip(indices) {
+        match index {
+            Ok(keys) => {
+                let package = kept.len() as u32;
+                rows.extend(
+                    keys.into_iter()
+                        .enumerate()
+                        .map(|(entry, tgi)| ResourceRef {
+                            tgi,
+                            package,
+                            entry: entry as u32,
+                        }),
+                );
+                kept.push(file);
+            }
+            Err(error) if file.optional => {
+                eprintln!("VFS_PACKAGE_SKIPPED label={} error={error:#}", file.label);
+            }
+            Err(error) => return Err(error),
+        }
+    }
     rows.par_sort_unstable_by_key(|row| (row.tgi, Reverse(row.package), row.entry));
     let total = rows.len();
     rows.dedup_by_key(|row| row.tgi);
     let overrides = total - rows.len();
-    Ok((rows, overrides))
+    Ok((kept, rows, overrides))
 }

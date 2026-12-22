@@ -474,8 +474,35 @@ internal static class PInvokeRedirectTests
         marshaler.CleanUpNativeData(result);
         Require(nextResult != result && marshaler.MarshalNativeToManaged(nextResult) is XmlDocument,
             "late cleanup cannot release a later result");
+        CheckDamagedXml(marshaler, bridge, parse);
+
         IntPtr rejected = ParseXml(parse, Encoding.UTF8.GetBytes("<!DOCTYPE root [<!ENTITY x 'value'>]><root>&x;</root>"));
         Require(rejected == IntPtr.Zero, "DTD resource is rejected");
+    }
+
+    /// A document of a mod is read up to its first error, and an end tag closes
+    /// the current element under any name. None of them ends the session.
+    private static void CheckDamagedXml(ICustomMarshaler marshaler, Type bridge, MethodInfo parse)
+    {
+        foreach (string[] sample in new[]
+        {
+            new[] { "<a><b x='1'>t</c><d/></a>", "<a><b x=\"1\">t</b><d /></a>" },
+            new[] { "<a><b x='&lt;&#65;'>t &amp; u</b><c>", "<a><b x=\"&lt;A\">t &amp; u</b><c /></a>" },
+            new[] { "<?xml version='1.0'?><!-- n --><a>\n <b><![CDATA[1<2]]></b>\n <c y=></a>", "<a><b>1&lt;2</b></a>" },
+            new[] { "<a><b/>&none;<c/></a>", "<a><b /></a>" },
+            new[] { "<a/></a><b/>", "<a />" },
+            new[] { "<a/><b/>", "<a />" },
+            new[] { "<a><b/></a", "<a><b /></a>" },
+            new[] { "not a document", "" }
+        })
+        {
+            IntPtr result = ParseXml(parse, Encoding.UTF8.GetBytes(sample[0]));
+            var document = marshaler.MarshalNativeToManaged(result) as XmlDocument;
+            Require(document != null && document.OuterXml == sample[1],
+                "damaged XML " + sample[0] + " gives " + (document == null ? "no document" : document.OuterXml));
+        }
+        Require(ParseXml(parse, new byte[2048001]) == IntPtr.Zero, "a longer resource has no document");
+        bridge.GetMethod("CheckFailures", BindingFlags.Static | BindingFlags.NonPublic).Invoke(null, null);
     }
 
     private static void CheckSlotNamesResult()

@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading;
 using System.Xml;
 
@@ -9,7 +10,7 @@ namespace OpenHood.Compat
     /// <summary>Parses installed XML bytes for the managed Simulator facade.</summary>
     internal static class ResourceBridge
     {
-        private const int MaxXmlBytes = 64 * 1024 * 1024;
+        private const int MaxXmlBytes = 2048000;
         private static readonly XmlParser parser = Parse;
         private static Exception firstFailure;
 
@@ -38,7 +39,7 @@ namespace OpenHood.Compat
             {
                 ulong size = length.ToUInt64();
                 if (data == IntPtr.Zero || size == 0 || size > MaxXmlBytes)
-                    throw new ArgumentException("Invalid XML resource payload.");
+                    return IntPtr.Zero;
 
                 var bytes = new byte[(int)size];
                 Marshal.Copy(data, bytes, 0, bytes.Length);
@@ -49,9 +50,25 @@ namespace OpenHood.Compat
                     MaxCharactersInDocument = MaxXmlBytes
                 };
                 var document = new XmlDocument { XmlResolver = null };
-                using (var stream = new MemoryStream(bytes, false))
-                using (var reader = XmlReader.Create(stream, settings))
-                    document.Load(reader);
+                try
+                {
+                    using (var stream = new MemoryStream(bytes, false))
+                    using (var reader = XmlReader.Create(stream, settings))
+                        document.Load(reader);
+                }
+                catch (XmlException error)
+                {
+                    string text;
+                    using (var reader = new StreamReader(new MemoryStream(bytes, false), Encoding.UTF8, true))
+                        text = reader.ReadToEnd();
+                    // What the original makes of a document type is not known.
+                    if (text.Contains("<!DOCTYPE"))
+                        throw;
+                    document = new DamagedXml(text).Read();
+                    XmlElement root = document.DocumentElement;
+                    Console.Error.WriteLine("XML_DAMAGED root=" + (root == null ? "none" : root.Name)
+                        + " error=" + error.Message);
+                }
                 return OpaqueReferenceMarshaler.TransferResult(document);
             }
             catch (Exception error)
@@ -59,6 +76,183 @@ namespace OpenHood.Compat
                 Interlocked.CompareExchange(ref firstFailure, error, null);
                 return IntPtr.Zero;
             }
+        }
+    }
+
+    /// <summary>
+    /// Reads a document that is not well-formed as the original does: up to the
+    /// first error, with the elements met before it. An end tag closes the
+    /// current element without a look at its name.
+    /// </summary>
+    internal sealed class DamagedXml
+    {
+        private readonly string text;
+        private readonly XmlDocument document = new XmlDocument { XmlResolver = null };
+        private int position;
+
+        internal DamagedXml(string text)
+        {
+            this.text = text;
+        }
+
+        internal XmlDocument Read()
+        {
+            try
+            {
+                XmlNode parent = document;
+                while (parent != null && position < text.Length)
+                    parent = Step(parent);
+            }
+            catch (XmlException)
+            {
+                // A name that no document can hold ends the reading as well.
+            }
+            catch (InvalidOperationException)
+            {
+                // So does a second root.
+            }
+            return document;
+        }
+
+        /// The element that holds what follows, or nothing after an error.
+        private XmlNode Step(XmlNode parent)
+        {
+            if (text[position] != '<')
+                return AddText(parent, Unescape(Until("<") ?? Rest()));
+            if (Skip("<!--"))
+                return Until("-->") != null && Skip("-->") ? parent : null;
+            if (Skip("<?"))
+                return Until("?>") != null && Skip("?>") ? parent : null;
+            if (Skip("<![CDATA["))
+            {
+                string data = Until("]]>");
+                return data != null && Skip("]]>") ? AddText(parent, data) : null;
+            }
+            if (Skip("</"))
+            {
+                bool closed = Name() != null && Space() && Skip(">");
+                return closed && parent != document ? parent.ParentNode : null;
+            }
+            position++;
+            return Element(parent);
+        }
+
+        private XmlNode Element(XmlNode parent)
+        {
+            string name = Name();
+            if (name == null)
+                return null;
+            XmlElement element = document.CreateElement(name);
+            while (Space() && !Skip(">"))
+            {
+                if (Skip("/>"))
+                {
+                    parent.AppendChild(element);
+                    return parent;
+                }
+                string attribute = Name();
+                if (attribute == null || !Space() || !Skip("=") || !Space() || position == text.Length)
+                    return null;
+                string quote = text.Substring(position, 1);
+                if (quote != "'" && quote != "\"")
+                    return null;
+                position++;
+                string value = Unescape(Until(quote));
+                if (value == null || !Skip(quote))
+                    return null;
+                element.SetAttribute(attribute, value);
+            }
+            parent.AppendChild(element);
+            return element;
+        }
+
+        private XmlNode AddText(XmlNode parent, string value)
+        {
+            if (value == null)
+                return null;
+            if (parent != document && value.Trim(' ', '\t', '\r', '\n').Length != 0)
+                parent.AppendChild(document.CreateTextNode(value));
+            return parent;
+        }
+
+        private bool Skip(string token)
+        {
+            if (string.CompareOrdinal(text, position, token, 0, token.Length) != 0)
+                return false;
+            position += token.Length;
+            return true;
+        }
+
+        private bool Space()
+        {
+            while (position < text.Length && " \t\r\n".IndexOf(text[position]) >= 0)
+                position++;
+            return true;
+        }
+
+        private string Until(string token)
+        {
+            int end = text.IndexOf(token, position, StringComparison.Ordinal);
+            if (end < 0)
+                return null;
+            string part = text.Substring(position, end - position);
+            position = end;
+            return part;
+        }
+
+        private string Rest()
+        {
+            string part = text.Substring(position);
+            position = text.Length;
+            return part;
+        }
+
+        private string Name()
+        {
+            int start = position;
+            while (position < text.Length && " \t\r\n/>=<'\"&".IndexOf(text[position]) < 0)
+                position++;
+            return position == start ? null : text.Substring(start, position - start);
+        }
+
+        /// Nothing for a reference that has no meaning.
+        private static string Unescape(string value)
+        {
+            if (value == null || value.IndexOf('&') < 0)
+                return value;
+            var result = new StringBuilder();
+            string[] parts = value.Split('&');
+            result.Append(parts[0]);
+            for (int index = 1; index < parts.Length; index++)
+            {
+                int end = parts[index].IndexOf(';');
+                string character = end < 0 ? null : Character(parts[index].Substring(0, end));
+                if (character == null)
+                    return null;
+                result.Append(character).Append(parts[index], end + 1, parts[index].Length - end - 1);
+            }
+            return result.ToString();
+        }
+
+        private static string Character(string name)
+        {
+            switch (name)
+            {
+                case "lt": return "<";
+                case "gt": return ">";
+                case "amp": return "&";
+                case "quot": return "\"";
+                case "apos": return "'";
+            }
+            bool hexadecimal = name.StartsWith("#x", StringComparison.Ordinal);
+            if (name.Length < 2 || name[0] != '#')
+                return null;
+            int code;
+            bool number = int.TryParse(name.Substring(hexadecimal ? 2 : 1),
+                hexadecimal ? System.Globalization.NumberStyles.AllowHexSpecifier : System.Globalization.NumberStyles.None,
+                System.Globalization.CultureInfo.InvariantCulture, out code);
+            bool valid = number && code > 0 && code <= 0x10ffff && (code < 0xd800 || code > 0xdfff);
+            return valid ? char.ConvertFromUtf32(code) : null;
         }
     }
 }
