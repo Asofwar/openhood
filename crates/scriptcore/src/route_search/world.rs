@@ -83,18 +83,20 @@ impl SearchCache {
             .edited
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let current = match edited.take().filter(|e| e.revisions == revisions) {
-            Some(current) => {
+        let current = match edited.take() {
+            Some(current) if current.revisions == revisions => {
                 crate::native_profile::tally("cache.edited.hit");
                 current
             }
-            None => {
+            last => {
                 crate::native_profile::tally("cache.edited.miss");
                 let mut portals = Arc::clone(&data.portals);
-                super::geometry::apply_updates(&mut portals, routing);
+                let last = last.as_ref().map(|last| (&*last.portals, &last.edits));
+                let edits = super::geometry::apply_updates(&mut portals, last, routing);
                 EditedPortals {
                     revisions,
                     portals,
+                    edits,
                     overlaid: None,
                 }
             }
@@ -249,6 +251,8 @@ type PortalTables = Arc<[(u64, LotPortals)]>;
 struct EditedPortals {
     revisions: [u64; 4],
     portals: PortalTables,
+    /// The edits that made them, to keep the lots that a change leaves alone.
+    edits: super::geometry::AppliedEdits,
     /// `portals` with the places of misplaced owners, at that revision.
     overlaid: Option<(u64, PortalTables)>,
 }
@@ -908,7 +912,7 @@ pub(super) mod tests {
         let mut routing = crate::saved_world_routing::routing_fixture(1, false);
         let fresh = |routing: &crate::saved_world_routing::SavedWorldRouting| {
             let mut portals = Arc::clone(&base);
-            super::super::geometry::apply_updates(&mut portals, routing);
+            super::super::geometry::apply_updates(&mut portals, None, routing);
             portals
         };
         let first = cache.edited_portals(&routing).unwrap();
@@ -932,6 +936,18 @@ pub(super) mod tests {
             &edited,
             &cache.edited_portals(&routing).unwrap()
         ));
+        // An owner that is not on the lot leaves its edited floors alone.
+        routing.set_footprint_registration(555, false);
+        let other = cache.edited_portals(&routing).unwrap();
+        let floor = |tables: &PortalTables| {
+            let geometry = tables[0].1.geometry.as_ref().unwrap();
+            std::ptr::from_ref(geometry.levels().next().unwrap())
+        };
+        assert_eq!(floor(&other), floor(&edited));
+        assert_ne!(floor(&fresh(&routing)), floor(&edited));
+        assert_eq!(other, fresh(&routing));
+        routing.set_footprint_registration(102, true);
+        assert_eq!(cache.edited_portals(&routing).unwrap(), first);
     }
 
     /// A visitor without a registered shape walks across a lot.

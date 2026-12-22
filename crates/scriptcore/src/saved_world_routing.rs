@@ -267,6 +267,12 @@ impl SavedWorldRouting {
         self.portals.remove(&id);
         self.shape_spaces.remove(&id);
         self.stairs.retain(|(lot, _), _| *lot != id);
+        let visitors = self.settled.iter();
+        let visitors = visitors.filter(|&(&owner, s)| s.lot == id && !self.owner_removed(owner));
+        // They now stand outside every lot, not where they were saved.
+        for owner in visitors.map(|(&owner, _)| owner).collect::<Vec<_>>() {
+            self.wait_for_place(owner);
+        }
         self.settled.retain(|_, settled| settled.lot != id);
     }
 
