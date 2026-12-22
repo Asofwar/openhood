@@ -148,7 +148,7 @@ pub(crate) fn find_slot_resource<T>(
         return Ok(Some(table));
     }
     let vfs = resources::player_vfs()?;
-    vfs.get(&key)
+    vfs.find(&key)
         .map(|entry| decode(&vfs.read(&entry)?))
         .transpose()
 }

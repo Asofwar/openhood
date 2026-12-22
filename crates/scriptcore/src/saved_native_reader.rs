@@ -241,9 +241,15 @@ pub(crate) struct Reader {
     /// Samples already refused because the mixer could not decode them.
     #[cfg(native_stubs)]
     failed_samples: HashSet<String>,
-    /// Names and checks of the clip sounds already reported as unplayable.
+    /// What clips asked for in vain, by name and check, each reported once.
     #[cfg(native_stubs)]
-    clip_sound_failures: HashSet<(String, String)>,
+    clip_failures: HashSet<(String, String)>,
+    /// How often clips asked for names the audio tables do not have.
+    #[cfg(native_stubs)]
+    unresolved_clip_sounds: HashMap<String, u32>,
+    /// Effects that end with their clips.
+    #[cfg(native_stubs)]
+    clip_effects: Vec<sacs::ClipEffect>,
     /// The clips whose events started object sounds, by the sound's ID. An
     /// ID stays here until another object sound takes it.
     #[cfg(native_stubs)]
@@ -350,6 +356,8 @@ pub(crate) struct Reader {
     floor_features: HashMap<u64, rooms::features::Grid>,
     #[cfg(native_stubs)]
     terrain_surfaces: rooms::terrain_surface::Cache,
+    #[cfg(native_stubs)]
+    rugs: footsteps::Rugs,
     #[cfg(any(native_stubs, test))]
     dynamic: HashMap<u64, DynamicObject>,
     /// Native objects that remain alive after losing their script binding.
@@ -472,6 +480,8 @@ pub(super) use created_sim::{stage_sim, CreatedSim};
 pub(crate) mod display_level;
 #[cfg(native_stubs)]
 pub(crate) mod footprints;
+#[cfg(native_stubs)]
+pub(crate) mod footsteps;
 #[cfg(any(native_stubs, test))]
 mod line_of_sight;
 pub(crate) mod location_events;
@@ -563,6 +573,7 @@ pub(crate) use routes::{
         route_destination_obstruction, route_point_obstruction, route_point_routable,
         route_sim_obstruction, routing_blocker_check_2d, set_route_profile, slot_obstruction,
     },
+    portal_fill::PortalFills,
     route_start_argument,
     slot_portals::refresh as refresh_slot_portals,
 };
@@ -844,7 +855,11 @@ impl SavedNativeReader {
             #[cfg(native_stubs)]
             failed_samples: Default::default(),
             #[cfg(native_stubs)]
-            clip_sound_failures: HashSet::new(),
+            clip_failures: HashSet::new(),
+            #[cfg(native_stubs)]
+            clip_effects: Vec::new(),
+            #[cfg(native_stubs)]
+            unresolved_clip_sounds: HashMap::new(),
             #[cfg(native_stubs)]
             clip_sounds: HashMap::new(),
             #[cfg(native_stubs)]
@@ -938,6 +953,8 @@ impl SavedNativeReader {
             floor_features: HashMap::new(),
             #[cfg(native_stubs)]
             terrain_surfaces: Default::default(),
+            #[cfg(native_stubs)]
+            rugs: Default::default(),
             #[cfg(any(native_stubs, test))]
             dynamic: HashMap::new(),
             #[cfg(native_stubs)]
@@ -1094,6 +1111,7 @@ impl SavedNativeReader {
         reader.animation_rigs = animation_rigs;
         reader.query_revision = reader.query_revision.wrapping_add(1);
         reader.look_bindings.get_mut().clear();
+        slot_links::follow_saved_bones(reader);
         Ok(())
     }
 
@@ -2174,6 +2192,8 @@ pub(super) fn attach_effect_to_slot(
     Ok(attached)
 }
 
+/// The static pose of the owner: the original composes slots with the
+/// Transform, not with an animated joint above it.
 #[cfg(native_stubs)]
 pub(super) fn object_slot_pose(
     guid: u64,
@@ -2185,7 +2205,7 @@ pub(super) fn object_slot_pose(
     let world = &readers.active.as_ref()?.world;
     let object = world.get(world.handle_for_guid(guid)?)?;
     object.transform?;
-    Some((object.slot_resource, world.world_pose(guid)))
+    Some((object.slot_resource, world.transform_pose(guid)))
 }
 
 #[cfg(native_stubs)]
@@ -4246,15 +4266,22 @@ pub(crate) fn remove_object_from_manager(guid: u64) {
     // Both global and lot managers send the footprint exit (0x0A) before
     // scene exit (0x0C). A global object can still own shapes on a lot.
     let manager = manager_of_object(reader, guid);
+    let sends_exit = manager.is_some_and(|id| {
+        id != 0 && (id == reader.global_object_group || reader.lot_ids.contains(&id))
+    });
     let created = motion::builds_shape(reader, guid);
-    if let Some(routing) = reader
-        .routing
-        .as_mut()
-        .filter(|routing| !created && routing.has_owner(guid))
-    {
-        let sends_exit = manager.is_some_and(|id| {
-            id != 0 && (id == reader.global_object_group || reader.lot_ids.contains(&id))
-        });
+    let dynamic = reader.dynamic.contains_key(&guid);
+    if sends_exit && (created || dynamic) {
+        // The lot that the object leaves takes its portals out.
+        drop_portals(reader, guid);
+    }
+    if let Some(routing) = reader.routing.as_mut().filter(|routing| {
+        if created {
+            !dynamic && routing.has_transition(guid)
+        } else {
+            routing.has_owner(guid)
+        }
+    }) {
         if !sends_exit || !routing.remove_owner_shapes(guid) {
             let count = reader
                 .unimplemented
@@ -4441,11 +4468,26 @@ fn clip_detail(clip: Tgi) -> String {
     format!(" clip={clip}")
 }
 
-/// Clips repeat, so each of their sounds is reported once.
+/// Clips repeat, so each of their failures is reported once.
 #[cfg(native_stubs)]
 fn is_new_clip_failure(reader: &mut Reader, check: &str, name: &str) -> bool {
     let failure = (name.to_owned(), check.to_owned());
-    reader.clip_sound_failures.insert(failure)
+    reader.clip_failures.insert(failure)
+}
+
+/// Counts a clip's name that the audio tables do not have. The original
+/// plays nothing then, so this is no failure. The log has the first time and
+/// each further power of ten.
+#[cfg(native_stubs)]
+fn count_unresolved_clip_sound(reader: &mut Reader, name: &str) {
+    let count = reader
+        .unresolved_clip_sounds
+        .entry(name.to_owned())
+        .or_default();
+    *count = count.saturating_add(1);
+    if *count == 10_u32.pow(count.ilog10()) {
+        eprintln!("CLIP_SOUND_UNRESOLVED name={name:?} count={count}");
+    }
 }
 
 /// Reports a sound of a clip that failed after its start.
@@ -4598,7 +4640,7 @@ fn submit_object_sound(
     let speed = crate::game_time::level();
     // Name modifiers can reenter ScriptCore. Recheck the world and the
     // component after invoking the managed callback without the reader lock.
-    let (modified, sim_voice) = crate::sound_modifiers::apply(owner, name, |key| pair.suffix(key));
+    let (modified, sim_voice) = crate::sound_modifiers::apply(owner, name, |key| pair.word(key));
     let name = modified.as_str();
     let event = || format!(" event={name:?}");
     let Ok(mut readers) = READERS.lock() else {
@@ -4661,6 +4703,11 @@ fn submit_object_sound(
         }
     };
     advance_sound_clock(reader);
+    let unknown = matches!(source, crate::object_audio::Source::Unplayable);
+    // A modifier may silence a sound by an empty name.
+    if clip.is_some() && unknown && !name.is_empty() {
+        count_unresolved_clip_sound(reader, name);
+    }
     match source {
         crate::object_audio::Source::Deleted
         | crate::object_audio::Source::QualityRejected
@@ -5484,29 +5531,36 @@ pub(crate) fn remove_portals(guid: u64) -> i8 {
     let Some(reader) = readers.active.as_mut() else {
         return 0;
     };
-    let Some(object) = reader
-        .world
-        .handle_for_guid(guid)
-        .and_then(|handle| reader.world.get(handle))
-    else {
+    if reader.world.handle_for_guid(guid).is_none() {
         return 0;
+    }
+    if reader.routing.is_none() {
+        *reader
+            .unimplemented
+            .entry("RouteManager_RemovePortals")
+            .or_default() += 1;
+        return 0;
+    }
+    i8::from(drop_portals(reader, guid))
+}
+
+/// Takes all portals of the object out of the lot where it stands.
+#[cfg(native_stubs)]
+fn drop_portals(reader: &mut Reader, guid: u64) -> bool {
+    let object = reader.world.handle_for_guid(guid);
+    let Some(object) = object.and_then(|handle| reader.world.get(handle)) else {
+        return false;
     };
     let lot = reader
         .locations
         .get(&guid)
         .map_or(object.group, |location| location.lot);
-    if let Some(routing) = reader.routing.as_mut() {
-        let removed = routing.remove_portals(lot, guid);
-        if removed {
-            reader.portal_edits.remove(lot, guid);
-        }
-        return i8::from(removed);
+    let routing = reader.routing.as_mut();
+    let removed = routing.is_some_and(|routing| routing.remove_portals(lot, guid));
+    if removed {
+        reader.portal_edits.remove(lot, guid);
     }
-    *reader
-        .unimplemented
-        .entry("RouteManager_RemovePortals")
-        .or_default() += 1;
-    0
+    removed
 }
 
 /// `RouteManager_SetOceanPortalOwner` stores the GUID in the world route
@@ -6155,11 +6209,11 @@ pub(crate) fn change_dynamic_footprint(
     let object = object.and_then(|handle| reader.world.get(handle));
     let parent = object.and_then(|object| object.transform?.parent);
     let lot = on_lot(owner).or_else(|| on_lot(parent?.guid));
-    // Only the placement test of the owner reads the level so far.
-    let places = matches!(kind, DynamicFootprintKind::Discourage { placement, .. } if placement);
-    let level_offset = places
-        .then(|| contour_level(lot, object?.location?, *vertices.first()?))
-        .flatten();
+    let own = object.and_then(|object| object.location);
+    let first = vertices.first().copied();
+    let level_offset = own
+        .zip(first)
+        .and_then(|(own, first)| contour_level(reader, lot, own, first));
     (lot.is_some() || allow_world)
         && reader
             .world
@@ -6167,15 +6221,21 @@ pub(crate) fn change_dynamic_footprint(
 }
 
 /// Levels from an owner up to its contour: the original takes the level of
-/// the first vertex on the owner's lot, and 0 outside every lot.
+/// the first vertex on the owner's lot, also when that vertex lies beside the
+/// lot, and 0 for an owner outside every lot.
 #[cfg(native_stubs)]
-fn contour_level(lot: Option<u64>, own: NativeLocation, first: [f32; 3]) -> Option<i8> {
+fn contour_level(
+    reader: &Reader,
+    lot: Option<u64>,
+    own: NativeLocation,
+    first: [f32; 3],
+) -> Option<i8> {
     let Some(lot) = lot else {
         return Some(0);
     };
     let package = crate::save_resource_scope::active_package().ok()??;
     let view = crate::route_search::world_lot::LotView::read(&package, lot)?;
-    let found = view.nearest_level(view.local(first), false).ok()?;
+    let found = lot_queries::nearest_level(reader, &package, &view, first).ok()?;
     let own = if own.level == i32::MAX { 0 } else { own.level };
     Some(found.wrapping_sub(own) as i8)
 }

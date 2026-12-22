@@ -11,6 +11,7 @@ use crate::viewer_data::ColorLod;
 
 pub(crate) struct VerticalBillboard {
     pub(crate) frames: Vec<[[f32; 2]; 4]>,
+    pub(crate) plant_type: speedtree::PlantType,
     bounds: [[f32; 3]; 2],
 }
 
@@ -33,6 +34,12 @@ impl VerticalBillboard {
             cos.abs() * half.z + sin.abs() * half.x,
         );
         [(center - half).to_array(), (center + half).to_array()]
+    }
+
+    /// Width of the box along the X axis that `yaw` is measured from.
+    pub(crate) fn width(&self, yaw: f32, scale: f32) -> f32 {
+        let [min, max] = self.culling_bounds(Vec3::ZERO, yaw, scale);
+        max[0] - min[0]
     }
 
     pub(crate) fn instance(
@@ -95,19 +102,20 @@ pub(crate) fn load(vfs: &Vfs, model: Tgi) -> Result<ColorLod> {
         ..model
     };
     let entry = vfs
-        .get(&spt)
+        .find(&spt)
         .with_context(|| format!("missing SpeedTree definition {spt}"))?;
-    let atlas = speedtree::billboard(&vfs.read(&entry)?, model.group)?
+    let definition = vfs.read(&entry)?;
+    let atlas = speedtree::billboard(&definition, model.group)?
         .with_context(|| format!("SpeedTree model {model} has no baked vertical billboard"))?;
     ensure!(
         !atlas.frames.is_empty(),
         "SpeedTree model {model} has no baked vertical billboard"
     );
-    vfs.get(&atlas.texture)
+    vfs.find(&atlas.texture)
         .with_context(|| format!("missing SpeedTree billboard image {}", atlas.texture))?;
 
     let entry = vfs
-        .get(&model)
+        .find(&model)
         .with_context(|| format!("missing SpeedTree metadata {model}"))?;
     let bounds = speedtree::bounds(&vfs.read(&entry)?, model)?;
     let [[left, base, _], [right, top, _]] = bounds;
@@ -140,6 +148,7 @@ pub(crate) fn load(vfs: &Vfs, model: Tgi) -> Result<ColorLod> {
         vertex_colors: Box::default(),
         vertical_billboard: Some(VerticalBillboard {
             frames: atlas.frames,
+            plant_type: speedtree::plant_type(&definition)?,
             bounds,
         }),
     })
@@ -155,18 +164,26 @@ mod tests {
     fn culling_bounds_rotate_an_asymmetric_box_at_the_authored_scale() {
         let billboard = VerticalBillboard {
             frames: vec![[[0.; 2]; 4]],
+            plant_type: speedtree::PlantType::Large,
             bounds: [[-2., -1., 3.], [4., 5., 8.]],
         };
         let [lower, upper] =
             billboard.culling_bounds(Vec3::new(10., 20., 30.), std::f32::consts::FRAC_PI_2, 2.);
         assert!(Vec3::from_array(lower).abs_diff_eq(Vec3::new(16., 18., 22.), 1e-5));
         assert!(Vec3::from_array(upper).abs_diff_eq(Vec3::new(26., 30., 34.), 1e-5));
+        for (yaw, width) in [
+            (0., 12.),
+            (std::f32::consts::FRAC_PI_4, 22. * 0.5_f32.sqrt()),
+        ] {
+            assert!((billboard.width(yaw, 2.) - width).abs() < 1e-4);
+        }
     }
 
     #[test]
     fn vertical_frames_follow_camera_azimuth_and_instance_yaw() {
         let billboard = VerticalBillboard {
             frames: vec![[[0.; 2]; 4]; 7],
+            plant_type: speedtree::PlantType::Large,
             bounds: [[-1.; 3], [1.; 3]],
         };
         let sector = std::f32::consts::TAU / 7.;
@@ -188,6 +205,7 @@ mod tests {
     fn one_frame_selects_the_same_rectangle_twice() {
         let billboard = VerticalBillboard {
             frames: vec![[[0.; 2]; 4]],
+            plant_type: speedtree::PlantType::Large,
             bounds: [[-1.; 3], [1.; 3]],
         };
         assert_eq!(billboard.frame_selection([0., 0., 1.], 0.), (0, 0, 0.25));

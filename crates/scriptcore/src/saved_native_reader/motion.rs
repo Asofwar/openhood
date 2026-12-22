@@ -170,7 +170,7 @@ pub(super) fn shape_bases(reader: &Reader, guid: u64) -> Vec<(u64, NativeWorldPo
         .filter(|&(id, _)| {
             routing.has_owner(id) || routing.owner_removed(id) || builds_shape(reader, id)
         })
-        .filter_map(|(id, _)| Some((id, reader.world.world_pose(id)?)))
+        .filter_map(|(id, _)| Some((id, reader.world.transform_pose(id)?)))
         .collect()
 }
 
@@ -186,7 +186,7 @@ pub(super) fn remember_shape_poses(reader: &mut Reader, guid: u64) {
         if !reader.shape_poses.contains_key(&id)
             && (routing.has_lot_shape(id) || routing.blockers.exterior_info(id).is_some())
         {
-            if let Some(pose) = reader.world.world_pose(id) {
+            if let Some(pose) = reader.world.transform_pose(id) {
                 reader.shape_poses.insert(id, ShapePose::at(pose));
             }
         }
@@ -238,7 +238,7 @@ pub(super) fn place_shapes(reader: &mut Reader, guid: u64, anywhere: bool) {
         super::footprints::load_saved(reader, guid);
     }
     let on_carrier = super::footprints::on_carrier(reader, guid);
-    let after = reader.world.world_pose(guid);
+    let after = reader.world.transform_pose(guid);
     let (lot, level) = standing_place(reader, guid);
     let Some(routing) = reader
         .routing
@@ -263,8 +263,8 @@ pub(super) fn place_shapes(reader: &mut Reader, guid: u64, anywhere: bool) {
     if exterior.is_none() && !routing.has_lot_shape(guid) {
         if waited {
             routing.forget_shapeless(guid);
-            // Building a lot shape for it is not supported, so the object
-            // is no obstacle there. A world footprint ended on the carrier.
+            // Building a lot shape for a Sim is not supported, so it is no
+            // obstacle there. A world footprint ended on the carrier.
             if footprint.is_some_and(|state| state.routing_areas(false).next().is_some()) {
                 let before = reader.shape_poses.get(&guid).map(|p| p.registered);
                 trace_carry_refused(guid, "no_shape", before, after, lot, level);
@@ -381,7 +381,7 @@ pub(super) fn place_shapes(reader: &mut Reader, guid: u64, anywhere: bool) {
 /// does after every change of it, where its saved shapes do not tell them.
 #[cfg(native_stubs)]
 fn build_anew(reader: &mut Reader, guid: u64, lot: Option<u64>, level: Option<i32>) {
-    let after = reader.world.world_pose(guid);
+    let after = reader.world.transform_pose(guid);
     let built = match (after, lot, level) {
         (None, ..) => Err("no_pose"),
         (_, None | Some(0), _) => Err("no_lot"),
@@ -404,10 +404,7 @@ fn build_anew(reader: &mut Reader, guid: u64, lot: Option<u64>, level: Option<i3
     let poses = reader.shape_poses.get_mut(&guid);
     let before = poses.as_ref().map(|poses| poses.registered);
     let cause = match registered {
-        Ok(complete) => {
-            if !complete {
-                trace_carry_refused(guid, "missing_floor", before, after, lot, level);
-            }
+        Ok(()) => {
             if let (Some(poses), Some(after)) = (poses, after) {
                 poses.registered = after;
             }
@@ -450,7 +447,7 @@ pub(super) fn standing_place(reader: &Reader, guid: u64) -> (Option<u64>, Option
     match reader.locations.get(&root) {
         Some(placed) => (Some(placed.lot), Some(placed.level)),
         None => {
-            let position = reader.world.world_pose(root).map(|pose| pose.position);
+            let position = reader.world.transform_pose(root).map(|pose| pose.position);
             let group = position.and_then(|position| {
                 manager_for_position(
                     global,
@@ -477,24 +474,25 @@ pub(super) fn standing_place(reader: &Reader, guid: u64) -> (Option<u64>, Option
     }
 }
 
-/// A created object with a footprint has no saved shape to carry. A Sim's
+/// An object with a footprint but no saved shape has none to carry, so its
+/// shape is built from the footprint. It was created in play, or it was saved
+/// with every routing area off, on a carrier, or outside every lot. A Sim's
 /// and a footprint in the world are registered elsewhere.
 #[cfg(native_stubs)]
 pub(super) fn builds_shape(reader: &Reader, guid: u64) -> bool {
     let world = &reader.world;
-    reader.dynamic.contains_key(&guid)
-        && reader.footprints.contains_key(&guid)
+    reader.footprints.contains_key(&guid)
         && world
             .handle_for_guid(guid)
             .and_then(|handle| world.get(handle))
             .is_some_and(|object| !object.spatial.sim)
-        && reader
-            .routing
-            .as_ref()
-            .is_some_and(|routing| routing.blockers.exterior_info(guid).is_none())
+        && reader.routing.as_ref().is_some_and(|routing| {
+            routing.blockers.exterior_info(guid).is_none()
+                && (reader.dynamic.contains_key(&guid) || !routing.has_saved_shape(guid))
+        })
 }
 
-/// Builds the shape of a created object where it stands now, or takes it out
+/// Builds the shape of such an object where it stands now, or takes it out
 /// where the original registers none: without a manager, on a Sim or a
 /// vehicle, outside every lot, and without an enabled routing area.
 #[cfg(native_stubs)]
@@ -512,14 +510,20 @@ pub(super) fn place_created(reader: &mut Reader, guid: u64) {
             return;
         }
     }
+    footprints::load_saved(reader, guid);
     footprints::load_created(reader, guid);
-    let after = reader.world.world_pose(guid);
+    let after = reader.world.transform_pose(guid);
     let (lot, level) = standing_place(reader, guid);
     // The original registers a footprint without a level on level 0.
     let level = level.map(|level| if level == i32::MAX { 0 } else { level });
     let held = super::manager_of_object(reader, guid).is_some_and(|manager| manager != 0);
-    let shown = matches!(reader.footprints.get(&guid),
-        Some(ObjectFootprint::Loaded(state)) if state.registered);
+    let shown = match reader.footprints.get(&guid) {
+        Some(ObjectFootprint::Loaded(state)) => state.registered,
+        // Its areas could not be read. That matters only when one is on, and
+        // then `first_shapes` refuses.
+        Some(ObjectFootprint::Saved(state)) => state.registered && state.routes(),
+        _ => false,
+    };
     let absent = !held || !shown || lot == Some(0) || footprints::on_carrier(reader, guid);
     let first = match (after, lot, level) {
         _ if absent => Ok(None),
@@ -536,15 +540,7 @@ pub(super) fn place_created(reader: &mut Reader, guid: u64) {
     };
     let refused = match first {
         Ok(None) => return routing.withdraw_created(guid),
-        Ok(Some((place, shapes))) => match routing.register_created(guid, place, shapes) {
-            Ok(complete) => {
-                if !complete {
-                    trace_carry_refused(guid, "missing_floor", None, after, lot, level);
-                }
-                return;
-            }
-            Err(cause) => Some(cause),
-        },
+        Ok(Some((place, shapes))) => routing.register_created(guid, place, shapes).err(),
         Err(cause) => Some(cause),
     };
     if let Some(cause) = refused {
@@ -762,7 +758,7 @@ pub(super) fn lag_bases(reader: &Reader, guid: u64) -> Vec<(u64, [f32; 3])> {
     }
     subtree_insertions(reader, guid)
         .into_iter()
-        .filter_map(|(id, _)| Some((id, reader.world.world_pose(id)?.position)))
+        .filter_map(|(id, _)| Some((id, reader.world.transform_pose(id)?.position)))
         .collect()
 }
 
@@ -778,7 +774,7 @@ pub(super) fn trace_footprint_lag(reader: &mut Reader, bases: Vec<(u64, [f32; 3]
         {
             continue;
         }
-        let Some(pose) = reader.world.world_pose(id) else {
+        let Some(pose) = reader.world.transform_pose(id) else {
             continue;
         };
         let registered = reader.shape_poses.get(&id).map(|p| p.registered.position);
@@ -912,7 +908,7 @@ pub(super) fn set_position(
     let changed = current.position != requested;
     let dynamic = reader.dynamic.contains_key(&guid);
     let before = subtree_insertions(reader, guid);
-    let pose = reader.world.world_pose(guid);
+    let pose = reader.world.transform_pose(guid);
     let bases = child_bases(reader, guid);
     let mut updates = Vec::new();
 
@@ -1168,7 +1164,7 @@ pub(super) fn refresh_rooms(reader: &mut Reader, lot: u64) -> anyhow::Result<()>
         updates.push(Placement {
             guid,
             handle,
-            pose: reader.world.world_pose(guid),
+            pose: reader.world.transform_pose(guid),
             group: object.group,
             location,
             placed: Some(SavedPlacedLocation {
@@ -1250,7 +1246,7 @@ fn collect_children(
         updates.push(Placement {
             guid,
             handle,
-            pose: reader.world.world_pose(guid),
+            pose: reader.world.transform_pose(guid),
             group: manager,
             location,
             placed,

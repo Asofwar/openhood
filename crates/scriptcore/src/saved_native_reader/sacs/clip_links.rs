@@ -2,11 +2,12 @@
 //! destroy the driver's own props, let objects sound and show effects.
 
 use super::super::swarm::{create_in, transition_in};
-use super::super::{motion, record_unimplemented_in, slot_links, start_clip_sound, Reader};
+use super::super::{is_new_clip_failure, motion, slot_links, start_clip_sound, Reader};
 use super::{listening_driver, props, query_trace, Origin};
-use crate::saved_sacs::{BoneLink, ClipAction, Listener, PreviousLink, RoleAction};
+use crate::saved_sacs::{BoneLink, ClipAction, EffectPlace, Listener, PreviousLink, RoleAction};
 use anyhow::{Context, Result};
 use oh_world::native_objects::{effect::EffectCommand, NativeTransform};
+use std::sync::{Arc, Weak};
 
 /// The only role a gait fills by itself: the one who walks.
 const SELF_ROLE: u32 = 0x050c_5d67;
@@ -19,6 +20,48 @@ fn role_object(reader: &mut Reader, object: u64, listener: Listener, role: u32) 
         _ => return listening_driver(reader, listener)?.role_object(role),
     };
     reader.world.handle_for_guid(held).map(|_| held)
+}
+
+/// An effect that ends with the clip that started it.
+pub(in crate::saved_native_reader) struct ClipEffect {
+    clip: Weak<()>,
+    name: u32,
+    object: u64,
+}
+
+/// The effect a clip started before in the same place.
+fn effect_in(
+    reader: &mut Reader,
+    object: u64,
+    listener: Listener,
+    place: &EffectPlace,
+) -> Option<u64> {
+    match place {
+        EffectPlace::Role(role) => role_object(reader, object, listener, *role),
+        EffectPlace::Clip { name, clip } => {
+            let same = |effect: &&ClipEffect| {
+                effect.name == *name && std::ptr::eq(effect.clip.as_ptr(), Arc::as_ptr(clip))
+            };
+            let effect = reader.clip_effects.iter().find(same)?.object;
+            reader.world.handle_for_guid(effect).map(|_| effect)
+        }
+    }
+}
+
+/// Ends the effects of clips that are gone, whatever ended the clip.
+pub(in crate::saved_native_reader) fn retire_clip_effects(reader: &mut Reader) {
+    let lives = |effect: &ClipEffect| effect.clip.strong_count() != 0;
+    if reader.clip_effects.iter().all(lives) {
+        return;
+    }
+    let effects = std::mem::take(&mut reader.clip_effects);
+    let (kept, ended) = effects.into_iter().partition::<Vec<_>, _>(lives);
+    reader.clip_effects = kept;
+    let mut ended: Vec<u64> = ended.into_iter().map(|effect| effect.object).collect();
+    // Something else may have destroyed an effect before.
+    ended.retain(|&effect| reader.world.effect(effect).is_some());
+    let origin = Origin::detached("clip_end", 0, None);
+    props::retire(reader, ended, &origin);
 }
 
 /// Ends the effects that the last clip of a gait has started.
@@ -101,7 +144,7 @@ pub(super) fn resolve(
                 clip,
             })
         }
-        // An effect goes with its driver, and that driver is leaving.
+        // The driver is leaving, and its clip with it. So would the effect.
         RoleAction::Effect { .. } | RoleAction::StopEffect { .. } => None,
     }
 }
@@ -136,12 +179,12 @@ pub(super) fn carry_out(
                     link,
                     name,
                 },
-        } => start_effect(reader, object, listener, start, target, link, &name)?,
+        } => start_effect(reader, object, listener, &start, target, link, &name)?,
         ClipAction::Role {
             listener,
             action: RoleAction::StopEffect { start },
         } => {
-            let effect = role_object(reader, object, listener, start)?;
+            let effect = effect_in(reader, object, listener, &start)?;
             reader.world.effect(effect)?;
             if query_trace() {
                 eprintln!("CLIP_EVENT_EFFECT object={effect:016X} action=stop");
@@ -185,17 +228,19 @@ fn start_effect(
     reader: &mut Reader,
     object: u64,
     listener: Listener,
-    start: u32,
-    target: u32,
+    start: &EffectPlace,
+    target: Option<u32>,
     link: BoneLink,
     name: &str,
 ) -> Option<()> {
     if listener != Listener::Gait {
         listening_driver(reader, listener)?;
     }
-    let held = role_object(reader, object, listener, start);
-    let target = role_object(reader, object, listener, target);
-    let held = held.filter(|&object| reader.world.handle_for_guid(object).is_some());
+    let held = effect_in(reader, object, listener, start);
+    let target = match target {
+        Some(role) => role_object(reader, object, listener, role),
+        None => Some(object),
+    };
     let effect = match held {
         Some(object) => {
             reader.world.effect(object)?;
@@ -203,11 +248,19 @@ fn start_effect(
         }
         None => {
             let effect = create_in(reader, name.to_owned())?;
-            if listener == Listener::Gait {
-                let effects = reader.routes.gait_effects.entry(object).or_default();
-                effects.insert(start, effect);
-            } else {
-                listening_driver(reader, listener)?.keep_effect(start, effect);
+            match *start {
+                EffectPlace::Clip { name, ref clip } => reader.clip_effects.push(ClipEffect {
+                    clip: Arc::downgrade(clip),
+                    name,
+                    object: effect,
+                }),
+                EffectPlace::Role(role) if listener == Listener::Gait => {
+                    let effects = reader.routes.gait_effects.entry(object).or_default();
+                    effects.insert(role, effect);
+                }
+                EffectPlace::Role(role) => {
+                    listening_driver(reader, listener)?.keep_effect(role, effect);
+                }
             }
             effect
         }
@@ -222,7 +275,9 @@ fn start_effect(
     if let Some(target) = target {
         // No script knows of the effect, so a lost place stops nothing.
         if let Err(error) = attach(reader, effect, target, link) {
-            eprintln!("Cannot attach effect {name:?} at a clip event: {error:#}");
+            if is_new_clip_failure(reader, &format!("{error:#}"), name) {
+                eprintln!("Cannot attach effect {name:?} at a clip event: {error:#}");
+            }
         }
     }
     transition_in(reader, effect, EffectCommand::Stop { transition: 0 });
@@ -254,7 +309,8 @@ pub(super) fn play(object: u64, action: &ClipAction) {
 }
 
 /// The codes are those of `Slots_AttachToBoneWithOffsetImpl`. The original
-/// ignores them, so only an error is a refusal.
+/// ignores them. No script waits for the link, so an error is reported once
+/// and is no refusal.
 fn report(reader: &mut Reader, object: u64, action: &str, result: Result<i32>) {
     match result {
         Ok(code) if query_trace() => {
@@ -262,8 +318,10 @@ fn report(reader: &mut Reader, object: u64, action: &str, result: Result<i32>) {
         }
         Ok(_) => {}
         Err(error) => {
-            record_unimplemented_in(reader, "Slots_AttachToBoneWithOffsetImpl");
-            eprintln!("Cannot {action} {object:016X} at a clip event: {error:#}");
+            let name = format!("{action} {object:016X}");
+            if is_new_clip_failure(reader, &format!("{error:#}"), &name) {
+                eprintln!("Cannot {name} at a clip event: {error:#}");
+            }
         }
     }
 }
@@ -306,6 +364,7 @@ fn mirrored(reader: &Reader, parent: u64, link: BoneLink) -> Result<(u32, Native
 
 fn detach(reader: &mut Reader, object: u64, back: Option<PreviousLink>) -> Result<i32> {
     let Some(PreviousLink(place)) = back else {
+        slot_links::trace_unplaced(reader, object, "clip");
         slot_links::detach(reader, object).context("unresolved pose")?;
         return Ok(0);
     };

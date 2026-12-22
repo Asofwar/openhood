@@ -663,6 +663,155 @@ mod tests {
         Ok(())
     }
 
+    /// A build of OpenHood that did not read the patches of the packs saved
+    /// new objects without signatures and under the class of that time.
+    #[cfg(native_stubs)]
+    #[test]
+    fn a_saved_class_stays_when_the_catalog_names_another() -> Result<()> {
+        let graph_bytes = graph_bytes();
+        let graph = save_objects::parse(&graph_bytes)?;
+        let world = package(CLASS, &[OBJECT], LOT_KEYS_GROUP, &[])?;
+        let mut objects = parse(&world, &graph)?.objects;
+        let catalog = Tgi {
+            type_id: types::OBJK,
+            ..CATALOG
+        };
+        objects[0].catalog = Some(catalog);
+        for (class, kept, unchanged) in [
+            (
+                "Fixture.Newer",
+                Some("object=000000003B9ACA01 saved=Fixture.Object catalog=Fixture.Newer"),
+                0,
+            ),
+            (CLASS, None, 1),
+        ] {
+            let bytes = crate::object_factory::tests::objk(&[SCRIPT], &[("scriptClass", class)]);
+            let mut writer = PackageWriter::new();
+            writer.add(catalog, &bytes, false)?;
+            let root = tempfile::tempdir()?;
+            let path = root.path().join("catalog.package");
+            std::fs::write(&path, writer.finish()?)?;
+            let vfs = oh_vfs::Vfs::new(vec![oh_vfs::Source::new(path, 0)])?;
+
+            let report =
+                deferred_scripts::inspect(&objects, &graph, &world, &vfs, &Default::default());
+            let lines: Vec<_> = report.kept.iter().map(ToString::to_string).collect();
+            assert_eq!(lines, Vec::from_iter(kept));
+            assert_eq!((report.unchanged, report.unresolved), (unchanged, 0));
+            // The world does not wait for a creation that never comes.
+            assert_eq!(report.outstanding(), 0);
+        }
+        Ok(())
+    }
+
+    /// Every slot that holds a saved object is found with the store above the
+    /// game, as it once was, and below it. Prints only keys and counts.
+    #[cfg(native_stubs)]
+    #[test]
+    #[ignore = "requires OPENHOOD_BOOT_SAVE, OPENHOOD_GAME_DIR and OPENHOOD_USER_DIR"]
+    fn saved_objects_keep_their_slots_with_the_store_below_the_game() -> Result<()> {
+        use std::collections::{BTreeMap, HashMap};
+        let path = |name| {
+            std::env::var_os(name)
+                .map(std::path::PathBuf::from)
+                .context(name)
+        };
+        let slot = crate::save_slot::IndexedSaveSlot::open(&path("OPENHOOD_BOOT_SAVE")?)?;
+        let bytes = slot.active_world_objects()?;
+        let saved = parse(slot.active_world(), &save_objects::parse(&bytes)?)?;
+        let (game, user) = (path("OPENHOOD_GAME_DIR")?, path("OPENHOOD_USER_DIR")?);
+        let install = oh_vfs::GameInstall::discover(&game)?.with_user_content(&user)?;
+        let below = install.sources().to_vec();
+        let above = below
+            .iter()
+            .map(|source| {
+                let store = source
+                    .path()
+                    .components()
+                    .any(|c| c.as_os_str() == "DCCache");
+                let priority = if store { 500 } else { source.priority() };
+                oh_vfs::Source::new(source.path(), priority)
+            })
+            .collect();
+        let mounts = [oh_vfs::Vfs::new(above)?, oh_vfs::Vfs::new(below)?];
+
+        let world = slot.active_world();
+        let own: HashMap<_, _> = world.entries().iter().map(|e| (e.tgi, e)).collect();
+        // The saved world comes before every package.
+        let read = |vfs: &oh_vfs::Vfs, key: Tgi| -> Result<Option<Vec<u8>>> {
+            if let Some(entry) = own.get(&key) {
+                return Ok(Some(world.read(entry)?.into_owned()));
+            }
+            let row = vfs.find(&key);
+            row.map(|row| Ok(vfs.read(&row)?.into_owned())).transpose()
+        };
+        let holders: HashMap<_, _> = saved.objects.iter().map(|o| (o.guid, o)).collect();
+        let mut changed = BTreeMap::<String, usize>::new();
+        let mut tables = HashMap::<Tgi, [Option<lot::SlotTable>; 2]>::new();
+        let mut table = |key: Tgi| -> Result<()> {
+            if let std::collections::hash_map::Entry::Vacant(entry) = tables.entry(key) {
+                let [a, b] = [read(&mounts[0], key)?, read(&mounts[1], key)?];
+                let parse = |b: Option<Vec<u8>>| b.map(|b| lot::parse_slot_table(&b)).transpose();
+                entry.insert([parse(a)?, parse(b)?]);
+            }
+            Ok(())
+        };
+        for object in &saved.objects {
+            for key in [object.slots, object.animation_rig].into_iter().flatten() {
+                if read(&mounts[0], key)? != read(&mounts[1], key)? {
+                    *changed.entry(key.to_string()).or_default() += 1;
+                }
+                if key.type_id == lot::RSLT_TYPE {
+                    table(key)?;
+                }
+            }
+        }
+        let (mut held, mut unnamed, mut lost, mut moved) = (0, 0, 0, 0);
+        for object in &saved.objects {
+            let Some(parent) = object.transform.as_ref().and_then(|t| t.parent.as_ref()) else {
+                continue;
+            };
+            let Some(key) = holders
+                .get(&parent.object_id)
+                .and_then(|holder| holder.slots)
+            else {
+                continue;
+            };
+            let Some(pair) = tables.get(&key) else {
+                continue;
+            };
+            let [before, after] = pair.each_ref().map(|table| {
+                let table = table.as_ref()?;
+                let row = if parent.flags[1] == 0 {
+                    table.named_slot(parent.slot_hash)
+                } else {
+                    table.bone_slot(parent.slot_hash)
+                };
+                row.map(|row| (row.bone_hash, row.matrix, row.offset))
+            });
+            match (before, after) {
+                (Some(before), Some(after)) => {
+                    held += 1;
+                    moved += usize::from(before != after);
+                }
+                (Some(_), None) => {
+                    println!(
+                        "LOST {:016X} at {key} {:08X}",
+                        object.guid, parent.slot_hash
+                    );
+                    lost += 1;
+                }
+                _ => unnamed += 1,
+            }
+        }
+        for (key, count) in &changed {
+            println!("CHANGED {key}: {count} objects");
+        }
+        println!("SAVED held {held}, moved {moved}, by a bone or absent {unnamed}, lost {lost}");
+        ensure!(held > 0 && lost == 0, "saved objects lost their slots");
+        Ok(())
+    }
+
     #[test]
     fn resolves_the_task_stack_slot_to_the_saved_object() -> Result<()> {
         let graph_bytes = graph_bytes();

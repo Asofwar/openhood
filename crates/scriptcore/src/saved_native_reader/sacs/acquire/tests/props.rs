@@ -493,6 +493,8 @@ fn installed_standalone_prop_nodes_enter_the_scene_and_release_their_models() ->
                 assert!(object.script.is_none());
             }
             release_object(handle, u32::from(DRIVER_TAG));
+            // The next update drops the closed driver and what it owns.
+            sacs::update_sacs();
             assert!(READERS
                 .lock()
                 .unwrap()

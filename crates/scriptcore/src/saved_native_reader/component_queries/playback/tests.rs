@@ -194,7 +194,10 @@ fn scripted(speed: f32) -> Actor {
         event(4, 0.5, true),
     ];
     Actor {
-        events: Some(PendingEvents(pending.into())),
+        events: Some(PendingEvents {
+            queue: pending.into(),
+            ..PendingEvents::default()
+        }),
         ..actor(11, speed, false)
     }
 }
@@ -288,7 +291,7 @@ fn a_clip_without_a_readable_table_still_plays() {
     let bytes = resource_with_events(5, 0.125, &[(1, 0.)]);
     let clip = ActiveClip::default();
     let read = |bytes: &[u8]| PendingEvents::read(key(1), bytes, Some((Listener::Live(7), &clip)));
-    assert_eq!(read(&bytes).unwrap().0.len(), 1);
+    assert_eq!(read(&bytes).unwrap().queue.len(), 1);
     let table = resource(5, 0.125).len();
     let mut damaged = bytes.clone();
     damaged[table] = 0;

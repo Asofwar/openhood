@@ -113,7 +113,7 @@ fn audit(vfs: &Vfs, cache: &mut HashMap<Tgi, Node>, key: Tgi) -> Report {
 }
 
 fn read_node(vfs: &Vfs, key: Tgi) -> Node {
-    let Some(entry) = vfs.get(&key) else {
+    let Some(entry) = vfs.find(&key) else {
         return Node {
             issue: Some(Issue::Missing),
             ..Node::default()

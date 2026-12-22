@@ -34,7 +34,7 @@ pub(super) mod release;
 pub(crate) mod strings;
 
 #[cfg(native_stubs)]
-pub(super) use clip_links::retire_gait_effects;
+pub(super) use clip_links::{retire_clip_effects, retire_gait_effects, ClipEffect};
 
 const REQUEST: &str = "SACS_RequestStateImpl";
 

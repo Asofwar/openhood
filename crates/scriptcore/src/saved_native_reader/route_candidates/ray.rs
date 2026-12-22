@@ -563,7 +563,7 @@ impl RouteScene {
                 ) {
                     let collision = plants.entry(tree.key).or_insert_with(|| {
                         let vfs = crate::resources::player_vfs().ok()?;
-                        let bytes = vfs.read(&vfs.get(&tree.key)?).ok()?;
+                        let bytes = vfs.read(&vfs.find(&tree.key)?).ok()?;
                         speedtree::collision(&bytes, tree.key).ok()
                     });
                     if let Some(shape) = *collision {

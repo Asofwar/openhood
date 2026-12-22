@@ -72,7 +72,8 @@ fn owners() -> Vec<Owner> {
     owners
 }
 
-/// The portal slot read from fully refreshed tables of all lots.
+/// The portal slot read from fully refreshed tables of all lots. An object
+/// outside every lot keeps the point.
 pub(crate) fn refreshed_portal_slot(
     object: u64,
     point: [f32; 4],
@@ -82,12 +83,16 @@ pub(crate) fn refreshed_portal_slot(
     let package = crate::save_resource_scope::active_package()?.context("package")?;
     let readers = READERS.lock().expect("reader lock");
     let reader = readers.active.as_ref().context("reader")?;
-    let lot = reader.locations.get(&object).context("location")?.lot;
-    portals(reader, &package, lot, |map| {
+    let Some(location) = reader.locations.get(&object) else {
+        return Ok(point);
+    };
+    let snapped = portals(reader, &package, location.lot, |map| {
         map.world
             .portal_slot(point, object, path_type, exit)
+            .map(Some)
             .map_err(|_| anyhow!("cannot resolve portal slot"))
-    })
+    })?;
+    Ok(snapped.unwrap_or(point))
 }
 
 /// Ask for every slot of the owners, append the exact answers and print the

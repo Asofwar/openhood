@@ -15,10 +15,12 @@ use super::{
 };
 
 mod finishes;
+#[cfg(test)]
+pub(crate) use finishes::lay_floor;
 pub(super) use finishes::{applied, saved, texture};
 pub(crate) use finishes::{
-    apply_blueprint, apply_floor, floor_product, has_floor_changes, paint, pick, preset,
-    wall_product, FinishChange,
+    apply_blueprint, apply_floor, floor_finish, floor_product, has_floor_changes, paint, pick,
+    preset, wall_product, FinishChange,
 };
 pub(crate) use finishes::{finish_key, has_finish, snapshot};
 

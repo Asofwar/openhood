@@ -1305,9 +1305,32 @@ fn a_playlist_of_a_clip_is_only_reported() -> Result<()> {
             reader.sounds.process_completions();
             assert_eq!(reader.sounds.take_finished(), [(id, Some(OWNER))]);
             assert_eq!(reader.unimplemented.get("Audio_Playlist").copied(), refused);
-            assert_eq!(reader.clip_sound_failures.len(), 1);
+            assert_eq!(reader.clip_failures.len(), 1);
         });
     }
+    Ok(())
+}
+
+#[test]
+fn unknown_names_of_clips_are_counted_and_never_refused() -> Result<()> {
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let _mounted = mount()?;
+    update(|reader| {
+        for name in ["foot_step", ""] {
+            reader.sound_sources.insert(name.into(), Source::Unplayable);
+        }
+    });
+    for _ in 0..12 {
+        start_clip_sound(OWNER, None, "foot_step", CLIP);
+    }
+    start_clip_sound(OWNER, None, "", CLIP);
+    start_object_sound(OWNER, "foot_step", 0, START);
+    update(|reader| {
+        let counted: Vec<_> = reader.unresolved_clip_sounds.iter().collect();
+        assert_eq!(counted, [(&"foot_step".to_owned(), &12)]);
+        assert!(reader.unimplemented.is_empty());
+        assert!(reader.clip_failures.is_empty());
+    });
     Ok(())
 }
 

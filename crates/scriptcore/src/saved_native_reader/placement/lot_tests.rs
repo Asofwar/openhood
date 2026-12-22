@@ -524,6 +524,8 @@ struct Scene<'a> {
     generated: bool,
     /// No routing shape covers a cell. Shapes that arrive in play split the
     /// tree, which the coarse leaf of the standard ones does not allow.
+    /// GUIDs 11 and 12 are saved objects without a shape, and the model
+    /// of 12 cannot be read.
     unshaped: bool,
     /// Level -1 with a basement and a pool, and the routing shapes on it.
     basement: bool,
@@ -667,8 +669,26 @@ fn with_lot_scene(frame: [f32; 4], houseboat: bool, scene: &Scene, run: impl FnO
         }),
         ..sim.clone()
     };
+    let mut objects = vec![sim, furniture, owner, effect];
+    if scene.unshaped {
+        // A saved object on the lot without a saved routing shape.
+        objects.push(NativeObjectState {
+            guid: 11,
+            managed_record: Some(2),
+            ..objects[1].clone()
+        });
+        let mut unreadable = objects[4].clone();
+        unreadable.guid = 12;
+        unreadable.spatial.model = true;
+        unreadable.visual = Some(Tgi {
+            type_id: types::MODL,
+            group: 0,
+            instance: 0xDEAD,
+        });
+        objects.push(unreadable);
+    }
     let _mount = SavedNativeReader::mount(
-        NativeObjects::from_saved([sim, furniture, owner, effect]).unwrap(),
+        NativeObjects::from_saved(objects).unwrap(),
         [],
         vec![],
         2,
@@ -1907,7 +1927,7 @@ fn own_areas_answer_an_established_failure_and_name_an_unanswered_check() {
 
     // StreetsAndSidewalks with and without AllowOffLot, not Routable.
     const OFF_LOT: u32 = 0x4_0180;
-    with_lot(|_| {
+    let check = |near: bool| {
         let jig = jig_request();
         let at = |flags, point: [f32; 3]| {
             let rotation = [0_f32, 0., 0., 1.];
@@ -1939,11 +1959,12 @@ fn own_areas_answer_an_established_failure_and_name_an_unanswered_check() {
         // The outline crosses the lot edge without AllowOffLot.
         assert_eq!(at(0x180, [0.2, 5., 2.5]), 0);
         assert_eq!(unsupported(), None);
-        // A clear outdoor spot still needs the unanswered height, stair
-        // and object checks.
-        assert_eq!(at(OFF_LOT, [0.5, 5., 2.5]), 0);
-        assert_eq!(unsupported(), Some(1));
-    });
+        // A Sim of unknown shape leaves a clear spot open only when near.
+        let answer = (at(OFF_LOT, [0.5, 5., 2.5]), unsupported());
+        assert_eq!(answer, if near { (0, Some(1)) } else { (1, None) });
+    };
+    with_lot(|_| check(false));
+    with_unknown_sim_nearby(|_| check(true));
 }
 
 #[test]
@@ -1992,13 +2013,13 @@ fn own_areas_skip_an_overlapped_object_without_a_catalog() {
     use crate::saved_native_reader::placement_pqi;
     use std::ptr::null;
 
-    with_lot(|_| {
+    with_unknown_sim_nearby(|_| {
         let jig = jig_request();
         block_first_tile();
         let point = [1.5_f32, 5., 0.5];
         let rotation = [0_f32, 0., 0., 1.];
         // The furniture on tile (1, 0) has no OBJD, so the original skips
-        // it and the answer waits for the checks that are not analysed.
+        // it and the answer waits for the Sim.
         let result = unsafe {
             placement_pqi::test(
                 jig,
@@ -2132,7 +2153,7 @@ fn own_areas_ask_managed_code_about_a_scripted_overlap() {
     use std::ptr::null;
 
     crate::script_events::oh_world_intersection_enable_v1(Some(overlap_answer));
-    with_lot(|_| {
+    with_unknown_sim_nearby(|_| {
         let jig = jig_request();
         let other = scripted_neighbour(MOVABLE_MODEL, [1., 0.], 0.3);
         READERS
@@ -2192,7 +2213,7 @@ fn own_areas_ask_managed_code_about_a_scripted_overlap() {
             .zip(expected.iter().flatten())
             .all(|(a, b)| (a - b).abs() < 1e-3);
         assert!(close, "{matrix:?}");
-        // An allowed overlap leaves only the checks after it unanswered.
+        // An allowed overlap leaves the Sim of unknown shape unanswered.
         let (result, asked, refused) = at(1);
         assert_eq!((result, asked.len(), refused), (0, 1, Some(1)));
     });
@@ -2274,6 +2295,15 @@ fn set_model_box(object: u64, corners: [[f32; 3]; 2]) {
             ..Appearance::from_saved(Some(0), None)
         },
     );
+}
+
+/// The lot with a Sim of unknown shape in its middle.
+fn with_unknown_sim_nearby(run: impl FnOnce(&Package)) {
+    let scene = Scene {
+        sim: [3., 5., 2.],
+        ..Scene::default()
+    };
+    with_lot_scene([0., 5., 0., 0.], false, &scene, run);
 }
 
 /// Gives the fixture's two Sims (7 and the slot owner 9) a human body.
@@ -2897,10 +2927,22 @@ fn a_portal_slot_follows_its_owner_through_undo_attachment_and_destruction() {
     use crate::saved_native_reader::{
         destroy_saved, detach_from_parent,
         rooms::{portal_slot, slot_speed::refreshed_portal_slot},
-        tool_edit, SavedPlacedLocation,
+        set_object_position, tool_edit, SavedPlacedLocation,
     };
     use oh_formats::lot_routing::{PortalCost, PortalEndpoint};
-    with_lot(|_| {
+    // The move back asks for the room at the new place.
+    let mut rooms = words(&[1, 6, 4, 1]);
+    rooms.extend([0; 6 * 4 * 8]);
+    let mut water = words(&[1, 7, 5]);
+    water.extend([0; 7 * 5 * 4]);
+    let scene = Scene {
+        replaced: vec![
+            (lot::rooms::upper_scan_key(LOT), rooms),
+            (lot::floors::terrain_grid_key(LOT), water),
+        ],
+        ..Scene::default()
+    };
+    with_lot_scene([0., 5., 0., 0.], false, &scene, |_| {
         let edit = |change: &dyn Fn(&mut crate::saved_native_reader::Reader)| {
             change(READERS.lock().unwrap().active.as_mut().unwrap());
         };
@@ -2933,16 +2975,135 @@ fn a_portal_slot_follows_its_owner_through_undo_attachment_and_destruction() {
         });
         assert_eq!([ask(), refreshed()], [snapped; 2]);
         let suspended = tool_edit::suspend(8);
-        assert_eq!(ask(), refreshed());
+        assert_eq!([ask(), refreshed()], [snapped; 2]);
         tool_edit::restore_suspended(suspended);
         assert_eq!([ask(), refreshed()], [snapped; 2]);
-        // In the slot of an object outside every lot, then back on its own.
+        // In the slot of an object outside every lot it has no portal there.
+        // Let go, it stays where the slot held it until it is moved back.
         assert_eq!(crate::slots::attach_to_slot(8, 9, 45, 0, 0), 0);
-        assert_eq!(ask(), at);
+        assert_eq!([ask(), refreshed()], [at; 2]);
         assert_eq!(detach_from_parent(8), 1);
-        edit(&|reader| reader.locations.get_mut(&8).unwrap().lot = LOT);
+        assert_eq!([ask(), refreshed()], [at; 2]);
+        set_object_position(8, [1.5, 5., 1.5]);
         assert_eq!([ask(), refreshed()], [snapped; 2]);
         assert!(destroy_saved(8).unwrap().is_some());
         assert_eq!(ask(), at);
+    });
+}
+
+/// The rebuild of a lot answers for the objects on that lot only.
+#[test]
+fn only_a_failed_rebuild_of_the_own_lot_refuses_a_portal_slot() {
+    use crate::{
+        route_search::world::SearchCache,
+        saved_native_reader::{
+            rooms::{built_slots, portal_slot},
+            SavedPlacedLocation,
+        },
+        saved_world_objects::edit_lot_manager,
+    };
+    use oh_formats::lot::{ModularStairPlacement, ModularStairPoint};
+    use oh_formats::lot_routing::{PortalCost, PortalEndpoint};
+    const OTHER: u64 = LOT + 1;
+    with_lot(|package| {
+        // A second lot with the resources of the first.
+        let mut writer = PackageWriter::new();
+        for entry in package.entries() {
+            let bytes = package.read(entry).unwrap();
+            writer.add(entry.tgi, &bytes, false).unwrap();
+            if entry.tgi.instance == LOT {
+                let key = Tgi {
+                    instance: OTHER,
+                    ..entry.tgi
+                };
+                let mut bytes = bytes.into_owned();
+                if key.type_id == types::LOT_LOCATION {
+                    bytes[20..28].copy_from_slice(&OTHER.to_le_bytes());
+                }
+                writer.add(key, &bytes, false).unwrap();
+            }
+        }
+        let roots = Tgi {
+            type_id: 0x9062_0000,
+            group: 1,
+            instance: 1,
+        };
+        writer.add(roots, &[2, 0, 0, 0, 0, 0, 0, 0], false).unwrap();
+        let mut both = Package::from_bytes(writer.finish().unwrap()).unwrap();
+        for lot in [LOT, OTHER] {
+            let (key, list) = edit_lot_manager(&both, lot, true).unwrap();
+            both = both.with_overlay(vec![(key, Some(list))]).unwrap();
+        }
+        let end = |x, z| PortalEndpoint { x, z, level: 0 };
+        let nowhere = |owner| PortalCost {
+            owner,
+            cost: 1.,
+            start: end(f32::NAN, 0.),
+            end: end(0.5, 0.5),
+        };
+        let edit = |change: &dyn Fn(&mut crate::saved_native_reader::Reader)| {
+            change(READERS.lock().unwrap().active.as_mut().unwrap());
+        };
+        edit(&|reader| {
+            reader.routes.cache = SearchCache::of_lots(&both, [LOT, OTHER]);
+            let entries = both.entries().iter();
+            let mut locations = entries.filter(|e| e.tgi.type_id == types::LOT_LOCATION);
+            let other = locations.find(|e| e.tgi.instance == OTHER).unwrap();
+            let routing = reader.routing.as_mut().unwrap();
+            routing.add_lot(&both.read(other).unwrap()).unwrap();
+            // A flight of two lanes, which names its slots without a table.
+            let flight = ModularStairPlacement {
+                id: 1,
+                owner: 8,
+                orientation: 0,
+                from: ModularStairPoint {
+                    x: 0.5,
+                    z: 2.,
+                    level: 0,
+                },
+                to: ModularStairPoint {
+                    x: 1.25,
+                    z: 0.,
+                    level: 0,
+                },
+                state: None,
+            };
+            routing.edit_stair(LOT, flight, &[], true);
+            reader.lot_ids.insert(LOT);
+            let placed = SavedPlacedLocation {
+                lot: LOT,
+                level: 0,
+                room: None,
+            };
+            reader.locations.insert(8, placed);
+            // Its portal leads from the slot to a variant beside it.
+            let portal = PortalCost {
+                owner: 8,
+                start: end(1.5, 1.5),
+                ..nowhere(8)
+            };
+            let handle = reader.portal_edits.add(LOT, portal, 1, 0, 0);
+            let beside = [end(1.25, 1.5), end(0.5, 0.5), end(0.5, 0.5), end(1.5, 1.5)];
+            assert!(reader.portal_edits.add_variant(handle, beside, u64::MAX));
+        });
+        let ask = || {
+            let built = built_slots(8).ok().map(|slots| slots.len());
+            let point = portal_slot(8, [1.5, 5., 1.5, 1.], 0x120, false).ok();
+            (point, built)
+        };
+        let answered = (Some([1.25, 5., 1.5, 1.]), Some(4));
+        assert_eq!(ask(), answered);
+        edit(&|reader| {
+            reader.portal_edits.add(OTHER, nowhere(9), 1, 0, 0);
+        });
+        assert_eq!(ask(), answered);
+        edit(&|reader| {
+            reader.routing.as_mut().unwrap().portal_locks.remove(&OTHER);
+        });
+        assert_eq!(ask(), answered);
+        edit(&|reader| {
+            reader.portal_edits.add(LOT, nowhere(9), 1, 0, 0);
+        });
+        assert_eq!(ask(), (None, None));
     });
 }
