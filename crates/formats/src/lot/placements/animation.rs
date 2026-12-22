@@ -119,6 +119,14 @@ fn read_controller(
             read_version(reader, 1, "lot animation wrapped controller")?;
             read_controller(reader, depth + 1, priority, samples)?;
         }
+        0x075e_3ecb => {
+            read_version(reader, 1, "lot animation scaled controller")?;
+            // The nested controller keeps its own time, already scaled.
+            if !read_controller(reader, depth + 1, priority, samples)? {
+                return Err(Error::Invalid("empty scaled lot animation controller"));
+            }
+            reader.skip(8)?; // Playback speed and the length at that speed.
+        }
         _ => return Err(Error::Invalid("unsupported lot animation controller")),
     }
     Ok(true)
@@ -313,6 +321,34 @@ mod tests {
         let mut reader = Reader::new(&data, "test animation");
         assert_eq!(read_component(&mut reader).unwrap().tracks, [(3, true)]);
         assert_eq!(reader.remaining(), [0xff]);
+    }
+
+    #[test]
+    fn reads_a_controller_played_at_another_speed() {
+        let mut data = vec![0, 0, 1];
+        push_words(&mut data, [1, 1, 10_000]);
+        typed_controller(&mut data, 0x075e_3ecb);
+        push_words(&mut data, [1]);
+        let nested = data.len();
+        actor(&mut data, 3, 4, 2., false);
+        let tail = data.len();
+        push_words(&mut data, [1.5f32.to_bits(), 3f32.to_bits()]); // Speed and scaled length.
+
+        for end in 0..data.len() {
+            assert!(read_component(&mut Reader::new(&data[..end], "truncated")).is_err());
+        }
+        data.push(0xff);
+        let mut reader = Reader::new(&data, "test scaled animation");
+        let component = read_component(&mut reader).unwrap();
+        assert_eq!(component.tracks, [(10_000, true)]);
+        // The nested controller keeps the time of the clip itself.
+        assert_eq!(component.samples.len(), 1);
+        assert_eq!(component.samples[0].seconds, 2.);
+        assert_eq!(reader.remaining(), [0xff]);
+
+        // The original refuses a scaled controller without a nested one.
+        data.splice(nested..tail, [1, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(read_component(&mut Reader::new(&data, "test empty scale")).is_err());
     }
 
     #[test]
