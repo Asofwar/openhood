@@ -308,6 +308,9 @@ pub(crate) struct WallDoubt;
 /// OpenHood's floor heights and TS3W's could disagree.
 const WALL_HEIGHT_DOUBT: f32 = 1e-3;
 
+/// How far outside a wall a start counts as only just touching it.
+const WALL_EDGE_TOUCH: f32 = 1e-5;
+
 /// Where TS3W's spatial index keeps a wall: the centre of its box and its
 /// turn about the vertical as the `y` and `w` of a quaternion. Whether a
 /// line has a run along the wall is decided at `FLT_EPSILON`, so the
@@ -378,7 +381,8 @@ impl WallPose {
 /// (vertical, or straight across): the slab along the wall then leaves the
 /// near bound at its initial value just ahead of the start, and the box is
 /// met at once. A start in the plan of a wall close to its bottom or top,
-/// or under a top that is not restored, is doubtful.
+/// or under a top that is not restored, is doubtful when the possible
+/// heights of the wall give different answers.
 pub(crate) fn index_wall_hit<'a>(
     start: [f32; 3],
     end: [f32; 3],
@@ -402,19 +406,54 @@ pub(crate) fn index_wall_hit<'a>(
             };
             let pose = WallPose::new(lot.frame, wall);
             let origin = pose.local(std::array::from_fn(|i| start[i] - pose.centre[i]));
+            let along = pose.local(direction);
+            let cast = |origin, half| {
+                cuboid(origin, along, half)
+                    .filter(|&distance| distance > 0. && distance * inverse < 1.)
+            };
             let inside = |axis: usize| half[axis] - origin[axis].abs();
             if inside(0) >= 0. && inside(2) >= 0. {
-                let near_end = inside(1).abs() <= WALL_HEIGHT_DOUBT;
-                let rough = !wall.exact_top && origin[1] > -half[1];
-                if near_end || rough {
-                    return Err(WallDoubt);
+                // The box with its bottom and top this far from the start.
+                let between = |bottom: f32, top: f32| {
+                    cast(
+                        [origin[0], (bottom + top) * -0.5, origin[2]],
+                        [half[0], (top - bottom) * 0.5, half[2]],
+                    )
+                };
+                let (bottom, top) = (-half[1] - origin[1], half[1] - origin[1]);
+                let shift = WALL_HEIGHT_DOUBT;
+                // The start just outside meets an edge soonest: a segment
+                // may miss the wall both higher and lower and clip it here.
+                let (over, under) = (-WALL_EDGE_TOUCH, WALL_EDGE_TOUCH);
+                let near_bottom = bottom.abs() <= shift;
+                if !wall.exact_top && (bottom < 0. || near_bottom) {
+                    // The top may be anywhere over the bottom.
+                    let (low, high) = (bottom.min(-shift) - shift, top.max(shift));
+                    let met = [(low, high), (low, over), (under, high)]
+                        .iter()
+                        .take(if near_bottom { 3 } else { 2 })
+                        .any(|&(bottom, top)| between(bottom, top).is_some());
+                    if met {
+                        return Err(WallDoubt);
+                    }
+                    continue;
+                }
+                let heights = if near_bottom {
+                    [bottom - shift, under, bottom + shift].map(|bottom| (bottom, top))
+                } else {
+                    [top + shift, over, top - shift].map(|top| (bottom, top))
+                };
+                if near_bottom || top.abs() <= shift {
+                    let same = match heights.map(|(bottom, top)| between(bottom, top)) {
+                        [Some(a), Some(b), Some(c)] => a.max(b).max(c) <= 2. * shift,
+                        answers => answers == [None; 3],
+                    };
+                    if !same {
+                        return Err(WallDoubt);
+                    }
                 }
             }
-            let hit = cuboid(origin, pose.local(direction), half)
-                .filter(|&distance| distance > 0.)
-                .map(|distance| distance * inverse)
-                .filter(|&t| t < 1.);
-            if let Some(t) = hit {
+            if let Some(t) = cast(origin, half).map(|distance| distance * inverse) {
                 if nearest.is_none_or_greater(t) {
                     nearest = Some(t);
                 }
@@ -821,6 +860,34 @@ mod tests {
         for start in [[0.01, 2.9995, 0.], [0.01, 0.0005, 0.]] {
             assert_eq!(index_wall_hit(start, [1., 1., 0.3], [&lot]), Err(WallDoubt));
         }
+        // It does not matter to a segment that leaves without crossing it.
+        for (start, end) in [
+            (2.9995, 2.9995),
+            (2.9995, 5.),
+            (0.0005, 0.0005),
+            (0.0005, -1.),
+        ] {
+            assert_eq!(
+                index_wall_hit([0.01, start, 0.], [1., end, 0.3], [&lot]),
+                Ok(None)
+            );
+        }
+        // Between the possible heights it may also just clip an edge.
+        assert_eq!(
+            index_wall_hit([0.0685, 3.0006, 0.], [1.0685, 2.9, 1.], [&lot]),
+            Err(WallDoubt)
+        );
+        // Without a run along the wall the box is met only from inside it.
+        for end in [[0.01, 5., 0.], [1., 2.9995, 0.]] {
+            assert_eq!(
+                index_wall_hit([0.01, 2.9995, 0.], end, [&lot]),
+                Err(WallDoubt)
+            );
+        }
+        let t = index_wall_hit([0.01, 0.0005, 0.], [0.01, 5., 0.], [&lot])
+            .unwrap()
+            .unwrap();
+        assert!(t < 1e-3);
         // Over the wall's plan, a top that is not restored may hold the
         // start; elsewhere it does not matter.
         let rough = WallBox {
@@ -837,6 +904,16 @@ mod tests {
                 Err(WallDoubt)
             );
         }
+        for (start, end) in [(2., 2.), (3.5, 6.)] {
+            assert_eq!(
+                index_wall_hit([0.01, start, 0.], [1., end, 0.3], [&rough]),
+                Ok(None)
+            );
+        }
+        assert_eq!(
+            index_wall_hit([0.01, 2., 0.], [1., 2., 0.], [&rough]),
+            Err(WallDoubt)
+        );
         assert!(index_wall_hit([-1., 1., 0.], [1., 1., 0.], [&rough])
             .unwrap()
             .is_some());
