@@ -136,19 +136,10 @@ pub(super) fn poll(reader: &mut Reader) {
             Err(mpsc::TryRecvError::Disconnected) => {}
             Ok(voice) => {
                 voice.declare(sounds, None, id);
-                match voice.next_voice() {
-                    Ok(Some((clip, gain))) => {
-                        if sounds.play_global(id, clip, gain) {
-                            return false;
-                        }
+                if let Some((clip, gain)) = voice.next_voice() {
+                    if sounds.play_global(id, clip, gain) {
+                        return false;
                     }
-                    Ok(None) => {}
-                    Err(error) => super::trace_silent_sound(
-                        "Music",
-                        "sample",
-                        "base_mp3",
-                        &super::error_detail(&error),
-                    ),
                 }
             }
         }

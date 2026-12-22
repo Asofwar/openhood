@@ -1188,11 +1188,11 @@ fn a_sound_whose_sample_is_absent_completes_with_its_id() -> Result<()> {
     Ok(())
 }
 
-const SAMPLE_END: u64 = 16 * oh_audio::SAMPLE_RATE as u64;
+const SAMPLE_END: u64 = oh_audio::SAMPLE_RATE as u64;
 
-/// Two samples of 16 seconds that play in turn on one ID.
+/// Two samples of a second that play in turn on one ID.
 fn playlist() -> Source {
-    let mut voice = crate::object_audio::Resident::sized(128, 2);
+    let mut voice = crate::object_audio::Resident::seconds(2);
     voice.playlist = true;
     Source::Resident(voice)
 }

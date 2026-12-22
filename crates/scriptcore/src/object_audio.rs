@@ -3,11 +3,11 @@ use anyhow::{Context, Result};
 use oh_audio::ResidentPcm;
 use oh_dbpf::{DbpfError, Tgi};
 use oh_formats::{
-    audio_ealayer3, audio_snr, audio_tuning,
+    audio_snr, audio_tuning,
     types::{AUDIO_SNR, AUDIO_SNS},
 };
-use oh_vfs::{ResourceRef, Vfs};
-use std::sync::{Arc, Mutex};
+use oh_vfs::{ResourceRef, StoredResource, Vfs};
+use std::sync::{Arc, Mutex, OnceLock};
 
 const PROPERTY_SET: u32 = 0x02B9_F662;
 
@@ -60,8 +60,7 @@ pub(crate) struct Resident {
 struct Samples {
     looped: bool,
     clips: Vec<Clip>,
-    /// The order survives an eviction of the samples from the cache.
-    deck: Arc<Mutex<Deck>>,
+    deck: Mutex<Deck>,
     /// Mix groups whose gain, pause and stop reach the event's voices.
     groups: Vec<u32>,
     /// The event's playback rate ratio.
@@ -81,49 +80,95 @@ struct Samples {
 enum Clip {
     /// No package supplies the sample.
     Absent,
+    Stored(Arc<Sample>),
+    /// The user's own music.
+    #[cfg_attr(not(native_stubs), allow(dead_code))]
     Decoded(ResidentPcm),
-    /// A song or another long sample, decoded for each voice that plays it.
-    Encoded(Arc<Encoded>),
 }
 
-/// Sample resources as stored: the header, and the stream when the header
-/// does not hold the audio itself.
-struct Encoded {
-    snr: Vec<u8>,
-    sns: Option<Vec<u8>>,
+/// A sample where its package has it. Its header is all a voice needs to
+/// run and to end; the mixer opens the audio when it first hears the voice.
+struct Sample {
+    key: Tgi,
+    header: audio_snr::Header,
+    snr: StoredResource,
+    sns: Option<StoredResource>,
 }
 
-impl Encoded {
-    /// Size of the decoded samples by the header, which both codecs share.
-    fn decoded_bytes(&self) -> usize {
-        let word = |at: usize| {
-            let bytes = self.snr.get(at..at + 4).and_then(|b| b.try_into().ok());
-            bytes.map_or(0, u32::from_be_bytes) as usize
+impl Sample {
+    /// `None` when no package supplies the sample.
+    fn find(vfs: &Vfs, key: Tgi) -> Result<Option<Self>> {
+        let snr = match vfs.get(&key).map(|resource| vfs.stored(&resource)) {
+            Some(Ok(snr)) => snr,
+            Some(Err(error)) if !suppressed(&error) => return Err(error),
+            // Removed by a suppression marker, or in no package.
+            Some(Err(_)) | None => return Ok(None),
         };
-        let channels = ((word(0) >> 18) & 0x3F) + 1;
-        (word(4) & 0x1FFF_FFFF)
-            .saturating_mul(channels)
-            .saturating_mul(std::mem::size_of::<f32>())
+        let header = audio_snr::Header::read(&snr.read()?)?;
+        let sns = if header.streamed {
+            // The external sample keeps the header's group and instance.
+            let key = Tgi {
+                type_id: AUDIO_SNS,
+                ..key
+            };
+            let stream = vfs.get(&key).context("missing object sound stream")?;
+            Some(vfs.stored(&stream)?)
+        } else {
+            None
+        };
+        let sample = Self {
+            key,
+            header,
+            snr,
+            sns,
+        };
+        Ok(Some(sample))
     }
 
-    fn decode(&self) -> Result<ResidentPcm> {
-        let audio = match &self.sns {
-            Some(sns) => audio_ealayer3::decode_stream(&self.snr, sns)?,
-            None => audio_snr::decode(&self.snr)?,
-        };
-        ResidentPcm::interleaved(
-            audio.samples.into(),
-            audio.channels,
-            audio.sample_rate,
-            audio.loop_start,
-        )
-        .context("invalid resident PCM")
+    fn open(&self) -> Result<audio_snr::Stream> {
+        let sns = self.sns.as_ref().map(StoredResource::read).transpose()?;
+        Ok(audio_snr::Stream::open(&self.snr.read()?, sns.as_deref())?)
+    }
+
+    /// The sample for one voice, which holds its audio while it is heard.
+    fn voice(self: &Arc<Self>) -> Option<ResidentPcm> {
+        let audio = Arc::new(Audio {
+            sample: Arc::clone(self),
+            stream: OnceLock::new(),
+        });
+        let audio_snr::Header {
+            sample_rate,
+            channels,
+            frames,
+            loop_start,
+            ..
+        } = self.header;
+        ResidentPcm::stream(audio, frames, channels, sample_rate, loop_start)
     }
 }
 
-/// Samples up to this decoded size, 22 seconds of stereo at 48 kHz, are
-/// decoded once. A radio station alone has up to 800 MiB of longer ones.
-const RESIDENT_BYTES: usize = 8 << 20;
+/// The opened audio of one voice, `None` when its layout is not readable.
+struct Audio {
+    sample: Arc<Sample>,
+    stream: OnceLock<Option<audio_snr::Stream>>,
+}
+
+impl oh_audio::PcmStream for Audio {
+    fn read(&self, first: usize, out: &mut [f32]) {
+        let trace = |error: anyhow::Error| {
+            let detail = crate::saved_native_reader::error_detail(&error);
+            let key = self.sample.key.to_string();
+            crate::saved_native_reader::trace_silent_sound("Mixer", "sample", &key, &detail);
+        };
+        let open = || self.sample.open().map_err(trace).ok();
+        if let Some(stream) = self.stream.get_or_init(open) {
+            if let Err(error) = stream.read(first, out) {
+                trace(error.into());
+                out.fill(0.);
+            }
+        }
+    }
+}
 
 /// Curve keys of the sim voice shift.
 const SHIFT_CURVE: u32 = 0x401B_5E99;
@@ -144,7 +189,7 @@ pub(crate) fn sim_shift(
 
 /// Each voice draws the next sample from a shuffled order. With more than
 /// one sample, the first draw after a shuffle avoids the last sample played.
-pub(super) struct Deck {
+struct Deck {
     order: Vec<usize>,
     cursor: usize,
     remaining: usize,
@@ -280,56 +325,21 @@ impl Resident {
 
     /// The sample and gain of a new voice; `None` for a play that completes
     /// without one: its probability refuses it, or the drawn sample is absent.
-    /// An error is a sample that does not decode.
-    pub(crate) fn next_voice(&self) -> Result<Option<(ResidentPcm, f32)>> {
-        let index = self.draw();
-        let Some(gain) = self.roll() else {
-            return Ok(None);
-        };
-        Ok(self.clip(index)?.map(|clip| (clip, gain)))
-    }
-
-    /// Memory of the samples it holds.
-    #[cfg_attr(not(native_stubs), allow(dead_code))]
-    pub(crate) fn bytes(&self) -> usize {
-        let held = |clip: &Clip| match clip {
-            Clip::Absent => 0,
-            Clip::Decoded(clip) => clip.bytes(),
-            Clip::Encoded(encoded) => encoded.snr.len() + encoded.sns.as_ref().map_or(0, Vec::len),
-        };
-        self.samples.clips.iter().map(held).sum()
+    pub(crate) fn next_voice(&self) -> Option<(ResidentPcm, f32)> {
+        let clip = self.next_clip();
+        let gain = self.roll()?;
+        Some((clip?, gain))
     }
 
     /// The sample for a new voice of this event, `None` when it is absent.
     /// The draw counts either way: TS3W ends that play without a voice and
     /// does not try another sample or audio group.
-    fn next_clip(&self) -> Result<Option<ResidentPcm>> {
-        self.clip(self.draw())
-    }
-
-    fn clip(&self, index: usize) -> Result<Option<ResidentPcm>> {
+    fn next_clip(&self) -> Option<ResidentPcm> {
+        let index = self.samples.deck.lock().map_or(0, |mut deck| deck.draw());
         match &self.samples.clips[index] {
-            Clip::Absent => Ok(None),
-            Clip::Decoded(clip) => Ok(Some(clip.clone())),
-            Clip::Encoded(encoded) => encoded.decode().map(Some),
-        }
-    }
-
-    pub(super) fn draw(&self) -> usize {
-        self.samples.deck.lock().map_or(0, |mut deck| deck.draw())
-    }
-
-    /// The event's shuffled sample order.
-    #[cfg_attr(not(native_stubs), allow(dead_code))]
-    pub(super) fn deck(&self) -> Arc<Mutex<Deck>> {
-        Arc::clone(&self.samples.deck)
-    }
-
-    /// Take over the order of an earlier resolution of this event.
-    #[cfg_attr(not(native_stubs), allow(dead_code))]
-    pub(super) fn continue_deck(&mut self, deck: Arc<Mutex<Deck>>) {
-        if let Some(samples) = Arc::get_mut(&mut self.samples) {
-            samples.deck = deck;
+            Clip::Absent => None,
+            Clip::Stored(sample) => sample.voice(),
+            Clip::Decoded(clip) => Some(clip.clone()),
         }
     }
 }
@@ -343,7 +353,7 @@ impl Resident {
         Self {
             samples: Arc::new(Samples {
                 looped: false,
-                deck: Arc::new(Mutex::new(Deck::new(1, 1))),
+                deck: Mutex::new(Deck::new(1, 1)),
                 clips: vec![Clip::Decoded(clip)],
                 groups: Vec::new(),
                 pitch: 1.,
@@ -372,13 +382,13 @@ impl Resident {
         resident
     }
 
-    /// `count` silent samples of `bytes` together.
-    pub(crate) fn sized(bytes: usize, count: usize) -> Self {
+    /// `count` samples of a second of silence.
+    pub(crate) fn seconds(count: usize) -> Self {
         let mut resident = Self::silent(None);
         let samples = Arc::get_mut(&mut resident.samples).expect("a new event is not shared");
-        let clip = ResidentPcm::new(vec![0.; bytes / 4 / count].into(), 1, None);
-        samples.clips = vec![Clip::Decoded(clip.expect("valid silent PCM")); count];
-        samples.deck = Arc::new(Mutex::new(Deck::new(count, 1)));
+        let clip = ResidentPcm::new(vec![0.; 1].into(), 1, None).expect("valid silent PCM");
+        samples.clips = vec![Clip::Decoded(clip); count];
+        samples.deck = Mutex::new(Deck::new(count, 1));
         resident
     }
 
@@ -869,37 +879,13 @@ fn resident_source(vfs: &Vfs, descriptor: Tgi, tuning: &audio_tuning::Tuning) ->
         }
         // The sample's own loop flag decides between a loop and a one-shot
         // voice; a one-shot completes the event when its last frame plays.
-        let snr = match vfs.get(&key).map(|resource| vfs.read(&resource)) {
-            Some(Ok(snr)) => snr,
-            Some(Err(error)) if !suppressed(&error) => return Err(error),
-            // Removed by a suppression marker, or in no package.
-            Some(Err(_)) | None => {
-                clips.push(Clip::Absent);
-                continue;
+        let sample = Sample::find(vfs, key)?.map(Arc::new);
+        clips.push(match sample {
+            Some(sample) => {
+                sample.voice().context("invalid sample header")?;
+                Clip::Stored(sample)
             }
-        };
-        let sns = if snr.get(4).is_some_and(|info| info >> 6 == 1) {
-            // The external sample keeps the header's group and instance.
-            let stream = vfs
-                .get(&Tgi {
-                    type_id: AUDIO_SNS,
-                    ..key
-                })
-                .context("missing object sound stream")?;
-            Some(vfs.read(&stream)?.into_owned())
-        } else {
-            None
-        };
-        let encoded = Encoded {
-            snr: snr.into_owned(),
-            sns,
-        };
-        // Any other codec fails here instead of at the first play.
-        let known = matches!(encoded.snr.first(), Some(4 | 5));
-        clips.push(if known && encoded.decoded_bytes() > RESIDENT_BYTES {
-            Clip::Encoded(Arc::new(encoded))
-        } else {
-            Clip::Decoded(encoded.decode()?)
+            None => Clip::Absent,
         });
     }
     event_voice(vfs, descriptor, tuning, clips, gain, spatial)
@@ -945,7 +931,7 @@ fn event_voice(
     Ok(Source::Resident(Resident {
         samples: Arc::new(Samples {
             looped: tuning.out_of_range.unwrap_or(false),
-            deck: Arc::new(Mutex::new(Deck::new(clips.len(), descriptor.instance))),
+            deck: Mutex::new(Deck::new(clips.len(), descriptor.instance)),
             clips,
             groups: tuning.groups.clone().unwrap_or_default(),
             pitch: tuning.pitch.unwrap_or(1.),
@@ -1112,14 +1098,7 @@ impl PreparedSwarmSound {
                 .as_ref()
                 .is_some_and(|spatial| mixer.culls(spatial, source))
         });
-        let started = voice.and_then(|voice| {
-            let clip = voice.next_clip().unwrap_or_else(|error| {
-                let detail = crate::saved_native_reader::error_detail(&error);
-                crate::saved_native_reader::trace_silent_sound("Effect", "sample", "", &detail);
-                None
-            });
-            Some((voice, clip?))
-        });
+        let started = voice.and_then(|voice| Some((voice, voice.next_clip()?)));
         let handle = match started {
             Some((voice, clip)) => Some(mixer.play_effect(
                 clip,
@@ -1419,7 +1398,7 @@ mod tests {
         assert_eq!(voice.gain, 0.15);
         let mut mixer = ObjectSounds::default();
         let handle = mixer.reserve_event(7, name, true);
-        assert!(mixer.play_resident(7, handle, voice.next_clip()?.unwrap(), voice.gain));
+        assert!(mixer.play_resident(7, handle, voice.next_clip().unwrap(), voice.gain));
         let mut start = [[0.; 2]; 1024];
         mixer.render(&mut start);
         assert!(start.iter().any(|frame| frame[0] != 0.));
@@ -1532,7 +1511,7 @@ mod tests {
             let Source::Resident(voice) = resolve(&vfs, name, Some(3))? else {
                 panic!("{name} resolves although its sample is absent");
             };
-            assert!(voice.next_voice()?.is_none());
+            assert!(voice.next_voice().is_none());
         }
         // The other sample still plays: each play draws for itself.
         let Source::Resident(voice) = resolve(&vfs, "mixed_test", Some(3))? else {
@@ -1540,7 +1519,7 @@ mod tests {
         };
         let mut sounding = 0;
         for _ in 0..20 {
-            sounding += i32::from(voice.next_voice()?.is_some());
+            sounding += i32::from(voice.next_voice().is_some());
         }
         assert_eq!(sounding, 10);
         Ok(())
@@ -1580,7 +1559,7 @@ mod tests {
             let Source::Resident(voice) = resolve(&vfs, name, Some(3))? else {
                 panic!("{name} resolves");
             };
-            assert_eq!(voice.next_voice()?.is_some(), sounds);
+            assert_eq!(voice.next_voice().is_some(), sounds);
         }
         assert!(matches!(
             resolve(&vfs, "custom_test", Some(3))?,
@@ -1590,37 +1569,46 @@ mod tests {
     }
 
     #[test]
-    fn a_long_sample_is_held_encoded_and_decoded_for_each_voice() -> Result<()> {
-        let mut snr = short_snr();
-        let short = Encoded {
-            snr: snr.clone(),
-            sns: None,
-        };
-        assert_eq!(short.decoded_bytes(), 400);
-        assert_eq!(short.decode()?.bytes(), 400);
-        // The header promises more frames than the data has.
-        snr[4..8].copy_from_slice(&(RESIDENT_BYTES as u32 / 4 + 1).to_be_bytes());
+    fn a_sound_plays_from_its_package_and_a_corrupt_one_runs_its_length_silent() -> Result<()> {
         let scratch = tempfile::tempdir()?;
-        let song = audio_tuning::event_key("song_test");
         let mut package = PackageWriter::new();
-        package.add(
-            song,
-            &tuning_record(&[(0x25DF_0108, 0x0D, 0, &1f32.to_be_bytes())]),
-            false,
-        )?;
-        let key = Tgi {
-            type_id: AUDIO_SNR,
-            ..song
-        };
-        package.add(key, &snr, false)?;
-        let file = scratch.path().join("long.package");
+        let mut corrupt = short_snr();
+        corrupt[16] |= 15;
+        for (name, snr) in [("song_test", short_snr()), ("corrupt_test", corrupt)] {
+            let event = audio_tuning::event_key(name);
+            let gain = 1f32.to_be_bytes();
+            package.add(
+                event,
+                &tuning_record(&[(0x25DF_0108, 0x0D, 0, &gain)]),
+                false,
+            )?;
+            let key = Tgi {
+                type_id: AUDIO_SNR,
+                ..event
+            };
+            package.add(key, &snr, false)?;
+        }
+        let file = scratch.path().join("songs.package");
         std::fs::write(&file, package.finish()?)?;
         let vfs = Vfs::new(vec![PackageSource::new(file, 0)])?;
-        let Source::Resident(voice) = resolve(&vfs, "song_test", Some(3))? else {
-            panic!("a long sample is not decoded before it plays");
-        };
-        assert_eq!(voice.bytes(), snr.len());
-        assert!(voice.next_voice().is_err());
+        let voices = ["song_test", "corrupt_test"].map(|name| resolve(&vfs, name, Some(3)));
+        // The voices need nothing of the VFS any more.
+        drop(vfs);
+        for (voice, heard) in voices.into_iter().zip([true, false]) {
+            let Source::Resident(voice) = voice? else {
+                panic!("a sound with a valid header resolves");
+            };
+            let (clip, gain) = voice.next_voice().context("no voice")?;
+            let mut sounds = oh_audio::ObjectSounds::default();
+            let handle = sounds.reserve(7, "song_test");
+            assert!(sounds.play_resident(7, handle, clip, gain));
+            let mut out = [[0f32; 2]; 99];
+            sounds.render(&mut out);
+            assert_eq!(out.iter().any(|frame| frame[0] != 0.), heard);
+            assert!(sounds.take_finished().is_empty());
+            sounds.render(&mut out[..1]);
+            assert_eq!(sounds.take_finished(), [(handle, Some(7))]);
+        }
         Ok(())
     }
 
@@ -1688,17 +1676,29 @@ mod tests {
             let vfs = Vfs::new(sources)?;
             let names: Vec<_> = data_sound_names(&vfs).into_iter().collect();
             let (next, results) = (AtomicUsize::new(0), Mutex::new(Vec::new()));
+            // Whether the sample is there; an error when it does not decode.
+            let decode = |clip: &Clip| {
+                let Clip::Stored(sample) = clip else {
+                    return Ok(false);
+                };
+                let (stream, header) = (sample.open()?, sample.header);
+                let mut block = vec![0.; 48_000 * header.channels];
+                for first in (0..header.frames).step_by(48_000) {
+                    let count = (header.frames - first).min(48_000);
+                    stream.read(first, &mut block[..count * header.channels])?;
+                }
+                Ok(true)
+            };
             std::thread::scope(|scope| {
                 for _ in 0..6 {
                     scope.spawn(|| {
                         while let Some(name) = names.get(next.fetch_add(1, Ordering::Relaxed)) {
                             let outcome = match resolve(&vfs, name, Some(3)) {
-                                Ok(Source::Resident(voice)) => (0..voice.samples.clips.len())
-                                    .map(|index| Ok(voice.clip(index)?.map_or(0, |c| c.bytes())))
-                                    .collect::<Result<Vec<_>>>()
-                                    .map(|decoded| (voice.bytes(), decoded)),
+                                Ok(Source::Resident(voice)) => {
+                                    voice.samples.clips.iter().map(decode).collect()
+                                }
                                 Ok(Source::Unsupported(check)) => Err(anyhow::anyhow!(check)),
-                                Ok(_) => Ok((0, vec![0])),
+                                Ok(_) => Ok(vec![false]),
                                 Err(error) => Err(error),
                             };
                             results.lock().unwrap().push((outcome, name.as_str()));
@@ -1708,14 +1708,11 @@ mod tests {
             });
             let mut results = results.into_inner().unwrap();
             results.sort_unstable_by_key(|(_, name)| *name);
-            let (mut held, mut decoded, mut absent) = (Vec::new(), Vec::new(), Vec::new());
-            let mut refused = Vec::new();
+            let (mut absent, mut refused) = (Vec::new(), Vec::new());
             for (outcome, name) in results {
                 match outcome {
-                    Ok((bytes, samples)) => {
-                        held.push(bytes);
-                        decoded.push(samples.iter().sum::<usize>());
-                        let missing = samples.iter().filter(|bytes| **bytes == 0).count();
+                    Ok(samples) => {
+                        let missing = samples.iter().filter(|present| !**present).count();
                         if missing > 0 {
                             absent.push(format!("{name} {missing}/{}", samples.len()));
                         }
@@ -1726,15 +1723,6 @@ mod tests {
             println!("playable {mount}: {} names", names.len());
             println!("playable absent samples: {absent:?}");
             println!("playable refused: {refused:?}");
-            for (what, sizes) in [("held", &mut held), ("decoded", &mut decoded)] {
-                sizes.sort_unstable();
-                let part = |percent: usize| sizes[(sizes.len() - 1) * percent / 100] >> 10;
-                println!(
-                    "playable {what}: {} MiB together, KiB by percentile: {:?}",
-                    sizes.iter().sum::<usize>() >> 20,
-                    [50, 75, 90, 95, 99, 100].map(part)
-                );
-            }
             // The user's own music has another player, chosen by the player.
             assert_eq!(
                 refused,
@@ -1797,7 +1785,7 @@ mod tests {
         let Source::Resident(voice) = resident_source(&vfs, descriptor, &tuning)? else {
             panic!("streamed sample must be available to the mixer");
         };
-        assert_eq!(voice.next_clip()?.unwrap().channels(), 1);
+        assert_eq!(voice.next_clip().unwrap().channels(), 1);
         Ok(())
     }
 
@@ -1840,7 +1828,7 @@ mod tests {
         assert_eq!(voice.polyphony, oh_audio::Polyphony::default());
         let mut sounds = ObjectSounds::default();
         let handle = sounds.reserve_event(7, "door_test_close", false);
-        assert!(sounds.play_resident(7, handle, voice.next_clip()?.unwrap(), voice.gain));
+        assert!(sounds.play_resident(7, handle, voice.next_clip().unwrap(), voice.gain));
         let mut frames = vec![[0f32; 2]; 120];
         sounds.render(&mut frames);
         // The first frame carries the sample; after 100 frames the voice is

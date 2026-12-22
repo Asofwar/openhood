@@ -1,4 +1,5 @@
-use oh_formats::audio_xas::{decode, Error};
+use oh_formats::audio_snr;
+use oh_formats::audio_xas::{decode, Error, Stream};
 use proptest::prelude::*;
 
 proptest! {
@@ -122,4 +123,48 @@ fn a_looping_header_names_the_first_frame_of_the_loop() {
     let tail = decode(&looping(37)).unwrap();
     assert_eq!((tail.samples.len(), tail.loop_start), (100, Some(37)));
     assert_eq!(decode(&looping(100)).unwrap_err(), Error::Layout);
+}
+
+#[test]
+fn a_stream_reads_any_range_as_the_whole_sound() {
+    // Two blocks of 200 and 100 stereo frames, two and one packets each.
+    let mut bytes = (0x0404_0000u32 | 32_000).to_be_bytes().to_vec();
+    bytes.extend(300u32.to_be_bytes());
+    let mut seed = 0;
+    for frames in [200u32, 100] {
+        let packets = 2 * frames.div_ceil(128);
+        bytes.extend((8 + 76 * packets).to_be_bytes());
+        bytes.extend(frames.to_be_bytes());
+        for _ in 0..packets {
+            seed += 1;
+            bytes.extend(seeded_packet(seed));
+        }
+    }
+    let whole = decode(&bytes).unwrap().samples;
+    let stream = Stream::open(&bytes).unwrap();
+    for first in 0..300 {
+        for count in [1, 7, 128, 300] {
+            let count = count.min(300 - first);
+            let mut out = vec![f32::NAN; 2 * count];
+            stream.read(first, &mut out).unwrap();
+            assert_eq!(out, whole[2 * first..2 * (first + count)]);
+        }
+    }
+    assert_eq!(stream.read(299, &mut [0.; 4]), Err(Error::Layout));
+}
+
+#[test]
+fn a_header_with_an_unknown_storage_is_refused() {
+    let read = |codec: u32, storage: u32| {
+        let words = [codec << 24 | 48_000, storage << 30 | 100];
+        audio_snr::Header::read(&words.map(u32::to_be_bytes).concat()).map(|h| h.streamed)
+    };
+    assert_eq!((read(4, 0), read(5, 0)), (Ok(false), Ok(false)));
+    assert_eq!(read(5, 1), Ok(true));
+    for (codec, storage) in [(4, 1), (4, 2), (5, 2), (5, 3)] {
+        assert_eq!(
+            read(codec, storage),
+            Err(audio_snr::Error::Storage(storage))
+        );
+    }
 }

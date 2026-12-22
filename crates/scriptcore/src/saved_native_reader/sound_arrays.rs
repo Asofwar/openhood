@@ -165,7 +165,10 @@ fn start_child(reader: &mut Reader, (object, name): &(u64, String), gain: f32) -
                 crate::object_audio::resolve(vfs, name, crate::object_audio::mixer_quality())
             });
             match resolved {
-                Ok(source) => reader.sound_sources.insert(name.clone(), source),
+                Ok(source) => {
+                    reader.sound_sources.insert(name.clone(), source.clone());
+                    source
+                }
                 // Not cached: a script that starts the event gets the error.
                 Err(error) => {
                     trace_silent_sound(ENTRY, "resolve_error", name, &error_detail(&error));
@@ -190,15 +193,9 @@ fn start_child(reader: &mut Reader, (object, name): &(u64, String), gain: f32) -
             .sounds
             .set_property(handle, oh_audio::property::GAIN, gain);
     }
-    let (clip, event_gain) = match voice.next_voice() {
-        Ok(Some(next)) => next,
-        silent => {
-            if let Err(error) = silent {
-                trace_silent_sound(ENTRY, "sample", name, &error_detail(&error));
-            }
-            reader.sounds.submit_positioned_unavailable(handle);
-            return Some(handle);
-        }
+    let Some((clip, event_gain)) = voice.next_voice() else {
+        reader.sounds.submit_positioned_unavailable(handle);
+        return Some(handle);
     };
     let started = match voice.spatial.clone() {
         Some(spatial) => reader
