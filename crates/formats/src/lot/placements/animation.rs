@@ -75,6 +75,62 @@ pub enum ControllerBody<'a> {
         /// Playback speed and the length at that speed.
         timing: [f32; 2],
     },
+    /// Plays the nested controller without its clip events.
+    SuppressEvents(Box<Controller<'a>>),
+    /// Picks a random clip whenever the last one ends. The clip that plays
+    /// is not saved.
+    RandomClip {
+        /// The last clip plays out and no other follows.
+        stopping: bool,
+        /// Clip, its cumulative weight and the chance that it repeats.
+        clips: Vec<(Tgi, f32, f32)>,
+    },
+    /// Moves bones between two offsets.
+    Transform(TransformBones<'a>),
+    /// Pose on a route together with the displacement of its root.
+    RootMotion {
+        rotation: [f32; 4],
+        offset: [f32; 3],
+        nested: Nested<'a>,
+    },
+    /// Bends the nested walk along a route. The route is not saved.
+    ConformToRoute(Nested<'a>),
+    /// Two walks played in step.
+    PhaseMatchedBlend {
+        nested: [Box<Controller<'a>>; 2],
+        /// Share of the second walk.
+        blend: f32,
+        seconds: f32,
+    },
+    /// Contributes nothing.
+    Null,
+    Transition {
+        nested: [Nested<'a>; 2],
+        seconds: f32,
+        /// Share of the second controller.
+        blend: f32,
+    },
+    /// The type `060D99B1`. The game only creates it while reading.
+    Unused,
+    /// Spreads a displacement over the nested clip. The game writes this
+    /// type but has no reader for it.
+    MotionAccumulation {
+        nested: Box<Controller<'a>>,
+        displacement: [f32; 3],
+    },
+}
+
+/// Bones of a transform controller by the version of the record.
+#[derive(Debug, PartialEq)]
+pub enum TransformBones<'a> {
+    /// Version one saved no bones.
+    Unsaved,
+    /// Bone hash, then the start, target and current offset, the length of
+    /// the move, the time passed and the last clock reading in game minutes.
+    Saved {
+        version: u32,
+        bones: Vec<(u32, &'a [u8; 48])>,
+    },
 }
 
 /// A controller with the 16 bytes of settings saved after it.
@@ -138,6 +194,16 @@ impl<'a> Controller<'a> {
             ControllerBody::Rotate => 0x060c_aeef,
             ControllerBody::HoldPose(_) => 0x07a1_1ba8,
             ControllerBody::TimeScale { .. } => 0x075e_3ecb,
+            ControllerBody::SuppressEvents(_) => 0x075e_4c89,
+            ControllerBody::RandomClip { .. } => 0x06c1_2d61,
+            ControllerBody::Transform(_) => 0x0664_ed68,
+            ControllerBody::RootMotion { .. } => 0x06b2_6363,
+            ControllerBody::ConformToRoute(_) => 0x073b_9d8c,
+            ControllerBody::PhaseMatchedBlend { .. } => 0x34f4_9f94,
+            ControllerBody::Null => 0x074a_5f9d,
+            ControllerBody::Transition { .. } => 0x0681_c688,
+            ControllerBody::Unused => 0x060d_99b1,
+            ControllerBody::MotionAccumulation { .. } => 0x0ba1_85df,
         }
     }
 
@@ -149,13 +215,31 @@ impl<'a> Controller<'a> {
                     nested.visit(visit);
                 }
             }
-            ControllerBody::HoldPose(nested) => {
+            ControllerBody::HoldPose(nested)
+            | ControllerBody::ConformToRoute(nested)
+            | ControllerBody::RootMotion { nested, .. } => {
                 if let Some(nested) = nested {
                     nested.visit(visit);
                 }
             }
-            ControllerBody::TimeScale { nested, .. } => nested.visit(visit),
-            ControllerBody::Clip(_) | ControllerBody::Time | ControllerBody::Rotate => {}
+            ControllerBody::TimeScale { nested, .. }
+            | ControllerBody::SuppressEvents(nested)
+            | ControllerBody::MotionAccumulation { nested, .. } => nested.visit(visit),
+            ControllerBody::PhaseMatchedBlend { nested, .. } => {
+                nested.iter().for_each(|nested| nested.visit(visit));
+            }
+            ControllerBody::Transition { nested, .. } => {
+                for nested in nested.iter().flatten() {
+                    nested.visit(visit);
+                }
+            }
+            ControllerBody::Clip(_)
+            | ControllerBody::Time
+            | ControllerBody::Rotate
+            | ControllerBody::RandomClip { .. }
+            | ControllerBody::Transform(_)
+            | ControllerBody::Null
+            | ControllerBody::Unused => {}
         }
     }
 
@@ -184,13 +268,42 @@ impl<'a> Controller<'a> {
                 }
             }
             ControllerBody::Clip(clip) => samples.extend(clip.sample(priority, weight)),
-            ControllerBody::HoldPose(nested) => {
+            ControllerBody::HoldPose(nested)
+            | ControllerBody::ConformToRoute(nested)
+            | ControllerBody::RootMotion { nested, .. } => {
                 if let Some(nested) = nested {
                     add(nested, 1.);
                 }
             }
-            ControllerBody::TimeScale { nested, .. } => add(nested, 1.),
-            ControllerBody::Time | ControllerBody::Rotate => {}
+            ControllerBody::TimeScale { nested, .. }
+            | ControllerBody::SuppressEvents(nested)
+            | ControllerBody::MotionAccumulation { nested, .. } => add(nested, 1.),
+            ControllerBody::PhaseMatchedBlend {
+                nested: [first, second],
+                blend,
+                ..
+            } => {
+                add(first, 1. - blend);
+                add(second, *blend);
+            }
+            ControllerBody::Transition {
+                nested: [first, second],
+                blend,
+                ..
+            } => {
+                if let Some(first) = first {
+                    add(first, (1. - blend).min(1.));
+                }
+                if let Some(second) = second {
+                    add(second, *blend);
+                }
+            }
+            ControllerBody::Time
+            | ControllerBody::Rotate
+            | ControllerBody::RandomClip { .. }
+            | ControllerBody::Transform(_)
+            | ControllerBody::Null
+            | ControllerBody::Unused => {}
         }
     }
 }

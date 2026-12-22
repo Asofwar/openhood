@@ -194,3 +194,168 @@ fn reads_an_animator_without_saved_controller_slots() {
     assert_eq!((state.rig, state.tracks), (0x1234, None));
     assert_eq!(reader.remaining(), [0xff]);
 }
+
+/// A component with one track whose root is `body` of the type `tag`.
+fn track(tag: u32, body: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
+    let mut data = vec![1, 0, 1];
+    push_words(&mut data, [1, 1, 10_000]);
+    typed_controller(&mut data, tag);
+    body(&mut data);
+    data
+}
+
+fn push_floats(bytes: &mut Vec<u8>, values: impl IntoIterator<Item = f32>) {
+    push_words(bytes, values.into_iter().map(f32::to_bits));
+}
+
+/// Checks a hand-built record: it reads to its end and not beyond, writes
+/// back equal, and no shorter prefix reads. Returns the clips it shows as
+/// the clip instance and the weight.
+fn check(data: &[u8], tag: u32) -> Vec<(u64, f32)> {
+    for end in 0..data.len() {
+        assert!(AnimationState::parse(&data[..end]).is_err(), "prefix {end}");
+    }
+    let mut longer = data.to_vec();
+    longer.push(0xff);
+    let mut reader = Reader::new(&longer, "test controller");
+    let state = read(&mut reader);
+    assert_eq!(reader.remaining(), [0xff]);
+    let mut types = Vec::new();
+    state.visit(&mut |controller| types.push(controller.type_id()));
+    assert_eq!(types[0], tag);
+    let samples = state.samples();
+    samples
+        .iter()
+        .map(|sample| (sample.clip.instance & 0xffff_ffff, sample.weight))
+        .collect()
+}
+
+#[test]
+fn a_wrapper_shows_the_pose_of_its_nested_controller() {
+    let clip = |data: &mut Vec<u8>| actor(data, 3, 4, 2., false);
+    let shown = [(4, 1.)];
+
+    let silent = track(0x075e_4c89, |data| {
+        push_words(data, [1]);
+        clip(data);
+    });
+    assert_eq!(check(&silent, 0x075e_4c89), shown);
+
+    let jump = track(0x0ba1_85df, |data| {
+        push_words(data, [1]);
+        clip(data);
+        push_floats(data, [1., 2., 3.]);
+    });
+    assert_eq!(check(&jump, 0x0ba1_85df), shown);
+
+    let walk = track(0x073b_9d8c, |data| {
+        push_words(data, [1]);
+        clip(data);
+    });
+    assert_eq!(check(&walk, 0x073b_9d8c), shown);
+
+    // The displacement comes before the nested controller.
+    let motion = track(0x06b2_6363, |data| {
+        push_words(data, [1]);
+        push_floats(data, [0., 0., 0., 1., 5., 6., 7.]);
+        clip(data);
+    });
+    assert_eq!(check(&motion, 0x06b2_6363), shown);
+}
+
+#[test]
+fn a_wrapper_is_read_without_a_nested_controller_only_where_the_game_reads_it() {
+    let empty = |tag, before: usize, after: usize| {
+        track(tag, |data| {
+            push_words(data, [1]);
+            push_words(data, vec![0; before]);
+            push_words(data, [1, 0]);
+            push_words(data, vec![0; after]);
+        })
+    };
+    assert_eq!(check(&empty(0x073b_9d8c, 0, 0), 0x073b_9d8c), []);
+    assert_eq!(check(&empty(0x06b2_6363, 7, 0), 0x06b2_6363), []);
+    assert!(AnimationState::parse(&empty(0x075e_4c89, 0, 0)).is_err());
+    assert!(AnimationState::parse(&empty(0x0ba1_85df, 0, 3)).is_err());
+}
+
+#[test]
+fn a_blend_divides_the_pose_between_two_controllers() {
+    let walks = track(0x34f4_9f94, |data| {
+        push_words(data, [1]);
+        actor(data, 3, 4, 2., false);
+        actor(data, 3, 5, 1., false);
+        push_floats(data, [0.25, 1.5]);
+    });
+    assert_eq!(check(&walks, 0x34f4_9f94), [(4, 0.75), (5, 0.25)]);
+
+    // Here the length comes first.
+    let transition = track(0x0681_c688, |data| {
+        push_words(data, [1]);
+        actor(data, 3, 4, 2., false);
+        actor(data, 3, 5, 1., false);
+        push_floats(data, [2., 0.25]);
+    });
+    assert_eq!(check(&transition, 0x0681_c688), [(4, 0.75), (5, 0.25)]);
+
+    // A finished transition keeps the second controller alone.
+    let finished = track(0x0681_c688, |data| {
+        push_words(data, [1, 1, 0]);
+        actor(data, 3, 5, 1., false);
+        push_floats(data, [2., 1.]);
+    });
+    assert_eq!(check(&finished, 0x0681_c688), [(5, 1.)]);
+}
+
+#[test]
+fn a_random_clip_controller_keeps_its_choice_but_shows_no_clip() {
+    let idle = track(0x06c1_2d61, |data| {
+        push_words(data, [1]);
+        data.push(1);
+        data.extend(2u16.to_le_bytes());
+        for instance in [8, 9] {
+            push_words(data, [instance, 0, types::CLIP, 7]);
+        }
+        push_floats(data, [0.5, 1.]);
+        push_floats(data, [0., 0.25]);
+    });
+    assert_eq!(check(&idle, 0x06c1_2d61), []);
+    let state = AnimationState::parse(&idle).unwrap();
+    let key = |instance| Tgi {
+        type_id: types::CLIP,
+        group: 7,
+        instance,
+    };
+    let mut bodies = Vec::new();
+    state.visit(&mut |controller| {
+        if let ControllerBody::RandomClip { stopping, clips } = &controller.body {
+            bodies.push((*stopping, clips.clone()));
+        }
+    });
+    assert_eq!(
+        bodies,
+        [(true, vec![(key(8), 0.5, 0.), (key(9), 1., 0.25)])]
+    );
+}
+
+#[test]
+fn a_transform_controller_has_bones_in_every_version_but_the_first() {
+    for version in [0, 2] {
+        let bones = track(0x0664_ed68, |data| {
+            push_words(data, [version, 2]);
+            push_words(data, 0..26);
+        });
+        assert_eq!(check(&bones, 0x0664_ed68), []);
+    }
+    let unsaved = track(0x0664_ed68, |data| push_words(data, [1]));
+    assert_eq!(check(&unsaved, 0x0664_ed68), []);
+    let newer = track(0x0664_ed68, |data| push_words(data, [3, 0]));
+    assert!(AnimationState::parse(&newer).is_err());
+}
+
+#[test]
+fn a_controller_without_fields_shows_nothing() {
+    assert_eq!(check(&track(0x074a_5f9d, |_| {}), 0x074a_5f9d), []);
+    let unused = track(0x060d_99b1, |data| push_words(data, [1]));
+    assert_eq!(check(&unused, 0x060d_99b1), []);
+}

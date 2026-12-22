@@ -2,12 +2,13 @@
 
 use super::{
     AnimationState, AnimationTrack, Clip, Controller, ControllerBody, Error, Link, Nested, Reader,
-    Tgi,
+    Tgi, TransformBones,
 };
 use crate::lot::table;
 
 const MAX_CONTROLLER_DEPTH: u8 = 32;
-/// The only version the game writes for every record but a clip. It reads zero the same way.
+/// The only version the game writes for every record but a clip and a
+/// transform. It reads zero the same way.
 const VERSION: u32 = 1;
 
 impl<'a> AnimationState<'a> {
@@ -123,6 +124,56 @@ fn read_body<'a>(
                 timing: floats(reader)?,
             }
         }
+        0x075e_4c89 => {
+            version(reader)?;
+            ControllerBody::SuppressEvents(required(reader)?)
+        }
+        0x06c1_2d61 => {
+            version(reader)?;
+            read_random_clip(reader)?
+        }
+        0x0664_ed68 => ControllerBody::Transform(read_transform_bones(reader)?),
+        0x06b2_6363 => {
+            version(reader)?;
+            ControllerBody::RootMotion {
+                rotation: floats(reader)?,
+                offset: floats(reader)?,
+                nested: nested(reader)?,
+            }
+        }
+        0x073b_9d8c => {
+            version(reader)?;
+            ControllerBody::ConformToRoute(nested(reader)?)
+        }
+        0x34f4_9f94 => {
+            version(reader)?;
+            ControllerBody::PhaseMatchedBlend {
+                nested: [required(reader)?, required(reader)?],
+                blend: float(reader)?,
+                seconds: float(reader)?,
+            }
+        }
+        // The one type without a version of its own.
+        0x074a_5f9d => ControllerBody::Null,
+        0x0681_c688 => {
+            version(reader)?;
+            ControllerBody::Transition {
+                nested: [nested(reader)?, nested(reader)?],
+                seconds: float(reader)?,
+                blend: float(reader)?,
+            }
+        }
+        0x060d_99b1 => {
+            version(reader)?;
+            ControllerBody::Unused
+        }
+        0x0ba1_85df => {
+            version(reader)?;
+            ControllerBody::MotionAccumulation {
+                nested: required(reader)?,
+                displacement: floats(reader)?,
+            }
+        }
         _ => return Err(Error::Invalid("unsupported lot animation controller")),
     })
 }
@@ -177,6 +228,34 @@ fn read_clip<'a>(reader: &mut Reader<'a>) -> Result<Clip<'a>, Error> {
     })
 }
 
+fn read_random_clip<'a>(reader: &mut Reader<'a>) -> Result<ControllerBody<'a>, Error> {
+    let stopping = reader.array()? != [0u8];
+    let count = usize::from(u16::from_le_bytes(reader.array()?));
+    check_count(reader, count, 24)?;
+    let mut clips = (0..count)
+        .map(|_| Ok((reader.itg()?, 0., 0.)))
+        .collect::<Result<Vec<_>, Error>>()?;
+    for (_, weight, _) in &mut clips {
+        *weight = float(reader)?;
+    }
+    for (_, _, repeat) in &mut clips {
+        *repeat = float(reader)?;
+    }
+    Ok(ControllerBody::RandomClip { stopping, clips })
+}
+
+fn read_transform_bones<'a>(reader: &mut Reader<'a>) -> Result<TransformBones<'a>, Error> {
+    let version = read_version(reader, 2, "lot animation transform controller")?;
+    if version == 1 {
+        return Ok(TransformBones::Unsaved);
+    }
+    let count = bounded_count(reader, 52)?;
+    let bones = (0..count)
+        .map(|_| Ok((reader.word()?, chunk(reader)?)))
+        .collect::<Result<_, Error>>()?;
+    Ok(TransformBones::Saved { version, bones })
+}
+
 fn write_controller(controller: Option<&Controller<'_>>, out: &mut Vec<u8>) {
     let Some(controller) = controller else {
         put(out, [VERSION, 0]);
@@ -224,6 +303,76 @@ fn write_controller(controller: Option<&Controller<'_>>, out: &mut Vec<u8>) {
             put(out, [VERSION]);
             write_controller(Some(nested), out);
             put_floats(out, timing);
+        }
+        ControllerBody::SuppressEvents(nested) => {
+            put(out, [VERSION]);
+            write_controller(Some(nested), out);
+        }
+        ControllerBody::RandomClip { stopping, clips } => {
+            put(out, [VERSION]);
+            out.push(u8::from(*stopping));
+            // The count was read from the same two bytes.
+            out.extend((clips.len() as u16).to_le_bytes());
+            for (key, ..) in clips {
+                out.extend(key.instance.to_le_bytes());
+                put(out, [key.type_id, key.group]);
+            }
+            clips.iter().for_each(|clip| put_floats(out, &[clip.1]));
+            clips.iter().for_each(|clip| put_floats(out, &[clip.2]));
+        }
+        ControllerBody::Transform(TransformBones::Unsaved) => put(out, [1]),
+        ControllerBody::Transform(TransformBones::Saved { version, bones }) => {
+            put(out, [*version, bones.len() as u32]);
+            for (bone, state) in bones {
+                put(out, [*bone]);
+                out.extend(*state);
+            }
+        }
+        ControllerBody::RootMotion {
+            rotation,
+            offset,
+            nested,
+        } => {
+            put(out, [VERSION]);
+            put_floats(out, rotation);
+            put_floats(out, offset);
+            write_controller(nested.as_deref(), out);
+        }
+        ControllerBody::ConformToRoute(nested) => {
+            put(out, [VERSION]);
+            write_controller(nested.as_deref(), out);
+        }
+        ControllerBody::PhaseMatchedBlend {
+            nested,
+            blend,
+            seconds,
+        } => {
+            put(out, [VERSION]);
+            for nested in nested {
+                write_controller(Some(nested), out);
+            }
+            put_floats(out, &[*blend, *seconds]);
+        }
+        ControllerBody::Null => {}
+        ControllerBody::Transition {
+            nested,
+            seconds,
+            blend,
+        } => {
+            put(out, [VERSION]);
+            for nested in nested {
+                write_controller(nested.as_deref(), out);
+            }
+            put_floats(out, &[*seconds, *blend]);
+        }
+        ControllerBody::Unused => put(out, [VERSION]),
+        ControllerBody::MotionAccumulation {
+            nested,
+            displacement,
+        } => {
+            put(out, [VERSION]);
+            write_controller(Some(nested), out);
+            put_floats(out, displacement);
         }
     }
 }
