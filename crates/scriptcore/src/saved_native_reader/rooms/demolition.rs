@@ -228,6 +228,9 @@ pub(crate) fn bulldoze(id: u64, allow_destruction: bool, finish: bool) {
             crate::display_levels::with_lot(id, || Some(ground), |state| *state = ground);
         }
         objects::notify(&proxies, &announced);
+        if cleared.is_some() {
+            crate::script_events::lot_event(15, id, 0);
+        }
         cleared
     });
     match destroy {

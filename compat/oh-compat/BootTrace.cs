@@ -1015,7 +1015,8 @@ namespace OpenHood.Compat
 
         // Lot.mLotType is not saved. A lot stays residential until this event, which
         // the original sends for every lot when it reads the lot's description. The
-        // lot's display levels follow in the same read.
+        // lot's display levels follow in the same read, its bounds end it. The scripts
+        // take a lot's corners from the bounds: without them no reset finds a place.
         private static void NotifySavedLotTypes(Assembly simInterface, IntPtr rows, int count)
         {
             const int lotRowSize = sizeof(ulong) + 2 * sizeof(int);
@@ -1025,7 +1026,8 @@ namespace OpenHood.Compat
             MethodInfo changed = world.GetMethod("OnLotTypeChanged", flags, null,
                 new[] { typeof(ulong), typeof(int) }, null);
             MethodInfo levels = world.GetMethod("OnLotLevelInfoChange", flags, null, new[] { typeof(ulong) }, null);
-            if (getType == null || changed == null || levels == null)
+            MethodInfo bounds = world.GetMethod("OnLotBoundsChanged", flags, null, new[] { typeof(ulong) }, null);
+            if (getType == null || changed == null || levels == null || bounds == null)
                 throw new InvalidOperationException("The saved lot type contract is unavailable.");
 
             var totals = new SortedDictionary<int, int>();
@@ -1035,6 +1037,7 @@ namespace OpenHood.Compat
                 int type = Convert.ToInt32(getType.Invoke(null, new object[] { lot }));
                 NotifySavedLot(16, changed, lot, type);
                 NotifySavedLot(68, levels, lot);
+                NotifySavedLot(15, bounds, lot);
                 int total;
                 totals.TryGetValue(type, out total);
                 totals[type] = total + 1;

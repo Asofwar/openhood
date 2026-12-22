@@ -107,8 +107,8 @@ public static class BootTraceTests
             Require(LotManager.GetLot(11).mLotType == LotType.Commercial
                 && LotManager.GetLot(12).mLotType == LotType.Residential,
                 "a lot takes the type of its saved description");
-            Require(World.LotLoadEvents == "11=1 11 levels 12=0 12 levels ",
-                "every saved lot hears its type, then its levels, and the world lot does not");
+            Require(World.LotLoadEvents == "11=1 11 levels 11 bounds 12=0 12 levels 12 bounds ",
+                "every saved lot hears its type, its levels, then its bounds, and the world lot does not");
 
             // The original records what a script's handler throws and loads on.
             World.LotLoadEvents = "";
@@ -120,7 +120,7 @@ public static class BootTraceTests
                 "a throwing handler of one lot leaves the next lot its event");
             types.Invoke(null, new object[] { fixture, rows, 2 });
             World.ThrowOnLotAdded = World.ThrowOnLotType = 0;
-            Require(World.LotLoadEvents == "11 levels 12 levels ", "the load goes on: " + World.LotLoadEvents);
+            Require(World.LotLoadEvents == "11 levels 11 bounds 12 levels 12 bounds ", "the load goes on: " + World.LotLoadEvents);
             string failures = System.Text.Encoding.UTF8.GetString(BootTrace.ScriptFailureReport());
             Require(failures.Contains("callback lot event 13 System.InvalidOperationException 1")
                 && failures.Contains("callback lot event 16 "), "failed lot events are named: " + failures);
@@ -1152,6 +1152,11 @@ namespace Sims3.SimIFace
         private static void OnLotLevelInfoChange(ulong lotId)
         {
             LotLoadEvents += lotId + " levels ";
+        }
+
+        private static void OnLotBoundsChanged(ulong lotId)
+        {
+            LotLoadEvents += lotId + " bounds ";
         }
 
         private static void OnFinishedLoadingSaveGame(uint count)

@@ -6,6 +6,7 @@ use crate::{
         can_get_proxy, lot_roster, lot_state, motion, rooms, route_candidates::Tree, tool_edit,
         Reader, SavedLotBinding, SavedNativeReader, SavedPlacedLocation, READERS, TEST_WORLD,
     },
+    script_events::take_lot_events,
 };
 use oh_dbpf::{Package, Tgi};
 use oh_formats::{
@@ -211,8 +212,14 @@ fn a_bulldozed_lot_updates_the_room_of_what_stays() -> anyhow::Result<()> {
     let _mounted = mount([sim])?;
     let _world = mount_saved_world(package_with_room(3)?, None, None)?;
     with(start);
+    listen();
+    take_lot_events();
     rooms::demolition::bulldoze(LOT, false, false);
-    assert_eq!(updates(), [update(1, LOT, 0, 0)]);
+    // The scripts hear of the object before the new bounds of the lot.
+    assert_eq!(seen(), [(17, 1, LOT)]);
+    let room = with(|reader| reader.locations.get(&1).and_then(|place| place.room));
+    assert_eq!(room, Some(0));
+    assert_eq!(take_lot_events(), [(15, LOT, 0)]);
     assert!(with(|reader| reader.unimplemented.is_empty()));
     Ok(())
 }
