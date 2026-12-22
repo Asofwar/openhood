@@ -21,7 +21,7 @@ use crate::save_slot::IndexedSaveSlot;
 
 struct IndexedWorld {
     path: PathBuf,
-    entries: usize,
+    package: Package,
     lots: WorldLots,
 }
 
@@ -65,7 +65,7 @@ pub(crate) fn request(name: &std::ffi::OsStr) {
                 io::stdout().lock(),
                 "BOOT_STAGE\tIndexed installed world {} ({} resources, {} lot locations, {} lot descriptions)",
                 name.to_string_lossy(),
-                world.entries,
+                world.package.entries().len(),
                 world.lots.lot_locations,
                 world.lots.lot_descriptions
             );
@@ -77,9 +77,18 @@ pub(crate) fn request(name: &std::ffi::OsStr) {
             );
         }
     }
-    store(Some(
-        outcome.map(|world| LoadRequest::InstalledWorld(world.path)),
-    ));
+    store(Some(outcome.map(|world| {
+        #[cfg(native_stubs)]
+        if let Err(error) = crate::world_source::start(&world.path, world.package) {
+            let name = world.path.file_name().unwrap_or(world.path.as_os_str());
+            let _ = writeln!(
+                io::stderr().lock(),
+                "Cannot start a new game in {}: {error:#}",
+                name.to_string_lossy()
+            );
+        }
+        LoadRequest::InstalledWorld(world.path)
+    })));
 }
 
 fn store(outcome: Option<Result<LoadRequest>>) {
@@ -165,7 +174,7 @@ fn index_world(name: &str) -> Result<IndexedWorld> {
     let lots = index_lots(&package)?;
     Ok(IndexedWorld {
         path,
-        entries: package.entries().len(),
+        package,
         lots,
     })
 }
