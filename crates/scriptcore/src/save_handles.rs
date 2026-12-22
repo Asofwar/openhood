@@ -21,7 +21,7 @@ pub(crate) use write::{save_game, save_world};
 use crate::{
     resources,
     roof_volumes::outline::{RoofPlan, Roofs},
-    route_search::height::foundation::{deck_bytes, fountain_at},
+    route_search::height::foundation::{deck_bytes, fountain_at, Deck},
     save_resource_scope,
     save_slot::IndexedSaveSlot,
     save_stream::SaveStream,
@@ -1295,6 +1295,7 @@ pub(super) struct PuddleLot {
     cut_by_sea: bool,
     /// Read by the first question about weather.
     roofs: std::sync::OnceLock<RoofPlan>,
+    deck: std::sync::OnceLock<Deck>,
     /// Lot-local centre of the greenhouse.
     greenhouse: Option<[f32; 2]>,
 }
@@ -1338,6 +1339,7 @@ pub(super) fn puddle_lot(
         sea_level,
         cut_by_sea: false,
         roofs: Default::default(),
+        deck: Default::default(),
         greenhouse: None,
     };
     lot.cut_by_sea = lot.edge_below_sea();
@@ -1418,6 +1420,22 @@ impl PuddleLot {
         self.greenhouse = centre.map(|centre| footprint.local_position(centre));
     }
 
+    /// A pool or a fountain takes up the whole tile.
+    fn basin(&self, part: crate::rain_puddles::Part) -> bool {
+        self.deck
+            .get_or_init(|| {
+                Deck::read(
+                    &self.package,
+                    self.lot_id,
+                    self.dimensions,
+                    self.level_range,
+                    self.version,
+                )
+            })
+            .material(part.tile, part.level)
+            .is_ok_and(|kind| matches!(kind, Some(3 | 6)))
+    }
+
     /// A floor above the part on any level.
     fn floored(&self, part: crate::rain_puddles::Part) -> bool {
         (part.level + 1..=self.level_range[1])
@@ -1465,8 +1483,9 @@ impl PuddleLot {
         part.level >= 0 && !(part.level == 0 && self.sunk(part)) && !self.sheltered(part)
     }
 
-    /// An outdoor floor under a roof or under a floor above. On the ground
-    /// floor only a floor at least a metre over the sea counts.
+    /// An outdoor floor under a roof or under a floor above, but not that of
+    /// a pool or fountain. On the ground floor only a floor at least a metre
+    /// over the sea counts.
     fn sheltered(&self, part: crate::rain_puddles::Part) -> bool {
         use crate::rain_puddles::PuddleLot as _;
 
@@ -1480,6 +1499,9 @@ impl PuddleLot {
                 .room_at(part)
                 .is_some_and(|room| self.outdoor_room(room))
         {
+            return false;
+        }
+        if self.basin(part) {
             return false;
         }
         let centre = crate::rain_puddles::part_centre(part.tile, part.sector);
@@ -2990,6 +3012,7 @@ mod tests {
             sea_level: None,
             cut_by_sea: false,
             roofs: Default::default(),
+            deck: Default::default(),
             greenhouse: None,
         }
     }

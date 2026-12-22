@@ -309,6 +309,30 @@ fn a_full_roof_shelters_a_floor_above_it_and_a_partial_one_does_not() {
     }
 }
 
+/// Pools are foundation kind 3, fountains kind 6.
+#[test]
+fn a_roof_does_not_shelter_the_floor_of_a_pool_or_fountain() {
+    use crate::route_search::height::foundation::TEST_KINDS;
+
+    let mut deck = words(&[1, SIDE, SIDE, LEVELS]);
+    let cells = (SIDE * SIDE * LEVELS) as usize;
+    // Tile (6, 6) of level 0.
+    let tile = (6 * SIDE + 6) as usize;
+    for cell in 0..cells {
+        let product = if cell == tile { 7_i32 } else { -1 };
+        deck.extend(product.to_le_bytes().repeat(4));
+    }
+    let deck_key = oh_formats::lot::floors::deck_foundation_key(ID);
+    for (kind, dry) in [(3, false), (6, false), (2, true)] {
+        TEST_KINDS.with(|kinds| kinds.borrow_mut().insert(7, kind));
+        let mut lot = lot(&[(5, [2., 2.], [10., 10.], 1)], &[0]);
+        lot.package = with(&lot.package, &[(deck_key, deck.clone())]).into();
+        assert_eq!(open(&lot, part([6, 6], 1, 0)), !dry, "kind {kind}");
+        assert!(!open(&lot, part([7, 6], 1, 0)), "kind {kind}");
+    }
+    TEST_KINDS.with(|kinds| kinds.borrow_mut().remove(&7));
+}
+
 /// The circle around the greenhouse reaches 23 m from the middle of the
 /// quarter, strictly.
 #[test]
