@@ -129,6 +129,12 @@ pub(in crate::saved_native_reader) struct Placement {
     flags: u32,
 }
 
+/// A point of an object's own frame on the lot.
+pub(in crate::saved_native_reader) fn placed(xz: [f32; 2], yaw: f32, [x, z]: [f32; 2]) -> [f32; 2] {
+    let (s, c) = yaw.sin_cos();
+    [xz[0] + c * x + s * z, xz[1] + c * z - s * x]
+}
+
 impl Placement {
     #[cfg(test)]
     pub(in crate::saved_native_reader) fn at(xz: [f32; 2], yaw: f32) -> Self {
@@ -140,6 +146,14 @@ impl Placement {
             yaw,
             flags: 0,
         }
+    }
+
+    /// The rectangle that this object cuts out of a floor, unless it is off.
+    pub(in crate::saved_native_reader) fn cut(
+        self,
+        cut: objd::FloorCutout,
+    ) -> Option<[[f32; 2]; 4]> {
+        (self.flags & (1 << 11) == 0).then(|| cut.corners().map(|v| placed(self.xz, self.yaw, v)))
     }
 
     pub(in crate::saved_native_reader) fn read(reader: &Reader, owner: u64) -> Option<Self> {
@@ -214,9 +228,7 @@ impl Placement {
     }
 
     fn floor(self, cut: objd::FloorCutout) -> Option<Opening> {
-        let (s, c) = self.yaw.sin_cos();
-        let [x, z] = cut.offset;
-        let a = [self.xz[0] + c * x + s * z, self.xz[1] + c * z - s * x];
+        let a = placed(self.xz, self.yaw, cut.offset);
         Some(
             Opening {
                 owner: self.owner,

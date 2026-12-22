@@ -74,9 +74,15 @@ const NO: (i8, Option<String>) = (0, None);
 /// Places an object without a script on tile (1, 0) with one area.
 fn neighbour(catalog: Tgi, flags: u32) -> u64 {
     let object = scripted_neighbour(catalog, [1., 0.], 0.3);
+    placed_areas(object, vec![area(flags | 4, 0.3, 1)]);
+    object
+}
+
+/// Gives a placed object without a script these areas.
+fn placed_areas(object: u64, areas: Vec<Area>) {
     let resource = Footprint {
         version: 6,
-        areas: vec![area(flags | 4, 0.3, 1)],
+        areas,
         slots: vec![],
     };
     let mut state = FootprintState::created([None; 2], [Some(&resource), None]).unwrap();
@@ -88,7 +94,6 @@ fn neighbour(catalog: Tgi, flags: u32) -> u64 {
         .footprints
         .insert(object, ObjectFootprint::Loaded(state));
     reader.components.get_mut(&object).unwrap().script_class = None;
-    object
 }
 
 #[test]
@@ -522,7 +527,11 @@ fn a_wall_under_the_area_has_the_code_of_its_kind() {
 
 /// An object with one area of half size `half` on this kind of ground.
 fn on_ground(surface: u32, half: f32) -> u64 {
-    let object = jig(FREE_MODEL);
+    on_ground_of(FREE_MODEL, surface, half)
+}
+
+fn on_ground_of(catalog: Tgi, surface: u32, half: f32) -> u64 {
+    let object = jig(catalog);
     with_areas(object, vec![area(7, half, surface)]);
     object
 }
@@ -577,6 +586,99 @@ fn a_laptop_is_put_down_on_any_ground() {
         with_lot_scene(FRAME, false, &scene, |_| {
             assert_eq!(pose_answer(on_ground(3, 0.4), 0, FREE_SPOT), dry);
             assert_eq!(pose_answer(on_ground(0x20, 0.4), 0, FREE_SPOT), YES);
+        });
+    }
+}
+
+/// OBJD of an object that cuts a square of this side out of the floor
+/// `storey` levels above its own.
+fn cutting_catalog(storey: u32, side: f32) -> Vec<u8> {
+    let mut data = catalog_definition(0x1a, &[0x200_0000, 0, 0, 0x1c, 0, 0]);
+    // Before the shell list, a key, a word and the 36 bytes of the key table.
+    let end = data.len() - 36 - 12;
+    data[end - 8..end - 4].copy_from_slice(&storey.to_le_bytes());
+    data[end - 4..end].copy_from_slice(&side.to_le_bytes());
+    data
+}
+
+/// A Sim that lies in the snow leaves a hollow in the ground, one metre wide
+/// here. It needs whole ground of its own.
+#[test]
+fn a_snow_angel_needs_ground_that_nothing_has_cut() {
+    let scene = |storey| Scene {
+        replaced: vec![
+            (FREE_MODEL, cutting_catalog(storey, 1.)),
+            (JIG_MODEL, cutting_catalog(0, 1.)),
+        ],
+        ..Scene::default()
+    };
+    with_lot_scene(FRAME, false, &scene(1), |_| {
+        let refused = (0, Some("subject_area".to_owned()));
+        assert_eq!(pose_answer(on_ground(3, 0.05), 0, FREE_SPOT), refused);
+    });
+    with_lot_scene(FRAME, false, &scene(0), |_| {
+        let angel = on_ground(3, 0.05);
+        assert_eq!(pose_answer(angel, 0, FREE_SPOT), YES);
+        // The floor mask leaves tile (2, 0) out.
+        assert_eq!(pose_answer(angel, 0, [1.45, 5., 0.5]), YES);
+        assert_eq!(
+            coded_answer(angel, [1.6, 5., 0.5], 0.),
+            (0, Some(vec![0x11]))
+        );
+        let wide = on_ground(3, 0.45);
+        assert_eq!(
+            coded_answer(wide, [1.6, 5., 0.5], 0.),
+            (0, Some(vec![0x2e]))
+        );
+        // Its area ends at 1.2, its cut covers the tile from 1 to 2.
+        let other = neighbour(JIG_MODEL, 1);
+        {
+            let mut readers = READERS.lock().unwrap();
+            let reader = readers.active.as_mut().unwrap();
+            reader.lot_ids.insert(LOT);
+            reader.dynamic.get_mut(&other).unwrap().manager = Some(LOT);
+        }
+        const BESIDE: [f32; 3] = [0.7, 5., 0.5];
+        assert_eq!(coded_answer(angel, BESIDE, 0.), (0, Some(vec![0x11])));
+        assert_eq!(pose_answer(angel, 0, [0.45, 5., 0.5]), YES);
+        {
+            let mut readers = READERS.lock().unwrap();
+            let world = &mut readers.active.as_mut().unwrap().world;
+            let handle = world.handle_for_guid(other).unwrap();
+            world.set_floor_cutout_enabled(handle, false);
+        }
+        assert_eq!(pose_answer(angel, 0, BESIDE), YES);
+    });
+}
+
+/// Other objects stand on a rug, a hollow in the snow does not.
+#[test]
+fn a_snow_angel_does_not_lie_on_a_rug() {
+    for (secondary, category, rug) in [(0x40, 0, true), (0, 0x1000, true), (0, 0, false)] {
+        let mut laid = catalog_definition(0x1a, &[0, secondary, 0, 0x1c, 0, 0]);
+        // The last word before the floor fields holds the build categories.
+        let end = laid.len() - 36 - 28;
+        laid[end - 4..end].copy_from_slice(&u32::to_le_bytes(category));
+        let scene = Scene {
+            replaced: vec![(FREE_MODEL, cutting_catalog(0, 0.2)), (JIG_MODEL, laid)],
+            ..Scene::default()
+        };
+        with_lot_scene(FRAME, false, &scene, |_| {
+            let under = neighbour(JIG_MODEL, 1);
+            let mut stacking = area(5, 0.3, 1);
+            stacking.intersection = 4;
+            placed_areas(under, vec![stacking]);
+            let angel = on_ground(3, 0.1);
+            let answer = if rug { NO } else { YES };
+            assert_eq!(
+                pose_answer(angel, 0, [1.5, 5., 0.5]),
+                answer,
+                "{secondary:#x} {category:#x}"
+            );
+            assert_eq!(
+                pose_answer(on_ground_of(MOVABLE_MODEL, 3, 0.1), 0, [1.5, 5., 0.5]),
+                YES
+            );
         });
     }
 }

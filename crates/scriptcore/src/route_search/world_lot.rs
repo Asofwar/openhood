@@ -605,6 +605,21 @@ impl LotView {
         Ok(mask.sectors(tile, layer).unwrap_or(0) & 15 != 0)
     }
 
+    /// Whether the floor mask keeps this sector: bare ground counts, a hole
+    /// in the floor does not.
+    #[cfg(native_stubs)]
+    pub(crate) fn uncut(
+        &self,
+        tile: [i32; 2],
+        level: i32,
+        sector: usize,
+    ) -> Result<bool, Unsupported> {
+        let layer = self.layer(level).ok_or(Unsupported)?;
+        let mask = lot::floors::FloorMask::parse(self.mask.as_deref().ok_or(Unsupported)?)
+            .map_err(|_| Unsupported)?;
+        Ok(mask.sectors(tile, layer).ok_or(Unsupported)? & (1 << sector) != 0)
+    }
+
     /// At level zero the outer ring of a floating lot is outside its deck,
     /// even when the pattern grid carries filled padding at the far edges.
     fn floor_tile_layer(&self, tile: [i32; 2], level: i32) -> Option<u32> {

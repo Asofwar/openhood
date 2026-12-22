@@ -88,6 +88,16 @@ pub(crate) struct Skip {
     pub(crate) doors: bool,
     /// Areas that only discourage placement.
     pub(crate) discouraged: bool,
+    /// Set for a subject that cuts the floor: the stacking areas of rugs
+    /// are not left out.
+    pub(crate) but_rugs: bool,
+}
+
+/// Whether other objects are stacked on this one, as on a rug: build
+/// category 12 or secondary flag 6.
+#[cfg(native_stubs)]
+fn rug(catalog: &Routing) -> bool {
+    catalog.build_categories & 0x1000 != 0 || catalog.secondary_flags & 0x40 != 0
 }
 
 /// The lot an object stands on. Without an entry of its own it is the lot of
@@ -1064,7 +1074,12 @@ impl SavedSearchWorld<'_> {
     ) -> Result<Vec<u64>, Unsupported> {
         self.intersections(lot, polygon, level, false, other, |object, area| {
             let mask = area.intersection;
-            if ignore(object.owner) || mask & 0x84 != 0 || self.skipped(object, area, skip)? {
+            if ignore(object.owner) || mask & 0x80 != 0 || self.skipped(object, area, skip)? {
+                return Ok(None);
+            }
+            if mask & 4 != 0
+                && !(skip.but_rugs && self.catalog(object.owner)?.is_some_and(|c| rug(&c)))
+            {
                 return Ok(None);
             }
             if mask & 0x300 != 0 {
