@@ -175,6 +175,118 @@ fn the_way_back_into_a_loop_avoids_public_and_explicit_states() {
     }
 }
 
+/// Role 22 enters the loop 4 of a graph made of `states`.
+fn round(states: Vec<(u32, State)>) -> (SavedDriver, Frame) {
+    let mut driver = fixture();
+    let graph = Arc::get_mut(&mut driver.graph).unwrap();
+    graph.states = states.iter().map(|&(name, _)| name).collect();
+    graph.transitions = states.into_iter().collect();
+    subscribe(&mut driver);
+    let mut out = Frame::default();
+    let _ = driver.enter(22, 4, &mut out);
+    events(&mut out);
+    assert!(driver.advance(&mut out, |_| true, || 0.));
+    assert_eq!(driver.actors[&22].current, 4);
+    (driver, out)
+}
+
+#[test]
+fn a_loop_returns_past_an_explicit_state_by_a_longer_way() {
+    let (mut driver, mut out) = round(vec![
+        (4, state(9, &[6, 7], vec![])),
+        (6, state(0x100, &[4], vec![])),
+        (7, state(0, &[8], vec![])),
+        (8, state(0, &[4], vec![])),
+    ]);
+    for current in [7, 8, 4, 7] {
+        assert!(driver.advance(&mut out, |_| true, || 0.));
+        assert_eq!(driver.actors[&22].current, current);
+    }
+}
+
+#[test]
+fn a_loop_without_a_way_back_enters_itself_again_after_its_clip() {
+    // The way back is explicit, public or missing.
+    for successors in [vec![6], vec![3], vec![]] {
+        let (mut driver, mut out) = round(vec![
+            (3, state(1, &[4], vec![])),
+            (4, state(9, &successors, vec![playback(Some(11), &[])])),
+            (6, state(0x100, &[4], vec![])),
+        ]);
+        assert_eq!(events(&mut out), [(3, 4)]);
+        // A bridge of a request for the loop itself is only remembered.
+        out.bridge = Some((123, 22));
+        assert_eq!(driver.request(22, 4, NORMAL, &mut out), 0);
+        out.bridge = None;
+        for _ in 0..2 {
+            assert_eq!(out.changes.len(), 1);
+            // The clip plays on: nothing but heartbeats.
+            assert!(driver.advance(&mut out, |_| true, || 0.));
+            assert_eq!(events(&mut out), [(4, 22), (4, 4)]);
+            out.changes.clear();
+            // Its end completes the state once, and the same state starts
+            // the clip once more and reports its arrival once more.
+            assert!(driver.advance(&mut out, |_| true, || 0.));
+            assert_eq!(events(&mut out), [(7, 2), (5, 22), (3, 4)]);
+            assert_eq!(driver.actors[&22].current, 4);
+        }
+        // The actor has not arrived from elsewhere, so nobody is answered.
+        assert!(out.release.is_empty());
+        assert_eq!(driver.actors[&22].callbacks.len(), 1);
+        assert_eq!(out.changes.len(), 1);
+    }
+}
+
+#[test]
+fn a_public_state_without_a_path_back_becomes_the_one_to_return_to() {
+    // From 1 through the public state 3 to the one-shot 5, which leads to 3.
+    for (back, returning) in [(vec![5], 3), (vec![5, 1], 1)] {
+        let mut driver = fixture();
+        let graph = Arc::get_mut(&mut driver.graph).unwrap();
+        graph.transitions = [
+            (1, state(3, &[3], vec![])),
+            (3, state(1, &back, vec![])),
+            (5, state(0x11, &[3], vec![])),
+        ]
+        .into();
+        subscribe(&mut driver);
+        let mut out = Frame::default();
+        let mut role = driver.take_playback(22);
+        role.returning = 1;
+        driver.actors.insert(22, role);
+        assert_eq!(driver.request(22, 5, NORMAL, &mut out), 0);
+        assert!(driver.advance(&mut out, |_| true, || 0.));
+        assert_eq!(driver.actors[&22].returning, returning);
+        events(&mut out);
+        assert!(driver.advance(&mut out, |_| true, || 0.));
+        assert_eq!(driver.actors[&22].current, 5);
+        assert_eq!(events(&mut out)[0], (9, returning));
+        while driver.needs_update() {
+            assert!(driver.advance(&mut out, |_| true, || 0.));
+        }
+        assert_eq!(driver.actors[&22].current, returning);
+        assert!(driver.actors[&22].destination.is_none());
+        assert!(events(&mut out).ends_with(&[(11, 22), (11, returning)]));
+    }
+}
+
+#[test]
+fn a_public_loop_without_a_path_back_leaves_the_state_to_return_to() {
+    let mut driver = fixture();
+    let graph = Arc::get_mut(&mut driver.graph).unwrap();
+    graph.transitions.get_mut(&4).unwrap().successors = vec![2];
+    graph.transitions.get_mut(&2).unwrap().successors = vec![4];
+    let mut out = Frame::default();
+    let mut role = driver.take_playback(22);
+    (role.current, role.pending, role.returning) = (2, 0, 1);
+    driver.actors.insert(22, role);
+    assert_eq!(driver.request(22, 4, NORMAL, &mut out), 0);
+    driver.actors.get_mut(&22).unwrap().returning = 1;
+    assert!(driver.advance(&mut out, |_| true, || 0.));
+    assert_eq!(driver.actors[&22].current, 4);
+    assert_eq!(driver.actors[&22].returning, 1);
+}
+
 #[test]
 fn a_request_crosses_a_public_state_and_reports_it_on_the_way() {
     for flags in [NORMAL, NORMAL | 4] {

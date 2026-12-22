@@ -472,7 +472,9 @@ fn without_public_states(graph: &GraphDefinitions, from: u32, target: u32) -> Op
 
 /// Rows: `R58P` a graph and its requests from an entry state to a public one
 /// that have a path only through a public state, `R58N` those without any
-/// path, `R58L` a state that cannot return to its loop, `R58C` the totals.
+/// path, `R58L` a loop that enters itself again for want of a way back, `R58S`
+/// a loop that would stop, `R58R` a state inside a round that only an explicit
+/// state leads back from, `R58C` the totals.
 #[test]
 #[ignore = "reads every installed JAZZ graph through the player mount"]
 fn installed_graphs_list_the_requests_that_cross_a_public_state() -> Result<()> {
@@ -531,11 +533,24 @@ fn installed_graphs_list_the_requests_that_cross_a_public_state() -> Result<()> 
                     .filter(|next| graph.transitions[next].flags & PUBLIC == 0)
                     .collect()
             });
+            *counts.entry("loops").or_default() += 1;
+            let barred = |flags| flags & (PUBLIC | EXPLICIT) != 0;
+            let row = if path_step(&graph, home, home, barred).is_some() {
+                None
+            } else if next_edge(&graph, home, home, Way::ToLoop) == Some(home) {
+                Some("R58L")
+            } else {
+                Some("R58S")
+            };
+            if let Some(row) = row {
+                *counts.entry(row).or_default() += 1;
+                println!("{row}\t{:016X}\t{home:08X}", entry.tgi().instance);
+            }
             for at in round.into_iter().filter(|&at| at != home) {
                 let strict = next_edge(&graph, at, home, Way::ToLoop);
                 if strict.is_none() && next_edge(&graph, at, home, Way::ToTarget).is_some() {
-                    *counts.entry("R58L").or_default() += 1;
-                    println!("R58L\t{:016X}\t{home:08X}\t{at:08X}", entry.tgi().instance);
+                    *counts.entry("R58R").or_default() += 1;
+                    println!("R58R\t{:016X}\t{home:08X}\t{at:08X}", entry.tgi().instance);
                 }
             }
         }

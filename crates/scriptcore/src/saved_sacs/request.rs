@@ -744,22 +744,22 @@ enum Way {
 /// one that crosses no public state at all wins over the rest. The way back
 /// into a loop crosses neither public nor explicit states.
 ///
+/// A loop state without any path leads to itself: its clip plays again.
+///
 /// Of the paths left the original takes a random one, or with the request
 /// flag 4 a random one of the shortest. Here it is always the first shortest
 /// in the order of the graph, so that flag changes nothing.
 fn next_edge(graph: &GraphDefinitions, from: u32, target: u32, way: Way) -> Option<u32> {
-    match way {
-        Way::ToTarget => {
-            path_step(graph, from, target, |flags| flags & PUBLIC != 0).or_else(|| {
-                path_step(graph, from, target, |flags| {
-                    flags & PUBLIC != 0 && flags & EXPLICIT != 0
-                })
-            })
-        }
-        Way::ToLoop => path_step(graph, from, target, |flags| {
-            flags & (PUBLIC | EXPLICIT) != 0
-        }),
-    }
+    let path = |barred: fn(u32) -> bool| path_step(graph, from, target, barred);
+    let step = match way {
+        Way::ToTarget => path(|flags| flags & PUBLIC != 0)
+            .or_else(|| path(|flags| flags & PUBLIC != 0 && flags & EXPLICIT != 0)),
+        Way::ToLoop => path(|flags| flags & (PUBLIC | EXPLICIT) != 0),
+    };
+    step.or_else(|| {
+        let state = graph.transitions.get(&from)?;
+        (state.flags & LOOP != 0).then_some(from)
+    })
 }
 
 fn path_step(
@@ -1022,8 +1022,11 @@ impl SavedDriver {
         let tracks = &p.tracks;
         p.holders
             .retain(|key, _| tracks.get(key).is_some_and(|t| t.strong_count() != 0));
-        p.current = std::mem::take(&mut p.pending);
-        Self::notify_bridge(p, p.current, state.flags & ONE_SHOT != 0, out);
+        let left = std::mem::replace(&mut p.current, std::mem::take(&mut p.pending));
+        // A state that follows itself is no arrival, so its bridges wait on.
+        if left != p.current {
+            Self::notify_bridge(p, p.current, state.flags & ONE_SHOT != 0, out);
+        }
         if flags & INTERRUPT != 0 {
             for (object, priority) in std::mem::take(&mut p.tracks).into_keys() {
                 out.changes.push(TrackChange::Stop { object, priority });
@@ -1055,6 +1058,14 @@ impl SavedDriver {
         if state.flags & LOOP != 0 && p.destination.is_none() {
             p.loop_state = p.current;
             self.loop_settled = true;
+        }
+        // A one-shot state returns to a state that a path leads to. A loop
+        // always has one here, to itself, so it leaves the state as it is.
+        if state.flags & PUBLIC != 0
+            && p.returning != p.current
+            && next_edge(&graph, p.current, p.returning, Way::ToTarget).is_none()
+        {
+            p.returning = p.current;
         }
         for change in changes {
             match change {
