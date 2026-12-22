@@ -274,7 +274,12 @@ fn unavailable_outline_and_empty_outline_have_different_meanings() {
         stale.cell(at(1.0, 1.0), &PortalCheckCache::default()),
         Err(Unsupported)
     );
+    crate::route_search::unreadable::clear();
     assert_eq!(stale.footprint(102, -1), Err(Unsupported));
+    assert_eq!(
+        crate::route_search::unreadable::suffix(),
+        " unreadable_shape=0000000000000066"
+    );
     let mut empty = lot.clone();
     empty.update(
         &Default::default(),
@@ -353,6 +358,58 @@ fn an_unknown_owner_refuses_the_cells_it_may_touch() {
     anywhere.mark_unknown(&[(900, None)]);
     assert_eq!(anywhere.cell(far, &cache), Err(Unsupported));
     assert_eq!(anywhere.cell(near, &cache), Err(Unsupported));
+}
+
+#[cfg(native_stubs)]
+#[test]
+fn a_footprint_probe_names_the_unknown_owner_it_meets() {
+    use crate::route_search::{unreadable, world_candidate::Probe};
+
+    let mut lot = object_lot();
+    lot.mark_unknown(&[(900, Some(([3.25, 3.25], 1.0)))]);
+    let probe = |at| {
+        unreadable::clear();
+        let probe = Probe::Circle { at, radius: 0.1 };
+        let found = lot.active_footprints_in(-1, probe, false, &PortalCheckCache::default());
+        (found.is_ok(), unreadable::suffix())
+    };
+    assert_eq!(probe([0.75, 0.75]), (true, String::new()));
+    let named = " unreadable_shape=0000000000000384".to_owned();
+    assert_eq!(probe([3.0, 3.0]), (false, named));
+}
+
+/// Each floor of an object has its own shape, and so its own cells.
+#[test]
+fn rebuilt_outlines_of_two_floors_reach_the_cells_of_their_own_floor() {
+    let mut f = Fixture::default();
+    let ground = f.shape(7, 10, 0, 1.0, 0);
+    let square = [[4.0, 1.0], [4.5, 1.0], [4.5, 1.5], [4.0, 1.5]];
+    f.object_shape(1, &[&square]);
+    f.object_shape(1, &[&square]);
+    f.leaf(0x00ff_fff8, &[(ground, u64::MAX)]);
+    let mut lot = f.geometry();
+    // The ground shape and one of the object's shapes on each floor.
+    let mut upper = crate::route_search::geometry::Level::clone(&lot.levels[0]);
+    upper.floor = 0;
+    upper.entries.remove(1);
+    lot.levels.push(std::sync::Arc::new(upper));
+    std::sync::Arc::make_mut(&mut lot.levels[0])
+        .entries
+        .remove(2);
+    let outline = |x: f32| vec![vec![[x, 1.0], [x + 0.5, 1.0], [x + 0.5, 1.5], [x, 1.5]]];
+    lot.update(
+        &Default::default(),
+        &Default::default(),
+        &Default::default(),
+        &[(2, outline(1.0)), (3, outline(3.0))].into(),
+    );
+    let class = |x, level| {
+        let point = super::NodePoint { x, z: 1.27, level };
+        let cell = lot.cell(point, &PortalCheckCache::default());
+        cell.unwrap().unwrap().class
+    };
+    let classes = [-1, 0].map(|level| [class(1.27, level), class(3.27, level)]);
+    assert_eq!(classes, [[8, 0], [0, 8]]);
 }
 
 /// It left the cells of its shape, but the shape itself is still unknown.

@@ -9,6 +9,7 @@ use super::{SavedNativeReader, READERS};
 use crate::{
     footprints::{self, FootprintState, SavedFootprint},
     record_native_call,
+    saved_world_routing::FloorAreas,
 };
 
 pub(crate) mod contains;
@@ -505,7 +506,7 @@ pub(super) fn mark_shapes(guid: u64, state: &FootprintState, context: ShapeConte
     // The outline is rebuilt on its saved lot and level, and carried from there.
     let uncarried = routing.is_uncarried(guid) || routing.settled().contains_key(&guid);
     let upright = super::motion::upright;
-    let level = routing.shape_level(guid);
+    let levels = routing.shape_levels(guid);
     let world = |pose: &NativeWorldPose, outlines: Vec<&[[f32; 2]]>| -> Vec<Vec<[f32; 2]>> {
         outlines
             .into_iter()
@@ -534,17 +535,30 @@ pub(super) fn mark_shapes(guid: u64, state: &FootprintState, context: ShapeConte
         }
         return;
     }
-    // Only the first group can be rebuilt.
-    let [first, second] = state.shape_outlines(false, level);
-    if second != state.shape_outlines(true, level)[1] {
+    // Only the first group of a saved shape can be rebuilt.
+    let second = |saved, level| state.shape_outlines(saved, level)[1].clone();
+    if state.opens_floor_beyond(&levels)
+        || levels
+            .iter()
+            .any(|&level| second(false, level) != second(true, level))
+    {
         routing.mark_shapes_stale(guid);
         return;
     }
     match (saved_pose.filter(upright), context.pose.filter(upright)) {
         (Some(saved), Some(pose)) => {
-            let current = world(&pose, first);
-            let areas = world(&saved, state.floor_outlines(level));
-            if routing.replace_owner_outline(guid, &areas, &current) {
+            let floors: Vec<_> = levels
+                .into_iter()
+                .map(|level| {
+                    let [first, _] = state.shape_outlines(false, level);
+                    FloorAreas {
+                        level,
+                        areas: world(&saved, state.floor_outlines(level)),
+                        current: world(&pose, first),
+                    }
+                })
+                .collect();
+            if routing.replace_owner_outline(guid, &floors) {
                 if let Some(shape_pose) = shape_pose.as_mut() {
                     shape_pose.registered = pose;
                     shape_pose.base = pose;

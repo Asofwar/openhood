@@ -305,13 +305,13 @@ impl LotGeometry {
         cache: &PortalCheckCache,
     ) -> Result<BTreeSet<Hit>, Unsupported> {
         // A bare point on the corner of a cell touches none of the masks.
-        for [min_x, min_z, max_x, max_z] in self.unknown_bounds(cache) {
+        for (owner, [min_x, min_z, max_x, max_z]) in self.unknown_bounds(cache) {
             let around = Square {
                 min: [min_x, min_z],
                 side: (max_x - min_x).max(max_z - min_z),
             };
             if probe.touches(around) {
-                return Err(Unsupported);
+                return Err(crate::route_search::unreadable::refuse(owner));
             }
         }
         let mut found = BTreeSet::new();

@@ -31,6 +31,7 @@ pub(crate) mod scoring;
 mod shoreline;
 #[cfg(native_stubs)]
 pub(crate) mod swim;
+pub(crate) mod unreadable;
 pub(crate) mod world;
 pub(crate) mod world_callbacks;
 pub(crate) mod world_candidate;

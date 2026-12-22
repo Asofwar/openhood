@@ -14,6 +14,7 @@ use crate::{
     route_search::{
         goal_adjustment::GoalLocation,
         scoring::NativeRandom,
+        unreadable,
         world::{RouteFilter, SavedSearchWorld, SearchCache},
         world_callbacks::{Batch, BatchEnd, LockHistory, PortalCalls, PortalQuery},
         world_candidate::WorldSources,
@@ -252,6 +253,7 @@ fn search_world(
             .replace(reader.routes.goal_locations.borrow().get(&ordinal).cloned());
     }
     world.plan_trace = reader.routes.trace.as_ref().map(|_| RefCell::default());
+    unreadable::clear();
     let outcome = run(&mut TsRouteSearch {
         world: &world,
         random,
@@ -267,10 +269,13 @@ fn search_world(
                 .insert(ordinal, value);
         }
     }
-    let plan_trace = world
+    let mut plan_trace = world
         .plan_trace
         .map(RefCell::into_inner)
         .unwrap_or_default();
+    if outcome.is_err() {
+        plan_trace += &unreadable::suffix();
+    }
     Attempt {
         outcome,
         stage,

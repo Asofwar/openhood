@@ -340,6 +340,26 @@ mod tests {
             Ok(routing)
         }
 
+        /// Gives the owner of object shape `index` one more for the floor
+        /// `level` above it, and returns its register ID.
+        pub(crate) fn add_floor_shape(
+            &mut self,
+            lot: u64,
+            index: u32,
+            level: i8,
+            contour: &[[f32; 2]],
+        ) -> Option<u32> {
+            let spaces = self.shape_spaces.get_mut(&lot)?;
+            let (mut copy, _) = spaces.geometry.extract(index)?;
+            let shape = copy.shapes_mut().first_mut()?;
+            shape.level_offset = level;
+            shape.groups[0].contours = vec![contour.to_vec()];
+            let owner = shape.owner;
+            let added = spaces.geometry.append(&copy) + 1;
+            spaces.owned.entry(owner).or_default().push(added);
+            Some(added)
+        }
+
         /// Another lot of the same kind with an owner of its own.
         pub(crate) fn add_fixture_lot(&mut self, ids: (u32, u32), origin: [f32; 2]) -> Result<()> {
             use crate::route_search::planner::world_blockers::tests::placement_data_at;
@@ -574,7 +594,12 @@ mod tests {
         routing.grid.cells = vec![[1, 0]; cells];
         routing.grid.layers = std::array::from_fn(|_| vec![1; cells]);
         routing.grid.classes = std::array::from_fn(|_| vec![0; cells]);
-        assert!(routing.replace_owner_outline(guid, &original, &moved));
+        let floor = |current: &Vec<_>| crate::saved_world_routing::FloorAreas {
+            level: 0,
+            areas: original.clone(),
+            current: current.clone(),
+        };
+        assert!(routing.replace_owner_outline(guid, &[floor(&moved)]));
         assert!(routing.blockers.outlines_for(Some(guid)).next().is_some());
         let marks = routing.grid.marks[&(id, guid)].clone();
         assert!(!marks.is_empty());
@@ -583,7 +608,7 @@ mod tests {
         assert!(routing.blockers.outlines_for(Some(guid)).next().is_none());
         assert!(!routing.grid.marks.contains_key(&(id, guid)));
         assert!(marks.iter().all(|&i| routing.grid.classes[0][i] == 0));
-        assert!(routing.replace_owner_outline(guid, &original, &moved));
+        assert!(routing.replace_owner_outline(guid, &[floor(&moved)]));
         assert!(routing.remove_owner_shapes(guid));
         assert!(routing.blockers.outlines_for(Some(guid)).next().is_none());
         assert!(!routing.grid.marks.contains_key(&(id, guid)));

@@ -350,6 +350,13 @@ impl<'a> SavedSearchWorld<'a> {
 }
 
 impl CandidateWorld for SavedSearchWorld<'_> {
+    /// Queries that name themselves keep their own stage.
+    fn refused_in(&self, part: &'static str) {
+        if self.last_stage() == "goal.candidate" {
+            self.trace_stage(part);
+        }
+    }
+
     fn physics_raycast(
         &self,
         from: [f32; 4],

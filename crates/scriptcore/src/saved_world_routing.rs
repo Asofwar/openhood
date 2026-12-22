@@ -178,6 +178,15 @@ enum Registration {
 /// Closed polygons in lot XZ coordinates.
 type Outline = Vec<Vec<[f32; 2]>>;
 
+/// World XZ outlines of an object's areas for the floor `level` above it.
+pub(crate) struct FloorAreas {
+    pub(crate) level: i8,
+    /// All of them at the saved pose.
+    pub(crate) areas: Outline,
+    /// The enabled ones where the object stands.
+    pub(crate) current: Outline,
+}
+
 /// Validate a replacement before the package and live object roster change.
 #[cfg(native_stubs)]
 pub(crate) struct ClearedLot {
@@ -401,11 +410,12 @@ impl SavedWorldRouting {
         self.lots.iter().find(|lot| lot.id() == id)
     }
 
-    /// The floor above the owner that its only shape is for.
+    /// The floors above the owner that its shapes are for.
     #[cfg(native_stubs)]
-    pub(crate) fn shape_level(&self, owner: u64) -> i8 {
-        self.only_shape(owner)
-            .map_or(0, |(_, shape)| shape.level_offset)
+    pub(crate) fn shape_levels(&self, owner: u64) -> Vec<i8> {
+        self.owned_shapes(owner)
+            .map(|(_, shape)| shape.level_offset)
+            .collect()
     }
 
     /// The largest padding a registered shape of the owner may get.
@@ -438,31 +448,27 @@ impl SavedWorldRouting {
         (!points.is_empty()).then_some(points)
     }
 
-    /// Replaces the first-group outline of the owner's only object shape.
+    /// Replaces the first-group outlines of the owner's object shapes.
     ///
-    /// `areas` are the world XZ outlines of its areas at the saved pose and
-    /// `current` those of the enabled ones where it stands. The replacement is
-    /// accepted only when areas make up the cached group; otherwise the
-    /// owner's saved shapes stay unusable until its flags return to the saved
-    /// ones.
+    /// `floors` holds the areas for each floor that it has a shape for. The
+    /// replacement is accepted only when areas make up every cached group;
+    /// otherwise the owner's saved shapes stay unusable until its flags
+    /// return to the saved ones.
     #[track_caller]
-    pub(crate) fn replace_owner_outline(
-        &mut self,
-        owner: u64,
-        areas: &[Vec<[f32; 2]>],
-        current: &[Vec<[f32; 2]>],
-    ) -> bool {
-        let replaced = self.rebuilt_outline(owner, areas, current);
+    pub(crate) fn replace_owner_outline(&mut self, owner: u64, floors: &[FloorAreas]) -> bool {
+        let replaced = self.rebuilt_outlines(owner, floors);
         self.mark_shapes_stale(owner);
-        let Some((key, outline)) = replaced else {
+        let Some(replaced) = replaced else {
             return false;
         };
-        self.outlines.insert(key, outline.clone());
+        for (key, outline) in &replaced {
+            self.outlines.insert(*key, outline.clone());
+        }
         if !self.refresh_world_owner(owner) {
             return false;
         }
         // The base changes only with a registered outline, as its pose does.
-        self.base_outlines.insert(key, outline);
+        self.base_outlines.extend(replaced);
         self.stale_shapes.remove(&owner);
         true
     }
@@ -564,13 +570,32 @@ impl SavedWorldRouting {
             .map(Registration::Settled)
     }
 
-    fn rebuilt_outline(
+    fn rebuilt_outlines(
         &self,
         owner: u64,
-        areas: &[Vec<[f32; 2]>],
-        current: &[Vec<[f32; 2]>],
+        floors: &[FloorAreas],
+    ) -> Option<Vec<((u64, u32), Outline)>> {
+        let mut seen = HashSet::new();
+        let rebuilt: Vec<_> = self
+            .owned_shapes(owner)
+            .map(|(lot, shape)| {
+                // Two shapes for one floor would share its areas in a way
+                // that the saved contours do not tell.
+                let level = shape.level_offset;
+                let floor = floors.iter().find(|floor| floor.level == level)?;
+                seen.insert(level)
+                    .then(|| self.rebuilt_outline(lot, shape, floor))?
+            })
+            .collect::<Option<_>>()?;
+        (!rebuilt.is_empty()).then_some(rebuilt)
+    }
+
+    fn rebuilt_outline(
+        &self,
+        lot_id: u64,
+        shape: &lot_routing::ObjectShape,
+        floor: &FloorAreas,
     ) -> Option<((u64, u32), Outline)> {
-        let (lot_id, shape) = self.only_shape(owner).ok()?;
         let lot = self.lots.iter().find(|lot| lot.id() == lot_id)?;
         let local = |outlines: &[Vec<[f32; 2]>]| -> Vec<Vec<[f32; 2]>> {
             outlines
@@ -587,7 +612,8 @@ impl SavedWorldRouting {
                 .collect()
         };
         let group = shape.groups.first().filter(|group| group.cached)?;
-        built_from(&group.contours, &local(areas)).then(|| ((lot_id, shape.index), local(current)))
+        built_from(&group.contours, &local(&floor.areas))
+            .then(|| ((lot_id, shape.index), local(&floor.current)))
     }
 
     /// The owner's registered type-4 shapes put it on another level, or disagree.

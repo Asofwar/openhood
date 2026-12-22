@@ -18,7 +18,7 @@ pub(super) struct LotShapeSpaces {
     // A conflicting floor across the owner's registered shapes has no usable answer.
     placement_levels: HashMap<u64, Option<i32>>,
     /// Register IDs of each owner's object shapes.
-    owned: HashMap<u64, Vec<u32>>,
+    pub(super) owned: HashMap<u64, Vec<u32>>,
     // Each registered shape refers to the live lock on its owning ECS entity.
     pub(super) locks: HashMap<u32, u64>,
 }
