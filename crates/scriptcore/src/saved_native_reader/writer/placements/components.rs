@@ -99,6 +99,17 @@ fn transform(obj: &NativeObjectState) -> Result<Vec<u8>> {
     Ok(data)
 }
 
+/// The Location component of an object as a save stores it, in version 3.
+#[cfg(test)]
+pub(in crate::saved_native_reader) fn written_location(
+    reader: &Reader,
+    guid: u64,
+) -> Result<Vec<u8>> {
+    let object = reader.world.handle_for_guid(guid);
+    let object = object.and_then(|handle| reader.world.get(handle));
+    location(reader, object.context("missing object")?, 3, &[])
+}
+
 fn location(reader: &Reader, obj: &NativeObjectState, version: u16, old: &[u8]) -> Result<Vec<u8>> {
     let location = obj.location.context("missing location")?;
     let mut data = (location.flags & !RUNNING_LOCATION).to_le_bytes().to_vec();

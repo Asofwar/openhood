@@ -28,7 +28,9 @@ pub(crate) use history::terrain;
 pub(super) use history::History;
 pub(crate) use history::{change_history, flush, replace, report, submit_finish};
 #[cfg(test)]
-pub(super) use history::{restore_suspended, suspend};
+pub(super) use history::{
+    delete as record_delete, placed as record_placed, restore_suspended, suspend,
+};
 pub(crate) use parcel::parcel;
 pub(crate) use structure::submit_roof;
 
