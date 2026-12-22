@@ -3644,6 +3644,121 @@ mod tests {
         Ok(())
     }
 
+    /// Sims of the scout-o session who stood upstairs on a lot for 51 hours
+    /// while every plan home was refused: where they stood and their home.
+    const LOCKED_IN: [(&str, u64, [f32; 3], u64); 14] = [
+        (
+            "Gundrun Beaker",
+            0x8B09_0051_4BB8_3D70,
+            [1222.6989, 11.7706, 1455.9717],
+            0xAE66_0050_4969_09B0,
+        ),
+        (
+            "Bjorn Beaker",
+            0x880F_00E0_9466_D5A0,
+            [1222.0116, 11.7706, 1458.2452],
+            0xAE66_0050_4969_09B0,
+        ),
+        (
+            "Jessie Clark",
+            0x8B09_0051_4BB8_3E00,
+            [1214.3436, 11.7706, 1457.5975],
+            0xAE66_0050_4969_09A0,
+        ),
+        (
+            "Wanda Clark",
+            0x8B09_0051_4BB8_3E20,
+            [1214.4436, 11.7706, 1455.3635],
+            0xAE66_0050_4969_09A0,
+        ),
+        (
+            "Stefan Svard",
+            0x8B09_0051_4BB8_3BC0,
+            [1484.4498, 11.7317, 1420.1443],
+            0xAE66_0050_4969_0920,
+        ),
+        (
+            "Stein Svard",
+            0x8B09_0051_4BB8_3BE0,
+            [1482.717, 11.7317, 1420.0736],
+            0xAE66_0050_4969_0920,
+        ),
+        (
+            "Viktor Valquist",
+            0x8B09_0051_4BB8_3C10,
+            [1502.7609, 11.1, 1688.1655],
+            0xAE66_0050_4969_0910,
+        ),
+        (
+            "Jesper Sandstrom",
+            0x8B09_0051_4BB8_3C30,
+            [1502.8693, 11.1, 1688.8135],
+            0xAE66_0050_4969_0910,
+        ),
+        (
+            "Edvin Oss",
+            0x8B09_0051_4BB8_3B70,
+            [1141.7426, 11.7409, 1634.8141],
+            0xAE66_0050_4969_0A40,
+        ),
+        (
+            "Josefin Oss",
+            0x8B09_0051_4BB8_3B50,
+            [1140.3888, 11.7409, 1631.9811],
+            0xAE66_0050_4969_0A40,
+        ),
+        (
+            "Arvid Oss",
+            0x8B09_0051_4BB8_3B90,
+            [1140.3619, 11.7409, 1634.4413],
+            0xAE66_0050_4969_0A40,
+        ),
+        (
+            "Andrea Hallur",
+            0x8B09_0051_4BB8_38F0,
+            [1497.9185, 14.7294, 1627.5472],
+            0xAE66_0050_4969_0C00,
+        ),
+        (
+            "Lara Hallur",
+            0x8B09_0051_4BB8_38D0,
+            [1508.2092, 14.7294, 1628.8525],
+            0xAE66_0050_4969_0C00,
+        ),
+        (
+            "Martina Frimann",
+            0x8B09_0051_4BB8_3AB0,
+            [1437.1858, 11.7, 1576.0542],
+            0xAE66_0050_4969_0640,
+        ),
+    ];
+
+    /// `GoHome` ends with a plan to the home lot as a whole.
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE"]
+    fn sims_upstairs_on_a_strange_lot_find_a_route_home() -> Result<()> {
+        use crate::saved_native_reader::{create_routes, plan_route_from_point, with_route};
+        let _mount = mount_p01()?;
+        let mut refused = Vec::new();
+        for (name, sim, start, home) in LOCKED_IN {
+            let route = create_routes::create(sim, 0x2110);
+            with_route(route, |route| {
+                route.set_option(0x1000_0008_20A1_4510, true, false);
+                route.set_option(2, true, true);
+            });
+            let shape = oh_formats::save_native::route::DestinationShape::Lot { lot_id: home };
+            assert!(create_routes::add(route, 0, 1.0, Some(None), shape));
+            let answer = plan_route_from_point(route, start);
+            let status = u32::from_le_bytes(answer[..4].try_into()?);
+            println!("HOME {name} status={status}");
+            if status != 1 {
+                refused.push((name, status));
+            }
+        }
+        assert!(refused.is_empty(), "{refused:?}");
+        Ok(())
+    }
+
     /// Mounts the save in `OPENHOOD_BOOT_SAVE` with its routing grid.
     fn mount_p01() -> Result<(impl Sized, impl Sized)> {
         extern "system" fn no_xml(_: *const u8, _: usize) -> *mut std::ffi::c_void {
