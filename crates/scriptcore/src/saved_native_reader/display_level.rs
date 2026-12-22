@@ -14,21 +14,35 @@ fn with_lot<T>(lot: u64, query: impl FnOnce(&mut DisplayLevels) -> T) -> Option<
     display_levels::with_lot(lot, || load(&package, lot), query)
 }
 
+/// World event `OnLotLevelInfoChange`. Its handlers read the lot's levels, so
+/// it follows a finished query. The HUD floor buttons refresh on it.
+fn level_changed(lot: u64) {
+    crate::script_events::lot_event(68, lot, 0);
+}
+
 /// `World_LotSetDisplayLevelImpl`.
 pub(crate) fn set_display_level(lot: u64, level: i32) {
-    with_lot(lot, |levels| levels.set(level));
+    if with_lot(lot, |levels| levels.set(level)) == Some(true) {
+        level_changed(lot);
+    }
 }
 
 /// `World_LotRoofUpImpl` requests one level above the highest and applies
 /// the `World_LotSetDisplayLevelImpl` clamp. It shows everything when the top level
 /// has a roof and otherwise shows the top level.
 pub(crate) fn roof_up(lot: u64) {
-    with_lot(lot, |levels| levels.set(levels.max.saturating_add(1)));
+    let top = |levels: &mut DisplayLevels| levels.set(levels.max.saturating_add(1));
+    if with_lot(lot, top) == Some(true) {
+        level_changed(lot);
+    }
 }
 
-/// `World_LotChangeDisplayLevelImpl`.
+/// `World_LotChangeDisplayLevelImpl`. A step is announced even when the clamp
+/// leaves the level where it was.
 pub(crate) fn change_display_level(lot: u64, up: bool) {
-    with_lot(lot, |levels| levels.change(up));
+    if with_lot(lot, |levels| levels.change(up)).is_some() {
+        level_changed(lot);
+    }
 }
 
 /// `World_LotGetDisplayLevelInfoImpl`: six little-endian ints; zeros for a

@@ -232,6 +232,36 @@ fn pitch_and_curve_edit_the_active_construction_and_remove_updates_the_top_level
 }
 
 #[test]
+fn a_shown_level_is_announced_as_the_original_does() -> Result<()> {
+    use crate::script_events::take_lot_events;
+    let changed = [(68, ID, 0)];
+    with_world(0, |_| {
+        display_level::set_display_level(ID, 0);
+        take_lot_events();
+        display_level::set_display_level(ID, 0);
+        assert!(take_lot_events().is_empty(), "the level is already shown");
+        display_level::set_display_level(ID, 1);
+        assert_eq!(take_lot_events(), changed);
+        display_level::roof_up(ID);
+        assert_eq!(take_lot_events(), changed);
+        display_level::roof_up(ID);
+        assert!(take_lot_events().is_empty(), "everything is already shown");
+        display_level::change_display_level(ID, false);
+        assert_eq!(take_lot_events(), changed);
+        // A step past the end leaves the level and is still announced.
+        display_level::change_display_level(ID, true);
+        display_level::change_display_level(ID, true);
+        assert_eq!(take_lot_events(), [changed[0]; 2]);
+        // An unknown lot has no level to change.
+        display_level::set_display_level(999, 1);
+        display_level::change_display_level(999, true);
+        display_level::roof_up(999);
+        assert!(take_lot_events().is_empty());
+        Ok(())
+    })
+}
+
+#[test]
 fn request_status_is_distinct_from_the_number_of_returned_triples() -> Result<()> {
     with_world(5, |_| {
         assert_eq!(points::random_values(ID, 0)?, Some(Vec::new()));

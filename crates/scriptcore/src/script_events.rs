@@ -14,9 +14,22 @@ pub extern "system" fn oh_world_lot_event_enable_v1(callback: Option<LotEvent>) 
     i32::from(callback.is_some_and(|f| LOT_EVENT.set(f).is_ok()))
 }
 
+#[cfg(test)]
+thread_local! {
+    static LOT_EVENTS: std::cell::RefCell<Vec<(u32, u64, i32)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Lot events that this thread sent since the last call.
+#[cfg(test)]
+pub(crate) fn take_lot_events() -> Vec<(u32, u64, i32)> {
+    LOT_EVENTS.take()
+}
+
 /// Deliver lifecycle notifications only after releasing the reader and the
 /// package lock. An event handler may inspect the lot or edit it immediately.
 pub(crate) fn lot_event(event: u32, id: u64, value: i32) {
+    #[cfg(test)]
+    LOT_EVENTS.with_borrow_mut(|sent| sent.push((event, id, value)));
     if let Some(callback) = LOT_EVENT.get() {
         callback(event, id, value);
     }
