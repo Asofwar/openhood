@@ -30,7 +30,7 @@ use oh_world::native_objects::{
     effect::{Effect, EffectCommand},
 };
 
-use super::{stage_object, READERS};
+use super::{stage_catalog_object_in, CatalogModel, READERS};
 
 static PARTICLE_RANDOM: LazyLock<Mutex<ParticleRandom>> = LazyLock::new(|| {
     Mutex::new(ParticleRandom::new(
@@ -40,35 +40,35 @@ static PARTICLE_RANDOM: LazyLock<Mutex<ParticleRandom>> = LazyLock::new(|| {
 
 pub(crate) fn create(name: Option<String>) -> u64 {
     let Some(name) = name else { return 0 };
-    let effect = Effect::new(name);
-    let Ok(object) = stage_object(
-        effect.object_key(),
-        None,
-        None,
-        None,
-        true,
-        Appearance::from_catalog(false, true),
-    ) else {
-        return 0;
-    };
     let Ok(mut readers) = READERS.lock() else {
         return 0;
     };
-    let Some(reader) = readers
+    readers
         .active
         .as_mut()
-        .filter(|r| r.handle == object.reader)
-    else {
-        return 0;
+        .and_then(|reader| create_in(reader, name))
+        .unwrap_or(0)
+}
+
+/// An effect object at the origin, not started.
+pub(super) fn create_in(reader: &mut super::Reader, name: String) -> Option<u64> {
+    let effect = Effect::new(name);
+    let model = CatalogModel {
+        visual: None,
+        slots: None,
+        footprint: None,
+        has_transform: true,
+        appearance: Appearance::from_catalog(false, true),
+        steering: None,
+        lighting: None,
     };
+    let key = effect.object_key();
+    let object = stage_catalog_object_in(reader, key, model, Default::default()).ok()?;
     if !reader.world.insert_effect(object.guid, effect) {
-        return 0;
+        return None;
     }
-    let Some(dynamic) = reader.dynamic.get_mut(&object.guid) else {
-        return 0;
-    };
-    dynamic.published = true;
-    object.guid
+    reader.dynamic.get_mut(&object.guid)?.published = true;
+    Some(object.guid)
 }
 
 pub(crate) fn has_started(guid: u64) -> i8 {

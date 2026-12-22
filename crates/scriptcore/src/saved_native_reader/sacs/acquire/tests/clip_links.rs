@@ -1,0 +1,704 @@
+//! Clips attach the objects of a driver's roles to bones and destroy its props, and objects
+//! sound at the events of clips.
+
+use super::release::*;
+use super::*;
+use crate::saved_native_reader::{self as reader, component_queries, look_target, sacs};
+use oh_dbpf::{Package, PackageWriter};
+use oh_formats::{lot::RSLT_TYPE, types};
+use oh_world::native_objects::{NativeParent, NativeTransform};
+
+const ITEM: u64 = HOST + 1;
+const SHELF: u64 = HOST + 2;
+/// Bone 3 of the fixture rig has the containment slot 10, bone 2 has no slot
+/// that takes an object. Their places in the model follow.
+const HELD: u32 = 3;
+const BARE: u32 = 2;
+const SLOT: u32 = 10;
+const HELD_AT: [f32; 3] = [1., 1.5, 0.];
+const BARE_AT: [f32; 3] = [0., 1., 0.];
+
+const PARENT: u32 = 1;
+const UNPARENT: u32 = 2;
+const SOUND: u32 = 3;
+const EFFECT: u32 = 5;
+const DESTROY: u32 = 9;
+const STOP_EFFECT: u32 = 10;
+/// The name an effect is kept under.
+const SPARKS: u32 = 77;
+const DISABLED: u32 = 0x1000;
+const RESTORE: u32 = 0x2000;
+const OCCUPY: u32 = 0x4000;
+
+/// The data of a parent event that puts the item half a metre from a bone.
+fn to_bone(bone: u32) -> [u32; 20] {
+    let mut data = [CUP, SOURCE, bone, 0].to_vec();
+    let rows = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.], [0.5, 0., 0.25]];
+    for (row, [x, y, z]) in rows.into_iter().enumerate() {
+        let w = if row == 3 { 1f32 } else { 0. };
+        data.extend([x, y, z, w].map(f32::to_bits));
+    }
+    data.try_into().unwrap()
+}
+
+macro_rules! stage {
+    ($handle:ident, $events:expr) => {
+        let _guard = TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _world = mount()?;
+        let _resources = package($events)?;
+        let $handle = acquire_on_host();
+        place($handle)?;
+    };
+}
+
+/// State 2 plays the clip with these events.
+fn package(
+    events: &[(u32, u32, f32, &[u32])],
+) -> Result<crate::save_resource_scope::SavedWorldMount> {
+    let mut writer = PackageWriter::new();
+    let bytes = component_queries::playback::fixture_clip_with_table(5, 0.125, events);
+    writer.add(clip(2), &bytes, false)?;
+    writer.add(rig(), &look_target::fixture_rig(), false)?;
+    writer.add(
+        unpaired_rig(),
+        &without_pair(look_target::fixture_rig()),
+        false,
+    )?;
+    writer.add(slots(), &look_target::fixture_slots(0), false)?;
+    let package = Package::from_bytes(writer.finish()?)?;
+    crate::save_resource_scope::mount_saved_world(package.into(), None, None)
+}
+
+fn rig() -> Tgi {
+    Tgi {
+        type_id: types::RIG,
+        ..clip(1)
+    }
+}
+
+/// The same bones, of which the last one names no opposite.
+fn unpaired_rig() -> Tgi {
+    Tgi {
+        type_id: types::RIG,
+        ..clip(2)
+    }
+}
+
+fn without_pair(mut rig: Vec<u8>) -> Vec<u8> {
+    // The last bone ends with four words, the first of them its opposite,
+    // and the table of chains is an empty count.
+    let end = rig.len() - 20;
+    rig[end..end + 4].fill(0xff);
+    rig
+}
+
+fn slots() -> Tgi {
+    Tgi {
+        type_id: RSLT_TYPE,
+        ..clip(1)
+    }
+}
+
+/// The host and a shelf ten metres away have the fixture's bones, the item
+/// stands on the floor.
+fn place(handle: u32) -> Result<()> {
+    active(|reader| {
+        let host = reader.world.handle_for_guid(HOST).unwrap();
+        let host = reader.world.get(host).unwrap().clone();
+        let object = |guid, position| {
+            let mut object = host.clone();
+            object.guid = guid;
+            object.spatial.slots = guid != ITEM;
+            object.slot_resource = (guid != ITEM).then(slots);
+            object.audio = true;
+            object.destination_frame = Some(Default::default());
+            object.transform = Some(NativeTransform {
+                position,
+                rotation: [0., 0., 0., 1.],
+                parent: None,
+            });
+            object
+        };
+        reader.world = NativeObjects::from_saved([
+            object(HOST, [0.; 3]),
+            object(ITEM, [4., 0., 4.]),
+            object(SHELF, [10., 0., 0.]),
+        ])?;
+        let item = component_queries::SavedComponents::created_object(true);
+        reader.components.insert(ITEM, item);
+        for guid in [HOST, SHELF] {
+            reader.animation_rigs.insert(guid, (rig(), false));
+        }
+        Ok::<_, anyhow::Error>(())
+    })?;
+    with_driver(handle, |driver| driver.set_actor(CUP, ITEM));
+    Ok(())
+}
+
+fn enter(handle: u32) {
+    sacs::enter_sacs_state(handle, SOURCE, 2);
+    sacs::update_sacs();
+}
+
+fn play(seconds: f32) {
+    assert!(component_queries::playback::advance(seconds, seconds));
+}
+
+fn link() -> Option<NativeParent> {
+    reader::parent_attachment(ITEM).flatten()
+}
+
+fn holder(object: u64) -> Option<u64> {
+    active(|reader| reader.world.slot_occupant(object, SLOT))
+}
+
+fn position() -> [f32; 3] {
+    active(|reader| reader.world.world_pose(ITEM).unwrap().position)
+}
+
+fn unsupported() -> Vec<&'static str> {
+    active(|reader| reader.unimplemented.keys().copied().collect())
+}
+
+#[test]
+fn a_clip_puts_an_object_in_a_hand_and_back_on_the_floor() -> Result<()> {
+    stage!(
+        handle,
+        &[
+            (PARENT | OCCUPY | RESTORE, 1, 0., &to_bone(HELD)),
+            (UNPARENT | RESTORE, 2, 0.25, &[CUP]),
+        ]
+    );
+    enter(handle);
+    // A script finds the object in the slot of the hand.
+    let held = NativeParent {
+        guid: HOST,
+        slot_hash: SLOT,
+        flags: [1, 0],
+    };
+    assert_eq!(link(), Some(held));
+    assert_eq!(holder(HOST), Some(ITEM));
+    let [x, y, z] = HELD_AT;
+    assert_eq!(position(), [x + 0.5, y, z + 0.25]);
+    play(0.125);
+    assert_eq!(link(), Some(held));
+    play(0.125);
+    assert_eq!(link(), None);
+    assert_eq!(holder(HOST), None);
+    assert_eq!(position(), [4., 0., 4.]);
+    assert_eq!(unsupported(), [""; 0]);
+    Ok(())
+}
+
+#[test]
+fn an_object_returns_to_the_slot_it_came_from() -> Result<()> {
+    stage!(
+        handle,
+        &[
+            (PARENT | RESTORE, 1, 0., &to_bone(BARE)),
+            (UNPARENT | RESTORE, 2, 0.25, &[CUP]),
+        ]
+    );
+    assert_eq!(
+        reader::slot_links::attach_to_slot(ITEM, SHELF, SLOT, 1, 0),
+        0
+    );
+    let shelved = (link(), position());
+    enter(handle);
+    let bare = NativeParent {
+        guid: HOST,
+        slot_hash: BARE,
+        flags: [0, 1],
+    };
+    assert_eq!(link(), Some(bare));
+    assert_eq!(holder(SHELF), None);
+    let [x, y, z] = BARE_AT;
+    assert_eq!(position(), [x + 0.5, y, z + 0.25]);
+    play(0.25);
+    assert_eq!((link(), position()), shelved);
+    assert_eq!(holder(SHELF), Some(ITEM));
+    // The link was spent, so another release has nothing to undo.
+    sacs::enter_sacs_state(handle, SOURCE, IDLE);
+    sacs::update_sacs();
+    assert_eq!((link(), position()), shelved);
+    assert_eq!(unsupported(), [""; 0]);
+    Ok(())
+}
+
+#[test]
+fn a_bone_without_a_slot_takes_only_what_does_not_occupy_it() -> Result<()> {
+    stage!(handle, &[(PARENT | OCCUPY, 1, 0., &to_bone(BARE))]);
+    enter(handle);
+    assert_eq!(link(), None);
+    assert_eq!(unsupported(), [""; 0]);
+    Ok(())
+}
+
+#[test]
+fn a_disabled_event_and_a_role_without_an_object_do_nothing() -> Result<()> {
+    let mut stranger = to_bone(HELD);
+    stranger[0] = 99;
+    stage!(
+        handle,
+        &[
+            (PARENT | DISABLED, 1, 0., &to_bone(HELD)),
+            (PARENT, 2, 0., &stranger),
+            (UNPARENT | RESTORE, 3, 0., &[CUP]),
+        ]
+    );
+    enter(handle);
+    play(60.);
+    assert_eq!(link(), None);
+    assert_eq!(position(), [4., 0., 4.]);
+    assert_eq!(unsupported(), [""; 0]);
+    Ok(())
+}
+
+#[test]
+fn a_mirrored_clip_uses_the_opposite_bone() -> Result<()> {
+    stage!(handle, &[(PARENT, 1, 0., &to_bone(HELD))]);
+    play_mirrored(handle);
+    play(0.125);
+    assert_eq!(link().map(|link| link.slot_hash), Some(BARE));
+    let [x, y, z] = BARE_AT;
+    assert_eq!(position(), [x - 0.5, y, z + 0.25]);
+    assert_eq!(unsupported(), [""; 0]);
+    Ok(())
+}
+
+#[test]
+fn a_mirrored_clip_skips_a_bone_without_an_opposite() -> Result<()> {
+    stage!(
+        handle,
+        &[
+            (PARENT | RESTORE, 1, 0., &to_bone(HELD)),
+            (UNPARENT | RESTORE, 2, 0.25, &[CUP]),
+        ]
+    );
+    active(|reader| reader.animation_rigs.insert(HOST, (unpaired_rig(), false)));
+    assert_eq!(
+        reader::slot_links::attach_to_slot(ITEM, SHELF, SLOT, 1, 0),
+        0
+    );
+    let shelved = (link(), position());
+    play_mirrored(handle);
+    play(0.125);
+    assert_eq!((link(), position()), shelved);
+    // The skipped event kept no link, so there is nothing to restore.
+    let kept = with_driver(handle, |driver| driver.take_link(CUP).is_some());
+    assert_eq!(kept, Some(false));
+    assert_eq!(unsupported(), [""; 0]);
+    Ok(())
+}
+
+fn play_mirrored(handle: u32) {
+    use crate::saved_sacs::{ActiveClip, Listener, TrackChange};
+    active(|reader| {
+        let change = TrackChange::Play {
+            object: HOST,
+            priority: 1,
+            clip: clip(2),
+            speed: 1.,
+            flags: 1,
+            ticket: Arc::new(ActiveClip {
+                mirrored: true,
+                ..ActiveClip::default()
+            }),
+        };
+        let host = reader.components.get_mut(&HOST).unwrap();
+        assert!(host.apply_sacs(change, Listener::Live(handle)).is_ok());
+    });
+}
+
+#[test]
+fn the_last_clip_of_a_closed_driver_still_finds_its_roles() -> Result<()> {
+    stage!(
+        handle,
+        &[
+            (EFFECT, 1, 0., &sparks(HELD)),
+            (PARENT, 2, 0.25, &to_bone(HELD)),
+        ]
+    );
+    // The driver has no work left as soon as its state is entered.
+    sacs::enter_sacs_state(handle, SOURCE, 2);
+    close(handle);
+    sacs::update_sacs();
+    // No script reaches the driver any more.
+    assert_eq!(effect(handle), None);
+    let sparks = active(|reader| reader.runtime_drivers[&handle].role_object(SPARKS));
+    let sparks = sparks.expect("an effect");
+    assert!(started(sparks));
+    assert_eq!(link(), None);
+    play(0.125);
+    sacs::update_sacs();
+    play(0.125);
+    assert_eq!(link().map(|link| link.slot_hash), Some(SLOT));
+    play(60.);
+    play(60.);
+    sacs::update_sacs();
+    assert!(!driver_lives(handle));
+    assert_eq!(reader::object_is_valid(sparks), 0);
+    // The item belongs to no driver and stays in the hand.
+    assert_eq!(link().map(|link| link.slot_hash), Some(SLOT));
+    assert_eq!(unsupported(), [""; 0]);
+    Ok(())
+}
+
+#[test]
+fn a_closed_driver_without_props_waits_for_the_roles_of_its_clip() -> Result<()> {
+    stage!(handle, &[(PARENT, 1, 0.25, &to_bone(HELD))]);
+    enter(handle);
+    close(handle);
+    sacs::update_sacs();
+    play(0.25);
+    assert_eq!(link().map(|link| link.slot_hash), Some(SLOT));
+    play(60.);
+    play(60.);
+    sacs::update_sacs();
+    assert!(!driver_lives(handle));
+    assert_eq!(unsupported(), [""; 0]);
+    Ok(())
+}
+
+/// The host becomes a Sim whose model is not there.
+fn without_model(handle: u32) -> Result<()> {
+    active(|reader| {
+        let mut objects = Vec::new();
+        for guid in [HOST, ITEM, SHELF] {
+            let object = reader.world.handle_for_guid(guid).unwrap();
+            let mut object = reader.world.get(object).unwrap().clone();
+            object.spatial.sim = guid == HOST;
+            objects.push(object);
+        }
+        reader.world = NativeObjects::from_saved(objects)?;
+        let outfit = Tgi {
+            type_id: types::SIMO,
+            ..clip(1)
+        };
+        let sim = component_queries::SavedComponents::created_sim(outfit, true);
+        reader.components.insert(HOST, sim);
+        Ok::<_, anyhow::Error>(())
+    })?;
+    enter(handle);
+    assert_eq!(link().map(|link| link.slot_hash), Some(SLOT));
+    let [x, y, z] = HELD_AT;
+    assert_eq!(position(), [x + 0.5, y, z + 0.25]);
+    play(0.125);
+    // The item waits for the pose, whatever the clip has shown so far.
+    let waits = active(|reader| reader.slot_joints.get(&ITEM).map(|joint| joint.waits()));
+    assert_eq!(waits, Some(true));
+    assert_eq!(unsupported(), [""; 0]);
+    Ok(())
+}
+
+#[test]
+fn an_object_waits_at_the_resting_bone_for_the_model_of_a_sim() -> Result<()> {
+    use crate::sim_models;
+    stage!(handle, &[(PARENT, 1, 0., &to_bone(HELD))]);
+    let _models = sim_models::SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let world = active(|reader| reader.handle);
+    let _jobs = sim_models::begin(world, [HOST]);
+    let result = without_model(handle);
+    sim_models::clear(world);
+    result
+}
+
+#[test]
+fn a_sim_whose_model_failed_still_takes_an_object() -> Result<()> {
+    stage!(handle, &[(PARENT, 1, 0., &to_bone(HELD))]);
+    without_model(handle)
+}
+
+#[test]
+fn a_clip_stopped_with_its_driver_still_attaches() -> Result<()> {
+    stage!(handle, &[(PARENT, 1, 0.5, &to_bone(HELD))]);
+    enter(handle);
+    assert_eq!(link(), None);
+    // The stop drops the driver, whose roles the event still needs.
+    assert_eq!(reader::stop_all_animation(HOST), 0);
+    assert_eq!(link().map(|link| link.slot_hash), Some(SLOT));
+    assert_eq!(unsupported(), [""; 0]);
+    Ok(())
+}
+
+#[test]
+fn a_prop_of_the_driver_does_not_occupy_the_hand() -> Result<()> {
+    stage!(handle, &[(PARENT | OCCUPY, 1, 0., &to_bone(HELD))]);
+    with_driver(handle, |driver| driver.own_role(CUP));
+    enter(handle);
+    assert_eq!(link().map(|link| link.flags), Some([0, 0]));
+    assert_eq!(holder(HOST), None);
+    assert_eq!(unsupported(), [""; 0]);
+    Ok(())
+}
+
+#[test]
+fn a_clip_destroys_only_the_props_of_its_own_driver() -> Result<()> {
+    stage!(handle, &[(DESTROY, 1, 0.25, &[CUP])]);
+    enter(handle);
+    play(60.);
+    // A script bound this object, so the driver leaves it alone.
+    assert_eq!(reader::object_is_valid(ITEM), 1);
+    assert_eq!(unsupported(), [""; 0]);
+    Ok(())
+}
+
+#[test]
+fn a_destroyed_prop_leaves_its_role_empty() -> Result<()> {
+    stage!(handle, &[(DESTROY, 1, 0.25, &[CUP])]);
+    // Any object created in this world will do for a prop.
+    let item = reader::swarm::create(Some("fixture".into()));
+    with_driver(handle, |driver| {
+        driver.set_actor(CUP, item);
+        driver.own_role(CUP);
+    });
+    enter(handle);
+    assert_eq!(reader::object_is_valid(item), 1);
+    play(0.25);
+    assert_eq!(reader::object_is_valid(item), 0);
+    let left = with_driver(handle, |driver| {
+        (driver.role_object(CUP), driver.owns_role(CUP))
+    });
+    assert_eq!(left, Some((None, true)));
+    // Nothing is left for the end of the driver to destroy again.
+    close(handle);
+    play(60.);
+    play(60.);
+    sacs::update_sacs();
+    assert!(!driver_lives(handle));
+    assert_eq!(unsupported(), [""; 0]);
+    Ok(())
+}
+
+/// The data of a sound event: a name with zero bytes up to its fixed length.
+fn sound(name: &str) -> [u32; 32] {
+    let mut bytes = [0; 128];
+    bytes[..name.len()].copy_from_slice(name.as_bytes());
+    std::array::from_fn(|word| u32::from_le_bytes(std::array::from_fn(|i| bytes[word * 4 + i])))
+}
+
+/// Lets every object be heard. The sound itself ends at once.
+fn listen() {
+    active(|reader| {
+        let source = crate::object_audio::Source::Deleted;
+        reader.sound_sources.insert("shot".into(), source);
+        reader.applied_camera = Some(crate::saved_camera::SavedCameraView {
+            eye: [0., 2., 5.],
+            target: [0.; 3],
+        });
+    });
+}
+
+/// The owners of the sounds that ended since the last call.
+fn heard() -> Vec<Option<u64>> {
+    active(|reader| {
+        reader.sounds.process_completions();
+        let finished = reader.sounds.take_finished();
+        finished.into_iter().map(|(_, owner)| owner).collect()
+    })
+}
+
+#[test]
+fn the_object_that_plays_a_clip_sounds_at_its_event() -> Result<()> {
+    stage!(handle, &[(SOUND, 1, 0.25, &sound("shot"))]);
+    listen();
+    enter(handle);
+    play(0.125);
+    assert_eq!(heard(), []);
+    play(0.125);
+    assert_eq!(heard(), [Some(HOST)]);
+    play(60.);
+    assert_eq!(heard(), []);
+    assert_eq!(unsupported(), [""; 0]);
+    Ok(())
+}
+
+#[test]
+fn a_role_named_object_sounds_instead() -> Result<()> {
+    stage!(handle, &[(SOUND, 1, 0., &sound("shot"))]);
+    listen();
+    with_driver(handle, |driver| {
+        // The hash of `object`.
+        driver.bind_role(0xb61d_e6b4, ITEM);
+    });
+    enter(handle);
+    assert_eq!(heard(), [Some(ITEM)]);
+    Ok(())
+}
+
+#[test]
+fn a_clip_without_a_state_machine_sounds_too() -> Result<()> {
+    stage!(handle, &[(SOUND, 1, 0.125, &sound("shot"))]);
+    listen();
+    let key = component_queries::key_bytes(Some(clip(2)));
+    component_queries::playback::play_animation(HOST, 5, key, 1., false);
+    play(0.125);
+    assert_eq!(heard(), [Some(HOST)]);
+    close(handle);
+    Ok(())
+}
+
+#[test]
+fn a_sound_that_cannot_be_built_does_not_stop_the_session() -> Result<()> {
+    stage!(handle, &[(SOUND, 1, 0., &sound("shot"))]);
+    listen();
+    let world = active(|reader| {
+        let source = crate::object_audio::Source::Unsupported("fixture");
+        reader.sound_sources.insert("shot".into(), source);
+        reader.handle
+    });
+    // Refusals only count in a world that is about to run.
+    assert!(reader::begin_initialization(world));
+    enter(handle);
+    let reported = || active(|reader| reader.clip_sound_failures.len());
+    assert_eq!(reported(), 1);
+    sacs::enter_sacs_state(handle, SOURCE, IDLE);
+    enter(handle);
+    assert_eq!(reported(), 1);
+    assert_eq!(unsupported(), [""; 0]);
+    Ok(())
+}
+
+/// Starts an effect without a name at a bone of the shelf. The renderer
+/// builds nothing for it. The words hold no name, an empty one is stored.
+fn sparks(bone: u32) -> [u32; 6] {
+    [0, 0, SPARKS, SOURCE, bone, 0]
+}
+
+fn effect(handle: u32) -> Option<u64> {
+    with_driver(handle, |driver| driver.role_object(SPARKS)).flatten()
+}
+
+fn started(effect: u64) -> bool {
+    reader::swarm::has_started(effect) == 1
+}
+
+#[test]
+fn an_effect_starts_at_a_bone_and_stops_under_its_name() -> Result<()> {
+    stage!(
+        handle,
+        &[
+            (EFFECT, 1, 0., &sparks(HELD)),
+            (STOP_EFFECT, 2, 0.25, &[SPARKS, 0]),
+            (EFFECT, 3, 0.375, &sparks(BARE)),
+        ]
+    );
+    enter(handle);
+    let first = effect(handle).expect("an effect");
+    assert!(started(first));
+    let place = |object| active(|reader| reader.world.world_pose(object).unwrap().position);
+    assert_eq!(place(first), HELD_AT);
+    // It shares the hand with whatever is held there.
+    assert_eq!(holder(HOST), None);
+    play(0.25);
+    assert!(!started(first));
+    play(0.125);
+    assert_eq!(effect(handle), Some(first));
+    assert!(started(first));
+    assert_eq!(place(first), BARE_AT);
+    close(handle);
+    play(60.);
+    play(60.);
+    sacs::update_sacs();
+    assert!(!driver_lives(handle));
+    assert_eq!(reader::object_is_valid(first), 0);
+    assert_eq!(unsupported(), [""; 0]);
+    Ok(())
+}
+
+#[test]
+fn an_object_without_a_skeleton_carries_an_effect_in_its_slot() -> Result<()> {
+    stage!(handle, &[(EFFECT, 1, 0., &sparks(HELD))]);
+    active(|reader| reader.animation_rigs.remove(&HOST));
+    enter(handle);
+    let effect = effect(handle).expect("an effect");
+    let link = reader::parent_attachment(effect).flatten();
+    assert_eq!(
+        link.map(|link| (link.guid, link.slot_hash)),
+        Some((HOST, SLOT))
+    );
+    assert_eq!(unsupported(), [""; 0]);
+    Ok(())
+}
+
+/// Prints how many effects of the installed game's clips can be read.
+#[test]
+#[ignore = "uses the installed game through the player mount"]
+fn installed_clip_effects_are_read() -> Result<()> {
+    use std::collections::BTreeMap;
+    let vfs = crate::resources::player_vfs()?;
+    let mut names = BTreeMap::<String, usize>::new();
+    for entry in vfs.iter_type(types::CLIP) {
+        let Ok(bytes) = vfs.read(&entry) else {
+            continue;
+        };
+        let Ok(table) = oh_formats::clip::parse_events(&bytes) else {
+            continue;
+        };
+        for event in table.events.iter().filter(|event| event.effect().is_some()) {
+            *names
+                .entry(String::from_utf8_lossy(event.name).into_owned())
+                .or_default() += 1;
+        }
+    }
+    let mut found = BTreeMap::<String, [usize; 2]>::new();
+    for (name, events) in &names {
+        let kind = match oh_assets::swarm::load_particle_effect(vfs, name) {
+            Ok(Some(_)) => "read".into(),
+            Ok(None) => "unknown".into(),
+            Err(error) => format!("error {error:#}"),
+        };
+        let count = found.entry(kind).or_default();
+        *count = [count[0] + 1, count[1] + events];
+    }
+    eprintln!("R75 clip effects names={} {found:#?}", names.len());
+    Ok(())
+}
+
+/// Prints how the installed game's clips name their sounds: counters only.
+#[test]
+#[ignore = "uses the installed game through the player mount"]
+fn installed_clip_sounds_are_resolved() -> Result<()> {
+    use std::collections::BTreeMap;
+    let vfs = crate::resources::player_vfs()?;
+    let mut names = BTreeMap::<String, usize>::new();
+    for entry in vfs.iter_type(types::CLIP) {
+        let Ok(bytes) = vfs.read(&entry) else {
+            continue;
+        };
+        let Ok(table) = oh_formats::clip::parse_events(&bytes) else {
+            continue;
+        };
+        for name in table.events.iter().filter_map(|event| event.sound()) {
+            *names
+                .entry(String::from_utf8_lossy(name).into_owned())
+                .or_default() += 1;
+        }
+    }
+    let mut found = BTreeMap::<String, [usize; 2]>::new();
+    for (name, events) in &names {
+        use crate::object_audio::Source;
+        let kind = match crate::object_audio::resolve(vfs, name, Some(3)) {
+            Ok(Source::Deleted) => "deleted".into(),
+            Ok(Source::QualityRejected) => "quality".into(),
+            Ok(Source::Unplayable) => "unplayable".into(),
+            Ok(Source::Resident(_)) => "resident".into(),
+            Ok(Source::Unsupported(check)) => format!("unsupported {check}"),
+            Err(error) => format!("error {error:#}"),
+        };
+        // A voice gets its full name from the Sim that speaks.
+        let voice = if name.starts_with("vo_") {
+            "voice "
+        } else {
+            ""
+        };
+        let count = found.entry(format!("{voice}{kind}")).or_default();
+        *count = [count[0] + 1, count[1] + events];
+    }
+    eprintln!("R75 clip sounds names={} {found:#?}", names.len());
+    Ok(())
+}

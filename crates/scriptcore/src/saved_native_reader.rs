@@ -240,6 +240,9 @@ pub(crate) struct Reader {
     /// Samples already refused because the mixer could not decode them.
     #[cfg(native_stubs)]
     failed_samples: HashSet<String>,
+    /// Names and checks of the clip sounds already reported as unplayable.
+    #[cfg(native_stubs)]
+    clip_sound_failures: HashSet<(String, String)>,
     /// Sounds made by `Audio_CreateSoundImpl` that wait for
     /// `Audio_StartSoundByIdImpl`, with the event's name and voice; `None`
     /// when the create made no sound.
@@ -825,6 +828,8 @@ impl SavedNativeReader {
             sound_sources: Default::default(),
             #[cfg(native_stubs)]
             failed_samples: Default::default(),
+            #[cfg(native_stubs)]
+            clip_sound_failures: HashSet::new(),
             #[cfg(native_stubs)]
             created_sounds: HashMap::new(),
             #[cfg(native_stubs)]
@@ -2415,7 +2420,7 @@ struct DynamicObject {
     scene_floor: Option<([f32; 3], SavedPlacedLocation)>,
 }
 
-#[cfg(any(native_stubs, test))]
+#[cfg(test)]
 pub(super) fn stage_object(
     catalog: Tgi,
     visual: Option<Tgi>,
@@ -2464,7 +2469,7 @@ pub(super) struct CatalogModel {
     pub(super) lighting: Option<bool>,
 }
 
-#[cfg(any(native_stubs, test))]
+#[cfg(test)]
 pub(super) fn stage_catalog_object(
     catalog: Tgi,
     model: CatalogModel,
@@ -4342,6 +4347,11 @@ struct SoundRequest<'a> {
     flags: u32,
 }
 
+/// The entry of a sound that an event of a clip starts. No script knows of it
+/// or waits for it, so one that cannot play only leaves a line.
+#[cfg(native_stubs)]
+const CLIP_SOUND: &str = "clip_event";
+
 #[cfg(native_stubs)]
 impl SoundRequest<'_> {
     /// Count the refused request and, under `OPENHOOD_QUERY_TRACE`, name
@@ -4350,10 +4360,20 @@ impl SoundRequest<'_> {
         if INITIALIZING_READER.load(Ordering::Acquire) != reader.handle {
             return;
         }
-        if sacs::query_trace() {
+        let of_clip = self.entry == CLIP_SOUND;
+        // Clips repeat, so each of their sounds is reported once.
+        let shown = if of_clip {
+            let failure = (self.name.to_owned(), check.to_owned());
+            reader.clip_sound_failures.insert(failure)
+        } else {
+            sacs::query_trace()
+        };
+        if shown {
             eprintln!("{}", self.refusal_line(check, &detail()));
         }
-        record_unimplemented_in(reader, self.entry);
+        if !of_clip {
+            record_unimplemented_in(reader, self.entry);
+        }
     }
 
     fn refusal_line(&self, check: &str, detail: &str) -> String {

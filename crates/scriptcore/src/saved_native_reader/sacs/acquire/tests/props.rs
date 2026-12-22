@@ -18,6 +18,9 @@ const CLIP: Tgi = Tgi {
     instance: 73,
 };
 
+/// The clip that hides its actor.
+pub(super) const HIDING: u64 = 78;
+
 const RIG: Tgi = Tgi {
     type_id: types::RIG,
     group: 0,
@@ -84,6 +87,28 @@ pub(super) fn resources() -> Result<SavedWorldMount> {
             false,
         )?;
     }
+    // Gone for a quarter of a second, twice, between script events.
+    let (hide, show) = ([0f32.to_bits()], [1f32.to_bits()]);
+    writer.add(
+        Tgi {
+            instance: HIDING,
+            ..CLIP
+        },
+        &component_queries::playback::fixture_clip_with_table(
+            5,
+            0.125,
+            &[
+                (4, 100, 0., &[]),
+                (6, 0, 0., &hide),
+                (4, 101, 0.125, &[]),
+                (6, 0, 0.25, &show),
+                (4, 102, 0.25, &[]),
+                (6, 0, 0.375, &hide),
+                (6, 0, 0.5, &show),
+            ],
+        ),
+        false,
+    )?;
     writer.add(RIG, b"rig", false)?;
     mount_saved_world(Package::from_bytes(writer.finish()?)?.into(), None, None)
 }

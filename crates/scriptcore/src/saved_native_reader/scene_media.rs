@@ -424,9 +424,13 @@ pub(crate) fn detach(owner: u64, destroy: bool) {
     let Ok(mut readers) = READERS.lock() else {
         return;
     };
-    let Some(reader) = readers.active.as_mut() else {
-        return;
-    };
+    if let Some(reader) = readers.active.as_mut() {
+        detach_in(reader, owner, destroy);
+    }
+}
+
+/// Lets go of the effects that end by themselves and hang on `owner`.
+pub(super) fn detach_in(reader: &mut Reader, owner: u64, destroy: bool) {
     let effects: Vec<_> = reader
         .world
         .children(owner)

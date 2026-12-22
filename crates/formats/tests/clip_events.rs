@@ -1,4 +1,4 @@
-use oh_formats::clip::{parse_events, Error, EventKind};
+use oh_formats::clip::{parse_events, EffectStart, Error, EventKind};
 use proptest::prelude::*;
 
 struct Record {
@@ -116,6 +116,81 @@ fn the_default_lead_depends_on_the_type() {
 }
 
 #[test]
+fn a_visibility_event_only_shows_or_hides() {
+    let fade = Record {
+        kind: 6,
+        payload: 4,
+        ..script(1, 0.)
+    };
+    let mut bytes = resource(0x103, 2, &[fade, script(2, 0.)]);
+    let opacity = 64 + 28 + 8;
+    for (value, shown) in [
+        (0., Some(false)),
+        (1. / 65536., Some(false)),
+        (-1., Some(false)),
+        (0.25, Some(true)),
+        (1., Some(true)),
+        (f32::NAN, None),
+    ] {
+        bytes[opacity..opacity + 4].copy_from_slice(&f32::to_le_bytes(value));
+        let table = parse_events(&bytes).unwrap();
+        assert_eq!(table.events[0].shows(), shown, "{value}");
+        assert_eq!(table.events[1].shows(), None);
+    }
+}
+
+#[test]
+fn a_parent_event_names_two_roles_a_bone_and_a_frame() {
+    let parent = Record {
+        kind: 1,
+        payload: 80,
+        flags: 0x63,
+        ..script(1, 0.)
+    };
+    let leave = Record {
+        kind: 2,
+        payload: 4,
+        flags: 0x13,
+        ..script(2, 0.)
+    };
+    let mut bytes = resource(0x103, 3, &[parent, leave, script(3, 0.)]);
+    let data = 64 + 28 + 8;
+    let mut frame = [0f32; 16];
+    for (index, value) in frame.iter_mut().enumerate() {
+        *value = index as f32;
+    }
+    for (index, word) in [11, 22, 33, 0]
+        .into_iter()
+        .chain(frame.map(f32::to_bits))
+        .enumerate()
+    {
+        bytes[data + index * 4..][..4].copy_from_slice(&word.to_le_bytes());
+    }
+    let table = parse_events(&bytes).unwrap();
+    let [first, second, third] = &table.events[..] else {
+        panic!("{table:?}")
+    };
+    let attachment = first.attachment().unwrap();
+    assert_eq!(
+        [attachment.child, attachment.parent, attachment.bone],
+        [11, 22, 33]
+    );
+    assert_eq!(attachment.axes, [[0., 1., 2.], [4., 5., 6.], [8., 9., 10.]]);
+    assert_eq!(attachment.origin, [12., 13., 14.]);
+    assert!(first.restores() && first.occupies() && !first.disabled());
+    assert_eq!(first.role(), None);
+    assert_eq!(second.attachment(), None);
+    assert_eq!(second.role(), Some(0x0707_0707));
+    assert!(!second.restores() && !second.occupies() && second.disabled());
+    assert_eq!((third.attachment(), third.role()), (None, None));
+
+    bytes[data + 16..][..4].copy_from_slice(&f32::NAN.to_le_bytes());
+    let table = parse_events(&bytes).unwrap();
+    assert_eq!(table.events[0].attachment(), None);
+    assert_eq!(table.stopped, None);
+}
+
+#[test]
 fn old_tables_decide_by_type_which_events_survive_a_stop() {
     let visibility = Record {
         kind: 6,
@@ -215,4 +290,42 @@ proptest! {
             let _ = parse_events(&bytes);
         }
     }
+}
+
+#[test]
+fn effects_are_named_by_what_starts_and_stops_them_and_a_sound_by_its_name() {
+    let record = |kind, payload, id| Record {
+        kind,
+        payload,
+        ..script(id, 0.)
+    };
+    let mut bytes = resource(
+        0x103,
+        3,
+        &[record(5, 24, 1), record(10, 8, 2), record(3, 128, 3)],
+    );
+    let data = 64 + 28 + 8;
+    for index in 0..6 {
+        bytes[data + index * 4..][..4].copy_from_slice(&(index as u32).to_le_bytes());
+    }
+    let sound = data + 24 + 36 + 8 + 36;
+    bytes[sound..][..6].copy_from_slice(b"step\0x");
+    let table = parse_events(&bytes).unwrap();
+    let [start, stop, step] = &table.events[..] else {
+        panic!("{table:?}")
+    };
+    let expected = EffectStart {
+        start: 2,
+        target: 3,
+        bone: 4,
+    };
+    assert_eq!((start.effect(), start.role()), (Some(expected), None));
+    assert_eq!((stop.effect(), stop.role()), (None, Some(0x0707_0707)));
+    assert_eq!(step.sound(), Some(&b"step"[..]));
+    assert_eq!((start.sound(), step.effect()), (None, None));
+
+    // A name may fill its field without a zero byte.
+    bytes[sound..][..128].fill(b'a');
+    let table = parse_events(&bytes).unwrap();
+    assert_eq!(table.events[2].sound(), Some(&[b'a'; 128][..]));
 }

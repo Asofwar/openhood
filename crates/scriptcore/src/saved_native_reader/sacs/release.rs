@@ -241,7 +241,7 @@ pub(super) fn retire_idle(reader: &mut Reader) {
             continue;
         }
         driver.settle();
-        let kept = driver.props_in_use();
+        let kept = driver.roles_in_use();
         unschedule(reader, handle);
         if !kept {
             retire(reader, handle);

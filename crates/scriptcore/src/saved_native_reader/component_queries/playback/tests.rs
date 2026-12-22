@@ -39,17 +39,34 @@ pub(in crate::saved_native_reader) fn resource_with_events(
     step: f32,
     events: &[(u32, f32)],
 ) -> Vec<u8> {
+    let events: Vec<_> = events
+        .iter()
+        .map(|&(id, time)| (4, id, time, [].as_slice()))
+        .collect();
+    resource_with_table(frames, step, &events)
+}
+
+/// The same clip with events of any type, given as the number of the type,
+/// identifier, time and data. Bits above the first byte of the type are flags.
+pub(in crate::saved_native_reader) fn resource_with_table(
+    frames: u16,
+    step: f32,
+    events: &[(u32, u32, f32, &[u32])],
+) -> Vec<u8> {
     let mut bytes = resource(frames, step);
     bytes[..4].copy_from_slice(&oh_formats::types::CLIP.to_le_bytes());
     let table = bytes.len() as u32 - 24;
     bytes[24..28].copy_from_slice(&table.to_le_bytes());
     bytes.extend(b"=CE=");
     let count = events.len() as u32;
-    for word in [0x103, count, count * 32, 4] {
+    let data: usize = events.iter().map(|(.., data)| data.len() * 4).sum();
+    for word in [0x103, count, count * 32 + data as u32, 4] {
         bytes.extend(word.to_le_bytes());
     }
-    for &(id, time) in events {
-        for word in [0xc1e4_0004, id, time.to_bits(), 0, 0, 3, 0, 0] {
+    for &(kind, id, time, data) in events {
+        let [number, flags] = [kind & 0xff, 3 | kind >> 8];
+        let record = [0xc1e4_0000 + number, id, time.to_bits(), 0, 0, flags, 0, 0];
+        for word in record.iter().chain(data) {
             bytes.extend(word.to_le_bytes());
         }
     }
@@ -128,16 +145,17 @@ fn actor(id: u64, speed: f32, notify: bool) -> Actor {
         interruptible: true,
         looping: false,
         seconds: 0.,
-        script: None,
+        events: None,
     }
 }
 
 /// A clip of half a second for driver 7. Event 3 is dropped by a stop.
 fn scripted(speed: f32) -> Actor {
-    let event = |id, time, survives_stop| ScriptEvent {
-        id,
+    let listener = Listener::Live(7);
+    let event = |id, time, survives_stop| PendingEvent {
         time,
         survives_stop,
+        action: ClipAction::Script { listener, id },
     };
     let pending = [
         event(1, 0., true),
@@ -146,20 +164,22 @@ fn scripted(speed: f32) -> Actor {
         event(4, 0.5, true),
     ];
     Actor {
-        script: Some(ScriptEvents {
-            listener: Listener::Live(7),
-            pending: pending.into(),
-        }),
+        events: Some(PendingEvents(pending.into())),
         ..actor(11, speed, false)
     }
 }
 
 fn fired(t: &mut AnimationTracks) -> Vec<u32> {
-    let fired = t.take_clip_events();
-    assert!(fired
-        .iter()
-        .all(|event| event.listener == Listener::Live(7)));
-    fired.iter().map(|event| event.id).collect()
+    t.take_clip_events(9)
+        .into_iter()
+        .map(|event| match event.action {
+            ClipAction::Script { listener, id } => {
+                assert_eq!((event.object, listener), (9, Listener::Live(7)));
+                id
+            }
+            action => panic!("{action:?}"),
+        })
+        .collect()
 }
 
 #[test]
@@ -236,8 +256,8 @@ fn the_stop_of_one_clip_sends_its_rest_and_the_start_of_the_next() {
 #[test]
 fn a_clip_without_a_readable_table_still_plays() {
     let bytes = resource_with_events(5, 0.125, &[(1, 0.)]);
-    let read = |bytes: &[u8]| ScriptEvents::read(key(1), bytes, Listener::Live(7));
-    assert_eq!(read(&bytes).unwrap().pending.len(), 1);
+    let read = |bytes: &[u8]| PendingEvents::read(key(1), bytes, Some((Listener::Live(7), false)));
+    assert_eq!(read(&bytes).unwrap().0.len(), 1);
     let table = resource(5, 0.125).len();
     let mut damaged = bytes.clone();
     damaged[table] = 0;

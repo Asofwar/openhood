@@ -369,7 +369,7 @@ mod tests {
                 notify: false,
                 interruptible: true,
                 procedural: None,
-                script: None,
+                events: None,
             }),
         }
     }
