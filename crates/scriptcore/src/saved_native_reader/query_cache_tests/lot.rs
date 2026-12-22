@@ -997,6 +997,18 @@ fn a_visitor_does_not_return_home_when_its_lot_is_deleted() -> anyhow::Result<()
     lot_state::lifecycle::retire(READERS.lock().unwrap().active.as_mut().unwrap(), 99);
     assert!(!is_stale());
     assert_eq!(seen(), (true, vec![]));
+    // Outside the lots it is on no floor, and stays so when it moves on.
+    let levels = || {
+        let readers = READERS.lock().unwrap();
+        let reader = readers.active.as_ref().unwrap();
+        let object = reader.world.handle_for_guid(17);
+        let object = object.and_then(|handle| reader.world.get(handle));
+        let own = object.unwrap().location.unwrap().level;
+        [reader.locations[&17].level, own]
+    };
+    assert_eq!(levels(), [i32::MAX; 2]);
+    set_position_of(17, [399., 3., 40.5]);
+    assert_eq!(levels(), [i32::MAX; 2]);
     // Turning on the spot finds no lot either, so nothing is refused.
     motion::set_object_rotation(17, 1.);
     assert!(!is_stale());
@@ -1989,11 +2001,15 @@ fn registered_place() -> Option<(u64, i32)> {
     routing.settled().get(&17).map(|s| (s.lot, s.level))
 }
 
-fn move_stage_to(place: [f32; 3]) {
+fn set_position_of(guid: u64, place: [f32; 3]) {
     let mut readers = READERS.lock().unwrap();
     let reader = readers.active.as_mut().unwrap();
-    let handle = reader.world.handle_for_guid(STAGE).unwrap();
-    motion::set_position(reader, STAGE, handle, place).unwrap();
+    let handle = reader.world.handle_for_guid(guid).unwrap();
+    motion::set_position(reader, guid, handle, place).unwrap();
+}
+
+fn move_stage_to(place: [f32; 3]) {
+    set_position_of(STAGE, place);
 }
 
 /// The chairs of a table that is moved upstairs stand upstairs too.
