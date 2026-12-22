@@ -7,6 +7,8 @@ use crate::route_search::scoring::NativeRandom;
 use crate::saved_sacs::TrackChange;
 use crate::saved_sacs::{Bridge, EnterRelease, Frame, Refusal, SavedDriver};
 use oh_dbpf::Tgi;
+#[cfg(native_stubs)]
+use oh_world::native_objects::effect::EffectCommand;
 
 #[cfg(any(native_stubs, test))]
 pub(crate) mod acquire;
@@ -307,6 +309,12 @@ pub(super) fn commit(reader: &mut Reader, frame: &mut Frame, origin: &Origin) {
             | TrackChange::Play { object, .. } => object,
         };
         frame.changed.insert(object);
+        // The reset of a role also stops the effect the role may name, with
+        // a soft transition.
+        if matches!(change, TrackChange::StopAll { .. }) && reader.world.effect(object).is_some() {
+            let stop = EffectCommand::Stop { transition: 0 };
+            super::swarm::transition_in(reader, object, stop);
+        }
         let trace = query_trace().then(|| format!("{change:?}"));
         let applied = match reader.components.get_mut(&object) {
             Some(components) => components.apply_sacs(change),
@@ -335,6 +343,12 @@ pub(super) fn deliver(frame: Frame) {
     #[cfg(native_stubs)]
     for guid in frame.changed {
         if !super::component_queries::playback::dispatch_finished(guid) {
+            if query_trace() {
+                eprintln!(
+                    "SACS_FAIL entry=Animation_SetPMAAnimationFinishedCallback object={guid:016X} \
+                     check=finished_callback"
+                );
+            }
             record_unimplemented("Animation_SetPMAAnimationFinishedCallback");
         }
     }

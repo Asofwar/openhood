@@ -8,6 +8,8 @@
 
 use super::super::SavedPayload;
 use super::{driver, schedule, Reader};
+#[cfg(native_stubs)]
+use super::{Frame, Origin, READERS};
 
 /// Whether a component still lists the driver behind `handle`.
 fn hosted(reader: &Reader, handle: u32) -> bool {
@@ -47,6 +49,129 @@ pub(in crate::saved_native_reader) fn close(reader: &mut Reader, handle: u32) {
     } else {
         retire(reader, handle);
     }
+}
+
+/// `SACS_StopAllAnimationImpl`: resets every driver the object's SACS
+/// component lists, closes their handles, empties the list and then stops
+/// all tracks of the object. A client that still holds one of the drivers
+/// has to acquire it again.
+///
+/// `-9` without the object and `-8` without an Animation component are the
+/// original's answers and refuse nothing.
+#[cfg(native_stubs)]
+pub(crate) fn stop_all_animation(guid: u64) -> i32 {
+    const ENTRY: &str = "SACS_StopAllAnimationImpl";
+    let mut frame = Frame::default();
+    let code = {
+        let Ok(mut readers) = READERS.lock() else {
+            return -9;
+        };
+        let Some(reader) = readers.active.as_mut() else {
+            return -9;
+        };
+        if reader.world.handle_for_guid(guid).is_none() {
+            return -9;
+        }
+        let drivers = reset_drivers(reader, guid, &mut frame);
+        let (code, check) = match reader.components.get_mut(&guid) {
+            Some(components) => match components.animation_mut() {
+                Some(tracks) => {
+                    tracks.stop_all();
+                    frame.changed.insert(guid);
+                    (0, "ok")
+                }
+                None => (-8, components.missing_animation()),
+            },
+            None => (-8, "no_components"),
+        };
+        if check == "no_components" {
+            let origin = Origin::detached("stop_all", 0, None);
+            let detail = format_args!("object={guid:016X} drivers={drivers} check={check}");
+            super::refuse(reader, ENTRY, &origin, detail);
+        } else if super::query_trace() {
+            eprintln!("SACS_STOP_ALL object={guid:016X} drivers={drivers} check={check}");
+        }
+        code
+    };
+    super::deliver(frame);
+    code
+}
+
+/// Whether the component still lists a restored driver. Its ordinal stays in
+/// `sacs_drivers` after it has left, and it may never have had a handle.
+#[cfg(native_stubs)]
+fn lists_restored(reader: &mut Reader, ordinal: usize) -> bool {
+    let open = reader
+        .object_handles
+        .iter()
+        .any(|(handle, &slot)| slot == ordinal && !reader.closed_drivers.contains(handle));
+    let Some(Some(SavedPayload::Driver(driver))) = reader.payloads.get_mut(ordinal) else {
+        return false;
+    };
+    driver.resume_restored();
+    open || !driver.is_idle()
+}
+
+/// Resets the drivers the component of the object lists and drops them. A
+/// released driver is listed while it has work to do. One that only waits
+/// for the end of its props has left; `retire_idle` finishes it.
+#[cfg(native_stubs)]
+fn reset_drivers(reader: &mut Reader, guid: u64, frame: &mut Frame) -> usize {
+    /// The state name that resets a driver.
+    const RESET: u32 = 0x6629_5bc8;
+    let saved = reader.sacs_drivers.get(&guid).cloned().unwrap_or_default();
+    let mut count = 0;
+    let mut dropped = Vec::new();
+    for index in saved {
+        let Ok(ordinal) = usize::try_from(index) else {
+            continue;
+        };
+        let listed = lists_restored(reader, ordinal);
+        // A closed handle outlives the list only while a prop is in use.
+        if listed || !reader.object_handles.values().any(|&slot| slot == ordinal) {
+            dropped.push(index);
+        }
+        if !listed {
+            continue;
+        }
+        if let Some(Some(SavedPayload::Driver(driver))) = reader.payloads.get_mut(ordinal) {
+            driver.request(0, RESET, 0, frame);
+            let origin = Origin::detached("stop_all", 0, Some(driver.graph_key()));
+            super::commit(reader, frame, &origin);
+            count += 1;
+        }
+    }
+    let mut handles: Vec<_> = reader
+        .runtime_driver_hosts
+        .iter()
+        .filter_map(|(&handle, &host)| (host == guid).then_some(handle))
+        .collect();
+    handles.sort_unstable();
+    let mut left = Vec::new();
+    for handle in handles {
+        if reader.closed_drivers.contains(&handle)
+            && driver(reader, handle).is_some_and(|driver| driver.is_idle())
+        {
+            left.push(handle);
+            continue;
+        }
+        let origin = Origin::new(reader, "stop_all", handle);
+        if let Some(driver) = driver(reader, handle) {
+            driver.request(0, RESET, 0, frame);
+            super::commit(reader, frame, &origin);
+            count += 1;
+        }
+    }
+    reader.sacs_drivers.insert(guid, dropped);
+    for handle in &left {
+        reader.runtime_driver_hosts.remove(handle);
+    }
+    super::super::release_sacs_drivers(reader, guid);
+    // The host still ends these if it is destroyed before their clips.
+    reader
+        .runtime_driver_hosts
+        .extend(left.into_iter().map(|handle| (handle, guid)));
+    count
 }
 
 /// Drops the closed drivers that have nothing left to do. Runs after every

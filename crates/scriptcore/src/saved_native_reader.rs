@@ -5417,14 +5417,8 @@ pub(crate) fn routing_blocker_check_2d(
     UNAVAILABLE
 }
 
-/// Reports a missing native object before looking for its animation controller.
-pub(crate) fn stop_all_animation(guid: u64) -> i32 {
-    if object_is_valid(guid) == 0 {
-        return -9;
-    }
-    record_unimplemented("SACS_StopAllAnimationImpl");
-    -8
-}
+#[cfg(native_stubs)]
+pub(crate) use sacs::release::stop_all_animation;
 
 fn unplaced_location(location: NativeLocation) -> bool {
     // The loader may set bit 1. Setting a direction adds bit 4 without
@@ -7886,7 +7880,6 @@ mod tests {
         assert_eq!(parent_id(guid), 0);
         assert_eq!(parent_id(guid + 1), 0);
         assert_eq!(parent_id(guid + 2), guid);
-        assert_eq!(stop_all_animation(0), -9);
         #[cfg(native_stubs)]
         for id in [0, guid + 1, guid] {
             assert_eq!(slot_obstruction(id, 0, true, [0, 0], 17, 0, false), 8);
