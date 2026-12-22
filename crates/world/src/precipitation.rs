@@ -102,10 +102,6 @@ impl Cells {
             ]
         })
     }
-
-    pub fn clear(&mut self) {
-        self.0 = Vec::new();
-    }
 }
 
 #[cfg(test)]

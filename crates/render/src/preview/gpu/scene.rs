@@ -595,19 +595,17 @@ impl SceneRenderer {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(rain) = rain {
-            let count = rain.places.len();
-            let falling = match falling.take().filter(|held| held.holds(count)) {
+            let falling = match falling.take().filter(|held| held.holds(rain)) {
                 Some(held) => falling.insert(held),
-                None => falling.insert(self.resources.precipitation(device, count)),
+                None => falling.insert(self.resources.precipitation(device, rain)),
             };
             falling.write(queue, camera, rain)?;
             let times = queries.as_ref();
             falling.encode_cover(
                 &self.resources.rain_pipelines,
                 &mut encoder,
-                rain.cover,
+                rain,
                 times.map(|queries| queries.writes(shadow_passes + 1)),
-                |pass| self.draw_trees(preview, pass, scene, camera.eye()),
             );
         } else {
             *falling = None;
@@ -865,57 +863,6 @@ impl SceneRenderer {
             "invalid terrain shadow map"
         );
         Ok(self.resources.terrain_shadow(device, frame.resolution))
-    }
-
-    /// Draws the trees round the camera as their shadows are drawn.
-    fn draw_trees(
-        &self,
-        preview: &PreviewRenderer,
-        pass: &mut RenderPass<'_>,
-        scene: &SceneBatches<'_>,
-        eye: [f32; 3],
-    ) {
-        let Some(objects) = &scene.objects else {
-            return;
-        };
-        let near = |tree: &Instance, radius: f32| {
-            let [x, y, z] = tree.transform_point([0.; 3]);
-            let radius = tree.transform_radius(radius);
-            let bounds = [
-                [x - radius, y - radius, z - radius],
-                [x + radius, y + radius, z + radius],
-            ];
-            tree.uses_billboard_frames() && super::PrecipitationDraw::covers(eye, bounds)
-        };
-        let mut batches = Vec::new();
-        for batch in objects.batches {
-            let range = batch.instances.start as usize..batch.instances.end as usize;
-            let trees = objects.transforms.get(range).unwrap_or_default();
-            // The sphere of a mesh is not centred on its foot.
-            let radius = batch.mesh.center.length() + batch.mesh.radius;
-            if trees.iter().any(|tree| near(tree, radius)) {
-                batches.push(InstanceBatch {
-                    mesh: batch.mesh,
-                    instances: batch.instances.clone(),
-                    opacity: batch.opacity,
-                });
-            }
-        }
-        if batches.is_empty() {
-            return;
-        }
-        draw_batches(
-            preview,
-            pass,
-            &SceneBatches {
-                surfaces: &[],
-                objects: Some(SceneInstances {
-                    batches: &batches,
-                    ..*objects
-                }),
-            },
-            BatchPass::Material(&self.resources.depth, None, None),
-        );
     }
 
     fn encode_terrain_shadow(

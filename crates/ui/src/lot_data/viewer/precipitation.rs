@@ -9,9 +9,12 @@ use oh_render::preview::{
 use oh_world::precipitation::{Cells, Precipitation};
 
 use super::{
-    super::objects::{ObjectImage, ObjectModel},
+    super::objects::{LotObjects, ObjectFrame, ObjectImage, ObjectModel},
     BuildingView, RoofVisibility, Structures,
 };
+
+/// Half the width of the sea in the cover, more than the map of it holds.
+const SEA_REACH: f32 = 64.;
 
 #[derive(Default)]
 pub(super) struct Rain(Option<Falling>);
@@ -22,6 +25,7 @@ struct Falling {
     cells: Cells,
     places: Vec<[f32; 3]>,
     parts: Vec<usize>,
+    sheets: Vec<[[f32; 3]; 3]>,
 }
 
 enum Model {
@@ -67,6 +71,7 @@ impl Rain {
                 cells: Cells::default(),
                 places: Vec::new(),
                 parts: Vec::new(),
+                sheets: Vec::new(),
             }),
         };
         if let Err(error) = falling.model.poll((device, queue), preview, assets) {
@@ -104,6 +109,30 @@ impl Rain {
         Ok(Some(mesh))
     }
 
+    /// Adds what is no building: trees, stairs, and the sea, for no drop shows
+    /// below its surface.
+    pub(super) fn cover_objects(
+        &mut self,
+        objects: &LotObjects,
+        frame: &ObjectFrame,
+        sea: Option<f32>,
+        eye: [f32; 3],
+    ) {
+        let Some(falling) = &mut self.0 else {
+            return;
+        };
+        falling.sheets.clear();
+        objects.rain_sheets(frame, eye, &mut falling.sheets);
+        if let Some(y) = sea {
+            let [low, high] = [-SEA_REACH, SEA_REACH];
+            let corners = [[low, low], [high, low], [high, high], [low, high]]
+                .map(|[x, z]| [eye[0] + x, y, eye[2] + z]);
+            falling
+                .sheets
+                .extend([[0, 1, 2], [0, 2, 3]].map(|side| side.map(|i| corners[i])));
+        }
+    }
+
     /// Visible parts of the building in the cover.
     pub(super) fn parts(&self) -> &[usize] {
         self.0.as_ref().map_or(&[], |falling| &falling.parts)
@@ -124,6 +153,7 @@ impl Rain {
             seconds: weather.seconds,
             thinning: weather.thinning(),
             cover,
+            sheets: &falling.sheets,
         })
     }
 

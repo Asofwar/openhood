@@ -1468,6 +1468,7 @@ fn prepare_open_lot(
     objects.set_wall_objects(on_wall);
     objects.set_saved_parents(object_appearance.parents.clone());
     objects.set_gates(geometry.gates.clone());
+    objects.set_stairs(object_appearance.stair_parts.keys().copied().collect());
     let minspec_shaders = installed_settings.is_some_and(TerrainLod::force_minspec_shaders);
     let mirror_mode = if minspec_shaders {
         MirrorMode::Exterior
@@ -3414,6 +3415,8 @@ impl OpenLot {
         let mut rain_cover = Vec::new();
         if falls {
             let building = self.rain.cover(camera.eye(), self.structures.as_ref())?;
+            self.rain
+                .cover_objects(&self.objects, &frame, around.sea, camera.eye());
             rain_cover.extend(building.map(|mesh| StaticBatch {
                 mesh,
                 parts: Some(self.rain.parts()),

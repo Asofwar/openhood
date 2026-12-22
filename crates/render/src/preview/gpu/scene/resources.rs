@@ -443,12 +443,16 @@ impl Resources {
         }
     }
 
-    pub fn precipitation(&self, device: &Device, places: usize) -> precipitation::Precipitation {
+    pub fn precipitation(
+        &self,
+        device: &Device,
+        rain: &precipitation::PrecipitationDraw<'_>,
+    ) -> precipitation::Precipitation {
         let size = precipitation::cover_texels();
         let texture = shadow_texture(device, "Rain cover depth map", size, 1);
         let layer = texture.create_view(&TextureViewDescriptor::default());
         let cover = shadow_view(device, &self.view_layout, layer);
-        precipitation::Precipitation::new(device, cover, places)
+        precipitation::Precipitation::new(device, cover, rain)
     }
 
     pub fn sky(&self, device: &Device) -> &SkyPass {

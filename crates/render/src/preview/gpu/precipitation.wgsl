@@ -55,7 +55,7 @@ fn rain_fragment(input: RainOutput) -> @location(0) vec4<f32> {
     return color;
 }
 
-// A building seen from above.
+// A building or a sheet seen from above.
 @vertex
 fn rain_cover_vertex(@location(0) position: vec3<f32>) -> @builtin(position) vec4<f32> {
     return view_projection * vec4(position, 1.0);

@@ -4,9 +4,9 @@
 use anyhow::Result;
 use oh_formats::rcol::{JetMaterial, JetVertex, Mesh, MeshPart, ParticleJet, PRECIPITATION_SHADER};
 use oh_render::preview::{
-    prepare_mesh, wgpu, CameraView, CascadeSettings, Instance, InstanceBatch, InstanceBuffer,
-    PixelLayout, PrecipitationDraw, PreparedTexture, PreviewRenderer, RenderTarget, SceneBatches,
-    SceneEffects, SceneInstances, SceneLight, SceneRenderer, StaticBatch,
+    prepare_mesh, wgpu, CameraView, CascadeSettings, PixelLayout, PrecipitationDraw,
+    PreparedTexture, PreviewRenderer, RenderTarget, SceneBatches, SceneEffects, SceneLight,
+    SceneRenderer, StaticBatch,
 };
 
 fn part(indices: std::ops::Range<usize>) -> MeshPart {
@@ -114,26 +114,14 @@ fn rain_falls_in_the_open_and_not_below_a_roof() -> Result<()> {
     if let Some(error) = pollster::block_on(validation.pop()) {
         anyhow::bail!("{error}");
     }
-    let stream = InstanceBuffer::new_with_billboards(&device, 1)?;
     let shot = |seconds,
                 thinning,
                 places: &[[f32; 3]],
                 cover: &[StaticBatch<'_>],
-                object: Option<Instance>| {
-        let transforms: Vec<_> = object.into_iter().collect();
-        let batches = [InstanceBatch {
-            mesh: &above,
-            instances: 0..1,
-            opacity: 1.,
-        }];
+                sheets: &[[[f32; 3]; 3]]| {
         let scene = SceneBatches {
             surfaces: &[],
-            objects: object.map(|_| SceneInstances {
-                buffer: &stream,
-                transforms: &transforms,
-                batches: &batches,
-                individual_draws: false,
-            }),
+            objects: None,
         };
         let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
         renderer.draw_with_effects(
@@ -154,6 +142,7 @@ fn rain_falls_in_the_open_and_not_below_a_roof() -> Result<()> {
                         seconds,
                         thinning,
                         cover,
+                        sheets,
                     }),
                     ..Default::default()
                 },
@@ -179,7 +168,7 @@ fn rain_falls_in_the_open_and_not_below_a_roof() -> Result<()> {
         anyhow::Ok(red)
     };
     let draw = |seconds, thinning, places: &[[f32; 3]], cover: &[StaticBatch<'_>]| {
-        shot(seconds, thinning, places, cover, None)
+        shot(seconds, thinning, places, cover, &[])
     };
     let roofed = |mesh| [StaticBatch { mesh, parts: None }];
     let here = [[0.; 3]];
@@ -188,12 +177,15 @@ fn rain_falls_in_the_open_and_not_below_a_roof() -> Result<()> {
     assert!(wet > dry + 50, "{wet} {dry}");
     assert_eq!(draw(0.25, 1., &here, &roofed(&above))?, dry);
     assert_eq!(draw(0.25, 1., &here, &roofed(&below))?, wet);
-    // The crown of a tree keeps the rain out. The same shape as an ordinary
-    // object does not.
-    let object = Instance::new([0.; 3], 1., 0.);
-    let tree = object.with_billboard_frames([0., 0., 1., 1.], [0., 0., 1., 1.], 0., 0.5);
-    assert_eq!(shot(0.25, 1., &here, &[], Some(object))?, wet);
-    assert_eq!(shot(0.25, 1., &here, &[], Some(tree))?, dry);
+    // A sheet covers what lies below it. One that stands upright has no area
+    // from above, so a tree needs the disc of its crown.
+    let sheet = |y| [[-2., y, -2.], [2., y, -2.], [0., y, 2.]];
+    let mut many = vec![sheet(-2.); 40];
+    assert_eq!(shot(0.25, 1., &here, &[], &many)?, wet);
+    many.push(sheet(2.));
+    assert_eq!(shot(0.25, 1., &here, &[], &many)?, dry);
+    let upright = [[-2., 3., 0.], [2., 3., 0.], [0., 2., 0.]];
+    assert_eq!(shot(0.25, 1., &here, &[], &[upright])?, wet);
     // At half density the births up to the twenty-fifth of fifty fall.
     for (birth, falls) in [
         (0., true),

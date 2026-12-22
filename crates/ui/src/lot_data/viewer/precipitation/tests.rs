@@ -111,15 +111,27 @@ impl Stage {
         Ok((status, timing))
     }
 
-    /// Draws until every model of the view has arrived.
+    /// Draws until the view is at rest: every model has arrived, a thread has
+    /// worked out the room light, and all faces of the reflections are drawn.
     fn settle(&mut self, pose: [[f32; 3]; 2], view: BuildingView) -> Result<()> {
         let start = Instant::now();
-        while !self.draw(pose, view)? || self.lot.rain.waits() {
+        while !self.draw(pose, view)? || !self.rests() {
             ensure!(start.elapsed().as_secs() < 180, "the lot did not load");
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         self.draw(pose, view)?;
         Ok(())
+    }
+
+    fn rests(&self) -> bool {
+        let lot = &self.lot;
+        !lot.rain.waits()
+            && (lot.lot_lighting.as_ref()).is_none_or(|light| light.settled())
+            && (lot.exterior_probe.as_ref()).is_none_or(|probe| {
+                probe.requested_at.is_some()
+                    && probe.capture.is_none()
+                    && !probe.target.is_pending()
+            })
     }
 
     fn picture(&self) -> Result<image::RgbaImage> {
@@ -219,6 +231,29 @@ fn rain_falls_round_a_saved_house_and_not_in_it() -> Result<()> {
         assert_eq!(changed(&dry, &stage.picture()?), 0);
         assert!(!stage.lot.rain.held(), "the model stays after the rain");
     }
+    // Straight down below the crown of a tree nothing falls, and beside it rain does.
+    let (_, _, tree, width) = (stage.lot.objects.trees().into_iter())
+        .filter(|(_, _, at, width)| {
+            *width > 3. && (0. ..stage.lot.lot_extent[0]).contains(&at.x) && at.z > 0.
+        })
+        .max_by(|a, b| a.3.total_cmp(&b.3))
+        .context("no tree on the lot")?;
+    eprintln!("tree at {tree}, {width} m wide");
+    for (name, aside, wet) in [
+        ("below-tree", 0.4, false),
+        ("beside-tree", width + 1., true),
+    ] {
+        let eye = tree + Vec3::new(aside, 1.7, 0.3);
+        let pose = [eye.to_array(), (eye - Vec3::new(0.02, 1., 0.)).to_array()];
+        stage.weather(0, 1., 3.);
+        stage.settle(pose, BuildingView::Exterior)?;
+        let dry = stage.picture()?;
+        stage.weather(1, 1., 3.);
+        stage.settle(pose, BuildingView::Exterior)?;
+        let rain = stage.picture()?;
+        save(&format!("{name}-rain"), &rain)?;
+        assert_eq!(changed(&dry, &rain) > 0, wet, "{name}");
+    }
     // From the hall below the roof, and from there into the open yard.
     let eye = [6., floor + 1.6, 13.];
     for (name, ahead, wet) in [("hall", 1., false), ("yard", -1.6, true)] {
@@ -257,6 +292,66 @@ fn cost_of_rain() -> Result<()> {
     ] {
         let pose = [eye, [x + 1., 2., z + 1.]];
         let view = BuildingView::Exterior;
+        // A real start: the model comes from the disk and goes to the GPU.
+        // The longest frame of a start holds the upload.
+        let mut starts = [Vec::new(), Vec::new()];
+        for start in 0..20 {
+            let wet = start % 2;
+            stage.weather(0, 0., 3.);
+            stage.settle(pose, view)?;
+            stage.weather(wet as u32, 1., 3.);
+            let mut longest = 0.0_f64;
+            for _ in 0..60 {
+                let begin = Instant::now();
+                stage.submit(pose, view, false)?;
+                longest = longest.max(begin.elapsed().as_secs_f64() * 1000.);
+                stage.device.poll(wgpu::PollType::wait_indefinitely())?;
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert_eq!(stage.lot.rain.held(), wet == 1);
+            ensure!(!stage.lot.rain.waits(), "the model came too late");
+            starts[wet].push(longest);
+        }
+        for (label, starts) in ["dry", "start of rain"].iter().zip(&mut starts) {
+            starts.sort_unstable_by(f64::total_cmp);
+            eprintln!(
+                "{name} longest frame, {label}: median {:.2}, worst {:.2} ms",
+                starts[starts.len() / 2],
+                starts[starts.len() - 1]
+            );
+        }
+        // Another lot shown in the rain has no model of its own yet, but the
+        // loaded files are at hand, so the whole upload falls into one frame.
+        let camera = LotCamera::facing(pose[0].into(), pose[1].into()).view(SIZE)?;
+        let mut uploads = Vec::new();
+        for _ in 0..40 {
+            stage.weather(1, 1., 3.);
+            stage.settle(pose, view)?;
+            stage.lot.release_rain();
+            let mut longest = 0.0_f64;
+            while !stage.lot.rain.held() || stage.lot.rain.waits() {
+                let begin = Instant::now();
+                stage.lot.rain.update(
+                    (&stage.device, &stage.queue),
+                    &stage.preview,
+                    &stage.lot.assets,
+                    &stage.lot.weather.state.environment.precipitation,
+                    &super::Surroundings {
+                        camera: &camera,
+                        ground: 0.,
+                        sea: None,
+                    },
+                )?;
+                longest = longest.max(begin.elapsed().as_secs_f64() * 1000.);
+            }
+            uploads.push(longest);
+        }
+        uploads.sort_unstable_by(f64::total_cmp);
+        eprintln!(
+            "{name} upload of the model: median {:.2}, worst {:.2} ms",
+            uploads[uploads.len() / 2],
+            uploads[uploads.len() - 1]
+        );
         stage.weather(1, 1., 3.);
         stage.settle(pose, view)?;
         let mut times: [[Vec<f64>; 4]; 2] = Default::default();

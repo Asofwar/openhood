@@ -16,6 +16,15 @@ pub(crate) struct VerticalBillboard {
 }
 
 impl VerticalBillboard {
+    #[cfg(test)]
+    pub(crate) fn of_bounds(bounds: [[f32; 3]; 2]) -> Self {
+        Self {
+            frames: vec![[[0.; 2]; 4]],
+            plant_type: speedtree::PlantType::Large,
+            bounds,
+        }
+    }
+
     /// Bounds of the tree at its authored orientation and instance scale.
     pub(crate) fn culling_bounds(&self, position: Vec3, yaw: f32, scale: f32) -> [[f32; 3]; 2] {
         let [min, max] = self.bounds.map(Vec3::from_array);

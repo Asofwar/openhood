@@ -17,6 +17,8 @@ const COVER_TEXELS: u32 = 1024;
 const COVER_REACH: f32 = 21.;
 /// How far above and below the camera a cover counts.
 const COVER_HEIGHT: f32 = 64.;
+/// Bytes of one triangle of a sheet, stored as a building stores it.
+const SHEET: usize = 3 * size_of::<super::Vertex>();
 
 /// Rain of one frame.
 #[derive(Clone, Copy)]
@@ -28,9 +30,10 @@ pub struct PrecipitationDraw<'a> {
     pub seconds: f32,
     /// How many times thinner the rain is than the model.
     pub thinning: f32,
-    /// Surfaces that keep the rain out, also those the view leaves out. The
-    /// trees of the scene are added to them, other objects are not.
+    /// Buildings that keep the rain out, also those the view leaves out.
     pub cover: &'a [super::StaticBatch<'a>],
+    /// Triangles that do the same for what is no building, in scene metres.
+    pub sheets: &'a [[[f32; 3]; 3]],
 }
 
 impl PrecipitationDraw<'_> {
@@ -54,6 +57,7 @@ pub(super) struct Pipelines {
 pub(super) struct Precipitation {
     cover: super::scene::ShadowView,
     places: Buffer,
+    sheets: Buffer,
 }
 
 /// Looks straight down on the surroundings of the camera. The view moves in
@@ -121,21 +125,33 @@ impl Pipelines {
 }
 
 impl Precipitation {
-    pub(super) fn new(device: &Device, cover: super::scene::ShadowView, places: usize) -> Self {
-        Self {
-            cover,
-            places: device.create_buffer(&BufferDescriptor {
-                label: Some("Rain cells"),
-                size: (places.next_power_of_two().max(16) * size_of::<particle_jet::Placement>())
-                    as u64,
+    pub(super) fn new(
+        device: &Device,
+        cover: super::scene::ShadowView,
+        rain: &PrecipitationDraw<'_>,
+    ) -> Self {
+        let buffer = |label, count: usize, size| {
+            device.create_buffer(&BufferDescriptor {
+                label: Some(label),
+                size: (count.next_power_of_two().max(16) * size) as u64,
                 usage: BufferUsages::VERTEX | BufferUsages::COPY_DST,
                 mapped_at_creation: false,
-            }),
+            })
+        };
+        Self {
+            cover,
+            places: buffer(
+                "Rain cells",
+                rain.places.len(),
+                size_of::<particle_jet::Placement>(),
+            ),
+            sheets: buffer("Rain sheets", rain.sheets.len(), SHEET),
         }
     }
 
-    pub(super) fn holds(&self, places: usize) -> bool {
-        self.places.size() >= (places * size_of::<particle_jet::Placement>()) as u64
+    pub(super) fn holds(&self, rain: &PrecipitationDraw<'_>) -> bool {
+        self.places.size() >= (rain.places.len() * size_of::<particle_jet::Placement>()) as u64
+            && self.sheets.size() >= (rain.sheets.len() * SHEET) as u64
     }
 
     pub(super) fn write(
@@ -160,6 +176,14 @@ impl Precipitation {
             })
             .collect();
         queue.write_buffer(&self.places, 0, bytemuck::cast_slice(&places));
+        let sheets: Vec<_> = (rain.sheets.iter().flatten())
+            .map(|&position| super::Vertex {
+                position,
+                normal: [0., 1., 0.],
+                uv: [0.; 2],
+            })
+            .collect();
+        queue.write_buffer(&self.sheets, 0, bytemuck::cast_slice(&sheets));
         let projection = cover_projection(camera.eye().into()).to_cols_array_2d();
         queue.write_buffer(&self.cover.matrix, 0, bytemuck::bytes_of(&projection));
         Ok(())
@@ -167,14 +191,13 @@ impl Precipitation {
 
     /// Draws the cover in few long ranges: recorded part by part, a house
     /// takes the processor several milliseconds. The ground is not a cover,
-    /// for it hides the drops below it by itself. `trees` adds the trees.
+    /// for it hides the drops below it by itself.
     pub(super) fn encode_cover(
         &self,
         pipelines: &Pipelines,
         encoder: &mut CommandEncoder,
-        cover: &[super::StaticBatch<'_>],
+        rain: &PrecipitationDraw<'_>,
         times: Option<RenderPassTimestampWrites<'_>>,
-        trees: impl FnOnce(&mut RenderPass<'_>),
     ) {
         let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
             label: Some("Rain cover"),
@@ -191,7 +214,7 @@ impl Precipitation {
         });
         pass.set_pipeline(&pipelines.above);
         pass.set_bind_group(0, &self.cover.bind, &[]);
-        for batch in cover {
+        for batch in rain.cover {
             pass.set_vertex_buffer(0, batch.mesh.vertex.slice(..));
             pass.set_index_buffer(batch.mesh.triangles.slice(..), IndexFormat::Uint32);
             let draws = &batch.mesh.draws;
@@ -203,7 +226,8 @@ impl Precipitation {
                 pass.draw_indexed(range, 0, 0..1);
             }
         }
-        trees(&mut pass);
+        pass.set_vertex_buffer(0, self.sheets.slice(..));
+        pass.draw(0..3 * rain.sheets.len() as u32, 0..1);
     }
 
     pub(super) fn draw(

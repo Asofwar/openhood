@@ -1,5 +1,6 @@
 use std::{
     collections::{btree_map::Entry, BTreeMap, BTreeSet},
+    f32::consts::TAU,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -12,7 +13,9 @@ use oh_assets::{
 };
 use oh_dbpf::Tgi;
 use oh_formats::{character_materials::Recipe, types};
-use oh_render::preview::{CameraView, Instance, MipLevels, PreparedTexture, ViewFrustum};
+use oh_render::preview::{
+    CameraView, Instance, MipLevels, PrecipitationDraw, PreparedTexture, ViewFrustum,
+};
 use oh_vfs::Vfs;
 use oh_world::lot::LotSpec;
 use oh_world::lot_detail::{ModelNode, PrimaryModel};
@@ -41,6 +44,9 @@ pub use materials::{ObjectMaterial, ObjectOverlay};
 pub use media::{LiveMedia, MediaCommand};
 pub(super) use tree_fade::TreeFading;
 pub(super) use wall_objects::{place_line, Behind, Contact, Stand, WallObjects};
+
+/// Corners of the disc that stands for the crown of a tree in the rain.
+const CROWN_CORNERS: usize = 16;
 
 pub(super) struct ObjectModel {
     pub(super) lods: Vec<ColorLod>,
@@ -498,6 +504,8 @@ pub struct LotObjects {
     hidden_doors: BTreeSet<u32>,
     /// Placement IDs of fence models that a gate stands in place of.
     gates: BTreeSet<u32>,
+    /// Placement IDs of the pieces of modular stairs.
+    stairs: BTreeSet<u32>,
     lowered_walls: Option<LoweredWalls>,
     focus_visible: bool,
     lot_visible: [bool; 2],
@@ -548,6 +556,7 @@ impl LotObjects {
             build_mode: false,
             hidden_doors: BTreeSet::new(),
             gates: BTreeSet::new(),
+            stairs: BTreeSet::new(),
             lowered_walls: None,
             focus_visible: true,
             lot_visible: [true; 2],
@@ -878,6 +887,65 @@ impl LotObjects {
 
     pub(super) fn set_gates(&mut self, ids: BTreeSet<u32>) {
         self.gates = ids;
+    }
+
+    pub(super) fn set_stairs(&mut self, ids: BTreeSet<u32>) {
+        self.stairs = ids;
+    }
+
+    /// Adds a level sheet for every tree crown and stair piece near the
+    /// camera: the objects that keep rain out. A drawn tree is one upright
+    /// rectangle, which covers nothing, so its crown is a disc over its box.
+    pub(super) fn rain_sheets(
+        &self,
+        frame: &ObjectFrame,
+        eye: [f32; 3],
+        sheets: &mut Vec<[[f32; 3]; 3]>,
+    ) {
+        let mut fan = |corners: &[[f32; 3]]| {
+            let [low, high] = [f32::min, f32::max].map(|pick| {
+                (corners.iter().copied())
+                    .reduce(|a, b| std::array::from_fn(|axis| pick(a[axis], b[axis])))
+                    .unwrap_or(eye)
+            });
+            if PrecipitationDraw::covers(eye, [low, high]) {
+                let pairs = corners[1..].windows(2);
+                sheets.extend(pairs.map(|pair| [corners[0], pair[0], pair[1]]));
+            }
+        };
+        for placement in &self.placements {
+            if self.materials.suppressed(placement.native_id) {
+                continue;
+            }
+            let Some(model) = frame.models.get(&placement.key) else {
+                continue;
+            };
+            if let CullVolume::Bounds([low, high]) = CullVolume::of(placement, model) {
+                let [x, z] = [0, 2].map(|axis| [low[axis], high[axis]]);
+                fan(&std::array::from_fn::<_, CROWN_CORNERS, _>(|corner| {
+                    let (sin, cos) = (corner as f32 / CROWN_CORNERS as f32 * TAU).sin_cos();
+                    let at = |[low, high]: [f32; 2], side| (low + high + side * (high - low)) / 2.;
+                    [at(x, cos), high[1], at(z, sin)]
+                }));
+            } else if self.stairs.contains(&placement.id) {
+                let mut points = (model.lods.iter().take(1))
+                    .flat_map(|lod| &lod.mesh.vertices)
+                    .map(|vertex| Vec3::from_array(vertex.position));
+                let Some(first) = points.next() else {
+                    continue;
+                };
+                let (low, high) = points.fold((first, first), |(low, high), at| {
+                    (low.min(at), high.max(at))
+                });
+                let corners = [
+                    [low.x, low.z],
+                    [high.x, low.z],
+                    [high.x, high.z],
+                    [low.x, high.z],
+                ];
+                fan(&corners.map(|[x, z]| placement.transform.transform_point([x, high.y, z])));
+            }
+        }
     }
 
     pub(super) fn set_hidden_doors(&mut self, ids: BTreeSet<u32>) {
@@ -2002,6 +2070,76 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(1));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn crowns_and_stairs_cover_the_rain_but_other_objects_do_not() -> Result<()> {
+        use crate::lot_data::{demo, installed::vegetation::VerticalBillboard};
+        let tree = |key: Tgi| key.instance == 0x7777;
+        let mut server = AssetServer::new(Vfs::new(Vec::new())?, 1, 8 * 1024 * 1024)?;
+        server.register(move |_, key| {
+            let mut lods = demo::model(if tree(key) {
+                demo::courtyard().objects[0].model.0
+            } else {
+                key
+            })?
+            .context("demo model")?;
+            lods.truncate(1);
+            // An upright rectangle, three metres wide and five high.
+            let bounds = [[-1., 0., -1.], [2., 5., 1.]];
+            lods[0].vertical_billboard = tree(key).then(|| VerticalBillboard::of_bounds(bounds));
+            Ok(LoadedAsset::new(ObjectModel { lods, radius: 5. }, 1))
+        })?;
+        let mut lot = demo::courtyard();
+        lot.objects.truncate(1);
+        let mut object = lot.objects[0].clone();
+        (object.position, object.yaw, object.scale) = ([6., 0.5, 7.], 0., 1.);
+        let mut plant = object.clone();
+        plant.id += 1;
+        plant.model.0.instance = 0x7777;
+        plant.position = [20., 1., 7.];
+        lot.objects = vec![object, plant];
+        let mut objects = LotObjects::new(&lot, 32.)?;
+        let eye = [12., 2., 7.];
+        let camera = CameraView::look_at(eye, [12., 2., 6.], 1., [0.1, 40.])?;
+        let start = Instant::now();
+        let mut frame = objects.update(&server, &camera);
+        while frame.models.len() < 2 {
+            ensure!(start.elapsed() < Duration::from_secs(5), "no models");
+            std::thread::sleep(Duration::from_millis(1));
+            frame = objects.update(&server, &camera);
+        }
+        let area = |[a, b, c]: [[f32; 3]; 3]| {
+            ((b[0] - a[0]) * (c[2] - a[2]) - (c[0] - a[0]) * (b[2] - a[2])).abs() / 2.
+        };
+        let mut crown = Vec::new();
+        objects.rain_sheets(&frame, eye, &mut crown);
+        let top = objects.placements[1].position.y + 5.;
+        // The view does not hold the tree, and it covers all the same.
+        assert_eq!(crown.len(), CROWN_CORNERS - 2);
+        assert!(crown.iter().flatten().all(|corner| corner[1] == top));
+        let ellipse = TAU / 2. * 1.5 * 1.;
+        let covered: f32 = crown.iter().copied().map(area).sum();
+        assert!((0.95..1.).contains(&(covered / ellipse)), "{covered}");
+        let [low, high] = [f32::min, f32::max].map(|pick| {
+            (crown.iter().flatten().map(|corner| corner[0]))
+                .reduce(pick)
+                .unwrap()
+        });
+        assert_eq!([low, high], [19., 22.]);
+        let mut far = Vec::new();
+        objects.rain_sheets(&frame, [120., 2., 7.], &mut far);
+        assert!(far.is_empty());
+        // The same object as a piece of stairs is a level sheet over its box.
+        objects.set_stairs(BTreeSet::from([lot.objects[0].id]));
+        let mut sheets = Vec::new();
+        objects.rain_sheets(&frame, eye, &mut sheets);
+        assert_eq!(sheets.len(), crown.len() + 2);
+        let step = &sheets[..2];
+        assert!(step.iter().copied().map(area).all(|area| area > 0.));
+        let top = step[0][0][1];
+        assert!(top > 0.5 && step.iter().flatten().all(|corner| corner[1] == top));
         Ok(())
     }
 
