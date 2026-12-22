@@ -50,6 +50,43 @@ pub extern "system" fn oh_object_create_enable(
     )
 }
 
+/// Callbacks bind once per process, so the tests share a pair that asks the
+/// test of the moment. Without one it fails like a missing callback.
+#[cfg(test)]
+pub(crate) mod test_proxies {
+    use super::{oh_object_create_enable, CreateProxy, RemoveProxy};
+    use std::sync::{Mutex, PoisonError};
+
+    static CURRENT: Mutex<Option<(CreateProxy, RemoveProxy)>> = Mutex::new(None);
+
+    pub(crate) struct Bound(());
+
+    impl Drop for Bound {
+        fn drop(&mut self) {
+            *CURRENT.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        }
+    }
+
+    /// The caller holds the lock of the test world.
+    pub(crate) fn bind(create: CreateProxy, remove: RemoveProxy) -> Bound {
+        oh_object_create_enable(Some(forward_create), Some(forward_remove));
+        *CURRENT.lock().unwrap_or_else(PoisonError::into_inner) = Some((create, remove));
+        Bound(())
+    }
+
+    fn current() -> Option<(CreateProxy, RemoveProxy)> {
+        *CURRENT.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    extern "system" fn forward_create(guid: u64, overrides: *const u8, length: usize) -> i32 {
+        current().map_or(0, |(create, _)| create(guid, overrides, length))
+    }
+
+    extern "system" fn forward_remove(guid: u64) -> i32 {
+        current().map_or(0, |(_, remove)| remove(guid))
+    }
+}
+
 /// Opens the indexed catalog prototype and creates its original script proxy.
 ///
 /// # Safety

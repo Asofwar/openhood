@@ -217,6 +217,32 @@ fn a_bulldozed_lot_updates_the_room_of_what_stays() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Removing a proxy enters the scripts, and they already see the new lot.
+#[test]
+fn a_bulldozed_lot_shows_only_its_ground_to_the_handlers() -> anyhow::Result<()> {
+    use crate::{display_levels, object_factory::test_proxies, saved_native_reader::display_level};
+    static HIGHEST: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+    extern "system" fn create(_: u64, _: *const u8, _: usize) -> i32 {
+        0
+    }
+    extern "system" fn remove(_: u64) -> i32 {
+        let info = display_level::display_level_info(LOT);
+        let highest = i32::from_le_bytes(info[8..12].try_into().unwrap());
+        HIGHEST.lock().unwrap().push(highest);
+        1
+    }
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let _mounted = mount([object(1, None)])?;
+    let _world = mount_saved_world(package_with_room(3)?, None, None)?;
+    with(|reader| reader.pending_adds_started = true);
+    let _proxies = test_proxies::bind(create, remove);
+    let storeys = display_levels::DisplayLevels::loaded(1, [0, 1], false);
+    display_levels::with_lot(LOT, || Some(storeys), |levels| *levels = storeys);
+    rooms::demolition::bulldoze(LOT, false, false);
+    assert_eq!(*HIGHEST.lock().unwrap(), [0]);
+    Ok(())
+}
+
 #[test]
 fn a_destroyed_object_names_the_lot_it_leaves() -> anyhow::Result<()> {
     let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);

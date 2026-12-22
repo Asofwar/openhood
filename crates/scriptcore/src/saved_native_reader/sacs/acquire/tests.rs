@@ -145,10 +145,7 @@ fn installed_catalog_toy_can_enter_its_pose_during_script_construction() -> Resu
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let world = mount()?;
     assert_eq!(resources::oh_xml_enable(Some(unused_parser)), 1);
-    assert_eq!(
-        object_factory::oh_object_create_enable(Some(create), Some(remove)),
-        1
-    );
+    let _proxies = object_factory::test_proxies::bind(create, remove);
     let instance = resources::guid_by_name(Some("TeddyBear"));
     assert_ne!(instance, 0);
     let args = 0u32.to_le_bytes();

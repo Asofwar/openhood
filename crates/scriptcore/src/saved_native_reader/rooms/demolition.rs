@@ -222,6 +222,11 @@ pub(crate) fn bulldoze(id: u64, allow_destruction: bool, finish: bool) {
             }
             Ok(Some(false))
         });
+        if cleared.is_some() {
+            // Before the scripts run again: they may show another level.
+            let ground = crate::display_levels::DisplayLevels::loaded(0, [0, 0], false);
+            crate::display_levels::with_lot(id, || Some(ground), |state| *state = ground);
+        }
         objects::notify(&proxies, &announced);
         cleared
     });
@@ -231,14 +236,8 @@ pub(crate) fn bulldoze(id: u64, allow_destruction: bool, finish: bool) {
                 super::record_unimplemented(ENTRY);
             }
         }
-        Some(false) => {
-            let ground = crate::display_levels::DisplayLevels::loaded(0, [0, 0], false);
-            crate::display_levels::with_lot(id, || Some(ground), |state| *state = ground);
-            if finish {
-                lot_state::modes::refresh_entrance();
-            }
-        }
-        None => {}
+        Some(false) if finish => lot_state::modes::refresh_entrance(),
+        _ => {}
     }
 }
 
