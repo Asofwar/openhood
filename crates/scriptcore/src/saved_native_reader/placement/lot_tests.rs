@@ -400,56 +400,85 @@ fn request() -> mounted::Request {
 #[test]
 fn range_records_follow_each_change_of_an_object() {
     use crate::saved_native_reader::{
-        destroy_saved, detach_from_parent, motion::set_object_rotation,
-        query_speed::assert_range_follows, range_query_candidates, set_object_hidden,
-        set_object_position, tool_edit, QueryKind, Reader,
+        destroy_saved, detach_from_parent,
+        motion::set_object_rotation,
+        query_speed::{assert_range_follows, range_order},
+        range_query_candidates, set_human_spatial, set_object_hidden, set_object_position,
+        set_spatial_shape,
+        sight::bridge::remember_bounds,
+        tool_edit, QueryKind, Reader, SavedSpatialShape,
     };
-    with_lot(|_| {
+    use oh_formats::species_definitions::SpeciesBox;
+    use oh_world::native_objects::appearance::Appearance;
+    let model = |instance| Tgi {
+        type_id: types::VPXY,
+        group: 0,
+        instance,
+    };
+    let scene = Scene {
+        physics: true,
+        furniture_body: true,
+        ..Scene::default()
+    };
+    with_lot_scene([0., 5., 0., 0.], false, &scene, |_| {
         let edit = |change: &dyn Fn(&mut Reader)| {
             change(READERS.lock().unwrap().active.as_mut().unwrap());
         };
+        remember_bounds(model(0x7117), [[0., 0., 0.], [1., 1., 3.]]);
+        remember_bounds(model(0x7118), [[0., 0., 0.], [2., 2., 2.]]);
         edit(&|reader| {
             reader.pending_adds_started = true;
             reader.lot_ids.insert(LOT);
+            for guid in [7, 8, 9] {
+                let appearance = Appearance::from_catalog(true, true);
+                reader.world.restore_appearance(guid, appearance);
+            }
+            let first = model(0x7117);
+            reader.world.set_model_source(8, first, Some(first));
         });
+        assert_eq!([set_human_spatial(7), set_human_spatial(9)], [1; 2]);
         assert!(range_query_candidates([0.; 3], 5., QueryKind::Collect).is_some());
-        assert_range_follows("untouched", true);
-        set_object_position(9, [9., 5., 6.]);
-        assert_range_follows("moved", true);
-        set_object_rotation(9, 0.75);
-        assert_range_follows("turned", true);
-        assert_eq!(crate::slots::attach_to_slot(8, 9, 45, 0, 0), 0);
-        assert_range_follows("attached", true);
-        set_object_position(9, [11., 5., 6.]);
-        assert_range_follows("moved with an attached object", true);
-        set_object_hidden(9, u32::MAX);
-        assert_range_follows("hidden with an attached object", true);
-        set_object_hidden(9, 0);
-        assert_range_follows("shown", true);
-        edit(&|reader| reader.world.invalidate_resting_attachment_bones(9));
-        assert_range_follows("another rig", true);
-        assert_eq!(detach_from_parent(8), 1);
-        assert_range_follows("detached", true);
-        edit(&|reader| {
-            let key = Tgi {
-                type_id: types::VPXY,
-                group: 0,
-                instance: 0,
-            };
-            reader.world.set_model_source(8, key, Some(key));
-        });
-        assert_range_follows("another model", true);
-        edit(&|reader| reader.world.advance_material_blends(0.1));
-        assert_range_follows("drawing only", true);
+        assert_eq!(range_order(), [7, 8, 9]);
+        assert_range_follows("untouched", true, &[]);
+        // An undo puts the object back where it was in the order.
         let suspended = tool_edit::suspend(8);
-        assert_range_follows("taken out by an edit", true);
+        assert_range_follows("taken out by an edit", true, &[8]);
+        assert_eq!(range_order(), [7, 9]);
         tool_edit::restore_suspended(suspended);
-        assert_range_follows("undone", true);
+        assert_range_follows("undone", true, &[8]);
+        assert_eq!(range_order(), [7, 8, 9]);
+        set_object_rotation(8, 0.75);
+        assert_range_follows("turned", true, &[8]);
+        set_object_position(9, [9., 5., 6.]);
+        assert_range_follows("moved", true, &[9]);
+        assert_eq!(crate::slots::attach_to_slot(8, 9, 45, 0, 0), 0);
+        assert_range_follows("attached", true, &[8]);
+        set_object_position(9, [11., 5., 6.]);
+        assert_range_follows("moved with an attached object", true, &[8, 9]);
+        set_object_hidden(9, u32::MAX);
+        assert_range_follows("hidden", true, &[9]);
+        set_object_hidden(9, 0);
+        assert_range_follows("shown", true, &[9]);
+        let species = SavedSpatialShape::Species(SpeciesBox {
+            centre: [0., 0.4, 0.],
+            half: [0.2, 0.4, 0.6],
+        });
+        assert_eq!(set_spatial_shape(9, species), 1);
+        assert_range_follows("another body", true, &[9]);
+        edit(&|reader| {
+            let second = model(0x7118);
+            reader.world.set_model_source(8, second, Some(second));
+        });
+        assert_range_follows("another model", true, &[8]);
+        assert_eq!(detach_from_parent(8), 1);
+        assert_range_follows("detached in place", true, &[]);
+        edit(&|reader| reader.world.advance_material_blends(0.1));
+        assert_range_follows("drawing only", true, &[]);
         // A change that names no object, such as an edit of a lot.
         edit(&|reader| reader.query_revision += 1);
-        assert_range_follows("unnamed", false);
+        assert_range_follows("unnamed", false, &[]);
         assert!(destroy_saved(8).unwrap().is_some());
-        assert_range_follows("destroyed", true);
+        assert_range_follows("destroyed", true, &[8]);
     });
 }
 
@@ -479,6 +508,8 @@ struct Scene<'a> {
     replaced: Vec<(Tgi, Vec<u8>)>,
     /// The Sims have a Physics component.
     physics: bool,
+    /// The furniture has a script, a Model and a Physics component.
+    furniture_body: bool,
     /// The furniture has a saved routing shape on floor 0: an area on tile
     /// (1, 0) and the step of a stair on tile (0, 0).
     generated: bool,
@@ -500,6 +531,7 @@ impl Default for Scene<'_> {
             cover: None,
             replaced: Vec::new(),
             physics: false,
+            furniture_body: false,
             generated: false,
             unshaped: false,
             basement: false,
@@ -576,10 +608,13 @@ fn with_lot_scene(frame: [f32; 4], houseboat: bool, scene: &Scene, run: impl FnO
         group: LOT,
         spatial: NativeSpatialComponents {
             footprint: true,
+            model: scene.furniture_body,
+            query_visible: scene.furniture_body,
+            physics_visible_for_los: scene.furniture_body.then_some(true),
             ..Default::default()
         },
         catalog: None,
-        managed_record: None,
+        managed_record: scene.furniture_body.then_some(1),
         location: Some(NativeLocation {
             flags: 0,
             x: 1.,

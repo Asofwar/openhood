@@ -7053,6 +7053,10 @@ fn range_query_candidates(
     radius: f32,
     kind: QueryKind,
 ) -> Option<QueryCandidates> {
+    let entry = match kind {
+        QueryKind::Collect => "Query_GetObjectsInRange",
+        QueryKind::Count => "Query_CountObjectsInRange",
+    };
     if radius < 0.0 {
         return None;
     }
@@ -7065,10 +7069,6 @@ fn range_query_candidates(
         || center.into_iter().any(f32::is_nan)
         || (infinite && !(radius * radius).is_finite())
     {
-        let entry = match kind {
-            QueryKind::Collect => "Query_GetObjectsInRange",
-            QueryKind::Count => "Query_CountObjectsInRange",
-        };
         // How the index walks such a query circle is not known yet.
         if std::env::var_os("OPENHOOD_QUERY_TRACE").is_some() {
             eprintln!(
@@ -7086,7 +7086,9 @@ fn range_query_candidates(
                 let mut reference = candidates.clone();
                 range_candidates_reference(reader, center, radius, &mut reference);
                 range_candidates_cached(reader, center, radius, candidates);
-                check_cached("range query", candidates, reference);
+                check_cached(candidates, reference, || {
+                    format!("{entry} center={center:?} radius={radius}")
+                });
             }
         }
         if std::env::var_os("OPENHOOD_QUERY_TRACE").is_some() {
@@ -7230,18 +7232,42 @@ fn query_cache_mode() -> QueryCacheMode {
 }
 
 /// Keeps the reference answer when the cached one differs, and says so.
+/// `call` names the query and its place.
 #[cfg(native_stubs)]
-fn check_cached(what: &str, cached: &mut QueryCandidates, reference: QueryCandidates) {
-    if cached.confirmed != reference.confirmed || cached.uncertain != reference.uncertain {
-        eprintln!(
-            "query cache mismatch in {what}: cached {} confirmed / {} uncertain, reference {} / {}",
-            cached.confirmed.len(),
-            cached.uncertain.len(),
-            reference.confirmed.len(),
-            reference.uncertain.len(),
-        );
+fn check_cached(
+    cached: &mut QueryCandidates,
+    reference: QueryCandidates,
+    call: impl FnOnce() -> String,
+) {
+    if let Some(difference) = cache_difference(cached, &reference) {
+        eprintln!("query cache mismatch in {}: {difference}", call());
         *cached = reference;
     }
+}
+
+/// The first object that differs between two answers, and their sizes.
+#[cfg(native_stubs)]
+fn cache_difference(cached: &QueryCandidates, reference: &QueryCandidates) -> Option<String> {
+    let lists = [
+        ("confirmed", &cached.confirmed, &reference.confirmed),
+        ("uncertain", &cached.uncertain, &reference.uncertain),
+    ];
+    let (list, at, [kept, fresh]) = lists.into_iter().find_map(|(name, kept, fresh)| {
+        (0..kept.len().max(fresh.len()))
+            .map(|at| (name, at, [kept.get(at), fresh.get(at)]))
+            .find(|(_, _, [kept, fresh])| kept != fresh)
+    })?;
+    let object =
+        |guid: Option<&u64>| guid.map_or_else(|| "none".to_owned(), |guid| format!("{guid:016X}"));
+    Some(format!(
+        "first={list}[{at}] cached={} reference={}, cached {} confirmed / {} uncertain, reference {} / {}",
+        object(kept),
+        object(fresh),
+        cached.confirmed.len(),
+        cached.uncertain.len(),
+        reference.confirmed.len(),
+        reference.uncertain.len(),
+    ))
 }
 
 /// Derived query data of the active reader, valid for one pair of world
