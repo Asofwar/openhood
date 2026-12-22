@@ -154,14 +154,16 @@ pub(super) fn driver_state(device: &wgpu::Device) -> String {
 /// GPU bytes for the objects of one lot. The main view of a full lot and its
 /// reflection do not fit into the base budget together, and then each capture
 /// uploads models again. A card with little memory keeps the base.
-pub(super) fn object_budget(adapter: &wgpu::Adapter) -> u64 {
-    object_budget_for(adapter.get_info().device_type, own_memory(adapter))
+/// So does one that was `lost` before, perhaps for want of memory.
+pub(super) fn object_budget(adapter: &wgpu::Adapter, lost: bool) -> u64 {
+    object_budget_for(adapter.get_info().device_type, own_memory(adapter), lost)
 }
 
-fn object_budget_for(kind: wgpu::DeviceType, own_memory: Option<u64>) -> u64 {
+fn object_budget_for(kind: wgpu::DeviceType, own_memory: Option<u64>, lost: bool) -> u64 {
     /// The object budget is a small part of such a card even with several lots open.
     const ENOUGH: u64 = 4 << 30;
-    let large = kind == wgpu::DeviceType::DiscreteGpu
+    let large = !lost
+        && kind == wgpu::DeviceType::DiscreteGpu
         && own_memory.is_some_and(|bytes| bytes >= ENOUGH - ENOUGH / 16);
     if large {
         320 << 20
@@ -332,7 +334,11 @@ mod tests {
     #[test]
     fn only_a_card_with_memory_of_its_own_gets_the_larger_object_budget() {
         use wgpu::DeviceType::{Cpu, DiscreteGpu, IntegratedGpu, VirtualGpu};
-        let mib = |kind, gib: Option<u64>| object_budget_for(kind, gib.map(|g| g << 30)) >> 20;
+        let budget = |kind, gib: Option<u64>, lost| {
+            object_budget_for(kind, gib.map(|g| g << 30), lost) >> 20
+        };
+        assert_eq!(budget(DiscreteGpu, Some(24), true), 256);
+        let mib = |kind, gib| budget(kind, gib, false);
         assert_eq!(mib(DiscreteGpu, Some(4)), 320);
         assert_eq!(mib(DiscreteGpu, Some(24)), 320);
         assert_eq!(mib(DiscreteGpu, Some(3)), 256);
@@ -357,7 +363,7 @@ mod tests {
                     "{backends:?} {:?}: {} MiB of its own, objects {} MiB",
                     adapter.get_info().device_type,
                     memory.map_or(0, |bytes| bytes >> 20),
-                    object_budget(&adapter) >> 20
+                    object_budget(&adapter, false) >> 20
                 );
                 assert!(memory.is_some());
             }

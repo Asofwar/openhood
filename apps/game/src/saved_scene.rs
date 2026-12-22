@@ -1610,6 +1610,7 @@ impl Rebuild for SavedSceneRenderer {
         self.retry = old.retry;
         self.last_answer = old.last_answer;
         self.devices = old.devices + 1;
+        self.object_budget = device::object_budget(&self.adapter, true);
         self.live_shadows = old.live_shadows;
         self.active_lot_high_lod = old.active_lot_high_lod;
         self.frames = old.frames;
@@ -1639,7 +1640,7 @@ impl SavedSceneRenderer {
         }))
         .context("open the renderer's GPU device")?;
         let loss = device::DeviceLoss::watch(&device, &adapter.get_info());
-        let object_budget = device::object_budget(&adapter);
+        let object_budget = device::object_budget(&adapter, false);
         let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let preview = Arc::new(PreviewRenderer::new(&device, &queue));
         let renderer = SceneRenderer::new(&device, &preview, CascadeSettings::default())?;

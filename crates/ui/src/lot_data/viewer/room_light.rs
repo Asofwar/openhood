@@ -6,9 +6,13 @@
 use std::ops::{Deref, DerefMut};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};
 use oh_world::lot_lighting_job::LotLightingJob;
+
+/// The pause after a thread that did not start: every attempt copies the light.
+const RETRY: Duration = Duration::from_secs(1);
 
 type Solve = Box<dyn FnOnce() + Send>;
 
@@ -16,8 +20,8 @@ pub(super) struct RoomLight {
     /// The light on screen, with the changes that are still to be solved.
     shown: LotLightingJob,
     solving: Option<(Receiver<LotLightingJob>, JoinHandle<()>)>,
-    /// Whether the last thread did not start, which is told once.
-    refused: bool,
+    /// When the last thread did not start, which is told once.
+    refused: Option<Instant>,
 }
 
 impl Deref for RoomLight {
@@ -38,7 +42,7 @@ impl RoomLight {
         Self {
             shown,
             solving: None,
-            refused: false,
+            refused: None,
         }
     }
 
@@ -75,6 +79,9 @@ impl RoomLight {
         if self.shown.settled() {
             return Ok(());
         }
+        if self.refused.is_some_and(|at| at.elapsed() < RETRY) {
+            return Ok(());
+        }
         let mut job = self.shown.clone();
         let (sender, solving) = mpsc::channel();
         let started = start(Box::new(move || {
@@ -87,17 +94,17 @@ impl RoomLight {
             let _ = sender.send(job);
         }));
         // The system may be short of threads for a moment: the light stays as
-        // it is, and the next frame tries again.
+        // it is, and a later frame tries again.
         match started {
             Ok(thread) => {
                 self.solving = Some((solving, thread));
-                self.refused = false;
+                self.refused = None;
             }
-            Err(error) if !self.refused => {
-                eprintln!("Room light waits for a thread: {error}");
-                self.refused = true;
+            Err(error) => {
+                if self.refused.replace(Instant::now()).is_none() {
+                    eprintln!("Room light waits for a thread: {error}");
+                }
             }
-            Err(_) => {}
         }
         Ok(())
     }
@@ -169,13 +176,19 @@ mod tests {
         shown(&mut light);
         let old = light.room_ambient(0, 3);
         light.set_dark_lot(true);
-        for _ in 0..2 {
+        let mut tries = 0;
+        for _ in 0..5 {
             light
-                .advance_with(true, |_| Err(std::io::ErrorKind::WouldBlock.into()))
+                .advance_with(true, |_| {
+                    tries += 1;
+                    Err(std::io::ErrorKind::WouldBlock.into())
+                })
                 .unwrap();
             assert_eq!(light.room_ambient(0, 3), old);
             assert!(!light.settled());
         }
+        assert_eq!(tries, 1, "every attempt copies the light");
+        light.refused = Instant::now().checked_sub(RETRY);
         assert_ne!(shown(&mut light).last().unwrap().1, old);
     }
 

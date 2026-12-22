@@ -2,6 +2,7 @@ use std::sync::{
     mpsc::{self, Receiver, TryRecvError},
     Arc,
 };
+use std::time::{Duration, Instant};
 
 use anyhow::{ensure, Context, Result};
 use glam::Vec3;
@@ -22,7 +23,7 @@ const FACE_COUNT: usize = 6;
 const CAMERA_BYTES: u64 = 64;
 const CLEAR_CHANNEL: f64 = 32.0 / 255.0;
 /// The filter takes about 3 ms, and a fade changes it with every frame.
-const REFILTER_POLLS: u8 = 15;
+const REFILTER_EVERY: Duration = Duration::from_millis(250);
 const DIFFUSE_SWAP_BYTES: u64 = 2 * 4 * FACE_COUNT as u64 * 32 * 32;
 
 struct Face {
@@ -64,8 +65,21 @@ pub struct SceneProbe {
     diffuse_filter: [f32; 2],
     /// The unfiltered faces of the last capture.
     captured: Option<[Vec<[u8; 4]>; FACE_COUNT]>,
-    /// Polls until the last capture gets the changed filter, or zero.
-    refilter: u8,
+    refilter: Refilter,
+}
+
+/// When the last capture gets a changed filter.
+#[derive(Default)]
+struct Refilter(Option<Instant>);
+
+impl Refilter {
+    fn changed(&mut self, now: Instant) {
+        self.0.get_or_insert(now + REFILTER_EVERY);
+    }
+
+    fn take_due(&mut self, now: Instant) -> bool {
+        self.0.take_if(|due| *due <= now).is_some()
+    }
 }
 
 impl SceneProbe {
@@ -153,7 +167,7 @@ impl SceneProbe {
             raw_capture_color: false,
             diffuse_filter: diffuse_probe::STOCK_FILTER,
             captured: None,
-            refilter: 0,
+            refilter: Refilter::default(),
         })
     }
 
@@ -233,8 +247,8 @@ impl SceneProbe {
                 *component = value;
             }
         }
-        if self.diffuse_filter != next && self.refilter == 0 {
-            self.refilter = REFILTER_POLLS;
+        if self.diffuse_filter != next {
+            self.refilter.changed(Instant::now());
         }
         self.diffuse_filter = next;
     }
@@ -308,9 +322,7 @@ impl SceneProbe {
         (device, queue): (&Device, &Queue),
         preview: &PreviewRenderer,
     ) -> Result<bool> {
-        let due = self.refilter == 1;
-        self.refilter = self.refilter.saturating_sub(1);
-        if due {
+        if self.refilter.take_due(Instant::now()) {
             if let Some(pixels) = self.captured.take() {
                 let filtered = self.filter_diffuse((device, queue), &pixels);
                 self.captured = Some(pixels);
@@ -342,7 +354,7 @@ impl SceneProbe {
         self.cube = Some(preview.upload_cube(device, queue, &prepared)?);
         let filtered = self.filter_diffuse((device, queue), &pixels);
         self.captured = Some(pixels);
-        self.refilter = 0;
+        self.refilter = Refilter::default();
         filtered?;
         Ok(true)
     }
@@ -571,6 +583,24 @@ mod tests {
     }
 
     #[test]
+    fn a_fade_has_the_same_steps_at_every_frame_rate() {
+        let start = Instant::now();
+        let steps = |rate: u32| {
+            let mut refilter = Refilter::default();
+            let frames = (0..6 * rate).map(|n| (n, start + Duration::from_secs(1) * n / rate));
+            let due = frames.filter(|&(n, now)| {
+                if n < 5 * rate {
+                    refilter.changed(now);
+                }
+                refilter.take_due(now)
+            });
+            due.count()
+        };
+        let steps = [20, 30, 60].map(steps);
+        assert!(steps.iter().all(|n| (17..=20).contains(n)), "{steps:?}");
+    }
+
+    #[test]
     #[ignore = "requires a local wgpu adapter"]
     fn a_new_filter_uses_the_faces_of_the_last_capture() -> Result<()> {
         let instance = Instance::new(InstanceDescriptor::new_without_display_handle());
@@ -610,8 +640,9 @@ mod tests {
         // A fade filters now and then, and its last value counts.
         let mut cubes = vec![first];
         for frame in 0..60_u8 {
-            let faded = f32::from(frame.min(20)) / 20.;
+            let faded = f32::from(frame.min(30)) / 30.;
             probe.set_diffuse_filter([0.2 + 0.6 * faded, 0.5]);
+            std::thread::sleep(Duration::from_millis(10));
             assert!(!probe.poll(gpu, &preview)?);
             assert!(!probe.is_pending());
             let cube = probe.diffuse_cube().cloned();
@@ -619,7 +650,8 @@ mod tests {
                 cubes.push(cube);
             }
         }
-        assert_eq!(cubes.len(), 3);
+        // The fade takes at least 300 ms, and slow sleeps only add steps.
+        assert!((3..10).contains(&cubes.len()), "{} cubes", cubes.len());
         Ok(())
     }
 
