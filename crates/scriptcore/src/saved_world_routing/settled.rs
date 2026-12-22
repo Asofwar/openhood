@@ -193,9 +193,9 @@ impl SavedWorldRouting {
     /// Registers the shapes of a created object where the object stands. Such
     /// an owner has no saved shape, so every change builds its shapes anew.
     ///
-    /// A floor without routing data gets no shape, as the original gives each
-    /// its own; the result tells whether every shape has its floor. After an
-    /// error the caller suspends the shape.
+    /// A shape whose floor has no routing data gets no entries, and queries on
+    /// that floor refuse near it; the result tells whether every shape has its
+    /// floor. After an error the caller suspends the shape.
     #[track_caller]
     pub(crate) fn register_created(
         &mut self,
@@ -219,6 +219,8 @@ impl SavedWorldRouting {
         let mut complete = true;
         for first in shapes {
             let floor = level.wrapping_add(i32::from(first.level_offset));
+            let (shape, own) = first.build(owner, lot, floor);
+            let by = geometry.append(&shape);
             if !target.levels.iter().any(|space| space.floor == floor) {
                 // The shape on the base level is in the world as well.
                 if base.map_or(true, |base| base == floor) {
@@ -227,8 +229,6 @@ impl SavedWorldRouting {
                 complete = false;
                 continue;
             }
-            let (shape, own) = first.build(owner, lot, floor);
-            let by = geometry.append(&shape);
             entries.extend(own.into_iter().map(|mut entry| {
                 entry.geometry_id += by;
                 (floor, entry)

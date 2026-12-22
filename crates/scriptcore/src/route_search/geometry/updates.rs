@@ -25,6 +25,9 @@ pub(super) struct Updates {
     /// every shape each may have, and the floors it may be on. Mask entries
     /// refer to them by [`unknown_index`].
     unknown: Vec<(u64, ShapeGroup, Option<Floors>)>,
+    /// Owners with bounds of a shape on a floor that the lot has no tables
+    /// for. The original makes such a floor when the owner registers.
+    floorless: Vec<(u64, [f32; 4], i32)>,
 }
 
 /// Whether an unknown owner may be on the floor.
@@ -217,8 +220,7 @@ impl LotGeometry {
         for &(owner, reach, floors) in owners {
             let (center, radius) = reach.unwrap_or(([root.x, root.z], root.size));
             let group = around(center, radius);
-            let here = self.levels.iter().any(|l| may_be_on(floors, l.floor));
-            if here && root.overlaps_group(&group, 0.0) {
+            if root.overlaps_group(&group, 0.0) {
                 unknown.push((owner, group, floors));
             }
         }
@@ -241,8 +243,8 @@ impl LotGeometry {
         self.updates.unknown.get((u32::MAX - index) as usize)
     }
 
-    /// The unknown owners on the floor that the query counts, with bounds of
-    /// their places.
+    /// The owners that the query counts and whose shapes on the floor are not
+    /// in its tables, with bounds of their places.
     pub(in crate::route_search) fn unknown_bounds<'a>(
         &'a self,
         floor: i32,
@@ -252,6 +254,18 @@ impl LotGeometry {
         owners
             .filter(move |(owner, _, floors)| may_be_on(*floors, floor) && !cache.excepts(*owner))
             .map(|(owner, group, _)| (*owner, group.bounds))
+            .chain(self.floorless_on(floor, cache))
+    }
+
+    fn floorless_on<'a>(
+        &'a self,
+        floor: i32,
+        cache: &'a PortalCheckCache,
+    ) -> impl Iterator<Item = (u64, [f32; 4])> + 'a {
+        let owners = self.updates.floorless.iter();
+        owners
+            .filter(move |&&(owner, _, on)| on == floor && !cache.excepts(owner))
+            .map(|&(owner, bounds, _)| (owner, bounds))
     }
 
     /// The mask entry is of an unknown owner that does not reach the square.
@@ -414,12 +428,28 @@ impl LotGeometry {
         arrived: impl Iterator<Item = &'a crate::saved_world_routing::Settled>,
     ) {
         let mut entries = Vec::new();
+        let mut floorless = Vec::new();
         for settled in arrived {
+            for shape in settled.geometry.object_shapes() {
+                let floor = settled.level + i32::from(shape.level_offset);
+                if self.level(floor).is_none() {
+                    let groups = shape.groups.iter().filter(|g| !g.contours.is_empty());
+                    let padding = crate::saved_world_routing::REFERENCE_PADDING;
+                    floorless.extend(groups.map(|group| {
+                        let [x, z, right, bottom] = group.bounds;
+                        let bounds = [x - padding, z - padding, right + padding, bottom + padding];
+                        (shape.owner, bounds, floor)
+                    }));
+                }
+            }
             let by = Arc::make_mut(&mut self.register).append(&settled.geometry);
             entries.extend(settled.entries.iter().map(|&(floor, mut entry)| {
                 entry.geometry_id += by;
                 (floor, entry)
             }));
+        }
+        if !floorless.is_empty() {
+            Arc::make_mut(&mut self.updates).floorless = floorless;
         }
         let filter = PortalCheckCache::default();
         for (floor, entry) in entries {

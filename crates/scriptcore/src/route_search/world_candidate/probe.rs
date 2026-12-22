@@ -268,7 +268,9 @@ impl LotGeometry {
         cache: &PortalCheckCache,
     ) -> Result<Vec<u32>, Unsupported> {
         let Some(level) = self.level(floor) else {
-            return Ok(Vec::new());
+            return self
+                .refuse_unknown(floor, &probe, cache)
+                .map(|()| Vec::new());
         };
         Ok(self
             .probe_hits(level, probe, filtered, cache)?
@@ -286,13 +288,36 @@ impl LotGeometry {
         cache: &PortalCheckCache,
     ) -> Result<Vec<(i8, u64)>, Unsupported> {
         let Some(level) = self.active_level(floor, cache)? else {
-            return Ok(Vec::new());
+            return self
+                .refuse_unknown(floor, &probe, cache)
+                .map(|()| Vec::new());
         };
         Ok(self
             .probe_hits(&level, probe, filtered, cache)?
             .into_iter()
             .map(|hit| (hit.selector, hit.owner))
             .collect())
+    }
+
+    /// Refuses near an owner whose shape on the floor is not established or
+    /// has no tables.
+    fn refuse_unknown(
+        &self,
+        floor: i32,
+        probe: &Probe,
+        cache: &PortalCheckCache,
+    ) -> Result<(), Unsupported> {
+        // A bare point on the corner of a cell touches none of the masks.
+        for (owner, [min_x, min_z, max_x, max_z]) in self.unknown_bounds(floor, cache) {
+            let around = Square {
+                min: [min_x, min_z],
+                side: (max_x - min_x).max(max_z - min_z),
+            };
+            if probe.touches(around) {
+                return Err(crate::route_search::unreadable::refuse(owner));
+            }
+        }
+        Ok(())
     }
 
     /// A class-2 obstacle requires a selector 31 in the very same subcell.
@@ -304,16 +329,7 @@ impl LotGeometry {
         filtered: bool,
         cache: &PortalCheckCache,
     ) -> Result<BTreeSet<Hit>, Unsupported> {
-        // A bare point on the corner of a cell touches none of the masks.
-        for (owner, [min_x, min_z, max_x, max_z]) in self.unknown_bounds(level.floor, cache) {
-            let around = Square {
-                min: [min_x, min_z],
-                side: (max_x - min_x).max(max_z - min_z),
-            };
-            if probe.touches(around) {
-                return Err(crate::route_search::unreadable::refuse(owner));
-            }
-        }
+        self.refuse_unknown(level.floor, &probe, cache)?;
         let mut found = BTreeSet::new();
         let mut conditional = Vec::new();
         probe.walk(self, level, |square, node| {

@@ -30,6 +30,8 @@ mod world_blockers;
 #[cfg(native_stubs)]
 pub(crate) use settled::FirstShape;
 pub(crate) use settled::Settled;
+#[cfg(native_stubs)]
+pub(crate) use settled::REFERENCE_PADDING;
 use shape_spaces::LotShapeSpaces;
 #[cfg(test)]
 pub(crate) use walk::tests::fixture as routing_fixture;

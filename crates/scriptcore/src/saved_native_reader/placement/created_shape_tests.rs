@@ -344,15 +344,26 @@ fn a_floor_that_the_lot_lacks_leaves_the_other_shapes_in_place() {
         set_object_position(object, HERE);
         let shapes = settled(object).unwrap();
         let on: Vec<_> = shapes.geometry.object_shapes().collect();
-        assert_eq!(on.iter().map(|s| s.level_offset).collect::<Vec<_>>(), [0]);
+        assert_eq!(
+            on.iter().map(|s| s.level_offset).collect::<Vec<_>>(),
+            [0, 1]
+        );
+        assert!(shapes.entries.iter().all(|&(floor, _)| floor == 0));
         assert_eq!(free(package, HERE), Ok(false));
         assert_eq!(free(package, THERE), Ok(true));
+        // The original makes the floor and finds the object there.
+        assert_eq!(free_on(package, 1, HERE), Err(Unsupported));
+        assert_eq!(free_on(package, 1, THERE), Ok(true));
+        assert_eq!(free_on(package, 2, HERE), Ok(true));
 
         set_object_position(object, THERE);
         assert_eq!(free(package, HERE), Ok(true));
         assert_eq!(free(package, THERE), Ok(false));
+        assert_eq!(free_on(package, 1, HERE), Ok(true));
+        assert_eq!(free_on(package, 1, THERE), Err(Unsupported));
         remove_object_from_manager(object);
         assert_eq!(free(package, THERE), Ok(true));
+        assert_eq!(free_on(package, 1, THERE), Ok(true));
     });
 }
 
@@ -434,6 +445,8 @@ fn a_refused_shape_is_unknown_only_on_its_own_floors() {
         set_object_position(object, HERE);
         assert_eq!(settled(object), None);
         assert_eq!(free_on(package, 0, HERE), Ok(true));
+        assert_eq!(free_on(package, 1, HERE), Err(Unsupported));
+        assert_eq!(free_on(package, 1, THERE), Ok(true));
         let object = created(vec![area(6, 0), area(6, 1)]);
         set_object_position(object, THERE);
         assert_eq!(free_on(package, 0, THERE), Err(Unsupported));

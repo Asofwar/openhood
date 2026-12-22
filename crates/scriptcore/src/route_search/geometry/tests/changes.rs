@@ -353,11 +353,22 @@ fn an_unknown_owner_refuses_the_cells_it_may_touch() {
     let mut outside = base.clone();
     outside.mark_unknown(&[(900, Some(([90.0, 90.0], 1.0)), None)]);
     assert_eq!(outside, base);
-    // The lot has floor -1 only.
+    cache.ignored.clear();
+    // The lot has floor -1 only. Its cells stay, and the floors without
+    // tables refuse near the owner.
     let mut above = base.clone();
     above.mark_unknown(&[(900, Some(([3.25, 3.25], 1.0)), Some([0, 1]))]);
-    assert_eq!(above, base);
-    cache.ignored.clear();
+    assert_eq!(above.levels, base.levels);
+    let probe = |floor, at| {
+        let probe = crate::route_search::world_candidate::Probe::Circle { at, radius: 0.1 };
+        above.active_footprints_in(floor, probe, false, &cache)
+    };
+    assert!(probe(-1, [3.0, 3.0]).is_ok());
+    for floor in [0, 1] {
+        assert_eq!(probe(floor, [3.0, 3.0]), Err(Unsupported));
+        assert_eq!(probe(floor, [0.75, 0.75]), Ok(Vec::new()));
+    }
+    assert_eq!(probe(2, [3.0, 3.0]), Ok(Vec::new()));
     let mut anywhere = base;
     anywhere.mark_unknown(&[(900, None, None)]);
     assert_eq!(anywhere.cell(far, &cache), Err(Unsupported));
