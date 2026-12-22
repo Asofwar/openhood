@@ -12,6 +12,25 @@ const GRID_EPSILON: f32 = 0.001;
 /// Start and end of a line on the floor plan, in the object's own axes.
 pub(in crate::lot_data) type Line = [[f32; 2]; 2];
 
+/// How a product that hides with walls touches them.
+#[derive(Clone, Debug, Default)]
+pub(in crate::lot_data) struct Contact {
+    pub lines: Vec<Line>,
+    /// It is a door or a window.
+    pub opening: bool,
+}
+
+/// The walls a placement hides with.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(in crate::lot_data) struct Behind {
+    /// Walls it stands on. Nothing hides it when there are none.
+    pub walls: Vec<u32>,
+    /// It is a door or a window, which build mode leaves in place.
+    pub opening: bool,
+    /// It is a part of a low wall, which goes only with all walls of its level.
+    pub low_wall: bool,
+}
+
 #[derive(Clone)]
 struct Wall {
     id: u32,
@@ -33,12 +52,12 @@ pub(in crate::lot_data) struct Stand {
 pub(in crate::lot_data) struct WallObjects {
     cell: f32,
     walls: Vec<Wall>,
-    /// Lines a product touches its walls with, `None` when it stays with walls down.
-    lines: BTreeMap<Tgi, Option<Vec<Line>>>,
-    /// Walls by placement where the save has it. An empty list is an unknown wall.
-    saved: BTreeMap<u32, Vec<u32>>,
+    /// How a product touches its walls, `None` when it stays with walls down.
+    contacts: BTreeMap<Tgi, Option<Contact>>,
+    /// Walls by placement where the save has it.
+    saved: BTreeMap<u32, Behind>,
     /// Walls of created placements and of saved ones away from their saved place.
-    placed: BTreeMap<u32, Vec<u32>>,
+    placed: BTreeMap<u32, Behind>,
 }
 
 impl WallObjects {
@@ -55,20 +74,20 @@ impl WallObjects {
         }
     }
 
-    /// Reads the lines of a product the first time it is seen.
-    pub fn learn(&mut self, product: Tgi, read: impl FnOnce() -> Option<Vec<Line>>) {
-        self.lines.entry(product).or_insert_with(read);
+    /// Reads the contact of a product the first time it is seen.
+    pub fn learn(&mut self, product: Tgi, read: impl FnOnce() -> Option<Contact>) {
+        self.contacts.entry(product).or_insert_with(read);
     }
 
     /// Binds a placement at its saved place to these walls.
-    pub fn insert_saved(&mut self, id: u32, walls: Vec<u32>) {
-        self.saved.insert(id, walls);
+    pub fn insert_saved(&mut self, id: u32, behind: Behind) {
+        self.saved.insert(id, behind);
     }
 
     /// The walls behind `product` when it stands at `stand`, if it hides with walls.
-    pub fn behind(&self, product: Tgi, stand: Stand) -> Option<Vec<u32>> {
-        let lines = self.lines.get(&product)?.as_ref()?;
-        let lines: Vec<_> = lines
+    pub fn behind(&self, product: Tgi, stand: Stand) -> Option<Behind> {
+        let contact = self.contacts.get(&product)?.as_ref()?;
+        let lines: Vec<_> = (contact.lines)
             .iter()
             .filter_map(|line| place_line(stand, *line))
             .collect();
@@ -76,13 +95,17 @@ impl WallObjects {
             wall.level == stand.level
                 && (lines.iter()).any(|&(a, b)| stands_on(wall.ends, self.cell, a, b))
         });
-        Some(walls.map(|wall| wall.id).collect())
+        Some(Behind {
+            walls: walls.map(|wall| wall.id).collect(),
+            opening: contact.opening,
+            low_wall: false,
+        })
     }
 
     /// Looks up the walls of a placement at its new place.
     pub fn place(&mut self, id: u32, product: Tgi, stand: Stand) {
-        if let Some(walls) = self.behind(product, stand) {
-            self.placed.insert(id, walls);
+        if let Some(behind) = self.behind(product, stand) {
+            self.placed.insert(id, behind);
         }
     }
 
@@ -91,8 +114,8 @@ impl WallObjects {
         self.placed.remove(&id);
     }
 
-    pub fn walls(&self, id: u32) -> Option<&[u32]> {
-        (self.placed.get(&id).or_else(|| self.saved.get(&id))).map(Vec::as_slice)
+    pub fn get(&self, id: u32) -> Option<&Behind> {
+        self.placed.get(&id).or_else(|| self.saved.get(&id))
     }
 
     /// Drops the building's walls together with everything bound to them.

@@ -27,6 +27,7 @@ use crate::{
         footprints::scripted,
         line_of_sight::{IndexItem, Shape},
         map_tag::{self, Bounds},
+        roof_above::open_sky,
         roofs::points::Pieces,
         sight, sim_shape, Reader,
     },
@@ -35,13 +36,22 @@ use crate::{
 use oh_dbpf::{Package, Tgi};
 use oh_formats::{lot, objd, types};
 use oh_world::native_objects::{rotate_vector, NativeObjectState};
-use std::cell::RefCell;
+use std::{cell::RefCell, rc::Rc};
 
 /// Surface bits with established sector rules.
 const TERRAIN: u32 = 0x1;
 const FLOOR: u32 = 0x2;
 pub(super) const GROUND: u32 = TERRAIN | FLOOR;
+const ANYWHERE: u32 = 0x20;
 const AIR: u32 = 0x40;
+/// Surface bits of conditions that a sector meets besides its ground: no roof
+/// or floor over it, and no door, gate or the like on its tile.
+const OPEN_SKY: u32 = 0x1000;
+const CLEAR_TILE: u32 = 0x2000;
+/// Catalog flags of what a clear tile lacks: a door and a gate, and the
+/// secondary flag of objects that Sims enter.
+const DOORS: u32 = 0x8 | 0x20;
+const ENTERED: u32 = 0x1000;
 /// Area surface attributes: inside a room, outside rooms.
 const INSIDE: u32 = 1;
 const OUTSIDE: u32 = 2;
@@ -82,12 +92,17 @@ pub(super) struct OwnAreas {
     /// Sides of the subject where the catalog takes no wall, as bits of
     /// [`FREE_SIDES`].
     pub(super) free_sides: u32,
+    /// The box of [`side_box`] around the areas of the footprint alone. An
+    /// outline that a script set does not widen it.
+    pub(super) side_box: Option<[[f32; 2]; 4]>,
     /// The subject's Script component allows a managed overlap exception.
     pub(super) scripted: bool,
     /// The editor build restriction is active in an editor mode.
     pub(super) restricted_editor: bool,
     /// Roofs of the lot that was tested last.
     pub(super) roofs: RefCell<Option<(u64, Pieces)>>,
+    /// Stair flights of the lot that was tested last.
+    pub(super) stairs: RefCell<Option<(u64, Rc<[Flight]>)>>,
 }
 
 /// Collects the outcome of every check in the original order.
@@ -148,13 +163,55 @@ pub(super) fn surface_passes(
         && !sector.pool_below
         && !sector.outside_ring;
     match mask {
+        ANYWHERE => Some(true),
         _ if in_sea && sector.sea => Some(true),
+        // No ground at all. Only AllowInSea lets such an object stand.
+        0 if !(in_sea && special) => Some(false),
         // Sea water on a special lot is also read one level up.
         _ if special && (0..=1).contains(&level) => None,
         TERRAIN..=GROUND => Some((mask & TERRAIN != 0 && terrain) || (mask & FLOOR != 0 && floor)),
         AIR => Some(sector.sea || !(terrain || floor || sector.pool_here || sector.pond)),
         _ => None,
     }
+}
+
+/// Whether the ground bits of an area's surface have established rules.
+pub(super) fn known_surface(mask: u32) -> bool {
+    mask == 0
+        || matches!(
+            mask & !(OPEN_SKY | CLEAR_TILE),
+            TERRAIN..=GROUND | ANYWHERE | AIR
+        )
+}
+
+/// Whether a shown door, gate or entered object other than `owner` has a
+/// placement area on the tile.
+fn doors_on(
+    reader: &Reader,
+    world: &SavedSearchWorld<'_>,
+    lot: u64,
+    tile: [i32; 2],
+    level: i32,
+    owner: u64,
+) -> Result<bool, Unsupported> {
+    let [x, z] = tile.map(|v| v as f32);
+    let square = [[x, z], [x + 1., z], [x + 1., z + 1.], [x, z + 1.]];
+    for other in world.lot_placement_ids(lot, &square, level)? {
+        let handle = reader.world.handle_for_guid(other);
+        let shown = handle
+            .and_then(|handle| reader.world.get(handle))
+            .is_some_and(|object| object.spatial.query_visible)
+            && reader.world.has_visual_state(other);
+        if other == owner || !shown {
+            continue;
+        }
+        if world.catalog(other)?.is_some_and(|catalog| {
+            catalog.object_flags & DOORS != 0 || catalog.secondary_flags & ENTERED != 0
+        }) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Room rule of the area attributes for the room of definition 0. A room
@@ -172,7 +229,7 @@ pub(super) const FREE_SIDES: u32 = 0x3c0;
 /// Corners of the box around the areas on the subject's own level: left
 /// front, right front, right back and left back. A box is at least half a
 /// tile wide and deep.
-fn side_box(areas: &[OwnArea]) -> Option<[[f32; 2]; 4]> {
+pub(super) fn side_box(areas: &[OwnArea]) -> Option<[[f32; 2]; 4]> {
     let boxes = areas.iter().filter(|area| area.offset == 0);
     let boxes = boxes.filter_map(|area| bounds(&area.points));
     let [mut low_x, mut low_z, mut high_x, mut high_z] = boxes
@@ -277,8 +334,9 @@ pub(super) fn side_edges(from: [f32; 2], to: [f32; 2]) -> Vec<[[i32; 2]; 2]> {
             (at, end) = (to, true);
         }
         next = corner(false, at);
-        let [x, z] = [next[0] as f32 - at[0], next[1] as f32 - at[1]];
-        if x * x + z * z > 2.25 {
+        // The slack can carry the corner over a whole edge.
+        let [x, z] = [next[0] - last[0], next[1] - last[1]];
+        if x * x + z * z > 2 {
             next = corner(true, at);
         }
     }
@@ -389,7 +447,7 @@ impl OwnAreas {
                 verdict.fail(Some((2, 0)), "area_outside", || check.detail(owner, ""));
                 continue;
             }
-            self.surface(&mut verdict, &check, sea)?;
+            self.surface(&mut verdict, reader, &check, sea)?;
             if verdict.fail.is_none() {
                 self.contents(&mut verdict, reader, &check, ignore)?;
             }
@@ -427,7 +485,7 @@ impl OwnAreas {
         if self.free_sides == 0 {
             return Ok(());
         }
-        let Some(corners) = side_box(&self.areas) else {
+        let Some(corners) = self.side_box else {
             return Ok(());
         };
         let angle = (test.angle / EIGHTH).round_ties_even().rem_euclid(8.) * EIGHTH;
@@ -452,8 +510,9 @@ impl OwnAreas {
             for edge in side_edges(corners[from], corners[to]) {
                 match world.edge_wall(test.lot, edge, level) {
                     Ok(Crossing::Clear) => {}
-                    Ok(Crossing::Blocked(id)) => {
-                        verdict.fail(None, "whole_wall", || about(&format!("segment={id}")));
+                    Ok(Crossing::Blocked(id, code)) => {
+                        let code = code.map(|code| (code, 0));
+                        verdict.fail(code, "whole_wall", || about(&format!("segment={id}")));
                         return Ok(());
                     }
                     Ok(Crossing::Unread(id)) => {
@@ -470,6 +529,7 @@ impl OwnAreas {
     fn surface(
         &self,
         verdict: &mut Verdict,
+        reader: Option<&Reader>,
         check: &AreaTest,
         sea: f32,
     ) -> Result<(), Unsupported> {
@@ -489,9 +549,11 @@ impl OwnAreas {
                 detail(&format!("tile={tile:?} sector={side}"))
             })?);
         }
+        let ground = area.surface & !(OPEN_SKY | CLEAR_TILE);
+        let reader = reader.ok_or(Unsupported);
+        let mut cleared = None;
         for (&(tile, side), sector) in check.sectors.iter().zip(&facts) {
-            let mut passes =
-                surface_passes(area.surface, at, lot.special, test.has(IN_SEA), sector);
+            let mut passes = surface_passes(ground, at, lot.special, test.has(IN_SEA), sector);
             if self.water && passes == Some(false) {
                 if sector.pond || sector.sea {
                     passes = Some(true);
@@ -502,9 +564,41 @@ impl OwnAreas {
                 }
             }
             match passes {
-                Some(true) => {}
+                Some(true) => {
+                    let about = || detail(&format!("tile={tile:?} sector={side}"));
+                    if area.surface & OPEN_SKY != 0 {
+                        match reader.and_then(|reader| open_sky(reader, lot, tile, at, side)) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                verdict.fail(None, "area_covered", about);
+                                break;
+                            }
+                            Err(Unsupported) => {
+                                verdict.unknown("area_covered", about);
+                                break;
+                            }
+                        }
+                    }
+                    if area.surface & CLEAR_TILE != 0 && cleared.replace(tile) != Some(tile) {
+                        let doors = reader.and_then(|reader| {
+                            doors_on(reader, world, test.lot, tile, at, self.owner)
+                        });
+                        match doors {
+                            Ok(false) => {}
+                            Ok(true) => {
+                                verdict.fail(None, "area_doors", about);
+                                break;
+                            }
+                            Err(Unsupported) => {
+                                verdict.unknown("area_doors", about);
+                                break;
+                            }
+                        }
+                    }
+                }
                 Some(false) => {
-                    verdict.fail(None, "area_surface", || {
+                    let code = (area.surface == 0).then_some((0xe9, 0));
+                    verdict.fail(code, "area_surface", || {
                         detail(&format!("tile={tile:?} sector={side} {sector:?}"))
                     });
                     break;
@@ -587,8 +681,9 @@ impl OwnAreas {
         let hit = area.intersection;
         match world.area_wall(test.lot, shape, at) {
             Ok(Crossing::Clear) => {}
-            Ok(Crossing::Blocked(edge)) => {
-                verdict.fail(None, "area_wall", || detail(&format!("segment={edge}")))
+            Ok(Crossing::Blocked(edge, code)) => {
+                let code = code.map(|code| (code, 0));
+                verdict.fail(code, "area_wall", || detail(&format!("segment={edge}")))
             }
             Ok(Crossing::Unread(edge)) => {
                 verdict.unknown("area_wall", || detail(&format!("segment={edge} unread")))
@@ -613,7 +708,7 @@ impl OwnAreas {
                     verdict.fail(Some((0xe8, 0)), "area_stairs", || detail("no model bounds"))
                 }
                 Some(true) => {
-                    let flights = stair_flights(world.package(), test.lot);
+                    let flights = self.stair_flights(world.package(), test.lot);
                     let flights = answered("area_stairs_resource", flights, || detail(""))?;
                     match self.corners {
                         // Without flights there is nothing to meet.
@@ -721,6 +816,16 @@ impl OwnAreas {
             && self
                 .corners
                 .is_some_and(|[low, high]| (0..3).all(|i| low[i] > high[i]))
+    }
+
+    fn stair_flights(&self, package: &Package, lot: u64) -> Result<Rc<[Flight]>, Unsupported> {
+        let mut cache = self.stairs.borrow_mut();
+        if let Some((_, flights)) = cache.as_ref().filter(|(id, _)| *id == lot) {
+            return Ok(Rc::clone(flights));
+        }
+        let flights = Rc::from(stair_flights(package, lot)?);
+        *cache = Some((lot, Rc::clone(&flights)));
+        Ok(flights)
     }
 
     /// Calls `answer` with the roof pieces of the tested lot.
@@ -844,7 +949,7 @@ impl OwnAreas {
             Ok(hits) => {
                 for id in hits {
                     let helper = test.has(PLATFORM_WALLS);
-                    let other = other_object(reader, id, self, (at, place), helper);
+                    let other = other_object(world, reader, id, self, (at, place), helper);
                     let other = answered("area_object_state", other, || {
                         detail(&format!("other={id:016X}"))
                     })?;
@@ -879,9 +984,8 @@ impl OwnAreas {
         let disc = answered("area_sim_disc", disc, || detail(""))?;
         let query = SimQuery::new(lot, shape, disc, at);
         let query = answered("area_sim_floor", query, || detail(""))?;
-        for object in reader.world.iter() {
-            let id = object.guid;
-            if !object.spatial.sim || ignore(id) {
+        for &id in world.sims() {
+            if ignore(id) {
                 continue;
             }
             match sim_overlap(reader, world, lot, id, &query, at, shape) {
@@ -1111,6 +1215,7 @@ fn is_platform_helper(key: Tgi) -> bool {
 /// The per-object filters of the original for a subject without object flags
 /// other than 17, build categories or wall placement.
 fn other_object(
+    world: &SavedSearchWorld<'_>,
     reader: &Reader,
     id: u64,
     subject: &OwnAreas,
@@ -1132,17 +1237,14 @@ fn other_object(
     if skip_helper && is_platform_helper(key) {
         return Ok(Other::Skip);
     }
-    let Some(data) = crate::object_factory::saved_or_catalog(key).ok().flatten() else {
-        return Ok(Other::Unknown("catalog"));
-    };
-    let Ok(catalog) = objd::routing(&data) else {
+    let Ok(Some(catalog)) = world.catalog(id) else {
         return Ok(Other::Unknown("catalog"));
     };
     // An object in a slot counts only when the slot or its catalog says so.
     if state.transform.and_then(|t| t.parent).is_some() {
-        match slot_child_counts(reader, state, &data) {
-            Some(true) => {}
-            Some(false) => return Ok(Other::Skip),
+        match world.idle_in_slot(id) {
+            Some(false) => {}
+            Some(true) => return Ok(Other::Skip),
             None => return Ok(Other::Unknown("slot")),
         }
     }
@@ -1330,7 +1432,7 @@ fn storeys(level: i32, high: f32) -> i32 {
 
 /// The lot-local box of a stair flight and the storeys at its two ends.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Flight {
+pub(super) struct Flight {
     /// `[left, top, right, bottom]`.
     limits: [f32; 4],
     levels: [i32; 2],
@@ -1592,6 +1694,24 @@ mod tests {
         assert!(side_edges([0.5, 0.5], [0.505, 0.5]).is_empty());
     }
 
+    /// Rounding can carry a corner over an edge, as at 3.0500002 of a side
+    /// from 1.05. No edge may be left out then.
+    #[test]
+    fn no_edge_of_a_long_side_is_left_out() {
+        for tenth in 0..400 {
+            for (low, length) in [(tenth as f32 * 0.1 + 0.05, 3.9), (tenth as f32 * 0.1, 4.7)] {
+                for ends in [[low, low + length], [low + length, low]] {
+                    let [from, to] = ends.map(|x| [x, 7.]);
+                    let edges = side_edges(from, to);
+                    for (n, [[a, _], [b, _]]) in edges.iter().enumerate() {
+                        assert_eq!((a - b).abs(), 1, "{from:?} {to:?} {edges:?}");
+                        assert!(n == 0 || edges[n - 1][0][0] == *b, "{edges:?}");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn the_side_box_joins_the_areas_of_the_subjects_own_level() {
         let area = |offset, [x, z]: [f32; 2]| OwnArea {
@@ -1622,6 +1742,19 @@ mod tests {
             assert_eq!(surface_passes(mask, 0, true, false, &bare), None);
         }
         assert_eq!(surface_passes(4, 0, false, false, &bare), None);
+        assert_eq!(surface_passes(0x20, 1, true, false, &pond), Some(true));
+    }
+
+    #[test]
+    fn an_area_without_ground_takes_only_the_sea() {
+        let bare = sector();
+        let sea = AreaSector { sea: true, ..bare };
+        for (in_sea, on_sea) in [(false, false), (true, true)] {
+            assert_eq!(surface_passes(0, 0, false, in_sea, &bare), Some(false));
+            assert_eq!(surface_passes(0, 0, false, in_sea, &sea), Some(on_sea));
+        }
+        assert_eq!(surface_passes(0, 0, true, false, &bare), Some(false));
+        assert_eq!(surface_passes(0, 1, true, true, &bare), None);
     }
 
     #[test]

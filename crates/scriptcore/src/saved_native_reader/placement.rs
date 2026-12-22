@@ -37,6 +37,31 @@ pub(super) use subject::{support_failure, PlacementSubject, PlacementTest, Refus
 #[cfg(test)]
 mod tests;
 
+/// Package resources the queries of one mounted save read again and again.
+/// They depend on their key until an edit or an import changes the world.
+#[cfg(native_stubs)]
+#[derive(Default)]
+pub(crate) struct Resources {
+    revision: std::cell::Cell<u64>,
+    pub(crate) catalogs: crate::route_search::world_slots::CatalogCache,
+    pub(crate) footprints: crate::footprints::Files,
+}
+
+#[cfg(native_stubs)]
+impl Resources {
+    pub(super) fn refresh(&self) {
+        let revision = crate::save_resource_scope::revision();
+        if self.revision.replace(revision) != revision {
+            self.forget();
+        }
+    }
+
+    pub(crate) fn forget(&self) {
+        self.catalogs.borrow_mut().clear();
+        self.footprints.clear();
+    }
+}
+
 const DIRECTIONS: [[i32; 2]; 8] = [
     [1, 0],
     [1, -1],

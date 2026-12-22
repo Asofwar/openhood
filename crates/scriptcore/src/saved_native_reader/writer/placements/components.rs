@@ -1,7 +1,9 @@
 //! Re-encode live placement fields, carrying forward unmodified component
 //! data. Moving a placement between managers also moves its local key references.
 use super::{Id, Keys, Ordinals, Reader, SourceRow, Writer, SCRIPT};
-use crate::saved_native_reader::{footprints::ObjectFootprint, map_tag, INITIAL_MODEL_BOUNDS};
+use crate::saved_native_reader::{
+    footprints::ObjectFootprint, map_tag, INITIAL_MODEL_BOUNDS, RUNNING_LOCATION,
+};
 use anyhow::{ensure, Context, Result};
 use oh_dbpf::Tgi;
 use oh_formats::{
@@ -13,10 +15,6 @@ use std::collections::BTreeMap;
 
 const TRANSFORM: u32 = 0x54cb_7ebb;
 const LOCATION: u32 = 0x4619_22c8;
-/// Location flags of the running world: enclosure, a pending update and the
-/// angle. The original clears them in the record, and a loader that finds them
-/// cannot place a free Sim.
-const RUNNING_LOCATION: u32 = 0x419;
 const MODEL: u32 = 0x2954_e734;
 const VISUAL: u32 = 0x50b3_d17c;
 const SLOTS: u32 = 0x2ef1_e401;

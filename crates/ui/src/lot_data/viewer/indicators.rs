@@ -241,6 +241,7 @@ mod tests {
             handle: 1,
             key: slot.key,
             catalog: None,
+            parent: None,
             world: slot.world,
             level: slot.level,
             in_room: false,

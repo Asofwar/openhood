@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use oh_dbpf::Tgi;
 
 pub(crate) const FIRST_IMAGE: u32 = 0x6b6d_837c;
+pub(crate) const LARGE_LOT_IMAGE: u32 = 0xd84e_7fc6;
 pub(crate) const VALIDATION: Tgi = Tgi {
     type_id: 0x32c8_3095,
     group: 0,
@@ -121,6 +122,10 @@ impl Index {
     pub(crate) fn invalidate(&mut self, key: Tgi) -> bool {
         self.expire(key);
         !self.valid.remove(&key)
+    }
+
+    pub(crate) fn is_valid(&self, key: &Tgi) -> bool {
+        self.valid.contains(key)
     }
 
     pub(crate) fn revision(&self, key: Tgi) -> u64 {

@@ -402,13 +402,14 @@ fn request() -> mounted::Request {
 /// Only the changed object and what hangs from it get new range records, and
 /// every answer is that of records built afresh.
 #[test]
-fn range_records_follow_each_change_of_an_object() {
+fn range_records_and_sight_bodies_follow_each_change_of_an_object() {
     use crate::saved_native_reader::{
         destroy_saved, detach_from_parent,
         motion::set_object_rotation,
         query_speed::{assert_range_follows, range_order},
-        range_query_candidates, set_human_spatial, set_object_hidden, set_object_position,
-        set_spatial_shape,
+        range_query_candidates,
+        route_candidates::{assert_sight_follows, open_sight},
+        set_human_spatial, set_object_hidden, set_object_position, set_spatial_shape,
         sight::bridge::remember_bounds,
         tool_edit, QueryKind, Reader, SavedSpatialShape,
     };
@@ -423,6 +424,10 @@ fn range_records_follow_each_change_of_an_object() {
         physics: true,
         furniture_body: true,
         ..Scene::default()
+    };
+    let follows = |what: &str, partly: bool, changed: &[u64]| {
+        assert_range_follows(what, partly, changed);
+        assert_sight_follows(what, partly, changed);
     };
     with_lot_scene([0., 5., 0., 0.], false, &scene, |_| {
         let edit = |change: &dyn Fn(&mut Reader)| {
@@ -443,46 +448,50 @@ fn range_records_follow_each_change_of_an_object() {
         assert_eq!([set_human_spatial(7), set_human_spatial(9)], [1; 2]);
         assert!(range_query_candidates([0.; 3], 5., QueryKind::Collect).is_some());
         assert_eq!(range_order(), [7, 8, 9]);
-        assert_range_follows("untouched", true, &[]);
+        open_sight();
+        follows("untouched", true, &[]);
         // An undo puts the object back where it was in the order.
         let suspended = tool_edit::suspend(8);
-        assert_range_follows("taken out by an edit", true, &[8]);
+        follows("taken out by an edit", true, &[8]);
         assert_eq!(range_order(), [7, 9]);
         tool_edit::restore_suspended(suspended);
-        assert_range_follows("undone", true, &[8]);
+        follows("undone", true, &[8]);
         assert_eq!(range_order(), [7, 8, 9]);
         set_object_rotation(8, 0.75);
-        assert_range_follows("turned", true, &[8]);
+        follows("turned", true, &[8]);
         set_object_position(9, [9., 5., 6.]);
-        assert_range_follows("moved", true, &[9]);
+        follows("moved", true, &[9]);
         assert_eq!(crate::slots::attach_to_slot(8, 9, 45, 0, 0), 0);
-        assert_range_follows("attached", true, &[8]);
+        follows("attached", true, &[8]);
         set_object_position(9, [11., 5., 6.]);
-        assert_range_follows("moved with an attached object", true, &[8, 9]);
+        follows("moved with an attached object", true, &[8, 9]);
         set_object_hidden(9, u32::MAX);
-        assert_range_follows("hidden", true, &[9]);
+        follows("hidden", true, &[9]);
         set_object_hidden(9, 0);
-        assert_range_follows("shown", true, &[9]);
+        follows("shown", true, &[9]);
         let species = SavedSpatialShape::Species(SpeciesBox {
             centre: [0., 0.4, 0.],
             half: [0.2, 0.4, 0.6],
         });
         assert_eq!(set_spatial_shape(9, species), 1);
-        assert_range_follows("another body", true, &[9]);
+        follows("another body", true, &[9]);
         edit(&|reader| {
             let second = model(0x7118);
             reader.world.set_model_source(8, second, Some(second));
         });
-        assert_range_follows("another model", true, &[8]);
+        follows("another model", true, &[8]);
         assert_eq!(detach_from_parent(8), 1);
         assert_range_follows("detached in place", true, &[]);
+        // A sight body also has the lot and level of its object's Location,
+        // which a detached object takes from where it stands.
+        assert_sight_follows("detached in place", true, &[8]);
         edit(&|reader| reader.world.advance_material_blends(0.1));
-        assert_range_follows("drawing only", true, &[]);
+        follows("drawing only", true, &[]);
         // A change that names no object, such as an edit of a lot.
         edit(&|reader| reader.query_revision += 1);
-        assert_range_follows("unnamed", false, &[]);
+        follows("unnamed", false, &[]);
         assert!(destroy_saved(8).unwrap().is_some());
-        assert_range_follows("destroyed", true, &[8]);
+        follows("destroyed", true, &[8]);
     });
 }
 
@@ -2872,6 +2881,36 @@ fn a_portal_slot_follows_every_edit_as_the_refreshed_tables_do() {
         assert_eq!(ask(), varied);
         edit(&|reader| reader.portal_edits.set_cost(LOT, 8, 7.));
         assert_eq!(ask(), varied);
+        // The next search sees an edit of a passage. The cached tables and
+        // those of a search from before do not, although they share the rest.
+        edit(&|reader| {
+            let of_search = |reader: &super::Reader| {
+                let world = super::SavedSearchWorld::from_routing(
+                    reader,
+                    package,
+                    &reader.routes.cache,
+                    &|_, _| None,
+                    Default::default(),
+                    Default::default(),
+                    None,
+                )
+                .unwrap();
+                let tables = world.lot_portals(LOT, None).unwrap().lot;
+                Arc::clone(&tables.connectivity)
+            };
+            let of_cache = |reader: &super::Reader| {
+                let routing = reader.routing.as_ref().unwrap();
+                let tables = reader.routes.cache.edited_portals(routing).unwrap();
+                let (_, tables) = tables.iter().find(|&&(lot, _)| lot == LOT).unwrap();
+                Arc::clone(&tables.connectivity)
+            };
+            let (older, cached) = (of_search(reader), of_cache(reader));
+            let before = [&older, &cached].map(|tables| (**tables).clone());
+            reader.portal_edits.set_cost(LOT, 8, 9.);
+            assert_ne!(of_search(reader), older);
+            assert!(Arc::ptr_eq(&of_cache(reader), &cached));
+            assert_eq!([&older, &cached].map(|tables| (**tables).clone()), before);
+        });
         // A lock change and a shape edit leave the ends alone.
         edit(&|reader| {
             let routing = reader.routing.as_mut().unwrap();
@@ -2896,7 +2935,7 @@ fn a_portal_slot_follows_every_edit_as_the_refreshed_tables_do() {
             )
             .unwrap();
             let tables = world.lot_portals(LOT, None).unwrap().lot;
-            let rebuilt = tables.connectivity.clone();
+            let rebuilt = (*tables.connectivity).clone();
             drop(world);
             reader.portal_edits.publish(LOT, rebuilt);
             assert_eq!(reader.portal_edits.pending().count(), 0);
@@ -3067,7 +3106,7 @@ fn only_a_failed_rebuild_of_the_own_lot_refuses_a_portal_slot() {
                 },
                 state: None,
             };
-            routing.edit_stair(LOT, flight, &[], true);
+            routing.edit_stair(LOT, flight, true);
             reader.lot_ids.insert(LOT);
             let placed = SavedPlacedLocation {
                 lot: LOT,

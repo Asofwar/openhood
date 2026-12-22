@@ -314,7 +314,7 @@ fn direct_slot_checks_the_chosen_end_after_portal_alignment() {
             ..Default::default()
         };
         let tables = &mut std::sync::Arc::get_mut(&mut world.portals).unwrap()[0].1;
-        tables.connectivity.portal_list = vec![portal.into()];
+        tables.connectivity_mut().portal_list = vec![portal.into()];
         world.filter.options[0] = OVERRIDE;
         assert_eq!(world.direct_slot(41, 1, false, 0, 0, true), Ok(0));
         assert_eq!(world.direct_slot(41, 1, false, 0, 0x2108, false), Ok(0));
