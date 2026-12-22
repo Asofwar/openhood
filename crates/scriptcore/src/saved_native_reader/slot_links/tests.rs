@@ -229,6 +229,28 @@ fn saved_actor_slot_models_follow_the_parent_lot_visibility_and_detach() -> anyh
         show(owner, true);
         assert_eq!(frame().len(), 1);
     }
+    // A prop is as transparent as its actor only if the actor passes the fade on.
+    for (passes, target, expected) in [
+        (true, 0.5, &[(RIDER, 5.), (2, 5.)][..]),
+        (false, 0.5, &[(RIDER, 5.)]),
+        (true, 1., &[]),
+    ] {
+        use oh_world::native_objects::appearance::Command;
+        let mut readers = READERS.lock().unwrap();
+        let world = &mut readers.active.as_mut().unwrap().world;
+        world.propagate_fade(RIDER, passes);
+        let duration = 0.;
+        world.update_appearance(RIDER, Command::Opacity { target, duration });
+        world.advance_material_blends(0.);
+        drop(readers);
+        let faded: Vec<_> = scene_entry::faded_models(&[RIDER, 2])
+            .unwrap()
+            .into_iter()
+            .map(|model| (model.guid, (model.opacity * 10.).round()))
+            .collect();
+        assert_eq!(faded, expected, "{passes} {target}");
+        assert_eq!(frame().len(), 1);
+    }
     // A prop goes with its transparent actor only if the actor passes the fade on.
     for (passes, shown) in [(false, 1), (true, 0)] {
         use oh_world::native_objects::appearance::Command;

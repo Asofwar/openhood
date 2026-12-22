@@ -224,6 +224,10 @@ fn placement_instance(position: Vec3, scale: f32, yaw: f32, tilt: Option<Quat>) 
     }
 }
 
+/// A model at or below this opacity casts no shadow. The one per cent of its
+/// colour that is left cannot be seen, so it is not drawn at all.
+const SHADOWLESS: f32 = 0.01;
+
 enum CullVolume {
     Sphere([f32; 3], f32),
     Bounds([[f32; 3]; 2]),
@@ -260,7 +264,8 @@ pub struct ObjectInstance {
     pub model: Tgi,
     pub transform: Instance,
     placement_index: usize,
-    /// Below one for a tree that fades near the camera; zero leaves only its shadow.
+    /// Below one for a tree that fades near the camera and a model the world
+    /// fades. Zero leaves only the shadow of a tree.
     opacity: f32,
     /// A tree that is about to disappear lets clicks through.
     clickable: bool,
@@ -1032,6 +1037,7 @@ impl LotObjects {
             if node.blocks_lot() {
                 frame.pending_levels.insert(placement.level);
             }
+            let faded = self.materials.opacity(placement.native_id);
             let status = if levels.is_some_and(|levels| !levels.contains(&placement.level))
                 || (self.hide_wall_objects == Some(placement.level)
                     && self.wall_objects.contains(&placement.id))
@@ -1040,6 +1046,7 @@ impl LotObjects {
                 || (!self.focus_visible && placement.allow_hiding)
                 || !self.lot_visible[usize::from(!placement.in_room)]
                 || self.materials.suppressed(placement.native_id)
+                || faded <= SHADOWLESS
             {
                 ObjectStatus::Hidden
             } else if let Some(model) = model {
@@ -1144,7 +1151,7 @@ impl LotObjects {
                             model: placement.key,
                             transform,
                             placement_index,
-                            opacity,
+                            opacity: opacity * faded,
                             clickable,
                             distance,
                         },
@@ -1173,7 +1180,7 @@ impl LotObjects {
                             model: placement.key,
                             transform: placement.transform,
                             placement_index,
-                            opacity: 1.,
+                            opacity: faded,
                             clickable: true,
                             distance: eye.distance(placement.position),
                         },

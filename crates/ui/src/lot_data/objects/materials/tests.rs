@@ -271,6 +271,35 @@ fn a_material_follows_its_owner_lod_and_group_then_restores_the_preset() -> Resu
 }
 
 #[test]
+fn a_faded_owner_leaves_only_near_the_end_of_its_fade() -> Result<()> {
+    let mut pair = Pair::new()?;
+    pair.frame(0, &[])?;
+    for (opacity, expected) in [
+        (0.4, &[(FIRST, 0.4), (SECOND, 1.)][..]),
+        (0.011, &[(FIRST, 0.011), (SECOND, 1.)]),
+        (0.01, &[(SECOND, 1.)]),
+    ] {
+        pair.objects.set_faded_models(&[(FIRST, opacity)]);
+        let frame = pair.objects.update(&pair.assets, &pair.near);
+        let mut drawn: Vec<_> = frame
+            .groups
+            .iter()
+            .flat_map(|group| &group.instances)
+            .map(|instance| {
+                let owner = pair.objects.placements[instance.placement_index].native_id;
+                (owner.unwrap(), instance.opacity)
+            })
+            .collect();
+        drawn.sort_by_key(|&(owner, _)| owner);
+        assert_eq!(drawn, expected);
+    }
+    pair.objects.set_faded_models(&[]);
+    let frame = pair.frame(0, &[])?;
+    assert!(frame.groups[0].instances.iter().all(|i| i.opacity == 1.));
+    Ok(())
+}
+
+#[test]
 fn an_empty_variant_clears_the_base_map_and_a_fixup_requires_compatible_types() -> Result<()> {
     let mut lod = demo::model(Tgi {
         instance: 2,

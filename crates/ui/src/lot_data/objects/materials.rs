@@ -91,6 +91,7 @@ pub(super) struct Bindings {
     stairs: BTreeMap<u32, Tgi>,
     owners: Vec<u64>,
     suppressed: std::collections::BTreeSet<u64>,
+    faded: BTreeMap<u64, f32>,
     hide_unbound: bool,
     selected: BTreeMap<(u64, Tgi), DiffuseMaps>,
     overlays: BTreeMap<u64, Arc<Overlays>>,
@@ -99,6 +100,13 @@ pub(super) struct Bindings {
 impl Bindings {
     pub(super) fn suppressed(&self, owner: Option<u64>) -> bool {
         owner.map_or(self.hide_unbound, |id| self.suppressed.contains(&id))
+    }
+
+    /// The opacity the world gives a placement, one unless it is fading.
+    pub(super) fn opacity(&self, owner: Option<u64>) -> f32 {
+        owner
+            .and_then(|id| self.faded.get(&id).copied())
+            .unwrap_or(1.)
     }
 
     pub(super) fn surface(&self, placement: &Placement, lod: Tgi) -> Surface {
@@ -133,6 +141,7 @@ impl Bindings {
     pub(super) fn bind(&mut self, owners: impl Iterator<Item = u64>) {
         self.owners.clear();
         self.suppressed.clear();
+        self.faded.clear();
         self.owners.extend(owners);
         self.owners.sort_unstable();
         self.owners.dedup();
@@ -162,6 +171,11 @@ impl LotObjects {
     pub(in crate::lot_data) fn set_suppressed_models(&mut self, ids: &[u64]) {
         self.materials.suppressed.clear();
         self.materials.suppressed.extend(ids.iter().copied());
+    }
+
+    pub(in crate::lot_data) fn set_faded_models(&mut self, rows: &[(u64, f32)]) {
+        self.materials.faded.clear();
+        self.materials.faded.extend(rows.iter().copied());
     }
 
     pub(in crate::lot_data) fn material_owners(&self) -> &[u64] {

@@ -230,6 +230,28 @@ pub(crate) fn suppressed_models(owners: &[u64]) -> Option<Vec<u64>> {
     )
 }
 
+/// A model at or above this opacity is drawn solid.
+const SOLID: f32 = 0.999;
+
+pub(crate) fn faded_models(
+    owners: &[u64],
+) -> Option<Vec<crate::model_frame::materials::FadedModelV1>> {
+    let readers = READERS.lock().ok()?;
+    let Some(reader) = &readers.active else {
+        return Some(Vec::new());
+    };
+    Some(
+        owners
+            .iter()
+            .map(|&guid| crate::model_frame::materials::FadedModelV1 {
+                guid,
+                opacity: opacity(reader, guid),
+            })
+            .filter(|model| (TRANSPARENT..SOLID).contains(&model.opacity))
+            .collect(),
+    )
+}
+
 pub(crate) fn particle_jet(guid: u64) -> crate::model_frame::ParticleJetFrameV1 {
     let seconds = crate::game_time::shader_seconds();
     let rate = READERS.lock().ok().and_then(|readers| {

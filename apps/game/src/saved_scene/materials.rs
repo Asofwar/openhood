@@ -5,8 +5,9 @@ use anyhow::{ensure, Context, Result};
 use oh_dbpf::Tgi;
 use oh_render::preview::PreparedTexture;
 use oh_scriptcore::model_frame::materials::{
-    ObjectMaterialV1, ObjectOverlayV1, SurfaceMaterialV1, VisitObjectMaterialsV1,
-    VisitObjectOverlaysV1, VisitSuppressedModelsV1, VisitSurfaceMaterialsV1,
+    FadedModelV1, ObjectMaterialV1, ObjectOverlayV1, SurfaceMaterialV1, VisitFadedModelsV1,
+    VisitObjectMaterialsV1, VisitObjectOverlaysV1, VisitSuppressedModelsV1,
+    VisitSurfaceMaterialsV1,
 };
 use oh_scriptcore::ui_image_frame::VisitUiImageBytesV1;
 use oh_ui::lot_data::viewer::{CreatedModel, ObjectMaterial, ObjectOverlay, SurfaceMaterial};
@@ -16,6 +17,7 @@ pub(super) struct Source {
     colors: VisitObjectMaterialsV1,
     overlays: VisitObjectOverlaysV1,
     suppressed: VisitSuppressedModelsV1,
+    faded: VisitFadedModelsV1,
     bytes: VisitUiImageBytesV1,
     surfaces: VisitSurfaceMaterialsV1,
 }
@@ -33,6 +35,9 @@ pub(super) fn load(library: &libloading::Library) -> Result<Source> {
     let suppressed =
         unsafe { library.get::<VisitSuppressedModelsV1>(b"oh_saved_visit_suppressed_models_v1") }
             .context("find the suppressed model visitor")?;
+    // SAFETY: the same DLL lends one row at a time during the call.
+    let faded = unsafe { library.get::<VisitFadedModelsV1>(b"oh_saved_visit_faded_models_v1") }
+        .context("find the faded model visitor")?;
     // SAFETY: encoded design images have the same visitor ABI as the HUD.
     let bytes = unsafe { library.get::<VisitUiImageBytesV1>(b"oh_visit_ui_image_bytes_v1") }
         .context("find the material image visitor")?;
@@ -46,6 +51,7 @@ pub(super) fn load(library: &libloading::Library) -> Result<Source> {
         colors: *visit,
         overlays: *overlays,
         suppressed: *suppressed,
+        faded: *faded,
     })
 }
 
@@ -133,7 +139,7 @@ impl Source {
         &self,
         saved: &[u64],
         created: &[CreatedModel],
-    ) -> Result<(Vec<ObjectMaterial>, Vec<ObjectOverlay>)> {
+    ) -> Result<(Vec<ObjectMaterial>, Vec<ObjectOverlay>, Vec<(u64, f32)>)> {
         let mut all;
         let owners = if created.is_empty() {
             saved
@@ -147,6 +153,7 @@ impl Source {
         Ok((
             read(self.colors, owners)?,
             read_overlays(self.overlays, owners)?,
+            read_faded(self.faded, owners)?,
         ))
     }
 }
@@ -202,6 +209,30 @@ fn read_overlays(visit: VisitObjectOverlaysV1, owners: &[u64]) -> Result<Vec<Obj
     ensure!(
         usize::try_from(count).ok() == Some(rows.len()),
         "incomplete object overlay frame"
+    );
+    Ok(rows)
+}
+
+/// The owners that are half transparent, with their opacity.
+fn read_faded(visit: VisitFadedModelsV1, owners: &[u64]) -> Result<Vec<(u64, f32)>> {
+    extern "system" fn collect(context: *mut c_void, row: *const FadedModelV1) {
+        // SAFETY: read_faded owns the vector and the visitor lends a valid row.
+        let (rows, row) = unsafe { (&mut *context.cast::<Vec<(u64, f32)>>(), *row) };
+        rows.push((row.guid, row.opacity));
+    }
+    let mut rows = Vec::new();
+    // SAFETY: the ID array and the output vector outlive the synchronous visit.
+    let count = unsafe {
+        visit(
+            owners.as_ptr(),
+            owners.len(),
+            Some(collect),
+            std::ptr::from_mut(&mut rows).cast(),
+        )
+    };
+    ensure!(
+        usize::try_from(count).ok() == Some(rows.len()),
+        "incomplete faded model frame"
     );
     Ok(rows)
 }
@@ -302,6 +333,29 @@ mod tests {
         );
         assert!(read_overlays(visit, &[])?.is_empty());
         assert!(read_overlays(visit, &[id, 5]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn faded_models_keep_their_owner_and_reject_a_partial_frame() -> Result<()> {
+        use oh_scriptcore::model_frame::materials::FadedModelSinkV1;
+        unsafe extern "system" fn visit(
+            ids: *const u64,
+            count: usize,
+            sink: Option<FadedModelSinkV1>,
+            context: *mut c_void,
+        ) -> i32 {
+            let row = FadedModelV1 {
+                // SAFETY: the test always lends at least one ID.
+                guid: unsafe { *ids },
+                opacity: 0.25,
+            };
+            sink.unwrap()(context, &row);
+            count as i32
+        }
+        let id = (1 << 61) + 4;
+        assert_eq!(read_faded(visit, &[id])?, [(id, 0.25)]);
+        assert!(read_faded(visit, &[id, 5]).is_err());
         Ok(())
     }
 

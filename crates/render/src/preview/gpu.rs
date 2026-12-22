@@ -40,7 +40,7 @@ pub use world_terrain::{
 };
 
 const COLOR: TextureFormat = TextureFormat::Rgba8Unorm;
-/// The stencil lets a fading character colour each pixel once.
+/// The stencil lets a fading model colour each pixel once.
 const DEPTH: TextureFormat = TextureFormat::Depth24PlusStencil8;
 const ATTRIBUTES: [VertexAttribute; 3] =
     vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2];
@@ -658,8 +658,8 @@ fn write_instance_stream<T: bytemuck::Pod>(
 pub struct InstanceBatch<'a> {
     pub mesh: &'a GpuMesh,
     pub instances: std::ops::Range<u32>,
-    /// One for a solid batch. The scene pass blends a billboard batch below one
-    /// over the solid geometry. At zero it only casts a shadow.
+    /// One for a solid batch. The scene pass blends a batch below one over the
+    /// solid geometry. At zero it only casts a shadow.
     pub opacity: f32,
 }
 
