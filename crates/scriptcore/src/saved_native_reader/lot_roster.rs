@@ -57,6 +57,7 @@ pub(super) fn transfer_created(reader: &mut Reader, guid: u64, destination: u64)
     reader.object_tuning.forget(guid);
     reader.locations.moved(guid);
     super::motion::place_created(reader, guid);
+    super::routes::door_portals::follow(reader, guid, false);
     reader.touch(guid);
     true
 }

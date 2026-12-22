@@ -330,3 +330,465 @@ pub(crate) fn stair_ends() -> Vec<([u64; 2], NodePoint, Option<i8>)> {
     .expect("search world");
     ends
 }
+
+/// Take a saved flight away, put it back, build a copy of it under another
+/// owner and take that away too. The planner must see the saved passages
+/// again after each return and none in between. Returns whether a plan
+/// climbed the flight, before and after.
+pub(crate) fn rebuild_flight(lot: u64, stair: oh_formats::lot::ModularStairPlacement) -> [bool; 2] {
+    let foot_and_head = passages(lot, stair.owner)[0].1;
+    let climb = |plans: &[TracedPlan]| {
+        let mut path = None;
+        replay(plans, |_, done| path = Some((done.status, done.nodes)));
+        path.unwrap()
+    };
+    let plan = [TracedPlan {
+        start: foot_and_head[0],
+        goal: foot_and_head[1],
+        flags: 0x0100_8000,
+        mode: 3,
+    }];
+    let saved = passages(lot, stair.owner);
+    let before = climb(&plan);
+    let edit = |stair, present| {
+        let mut readers = super::super::READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        slot_portals::edit_flight(reader, lot, stair, present, true).expect("known flight");
+    };
+    edit(stair, false);
+    assert!(passages(lot, stair.owner).is_empty(), "{stair:?}");
+    edit(stair, true);
+    assert_same(&passages(lot, stair.owner), &saved);
+    let after = climb(&plan);
+    assert_eq!(after.0, before.0, "{stair:?}");
+    let climbed = [&before, &after].map(|(_, nodes)| nodes.iter().any(|n| n.2 == stair.owner));
+
+    edit(stair, false);
+    let copy = oh_formats::lot::ModularStairPlacement { owner: 77, ..stair };
+    for _ in 0..2 {
+        edit(copy, true);
+        assert_same(&passages(lot, copy.owner), &saved);
+        edit(copy, false);
+        assert!(passages(lot, copy.owner).is_empty(), "{stair:?}");
+    }
+    edit(stair, true);
+    assert_same(&passages(lot, stair.owner), &saved);
+    climbed
+}
+
+/// Demolish a saved flight and build the same one with the build tool, each
+/// with undo and redo, then demolish the saved one while it is hidden.
+/// `style` is the product of the flight.
+pub(crate) fn flight_through_the_tool(
+    lot: u64,
+    stair: oh_formats::lot::ModularStairPlacement,
+    style: oh_dbpf::Tgi,
+) {
+    use crate::{
+        saved_native_reader::tool_edit::{build, change_history, Gesture},
+        scene_pick::kind,
+    };
+    const EMPTY: oh_dbpf::Tgi = oh_dbpf::Tgi {
+        type_id: 0,
+        group: 0,
+        instance: 0,
+    };
+    let (undo, redo) = (|| change_history(false), || change_history(true));
+    let saved = passages(lot, stair.owner);
+    let foot = saved[0].1[0];
+    let height = crate::saved_native_reader::object_position(stair.owner)[1];
+    let world = |[x, z]: [f32; 2]| {
+        let readers = super::super::READERS.lock().unwrap();
+        let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+        let plot = routing.lots.iter().find(|plot| plot.id() == lot).unwrap();
+        plot.local_to_world([x, height, z])
+    };
+    let gesture = |tool, start, end| Gesture {
+        tool,
+        keys: [style, EMPTY, EMPTY],
+        xml: None,
+        mode: 0,
+        modifiers: 0,
+        start,
+        end,
+        target: kind::OBJECT,
+        turn: stair.orientation as i32,
+        dimensions: None,
+        stairs: (saved.len() as u32, false),
+        single_sector: false,
+    };
+    let on_foot = [foot.x, height, foot.z];
+    let demolish = || build(gesture(12, on_foot, on_foot));
+    let owners = || {
+        let readers = super::super::READERS.lock().unwrap();
+        let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+        routing.flight_owners(lot)
+    };
+    let before = owners();
+
+    assert!(demolish(), "{stair:?}");
+    assert!(passages(lot, stair.owner).is_empty());
+    undo();
+    assert_same(&passages(lot, stair.owner), &saved);
+    redo();
+    assert!(passages(lot, stair.owner).is_empty());
+
+    let corner = world([stair.from.x, stair.from.z]);
+    assert!(build(gesture(16, corner, corner)), "{stair:?}");
+    let made = owners().into_iter().find(|owner| !before.contains(owner));
+    let made = made.expect("a new flight");
+    assert_same(&passages(lot, made), &saved);
+    undo();
+    assert!(passages(lot, made).is_empty());
+    redo();
+    assert_same(&passages(lot, made), &saved);
+    assert!(demolish(), "{stair:?}");
+    assert!(passages(lot, made).is_empty());
+    undo();
+    assert_same(&passages(lot, made), &saved);
+    // The new flight again and the first demolition.
+    undo();
+    undo();
+    assert!(passages(lot, made).is_empty());
+    assert_same(&passages(lot, stair.owner), &saved);
+
+    // Scripts take the passages of a hidden flight away.
+    let mut readers = super::super::READERS.lock().unwrap();
+    let reader = readers.active.as_mut().unwrap();
+    assert!(reader
+        .routing
+        .as_mut()
+        .unwrap()
+        .remove_portals(lot, stair.owner));
+    reader.portal_edits.remove(lot, stair.owner);
+    drop(readers);
+    assert!(demolish(), "{stair:?}");
+    for step in [undo as fn(), redo, undo] {
+        step();
+        assert!(passages(lot, stair.owner).is_empty(), "{stair:?}");
+    }
+    assert_eq!(owners(), before);
+}
+
+/// Compares the passages that every saved door gets with its saved ones.
+/// Returns the number of doors and passages and what differs.
+pub(crate) fn compare_saved_doors() -> (usize, usize, Vec<String>) {
+    let mut readers = super::super::READERS.lock().unwrap();
+    let reader = readers.active.as_mut().unwrap();
+    let doors = door_portals::saved_doors(reader);
+    let (mut count, mut differing) = (0, Vec::new());
+    for &(lot, owner) in &doors {
+        let made = door_portals::passages_of(reader, owner, lot).expect("known door");
+        let routing = reader.routing.as_ref().unwrap();
+        let mut saved: Vec<_> = routing.portals_for_owner(lot, owner).copied().collect();
+        count += saved.len();
+        let mut extra = Vec::new();
+        for passage in &made {
+            match saved
+                .iter()
+                .position(|p| slot_portals::matches_pair(p, &passage.pair))
+            {
+                Some(index) => drop(saved.remove(index)),
+                None => extra.push(passage.pair),
+            }
+        }
+        if !extra.is_empty() || !saved.is_empty() {
+            differing.push(format!(
+                "{lot:016X} {owner:016X} made {extra:?} saved {saved:?}"
+            ));
+        }
+    }
+    (doors.len(), count, differing)
+}
+
+/// What a plan through a door found: with the door, without it, and with a
+/// new one of the same kind in its place.
+pub(crate) struct DoorPlans {
+    pub(crate) through: [bool; 3],
+    pub(crate) found: [bool; 3],
+    /// The door stood above the ground floor.
+    pub(crate) upstairs: bool,
+    /// A storey higher its passages led over that storey.
+    pub(crate) raised: bool,
+}
+
+/// Takes every `step`-th saved door out, puts a new one there, moves, turns
+/// and sells that, and brings the saved door back.
+pub(crate) fn replace_doors(step: usize) -> Vec<DoorPlans> {
+    use crate::saved_native_reader::{
+        motion, object_position,
+        rooms::{entrance::set_front_door, front_door},
+        set_object_position, tool_edit, READERS,
+    };
+    let doors = {
+        let readers = READERS.lock().unwrap();
+        door_portals::saved_doors(readers.active.as_ref().unwrap())
+    };
+    let mut plans = Vec::new();
+    let doors: Vec<_> = doors.into_iter().step_by(step).collect();
+    for (index, &(lot, door)) in doors.iter().enumerate() {
+        let saved = passages(lot, door);
+        let [start, goal] = saved[0].1;
+        let plan = [TracedPlan {
+            start,
+            goal,
+            flags: 0x0100_8000,
+            mode: 3,
+        }];
+        let walk = |owner: u64| {
+            let mut answer = None;
+            replay(&plan, |_, done| {
+                let through = done.nodes.iter().any(|node| node.2 == owner);
+                answer = Some((through, done.status == Ok(PLANNED)));
+            });
+            answer.unwrap()
+        };
+        let with_saved = walk(door);
+        let suspended = tool_edit::suspend(door);
+        assert!(passages(lot, door).is_empty(), "{door:016X}");
+        let without = walk(door);
+
+        let (copy, pose) = new_door_like(door);
+        let [x, y, z] = pose.position;
+        let place = || {
+            set_object_position(copy, pose.position);
+            let mut readers = READERS.lock().unwrap();
+            let reader = readers.active.as_mut().unwrap();
+            motion::place_pose(reader, copy, pose).expect("pose");
+        };
+        place();
+        assert_same(&passages(lot, copy), &saved);
+        let with_new = walk(copy);
+        let chosen = front_door(lot, 1);
+        assert!(set_front_door(lot, copy, 1), "{door:016X}");
+        assert_eq!(front_door(lot, 1), copy);
+        // One tile aside: the old place has no passage left.
+        set_object_position(copy, [x + 1., y, z]);
+        let moved = passages(lot, copy);
+        assert_eq!(moved.len(), saved.len(), "{door:016X}");
+        for ((_, moved), (_, saved)) in moved.iter().zip(&saved) {
+            for (moved, saved) in moved.iter().zip(saved) {
+                assert!((moved.x - saved.x - 1.).abs() < 0.01, "{door:016X}");
+                assert!((moved.z - saved.z).abs() < 0.01, "{door:016X}");
+            }
+        }
+        place();
+        assert_same(&passages(lot, copy), &saved);
+        set_object_position(copy, [x, y + 3., z]);
+        let higher = passages(lot, copy);
+        assert_eq!(higher.len(), saved.len(), "{door:016X}");
+        let mut levels = higher.iter().zip(&saved);
+        let raised = levels.all(|(higher, saved)| higher.1[0].level == saved.1[0].level + 1);
+        // To the next sampled door on another lot, and back.
+        let next = doors.iter().cycle().skip(index + 1).find(|d| d.0 != lot);
+        let &(other, there) = next.expect("a door on another lot");
+        set_object_position(copy, object_position(there));
+        assert!(passages(lot, copy).is_empty(), "{door:016X}");
+        assert_eq!(passages(other, copy).len(), saved.len(), "{door:016X}");
+        place();
+        assert!(passages(other, copy).is_empty(), "{door:016X}");
+        assert_same(&passages(lot, copy), &saved);
+        let sold = tool_edit::suspend(copy);
+        assert!(passages(lot, copy).is_empty(), "{door:016X}");
+        assert_eq!(front_door(lot, 1), 0);
+        assert!(!set_front_door(lot, copy, 1));
+        tool_edit::restore_suspended(sold);
+        assert_same(&passages(lot, copy), &saved);
+        drop(tool_edit::suspend(copy));
+        tool_edit::restore_suspended(suspended);
+        assert_same(&passages(lot, door), &saved);
+        assert_eq!(walk(door), with_saved, "{door:016X}");
+        assert!(set_front_door(lot, chosen, 1));
+        plans.push(DoorPlans {
+            through: [with_saved.0, without.0, with_new.0],
+            found: [with_saved.1, without.1, with_new.1],
+            upstairs: start.level > 0,
+            raised,
+        });
+    }
+    plans
+}
+
+/// Moves a door of the lot with the most passages to and fro. Returns the
+/// number of these passages, the times of the moves and that of reading the
+/// tables after each, in milliseconds.
+pub(crate) fn time_door_moves() -> (usize, Vec<f64>, Vec<f64>) {
+    use crate::saved_native_reader::{object_position, set_object_position, READERS};
+    let (count, lot, door) = {
+        let readers = READERS.lock().unwrap();
+        let reader = readers.active.as_ref().unwrap();
+        let routing = reader.routing.as_ref().unwrap();
+        let count = |lot| routing.portal_count(lot);
+        let doors = door_portals::saved_doors(reader).into_iter();
+        let largest = doors.max_by_key(|&(lot, _)| count(lot));
+        let (lot, door) = largest.unwrap();
+        (count(lot), lot, door)
+    };
+    let [x, y, z] = object_position(door);
+    let (mut moves, mut tables) = (Vec::new(), Vec::new());
+    for turn in 0..10 {
+        let start = std::time::Instant::now();
+        set_object_position(door, [x + f32::from(turn % 2 == 0), y, z]);
+        moves.push(start.elapsed().as_secs_f64() * 1e3);
+        let start = std::time::Instant::now();
+        assert!(!passages(lot, door).is_empty());
+        tables.push(start.elapsed().as_secs_f64() * 1e3);
+    }
+    (count, moves, tables)
+}
+
+/// Takes every other owner of a passage out and brings it back. Returns how
+/// many plans led through its passages before, meanwhile and afterwards.
+pub(crate) fn suspend_other_owners(limit: usize) -> [usize; 3] {
+    use crate::saved_native_reader::{tool_edit, READERS};
+    let owners: Vec<_> = {
+        let readers = READERS.lock().unwrap();
+        let reader = readers.active.as_ref().unwrap();
+        let routing = reader.routing.as_ref().unwrap();
+        let other = |&(_, owner): &(u64, u64)| {
+            reader.world.handle_for_guid(owner).is_some()
+                && !routing.has_stair(owner)
+                && !door_portals::owns(reader, owner)
+        };
+        routing.portal_owners().into_iter().filter(other).collect()
+    };
+    let step = owners.len().div_ceil(limit).max(1);
+    let mut through = [0; 3];
+    for (lot, owner) in owners.into_iter().step_by(step) {
+        let saved = passages(lot, owner);
+        let plans: Vec<_> = saved
+            .iter()
+            .map(|&(_, [start, goal])| TracedPlan {
+                start,
+                goal,
+                flags: 0x0100_8000,
+                mode: 3,
+            })
+            .collect();
+        let count = || {
+            let mut count = 0;
+            replay(&plans, |_, done| {
+                count += usize::from(done.nodes.iter().any(|node| node.2 == owner));
+            });
+            count
+        };
+        through[0] += count();
+        let suspended = tool_edit::suspend(owner);
+        through[1] += count();
+        tool_edit::restore_suspended(suspended);
+        through[2] += count();
+        assert_same(&passages(lot, owner), &saved);
+    }
+    through
+}
+
+/// A created object with the catalog record, slots and footprint of a saved
+/// door, and the pose of that door.
+fn new_door_like(door: u64) -> (u64, oh_world::native_objects::NativeTransform) {
+    use crate::saved_native_reader::{
+        add_object_to_managers, footprints, publish_object, stage_catalog_object, CatalogModel,
+        DETACHED_POSITION, READERS,
+    };
+    use oh_world::native_objects::appearance::Appearance;
+    let (state, pose, footprint) = {
+        let mut readers = READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        footprints::load_saved(reader, door);
+        let handle = reader.world.handle_for_guid(door).unwrap();
+        let pose = reader.world.current_rigid_transform(door).unwrap();
+        let state = reader.world.get(handle).unwrap().clone();
+        let Some(footprints::ObjectFootprint::Loaded(footprint)) = reader.footprints.get(&door)
+        else {
+            panic!("no footprint: {door:016X}");
+        };
+        (state, pose, footprint.clone())
+    };
+    let model = CatalogModel {
+        visual: state.visual,
+        slots: Some(state.slot_resource),
+        footprint: Some([None; 2]),
+        has_transform: true,
+        appearance: Appearance::from_catalog(true, true),
+        steering: None,
+        lighting: None,
+    };
+    let staged = stage_catalog_object(state.catalog.unwrap(), model, Default::default()).unwrap();
+    assert!(publish_object(staged));
+    let managed = add_object_to_managers(staged.guid, 0, DETACHED_POSITION, [0., 0., 1.]);
+    assert_eq!(managed, 1);
+    let mut footprint = footprint;
+    footprint.registered = true;
+    let mut readers = READERS.lock().unwrap();
+    let reader = readers.active.as_mut().unwrap();
+    let footprint = footprints::ObjectFootprint::Loaded(footprint);
+    reader.footprints.insert(staged.guid, footprint);
+    (staged.guid, pose)
+}
+
+type Passage = crate::route_search::planner::portal_cost::PortalObject;
+
+/// The owner's passages in the planner's table, in the order they were made,
+/// and the world points of their ends.
+fn passages(lot: u64, owner: u64) -> Vec<(Passage, [PlanPoint; 2])> {
+    let package = crate::save_resource_scope::active_package()
+        .ok()
+        .flatten()
+        .expect("mounted package");
+    let readers = super::super::READERS.lock().expect("reader lock");
+    let reader = readers.active.as_ref().expect("mounted reader");
+    let ground = |x, z| ground_height(reader, &package, x, z);
+    let world = SavedSearchWorld::from_routing(
+        reader,
+        &package,
+        &reader.routes.cache,
+        &ground,
+        WorldSources::default(),
+        RouteFilter::default(),
+        None,
+    )
+    .expect("search world");
+    let view = world.lot(lot).expect("lot");
+    let table = world.lot_portals(lot, None).expect("portal table");
+    // The ground outside.
+    let table = table.prepared(4).ok().expect("current portal table");
+    let list = table.connectivity.portal_list.iter();
+    let mut made: Vec<_> = list.filter(|p| p.owner == owner).collect();
+    made.sort_by_key(|p| p.number);
+    made.into_iter()
+        .map(|p| {
+            let ends = p.ends.map(|end| {
+                let [x, z] = view.world_xz([end.x, end.z]);
+                PlanPoint {
+                    x,
+                    z,
+                    level: end.level,
+                }
+            });
+            (Passage::clone(p), ends)
+        })
+        .collect()
+}
+
+/// Equal but for the owner, the identity and the last digits of the points.
+fn assert_same(made: &[(Passage, [PlanPoint; 2])], saved: &[(Passage, [PlanPoint; 2])]) {
+    assert_eq!(made.len(), saved.len());
+    for ((made, _), (saved, _)) in made.iter().zip(saved) {
+        let mut same = made.clone();
+        (same.id, same.number, same.owner) = (saved.id, saved.number, saved.owner);
+        let near = |a: &mut NodePoint, b: &NodePoint| {
+            // The limit within which the original takes them for the same.
+            if (a.x - b.x).abs().max((a.z - b.z).abs()) < 0.005 {
+                (a.x, a.z) = (b.x, b.z);
+            }
+        };
+        for (a, b) in same.ends.iter_mut().zip(&saved.ends) {
+            near(a, b);
+        }
+        for (a, b) in same.variants.iter_mut().zip(&saved.variants) {
+            for (a, b) in a.points.iter_mut().zip(&b.points) {
+                near(a, b);
+            }
+        }
+        assert_eq!(&same, saved);
+    }
+}

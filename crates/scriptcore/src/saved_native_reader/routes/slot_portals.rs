@@ -7,8 +7,10 @@ use crate::{
         world_lot::{LotPoint, LotView},
         world_slots::local_matrix,
     },
+    saved_world_routing::SavedWorldRouting,
 };
 use oh_formats::{
+    lot::ModularStairPlacement,
     lot_routing::{PortalCost, PortalEndpoint as End},
     objd, types,
 };
@@ -86,7 +88,7 @@ impl Kind {
 }
 
 pub(super) struct Generated {
-    pair: PortalCost,
+    pub(super) pair: PortalCost,
     pub(super) permissions: u64,
     pub(super) variants: Vec<([End; 4], u64)>,
 }
@@ -156,8 +158,9 @@ impl Generated {
         Ok(generated)
     }
 
-    /// The passage of a door with Pets installed.
-    pub(super) fn door(pair: PortalCost, record: &objd::Routing) -> Self {
+    /// The passage of a door for people and pets. `wide` tells whether a
+    /// gate has room for large animals.
+    pub(super) fn door(pair: PortalCost, record: &objd::Routing, wide: bool) -> Self {
         // Bit 8 of the build categories opens the default ends to one more
         // class of path types.
         let mut permissions = 0xffff_ffff_c0e7_8fff;
@@ -165,10 +168,9 @@ impl Generated {
         let mut variants = Vec::new();
         if let Some(legs) = legs(pair) {
             variants.push((legs([0.066, 0.271, 0.066, 0.271]), 0x18_0780));
-            // A gate two tiles wide that the catalog does not close to large
-            // animals.
+            // A wide gate that the catalog does not close to large animals.
             if record.build_categories & (1 << 3) != 0
-                && record.passage_width == 2
+                && wide
                 && record.secondary_flags & (1 << 4) == 0
             {
                 variants.push((legs([-0.325, 1.6, -0.325, 1.6]), 0x100_7780));
@@ -258,7 +260,7 @@ fn generate(
         return Ok(None);
     };
     let pose = reader.world.world_pose(owner).ok_or(Unsupported)?;
-    let pets = crate::resources::installed_product_flags() & 0x200 != 0;
+    let pets = pets_installed();
     super::obstruction::query_world(reader, RouteFilter::default(), |world| {
         let view = world.lot(lot).ok_or(Unsupported)?;
         let end = |i: usize| -> Result<End, Unsupported> {
@@ -294,6 +296,62 @@ fn generate(
     })
 }
 
+/// The passages of a modular flight, one per lane. Such a flight has no slot
+/// table of its own, its record gives the lanes.
+fn flight(stair: &ModularStairPlacement, pets: bool) -> Result<Vec<Generated>, Unsupported> {
+    SavedWorldRouting::stair_lanes(stair)
+        .ok_or(Unsupported)?
+        .into_iter()
+        .map(|pair| Generated::new(Kind::Stairs, pair, pets, |_| Err(Unsupported)))
+        .collect()
+}
+
+fn reconcile_flight(reader: &mut Reader, owner: u64, lot: u64) -> Result<bool, Unsupported> {
+    let routing = reader.routing.as_mut().ok_or(Unsupported)?;
+    let Some(stair) = routing.modular_stair(lot, owner) else {
+        if routing.portals_for_owner(lot, owner).next().is_some() {
+            return Err(Unsupported);
+        }
+        // The script of a new flight starts before its record is written, and
+        // a demolished one has none. A flight of the save must have one. It
+        // stays closed without it, which is no reason to end the session.
+        let expected =
+            !reader.dynamic.contains_key(&owner) && !reader.unmanaged.contains_key(&owner);
+        if expected {
+            let call = "RouteManager_AddStairPortals";
+            routing.refuse_once(call, owner, "no readable record, the flight stays closed");
+        }
+        return Ok(false);
+    };
+    let generated = flight(stair, pets_installed())?;
+    apply(reader, owner, lot, Kind::Stairs.into(), generated)
+}
+
+/// Put a modular flight on its lot or take it away, with its passages.
+///
+/// `open` tells whether the flight had passages before: a hidden one has
+/// none, and putting it back leaves it closed.
+pub(in crate::saved_native_reader) fn edit_flight(
+    reader: &mut Reader,
+    lot: u64,
+    stair: ModularStairPlacement,
+    present: bool,
+    open: bool,
+) -> Option<()> {
+    let routing = reader.routing.as_mut()?;
+    routing.edit_stair(lot, stair, present);
+    if present && open {
+        reconcile_flight(reader, stair.owner, lot).ok()?;
+    } else if routing.remove_portals(lot, stair.owner) {
+        reader.portal_edits.remove(lot, stair.owner);
+    }
+    Some(())
+}
+
+fn pets_installed() -> bool {
+    crate::resources::installed_product_flags() & 0x200 != 0
+}
+
 pub(super) fn reconcile(
     reader: &mut Reader,
     owner: u64,
@@ -320,25 +378,56 @@ pub(super) fn reconcile(
         return Ok(false);
     };
     let Some(key) = object.slot_resource else {
-        if kind == Kind::Stairs
-            && object.has_slots()
-            && !reader
-                .routing
-                .as_ref()
-                .is_some_and(|w| w.stair_portals_unchanged(lot, owner))
-        {
-            return Err(Unsupported);
-        }
-        return Ok(false);
+        return if kind == Kind::Stairs && object.has_slots() {
+            reconcile_flight(reader, owner, lot)
+        } else {
+            Ok(false)
+        };
     };
     let Some(generated) = generate(reader, owner, lot, kind, key)? else {
         return Ok(false);
     };
+    apply(reader, owner, lot, kind.into(), generated)
+}
+
+/// How [`apply`] marks new passages and what it does with the others.
+#[derive(Clone, Copy)]
+pub(super) struct Marks {
+    pub(super) tag: u32,
+    pub(super) one_way: bool,
+    /// The object did not move. Passages that match nothing stay, and one at
+    /// the same place matches on any level.
+    pub(super) unmoved: bool,
+}
+
+impl From<Kind> for Marks {
+    fn from(kind: Kind) -> Self {
+        Self {
+            tag: 0xb0c2,
+            one_way: kind.one_way(),
+            unmoved: false,
+        }
+    }
+}
+
+/// Keep the live passages that match a generated one, add the missing ones
+/// and remove the rest.
+pub(super) fn apply(
+    reader: &mut Reader,
+    owner: u64,
+    lot: u64,
+    marks: Marks,
+    generated: Vec<Generated>,
+) -> Result<bool, Unsupported> {
     let routing = reader.routing.as_mut().ok_or(Unsupported)?;
     let mut saved: Vec<_> = routing.portals_for_owner(lot, owner).copied().collect();
     let mut changed = false;
     for candidate in generated {
-        if let Some(i) = saved.iter().position(|p| matches_pair(p, &candidate.pair)) {
+        let same = |p: &PortalCost| match marks.unmoved {
+            true => same_place(p, &candidate.pair),
+            false => matches_pair(p, &candidate.pair),
+        };
+        if let Some(i) = saved.iter().position(same) {
             saved.remove(i);
             continue;
         }
@@ -349,14 +438,17 @@ pub(super) fn reconcile(
         let handle = reader.portal_edits.add(
             lot,
             candidate.pair,
-            0xb0c2,
-            i32::from(kind.one_way()),
+            marks.tag,
+            i32::from(marks.one_way),
             candidate.permissions,
         );
         for (points, mask) in candidate.variants {
             reader.portal_edits.add_variant(handle, points, mask);
         }
         reader.portal_edits.destroy_handle(handle);
+    }
+    if marks.unmoved {
+        return Ok(changed);
     }
     for pair in saved {
         if routing.remove_portal_pair(lot, pair) {
@@ -367,10 +459,14 @@ pub(super) fn reconcile(
     Ok(changed)
 }
 
-fn matches_pair(left: &PortalCost, right: &PortalCost) -> bool {
-    let close = |a: End, b: End| {
-        a.level == b.level && (a.x - b.x).abs() < 0.005 && (a.z - b.z).abs() < 0.005
-    };
+pub(super) fn matches_pair(left: &PortalCost, right: &PortalCost) -> bool {
+    let levels = |p: &PortalCost| [p.start.level, p.end.level];
+    levels(left) == levels(right) && same_place(left, right)
+}
+
+/// Matches on any level.
+fn same_place(left: &PortalCost, right: &PortalCost) -> bool {
+    let close = |a: End, b: End| (a.x - b.x).abs() < 0.005 && (a.z - b.z).abs() < 0.005;
     left.owner == right.owner && close(left.start, right.start) && close(left.end, right.end)
 }
 
@@ -400,6 +496,7 @@ pub(crate) fn refresh(owner: u64, kind: u8) -> i8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use oh_formats::lot::{self, ModularStairPoint};
     #[test]
     fn enabled_pairs_follow_the_direction_of_the_slot_table() {
         assert_eq!(Kind::Stairs.indices(4).unwrap(), [[1, 0], [3, 2]]);
@@ -416,6 +513,9 @@ mod tests {
         b.cost = 19.;
         b.start.x += 0.004;
         assert!(matches_pair(&a, &b));
+        b.start.level = 1;
+        assert!(!matches_pair(&a, &b) && same_place(&a, &b));
+        b.start.level = 0;
         std::mem::swap(&mut b.start, &mut b.end);
         assert!(!matches_pair(&a, &b));
     }
@@ -566,5 +666,104 @@ mod tests {
         }
         println!("{found:?} saved stair passages, worst gap {worst} m");
         assert_eq!(found, [0, 510, 2]);
+    }
+
+    fn record(orientation: u32, from: [f32; 2], to: [f32; 2]) -> ModularStairPlacement {
+        let point = |[x, z]: [f32; 2], level| ModularStairPoint { x, z, level };
+        ModularStairPlacement {
+            owner: 7,
+            id: 1,
+            state: None,
+            orientation,
+            from: point(from, 1),
+            to: point(to, 0),
+        }
+    }
+
+    #[test]
+    fn a_modular_flight_has_one_passage_per_lane_with_its_pet_variants() {
+        // Sixteen steps of 0.25 m along X, two lanes across Z.
+        let wide = record(0, [3., 6.], [7., 4.]);
+        let made = flight(&wide, true).unwrap();
+        let ends: Vec<_> = made.iter().map(|g| [g.pair.start, g.pair.end]).collect();
+        let point = |x, z, level| End { x, z, level };
+        let expected = [
+            [point(7.626, 5.5, 0), point(2.794, 5.5, 1)],
+            [point(7.626, 4.5, 0), point(2.794, 4.5, 1)],
+        ];
+        for (made, expected) in ends.iter().zip(expected) {
+            for (made, expected) in made.iter().zip(expected) {
+                assert_eq!(made.level, expected.level);
+                assert!((made.x - expected.x).abs() < 1e-4, "{ends:?}");
+                assert!((made.z - expected.z).abs() < 1e-4, "{ends:?}");
+            }
+        }
+        for passage in &made {
+            assert_eq!((passage.pair.owner, passage.pair.cost), (7, 5.));
+            assert_eq!(passage.permissions, 0x7ff);
+            assert_eq!(passage.variants.len(), 1);
+            assert_eq!(passage.variants[0].1, 0xdb_0780);
+        }
+        // One step.
+        let step = flight(&record(4, [3., 4.], [2.75, 5.]), true).unwrap();
+        assert_eq!(step.len(), 1);
+        assert_eq!(step[0].variants.len(), 2);
+        let plain = flight(&wide, false).unwrap();
+        assert!(plain
+            .iter()
+            .all(|g| g.permissions == u64::MAX && g.variants.is_empty()));
+        assert!(flight(&record(1, [3., 6.], [7., 4.]), true).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires the Aurora Skies P01 saved world"]
+    fn every_saved_modular_flight_gets_exactly_its_saved_passages() {
+        use crate::route_search::world_portals::LotPortals;
+        let path = std::env::var_os("OPENHOOD_TEST_SAVE_WORLD").expect("P01 save world");
+        let package = oh_dbpf::Package::open(std::path::PathBuf::from(path)).unwrap();
+        let entry = |type_id, instance| {
+            let mut entries = package.entries().iter();
+            entries.find(|e| e.tgi.type_id == type_id && e.tgi.instance == instance)
+        };
+        let (mut flights, mut passages, mut worst) = (0, 0, 0f32);
+        for lot in package.entries() {
+            if lot.tgi.type_id != types::LOT_LOCATION {
+                continue;
+            }
+            let Some(stairs) = entry(lot::MODULAR_STAIRS_TYPE, lot.tgi.instance) else {
+                continue;
+            };
+            let table = LotPortals::read(&package.read(lot).unwrap(), false).unwrap();
+            for stair in lot::parse_modular_stairs(&package.read(stairs).unwrap()).unwrap() {
+                let list = table.connectivity.portal_list.iter();
+                let mut saved: Vec<_> = list.filter(|p| p.owner == stair.owner).collect();
+                // The order they were made in; the saved list has another one.
+                saved.sort_by_key(|p| p.number);
+                let made = flight(&stair, true).unwrap();
+                assert_eq!(made.len(), saved.len(), "{stair:?}");
+                for (made, saved) in made.iter().zip(saved) {
+                    assert_eq!(made.pair.cost, saved.cost);
+                    assert_eq!(made.permissions, saved.permissions);
+                    assert_eq!(made.variants.len(), saved.variants.len());
+                    let ends = [made.pair.start, made.pair.end];
+                    let mut points: Vec<_> = ends.into_iter().zip(saved.ends).collect();
+                    for ((made, mask), saved) in made.variants.iter().zip(&saved.variants) {
+                        assert_eq!(*mask, saved.mask);
+                        points.extend(made.iter().copied().zip(saved.points));
+                    }
+                    for (made, saved) in points {
+                        assert_eq!(made.level, saved.level);
+                        let gap = (made.x - saved.x).abs().max((made.z - saved.z).abs());
+                        // The limit within which the original takes them for the same.
+                        assert!(gap < 0.005, "{stair:?}: {made:?} {saved:?}");
+                        worst = worst.max(gap);
+                    }
+                    passages += 1;
+                }
+                flights += 1;
+            }
+        }
+        println!("{flights} flights, {passages} passages, worst gap {worst} m");
+        assert_eq!(flights, 188);
     }
 }

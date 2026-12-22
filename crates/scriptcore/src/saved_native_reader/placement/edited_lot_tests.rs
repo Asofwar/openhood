@@ -4,12 +4,14 @@ use super::*;
 use crate::{
     route_search::{planner::job::PlanPoint, world::RouteFilter},
     saved_native_reader::{
-        destroy_saved, finish_editor_routing, footprints, motion, remove_portals, route_replay,
-        routes::{edited_lots, obstruction::query_world},
-        set_object_position, tool_edit, SavedPlacedLocation,
+        add_object_to_managers, destroy_saved, finish_editor_routing, footprints, motion,
+        publish_object, remove_portals, route_replay,
+        routes::{door_portals, edited_lots, obstruction::query_world},
+        set_object_position, stage_catalog_object, tool_edit, CatalogModel, SavedPlacedLocation,
     },
 };
 use created_shapes::{scratch_slot, write_to};
+use oh_world::native_objects::appearance::Appearance;
 use std::collections::BTreeSet;
 
 /// What a route search knows about the passages of a lot. The numbers of the
@@ -60,7 +62,7 @@ pub(super) fn rebuild() -> edited_lots::EditedLots {
     rebuild_after(&moved)
 }
 
-fn rebuild_after(moved: &[u64]) -> edited_lots::EditedLots {
+pub(super) fn rebuild_after(moved: &[u64]) -> edited_lots::EditedLots {
     let mut readers = READERS.lock().unwrap();
     let reader = readers.active.as_mut().unwrap();
     let start = std::time::Instant::now();
@@ -324,6 +326,136 @@ fn a_lot_edited_before_a_save_has_its_rooms_and_passages_after_it() {
             reader.portal_edits.remove(door.lot, 0x77);
         }
         assert_eq!(table(door.lot).passages, edited.passages);
+        assert_eq!(refusals(), [""; 0]);
+    });
+    std::fs::remove_dir_all(&slot).unwrap();
+}
+
+/// An object that was sold, but can still come back by undo, is not in the save.
+/// Its passages are in the routing data all the same.
+#[test]
+#[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_BOOT_SCRATCH"]
+fn a_save_between_sale_and_undo_brings_no_passage_back() {
+    let slot = scratch_slot("suspended");
+    let mut saved = None;
+    options::with_p01(|_| {
+        let sold = scripted()[0];
+        let before = table(sold.0);
+        let suspended = tool_edit::suspend(sold.1);
+        write_to(&slot);
+        tool_edit::restore_suspended(suspended);
+        assert_eq!(table(sold.0), before);
+        assert_ne!(passages(sold.0, sold.1), 0);
+        assert_eq!(refusals(), [""; 0]);
+        saved = Some(sold);
+    });
+    let sold = saved.unwrap();
+    options::with_save(&slot, |_| {
+        {
+            let readers = READERS.lock().unwrap();
+            let reader = readers.active.as_ref().unwrap();
+            assert!(reader.world.handle_for_guid(sold.1).is_none());
+        }
+        assert_ne!(passages(sold.0, sold.1), 0);
+        let found = rebuild();
+        assert_eq!(found.removed, [sold].into());
+        assert_eq!((found.rebuilt, found.refused), (vec![sold.0], vec![]));
+        assert_eq!(passages(sold.0, sold.1), 0);
+        assert_eq!(refusals(), [""; 0]);
+    });
+    std::fs::remove_dir_all(&slot).unwrap();
+}
+
+/// A door bought in play has no passage in the routing data of the first save,
+/// and a moved one has that of its old place.
+#[test]
+#[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_BOOT_SCRATCH"]
+fn doors_placed_before_a_save_have_their_passages_after_it() {
+    let made = |lot, owner| {
+        let readers = READERS.lock().unwrap();
+        let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+        let owned = routing.portals_for_owner(lot, owner);
+        // The save rounds the poses.
+        let round = |p: &lot_routing::PortalCost| {
+            let ends = [p.start, p.end].map(|end| {
+                let place = [end.x, end.z].map(|v| (v * 100.).round() as i32);
+                (place, end.level)
+            });
+            ends
+        };
+        let mut owned: Vec<_> = owned.map(round).collect();
+        owned.sort_unstable();
+        owned
+    };
+    let slot = scratch_slot("placed-doors");
+    let mut saved = None;
+    options::with_p01(|_| {
+        let doors: Vec<_> = {
+            let readers = READERS.lock().unwrap();
+            let reader = readers.active.as_ref().unwrap();
+            let mut owned: Vec<_> = reader.routing.as_ref().unwrap().object_portals().collect();
+            owned.sort_unstable();
+            owned.dedup();
+            owned.retain(|&(_, owner)| {
+                door_portals::owns(reader, owner) && reader.world.children(owner).next().is_none()
+            });
+            owned
+        };
+        let (model, moved) = (doors[0], doors[1]);
+        let old = made(moved.0, moved.1);
+        let (staged, home) = {
+            let readers = READERS.lock().unwrap();
+            let reader = readers.active.as_ref().unwrap();
+            let handle = reader.world.handle_for_guid(model.1).unwrap();
+            let object = reader.world.get(handle).unwrap();
+            let footprint = match reader.footprints.get(&model.1) {
+                Some(footprints::ObjectFootprint::Saved(saved)) => saved.resources,
+                Some(footprints::ObjectFootprint::Loaded(state)) => state.resources,
+                _ => panic!("{:016X} has no saved footprint", model.1),
+            };
+            let copy = CatalogModel {
+                visual: object.visual,
+                slots: Some(object.slot_resource),
+                footprint: Some(footprint),
+                has_transform: true,
+                appearance: Appearance::from_catalog(true, true),
+                steering: None,
+                lighting: None,
+            };
+            let home = reader.world.world_pose(model.1).unwrap().position;
+            ((object.catalog.unwrap(), copy), home)
+        };
+        let staged = stage_catalog_object(staged.0, staged.1, Default::default()).unwrap();
+        let bought = staged.guid;
+        assert!(publish_object(staged));
+        let at = [home[0] + 1., home[1], home[2]];
+        assert_eq!(add_object_to_managers(bought, 0, at, [0., 0., 1.]), 1);
+        set_object_position(bought, at);
+        let [x, y, z] = {
+            let readers = READERS.lock().unwrap();
+            let reader = readers.active.as_ref().unwrap();
+            reader.world.world_pose(moved.1).unwrap().position
+        };
+        set_object_position(moved.1, [x + 1., y, z]);
+        let bought = (model.0, bought);
+        let new = [bought, moved].map(|door| made(door.0, door.1));
+        assert!(new.iter().all(|new| !new.is_empty()));
+        assert_ne!(new[1], old);
+        assert_eq!(refusals(), [""; 0]);
+        write_to(&slot);
+        saved = Some((bought, moved, old, new));
+    });
+    let (bought, moved, old, new) = saved.unwrap();
+    options::with_save(&slot, |_| {
+        assert!(made(bought.0, bought.1).is_empty());
+        assert_eq!(made(moved.0, moved.1), old);
+        let found = rebuild();
+        assert_eq!([bought, moved].map(|door| made(door.0, door.1)), new);
+        for (door, new) in [bought, moved].into_iter().zip(&new) {
+            assert_eq!(passages(door.0, door.1), new.len());
+        }
+        assert_eq!(found.doors, [bought, moved].into());
+        assert_eq!(found.refused, [0; 0]);
         assert_eq!(refusals(), [""; 0]);
     });
     std::fs::remove_dir_all(&slot).unwrap();

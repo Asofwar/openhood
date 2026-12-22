@@ -560,6 +560,7 @@ pub(crate) mod sacs;
 #[cfg(native_stubs)]
 pub(crate) use routes::{
     avoidance as route_avoidance, create as create_routes, display as route_display,
+    door_portals::Doors,
     events as route_events,
     follow::{
         advance_routes, create_segment_before_route_end, edit_route_segment, find_route_obstacles,
@@ -2964,7 +2965,7 @@ pub(super) fn destruction_refused(guid: u64) -> bool {
                 || reader
                     .routing
                     .as_ref()
-                    .is_some_and(|routing| routing.has_transition(guid)))
+                    .is_some_and(|routing| routing.has_stair(guid)))
     })
 }
 
@@ -2979,23 +2980,26 @@ fn destroy_saved_in(reader: &mut Reader, guid: u64) -> Result<Option<bool>> {
     let Some(object) = reader.world.get(handle) else {
         return Ok(None);
     };
+    let remove_proxy = object.managed_record.is_some();
+    let sacs = object.sacs;
     ensure!(
         reader.pending_adds_started || INITIALIZING_READER.load(Ordering::Acquire) == reader.handle,
         "saved object destruction requires an initializing or published world"
     );
-    // Destroying an owner that never left its manager tears its shapes
-    // down as footprint event 0x0A does. Portals and stairs stay refused.
+    // Destroying an owner that never left its manager tears its portals and
+    // shapes down as footprint event 0x0A does. Stairs stay refused.
+    if !reader.routing.as_ref().is_some_and(|r| r.has_stair(guid)) {
+        drop_portals(reader, guid);
+    }
     if let Some(routing) = reader.routing.as_mut().filter(|r| r.has_owner(guid)) {
         ensure!(
             routing.remove_owner_shapes(guid),
-            "saved portal or stair owners need their native teardown"
+            "saved stair owners need their native teardown"
         );
     }
     if let Some(routing) = reader.routing.as_mut() {
         routing.forget_contours(guid);
     }
-    let remove_proxy = object.managed_record.is_some();
-    let sacs = object.sacs;
     slot_links::release_children(reader, guid)?;
     reader.slot_joints.remove(&guid);
     ensure!(
@@ -3179,6 +3183,7 @@ pub(crate) fn add_object_to_manager(guid: u64) {
     let pending = scene_entry::enter(reader, guid, ENTRY);
     reader.unmanaged.remove(&guid);
     motion::place_created(reader, guid);
+    routes::door_portals::follow(reader, guid, false);
     let world = reader.handle;
     drop(readers);
     resume_object_sounds(world, guid, pending);
@@ -4284,7 +4289,8 @@ pub(crate) fn remove_object_from_manager(guid: u64) {
         motion::remember_shape_poses(reader, guid);
     }
     let dynamic = reader.dynamic.contains_key(&guid);
-    if sends_exit && (created || dynamic) {
+    let stair = |reader: &Reader| reader.routing.as_ref().is_some_and(|r| r.has_stair(guid));
+    if sends_exit && (created || dynamic || !stair(reader)) {
         // The lot that the object leaves takes its portals out.
         drop_portals(reader, guid);
     }
@@ -5766,6 +5772,12 @@ fn update_room_marker(guid: u64, kind: u32, set: bool) {
 
 #[cfg_attr(not(native_stubs), allow(dead_code))]
 impl Reader {
+    /// The object is on no lot at the moment: sold, undone or taken along.
+    #[cfg(native_stubs)]
+    pub(super) fn is_unmanaged(&self, guid: u64) -> bool {
+        self.unmanaged.contains_key(&guid)
+    }
+
     /// Steps the query revision for a change of `guid` and of what hangs
     /// from it. A change that concerns anything else steps the bare counter.
     fn touch(&mut self, guid: u64) {

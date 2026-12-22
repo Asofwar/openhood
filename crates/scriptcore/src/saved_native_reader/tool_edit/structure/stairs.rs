@@ -3,8 +3,12 @@
 use super::super::{history, Gesture};
 use super::{bytes, ensure, lot, types, Context, Reader, Result, Tgi, Workspace, READERS};
 use crate::{
-    catalog_products::lists, design::swap, object_factory, resources::read_installed_resource,
-    route_search::world_lot::on_lot, saved_native_reader::add_object_to_managers,
+    catalog_products::lists,
+    design::swap,
+    object_factory,
+    resources::read_installed_resource,
+    route_search::world_lot::on_lot,
+    saved_native_reader::{add_object_to_managers, routes::slot_portals::edit_flight},
     saved_world_routing::SavedWorldRouting,
 };
 use oh_formats::{
@@ -12,7 +16,6 @@ use oh_formats::{
         ModularRailing as Railing, ModularStairGroup as Group, ModularStairPlacement as Flight,
         ModularStairPoint as Point, ModularStyle as Style,
     },
-    lot_routing::PortalCost,
     objd,
 };
 
@@ -26,15 +29,14 @@ type Face = (u32, [f32; 3], [Tgi; 3], Option<Vec<u16>>);
 
 pub(super) struct Path {
     stair: Flight,
-    portals: Vec<PortalCost>,
+    /// A hidden flight has no passages and comes back without them.
+    open: bool,
     created: bool,
 }
 
 impl Path {
     pub(super) fn update(&self, reader: &mut Reader, lot: u64, redo: bool) -> Option<()> {
-        let routing = reader.routing.as_mut()?;
-        routing.edit_stair(lot, self.stair, &self.portals, redo == self.created);
-        Some(())
+        edit_flight(reader, lot, self.stair, redo == self.created, self.open)
     }
 }
 
@@ -315,7 +317,7 @@ impl Workspace {
             .context("stair IDs exhausted")?;
         path.owner = owner;
         let [across, down] = axes(path.orientation).context("invalid turn")?;
-        let portals = SavedWorldRouting::stair_lanes(&path).context("invalid stair width")?;
+        SavedWorldRouting::stair_lanes(&path).context("invalid stair width")?;
         let style = self.stair_style(gesture.keys[0], types::STAIR_STYLE)?;
         let mut railings = Vec::new();
         if gesture.stairs.1 {
@@ -336,7 +338,7 @@ impl Workspace {
         }
         self.stair = Some(Path {
             stair: path,
-            portals,
+            open: true,
             created: true,
         });
         rows.push(Group {
@@ -363,13 +365,13 @@ impl Workspace {
             .as_ref()
             .and_then(|r| r.routing.as_ref())
             .context("missing routes")?;
-        let portals = routing
+        let open = routing
             .portals_for_owner(self.lot, path.owner)
-            .copied()
-            .collect();
+            .next()
+            .is_some();
         self.stair = Some(Path {
             stair: path,
-            portals,
+            open,
             created: false,
         });
         Ok(path)

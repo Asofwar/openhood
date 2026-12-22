@@ -133,6 +133,11 @@ pub(crate) struct SavedWorldRouting {
     pub(crate) portal_locks: HashMap<u64, bool>,
     shape_spaces: HashMap<u64, LotShapeSpaces>,
     stairs: HashMap<(u64, u64), oh_formats::lot::ModularStairPlacement>,
+    /// What was refused to an owner without ending the session. Each is
+    /// named in the log once.
+    refused: HashSet<(&'static str, u64)>,
+    #[cfg(native_stubs)]
+    pub(crate) doors: crate::saved_native_reader::Doors,
     /// Owners whose footprint flags differ from those their saved shapes were built from.
     stale_shapes: Tracked<HashSet<u64>>,
     /// Stale owners known to have left the place of their shapes.
@@ -740,7 +745,13 @@ impl SavedWorldRouting {
             || self.has_transition(owner)
     }
 
-    /// The owner has portals or a stair, whose teardown is not reconstructed.
+    /// The owner is a modular flight, whose teardown is not reconstructed.
+    #[cfg(native_stubs)]
+    pub(super) fn has_stair(&self, owner: u64) -> bool {
+        self.stairs.keys().any(|&(_, stair)| stair == owner)
+    }
+
+    /// The owner has portals or a stair.
     pub(super) fn has_transition(&self, owner: u64) -> bool {
         self.portals
             .values()
@@ -845,23 +856,50 @@ impl SavedWorldRouting {
                 .is_some_and(|lot| self.modular_stair(lot, owner).is_some())
     }
 
+    /// Write or remove the record of a modular flight. Its passages follow
+    /// separately.
     pub(crate) fn edit_stair(
         &mut self,
         lot: u64,
         stair: oh_formats::lot::ModularStairPlacement,
-        portals: &[lot_routing::PortalCost],
-        active: bool,
+        present: bool,
     ) {
-        let owner = stair.owner;
-        self.remove_portals(lot, owner);
-        if active {
-            self.stairs.insert((lot, owner), stair);
-            for &portal in portals {
-                self.add_portal(lot, portal);
-            }
+        if present {
+            self.stairs.insert((lot, stair.owner), stair);
         } else {
-            self.stairs.remove(&(lot, owner));
+            self.stairs.remove(&(lot, stair.owner));
         }
+    }
+
+    /// Name a refusal that leaves the session running, once for each owner.
+    pub(crate) fn refuse_once(&mut self, call: &'static str, owner: u64, reason: &str) {
+        if self.refused.insert((call, owner)) {
+            eprintln!("{call}: {reason}, object {owner:016X}");
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn refused(&self) -> &HashSet<(&'static str, u64)> {
+        &self.refused
+    }
+
+    #[cfg(test)]
+    pub(crate) fn portal_count(&self, lot: u64) -> usize {
+        self.portals.get(&lot).map_or(0, Vec::len)
+    }
+
+    /// Lots and owners of all passages.
+    #[cfg(test)]
+    pub(crate) fn portal_owners(&self) -> std::collections::BTreeSet<(u64, u64)> {
+        let lots = self.portals.iter();
+        lots.flat_map(|(&lot, list)| list.iter().map(move |p| (lot, p.owner)))
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn flight_owners(&self, lot: u64) -> std::collections::BTreeSet<u64> {
+        let owners = self.stairs.keys().filter(|key| key.0 == lot);
+        owners.map(|key| key.1).collect()
     }
 
     pub(crate) fn stair_lanes(
@@ -922,6 +960,32 @@ impl SavedWorldRouting {
                 .filter(|&owner| owner != 0 && owner as u16 != LOT_EDGE)
                 .map(move |owner| (lot, owner))
         })
+    }
+
+    /// The portals of a lot, for [`Self::take_back_portals`].
+    #[cfg(native_stubs)]
+    pub(super) fn portals_on(&self, lot: u64) -> Option<Vec<lot_routing::PortalCost>> {
+        self.portals.get(&lot).cloned()
+    }
+
+    #[cfg(native_stubs)]
+    pub(super) fn take_back_portals(
+        &mut self,
+        lot: u64,
+        saved: Option<Vec<lot_routing::PortalCost>>,
+    ) {
+        match saved {
+            Some(saved) => self.portals.insert(lot, saved),
+            None => self.portals.remove(&lot),
+        };
+    }
+
+    /// The lots on which the owner has a passage.
+    #[cfg(native_stubs)]
+    pub(super) fn portal_lots(&self, owner: u64) -> Vec<u64> {
+        let owned = |portals: &[lot_routing::PortalCost]| portals.iter().any(|p| p.owner == owner);
+        let lots = self.portals.iter().filter(|(_, portals)| owned(portals));
+        lots.map(|(&lot, _)| lot).collect()
     }
 
     /// World X/Z and level (raised to 0) of the lot's main entrance portal start.
@@ -1126,6 +1190,9 @@ impl SavedWorldRouting {
             settled: Tracked::default(),
             footings,
             removed_owners: Tracked::default(),
+            refused: HashSet::new(),
+            #[cfg(native_stubs)]
+            doors: Default::default(),
             #[cfg(native_stubs)]
             scripted: Default::default(),
             waiting: HashSet::new(),

@@ -193,7 +193,7 @@ fn complete(
                 if portal.door.is_some_and(horse_entries) {
                     return Err(Refusal::HorseEntries);
                 }
-                made = Some(Generated::door(pair, &record));
+                made = Some(Generated::door(pair, &record, record.passage_width == 2));
             }
         }
     }
@@ -216,6 +216,12 @@ fn complete(
     }))
 }
 
+/// The record of an installed or saved catalog object, if it can be read.
+pub(super) fn catalog_record(key: Tgi) -> Option<objd::Routing> {
+    let bytes = crate::object_factory::saved_or_catalog(key).ok()??;
+    record(&bytes).ok()
+}
+
 /// The catalog words as the original keeps them in memory.
 fn record(bytes: &[u8]) -> Result<objd::Routing, Refusal> {
     let mut record = objd::routing(bytes).map_err(|_| Refusal::Catalog)?;
@@ -227,7 +233,7 @@ fn record(bytes: &[u8]) -> Result<objd::Routing, Refusal> {
 
 /// Whether the owner has all four horse slots of this door. An unreadable
 /// table counts as such, since they cannot be ruled out.
-fn has_horse_entries(slots: Option<Tgi>, door: u32) -> bool {
+pub(super) fn has_horse_entries(slots: Option<Tgi>, door: u32) -> bool {
     let Some(key) = slots else {
         return false;
     };

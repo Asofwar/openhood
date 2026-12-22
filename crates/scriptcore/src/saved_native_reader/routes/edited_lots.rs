@@ -11,17 +11,19 @@ use anyhow::{anyhow, Context, Result};
 
 use super::{
     super::{
-        motion,
+        manager_of_object, motion,
         terrain::{prepare_lot, prepare_lot_without},
         Reader, SavedNativeReader, READERS,
     },
-    built_lots,
+    built_lots, door_portals,
     obstruction::query_world,
 };
 use crate::{
     route_plan::Unsupported,
     route_search::{planner::connectivity::LotConnectivity, world::RouteFilter},
 };
+
+use oh_formats::lot_routing::PortalCost;
 
 /// What the load did about the tables that did not fit.
 #[derive(Debug, Default, PartialEq)]
@@ -31,6 +33,8 @@ pub(crate) struct EditedLots {
     /// The lot and owner of the passages that were taken out, in order.
     pub(crate) removed: BTreeSet<(u64, u64)>,
     pub(crate) rebuilt: Vec<u64>,
+    /// The lot and owner of the doors that got other passages, in order.
+    pub(crate) doors: BTreeSet<(u64, u64)>,
     /// Lots whose tables could not be checked or built. They keep the saved
     /// ones, with the passages that should have gone.
     pub(crate) refused: Vec<u64>,
@@ -107,6 +111,7 @@ pub(in crate::saved_native_reader) fn rebuild(reader: &mut Reader, moved: &[u64]
         edited.rebuilt.push(id);
     }
     edited.refused.extend(close_shapes(reader, &edited.removed));
+    follow_doors(reader, moved, &mut edited);
     edited
 }
 
@@ -145,6 +150,68 @@ fn close_shapes(reader: &mut Reader, removed: &BTreeSet<(u64, u64)>) -> Vec<u64>
         }
     }
     refused
+}
+
+/// Gives the doors that were built or moved in play their passages, as the
+/// engine did when they were put there. A lot that cannot be built with them
+/// goes back to what it had.
+fn follow_doors(reader: &mut Reader, moved: &[u64], edited: &mut EditedLots) {
+    let mut doors = BTreeMap::<u64, Vec<u64>>::new();
+    for &owner in moved {
+        if !door_portals::owns(reader, owner) {
+            continue;
+        }
+        let Some(routing) = reader.routing.as_ref() else {
+            return;
+        };
+        let lot = manager_of_object(reader, owner).filter(|lot| reader.lot_ids.contains(lot));
+        let mut touched = routing.portal_lots(owner);
+        touched.extend(lot);
+        if let Some(lot) = lot.filter(|_| touched.iter().all(|id| !edited.refused.contains(id))) {
+            doors.entry(lot).or_default().push(owner);
+        }
+    }
+    for (lot, owners) in doors {
+        let Some(portals) = reader.routing.as_ref().map(|r| r.portals_on(lot)) else {
+            return;
+        };
+        let edits = reader.portal_edits.lot_edits(lot);
+        let passages = |reader: &Reader, owner| -> Vec<PortalCost> {
+            let routing = reader.routing.as_ref();
+            let owned = routing.map(|r| r.portals_for_owner(lot, owner).copied());
+            owned.into_iter().flatten().collect()
+        };
+        let mut changed = Vec::new();
+        for owner in owners {
+            let before = passages(reader, owner);
+            door_portals::follow(reader, owner, false);
+            if passages(reader, owner) != before {
+                changed.push((lot, owner));
+            }
+        }
+        if changed.is_empty() {
+            continue;
+        }
+        let table = query_world(reader, RouteFilter::default(), |world| {
+            prepare_lot(world, lot, false)
+        });
+        match table {
+            Ok(table) => {
+                reader.portal_edits.publish(lot, table);
+                edited.doors.extend(changed);
+                if let Err(at) = edited.rebuilt.binary_search(&lot) {
+                    edited.rebuilt.insert(at, lot);
+                }
+            }
+            Err(Unsupported) => {
+                reader.portal_edits.take_back(lot, edits);
+                if let Some(routing) = reader.routing.as_mut() {
+                    routing.take_back_portals(lot, portals);
+                }
+                edited.refused.push(lot);
+            }
+        }
+    }
 }
 
 /// Whether the saved passages of the owner are not where it is now.

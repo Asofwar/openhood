@@ -11,7 +11,10 @@ use anyhow::{anyhow, Context, Result};
 use oh_formats::lot_routing::{LotPlacement, ObjectShape};
 use oh_world::native_objects::NativeWorldPose;
 
-use super::{super::motion, with_frames, ObjectFootprint};
+use super::{
+    super::{motion, routes::door_portals},
+    with_frames, ObjectFootprint,
+};
 use crate::{
     footprints::{read_resources, FootprintState},
     saved_native_reader::{Reader, SavedNativeReader, READERS},
@@ -123,13 +126,14 @@ fn find(reader: &Reader) -> Found {
 
     let transitions = routing.transition_owners();
     // Portals stay where they were saved, so an owner that left them keeps
-    // its saved shapes as well.
+    // its saved shapes as well. Those of a door follow it.
     let left_portals = |guid| {
         transitions.contains(&guid)
             && match motion::standing_place(reader, guid) {
                 (Some(lot), Some(level)) => !routing.saved_at(guid, lot, level),
                 _ => true,
             }
+            && !door_portals::owns(reader, guid)
     };
     // Thousands of objects share a few hundred resources.
     let mut resources = HashMap::new();

@@ -19,6 +19,8 @@ mod basement;
 mod built_lots;
 #[path = "created_shape_tests.rs"]
 mod created_shapes;
+#[path = "door_tests.rs"]
+mod doors;
 #[path = "edited_lot_tests.rs"]
 mod edited_lots;
 #[path = "lane_tests.rs"]
@@ -70,6 +72,11 @@ const SCRAP_MODEL: Tgi = Tgi {
 /// Object flag 3 puts the catalog into the door category.
 const DOOR_MODEL: Tgi = Tgi {
     instance: 109,
+    ..DEFINITION
+};
+/// A door whose script adds its passages, as garage doors do.
+const GARAGE_MODEL: Tgi = Tgi {
+    instance: 110,
     ..DEFINITION
 };
 /// A footprint with one placement and routing area, 0.45 m along X.
@@ -339,6 +346,8 @@ fn package(
     writer.add(LEVEL_KEY_MODEL, &definition, false).unwrap();
     let definition = catalog_definition(0x15, &[8, 0, 0, 0, 0]);
     writer.add(DOOR_MODEL, &definition, false).unwrap();
+    let definition = catalog_definition(0x15, &[0x10_0008, 0, 0, 0, 0]);
+    writer.add(GARAGE_MODEL, &definition, false).unwrap();
     let definition = catalog_definition(0x16, &[0x1_0000, 0, 0x10, 0, 1]);
     writer.add(SCRAP_MODEL, &definition, false).unwrap();
     for (key, wall) in [(MOVABLE_MODEL, 0), (WALL_MODEL, 2)] {
@@ -3097,7 +3106,7 @@ fn only_a_failed_rebuild_of_the_own_lot_refuses_a_portal_slot() {
                 },
                 state: None,
             };
-            routing.edit_stair(LOT, flight, &[], true);
+            routing.edit_stair(LOT, flight, true);
             reader.lot_ids.insert(LOT);
             let placed = SavedPlacedLocation {
                 lot: LOT,

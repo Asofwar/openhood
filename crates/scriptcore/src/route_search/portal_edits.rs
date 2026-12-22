@@ -17,8 +17,8 @@ pub(crate) struct PortalEdits {
     pub(super) lots: BTreeMap<u64, LotEdits>,
 }
 
-#[derive(Default)]
-pub(super) struct LotEdits {
+#[derive(Clone, Default)]
+pub(crate) struct LotEdits {
     #[cfg(native_stubs)]
     pub(super) entrance: Entrance,
     pub(super) dirty_areas: std::collections::BTreeSet<u16>,
@@ -140,6 +140,22 @@ impl PortalEdits {
                 portal.handle_live = false;
             }
         }
+    }
+
+    /// The edits of a lot, for [`Self::take_back`].
+    #[cfg(native_stubs)]
+    pub(crate) fn lot_edits(&self, lot: u64) -> Option<LotEdits> {
+        self.lots.get(&lot).cloned()
+    }
+
+    /// Forgets the edits of a lot since it had these. The rows that were added
+    /// stay, since handles are indices.
+    #[cfg(native_stubs)]
+    pub(crate) fn take_back(&mut self, lot: u64, edits: Option<LotEdits>) {
+        match edits {
+            Some(edits) => self.lots.insert(lot, edits),
+            None => self.lots.remove(&lot),
+        };
     }
 
     pub(crate) fn mode(&mut self, editing: bool, active: u64) {

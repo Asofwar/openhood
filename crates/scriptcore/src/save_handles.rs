@@ -397,9 +397,10 @@ fn read_saved_objects(id: u32) -> Result<()> {
                 let _ = match edited {
                     Ok(edited) => writeln!(
                         io::stderr().lock(),
-                        "Checked the saved lot passages in {:.0?}: took out those of {} owners, rebuilt {:016X?}, refused {:016X?}, new shapes in {:016X?}",
+                        "Checked the saved lot passages in {:.0?}: took out those of {} owners, made those of {} doors, rebuilt {:016X?}, refused {:016X?}, new shapes in {:016X?}",
                         start.elapsed(),
                         edited.removed.len(),
+                        edited.doors.len(),
                         edited.rebuilt,
                         edited.refused,
                         edited.built
@@ -3811,6 +3812,153 @@ mod tests {
         Ok(())
     }
 
+    /// The build tool's edits on every tenth modular flight of the save.
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE"]
+    fn a_rebuilt_modular_flight_is_the_saved_one_to_the_planner() -> Result<()> {
+        use crate::saved_native_reader::route_replay::rebuild_flight;
+        use oh_formats::lot::{parse_modular_stairs, MODULAR_STAIRS_TYPE};
+        let _mount = mount_p01()?;
+        let package = save_resource_scope::active_package()?.context("mounted package")?;
+        let mut flights = Vec::new();
+        for entry in package.entries() {
+            if entry.tgi.type_id == MODULAR_STAIRS_TYPE {
+                let stairs = parse_modular_stairs(&package.read(entry)?)?;
+                flights.extend(stairs.into_iter().map(|stair| (entry.tgi.instance, stair)));
+            }
+        }
+        assert_eq!(flights.len(), 188);
+        let mut climbed = [0; 2];
+        for (lot, stair) in flights.into_iter().step_by(10) {
+            let [before, after] = rebuild_flight(lot, stair);
+            climbed[0] += usize::from(before);
+            climbed[1] += usize::from(after);
+        }
+        println!("plans over the flight before and after: {climbed:?}");
+        assert!(climbed[0] > 0);
+        assert_eq!(climbed[0], climbed[1]);
+        Ok(())
+    }
+
+    /// Building and demolishing with the tool, through its history.
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+    fn the_stair_tool_keeps_the_passages_through_undo_and_redo() -> Result<()> {
+        use crate::saved_native_reader::route_replay::flight_through_the_tool;
+        use oh_formats::{lot, types};
+        extern "system" fn create(_: u64, _: *const u8, _: usize) -> i32 {
+            1
+        }
+        extern "system" fn remove(_: u64) -> i32 {
+            1
+        }
+        let _mount = mount_p01()?;
+        let _proxies = crate::object_factory::test_proxies::bind(create, remove);
+        let package = save_resource_scope::active_package()?.context("mounted package")?;
+        let mut tried = 0;
+        for entry in package.entries() {
+            if entry.tgi.type_id != lot::MODULAR_STAIRS_TYPE || tried == 5 {
+                continue;
+            }
+            let id = entry.tgi.instance;
+            let read = |type_id| {
+                let key = Tgi {
+                    type_id,
+                    group: 0,
+                    instance: id,
+                };
+                let entry = package.entries().iter().find(|e| e.tgi == key);
+                anyhow::Ok(package.read(entry.context("missing lot resource")?)?)
+            };
+            if !lot::parse_description(&read(types::LDES)?)?.build_buy_enabled {
+                continue;
+            }
+            let keys = lot::parse_key_table(&read(types::LOT_KEYS)?)?.keys;
+            let groups = lot::parse_modular_stair_groups(&package.read(entry)?)?;
+            // One storey, as the tool builds.
+            let group = groups
+                .iter()
+                .find(|g| g.placement.from.level == g.placement.to.level + 1);
+            let Some(group) = group else {
+                continue;
+            };
+            crate::display_levels::set_active(id);
+            flight_through_the_tool(id, group.placement, keys[&group.style.catalog]);
+            tried += 1;
+        }
+        crate::display_levels::set_active(0);
+        assert_eq!(tried, 5);
+        Ok(())
+    }
+
+    /// The passages that the engine gives a door follow from its slots alone.
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+    fn every_saved_door_gets_exactly_its_saved_passages() -> Result<()> {
+        let _mount = mount_p01()?;
+        let compared = crate::saved_native_reader::route_replay::compare_saved_doors();
+        let (doors, passages, differing) = compared;
+        println!(
+            "{doors} doors, {passages} passages, {} differ",
+            differing.len()
+        );
+        for line in &differing {
+            println!("{line}");
+        }
+        assert!(doors > 100);
+        assert!(differing.is_empty());
+        Ok(())
+    }
+
+    /// Every twentieth door of the save is sold and replaced by a new one.
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+    fn a_new_door_opens_the_way_that_a_sold_one_closed() -> Result<()> {
+        let _mount = mount_p01()?;
+        let plans = crate::saved_native_reader::route_replay::replace_doors(20);
+        let count = |test: &dyn Fn(usize) -> bool| (0..plans.len()).filter(|&i| test(i)).count();
+        let through = [0, 1, 2].map(|n| count(&|i| plans[i].through[n]));
+        let found = [0, 1, 2].map(|n| count(&|i| plans[i].found[n]));
+        // Rooms that this door alone leads into.
+        let closed = count(&|i| plans[i].found[0] && !plans[i].found[1]);
+        let reopened = count(&|i| plans[i].found[0] && !plans[i].found[1] && plans[i].found[2]);
+        println!(
+            "{} doors; saved, sold, new: through {through:?}, found {found:?}",
+            plans.len()
+        );
+        println!("{closed} rooms closed without the door, {reopened} open again");
+        assert!(closed > 0);
+        assert_eq!(closed, reopened);
+        assert_eq!(through[1], 0);
+        assert_eq!(through[0], through[2]);
+        let (upstairs, raised) = (count(&|i| plans[i].upstairs), count(&|i| plans[i].raised));
+        println!("{upstairs} doors upstairs, {raised} led over the storey above");
+        assert!(upstairs > 0 && raised > 0);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+    fn times_the_moves_of_a_door_on_the_largest_lot() -> Result<()> {
+        let _mount = mount_p01()?;
+        let timed = crate::saved_native_reader::route_replay::time_door_moves();
+        let (passages, moves, tables) = timed;
+        println!("{passages} passages; ms per move {moves:.1?}, per reading {tables:.1?}");
+        Ok(())
+    }
+
+    /// Elevators, ladders, pools and the like, whose passages wait for an undo.
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+    fn no_plan_leads_through_an_object_that_was_sold() -> Result<()> {
+        let _mount = mount_p01()?;
+        let through = crate::saved_native_reader::route_replay::suspend_other_owners(60);
+        println!("plans through the object before, when sold, after the undo: {through:?}");
+        assert!(through[0] > 0);
+        assert_eq!(through, [through[0], 0, through[0]]);
+        Ok(())
+    }
+
     /// Repeats the plans listed in `OPENHOOD_REPLAY`, a line each of
     /// `line status path_status x z level x z level goals flags mode`.
     #[test]
@@ -4080,7 +4228,8 @@ mod tests {
         extern "system" fn no_xml(_: *const u8, _: usize) -> *mut std::ffi::c_void {
             std::ptr::null_mut()
         }
-        assert_eq!(crate::resources::oh_xml_enable(Some(no_xml)), 1);
+        // Bound once for the process, so a second test finds it taken.
+        crate::resources::oh_xml_enable(Some(no_xml));
         let path = std::env::var_os("OPENHOOD_BOOT_SAVE").context("missing save slot")?;
         let slot = IndexedSaveSlot::open(std::path::Path::new(&path))?;
         let bytes = slot.active_world_objects()?;

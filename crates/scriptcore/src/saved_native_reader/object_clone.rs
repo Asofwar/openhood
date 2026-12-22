@@ -225,6 +225,7 @@ fn publish(object: StagedObject, manager: u64, bound: bool) -> bool {
         dynamic.published = true;
     }
     super::motion::place_created(reader, guid);
+    super::routes::door_portals::follow(reader, guid, false);
     if bound
         && reader.pending_adds_started
         && !reader.disabled_scripts.contains(&guid)
