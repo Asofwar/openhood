@@ -76,7 +76,7 @@ pub(in crate::saved_native_reader) struct Follower {
 
 impl Follower {
     #[cfg(test)]
-    pub(super) fn without_paths() -> Self {
+    pub(in crate::saved_native_reader) fn without_paths() -> Self {
         Self {
             slot: 0,
             run: 1,
