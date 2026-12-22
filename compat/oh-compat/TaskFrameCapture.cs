@@ -7,6 +7,15 @@ using Mono.Cecil.Cil;
 
 namespace OpenHood.Compat
 {
+    /// <summary>
+    /// The number of calls that were pending when a method began. A captured method and its restored
+    /// copy keep it in their last local, which is not a slot of the saved frame.
+    /// </summary>
+    public struct CaptureDepth
+    {
+        internal int Count;
+    }
+
     /// <summary>Publishes managed values at calls that can suspend a simulation worker.</summary>
     public static class TaskFrameCapture
     {
@@ -217,7 +226,8 @@ namespace OpenHood.Compat
                             Reach(name, self);
                     else if (op.OpCode == OpCodes.Newobj && op.Previous != null
                         && (op.Previous.OpCode == OpCodes.Ldftn || op.Previous.OpCode == OpCodes.Ldvirtftn))
-                        foreach (string name in Names((MethodReference)op.Previous.Operand, false))
+                        foreach (string name in Names((MethodReference)op.Previous.Operand,
+                            op.Previous.OpCode == OpCodes.Ldvirtftn))
                             Reach(name, new[] { DelegateName(target) });
                 }
             }
@@ -343,27 +353,28 @@ namespace OpenHood.Compat
             var after = new Dictionary<Instruction, List<Instruction>>();
             foreach (var pair in captures)
                 CaptureOperands(method, pair.Key, pair.Value, after);
+            if (captures.Count == 0)
+                return false;
+            var depth = new VariableDefinition(method.Module.ImportReference(typeof(CaptureDepth)));
+            body.Variables.Add(depth);
             foreach (var pair in captures)
             {
                 var call = original[ordinals[pair.Key]];
-                targets.Add(Head(call), InstrumentCall(method, slots, call, pair.Key, before, after));
+                targets.Add(Head(call), InstrumentCall(method, slots, depth, call, pair.Key, before, after));
             }
-            if (targets.Count == 0)
-                return false;
-            // A throw bypasses the normal Leave after the call. Clean up only
-            // on entry to handlers whose protected range contains such a call.
+            // A throw bypasses the normal Leave after the call, here or below a call that is not followed.
             // The exception object, when present, stays below the helper argument.
             foreach (var handler in body.ExceptionHandlers)
             {
-                if (!calls.Any(call => call.Offset >= handler.TryStart.Offset
-                    && (handler.TryEnd == null || call.Offset < handler.TryEnd.Offset)))
-                    continue;
-                var load = Instruction.Create(OpCodes.Ldtoken, Self(method));
+                var load = Instruction.Create(OpCodes.Ldloc, depth);
                 Lead(before, handler.HandlerStart, new List<Instruction>
                     { load, Instruction.Create(OpCodes.Call, Helper(method.Module, "Unwind")) });
                 targets[handler.HandlerStart] = load;
             }
             body.Instructions.Clear();
+            // No branch leads here, so a loop to the first instruction keeps the depth.
+            body.Instructions.Add(Instruction.Create(OpCodes.Call, Helper(method.Module, "Depth")));
+            body.Instructions.Add(Instruction.Create(OpCodes.Stloc, depth));
             foreach (var instruction in original)
             {
                 List<Instruction> items;
@@ -598,7 +609,7 @@ namespace OpenHood.Compat
         }
 
         private static Instruction InstrumentCall(MethodDefinition method, TypeReference[] slots,
-            Instruction call, int site, Dictionary<Instruction, List<Instruction>> before,
+            VariableDefinition depth, Instruction call, int site, Dictionary<Instruction, List<Instruction>> before,
             Dictionary<Instruction, List<Instruction>> after)
         {
             var module = method.Module;
@@ -643,13 +654,14 @@ namespace OpenHood.Compat
             }
             else
                 il.Add(Instruction.Create(OpCodes.Ldnull));
+            il.Add(Instruction.Create(OpCodes.Ldloc, depth));
             il.Add(Instruction.Create(OpCodes.Call, Helper(module, "Enter")));
 
             // The pending call's return value stays beneath the write-back arguments.
             Lead(before, Head(call), il);
             il = new List<Instruction>();
             var done = Instruction.Create(OpCodes.Pop);
-            il.Add(Int(site));
+            il.Add(Instruction.Create(OpCodes.Ldloc, depth));
             il.Add(Instruction.Create(OpCodes.Call, Helper(module, "Leave")));
             if (slots.Length != 0)
             {
@@ -680,10 +692,12 @@ namespace OpenHood.Compat
 
         /// <summary>Enter a call that can suspend the current managed worker.</summary>
         public static void Enter(int site, RuntimeMethodHandle method, RuntimeTypeHandle owner, object receiver,
-            object[] values, IntPtr[] addresses)
+            object[] values, IntPtr[] addresses, CaptureDepth depth)
         {
             if (active == null)
                 active = new List<Activation>();
+            // A method has one pending call. More is left from an exception caught below it.
+            Unwind(depth);
             // One worker runs at a time. A lost count between threads does not matter to a profile.
             ++entered;
             List<object> evaluation;
@@ -719,63 +733,28 @@ namespace OpenHood.Compat
             finally { active = previous; operands = pending; }
         }
 
-        /// <summary>Drop calls abandoned by a catch, fault or finally handler.</summary>
-        public static void Unwind(RuntimeMethodHandle owner)
+        /// <summary>The pending calls below a method, taken when it begins.</summary>
+        public static CaptureDepth Depth()
         {
-            if (active == null || active.Count == 0)
-                return;
-            int last = -1;
-            for (int i = active.Count - 1; i >= 0; --i)
-            {
-                var entry = active[i];
-                var handle = entry.Restored == null ? entry.Handle : entry.Restored.Method.MethodHandle;
-                if (handle.Equals(owner))
-                {
-                    last = i;
-                    break;
-                }
-            }
+            return new CaptureDepth { Count = active == null ? 0 : active.Count };
+        }
+
+        /// <summary>Drop calls abandoned by a catch, fault or finally handler.</summary>
+        public static void Unwind(CaptureDepth depth)
+        {
             // Normal completion through finally already released its entry.
-            if (last < 0)
-                return;
-            // Only a pending call in this method pays for a stack walk. A
-            // recursive caller may still be suspended at the same call site.
-            var method = active[last].Method;
-            var trace = new System.Diagnostics.StackTrace(false);
-            int occurrences = 0;
-            for (int i = 0; i < trace.FrameCount; ++i)
-                if (method.Equals(trace.GetFrame(i).GetMethod()))
-                    ++occurrences;
-            if (occurrences != 0)
-            {
-                for (int i = 0; i <= last; ++i)
-                {
-                    if (!method.Equals(active[i].Method) || --occurrences != 0)
-                        continue;
-                    active.RemoveRange(i, active.Count - i);
-                    return;
-                }
-                return;
-            }
-            // A replay executes a DynamicMethod. Its captured entry still
-            // carries the original method while the physical frame does not.
-            active.RemoveRange(last, active.Count - last);
+            if (active != null && active.Count > depth.Count)
+                active.RemoveRange(depth.Count, active.Count - depth.Count);
         }
 
         /// <summary>Release this call and any nested entries unwound by an exception.</summary>
-        public static object[] Leave(int site)
+        public static object[] Leave(CaptureDepth depth)
         {
-            if (active == null)
+            if (active == null || active.Count <= depth.Count)
                 return null;
-            for (int i = active.Count - 1; i >= 0; --i)
-            {
-                if (active[i].Site != site)
-                    continue;
-                var writes = active[i].Writes;
-                active.RemoveRange(i, active.Count - i);
-                return writes;
-            }
-            return null;
+            var writes = active[depth.Count].Writes;
+            Unwind(depth);
+            return writes;
         }
 
         /// <summary>Apply only an explicitly changed slot after the worker regains its permit.</summary>
@@ -816,6 +795,40 @@ namespace OpenHood.Compat
             return null;
         }
 
+        // The evaluation stack has only Int32 and Int64 for all integers, characters, truth values and
+        // enumerations. A parameter takes the low bits, as the call itself does.
+        private static object Fit(object value, Type type)
+        {
+            if (value == null || value.GetType() == type || !Integer(type) || !Integer(value.GetType()))
+                return value;
+            if (type.IsEnum)
+                return Enum.ToObject(type, Fit(value, Enum.GetUnderlyingType(type)));
+            unchecked
+            {
+                long bits = Type.GetTypeCode(value.GetType()) == TypeCode.UInt64
+                    ? (long)Convert.ToUInt64(value) : Convert.ToInt64(value);
+                switch (Type.GetTypeCode(type))
+                {
+                    case TypeCode.Boolean: return bits != 0;
+                    case TypeCode.Char: return (char)bits;
+                    case TypeCode.SByte: return (sbyte)bits;
+                    case TypeCode.Byte: return (byte)bits;
+                    case TypeCode.Int16: return (short)bits;
+                    case TypeCode.UInt16: return (ushort)bits;
+                    case TypeCode.Int32: return (int)bits;
+                    case TypeCode.UInt32: return (uint)bits;
+                    case TypeCode.Int64: return bits;
+                    default: return (ulong)bits;
+                }
+            }
+        }
+
+        private static bool Integer(Type type)
+        {
+            var code = Type.GetTypeCode(type);
+            return code >= TypeCode.Boolean && code <= TypeCode.UInt64;
+        }
+
         // A caller that enters the only target of a delegate. Its count and index have no meaning
         // for a single target, and a save does not keep them.
         private static SavedTaskFrame InvokeFrame(Delegate handler, object[] arguments)
@@ -824,16 +837,7 @@ namespace OpenHood.Compat
             var parameters = method.GetParameters();
             var values = new object[parameters.Length + 5];
             for (int i = 0; i < parameters.Length; ++i)
-            {
-                // The evaluation stack holds small integers and enumerations as Int32.
-                var type = parameters[i].ParameterType;
-                object value = arguments[i];
-                if (value is int && type.IsEnum)
-                    value = Enum.ToObject(type, value);
-                else if (value is int && type.IsPrimitive && type != typeof(IntPtr) && type != typeof(UIntPtr))
-                    value = Convert.ChangeType(value, type);
-                values[i] = value;
-            }
+                values[i] = Fit(arguments[i], parameters[i].ParameterType);
             values[parameters.Length] = IntPtr.Zero;
             values[parameters.Length + 1] = IntPtr.Zero;
             values[parameters.Length + 2] = handler;

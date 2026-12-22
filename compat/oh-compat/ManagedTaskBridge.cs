@@ -1129,6 +1129,7 @@ namespace OpenHood.Compat
             private string Call(Action call)
             {
                 delivered = null;
+                var pending = TaskFrameCapture.Depth();
                 try
                 {
                     call();
@@ -1153,6 +1154,7 @@ namespace OpenHood.Compat
                         return "failed with " + error.GetBaseException().GetType().FullName;
                     }
                 }
+                finally { TaskFrameCapture.Unwind(pending); }
                 return delivered == null ? "returned" : "was reset";
             }
 
