@@ -148,6 +148,7 @@ impl SavedWorldObjects {
     }
 
     /// The object whose component lists a driver, by the driver's ordinal.
+    #[cfg_attr(not(native_stubs), allow(dead_code))]
     pub(crate) fn driver_owners(&self) -> HashMap<usize, u64> {
         #[cfg(native_stubs)]
         let owners = self

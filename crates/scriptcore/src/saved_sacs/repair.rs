@@ -8,6 +8,7 @@ use oh_formats::save_native::sacs::{Driver, GraphDefinitions};
 
 /// A driver without actors, as the game leaves one whose graph is missing.
 /// Its handle stays valid.
+#[cfg_attr(not(native_stubs), allow(dead_code))]
 pub(crate) fn empty_driver(graph: Tgi) -> Driver {
     Driver {
         graph,
@@ -27,6 +28,7 @@ pub(crate) fn empty_driver(graph: Tgi) -> Driver {
 /// An unknown actor ends the driver there: the actors before it stay, and
 /// neither the selected actor nor the parameters are used. An unknown state
 /// counts as no state.
+#[cfg_attr(not(native_stubs), allow(dead_code))]
 pub(crate) fn fit(saved: &mut Driver, graph: &GraphDefinitions) -> Vec<String> {
     let mut found = Vec::new();
     let end = saved

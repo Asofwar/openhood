@@ -222,6 +222,7 @@ impl SavedDriver {
     }
 
     /// Objects its actors are bound to.
+    #[cfg_attr(not(native_stubs), allow(dead_code))]
     pub(crate) fn bound_objects(&self) -> impl Iterator<Item = u64> + '_ {
         self.bindings
             .values()
@@ -231,6 +232,7 @@ impl SavedDriver {
 
     /// A restored driver whose graph no package has. It has no actors, but the
     /// graph can come back with its package, so the state is not lost.
+    #[cfg_attr(not(native_stubs), allow(dead_code))]
     pub(crate) fn without_graph(saved: Driver) -> Result<Self> {
         let mut driver = Self::new(repair::empty_driver(saved.graph), Arc::default())?;
         driver.kept = Some(Box::new(saved));
