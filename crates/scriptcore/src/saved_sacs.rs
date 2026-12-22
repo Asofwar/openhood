@@ -134,8 +134,9 @@ pub(crate) struct SavedDriver {
     loop_settled: bool,
     /// Loaded from a save and not set in motion yet.
     restored: bool,
-    /// Its graph could not be read when the save was loaded.
-    lacks_graph: bool,
+    /// The saved state of a driver whose graph no package has. The driver runs
+    /// empty, and this goes back into the next save.
+    kept: Option<Box<Driver>>,
     event_queue: Option<Arc<SavedEventQueue>>,
     filters: Vec<EventFilter>,
     /// Links that clips replaced, by the role of the attached object.
@@ -206,7 +207,7 @@ impl SavedDriver {
             random_history: BTreeMap::new(),
             loop_settled: false,
             restored: true,
-            lacks_graph: false,
+            kept: None,
             event_queue: None,
             left_clips: Vec::new(),
             previous_links: BTreeMap::new(),
@@ -228,17 +229,17 @@ impl SavedDriver {
             .filter(|&object| object != 0)
     }
 
-    /// A restored driver whose graph, or even the key of it, is lost.
-    pub(crate) fn without_graph(key: Option<Tgi>) -> Result<Self> {
-        let mut driver = Self::new(repair::empty_driver(key), Arc::default())?;
-        driver.lacks_graph = true;
+    /// A restored driver whose graph no package has. It has no actors, but the
+    /// graph can come back with its package, so the state is not lost.
+    pub(crate) fn without_graph(saved: Driver) -> Result<Self> {
+        let mut driver = Self::new(repair::empty_driver(saved.graph), Arc::default())?;
+        driver.kept = Some(Box::new(saved));
         Ok(driver)
     }
 
     /// Its definition is a stand-in that no other driver may share.
-    #[cfg(any(native_stubs, test))]
     pub(crate) fn lacks_graph(&self) -> bool {
-        self.lacks_graph
+        self.kept.is_some()
     }
 
     /// The JAZZ resource this driver runs.
@@ -277,7 +278,7 @@ impl SavedDriver {
             random_history: BTreeMap::new(),
             loop_settled: false,
             restored: false,
-            lacks_graph: false,
+            kept: None,
             event_queue: None,
             left_clips: Vec::new(),
             previous_links: BTreeMap::new(),

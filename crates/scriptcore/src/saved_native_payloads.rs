@@ -1,16 +1,15 @@
 //! Resolves references in saved route and animation data before managed load.
 
-use std::collections::HashMap;
+use std::collections::{hash_map::Entry, HashMap};
 use std::io::{self, Write};
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use oh_dbpf::Tgi;
 use oh_formats::save_native::{
     self,
     route::{self, ROUTE_GOAL_TYPE, ROUTE_TYPE},
-    sacs::{self, GraphDefinitions, DRIVER_TYPE},
-    NativePayload,
+    sacs::{self, Driver, GraphDefinitions, DRIVER_TYPE},
 };
 use oh_world::native_objects::NativeObjects;
 
@@ -21,14 +20,13 @@ use crate::{
     saved_sacs::{repair, SavedDriver},
 };
 
-/// The definitions of an installed graph, or why the installation has none.
-type Graph = Result<Arc<GraphDefinitions>, String>;
+/// The definitions of a graph, or `None` when no package has it. A graph that
+/// is there but cannot be read is an error: it tells nothing about the driver.
+type Graph = Option<Arc<GraphDefinitions>>;
 
-fn define(bytes: Option<&[u8]>) -> Graph {
-    let bytes = bytes.ok_or("the graph is not installed")?;
-    sacs::parse_graph_definitions(bytes)
-        .map(Arc::new)
-        .map_err(|error| format!("unreadable graph: {error}"))
+fn define(bytes: Option<&[u8]>) -> Result<Graph> {
+    let graph = bytes.map(sacs::parse_graph_definitions).transpose()?;
+    Ok(graph.map(Arc::new))
 }
 
 /// `owners` names the object of each driver for the log.
@@ -38,51 +36,31 @@ pub(super) fn stage(
     owners: &HashMap<usize, u64>,
 ) -> Result<Vec<Option<SavedPayload>>> {
     stage_with(bytes, world, owners, |key| {
-        // Resources that cannot be searched say nothing about a graph. Taking
-        // it for lost would empty every driver in the next save.
-        let bytes = resources::find_installed_resource(key)?;
-        Ok(define(bytes.as_deref()))
+        define(resources::find_installed_resource(key)?.as_deref())
     })
 }
 
-/// Restores one driver. Whatever is wrong with it costs only this driver:
-/// the second value lists what was lost.
+/// Restores one driver and lists what the game itself would drop from it.
+///
+/// The next save writes what is left, so everything else that cannot be
+/// restored is an error: the file must not lose what only OpenHood cannot read.
 fn restore_driver(
-    payload: NativePayload<'_>,
-    graph: impl FnOnce(Tgi) -> Result<Graph>,
+    mut saved: Driver,
+    graph: Graph,
     is_driver: impl Fn(usize) -> bool,
 ) -> Result<(SavedDriver, Vec<String>)> {
-    let without_graph = |key, reason| Ok((SavedDriver::without_graph(key)?, vec![reason]));
-    let mut saved = match sacs::parse_driver(payload) {
-        Ok(saved) => saved,
-        // Not even the graph key of such a body can be trusted.
-        Err(error) => return without_graph(None, format!("unreadable body: {error}")),
-    };
-    let key = saved.graph;
-    let graph = match graph(key)? {
-        Ok(graph) => graph,
-        Err(reason) => return without_graph(Some(key), reason),
-    };
-    let mut damage = repair::fit(&mut saved, &graph);
-    for operation in saved
-        .actors
-        .iter_mut()
-        .flat_map(|actor| &mut actor.operations)
-    {
-        let target = usize::try_from(operation.driver).ok();
-        if target.is_some_and(|target| !is_driver(target)) {
-            damage.push(format!("no driver {} to answer", operation.driver));
-            operation.driver = -1;
-        }
+    let operations = saved.actors.iter().flat_map(|actor| &actor.operations);
+    for target in operations.filter_map(|operation| usize::try_from(operation.driver).ok()) {
+        ensure!(
+            is_driver(target),
+            "reference to a missing or different driver {target}"
+        );
     }
-    match SavedDriver::new(saved, Arc::clone(&graph)) {
-        Ok(driver) => Ok((driver, damage)),
-        Err(error) => {
-            damage.push(format!("{error:#}"));
-            let driver = SavedDriver::new(repair::empty_driver(Some(key)), graph)?;
-            Ok((driver, damage))
-        }
-    }
+    let Some(graph) = graph else {
+        return Ok((SavedDriver::without_graph(saved)?, Vec::new()));
+    };
+    let damage = repair::fit(&mut saved, &graph);
+    Ok((SavedDriver::new(saved, graph)?, damage))
 }
 
 fn stage_with(
@@ -104,6 +82,7 @@ fn stage_with(
         .collect::<Result<HashMap<_, _>>>()?;
     let mut graphs: HashMap<Tgi, Graph> = HashMap::new();
     let mut damaged = 0;
+    let mut missing = 0;
     let mut drivers = 0;
     let mut routes = 0;
     let mut bound_actors = 0;
@@ -120,31 +99,38 @@ fn stage_with(
                 SavedPayload::Route(Box::new(SavedRoute::from_payloads(saved, goal)).into())
             }
             DRIVER_TYPE => {
-                let (driver, damage) = restore_driver(
-                    payload,
-                    |key| {
-                        if let Some(graph) = graphs.get(&key) {
-                            return Ok(graph.clone());
-                        }
-                        let graph = load_graph(key)?;
-                        graphs.insert(key, graph.clone());
-                        Ok(graph)
-                    },
-                    |target| {
-                        payloads
-                            .get(target)
-                            .is_some_and(|target| target.type_id == DRIVER_TYPE)
-                    },
-                )
-                .with_context(|| format!("restore SACS driver payload {ordinal}"))?;
-                if !damage.is_empty() {
+                let owner = owners.get(&ordinal).copied().unwrap_or_default();
+                let name = || format!("SACS driver {ordinal} of object {owner:016X}");
+                let saved =
+                    sacs::parse_driver(payload).with_context(|| format!("read {}", name()))?;
+                let key = saved.graph;
+                let graph = match graphs.entry(key) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => entry.insert(
+                        load_graph(key)
+                            .with_context(|| format!("read graph {key} for {}", name()))?,
+                    ),
+                };
+                let (driver, damage) = restore_driver(saved, graph.clone(), |target| {
+                    payloads
+                        .get(target)
+                        .is_some_and(|target| target.type_id == DRIVER_TYPE)
+                })
+                .with_context(|| format!("restore {}, graph {key}", name()))?;
+                let note = if driver.lacks_graph() {
+                    missing += 1;
+                    Some("no package has the graph, the saved state is kept".to_owned())
+                } else if !damage.is_empty() {
                     damaged += 1;
-                    let owner = owners.get(&ordinal).copied().unwrap_or_default();
+                    Some(format!("lost {}", damage.join(", ")))
+                } else {
+                    None
+                };
+                if let Some(note) = note {
                     let _ = writeln!(
                         io::stdout().lock(),
-                        "BOOT_STAGE\tDamaged SACS driver {ordinal} of object {owner:016X}, graph {}: {}",
-                        driver.graph_key(),
-                        damage.join(", "),
+                        "BOOT_STAGE\tIncomplete {}, graph {key}: {note}",
+                        name(),
                     );
                 }
                 for object in driver.bound_objects() {
@@ -169,9 +155,9 @@ fn stage_with(
     );
     let _ = writeln!(
         io::stdout().lock(),
-        "BOOT_STAGE\tValidated saved native bodies ({routes} routes, {} goals, {drivers} SACS drivers, {} installed JAZZ graphs, {bound_actors} actor bindings matched to placements, {external_actors} external actor bindings, {damaged} damaged drivers)",
+        "BOOT_STAGE\tValidated saved native bodies ({routes} routes, {} goals, {drivers} SACS drivers, {} installed JAZZ graphs, {bound_actors} actor bindings matched to placements, {external_actors} external actor bindings, {damaged} damaged drivers, {missing} without a graph)",
         goals.len(),
-        graphs.values().filter(|graph| graph.is_ok()).count(),
+        graphs.values().flatten().count(),
     );
     Ok(objects)
 }
@@ -180,8 +166,7 @@ fn stage_with(
 mod tests {
     use super::*;
     use crate::saved_sacs::tests::fixture;
-    use oh_formats::save_native::sacs::{Driver, DriverOperation, GRAPH_TYPE};
-    use oh_formats::save_native::write;
+    use oh_formats::save_native::{sacs::DriverOperation, write, NativePayload};
 
     fn graph() -> Result<Arc<GraphDefinitions>> {
         Ok(fixture()?.definition().1)
@@ -191,51 +176,111 @@ mod tests {
         fixture()?.persisted(|_| None).context("driver state")
     }
 
-    /// Restores the body and reads back what the next save would hold.
-    fn round(bytes: &[u8], known: Result<(), String>) -> Result<(Driver, Vec<String>)> {
-        let graph = graph()?;
-        let payload = NativePayload {
+    fn payload(bytes: &[u8]) -> NativePayload<'_> {
+        NativePayload {
             type_id: DRIVER_TYPE,
             bytes,
-        };
-        let (driver, damage) = restore_driver(payload, |_| Ok(known.map(|()| graph)), |n| n == 4)?;
-        let state = driver.persisted(|_| Some(4)).context("driver state")?;
-        let bytes = write::driver(&state)?;
-        let again = sacs::parse_driver(NativePayload {
-            type_id: DRIVER_TYPE,
-            bytes: &bytes,
-        })?;
+        }
+    }
+
+    /// Restores the driver and reads back what the next save would hold.
+    fn round(saved: &Driver, graph: Graph) -> Result<(Driver, Vec<String>)> {
+        let (driver, damage) = restore_driver(saved.clone(), graph, |n| n == 4)?;
+        let state = driver.persisted(|_| Some(6)).context("driver state")?;
+        let again = sacs::parse_driver(payload(&write::driver(&state)?))?;
         assert_eq!(again, state);
         Ok((state, damage))
+    }
+
+    /// The reason why a table with this one driver is not loaded.
+    fn refusal(body: &[u8], graph: Result<Graph>) -> Result<String> {
+        let bytes = write::table(&[], &[], &[Some(payload(body))])?;
+        let world = NativeObjects::from_saved([])?;
+        let mut graph = Some(graph);
+        let owners = [(0, 0x2a)].into();
+        let staged = stage_with(&bytes, &world, &owners, |_| graph.take().unwrap());
+        Ok(format!(
+            "{:#}",
+            staged.err().context("the table was loaded")?
+        ))
+    }
+
+    fn answer(driver: i32) -> DriverOperation {
+        DriverOperation {
+            state: 1,
+            value: 2,
+            driver,
+        }
     }
 
     #[test]
     fn a_whole_driver_is_not_changed() -> Result<()> {
         let saved = saved()?;
-        let (state, damage) = round(&write::driver(&saved)?, Ok(()))?;
+        let (state, damage) = round(&saved, Some(graph()?))?;
         assert_eq!(state, saved);
         assert!(damage.is_empty());
         Ok(())
     }
 
     #[test]
-    fn a_missing_graph_leaves_an_empty_driver_with_its_key() -> Result<()> {
-        let saved = saved()?;
-        let (state, damage) = round(&write::driver(&saved)?, Err("no graph".into()))?;
-        assert_eq!(state, repair::empty_driver(Some(saved.graph)));
-        assert_eq!(damage, ["no graph"]);
+    fn a_driver_without_its_graph_is_saved_as_it_was() -> Result<()> {
+        let mut saved = saved()?;
+        saved.header_reserved = 5;
+        saved.parameter_flags = [1, 2];
+        saved.text_parameters = vec![(15, vec![0xe9, 0])];
+        saved.actors[0].operations = vec![answer(4), answer(-1)];
+        saved.actors[0].extension = Some([0; 3]);
+        let (mut driver, damage) = restore_driver(saved.clone(), None, |n| n == 4)?;
+        assert!(damage.is_empty());
+        assert!(!driver.has_actor(saved.actors[0].name));
+        assert_eq!(driver.graph_key(), saved.graph);
+        // Nothing a script asks of it reaches the state.
+        driver.set_param(15, 3);
+        let same = driver.persisted(|_| Some(4)).context("driver state")?;
+        assert_eq!(write::driver(&same)?, write::driver(&saved)?);
+        // Its answer follows the other driver to a new slot.
+        let (moved, _) = round(&saved, None)?;
+        saved.actors[0].operations[0].driver = 6;
+        assert_eq!(moved, saved);
         Ok(())
     }
 
+    /// What only OpenHood cannot read must stay in the file, so the load stops.
     #[test]
-    fn an_unreadable_body_is_never_written_back() -> Result<()> {
-        let mut bytes = write::driver(&saved()?)?;
-        bytes.pop();
-        let (state, damage) = round(&bytes, Ok(()))?;
-        assert_eq!(state, repair::empty_driver(None));
-        assert_eq!(state.graph.type_id, GRAPH_TYPE);
-        assert_eq!(damage.len(), 1);
-        assert!(damage[0].starts_with("unreadable body: "));
+    fn what_openhood_cannot_read_is_refused_by_name() -> Result<()> {
+        let good = saved()?;
+        let body = write::driver(&good)?;
+        let known = || Ok(Some(graph()?));
+
+        let unreadable = refusal(&body, define(Some(b"no graph")))?;
+        assert!(unreadable.starts_with(&format!(
+            "read graph {} for SACS driver 0 of object 000000000000002A: ",
+            good.graph
+        )));
+        assert!(refusal(&body, Err(anyhow::anyhow!("no packages")))?.ends_with("no packages"));
+
+        let mut header = body.clone();
+        header[16] = 1;
+        assert_eq!(
+            refusal(&header, known())?,
+            "read SACS driver 0 of object 000000000000002A: unsupported saved SACS driver header"
+        );
+        assert!(refusal(&body[..body.len() - 1], known())?.starts_with("read SACS driver 0 "));
+
+        let mut text = good.clone();
+        text.text_parameters = vec![(11, vec![0xe9])];
+        let text = refusal(&write::driver(&text)?, known())?;
+        assert!(text.ends_with("unsupported locale-dependent SACS text parameter"));
+
+        let mut twice = good.clone();
+        twice.actors.push(good.actors[0].clone());
+        let twice = refusal(&write::driver(&twice)?, known())?;
+        assert!(twice.ends_with("duplicate or unknown saved actors"));
+
+        let mut reference = good;
+        reference.actors[0].operations = vec![answer(3)];
+        let reference = refusal(&write::driver(&reference)?, known())?;
+        assert!(reference.ends_with("reference to a missing or different driver 3"));
         Ok(())
     }
 
@@ -249,16 +294,11 @@ mod tests {
             saved.actors.push(actor);
         }
         saved.selected_actor = 23;
-        let (state, damage) = round(&write::driver(&saved)?, Ok(()))?;
-        assert_eq!(state.actors, [first.clone()]);
+        let (state, damage) = round(&saved, Some(graph()?))?;
+        assert_eq!(state.actors, [first]);
         assert_eq!(state.selected_actor, 0);
         assert!(state.parameters.is_empty() && state.text_parameters.is_empty());
         assert_eq!(damage, ["unknown actor 00000063"]);
-
-        saved.actors[1].name = first.name;
-        let (state, damage) = round(&write::driver(&saved)?, Ok(()))?;
-        assert_eq!(state.actors, [first]);
-        assert_eq!(damage, ["repeated actor 00000016"]);
         Ok(())
     }
 
@@ -267,7 +307,7 @@ mod tests {
         let mut saved = saved()?;
         saved.actors[0].states = [1, 7, 0, 0, 0, 0];
         saved.actors[0].queued_states = vec![(8, 2), (1, 3)];
-        let (state, damage) = round(&write::driver(&saved)?, Ok(()))?;
+        let (state, damage) = round(&saved, Some(graph()?))?;
         assert_eq!(state.actors[0].states, [1, 0, 0, 0, 0, 0]);
         assert_eq!(state.actors[0].queued_states, [(1, 3)]);
         assert_eq!(state.parameters, saved.parameters);
@@ -280,58 +320,74 @@ mod tests {
         // would have returned to.
         saved.actors[0].states = [7, 0, 0, 9, 1, 0];
         saved.actors[0].queued_states.clear();
-        let (state, _) = round(&write::driver(&saved)?, Ok(()))?;
+        let (state, _) = round(&saved, Some(graph()?))?;
         assert_eq!(state.actors[0].states, [0, 0, 0, 1, 1, 0]);
         Ok(())
     }
 
     #[test]
-    fn an_answer_for_a_slot_without_a_driver_is_dropped() -> Result<()> {
-        let mut saved = saved()?;
-        let to = |driver| DriverOperation {
-            state: 1,
-            value: 2,
-            driver,
-        };
-        saved.actors[0].operations = vec![to(4), to(3), to(-1)];
-        saved.actors[0].extension = Some([0; 3]);
-        let (state, damage) = round(&write::driver(&saved)?, Ok(()))?;
-        assert_eq!(state.actors[0].operations, [to(4), to(-1), to(-1)]);
-        assert_eq!(damage, ["no driver 3 to answer"]);
-        Ok(())
-    }
-
-    #[test]
-    fn one_bad_driver_does_not_stop_the_others() -> Result<()> {
-        let good = write::driver(&saved()?)?;
-        let slots = [&good[..], &good[..9], &good[..]].map(|bytes| {
-            Some(NativePayload {
-                type_id: DRIVER_TYPE,
-                bytes,
-            })
-        });
+    fn a_missing_graph_does_not_stop_the_other_drivers() -> Result<()> {
+        let good = saved()?;
+        let mut lost = good.clone();
+        lost.graph.instance += 1;
+        let bodies = [write::driver(&lost)?, write::driver(&good)?];
+        let slots = [0, 1, 0].map(|n: usize| Some(payload(&bodies[n])));
         let bytes = write::table(&[], &[], &slots)?;
         let world = NativeObjects::from_saved([])?;
         let mut loads = 0;
-        let payloads = stage_with(&bytes, &world, &HashMap::new(), |_| {
+        let payloads = stage_with(&bytes, &world, &HashMap::new(), |key| {
             loads += 1;
-            Ok(define(None))
+            Ok((key == good.graph).then_some(graph()?))
         })?;
-        assert_eq!(payloads.len(), 3);
-        assert!(payloads
+        let lacks: Vec<_> = payloads
             .iter()
-            .all(|payload| matches!(payload, Some(SavedPayload::Driver(d)) if d.lacks_graph())));
-        assert_eq!(loads, 1, "one graph is looked up once");
+            .flatten()
+            .map(|payload| matches!(payload, SavedPayload::Driver(d) if d.lacks_graph()))
+            .collect();
+        assert_eq!(lacks, [true, false, true]);
+        assert_eq!(loads, 2, "each graph is looked up once");
+        Ok(())
+    }
 
-        // No answer about the graph is not the same as no graph.
-        let offline = |_| anyhow::bail!("no installed resources");
-        assert!(stage_with(&bytes, &world, &HashMap::new(), offline).is_err());
+    /// The table the next save would hold if nothing happened after loading.
+    #[cfg(native_stubs)]
+    fn save_again(bytes: &[u8], payloads: Vec<Option<SavedPayload>>) -> Result<Vec<u8>> {
+        use crate::saved_native_reader::{writer::Session, SavedNativeReader, TEST_WORLD};
+        let _guard = TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let reader = SavedNativeReader::mount(
+            NativeObjects::from_saved([])?,
+            [],
+            payloads,
+            1,
+            vec![],
+            Default::default(),
+            None,
+        )?;
+        Session::begin(reader.handle(), Some(bytes))?.finish()
+    }
+
+    #[test]
+    #[cfg(native_stubs)]
+    fn a_save_holds_the_same_bytes_of_a_driver_without_its_graph() -> Result<()> {
+        let mut lost = saved()?;
+        lost.actors[0].operations = vec![answer(1)];
+        lost.actors[0].extension = Some([0; 3]);
+        let bodies = [write::driver(&lost)?, write::driver(&saved()?)?];
+        let slots = [0, 1].map(|n: usize| Some(payload(&bodies[n])));
+        let bytes = write::table(&[], &[], &slots)?;
+        let world = NativeObjects::from_saved([])?;
+        let payloads = stage_with(&bytes, &world, &HashMap::new(), |_| Ok(None))?;
+        assert_eq!(save_again(&bytes, payloads)?, bytes);
         Ok(())
     }
 
     /// Counts what the installed graphs do not know. The log lines name it.
     /// The saves are from this installation, so it has every graph of theirs.
+    /// Saving again at once must keep every driver.
     #[test]
+    #[cfg(native_stubs)]
     #[ignore = "requires the installed game and .nhd files in OPENHOOD_TEST_NHD, separated like PATH"]
     fn restores_every_native_body_of_the_given_saves() -> Result<()> {
         let paths = std::env::var_os("OPENHOOD_TEST_NHD").context("set OPENHOOD_TEST_NHD")?;
@@ -351,7 +407,7 @@ mod tests {
             let bytes = package.read(table)?;
             let payloads = stage_with(&bytes, &world, &HashMap::new(), |key| {
                 let bytes = vfs.find(&key).map(|found| vfs.read(&found)).transpose()?;
-                Ok(define(bytes.as_deref()))
+                define(bytes.as_deref())
             })?;
             for payload in payloads.iter().flatten() {
                 if let SavedPayload::Driver(driver) = payload {
@@ -359,6 +415,22 @@ mod tests {
                     drivers += 1;
                 }
             }
+            let again = save_again(&bytes, payloads)?;
+            let [before, after] = [&bytes[..], &again].map(|table| -> Result<Vec<_>> {
+                let table = save_native::parse(table)?;
+                let drivers = table
+                    .iter()
+                    .filter(|(_, body)| body.type_id == DRIVER_TYPE)
+                    .map(|(ordinal, body)| {
+                        let mut driver = sacs::parse_driver(body)?;
+                        // Names the graph does not declare are written first.
+                        driver.parameters.sort_unstable();
+                        driver.text_parameters.sort_unstable();
+                        Ok((ordinal, driver))
+                    });
+                drivers.collect()
+            });
+            assert_eq!(before?, after?);
         }
         assert_ne!(drivers, 0);
         Ok(())

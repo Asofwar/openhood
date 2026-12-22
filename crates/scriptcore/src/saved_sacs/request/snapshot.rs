@@ -1,5 +1,6 @@
 //! Materialize the current actor walkers, retaining opaque saved track data.
 use super::{Bridge, DriverSource, Playback, SavedDriver, CONTROL_BRIDGE, WAIT_BRIDGE};
+use crate::saved_sacs::repair;
 use oh_formats::save_native::sacs::{Actor, Driver, DriverOperation, Track};
 
 impl SavedDriver {
@@ -54,15 +55,29 @@ impl SavedDriver {
             } else if matches!(self.source, DriverSource::Runtime { .. }) {
                 self.playback(name).persist(actor, &mut ordinal)?;
             } else {
-                for op in &mut actor.operations {
-                    if let Ok(index) = usize::try_from(op.driver) {
-                        op.driver = ordinal(Bridge::Saved(index, op.value))?;
-                    }
+                renumber(actor, &mut ordinal)?;
+            }
+        }
+        if let Some(kept) = &self.kept {
+            if result == repair::empty_driver(kept.graph) {
+                result = (**kept).clone();
+                for actor in &mut result.actors {
+                    renumber(actor, &mut ordinal)?;
                 }
             }
         }
         Some(result)
     }
+}
+
+/// Points saved answers at the slots their drivers have in the new save.
+fn renumber(actor: &mut Actor, ordinal: &mut impl FnMut(Bridge) -> Option<i32>) -> Option<()> {
+    for op in &mut actor.operations {
+        if let Ok(index) = usize::try_from(op.driver) {
+            op.driver = ordinal(Bridge::Saved(index, op.value))?;
+        }
+    }
+    Some(())
 }
 
 impl Playback {
