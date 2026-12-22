@@ -156,6 +156,11 @@ fn mount_lot() -> Result<SavedNativeReader> {
     let mut routing = routing_fixture(0, false);
     let mut location = Fixture::on_floor(0).bytes();
     location[20..28].copy_from_slice(&ID.to_le_bytes());
+    // A lot of whole tiles with half a tile around it.
+    for (index, bound) in [-0.5_f32, -0.5, 2.5, 2.5].into_iter().enumerate() {
+        let at = 223 + index * 4;
+        location[at..at + 4].copy_from_slice(&bound.to_le_bytes());
+    }
     routing
         .lots
         .push(oh_formats::lot_routing::parse(&location)?.placement());

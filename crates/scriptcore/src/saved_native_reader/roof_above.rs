@@ -91,7 +91,7 @@ fn sheltered(position: [f32; 3]) -> Result<bool, Unsupported> {
 /// natives of the game it records no refusal, which would end the session.
 pub(crate) fn traced(position: [f32; 3]) -> i32 {
     let answer = |known: Option<bool>| known.map_or(0, |yes| 1 + i32::from(yes));
-    answer(super::outside(position)) + 4 * answer(sheltered(position).ok())
+    answer(super::outside(position).ok()) + 4 * answer(sheltered(position).ok())
 }
 
 pub(crate) fn at_position(position: [f32; 3]) -> i8 {
