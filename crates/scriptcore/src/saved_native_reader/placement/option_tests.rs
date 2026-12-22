@@ -733,6 +733,35 @@ fn the_ground_stops_a_model_taller_than_the_basement() {
     });
 }
 
+/// An area over a pool is stopped only by a curved edge below it, not by
+/// the straight pool.
+#[test]
+fn a_curved_pool_edge_below_an_area_over_water_stops_it() {
+    const WATER: [f32; 3] = [4.5, 5., 1.5];
+    // The quarter of a circle of two metres, with its corner here.
+    let curve = |[x, z]: [f32; 2]| {
+        let mut table = words(&[1, 1, x.to_bits(), z.to_bits(), u32::MAX, 2, 2, 0]);
+        table.extend([0, 0, 1]);
+        table
+    };
+    for (corner, answer) in [(None, YES), (Some([4., 1.]), NO), (Some([0., 0.]), YES)] {
+        let mut scene = Scene {
+            basement: true,
+            physics: true,
+            ..Scene::default()
+        };
+        if let Some(corner) = corner {
+            let key = oh_formats::lot::pools::resource_key(LOT);
+            scene.replaced.push((key, curve(corner)));
+        }
+        with_lot_scene(FRAME, false, &scene, |_| {
+            let object = jig(FREE_MODEL);
+            with_areas(object, vec![area(7, 0.4, 0x40)]);
+            assert_eq!(pose_answer(object, 0, WATER), answer, "{corner:?}");
+        });
+    }
+}
+
 /// A flight stops a subject on a roof by the model box alone, however flat.
 #[test]
 fn a_subject_on_a_roof_may_not_touch_a_flight() {
@@ -1038,6 +1067,75 @@ fn a_carried_puppy_lets_the_saved_lot_answer_where_to_put_it_down() {
             assert!(asked.iter().any(|pair| pair.1 == sim));
         }
     });
+}
+
+/// Poses of a live run that a height check or a pool left open.
+#[test]
+#[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+fn saved_roofs_and_pools_answer_the_poses_of_a_live_run() {
+    use crate::route_search::world_lot::{LotPoint, LotView};
+    let key = |group, instance| Tgi {
+        type_id: types::OBJD,
+        group,
+        instance,
+    };
+    with_p01(|package| {
+        crate::script_events::oh_world_intersection_enable_v1(Some(overlap_answer));
+        *OVERLAP_ANSWER.lock().unwrap() = (1, Vec::new());
+        let small = installed(key(0x1800_0000, 0x98_9EF3));
+        let jig = installed(key(0x4800_0000, 0x98_AAB9));
+        for (object, lot, level, [x, z], angle, flags) in [
+            (
+                small,
+                0xAE66_0050_4969_0A30,
+                0,
+                [5.5, 1.5],
+                0.785_398_1,
+                0x16,
+            ),
+            (
+                small,
+                0xAE66_0050_4969_0710,
+                3,
+                [11.5, 14.5],
+                3.141_592_5,
+                0x16,
+            ),
+            (
+                jig,
+                0xAE66_0050_4969_0870,
+                0,
+                [19.333_408, 28.200_947],
+                -3.094_009_4,
+                TURN,
+            ),
+        ] {
+            let view = LotView::read(package, lot).unwrap();
+            let y = view.floor_at(LotPoint { x, y: 0., z }, level, false);
+            let [x, z] = view.world_xz([x, z]);
+            let answer = turned_answer(object, flags, [x, y.unwrap(), z], angle);
+            assert_eq!(answer.1, None, "{lot:016X}");
+        }
+    });
+}
+
+/// `pose_answer` with a turn about Y.
+#[allow(unsafe_code)]
+fn turned_answer(object: u64, flags: u32, at: [f32; 3], angle: f32) -> (i8, Option<String>) {
+    use crate::saved_native_reader::{placement::REFUSED, placement_pqi};
+    REFUSED.with(|refused| refused.borrow_mut().take());
+    let (sin, cos) = (angle * 0.5).sin_cos();
+    let rotation = [0., sin, 0., cos];
+    let answer = unsafe {
+        placement_pqi::test(
+            object,
+            flags,
+            std::ptr::null(),
+            at.as_ptr().cast(),
+            rotation.as_ptr().cast(),
+        )
+    };
+    (answer, REFUSED.with(|refused| refused.borrow_mut().take()))
 }
 
 /// Creates an installed scripted object with the model, slots and areas of

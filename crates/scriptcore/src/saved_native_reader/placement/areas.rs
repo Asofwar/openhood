@@ -452,7 +452,17 @@ impl OwnAreas {
                     detail(&format!("tile={tile:?} below"))
                 })?;
                 if matches!(kind, Some(3 | 6)) {
-                    verdict.unknown("area_pool_table", || detail(&format!("tile={tile:?}")));
+                    // A pool below asks once whether a curved edge of any
+                    // pool of the lot is under the area.
+                    let limits = bounds(shape).ok_or(Unsupported);
+                    let limits = answered("area_pool_table", limits, || detail("outline"))?;
+                    let water = lot.meets_curved_pool(shape, limits);
+                    if answered("area_pool_table", water, || detail("curves"))? {
+                        // The code depends on the floor under the centre.
+                        verdict.fail(None, "area_pool_table", || {
+                            detail(&format!("tile={tile:?}"))
+                        });
+                    }
                     break;
                 }
             }
