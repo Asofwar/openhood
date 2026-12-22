@@ -318,8 +318,10 @@ namespace OpenHood.Compat
             var driver = workload.frameDriver;
             if (driver != null && elapsed >= workload.nextProgress)
             {
+                int failures = WorldEventBridge.ObjectEventFailures;
                 BootTrace.Stage("Live simulation " + elapsed + " ticks, " + driver.Frames
-                    + " frames, " + driver.Dispatches + " managed dispatches");
+                    + " frames, " + driver.Dispatches + " managed dispatches"
+                    + (failures == 0 ? "" : ", " + failures + " object event failures"));
                 // Report the first frame, the first clock advance and each game hour.
                 long hour = Math.Max(1, workload.window.TargetTicks / 50);
                 workload.nextProgress = elapsed == 0 ? 1 : checked((elapsed / hour + 1) * hour);

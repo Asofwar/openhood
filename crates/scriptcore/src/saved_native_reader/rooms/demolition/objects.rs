@@ -11,7 +11,7 @@ use super::{lot_roster, lot_state, Reader};
 use crate::{
     saved_native_reader::{
         destroy_dynamic_in, destroy_saved_in,
-        location_events::{finish_removed, lot_before_destruction, Removed},
+        location_events::{finish_removed, pending_destruction, restore_survivors},
         INITIALIZING_READER, READERS,
     },
     saved_world_routing::ClearedLot,
@@ -94,12 +94,21 @@ impl Removal {
         })
     }
 
+    /// Announce every object while it still exists. The caller must hold no
+    /// reader lock, and prepare again: a handler can change the lot.
+    pub(super) fn announce(self) -> Vec<u64> {
+        for &guid in &self.order {
+            pending_destruction(guid);
+        }
+        self.order
+    }
+
     pub(super) fn apply(
         self,
         reader: &mut Reader,
         id: u64,
         replacement: Option<ClearedLot>,
-        proxies: &mut Vec<Removed>,
+        proxies: &mut Vec<u64>,
     ) -> Result<()> {
         if let Some(routing) = reader.routing.as_mut() {
             routing.clear_building(id, &self.owners, replacement);
@@ -114,7 +123,6 @@ impl Removal {
         reader.query_revision = reader.query_revision.wrapping_add(1);
         lot_state::worth::invalidate(reader, id);
         for guid in self.order {
-            let lot = lot_before_destruction(reader, guid);
             let remove = if reader.dynamic.contains_key(&guid) {
                 destroy_dynamic_in(reader, guid)
             } else {
@@ -122,31 +130,35 @@ impl Removal {
             }
             .context("could not release lot object")?;
             if remove {
-                proxies.push((guid, lot));
+                proxies.push(guid);
             }
         }
         Ok(())
     }
 }
 
-pub(super) fn notify(removed: Vec<Removed>) {
+pub(super) fn notify(removed: &[u64], announced: &[u64]) {
     finish_removed(removed, "World_BulldozeLotImpl");
+    restore_survivors(announced);
 }
 
 pub(crate) fn clear_objects(id: u64) -> Result<()> {
-    let mut proxies = Vec::new();
-    let result = {
+    fn with<T>(id: u64, f: impl FnOnce(&mut Reader) -> Result<T>) -> Result<T> {
         let mut readers = READERS
             .lock()
             .map_err(|_| anyhow!("saved reader lock poisoned"))?;
-        let reader = readers
+        f(readers
             .active
             .as_mut()
             .filter(|r| r.lot_ids.contains(&id))
-            .context("missing lot")?;
+            .context("missing lot")?)
+    }
+    let announced = with(id, |reader| Removal::prepare(reader, id))?.announce();
+    let mut proxies = Vec::new();
+    let result = with(id, |reader| {
         Removal::prepare(reader, id)?.apply(reader, id, None, &mut proxies)
-    };
-    notify(proxies);
+    });
+    notify(&proxies, &announced);
     result
 }
 

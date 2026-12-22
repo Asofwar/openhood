@@ -1,14 +1,17 @@
-use super::{drain, lot_before_destruction, next, start, LotUpdate, OnReturn};
+use super::{drain, lot_before_destruction, next, restore_survivors, start, LotUpdate, OnReturn};
 use crate::{
     route_search::world_lot::tests::lot_package,
     save_resource_scope::mount_saved_world,
     saved_native_reader::{
-        motion, tool_edit, Reader, SavedLotBinding, SavedNativeReader, SavedPlacedLocation,
-        READERS, TEST_WORLD,
+        can_get_proxy, lot_state, motion, rooms, route_candidates::Tree, tool_edit, Reader,
+        SavedLotBinding, SavedNativeReader, SavedPlacedLocation, READERS, TEST_WORLD,
     },
 };
-use oh_dbpf::Package;
-use oh_formats::lot::rooms::definition_key;
+use oh_dbpf::{Package, Tgi};
+use oh_formats::{
+    lot::{rooms::definition_key, PlantGroup},
+    types,
+};
 use oh_world::native_objects::{
     NativeGroupFrame, NativeLocation, NativeObjectState, NativeObjects, NativeParent,
     NativeSpatialComponents, NativeTransform,
@@ -228,10 +231,23 @@ fn a_removed_object_leaves_its_lot_until_an_undo() -> anyhow::Result<()> {
     Ok(())
 }
 
-static SEEN: Mutex<Vec<(u32, u64, u64)>> = Mutex::new(Vec::new());
+pub(crate) type Seen = Vec<(u32, u64, u64)>;
+static SEEN: Mutex<Seen> = Mutex::new(Vec::new());
 
-/// The handler can use the world: no lock is held around it.
+/// Collect the events sent from now on. The callback binds only once.
+pub(crate) fn listen() {
+    crate::script_events::oh_world_object_event_enable_v1(Some(record));
+    seen();
+}
+
+pub(crate) fn seen() -> Seen {
+    std::mem::take(&mut *SEEN.lock().unwrap_or_else(PoisonError::into_inner))
+}
+
+/// The handler can use the world: no lock is held around it, and the scripts
+/// can still look the object up.
 extern "system" fn record(event: u32, object: u64, lot: u64, _level: i32, _room: i32) {
+    assert!(can_get_proxy(object, false));
     if event == 17 && object == 77 {
         assert!(READERS.try_lock().is_ok());
         if lot == OTHER {
@@ -239,17 +255,15 @@ extern "system" fn record(event: u32, object: u64, lot: u64, _level: i32, _room:
             drop(OnReturn);
         }
     }
-    SEEN.lock().unwrap().push((event, object, lot));
+    let mut seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
+    seen.push((event, object, lot));
 }
 
 #[test]
 fn a_native_call_delivers_its_updates_before_it_returns() -> anyhow::Result<()> {
     let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
     let _mounted = mount([object(77, None), object(78, None), object(79, None)])?;
-    assert_eq!(
-        crate::script_events::oh_world_object_event_enable_v1(Some(record)),
-        1
-    );
+    listen();
     with(start);
     {
         let _call = OnReturn;
@@ -257,14 +271,106 @@ fn a_native_call_delivers_its_updates_before_it_returns() -> anyhow::Result<()> 
             reader.locations.insert(77, placed(OTHER, 0, 1));
             reader.locations.insert(79, placed(OTHER, 0, 1));
         });
-        assert!(SEEN.lock().unwrap().is_empty());
+        assert!(seen().is_empty());
     }
     // The inner call of the handler delivers before the outer one goes on;
     // the queue is shared, so the third object comes with it.
-    let mut seen = std::mem::take(&mut *SEEN.lock().unwrap());
-    seen.sort_unstable();
-    assert_eq!(seen, [77, 78, 79].map(|id| (17, id, OTHER)));
+    let mut sent = seen();
+    sent.sort_unstable();
+    assert_eq!(sent, [77, 78, 79].map(|id| (17, id, OTHER)));
     drain();
-    assert!(SEEN.lock().unwrap().is_empty());
+    assert!(seen().is_empty());
+    Ok(())
+}
+
+#[test]
+fn an_unreadable_room_does_not_hide_the_change_of_lot() -> anyhow::Result<()> {
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let _mounted = mount([object(1, None)])?;
+    with(start);
+    let unknown = SavedPlacedLocation {
+        room: None,
+        ..placed(OTHER, 0, 0)
+    };
+    with(|reader| reader.locations.insert(1, unknown));
+    assert_eq!(updates(), [update(1, OTHER, 0, 0)]);
+    assert_eq!(with(|r| r.unimplemented["OnObjectLotUpdate"]), 1);
+    Ok(())
+}
+
+#[test]
+fn destroying_an_object_announces_it_once_while_it_exists() -> anyhow::Result<()> {
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let _mounted = mount([object(1, None)])?;
+    listen();
+    // An unpublished world refuses the destruction, so nothing is announced.
+    crate::object_factory::destroy(1);
+    assert!(seen().is_empty());
+    with(|reader| reader.pending_adds_started = true);
+    crate::object_factory::destroy(1);
+    assert_eq!(seen(), [(19, 1, LOT)]);
+    assert!(!can_get_proxy(1, false));
+    crate::object_factory::destroy(1);
+    assert!(seen().is_empty());
+    Ok(())
+}
+
+#[test]
+fn an_object_that_survives_its_announcement_returns_to_its_lot() -> anyhow::Result<()> {
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let _mounted = mount([object(1, None)])?;
+    with(start);
+    restore_survivors(&[1, 2]);
+    assert_eq!(updates(), [update(1, LOT, 0, 3)]);
+    Ok(())
+}
+
+#[test]
+fn clearing_a_lot_announces_its_objects_while_they_exist() -> anyhow::Result<()> {
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let _mounted = mount([object(1, None), object(2, Some(1))])?;
+    with(|reader| {
+        reader.pending_adds_started = true;
+        start(reader);
+    });
+    listen();
+    rooms::demolition::clear_objects(LOT)?;
+    drain();
+    assert_eq!(seen(), [(19, 2, LOT), (19, 1, LOT)]);
+    assert!([1, 2].iter().all(|&guid| !can_get_proxy(guid, false)));
+    Ok(())
+}
+
+#[test]
+fn joining_trees_announces_the_ones_that_go() -> anyhow::Result<()> {
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let trees = [1, 2].map(|guid| {
+        let mut tree = object(guid, None);
+        tree.spatial.tree = true;
+        tree
+    });
+    let _mounted = mount(trees)?;
+    let model = PlantGroup {
+        model: Tgi {
+            type_id: types::SPT2,
+            group: 0,
+            instance: 5,
+        },
+        object_id_low: 0,
+        instances: Vec::new(),
+    };
+    with(|reader| {
+        reader.pending_adds_started = true;
+        start(reader);
+        for guid in [1, 2] {
+            let tree = Some(Box::new(Tree::from_group(&model)));
+            reader.components.entry(guid).or_default().tree = tree;
+        }
+    });
+    listen();
+    lot_state::trees::cluster(LOT, true);
+    drain();
+    assert_eq!(seen(), [(19, 2, LOT)]);
+    assert!(can_get_proxy(1, false) && !can_get_proxy(2, false));
     Ok(())
 }

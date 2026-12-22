@@ -14,6 +14,13 @@ use super::SavedPlacedLocation;
 /// Lot, level and room as `Objects_GetLocation` answers them.
 type Placement = (u64, i32, i32);
 
+/// A point without a room sector is in room 0, as outdoors.
+#[cfg(native_stubs)]
+fn placement(placed: &SavedPlacedLocation) -> Placement {
+    let room = placed.room.map_or(0, i32::from);
+    (placed.lot, placed.level, room)
+}
+
 thread_local! {
     /// This thread queued a change that it has not delivered.
     static TOUCHED: Cell<bool> = const { Cell::new(false) };
@@ -61,6 +68,7 @@ impl Locations {
         Some(old)
     }
 
+    #[cfg(native_stubs)]
     pub(crate) fn get_mut(&mut self, guid: &u64) -> Option<&mut SavedPlacedLocation> {
         if self.placed.contains_key(guid) {
             self.touch(*guid);
@@ -70,10 +78,10 @@ impl Locations {
 
     /// Place a copy that starts with the location of its source. Copying the
     /// component notifies nobody.
+    #[cfg(native_stubs)]
     pub(super) fn copy(&mut self, guid: u64, placed: SavedPlacedLocation) {
         if let Some(reported) = &mut self.reported {
-            let room = placed.room.map(i32::from);
-            reported.insert(guid, room.map(|room| (placed.lot, placed.level, room)));
+            reported.insert(guid, Some(placement(&placed)));
         }
         self.placed.insert(guid, placed);
     }
@@ -96,8 +104,8 @@ pub(crate) use delivery::*;
 
 #[cfg(native_stubs)]
 mod delivery {
-    use super::{Placement, TOUCHED};
-    use crate::saved_native_reader::{Reader, READERS};
+    use super::{placement, Placement, TOUCHED};
+    use crate::saved_native_reader::{record_unimplemented_in, Reader, READERS};
     use crate::script_events;
     use oh_world::native_objects::NativeLocation;
 
@@ -125,7 +133,8 @@ mod delivery {
             .iter()
             .filter_map(|object| {
                 let location = object.location?;
-                Some((object.guid, reader.resolved_location(object.guid, location)))
+                let resolved = resolve(reader, object.guid, location);
+                Some((object.guid, resolved.map(|(now, _)| now)))
             })
             .collect();
         reader.locations.changed.clear();
@@ -173,12 +182,18 @@ mod delivery {
             for child in children.into_iter().rev() {
                 reader.locations.changed.push_front(child);
             }
-            let Some(now) = resolved else { continue };
+            let Some((now, room_known)) = resolved else {
+                continue;
+            };
             let reported = reader.locations.reported.as_mut()?;
             // An object created after the start is outside all lots.
             let before = reported.insert(guid, Some(now)).unwrap_or(Some(OUTSIDE));
             if !differs(before, now) || !scripted(reader, guid) {
                 continue;
+            }
+            if !room_known {
+                // The lot is certain, so the scripts still learn about it.
+                record_unimplemented_in(reader, "OnObjectLotUpdate");
             }
             let (lot, level, room) = now;
             return Some(LotUpdate {
@@ -192,12 +207,15 @@ mod delivery {
     }
 
     /// The history of the build tools keeps a removed object in the world, but
-    /// no manager holds it: it is on no lot until an undo returns it.
-    fn resolve(reader: &Reader, guid: u64, location: NativeLocation) -> Option<Placement> {
+    /// no manager holds it: it is on no lot until an undo returns it. The flag
+    /// is false when the room could not be read.
+    fn resolve(reader: &Reader, guid: u64, location: NativeLocation) -> Option<(Placement, bool)> {
         if reader.unmanaged.get(&guid) == Some(&true) {
-            return Some(OUTSIDE);
+            return Some((OUTSIDE, true));
         }
-        reader.resolved_location(guid, location)
+        let object = reader.world.get(reader.world.handle_for_guid(guid)?)?;
+        let placed = reader.location_fields(object, location)?;
+        Some((placement(&placed), placed.room.is_some()))
     }
 
     const OUTSIDE: Placement = (0, i32::MAX, -1);
@@ -228,30 +246,21 @@ mod delivery {
         let object = reader.world.get(reader.world.handle_for_guid(guid)?)?;
         let location = object.location.filter(|_| scripted(reader, guid))?;
         resolve(reader, guid, location)
-            .map(|(lot, _, _)| lot)
+            .map(|((lot, _, _), _)| lot)
             .or_else(|| Some(reader.locations.get(&guid)?.lot))
     }
 
-    /// A destroyed object whose proxy is still alive, with its last lot. The
-    /// lot is `None` for an object that is not announced.
-    pub(crate) type Removed = (u64, Option<u64>);
-
-    /// Finish objects that one operation destroyed under the reader lock. The
-    /// proxy still answers for an object while its destruction is announced,
-    /// and removing the proxy can immediately enter another native call.
-    pub(crate) fn finish_removed(removed: Vec<Removed>, entry: &'static str) {
-        let guids: Vec<_> = removed.iter().map(|&(guid, _)| guid).collect();
-        crate::saved_native_reader::finish_destroyed_sounds(&guids);
-        for (guid, lot) in removed {
-            if let Some(lot) = lot {
-                script_events::object_event(19, guid, lot, 0, 0);
-            }
+    /// Finish objects that one operation destroyed under the reader lock.
+    /// Removing a proxy can immediately enter another native call.
+    pub(crate) fn finish_removed(removed: &[u64], entry: &'static str) {
+        crate::saved_native_reader::finish_destroyed_sounds(removed);
+        for &guid in removed {
             crate::object_factory::remove_managed_proxy(guid, entry);
         }
     }
 
-    /// Tell the scripts that `guid` is about to be destroyed. The object is
-    /// still complete, as its handler looks it up.
+    /// Tell the scripts that `guid` is about to be destroyed. Their handler
+    /// looks the object up, so it must still be complete, and may destroy it.
     pub(crate) fn pending_destruction(guid: u64) {
         let lot = READERS.lock().ok().and_then(|readers| {
             let reader = readers.active.as_ref()?;
@@ -261,7 +270,27 @@ mod delivery {
             script_events::object_event(19, guid, lot, 0, 0);
         }
     }
+
+    /// The scripts took these objects off their lots, but the destruction was
+    /// refused. Report the lot of each one that is left again.
+    pub(crate) fn restore_survivors(announced: &[u64]) {
+        let Ok(mut readers) = READERS.lock() else {
+            return;
+        };
+        let Some(reader) = readers.active.as_mut() else {
+            return;
+        };
+        for &guid in announced {
+            if reader.world.handle_for_guid(guid).is_none() {
+                continue;
+            }
+            if let Some(reported) = &mut reader.locations.reported {
+                reported.insert(guid, Some(OUTSIDE));
+            }
+            reader.locations.moved(guid);
+        }
+    }
 }
 
 #[cfg(all(test, native_stubs))]
-mod tests;
+pub(crate) mod tests;

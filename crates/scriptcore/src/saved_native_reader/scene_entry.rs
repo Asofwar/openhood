@@ -504,9 +504,9 @@ mod tests {
         package.add(lot::floors::height_grid_key(lot), &height, false)?;
         package.add(lot::rooms::resource_key(lot), &rooms, false)?;
         let package = Package::from_bytes(package.finish()?)?;
-        // The first package has no enclosure map, which a Location needs.
-        let complete =
-            package.with_overlay([(lot::rooms::definition_key(lot, 1), Some(rooms.clone()))])?;
+        // A Location also needs the room and enclosure maps.
+        let maps = [1, 2].map(|map| (lot::rooms::definition_key(lot, map), Some(rooms.clone())));
+        let complete = package.with_overlay(maps)?;
         let mount = save_resource_scope::mount_saved_world(package.into(), None, None)?;
         let _world = reader::SavedNativeReader::mount(
             NativeObjects::from_saved([])?,
@@ -563,8 +563,17 @@ mod tests {
         // Entering the manager locates the object and tells its script.
         drop(mount);
         let _mount = save_resource_scope::mount_saved_world(complete.into(), None, None)?;
-        reader::location_events::start(READERS.lock().unwrap().active.as_mut().unwrap());
         let object = reserve(false)?;
+        {
+            let mut readers = READERS.lock().unwrap();
+            let reader = readers.active.as_mut().unwrap();
+            reader::location_events::start(reader);
+            let dynamic = reader.dynamic.get_mut(&object.guid).unwrap();
+            dynamic.script = Some(reader::CreatedScript {
+                class_name: "Fixture.Object".into(),
+                allow_catalog_class_update: false,
+            });
+        }
         assert!(reader::publish_object(object));
         assert_eq!(
             reader::add_object_to_managers(object.guid, lot, position, [0., 0., 1.]),

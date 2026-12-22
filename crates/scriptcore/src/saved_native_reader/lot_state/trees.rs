@@ -3,7 +3,7 @@
 //! object per instance before retiring the old group.
 use super::super::{
     destroy_dynamic_in, destroy_saved_in,
-    location_events::{finish_removed, lot_before_destruction, Removed},
+    location_events::{finish_removed, pending_destruction, restore_survivors},
     lot_roster, manager_of_object, object_clone, plant_bounds,
     route_candidates::Tree,
     transform_rows, Reader, SavedPlacedLocation, READERS,
@@ -161,8 +161,7 @@ fn update(reader: &mut Reader, owner: &Owner) {
 
 /// Drop the old footprint before leaving its manager. No managed callback
 /// runs while the reader owns the object table.
-fn retire(reader: &mut Reader, guid: u64) -> Option<Option<Removed>> {
-    let lot = lot_before_destruction(reader, guid);
+fn retire(reader: &mut Reader, guid: u64) -> Option<Option<u64>> {
     if let Some(routing) = reader.routing.as_mut() {
         if routing.has_owner(guid) && !routing.remove_owner_shapes(guid) {
             return None;
@@ -174,10 +173,18 @@ fn retire(reader: &mut Reader, guid: u64) -> Option<Option<Removed>> {
     } else {
         destroy_saved_in(reader, guid).ok().flatten()
     }?;
-    Some(proxy.then_some((guid, lot)))
+    Some(proxy.then_some(guid))
 }
 
-fn join(reader: &mut Reader, lot: u64, owners: Vec<Owner>) -> Vec<Removed> {
+/// Every owner after the first of its bucket joins that one.
+fn joining(owners: &[Owner]) -> Vec<u64> {
+    let mut buckets = std::collections::BTreeSet::new();
+    let joins = |owner: &&Owner| !buckets.insert(owner.bucket);
+    owners.iter().filter(joins).map(|o| o.guid).collect()
+}
+
+/// Only the owners whose destruction was announced are removed.
+fn join(reader: &mut Reader, lot: u64, owners: Vec<Owner>, announced: &[u64]) -> Vec<u64> {
     let mut groups: BTreeMap<Bucket, Owner> = BTreeMap::new();
     let mut removals = Vec::new();
     let mut changed = std::collections::BTreeSet::new();
@@ -187,6 +194,9 @@ fn join(reader: &mut Reader, lot: u64, owners: Vec<Owner>) -> Vec<Removed> {
                 entry.insert(owner);
             }
             std::collections::btree_map::Entry::Occupied(mut entry) => {
+                if !announced.contains(&owner.guid) {
+                    continue;
+                }
                 let Some(proxy) = retire(reader, owner.guid) else {
                     continue;
                 };
@@ -242,8 +252,21 @@ fn expand(world: u32, lot: u64, owner: Owner, rooms: &LotRooms) {
             instances: vec![row],
         });
     }
-    let commit = || -> Option<Option<Removed>> {
-        if created.len() != owner.instances.len() {
+    let unchanged = |reader: &Reader| {
+        manager_of_object(reader, owner.guid) == Some(lot)
+            && read(reader, owner.guid)
+                .is_some_and(|s| s.bucket == owner.bucket && s.instances == owner.instances)
+    };
+    let ready = created.len() == owner.instances.len()
+        && READERS.lock().is_ok_and(|readers| {
+            let reader = readers.active.as_ref();
+            reader.is_some_and(|r| r.handle == world && unchanged(r))
+        });
+    if ready {
+        pending_destruction(owner.guid);
+    }
+    let commit = || -> Option<Option<u64>> {
+        if !ready {
             return None;
         }
         let mut readers = READERS.lock().ok()?;
@@ -251,11 +274,7 @@ fn expand(world: u32, lot: u64, owner: Owner, rooms: &LotRooms) {
             .active
             .as_mut()
             .filter(|r| r.handle == world && r.lot_ids.contains(&lot))?;
-        if manager_of_object(reader, owner.guid) != Some(lot) {
-            return None;
-        }
-        let source = read(reader, owner.guid)?;
-        if source.bucket != owner.bucket || source.instances != owner.instances {
+        if !unchanged(reader) {
             return None;
         }
         for single in &created {
@@ -266,8 +285,11 @@ fn expand(world: u32, lot: u64, owner: Owner, rooms: &LotRooms) {
         Some(proxy)
     };
     match commit() {
-        Some(removed) => finish_removed(removed.into_iter().collect(), ENTRY),
+        Some(removed) => finish_removed(removed.as_slice(), ENTRY),
         None => {
+            if ready {
+                restore_survivors(&[owner.guid]);
+            }
             for single in created.into_iter().rev() {
                 crate::object_factory::destroy(single.guid);
             }
@@ -275,26 +297,38 @@ fn expand(world: u32, lot: u64, owner: Owner, rooms: &LotRooms) {
     }
 }
 
-pub(crate) fn cluster(lot: u64, enabled: bool) {
-    let (world, owners) = {
-        let Ok(mut readers) = READERS.lock() else {
-            return;
-        };
-        let Some(reader) = readers.active.as_mut().filter(|r| r.lot_ids.contains(&lot)) else {
-            return;
-        };
-        let owners = lot_roster::contents(reader, lot)
-            .into_iter()
-            .filter_map(|guid| read(reader, guid))
-            .collect();
-        if enabled {
-            let removed = join(reader, lot, owners);
-            drop(readers);
-            finish_removed(removed, ENTRY);
-            return;
-        }
+/// The tree owners of a mounted lot, with the handle of its world.
+fn owners(reader: &Reader, lot: u64) -> Option<(u32, Vec<Owner>)> {
+    let owners = lot_roster::contents(reader, lot).into_iter();
+    reader.lot_ids.contains(&lot).then(|| {
+        let owners = owners.filter_map(|guid| read(reader, guid)).collect();
         (reader.handle, owners)
+    })
+}
+
+pub(crate) fn cluster(lot: u64, enabled: bool) {
+    let present = || {
+        let readers = READERS.lock().ok()?;
+        owners(readers.active.as_ref()?, lot)
     };
+    let Some((world, owners)) = present() else {
+        return;
+    };
+    if enabled {
+        let announced = joining(&owners);
+        for &guid in &announced {
+            pending_destruction(guid);
+        }
+        let removed = READERS.lock().ok().and_then(|mut readers| {
+            let reader = readers.active.as_mut()?;
+            // A handler can change the trees.
+            let (_, owners) = self::owners(reader, lot).filter(|&(handle, _)| handle == world)?;
+            Some(join(reader, lot, owners, &announced))
+        });
+        finish_removed(&removed.unwrap_or_default(), ENTRY);
+        restore_survivors(&announced);
+        return;
+    }
     let mut groups = owners
         .into_iter()
         .filter(|o| o.instances.len() > 1)

@@ -80,12 +80,14 @@ fn own_room(
         [x, z]
     };
     let lowest = crate::save_handles::lot_lowest_level(lot)?;
-    let layer = u32::try_from(location.level.checked_sub(lowest)?).ok()?;
+    // A point outside the room grid is in room 0.
+    let Ok(layer) = u32::try_from(location.level.checked_sub(lowest)?) else {
+        return Some(0);
+    };
     crate::save_resource_scope::with_resource(&rooms::resource_key(lot), |bytes| {
-        Ok(rooms::parse(bytes)?.room(local, layer))
+        Ok(rooms::parse(bytes)?.room(local, layer).unwrap_or(0))
     })
     .ok()?
-    .flatten()
 }
 
 /// Returns to the object's own Location without moving it to another manager.

@@ -565,11 +565,13 @@ pub(super) fn locate_added(reader: &mut Reader, guid: u64, manager: u64, positio
         return;
     };
     let group = object.group;
-    if let Some((location, Some(placed))) = location_at(location, manager, global, position, false)
-    {
-        if reader.world.set_placement(guid, group, location).is_some() {
-            reader.locations.insert(guid, placed);
-        }
+    let Some((location, Some(placed))) = location_at(location, manager, global, position, false)
+    else {
+        super::record_unimplemented_in(reader, "OnObjectLotUpdate");
+        return;
+    };
+    if reader.world.set_placement(guid, group, location).is_some() {
+        reader.locations.insert(guid, placed);
     }
 }
 

@@ -32,6 +32,18 @@ public static class BootTraceTests
             register.Invoke(null, new object[] { 0u, 19u, type, destruction });
             raise.Invoke(null, new object[] { 17u, 5ul, 11ul, 2, -1 });
             raise.Invoke(null, new object[] { 19u, 5ul, 0ul, 0, 0 });
+
+            PropertyInfo failures = bridge.GetProperty("ObjectEventFailures", statics);
+            Require(failures != null && (int)failures.GetValue(null, null) == 0, "no object event failed yet");
+            var output = new System.IO.StringWriter();
+            var error = Console.Error;
+            World.ObjectEvent = delegate { throw new InvalidOperationException("handler"); };
+            Console.SetError(output);
+            try { raise.Invoke(null, new object[] { 17u, 5ul, 11ul, 2, -1 }); }
+            finally { Console.SetError(error); }
+            Require((int)failures.GetValue(null, null) == 1 && output.ToString().StartsWith(
+                "OBJECT_EVENT_FAILED event=17 object=0000000000000005 lot=000000000000000B count=1 exception=System.InvalidOperationException: handler"),
+                "a failed object event is counted and named");
         }
         finally
         {

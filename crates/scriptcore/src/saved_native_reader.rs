@@ -2900,6 +2900,25 @@ pub(super) fn destroy_saved(guid: u64) -> Result<Option<bool>> {
 }
 
 #[cfg(native_stubs)]
+/// `destroy_saved` would refuse this object. The scripts must not hear of a
+/// destruction that is known not to happen.
+#[cfg(native_stubs)]
+pub(super) fn destruction_refused(guid: u64) -> bool {
+    let Ok(readers) = READERS.lock() else {
+        return true;
+    };
+    readers.active.as_ref().is_some_and(|reader| {
+        let ready = reader.pending_adds_started
+            || INITIALIZING_READER.load(Ordering::Acquire) == reader.handle;
+        !reader.dynamic.contains_key(&guid)
+            && (!ready
+                || reader
+                    .routing
+                    .as_ref()
+                    .is_some_and(|routing| routing.has_transition(guid)))
+    })
+}
+
 fn destroy_saved_in(reader: &mut Reader, guid: u64) -> Result<Option<bool>> {
     if reader.dynamic.contains_key(&guid) {
         return Ok(None);

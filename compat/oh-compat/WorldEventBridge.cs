@@ -81,6 +81,12 @@ namespace OpenHood.Compat
         [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_world_object_event_enable_v1", ExactSpelling = true)]
         private static extern int EnableObjectEvent(IntPtr callback);
 
+        private static int objectEventFailures;
+        internal static int ObjectEventFailures
+        {
+            get { return System.Threading.Volatile.Read(ref objectEventFailures); }
+        }
+
         // OnObjectLotUpdate and OnObjectPendingDestruction. The scripts keep
         // GameObject.LotCurrent by these two notifications alone.
         private static void DispatchObjectEvent(uint id, ulong target, ulong lot, int level, int room)
@@ -99,7 +105,10 @@ namespace OpenHood.Compat
             }
             catch (Exception error)
             {
-                Console.Error.WriteLine("Object event " + id + " failed. " + (error.InnerException ?? error));
+                int count = System.Threading.Interlocked.Increment(ref objectEventFailures);
+                Console.Error.WriteLine("OBJECT_EVENT_FAILED event=" + id + " object=" + target.ToString("X16")
+                    + " lot=" + lot.ToString("X16") + " count=" + count
+                    + " exception=" + (error.InnerException ?? error));
             }
         }
 

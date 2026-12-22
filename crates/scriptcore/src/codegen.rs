@@ -4947,7 +4947,7 @@ mod tests {
         );
         for index in 0..3 {
             assert!(generated.rust_source.contains(&format!(
-                "    let _native_profile = crate::native_profile::enter({index}, \"Fixture.Native\", \"Shared\");"
+                "OnReturn;\n    let _native_profile = crate::native_profile::enter({index}, \"Fixture.Native\", \"Shared\");"
             )));
         }
     }

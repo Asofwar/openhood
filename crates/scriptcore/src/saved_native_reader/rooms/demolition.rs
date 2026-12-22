@@ -184,23 +184,28 @@ pub(crate) fn bulldoze(id: u64, allow_destruction: bool, finish: bool) {
     else {
         return;
     };
-    let mut proxies = Vec::new();
-    let destroy =
-        query(ENTRY, id, |reader, package| {
-            if allow_destruction && vacant(reader, &Lot::read(package, id)?, boat, Some(class))? {
-                return Ok(Some(true));
-            }
-            let bytes = resource(package, key(id, types::LDES, 0))?.context("lot description")?;
-            let desc = lot::parse_description(&bytes)?;
-            let reset = grids::Reset::prepare(
-                reader,
-                package,
-                id,
-                &bytes,
-                &desc,
-                (class, subtype) == (1, 0x50),
-            )?;
-            let objects = objects::Removal::prepare(reader, id)?;
+    let prepare = |reader: &Reader, package: &Package| -> Result<_> {
+        let bytes = resource(package, key(id, types::LDES, 0))?.context("lot description")?;
+        let desc = lot::parse_description(&bytes)?;
+        let diving = (class, subtype) == (1, 0x50);
+        let reset = grids::Reset::prepare(reader, package, id, &bytes, &desc, diving)?;
+        Ok((reset, objects::Removal::prepare(reader, id)?))
+    };
+    // The scripts hear of the objects before they go, and only when the
+    // demolition can happen.
+    let Some(planned) = query(ENTRY, id, |reader, package| {
+        if allow_destruction && vacant(reader, &Lot::read(package, id)?, boat, Some(class))? {
+            return Ok(Some(None));
+        }
+        Ok(Some(Some(prepare(reader, package)?.1)))
+    }) else {
+        return;
+    };
+    let destroy = planned.map_or(Some(true), |objects| {
+        let announced = objects.announce();
+        let mut proxies = Vec::new();
+        let cleared = query(ENTRY, id, |reader, package| {
+            let (reset, objects) = prepare(reader, package)?;
             crate::save_resource_scope::install_lot(package, reset.package, &reset.changed, || {
                 Some(())
             })
@@ -210,7 +215,9 @@ pub(crate) fn bulldoze(id: u64, allow_destruction: bool, finish: bool) {
             objects.apply(reader, id, reset.routing, &mut proxies)?;
             Ok(Some(false))
         });
-    objects::notify(proxies);
+        objects::notify(&proxies, &announced);
+        cleared
+    });
     match destroy {
         Some(true) => {
             if (!boat && clear_objects(id).is_err()) || !lot_state::lifecycle::remove(id, boat) {
