@@ -170,6 +170,8 @@ pub(super) struct Graph {
     started: bool,
     /// Stopped softly while its last components wind down.
     stopping: bool,
+    /// The root ended by its end check, not by a hard stop.
+    finished: bool,
     quality: Option<u8>,
     /// A metaparticle supplies its own local motion separately from the
     /// transform of the object that carries the whole trail.
@@ -213,6 +215,7 @@ impl Graph {
             }],
             started: false,
             stopping: false,
+            finished: false,
             particle_pose: None,
             quality: crate::object_audio::player_quality(b"visualeffects")
                 .and_then(|q| u8::try_from(q).ok()),
@@ -224,7 +227,7 @@ impl Graph {
             &effect.commands,
             0,
             IDENTITY,
-            effect.flags & 0x40 != 0,
+            effect.flags & ALWAYS_HARD_STOP != 0,
             &[],
             &effect.lod_distances,
             result.accepts_parameters(),
@@ -468,12 +471,16 @@ impl Graph {
         for scope in &mut self.scopes {
             scope.selected = false;
         }
+        // No gate selects the root. It runs even if a stop precedes the first update.
+        self.scopes[0].selected = true;
+        self.scopes[0].running = true;
         self.stopping = false;
         self.started = true;
         Ok(())
     }
 
     pub(super) fn stop(&mut self, hard: bool, mixer: &mut ObjectSounds) {
+        let hard = hard || self.source.effect.flags & ALWAYS_HARD_STOP != 0;
         self.stopping = !hard && (self.started || self.stopping);
         self.started = false;
         for index in 0..self.occurrences.len() {
@@ -740,6 +747,13 @@ impl Graph {
         }
         self.started &= self.scopes[0].running;
         self.stopping &= self.scopes[0].running;
+        self.finished = !self.scopes[0].running;
+    }
+
+    /// Whether the visual ended by itself since the last call. A soft stop only
+    /// lets it end; a hard one ends it silently, as in TS3W.
+    pub(super) fn take_finished(&mut self) -> bool {
+        std::mem::take(&mut self.finished)
     }
 
     fn is_within(&self, scope: usize, outer: usize) -> bool {
@@ -845,6 +859,8 @@ impl Occurrence {
 const PLACEMENT_OPTIONAL: u32 = 1;
 /// Visual flag: the visual keeps running after its last component finished.
 const PERSISTENT: u32 = 1 << 5;
+/// Visual flag: every stop is a hard one.
+const ALWAYS_HARD_STOP: u32 = 1 << 6;
 
 fn ensure_neutral_modifiers(p: &ComponentPlacement) -> Result<()> {
     ensure!(

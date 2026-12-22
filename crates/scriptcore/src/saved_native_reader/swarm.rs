@@ -32,21 +32,11 @@ use oh_world::native_objects::{
 
 use super::{stage_object, READERS};
 
-/// Steam stores one pair of static managed method names for callback kind zero.
-static FINISHED: Mutex<Option<(String, String)>> = Mutex::new(None);
 static PARTICLE_RANDOM: LazyLock<Mutex<ParticleRandom>> = LazyLock::new(|| {
     Mutex::new(ParticleRandom::new(
         crate::random::configured_seed().unwrap_or(0),
     ))
 });
-
-pub(crate) fn register(kind: u32, class: Option<String>, method: Option<String>) {
-    if kind == 0 {
-        if let Ok(mut finished) = FINISHED.lock() {
-            *finished = class.zip(method);
-        }
-    }
-}
 
 pub(crate) fn create(name: Option<String>) -> u64 {
     let Some(name) = name else { return 0 };
@@ -187,13 +177,19 @@ pub(crate) fn set_never_hide(guid: u64, enabled: bool) {
     }
 }
 
-pub(crate) fn transition(guid: u64, command: EffectCommand) -> i8 {
+pub(crate) fn transition(guid: u64, mut command: EffectCommand) -> i8 {
     let Ok(mut readers) = READERS.lock() else {
         return 0;
     };
     let Some(reader) = readers.active.as_mut() else {
         return 0;
     };
+    // A hidden visual has nothing to fade: any stop is a hard one.
+    if let EffectCommand::Stop { transition } = &mut command {
+        if reader.world.effect(guid).is_some_and(|e| e.hidden) {
+            *transition = 1;
+        }
+    }
     match reader.world.effect_transition(guid, command) {
         None => {
             mark_unrestored(
@@ -276,6 +272,8 @@ struct Instance {
     frame_error: Option<String>,
     stop_on_hide: Option<u32>,
     detached: Option<ParticlePose>,
+    /// Whether the last start asked to be told of the end.
+    notify: bool,
 }
 
 impl Instance {
@@ -332,6 +330,9 @@ pub(super) struct Scene {
     buildings: HashMap<u64, Option<Arc<surface::Building>>>,
     /// Names whose visual graphs were built once without error.
     checked: HashSet<String>,
+    /// Effects started with a request to be told of their end that ended
+    /// since the last `take_finished`.
+    finished: Vec<u64>,
 }
 
 /// Loads named visuals for graphs and answers where a point lies.
@@ -438,7 +439,7 @@ impl Scene {
         match command {
             EffectCommand::Start {
                 transition: 0,
-                notify: false,
+                notify,
             } => {
                 let mut host = SceneHost {
                     sources: &mut self.sources,
@@ -463,6 +464,7 @@ impl Scene {
                         frame_error: None,
                         stop_on_hide: None,
                         detached: None,
+                        notify,
                     });
                 }
                 if let Some(instance) = self.instances.get_mut(&guid) {
@@ -470,6 +472,7 @@ impl Scene {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     instance.runtime.start(mixer, pose, &mut random)?;
+                    instance.notify = notify;
                 }
                 if let Some(params) = self.textures.get_mut(&guid) {
                     params.start();
@@ -494,6 +497,12 @@ impl Scene {
             _ => bail!("unhandled particle transition {command:?}"),
         }
         Ok(())
+    }
+
+    /// The effects that ended by themselves and whose last start asked for it.
+    /// Report them without the reader lock: the handler may start the next one.
+    pub(super) fn take_finished(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.finished)
     }
 
     pub(super) fn forget_attachment(&mut self, guid: u64) {
@@ -576,6 +585,9 @@ impl Scene {
                     }
                     instance.frame_error = error;
                 }
+            }
+            if instance.runtime.take_finished() && instance.notify {
+                self.finished.push(guid);
             }
             let keep = instance.detached.is_none() || instance.runtime.is_live();
             if !keep {
@@ -1043,6 +1055,203 @@ mod tests {
         ensure!(transition(guid, start) == 1);
         ensure!(transition(guid, EffectCommand::Stop { transition: 1 }) == 1);
         ensure!(reader.unsupported_calls()?.is_empty());
+        Ok(())
+    }
+
+    const NOTIFY: EffectCommand = EffectCommand::Start {
+        transition: 0,
+        notify: true,
+    };
+    const SOFT: EffectCommand = EffectCommand::Stop { transition: 0 };
+    const HARD: EffectCommand = EffectCommand::Stop { transition: 1 };
+
+    /// An effect of two one-second cycles whose particles live half a second.
+    struct Burst {
+        guid: u64,
+        reader: super::super::SavedNativeReader,
+        _fixture: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl Burst {
+        fn new(flags: u32) -> Result<Self> {
+            use oh_formats::swarm::{CommandTarget, VisualCommand};
+            let mut row = meta::tests::row(0, "child");
+            row.rate_cycles = 2;
+            let mut effect = meta::tests::effect_with(vec![row], Vec::new());
+            effect.flags = flags;
+            let mut placement = meta::tests::placement();
+            placement.lod = [1, 2];
+            placement.options = [1, 3];
+            effect.commands = vec![VisualCommand {
+                placement,
+                target: CommandTarget::Metaparticle(0),
+            }];
+            let burst = LoadedParticleEffect {
+                effect: Arc::new(effect),
+                textures: Default::default(),
+            };
+            let this = Self::named("burst", |sources| {
+                sources.insert("burst".into(), Ok(Some(Arc::new(burst))));
+                sources.insert("child".into(), Ok(Some(meta::tests::empty_visual())));
+            })?;
+            Ok(this)
+        }
+
+        fn named(name: &str, fill: impl FnOnce(&mut Sources)) -> Result<Self> {
+            let fixture = super::super::TEST_WORLD
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let reader = super::super::SavedNativeReader::mount(
+                NativeObjects::from_saved([])?,
+                [],
+                vec![],
+                7,
+                vec![],
+                HashMap::new(),
+                None,
+            )?;
+            ensure!(super::super::begin_initialization(reader.handle()));
+            scene(|scene| fill(&mut scene.sources));
+            ensure!(openhood_set_swarm_view_v1(0., 0., -4., 0., 0., 1.) == 1);
+            let guid = create(Some(name.into()));
+            set_frame(guid, [0.; 3], [0., 0., 1.], [0., 1., 0.]);
+            Ok(Self {
+                guid,
+                reader,
+                _fixture: fixture,
+            })
+        }
+
+        fn send(&self, command: EffectCommand) {
+            assert_eq!(transition(self.guid, command), 1);
+        }
+
+        /// Runs the scene in steps of a tenth and returns the reported ends.
+        fn run(&self, steps: usize) -> Vec<u64> {
+            let mut readers = READERS.lock().unwrap();
+            let reader = readers.active.as_mut().unwrap();
+            for _ in 0..steps {
+                reader
+                    .particle_scene
+                    .advance(0.1, &reader.world, &mut reader.sounds, &|_| Some(0));
+                reader.sounds.render(&mut [[0.; 2]; 4800]);
+            }
+            reader.particle_scene.take_finished()
+        }
+    }
+
+    fn scene<T>(query: impl FnOnce(&mut Scene) -> T) -> T {
+        let mut readers = READERS.lock().unwrap();
+        query(&mut readers.active.as_mut().unwrap().particle_scene)
+    }
+
+    #[test]
+    fn an_effect_reports_its_end_once_and_only_on_request() -> Result<()> {
+        let burst = Burst::new(0)?;
+        burst.send(NOTIFY);
+        ensure!(burst.run(5).is_empty(), "it still plays");
+        assert_eq!(burst.run(40), [burst.guid]);
+        ensure!(burst.run(40).is_empty(), "the end comes once");
+        ensure!(has_started(burst.guid) == 1, "the owner has not stopped it");
+        // Every start replaces the request of the one before.
+        burst.send(SOFT);
+        burst.send(EffectCommand::Start {
+            transition: 0,
+            notify: false,
+        });
+        ensure!(burst.run(45).is_empty());
+        burst.send(SOFT);
+        burst.send(NOTIFY);
+        assert_eq!(burst.run(45), [burst.guid]);
+        ensure!(burst.reader.unsupported_calls()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_soft_stop_reports_the_end_after_the_last_particle_and_a_hard_one_never() -> Result<()> {
+        let burst = Burst::new(0)?;
+        burst.send(NOTIFY);
+        burst.run(5);
+        burst.send(SOFT);
+        ensure!(burst.run(1).is_empty(), "its particles still fade");
+        assert_eq!(burst.run(10), [burst.guid]);
+        burst.send(NOTIFY);
+        burst.run(5);
+        burst.send(HARD);
+        ensure!(burst.run(45).is_empty());
+        // Stopped before the first frame.
+        burst.send(NOTIFY);
+        burst.send(SOFT);
+        assert_eq!(burst.run(45), [burst.guid]);
+        Ok(())
+    }
+
+    #[test]
+    fn visual_flags_decide_what_ends_an_effect() -> Result<()> {
+        // Bit 5: the visual outlives its components.
+        let persistent = Burst::new(1 << 5)?;
+        persistent.send(NOTIFY);
+        ensure!(persistent.run(60).is_empty());
+        persistent.send(SOFT);
+        assert_eq!(persistent.run(1), [persistent.guid]);
+        drop(persistent);
+        // Bit 6 turns a soft stop into a hard one.
+        let abrupt = Burst::new(1 << 6)?;
+        abrupt.send(NOTIFY);
+        abrupt.run(5);
+        abrupt.send(SOFT);
+        ensure!(abrupt.run(45).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_released_effect_reports_its_end_and_a_destroyed_one_does_not() -> Result<()> {
+        for (released, expected) in [(true, 1), (false, 0)] {
+            let burst = Burst::new(0)?;
+            burst.send(NOTIFY);
+            set_auto_destroy(burst.guid, released);
+            burst.run(5);
+            ensure!(super::super::destroy_dynamic(burst.guid) == Some(false));
+            assert_eq!(burst.run(45), vec![burst.guid; expected]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_soft_stop_of_a_hidden_effect_is_hard() -> Result<()> {
+        let burst = Burst::new(0)?;
+        burst.send(NOTIFY);
+        burst.run(5);
+        {
+            let mut readers = READERS.lock().unwrap();
+            let world = &mut readers.active.as_mut().unwrap().world;
+            world.set_object_visible(burst.guid, false);
+            world.advance_material_blends(0.);
+            ensure!(world.effect(burst.guid).context("effect")?.hidden);
+        }
+        burst.send(SOFT);
+        ensure!(burst.run(45).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "uses the installed Swarm libraries, textures and sound"]
+    fn installed_effects_that_scripts_wait_for_report_one_end() -> Result<()> {
+        for name in [
+            "lifetimeHappinessFx",
+            "ep1VisaChina1Fx",
+            "ep1VisaEgypt2Fx",
+            "ep1VisaParis3Fx",
+            "ep9ScienceGroupRainingJems_main",
+        ] {
+            let effect = Burst::named(name, |_| ())?;
+            effect.send(NOTIFY);
+            ensure!(effect.reader.unsupported_calls()?.is_empty(), "{name}");
+            let end = (1..=600).find(|_| !effect.run(1).is_empty());
+            eprintln!("{name}: ends after {end:?} tenths");
+            ensure!(end.is_some(), "{name}");
+            ensure!(effect.run(100).is_empty(), "{name}");
+        }
         Ok(())
     }
 

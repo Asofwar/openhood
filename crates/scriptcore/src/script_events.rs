@@ -35,6 +35,23 @@ pub(crate) fn lot_event(event: u32, id: u64, value: i32) {
     }
 }
 
+type EffectFinished = extern "system" fn(u64);
+static EFFECT_FINISHED: OnceLock<EffectFinished> = OnceLock::new();
+
+#[no_mangle]
+pub extern "system" fn oh_swarm_finished_enable_v1(callback: Option<EffectFinished>) -> i32 {
+    i32::from(callback.is_some_and(|f| EFFECT_FINISHED.set(f).is_ok()))
+}
+
+/// `VisualEffect.OnEffectFinished`. Its handlers start and stop effects, so
+/// no reader or world lock may be held here.
+#[cfg_attr(not(native_stubs), allow(dead_code))]
+pub(crate) fn effect_finished(effect: u64) {
+    if let Some(callback) = EFFECT_FINISHED.get() {
+        callback(effect);
+    }
+}
+
 type Intersection = extern "system" fn(u64, u64, &[[f32; 4]; 4]) -> i32;
 static INTERSECTION: OnceLock<Intersection> = OnceLock::new();
 
@@ -70,6 +87,13 @@ pub(crate) fn method(id: u32, ty: *const u16, name: *const u16) {
 pub(crate) fn camera_method(id: u32, ty: *const u16, name: *const u16) {
     if let Some((register, _)) = HANDLERS.get().filter(|_| id < 5) {
         register(2, id, ty as usize, name as usize);
+    }
+}
+
+/// Swarm knows one event, the end of an effect.
+pub(crate) fn effect_method(id: u32, ty: *const u16, name: *const u16) {
+    if let Some((register, _)) = HANDLERS.get().filter(|_| id == 0) {
+        register(3, id, ty as usize, name as usize);
     }
 }
 

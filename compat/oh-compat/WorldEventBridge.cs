@@ -30,6 +30,7 @@ namespace OpenHood.Compat
 
         private static readonly Binding[] world = new Binding[76];
         private static readonly Binding[] camera = new Binding[5];
+        private static readonly Binding[] effects = new Binding[1];
 
         [UnmanagedFunctionPointer(CallingConvention.Winapi)]
         private delegate void RegisterEvent(uint operation, uint id, IntPtr a, IntPtr b);
@@ -236,8 +237,30 @@ namespace OpenHood.Compat
             }
         }
 
+        [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+        private delegate void EffectFinished(ulong effect);
+        private static readonly EffectFinished onEffectFinished = DeliverEffectFinished;
+
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_swarm_finished_enable_v1", ExactSpelling = true)]
+        private static extern int EnableEffectFinished(IntPtr sink);
+
+        private static void DeliverEffectFinished(ulong effect)
+        {
+            try
+            {
+                object result;
+                Invoke(effects, 0, new object[] { effect }, out result);
+            }
+            catch (Exception error)
+            {
+                Console.Error.WriteLine("Effect finished callback failed. " + error);
+            }
+        }
+
         internal static void Enable()
         {
+            if (EnableEffectFinished(Marshal.GetFunctionPointerForDelegate(onEffectFinished)) != 1)
+                throw new InvalidOperationException("Unable to bind effect completion.");
             if (EnableVideoStopped(Marshal.GetFunctionPointerForDelegate(onVideoStopped)) != 1)
                 throw new InvalidOperationException("Unable to bind object video completion.");
             if (EnableNative(Marshal.GetFunctionPointerForDelegate(register), Marshal.GetFunctionPointerForDelegate(query)) != 1)
@@ -262,6 +285,13 @@ namespace OpenHood.Compat
                 {
                     if (id < camera.Length)
                         lock (camera) camera[id] = new Binding { TypeName = Marshal.PtrToStringUni(a),
+                            MethodName = Marshal.PtrToStringUni(b) };
+                    return;
+                }
+                if (operation == 3)
+                {
+                    if (id < effects.Length)
+                        lock (effects) effects[id] = new Binding { TypeName = Marshal.PtrToStringUni(a),
                             MethodName = Marshal.PtrToStringUni(b) };
                     return;
                 }
