@@ -190,7 +190,7 @@ fn names_with(
             find_slot_resource(key, |bytes| name_array(&category, Some(bytes), allocate))
                 .map(|buffer| buffer.unwrap_or(ptr::null_mut()))
         }
-        (None, SlotCategory::Routing) => stair_names(guid, allocate),
+        (None, SlotCategory::Routing) => built_names(guid, allocate),
         (None, SlotCategory::Containment) => Ok(ptr::null_mut()),
     };
     match result {
@@ -200,7 +200,7 @@ fn names_with(
                 io::stdout().lock(),
                 "BOOT_STAGE\t{} for {guid:016X} from {} failed: {error:#}",
                 category.entry_point(),
-                key.map_or_else(|| String::from("the lot's stairs"), |key| key.to_string())
+                key.map_or_else(|| String::from("the lot's parts"), |key| key.to_string())
             );
             saved_native_reader::record_unimplemented(category.entry_point());
             ptr::null_mut()
@@ -208,8 +208,8 @@ fn names_with(
     }
 }
 
-fn stair_names(guid: u64, allocate: fn(&[u32]) -> Result<*mut c_void>) -> Result<*mut c_void> {
-    let slots = saved_native_reader::rooms::stair_slots(guid)?;
+fn built_names(guid: u64, allocate: fn(&[u32]) -> Result<*mut c_void>) -> Result<*mut c_void> {
+    let slots = saved_native_reader::rooms::built_slots(guid)?;
     if slots.is_empty() {
         return Ok(ptr::null_mut());
     }
@@ -236,7 +236,7 @@ fn slot_frame(guid: u64, name: u32) -> Result<Option<[[f32; 4]; 4]>> {
             Ok(lot::parse_slot_table(bytes)?.named_slot(name).copied())
         })?
         .flatten(),
-        None => saved_native_reader::rooms::stair_slots(guid)?
+        None => saved_native_reader::rooms::built_slots(guid)?
             .into_iter()
             .find(|slot| slot.name_hash == name),
     };

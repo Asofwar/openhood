@@ -10,6 +10,8 @@ pub(crate) mod entrance;
 pub(crate) mod features;
 mod finishes;
 mod information;
+#[cfg(test)]
+pub(crate) mod lanes;
 pub(crate) mod owners;
 pub(crate) mod surface;
 pub(crate) mod terrain_surface;
@@ -170,25 +172,27 @@ pub(crate) fn portal_slot(
     Ok(snapped.unwrap_or(point))
 }
 
-/// The routing slots of a modular stair, which has no slot resource. Empty
-/// for any other object.
-pub(crate) fn stair_slots(object: u64) -> Result<Vec<oh_formats::lot::StaticSlot>> {
+/// The routing slots of an object which has no slot resource: a modular
+/// stair, a platform or a pool. Empty for any other object.
+pub(crate) fn built_slots(object: u64) -> Result<Vec<oh_formats::lot::StaticSlot>> {
     let package = crate::save_resource_scope::active_package()?;
     let readers = READERS
         .lock()
         .map_err(|_| anyhow!("saved reader lock poisoned"))?;
     let Some((reader, lot)) = readers.active.as_ref().and_then(|reader| {
         let lot = reader.locations.get(&object)?.lot;
-        reader.routing.as_ref()?.modular_stair(lot, object)?;
-        Some((reader, lot))
+        let routing = reader.routing.as_ref()?;
+        (routing.modular_stair(lot, object).is_some()
+            || routing.portals_for_owner(lot, object).next().is_some())
+        .then_some((reader, lot))
     }) else {
         return Ok(Vec::new());
     };
-    let package = package.as_deref().context("missing stair lot resources")?;
+    let package = package.as_deref().context("missing slot lot resources")?;
     portals(reader, package, lot, |map| {
         map.world
-            .stair_slots(object)
-            .map_err(|_| anyhow!("cannot place the stair slots"))
+            .built_slots(object)
+            .map_err(|_| anyhow!("cannot place the built slots"))
     })
 }
 

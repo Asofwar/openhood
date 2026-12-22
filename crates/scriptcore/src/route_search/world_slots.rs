@@ -21,6 +21,8 @@ mod obstruction;
 mod ray;
 mod shell;
 #[cfg(native_stubs)]
+mod edges;
+#[cfg(native_stubs)]
 mod stairs;
 
 type Matrix = [[f32; 4]; 4];
@@ -163,7 +165,7 @@ impl SavedSearchWorld<'_> {
         else {
             #[cfg(native_stubs)]
             {
-                let rows = self.stair_slots(object)?;
+                let rows = self.built_slots(object)?;
                 if !rows.is_empty() {
                     return read(&rows);
                 }
