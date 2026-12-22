@@ -12,12 +12,13 @@ pub use gpu::{
     GpuMaterials, GpuMesh, HeadDraw, HeadLights, HeadPipeline, IndicatorDraw, Influence,
     InstanceBatch, InstanceBuffer, InteriorLightmapPart, MirrorMode, OrbitCamera, PartLighting,
     ParticleModel, ParticleModelDraw, ParticlePass, ParticleSprite, ParticleVelocityBasis,
-    PendingSceneTiming, PickSample, PickedGeometry, PortraitProgram, PortraitSurface,
-    PreparedTerrainShadow, PreviewRenderer, RenderTarget, SceneBatches, SceneEffects,
-    SceneInstances, SceneLight, ScenePicker, SceneProbe, SceneRenderer, SceneSurface, SceneTimes,
-    SeaMaterialSource, SeaProfile, Skinning, SkinningPipeline, StaticBatch, TerrainPaintLayer,
-    TerrainShadowFrame, WorldFarTerrainSource, WorldTerrainChunk, WorldTerrainLightMaps,
-    WorldTerrainNormalMaps, WorldTerrainPaint,
+    PendingSceneTiming, PickSample, PickedGeometry, PlantDraw, PlantInstances, PlantMesh,
+    PlantPart, PlantVertex, PortraitProgram, PortraitSurface, PreparedTerrainShadow,
+    PreviewRenderer, RenderTarget, SceneBatches, SceneEffects, SceneInstances, SceneLight,
+    ScenePicker, SceneProbe, SceneRenderer, SceneSurface, SceneTimes, SeaMaterialSource,
+    SeaProfile, Skinning, SkinningPipeline, StaticBatch, TerrainPaintLayer, TerrainShadowFrame,
+    WorldFarTerrainSource, WorldTerrainChunk, WorldTerrainLightMaps, WorldTerrainNormalMaps,
+    WorldTerrainPaint,
 };
 pub use shadows::{camera_cascades, Cascade, CascadeSettings, TerrainShadowCamera};
 pub use view::{CameraView, GammaCurve, Instance, SkyGradient, TerrainFog, ViewFrustum};

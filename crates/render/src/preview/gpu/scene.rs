@@ -23,6 +23,8 @@ mod particles;
 pub use particles::{
     ParticleModel, ParticleModelDraw, ParticlePass, ParticleSprite, ParticleVelocityBasis,
 };
+mod plants;
+pub use plants::{PlantDraw, PlantInstances, PlantMesh, PlantPart, PlantVertex};
 mod probe;
 mod probe_mips;
 mod resources;
@@ -148,6 +150,8 @@ pub struct SceneEffects<'a> {
     pub particles: Option<&'a ParticlePass>,
     pub indicators: &'a [IndicatorDraw<'a>],
     pub fallback: Option<&'a GpuCube>,
+    /// Grown plants, also drawn into the shadow cascades.
+    pub plants: Option<PlantInstances<'a>>,
 }
 
 /// Draws authored surfaces and object instances with a common directional light.
@@ -454,6 +458,10 @@ impl SceneRenderer {
             .try_normalize()
             .context("invalid light direction")?;
         prepare_batches(queue, scene)?;
+        let plants = effects.plants.as_ref();
+        if let Some(plants) = plants {
+            plants.write(queue)?;
+        }
         let cascades = if light.shadows {
             camera_cascades(camera, light.toward_light, self.settings)?
         } else {
@@ -556,6 +564,9 @@ impl SceneRenderer {
                     scene,
                     BatchPass::Material(&self.resources.depth, None, None),
                 );
+                if let Some(plants) = plants {
+                    plants.draw(&mut pass, &self.resources.plants.shadow, true);
+                }
             }
         }
         if let Some((frame, view, _)) = inline.as_ref() {
@@ -629,6 +640,9 @@ impl SceneRenderer {
                         .map(|_| (&self.resources.fullbright, &self.resources.interior)),
                 ),
             );
+            if let Some(plants) = plants {
+                plants.draw(&mut pass, &self.resources.plants.color, false);
+            }
             if let Some(particles) = effects.particles {
                 particles.draw_models(&mut pass, &self.resources.particle_models);
             }
@@ -672,7 +686,7 @@ impl SceneRenderer {
             self.draw_faded(
                 preview,
                 &mut pass,
-                scene,
+                (scene, plants),
                 camera.eye().into(),
                 (lighting.as_ref(), bloom.is_some()),
             );
@@ -746,7 +760,7 @@ impl SceneRenderer {
         &self,
         preview: &PreviewRenderer,
         pass: &mut RenderPass<'_>,
-        scene: &SceneBatches<'_>,
+        (scene, plants): (&SceneBatches<'_>, Option<&PlantInstances<'_>>),
         eye: Vec3,
         (lighting, bloom): (&BindGroup, bool),
     ) {
@@ -766,7 +780,12 @@ impl SceneRenderer {
                     (eye.distance(tree.position()), faded)
                 })
         });
-        let mut faded: Vec<_> = characters.chain(trees).collect();
+        let plants = plants.into_iter().flat_map(|plants| {
+            plants
+                .fading()
+                .map(move |(position, draw)| (eye.distance(position), Faded::Plant(plants, draw)))
+        });
+        let mut faded: Vec<_> = characters.chain(trees).chain(plants).collect();
         if faded.is_empty() {
             return;
         }
@@ -783,6 +802,9 @@ impl SceneRenderer {
                     set_opacity(pass, batch.opacity);
                     let instances = InstanceDraw::Batched(batch.instances.clone());
                     preview.draw_solid(pass, batch.mesh, None, instances, bloom, None);
+                }
+                Faded::Plant(plants, draw) => {
+                    plants.draw_fading(pass, &self.resources.plants, draw);
                 }
                 Faded::Character(batch, opacity) => {
                     pass.set_vertex_buffer(1, preview.surface_instance(batch.mesh).slice(..));
@@ -936,6 +958,7 @@ fn scene_pass<'a>(
 
 enum Faded<'a> {
     Tree(&'a SceneInstances<'a>, &'a InstanceBatch<'a>),
+    Plant(&'a PlantInstances<'a>, &'a PlantDraw<'a>),
     Character(&'a StaticBatch<'a>, f32),
 }
 

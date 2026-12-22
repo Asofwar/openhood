@@ -202,14 +202,9 @@ fn sculpture_lighting(
     return color * light + probe * (fresnel * fresnel * fresnel);
 }
 
-@fragment
-fn shaded_scene(input: VertexOutput, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    var bloom_alpha = 0.0;
-    if sunlight.raw_color.y != 0.0 && authored_material.bloom_and_tint.x > 0.0 {
-        let alpha = textureSample(diffuse, material_bloom_sampler, input.uv).a;
-        bloom_alpha = authored_bloom_alpha(alpha);
-    }
-    var color = sample_object_color(input);
+// Changes a tree with the season: leaf color, bare branches and snow.
+fn seasonal_color(source: vec4<f32>, input: VertexOutput, front: bool) -> vec4<f32> {
+    var color = source;
     // Only tree instances carry a leaf/color blend. Preserve trunk pixels
     // by weighting the green component of the installed diffuse atlas.
     let foliage = clamp((color.g - min(color.r, color.b)) / max(color.g, 0.0001), 0.0, 1.0);
@@ -219,6 +214,30 @@ fn shaded_scene(input: VertexOutput, @builtin(front_facing) front: bool) -> @loc
         let upward = clamp(select(-input.normal.y, input.normal.y, front), 0.0, 1.0);
         color = vec4(mix(color.rgb, vec3(1.0), upward * input.weather.x), color.a);
     }
+    return color;
+}
+
+// Sun, probe, highlight and local fog of an outdoor object.
+fn shade_exterior(
+    input: VertexOutput, color: vec4<f32>, front: bool, visibility: f32,
+) -> vec3<f32> {
+    let lit = shade_exterior_material(input, color, front, visibility, vec3(0.0)) + input.interior_light;
+    if sunlight.probe_light.w > 0.0 {
+        let fog = terrain_fog_weight(distance(sunlight.camera_eye.xyz, input.world));
+        return mix(lit, sunlight.terrain_fog_color.rgb, fog);
+    }
+    return lit;
+}
+
+@fragment
+fn shaded_scene(input: VertexOutput, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    var bloom_alpha = 0.0;
+    if sunlight.raw_color.y != 0.0 && authored_material.bloom_and_tint.x > 0.0 {
+        let alpha = textureSample(diffuse, material_bloom_sampler, input.uv).a;
+        bloom_alpha = authored_bloom_alpha(alpha);
+    }
+    var color = sample_object_color(input);
+    color = seasonal_color(color, input, front);
     let visibility = light_visibility(input.world);
     let lighting = authored_material.alpha_test.z;
     if lighting == 3.0 {
@@ -245,11 +264,7 @@ fn shaded_scene(input: VertexOutput, @builtin(front_facing) front: bool) -> @loc
             input, color, front, sunlight.toward_light.xyz, visibility, 1.0, vec3(0.0),
         );
     } else {
-        lit = shade_exterior_material(input, color, front, visibility, vec3(0.0)) + input.interior_light;
-        if sunlight.probe_light.w > 0.0 {
-            let fog = terrain_fog_weight(distance(sunlight.camera_eye.xyz, input.world));
-            lit = mix(lit, sunlight.terrain_fog_color.rgb, fog);
-        }
+        lit = shade_exterior(input, color, front, visibility);
     }
     if input.world.y < input.waterline { discard; }
     return encode_scene_lighting(parcel_color(input, lit), bloom_alpha);
