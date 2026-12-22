@@ -505,7 +505,7 @@ impl Track {
         self.current = Some(next);
         self.sacs = self.next_sacs.take();
         if let Some(ticket) = &self.sacs {
-            AnimationTracks::apply_mask(samples, priority, ticket);
+            AnimationTracks::apply_ticket(samples, priority, ticket);
         }
     }
 }
@@ -761,19 +761,19 @@ impl AnimationTracks {
         let key = actor.contributes();
         self.replace(priority, Some(actor), key);
         if let Some(track) = self.playback.tracks.get_mut(&priority) {
-            Self::apply_mask(&mut self.samples, priority, &ticket);
+            Self::apply_ticket(&mut self.samples, priority, &ticket);
             track.sacs = Some(ticket);
         }
     }
 
-    fn apply_mask(samples: &mut Arc<[SimSampleV1]>, priority: u32, ticket: &ActiveClip) {
-        if let Some(mask) = ticket.mask {
-            if let Some(sample) = Arc::make_mut(samples)
-                .iter_mut()
-                .find(|s| s.priority == priority)
-            {
-                sample.mask = mask.into();
-            }
+    /// Gives a new sample the mask and the side its driver chose.
+    fn apply_ticket(samples: &mut Arc<[SimSampleV1]>, priority: u32, ticket: &ActiveClip) {
+        if let Some(sample) = Arc::make_mut(samples)
+            .iter_mut()
+            .find(|s| s.priority == priority)
+        {
+            sample.mask = ticket.mask.map(Into::into).unwrap_or_default();
+            sample.mirror = ticket.mirrored.into();
         }
     }
 

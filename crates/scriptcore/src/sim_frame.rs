@@ -111,7 +111,7 @@ impl From<oh_formats::lot::AnimationSample> for SimSampleV1 {
             mask: sample.mask.map(Into::into).unwrap_or_default(),
             seconds: sample.seconds,
             weight: sample.weight,
-            mirror: 0,
+            mirror: sample.mirrored.into(),
         }
     }
 }

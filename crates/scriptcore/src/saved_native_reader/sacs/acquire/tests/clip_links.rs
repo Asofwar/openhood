@@ -488,6 +488,9 @@ fn a_mirrored_clip_uses_the_opposite_bone() -> Result<()> {
     assert_eq!(link().map(|link| link.slot_hash), Some(BARE));
     let [x, y, z] = BARE_AT;
     assert_eq!(position(), [x - 0.5, y, z + 0.25]);
+    // The clip is drawn on the side its item is attached to.
+    let sample = active(|reader| reader.components[&HOST].samples().unwrap()[0]);
+    assert_eq!((sample.clip_instance, sample.mirror), (clip(2).instance, 1));
     assert_eq!(unsupported(), [""; 0]);
     Ok(())
 }
