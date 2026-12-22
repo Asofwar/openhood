@@ -481,7 +481,7 @@ fn queue(
     let character = game_character::from_outfit(server.vfs(), key, outfit)?;
     let rig = character
         .rig_key()
-        .is_some_and(|rig| server.vfs().get(&rig).is_some());
+        .is_some_and(|rig| server.vfs().find(&rig).is_some());
     let request = character_assembly::request_installed(server, &character.spec)?;
     Ok(Pending {
         guid,

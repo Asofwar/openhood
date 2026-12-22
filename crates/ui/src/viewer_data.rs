@@ -552,7 +552,7 @@ pub(crate) fn read_texture(
     options: TextureOptions,
 ) -> Result<PreparedTexture> {
     let entry = vfs
-        .get(&key)
+        .find(&key)
         .with_context(|| format!("missing color texture {key}"))?;
     let bytes = vfs.read(&entry)?;
     match key.type_id {

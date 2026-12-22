@@ -396,7 +396,7 @@ pub(super) mod bridge {
             .map_err(|_| BoundsFailure::Vfs)
             .and_then(|vfs| {
                 resolve_bounds(
-                    vfs.get(&key),
+                    vfs.find(&key),
                     &vfs.instance_matches(key.type_id, key.instance),
                     |entry| entry.tgi(),
                     |entry| vfs.read(&entry),

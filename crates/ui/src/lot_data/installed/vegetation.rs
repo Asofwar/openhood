@@ -95,7 +95,7 @@ pub(crate) fn load(vfs: &Vfs, model: Tgi) -> Result<ColorLod> {
         ..model
     };
     let entry = vfs
-        .get(&spt)
+        .find(&spt)
         .with_context(|| format!("missing SpeedTree definition {spt}"))?;
     let atlas = speedtree::billboard(&vfs.read(&entry)?, model.group)?
         .with_context(|| format!("SpeedTree model {model} has no baked vertical billboard"))?;
@@ -103,11 +103,11 @@ pub(crate) fn load(vfs: &Vfs, model: Tgi) -> Result<ColorLod> {
         !atlas.frames.is_empty(),
         "SpeedTree model {model} has no baked vertical billboard"
     );
-    vfs.get(&atlas.texture)
+    vfs.find(&atlas.texture)
         .with_context(|| format!("missing SpeedTree billboard image {}", atlas.texture))?;
 
     let entry = vfs
-        .get(&model)
+        .find(&model)
         .with_context(|| format!("missing SpeedTree metadata {model}"))?;
     let bounds = speedtree::bounds(&vfs.read(&entry)?, model)?;
     let [[left, base, _], [right, top, _]] = bounds;
