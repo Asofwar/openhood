@@ -373,6 +373,19 @@ mod tests {
     }
 
     #[test]
+    fn startup_constructs_the_remaining_host_services() {
+        for service in [
+            "DataFactory",
+            "EATrace",
+            "CommandSystem",
+            "CTProductModularObject",
+            "ProfilerUtils",
+        ] {
+            assert_constructed_before_gameplay(service);
+        }
+    }
+
+    #[test]
     fn profile_needs_the_complete_interval_and_live_work() {
         let mut run = SavedProfileWindow {
             target_ticks: 112_500,

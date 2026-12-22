@@ -447,11 +447,13 @@ namespace OpenHood.Compat
             Construct(scriptCore, "ScriptCore.Simulator");
             PublishEventQueueFactory(scriptCore);
             PublishRandomGenerator(scriptCore);
+            Construct(scriptCore, "ScriptCore.DataFactory");
             // Startup tasks can create a FastStreamWriter before a save is selected.
             // The stream provider must outlive those writers, including their finalizers.
             Construct(scriptCore, "ScriptCore.StreamHost");
             Construct(scriptCore, "ScriptCore.LocalizedStringService");
             Construct(scriptCore, "ScriptCore.EAText");
+            Construct(scriptCore, "ScriptCore.EATrace");
             Construct(scriptCore, "ScriptCore.NameGuidMapService");
             // SimIFace caches the provider on first access. New Sim descriptions
             // need it for ID allocation, including those created by pet genetics.
@@ -485,7 +487,11 @@ namespace OpenHood.Compat
             // The seasons scripts restore the saved weather while the world starts.
             // Without this service their task ends on its first call.
             Construct(scriptCore, "ScriptCore.WeatherControl");
+            // Cheats and debug commands register here while the gameplay starts.
+            Construct(scriptCore, "ScriptCore.CommandSystem");
             Construct(scriptCore, "ScriptCore.UserToolUtils");
+            Construct(scriptCore, "ScriptCore.CTProductModularObject");
+            Construct(scriptCore, "ScriptCore.ProfilerUtils");
             Construct(scriptCore, "ScriptCore.Slots");
             Construct(scriptCore, "ScriptCore.Animation");
             if (SavedTaskResume.Enabled)
@@ -2332,7 +2338,8 @@ namespace OpenHood.Compat
         private static void Construct(Assembly assembly, string name)
         {
             Stage(name + " constructor");
-            Activator.CreateInstance(assembly.GetType(name, true));
+            // The host does not check visibility: the ProfilerUtils constructor is private.
+            Activator.CreateInstance(assembly.GetType(name, true), true);
             ManagedTaskBridge.CheckFailures();
             ResourceBridge.CheckFailures();
         }

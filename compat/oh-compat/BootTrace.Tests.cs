@@ -69,6 +69,7 @@ public static class BootTraceTests
         VerifyEventQueueFactory(fixture);
         VerifyRandomGenerator(fixture);
         VerifyMissingServices(fixture);
+        VerifyPrivateHostConstructor(fixture);
         return 0;
     }
 
@@ -109,6 +110,14 @@ public static class BootTraceTests
         Require(!output.ToString().Contains("TestService"), "a published service is not reported");
         Require(Rejects(typeof(ScriptServices).GetMethod("Report"),
             new object[] { typeof(Mono.Cecil.ModuleDefinition).Assembly, false, output }), "an assembly without readers is an error");
+    }
+
+    private static void VerifyPrivateHostConstructor(Assembly fixture)
+    {
+        var construct = typeof(BootTrace).GetMethod("Construct", BindingFlags.Static | BindingFlags.NonPublic);
+        construct.Invoke(null, new object[] { fixture, "ScriptCore.ProfilerUtils" });
+        Require(AppDomain.CurrentDomain.GetData("ProfilerUtils") is ScriptCore.ProfilerUtils,
+            "a service with a private constructor is published");
     }
 
     private static class ServiceReaders
@@ -1200,6 +1209,14 @@ namespace ScriptCore
         public Random()
         {
             AppDomain.CurrentDomain.SetData("RandomGen", this);
+        }
+    }
+
+    public sealed class ProfilerUtils
+    {
+        private ProfilerUtils()
+        {
+            AppDomain.CurrentDomain.SetData("ProfilerUtils", this);
         }
     }
 
