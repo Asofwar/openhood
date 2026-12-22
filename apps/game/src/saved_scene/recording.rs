@@ -44,6 +44,11 @@ impl Drop for Binding {
     }
 }
 
+/// Drops the target of a lost device. A target of the next one can equal it.
+pub(super) fn forget() {
+    SCENE.lock().unwrap_or_else(|e| e.into_inner()).take();
+}
+
 pub(super) fn present(
     notify: PresentSceneV1,
     device: &wgpu::Device,
