@@ -388,14 +388,20 @@ fn build_anew(reader: &mut Reader, guid: u64, lot: Option<u64>, level: Option<i3
         routing.register_created(guid, (lot, level), shapes)
     });
     let poses = reader.shape_poses.get_mut(&guid);
-    let Err(cause) = registered else {
-        if let (Some(poses), Some(after)) = (poses, after) {
-            poses.registered = after;
+    let before = poses.as_ref().map(|poses| poses.registered);
+    let cause = match registered {
+        Ok(complete) => {
+            if !complete {
+                trace_carry_refused(guid, "missing_floor", before, after, lot, level);
+            }
+            if let (Some(poses), Some(after)) = (poses, after) {
+                poses.registered = after;
+            }
+            reader.footprint_lag.remove(&guid);
+            return;
         }
-        reader.footprint_lag.remove(&guid);
-        return;
+        Err(cause) => cause,
     };
-    let before = poses.map(|poses| poses.registered);
     trace_carry_refused(guid, cause, before, after, lot, level);
     let footprint = match reader.footprints.get(&guid) {
         Some(super::footprints::ObjectFootprint::Loaded(state)) => Some(state),

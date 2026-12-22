@@ -281,10 +281,11 @@ fn a_footprint_over_two_floors_is_rebuilt_floor_by_floor() -> anyhow::Result<()>
     Ok(())
 }
 
-/// The original adds a shape for the floor of an area that was enabled.
-/// OpenHood cannot, so it must not answer that the floor is free.
+/// The original adds a shape for the floor of an area that was enabled. One
+/// that the lot has no routing data for is left out, and an object without any
+/// other shape is refused.
 #[test]
-fn an_area_enabled_on_a_floor_without_a_shape_refuses() -> anyhow::Result<()> {
+fn an_area_on_a_floor_that_the_lot_lacks_leaves_the_other_shapes() -> anyhow::Result<()> {
     let _guard = TEST_WORLD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -296,6 +297,10 @@ fn an_area_enabled_on_a_floor_without_a_shape_refuses() -> anyhow::Result<()> {
             .misplaced()
             .any(|(id, reach)| id == 17 && reach.is_some());
         (routing.stale_shapes().contains(&17), around)
+    };
+    let on = || {
+        let shapes = built_shapes().unwrap_or_default().into_iter();
+        shapes.map(|(floor, ..)| floor).collect::<Vec<_>>()
     };
     for floors in [1, 2] {
         let _mounted = mount_shape_owner()?;
@@ -309,10 +314,15 @@ fn an_area_enabled_on_a_floor_without_a_shape_refuses() -> anyhow::Result<()> {
         load_areas(&[(0x6, 0), (0x6, 1), (0x2, 2), (0xa, 2)])?;
         for area in [3, 4] {
             footprints::enable(17, area, true);
-            assert_eq!(refuses(), (true, true), "area {area}, {floors} shapes");
-            // Another change does not make the missing shape readable.
+            assert_eq!(refuses(), (false, false), "area {area}, {floors} shapes");
+            assert_eq!(on(), [0, 1], "area {area}, {floors} shapes");
             footprints::enable(17, 1, false);
+            assert_eq!(on(), [1], "area {area}, {floors} shapes");
+            // Another change does not make the missing shape readable.
+            footprints::enable(17, 2, false);
             assert_eq!(refuses(), (true, true), "area {area}, {floors} shapes");
+            footprints::enable(17, 2, true);
+            assert_eq!(on(), [1], "area {area}, {floors} shapes");
             footprints::enable(17, area, false);
             assert_eq!(refuses(), (false, false), "area {area}, {floors} shapes");
             assert!(shape_outline().is_empty());
@@ -356,6 +366,24 @@ fn built_shapes() -> Option<Vec<BuiltShape>> {
         (level, [group(0), group(1)], references.len())
     });
     Some(shapes.collect())
+}
+
+/// A saved object whose only area is closed again takes up no place.
+#[test]
+fn an_object_without_an_open_area_leaves_its_place() -> anyhow::Result<()> {
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mounted = mount_shape_owner()?;
+    load_areas(&[(0xe, 0)])?;
+    footprints::enable(17, 1, false);
+    assert_eq!(built_shapes(), Some(Vec::new()));
+    let readers = READERS.lock().unwrap();
+    let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+    assert!(!routing.stale_shapes().contains(&17));
+    drop(readers);
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
 }
 
 /// The script of a pool ladder or a diving board opens the slot area of the

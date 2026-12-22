@@ -221,6 +221,7 @@ impl SavedWorldRouting {
         let mut entries = Vec::new();
         let base = self.footings.get(&lot).map(|footing| footing.base);
         let mut complete = true;
+        let closed = shapes.is_empty();
         for first in shapes {
             let floor = level.wrapping_add(i32::from(first.level_offset));
             if !target.levels.iter().any(|space| space.floor == floor) {
@@ -238,7 +239,7 @@ impl SavedWorldRouting {
                 (floor, entry)
             }));
         }
-        if entries.is_empty() {
+        if entries.is_empty() && !closed {
             return Err("other_level");
         }
         let settled = Settled {

@@ -585,14 +585,16 @@ fn a_dive_leaves_the_pool_around_the_board_known() {
         // the slot in use together with the landing area.
         for owner in [BOARD, LADDER] {
             footprints::is_enabled(owner, 0);
-            let areas = {
+            let flags = || {
                 let readers = READERS.lock().unwrap();
                 match readers.active.as_ref().unwrap().footprints.get(&owner) {
                     Some(ObjectFootprint::Loaded(state)) => state.named_flags(),
                     _ => panic!("{owner:016X} has no footprint"),
                 }
             };
-            eprintln!("{owner:016X} {areas:08X?}");
+            let areas = flags();
+            // A lane in use is a routing area.
+            assert!(!areas[1].is_empty() && areas[1].iter().all(|&(_, on)| on == 0x3));
             let names = || areas.iter().flatten().map(|&(name, _)| name);
             let was = names().map(|name| footprints::is_enabled(owner, name) != 0);
             let was = was.collect::<Vec<_>>();
@@ -600,6 +602,7 @@ fn a_dive_leaves_the_pool_around_the_board_known() {
                 footprints::enable(owner, name, true);
                 assert!(usable(owner), "{owner:016X} {name:08X}");
             }
+            assert!(flags()[1].iter().all(|&(_, on)| on == 0x7));
             for (name, was) in names().zip(was) {
                 footprints::enable(owner, name, was);
                 assert!(usable(owner), "{owner:016X} {name:08X}");
