@@ -159,7 +159,11 @@ pub(super) fn detach(reader: &mut Reader, guid: u64) -> Option<bool> {
 }
 
 fn after_detach(reader: &mut Reader, guid: u64) {
-    let placed = own_location(reader, guid);
+    #[cfg(native_stubs)]
+    let placed = super::motion::locate_detached(reader, guid);
+    #[cfg(not(native_stubs))]
+    let placed = None;
+    let placed = placed.or_else(|| own_location(reader, guid));
     propagate(reader, guid, placed, false);
 }
 

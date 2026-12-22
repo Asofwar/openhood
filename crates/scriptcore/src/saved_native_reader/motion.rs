@@ -971,6 +971,27 @@ pub(super) fn locate_added(reader: &mut Reader, guid: u64, manager: u64, positio
     }
 }
 
+/// A detached object gets its world pose set anew, and its Location takes the
+/// lot, floor and room there. Its manager stays: a book from an inventory that
+/// a Sim puts down still belongs to the global one. `None` for a Sim and
+/// outside every lot.
+#[cfg(native_stubs)]
+pub(super) fn locate_detached(reader: &mut Reader, guid: u64) -> Option<SavedPlacedLocation> {
+    let object = reader.world.get(reader.world.handle_for_guid(guid)?)?;
+    let (group, location) = (object.group, object.location?);
+    if object.spatial.sim {
+        return None;
+    }
+    let position = object.world_position()?;
+    let global = reader.global_object_group;
+    let (lots, routing) = (&reader.lot_ids, reader.routing.as_ref());
+    let lot = manager_for_position(global, lots, routing, 0, position)?;
+    let (location, placed) = location_at(location, lot, global, position, false)?;
+    let placed = placed?;
+    reader.world.set_placement(guid, group, location)?;
+    Some(placed)
+}
+
 /// Walls or floors of a lot changed under its objects. None of them moved, but
 /// one that now stands on another level or in another room takes its Location
 /// again. An attached object follows its root, and a route locates its

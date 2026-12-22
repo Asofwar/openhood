@@ -5993,37 +5993,47 @@ pub(crate) fn object_display_position(guid: u64) -> [f32; 3] {
 /// height stays zero, as for an object the placement service never updated.
 #[cfg(native_stubs)]
 pub(crate) fn object_height_above_floor(guid: u64) -> f32 {
-    let measure = || -> Option<f32> {
+    let measure = || -> Result<f32, String> {
         let mut current = guid;
         for _ in 0..64 {
-            let Some(pose) = queried_pose(current).ok()? else {
-                return Some(0.0);
+            let Some(pose) = queried_pose(current).map_err(|()| "no_pose")? else {
+                return Ok(0.0);
             };
-            if let Some((package, lot)) = saved_point_lot(pose.position)? {
+            if let Some((package, lot)) = saved_frame_lot(pose.position)? {
                 return crate::save_handles::height_above_floor_on_lot(
                     &package,
                     lot,
                     pose.position,
                 )
-                .ok();
+                .map_err(|error| format!("lot_query lot={lot:016X} error=\"{error:#}\""));
             }
-            let parent = {
-                let readers = READERS.lock().ok()?;
-                let world = &readers.active.as_ref()?.world;
-                let object = world.get(world.handle_for_guid(current)?)?;
+            let parent = with_object(current, |object| {
                 object.transform.and_then(|transform| transform.parent)
-            };
-            match parent {
+            });
+            match parent.ok_or("no_object")? {
                 Some(parent) => current = parent.guid,
-                None => return Some(0.0),
+                None => return Ok(0.0),
             }
         }
-        None
+        Err("parent_chain".into())
     };
-    measure().unwrap_or_else(|| {
-        record_unimplemented("Objects_GetHeightAboveFloor");
+    measure().unwrap_or_else(|check| {
+        refuse_place("Objects_GetHeightAboveFloor", guid, &check);
         0.0
     })
+}
+
+/// Counts a refused answer about where an object stands. Under
+/// `OPENHOOD_QUERY_TRACE` it names the object, its position and the check.
+#[cfg(native_stubs)]
+fn refuse_place(entry: &'static str, guid: u64, check: &str) {
+    if sacs::query_trace() {
+        let position = queried_pose(guid).ok().flatten().map(|pose| pose.position);
+        eprintln!(
+            "PLACE_FAIL entry={entry} object={guid:016X} position={position:?} check={check}"
+        );
+    }
+    record_unimplemented(entry);
 }
 
 /// Records a drop shadow request; objects without a Model component ignore it.
