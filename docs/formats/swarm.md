@@ -215,12 +215,12 @@ particle owns a running child visual.
   moving from the previous position touches the plane inside the quad.
   A sphere that already overlaps the plane from the front
   is pushed back to touching it. The sphere's radius is the surface radius
-  times the owner's world scale and the particle's drawn size.
+  times the scale of the houseboat, if any, and the particle's drawn size.
   The inside test takes the sphere's touching point, drops the normal's
   largest axis and counts edge crossings. A hit particle
   stops with its centre where the sphere touches. Death
   probability 1 then kills it, and the surface's death visual starts at
-  that point under the owner's pose. TS3W hands the visual
+  that point in the world. TS3W hands the visual
   to the world, so OpenHood keeps it with the emitter until it finishes
   and ends it only on a hard stop. Otherwise the normal
   part of its velocity is reversed and scaled by the bounce, and the
@@ -234,7 +234,7 @@ particle owns a running child visual.
   when the emitter is off a lot. Surfaces run in authored order within each
   substep. The next surface sees the previous contact position. A lethal
   contact ends the substep and starts the death visual of that surface at
-  the centre of the sphere in the owner's frame. This is independent of
+  the centre of the sphere in the world. This is independent of
   the metaparticle's own death component. A bounce, expiry or hard stop
   cannot start the surface death visual. The impact can keep drawing
   after the flying child stops.
@@ -257,8 +257,17 @@ at the first element.
 ## Particle emitters
 
 In TS3W 1.67.2, a kind 1 command runs a particle emitter.
-Particles live in the Swarm basis of the effect after the command's own
-placement, and the owner's pose maps them to the world when they are drawn.
+The owner's pose and the command's placement give the emitter its place in
+the world. A particle takes its start position and velocity from there and
+then lives in the world: it does not follow the owner. Births share out the
+way that the emitter went since the last update, unless it moved by more
+than one unit, as in a teleport. Wind, gravity and the directional force of
+the row act along the world axes. An attractor goes with the emitter.
+Metaparticles, the particles of the visuals they carry, and trails stay in
+the world too, but metaparticle births are not spread along the way. The
+only exception in TS3W is an effect that belongs to a houseboat: its
+particles live in the basis of the boat. OpenHood does not have that basis
+yet. The data have no flag for local coordinates.
 
 - **Start.** Script starts pass a zero argument, so an emitter
   never prerolls. Start clears the cycle phase, the emission credit and the

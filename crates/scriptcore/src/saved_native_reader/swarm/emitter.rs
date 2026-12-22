@@ -1,9 +1,8 @@
 //! Kind 1 Swarm components: particle emitters that draw sprites or models.
 //!
 //! `docs/formats/swarm.md` describes the TS3W 1.67.2 particle component.
-//! Particles live in the Swarm basis of the owning effect, after the
-//! component's own placement has been applied, and are drawn through the
-//! owner's pose.
+//! Particles take their start from the owner's pose and the component's
+//! placement, and then live in the world, in the Swarm basis.
 
 // Vector updates index several three-component arrays in step.
 #![allow(clippy::needless_range_loop)]
@@ -1070,7 +1069,7 @@ pub(super) struct Plane {
     offset: f32,
     corners: [[f32; 3]; 4],
     axis: usize,
-    /// The authored radius times the owner's world scale (`+0x110`).
+    /// The authored radius times the scale of the frame (`+0x110`).
     radius: f32,
 }
 
@@ -1194,7 +1193,7 @@ fn detailed(
         return Ok(false);
     }
     // Without its own origin the attractor is compared with the particle
-    // offset by the owner's world position.
+    // offset by the world position of the frame.
     let owner = if e.flags & ATTRACTOR_ORIGIN == 0 {
         let t = frame.pose.map(|row| row[3]);
         [-t[0], t[2], t[1]]
@@ -1774,6 +1773,93 @@ pub(super) mod tests {
         assert_eq!(e.particles[0].lifetime, 20.);
         assert_eq!(e.particles[0].color, [0., 1., 0.]);
         assert_eq!(e.particles[0].position, [3., 4., 5.]);
+        Ok(())
+    }
+
+    /// A visual with one emitter that never stops.
+    pub(in super::super) fn visual(row: ParticleRecord) -> Arc<LoadedParticleEffect> {
+        let mut effect = effect_with(Vec::new(), Vec::new());
+        effect.emitters = vec![row];
+        effect.commands = vec![VisualCommand {
+            placement: ComponentPlacement {
+                lod: [1, 2],
+                options: [1, 3],
+                ..placement()
+            },
+            target: CommandTarget::Particle(0),
+        }];
+        Arc::new(LoadedParticleEffect {
+            effect: Arc::new(effect),
+            textures: Default::default(),
+        })
+    }
+
+    /// Where the sprites are after each frame of an owner that takes `poses`.
+    fn follow(row: ParticleRecord, dt: f32, poses: &[ParticlePose]) -> Result<Vec<Vec<[f32; 3]>>> {
+        let (mut rng, mut mixer) = (ParticleRandom::new(1), ObjectSounds::default());
+        let mut host = TestHost::default();
+        let mut graph = Graph::new(visual(row), &mut host)?;
+        graph.start(&mut mixer, Some(poses[0]), &mut rng)?;
+        poses
+            .iter()
+            .map(|&pose| {
+                graph.advance(dt, pose, VIEW, &mut rng, &mut mixer, &mut host)?;
+                let mut out = Vec::new();
+                graph.visit([1.; 4], &mut |_, p| out.push(p.position));
+                Ok(out)
+            })
+            .collect()
+    }
+
+    fn at(x: f32) -> ParticlePose {
+        let mut pose = IDENTITY;
+        pose[0][3] = x;
+        pose
+    }
+
+    #[test]
+    fn born_particles_stay_in_the_world_while_their_owner_moves() -> Result<()> {
+        let mut r = row(0);
+        r.emitter.rate = vec![20.];
+        let walk: Vec<_> = (0..=10).map(|i| at(i as f32 * 0.5)).collect();
+        let frames = follow(r, 0.1, &walk)?;
+        for pair in frames.windows(2) {
+            assert_eq!(pair[0], pair[1][..pair[0].len()]);
+        }
+        let last = &frames[10];
+        assert!(last.len() >= 20, "{}", last.len());
+        // Births share out the way of the owner within the frame.
+        for pair in last[3..].windows(2) {
+            assert!((pair[1][0] - pair[0][0] - 0.25).abs() < 0.01, "{last:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn no_particles_are_born_on_the_way_of_a_teleported_owner() -> Result<()> {
+        let mut r = row(0);
+        r.emitter.rate = vec![20.];
+        let frames = follow(r, 0.1, &[at(0.), at(0.), at(50.), at(50.)])?;
+        let last = &frames[3];
+        assert!(last.iter().any(|p| p[0] == 0.) && last.iter().any(|p| p[0] == 50.));
+        assert!(last.iter().all(|p| p[0] == 0. || p[0] == 50.), "{last:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_force_acts_in_the_world_and_a_direction_turns_with_the_owner() -> Result<()> {
+        // Half a turn about the X axis: the owner is upside down.
+        let mut pose = IDENTITY;
+        (pose[1][1], pose[2][2]) = (-1., -1.);
+        let mut r = row(0);
+        r.emitter.directional_force = [0., 0., 1.];
+        let last = follow(r, 0.1, &[pose; 10])?.pop().unwrap_or_default();
+        assert!(last[0][1] > 0.1, "{last:?}");
+        let mut r = row(0);
+        r.emitter.emit_direction = [[0., 0., 1.]; 2];
+        r.emitter.emit_speed = [1.; 2];
+        let last = follow(r, 0.1, &[pose; 10])?.pop().unwrap_or_default();
+        assert!(last[0][1] < -0.1, "{last:?}");
         Ok(())
     }
 

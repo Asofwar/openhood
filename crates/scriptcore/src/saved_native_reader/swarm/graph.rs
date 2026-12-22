@@ -249,7 +249,6 @@ pub(super) struct Graph {
     quality: Option<u8>,
     /// A metaparticle supplies its own local motion separately from the
     /// transform of the object that carries the whole trail.
-    particle_pose: Option<(ParticlePose, ParticlePose)>,
     /// Colour and alpha multipliers set by a parent metaparticle (parameters 6 and 5).
     tint: [f32; 4],
     pub(super) gaps: Gaps,
@@ -324,7 +323,6 @@ impl Graph {
             started: false,
             stopping: false,
             finished: false,
-            particle_pose: None,
             quality: crate::object_audio::player_quality(b"visualeffects")
                 .and_then(|q| u8::try_from(q).ok()),
             tint: [1.; 4],
@@ -882,10 +880,6 @@ impl Graph {
         }
     }
 
-    pub(super) fn set_particle_pose(&mut self, owner: ParticlePose, local: ParticlePose) {
-        self.particle_pose = Some((owner, from_swarm(local)));
-    }
-
     pub(super) fn advance(
         &mut self,
         seconds: f32,
@@ -920,6 +914,13 @@ impl Graph {
                 occurrence.scales = scales;
             }
             let world = compose(pose, occurrence.parent);
+            // Particles, metaparticles and trails live in the world. Only
+            // what is still to be born follows the owner.
+            let frame = meta::Frame {
+                pose: IDENTITY,
+                local: from_swarm(world),
+                lod: occurrence.scales,
+            };
             if let Some(left) = &mut occurrence.release_left {
                 *left -= seconds;
                 if *left <= 0. {
@@ -931,11 +932,6 @@ impl Graph {
             }
             match &mut occurrence.child {
                 Child::Particles(emitter) => {
-                    let frame = meta::Frame {
-                        pose,
-                        local: from_swarm(occurrence.parent),
-                        lod: occurrence.scales,
-                    };
                     emitter.advance(seconds, &frame, view, random, mixer, host)?;
                 }
                 Child::Sound { voice, .. } => {
@@ -948,22 +944,10 @@ impl Graph {
                     }
                 }
                 Child::Meta(meta) => {
-                    let frame = meta::Frame {
-                        pose,
-                        local: from_swarm(occurrence.parent),
-                        lod: occurrence.scales,
-                    };
                     meta.advance(seconds, &frame, view, random, mixer, host)?;
                 }
                 Child::Ribbon(trail) => {
-                    let (owner, local) = self.particle_pose.unwrap_or((pose, IDENTITY));
-                    trail.advance(
-                        seconds,
-                        owner,
-                        compose(local, occurrence.parent),
-                        view,
-                        occurrence.scales,
-                    );
+                    trail.advance(seconds, IDENTITY, world, view, occurrence.scales);
                 }
                 Child::Sequence(sequence) => {
                     sequence.advance(seconds, world, view, random, mixer, host)?;

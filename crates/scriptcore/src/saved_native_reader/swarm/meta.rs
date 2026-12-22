@@ -130,9 +130,10 @@ pub(super) fn validate(m: &Metaparticle, placement: &ComponentPlacement) -> Resu
 /// Per-frame inputs of one occurrence.
 #[derive(Clone, Copy)]
 pub(super) struct Frame {
-    /// The owner's world pose, in the convention of [`Graph`].
+    /// The moving frame the particles live in, in the convention of [`Graph`].
+    /// TS3W has one only aboard a houseboat; everywhere else it is the world.
     pub(super) pose: ParticlePose,
-    /// The component transform in the Swarm basis of the owner.
+    /// The component transform in the Swarm basis of `pose`.
     pub(super) local: ParticlePose,
     /// Emit, size and alpha multipliers of the current LOD band.
     pub(super) lod: [f32; 3],
@@ -1106,7 +1107,6 @@ impl Meta {
                     })
                 });
                 child.pose = child_pose(frame.pose, &transform);
-                child.graph.set_particle_pose(frame.pose, transform);
                 let alpha = sample(&m.alpha, phase, 1.) * self.alpha * particle.alpha;
                 let color = sample_color(&m.color, phase);
                 let rgb: [f32; 3] = std::array::from_fn(|i| {
@@ -1533,6 +1533,40 @@ pub(super) mod tests {
         host.effects.insert("child".into(), empty_visual());
         host.effects.insert("puff".into(), empty_visual());
         host
+    }
+
+    #[test]
+    fn a_flying_child_leaves_its_sprites_behind() -> Result<()> {
+        let mut host = host();
+        let mut sprites = super::super::emitter::tests::row(0);
+        sprites.emitter.rate = vec![20.];
+        host.effects.insert(
+            "child".into(),
+            super::super::emitter::tests::visual(sprites),
+        );
+        let mut m = row(BURST, "child");
+        m.rate = vec![1.];
+        m.rate_cycles = 1;
+        m.emit.direction = [[1., 0., 0.]; 2];
+        m.emit.speed = [5.; 2];
+        m.emit.lifetime = [10.; 2];
+        let mut meta = meta(m, &mut host)?;
+        let (mut rng, mut mixer) = (ParticleRandom::new(1), ObjectSounds::default());
+        meta.start(&mut rng);
+        let mut frames = Vec::new();
+        for _ in 0..10 {
+            meta.advance(0.1, &FRAME, VIEW, &mut rng, &mut mixer, &mut host)?;
+            let mut out: Vec<[f32; 3]> = Vec::new();
+            meta.visit([1.; 4], &mut |_, p| out.push(p.position));
+            frames.push(out);
+        }
+        for pair in frames.windows(2) {
+            assert_eq!(pair[0], pair[1][..pair[0].len()]);
+        }
+        let last = &frames[9];
+        let way = (last[0][0] - last[last.len() - 1][0]).abs();
+        assert!(way > 3., "{last:?}");
+        Ok(())
     }
 
     #[test]
