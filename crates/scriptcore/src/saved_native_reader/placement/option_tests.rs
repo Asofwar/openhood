@@ -1196,6 +1196,67 @@ fn a_contour_takes_only_the_tile_of_its_owner() {
     }
 }
 
+/// The lot with a room below tile (0, 0), and a catalog with `flags`.
+fn over_a_basement(flags: u32, test: impl FnOnce()) {
+    // Moving an object reads one more room grid.
+    let mut rooms = words(&[1, 6, 4, 2]);
+    rooms.extend([0; 2 * 6 * 4 * 4 * 2]);
+    let rooms = (oh_formats::lot::rooms::definition_key(LOT, 1), rooms);
+    let catalog = (JIG_MODEL, catalog_definition(0x1a, &[flags, 0, 0, 0, 0, 0]));
+    let scene = Scene {
+        basement: true,
+        physics: true,
+        replaced: vec![rooms, catalog],
+        ..Scene::default()
+    };
+    with_lot_scene(FRAME, false, &scene, |_| test());
+}
+
+const UPSTAIRS: [f32; 3] = [0.5, 5., 0.5];
+const DOWNSTAIRS: [f32; 3] = [0.5, 2., 0.5];
+
+/// A contour on another level than its owner counts only when an area of the
+/// owner lists it there. The area itself need not be enabled.
+#[test]
+fn a_contour_counts_only_on_a_level_its_owner_is_listed_on() {
+    use crate::saved_native_reader::set_object_position;
+    for (listing, answer) in [(false, YES), (true, NO)] {
+        over_a_basement(0, || {
+            let subject = jig(FREE_MODEL);
+            let other = neighbour(FREE_MODEL, 1);
+            set_model_box(other, [[-0.1, 0., -0.1], [0.1, 0.1, 0.1]]);
+            let mut below = area(1, 0.3, 1);
+            below.level_offset = -1;
+            with_areas(other, if listing { vec![below] } else { vec![] });
+            set_object_position(other, UPSTAIRS);
+            assert_eq!(pose_answer(subject, TEMPORARY, DOWNSTAIRS), YES);
+            assert!(script_contour(other, DOWNSTAIRS, 0.4, false));
+            let got = pose_answer(subject, TEMPORARY, DOWNSTAIRS);
+            assert_eq!(got, answer, "{listing}");
+            assert_eq!(pose_answer(subject, TEMPORARY, UPSTAIRS), YES);
+        });
+    }
+}
+
+/// Object flag 26 lists an object on more levels above, by a number that is
+/// not read. Only a test that meets the contour goes without an answer.
+#[test]
+fn a_contour_with_an_unread_listing_refuses_only_the_places_it_covers() {
+    use crate::saved_native_reader::set_object_position;
+    let refused = (0, Some("area_object".to_owned()));
+    for (flags, answer) in [(0, YES), (0x400_0000, refused)] {
+        over_a_basement(flags, || {
+            let subject = jig(FREE_MODEL);
+            let other = neighbour(JIG_MODEL, 1);
+            with_areas(other, vec![]);
+            set_object_position(other, DOWNSTAIRS);
+            assert!(script_contour(other, UPSTAIRS, 0.4, false));
+            let answers = [UPSTAIRS, FREE_SPOT].map(|spot| pose_answer(subject, TEMPORARY, spot));
+            assert_eq!(answers, [answer, YES], "{flags:#x}");
+        });
+    }
+}
+
 /// The contour lies on the level of its first vertex, here in a basement.
 #[test]
 fn a_contour_from_a_script_keeps_its_own_level() {

@@ -18,8 +18,9 @@ struct Area {
     /// The area only discourages placement (state flag 3).
     discouraged: bool,
     /// The tiles the owner is listed on, where a test has to meet one of
-    /// them before it sees the area.
-    listed: Option<Tiles>,
+    /// them before it sees the area. An error stands for a contour that could
+    /// not be worked out: a test that may meet it has no answer.
+    listed: Option<Result<Tiles, Unsupported>>,
 }
 
 /// First X and Z, then the ends past the last ones.
@@ -272,9 +273,9 @@ impl SavedSearchWorld<'_> {
         registered_only: bool,
     ) -> Result<Projection, Unsupported> {
         let mut projection = self.resource_areas(object, level, mask, registered_only)?;
-        if let Some((area, tile_exempt)) = self.script_area(object, level, mask)? {
+        if let Some((area, tile_exempt)) = self.script_area(object, level, mask) {
             projection.areas.push(area);
-            projection.tile_exempt = tile_exempt;
+            projection.tile_exempt |= tile_exempt;
         }
         Ok(projection)
     }
@@ -283,35 +284,61 @@ impl SavedSearchWorld<'_> {
     /// a whole tile. A Sim is left out: other objects meet its body, not its
     /// areas.
     #[cfg(native_stubs)]
-    fn script_area(
-        &self,
-        object: u64,
-        level: i32,
-        mask: u32,
-    ) -> Result<Option<(Area, bool)>, Unsupported> {
-        use crate::saved_native_reader::footprints::pair;
+    fn script_area(&self, object: u64, level: i32, mask: u32) -> Option<(Area, bool)> {
         use oh_world::native_objects::DynamicFootprintKind::Discourage;
-        let Some(contour) = self.objects.dynamic_footprint(object, false) else {
-            return Ok(None);
-        };
+        let contour = self.objects.dynamic_footprint(object, false)?;
         let Discourage {
             high_impassable,
             placement,
         } = contour.kind
         else {
-            return Ok(None);
+            return None;
         };
         let flags = 6 | u32::from(placement) | if high_impassable { 0 } else { 8 };
-        let state = self
-            .objects
-            .handle_for_guid(object)
-            .and_then(|h| self.objects.get(h));
-        let Some(state) = state.filter(|state| !state.spatial.sim && flags & mask == mask) else {
-            return Ok(None);
+        let state = self.objects.get(self.objects.handle_for_guid(object)?)?;
+        if state.spatial.sim || flags & mask != mask {
+            return None;
+        }
+        let location = state.location.filter(|loc| loc.level != i32::MAX)?;
+        let area = |points: Vec<Point>, listed| {
+            Some(Area {
+                bounds: bounds(&points)?,
+                points,
+                intersection: 0,
+                discouraged: !high_impassable,
+                listed: Some(listed),
+            })
         };
-        let Some(location) = state.location.filter(|loc| loc.level != i32::MAX) else {
-            return Ok(None);
-        };
+        match self.listed_contour(state, location, contour, flags, level) {
+            Ok(None) => None,
+            Ok(Some((points, tiles, exempt))) => Some((area(points, Ok(tiles))?, exempt)),
+            Err(Unsupported) => {
+                // However it is turned, it stays in this square. The pivot
+                // of a diagonal object lies up to 0.55 m from its place.
+                let far = contour.points.iter().map(|[x, z]| x.hypot(*z));
+                let far = far.fold(0., f32::max) + 0.55;
+                let [x, z] = [location.x, location.z];
+                let square = [[-far, -far], [far, -far], [far, far], [-far, far]];
+                let square = square.map(|[dx, dz]| [x + dx, z + dz]).to_vec();
+                Some((area(square, Err(Unsupported))?, false))
+            }
+        }
+    }
+
+    /// The outline of a contour with `flags` on its lot, the tiles its owner
+    /// is listed on and whether the owner is exempt from the test of a whole
+    /// tile. `None` when nothing meets the contour on `level`.
+    #[cfg(native_stubs)]
+    fn listed_contour(
+        &self,
+        state: &NativeObjectState,
+        location: oh_world::native_objects::NativeLocation,
+        contour: &oh_world::native_objects::DynamicContour,
+        flags: u32,
+        level: i32,
+    ) -> Result<Option<(Vec<Point>, Tiles, bool)>, Unsupported> {
+        use crate::saved_native_reader::footprints::pair;
+        let object = state.guid;
         let offset = i32::from(contour.level_offset.ok_or(Unsupported)?);
         if level.wrapping_sub(location.level) != offset {
             return Ok(None);
@@ -334,14 +361,8 @@ impl SavedSearchWorld<'_> {
         let Some(listed) = self.listed_tiles(state, location, offset, place, listing)? else {
             return Ok(None);
         };
-        let area = bounds(&points).map(|bounds| Area {
-            bounds,
-            points,
-            intersection: 0,
-            discouraged: !high_impassable,
-            listed: Some(listed),
-        });
-        Ok(area.map(|area| (area, own.is_some_and(|own| own.allows_tile_overlap()))))
+        let exempt = own.is_some_and(|own| own.allows_tile_overlap());
+        Ok(Some((points, listed, exempt)))
     }
 
     /// The tiles whose lists hold an object on the level `offset` above its
@@ -898,10 +919,19 @@ impl SavedSearchWorld<'_> {
         let mut hits = Vec::new();
         for object in objects {
             for area in &object.projection.areas {
-                if area.listed.map_or(true, near)
-                    && overlap(polygon, limits, &area.points, area.bounds)
+                let listed = area.listed.as_ref();
+                if listed.map_or(true, |tiles| {
+                    tiles.as_ref().map_or(true, |&tiles| near(tiles))
+                }) && overlap(polygon, limits, &area.points, area.bounds)
                 {
                     if let Some(hit) = select(object, area)? {
+                        if listed.is_some_and(Result::is_err) {
+                            #[cfg(native_stubs)]
+                            crate::saved_native_reader::placement::trace("unread_contour", || {
+                                format!("object={:016X} lot={lot:016X} level={level}", object.owner)
+                            });
+                            return Err(Unsupported);
+                        }
                         hits.push(hit);
                         break;
                     }
