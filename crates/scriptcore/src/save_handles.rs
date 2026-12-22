@@ -5273,26 +5273,37 @@ fn saved_lots_find_rain_puddles() -> Result<()> {
         .filter(|entry| entry.tgi.type_id == types::LDES)
         .map(|entry| entry.tgi.instance)
         .collect();
+    let user = std::env::var_os("OPENHOOD_USER_DIR").context("set OPENHOOD_USER_DIR")?;
+    let base = oh_dbpf::Package::open(
+        std::path::PathBuf::from(user).join("InstalledWorlds/Aurora Skies.world"),
+    )?;
+    let water = base
+        .entries()
+        .iter()
+        .find(|entry| entry.tgi.type_id == oh_formats::world_water::TYPE_ID)
+        .context("the installed world has no water")?;
+    let sea = oh_formats::world_water::parse(&base.read(water)?)?.sea_level;
     let (mut loaded, mut diving, mut parts_total, mut wet_total, mut dry_failures) =
         (0, 0, 0, 0, 0);
     let (mut sheltered, mut drained) = (0, 0);
     for lot_id in &lots {
-        match puddle_lot(package.clone(), *lot_id, Some(10.)) {
+        match puddle_lot(package.clone(), *lot_id, Some(sea)) {
             Ok(Some(lot)) => {
                 loaded += 1;
-                let parts = admissible_parts(&lot, &noise);
+                let dried = Drained::new(&lot, &noise);
+                let parts = admissible_parts(&lot, &noise, &dried);
                 parts_total += parts.len();
                 wet_total += puddles(&lot, &noise, &parts, 1.).len();
                 assert!(puddles(&lot, &noise, &parts, 0.05).is_empty());
                 sheltered += crate::rain_puddles::sheltered_parts(&lot).count();
-                drained += Drained::new(&lot, &noise).nodes();
+                drained += dried.nodes();
             }
             Ok(None) => diving += 1,
             Err(_) => dry_failures += 1,
         }
     }
     println!(
-        "noise {width}x{height}; {} lots: {loaded} loaded, {diving} diving, {dry_failures} without data; {parts_total} admissible parts, {wet_total} puddles at full wetness; {sheltered} sheltered parts drain {drained} nodes",
+        "noise {width}x{height}, sea {sea}; {} lots: {loaded} loaded, {diving} diving, {dry_failures} without data; {parts_total} admissible parts, {wet_total} puddles at full wetness; {sheltered} sheltered parts drain {drained} nodes",
         lots.len()
     );
     ensure!(loaded > 0, "no saved lot loaded");

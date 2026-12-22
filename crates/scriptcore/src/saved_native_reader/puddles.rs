@@ -200,7 +200,7 @@ impl TileRain<'_> {
     }
 }
 
-fn lot(lot_id: u64) -> Option<crate::save_handles::PuddleLot> {
+fn lot(lot_id: u64) -> Option<(Arc<Package>, crate::save_handles::PuddleLot)> {
     let sea_level = {
         let readers = READERS.lock().ok()?;
         let reader = readers.active.as_ref()?;
@@ -213,9 +213,8 @@ fn lot(lot_id: u64) -> Option<crate::save_handles::PuddleLot> {
             .and_then(|routing| routing.sea_level)
     };
     let package = crate::save_resource_scope::active_package().ok()??;
-    crate::save_handles::puddle_lot(package, lot_id, sea_level)
-        .ok()
-        .flatten()
+    let lot = crate::save_handles::puddle_lot(package.clone(), lot_id, sea_level).ok()??;
+    Some((package, lot))
 }
 
 /// `World_HasAnyValidRainPuddlesOnLotImpl`: the weather is wet enough and
@@ -230,9 +229,10 @@ fn positions(lot_id: u64) -> Option<Vec<[f32; 3]>> {
     if wet < rain_puddles::THRESHOLD {
         return None;
     }
-    let lot = lot(lot_id)?;
+    let (package, lot) = lot(lot_id)?;
     let noise = noise()?;
-    let parts = rain_puddles::admissible_parts(&lot, noise);
+    let drained = drained(&package, lot_id, &lot, noise);
+    let parts = rain_puddles::admissible_parts(&lot, noise, &drained);
     let positions = rain_puddles::puddles(&lot, noise, &parts, wet);
     (!positions.is_empty()).then_some(positions)
 }
