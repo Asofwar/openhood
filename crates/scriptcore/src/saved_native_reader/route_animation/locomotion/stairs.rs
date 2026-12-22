@@ -2,7 +2,13 @@
 //! individual controllers missing from a more specific profile.
 use super::{clip_speed, cycle::Track, table, Phase, Profile, Table, Unsupported, Variant};
 use crate::sim_frame::SimSampleV1;
+use oh_dbpf::Tgi;
+use oh_formats::clip::Clip;
 use oh_world::native_objects::NativeTransform;
+use std::f32::consts::FRAC_1_SQRT_2;
+
+/// How far beside the lane a dog ends its descent toward a side.
+const SIDE_EXIT: f32 = 0.265;
 
 #[derive(Clone)]
 pub(super) struct Definition {
@@ -37,9 +43,19 @@ impl Table {
 
 impl Definition {
     fn track(&self, phase: Phase) -> Result<Track, Unsupported> {
+        self.track_from(table()?, phase, clip_speed::motion, clip_speed::root)
+    }
+
+    fn track_from(
+        &self,
+        table: &Table,
+        phase: Phase,
+        measure: impl Fn(Tgi, bool) -> Result<clip_speed::Motion, Unsupported>,
+        load: impl Fn(Tgi) -> Result<Clip<'static>, Unsupported>,
+    ) -> Result<Track, Unsupported> {
         let index = *self.variant.phases.get(&phase).ok_or(Unsupported)?;
-        let track = table()?.cycles[index]
-            .track(clip_speed::motion, clip_speed::root, [0.; 3])?
+        let track = table.cycles[index]
+            .track(measure, load, [0.; 3])?
             .ok_or(Unsupported)?;
         if track.duration() > 0. {
             Ok(track)
@@ -155,8 +171,8 @@ impl StairMotion {
         Ok(true)
     }
 
-    // The step displacement is specified in the local horizontal basis.
-    // A short stair, stop or turn absorbs the residual at the end of a run.
+    // Where a finished clip leaves the Sim. The step displacement is given in
+    // the local horizontal basis, and the last clip ends at the destination.
     fn aim(&mut self, from: NativeTransform) -> Result<NativeTransform, Unsupported> {
         use Phase::*;
         let up = self.direction == 1;
@@ -179,8 +195,22 @@ impl StairMotion {
                     })
                     .rotation;
             }
-            OneStep | TwoSteps | StopLeft | StopRight => {
-                at = self.destination;
+            // The end of a pass sets the place and keeps the facing.
+            OneStep | TwoSteps => at.position = self.destination.position,
+            StopLeft | StopRight => {
+                at.position = self.destination.position;
+                // A dog that leaves to the side ends beside the lane, turned
+                // away from the wall in front of it.
+                let side = match self.direction {
+                    2 => 1.,
+                    3 => -1.,
+                    _ => return Ok(at),
+                };
+                at = at.compose_child(NativeTransform {
+                    position: [side * SIDE_EXIT, 0., 0.],
+                    rotation: [0., side * FRAC_1_SQRT_2, 0., FRAC_1_SQRT_2],
+                    parent: None,
+                });
             }
             Start | StepLeft | StepRight => {
                 let (rise, run) = match (self.phase, up, biped) {
@@ -228,37 +258,15 @@ impl StairMotion {
             let dt = budget.min(duration - self.clock);
             self.clock = (self.clock + dt).min(duration);
             samples.clear();
-            let mut delta = self.track.frame(0., self.clock, samples)?;
-            let mirror = self.definition.flags[2]
-                && matches!(self.phase, Phase::StopLeft | Phase::StopRight);
-            if mirror {
-                delta.position[0] = -delta.position[0];
-                delta.rotation[1] = -delta.rotation[1];
-                delta.rotation[2] = -delta.rotation[2];
-            }
+            self.track.frame(0., self.clock, samples)?;
             for sample in samples.iter_mut() {
                 sample.priority = 10_000;
             }
+            // The clip carries the body along the flight by itself. The Sim
+            // stays where the clip began and moves by its length at the end,
+            // together with the change to the next clip.
             if self.clock < duration {
-                let fraction = self.clock / duration;
-                let mut pose = start.compose_child(NativeTransform {
-                    position: delta.position,
-                    rotation: delta.rotation,
-                    parent: None,
-                });
-                let mut full = self.track.movement();
-                if mirror {
-                    full.position[0] = -full.position[0];
-                }
-                let final_pose = start.compose_child(NativeTransform {
-                    position: full.position,
-                    rotation: full.rotation,
-                    parent: None,
-                });
-                for i in 0..3 {
-                    pose.position[i] += (end.position[i] - final_pose.position[i]) * fraction;
-                }
-                return Ok((pose, false));
+                return Ok((start, false));
             }
             *from = end;
             *goal = None;
@@ -266,9 +274,6 @@ impl StairMotion {
                 return Ok((end, true));
             }
             budget -= dt;
-            if budget <= 0. {
-                return Ok((end, false));
-            }
         }
     }
 }
@@ -290,5 +295,184 @@ mod tests {
         assert_eq!(row.first(2), (Phase::TwoSteps, 1));
         assert_eq!(row.first(10), (Phase::Start, 8));
         assert!(row.variant.phases.contains_key(&Phase::StepLeft));
+    }
+
+    /// The scripts give the far end no facing of its own.
+    #[test]
+    fn the_end_of_a_pass_keeps_the_facing_and_a_side_exit_turns_it() {
+        const PASS: &str = r#"start="s" stepLeft="l" stepRight="r" stopLeft="a" stopRight="b""#;
+        let bytes = format!(
+            r#"<LocomotionConfig><Defaults>
+                <Variant direction="down" {PASS}/>
+                <Variant direction="downExitLeft" species="dog" {PASS}/>
+                <Variant direction="downExitRight" species="dog" {PASS}/>
+            </Defaults></LocomotionConfig>"#
+        );
+        super::super::use_test_table(Some(bytes.as_bytes()));
+        let (sin, cos) = (0.5_f32 * 0.7).sin_cos();
+        // The flight runs along (sin 0.7, cos 0.7).
+        let from = NativeTransform {
+            position: [1., 3., 2.],
+            rotation: [0., sin, 0., cos],
+            parent: None,
+        };
+        let to = NativeTransform {
+            position: [4., 0., 5.],
+            rotation: [0., 0., 0., 1.],
+            parent: None,
+        };
+        let end = |species, direction| {
+            let mut motion =
+                StairMotion::new([0, 32, 4096, species], direction, 9, from, to).unwrap();
+            motion.phase = Phase::StopLeft;
+            let end = motion.aim(from).unwrap();
+            let ahead = end.compose_child(NativeTransform {
+                position: [0., 0., 1.],
+                ..to
+            });
+            let facing = [0, 2].map(|i| ahead.position[i] - end.position[i]);
+            (end.position, facing)
+        };
+        let near = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-5);
+        let (ahead, left) = ([sin2(), cos2()], [cos2(), -sin2()]);
+        let (place, facing) = end(0x100, 0);
+        assert!(near(&place, &to.position) && near(&facing, &ahead));
+        for (direction, side) in [(2, 1.), (3, -1.)] {
+            let (place, facing) = end(0x400, direction);
+            let beside = [4. + left[0] * side * 0.265, 0., 5. + left[1] * side * 0.265];
+            assert!(near(&place, &beside), "{direction} {place:?}");
+            assert!(near(&facing, &left.map(|v| v * side)), "{facing:?}");
+        }
+        super::super::use_test_table(None);
+    }
+
+    /// The body rises inside the clip; moving the Sim as well would carry it
+    /// twice as far and throw it back at every change of the clip.
+    #[test]
+    fn the_sim_moves_only_when_a_clip_of_the_climb_ends() {
+        const PASS: &str = r#"start="s" stepLeft="l" stepRight="r" stopLeft="a" stopRight="b""#;
+        let bytes = format!(
+            r#"<LocomotionConfig><Defaults><Variant direction="up" {PASS}/></Defaults></LocomotionConfig>"#
+        );
+        super::super::use_test_table(Some(bytes.as_bytes()));
+        let mut from = NativeTransform {
+            position: [0.; 3],
+            rotation: [0., 0., 0., 1.],
+            parent: None,
+        };
+        let to = NativeTransform {
+            position: [0., 0.561, 1.5],
+            ..from
+        };
+        let mut motion = StairMotion::new([0, 32, 4096, 0x100], 1, 3, from, to).unwrap();
+        let (mut goal, mut samples) = (None, Vec::new());
+        // Each test clip lasts half a second, played one and a half times as fast.
+        let mut seen = Vec::new();
+        loop {
+            let (pose, done) = motion
+                .tick(1. / 6., &mut from, &mut goal, |_| false, &mut samples)
+                .unwrap();
+            seen.push([pose.position[1], pose.position[2]]);
+            if done {
+                break;
+            }
+            // A change of the clip starts the next one in the same frame.
+            assert_eq!(samples.len(), 1);
+            assert_eq!(samples[0].seconds, seen.len() as f32 % 2. * 0.25);
+        }
+        super::super::use_test_table(None);
+        let start = [0., 0.];
+        let first = [0., 0.485];
+        let second = [0.187, 0.735];
+        let third = [0.374, 0.985];
+        let end = [0.561, 1.5];
+        assert_eq!(seen.len(), 8);
+        for (seen, wanted) in seen
+            .iter()
+            .zip([start, first, first, second, second, third, third, end])
+        {
+            let near = seen.iter().zip(wanted).all(|(a, b)| (a - b).abs() < 1e-5);
+            assert!(near, "{seen:?} {wanted:?}");
+        }
+    }
+
+    fn sin2() -> f32 {
+        0.7_f32.sin()
+    }
+
+    fn cos2() -> f32 {
+        0.7_f32.cos()
+    }
+
+    /// Every phase that a pass can reach, for each kind of Sim the stair
+    /// script lets through, in the installed game.
+    #[test]
+    #[ignore = "requires installed game packages in OPENHOOD_GAME_DIR"]
+    fn installed_stair_passes_have_every_clip() -> anyhow::Result<()> {
+        use anyhow::Context;
+        use oh_formats::clip;
+        use oh_vfs::{GameInstall, Vfs};
+        use Phase::*;
+        let game = std::path::PathBuf::from(
+            std::env::var_os("OPENHOOD_GAME_DIR").context("set OPENHOOD_GAME_DIR")?,
+        );
+        let products =
+            crate::resources::product_flags(|name| game.join(name).join("GameData").is_dir());
+        let install = GameInstall::discover(&game)?;
+        let temp = tempfile::tempdir()?;
+        let vfs = Vfs::with_cache(install.sources().to_vec(), &temp.path().join("index"))?;
+        let table = Table::load(&vfs, products).unwrap();
+        let load = |key: Tgi| {
+            let entry = vfs.get(&key).ok_or(Unsupported)?;
+            let data = vfs.read(&entry).map_err(|_| Unsupported)?;
+            let parsed = clip::parse_root_motion(&data).map_err(|_| Unsupported)?;
+            Ok(Clip { name: "", ..parsed })
+        };
+        let measure = |key, mirror| clip_speed::evaluate(&load(key)?, mirror);
+        let mut gaps = Vec::new();
+        for (kind, species, ages, directions) in [
+            ("human", 0x100, &[4, 8, 16, 32, 64][..], &[0, 1][..]),
+            ("dog", 0x400, &[32, 64], &[0, 1, 2, 3]),
+            ("small dog", 0x500, &[32, 64], &[0, 1]),
+            ("cat", 0x300, &[32, 64], &[0, 1]),
+            ("horse", 0x200, &[32, 64], &[0, 1]),
+        ] {
+            for style in ["WalkStairs", "HoverboardStairs", "WalkStairsHover"] {
+                for (&age, &direction) in ages
+                    .iter()
+                    .flat_map(|age| directions.iter().map(move |direction| (age, direction)))
+                {
+                    let name = format!("{style} {kind} age={age} direction={direction}");
+                    let spec = [super::super::name_hash(style), age, 4096, species];
+                    let Some(row) = table.stairs(spec, direction) else {
+                        println!("{name}: no profile");
+                        continue;
+                    };
+                    let mut line = String::new();
+                    for phase in [
+                        OneStep, TwoSteps, Start, StepLeft, StepRight, StopLeft, StopRight,
+                        TurnLeft, TurnRight,
+                    ] {
+                        let known = row.variant.phases.contains_key(&phase);
+                        match row.track_from(&table, phase, measure, load) {
+                            Ok(track) => {
+                                // The body moves inside the clip, not with it.
+                                assert_eq!(track.movement().position, [0.; 3]);
+                                line += &format!(" {phase:?}={:.2}s", track.duration());
+                            }
+                            // Only a flight of one or two steps asks for these.
+                            Err(_) if !known && matches!(phase, OneStep | TwoSteps) => {}
+                            Err(_) => {
+                                line += &format!(" {phase:?}=MISSING(listed={known})");
+                                gaps.push((name.clone(), phase));
+                            }
+                        }
+                    }
+                    println!("{name}: species={:X}{line}", row.variant.profile.species);
+                }
+            }
+        }
+        assert!(gaps.is_empty(), "{gaps:?}");
+        Ok(())
     }
 }

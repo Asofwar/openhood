@@ -109,6 +109,9 @@ pub(super) struct State {
     trace: Option<Trace>,
     /// Engine fallbacks taken instead of stopping, by stage; reported without a trace.
     fallbacks: RefCell<BTreeMap<&'static str, u64>>,
+    /// Kinds of Sims (style, age, gender, species) and stair directions
+    /// already named as having no stair animation.
+    pub(super) unanimated_stairs: std::collections::BTreeSet<([u32; 4], i32)>,
     /// Follower runs already refused at a stage of the frame step.
     pub(super) refused: std::collections::BTreeSet<(u64, u64, &'static str)>,
 }
@@ -136,6 +139,7 @@ impl State {
             completed: 0,
             trace: Trace::new(std::env::var("OPENHOOD_ROUTE_TRACE").as_deref().ok()),
             fallbacks: RefCell::default(),
+            unanimated_stairs: Default::default(),
             refused: Default::default(),
         }
     }

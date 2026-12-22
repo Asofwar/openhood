@@ -23,6 +23,30 @@ struct Scene {
 
 /// A visible Sim at `x` on a straight path of `length` metres along Z.
 fn scene(length: f32, x: f32) -> Scene {
+    // The camera and obstruction queries need a mounted package. They belong
+    // to the Sim kind alone, while the body is chosen below.
+    scene_of(length, x, 0)
+}
+
+/// A walk whose destination cannot be tested: without a package the
+/// obstruction check of the last metres cannot give an answer.
+fn untested_destination() -> Scene {
+    scene_of(4., 1000., 1)
+}
+
+/// A walk under way whose next step cannot be played: the Sim has lost its
+/// animation tracks.
+fn undecidable() -> Scene {
+    let scene = scene(4., 1000.);
+    for frame in 1..=12 {
+        assert!(advance_with(frame, STEP, &mut |_| Ok(())));
+    }
+    let mut readers = READERS.lock().unwrap();
+    readers.active.as_mut().unwrap().components.remove(&SIM);
+    scene
+}
+
+fn scene_of(length: f32, x: f32, steering_kind: u32) -> Scene {
     let guard = TEST_WORLD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -48,9 +72,7 @@ fn scene(length: f32, x: f32) -> Scene {
     plan.following = Some(0);
     let paths = Arc::clone(&plan.subpaths);
     let mut sim = walker(SIM, [x, 0., 0.]);
-    // The camera and obstruction queries need a mounted package. They belong
-    // to the Sim kind alone, while the body is chosen below.
-    sim.spatial.steering_kind = 0;
+    sim.spatial.steering_kind = steering_kind;
     let mount = SavedNativeReader::mount(
         NativeObjects::from_saved([sim]).unwrap(),
         [],
@@ -142,7 +164,7 @@ fn finish(mut each: impl FnMut(u64, &Event)) -> Vec<(u16, u32)> {
 }
 
 /// Kind 6 has no sender in the original engine, and a stop reason 1 belongs
-/// to a refused turn alone.
+/// to a refused turn or to a step that cannot be made.
 fn assert_no_failure(seen: &[(u16, u32)]) {
     assert!(
         seen.iter()
@@ -376,4 +398,111 @@ fn a_stop_requested_while_the_turn_is_refused_stays_a_cancellation() {
     let seen = finish(|_, _| ());
     assert_eq!(seen, [(15, u32::MAX), (3, 2)]);
     assert_eq!(asked.borrow().len(), 1);
+}
+
+/// Advance the frames as the game does until no follower is left or the
+/// limit is reached. Return the events and whether the last frame passed.
+fn dispatch(frames: u64, mut each: impl FnMut(&Event)) -> (Vec<(u16, u32)>, bool) {
+    let mut seen = Vec::new();
+    for frame in 1..=frames {
+        let passed = advance_with(frame, STEP, &mut |event| {
+            seen.push((event.kind, event.data[0]));
+            each(&event);
+            Ok(())
+        });
+        if !passed || runs().unwrap().is_empty() {
+            return (seen, passed);
+        }
+    }
+    (seen, true)
+}
+
+fn refusals() -> usize {
+    let readers = READERS.lock().unwrap();
+    let calls = &readers.active.as_ref().unwrap().unimplemented;
+    calls
+        .get("Route_AdvanceFollowingRoute")
+        .copied()
+        .unwrap_or(0)
+}
+
+/// Whoever stands there may leave in the next frame, and the check only
+/// tells the scripts about them.
+#[test]
+fn a_destination_that_cannot_be_tested_does_not_end_the_walk() {
+    let _scene = untested_destination();
+    let (seen, passed) = dispatch(200, |_| ());
+    assert_eq!(seen, [(15, u32::MAX), (15, 0), (3, 3), (5, 0)]);
+    assert!(passed);
+    assert_eq!(refusals(), 1);
+}
+
+#[test]
+fn a_step_that_cannot_be_decided_fails_the_route_where_the_sim_stands() {
+    let _scene = undecidable();
+    let (seen, passed) = dispatch(200, |_| ());
+    assert_eq!(seen, [(3, 1), (5, 0)]);
+    assert!(passed);
+    assert!(runs().unwrap().is_empty());
+    assert_eq!(refusals(), 1);
+    let readers = READERS.lock().unwrap();
+    let z = transform(readers.active.as_ref().unwrap(), SIM)
+        .unwrap()
+        .position[2];
+    assert!(z > 1. && z < 3.9, "{z}");
+}
+
+#[test]
+fn a_cancelled_route_whose_step_cannot_be_decided_stays_a_cancellation() {
+    let _scene = undecidable();
+    actor(|a| a.stop.mode = Some(0));
+    let mut seen = Vec::new();
+    let given_up = runs().unwrap()[0].give_up(&mut |event| {
+        seen.push((event.kind, event.data[0]));
+        Ok(())
+    });
+    assert!(given_up.is_ok());
+    assert_eq!(seen, [(3, 2)]);
+    assert!(runs().unwrap().is_empty());
+}
+
+#[test]
+fn a_route_begun_by_the_failure_handler_keeps_its_own_run() {
+    let _scene = undecidable();
+    let mut events = Vec::new();
+    for frame in 1..200 {
+        assert!(advance_with(frame, STEP, &mut |event| {
+            events.push((event.kind, event.data[0]));
+            if event.kind == 3 {
+                actor(|a| a.run = 2);
+            }
+            Ok(())
+        }));
+        if events.last() == Some(&(3, 1)) {
+            break;
+        }
+    }
+    assert_eq!(events, [(3, 1)]);
+    assert_eq!(runs().unwrap()[0].id, 2);
+}
+
+#[test]
+fn a_failure_that_cannot_be_delivered_stops_the_pass() {
+    let _scene = undecidable();
+    let mut lost = false;
+    for frame in 1..200 {
+        let passed = advance_with(frame, STEP, &mut |event| {
+            lost = event.kind == 3;
+            if lost {
+                Err(Unsupported)
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(passed, !lost);
+        if lost {
+            return;
+        }
+    }
+    panic!("the failure was never sent");
 }

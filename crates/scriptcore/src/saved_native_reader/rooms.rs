@@ -170,6 +170,28 @@ pub(crate) fn portal_slot(
     Ok(snapped.unwrap_or(point))
 }
 
+/// The routing slots of a modular stair, which has no slot resource. Empty
+/// for any other object.
+pub(crate) fn stair_slots(object: u64) -> Result<Vec<oh_formats::lot::StaticSlot>> {
+    let package = crate::save_resource_scope::active_package()?;
+    let readers = READERS
+        .lock()
+        .map_err(|_| anyhow!("saved reader lock poisoned"))?;
+    let Some((reader, lot)) = readers.active.as_ref().and_then(|reader| {
+        let lot = reader.locations.get(&object)?.lot;
+        reader.routing.as_ref()?.modular_stair(lot, object)?;
+        Some((reader, lot))
+    }) else {
+        return Ok(Vec::new());
+    };
+    let package = package.as_deref().context("missing stair lot resources")?;
+    portals(reader, package, lot, |map| {
+        map.world
+            .stair_slots(object)
+            .map_err(|_| anyhow!("cannot place the stair slots"))
+    })
+}
+
 pub(crate) fn front_door(lot: u64, mode: u32) -> u64 {
     query("World_GetLotFrontDoorImpl", lot, |reader, package| {
         portals(reader, package, lot, |map| Ok(map.lot.front_door(mode)))

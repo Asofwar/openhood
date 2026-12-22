@@ -2170,12 +2170,15 @@ pub(super) fn attach_effect_to_slot(
 #[cfg(native_stubs)]
 pub(super) fn object_slot_pose(
     guid: u64,
-) -> Option<(Tgi, Option<oh_world::native_objects::NativeWorldPose>)> {
+) -> Option<(
+    Option<Tgi>,
+    Option<oh_world::native_objects::NativeWorldPose>,
+)> {
     let readers = READERS.lock().ok()?;
     let world = &readers.active.as_ref()?.world;
     let object = world.get(world.handle_for_guid(guid)?)?;
     object.transform?;
-    Some((object.slot_resource?, world.world_pose(guid)))
+    Some((object.slot_resource, world.world_pose(guid)))
 }
 
 #[cfg(native_stubs)]
@@ -3774,7 +3777,7 @@ pub(crate) fn door_rooms_to(
 }
 
 #[cfg(native_stubs)]
-fn world_facing_rotation([x, y, z]: [f32; 3]) -> Option<[f32; 4]> {
+pub(crate) fn world_facing_rotation([x, y, z]: [f32; 3]) -> Option<[f32; 4]> {
     let horizontal = x.hypot(z);
     if !horizontal.is_finite() || !y.is_finite() || horizontal == 0.0 {
         return None;

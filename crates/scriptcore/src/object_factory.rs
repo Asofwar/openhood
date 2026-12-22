@@ -285,7 +285,7 @@ struct CatalogOverrides<'a> {
 
 // Component lookups use the same folded FNV-1 ID as catalog properties.
 // Only the name is folded. Class names are case sensitive.
-fn override_id(name: &str) -> u32 {
+pub(crate) fn override_id(name: &str) -> u32 {
     name.bytes().fold(0x811c_9dc5u32, |hash, byte| {
         hash.wrapping_mul(0x0100_0193) ^ u32::from(byte.to_ascii_lowercase())
     })

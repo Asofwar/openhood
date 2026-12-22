@@ -75,6 +75,7 @@ impl Choice<'_> {
 }
 
 impl Track {
+    #[cfg(test)]
     pub(in super::super) fn movement(&self) -> Delta {
         self.movement
     }

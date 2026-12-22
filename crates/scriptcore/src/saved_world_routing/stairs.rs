@@ -7,6 +7,12 @@ use oh_formats::{
     lot::{parse_modular_stairs, ModularStairPlacement, MODULAR_STAIRS_TYPE},
     lot_routing::{PortalCost, PortalEndpoint},
 };
+use oh_world::native_objects::NativeObjectState;
+
+use crate::{
+    route_search::world_lot::{LotPoint, LotView},
+    saved_native_reader::world_facing_rotation,
+};
 
 pub(super) fn read(package: &Package) -> HashMap<(u64, u64), ModularStairPlacement> {
     let mut stairs = HashMap::new();
@@ -99,6 +105,85 @@ pub(super) fn lanes(stair: &ModularStairPlacement) -> Option<Vec<PortalCost>> {
         });
     }
     Some(pairs)
+}
+
+/// World position and facing of a flight's object.
+///
+/// The object stands in the flight's first bottom slot and is turned only
+/// with its lot, whichever way the flight runs. `floor` is the lot height of
+/// that point and `to_world` the lot's transform.
+pub(super) fn object_pose(
+    stair: &ModularStairPlacement,
+    floor: f32,
+    to_world: impl Fn([f32; 3]) -> [f32; 3],
+) -> Option<([f32; 3], [f32; 3])> {
+    let start = lanes(stair)?.first()?.start;
+    let base = to_world([0.; 3]);
+    let ahead = to_world([0., 0., 1.]);
+    Some((
+        to_world([start.x, floor, start.z]),
+        [ahead[0] - base[0], 0., ahead[2] - base[2]],
+    ))
+}
+
+/// Bring back the objects of flights that OpenHood built with a wrong pose.
+///
+/// Its first build tool left the object on the upper floor at the corner
+/// where the flight starts. The original keeps it in the first bottom slot,
+/// so an object standing exactly in that corner cannot come from it.
+/// Returns the number of moved objects.
+pub(super) fn settle(package: &Package, objects: &mut [NativeObjectState]) -> usize {
+    let stairs = read(package);
+    let mut views = HashMap::new();
+    let mut moved = 0;
+    for object in objects {
+        let Some(stair) = stairs.get(&(object.group, object.guid)) else {
+            continue;
+        };
+        let (Some(pose), Some(location)) = (&mut object.transform, &mut object.location) else {
+            continue;
+        };
+        if pose.parent.is_some() || location.level != stair.from.level {
+            continue;
+        }
+        let view = views
+            .entry(object.group)
+            .or_insert_with(|| LotView::read(package, object.group));
+        let Some(view) = view.as_ref() else {
+            continue;
+        };
+        let floor = |x, z, level| {
+            view.routing_floor(LotPoint { x, y: 0., z }, level, true)
+                .ok()
+        };
+        let to_world = |[x, y, z]: [f32; 3]| {
+            let [x, z] = view.world_xz([x, z]);
+            [x, y, z]
+        };
+        let from = stair.from;
+        let in_corner = floor(from.x, from.z, from.level).is_some_and(|y| {
+            let corner = to_world([from.x, y, from.z]);
+            corner
+                .iter()
+                .zip(pose.position)
+                .all(|(a, b)| (a - b).abs() < 0.01)
+        });
+        let Some(start) = lanes(stair).and_then(|lanes| Some(lanes.first()?.start)) else {
+            continue;
+        };
+        let Some((position, rotation)) = floor(start.x, start.z, start.level)
+            .filter(|_| in_corner)
+            .and_then(|y| object_pose(stair, y, to_world))
+            .and_then(|(position, facing)| Some((position, world_facing_rotation(facing)?)))
+        else {
+            continue;
+        };
+        pose.position = position;
+        pose.rotation = rotation;
+        (location.x, location.z, location.level) = (start.x, start.z, start.level);
+        moved += 1;
+    }
+    moved
 }
 
 pub(super) fn close(a: PortalEndpoint, b: PortalEndpoint) -> bool {

@@ -539,6 +539,23 @@ impl SavedWorldRouting {
         stairs::lanes(stair)
     }
 
+    /// World position and facing of a flight's object; see [`stairs::object_pose`].
+    pub(crate) fn stair_pose(
+        stair: &oh_formats::lot::ModularStairPlacement,
+        floor: f32,
+        to_world: impl Fn([f32; 3]) -> [f32; 3],
+    ) -> Option<([f32; 3], [f32; 3])> {
+        stairs::object_pose(stair, floor, to_world)
+    }
+
+    /// Correct the pose of flights built and saved by an older OpenHood.
+    pub(crate) fn settle_stairs(
+        package: &Package,
+        objects: &mut [oh_world::native_objects::NativeObjectState],
+    ) -> usize {
+        stairs::settle(package, objects)
+    }
+
     pub(super) fn modular_stair(
         &self,
         lot: u64,
