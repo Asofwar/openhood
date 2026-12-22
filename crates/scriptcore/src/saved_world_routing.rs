@@ -157,6 +157,8 @@ pub(crate) struct SavedWorldRouting {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Reach {
     pub(crate) center: [f32; 2],
+    /// The lowest and the highest floor of a lot that they are on, when known.
+    pub(crate) floors: Option<[i32; 2]>,
     /// With the padding used on a lot.
     pub(crate) lot: f32,
     /// With the wider margins of the world's own contours.
@@ -395,12 +397,13 @@ impl SavedWorldRouting {
     /// a shape before.
     #[track_caller]
     #[cfg(native_stubs)]
-    pub(crate) fn suspend_created(&mut self, owner: u64, reach: Option<Reach>) {
+    pub(crate) fn suspend_created(&mut self, owner: u64, lot: Option<u64>, reach: Option<Reach>) {
         self.blockers.invalidate(owner, |_, _, _| {});
-        self.suspend_shapes(owner, reach);
+        self.suspend_shapes(owner, lot, reach);
         if !self.owner_removed(owner) {
             let based = false;
-            self.misplaced.insert(owner, Misplaced { reach, based });
+            self.misplaced
+                .insert(owner, Misplaced { lot, reach, based });
             self.stale_shapes.touch();
         }
     }

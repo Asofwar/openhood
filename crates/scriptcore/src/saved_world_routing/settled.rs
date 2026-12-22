@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use oh_formats::lot_routing::{Geometry, LevelGeometryRef, ShapeGroup};
+use oh_formats::lot_routing::{Geometry, LevelGeometryRef, ObjectShape, ShapeGroup};
 
 use super::{world_blockers::OwnerShapes, LotShapeSpaces, Outline, SavedWorldRouting};
 use crate::route_search::planner::world_blockers::ShapeOwner;
@@ -30,7 +30,7 @@ pub(crate) struct Settled {
 
 #[cfg(test)]
 impl Settled {
-    pub(crate) fn shape(&self) -> Option<&oh_formats::lot_routing::ObjectShape> {
+    pub(crate) fn shape(&self) -> Option<&ObjectShape> {
         self.geometry.shape(1)
     }
 

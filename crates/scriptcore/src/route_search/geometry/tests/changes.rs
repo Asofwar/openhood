@@ -325,7 +325,7 @@ fn an_unknown_owner_refuses_the_cells_it_may_touch() {
     let near = at(3.0, 3.0);
     let known = base.cell(far, &cache).unwrap();
     let mut lot = base.clone();
-    lot.mark_unknown(&[(900, Some(([3.25, 3.25], 1.0)))]);
+    lot.mark_unknown(&[(900, Some(([3.25, 3.25], 1.0)), None)]);
     assert_eq!(lot.cell(near, &cache), Err(Unsupported));
     #[cfg(native_stubs)]
     {
@@ -351,11 +351,15 @@ fn an_unknown_owner_refuses_the_cells_it_may_touch() {
     assert_eq!(lot.obstacles(cell, &cache), listed);
     // Off the lot nothing changes; without a reach the whole lot is unknown.
     let mut outside = base.clone();
-    outside.mark_unknown(&[(900, Some(([90.0, 90.0], 1.0)))]);
+    outside.mark_unknown(&[(900, Some(([90.0, 90.0], 1.0)), None)]);
     assert_eq!(outside, base);
+    // The lot has floor -1 only.
+    let mut above = base.clone();
+    above.mark_unknown(&[(900, Some(([3.25, 3.25], 1.0)), Some([0, 1]))]);
+    assert_eq!(above, base);
     cache.ignored.clear();
     let mut anywhere = base;
-    anywhere.mark_unknown(&[(900, None)]);
+    anywhere.mark_unknown(&[(900, None, None)]);
     assert_eq!(anywhere.cell(far, &cache), Err(Unsupported));
     assert_eq!(anywhere.cell(near, &cache), Err(Unsupported));
 }
@@ -366,7 +370,7 @@ fn a_footprint_probe_names_the_unknown_owner_it_meets() {
     use crate::route_search::{unreadable, world_candidate::Probe};
 
     let mut lot = object_lot();
-    lot.mark_unknown(&[(900, Some(([3.25, 3.25], 1.0)))]);
+    lot.mark_unknown(&[(900, Some(([3.25, 3.25], 1.0)), None)]);
     let probe = |at| {
         unreadable::clear();
         let probe = Probe::Circle { at, radius: 0.1 };
@@ -422,7 +426,7 @@ fn an_unplaced_owner_only_refuses_where_it_may_be_now() {
         &[102].into(),
         &Default::default(),
     );
-    lot.mark_unknown(&[(102, Some(([3.25, 3.25], 0.5)))]);
+    lot.mark_unknown(&[(102, Some(([3.25, 3.25], 0.5)), None)]);
     let cache = PortalCheckCache::default();
     assert_eq!(lot.cell(at(0.04, 0.04), &cache).unwrap().unwrap().class, 0);
     assert_eq!(lot.cell(at(3.0, 3.0), &cache), Err(Unsupported));

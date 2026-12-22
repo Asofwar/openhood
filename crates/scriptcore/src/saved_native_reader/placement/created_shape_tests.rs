@@ -39,7 +39,36 @@ fn area(flags: u32, level_offset: i8) -> Area {
 
 /// A created object with these areas, still outside every lot.
 fn created(areas: Vec<Area>) -> u64 {
-    let object = footprint_request(MOVABLE_MODEL, Some([None; 2])).object;
+    with_areas(
+        footprint_request(MOVABLE_MODEL, Some([None; 2])).object,
+        areas,
+    )
+}
+
+/// A created vehicle with these areas and the scene's slots.
+fn vehicle(areas: Vec<Area>) -> u64 {
+    use crate::saved_native_reader::{
+        add_object_to_managers, publish_object, stage_catalog_object, CatalogModel,
+        DETACHED_POSITION,
+    };
+    use oh_world::native_objects::appearance::Appearance;
+    let model = CatalogModel {
+        visual: None,
+        slots: Some(Some(SLOTS)),
+        footprint: Some([None; 2]),
+        has_transform: true,
+        appearance: Appearance::from_catalog(true, true),
+        steering: Some(3),
+        lighting: None,
+    };
+    let staged = stage_catalog_object(MOVABLE_MODEL, model, Default::default()).unwrap();
+    assert!(publish_object(staged));
+    let managed = add_object_to_managers(staged.guid, 0, DETACHED_POSITION, [0., 0., 1.]);
+    assert_eq!(managed, 1);
+    with_areas(staged.guid, areas)
+}
+
+fn with_areas(object: u64, areas: Vec<Area>) -> u64 {
     let resource = Footprint {
         version: 6,
         areas,
@@ -61,8 +90,8 @@ fn settled(object: u64) -> Option<Settled> {
     routing.settled().get(&object).cloned()
 }
 
-/// Whether routing shapes leave a small square around the point free.
-fn free(package: &Package, [x, _, z]: [f32; 3]) -> Result<bool, Unsupported> {
+/// Whether routing shapes leave a small square on this floor free.
+fn free_on(package: &Package, floor: i32, [x, _, z]: [f32; 3]) -> Result<bool, Unsupported> {
     let readers = READERS.lock().unwrap();
     let reader = readers.active.as_ref().unwrap();
     let cache = &reader.routes.cache;
@@ -78,7 +107,12 @@ fn free(package: &Package, [x, _, z]: [f32; 3]) -> Result<bool, Unsupported> {
     .ok_or(Unsupported)?;
     let square = [[-0.1, -0.1], [0.1, -0.1], [0.1, 0.1], [-0.1, 0.1]];
     let square = square.map(|[u, v]| [x + u, z + v]);
-    world.unshaped(LOT, 0, &square)
+    world.unshaped(LOT, floor, &square)
+}
+
+/// Whether routing shapes leave a small square around the point free.
+fn free(package: &Package, at: [f32; 3]) -> Result<bool, Unsupported> {
+    free_on(package, 0, at)
 }
 
 fn with_floor(run: impl FnOnce(&Package)) {
@@ -274,6 +308,118 @@ fn a_shape_that_is_not_established_is_unknown_only_around_its_object() {
     });
 }
 
+/// A door on a floor whose shape is refused gets its lock in `OnStartup`.
+#[test]
+fn a_lock_on_an_object_without_an_established_shape_is_kept() {
+    use crate::saved_native_reader::change_footprint_lock;
+    use oh_world::native_objects::FootprintLockChange::{Add, Clear};
+    with_floor(|package| {
+        let object = created(vec![area(6, 0), area(6, 1)]);
+        set_object_position(object, HERE);
+        let seen = || {
+            let readers = READERS.lock().unwrap();
+            let reader = readers.active.as_ref().unwrap();
+            let refused = reader.unimplemented.keys().copied().collect::<Vec<_>>();
+            (reader.world.has_footprint_lock(object), refused)
+        };
+        change_footprint_lock(object, Add(3, 5));
+        assert_eq!(seen(), (true, vec![]));
+        assert_eq!(free(package, HERE), Err(Unsupported));
+        change_footprint_lock(object, Clear);
+        assert_eq!(seen(), (true, vec![]));
+    });
+}
+
+/// The original registers the footprint of a vehicle that hangs on nothing
+/// only when it joins a manager.
+#[test]
+fn a_created_loose_vehicle_leaves_its_shape_where_it_was_registered() {
+    with_floor(|package| {
+        for areas in [vec![area(6, 0)], vec![area(6, 0), area(6, 1)]] {
+            let closed = if areas.len() == 1 {
+                Ok(false)
+            } else {
+                Err(Unsupported)
+            };
+            let car = vehicle(areas);
+            set_object_position(car, HERE);
+            assert_eq!(free(package, HERE), closed);
+            set_object_position(car, THERE);
+            assert_eq!(free(package, HERE), closed);
+            assert_eq!(free(package, THERE), Ok(true));
+            // Leaving the lot takes it out.
+            remove_object_from_manager(car);
+            assert_eq!(free(package, HERE), Ok(true));
+        }
+    });
+}
+
+/// The floor under a shape that is refused for a floor the lot lacks, or for
+/// several floors, stays known.
+#[test]
+fn a_refused_shape_is_unknown_only_on_its_own_floors() {
+    with_floor(|package| {
+        // Floor 0 is the only one with routing data.
+        let object = created(vec![area(6, 1)]);
+        set_object_position(object, HERE);
+        assert_eq!(settled(object), None);
+        assert_eq!(free_on(package, 0, HERE), Ok(true));
+        let object = created(vec![area(6, 0), area(6, 1)]);
+        set_object_position(object, THERE);
+        assert_eq!(free_on(package, 0, THERE), Err(Unsupported));
+    });
+}
+
+#[test]
+fn an_object_in_a_slot_on_the_lot_closes_the_cells_around_its_holder() {
+    with_floor(|package| {
+        let holder = options::slot_holder(None);
+        set_object_position(holder, THERE);
+        let object = created(vec![area(6, 0)]);
+        set_object_position(object, HERE);
+        assert_eq!(slot_links::attach_to_slot(object, holder, 45, 0, 0), 0);
+        let shape = settled(object).unwrap();
+        assert_eq!((shape.lot, shape.level), (LOT, 0));
+        assert_eq!(free(package, HERE), Ok(true));
+        // On a vehicle it has none, also when the vehicle stands on the lot.
+        let car = vehicle(vec![]);
+        set_object_position(car, HERE);
+        assert_eq!(slot_links::attach_to_slot(object, car, 45, 0, 0), 0);
+        assert_eq!(settled(object), None);
+        assert_eq!(free(package, THERE), Ok(true));
+        assert_eq!(free(package, HERE), Ok(true));
+    });
+}
+
+/// What survives the lot stands nowhere until it is put down again.
+#[test]
+fn a_deleted_lot_takes_shapes_and_refusals_along() {
+    use crate::saved_native_reader::lot_state::lifecycle::retire;
+    for areas in [vec![area(6, 0)], vec![area(6, 0), area(6, 1)]] {
+        with_floor(|_| {
+            let object = created(areas);
+            set_object_position(object, HERE);
+            let left = || {
+                let readers = READERS.lock().unwrap();
+                let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+                (routing.settled().len(), routing.misplaced().count())
+            };
+            retire(READERS.lock().unwrap().active.as_mut().unwrap(), LOT);
+            assert_eq!(left(), (0, 0));
+            // The next move outside the lots leaves it without a shape, but
+            // not hidden for good.
+            set_object_position(object, [90., 5., 90.]);
+            assert_eq!(left(), (0, 0));
+            let hidden = {
+                let readers = READERS.lock().unwrap();
+                let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+                routing.owner_removed(object)
+            };
+            assert!(!hidden);
+        });
+    }
+}
+
 /// Builds the shape of every saved object the way a created one gets its own
 /// and compares it with the one shape that the original saved.
 #[test]
@@ -356,6 +502,8 @@ fn the_first_shape_is_the_one_that_the_original_saved() {
                 "selector"
             } else if first.level_offset != shape.level_offset || lot != shape.lot {
                 "place"
+            } else if shape.clearance != 0. {
+                "clearance"
             } else {
                 "same"
             };

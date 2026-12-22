@@ -86,10 +86,11 @@ pub(super) fn bind_lock(reader: &mut super::Reader, guid: u64, created: bool) ->
         return dynamic.is_some();
     };
     if let Some(dynamic) = dynamic {
+        // A lot shape of a created object keeps no other link to its lock,
+        // and one that is refused may still be built later.
         if routing.stale_shapes().contains(&guid) {
-            return false;
+            return routing.blockers.exterior_info(guid).is_none();
         }
-        // The shape of a created object keeps no other link to its lock.
         if dynamic.manager.is_none()
             || !routing.has_owner(guid)
             || routing.settled().contains_key(&guid)
@@ -853,26 +854,32 @@ mod tests {
         Ok(())
     }
 
+    /// A lot shape finds the lock by its owner whenever it is built. A stale
+    /// footprint in the world still reports the missing binding.
     #[test]
-    fn stale_shape_still_reports_missing_binding_but_reads_the_component_lock() -> Result<()> {
+    fn a_stale_shape_keeps_the_lock_and_only_a_world_footprint_reports_it() -> Result<()> {
         let _lock = reader::TEST_WORLD
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let world = mount()?;
         let object = reserve(Some([None, None]))?;
         assert!(reader::publish_object(object));
-        {
+        let with_routing = |edit: &dyn Fn(&mut crate::saved_world_routing::SavedWorldRouting)| {
             let mut readers = READERS.lock().unwrap();
-            let reader = readers.active.as_mut().unwrap();
-            reader
-                .routing
-                .as_mut()
-                .unwrap()
-                .mark_shapes_stale(object.guid);
-        }
-        change(object.guid, Add(0, object.guid));
+            edit(readers.active.as_mut().unwrap().routing.as_mut().unwrap());
+        };
+        with_routing(&|routing| routing.mark_shapes_stale(object.guid));
         change(object.guid, Add(0, object.guid));
         assert_eq!(has(object.guid, 0, object.guid), 1);
+        assert!(world.unsupported_calls()?.is_empty());
+
+        with_routing(&|routing| {
+            let square = vec![[0., 0.], [1., 0.], [1., 1.]];
+            assert!(routing.register_exterior(object.guid, false, 1, vec![square]));
+            routing.mark_shapes_stale(object.guid);
+        });
+        change(object.guid, Add(0, 5));
+        assert_eq!(has(object.guid, 0, 5), 1);
         let calls = world.unsupported_calls()?;
         assert_eq!(calls.len(), 1);
         assert_eq!(calls.get("RouteManager_FootprintAddLockKey"), Some(&1));

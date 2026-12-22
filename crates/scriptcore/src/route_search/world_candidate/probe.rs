@@ -305,7 +305,7 @@ impl LotGeometry {
         cache: &PortalCheckCache,
     ) -> Result<BTreeSet<Hit>, Unsupported> {
         // A bare point on the corner of a cell touches none of the masks.
-        for (owner, [min_x, min_z, max_x, max_z]) in self.unknown_bounds(cache) {
+        for (owner, [min_x, min_z, max_x, max_z]) in self.unknown_bounds(level.floor, cache) {
             let around = Square {
                 min: [min_x, min_z],
                 side: (max_x - min_x).max(max_z - min_z),

@@ -90,8 +90,11 @@ pub(super) fn reindex_moved(
 #[cfg(native_stubs)]
 fn pose_changed(reader: &mut Reader, guid: u64, before: Option<NativeWorldPose>, joined: bool) {
     reader.query_revision = reader.query_revision.wrapping_add(1);
+    let left = !joined && is_loose_vehicle(reader, guid);
     if builds_shape(reader, guid) {
-        place_created(reader, guid);
+        if !left {
+            place_created(reader, guid);
+        }
         return;
     }
     if !reader
@@ -107,7 +110,7 @@ fn pose_changed(reader: &mut Reader, guid: u64, before: Option<NativeWorldPose>,
                 .shape_poses
                 .entry(guid)
                 .or_insert(ShapePose::at(before));
-            if joined || !is_loose_vehicle(reader, guid) {
+            if !left {
                 carry_shapes(reader, guid);
             }
         }
@@ -418,13 +421,17 @@ pub(super) fn builds_shape(reader: &Reader, guid: u64) -> bool {
 #[cfg(native_stubs)]
 pub(super) fn place_created(reader: &mut Reader, guid: u64) {
     use super::footprints::{self, ObjectFootprint};
-    if !builds_shape(reader, guid)
-        || reader
-            .routing
-            .as_ref()
-            .is_some_and(|r| r.owner_removed(guid))
-    {
+    if !builds_shape(reader, guid) {
         return;
+    }
+    if let Some(routing) = reader.routing.as_mut() {
+        // Its lot was deleted while it stood there.
+        if routing.waits_for_place(guid) {
+            routing.set_footprint_registration(guid, true);
+        }
+        if routing.owner_removed(guid) {
+            return;
+        }
     }
     footprints::load_created(reader, guid);
     let after = reader.world.world_pose(guid);
@@ -466,7 +473,15 @@ pub(super) fn place_created(reader: &mut Reader, guid: u64) {
             .unwrap_or_default();
         let reach =
             after.and_then(|after| shape_reach(routing, guid, None, footprint, copies, after));
-        routing.suspend_created(guid, reach);
+        let floors = level.zip(footprint).and_then(|(level, state)| {
+            let (offsets, false) = state.shape_levels() else {
+                return None;
+            };
+            let on = |offset: &i8| level.checked_add(i32::from(*offset));
+            Some([on(offsets.first()?)?, on(offsets.last()?)?])
+        });
+        let reach = reach.map(|reach| crate::saved_world_routing::Reach { floors, ..reach });
+        routing.suspend_created(guid, lot, reach);
     }
 }
 
@@ -505,6 +520,7 @@ fn shape_reach(
     (x.is_finite() && z.is_finite() && world.is_finite()).then_some(
         crate::saved_world_routing::Reach {
             center: [x, z],
+            floors: None,
             lot,
             world,
         },

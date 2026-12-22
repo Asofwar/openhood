@@ -1035,6 +1035,7 @@ pub(super) mod tests {
             let [x, _, z] = placement.local_to_world([x, 0., 3.25]);
             let reach = Reach {
                 center: [x, z],
+                floors: None,
                 lot: 0.4,
                 world: 0.4,
             };
