@@ -694,7 +694,8 @@ pub(super) fn mark_shapes(guid: u64, state: &FootprintState, context: ShapeConte
         return;
     }
     // The outline is rebuilt on its saved lot and level, and carried from there.
-    let settled = context.shape_pose.is_some() && routing.settled().contains_key(&guid);
+    let settled = routing.settled().get(&guid);
+    let settled = settled.is_some_and(|at| !routing.saved_at(guid, at.lot, at.level));
     let uncarried = routing.is_uncarried(guid) || settled;
     let upright = super::motion::upright;
     let levels = routing.shape_levels(guid);

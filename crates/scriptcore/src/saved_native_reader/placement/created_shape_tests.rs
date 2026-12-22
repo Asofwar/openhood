@@ -574,12 +574,22 @@ fn a_dive_leaves_the_pool_around_the_board_known() {
         };
         let before = at_exit();
         assert!(before.is_ok());
-        footprints::enable(BOARD, LANDING, true);
-        assert!(at_exit().is_ok());
-        assert!(usable(BOARD));
-        footprints::enable(BOARD, LANDING, false);
-        assert_eq!(at_exit(), before);
-        assert_eq!(settled(BOARD), None);
+        let set_shown = |shown: bool| {
+            let mut readers = READERS.lock().unwrap();
+            footprints::set_registered(readers.active.as_mut().unwrap(), BOARD, shown);
+        };
+        // The second dive finds the pose of the board recorded.
+        for _ in 0..2 {
+            footprints::enable(BOARD, LANDING, true);
+            assert!(at_exit().is_ok());
+            assert!(usable(BOARD));
+            footprints::enable(BOARD, LANDING, false);
+            assert_eq!(at_exit(), before);
+            assert!(usable(BOARD));
+            assert_eq!(settled(BOARD), None);
+            set_shown(false);
+            set_shown(true);
+        }
 
         // Every area of the board and of the ladder may be switched, that of
         // the slot in use together with the landing area.

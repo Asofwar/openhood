@@ -278,6 +278,10 @@ pub(super) fn place_shapes(reader: &mut Reader, guid: u64, anywhere: bool) {
         && matches!((lot, level), (Some(lot), Some(level))
             if lot != 0 && !routing.registered_at(guid, lot, level));
     let was_stale = routing.stale_shapes().contains(&guid);
+    // The trace already has the cause of a refusal that covers a place.
+    let mut misplaced = routing.misplaced();
+    let refused = misplaced.any(|(owner, reach)| owner == guid && reach.is_some());
+    drop(misplaced);
     let anew = exterior.is_none()
         && footprint.is_some_and(|state| {
             super::footprints::needs_new_shapes(state, &routing.shape_levels(guid))
@@ -294,6 +298,9 @@ pub(super) fn place_shapes(reader: &mut Reader, guid: u64, anywhere: bool) {
         if was_stale {
             let reach =
                 after.and_then(|after| shape_reach(routing, guid, None, footprint, copies, after));
+            if !refused && reach.is_some() {
+                trace_carry_refused(guid, "no_outline", None, after, lot, level);
+            }
             routing.suspend_shapes(guid, lot, reach);
         }
         return;
@@ -350,14 +357,15 @@ pub(super) fn place_shapes(reader: &mut Reader, guid: u64, anywhere: bool) {
             reader.footprint_lag.remove(&guid);
         }
         (_, carried) => {
-            // Later moves only take the refusal along.
-            if let (Err(cause), false) = (carried, was_stale) {
-                trace_carry_refused(guid, cause, Some(before), after, lot, level);
-            }
             let base = (exterior.is_none() && (!was_stale || routing.is_uncarried(guid)))
                 .then_some(poses.base);
             let reach =
                 after.and_then(|after| shape_reach(routing, guid, base, footprint, copies, after));
+            // Later moves only take the refusal along.
+            let fresh = !was_stale || (!refused && reach.is_some());
+            if let (Err(cause), true) = (carried, fresh) {
+                trace_carry_refused(guid, cause, Some(before), after, lot, level);
+            }
             routing.suspend_shapes(guid, lot, reach);
         }
     }
@@ -642,6 +650,13 @@ pub(super) fn carry_stale_subtree(reader: &mut Reader, guid: u64) {
     }
 }
 
+#[cfg(all(native_stubs, test))]
+thread_local! {
+    /// The owners and causes of the refusal lines so far.
+    pub(super) static CARRY_REFUSED: std::cell::RefCell<Vec<(u64, String)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// `OPENHOOD_ROUTE_TRACE` names why a moved owner's shapes were not carried.
 #[cfg(native_stubs)]
 fn trace_carry_refused(
@@ -652,6 +667,8 @@ fn trace_carry_refused(
     lot: Option<u64>,
     level: Option<i32>,
 ) {
+    #[cfg(test)]
+    CARRY_REFUSED.with(|refused| refused.borrow_mut().push((guid, cause.to_owned())));
     if std::env::var_os("OPENHOOD_ROUTE_TRACE").is_some() {
         eprintln!(
             "{}",

@@ -368,6 +368,60 @@ fn built_shapes() -> Option<Vec<BuiltShape>> {
     Some(shapes.collect())
 }
 
+fn carry_refusals() -> Vec<(u64, String)> {
+    motion::CARRY_REFUSED.with(|refused| std::mem::take(&mut *refused.borrow_mut()))
+}
+
+/// The trace names a refusal once, also when changed flags started it.
+#[test]
+fn a_refusal_after_changed_flags_has_a_trace_line() -> anyhow::Result<()> {
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _mounted = mount_shape_owner()?;
+    let refused = |cause: &str| vec![(17, cause.to_owned())];
+    // None of these areas makes the saved shape.
+    load_areas(&[(0x2, 1), (0x6, 0)])?;
+    carry_refusals();
+    footprints::enable(17, 2, false);
+    assert!(is_stale());
+    assert_eq!(carry_refusals(), refused("no_outline"));
+    motion::recarry(17);
+    assert_eq!(carry_refusals(), []);
+    Ok(())
+}
+
+/// Shapes for several floors stay behind on the way to another lot.
+#[test]
+fn a_board_refused_on_another_lot_has_a_trace_line() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _resources = mount_stage_and_lots(&[(5, 30.), (99, 60.)])?;
+    let _mounted = mount_shape_owner()?;
+    {
+        let mut readers = READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        reader.lot_ids.insert(99);
+        let routing = reader.routing.as_mut().unwrap();
+        routing.add_fixture_lot((99, 18), [60., 40.])?;
+        routing
+            .add_floor_shape(5, 1, 1, &shifted(1.5))
+            .context("second shape")?;
+    }
+    load_areas(&[(0x6, 0), (0x6, 1), (0xa, 1)])?;
+    footprints::enable(17, 3, true);
+    set_position_of(17, [60.25, 0., 40.5]);
+    assert!(!is_stale());
+    carry_refusals();
+    footprints::enable(17, 3, false);
+    assert!(is_stale());
+    assert_eq!(carry_refusals(), [(17, "several_shapes".to_owned())]);
+    motion::recarry(17);
+    assert_eq!(carry_refusals(), []);
+    Ok(())
+}
+
 /// A saved object whose only area is closed again takes up no place.
 #[test]
 fn an_object_without_an_open_area_leaves_its_place() -> anyhow::Result<()> {
@@ -429,6 +483,7 @@ fn a_diving_board_stays_readable_during_a_dive() -> anyhow::Result<()> {
     let _guard = TEST_WORLD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _resources = mount_stage_and_lots(&[(5, 30.)])?;
     let mounted = mount_shape_owner()?;
     {
         let mut readers = READERS.lock().unwrap();
@@ -443,7 +498,18 @@ fn a_diving_board_stays_readable_during_a_dive() -> anyhow::Result<()> {
         let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
         !routing.stale_shapes().contains(&17) && routing.misplaced().count() == 0
     };
-    for _ in 0..2 {
+    // Hiding the board, or an edit that gives its place another room number,
+    // records its pose although the board does not move.
+    let hide_and_show = || {
+        set_hidden(true);
+        set_hidden(false);
+    };
+    let edit_a_wall = || set_position_of(17, [30., 0., 40.5]);
+    let nothing = || {};
+    let ways: [&dyn Fn(); 3] = [&nothing, &hide_and_show, &edit_a_wall];
+    for before in ways {
+        before();
+        assert!(usable());
         footprints::enable(17, 3, true);
         assert!(usable());
         let shapes = built_shapes().context("no shapes")?;

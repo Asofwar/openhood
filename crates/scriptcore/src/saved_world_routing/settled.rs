@@ -296,7 +296,7 @@ impl SavedWorldRouting {
     }
 
     #[cfg(native_stubs)]
-    fn saved_at(&self, owner: u64, lot: u64, level: i32) -> bool {
+    pub(crate) fn saved_at(&self, owner: u64, lot: u64, level: i32) -> bool {
         self.shape_spaces.get(&lot).is_some_and(|spaces| {
             !spaces.owned(owner).is_empty() && !spaces.contradicts_placement_level(owner, level)
         })
