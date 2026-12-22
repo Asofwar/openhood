@@ -220,7 +220,7 @@ fn a_detail_level_drops_the_heaviest_of_the_large_shoots_first() {
         large: 0.5,
     };
     let shoots = [1., 8., 6., 3.].map(shoot).to_vec();
-    let shoots = order(shoots, &details, 1., 1, &mut Random::new(1));
+    let shoots = order(shoots, &details, Growth::Branch, &mut Random::new(1));
     let weights = |detail| -> Vec<f32> {
         let shoots = shoots.at_detail(detail);
         shoots.iter().map(|shoot| shoot.weight).collect()
@@ -247,6 +247,83 @@ fn refuses_a_plant_without_an_end() {
     assert!(grow(&recipe).is_err());
 }
 
+/// The largest shoots of a level with a spread of sizes keep all sides, the
+/// smallest ones a share of them.
+#[test]
+fn a_huge_share_of_sides_wraps_like_the_16_bits_of_the_original() {
+    let mut recipe = plant();
+    let trunk = &mut recipe.levels[0];
+    trunk.segments = 1;
+    trunk.sides = 100;
+    trunk.least_detail = [1., 1000.];
+    trunk.radius.range = [0.1, 0.2];
+    for point in &mut trunk.radius.points {
+        point.at[1] = 0.;
+    }
+    recipe.levels.truncate(1);
+    let sides = |plant: &Plant| plant.branches.all[0].rings[0].surface.len();
+    assert_eq!(sides(&grow(&recipe).unwrap()), 100_000 & 0xffff);
+    recipe.levels[0].least_detail[1] = 1.;
+    recipe.levels[0].sides = 0x1_0005;
+    assert_eq!(sides(&grow(&recipe).unwrap()), 5);
+}
+
+#[test]
+fn the_budget_covers_the_work_and_not_only_the_result() {
+    const BUDGET: usize = 20_000;
+    let refused = |recipe: &Recipe| grow_within(recipe, BUDGET).is_err();
+    assert!(!refused(&plant()));
+    // 200 flares for each of 200 sides.
+    let mut recipe = plant();
+    recipe.levels[0].flares.count = 200;
+    recipe.levels[0].sides = 200;
+    assert!(refused(&recipe));
+    // 1000 children look for their place on 1000 rings and find no room.
+    recipe = plant();
+    recipe.levels[0].segments = 1000;
+    recipe.levels[0].frequency = 1000.;
+    recipe.levels[0].snap = Some(Snap {
+        chance: 1.,
+        angle: 0.,
+        limit: 0,
+    });
+    assert!(refused(&recipe));
+}
+
+#[test]
+fn a_plant_without_finite_points_is_an_error() {
+    let mut recipe = plant();
+    recipe.size = [f32::MAX, 0.];
+    recipe.levels[0].length = flat(8., 0.);
+    recipe.levels[0].frequency = 0.;
+    assert!(grow(&recipe).is_err());
+}
+
+#[test]
+fn branches_stop_at_their_share_and_fronds_go_one_further() {
+    let details = Details {
+        count: 2,
+        shares: [1., 0.5],
+        random: 0.,
+        large: 0.,
+    };
+    let kept = |growth| {
+        let shoots = [(1, 2.), (2, 2.), (3, 0.)].map(|(level, weight)| Shoot {
+            level,
+            root: false,
+            rings: Vec::new(),
+            weight,
+        });
+        let shoots = order(shoots.to_vec(), &details, growth, &mut Random::new(1));
+        [0, 1].map(|detail| {
+            let shoots = shoots.at_detail(detail).iter();
+            shoots.map(|shoot| shoot.level).collect::<Vec<_>>()
+        })
+    };
+    assert_eq!(kept(Growth::Branch), [vec![1, 2], vec![1]]);
+    assert_eq!(kept(Growth::Frond), [vec![1, 2, 3], vec![1, 2]]);
+}
+
 proptest! {
     #[test]
     fn handles_untrusted_numbers(
@@ -257,6 +334,7 @@ proptest! {
             Just(f32::MIN),
         ]),
         words in prop::array::uniform6(prop_oneof![0u32..6, any::<u32>()]),
+        least in prop::array::uniform2(prop_oneof![Just(1f32), -4f32..4., Just(f32::MAX)]),
         snaps in any::<bool>(),
     ) {
         let mut recipe = plant();
@@ -281,11 +359,18 @@ proptest! {
             level.children = [low, high];
             level.prune = prune;
             level.prune_ancestor = words[3];
-            level.sides = words[4] % 64;
-            level.flares.count = words[5] % 5;
+            level.sides = words[4];
+            level.flares.count = words[5];
+            level.least_detail = least;
             level.density = flat(noise, 0.);
             level.snap = snaps.then_some(Snap { chance: 1., angle: 0., limit: 2 });
         }
-        let _ = grow(&recipe);
+        if let Ok(plant) = grow_within(&recipe, 100_000) {
+            let shoots = plant.branches.all.iter().chain(&plant.fronds.all);
+            for ring in shoots.flat_map(|shoot| &shoot.rings) {
+                prop_assert!(ring.surface.iter().chain([&ring.center]).flatten().all(|side| side.is_finite()));
+                prop_assert!(ring.radius.is_finite() && ring.distance.is_finite());
+            }
+        }
     }
 }

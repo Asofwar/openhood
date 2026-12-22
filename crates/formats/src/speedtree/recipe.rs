@@ -7,6 +7,8 @@ use std::collections::BTreeMap;
 
 use crate::rcol::{reader::Reader, Error};
 
+/// Curve of a level that lacks one of the later sections: always 1.
+const FLAT_CURVE: &str = "BezierSpline 0 1 0 { 2 0 1 1 0 0.1 1 1 1 0 0.1 }";
 const HEADER: &[u8] = b"\xe8\x03\x00\x00\x0c\x00\x00\x00__IdvSpt_02_";
 /// First section of a newer writer. The original stops reading here.
 const NEWER_SECTIONS: u32 = 75_000;
@@ -261,7 +263,8 @@ pub struct ControlPoint {
 /// # Errors
 ///
 /// Returns an error for another header, an unknown tag, a payload of the wrong
-/// size and a missing or non-finite value.
+/// size and a missing or non-finite value. Sections that older writers do not
+/// know may be missing and keep the defaults of the original.
 pub fn recipe(spt: &[u8]) -> Result<Recipe, Error> {
     let (plant, roots) = read_values(spt)?;
     let levels = plant.count(1014)?;
@@ -269,6 +272,10 @@ pub fn recipe(spt: &[u8]) -> Result<Recipe, Error> {
         return Err(Error::Invalid("SPT branch level count"));
     }
     let leaves = plant.count(1006)?;
+    let number = |tag, default| plant.later(tag, default, |values, tag| values.number(tag, 0));
+    let word = |tag, default| plant.later(tag, default, |values, tag| values.word(tag, 0));
+    let flag = |tag| plant.later(tag, false, |values, tag| values.flag(tag, 0));
+    let growth = |tag| plant.later(tag, Growth::Frond, Values::growth);
     Ok(Recipe {
         seed: plant.word(2005, 0)?,
         flare_seed: plant.word(16_013, 0)?,
@@ -303,24 +310,20 @@ pub fn recipe(spt: &[u8]) -> Result<Recipe, Error> {
         frond_rule: FrondRule {
             enabled: plant.flag(13_007, 0)?,
             first_level: plant.word(13_002, 0)? as i32,
-            threshold: plant.number(25_002, 0)?,
-            ancestor: plant.word(25_003, 0)?,
-            outcomes: [plant.growth(25_004)?, plant.growth(25_005)?],
-            segments: plant
-                .flag(25_007, 0)?
-                .then(|| plant.word(25_006, 0))
-                .transpose()?,
+            threshold: number(25_002, 0.)?,
+            ancestor: word(25_003, 0)?,
+            outcomes: [growth(25_004)?, growth(25_005)?],
+            segments: flag(25_007)?.then(|| word(25_006, 1)).transpose()?,
         },
-        first_drawn_level: plant.word(29_002, 0)? as i32,
-        turn: plant.number(74_002, 0)?,
-        floor: plant
-            .flag(27_002, 0)?
+        first_drawn_level: word(29_002, 0)? as i32,
+        turn: number(74_002, 0.)?,
+        floor: flag(27_002)?
             .then(|| {
                 Ok::<_, Error>(Floor {
-                    height: plant.number(27_003, 0)?,
-                    first_level: plant.word(27_004, 0)? as i32,
-                    exponent: plant.number(27_005, 0)?,
-                    depth: plant.number(27_006, 0)?,
+                    height: number(27_003, 0.)?,
+                    first_level: word(27_004, 1)? as i32,
+                    exponent: number(27_005, 1.)?,
+                    depth: number(27_006, 1.)?,
                 })
             })
             .transpose()?,
@@ -333,6 +336,14 @@ fn read_level(values: &Values<'_>, index: usize) -> Result<Level, Error> {
     let curve = |tag| Curve::parse(values.text(tag, index)?);
     let number = |tag| values.number(tag, index);
     let word = |tag| values.word(tag, index);
+    let later_curve = |tag| {
+        let text = values.later(tag, FLAT_CURVE, |values, tag| values.text(tag, index))?;
+        Curve::parse(text)
+    };
+    let later = |tag, default| values.later(tag, default, |values, tag| values.number(tag, index));
+    let later_word =
+        |tag, default| values.later(tag, default, |values, tag| values.word(tag, index));
+    let later_flag = |tag| values.later(tag, false, |values, tag| values.flag(tag, index));
     Ok(Level {
         disturbance: curve(6000)?,
         gravity: curve(6001)?,
@@ -347,9 +358,9 @@ fn read_level(values: &Values<'_>, index: usize) -> Result<Level, Error> {
         segments: word(6009)?,
         children: [number(6010)?, number(6011)?],
         frequency: number(6012)?,
-        twist: (number(26_021)?, curve(26_022)?),
-        same_twist: values.flag(26_023, index)?,
-        least_detail: [number(26_005)?, number(26_006)?],
+        twist: (later(26_021, 0.)?, later_curve(26_022)?),
+        same_twist: later_flag(26_023)?,
+        least_detail: [later(26_005, 1.)?, later(26_006, 1.)?],
         flares: Flares {
             count: word(16_003)?,
             balance: number(16_004)?,
@@ -360,24 +371,23 @@ fn read_level(values: &Values<'_>, index: usize) -> Result<Level, Error> {
             length: [number(16_010)?, number(16_011)?],
             length_exponent: number(16_012)?,
         },
-        sides_profile: curve(26_013)?,
+        sides_profile: later_curve(26_013)?,
         bumps: Bumps {
-            height: number(26_004)?,
-            along: number(26_015)?,
-            around: number(26_016)?,
-            noise: number(26_017)?,
-            profile: curve(26_018)?,
+            height: later(26_004, 0.)?,
+            along: later(26_015, 30.)?,
+            around: later(26_016, 5.)?,
+            noise: later(26_017, 0.)?,
+            profile: later_curve(26_018)?,
         },
-        density: curve(26_019)?,
-        prune: number(26_007)?,
-        prune_ancestor: word(26_008)?,
-        snap: values
-            .flag(26_009, index)?
+        density: later_curve(26_019)?,
+        prune: later(26_007, 0.)?,
+        prune_ancestor: later_word(26_008, 0)?,
+        snap: later_flag(26_009)?
             .then(|| {
                 Ok::<_, Error>(Snap {
-                    chance: number(26_010)?,
-                    angle: number(26_011)?,
-                    limit: word(26_012)? as i32,
+                    chance: later(26_010, 1.)?,
+                    angle: later(26_011, 0.)?,
+                    limit: later_word(26_012, 1)? as i32,
                 })
             })
             .transpose()?,
@@ -463,6 +473,20 @@ impl<'a> Values<'a> {
 
     fn word(&self, tag: u32, index: usize) -> Result<u32, Error> {
         self.array(tag, index).map(u32::from_le_bytes)
+    }
+
+    /// Value of a later section. Only a tag that is missing completely keeps its
+    /// default, since the values of the levels have no other link to them.
+    fn later<T>(
+        &self,
+        tag: u32,
+        default: T,
+        read: impl FnOnce(&Self, u32) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        if self.len(tag) == 0 {
+            return Ok(default);
+        }
+        read(self, tag)
     }
 
     fn count(&self, tag: u32) -> Result<usize, Error> {
@@ -931,6 +955,62 @@ mod tests {
         let mut unknown = sample();
         mark(&mut unknown, 75_001);
         assert!(recipe(&unknown).is_err());
+    }
+
+    /// Older writers do not know the later sections.
+    #[test]
+    fn a_missing_later_section_keeps_the_defaults_of_the_original() {
+        let mut data = HEADER.to_vec();
+        let mut skipped = 0;
+        let all = sample();
+        let mut reader = Reader::new(&all[HEADER.len()..], "sample");
+        while !reader.remaining().is_empty() {
+            let start = reader.remaining();
+            let tag = reader.word().unwrap();
+            let size = match payload(tag).unwrap() {
+                Payload::Bytes(size) => size,
+                _ => reader.count().unwrap(),
+            };
+            reader.take(size).unwrap();
+            let length = start.len() - reader.remaining().len();
+            if matches!(tag / 1000, 25 | 26 | 27 | 29 | 74) {
+                skipped += 1;
+            } else {
+                data.extend(&start[..length]);
+            }
+        }
+        assert!(skipped > 40);
+        let old = recipe(&data).unwrap();
+        let rule = old.frond_rule;
+        assert_eq!(rule.outcomes, [Growth::Frond; 2]);
+        assert_eq!(
+            (rule.threshold, rule.ancestor, rule.segments),
+            (0., 0, None)
+        );
+        assert_eq!((old.floor, old.first_drawn_level, old.turn), (None, 0, 0.));
+        for level in old.levels.iter().chain([&old.roots.level]) {
+            assert_eq!(level.least_detail, [1.; 2]);
+            assert_eq!((level.twist.0, level.same_twist), (0., false));
+            assert_eq!(
+                (level.prune, level.prune_ancestor, level.snap),
+                (0., 0, None)
+            );
+            let bumps = &level.bumps;
+            assert_eq!((bumps.height, bumps.noise), (0., 0.));
+            assert_eq!((bumps.along, bumps.around), (30., 5.));
+            for curve in [
+                &level.density,
+                &level.sides_profile,
+                &bumps.profile,
+                &level.twist.1,
+            ] {
+                assert_eq!(curve.range, [0., 1.]);
+                assert!(curve.points.iter().all(|point| point.at[1] == 1.));
+            }
+        }
+        // A section that only some levels have cannot be assigned.
+        number(&mut data, 26_005, 0.5);
+        assert!(recipe(&data).is_err());
     }
 
     #[test]

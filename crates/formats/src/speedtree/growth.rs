@@ -20,7 +20,11 @@ const METRES_PER_FOOT: f32 = 0.3048;
 const NO_DIRECTION: f32 = 1.192_09e-5;
 /// Limits against damaged files. The installed plants stay far below.
 const MAX_LEVELS: usize = 32;
-const MAX_POINTS: usize = 1 << 20;
+/// Points of a surface, each counted once more for every flare, and rings that
+/// children look at.
+const MAX_WORK: usize = 1 << 20;
+/// A ring takes as much memory as this many points.
+const RING_WORK: usize = 8;
 
 type Vector = [f32; 3];
 /// The rows are axes. The first one points along the shoot.
@@ -83,13 +87,26 @@ pub struct Ring {
     pub surface: Vec<Vector>,
 }
 
+impl Ring {
+    fn is_finite(&self) -> bool {
+        let points = self.surface.iter().chain(&self.axes).chain([&self.center]);
+        let mut numbers = points.flatten().chain([&self.radius, &self.distance]);
+        numbers.all(|number| number.is_finite())
+    }
+}
+
 /// Builds the branches and the axes of the fronds of a plant.
 ///
 /// # Errors
 ///
 /// Returns an error for a recipe that asks for far more geometry than any plant
-/// of the game has.
+/// of the game has or for dimensions that are not finite.
 pub fn grow(recipe: &Recipe) -> Result<Plant, Error> {
+    grow_within(recipe, MAX_WORK)
+}
+
+/// Builds a plant with a limited amount of work.
+fn grow_within(recipe: &Recipe, budget: usize) -> Result<Plant, Error> {
     if recipe.levels.is_empty() || recipe.levels.len() > MAX_LEVELS {
         return Err(Error::Invalid("SPT branch level count"));
     }
@@ -110,7 +127,7 @@ pub fn grow(recipe: &Recipe) -> Result<Plant, Error> {
         flares: FlareRandom::new(recipe.flare_seed),
         noise: Table::new(table),
         chances: Table::new(table),
-        points: 0,
+        budget,
         branches: Vec::new(),
         fronds: Vec::new(),
     };
@@ -132,14 +149,13 @@ pub fn grow(recipe: &Recipe) -> Result<Plant, Error> {
     } = grower;
     Ok(Plant {
         size: size * METRES_PER_FOOT,
-        branches: order(branches, &recipe.branch_details, 1., 1, &mut random),
-        fronds: order(
-            fronds,
-            &recipe.frond_details,
-            recipe.frond_details.shares[0],
-            2,
+        branches: order(
+            branches,
+            &recipe.branch_details,
+            Growth::Branch,
             &mut random,
         ),
+        fronds: order(fronds, &recipe.frond_details, Growth::Frond, &mut random),
     })
 }
 
@@ -148,17 +164,22 @@ pub fn grow(recipe: &Recipe) -> Result<Plant, Error> {
 ///
 /// `single` is the share of a plant with one level of detail. `power` is the
 /// power of the largest weight that scales the random part.
-fn order(
-    shoots: Vec<Shoot>,
-    details: &Details,
-    single: f32,
-    power: i32,
-    random: &mut Random,
-) -> Shoots {
+fn order(shoots: Vec<Shoot>, details: &Details, growth: Growth, random: &mut Random) -> Shoots {
+    let (single, power) = if growth == Growth::Frond {
+        (details.shares[0], 2)
+    } else {
+        (1., 1)
+    };
+    // Only branches count a negative weight as none.
+    let floor = if growth == Growth::Frond {
+        f32::MIN
+    } else {
+        0.
+    };
     let largest = shoots
         .iter()
         .fold(0f32, |most, shoot| most.max(shoot.weight));
-    let total: f32 = shoots.iter().map(|shoot| shoot.weight.max(0.)).sum();
+    let total: f32 = shoots.iter().map(|shoot| shoot.weight.max(floor)).sum();
     let (mut large, mut rest) = (Vec::new(), Vec::new());
     for shoot in shoots {
         if shoot.weight > (1. - details.large) * largest {
@@ -166,12 +187,13 @@ fn order(
         } else {
             let part = random.between(0., details.random);
             let key = (1. - part) * shoot.weight + part * largest.powi(power);
-            rest.push((key, shoot));
+            rest.push((key.max(floor), shoot));
         }
     }
     // The large shoots start with the lightest, so the heaviest goes first when
-    // the share does not reach all of them.
-    large.sort_by(|a, b| a.weight.total_cmp(&b.weight));
+    // the share does not reach all of them. Of equal ones the later comes first.
+    large.sort_by(|a, b| b.weight.total_cmp(&a.weight));
+    large.reverse();
     rest.sort_by(|(a, _), (b, _)| b.total_cmp(a));
     let all: Vec<_> = large
         .into_iter()
@@ -190,7 +212,10 @@ fn order(
             let mut kept = 0.;
             all.iter()
                 .take_while(|shoot| {
-                    let taken = wanted > 0. && kept <= wanted;
+                    // A level that has its exact share takes one more frond, but
+                    // no branch.
+                    let more = kept < wanted || (growth == Growth::Frond && kept == wanted);
+                    let taken = wanted > 0. && more;
                     kept += shoot.weight;
                     taken
                 })
@@ -240,7 +265,7 @@ struct Grower<'a> {
     flares: FlareRandom,
     noise: Table,
     chances: Table,
-    points: usize,
+    budget: usize,
     branches: Vec<Shoot>,
     fronds: Vec<Shoot>,
 }
@@ -305,13 +330,13 @@ impl Grower<'_> {
                 let [least_segments, least_sides] = level.least_detail;
                 let lengths = curves.length.range.map(|share| share * size);
                 sections = reduced(sections, least_segments, length, lengths, 2);
-                sides = reduced(sides, least_sides, radius, radii, 3);
+                sides = reduced(sides, least_sides, radius, radii, 3) & 0xffff;
             }
         }
         if sections < 2 {
             return Ok(());
         }
-        self.reserve(sections as usize)?;
+        self.reserve((sections as usize).saturating_mul(RING_WORK))?;
 
         let drawn = growth == Growth::Branch && start.level as i32 >= recipe.first_drawn_level;
         let surface = drawn.then_some(Surface {
@@ -369,17 +394,25 @@ impl Grower<'_> {
                     above_floor |= position[2] >= floor.height;
                 }
             }
-            let surface = surface.as_ref().map_or_else(Vec::new, |surface| {
-                surface.ring(&frame, position, width, along, &mut self.noise)
-            });
-            self.reserve(surface.len())?;
-            rings.push(Ring {
+            let surface = match &surface {
+                Some(surface) => {
+                    let sides = surface.sides_at(along);
+                    self.reserve((sides as usize).saturating_mul(1 + surface.flares.len()))?;
+                    surface.ring(sides, &frame, position, width, along, &mut self.noise)
+                }
+                None => Vec::new(),
+            };
+            let ring = Ring {
                 center: to_model(position),
                 axes: frame.map(model_axes),
                 radius: width * METRES_PER_FOOT,
                 distance: distance * METRES_PER_FOOT,
                 surface,
-            });
+            };
+            if !ring.is_finite() {
+                return Err(Error::Invalid("SPT plant dimensions"));
+            }
+            rings.push(ring);
             trail.push(Section {
                 frame,
                 position,
@@ -426,7 +459,8 @@ impl Grower<'_> {
         if child_level as u32 == roots.parent_level {
             total = total.saturating_add((roots.frequency / self.size * length) as i32);
         }
-        self.reserve(total.max(0) as usize)?;
+        // Every child looks for its place among the rings.
+        self.reserve((total.max(0) as usize).saturating_mul(trail.len()))?;
         // The last level describes how leaves are placed.
         let leaves = child_level + 1 >= recipe.levels.len();
         let upright = child_level as i32 == recipe.first_drawn_level;
@@ -537,11 +571,11 @@ impl Grower<'_> {
     }
 
     /// Counts the work, so a damaged file cannot use up time and memory.
-    fn reserve(&mut self, points: usize) -> Result<(), Error> {
-        self.points = self.points.saturating_add(points);
-        if self.points > MAX_POINTS {
-            return Err(Error::Invalid("SPT plant size"));
-        }
+    fn reserve(&mut self, work: usize) -> Result<(), Error> {
+        self.budget = self
+            .budget
+            .checked_sub(work)
+            .ok_or(Error::Invalid("SPT plant size"))?;
         Ok(())
     }
 }
@@ -557,16 +591,20 @@ struct Surface<'a> {
 }
 
 impl Surface<'_> {
+    fn sides_at(&self, along: f32) -> u32 {
+        let share = self.curves.sides_profile.at(along).clamp(0., 1.);
+        ((self.sides as f32 - 3.) * share + 3.) as u32
+    }
+
     fn ring(
         &self,
+        sides: u32,
         frame: &Frame,
         center: Vector,
         radius: f32,
         along: f32,
         noise: &mut Table,
     ) -> Vec<Vector> {
-        let share = self.curves.sides_profile.at(along).clamp(0., 1.);
-        let sides = ((self.sides as f32 - 3.) * share + 3.) as u32;
         let bumps = &self.level.bumps;
         let strength = if self.limit > 0. {
             radius / self.limit * self.curves.bumps.at(along) * self.size

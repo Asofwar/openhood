@@ -74,9 +74,9 @@ fn reads_the_recipe_of_every_installed_plant() {
 }
 
 /// The original exporter stored the bounds of every plant. Leaves are not grown
-/// here, so the branches only have to stay inside of them. The next seed puts
-/// more than a third of the kinds outside, so a wrong order of random numbers
-/// does not pass.
+/// here, so the branches only have to stay inside of them. This checks the set
+/// and not a single kind: with the next seed 71 kinds are outside, but the other
+/// 101 still pass.
 #[test]
 #[ignore = "requires OPENHOOD_GAME_DIR"]
 fn grows_every_installed_plant_inside_its_recorded_bounds() {
