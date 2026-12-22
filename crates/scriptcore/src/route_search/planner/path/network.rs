@@ -276,7 +276,8 @@ mod tests {
         assert_eq!(number, asked.len(), "a waypoint was asked for twice");
         world.roots = [(A, 1), (B, 1), (C, 2), (D, 1)].into();
         assert_eq!(trip.search(&world).unwrap().path, [A, B, D]);
-        world.forbidden = vec![[8., 0.]];
+        // Graph points count in eighths of a metre.
+        world.forbidden = vec![[1., 0.]];
         assert_eq!(trip.search(&world).unwrap().path, [A, C, D]);
     }
 
