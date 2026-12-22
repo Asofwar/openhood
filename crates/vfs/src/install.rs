@@ -23,6 +23,12 @@ const PACK_ORDER: &[&str] = &[
     "EP7", "EP8", "SP8", "EP9", "EP10", "SP9", "EP11",
 ];
 
+/// Tunings of the scripts. The game mounts this package by name, not by a rule.
+const GAMEPLAY_DATA: (&str, i32) = ("Game/Bin/Gameplay/GameplayData.package", -1000);
+
+/// The game mounts the whole store as one database below its own packages.
+const STORE_PRIORITY: i32 = -1200;
+
 /// The patches of every product level, one `pNN.cfg` with its packages each.
 const DELTA_PACKAGES: &str = "GameData/Shared/DeltaPackages";
 
@@ -105,12 +111,17 @@ impl GameInstall {
         }
         // The game does not mount these as packages of one list, so that its
         // rule for equal priorities says nothing about them. Of two files the
-        // last one wins, and the mods win over all.
-        for name in ["Collections", "Library", "InstalledWorlds", "DCCache"] {
+        // last one wins, and a mod wins over all of its priority.
+        for (name, priority) in [
+            ("Collections", 500),
+            ("Library", 500),
+            ("InstalledWorlds", 500),
+            ("DCCache", STORE_PRIORITY),
+        ] {
             let path = root.join(name);
             if path.is_dir() {
                 for file in find_packages(&path)?.into_iter().rev() {
-                    self.add_file(file, name, 500);
+                    self.add_file(file, name, priority);
                 }
             }
         }
@@ -140,8 +151,11 @@ impl GameInstall {
         files.retain(|path| !path.starts_with(&deltas));
         let mut unmatched = self.add_matching(root, files, &rules, label);
         unmatched.sort_by_cached_key(|path| mount_order(path));
+        let gameplay_data = root.join(GAMEPLAY_DATA.0);
         for path in unmatched {
-            let priority = {
+            let priority = if path == gameplay_data {
+                GAMEPLAY_DATA.1
+            } else {
                 let name = path
                     .file_name()
                     .unwrap_or_default()
