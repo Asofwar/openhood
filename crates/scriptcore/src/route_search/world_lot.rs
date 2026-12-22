@@ -397,7 +397,9 @@ impl LotView {
     }
 
     /// Floor height for a slot or the object of a stair. Such a point can lie
-    /// past the lot's edge and then takes the height of the edge.
+    /// past the lot's edge and then takes the height of the edge. The original
+    /// takes the world terrain there plus 3 m per level; the two differ by the
+    /// slope over at most 0.626 m.
     pub(crate) fn stair_floor(&self, at: [f32; 2], level: i32) -> Result<f32, Unsupported> {
         let [x, z] = on_lot(at, [self.width, self.depth]);
         self.routing_floor(LotPoint { x, y: 0., z }, level, true)

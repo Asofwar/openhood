@@ -177,9 +177,10 @@ fn start(
         unanimated(reader, id, spec, portal.direction);
     }
     let Some(motion) = motion.flatten() else {
-        trace(reader, id, format_args!("state=skipped"), &to);
         // The original also takes the script's rotation as it is here.
-        return Ok((2, placement::apply(reader, id, to.position, to.rotation)?));
+        let lost = placement::apply(reader, id, to.position, to.rotation)?;
+        trace(reader, id, format_args!("state=skipped"), &to);
+        return Ok((2, lost));
     };
     let lost = placement::apply(reader, id, from.position, from.rotation)?;
     let direction = portal.direction;
