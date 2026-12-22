@@ -71,6 +71,65 @@ pub(super) const FADED: BlendState = BlendState {
     },
 };
 
+/// Leaves the target as it is: a colour program then writes only its depth,
+/// with its own alpha test.
+const DEPTH_ONLY: BlendState = {
+    let keep = BlendComponent {
+        src_factor: BlendFactor::Zero,
+        dst_factor: BlendFactor::One,
+        operation: BlendOperation::Add,
+    };
+    BlendState {
+        color: keep,
+        alpha: keep,
+    }
+};
+
+/// How a pipeline treats what is already in the target.
+struct Mixing {
+    blend: BlendState,
+    stencil: StencilState,
+    /// The faces it leaves out.
+    cull: Option<Face>,
+}
+
+impl From<BlendState> for Mixing {
+    fn from(blend: BlendState) -> Self {
+        Self {
+            blend,
+            stencil: StencilState::default(),
+            cull: None,
+        }
+    }
+}
+
+/// Lets the draws of a character colour a pixel only once. The two sides of
+/// some hair lie exactly on each other, so an equal depth does not tell them
+/// apart. Every character needs a stencil reference of its own.
+fn once_per_pixel() -> StencilState {
+    let face = StencilFaceState {
+        compare: CompareFunction::NotEqual,
+        fail_op: StencilOperation::Keep,
+        depth_fail_op: StencilOperation::Keep,
+        pass_op: StencilOperation::Replace,
+    };
+    StencilState {
+        front: face,
+        back: face,
+        read_mask: 0xff,
+        write_mask: 0xff,
+    }
+}
+
+/// The draws of a fading character. The first leaves only its nearest surface
+/// for the others, so its body does not show through its clothes. Of two sides
+/// in one place the front gives the colour.
+pub(super) struct FadedCharacter {
+    pub depth: RenderPipeline,
+    pub front: RenderPipeline,
+    pub back: RenderPipeline,
+}
+
 /// Sets the opacity that [`FADED`] pipelines use.
 pub(super) fn set_opacity(pass: &mut RenderPass<'_>, opacity: f32) {
     let value = f64::from(opacity);
@@ -96,6 +155,7 @@ pub(super) struct Resources {
     pub fullbright: RenderPipeline,
     pub interior: RenderPipeline,
     pub faded_billboards: RenderPipeline,
+    pub faded_character: FadedCharacter,
     pub terrain_bloom: TerrainBloomPipelines,
     pub probe_color: MaterialPipelines,
     pub depth: MaterialPipelines,
@@ -243,8 +303,32 @@ impl Resources {
             ("shaded_scene", vertex_entry(true)),
             None,
             &vertex_layouts(true),
-            Some(FADED),
+            Some(FADED.into()),
         );
+        // One program in both draws keeps the depths and the alpha test equal.
+        let faded_character = |mixing| {
+            scene_pipeline(
+                device,
+                &color_layout,
+                &shader,
+                ("shaded_scene", vertex_entry(false)),
+                None,
+                &vertex_layouts(false),
+                Some(mixing),
+            )
+        };
+        let faded_side = |hidden| {
+            faded_character(Mixing {
+                blend: FADED,
+                stencil: once_per_pixel(),
+                cull: Some(hidden),
+            })
+        };
+        let faded_character = FadedCharacter {
+            depth: faded_character(DEPTH_ONLY.into()),
+            front: faded_side(Face::Back),
+            back: faded_side(Face::Front),
+        };
         let blend_terrain_bloom = BlendState {
             color: BlendComponent::REPLACE,
             alpha: BlendComponent {
@@ -261,7 +345,7 @@ impl Resources {
                 ("shaded_terrain_scene", "terrain_vertex"),
                 None,
                 &vertex_layouts(false),
-                Some(blend_terrain_bloom),
+                Some(blend_terrain_bloom.into()),
             ),
             baked: scene_pipeline(
                 device,
@@ -270,7 +354,7 @@ impl Resources {
                 ("shaded_baked_terrain_fog", "terrain_fog_vertex"),
                 None,
                 &vertex_layouts(false),
-                Some(blend_terrain_bloom),
+                Some(blend_terrain_bloom.into()),
             ),
         };
         let probe_color = MaterialPipelines {
@@ -328,6 +412,7 @@ impl Resources {
             fullbright,
             interior,
             faded_billboards,
+            faded_character,
             terrain_bloom,
             probe_color,
             depth,
@@ -666,11 +751,11 @@ fn scene_pipeline(
     (entry, vertex): (&str, &str),
     shadow_bias: Option<DepthBiasState>,
     buffers: &[Option<VertexBufferLayout<'_>>],
-    blend: Option<BlendState>,
+    mixing: Option<Mixing>,
 ) -> RenderPipeline {
     let color = [Some(ColorTargetState {
         format: COLOR,
-        blend,
+        blend: mixing.as_ref().map(|mixing| mixing.blend),
         write_mask: ColorWrites::ALL,
     })];
     let (format, targets, bias) = if let Some(bias) = shadow_bias {
@@ -687,12 +772,15 @@ fn scene_pipeline(
             compilation_options: Default::default(),
             buffers,
         },
-        primitive: PrimitiveState::default(),
+        primitive: PrimitiveState {
+            cull_mode: mixing.as_ref().and_then(|mixing| mixing.cull),
+            ..Default::default()
+        },
         depth_stencil: Some(DepthStencilState {
             format,
             depth_write_enabled: Some(true),
             depth_compare: Some(CompareFunction::LessEqual),
-            stencil: Default::default(),
+            stencil: mixing.map(|mixing| mixing.stencil).unwrap_or_default(),
             bias,
         }),
         multisample: MultisampleState::default(),
