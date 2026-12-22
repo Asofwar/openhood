@@ -104,6 +104,9 @@ impl View {
                     last: u32::from(last && index + 1 == count),
                 })
             };
+            if png.is_none() && self.request.kind != 2 {
+                scope::thumbnail_failed(owner, image.key, image.revision);
+            }
             // Attempt every destination even when an earlier image failed.
             ready &= png.is_some_and(|bytes| {
                 scope::publish_thumbnail(owner, image.key, image.revision, bytes)
@@ -192,10 +195,12 @@ pub(crate) fn lots(id: u64, cache: u64, mask: u32, group: Option<u32>, callback:
     });
 }
 
-/// An edited lot keeps its old picture until the new one is drawn.
+/// An edited lot keeps its old picture until the new one is drawn. One that
+/// could not be drawn is left out until its next edit.
 fn outdated(
     ids: Vec<u64>,
     edited: BTreeSet<u64>,
+    undrawable: BTreeSet<u64>,
     present: impl Fn(Tgi) -> bool,
 ) -> impl Iterator<Item = Tgi> {
     ids.into_iter().filter_map(move |instance| {
@@ -204,7 +209,8 @@ fn outdated(
             group: 0,
             instance,
         };
-        (edited.contains(&instance) || !present(key)).then_some(Tgi {
+        let wanted = edited.contains(&instance) || !present(key);
+        (wanted && !undrawable.contains(&instance)).then_some(Tgi {
             type_id: LOT,
             ..key
         })
@@ -219,7 +225,8 @@ pub(crate) fn dirty(callback: *mut c_void) {
             let owner = scope::active_package().ok()??;
             let ids = saved_native_reader::thumbnail_lots()?;
             windows::process_thumbnails();
-            let views: Vec<_> = outdated(ids, scope::lots_to_redraw(), windows::image_exists)
+            let (edited, undrawable) = (scope::lots_to_redraw(), scope::undrawable_lots());
+            let views: Vec<_> = outdated(ids, edited, undrawable, windows::image_exists)
                 .map(|source| View::new(&owner, source, source.instance, 1 << LARGE, false))
                 .collect::<Option<_>>()?;
             if views.is_empty() {
@@ -238,9 +245,11 @@ mod tests {
 
     #[test]
     fn dirty_lots_only_request_missing_or_edited_large_exteriors() {
-        let views: Vec<_> = outdated(vec![8, 13, 21], BTreeSet::from([21, 34]), |k| {
+        let undrawable = BTreeSet::from([22, 23]);
+        let edited = BTreeSet::from([21, 22, 34]);
+        let views: Vec<_> = outdated(vec![8, 13, 21, 22, 23], edited, undrawable, |k| {
             assert_eq!((k.type_id, k.group), (0xd84e_7fc6, 0));
-            k.instance != 13
+            ![13, 23].contains(&k.instance)
         })
         .collect();
         assert_eq!(

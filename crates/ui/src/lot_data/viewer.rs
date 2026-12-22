@@ -430,6 +430,13 @@ pub struct LotFrameStatus {
     pub issues: Vec<String>,
 }
 
+impl LotFrameStatus {
+    /// Whether every model and texture of the view was drawn.
+    pub fn settled(&self) -> bool {
+        self.pending_resources == 0 && self.loading == 0 && !self.object_nodes_pending
+    }
+}
+
 /// One fully prepared lot, its worker caches and the GPU payloads used by the viewer.
 pub struct OpenLot {
     pub title: String,

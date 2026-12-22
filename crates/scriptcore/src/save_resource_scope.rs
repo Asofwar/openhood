@@ -254,6 +254,25 @@ pub(crate) fn publish_thumbnail(
     true
 }
 
+/// A lot picture was not drawn, so the next save does not try it again.
+#[cfg(native_stubs)]
+pub(crate) fn thumbnail_failed(owner: &Arc<Package>, key: Tgi, revision: u64) {
+    let mut mount = SAVED_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(world) = mount.as_mut().filter(|w| Arc::ptr_eq(owner, &w.package)) {
+        world.household_thumbnails.failed(key, revision);
+    }
+}
+
+#[cfg(native_stubs)]
+pub(crate) fn undrawable_lots() -> std::collections::BTreeSet<u64> {
+    SAVED_WORLD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .map(|world| world.household_thumbnails.undrawable().clone())
+        .unwrap_or_default()
+}
+
 #[cfg(native_stubs)]
 pub(crate) fn household_image_evicted(key: Tgi) -> bool {
     SAVED_WORLD
