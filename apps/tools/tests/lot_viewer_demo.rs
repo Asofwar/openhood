@@ -288,7 +288,7 @@ fn renders_installed_lot_ground_and_catalog_objects() -> anyhow::Result<()> {
         assert_eq!(
             visible.iter().any(|&index| {
                 let part = &actual_building.parts()[index];
-                part.kind == StructureKind::Wall && part.id == 0
+                part.kind == StructureKind::Wall && part.id == 0 && !part.lowered()
             }),
             should_draw,
             "cutaway of the west-facing wall at eye X={eye_x}"

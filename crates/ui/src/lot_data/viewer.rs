@@ -786,7 +786,7 @@ fn prepare_open_lot(
     let mut lot_lighting_lowest_level = 0;
     let mut terrain_openings = Vec::new();
     let mut lot_lighting_display_level = 0;
-    let mut on_wall = BTreeSet::new();
+    let mut on_wall = objects::WallObjects::default();
     let mut saved_openings = installed::openings::Saved::default();
     let mut geometry = installed::openings::Geometry::default();
     let installed_settings = installed_parts
@@ -866,6 +866,8 @@ fn prepare_open_lot(
             }
             lot_lighting = Some(job);
             room_surfaces = rooms.surfaces;
+            room_surfaces.wall_classes =
+                installed::wall_classes(&vfs, &lot, parts.lowest_level, &parts.wall_products);
         } else if !lot.walls.is_empty() && wall_geometry == LotDetailStatus::Complete {
             wall_geometry = LotDetailStatus::Unknown;
         }
@@ -904,13 +906,16 @@ fn prepare_open_lot(
             structure_issues.push("Built walls under a roof uncut: no roof definition".into());
         }
         let (saved, mut hanging, mut opening_issues) = installed::openings::collect(
-            &lot,
+            (&lot, &roof_details.near),
             &vfs,
             parts.lowest_level,
             &object_appearance.wall_locations,
             &object_appearance.native_ids,
         );
-        hanging.extend(&fences.low_parts);
+        // The caps of low walls go with their walls, which only walls down lowers.
+        for &id in &fences.low_parts {
+            hanging.insert_saved(id, Vec::new());
+        }
         saved_openings = saved.with_fences(fences);
         geometry = saved_openings.apply(
             &mut lot,
@@ -2951,6 +2956,14 @@ impl OpenLot {
             surfaces.push(terrain);
             self.picking.surface(Surface::LotTerrain);
         }
+        let gaze = structures::Gaze {
+            eye: camera.eye(),
+            direction: Some(camera.direction()),
+            focus: self.wall_cutaway_focus,
+        };
+        let lowered = (self.structures.as_ref())
+            .map(|(structures, _)| structures.lowered_walls(gaze, options.view))
+            .unwrap_or_default();
         if !cas && options.view == BuildingView::SavedExterior {
             let shell = self
                 .saved_exterior
@@ -2964,11 +2977,11 @@ impl OpenLot {
                 self.picking.surface(Surface::Shell);
             }
         } else if let Some((structures, mesh)) = self.structures.as_ref().filter(|_| !cas) {
-            structures.visible_parts_with_focus(
-                camera.eye(),
+            structures.visible_parts_from(
+                gaze,
                 options.view,
+                &lowered,
                 options.roofs,
-                self.wall_cutaway_focus,
                 &mut self.visible_parts,
             )?;
             self.weather.filter(structures, &mut self.visible_parts);
@@ -2981,7 +2994,9 @@ impl OpenLot {
         let selected = match options.view {
             BuildingView::SavedExterior => Some(&[][..]),
             BuildingView::Exterior => None,
-            BuildingView::Cutaway(level) | BuildingView::WallsDown(level) => {
+            BuildingView::WallsUp(level)
+            | BuildingView::Cutaway(level)
+            | BuildingView::WallsDown(level) => {
                 let elevation = self
                     .levels
                     .iter()
@@ -3155,10 +3170,14 @@ impl OpenLot {
                 objects::ObjectFrame::default(),
             )
         } else {
-            self.objects.hide_wall_objects(match options.view {
-                BuildingView::WallsDown(level) => Some(level),
-                _ => None,
-            });
+            let lowered = (options.view.opened_level())
+                .filter(|_| self.structures.is_some())
+                .map(|level| objects::LoweredWalls {
+                    level,
+                    walls: lowered,
+                    all: matches!(options.view, BuildingView::WallsDown(_)),
+                });
+            self.objects.set_lowered_walls(lowered);
             if let Some(build) = &self.build {
                 self.objects.set_hidden_doors(
                     build.hidden_doors(self.structures.as_ref().map(|s| &s.0), &self.visible_parts),
@@ -3716,7 +3735,7 @@ mod camera_tests {
             let mut open = 0;
             let appearance = &parts.object_appearance;
             let (saved, ..) = installed::openings::collect(
-                &spec,
+                (&spec, &[]),
                 &vfs,
                 parts.lowest_level,
                 &appearance.wall_locations,
