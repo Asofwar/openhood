@@ -763,6 +763,38 @@ mod tests {
         assert_eq!(image.data, [51, 0, 200, 128]);
     }
 
+    fn plain_sample(image: &Raster, at: [f32; 2], repeat: bool, filtered: bool) -> [f32; 4] {
+        let taps: [_; 2] = std::array::from_fn(|i| {
+            let size = image.size[i] as i32;
+            let u = if repeat {
+                at[i].rem_euclid(1.)
+            } else {
+                at[i].clamp(0., 1.)
+            };
+            let texel = u * size as f32;
+            let at = if filtered { texel - 0.5 } else { texel.floor() };
+            let index = |x: i32| {
+                (if repeat {
+                    x.rem_euclid(size)
+                } else {
+                    x.clamp(0, size - 1)
+                }) as usize
+            };
+            let lower = at.floor();
+            (index(lower as i32), index(lower as i32 + 1), at - lower)
+        });
+        let [(x, next_x, u), (y, next_y, v)] = taps;
+        std::array::from_fn(|channel| {
+            let texel = |x, y| {
+                let start = (y * image.size[0] as usize + x) * 4;
+                f32::from(image.data[start + channel]) / 255.
+            };
+            let top = texel(x, y) * (1. - u) + texel(next_x, y) * u;
+            let bottom = texel(x, next_y) * (1. - u) + texel(next_x, next_y) * u;
+            top * (1. - v) + bottom * v
+        })
+    }
+
     /// Every pixel on its own, as the shader does it: the reference for the
     /// texels and the blending the renderer prepares per row and column.
     fn pixel_by_pixel(
@@ -771,6 +803,7 @@ mod tests {
         [bounds, rect]: [[f32; 4]; 2],
         (repeat, filtered): (bool, bool),
         modes: [u32; 2],
+        (turn, mask): (f32, Option<(&Raster, f32)>),
     ) {
         let [width, height] = target.size;
         for (index, pixel) in target.data.chunks_exact_mut(4).enumerate() {
@@ -783,37 +816,17 @@ mod tests {
             if uv.iter().any(|u| !(0.0..1.0).contains(u)) {
                 continue;
             }
-            let taps: [_; 2] = std::array::from_fn(|i| {
-                let turned = 0.5 + (uv[i] - 0.5);
-                let u = rect[i] + turned * (rect[i + 2] - rect[i]);
-                let size = image.size[i] as i32;
-                let u = if repeat {
-                    u.rem_euclid(1.)
-                } else {
-                    u.clamp(0., 1.)
-                };
-                let texel = u * size as f32;
-                let at = if filtered { texel - 0.5 } else { texel.floor() };
-                let index = |x: i32| {
-                    (if repeat {
-                        x.rem_euclid(size)
-                    } else {
-                        x.clamp(0, size - 1)
-                    }) as usize
-                };
-                let lower = at.floor();
-                (index(lower as i32), index(lower as i32 + 1), at - lower)
-            });
-            let [(x, next_x, u), (y, next_y, v)] = taps;
-            let source: [f32; 4] = std::array::from_fn(|channel| {
-                let texel = |x, y| {
-                    let start = (y * image.size[0] as usize + x) * 4;
-                    f32::from(image.data[start + channel]) / 255.
-                };
-                let top = texel(x, y) * (1. - u) + texel(next_x, y) * u;
-                let bottom = texel(x, next_y) * (1. - u) + texel(next_x, next_y) * u;
-                top * (1. - v) + bottom * v
-            });
+            // The mask covers the target, whatever part of it is drawn to.
+            if let Some((mask, bias)) = mask {
+                if plain_sample(mask, point, false, true)[1] + bias < 0. {
+                    continue;
+                }
+            }
+            let (sin, cos) = turn.sin_cos();
+            let [x, y] = uv.map(|u| u - 0.5);
+            let turned = [0.5 + x * cos + y * sin, 0.5 + y * cos - x * sin];
+            let place = std::array::from_fn(|i| rect[i] + turned[i] * (rect[i + 2] - rect[i]));
+            let source = plain_sample(image, place, repeat, filtered);
             let old = [0, 1, 2, 3].map(|channel| f32::from(pixel[channel]) / 255.);
             for channel in 0..4 {
                 let factors = [
@@ -860,68 +873,86 @@ mod tests {
             [[0., 0., 1., 0.5], [1., 0., 0., 1.]],
         ];
         let mut compared = 0;
-        for size in [[16, 8], [5, 7], [1, 1], [32, 32]] {
-            for [bounds, rect] in placements {
-                for (repeat, filtered) in
-                    [(true, true), (true, false), (false, true), (false, false)]
-                {
-                    for modes in (0..121_u32).map(|i| [i / 11, i % 11]) {
-                        let parameter = |property, value: &[u8]| StepParameter {
-                            property,
-                            encoding: 0,
-                            value: value.to_vec(),
-                        };
-                        let floats = |values: [f32; 4]| values.map(f32::to_le_bytes).concat();
-                        let step = |instance, parameters| Step {
-                            id: Some(DRAW_IMAGE),
-                            parameters,
-                            references: vec![PropertyReference {
-                                property: IMAGE_KEY,
-                                key: Some(key(instance)),
-                            }],
-                        };
-                        let recipe = Recipe {
-                            version: 8,
-                            part_type: 4,
-                            pattern_size: 0,
-                            embedded: vec![],
-                            steps: vec![
-                                step(1, vec![]),
-                                step(
-                                    2,
-                                    vec![
-                                        parameter(0xe1d6_d01f, &floats(bounds)),
-                                        parameter(0xa3aa_fc98, &floats(rect)),
-                                        parameter(0x655f_d973, &[u8::from(!repeat)]),
-                                        parameter(0xe27f_e962, &[u8::from(filtered)]),
-                                        parameter(0xfbf3_10c7, &[1]),
-                                        parameter(SOURCE_BLEND, &modes[0].to_le_bytes()),
-                                        parameter(DESTINATION_BLEND, &modes[1].to_le_bytes()),
-                                    ],
-                                ),
-                            ],
-                        };
-                        let base = noise([16, 8], 7);
-                        let mut expected = noise([16, 8], 7);
-                        let images = BTreeMap::from([(key(1), base), (key(2), noise(size, 99))]);
-                        pixel_by_pixel(
-                            &images[&key(2)],
-                            &mut expected,
-                            [bounds, rect],
-                            (repeat, filtered),
-                            modes,
-                        );
-                        let drawn = execute(&recipe, [16, 8], &images, 256).unwrap();
-                        assert!(
+        let shapes = [
+            ([16, 8], 0., false),
+            ([5, 7], 0., true),
+            ([5, 7], 0.7, false),
+            ([5, 7], -2., true),
+        ];
+        for (extent, turn, masked) in shapes {
+            for size in [[16, 8], [5, 7], [1, 1], [32, 32]] {
+                for [bounds, rect] in placements {
+                    for (repeat, filtered) in
+                        [(true, true), (true, false), (false, true), (false, false)]
+                    {
+                        for modes in (0..121_u32).map(|i| [i / 11, i % 11]) {
+                            let parameter = |property, value: &[u8]| StepParameter {
+                                property,
+                                encoding: 0,
+                                value: value.to_vec(),
+                            };
+                            let bias = if masked { -0.5_f32 } else { 0. };
+                            let floats = |values: [f32; 4]| values.map(f32::to_le_bytes).concat();
+                            let step = |instance, parameters| Step {
+                                id: Some(DRAW_IMAGE),
+                                parameters,
+                                references: [(IMAGE_KEY, instance), (MASK_KEY, 3)]
+                                    .map(|(property, instance)| PropertyReference {
+                                        property,
+                                        key: Some(key(instance)),
+                                    })
+                                    .into(),
+                            };
+                            let recipe = Recipe {
+                                version: 8,
+                                part_type: 4,
+                                pattern_size: 0,
+                                embedded: vec![],
+                                steps: vec![
+                                    step(1, vec![]),
+                                    step(
+                                        2,
+                                        vec![
+                                            parameter(0xe1d6_d01f, &floats(bounds)),
+                                            parameter(0xa3aa_fc98, &floats(rect)),
+                                            parameter(0x655f_d973, &[u8::from(!repeat)]),
+                                            parameter(0xe27f_e962, &[u8::from(filtered)]),
+                                            parameter(0xfbf3_10c7, &[1]),
+                                            parameter(SOURCE_BLEND, &modes[0].to_le_bytes()),
+                                            parameter(DESTINATION_BLEND, &modes[1].to_le_bytes()),
+                                            parameter(0x49f9_96db, &f32::to_le_bytes(turn)),
+                                            parameter(MASK_SELECT, &floats([0., 1., 0., 0.])),
+                                            parameter(MASK_BIAS, &f32::to_le_bytes(bias)),
+                                        ],
+                                    ),
+                                ],
+                            };
+                            let mut expected = noise(extent, 7);
+                            let images = BTreeMap::from([
+                                (key(1), noise(extent, 7)),
+                                (key(2), noise(size, 99)),
+                                (key(3), noise([3, 4], 5)),
+                            ]);
+                            pixel_by_pixel(
+                                &images[&key(2)],
+                                &mut expected,
+                                [bounds, rect],
+                                (repeat, filtered),
+                                modes,
+                                (turn, masked.then(|| (&images[&key(3)], bias))),
+                            );
+                            let drawn = execute(&recipe, extent, &images, 256).unwrap();
+                            assert!(
                             drawn.data == expected.data,
-                            "{size:?} {bounds:?} {rect:?} {repeat} {filtered} {modes:?}"
+                            "{extent:?} {turn} {masked} {size:?} {bounds:?} {rect:?} {repeat} {filtered} {modes:?}"
                         );
-                        compared += 1;
+                            compared += 1;
+                        }
                     }
                 }
             }
         }
-        assert_eq!(compared, 4 * 3 * 4 * 121);
+        assert_eq!(compared, 4 * 4 * 3 * 4 * 121);
     }
 
     #[test]

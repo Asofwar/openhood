@@ -9,7 +9,7 @@ use super::{
     PixelLayout, PreparedCube, PreparedMesh, PreparedTexture, Vertex,
 };
 use crate::character_material::{ComposedMaterial, ComposedTexture, Map, MaterialSlot};
-use crate::gpu_texture::{image, upload};
+use crate::gpu_texture::{image, upload, upload_levels};
 
 mod debug_lines;
 mod drop_shadow;
@@ -963,6 +963,18 @@ impl PreviewRenderer {
     /// Uploads one sRGB image through the common BC or RGBA path.
     pub fn upload_image(&self, device: &Device, queue: &Queue, data: &PreparedTexture) -> GpuImage {
         self.bind_material_texture(device, &upload(device, queue, data, true))
+    }
+
+    /// [`Self::upload_image`] with the [`PreparedTexture::srgb_mip_chain`] made
+    /// before, on another thread: it takes most of the time of an upload.
+    pub fn upload_image_levels(
+        &self,
+        device: &Device,
+        queue: &Queue,
+        data: &PreparedTexture,
+        levels: &[([u32; 2], Vec<u8>)],
+    ) -> GpuImage {
+        self.bind_material_texture(device, &upload_levels(device, queue, data, true, levels))
     }
 
     /// Uploads a baked-lot atlas for sampling its stored color values directly.
