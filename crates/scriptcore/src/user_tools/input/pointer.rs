@@ -197,7 +197,7 @@ pub(crate) fn mouse(event: u32, x: f32, y: f32, button: u32, mask: u32) {
                 .and_then(Hit::object)
                 .filter(|item| !crate::saved_native_reader::is_stair_object(item.id))
             {
-                tool_edit::delete(item.id, false, true);
+                tool_edit::delete(item.id, false, false);
             } else if let Some(gesture) = action.gesture() {
                 tool_edit::build(gesture);
             }
@@ -295,7 +295,7 @@ pub(super) fn delete_held(choice: &Arc<Choice>) {
             tool_edit::delete_world(id)
         } else {
             let stowed = same(choice, |tool| tool.take_stowed()).unwrap_or(false);
-            tool_edit::delete(id, true, !stowed)
+            tool_edit::delete(id, true, stowed)
         };
         if removed {
             release(choice, id);

@@ -217,7 +217,7 @@ pub(crate) fn delete_blueprints() {
     if objects.is_empty() {
         return;
     }
-    if history::delete(id, objects, true, user_tools::running(), 0.)
+    if history::delete(id, objects, true, user_tools::running(), 0., false)
         && held != 0
         && super::object_manager_id(held) == 0
     {
@@ -270,11 +270,11 @@ pub(crate) fn delete_world(id: u64) -> bool {
     let Some(manager) = subject(id).and_then(world_subject) else {
         return false;
     };
-    history::delete(manager, vec![id], false, true, 0.)
+    history::delete(manager, vec![id], false, true, 0., false)
 }
 
-/// An object that goes to the family inventory is not `sold`.
-pub(crate) fn delete(id: u64, held: bool, sold: bool) -> bool {
+/// A `stowed` object goes to the family inventory and is not sold.
+pub(crate) fn delete(id: u64, held: bool, stowed: bool) -> bool {
     let Some(s) = subject(id) else {
         return false;
     };
@@ -284,12 +284,12 @@ pub(crate) fn delete(id: u64, held: bool, sold: bool) -> bool {
     if s.owner != Some(lot) || denied(s, held, true).is_some() {
         return false;
     }
-    let paid = if !sold || free_blueprint(lot, &s) {
+    let paid = if stowed || free_blueprint(lot, &s) {
         0.
     } else {
         funds::sale(id, s.key, s.script)
     };
-    history::delete(lot, vec![id], false, true, paid)
+    history::delete(lot, vec![id], false, true, paid, stowed)
 }
 
 pub(crate) fn find_slot(id: u64, owner: u64, point: [f32; 3]) -> Option<NativeTransform> {

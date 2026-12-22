@@ -46,6 +46,8 @@ enum Command {
         /// Charged by the command and its redo, returned by an undo. It is
         /// zero when the family could not be charged at that time.
         paid: f32,
+        /// The deleted objects are in the family inventory, which owns them.
+        stowed: bool,
     },
     Move {
         lot: u64,
@@ -250,6 +252,7 @@ impl Command {
 
     fn discard(self, effects: &mut Effects) {
         match self {
+            Self::Objects { stowed: true, .. } => {}
             Self::Objects { objects, .. } => {
                 effects.retire.extend(
                     objects
@@ -792,6 +795,7 @@ pub(super) fn flight(
             blueprint: false,
             hand: false,
             paid: 0.,
+            stowed: false,
         });
         reader.tool_history.push(Command::Batch(commands), effects);
         true
@@ -846,6 +850,7 @@ pub(super) fn realized(
             blueprint: false,
             hand: false,
             paid: 0.,
+            stowed: false,
         }];
         if let Some(change) = geometry.take() {
             effects.structure(&change);
@@ -863,6 +868,7 @@ pub(super) fn realized(
                 blueprint: false,
                 hand: false,
                 paid: 0.,
+                stowed: false,
             });
             for &id in created {
                 rooms::changes::follow(reader, id);
@@ -875,12 +881,14 @@ pub(super) fn realized(
     })
 }
 
+/// `stowed` tells a move into the family inventory from a sale.
 pub(in crate::saved_native_reader) fn delete(
     lot: u64,
     ids: Vec<u64>,
     blueprint: bool,
     record: bool,
     paid: f32,
+    stowed: bool,
 ) -> bool {
     // The original grabs an object even when a click sells it. A return after
     // that is not a new purchase for the scripts.
@@ -925,6 +933,7 @@ pub(in crate::saved_native_reader) fn delete(
             blueprint,
             hand: !blueprint,
             paid,
+            stowed,
         };
         effects.pay(paid);
         if record {
@@ -969,6 +978,7 @@ pub(in crate::saved_native_reader) fn placed(
                         && reader.play_mode == user_tools::PlayMode::Blueprint,
                     hand: true,
                     paid,
+                    stowed: false,
                 }
             } else {
                 let mut stack = vec![id];
@@ -1199,6 +1209,7 @@ mod tests {
             blueprint: false,
             hand: false,
             paid: 0.,
+            stowed: false,
         }
     }
 
