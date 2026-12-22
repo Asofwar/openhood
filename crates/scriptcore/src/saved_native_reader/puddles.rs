@@ -9,7 +9,7 @@ use std::{
 use anyhow::Context;
 use oh_dbpf::{Package, Tgi};
 
-use super::READERS;
+use super::{snow, READERS};
 use crate::{
     rain_puddles::{self, Drained, Noise, Part, PuddleLot as _},
     route_plan::Unsupported,
@@ -88,9 +88,10 @@ pub(super) fn rain_at(position: [f32; 3], noise: &Noise, wet: f32) -> Result<boo
         if !lot.contains(local) || lot.special || (lot.submerged && below_sea) {
             return Ok(false);
         }
-        let rain = crate::save_handles::puddle_lot(package.clone(), lot.id, routing.sea_level)
+        let mut rain = crate::save_handles::puddle_lot(package.clone(), lot.id, routing.sea_level)
             .map_err(|_| Unsupported)?
             .ok_or(Unsupported)?;
+        rain.set_greenhouse(snow::greenhouse_center(reader, lot.id));
         let part = Part::at([local.x, local.z], lot.floor_level_checked(local, true)?);
         if rain.room(part) != Some(0) {
             return Ok(false);
@@ -151,6 +152,7 @@ impl TileRain<'static> {
         package: &std::sync::Arc<Package>,
         id: u64,
         sea: Option<f32>,
+        greenhouse: Option<[f32; 3]>,
     ) -> anyhow::Result<Option<Self>> {
         let wet = wetness();
         if crate::resources::installed_product_flags() & 0x8000 == 0
@@ -158,9 +160,10 @@ impl TileRain<'static> {
         {
             return Ok(None);
         }
-        let Some(rain) = crate::save_handles::puddle_lot(package.clone(), id, sea)? else {
+        let Some(mut rain) = crate::save_handles::puddle_lot(package.clone(), id, sea)? else {
             return Ok(None);
         };
+        rain.set_greenhouse(greenhouse);
         let noise = noise().context("missing rain noise")?;
         Ok(Some(Self {
             lot: LotView::read(package, id).context("missing rain lot")?,
@@ -201,19 +204,21 @@ impl TileRain<'_> {
 }
 
 fn lot(lot_id: u64) -> Option<(Arc<Package>, crate::save_handles::PuddleLot)> {
-    let sea_level = {
+    let (sea_level, greenhouse) = {
         let readers = READERS.lock().ok()?;
         let reader = readers.active.as_ref()?;
         if !reader.lot_ids.contains(&lot_id) {
             return None;
         }
-        reader
-            .routing
-            .as_ref()
-            .and_then(|routing| routing.sea_level)
+        let routing = reader.routing.as_ref();
+        (
+            routing.and_then(|routing| routing.sea_level),
+            snow::greenhouse_center(reader, lot_id),
+        )
     };
     let package = crate::save_resource_scope::active_package().ok()??;
-    let lot = crate::save_handles::puddle_lot(package.clone(), lot_id, sea_level).ok()??;
+    let mut lot = crate::save_handles::puddle_lot(package.clone(), lot_id, sea_level).ok()??;
+    lot.set_greenhouse(greenhouse);
     Some((package, lot))
 }
 

@@ -1295,6 +1295,8 @@ pub(super) struct PuddleLot {
     cut_by_sea: bool,
     /// Read by the first question about weather.
     roofs: std::sync::OnceLock<RoofPlan>,
+    /// Lot-local centre of the greenhouse.
+    greenhouse: Option<[f32; 2]>,
 }
 
 /// Loads the puddle view of a saved lot. `None` for a diving lot, which
@@ -1336,6 +1338,7 @@ pub(super) fn puddle_lot(
         sea_level,
         cut_by_sea: false,
         roofs: Default::default(),
+        greenhouse: None,
     };
     lot.cut_by_sea = lot.edge_below_sea();
     Ok(Some(lot))
@@ -1403,6 +1406,16 @@ impl PuddleLot {
                     RoofPlan::default()
                 })
         })
+    }
+
+    /// Puddles keep away from the greenhouse at this world position.
+    pub(super) fn set_greenhouse(&mut self, centre: Option<[f32; 3]>) {
+        let footprint = SavedLotFootprint {
+            frame: self.frame,
+            dimensions: self.dimensions,
+            level_range: self.level_range,
+        };
+        self.greenhouse = centre.map(|centre| footprint.local_position(centre));
     }
 
     /// A floor above the part on any level.
@@ -1809,7 +1822,12 @@ impl crate::rain_puddles::PuddleLot for PuddleLot {
     }
 
     fn open_to_sky(&self, part: crate::rain_puddles::Part) -> bool {
-        self.snow_open(part)
+        let [x, z] = crate::rain_puddles::part_centre(part.tile, part.sector);
+        let radius = crate::saved_native_reader::snow::GREENHOUSE_RADIUS;
+        !self
+            .greenhouse
+            .is_some_and(|[cx, cz]| (x - cx).powi(2) + (z - cz).powi(2) < radius * radius)
+            && self.snow_open(part)
     }
 
     fn sheltered(&self, part: crate::rain_puddles::Part) -> bool {
@@ -2972,6 +2990,7 @@ mod tests {
             sea_level: None,
             cut_by_sea: false,
             roofs: Default::default(),
+            greenhouse: None,
         }
     }
 

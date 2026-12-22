@@ -309,6 +309,23 @@ fn a_full_roof_shelters_a_floor_above_it_and_a_partial_one_does_not() {
     }
 }
 
+/// The circle around the greenhouse reaches 23 m from the middle of the
+/// quarter, strictly.
+#[test]
+fn no_puddle_gathers_around_a_greenhouse() {
+    let mut lot = lot(&[], &[0]);
+    // The middle of the west quarter of tile (6, 6) lies at x = 6 1/6.
+    let west = part([6, 6], 8, 0);
+    let [x, z] = crate::rain_puddles::part_centre(west.tile, west.sector);
+    for (distance, open) in [(22.9, false), (23.1, true)] {
+        lot.set_greenhouse(Some([x - distance, 40., z]));
+        assert_eq!(lot.open_to_sky(west), open, "{distance}");
+        assert!(lot.snow_open(west));
+    }
+    lot.set_greenhouse(None);
+    assert!(lot.open_to_sky(west));
+}
+
 #[test]
 fn a_round_roof_shelters_an_octagon_of_whole_tiles() {
     // The rim is a circle of 6 m around (6, 6). The octagon is 11 tiles
