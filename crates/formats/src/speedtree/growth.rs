@@ -4,12 +4,15 @@
 //! of that order gives another plant, even with the same recipe.
 
 mod curve;
+mod leaves;
 mod random;
 
 use std::f32::consts::{PI, TAU};
 
+pub use self::leaves::{Foliage, PlantLeaf};
 use self::{
     curve::Curves,
+    leaves::Crown,
     random::{FlareRandom, Random, Table},
 };
 use super::recipe::{Details, Floor, Growth, Level, Recipe, Snap};
@@ -40,6 +43,9 @@ pub struct Plant {
     pub branches: Shoots,
     /// Shoots that carry a ribbon. Their rings have no surface.
     pub fronds: Shoots,
+    /// Leaves of every level of detail, the nearest first. They also grow on
+    /// branches that no level keeps.
+    pub leaves: Vec<Foliage>,
 }
 
 /// Shoots in the order in which the levels of detail take them.
@@ -67,6 +73,8 @@ pub struct Shoot {
     pub level: usize,
     /// Whether it uses the description of the roots instead.
     pub root: bool,
+    /// Frond kind and its roll around the shoot, in degrees.
+    pub look: Option<(usize, f32)>,
     /// Cross sections from the base to the tip.
     pub rings: Vec<Ring>,
     weight: f32,
@@ -117,6 +125,9 @@ fn grow_within(recipe: &Recipe, budget: usize) -> Result<Plant, Error> {
     random.restart(recipe.seed);
     let [size, deviation] = recipe.size;
     let size = random.between(size - deviation, size + deviation);
+    if !size.is_finite() {
+        return Err(Error::Invalid("SPT plant dimensions"));
+    }
     random.restart(recipe.seed);
     let mut grower = Grower {
         recipe,
@@ -130,6 +141,7 @@ fn grow_within(recipe: &Recipe, budget: usize) -> Result<Plant, Error> {
         budget,
         branches: Vec::new(),
         fronds: Vec::new(),
+        crown: Crown::new(recipe),
     };
     grower.shoot(&Start {
         level: 0,
@@ -137,6 +149,7 @@ fn grow_within(recipe: &Recipe, budget: usize) -> Result<Plant, Error> {
         seed: recipe.seed,
         position: [0.; 3],
         path: vec![0.],
+        origins: vec![[0.; 3]],
         frame: turn(recipe.turn),
         axis: [0., 0., 1.],
         parent_radius: None,
@@ -145,6 +158,8 @@ fn grow_within(recipe: &Recipe, budget: usize) -> Result<Plant, Error> {
         mut random,
         branches,
         fronds,
+        crown,
+        mut budget,
         ..
     } = grower;
     Ok(Plant {
@@ -156,6 +171,7 @@ fn grow_within(recipe: &Recipe, budget: usize) -> Result<Plant, Error> {
             &mut random,
         ),
         fronds: order(fronds, &recipe.frond_details, Growth::Frond, &mut random),
+        leaves: crown.finish(recipe, &mut budget)?,
     })
 }
 
@@ -233,11 +249,22 @@ struct Start {
     position: Vector,
     /// Relative positions on the parents, from the trunk to this shoot.
     path: Vec<f32>,
+    /// Where the same shoots start.
+    origins: Vec<Vector>,
     frame: Frame,
     /// Axis of the turn around the parent, in `frame`.
     axis: Vector,
     /// Radius of the parent at this place, unless this is the trunk.
     parent_radius: Option<f32>,
+}
+
+impl Start {
+    /// Axes of a shoot that leaves its parent here, in degrees.
+    fn turned(&self, azimuth: f32, up: f32, side: f32) -> Frame {
+        let around = transform(self.axis, &self.frame);
+        let frame = product(&rotation(azimuth, around), &self.frame);
+        product(&bend(up, side), &frame)
+    }
 }
 
 /// Ring in plant space: feet with Z up.
@@ -268,6 +295,7 @@ struct Grower<'a> {
     budget: usize,
     branches: Vec<Shoot>,
     fronds: Vec<Shoot>,
+    crown: Crown,
 }
 
 impl Grower<'_> {
@@ -306,11 +334,11 @@ impl Grower<'_> {
         };
         let at = ancestor(&start.path, 0);
         let random = &mut self.random;
-        let length = curves.length.varied(at, random) * size;
+        let length = curves.length.varied_part(at, size, random);
         let azimuth = random.between(-180., 180.);
         let start_angle = curves.start_angle.varied(at, random);
         let gravity = curves.gravity.varied(at, random);
-        let radius = (curves.radius.varied(at, random) * size).abs();
+        let radius = curves.radius.varied_part(at, size, random).abs();
         curves.flexibility.varied(at, random);
         let radii = curves.radius.range.map(|share| share * size);
         let limit = match start.parent_radius {
@@ -355,9 +383,7 @@ impl Grower<'_> {
         let random = &mut self.random;
         let side = curves.disturbance.disturbed(0., random);
         let up = curves.disturbance.disturbed(0., random);
-        let around = transform(start.axis, &start.frame);
-        let mut frame = product(&rotation(azimuth, around), &start.frame);
-        frame = product(&bend(up + start_angle, side), &frame);
+        let mut frame = start.turned(azimuth, up + start_angle, side);
         let mut width = curves.radius_profile.scaled(0., random) * radius;
         curves.flexibility_profile.varied(0., random);
         frame = pulled(&frame, curves, 0., gravity, random);
@@ -371,11 +397,14 @@ impl Grower<'_> {
         let mut trail = Vec::new();
         let mut rings = Vec::new();
         for index in 0..sections {
-            let share = index as f32 / (sections - 1) as f32;
-            let along = share.powf(level.flares.segment_exponent);
+            // A child that snaps to a ring stands exactly between two segments,
+            // and the last bit of these distances chooses the one it follows.
+            let share = f64::from(index) / f64::from(sections - 1);
+            let place = share.powf(level.flares.segment_exponent.into());
+            let (share, along) = (share as f32, place as f32);
             if index > 0 {
                 let random = &mut self.random;
-                let step = length * along - distance;
+                let step = (place * f64::from(length) - f64::from(distance)) as f32;
                 width = curves.radius_profile.scaled(along, random) * radius;
                 curves.flexibility_profile.varied(along, random);
                 let direction = frame[0];
@@ -423,7 +452,7 @@ impl Grower<'_> {
         }
         let parts = trail.windows(2).map(|pair| {
             let radii = pair[0].radius + pair[1].radius;
-            (rough_distance(&pair[0], &pair[1]), radii)
+            (rough_distance(pair[0].position, pair[1].position), radii)
         });
         let (shoots, weight) = if growth == Growth::Frond {
             let length: f32 = parts.map(|(length, _)| length).sum();
@@ -432,7 +461,16 @@ impl Grower<'_> {
             let weight = parts.map(|(length, radii)| length * radii).sum();
             (&mut self.branches, weight)
         };
+        // The texture and the roll of a frond use up numbers before its children.
+        let look = if growth == Growth::Frond && !recipe.fronds.is_empty() {
+            let kind = self.random.choice(100_000., recipe.fronds.len());
+            let [low, high] = recipe.fronds[kind].roll;
+            Some((kind, self.random.between(low, high)))
+        } else {
+            None
+        };
         shoots.push(Shoot {
+            look,
             level: start.level,
             root: start.root,
             rings,
@@ -454,10 +492,12 @@ impl Grower<'_> {
         let recipe = self.recipe;
         let roots = &recipe.roots;
         let child_level = parent.level + 1;
-        let regular = (level.frequency / self.size * length) as i32;
+        // The rounding matters: many counts are whole numbers before it.
+        let per_foot = 1. / self.size;
+        let regular = (level.frequency * per_foot * length) as i32;
         let mut total = regular;
         if child_level as u32 == roots.parent_level {
-            total = total.saturating_add((roots.frequency / self.size * length) as i32);
+            total = total.saturating_add((roots.frequency * per_foot * length) as i32);
         }
         // Every child looks for its place among the rings.
         self.reserve((total.max(0) as usize).saturating_mul(trail.len()))?;
@@ -467,6 +507,7 @@ impl Grower<'_> {
         let continued = child_level as i32 > recipe.first_drawn_level;
         let density = &self.levels[parent.level].density;
         let mut seed = parent.seed;
+        self.crown.start_branch();
         for index in 0..total {
             let root = index >= regular;
             if index == regular {
@@ -509,10 +550,10 @@ impl Grower<'_> {
             } else {
                 position < level.prune
             };
-            if pruned || leaves {
+            if pruned || child_level >= recipe.levels.len() {
                 continue;
             }
-            if !root {
+            if !root && !leaves {
                 self.random.restart(seed);
                 self.random.between(0., 100.);
             }
@@ -521,7 +562,13 @@ impl Grower<'_> {
             let (from, to) = (&trail[lower], &trail[lower + 1]);
             let between = ratio(distance - from.distance, to.distance - from.distance, 0.);
             let mut path = parent.path.clone();
-            path.push(ratio(place - low, high - low, 1.));
+            let share = ratio(place - low, high - low, 1.);
+            path.push(share);
+            let position = std::array::from_fn(|axis| {
+                from.position[axis] + (to.position[axis] - from.position[axis]) * between
+            });
+            let mut origins = parent.origins.clone();
+            origins.push(position);
             let (frame, axis) = if upright {
                 (turn(0.), [0., 0., 1.])
             } else {
@@ -531,15 +578,18 @@ impl Grower<'_> {
                 level: child_level,
                 root: root && !upright,
                 seed,
-                position: std::array::from_fn(|axis| {
-                    from.position[axis] + (to.position[axis] - from.position[axis]) * between
-                }),
+                position,
                 path,
+                origins,
                 frame,
                 axis,
                 parent_radius: Some(from.radius + (to.radius - from.radius) * between),
             };
-            self.shoot(&start)?;
+            if leaves {
+                self.leaf(parent, trail, &start, share)?;
+            } else {
+                self.shoot(&start)?;
+            }
         }
         Ok(())
     }
@@ -570,14 +620,17 @@ impl Grower<'_> {
             .collect())
     }
 
-    /// Counts the work, so a damaged file cannot use up time and memory.
     fn reserve(&mut self, work: usize) -> Result<(), Error> {
-        self.budget = self
-            .budget
-            .checked_sub(work)
-            .ok_or(Error::Invalid("SPT plant size"))?;
-        Ok(())
+        spend(&mut self.budget, work)
     }
+}
+
+/// Counts the work, so a damaged file cannot use up time and memory.
+fn spend(budget: &mut usize, work: usize) -> Result<(), Error> {
+    *budget = budget
+        .checked_sub(work)
+        .ok_or(Error::Invalid("SPT plant size"))?;
+    Ok(())
 }
 
 /// What all rings of one branch share.
@@ -735,9 +788,9 @@ fn pulled(frame: &Frame, curves: &Curves, along: f32, gravity: f32, random: &mut
 }
 
 /// Length estimate of the original, which halves the exponent of the square.
-/// The order of the shoots depends on it.
-fn rough_distance(from: &Section, to: &Section) -> f32 {
-    let offset: Vector = std::array::from_fn(|axis| to.position[axis] - from.position[axis]);
+/// The order of the shoots and the pairs of leaves depend on it.
+fn rough_distance(from: Vector, to: Vector) -> f32 {
+    let offset: Vector = std::array::from_fn(|axis| to[axis] - from[axis]);
     f32::from_bits((dot(offset, offset).to_bits() >> 1) + 0x1fc0_0000)
 }
 

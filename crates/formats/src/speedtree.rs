@@ -11,10 +11,10 @@ use crate::{
 mod growth;
 mod recipe;
 
-pub use growth::{grow, Plant, Ring, Shoot, Shoots};
+pub use growth::{grow, Foliage, Plant, PlantLeaf, Ring, Shoot, Shoots};
 pub use recipe::{
-    recipe, Bumps, ControlPoint, Curve, Details, Flares, Floor, Frond, FrondRule, Growth, Leaf,
-    Level, Recipe, Roots, Snap,
+    recipe, Bumps, ControlPoint, Crowding, Curve, Details, Flares, Floor, Frond, FrondRule, Growth,
+    Leaf, LeafDetails, LeafMesh, LeafRule, LeafVertex, Level, Recipe, Roots, Snap,
 };
 
 /// Resource holding the legacy SpeedTree procedural definition and image atlas metadata.

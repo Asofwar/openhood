@@ -1,7 +1,9 @@
 use proptest::prelude::*;
 
 use super::*;
-use crate::speedtree::recipe::{Bumps, ControlPoint, Curve, Flares, FrondRule, Roots};
+use crate::speedtree::recipe::{
+    Bumps, ControlPoint, Crowding, Curve, Flares, FrondRule, Leaf, LeafDetails, LeafRule, Roots,
+};
 
 fn flat(value: f32, variance: f32) -> Curve {
     let point = |x| ControlPoint {
@@ -81,6 +83,21 @@ fn plant() -> Recipe {
             level: level(0.1, 90.),
         },
         leaves: Vec::new(),
+        leaf_meshes: Vec::new(),
+        leaf_rule: LeafRule {
+            flowers: (0., 0.),
+            flower_ancestor: 0,
+            spacing: 0.,
+            crowding: Crowding::Free,
+            dimming: None,
+            light_ancestor: 0,
+            bend: None,
+        },
+        leaf_details: LeafDetails {
+            count: 1,
+            dropped: 0.,
+            growth: 0.,
+        },
         fronds: Vec::new(),
         frond_rule: FrondRule {
             enabled: false,
@@ -210,6 +227,7 @@ fn a_detail_level_drops_the_heaviest_of_the_large_shoots_first() {
     let shoot = |weight| Shoot {
         level: 0,
         root: false,
+        look: None,
         rings: Vec::new(),
         weight,
     };
@@ -311,6 +329,7 @@ fn branches_stop_at_their_share_and_fronds_go_one_further() {
         let shoots = [(1, 2.), (2, 2.), (3, 0.)].map(|(level, weight)| Shoot {
             level,
             root: false,
+            look: None,
             rings: Vec::new(),
             weight,
         });
@@ -322,6 +341,175 @@ fn branches_stop_at_their_share_and_fronds_go_one_further() {
     };
     assert_eq!(kept(Growth::Branch), [vec![1, 2], vec![1]]);
     assert_eq!(kept(Growth::Frond), [vec![1, 2, 3], vec![1, 2]]);
+}
+
+fn leaf(flower: bool) -> Leaf {
+    Leaf {
+        color: [0.5; 3],
+        texture: String::new(),
+        origin: [0.5, 1., 0.],
+        size: [0.02, 0.01, 0.],
+        flower,
+        variance: 0.,
+        mesh: None,
+        upright: 0.,
+        twist: 0.,
+    }
+}
+
+/// A trunk with leaves only, 40 of them on its upper half.
+fn bush() -> Recipe {
+    let mut recipe = plant();
+    recipe.levels.remove(1);
+    recipe.levels[0].frequency = 40.;
+    recipe.leaves = vec![leaf(false)];
+    recipe
+}
+
+fn leaves(recipe: &Recipe) -> Vec<PlantLeaf> {
+    grow(recipe).unwrap().leaves.swap_remove(0).leaves
+}
+
+#[test]
+fn leaves_stand_off_the_branch_and_point_away_from_its_tip() {
+    let leaves = leaves(&bush());
+    assert_eq!(leaves.len(), 40);
+    for leaf in &leaves {
+        // A tenth of 10 feet, split between the 4 segments of the leaf level.
+        let [x, y, z] = leaf.position;
+        assert!(close(x.hypot(z), 0.0762 * 60f32.to_radians().sin()));
+        assert!((1.524..=3.049).contains(&(y - 0.0762 * 60f32.to_radians().cos())));
+        // The leaf has square axes and looks along the branch.
+        assert!(close(leaf.axes[2][1], 1.) && close(dot(leaf.axes[0], leaf.axes[1]), 0.));
+        assert_eq!((leaf.kind, leaf.color), (0, [0.5; 3]));
+    }
+    assert!(leaves.iter().any(|leaf| leaf.mirrored));
+    assert!(leaves.iter().any(|leaf| !leaf.mirrored));
+}
+
+#[test]
+fn the_variance_turns_a_leaf_from_the_light_to_its_own_direction() {
+    let mut recipe = bush();
+    recipe.leaves[0].variance = 1.;
+    for leaf in leaves(&recipe) {
+        assert!(close(leaf.axes[2][1], 60f32.to_radians().cos()));
+        assert!(leaf.axes.iter().all(|axis| close(dot(*axis, *axis), 1.)));
+    }
+}
+
+#[test]
+fn flowers_grow_on_their_part_of_the_branch() {
+    let mut recipe = bush();
+    recipe.leaves.push(leaf(true));
+    recipe.leaf_rule.flowers = (0.5, 1.);
+    let height = |leaf: &PlantLeaf| leaf.position[1] - 0.0381;
+    for leaf in leaves(&recipe) {
+        assert_eq!(leaf.kind == 1, height(&leaf) > 2.286, "{leaf:?}");
+    }
+    // A negative limit selects the places below it.
+    recipe.leaf_rule.flowers.0 = -0.5;
+    for leaf in leaves(&recipe) {
+        assert_eq!(leaf.kind == 1, height(&leaf) < 2.286, "{leaf:?}");
+    }
+    recipe.leaf_rule.flowers.1 = -1.;
+    assert!(leaves(&recipe).iter().all(|leaf| leaf.kind == 0));
+    // Without other kinds the place stays empty.
+    recipe.leaves.remove(0);
+    assert!(leaves(&recipe).is_empty());
+}
+
+#[test]
+fn leaves_keep_their_distance_on_the_branch_or_on_the_plant() {
+    let mut recipe = plant();
+    recipe.levels[1].frequency = 40.;
+    recipe.leaves = vec![leaf(false)];
+    recipe.leaf_rule.spacing = 3.;
+    let count = |crowding, recipe: &mut Recipe| {
+        recipe.leaf_rule.crowding = crowding;
+        leaves(recipe).len()
+    };
+    // 4 branches of 5 feet with 20 leaves each. They all lie on the trunk.
+    let free = count(Crowding::Free, &mut recipe);
+    let branch = count(Crowding::Branch, &mut recipe);
+    let plant = count(Crowding::Plant, &mut recipe);
+    assert_eq!(free, 80);
+    assert!(plant < branch && branch < free, "{plant} {branch}");
+    let room = 3. * 0.02 * 3.048;
+    let leaves = leaves(&recipe);
+    for (index, leaf) in leaves.iter().enumerate() {
+        for other in &leaves[..index] {
+            let mut sides = leaf.position.iter().zip(&other.position);
+            assert!(sides.any(|(a, b)| (a - b).abs() >= room - 1e-4));
+        }
+    }
+}
+
+#[test]
+fn leaves_near_the_base_are_darker() {
+    let mut recipe = bush();
+    recipe.leaf_rule.dimming = Some(0.6);
+    recipe.leaf_rule.light_ancestor = 1;
+    for leaf in leaves(&recipe) {
+        let place = (leaf.position[1] - 0.0381 - 1.524) / 1.524;
+        // The trunk is at the start of the path, so its share is 0.
+        assert!(close(leaf.color[0], 0.5 * 0.4), "{place}");
+    }
+}
+
+#[test]
+fn a_farther_level_joins_neighbors_and_enlarges_the_cards() {
+    let mut recipe = bush();
+    recipe.leaf_rule.spacing = 1.;
+    recipe.leaf_details = LeafDetails {
+        count: 3,
+        dropped: 0.,
+        growth: 0.25,
+    };
+    let plant = grow(&recipe).unwrap();
+    let scales: Vec<_> = plant.leaves.iter().map(|level| level.scale).collect();
+    assert_eq!(scales, [1., 1.25, 1.5]);
+    let count = |level: usize| plant.leaves[level].leaves.len();
+    assert!((20..40).contains(&count(1)) && count(2) < count(1));
+    let highest = |level: usize| {
+        let leaves = plant.leaves[level].leaves.iter();
+        leaves.fold(0f32, |most, leaf| most.max(leaf.position[1]))
+    };
+    // Half of a height of 0.125 feet times one half, from the top of the card.
+    assert!(highest(1) < highest(0) + 0.0096);
+
+    recipe.leaf_details.dropped = 1.;
+    let plant = grow(&recipe).unwrap();
+    assert_eq!(plant.leaves.len(), 2);
+    assert!(plant.leaves[1].leaves.is_empty());
+}
+
+#[test]
+fn a_plant_of_no_finite_size_is_an_error_even_without_shoots() {
+    let mut recipe = plant();
+    recipe.frond_rule.enabled = true;
+    recipe.frond_rule.first_level = 0;
+    recipe.frond_rule.outcomes = [Growth::None; 2];
+    assert!(grow(&recipe).unwrap().branches.all.is_empty());
+    recipe.size = [f32::MAX, f32::MAX];
+    assert!(grow(&recipe).is_err());
+}
+
+#[test]
+fn leaves_use_the_budget_of_the_plant() {
+    let mut recipe = bush();
+    recipe.levels[0].frequency = 1000.;
+    recipe.leaf_rule.crowding = Crowding::Plant;
+    assert!(grow_within(&recipe, 80_000).is_ok());
+    assert!(grow_within(&recipe, 50_000).is_err());
+    recipe.leaf_rule.crowding = Crowding::Free;
+    recipe.leaf_rule.spacing = 1.;
+    assert!(grow_within(&recipe, 50_000).is_ok());
+    recipe.leaf_details = LeafDetails {
+        count: u32::MAX,
+        dropped: 0.,
+        growth: 0.,
+    };
+    assert!(grow_within(&recipe, 50_000).is_err());
 }
 
 proptest! {
@@ -365,7 +553,28 @@ proptest! {
             level.density = flat(noise, 0.);
             level.snap = snaps.then_some(Snap { chance: 1., angle: 0., limit: 2 });
         }
+        recipe.leaves = vec![leaf(false), leaf(true)];
+        for leaf in &mut recipe.leaves {
+            leaf.size = [size, spread, 0.];
+            leaf.origin = [radius, start, 0.];
+            leaf.variance = noise;
+        }
+        recipe.leaf_rule = LeafRule {
+            flowers: (threshold, 0.5),
+            flower_ancestor: words[0],
+            spacing: noise,
+            crowding: Crowding::Plant,
+            dimming: Some(depth),
+            light_ancestor: words[1],
+            bend: None,
+        };
+        recipe.leaf_details = LeafDetails { count: words[5], dropped: 0.5, growth: exponent };
         if let Ok(plant) = grow_within(&recipe, 100_000) {
+            prop_assert!(plant.size.is_finite());
+            for leaf in plant.leaves.iter().flat_map(|level| &level.leaves) {
+                let numbers = leaf.axes.iter().chain([&leaf.position, &leaf.color]).flatten();
+                prop_assert!(numbers.into_iter().all(|side| side.is_finite()));
+            }
             let shoots = plant.branches.all.iter().chain(&plant.fronds.all);
             for ring in shoots.flat_map(|shoot| &shoot.rings) {
                 prop_assert!(ring.surface.iter().chain([&ring.center]).flatten().all(|side| side.is_finite()));

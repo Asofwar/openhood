@@ -60,11 +60,12 @@ impl Sampled {
     }
 
     fn height(&self, at: f32) -> f32 {
-        let place = at.clamp(0., 1.) * (SAMPLES - 1) as f32;
-        let index = place as usize;
+        const LAST: f32 = (SAMPLES - 1) as f32;
+        let at = at.clamp(0., 1.);
+        let index = (at * LAST) as usize;
         let from = self.heights[index];
         match self.heights.get(index + 1) {
-            Some(to) => from + (to - from) * (place - index as f32),
+            Some(to) => from + (to - from) * ((at - index as f32 * LAST.recip()) * LAST),
             None => from,
         }
     }
@@ -79,7 +80,13 @@ impl Sampled {
 
     /// Value with a random deviation.
     pub(super) fn varied(&self, at: f32, random: &mut Random) -> f32 {
-        self.at(at) + random.between(-self.variance, self.variance)
+        self.varied_part(at, 1., random)
+    }
+
+    /// The same value times `whole`. Only the product is rounded.
+    pub(super) fn varied_part(&self, at: f32, whole: f32, random: &mut Random) -> f32 {
+        let deviation = random.between_exact(-self.variance, self.variance);
+        ((f64::from(self.at(at)) + deviation) * f64::from(whole)) as f32
     }
 
     /// Value with a random deviation that follows the curve.
@@ -139,8 +146,8 @@ fn heights(points: &[ControlPoint]) -> Vec<f32> {
 /// Offset from a control point to its handle.
 fn handle(point: ControlPoint) -> [f32; 2] {
     let [x, y] = point.tangent;
-    let length = x.hypot(y);
-    [x, y].map(|side| ratio(side, length, 0.) * point.reach)
+    let per_length = ratio(1., (x * x + y * y).sqrt(), 0.);
+    [x, y].map(|side| side * per_length * point.reach)
 }
 
 /// Repeated interpolation keeps a flat curve exactly flat. Some rules compare a

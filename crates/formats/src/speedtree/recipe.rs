@@ -32,6 +32,12 @@ pub struct Recipe {
     pub roots: Roots,
     /// Leaf kinds.
     pub leaves: Vec<Leaf>,
+    /// Shapes of the kinds that are not flat cards.
+    pub leaf_meshes: Vec<LeafMesh>,
+    /// How leaves are placed and lit.
+    pub leaf_rule: LeafRule,
+    /// Levels of detail of the leaves.
+    pub leaf_details: LeafDetails,
     /// Frond kinds.
     pub fronds: Vec<Frond>,
     /// Which shoots become fronds.
@@ -227,6 +233,81 @@ pub struct Leaf {
     pub size: [f32; 3],
     /// Color multiplier.
     pub color: [f32; 3],
+    /// Whether [`LeafRule::flowers`] decides where this kind grows.
+    pub flower: bool,
+    /// Largest random deviation of the color. The same number mixes the
+    /// direction of the leaf into the direction of the light.
+    pub variance: f32,
+    /// Index of the shape in [`Recipe::leaf_meshes`]. Without it the kind is a
+    /// card that faces the camera.
+    pub mesh: Option<usize>,
+    /// How far a shape turns upwards, from 0 to 1.
+    pub upright: f32,
+    /// Largest random turn of a shape around its own direction, in degrees.
+    pub twist: f32,
+}
+
+/// Shape of a leaf, a size of 1 is the longer side of its kind.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LeafMesh {
+    /// Corners.
+    pub vertices: Vec<LeafVertex>,
+    /// Corners of the triangles.
+    pub indices: Vec<u32>,
+}
+
+/// Corner of a [`LeafMesh`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LeafVertex {
+    /// Position.
+    pub position: [f32; 3],
+    /// Direction of the surface.
+    pub normal: [f32; 3],
+    /// Place on the texture.
+    pub uv: [f32; 2],
+}
+
+/// Rules for all leaves of a plant.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LeafRule {
+    /// Where flowers grow and with which chance. A negative place exchanges the
+    /// two sides.
+    pub flowers: (f32, f32),
+    /// How many shoots up that place is taken from. 0 is the leaf itself.
+    pub flower_ancestor: u32,
+    /// Smallest distance to other leaves as a share of the longer side.
+    pub spacing: f32,
+    /// Leaves that keep the distance.
+    pub crowding: Crowding,
+    /// How much darker the leaves near the base are.
+    pub dimming: Option<f32>,
+    /// Shoot whose start the light comes from, 0 stands for the direction of
+    /// the branch itself.
+    pub light_ancestor: u32,
+    /// Bend of the light over a card, in degrees.
+    pub bend: Option<f32>,
+}
+
+/// Leaves that must not grow into each other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Crowding {
+    /// None.
+    Free,
+    /// Those of one branch.
+    Branch,
+    /// Those of the whole plant.
+    Plant,
+}
+
+/// Levels of detail of the leaves. Each one joins pairs of the one before it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LeafDetails {
+    /// Number of levels of detail.
+    pub count: u32,
+    /// Share of the pairs that disappears.
+    pub dropped: f32,
+    /// Growth of the cards at each further level.
+    pub growth: f32,
 }
 
 /// One frond kind.
@@ -234,6 +315,10 @@ pub struct Leaf {
 pub struct Frond {
     /// Texture path as written by the authoring tool.
     pub texture: String,
+    /// Width as a share of the length, in two factors.
+    pub width: [f32; 2],
+    /// Smallest and largest roll around the shoot, in degrees.
+    pub roll: [f32; 2],
 }
 
 /// Bezier spline with an output range.
@@ -272,6 +357,7 @@ pub fn recipe(spt: &[u8]) -> Result<Recipe, Error> {
         return Err(Error::Invalid("SPT branch level count"));
     }
     let leaves = plant.count(1006)?;
+    let leaf_meshes = plant.leaf_meshes()?;
     let number = |tag, default| plant.later(tag, default, |values, tag| values.number(tag, 0));
     let word = |tag, default| plant.later(tag, default, |values, tag| values.word(tag, 0));
     let flag = |tag| plant.later(tag, false, |values, tag| values.flag(tag, 0));
@@ -297,13 +383,50 @@ pub fn recipe(spt: &[u8]) -> Result<Recipe, Error> {
                     origin: plant.vector(4004, index)?,
                     size: plant.vector(4005, index)?,
                     color: plant.vector(4001, index)?,
+                    flower: plant.flag(4000, index)?,
+                    variance: plant.number(4002, index)?,
+                    mesh: plant
+                        .later(72_001, false, |values, tag| values.flag(tag, index))?
+                        .then(|| {
+                            let mesh = plant.word(72_003, index)? as usize;
+                            (mesh < leaf_meshes.len())
+                                .then_some(mesh)
+                                .ok_or(Error::Reference("SPT leaf mesh"))
+                        })
+                        .transpose()?,
+                    upright: plant.later(72_005, 0., |values, tag| values.number(tag, index))?,
+                    twist: plant.later(72_006, 0., |values, tag| values.number(tag, index))?,
                 })
             })
             .collect::<Result<_, Error>>()?,
+        leaf_meshes,
+        leaf_rule: LeafRule {
+            flowers: (plant.number(3000, 0)?, plant.number(3002, 0)?),
+            flower_ancestor: plant.word(3001, 0)?,
+            spacing: plant.number(3007, 0)?,
+            crowding: match plant.word(3008, 0)? {
+                1 => Crowding::Branch,
+                2 => Crowding::Plant,
+                _ => Crowding::Free,
+            },
+            dimming: plant
+                .flag(3009, 0)?
+                .then(|| plant.number(3010, 0))
+                .transpose()?,
+            light_ancestor: word(28_004, plant.word(3001, 0)?)?,
+            bend: flag(28_002)?.then(|| number(28_003, 30.)).transpose()?,
+        },
+        leaf_details: LeafDetails {
+            count: word(9011, 1)?,
+            dropped: number(9010, 0.)?,
+            growth: number(9009, 0.)?,
+        },
         fronds: (0..plant.len(14_002))
             .map(|index| {
                 Ok(Frond {
                     texture: plant.text(14_002, index)?.to_owned(),
+                    width: [plant.number(14_003, index)?, plant.number(14_004, index)?],
+                    roll: [plant.number(14_005, index)?, plant.number(14_006, index)?],
                 })
             })
             .collect::<Result<_, Error>>()?,
@@ -441,10 +564,41 @@ impl Curve {
     }
 }
 
+/// Reads a number of a curve and rounds it after every digit, as the original
+/// does. The last bit can differ from the nearest `f32`, and a shoot that stands
+/// exactly between two segments of its parent depends on that bit.
 fn curve_number(word: Option<&str>) -> Result<f32, Error> {
-    word.and_then(|word| word.parse::<f32>().ok())
-        .filter(|number| number.is_finite())
-        .ok_or(Error::Invalid("SPT curve number"))
+    let word = word
+        .filter(|word| word.parse().is_ok_and(f32::is_finite))
+        .ok_or(Error::Invalid("SPT curve number"))?;
+    let (digits, exponent) = word.split_once(['e', 'E']).unwrap_or((word, "0"));
+    let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
+    let values = |part: &str| {
+        let digits = part.bytes().filter(u8::is_ascii_digit);
+        digits
+            .map(|digit| f32::from(digit - b'0'))
+            .collect::<Vec<_>>()
+    };
+    let whole = values(whole)
+        .into_iter()
+        .fold(0., |number, digit| number * 10. + digit);
+    let mut place = 0.1;
+    let mut number: f32 = values(fraction).into_iter().fold(whole, |number, digit| {
+        let sum = number + digit * place;
+        place *= 0.1;
+        sum
+    });
+    let exponent: i32 = exponent
+        .parse()
+        .map_err(|_| Error::Invalid("SPT curve number"))?;
+    if exponent != 0 {
+        number = (10f64.powi(exponent) * f64::from(number)) as f32;
+    }
+    Ok(if word.starts_with('-') {
+        -number
+    } else {
+        number
+    })
 }
 
 /// Payloads by tag, in stored order. A tag that belongs to a branch level or a
@@ -514,6 +668,33 @@ impl<'a> Values<'a> {
         }
     }
 
+    /// Shapes of the leaves. The corners of all of them follow each other.
+    fn leaf_meshes(&self) -> Result<Vec<LeafMesh>, Error> {
+        let (mut vertex, mut index) = (0usize, 0usize);
+        let mut meshes = Vec::new();
+        for mesh in 0..self.len(71_004) {
+            let vertices = (vertex..vertex.saturating_add(self.word(71_004, mesh)? as usize))
+                .map(|at| {
+                    Ok(LeafVertex {
+                        position: self.vector(71_006, at)?,
+                        normal: self.vector(71_007, at)?,
+                        uv: self.vector(71_010, at)?,
+                    })
+                })
+                .collect::<Result<Vec<_>, Error>>()?;
+            let indices = (index..index.saturating_add(self.word(71_012, mesh)? as usize))
+                .map(|at| self.word(71_013, at))
+                .collect::<Result<Vec<_>, Error>>()?;
+            if indices.iter().any(|&at| at as usize >= vertices.len()) {
+                return Err(Error::Reference("SPT leaf corner"));
+            }
+            vertex += vertices.len();
+            index += indices.len();
+            meshes.push(LeafMesh { vertices, indices });
+        }
+        Ok(meshes)
+    }
+
     /// `tags` hold the count, the nearest and farthest share, the random part
     /// and the width of the large shoots.
     fn details(&self, tags: [u32; 5]) -> Result<Details, Error> {
@@ -526,9 +707,9 @@ impl<'a> Values<'a> {
         })
     }
 
-    fn vector(&self, tag: u32, index: usize) -> Result<[f32; 3], Error> {
+    fn vector<const N: usize>(&self, tag: u32, index: usize) -> Result<[f32; N], Error> {
         let mut reader = Reader::new(self.bytes(tag, index)?, "SPT vector");
-        let mut vector = [0.; 3];
+        let mut vector = [0.; N];
         for number in &mut vector {
             *number = f32::from_bits(reader.word()?);
         }
@@ -843,7 +1024,42 @@ mod tests {
         text(&mut data, 4003, "leaf.tga");
         vector(&mut data, 4004, [0.5, 0.25, 0.]);
         vector(&mut data, 4005, [0.12, 0.1, 0.]);
+        flag(&mut data, 4000, false);
+        number(&mut data, 4002, 0.3);
+        number(&mut data, 3000, -0.4);
+        word(&mut data, 3001, 1);
+        number(&mut data, 3002, 0.8);
+        number(&mut data, 3007, 0.5);
+        word(&mut data, 3008, 2);
+        flag(&mut data, 3009, true);
+        number(&mut data, 3010, 0.15);
+        flag(&mut data, 28_002, true);
+        number(&mut data, 28_003, 40.);
+        word(&mut data, 28_004, 0);
+        for corners in [3, 4] {
+            word(&mut data, 71_004, corners);
+            for corner in 0..corners {
+                vector(&mut data, 71_006, [corner as f32, 0., 1.]);
+                vector(&mut data, 71_007, [0., 0., 1.]);
+                mark(&mut data, 71_010);
+                data.extend([0.5f32, 0.25].into_iter().flat_map(f32::to_le_bytes));
+            }
+            word(&mut data, 71_012, 3);
+            for corner in [0, 1, corners - 1] {
+                word(&mut data, 71_013, corner);
+            }
+        }
+        flag(&mut data, 72_001, true);
+        word(&mut data, 72_003, 1);
+        number(&mut data, 72_005, 0.75);
+        number(&mut data, 72_006, -60.);
+        word(&mut data, 9011, 2);
+        number(&mut data, 9010, 0.2);
+        number(&mut data, 9009, 0.4);
         text(&mut data, 14_002, "frond.tga");
+        for (tag, value) in [(14_003, 1.), (14_004, 1.2), (14_005, 185.), (14_006, 149.)] {
+            number(&mut data, tag, value);
+        }
         details(&mut data, 3);
         details(&mut data, 0);
         word(&mut data, 16_013, 77);
@@ -895,6 +1111,20 @@ mod tests {
         assert_eq!(recipe.size, [60., 10.]);
         assert_eq!(recipe.bark, "C:\\art\\bark.tga");
         assert_eq!(recipe.leaves[0].size, [0.12, 0.1, 0.]);
+        assert_eq!(
+            (recipe.leaves[0].mesh, recipe.leaves[0].twist),
+            (Some(1), -60.)
+        );
+        let shapes = recipe.leaf_meshes.iter();
+        assert_eq!(
+            shapes
+                .map(|mesh| (mesh.vertices.len(), mesh.indices[2]))
+                .collect::<Vec<_>>(),
+            [(3, 2), (4, 3)]
+        );
+        assert_eq!(recipe.leaf_rule.flowers, (-0.4, 0.8));
+        assert_eq!(recipe.leaf_rule.crowding, Crowding::Plant);
+        assert_eq!(recipe.leaf_details.count, 2);
         assert_eq!(recipe.fronds[0].texture, "frond.tga");
         let trunk = &recipe.levels[0];
         assert_eq!((trunk.children, trunk.frequency), ([0.25, 0.75], 40.));
@@ -918,7 +1148,8 @@ mod tests {
             Curve::parse(CURVE).unwrap(),
             Curve {
                 range: [0.2, 0.8],
-                variance: 0.05,
+                // Rounded after every digit.
+                variance: 0.050_000_004,
                 points: vec![
                     ControlPoint {
                         at: [0., 1.],
@@ -942,6 +1173,22 @@ mod tests {
             CURVE.replace('}', ""),
         ] {
             assert!(Curve::parse(&broken).is_err(), "{broken}");
+        }
+    }
+
+    #[test]
+    fn a_curve_number_is_rounded_after_every_digit() {
+        let number = |word| curve_number(Some(word)).unwrap();
+        assert_eq!(
+            [number("12"), number("-0.5"), number("+3.25")],
+            [12., -0.5, 3.25]
+        );
+        assert_eq!([number("5e2"), number("-25E-1")], [500., -2.5]);
+        // The nearest `f32` is one step away.
+        assert_ne!(number("0.941501"), 0.941_501);
+        assert!((number("0.941501") - 0.941_501).abs() < 1e-7);
+        for broken in ["", ".", "x", "1e", "inf", "NaN", "1e99"] {
+            assert!(curve_number(Some(broken)).is_err(), "{broken}");
         }
     }
 
@@ -973,7 +1220,7 @@ mod tests {
             };
             reader.take(size).unwrap();
             let length = start.len() - reader.remaining().len();
-            if matches!(tag / 1000, 25 | 26 | 27 | 29 | 74) {
+            if matches!(tag / 1000, 25..=29 | 71 | 72 | 74) {
                 skipped += 1;
             } else {
                 data.extend(&start[..length]);
@@ -986,6 +1233,11 @@ mod tests {
         assert_eq!(
             (rule.threshold, rule.ancestor, rule.segments),
             (0., 0, None)
+        );
+        assert_eq!((old.leaves[0].mesh, old.leaf_meshes.len()), (None, 0));
+        assert_eq!(
+            (old.leaf_rule.bend, old.leaf_rule.light_ancestor),
+            (None, 1)
         );
         assert_eq!((old.floor, old.first_drawn_level, old.turn), (None, 0, 0.));
         for level in old.levels.iter().chain([&old.roots.level]) {

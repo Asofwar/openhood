@@ -25,14 +25,30 @@ impl Random {
 
     fn step(&mut self) -> f64 {
         self.state = self.state * 16_807 % 0x7fff_ffff;
-        self.state as f64 * 4.656_612_875e-10
+        self.state as f64 / (1u64 << 31) as f64
+    }
+
+    fn share(&mut self) -> f64 {
+        let index = ((self.step() * 128.) as usize).min(127);
+        let next = self.step() as f32;
+        std::mem::replace(&mut self.shuffled[index], next).into()
     }
 
     pub(super) fn between(&mut self, from: f32, to: f32) -> f32 {
-        let index = ((self.step() * 128.) as usize).min(127);
-        let next = self.step() as f32;
-        let share = std::mem::replace(&mut self.shuffled[index], next);
-        from + (to - from) * share
+        self.between_exact(from, to) as f32
+    }
+
+    /// The same number before it is rounded.
+    pub(super) fn between_exact(&mut self, from: f32, to: f32) -> f64 {
+        let [from, to] = [from, to].map(f64::from);
+        from + (to - from) * self.share()
+    }
+
+    /// Chooses one of `count` things by the remainder of a whole number below
+    /// `numbers`. That number must not be rounded to `f32` first: its last digit
+    /// decides.
+    pub(super) fn choice(&mut self, numbers: f64, count: usize) -> usize {
+        (self.share() * numbers) as usize % count
     }
 }
 
@@ -87,6 +103,19 @@ mod tests {
             random.step();
         }
         assert_eq!(random.state, 1_043_618_065);
+    }
+
+    #[test]
+    fn a_choice_uses_the_number_before_it_is_rounded() {
+        // Close to a whole number the nearest `f32` can be on its other side.
+        let mut random = Random::new(3);
+        let mut rounded = Random::new(3);
+        let mut crossed = 0;
+        for _ in 0..1000 {
+            let exact = random.choice(1e6, 1_000_000);
+            crossed += usize::from(exact != rounded.between(0., 1e6) as usize);
+        }
+        assert!((1..100).contains(&crossed), "{crossed}");
     }
 
     #[test]
