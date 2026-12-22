@@ -13,7 +13,7 @@ use oh_formats::{casp, objd, sim_presets, types};
 use oh_world::native_objects::NativeObjects;
 
 use super::{lot_queries::with_world, puddles, rooms, snow, sound_objects, Reader, READERS};
-use crate::{rain_puddles::Part, route_plan::Unsupported};
+use crate::rain_puddles::Part;
 
 /// Modifiers that name the ground and the footwear.
 pub(super) const FLOOR: u32 = 0xa9c9_e4eb;
@@ -82,14 +82,25 @@ pub(super) fn floor(owner: u64) -> Result<String> {
         .lock()
         .map_err(|_| anyhow!("saved reader lock poisoned"))?;
     let reader = readers.active.as_mut().context("missing reader")?;
-    let (bare, rug) = under(reader, package, position)?;
+    let Ground { bare, rugs } = under(reader, package, position)?;
     drop(readers);
-    if let Some(rug) = rug {
-        return Ok(sound_objects::covering(rug).unwrap_or(bare));
+    let rain = || puddles::lies_at(position).ok().context("rain puddles");
+    word(&rugs, sound_objects::covering, rain, bare)
+}
+
+/// The first rug with a word names the step. Rain comes next, before any
+/// floor or road.
+fn word(
+    rugs: &[u64],
+    covering: impl Fn(u64) -> Option<String>,
+    rain: impl FnOnce() -> Result<bool>,
+    bare: Result<String>,
+) -> Result<String> {
+    match rugs.iter().find_map(|&rug| covering(rug)) {
+        Some(word) => Ok(word),
+        None if rain()? => Ok(PUDDLE.into()),
+        None => bare,
     }
-    // Rain comes before any floor or road, but a rug hides its puddle.
-    let rain = puddles::lies_at(position).ok().context("rain puddles")?;
-    Ok(if rain { PUDDLE.into() } else { bare })
 }
 
 /// The answer about `owner`, or `None` with one line in the log for each
@@ -121,6 +132,14 @@ pub(super) struct Rugs {
 }
 
 impl Rugs {
+    #[cfg(test)]
+    pub(super) fn known(guids: Vec<u64>) -> Self {
+        Self {
+            guids,
+            ..Self::default()
+        }
+    }
+
     /// Looks at the new objects. A product that cannot be read is no rug;
     /// the last such error is returned.
     fn update(&mut self, world: &NativeObjects) -> Result<()> {
@@ -154,6 +173,29 @@ fn covers_floor(key: Tgi) -> Result<bool> {
     Ok(routing.is_some_and(|routing| routing.covers_floor()))
 }
 
+fn update_rugs(reader: &mut Reader) {
+    if let Err(error) = reader.rugs.update(&reader.world) {
+        let check = format!("{error:#}");
+        if super::is_new_clip_failure(reader, &check, "rug") {
+            eprintln!("STEP_SOUND_UNRESOLVED what=rug check={check}");
+        }
+    }
+}
+
+/// Reads what the first step would read, while the world loads: the products
+/// of all objects and the lots. A step reads what is still missing.
+pub(crate) fn prepare() {
+    let Ok(Some(package)) = crate::save_resource_scope::active_package() else {
+        return;
+    };
+    let mut readers = READERS.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(reader) = readers.active.as_mut() {
+        update_rugs(reader);
+        // Fills the cache that all lot queries share.
+        let _ = with_world(reader, Some(&package), |_| Ok(()));
+    }
+}
+
 /// What one look at a lot tells of the floor under a point.
 struct Place {
     lot: u64,
@@ -161,18 +203,25 @@ struct Place {
     layer: Option<u32>,
     finish: u16,
     wet: bool,
-    rug: Result<Option<u64>, Unsupported>,
+    /// The rugs on the tile, and the rugs that cannot be placed.
+    rugs: [Vec<u64>; 2],
 }
 
-/// The floor without a rug, and the rug.
+/// What lies under a point.
+pub(in crate::saved_native_reader) struct Ground {
+    /// The word of the floor without its rugs.
+    pub bare: Result<String>,
+    pub rugs: Vec<u64>,
+}
+
 pub(in crate::saved_native_reader) fn under(
     reader: &mut Reader,
     package: &Package,
     position: [f32; 3],
-) -> Result<(String, Option<u64>)> {
+) -> Result<Ground> {
     let [x, _, z] = position;
-    let mut rugs = std::mem::take(&mut reader.rugs);
-    let updated = rugs.update(&reader.world);
+    update_rugs(reader);
+    let rugs = &reader.rugs;
     let place = with_world(reader, Some(package), |world| {
         let Some(lot) = world.lot_containing(x, z)? else {
             return Ok(None);
@@ -194,50 +243,49 @@ pub(in crate::saved_native_reader) fn under(
                 None => 0,
             },
             wet: lot.wet_floor(local, level)?,
-            rug: world.first_placed(lot.id, &tile, level, &rugs.guids),
+            rugs: world.placed_among(lot.id, &tile, level, &rugs.guids)?,
         }))
     });
-    reader.rugs = rugs;
-    if let Err(error) = updated {
-        let check = format!("{error:#}");
-        if super::is_new_clip_failure(reader, &check, "rug") {
-            eprintln!("STEP_SOUND_UNRESOLVED what=rug check={check}");
-        }
-    }
-    let Some(place) = place.ok().context("invalid floor geometry")? else {
-        let roads = reader.routing.as_ref().and_then(|r| r.roads.as_ref());
-        if roads.is_some_and(|r| r.on_road([x, z]) || r.on_sidewalk([x, z], true)) {
-            return Ok((PAVED.into(), None));
-        }
-        let index = rooms::terrain_surface::ground(reader, package, [x, z])?;
-        return Ok((ground_word(index).into(), None));
+    let Some(mut place) = place.ok().context("invalid floor geometry")? else {
+        let bare = off_lot(reader, package, [x, z]);
+        return Ok(Ground { bare, rugs: vec![] });
     };
-    let Place { lot, part, .. } = place;
-    match place.rug {
-        Ok(Some(rug)) => return Ok((DEFAULT_FLOOR.into(), Some(rug))),
-        Ok(None) => {}
-        // A rug that cannot be placed leaves the floor bare.
-        Err(_) => {
-            let place = format!("lot={lot:016X} level={}", part.level);
-            if super::is_new_clip_failure(reader, &place, "rug") {
-                eprintln!("STEP_SOUND_UNRESOLVED what=rug {place} check=placement");
-            }
+    let [rugs, unknown] = std::mem::take(&mut place.rugs);
+    for rug in unknown {
+        // It leaves the floor bare.
+        let name = format!("rug {rug:016X}");
+        if super::is_new_clip_failure(reader, "placement", &name) {
+            eprintln!("STEP_SOUND_UNRESOLVED what=rug rug={rug:016X} check=placement");
         }
     }
+    let bare = bare(reader, package, &place);
+    Ok(Ground { bare, rugs })
+}
+
+fn off_lot(reader: &mut Reader, package: &Package, point: [f32; 2]) -> Result<String> {
+    let roads = reader.routing.as_ref().and_then(|r| r.roads.as_ref());
+    if roads.is_some_and(|r| r.on_road(point) || r.on_sidewalk(point, true)) {
+        return Ok(PAVED.into());
+    }
+    let index = rooms::terrain_surface::ground(reader, package, point)?;
+    Ok(ground_word(index).into())
+}
+
+fn bare(reader: &mut Reader, package: &Package, place: &Place) -> Result<String> {
+    let &Place { lot, part, .. } = place;
     if place.wet || rooms::terrain_surface::has_puddle(reader, package, lot, part)? {
-        return Ok((PUDDLE.into(), None));
+        return Ok(PUDDLE.into());
     }
     let (layer, finish) = (place.layer, place.finish);
     let name = rooms::terrain_surface::finish_name(reader, package, lot, part, layer, finish)?;
-    let word = match name {
+    Ok(match name {
         Some(material) if material.is_empty() => DEFAULT_FLOOR.into(),
         Some(material) => material,
         None => {
             let index = rooms::terrain_surface::lot_ground(reader, package, lot, part)?;
             ground_word(index).into()
         }
-    };
-    Ok((word, None))
+    })
 }
 
 /// What the modifiers ask of an outfit.

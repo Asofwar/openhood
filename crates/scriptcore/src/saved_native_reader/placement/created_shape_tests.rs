@@ -181,6 +181,25 @@ fn an_object_put_down_in_play_closes_its_cells() {
 }
 
 #[test]
+fn a_rug_that_cannot_be_placed_does_not_hide_the_next_one() {
+    use crate::saved_native_reader::footsteps::{self, Rugs};
+    with_floor(|package| {
+        // Placement tests take these areas.
+        let [lost, rug] = [created(vec![area(5, 0)]), created(vec![area(5, 0)])];
+        set_object_position(lost, HERE);
+        set_object_position(rug, HERE);
+        let mut readers = READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        reader.rugs = Rugs::known(vec![lost, rug]);
+        let mut rugs = || footsteps::under(reader, package, HERE).unwrap().rugs;
+        assert_eq!(rugs(), [lost, rug]);
+        reader.footprints.insert(lost, ObjectFootprint::Unavailable);
+        let rugs = footsteps::under(reader, package, HERE).unwrap().rugs;
+        assert_eq!(rugs, [rug]);
+    });
+}
+
+#[test]
 fn a_hidden_or_disabled_or_destroyed_object_frees_its_cells() {
     with_floor(|package| {
         let object = created(vec![area(6, 0)]);

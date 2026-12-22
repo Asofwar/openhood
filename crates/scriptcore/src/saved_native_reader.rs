@@ -476,7 +476,7 @@ pub(crate) mod display_level;
 #[cfg(native_stubs)]
 pub(crate) mod footprints;
 #[cfg(native_stubs)]
-mod footsteps;
+pub(crate) mod footsteps;
 #[cfg(any(native_stubs, test))]
 mod line_of_sight;
 pub(crate) mod location_events;

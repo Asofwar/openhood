@@ -10,7 +10,7 @@ use super::{features, finishes::Palette, surface, Lot, Reader, READERS};
 use crate::{
     rain_puddles::Part,
     route_search::{height::terrain::surface::brush_surface, radial::RadialWorld},
-    saved_native_reader::{lot_queries::with_world, record_unimplemented},
+    saved_native_reader::{lot_queries::with_world, record_unimplemented, sound_objects},
 };
 
 mod paint;
@@ -241,10 +241,13 @@ pub(in crate::saved_native_reader) fn finish_name(
 ) -> Result<Option<String>> {
     let sector = part.sector.trailing_zeros() as usize;
     let swapped =
-        layer.and_then(|layer| crate::design::swap::floor_product(id, layer, part.tile, sector));
-    if let Some(product) = swapped {
+        layer.and_then(|layer| crate::design::swap::floor_finish(id, layer, part.tile, sector));
+    if let Some((product, pattern)) = swapped {
         if product.type_id == 0 {
             return Ok(None);
+        }
+        if let Some(name) = pattern.and_then(sound_objects::pattern) {
+            return Ok(Some(name));
         }
         let entry = super::finishes::catalog(&Lot::read(package, id)?, product)?;
         return Ok(Some(entry.map(|p| p.material).unwrap_or_default()));

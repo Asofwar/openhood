@@ -70,6 +70,18 @@ fn only_a_saddled_horse_creaks_and_only_a_pet_with_a_collar_rings() {
 }
 
 #[test]
+fn a_rug_without_a_word_leaves_the_step_to_the_next_rug_and_then_to_the_floor() {
+    let step = |rugs: &[u64], rain| {
+        let covering = |rug| (rug == 5).then(|| "cloth".to_owned());
+        word(rugs, covering, || Ok(rain), Ok("wood".into())).unwrap()
+    };
+    assert_eq!(step(&[4, 5], true), "cloth");
+    assert_eq!(step(&[4], true), "puddle");
+    assert_eq!(step(&[4], false), "wood");
+    assert_eq!(step(&[], false), "wood");
+}
+
+#[test]
 fn every_ground_material_has_a_word() {
     let expected = [
         ("generic", vec![0, 11, 16, 30, 40, u32::MAX]),
@@ -161,6 +173,12 @@ fn installed_steps_of_a_saved_world() -> Result<()> {
     let footprints = footprints.filter_map(|o| Some((o.guid, o.footprint.clone()?)));
     reader.set_footprints(footprints.collect())?;
 
+    let clock = Instant::now();
+    prepare();
+    eprintln!("R125 prepared in {:?}", clock.elapsed());
+    let looked_at = READERS.lock().unwrap().active.as_ref().unwrap().rugs.next;
+    assert_ne!(looked_at, 0);
+
     let mut worn = BTreeMap::<String, usize>::new();
     let mut outfits = [Duration::ZERO; 2];
     let sims: Vec<_> = saved
@@ -211,10 +229,16 @@ fn installed_steps_of_a_saved_world() -> Result<()> {
                     under(reader, &package, [world_x, y, world_z])
                 };
                 let word = match found {
-                    Ok((bare, rug)) => {
-                        rugged = rug.is_some();
+                    Ok(ground) => {
+                        rugged = !ground.rugs.is_empty();
                         rugs += u32::from(rugged);
-                        rug.and_then(sound_objects::covering).unwrap_or(bare)
+                        let word = word(
+                            &ground.rugs,
+                            sound_objects::covering,
+                            || Ok(false),
+                            ground.bare,
+                        );
+                        word.unwrap_or_else(|error| format!("error {error:#}"))
                     }
                     Err(error) => format!("error {error:#}"),
                 };

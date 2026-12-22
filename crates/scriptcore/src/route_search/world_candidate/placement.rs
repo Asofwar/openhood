@@ -576,33 +576,37 @@ impl SavedSearchWorld<'_> {
         })
     }
 
-    /// The first of `objects` whose placement area reaches into a polygon.
+    /// Those of `objects` whose placement areas reach into a polygon, in
+    /// their order, and those whose areas are not known.
     #[cfg(native_stubs)]
-    pub(crate) fn first_placed(
+    pub(crate) fn placed_among(
         &self,
         lot: u64,
         polygon: &[Point],
         level: i32,
         objects: &[u64],
-    ) -> Result<Option<u64>, Unsupported> {
+    ) -> Result<[Vec<u64>; 2], Unsupported> {
         let limits = bounds(polygon).ok_or(Unsupported)?;
         let reader = self.reader.ok_or(Unsupported)?;
+        let [mut placed, mut unknown] = [vec![], vec![]];
         for &object in objects {
             let handle = self.objects.handle_for_guid(object);
             let Some(state) = handle.and_then(|handle| self.objects.get(handle)) else {
                 continue;
             };
-            let entry = reader.locations.get(&object);
-            if entry.map_or(state.group, |entry| entry.lot) != lot {
+            if standing_lot(reader, state) != Some(lot) {
                 continue;
             }
-            let placed = self.projection(object, level, 5, true)?;
-            let mut areas = placed.areas.iter();
+            let Ok(found) = self.projection(object, level, 5, true) else {
+                unknown.push(object);
+                continue;
+            };
+            let mut areas = found.areas.iter();
             if areas.any(|area| overlap(polygon, limits, &area.points, area.bounds)) {
-                return Ok(Some(object));
+                placed.push(object);
             }
         }
-        Ok(None)
+        Ok([placed, unknown])
     }
 
     /// The early tile test exempts a whole object. Once the facing is known
