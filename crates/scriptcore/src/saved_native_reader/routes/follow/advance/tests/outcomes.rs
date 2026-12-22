@@ -246,6 +246,32 @@ fn a_route_stopped_or_replaced_by_the_off_path_handler_does_not_arrive() {
     assert_eq!((seen, asked.borrow().len()), (vec![15], 1));
 }
 
+#[test]
+fn a_sim_destroyed_by_the_handler_reports_nothing_more() {
+    let destroy = || {
+        let destroyed = crate::saved_native_reader::destroy_saved(SIM).unwrap();
+        assert!(destroyed.is_some());
+    };
+    for beside in [true, false] {
+        let _scene = scene(0.5, if beside { 1002. } else { 1000. });
+        if !beside {
+            horse(false);
+        }
+        READERS
+            .lock()
+            .unwrap()
+            .active
+            .as_mut()
+            .unwrap()
+            .pending_adds_started = true;
+        let asked = listen(false, destroy);
+        assert_eq!(finish(|_, _| ()), [(15, u32::MAX)], "beside={beside}");
+        let asked = asked.borrow();
+        assert_eq!(asked.len(), 1);
+        assert_eq!(matches!(asked[0], Question::OffPath { .. }), beside);
+    }
+}
+
 /// Turn the walker into a horse whose path prescribes a quarter turn.
 fn horse(quarter: bool) -> [f32; 4] {
     let side = std::f32::consts::FRAC_1_SQRT_2;

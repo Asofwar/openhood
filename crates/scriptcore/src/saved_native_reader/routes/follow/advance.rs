@@ -13,7 +13,7 @@ use crate::{
     saved_routes::progress::Notice,
 };
 use oh_world::native_objects::{rotate_vector, NativeTransform};
-use std::io::Write;
+use std::{collections::BTreeMap, io::Write};
 
 #[cfg(test)]
 pub(in crate::saved_native_reader) mod tests;
@@ -332,10 +332,19 @@ fn changes(reader: &mut Reader, guid: u64, seconds: f32) -> Result<Vec<[u32; 2]>
     actor.segments.changes(path, index, simple)
 }
 
-/// Native calls refused so far. A script that met one while it answered took
-/// the refusal for a "no", so its own "no" says nothing about the world.
-fn refused_calls(reader: &Reader) -> usize {
-    reader.unimplemented.values().sum()
+/// Native calls refused so far, by entry. A script that met one while it
+/// answered took the refusal for a "no", so its own "no" says nothing about
+/// the world.
+fn refused_calls(reader: &Reader) -> BTreeMap<&'static str, usize> {
+    reader.unimplemented.clone()
+}
+
+/// The first entry refused since `before` was taken.
+fn refused_since(reader: &Reader, before: &BTreeMap<&'static str, usize>) -> Option<&'static str> {
+    let mut calls = reader.unimplemented.iter();
+    calls
+        .find(|&(entry, count)| before.get(entry) != Some(count))
+        .map(|(&entry, _)| entry)
 }
 
 enum Advanced {
@@ -393,6 +402,15 @@ fn advance(reader: &mut Reader, guid: u64, seconds: f32, time: u64) -> Result<Ad
     let step = motion.step(path, seconds, actor.stop.mode, old.position, old.rotation);
     let p = at("step", step)?;
     if let Some(ask) = motion.question() {
+        if ask == Ask::OffPath && reader.routes.trace.is_some() {
+            let distance = motion
+                .goal(path)
+                .map(|[x, _, z]| (x - old.position[0]).hypot(z - old.position[2]));
+            let _ = writeln!(
+                std::io::stderr(),
+                "ROUTE_OFF_PATH follower={guid:016X} distance={distance:?}"
+            );
+        }
         let question = question(reader, guid, &motion, ask, old.rotation);
         return Ok(Advanced::Asked(ask, at("question", question)?));
     }
@@ -615,7 +633,17 @@ impl Run {
                     let before = self.with(|r| Ok::<_, Failure>(refused_calls(r)))?;
                     let allowed = question.ask();
                     self.with(|reader| {
-                        let allowed = allowed || before != Some(refused_calls(reader));
+                        let refused = before.as_ref().and_then(|b| refused_since(reader, b));
+                        if let Some(entry) = refused.filter(|_| !allowed) {
+                            if reader.routes.trace.is_some() {
+                                let _ = writeln!(
+                                    std::io::stderr(),
+                                    "ROUTE_REFUSAL_IGNORED follower={:016X} ask={ask:?} entry={entry}",
+                                    self.guid
+                                );
+                            }
+                        }
+                        let allowed = allowed || refused.is_some();
                         let actor = reader.routes.followers.get_mut(&self.guid);
                         actor.ok_or(Unsupported)?.motion.reply(ask, allowed);
                         Ok::<_, Failure>(())

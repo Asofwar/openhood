@@ -370,6 +370,9 @@ impl Timeline {
                             self.consult(Ask::OffPath);
                             return Ok(());
                         }
+                        // A path short only by the rear offset is aligned in
+                        // another way first. That is not modelled, so neither
+                        // question is asked there.
                         let direct = self.entry == Entry::Short
                             || self.entry == Entry::Arrival && !request.oriented;
                         if direct && self.guarded(request) && !self.allowed(Ask::Step) {
