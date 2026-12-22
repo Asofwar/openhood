@@ -9,6 +9,7 @@ use oh_vfs::Vfs;
 
 use crate::route_search::planner::job::JobRandom;
 use crate::simulator_table::ObjectTable;
+use oh_assets::cas_defaults::{Defaults, Kind};
 
 use super::{cas_part_record, installed_product_flags, managed_key_bytes, player_vfs};
 
@@ -233,10 +234,10 @@ impl Catalog {
     }
 }
 
-fn defaults() -> Option<&'static super::cas_defaults::Defaults> {
-    static DEFAULTS: OnceLock<super::cas_defaults::Defaults> = OnceLock::new();
+fn defaults() -> Option<&'static Defaults> {
+    static DEFAULTS: OnceLock<Defaults> = OnceLock::new();
     let vfs = player_vfs().ok()?;
-    Some(DEFAULTS.get_or_init(|| super::cas_defaults::Defaults::read(vfs)))
+    Some(DEFAULTS.get_or_init(|| Defaults::read(vfs, Kind::Thumbnails)))
 }
 
 pub(crate) fn thumbnail_cas_part(ages: u32, category: u32, body: u32) -> [u8; 16] {
