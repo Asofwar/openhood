@@ -10,7 +10,7 @@ pub(super) const LOT_BUILD_REACH: f32 = 1.0;
 /// The fields follow the roof mesh, including its overhang.
 pub(super) const ROOF_REACH: f32 = 10.0;
 /// Bounds a Model component starts with.
-pub(super) const INITIAL_MODEL_BOUNDS: [[f32; 3]; 2] = [[-0.5, 0.0, -0.5], [0.5, 1.0, 0.5]];
+pub(crate) const INITIAL_MODEL_BOUNDS: [[f32; 3]; 2] = [[-0.5, 0.0, -0.5], [0.5, 1.0, 0.5]];
 /// Reach of a body OpenHood cannot shape: pets and models without bounds.
 pub(super) const UNSHAPED_REACH: f32 = 50.0;
 /// Distance a body must clear past a query radius to count as out of it,

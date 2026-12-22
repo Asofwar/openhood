@@ -546,6 +546,8 @@ pub(crate) use sight::can_see_object;
 #[cfg(all(native_stubs, test))]
 pub(crate) use sight::sight_answer;
 #[cfg(native_stubs)]
+pub(crate) use sight::INITIAL_MODEL_BOUNDS;
+#[cfg(native_stubs)]
 mod bridge_deck;
 #[cfg(native_stubs)]
 pub(crate) mod music;
