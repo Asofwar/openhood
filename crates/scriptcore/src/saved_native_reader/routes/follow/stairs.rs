@@ -246,9 +246,9 @@ pub(super) fn detach(reader: &mut Reader, id: u64) {
     }
 }
 
-/// A step that cannot be evaluated is refused once for its pass, which stays
-/// queued unchanged and is retried; the portal is not completed. A failed
-/// completion callback is a transport failure and stops the dispatch pass.
+/// A step that cannot be evaluated is counted as a refusal and ends its pass
+/// the way an abandoned climb ends: the Sim is back at the start and the
+/// script gets an unsuccessful completion. A failed completion callback is a transport failure and stops the dispatch pass.
 pub(super) fn advance(seconds: f32) -> bool {
     let mut finished = Vec::new();
     let mut lost = false;
@@ -296,18 +296,16 @@ pub(super) fn advance(seconds: f32) -> bool {
                     continue;
                 }
                 Err(Unsupported) => {
-                    if reader
-                        .routes
-                        .refused
-                        .insert((id, before.run, "stairs-step"))
-                    {
-                        fail(reader, id, "stairs-step");
-                        crate::saved_native_reader::record_unimplemented_in(
-                            reader,
-                            "RouteManager_BeginPortalRouting",
-                        );
-                    }
-                    reader.routes.stairs.insert(id, before);
+                    fail(reader, id, "stairs-step");
+                    crate::saved_native_reader::record_unimplemented_in(
+                        reader,
+                        "RouteManager_BeginPortalRouting",
+                    );
+                    let start = before.portal.poses[0];
+                    lost |= placement::apply(reader, id, start.position, start.rotation)
+                        .unwrap_or(false);
+                    release(reader, id, before.run);
+                    finished.push((before.portal.owner, id, false));
                     continue;
                 }
                 Ok(true) => {}

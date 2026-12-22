@@ -579,7 +579,7 @@ impl Run {
         Ok(())
     }
 
-    /// A failed step leaves the follower queued; its effects so far stay.
+    /// The effects of a step stay when a later stage of it fails.
     fn play(
         &self,
         time: u64,
@@ -659,23 +659,52 @@ impl Run {
             self.report(notice, send)?;
         }
         if progress.finished || progress.stopped {
-            // The stop listener can still target the old body. The arrival
-            // listener runs after detachment and may start a new route.
-            let arrival = self.with(|r| {
-                let event = progress
-                    .finished
-                    .then(|| self.event(r, Notice::Destination))
-                    .transpose();
-                let event = at("arrival", event)?;
-                route_animation::clear_body(r, self.guid);
-                super::detach(r, self.guid);
-                Ok::<_, Failure>(event)
-            })?;
-            if let Some(event) = arrival.flatten() {
-                at(DELIVER, send(event))?;
-            }
+            self.finish(progress.finished, send)?;
         }
         Ok(())
+    }
+
+    /// Take the follower off its route after the stop notice was sent.
+    fn finish(
+        &self,
+        arrived: bool,
+        send: &mut impl FnMut(Event) -> Result<(), Unsupported>,
+    ) -> Result<(), Failure> {
+        // The stop listener can still target the old body. The arrival
+        // listener runs after detachment and may start a new route.
+        let arrival = self.with(|r| {
+            let event = arrived
+                .then(|| self.event(r, Notice::Destination))
+                .transpose();
+            let event = at("arrival", event)?;
+            route_animation::clear_body(r, self.guid);
+            super::detach(r, self.guid);
+            Ok::<_, Failure>(event)
+        })?;
+        if let Some(event) = arrival.flatten() {
+            at(DELIVER, send(event))?;
+        }
+        Ok(())
+    }
+
+    /// End the route of a follower whose step cannot be made.
+    ///
+    /// The Sim stays where it stands and the script gets the failed route of
+    /// the original, or the cancellation it has already asked for. Without
+    /// this the script would wait for the end of the route for ever.
+    fn give_up(
+        &self,
+        send: &mut impl FnMut(Event) -> Result<(), Unsupported>,
+    ) -> Result<(), Failure> {
+        let cancelled = self.with(|r| {
+            let actor = r.routes.followers.get(&self.guid).ok_or(Unsupported)?;
+            Ok::<_, Failure>(actor.stop.mode.is_some())
+        })?;
+        let Some(cancelled) = cancelled else {
+            return Ok(());
+        };
+        self.report(Notice::Stopped(if cancelled { 2 } else { 1 }), send)?;
+        self.finish(!cancelled, send)
     }
 }
 
@@ -760,11 +789,10 @@ fn advance_with(
         let agent = agent
             .map(|guid| format!(" agent={guid:016X}"))
             .unwrap_or_default();
-        // A step that fails before any event of the frame is sent leaves the
-        // follower queued; each stage of a run is refused once and the others
-        // go on. After a send a retry would repeat or lose the script's view,
-        // so such a failure stops the pass as before.
-        let fatal = sent || AFTER_SEND.contains(&stage);
+        // A failed delivery loses the script's view, so it stops the pass. Any
+        // other failure is refused once for each stage of a run and ends the
+        // route; the others go on.
+        let fatal = AFTER_SEND.contains(&stage);
         let Ok(mut readers) = READERS.lock() else {
             return false;
         };
@@ -787,6 +815,18 @@ fn advance_with(
         }
         if fatal {
             return false;
+        }
+        drop(readers);
+        let given_up = run.give_up(&mut |event| {
+            sent = true;
+            send(event)
+        });
+        // Without a route no event can be built: the follower stays queued,
+        // unless a retry would repeat what was already sent.
+        if let Err(Failure { stage, .. }) = given_up {
+            if sent || stage == DELIVER {
+                return false;
+            }
         }
     }
     if let Ok(mut readers) = READERS.lock() {

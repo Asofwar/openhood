@@ -561,6 +561,49 @@ fn destroying_an_object_forgets_its_follower_stairs_and_clock() -> anyhow::Resul
     Ok(())
 }
 
+static ENDED: std::sync::Mutex<Vec<(u64, u8)>> = std::sync::Mutex::new(Vec::new());
+
+extern "system" fn portal_ended(_: u64, actor: u64, success: u8) -> i32 {
+    ENDED.lock().unwrap().push((actor, success));
+    1
+}
+
+#[test]
+fn a_stair_pass_that_cannot_be_stepped_ends_as_a_failed_portal() -> anyhow::Result<()> {
+    use super::super::super::stairs;
+    use crate::saved_native_reader::route_animation::use_test_table;
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let guid = 230;
+    // The Sim has no Animation component, so its first step is refused.
+    let _mount = SavedNativeReader::mount(
+        NativeObjects::from_saved([walker(guid, [1000., 0., 0.])])?,
+        [],
+        vec![],
+        99,
+        vec![],
+        Default::default(),
+        None,
+    )?;
+    use_test_table(Some(LOCOMOTION));
+    stairs::test_traverse(READERS.lock().unwrap().active.as_mut().unwrap(), guid);
+    use_test_table(None);
+    assert_eq!(stairs::oh_stair_callback_v1(Some(portal_ended)), 1);
+    for time in 1..=2 {
+        assert!(advance_with(time, 0.125, &mut |_| Ok(())));
+    }
+    assert_eq!(*ENDED.lock().unwrap(), [(guid, 0)]);
+    let readers = READERS.lock().unwrap();
+    let reader = readers.active.as_ref().unwrap();
+    assert!(reader.routes.stairs.is_empty());
+    assert_eq!(
+        reader.unimplemented.get("RouteManager_BeginPortalRouting"),
+        Some(&1)
+    );
+    Ok(())
+}
+
 #[test]
 fn a_failing_follower_is_refused_once_and_the_others_still_move() -> anyhow::Result<()> {
     let _guard = TEST_WORLD
