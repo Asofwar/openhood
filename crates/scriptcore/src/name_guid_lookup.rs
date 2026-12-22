@@ -10,6 +10,7 @@ pub(super) struct NameGuidLookup(HashMap<u64, u64>);
 impl NameGuidLookup {
     /// The table of the session. After an error in a package of the game there
     /// is none yet, and the next query reads again.
+    #[cfg_attr(not(native_stubs), allow(dead_code))]
     pub(super) fn cached<'a>(cell: &'a OnceLock<Self>, vfs: &oh_vfs::Vfs) -> Option<&'a Self> {
         static NAMED: Once = Once::new();
         if let Some(lookup) = cell.get() {
