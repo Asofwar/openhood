@@ -19,16 +19,18 @@ use crate::{
         height::foundation::sector_mask,
         planner::world_grid::{bounds, overlap},
         world::SavedSearchWorld,
-        world_candidate::Crossing,
+        world_candidate::{Crossing, Skip},
         world_lot::{AreaSector, LotPoint, LotView},
     },
     saved_native_reader::{
         component_queries::on_roof,
         footprints::scripted,
         line_of_sight::{IndexItem, Shape},
+        manager_of_object,
         map_tag::{self, Bounds},
         roof_above::open_sky,
         roofs::points::Pieces,
+        rooms::changes::{placed, Placement},
         sight, sim_shape, Reader,
     },
     special_lot_placement::CatalogPlacement,
@@ -48,10 +50,8 @@ const AIR: u32 = 0x40;
 /// or floor over it, and no door, gate or the like on its tile.
 const OPEN_SKY: u32 = 0x1000;
 const CLEAR_TILE: u32 = 0x2000;
-/// Catalog flags of what a clear tile lacks: a door and a gate, and the
-/// secondary flag of objects that Sims enter.
-const DOORS: u32 = 0x8 | 0x20;
-const ENTERED: u32 = 0x1000;
+/// Catalog flag of an object that cuts a rectangle out of a floor.
+pub(super) const FLOOR_CUT: u32 = 0x200_0000;
 /// Area surface attributes: inside a room, outside rooms.
 const INSIDE: u32 = 1;
 const OUTSIDE: u32 = 2;
@@ -89,6 +89,10 @@ pub(super) struct OwnAreas {
     pub(super) on_roof: bool,
     /// The catalog keeps the subject off platforms.
     pub(super) off_platforms: bool,
+    /// What the subject cuts out of the floor under it.
+    pub(super) floor_cut: Option<objd::FloorCutout>,
+    /// What the other objects of the lot tested last cut out of its floors.
+    pub(super) cuts: RefCell<Option<(u64, Vec<Cut>)>>,
     /// Sides of the subject where the catalog takes no wall, as bits of
     /// [`FREE_SIDES`].
     pub(super) free_sides: u32,
@@ -103,6 +107,59 @@ pub(super) struct OwnAreas {
     pub(super) roofs: RefCell<Option<(u64, Pieces)>>,
     /// Stair flights of the lot that was tested last.
     pub(super) stairs: RefCell<Option<(u64, Rc<[Flight]>)>>,
+}
+
+/// A rectangle cut out of one floor of a lot.
+pub(super) struct Cut {
+    level: i32,
+    corners: [[f32; 2]; 4],
+}
+
+/// The rectangles that the placed objects of a lot, but for `owner`, cut out
+/// of its floors.
+fn cuts(
+    reader: &Reader,
+    world: &SavedSearchWorld<'_>,
+    lot: u64,
+    owner: u64,
+) -> Result<Vec<Cut>, Unsupported> {
+    let mut found = Vec::new();
+    for object in reader.world.iter() {
+        if object.guid == owner
+            || object.location.map_or(true, |at| at.level == i32::MAX)
+            || manager_of_object(reader, object.guid) != Some(lot)
+        {
+            continue;
+        }
+        let Some(key) = object.catalog.filter(|key| key.type_id == types::OBJD) else {
+            continue;
+        };
+        let catalog = world.catalog(object.guid)?;
+        if !catalog.is_some_and(|catalog| catalog.object_flags & FLOOR_CUT != 0) {
+            continue;
+        }
+        let Some(cut) = floor_cut(key)? else {
+            continue;
+        };
+        let place = Placement::read(reader, object.guid).ok_or(Unsupported)?;
+        if let Some(corners) = place.cut(cut) {
+            let level = place.level.wrapping_add(cut.storey);
+            found.push(Cut { level, corners });
+        }
+    }
+    Ok(found)
+}
+
+/// The floor cutout of a catalog object with [`FLOOR_CUT`]. An object with
+/// openings for a wall has none.
+pub(super) fn floor_cut(key: Tgi) -> Result<Option<objd::FloorCutout>, Unsupported> {
+    let data = crate::object_factory::saved_or_catalog(key).ok().flatten();
+    let data = data.ok_or(Unsupported)?;
+    if objd::parse(&data).map_err(|_| Unsupported)?.cutout != Some(objd::Cutout::Floor) {
+        return Ok(None);
+    }
+    let cut = objd::floor_cutout(&data).map_err(|_| Unsupported)?;
+    cut.ok_or(Unsupported).map(Some)
 }
 
 /// Collects the outcome of every check in the original order.
@@ -163,7 +220,7 @@ pub(super) fn surface_passes(
         && !sector.pool_below
         && !sector.outside_ring;
     match mask {
-        ANYWHERE => Some(true),
+        _ if mask & ANYWHERE != 0 => Some(true),
         _ if in_sea && sector.sea => Some(true),
         // No ground at all. Only AllowInSea lets such an object stand.
         0 if !(in_sea && special) => Some(false),
@@ -177,15 +234,15 @@ pub(super) fn surface_passes(
 
 /// Whether the ground bits of an area's surface have established rules.
 pub(super) fn known_surface(mask: u32) -> bool {
+    let ground = mask & !(OPEN_SKY | CLEAR_TILE);
+    // Beside the bit for any ground the other kinds of ground say nothing.
     mask == 0
-        || matches!(
-            mask & !(OPEN_SKY | CLEAR_TILE),
-            TERRAIN..=GROUND | ANYWHERE | AIR
-        )
+        || matches!(ground, TERRAIN..=GROUND | AIR)
+        || (ground & ANYWHERE != 0 && ground < 0x80)
 }
 
-/// Whether a shown door, gate or entered object other than `owner` has a
-/// placement area on the tile.
+/// Whether a shown door, gate or entered object other than `owner` has an
+/// enabled area on the tile.
 fn doors_on(
     reader: &Reader,
     world: &SavedSearchWorld<'_>,
@@ -196,18 +253,13 @@ fn doors_on(
 ) -> Result<bool, Unsupported> {
     let [x, z] = tile.map(|v| v as f32);
     let square = [[x, z], [x + 1., z], [x + 1., z + 1.], [x, z + 1.]];
-    for other in world.lot_placement_ids(lot, &square, level)? {
+    for other in world.doors(lot, &square, level)? {
         let handle = reader.world.handle_for_guid(other);
         let shown = handle
             .and_then(|handle| reader.world.get(handle))
             .is_some_and(|object| object.spatial.query_visible)
             && reader.world.has_visual_state(other);
-        if other == owner || !shown {
-            continue;
-        }
-        if world.catalog(other)?.is_some_and(|catalog| {
-            catalog.object_flags & DOORS != 0 || catalog.secondary_flags & ENTERED != 0
-        }) {
+        if other != owner && shown {
             return Ok(true);
         }
     }
@@ -455,6 +507,9 @@ impl OwnAreas {
         if verdict.fail.is_none() {
             self.free_edges(&mut verdict, world, &test, level)?;
         }
+        if verdict.fail.is_none() {
+            self.floor(&mut verdict, reader, world, lot, &test, level)?;
+        }
         if self.restricted_editor {
             verdict.unknown("whole_build_restriction", || {
                 format!("object={owner:016X} lot={:016X}", test.lot)
@@ -521,6 +576,51 @@ impl OwnAreas {
                     Err(Unsupported) => verdict.unknown("whole_wall", || about("graph")),
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// The floor that the subject cuts out has to be whole: no hole in the
+    /// floor mask and no cut of another object in any sector.
+    fn floor(
+        &self,
+        verdict: &mut Verdict,
+        reader: Option<&Reader>,
+        world: &SavedSearchWorld<'_>,
+        lot: &LotView,
+        test: &PlacementTest<'_>,
+        level: i32,
+    ) -> Result<(), Unsupported> {
+        let Some(cut) = self.floor_cut else {
+            return Ok(());
+        };
+        let about = || {
+            format!(
+                "object={:016X} lot={:016X} level={level} local={:?} angle={}",
+                self.owner, test.lot, test.local, test.angle
+            )
+        };
+        let read = |corners: &[[f32; 2]]| {
+            let sectors = sectors(lot, level, corners).ok_or(Unsupported);
+            answered("whole_floor", sectors, about)
+        };
+        let own = read(&cut.corners().map(|v| placed(test.local, test.angle, v)))?;
+        let mut whole = true;
+        for &(tile, side) in &own {
+            whole &= answered("whole_floor", lot.uncut(tile, level, side), about)?;
+        }
+        let mut cache = self.cuts.borrow_mut();
+        if cache.as_ref().map(|(lot, _)| *lot) != Some(test.lot) {
+            let found = reader
+                .ok_or(Unsupported)
+                .and_then(|reader| cuts(reader, world, test.lot, self.owner));
+            *cache = Some((test.lot, answered("whole_floor", found, about)?));
+        }
+        for other in cache.iter().flat_map(|(_, cuts)| cuts) {
+            whole &= other.level != level || !read(&other.corners)?.iter().any(|s| own.contains(s));
+        }
+        if !whole {
+            verdict.fail(Some((0x11, 0)), "whole_floor", about);
         }
         Ok(())
     }
@@ -728,6 +828,15 @@ impl OwnAreas {
             Ok(true) => {}
             Ok(false) => verdict.fail(Some((0xe8, 0)), "area_route", || detail("")),
             Err(Unsupported) => verdict.unknown("area_route", || detail("unread")),
+        }
+        if self.floor_cut.is_some() && area.surface & AIR == 0 {
+            for &(tile, side) in &check.sectors {
+                let about = || detail(&format!("tile={tile:?} sector={side}"));
+                if !answered("area_floor", lot.uncut(tile, at, side), about)? {
+                    verdict.fail(Some((0x2e, 0)), "area_floor", about);
+                    break;
+                }
+            }
         }
         if area.surface & 0x24 == 0 {
             for &(tile, _) in &check.sectors {
@@ -945,7 +1054,12 @@ impl OwnAreas {
         let ask = |id| -> Result<Option<bool>, Unsupported> {
             Ok(allowance::answer(self.owner, id, matrix))
         };
-        match world.area_placement_hits(test.lot, shape, at, test.others(), test.skip(), ignore) {
+        let skip = Skip {
+            but_rugs: self.floor_cut.is_some() && level == at,
+            ..test.skip()
+        };
+        let hits = world.area_placement_hits(test.lot, shape, at, test.others(), skip, ignore);
+        match hits {
             Ok(hits) => {
                 for id in hits {
                     let helper = test.has(PLATFORM_WALLS);
@@ -1742,7 +1856,12 @@ mod tests {
             assert_eq!(surface_passes(mask, 0, true, false, &bare), None);
         }
         assert_eq!(surface_passes(4, 0, false, false, &bare), None);
-        assert_eq!(surface_passes(0x20, 1, true, false, &pond), Some(true));
+        // Fireplaces take any ground with 0x23, fountain jets with 0x3f.
+        for mask in [0x20, 0x23, 0x3f] {
+            assert!(known_surface(mask));
+            assert_eq!(surface_passes(mask, 1, true, false, &pond), Some(true));
+        }
+        assert!(!known_surface(0x1f));
     }
 
     #[test]
