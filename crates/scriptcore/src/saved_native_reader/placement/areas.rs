@@ -740,8 +740,8 @@ fn sim_overlap(
     let (body, position) = match sight::sim_stand(reader, guid, shape)? {
         sight::SimStand::At(body, position) => (body, position),
         sight::SimStand::Near(body, [x, _, z], extra) => {
-            let reach = query.radius + body.bound_squared.sqrt() + extra;
-            return (query.flat([x, z]) > reach + 1e-3).then_some(false);
+            let reach = body.bound_squared.sqrt() + extra;
+            return query.misses([x, z], reach).then_some(false);
         }
     };
     let found = query.finds(&body);
@@ -778,17 +778,49 @@ fn sim_overlap(
     found
 }
 
-/// The original's Sim queries for an area: a sphere around the whole tiles
-/// under it and one over each of them, on the area's floor.
-struct SimQuery {
-    /// World `[x, z]` and radius of the wide sphere.
+/// One sphere of the original's Sim queries. Where the original's height is
+/// not known exactly, its centre lies between the two given ones.
+struct SimSphere {
+    /// World `[x, z]`.
     centre: [f32; 2],
     radius: f32,
-    /// Heights the centre of the wide sphere may have.
-    wide: [f32; 2],
-    /// Lowest and highest centre of all the spheres.
-    span: [f32; 2],
+    heights: [f32; 2],
 }
+
+impl SimSphere {
+    fn flat(&self, [x, z]: [f32; 2]) -> f32 {
+        (x - self.centre[0]).hypot(z - self.centre[1])
+    }
+
+    /// Whether the sphere takes a body: its centre, or the lower end of a
+    /// human capsule, lies within the radius and the body's bound. `None` on
+    /// the rim, where the rounding of the original decides.
+    fn finds(&self, body: &IndexItem) -> Option<bool> {
+        let [x, y, z] = body.center;
+        let foot = match body.shape {
+            Shape::Capsule { half_height, .. } => y - half_height,
+            Shape::Box { .. } => y,
+        };
+        let flat = self.flat([x, z]);
+        let reach = self.radius + body.bound_squared.sqrt();
+        let apart = |[low, high]: [f32; 2]| {
+            let off = |y: f32| (low - y).max(y - high).max(0.);
+            flat.hypot(off(y).min(off(foot)))
+        };
+        if apart(self.heights) > reach + 1e-3 {
+            return Some(false);
+        }
+        self.heights
+            .iter()
+            .all(|&y| apart([y; 2]) <= reach - 1e-3)
+            .then_some(true)
+    }
+}
+
+/// The original's Sim queries for an area: a sphere around the whole tiles
+/// under it and one over each of them, on the area's floor. The spheres of
+/// the tiles at the ends of a narrow area reach past the wide one.
+struct SimQuery(Vec<SimSphere>);
 
 impl SimQuery {
     /// Lift of a sphere over a pool or a platform.
@@ -807,7 +839,7 @@ impl SimQuery {
         };
         let floor = lot.floor_at(LotPoint { x, y: 0., z }, level, false)?;
         let mut lifted = false;
-        let mut span = [floor; 2];
+        let mut spheres = Vec::new();
         for tile_z in tiles(top, bottom, depth) {
             for tile_x in tiles(left, right, width) {
                 let [x, z] = [tile_x as f32 + 0.5, tile_z as f32 + 0.5];
@@ -816,46 +848,39 @@ impl SimQuery {
                     lifted = true;
                     y += Self::LIFT;
                 }
-                span = [span[0].min(y), span[1].max(y)];
+                spheres.push(SimSphere {
+                    centre: lot.world_xz([x, z]),
+                    radius: std::f32::consts::FRAC_1_SQRT_2,
+                    heights: [y; 2],
+                });
             }
         }
         // Which tile lifts the wide sphere is only known when all agree.
         let top = if lifted { floor + Self::LIFT } else { floor };
-        Ok(Self {
+        spheres.push(SimSphere {
             centre: lot.world_xz([x, z]),
             radius,
-            wide: [floor, top],
-            span: [span[0], span[1].max(top)],
-        })
+            heights: [floor, top],
+        });
+        Ok(Self(spheres))
     }
 
-    fn flat(&self, [x, z]: [f32; 2]) -> f32 {
-        (x - self.centre[0]).hypot(z - self.centre[1])
+    /// Whether a body somewhere within `reach` of a point stays outside.
+    fn misses(&self, point: [f32; 2], reach: f32) -> bool {
+        let mut spheres = self.0.iter();
+        spheres.all(|sphere| sphere.flat(point) > sphere.radius + reach + 1e-3)
     }
 
-    /// Whether a query takes a body: its centre, or the lower end of a human
-    /// capsule, lies within the radius and the body's bound. `None` on the
-    /// rim, where the rounding of the original decides.
     fn finds(&self, body: &IndexItem) -> Option<bool> {
-        let [x, y, z] = body.center;
-        let foot = match body.shape {
-            Shape::Capsule { half_height, .. } => y - half_height,
-            Shape::Box { .. } => y,
-        };
-        let flat = self.flat([x, z]);
-        let reach = self.radius + body.bound_squared.sqrt();
-        let apart = |[low, high]: [f32; 2]| {
-            let off = |y: f32| (low - y).max(y - high).max(0.);
-            flat.hypot(off(y).min(off(foot)))
-        };
-        // The wide sphere holds the circles of the tiles on its own floor.
-        if apart(self.span) > reach + 1e-3 {
-            return Some(false);
+        let mut found = Some(false);
+        for sphere in &self.0 {
+            match sphere.finds(body) {
+                Some(true) => return Some(true),
+                Some(false) => {}
+                None => found = None,
+            }
         }
-        self.wide
-            .iter()
-            .all(|&y| apart([y; 2]) <= reach - 1e-3)
-            .then_some(true)
+        found
     }
 }
 
@@ -941,6 +966,11 @@ fn other_object(
             });
         }
     }
+    match model_box(reader, state) {
+        Some(false) => return Ok(Other::Skip),
+        None => return Ok(Other::Unknown("model bounds")),
+        Some(true) => {}
+    }
     // A pair of which one object stands on a roof or has object flag 10 may
     // be apart in height, as may any pair with such a wall object. An empty
     // model box never is.
@@ -972,11 +1002,7 @@ fn other_object(
             }
         }
     }
-    Ok(match model_box(reader, state) {
-        Some(false) => Other::Skip,
-        None => Other::Unknown("model bounds"),
-        Some(true) => Other::Overlap,
-    })
+    Ok(Other::Overlap)
 }
 
 /// The world box around an object's model box in its pose.
@@ -1602,6 +1628,14 @@ mod tests {
         for (at, answer) in high.iter().zip([10. + half, 7., 20. + half]) {
             assert!((at - answer).abs() < 1e-5, "{high:?}");
         }
+    }
+
+    #[test]
+    fn a_world_box_turns_with_the_object() {
+        // The X axis of the object points along -Z of the world.
+        let axes = [[0., 0., -1.], [0., 1., 0.], [1., 0., 0.]];
+        let turned = world_box(axes, [10., 5., 20.], [[1., 0., 2.], [4., 1., 7.]]);
+        assert_eq!(turned, [[12., 5., 16.], [17., 6., 19.]]);
     }
 
     #[test]

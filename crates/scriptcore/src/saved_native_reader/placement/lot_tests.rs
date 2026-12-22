@@ -1951,9 +1951,15 @@ extern "system" fn overlap_answer(first: u64, second: u64, matrix: &[[f32; 4]; 4
 /// A scripted model with a square placement area of half size `half` in
 /// the middle of `tile`.
 fn scripted_neighbour(catalog: Tgi, tile: [f32; 2], half: f32) -> u64 {
+    let object = footprint_request(catalog, Some([None; 2])).object;
+    furnish_tile(object, tile, half);
+    object
+}
+
+/// Puts a created object there, scripted and with that area.
+fn furnish_tile(object: u64, tile: [f32; 2], half: f32) {
     use crate::{footprints::FootprintState, saved_native_reader::footprints::ObjectFootprint};
     use oh_formats::footprint::{Area, Footprint, AREA_ENABLED};
-    let object = footprint_request(catalog, Some([None; 2])).object;
     // A placement area and a routing area of the same outline.
     let area = |name, kind| Area {
         name,
@@ -1994,7 +2000,6 @@ fn scripted_neighbour(catalog: Tgi, tile: [f32; 2], half: f32) -> u64 {
         .footprints
         .insert(object, ObjectFootprint::Loaded(state));
     reader.components.entry(object).or_default().script_class = Some("Script".into());
-    object
 }
 
 #[test]

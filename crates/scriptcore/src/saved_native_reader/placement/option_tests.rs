@@ -689,6 +689,28 @@ fn a_raised_object_counts_only_when_the_model_boxes_meet() {
     }
 }
 
+/// The original leaves out an object without a Model component before it
+/// compares any heights.
+#[test]
+fn a_raised_object_without_a_model_is_no_obstacle() {
+    use crate::saved_native_reader::{
+        add_object_to_managers, publish_object, stage_object, DETACHED_POSITION,
+    };
+    use oh_world::native_objects::appearance::Appearance;
+    with_lot(|_| {
+        let object = jig(FREE_MODEL);
+        set_model_box(object, [[-0.2, 0., -0.2], [0.2, 0.1, 0.2]]);
+        let look = Appearance::from_catalog(false, true);
+        let bare = stage_object(MOVABLE_MODEL, None, None, Some([None; 2]), true, look).unwrap();
+        assert!(publish_object(bare));
+        let managed = add_object_to_managers(bare.guid, 0, DETACHED_POSITION, [0., 0., 1.]);
+        assert_eq!(managed, 1);
+        furnish_tile(bare.guid, [0., 2.], 0.4);
+        put_on_roof(bare.guid);
+        assert_eq!(pose_answer(object, 0, FREE_SPOT), YES);
+    });
+}
+
 /// Under a roof its surface decides, not the storey above. A piece of the
 /// subject's own storey stops what reaches through it.
 #[test]
@@ -789,6 +811,33 @@ fn an_object_in_a_slot_of_the_subject_is_tested_only_when_its_catalog_asks() {
             let child = model_request(catalog).object;
             assert_eq!(slot_links::attach_to_slot(child, jig, 45, 0, 0), 0);
             assert_eq!(pose_answer(jig, 0, FREE_SPOT), answer);
+        });
+    }
+}
+
+/// The original also asks around each tile. At the end of a narrow area
+/// that reaches further than the sphere around all of them.
+#[test]
+fn a_long_low_body_is_found_from_the_last_tile_of_a_narrow_area() {
+    for (height, answer) in [(0.974, NO), (1.1, YES)] {
+        with_lot(|_| {
+            let object = jig(FREE_MODEL);
+            let mut strip = area(7, 0.4, 3);
+            strip.bounds = [-0.4, -0.95, 0.4, 0.95];
+            strip.points = vec![[-0.4, -0.95], [0.4, -0.95], [0.4, 0.95], [-0.4, 0.95]];
+            with_areas(object, vec![strip]);
+            let body = oh_formats::species_definitions::SpeciesBox {
+                centre: [0., height, 0.],
+                half: [0.2, 0.05, 0.9],
+            };
+            let shape = crate::saved_native_reader::SavedSpatialShape::Species(body);
+            let dog = as_sim(model_request(MOVABLE_MODEL).object, shape);
+            stand(dog, [0.5, 5., 2.8]);
+            assert_eq!(
+                pose_answer(object, 0, [0.5, 5., 1.]).0,
+                answer.0,
+                "{height}"
+            );
         });
     }
 }
@@ -1081,8 +1130,22 @@ fn a_carried_puppy_lets_the_saved_lot_answer_where_to_put_it_down() {
         let puppy = as_sim(model_request(MOVABLE_MODEL).object, shape);
         stand(sim, PLACE);
         // The hand it is shown in and the static frame of the carry slot.
-        let (hand, slot) = ([0.1, 1.2, 0.2], [0., 1.2912, 0.]);
-        hold(puppy, sim, false, hand, Some(slot));
+        let slot = {
+            let readers = READERS.lock().unwrap();
+            let world = &readers.active.as_ref().unwrap().world;
+            let saved = world.get(world.handle_for_guid(ACTIVE_SIM).unwrap());
+            let table =
+                crate::slots::read_slot_resource(saved.unwrap().slot_resource.unwrap(), |bytes| {
+                    Ok(oh_formats::lot::parse_slot_table(bytes)?)
+                });
+            let matrix = table.unwrap().named_slot(CARRY).unwrap().matrix;
+            let slot = matrix.map(|row| row[3]);
+            for (row, still) in matrix.iter().zip(&moved(slot)) {
+                assert!(row.iter().zip(still).all(|(a, b)| (a - b).abs() < 1e-5));
+            }
+            slot
+        };
+        hold(puppy, sim, false, [0.1, 1.2, 0.2], Some(slot));
         crate::script_events::oh_world_intersection_enable_v1(Some(overlap_answer));
         for allowed in [0, 1] {
             *OVERLAP_ANSWER.lock().unwrap() = (allowed, Vec::new());
@@ -1095,7 +1158,11 @@ fn a_carried_puppy_lets_the_saved_lot_answer_where_to_put_it_down() {
                 assert_eq!(found, Ok(accept), "{allowed}");
             }
             let asked = std::mem::take(&mut OVERLAP_ANSWER.lock().unwrap().1);
-            assert!(asked.iter().any(|pair| pair.1 == sim));
+            // The jig is long enough for the wide sphere to reach the arms,
+            // so the script hears about both and no body stays undecided.
+            for held in [sim, puppy] {
+                assert!(asked.iter().any(|pair| pair.1 == held), "{held:#x}");
+            }
         }
     });
 }
