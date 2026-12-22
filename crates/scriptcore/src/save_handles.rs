@@ -4112,6 +4112,30 @@ mod tests {
         Ok(())
     }
 
+    /// The shore search asks no script about a door and counts no lock, also
+    /// on a lot whose scripts want to be asked.
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE"]
+    fn a_shore_search_asks_no_script_about_a_door() -> Result<()> {
+        use crate::saved_native_reader::{set_object_position, shore_places};
+        let _mount = mount_p01()?;
+        let walker = 0x8B09_0051_4BB8_4020;
+        set_object_position(walker, [1442.3689, 12.934647, 1720.8027]);
+        let search = |(sim, water)| shore_places::places_on_shore(sim, water);
+        let cases = [
+            (walker, [1445.3689, 12.934647, 1723.8027]),
+            // All 31 refusals of the scout-q session.
+            (0x880F_00E0_8440_75D0, [982.839, 10.6539955, 1701.1073]),
+        ];
+        let quiet = cases.map(search);
+        assert!(quiet.iter().flatten().any(|places| !places.is_empty()));
+        shore_places::ask_scripts_everywhere();
+        let asking = cases.map(search);
+        assert!(asking.iter().all(Option::is_some));
+        assert_eq!(asking, quiet);
+        Ok(())
+    }
+
     /// The `walk-ad` stop at tick 7247: a Sim looks at another one through
     /// a wall one metre beside a window. The window box does not cover the
     /// hit, so the wall ends the line.
