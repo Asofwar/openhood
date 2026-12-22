@@ -131,15 +131,17 @@ fn evaluate<'a, const RETAIN: bool>(
             if mirrored {
                 skeleton.mirror(&mut next)?;
             }
-            let mask = sample
+            let mut mask = sample
                 .mask
                 .key()
-                .map(|key| {
+                .map(|mask| {
                     ensure!(
-                        key.type_id == types::TRACK_MASK,
-                        "unexpected animation mask {key}"
+                        mask.type_id == types::TRACK_MASK,
+                        "unexpected animation mask {mask}"
                     );
-                    let mask = clip::parse_track_mask(&read(key)?)?;
+                    let mask = read(mask)
+                        .and_then(|bytes| Ok(clip::parse_track_mask(&bytes)?))
+                        .with_context(|| format!("read mask {mask} of animation {key}"))?;
                     Ok::<_, anyhow::Error>(if mirrored {
                         skeleton.mirror_mask(&mask)
                     } else {
@@ -147,8 +149,14 @@ fn evaluate<'a, const RETAIN: bool>(
                     })
                 })
                 .transpose()?;
-            layer.add(&next, sample.weight, mask.as_deref())?;
+            layer
+                .add(&next, sample.weight, mask.as_deref())
+                .with_context(|| format!("mix animation {key}"))?;
             if RETAIN {
+                // A control bone that the mask lacks gives no IK target.
+                if let Some(mask) = &mut mask {
+                    mask.resize(next.len(), 0.);
+                }
                 tracks.push(SampledTrack::new(sample, next, mask));
             }
         }
@@ -248,14 +256,18 @@ impl Layer {
         }
     }
 
+    /// A mask may be made for a skeleton of another size, as in the original:
+    /// weights past the last bone are unused, and bones past the end of the
+    /// mask take the clip in full.
     fn add(&mut self, pose: &[Transform], weight: f32, mask: Option<&[f32]>) -> Result<()> {
         ensure!((0. ..=1.).contains(&weight), "invalid animation weight");
         ensure!(
-            pose.len() == self.pose.len() && mask.map_or(true, |values| values.len() == pose.len()),
-            "animation mask and skeleton have different sizes"
+            pose.len() == self.pose.len(),
+            "animation and skeleton have different sizes"
         );
         for (index, &next) in pose.iter().enumerate() {
-            let contribution = weight * mask.map_or(1., |values| values[index]);
+            let covered = mask.and_then(|values| values.get(index).copied());
+            let contribution = weight * covered.unwrap_or(1.);
             if contribution > 0. {
                 self.coverage[index] += contribution;
                 let alpha = contribution / self.coverage[index];
@@ -539,7 +551,6 @@ pub(crate) mod tests {
             .rotation
             .abs_diff_eq(pose(0., 0.25)[0].rotation, 1e-6));
         let mut layer = Layer::new(&local);
-        assert!(layer.add(&pose(7., 0.), 1., Some(&[1., 1.])).is_err());
         assert!(layer.add(&pose(7., 0.), f32::NAN, None).is_err());
         layer.add(&pose(10., 0.), 1., Some(&[0., 0.25, 1.]))?;
         layer.apply(&mut local);

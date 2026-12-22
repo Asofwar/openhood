@@ -669,7 +669,7 @@ fn a_moved_child_of_a_skipped_link_stays_open() {
 }
 
 #[test]
-fn a_runtime_joint_link_across_groups_stays_open() {
+fn a_bone_link_records_the_resting_bone_in_any_group() {
     use oh_world::native_objects::{appearance::Appearance, NativeParent, SlotAttachment};
 
     let _fixture = TEST_WORLD
@@ -685,59 +685,59 @@ fn a_runtime_joint_link_across_groups_stays_open() {
         slots: true,
         ..Default::default()
     };
-    let mut child = placed(0x51, [740., 1., 740.], model, None);
-    child.group = LOTS[0];
-    child.visual = Some(Tgi {
-        type_id: oh_formats::types::VPXY,
-        group: 0,
-        instance: 0,
-    });
-    let mut world =
-        NativeObjects::from_saved([child, placed(0x50, [760., 0., 760.], holder, None)]).unwrap();
-    world.restore_appearance(0x51, Appearance::from_catalog(true, true));
-    let local = NativeTransform {
-        position: [0., 0., 2.],
-        rotation: [0., 0., 0., 1.],
-        parent: Some(NativeParent {
-            guid: 0x50,
-            slot_hash: 1,
-            flags: [0, 1],
-        }),
+    // The holder stands in the global group: one child shares it.
+    let mut root = placed(0x50, [760., 0., 760.], holder, None);
+    root.location = None;
+    let group = root.group;
+    let child = |guid, group| {
+        let mut child = placed(guid, [740., 1., 740.], model, None);
+        child.group = group;
+        child.visual = Some(Tgi {
+            type_id: oh_formats::types::VPXY,
+            group: 0,
+            instance: 0,
+        });
+        child
     };
-    let frame = [[1., 0., 0., 0.], [0., 1., 0., 1.], [0., 0., 1., 0.]];
-    assert_eq!(
-        world.attach_with_offset(0x51, local, frame, false),
-        Some(SlotAttachment::Attached)
-    );
+    let mut world =
+        NativeObjects::from_saved([child(0x51, LOTS[0]), child(0x52, group), root]).unwrap();
+    let bone = NativeParent {
+        guid: 0x50,
+        slot_hash: 1,
+        flags: [0, 1],
+    };
+    let lift = |up| [[1., 0., 0., 0.], [0., 1., 0., up], [0., 0., 1., 0.]];
+    for (guid, forward) in [(0x51, 2.), (0x52, 5.)] {
+        world.restore_appearance(guid, Appearance::from_catalog(true, true));
+        let local = NativeTransform {
+            position: [0., 0., forward],
+            rotation: [0., 0., 0., 1.],
+            parent: Some(bone),
+        };
+        // The animation shows the bone one metre up; it rests at two.
+        assert_eq!(
+            world.attach_with_record(guid, local, lift(1.), lift(2.), false, true),
+            Some(SlotAttachment::Attached)
+        );
+    }
     let reader = mount(world, HashMap::new());
     crate::simulator_table::install(
-        SimulatorTables::after_pending_adds(reader.handle(), &[0x50, 0x51]).unwrap(),
+        SimulatorTables::after_pending_adds(reader.handle(), &[0x50, 0x51, 0x52]).unwrap(),
     );
-    let rig = Tgi {
-        type_id: oh_formats::types::RIG,
-        group: 0,
-        instance: 0x5151,
-    };
+    assert_eq!(confirmed_near([760., 2.5, 762.]), Some(vec![0x51]));
+    assert_eq!(confirmed_near([760., 2.5, 765.]), Some(vec![0x52]));
+    assert_eq!(confirmed_near([760., 1.5, 762.]), Some(vec![]));
+    assert_eq!(chain_gap_of(0x51), None);
+    // A new animation sample moves no body, a setter of the holder does.
     {
         let mut readers = READERS.lock().unwrap();
-        let reader = readers.active.as_mut().unwrap();
-        reader.animation_rigs.insert(0x50, (rig, false));
+        let world = &mut readers.active.as_mut().unwrap().world;
+        assert_eq!(world.update_slot_frame(0x51, bone, lift(3.)), Some(true));
     }
-    // The rig's bones reach at most one metre from its root.
-    sight::seed_bone_reach(rig, 1, 1.0);
-    let (near, _) = ranged([760., 1.5, 762.], 0.1);
-    assert!(near.confirmed.is_empty());
-    assert_eq!(near.uncertain, [0x51]);
-    assert_eq!(
-        chain_gap_of(0x51).as_deref(),
-        Some("joint:0000000000000051@0000000000000063->0000000000000050@0000000000000039")
-    );
-    // The body stays within the bone's reach, the root shift of an
-    // animation, the local offset, the link's lag and the box centre's
-    // offset of the holder: 1 + 2 + 2 + 0.02 + 0.5. A far query answers.
-    assert_eq!(confirmed_near([770., 0., 760.]), Some(vec![]));
-    assert_eq!(confirmed_near([765.4, 0., 760.]), None);
-    assert_eq!(confirmed_near([763.4, 0., 760.]), None);
+    assert_eq!(confirmed_near([760., 2.5, 762.]), Some(vec![0x51]));
+    set_object_position(0x50, [770., 0., 760.]);
+    assert_eq!(confirmed_near([770., 2.5, 762.]), Some(vec![0x51]));
+    assert_eq!(confirmed_near([760., 2.5, 762.]), Some(vec![]));
 }
 
 #[test]
@@ -1129,6 +1129,97 @@ fn installed_plate_and_food_on_a_fridge_shelf_have_known_records() -> anyhow::Re
     }
     // The synthetic lot has no levels to place the fridge on. Nothing else,
     // neither an attachment nor a query, may be refused.
+    let refused = mounted.unsupported_calls()?;
+    assert!(
+        refused.keys().copied().eq(["OnObjectLotUpdate"]),
+        "{refused:?}"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the installed stroller and plate"]
+fn installed_stroller_bone_holds_a_known_record() -> anyhow::Result<()> {
+    use anyhow::Context;
+    use oh_world::native_objects::{attachment::resting_bone_frame, NativeParent};
+
+    const LOT: u64 = 42;
+    // `strollerCheap` of the fourth expansion.
+    const STROLLER: Tgi = Tgi {
+        type_id: oh_formats::types::OBJD,
+        group: 0x3800_0000,
+        instance: 0x0098_a509,
+    };
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mounted = SavedNativeReader::mount(
+        NativeObjects::from_saved([])?,
+        [],
+        vec![],
+        GLOBAL,
+        vec![SavedLotBinding {
+            id: LOT,
+            editable: 1,
+            reserved: 0,
+        }],
+        Default::default(),
+        None,
+    )?;
+    let names = crate::name_guid_lookup::NameGuidLookup::read(crate::resources::player_vfs()?)?;
+    let plate = Tgi {
+        type_id: oh_formats::types::OBJD,
+        group: 0,
+        instance: names.by_name(Some("Plate")),
+    };
+    let stroller = installed_object(STROLLER, LOT, [20., 3., 40.])?;
+    // The plate stands in for the toddler, the only thing scripts put here.
+    let rider = installed_object(plate, GLOBAL, [30., 3., 40.])?;
+    let bone = "_ctnm_baby".bytes().fold(0x811c_9dc5_u32, |hash, byte| {
+        hash.wrapping_mul(0x0100_0193) ^ u32::from(byte)
+    });
+    let local = NativeTransform {
+        position: [0.; 3],
+        rotation: [0., 0., 0., 1.],
+        parent: Some(NativeParent {
+            guid: stroller,
+            slot_hash: bone,
+            flags: [0, 1],
+        }),
+    };
+    assert_eq!(slot_links::attach_bone(rider, local, true), 0);
+    crate::simulator_table::install(
+        SimulatorTables::after_pending_adds(mounted.handle(), &[stroller, rider])
+            .context("invalid simulator table")?,
+    );
+    let (centre, exact) = {
+        let readers = READERS.lock().unwrap();
+        let reader = readers.active.as_ref().unwrap();
+        let record = reader.world.record_frame(rider).context("no body frame")?;
+        let owner = reader.world.handle_for_guid(stroller).unwrap();
+        let key = reader.world.get(owner).unwrap().slot_resource;
+        let row = key
+            .map(|key| {
+                crate::slots::find_slot_resource(key, |bytes| {
+                    let table = oh_formats::lot::parse_slot_table(bytes)?;
+                    Ok(table.bone_slot(bone).map(|row| row.matrix))
+                })
+            })
+            .transpose()?
+            .flatten()
+            .flatten();
+        let (rig, _) = reader.animation_rigs[&stroller];
+        let bytes = crate::object_factory::saved_or_catalog(rig)?.context("missing rig")?;
+        let rest = resting_bone_frame(&oh_formats::rig::parse(&bytes)?, bone);
+        eprintln!("STROLLER row={row:?} rest={rest:?}");
+        assert_eq!(Some(record), row.or(rest));
+        assert_eq!(sight::chain_gap(reader, rider), None);
+        let (centre, _, exact) =
+            sight::model_box_record(reader, rider).context("missing record")?;
+        (centre, exact)
+    };
+    assert!(exact);
+    assert_eq!(confirmed_near(centre), Some(vec![rider]));
     let refused = mounted.unsupported_calls()?;
     assert!(
         refused.keys().copied().eq(["OnObjectLotUpdate"]),

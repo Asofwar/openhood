@@ -138,6 +138,7 @@ pub(super) fn add_ground_floors(
 #[derive(Default)]
 pub(in crate::lot_data) struct Bindings {
     pub stilts: super::stilts::Set,
+    pub fences: super::fences::Set,
     pub wall_sides: usize,
     pub floor_cells: usize,
     pub recipes: BTreeMap<u16, (Tgi, Recipe)>,
@@ -153,7 +154,7 @@ pub(super) fn inspect(
     package: &Package,
     lot: Tgi,
     spec: &LotSpec,
-    _ground_level: u32,
+    ground_level: u32,
     stairs: &mut Stairs,
 ) -> Result<Bindings> {
     let keys_data = resource(package, lot::companion_key(lot, types::LOT_KEYS))?;
@@ -245,6 +246,8 @@ pub(super) fn inspect(
     let style_program = |[_, first, second, preset]: [u16; 4]| {
         (is_program(first) && specular(second) && is_preset(preset)).then_some(first)
     };
+    // A fence edge has a finish of its own beside the sides of its low wall.
+    let mut segments = BTreeMap::new();
     for (binding, table, mask) in [
         (0x003b_166c, 0x003b_1255, 0),
         (0x000d_22a0, 0x000d_2507, super::PLATFORM_WALL_ID),
@@ -261,7 +264,11 @@ pub(super) fn inspect(
                 .get(&index)
                 .and_then(|entry| style_program(entry.key_ordinals))
             {
-                walls.insert(mask | edge, [Some(program); 2]);
+                if mask == 0 {
+                    segments.insert(edge, program);
+                } else {
+                    walls.insert(mask | edge, [Some(program); 2]);
+                }
             }
         }
     }
@@ -351,8 +358,22 @@ pub(super) fn inspect(
         }
         faces.iter().any(Option::is_some)
     });
+    let fence_program = |[first, second, preset]: [u16; 3]| {
+        (is_program(first) && specular(second) && is_preset(preset))
+            .then(|| recipe_for(first))
+            .flatten()
+    };
     Ok(Bindings {
         stilts: super::stilts::read(package, lot, &keys.keys, recipe_for)?,
+        fences: super::fences::read(
+            package,
+            (lot, ground_level),
+            &keys.keys,
+            segments
+                .into_iter()
+                .filter_map(|(edge, program)| Some((edge, recipe_for(program)?))),
+            fence_program,
+        ),
         wall_sides: walls.values().flatten().flatten().count(),
         floor_cells: floors.len() + floor_faces.len(),
         recipes,

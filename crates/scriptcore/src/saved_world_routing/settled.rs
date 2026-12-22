@@ -31,12 +31,16 @@ pub(crate) struct Settled {
 
 #[cfg(test)]
 impl Settled {
+    /// The first shape.
+    #[cfg(test)]
     pub(crate) fn shape(&self) -> Option<&ObjectShape> {
         self.geometry.shape(1)
     }
 
-    pub(super) fn on_floor(&self, floor: i32) -> bool {
-        self.entries.iter().any(|&(on, _)| on == floor)
+    /// The shapes in the table of this floor, once for each of their groups.
+    pub(super) fn shapes_on(&self, floor: i32) -> impl Iterator<Item = &ObjectShape> {
+        let entries = self.entries.iter().filter(move |&&(on, _)| on == floor);
+        entries.filter_map(|(_, entry)| self.geometry.shape(entry.geometry_id))
     }
 }
 
@@ -52,8 +56,8 @@ pub(crate) const REFERENCE_PADDING: f32 = 0.123;
 /// code of the game built, have these values and no others.
 pub(crate) struct FirstShape {
     /// World XZ outlines of the enabled routing areas: those without flag
-    /// `0x8`, then those with it.
-    pub(crate) outlines: [Outline; 2],
+    /// `0x8`, those with it, and once more those of slots without it.
+    pub(crate) outlines: [Outline; 3],
     pub(crate) level_offset: i8,
     pub(crate) selector: i8,
     pub(crate) options: u8,
@@ -71,9 +75,7 @@ impl FirstShape {
             &[]
         };
         let padded = !references.is_empty();
-        let [first, second] = self.outlines;
-        // The third group holds the areas of the slots.
-        let groups = [first, second, Vec::new()].map(ShapeGroup::new);
+        let groups = self.outlines.map(ShapeGroup::new);
         let mut entries = Vec::new();
         for (id, kind) in [(1, 0), (2, 0x400)].into_iter().take(1 + references.len()) {
             for (part, group) in (0..).zip(&groups) {
@@ -195,6 +197,8 @@ impl SavedWorldRouting {
 
     /// Registers the shapes of a created object where the object stands. Such
     /// an owner has no saved shape, so every change builds its shapes anew.
+    /// A saved object gets its shapes the same way while its flags ask for
+    /// others than the saved ones.
     ///
     /// After an error the caller suspends the shape.
     #[track_caller]
@@ -241,16 +245,20 @@ impl SavedWorldRouting {
         }
         self.mark_shapes_stale(owner);
         self.settled.insert(owner, settled);
-        // The world reads the kind of the owner here and the shape above.
-        self.world_shapes.insert(
-            owner,
-            OwnerShapes {
-                lot,
-                owner_kind: ShapeOwner::Object,
-                indices: Vec::new(),
-                level,
-            },
-        );
+        // The world reads the kind of the owner here and the shapes above.
+        // The saved shapes of a saved object may come back.
+        let saved = self.world_shapes.get(&owner);
+        if saved.map_or(true, |saved| saved.indices.is_empty()) {
+            self.world_shapes.insert(
+                owner,
+                OwnerShapes {
+                    lot,
+                    owner_kind: ShapeOwner::Object,
+                    indices: Vec::new(),
+                    level,
+                },
+            );
+        }
         if !self.refresh_world_owner(owner) {
             return Err("refresh");
         }
@@ -273,14 +281,25 @@ impl SavedWorldRouting {
         self.blockers.withdraw(owner);
     }
 
+    /// The owner has portals or a stair, and this is not where they are.
+    #[cfg(native_stubs)]
+    pub(crate) fn leaves_transition(&self, owner: u64, lot: u64, level: i32) -> bool {
+        self.has_transition(owner) && !self.saved_at(owner, lot, level)
+    }
+
+    #[cfg(native_stubs)]
+    pub(crate) fn saved_at(&self, owner: u64, lot: u64, level: i32) -> bool {
+        self.shape_spaces.get(&lot).is_some_and(|spaces| {
+            !spaces.owned(owner).is_empty() && !spaces.contradicts_placement_level(owner, level)
+        })
+    }
+
     /// The registered shape of the owner is on this level of the lot.
     #[cfg(native_stubs)]
     pub(crate) fn registered_at(&self, owner: u64, lot: u64, level: i32) -> bool {
         match self.settled.get(&owner) {
             Some(settled) => (settled.lot, settled.level) == (lot, level),
-            None => self.shape_spaces.get(&lot).is_some_and(|spaces| {
-                !spaces.owned(owner).is_empty() && !spaces.contradicts_placement_level(owner, level)
-            }),
+            None => self.saved_at(owner, lot, level),
         }
     }
 }

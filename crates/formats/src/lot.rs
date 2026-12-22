@@ -7,6 +7,7 @@ use crate::{
     types,
 };
 
+pub mod fence_posts;
 /// Elevation samples and level selection for ordinary lots.
 pub mod floors;
 pub mod managers;

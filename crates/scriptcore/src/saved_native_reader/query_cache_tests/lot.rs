@@ -158,39 +158,45 @@ fn mount_shape_owner() -> anyhow::Result<SavedNativeReader> {
 /// Loads a footprint for the owner whose areas have these flags and floor
 /// offsets. Area `n` is named `n + 1`; the first one makes the saved shape.
 fn load_areas(areas: &[(u32, i8)]) -> anyhow::Result<()> {
+    load_slot_areas(areas, &[])
+}
+
+/// The names of the slot areas follow those of the placement areas.
+fn load_slot_areas(areas: &[(u32, i8)], slots: &[(u32, i8)]) -> anyhow::Result<()> {
     use crate::footprints::{FootprintState, SavedFootprint};
     use oh_formats::footprint::{Area, Footprint};
 
+    let mut list = (0_u8..)
+        .zip(areas.iter().chain(slots))
+        .map(|(n, &(flags, level_offset))| {
+            let [x, far] = [0.2, 1.2].map(|x| x + f32::from(n) * 1.5);
+            Area {
+                name: u32::from(n) + 1,
+                priority: 0,
+                flags,
+                points: vec![[x, -0.2], [far, -0.2], [far, 0.8], [x, 0.8]],
+                intersection: 0,
+                surface_type: 0,
+                extra_mask: None,
+                surface_attributes: 0,
+                level_offset,
+                height: None,
+                bounds: [x, -0.2, far, 0.8],
+            }
+        })
+        .collect::<Vec<_>>();
     let resource = Footprint {
         version: 6,
-        areas: (0_u8..)
-            .zip(areas)
-            .map(|(n, &(flags, level_offset))| {
-                let [x, far] = [0.2, 1.2].map(|x| x + f32::from(n) * 1.5);
-                Area {
-                    name: u32::from(n) + 1,
-                    priority: 0,
-                    flags,
-                    points: vec![[x, -0.2], [far, -0.2], [far, 0.8], [x, 0.8]],
-                    intersection: 0,
-                    surface_type: 0,
-                    extra_mask: None,
-                    surface_attributes: 0,
-                    level_offset,
-                    height: None,
-                    bounds: [x, -0.2, far, 0.8],
-                }
-            })
-            .collect(),
-        slots: Vec::new(),
+        slots: list.split_off(areas.len()),
+        areas: list,
     };
     let saved = SavedFootprint {
         registered: true,
         angle: None,
         resources: [None; 2],
-        states: [areas.iter().map(|area| area.0).collect(), Vec::new()],
+        states: [areas, slots].map(|list| list.iter().map(|area| area.0).collect()),
     };
-    let state = FootprintState::new(saved, [Some(&resource), None]).context("footprint state")?;
+    let state = FootprintState::new(saved, [Some(&resource); 2]).context("footprint state")?;
     let mut readers = READERS.lock().unwrap();
     let reader = readers.active.as_mut().unwrap();
     reader
@@ -275,10 +281,11 @@ fn a_footprint_over_two_floors_is_rebuilt_floor_by_floor() -> anyhow::Result<()>
     Ok(())
 }
 
-/// The original adds a shape for the floor of an area that was enabled.
-/// OpenHood cannot, so it must not answer that the floor is free.
+/// The original adds a shape for the floor of an area that was enabled. One
+/// that the lot has no routing data for is left out, and an object without any
+/// other shape is refused.
 #[test]
-fn an_area_enabled_on_a_floor_without_a_shape_refuses() -> anyhow::Result<()> {
+fn an_area_on_a_floor_that_the_lot_lacks_leaves_the_other_shapes() -> anyhow::Result<()> {
     let _guard = TEST_WORLD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -290,6 +297,10 @@ fn an_area_enabled_on_a_floor_without_a_shape_refuses() -> anyhow::Result<()> {
             .misplaced()
             .any(|(id, reach)| id == 17 && reach.is_some());
         (routing.stale_shapes().contains(&17), around)
+    };
+    let on = || {
+        let shapes = built_shapes().unwrap_or_default().into_iter();
+        shapes.map(|(floor, ..)| floor).collect::<Vec<_>>()
     };
     for floors in [1, 2] {
         let _mounted = mount_shape_owner()?;
@@ -303,10 +314,15 @@ fn an_area_enabled_on_a_floor_without_a_shape_refuses() -> anyhow::Result<()> {
         load_areas(&[(0x6, 0), (0x6, 1), (0x2, 2), (0xa, 2)])?;
         for area in [3, 4] {
             footprints::enable(17, area, true);
-            assert_eq!(refuses(), (true, true), "area {area}, {floors} shapes");
-            // Another change does not make the missing shape readable.
+            assert_eq!(refuses(), (false, false), "area {area}, {floors} shapes");
+            assert_eq!(on(), [0, 1], "area {area}, {floors} shapes");
             footprints::enable(17, 1, false);
+            assert_eq!(on(), [1], "area {area}, {floors} shapes");
+            // Another change does not make the missing shape readable.
+            footprints::enable(17, 2, false);
             assert_eq!(refuses(), (true, true), "area {area}, {floors} shapes");
+            footprints::enable(17, 2, true);
+            assert_eq!(on(), [1], "area {area}, {floors} shapes");
             footprints::enable(17, area, false);
             assert_eq!(refuses(), (false, false), "area {area}, {floors} shapes");
             assert!(shape_outline().is_empty());
@@ -317,8 +333,8 @@ fn an_area_enabled_on_a_floor_without_a_shape_refuses() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Areas with this flag make the second group of the shape. OpenHood does
-/// not rebuild that group, so a change of it refuses.
+/// Areas with this flag make the second group of the shape. A change of it
+/// builds the whole shape anew.
 #[test]
 fn an_area_of_the_second_group_stays_out_of_the_first() -> anyhow::Result<()> {
     let _guard = TEST_WORLD
@@ -329,9 +345,196 @@ fn an_area_of_the_second_group_stays_out_of_the_first() -> anyhow::Result<()> {
     footprints::enable(17, 3, true);
     assert_eq!(shape_outline().len(), 2);
     footprints::enable(17, 2, false);
-    assert!(is_stale());
+    assert_eq!(shape_outline().len(), 2);
     footprints::enable(17, 2, true);
     assert_eq!(shape_outline().len(), 2);
+    Ok(())
+}
+
+/// The floor, the first two groups and the number of references of each
+/// shape that was built anew for the owner.
+type BuiltShape = (i8, [Vec<Vec<[f32; 2]>>; 2], usize);
+
+fn built_shapes() -> Option<Vec<BuiltShape>> {
+    let readers = READERS.lock().unwrap();
+    let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+    let settled = routing.settled().get(&17)?;
+    let shapes = settled.geometry.object_shapes().map(|shape| {
+        let group = |at: usize| shape.groups[at].contours.clone();
+        let references = settled.geometry.proxies(shape.index).unwrap_or_default();
+        let level = shape.level_offset;
+        (level, [group(0), group(1)], references.len())
+    });
+    Some(shapes.collect())
+}
+
+fn carry_refusals() -> Vec<(u64, String)> {
+    motion::CARRY_REFUSED.with(|refused| std::mem::take(&mut *refused.borrow_mut()))
+}
+
+/// The trace names a refusal once, also when changed flags started it.
+#[test]
+fn a_refusal_after_changed_flags_has_a_trace_line() -> anyhow::Result<()> {
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _mounted = mount_shape_owner()?;
+    let refused = |cause: &str| vec![(17, cause.to_owned())];
+    // None of these areas makes the saved shape.
+    load_areas(&[(0x2, 1), (0x6, 0)])?;
+    carry_refusals();
+    footprints::enable(17, 2, false);
+    assert!(is_stale());
+    assert_eq!(carry_refusals(), refused("no_outline"));
+    motion::recarry(17);
+    assert_eq!(carry_refusals(), []);
+    Ok(())
+}
+
+/// Shapes for several floors stay behind on the way to another lot.
+#[test]
+fn a_board_refused_on_another_lot_has_a_trace_line() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _resources = mount_stage_and_lots(&[(5, 30.), (99, 60.)])?;
+    let _mounted = mount_shape_owner()?;
+    {
+        let mut readers = READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        reader.lot_ids.insert(99);
+        let routing = reader.routing.as_mut().unwrap();
+        routing.add_fixture_lot((99, 18), [60., 40.])?;
+        routing
+            .add_floor_shape(5, 1, 1, &shifted(1.5))
+            .context("second shape")?;
+    }
+    load_areas(&[(0x6, 0), (0x6, 1), (0xa, 1)])?;
+    footprints::enable(17, 3, true);
+    set_position_of(17, [60.25, 0., 40.5]);
+    assert!(!is_stale());
+    carry_refusals();
+    footprints::enable(17, 3, false);
+    assert!(is_stale());
+    assert_eq!(carry_refusals(), [(17, "several_shapes".to_owned())]);
+    motion::recarry(17);
+    assert_eq!(carry_refusals(), []);
+    Ok(())
+}
+
+/// A saved object whose only area is closed again takes up no place.
+#[test]
+fn an_object_without_an_open_area_leaves_its_place() -> anyhow::Result<()> {
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mounted = mount_shape_owner()?;
+    load_areas(&[(0xe, 0)])?;
+    footprints::enable(17, 1, false);
+    assert_eq!(built_shapes(), Some(Vec::new()));
+    let readers = READERS.lock().unwrap();
+    let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+    assert!(!routing.stale_shapes().contains(&17));
+    drop(readers);
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+/// The script of a pool ladder or a diving board opens the slot area of the
+/// lane that a Sim is using.
+#[test]
+fn a_lane_in_use_closes_its_place() -> anyhow::Result<()> {
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mounted = mount_shape_owner()?;
+    load_slot_areas(&[(0x6, 0), (0xa, 0)], &[(0x3, 0)])?;
+    let groups = || {
+        let readers = READERS.lock().unwrap();
+        let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+        assert!(!routing.stale_shapes().contains(&17));
+        let shape = routing.settled().get(&17)?.shape()?;
+        let groups = shape.groups.iter().map(|group| group.contours.clone());
+        Some(groups.collect::<Vec<_>>())
+    };
+    footprints::enable(17, 3, true);
+    let shape = groups().context("no shape")?;
+    let [first, second, slots] = &shape[..] else {
+        panic!("{shape:?}");
+    };
+    assert_eq!((first.len(), second.len(), slots.len()), (2, 0, 1));
+    assert_outline(&first[1..], &shifted(3.));
+    assert_outline(slots, &shifted(3.));
+    // A dive opens the landing place as well.
+    footprints::enable(17, 2, true);
+    let shape = groups().context("no shape")?;
+    assert_eq!(shape.iter().map(Vec::len).collect::<Vec<_>>(), [2, 1, 1]);
+    footprints::enable(17, 2, false);
+    footprints::enable(17, 3, false);
+    assert_eq!(groups(), None);
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+/// A diving board opens an area of the second group under itself while a Sim
+/// dives. The board has a shape for each of its floors, and it does not move.
+#[test]
+fn a_diving_board_stays_readable_during_a_dive() -> anyhow::Result<()> {
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _resources = mount_stage_and_lots(&[(5, 30.)])?;
+    let mounted = mount_shape_owner()?;
+    {
+        let mut readers = READERS.lock().unwrap();
+        let routing = readers.active.as_mut().unwrap().routing.as_mut().unwrap();
+        routing
+            .add_floor_shape(5, 1, 1, &shifted(1.5))
+            .context("second shape")?;
+    }
+    load_areas(&[(0x6, 0), (0x6, 1), (0xa, 1)])?;
+    let usable = || {
+        let readers = READERS.lock().unwrap();
+        let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+        !routing.stale_shapes().contains(&17) && routing.misplaced().count() == 0
+    };
+    // Hiding the board, or an edit that gives its place another room number,
+    // records its pose although the board does not move.
+    let hide_and_show = || {
+        set_hidden(true);
+        set_hidden(false);
+    };
+    let edit_a_wall = || set_position_of(17, [30., 0., 40.5]);
+    let nothing = || {};
+    let ways: [&dyn Fn(); 3] = [&nothing, &hide_and_show, &edit_a_wall];
+    for before in ways {
+        before();
+        assert!(usable());
+        footprints::enable(17, 3, true);
+        assert!(usable());
+        let shapes = built_shapes().context("no shapes")?;
+        let [(0, [first, none], 1), (1, [upper, landing], 0)] = &shapes[..] else {
+            panic!("{shapes:?}");
+        };
+        assert!(none.is_empty());
+        assert_outline(first, &SAVED_SHAPE);
+        assert_outline(upper, &shifted(1.5));
+        assert_outline(landing, &shifted(3.));
+        // Another change in the meantime keeps the landing place.
+        footprints::enable(17, 1, false);
+        assert!(usable());
+        let shapes = built_shapes().context("no shapes")?;
+        let [(1, [_, landing], 0)] = &shapes[..] else {
+            panic!("{shapes:?}");
+        };
+        assert_outline(landing, &shifted(3.));
+        footprints::enable(17, 1, true);
+        // Afterwards the saved shapes apply again.
+        footprints::enable(17, 3, false);
+        assert!(usable());
+        assert_eq!(built_shapes(), None);
+    }
+    assert!(mounted.unsupported_calls()?.is_empty());
     Ok(())
 }
 
@@ -351,11 +554,21 @@ fn mount_shape_owner_as(
     level: i32,
     others: impl IntoIterator<Item = NativeObjectState>,
 ) -> anyhow::Result<SavedNativeReader> {
+    mount_shape_owner_of(None, spatial, level, others)
+}
+
+fn mount_shape_owner_of(
+    catalog: Option<oh_dbpf::Tgi>,
+    spatial: NativeSpatialComponents,
+    level: i32,
+    others: impl IntoIterator<Item = NativeObjectState>,
+) -> anyhow::Result<SavedNativeReader> {
     let others = Vec::from_iter(others);
     use crate::footprints::{FootprintState, SavedFootprint};
     use oh_formats::footprint::{Area, Footprint};
 
-    let owner = placed(17, [30., 0., 40.5], spatial, None);
+    let mut owner = placed(17, [30., 0., 40.5], spatial, None);
+    owner.catalog = catalog;
     let lot = 5;
     let locations = [17]
         .into_iter()
@@ -879,7 +1092,7 @@ fn a_visitor_stands_in_the_way_on_the_other_lot() -> anyhow::Result<()> {
     let _fixture = TEST_WORLD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let _slots = mount_stage_slots()?;
+    let _resources = mount_stage_and_lots(&[(5, 30.), (99, 399.5)])?;
     let mounted = mount_owner_stage_and_sim(Default::default())?;
     let set_place = |lot, level| {
         let mut readers = READERS.lock().unwrap();
@@ -963,31 +1176,18 @@ fn a_visitor_does_not_return_home_when_its_lot_is_deleted() -> anyhow::Result<()
     let _fixture = TEST_WORLD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let _slots = mount_stage_slots()?;
+    let _resources = mount_stage_and_lots(&[(5, 30.), (99, 399.5)])?;
     let mounted = mount_owner_stage_and_sim(Default::default())?;
     // Whether its saved place is free, and who sticks out of the other lot.
     let seen = || {
         let readers = READERS.lock().unwrap();
         let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
         let blockers = &routing.blockers;
-        let hits = blockers.point_overlaps([399.4, 40.6], 0.1, true, 0, 0, |_| Ok(true));
+        let hits = blockers.point_overlaps([401.9, 40.6], 0.1, true, 0, 0, |_| Ok(true));
         let owners = hits.unwrap().into_iter().map(|(_, owner)| owner);
         let home = [[30.7, 40.2], [30.7, 41.8]];
         let free = routing.blocker_clear(home, 0, [0; 2]);
         (free, owners.collect::<Vec<_>>())
-    };
-    let set_lot = |lot| {
-        let mut readers = READERS.lock().unwrap();
-        let locations = &mut readers.active.as_mut().unwrap().locations;
-        let room = Some(0);
-        locations.insert(
-            17,
-            SavedPlacedLocation {
-                lot,
-                level: 0,
-                room,
-            },
-        );
     };
     {
         let mut readers = READERS.lock().unwrap();
@@ -999,8 +1199,7 @@ fn a_visitor_does_not_return_home_when_its_lot_is_deleted() -> anyhow::Result<()
         routing.set_footprint_registration(18, false);
         routing.restore_saved_shapes(17);
     }
-    set_lot(99);
-    move_to(399.);
+    move_to(401.2);
     assert_eq!(seen(), (true, vec![17]));
     lot_state::lifecycle::retire(READERS.lock().unwrap().active.as_mut().unwrap(), 99);
     assert!(!is_stale());
@@ -1015,16 +1214,56 @@ fn a_visitor_does_not_return_home_when_its_lot_is_deleted() -> anyhow::Result<()
         [reader.locations[&17].level, own]
     };
     assert_eq!(levels(), [i32::MAX; 2]);
-    set_position_of(17, [399., 3., 40.5]);
+    set_position_of(17, [401.2, 3., 40.5]);
     assert_eq!(levels(), [i32::MAX; 2]);
     // Turning on the spot finds no lot either, so nothing is refused.
     motion::set_object_rotation(17, 1.);
     assert!(!is_stale());
     assert_eq!(seen(), (true, vec![]));
-    set_lot(5);
     move_to(30.5);
     assert_outline(&shape_outline(), &shifted(0.5));
     assert!(!seen().0);
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+/// Every new point gives the Location its lot, floor and room, and the scripts
+/// hear of a change once. The manager stays, and a turn on the spot finds
+/// nothing new.
+#[test]
+fn a_transform_takes_the_location_along_and_keeps_the_manager() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _resources = mount_stage_and_lots(&[(5, 30.), (99, 60.)])?;
+    let mounted = mount_shape_owner_with(0, None)?;
+    {
+        let mut readers = READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        reader.lot_ids.insert(99);
+        let routing = reader.routing.as_mut().unwrap();
+        routing.add_fixture_lot((99, 18), [60., 40.])?;
+        location_events::start(reader);
+    }
+    let place = |x, y| {
+        move_to_height(x, y);
+        let mut readers = READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        let told = std::iter::from_fn(|| location_events::next(reader));
+        let told: Vec<_> = told.map(|update| (update.lot, update.level)).collect();
+        let placed = &reader.locations[&17];
+        let manager = crate::saved_native_reader::manager_of_object(reader, 17);
+        (placed.lot, placed.level, manager, told)
+    };
+    let home = place(30.5, 0.).2;
+    assert_eq!(place(30.25, 0.), (5, 0, home, vec![]));
+    assert_eq!(place(30.25, 3.1), (5, 1, home, vec![(5, 1)]));
+    let street = (0, i32::MAX);
+    assert_eq!(place(50., 0.), (0, i32::MAX, home, vec![street]));
+    assert_eq!(place(51., 0.), (0, i32::MAX, home, vec![]));
+    assert_eq!(place(60.25, 0.), (99, 0, home, vec![(99, 0)]));
+    motion::set_object_rotation(17, 1.);
+    assert_eq!(place(60.25, 0.), (99, 0, home, vec![]));
     assert!(mounted.unsupported_calls()?.is_empty());
     Ok(())
 }
@@ -1071,7 +1310,7 @@ fn a_visit_to_an_unread_lot_refuses_only_there_and_ends_at_home() -> anyhow::Res
     let _fixture = TEST_WORLD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let _slots = mount_stage_slots()?;
+    let _resources = mount_stage_and_lots(&[(5, 30.)])?;
     let mounted = mount_owner_stage_and_sim(Default::default())?;
     {
         let mut readers = READERS.lock().unwrap();
@@ -1257,7 +1496,7 @@ fn an_owner_on_a_vehicle_has_no_shape_until_it_is_taken_off() -> anyhow::Result<
     let _fixture = TEST_WORLD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let _slots = mount_stage_slots()?;
+    let _resources = mount_stage_and_lots(&[(5, 30.)])?;
     let steering = NativeSpatialComponents {
         steering: true,
         ..Default::default()
@@ -1345,7 +1584,7 @@ fn every_attachment_registers_the_shape_again() -> anyhow::Result<()> {
     let _fixture = TEST_WORLD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let _slots = mount_stage_slots()?;
+    let _resources = mount_stage_and_lots(&[(5, 30.)])?;
     let mounted = mount_owner_stage_and_sim(Default::default())?;
     attach_to(SIM);
     assert_unregistered();
@@ -1372,7 +1611,7 @@ fn a_rig_change_leaves_a_carried_owner_without_a_shape() -> anyhow::Result<()> {
     let _fixture = TEST_WORLD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let _slots = mount_stage_slots()?;
+    let _resources = mount_stage_and_lots(&[(5, 30.)])?;
     let mounted = mount_owner_stage_and_sim(Default::default())?;
     READERS
         .lock()
@@ -1443,7 +1682,7 @@ fn a_shape_below_the_attached_object_is_registered_again_too() -> anyhow::Result
     let _fixture = TEST_WORLD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let _slots = mount_stage_slots()?;
+    let _resources = mount_stage_and_lots(&[(5, 30.)])?;
     let mounted = mount_owner_stage_and_sim(Default::default())?;
     // Both slots together put the stage at (31, 41) on the lot and the owner
     // at (30, 45), half a turn round.
@@ -1475,7 +1714,7 @@ fn an_owner_let_go_outside_every_lot_has_no_shape_there() -> anyhow::Result<()> 
     let _fixture = TEST_WORLD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let _slots = mount_stage_slots()?;
+    let _resources = mount_stage_and_lots(&[(5, 30.)])?;
     let mounted = mount_owner_stage_and_sim(Default::default())?;
     {
         let mut readers = READERS.lock().unwrap();
@@ -1970,6 +2209,13 @@ fn a_detached_root_gives_its_slot_children_a_known_out_of_world_location() {
 fn mount_stage_and_lots(
     lots: &[(u64, f32)],
 ) -> anyhow::Result<crate::save_resource_scope::SavedWorldMount> {
+    mount_stage_lots_and(lots, None)
+}
+
+fn mount_stage_lots_and(
+    lots: &[(u64, f32)],
+    extra: Option<(oh_dbpf::Tgi, &[u8])>,
+) -> anyhow::Result<crate::save_resource_scope::SavedWorldMount> {
     use crate::route_search::world_lot::tests::lot_package_at;
     let mut all = oh_dbpf::PackageWriter::new();
     let table = look_target::tests::table_with_flags(0);
@@ -1979,6 +2225,9 @@ fn mount_stage_and_lots(
         for entry in lot.entries() {
             all.add(entry.tgi, &lot.read(entry)?, false)?;
         }
+    }
+    if let Some((key, data)) = extra {
+        all.add(key, data, false)?;
     }
     let package = oh_dbpf::Package::from_bytes(all.finish()?)?;
     crate::save_resource_scope::mount_saved_world(package.into(), None, None)
@@ -2140,9 +2389,10 @@ fn a_loose_vehicle_leaves_its_footprint_on_the_parking_space() -> anyhow::Result
     other.guid = ELSEWHERE;
     other.managed_record = Some(ELSEWHERE as u32);
     let mut space = stage(Default::default());
-    for (stage, x) in [(&mut space, 30.25), (&mut other, 60.25)] {
+    for (stage, x) in [(&mut space, 26.5), (&mut other, 56.5)] {
         if let Some(transform) = &mut stage.transform {
-            transform.position = [x, 0., 40.25];
+            // Their slots stand on the lots.
+            transform.position = [x, 0., 39.5];
         }
     }
     let mounted = mount_shape_owner_as(vehicle(), 0, [space, other])?;
@@ -2159,7 +2409,7 @@ fn a_loose_vehicle_leaves_its_footprint_on_the_parking_space() -> anyhow::Result
     put(30.5);
     attach_to(STAGE);
     let parked = standing();
-    let on_the_space = outline_on_the_stage().map(|[x, z]| [x + 3.75, z + 0.75]);
+    let on_the_space = outline_on_the_stage();
     assert_outline(&parked.as_ref().unwrap().1, &on_the_space);
     // Out of the space and along the drive.
     detach_from_parent(17);
@@ -2246,6 +2496,164 @@ fn a_rebuilt_lot_registers_a_loose_vehicle_where_it_stands() -> anyhow::Result<(
     assert_outline(&shape_outline(), &shifted(0.5));
     motion::refresh_rooms(READERS.lock().unwrap().active.as_mut().unwrap(), 5)?;
     assert_outline(&shape_outline(), &shifted(1.));
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+/// Mounts the vehicle at home on lot 5, with lot 99 to visit.
+fn mount_visiting_vehicle(
+    steering_kind: u32,
+    catalog: Option<oh_dbpf::Tgi>,
+) -> anyhow::Result<SavedNativeReader> {
+    let mut parts = vehicle();
+    parts.steering_kind = steering_kind;
+    let mounted = mount_shape_owner_of(catalog, parts, 0, None)?;
+    let mut readers = READERS.lock().unwrap();
+    let reader = readers.active.as_mut().unwrap();
+    reader.lot_ids.insert(99);
+    let routing = reader.routing.as_mut().unwrap();
+    routing.add_fixture_lot((99, 18), [60., 40.])?;
+    // The saved owner is not in the manager of its lot yet.
+    lot_roster::transfer_saved(reader, 17, 5);
+    drop(readers);
+    Ok(mounted)
+}
+
+/// The other lot that the vehicle's footprint is registered on.
+fn visited_lot() -> Option<u64> {
+    let readers = READERS.lock().unwrap();
+    let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+    routing.settled().get(&17).map(|settled| settled.lot)
+}
+
+/// Cars and bicycles join the lot that SetPosition puts them on. Boats and
+/// trains stay in their manager, and so does the place they block.
+#[test]
+fn the_kind_of_steering_decides_whether_a_vehicle_joins_a_lot() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _resources = mount_stage_and_lots(&[(5, 30.), (99, 60.)])?;
+    for (kind, joins) in [
+        (0, true),
+        (1, false),
+        (2, true),
+        (3, true),
+        (4, false),
+        (5, false),
+    ] {
+        let mounted = mount_visiting_vehicle(kind, None)?;
+        set_position_of(17, [60.5, 0., 40.5]);
+        let readers = READERS.lock().unwrap();
+        let reader = readers.active.as_ref().unwrap();
+        let expected = if joins { 99 } else { 5 };
+        assert_eq!(manager_of_object(reader, 17), Some(expected), "kind {kind}");
+        assert_eq!(reader.locations[&17].lot, 99, "kind {kind}");
+        drop(readers);
+        assert_eq!(visited_lot(), joins.then_some(99), "kind {kind}");
+        assert!(mounted.unsupported_calls()?.is_empty());
+    }
+    Ok(())
+}
+
+fn manager_of_vehicle() -> Option<u64> {
+    let readers = READERS.lock().unwrap();
+    manager_of_object(readers.active.as_ref().unwrap(), 17)
+}
+
+/// A script may put a car down that still follows a route.
+#[test]
+fn a_car_on_a_route_joins_the_lot_it_is_put_on() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _resources = mount_stage_and_lots(&[(5, 30.), (99, 60.)])?;
+    let mounted = mount_visiting_vehicle(2, None)?;
+    {
+        let mut readers = READERS.lock().unwrap();
+        let followers = &mut readers.active.as_mut().unwrap().routes.followers;
+        followers.insert(17, routes::follow::Follower::without_paths());
+    }
+    set_position_of(17, [60.5, 0., 40.5]);
+    assert_eq!(manager_of_vehicle(), Some(99));
+    assert_eq!(visited_lot(), Some(99));
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+const PRODUCT: oh_dbpf::Tgi = oh_dbpf::Tgi {
+    type_id: oh_formats::types::OBJD,
+    group: 0,
+    instance: 3,
+};
+
+/// No lot takes a stroller over, but the world does.
+#[test]
+fn a_stroller_joins_only_the_world() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut product = placement::lot_mounted::tests::catalog_definition(0x15, &[0; 5]);
+    // The first subcategories are followed by three more words.
+    let high = product.len() - 16;
+    for stroller in [true, false] {
+        product[high..][..4].copy_from_slice(&(u32::from(stroller) << 23).to_le_bytes());
+        assert_eq!(oh_formats::objd::catalog_is_stroller(&product)?, stroller);
+        let lots = [(5, 30.), (99, 60.)];
+        let _resources = mount_stage_lots_and(&lots, Some((PRODUCT, &product)))?;
+        let mounted = mount_visiting_vehicle(2, Some(PRODUCT))?;
+        set_position_of(17, [60.5, 0., 40.5]);
+        let expected = if stroller { 5 } else { 99 };
+        assert_eq!(manager_of_vehicle(), Some(expected));
+        set_position_of(17, [-200., 0., 40.5]);
+        assert_eq!(manager_of_vehicle(), Some(GLOBAL));
+        assert!(mounted.unsupported_calls()?.is_empty());
+    }
+    Ok(())
+}
+
+/// A car whose product cannot be read may be a stroller.
+#[test]
+fn a_car_with_an_unreadable_product_is_not_moved() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let lots = [(5, 30.), (99, 60.)];
+    let _resources = mount_stage_lots_and(&lots, Some((PRODUCT, &[1, 2, 3])))?;
+    let mounted = mount_visiting_vehicle(2, Some(PRODUCT))?;
+    let pose = || {
+        let readers = READERS.lock().unwrap();
+        readers.active.as_ref().unwrap().world.world_pose(17)
+    };
+    let before = pose();
+    placement::REFUSED.with(|refused| refused.borrow_mut().take());
+    set_object_position(17, [60.5, 0., 40.5]);
+    assert_eq!(pose(), before);
+    assert_eq!(manager_of_vehicle(), Some(5));
+    let refused = placement::REFUSED.with(|refused| refused.borrow_mut().take());
+    assert_eq!(refused.as_deref(), Some("set_position"));
+    let calls = mounted.unsupported_calls()?;
+    assert!(calls
+        .iter()
+        .any(|call| format!("{call:?}").contains("Objects_SetPosition")));
+    Ok(())
+}
+
+/// The lot under a vehicle registers it, whatever lot it belongs to.
+#[test]
+fn a_rebuilt_lot_registers_only_the_vehicles_that_stand_on_it() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _resources = mount_stage_and_lots(&[(5, 30.), (99, 60.)])?;
+    let mounted = mount_visiting_vehicle(4, None)?;
+    set_position_of(17, [60.5, 0., 40.5]);
+    let rebuild =
+        |lot| motion::refresh_rooms(READERS.lock().unwrap().active.as_mut().unwrap(), lot);
+    rebuild(5)?;
+    assert_eq!(visited_lot(), None);
+    rebuild(99)?;
+    assert_eq!(visited_lot(), Some(99));
     assert!(mounted.unsupported_calls()?.is_empty());
     Ok(())
 }

@@ -1,6 +1,6 @@
 //! Built-in event name modifiers resolve the emitter and the optional target
 //! independently. The first name is a surface, the second a source type.
-use super::{rooms, saved_point_lot, READERS};
+use super::{rooms, saved_frame_lot, READERS};
 use oh_formats::{objd, types};
 use quick_xml::{events::Event, Reader};
 use std::sync::OnceLock;
@@ -75,7 +75,7 @@ fn floor(id: u64) -> Option<String> {
         .world
         .world_pose(id)?
         .position;
-    let (package, lot) = saved_point_lot(position)??;
+    let (package, lot) = saved_frame_lot(position).ok()??;
     let mut readers = READERS.lock().ok()?;
     rooms::surface::resolve(readers.active.as_mut()?, &package, lot, position).ok()?
 }
