@@ -104,13 +104,10 @@ impl OpenLot {
             probe.objects.set_lot_visibility(inside, outside);
             probe.objects.set_exterior_lod(env.use_shell != 0);
             let old = self.weather.state.environment;
-            let changed = probe
+            probe
                 .target
                 .set_diffuse_filter([env.lighting.probe_saturation, env.lighting.probe_intensity]);
-            if changed
-                || old.show_interior != env.show_interior
-                || old.show_exterior != env.show_exterior
-            {
+            if old.show_interior != env.show_interior || old.show_exterior != env.show_exterior {
                 probe.requested_at = None;
             }
         }
