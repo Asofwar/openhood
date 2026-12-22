@@ -132,7 +132,7 @@ pub(crate) fn release(handle: u32) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::collections::BTreeMap;
     use std::ptr;
@@ -141,6 +141,9 @@ mod tests {
     /// The managed side of the bridge: callbacks by queue handle.
     static BOUND: Mutex<BTreeMap<u32, usize>> = Mutex::new(BTreeMap::new());
     static SENT: Mutex<Vec<(u32, [u32; 3])>> = Mutex::new(Vec::new());
+    type Handler = Arc<dyn Fn([u32; 3]) + Send + Sync>;
+    /// What a queue's managed side does with an event besides logging it.
+    static HANDLERS: Mutex<BTreeMap<u32, Handler>> = Mutex::new(BTreeMap::new());
     /// An event with this ID releases its queue from the callback.
     const RELEASE: u32 = 0x8123_4567;
 
@@ -163,10 +166,35 @@ mod tests {
         _: i32,
     ) -> i32 {
         SENT.lock().unwrap().push((queue, [family, subtype, id]));
+        let handler = HANDLERS.lock().unwrap().get(&queue).cloned();
+        if let Some(handler) = handler {
+            handler([family, subtype, id]);
+        }
         if id == RELEASE {
             release(queue);
         }
         1
+    }
+
+    /// A queue whose events are logged and passed to `handler`.
+    #[cfg(native_stubs)]
+    pub(crate) fn connect(handler: impl Fn([u32; 3]) + Send + Sync + 'static) -> u32 {
+        oh_sacs_enable_events(Some(bind), Some(send));
+        let queue = create(ptr::NonNull::<c_void>::dangling().as_ptr());
+        HANDLERS.lock().unwrap().insert(queue, Arc::new(handler));
+        queue
+    }
+
+    /// Subtypes and identifiers sent to `queue` since the last call.
+    #[cfg(native_stubs)]
+    pub(crate) fn drain(queue: u32) -> Vec<(u32, u32)> {
+        let mut sent = SENT.lock().unwrap();
+        let (mine, rest) = sent.drain(..).partition(|&(to, _)| to == queue);
+        *sent = rest;
+        let mine: Vec<(u32, [u32; 3])> = mine;
+        mine.into_iter()
+            .map(|(_, [_, subtype, id])| (subtype, id))
+            .collect()
     }
 
     fn bridge() -> MutexGuard<'static, ()> {

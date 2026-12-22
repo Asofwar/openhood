@@ -1,0 +1,329 @@
+//! Script events of the clips a driver plays reach the driver's queue.
+
+use super::props::{end_clips, resources};
+use super::release::*;
+use super::*;
+use crate::saved_event_queues::{
+    release, retain,
+    tests::{connect, drain},
+};
+use crate::saved_native_reader::{self as reader, component_queries, sacs};
+use std::sync::atomic::{AtomicU32, Ordering};
+
+const SACS: u32 = 0x50;
+const ENTRY: u32 = 3;
+const SCRIPT: u32 = 6;
+const ONE_SHOT: u32 = 0;
+const PERSISTENT: u32 = 1;
+
+fn listen(handle: u32, subtype: u32, id: u32, operation: u32) {
+    with_driver(handle, |driver| {
+        driver.update_event_filter(SACS, subtype, id, operation);
+    });
+}
+
+/// A driver whose script listens to every script event and state entry.
+fn listening(handler: impl Fn([u32; 3]) + Send + Sync + 'static) -> (u32, u32) {
+    let handle = acquire_on_host();
+    let queue = connect(handler);
+    with_driver(handle, |driver| driver.attach_queue(retain(queue)));
+    listen(handle, SCRIPT, 0, PERSISTENT);
+    listen(handle, ENTRY, 0, PERSISTENT);
+    (handle, queue)
+}
+
+/// The same for a driver a save left on its way from state 1 to state 3.
+fn restored() -> Result<(u32, u32)> {
+    let saved = saved_on_the_way(LEAVE | WAIT_BRIDGE)?;
+    close(acquire_on_host());
+    let world = active(|reader| {
+        reader.payloads[0] = Some(SavedPayload::Driver(Box::new(saved)));
+        reader.sacs_drivers.insert(HOST, vec![0]);
+        reader.handle
+    });
+    let handle = reader::load_object(world, 0);
+    let queue = connect(|_| ());
+    with_driver(handle, |driver| driver.attach_queue(retain(queue)));
+    listen(handle, SCRIPT, 0, PERSISTENT);
+    Ok((handle, queue))
+}
+
+fn enter(handle: u32, state: u32) {
+    sacs::enter_sacs_state(handle, SOURCE, state);
+    sacs::update_sacs();
+}
+
+fn play(seconds: f32) {
+    assert!(component_queries::playback::advance(seconds, seconds));
+}
+
+#[test]
+fn each_event_is_sent_once_when_playback_reaches_its_time() -> Result<()> {
+    world!(world);
+    let (handle, queue) = listening(|_| ());
+    enter(handle, 2);
+    // The clip starts before the script hears that the state was entered.
+    assert_eq!(drain(queue), [(SCRIPT, 100), (ENTRY, 2)]);
+    play(0.125);
+    assert_eq!(drain(queue), []);
+    play(0.125);
+    assert_eq!(drain(queue), [(SCRIPT, 101)]);
+    play(0.);
+    assert_eq!(drain(queue), []);
+    end_clips();
+    assert_eq!(drain(queue), [(SCRIPT, 102)]);
+    end_clips();
+    assert_eq!(drain(queue), []);
+    release(queue);
+    assert!(world.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn one_long_frame_sends_all_events_in_order() -> Result<()> {
+    world!(world);
+    let (handle, queue) = listening(|_| ());
+    enter(handle, 2);
+    drain(queue);
+    play(60.);
+    assert_eq!(drain(queue), [(SCRIPT, 101), (SCRIPT, 102)]);
+    release(queue);
+    assert!(world.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_one_shot_handler_hears_one_event_and_a_persistent_one_every_replay() -> Result<()> {
+    world!(world);
+    let handle = acquire_on_host();
+    let queue = connect(|_| ());
+    with_driver(handle, |driver| driver.attach_queue(retain(queue)));
+    listen(handle, SCRIPT, 102, ONE_SHOT);
+    listen(handle, SCRIPT, 101, PERSISTENT);
+    for expected in [[(SCRIPT, 101), (SCRIPT, 102)].as_slice(), &[(SCRIPT, 101)]] {
+        enter(handle, 2);
+        play(0.5);
+        assert_eq!(drain(queue), expected);
+        end_clips();
+        end_clips();
+    }
+    release(queue);
+    assert!(world.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn an_interrupted_clip_sends_the_rest_to_its_own_driver() -> Result<()> {
+    world!(world);
+    let (handle, queue) = listening(|_| ());
+    enter(handle, 2);
+    play(0.25);
+    drain(queue);
+    let (other, theirs) = listening(|_| ());
+    enter(other, 3);
+    assert_eq!(playing(), clip(3).instance);
+    assert_eq!(drain(queue), [(SCRIPT, 102)]);
+    assert_eq!(drain(theirs), [(ENTRY, 3)]);
+    component_queries::stop_all_animation(HOST);
+    assert_eq!(drain(theirs), [(SCRIPT, 103)]);
+    component_queries::stop_all_animation(HOST);
+    end_clips();
+    assert_eq!(drain(queue), []);
+    assert_eq!(drain(theirs), []);
+    release(queue);
+    release(theirs);
+    assert!(world.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_driver_dropped_by_the_stop_of_its_host_still_sends_the_rest() -> Result<()> {
+    world!(world);
+    let (handle, queue) = listening(|_| ());
+    enter(handle, 2);
+    drain(queue);
+    assert_eq!(reader::stop_all_animation(HOST), 0);
+    assert!(with_driver(handle, |_| ()).is_none());
+    assert_eq!(drain(queue), [(SCRIPT, 101), (SCRIPT, 102)]);
+    release(queue);
+    assert!(world.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_restored_driver_dropped_by_the_stop_of_its_host_sends_the_rest() -> Result<()> {
+    world!(world);
+    let (handle, queue) = restored()?;
+    sacs::update_sacs();
+    assert_eq!(playing(), clip(2).instance);
+    assert_eq!(drain(queue), [(SCRIPT, 100)]);
+    assert_eq!(reader::stop_all_animation(HOST), 0);
+    assert!(!driver_lives(handle));
+    assert_eq!(drain(queue), [(SCRIPT, 101), (SCRIPT, 102)]);
+    release(queue);
+    assert!(world.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+/// The save keeps the pose of a clip, not the driver's hold on it.
+#[test]
+fn a_clip_restored_from_a_save_sends_nothing() -> Result<()> {
+    world!(world);
+    let (_, queue) = restored()?;
+    active(|reader| {
+        let host = reader.components.get_mut(&HOST).unwrap();
+        host.restore_sample(clip(2), 0.125);
+    });
+    assert_eq!(playing(), clip(2).instance);
+    play(60.);
+    component_queries::stop_all_animation(HOST);
+    assert_eq!(playing(), 0);
+    assert_eq!(drain(queue), []);
+    release(queue);
+    assert!(world.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_released_driver_that_leaves_in_a_pass_still_sends_the_rest() -> Result<()> {
+    const INTERRUPT: u32 = 2;
+    world!(world);
+    let (handle, queue) = listening(|_| ());
+    enter(handle, 2);
+    drain(queue);
+    let flags = LEAVE | INTERRUPT;
+    assert_eq!(sacs::request_state(handle, SOURCE, 3, flags, 0, 0, 0), 0);
+    close(handle);
+    assert!(driver_lives(handle));
+    sacs::update_sacs();
+    assert!(!driver_lives(handle));
+    assert_eq!(playing(), clip(3).instance);
+    assert_eq!(drain(queue), [(SCRIPT, 101), (SCRIPT, 102), (ENTRY, 3)]);
+    release(queue);
+    assert!(world.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_handler_may_change_the_state_machine_and_destroy_objects() -> Result<()> {
+    world!(world);
+    let maker = acquire_on_host();
+    enter(maker, 1);
+    let cup = prop();
+    static DRIVER: AtomicU32 = AtomicU32::new(0);
+    let (handle, queue) = listening(move |[_, subtype, id]| {
+        if (subtype, id) == (SCRIPT, 101) {
+            let handle = DRIVER.load(Ordering::Acquire);
+            assert!(reader::destroy_dynamic(cup).is_some());
+            sacs::enter_sacs_state(handle, SOURCE, 3);
+            sacs::update_sacs();
+        }
+    });
+    DRIVER.store(handle, Ordering::Release);
+    enter(handle, 2);
+    drain(queue);
+    play(0.25);
+    assert_eq!(playing(), clip(3).instance);
+    assert_eq!(reader::object_is_valid(cup), 0);
+    // The new entry stops the clip, which still owes its last event.
+    assert_eq!(drain(queue), [(SCRIPT, 101), (SCRIPT, 102), (ENTRY, 3)]);
+    release(queue);
+    assert!(world.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_handler_decides_whether_the_next_event_of_the_frame_is_heard() -> Result<()> {
+    world!(world);
+    static DRIVER: AtomicU32 = AtomicU32::new(0);
+    let handle = acquire_on_host();
+    DRIVER.store(handle, Ordering::Release);
+    let queue = connect(|[_, _, id]| {
+        if id == 101 {
+            listen(DRIVER.load(Ordering::Acquire), SCRIPT, 102, ONE_SHOT);
+        }
+    });
+    with_driver(handle, |driver| driver.attach_queue(retain(queue)));
+    listen(handle, SCRIPT, 101, ONE_SHOT);
+    enter(handle, 2);
+    play(1.);
+    assert_eq!(drain(queue), [(SCRIPT, 101), (SCRIPT, 102)]);
+    release(queue);
+    assert!(world.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn events_after_the_host_was_destroyed_have_no_recipient() -> Result<()> {
+    world!(world);
+    let (handle, queue) = listening(|[_, _, id]| {
+        if id == 101 {
+            active(|world| world.pending_adds_started = true);
+            assert!(reader::destroy_saved(HOST).unwrap().is_some());
+        }
+    });
+    enter(handle, 2);
+    drain(queue);
+    play(1.);
+    assert_eq!(drain(queue), [(SCRIPT, 101)]);
+    release(queue);
+    assert!(world.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+/// The reaper's script waits for event 102 of the victim's graph to turn the
+/// victim into a ghost, and reaps the same Sim again without it.
+#[test]
+#[ignore = "requires the installed JAZZ and animation packages"]
+fn installed_death_graph_sends_the_ghost_event_once() -> Result<()> {
+    const DEATH: Tgi = Tgi {
+        type_id: GRAPH_TYPE,
+        group: 0,
+        instance: 0xbb78_7c50_667a_9366,
+    };
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let world = mount()?;
+    close(acquire_on_host());
+    let name = oh_formats::audio_tuning::name_hash;
+    let victim = name("y");
+    for (pose, rise) in [
+        ("PoseElectrocution", "ElectrocutionToFloat"),
+        ("PoseStarvation", "StarvationToFloat"),
+        ("PoseFreeze", "FreezeToFloat"),
+    ] {
+        let bytes = crate::object_factory::saved_or_catalog(DEATH)?.expect("death graph");
+        let graph = parse_graph_definitions(&bytes)?;
+        let handle = acquire_driver_with(HOST, DEATH, -2, |_| Ok(Some(Arc::new(graph))));
+        assert_eq!(handle >> 24, u32::from(DRIVER_TAG));
+        with_driver(handle, |driver| driver.set_actor(victim, HOST));
+        let queue = connect(|_| ());
+        with_driver(handle, |driver| driver.attach_queue(retain(queue)));
+        // Persistent, so that a second event would show.
+        listen(handle, SCRIPT, 0, PERSISTENT);
+        sacs::enter_sacs_state(handle, victim, name("Enter"));
+        let mut heard = Vec::new();
+        for (state, seconds) in [(pose, 20.), (rise, 20.), ("GhostFloating", 5.)] {
+            let code = sacs::request_state(handle, victim, name(state), LEAVE, 0, 0, 0);
+            assert_eq!(code, 0, "{state}");
+            let mut left = seconds;
+            while left > 0. {
+                sacs::update_sacs();
+                play(1. / 30.);
+                left -= 1. / 30.;
+            }
+            heard.push(drain(queue));
+            println!("{state}: {:?}", heard.last());
+        }
+        let ghost = heard
+            .iter()
+            .flatten()
+            .filter(|&&event| event == (SCRIPT, 102));
+        assert_eq!(ghost.count(), 1, "{pose}");
+        close(handle);
+        release(queue);
+    }
+    assert!(world.unsupported_calls()?.is_empty());
+    Ok(())
+}

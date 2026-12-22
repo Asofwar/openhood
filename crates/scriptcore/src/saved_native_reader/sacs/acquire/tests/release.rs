@@ -272,7 +272,7 @@ fn a_released_driver_whose_transition_is_refused_does_not_stay() -> Result<()> {
 }
 
 /// A driver on `HOST` saved on the way from state 1 to state 3.
-fn saved_on_the_way(flags: u32) -> Result<SavedDriver> {
+pub(super) fn saved_on_the_way(flags: u32) -> Result<SavedDriver> {
     use oh_formats::save_native::sacs::{Actor, Track};
     let actor = Actor {
         name: SOURCE,
@@ -579,7 +579,7 @@ fn acquire_patient() -> u32 {
 
 /// Another owner's clip on the second object, behind a protected one.
 fn play_foreign(handle: u32) {
-    use crate::saved_sacs::TrackChange;
+    use crate::saved_sacs::{Listener, TrackChange};
     let priority = with_driver(handle, |driver| driver.default_priority()).unwrap();
     active(|reader| {
         let change = TrackChange::Play {
@@ -591,7 +591,7 @@ fn play_foreign(handle: u32) {
             ticket: Arc::default(),
         };
         let other = reader.components.get_mut(&(HOST + 1)).unwrap();
-        assert!(other.apply_sacs(change).is_ok());
+        assert!(other.apply_sacs(change, Listener::Live(0)).is_ok());
     });
 }
 

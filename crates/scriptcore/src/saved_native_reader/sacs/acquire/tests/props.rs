@@ -68,10 +68,19 @@ pub(super) fn resources() -> Result<SavedWorldMount> {
         &bytes,
         false,
     )?;
-    for instance in [CLIP.instance, 76, 77] {
+    writer.add(
+        CLIP,
+        &component_queries::playback::fixture_clip(5, 0.125),
+        false,
+    )?;
+    // Half a second each, like the first one.
+    for (instance, events) in [
+        (76, [(100, 0.), (101, 0.25), (102, 0.5)].as_slice()),
+        (77, &[(103, 0.125)]),
+    ] {
         writer.add(
             Tgi { instance, ..CLIP },
-            &component_queries::playback::fixture_clip(5, 0.125),
+            &component_queries::playback::fixture_clip_with_events(5, 0.125, events),
             false,
         )?;
     }

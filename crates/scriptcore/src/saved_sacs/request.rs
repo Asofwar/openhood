@@ -57,8 +57,30 @@ pub(crate) struct Frame {
     pub enter_releases: Vec<EnterRelease>,
     #[cfg(native_stubs)]
     pub changed: BTreeSet<u64>,
+    /// Script events of the clips the changes stopped or started, each with
+    /// the number of `events` that are older.
+    pub clip_events: Vec<(usize, ClipEvent)>,
+    /// How many of `events` belong to changes that were applied before.
+    #[cfg(native_stubs)]
+    pub committed: usize,
     pub bridge: Option<(u32, u32)>,
     pub release: Vec<Bridge>,
+}
+
+/// The driver that started a clip. A restored driver can have several
+/// handles, and closing one of them does not end its clips.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(not(native_stubs), allow(dead_code))]
+pub(crate) enum Listener {
+    Live(u32),
+    Saved(usize),
+}
+
+/// A script event of a clip whose time has come.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ClipEvent {
+    pub listener: Listener,
+    pub id: u32,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

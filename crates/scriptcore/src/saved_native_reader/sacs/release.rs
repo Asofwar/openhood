@@ -9,7 +9,7 @@
 use super::super::SavedPayload;
 use super::{driver, schedule, Reader};
 #[cfg(native_stubs)]
-use super::{Frame, Origin, READERS};
+use super::{Frame, Listener, Origin, READERS};
 
 /// Whether a component still lists the driver behind `handle`.
 fn hosted(reader: &Reader, handle: u32) -> bool {
@@ -139,6 +139,7 @@ fn reset_drivers(reader: &mut Reader, guid: u64, frame: &mut Frame) -> usize {
             driver.stop_clips(frame);
             let origin = Origin::detached("stop_all", 0, Some(driver.graph_key()));
             super::commit(reader, frame, &origin);
+            super::settle_clip_events(reader, frame, |_, _| true);
             count += 1;
         }
     }
@@ -161,6 +162,7 @@ fn reset_drivers(reader: &mut Reader, guid: u64, frame: &mut Frame) -> usize {
             driver.request(0, RESET, 0, frame);
             driver.stop_clips(frame);
             super::commit(reader, frame, &origin);
+            super::settle_clip_events(reader, frame, |_, _| true);
             count += 1;
         }
     }
@@ -174,6 +176,22 @@ fn reset_drivers(reader: &mut Reader, guid: u64, frame: &mut Frame) -> usize {
         .runtime_driver_hosts
         .extend(left.into_iter().map(|handle| (handle, guid)));
     count
+}
+
+/// Whether `retire_idle` is about to end the work of this driver.
+#[cfg(native_stubs)]
+pub(super) fn retires(reader: &mut Reader, listener: Listener) -> bool {
+    let handle = match listener {
+        Listener::Live(handle) => Some(handle),
+        Listener::Saved(ordinal) => {
+            let mut handles = reader.object_handles.iter();
+            handles.find_map(|(&handle, &slot)| (slot == ordinal).then_some(handle))
+        }
+    };
+    handle.is_some_and(|handle| {
+        reader.closed_drivers.contains(&handle)
+            && driver(reader, handle).is_some_and(|driver| driver.is_idle())
+    })
 }
 
 /// Drops the closed drivers that have nothing left to do. Runs after every
