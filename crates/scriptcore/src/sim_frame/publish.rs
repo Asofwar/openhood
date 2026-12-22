@@ -304,7 +304,7 @@ fn visit_lot(
 
 #[cfg(native_stubs)]
 fn visit_sims(
-    read: impl Fn() -> Option<Vec<Node>> + std::panic::UnwindSafe,
+    read: impl Fn() -> Option<Vec<Node>> + std::panic::RefUnwindSafe,
     need: Option<NeedSimModelV1>,
     sink: Option<Sink>,
     context: *mut c_void,
