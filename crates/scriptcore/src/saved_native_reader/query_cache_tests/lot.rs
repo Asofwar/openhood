@@ -1213,6 +1213,16 @@ fn lot_lists_follow_a_holder_with_its_children() -> anyhow::Result<()> {
         found
     };
     assert_eq!(on(5), [17, STAGE, SIM]);
+    // A Sim keeps its manager, and so does what it holds: only the place of
+    // the held object changes, and no step names it.
+    attach_to(SIM);
+    follows("taken by a Sim", true, &[]);
+    set_position_of(SIM, AWAY);
+    follows("Sim walked on with it", true, &[17, SIM]);
+    assert_eq!(on(99), [17, SIM]);
+    set_position_of(SIM, HOME);
+    detach_from_parent(17);
+    follows("Sim came back and put it down", true, &[17, SIM]);
     set_position_of(STAGE, AWAY);
     follows("holder moved alone", true, &[STAGE]);
     assert_eq!(on(99), [STAGE]);
