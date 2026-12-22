@@ -6,7 +6,9 @@ use anyhow::{ensure, Context, Result};
 use oh_formats::lot::parse_slot_table;
 use oh_world::native_objects::{NativeParent, NativeTransform, SlotAttachment};
 
-use super::super::{look_target, record_unimplemented_in, Reader, SavedPlacedLocation, READERS};
+use super::super::{
+    is_new_clip_failure, look_target, record_unimplemented_in, Reader, SavedPlacedLocation, READERS,
+};
 
 pub(super) const BAD_CHILD: i32 = 1001;
 pub(super) const BAD_PARENT: i32 = 1002;
@@ -24,6 +26,8 @@ pub(in crate::saved_native_reader) struct Joint {
     /// Sim has no model yet. Set before the first wait is traced.
     waiting: bool,
     traced: bool,
+    /// An event of a clip made this link, so no script waits for it.
+    of_clip: bool,
 }
 
 /// A Sim is posed by its model, which needs the outfit's bone adjustments.
@@ -55,6 +59,7 @@ impl Joint {
             samples,
             waiting: lacks_model(reader, parent.guid),
             traced: false,
+            of_clip: false,
         })
     }
 
@@ -196,6 +201,13 @@ fn refresh(reader: &mut Reader, owner: Option<u64>) {
         }
         match binding.update(reader, child) {
             Ok(active) => active,
+            Err(error) if binding.of_clip => {
+                let name = format!("follow {child:016X}");
+                if is_new_clip_failure(reader, &format!("{error:#}"), &name) {
+                    eprintln!("Cannot {name} after a clip event: {error:#}");
+                }
+                true
+            }
             Err(error) => {
                 let entry = if binding.parent.flags[1] != 0 {
                     "Slots_AttachToBoneWithOffsetImpl"
@@ -391,7 +403,13 @@ pub(in crate::saved_native_reader) fn attach_to_joint(
         ..offset
     };
     let slot = slot.map(|slot| (slot.flags.is_some(), slot.matrix));
-    attach_joint(reader, child, local, bone, slot)
+    let code = attach_joint(reader, child, local, bone, slot)?;
+    if code == 0 {
+        if let Some(joint) = reader.slot_joints.get_mut(&child) {
+            joint.of_clip = true;
+        }
+    }
+    Ok(code)
 }
 
 /// The child and the owner in `local` are known to exist. A `slot` on the bone

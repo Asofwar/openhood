@@ -21,7 +21,7 @@ pub(super) use request::Place;
 #[cfg(any(native_stubs, test))]
 pub(super) use request::TrackChange;
 #[cfg(native_stubs)]
-pub(super) use request::{BoneLink, RoleAction};
+pub(super) use request::{BoneLink, EffectPlace, RoleAction};
 pub(super) use request::{
     Bridge, ClipAction, ClipEvent, EnterRelease, Frame, Listener, PreviousLink, Refusal,
 };

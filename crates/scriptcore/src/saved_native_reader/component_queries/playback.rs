@@ -9,7 +9,9 @@ use oh_formats::audio_layers::name_hash;
 use oh_formats::clip::{Event, EventKind};
 use oh_world::native_objects::{slot_rotation, NativeTransform};
 
-use crate::saved_sacs::{ActiveClip, BoneLink, ClipAction, ClipEvent, Listener, RoleAction};
+use crate::saved_sacs::{
+    ActiveClip, BoneLink, ClipAction, ClipEvent, EffectPlace, Listener, RoleAction,
+};
 
 use super::{
     key_from_bytes, record_unimplemented, refuse_animation, with_components, AnimationTracks,
@@ -140,7 +142,10 @@ pub(crate) fn advance(seconds: f32, unscaled: f32) -> bool {
             }
         }
         #[cfg(native_stubs)]
-        super::super::slot_links::advance(reader);
+        {
+            super::super::slot_links::advance(reader);
+            super::super::sacs::retire_clip_effects(reader);
+        }
     }
     let mut ok = true;
     for (owner, count, fired) in finished {
@@ -169,8 +174,12 @@ fn duration(bytes: &[u8]) -> anyhow::Result<f32> {
 }
 
 /// Events a clip still has to send, in the order of their times.
-#[derive(Clone, Debug, PartialEq)]
-struct PendingEvents(VecDeque<PendingEvent>);
+#[derive(Clone, Debug, Default, PartialEq)]
+struct PendingEvents {
+    queue: VecDeque<PendingEvent>,
+    /// Shared with the effects that end with the clip.
+    clip: Arc<()>,
+}
 
 #[derive(Clone, Debug, PartialEq)]
 struct PendingEvent {
@@ -183,11 +192,15 @@ struct PendingEvent {
 /// Hashes of the names a sound event looks for: `object` and `surface`.
 const OBJECT_ROLE: u32 = 0xb61d_e6b4;
 const SURFACE_ROLE: u32 = 0x6d56_a3be;
+/// The own name of a clip that gives none: `unknown_namespace`.
+const UNNAMED_CLIP: u32 = 0x8412_2b3d;
 
 fn role_action(
     event: &Event<'_>,
     mirrored: bool,
     named: impl Fn(u32) -> u32,
+    place: impl Fn(u32) -> EffectPlace,
+    own_name: u32,
 ) -> Option<RoleAction> {
     if event.kind == EventKind::DestroyProp {
         return Some(RoleAction::Destroy {
@@ -203,7 +216,7 @@ fn role_action(
     };
     if event.kind == EventKind::StopEffect {
         return Some(RoleAction::StopEffect {
-            start: named(event.role()?),
+            start: place(event.role()?),
         });
     }
     if let Some(effect) = event.effect() {
@@ -215,8 +228,9 @@ fn role_action(
         let mut link = link(effect.bone, offset);
         (link.occupy, link.keep) = (false, false);
         return Some(RoleAction::Effect {
-            start: named(effect.start),
-            target: named(effect.target),
+            start: place(effect.start),
+            // The own name of the clip comes before all tables.
+            target: (effect.target != own_name).then(|| named(effect.target)),
             link,
             name: std::str::from_utf8(event.name).ok()?.into(),
         });
@@ -270,7 +284,25 @@ impl PendingEvents {
             let role = names.as_ref().and_then(|names| names.get(&name));
             role.copied().unwrap_or(name)
         };
-        let pending: VecDeque<_> = table
+        let token = Arc::new(());
+        let place = |name| {
+            let role = names.as_ref().and_then(|names| names.get(&name));
+            let known = driver.is_some_and(|(listener, clip)| {
+                // A gait ends the effects of its clips itself.
+                listener == Listener::Gait || clip.names.is_assigned(name)
+            });
+            match role {
+                Some(&role) => EffectPlace::Role(role),
+                None if known => EffectPlace::Role(name),
+                None => EffectPlace::Clip {
+                    name,
+                    clip: Arc::clone(&token),
+                },
+            }
+        };
+        let own_name = oh_formats::clip::actor_hash(bytes).ok().flatten();
+        let own_name = own_name.unwrap_or(UNNAMED_CLIP);
+        let queue: VecDeque<_> = table
             .events
             .iter()
             .filter(|event| !event.disabled())
@@ -289,7 +321,7 @@ impl PendingEvents {
                         let (listener, clip) = driver?;
                         ClipAction::Role {
                             listener,
-                            action: role_action(event, clip.mirrored, named)?,
+                            action: role_action(event, clip.mirrored, named, place, own_name)?,
                         }
                     }
                     EventKind::Sound => {
@@ -321,18 +353,18 @@ impl PendingEvents {
                 })
             })
             .collect();
-        (!pending.is_empty()).then_some(Self(pending))
+        (!queue.is_empty()).then_some(Self { queue, clip: token })
     }
 
     fn name_roles(&self) -> bool {
         let role = |event: &PendingEvent| matches!(event.action, ClipAction::Role { .. });
-        self.0.iter().any(role)
+        self.queue.iter().any(role)
     }
 
     /// Everything up to and including `time`, however long the frame was.
     fn reach(&mut self, time: f32, fired: &mut Vec<ClipAction>) {
-        let due = self.0.partition_point(|event| event.time <= time);
-        fired.extend(self.0.drain(..due).map(|event| event.action));
+        let due = self.queue.partition_point(|event| event.time <= time);
+        fired.extend(self.queue.drain(..due).map(|event| event.action));
     }
 }
 
@@ -349,7 +381,7 @@ impl GaitEvents {
             ..ActiveClip::default()
         };
         PendingEvents::read(key, bytes, Some((Listener::Gait, &clip)))
-            .map(|events| Self(events.0.into_iter().collect()))
+            .map(|events| Self(events.queue.into_iter().collect()))
             .unwrap_or_default()
     }
 
@@ -452,7 +484,7 @@ impl Actor {
         let (Some(end), Some(mut events)) = (self.duration, self.events) else {
             return;
         };
-        events.0.retain(|event| event.survives_stop);
+        events.queue.retain(|event| event.survives_stop);
         events.reach(end + 1., fired);
     }
 

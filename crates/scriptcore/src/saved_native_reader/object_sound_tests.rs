@@ -1305,7 +1305,7 @@ fn a_playlist_of_a_clip_is_only_reported() -> Result<()> {
             reader.sounds.process_completions();
             assert_eq!(reader.sounds.take_finished(), [(id, Some(OWNER))]);
             assert_eq!(reader.unimplemented.get("Audio_Playlist").copied(), refused);
-            assert_eq!(reader.clip_sound_failures.len(), 1);
+            assert_eq!(reader.clip_failures.len(), 1);
         });
     }
     Ok(())
