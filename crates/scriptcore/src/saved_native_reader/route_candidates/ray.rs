@@ -27,7 +27,7 @@ use super::super::{
     physics_bodies::{body, BodySource, BodyState},
     sight::{
         self,
-        bridge::{model_bounds, ray_state},
+        bridge::{object_bounds, ray_state},
     },
     sim_shape, Reader,
 };
@@ -433,11 +433,7 @@ impl Reader {
             return Err(Unsupported);
         }
         let bounds = if spatial.model {
-            self.world
-                .model_bounds_source(guid)
-                .or(object.visual)
-                .and_then(model_bounds)
-                .ok_or(Unsupported)?
+            object_bounds(self, object)?.ok_or(Unsupported)?
         } else if spatial.effect {
             [[0.; 3], [5.; 3]]
         } else {
@@ -970,11 +966,9 @@ impl RouteScene {
         if !object.spatial.model {
             return Err("window model");
         }
-        let bounds = reader
-            .world
-            .model_bounds_source(guid)
-            .or(object.visual)
-            .and_then(model_bounds)
+        let bounds = object_bounds(reader, object)
+            .ok()
+            .flatten()
             .ok_or("window bounds")?;
         let location = object.location.ok_or("window location")?;
         let pose = reader.world.world_pose(guid).ok_or("window pose")?;

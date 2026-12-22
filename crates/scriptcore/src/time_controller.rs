@@ -163,10 +163,16 @@ pub(super) fn catalog_proxy<'a>(
     catalog: Tgi,
     read: &mut impl FnMut(Tgi) -> Result<Option<Cow<'a, [u8]>>>,
 ) -> Result<Tgi> {
-    let bytes = read(catalog)?.with_context(|| format!("missing catalog resource {catalog}"))?;
-    let key = objd::parse(&bytes)?
-        .model_link
-        .context("catalog has no model reference")?;
+    // Trees and street lamps of a world name their OBJK directly.
+    let key = if catalog.type_id == types::OBJK {
+        catalog
+    } else {
+        let bytes =
+            read(catalog)?.with_context(|| format!("missing catalog resource {catalog}"))?;
+        objd::parse(&bytes)?
+            .model_link
+            .context("catalog has no model reference")?
+    };
     if key.type_id == types::OBJK {
         let bytes = read(key)?.with_context(|| format!("missing object key {key}"))?;
         return objd::parse_objk(&bytes)?.context("object key has no visual proxy");
@@ -248,6 +254,24 @@ pub(crate) fn set_bone_rotation(guid: u64, bone: u32, period: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Trees and street lamps of a world name their OBJK as the catalog.
+    #[test]
+    fn a_catalog_that_is_an_object_key_names_its_model() -> Result<()> {
+        let key = |type_id, instance| Tgi {
+            type_id,
+            group: 0,
+            instance,
+        };
+        let model = key(types::MODL, 5);
+        let data = crate::object_factory::tests::objk_naming(&[], "modelKey", model);
+        let catalog = key(types::OBJK, 4);
+        let found = catalog_proxy(catalog, &mut |key| {
+            Ok((key == catalog).then(|| Cow::Owned(data.clone())))
+        })?;
+        assert_eq!(found, model);
+        Ok(())
+    }
 
     #[test]
     fn a_saved_rig_and_a_direct_model_share_the_resource_reader() -> Result<()> {

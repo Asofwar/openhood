@@ -184,65 +184,98 @@ fn restored_model_bounds_survive_a_null_key_and_a_failed_model_change() -> Resul
     Ok(())
 }
 
-/// A bunk bed helper has no model. Its catalog entry names the bed.
+/// The catalog of a saved object can name another model than the object has.
 #[test]
-fn a_restored_object_without_a_model_keeps_the_initial_box_in_every_query() -> Result<()> {
-    use super::super::{placement::mounted, restored_bounds_source, sight};
+fn scene_queries_measure_the_box_of_the_placement() -> Result<()> {
+    use super::super::{placement::mounted, sight};
     use oh_world::native_objects::appearance::Appearance;
 
     let _serial = TEST_WORLD.lock().unwrap_or_else(|error| error.into_inner());
-    const HELPER: u64 = 5;
-    let bed = Tgi {
-        instance: 0x73_0001,
+    let _resources = mount_proxy([-3., 0., -3., 3., 3., 3.])?;
+    const OBJECT: u64 = 5;
+    let known = Tgi {
+        instance: 0x84_0001,
         ..PROXY
     };
-    let corners = [[-1., 0., -2.], [1., 3., 2.]];
-    sight::bridge::remember_bounds(bed, corners);
-    let mut helper = object(HELPER);
-    helper.visual = Some(bed);
-    let initial = ModelBounds {
-        proxy_state: 0,
-        corners: sight::INITIAL_MODEL_BOUNDS,
+    let absent = Tgi {
+        instance: 0x84_0002,
+        ..PROXY
     };
-    let model = Tgi {
+    let catalog = [[-1., 0., -2.], [1., 3., 2.]];
+    sight::bridge::remember_bounds(known, catalog);
+    let model = |key: Tgi| Tgi {
         type_id: oh_formats::types::MODL,
-        ..bed
+        ..key
     };
-    let point = ModelBounds {
-        corners: [[0.; 3]; 2],
-        ..initial
-    };
-    let world = mount(vec![helper])?;
-    for (source, saved, expected) in [
-        (None, initial, sight::INITIAL_MODEL_BOUNDS),
-        (Some(model), initial, corners),
-        (None, point, corners),
-    ] {
+    let initial = sight::INITIAL_MODEL_BOUNDS;
+    let stored = [[-4., 0., -1.], [4., 2., 1.]];
+    let reread = [[-3., 0., -3.], [3., 3., 3.]];
+    // Model key, stored state and box, catalog model, measured box.
+    let cases = [
+        // A bunk bed helper has no model. Its catalog entry names the bed.
+        (None, 0, initial, known, initial),
+        (Some(model(PROXY)), 0, stored, known, stored),
+        (Some(model(PROXY)), 1, stored, known, stored),
+        (Some(model(absent)), 0, stored, absent, stored),
+        (Some(model(PROXY)), 0xff, stored, known, reread),
+    ];
+    for (model_source, proxy_state, corners, visual, expected) in cases {
+        let mut saved = object(OBJECT);
+        saved.visual = Some(visual);
+        saved.spatial.physics_visible_for_los = Some(true);
+        let world = mount(vec![saved])?;
         let mut readers = READERS.lock().unwrap();
         let reader = readers.active.as_mut().unwrap();
         reader.world.restore_appearance(
-            HELPER,
+            OBJECT,
             Appearance {
-                model_source: source,
-                saved_model_bounds: Some(saved),
-                bounds_source: restored_bounds_source(false, source, Some(saved)),
+                model_source,
+                saved_model_bounds: Some(ModelBounds {
+                    proxy_state,
+                    corners,
+                }),
                 ..Appearance::from_saved(Some(0), None)
             },
         );
         let object = reader
             .world
-            .get(reader.world.handle_for_guid(HELPER).unwrap())
+            .get(reader.world.handle_for_guid(OBJECT).unwrap())
             .unwrap();
-        let width = expected[1][0] - expected[0][0];
-        assert_eq!(reader.route_model_width(HELPER).ok(), Some(width));
+        let at = [12., 4., -8.];
+        let centre: Point =
+            std::array::from_fn(|i| at[i] + (expected[0][i] + expected[1][i]) * 0.5);
         assert_eq!(
             mounted::model_bounds(reader, object).ok().flatten(),
             Some(expected)
         );
+        let width = expected[1][0] - expected[0][0];
+        assert_eq!(reader.route_model_width(OBJECT).ok(), Some(width));
+        let ray = reader.shape_for_ray(OBJECT).ok().flatten().unwrap();
+        assert_eq!(ray.center, centre);
+        let record = sight::bridge::model_box_record(reader, OBJECT).unwrap();
+        assert_eq!(record.0, centre);
+        assert_eq!(
+            sight::bridge::unshaped_reach(reader, OBJECT),
+            sight::UnshapedReach::Point(centre, 0.)
+        );
+        drop(readers);
+        assert!(can_post_load(world.handle()));
     }
-    // A Sim has no model key either.
-    assert_eq!(restored_bounds_source(true, None, Some(initial)), None);
-    assert!(can_post_load(world.handle()));
+    // A Sim keeps the bounds of its catalog model.
+    let mut sim = object(SIM);
+    sim.visual = Some(known);
+    let _world = mount(vec![sim])?;
+    restore_sim(0, None, initial);
+    let readers = READERS.lock().unwrap();
+    let reader = readers.active.as_ref().unwrap();
+    let sim = reader
+        .world
+        .get(reader.world.handle_for_guid(SIM).unwrap())
+        .unwrap();
+    assert_eq!(
+        mounted::model_bounds(reader, sim).ok().flatten(),
+        Some(catalog)
+    );
     Ok(())
 }
 
@@ -303,6 +336,29 @@ fn a_catalog_refresh_uses_its_new_key_and_preserves_the_box_when_the_proxy_is_mi
     )
     .is_err());
     Ok(())
+}
+
+#[test]
+fn only_a_failure_to_read_a_model_resource_is_tried_again() {
+    let parse = |read: &mut Lookup<'_>| {
+        let data = read(PROXY)?.context("missing")?;
+        ensure!(*data == *b"good", "corrupt");
+        Ok(1)
+    };
+    let cache = Remembered::default();
+    let failed = remember(&cache, PROXY, &mut |_| Err(anyhow!("busy")), parse);
+    assert!(failed.is_err());
+    let good = &mut |_| Ok(Some(Cow::Borrowed(&b"good"[..])));
+    assert_eq!(remember(&cache, PROXY, good, parse).ok(), Some(1));
+    assert_eq!(
+        remember(&cache, PROXY, &mut |_| unreachable!(), parse).ok(),
+        Some(1)
+    );
+
+    let cache = Remembered::default();
+    let corrupt = &mut |_| Ok(Some(Cow::Borrowed(&b"evil"[..])));
+    assert!(remember(&cache, PROXY, corrupt, parse).is_err());
+    assert!(remember(&cache, PROXY, &mut |_| unreachable!(), parse).is_err());
 }
 
 #[test]

@@ -419,7 +419,7 @@ fn join_placement(
         #[cfg(native_stubs)]
         transfer,
         #[cfg(native_stubs)]
-        model_bounds: placement.model_bounds,
+        model_bounds: placement.model_bounds.map(known_box),
         #[cfg(native_stubs)]
         animation_rig: placement
             .animation_ref
@@ -475,6 +475,20 @@ fn resolve_key(keys: &KeyTable<'_>, ordinal: u16) -> Result<Option<Tgi>> {
         .copied()
         .context("missing lot key ordinal")?;
     Ok((key.type_id != 0 || key.group != 0 || key.instance != 0).then_some(key))
+}
+
+/// OpenHood once wrote created objects with 25 zero bytes for the state and
+/// the box. Reading the proxy again restores their box, and leaves the box
+/// of a model without extent at zero.
+#[cfg(native_stubs)]
+fn known_box(saved: lot::ModelBounds) -> lot::ModelBounds {
+    if saved.corners.as_flattened().iter().any(|&edge| edge != 0.) {
+        return saved;
+    }
+    lot::ModelBounds {
+        proxy_state: u8::MAX,
+        corners: crate::saved_native_reader::INITIAL_MODEL_BOUNDS,
+    }
 }
 
 #[cfg(test)]
@@ -693,6 +707,44 @@ mod tests {
                 allow_catalog_class_update: true,
             })
         );
+        Ok(())
+    }
+
+    /// OpenHood once saved created objects with 25 zero bytes here.
+    #[test]
+    #[cfg(native_stubs)]
+    fn a_zero_model_box_is_loaded_as_one_to_read_again() -> Result<()> {
+        let graph_bytes = graph_bytes();
+        let graph = save_objects::parse(&graph_bytes)?;
+        let mut body = [0; 48];
+        body[10..12].copy_from_slice(&u16::MAX.to_le_bytes());
+        for (state, height, expected) in [
+            (
+                0,
+                0.,
+                (u8::MAX, crate::saved_native_reader::INITIAL_MODEL_BOUNDS),
+            ),
+            (
+                1,
+                0.,
+                (u8::MAX, crate::saved_native_reader::INITIAL_MODEL_BOUNDS),
+            ),
+            (0, 3.5, (0, [[0.; 3], [0., 3.5, 0.]])),
+        ] {
+            body[20] = state;
+            body[37..41].copy_from_slice(&f32::to_le_bytes(height));
+            let model = (0x2954_e734, 14, &body[..]);
+            let package = package(CLASS, &[OBJECT], LOT_KEYS_GROUP, &[model])?;
+            let objects = parse(&package, &graph)?.objects;
+            let (proxy_state, corners) = expected;
+            assert_eq!(
+                objects[0].model_bounds,
+                Some(lot::ModelBounds {
+                    proxy_state,
+                    corners,
+                })
+            );
+        }
         Ok(())
     }
 

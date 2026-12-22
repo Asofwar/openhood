@@ -2717,11 +2717,6 @@ fn stage_native_world(
                 oh_world::native_objects::appearance::Appearance {
                     model_source: object.model_source,
                     saved_model_bounds: object.model_bounds,
-                    bounds_source: crate::saved_native_reader::restored_bounds_source(
-                        object.spatial.sim,
-                        object.model_source,
-                        object.model_bounds,
-                    ),
                     ..oh_world::native_objects::appearance::Appearance::from_saved(
                         object.model_material,
                         object.visual_state,
@@ -3412,6 +3407,48 @@ mod tests {
         }));
         assert!(lease.release(|handle| handle == 42));
         assert!(lease.release(|_| panic!("a released reader cannot be released again")));
+    }
+
+    /// The loader hands the box of each placement to the scene queries.
+    /// Objects refreshed from a catalog that is not installed stay unread.
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+    fn saved_objects_are_measured_by_the_box_of_their_placement() -> Result<()> {
+        extern "system" fn no_xml(_: *const u8, _: usize) -> *mut std::ffi::c_void {
+            std::ptr::null_mut()
+        }
+        crate::resources::oh_xml_enable(Some(no_xml));
+        let path = std::env::var_os("OPENHOOD_BOOT_SAVE").context("missing save slot")?;
+        let slot = IndexedSaveSlot::open(std::path::Path::new(&path))?;
+        let bytes = slot.active_world_objects()?;
+        let graph = save_objects::parse(&bytes)?;
+        let saved = saved_world_objects::parse(slot.active_world(), &graph)?;
+        let stored: Vec<_> = saved
+            .objects
+            .iter()
+            .filter(|object| object.spatial.model && !object.spatial.sim)
+            .map(|object| (object.guid, object.model_bounds))
+            .collect();
+        let identity = crate::world_name::for_save(&slot).ok();
+        let _mount =
+            save_resource_scope::mount_saved_world(slot.active_world_package(), identity, None)?;
+        let _staged = stage_native_world(saved, &slot, &graph)?;
+        let (mut measured, mut unread) = (0, 0);
+        for (guid, bounds) in stored {
+            let bounds = bounds.context("no stored box")?.corners;
+            let Some(found) = crate::saved_native_reader::map_tag::measured_box(guid) else {
+                unread += 1;
+                continue;
+            };
+            let differs = std::iter::zip(found.as_flattened(), bounds.as_flattened())
+                .any(|(found, stored)| (found - stored).abs() > 1e-3);
+            assert!(!differs, "{guid:016X} {found:?} {bounds:?}");
+            measured += 1;
+        }
+        eprintln!("boxes measured: {measured}, unread: {unread}");
+        assert_eq!(unread, 0);
+        assert!(measured > 12_000);
+        Ok(())
     }
 
     /// Plans every saved route from its follower and from the other
