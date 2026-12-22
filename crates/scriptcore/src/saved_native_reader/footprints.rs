@@ -82,6 +82,10 @@ pub(crate) enum ObjectFootprint {
 /// queried, including after the footprint is registered again.
 pub(super) fn bind_lock(reader: &mut super::Reader, guid: u64, created: bool) -> bool {
     let dynamic = reader.dynamic.get(&guid);
+    // The same holds for a saved object whose shape is built in play.
+    if dynamic.is_none() && super::motion::builds_shape(reader, guid) {
+        return true;
+    }
     let Some(routing) = reader.routing.as_mut() else {
         return dynamic.is_some();
     };
@@ -339,15 +343,24 @@ fn to_world(pose: NativeWorldPose, points: &[[f32; 2]]) -> Vec<[f32; 2]> {
     points.iter().map(project).collect()
 }
 
-/// Reads the areas of a created object that no query needed so far.
-pub(super) fn load_created(reader: &mut super::Reader, guid: u64) {
-    if let Some(ObjectFootprint::Created(keys, active)) = reader.footprints.get(&guid) {
-        if let Ok(Some(mut state)) = footprints::load_created(*keys) {
-            state.registered = *active;
-            reader
-                .footprints
-                .insert(guid, ObjectFootprint::Loaded(state));
+/// Reads the areas of an object that no query needed so far.
+pub(super) fn load_areas(reader: &mut super::Reader, guid: u64) {
+    let loaded = match reader.footprints.get(&guid) {
+        Some(ObjectFootprint::Created(keys, active)) => {
+            let created = footprints::load_created(*keys);
+            created.map(|state| {
+                state.map(|mut state| {
+                    state.registered = *active;
+                    state
+                })
+            })
         }
+        Some(ObjectFootprint::Saved(saved)) => footprints::load(saved.clone()),
+        _ => return,
+    };
+    if let Ok(Some(state)) = loaded {
+        let state = ObjectFootprint::Loaded(state);
+        reader.footprints.insert(guid, state);
     }
 }
 
@@ -457,6 +470,7 @@ fn with_loaded<R>(
     guid: u64,
     apply: impl FnOnce(&mut FootprintState, ShapeContext<'_>) -> Option<R>,
 ) -> Option<R> {
+    let created = reader.dynamic.contains_key(&guid) || super::motion::builds_shape(reader, guid);
     let ObjectFootprint::Loaded(state) = reader.footprints.get_mut(&guid)? else {
         return None;
     };
@@ -477,7 +491,7 @@ fn with_loaded<R>(
             routing: reader.routing.as_mut(),
             pose: reader.world.world_pose(guid),
             shape_pose: reader.shape_poses.get_mut(&guid),
-            created: reader.dynamic.contains_key(&guid),
+            created,
             revision: &mut reader.query_revision,
         },
     )
@@ -648,7 +662,8 @@ pub(super) struct ShapeContext<'a> {
     pub(super) pose: Option<NativeWorldPose>,
     /// Where its saved shapes were built and stand, when the owner has moved.
     pub(super) shape_pose: Option<&'a mut super::motion::ShapePose>,
-    /// [`super::motion::recarry`] builds the shape of a created object anew.
+    /// [`super::motion::recarry`] builds the shape anew, as
+    /// [`super::motion::builds_shape`] tells.
     pub(super) created: bool,
     /// Changed flags invalidate answers that read them.
     pub(super) revision: &'a mut u64,

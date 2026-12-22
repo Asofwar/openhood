@@ -4232,7 +4232,7 @@ pub(crate) fn remove_object_from_manager(guid: u64) {
     if let Some(routing) = reader
         .routing
         .as_mut()
-        .filter(|routing| !created && routing.has_owner(guid))
+        .filter(|routing| routing.has_transition(guid) || !created && routing.has_owner(guid))
     {
         let sends_exit = manager.is_some_and(|id| {
             id != 0 && (id == reader.global_object_group || reader.lot_ids.contains(&id))

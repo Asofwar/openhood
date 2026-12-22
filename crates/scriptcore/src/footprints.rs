@@ -17,6 +17,16 @@ pub(crate) struct SavedFootprint {
     pub(crate) states: [Vec<u32>; 2],
 }
 
+impl SavedFootprint {
+    /// One of the saved flag words lets its area take part in routing.
+    #[cfg(native_stubs)]
+    pub(crate) fn routes(&self) -> bool {
+        const ROUTING: u32 = AREA_ROUTING | AREA_ENABLED;
+        let mut flags = self.states.iter().flatten();
+        flags.any(|&flags| flags & ROUTING == ROUTING)
+    }
+}
+
 /// Area flag bit of placement areas that form the owner's routing obstacle.
 ///
 /// In the P01 save the saved type-4 outline of 6 050 single-shape owners is

@@ -437,6 +437,12 @@ impl SavedWorldRouting {
             || self.owned_shapes(owner).next().is_some()
     }
 
+    /// The save holds a shape of the owner on some lot.
+    #[cfg(native_stubs)]
+    pub(crate) fn has_saved_shape(&self, owner: u64) -> bool {
+        self.owned_shapes(owner).next().is_some()
+    }
+
     /// The owner's saved object shapes with their lots.
     fn owned_shapes(
         &self,

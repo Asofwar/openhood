@@ -421,6 +421,7 @@ struct Scene<'a> {
     generated: bool,
     /// No routing shape covers a cell. Shapes that arrive in play split the
     /// tree, which the coarse leaf of the standard ones does not allow.
+    /// GUID 11 is a saved object without a shape.
     unshaped: bool,
     /// Level -1 with a basement and a pool, and the routing shapes on it.
     basement: bool,
@@ -560,8 +561,17 @@ fn with_lot_scene(frame: [f32; 4], houseboat: bool, scene: &Scene, run: impl FnO
         }),
         ..sim.clone()
     };
+    let mut objects = vec![sim, furniture, owner, effect];
+    if scene.unshaped {
+        // A saved object on the lot without a saved routing shape.
+        objects.push(NativeObjectState {
+            guid: 11,
+            managed_record: Some(2),
+            ..objects[1].clone()
+        });
+    }
     let _mount = SavedNativeReader::mount(
-        NativeObjects::from_saved([sim, furniture, owner, effect]).unwrap(),
+        NativeObjects::from_saved(objects).unwrap(),
         [],
         vec![],
         2,
