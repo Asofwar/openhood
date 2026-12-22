@@ -3917,6 +3917,65 @@ mod tests {
         Ok(())
     }
 
+    /// `Lot.EnsureLotObjects` creates what a lot of its type lacks and destroys
+    /// what it has too many of. With the lot types of the save it does neither.
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+    fn every_lot_has_the_objects_of_its_type() -> Result<()> {
+        use crate::saved_native_reader::component_queries::{lot_kind, LotKindQuery};
+        extern "system" fn no_xml(_: *const u8, _: usize) -> *mut std::ffi::c_void {
+            std::ptr::null_mut()
+        }
+        crate::resources::oh_xml_enable(Some(no_xml));
+        let path = std::env::var_os("OPENHOOD_BOOT_SAVE").context("missing save slot")?;
+        let slot = IndexedSaveSlot::open(std::path::Path::new(&path))?;
+        let bytes = slot.active_world_objects()?;
+        let graph = save_objects::parse(&bytes)?;
+        let saved = saved_world_objects::parse(slot.active_world(), &graph)?;
+        let classes: Vec<_> = graph.classes().collect();
+        let mut boxes: HashMap<u64, [usize; 3]> =
+            saved.lot_added.iter().map(|&lot| (lot, [0; 3])).collect();
+        for object in &saved.objects {
+            let Some(script) = object.script else {
+                continue;
+            };
+            let (class, _) = graph
+                .typed_record(script.managed_record as usize)
+                .context("missing script record")?;
+            let name = classes[class].plain_name().unwrap_or_default();
+            let kind = match name.rsplit('.').next().unwrap_or_default() {
+                "Mailbox" | "MailboxWall" => 0,
+                "TrashcanOutside" => 1,
+                "PostBoxJobBoard"
+                | "TrashcanIndoorModernHouseboat"
+                | "Helm"
+                | "ResortFrontDesk"
+                | "SeasonalLotMarker" => 2,
+                _ => continue,
+            };
+            boxes
+                .get_mut(&object.group_id)
+                .context("a box outside every lot")?[kind] += 1;
+        }
+        let identity = crate::world_name::for_save(&slot).ok();
+        let _mount =
+            save_resource_scope::mount_saved_world(slot.active_world_package(), identity, None)?;
+        let staged = stage_native_world(saved, &slot, &graph)?;
+        let mut lots = [0; 2];
+        for (lot, found) in boxes {
+            let class = lot_kind(lot, LotKindQuery::Class) as usize;
+            let wanted = [[1, 1, 0], [0; 3]]
+                .get(class)
+                .with_context(|| format!("lot {lot:016X} has type {class}"))?;
+            assert_eq!(&found, wanted, "lot {lot:016X} of type {class}");
+            lots[class] += 1;
+        }
+        assert_eq!(lots, [46, 38]);
+        let unsupported = staged.reader.unsupported_calls()?;
+        assert_eq!(unsupported.get("World_GetLotType"), None);
+        Ok(())
+    }
+
     /// The staging path of the boot: Sim outfits are read before the world is mounted.
     #[test]
     #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE"]

@@ -101,6 +101,15 @@ public static class BootTraceTests
                 && !LotManager.GetLot(12).mIsEditable && !LotManager.GetLot(ulong.MaxValue).mIsEditable,
                 "stock callback registration preserves lot identities and flags");
 
+            var types = typeof(BootTrace).GetMethod("NotifySavedLotTypes", BindingFlags.Static | BindingFlags.NonPublic);
+            Require(types != null, "the scripts hear the type of a saved lot");
+            types.Invoke(null, new object[] { fixture, rows, 2 });
+            Require(LotManager.GetLot(11).mLotType == LotType.Commercial
+                && LotManager.GetLot(12).mLotType == LotType.Residential,
+                "a lot takes the type of its saved description");
+            Require(World.LotTypeEvents == "11=1 12=0 ",
+                "every saved lot is told once, in the order it was added, and the world lot is not");
+
             var groupArgs = new object[] { fixture, fixture, group };
             LoadSaveManager.Group = new ObjectGroup(group + 1);
             Require(Rejects(findAlarm, groupArgs), "reject a mismatched restored group");
@@ -1079,6 +1088,12 @@ namespace Sims3.SimIFace
         }
     }
 
+    public enum LotType
+    {
+        Residential,
+        Commercial
+    }
+
     public static class World
     {
         public static ObjectGuid GlobalObjectManagerId { get; set; }
@@ -1100,6 +1115,19 @@ namespace Sims3.SimIFace
         private static void OnLotAdded(ulong lotId, bool editable)
         {
             LotAdded(lotId, editable);
+        }
+
+        internal static string LotTypeEvents = "";
+
+        public static LotType GetLotType(ulong lotId)
+        {
+            return lotId == 11 ? LotType.Commercial : LotType.Residential;
+        }
+
+        private static void OnLotTypeChanged(ulong lotId, int lotType)
+        {
+            LotTypeEvents += lotId + "=" + lotType + " ";
+            Sims3.Gameplay.Core.LotManager.GetLot(lotId).mLotType = (LotType)lotType;
         }
 
         private static void OnFinishedLoadingSaveGame(uint count)
@@ -1166,6 +1194,7 @@ namespace Sims3.Gameplay.Core
     public class Lot
     {
         public readonly ulong mLotId;
+        public LotType mLotType;
         public readonly bool mIsEditable;
 
         public Lot(ulong id, bool editable)
