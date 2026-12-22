@@ -1119,6 +1119,62 @@ fn the_saved_front_doors_answer_a_search_with_a_created_tile() {
     });
 }
 
+/// A clip puts a laptop on a kitchen counter. Neither a range query nor the
+/// search for a free place may then lose track of where it stands.
+#[test]
+#[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+fn a_laptop_on_a_counter_leaves_queries_and_searches_answered() {
+    use crate::saved_native_reader::{range_query_candidates, slot_links, QueryKind};
+    use oh_world::native_objects::NativeTransform;
+    const LAPTOP: u64 = 0x880F_00E0_8440_2F50;
+    const COUNTER: u64 = 0x880F_00E0_8440_7090;
+    const SIM: u64 = 0x8B09_0051_4BB8_3B90;
+    with_p01(|package| {
+        let place = {
+            let mut readers = READERS.lock().unwrap();
+            let reader = readers.active.as_mut().unwrap();
+            let counter = reader.world.handle_for_guid(COUNTER).unwrap();
+            let key = reader.world.get(counter).unwrap().slot_resource.unwrap();
+            let table = crate::slots::find_slot_resource(key, |bytes| {
+                Ok(oh_formats::lot::parse_slot_table(bytes)?)
+            });
+            let table = table.unwrap().unwrap();
+            // A slot on the worktop.
+            let mut slots = table.containment.iter();
+            let slot = slots.find(|slot| slot.bone_hash != 0 && slot.matrix[1][3] > 0.5);
+            let slot = slot.unwrap();
+            let still = NativeTransform {
+                position: [0.; 3],
+                rotation: [0., 0., 0., 1.],
+                parent: None,
+            };
+            let bone = slot.bone_hash;
+            let code = slot_links::attach_to_joint(reader, LAPTOP, COUNTER, bone, still, false);
+            assert_eq!(code.unwrap(), 0);
+            assert!(reader.world.set_object_visible(LAPTOP, true));
+            let at = slot.matrix.map(|row| row[3]);
+            let counter = reader.world.world_pose(COUNTER).unwrap();
+            counter.transform_point(at)
+        };
+        const STREET: [f32; 3] = [1422.764, 10.98175, 1575.4402];
+        for (centre, near) in [(place, true), (STREET, false)] {
+            let found = range_query_candidates(centre, 0.5, QueryKind::Collect).unwrap();
+            assert_eq!(found.uncertain, [0; 0], "{centre:?}");
+            assert_eq!(found.confirmed.contains(&LAPTOP), near, "{centre:?}");
+        }
+        // Two refused calls of a played session.
+        const PAVEMENT: [f32; 3] = [1323.1195, 11.064148, 1630.3325];
+        for (start, flags, world_only) in [(STREET, 0x594, true), (PAVEMENT, 0, false)] {
+            let mut query = request();
+            (query.object, query.start, query.flags) = (SIM, start, flags);
+            (query.world_only, query.radius) = (world_only, 1e7);
+            query.lot.facings = 0xff;
+            let found = mounted::find(query, Some(package), |_, _| Ok(true));
+            assert!(found.is_ok(), "{start:?} {flags:#x} {:?}", found.err());
+        }
+    });
+}
+
 /// Gives a created object the body of a shown Sim.
 fn as_sim(object: u64, shape: crate::saved_native_reader::SavedSpatialShape) -> u64 {
     let mut readers = READERS.lock().unwrap();

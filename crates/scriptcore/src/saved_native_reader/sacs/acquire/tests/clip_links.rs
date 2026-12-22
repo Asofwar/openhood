@@ -198,6 +198,64 @@ fn a_clip_puts_an_object_in_a_hand_and_back_on_the_floor() -> Result<()> {
     Ok(())
 }
 
+/// The body of an object in a slot stands on the slot's own frame, not where
+/// the bone shows it, also when the two objects are of different groups.
+#[test]
+fn a_clip_leaves_the_body_on_the_frame_of_the_slot() -> Result<()> {
+    use reader::sight::{self, bridge};
+    stage!(handle, &[(PARENT | OCCUPY, 1, 0., &to_bone(HELD))]);
+    active(|reader| {
+        let item = reader.world.handle_for_guid(ITEM).unwrap();
+        let mut item = reader.world.get(item).unwrap().clone();
+        let host = reader.world.handle_for_guid(HOST).unwrap();
+        let host = reader.world.get(host).unwrap().clone();
+        item.group = host.group + 1;
+        item.spatial.model = true;
+        item.spatial.query_visible = true;
+        reader.world = NativeObjects::from_saved([host, item])?;
+        Ok::<_, anyhow::Error>(())
+    })?;
+    enter(handle);
+    active(|reader| {
+        assert_eq!(sight::chain_gap(reader, ITEM), None);
+        let body = bridge::ray_state(reader, ITEM).unwrap();
+        // The slot turns the offset by a quarter.
+        assert_eq!(body.position, [4. - 0.25, 2., 1. + 0.5]);
+        assert_ne!(
+            body.position,
+            reader.world.world_pose(ITEM).unwrap().position
+        );
+        // A query far away leaves the object out for certain.
+        let reach = bridge::unshaped_reach(reader, ITEM);
+        assert_eq!(reach.in_range([90., 0., 90.], 1.), Some(false));
+    });
+    Ok(())
+}
+
+#[test]
+fn the_body_of_an_object_on_a_bare_bone_stands_on_the_resting_bone() -> Result<()> {
+    stage!(handle, &[(PARENT, 1, 0., &to_bone(BARE))]);
+    enter(handle);
+    let place = |frame: [[f32; 4]; 3]| frame.map(|row| row[3]);
+    let record = || active(|reader| reader.world.record_frame(ITEM).map(place));
+    assert_eq!(record(), Some(BARE_AT));
+    // A script that names the bone itself gets the frame of its slot.
+    let local = |bone| NativeTransform {
+        position: [0.; 3],
+        rotation: [0., 0., 0., 1.],
+        parent: Some(NativeParent {
+            guid: SHELF,
+            slot_hash: bone,
+            flags: [0, 1],
+        }),
+    };
+    for (bone, at) in [(HELD, [4., 2., 1.]), (BARE, BARE_AT)] {
+        assert_eq!(reader::slot_links::attach_bone(ITEM, local(bone), false), 0);
+        assert_eq!(record(), Some(at));
+    }
+    Ok(())
+}
+
 #[test]
 fn an_object_returns_to_the_slot_it_came_from() -> Result<()> {
     stage!(
