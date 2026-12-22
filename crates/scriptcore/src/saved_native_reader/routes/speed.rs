@@ -261,3 +261,66 @@ impl Edits {
         }
     }
 }
+
+/// What one Sim that starts and stops costs the next search, among `others`
+/// that stand on the lot with the most shapes. Microseconds, in the order
+/// taking the contour out, the search after it, registering it again and the
+/// search after that; the median and the largest of each.
+pub(crate) fn time_sim_stops(others: u64) -> [(f64, f64); 4] {
+    const FIRST: u64 = 0x5151_0000;
+    let package = crate::save_resource_scope::active_package().ok().flatten();
+    let mut readers = super::super::READERS.lock().expect("reader lock");
+    let reader = readers.active.as_mut().expect("mounted reader");
+    let cache = &reader.routes.cache;
+    let routing = reader.routing.as_mut().expect("routing");
+    cache.fill(routing, || package);
+    let mut shapes = std::collections::HashMap::<u64, usize>::new();
+    for (lot, _) in routing.saved_shapes() {
+        *shapes.entry(lot.id()).or_default() += 1;
+    }
+    let (&lot, &most) = shapes
+        .iter()
+        .max_by_key(|&(&lot, &count)| (count, lot))
+        .expect("shapes");
+    let to = *routing.placement(lot).expect("placement");
+    let around = |guid: u64| -> Vec<[f32; 2]> {
+        let place = guid - FIRST;
+        let (x, z) = ((place % 8) as f32 * 2. + 2., (place / 8) as f32 * 2. + 2.);
+        [[-0.2, -0.3], [-0.2, 0.3], [0.2, 0.3], [0.2, -0.3]]
+            .map(|[u, v]: [f32; 2]| {
+                let [x, _, z] = to.local_to_world([x + u, 0., z + v]);
+                [x, z]
+            })
+            .to_vec()
+    };
+    let stop = |routing: &mut crate::saved_world_routing::SavedWorldRouting, guid| {
+        let placed = routing.register_sim_contour(guid, (lot, 0), 0, around(guid), true);
+        placed.expect("a contour");
+    };
+    for guid in FIRST..FIRST + others + 1 {
+        stop(routing, guid);
+    }
+    cache.edited_portals(routing).expect("tables");
+    let mut times: [Vec<f64>; 4] = Default::default();
+    let mut timed = |step: usize, run: &mut dyn FnMut()| {
+        let started = Instant::now();
+        run();
+        times[step].push(started.elapsed().as_secs_f64() * 1e6);
+    };
+    for _ in 0..200 {
+        timed(0, &mut || {
+            routing.clear_sim_contour(FIRST).expect("cleared")
+        });
+        timed(1, &mut || drop(cache.edited_portals(routing)));
+        timed(2, &mut || stop(routing, FIRST));
+        timed(3, &mut || drop(cache.edited_portals(routing)));
+    }
+    println!("SIM_STOP_LOT lot={lot:016X} shapes={most} others={others}");
+    for guid in FIRST..FIRST + others + 1 {
+        routing.clear_sim_contour(guid).expect("cleared");
+    }
+    times.map(|mut times| {
+        times.sort_unstable_by(f64::total_cmp);
+        (times[times.len() / 2], times[times.len() - 1])
+    })
+}

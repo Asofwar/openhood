@@ -143,7 +143,7 @@ fn what_is_not_established_is_refused_by_name() {
 fn table(portal: PortalObject) -> LotPortals {
     let portal = Arc::new(portal);
     LotPortals {
-        connectivity: LotConnectivity {
+        connectivity: Arc::new(LotConnectivity {
             lot_id: LOT,
             portal_list: vec![portal.clone()],
             areas: vec![
@@ -157,7 +157,7 @@ fn table(portal: PortalObject) -> LotPortals {
                 },
             ],
             ..LotConnectivity::default()
-        },
+        }),
         ..LotPortals::default()
     }
 }
@@ -271,7 +271,7 @@ fn tables(package: &Package) -> (Vec<LotView>, Vec<(u64, LotPortals)>) {
 
 fn without_variants(tables: &mut [(u64, LotPortals)]) {
     for (_, table) in tables {
-        for portal in &mut table.connectivity.portal_list {
+        for portal in &mut table.connectivity_mut().portal_list {
             let portal = Arc::make_mut(portal);
             portal.variants.clear();
             portal.permissions = u64::MAX;

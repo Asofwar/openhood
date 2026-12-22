@@ -319,7 +319,7 @@ impl PathWorld for SavedSearchWorld<'_> {
     ) -> Result<PortalPlan, Unsupported> {
         self.trace_stage("path.portals");
         let result = if let Some(world) = self.lot_portals(lot, Some(call.params.path_type)) {
-            let mut connectivity = world.lot.connectivity.clone();
+            let mut connectivity = (*world.lot.connectivity).clone();
             let answer = portal_walk::walk(&world, &mut connectivity, call, output)?;
             self.world_failure()?;
             answer

@@ -2829,6 +2829,36 @@ fn a_portal_slot_follows_every_edit_as_the_refreshed_tables_do() {
         assert_eq!(ask(), varied);
         edit(&|reader| reader.portal_edits.set_cost(LOT, 8, 7.));
         assert_eq!(ask(), varied);
+        // The next search sees an edit of a passage. The cached tables and
+        // those of a search from before do not, although they share the rest.
+        edit(&|reader| {
+            let of_search = |reader: &super::Reader| {
+                let world = super::SavedSearchWorld::from_routing(
+                    reader,
+                    package,
+                    &reader.routes.cache,
+                    &|_, _| None,
+                    Default::default(),
+                    Default::default(),
+                    None,
+                )
+                .unwrap();
+                let tables = world.lot_portals(LOT, None).unwrap().lot;
+                Arc::clone(&tables.connectivity)
+            };
+            let of_cache = |reader: &super::Reader| {
+                let routing = reader.routing.as_ref().unwrap();
+                let tables = reader.routes.cache.edited_portals(routing).unwrap();
+                let (_, tables) = tables.iter().find(|&&(lot, _)| lot == LOT).unwrap();
+                Arc::clone(&tables.connectivity)
+            };
+            let (older, cached) = (of_search(reader), of_cache(reader));
+            let before = [&older, &cached].map(|tables| (**tables).clone());
+            reader.portal_edits.set_cost(LOT, 8, 9.);
+            assert_ne!(of_search(reader), older);
+            assert!(Arc::ptr_eq(&of_cache(reader), &cached));
+            assert_eq!([&older, &cached].map(|tables| (**tables).clone()), before);
+        });
         // A lock change and a shape edit leave the ends alone.
         edit(&|reader| {
             let routing = reader.routing.as_mut().unwrap();
@@ -2853,7 +2883,7 @@ fn a_portal_slot_follows_every_edit_as_the_refreshed_tables_do() {
             )
             .unwrap();
             let tables = world.lot_portals(LOT, None).unwrap().lot;
-            let rebuilt = tables.connectivity.clone();
+            let rebuilt = (*tables.connectivity).clone();
             drop(world);
             reader.portal_edits.publish(LOT, rebuilt);
             assert_eq!(reader.portal_edits.pending().count(), 0);
