@@ -3827,18 +3827,25 @@ pub(crate) fn move_object_to_manager(guid: u64, destination: u64) {
     if source == Some(destination) {
         return;
     }
-    // An inventory item transferred from the world group remains out of world.
-    if source == Some(reader.global_object_group)
-        && reader.lot_ids.contains(&destination)
-        && object.managed_record.is_some()
-        && object.location.is_some_and(unplaced_location)
+    // An inventory item stays out of the world whichever manager holds it.
+    let item = object.location.is_some_and(unplaced_location)
         && object.transform.is_some_and(|transform| {
             transform.parent.is_none() && transform.position == DETACHED_POSITION
         })
-        && !reader.locations.contains_key(&guid)
+        && !reader.locations.contains_key(&guid);
+    let saved = object.managed_record.is_some() && source.is_some_and(|manager| manager != 0);
+    if item && (destination == reader.global_object_group || reader.lot_ids.contains(&destination))
     {
-        lot_roster::transfer_saved(reader, guid, destination);
-        return;
+        if reader.dynamic.contains_key(&guid) {
+            if !reader.unmanaged.contains_key(&guid)
+                && lot_roster::transfer_created(reader, guid, destination)
+            {
+                return;
+            }
+        } else if saved {
+            lot_roster::transfer_saved(reader, guid, destination);
+            return;
+        }
     }
     if destination == reader.global_object_group && lot_roster::return_to_global(reader, guid) {
         return;
@@ -5498,8 +5505,16 @@ impl Reader {
         }
         let outside = SavedPlacedLocation::outside(location.level);
         #[cfg(any(native_stubs, test))]
-        if self.dynamic.contains_key(&guid) {
-            return Some(outside);
+        if let Some(dynamic) = self.dynamic.get(&guid) {
+            // An item out of the world takes the lot of its manager.
+            #[cfg(native_stubs)]
+            let lot = dynamic
+                .manager
+                .filter(|manager| unplaced_location(location) && self.lot_ids.contains(manager))
+                .unwrap_or(0);
+            #[cfg(not(native_stubs))]
+            let (lot, _) = (0, dynamic);
+            return Some(SavedPlacedLocation { lot, ..outside });
         }
         if unplaced_location(location) {
             #[cfg(native_stubs)]
@@ -8344,6 +8359,29 @@ mod tests {
             assert_eq!(dynamic.script.as_ref(), Some(&script));
             drop(readers);
             assert_eq!(object_manager_id(created.guid), 0);
+            // A created inventory item joins the manager of its owner and
+            // follows it from lot to lot without entering the world.
+            let item = stage_object(jazz, None, None, None, true, appearance)?;
+            stage_script(item, script.clone())?;
+            assert!(publish_object(item));
+            let item = item.guid;
+            {
+                let mut readers = READERS.lock().unwrap();
+                let reader = readers.active.as_mut().unwrap();
+                reader.lot_ids.insert(98);
+                location_events::start(reader);
+            }
+            for (manager, lot) in [(99, 99), (98, 98), (59, 0), (99, 99)] {
+                move_object_to_manager(item, manager);
+                assert_eq!(object_manager_id(item), manager);
+                assert_eq!(object_location(item), Some((lot, i32::MAX, -1)));
+                assert_eq!(object_position(item), DETACHED_POSITION);
+                let mut readers = READERS.lock().unwrap();
+                let update = location_events::next(readers.active.as_mut().unwrap());
+                assert_eq!(update.map(|u| (u.object, u.lot)), Some((item, lot)));
+            }
+            assert!(replacement.unsupported_calls()?.is_empty());
+            assert_eq!(destroy_dynamic(item), Some(true));
             let position = [33.0, 9.0, 12.0];
             assert_eq!(
                 add_object_to_managers(created.guid, 59, position, [-1.0, 0.0, 0.0],),

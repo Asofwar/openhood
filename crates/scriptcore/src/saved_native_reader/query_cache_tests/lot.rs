@@ -699,6 +699,11 @@ fn returning_inventory_leaves_the_lot_roster_and_clears_the_location_lot() {
     check(LOTS[0], -1, &[1], &[]);
     move_object_to_manager(9, LOTS[1]);
     assert_eq!(object_manager_id(9), LOTS[1]);
+    move_object_to_manager(9, LOTS[0]);
+    assert_eq!(object_manager_id(9), LOTS[0]);
+    check(LOTS[0], -1, &[1, 9], &[]);
+    check(LOTS[1], -1, &[], &[]);
+    move_object_to_manager(9, LOTS[1]);
     assert_eq!(globals(), [8, 7]);
     check(LOTS[1], -1, &[9], &[]);
     check(LOTS[1], 15, &[], &[]);

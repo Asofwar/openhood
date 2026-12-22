@@ -37,6 +37,21 @@ pub(super) fn transfer_saved(reader: &mut Reader, guid: u64, destination: u64) {
     reader.query_revision = reader.query_revision.wrapping_add(1);
 }
 
+/// The same change for a created item. One that no manager held only joins.
+#[cfg(native_stubs)]
+pub(super) fn transfer_created(reader: &mut Reader, guid: u64, destination: u64) -> bool {
+    let Some(handle) = reader.world.handle_for_guid(guid) else {
+        return false;
+    };
+    if super::register_created_object(reader, handle, guid, destination, None).is_none() {
+        return false;
+    }
+    reader.object_tuning.forget(guid);
+    reader.locations.moved(guid);
+    reader.query_revision = reader.query_revision.wrapping_add(1);
+    true
+}
+
 pub(super) fn return_to_global(reader: &mut Reader, guid: u64) -> bool {
     let Some(&(manager, _)) = reader.joined_managers.get(&guid) else {
         return false;
