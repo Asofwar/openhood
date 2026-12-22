@@ -44,6 +44,25 @@ public static class BootTraceTests
             Require((int)failures.GetValue(null, null) == 1 && output.ToString().StartsWith(
                 "OBJECT_EVENT_FAILED event=17 object=0000000000000005 lot=000000000000000B count=1 exception=System.InvalidOperationException: handler"),
                 "a failed object event is counted and named");
+
+            // Like an object's own script: both events and an effect's end count.
+            register.Invoke(null, new object[] { 3u, 0u, type, destruction });
+            output = new System.IO.StringWriter();
+            Console.SetError(output);
+            try
+            {
+                raise.Invoke(null, new object[] { 17u, 5ul, 11ul, 2, -1 });
+                raise.Invoke(null, new object[] { 17u, 5ul, 11ul, 2, -1 });
+                raise.Invoke(null, new object[] { 19u, 5ul, 0ul, 0, 0 });
+                bridge.GetMethod("DeliverEffectFinished", statics).Invoke(null, new object[] { 9ul });
+            }
+            finally { Console.SetError(error); }
+            string report = System.Text.Encoding.UTF8.GetString(BootTrace.ScriptFailureReport());
+            Require(report.Contains("; callback object event 17 System.InvalidOperationException 3")
+                && report.Contains("; callback object event 19 System.InvalidOperationException 1")
+                && report.Contains("; callback effect finished "), "events are script failures: " + report);
+            Require(output.ToString().Split(new[] { "OBJECT_EVENT_FAILED" }, StringSplitOptions.None).Length == 3,
+                "only counts 2 and 4 are printed: " + output);
         }
         finally
         {
@@ -409,8 +428,10 @@ public static class BootTraceTests
 
     private sealed class DerivedQueryTarget : QueryTarget { }
 
-    private sealed class QueryProxy
+    private sealed class QueryProxy : IDisposable
     {
+        public int Disposals;
+        public void Dispose() { ++Disposals; }
         private readonly object target;
         private readonly Action read;
 
@@ -644,6 +665,8 @@ public static class BootTraceTests
         Require((int)barrierType.GetProperty("Pending", instance).GetValue(barrier, null) == 1,
             "saved deletion consumes exactly its own startup reservation");
         Require(lookup.Invoke(null, call) == null, "deleted saved proxies are no longer visible");
+        Require(((QueryProxy)proxies[1UL]).Disposals == 0 && ((QueryProxy)proxies[2UL]).Disposals == 0,
+            "a scope that is not active yet disposes nothing");
         var promoted = new List<ulong>();
         Action<ulong, object> register = (id, proxy) => promoted.Add(id);
         boot.GetMethod("PublishSavedPendingAdds", statics).Invoke(null,

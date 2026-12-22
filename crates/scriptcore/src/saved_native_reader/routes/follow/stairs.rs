@@ -346,7 +346,7 @@ pub(super) fn advance(seconds: f32) -> bool {
     for (stairs, actor, success) in finished {
         if !COMPLETED
             .get()
-            .is_some_and(|notify| notify(stairs, actor, u8::from(success)) == 1)
+            .is_some_and(|notify| crate::callback::ran(notify(stairs, actor, u8::from(success))))
         {
             valid = false;
             if let Ok(mut readers) = READERS.lock() {

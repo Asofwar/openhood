@@ -66,7 +66,9 @@ impl Drop for Delegates {
 impl Delegates {
     fn apply(&self, window: u32, property: u32, kind: u16, value: &PropertyValue) -> bool {
         let write = |address, bytes| {
-            (self.bridge.apply)(self.token, window, property, kind, address, bytes) == 1
+            crate::callback::ran((self.bridge.apply)(
+                self.token, window, property, kind, address, bytes,
+            ))
         };
         match value {
             PropertyValue::Bool(value) => write(std::ptr::from_ref(&i32::from(*value)).cast(), 4),
@@ -115,9 +117,9 @@ impl CustomProperty {
         let getter = (!get.is_null()).then(|| {
             let pair = pair.clone();
             Arc::new(move |window, property| {
-                pair.as_ref()
-                    .zip(READER.get())
-                    .is_some_and(|(pair, read)| read(pair.token, window, property, kind) == 1)
+                pair.as_ref().zip(READER.get()).is_some_and(|(pair, read)| {
+                    crate::callback::ran(read(pair.token, window, property, kind))
+                })
             }) as Getter
         });
         let setter = (!set.is_null()).then(|| {

@@ -87,10 +87,7 @@ namespace OpenHood.Compat
             }
             catch (Exception error)
             {
-                while (error is TargetInvocationException && error.InnerException != null)
-                    error = error.InnerException;
-                Console.Error.WriteLine("Sound modifier failed in script for " + text + ": "
-                    + error.GetType().FullName + ": " + error.Message + Environment.NewLine + error.StackTrace);
+                ManagedTaskBridge.CallbackFailed("sound modifier " + kind, objectId, error);
                 return 0;
             }
             if (kind == Sim)

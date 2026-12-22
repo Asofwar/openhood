@@ -288,8 +288,15 @@ fn run_saved_session(
         after_workload: after_workload?,
     };
     stage(&window.summary(ended?))?;
+    // A live session plays on after a script error. A measurement must not hide it.
+    let scripts = if output.is_some() {
+        boot_result(host.invoke_static(BOOT_TRACE, "ScriptFailureReport", &[])?)
+            .context("a script failed during the measured run")
+    } else {
+        Ok(())
+    };
     let profile = profile?;
-    window.publish(output, mono.zip(profile.as_ref()))
+    window.publish(output, mono.zip(profile.as_ref()), scripts)
 }
 
 impl WindowDriver for ScriptHost {
@@ -360,8 +367,9 @@ impl SavedProfileWindow {
         &mut self,
         output: Option<&Path>,
         mono: Option<(&Path, &impl Serialize)>,
+        scripts: Result<()>,
     ) -> Result<()> {
-        let valid = self.validate(output.is_some());
+        let valid = self.validate(output.is_some()).and(scripts);
         self.invalid = valid.as_ref().err().map(|error| format!("{error:#}"));
         if let Some((path, profile)) = mono {
             write_profile(path, profile)?;
@@ -573,12 +581,22 @@ mod tests {
         let [window, profile] =
             ["window.json", "mono.json"].map(|name| directory.path().join(name));
         let error = run
-            .publish(Some(&window), Some((&profile, &7)))
+            .publish(Some(&window), Some((&profile, &7)), Ok(()))
             .unwrap_err();
         assert_eq!(error.to_string(), "1 memories refused for a missing model");
         assert_eq!(read("window.json")["photos_missed"], 1);
         assert_eq!(read("window.json")["invalid"], error.to_string());
         assert_eq!(read("mono.json"), 7);
+        run.photos_missed = 0;
+        let [window, profile] =
+            ["failed.json", "failed-mono.json"].map(|name| directory.path().join(name));
+        let failed = Err(anyhow::anyhow!("a script failed"));
+        let error = run
+            .publish(Some(&window), Some((&profile, &8)), failed)
+            .unwrap_err();
+        assert_eq!(error.to_string(), "a script failed");
+        assert_eq!(read("failed.json")["invalid"], error.to_string());
+        assert_eq!(read("failed-mono.json"), 8);
     }
 
     #[test]

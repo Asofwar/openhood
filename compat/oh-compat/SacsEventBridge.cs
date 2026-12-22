@@ -48,8 +48,7 @@ namespace OpenHood.Compat
             }
             catch (Exception error)
             {
-                Console.Error.WriteLine("Unable to deliver a clip list. " + error);
-                return 0;
+                return ManagedTaskBridge.CallbackStatus("clip list", task, error, 0);
             }
         }
 
@@ -78,8 +77,7 @@ namespace OpenHood.Compat
             }
             catch (Exception error)
             {
-                Console.Error.WriteLine("Unable to deliver SACS driver result. " + error);
-                return 0;
+                return ManagedTaskBridge.CallbackStatus("SACS driver result", task, error, 0);
             }
         }
 
@@ -125,8 +123,9 @@ namespace OpenHood.Compat
             }
             catch (Exception error)
             {
-                Console.Error.WriteLine("Unable to deliver SACS event. " + error);
-                return 0;
+                if (ScriptFailures.NoteEventYield(type, subtype, id, error))
+                    return ManagedTaskBridge.ScriptFault;
+                return ManagedTaskBridge.CallbackStatus("SACS event " + type, id, error, 0);
             }
         }
     }

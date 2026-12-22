@@ -114,7 +114,9 @@ public static class LiveStateTests
     private static void VerifyMeasurement()
     {
         Register(true);
+        Require(!KeepsPlaying(), "a failed script ends the startup");
         Require(Prepare() == 112500, "prepare the measurement");
+        Require(KeepsPlaying(), "a failed script does not end the session");
         Require(BootTrace.AdvanceSavedFrame(-1) == 10 && BootTrace.LiveSessionEnded() == 0, "measure a frame");
         nextFrame = () => { PlumbBob.SelectedActor = null; };
         string error = Failure(() => BootTrace.AdvanceSavedFrame(-1));
@@ -305,6 +307,12 @@ public static class LiveStateTests
         Workload.GetMethod("WatchState", Instance).Invoke(workload, new object[] { new Action<string>(line => { }) });
         if (!profile)
             Workload.GetField("changeSpeed", Instance).SetValue(workload, new Action<int>(speed => { }));
+    }
+
+    private static bool KeepsPlaying()
+    {
+        return (bool)typeof(BootTrace).Assembly.GetType("OpenHood.Compat.ManagedTaskBridge", true)
+            .GetField("keepPlaying", Static).GetValue(null);
     }
 
     private static long Prepare()

@@ -70,7 +70,7 @@ namespace OpenHood.Compat
             }
             catch (Exception error)
             {
-                Console.Error.WriteLine("Lot event " + id + " failed. " + error.Message);
+                ManagedTaskBridge.CallbackFailed("lot event " + id, lot, error);
             }
         }
 
@@ -106,6 +106,10 @@ namespace OpenHood.Compat
             catch (Exception error)
             {
                 int count = System.Threading.Interlocked.Increment(ref objectEventFailures);
+                ManagedTaskBridge.CallbackFailed("object event " + id, target, error);
+                // The total stands in the line of the session's progress.
+                if ((count & (count - 1)) != 0)
+                    return;
                 Console.Error.WriteLine("OBJECT_EVENT_FAILED event=" + id + " object=" + target.ToString("X16")
                     + " lot=" + lot.ToString("X16") + " count=" + count
                     + " exception=" + (error.InnerException ?? error));
@@ -149,7 +153,7 @@ namespace OpenHood.Compat
             try { callback.DynamicInvoke(kind, tool, product); }
             catch (Exception error)
             {
-                Console.Error.WriteLine("Build/buy notification failed. " + error.Message);
+                ManagedTaskBridge.CallbackFailed("tool notification " + kind, 0, error);
             }
         }
 
@@ -217,7 +221,7 @@ namespace OpenHood.Compat
             }
             catch (Exception error)
             {
-                Console.Error.WriteLine("Tool world event failed. " + error.Message);
+                ManagedTaskBridge.CallbackFailed("world event " + id, target, error);
                 return 0;
             }
         }
@@ -241,7 +245,7 @@ namespace OpenHood.Compat
             }
             catch (Exception error)
             {
-                Console.Error.WriteLine("Intersection callback failed. " + error.Message);
+                ManagedTaskBridge.CallbackFailed("placement overlap", owner, error);
                 return 0;
             }
         }
@@ -271,7 +275,7 @@ namespace OpenHood.Compat
             }
             catch (Exception error)
             {
-                Console.Error.WriteLine("Object video completion callback failed. " + error);
+                ManagedTaskBridge.CallbackFailed("object video stopped", owner, error);
             }
         }
 
@@ -291,7 +295,7 @@ namespace OpenHood.Compat
             }
             catch (Exception error)
             {
-                Console.Error.WriteLine("Effect finished callback failed. " + error);
+                ManagedTaskBridge.CallbackFailed("effect finished", effect, error);
             }
         }
 
@@ -405,8 +409,7 @@ namespace OpenHood.Compat
             }
             catch (Exception error)
             {
-                Console.Error.WriteLine("World query failed. " + error.Message);
-                return 0;
+                return ManagedTaskBridge.CallbackStatus("world query " + id, guid, error, 0);
             }
         }
     }

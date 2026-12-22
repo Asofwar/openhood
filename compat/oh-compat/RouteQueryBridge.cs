@@ -55,7 +55,7 @@ namespace OpenHood.Compat
             }
             catch (Exception error)
             {
-                Console.Error.WriteLine("Final turn query failed for " + router + ": " + error);
+                ManagedTaskBridge.CallbackFailed("final turn", router, error);
                 return 1;
             }
         }
@@ -71,7 +71,7 @@ namespace OpenHood.Compat
             }
             catch (Exception error)
             {
-                Console.Error.WriteLine("Off-path event failed for " + router + ": " + error);
+                ManagedTaskBridge.CallbackFailed("off-path event", router, error);
             }
         }
     }

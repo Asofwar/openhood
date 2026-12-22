@@ -285,7 +285,8 @@ pub(crate) fn advance() {
                 kind.invoke(&args);
             }
         } else if DISPATCH.get().map_or(true, |dispatch| {
-            dispatch(3, id, args.as_mut_ptr().cast(), args.len()) < 0
+            let status = dispatch(3, id, args.as_mut_ptr().cast(), args.len());
+            status < 0 && !crate::callback::ran(status)
         }) {
             crate::saved_native_reader::record_unimplemented("Command_ExecuteCommandStringImpl");
         }

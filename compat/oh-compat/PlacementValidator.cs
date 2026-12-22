@@ -37,8 +37,8 @@ namespace OpenHood.Compat
                 }
                 catch (Exception error)
                 {
-                    Console.Error.WriteLine("Placement validation failed: " + error);
-                    return -1;
+                    ManagedTaskBridge.CallbackFailed("placement check", 0, error);
+                    return ManagedTaskBridge.ScriptFault;
                 }
             };
             IntPtr address = Marshal.GetFunctionPointerForDelegate(validate);

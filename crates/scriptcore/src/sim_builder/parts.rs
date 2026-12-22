@@ -150,7 +150,7 @@ pub(crate) fn clear(handle: u32, clear_object_id: bool, callback: *mut c_void) {
     if !callback.is_null()
         && !CLEARED
             .get()
-            .is_some_and(|send| send(callback, caller) == 1)
+            .is_some_and(|send| crate::callback::ran(send(callback, caller)))
     {
         crate::saved_native_reader::record_unimplemented("CASUtils_SimBuilderClearPartsImpl");
     }

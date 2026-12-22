@@ -402,9 +402,10 @@ fn mounted_clip_advances_and_notifies_managed_code_outside_the_world_lock() -> a
     use crate::saved_native_reader::{SavedNativeReader, TEST_WORLD};
     use oh_dbpf::{Package, PackageWriter};
     use oh_world::native_objects::{NativeObjectState, NativeObjects};
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 
     static FINISHED: AtomicU64 = AtomicU64::new(0);
+    static ANSWER: AtomicI32 = AtomicI32::new(1);
     extern "system" fn register(_: *mut c_void) -> i32 {
         1
     }
@@ -413,7 +414,7 @@ fn mounted_clip_advances_and_notifies_managed_code_outside_the_world_lock() -> a
             return 0;
         }
         FINISHED.store(guid, Ordering::Release);
-        1
+        ANSWER.load(Ordering::Acquire)
     }
 
     let _guard = TEST_WORLD
@@ -519,6 +520,33 @@ fn mounted_clip_advances_and_notifies_managed_code_outside_the_world_lock() -> a
     assert!(samples().is_empty());
     super::super::stop_all_animation(guid);
     assert_eq!(FINISHED.load(Ordering::Acquire), 0);
+    // A handler that threw has run: the frame and the session go on. Only a
+    // handler that was never reached is an unsupported call.
+    for (answer, unsupported) in [(crate::callback::SCRIPT_FAULT, 0), (0, 1)] {
+        ANSWER.store(answer, Ordering::Release);
+        play_animation(guid, 7, bytes, 1., true);
+        assert_eq!(advance(9., 0.), unsupported == 0);
+        play_animation(guid, 7, bytes, 1., true);
+        super::super::stop_all_animation(guid);
+        let calls = READERS
+            .lock()
+            .unwrap()
+            .active
+            .as_ref()
+            .unwrap()
+            .unimplemented
+            .len();
+        assert_eq!(calls, unsupported);
+    }
+    ANSWER.store(1, Ordering::Release);
+    READERS
+        .lock()
+        .unwrap()
+        .active
+        .as_mut()
+        .unwrap()
+        .unimplemented
+        .clear();
     drive_jazz(guid, named)?;
     Ok(())
 }

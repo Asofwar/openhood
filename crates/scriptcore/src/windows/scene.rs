@@ -112,7 +112,7 @@ fn send_result(callback: *mut c_void, caller: u64, value: i32, entry: &'static s
     if !callback.is_null()
         && !READY
             .get()
-            .is_some_and(|send| send(callback, caller, value) == 1)
+            .is_some_and(|send| crate::callback::ran(send(callback, caller, value)))
     {
         saved_native_reader::record_unimplemented(entry);
     }

@@ -239,7 +239,7 @@ pub extern "system" fn oh_set_recording_status_sink_v1(sink: Option<StatusSink>)
 pub(crate) fn dispatch_status() {
     if CHANGED.swap(false, Ordering::AcqRel) {
         if let Some(notify) = SINK.get() {
-            if notify() != 1 {
+            if !crate::callback::ran(notify()) {
                 eprintln!("Could not deliver the recording state change");
             }
         }

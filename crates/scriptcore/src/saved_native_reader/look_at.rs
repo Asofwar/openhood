@@ -250,7 +250,7 @@ fn update<T: Default>(
     for (id, event) in events {
         ok &= CALLBACKS
             .get()
-            .is_some_and(|(_, deliver)| deliver(id, event as i32) == 1);
+            .is_some_and(|(_, deliver)| crate::callback::ran(deliver(id, event as i32)));
     }
     (value, ok, failures)
 }

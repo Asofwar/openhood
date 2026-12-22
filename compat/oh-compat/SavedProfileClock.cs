@@ -230,6 +230,7 @@ namespace OpenHood.Compat
             workload.startSpeed();
             workload.window = window;
             workload.sims = LiveSims.Create(workload.gameplay, Math.Max(1, window.TargetTicks / 50), BootTrace.Stage);
+            ManagedTaskBridge.KeepPlaying(true);
             if (workload.state != null)
                 workload.state.Observe(0);
             return window.TargetTicks;
@@ -348,6 +349,7 @@ namespace OpenHood.Compat
                 BootTrace.Stage("Live simulation " + elapsed + " ticks, " + driver.Frames
                     + " frames, " + driver.Dispatches + " managed dispatches"
                     + (failures == 0 ? "" : ", " + failures + " object event failures"));
+                ReportScripts();
                 // Report the first frame, the first clock advance and each game hour.
                 long hour = Math.Max(1, workload.window.TargetTicks / 50);
                 workload.nextProgress = elapsed == 0 ? 1 : checked((elapsed / hour + 1) * hour);
@@ -373,12 +375,22 @@ namespace OpenHood.Compat
             }
         }
 
+        private static void ReportScripts()
+        {
+            foreach (string line in new[] { ScriptFailures.TakeSummary(), ScriptFailures.TakeYields(), ScriptRestarts.TakeSummary(),
+                ScriptRestarts.TakePolls() })
+                if (line != null)
+                    BootTrace.Stage(line);
+        }
+
         internal static void Finish()
         {
             var workload = installed;
             installed = null;
             if (workload != null && workload.death != null)
                 workload.death.Stop();
+            ManagedTaskBridge.KeepPlaying(false);
+            ReportScripts();
             if (workload != null && workload.frameDriver != null)
                 workload.frameDriver.Dispose();
         }

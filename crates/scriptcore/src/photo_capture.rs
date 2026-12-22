@@ -33,9 +33,9 @@ pub extern "system" fn oh_photos_without_picture_v1(missed: i32) -> u64 {
 /// The result sink boxes a ResourceKey on the waiting P/Invoke stack.
 pub(crate) fn deliver_key(callback: *mut c_void, caller: u64, key: oh_dbpf::Tgi) -> bool {
     !callback.is_null()
-        && SINK
-            .get()
-            .is_some_and(|sink| sink(callback, caller, key.instance, key.type_id, key.group) == 1)
+        && SINK.get().is_some_and(|sink| {
+            crate::callback::ran(sink(callback, caller, key.instance, key.type_id, key.group))
+        })
 }
 
 #[no_mangle]

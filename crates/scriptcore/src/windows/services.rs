@@ -88,19 +88,10 @@ pub(crate) fn callbacks(delegates: [*mut c_void; 7]) {
     }
 }
 
-/// Bridge result for a delivered callback whose script threw. The bridge has
-/// already written the exception and its stack trace to stderr.
-pub(crate) const SCRIPT_FAULT: i32 = -2;
-
-/// A script exception usually means an earlier native answer was wrong, so
-/// it still stops the session, but under its own name instead of posing as
-/// a rejected delivery (unbound delegate, ABI mismatch).
+/// Only a rejected delivery (unbound delegate, ABI mismatch) is unsupported.
+/// Zero means that the script has no handler.
 fn delivery_stop(status: i32) -> Option<&'static str> {
-    match status {
-        SCRIPT_FAULT => Some("UIManager_SetUICallbacksImpl:script_exception"),
-        status if status < 0 => Some("UIManager_SetUICallbacksImpl"),
-        _ => None,
-    }
+    (status < 0 && !crate::callback::ran(status)).then_some("UIManager_SetUICallbacksImpl")
 }
 
 fn emit(kind: i32, handle: u32, data: *const c_void, count: i32) {
@@ -388,15 +379,10 @@ mod tests {
     }
 
     #[test]
-    fn a_script_fault_in_a_service_callback_stops_under_its_own_name() {
+    fn a_script_fault_in_a_service_callback_is_no_unsupported_call() {
         assert_eq!(
-            [1, 0, -1, SCRIPT_FAULT].map(delivery_stop),
-            [
-                None,
-                None,
-                Some("UIManager_SetUICallbacksImpl"),
-                Some("UIManager_SetUICallbacksImpl:script_exception")
-            ]
+            [1, 0, -1, crate::callback::SCRIPT_FAULT].map(delivery_stop),
+            [None, None, Some("UIManager_SetUICallbacksImpl"), None]
         );
     }
 }

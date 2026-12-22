@@ -101,8 +101,7 @@ namespace OpenHood.Compat
             }
             catch (Exception error)
             {
-                Console.Error.WriteLine("Look-at event failed for " + task.ToString("X8") + ": " + error);
-                return 0;
+                return ManagedTaskBridge.CallbackStatus("look-at event " + kind, task, error, 0);
             }
         }
 
@@ -117,8 +116,7 @@ namespace OpenHood.Compat
             }
             catch (Exception error)
             {
-                Console.Error.WriteLine("Animation callback failed for " + owner.ToString("X16") + ": " + error);
-                return 0;
+                return ManagedTaskBridge.CallbackStatus("animation finished", owner, error, 0);
             }
         }
     }

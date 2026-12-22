@@ -1,4 +1,5 @@
 using System;
+using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using OpenHood.Compat;
@@ -10,6 +11,8 @@ namespace Sims3.SimIFace
         public readonly ulong Value;
         public TaskId(ulong value) { Value = value; }
     }
+
+    public sealed class ResetException : Exception { }
 
     public interface ITask : IDisposable
     {
@@ -66,7 +69,13 @@ internal static class LegacyTaskTests
             Require(Disposals == 0, "stopped after disposal");
             ++Stops;
         }
-        public void Dispose() { ++Disposals; }
+        public Action OnDispose;
+        public void Dispose()
+        {
+            ++Disposals;
+            if (OnDispose != null)
+                OnDispose();
+        }
     }
 
     private static void Require(bool condition, string message)
@@ -110,6 +119,322 @@ internal static class LegacyTaskTests
         ManagedTaskBridge.AdvanceTo(late);
         Require(Simulator.TickCount == late && Calendar.CurrentTicks == late + 17000,
             "clock publication truncated the scheduler tick");
+    }
+
+    // An object whose script ends stays with its execution mode, so the
+    // script starts again: a threaded one on the next tick.
+    private static void CheckRestarts()
+    {
+        long tick = ManagedTaskBridge.Now();
+        long entered = -1;
+        var ended = new Actor { ExecuteType = 3, Step = () => entered = ManagedTaskBridge.Now() };
+        Add(ended, 0);
+        ManagedTaskBridge.AdvanceTo(tick);
+        ManagedTaskBridge.AdvanceTo(tick);
+        Require(ended.Calls == 1 && entered == tick, "an ended script waits for the next tick");
+        ManagedTaskBridge.AdvanceTo(++tick);
+        Require(ended.Calls == 2 && entered == tick, "an ended threaded script starts again");
+        tick += 3;
+        ManagedTaskBridge.AdvanceTo(tick);
+        Require(ended.Calls == 5 && entered == tick, "one start on every tick of a long pass");
+        ManagedTaskBridge.Wake(ended.ObjectId.Value);
+        ManagedTaskBridge.AdvanceTo(tick);
+        ManagedTaskBridge.AdvanceTo(tick);
+        Require(ended.Calls == 5, "an early wake does not bring the next start forward");
+        ManagedTaskBridge.AdvanceTo(++tick);
+        Require(ended.Calls == 6 && entered == tick, "the start after an early wake");
+
+        long woke = -1;
+        var sleeper = new Actor { ExecuteType = 3 };
+        sleeper.Step = () =>
+        {
+            entered = ManagedTaskBridge.Now();
+            ManagedTaskBridge.Sleep(3);
+            woke = ManagedTaskBridge.Now();
+        };
+        Add(sleeper, 0);
+        ManagedTaskBridge.AdvanceTo(tick);
+        ManagedTaskBridge.AdvanceTo(tick + 2);
+        Require(sleeper.Calls == 1 && woke == -1, "a sleeping stack is not started again");
+        ManagedTaskBridge.AdvanceTo(tick + 3);
+        Require(sleeper.Calls == 1 && woke == tick + 3, "a sleeping stack ends first");
+        ManagedTaskBridge.AdvanceTo(tick + 4);
+        Require(sleeper.Calls == 2 && entered == tick + 4, "the start after a sleeping stack ended");
+
+        int calls = ended.Calls;
+        Remove(ended.ObjectId.Value);
+        Remove(sleeper.ObjectId.Value);
+        ManagedTaskBridge.AdvanceTo(tick + 9);
+        Require(ended.Calls == calls && ended.Disposals == 1 && ended.Stops == 0,
+            "an object removed between two starts");
+        Require(sleeper.Calls == 2 && sleeper.Disposals == 1, "an object removed in its sleep");
+
+        var leaving = new Actor { ExecuteType = 3 };
+        leaving.Step = () => Remove(leaving.ObjectId.Value);
+        Add(leaving, 0);
+        ManagedTaskBridge.AdvanceTo(tick + 12);
+        Require(leaving.Calls == 1 && leaving.Disposals == 1, "an object that removes itself and ends");
+
+        // The script delays a call by returning until its time has come.
+        long due = tick + 15;
+        int fired = 0;
+        var delayed = new Actor { ExecuteType = 3 };
+        delayed.Step = () =>
+        {
+            if (ManagedTaskBridge.Now() < due)
+                return;
+            ++fired;
+            Remove(delayed.ObjectId.Value);
+        };
+        Add(delayed, 0);
+        ManagedTaskBridge.AdvanceTo(due - 1);
+        Require(delayed.Calls == 3 && fired == 0, "a polling script starts on every tick");
+        ManagedTaskBridge.AdvanceTo(due + 2);
+        Require(delayed.Calls == 4 && fired == 1 && delayed.Disposals == 1, "its delayed call happens once");
+
+        // Polls would hide the scripts that were lost, so they have their own total.
+        Require((string)Internal("ScriptRestarts", "TakeSummary") == "SCRIPT_RESTART total 1; LegacyTaskTests+Actor returned 1",
+            "a script that had run for a while");
+        Require((string)Internal("ScriptRestarts", "TakePolls") == "SCRIPT_POLL total 12; LegacyTaskTests+Actor 12",
+            "scripts that returned at once");
+        Require(Internal("ScriptRestarts", "TakeSummary") == null && Internal("ScriptRestarts", "TakePolls") == null,
+            "totals are shown once");
+    }
+
+    private static object Internal(string type, string method, params object[] arguments)
+    {
+        return typeof(ManagedTaskBridge).Assembly.GetType("OpenHood.Compat." + type, true)
+            .GetMethod(method, BindingFlags.Static | BindingFlags.NonPublic).Invoke(null, arguments);
+    }
+
+    private delegate uint PortalHandler(ulong lot, ulong router, ulong owner, short from, short to, bool locked);
+
+    private static void BrokenCamera(uint kind)
+    {
+        throw new FormatException("camera " + kind);
+    }
+
+    private const int ScriptFault = -2;
+
+    // Script functions that native code calls. The caller learns that the
+    // callback ran, and the report has the error with the callback's name.
+    private static void CheckCallbackFailures()
+    {
+        const ulong owner = 0xFEDCBA9876543210UL;
+        Action<ulong> broken = id => { throw new FormatException("handler"); };
+        Action<int> look = kind => { throw new FormatException("look"); };
+        IntPtr pointer = Marshal.GetIUnknownForObject(broken);
+        IntPtr lookPointer = Marshal.GetIUnknownForObject(look);
+        Require((int)Internal("AnimationPlaybackBridge", "Register", pointer) == 1
+            && (int)Internal("AnimationPlaybackBridge", "Deliver", owner) == ScriptFault, "animation finished");
+        Require((int)Internal("AnimationPlaybackBridge", "RegisterLook", 9u, lookPointer) == 1
+            && (int)Internal("AnimationPlaybackBridge", "DeliverLook", 9u, 3) == ScriptFault, "look-at event");
+        var token = (IntPtr)Internal("CasModelBridge", "Retain", pointer);
+        Require((int)Internal("CasModelBridge", "Finish", token, owner, 1) == ScriptFault, "model swap");
+        Internal("AnimationPlaybackBridge", "Register", IntPtr.Zero);
+        Marshal.Release(pointer);
+        Marshal.Release(lookPointer);
+        PortalHandler portal = (a, b, c, d, e, f) => { throw new FormatException("portal"); };
+        RouteLockBridge.TryRegisterRouteCallback(59, portal);
+        Internal("RouteLockBridge", "QueryPortalLocked", 1UL, 2UL, owner, (ushort)0, (ushort)1, (byte)0, 0u);
+        RouteLockBridge.TryRegisterRouteCallback(59, null);
+        IntPtr type = Marshal.StringToHGlobalUni(typeof(LegacyTaskTests).FullName);
+        IntPtr method = Marshal.StringToHGlobalUni("BrokenCamera");
+        Internal("WorldEventBridge", "Register", 2u, 2u, type, method);
+        Internal("CameraFollowBridge", "DeliverMap", 2u, 1u);
+        Marshal.FreeHGlobal(type);
+        Marshal.FreeHGlobal(method);
+        Action<ulong, IntPtr, int, bool> list = (task, handle, kind, reset) => { throw new FormatException("list"); };
+        IntPtr listPointer = Marshal.GetIUnknownForObject(list);
+        Require((int)Internal("SacsEventBridge", "DispatchClip", listPointer, owner, IntPtr.Zero) == ScriptFault, "clip list");
+        Marshal.Release(listPointer);
+        // Never reached the script: native code records the unsupported call,
+        // and it is no error of a script.
+        Action wrong = () => { };
+        IntPtr wrongPointer = Marshal.GetIUnknownForObject(wrong);
+        Require((int)Internal("AnimationPlaybackBridge", "Register", wrongPointer) == 1
+            && (int)Internal("AnimationPlaybackBridge", "Deliver", 0xBADUL) == 0, "a wrong signature is not delivered");
+        Internal("AnimationPlaybackBridge", "Register", IntPtr.Zero);
+        Marshal.Release(wrongPointer);
+        // The end of a task is no error of the callback it happens in.
+        Internal("ManagedTaskBridge", "CallbackFailed", "reset", owner,
+            new TargetInvocationException(new Sims3.SimIFace.ResetException()));
+        Internal("ManagedTaskBridge", "CheckFailures");
+        string total = (string)Internal("ScriptFailures", "TakeSummary");
+        foreach (string callback in new[] { "animation finished", "look-at event 3", "model swap",
+            "portal lock", "camera event 2", "clip list" })
+            Require(total.Contains("; callback " + callback + " System.FormatException 1"),
+                callback + " is missing in " + total);
+        Require(!total.Contains("reset"), "a reset is no failure: " + total);
+        Require(!total.Contains("animation finished System.Reflection"), "an undelivered callback is no script failure: " + total);
+        CheckEventYield();
+    }
+
+    private delegate void QueueHandler(uint type, uint subtype, uint id, string message);
+
+    // GameObject.FadeIn(yield: true) in the handler of a clip event that no
+    // task waits for. The check stands in the game's own Simulator class.
+    private static void CheckEventYield()
+    {
+        const uint queue = 0x22fffff0;
+        string cause = "Attempting to yield in a non-yielding context - ";
+        QueueHandler handler = (type, subtype, id, message) => { throw new Exception(cause); };
+        IntPtr pointer = Marshal.GetIUnknownForObject(handler);
+        TextWriter console = Console.Out;
+        var log = new StringWriter();
+        Console.SetOut(log);
+        try
+        {
+            Require((int)Internal("SacsEventBridge", "RegisterQueue", queue, pointer) == 1, "queue");
+            for (int i = 0; i < 5; ++i)
+                Require((int)Internal("SacsEventBridge", "Dispatch", queue, 80u, 6u, 102u, IntPtr.Zero, 0) == ScriptFault,
+                    "the handler ran");
+        }
+        finally { Console.SetOut(console); }
+        string[] lines = log.ToString().Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+        Require(lines.Length == 3 && lines[0].Contains("SCRIPT_EVENT_YIELD event 80/6 id 102 in LegacyTaskTests"),
+            "a named line at counts 1, 2 and 4: " + log);
+        Require(Internal("ScriptFailures", "TakeSummary") == null, "the yield is no script failure");
+        Require(((string)Internal("ScriptFailures", "TakeYields")).StartsWith("SCRIPT_EVENT_YIELD total 5; "), "its total");
+        // Nothing else is excused, neither another error nor another callback.
+        cause = "Attempting to walk";
+        Internal("SacsEventBridge", "Dispatch", queue, 80u, 6u, 102u, IntPtr.Zero, 0);
+        Internal("SacsEventBridge", "RegisterQueue", queue, IntPtr.Zero);
+        Marshal.Release(pointer);
+        Action<ulong> finished = id => { throw new Exception("Attempting to yield in a non-yielding context - "); };
+        pointer = Marshal.GetIUnknownForObject(finished);
+        Internal("AnimationPlaybackBridge", "Register", pointer);
+        Internal("AnimationPlaybackBridge", "Deliver", 5UL);
+        Internal("AnimationPlaybackBridge", "Register", IntPtr.Zero);
+        Marshal.Release(pointer);
+        string total = (string)Internal("ScriptFailures", "TakeSummary");
+        Require(total.Contains("callback SACS event 80 System.Exception 1")
+            && total.Contains("callback animation finished System.Exception 1"), "other failures count: " + total);
+    }
+
+    private static void CheckScriptFailures()
+    {
+        long tick = ManagedTaskBridge.Now();
+        // An error while the save loads stays in the log, but does not fail
+        // the measured session that begins later.
+        Internal("ManagedTaskBridge", "CallbackFailed", "loading", 7UL, new FormatException("early"));
+        Require(((string)Internal("ScriptFailures", "Report")).Contains("callback loading"), "a boot test sees it");
+        TextWriter output = Console.Out;
+        var early = new StringWriter();
+        Console.SetOut(early);
+        try { Internal("ManagedTaskBridge", "KeepPlaying", true); }
+        finally { Console.SetOut(output); }
+        Require(early.ToString().Contains("While loading, not counted for the session: SCRIPT_TASK_FAILED total 1; callback loading"),
+            "loading errors are named apart: " + early);
+        Require((string)Internal("ScriptFailures", "Report") == "", "no script has failed yet");
+        var threaded = new Actor { ExecuteType = 3 };
+        threaded.Step = () =>
+        {
+            if (threaded.Calls < 3)
+                throw new ArgumentException("bad\nrequest " + threaded.Calls);
+        };
+        Add(threaded, 0);
+        ManagedTaskBridge.AdvanceTo(tick);
+        Require(threaded.Calls == 1, "a failed script waits for its next turn");
+        ManagedTaskBridge.AdvanceTo(tick + 1);
+        ManagedTaskBridge.AdvanceTo(tick + 2);
+        Require(threaded.Calls == 3, "a failed threaded script starts again");
+
+        var poll = new Actor { ExecuteType = 4 };
+        poll.Step = () =>
+        {
+            if (poll.Calls == 1)
+                throw new FormatException("poll");
+        };
+        Add(poll, 0);
+        ManagedTaskBridge.AdvanceTo(tick + 3);
+        ManagedTaskBridge.AdvanceTo(tick + 3);
+        Require(poll.Calls >= 2, "a failed poll starts again");
+
+        var single = new Actor { ExecuteType = 2, Step = () => { throw new FormatException("once"); } };
+        Add(single, 0);
+        ManagedTaskBridge.AdvanceTo(tick + 5);
+        Require(single.Calls == 1, "a single call does not start again");
+
+        var report = ((string)Internal("ScriptFailures", "Report")).Split('\n');
+        Require(report.Length == 2 && report[0].Contains("LegacyTaskTests+Actor")
+            && report[0].Contains("System.ArgumentException: bad | request 1") && report[0].Contains(" at "),
+            "the first failure leads the report: " + report[0]);
+        Require(report[1] == "SCRIPT_TASK_FAILED total 4; LegacyTaskTests+Actor System.ArgumentException 2"
+            + "; LegacyTaskTests+Actor System.FormatException 2", "count and list: " + report[1]);
+        Require((string)Internal("ScriptFailures", "TakeSummary") == report[1]
+            && Internal("ScriptFailures", "TakeSummary") == null, "a total is shown once");
+
+        // The log stays small: a line for each new pair, then for powers of two.
+        TextWriter console = Console.Out;
+        var log = new StringWriter();
+        Console.SetOut(log);
+        try
+        {
+            for (int i = 0; i < 1000; ++i)
+                Internal("ScriptFailures", "Record", new object(), 7UL, 1L, new FormatException("often"));
+        }
+        finally { Console.SetOut(console); }
+        string[] lines = log.ToString().Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+        Require(lines.Length == 10 && lines[9].EndsWith("number 512"), "bounded log: " + lines.Length);
+        Require(((string)Internal("ScriptFailures", "TakeSummary")).Contains("FormatException 1000"),
+            "the total counts every failure");
+        log = new StringWriter();
+        Console.SetOut(log);
+        try
+        {
+            foreach (Type type in typeof(object).Assembly.GetTypes())
+            {
+                if (!typeof(Exception).IsAssignableFrom(type) || type.IsAbstract
+                    || type.GetConstructor(new[] { typeof(string) }) == null)
+                    continue;
+                Internal("ScriptFailures", "Record", new object(), 7UL, 1L,
+                    Activator.CreateInstance(type, "cause of " + type.Name));
+            }
+        }
+        finally { Console.SetOut(console); }
+        lines = log.ToString().Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+        // A few constructors take a parameter name or ignore the text.
+        int named = Array.FindAll(lines, line => line.Contains(" first ") && line.Contains("cause of ")).Length;
+        Require(named > 50, "pairs past the first twenty name their cause: " + named + " of " + lines.Length);
+        Internal("ScriptFailures", "TakeSummary");
+
+        CheckCallbackFailures();
+
+        // Like the original, an error in the clean-up is noted and the object is gone.
+        var broken = new Actor { ExecuteType = 3, Step = () => { } };
+        broken.OnDispose = () => { throw new FormatException("dispose"); };
+        Add(broken, 0);
+        ManagedTaskBridge.AdvanceTo(tick + 5);
+        Remove(broken.ObjectId.Value);
+        ManagedTaskBridge.AdvanceTo(tick + 5);
+        Require(broken.Disposals == 1 && ((string)Internal("ScriptFailures", "TakeSummary")).Contains(
+            "FormatException 3"), "an error in Dispose does not end the session");
+
+        // The bridge itself failing is no script error, even inside a script.
+        Remove(threaded.ObjectId.Value);
+        Remove(poll.ObjectId.Value);
+        Add(new Actor { ExecuteType = 3,
+            Step = () => ManagedTaskBridge.Start(ManagedTaskBridge.CurrentTask(), () => { }) }, 0);
+        bool stopped = false;
+        try { ManagedTaskBridge.AdvanceTo(tick + 6); }
+        catch (InvalidOperationException error)
+        {
+            stopped = error.Message.Contains("Native task operation failed: register");
+        }
+        Require(stopped, "a failure of the bridge ends the session");
+
+        // Without memory the next start would only fail again.
+        typeof(ManagedTaskBridge).GetField("firstFailure", BindingFlags.Static | BindingFlags.NonPublic)
+            .SetValue(null, null);
+        Add(new Actor { ExecuteType = 3, Step = () => { throw new OutOfMemoryException(); } }, 0);
+        stopped = false;
+        try { ManagedTaskBridge.AdvanceTo(tick + 7); }
+        catch (InvalidOperationException error)
+        {
+            stopped = error.Message.Contains("System.OutOfMemoryException");
+        }
+        Require(stopped, "a lack of memory ends the session");
     }
 
     public static int Main()
@@ -241,6 +566,8 @@ internal static class LegacyTaskTests
         Require(threaded.Calls == 1 && threaded.Disposals == 1, "remove before a due wake in the same pass");
         Require(timer.Disposals == 1 && retired.Disposals == 1, "a task was disposed twice");
         CheckTickPublication();
+        CheckRestarts();
+        CheckScriptFailures();
         Console.WriteLine("Managed task passes, removal and clock publication passed.");
         return 0;
     }

@@ -105,13 +105,13 @@ pub(crate) fn count(object: u64, callback: *mut c_void) -> i32 {
         (0, 0)
     };
     // Callers may synchronously inspect or release the token.
-    if callback.is_null()
-        || !SINK
-            .get()
-            .is_some_and(|s| s(callback, crate::tasks::oh_task_current(), id) == 1)
-    {
+    let status = match SINK.get() {
+        Some(sink) if !callback.is_null() => sink(callback, crate::tasks::oh_task_current(), id),
+        _ => 0,
+    };
+    if status != 1 {
         destroy(id as *mut c_void);
-        if !callback.is_null() {
+        if !callback.is_null() && !crate::callback::ran(status) {
             record_unimplemented("SACS_GetActiveClipCountImpl");
         }
     }

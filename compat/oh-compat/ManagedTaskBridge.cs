@@ -112,8 +112,7 @@ namespace OpenHood.Compat
             }
             catch (Exception error)
             {
-                Console.Error.WriteLine("Command dispatch failed: " + error);
-                return -1;
+                return CallbackStatus("command", 0, error, -1);
             }
         }
 
@@ -151,8 +150,7 @@ namespace OpenHood.Compat
             }
             catch (Exception error)
             {
-                Console.Error.WriteLine("Service callback failed: " + error.GetType().Name);
-                return -1;
+                return CallbackStatus("service " + kind, unchecked((ulong)id), error, -1);
             }
         }
 
@@ -163,6 +161,7 @@ namespace OpenHood.Compat
         private static Exception firstClockFailure;
         private static long nextManagedId = 1023;
         private static string firstFailure;
+        private static volatile bool keepPlaying;
         [ThreadStatic] private static ulong restoringBeforeFirstPermit;
 
         internal static bool IsInitialRestore(ulong id)
@@ -424,15 +423,36 @@ namespace OpenHood.Compat
             return worker;
         }
 
-        internal static Thread StartCreated(ulong id, Action action, int execution)
+        /// <summary>Starts the script of a saved object that has no stack to continue.</summary>
+        internal static Thread StartSaved(ulong id, object proxy)
+        {
+            return StartParked(id, ProxyScript(proxy).Run);
+        }
+
+        internal static Thread StartCreated(ulong id, object proxy, int execution)
         {
             if (id == 0)
                 throw new ArgumentOutOfRangeException("id");
             if (execution < 2 || execution > 4)
                 throw new ArgumentOutOfRangeException("execution");
             Thread worker;
-            StartCore(id, action, null, out worker, execution);
+            StartCore(id, ProxyScript(proxy).Run, null, out worker, execution);
             return worker;
+        }
+
+        private static Script ProxyScript(object proxy)
+        {
+            Type type = proxy.GetType();
+            var execution = type.GetProperty("ExecuteType");
+            var simulate = type.GetMethod("Simulate", Type.EmptyTypes);
+            if (execution == null || simulate == null || simulate.ReturnType != typeof(void) || simulate.IsStatic)
+                throw new InvalidOperationException("The object's simulation entry is unavailable.");
+            return new Script
+            {
+                Owner = proxy,
+                Execution = Convert.ToInt32(execution.GetValue(proxy, null)),
+                Simulate = (Action)Delegate.CreateDelegate(typeof(Action), proxy, simulate)
+            };
         }
 
         /// <summary>Starts a managed action with an identifier allocated by this bridge.</summary>
@@ -468,7 +488,7 @@ namespace OpenHood.Compat
                     }
                     else
                         status = createdExecution != 0 ? Native.RegisterCreated(id, createdExecution)
-                            : legacyTask != null && legacyTask.Repeat ? Native.RegisterIdle(id) : Native.Register(id);
+                            : legacyTask != null && legacyTask.Execution == Script.Task ? Native.RegisterIdle(id) : Native.Register(id);
                 } while (allocateId && status == 0);
                 if (status == 0 && legacyTask != null)
                 {
@@ -551,11 +571,12 @@ namespace OpenHood.Compat
                         RequireSuccess(Native.Abandon(id), "release rejected saved worker");
                         return null;
                     }
-                    return StartWorker(id, () =>
+                    var script = ProxyScript(proxy);
+                    return StartWorker(id, () => script.RunFrom(() =>
                     {
                         if (!SavedTaskResume.RunCommitted(proxy))
-                            throw new InvalidOperationException("The saved worker lost its stack: " + id.ToString("X16") + ".");
-                    });
+                            throw new BridgeFailure("The saved worker lost its stack: " + id.ToString("X16") + ".");
+                    }));
                 }
                 catch
                 {
@@ -592,6 +613,12 @@ namespace OpenHood.Compat
             Removal removal;
             lock (removals)
                 return removals.TryGetValue(Thread.CurrentThread, out removal) ? removal : null;
+        }
+
+        private static bool IsRemovalReset(Exception error)
+        {
+            var removal = CurrentRemoval();
+            return removal != null && ReferenceEquals(error, removal.Reset);
         }
 
         internal static bool RetireRemoved(ulong id, Thread worker)
@@ -667,6 +694,7 @@ namespace OpenHood.Compat
             if (enteredLiveState == null && BootTrace.HasPreparedSave())
                 throw new InvalidOperationException("The prepared saved world has not reached scene readiness.");
 
+            BootTrace.RetireDestroyedWorkers();
             RetireLegacyTasks(true);
             RequireSuccess(Native.BeginPass(), "begin dispatch pass");
             var timer = Stopwatch.StartNew();
@@ -760,7 +788,7 @@ namespace OpenHood.Compat
             if (result == -1)
                 throw new TaskCancelled();
             if (result < 0)
-                throw new InvalidOperationException("The registered renderer did not complete the saved-lot frame.");
+                throw new BridgeFailure("The registered renderer did not complete the saved-lot frame.");
             callback.DynamicInvoke(id, result == 1, 4, false);
         }
 
@@ -772,10 +800,10 @@ namespace OpenHood.Compat
             if (result == -1)
                 throw new TaskCancelled();
             if (result == -3)
-                throw new NotSupportedException("Unverified detailed-lot state for lot "
+                throw new BridgeFailure("Unverified detailed-lot state for lot "
                     + lotId.ToString("X16") + ", flags " + flags.ToString("X8") + ".");
             if (result < 0)
-                throw new InvalidOperationException("The world cannot evaluate the requested detailed lots.");
+                throw new BridgeFailure("The world cannot evaluate the requested detailed lots.");
             callback.DynamicInvoke(id, result == 1, 4, false);
         }
 
@@ -789,7 +817,7 @@ namespace OpenHood.Compat
             if (result == -1)
                 throw new TaskCancelled();
             if (result != 1)
-                throw new InvalidOperationException("The world cannot evaluate scene readiness.");
+                throw new BridgeFailure("The world cannot evaluate scene readiness.");
             callback.DynamicInvoke(id, true, 4, false);
         }
 
@@ -854,33 +882,79 @@ namespace OpenHood.Compat
             return true;
         }
 
-        // All executable ITask instances can be removed during a sleep.
-        // Only ScriptExecuteType.Task starts a new call after a normal return.
-        private sealed class LegacyTask
+        // Runs an object's script. The original leaves an object of the modes
+        // Threaded and Task in the table that it walks, whether Simulate
+        // returned, was reset or threw. An object without a stack starts anew
+        // when its turn comes: Task on the next pass, Threaded on the next tick.
+        private class Script
         {
+            internal const int Threaded = 3;
+            internal const int Task = 4;
+
+            internal object Owner;
             internal Action Simulate;
-            internal Action Stop;
-            internal IDisposable Target;
-            internal Thread Worker;
-            internal bool Repeat;
+            internal int Execution;
             internal volatile bool InCall;
-            internal bool Removing;
 
             internal void Run()
             {
+                RunFrom(Simulate);
+            }
+
+            // A restored stack is the first call, and only once.
+            internal void RunFrom(Action call)
+            {
                 while (true)
                 {
+                    string end = "returned";
+                    long started = Now();
                     InCall = true;
-                    try { Simulate(); }
+                    try { call(); }
+                    catch (Exception error)
+                    {
+                        if (error is TaskCancelled || IsRemovalReset(error)
+                            || EndsSession(error))
+                            throw;
+                        ScriptFailures.Record(Owner, CurrentTask(), Now(), error);
+                        if (!keepPlaying)
+                            throw;
+                        end = "failed with " + error.GetBaseException().GetType().FullName;
+                    }
                     finally { InCall = false; }
-                    if (!Repeat)
+                    bool polled = end == "returned" && Now() == started;
+                    if (Execution < Threaded || !WaitForTurn())
                         return;
-                    int result = Native.YieldPass();
-                    if (result == 0)
-                        return;
-                    RequireSuccess(result, "yield to next pass");
+                    // Standalone Task objects are polls that return every time.
+                    if (Execution == Threaded || end != "returned")
+                        ScriptRestarts.Record(Owner, CurrentTask(), Now(), end, polled);
+                    call = Simulate;
                 }
             }
+
+            // False when the object was removed in the meantime.
+            private bool WaitForTurn()
+            {
+                long next = Now() + 1;
+                while (true)
+                {
+                    int result = Execution == Task ? Native.YieldPass() : Native.Sleep(1);
+                    if (result == 0)
+                        return false;
+                    RequireSuccess(result, "wait for the next start");
+                    // An explicit wake does not bring the next start forward.
+                    if (Execution == Task || Now() >= next)
+                        return true;
+                }
+            }
+        }
+
+        // All executable ITask instances can be removed during a sleep.
+        private sealed class LegacyTask : Script
+        {
+            internal Action Stop;
+            internal IDisposable Target;
+            internal Thread Worker;
+            internal bool Removing;
         }
 
         private static IntPtr FindLegacy(ulong id)
@@ -912,7 +986,7 @@ namespace OpenHood.Compat
                         return 0;
                     if (!task.Removing)
                     {
-                        (task.Repeat ? pendingIdleRemovals : pendingRemovals).Enqueue(id);
+                        (task.Execution == Script.Task ? pendingIdleRemovals : pendingRemovals).Enqueue(id);
                         task.Removing = true;
                     }
                     return 1;
@@ -927,6 +1001,22 @@ namespace OpenHood.Compat
 
         // A task can request its own destruction. Wait until no worker holds a
         // permit, and never hold dispatchSync while the task unwinds or disposes.
+        /// <summary>
+        /// Runs an object's own Stop or Dispose. The original notes an error there and goes on.
+        /// </summary>
+        internal static void RunCleanup(object owner, ulong id, Action call)
+        {
+            try { call(); }
+            catch (Exception error)
+            {
+                if (EndsSession(error))
+                    throw;
+                ScriptFailures.Record(owner, id, Now(), error);
+                if (!keepPlaying)
+                    throw;
+            }
+        }
+
         private static void RetireLegacyTasks(bool beginPass)
         {
             while (true)
@@ -948,11 +1038,11 @@ namespace OpenHood.Compat
                 try
                 {
                     if (inCall && !reset)
-                        task.Stop();
+                        RunCleanup(task.Owner, id, task.Stop);
                 }
                 finally
                 {
-                    try { task.Target.Dispose(); }
+                    try { RunCleanup(task.Owner, id, task.Target.Dispose); }
                     finally
                     {
                         lock (dispatchSync)
@@ -983,10 +1073,9 @@ namespace OpenHood.Compat
                     int execution = Convert.ToInt32(contract.GetProperty("ExecuteType").GetValue(task, null));
                     if (execution < 1 || execution > 4)
                         throw new InvalidOperationException("Invalid ITask execution mode.");
-                    var legacyTask = new LegacyTask { Target = (IDisposable)task };
+                    var legacyTask = new LegacyTask { Owner = task, Execution = execution, Target = (IDisposable)task };
                     if (execution != 1)
                     {
-                        legacyTask.Repeat = execution == 4;
                         legacyTask.Simulate = (Action)Delegate.CreateDelegate(typeof(Action), task, simulate);
                         legacyTask.Stop = (Action)Delegate.CreateDelegate(typeof(Action), task,
                             contract.GetMethod("Stop", Type.EmptyTypes));
@@ -1045,8 +1134,7 @@ namespace OpenHood.Compat
             {
                 // Only the exact exception supplied to the interpreter for
                 // this removal may escape the root without a script failure.
-                var removal = CurrentRemoval();
-                if (removal == null || !ReferenceEquals(error, removal.Reset))
+                if (!IsRemovalReset(error))
                     ReportFailure(id, error);
             }
             finally
@@ -1071,7 +1159,70 @@ namespace OpenHood.Compat
         private static void RequireSuccess(int status, string operation)
         {
             if (status != 1)
-                throw new InvalidOperationException("Native task operation failed: " + operation);
+                throw new BridgeFailure("Native task operation failed: " + operation);
+        }
+
+        /// <summary>
+        /// Lets the session go on when an object's script fails, as the original does.
+        /// Startup and offline checks stay strict. A failure of the bridge is always fatal.
+        /// </summary>
+        internal static void KeepPlaying(bool keep)
+        {
+            // What failed while the save was loading is not part of the session.
+            if (keep)
+                ScriptFailures.StartSession();
+            keepPlaying = keep;
+        }
+
+        // An error of the host, even when it surfaces inside a script.
+        private sealed class BridgeFailure : InvalidOperationException
+        {
+            internal BridgeFailure(string message) : base(message) { }
+        }
+
+        // Everything else that leaves a script is the script's own error.
+        private static bool EndsSession(Exception error)
+        {
+            Exception cause = error.GetBaseException();
+            return cause is BridgeFailure || cause is OutOfMemoryException;
+        }
+
+        /// <summary>
+        /// Notes an error in a script function that native code called. No
+        /// exception may cross the native caller, so the game plays on.
+        /// </summary>
+        internal static void CallbackFailed(string callback, ulong id, Exception error)
+        {
+            Exception cause = error.GetBaseException();
+            if (EndsSession(error))
+                ReportFailure(id, error);
+            else if (cause is TaskCancelled || IsRemovalReset(cause)
+                || cause.GetType().FullName == "Sims3.SimIFace.ResetException")
+                Console.Error.WriteLine("The task of callback " + callback + " ended inside it, object "
+                    + id.ToString("X16"));
+            else
+                ScriptFailures.RecordAs("callback " + callback, id, Now(), error);
+        }
+
+        // Answer of a callback that ran and whose script threw.
+        internal const int ScriptFault = -2;
+
+        /// <summary>
+        /// The answer to native code after an error in a callback. Reflection
+        /// wraps what the script threw. That is the script's own failure and is
+        /// counted here, so native code goes on. Any other error means that the
+        /// callback never ran. The caller answers <paramref name="undelivered"/>,
+        /// which native code records as an unsupported call.
+        /// </summary>
+        internal static int CallbackStatus(string callback, ulong id, Exception error, int undelivered)
+        {
+            if (error is TargetInvocationException)
+            {
+                CallbackFailed(callback, id, error);
+                return ScriptFault;
+            }
+            Console.Error.WriteLine("CALLBACK_NOT_DELIVERED " + callback + " object " + id.ToString("X16") + ": " + error);
+            return undelivered;
         }
 
         internal static void CheckFailures()

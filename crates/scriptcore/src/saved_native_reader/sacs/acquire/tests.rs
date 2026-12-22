@@ -351,7 +351,7 @@ fn cached_graphs_return_independent_drivers_and_only_cold_requests_yield() -> Re
             assert!(READERS.try_lock().is_ok());
             with_driver(handle, |driver| driver.set_param(1, 77)).unwrap();
             received = Some(handle);
-            true
+            1
         }),
     );
     assert_eq!(status, VIA_CALLBACK);
@@ -380,28 +380,34 @@ fn cancelled_or_unowned_acquisitions_never_leak_into_a_replacement_world() -> Re
             key(2),
             -2,
             |_| Some(Ok(None)),
-            Some(|code| code == LOAD_FAILURE)
+            Some(|code| i32::from(code == LOAD_FAILURE))
         ),
         VIA_CALLBACK
     );
     assert!(world.unsupported_calls()?.is_empty());
-    let mut rejected = 0;
-    assert_eq!(
-        acquire(
-            HOST,
-            key(2),
-            -2,
-            |_| Some(Ok(Some(graph()))),
-            Some(|handle| {
-                rejected = handle;
-                false
-            })
-        ),
-        NULL_RESULT
-    );
-    assert_eq!(rejected >> 24, u32::from(DRIVER_TAG));
-    assert!(with_driver(rejected, |_| ()).is_none());
-    assert_eq!(world.unsupported_calls()?.get(YIELDING), Some(&1));
+    // A receiver that threw got no driver either, but its error is counted
+    // as a script failure and not as an unsupported call.
+    for (graph_id, answer, unsupported) in
+        [(2, crate::callback::SCRIPT_FAULT, None), (4, 0, Some(&1))]
+    {
+        let mut rejected = 0;
+        assert_eq!(
+            acquire(
+                HOST,
+                key(graph_id),
+                -2,
+                |_| Some(Ok(Some(graph()))),
+                Some(|handle| {
+                    rejected = handle;
+                    answer
+                })
+            ),
+            NULL_RESULT
+        );
+        assert_eq!(rejected >> 24, u32::from(DRIVER_TAG));
+        assert!(with_driver(rejected, |_| ()).is_none());
+        assert_eq!(world.unsupported_calls()?.get(YIELDING), unsupported);
+    }
     let mut next = None;
     assert_eq!(
         acquire(
@@ -413,7 +419,7 @@ fn cancelled_or_unowned_acquisitions_never_leak_into_a_replacement_world() -> Re
                 next = Some(mount().unwrap());
                 Some(Ok(Some(graph())))
             },
-            Some(|code| code == UNAVAILABLE)
+            Some(|code| i32::from(code == UNAVAILABLE))
         ),
         VIA_CALLBACK
     );
@@ -453,7 +459,7 @@ fn installed_yielding_request_loads_the_graph_for_the_first_live_host() -> Resul
         },
         Some(|id| {
             got = with_driver(id, |driver| driver.definition());
-            true
+            1
         }),
     );
     assert_eq!(result, VIA_CALLBACK);
