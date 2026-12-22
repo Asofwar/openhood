@@ -183,6 +183,64 @@ fn only_the_nearest_surface_of_a_fading_actor_is_mixed_with_the_scene() -> Resul
 
 #[test]
 #[ignore = "requires a local wgpu adapter"]
+fn an_actor_shows_only_its_front_faces() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let view = front()?;
+    let draw = |meshes: &[&GpuMesh]| fixture.pixel(&view, meshes, None, unlit());
+    let wall = fixture.squares(2, 2., &[(BLUE_PAINT, -1.)])?;
+    let cover = fixture.squares(2, 1., &[(RED_PAINT, 0.)])?;
+    let (back, red) = (draw(&[&wall])?, draw(&[&wall, &cover])?);
+    // Like some hair, the cover has an inner side in the same place, drawn last.
+    // A back face in front of it, like the far side of a collar, hides nothing.
+    for (layers, expected) in [
+        (&[(RED_PAINT, 0.), (GREEN_PAINT, 0.)][..], red),
+        (&[(RED_PAINT, 0.), (GREEN_PAINT, 0.5)], red),
+    ] {
+        let mut actor = fixture.sides(2, 1., layers, Some(1))?;
+        actor.set_sim(&[]);
+        assert_eq!(draw(&[&wall, &actor])?, expected);
+        actor.set_opacity(0.5, [0.; 3]);
+        assert_close(draw(&[&wall, &actor])?, mix(back, expected, 0.5));
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a local wgpu adapter"]
+fn the_edges_of_hair_are_mixed_with_the_scene_until_the_actor_fades() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let view = front()?;
+    let draw = |meshes: &[&GpuMesh]| fixture.pixel(&view, meshes, None, unlit());
+    let wall = fixture.squares(2, 2., &[(BLUE_PAINT, -1.)])?;
+    let cover = fixture.squares(2, 1., &[(RED_PAINT, 0.)])?;
+    let (back, red) = (draw(&[&wall])?, draw(&[&cover])?);
+    let [r, g, b, _] = RED_PAINT;
+    let far = fixture.squares(2, 1., &[(GREEN_PAINT, -0.5)])?;
+    for (alpha, solid, fading) in [
+        (255, red, mix(back, red, 0.5)),
+        (254, red, mix(back, red, 0.5)),
+        (102, mix(back, red, 0.4), back),
+    ] {
+        let mut actor = fixture.squares(2, 1., &[([r, g, b, alpha], 0.)])?;
+        actor.set_sim(&[0]);
+        // The scene behind the hair may come after it.
+        assert_close(draw(&[&actor, &wall])?, solid);
+        actor.set_opacity(0.5, [0.; 3]);
+        assert_close(draw(&[&actor, &wall])?, fading);
+    }
+    // The edges lie over another actor that fades behind them.
+    let mut far = far;
+    let green = draw(&[&far])?;
+    far.set_opacity(0.5, [0., 0., -0.5]);
+    let mut actor = fixture.squares(2, 1., &[([r, g, b, 102], 0.)])?;
+    actor.set_sim(&[0]);
+    let expected = mix(mix(back, green, 0.5), red, 0.4);
+    assert_close(draw(&[&wall, &actor, &far])?, expected);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a local wgpu adapter"]
 fn fading_actors_and_trees_are_mixed_from_far_to_near() -> Result<()> {
     let fixture = Fixture::new()?;
     let view = front()?;

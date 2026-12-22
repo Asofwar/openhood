@@ -136,11 +136,17 @@ impl GameCharacter {
         Hair::from_material(vfs, material, "Diffuse Map", "Control Map")
     }
 
-    pub fn human_hair(&self, vfs: &Vfs, key: Tgi) -> Option<Hair> {
+    pub fn is_human_hair(&self, key: Tgi) -> bool {
+        self.human_hair_material(key).is_some()
+    }
+
+    fn human_hair_material(&self, key: Tgi) -> Option<&Complate> {
         let material = self.materials.get(&key)?.first()?;
-        if material.name != "HairUniversal" {
-            return None;
-        }
+        (material.name == "HairUniversal").then_some(material)
+    }
+
+    pub fn human_hair(&self, vfs: &Vfs, key: Tgi) -> Option<Hair> {
+        let material = self.human_hair_material(key)?;
         Hair::from_material(vfs, material, "Diffuse Map", "Control Map")
     }
 
