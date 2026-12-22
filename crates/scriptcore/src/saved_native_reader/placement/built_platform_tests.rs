@@ -668,6 +668,62 @@ fn a_saved_fountain_keeps_its_owner_through_an_undone_edit() {
     });
 }
 
+/// A fountain that waits for its water has the first tile of the pool there.
+#[test]
+#[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_BOOT_SCRATCH"]
+fn a_pool_in_the_place_of_a_saved_fountain_keeps_its_own_owner() {
+    let _proxies = test_proxies::bind(made, removed);
+    let slot = scratch_slot("pool-over-fountain");
+    let mut saved = None;
+    options::with_p01(|_| {
+        let (lot, fountain, tiles, level) = deck_owners::saved_fountain(&lots()).unwrap();
+        let (_, [x, z]) = place_on(&[lot], 0).expect("a free place on the lot");
+        mode(true, lot);
+        let known = pools(lot);
+        let _ = structure::deck_in(lot, &tiles, level, Some(POOL));
+        settle(lot, true);
+        let owner = pools(lot).into_iter().find(|o| !known.contains(o)).unwrap();
+        let laid = passages(lot, owner);
+        assert_ne!(laid, 0);
+        let first = |owner: u64| {
+            let raw = listed(lot, managers::POOLS_TYPE).unwrap();
+            let mut rows = raw[8..].chunks_exact(14);
+            let row = rows.find(|row| row[6..] == owner.to_le_bytes()).unwrap();
+            row[2..6].to_vec()
+        };
+        assert_eq!(first(owner), first(fountain));
+
+        let list = listed(lot, managers::POOLS_TYPE);
+        let [x, z] = [x as i32, z as i32];
+        let _ = structure::wall_side(lot, [x, z], [x + 1, z], 0);
+        settle(lot, true);
+        assert_eq!(listed(lot, managers::POOLS_TYPE), list);
+        assert!(exists(owner) && exists(fountain));
+        assert_eq!((passages(lot, owner), passages(lot, fountain)), (laid, 0));
+
+        finish_editor_routing();
+        mode(false, lot);
+        free_a_record(owner);
+        write_to(&slot);
+        saved = Some((lot, owner, fountain, laid));
+    });
+    let (lot, owner, fountain, laid) = saved.unwrap();
+    options::with_save(&slot, |_| {
+        let found = {
+            let mut readers = READERS.lock().unwrap();
+            let reader = readers.active.as_mut().unwrap();
+            let moved = footprints::outdated::register(reader);
+            edited_lots::rebuild(reader, &moved)
+        };
+        assert!(found.rebuilt.contains(&lot));
+        assert!(found.refused.is_empty());
+        assert_eq!((passages(lot, owner), passages(lot, fountain)), (laid, 0));
+        switch_lanes_of("Pool", owner, laid);
+        assert_eq!(refusals(), []);
+    });
+    std::fs::remove_dir_all(&slot).unwrap();
+}
+
 #[test]
 #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
 fn a_pool_needs_a_level_below_the_ground() {

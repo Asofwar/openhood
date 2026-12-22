@@ -273,10 +273,10 @@ fn settle_list(lot: u64, list: List, movable: &impl Fn(u64) -> bool) -> Result<(
     let mut rows = Vec::new();
     let mut owned = Vec::new();
     for deck in decks {
-        let mut known = old.iter().position(|&(first, _)| first == deck.first);
-        if let Some(at) = known {
-            known = is_owner_of(old[at].1, deck.kind)?.then_some(at);
-        }
+        let known = {
+            let readers = READERS.lock().map_err(|_| anyhow!("no reader"))?;
+            row_of(readers.active.as_ref().context("no reader")?, &old, &deck)
+        };
         let (owner, free) = match known {
             Some(at) => {
                 let (_, owner) = old.swap_remove(at);
@@ -299,12 +299,16 @@ fn settle_list(lot: u64, list: List, movable: &impl Fn(u64) -> bool) -> Result<(
     // Without its room a built fountain waits in the list for the undo of the
     // edit: no other owner can be created for it yet.
     let mut waiting = Vec::new();
-    for (first, owner) in std::mem::take(&mut old) {
-        if list == List::Pools && is_owner_of(owner, Kind::Fountain)? {
-            rows.insert(waiting.len(), (NO_ROOM, first, owner));
-            waiting.push(owner);
-        } else {
-            old.push((first, owner));
+    if list == List::Pools {
+        let readers = READERS.lock().map_err(|_| anyhow!("no reader"))?;
+        let reader = readers.active.as_ref().context("no reader")?;
+        for (first, owner) in std::mem::take(&mut old) {
+            if is_owner_of(reader, owner, Kind::Fountain) {
+                rows.insert(waiting.len(), (NO_ROOM, first, owner));
+                waiting.push(owner);
+            } else {
+                old.push((first, owner));
+            }
         }
     }
 
@@ -322,7 +326,7 @@ fn settle_list(lot: u64, list: List, movable: &impl Fn(u64) -> bool) -> Result<(
         let reader = readers.active.as_mut().context("no reader")?;
         reader.routes.cache = Default::default();
         reader.query_revision = reader.query_revision.wrapping_add(1);
-        for &owner in gone.iter().chain(&waiting) {
+        for &owner in &gone {
             let routing = reader.routing.as_mut().context("no routing")?;
             if routing.remove_portals(lot, owner) {
                 reader.portal_edits.remove(lot, owner);
@@ -332,9 +336,8 @@ fn settle_list(lot: u64, list: List, movable: &impl Fn(u64) -> bool) -> Result<(
             reader.busy_owners.remove(&(lot, *owner));
         }
         for &owner in &waiting {
-            match built(reader, owner, Vec::new()) {
-                Ok(state) => set_areas(reader, owner, state),
-                Err(error) => failed.push(error.context(format!("owner {owner:016X}"))),
+            if let Err(error) = dry(reader, lot, owner) {
+                failed.push(error.context(format!("owner {owner:016X}")));
             }
         }
         for (owner, free, deck) in &owned {
@@ -399,15 +402,30 @@ fn has_open_lane(reader: &Reader, owner: u64) -> bool {
 }
 
 /// Whether the listed object can keep a deck of the kind. A pool and a
-/// built fountain have owners of different products.
-fn is_owner_of(owner: u64, kind: Kind) -> Result<bool> {
-    if kind == Kind::Platform {
-        return Ok(true);
-    }
-    let readers = READERS.lock().map_err(|_| anyhow!("no reader"))?;
-    let world = &readers.active.as_ref().context("no reader")?.world;
+/// built fountain have owners of different products, and a fountain that waits
+/// for its water may be listed with the same first tile as a pool.
+fn is_owner_of(reader: &Reader, owner: u64, kind: Kind) -> bool {
+    let world = &reader.world;
     let object = world.handle_for_guid(owner).and_then(|at| world.get(at));
-    Ok(object.is_some_and(|object| Kind::of_helper(object.catalog) == Some(kind)))
+    kind == Kind::Platform
+        || object.is_some_and(|object| Kind::of_helper(object.catalog) == Some(kind))
+}
+
+/// The place in the list of the owner of a deck.
+fn row_of(reader: &Reader, rows: &[(First, u64)], deck: &Deck) -> Option<usize> {
+    rows.iter()
+        .position(|&(first, owner)| first == deck.first && is_owner_of(reader, owner, deck.kind))
+}
+
+/// Takes the passages and areas of a fountain away with its water.
+fn dry(reader: &mut Reader, lot: u64, owner: u64) -> Result<()> {
+    let routing = reader.routing.as_mut().context("no routing")?;
+    if routing.remove_portals(lot, owner) {
+        reader.portal_edits.remove(lot, owner);
+    }
+    let state = built(reader, owner, Vec::new())?;
+    set_areas(reader, owner, state);
+    Ok(())
 }
 
 fn create(package: &Package, lot: u64, deck: &Deck) -> Result<Option<u64>> {
@@ -830,11 +848,12 @@ pub(super) fn relay(reader: &mut Reader, lot: u64, owner: u64) -> Result<bool, U
         let package = active_package()?.context("no mounted world")?;
         for list in List::ALL {
             let rows = listed(&package, lot, list)?;
-            let Some(&(first, _)) = rows.iter().find(|row| row.1 == owner) else {
+            let Some(at) = rows.iter().position(|row| row.1 == owner) else {
                 continue;
             };
             let decks = decks(&package, lot, list)?;
-            return match decks.iter().find(|deck| deck.first == first) {
+            let own = |deck: &&Deck| row_of(reader, &rows, deck) == Some(at);
+            return match decks.iter().find(own) {
                 Some(deck) => lay(reader, lot, owner, deck, true),
                 None => Ok(false),
             };
@@ -871,17 +890,17 @@ pub(in crate::saved_native_reader) fn restore(reader: &mut Reader, lot: u64) -> 
     let package = active_package()?.context("no mounted world")?;
     let mut changed = false;
     for list in List::ALL {
-        let rows = listed(&package, lot, list)?;
+        let mut rows = listed(&package, lot, list)?;
         if rows.is_empty() {
             continue;
         }
         for deck in decks(&package, lot, list)? {
-            let first = deck.first;
-            let row = rows.iter().find(|(at, _)| *at == first);
-            let Some(&(_, owner)) = row else {
+            let Some(at) = row_of(reader, &rows, &deck) else {
+                let first = deck.first;
                 eprintln!("Lot {lot:016X} lists no owner of the room at {first:?}");
                 continue;
             };
+            let (_, owner) = rows.swap_remove(at);
             if reader.world.handle_for_guid(owner).is_none() {
                 eprintln!("The listed owner {owner:016X} is not in the world");
                 continue;
@@ -895,19 +914,37 @@ pub(in crate::saved_native_reader) fn restore(reader: &mut Reader, lot: u64) -> 
                 Err(error) => eprintln!("Cannot restore the passages of {owner:016X}: {error:#}"),
             }
         }
+        // The saved tables still have what a waiting fountain had.
+        rows.retain(|&(_, owner)| is_owner_of(reader, owner, Kind::Fountain));
+        for (_, owner) in rows.into_iter().filter(|_| list == List::Pools) {
+            match dry(reader, lot, owner) {
+                Ok(()) => changed = true,
+                Err(error) => eprintln!("Cannot empty the fountain {owner:016X}: {error:#}"),
+            }
+        }
     }
     Ok(changed)
 }
 
-/// The rows of both lists of a lot and how many of them name no room.
+/// The rows of both lists of a lot and how many of them name no room of the
+/// kind that their object says.
 #[cfg(test)]
 pub(in crate::saved_native_reader) fn unmatched(lot: u64) -> Result<[usize; 2]> {
     let package = active_package()?.context("no mounted world")?;
     let mut found = [0; 2];
+    let readers = READERS.lock().map_err(|_| anyhow!("no reader"))?;
+    let world = &readers.active.as_ref().context("no reader")?.world;
+    let kind = |owner| {
+        let object = world.handle_for_guid(owner).and_then(|at| world.get(at));
+        object.and_then(|object| Kind::of_helper(object.catalog))
+    };
     for list in List::ALL {
         let rows = listed(&package, lot, list)?;
         let rooms = decks(&package, lot, list)?;
-        let lost = |row: &&(First, u64)| !rooms.iter().any(|room| room.first == row.0);
+        let lost = |row: &&(First, u64)| {
+            let mut rooms = rooms.iter();
+            !rooms.any(|room| room.first == row.0 && kind(row.1) == Some(room.kind))
+        };
         found[0] += rows.len();
         found[1] += rows.iter().filter(lost).count();
     }
