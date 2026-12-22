@@ -5,6 +5,7 @@
 //! with the reference, which evaluates all records afresh.
 
 use std::{
+    collections::{BTreeMap, BTreeSet},
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
@@ -32,9 +33,13 @@ fn placed(wanted: impl Fn(&NativeObjectState) -> bool) -> Vec<(u64, [f32; 3])> {
 /// Set while queries are timed.
 static TIMED: AtomicBool = AtomicBool::new(false);
 
+pub(super) fn timed() -> bool {
+    TIMED.load(Ordering::Relaxed)
+}
+
 /// Compares a cache brought up to date in part with one built afresh.
 pub(super) fn assert_rebuilt(cache: &RangeCache, reader: &Reader) {
-    if TIMED.load(Ordering::Relaxed) {
+    if timed() {
         return;
     }
     let parts = |cache: &RangeCache| {
@@ -55,15 +60,43 @@ pub(super) fn assert_rebuilt(cache: &RangeCache, reader: &Reader) {
     assert_eq!(grid, fresh_grid, "range grid");
 }
 
+/// The objects with a range record, in index order.
+pub(crate) fn range_order() -> Vec<u64> {
+    with_reader(|reader| {
+        let cache = reader.query_cache.borrow();
+        let guids = &cache.range.as_ref().expect("range records in use").guids;
+        let live = guids.iter().filter(|&&guid| guid != RangeCache::GONE);
+        live.copied().collect()
+    })
+}
+
 /// Brings the range records up to date and compares answers with the
-/// reference. `partly` tells whether only the changed objects may be built.
-pub(crate) fn assert_range_follows(what: &str, partly: bool) {
+/// reference. `partly` tells whether only the changed objects may be built,
+/// and `changed` which records come, go or differ, by GUID.
+pub(crate) fn assert_range_follows(what: &str, partly: bool, changed: &[u64]) {
+    let records = |cache: &RangeCache| -> BTreeMap<u64, (bool, String)> {
+        let live = cache.spatial.iter();
+        live.map(|(&guid, &at)| {
+            let record = format!("{:?}", cache.records[at]);
+            (guid, (cache.visible[at], record))
+        })
+        .collect()
+    };
     with_reader(|reader| {
         {
             let mut cache = reader.query_cache.borrow_mut();
             let kept = cache.range.take().expect("range records in use");
-            cache.range = kept.refreshed(reader);
-            assert_eq!(cache.range.is_some(), partly, "{what}");
+            let before = records(&kept);
+            let next = kept.refreshed(reader);
+            assert_eq!(next.is_some(), partly, "{what}");
+            let next = next.unwrap_or_else(|| RangeCache::new(reader));
+            let after = records(&next);
+            let known: BTreeSet<_> = before.keys().chain(after.keys()).collect();
+            let differ = known
+                .into_iter()
+                .filter(|&id| before.get(id) != after.get(id));
+            assert_eq!(differ.copied().collect::<Vec<_>>(), changed, "{what}");
+            cache.range = Some(next);
         }
         for centre in [[0.; 3], [1.5, 5., 1.5], [8., 5., 6.], [12., 5., 6.]] {
             for radius in RADII {
@@ -167,6 +200,31 @@ fn rebuild() {
     });
 }
 
+/// Times the full walks `OPENHOOD_QUERY_CACHE=check` adds to each query.
+fn full_walks(sims: &[(u64, [f32; 3])]) {
+    with_reader(|reader| {
+        let started = Instant::now();
+        for &(_, at) in sims {
+            range_candidates_reference(reader, at, 10., &mut QueryCandidates::default());
+        }
+        let range = started.elapsed() / sims.len() as u32;
+        let lots: Vec<_> = reader.lot_ids.iter().copied().collect();
+        let time = |room: i32, walk: fn(&Reader, u64, i32, &mut QueryCandidates)| {
+            let started = Instant::now();
+            for &lot in &lots {
+                walk(reader, lot, room, &mut QueryCandidates::default());
+            }
+            started.elapsed() / lots.len() as u32
+        };
+        println!(
+            "RANGE_SPEED full walk per query: range {range:?}, lot {:?}, lot room 0 {:?}; {} lots",
+            time(-1, lot_roster::lot_candidates_reference),
+            time(0, lot_roster::lot_candidates_reference),
+            lots.len()
+        );
+    });
+}
+
 pub(crate) fn time_range_queries() {
     TIMED.store(true, Ordering::Relaxed);
     with_reader(|reader| reader.pending_adds_started = true);
@@ -186,6 +244,7 @@ pub(crate) fn time_range_queries() {
         lamps.len()
     );
     rebuild();
+    full_walks(&sims);
     after_each("untouched", &sims, |_, _| ());
     after_each("moved sim", &sims, |guid, [x, y, z]| {
         set_object_position(guid, [x + 0.25, y, z]);
@@ -207,4 +266,119 @@ pub(crate) fn time_range_queries() {
     after_each("destroyed thing", &things, |guid, _| {
         let _ = destroy_saved(guid);
     });
+}
+
+/// Sims that look at the nearest bodies, and how long each look takes.
+#[derive(Default)]
+struct Looks {
+    first: Vec<Duration>,
+    later: Vec<Duration>,
+    kept: route_candidates::Buildings,
+    answers: String,
+}
+
+impl Looks {
+    fn look(&mut self, [x, y, z]: [f32; 3], targets: &[u64]) {
+        let eye = [x, y + 1.6, z];
+        for (index, &target) in targets.iter().enumerate() {
+            let started = Instant::now();
+            let seen = sight::sight_answer(eye, target, true);
+            let times = if index == 0 {
+                &mut self.first
+            } else {
+                &mut self.later
+            };
+            times.push(started.elapsed());
+            let fresh = with_reader(|reader| {
+                route_candidates::fresh_sight(reader, eye, target, true, &mut self.kept)
+            });
+            assert_eq!(seen, fresh, "{eye:?} {target:016X}");
+            self.answers += &format!("{eye:?} {target:016X} {seen:?}\n");
+        }
+    }
+
+    fn print(&mut self, stage: &str) {
+        let line = |times: &mut Vec<Duration>| {
+            times.sort_unstable();
+            let us = |time: Duration| time.as_secs_f64() * 1e6;
+            let mean = us(times.iter().sum()) / times.len() as f64;
+            let at = |part: usize| us(times[(times.len() - 1) * part / 100]);
+            format!(
+                "mean {mean:.1} p50 {:.1} p90 {:.1} max {:.1}",
+                at(50),
+                at(90),
+                at(100)
+            )
+        };
+        let count = self.first.len() + self.later.len();
+        println!(
+            "SIGHT_SPEED {stage}: first {} | repeated {} us, {count} looks",
+            line(&mut self.first),
+            line(&mut self.later)
+        );
+        self.first.clear();
+        self.later.clear();
+    }
+}
+
+/// Times sight queries after edits. Each answer must equal the one of a
+/// scene built afresh. Returns the answers in the order asked.
+pub(crate) fn time_sight_queries() -> String {
+    TIMED.store(true, Ordering::Relaxed);
+    with_reader(|reader| reader.pending_adds_started = true);
+    let sims = placed(|object| object.spatial.sim);
+    let bodies = placed(|object| object.spatial.physics_visible_for_los.is_some());
+    let near = |[x, y, z]: [f32; 3], own: u64| -> Vec<u64> {
+        let far = |at: &[f32; 3]| (at[0] - x).powi(2) + (at[1] - y).powi(2) + (at[2] - z).powi(2);
+        let mut others: Vec<_> = bodies.iter().filter(|(guid, _)| *guid != own).collect();
+        others.sort_by(|a, b| far(&a.1).total_cmp(&far(&b.1)));
+        others
+            .iter()
+            .step_by(7)
+            .take(4)
+            .map(|(guid, _)| *guid)
+            .collect()
+    };
+    let mut looks = Looks::default();
+    println!("SIGHT_SPEED sims={} bodies={}", sims.len(), bodies.len());
+    let stage = |looks: &mut Looks, name: &str, edit: &dyn Fn(u64, u64, [f32; 3])| {
+        for &(guid, at) in &sims {
+            let targets = near(at, guid);
+            edit(guid, targets[0], at);
+            looks.look(at, &targets);
+        }
+        looks.print(name);
+    };
+    stage(&mut looks, "warm up", &|_, _, _| ());
+    stage(&mut looks, "untouched", &|_, _, _| ());
+    stage(&mut looks, "moved sim", &|guid, _, [x, y, z]| {
+        set_object_position(guid, [x + 0.25, y, z]);
+    });
+    stage(&mut looks, "turned sim", &|guid, _, _| {
+        motion::set_object_rotation(guid, 0.5);
+    });
+    stage(&mut looks, "moved target", &|_, target, [x, y, z]| {
+        set_object_position(target, [x + 1.5, y, z]);
+    });
+    stage(&mut looks, "hidden target", &|_, target, _| {
+        set_object_hidden(target, 1);
+    });
+    stage(&mut looks, "shown target", &|_, target, _| {
+        set_object_hidden(target, 0);
+    });
+    stage(&mut looks, "material blends", &|_, _, _| {
+        with_reader(|reader| reader.world.advance_material_blends(0.02));
+    });
+    // Neighbours can share a target, and a portal stays.
+    let destroyed = std::cell::Cell::new(0);
+    stage(&mut looks, "destroyed target", &|_, target, _| {
+        let gone = matches!(destroy_saved(target), Ok(Some(_)));
+        destroyed.set(destroyed.get() + usize::from(gone));
+    });
+    println!("SIGHT_SPEED destroyed {}", destroyed.get());
+    assert!(
+        destroyed.get() > sims.len() / 2,
+        "too few targets destroyed"
+    );
+    looks.answers
 }

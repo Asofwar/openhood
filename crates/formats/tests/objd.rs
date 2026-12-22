@@ -196,20 +196,19 @@ fn selects_wall_cutouts_before_the_catalog_floor_cutout_bit() {
 }
 
 #[test]
-fn reads_the_wall_placement_word_in_both_block_sizes_and_hides_sliding_wall_objects() {
+fn reads_the_wall_placement_word_in_both_block_sizes() {
     for version in [0x19, 0x21] {
-        for (wall, cutouts, on_wall) in [
+        for (wall, cutouts, backs) in [
             (0, 0, false),
-            (0x0002, 0, false),
-            (0xCC02, 0, false),
-            (0x4002, 0, false),
-            (0x2C002, 0, true),
-            (0x2CC02, 0, true),
-            (0xCC02, 2, true),
-            (0x4000, 0, false),
-            (0x24000, 0, false),
-            (0x0002, 2, true),
-            (0x1002, 2, false),
+            (0x0002, 0, true),
+            (0xCC02, 0, true),
+            (0x2C002, 2, true),
+            // No side named: only an object that hangs on a wall has one behind it.
+            (0x4000, 0, true),
+            (0x24000, 0, true),
+            (0x0200, 0, false),
+            (0x4200, 0, false),
+            (0x4010, 2, false),
         ] {
             let mut body = 0u32.to_le_bytes().to_vec();
             placed_catalog_fields(&mut body, version, wall, cutouts);
@@ -218,12 +217,45 @@ fn reads_the_wall_placement_word_in_both_block_sizes_and_hides_sliding_wall_obje
             assert_eq!(object.wall_cutouts.len(), usize::from(cutouts));
             assert_eq!(object.function_categories, 0x800);
             assert_eq!(
-                object.hidden_by_lowered_walls(),
-                on_wall,
+                object.backs_onto_wall(),
+                backs,
                 "{version:#x} {wall:#x} {cutouts}"
             );
         }
     }
+}
+
+#[test]
+fn one_catalog_flag_hides_a_product_with_its_wall_and_a_fence_gate_never_goes() {
+    let object = |object_flags, wall_placement| objd::Object {
+        object_flags,
+        wall_placement,
+        ..Default::default()
+    };
+    // A curtain, a painting and a sconce carry the flag; a mirror and a smoke alarm in
+    // the same places do not.
+    for wall in [0x8002, 0xCC02, 0x2C002, 0x4002] {
+        assert!(object(0x40, wall).hidden_by_lowered_walls());
+        assert!(!object(!0x40, wall).hidden_by_lowered_walls());
+    }
+    assert!(!object(0x40, 0x1002).hidden_by_lowered_walls());
+    // A garden sculpture with the flag stands on no wall.
+    assert!(!object(0x40, 0).hidden_by_lowered_walls());
+}
+
+#[test]
+fn doors_and_windows_are_told_from_other_wall_objects() {
+    let object = |object_flags, build_categories| objd::Object {
+        object_flags,
+        build_categories,
+        ..Default::default()
+    };
+    for categories in [2, 4, 8, 0x100, 0x4000_0000] {
+        assert!(object(0x40, categories).fills_opening());
+    }
+    assert!(object(0x10_0000, 0).fills_opening());
+    assert!(!object(0x40, 0).fills_opening());
+    assert!(!object(0x40, 0x10).fills_opening());
 }
 
 #[test]
@@ -933,6 +965,23 @@ fn sound_fields_follow_the_mask_and_stay_out_of_the_key_table() {
     );
     body.pop();
     assert!(objd::sound_types(&keyed_resource(0x21, body, &[OBJK])).is_err());
+}
+
+#[test]
+fn a_build_category_or_a_secondary_flag_marks_a_rug() {
+    for (build_categories, secondary_flags, expected) in [
+        (0, 0, false),
+        (1 << 12, 0, true),
+        (0, 1 << 6, true),
+        (!(1 << 12), !(1 << 6), false),
+    ] {
+        let routing = objd::Routing {
+            build_categories,
+            secondary_flags,
+            ..objd::Routing::default()
+        };
+        assert_eq!(routing.covers_floor(), expected, "{routing:?}");
+    }
 }
 
 #[test]

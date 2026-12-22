@@ -1,59 +1,212 @@
-//! The cutaway focus follows a grid path from the focus toward the eye.
+//! Which wall ends are lowered: toward the camera, along the path to the focus, or all.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use glam::Vec3;
-use oh_world::lot::{LotSpec, WallSpec};
+use glam::{Vec2, Vec3};
 
 type Point = [u32; 2];
 
-struct Edge {
-    wall: u32,
-    ends: [Point; 2],
+/// How the catalog wall of an edge takes part in the views that lower walls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::lot_data) struct WallClass {
+    /// Category of the catalog wall: 0 ordinary, 1 deck, 2 attic, 3 frieze,
+    /// 4 platform, 5 low wall, 6 pool or fountain.
+    pub category: u32,
+    /// The cutaway may lower the wall.
+    pub cuts: bool,
 }
 
-/// Only wall ids and endpoints are needed after the static mesh is built.
+impl WallClass {
+    /// The low wall that a fence preset names.
+    pub const LOW: Self = Self {
+        category: 5,
+        cuts: false,
+    };
+
+    /// Platform sides.
+    pub const PLATFORM: Self = Self {
+        category: 4,
+        cuts: false,
+    };
+
+    /// Decks and platforms carry a floor and stay up even with walls down.
+    pub fn lowers(self) -> bool {
+        !matches!(self.category, 1 | 4)
+    }
+
+    /// Order in which the cutaway asks the categories for the neighbors of a vertex.
+    fn rank(self) -> Option<u8> {
+        match self.category {
+            0 => Some(0),
+            3 => Some(1),
+            2 => Some(2),
+            _ => None,
+        }
+    }
+
+    /// Whether one end of the wall can be lower than the other.
+    pub fn slopes(self) -> bool {
+        self.rank().is_some()
+    }
+}
+
+impl Default for WallClass {
+    fn default() -> Self {
+        Self {
+            category: 0,
+            cuts: true,
+        }
+    }
+}
+
+/// One wall as the cutaway sees it.
+pub(super) struct Edge {
+    pub wall: u32,
+    pub level: u32,
+    pub ends: [Point; 2],
+    pub class: WallClass,
+    /// Whether the front and back sides face a room.
+    pub inside: [bool; 2],
+}
+
+impl Edge {
+    /// Saved walls span one cell. Longer ones come from hand-written lots, have no
+    /// neighbors at their middle and are lowered whole.
+    fn long(&self) -> bool {
+        let [a, b] = self.ends;
+        a[0].abs_diff(b[0]).max(a[1].abs_diff(b[1])) > 1
+    }
+}
+
+/// The camera of a cutaway frame.
+#[derive(Clone, Copy)]
+pub(in crate::lot_data) struct Gaze {
+    pub eye: [f32; 3],
+    /// Viewing direction; without it every wall counts as in front of the camera.
+    pub direction: Option<[f32; 3]>,
+    /// The point walls are opened toward, if any.
+    pub focus: Option<[f32; 3]>,
+}
+
+impl Gaze {
+    pub fn from_eye(eye: [f32; 3]) -> Self {
+        Self {
+            eye,
+            direction: None,
+            focus: None,
+        }
+    }
+}
+
+/// The walls whose ends the views lower, by level.
 pub(super) struct WallGrid {
     size: Point,
     cell_size: f32,
     levels: BTreeMap<u32, Vec<Edge>>,
 }
 
+/// Whether the wall stands at full height at its `from` and `to` ends.
+pub(super) type Raised = [bool; 2];
+
 impl WallGrid {
-    /// Keeps the walls that `cuts` allows to be cut away.
-    pub(super) fn new(lot: &LotSpec, cuts: impl Fn(&WallSpec) -> bool) -> Self {
+    pub(super) fn new(size: Point, cell_size: f32, edges: impl Iterator<Item = Edge>) -> Self {
         let mut levels = BTreeMap::<_, Vec<_>>::new();
-        for wall in lot.walls.iter().filter(|wall| cuts(wall)) {
-            levels.entry(wall.level).or_default().push(Edge {
-                wall: wall.id,
-                ends: [wall.from, wall.to],
-            });
+        for edge in edges {
+            levels.entry(edge.level).or_default().push(edge);
         }
         Self {
-            size: lot.size,
-            cell_size: lot.cell_size,
+            size,
+            cell_size,
             levels,
         }
     }
 
-    pub(super) fn hidden(&self, level: u32, focus: [f32; 3], eye: [f32; 3]) -> BTreeSet<u32> {
-        let Some(edges) = self.levels.get(&level) else {
-            return BTreeSet::new();
-        };
-        let grid = |[x, y, z]: [f32; 3]| [x / self.cell_size, y, z / self.cell_size];
-        let cells = trace(self.size, grid(focus), grid(eye));
-        // The controller marks both endpoints of each crossing. Every edge
-        // incident to either endpoint is cut, without further propagation.
-        let ends: BTreeSet<_> = edges
-            .iter()
-            .filter(|e| crossed(&cells, e.ends))
-            .flat_map(|e| e.ends)
-            .collect();
-        edges
-            .iter()
-            .filter(|e| e.ends.iter().any(|p| ends.contains(p)))
-            .map(|e| e.wall)
+    fn edges(&self, level: u32) -> &[Edge] {
+        self.levels.get(&level).map_or(&[], Vec::as_slice)
+    }
+
+    /// The walls that go down when all walls of `level` are lowered.
+    pub(super) fn walls_down(&self, level: u32) -> BTreeMap<u32, Raised> {
+        (self.edges(level).iter())
+            .filter(|edge| edge.class.lowers())
+            .map(|edge| (edge.wall, [false; 2]))
             .collect()
+    }
+
+    /// The walls with a lowered end in the cutaway of `level`.
+    ///
+    /// A wall between two rooms gives way always, and one with a room behind it when
+    /// the camera is outside. That lowers grid points, not walls: a point stays up as
+    /// long as a wall leads from it to a point that is up, so a wall slopes down from
+    /// the walls that remain. The points around the focus path go down regardless.
+    pub(super) fn cutaway(&self, level: u32, gaze: Gaze) -> BTreeMap<u32, Raised> {
+        let edges = self.edges(level);
+        let world = |[x, z]: Point| Vec2::new(x as f32, z as f32) * self.cell_size;
+        let eye = Vec2::new(gaze.eye[0], gaze.eye[2]);
+        let ahead = |point: Point| {
+            gaze.direction
+                .is_none_or(|[x, _, z]| (world(point) - eye).dot(Vec2::new(x, z)) > 0.)
+        };
+        let gives_way = |edge: &Edge| {
+            let [from, to] = edge.ends.map(world);
+            let front = (eye - from).dot((to - from).perp());
+            edge.class.cuts
+                && match edge.inside {
+                    [true, true] => true,
+                    [false, false] => false,
+                    [_, back] => {
+                        (if back { front > 0. } else { front < 0. })
+                            && edge.ends.into_iter().any(ahead)
+                    }
+                }
+        };
+        let mut result = BTreeMap::new();
+        let mut points = BTreeSet::new();
+        for edge in edges.iter().filter(|edge| gives_way(edge)) {
+            if edge.long() {
+                result.insert(edge.wall, [false; 2]);
+            } else {
+                points.extend(edge.ends);
+            }
+        }
+        let mut opened = BTreeSet::new();
+        if let Some(focus) = gaze.focus {
+            let grid = |[x, y, z]: [f32; 3]| [x / self.cell_size, y, z / self.cell_size];
+            let cells = trace(self.size, grid(focus), grid(gaze.eye));
+            let crossed = (edges.iter()).filter(|e| e.class.cuts && crossed(&cells, e.ends));
+            opened.extend(crossed.flat_map(|e| e.ends).filter(|p| !points.contains(p)));
+        }
+        if points.is_empty() && opened.is_empty() {
+            return result;
+        }
+        // The neighbors of a point come from the first category that has walls there.
+        let mut neighbors: BTreeMap<Point, (u8, bool)> = BTreeMap::new();
+        for edge in edges.iter().filter(|edge| !edge.long()) {
+            let Some(rank) = edge.class.rank() else {
+                continue;
+            };
+            let [a, b] = edge.ends;
+            for (point, other) in [(a, b), (b, a)] {
+                let held = !points.contains(&other);
+                let entry = neighbors.entry(point).or_insert((rank, false));
+                if rank < entry.0 {
+                    *entry = (rank, held);
+                } else if rank == entry.0 {
+                    entry.1 |= held;
+                }
+            }
+        }
+        let up = |point: Point| {
+            !opened.contains(&point)
+                && (!points.contains(&point) || neighbors.get(&point).is_some_and(|n| n.1))
+        };
+        for edge in edges {
+            let raised = edge.ends.map(up);
+            if edge.class.slopes() && !edge.long() && raised != [true; 2] {
+                result.insert(edge.wall, raised);
+            }
+        }
+        result
     }
 }
 
@@ -117,6 +270,129 @@ fn trace([width, depth]: Point, focus: [f32; 3], eye: [f32; 3]) -> BTreeSet<Poin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const UP: Raised = [true; 2];
+    const DOWN: Raised = [false; 2];
+
+    fn edge(wall: u32, from: Point, to: Point, inside: [bool; 2]) -> Edge {
+        Edge {
+            wall,
+            level: 1,
+            ends: [from, to],
+            class: WallClass::default(),
+            inside,
+        }
+    }
+
+    /// The walls of a room over the cells `min..max`, numbered along the ring from
+    /// `min`: +X, +Z, -X, -Z. The front of every wall faces the room.
+    fn ring(first: u32, [x0, z0]: Point, [x1, z1]: Point) -> Vec<Edge> {
+        let mut points = Vec::new();
+        points.extend((x0..x1).map(|x| [x, z0]));
+        points.extend((z0..z1).map(|z| [x1, z]));
+        points.extend((x0 + 1..=x1).rev().map(|x| [x, z1]));
+        points.extend((z0 + 1..=z1).rev().map(|z| [x0, z]));
+        let next = points.iter().cycle().skip(1);
+        (first..)
+            .zip(points.iter().zip(next))
+            .map(|(wall, (&from, &to))| edge(wall, from, to, [true, false]))
+            .collect()
+    }
+
+    fn grid(edges: Vec<Edge>) -> WallGrid {
+        WallGrid::new([20, 20], 1., edges.into_iter())
+    }
+
+    fn seen(edges: Vec<Edge>, eye: [f32; 3]) -> BTreeMap<u32, Raised> {
+        grid(edges).cutaway(1, Gaze::from_eye(eye))
+    }
+
+    #[test]
+    fn near_walls_go_down_and_slope_up_to_the_walls_that_stay() {
+        // Seen from -Z: the row z = 5 is near, its corners belong to the side walls.
+        let near = seen(ring(0, [5, 5], [8, 8]), [6.5, 9., -5.]);
+        assert_eq!(
+            near,
+            BTreeMap::from([(0, [true, false]), (1, DOWN), (2, [false, true])])
+        );
+        // From inside the room nothing is in the way.
+        assert!(seen(ring(0, [5, 5], [8, 8]), [6.5, 9., 6.5]).is_empty());
+    }
+
+    #[test]
+    fn a_hollow_pillar_opens_only_its_near_corner() {
+        let pillar = seen(ring(0, [5, 5], [6, 6]), [-5., 9., -5.]);
+        // The corner (5, 5) is the start of wall 0 and the end of wall 3.
+        assert_eq!(
+            pillar,
+            BTreeMap::from([(0, [false, true]), (3, [true, false])])
+        );
+    }
+
+    #[test]
+    fn a_wall_with_no_room_on_either_side_stays() {
+        let porch = (0..4).map(|i| edge(i, [i + 3, 5], [i + 4, 5], [false; 2]));
+        assert!(seen(porch.collect(), [5., 9., -5.]).is_empty());
+    }
+
+    #[test]
+    fn a_partition_goes_down_except_where_it_meets_a_wall_that_stays() {
+        // Two rooms side by side, parted along x = 7; the far wall is z = 8.
+        let mut walls = ring(0, [5, 5], [9, 8]);
+        walls.extend((0..3).map(|i| edge(100 + i, [7, 5 + i], [7, 6 + i], UP)));
+        let near = seen(walls, [7.5, 9., -5.]);
+        assert_eq!(near[&100], DOWN);
+        assert_eq!(near[&101], DOWN);
+        assert_eq!(near[&102], [false, true]);
+    }
+
+    #[test]
+    fn walls_behind_the_camera_do_not_give_way() {
+        let gaze = |direction| Gaze {
+            direction: Some(direction),
+            ..Gaze::from_eye([6.5, 9., 4.])
+        };
+        let walls = grid(ring(0, [5, 5], [8, 8]));
+        assert!(!walls.cutaway(1, gaze([0., -1., 1.])).is_empty());
+        assert!(walls.cutaway(1, gaze([0., -1., -1.])).is_empty());
+    }
+
+    #[test]
+    fn walls_of_other_categories_keep_out_of_the_cutaway() {
+        let mut walls = ring(0, [5, 5], [8, 8]);
+        walls[1].class = WallClass::LOW;
+        walls.push(Edge {
+            class: WallClass::PLATFORM,
+            ..edge(50, [6, 5], [6, 4], UP)
+        });
+        let walls = grid(walls);
+        let near = walls.cutaway(1, Gaze::from_eye([6.5, 9., -5.]));
+        // The low wall leaves the row open at both of its ends.
+        assert_eq!(
+            near,
+            BTreeMap::from([(0, [true, false]), (2, [false, true])])
+        );
+        let down = walls.walls_down(1);
+        assert_eq!(down.get(&1), Some(&DOWN));
+        assert_eq!(down.get(&50), None);
+        assert_eq!(down.len(), 12);
+        assert!(walls.walls_down(2).is_empty());
+    }
+
+    #[test]
+    fn the_focus_path_opens_a_gap_with_sloped_sides() {
+        // A row without rooms along x = 5, looked through at z = 7.5.
+        let row = (3..12).map(|z| edge(z, [5, z], [5, z + 1], [false; 2]));
+        let walls = grid(row.collect());
+        let gaze = Gaze {
+            focus: Some([3.5, 0., 7.5]),
+            ..Gaze::from_eye([9.5, 2., 7.5])
+        };
+        assert_eq!(
+            walls.cutaway(1, gaze),
+            BTreeMap::from([(6, [true, false]), (7, DOWN), (8, [false, true])])
+        );
+    }
 
     #[test]
     fn focus_path_limits_the_rise_and_steps_toward_negative_coordinates() {

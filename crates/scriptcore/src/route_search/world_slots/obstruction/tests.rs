@@ -314,7 +314,7 @@ fn direct_slot_checks_the_chosen_end_after_portal_alignment() {
             ..Default::default()
         };
         let tables = &mut std::sync::Arc::get_mut(&mut world.portals).unwrap()[0].1;
-        tables.connectivity.portal_list = vec![portal.into()];
+        tables.connectivity_mut().portal_list = vec![portal.into()];
         world.filter.options[0] = OVERRIDE;
         assert_eq!(world.direct_slot(41, 1, false, 0, 0, true), Ok(0));
         assert_eq!(world.direct_slot(41, 1, false, 0, 0x2108, false), Ok(0));
@@ -650,6 +650,60 @@ fn a_segment_between_two_points_names_the_highest_cause() {
             world.segment_blocker([[-9., 0.5], ends[1]], 0, [0; 2], 0),
             Ok(8)
         );
+    });
+}
+
+#[test]
+fn the_highest_code_wins_whatever_the_order_of_the_shapes() {
+    let ends = [[0.25, 0.5], [1.75, 0.5]];
+    for (categories, code) in [
+        ([1, 12], 4),
+        ([12, 1], 4),
+        ([20, 1], 3),
+        ([9, 12], 6),
+        ([9, 10], 7),
+    ] {
+        with_shapes(&categories, |world| {
+            world.filter.options[0] = primary::BLOCKED_BY_PEOPLE;
+            let answer = world.segment_blocker(ends, 0, [0; 2], 0);
+            assert_eq!(answer, Ok(code), "{categories:?}");
+        });
+    }
+}
+
+/// Only a contour around a standing Sim answers with code 1.
+#[test]
+#[cfg(native_stubs)]
+fn contours_of_scripts_meet_a_segment_by_their_group_and_kind() {
+    use crate::saved_world_routing::Settled;
+
+    let outline = || vec![CROSSING.to_vec()];
+    let around = |high| Settled::around_sim(102, (0x77, 0), outline(), high);
+    for (contour, code) in [
+        (around(true), 1),
+        (around(false), 0),
+        (Settled::private(102, (0x77, 0), outline(), 35.0), 0),
+    ] {
+        with_shapes(&[], |world| {
+            world.filter.options[0] = primary::BLOCKED_BY_PEOPLE;
+            let lots = std::sync::Arc::make_mut(&mut world.portals);
+            lots[0].1.geometry.as_mut().unwrap().arrive(&contour);
+            let answer = world.segment_blocker([[0.25, 0.5], [1.75, 0.5]], 0, [0; 2], 0);
+            assert_eq!(answer, Ok(code));
+        });
+    }
+}
+
+#[test]
+#[cfg(native_stubs)]
+fn an_unreadable_shape_of_an_ignored_object_refuses_nothing() {
+    with_shapes(&[1], |world| {
+        let lots = std::sync::Arc::make_mut(&mut world.portals);
+        lots[0].1.geometry.as_mut().unwrap().mark_stale(101);
+        let ask = |ignored| world.segment_blocker([[0.25, 0.5], [1.75, 0.5]], 0, ignored, 0);
+        assert_eq!(ask([0; 2]), Err(Unsupported));
+        assert_eq!(ask([101, 0]), Ok(0));
+        assert_eq!(ask([0, 101]), Ok(0));
     });
 }
 

@@ -32,7 +32,7 @@ impl super::world::SavedSearchWorld<'_> {
                 continue;
             }
             let (_, current) = &mut Arc::make_mut(&mut updated)[index];
-            let lot = &mut current.connectivity;
+            let lot = Arc::make_mut(&mut current.connectivity);
             lot.lock_callbacks = enabled;
             if let Some(changes) = changes {
                 if let Some(snapshot) = &changes.rebuilt {
@@ -90,7 +90,7 @@ impl super::world::SavedSearchWorld<'_> {
         let locks = &self.routing.ok_or(Unsupported)?.portal_locks;
         let enabled = *locks.get(&lot).ok_or(Unsupported)?;
         let tables = self.lot_portals(lot, None).ok_or(Unsupported)?.lot;
-        let saved = Cow::Borrowed(&tables.connectivity);
+        let saved = Cow::Borrowed(&*tables.connectivity);
         let (connectivity, permissions) = match edits.lots.get(&lot) {
             None => (saved, None),
             Some(changes) if changes.awaits_rebuild() => {

@@ -1,10 +1,20 @@
-//! Original diffuse billboard data from the SpeedTree resources of the base game.
+//! Original SpeedTree resources of the base game: billboards, bounds, the plant recipe
+//! and the branches grown from it.
 
 use oh_dbpf::Tgi;
 
 use crate::{
     rcol::{self, reader::Reader, Error},
     types,
+};
+
+mod growth;
+mod recipe;
+
+pub use growth::{grow, Plant, Ring, Shoot, Shoots};
+pub use recipe::{
+    recipe, Bumps, ControlPoint, Curve, Details, Flares, Floor, Frond, FrondRule, Growth, Leaf,
+    Level, Recipe, Roots, Snap,
 };
 
 /// Resource holding the legacy SpeedTree procedural definition and image atlas metadata.
@@ -14,6 +24,45 @@ const HEADER: &[u8] = b"\xe8\x03\x00\x00\x0c\x00\x00\x00__IdvSpt_02_\xea\x03\x00
 const ATLAS_SECTION: &[u8] = b"\x10\x27\x00\x00\x12\x27\x00\x00";
 const BILLBOARD_MAP: &[u8] = b"\x69\xea\x00\x00\x70\x11\x01\x00";
 const BILLBOARD_METADATA: &[u8] = b"\x20\x4e\x00\x00\x22\x4e\x00\x00";
+const USER_DATA: &[u8] = b"\x38\x4a\x00\x00\x3a\x4a\x00\x00";
+
+/// Plant category that the author wrote into the SPT user data.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PlantType {
+    /// Also stands for a missing or unknown category.
+    #[default]
+    Large,
+    Small,
+    Shrub,
+    Cover,
+}
+
+/// Reads `type` from the `key = value;` pairs of the SPT user data.
+pub fn plant_type(spt: &[u8]) -> Result<PlantType, Error> {
+    let data = spt
+        .strip_prefix(HEADER)
+        .ok_or(Error::Invalid("SPT header version"))?;
+    let Some(section) = find_section(data, USER_DATA)? else {
+        return Ok(PlantType::default());
+    };
+    let mut reader = Reader::new(section, "SPT user data");
+    let length = reader.count()?;
+    let text = reader.take(length)?;
+    expect_tag(&mut reader, 19_001)?;
+    let value = text.split(|&byte| byte == b';').find_map(|pair| {
+        let split = pair.iter().position(|&byte| byte == b'=')?;
+        let (key, value) = pair.split_at(split);
+        key.trim_ascii()
+            .eq_ignore_ascii_case(b"type")
+            .then(|| value[1..].trim_ascii().to_ascii_lowercase())
+    });
+    Ok(match value.as_deref() {
+        Some(b"small") => PlantType::Small,
+        Some(b"shrub") => PlantType::Shrub,
+        Some(b"cover") => PlantType::Cover,
+        _ => PlantType::Large,
+    })
+}
 
 /// Original billboard frames and their source atlas.
 #[derive(Debug, PartialEq)]
@@ -415,9 +464,50 @@ mod tests {
         assert_eq!(collision(&bytes, key).unwrap().kind, 0x103);
     }
 
+    fn with_user_data(text: &[u8]) -> Vec<u8> {
+        let mut data = resource(&[FRAME]);
+        data.extend(USER_DATA);
+        data.extend((text.len() as u32).to_le_bytes());
+        data.extend(text);
+        data.extend(19_001u32.to_le_bytes());
+        data
+    }
+
+    #[test]
+    fn plant_type_comes_from_the_user_data() {
+        for (text, expected) in [
+            (
+                &b"pivot=.3;\r\ntype=small;\r\nradius=2"[..],
+                PlantType::Small,
+            ),
+            (b"\r\nTYPE = Shrub ;", PlantType::Shrub),
+            (b"type=cover", PlantType::Cover),
+            (b"pivot=1;type=large;", PlantType::Large),
+            (b"subtype=small;", PlantType::Large),
+            (b"type=oak;", PlantType::Large),
+            (b"", PlantType::Large),
+        ] {
+            assert_eq!(plant_type(&with_user_data(text)).unwrap(), expected);
+        }
+        assert_eq!(plant_type(&resource(&[FRAME])).unwrap(), PlantType::Large);
+    }
+
+    #[test]
+    fn plant_type_rejects_cut_user_data() {
+        let whole = with_user_data(b"type=small;");
+        for end in resource(&[FRAME]).len() + USER_DATA.len()..whole.len() {
+            assert!(plant_type(&whole[..end]).is_err());
+        }
+    }
+
     proptest! {
         #[test]
         fn handles_untrusted_inputs(bytes in prop::collection::vec(any::<u8>(), 0..4096)) {
+            let _ = plant_type(&bytes);
+            let mut user = HEADER.to_vec();
+            user.extend(USER_DATA);
+            user.extend(&bytes);
+            let _ = plant_type(&user);
             let _ = billboard(&bytes, 0);
             let mut spt = HEADER.to_vec();
             spt.extend(ATLAS_SECTION);

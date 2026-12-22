@@ -1,6 +1,8 @@
 //! Fence posts after an edit of the walls. They stand on grid points in a table
 //! of their own, so the edges alone do not say where a post is.
 
+use std::sync::Once;
+
 use super::{bytes, ensure, lot, BTreeMap, BTreeSet, Context, Result, Tgi, Workspace};
 use oh_formats::{
     lot::fence_posts::{self, Post},
@@ -75,6 +77,22 @@ fn update(
     Ok(())
 }
 
+/// The saved posts, or none when the table cannot be read. Such a table stays as
+/// it is, and the edit of the walls goes on without it.
+fn stored(raw: Option<&[u8]>) -> Option<Vec<Post>> {
+    static REPORT: Once = Once::new();
+    let Some(raw) = raw else {
+        return Some(Vec::new());
+    };
+    fence_posts::parse(raw)
+        .map_err(|error| {
+            REPORT.call_once(|| {
+                eprintln!("FENCE_POSTS_UNREADABLE The posts of an edited lot stay. {error}");
+            });
+        })
+        .ok()
+}
+
 impl Workspace {
     pub(super) fn finish_posts(
         &mut self,
@@ -83,10 +101,13 @@ impl Workspace {
     ) -> Result<()> {
         let key = self.key(fence_posts::TYPE, 0);
         let raw = bytes(&self.package, key)?;
-        let mut posts = raw.as_deref().map_or(Ok(Vec::new()), fence_posts::parse)?;
+        let placed_posts = std::mem::take(&mut self.posts);
+        let Some(mut posts) = stored(raw.as_deref()) else {
+            return Ok(());
+        };
         let before = posts.clone();
         let mut placed = BTreeMap::new();
-        for (floor, at, product) in std::mem::take(&mut self.posts) {
+        for (floor, at, product) in placed_posts {
             ensure!(product.type_id == build::FENCE, "a post of no fence");
             placed.insert((floor, at), self.ordinal(product)?);
         }
@@ -212,6 +233,17 @@ mod tests {
         let posts = after(&[[1, 1], [2, 1], [3, 1], [9, 9]], &left, &[[1, 1], [2, 1]]);
         assert_eq!(points(&posts), [[2., 1.], [3., 1.], [9., 9.]]);
         assert!(posts.iter().all(|post| post.finish == 3));
+    }
+
+    #[test]
+    fn an_unreadable_table_leaves_the_posts_alone() {
+        assert_eq!(stored(None), Some(Vec::new()));
+        let one = after(&[[1, 1]], &BTreeMap::new(), &[]);
+        assert_eq!(stored(Some(&fence_posts::encode(&one))), Some(one));
+        let version_three = [3_u32, 0].map(u32::to_le_bytes).concat();
+        for damaged in [&version_three[..], &[2, 0, 0], &[]] {
+            assert_eq!(stored(Some(damaged)), None, "{damaged:?}");
+        }
     }
 
     #[test]

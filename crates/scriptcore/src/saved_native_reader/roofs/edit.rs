@@ -133,7 +133,7 @@ fn prepare(package: &Package, id: u64, edit: Edit) -> Result<Replacements> {
             let (min, max) = (rise(15), rise(75));
             for (record, shape) in bytes[first..]
                 .chunks_exact_mut(RECORD)
-                .zip(shapes(package, id, &roof)?)
+                .zip(shapes(package, id, &roof))
             {
                 // Rectangular and diagonal mansards have a fixed rise.
                 // Domes and octagonal mansards retain a stored rise even

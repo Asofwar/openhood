@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, ops::Range};
 
 use anyhow::{ensure, Context, Result};
 use glam::{Quat, Vec3};
@@ -6,7 +6,7 @@ use oh_render::preview::{
     wgpu, CameraView, PickedGeometry, PreviewRenderer, SceneBatches, ScenePicker, SceneProbe,
 };
 
-use super::{installed::roads, OpenLot, StructureKind};
+use super::{installed::roads, objects::UNCLICKABLE, OpenLot, StructureKind};
 
 /// Geometry submitted to the active lot view.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -147,29 +147,27 @@ impl ScenePicking {
             .get_or_insert_with(|| ScenePicker::new(gpu.0, preview));
         let mut draws = Vec::new();
         let visible;
-        let batches = if let (Some(held), Some(objects)) = (self.held, batches.objects.as_ref()) {
+        let skip = |index: u32| {
+            let placement = self.placements.get(index as usize).copied();
+            placement == Some(UNCLICKABLE) || (placement.is_some() && placement == self.held)
+        };
+        let instances = 0..self.placements.len() as u32;
+        let batches = if let Some(objects) = batches
+            .objects
+            .as_ref()
+            .filter(|_| instances.into_iter().any(skip))
+        {
             use oh_render::preview::{InstanceBatch, SceneInstances};
             // Split affected draws without compacting the transform stream.
             // All remaining instance keys still index the original placements.
             for batch in objects.batches {
-                let mut start = batch.instances.start;
-                for index in batch.instances.clone() {
-                    if self.placements.get(index as usize) == Some(&held) {
-                        if start < index {
-                            draws.push(InstanceBatch {
-                                mesh: batch.mesh,
-                                instances: start..index,
-                            });
-                        }
-                        start = index + 1;
-                    }
-                }
-                if start < batch.instances.end {
-                    draws.push(InstanceBatch {
+                draws.extend(
+                    ranges_without(batch.instances.clone(), skip).map(|instances| InstanceBatch {
                         mesh: batch.mesh,
-                        instances: start..batch.instances.end,
-                    });
-                }
+                        instances,
+                        opacity: batch.opacity,
+                    }),
+                );
             }
             visible = SceneBatches {
                 surfaces: batches.surfaces,
@@ -188,6 +186,18 @@ impl ScenePicking {
         self.submitted_eye = Some(view.0.eye());
         Ok(())
     }
+}
+
+/// The parts of a range between the skipped indices.
+fn ranges_without(
+    mut range: Range<u32>,
+    skip: impl Fn(u32) -> bool,
+) -> impl Iterator<Item = Range<u32>> {
+    std::iter::from_fn(move || {
+        let start = range.find(|&index| !skip(index))?;
+        let end = range.find(|&index| skip(index)).unwrap_or(range.end);
+        Some(start..end)
+    })
 }
 
 impl OpenLot {
@@ -234,9 +244,16 @@ impl OpenLot {
             .collect())
     }
 
-    /// The hand preview draws in the main view but never occludes its drop target.
+    /// The hand preview draws in the main view, also with walls down, but never occludes
+    /// its drop target.
     pub fn set_tool_model(&mut self, guid: u64) {
         self.picking.held = self.objects.index_of_guid(guid);
+        self.objects.set_held(guid);
+    }
+
+    /// Build mode keeps doors and windows in sight when their walls are lowered.
+    pub fn set_build_mode(&mut self, build: bool) {
+        self.objects.set_build_mode(build);
     }
 
     /// Arm the next visible view. Coordinates start at the upper left.
@@ -381,6 +398,17 @@ mod tests {
         lot.set_pick_cursor(Some([0.5; 2]));
         assert_eq!(draw(&mut lot)?, None);
         Ok(())
+    }
+
+    #[test]
+    fn picking_splits_a_batch_around_the_instances_it_skips() {
+        let placements = [UNCLICKABLE, 4, 5, UNCLICKABLE, UNCLICKABLE, 6, UNCLICKABLE];
+        let kept = |range| -> Vec<_> {
+            ranges_without(range, |index| placements[index as usize] == UNCLICKABLE).collect()
+        };
+        assert_eq!(kept(0..7), [1..3, 5..6]);
+        assert_eq!(kept(1..3), vec![1..3]);
+        assert_eq!(kept(3..5), []);
     }
 
     #[test]

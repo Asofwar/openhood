@@ -92,6 +92,12 @@ fn road_pieces_precede_water_then_only_ground_level_uses_the_material_map() -> R
     assert_eq!(index(8., 12., -1), 32);
     assert_eq!(index(8., 18., 0), 10);
     assert_eq!(index(1., 1., 0), 35);
+    let step = |x, z| crate::saved_native_reader::rooms::surface::tests::step([x, 0., z]);
+    assert_eq!(step(8., 7.), "cment");
+    assert_eq!(step(8., 12.), "cment");
+    // The material of a footpath is gravel, but steps on it are not.
+    assert_eq!(step(8., 18.), "cment");
+    assert_eq!(step(1., 1.), "puddle");
     {
         let package = crate::save_resource_scope::active_package()?.unwrap();
         let mut readers = READERS.lock().unwrap();
@@ -111,6 +117,7 @@ fn road_pieces_precede_water_then_only_ground_level_uses_the_material_map() -> R
         .unwrap()
         .sea_level = Some(0.);
     assert_eq!(index(1., 1., 0), 14);
+    assert_eq!(step(1., 1.), "gravel");
     assert_eq!(index(1., 1., 1), 0);
     assert_eq!(index(5., 15., 0), 0);
     Ok(())

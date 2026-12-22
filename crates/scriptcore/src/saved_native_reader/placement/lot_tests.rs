@@ -20,7 +20,7 @@ mod created_shapes;
 #[path = "lane_tests.rs"]
 mod lanes;
 #[path = "option_tests.rs"]
-mod options;
+pub(in crate::saved_native_reader) mod options;
 #[path = "sight_tests.rs"]
 mod sight;
 #[path = "special_lot_tests.rs"]
@@ -398,58 +398,96 @@ fn request() -> mounted::Request {
 /// Only the changed object and what hangs from it get new range records, and
 /// every answer is that of records built afresh.
 #[test]
-fn range_records_follow_each_change_of_an_object() {
+fn range_records_and_sight_bodies_follow_each_change_of_an_object() {
     use crate::saved_native_reader::{
-        destroy_saved, detach_from_parent, motion::set_object_rotation,
-        query_speed::assert_range_follows, range_query_candidates, set_object_hidden,
-        set_object_position, tool_edit, QueryKind, Reader,
+        destroy_saved, detach_from_parent,
+        motion::set_object_rotation,
+        query_speed::{assert_range_follows, range_order},
+        range_query_candidates,
+        route_candidates::{assert_sight_follows, open_sight},
+        set_human_spatial, set_object_hidden, set_object_position, set_spatial_shape,
+        sight::bridge::remember_bounds,
+        tool_edit, QueryKind, Reader, SavedSpatialShape,
     };
-    with_lot(|_| {
+    use oh_formats::species_definitions::SpeciesBox;
+    use oh_world::native_objects::appearance::Appearance;
+    let model = |instance| Tgi {
+        type_id: types::VPXY,
+        group: 0,
+        instance,
+    };
+    let scene = Scene {
+        physics: true,
+        furniture_body: true,
+        ..Scene::default()
+    };
+    let follows = |what: &str, partly: bool, changed: &[u64]| {
+        assert_range_follows(what, partly, changed);
+        assert_sight_follows(what, partly, changed);
+    };
+    with_lot_scene([0., 5., 0., 0.], false, &scene, |_| {
         let edit = |change: &dyn Fn(&mut Reader)| {
             change(READERS.lock().unwrap().active.as_mut().unwrap());
         };
+        remember_bounds(model(0x7117), [[0., 0., 0.], [1., 1., 3.]]);
+        remember_bounds(model(0x7118), [[0., 0., 0.], [2., 2., 2.]]);
         edit(&|reader| {
             reader.pending_adds_started = true;
             reader.lot_ids.insert(LOT);
+            for guid in [7, 8, 9] {
+                let appearance = Appearance::from_catalog(true, true);
+                reader.world.restore_appearance(guid, appearance);
+            }
+            let first = model(0x7117);
+            reader.world.set_model_source(8, first, Some(first));
         });
+        assert_eq!([set_human_spatial(7), set_human_spatial(9)], [1; 2]);
         assert!(range_query_candidates([0.; 3], 5., QueryKind::Collect).is_some());
-        assert_range_follows("untouched", true);
-        set_object_position(9, [9., 5., 6.]);
-        assert_range_follows("moved", true);
-        set_object_rotation(9, 0.75);
-        assert_range_follows("turned", true);
-        assert_eq!(crate::slots::attach_to_slot(8, 9, 45, 0, 0), 0);
-        assert_range_follows("attached", true);
-        set_object_position(9, [11., 5., 6.]);
-        assert_range_follows("moved with an attached object", true);
-        set_object_hidden(9, u32::MAX);
-        assert_range_follows("hidden with an attached object", true);
-        set_object_hidden(9, 0);
-        assert_range_follows("shown", true);
-        edit(&|reader| reader.world.invalidate_resting_attachment_bones(9));
-        assert_range_follows("another rig", true);
-        assert_eq!(detach_from_parent(8), 1);
-        assert_range_follows("detached", true);
-        edit(&|reader| {
-            let key = Tgi {
-                type_id: types::VPXY,
-                group: 0,
-                instance: 0,
-            };
-            reader.world.set_model_source(8, key, Some(key));
-        });
-        assert_range_follows("another model", true);
-        edit(&|reader| reader.world.advance_material_blends(0.1));
-        assert_range_follows("drawing only", true);
+        assert_eq!(range_order(), [7, 8, 9]);
+        open_sight();
+        follows("untouched", true, &[]);
+        // An undo puts the object back where it was in the order.
         let suspended = tool_edit::suspend(8);
-        assert_range_follows("taken out by an edit", true);
+        follows("taken out by an edit", true, &[8]);
+        assert_eq!(range_order(), [7, 9]);
         tool_edit::restore_suspended(suspended);
-        assert_range_follows("undone", true);
+        follows("undone", true, &[8]);
+        assert_eq!(range_order(), [7, 8, 9]);
+        set_object_rotation(8, 0.75);
+        follows("turned", true, &[8]);
+        set_object_position(9, [9., 5., 6.]);
+        follows("moved", true, &[9]);
+        assert_eq!(crate::slots::attach_to_slot(8, 9, 45, 0, 0), 0);
+        follows("attached", true, &[8]);
+        set_object_position(9, [11., 5., 6.]);
+        follows("moved with an attached object", true, &[8, 9]);
+        set_object_hidden(9, u32::MAX);
+        follows("hidden", true, &[9]);
+        set_object_hidden(9, 0);
+        follows("shown", true, &[9]);
+        let species = SavedSpatialShape::Species(SpeciesBox {
+            centre: [0., 0.4, 0.],
+            half: [0.2, 0.4, 0.6],
+        });
+        assert_eq!(set_spatial_shape(9, species), 1);
+        follows("another body", true, &[9]);
+        edit(&|reader| {
+            let second = model(0x7118);
+            reader.world.set_model_source(8, second, Some(second));
+        });
+        follows("another model", true, &[8]);
+        assert_eq!(detach_from_parent(8), 1);
+        assert_range_follows("detached in place", true, &[]);
+        // A sight body also has the lot and level of its object's Location,
+        // which a detached object takes from where it stands.
+        assert_sight_follows("detached in place", true, &[8]);
+        edit(&|reader| reader.world.advance_material_blends(0.1));
+        follows("drawing only", true, &[]);
         // A change that names no object, such as an edit of a lot.
         edit(&|reader| reader.query_revision += 1);
-        assert_range_follows("unnamed", false);
+        follows("unnamed", false, &[]);
         assert!(destroy_saved(8).unwrap().is_some());
-        assert_range_follows("destroyed", true);
+        follows("destroyed", true, &[8]);
     });
 }
 
@@ -469,6 +507,8 @@ fn with_lot_kind(frame: [f32; 4], houseboat: bool, run: impl FnOnce(&Package)) {
 struct Scene<'a> {
     /// World position of the Sim (GUID 7).
     sim: [f32; 3],
+    /// Where the frame of the Sim's group was when its pose was stored.
+    sim_origin: [f32; 3],
     /// The lot's saved modular stairs resource.
     stairs: Option<&'a [u8]>,
     /// A resource the save package lacks.
@@ -479,11 +519,15 @@ struct Scene<'a> {
     replaced: Vec<(Tgi, Vec<u8>)>,
     /// The Sims have a Physics component.
     physics: bool,
+    /// The furniture has a script, a Model and a Physics component.
+    furniture_body: bool,
     /// The furniture has a saved routing shape on floor 0: an area on tile
     /// (1, 0) and the step of a stair on tile (0, 0).
     generated: bool,
     /// No routing shape covers a cell. Shapes that arrive in play split the
     /// tree, which the coarse leaf of the standard ones does not allow.
+    /// GUIDs 11 and 12 are saved objects without a shape, and the model
+    /// of 12 cannot be read.
     unshaped: bool,
     /// Level -1 with a basement and a pool, and the routing shapes on it.
     basement: bool,
@@ -495,11 +539,13 @@ impl Default for Scene<'_> {
     fn default() -> Self {
         Self {
             sim: [8., 5., 6.],
+            sim_origin: [0.; 3],
             stairs: None,
             missing: None,
             cover: None,
             replaced: Vec::new(),
             physics: false,
+            furniture_body: false,
             generated: false,
             unshaped: false,
             basement: false,
@@ -540,7 +586,7 @@ fn with_lot_scene(frame: [f32; 4], houseboat: bool, scene: &Scene, run: impl FnO
     let sim = NativeObjectState {
         guid: 7,
         group: 2,
-        group_origin: [0.; 3],
+        group_origin: scene.sim_origin,
         group_heading: 0.,
         destination_frame: Some(NativeGroupFrame::default()),
         spatial: NativeSpatialComponents {
@@ -560,7 +606,7 @@ fn with_lot_scene(frame: [f32; 4], houseboat: bool, scene: &Scene, run: impl FnO
         slot_resource: None,
         managed_record: Some(1),
         transform: Some(NativeTransform {
-            position: scene.sim,
+            position: [0, 1, 2].map(|i| scene.sim[i] + scene.sim_origin[i]),
             rotation: [0., 0., 0., 1.],
             parent: None,
         }),
@@ -573,13 +619,17 @@ fn with_lot_scene(frame: [f32; 4], houseboat: bool, scene: &Scene, run: impl FnO
     };
     let furniture = NativeObjectState {
         guid: 8,
+        group_origin: [0.; 3],
         group: LOT,
         spatial: NativeSpatialComponents {
             footprint: true,
+            model: scene.furniture_body,
+            query_visible: scene.furniture_body,
+            physics_visible_for_los: scene.furniture_body.then_some(true),
             ..Default::default()
         },
         catalog: None,
-        managed_record: None,
+        managed_record: scene.furniture_body.then_some(1),
         location: Some(NativeLocation {
             flags: 0,
             x: 1.,
@@ -623,8 +673,26 @@ fn with_lot_scene(frame: [f32; 4], houseboat: bool, scene: &Scene, run: impl FnO
         }),
         ..sim.clone()
     };
+    let mut objects = vec![sim, furniture, owner, effect];
+    if scene.unshaped {
+        // A saved object on the lot without a saved routing shape.
+        objects.push(NativeObjectState {
+            guid: 11,
+            managed_record: Some(2),
+            ..objects[1].clone()
+        });
+        let mut unreadable = objects[4].clone();
+        unreadable.guid = 12;
+        unreadable.spatial.model = true;
+        unreadable.visual = Some(Tgi {
+            type_id: types::MODL,
+            group: 0,
+            instance: 0xDEAD,
+        });
+        objects.push(unreadable);
+    }
     let _mount = SavedNativeReader::mount(
-        NativeObjects::from_saved([sim, furniture, owner, effect]).unwrap(),
+        NativeObjects::from_saved(objects).unwrap(),
         [],
         vec![],
         2,
@@ -1863,7 +1931,7 @@ fn own_areas_answer_an_established_failure_and_name_an_unanswered_check() {
 
     // StreetsAndSidewalks with and without AllowOffLot, not Routable.
     const OFF_LOT: u32 = 0x4_0180;
-    with_lot(|_| {
+    let check = |near: bool| {
         let jig = jig_request();
         let at = |flags, point: [f32; 3]| {
             let rotation = [0_f32, 0., 0., 1.];
@@ -1895,11 +1963,12 @@ fn own_areas_answer_an_established_failure_and_name_an_unanswered_check() {
         // The outline crosses the lot edge without AllowOffLot.
         assert_eq!(at(0x180, [0.2, 5., 2.5]), 0);
         assert_eq!(unsupported(), None);
-        // A clear outdoor spot still needs the unanswered height, stair
-        // and object checks.
-        assert_eq!(at(OFF_LOT, [0.5, 5., 2.5]), 0);
-        assert_eq!(unsupported(), Some(1));
-    });
+        // A Sim of unknown shape leaves a clear spot open only when near.
+        let answer = (at(OFF_LOT, [0.5, 5., 2.5]), unsupported());
+        assert_eq!(answer, if near { (0, Some(1)) } else { (1, None) });
+    };
+    with_lot(|_| check(false));
+    with_unknown_sim_nearby(|_| check(true));
 }
 
 #[test]
@@ -1948,13 +2017,13 @@ fn own_areas_skip_an_overlapped_object_without_a_catalog() {
     use crate::saved_native_reader::placement_pqi;
     use std::ptr::null;
 
-    with_lot(|_| {
+    with_unknown_sim_nearby(|_| {
         let jig = jig_request();
         block_first_tile();
         let point = [1.5_f32, 5., 0.5];
         let rotation = [0_f32, 0., 0., 1.];
         // The furniture on tile (1, 0) has no OBJD, so the original skips
-        // it and the answer waits for the checks that are not analysed.
+        // it and the answer waits for the Sim.
         let result = unsafe {
             placement_pqi::test(
                 jig,
@@ -2088,7 +2157,7 @@ fn own_areas_ask_managed_code_about_a_scripted_overlap() {
     use std::ptr::null;
 
     crate::script_events::oh_world_intersection_enable_v1(Some(overlap_answer));
-    with_lot(|_| {
+    with_unknown_sim_nearby(|_| {
         let jig = jig_request();
         let other = scripted_neighbour(MOVABLE_MODEL, [1., 0.], 0.3);
         READERS
@@ -2148,7 +2217,7 @@ fn own_areas_ask_managed_code_about_a_scripted_overlap() {
             .zip(expected.iter().flatten())
             .all(|(a, b)| (a - b).abs() < 1e-3);
         assert!(close, "{matrix:?}");
-        // An allowed overlap leaves only the checks after it unanswered.
+        // An allowed overlap leaves the Sim of unknown shape unanswered.
         let (result, asked, refused) = at(1);
         assert_eq!((result, asked.len(), refused), (0, 1, Some(1)));
     });
@@ -2230,6 +2299,15 @@ fn set_model_box(object: u64, corners: [[f32; 3]; 2]) {
             ..Appearance::from_saved(Some(0), None)
         },
     );
+}
+
+/// The lot with a Sim of unknown shape in its middle.
+fn with_unknown_sim_nearby(run: impl FnOnce(&Package)) {
+    let scene = Scene {
+        sim: [3., 5., 2.],
+        ..Scene::default()
+    };
+    with_lot_scene([0., 5., 0., 0.], false, &scene, run);
 }
 
 /// Gives the fixture's two Sims (7 and the slot owner 9) a human body.
@@ -2799,6 +2877,36 @@ fn a_portal_slot_follows_every_edit_as_the_refreshed_tables_do() {
         assert_eq!(ask(), varied);
         edit(&|reader| reader.portal_edits.set_cost(LOT, 8, 7.));
         assert_eq!(ask(), varied);
+        // The next search sees an edit of a passage. The cached tables and
+        // those of a search from before do not, although they share the rest.
+        edit(&|reader| {
+            let of_search = |reader: &super::Reader| {
+                let world = super::SavedSearchWorld::from_routing(
+                    reader,
+                    package,
+                    &reader.routes.cache,
+                    &|_, _| None,
+                    Default::default(),
+                    Default::default(),
+                    None,
+                )
+                .unwrap();
+                let tables = world.lot_portals(LOT, None).unwrap().lot;
+                Arc::clone(&tables.connectivity)
+            };
+            let of_cache = |reader: &super::Reader| {
+                let routing = reader.routing.as_ref().unwrap();
+                let tables = reader.routes.cache.edited_portals(routing).unwrap();
+                let (_, tables) = tables.iter().find(|&&(lot, _)| lot == LOT).unwrap();
+                Arc::clone(&tables.connectivity)
+            };
+            let (older, cached) = (of_search(reader), of_cache(reader));
+            let before = [&older, &cached].map(|tables| (**tables).clone());
+            reader.portal_edits.set_cost(LOT, 8, 9.);
+            assert_ne!(of_search(reader), older);
+            assert!(Arc::ptr_eq(&of_cache(reader), &cached));
+            assert_eq!([&older, &cached].map(|tables| (**tables).clone()), before);
+        });
         // A lock change and a shape edit leave the ends alone.
         edit(&|reader| {
             let routing = reader.routing.as_mut().unwrap();
@@ -2823,7 +2931,7 @@ fn a_portal_slot_follows_every_edit_as_the_refreshed_tables_do() {
             )
             .unwrap();
             let tables = world.lot_portals(LOT, None).unwrap().lot;
-            let rebuilt = tables.connectivity.clone();
+            let rebuilt = (*tables.connectivity).clone();
             drop(world);
             reader.portal_edits.publish(LOT, rebuilt);
             assert_eq!(reader.portal_edits.pending().count(), 0);
@@ -3027,7 +3135,7 @@ fn only_a_failed_rebuild_of_the_own_lot_refuses_a_portal_slot() {
                 },
                 state: None,
             };
-            routing.edit_stair(LOT, flight, &[], true);
+            routing.edit_stair(LOT, flight, true);
             reader.lot_ids.insert(LOT);
             let placed = SavedPlacedLocation {
                 lot: LOT,

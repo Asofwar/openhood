@@ -125,6 +125,29 @@ fn a_hidden_mesh_still_has_a_surface_and_does_not_change_another_lot() -> Result
 }
 
 #[test]
+fn a_roof_whose_product_is_missing_is_a_gable() -> Result<()> {
+    let source = package(5)?;
+    let mut data = PackageWriter::new();
+    for entry in source.entries() {
+        let mut tgi = entry.tgi;
+        if tgi.type_id == types::ROOF_STYLE {
+            tgi.instance = u64::MAX;
+        }
+        data.add(tgi, &source.read(entry)?, false)?;
+    }
+    let gable = words(&[2, 24, 0, 1, 0, 0, 0.5_f32.to_bits(), 0]);
+    data.add(key(0xA4A4_0594_A5F2_C200, types::ROOF_STYLE), &gable, false)?;
+    let package = Package::from_bytes(data.finish()?)?;
+    let roof = read(&package, ID)?.context("roof")?;
+    let kinds: Vec<_> = shapes(&package, ID, &roof)
+        .iter()
+        .map(|shape| shape.kind)
+        .collect();
+    assert_eq!(kinds, [1]);
+    Ok(())
+}
+
+#[test]
 fn auto_style_uses_a_distinct_ordinal_and_never_rewrites_a_piece_key() -> Result<()> {
     with_world(5, |original| {
         let default = edit::style(ID, true);

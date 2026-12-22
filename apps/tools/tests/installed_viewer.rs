@@ -1,9 +1,17 @@
-use std::path::PathBuf;
+use std::{
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
+    thread,
+};
 
 use oh_assets::catalog::Catalog;
 use oh_render::preview::{wgpu, OrbitCamera, PreviewRenderer, RenderTarget};
 use oh_tools::viewer_data::{
-    catalog_items, load_default_specular_probe, load_preview, TextureOptions,
+    catalog_items, load_default_specular_probe, load_preview, CatalogItem, ModelPreview,
+    TextureOptions,
 };
 use oh_vfs::{GameInstall, Vfs};
 
@@ -67,17 +75,13 @@ fn prepares_textured_previews_for_the_purchase_catalog() -> anyhow::Result<()> {
             bc,
             max_dimension: 8192,
         };
-        let mut opened = 0;
         let mut textured = 0;
         let mut highest_textured = 0;
-        for item in &items {
-            if let Ok(preview) = load_preview(&vfs, &catalog, item.key, options) {
-                opened += 1;
-                textured += usize::from(!preview.images.is_empty());
-                highest_textured +=
-                    usize::from(preview.lods[0].materials.iter().any(Option::is_some));
-            }
-        }
+        let opened = each_preview(&vfs, &catalog, &items, options, |preview| {
+            textured += usize::from(!preview.images.is_empty());
+            highest_textured += usize::from(preview.lods[0].materials.iter().any(Option::is_some));
+            Ok(())
+        })?;
         let total = items.len();
         println!("BC enabled: {bc}, catalog: {total}, opened: {opened}, textured: {textured}, highest LOD textured: {highest_textured}");
         assert!(total > 0 && highest_textured * 100 >= total * 95);
@@ -236,7 +240,7 @@ fn draw_catalog(
     features: wgpu::Features,
     vfs: &Vfs,
     catalog: &Catalog<'_>,
-    items: &[oh_tools::viewer_data::CatalogItem],
+    items: &[CatalogItem],
 ) -> anyhow::Result<usize> {
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         required_features: features,
@@ -253,13 +257,10 @@ fn draw_catalog(
     let (probe, _) = load_default_specular_probe(vfs, options.max_dimension, 8 * 1024 * 1024)?;
     let probe = renderer.upload_cube(&device, &queue, &probe)?;
     let mut drawn = 0;
-    for item in items {
-        let Ok(model) = load_preview(vfs, catalog, item.key, options) else {
-            continue;
-        };
+    each_preview(vfs, catalog, items, options, |model| {
         let lod = &model.lods[0];
         if !lod.materials.iter().any(Option::is_some) {
-            continue;
+            return Ok(());
         }
         let materials = renderer.upload_images(&device, &queue, &model.images);
         let mut mesh = renderer.upload(&device, &lod.mesh, &materials, &lod.materials)?;
@@ -271,10 +272,48 @@ fn draw_catalog(
         if drawn % 32 == 0 {
             device.poll(wgpu::PollType::wait_indefinitely())?;
         }
-    }
+        Ok(())
+    })?;
     device.poll(wgpu::PollType::wait_indefinitely())?;
     if let Some(error) = pollster::block_on(scope.pop()) {
         return Err(error.into());
     }
     Ok(drawn)
+}
+
+/// Loads the previews on several threads and hands each one that opens to `visit` on this
+/// thread. The bounded channel keeps few decoded models in memory. Returns their count.
+fn each_preview(
+    vfs: &Vfs,
+    catalog: &Catalog<'_>,
+    items: &[CatalogItem],
+    options: TextureOptions,
+    mut visit: impl FnMut(ModelPreview) -> anyhow::Result<()>,
+) -> anyhow::Result<usize> {
+    let workers = thread::available_parallelism()?.get().min(12);
+    let next = AtomicUsize::new(0);
+    let load = |sender: mpsc::SyncSender<ModelPreview>| {
+        while let Some(item) = items.get(next.fetch_add(1, Ordering::Relaxed)) {
+            let Ok(preview) = load_preview(vfs, catalog, item.key, options) else {
+                continue;
+            };
+            if sender.send(preview).is_err() {
+                break;
+            }
+        }
+    };
+    thread::scope(|scope| {
+        let (sender, receiver) = mpsc::sync_channel(workers);
+        for _ in 0..workers {
+            let sender = sender.clone();
+            scope.spawn(|| load(sender));
+        }
+        drop(sender);
+        let mut opened = 0;
+        for preview in receiver {
+            opened += 1;
+            visit(preview)?;
+        }
+        Ok(opened)
+    })
 }

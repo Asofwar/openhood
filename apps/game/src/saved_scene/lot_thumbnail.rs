@@ -207,7 +207,7 @@ fn refresh(
     clocks::positions(sources.positions, id, &mut positions)?;
     lot.set_clock_poses(&positions);
     lot.set_created_models(device, &created)?;
-    let (materials, overlays) = sources
+    let (materials, overlays, _) = sources
         .materials
         .snapshot(lot.material_owners(), &created)?;
     lot.set_design_images(&materials, |key| sources.materials.design_image(key))?;
@@ -257,11 +257,10 @@ fn building_view(group: u32, level_id: impl FnOnce(i32) -> Option<u32>) -> Resul
         return Ok(BuildingView::Exterior);
     };
     let id = level_id((index / 2) as i32).context("lot thumbnail floor is absent")?;
-    // With no cutaway focus, the opened level retains every full-height wall.
     Ok(if index & 1 == 0 {
         BuildingView::WallsDown(id)
     } else {
-        BuildingView::Cutaway(id)
+        BuildingView::WallsUp(id)
     })
 }
 
@@ -386,9 +385,9 @@ mod tests {
         assert_eq!(building_view(0, |_| panic!())?, BuildingView::Exterior);
         let id = |level: i32| (level <= 1).then_some(level as u32 + 2);
         assert_eq!(building_view(1, id)?, BuildingView::WallsDown(2));
-        assert_eq!(building_view(2, id)?, BuildingView::Cutaway(2));
+        assert_eq!(building_view(2, id)?, BuildingView::WallsUp(2));
         assert_eq!(building_view(3, id)?, BuildingView::WallsDown(3));
-        assert_eq!(building_view(4, id)?, BuildingView::Cutaway(3));
+        assert_eq!(building_view(4, id)?, BuildingView::WallsUp(3));
         assert!(building_view(u32::MAX, id).is_err());
         Ok(())
     }

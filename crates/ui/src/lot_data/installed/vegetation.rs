@@ -1,9 +1,13 @@
-use std::f32::consts::TAU;
+use std::{
+    collections::BTreeSet,
+    f32::consts::TAU,
+    sync::{Mutex, PoisonError},
+};
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Context, Error, Result};
 use glam::Vec3;
 use oh_dbpf::Tgi;
-use oh_formats::{rcol::Mesh, speedtree};
+use oh_formats::{rcol::Mesh, speedtree, types};
 use oh_render::preview::{prepare_mesh, Instance};
 use oh_vfs::Vfs;
 
@@ -11,6 +15,7 @@ use crate::viewer_data::ColorLod;
 
 pub(crate) struct VerticalBillboard {
     pub(crate) frames: Vec<[[f32; 2]; 4]>,
+    pub(crate) plant_type: speedtree::PlantType,
     bounds: [[f32; 3]; 2],
 }
 
@@ -33,6 +38,12 @@ impl VerticalBillboard {
             cos.abs() * half.z + sin.abs() * half.x,
         );
         [(center - half).to_array(), (center + half).to_array()]
+    }
+
+    /// Width of the box along the X axis that `yaw` is measured from.
+    pub(crate) fn width(&self, yaw: f32, scale: f32) -> f32 {
+        let [min, max] = self.culling_bounds(Vec3::ZERO, yaw, scale);
+        max[0] - min[0]
     }
 
     pub(crate) fn instance(
@@ -88,26 +99,90 @@ fn frame_transform(from: [[f32; 2]; 4], to: [[f32; 2]; 4]) -> Option<[f32; 4]> {
         .then_some(bounds)
 }
 
-/// Builds a camera-facing plane with the original vertical atlas frames.
-pub(crate) fn load(vfs: &Vfs, model: Tgi) -> Result<ColorLod> {
-    let spt = Tgi {
+/// Base game tree that the original draws for a plant without a definition, such
+/// as store content that this player does not have.
+const FALLBACK: Tgi = Tgi {
+    type_id: types::SPT2,
+    group: 0,
+    instance: 0x68ce_ee7b_a239_93b4,
+};
+
+fn definition(model: Tgi) -> Tgi {
+    Tgi {
         type_id: speedtree::SPT,
         ..model
-    };
-    let entry = vfs
-        .get(&spt)
-        .with_context(|| format!("missing SpeedTree definition {spt}"))?;
-    let atlas = speedtree::billboard(&vfs.read(&entry)?, model.group)?
+    }
+}
+
+/// What the picture of a plant needs from its definition.
+struct Definition {
+    plant_type: speedtree::PlantType,
+    picture: Option<speedtree::Billboard>,
+}
+
+fn parse(spt: &[u8], group: u32) -> Result<Definition> {
+    Ok(Definition {
+        plant_type: speedtree::plant_type(spt)?,
+        picture: speedtree::billboard(spt, group)?,
+    })
+}
+
+/// The plant to draw for `model` with its definition: itself, or the fallback when
+/// its own definition is missing or damaged. The last value tells why.
+fn drawn_plant(
+    model: Tgi,
+    read: impl Fn(Tgi) -> Result<Definition>,
+) -> Result<(Tgi, Definition, Option<Error>)> {
+    match read(model) {
+        Ok(definition) => Ok((model, definition, None)),
+        // Without the fallback the error names the plant that was asked for.
+        Err(error) => match read(FALLBACK) {
+            Ok(definition) => Ok((FALLBACK, definition, Some(error))),
+            Err(_) => Err(error),
+        },
+    }
+}
+
+/// Reports a plant without a usable definition once, however often its model is
+/// loaded again.
+fn report_missing(model: Tgi, reason: &Error) {
+    static REPORTED: Mutex<BTreeSet<Tgi>> = Mutex::new(BTreeSet::new());
+    let mut reported = REPORTED.lock().unwrap_or_else(PoisonError::into_inner);
+    if reported.insert(model) {
+        eprintln!(
+            "TREE_MISSING key={} drawn={} reason={reason:#}",
+            definition(model),
+            definition(FALLBACK)
+        );
+    }
+}
+
+/// Builds a camera-facing plane with the original vertical atlas frames.
+pub(crate) fn load(vfs: &Vfs, model: Tgi) -> Result<ColorLod> {
+    let requested = model;
+    let (model, plant, failure) = drawn_plant(requested, |model| {
+        let spt = definition(model);
+        let entry = vfs
+            .find(&spt)
+            .with_context(|| format!("missing SpeedTree definition {spt}"))?;
+        parse(&vfs.read(&entry)?, model.group)
+            .with_context(|| format!("damaged SpeedTree definition {spt}"))
+    })?;
+    if let Some(reason) = failure {
+        report_missing(requested, &reason);
+    }
+    let atlas = plant
+        .picture
         .with_context(|| format!("SpeedTree model {model} has no baked vertical billboard"))?;
     ensure!(
         !atlas.frames.is_empty(),
         "SpeedTree model {model} has no baked vertical billboard"
     );
-    vfs.get(&atlas.texture)
+    vfs.find(&atlas.texture)
         .with_context(|| format!("missing SpeedTree billboard image {}", atlas.texture))?;
 
     let entry = vfs
-        .get(&model)
+        .find(&model)
         .with_context(|| format!("missing SpeedTree metadata {model}"))?;
     let bounds = speedtree::bounds(&vfs.read(&entry)?, model)?;
     let [[left, base, _], [right, top, _]] = bounds;
@@ -140,6 +215,7 @@ pub(crate) fn load(vfs: &Vfs, model: Tgi) -> Result<ColorLod> {
         vertex_colors: Box::default(),
         vertical_billboard: Some(VerticalBillboard {
             frames: atlas.frames,
+            plant_type: plant.plant_type,
             bounds,
         }),
     })
@@ -155,18 +231,26 @@ mod tests {
     fn culling_bounds_rotate_an_asymmetric_box_at_the_authored_scale() {
         let billboard = VerticalBillboard {
             frames: vec![[[0.; 2]; 4]],
+            plant_type: speedtree::PlantType::Large,
             bounds: [[-2., -1., 3.], [4., 5., 8.]],
         };
         let [lower, upper] =
             billboard.culling_bounds(Vec3::new(10., 20., 30.), std::f32::consts::FRAC_PI_2, 2.);
         assert!(Vec3::from_array(lower).abs_diff_eq(Vec3::new(16., 18., 22.), 1e-5));
         assert!(Vec3::from_array(upper).abs_diff_eq(Vec3::new(26., 30., 34.), 1e-5));
+        for (yaw, width) in [
+            (0., 12.),
+            (std::f32::consts::FRAC_PI_4, 22. * 0.5_f32.sqrt()),
+        ] {
+            assert!((billboard.width(yaw, 2.) - width).abs() < 1e-4);
+        }
     }
 
     #[test]
     fn vertical_frames_follow_camera_azimuth_and_instance_yaw() {
         let billboard = VerticalBillboard {
             frames: vec![[[0.; 2]; 4]; 7],
+            plant_type: speedtree::PlantType::Large,
             bounds: [[-1.; 3], [1.; 3]],
         };
         let sector = std::f32::consts::TAU / 7.;
@@ -188,6 +272,7 @@ mod tests {
     fn one_frame_selects_the_same_rectangle_twice() {
         let billboard = VerticalBillboard {
             frames: vec![[[0.; 2]; 4]],
+            plant_type: speedtree::PlantType::Large,
             bounds: [[-1.; 3], [1.; 3]],
         };
         assert_eq!(billboard.frame_selection([0., 0., 1.], 0.), (0, 0, 0.25));
@@ -202,6 +287,69 @@ mod tests {
             from.map(|[u, v]| [u0 * (1. - u) + u1 * u, v0 * (1. - v) + v1 * v]),
             to
         );
+    }
+
+    /// A definition without a picture, like the one of a hedge.
+    fn hedge() -> Vec<u8> {
+        let words = |words: &[u32]| {
+            words
+                .iter()
+                .flat_map(|w| w.to_le_bytes())
+                .collect::<Vec<_>>()
+        };
+        let mut spt = words(&[1000, 12]);
+        spt.extend(b"__IdvSpt_02_");
+        spt.extend(words(&[
+            1002, 10_000, 10_002, 0, 10_003, 0, 10_004, 0, 10_001,
+        ]));
+        spt
+    }
+
+    #[test]
+    fn a_missing_or_damaged_plant_gets_the_fallback() {
+        let plant = Tgi {
+            type_id: types::SPT2,
+            group: 0,
+            instance: 1,
+        };
+        let whole = hedge();
+        let damaged = &whole[..whole.len() - 6];
+        let with = |own: Option<&[u8]>, fallback: Option<&[u8]>| {
+            let drawn = drawn_plant(plant, |model| {
+                let spt = if model == plant { own } else { fallback };
+                parse(spt.with_context(|| format!("missing {model}"))?, 0)
+            });
+            drawn.map(|(model, _, failure)| (model, failure.is_some()))
+        };
+        let whole = Some(whole.as_slice());
+        assert_eq!(with(None, whole).unwrap(), (FALLBACK, true));
+        assert_eq!(with(Some(damaged), whole).unwrap(), (FALLBACK, true));
+        assert_eq!(with(Some(b""), whole).unwrap(), (FALLBACK, true));
+        // A plant without a picture is whole and stays itself.
+        assert_eq!(with(whole, whole).unwrap(), (plant, false));
+        // Without the fallback the error names the plant that was asked for.
+        let error = with(None, None).unwrap_err().to_string();
+        assert_eq!(error, format!("missing {plant}"));
+    }
+
+    #[test]
+    #[ignore = "requires OPENHOOD_GAME_DIR pointing to a base-game installation"]
+    fn a_plant_missing_from_the_installation_draws_the_base_game_tree() -> Result<()> {
+        let root = std::env::var_os("OPENHOOD_GAME_DIR").context("missing OPENHOOD_GAME_DIR")?;
+        let install = GameInstall::discover(std::path::Path::new(&root))?;
+        let vfs = Vfs::new(install.sources().to_vec())?;
+        // Store plant that Aurora Skies places 578 times.
+        let store = Tgi {
+            instance: 0x10c3_4230_49f2_4c02,
+            ..FALLBACK
+        };
+        assert!(vfs.find(&definition(store)).is_none());
+        let tree = load(&vfs, store)?;
+        let fallback = load(&vfs, FALLBACK)?;
+        assert_eq!((tree.key, tree.colors), (FALLBACK, fallback.colors));
+        let frames = |lod: &Option<VerticalBillboard>| lod.as_ref().map(|tree| tree.frames.len());
+        assert_eq!(frames(&tree.vertical_billboard), Some(9));
+        Ok(())
     }
 
     #[test]

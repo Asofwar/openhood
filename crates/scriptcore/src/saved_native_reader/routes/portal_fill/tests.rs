@@ -60,6 +60,13 @@ fn a_platform_passage_is_known_by_its_flag() {
     assert_eq!(masks(&fill), [0x18_0780, 0xc3_0780, 0x6780, 0x1780]);
     assert_eq!(completed(&bare(0), kind, record), Ok(None));
     assert_eq!(completed(&bare(PLATFORM), kind, None), Ok(None));
+    // The set of a platform replaces that of a door.
+    let door = objd::Routing {
+        object_flags: 1 << 20,
+        ..objd::Routing::default()
+    };
+    let both = completed(&bare(PLATFORM), None, Some(door)).unwrap();
+    assert_eq!(both, Some(fill));
 }
 
 #[test]
@@ -143,7 +150,7 @@ fn what_is_not_established_is_refused_by_name() {
 fn table(portal: PortalObject) -> LotPortals {
     let portal = Arc::new(portal);
     LotPortals {
-        connectivity: LotConnectivity {
+        connectivity: Arc::new(LotConnectivity {
             lot_id: LOT,
             portal_list: vec![portal.clone()],
             areas: vec![
@@ -157,7 +164,7 @@ fn table(portal: PortalObject) -> LotPortals {
                 },
             ],
             ..LotConnectivity::default()
-        },
+        }),
         ..LotPortals::default()
     }
 }
@@ -271,7 +278,7 @@ fn tables(package: &Package) -> (Vec<LotView>, Vec<(u64, LotPortals)>) {
 
 fn without_variants(tables: &mut [(u64, LotPortals)]) {
     for (_, table) in tables {
-        for portal in &mut table.connectivity.portal_list {
+        for portal in &mut table.connectivity_mut().portal_list {
             let portal = Arc::make_mut(portal);
             portal.variants.clear();
             portal.permissions = u64::MAX;

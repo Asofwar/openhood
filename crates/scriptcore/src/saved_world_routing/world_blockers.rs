@@ -175,13 +175,37 @@ impl SavedWorldRouting {
         selector: i8,
         contours: Vec<Vec<[f32; 2]>>,
     ) -> bool {
+        self.register_exterior_for(owner, (sim, selector), 0, contours)
+    }
+
+    /// Registers a contour in the world that only `guid` meets.
+    #[track_caller]
+    #[cfg(native_stubs)]
+    pub(super) fn register_private_exterior(
+        &mut self,
+        key: u64,
+        guid: u64,
+        contour: Vec<[f32; 2]>,
+    ) -> bool {
+        self.register_exterior_for(key, (false, 25), guid, vec![contour])
+    }
+
+    #[track_caller]
+    #[cfg(native_stubs)]
+    fn register_exterior_for(
+        &mut self,
+        owner: u64,
+        (sim, selector): (bool, i8),
+        subject: u64,
+        contours: Vec<Vec<[f32; 2]>>,
+    ) -> bool {
         if self.owner_removed(owner) {
             return false;
         }
         self.invalidate_world_owner(owner);
         if self
             .blockers
-            .add_exterior(owner, sim, selector, contours)
+            .add_exterior(owner, (sim, selector), subject, contours)
             .is_err()
         {
             self.stale_shapes.insert(owner);
@@ -194,9 +218,11 @@ impl SavedWorldRouting {
 
     #[track_caller]
     pub(super) fn invalidate_world_owner(&mut self, owner: u64) {
-        let saved = self.world_shapes.get(&owner).map(|source| source.lot);
-        let settled = self.settled.get(&owner).map(|settled| settled.lot);
-        self.dirty_lots.extend(saved.into_iter().chain(settled));
+        if !self.closes_nothing(owner) {
+            let saved = self.world_shapes.get(&owner).map(|source| source.lot);
+            let settled = self.settled.get(&owner).map(|settled| settled.lot);
+            self.dirty_lots.extend(saved.into_iter().chain(settled));
+        }
         let on_base = self.loaded_on_base(owner)
             || self
                 .shapes_on_base(owner)
@@ -265,7 +291,9 @@ impl SavedWorldRouting {
             return true;
         };
         let lot = settled.map_or(source.lot, |settled| settled.lot);
-        self.dirty_lots.insert(lot);
+        if !self.closes_nothing(owner) {
+            self.dirty_lots.insert(lot);
+        }
         let Some(footing) = self.footings.get(&lot) else {
             return false;
         };
@@ -391,7 +419,7 @@ mod tests {
         ) -> Option<u32> {
             let spaces = self.shape_spaces.get_mut(&lot)?;
             let (mut copy, _) = spaces.geometry.extract(index)?;
-            let shape = copy.shapes_mut().first_mut()?;
+            let shape = copy.shape_mut(1)?;
             shape.level_offset = level;
             shape.groups[0].contours = vec![contour.to_vec()];
             let owner = shape.owner;
@@ -404,8 +432,7 @@ mod tests {
         pub(crate) fn use_second_group(&mut self, lot: u64, index: u32) -> Option<()> {
             use oh_formats::lot_routing::ShapeGroup;
             let spaces = self.shape_spaces.get_mut(&lot)?;
-            let mut shapes = spaces.geometry.shapes_mut().iter_mut();
-            let shape = shapes.find(|shape| shape.index == index)?;
+            let shape = spaces.geometry.shape_mut(index)?;
             let areas = std::mem::take(&mut shape.groups.first_mut()?.contours);
             shape.groups = [vec![], areas, vec![]].map(ShapeGroup::new).into();
             Some(())
@@ -570,7 +597,7 @@ mod tests {
             let mut spaces = LotShapeSpaces::read(&lot)?;
             // Its shape upstairs hangs over the left edge of the lot.
             let (mut upper, _) = spaces.geometry.extract(1).context("no shape")?;
-            let shape = &mut upper.shapes_mut()[0];
+            let shape = upper.shape_mut(1).unwrap();
             shape.level_offset = 1;
             let square = vec![[-0.5, 0.5], [0.4, 0.5], [0.4, 1.4], [-0.5, 1.4]];
             shape.groups[0] = oh_formats::lot_routing::ShapeGroup::new(vec![square]);
@@ -657,6 +684,7 @@ mod tests {
                 level_offset,
                 selector: 0,
                 options: 0,
+                owner_kind: ShapeOwner::Object,
             };
             first.outlines[0] = square(x);
             first

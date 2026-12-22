@@ -20,7 +20,13 @@ pub(super) fn lot_query_candidates(
             let mut reference = candidates.clone();
             lot_candidates_reference(reader, lot, room, &mut reference);
             lot_candidates_cached(reader, lot, room, candidates);
-            check_cached("lot query", candidates, reference);
+            check_cached(candidates, reference, || {
+                let entry = match kind {
+                    QueryKind::Collect => "Query_GetObjectsOnLot",
+                    QueryKind::Count => "Query_CountObjectsOnLot",
+                };
+                format!("{entry} lot={lot:016X} room={room}")
+            });
         }
     })
 }

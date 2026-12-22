@@ -229,7 +229,8 @@ impl WorldBlockers {
             .flat_map(|entry| self.covered(entry.bounds).map(|_| entry.bounds))
     }
 
-    /// Each occupied bucket registers the outline with the world grid.
+    /// Each occupied bucket registers the outline with the world grid. The
+    /// grid cannot tell who asks, so contours for one follower stay out.
     pub(crate) fn outlines(&self) -> impl Iterator<Item = (u64, u64, u64, &[Point])> {
         self.outlines_for(None)
     }
@@ -240,7 +241,9 @@ impl WorldBlockers {
     ) -> impl Iterator<Item = (u64, u64, u64, &[Point])> {
         self.entries
             .iter()
-            .filter(move |entry| source.is_none() || source == Some(entry.source))
+            .filter(move |entry| {
+                entry.subject == 0 && (source.is_none() || source == Some(entry.source))
+            })
             .flat_map(|entry| {
                 self.covered(entry.bounds).flat_map(move |_| {
                     entry
