@@ -8,7 +8,10 @@ mod stairs;
 mod walls;
 
 use super::{Reader, READERS};
-use crate::save_resource_scope;
+use crate::{
+    save_resource_scope,
+    saved_native_reader::{motion, record_unimplemented_in},
+};
 use anyhow::{ensure, Context, Result};
 use oh_dbpf::{Package, Tgi};
 use oh_formats::{lot, lot_routing::LotPlacement, types};
@@ -103,6 +106,17 @@ impl Change {
             reader.portal_edits.mark_room(self.lot, room);
         }
         reader.query_revision = reader.query_revision.wrapping_add(1);
+        if self
+            .streams
+            .iter()
+            .any(|item| item.key.type_id != types::LOT_ROOF)
+        {
+            // The edit itself is complete, so its undo stays valid.
+            if let Err(error) = motion::refresh_rooms(reader, self.lot) {
+                eprintln!("Cannot place the objects of an edited lot: {error:#}");
+                record_unimplemented_in(reader, "OnObjectLotUpdate");
+            }
+        }
         Ok(())
     }
 

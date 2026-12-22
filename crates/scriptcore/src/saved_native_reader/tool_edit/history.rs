@@ -113,6 +113,7 @@ impl Member {
             reader.tool_history.removed.insert(id);
         }
         reader.unmanaged.insert(id, true);
+        reader.locations.moved(id);
         reader.query_revision = reader.query_revision.wrapping_add(1);
         self.suspended = Some(Suspended {
             attachment,
@@ -130,6 +131,7 @@ impl Member {
             return;
         };
         reader.unmanaged.remove(&id);
+        reader.locations.moved(id);
         reader.tool_history.removed.remove(&id);
         if let Some(parent) = state.attachment.and_then(|pose| pose.parent) {
             effects.slots.push((id, parent, true));
@@ -283,7 +285,6 @@ impl Command {
                     for item in objects {
                         item.leave(reader, effects);
                         if *lot != reader.global_object_group {
-                            effects.events.push((19, item.id, *lot));
                             effects.events.push((35, item.id, edit));
                         }
                     }
@@ -607,9 +608,9 @@ pub(super) fn flight(
         if !created {
             member.leave(reader, effects);
         }
-        effects
-            .events
-            .push((if created { 18 } else { 19 }, owner, lot));
+        if created {
+            effects.events.push((18, owner, lot));
+        }
         let mut commands = vec![Command::Structure(Box::new(change))];
         if let Some(change) = finish.take() {
             commands.push(Command::Finish(Box::new(change)));
@@ -665,7 +666,6 @@ pub(super) fn realized(
             let mut member = Member::new(id);
             member.leave(reader, effects);
             originals.push(member);
-            effects.events.push((19, id, lot));
         }
         let mut batch = vec![Command::Objects {
             lot,
@@ -713,7 +713,6 @@ pub(super) fn delete(lot: u64, ids: Vec<u64>, blueprint: bool, record: bool) -> 
             if lot == reader.global_object_group {
                 continue;
             }
-            effects.events.push((19, object.id, lot));
             if !blueprint {
                 effects.events.push((35, object.id, 2));
                 effects.events.push((40, object.id, 0));

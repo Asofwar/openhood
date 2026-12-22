@@ -11,9 +11,51 @@ using Sims3.SimIFace;
 
 public static class BootTraceTests
 {
+    // The native side raises both events by number; the scripts registered the
+    // handlers of ScriptCore.World by name.
+    private static void CheckObjectEvents()
+    {
+        const BindingFlags statics = BindingFlags.Static | BindingFlags.NonPublic;
+        Type bridge = typeof(BootTrace).Assembly.GetType("OpenHood.Compat.WorldEventBridge", true);
+        MethodInfo register = bridge.GetMethod("Register", statics), raise = bridge.GetMethod("DispatchObjectEvent", statics);
+        Require(raise != null, "the native side can raise object events");
+        var log = new System.Collections.Generic.List<string>();
+        World.ObjectEvent = log.Add;
+        IntPtr type = Marshal.StringToHGlobalUni("Sims3.SimIFace.World, " + typeof(World).Assembly.GetName().Name);
+        IntPtr update = Marshal.StringToHGlobalUni("OnObjectLotUpdate");
+        IntPtr destruction = Marshal.StringToHGlobalUni("OnObjectPendingDestruction");
+        try
+        {
+            raise.Invoke(null, new object[] { 17u, 5ul, 11ul, 2, 3 });
+            Require(log.Count == 0, "an event without a handler is dropped");
+            register.Invoke(null, new object[] { 0u, 17u, type, update });
+            register.Invoke(null, new object[] { 0u, 19u, type, destruction });
+            raise.Invoke(null, new object[] { 17u, 5ul, 11ul, 2, -1 });
+            raise.Invoke(null, new object[] { 19u, 5ul, 0ul, 0, 0 });
+
+            PropertyInfo failures = bridge.GetProperty("ObjectEventFailures", statics);
+            Require(failures != null && (int)failures.GetValue(null, null) == 0, "no object event failed yet");
+            var output = new System.IO.StringWriter();
+            var error = Console.Error;
+            World.ObjectEvent = delegate { throw new InvalidOperationException("handler"); };
+            Console.SetError(output);
+            try { raise.Invoke(null, new object[] { 17u, 5ul, 11ul, 2, -1 }); }
+            finally { Console.SetError(error); }
+            Require((int)failures.GetValue(null, null) == 1 && output.ToString().StartsWith(
+                "OBJECT_EVENT_FAILED event=17 object=0000000000000005 lot=000000000000000B count=1 exception=System.InvalidOperationException: handler"),
+                "a failed object event is counted and named");
+        }
+        finally
+        {
+            foreach (IntPtr text in new[] { type, update, destruction }) Marshal.FreeHGlobal(text);
+        }
+        Require(string.Join(";", log) == "lot 5 11 2 -1;destroy 5 0", "object events keep their arguments");
+    }
+
     public static int Main()
     {
         CheckStartupProgress();
+        CheckObjectEvents();
         Assembly fixture = typeof(BootTraceTests).Assembly;
         var prepare = typeof(BootTrace).GetMethod("PrepareSavedLots", BindingFlags.Static | BindingFlags.NonPublic);
         var findAlarm = typeof(BootTrace).GetMethod("GetSavedGlobalAlarm", BindingFlags.Static | BindingFlags.NonPublic);
@@ -1019,6 +1061,18 @@ namespace Sims3.SimIFace
         public static ObjectGuid GlobalObjectManagerId { get; set; }
         internal static Action<ulong, bool> LotAdded;
         internal static int CompletionNotifications;
+
+        internal static Action<string> ObjectEvent;
+
+        private static void OnObjectLotUpdate(ulong objectId, ulong lotId, int level, int roomId)
+        {
+            ObjectEvent("lot " + objectId + " " + lotId + " " + level + " " + roomId);
+        }
+
+        private static void OnObjectPendingDestruction(ulong objectId, ulong lotId)
+        {
+            ObjectEvent("destroy " + objectId + " " + lotId);
+        }
 
         private static void OnLotAdded(ulong lotId, bool editable)
         {

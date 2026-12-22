@@ -190,6 +190,10 @@ pub(crate) fn destroy(guid: u64) {
             return;
         }
     }
+    let announced = !reader::destruction_refused(guid);
+    if announced {
+        reader::location_events::pending_destruction(guid);
+    }
     // Standalone Swarm objects have native Effect and Transform but no ScriptProxy.
     let removed = match reader::destroy_dynamic(guid) {
         Some(remove_proxy) => Ok(Some(remove_proxy)),
@@ -197,9 +201,13 @@ pub(crate) fn destroy(guid: u64) {
     };
     let remove_proxy = match removed {
         Ok(Some(removed)) => removed,
-        Ok(None) => return,
-        Err(_) => {
-            reader::record_unimplemented("Simulator_DestroyObjectImpl");
+        refused => {
+            if refused.is_err() {
+                reader::record_unimplemented("Simulator_DestroyObjectImpl");
+            }
+            if announced {
+                reader::location_events::restore_survivors(&[guid]);
+            }
             return;
         }
     };

@@ -330,7 +330,7 @@ pub(crate) struct Reader {
     #[cfg(native_stubs)]
     tool_history: tool_edit::History,
     global_object_group: u64,
-    pub(crate) locations: HashMap<u64, SavedPlacedLocation>,
+    pub(crate) locations: location_events::Locations,
     #[cfg(native_stubs)]
     room_markers: crate::room_markers::RoomMarkers,
     #[cfg(native_stubs)]
@@ -453,6 +453,7 @@ pub(crate) mod display_level;
 pub(crate) mod footprints;
 #[cfg(any(native_stubs, test))]
 mod line_of_sight;
+pub(crate) mod location_events;
 #[cfg(native_stubs)]
 pub(crate) mod look_at;
 #[cfg(native_stubs)]
@@ -891,7 +892,7 @@ impl SavedNativeReader {
             #[cfg(native_stubs)]
             tool_history: tool_edit::History::default(),
             global_object_group,
-            locations,
+            locations: locations.into(),
             #[cfg(native_stubs)]
             room_markers: crate::room_markers::RoomMarkers::default(),
             #[cfg(native_stubs)]
@@ -2852,6 +2853,7 @@ pub(super) fn begin_pending_adds(handle: u32) -> bool {
         return false;
     }
     reader.pending_adds_started = true;
+    location_events::start(reader);
     true
 }
 
@@ -2895,6 +2897,25 @@ pub(super) fn destroy_saved(guid: u64) -> Result<Option<bool>> {
         return Ok(None);
     };
     destroy_saved_in(reader, guid)
+}
+
+/// `destroy_saved` would refuse this object. The scripts must not hear of a
+/// destruction that is known not to happen.
+#[cfg(native_stubs)]
+pub(super) fn destruction_refused(guid: u64) -> bool {
+    let Ok(readers) = READERS.lock() else {
+        return true;
+    };
+    readers.active.as_ref().is_some_and(|reader| {
+        let ready = reader.pending_adds_started
+            || INITIALIZING_READER.load(Ordering::Acquire) == reader.handle;
+        !reader.dynamic.contains_key(&guid)
+            && (!ready
+                || reader
+                    .routing
+                    .as_ref()
+                    .is_some_and(|routing| routing.has_transition(guid)))
+    })
 }
 
 #[cfg(native_stubs)]
@@ -3166,6 +3187,9 @@ pub(crate) fn add_object_to_managers(
             None
         };
         register_created_object(reader, handle, guid, manager, transform)?;
+        if transform.is_some() {
+            motion::locate_added(reader, guid, manager, position);
+        }
         Some(scene_entry::enter(
             reader,
             guid,
@@ -3803,21 +3827,32 @@ pub(crate) fn move_object_to_manager(guid: u64, destination: u64) {
     if source == Some(destination) {
         return;
     }
-    // An inventory item transferred from the world group remains out of world.
-    if source == Some(reader.global_object_group)
-        && reader.lot_ids.contains(&destination)
-        && object.managed_record.is_some()
-        && object.location.is_some_and(unplaced_location)
+    // An inventory item stays out of the world whichever manager holds it.
+    let item = object.location.is_some_and(unplaced_location)
         && object.transform.is_some_and(|transform| {
             transform.parent.is_none() && transform.position == DETACHED_POSITION
         })
-        && !reader.locations.contains_key(&guid)
-    {
-        lot_roster::transfer_saved(reader, guid, destination);
-        return;
-    }
-    if destination == reader.global_object_group && lot_roster::return_to_global(reader, guid) {
-        return;
+        && !reader.locations.contains_key(&guid);
+    let saved = object.managed_record.is_some() && source.is_some_and(|manager| manager != 0);
+    let known = destination == reader.global_object_group || reader.lot_ids.contains(&destination);
+    // Slot children follow their owner to its manager.
+    let children = motion::joining_children(reader, guid, destination);
+    if let Some(children) = children.filter(|_| known) {
+        let moved = if item && reader.dynamic.contains_key(&guid) {
+            !reader.unmanaged.contains_key(&guid)
+                && lot_roster::transfer_created(reader, guid, destination)
+        } else if item && saved {
+            lot_roster::transfer_saved(reader, guid, destination);
+            true
+        } else {
+            destination == reader.global_object_group && lot_roster::return_to_global(reader, guid)
+        };
+        if moved {
+            for child in children {
+                lot_roster::transfer_child(reader, child, destination);
+            }
+            return;
+        }
     }
     let count = reader
         .unimplemented
@@ -5474,8 +5509,16 @@ impl Reader {
         }
         let outside = SavedPlacedLocation::outside(location.level);
         #[cfg(any(native_stubs, test))]
-        if self.dynamic.contains_key(&guid) {
-            return Some(outside);
+        if let Some(dynamic) = self.dynamic.get(&guid) {
+            // An item out of the world takes the lot of its manager.
+            #[cfg(native_stubs)]
+            let lot = dynamic
+                .manager
+                .filter(|manager| unplaced_location(location) && self.lot_ids.contains(manager))
+                .unwrap_or(0);
+            #[cfg(not(native_stubs))]
+            let (lot, _) = (0, dynamic);
+            return Some(SavedPlacedLocation { lot, ..outside });
         }
         if unplaced_location(location) {
             #[cfg(native_stubs)]
@@ -8320,6 +8363,29 @@ mod tests {
             assert_eq!(dynamic.script.as_ref(), Some(&script));
             drop(readers);
             assert_eq!(object_manager_id(created.guid), 0);
+            // A created inventory item joins the manager of its owner and
+            // follows it from lot to lot without entering the world.
+            let item = stage_object(jazz, None, None, None, true, appearance)?;
+            stage_script(item, script.clone())?;
+            assert!(publish_object(item));
+            let item = item.guid;
+            {
+                let mut readers = READERS.lock().unwrap();
+                let reader = readers.active.as_mut().unwrap();
+                reader.lot_ids.insert(98);
+                location_events::start(reader);
+            }
+            for (manager, lot) in [(99, 99), (98, 98), (59, 0), (99, 99)] {
+                move_object_to_manager(item, manager);
+                assert_eq!(object_manager_id(item), manager);
+                assert_eq!(object_location(item), Some((lot, i32::MAX, -1)));
+                assert_eq!(object_position(item), DETACHED_POSITION);
+                let mut readers = READERS.lock().unwrap();
+                let update = location_events::next(readers.active.as_mut().unwrap());
+                assert_eq!(update.map(|u| (u.object, u.lot)), Some((item, lot)));
+            }
+            assert!(replacement.unsupported_calls()?.is_empty());
+            assert_eq!(destroy_dynamic(item), Some(true));
             let position = [33.0, 9.0, 12.0];
             assert_eq!(
                 add_object_to_managers(created.guid, 59, position, [-1.0, 0.0, 0.0],),

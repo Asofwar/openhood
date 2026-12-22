@@ -169,7 +169,7 @@ fn reserve(
             .insert(guid, ObjectFootprint::Created(keys, true));
     }
     if let Some(old) = reader.locations.get(&source).filter(|_| !detached) {
-        reader.locations.insert(
+        reader.locations.copy(
             guid,
             SavedPlacedLocation {
                 lot: old.lot,

@@ -450,11 +450,15 @@ impl SavedWorldRouting {
                         .object_shapes()
                         .any(|shape| shape.owner == owner)
                 })))
-            || self
-                .portals
-                .values()
-                .flatten()
-                .any(|portal| portal.owner == owner)
+            || self.has_transition(owner)
+    }
+
+    /// The owner has portals or a stair, whose teardown is not reconstructed.
+    pub(super) fn has_transition(&self, owner: u64) -> bool {
+        self.portals
+            .values()
+            .flatten()
+            .any(|portal| portal.owner == owner)
             || self.stairs.keys().any(|&(_, stair)| stair == owner)
     }
 
@@ -464,14 +468,7 @@ impl SavedWorldRouting {
     /// Owners with portals or a stair are refused: their teardown is not
     /// reconstructed yet.
     pub(super) fn remove_owner_shapes(&mut self, owner: u64) -> bool {
-        if owner == 0
-            || self
-                .portals
-                .values()
-                .flatten()
-                .any(|portal| portal.owner == owner)
-            || self.stairs.keys().any(|&(_, stair)| stair == owner)
-        {
+        if owner == 0 || self.has_transition(owner) {
             return false;
         }
         self.mark_shapes_stale(owner);

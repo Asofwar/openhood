@@ -69,6 +69,7 @@ pub(super) fn advance() {
 }
 
 pub(crate) fn world(id: u32, target: u64, value: u64) -> bool {
+    crate::saved_native_reader::location_events::flush();
     SINKS
         .get()
         .is_some_and(|(_, _, callback)| callback(id, target, value, std::ptr::null()) == 1)

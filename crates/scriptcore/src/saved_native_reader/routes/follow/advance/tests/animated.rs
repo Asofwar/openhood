@@ -1,7 +1,7 @@
 use super::*;
 use crate::saved_native_reader::{
     camera, component_queries::SavedComponents, route_animation::Timeline,
-    routes::follow::motion::Motion, SavedNativeReader, TEST_WORLD,
+    routes::follow::motion::Motion, SavedNativeReader, SavedPlacedLocation, TEST_WORLD,
 };
 use oh_world::native_objects::{NativeLocation, NativeObjectState};
 use std::sync::Arc;
@@ -568,8 +568,9 @@ fn a_failing_follower_is_refused_once_and_the_others_still_move() -> anyhow::Res
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (moving, broken) = (216, 217);
     let origin = [1000., 0., 0.];
-    let world =
-        NativeObjects::from_saved([walker(moving, origin), walker(broken, [1003., 0., 0.])])?;
+    let mut scripted = walker(moving, origin);
+    scripted.managed_record = Some(1);
+    let world = NativeObjects::from_saved([scripted, walker(broken, [1003., 0., 0.])])?;
     let route = bicycle_route(moving);
     let SavedPayload::Route(payload) = &route else {
         unreachable!()
@@ -681,5 +682,23 @@ fn a_failing_follower_is_refused_once_and_the_others_still_move() -> anyhow::Res
         .run = 2;
     assert!(advance_with(5, 0.125, &mut |_| Ok(())));
     assert_eq!(refusals(), 3);
+    // The step itself tells the scripts that the follower left its lot.
+    {
+        let mut readers = READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        location_events::start(reader);
+        reader.locations.insert(
+            moving,
+            SavedPlacedLocation {
+                lot: 0x79,
+                level: 0,
+                room: Some(0),
+            },
+        );
+        assert!(location_events::next(reader).is_some());
+    }
+    location_events::tests::listen();
+    assert!(advance_with(6, 0.125, &mut |_| Ok(())));
+    assert_eq!(location_events::tests::seen(), [(17, moving, 0)]);
     Ok(())
 }

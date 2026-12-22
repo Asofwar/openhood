@@ -1,21 +1,91 @@
 //! Location fields for an ordinary object moved by a script on a loaded lot.
 
 use super::read_lot_resource;
-use crate::route_search::world_lot::LotView;
+use crate::route_search::world_lot::{LotPoint, LotView};
 use anyhow::{anyhow, ensure, Context, Result};
 use oh_dbpf::Package;
 use oh_formats::lot::rooms;
 use oh_world::native_objects::NativeLocation;
+use std::borrow::Cow;
 
-/// Room membership uses the second room definition. The enclosure bits
-/// instead follow the first definition and the floors above the object.
-pub(crate) fn object_location_on_lot(
-    package: &Package,
-    lot_id: u64,
+/// The grids of one lot that place an object: its floors and two room maps.
+pub(crate) struct RoomLocator<'a> {
+    lot: LotView,
+    dimensions: [u32; 3],
+    /// Room membership uses the second room definition. The enclosure bits
+    /// instead follow the first definition and the floors above the object.
+    member: Cow<'a, [u8]>,
+    enclosure: Cow<'a, [u8]>,
+}
+
+impl<'a> RoomLocator<'a> {
+    pub(crate) fn read(package: &'a Package, lot_id: u64) -> Result<Self> {
+        let lot = LotView::read(package, lot_id).context("missing lot description")?;
+        let dimensions = lot
+            .grid_dimensions()
+            .map_err(|_| anyhow!("invalid lot size"))?;
+        let read =
+            |definition| read_lot_resource(package, rooms::definition_key(lot_id, definition));
+        Ok(Self {
+            lot,
+            dimensions,
+            member: read(2)?,
+            enclosure: read(1)?,
+        })
+    }
+
+    pub(crate) fn locate(
+        &self,
+        position: [f32; 3],
+        mut location: NativeLocation,
+    ) -> Result<(NativeLocation, i16)> {
+        let lot = &self.lot;
+        let (point, roof) = place_on_floor(lot, position, &mut location)?;
+        if roof {
+            return Ok((location, 0));
+        }
+        let (local, level) = ([location.x, location.z], location.level);
+        let layer = lot.layer(level).context("object level outside lot")?;
+        let room_at = |bytes| -> Result<(i16, i16)> {
+            let grid = rooms::parse(bytes)?;
+            ensure!(
+                grid.dimensions() == self.dimensions,
+                "room grid does not match lot"
+            );
+            let room = |index| grid.room(local, index).unwrap_or(0);
+            Ok((room(layer), room(layer + 1)))
+        };
+        let room = room_at(&self.member)?.0;
+        let (inside, above) = room_at(&self.enclosure)?;
+        let highest = level
+            .checked_add(i32::try_from(self.dimensions[2] - 1 - layer)?)
+            .context("object level overflow")?;
+        let enclosure = enclosure_bits(
+            inside,
+            above,
+            level,
+            highest,
+            || {
+                lot.in_pool(point, level)
+                    .map_err(|_| anyhow!("invalid object pool"))
+            },
+            |floor| {
+                lot.floor_present(point, floor)
+                    .map_err(|_| anyhow!("invalid floor above object"))
+            },
+        )?;
+        location.flags = (location.flags & !0x409) | enclosure;
+        Ok((location, room))
+    }
+}
+
+/// Writes the lot-local point and the floor under it. The flag of a roof
+/// object keeps its level; the result is then true and it is in room 0.
+fn place_on_floor(
+    lot: &LotView,
     position: [f32; 3],
-    mut location: NativeLocation,
-) -> Result<(NativeLocation, i16)> {
-    let lot = LotView::read(package, lot_id).context("missing lot description")?;
+    location: &mut NativeLocation,
+) -> Result<(LotPoint, bool)> {
     let point = lot.local(position);
     let local = [point.x, point.z];
     let roof = location.flags & 0x20 != 0;
@@ -30,45 +100,22 @@ pub(crate) fn object_location_on_lot(
     }
     [location.x, location.z] = local;
     location.level = level;
-    if roof {
+    Ok((point, roof))
+}
+
+pub(crate) fn object_location_on_lot(
+    package: &Package,
+    lot_id: u64,
+    position: [f32; 3],
+    mut location: NativeLocation,
+) -> Result<(NativeLocation, i16)> {
+    // A roof object needs no room grid.
+    if location.flags & 0x20 != 0 {
+        let lot = LotView::read(package, lot_id).context("missing lot description")?;
+        place_on_floor(&lot, position, &mut location)?;
         return Ok((location, 0));
     }
-
-    let dimensions = lot
-        .grid_dimensions()
-        .map_err(|_| anyhow!("invalid lot size"))?;
-    let layer = lot.layer(level).context("object level outside lot")?;
-    let room_at = |definition| -> Result<(i16, i16)> {
-        let bytes = read_lot_resource(package, rooms::definition_key(lot_id, definition))?;
-        let grid = rooms::parse(&bytes)?;
-        ensure!(
-            grid.dimensions() == dimensions,
-            "room grid does not match lot"
-        );
-        let room = |index| grid.room(local, index).unwrap_or(0);
-        Ok((room(layer), room(layer + 1)))
-    };
-    let room = room_at(2)?.0;
-    let (inside, above) = room_at(1)?;
-    let highest = level
-        .checked_add(i32::try_from(dimensions[2] - 1 - layer)?)
-        .context("object level overflow")?;
-    let enclosure = enclosure_bits(
-        inside,
-        above,
-        level,
-        highest,
-        || {
-            lot.in_pool(point, level)
-                .map_err(|_| anyhow!("invalid object pool"))
-        },
-        |floor| {
-            lot.floor_present(point, floor)
-                .map_err(|_| anyhow!("invalid floor above object"))
-        },
-    )?;
-    location.flags = (location.flags & !0x409) | enclosure;
-    Ok((location, room))
+    RoomLocator::read(package, lot_id)?.locate(position, location)
 }
 
 fn enclosure_bits(

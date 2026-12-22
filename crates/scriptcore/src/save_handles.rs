@@ -1091,7 +1091,7 @@ pub(super) fn lot_location_at_floor_on_lot(
 #[cfg(any(native_stubs, test))]
 mod object_placement;
 #[cfg(native_stubs)]
-pub(super) use object_placement::object_location_on_lot;
+pub(super) use object_placement::{object_location_on_lot, RoomLocator};
 
 /// The level search shared by the floor queries: levels from the highest
 /// down, each taken when the point lies above its floor less 0.075 and,

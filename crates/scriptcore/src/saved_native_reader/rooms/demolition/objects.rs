@@ -9,7 +9,11 @@ use anyhow::{anyhow, ensure, Context, Result};
 
 use super::{lot_roster, lot_state, Reader};
 use crate::{
-    saved_native_reader::{destroy_dynamic_in, destroy_saved_in, INITIALIZING_READER, READERS},
+    saved_native_reader::{
+        destroy_dynamic_in, destroy_saved_in,
+        location_events::{finish_removed, pending_destruction, restore_survivors},
+        INITIALIZING_READER, READERS,
+    },
     saved_world_routing::ClearedLot,
 };
 
@@ -90,6 +94,23 @@ impl Removal {
         })
     }
 
+    /// Announce every object while it still exists. The caller must hold no
+    /// reader lock, and prepare again: a handler can change the lot.
+    pub(super) fn announce(self) -> Vec<u64> {
+        for &guid in &self.order {
+            pending_destruction(guid);
+        }
+        self.order
+    }
+
+    /// An object that a handler brought to the lot meanwhile was not announced
+    /// and stays.
+    pub(super) fn announced(mut self, announced: &[u64]) -> Self {
+        self.owners.retain(|guid| announced.contains(guid));
+        self.order.retain(|guid| announced.contains(guid));
+        self
+    }
+
     pub(super) fn apply(
         self,
         reader: &mut Reader,
@@ -124,28 +145,30 @@ impl Removal {
     }
 }
 
-// Removing a proxy can immediately enter another World call.
-pub(super) fn notify(guids: Vec<u64>) {
-    crate::saved_native_reader::finish_destroyed_sounds(&guids);
-    for guid in guids {
-        crate::object_factory::remove_managed_proxy(guid, "World_BulldozeLotImpl");
-    }
+pub(super) fn notify(removed: &[u64], announced: &[u64]) {
+    finish_removed(removed, "World_BulldozeLotImpl");
+    restore_survivors(announced);
 }
 
 pub(crate) fn clear_objects(id: u64) -> Result<()> {
-    let mut proxies = Vec::new();
-    let result = {
+    fn with<T>(id: u64, f: impl FnOnce(&mut Reader) -> Result<T>) -> Result<T> {
         let mut readers = READERS
             .lock()
             .map_err(|_| anyhow!("saved reader lock poisoned"))?;
-        let reader = readers
+        f(readers
             .active
             .as_mut()
             .filter(|r| r.lot_ids.contains(&id))
-            .context("missing lot")?;
-        Removal::prepare(reader, id)?.apply(reader, id, None, &mut proxies)
-    };
-    notify(proxies);
+            .context("missing lot")?)
+    }
+    let announced = with(id, |reader| Removal::prepare(reader, id))?.announce();
+    let mut proxies = Vec::new();
+    let result = with(id, |reader| {
+        Removal::prepare(reader, id)?
+            .announced(&announced)
+            .apply(reader, id, None, &mut proxies)
+    });
+    notify(&proxies, &announced);
     result
 }
 

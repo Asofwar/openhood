@@ -190,6 +190,7 @@ fn retire(reader: &mut Reader, id: u64) {
             reader.manager_adds = reader.manager_adds.wrapping_add(1);
             dynamic.manager = Some(global);
             dynamic.manager_order = reader.manager_adds;
+            reader.locations.moved(guid);
         } else {
             lot_roster::transfer_saved(reader, guid, global);
         }
@@ -372,7 +373,46 @@ mod tests {
             .unwrap()
             .dirty_lots
             .insert(71);
+        #[cfg(native_stubs)]
+        let item = {
+            use super::super::super as reader;
+            use reader::location_events::{self, tests::listen, tests::seen};
+            let catalog = Tgi {
+                type_id: types::OBJD,
+                group: 0,
+                instance: 5,
+            };
+            let appearance =
+                oh_world::native_objects::appearance::Appearance::from_catalog(false, false);
+            let item = |lot| {
+                let item = reader::stage_object(catalog, None, None, None, true, appearance)?;
+                let script = reader::CreatedScript {
+                    class_name: "Sample".into(),
+                    allow_catalog_class_update: false,
+                };
+                reader::stage_script(item, script)?;
+                assert!(reader::publish_object(item));
+                reader::move_object_to_manager(item.guid, lot);
+                anyhow::Ok(item.guid)
+            };
+            let bulldozed = item(72)?;
+            let item = item(71)?;
+            location_events::start(READERS.lock().unwrap().active.as_mut().unwrap());
+            listen();
+            reader::rooms::demolition::bulldoze(72, false, false);
+            assert_eq!(seen(), [(19, bulldozed, 72)]);
+            assert_eq!(reader::object_is_valid(bulldozed), 0);
+            assert_eq!(reader::object_is_valid(item), 1);
+            item
+        };
         assert!(remove(71, false));
+        #[cfg(native_stubs)]
+        {
+            // The item survives in the global manager and leaves its lot.
+            use super::super::super::location_events::{drain, tests::seen};
+            drain();
+            assert_eq!(seen(), [(17, item, 0)]);
+        }
         assert_eq!(lookup(2.), None);
         assert_eq!(lookup(10.), Some(72));
         assert_eq!(placement_order(&scope::active_package()?.unwrap())?, [72]);

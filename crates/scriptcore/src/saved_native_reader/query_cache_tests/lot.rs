@@ -658,6 +658,27 @@ fn manager_join_and_removal_invalidate_cached_membership_even_for_inventory() {
     check(LOTS[0], -1, &[9], &[]);
 }
 
+#[test]
+fn slot_children_follow_an_inventory_item_to_its_manager() {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut child = inventory(8);
+    child.transform.as_mut().unwrap().parent = placed(1, [0.; 3], Default::default(), Some(9))
+        .transform
+        .unwrap()
+        .parent;
+    let world = NativeObjects::from_saved([inventory(9), child, inventory(7)]).unwrap();
+    let _reader = mount(world, HashMap::new());
+    for manager in [LOTS[0], LOTS[1], GLOBAL] {
+        move_object_to_manager(9, manager);
+        assert_eq!([9, 8].map(object_manager_id), [manager; 2]);
+        let lot = if manager == GLOBAL { 0 } else { manager };
+        assert_eq!([9, 8].map(object_lot_id), [lot; 2]);
+        assert_eq!(object_manager_id(7), GLOBAL);
+    }
+}
+
 fn inventory(guid: u64) -> NativeObjectState {
     let mut object = placed(guid, DETACHED_POSITION, Default::default(), None);
     object.location = Some(NativeLocation {
@@ -699,6 +720,11 @@ fn returning_inventory_leaves_the_lot_roster_and_clears_the_location_lot() {
     check(LOTS[0], -1, &[1], &[]);
     move_object_to_manager(9, LOTS[1]);
     assert_eq!(object_manager_id(9), LOTS[1]);
+    move_object_to_manager(9, LOTS[0]);
+    assert_eq!(object_manager_id(9), LOTS[0]);
+    check(LOTS[0], -1, &[1, 9], &[]);
+    check(LOTS[1], -1, &[], &[]);
+    move_object_to_manager(9, LOTS[1]);
     assert_eq!(globals(), [8, 7]);
     check(LOTS[1], -1, &[9], &[]);
     check(LOTS[1], 15, &[], &[]);
