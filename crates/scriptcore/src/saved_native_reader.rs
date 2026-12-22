@@ -547,7 +547,7 @@ pub(crate) use sight::can_see_object;
 #[cfg(all(native_stubs, test))]
 pub(crate) use sight::sight_answer;
 #[cfg(native_stubs)]
-pub(crate) use sight::INITIAL_MODEL_BOUNDS;
+pub(crate) use sight::{restored_bounds_source, INITIAL_MODEL_BOUNDS};
 #[cfg(native_stubs)]
 mod bridge_deck;
 #[cfg(native_stubs)]
@@ -3910,6 +3910,19 @@ pub(crate) fn created_count() -> usize {
         .active
         .as_ref()
         .map_or(0, |reader| reader.dynamic.len())
+}
+
+/// The slot table, the rig and the dimmer of an object.
+#[cfg(all(native_stubs, test))]
+pub(crate) fn model_links(guid: u64) -> Option<(Option<Tgi>, Option<Tgi>, Option<f32>)> {
+    let readers = READERS.lock().unwrap();
+    let reader = readers.active.as_ref()?;
+    let object = reader.world.get(reader.world.handle_for_guid(guid)?)?;
+    Some((
+        object.slot_resource,
+        reader.animation_rigs.get(&guid).map(|&(rig, _)| rig),
+        object.lighting_dimmer,
+    ))
 }
 
 pub(crate) fn object_is_valid(guid: u64) -> i8 {

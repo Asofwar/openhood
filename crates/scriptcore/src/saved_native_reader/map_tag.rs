@@ -41,7 +41,7 @@ fn unresolved_proxy(vfs: &oh_vfs::Vfs, key: Tgi) -> Result<Bounds> {
     Ok(sight::INITIAL_MODEL_BOUNDS)
 }
 
-fn model_bounds(key: Option<Tgi>) -> Result<Bounds> {
+pub(super) fn model_bounds(key: Option<Tgi>) -> Result<Bounds> {
     let Some(key) = key.filter(|key| key.instance != 0) else {
         return Ok(sight::INITIAL_MODEL_BOUNDS);
     };

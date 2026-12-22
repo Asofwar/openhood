@@ -11,6 +11,24 @@ pub(super) const LOT_BUILD_REACH: f32 = 1.0;
 pub(super) const ROOF_REACH: f32 = 10.0;
 /// Bounds a Model component starts with.
 pub(crate) const INITIAL_MODEL_BOUNDS: [[f32; 3]; 2] = [[-0.5, 0.0, -0.5], [0.5, 1.0, 0.5]];
+
+/// The bounds source of a restored Model component. The null source stands
+/// for an object without a model that kept the initial box. Its catalog entry
+/// can still name a model, like that of a bunk bed helper. A Sim draws its
+/// outfit without a model key, and its queries keep the catalog bounds.
+#[cfg(native_stubs)]
+pub(crate) fn restored_bounds_source(
+    sim: bool,
+    model: Option<oh_dbpf::Tgi>,
+    saved: Option<oh_formats::lot::ModelBounds>,
+) -> Option<oh_dbpf::Tgi> {
+    let initial = saved.is_some_and(|saved| saved.corners == INITIAL_MODEL_BOUNDS);
+    (!sim && model.is_none() && initial).then_some(oh_dbpf::Tgi {
+        type_id: 0,
+        group: 0,
+        instance: 0,
+    })
+}
 /// Reach of a body OpenHood cannot shape: pets and models without bounds.
 pub(super) const UNSHAPED_REACH: f32 = 50.0;
 /// Distance a body must clear past a query radius to count as out of it,

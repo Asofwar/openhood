@@ -2710,6 +2710,11 @@ fn stage_native_world(
                 oh_world::native_objects::appearance::Appearance {
                     model_source: object.model_source,
                     saved_model_bounds: object.model_bounds,
+                    bounds_source: crate::saved_native_reader::restored_bounds_source(
+                        object.spatial.sim,
+                        object.model_source,
+                        object.model_bounds,
+                    ),
                     ..oh_world::native_objects::appearance::Appearance::from_saved(
                         object.model_material,
                         object.visual_state,
