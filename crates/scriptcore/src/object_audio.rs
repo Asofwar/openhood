@@ -134,9 +134,11 @@ impl Sample {
     }
 
     /// The sample for one voice, which holds its audio while it is heard.
-    fn voice(self: &Arc<Self>) -> Option<ResidentPcm> {
+    /// `clip` is the clip that started the voice, if one did.
+    fn voice(self: &Arc<Self>, clip: Option<Tgi>) -> Option<ResidentPcm> {
         let audio = Arc::new(Audio {
             sample: Arc::clone(self),
+            clip,
             stream: OnceLock::new(),
         });
         let audio_snr::Header {
@@ -153,12 +155,13 @@ impl Sample {
 /// The opened audio of one voice, `None` when its layout is not readable.
 struct Audio {
     sample: Arc<Sample>,
+    clip: Option<Tgi>,
     stream: OnceLock<Option<audio_snr::Stream>>,
 }
 
 impl oh_audio::PcmStream for Audio {
     fn read(&self, first: usize, out: &mut [f32]) {
-        let fail = |error| sample_failed(self.sample.key.to_string(), &error);
+        let fail = |error| sample_failed(self.sample.key.to_string(), self.clip, &error);
         let open = || self.sample.open().map_err(fail).ok();
         if let Some(stream) = self.stream.get_or_init(open) {
             if let Err(error) = stream.read(first, out) {
@@ -169,18 +172,22 @@ impl oh_audio::PcmStream for Audio {
     }
 }
 
-/// Samples the mixer could not decode, with the error of each. The mixer
-/// runs inside the reader's lock, so the reader collects them after it.
-static FAILED_SAMPLES: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+/// The errors of samples the mixer could not decode, by the sample's key and
+/// the clip that sounded it. A sample without a clip comes before its clips.
+type FailedSamples = BTreeMap<(String, Option<Tgi>), String>;
 
-pub(crate) fn sample_failed(key: String, error: &anyhow::Error) {
+/// The mixer runs inside the reader's lock, so the reader collects them
+/// after it.
+static FAILED_SAMPLES: Mutex<FailedSamples> = Mutex::new(BTreeMap::new());
+
+pub(crate) fn sample_failed(key: String, clip: Option<Tgi>, error: &anyhow::Error) {
     if let Ok(mut failed) = FAILED_SAMPLES.lock() {
-        failed.insert(key, crate::saved_native_reader::error_detail(error));
+        failed.insert((key, clip), crate::saved_native_reader::error_detail(error));
     }
 }
 
 #[cfg_attr(not(native_stubs), allow(dead_code))]
-pub(crate) fn take_failed_samples() -> BTreeMap<String, String> {
+pub(crate) fn take_failed_samples() -> FailedSamples {
     FAILED_SAMPLES.lock().map_or_else(
         |_| BTreeMap::new(),
         |mut failed| std::mem::take(&mut failed),
@@ -343,7 +350,12 @@ impl Resident {
     /// The sample and gain of a new voice; `None` for a play that completes
     /// without one: its probability refuses it, or the drawn sample is absent.
     pub(crate) fn next_voice(&self) -> Option<(ResidentPcm, f32)> {
-        let clip = self.next_clip();
+        self.next_voice_for(None)
+    }
+
+    /// The next voice for an event of an animation clip, or for no clip.
+    pub(crate) fn next_voice_for(&self, animation: Option<Tgi>) -> Option<(ResidentPcm, f32)> {
+        let clip = self.next_clip(animation);
         let gain = self.roll()?;
         Some((clip?, gain))
     }
@@ -351,11 +363,11 @@ impl Resident {
     /// The sample for a new voice of this event, `None` when it is absent.
     /// The draw counts either way: TS3W ends that play without a voice and
     /// does not try another sample or audio group.
-    fn next_clip(&self) -> Option<ResidentPcm> {
+    fn next_clip(&self, animation: Option<Tgi>) -> Option<ResidentPcm> {
         let index = self.samples.deck.lock().map_or(0, |mut deck| deck.draw());
         match &self.samples.clips[index] {
             Clip::Absent => None,
-            Clip::Stored(sample) => sample.voice(),
+            Clip::Stored(sample) => sample.voice(animation),
             Clip::Decoded(clip) => Some(clip.clone()),
         }
     }
@@ -899,7 +911,7 @@ fn resident_source(vfs: &Vfs, descriptor: Tgi, tuning: &audio_tuning::Tuning) ->
         let sample = Sample::find(vfs, key)?.map(Arc::new);
         clips.push(match sample {
             Some(sample) => {
-                sample.voice().context("invalid sample header")?;
+                sample.voice(None).context("invalid sample header")?;
                 Clip::Stored(sample)
             }
             None => Clip::Absent,
@@ -1115,7 +1127,7 @@ impl PreparedSwarmSound {
                 .as_ref()
                 .is_some_and(|spatial| mixer.culls(spatial, source))
         });
-        let started = voice.and_then(|voice| Some((voice, voice.next_clip()?)));
+        let started = voice.and_then(|voice| Some((voice, voice.next_clip(None)?)));
         let handle = match started {
             Some((voice, clip)) => Some(mixer.play_effect(
                 clip,
@@ -1250,7 +1262,7 @@ pub(crate) fn prepare_swarm_sound(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1415,7 +1427,7 @@ mod tests {
         assert_eq!(voice.gain, 0.15);
         let mut mixer = ObjectSounds::default();
         let handle = mixer.reserve_event(7, name, true);
-        assert!(mixer.play_resident(7, handle, voice.next_clip().unwrap(), voice.gain));
+        assert!(mixer.play_resident(7, handle, voice.next_clip(None).unwrap(), voice.gain));
         let mut start = [[0.; 2]; 1024];
         mixer.render(&mut start);
         assert!(start.iter().any(|frame| frame[0] != 0.));
@@ -1585,13 +1597,8 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn a_sound_plays_from_its_package_and_a_corrupt_one_is_reported() -> Result<()> {
-        // Readers of other tests would collect the report.
-        let _guard = crate::saved_native_reader::TEST_WORLD
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        take_failed_samples();
+    /// An event whose sample is sound and one whose sample is corrupt.
+    pub(crate) fn sound_and_corrupt() -> Result<[Source; 2]> {
         let scratch = tempfile::tempdir()?;
         let mut package = PackageWriter::new();
         let mut corrupt = short_snr();
@@ -1613,11 +1620,22 @@ mod tests {
         let file = scratch.path().join("songs.package");
         std::fs::write(&file, package.finish()?)?;
         let vfs = Vfs::new(vec![PackageSource::new(file, 0)])?;
-        let voices = ["song_test", "corrupt_test"].map(|name| resolve(&vfs, name, Some(3)));
         // The voices need nothing of the VFS any more.
-        drop(vfs);
-        for (voice, heard) in voices.into_iter().zip([true, false]) {
-            let Source::Resident(voice) = voice? else {
+        Ok([
+            resolve(&vfs, "song_test", Some(3))?,
+            resolve(&vfs, "corrupt_test", Some(3))?,
+        ])
+    }
+
+    #[test]
+    fn a_sound_plays_from_its_package_and_a_corrupt_one_is_reported() -> Result<()> {
+        // Readers of other tests would collect the report.
+        let _guard = crate::saved_native_reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        take_failed_samples();
+        for (voice, heard) in sound_and_corrupt()?.into_iter().zip([true, false]) {
+            let Source::Resident(voice) = voice else {
                 panic!("a sound with a valid header resolves");
             };
             let (clip, gain) = voice.next_voice().context("no voice")?;
@@ -1811,7 +1829,7 @@ mod tests {
         let Source::Resident(voice) = resident_source(&vfs, descriptor, &tuning)? else {
             panic!("streamed sample must be available to the mixer");
         };
-        assert_eq!(voice.next_clip().unwrap().channels(), 1);
+        assert_eq!(voice.next_clip(None).unwrap().channels(), 1);
         Ok(())
     }
 
@@ -1854,7 +1872,7 @@ mod tests {
         assert_eq!(voice.polyphony, oh_audio::Polyphony::default());
         let mut sounds = ObjectSounds::default();
         let handle = sounds.reserve_event(7, "door_test_close", false);
-        assert!(sounds.play_resident(7, handle, voice.next_clip().unwrap(), voice.gain));
+        assert!(sounds.play_resident(7, handle, voice.next_clip(None).unwrap(), voice.gain));
         let mut frames = vec![[0f32; 2]; 120];
         sounds.render(&mut frames);
         // The first frame carries the sample; after 100 frames the voice is

@@ -243,6 +243,10 @@ pub(crate) struct Reader {
     /// Names and checks of the clip sounds already reported as unplayable.
     #[cfg(native_stubs)]
     clip_sound_failures: HashSet<(String, String)>,
+    /// The clips whose events started object sounds, by the sound's ID. An
+    /// ID stays here until another object sound takes it.
+    #[cfg(native_stubs)]
+    clip_sounds: HashMap<u32, Tgi>,
     /// Sounds made by `Audio_CreateSoundImpl` that wait for
     /// `Audio_StartSoundByIdImpl`, with the event's name and voice; `None`
     /// when the create made no sound.
@@ -830,6 +834,8 @@ impl SavedNativeReader {
             failed_samples: Default::default(),
             #[cfg(native_stubs)]
             clip_sound_failures: HashSet::new(),
+            #[cfg(native_stubs)]
+            clip_sounds: HashMap::new(),
             #[cfg(native_stubs)]
             created_sounds: HashMap::new(),
             #[cfg(native_stubs)]
@@ -3975,15 +3981,20 @@ fn advance_sound_clock(reader: &mut Reader) {
 }
 
 /// Counts each sample the mixer could not decode as one refusal, named by
-/// its key. What the original answers then is not established.
+/// its key. What the original answers then is not established. A sample that
+/// only clips have sounded is reported once and not counted.
 #[cfg(native_stubs)]
 fn refuse_failed_samples(reader: &mut Reader) {
     // Nothing is refused before the initialization: the samples wait.
     if INITIALIZING_READER.load(Ordering::Acquire) != reader.handle {
         return;
     }
-    for (key, detail) in crate::object_audio::take_failed_samples() {
-        if reader.failed_samples.insert(key.clone()) {
+    for ((key, clip), detail) in crate::object_audio::take_failed_samples() {
+        if let Some(clip) = clip {
+            if !reader.failed_samples.contains(&key) {
+                report_clip_sound(reader, clip, "sample", &key, &detail);
+            }
+        } else if reader.failed_samples.insert(key.clone()) {
             refuse_script_sound(reader, "Audio_Mixer", "sample", &key, &detail);
         }
     }
@@ -4006,8 +4017,11 @@ fn continue_playlists(reader: &mut Reader) {
             }
             None => script_sound_source(reader, &event),
         };
+        // Ambient voices share the IDs of object sounds.
+        let clip = reader.clip_sounds.get(&handle).copied();
+        let clip = clip.filter(|_| number.is_none());
         let failed = match source {
-            Source::Resident(voice) => match voice.next_voice() {
+            Source::Resident(voice) => match voice.next_voice_for(clip) {
                 Some((clip, gain)) => {
                     reader.sounds.restart(handle, clip, gain);
                     continue;
@@ -4018,12 +4032,15 @@ fn continue_playlists(reader: &mut Reader) {
             Source::Deleted | Source::QualityRejected | Source::Unplayable => None,
         };
         reader.sounds.end_restart(handle);
-        match failed {
-            Some((check, detail)) if number.is_none() => {
+        match (failed, clip) {
+            (Some((check, detail)), Some(clip)) => {
+                report_clip_sound(reader, clip, check, &event, &detail);
+            }
+            (Some((check, detail)), None) if number.is_none() => {
                 refuse_script_sound(reader, ENTRY, check, &event, &detail);
             }
-            Some((check, detail)) => trace_silent_sound(ENTRY, check, &event, &detail),
-            None => {}
+            (Some((check, detail)), None) => trace_silent_sound(ENTRY, check, &event, &detail),
+            (None, _) => {}
         }
     }
 }
@@ -4313,6 +4330,7 @@ fn resume_object_sounds(world: u32, owner: u64, pending: Vec<(u32, String)>) {
             RETAIN,
             Some(id),
             "Audio_StartObjectSoundImpl",
+            None,
         );
     }
 }
@@ -4345,6 +4363,8 @@ struct SoundRequest<'a> {
     target: Option<u64>,
     name: &'a str,
     flags: u32,
+    /// The clip whose event asks, with [`CLIP_SOUND`] as the entry.
+    clip: Option<Tgi>,
 }
 
 /// The entry of a sound that an event of a clip starts. No script knows of it
@@ -4360,18 +4380,14 @@ impl SoundRequest<'_> {
         if INITIALIZING_READER.load(Ordering::Acquire) != reader.handle {
             return;
         }
-        let of_clip = self.entry == CLIP_SOUND;
-        // Clips repeat, so each of their sounds is reported once.
-        let shown = if of_clip {
-            let failure = (self.name.to_owned(), check.to_owned());
-            reader.clip_sound_failures.insert(failure)
-        } else {
-            sacs::query_trace()
+        let shown = match self.clip {
+            Some(_) => is_new_clip_failure(reader, check, self.name),
+            None => sacs::query_trace(),
         };
         if shown {
             eprintln!("{}", self.refusal_line(check, &detail()));
         }
-        if !of_clip {
+        if self.clip.is_none() {
             record_unimplemented_in(reader, self.entry);
         }
     }
@@ -4380,12 +4396,43 @@ impl SoundRequest<'_> {
         let target = self
             .target
             .map_or_else(|| "none".to_owned(), |id| format!("{id:016X}"));
+        let clip = self.clip.map_or_else(String::new, clip_detail);
         format!(
             "AUDIO_FAIL entry={} check={check} object={:016X} target={target} \
-             name={:?} flags={}{detail}",
+             name={:?} flags={}{clip}{detail}",
             self.entry, self.owner, self.name, self.flags
         )
     }
+}
+
+#[cfg(native_stubs)]
+fn clip_detail(clip: Tgi) -> String {
+    format!(" clip={clip}")
+}
+
+/// Clips repeat, so each of their sounds is reported once.
+#[cfg(native_stubs)]
+fn is_new_clip_failure(reader: &mut Reader, check: &str, name: &str) -> bool {
+    let failure = (name.to_owned(), check.to_owned());
+    reader.clip_sound_failures.insert(failure)
+}
+
+/// Reports a sound of a clip that failed after its start.
+#[cfg(native_stubs)]
+fn report_clip_sound(reader: &mut Reader, clip: Tgi, check: &str, name: &str, detail: &str) {
+    if is_new_clip_failure(reader, check, name) {
+        let detail = clip_detail(clip) + detail;
+        eprintln!(
+            "{}",
+            script_sound_refusal_line(CLIP_SOUND, check, name, &detail)
+        );
+    }
+}
+
+/// Starts a sound that an event of `clip` asks for.
+#[cfg(native_stubs)]
+fn start_clip_sound(owner: u64, surface: Option<u64>, name: &str, clip: Tgi) -> u32 {
+    start_sound_of(owner, surface, name, 0, CLIP_SOUND, Some(clip))
 }
 
 #[cfg(native_stubs)]
@@ -4401,6 +4448,18 @@ pub(crate) fn start_target_sound(
     flags: u32,
     entry: &'static str,
 ) -> u32 {
+    start_sound_of(owner, target, name, flags, entry, None)
+}
+
+#[cfg(native_stubs)]
+fn start_sound_of(
+    owner: u64,
+    target: Option<u64>,
+    name: &str,
+    flags: u32,
+    entry: &'static str,
+    clip: Option<Tgi>,
+) -> u32 {
     // The original reads no other flag. Either one lifts the camera range.
     let ranged = flags & (RETAIN | OUTSIDE_SCENE) == 0;
     let request = SoundRequest {
@@ -4409,6 +4468,7 @@ pub(crate) fn start_target_sound(
         target,
         name,
         flags,
+        clip,
     };
     let none = String::new;
     let speed = crate::game_time::level();
@@ -4479,6 +4539,7 @@ pub(crate) fn start_target_sound(
         flags,
         None,
         entry,
+        clip,
     )
 }
 
@@ -4490,6 +4551,7 @@ fn submit_object_sound(
     flags: u32,
     reserved: Option<u32>,
     entry: &'static str,
+    clip: Option<Tgi>,
 ) -> u32 {
     let owner = pair.owner;
     let request = SoundRequest {
@@ -4498,6 +4560,7 @@ fn submit_object_sound(
         target: pair.target,
         name,
         flags,
+        clip,
     };
     let requested = name;
     let vocal = name.starts_with(VOICE_PREFIX);
@@ -4534,6 +4597,10 @@ fn submit_object_sound(
         return 0;
     }
     reader.sounds.set_event(owner, handle, name);
+    match clip {
+        Some(clip) => reader.clip_sounds.insert(handle, clip),
+        None => reader.clip_sounds.remove(&handle),
+    };
     if flags & OUTSIDE_SCENE != 0 {
         reader.sounds.keep_outside_scene(owner, handle);
     }
@@ -4576,7 +4643,7 @@ fn submit_object_sound(
             if let Some(sim) = sim_voice {
                 voice.declare_sim(&mut reader.sounds, owner, handle, sim);
             }
-            match voice.next_voice() {
+            match voice.next_voice_for(request.clip) {
                 // A play its probability refuses, or whose sample is absent,
                 // completes without a voice.
                 None => {

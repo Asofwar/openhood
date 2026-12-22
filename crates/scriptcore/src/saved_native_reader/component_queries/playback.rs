@@ -301,12 +301,14 @@ impl PendingEvents {
                                     owner: named(OBJECT_ROLE),
                                     surface: named(SURFACE_ROLE),
                                     name,
+                                    clip: key,
                                 },
                             },
                             None => ClipAction::Sound {
                                 owner: None,
                                 surface: None,
                                 name,
+                                clip: key,
                             },
                         }
                     }
@@ -356,7 +358,7 @@ impl GaitEvents {
     pub(in crate::saved_native_reader) fn scripts(events: &[(u32, f32)]) -> Self {
         let event = |&(id, time)| PendingEvent {
             time,
-            survives_stop: false,
+            survives_stop: true,
             action: ClipAction::Script {
                 listener: Listener::Gait,
                 id,
@@ -375,6 +377,15 @@ impl GaitEvents {
         let due = rest.partition_point(|event| event.time <= time);
         *sent += due;
         rest[..due].iter().map(|event| event.action.clone())
+    }
+
+    /// What a clip that is cut after `sent` events still sends at once.
+    pub(in crate::saved_native_reader) fn cut(
+        &self,
+        sent: usize,
+    ) -> impl Iterator<Item = ClipAction> + '_ {
+        let rest = self.0[sent..].iter().filter(|event| event.survives_stop);
+        rest.map(|event| event.action.clone())
     }
 }
 

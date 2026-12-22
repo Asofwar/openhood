@@ -577,7 +577,10 @@ impl Scene {
     pub(super) fn release_pose(&self, world: &NativeObjects, guid: u64) -> Option<ParticlePose> {
         let effect = world.effect(guid)?;
         let instance = self.instances.get(&guid)?;
-        if !effect.auto_destroy || instance.pending_hide(effect) {
+        // The removal ends a started effect at once. One that was stopped
+        // before keeps its last particles.
+        let ends = effect.started() && !effect.auto_destroy;
+        if ends || instance.pending_hide(effect) {
             return None;
         }
         Some(world.world_pose(guid)?.transform_affine(graph::IDENTITY))
@@ -1342,6 +1345,33 @@ mod tests {
             burst.run(5);
             ensure!(super::super::destroy_dynamic(burst.guid) == Some(false));
             assert_eq!(burst.run(45), vec![burst.guid; expected]);
+        }
+        Ok(())
+    }
+
+    /// The stop has cleared the started bit, so the removal of the object
+    /// finds nothing to end and the last particles fade.
+    #[cfg(native_stubs)]
+    #[test]
+    fn a_softly_stopped_effect_fades_after_its_object_is_gone() -> Result<()> {
+        for by_gait in [false, true] {
+            let burst = Burst::new(0)?;
+            burst.send(NOTIFY);
+            burst.run(5);
+            if by_gait {
+                let mut readers = READERS.lock().unwrap();
+                let reader = readers.active.as_mut().unwrap();
+                let effects = [(1, burst.guid)].into();
+                reader.routes.gait_effects.insert(HOLDER, effects);
+                super::super::sacs::retire_gait_effects(reader, HOLDER);
+            } else {
+                burst.send(SOFT);
+                ensure!(super::super::destroy_dynamic(burst.guid) == Some(false));
+            }
+            assert_eq!(super::super::object_is_valid(burst.guid), 0);
+            ensure!(burst.run(1).is_empty(), "its particles still fade");
+            assert_eq!(burst.run(10), [burst.guid]);
+            ensure!(scene(|scene| scene.instances.is_empty()));
         }
         Ok(())
     }

@@ -2,9 +2,7 @@
 //! destroy the driver's own props, let objects sound and show effects.
 
 use super::super::swarm::{create_in, transition_in};
-use super::super::{
-    motion, record_unimplemented_in, slot_links, start_target_sound, Reader, CLIP_SOUND,
-};
+use super::super::{motion, record_unimplemented_in, slot_links, start_clip_sound, Reader};
 use super::{listening_driver, props, query_trace, Origin};
 use crate::saved_sacs::{BoneLink, ClipAction, Listener, PreviousLink, RoleAction};
 use anyhow::{Context, Result};
@@ -90,6 +88,7 @@ pub(super) fn resolve(
             owner,
             surface,
             name,
+            clip,
         } => {
             let mut held = |role| {
                 let held = role_object(reader, object, listener, role)?;
@@ -99,6 +98,7 @@ pub(super) fn resolve(
                 owner: held(owner),
                 surface: held(surface),
                 name,
+                clip,
             })
         }
         // An effect goes with its driver, and that driver is leaving.
@@ -241,12 +241,13 @@ pub(super) fn play(object: u64, action: &ClipAction) {
         owner,
         surface,
         name,
+        clip,
     } = action
     else {
         return;
     };
     let owner = owner.unwrap_or(object);
-    let handle = start_target_sound(owner, *surface, name, 0, CLIP_SOUND);
+    let handle = start_clip_sound(owner, *surface, name, *clip);
     if query_trace() {
         eprintln!("CLIP_EVENT_SOUND object={owner:016X} name={name:?} handle={handle}");
     }

@@ -122,12 +122,16 @@ impl Timeline {
         self.stopping = Some(mode);
         self.target = 0;
         self.refit = false;
-        if self.stage == Stage::Begin {
+        // Nothing has moved the Sim yet, at most the first turn has begun.
+        if matches!(self.stage, Stage::Begin | Stage::Start) {
             self.stage = Stage::Done;
+            self.active = None;
             return;
         }
-        if mode < 2 {
-            self.active = None;
+        // A clip that stops, turns, steps or changes the style plays on.
+        let cut = |active: &Playing| matches!(active.phase, Phase::Start | Phase::Cycle);
+        if mode < 2 && self.active.as_ref().is_some_and(cut) {
+            self.cut();
         }
         if !matches!(self.stage, Stage::Done | Stage::Step | Stage::Align) {
             self.stage = Stage::Slowing;

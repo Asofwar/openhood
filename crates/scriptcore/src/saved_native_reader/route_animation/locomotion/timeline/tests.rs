@@ -611,6 +611,67 @@ fn every_clip_of_a_gait_sends_its_events_once() {
 }
 
 #[test]
+fn a_stop_that_cuts_a_loop_sends_the_rest_of_its_script_events() {
+    let _events = use_events();
+    for mode in [0, 1] {
+        let mut line = timeline(3);
+        line.frame(request(3.), 0.5).unwrap().unwrap();
+        let cycle = line.frame(request(2.), 0.125).unwrap().unwrap();
+        assert_eq!(cycle.phase, Phase::Cycle);
+        sent(&mut line);
+        let stop = Request {
+            stop: Some(mode),
+            ..request(1.75)
+        };
+        let frame = line.frame(stop, 0.125).unwrap().unwrap();
+        assert_eq!(frame.phase, Phase::Stop);
+        let events = [(None, 2), (None, 3), (None, 0), (None, 1)];
+        assert_eq!(sent(&mut line), events);
+    }
+}
+
+#[test]
+fn a_stop_leaves_a_clip_that_already_stops_or_changes_the_style() {
+    let _events = use_events();
+    let stopped = |remaining| Request {
+        stop: Some(0),
+        ..request(remaining)
+    };
+    let mut line = timeline(3);
+    while line.frame(request(3.), 0.125).unwrap().unwrap().phase != Phase::Stop {}
+    sent(&mut line);
+    for ids in [&[2][..], &[], &[3]] {
+        let frame = line.frame(stopped(0.5), 0.125).unwrap().unwrap();
+        assert_eq!(frame.phase, Phase::Stop);
+        let events: Vec<_> = ids.iter().map(|&id| (None, id)).collect();
+        assert_eq!(sent(&mut line), events);
+    }
+    assert!(line.frame(stopped(0.), 0.125).unwrap().is_none());
+
+    let mut line = chain(Some("x_rapid"), true);
+    line.frame(request(5.), 0.5).unwrap().unwrap();
+    expect_clip(line.frame(request(4.), 0.25).unwrap().unwrap(), "x_fast");
+    expect_clip(line.frame(stopped(3.5), 0.25).unwrap().unwrap(), "x_fast");
+    expect_clip(line.frame(stopped(3.), 0.25).unwrap().unwrap(), "x_rapid");
+}
+
+#[test]
+fn a_stop_during_the_first_turn_ends_the_route() {
+    let mut line = timeline(3);
+    let turning = Request {
+        initial_turn: 1.,
+        ..request(3.)
+    };
+    let frame = line.frame(turning, 0.125).unwrap().unwrap();
+    assert_eq!(frame.phase, Phase::Turn);
+    let stop = Request {
+        stop: Some(1),
+        ..turning
+    };
+    assert!(line.frame(stop, 0.125).unwrap().is_none());
+}
+
+#[test]
 fn a_repeated_step_does_not_send_its_events_twice() {
     let _events = use_events();
     let mut line = timeline(3);

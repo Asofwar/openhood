@@ -123,6 +123,11 @@ impl Track {
         clip.events.reach(sent, time)
     }
 
+    /// The events left to a clip that is cut.
+    pub(in super::super) fn cut(&self, sent: usize) -> impl Iterator<Item = ClipAction> + '_ {
+        self.heard().0.events.cut(sent)
+    }
+
     pub(in super::super) fn frame(
         &self,
         from: f32,

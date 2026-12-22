@@ -815,6 +815,40 @@ fn a_sound_that_cannot_be_built_does_not_stop_the_session() -> Result<()> {
     Ok(())
 }
 
+/// The mixer finds these errors only when it hears the sample. A script that
+/// sounds it as well waits for it, whoever was first.
+#[test]
+fn a_clip_sound_that_fails_in_the_mixer_does_not_stop_the_session() -> Result<()> {
+    stage!(handle, &[(SOUND, 1, 0., &sound("shot"))]);
+    listen();
+    let [_, corrupt] = crate::object_audio::tests::sound_and_corrupt()?;
+    let world = active(|reader| {
+        reader.sound_sources.insert("shot".into(), corrupt);
+        reader.handle
+    });
+    assert!(reader::begin_initialization(world));
+    let mix = || {
+        active(|reader| {
+            reader.sounds.render(&mut [[0.; 2]; 99]);
+            reader::refuse_failed_samples(reader);
+            reader.clip_sound_failures.len()
+        })
+    };
+    let again = || {
+        sacs::enter_sacs_state(handle, SOURCE, IDLE);
+        enter(handle);
+    };
+    enter(handle);
+    assert_eq!((mix(), unsupported()), (1, vec![]));
+    again();
+    assert_eq!((mix(), unsupported()), (1, vec![]));
+    again();
+    let script = "Audio_StartObjectSoundImpl";
+    assert_ne!(reader::start_object_sound(HOST, "shot", 0, script), 0);
+    assert_eq!((mix(), unsupported()), (1, vec!["Audio_Mixer"]));
+    Ok(())
+}
+
 /// Starts an effect without a name at a bone of the shelf. The renderer
 /// builds nothing for it. The words hold no name, an empty one is stored.
 fn sparks(bone: u32) -> [u32; 6] {
@@ -911,10 +945,11 @@ fn a_gait_stops_only_the_effects_of_its_own_clip() -> Result<()> {
         handle,
         &[(EFFECT, 1, 0., &sparks), (stop.0, stop.1, stop.2, &stop.3)]
     );
+    enter(handle);
     walk();
     assert!(!started(gait_effect().expect("an effect")));
-    // The driver of the same object knows nothing of it.
-    assert_eq!(effect(handle), None);
+    // The driver of the same object has an effect of the same name.
+    assert!(started(effect(handle).expect("an effect")));
     assert_eq!(unsupported(), [""; 0]);
     Ok(())
 }
