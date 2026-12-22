@@ -353,7 +353,7 @@ fn an_object_carried_by_a_sim_keeps_no_snow_away_and_rebuilds_nothing() {
 fn an_object_without_a_registered_footprint_keeps_no_snow_away() {
     for catalog in [CATALOG, DOOR] {
         let object = object(8, catalog, [0.5, 0.5]);
-        with_lot(&[object.clone()], |reader, package| {
+        with_lot(std::slice::from_ref(&object), |reader, package| {
             assert_eq!(snow(reader, package).0, REST);
             loaded(reader, 8).registered = false;
             assert_eq!(snow(reader, package).0, OPEN, "{catalog}");
