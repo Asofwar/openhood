@@ -13,6 +13,7 @@ use event_names::EventNames;
 mod clip_names;
 mod event_names;
 mod props;
+pub(crate) mod repair;
 mod request;
 #[cfg(native_stubs)]
 pub(super) use props::{PropOutcome, Scene};
@@ -133,6 +134,8 @@ pub(crate) struct SavedDriver {
     loop_settled: bool,
     /// Loaded from a save and not set in motion yet.
     restored: bool,
+    /// Its graph could not be read when the save was loaded.
+    lacks_graph: bool,
     event_queue: Option<Arc<SavedEventQueue>>,
     filters: Vec<EventFilter>,
     /// Links that clips replaced, by the role of the attached object.
@@ -203,6 +206,7 @@ impl SavedDriver {
             random_history: BTreeMap::new(),
             loop_settled: false,
             restored: true,
+            lacks_graph: false,
             event_queue: None,
             left_clips: Vec::new(),
             previous_links: BTreeMap::new(),
@@ -214,6 +218,27 @@ impl SavedDriver {
     #[cfg(any(native_stubs, test))]
     pub(crate) fn definition(&self) -> (Tgi, Arc<GraphDefinitions>) {
         (self.graph_key(), Arc::clone(&self.graph))
+    }
+
+    /// Objects its actors are bound to.
+    pub(crate) fn bound_objects(&self) -> impl Iterator<Item = u64> + '_ {
+        self.bindings
+            .values()
+            .copied()
+            .filter(|&object| object != 0)
+    }
+
+    /// A restored driver whose graph, or even the key of it, is lost.
+    pub(crate) fn without_graph(key: Option<Tgi>) -> Result<Self> {
+        let mut driver = Self::new(repair::empty_driver(key), Arc::default())?;
+        driver.lacks_graph = true;
+        Ok(driver)
+    }
+
+    /// Its definition is a stand-in that no other driver may share.
+    #[cfg(any(native_stubs, test))]
+    pub(crate) fn lacks_graph(&self) -> bool {
+        self.lacks_graph
     }
 
     /// The JAZZ resource this driver runs.
@@ -252,6 +277,7 @@ impl SavedDriver {
             random_history: BTreeMap::new(),
             loop_settled: false,
             restored: false,
+            lacks_graph: false,
             event_queue: None,
             left_clips: Vec::new(),
             previous_links: BTreeMap::new(),
@@ -671,11 +697,11 @@ fn text_number(units: &[u16]) -> Result<u32> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use oh_formats::save_native::sacs::{Actor, Track, GRAPH_TYPE};
 
-    pub(super) fn fixture() -> Result<SavedDriver> {
+    pub(crate) fn fixture() -> Result<SavedDriver> {
         let graph = Arc::new(GraphDefinitions {
             flags: 0,
             clip_names: Default::default(),

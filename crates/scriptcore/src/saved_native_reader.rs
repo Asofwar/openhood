@@ -1012,7 +1012,9 @@ impl SavedNativeReader {
             runtime_graphs: payloads
                 .iter()
                 .filter_map(|payload| match payload {
-                    Some(SavedPayload::Driver(driver)) => Some(driver.definition()),
+                    Some(SavedPayload::Driver(driver)) if !driver.lacks_graph() => {
+                        Some(driver.definition())
+                    }
                     _ => None,
                 })
                 .collect(),

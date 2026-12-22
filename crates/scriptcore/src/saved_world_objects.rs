@@ -146,6 +146,22 @@ impl SavedWorldObjects {
             })
         })
     }
+
+    /// The object whose component lists a driver, by the driver's ordinal.
+    pub(crate) fn driver_owners(&self) -> HashMap<usize, u64> {
+        #[cfg(native_stubs)]
+        let owners = self
+            .objects
+            .iter()
+            .flat_map(|object| {
+                let drivers = object.sacs_drivers.iter();
+                drivers.filter_map(|&ordinal| Some((usize::try_from(ordinal).ok()?, object.guid)))
+            })
+            .collect();
+        #[cfg(not(native_stubs))]
+        let owners = HashMap::new();
+        owners
+    }
 }
 
 /// Reads all joined groups without guessing where one placement ends.
