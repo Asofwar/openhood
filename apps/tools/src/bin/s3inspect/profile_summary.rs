@@ -80,6 +80,8 @@ struct SavedWindow {
     target_ticks: i64,
     elapsed_ticks: i64,
     elapsed_wall_ns: u128,
+    /// Absent from windows written before the switch was recorded.
+    dialogs_off: Option<bool>,
     before_workload: Option<Memory>,
     after_workload: Option<Memory>,
 }
@@ -136,6 +138,12 @@ pub(super) fn run(
             "- Workload wall time: {} ms",
             milliseconds(window.elapsed_wall_ns)
         )?;
+        let dialogs = match window.dialogs_off {
+            Some(true) => "yes, opportunities and invitations were declined",
+            Some(false) => "no",
+            None => "not recorded",
+        };
+        writeln!(output, "- Dialogs switched off: {dialogs}")?;
     }
     write_coverage(output, &mono.capture)?;
 

@@ -186,6 +186,11 @@ pub(crate) fn run(
     if let Some(seed) = seed {
         writeln!(report, "\nSimulatorRandomSeed: {seed}")?;
     }
+    // The child inherits this process's environment.
+    let dialogs = env::var_os(crate::script_boot::NO_DIALOGS);
+    if let (_, Some(line)) = crate::script_boot::dialogs_off(dialogs.as_deref()) {
+        writeln!(report, "\n{line}")?;
+    }
     if let Some(stage) = &stage {
         writeln!(report, "\nLast stage\n\n    {}", stage.escape_debug())?;
     }

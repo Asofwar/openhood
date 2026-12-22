@@ -7,10 +7,15 @@ namespace OpenHood.Compat
 {
     // Names the active actor, its household and the game state of a live
     // session, and logs one line whenever one of them changes. The speed goes
-    // into the line but causes none. A quiet step costs four getters. It only reads the game's own state.
+    // into the line but causes none, except one line for each pause. A quiet
+    // step costs four getters. It only reads the game's own state.
     internal sealed class LiveState
     {
         private const string Prefix = "LIVE_STATE ";
+        // The event of a pressed trigger in the original UI.
+        private const uint TriggerDown = 24;
+        private const string NoDialog = "no open dialog";
+        private const int DialogSteps = 60;
         private const BindingFlags Static =
             BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
         private const BindingFlags Instance =
@@ -34,6 +39,8 @@ namespace OpenHood.Compat
         private long since;
         private long lastSpeed;
         private bool standing;
+        private string dialogs;
+        private int pausedSteps;
         private bool failed;
 
         internal LiveState(Assembly gameplay, object savedHousehold, Func<long> speed, Action<string> log)
@@ -86,11 +93,54 @@ namespace OpenHood.Compat
             ReadChange(ticks, previousSpeed);
 
             // A dialog of the game can wait here for a player who is away.
-            bool stands = lastSpeed == 0 && household == null;
+            bool stands = lastSpeed == 0;
             if (stands && !standing)
-                log(Prefix + "tick=" + ticks
-                    + " the session stands paused with no active household until the player answers the game");
+            {
+                dialogs = Fact(OpenDialogs);
+                pausedSteps = 0;
+                log(Prefix + "tick=" + ticks + " the session stands paused at speed level 0 since tick " + ticks
+                    + ", household " + HouseholdLabel(household) + ", " + dialogs);
+            }
+            // Another dialog can open while the clock still stands. The
+            // registry holds every window, so it is not read at each step.
+            else if (stands && ++pausedSteps % DialogSteps == 0)
+            {
+                string open = Fact(OpenDialogs);
+                if (open != dialogs && open != NoDialog)
+                    log(Prefix + "tick=" + ticks + " the same pause now has " + open);
+                dialogs = open;
+            }
             standing = stands;
+        }
+
+        // The original UI keeps no list of its dialogs. Each open one handles
+        // the trigger event of its window, so its handler leads to it.
+        private static string OpenDialogs()
+        {
+            Type manager = null;
+            foreach (var assembly in AppDomain.CurrentDomain.GetAssemblies())
+                manager = manager ?? assembly.GetType("Sims3.UI.UIManager", false);
+            if (manager == null)
+                throw new TypeLoadException("Sims3.UI.UIManager");
+            var dialogs = new List<string>();
+            var windows = (IDictionary)Field(manager, "mEventRegistry", Static).GetValue(null);
+            foreach (object window in windows.Values)
+            {
+                object trigger = ((IDictionary)Value(window, "EventTypesAndCallbacks"))[TriggerDown];
+                if (trigger == null)
+                    continue;
+                foreach (Delegate handler in (IEnumerable)Value(trigger, "mEventHandlers"))
+                    if (handler.Target != null && IsDialog(handler.Target.GetType()))
+                        dialogs.Add(handler.Target.GetType().Name);
+            }
+            return dialogs.Count == 0 ? NoDialog : "open dialogs: " + string.Join(", ", dialogs.ToArray());
+        }
+
+        private static bool IsDialog(Type type)
+        {
+            while (type != null && type.FullName != "Sims3.UI.ModalDialog")
+                type = type.BaseType;
+            return type != null;
         }
 
         private void ReadChange(long ticks, long previousSpeed)

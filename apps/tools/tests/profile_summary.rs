@@ -132,8 +132,22 @@ fn ranks_elapsed_times_and_keeps_scheduler_waits_separate() -> anyhow::Result<()
     assert!(output.contains("Target simulation ticks: 112500"));
     assert!(output.contains("Observed simulation ticks: 112503"));
     assert!(output.contains("Workload wall time: 2.500 ms"));
+    assert!(output.contains("Dialogs switched off: not recorded"));
     assert!(output.contains("Before saved workload | After saved workload"));
     assert!(output.contains("| Working set | 70 | 80 | +10 |"));
+
+    for (off, line) in [
+        (false, "Dialogs switched off: no"),
+        (
+            true,
+            "Dialogs switched off: yes, opportunities and invitations were declined",
+        ),
+    ] {
+        fixture["dialogs_off"] = json!(off);
+        fs::write(&window, fixture.to_string())?;
+        let report = saved.assert().success();
+        assert!(std::str::from_utf8(&report.get_output().stdout)?.contains(line));
+    }
 
     fixture["elapsed_ticks"] = json!(112499);
     fs::write(&window, fixture.to_string())?;

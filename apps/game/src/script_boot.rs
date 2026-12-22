@@ -1,4 +1,5 @@
 use std::{
+    ffi::OsStr,
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
@@ -15,6 +16,27 @@ use crate::saved_scene::{
 };
 
 const BOOT_TRACE: &str = "OpenHood.Compat.BootTrace";
+pub(crate) const NO_DIALOGS: &str = "OPENHOOD_LIVE_NO_DIALOGS";
+
+/// Whether the game's own dialogs are switched off, and the line that says so
+/// or names an ignored value. A measurement may use the switch too: nobody
+/// answers its dialogs either. It must show in every report, because the
+/// household then declines what a player could have accepted.
+pub(crate) fn dialogs_off(value: Option<&OsStr>) -> (bool, Option<String>) {
+    let Some(value) = value.filter(|value| !value.is_empty()) else {
+        return (false, None);
+    };
+    if value == "1" {
+        let line = format!(
+            "{NO_DIALOGS}=1: the game's dialogs are off, so opportunities and invitations are declined"
+        );
+        return (true, Some(line));
+    }
+    (
+        false,
+        Some(format!("{NO_DIALOGS}={value:?} is ignored: expected 1")),
+    )
+}
 
 #[derive(Serialize)]
 struct StartupMemory {
@@ -29,11 +51,17 @@ struct SavedProfileWindow {
     frames: i64,
     task_dispatches: i64,
     elapsed_wall_ns: u128,
+    /// `OPENHOOD_LIVE_NO_DIALOGS` was on: opportunities, invitations and
+    /// questions were declined without a player.
+    dialogs_off: bool,
     before_workload: Option<ProcessMemory>,
     after_workload: Option<ProcessMemory>,
 }
 
 pub(crate) fn run() -> Result<()> {
+    if let (_, Some(line)) = dialogs_off(std::env::var_os(NO_DIALOGS).as_deref()) {
+        stage(&line)?;
+    }
     stage("read host configuration")?;
     let scratch = configured_path("OPENHOOD_BOOT_SCRATCH")?;
     let root = configured_path("OPENHOOD_GAME_DIR")?;
@@ -232,6 +260,7 @@ fn run_saved_session(
         frames: frames?,
         task_dispatches: finish?,
         elapsed_wall_ns,
+        dialogs_off: dialogs_off(std::env::var_os(NO_DIALOGS).as_deref()).0,
         before_workload,
         after_workload: after_workload?,
     };
@@ -280,16 +309,21 @@ fn driver_count(host: &mut ScriptHost, method: &str, args: &[ManagedValue]) -> R
 impl SavedProfileWindow {
     /// The session's last line. `ended` means that the game left the scene.
     fn summary(&self, ended: bool) -> String {
-        if ended {
-            return format!(
+        let mut line = if ended {
+            format!(
                 "the game ended the session at tick {} after {} live frames and {} task dispatches",
                 self.elapsed_ticks, self.frames, self.task_dispatches
-            );
+            )
+        } else {
+            format!(
+                "completed {} live frames, {} task dispatches, {} elapsed game ticks",
+                self.frames, self.task_dispatches, self.elapsed_ticks
+            )
+        };
+        if self.dialogs_off {
+            line += ", dialogs were off and declined";
         }
-        format!(
-            "completed {} live frames, {} task dispatches, {} elapsed game ticks",
-            self.frames, self.task_dispatches, self.elapsed_ticks
-        )
+        line
     }
 
     fn validate(&self, profile: bool) -> Result<()> {
@@ -403,12 +437,13 @@ mod tests {
 
     #[test]
     fn the_last_line_tells_an_early_end_from_a_closed_window() {
-        let run = SavedProfileWindow {
+        let mut run = SavedProfileWindow {
             target_ticks: 100,
             elapsed_ticks: 40,
             frames: 9,
             task_dispatches: 5,
             elapsed_wall_ns: 1,
+            dialogs_off: false,
             before_workload: None,
             after_workload: None,
         };
@@ -421,6 +456,30 @@ mod tests {
             "the game ended the session at tick 40 after 9 live frames and 5 task dispatches"
         );
         assert!(run.validate(false).is_ok(), "an early end is no failure");
+        run.dialogs_off = true;
+        for ended in [false, true] {
+            let line = run.summary(ended);
+            assert!(line.ends_with(", dialogs were off and declined"), "{line}");
+        }
+        let written = serde_json::to_value(&run).unwrap();
+        assert_eq!(written["dialogs_off"], true);
+    }
+
+    #[test]
+    fn switched_off_dialogs_are_never_silent() {
+        let read = |value| dialogs_off(Some(OsStr::new(value)));
+        assert_eq!(dialogs_off(None), (false, None));
+        assert_eq!(read(""), (false, None));
+        let (off, line) = read("1");
+        assert!(off);
+        let line = line.expect("a line at the start");
+        assert!(line.starts_with("OPENHOOD_LIVE_NO_DIALOGS=1: "), "{line}");
+        assert!(line.contains("opportunities and invitations are declined"));
+        for value in ["0", "true", " 1"] {
+            let (off, line) = read(value);
+            assert!(!off, "{value}");
+            assert!(line.expect("a named value").contains("is ignored"));
+        }
     }
 
     #[test]
@@ -431,6 +490,7 @@ mod tests {
             frames: 1,
             task_dispatches: 1,
             elapsed_wall_ns: 45_000_000,
+            dialogs_off: false,
             before_workload: None,
             after_workload: None,
         };

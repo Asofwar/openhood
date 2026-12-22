@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 use std::env;
-use std::ffi::c_void;
+use std::ffi::{c_void, OsString};
 use std::io::{self, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::panic::catch_unwind;
@@ -312,33 +312,37 @@ pub(crate) fn installed_product_flags() -> u32 {
         .map_or(0, |resources| resources.product_flags)
 }
 
-/// Supplies an explicitly selected installed world to the original command-line facade.
+/// Answers the original command-line facade from the host's configuration.
 pub(crate) fn command_line_switch(flag: &str) -> *mut c_void {
+    switch_value(flag, |name| env::var_os(name))
+        .and_then(|units| task_string(&units, 0u16).ok())
+        .map_or(null_mut(), |value| value.cast())
+}
+
+/// The value of one switch, or `None` when the game started without it.
+fn switch_value(flag: &str, var: impl Fn(&str) -> Option<OsString>) -> Option<Vec<u16>> {
+    let wide = |value: OsString| value.encode_wide().collect();
     if flag.eq_ignore_ascii_case("generateThumbnails") {
-        let Some(selection) = env::var_os("OPENHOOD_BOOT_GENERATE_THUMBNAILS") else {
-            return null_mut();
-        };
-        let units = selection.encode_wide().collect::<Vec<_>>();
-        return task_string(&units, 0u16).map_or(null_mut(), |value| value.cast());
+        return var("OPENHOOD_BOOT_GENERATE_THUMBNAILS").map(wide);
     }
     if flag.eq_ignore_ascii_case("SimulatorRandomSeed") {
-        let Some(seed) = crate::random::configured_seed() else {
-            return null_mut();
-        };
-        let units = (seed as i32).to_string().encode_utf16().collect::<Vec<_>>();
-        return task_string(&units, 0u16).map_or(null_mut(), |value| value.cast());
+        let seed = crate::random::configured_seed()?;
+        return Some((seed as i32).to_string().encode_utf16().collect());
+    }
+    // The game's own switch for a session without a player: its dialogs answer
+    // at once instead of pausing the simulator. A player must see them.
+    if flag.eq_ignore_ascii_case("nodialogs") {
+        return var("OPENHOOD_LIVE_NO_DIALOGS")
+            .filter(|value| value == "1")
+            .map(wide);
     }
     if !flag.eq_ignore_ascii_case("worldFile") {
-        return null_mut();
+        return None;
     }
-    let Some(world) = env::var_os("OPENHOOD_BOOT_SAVE")
+    var("OPENHOOD_BOOT_SAVE")
         .filter(|name| !name.is_empty())
-        .or_else(|| env::var_os("OPENHOOD_BOOT_WORLD").filter(|name| !name.is_empty()))
-    else {
-        return null_mut();
-    };
-    let units = world.encode_wide().collect::<Vec<_>>();
-    task_string(&units, 0u16).map_or(null_mut(), |value| value.cast())
+        .or_else(|| var("OPENHOOD_BOOT_WORLD").filter(|name| !name.is_empty()))
+        .map(wide)
 }
 
 /// `CASUtils_CASPartLoadImpl` returns the 72-byte
@@ -1150,9 +1154,25 @@ pub(crate) fn installed_bytes(key: Tgi) -> Result<Option<Cow<'static, [u8]>>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{cas_part_load, counted_resource, decode_xml_text, product_flags};
+    use super::{cas_part_load, counted_resource, decode_xml_text, product_flags, switch_value};
     use oh_dbpf::Tgi;
     use oh_formats::types;
+
+    #[test]
+    fn dialogs_are_switched_off_only_on_request() {
+        let ask = |flag: &str, set: Option<&str>| {
+            switch_value(flag, |name| {
+                set.filter(|_| name == "OPENHOOD_LIVE_NO_DIALOGS")
+                    .map(Into::into)
+            })
+        };
+        assert_eq!(ask("nodialogs", None), None, "a player sees every dialog");
+        assert_eq!(ask("nodialogs", Some("0")), None);
+        assert_eq!(ask("nodialogs", Some("")), None);
+        assert_eq!(ask("noDialogs", Some("1")), Some(vec![u16::from(b'1')]));
+        assert_eq!(ask("speed", Some("1")), None, "no other switch changes");
+        assert_eq!(ask("worldFile", Some("1")), None);
+    }
 
     #[test]
     fn the_empty_cas_part_key_loads_an_empty_part() {
