@@ -17,6 +17,7 @@ use super::{
     },
     built_lots, door_portals,
     obstruction::query_world,
+    platforms,
 };
 use crate::{
     route_plan::Unsupported,
@@ -114,6 +115,7 @@ pub(in crate::saved_native_reader) fn rebuild(reader: &mut Reader, moved: &[u64]
     }
     edited.refused.extend(close_shapes(reader, &edited.removed));
     follow_doors(reader, moved, &mut edited);
+    settle_decks(reader, &mut edited);
     edited
 }
 
@@ -201,6 +203,50 @@ fn follow_doors(reader: &mut Reader, moved: &[u64], edited: &mut EditedLots) {
             Ok(table) => {
                 reader.portal_edits.publish(lot, table);
                 edited.doors.extend(changed);
+                if let Err(at) = edited.rebuilt.binary_search(&lot) {
+                    edited.rebuilt.insert(at, lot);
+                }
+            }
+            Err(Unsupported) => {
+                reader.portal_edits.take_back(lot, edits);
+                if let Some(routing) = reader.routing.as_mut() {
+                    routing.take_back_portals(lot, portals);
+                }
+                edited.refused.push(lot);
+            }
+        }
+    }
+}
+
+/// Lays the passages and areas of the platforms, whose saved ones are of an
+/// earlier moment. A lot that cannot be built with them gets its passages back.
+fn settle_decks(reader: &mut Reader, edited: &mut EditedLots) {
+    let lots = platforms::lots(reader).unwrap_or_else(|error| {
+        eprintln!("Cannot find the saved platforms: {error:#}");
+        Vec::new()
+    });
+    for lot in lots {
+        let Some(routing) = reader.routing.as_ref() else {
+            return;
+        };
+        if edited.refused.contains(&lot) {
+            continue;
+        }
+        let portals = routing.portals_on(lot);
+        let edits = reader.portal_edits.lot_edits(lot);
+        let table = match platforms::restore(reader, lot) {
+            Ok(false) => continue,
+            Ok(true) => query_world(reader, RouteFilter::default(), |world| {
+                prepare_lot(world, lot, true)
+            }),
+            Err(error) => {
+                eprintln!("Cannot read the platforms of lot {lot:016X}: {error:#}");
+                continue;
+            }
+        };
+        match table {
+            Ok(table) => {
+                publish(reader, lot, &BTreeSet::new(), table);
                 if let Err(at) = edited.rebuilt.binary_search(&lot) {
                     edited.rebuilt.insert(at, lot);
                 }

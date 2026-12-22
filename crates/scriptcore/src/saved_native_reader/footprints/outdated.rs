@@ -237,6 +237,21 @@ fn left_contour(
     Some((guid, pose))
 }
 
+/// [`fit`] for the saved shapes of one object, which has some.
+pub(in crate::saved_native_reader) fn fits(
+    reader: &Reader,
+    guid: u64,
+    state: &FootprintState,
+) -> bool {
+    let shapes: Shapes = reader
+        .routing
+        .iter()
+        .flat_map(|routing| routing.saved_shapes())
+        .filter(|(_, shape)| shape.owner == guid)
+        .collect();
+    !shapes.is_empty() && fit(reader, guid, &shapes, state)
+}
+
 /// The saved shapes are those that the footprint gets where the object stands.
 fn fit(
     reader: &Reader,

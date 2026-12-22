@@ -243,7 +243,7 @@ impl Workspace {
     }
 }
 
-fn next_id(bytes: &[u8], offset: usize, ids: impl Iterator<Item = u32>) -> Result<u32> {
+pub(super) fn next_id(bytes: &[u8], offset: usize, ids: impl Iterator<Item = u32>) -> Result<u32> {
     let saved = u32::from_le_bytes(bytes[offset..offset + 4].try_into()?);
     Ok(if let Some(highest) = ids.max() {
         saved.max(highest.checked_add(1).context("wall ID overflow")?)
@@ -252,7 +252,7 @@ fn next_id(bytes: &[u8], offset: usize, ids: impl Iterator<Item = u32>) -> Resul
     })
 }
 
-fn encode(raw: &[u8], graph: &lot::Walls, vertices: u32, edges: u32) -> Result<Vec<u8>> {
+pub(super) fn encode(raw: &[u8], graph: &lot::Walls, vertices: u32, edges: u32) -> Result<Vec<u8>> {
     let mut output = raw[..20].to_vec();
     output.extend(vertices.to_le_bytes());
     output.extend(edges.to_le_bytes());

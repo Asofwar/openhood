@@ -19,7 +19,7 @@ mod grid;
 mod history;
 mod parcel;
 mod scene;
-mod structure;
+pub(super) mod structure;
 pub(crate) use super::lot_terrain::tools::{brush_ready, Stroke};
 #[cfg(test)]
 pub(super) use gesture::try_build;
@@ -35,9 +35,9 @@ pub(super) use history::{
     delete as record_delete, placed as record_placed, record_realized, restore_suspended, suspend,
 };
 pub(crate) use parcel::parcel;
-pub(crate) use structure::submit_roof;
 #[cfg(test)]
 pub(super) use structure::{build_parts, wall_in, Part};
+pub(crate) use structure::{settle_busy_owners, submit_roof};
 
 pub(crate) fn play_mode() -> Option<user_tools::PlayMode> {
     Some(READERS.lock().ok()?.active.as_ref()?.play_mode)

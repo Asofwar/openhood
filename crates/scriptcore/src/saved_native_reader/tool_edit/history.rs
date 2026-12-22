@@ -633,6 +633,7 @@ impl Effects {
                 return;
             }
             crate::saved_native_reader::scene_media::rebuild(id);
+            super::structure::settle_owners(id, |owner| events::world(25, owner, 0));
         }
         for id in self.dirty {
             if !active_world(world) {

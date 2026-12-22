@@ -719,7 +719,7 @@ fn saved_lot_point(
 /// `World_WallExistsBetweenImpl` searches.
 pub(super) const WALL_QUERY_GRAPH_GROUP: u32 = 0x002e_7b1e;
 /// The sixth lot wall graph, the walls of decks and foundations.
-const PLATFORM_WALL_GRAPH_GROUP: u32 = 0x002e_7b01;
+pub(super) const PLATFORM_WALL_GRAPH_GROUP: u32 = 0x002e_7b01;
 /// A wall graph edge: each end's lot-local tile corner and level.
 pub(super) type WallGraphEdge = [([f32; 2], i32); 2];
 

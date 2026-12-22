@@ -408,6 +408,10 @@ pub(crate) fn stair_owner() -> Option<Tgi> {
     helper("StairsHelper", "Sims3.Gameplay.Core.Stairs")
 }
 
+pub(crate) fn platform_owner() -> Option<Tgi> {
+    helper("PlatformHelper", "Sims3.Gameplay.Core.Platform")
+}
+
 /// The object that the engine places for a built part. The original finds it
 /// by the number that the installed name table gives the name; the catalog
 /// name of the product is a text key.

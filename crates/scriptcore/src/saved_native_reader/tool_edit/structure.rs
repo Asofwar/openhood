@@ -2,6 +2,7 @@
 //! grids and their key ordinals in one snapshot throughout undo and redo.
 
 mod floors;
+pub(in crate::saved_native_reader) mod platforms;
 mod posts;
 mod roof;
 mod rooms;
@@ -159,6 +160,22 @@ pub(crate) fn submit_roof(previous: &Arc<Package>, lot: u64, edits: Vec<(Tgi, Ve
         })
 }
 
+/// Brings the objects that the engine keeps for parts of the lot up to an
+/// edit. `movable` asks the script whether an owner is out of use.
+pub(super) fn settle_owners(lot: u64, movable: impl Fn(u64) -> bool) {
+    if let Err(error) = crate::saved_native_reader::routes::platforms::settle(lot, movable) {
+        // No script called for it, so the session goes on.
+        eprintln!("PlatformManager cannot settle the owners of lot {lot:016X}: {error:#}");
+    }
+}
+
+/// Finishes the owners that a script used during the edit.
+pub(crate) fn settle_busy_owners() {
+    crate::saved_native_reader::routes::platforms::settle_busy(|owner| {
+        crate::user_tools::events::world(25, owner, 0)
+    });
+}
+
 /// Walls around one tile of a lot, of the kind that the nearest one has.
 #[cfg(test)]
 pub(in crate::saved_native_reader) fn wall_in(
@@ -210,6 +227,45 @@ pub(in crate::saved_native_reader) fn build_parts(lot: u64, parts: &[Part]) -> i
             Part::NoFloor(at, level) => work.cut_floor(at, level, 15).unwrap(),
         }
     }
+    applied(work)
+}
+
+/// Builds or removes platform tiles and returns what redoes (`true`) or
+/// undoes the edit. The owners follow with [`settle_owners`].
+#[cfg(test)]
+pub(in crate::saved_native_reader) fn deck_in(
+    lot: u64,
+    tiles: &[[u32; 2]],
+    level: i32,
+    build: bool,
+) -> impl Fn(bool) {
+    use crate::catalog_products::lists::foundation_product;
+    let product = foundation_product(oh_formats::catalog_foundation::FOUNTAIN);
+    let product = product.expect("a platform product");
+    let mut work = Workspace::open(lot).unwrap();
+    for &tile in tiles {
+        work.deck(tile, level, 15, build.then_some(product))
+            .unwrap();
+    }
+    applied(work)
+}
+
+/// The nearest kind of wall from `a` to `b`, undone as [`deck_in`] is.
+#[cfg(test)]
+pub(in crate::saved_native_reader) fn wall_side(
+    lot: u64,
+    a: [i32; 2],
+    b: [i32; 2],
+    level: i32,
+) -> impl Fn(bool) {
+    let mut work = Workspace::open(lot).unwrap();
+    let product = crate::catalog_products::lists::tool_default(0).unwrap();
+    work.wall(a, b, level, Some(product)).unwrap();
+    applied(work)
+}
+
+#[cfg(test)]
+fn applied(work: Workspace) -> impl Fn(bool) {
     let change = work.finish().unwrap().expect("something to build");
     change.publish(true).unwrap();
     move |redo| change.publish(redo).unwrap()
@@ -359,6 +415,7 @@ impl Workspace {
         if let Some(palette) = self.floor_palette.take() {
             palette.write(&mut self)?;
         }
+        self.finish_platforms()?;
         if !self.key_additions.is_empty() {
             let key = self.key(types::LOT_KEYS, 0);
             let mut table = self.key_data;

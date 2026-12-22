@@ -4,9 +4,9 @@
 use super::{bytes, ensure, lot, BTreeMap, BTreeSet, Context, Result, Workspace};
 
 type Point = [i32; 2];
-type Edge = [Point; 2];
+pub(in crate::saved_native_reader) type Edge = [Point; 2];
 
-fn ordered(a: Point, b: Point) -> Edge {
+pub(super) fn ordered(a: Point, b: Point) -> Edge {
     if a < b {
         [a, b]
     } else {
@@ -14,7 +14,7 @@ fn ordered(a: Point, b: Point) -> Edge {
     }
 }
 
-fn barriers(graph: &lot::Walls, level: i32) -> BTreeSet<Edge> {
+pub(super) fn barriers(graph: &lot::Walls, level: i32) -> BTreeSet<Edge> {
     let mut blocked = BTreeSet::new();
     for edge in &graph.edges {
         let [a, b] = edge.vertices.map(|id| &graph.vertices[&id]);
