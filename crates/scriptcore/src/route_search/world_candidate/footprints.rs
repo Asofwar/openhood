@@ -303,24 +303,19 @@ impl SavedSearchWorld<'_> {
             false,
             &PortalCheckCache::default(),
         )?;
-        let mut conditional = false;
         for id in ids {
             let hit = self.footprint(key | u64::from(id))?;
             if hit.owner()? == object {
                 continue;
             }
             match hit.kind()? {
-                2 | 4 | 9 | 12 | 13 | 17 | 19 | 21 | 23 | 24 => return Ok(false),
-                // Selector 18 depends on an additional routing-manager flag.
-                18 => conditional = true,
+                // Selector 18 depends on the routing host's lot-edge flag,
+                // which stays on. See `host_sub_path_footprints`.
+                2 | 4 | 9 | 12 | 13 | 17 | 18 | 19 | 21 | 23 | 24 => return Ok(false),
                 _ => {}
             }
         }
-        if conditional {
-            Err(Unsupported)
-        } else {
-            Ok(true)
-        }
+        Ok(true)
     }
 
     pub(in crate::route_search) fn footprint_blocks(

@@ -8,7 +8,9 @@ use super::{
     SIDEWALKS, STREETS,
 };
 use crate::{
+    roof_volumes::outline::Roofs,
     route_search::{
+        height::foundation::sector_mask,
         world::{RouteFilter, SavedSearchWorld},
         world_candidate::{OtherAreas, WorldSources},
         world_lot::{LotPoint, LotView},
@@ -25,12 +27,13 @@ use std::{cell::OnceCell, collections::HashSet};
 #[path = "lot_tests.rs"]
 mod tests;
 
+const STAY_IN_ROOM: u32 = 2;
 const CHECK_TILE: u32 = 4;
 const ALTERNATE_AREAS: u32 = 0x40;
 const MATERIAL: u32 = 0x800 | 0x1000 | 0x2_0000;
 // AllowOffLot only exempts an outline from the lot bounds. A Sim octagon at
 // a tile centre stays inside, and an area-free model has no outline.
-const LOT_FLAGS: u32 = 2
+const LOT_FLAGS: u32 = STAY_IN_ROOM
     | CHECK_TILE
     | 8
     | ROUTABLE
@@ -59,7 +62,12 @@ pub(super) struct Placement {
     subject: PlacementSubject,
     tiles: LotSearch,
     rooms: Rooms,
-    walls: OnceCell<Result<HashSet<[i32; 2]>, Unsupported>>,
+    /// The level under the anchor.
+    level: i32,
+    /// The search starts in a pool below ground and may leave its room.
+    from_pool: bool,
+    /// Diagonal walls of the start level and of the level above it.
+    walls: [OnceCell<Result<HashSet<[i32; 2]>, Unsupported>>; 2],
     /// A candidate to test again once managed code has answered its questions.
     replay: Option<Replay>,
     /// Tiles taken from the search so far, for the trace.
@@ -153,14 +161,6 @@ impl Placement {
         let start = lot.local(anchor);
         let center = lot.local(request.start);
         let level = Step::LotStartLevel.named(lot.nearest_level(start, false), about(None))?;
-        if level < 0 {
-            return refuse("lot_level", || {
-                format!(
-                    "object={:016X} lot={:016X} level={level}",
-                    subject.guid, lot.id
-                )
-            });
-        }
         let at = Some(level);
         let (frame, size) = Step::LotFrame.named(
             crate::save_handles::lot_frame(package, lot.id).map_err(|_| Unsupported),
@@ -188,7 +188,16 @@ impl Placement {
         let Some(rooms) = Step::LotStartRoom.named(rooms, about(at))? else {
             return Ok(None);
         };
-        // The subject's own rules name themselves.
+        let from_pool = if level < 0 && request.flags & STAY_IN_ROOM == 0 {
+            // The original asks for the pool kind alone, without fountains.
+            let sector = sector_mask([0.; 2]);
+            let kind = lot.deck.sector_material(tiles.origin, level, sector, false);
+            Step::LotLevelFloor.named(kind, about(at))? == Some(3)
+        } else {
+            false
+        };
+        // The subject's own rules name themselves. No catalog rule tells the
+        // ground floor from the levels below it.
         let profile = Step::LotSubject.covering(
             || PlacementSubject::new(reader, subject.guid, level),
             about(at),
@@ -209,7 +218,9 @@ impl Placement {
             subject: profile,
             tiles,
             rooms,
-            walls: OnceCell::new(),
+            level,
+            from_pool,
+            walls: Default::default(),
             replay: None,
             tried: 0,
         }))
@@ -256,7 +267,7 @@ impl Placement {
     fn about(&self, request: &Request) -> String {
         format!(
             "object={:016X} flags={:#x} start={:?} lot={:016X} level={}",
-            request.object, request.flags, request.start, self.lot, self.subject.level
+            request.object, request.flags, request.start, self.lot, self.level
         )
     }
 
@@ -268,10 +279,10 @@ impl Placement {
     ) -> Result<Option<Probe>, Unsupported> {
         let tried = std::cell::Cell::new(self.tried);
         let (object, flags, start) = (request.object, request.flags, request.start);
-        let (id, level) = (self.lot, self.subject.level);
+        let (id, base) = (self.lot, self.level);
         let about = || {
             format!(
-                "object={object:016X} flags={flags:#x} start={start:?} lot={id:016X} level={level} candidates={}",
+                "object={object:016X} flags={flags:#x} start={start:?} lot={id:016X} level={base} candidates={}",
                 tried.get()
             )
         };
@@ -300,7 +311,6 @@ impl Placement {
         let world = Step::LotMap.named(world, about)?;
         Step::LotFailure.named(world.world_failure(), about)?;
         let lot = Step::LotMissing.named(world.lot(self.lot).ok_or(Unsupported), about)?;
-        let storey = Step::LotStorey.named(i8::try_from(level).map_err(|_| Unsupported), about)?;
         let routable = request.flags & ROUTABLE != 0;
         // TemporaryPlacement switches the whole-tile test to routing areas.
         let tile_areas = if request.flags & ALTERNATE_AREAS != 0 {
@@ -308,6 +318,8 @@ impl Placement {
         } else {
             OtherAreas::Placement
         };
+        let [width, depth] = lot.dimensions().map(|side| side as u32);
+        let mut roofs = None;
         while let Some((tile, resume)) = match self.replay.take() {
             Some(replay) => Some((replay.tile, Some((replay.start, replay.index)))),
             None => self.tiles.next().map(|tile| {
@@ -317,8 +329,15 @@ impl Placement {
             }),
         } {
             tried.set(self.tried);
-            let walls = self
-                .walls
+            // From a pool a tile without a floor below ground is tested one
+            // level up, usually beside the pool.
+            let raised = self.from_pool
+                && !Step::LotLevelFloor.named(lot.floor_in_sectors(tile, base, 15), about)?;
+            let level = base + i32::from(raised);
+            self.subject.level = level;
+            let storey =
+                Step::LotStorey.named(i8::try_from(level).map_err(|_| Unsupported), about)?;
+            let walls = self.walls[usize::from(raised)]
                 .get_or_init(|| diagonals(package, self.lot, level))
                 .as_ref()
                 .map_err(|_| Unsupported);
@@ -358,8 +377,19 @@ impl Placement {
                     continue;
                 }
             }
-            if Step::LotPool.named(lot.curved_pool(point, level), about)? {
-                continue;
+            // A roof piece of the candidate's own level covers the tile.
+            // Below ground there are none.
+            if level >= 0 {
+                let read = || Roofs::read(package, self.lot, [width, depth]);
+                let covered = match &mut roofs {
+                    Some(roofs) => Ok(roofs),
+                    none => read().map(|roofs| none.insert(roofs)),
+                }
+                .and_then(|roofs| roofs.covers(centre, level, true))
+                .map_err(|_| Unsupported);
+                if Step::LotRoof.named(covered, about)? {
+                    continue;
+                }
             }
             // The full transform used for validation and output adds the
             // origin before the sine terms, changing the rounding order.

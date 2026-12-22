@@ -13,6 +13,9 @@ use oh_world::native_objects::{
 };
 use std::sync::Arc;
 
+#[path = "basement_tests.rs"]
+mod basement;
+
 const LOT: u64 = 73;
 const DEFINITION: Tgi = Tgi {
     type_id: types::OBJD,
@@ -233,7 +236,7 @@ fn package(
     writer
         .add(key(types::LOT_WALL, 0x002e_7b1e), &wall, false)
         .unwrap();
-    let mut geometry = Fixture::on_floor(0);
+    let mut geometry = Fixture::on_floor(-i32::from(scene.basement));
     let obstacle = geometry.shape(3, 6, 8, 1., 0);
     let traversable = geometry.shape(3, 9, 1, 1., 0);
     let mut shapes = vec![(obstacle, 1 << 18), (traversable, 1 << 29)];
@@ -318,16 +321,31 @@ fn package(
         writer.add(key, &definition, false).unwrap();
     }
     let mut package = Package::from_bytes(writer.finish().unwrap()).unwrap();
+    if scene.basement {
+        package = basement::dig(package);
+    }
     if let Some(missing) = scene.missing {
         assert!(package.entries().iter().any(|entry| entry.tgi == missing));
-        let mut writer = PackageWriter::new();
-        for entry in package.entries().iter().filter(|e| e.tgi != missing) {
-            let bytes = package.read(entry).unwrap();
-            writer.add(entry.tgi, &bytes, false).unwrap();
-        }
-        package = Package::from_bytes(writer.finish().unwrap()).unwrap();
+    }
+    if scene.missing.is_some() || !scene.replaced.is_empty() {
+        package = replace(package, scene.missing, scene.replaced.clone());
     }
     (Arc::new(package), placement)
+}
+
+/// The package without `missing` and with `resources` in place of its own.
+fn replace(base: Package, missing: Option<Tgi>, resources: Vec<(Tgi, Vec<u8>)>) -> Package {
+    let mut writer = PackageWriter::new();
+    for entry in base.entries() {
+        if missing != Some(entry.tgi) && resources.iter().all(|(key, _)| *key != entry.tgi) {
+            let bytes = base.read(entry).unwrap();
+            writer.add(entry.tgi, &bytes, false).unwrap();
+        }
+    }
+    for (key, bytes) in resources {
+        writer.add(key, &bytes, false).unwrap();
+    }
+    Package::from_bytes(writer.finish().unwrap()).unwrap()
 }
 
 fn request() -> mounted::Request {
@@ -368,11 +386,17 @@ struct Scene<'a> {
     missing: Option<Tgi>,
     /// The whole lot lies under a routing shape of selector 18.
     conditional: bool,
+    /// Resources the save package has instead of the standard ones.
+    replaced: Vec<(Tgi, Vec<u8>)>,
     /// The Sims have a Physics component.
     physics: bool,
     /// The furniture has a saved routing shape on floor 0: an area on tile
     /// (1, 0) and the step of a stair on tile (0, 0).
     generated: bool,
+    /// Level -1 with a basement and a pool, and the routing shapes on it.
+    basement: bool,
+    /// Level of the furniture (GUID 8).
+    furniture_level: i32,
 }
 
 impl Default for Scene<'_> {
@@ -382,8 +406,11 @@ impl Default for Scene<'_> {
             stairs: None,
             missing: None,
             conditional: false,
+            replaced: Vec::new(),
             physics: false,
             generated: false,
+            basement: false,
+            furniture_level: 0,
         }
     }
 }
@@ -458,7 +485,7 @@ fn with_lot_scene(frame: [f32; 4], houseboat: bool, scene: &Scene, run: impl FnO
             flags: 0,
             x: 1.,
             z: 0.,
-            level: 0,
+            level: scene.furniture_level,
         }),
         transform: Some(NativeTransform {
             position: [1., 0., 0.],
@@ -937,19 +964,18 @@ fn catalog_rules_without_a_footprint_hold_on_upper_storeys() {
         let readers = READERS.lock().unwrap();
         let reader = readers.active.as_ref().unwrap();
         let accepts = |id, level| super::PlacementSubject::new(reader, id, level).is_ok();
-        for level in [0, 1, 2] {
+        for level in [-2, -1, 0, 1, 2] {
             assert!(accepts(model, level), "{level}");
             assert!(accepts(plain, level), "{level}");
             assert!(accepts(scrap, level), "{level}");
             assert!(!accepts(wall, level), "{level}");
         }
-        assert!(!accepts(model, -1));
         // The storey below is checked above the ground floor.
-        assert!(accepts(storey, 0));
+        assert!(accepts(storey, 0) && accepts(storey, -1));
         assert!(!accepts(storey, 1));
         assert!(!accepts(storey, 2));
         // The extra key matters on level 1 only.
-        assert!(accepts(keyed, 0));
+        assert!(accepts(keyed, 0) && accepts(keyed, -1));
         assert!(!accepts(keyed, 1));
         assert!(accepts(keyed, 2));
     });
@@ -2282,15 +2308,24 @@ fn a_placement_area_exempts_its_object_from_the_temporary_whole_tile_test() {
 }
 
 /// The Routable PQI answer at `point` and the stage of its refusal.
-#[allow(unsafe_code)]
 fn routable_answer(object: u64, point: [f32; 3]) -> (i8, Option<String>) {
+    pose_answer(object, 0x10, point)
+}
+
+/// The same without any option.
+fn plain_answer(object: u64, point: [f32; 3]) -> (i8, Option<String>) {
+    pose_answer(object, 0, point)
+}
+
+#[allow(unsafe_code)]
+fn pose_answer(object: u64, options: u32, point: [f32; 3]) -> (i8, Option<String>) {
     use crate::saved_native_reader::{placement::REFUSED, placement_pqi};
     REFUSED.with(|refused| refused.borrow_mut().take());
     let rotation = [0_f32, 0., 0., 1.];
     let answer = unsafe {
         placement_pqi::test(
             object,
-            0x10,
+            options,
             std::ptr::null(),
             point.as_ptr().cast(),
             rotation.as_ptr().cast(),
@@ -2304,10 +2339,6 @@ fn every_unread_source_of_the_lot_contour_has_its_own_name() {
     use crate::saved_native_reader::footprints::ObjectFootprint;
     let lost = |missing| Scene {
         missing: Some(missing),
-        ..Scene::default()
-    };
-    let conditional = Scene {
-        conditional: true,
         ..Scene::default()
     };
     let named = |scene: &Scene, jig: bool, unread: bool| {
@@ -2338,7 +2369,6 @@ fn every_unread_source_of_the_lot_contour_has_its_own_name() {
     let seen = [
         named(&lost(mask), false, false),
         named(&Scene::default(), false, true),
-        named(&conditional, false, false),
         named(&lost(patterns), true, false),
         named(&lost(rooms), true, false),
     ];
@@ -2347,11 +2377,26 @@ fn every_unread_source_of_the_lot_contour_has_its_own_name() {
         [
             "subject_floor",
             "subject_overlap",
-            "subject_route",
             "area_sector",
             "area_sector_room"
         ]
     );
+}
+
+#[test]
+fn a_footprint_of_selector_18_blocks_the_outline_and_own_areas() {
+    let scene = Scene {
+        conditional: true,
+        ..Scene::default()
+    };
+    with_lot_scene([0., 5., 0., 0.], false, &scene, |_| {
+        human_sims();
+        let jig = jig_request();
+        flat_jig(jig);
+        for object in [7, jig] {
+            assert_eq!(routable_answer(object, FREE_SPOT), (0, None));
+        }
+    });
 }
 
 #[test]

@@ -2,7 +2,7 @@
 
 use super::{
     answered,
-    areas::{OwnArea, OwnAreas},
+    areas::{sectors, OwnArea, OwnAreas},
     refuse, Unsupported,
 };
 use crate::{
@@ -201,8 +201,8 @@ impl PlacementSubject {
         if lot.layer(level).is_none() {
             return Ok(Some(Refusal::MissingLevel));
         }
-        if level < 0 || !test.angle.is_finite() {
-            return refuse("subject_level", about);
+        if !test.angle.is_finite() {
+            return refuse("subject_angle", about);
         }
         let ignore =
             |id| id == self.owner || self.children.contains(&id) || test.ignored.contains(&id);
@@ -222,13 +222,28 @@ impl PlacementSubject {
         if let Some(reason) = answered("subject_floor", support, about)? {
             return Ok(Some(reason));
         }
-        if answered("subject_pool", lot.in_pool(point, level - 1), about)?
-            || answered(
-                "subject_fountain",
-                lot.deck.fountain(test.local, level),
-                about,
-            )?
-        {
+        // No touched sector may hold a pool: water one level down, or a
+        // pool bottom on this level. Only on the ground floor does a bottom
+        // without a floor pattern count, as terrain.
+        let pool = || {
+            for (tile, side) in sectors(lot, level, &shape).ok_or(Unsupported)? {
+                let water = |at| Ok(matches!(lot.foundation_kind(tile, at)?, Some(3 | 6)));
+                if water(level - 1)? && lot.pool_shape_at(tile, level - 1, 1 << side)?
+                    || water(level)? && (level != 0 || lot.floor_finish(tile, level, side)? != 0)
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        };
+        if answered("subject_pool", pool(), about)? {
+            return Ok(Some(Refusal::MissingFloor(self.owner)));
+        }
+        if answered(
+            "subject_fountain",
+            lot.deck.fountain(test.local, level),
+            about,
+        )? {
             return refuse("subject_surface", about);
         }
         let blocker = world.sim_placement_blocker(
@@ -550,14 +565,15 @@ pub(super) fn ordinary_subject(subject: &NativeObjectState, level: i32) -> Resul
                 )
             });
         }
-        // On every storey the same catalog conditions apply as for objects
-        // placed along lot edges. Movement flags do not create an area or
+        // On every storey, basements included, the same catalog conditions
+        // apply as for objects placed along lot edges.
+        // Movement flags do not create an area or
         // add a constraint without the corresponding placement mask. Above
         // the ground floor secondary flag 1 adds a test of the storey below,
         // and on level 1 the key added in OBJD version 0x19 selects a test
         // that is not analysed. Every installed catalog with that key is
         // already refused by its object flags.
-        if level >= 0 && !subject.spatial.footprint {
+        if !subject.spatial.footprint {
             let catalog = CatalogPlacement {
                 object_flags: profile.object_flags,
                 secondary_flags: profile.secondary_flags,
