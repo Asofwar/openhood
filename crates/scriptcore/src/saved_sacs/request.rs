@@ -12,7 +12,6 @@ mod snapshot;
 
 const CLEAR: u32 = 1;
 const INTERRUPT: u32 = 2;
-const SHORTEST: u32 = 4;
 const WAIT_BRIDGE: u32 = 0x20;
 const NORMAL: u32 = 0x40;
 const DUPLICATE: u32 = 0x80;
@@ -24,10 +23,12 @@ const RESET: u32 = 0x6629_5bc8;
 const CONTROL_BRIDGE: u32 = 5;
 const GROUP_ACTOR: u32 = 0x4220_7261;
 
+const PUBLIC: u32 = 1;
 const LOOP: u32 = 8;
 const ONE_SHOT: u32 = 16;
 const KEEP_RETURN: u32 = 32;
 const SYNC: u32 = 64;
+const EXPLICIT: u32 = 0x100;
 const CONTROL_ACTIVE_ACTORS: u32 = 1;
 
 /// `Play` and `Stop` nodes: which clip of an entry leads it. Both bits
@@ -719,7 +720,7 @@ impl SavedDriver {
         } else {
             self.start(actor, playback, request, out);
             if playback.current != 0 {
-                playback.pending = next_edge(&self.graph, from, state, flags).unwrap_or(0);
+                playback.pending = next_edge(&self.graph, from, state, Way::ToTarget).unwrap_or(0);
                 playback.loop_state = 0;
             }
         }
@@ -727,9 +728,46 @@ impl SavedDriver {
     }
 }
 
-/// Search the authored graph in declaration order. A request can choose an
-/// explicit self edge, while other paths must make progress through the graph.
-fn next_edge(graph: &GraphDefinitions, from: u32, target: u32, flags: u32) -> Option<u32> {
+/// What an actor looks for a path to.
+#[derive(Clone, Copy)]
+enum Way {
+    /// A requested state.
+    ToTarget,
+    /// Its loop state, to begin the next round.
+    ToLoop,
+}
+
+/// The first step of the path from `from` to `target`. The last state of a
+/// path may have any flags, and a state may lead to itself.
+///
+/// A path to a target crosses no state that is both public and explicit, and
+/// one that crosses no public state at all wins over the rest. The way back
+/// into a loop crosses neither public nor explicit states.
+///
+/// A loop state without any path leads to itself: its clip plays again.
+///
+/// Of the paths left the original takes a random one, or with the request
+/// flag 4 a random one of the shortest. Here it is always the first shortest
+/// in the order of the graph, so that flag changes nothing.
+fn next_edge(graph: &GraphDefinitions, from: u32, target: u32, way: Way) -> Option<u32> {
+    let path = |barred: fn(u32) -> bool| path_step(graph, from, target, barred);
+    let step = match way {
+        Way::ToTarget => path(|flags| flags & PUBLIC != 0)
+            .or_else(|| path(|flags| flags & PUBLIC != 0 && flags & EXPLICIT != 0)),
+        Way::ToLoop => path(|flags| flags & (PUBLIC | EXPLICIT) != 0),
+    };
+    step.or_else(|| {
+        let state = graph.transitions.get(&from)?;
+        (state.flags & LOOP != 0).then_some(from)
+    })
+}
+
+fn path_step(
+    graph: &GraphDefinitions,
+    from: u32,
+    target: u32,
+    barred: impl Fn(u32) -> bool,
+) -> Option<u32> {
     let mut queue = VecDeque::from([(from, 0)]);
     let mut seen = BTreeSet::from([from]);
     while let Some((at, first)) = queue.pop_front() {
@@ -742,11 +780,10 @@ fn next_edge(graph: &GraphDefinitions, from: u32, target: u32, flags: u32) -> Op
                 return Some(step);
             }
             if seen.insert(next)
-                && (flags & SHORTEST != 0
-                    || graph
-                        .transitions
-                        .get(&next)
-                        .is_some_and(|s| s.flags & 1 == 0))
+                && graph
+                    .transitions
+                    .get(&next)
+                    .is_some_and(|state| !barred(state.flags))
             {
                 queue.push_back((next, step));
             }
@@ -957,7 +994,7 @@ impl SavedDriver {
         }
         if p.pending == 0 {
             if let Some(request) = p.destination {
-                p.pending = next_edge(&graph, p.current, request.state, flags).unwrap_or(0);
+                p.pending = next_edge(&graph, p.current, request.state, Way::ToTarget).unwrap_or(0);
             }
         }
         if p.pending == 0 {
@@ -985,8 +1022,11 @@ impl SavedDriver {
         let tracks = &p.tracks;
         p.holders
             .retain(|key, _| tracks.get(key).is_some_and(|t| t.strong_count() != 0));
-        p.current = std::mem::take(&mut p.pending);
-        Self::notify_bridge(p, p.current, state.flags & ONE_SHOT != 0, out);
+        let left = std::mem::replace(&mut p.current, std::mem::take(&mut p.pending));
+        // A state that follows itself is no arrival, so its bridges wait on.
+        if left != p.current {
+            Self::notify_bridge(p, p.current, state.flags & ONE_SHOT != 0, out);
+        }
         if flags & INTERRUPT != 0 {
             for (object, priority) in std::mem::take(&mut p.tracks).into_keys() {
                 out.changes.push(TrackChange::Stop { object, priority });
@@ -1018,6 +1058,14 @@ impl SavedDriver {
         if state.flags & LOOP != 0 && p.destination.is_none() {
             p.loop_state = p.current;
             self.loop_settled = true;
+        }
+        // A one-shot state returns to a state that a path leads to. A loop
+        // always has one here, to itself, so it leaves the state as it is.
+        if state.flags & PUBLIC != 0
+            && p.returning != p.current
+            && next_edge(&graph, p.current, p.returning, Way::ToTarget).is_none()
+        {
+            p.returning = p.current;
         }
         for change in changes {
             match change {
@@ -1066,16 +1114,10 @@ impl SavedDriver {
         }
         p.pending = next
             .or_else(|| {
-                let target = p.destination.map(|r| r.state).unwrap_or(p.loop_state);
-                if target == 0 {
-                    return None;
-                }
-                next_edge(
-                    &graph,
-                    p.current,
-                    target,
-                    p.destination.map_or(NORMAL, |r| r.flags),
-                )
+                let (target, way) = p
+                    .destination
+                    .map_or((p.loop_state, Way::ToLoop), |r| (r.state, Way::ToTarget));
+                next_edge(&graph, p.current, target, way)
             })
             .unwrap_or(0);
         if state.flags & 0x3f != 0 {

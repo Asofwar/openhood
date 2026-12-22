@@ -12,8 +12,8 @@
 //! - the clip of a template: scripts set its text, so `Play.template` only
 //!   counts such nodes and says nothing about their clips.
 //!
-//! A request without a path to its target stops without any refusal, and
-//! the survey does not look for those either.
+//! A request without a path to its target stops without any refusal. The
+//! second survey looks for those.
 //!
 //! The survey prints resource keys, hashes and counters, never contents:
 //! `R49` one finding, `R49G` a graph, `R49K` a clip of a graph, `R49C` totals.
@@ -462,5 +462,100 @@ fn installed_graphs_list_every_construct_the_executor_refuses() -> Result<()> {
     }
     println!("R49T\tgraphs={graphs} states={states} reachable_states={live_states} nodes={nodes}");
     anyhow::ensure!(nodes != 0, "the install has no JAZZ nodes");
+    Ok(())
+}
+
+/// The first step of the search that let no public state be crossed.
+fn without_public_states(graph: &GraphDefinitions, from: u32, target: u32) -> Option<u32> {
+    path_step(graph, from, target, |flags| flags & PUBLIC != 0)
+}
+
+/// Rows: `R58P` a graph and its requests from an entry state to a public one
+/// that have a path only through a public state, `R58N` those without any
+/// path, `R58L` a loop that enters itself again for want of a way back, `R58S`
+/// a loop that would stop, `R58R` a state inside a round that only an explicit
+/// state leads back from, `R58C` the totals.
+#[test]
+#[ignore = "reads every installed JAZZ graph through the player mount"]
+fn installed_graphs_list_the_requests_that_cross_a_public_state() -> Result<()> {
+    let vfs = crate::resources::player_vfs()?;
+    let mut counts = BTreeMap::<&str, usize>::new();
+    for entry in vfs.iter_type(sacs::GRAPH_TYPE) {
+        let Ok(graph) = sacs::parse_graph_definitions(&vfs.read(&entry)?) else {
+            continue;
+        };
+        *counts.entry("graphs").or_default() += 1;
+        let with = |flag: u32| {
+            let states = graph.transitions.iter();
+            states
+                .filter(move |(_, state)| state.flags & flag != 0)
+                .map(|(&name, _)| name)
+        };
+        let (mut opened, mut closed) = (Vec::new(), Vec::new());
+        for from in with(ENTRY) {
+            for target in with(PUBLIC).filter(|&target| target != from) {
+                *counts.entry("requests").or_default() += 1;
+                let now = next_edge(&graph, from, target, Way::ToTarget);
+                match (without_public_states(&graph, from, target), now) {
+                    (None, Some(_)) => opened.push(format!("{from:08X}>{target:08X}")),
+                    (_, None) => closed.push(format!("{from:08X}>{target:08X}")),
+                    (Some(old), Some(new)) if old != new => {
+                        *counts.entry("other_step").or_default() += 1;
+                    }
+                    _ => *counts.entry("same_step").or_default() += 1,
+                }
+            }
+        }
+        for (row, found) in [("R58P", &opened), ("R58N", &closed)] {
+            if !found.is_empty() {
+                *counts.entry(row).or_default() += found.len();
+                *counts
+                    .entry(if row == "R58P" {
+                        "graphs_P"
+                    } else {
+                        "graphs_N"
+                    })
+                    .or_default() += 1;
+                println!(
+                    "{row}\t{:016X}\t{:08X}\t{}\t{}",
+                    entry.tgi().instance,
+                    graph.name,
+                    found.len(),
+                    found.join(" ")
+                );
+            }
+        }
+        for home in with(LOOP) {
+            let round = closure([home], |at| {
+                let states = graph.transitions.get(&at).into_iter();
+                states
+                    .flat_map(|state| state.successors.iter().copied())
+                    .filter(|next| graph.transitions[next].flags & PUBLIC == 0)
+                    .collect()
+            });
+            *counts.entry("loops").or_default() += 1;
+            let barred = |flags| flags & (PUBLIC | EXPLICIT) != 0;
+            let row = if path_step(&graph, home, home, barred).is_some() {
+                None
+            } else if next_edge(&graph, home, home, Way::ToLoop) == Some(home) {
+                Some("R58L")
+            } else {
+                Some("R58S")
+            };
+            if let Some(row) = row {
+                *counts.entry(row).or_default() += 1;
+                println!("{row}\t{:016X}\t{home:08X}", entry.tgi().instance);
+            }
+            for at in round.into_iter().filter(|&at| at != home) {
+                let strict = next_edge(&graph, at, home, Way::ToLoop);
+                if strict.is_none() && next_edge(&graph, at, home, Way::ToTarget).is_some() {
+                    *counts.entry("R58R").or_default() += 1;
+                    println!("R58R\t{:016X}\t{home:08X}\t{at:08X}", entry.tgi().instance);
+                }
+            }
+        }
+    }
+    println!("R58C\t{counts:?}");
+    anyhow::ensure!(counts.contains_key("graphs"), "no installed graphs");
     Ok(())
 }
