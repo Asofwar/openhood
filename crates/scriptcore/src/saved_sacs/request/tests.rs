@@ -2614,3 +2614,86 @@ fn installed_idle_loops_let_go_of_a_sim_that_is_asked_elsewhere() -> Result<()> 
     }
     Ok(())
 }
+
+/// Role 22 as a save holds it: current, last played, loop, target, returning
+/// and pending state, then the control word and the flags of the target.
+fn restored(states: [u32; 6], control: u32, flags: u32) -> SavedDriver {
+    let mut driver = fixture();
+    subscribe(&mut driver);
+    let DriverSource::Saved(saved) = &mut driver.source else {
+        unreachable!()
+    };
+    saved.actors[0].states = states;
+    saved.actors[0].control = control;
+    saved.actors[0].flags = flags;
+    driver
+}
+
+#[test]
+fn a_load_sets_every_restored_role_in_motion() {
+    let resumed = |states, control, flags| {
+        let mut driver = restored(states, control, flags);
+        assert!(!driver.needs_update());
+        driver.resume_restored();
+        driver
+    };
+    // On the way to a target, with and without the next edge chosen.
+    for pending in [2, 0] {
+        let mut driver = resumed([1, 1, 0, 3, 3, pending], 0, NORMAL);
+        let mut out = Frame::default();
+        assert!(driver.needs_update());
+        assert_eq!(step(&mut driver, &mut out), []);
+        assert_eq!(driver.actors[&22].current, 2);
+        let arrived = step(&mut driver, &mut out);
+        assert_eq!(arrived, [(3, 3), (7, 2), (5, 22), (11, 22), (11, 3)]);
+        assert!(!driver.needs_update());
+    }
+    // A loop goes round again: 4 leads back to itself through 2.
+    let mut driver = restored([4, 4, 4, 0, 4, 0], 0, NORMAL);
+    Arc::get_mut(&mut driver.graph)
+        .unwrap()
+        .transitions
+        .insert(4, state(9, &[2], vec![]));
+    driver.resume_restored();
+    let mut out = Frame::default();
+    assert_eq!(step(&mut driver, &mut out), []);
+    assert_eq!(driver.actors[&22].current, 2);
+    assert_eq!(step(&mut driver, &mut out), [(3, 4), (7, 2), (5, 22)]);
+    assert_eq!(driver.actors[&22].current, 4);
+    // A role with nothing to do says so once and rests.
+    let mut driver = resumed([3, 3, 0, 0, 3, 0], 0, NORMAL);
+    let mut out = Frame::default();
+    assert_eq!(step(&mut driver, &mut out), [(11, 22), (11, 3)]);
+    assert!(!driver.needs_update());
+    // A role that waits for a clip nobody plays any more completes it once.
+    let mut driver = resumed([3, 3, 0, 0, 3, 0], 1, NORMAL);
+    let mut out = Frame::default();
+    let completed = step(&mut driver, &mut out);
+    assert_eq!(completed, [(7, 2), (5, 22), (11, 22), (11, 3)]);
+    assert!(!driver.needs_update());
+}
+
+#[test]
+fn a_load_leaves_a_role_that_waits_or_stands_nowhere_alone() {
+    let mut out = Frame::default();
+    let mut paused = restored([1, 1, 0, 3, 3, 2], 6, NORMAL);
+    paused.resume_restored();
+    assert!(!paused.needs_update());
+    assert!(paused.set_paused(22, false));
+    assert!(paused.needs_update());
+    let mut bridged = restored([1, 1, 0, 3, 3, 2], 5, NORMAL | WAIT_BRIDGE);
+    bridged.resume_restored();
+    // No clip of this session can end the wait: only the answer does.
+    assert!(!bridged.needs_update());
+    assert_eq!(step(&mut bridged, &mut out), []);
+    assert!(bridged.resume_bridge(22));
+    let mut absent = restored([0; 6], 0, NORMAL);
+    absent.resume_restored();
+    assert!(!absent.needs_update());
+    // Only the load does this, however often it is asked for.
+    let mut idle = restored([3, 3, 0, 0, 3, 0], 0, NORMAL);
+    idle.resume_restored();
+    step(&mut idle, &mut out);
+    idle.resume_restored();
+    assert!(!idle.needs_update());
+}

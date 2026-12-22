@@ -1123,10 +1123,11 @@ impl SavedDriver {
                 if let Some(&request) = p.queue.front() {
                     self.start(actor, p, request, out);
                     p.queue.pop_front();
-                } else if p.loop_state == 0 {
-                    self.emit(&mut out.events, 11, self.actor_id(actor));
-                    self.emit(&mut out.events, 11, p.current);
                 }
+            }
+            if p.destination.is_none() && p.loop_state == 0 {
+                self.emit(&mut out.events, 11, self.actor_id(actor));
+                self.emit(&mut out.events, 11, p.current);
             }
             return Ok(());
         }
@@ -1307,10 +1308,6 @@ impl SavedDriver {
     ) {
         p.playing = false;
         self.report_clip(actor, p.current, graph, out);
-        if p.destination.is_none() && p.loop_state == 0 && p.pending == 0 {
-            self.emit(&mut out.events, 11, self.actor_id(actor));
-            self.emit(&mut out.events, 11, p.current);
-        }
     }
 
     /// Reports the end of a clip whose actor already waits for a bridge. The

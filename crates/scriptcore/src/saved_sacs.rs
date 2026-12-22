@@ -119,6 +119,8 @@ pub(crate) struct SavedDriver {
     random_history: BTreeMap<(u32, u32), request::RecentBranches>,
     /// An actor came to rest in a looping state during the last update.
     loop_settled: bool,
+    /// Loaded from a save and not set in motion yet.
+    restored: bool,
     event_queue: Option<Arc<SavedEventQueue>>,
     filters: Vec<EventFilter>,
     /// Clips that may still play for roles that were reset or vacated.
@@ -186,6 +188,7 @@ impl SavedDriver {
             text_parameters,
             random_history: BTreeMap::new(),
             loop_settled: false,
+            restored: true,
             event_queue: None,
             left_clips: Vec::new(),
             filters: Vec::new(),
@@ -233,6 +236,7 @@ impl SavedDriver {
             text_parameters: BTreeMap::new(),
             random_history: BTreeMap::new(),
             loop_settled: false,
+            restored: false,
             event_queue: None,
             left_clips: Vec::new(),
             filters: Vec::new(),

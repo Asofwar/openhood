@@ -323,6 +323,100 @@ fn a_role_an_older_build_saved_in_its_bridge_wait_goes_on_once_loaded() -> Resul
     Ok(())
 }
 
+/// Puts `drivers` in place of the saved objects. The host lists them all.
+fn restore(drivers: Vec<SavedDriver>) {
+    close(acquire_on_host());
+    active(|reader| {
+        reader
+            .sacs_drivers
+            .insert(HOST, (0..).take(drivers.len()).collect());
+        reader.saved_payload_count = drivers.len();
+        reader.payloads = drivers
+            .into_iter()
+            .map(|driver| Some(SavedPayload::Driver(Box::new(driver))))
+            .collect();
+    });
+}
+
+#[test]
+fn a_load_schedules_a_restored_driver_that_nobody_asks_for_anything() -> Result<()> {
+    world!(world);
+    restore(vec![saved_on_the_way(LEAVE)?]);
+    let [first, second] = [0; 2].map(|n| reader::load_object(world.handle(), n));
+    assert!(!reader::has_pending_sacs());
+    sacs::resume_saved_sacs();
+    // One update for the driver, however many handles name it.
+    assert_eq!(sacs::update_sacs(), 1);
+    assert_eq!(playing(), clip(2).instance);
+    next_frame();
+    assert_eq!(playing(), clip(3).instance);
+    next_frame();
+    assert!(!reader::has_pending_sacs());
+    // The load is over: a later frame starts nothing again.
+    sacs::resume_saved_sacs();
+    assert!(!reader::has_pending_sacs());
+    assert!(driver_lives(first) && driver_lives(second));
+    Ok(())
+}
+
+#[test]
+fn a_load_schedules_a_restored_driver_that_only_its_host_holds() -> Result<()> {
+    world!(_world);
+    restore(vec![saved_on_the_way(LEAVE)?]);
+    sacs::resume_saved_sacs();
+    sacs::update_sacs();
+    assert_eq!(playing(), clip(2).instance);
+    next_frame();
+    assert_eq!(playing(), clip(3).instance);
+    // Then it is dropped like a driver whose handle a script has closed.
+    next_frame();
+    active(|reader| {
+        assert!(reader.object_handles.is_empty());
+        assert!(reader.closed_drivers.is_empty());
+    });
+    Ok(())
+}
+
+#[test]
+fn a_restored_bridge_wait_ends_with_the_answer_of_its_restored_source() -> Result<()> {
+    use oh_formats::save_native::sacs::DriverOperation;
+    world!(_world);
+    let edited = |edit: &dyn Fn(&mut Driver)| -> Result<SavedDriver> {
+        let mut saved = saved_on_the_way(LEAVE)?.persisted(|_| None).unwrap();
+        edit(&mut saved);
+        SavedDriver::new(saved, graph_with_exit())
+    };
+    let waiting = edited(&|saved| {
+        saved.actors[0].flags = LEAVE | WAIT_BRIDGE;
+        saved.actors[0].control = 5;
+    })?;
+    let source = edited(&|saved| {
+        saved.actors[0].operations = vec![DriverOperation {
+            state: 3,
+            value: SOURCE,
+            driver: 0,
+        }];
+    })?;
+    restore(vec![waiting, source]);
+    let current = |ordinal: usize| {
+        active(|reader| {
+            let Some(Some(SavedPayload::Driver(driver))) = reader.payloads.get(ordinal) else {
+                unreachable!()
+            };
+            driver.persisted(|_| Some(0)).unwrap().actors[0].states[0]
+        })
+    };
+    sacs::resume_saved_sacs();
+    sacs::update_sacs();
+    // The source is on its way, the other one stands and waits.
+    assert_eq!((current(0), current(1)), (1, 2));
+    next_frame();
+    assert_eq!((current(0), current(1)), (1, 3));
+    next_frame();
+    assert_eq!(current(0), 2);
+    Ok(())
+}
+
 #[test]
 fn a_restored_driver_goes_on_after_its_last_handle_is_closed() -> Result<()> {
     world!(world);

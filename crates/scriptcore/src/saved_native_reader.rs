@@ -424,6 +424,9 @@ pub(crate) struct Reader {
     #[cfg(any(native_stubs, test))]
     runtime_graphs: HashMap<Tgi, Arc<GraphDefinitions>>,
     pending_sacs_entries: Vec<u32>,
+    /// The saved SACS drivers have been put in the first update.
+    #[cfg(native_stubs)]
+    saved_sacs_resumed: bool,
     sacs_random: crate::route_search::scoring::NativeRandom,
     resolved: BTreeMap<u32, usize>,
     unimplemented: BTreeMap<&'static str, usize>,
@@ -973,6 +976,8 @@ impl SavedNativeReader {
             #[cfg(native_stubs)]
             sacs_drivers: HashMap::new(),
             pending_sacs_entries: Vec::new(),
+            #[cfg(native_stubs)]
+            saved_sacs_resumed: false,
             sacs_random: sacs::random_stream(),
             resolved: BTreeMap::new(),
             unimplemented: BTreeMap::new(),
@@ -1873,6 +1878,8 @@ pub(super) fn with_driver<R>(handle: u32, action: impl FnOnce(&mut SavedDriver) 
 
 #[cfg(native_stubs)]
 pub(crate) use sacs::long_wait::check as long_sacs_waits;
+#[cfg(native_stubs)]
+pub(crate) use sacs::resume_saved_sacs;
 pub(crate) use sacs::{enter_sacs_state, update_sacs};
 
 /// A driver acquired at runtime or restored from the save.

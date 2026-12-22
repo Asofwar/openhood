@@ -31,22 +31,29 @@ impl Playback {
 }
 
 impl SavedDriver {
-    /// Sets restored actors in motion that no request has touched yet.
-    /// Otherwise they would wait for a call that can no longer come.
+    /// Sets every restored actor that stands in a state in motion, once
+    /// after a load. The original marks them all: one goes on to its
+    /// target, one takes the next round of its loop, the rest say that they
+    /// are idle. Without this an actor would wait for a call that may never
+    /// come.
     pub(crate) fn resume_restored(&mut self) {
-        let DriverSource::Saved(saved) = &self.source else {
+        if !std::mem::take(&mut self.restored) {
             return;
-        };
-        let names: Vec<_> = saved.actors.iter().map(|actor| actor.name).collect();
-        for name in names {
-            if self.actors.contains_key(&name) {
+        }
+        for name in self.walkers.clone() {
+            if !self.stands(name) {
                 continue;
             }
-            let mut playback = self.playback(name);
-            if let Some(request) = playback.destination {
-                playback.dirty = playback.control != 6 && request.flags & WAIT_BRIDGE == 0;
-                self.actors.insert(name, playback);
+            let mut playback = self.take_playback(name);
+            if playback.waits_for_bridge() {
+                // The save holds no clip that could end this wait. The
+                // original does not follow the saved clips either, so only
+                // the answer moves the actor on.
+                self.trace_wait("SACS_BRIDGE_WAIT", name, &playback);
+            } else {
+                playback.dirty |= playback.control != 6;
             }
+            self.actors.insert(name, playback);
         }
     }
 
