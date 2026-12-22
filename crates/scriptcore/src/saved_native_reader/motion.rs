@@ -170,7 +170,7 @@ pub(super) fn shape_bases(reader: &Reader, guid: u64) -> Vec<(u64, NativeWorldPo
         .filter(|&(id, _)| {
             routing.has_owner(id) || routing.owner_removed(id) || builds_shape(reader, id)
         })
-        .filter_map(|(id, _)| Some((id, reader.world.world_pose(id)?)))
+        .filter_map(|(id, _)| Some((id, reader.world.transform_pose(id)?)))
         .collect()
 }
 
@@ -186,7 +186,7 @@ pub(super) fn remember_shape_poses(reader: &mut Reader, guid: u64) {
         if !reader.shape_poses.contains_key(&id)
             && (routing.has_lot_shape(id) || routing.blockers.exterior_info(id).is_some())
         {
-            if let Some(pose) = reader.world.world_pose(id) {
+            if let Some(pose) = reader.world.transform_pose(id) {
                 reader.shape_poses.insert(id, ShapePose::at(pose));
             }
         }
@@ -238,7 +238,7 @@ pub(super) fn place_shapes(reader: &mut Reader, guid: u64, anywhere: bool) {
         super::footprints::load_saved(reader, guid);
     }
     let on_carrier = super::footprints::on_carrier(reader, guid);
-    let after = reader.world.world_pose(guid);
+    let after = reader.world.transform_pose(guid);
     let (lot, level) = standing_place(reader, guid);
     let Some(routing) = reader
         .routing
@@ -381,7 +381,7 @@ pub(super) fn place_shapes(reader: &mut Reader, guid: u64, anywhere: bool) {
 /// does after every change of it, where its saved shapes do not tell them.
 #[cfg(native_stubs)]
 fn build_anew(reader: &mut Reader, guid: u64, lot: Option<u64>, level: Option<i32>) {
-    let after = reader.world.world_pose(guid);
+    let after = reader.world.transform_pose(guid);
     // Outside every lot the caller registers a world footprint.
     if let (Some(0), Some(routing)) = (lot, reader.routing.as_mut()) {
         if routing.clear_lot_shapes(guid).is_ok() {
@@ -456,7 +456,7 @@ pub(super) fn standing_place(reader: &Reader, guid: u64) -> (Option<u64>, Option
     match reader.locations.get(&root) {
         Some(placed) => (Some(placed.lot), Some(placed.level)),
         None => {
-            let position = reader.world.world_pose(root).map(|pose| pose.position);
+            let position = reader.world.transform_pose(root).map(|pose| pose.position);
             let group = position.and_then(|position| {
                 manager_for_position(
                     global,
@@ -565,7 +565,7 @@ pub(super) fn place_created(reader: &mut Reader, guid: u64) {
     }
     footprints::load_saved(reader, guid);
     footprints::load_created(reader, guid);
-    let after = reader.world.world_pose(guid);
+    let after = reader.world.transform_pose(guid);
     let (lot, level) = standing_place(reader, guid);
     // The original registers a footprint without a level on level 0.
     let level = level.map(|level| if level == i32::MAX { 0 } else { level });
@@ -811,7 +811,7 @@ pub(super) fn lag_bases(reader: &Reader, guid: u64) -> Vec<(u64, [f32; 3])> {
     }
     subtree_insertions(reader, guid)
         .into_iter()
-        .filter_map(|(id, _)| Some((id, reader.world.world_pose(id)?.position)))
+        .filter_map(|(id, _)| Some((id, reader.world.transform_pose(id)?.position)))
         .collect()
 }
 
@@ -827,7 +827,7 @@ pub(super) fn trace_footprint_lag(reader: &mut Reader, bases: Vec<(u64, [f32; 3]
         {
             continue;
         }
-        let Some(pose) = reader.world.world_pose(id) else {
+        let Some(pose) = reader.world.transform_pose(id) else {
             continue;
         };
         let registered = reader.shape_poses.get(&id).map(|p| p.registered.position);
@@ -961,7 +961,7 @@ pub(super) fn set_position(
     let changed = current.position != requested;
     let dynamic = reader.dynamic.contains_key(&guid);
     let before = subtree_insertions(reader, guid);
-    let pose = reader.world.world_pose(guid);
+    let pose = reader.world.transform_pose(guid);
     let bases = child_bases(reader, guid);
     let mut updates = Vec::new();
 
@@ -1217,7 +1217,7 @@ pub(super) fn refresh_rooms(reader: &mut Reader, lot: u64) -> anyhow::Result<()>
         updates.push(Placement {
             guid,
             handle,
-            pose: reader.world.world_pose(guid),
+            pose: reader.world.transform_pose(guid),
             group: object.group,
             location,
             placed: Some(SavedPlacedLocation {
@@ -1299,7 +1299,7 @@ fn collect_children(
         updates.push(Placement {
             guid,
             handle,
-            pose: reader.world.world_pose(guid),
+            pose: reader.world.transform_pose(guid),
             group: manager,
             location,
             placed,

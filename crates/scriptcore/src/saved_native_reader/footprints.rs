@@ -170,7 +170,7 @@ fn register(reader: &mut super::Reader, guid: u64, enabled: bool, anywhere: bool
     if enabled {
         // A hidden footprint returns where its object stands now.
         super::motion::place_shapes(reader, guid, anywhere);
-    } else if let Some(pose) = reader.world.world_pose(guid).filter(|_| shaped) {
+    } else if let Some(pose) = reader.world.transform_pose(guid).filter(|_| shaped) {
         reader
             .shape_poses
             .entry(guid)
@@ -226,7 +226,7 @@ pub(crate) fn hidden_with_world(guid: u64, flags: u32) {
             let object = reader.world.get(reader.world.handle_for_guid(guid)?)?;
             let sim = object.spatial.sim;
             let (selector, _) = catalog_shape(object);
-            let pose = reader.world.world_pose(guid)?;
+            let pose = reader.world.transform_pose(guid)?;
             let polygons = exterior_polygons(state, pose, frames(reader, guid));
             let nav = reader.routing.as_mut()?;
             if nav.owner_removed(guid) {
@@ -508,7 +508,7 @@ fn with_loaded<R>(
             copies,
             exterior,
             routing: reader.routing.as_mut(),
-            pose: reader.world.world_pose(guid),
+            pose: reader.world.transform_pose(guid),
             shape_pose: reader.shape_poses.get_mut(&guid),
             created,
             revision: &mut reader.query_revision,

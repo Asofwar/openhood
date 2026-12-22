@@ -52,7 +52,7 @@ pub(in crate::saved_native_reader) fn register(reader: &mut Reader) -> Vec<u64> 
         reader
             .footprints
             .insert(guid, ObjectFootprint::Loaded(state));
-        let pose = reader.world.world_pose(guid);
+        let pose = reader.world.transform_pose(guid);
         if let Some(pose) = pose {
             let poses = motion::ShapePose::at(pose);
             reader.shape_poses.entry(guid).or_insert(poses);
@@ -168,7 +168,7 @@ fn fit(
     shapes: &[(&LotPlacement, &ObjectShape)],
     state: &FootprintState,
 ) -> bool {
-    let (Some(pose), Some(routing)) = (reader.world.world_pose(guid), reader.routing.as_ref())
+    let (Some(pose), Some(routing)) = (reader.world.transform_pose(guid), reader.routing.as_ref())
     else {
         return false;
     };

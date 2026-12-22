@@ -125,7 +125,7 @@ fn apply(reader: &mut Reader, guid: u64, edit: Edit) -> Option<()> {
     let before = subtree_insertions(reader, guid);
     let bases = super::child_bases(reader, guid);
     let world = &mut reader.world;
-    let pose = world.world_pose(guid);
+    let pose = world.transform_pose(guid);
     if changed {
         world.write_edit_pose(guid, local)?
     }
