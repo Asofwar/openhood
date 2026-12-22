@@ -657,7 +657,10 @@ pub fn open_lot_until(
         stop,
     )?;
     match fading {
-        Ok(fading) => lot.objects.set_tree_fading(fading),
+        Ok(fading) => {
+            let quality = TerrainLod::from_user_dir().tree_quality();
+            lot.objects.set_tree_fading(fading.with_quality(quality));
+        }
         Err(error) => issues.push(format!("Tree fading near the camera: {error:#}")),
     }
     lot.structure_issues.extend(issues);

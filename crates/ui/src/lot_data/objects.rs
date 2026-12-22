@@ -262,8 +262,13 @@ pub struct ObjectInstance {
     placement_index: usize,
     /// Below one for a tree that fades near the camera; zero leaves only its shadow.
     opacity: f32,
+    /// A tree that is about to disappear lets clicks through.
+    clickable: bool,
     distance: f32,
 }
+
+/// Placement index of a visible instance that lets clicks through.
+pub(super) const UNCLICKABLE: usize = usize::MAX;
 
 /// Objects with identical geometry detail and material bindings.
 pub struct ObjectGroup {
@@ -783,7 +788,7 @@ impl LotObjects {
         self.tree_fading = fading;
     }
 
-    /// ID, category, position and box width along X of every loaded tree.
+    /// ID, category, position and box width along world X of every loaded tree.
     #[cfg(test)]
     pub(super) fn trees(&self) -> Vec<(u32, oh_formats::speedtree::PlantType, Vec3, f32)> {
         let tree = |placement: &Placement| {
@@ -791,13 +796,11 @@ impl LotObjects {
                 return None;
             };
             let atlas = model.lods[0].vertical_billboard.as_ref()?;
-            let [min, max] =
-                atlas.culling_bounds(placement.position, placement.yaw, placement.scale);
             Some((
                 placement.id,
                 atlas.plant_type,
                 placement.position,
-                max[0] - min[0],
+                atlas.width(placement.yaw + self.world_heading, placement.scale),
             ))
         };
         self.placements.iter().filter_map(tree).collect()
@@ -1045,7 +1048,7 @@ impl LotObjects {
                     [lod] => lod.vertical_billboard.as_ref(),
                     _ => None,
                 };
-                let mut opacity = 1.;
+                let (mut opacity, mut clickable) = (1., true);
                 let volume = match atlas {
                     Some(atlas) => {
                         let bounds = atlas.culling_bounds(
@@ -1058,12 +1061,13 @@ impl LotObjects {
                             atlas.plant_type,
                             eye,
                             placement.position,
-                            bounds,
+                            atlas.width(placement.yaw + self.world_heading, placement.scale),
                         );
                         if let Some((elapsed, by_distance)) = assets.fade.zip(by_distance) {
                             let current = tree_opacity.remove(&placement.id).unwrap_or(1.);
                             let step = self.tree_fading.step(current, by_distance, elapsed);
                             opacity = step.opacity;
+                            clickable = step.clickable;
                             frame.trees_fading |= step.moving;
                             if opacity < 1. {
                                 tree_opacity.insert(placement.id, opacity);
@@ -1141,6 +1145,7 @@ impl LotObjects {
                             transform,
                             placement_index,
                             opacity,
+                            clickable,
                             distance,
                         },
                     );
@@ -1169,6 +1174,7 @@ impl LotObjects {
                             transform: placement.transform,
                             placement_index,
                             opacity: 1.,
+                            clickable: true,
                             distance: eye.distance(placement.position),
                         },
                     );

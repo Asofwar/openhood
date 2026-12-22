@@ -36,6 +36,12 @@ impl VerticalBillboard {
         [(center - half).to_array(), (center + half).to_array()]
     }
 
+    /// Width of the box along the X axis that `yaw` is measured from.
+    pub(crate) fn width(&self, yaw: f32, scale: f32) -> f32 {
+        let [min, max] = self.culling_bounds(Vec3::ZERO, yaw, scale);
+        max[0] - min[0]
+    }
+
     pub(crate) fn instance(
         &self,
         transform: Instance,
@@ -165,6 +171,12 @@ mod tests {
             billboard.culling_bounds(Vec3::new(10., 20., 30.), std::f32::consts::FRAC_PI_2, 2.);
         assert!(Vec3::from_array(lower).abs_diff_eq(Vec3::new(16., 18., 22.), 1e-5));
         assert!(Vec3::from_array(upper).abs_diff_eq(Vec3::new(26., 30., 34.), 1e-5));
+        for (yaw, width) in [
+            (0., 12.),
+            (std::f32::consts::FRAC_PI_4, 22. * 0.5_f32.sqrt()),
+        ] {
+            assert!((billboard.width(yaw, 2.) - width).abs() < 1e-4);
+        }
     }
 
     #[test]
