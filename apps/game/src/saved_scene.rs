@@ -24,7 +24,10 @@ use oh_scriptcore::{
     },
     lot_terrain::{CopyLotTerrainV1, COPY_LOT_TERRAIN_SYMBOL_V1},
     lot_weather::{VisitLotWeatherV1, VISIT_LOT_WEATHER_V1},
-    photo_frame::{SetPhotoProducerV1, SET_PHOTO_PRODUCER_V1},
+    photo_frame::{
+        PhotosWithoutPictureV1, SetPhotoProducerV2, PHOTOS_WITHOUT_PICTURE_V1,
+        SET_PHOTO_PRODUCER_V2,
+    },
     saved_camera::{
         GetSavedCameraV4, GetWallCutawayFocusV1, SavedCameraProjection, SavedCameraView,
         GET_SAVED_CAMERA_SYMBOL_V4, GET_WALL_CUTAWAY_FOCUS_SYMBOL_V1,
@@ -369,7 +372,7 @@ static REQUESTS: Mutex<Option<SceneRequests>> = Mutex::new(None);
 pub(super) struct SavedSceneBinding {
     _lot_thumbnails: lot_thumbnail::Registration,
     setter: SetFrameProducer,
-    set_photo: SetPhotoProducerV1,
+    set_photo: SetPhotoProducerV2,
     set_tcc: oh_scriptcore::sim_frame::SetCasTexturesV1,
     set_portrait: oh_scriptcore::thumbnail_frame::SetPortraitProducerV1,
     set_group_portrait: oh_scriptcore::thumbnail_frame::SetGroupPortraitProducerV1,
@@ -410,6 +413,18 @@ impl SavedSceneBinding {
         Ok(window)
     }
 
+    /// Memories that got no picture: their Sims were hidden or left the lot, or
+    /// OpenHood had no model of a visible subject.
+    pub(super) fn photos_without_picture(&self) -> Result<[u64; 2]> {
+        // SAFETY: the versioned export takes a selector and returns a count.
+        let count = unsafe {
+            self.library
+                .get::<PhotosWithoutPictureV1>(PHOTOS_WITHOUT_PICTURE_V1)
+        }
+        .context("find the count of memories without a picture")?;
+        Ok([count(0), count(1)])
+    }
+
     pub(super) fn attach(library: &Path, game: &Path, save: &Path) -> Result<Self> {
         // SAFETY: `library` is the trusted OpenHood DLL already selected for Mono.
         let library = unsafe { libloading::Library::new(library) }
@@ -436,7 +451,7 @@ impl SavedSceneBinding {
             *unsafe { library.get::<LotSpatialReadiness>(b"oh_saved_lot_spatial_readiness") }
                 .context("find the saved lot spatial readiness export")?;
         // SAFETY: This registration function belongs to the same native library.
-        let set_photo = *unsafe { library.get::<SetPhotoProducerV1>(SET_PHOTO_PRODUCER_V1) }
+        let set_photo = *unsafe { library.get::<SetPhotoProducerV2>(SET_PHOTO_PRODUCER_V2) }
             .context("find the memory photo registration export")?;
         use oh_scriptcore::sim_frame::{SetCasTexturesV1, SET_CAS_TEXTURES_V1};
         // SAFETY: Shared registration ABI. The worker is joined before library unload.
@@ -768,6 +783,7 @@ impl SavedSceneWorker {
                 let mut portrait_filters=export_portrait::Filters::default();
                 let mut gallery = startup_thumbnails::Assets::default();
                 let mut waiting_photos = photo_queue::Waiting::default();
+                let mut kept_lot = photo_queue::Kept::default();
                 for message in incoming {
                     match message {
                         SceneRequest::Window(source, camera, set_display, reply) => {
@@ -783,6 +799,7 @@ impl SavedSceneWorker {
                         SceneRequest::LotThumbnail(frame, reply) => {
                             let result = catch_unwind(AssertUnwindSafe(|| {
                                 let selection = selections.get(&frame.lot).context("unknown thumbnail lot")?;
+                                ensure_residential(selection)?;
                                 thumbnail.render(saved_renderer(&mut renderer)?, &game, selection, live, frame)
                             })).unwrap_or_else(|_| Err(anyhow::anyhow!("lot thumbnail renderer panicked")));
                             let _ = reply.send(result);
@@ -790,15 +807,14 @@ impl SavedSceneWorker {
                         SceneRequest::CasTextures(request) => {
                             request.execute(saved_renderer(&mut renderer), &game, active_lot);
                         }
-                        SceneRequest::Photo(mut request, reply) => {
-                            let script = live.and_then(|sources| match sources.lot_focus() {
-                                Ok(focus) => focus.map(|focus| focus.active),
-                                Err(error) => {
-                                    let _ = writeln!(io::stderr().lock(), "Photo of the starting lot: {error:#}");
-                                    None
-                                }
-                            });
-                            request.lot = photo_queue::photo_lot(script, active_lot, |lot| selections.contains_key(&lot));
+                        SceneRequest::Photo(request, reply) => {
+                            if !selections.contains_key(&request.lot) {
+                                let _ = reply.send(Err(anyhow::anyhow!(
+                                    "the scripts' active lot {:016X} is not a lot of the saved world",
+                                    request.lot
+                                )));
+                                continue;
+                            }
                             // Without live frames no model can arrive later. Another
                             // lot is drawn for its photo with the next frame.
                             let ready = live.is_none()
@@ -863,14 +879,18 @@ impl SavedSceneWorker {
                             if let Some(sources) = live.filter(|_| request.lot_id == active_lot) {
                                 // Before the window's frame, which then leaves its own
                                 // particle view, mosaic and screen coverage as the last.
-                                for lot in waiting_photos.other_lots(active_lot) {
-                                    draw_photo_lot(
-                                        &mut renderer,
-                                        &mut waiting_photos,
-                                        &worker_details,
-                                        (&game, &selections[&lot], sources),
-                                    );
-                                }
+                                photo_queue::serve_other_lot(
+                                    &mut waiting_photos,
+                                    &mut kept_lot,
+                                    active_lot,
+                                    &mut PhotoLots {
+                                        renderer: &mut renderer,
+                                        details: &worker_details,
+                                        selections: &selections,
+                                        game: &game,
+                                        sources,
+                                    },
+                                );
                             }
                             let mut detail_request = None;
                             let result = (|| {
@@ -931,13 +951,10 @@ impl SavedSceneWorker {
                                 .ok()
                                 .and_then(|details| details.requested_revision(request.lot));
                             if current == Some(request.revision) {
-                                let result = draw_lot(
-                                    &mut renderer,
-                                    &game,
-                                    &selections[&request.lot],
-                                    request.revision,
-                                    None,
-                                );
+                                let selection = &selections[&request.lot];
+                                let result = ensure_residential(selection).and_then(|()| {
+                                    draw_lot(&mut renderer, &game, selection, request.revision, None)
+                                });
                                 complete_detail_frame(
                                     &worker_details,
                                     request,
@@ -979,7 +996,7 @@ impl SavedSceneWorker {
                             }
                         }
                         SceneRequest::Evict(lot) => {
-                            if let Some(Ok(renderer)) = &mut renderer {
+                            if let Some(Ok(renderer)) = renderer.as_mut().filter(|_| !kept_lot.holds(lot)) {
                                 renderer.lots.remove(&lot);
                             }
                         }
@@ -1107,6 +1124,30 @@ fn draw_lot(
     }
 }
 
+/// Opening a lot holds up the frames for seconds. Community lots may do that
+/// for a photo only, until detail loads off this thread.
+fn ensure_residential(selection: &SavedLotSelection) -> Result<()> {
+    let key = selection.key;
+    let package = oh_dbpf::Package::open(&selection.world)?;
+    let entry = package.entries().iter().find(|entry| entry.tgi == key);
+    let description = package.read(entry.context("missing saved lot description")?)?;
+    let class = oh_formats::lot::parse_description(&description)?.class;
+    ensure!(class == 0, "expected a residential lot ({key})");
+    Ok(())
+}
+
+/// Runs `draw` so that a panic in it costs no more than `forget` drops.
+fn draw_or_forget<S, R>(
+    scene: &mut S,
+    draw: impl FnOnce(&mut S) -> Result<R>,
+    forget: impl FnOnce(&mut S),
+) -> Result<R> {
+    catch_unwind(AssertUnwindSafe(|| draw(scene))).unwrap_or_else(|_| {
+        forget(scene);
+        Err(anyhow::anyhow!("the lot renderer panicked"))
+    })
+}
+
 /// Whether the opened renderer holds a model of any photo subject.
 fn has_photo_subject(
     renderer: &Option<std::result::Result<SavedSceneRenderer, String>>,
@@ -1114,6 +1155,16 @@ fn has_photo_subject(
     subjects: &[u64],
 ) -> bool {
     matches!(renderer, Some(Ok(renderer)) if renderer.has_photo_subject(lot, subjects))
+}
+
+fn absent_photo_subjects(
+    renderer: &Option<std::result::Result<SavedSceneRenderer, String>>,
+    request: &photo_queue::Request,
+) -> String {
+    match renderer {
+        Some(Ok(renderer)) => renderer.absent_photo_subjects(request.lot, &request.subjects),
+        _ => "no open renderer".to_owned(),
+    }
 }
 
 /// Answers photos that left the wait without a capture, naming why each
@@ -1124,55 +1175,68 @@ fn end_photo_waits(
     ended: photo_queue::WaitEnded,
 ) {
     for (request, reply) in photos {
-        let absent = match renderer {
-            Some(Ok(renderer)) => renderer.absent_photo_subjects(request.lot, &request.subjects),
-            _ => "no open renderer".to_owned(),
-        };
+        let absent = absent_photo_subjects(renderer, &request);
         let _ = reply.send(Err(anyhow::Error::new(ended).context(absent)));
     }
 }
 
-/// Draws a lot the window does not show for the photos waiting on it, and
-/// takes those that are ready. The lot leaves memory with its last photo
-/// unless the scripts asked for its detail.
-fn draw_photo_lot(
-    renderer: &mut Option<std::result::Result<SavedSceneRenderer, String>>,
-    waiting: &mut photo_queue::Waiting<Sender<Result<Vec<u8>>>>,
-    details: &Mutex<LotDetails>,
-    (game, selection, sources): (&Path, &SavedLotSelection, LiveSceneSources),
-) {
-    let lot = selection.key.instance;
-    let requested = details
-        .lock()
-        .ok()
-        .and_then(|details| details.requested_revision(lot));
-    let live = Some((sources, None));
-    match draw_lot(renderer, game, selection, requested.unwrap_or(0), live) {
-        Ok(frame) => {
-            let models = if frame.pending_nodes == 0 && frame.status.pending_resources == 0 {
+/// Lots drawn off screen for memory photos only.
+struct PhotoLots<'a> {
+    renderer: &'a mut Option<std::result::Result<SavedSceneRenderer, String>>,
+    details: &'a Mutex<LotDetails>,
+    selections: &'a BTreeMap<u64, SavedLotSelection>,
+    game: &'a Path,
+    sources: LiveSceneSources,
+}
+
+impl PhotoLots<'_> {
+    fn requested(&self, lot: u64) -> Option<u64> {
+        self.details.lock().ok()?.requested_revision(lot)
+    }
+}
+
+impl photo_queue::OtherLot for PhotoLots<'_> {
+    fn draw(&mut self, lot: u64) -> Result<photo_queue::Models> {
+        let selection = self.selections.get(&lot).context("unknown photo lot")?;
+        let revision = self.requested(lot).unwrap_or(0);
+        let renderer = saved_renderer(self.renderer)?;
+        // Unlike [`draw_lot`], a panic costs this lot and its photos only: the
+        // window's lot and the renderer do not depend on it.
+        let live = Some((self.sources, None));
+        let frame = draw_or_forget(
+            renderer,
+            |renderer| renderer.draw(self.game, selection, revision, live),
+            |renderer| drop(renderer.lots.remove(&lot)),
+        )?;
+        Ok(
+            if frame.pending_nodes == 0 && frame.status.pending_resources == 0 {
                 photo_queue::Models::Settled
             } else {
                 photo_queue::Models::Loading
-            };
-            let released = waiting.after_frame(lot, models, |subjects| {
-                has_photo_subject(renderer, lot, subjects)
-            });
-            for (request, reply) in released.capture {
-                let _ = reply.send(capture_photo(renderer, &request, Some(sources)));
-            }
-            end_photo_waits(renderer, released.expired, photo_queue::WaitEnded::Expired);
-        }
-        Err(error) => {
-            for (_, reply) in waiting.abandon_lot(lot) {
-                let _ = reply.send(Err(anyhow::anyhow!(
-                    "cannot draw photo lot {lot:016X}: {error:#}"
-                )));
-            }
-        }
+            },
+        )
     }
-    if requested.is_none() && !waiting.other_lots(0).contains(&lot) {
-        if let Some(Ok(renderer)) = renderer {
-            renderer.lots.remove(&lot);
+
+    fn has_subject(&self, lot: u64, subjects: &[u64]) -> bool {
+        has_photo_subject(self.renderer, lot, subjects)
+    }
+
+    fn capture(&mut self, request: &photo_queue::Request) -> Result<Vec<u8>> {
+        capture_photo(self.renderer, request, Some(self.sources))
+    }
+
+    fn absent(&self, request: &photo_queue::Request) -> String {
+        absent_photo_subjects(self.renderer, request)
+    }
+
+    fn close(&mut self, lot: u64) {
+        // The scripts evict a lot they asked for, unless its detail failed.
+        let failed = |details: &LotDetails| details.status(lot, 0) == Status::Failed;
+        let failed = self.details.lock().is_ok_and(|details| failed(&details));
+        if failed || self.requested(lot).is_none() {
+            if let Some(Ok(renderer)) = self.renderer {
+                renderer.lots.remove(&lot);
+            }
         }
     }
 }
@@ -1764,6 +1828,43 @@ static INSTALLED_SCENE_TEST: Mutex<()> = Mutex::new(());
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_panic_while_drawing_a_photo_lot_costs_that_lot_only() {
+        let mut lots = BTreeMap::from([(1, "window"), (5, "photo")]);
+        let forget = |lots: &mut BTreeMap<_, _>| lots.retain(|&lot, _| lot != 5);
+        let error = draw_or_forget(
+            &mut lots,
+            |_| -> Result<()> { panic!("broken lot") },
+            forget,
+        );
+        assert_eq!(error.unwrap_err().to_string(), "the lot renderer panicked");
+        assert_eq!(lots, BTreeMap::from([(1, "window")]));
+        lots.insert(5, "photo");
+        assert_eq!(
+            draw_or_forget(&mut lots, |lots| Ok(lots.len()), forget).unwrap(),
+            2
+        );
+        assert!(
+            draw_or_forget(&mut lots, |_| -> Result<()> { anyhow::bail!("x") }, forget).is_err()
+        );
+        assert_eq!(lots.len(), 2, "an ordinary error is the caller's to handle");
+    }
+
+    #[test]
+    #[ignore = "requires OPENHOOD_BOOT_SAVE"]
+    fn only_a_residential_lot_opens_for_detail() -> Result<()> {
+        let save = std::env::var_os("OPENHOOD_BOOT_SAVE").context("set OPENHOOD_BOOT_SAVE")?;
+        let home = SavedLotSelection::open(Path::new(&save))?;
+        ensure_residential(&home)?;
+        let refused = home.world_lots()?.into_iter().filter(|&key| {
+            let world = home.world.clone();
+            let refusal = ensure_residential(&SavedLotSelection { world, key });
+            refusal.is_err_and(|e| e.to_string().starts_with("expected a residential lot"))
+        });
+        assert!(refused.count() > 0);
+        Ok(())
+    }
 
     #[test]
     fn live_shadow_selection_is_cached_and_does_not_leak_into_other_frames() {

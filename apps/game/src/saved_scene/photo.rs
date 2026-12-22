@@ -126,7 +126,8 @@ fn subject(gpu: Gpu<'_>, lot: &OpenLot, sims: &sims::Scene, guid: u64) -> Result
 enum Absence {
     /// The renderer never drew the lot.
     Lot,
-    /// Neither an actor nor an object model of the lot. A lot id is always so.
+    /// Neither an actor nor an object model of the lot: hidden by the scripts,
+    /// not loaded, or a lot id. Only the script side can tell which.
     Model,
     /// The actor is loaded, but the last frame did not draw it on this lot.
     Hidden,
@@ -136,8 +137,8 @@ impl std::fmt::Display for Absence {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Lot => "the lot is not resident",
-            Self::Model => "no model on the lot",
-            Self::Hidden => "its actor is not drawn on the lot",
+            Self::Model => "nothing of it is drawn there",
+            Self::Hidden => "its actor is loaded but not drawn",
         })
     }
 }
@@ -286,8 +287,8 @@ mod tests {
         assert_eq!(
             absence_line(0x20, &[(7, Absence::Hidden), (0x20, Absence::Model)]),
             "photo on lot 0000000000000020 lacks \
-             0000000000000007 (its actor is not drawn on the lot), \
-             0000000000000020 (no model on the lot)"
+             0000000000000007 (its actor is loaded but not drawn), \
+             0000000000000020 (nothing of it is drawn there)"
         );
     }
 }

@@ -1,14 +1,34 @@
 //! One managed photo request owns both the wait and the result. The camera
 //! runs on the application's scene worker while other script tasks can run.
 
-use crate::photo_frame::{PhotoProducerV1, PHOTO_BYTES, PHOTO_WAIT_ABORTED, PHOTO_WAIT_EXPIRED};
+use crate::photo_frame::{PhotoProducerV2, PHOTO_BYTES, PHOTO_WAIT_ABORTED, PHOTO_WAIT_EXPIRED};
+use crate::saved_native_reader::photo;
 use anyhow::Result;
 use std::ffi::c_void;
-use std::sync::{OnceLock, RwLock};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    OnceLock, RwLock,
+};
 
 type ResultSink = extern "system" fn(*mut c_void, u64, u64, u32, u32) -> i32;
 static SINK: OnceLock<ResultSink> = OnceLock::new();
-static PRODUCER: RwLock<Option<PhotoProducerV1>> = RwLock::new(None);
+static PRODUCER: RwLock<Option<PhotoProducerV2>> = RwLock::new(None);
+
+static ABSENT_PHOTOS: AtomicU64 = AtomicU64::new(0);
+static MISSED_PHOTOS: AtomicU64 = AtomicU64::new(0);
+
+/// Memories without a picture: of subjects the scripts hid or
+/// that left the lot, or with `missed`
+/// of subjects whose model OpenHood failed to show.
+#[no_mangle]
+pub extern "system" fn oh_photos_without_picture_v1(missed: i32) -> u64 {
+    let count = if missed == 0 {
+        &ABSENT_PHOTOS
+    } else {
+        &MISSED_PHOTOS
+    };
+    count.load(Ordering::Relaxed)
+}
 
 /// The result sink boxes a ResourceKey on the waiting P/Invoke stack.
 pub(crate) fn deliver_key(callback: *mut c_void, caller: u64, key: oh_dbpf::Tgi) -> bool {
@@ -25,7 +45,7 @@ pub extern "system" fn oh_enable_photo_results_v1(sink: Option<ResultSink>) -> i
 
 /// Replace only a detached producer. Detach waits for any active readback.
 #[no_mangle]
-pub extern "system" fn oh_set_photo_producer_v1(producer: Option<PhotoProducerV1>) -> i32 {
+pub extern "system" fn oh_set_photo_producer_v2(producer: Option<PhotoProducerV2>) -> i32 {
     let Ok(mut active) = PRODUCER.write() else {
         return 0;
     };
@@ -39,10 +59,7 @@ pub extern "system" fn oh_set_photo_producer_v1(producer: Option<PhotoProducerV1
 /// The `PHOTO_FAIL` check and the error of a producer status other than 1.
 fn producer_refusal(status: i32) -> Refusal {
     let (check, error) = match status {
-        PHOTO_WAIT_EXPIRED => (
-            "wait_expired",
-            "no model of a photo subject arrived in time",
-        ),
+        PHOTO_WAIT_EXPIRED => (MISSED, "no model of a photo subject arrived in time"),
         PHOTO_WAIT_ABORTED => (
             "wait_aborted",
             "the scene stopped while a photo waited for a model",
@@ -55,7 +72,7 @@ fn producer_refusal(status: i32) -> Refusal {
 /// A refusing check and its error.
 type Refusal = (&'static str, anyhow::Error);
 
-fn render(style: u32, subjects: &[u64]) -> Result<Vec<u8>, Refusal> {
+fn render(style: u32, lot: u64, subjects: &[u64]) -> Result<Vec<u8>, Refusal> {
     let guard = PRODUCER
         .read()
         .map_err(|_| ("render", anyhow::anyhow!("poisoned photo producer")))?;
@@ -66,6 +83,7 @@ fn render(style: u32, subjects: &[u64]) -> Result<Vec<u8>, Refusal> {
     let status = unsafe {
         produce(
             style,
+            lot,
             subjects.as_ptr(),
             subjects.len(),
             image.as_mut_ptr(),
@@ -79,10 +97,42 @@ fn render(style: u32, subjects: &[u64]) -> Result<Vec<u8>, Refusal> {
 }
 
 /// The original answers an empty key when its photo was not taken, and the
-/// scripts then keep no picture. That is the answer for a subject that got no
-/// model in time; every other failed check is work OpenHood does not do.
+/// scripts then keep no picture. OpenHood gives that answer for subjects the
+/// scripts themselves hid or removed, or that left the lot meanwhile. Any other missing picture, such as a
+/// visible Sim whose model never came, is work OpenHood failed to do.
+const HIDDEN: &str = "hidden";
+const LEFT: &str = "left_lot";
+
+/// No model of a visible subject came. The scripts go on without a picture,
+/// so this refusal has its own count and does not end an ordinary session as
+/// an unsupported native call does. It still invalidates a P01 measurement.
+const MISSED: &str = "wait_expired";
+
 fn is_refusal(check: &str) -> bool {
-    check != "wait_expired"
+    !matches!(check, HIDDEN | LEFT)
+}
+
+/// The count of an outcome that is not an unsupported native call.
+fn own_count(check: &str) -> Option<&'static AtomicU64> {
+    match check {
+        HIDDEN | LEFT => Some(&ABSENT_PHOTOS),
+        MISSED => Some(&MISSED_PHOTOS),
+        _ => None,
+    }
+}
+
+/// Names the state of every subject the scene found no model of in time.
+fn explain((check, error): Refusal, lot: u64, subjects: &[photo::Subject]) -> Refusal {
+    if check != MISSED {
+        return (check, error);
+    }
+    let (cause, states) = photo::absent_subjects(lot, subjects);
+    let check = match cause {
+        photo::Cause::Ours => MISSED,
+        photo::Cause::Hidden => HIDDEN,
+        photo::Cause::Left => LEFT,
+    };
+    (check, error.context(states))
 }
 
 /// One `PHOTO_FAIL` line, or `PHOTO_NONE` where the scripts get the original's
@@ -118,8 +168,11 @@ pub(crate) fn request(style: u32, subjects: Option<Option<Vec<u64>>>, callback: 
             "{}",
             photo_fail_line(check, style, subjects.as_deref(), detail)
         );
-        if is_refusal(check) {
-            record_unimplemented(IMPORT);
+        match own_count(check) {
+            Some(count) => {
+                count.fetch_add(1, Ordering::Relaxed);
+            }
+            None => record_unimplemented(IMPORT),
         }
     };
     let Some(ids) = subjects.as_deref() else {
@@ -134,12 +187,16 @@ pub(crate) fn request(style: u32, subjects: Option<Option<Vec<u64>>>, callback: 
     if caller == 0 {
         return refuse("no_task", "");
     }
+    // The camera scripts may change the active lot while this task waits.
+    let lot = crate::display_levels::active_notification().unwrap_or(0);
+    let asked = photo::asked(lot, ids);
     // A cancelled task does not own a result. In particular, it must not
     // create a new resource after the corresponding world was detached.
-    let Some(photo) = crate::tasks::external(|| render(style, ids)) else {
+    let Some(picture) = crate::tasks::external(|| render(style, lot, ids)) else {
         return;
     };
-    let result = photo
+    let result = picture
+        .map_err(|refusal| explain(refusal, lot, &asked))
         .and_then(|image| crate::photo_resource::store(&image).map_err(|error| ("store", error)));
     let (instance, type_id, group) = match &result {
         Ok(key) => (key.instance, key.type_id, key.group),
@@ -160,12 +217,13 @@ mod tests {
 
     unsafe extern "system" fn image(
         style: u32,
+        lot: u64,
         subjects: *const u64,
         count: usize,
         out: *mut u8,
         size: usize,
     ) -> i32 {
-        if style != 0 || count != 3 || size != PHOTO_BYTES {
+        if style != 0 || lot != 5 || count != 3 || size != PHOTO_BYTES {
             return 0;
         }
         // SAFETY: render() lends this slice and an independent output buffer.
@@ -196,17 +254,37 @@ mod tests {
     }
 
     #[test]
-    fn a_subject_that_never_got_a_model_gives_no_picture_and_no_refusal() {
-        assert!(!is_refusal(producer_refusal(PHOTO_WAIT_EXPIRED).0));
-        for status in [PHOTO_WAIT_ABORTED, 0, -7] {
-            assert!(is_refusal(producer_refusal(status).0));
+    fn only_a_hidden_subject_gives_no_picture_without_a_refusal() {
+        assert!(!is_refusal(HIDDEN) && !is_refusal(LEFT));
+        for check in ["wait_expired", "wait_aborted", "render", "store", "deliver"] {
+            assert!(is_refusal(check), "{check}");
         }
-        assert!(is_refusal("store") && is_refusal("deliver") && is_refusal("no_task"));
         assert_eq!(
-            photo_fail_line("wait_expired", 0, Some(&[6]), ""),
-            "PHOTO_NONE entry=World_CapturePhoto check=wait_expired style=0 \
+            photo_fail_line(HIDDEN, 0, Some(&[6]), ""),
+            "PHOTO_NONE entry=World_CapturePhoto check=hidden style=0 \
              subjects=[0000000000000006]"
         );
+        assert!(std::ptr::eq(own_count(HIDDEN).unwrap(), &ABSENT_PHOTOS));
+        assert!(std::ptr::eq(own_count(LEFT).unwrap(), &ABSENT_PHOTOS));
+        assert!(std::ptr::eq(own_count(MISSED).unwrap(), &MISSED_PHOTOS));
+        for check in ["wait_aborted", "render", "store", "deliver"] {
+            assert!(own_count(check).is_none(), "{check}");
+        }
+        // Without a world nothing proves that the scripts hid the subject.
+        let _world = crate::saved_native_reader::TEST_WORLD.lock().unwrap();
+        let (check, _) = explain(
+            producer_refusal(PHOTO_WAIT_EXPIRED),
+            5,
+            &photo::asked(5, &[6]),
+        );
+        assert_eq!(check, "wait_expired");
+        let (check, error) = explain(
+            producer_refusal(PHOTO_WAIT_ABORTED),
+            5,
+            &photo::asked(5, &[6]),
+        );
+        assert_eq!(check, "wait_aborted");
+        assert!(!format!("{error:#}").contains("0000000000000006"));
     }
 
     #[test]
@@ -221,14 +299,14 @@ mod tests {
     #[test]
     fn producer_honors_order_and_cannot_outlive_the_scene() {
         let _world = crate::saved_native_reader::TEST_WORLD.lock().unwrap();
-        assert!(render(0, &[]).is_err());
-        assert_eq!(oh_set_photo_producer_v1(Some(image)), 1);
-        assert_eq!(oh_set_photo_producer_v1(Some(image)), 0);
+        assert!(render(0, 5, &[]).is_err());
+        assert_eq!(oh_set_photo_producer_v2(Some(image)), 1);
+        assert_eq!(oh_set_photo_producer_v2(Some(image)), 0);
         let ids = [u64::MAX, 6, u64::MAX];
-        assert_eq!(render(0, &ids).unwrap(), vec![42; PHOTO_BYTES]);
-        assert!(render(1, &ids).is_err());
-        assert!(render(0, &ids[..2]).is_err());
-        assert_eq!(oh_set_photo_producer_v1(None), 1);
-        assert!(render(0, &ids).is_err());
+        assert_eq!(render(0, 5, &ids).unwrap(), vec![42; PHOTO_BYTES]);
+        assert!(render(1, 5, &ids).is_err());
+        assert!(render(0, 5, &ids[..2]).is_err());
+        assert_eq!(oh_set_photo_producer_v2(None), 1);
+        assert!(render(0, 5, &ids).is_err());
     }
 }

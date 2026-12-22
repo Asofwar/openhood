@@ -104,8 +104,8 @@ fn a_photo_frames_a_posed_offscreen_actor_without_advancing_the_live_view() -> R
     assert!(renderer.has_photo_subject(5, &[guid + 1, guid]));
     let (_, lot, _) = renderer.lots.get_mut(&5).context("photo lot")?;
     lot.set_actor_visible(7, false);
-    assert!(absent(&renderer, 5, guid).contains("not drawn"));
-    assert!(absent(&renderer, 5, guid + 1).contains("no model"));
+    assert!(absent(&renderer, 5, guid).contains("loaded but not drawn"));
+    assert!(absent(&renderer, 5, guid + 1).contains("nothing of it"));
     assert!(absent(&renderer, 6, guid).contains("not resident"));
     Ok(())
 }

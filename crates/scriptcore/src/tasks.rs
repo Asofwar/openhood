@@ -845,6 +845,7 @@ mod tests {
         const ID: u64 = 0x1_0000_0007;
         unsafe extern "system" fn renderer(
             style: u32,
+            _lot: u64,
             list: *const u64,
             count: usize,
             rgba: *mut u8,
@@ -889,7 +890,7 @@ mod tests {
         let _world = crate::saved_native_reader::TEST_WORLD.lock().unwrap();
         let package = Package::from_bytes(PackageWriter::new().finish()?)?;
         let mount = save_resource_scope::mount_saved_world(Arc::new(package), None, None)?;
-        assert_eq!(photo_capture::oh_set_photo_producer_v1(Some(renderer)), 1);
+        assert_eq!(photo_capture::oh_set_photo_producer_v2(Some(renderer)), 1);
         assert_eq!(photo_capture::oh_enable_photo_results_v1(Some(receive)), 1);
         let runtime = TaskRuntime::new(0);
         let worker = runtime.register(ID).unwrap();
@@ -919,7 +920,7 @@ mod tests {
             thread::yield_now();
         }
         let key = join.join().unwrap().expect("photo delivered");
-        assert_eq!(photo_capture::oh_set_photo_producer_v1(None), 1);
+        assert_eq!(photo_capture::oh_set_photo_producer_v2(None), 1);
         assert!(crate::photo_resource::is_photo(&key));
         drop(mount);
         assert!(!save_resource_scope::contains(&key));

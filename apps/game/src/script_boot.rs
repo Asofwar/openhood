@@ -55,6 +55,12 @@ struct SavedProfileWindow {
     /// `OPENHOOD_LIVE_NO_DIALOGS` was on: opportunities, invitations and
     /// questions were declined without a player.
     dialogs_off: bool,
+    /// Memories whose Sims the scripts kept hidden, so they got no picture.
+    photos_without_picture: u64,
+    /// Memories without a picture because OpenHood had no model of a subject.
+    photos_missed: u64,
+    /// Why the measurement does not count. The file is written all the same.
+    invalid: Option<String>,
     before_workload: Option<ProcessMemory>,
     after_workload: Option<ProcessMemory>,
 }
@@ -267,25 +273,23 @@ fn run_saved_session(
     let finish = driver_count(host, "FinishSavedProfile", &[]);
     let profile = mono.map(|_| host.finish_profile()).transpose();
     let elapsed_ticks = workload?;
-    let window = SavedProfileWindow {
+    let [photos_without_picture, photos_missed] = scene.photos_without_picture()?;
+    let mut window = SavedProfileWindow {
         target_ticks,
         elapsed_ticks,
         frames: frames?,
         task_dispatches: finish?,
         elapsed_wall_ns,
         dialogs_off: dialogs_off(std::env::var_os(NO_DIALOGS).as_deref()).0,
+        photos_without_picture,
+        photos_missed,
+        invalid: None,
         before_workload,
         after_workload: after_workload?,
     };
     stage(&window.summary(ended?))?;
-    window.validate(output.is_some())?;
-    if let (Some(path), Some(profile)) = (mono, profile?) {
-        write_profile(path, &profile)?;
-    }
-    if let Some(path) = output {
-        write_profile(path, &window)?;
-    }
-    Ok(())
+    let profile = profile?;
+    window.publish(output, mono.zip(profile.as_ref()))
 }
 
 impl WindowDriver for ScriptHost {
@@ -336,7 +340,36 @@ impl SavedProfileWindow {
         if self.dialogs_off {
             line += ", dialogs were off and declined";
         }
+        if self.photos_without_picture > 0 {
+            line += &format!(
+                ", {} memories without a picture of hidden or departed Sims",
+                self.photos_without_picture
+            );
+        }
+        if self.photos_missed > 0 {
+            line += &format!(
+                ", {} memories refused for a missing model",
+                self.photos_missed
+            );
+        }
         line
+    }
+
+    /// Writes the files first: an invalid run of hours is still worth reading.
+    fn publish(
+        &mut self,
+        output: Option<&Path>,
+        mono: Option<(&Path, &impl Serialize)>,
+    ) -> Result<()> {
+        let valid = self.validate(output.is_some());
+        self.invalid = valid.as_ref().err().map(|error| format!("{error:#}"));
+        if let Some((path, profile)) = mono {
+            write_profile(path, profile)?;
+        }
+        if let Some(path) = output {
+            write_profile(path, self)?;
+        }
+        valid
     }
 
     fn validate(&self, profile: bool) -> Result<()> {
@@ -349,6 +382,11 @@ impl SavedProfileWindow {
             ensure!(
                 self.task_dispatches > 0,
                 "no managed tasks ran during the saved profile"
+            );
+            ensure!(
+                self.photos_missed == 0,
+                "{} memories refused for a missing model",
+                self.photos_missed
             );
         }
         Ok(())
@@ -457,6 +495,9 @@ mod tests {
             task_dispatches: 5,
             elapsed_wall_ns: 1,
             dialogs_off: false,
+            photos_without_picture: 0,
+            photos_missed: 0,
+            invalid: None,
             before_workload: None,
             after_workload: None,
         };
@@ -496,6 +537,51 @@ mod tests {
     }
 
     #[test]
+    fn a_missed_memory_invalidates_a_measurement_but_not_its_files() {
+        let mut run = SavedProfileWindow {
+            target_ticks: 100,
+            elapsed_ticks: 100,
+            frames: 9,
+            task_dispatches: 5,
+            elapsed_wall_ns: 1,
+            dialogs_off: false,
+            photos_without_picture: 0,
+            photos_missed: 0,
+            invalid: None,
+            before_workload: None,
+            after_workload: None,
+        };
+        run.photos_without_picture = 2;
+        for ended in [false, true] {
+            assert!(run
+                .summary(ended)
+                .ends_with(", 2 memories without a picture of hidden or departed Sims"));
+        }
+        assert!(run.validate(true).is_ok(), "hidden Sims are no fault");
+        run.photos_missed = 1;
+        assert!(run
+            .summary(false)
+            .ends_with(", 1 memories refused for a missing model"));
+        assert!(run.validate(false).is_ok(), "play goes on");
+        let error = run.validate(true).unwrap_err().to_string();
+        assert_eq!(error, "1 memories refused for a missing model");
+
+        let directory = tempfile::tempdir().unwrap();
+        let read = |name: &str| -> serde_json::Value {
+            serde_json::from_slice(&std::fs::read(directory.path().join(name)).unwrap()).unwrap()
+        };
+        let [window, profile] =
+            ["window.json", "mono.json"].map(|name| directory.path().join(name));
+        let error = run
+            .publish(Some(&window), Some((&profile, &7)))
+            .unwrap_err();
+        assert_eq!(error.to_string(), "1 memories refused for a missing model");
+        assert_eq!(read("window.json")["photos_missed"], 1);
+        assert_eq!(read("window.json")["invalid"], error.to_string());
+        assert_eq!(read("mono.json"), 7);
+    }
+
+    #[test]
     fn profile_needs_the_complete_interval_and_live_work() {
         let mut run = SavedProfileWindow {
             target_ticks: 112_500,
@@ -504,6 +590,9 @@ mod tests {
             task_dispatches: 1,
             elapsed_wall_ns: 45_000_000,
             dialogs_off: false,
+            photos_without_picture: 0,
+            photos_missed: 0,
+            invalid: None,
             before_workload: None,
             after_workload: None,
         };
