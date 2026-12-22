@@ -51,6 +51,17 @@ impl SavedDriver {
         }
     }
 
+    /// Stops the clips that still play on objects no role names any more.
+    /// The record of a clip keeps its object when `SetActor` replaces it.
+    pub(super) fn stop_left_behind(&self, out: &mut Frame) {
+        let tracks = self.actors.values().flat_map(|playback| &playback.tracks);
+        for (&(object, priority), clip) in tracks {
+            if clip.strong_count() != 0 && !self.bindings.values().any(|&bound| bound == object) {
+                out.changes.push(TrackChange::Stop { object, priority });
+            }
+        }
+    }
+
     /// Whether a clip this driver started still plays while it has props.
     /// In the original each clip shares the role records it binds, and an
     /// owned object goes with the last holder of its role.

@@ -147,6 +147,16 @@ impl SavedComponents {
         self.catalog && self.animation.is_none()
     }
 
+    /// Names why the object has no Animation component to work on. A save
+    /// lists one only with state, so there its absence is not certain.
+    pub(super) fn missing_animation(&self) -> &'static str {
+        if self.catalog {
+            "no_animation"
+        } else {
+            "animation_unknown"
+        }
+    }
+
     /// Creation properties only add flags to a receiving Animation component.
     pub(super) fn apply_animation_options(&mut self, realtime: bool, sim_pose: bool) {
         if let Some(tracks) = self.animation_mut() {
@@ -1107,6 +1117,20 @@ mod tests {
             transform: None,
         }))?;
         SavedNativeReader::mount(objects, [], vec![], 13, vec![], Default::default(), None)
+    }
+
+    #[test]
+    fn a_saved_object_without_animation_state_is_not_known_to_lack_the_component() {
+        let created = SavedComponents {
+            catalog: true,
+            ..SavedComponents::created_object(false)
+        };
+        assert_eq!(created.missing_animation(), "no_animation");
+        let saved = SavedComponents {
+            catalog: false,
+            ..created
+        };
+        assert_eq!(saved.missing_animation(), "animation_unknown");
     }
 
     #[test]

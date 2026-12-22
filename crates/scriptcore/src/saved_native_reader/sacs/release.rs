@@ -73,14 +73,15 @@ pub(crate) fn stop_all_animation(guid: u64) -> i32 {
             return -9;
         }
         let drivers = reset_drivers(reader, guid, &mut frame);
-        let known = reader.components.get_mut(&guid);
-        let (code, check) = match known.map(|components| components.animation_mut()) {
-            Some(Some(tracks)) => {
-                tracks.stop_all();
-                frame.changed.insert(guid);
-                (0, "ok")
-            }
-            Some(None) => (-8, "no_animation"),
+        let (code, check) = match reader.components.get_mut(&guid) {
+            Some(components) => match components.animation_mut() {
+                Some(tracks) => {
+                    tracks.stop_all();
+                    frame.changed.insert(guid);
+                    (0, "ok")
+                }
+                None => (-8, components.missing_animation()),
+            },
             None => (-8, "no_components"),
         };
         if check == "no_components" {
@@ -96,14 +97,43 @@ pub(crate) fn stop_all_animation(guid: u64) -> i32 {
     code
 }
 
-/// Resets the drivers of the object, released ones included, and drops them.
+/// Whether the component still lists a restored driver. Its ordinal stays in
+/// `sacs_drivers` after it has left, and it may never have had a handle.
+#[cfg(native_stubs)]
+fn lists_restored(reader: &mut Reader, ordinal: usize) -> bool {
+    let open = reader
+        .object_handles
+        .iter()
+        .any(|(handle, &slot)| slot == ordinal && !reader.closed_drivers.contains(handle));
+    let Some(Some(SavedPayload::Driver(driver))) = reader.payloads.get_mut(ordinal) else {
+        return false;
+    };
+    driver.resume_restored();
+    open || !driver.is_idle()
+}
+
+/// Resets the drivers the component of the object lists and drops them. A
+/// released driver is listed while it has work to do. One that only waits
+/// for the end of its props has left; `retire_idle` finishes it.
 #[cfg(native_stubs)]
 fn reset_drivers(reader: &mut Reader, guid: u64, frame: &mut Frame) -> usize {
     /// The state name that resets a driver.
     const RESET: u32 = 0x6629_5bc8;
     let saved = reader.sacs_drivers.get(&guid).cloned().unwrap_or_default();
     let mut count = 0;
-    for ordinal in saved.into_iter().filter_map(|n| usize::try_from(n).ok()) {
+    let mut dropped = Vec::new();
+    for index in saved {
+        let Ok(ordinal) = usize::try_from(index) else {
+            continue;
+        };
+        let listed = lists_restored(reader, ordinal);
+        // A closed handle outlives the list only while a prop is in use.
+        if listed || !reader.object_handles.values().any(|&slot| slot == ordinal) {
+            dropped.push(index);
+        }
+        if !listed {
+            continue;
+        }
         if let Some(Some(SavedPayload::Driver(driver))) = reader.payloads.get_mut(ordinal) {
             driver.request(0, RESET, 0, frame);
             let origin = Origin::detached("stop_all", 0, Some(driver.graph_key()));
@@ -117,7 +147,14 @@ fn reset_drivers(reader: &mut Reader, guid: u64, frame: &mut Frame) -> usize {
         .filter_map(|(&handle, &host)| (host == guid).then_some(handle))
         .collect();
     handles.sort_unstable();
+    let mut left = Vec::new();
     for handle in handles {
+        if reader.closed_drivers.contains(&handle)
+            && driver(reader, handle).is_some_and(|driver| driver.is_idle())
+        {
+            left.push(handle);
+            continue;
+        }
         let origin = Origin::new(reader, "stop_all", handle);
         if let Some(driver) = driver(reader, handle) {
             driver.request(0, RESET, 0, frame);
@@ -125,7 +162,15 @@ fn reset_drivers(reader: &mut Reader, guid: u64, frame: &mut Frame) -> usize {
             count += 1;
         }
     }
+    reader.sacs_drivers.insert(guid, dropped);
+    for handle in &left {
+        reader.runtime_driver_hosts.remove(handle);
+    }
     super::super::release_sacs_drivers(reader, guid);
+    // The host still ends these if it is destroyed before their clips.
+    reader
+        .runtime_driver_hosts
+        .extend(left.into_iter().map(|handle| (handle, guid)));
     count
 }
 

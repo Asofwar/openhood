@@ -177,13 +177,21 @@ pub(crate) fn set_never_hide(guid: u64, enabled: bool) {
     }
 }
 
-pub(crate) fn transition(guid: u64, mut command: EffectCommand) -> i8 {
+pub(crate) fn transition(guid: u64, command: EffectCommand) -> i8 {
     let Ok(mut readers) = READERS.lock() else {
         return 0;
     };
     let Some(reader) = readers.active.as_mut() else {
         return 0;
     };
+    transition_in(reader, guid, command)
+}
+
+pub(super) fn transition_in(
+    reader: &mut super::Reader,
+    guid: u64,
+    mut command: EffectCommand,
+) -> i8 {
     // A hidden visual has nothing to fade: any stop is a hard one.
     if let EffectCommand::Stop { transition } = &mut command {
         if reader.world.effect(guid).is_some_and(|e| e.hidden) {

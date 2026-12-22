@@ -7,6 +7,8 @@ use crate::route_search::scoring::NativeRandom;
 use crate::saved_sacs::TrackChange;
 use crate::saved_sacs::{Bridge, EnterRelease, Frame, Refusal, SavedDriver};
 use oh_dbpf::Tgi;
+#[cfg(native_stubs)]
+use oh_world::native_objects::effect::EffectCommand;
 
 #[cfg(any(native_stubs, test))]
 pub(crate) mod acquire;
@@ -307,6 +309,12 @@ pub(super) fn commit(reader: &mut Reader, frame: &mut Frame, origin: &Origin) {
             | TrackChange::Play { object, .. } => object,
         };
         frame.changed.insert(object);
+        // The reset of a role also stops the effect the role may name, with
+        // a soft transition.
+        if matches!(change, TrackChange::StopAll { .. }) && reader.world.effect(object).is_some() {
+            let stop = EffectCommand::Stop { transition: 0 };
+            super::swarm::transition_in(reader, object, stop);
+        }
         let trace = query_trace().then(|| format!("{change:?}"));
         let applied = match reader.components.get_mut(&object) {
             Some(components) => components.apply_sacs(change),

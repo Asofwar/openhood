@@ -628,6 +628,7 @@ impl SavedDriver {
             for object in self.bindings.values().copied().filter(|&guid| guid != 0) {
                 out.changes.push(TrackChange::StopAll { object });
             }
+            self.stop_left_behind(out);
             for name in self.graph.actors.clone() {
                 self.clear_walker(name, out);
                 self.actors.insert(name, Playback::default());
