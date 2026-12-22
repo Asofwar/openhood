@@ -2859,6 +2859,7 @@ fn destroy_dynamic_in(reader: &mut Reader, guid: u64) -> Option<bool> {
     }
     if let Some(routing) = reader.routing.as_mut() {
         routing.withdraw_created(guid);
+        routing.forget_contours(guid);
     }
     reader.object_tuning.forget(guid);
     reader.hand.forget(guid);
@@ -2989,6 +2990,9 @@ fn destroy_saved_in(reader: &mut Reader, guid: u64) -> Result<Option<bool>> {
             routing.remove_owner_shapes(guid),
             "saved portal or stair owners need their native teardown"
         );
+    }
+    if let Some(routing) = reader.routing.as_mut() {
+        routing.forget_contours(guid);
     }
     let remove_proxy = object.managed_record.is_some();
     let sacs = object.sacs;
@@ -6170,10 +6174,11 @@ pub(crate) fn change_dynamic_footprint(
     }
     let Some((vertices, allow_world)) = add else {
         // A private removal reports whether a contour was registered.
-        return reader
-            .world
-            .remove_dynamic_footprint(owner, kind)
-            .is_some_and(|had| had || kind != DynamicFootprintKind::Private);
+        let had = reader.world.remove_dynamic_footprint(owner, kind);
+        if had.is_some() {
+            route_dynamic_footprint(reader, owner, kind, false);
+        }
+        return had.is_some_and(|had| had || kind != DynamicFootprintKind::Private);
     };
     let global = reader.global_object_group;
     let on_lot = |id| {
@@ -6185,14 +6190,54 @@ pub(crate) fn change_dynamic_footprint(
     let parent = object.and_then(|object| object.transform?.parent);
     let lot = on_lot(owner).or_else(|| on_lot(parent?.guid));
     let own = object.and_then(|object| object.location);
-    let first = vertices.first().copied();
-    let level_offset = own
-        .zip(first)
-        .and_then(|(own, first)| contour_level(reader, lot, own, first));
-    (lot.is_some() || allow_world)
+    let level_offset = own.and_then(|own| contour_level(reader, lot, own, *vertices.first()?));
+    let added = (lot.is_some() || allow_world)
         && reader
             .world
-            .add_dynamic_footprint(owner, kind, &vertices, level_offset)
+            .add_dynamic_footprint(owner, kind, &vertices, level_offset);
+    if added {
+        route_dynamic_footprint(reader, owner, kind, allow_world);
+    }
+    added
+}
+
+/// Takes a changed contour over into the routing tables: the one that
+/// discourages others from walking through a Sim, and the private one.
+#[cfg(native_stubs)]
+fn route_dynamic_footprint(
+    reader: &mut Reader,
+    owner: u64,
+    kind: oh_world::native_objects::DynamicFootprintKind,
+    anywhere: bool,
+) {
+    use oh_world::native_objects::DynamicFootprintKind;
+    if kind == DynamicFootprintKind::Private {
+        reader.query_revision = reader.query_revision.wrapping_add(1);
+        if reader.world.dynamic_footprint(owner, true).is_some() {
+            motion::place_private(reader, owner, anywhere);
+        } else if let Some(routing) = reader.routing.as_mut() {
+            routing.remove_private(owner);
+        }
+        return;
+    }
+    let object = reader.world.handle_for_guid(owner);
+    let sim = object
+        .and_then(|handle| reader.world.get(handle))
+        .is_some_and(|object| object.spatial.sim);
+    if !sim {
+        // It is not a part of the footprint of an object yet. The contour is
+        // stored for the placement tests, and the trace names the owner.
+        if reader.world.dynamic_footprint(owner, false).is_some() {
+            motion::trace_contour(reader, owner, "contour_of_an_object");
+        }
+        return;
+    }
+    reader.query_revision = reader.query_revision.wrapping_add(1);
+    // Either change shows a hidden footprint again.
+    if footprints::is_hidden(reader, owner) {
+        footprints::set_registered(reader, owner, true);
+    }
+    motion::place_contour(reader, owner, anywhere);
 }
 
 /// Levels from an owner up to its contour: the original takes the level of
@@ -6208,9 +6253,16 @@ fn contour_level(
     let Some(lot) = lot else {
         return Some(0);
     };
-    let package = crate::save_resource_scope::active_package().ok()??;
-    let view = crate::route_search::world_lot::LotView::read(&package, lot)?;
-    let found = lot_queries::nearest_level(reader, &package, &view, first).ok()?;
+    // The lots already read answer for a vertex on the lot.
+    let cached = reader.routes.cache.nearest_level(lot, first).flatten();
+    let found = match cached {
+        Some(found) => found,
+        None => {
+            let package = crate::save_resource_scope::active_package().ok()??;
+            let view = crate::route_search::world_lot::LotView::read(&package, lot)?;
+            lot_queries::nearest_level(reader, &package, &view, first).ok()?
+        }
+    };
     let own = if own.level == i32::MAX { 0 } else { own.level };
     Some(found.wrapping_sub(own) as i8)
 }
