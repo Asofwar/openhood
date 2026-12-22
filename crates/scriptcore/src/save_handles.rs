@@ -3590,6 +3590,36 @@ mod tests {
         Ok(())
     }
 
+    /// Times a Sim that starts and stops among others on a crowded lot.
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+    fn the_stop_of_a_sim_costs_the_next_search_little() -> Result<()> {
+        extern "system" fn no_xml(_: *const u8, _: usize) -> *mut std::ffi::c_void {
+            std::ptr::null_mut()
+        }
+        assert_eq!(crate::resources::oh_xml_enable(Some(no_xml)), 1);
+        let path = std::env::var_os("OPENHOOD_BOOT_SAVE").context("missing save slot")?;
+        let slot = IndexedSaveSlot::open(std::path::Path::new(&path))?;
+        let bytes = slot.active_world_objects()?;
+        let graph = save_objects::parse(&bytes)?;
+        let saved = saved_world_objects::parse(slot.active_world(), &graph)?;
+        let identity = crate::world_name::for_save(&slot).ok();
+        let _mount =
+            save_resource_scope::mount_saved_world(slot.active_world_package(), identity, None)?;
+        let staged = stage_native_world(saved, &slot, &graph)?;
+        staged
+            .reader
+            .initialize_grid(slot.active_world(), identity)?;
+        for others in [0, 20, 50] {
+            let [clear, start, register, stop] =
+                crate::saved_native_reader::route_speed::time_sim_stops(others);
+            println!(
+                "SIM_STOP others={others} clear={clear:.0?} search={start:.0?} register={register:.0?} search={stop:.0?}"
+            );
+        }
+        Ok(())
+    }
+
     /// Plans every saved route from its follower and from the other
     /// followers' positions, timing each plan. With `OPENHOOD_ROUTE_GOLDEN`
     /// set, the exact results are written to that file when it is absent

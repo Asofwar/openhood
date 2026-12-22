@@ -623,7 +623,7 @@ fn an_owner_on_another_level_leaves_its_old_floor() {
         &Default::default(),
     );
     let (mut geometry, _) = lot.register.extract(2).unwrap();
-    geometry.shapes_mut()[0].groups[0] =
+    geometry.shape_mut(1).unwrap().groups[0] =
         oh_formats::lot_routing::ShapeGroup::new(vec![polygon.clone()]);
     let entry = |geometry_id| {
         (
@@ -677,7 +677,8 @@ fn an_arriving_owner_closes_the_cells_of_each_shape_on_its_own_floor() {
     for (floor, x) in [(-1, 1.0), (0, 3.0)] {
         let square = vec![[x, 1.0], [x + 0.05, 1.0], [x + 0.05, 1.05], [x, 1.05]];
         let (mut own, _) = lot.register.extract(2).unwrap();
-        own.shapes_mut()[0].groups[0] = oh_formats::lot_routing::ShapeGroup::new(vec![square]);
+        own.shape_mut(1).unwrap().groups[0] =
+            oh_formats::lot_routing::ShapeGroup::new(vec![square]);
         let geometry_id = geometry.append(&own) + 1;
         let metadata = 0;
         entries.push((
@@ -788,7 +789,8 @@ fn an_arriving_owner_brings_a_floor_that_the_lot_lacks() {
     let mut lot = object_lot();
     let (mut geometry, _) = lot.register.extract(2).unwrap();
     let square = vec![[1.0, 1.0], [1.05, 1.0], [1.05, 1.05], [1.0, 1.05]];
-    geometry.shapes_mut()[0].groups[0] = oh_formats::lot_routing::ShapeGroup::new(vec![square]);
+    geometry.shape_mut(1).unwrap().groups[0] =
+        oh_formats::lot_routing::ShapeGroup::new(vec![square]);
     let entry = oh_formats::lot_routing::LevelGeometryRef {
         geometry_id: 1,
         metadata: 0,
