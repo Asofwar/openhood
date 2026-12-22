@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 
-use super::{advance_sound_clock, Reader, READERS};
+use super::{advance_sound_clock, error_detail, trace_silent_sound, Reader, READERS};
 use crate::sound_arrays::{self, Change};
 
 /// One script sound array.
@@ -149,6 +149,8 @@ fn apply(reader: &mut Reader, array: &mut SoundArray, requested: Vec<(u64, Strin
     array.requested = requested;
 }
 
+const ENTRY: &str = "SoundArray";
+
 /// Start one child: its event at the object's current position, or
 /// without position when the event has no distance response.
 fn start_child(reader: &mut Reader, (object, name): &(u64, String), gain: f32) -> Option<u32> {
@@ -159,13 +161,17 @@ fn start_child(reader: &mut Reader, (object, name): &(u64, String), gain: f32) -
     let source = match reader.sound_sources.get(name) {
         Some(source) => source.clone(),
         None => {
-            let source = crate::resources::player_vfs()
-                .and_then(|vfs| {
-                    crate::object_audio::resolve(vfs, name, crate::object_audio::mixer_quality())
-                })
-                .unwrap_or(crate::object_audio::Source::Unsupported("resolve_error"));
-            reader.sound_sources.insert(name.clone(), source.clone());
-            source
+            let resolved = crate::resources::player_vfs().and_then(|vfs| {
+                crate::object_audio::resolve(vfs, name, crate::object_audio::mixer_quality())
+            });
+            match resolved {
+                Ok(source) => reader.sound_sources.insert(name.clone(), source),
+                // Not cached: a script that starts the event gets the error.
+                Err(error) => {
+                    trace_silent_sound(ENTRY, "resolve_error", name, &error_detail(&error));
+                    return None;
+                }
+            }
         }
     };
     let crate::object_audio::Source::Resident(voice) = source else {
@@ -184,10 +190,15 @@ fn start_child(reader: &mut Reader, (object, name): &(u64, String), gain: f32) -
             .sounds
             .set_property(handle, oh_audio::property::GAIN, gain);
     }
-    let clip = voice.next_clip();
-    let Some(event_gain) = voice.roll() else {
-        reader.sounds.submit_positioned_unavailable(handle);
-        return Some(handle);
+    let (clip, event_gain) = match voice.next_voice() {
+        Ok(Some(next)) => next,
+        silent => {
+            if let Err(error) = silent {
+                trace_silent_sound(ENTRY, "sample", name, &error_detail(&error));
+            }
+            reader.sounds.submit_positioned_unavailable(handle);
+            return Some(handle);
+        }
     };
     let started = match voice.spatial.clone() {
         Some(spatial) => reader

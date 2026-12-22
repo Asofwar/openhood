@@ -28,6 +28,7 @@ const SOUND_TYPE: u32 = 0x5199_7DB2;
 const PROBABILITY: u32 = 0x8FC9_308E;
 const RANDOM_GAIN: u32 = 0x02FB_13C1;
 const GROUPS: u32 = 0x7CB8_1A35;
+const PLAYER: u32 = 0x6610_C2BD;
 const PITCH: u32 = 0x71BC_3009;
 const MUMMY_LOWPASS: u32 = 0x49CB_23B0;
 const PRIMITIVES: u32 = 0x3DA0_A727;
@@ -84,6 +85,9 @@ pub struct Tuning {
     pub minimum_quality: Option<i32>,
     /// Sample references as authored, including default type and group sentinels.
     pub samples: Option<Vec<Tgi>>,
+    /// What plays the samples (`6610C2BD`): the SNR resource type, or
+    /// another player such as the one of the user's own music.
+    pub player: Option<u32>,
     /// Strength of the inverse-distance response; zero keeps the level constant.
     pub rolloff: Option<f32>,
     /// Starts the voice even when the listener is beyond the far limit.
@@ -141,6 +145,7 @@ impl Tuning {
         self.parent = parent.parent;
         self.minimum_quality = self.minimum_quality.or(parent.minimum_quality);
         self.samples = self.samples.take().or(parent.samples);
+        self.player = self.player.or(parent.player);
         self.rolloff = self.rolloff.or(parent.rolloff);
         self.out_of_range = self.out_of_range.or(parent.out_of_range);
         self.out_of_range_fallback = self.out_of_range_fallback.or(parent.out_of_range_fallback);
@@ -241,13 +246,14 @@ pub fn parse(bytes: &[u8]) -> Result<Tuning, Error> {
                 // The voice reads these with unsigned lookups, which skip
                 // other value types (float polyphony, a reference as the
                 // mode); the voice then keeps its defaults.
-                POLYPHONY | POLYPHONY_MODE | SOUND_TYPE => {
+                POLYPHONY | POLYPHONY_MODE | SOUND_TYPE | PLAYER => {
                     if (kind, flags) != (UNSIGNED, 0) {
                         return Ok(());
                     }
                     let field = match key {
                         POLYPHONY => &mut tuning.polyphony,
                         POLYPHONY_MODE => &mut tuning.polyphony_mode,
+                        PLAYER => &mut tuning.player,
                         _ => &mut tuning.sound_type,
                     };
                     if field.replace(u32::from_be_bytes(value.array()?)).is_some() {

@@ -424,7 +424,7 @@ fn a_refused_script_sound_is_counted_and_names_its_check() -> Result<()> {
     update(|reader| {
         reader
             .sound_sources
-            .insert("odd".into(), Source::Unsupported("no_samples"));
+            .insert("odd".into(), Source::Unsupported("sample_key"));
     });
     assert_eq!(start_sound("odd"), 1001);
     assert_eq!(create_sound("odd"), 1002);
@@ -436,17 +436,17 @@ fn a_refused_script_sound_is_counted_and_names_its_check() -> Result<()> {
         assert!(reader.sounds.take_finished().is_empty());
     });
     assert_eq!(
-        script_sound_refusal_line("Audio_StartSoundImpl", "no_samples", "odd", ""),
-        "AUDIO_FAIL entry=Audio_StartSoundImpl check=no_samples name=\"odd\""
+        script_sound_refusal_line("Audio_StartSoundImpl", "sample_key", "odd", ""),
+        "AUDIO_FAIL entry=Audio_StartSoundImpl check=sample_key name=\"odd\""
     );
     assert_eq!(
         script_sound_refusal_line(
             "Audio_StartSoundAtPositionImpl",
-            "no_samples",
+            "sample_key",
             "odd",
             " position=[1.0, 2.0, 3.0]"
         ),
-        "AUDIO_FAIL entry=Audio_StartSoundAtPositionImpl check=no_samples name=\"odd\" \
+        "AUDIO_FAIL entry=Audio_StartSoundAtPositionImpl check=sample_key name=\"odd\" \
          position=[1.0, 2.0, 3.0]"
     );
     drop(mounted);
@@ -1148,5 +1148,111 @@ fn a_callback_that_destroys_an_object_does_not_outrun_that_objects_finished_soun
         });
         drop(mounted);
     }
+    Ok(())
+}
+
+#[test]
+fn a_sound_whose_sample_is_absent_completes_with_its_id() -> Result<()> {
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let mounted = mount()?;
+    update(|reader| {
+        let mut playlist = crate::object_audio::Resident::absent();
+        playlist.playlist = true;
+        for (name, voice) in [
+            ("song", crate::object_audio::Resident::absent()),
+            ("playlist", playlist),
+        ] {
+            reader
+                .sound_sources
+                .insert(name.into(), Source::Resident(voice));
+        }
+    });
+    assert_eq!(start_object_sound(OWNER, "song", 1, START), 1);
+    assert_eq!(start_object_sound(OWNER, "playlist", 1, START), 2);
+    let global = start_sound("song");
+    let created = create_sound("song");
+    assert_eq!(start_sound_by_id(created), 1);
+    update(|reader| {
+        reader.sounds.process_completions();
+        assert_eq!(
+            reader.sounds.take_finished(),
+            [
+                (1, Some(OWNER)),
+                (2, Some(OWNER)),
+                (global, None),
+                (created, None)
+            ]
+        );
+    });
+    assert!(can_post_load(mounted.handle()));
+    Ok(())
+}
+
+const SAMPLE_END: u64 = 16 * oh_audio::SAMPLE_RATE as u64;
+
+/// Two samples of 16 seconds that play in turn on one ID.
+fn playlist() -> Source {
+    let mut voice = crate::object_audio::Resident::sized(128, 2);
+    voice.playlist = true;
+    Source::Resident(voice)
+}
+
+#[test]
+fn an_ambient_playlist_continues_on_its_id() -> Result<()> {
+    use oh_audio::ambience::AmbienceHost;
+    const EVENT: u64 = 0xD036_CF91_0000_0007;
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let mounted = mount()?;
+    update(|reader| {
+        reader.ambient_sources.insert(EVENT, playlist());
+        let mut host = ambience::Voices {
+            sounds: &mut reader.sounds,
+            sources: &mut reader.ambient_sources,
+        };
+        let id = host.start(EVENT, None).expect("the ambient voice starts");
+        for _ in 0..3 {
+            reader.sounds.advance_frames(SAMPLE_END);
+            assert!(reader.sounds.is_active(id));
+            continue_playlists(reader);
+            assert!(reader.sounds.is_active(id));
+            assert!(reader.sounds.take_finished().is_empty());
+        }
+        // The mount of another world forgets the events; without the game's
+        // packages this one is not found again and the voice ends unheard.
+        reader.ambient_sources.clear();
+        reader.sounds.advance_frames(SAMPLE_END);
+        continue_playlists(reader);
+        reader.sounds.process_completions();
+        assert!(!reader.sounds.is_active(id));
+        assert!(reader.unimplemented.is_empty());
+    });
+    assert!(can_post_load(mounted.handle()));
+    Ok(())
+}
+
+#[test]
+fn a_playlist_is_refused_only_where_its_start_would_be() -> Result<()> {
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let mounted = mount()?;
+    for (then, refused) in [
+        (Source::Unplayable, false),
+        (Source::Deleted, false),
+        (Source::QualityRejected, false),
+        (Source::Unsupported("sample_key"), true),
+    ] {
+        update(|reader| {
+            reader.sound_sources.insert("list".into(), playlist());
+        });
+        let id = start_object_sound(OWNER, "list", 1, START);
+        update(|reader| {
+            reader.sound_sources.insert("list".into(), then);
+            reader.sounds.advance_frames(SAMPLE_END);
+            continue_playlists(reader);
+            reader.sounds.process_completions();
+            assert_eq!(reader.sounds.take_finished(), [(id, Some(OWNER))]);
+            assert_eq!(!reader.unimplemented.is_empty(), refused);
+        });
+    }
+    drop(mounted);
     Ok(())
 }
