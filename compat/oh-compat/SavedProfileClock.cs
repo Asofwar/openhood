@@ -22,6 +22,8 @@ namespace OpenHood.Compat
         private readonly long first;
         private long last;
         private bool invalid;
+        private Func<string> describe;
+        private bool interactive;
 
         private SavedProfileClock(Assembly gameplay, object savedHousehold, Func<bool> sceneReady)
         {
@@ -69,6 +71,20 @@ namespace OpenHood.Compat
 
         internal long TargetTicks { get; private set; }
 
+        // An interactive session keeps its clock when the game takes the
+        // household away. A measurement ends there and describes the state.
+        internal void Follow(bool interactive, Func<string> describe)
+        {
+            this.interactive = interactive;
+            this.describe = describe;
+        }
+
+        // The last observed value, for a session whose game has left the scene.
+        internal long LastElapsedTicks
+        {
+            get { return last - first; }
+        }
+
         internal long ObserveElapsedTicks()
         {
             if (invalid)
@@ -76,7 +92,8 @@ namespace OpenHood.Compat
 
             try
             {
-                RequireLiveSave();
+                if (!interactive)
+                    RequireLiveSave();
                 long current = currentTicks();
                 if (startTicks() != calendarStart || advancedTicks() != calendarAdjustment || current < last)
                     throw new InvalidOperationException("The simulation clock changed outside normal progression.");
@@ -93,8 +110,15 @@ namespace OpenHood.Compat
 
         private void RequireLiveSave()
         {
-            if (!sceneReady() || !ReferenceEquals(activeHousehold.GetValue(null, null), savedHousehold))
-                throw new InvalidOperationException("The selected saved household is not active in a ready scene.");
+            bool ready = sceneReady();
+            bool active = ReferenceEquals(activeHousehold.GetValue(null, null), savedHousehold);
+            if (ready && active)
+                return;
+            string failed = ready ? "the saved household is not active"
+                : active ? "the scene is not ready"
+                : "the scene is not ready and the saved household is not active";
+            throw new InvalidOperationException("The saved session cannot be measured: " + failed
+                + (describe == null ? "." : "; " + describe()));
         }
 
         private static Func<long> BindClockGetter(Type clock, string name)
@@ -121,6 +145,8 @@ namespace OpenHood.Compat
         private SavedProfileFrameDriver frameDriver;
         private LiveWeather weather;
         private long nextProgress;
+        private LiveState state;
+        private bool ended;
 
         private SavedProfileWorkload(Assembly gameplay, object savedHousehold, Func<bool> sceneReady,
             Action startSpeed, Action advanceFrame)
@@ -158,7 +184,28 @@ namespace OpenHood.Compat
             installed.changeSpeed = controls;
             installed.readSpeed = SavedProfileSpeed.BindCurrent(gameplay, simInterface);
             installed.frameDriver = driver;
+            installed.WatchState(BootTrace.Stage);
+            var state = installed.state;
+            driver.Describe = installed.DescribeState;
+            if (!profile)
+                driver.HasLeft = () => !state.IsLive;
             return driver;
+        }
+
+        private void WatchState(Action<string> log)
+        {
+            state = new LiveState(gameplay, savedHousehold, readSpeed, log);
+        }
+
+        private string DescribeState()
+        {
+            return state.Describe(window == null ? 0 : window.LastElapsedTicks);
+        }
+
+        // Whether the game has left the live scene of an interactive session.
+        internal static bool Ended
+        {
+            get { return installed != null && installed.ended; }
         }
 
         internal static long Prepare()
@@ -170,8 +217,12 @@ namespace OpenHood.Compat
                 throw new InvalidOperationException("The saved profiling window is already prepared.");
             var window = SavedProfileClock.Begin(workload.gameplay, workload.savedHousehold,
                 workload.sceneReady);
+            window.Follow(workload.changeSpeed != null,
+                workload.state == null ? (Func<string>)null : workload.DescribeState);
             workload.startSpeed();
             workload.window = window;
+            if (workload.state != null)
+                workload.state.Observe(0);
             return window.TargetTicks;
         }
 
@@ -233,15 +284,34 @@ namespace OpenHood.Compat
             var workload = installed;
             if (workload == null || workload.window == null)
                 throw new InvalidOperationException("The saved profiling window has not been prepared.");
+            if (workload.ended)
+                return workload.window.LastElapsedTicks;
             if (speed != -1)
             {
                 if (workload.changeSpeed == null)
                     throw new InvalidOperationException("Cannot change speed during the saved profile.");
                 workload.changeSpeed(speed);
             }
-            workload.advanceFrame();
+            try
+            {
+                workload.advanceFrame();
+            }
+            finally
+            {
+                // Before the checks: a refused call may follow from a new state.
+                if (workload.state != null)
+                    workload.state.Observe(workload.window.LastElapsedTicks);
+            }
             ManagedTaskBridge.CheckFailures();
             ResourceBridge.CheckFailures();
+            if (workload.changeSpeed != null && workload.state != null && !workload.state.IsLive)
+            {
+                // The next state may already have reset the calendar.
+                workload.ended = true;
+                BootTrace.Stage("LIVE_SESSION_END the game left live mode, which this session cannot follow; "
+                    + workload.DescribeState());
+                return workload.window.LastElapsedTicks;
+            }
             long elapsed = workload.window.ObserveElapsedTicks();
             if (workload.weather != null)
                 workload.weather.Observe(elapsed);
