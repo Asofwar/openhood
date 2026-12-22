@@ -275,6 +275,48 @@ fn a_footprint_over_two_floors_is_rebuilt_floor_by_floor() -> anyhow::Result<()>
     Ok(())
 }
 
+/// The original adds a shape for the floor of an area that was enabled.
+/// OpenHood cannot, so it must not answer that the floor is free.
+#[test]
+fn an_area_enabled_on_a_floor_without_a_shape_refuses() -> anyhow::Result<()> {
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Refused around the object, which covers every floor.
+    let refuses = || {
+        let readers = READERS.lock().unwrap();
+        let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+        let around = routing
+            .misplaced()
+            .any(|(id, reach)| id == 17 && reach.is_some());
+        (routing.stale_shapes().contains(&17), around)
+    };
+    for floors in [1, 2] {
+        let _mounted = mount_shape_owner()?;
+        if floors == 2 {
+            let mut readers = READERS.lock().unwrap();
+            let routing = readers.active.as_mut().unwrap().routing.as_mut().unwrap();
+            routing
+                .add_floor_shape(5, 1, 1, &shifted(1.5))
+                .context("second shape")?;
+        }
+        load_areas(&[(0x6, 0), (0x6, 1), (0x2, 2), (0xa, 2)])?;
+        for area in [3, 4] {
+            footprints::enable(17, area, true);
+            assert_eq!(refuses(), (true, true), "area {area}, {floors} shapes");
+            // Another change does not make the missing shape readable.
+            footprints::enable(17, 1, false);
+            assert_eq!(refuses(), (true, true), "area {area}, {floors} shapes");
+            footprints::enable(17, area, false);
+            assert_eq!(refuses(), (false, false), "area {area}, {floors} shapes");
+            assert!(shape_outline().is_empty());
+            footprints::enable(17, 1, true);
+            assert_eq!(refuses(), (false, false), "area {area}, {floors} shapes");
+        }
+    }
+    Ok(())
+}
+
 /// Areas with this flag make the second group of the shape. OpenHood does
 /// not rebuild that group, so a change of it refuses.
 #[test]

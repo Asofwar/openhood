@@ -535,11 +535,12 @@ pub(super) fn mark_shapes(guid: u64, state: &FootprintState, context: ShapeConte
         }
         return;
     }
-    // Only the first group can be rebuilt.
+    // Only the first group of a saved shape can be rebuilt.
     let second = |saved, level| state.shape_outlines(saved, level)[1].clone();
-    if levels
-        .iter()
-        .any(|&level| second(false, level) != second(true, level))
+    if state.opens_floor_beyond(&levels)
+        || levels
+            .iter()
+            .any(|&level| second(false, level) != second(true, level))
     {
         routing.mark_shapes_stale(guid);
         return;

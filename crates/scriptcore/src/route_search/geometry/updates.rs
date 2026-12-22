@@ -135,15 +135,15 @@ impl LotGeometry {
         self.updates.unknown.get((u32::MAX - index) as usize)
     }
 
-    /// Bounds of the places of the unknown owners that the query counts.
+    /// The unknown owners that the query counts, with bounds of their places.
     pub(in crate::route_search) fn unknown_bounds<'a>(
         &'a self,
         cache: &'a PortalCheckCache,
-    ) -> impl Iterator<Item = [f32; 4]> + 'a {
+    ) -> impl Iterator<Item = (u64, [f32; 4])> + 'a {
         let owners = self.updates.unknown.iter();
         owners
             .filter(|(owner, _)| !cache.excepts(*owner))
-            .map(|(_, group)| group.bounds)
+            .map(|(owner, group)| (*owner, group.bounds))
     }
 
     /// The mask entry is of an unknown owner that does not reach the square.

@@ -271,6 +271,20 @@ impl FootprintState {
             .collect()
     }
 
+    /// An area was enabled since the save for a floor other than `levels`.
+    /// The original then gives the owner a shape for that floor.
+    #[cfg(native_stubs)]
+    pub(crate) fn opens_floor_beyond(&self, levels: &[i8]) -> bool {
+        const SHAPED: u32 = AREA_ROUTING | AREA_ENABLED;
+        let list = &self.lists[0];
+        let changes = list.states.iter().zip(&self.saved[0]);
+        list.shapes
+            .iter()
+            .zip(changes)
+            .filter(|(shape, _)| !levels.contains(&shape.level))
+            .any(|(_, (&now, &saved))| now & SHAPED == SHAPED && saved & SHAPED != SHAPED)
+    }
+
     /// The outlines that the original puts in the first two groups of the
     /// owner's shape for the floor `level` above the object.
     #[cfg(native_stubs)]
