@@ -179,16 +179,9 @@ pub(crate) fn between(id: u64, a: [f32; 3], b: [f32; 3], definition: i32) -> boo
             };
             let view = LotView::read(package, id).context("wall lot")?;
             let [p, q] = [a, b].map(|v| view.local(v));
-            let level = if view.contains(p) {
-                view.nearest_level(p, false)
-            } else {
-                super::super::lot_queries::with_world(reader, Some(package), |world| {
-                    let ground = world.ground_sample([a[0], a[2]], 0, false, false, false)?;
-                    view.nearest_level_over_terrain(p, ground)
-                })
-            }
-            .ok()
-            .context("wall level")?;
+            let level = super::super::lot_queries::nearest_level(reader, package, &view, a)
+                .ok()
+                .context("wall level")?;
             let line = [[p.x, p.z], [q.x, q.z]];
             Ok(walls.edges.iter().any(|edge| {
                 let [a, b] = edge.vertices.map(|k| &walls.vertices[&k]);
