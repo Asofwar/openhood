@@ -65,6 +65,10 @@ struct Sound {
     handle: u32,
     event: String,
     retain_on_finish: bool,
+    /// The voice of the object: a later one ends it.
+    vocal: bool,
+    /// The sound plays on while its object is outside the scene.
+    persistent: bool,
     state: State,
     /// `None` leaves the voice outside the per-event voice limit.
     polyphony: Option<Polyphony>,
@@ -412,6 +416,47 @@ impl ObjectSounds {
         self.reserve_in(Pool::Object, Some(owner), name, None, retain_on_finish)
     }
 
+    /// Whether the object holds any sound, saved event names included.
+    pub fn has_sounds(&self, owner: u64) -> bool {
+        self.sounds.iter().any(|s| s.owner == Some(owner))
+    }
+
+    /// Mark an object's sound as its voice (see [`Self::end_other_voices`]).
+    pub fn mark_vocal(&mut self, owner: u64, handle: u32) {
+        if let Some(sound) = self.owned(owner, handle) {
+            sound.vocal = true;
+        }
+    }
+
+    /// Let an object's sound play on while the object is outside the scene.
+    /// Its return does not start the sound again.
+    pub fn keep_outside_scene(&mut self, owner: u64, handle: u32) {
+        if let Some(sound) = self.owned(owner, handle) {
+            sound.persistent = true;
+        }
+    }
+
+    fn owned(&mut self, owner: u64, handle: u32) -> Option<&mut Sound> {
+        self.sounds
+            .iter_mut()
+            .find(|s| s.owner == Some(owner) && s.handle == handle)
+    }
+
+    /// Stop the object's voices other than `handle`, with their events'
+    /// fade-out. Saved event names stay.
+    pub fn end_other_voices(&mut self, owner: u64, handle: u32) {
+        self.stop_owned(owner, |sound| sound.vocal && sound.handle != handle);
+    }
+
+    fn stop_owned(&mut self, owner: u64, select: impl Fn(&Sound) -> bool) {
+        for index in 0..self.sounds.len() {
+            let sound = &self.sounds[index];
+            if sound.owner == Some(owner) && select(sound) {
+                self.stop_index(index);
+            }
+        }
+    }
+
     /// Reserve a script sound's ID for a sound placed at a point
     /// (`Audio_StartSoundAtPositionImpl`), outside any object's limit.
     pub fn reserve_positioned(&mut self, name: &str, position: [f32; 3]) -> u32 {
@@ -465,6 +510,8 @@ impl ObjectSounds {
             handle,
             event: name.into(),
             retain_on_finish,
+            vocal: false,
+            persistent: false,
             state: State::Reserved,
             polyphony: None,
             priority: 0.,
@@ -572,6 +619,8 @@ impl ObjectSounds {
             handle,
             event: String::new(),
             retain_on_finish: false,
+            vocal: false,
+            persistent: false,
             state: State::Playing(voice),
             polyphony: None,
             priority: 0.,
@@ -1125,13 +1174,15 @@ impl ObjectSounds {
     pub fn pending(&self, owner: u64) -> impl Iterator<Item = (u32, &str)> {
         self.sounds
             .iter()
-            .filter(move |s| s.owner == Some(owner) && matches!(s.state, State::Reserved))
+            .filter(move |s| {
+                s.owner == Some(owner) && !s.persistent && matches!(s.state, State::Reserved)
+            })
             .map(|s| (s.handle, s.event.as_str()))
     }
 
     /// Stop the ordinary events of an object that has left the active scene.
     pub fn deactivate(&mut self, owner: u64) {
-        self.stop_all(owner);
+        self.stop_owned(owner, |sound| !sound.persistent);
     }
 
     /// Queue retained events on the component's transition back to active.
@@ -1152,6 +1203,7 @@ impl ObjectSounds {
         for sound in &mut self.sounds {
             if sound.owner == Some(owner)
                 && sound.retain_on_finish
+                && !sound.persistent
                 && matches!(sound.state, State::Finished)
             {
                 sound.state = State::Reserved;
@@ -1347,11 +1399,7 @@ impl ObjectSounds {
 
     /// Stop an active owner's voices without clearing the saved event names.
     pub fn stop_all(&mut self, owner: u64) {
-        for index in 0..self.sounds.len() {
-            if self.sounds[index].owner == Some(owner) {
-                self.stop_index(index);
-            }
-        }
+        self.stop_owned(owner, |_| true);
     }
 
     /// `Audio_MuteAllObjectSoundsImpl`: mute or unmute every sound of the

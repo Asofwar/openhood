@@ -4249,6 +4249,18 @@ fn resume_object_sounds(world: u32, owner: u64, pending: Vec<(u32, String)>) {
     }
 }
 
+/// Names of an object's own voice; the case matters.
+#[cfg(native_stubs)]
+const VOICE_PREFIX: &str = "vo_";
+
+/// Speed levels at which a new voice ends the object's earlier ones.
+#[cfg(native_stubs)]
+const VOICE_REPLACING_SPEEDS: std::ops::RangeInclusive<i32> = 1..=2;
+
+/// The speed level at which only an object without sounds gets a voice.
+#[cfg(native_stubs)]
+const TRIPLE_SPEED: i32 = 3;
+
 /// The refused object sound request, for the `AUDIO_FAIL` trace line.
 #[cfg(native_stubs)]
 struct SoundRequest<'a> {
@@ -4307,6 +4319,7 @@ pub(crate) fn start_target_sound(
         flags,
     };
     let none = String::new;
+    let speed = crate::game_time::level();
     let world = {
         let Ok(mut readers) = READERS.lock() else {
             return 0;
@@ -4328,8 +4341,6 @@ pub(crate) fn start_target_sound(
             Some("name")
         } else if name.starts_with("base_tv") {
             Some("base_tv")
-        } else if !retain && name.starts_with("vo_") {
-            Some("transient_vo")
         } else {
             None
         };
@@ -4337,12 +4348,20 @@ pub(crate) fn start_target_sound(
             request.refuse(reader, check, none);
             return 0;
         }
+        let vocal = name.starts_with(VOICE_PREFIX);
+        if vocal && speed == TRIPLE_SPEED && reader.sounds.has_sounds(owner) {
+            return 0;
+        }
         // The component reserves a retained name while inactive. Name
         // modifiers and the mixer only run when the scene activates it.
         if reader.dynamic.get(&owner).is_some_and(|d| !d.audio_active) {
             return if retain {
                 advance_sound_clock(reader);
-                reader.sounds.reserve_event(owner, name, true)
+                let handle = reader.sounds.reserve_event(owner, name, true);
+                if vocal {
+                    reader.sounds.mark_vocal(owner, handle);
+                }
+                handle
             } else {
                 0
             };
@@ -4389,6 +4408,8 @@ fn submit_object_sound(
         name,
         flags: u32::from(retain),
     };
+    let vocal = name.starts_with(VOICE_PREFIX);
+    let speed = crate::game_time::level();
     // Name modifiers can reenter ScriptCore. Recheck the world and the
     // component after invoking the managed callback without the reader lock.
     let (modified, sim_voice) = crate::sound_modifiers::apply(owner, name, |key| pair.suffix(key));
@@ -4417,6 +4438,9 @@ fn submit_object_sound(
         return 0;
     }
     reader.sounds.start_muted(owner, handle);
+    if vocal {
+        reader.sounds.mark_vocal(owner, handle);
+    }
     let mut error = None;
     let source = if let Some(source) = reader.sound_sources.get(name) {
         source.clone()
@@ -4451,14 +4475,9 @@ fn submit_object_sound(
             }
             let clip = voice.next_clip();
             // A play its probability refuses completes without a voice.
-            let Some(gain) = voice.roll() else {
-                if !reader.sounds.submit_unavailable(owner, handle) {
-                    request.refuse(reader, "unavailable_completion", event);
-                }
-                return handle;
-            };
-            let started = match voice.spatial.clone() {
-                Some(spatial) => {
+            let started = match (voice.roll(), voice.spatial.clone()) {
+                (None, _) => reader.sounds.submit_unavailable(owner, handle),
+                (Some(gain), Some(spatial)) => {
                     let position = reader
                         .world
                         .world_pose(owner)
@@ -4473,7 +4492,7 @@ fn submit_object_sound(
                             position,
                         )
                 }
-                None => reader.sounds.play_resident(owner, handle, clip, gain),
+                (Some(gain), None) => reader.sounds.play_resident(owner, handle, clip, gain),
             };
             if !started {
                 request.refuse(reader, "voice", event);
@@ -4485,6 +4504,10 @@ fn submit_object_sound(
             }),
             None => request.refuse(reader, check, event),
         },
+    }
+    // The new voice is submitted first, whatever becomes of it.
+    if vocal && VOICE_REPLACING_SPEEDS.contains(&speed) {
+        reader.sounds.end_other_voices(owner, handle);
     }
     handle
 }

@@ -232,6 +232,78 @@ fn installed_ghost_locomotion_starts_a_positional_voice_without_retaining_it() -
     Ok(())
 }
 
+/// Every voice event the scripts name and every suffix the sim modifier
+/// adds to it. An event may be missing or closed, but never unsupported.
+#[test]
+#[ignore = "requires OPENHOOD_GAME_DIR and OPENHOOD_BOOT_SCRATCH for installed audio"]
+fn installed_script_voices_are_supported_for_every_sim() -> Result<()> {
+    let mut names: Vec<String> = [
+        "snoreA",
+        "snoreC",
+        "playtag_runA",
+        "playtag_runC",
+        "playchase_meanC",
+        "mean_chasedA",
+        "mean_chasedC",
+    ]
+    .map(|name| format!("vo_{name}"))
+    .into();
+    for style in ["norm", "sloppy"] {
+        for pet in ["", "G", "K", "R", "D", "S"] {
+            names.push(format!("vo_give_treat_{style}{pet}"));
+        }
+    }
+    for target in ["toddler", "sim"] {
+        for style in ["", "_sloppy"] {
+            for pet in ["S", "D"] {
+                names.push(format!("vo_lick_{target}{style}{pet}"));
+            }
+        }
+    }
+    for country in ["c", "e", "f"] {
+        for lesson in ["A", "_badA", "_romA", "_rom_badA", "C", "_badC"] {
+            names.push(format!("vo_sing_learn{country}{lesson}"));
+        }
+        for song in ["romer", "frnder"] {
+            for mood in ["frndlyA", "borA", "frndlyC", "borC"] {
+                names.push(format!("vo_sing_{song}_{country}_{mood}"));
+            }
+        }
+    }
+    let mut suffixes: Vec<String> = ["ka", "ra", "ga", "da", "sa", "wa", "ha", "rr"]
+        .map(String::from)
+        .into();
+    for sim in ["b", "p", "c", "m", "f"] {
+        for voice in ["", "a", "b", "c"] {
+            suffixes.push(format!("{sim}{voice}"));
+        }
+    }
+    let vfs = crate::resources::player_vfs()?;
+    let (mut playable, mut absent) = (0, 0);
+    let mut unsupported = Vec::new();
+    for name in &names {
+        let mut found = false;
+        for suffix in &suffixes {
+            let event = format!("{name}_{suffix}");
+            match crate::object_audio::resolve(vfs, &event, Some(3))? {
+                Source::Resident(_) => {
+                    found = true;
+                    playable += 1;
+                }
+                Source::Unsupported(check) => unsupported.push(format!("{event}: {check}")),
+                _ => absent += 1,
+            }
+        }
+        if !found {
+            eprintln!("no voice for {name}");
+        }
+    }
+    eprintln!("{playable} playable, {absent} without a voice");
+    assert!(unsupported.is_empty(), "{unsupported:?}");
+    assert!(playable > 0);
+    Ok(())
+}
+
 #[test]
 fn an_unplayable_event_keeps_its_id_and_completes_without_a_refusal() -> Result<()> {
     let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
@@ -558,6 +630,118 @@ fn an_ended_array_child_does_not_take_a_later_sound_with_its_id_along() -> Resul
     });
     assert_eq!(sound_arrays::stop(array), 1);
     update(|reader| assert!(reader.sounds.is_active(child)));
+    assert!(can_post_load(mounted.handle()));
+    Ok(())
+}
+
+/// The scripts' speed levels: paused, normal, double and triple.
+fn at_speed(level: i32) {
+    crate::game_time::set_level(level);
+}
+
+#[test]
+fn a_new_voice_ends_the_objects_earlier_voices_and_no_other_sound() -> Result<()> {
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let mounted = mount()?;
+    for event in ["vo_snore", "vo_laugh", "shot"] {
+        insert_silent(event);
+    }
+    for level in [1, 2] {
+        at_speed(level);
+        let snore = start_object_sound(OWNER, "vo_snore", 0, START);
+        let shot = start_object_sound(OWNER, "shot", 0, START);
+        let laugh = start_object_sound(OWNER, "vo_laugh", 0, START);
+        assert!(snore != 0 && shot != 0 && laugh != 0);
+        assert_eq!(finished(), [(snore, Some(OWNER))]);
+        stop_object_sound(OWNER, None);
+        finished();
+    }
+    at_speed(1);
+    assert!(can_post_load(mounted.handle()));
+    Ok(())
+}
+
+#[test]
+fn a_voice_started_on_pause_leaves_the_earlier_voice() -> Result<()> {
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let mounted = mount()?;
+    insert_silent("vo_snore");
+    insert_silent("vo_laugh");
+    at_speed(0);
+    assert_eq!(start_object_sound(OWNER, "vo_snore", 0, START), 1);
+    assert_eq!(start_object_sound(OWNER, "vo_laugh", 0, START), 2);
+    at_speed(1);
+    assert!(finished().is_empty());
+    assert!(can_post_load(mounted.handle()));
+    Ok(())
+}
+
+#[test]
+fn at_triple_speed_a_voice_needs_an_object_without_sounds() -> Result<()> {
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let mounted = mount()?;
+    insert_silent("vo_snore");
+    insert_silent("shot");
+    at_speed(3);
+    let shot = start_object_sound(OWNER, "shot", 0, START);
+    assert_ne!(shot, 0);
+    for retain in [0, 1] {
+        assert_eq!(start_object_sound(OWNER, "vo_snore", retain, START), 0);
+    }
+    // The rule is for voices only.
+    assert_ne!(start_object_sound(OWNER, "shot", 0, START), 0);
+    stop_object_sound(OWNER, None);
+    finished();
+    assert_ne!(start_object_sound(OWNER, "vo_snore", 0, START), 0);
+    at_speed(1);
+    assert!(can_post_load(mounted.handle()));
+    Ok(())
+}
+
+#[test]
+fn a_voice_without_a_playable_event_completes_and_still_ends_the_earlier_one() -> Result<()> {
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let mounted = mount()?;
+    insert_silent("vo_snore");
+    update(|reader| {
+        reader
+            .sound_sources
+            .insert("vo_missing".into(), Source::Unplayable);
+    });
+    at_speed(1);
+    let snore = start_object_sound(OWNER, "vo_snore", 0, START);
+    let missing = start_object_sound(OWNER, "vo_missing", 0, START);
+    let mut ended = finished();
+    ended.sort_unstable();
+    assert_eq!(ended, [(snore, Some(OWNER)), (missing, Some(OWNER))]);
+    assert!(can_post_load(mounted.handle()));
+    Ok(())
+}
+
+#[test]
+fn a_playing_video_keeps_its_sound_while_its_object_is_out_of_the_scene() -> Result<()> {
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let mounted = mount()?;
+    let owner = create_model(false, true)?;
+    add_object_to_scene(owner);
+    let mut ids = Vec::new();
+    update(|reader| {
+        // One video with a sound track and one without.
+        let clip = oh_audio::ResidentPcm::new(vec![0.; 16].into(), 48_000, Some(0)).unwrap();
+        for track in [Some(clip), None] {
+            ids.push(scene_media::video::start_sound(reader, owner, track));
+        }
+    });
+    remove_object_from_manager(owner);
+    add_object_to_scene(owner);
+    assert!(finished().is_empty());
+    update(|reader| {
+        assert!(ids.iter().all(|&id| reader.sounds.is_active(id)));
+        // Nothing looked the name up as an event of the catalog.
+        assert!(reader.sound_sources.is_empty());
+    });
+    stop_object_sound(owner, Some(ids[0]));
+    assert_eq!(finished(), [(ids[0], Some(owner))]);
     assert!(can_post_load(mounted.handle()));
     Ok(())
 }

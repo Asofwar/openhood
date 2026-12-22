@@ -154,17 +154,27 @@ pub(crate) fn play(guid: u64, key: Tgi, looping: bool) -> u32 {
     };
     cancel(reader, guid);
     if audio && super::super::has_audio(reader, guid) {
-        super::super::advance_sound_clock(reader);
-        let handle = reader.sounds.reserve_event(guid, "base_tv", true);
-        if handle != 0 {
-            if let Some(pcm) = sound {
-                reader.sounds.play_resident(guid, handle, pcm, 1.);
-            }
-            player.handle = handle;
-        }
+        player.handle = start_sound(reader, guid, sound);
     }
     let handle = player.handle;
     reader.scene_media.owners.entry(guid).or_default().video = Some(player);
+    handle
+}
+
+/// Takes an ID for the video's sound, which its track plays under.
+pub(in crate::saved_native_reader) fn start_sound(
+    reader: &mut Reader,
+    guid: u64,
+    track: Option<oh_audio::ResidentPcm>,
+) -> u32 {
+    super::super::advance_sound_clock(reader);
+    let handle = reader.sounds.reserve_event(guid, "base_tv", true);
+    if handle != 0 {
+        reader.sounds.keep_outside_scene(guid, handle);
+        if let Some(pcm) = track {
+            reader.sounds.play_resident(guid, handle, pcm, 1.);
+        }
+    }
     handle
 }
 
