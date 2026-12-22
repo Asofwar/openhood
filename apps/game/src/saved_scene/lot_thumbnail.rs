@@ -350,32 +350,51 @@ mod tests {
         Ok(())
     }
 
-    /// Prints what one picture costs. The machine decides the numbers.
+    /// Prints what a picture costs. The machine decides the numbers.
     #[test]
     #[ignore = "requires OPENHOOD_GAME_DIR, OPENHOOD_BOOT_SAVE and a GPU"]
-    fn the_saved_home_is_drawn_for_its_picture() -> Result<()> {
+    fn the_home_and_the_community_lots_are_drawn_for_their_pictures() -> Result<()> {
         let _test = super::super::INSTALLED_SCENE_TEST
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let game = std::env::var_os("OPENHOOD_GAME_DIR").context("set OPENHOOD_GAME_DIR")?;
         let save = std::env::var_os("OPENHOOD_BOOT_SAVE").context("set OPENHOOD_BOOT_SAVE")?;
         let home = SavedLotSelection::open(Path::new(&save))?;
+        let package = oh_dbpf::Package::open(&home.world)?;
+        let mut lots = vec![home.key];
+        for key in home.world_lots()? {
+            let entry = package.entries().iter().find(|entry| entry.tgi == key);
+            let bytes = package.read(entry.context("missing saved lot")?)?;
+            if oh_formats::lot::parse_description(&bytes)?.class != 0 {
+                lots.push(key);
+            }
+        }
+        assert!(lots.len() > 1);
         let renderer = SavedSceneRenderer::open()?;
-        let frame = LotThumbnailV1 {
-            lot: home.key.instance,
-            extent: [256, 256],
-            first: 1,
-            last: 1,
-            ..Default::default()
-        };
-        for _ in 0..2 {
+        for key in lots {
+            let selection = SavedLotSelection {
+                world: home.world.clone(),
+                key,
+            };
+            let frame = LotThumbnailV1 {
+                lot: key.instance,
+                extent: [256, 256],
+                first: 1,
+                last: 1,
+                ..Default::default()
+            };
             let start = Instant::now();
-            let mut resident = Resident::load(&renderer, Path::new(&game), &home, None)?;
-            let loaded = start.elapsed();
-            let pixels = resident.pixels(&renderer, frame)?;
+            let mut lot = Resident::load(&renderer, Path::new(&game), &selection, None)
+                .with_context(|| format!("open {key}"))?;
+            let opened = start.elapsed();
+            let pixels = lot.pixels(&renderer, frame);
+            let pixels = pixels.with_context(|| format!("draw {key}"))?;
+            let first = start.elapsed();
+            lot.pixels(&renderer, frame)?;
             eprintln!(
-                "opened in {loaded:.1?}, drawn in {:.1?}",
-                start.elapsed() - loaded
+                "{key} opened in {opened:.1?}, first picture {:.1?}, second {:.1?}",
+                first - opened,
+                start.elapsed() - first
             );
             assert_eq!(pixels.len(), 256 * 256 * 4);
             assert!(pixels.chunks_exact(4).any(|pixel| pixel != &pixels[..4]));

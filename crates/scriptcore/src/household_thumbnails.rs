@@ -1,6 +1,6 @@
 //! Household thumbnail invalidation. See docs/scriptcore/ThumbnailManager.md.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use oh_dbpf::Tgi;
 
@@ -11,6 +11,12 @@ pub(crate) const VALIDATION: Tgi = Tgi {
     group: 0,
     instance: 1,
 };
+
+/// An edit of a lot drops its small, medium and large pictures: the outside
+/// and every floor, but not the extra large ones.
+fn follows_lot(key: &Tgi) -> bool {
+    (LARGE_LOT_IMAGE - 2..=LARGE_LOT_IMAGE).contains(&key.type_id)
+}
 
 pub(crate) fn is_image(key: Tgi) -> bool {
     matches!(
@@ -63,13 +69,19 @@ pub(crate) struct Index {
     valid: HashSet<Tgi>,
     evicted: HashSet<Tgi>,
     revisions: std::collections::HashMap<Tgi, u64>,
+    /// How often each lot was edited in this session.
+    edited_lots: BTreeMap<u64, u64>,
+    /// Pictures of edited lots drawn since the last edit.
+    redrawn: HashSet<Tgi>,
 }
 
 impl Index {
     /// Entries not owned by the household thumbnail service, and any
     /// trailing data, remain byte-for-byte identical to the saved index.
     pub(crate) fn updated_validation(&self, data: &[u8]) -> Option<Vec<u8>> {
-        if self.revisions.is_empty() || data.get(..4)? != 0x100u32.to_le_bytes() {
+        if (self.revisions.is_empty() && self.edited_lots.is_empty())
+            || data.get(..4)? != 0x100u32.to_le_bytes()
+        {
             return None;
         }
         let count = u32::from_le_bytes(data.get(4..8)?.try_into().ok()?) as usize;
@@ -81,7 +93,7 @@ impl Index {
                 group: u32::from_le_bytes(record[4..8].try_into().ok()?),
                 instance: u64::from_le_bytes(record[8..].try_into().ok()?),
             };
-            if !is_image(key) || self.valid.contains(&key) {
+            if !is_image(key) || (self.valid.contains(&key) && !self.is_stale(&key)) {
                 out.extend(record);
             }
         }
@@ -128,23 +140,65 @@ impl Index {
         self.valid.contains(key)
     }
 
+    /// The pictures of this lot no longer show it. One that is being drawn
+    /// can show the lot before the edit and is not accepted either.
+    pub(crate) fn mark_lot(&mut self, lot: u64) {
+        let edits = self.edited_lots.entry(lot).or_default();
+        *edits = edits.wrapping_add(1);
+        self.redrawn.retain(|key| key.instance != lot);
+    }
+
+    /// Whether a picture is older than the last edit of its lot. Such a
+    /// picture is shown until a new one is drawn, but never written.
+    pub(crate) fn is_stale(&self, key: &Tgi) -> bool {
+        follows_lot(key)
+            && self.edited_lots.contains_key(&key.instance)
+            && !self.redrawn.contains(key)
+    }
+
+    /// Lots whose picture in the lists of the game is stale.
+    pub(crate) fn lots_to_redraw(&self) -> BTreeSet<u64> {
+        let large = |instance| Tgi {
+            type_id: LARGE_LOT_IMAGE,
+            group: 0,
+            instance,
+        };
+        let lots = self.edited_lots.keys().copied();
+        lots.filter(|&lot| self.is_stale(&large(lot))).collect()
+    }
+
     pub(crate) fn revision(&self, key: Tgi) -> u64 {
-        self.revisions.get(&key).copied().unwrap_or_default()
+        let edits = self
+            .edited_lots
+            .get(&key.instance)
+            .filter(|_| follows_lot(&key));
+        self.revisions
+            .get(&key)
+            .copied()
+            .unwrap_or_default()
+            .wrapping_add(edits.copied().unwrap_or_default())
+    }
+
+    fn advance(&mut self, key: Tgi) {
+        let revision = self.revisions.entry(key).or_default();
+        *revision = revision.wrapping_add(1);
     }
 
     pub(crate) fn publish(&mut self, key: Tgi, revision: u64) -> bool {
         if self.revision(key) != revision {
             return false;
         }
-        self.revisions.insert(key, revision.wrapping_add(1));
+        self.advance(key);
         self.valid.remove(&key);
         self.evicted.remove(&key);
+        if self.is_stale(&key) {
+            self.redrawn.insert(key);
+        }
         true
     }
 
     pub(crate) fn expire(&mut self, key: Tgi) {
-        self.revisions
-            .insert(key, self.revision(key).wrapping_add(1));
+        self.advance(key);
         self.evicted.insert(key);
     }
 

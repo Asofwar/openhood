@@ -66,6 +66,68 @@ fn duplicate(source: &Path, target: &Path, depth: usize) -> Result<()> {
     Ok(())
 }
 
+/// The size and the time of the last change of every file, by relative path.
+/// A folder ends in a slash. Fails for a link.
+type Listing = BTreeMap<String, (u64, u64)>;
+
+fn list(path: &Path, name: &str, depth: usize, listing: &mut Listing) -> Result<()> {
+    ensure!(depth < 128, "excessive slot nesting");
+    if !kind(path)?.context("missing save entry")? {
+        let meta = fs::symlink_metadata(path)?;
+        listing.insert(name.to_owned(), (meta.file_size(), meta.last_write_time()));
+        return Ok(());
+    }
+    listing.insert(format!("{name}/"), (0, 0));
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        let leaf = entry.file_name();
+        let leaf = leaf.to_str().context("save entry is not Unicode")?;
+        list(&entry.path(), &format!("{name}/{leaf}"), depth + 1, listing)?;
+    }
+    Ok(())
+}
+
+/// What this program wrote, kept beside it. Only a save that still matches
+/// its record may be deleted: a copy has another creation time, a renamed
+/// folder another place, and a changed one other files.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Written {
+    place: String,
+    created: u64,
+    files: Listing,
+}
+
+impl Written {
+    fn path(save: &Path) -> PathBuf {
+        save.with_extension("written.json")
+    }
+
+    fn of(save: &Path, place: String) -> Result<Self> {
+        let mut files = Listing::new();
+        list(save, "", 0, &mut files)?;
+        let created = fs::symlink_metadata(save)?.creation_time();
+        Ok(Self {
+            place,
+            created,
+            files,
+        })
+    }
+
+    fn read(save: &Path) -> Result<Option<Self>> {
+        let path = Self::path(save);
+        Ok(match kind(&path)? {
+            Some(false) => Some(serde_json::from_slice(&fs::read(path)?)?),
+            _ => None,
+        })
+    }
+}
+
+fn remove(dir: &Path) {
+    if let Err(error) = fs::remove_dir_all(dir) {
+        eprintln!("Cannot delete the old save {}: {error}", dir.display());
+    }
+}
+
 impl Slots {
     fn load() -> Result<Self> {
         let dir = |key| {
@@ -120,6 +182,225 @@ impl Slots {
         Ok(kind(&path)?.map(|_| path))
     }
 
+    /// The revision directories by number.
+    fn versions(&self) -> Result<BTreeMap<u64, PathBuf>> {
+        let mut versions = BTreeMap::new();
+        for entry in fs::read_dir(&self.root)? {
+            let path = entry?.path();
+            let number = path
+                .file_name()
+                .and_then(OsStr::to_str)
+                .and_then(|name| name.strip_prefix("version-"))
+                .and_then(|number| number.parse().ok());
+            if let Some(number) = number.filter(|_| matches!(kind(&path), Ok(Some(true)))) {
+                versions.insert(number, path);
+            }
+        }
+        Ok(versions)
+    }
+
+    /// The working directory of a trip. A process that ended while
+    /// `publish_slot` replaced it left the old copy beside the new one.
+    /// The caller holds `SERIAL`.
+    fn current(&self) -> Result<Option<PathBuf>> {
+        let current = self.root.join(CURRENT);
+        if let Some(is_dir) = kind(&current)? {
+            return Ok(is_dir.then_some(current));
+        }
+        if kind(&self.root)?.is_none() {
+            return Ok(None);
+        }
+        for dir in self.versions()?.into_values().rev() {
+            let old = dir.join(PREVIOUS);
+            if kind(&old)? == Some(true) && kind(&dir.join("data.sims3"))? == Some(true) {
+                self.relocate(&old, &current)?;
+                return Ok(Some(current));
+            }
+        }
+        Ok(None)
+    }
+
+    fn place(&self, save: &Path) -> Result<String> {
+        let place = save.strip_prefix(&self.root)?;
+        let place = place.to_str().context("save path is not Unicode")?;
+        Ok(place.replace('\\', "/"))
+    }
+
+    /// Records a finished save as our own. Without the record it is only
+    /// never deleted, so a failure does not fail the save.
+    fn claim(&self, save: &Path) {
+        let result = self.place(save).and_then(|place| {
+            let written = Written::of(save, place)?;
+            Ok(fs::write(
+                Written::path(save),
+                serde_json::to_vec(&written)?,
+            )?)
+        });
+        if let Err(error) = result {
+            eprintln!("Cannot record the save {}: {error:#}", save.display());
+        }
+    }
+
+    /// Whether this program wrote the save, here, and nobody changed it.
+    fn is_own(&self, save: &Path) -> bool {
+        (|| -> Result<bool> {
+            let Some(written) = Written::read(save)? else {
+                return Ok(false);
+            };
+            let now = Written::of(save, self.place(save)?)?;
+            Ok(now.place == written.place
+                && now.created == written.created
+                && now.files == written.files)
+        })()
+        .unwrap_or(false)
+    }
+
+    /// Moves a save, and the record of one of ours with it.
+    fn relocate(&self, from: &Path, to: &Path) -> io::Result<()> {
+        let own = self.is_own(from);
+        fs::rename(from, to)?;
+        if own {
+            let _ = fs::remove_file(Written::path(from));
+            self.claim(to);
+        }
+        Ok(())
+    }
+
+    /// Whether a revision directory holds our own saves and nothing else.
+    fn is_own_revision(&self, dir: &Path) -> bool {
+        let saves = ["data.sims3", PREVIOUS].map(|name| dir.join(name));
+        let present: Vec<_> = saves.iter().filter(|save| save.exists()).collect();
+        let known = |path: PathBuf| {
+            present
+                .iter()
+                .any(|save| path == **save || path == Written::path(save))
+        };
+        !present.is_empty()
+            && fs::read_dir(dir).is_ok_and(|mut entries| {
+                entries.all(|entry| entry.is_ok_and(|entry| known(entry.path())))
+            })
+            && present.iter().all(|save| self.is_own(save))
+    }
+
+    /// Whether a directory is what an interrupted `discard` left.
+    fn is_discarded(&self, dir: &Path) -> bool {
+        (|| -> Result<bool> {
+            let name = dir.file_name().and_then(OsStr::to_str);
+            let origin = name.and_then(|name| name.strip_prefix(DISCARDED));
+            let mut records = Vec::new();
+            let mut left = Vec::new();
+            for entry in fs::read_dir(dir)? {
+                let path = entry?.path();
+                if path.extension() == Some(OsStr::new("json")) {
+                    records.push(path);
+                } else {
+                    left.push(path);
+                }
+            }
+            for record in records {
+                let written: Written = serde_json::from_slice(&fs::read(&record)?)?;
+                if written.place.split(['/', '.']).next() != origin {
+                    return Ok(false);
+                }
+                let Some(at) = left.iter().position(|save| Written::path(save) == record) else {
+                    continue;
+                };
+                let now = Written::of(&left.swap_remove(at), String::new())?;
+                if now.created != written.created
+                    || !now
+                        .files
+                        .iter()
+                        .all(|(name, file)| written.files.get(name) == Some(file))
+                {
+                    return Ok(false);
+                }
+            }
+            Ok(left.is_empty())
+        })()
+        .unwrap_or(false)
+    }
+
+    /// Deletes our own saves that no slot names and that do not hold a path
+    /// of `in_use`. The caller holds `SERIAL`.
+    fn discard_unused(&self, in_use: &[&Path]) -> Result<()> {
+        // Without the index every revision would seem unused.
+        if kind(&self.root.join("slots.json"))? != Some(false) {
+            return Ok(());
+        }
+        let mut unused = self.versions()?;
+        for entry in self.entries.values() {
+            let Some(revision) = entry.revision else {
+                continue;
+            };
+            // A named save that is gone was moved by hand, perhaps to a
+            // name that looks unused.
+            ensure!(
+                self.lookup(&entry.name)?.is_some(),
+                "a slot names a missing revision"
+            );
+            unused.remove(&revision);
+        }
+        self.current()?;
+        let mut kept = Vec::new();
+        for path in in_use {
+            match path.canonicalize() {
+                Ok(path) => kept.push(path),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let is_kept = |save: &Path| -> Result<bool> {
+            let save = save.canonicalize()?;
+            Ok(kept.iter().any(|path| path.starts_with(&save)))
+        };
+        for dir in unused.into_values() {
+            if self.is_own_revision(&dir) && !is_kept(&dir)? {
+                self.discard(&dir, None);
+            }
+        }
+        for entry in fs::read_dir(&self.root)? {
+            let path = entry?.path();
+            let name = path.file_name().and_then(OsStr::to_str);
+            let Some(name) = name.filter(|_| matches!(kind(&path), Ok(Some(true)))) else {
+                continue;
+            };
+            if name.starts_with(DISCARDED) {
+                if self.is_discarded(&path) {
+                    remove(&path);
+                }
+            } else if name.starts_with("old-") && self.is_own(&path) && !is_kept(&path)? {
+                self.discard(&path, Some(&Written::path(&path)));
+            }
+        }
+        Ok(())
+    }
+
+    /// Deletes a save completely or not at all: Windows refuses to rename a
+    /// directory while a file in it is open. The next save tries again.
+    fn discard(&self, save: &Path, record: Option<&Path>) {
+        let Some(origin) = save.file_stem().and_then(OsStr::to_str) else {
+            return;
+        };
+        let target = self.root.join(format!("{DISCARDED}{origin}"));
+        let result = match record {
+            None => fs::rename(save, &target),
+            Some(record) => fs::create_dir(&target).and_then(|()| {
+                let moved = [save, record].into_iter().try_for_each(|path| {
+                    fs::rename(path, target.join(path.file_name().unwrap_or_default()))
+                });
+                if moved.is_err() {
+                    // Only an empty directory goes.
+                    let _ = fs::remove_dir(&target);
+                }
+                moved
+            }),
+        };
+        match result {
+            Ok(()) => remove(&target),
+            Err(error) => eprintln!("Cannot delete the old save {}: {error}", save.display()),
+        }
+    }
+
     fn publish(&self) -> Result<()> {
         fs::create_dir_all(&self.root)?;
         let pending = self.root.join(format!("slots-{}.tmp", std::process::id()));
@@ -144,7 +425,15 @@ impl Slots {
         self.snapshot_from(&source)
     }
 
+    /// A finished copy.
     fn snapshot_from(&self, source: &Path) -> Result<u64> {
+        let revision = self.stage(source)?;
+        self.claim(&self.root.join(format!("version-{revision}/data.sims3")));
+        Ok(revision)
+    }
+
+    /// A copy that the caller still changes.
+    fn stage(&self, source: &Path) -> Result<u64> {
         fs::create_dir_all(&self.root)?;
         ensure!(
             !self
@@ -184,26 +473,31 @@ impl Slots {
     ) -> Result<PathBuf> {
         ensure!(component(name) && is_slot(name), "invalid save destination");
         ensure!(kind(source)? == Some(true), "missing input world directory");
-        let revision = self.snapshot_from(source)?;
+        let revision = self.stage(source)?;
         let dir = self.root.join(format!("version-{revision}"));
         let staged = dir.join("data.sims3");
         let result = (|| -> Result<PathBuf> {
             change(&staged)?;
             if name.eq_ignore_ascii_case(CURRENT) {
                 let current = self.root.join(CURRENT);
-                let old = dir.join("previous.sims3");
+                let old = dir.join(PREVIOUS);
                 if let Some(is_dir) = kind(&current)? {
                     ensure!(is_dir, "unexpected current-game file");
-                    fs::rename(&current, &old)?;
+                    self.relocate(&current, &old)?;
                 }
                 if let Err(error) = fs::rename(&staged, &current) {
                     if kind(&old)?.is_some() {
-                        fs::rename(&old, &current).context("restore previous current game")?;
+                        self.relocate(&old, &current)
+                            .context("restore previous current game")?;
                     }
                     return Err(error.into());
                 }
+                self.claim(&current);
+                // It is empty unless it keeps the replaced directory.
+                let _ = fs::remove_dir(&dir);
                 return Ok(current);
             }
+            self.claim(&staged);
             let previous_entries = self.entries.clone();
             if backup {
                 // The explicitly opened slot can live outside UserDir/Saves.
@@ -230,7 +524,7 @@ impl Slots {
             Ok(staged.clone())
         })();
         // The staging directory may also contain the sole recovery copy.
-        if result.is_err() && matches!(kind(&dir.join("previous.sims3")), Ok(None)) {
+        if result.is_err() && matches!(kind(&dir.join(PREVIOUS)), Ok(None)) {
             let _ = fs::remove_dir_all(dir);
         }
         result
@@ -375,11 +669,11 @@ pub(crate) fn ep1(name: Option<OsString>, repair: bool) -> i8 {
 /// nonempty folder as a recovery copy, and restore it if creation fails.
 pub(crate) fn reset_current(guid: u64) -> Result<Option<(PathBuf, PathBuf)>> {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let root = Slots::load()?.root;
-    reset_working_directory(&root, guid)
+    reset_working_directory(&Slots::load()?, guid)
 }
 
-fn reset_working_directory(root: &Path, guid: u64) -> Result<Option<(PathBuf, PathBuf)>> {
+fn reset_working_directory(slots: &Slots, guid: u64) -> Result<Option<(PathBuf, PathBuf)>> {
+    let root = &slots.root;
     fs::create_dir_all(root)?;
     let current = root.join(CURRENT);
     let previous = root.join(format!("old-{guid:016x}.sims3"));
@@ -390,15 +684,16 @@ fn reset_working_directory(root: &Path, guid: u64) -> Result<Option<(PathBuf, Pa
             return Ok(None);
         }
         ensure!(kind(&previous)?.is_none(), "backup already exists");
-        fs::rename(&current, &previous)?;
+        slots.relocate(&current, &previous)?;
         moved = true;
     }
     if let Err(error) = fs::create_dir(current.as_path()) {
         if moved {
-            fs::rename(&previous, &current)?;
+            slots.relocate(&previous, &current)?;
         }
         return Err(error.into());
     }
+    slots.claim(&current);
     Ok(moved.then_some((current, previous)))
 }
 
@@ -409,6 +704,10 @@ pub(crate) fn merge(names: &mut Vec<OsString>) {
 }
 
 pub(crate) const CURRENT: &str = "CurrentGame.sims3";
+/// The replaced working directory, inside the revision that replaced it.
+const PREVIOUS: &str = "previous.sims3";
+/// The first part of the name of a save that is being deleted.
+const DISCARDED: &str = "discarded-";
 
 /// World Builder publishes an entire base package in scratch. Keep the
 /// installation read-only, including when the source is an installed world
@@ -492,6 +791,18 @@ pub(crate) fn slot_name(name: &OsStr) -> Option<std::borrow::Cow<'_, str>> {
 }
 
 pub(crate) fn resolve(name: &OsStr) -> Option<PathBuf> {
+    find(name, |slots| {
+        let path = slots.root.join(CURRENT);
+        if kind(&path)?.is_some() {
+            return slots.current();
+        }
+        // A save of this process may be replacing it right now.
+        let _guard = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        slots.current()
+    })
+}
+
+fn find(name: &OsStr, current: impl FnOnce(&Slots) -> Result<Option<PathBuf>>) -> Option<PathBuf> {
     let configured = crate::save_handles::configured_slot_matches(name);
     let leaf = slot_name(name)?;
     let slots = match Slots::load() {
@@ -503,8 +814,7 @@ pub(crate) fn resolve(name: &OsStr) -> Option<PathBuf> {
         return Some(name.into());
     }
     if leaf.eq_ignore_ascii_case(CURRENT) {
-        let path = slots.root.join(CURRENT);
-        return (kind(&path).ok()? == Some(true)).then_some(path);
+        return current(&slots).ok()?;
     }
     slots.lookup(&leaf).ok()?
 }
@@ -532,11 +842,36 @@ pub(crate) fn save_game(
     Slots::load()?.publish_slot(source, &name, true, write)
 }
 
+/// The saves that this process opened. The lots of the scene are read from
+/// there for the whole session.
+static OPENED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+pub(crate) fn keep_opened(path: &Path) {
+    let mut opened = OPENED.lock().unwrap_or_else(PoisonError::into_inner);
+    if !opened.iter().any(|kept| kept == path) {
+        opened.push(path.to_owned());
+    }
+}
+
+/// Makes room after a save. The original keeps one `.backup` of each slot,
+/// which the index names. `source` is the save that the world goes on from.
+pub(crate) fn discard_old_versions(source: &Path) {
+    let _guard = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+    let opened = OPENED.lock().unwrap_or_else(PoisonError::into_inner);
+    let configured = std::env::var_os("OPENHOOD_BOOT_SAVE").map(PathBuf::from);
+    let mut in_use: Vec<_> = opened.iter().map(PathBuf::as_path).collect();
+    in_use.push(source);
+    in_use.extend(configured.as_deref().filter(|p| !p.as_os_str().is_empty()));
+    if let Err(error) = Slots::load().and_then(|slots| slots.discard_unused(&in_use)) {
+        eprintln!("Cannot delete old saves: {error:#}");
+    }
+}
+
 /// Metadata arrives after the world save. Preserve the world backup and
 /// publish a second private revision with the updated menu information.
 pub(crate) fn metadata(name: &OsStr, change: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
     let _guard = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
-    let source = resolve(name).context("save metadata has no destination")?;
+    let source = find(name, Slots::current).context("save metadata has no destination")?;
     let name = slot_name(name).context("invalid metadata slot")?;
     Slots::load()?.publish_slot(&source, &name, false, change)?;
     Ok(())
@@ -604,11 +939,11 @@ mod tests {
         assert_eq!(fs::read(source.join("local.nhd"))?, b"original");
         assert_eq!(fs::read(travel.join("local.nhd"))?, b"current");
         assert_eq!(fs::read(travel.join("away.nhd"))?, b"travel");
-        let (active, previous) = reset_working_directory(&slots.root, 9)?.unwrap();
+        let (active, previous) = reset_working_directory(&slots, 9)?.unwrap();
         assert_eq!(active, travel);
         assert_eq!(fs::read(previous.join("away.nhd"))?, b"travel");
         assert!(fs::read_dir(&active)?.next().is_none());
-        assert_eq!(reset_working_directory(&slots.root, 10)?, None);
+        assert_eq!(reset_working_directory(&slots, 10)?, None);
         Ok(())
     }
 
@@ -644,6 +979,375 @@ mod tests {
         assert_eq!(fs::read(backup.join("world.nhd"))?, b"good");
         assert!(!pending.exists());
         Ok(())
+    }
+
+    /// The process ended between the two renames that replace the working
+    /// directory of a trip.
+    #[test]
+    fn a_working_directory_lost_by_a_killed_save_comes_back() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let source = tmp.path().join("Live.sims3");
+        fs::create_dir(&source)?;
+        let root = tmp.path().join("private");
+        let write =
+            |text: &'static [u8]| move |dir: &Path| Ok(fs::write(dir.join("world.nhd"), text)?);
+        let mut slots = Slots::open(None, root.clone())?;
+        assert_eq!(slots.current()?, None);
+        let current = slots.publish_slot(&source, CURRENT, true, write(b"home"))?;
+        slots.publish_slot(&current, CURRENT, true, write(b"abroad"))?;
+        assert_eq!(slots.current()?, Some(current.clone()));
+        fs::remove_dir_all(&current)?;
+        assert_eq!(slots.current()?, None, "an old copy of a finished save");
+
+        let killed = root.join("version-7");
+        for (name, text) in [("data.sims3", "new"), ("previous.sims3", "abroad")] {
+            fs::create_dir_all(killed.join(name))?;
+            fs::write(killed.join(name).join("world.nhd"), text)?;
+        }
+        let slots = Slots::open(None, root)?;
+        assert_eq!(slots.current()?, Some(current.clone()));
+        assert_eq!(fs::read(current.join("world.nhd"))?, b"abroad");
+        assert!(!killed.join("previous.sims3").exists());
+        assert_eq!(slots.current()?, Some(current));
+        Ok(())
+    }
+
+    #[test]
+    fn only_own_revisions_that_nothing_names_are_deleted() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let source = tmp.path().join("Live.sims3");
+        fs::create_dir(&source)?;
+        fs::write(source.join("world.nhd"), b"original")?;
+        let root = tmp.path().join("private");
+        let mut slots = Slots::open(None, root.clone())?;
+        let first = slots.publish_slot(&source, "Live.sims3", true, |_| Ok(()))?;
+        // The menu data makes another revision, and so does every save.
+        let mut latest = slots.publish_slot(&first, "Live.sims3", false, |_| Ok(()))?;
+        let mut saved = Vec::new();
+        for _ in 0..2 {
+            let world = slots.publish_slot(&latest, "Live.sims3", true, |_| Ok(()))?;
+            latest = slots.publish_slot(&world, "Live.sims3", false, |_| Ok(()))?;
+            saved.push(world);
+        }
+        let loaded = saved[1].clone();
+        slots.publish_slot(&latest, CURRENT, true, |_| Ok(()))?;
+        slots.publish_slot(&latest, CURRENT, true, |_| Ok(()))?;
+        reset_working_directory(&slots, 5)?;
+        slots.publish_slot(&latest, CURRENT, true, |_| Ok(()))?;
+        let foreign = ["version-900", "version-mine", "old-mine.sims3", "notes"];
+        for name in foreign {
+            fs::create_dir(root.join(name))?;
+            fs::write(root.join(name).join("mine.txt"), b"keep")?;
+        }
+        let index = fs::read(root.join("slots.json"))?;
+        fs::remove_file(root.join("slots.json"))?;
+        let before = fs::read_dir(&root)?.count();
+        slots.discard_unused(&[&loaded])?;
+        assert_eq!(fs::read_dir(&root)?.count(), before, "no index to go by");
+        fs::write(root.join("slots.json"), index)?;
+
+        slots.discard_unused(&[&loaded, &source])?;
+        let backup = slots.lookup("Live.sims3.backup")?.context("a backup")?;
+        let revision = |data: &Path| Some(data.parent()?.file_name()?.to_owned());
+        let mut expected: Vec<_> = foreign.map(OsString::from).into();
+        expected.extend([CURRENT, "CurrentGame.written.json", "slots.json"].map(OsString::from));
+        expected.extend(
+            [&loaded, &latest, &backup]
+                .into_iter()
+                .filter_map(|p| revision(p)),
+        );
+        let mut left = fs::read_dir(&root)?
+            .map(|entry| Ok(entry?.file_name()))
+            .collect::<Result<Vec<_>>>()?;
+        left.sort();
+        expected.sort();
+        assert_eq!(left, expected);
+        assert_eq!(fs::read(latest.join("world.nhd"))?, b"original");
+        assert_eq!(fs::read(source.join("world.nhd"))?, b"original");
+        Ok(())
+    }
+
+    /// A store in which `Live` has a backup, with the first version that
+    /// this program wrote. Nothing names it any more.
+    fn store_with_an_old_version(root: &Path) -> Result<(Slots, PathBuf)> {
+        let source = root.join("Live.sims3");
+        fs::create_dir(&source)?;
+        fs::write(source.join("world.nhd"), b"original")?;
+        let mut slots = Slots::open(None, root.join("private"))?;
+        let old = slots.publish_slot(&source, "Live.sims3", true, |dir| {
+            Ok(fs::write(dir.join("world.nhd"), b"old")?)
+        })?;
+        slots.publish_slot(&source, "Other.sims3", false, |_| Ok(()))?;
+        for text in [b"backup", b"latest"] {
+            let latest = slots.lookup("Live.sims3")?.context("a save")?;
+            slots.publish_slot(&latest, "Live.sims3", true, |dir| {
+                Ok(fs::write(dir.join("world.nhd"), text)?)
+            })?;
+        }
+        Ok((slots, old))
+    }
+
+    fn world_of(slots: &Slots, name: &str) -> Result<Vec<u8>> {
+        let save = slots.lookup(name)?.context("missing slot")?;
+        Ok(fs::read(save.join("world.nhd"))?)
+    }
+
+    fn assert_slots_whole(slots: &Slots) -> Result<()> {
+        assert_eq!(world_of(slots, "Live.sims3")?, b"latest");
+        assert_eq!(world_of(slots, "Live.sims3.backup")?, b"backup");
+        assert_eq!(world_of(slots, "Other.sims3")?, b"original");
+        Ok(())
+    }
+
+    #[test]
+    fn the_unnamed_version_of_the_store_is_deleted_whole() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let (slots, old) = store_with_an_old_version(tmp.path())?;
+        assert!(old.exists());
+        slots.discard_unused(&[])?;
+        assert!(!old.parent().context("a revision")?.exists());
+        assert_slots_whole(&slots)?;
+        assert_eq!(slots.versions()?.len(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn a_save_of_the_original_survives_its_own_slot_in_the_store() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let real = tmp.path().join("Saves");
+        let source = real.join("Town.sims3");
+        fs::create_dir_all(&source)?;
+        fs::write(source.join("world.nhd"), b"original")?;
+        let untouched = Written::of(&source, String::new())?;
+        let mut slots = Slots::open(Some(real.clone()), real.join("../private"))?;
+        for _ in 0..4 {
+            let latest = slots.lookup("Town.sims3")?.context("a save")?;
+            slots.publish_slot(&latest, "Town.sims3", true, |dir| {
+                Ok(fs::write(dir.join("world.nhd"), b"ours")?)
+            })?;
+            slots.discard_unused(&[])?;
+        }
+        assert_eq!(slots.versions()?.len(), 2, "the save and its backup");
+        slots.change("Town.sims3", None, false)?;
+        slots.discard_unused(&[])?;
+        assert_eq!(slots.versions()?.len(), 1, "the backup");
+        let now = Written::of(&source, String::new())?;
+        assert_eq!(
+            (now.created, now.files),
+            (untouched.created, untouched.files)
+        );
+        assert_eq!(fs::read_dir(&real)?.count(), 1);
+
+        // The same save copied into the store by hand has no record.
+        let by_hand = slots.root.join("version-70/data.sims3");
+        fs::create_dir(slots.root.join("version-70"))?;
+        duplicate(&source, &by_hand, 0)?;
+        slots.discard_unused(&[])?;
+        assert_eq!(fs::read(by_hand.join("world.nhd"))?, b"original");
+        Ok(())
+    }
+
+    #[test]
+    fn nothing_is_deleted_without_a_readable_index_and_all_its_saves() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let (slots, old) = store_with_an_old_version(tmp.path())?;
+        let index = slots.root.join("slots.json");
+        let good = fs::read(&index)?;
+        for bad in [&b""[..], b"{", b"[]", &good[..good.len() / 2], &[0; 64]] {
+            fs::write(&index, bad)?;
+            assert!(Slots::open(None, slots.root.clone())
+                .and_then(|slots| slots.discard_unused(&[]))
+                .is_err());
+        }
+        fs::remove_file(&index)?;
+        fs::create_dir(&index)?;
+        assert!(Slots::open(None, slots.root.clone()).is_err());
+        fs::remove_dir(&index)?;
+        Slots::open(None, slots.root.clone())?.discard_unused(&[])?;
+        fs::write(&index, good)?;
+        assert_eq!(slots.versions()?.len(), 5);
+
+        // The version that the slot names now looks like one without a slot.
+        let named = slots.lookup("Live.sims3")?.context("a save")?;
+        let named = named.parent().context("a revision")?;
+        let moved = slots.root.join("version-80");
+        fs::rename(named, &moved)?;
+        assert!(slots.discard_unused(&[]).is_err());
+        assert!(old.exists() && moved.exists());
+        fs::rename(moved, named)?;
+        slots.discard_unused(&[])?;
+        assert!(!old.exists());
+        assert_slots_whole(&slots)
+    }
+
+    #[test]
+    fn a_version_that_two_slots_name_stays_until_both_are_gone() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let (mut slots, _) = store_with_an_old_version(tmp.path())?;
+        let shared = slots.revision("Other.sims3")?;
+        slots.map("Twin.sims3", Some(shared));
+        slots.publish()?;
+        slots.change("Other.sims3", None, false)?;
+        slots.discard_unused(&[])?;
+        assert_eq!(world_of(&slots, "Twin.sims3")?, b"original");
+        slots.change("Twin.sims3", None, false)?;
+        slots.discard_unused(&[])?;
+        assert!(!slots.versions()?.contains_key(&shared));
+        assert_eq!(world_of(&slots, "Live.sims3")?, b"latest");
+        Ok(())
+    }
+
+    /// A panic leaves the files as a killed process does: nothing cleans up.
+    #[test]
+    fn a_save_killed_at_any_step_loses_no_named_save() -> Result<()> {
+        for step in 0..6 {
+            let tmp = tempfile::tempdir()?;
+            let (mut slots, _) = store_with_an_old_version(tmp.path())?;
+            let latest = slots.lookup("Live.sims3")?.context("a save")?;
+            match step {
+                0 => fs::create_dir(slots.root.join("version-90"))?,
+                1..=3 => {
+                    let killed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        slots.publish_slot(&latest, "Live.sims3", true, |dir| {
+                            let world = dir.join("world.nhd");
+                            match step {
+                                1 => fs::remove_file(world)?,
+                                2 => fs::write(world, b"ha")?,
+                                _ => fs::write(world, b"whole")?,
+                            }
+                            panic!("killed at step {step}")
+                        })
+                    }));
+                    assert!(killed.is_err());
+                }
+                // The new version is whole, and then the next index too.
+                _ => {
+                    let revision = slots.snapshot("Live.sims3")?;
+                    if step == 5 {
+                        let pending = slots.root.join("slots-1.tmp");
+                        fs::write(pending, format!("{{\"live.sims3\":{revision}"))?;
+                    }
+                }
+            }
+            let mut slots = Slots::open(None, slots.root.clone())?;
+            slots.discard_unused(&[])?;
+            assert_slots_whole(&slots).with_context(|| format!("step {step}"))?;
+            slots.publish_slot(&latest, "Live.sims3", true, |dir| {
+                Ok(fs::write(dir.join("world.nhd"), b"next")?)
+            })?;
+            slots.discard_unused(&[])?;
+            assert_eq!(world_of(&slots, "Live.sims3")?, b"next");
+            assert_eq!(world_of(&slots, "Live.sims3.backup")?, b"latest");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn copies_renamed_and_changed_versions_are_not_ours_to_delete() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let (slots, old) = store_with_an_old_version(tmp.path())?;
+        let old = old.parent().context("a revision")?;
+        let copy = slots.root.join("version-70");
+        duplicate(old, &copy, 0)?;
+        let renamed = slots.root.join("version-71");
+        fs::rename(old, &renamed)?;
+        // A copy put where the version was, as from a backup of the store.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        duplicate(&copy, old, 0)?;
+        slots.discard_unused(&[])?;
+        for dir in [&copy, &renamed] {
+            assert_eq!(fs::read(dir.join("data.sims3/world.nhd"))?, b"old");
+        }
+
+        fs::remove_dir_all(old)?;
+        fs::rename(&renamed, old)?;
+        for extra in ["data.sims3/mine.txt", "mine.txt"] {
+            fs::write(old.join(extra), b"mine")?;
+            slots.discard_unused(&[])?;
+            assert!(old.join(extra).exists());
+            fs::remove_file(old.join(extra))?;
+        }
+        let world = old.join("data.sims3/world.nhd");
+        fs::write(&world, b"longer")?;
+        slots.discard_unused(&[])?;
+        assert_eq!(fs::read(world)?, b"longer");
+        assert_slots_whole(&slots)
+    }
+
+    #[test]
+    fn a_link_in_the_store_is_neither_followed_nor_deleted() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let (slots, old) = store_with_an_old_version(tmp.path())?;
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(outside.join("data.sims3"))?;
+        fs::write(outside.join("data.sims3/world.nhd"), b"mine")?;
+        let link = |at: &Path| -> Result<()> {
+            let made = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .args([at, &outside])
+                .output()?;
+            ensure!(made.status.success(), "no junction made");
+            Ok(())
+        };
+        link(&slots.root.join("version-70"))?;
+        link(&slots.root.join("old-0000000000000007.sims3"))?;
+        link(&slots.root.join("discarded-version-7"))?;
+        let inside = old.join("link");
+        link(&inside)?;
+        slots.discard_unused(&[])?;
+        assert!(old.join("world.nhd").exists(), "it holds a link");
+        fs::remove_dir(&inside)?;
+        slots.discard_unused(&[])?;
+        assert!(!old.exists());
+        assert_eq!(fs::read(outside.join("data.sims3/world.nhd"))?, b"mine");
+        assert!(slots.root.join("version-70").exists());
+        assert_slots_whole(&slots)
+    }
+
+    #[test]
+    fn an_open_file_keeps_the_whole_version_until_a_later_save() -> Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let tmp = tempfile::tempdir()?;
+        let (slots, old) = store_with_an_old_version(tmp.path())?;
+        fs::write(old.join("a.package"), b"first")?;
+        slots.claim(&old);
+        // Read by others, read and deleted by others, and by nobody.
+        for share in [1, 1 | 4, 0] {
+            let open = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(share)
+                .open(old.join("world.nhd"))?;
+            slots.discard_unused(&[])?;
+            assert!(old.join("a.package").exists() && old.join("world.nhd").exists());
+            assert_slots_whole(&slots)?;
+            drop(open);
+        }
+        slots.discard_unused(&[])?;
+        assert!(!old.exists());
+        assert_slots_whole(&slots)
+    }
+
+    #[test]
+    fn a_deletion_that_was_killed_is_finished_but_no_other_folder() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let (slots, old) = store_with_an_old_version(tmp.path())?;
+        fs::write(old.join("a.package"), b"first")?;
+        slots.claim(&old);
+        let old = old.parent().context("a revision")?;
+        let name = old.file_name().and_then(OsStr::to_str).context("a name")?;
+        let half = slots.root.join(format!("{DISCARDED}{name}"));
+        fs::rename(old, &half)?;
+        fs::remove_file(half.join("data.sims3/a.package"))?;
+        let copy = slots.root.join("discarded-version-70");
+        duplicate(&half, &copy, 0)?;
+        fs::write(half.join("data.sims3/mine.txt"), b"mine")?;
+        slots.discard_unused(&[])?;
+        assert!(half.exists());
+        fs::remove_file(half.join("data.sims3/mine.txt"))?;
+        slots.discard_unused(&[])?;
+        assert!(!half.exists());
+        assert!(copy.join("data.sims3/world.nhd").exists());
+        assert_slots_whole(&slots)
     }
 
     #[test]

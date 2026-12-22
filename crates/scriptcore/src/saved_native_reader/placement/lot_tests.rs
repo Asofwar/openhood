@@ -2958,6 +2958,39 @@ fn a_portal_slot_follows_every_edit_as_the_refreshed_tables_do() {
     });
 }
 
+/// The lot is one of the world, as for the tools and the seasons.
+fn with_known_lot(run: impl FnOnce()) {
+    with_lot(|_| {
+        let mut readers = READERS.lock().unwrap();
+        readers.active.as_mut().unwrap().lot_ids.insert(LOT);
+        drop(readers);
+        run();
+    });
+}
+
+#[test]
+fn a_season_layout_makes_the_lot_due_for_a_picture() {
+    use crate::{
+        save_resource_scope::lots_to_redraw, saved_native_reader::world_weather::regenerate,
+    };
+    with_known_lot(|| {
+        regenerate(LOT + 1);
+        assert!(lots_to_redraw().is_empty());
+        regenerate(LOT);
+        assert_eq!(lots_to_redraw(), [LOT].into());
+    });
+}
+
+#[test]
+fn the_object_tools_make_the_lot_due_for_a_picture() {
+    use crate::{save_resource_scope::lots_to_redraw, saved_native_reader::tool_edit};
+    with_known_lot(|| {
+        assert!(lots_to_redraw().is_empty());
+        assert!(tool_edit::remove(LOT, 8));
+        assert_eq!(lots_to_redraw(), [LOT].into());
+    });
+}
+
 /// Undo, attachment and destruction change where the owner stands, and with
 /// it which portals the next question reads.
 #[test]

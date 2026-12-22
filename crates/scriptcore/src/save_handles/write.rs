@@ -222,6 +222,12 @@ impl Active {
             (packed - collected).as_millis(),
             (start.elapsed() - packed).as_millis(),
         );
+        match read_back(&path, &self.file, &bytes) {
+            Ok(()) => save_changes::discard_old_versions(&path),
+            Err(error) => {
+                eprintln!("Old saves stay, the new one does not read back: {error:#}");
+            }
+        }
         world.source = path;
         if !travel {
             saves.current = Some(target);
@@ -255,6 +261,15 @@ impl Active {
         self.check_package()?;
         save_changes::publish_world(&name, &bytes)
     }
+}
+
+/// Whether a published save can be opened again and has the packed world.
+fn read_back(slot: &Path, file: &str, world: &[u8]) -> Result<()> {
+    ensure!(
+        std::fs::read(slot.join(file))? == world,
+        "the saved world differs"
+    );
+    IndexedSaveSlot::open(slot).map(drop)
 }
 
 /// Preserve original DBPF order and compressed bodies. Insert replacements
