@@ -15,6 +15,7 @@ use std::{ffi::c_void, ptr};
 
 mod blueprint;
 mod gesture;
+mod grid;
 mod history;
 mod parcel;
 mod scene;
@@ -23,12 +24,15 @@ pub(crate) use super::lot_terrain::tools::{brush_ready, Stroke};
 #[cfg(test)]
 pub(super) use gesture::try_build;
 pub(crate) use gesture::{build, finish_area, roof_selection, Gesture};
+pub(crate) use grid::aim;
+#[cfg(test)]
+pub(super) use grid::on_floor;
 pub(crate) use history::terrain;
 pub(super) use history::History;
 pub(crate) use history::{change_history, flush, replace, report, submit_finish};
 #[cfg(test)]
 pub(super) use history::{
-    delete as record_delete, placed as record_placed, restore_suspended, suspend,
+    delete as record_delete, placed as record_placed, record_realized, restore_suspended, suspend,
 };
 pub(crate) use parcel::parcel;
 pub(crate) use structure::submit_roof;
@@ -165,18 +169,10 @@ fn is_blueprint(object: &Subject) -> bool {
         .is_some_and(|product| product.build_categories & (1 << 28) != 0)
 }
 
-/// A room plan is neither charged nor refused, whatever it holds.
-fn free_blueprint(lot: u64, object: &Subject) -> bool {
-    let free = play_mode() == Some(user_tools::PlayMode::Blueprint) || is_blueprint(object);
-    if free {
-        funds::blueprint_is_free(lot);
-    }
-    free
-}
-
-/// What a held object costs when it is put down. `None` refuses it.
-fn cost(lot: u64, object: &Subject, created: bool) -> Option<f32> {
-    if !created || free_blueprint(lot, object) {
+/// What a held object costs when it is put down. `None` refuses it. A room
+/// plan itself is free, and its furniture is paid when the room is built.
+fn cost(object: &Subject, created: bool) -> Option<f32> {
+    if !created || is_blueprint(object) {
         return Some(0.);
     }
     funds::purchase(object.key)
@@ -195,12 +191,7 @@ pub(crate) fn has_blueprint() -> bool {
 
 pub(crate) fn realize(lot: u64) -> bool {
     match blueprint::realize(lot) {
-        Ok(changed) => {
-            if changed {
-                funds::blueprint_is_free(lot);
-            }
-            changed
-        }
+        Ok(changed) => changed,
         Err(error) => {
             eprintln!("Could not realize room plan on lot {lot:016X}. {error:#}");
             false
@@ -222,7 +213,7 @@ pub(crate) fn delete_blueprints() {
     if objects.is_empty() {
         return;
     }
-    if history::delete(id, objects, true, user_tools::running(), 0.)
+    if history::delete(id, objects, true, user_tools::running(), || 0., false)
         && held != 0
         && super::object_manager_id(held) == 0
     {
@@ -271,15 +262,21 @@ pub(crate) fn world_subject(item: Subject) -> Option<u64> {
         .filter(|&m| m != 0 && m == reader.global_object_group)
 }
 
+/// Deletes one object of a lot as the tool does.
+#[cfg(test)]
+pub(super) fn remove(lot: u64, id: u64) -> bool {
+    history::delete(lot, vec![id], false, true, || 0., false)
+}
+
 pub(crate) fn delete_world(id: u64) -> bool {
     let Some(manager) = subject(id).and_then(world_subject) else {
         return false;
     };
-    history::delete(manager, vec![id], false, true, 0.)
+    history::delete(manager, vec![id], false, true, || 0., false)
 }
 
-/// An object that goes to the family inventory is not `sold`.
-pub(crate) fn delete(id: u64, held: bool, sold: bool) -> bool {
+/// A `stowed` object goes to the family inventory and is not sold.
+pub(crate) fn delete(id: u64, held: bool, stowed: bool) -> bool {
     let Some(s) = subject(id) else {
         return false;
     };
@@ -289,12 +286,15 @@ pub(crate) fn delete(id: u64, held: bool, sold: bool) -> bool {
     if s.owner != Some(lot) || denied(s, held, true).is_some() {
         return false;
     }
-    let paid = if !sold || free_blueprint(lot, &s) {
-        0.
-    } else {
-        funds::sale(id, s.key, s.script)
+    // The scripts name the value after they heard that the hand took it.
+    let paid = || {
+        if stowed || is_blueprint(&s) {
+            0.
+        } else {
+            funds::sale(id, s.key, s.script)
+        }
     };
-    history::delete(lot, vec![id], false, true, paid)
+    history::delete(lot, vec![id], false, true, paid, stowed)
 }
 
 pub(crate) fn find_slot(id: u64, owner: u64, point: [f32; 3]) -> Option<NativeTransform> {
@@ -332,15 +332,18 @@ pub(crate) fn place_in_slot(id: u64, target: NativeTransform, created: bool) -> 
     let Some(item) = subject(id) else {
         return Placing::Invalid;
     };
-    if item.sim || (item.script && !events::world(26, id, 0)) {
+    if item.sim {
         return Placing::Invalid;
     }
     if slot_links::can_attach(id, parent.guid, parent.slot_hash, None) != 0 {
         return Placing::Invalid;
     }
-    let Some(paid) = cost(lot, &item, created) else {
+    let Some(paid) = cost(&item, created) else {
         return Placing::CannotAfford;
     };
+    if item.script && !events::world(26, id, 0) {
+        return Placing::Invalid;
+    }
     let Ok(mut readers) = READERS.lock() else {
         return Placing::Invalid;
     };
@@ -455,15 +458,15 @@ pub(crate) fn place(
     if world && !created && world_subject(s).is_none() {
         return Placing::Invalid;
     }
-    if !world && s.script && !events::world(26, id, 0) {
-        return Placing::Invalid;
-    }
     if !can_place(id, target, created, turn, world) {
         return Placing::Invalid;
     }
-    let Some(paid) = cost(lot, &s, created) else {
+    let Some(paid) = cost(&s, created) else {
         return Placing::CannotAfford;
     };
+    if !world && s.script && !events::world(26, id, 0) {
+        return Placing::Invalid;
+    }
     let angle = turn as f32 * std::f32::consts::FRAC_PI_4;
     let Some((from, to)) = (if s.owner == Some(0) && created {
         let forward = [angle.sin(), 0., angle.cos()];

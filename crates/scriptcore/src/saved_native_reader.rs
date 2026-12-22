@@ -353,6 +353,8 @@ pub(crate) struct Reader {
     #[cfg(native_stubs)]
     terrain_edits: HashMap<u64, lot_terrain::Surface>,
     #[cfg(native_stubs)]
+    terrain_objects: lot_terrain::objects::Known,
+    #[cfg(native_stubs)]
     tool_history: tool_edit::History,
     global_object_group: u64,
     pub(crate) locations: location_events::Locations,
@@ -954,6 +956,8 @@ impl SavedNativeReader {
             lot_focus: lot_focus::Focus::new(),
             #[cfg(native_stubs)]
             terrain_edits: HashMap::new(),
+            #[cfg(native_stubs)]
+            terrain_objects: Default::default(),
             #[cfg(native_stubs)]
             tool_history: tool_edit::History::default(),
             global_object_group,
@@ -3311,17 +3315,30 @@ fn manager_for_position(
     requested: u64,
     position: [f32; 3],
 ) -> Option<u64> {
-    if !position.into_iter().all(f32::is_finite) {
-        return None;
-    }
-    if requested != 0 {
+    if requested != 0 && position.into_iter().all(f32::is_finite) {
         return (requested == global || known.contains(&requested)).then_some(requested);
     }
-    if position == DETACHED_POSITION {
-        return (global != 0).then_some(global);
+    manager_at(global, routing, position).ok()
+}
+
+/// As [`manager_for_position`] without a requested manager. The error names
+/// the check that failed.
+#[cfg(native_stubs)]
+fn manager_at(
+    global: u64,
+    routing: Option<&SavedWorldRouting>,
+    position: [f32; 3],
+) -> Result<u64, String> {
+    if !position.into_iter().all(f32::is_finite) {
+        return Err("position".to_owned());
     }
-    let lot = lot_among(&routing?.lots, position).ok()?;
+    let lot = if position == DETACHED_POSITION {
+        None
+    } else {
+        lot_among(&routing.ok_or("no_routing")?.lots, position)?
+    };
     lot.or((global != 0).then_some(global))
+        .ok_or_else(|| "no_global_manager".to_owned())
 }
 
 /// What the routing rectangle of a lot tells about the lot's own frame.
@@ -3356,36 +3373,42 @@ fn frame_side([min_x, min_z, max_x, max_z]: [f32; 4], [x, _, z]: [f32; 3]) -> Fr
 }
 
 /// The lot whose own frame holds X and Z, as TS3W picks it; the height takes
-/// no part. The order of TS3W's lot list is not established, so a point that
-/// two frames hold stays undecided. The error names the check that failed.
+/// no part. Of two lots whose frames hold the point the world's list names one
+/// first. The error names the check that failed.
 #[cfg(native_stubs)]
 fn lot_among(
     lots: &[oh_formats::lot_routing::LotPlacement],
     position: [f32; 3],
 ) -> Result<Option<u64>, String> {
     let [x, _, z] = position;
+    let mounted = || {
+        let package = crate::save_resource_scope::active_package();
+        package.map_err(|_| "save_scope".to_owned())
+    };
     let mut selected = None;
     for lot in lots {
         let id = lot.id();
         let holds = match frame_side(lot.local_bounds(), lot.world_to_local([x, 0.0, z])) {
             FrameSide::Inside => true,
             FrameSide::Outside => false,
-            FrameSide::Open(guess) => {
-                let package = crate::save_resource_scope::active_package();
-                match package.map_err(|_| "save_scope".to_owned())? {
-                    Some(package) => crate::save_handles::lot_frame_holds(&package, id, position)
-                        .map_err(|error| {
-                        format!("lot_frame lot={id:016X} error=\"{error:#}\"")
-                    })?,
-                    None => guess.ok_or_else(|| format!("lot_bounds lot={id:016X}"))?,
-                }
-            }
+            FrameSide::Open(guess) => match mounted()? {
+                Some(package) => crate::save_handles::lot_frame_holds(&package, id, position)
+                    .map_err(|error| format!("lot_frame lot={id:016X} error=\"{error:#}\""))?,
+                None => guess.ok_or_else(|| format!("lot_bounds lot={id:016X}"))?,
+            },
         };
-        if holds {
-            if let Some(first) = selected.replace(id) {
-                return Err(format!("two_lots lots={first:016X},{id:016X}"));
-            }
+        if !holds {
+            continue;
         }
+        selected = Some(match (selected, mounted()?) {
+            (None, _) => id,
+            (Some(first), Some(package)) => {
+                crate::save_handles::first_listed_lot(&package, [first, id]).map_err(|error| {
+                    format!("two_lots lots={first:016X},{id:016X} error=\"{error:#}\"")
+                })?
+            }
+            (Some(first), None) => return Err(format!("two_lots lots={first:016X},{id:016X}")),
+        });
     }
     Ok(selected)
 }

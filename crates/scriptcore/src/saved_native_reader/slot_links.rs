@@ -14,8 +14,8 @@ pub(super) use clearance::tool_slots;
 mod placement;
 #[cfg(native_stubs)]
 pub(super) use attach::{
-    advance, attach, attach_bone_in, attach_to_joint, follow_saved_bones, refresh_owner,
-    restore_attachment, Joint, NO_BONE,
+    advance, attach, attach_bone_in, attach_to_joint, follow_holder, follow_saved_bones,
+    refresh_owner, restore_attachment, Joint, NO_BONE,
 };
 #[cfg(native_stubs)]
 pub(crate) use attach::{attach_bone, attach_to_slot, attach_with_offset, set_rig};

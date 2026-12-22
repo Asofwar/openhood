@@ -60,8 +60,7 @@ fn jet_uv(corner: vec2<f32>, age: f32, seed: f32) -> vec2<f32> {
     return (uv + origin) * jet.frames.zw;
 }
 
-@vertex
-fn jet_vertex(
+struct JetInput {
     @location(0) corner_clock: vec4<f32>,
     @location(1) lifetimes: vec4<f32>,
     @location(2) speeds: vec4<f32>,
@@ -77,15 +76,25 @@ fn jet_vertex(
     @location(12) yaw_clock: vec4<f32>,
     @location(13) rate: vec4<f32>,
     @location(14) projection_scale: vec4<f32>,
-) -> JetOutput {
-    let dynamic = yaw_clock.w != 0.0;
-    let phase = jet_phase(corner_clock.zw, yaw_clock.z,
-        select(jet.authored_rate, rate, dynamic), dynamic || jet.options.x != 0.0);
+}
+
+// A drop or quad of a stream at one phase of its timeline.
+struct JetDrop {
+    clip: vec4<f32>,
+    uv: vec2<f32>,
+    ramp: vec2<f32>,
+    normal: vec3<f32>,
+    fog: f32,
+    world: vec3<f32>,
+}
+
+// A negative phase has no visible birth.
+fn jet_place(input: JetInput, phase: f32) -> JetDrop {
     let time = vec4(phase * jet.timeline.x);
-    let lifetime = select(lifetimes, vec4(jet.force_lifetime.w), jet.force_lifetime.w > 0.0);
+    let lifetime = select(input.lifetimes, vec4(jet.force_lifetime.w), jet.force_lifetime.w > 0.0);
     let live = step(jet.births, time) * (1.0 - step(jet.births + lifetime, time));
     let duration = dot(live, lifetime);
-    var out: JetOutput;
+    var out: JetDrop;
     // This scene uses the installed clear-noon profile.
     if phase < 0.0 || duration <= 0.0 || jet.tint.a <= 0.003 || jet.orientation.z > 0.0 {
         out.clip = vec4(0.0, 0.0, 2.0, 1.0);
@@ -93,23 +102,23 @@ fn jet_vertex(
     }
     let age = dot(time - jet.births, live);
     let progress = age / duration;
-    let seed = dot(ramp, live);
-    let origin = vec3(dot(ox, live), dot(oy, live), dot(oz, live));
-    let direction = vec3(dot(dx, live), dot(dy, live), dot(dz, live));
-    let initial = direction * dot(speeds, live);
+    let seed = dot(input.ramp, live);
+    let origin = vec3(dot(input.ox, live), dot(input.oy, live), dot(input.oz, live));
+    let direction = vec3(dot(input.dx, live), dot(input.dy, live), dot(input.dz, live));
+    let initial = direction * dot(input.speeds, live);
     let motion = mix(initial * age, jet.velocity.xyz * age, jet.velocity.w);
     let local = origin + jet.offset_stretch.xyz + motion + 0.5 * jet.force_lifetime.xyz * age * age;
-    let yaw = yaw_clock.xy;
-    let center = placement.xyz + placement.w * rotate_y(local, yaw);
-    let corner = corner_clock.xy;
+    let yaw = input.yaw_clock.xy;
+    let center = input.placement.xyz + input.placement.w * rotate_y(local, yaw);
+    let corner = input.corner_clock.xy;
     let size = mix(jet.sizes.xy, jet.sizes.zw, progress);
     let axis = direction + jet.velocity.xyz * jet.velocity.w + jet.force_lifetime.xyz * age;
     var world = center;
     var offset = vec2(0.0);
     if jet.orientation.x != 0.0 {
-        let along = rotate_y(axis, yaw) * placement.w;
+        let along = rotate_y(axis, yaw) * input.placement.w;
         let side = normalize(cross(center - sunlight.camera_eye.xyz, along));
-        let span = size * projection_scale.xy;
+        let span = size * input.projection_scale.xy;
         world += side * corner.x * span.x
             + along * jet.offset_stretch.w * (corner.y + 1.0) * span.y * 0.5;
     } else if jet.orientation.y != 0.0 {
@@ -118,9 +127,9 @@ fn jet_vertex(
         let v = cross(u, n);
         world += u * corner.x * size.x + v * corner.y * size.y;
     } else {
-        offset = corner * size * projection_scale.xy;
+        offset = corner * size * input.projection_scale.xy;
         if jet.atlas.w != 0.0 {
-            let angle = age * dot(spins, live);
+            let angle = age * dot(input.spins, live);
             offset = offset.yx * cos(angle) + vec2(-offset.x, offset.y) * sin(angle);
         }
     }
@@ -129,11 +138,20 @@ fn jet_vertex(
     out.ramp = vec2(progress, seed);
     out.normal = normalize(local - origin + normalize(direction) * 0.05);
     out.fog = terrain_fog_weight(distance(world, sunlight.camera_eye.xyz));
+    out.world = world;
     return out;
 }
 
-@fragment
-fn jet_fragment(input: JetOutput) -> @location(0) vec4<f32> {
+@vertex
+fn jet_vertex(input: JetInput) -> JetOutput {
+    let dynamic = input.yaw_clock.w != 0.0;
+    let phase = jet_phase(input.corner_clock.zw, input.yaw_clock.z,
+        select(jet.authored_rate, input.rate, dynamic), dynamic || jet.options.x != 0.0);
+    let drop = jet_place(input, phase);
+    return JetOutput(drop.clip, drop.uv, drop.ramp, drop.normal, drop.fog);
+}
+
+fn jet_color(input: JetOutput) -> vec4<f32> {
     let atlas = textureSample(diffuse, diffuse_sampler, input.uv);
     var color = atlas.rgb * jet.tint.rgb;
     var alpha = atlas.a * jet.tint.a * (1.0 - input.ramp.x);
@@ -150,4 +168,9 @@ fn jet_fragment(input: JetOutput) -> @location(0) vec4<f32> {
     }
     let fogged = mix(color, sunlight.terrain_fog_color.rgb, input.fog);
     return vec4(encode_scene_lighting(fogged, 0.0).rgb, alpha);
+}
+
+@fragment
+fn jet_fragment(input: JetOutput) -> @location(0) vec4<f32> {
+    return jet_color(input);
 }

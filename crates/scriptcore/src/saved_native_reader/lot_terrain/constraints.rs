@@ -11,7 +11,7 @@ use oh_formats::{
     types,
 };
 
-use super::bytes;
+use super::{bytes, objects::Objects};
 use crate::{route_search::world_lot::LotView, save_handles::WALL_QUERY_GRAPH_GROUP};
 
 fn cells([x, z]: [u32; 2]) -> [[i32; 2]; 4] {
@@ -163,17 +163,23 @@ fn wall(
     Ok(false)
 }
 
+/// Whether the edit leaves the vertex where it is. Such an edit is admitted
+/// whatever stands there.
+fn unchanged(old: f32, height: f32) -> bool {
+    (old - height).abs() <= 1. / 65536.
+}
+
 pub(super) fn allowed(
     package: &Package,
     id: u64,
     grid: &HeightGrid<'_>,
     point: [u32; 2],
     layer: u32,
-    old: f32,
-    height: f32,
+    [old, height]: [f32; 2],
+    objects: &Objects,
 ) -> Result<bool> {
     ensure!(old.is_finite(), "invalid saved ground vertex");
-    if (old - height).abs() <= 1. / 65536. {
+    if unchanged(old, height) {
         return Ok(true);
     }
     if !(-30. ..=30.).contains(&height) || covered(package, id, layer, point)? {
@@ -209,5 +215,5 @@ pub(super) fn allowed(
             return Ok(false);
         }
     }
-    Ok(!wall(package, id, grid, point, layer, height)?)
+    Ok(!wall(package, id, grid, point, layer, height)? && !objects.refuse(point))
 }

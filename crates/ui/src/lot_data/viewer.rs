@@ -16,11 +16,11 @@ use oh_render::{
     character_material::Compositor,
     preview::{
         wgpu, CameraView, GammaCurve, GpuImage, GpuMesh, MirrorMode, PendingSceneTiming,
-        PreparedMesh, PreparedTexture, PreviewRenderer, RenderTarget, SceneBatches, SceneLight,
-        SceneProbe, SceneRenderer, SeaMaterialSource, SeaProfile, SkyGradient, StaticBatch,
-        TerrainFog, TerrainPaintLayer, TerrainShadowCamera, TerrainShadowFrame, ViewFrustum,
-        WorldFarTerrainSource, WorldTerrainChunk, WorldTerrainLightMaps, WorldTerrainNormalMaps,
-        WorldTerrainPaint,
+        PrecipitationDraw, PreparedMesh, PreparedTexture, PreviewRenderer, RenderTarget,
+        SceneBatches, SceneLight, SceneProbe, SceneRenderer, SeaMaterialSource, SeaProfile,
+        SkyGradient, StaticBatch, TerrainFog, TerrainPaintLayer, TerrainShadowCamera,
+        TerrainShadowFrame, ViewFrustum, WorldFarTerrainSource, WorldTerrainChunk,
+        WorldTerrainLightMaps, WorldTerrainNormalMaps, WorldTerrainPaint,
     },
     terrain::{self, Paint},
 };
@@ -430,6 +430,13 @@ pub struct LotFrameStatus {
     pub issues: Vec<String>,
 }
 
+impl LotFrameStatus {
+    /// Whether every model and texture of the view was drawn.
+    pub fn settled(&self) -> bool {
+        self.pending_resources == 0 && self.loading == 0 && !self.object_nodes_pending
+    }
+}
+
 /// One fully prepared lot, its worker caches and the GPU payloads used by the viewer.
 pub struct OpenLot {
     pub title: String,
@@ -479,6 +486,7 @@ pub struct OpenLot {
     indicators: indicators::Indicators,
     floor_marks: floor_marks::FloorMarks,
     weather: weather::Weather,
+    rain: precipitation::Rain,
     individual_object_draws: bool,
     probe_yaw: f32,
     exterior_probe: Option<ExteriorProbe>,
@@ -1467,6 +1475,7 @@ fn prepare_open_lot(
     objects.set_wall_objects(on_wall);
     objects.set_saved_parents(object_appearance.parents.clone());
     objects.set_gates(geometry.gates.clone());
+    objects.set_stairs(object_appearance.stair_parts.keys().copied().collect());
     let minspec_shaders = installed_settings.is_some_and(TerrainLod::force_minspec_shaders);
     let mirror_mode = if minspec_shaders {
         MirrorMode::Exterior
@@ -1607,6 +1616,7 @@ fn prepare_open_lot(
         indicators: indicators::Indicators::default(),
         floor_marks: floor_marks::FloorMarks::default(),
         weather: weather::Weather::default(),
+        rain: precipitation::Rain::default(),
         individual_object_draws: false,
         probe_yaw: world_heading.unwrap_or_default(),
         houseboat,
@@ -2106,6 +2116,7 @@ mod floor_marks;
 mod indicators;
 mod photo;
 mod picking;
+mod precipitation;
 mod room_light;
 mod terrain_update;
 mod weather;
@@ -3265,6 +3276,12 @@ impl OpenLot {
         indicators.retain(|draw| draw.visible(camera));
         let ground_visible =
             selected.is_none_or(|levels| ground_level.is_some_and(|level| levels.contains(&level)));
+        // The view of a basement leaves out everything outdoors.
+        let precipitation = if self.weather.exterior() {
+            self.weather.state.environment.precipitation
+        } else {
+            Default::default()
+        };
         let mut burnt = if cas {
             Vec::new()
         } else {
@@ -3398,6 +3415,38 @@ impl OpenLot {
             objects: Some(instances),
         };
         let probe = exterior_probe.map(|probe| &probe.target);
+        let around = precipitation::Surroundings {
+            camera,
+            ground: precipitation.ground - self.world_origin.map_or(0., |[_, y, _]| y),
+            sea: self.sea.as_ref().map(|sea| sea.surface_y),
+        };
+        let mut falls = false;
+        if live {
+            match (self.rain).update(gpu, preview, &self.assets, &precipitation, &around) {
+                Ok(ready) => falls = ready,
+                Err(error) => self.structure_issues.push(format!("Rain: {error:#}")),
+            }
+        }
+        let mut rain_cover = Vec::new();
+        if falls {
+            let building = self.rain.cover(camera.eye(), self.structures.as_ref())?;
+            self.rain
+                .cover_objects(&self.objects, &frame, around.sea, camera.eye());
+            rain_cover.extend(building.map(|mesh| StaticBatch {
+                mesh,
+                parts: Some(self.rain.parts()),
+            }));
+            rain_cover.extend(
+                (self.saved_exterior.iter())
+                    .filter(|_| building.is_none())
+                    .chain(&self.neighborhood_lods)
+                    .filter_map(|mesh| {
+                        mesh.batch_if_visible(|bounds| {
+                            PrecipitationDraw::covers(camera.eye(), bounds)
+                        })
+                    }),
+            );
+        }
         let timing = renderer.draw_with_effects(
             gpu,
             preview,
@@ -3410,6 +3459,9 @@ impl OpenLot {
                     burnt: &burnt,
                     particles,
                     indicators: &indicators,
+                    precipitation: falls
+                        .then(|| self.rain.draw(&precipitation, &rain_cover))
+                        .flatten(),
                     fallback: fallback.as_deref(),
                 },
             ),

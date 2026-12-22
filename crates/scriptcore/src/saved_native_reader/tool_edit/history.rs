@@ -46,6 +46,8 @@ enum Command {
         /// Charged by the command and its redo, returned by an undo. It is
         /// zero when the family could not be charged at that time.
         paid: f32,
+        /// The deleted objects are in the family inventory, which owns them.
+        stowed: bool,
     },
     Move {
         lot: u64,
@@ -82,6 +84,17 @@ pub(in crate::saved_native_reader) fn suspend(id: u64) -> Member {
 pub(in crate::saved_native_reader) fn restore_suspended(mut member: Member) {
     let mut readers = READERS.lock().unwrap();
     member.enter(readers.active.as_mut().unwrap(), &mut Effects::default());
+}
+
+/// Records a room without walls, floors and materials.
+#[cfg(test)]
+pub(in crate::saved_native_reader) fn record_realized(
+    lot: u64,
+    sources: &[u64],
+    created: &[u64],
+    paid: f32,
+) -> bool {
+    realized(lot, sources, created, &mut None, &mut None, paid)
 }
 
 struct Suspended {
@@ -169,8 +182,8 @@ impl Member {
         reader.locations.moved(id);
         rooms::changes::follow(reader, id);
         reader.tool_history.removed.remove(&id);
-        if let Some(parent) = state.attachment.and_then(|pose| pose.parent) {
-            effects.steps.push(Step::Slot(id, parent, Some(true)));
+        if let Some(pose) = state.attachment {
+            effects.steps.push(Step::Return(id, pose));
         }
         if let Some(index) = state.position_in_index {
             if !reader.spatial_guids.contains(&id) {
@@ -253,6 +266,7 @@ impl Command {
 
     fn discard(self, effects: &mut Effects) {
         match self {
+            Self::Objects { stowed: true, .. } => {}
             Self::Objects { objects, .. } => {
                 effects.retire.extend(
                     objects
@@ -367,12 +381,10 @@ impl Command {
                 }
                 let local = *lot != reader.global_object_group;
                 if apply_pose(reader, *id, if redo { *to } else { *from }).is_none() {
-                    if local {
-                        // The scripts saw it picked up, but it stays in place.
-                        effects.event(35, *id, UNDO_PLACED);
-                    }
+                    // `put_back` tells the scripts that it stays in place.
                     return false;
                 }
+                effects.lifted.remove(id);
                 let modes = modes.map(|[a, b]| if redo { [a, b] } else { [b, a] });
                 if let Some([_, mode]) = modes {
                     wall_placement::store(reader, *id, mode);
@@ -485,6 +497,9 @@ enum Step {
     World(u32, u64, u64),
     /// `None` leaves the slot, `Some(false)` hovers over it, `Some(true)` is placed.
     Slot(u64, NativeParent, Option<bool>),
+    /// Stands in its slot again. The pickup handler of a broom lets go of the
+    /// stand even when the pickup only announces the returning object.
+    Return(u64, NativeTransform),
     Created(u64, Tgi),
 }
 
@@ -514,6 +529,12 @@ fn attached_pose(reader: &Reader, id: u64) -> Option<NativeTransform> {
     super::edit_pose(reader, id).filter(|pose| pose.parent.is_some())
 }
 
+/// Puts an object back into the slot of `pose`, unless it is still there.
+fn attach_again(reader: &mut Reader, id: u64, pose: NativeTransform) -> bool {
+    attached_pose(reader, id).is_some_and(|now| now.parent == pose.parent)
+        || slot_links::restore_attachment(reader, id, pose).is_ok_and(|code| code == 0)
+}
+
 impl Effects {
     fn pay(&mut self, amount: f32) {
         self.paid += f64::from(amount);
@@ -540,8 +561,8 @@ impl Effects {
                 continue;
             }
             if let Some(pose) = pose {
-                let attached = slot_links::restore_attachment(reader, id, pose);
-                if let Some(parent) = pose.parent.filter(|_| attached.is_ok_and(|code| code == 0)) {
+                let attached = attach_again(reader, id, pose);
+                if let Some(parent) = pose.parent.filter(|_| attached) {
                     self.steps.push(Step::Slot(id, parent, Some(true)));
                 }
             }
@@ -618,6 +639,7 @@ impl Effects {
                 return;
             }
             lot_state::mark_worth_dirty(id);
+            crate::save_resource_scope::mark_lot(id);
         }
         for (id, sounds) in self.sounds {
             resume_object_sounds(world, id, sounds);
@@ -631,6 +653,15 @@ impl Effects {
                     events::world(event, id, value);
                 }
                 Step::Slot(id, link, placed) => events::slot(id, link, placed),
+                Step::Return(id, pose) => {
+                    let attached = READERS.lock().is_ok_and(|mut readers| {
+                        let reader = readers.active.as_mut();
+                        reader.is_some_and(|reader| attach_again(reader, id, pose))
+                    });
+                    if let Some(link) = pose.parent.filter(|_| attached) {
+                        events::slot(id, link, Some(true));
+                    }
+                }
                 Step::Created(id, key) => events::pickup(id, events::Pickup::Created, key),
             }
         }
@@ -737,8 +768,15 @@ pub(crate) fn submit_finish(change: FinishChange) -> bool {
 
 pub(crate) fn terrain(lot: u64, stroke: Stroke<'_>) -> bool {
     update(|reader, effects| {
-        let Ok(Some(change)) = TerrainChange::prepare(reader, lot, stroke) else {
-            return false;
+        let change = match TerrainChange::prepare(reader, lot, stroke) {
+            Ok(Some(change)) => change,
+            Ok(None) => return false,
+            Err(error) => {
+                if super::super::sacs::query_trace() {
+                    eprintln!("TERRAIN_FAIL lot={lot:016X} error=\"{error:#}\"");
+                }
+                return false;
+            }
         };
         let mut command = Command::Terrain(Box::new(change));
         if !command.apply(reader, true, effects) {
@@ -795,6 +833,7 @@ pub(super) fn flight(
             blueprint: false,
             hand: false,
             paid: 0.,
+            stowed: false,
         });
         reader.tool_history.push(Command::Batch(commands), effects);
         true
@@ -820,12 +859,16 @@ pub(super) fn surfaces(
 
 /// Construction resources and material overrides have already been
 /// published. The caller keeps them for rollback until all managers agree.
+///
+/// `paid` is the price of all created objects. Their command keeps it, so an
+/// undo returns exactly that.
 pub(super) fn realized(
     lot: u64,
     sources: &[u64],
     created: &[u64],
     geometry: &mut Option<super::structure::Change>,
     materials: &mut Option<FinishChange>,
+    paid: f32,
 ) -> bool {
     update(|reader, effects| {
         if sources.is_empty()
@@ -849,6 +892,7 @@ pub(super) fn realized(
             blueprint: false,
             hand: false,
             paid: 0.,
+            stowed: false,
         }];
         if let Some(change) = geometry.take() {
             effects.structure(&change);
@@ -865,8 +909,10 @@ pub(super) fn realized(
                 creation: true,
                 blueprint: false,
                 hand: false,
-                paid: 0.,
+                paid,
+                stowed: false,
             });
+            effects.pay(paid);
             for &id in created {
                 rooms::changes::follow(reader, id);
                 effects.event(18, id, lot);
@@ -878,12 +924,15 @@ pub(super) fn realized(
     })
 }
 
+/// `stowed` tells a move into the family inventory from a sale. `paid` is
+/// asked once the scripts know that the hand took the objects.
 pub(in crate::saved_native_reader) fn delete(
     lot: u64,
     ids: Vec<u64>,
     blueprint: bool,
     record: bool,
-    paid: f32,
+    paid: impl FnOnce() -> f32,
+    stowed: bool,
 ) -> bool {
     // The original grabs an object even when a click sells it. A return after
     // that is not a new purchase for the scripts.
@@ -897,6 +946,7 @@ pub(in crate::saved_native_reader) fn delete(
     } else {
         Lifted::new()
     };
+    let paid = paid();
     update(|reader, effects| {
         effects.lifted = lifted;
         let mut objects = ids
@@ -928,6 +978,7 @@ pub(in crate::saved_native_reader) fn delete(
             blueprint,
             hand: !blueprint,
             paid,
+            stowed,
         };
         effects.pay(paid);
         if record {
@@ -972,6 +1023,7 @@ pub(in crate::saved_native_reader) fn placed(
                         && reader.play_mode == user_tools::PlayMode::Blueprint,
                     hand: true,
                     paid,
+                    stowed: false,
                 }
             } else {
                 let mut stack = vec![id];
@@ -1052,7 +1104,7 @@ fn lift(lot: u64, ids: &[u64], kind: events::Pickup, on_ground: bool) -> Lifted 
 #[derive(Default)]
 struct Grabbed {
     leaving: Vec<(u64, u64, bool)>,
-    moving: Vec<(u64, Tgi)>,
+    moving: Vec<(u64, Tgi, Option<NativeTransform>)>,
 }
 
 fn grabbed(reader: &Reader, redo: bool) -> Grabbed {
@@ -1098,7 +1150,8 @@ fn grabbed(reader: &Reader, redo: bool) -> Grabbed {
                     )
             }
             Command::Move { lot, id, .. } if here(*lot, *id) => {
-                found.moving.push((*id, product(reader, *id)));
+                let slot = attached_pose(reader, *id);
+                found.moving.push((*id, product(reader, *id), slot));
             }
             _ => {}
         }
@@ -1114,10 +1167,11 @@ pub(crate) fn change_history(redo: bool) {
         .ok()
         .and_then(|readers| Some(grabbed(readers.active.as_ref()?, redo)))
         .unwrap_or_default();
-    for (id, key) in grabbed.moving {
-        events::pickup(id, events::Pickup::UndoGrab, key);
-    }
     let mut lifted = Lifted::new();
+    for (id, key, slot) in grabbed.moving {
+        events::pickup(id, events::Pickup::UndoGrab, key);
+        lifted.insert(id, slot);
+    }
     for (lot, id, on_ground) in grabbed.leaving {
         let one = lift(lot, &[id], events::Pickup::UndoGrab, on_ground);
         if one.is_empty() {
@@ -1202,6 +1256,7 @@ mod tests {
             blueprint: false,
             hand: false,
             paid: 0.,
+            stowed: false,
         }
     }
 

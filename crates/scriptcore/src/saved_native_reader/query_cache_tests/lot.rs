@@ -1337,8 +1337,46 @@ fn a_transform_takes_the_location_along_and_keeps_the_manager() -> anyhow::Resul
     Ok(())
 }
 
-/// The point on the shared border of two lots belongs to both frames. TS3W
-/// takes the lot that its list names first, and that order is not known: the
+/// The point on the shared border of two lots belongs to both frames. The
+/// world takes the lot that its manager list names first, whatever the order
+/// of the routing records is.
+#[test]
+fn a_point_on_two_lots_belongs_to_the_one_listed_first() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let roots = oh_dbpf::Tgi {
+        type_id: 0x9062_0000,
+        group: 1,
+        instance: 1,
+    };
+    for [first, second] in [[5_u64, 99], [99, 5]] {
+        let mut list = [2_u32, 2].map(u32::to_le_bytes).concat();
+        for lot in [first, second] {
+            list.extend(lot.to_le_bytes());
+            list.extend(1_u32.to_le_bytes());
+        }
+        let lots = [(5, 30.), (99, 32.)];
+        let _resources = mount_stage_lots_and(&lots, Some((roots, &list)))?;
+        let mounted = mount_shape_owner_with(0, None)?;
+        {
+            let mut readers = READERS.lock().unwrap();
+            let reader = readers.active.as_mut().unwrap();
+            reader.lot_ids.insert(99);
+            let routing = reader.routing.as_mut().unwrap();
+            routing.add_fixture_lot((99, 18), [32., 40.])?;
+        }
+        for (x, lot) in [(31.999, 5), (32., first), (32.001, 99), (32., first)] {
+            move_to(x);
+            let placed = READERS.lock().unwrap().active.as_ref().unwrap().locations[&17].lot;
+            assert_eq!(placed, lot, "{x}");
+        }
+        assert!(mounted.unsupported_calls()?.is_empty());
+    }
+    Ok(())
+}
+
+/// Without a readable manager list the first of two lots is not known: the
 /// object keeps its place, and the refusal names the check.
 #[test]
 fn a_transform_onto_the_shared_border_of_two_lots_keeps_the_place() -> anyhow::Result<()> {
@@ -1397,6 +1435,18 @@ fn an_object_in_a_slot_copies_every_new_place_of_its_holder() -> anyhow::Result<
         };
         [place(STAGE), place(17)]
     };
+    // Its own point is under its own pose, in the frame of the new lot.
+    let own_point = |lot: Option<f32>| {
+        let readers = READERS.lock().unwrap();
+        let world = &readers.active.as_ref().unwrap().world;
+        let chair = world.get(world.handle_for_guid(17).unwrap()).unwrap();
+        let at = chair.location.unwrap();
+        let pose = world.world_pose(17).unwrap().position;
+        let point = lot.map_or([0.; 2], |x| [pose[0] - x, pose[2] - 40.]);
+        assert_eq!([at.x, at.z], point, "{lot:?}");
+        assert_eq!(at.flags & 0x80, 0);
+        at.level
+    };
     for (x, y, place) in [
         (30.5, 0., (5, 0)),
         (30.5, 3.1, (5, 1)),
@@ -1406,10 +1456,14 @@ fn an_object_in_a_slot_copies_every_new_place_of_its_holder() -> anyhow::Result<
     ] {
         move_object_to(STAGE, x, y);
         assert_eq!(places(), [Some(place); 2], "transform {x} {y}");
+        let lot = (place.0 != 0).then_some(x - 0.5);
+        assert_eq!(own_point(lot), place.1);
         set_object_position(STAGE, [40., 0., 40.5]);
         assert_eq!(places(), [Some((0, i32::MAX)); 2], "position");
+        assert_eq!(own_point(None), i32::MAX);
         set_object_position(STAGE, [x, y, 40.5]);
         assert_eq!(places(), [Some(place); 2], "position {x} {y}");
+        assert_eq!(own_point(lot), place.1);
     }
     Ok(())
 }

@@ -33,6 +33,8 @@ pub(in crate::saved_native_reader) mod options;
 mod sight;
 #[path = "special_lot_tests.rs"]
 mod special_lot;
+#[path = "grid_tests.rs"]
+mod tool_grid;
 
 const LOT: u64 = 73;
 const DEFINITION: Tgi = Tgi {
@@ -2966,6 +2968,39 @@ fn a_portal_slot_follows_every_edit_as_the_refreshed_tables_do() {
             reader.routing.as_mut().unwrap().portal_locks.clear();
         });
         assert_eq!(ask(), [None; 2]);
+    });
+}
+
+/// The lot is one of the world, as for the tools and the seasons.
+fn with_known_lot(run: impl FnOnce()) {
+    with_lot(|_| {
+        let mut readers = READERS.lock().unwrap();
+        readers.active.as_mut().unwrap().lot_ids.insert(LOT);
+        drop(readers);
+        run();
+    });
+}
+
+#[test]
+fn a_season_layout_makes_the_lot_due_for_a_picture() {
+    use crate::{
+        save_resource_scope::lots_to_redraw, saved_native_reader::world_weather::regenerate,
+    };
+    with_known_lot(|| {
+        regenerate(LOT + 1);
+        assert!(lots_to_redraw().is_empty());
+        regenerate(LOT);
+        assert_eq!(lots_to_redraw(), [LOT].into());
+    });
+}
+
+#[test]
+fn the_object_tools_make_the_lot_due_for_a_picture() {
+    use crate::{save_resource_scope::lots_to_redraw, saved_native_reader::tool_edit};
+    with_known_lot(|| {
+        assert!(lots_to_redraw().is_empty());
+        assert!(tool_edit::remove(LOT, 8));
+        assert_eq!(lots_to_redraw(), [LOT].into());
     });
 }
 

@@ -119,6 +119,20 @@ pub struct FloorCutout {
     pub offset: [f32; 2],
 }
 
+impl FloorCutout {
+    /// The rectangle in the owner's frame.
+    pub fn corners(&self) -> [[f32; 2]; 4] {
+        let [x, z] = self.offset;
+        let [w, d] = self.size.map(|v| v * 0.5);
+        [
+            [x - w, z - d],
+            [x + w, z - d],
+            [x + w, z + d],
+            [x - w, z + d],
+        ]
+    }
+}
+
 /// Reads the rectangle and mask without interpreting unrelated object presets.
 pub fn floor_cutout(data: &[u8]) -> Result<Option<FloorCutout>, Error> {
     let (product, version, mut body) = catalog_parts(data, false)?;

@@ -1,6 +1,7 @@
 //! Runtime edits of level-zero vertices in a mounted lot.
 
 mod constraints;
+pub(super) mod objects;
 #[cfg(test)]
 mod tests;
 pub(super) mod tools;
@@ -16,6 +17,8 @@ use oh_formats::{
     },
     types,
 };
+
+use objects::Objects;
 
 use super::{record_unimplemented_in, routes::built_lots, Reader, READERS};
 use crate::save_resource_scope;
@@ -149,7 +152,9 @@ fn edit(
         "invalid lot elevation dimensions"
     );
     let old = grid.vertex(point, layer).context("missing ground vertex")?;
-    if !constraints::allowed(package, id, &grid, point, layer, old, target)? {
+    let objects = Objects::read(reader, package, id, [point; 2]);
+    let heights = [old, target];
+    if !constraints::allowed(package, id, &grid, point, layer, heights, &objects)? {
         return Ok(false);
     }
     let mut water = bytes(package, water_key)?;
@@ -170,6 +175,7 @@ fn edit(
     let initial = (!reader.terrain_edits.contains_key(&id))
         .then(|| Surface::read(&grid, layer, desc.dimensions))
         .transpose()?;
+    let followers = objects.followers(reader, package, std::iter::once((point, old != target)));
     let offset = 16 + 4 * (layer as usize * nx as usize * nz as usize + row);
     ground[offset..offset + 4].copy_from_slice(&target.to_le_bytes());
     let edits = std::iter::once((ground_key, ground.clone()))
@@ -190,6 +196,7 @@ fn edit(
     if let Some(surface) = reader.terrain_edits.get_mut(&id) {
         surface.update(point, target);
     }
+    objects::settle(reader, &followers)?;
     Ok(true)
 }
 

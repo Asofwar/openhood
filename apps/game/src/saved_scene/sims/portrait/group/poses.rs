@@ -130,33 +130,14 @@ impl Sample {
         let pose = if bindings.is_empty() {
             &self.pose
         } else {
-            let mut local = self.pose.local().to_vec();
-            let zero = Transform {
-                translation: Vec3::ZERO,
-                rotation: glam::Quat::from_array([0.; 4]),
-                scale: Vec3::ZERO,
-            };
-            let mut world_deltas = vec![zero; local.len()];
-            for (delta, weight) in &self.model.rig.adjustments {
-                if let Some(slot) = skeleton.slot(delta.hash) {
-                    world_deltas[slot].translation += Vec3::from_array(delta.translation) * *weight;
-                    world_deltas[slot].scale += Vec3::from_array(delta.scale) * *weight;
-                    world_deltas[slot].rotation += glam::Quat::from_array(delta.rotation) * *weight;
-                }
-            }
-            abi::pose::with_ik_layers(&self.tracks, &[bindings], |layers| {
-                ik::apply_layers(
-                    skeleton,
-                    &mut local,
-                    &self.chains,
-                    layers,
-                    ik::Options {
-                        world_deltas: Some(&world_deltas),
-                        ..Default::default()
-                    },
-                )
-            })?;
-            solved = skeleton.restore_pose(local)?;
+            solved = after_ik(
+                skeleton,
+                &self.pose,
+                &self.model.rig.adjustments,
+                &self.chains,
+                &self.tracks,
+                &[bindings],
+            )?;
             &solved
         };
         Ok(pose
@@ -166,6 +147,45 @@ impl Sample {
             .chain([self.placement])
             .collect())
     }
+}
+
+/// `pose` with the limbs moved to the `bindings` of each track.
+fn after_ik(
+    skeleton: &oh_anim::Skeleton,
+    pose: &Pose,
+    adjustments: &[(oh_formats::morphs::BoneDelta, f32)],
+    chains: &[rig::IkChain],
+    tracks: &[abi::pose::SampledTrack],
+    bindings: &[Vec<ik::Binding>],
+) -> Result<Pose> {
+    let mut local = pose.local().to_vec();
+    let zero = Transform {
+        translation: Vec3::ZERO,
+        rotation: glam::Quat::from_array([0.; 4]),
+        scale: Vec3::ZERO,
+    };
+    let mut world_deltas = vec![zero; local.len()];
+    for (delta, weight) in adjustments {
+        if let Some(slot) = skeleton.slot(delta.hash) {
+            world_deltas[slot].translation += Vec3::from_array(delta.translation) * *weight;
+            world_deltas[slot].scale += Vec3::from_array(delta.scale) * *weight;
+            world_deltas[slot].rotation += glam::Quat::from_array(delta.rotation) * *weight;
+        }
+    }
+    abi::pose::with_ik_layers(tracks, bindings, |layers| {
+        ik::apply_layers(
+            skeleton,
+            &mut local,
+            chains,
+            layers,
+            ik::Options {
+                world_deltas: Some(&world_deltas),
+                ..Default::default()
+            },
+        )
+    })?;
+    // An outfit may reflect a joint, as on a lot.
+    skeleton.apply_bone_morphs(local, [])
 }
 
 pub(super) struct Resolved {
@@ -187,7 +207,8 @@ fn index_roles(roles: impl Iterator<Item = Option<Role>>) -> BTreeMap<Role, usiz
 pub(super) fn resolve(members: Vec<Member>, vfs: &Vfs) -> Result<Vec<Resolved>> {
     let samples = members
         .into_iter()
-        .map(|m| Sample::load(m, vfs))
+        .enumerate()
+        .map(|(i, m)| Sample::load(m, vfs).with_context(|| format!("pose member {i}")))
         .collect::<Result<Vec<_>>>()?;
     let roles = index_roles(samples.iter().map(|s| s.role));
     // Resolve all external targets against one immutable snapshot. Rendering
@@ -195,7 +216,10 @@ pub(super) fn resolve(members: Vec<Member>, vfs: &Vfs) -> Result<Vec<Resolved>> 
     let palettes = samples
         .iter()
         .enumerate()
-        .map(|(i, sample)| sample.solve(i, &samples, &roles))
+        .map(|(i, sample)| {
+            let palette = sample.solve(i, &samples, &roles);
+            palette.with_context(|| format!("solve the pose of member {i}"))
+        })
         .collect::<Result<Vec<_>>>()?;
     Ok(samples
         .into_iter()
@@ -221,4 +245,99 @@ fn repeated_roles_match_the_first_actor_in_the_right_namespace() {
     assert_eq!(roles.get(&y), Some(&2));
     assert_eq!(roles.get(&other_x), Some(&3));
     assert!(!roles.contains_key(&Role { namespace: 8, ..y }));
+}
+
+#[test]
+fn a_joint_that_an_outfit_reflects_keeps_its_pose_after_ik() -> Result<()> {
+    let skeleton = oh_anim::Skeleton::from_json(
+        br#"{"version":1,"joints":[{"id":1,"name":"root"},{"id":2,"name":"ear","parent":1}]}"#,
+    )?;
+    let mirror = oh_formats::morphs::BoneDelta {
+        hash: 2,
+        translation: [0.; 3],
+        rotation: [0.; 4],
+        scale: [-1.5, 0., 0.],
+    };
+    let adjustments = [(mirror, 1.)];
+    let pose = skeleton.bone_morph_pose(adjustments.iter().map(|(d, w)| (d, *w)))?;
+    assert_eq!(pose.local()[1].scale.x, -0.5);
+    let solved = after_ik(&skeleton, &pose, &adjustments, &[], &[], &[])?;
+    assert_eq!(solved.world(), pose.world());
+    Ok(())
+}
+
+/// Counts only: the outfits belong to the Sims of a save.
+#[test]
+#[ignore = "requires OPENHOOD_GAME_DIR, OPENHOOD_USER_DIR and OPENHOOD_BOOT_SAVE"]
+fn every_saved_outfit_can_take_a_portrait_pose() -> Result<()> {
+    use oh_formats::{saved_outfits, sim_presets};
+    use std::{env::var_os, path::Path};
+    let game = var_os("OPENHOOD_GAME_DIR").context("set OPENHOOD_GAME_DIR")?;
+    let user = var_os("OPENHOOD_USER_DIR").context("set OPENHOOD_USER_DIR")?;
+    let slot = var_os("OPENHOOD_BOOT_SAVE").context("set OPENHOOD_BOOT_SAVE")?;
+    let install =
+        oh_vfs::GameInstall::discover_with_user_content(Path::new(&game), Some(Path::new(&user)))?;
+    let cache = tempfile::tempdir()?;
+    let vfs = Vfs::with_cache(install.sources().to_vec(), &cache.path().join("index"))?;
+    let home = crate::saved_scene::SavedLotSelection::open(Path::new(&slot))?;
+    let save = oh_dbpf::Package::open(&home.world)?;
+    let find = |key: Tgi| {
+        let entry = save.entries().iter().find(|entry| entry.tgi == key);
+        entry.map(|entry| save.read(entry)).transpose()
+    };
+    let ids = saved_outfits::parse_key_ids(&find(saved_outfits::KEY_TABLE)?.context("key table")?)?;
+    // The first Sim of a couple, a2a_couple_simA_portraitPose_armBehindBack_x.
+    let clip = vfs.instance_matches(types::CLIP, 0x2ea7_fd6d_b6e7_b2e1);
+    let couple = [SimSampleV1 {
+        clip_instance: clip
+            .first()
+            .context("the first household pose")?
+            .tgi()
+            .instance,
+        clip_group: clip[0].tgi().group,
+        weight: 1.,
+        ..Default::default()
+    }];
+    let (mut taken, mut reflected, mut without_rig) = (0, 0, 0);
+    for instance in saved_outfits::FIRST_OUTFIT_CHUNK.. {
+        let key = Tgi {
+            type_id: saved_outfits::STREAM_TYPE,
+            group: 0,
+            instance,
+        };
+        let Some(chunk) = find(key)? else { break };
+        for (key, bytes) in saved_outfits::parse_outfit_chunk(&chunk, &ids)? {
+            let outfit = sim_presets::parse_simo(&bytes)?;
+            let character = oh_assets::game_character::from_outfit(&vfs, key, outfit)?;
+            let Some(rig) = character.rig_key().filter(|rig| vfs.get(rig).is_some()) else {
+                without_rig += 1;
+                continue;
+            };
+            let skeleton = abi::pose::load_skeleton(rig, |key| read(&vfs, key))?;
+            let adjustments: Vec<_> = character
+                .bone_morphs(&vfs)
+                .adjustments
+                .into_iter()
+                .map(|a| (a.delta, a.weight))
+                .collect();
+            let grown = character.outfit.appearance.age_gender_species() & 0x70 != 0;
+            let samples = if grown { &couple[..] } else { &[] };
+            let (pose, tracks) =
+                abi::pose::sample_pose_with_tracks(&skeleton, samples, &adjustments, |key| {
+                    Ok(read(&vfs, key)?.into_owned().into())
+                })?;
+            let mirrored = pose
+                .local()
+                .iter()
+                .any(|joint| joint.scale.min_element() <= 0.);
+            reflected += i32::from(mirrored);
+            let bindings = vec![Vec::new(); tracks.len()];
+            let solved = after_ik(&skeleton, &pose, &adjustments, &[], &tracks, &bindings);
+            solved.with_context(|| format!("mirrored: {mirrored}"))?;
+            taken += 1;
+        }
+    }
+    println!("{taken} outfits, {reflected} reflect a joint, {without_rig} without a rig");
+    assert!(taken > 0);
+    Ok(())
 }

@@ -157,6 +157,8 @@ struct Capture {
     began: Option<Instant>,
     validity: Option<(u64, bool, bool)>,
     snap: Option<(u64, oh_world::native_objects::NativeTransform)>,
+    /// Where the held object goes, once the pointer has moved with it.
+    aim: Option<(u64, [f32; 3])>,
     active: bool,
     modifiers: u32,
 }
@@ -261,6 +263,9 @@ pub(super) fn replace(old: u64, new: u64) {
         }
         if tool.selected_world == Some(old) {
             tool.selected_world = Some(new);
+        }
+        if let Some((id, _)) = tool.capture.aim.as_mut().filter(|(id, _)| *id == old) {
+            *id = new;
         }
         if let Some((id, pose)) = tool.capture.snap.as_mut() {
             if *id == old {

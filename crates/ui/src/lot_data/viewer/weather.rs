@@ -76,6 +76,11 @@ impl OpenLot {
         }
     }
 
+    /// Lets go of the rain of a lot that is not shown.
+    pub fn release_rain(&mut self) {
+        self.rain = Default::default();
+    }
+
     /// Install the complete live snapshot, including an empty snapshot
     /// when returning to the static viewer.
     pub fn set_weather(&mut self, mut state: Snapshot) {

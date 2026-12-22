@@ -222,6 +222,12 @@ impl Active {
             (packed - collected).as_millis(),
             (start.elapsed() - packed).as_millis(),
         );
+        match read_back(&path, &self.file, &bytes) {
+            Ok(()) => save_changes::discard_old_versions(&path),
+            Err(error) => {
+                eprintln!("Old saves stay, the new one does not read back: {error:#}");
+            }
+        }
         world.source = path;
         if !travel {
             saves.current = Some(target);
@@ -255,6 +261,15 @@ impl Active {
         self.check_package()?;
         save_changes::publish_world(&name, &bytes)
     }
+}
+
+/// Whether a published save can be opened again and has the packed world.
+fn read_back(slot: &Path, file: &str, world: &[u8]) -> Result<()> {
+    ensure!(
+        std::fs::read(slot.join(file))? == world,
+        "the saved world differs"
+    );
+    IndexedSaveSlot::open(slot).map(drop)
 }
 
 /// Preserve original DBPF order and compressed bodies. Insert replacements
@@ -409,6 +424,27 @@ mod tests {
         };
         let written = Package::from_bytes(encode_world(&original, None, &changes)?)?;
         assert!(is_own_world(&written), "{name}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_save_that_differs_or_does_not_open_is_not_read_back() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let slot = tmp.path().join("Live.sims3");
+        std::fs::create_dir(&slot)?;
+        let mut world = PackageWriter::new();
+        world.add(WORLD_FILE_KEY, b"header", false)?;
+        let world = world.finish()?;
+        let file = "World_0x00000001.nhd";
+        assert!(read_back(&slot, file, &world).is_err(), "no world");
+        std::fs::write(slot.join(file), &world)?;
+        read_back(&slot, file, &world)?;
+        assert!(read_back(&slot, file, &world[1..]).is_err());
+        std::fs::write(slot.join("TravelDB.package"), b"half")?;
+        assert!(
+            read_back(&slot, file, &world).is_err(),
+            "a broken companion"
+        );
         Ok(())
     }
 

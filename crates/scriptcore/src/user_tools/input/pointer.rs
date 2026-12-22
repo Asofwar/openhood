@@ -51,6 +51,12 @@ struct Action {
     created: Option<u64>,
 }
 
+/// Modifier bits as the tools read them. The hand frees an object from the
+/// grid with one of them, and passes over slots while exactly the other two
+/// are down.
+const FREE: u32 = 4;
+const PASS_SLOTS: u32 = 3;
+
 fn modifier_bits(mask: u32) -> u32 {
     ((mask & 1) << 1) | ((mask & 2) >> 1) | (mask & 4)
 }
@@ -197,7 +203,7 @@ pub(crate) fn mouse(event: u32, x: f32, y: f32, button: u32, mask: u32) {
                 .and_then(Hit::object)
                 .filter(|item| !crate::saved_native_reader::is_stair_object(item.id))
             {
-                tool_edit::delete(item.id, false, true);
+                tool_edit::delete(item.id, false, false);
             } else if let Some(gesture) = action.gesture() {
                 tool_edit::build(gesture);
             }
@@ -236,13 +242,14 @@ pub extern "system" fn oh_saved_tool_model_v1() -> u64 {
 /// Resolve the tool outside the scene's reader lock. Neither model submission
 /// nor moving the mouse changes the object's transform or manager.
 pub(crate) fn preview_target() -> Option<(u64, u64, oh_world::native_objects::NativeTransform)> {
-    let (choice, hit, turn, created, snap) = super::with_current(|tool| {
+    let (choice, hit, turn, created, snap, aim) = super::with_current(|tool| {
         (
             tool.choice.clone(),
             tool.capture.last,
             tool.turn,
             tool.created,
             tool.capture.snap,
+            tool.capture.aim,
         )
     })?;
     let point = hit?.point;
@@ -258,6 +265,8 @@ pub(crate) fn preview_target() -> Option<(u64, u64, oh_world::native_objects::Na
     let pose = if let Some((_, pose)) = snap.filter(|(held, _)| *held == id) {
         pose
     } else {
+        // The next move of the pointer sets the aim of a new object.
+        let point = aim.filter(|(held, _)| *held == id).map_or(point, |a| a.1);
         tool_edit::preview_pose(id, point, turn, created == Some(id))?
     };
     same(&choice, |_| (owner, id, pose))
@@ -275,6 +284,7 @@ fn release(choice: &Arc<Choice>, id: u64) {
         tool.inventory = 0;
         tool.capture.validity = None;
         tool.capture.snap = None;
+        tool.capture.aim = None;
     });
     if active.is_some() && choice.id == 4 && hand::hand_object() == id {
         hand::hand_detach();
@@ -295,7 +305,7 @@ pub(super) fn delete_held(choice: &Arc<Choice>) {
             tool_edit::delete_world(id)
         } else {
             let stowed = same(choice, |tool| tool.take_stowed()).unwrap_or(false);
-            tool_edit::delete(id, true, !stowed)
+            tool_edit::delete(id, true, stowed)
         };
         if removed {
             release(choice, id);
@@ -358,9 +368,18 @@ impl Action {
         let hit = self
             .hit
             .filter(|h| h.kind == kind::OBJECT && h.id != 0 && h.id != id)?;
-        (self.choice.id == 4)
+        (self.choice.id == 4 && self.modifiers != PASS_SLOTS)
             .then(|| tool_edit::find_slot(id, hit.id, hit.point))
             .flatten()
+    }
+
+    /// Where the held object goes. World editor objects follow the pointer.
+    fn aim(&self, id: u64) -> Option<[f32; 3]> {
+        let point = self.hit?.point;
+        if self.choice.id == 28 {
+            return Some(point);
+        }
+        Some(tool_edit::aim(id, point, self.modifiers & FREE != 0))
     }
 
     fn preview(&self) {
@@ -371,11 +390,12 @@ impl Action {
             return;
         }
         let snap = self.snap(id);
+        let aim = self.aim(id);
         let valid = snap.is_some()
-            || self.hit.is_some_and(|h| {
+            || aim.is_some_and(|point| {
                 tool_edit::can_place(
                     id,
-                    h.point,
+                    point,
                     self.created == Some(id),
                     self.turn,
                     self.choice.id == 28,
@@ -384,6 +404,7 @@ impl Action {
         let wall = self.hit.is_some_and(|h| h.kind == kind::WALL);
         let Some(previous) = same(&self.choice, |tool| {
             tool.capture.snap = snap.map(|pose| (id, pose));
+            tool.capture.aim = aim.map(|point| (id, point));
             tool.capture.validity.replace((id, valid, wall))
         }) else {
             return;
@@ -437,7 +458,7 @@ impl Action {
             return;
         }
         let created = self.created == Some(id);
-        if let Some(hit) = self.hit {
+        if let Some(point) = self.aim(id) {
             let snap = self.snap(id);
             if same(&self.choice, |_| ()).is_none() {
                 return;
@@ -446,11 +467,11 @@ impl Action {
                 Some(pose) => tool_edit::place_in_slot(id, pose, created),
                 None => tool_edit::place(
                     id,
-                    hit.point,
+                    point,
                     created,
                     self.turn,
                     self.choice.id == 28,
-                    hit.kind == kind::WALL,
+                    self.hit.is_some_and(|h| h.kind == kind::WALL),
                 ),
             };
             if placed == tool_edit::Placing::CannotAfford {
@@ -458,7 +479,7 @@ impl Action {
                 if drop && hand::hand_object() == id {
                     hand::hand_attach(id, false);
                 }
-                events::cannot_afford(hit.point);
+                events::cannot_afford(point);
                 return;
             }
             if placed == tool_edit::Placing::Done {

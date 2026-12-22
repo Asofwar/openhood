@@ -159,7 +159,14 @@ fn a_moved_door_takes_its_cut_along() {
 #[test]
 fn a_sold_door_closes_its_wall_until_an_undo() {
     with_door(|door| {
-        assert!(tool_edit::record_delete(LOT, vec![door], false, true, 0.));
+        assert!(tool_edit::record_delete(
+            LOT,
+            vec![door],
+            false,
+            true,
+            || 0.,
+            false
+        ));
         assert!(cuts(door).is_empty());
         tool_edit::change_history(false);
         assert_eq!(cuts(door), [FIRST]);
@@ -192,7 +199,14 @@ fn a_save_says_that_a_moved_door_is_open() {
         assert!(saved_open(door));
         tool_edit::change_history(false);
         assert!(saved_open(door));
-        assert!(tool_edit::record_delete(LOT, vec![door], false, true, 0.));
+        assert!(tool_edit::record_delete(
+            LOT,
+            vec![door],
+            false,
+            true,
+            || 0.,
+            false
+        ));
         tool_edit::change_history(false);
         assert!(saved_open(door));
         // A script closes the cut and leaves the flag alone.
@@ -212,7 +226,14 @@ fn undo_goes_back_through_moves_and_a_sale() {
         carry(door, [2.5, 1.5], [4.5, 2.5]);
         carry(door, [4.5, 2.5], [1.5, 3.5]);
         assert_eq!(cuts(door), [third]);
-        assert!(tool_edit::record_delete(LOT, vec![door], false, true, 0.));
+        assert!(tool_edit::record_delete(
+            LOT,
+            vec![door],
+            false,
+            true,
+            || 0.,
+            false
+        ));
         assert!(cuts(door).is_empty());
         for row in [third, SECOND, FIRST] {
             tool_edit::change_history(false);
@@ -233,7 +254,14 @@ fn two_doors_in_one_wall_keep_their_own_cuts() {
         let second = put([3.5, 1.5]);
         let beside = [[3., 1.], [4., 1.]];
         assert_eq!((cuts(first), cuts(second)), (vec![FIRST], vec![beside]));
-        assert!(tool_edit::record_delete(LOT, vec![first], false, true, 0.));
+        assert!(tool_edit::record_delete(
+            LOT,
+            vec![first],
+            false,
+            true,
+            || 0.,
+            false
+        ));
         assert!(cuts(first).is_empty());
         assert_eq!(cuts(second), [beside]);
         tool_edit::change_history(false);
