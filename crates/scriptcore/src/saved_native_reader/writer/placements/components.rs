@@ -221,9 +221,10 @@ fn model_box(obj: &NativeObjectState, look: Appearance) -> Vec<u8> {
     let bounds = look.saved_model_bounds.unwrap_or_else(|| {
         // Saved Sims have no model key and the initial box.
         let visual = obj.visual.filter(|_| !obj.spatial.sim);
-        match map_tag::model_bounds(look.bounds_source.or(visual)) {
+        let source = look.bounds_source.or(visual);
+        match map_tag::model_bounds(source) {
             Ok(corners) => ModelBounds {
-                proxy_state: 0,
+                proxy_state: map_tag::model_state(source),
                 corners,
             },
             // The state makes the scene entry read the unreadable box again.
@@ -574,6 +575,28 @@ mod tests {
         ];
         reader::sight::bridge::remember_bounds(catalog, boxes[0]);
         reader::sight::bridge::remember_bounds(other, boxes[1]);
+        // Two proxies in the save: one with a state word, one without a box.
+        let marked = key(types::VPXY, 0x84_0004);
+        let broken = key(types::VPXY, 0x84_0005);
+        let mut proxy = b"VPXY".to_vec();
+        proxy.extend([4_u32, 35, 0].into_iter().flat_map(u32::to_le_bytes));
+        proxy.extend([0, 2]);
+        proxy.extend(
+            boxes[0]
+                .as_flattened()
+                .iter()
+                .flat_map(|v: &f32| v.to_le_bytes()),
+        );
+        proxy.extend(1_u32.to_le_bytes());
+        proxy.push(0);
+        let mut package = oh_dbpf::PackageWriter::new();
+        package.add(marked, &proxy, false)?;
+        package.add(broken, b"VPXY", false)?;
+        let _resources = crate::save_resource_scope::mount_saved_world(
+            oh_dbpf::Package::from_bytes(package.finish()?)?.into(),
+            None,
+            None,
+        )?;
         let saved = lot::ModelBounds {
             proxy_state: 7,
             corners: [[-9.; 3], [9.; 3]],
@@ -583,7 +606,9 @@ mod tests {
         const KEPT: u64 = 3;
         const CHANGED: u64 = 4;
         const SIM: u64 = 5;
-        let ids = [NEW, NAMED, KEPT, CHANGED, SIM];
+        const MARKED: u64 = 6;
+        const BROKEN: u64 = 7;
+        let ids = [NEW, NAMED, KEPT, CHANGED, SIM, MARKED, BROKEN];
         let mut world = NativeObjects::from_saved(ids.map(|guid| NativeObjectState {
             guid,
             group: 1,
@@ -610,7 +635,12 @@ mod tests {
             world.restore_appearance(
                 guid,
                 Appearance {
-                    bounds_source: matches!(guid, NAMED | CHANGED).then_some(other),
+                    bounds_source: match guid {
+                        NAMED | CHANGED => Some(other),
+                        MARKED => Some(marked),
+                        BROKEN => Some(broken),
+                        _ => None,
+                    },
                     saved_model_bounds: (guid == KEPT).then_some(saved),
                     ..Appearance::from_saved(Some(0), None)
                 },
@@ -627,22 +657,26 @@ mod tests {
         )?;
         let readers = reader::READERS.lock().unwrap();
         let reader = readers.active.as_ref().unwrap();
-        let versions = [(super::MODEL, 16), (super::SIM, 1)].into();
-        // Material, state, corners, then four trailing bytes.
+        // Material, state and corners. Three or four bytes follow.
         let tail = |state: u8, corners: [[f32; 3]; 2]| {
             let mut bytes = vec![0; 4];
             bytes.push(state);
             bytes.extend(corners.as_flattened().iter().flat_map(|v| v.to_le_bytes()));
-            bytes.extend([0; 4]);
             bytes
         };
-        for (guid, expected) in [
+        for (version, trailing, (guid, expected)) in [
             (NEW, tail(0, boxes[0])),
             (NAMED, tail(0, boxes[1])),
             (KEPT, tail(7, saved.corners)),
             (CHANGED, tail(0, boxes[1])),
             (SIM, tail(0, reader::INITIAL_MODEL_BOUNDS)),
-        ] {
+            (MARKED, tail(1, boxes[0])),
+            (BROKEN, tail(u8::MAX, reader::INITIAL_MODEL_BOUNDS)),
+        ]
+        .into_iter()
+        .flat_map(|case| [(14, 3, case.clone()), (16, 4, case)])
+        {
+            let versions = [(super::MODEL, version), (super::SIM, 1)].into();
             let mut keys = super::super::Keys::new(
                 &[],
                 lot::KeyTable {
@@ -653,7 +687,10 @@ mod tests {
             // Three keys, no presets, no design and no flags before the tail.
             let original = matches!(guid, KEPT | CHANGED).then(|| super::SourceRow {
                 keys: keys.input.clone(),
-                parts: vec![(super::MODEL, [vec![0; 16], tail(7, saved.corners)].concat())],
+                parts: vec![(
+                    super::MODEL,
+                    [vec![0; 16], tail(7, saved.corners), vec![0; trailing]].concat(),
+                )],
                 script: None,
                 sequence: 0,
             });
@@ -673,7 +710,8 @@ mod tests {
                 .iter()
                 .find(|(kind, _)| *kind == super::MODEL)
                 .unwrap();
-            assert_eq!(model[model.len() - 33..], expected, "object {guid}");
+            let end = model.len() - trailing;
+            assert_eq!(model[end - 29..end], expected, "object {guid} {version}");
         }
         Ok(())
     }

@@ -1029,6 +1029,14 @@ pub fn parse_vpxy_bounds(data: &[u8]) -> Result<[[f32; 3]; 2], Error> {
     Ok(bounds)
 }
 
+/// Reads the Model state a VPXY stores after its box. TS3W copies it to the
+/// component together with the box.
+pub fn parse_vpxy_model_state(data: &[u8]) -> Result<u8, Error> {
+    let (_, mut tail) = read_vpxy(data)?;
+    tail.array::<25>()?;
+    tail.byte()
+}
+
 fn read_vpxy(data: &[u8]) -> Result<(Vec<VisualReference>, Reader<'_>), Error> {
     let data = if data.starts_with(b"VPXY") {
         data

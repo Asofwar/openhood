@@ -61,6 +61,18 @@ pub(super) fn model_bounds(key: Option<Tgi>) -> Result<Bounds> {
     unresolved_proxy(crate::resources::player_vfs()?, proxy)
 }
 
+/// The Model state that comes with the box of a model.
+pub(super) fn model_state(key: Option<Tgi>) -> u8 {
+    let proxy = key.map(|key| Tgi {
+        type_id: oh_formats::types::VPXY,
+        ..key
+    });
+    proxy
+        .and_then(|key| crate::object_factory::saved_or_catalog(key).ok()?)
+        .and_then(|data| oh_formats::objd::parse_vpxy_model_state(&data).ok())
+        .unwrap_or_default()
+}
+
 /// On scene entry the model only reloads the proxy if its state requests
 /// it or the catalog was refreshed. A missing proxy keeps the saved box.
 fn restored_bounds(
