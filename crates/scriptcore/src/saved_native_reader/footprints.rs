@@ -18,6 +18,8 @@ pub(crate) mod group;
 mod neighbours;
 mod overlap;
 pub(crate) mod pair;
+#[cfg(all(native_stubs, test))]
+pub(crate) mod saved_switches;
 pub(crate) mod social;
 pub(crate) use neighbours::overlapping_objects;
 #[cfg(native_stubs)]

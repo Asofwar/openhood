@@ -16,7 +16,7 @@ use crate::{
     },
 };
 
-const ENTRY: &str = "Query_GetSimsOverlappingFootprint";
+pub(super) const ENTRY: &str = "Query_GetSimsOverlappingFootprint";
 
 pub(crate) fn overlapping_sims(
     type_token: *mut c_void,
@@ -39,7 +39,7 @@ pub(crate) fn overlapping_sims(
     )
 }
 
-fn candidates(owner: u64, name: u32, expansion: f32) -> Lookup<QueryCandidates> {
+pub(super) fn candidates(owner: u64, name: u32, expansion: f32) -> Lookup<QueryCandidates> {
     with_geometry(owner, ENTRY, |reader, state, pose, base, frames| {
         let mut hits = QueryCandidates::default();
         if let Some(area) = Area::new(state, name, pose, base, frames) {
