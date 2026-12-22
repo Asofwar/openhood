@@ -311,6 +311,9 @@ pub(crate) struct Reader {
     visual_bindings: HashMap<u64, VisualBinding>,
     #[cfg(native_stubs)]
     refreshed_boxes: map_tag::RefreshedBoxes,
+    /// Catalog words and footprints the placement and route queries read.
+    #[cfg(native_stubs)]
+    resources: placement::Resources,
     #[cfg(native_stubs)]
     animation_rigs: HashMap<u64, (Tgi, bool)>,
     #[cfg(native_stubs)]
@@ -912,6 +915,8 @@ impl SavedNativeReader {
             visual_bindings: HashMap::new(),
             #[cfg(native_stubs)]
             refreshed_boxes: Default::default(),
+            #[cfg(native_stubs)]
+            resources: Default::default(),
             #[cfg(native_stubs)]
             animation_rigs: HashMap::new(),
             #[cfg(native_stubs)]
@@ -5731,10 +5736,14 @@ pub(crate) fn footprint_has_lock_key(guid: u64, kind: u32, key: u64) -> i8 {
 #[cfg(native_stubs)]
 pub(crate) use sacs::release::stop_all_animation;
 
+/// Location flags of the running world: `0x409` is the enclosure, `0x10` asks
+/// for a new angle. A record leaves them out, and a loader ignores them.
+pub(crate) const RUNNING_LOCATION: u32 = 0x419;
+
 fn unplaced_location(location: NativeLocation) -> bool {
     // The loader may set bit 1. Setting a direction adds bit 4 without
     // assigning a lot, floor or room.
-    matches!(location.flags & !0x10, 0 | 2)
+    matches!(location.flags & !RUNNING_LOCATION, 0 | 2)
         && location.x == 0.0
         && location.z == 0.0
         && location.level == i32::MAX
@@ -5772,6 +5781,9 @@ fn update_room_marker(guid: u64, kind: u32, set: bool) {
     }
 }
 
+#[cfg(native_stubs)]
+pub(crate) type PlacementState = ([u64; 4], Option<([u64; 4], u64)>);
+
 #[cfg_attr(not(native_stubs), allow(dead_code))]
 impl Reader {
     /// Steps the query revision for a change of `guid` and of what hangs
@@ -5781,14 +5793,65 @@ impl Reader {
         self.query_changes.note(self.query_revision, Some(guid));
     }
 
-    /// Steps the query revision for a change no range record depends on.
+    /// Steps the query revision for a change no range or sight record
+    /// depends on.
     fn touch_none(&mut self) {
         self.query_revision = self.query_revision.wrapping_add(1);
         self.query_changes.note(self.query_revision, None);
     }
+
+    /// World and reader revisions.
+    #[cfg(native_stubs)]
+    fn query_key(&self) -> (u64, u64) {
+        (self.world.revision(), self.query_revision)
+    }
+
+    /// The objects changed since `key`, the `unsettled` ones and all that
+    /// hang from them. `None` when some change did not name its object.
+    #[cfg(native_stubs)]
+    fn changed_since(&self, key: (u64, u64), unsettled: &HashSet<u64>) -> Option<HashSet<u64>> {
+        let mut changed = self.world.changed_since(key.0)?;
+        changed.extend(self.query_changes.objects(key.1, self.query_revision)?);
+        changed.extend(unsettled);
+        let mut pending: Vec<u64> = changed.iter().copied().collect();
+        while let Some(owner) = pending.pop() {
+            for child in self.world.children(owner) {
+                if changed.insert(child.guid) {
+                    pending.push(child.guid);
+                }
+            }
+        }
+        Some(changed)
+    }
 }
 
 impl Reader {
+    /// The mounted save, and everything the areas and slots of its placed
+    /// objects are derived from: the object registry, the reader's own
+    /// tables, their resources and the routing shapes. Equal values mean
+    /// equal answers.
+    #[cfg(native_stubs)]
+    pub(crate) fn placement_state(&self) -> (u32, PlacementState) {
+        let routing = self.routing.as_ref();
+        let state = (
+            [
+                self.world.revision(),
+                self.query_revision,
+                self.locations.revision(),
+                crate::save_resource_scope::revision(),
+            ],
+            routing.map(|routing| (routing.shape_revisions(), routing.reach_revision())),
+        );
+        (self.handle, state)
+    }
+
+    /// The resources read so far, empty again after an edit of the world.
+    #[cfg(native_stubs)]
+    pub(crate) fn resources(&self) -> &placement::Resources {
+        self.resources.refresh();
+        &self.resources
+    }
+
     /// A saved placement may establish the lot and level before its room is known.
     fn own_location_fields(
         &self,
@@ -7339,19 +7402,19 @@ fn range_candidates_cached(
     });
 }
 
-/// Whether the query paths use the record cache: `OPENHOOD_QUERY_CACHE`
+/// Whether the query paths and the placement search use their caches: `OPENHOOD_QUERY_CACHE`
 /// `off` (or `0`) walks every object as before, `check` runs both and
 /// reports any difference, anything else uses the cache.
 #[cfg(native_stubs)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum QueryCacheMode {
+pub(crate) enum QueryCacheMode {
     Off,
     On,
     Check,
 }
 
 #[cfg(native_stubs)]
-fn query_cache_mode() -> QueryCacheMode {
+pub(crate) fn query_cache_mode() -> QueryCacheMode {
     static MODE: OnceLock<QueryCacheMode> = OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("OPENHOOD_QUERY_CACHE").as_deref() {
         Ok("off" | "0") => QueryCacheMode::Off,
@@ -7400,7 +7463,8 @@ fn cache_difference(cached: &QueryCandidates, reference: &QueryCandidates) -> Op
 }
 
 /// Derived query data of the active reader, valid for one pair of world
-/// and reader revisions. The range records have a key of their own.
+/// and reader revisions. The range records and the sight scenes have keys of
+/// their own.
 #[cfg(native_stubs)]
 #[derive(Default)]
 struct QueryCache {
@@ -7409,27 +7473,15 @@ struct QueryCache {
     lots: Option<LotCache>,
     // Point and sky probes have different physics admission rules.
     sight: [Option<route_candidates::RouteScene>; 2],
-    /// Lot buildings of the sight scenes, kept across revisions.
-    buildings: [route_candidates::Buildings; 2],
 }
 
 #[cfg(native_stubs)]
 fn with_query_cache<R>(reader: &Reader, f: impl FnOnce(&mut QueryCache) -> R) -> R {
     let mut cache = reader.query_cache.borrow_mut();
-    let key = (reader.world.revision(), reader.query_revision);
+    let key = reader.query_key();
     if cache.key != Some(key) {
-        // Lot buildings depend only on the saved package, not on objects.
-        let [sight, point] = std::mem::take(&mut cache.sight);
-        let [sight_kept, point_kept] = std::mem::take(&mut cache.buildings);
-        let keep = |scene: Option<route_candidates::RouteScene>, kept| {
-            scene.map_or(kept, route_candidates::RouteScene::into_buildings)
-        };
-        *cache = QueryCache {
-            key: Some(key),
-            range: cache.range.take(),
-            buildings: [keep(sight, sight_kept), keep(point, point_kept)],
-            ..QueryCache::default()
-        };
+        cache.key = Some(key);
+        cache.lots = None;
     }
     f(&mut cache)
 }
@@ -7609,7 +7661,7 @@ impl RangeCache {
 
     fn new(reader: &Reader) -> Self {
         let mut cache = Self {
-            key: (reader.world.revision(), reader.query_revision),
+            key: reader.query_key(),
             guids: Vec::new(),
             visible: Vec::new(),
             records: Vec::new(),
@@ -7627,21 +7679,11 @@ impl RangeCache {
     /// The cache brought up to the present revisions, or `None` when some
     /// change since did not name its object.
     fn refreshed(mut self, reader: &Reader) -> Option<Self> {
-        let key = (reader.world.revision(), reader.query_revision);
+        let key = reader.query_key();
         if self.key == key {
             return Some(self);
         }
-        let mut changed = reader.world.changed_since(self.key.0)?;
-        changed.extend(reader.query_changes.objects(self.key.1, key.1)?);
-        changed.extend(&self.unsettled);
-        let mut pending: Vec<u64> = changed.iter().copied().collect();
-        while let Some(owner) = pending.pop() {
-            for child in reader.world.children(owner) {
-                if changed.insert(child.guid) {
-                    pending.push(child.guid);
-                }
-            }
-        }
+        let changed = reader.changed_since(self.key, &self.unsettled)?;
 
         // An insertion always goes to the end of the order. Undo can put an
         // object back in the middle: then all that follow it move behind it.

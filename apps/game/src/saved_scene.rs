@@ -2015,7 +2015,7 @@ impl SavedSceneRenderer {
             live.map_or(0, |(sources, _)| (sources.door_rule)(lot_id)),
             live.map(|(sources, _)| sources.door_stays),
         );
-        let (bound, overlays) = live
+        let (bound, overlays, faded) = live
             .map(|(sources, _)| sources.materials.snapshot(lot.material_owners(), &created))
             .transpose()?
             .unwrap_or_default();
@@ -2030,6 +2030,7 @@ impl SavedSceneRenderer {
             .transpose()?
             .unwrap_or_default();
         lot.set_suppressed_models(&suppressed);
+        lot.set_faded_models(&faded);
         let jet_rate = |guid| {
             let jet = live.map_or_else(Default::default, |(sources, _)| {
                 (sources.particle_jet)(guid)

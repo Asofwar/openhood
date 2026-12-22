@@ -66,15 +66,6 @@ pub(super) fn stage(bytes: &[u8], world: &NativeObjects) -> Result<Vec<Option<Sa
                             && states.all(|state| *state == 0 || graph.states.contains(state)),
                         "SACS driver payload {ordinal} references an unknown actor or state"
                     );
-                    ensure!(
-                        actor
-                            .track
-                            .layers
-                            .iter()
-                            .flat_map(|layer| &layer.bindings)
-                            .all(|(name, _)| graph.actors.contains(name)),
-                        "SACS driver payload {ordinal} references an unknown layer actor"
-                    );
                     if actor.object != 0 {
                         if world.handle_for_guid(actor.object).is_some() {
                             bound_actors += 1;
