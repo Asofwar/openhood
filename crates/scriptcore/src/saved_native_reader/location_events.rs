@@ -112,7 +112,7 @@ pub(crate) use delivery::*;
 #[cfg(native_stubs)]
 mod delivery {
     use super::{placement, Placement, TOUCHED};
-    use crate::saved_native_reader::{record_unimplemented_in, Reader, READERS};
+    use crate::saved_native_reader::{refuse_place_in, Reader, READERS};
     use crate::script_events;
     use oh_world::native_objects::NativeLocation;
 
@@ -200,7 +200,8 @@ mod delivery {
             }
             if !room_known {
                 // The lot is certain, so the scripts still learn about it.
-                record_unimplemented_in(reader, "OnObjectLotUpdate");
+                let check = format!("room lot={:016X} level={}", now.0, now.1);
+                refuse_place_in(reader, "OnObjectLotUpdate", guid, &check);
             }
             let (lot, level, room) = now;
             return Some(LotUpdate {

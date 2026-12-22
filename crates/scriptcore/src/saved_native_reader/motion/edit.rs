@@ -1,9 +1,8 @@
 //! The packed matrix has four rows. Only the XYZ part of each row
 //! contributes to the rigid Transform.
 
-use super::{
-    pose_changed, record_unimplemented_in, reindex_moved, subtree_insertions, Reader, READERS,
-};
+use super::{pose_changed, reindex_moved, subtree_insertions, Reader, READERS};
+use crate::saved_native_reader::record_unimplemented_in;
 use oh_world::native_objects::{rotate_vector, slot_rotation, NativeTransform};
 
 enum Edit {
