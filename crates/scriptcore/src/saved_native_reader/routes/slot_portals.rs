@@ -10,7 +10,7 @@ use crate::{
 };
 use oh_formats::{
     lot_routing::{PortalCost, PortalEndpoint as End},
-    types,
+    objd, types,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -154,6 +154,32 @@ impl Generated {
             }
         }
         Ok(generated)
+    }
+
+    /// The passage of a door with Pets installed.
+    pub(super) fn door(pair: PortalCost, record: &objd::Routing) -> Self {
+        // Bit 8 of the build categories opens the default ends to one more
+        // class of path types.
+        let mut permissions = 0xffff_ffff_c0e7_8fff;
+        permissions |= u64::from(record.build_categories >> 8 & 1) << 26;
+        let mut variants = Vec::new();
+        if let Some(legs) = legs(pair) {
+            variants.push((legs([0.066, 0.271, 0.066, 0.271]), 0x18_0780));
+            // A gate two tiles wide that the catalog does not close to large
+            // animals.
+            if record.build_categories & (1 << 3) != 0
+                && record.passage_width == 2
+                && record.secondary_flags & (1 << 4) == 0
+            {
+                variants.push((legs([-0.325, 1.6, -0.325, 1.6]), 0x100_7780));
+                variants.push((legs([-0.325, 3.5, -0.325, 3.5]), 0x2000_0780));
+            }
+        }
+        Self {
+            pair,
+            permissions,
+            variants,
+        }
     }
 }
 
