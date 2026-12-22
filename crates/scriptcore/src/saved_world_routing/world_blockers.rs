@@ -114,11 +114,9 @@ pub(super) fn read(
             let Some(indices) = ids.remove(&owner) else {
                 continue;
             };
-            for &index in &indices {
-                // The aggregate is the one that belongs to the base level.
-                if owner != aggregate && !stands_on(&space.geometry, index, level, base) {
-                    continue;
-                }
+            // The load of a world sends out all shapes of an owner on the base
+            // level. Only a later registration asks each for its own level.
+            for &index in indices.iter().filter(|_| level == base) {
                 blockers
                     .add_lot_shape(
                         placement,
@@ -199,9 +197,10 @@ impl SavedWorldRouting {
         let saved = self.world_shapes.get(&owner).map(|source| source.lot);
         let settled = self.settled.get(&owner).map(|settled| settled.lot);
         self.dirty_lots.extend(saved.into_iter().chain(settled));
-        let on_base = self
-            .shapes_on_base(owner)
-            .is_some_and(|indices| !indices.is_empty());
+        let on_base = self.loaded_on_base(owner)
+            || self
+                .shapes_on_base(owner)
+                .is_some_and(|indices| !indices.is_empty());
         if on_base || self.blockers.exterior_info(owner).is_some() {
             for bounds in self.blockers.released_bounds(owner) {
                 self.grid.clear_bounds(bounds);
@@ -214,6 +213,17 @@ impl SavedWorldRouting {
                 self.blockers.withdraw(owner);
             }
         }
+    }
+
+    /// The owner has stayed on the base level since the load, which has sent
+    /// out its shapes on every level.
+    fn loaded_on_base(&self, owner: u64) -> bool {
+        let source = self.world_shapes.get(&owner);
+        !self.settled.contains_key(&owner)
+            && source.is_some_and(|source| {
+                let footing = self.footings.get(&source.lot);
+                footing.is_some_and(|footing| footing.base == source.level)
+            })
     }
 
     /// The owner's shapes on the level that reaches out of its lot, whatever
@@ -390,6 +400,17 @@ mod tests {
             Some(added)
         }
 
+        /// Puts the areas of a shape in its second group, as toys have them.
+        pub(crate) fn use_second_group(&mut self, lot: u64, index: u32) -> Option<()> {
+            use oh_formats::lot_routing::ShapeGroup;
+            let spaces = self.shape_spaces.get_mut(&lot)?;
+            let mut shapes = spaces.geometry.shapes_mut().iter_mut();
+            let shape = shapes.find(|shape| shape.index == index)?;
+            let areas = std::mem::take(&mut shape.groups.first_mut()?.contours);
+            shape.groups = [vec![], areas, vec![]].map(ShapeGroup::new).into();
+            Some(())
+        }
+
         /// Another lot of the same kind with an owner of its own.
         pub(crate) fn add_fixture_lot(&mut self, ids: (u32, u32), origin: [f32; 2]) -> Result<()> {
             use crate::route_search::planner::world_blockers::tests::placement_data_at;
@@ -521,6 +542,75 @@ mod tests {
         );
         assert!(routing.remove_owner_shapes(17));
         assert!(known(&routing));
+        Ok(())
+    }
+
+    /// When the original loads a world, it sends out every shape of an object
+    /// on the base level. Each is asked for its own level once the object
+    /// registers again.
+    #[test]
+    fn a_saved_owner_on_the_base_level_has_all_its_shapes_in_the_world() -> Result<()> {
+        use crate::route_search::planner::world_blockers::tests::placement_data_on;
+
+        let data = placement_data_on(0x80, 0);
+        let lot = oh_formats::lot_routing::parse(&data)?;
+        let package = crate::route_search::world_lot::tests::lot_package_at(
+            5,
+            [30., 0., 40.],
+            0.,
+            [0; 2],
+            &[0, 1, 2],
+        );
+        let blocked = |blockers: &WorldBlockers| {
+            blockers
+                .point_overlaps([29.7, 41.], 0.05, false, 0, 0, |_| Ok(true))
+                .map(|found| found.iter().any(|&(_, owner)| owner == 17))
+        };
+        for (level, expected) in [(0, true), (-1, false), (1, false)] {
+            let mut spaces = LotShapeSpaces::read(&lot)?;
+            // Its shape upstairs hangs over the left edge of the lot.
+            let (mut upper, _) = spaces.geometry.extract(1).context("no shape")?;
+            let shape = &mut upper.shapes_mut()[0];
+            shape.level_offset = 1;
+            let square = vec![[-0.5, 0.5], [0.4, 0.5], [0.4, 1.4], [-0.5, 1.4]];
+            shape.groups[0] = oh_formats::lot_routing::ShapeGroup::new(vec![square]);
+            let geometry_id = spaces.geometry.append(&upper) + 1;
+            let entries = vec![oh_formats::lot_routing::LevelGeometryRef {
+                geometry_id,
+                metadata: 0,
+            }];
+            spaces.levels.push(super::super::shape_spaces::ShapeSpace {
+                floor: 1,
+                entries,
+                candidates: Vec::new(),
+            });
+            let spaces = HashMap::from([(5, spaces)]);
+            let object = Placed {
+                guid: 17,
+                group: 5,
+                kind: ShapeOwner::Object,
+                level,
+            };
+            let (blockers, world_shapes, footings) = read(
+                &package,
+                &[lot.placement()],
+                &spaces,
+                &[object],
+                [0., 0., 64., 64.],
+                [64; 2],
+            )?;
+            assert_eq!(blocked(&blockers), Ok(expected), "{level}");
+
+            let mut routing = SavedWorldRouting::shoreline_fixture()?;
+            routing.blockers = blockers;
+            routing.world_shapes = world_shapes;
+            routing.footings = footings;
+            routing.shape_spaces = spaces;
+            routing.invalidate_world_owner(17);
+            assert!(routing.refresh_world_owner(17));
+            // The upper shape of an object in the basement is on the base.
+            assert_eq!(blocked(&routing.blockers), Ok(level == -1), "{level}");
+        }
         Ok(())
     }
 

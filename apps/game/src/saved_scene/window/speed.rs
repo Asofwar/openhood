@@ -164,7 +164,7 @@ pub(super) mod tests {
         /// The game leaves the live scene during the next step.
         pub(in super::super) leaves: bool,
         /// Commands received, `-1` included.
-        commands: Vec<i32>,
+        pub(in super::super) commands: Vec<i32>,
     }
 
     impl Game {

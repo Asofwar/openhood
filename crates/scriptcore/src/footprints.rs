@@ -264,7 +264,7 @@ impl FootprintState {
     /// The outlines of all areas for the floor `level`, enabled or not.
     #[cfg(native_stubs)]
     pub(crate) fn floor_outlines(&self, level: i8) -> Vec<&[[f32; 2]]> {
-        let shapes = self.lists[0].shapes.iter();
+        let shapes = self.lists.iter().flat_map(|list| &list.shapes);
         shapes
             .filter(|shape| shape.level == level)
             .map(|shape| shape.points.as_slice())
@@ -276,53 +276,55 @@ impl FootprintState {
     #[cfg(native_stubs)]
     pub(crate) fn opens_floor_beyond(&self, levels: &[i8]) -> bool {
         const SHAPED: u32 = AREA_ROUTING | AREA_ENABLED;
-        let list = &self.lists[0];
-        let changes = list.states.iter().zip(&self.saved[0]);
-        list.shapes
-            .iter()
-            .zip(changes)
-            .filter(|(shape, _)| !levels.contains(&shape.level))
-            .any(|(_, (&now, &saved))| now & SHAPED == SHAPED && saved & SHAPED != SHAPED)
+        let mut lists = self.lists.iter().zip(&self.saved);
+        lists.any(|(list, saved)| {
+            let changes = list.states.iter().zip(saved);
+            let shapes = list.shapes.iter().zip(changes);
+            shapes
+                .filter(|(shape, _)| !levels.contains(&shape.level))
+                .any(|(_, (&now, &saved))| now & SHAPED == SHAPED && saved & SHAPED != SHAPED)
+        })
     }
 
-    /// The outlines that the original puts in the first two groups of the
-    /// owner's shape for the floor `level` above the object.
+    /// The outlines that the original puts in the three groups of the owner's
+    /// shape for the floor `level` above the object. The third one repeats
+    /// what the slot areas add to the first.
     #[cfg(native_stubs)]
-    pub(crate) fn shape_outlines(&self, saved: bool, level: i8) -> [Vec<&[[f32; 2]]>; 2] {
+    pub(crate) fn shape_outlines(&self, saved: bool, level: i8) -> [Vec<&[[f32; 2]]>; 3] {
         const FIRST: u32 = AREA_ROUTING | AREA_ENABLED;
         const SECOND: u32 = AREA_SECOND_GROUP | AREA_ENABLED;
-        let list = &self.lists[0];
-        let states = if saved { &self.saved[0] } else { &list.states };
-        let areas = || {
-            list.shapes
-                .iter()
-                .zip(states)
-                .filter(|(s, _)| s.level == level)
+        let areas = |lists: std::ops::Range<usize>, mask, wanted| {
+            let areas = lists.flat_map(|at| {
+                let list = &self.lists[at];
+                let states = if saved { &self.saved[at] } else { &list.states };
+                list.shapes.iter().zip(states)
+            });
+            areas
+                .filter(|(shape, &flags)| shape.level == level && flags & mask == wanted)
+                .map(|(shape, _)| shape.points.as_slice())
+                .collect()
         };
-        let first = areas().filter(|(_, &flags)| flags & (FIRST | AREA_SECOND_GROUP) == FIRST);
-        let second = areas().filter(|(_, &flags)| flags & SECOND == SECOND);
         [
-            first.map(|(shape, _)| shape.points.as_slice()).collect(),
-            second.map(|(shape, _)| shape.points.as_slice()).collect(),
+            areas(0..2, FIRST | AREA_SECOND_GROUP, FIRST),
+            areas(0..2, SECOND, SECOND),
+            areas(1..2, FIRST | AREA_SECOND_GROUP, FIRST),
         ]
     }
 
     /// Floors above the object with an enabled routing area, for each of which
-    /// the original builds a shape, and whether a slot area takes part.
+    /// the original builds a shape.
     #[cfg(native_stubs)]
-    pub(crate) fn shape_levels(&self) -> (Vec<i8>, bool) {
+    pub(crate) fn shape_levels(&self) -> Vec<i8> {
         const ROUTING: u32 = AREA_ROUTING | AREA_ENABLED;
-        let routing = |list: &AreaList| {
-            let areas = list.shapes.iter().zip(&list.states);
-            let mut levels: Vec<i8> = areas
-                .filter(|(_, &flags)| flags & ROUTING == ROUTING)
-                .map(|(shape, _)| shape.level)
-                .collect();
-            levels.sort_unstable();
-            levels.dedup();
-            levels
-        };
-        (routing(&self.lists[0]), !routing(&self.lists[1]).is_empty())
+        let lists = self.lists.iter();
+        let mut levels: Vec<i8> = lists
+            .flat_map(|list| list.shapes.iter().zip(&list.states))
+            .filter(|(_, &flags)| flags & ROUTING == ROUTING)
+            .map(|(shape, _)| shape.level)
+            .collect();
+        levels.sort_unstable();
+        levels.dedup();
+        levels
     }
 
     /// Only the primary placement list supplies hashes. Keep first occurrence
@@ -339,6 +341,15 @@ impl FootprintState {
             }
         }
         Some(names)
+    }
+
+    /// The names and the flags of the placement areas and of the slot areas.
+    #[cfg(all(native_stubs, test))]
+    pub(crate) fn named_flags(&self) -> [Vec<(u32, u32)>; 2] {
+        [0, 1].map(|list| {
+            let AreaList { names, states, .. } = &self.lists[list];
+            names.iter().copied().zip(states.iter().copied()).collect()
+        })
     }
 
     /// Named queries combine both lists in order, even when the

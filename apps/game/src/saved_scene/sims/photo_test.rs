@@ -67,6 +67,7 @@ fn a_photo_frames_a_posed_offscreen_actor_without_advancing_the_live_view() -> R
             },
             skin,
             last: None,
+            shown: true,
         },
     );
     renderer.lots.insert(5, (Default::default(), lot, scene));

@@ -3,7 +3,7 @@
 use std::io::{self, Write};
 
 use anyhow::{ensure, Context, Result};
-use oh_formats::lot::parse_slot_table;
+use oh_formats::lot::{parse_slot_table, StaticSlot};
 use oh_world::native_objects::{NativeParent, NativeTransform, SlotAttachment};
 
 use super::super::{look_target, record_unimplemented_in, Reader, SavedPlacedLocation, READERS};
@@ -205,7 +205,9 @@ fn refresh(reader: &mut Reader, owner: Option<u64>) {
                 record_unimplemented_in(reader, entry);
                 let _ = writeln!(
                     io::stderr().lock(),
-                    "Cannot update slot of {child:016X}: {error:#}"
+                    "Cannot update slot of {child:016X} on {:016X} bone {:08X}: {error:#}",
+                    binding.parent.guid,
+                    binding.bone
                 );
                 true
             }
@@ -351,7 +353,8 @@ pub(in crate::saved_native_reader) fn attach_bone_in(
         return Ok(NO_COMPONENT);
     }
     let bone = link.slot_hash;
-    attach_joint(reader, child, local, bone, None)
+    let row = bone_row(owner.slot_resource, bone)?;
+    attach_joint(reader, child, local, bone, row)
 }
 
 /// Attaches an object to a bone the way the clips do. A slot of the parent
@@ -376,12 +379,7 @@ pub(in crate::saved_native_reader) fn attach_to_joint(
     if !owner.has_slots() {
         return Ok(NO_COMPONENT);
     }
-    let table = owner
-        .slot_resource
-        .map(|key| crate::slots::find_slot_resource(key, |bytes| Ok(parse_slot_table(bytes)?)))
-        .transpose()?
-        .flatten();
-    let slot = table.as_ref().and_then(|table| table.bone_slot(bone));
+    let slot = bone_row(owner.slot_resource, bone)?;
     let local = NativeTransform {
         parent: Some(NativeParent {
             guid: parent,
@@ -390,38 +388,56 @@ pub(in crate::saved_native_reader) fn attach_to_joint(
         }),
         ..offset
     };
-    let slot = slot.map(|slot| (slot.flags.is_some(), slot.matrix));
     attach_joint(reader, child, local, bone, slot)
 }
 
-/// The child and the owner in `local` are known to exist. A `slot` on the bone
-/// is given with whether it is a containment slot and with its frame. That
-/// frame is the bone of an owner that has no rig.
+/// The slot of the table that follows `bone`.
+fn bone_row(slots: Option<oh_dbpf::Tgi>, bone: u32) -> Result<Option<StaticSlot>> {
+    let row = slots.map(|key| {
+        crate::slots::find_slot_resource(key, |bytes| {
+            Ok(parse_slot_table(bytes)?.bone_slot(bone).copied())
+        })
+    });
+    Ok(row.transpose()?.flatten().flatten())
+}
+
+/// The child and the owner in `local` are known to exist. `row` is the slot
+/// that follows the bone. The body keeps the frame of that slot, or without
+/// one the resting bone: animation moves only what is seen. A link that names
+/// the slot itself also takes its frame for the bone of an owner without a rig.
 fn attach_joint(
     reader: &mut Reader,
     child: u64,
     local: NativeTransform,
     bone: u32,
-    slot: Option<(bool, [[f32; 4]; 3])>,
+    row: Option<StaticSlot>,
 ) -> Result<i32> {
     let link = local.parent.context("missing bone owner")?;
     if bone == 0 {
         return Ok(NO_BONE);
     }
+    let slot = row.filter(|_| link.flags[1] == 0);
     let joint = Joint::new(reader, link, bone);
     let frame = match &joint {
         Some(joint) => joint.resolve(reader)?,
-        None => slot.map(|(_, frame)| frame),
+        None => slot.map(|slot| slot.matrix),
     };
     let Some(frame) = frame else {
         return Ok(NO_BONE);
     };
-    let containment = slot.is_some_and(|(containment, _)| containment);
+    let record = match (row, &joint) {
+        (Some(row), _) => row.matrix,
+        (None, Some(joint)) => {
+            look_target::resting_joint(joint.rig, bone)?.context("missing resting bone")?
+        }
+        (None, None) => return Ok(NO_BONE),
+    };
+    let containment = slot.is_some_and(|slot| slot.flags.is_some());
     let bases = super::super::motion::shape_bases(reader, child);
     let before = super::super::motion::subtree_insertions(reader, child);
     let status = reader
         .world
-        .attach_with_offset(child, local, frame, containment)
+        .attach_with_record(child, local, frame, record, containment, true)
         .context("unresolved bone attachment")?;
     super::super::motion::reindex_moved(reader, before);
     if status == SlotAttachment::Attached {

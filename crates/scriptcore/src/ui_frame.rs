@@ -39,6 +39,11 @@ pub struct SceneSettingsV1 {
 pub type GetSceneSettingsV1 = extern "system" fn() -> SceneSettingsV1;
 pub const TAKE_UI_CONTROL_SYMBOL_V1: &[u8] = b"oh_take_ui_control_v1\0";
 
+/// Whether a request to quit waits. It takes nothing, so a window that draws
+/// no frame can ask at any time and leaves a mode change for the next frame.
+pub type UiQuitRequestedV1 = extern "system" fn() -> u32;
+pub const UI_QUIT_REQUESTED_SYMBOL_V1: &[u8] = b"oh_ui_quit_requested_v1\0";
+
 /// Live client area in physical pixels. May enter script handlers synchronously.
 /// Call from the script owner before admitting pointer events for this frame.
 pub type ResizeUiV1 = extern "system" fn(u32, u32);

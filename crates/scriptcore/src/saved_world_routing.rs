@@ -454,6 +454,19 @@ impl SavedWorldRouting {
         })
     }
 
+    /// The saved shapes hold more than one first group, which is all that a
+    /// carry takes along.
+    #[cfg(native_stubs)]
+    pub(crate) fn outgrows_carry(&self, owner: u64) -> bool {
+        let mut shapes = self.owned_shapes(owner).map(|(_, shape)| shape);
+        let first = shapes.next();
+        let others = first.is_some_and(|shape| {
+            let mut others = shape.groups.iter().skip(1);
+            others.any(|group| !group.contours.is_empty())
+        });
+        others || shapes.next().is_some()
+    }
+
     fn only_shape(&self, owner: u64) -> Result<(u64, &lot_routing::ObjectShape), &'static str> {
         let mut shapes = self.owned_shapes(owner);
         match (shapes.next(), shapes.next()) {
@@ -624,9 +637,11 @@ impl SavedWorldRouting {
         if lot == home && !spaces.contradicts_placement_level(owner, level) {
             return Ok(Registration::Saved(key, outline));
         }
-        let target = self.shape_spaces.get(&lot).ok_or("other_lot")?;
+        if !self.shape_spaces.contains_key(&lot) {
+            return Err("other_lot");
+        }
         spaces
-            .settle(shape.index, (lot, level), target, outline)
+            .settle(shape.index, (lot, level), outline)
             .map(Registration::Settled)
     }
 

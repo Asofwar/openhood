@@ -94,6 +94,17 @@ pub struct WallCutawayFocus {
     pub level: i32,
 }
 
+/// Writes where the view ray from an eye through a target first meets the
+/// terrain, a floor of a shown level or a wall. Returns 1, or 0 when it meets
+/// nothing within the main camera's greatest distance.
+pub type GetGroundInViewV1 =
+    extern "system" fn(Option<&SavedCameraView>, Option<&mut [f32; 3]>) -> i32;
+pub const GET_GROUND_IN_VIEW_SYMBOL_V1: &[u8] = b"openhood_ground_in_view_v1\0";
+
+/// Writes the world position of an object. Returns 1, or 0 without one.
+pub type GetObjectPositionV1 = extern "system" fn(u64, Option<&mut [f32; 3]>) -> i32;
+pub const GET_OBJECT_POSITION_SYMBOL_V1: &[u8] = b"openhood_object_position_v1\0";
+
 pub type GetWallCutawayFocusV1 = extern "C" fn() -> WallCutawayFocus;
 
 pub const GET_WALL_CUTAWAY_FOCUS_SYMBOL_V1: &[u8] = b"openhood_get_wall_cutaway_focus_v1\0";
