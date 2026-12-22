@@ -206,6 +206,19 @@ impl Source {
         }
     }
 
+    /// [`Self::empty_fixture`] with requests of the scripts.
+    #[cfg(test)]
+    pub(super) fn request_fixture(
+        control: oh_scriptcore::ui_frame::TakeUiControlV1,
+        cursor: TakeCursorPositionV1,
+    ) -> Self {
+        Self {
+            control: Some(control),
+            take_cursor: Some(cursor),
+            ..Self::empty_fixture()
+        }
+    }
+
     /// [`Self::empty_fixture`] with live input queues.
     #[cfg(test)]
     pub(super) fn input_fixture(mouse: QueueUiMouseV1, key: QueueUiKeyV1) -> Self {
@@ -237,6 +250,8 @@ struct Counts {
 
 pub(super) struct Layer {
     source: Source,
+    /// The mode the game asked for while nobody saw the window.
+    held_mode: Option<oh_scriptcore::ui_frame::UiControlV1>,
     fullscreen_extent: Option<[u32; 2]>,
     portraits: portraits::Cache,
     heads: heads::Textures,
@@ -257,15 +272,39 @@ pub(super) struct Layer {
 }
 
 impl Layer {
+    /// Takes the game's request while nobody sees the window and returns
+    /// whether the game quits. The window changes its mode only when it is seen.
+    pub(super) fn quits_unseen(&mut self) -> bool {
+        let Some(take) = self.source.control else {
+            return false;
+        };
+        let control = take();
+        if control.width != 0 {
+            self.held_mode = Some(control);
+        }
+        control.quit != 0
+    }
+
+    /// Drops a script's cursor move from the time nobody saw the window.
+    pub(super) fn drop_cursor_request(&self) {
+        if let Some(take) = self.source.take_cursor {
+            // SAFETY: the pinned DLL writes at most one pair of client pixels.
+            unsafe { take(&mut [0; 2]) };
+        }
+    }
+
     /// Resize in physical pixels, accounting for the viewport's scale.
     /// Refresh and fullscreen notifications use the device's actual mode.
     pub(super) fn apply_control(&mut self, ui: &egui::Ui) -> bool {
         let Some(take) = self.source.control else {
             return false;
         };
-        let control = take();
+        let mut control = take();
         if control.quit != 0 {
             return true;
+        }
+        if let Some(held) = self.held_mode.take().filter(|_| control.width == 0) {
+            control = held;
         }
         let limit = ui.input(|input| input.max_texture_side);
         if [control.width, control.height]
@@ -321,6 +360,7 @@ impl Layer {
     pub(super) fn new(source: Source) -> Self {
         Self {
             source,
+            held_mode: None,
             fullscreen_extent: None,
             portraits: Default::default(),
             heads: Default::default(),
