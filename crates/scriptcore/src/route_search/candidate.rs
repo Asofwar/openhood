@@ -211,6 +211,8 @@ pub(crate) trait CandidateWorld: RadialWorld {
     fn terrain_height(&self, _x: f32, _z: f32, _level: i32) -> Result<f32, Unsupported> {
         Err(Unsupported)
     }
+    /// Diagnostics: the part of the candidate check that was refused.
+    fn refused_in(&self, _part: &'static str) {}
     /// Check for deep water at X/Z on the planner's grid (`+0x14`).
     fn deep_water_at(&self, _x: f32, _z: f32) -> Result<bool, Unsupported> {
         Err(Unsupported)
@@ -539,7 +541,11 @@ impl<W: CandidateWorld + ?Sized> Check<'_, W> {
         let masked = self.path_type & 0xCF00;
         let water_path = is_water_path(masked);
         let mut underwater = false;
-        if let Some(rejected) = self.water(masked, water_path, &mut underwater)? {
+        let refused_in = |part| move |_: &Unsupported| world.refused_in(part);
+        if let Some(rejected) = self
+            .water(masked, water_path, &mut underwater)
+            .inspect_err(refused_in("candidate.water"))?
+        {
             return self.result(rejected);
         }
 
@@ -548,12 +554,15 @@ impl<W: CandidateWorld + ?Sized> Check<'_, W> {
             if self.secondary(bits::END_AS_BOAT) && !water_path {
                 self.path_type = 0xE00;
             }
-            if let Some(footprints) =
-                world.footprints_near(candidate, OTHER_LEVEL_SCORE, self.path_type)?
+            let refused = refused_in("candidate.footprints_near");
+            if let Some(footprints) = world
+                .footprints_near(candidate, OTHER_LEVEL_SCORE, self.path_type)
+                .inspect_err(refused)?
             {
                 for footprint in footprints {
-                    if let Footprint::Reject =
-                        self.near_footprint(footprint, water_path, underwater)?
+                    if let Footprint::Reject = self
+                        .near_footprint(footprint, water_path, underwater)
+                        .inspect_err(refused)?
                     {
                         return self.result(true);
                     }
@@ -565,10 +574,15 @@ impl<W: CandidateWorld + ?Sized> Check<'_, W> {
         if self.primary(bits::DO_LINE_OF_SIGHT_CHECK_USER_OVERRIDE) {
             let mut end = *candidate;
             end.level = reference.level;
-            if let Some(footprints) = world.footprints_between(reference, &end, self.path_type)? {
+            let refused = refused_in("candidate.footprints_between");
+            if let Some(footprints) = world
+                .footprints_between(reference, &end, self.path_type)
+                .inspect_err(refused)?
+            {
                 for footprint in footprints {
-                    if let Footprint::Reject =
-                        self.sight_footprint(footprint, water_path, underwater)?
+                    if let Footprint::Reject = self
+                        .sight_footprint(footprint, water_path, underwater)
+                        .inspect_err(refused)?
                     {
                         return self.result(true);
                     }

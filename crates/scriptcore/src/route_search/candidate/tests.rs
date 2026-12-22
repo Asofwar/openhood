@@ -61,6 +61,93 @@ impl Case {
     }
 }
 
+#[derive(Default)]
+struct Refusing(std::cell::Cell<&'static str>);
+
+impl RadialWorld for Refusing {
+    fn object_transform(&self, _: u64) -> Option<([f32; 4], [f32; 4])> {
+        None
+    }
+    fn object_exists(&self, _: u64) -> bool {
+        false
+    }
+    fn object_level(&self, _: u64) -> i32 {
+        0
+    }
+    fn point_level(&self, _: [f32; 4]) -> i32 {
+        0
+    }
+    fn lot_at(&self, _: f32, _: f32) -> Option<u64> {
+        None
+    }
+    fn lot_probe(&self, _: u64, _: [f32; 4]) -> crate::route_search::radial::LotProbe {
+        unreachable!("no lots")
+    }
+    fn routing_height(&self, _: f32, _: f32, _: i32, _: bool, _: bool) -> f32 {
+        0.0
+    }
+    fn water_height(&self) -> f32 {
+        -100.0
+    }
+}
+
+impl CandidateWorld for Refusing {
+    fn bridge_layer(&self) -> Result<bool, Unsupported> {
+        Ok(false)
+    }
+    fn footprints_near(
+        &self,
+        _: &RoutePoint,
+        _: f32,
+        _: u32,
+    ) -> Result<Option<Vec<u64>>, Unsupported> {
+        Err(Unsupported)
+    }
+    fn footprints_between(
+        &self,
+        _: &RoutePoint,
+        _: &RoutePoint,
+        _: u32,
+    ) -> Result<Option<Vec<u64>>, Unsupported> {
+        Err(Unsupported)
+    }
+    fn refused_in(&self, part: &'static str) {
+        self.0.set(part);
+    }
+}
+
+#[test]
+fn a_refused_candidate_names_the_check_that_failed() {
+    for (option, part) in [
+        (
+            bits::CHECK_FOR_FOOTPRINTS_NEAR_GOALS,
+            "candidate.footprints_near",
+        ),
+        (
+            bits::DO_LINE_OF_SIGHT_CHECK_USER_OVERRIDE,
+            "candidate.footprints_between",
+        ),
+    ] {
+        let world = Refusing::default();
+        let context = CandidateContext {
+            path_type: 0,
+            options: RouteOptions {
+                primary: option,
+                secondary: 0,
+            },
+            ignored: &[],
+            goal_owner: 0,
+            restriction: &LotRestriction::default(),
+            target: 0,
+            raycast_offset: 0.5,
+        };
+        let reference = RoutePoint::at(REFERENCE, 0);
+        let refused = check(&world, &context, &reference, &point(1.0, 0), &mut 0);
+        assert_eq!(refused, Err(Unsupported));
+        assert_eq!(world.0.get(), part);
+    }
+}
+
 /// A world with one lot covering `x < 5`.
 fn lot_world() -> Mock {
     Mock {

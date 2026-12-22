@@ -274,7 +274,12 @@ fn unavailable_outline_and_empty_outline_have_different_meanings() {
         stale.cell(at(1.0, 1.0), &PortalCheckCache::default()),
         Err(Unsupported)
     );
+    crate::route_search::unreadable::clear();
     assert_eq!(stale.footprint(102, -1), Err(Unsupported));
+    assert_eq!(
+        crate::route_search::unreadable::suffix(),
+        " unreadable_shape=0000000000000066"
+    );
     let mut empty = lot.clone();
     empty.update(
         &Default::default(),

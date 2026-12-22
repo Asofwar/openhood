@@ -6,6 +6,7 @@ use std::{
 };
 
 use super::{edit, Level, LotGeometry, PortalCheckCache, Square, Unsupported};
+use crate::route_search::unreadable;
 use oh_formats::lot_routing::{ObjectShape, ShapeGroup};
 
 /// Centre in lot XZ and radius.
@@ -159,7 +160,7 @@ impl LotGeometry {
             .or_else(|| self.register.shape(id))
             .ok_or(Unsupported)?;
         if self.updates.stale.contains(&shape.owner) {
-            return Err(Unsupported);
+            return Err(unreadable::refuse(shape.owner));
         }
         Ok(shape)
     }

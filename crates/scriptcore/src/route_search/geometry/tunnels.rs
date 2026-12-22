@@ -136,7 +136,10 @@ impl LotGeometry {
         raw: bool,
     ) -> Result<Option<(LevelGeometryRef, ShapeInfo<'a>)>, Unsupported> {
         if let Some(&(owner, _)) = self.unknown(index) {
-            return cache.excepts(owner).then_some(None).ok_or(Unsupported);
+            return cache
+                .excepts(owner)
+                .then_some(None)
+                .ok_or_else(|| crate::route_search::unreadable::refuse(owner));
         }
         let Some(&entry) = level.entries.get(index as usize) else {
             let item = level

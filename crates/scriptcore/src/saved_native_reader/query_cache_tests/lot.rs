@@ -239,6 +239,42 @@ fn an_area_of_another_floor_does_not_belong_to_the_shape() -> anyhow::Result<()>
     Ok(())
 }
 
+/// An object over several floors, such as a diving board, has a shape for
+/// each. Every shape is made of the areas for its own floor.
+#[test]
+fn a_footprint_over_two_floors_is_rebuilt_floor_by_floor() -> anyhow::Result<()> {
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _mounted = mount_shape_owner()?;
+    let upper = {
+        let mut readers = READERS.lock().unwrap();
+        let routing = readers.active.as_mut().unwrap().routing.as_mut().unwrap();
+        routing
+            .add_floor_shape(5, 1, 1, &shifted(1.5))
+            .context("second shape")?
+    };
+    let outline = |index| {
+        let readers = READERS.lock().unwrap();
+        let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+        routing.outlines().get(&(5, index)).cloned()
+    };
+    load_areas(&[(0x6, 0), (0x6, 1), (0x2, 1)])?;
+    footprints::enable(17, 1, false);
+    assert!(!is_stale());
+    assert_eq!(outline(1), Some(vec![]));
+    assert_outline(&outline(upper).context("upper outline")?, &shifted(1.5));
+    footprints::enable(17, 3, true);
+    assert_eq!(outline(upper).context("upper outline")?.len(), 2);
+    footprints::enable(17, 2, false);
+    assert_outline(&outline(upper).context("upper outline")?, &shifted(3.));
+    // A floor whose shape its areas do not make refuses the whole object.
+    load_areas(&[(0x6, 0), (0x2, 0), (0x6, 1)])?;
+    footprints::enable(17, 1, false);
+    assert!(is_stale());
+    Ok(())
+}
+
 /// Areas with this flag make the second group of the shape. OpenHood does
 /// not rebuild that group, so a change of it refuses.
 #[test]

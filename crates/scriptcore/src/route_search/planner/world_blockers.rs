@@ -359,11 +359,8 @@ impl WorldBlockers {
         path_type: u32,
         above_sea: impl Fn(Point) -> Result<bool, Unsupported>,
     ) -> Result<Vec<(u64, u64)>, Unsupported> {
-        if self
-            .unknown_owner([point, point], radius, follower, &[])
-            .is_some()
-        {
-            return Err(Unsupported);
+        if let Some((owner, _)) = self.unknown_owner([point, point], radius, follower, &[]) {
+            return Err(crate::route_search::unreadable::refuse(owner));
         }
         let [x, z] = point;
         let bounds = [x - radius, z - radius, x + radius, z + radius];
@@ -486,11 +483,8 @@ impl WorldBlockers {
         if !from.into_iter().chain(to).all(f32::is_finite) {
             return Err(Unsupported);
         }
-        if self
-            .unknown_owner([from, to], 0.0, follower, ignored)
-            .is_some()
-        {
-            return Err(Unsupported);
+        if let Some((owner, _)) = self.unknown_owner([from, to], 0.0, follower, ignored) {
+            return Err(crate::route_search::unreadable::refuse(owner));
         }
         let required = path_type_mask(path_type);
         for index in self.covered([from[0], from[1], to[0], to[1]]) {
