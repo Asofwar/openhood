@@ -349,7 +349,7 @@ impl PathWorld for SavedSearchWorld<'_> {
             .lot_portals(lot, Some(params.path_type))
             .ok_or(Unsupported)?;
         Ok(world
-            .reached_exits(params, point, strict)?
+            .reached_exits(Some(params), point, strict)?
             .into_iter()
             .map(u32::from)
             .collect())

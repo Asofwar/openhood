@@ -124,6 +124,31 @@ pub(super) unsafe fn emit(
     publish(entry, &places)
 }
 
+/// The places that the script call gets, or `None` for a refused search.
+#[cfg(test)]
+pub(crate) fn places_on_shore(id: u64, start: [f32; 3]) -> Option<Vec<RoadPlace>> {
+    let mut stage = "";
+    let found = gather(id, start, 6, Some(false), &mut stage);
+    if found.is_err() {
+        eprintln!(
+            "{}",
+            refused_line("World_FindPlacesOnShoreline", id, start, stage)
+        );
+    }
+    found.ok()
+}
+
+/// Every lot wants its scripts asked about the doors of a plan.
+#[cfg(test)]
+pub(crate) fn ask_scripts_everywhere() {
+    let mut readers = READERS.lock().unwrap();
+    let routing = readers.active.as_mut().unwrap().routing.as_mut().unwrap();
+    let lots: Vec<u64> = routing.portal_locks.keys().copied().collect();
+    for lot in lots {
+        assert!(routing.set_portal_lock(lot, true));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -133,13 +158,13 @@ mod tests {
         unreadable::clear();
         let line = |stage| refused_line("World_FindPlacesOnShoreline", 7, [1.0, 2.5, 3.0], stage);
         assert_eq!(
-            line("path.portals"),
+            line("shore.walk"),
             "ROUTE_NOTE stage=shore entry=World_FindPlacesOnShoreline \
-             object=0000000000000007 point=1,2.5,3 refused_at=path.portals"
+             object=0000000000000007 point=1,2.5,3 refused_at=shore.walk"
         );
         assert_eq!(unreadable::refuse(17), Unsupported);
-        assert!(line("path.portals")
-            .ends_with(" refused_at=path.portals unreadable_shape=0000000000000011"));
+        assert!(line("shore.walk")
+            .ends_with(" refused_at=shore.walk unreadable_shape=0000000000000011"));
         unreadable::clear();
     }
 }

@@ -60,7 +60,7 @@ fn shared_exits_keep_waypoint_order_and_reject_a_closed_end() {
         assert_eq!(map.exit_root(2), Ok(u16::MAX));
         assert_eq!(
             map.reached_exits(
-                &job::PlanParams::default(),
+                Some(&job::PlanParams::default()),
                 PlanPoint {
                     x: 9.,
                     z: 9.,
@@ -135,9 +135,70 @@ fn a_closed_nearest_member_can_leave_an_open_exit_unreachable() {
         level: -1,
     };
     for strict in [false, true] {
-        assert_eq!(map.reached_exits(&params, point(0.3), strict), Ok(vec![0]));
-        assert_eq!(map.reached_exits(&params, point(0.9), strict), Ok(vec![2]));
+        assert_eq!(
+            map.reached_exits(Some(&params), point(0.3), strict),
+            Ok(vec![0])
+        );
+        assert_eq!(
+            map.reached_exits(Some(&params), point(0.9), strict),
+            Ok(vec![2])
+        );
     }
+}
+
+/// One door, closed to the path type of the plan, leads from the room of the
+/// point to the exits. The original's shore search has no plan parameters.
+#[test]
+fn a_search_without_a_plan_passes_a_locked_door_but_walks_through_none() {
+    let objs = NativeObjects::from_saved([]).unwrap();
+    let package = lot_package(0.0, [0, 0]);
+    let mut world =
+        SavedSearchWorld::new(&objs, &package, [0x77], None, &|_, _| Some(0.0)).unwrap();
+    let at = |x| PlanPoint {
+        x,
+        z: 0.5,
+        level: -1,
+    };
+    let mut lot = exterior(1);
+    let path = &mut lot.connectivity;
+    let room = world.grids(0x77).unwrap().portal_area(path.local(at(0.5)));
+    let room = room.unwrap();
+    let outside = room + 1;
+    path.shared_area = outside;
+    path.areas.clear();
+    path.resize_areas(usize::from(outside) + 1);
+    let end = path.local(at(1.5));
+    let door = Arc::new(PortalObject {
+        id: 9,
+        owner: 129,
+        sides: [room, outside],
+        ends: [end; 2],
+        cost: 1.0,
+        ..PortalObject::default()
+    });
+    for area in [room, outside] {
+        let area = &mut path.areas[usize::from(area)];
+        area.connected = true;
+        area.components.push(0);
+        area.portals.push(Some(Arc::clone(&door)));
+        area.links.push(vec![]);
+    }
+    // A second component, or no search is needed.
+    path.areas[usize::from(outside)].components.push(1);
+    path.portal_list.push(door);
+    world.portals = Arc::from([(0x77, lot)]);
+    let map = world.lot_portals(0x77, None).unwrap();
+    let plan = job::PlanParams {
+        path_type: 0x105,
+        ..job::PlanParams::default()
+    };
+    assert_eq!(map.reached_exits(Some(&plan), at(0.5), true), Ok(vec![]));
+    assert_eq!(map.reached_exits(None, at(0.5), true), Ok(vec![0]));
+
+    assert_eq!(map.walkable(at(0.5), at(1.5)), Ok(true));
+    world.portals = Arc::from([(0x77, exterior(8))]);
+    let map = world.lot_portals(0x77, None).unwrap();
+    assert_eq!(map.walkable(at(0.5), at(1.5)), Ok(false));
 }
 
 #[test]
@@ -314,7 +375,7 @@ fn exit_search_uses_the_lot_under_the_point_for_its_room() {
         0x77
     );
     assert_eq!(
-        map.reached_exits(&job::PlanParams::default(), point, true),
+        map.reached_exits(Some(&job::PlanParams::default()), point, true),
         Ok(vec![])
     );
 }
