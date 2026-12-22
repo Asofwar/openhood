@@ -21,6 +21,8 @@ const MAX_RESOLUTION: u32 = 512;
 const FACE_COUNT: usize = 6;
 const CAMERA_BYTES: u64 = 64;
 const CLEAR_CHANNEL: f64 = 32.0 / 255.0;
+/// The filter takes about 3 ms, and a fade changes it with every frame.
+const REFILTER_POLLS: u8 = 15;
 const DIFFUSE_SWAP_BYTES: u64 = 2 * 4 * FACE_COUNT as u64 * 32 * 32;
 
 struct Face {
@@ -62,8 +64,8 @@ pub struct SceneProbe {
     diffuse_filter: [f32; 2],
     /// The unfiltered faces of the last capture.
     captured: Option<[Vec<[u8; 4]>; FACE_COUNT]>,
-    /// The filter has changed since the diffuse cube was made.
-    refilter: bool,
+    /// Polls until the last capture gets the changed filter, or zero.
+    refilter: u8,
 }
 
 impl SceneProbe {
@@ -151,7 +153,7 @@ impl SceneProbe {
             raw_capture_color: false,
             diffuse_filter: diffuse_probe::STOCK_FILTER,
             captured: None,
-            refilter: false,
+            refilter: 0,
         })
     }
 
@@ -231,7 +233,9 @@ impl SceneProbe {
                 *component = value;
             }
         }
-        self.refilter |= self.diffuse_filter != next;
+        if self.diffuse_filter != next && self.refilter == 0 {
+            self.refilter = REFILTER_POLLS;
+        }
         self.diffuse_filter = next;
     }
 
@@ -304,7 +308,9 @@ impl SceneProbe {
         (device, queue): (&Device, &Queue),
         preview: &PreviewRenderer,
     ) -> Result<bool> {
-        if std::mem::take(&mut self.refilter) {
+        let due = self.refilter == 1;
+        self.refilter = self.refilter.saturating_sub(1);
+        if due {
             if let Some(pixels) = self.captured.take() {
                 let filtered = self.filter_diffuse((device, queue), &pixels);
                 self.captured = Some(pixels);
@@ -336,6 +342,7 @@ impl SceneProbe {
         self.cube = Some(preview.upload_cube(device, queue, &prepared)?);
         let filtered = self.filter_diffuse((device, queue), &pixels);
         self.captured = Some(pixels);
+        self.refilter = 0;
         filtered?;
         Ok(true)
     }
@@ -600,12 +607,19 @@ mod tests {
         device.poll(PollType::wait_indefinitely())?;
         assert!(probe.poll(gpu, &preview)?);
         let first = probe.diffuse_cube().cloned();
-        assert!(!probe.poll(gpu, &preview)?);
-        assert_eq!(probe.diffuse_cube().cloned(), first);
-        probe.set_diffuse_filter([0.8, 0.5]);
-        assert!(!probe.poll(gpu, &preview)?);
-        assert!(!probe.is_pending());
-        assert_ne!(probe.diffuse_cube().cloned(), first);
+        // A fade filters now and then, and its last value counts.
+        let mut cubes = vec![first];
+        for frame in 0..60_u8 {
+            let faded = f32::from(frame.min(20)) / 20.;
+            probe.set_diffuse_filter([0.2 + 0.6 * faded, 0.5]);
+            assert!(!probe.poll(gpu, &preview)?);
+            assert!(!probe.is_pending());
+            let cube = probe.diffuse_cube().cloned();
+            if cubes.last() != Some(&cube) {
+                cubes.push(cube);
+            }
+        }
+        assert_eq!(cubes.len(), 3);
         Ok(())
     }
 
