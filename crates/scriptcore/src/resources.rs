@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{anyhow, ensure, Context, Result};
 use oh_dbpf::Tgi;
+use oh_formats::save_native::sacs::GRAPH_TYPE;
 use oh_formats::species_definitions::{DynamicAvoidanceDefinitions, RESOURCE_KEY as SPECIES_KEY};
 use oh_formats::{lot, sim_presets, types};
 use types::XML;
@@ -32,13 +33,21 @@ pub(crate) mod tcc;
 pub(crate) mod user_presets;
 pub(crate) use cas_catalog::{replacement_cas_part, select_cas_part, thumbnail_cas_part};
 
+/// The script host makes no document and no string of a longer resource.
+const MAX_SCRIPT_BYTES: usize = 2_048_000;
+
+fn script_document_size(size: usize) -> bool {
+    (1..=MAX_SCRIPT_BYTES).contains(&size)
+}
+
 const MAX_XML_BYTES: usize = 64 * 1024 * 1024;
 pub(super) const PRODUCT_PACKS: [&str; 20] = [
     "EP1", "SP1", "EP2", "SP2", "EP3", "SP3", "EP4", "SP4", "EP5", "SP5", "EP6", "SP6", "SP7",
     "EP7", "EP8", "SP8", "EP9", "EP10", "SP9", "EP11",
 ];
 
-type XmlParser = extern "system" fn(*const u8, usize) -> *mut c_void;
+/// Takes the bytes and the text that names their resource in the log.
+type XmlParser = extern "system" fn(*const u8, usize, *const u16) -> *mut c_void;
 
 pub(crate) mod game_paths;
 
@@ -88,6 +97,9 @@ fn configure(parser: Option<XmlParser>) -> Result<()> {
     let installation = GameInstall::discover(&game_path)?;
     let product_flags = product_flags(|name| game_path.join(name).join("GameData").is_dir());
     let vfs = Vfs::with_cache(installation.sources().to_vec(), &scratch.join("xml-index"))?;
+    // The scripts read their documents from here; a failed mount must not
+    // look like a game without tunings.
+    player_vfs()?;
     XML_RESOURCES
         .set(XmlResources {
             vfs,
@@ -99,6 +111,18 @@ fn configure(parser: Option<XmlParser>) -> Result<()> {
         .map_err(|_| anyhow!("XML lookup already enabled"))
 }
 
+/// Mounts the installation once for the tests that share a process.
+#[cfg(all(test, native_stubs))]
+pub(super) fn configure_for_tests() -> Result<()> {
+    extern "system" fn parsed(_: *const u8, _: usize, _: *const u16) -> *mut c_void {
+        std::ptr::NonNull::dangling().as_ptr()
+    }
+    if XML_RESOURCES.get().is_none() {
+        configure(Some(parsed))?;
+    }
+    Ok(())
+}
+
 /// Publish the product index at the same point as the resource view used
 /// by GetProduct. A failed or incomplete mount never exposes this view.
 pub(super) fn catalog_index() -> Option<&'static Vfs> {
@@ -107,15 +131,8 @@ pub(super) fn catalog_index() -> Option<&'static Vfs> {
 
 fn installed_name_guids() -> Option<&'static NameGuidLookup> {
     let resources = XML_RESOURCES.get()?;
-    Some(resources.name_guids.get_or_init(|| {
-        NameGuidLookup::read(&resources.vfs).unwrap_or_else(|error| {
-            let _ = writeln!(
-                io::stderr().lock(),
-                "Cannot prepare catalog name lookup: {error:#}"
-            );
-            NameGuidLookup::default()
-        })
-    }))
+    // Enabling the lookup has mounted the packages of the player.
+    NameGuidLookup::cached(&resources.name_guids, player_vfs().ok()?)
 }
 
 pub(crate) fn guid_by_name(name: Option<&str>) -> u64 {
@@ -181,10 +198,14 @@ pub(super) fn find_installed_resource(key: Tgi) -> Result<Option<Cow<'static, [u
     if let Some(bytes) = crate::download_content::install::resource(key) {
         return Ok(Some(Cow::Owned(bytes)));
     }
-    let vfs = &XML_RESOURCES
+    let resources = XML_RESOURCES
         .get()
-        .context("installed resources are unavailable")?
-        .vfs;
+        .context("installed resources are unavailable")?;
+    let vfs = if script_type(key.type_id) {
+        player_vfs()?
+    } else {
+        &resources.vfs
+    };
     // A lookup opens the key or, when no package has it, its paired key.
     vfs.find(&key)
         .map(|resource| {
@@ -765,11 +786,23 @@ pub(crate) fn image_resource_exists(key: &Tgi) -> Option<bool> {
     installed_resource_exists(key)
 }
 
-fn resource_packages(type_id: u32) -> Option<&'static Vfs> {
-    if type_id == types::CASP
+/// Documents, tunings and state graphs: what the scripts read from the
+/// packages of the game, the mods and the store together. The original reads
+/// every type so; here the products of the catalog and the species still come
+/// from the game alone.
+fn script_type(type_id: u32) -> bool {
+    [XML, types::ITUN, GRAPH_TYPE].contains(&type_id)
+}
+
+fn from_player(type_id: u32) -> bool {
+    script_type(type_id)
+        || type_id == types::CASP
         || user_outfits::is_outfit(type_id)
         || user_presets::color_type(type_id)
-    {
+}
+
+fn resource_packages(type_id: u32) -> Option<&'static Vfs> {
+    if from_player(type_id) {
         return player_vfs().ok();
     }
     XML_RESOURCES.get().map(|resources| &resources.vfs)
@@ -842,7 +875,8 @@ pub(crate) fn load_xml(instance: u64, group: u32, type_id: u32) -> *mut c_void {
         group,
         instance,
     };
-    catch_unwind(|| match parse_resource(resources, key) {
+    let load = || parse_resource(player_vfs()?, resources.parser, key);
+    catch_unwind(|| match load() {
         Ok(document) => document,
         Err(error) => {
             let _ = writeln!(io::stderr().lock(), "Cannot load XML {key}: {error:#}");
@@ -852,39 +886,59 @@ pub(crate) fn load_xml(instance: u64, group: u32, type_id: u32) -> *mut c_void {
     .unwrap_or(null_mut())
 }
 
-fn parse_resource(resources: &XmlResources, key: Tgi) -> Result<*mut c_void> {
-    let Some(bytes) = read_resource(resources, key)? else {
+fn parse_xml(parser: XmlParser, bytes: &[u8], source: &str) -> *mut c_void {
+    let source: Vec<u16> = source.encode_utf16().chain([0]).collect();
+    parser(bytes.as_ptr(), bytes.len(), source.as_ptr())
+}
+
+fn parse_resource(packages: &Vfs, parser: XmlParser, key: Tgi) -> Result<*mut c_void> {
+    let Some(bytes) = read_resource(packages, key)? else {
         return Ok(null_mut());
     };
-    Ok((resources.parser)(bytes.as_ptr(), bytes.len()))
+    let package = packages
+        .find(&key)
+        .and_then(|row| Some(packages.source(&row)?.0.display().to_string()))
+        .unwrap_or_default();
+    Ok(parse_xml(
+        parser,
+        &bytes,
+        &format!("{key} package={package:?}"),
+    ))
 }
 
 /// Resolves an installed XML key for a Windows Mono LPStr return value.
 pub(crate) fn load_xml_text(instance: u64, group: u32, type_id: u32) -> *const u8 {
-    let Some(resources) = XML_RESOURCES.get().filter(|_| type_id == XML) else {
+    if XML_RESOURCES.get().is_none() {
         return ptr::null();
-    };
+    }
     let key = Tgi {
         type_id,
         group,
         instance,
     };
-    catch_unwind(|| match lpstr_resource(resources, key) {
-        Ok(text) => text,
-        Err(error) => {
-            let _ = writeln!(io::stderr().lock(), "Cannot read XML text {key}: {error:#}");
-            ptr::null()
-        }
-    })
+    catch_unwind(
+        || match player_vfs().and_then(|packages| lpstr_resource(packages, key)) {
+            Ok(text) => text,
+            Err(error) => {
+                let _ = writeln!(io::stderr().lock(), "Cannot read XML text {key}: {error:#}");
+                ptr::null()
+            }
+        },
+    )
     .unwrap_or(ptr::null())
 }
 
-fn lpstr_resource(resources: &XmlResources, key: Tgi) -> Result<*const u8> {
-    let Some(bytes) = read_resource(resources, key)? else {
+fn lpstr_resource(packages: &Vfs, key: Tgi) -> Result<*const u8> {
+    let Some(bytes) = read_resource(packages, key)? else {
         return Ok(ptr::null());
     };
-    let text = decode_xml_text(&bytes)?;
-    ensure!(!text.contains('\0'), "XML text contains a null character");
+    script_text(&bytes)
+}
+
+/// The original copies the text up to the first zero byte.
+fn script_text(bytes: &[u8]) -> Result<*const u8> {
+    let text = decode_xml_text(bytes)?;
+    let text = text.split('\0').next().unwrap_or_default();
     Ok(task_string(text.as_bytes(), 0)?)
 }
 
@@ -1016,11 +1070,7 @@ fn indexed_bytes(index: u32, key: Tgi) -> Result<Option<Cow<'static, [u8]>>> {
     let Some(bytes) = vfs.read_copy(&key, index)? else {
         return Ok(None);
     };
-    ensure!(
-        (1..=MAX_XML_BYTES).contains(&bytes.len()),
-        "unsupported indexed XML size"
-    );
-    Ok(Some(bytes))
+    Ok(Some(bytes).filter(|bytes| script_document_size(bytes.len())))
 }
 
 fn nth_xml<R: Default>(index: u32, key: Tgi, read: impl FnOnce(&[u8]) -> Result<R>) -> R {
@@ -1042,15 +1092,18 @@ pub(crate) fn nth_document(index: u32, instance: u64, group: u32, type_id: u32) 
     let Some(resources) = XML_RESOURCES.get() else {
         return null_mut();
     };
-    nth_xml(
-        index,
-        Tgi {
-            type_id,
-            group,
-            instance,
-        },
-        |bytes| Ok((resources.parser)(bytes.as_ptr(), bytes.len())),
-    )
+    let key = Tgi {
+        type_id,
+        group,
+        instance,
+    };
+    nth_xml(index, key, |bytes| {
+        Ok(parse_xml(
+            resources.parser,
+            bytes,
+            &format!("{key} copy={index}"),
+        ))
+    })
 }
 
 pub(crate) fn nth_string(index: u32, instance: u64, group: u32, type_id: u32) -> *const u8 {
@@ -1061,11 +1114,7 @@ pub(crate) fn nth_string(index: u32, instance: u64, group: u32, type_id: u32) ->
             group,
             instance,
         },
-        |bytes| {
-            let text = decode_xml_text(bytes)?;
-            ensure!(!text.contains('\0'), "XML text contains a null character");
-            Ok(task_string(text.as_bytes(), 0)? as *const u8)
-        },
+        script_text,
     )
 }
 
@@ -1105,26 +1154,34 @@ pub(crate) fn decode_xml_text(bytes: &[u8]) -> Result<Cow<'_, str>> {
     Ok(Cow::Borrowed(str::from_utf8(bytes)?))
 }
 
-/// Reads the resource stored under exactly `key`. The managed XML loads use
-/// this: like the managed existence check they do not try the paired key.
-fn read_resource(resources: &XmlResources, key: Tgi) -> Result<Option<Cow<'_, [u8]>>> {
-    read_entry(resources, resources.vfs.get(&key))
+/// What a script load of `key` reads: the key or its paired key, or nothing
+/// for a resource without a stream or of a size the original refuses.
+fn read_resource(packages: &Vfs, key: Tgi) -> Result<Option<Cow<'_, [u8]>>> {
+    Ok(
+        read_entry(packages, packages.find(&key))?
+            .filter(|bytes| script_document_size(bytes.len())),
+    )
 }
 
 /// Reads what a lookup of `key` opens: the key or its paired key, as
 /// [`installed_resource_exists`] answers.
-fn read_lookup(resources: &XmlResources, key: Tgi) -> Result<Option<Cow<'_, [u8]>>> {
-    read_entry(resources, resources.vfs.find(&key))
+fn read_lookup(packages: &Vfs, key: Tgi) -> Result<Option<Cow<'_, [u8]>>> {
+    let bytes = read_entry(packages, packages.find(&key))?;
+    if let Some(bytes) = &bytes {
+        ensure!(
+            (1..=MAX_XML_BYTES).contains(&bytes.len()),
+            "unsupported XML resource size {}",
+            bytes.len()
+        );
+    }
+    Ok(bytes)
 }
 
-fn read_entry(
-    resources: &XmlResources,
-    entry: Option<oh_vfs::ResourceRef>,
-) -> Result<Option<Cow<'_, [u8]>>> {
+fn read_entry(packages: &Vfs, entry: Option<oh_vfs::ResourceRef>) -> Result<Option<Cow<'_, [u8]>>> {
     let Some(entry) = entry else {
         return Ok(None);
     };
-    let bytes = match resources.vfs.read(&entry) {
+    let bytes = match packages.read(&entry) {
         Ok(bytes) => bytes,
         Err(error)
             if matches!(
@@ -1136,11 +1193,6 @@ fn read_entry(
         }
         Err(error) => return Err(error),
     };
-    ensure!(
-        (1..=MAX_XML_BYTES).contains(&bytes.len()),
-        "unsupported XML resource size {}",
-        bytes.len()
-    );
     Ok(Some(bytes))
 }
 
@@ -1149,7 +1201,7 @@ pub(crate) fn installed_bytes(key: Tgi) -> Result<Option<Cow<'static, [u8]>>> {
     let Some(resources) = XML_RESOURCES.get() else {
         return Ok(None);
     };
-    read_lookup(resources, key)
+    read_lookup(&resources.vfs, key)
 }
 
 #[cfg(test)]
@@ -1288,11 +1340,11 @@ mod tests {
     #[test]
     fn a_suppressed_document_has_no_stream_even_when_a_lower_package_has_xml() -> anyhow::Result<()>
     {
-        use super::{parse_resource, read_lookup, read_resource, XmlResources};
+        use super::{parse_resource, read_lookup, read_resource};
         use oh_dbpf::PackageWriter;
         use oh_vfs::{Source, Vfs};
 
-        extern "system" fn parsed(_: *const u8, _: usize) -> *mut std::ffi::c_void {
+        extern "system" fn parsed(_: *const u8, _: usize, _: *const u16) -> *mut std::ffi::c_void {
             std::ptr::NonNull::dangling().as_ptr()
         }
 
@@ -1330,34 +1382,257 @@ mod tests {
         suppressed[size..size + 4].copy_from_slice(&u32::MAX.to_le_bytes());
         std::fs::write(&patch, suppressed)?;
 
-        let resources = XmlResources {
-            vfs: Vfs::with_cache(
-                vec![Source::new(base, 0), Source::new(patch, 1)],
-                &temp.path().join("index"),
-            )?,
-            name_guids: Default::default(),
-            dynamic_avoidance: Default::default(),
-            parser: parsed,
-            product_flags: 1,
-        };
-        assert!(resources.vfs.get(&key).is_some());
-        assert!(read_resource(&resources, key)?.is_none());
-        assert!(parse_resource(&resources, key)?.is_null());
+        let packages = Vfs::with_cache(
+            vec![Source::new(base, 0), Source::new(patch, 1)],
+            &temp.path().join("index"),
+        )?;
+        assert!(packages.get(&key).is_some());
+        assert!(read_resource(&packages, key)?.is_none());
+        assert!(parse_resource(&packages, parsed, key)?.is_null());
         assert_eq!(
-            read_resource(&resources, active)?.as_deref(),
+            read_resource(&packages, active)?.as_deref(),
             Some(&b"<visible/>"[..])
         );
-        assert!(!parse_resource(&resources, active)?.is_null());
-        // The managed XML load stays exact, as the managed existence check is.
-        assert!(read_resource(&resources, paired)?.is_none());
-        assert!(parse_resource(&resources, paired)?.is_null());
-        // The installed read follows `installed_resource_exists` to the pair,
-        // but an exact record without a stream ends the search.
+        assert!(!parse_resource(&packages, parsed, active)?.is_null());
+        // A load follows the lookup to the pair, but an exact record without
+        // a stream ends the search.
+        assert!(read_resource(&packages, paired)?.is_some());
+        assert!(!parse_resource(&packages, parsed, paired)?.is_null());
         assert_eq!(
-            read_lookup(&resources, paired)?.as_deref(),
+            read_lookup(&packages, paired)?.as_deref(),
             Some(&b"<paired/>"[..])
         );
-        assert!(read_lookup(&resources, key)?.is_none());
+        assert!(read_lookup(&packages, key)?.is_none());
+        Ok(())
+    }
+
+    /// A game, a mod and two files of the store that share the keys of the
+    /// scripts: documents, tunings and state graphs.
+    #[test]
+    fn scripts_read_documents_tunings_and_graphs_from_mods_and_the_store() -> anyhow::Result<()> {
+        use super::{counted_resource, from_player, lpstr_resource, read_resource};
+        use oh_dbpf::PackageWriter;
+        use std::ffi::CStr;
+        use std::fs;
+        extern "system" {
+            fn CoTaskMemFree(block: *mut std::ffi::c_void);
+        }
+
+        let temp = tempfile::tempdir()?;
+        let game = temp.path().join("game");
+        let player = temp.path().join("player");
+        let types = [types::XML, types::ITUN, super::GRAPH_TYPE];
+        let key = |type_id, instance| Tgi {
+            type_id,
+            group: 0,
+            instance,
+        };
+        let package = |path: &str, rows: &[(u64, u32)]| -> anyhow::Result<()> {
+            let mut writer = PackageWriter::new();
+            for type_id in types.into_iter().chain([types::OBJD]) {
+                for &(instance, group) in rows {
+                    let row = Tgi {
+                        group,
+                        ..key(type_id, instance)
+                    };
+                    writer.add(row, path.as_bytes(), false)?;
+                }
+            }
+            let path = temp.path().join(path);
+            fs::create_dir_all(path.parent().unwrap())?;
+            Ok(fs::write(path, writer.finish()?)?)
+        };
+        const BASE: &str = "game/GameData/Shared/Packages/DeltaBuild0.package";
+        const MOD: &str = "player/Mods/Packages/a.package";
+        const STORE: &str = "player/DCCache/dcdb1.dbc";
+        package(BASE, &[(1, 0), (2, 0)])?;
+        // The rules of the game put its packages above the store.
+        let rule = "Priority -799\nPackedFile Packages/*.package\n";
+        fs::write(game.join("GameData/Shared/Resource.cfg"), rule)?;
+        package(MOD, &[(1, 0), (4, 0x0800_0000)])?;
+        package("player/DCCache/dcdb0.dbc", &[(1, 0), (2, 0), (3, 0)])?;
+        package(STORE, &[(1, 0), (2, 0), (3, 0)])?;
+        let packages =
+            super::mount_player_vfs(&game, Some(&player), &temp.path().join("player-index"))?;
+
+        for type_id in types {
+            assert!(from_player(type_id), "{type_id:08X} reads the game only");
+            // The mod wins, the game beats the store, and what only the store
+            // or only the paired group has is found as well.
+            for (instance, winner) in [(1, MOD), (2, BASE), (3, STORE), (4, MOD)] {
+                let bytes = read_resource(&packages, key(type_id, instance))?;
+                assert_eq!(bytes.as_deref(), Some(winner.as_bytes()), "{instance}");
+            }
+            // One entry for each package, and one for the whole store.
+            let count = |instance| counted_resource(&packages, type_id, 0, instance);
+            assert_eq!([1, 2, 3, 4, 5].map(count), [3, 2, 1, 0, 0]);
+            for (index, source) in [MOD, BASE, STORE].into_iter().enumerate() {
+                let bytes = packages.read_copy(&key(type_id, 1), index)?;
+                assert_eq!(bytes.as_deref(), Some(source.as_bytes()), "copy {index}");
+            }
+            assert!(packages.read_copy(&key(type_id, 1), 3)?.is_none());
+        }
+        // The products of the catalog are a separate decision.
+        assert!(!from_player(types::OBJD));
+
+        // The text of any type is returned, not of documents alone.
+        let text = lpstr_resource(&packages, key(types::ITUN, 1))?;
+        // SAFETY: the call returned an owned string with a terminator.
+        unsafe {
+            assert_eq!(CStr::from_ptr(text.cast()).to_str()?, MOD);
+            CoTaskMemFree(text.cast_mut().cast());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_damaged_mod_file_gives_no_document_and_hides_nothing_else() -> anyhow::Result<()> {
+        use super::{parse_resource, script_document_size};
+        use oh_dbpf::PackageWriter;
+        use std::fs;
+        extern "system" fn parsed(_: *const u8, _: usize, _: *const u16) -> *mut std::ffi::c_void {
+            std::ptr::NonNull::dangling().as_ptr()
+        }
+
+        let temp = tempfile::tempdir()?;
+        let game = temp.path().join("game");
+        let mods = temp.path().join("player/Mods/Packages");
+        fs::create_dir_all(game.join("GameData"))?;
+        fs::create_dir_all(&mods)?;
+        let key = |instance| Tgi {
+            type_id: types::XML,
+            group: 0,
+            instance,
+        };
+        let mut writer = PackageWriter::new();
+        writer.add(key(1), b"<good/>", false)?;
+        writer.add(key(2), b"", false)?;
+        writer.add(key(3), &vec![b' '; 2_048_001], false)?;
+        fs::write(mods.join("b.package"), writer.finish()?)?;
+        fs::write(mods.join("a.package"), b"not a package")?;
+        let packages = super::mount_player_vfs(
+            &game,
+            Some(&temp.path().join("player")),
+            &temp.path().join("index"),
+        )?;
+        assert!(!parse_resource(&packages, parsed, key(1))?.is_null());
+        assert!(parse_resource(&packages, parsed, key(2))?.is_null());
+        assert!(parse_resource(&packages, parsed, key(3))?.is_null());
+        assert_eq!(
+            [0, 1, 2_048_000, 2_048_001].map(script_document_size),
+            [false, true, true, false]
+        );
+        Ok(())
+    }
+
+    /// The replaced tunings and tables of the player's mods reach the scripts.
+    /// Prints only keys and counts.
+    #[test]
+    #[ignore = "requires OPENHOOD_GAME_DIR, OPENHOOD_USER_DIR and OPENHOOD_BOOT_SCRATCH"]
+    fn installed_scripts_read_the_mods() -> anyhow::Result<()> {
+        use super::{find_installed_resource, keys_of_type, player_vfs, resource_exists_by_key};
+        super::configure_for_tests()?;
+        let player = player_vfs()?;
+        let game = &super::XML_RESOURCES.get().unwrap().vfs;
+        let mut read = 0;
+        for type_id in [types::XML, types::ITUN, super::GRAPH_TYPE] {
+            let keys: std::collections::HashSet<_> = keys_of_type(type_id).into_iter().collect();
+            let (mut replaced, mut changed, mut added) = (0, 0, 0);
+            for row in player.iter_type(type_id) {
+                let key = row.tgi();
+                assert!(keys.contains(&key), "{key} is not listed");
+                assert!(resource_exists_by_key(&key), "{key} does not exist");
+                let from = player.source(&row).unwrap().1;
+                let old = game.get(&key);
+                if old.is_some() && from != "Mods" {
+                    continue;
+                }
+                let bytes = player.read(&row)?;
+                assert_eq!(
+                    find_installed_resource(key)?.as_deref(),
+                    Some(&*bytes),
+                    "{key}"
+                );
+                read += 1;
+                let Some(old) = old else {
+                    added += 1;
+                    continue;
+                };
+                replaced += 1;
+                if game.read(&old)? != bytes {
+                    changed += 1;
+                    println!("CHANGED {key}");
+                }
+            }
+            println!(
+                "SCRIPTS {type_id:08X}: replaced {replaced}, other bytes {changed}, added {added}"
+            );
+        }
+        anyhow::ensure!(read > 0, "the profile has no mods and no store");
+        Ok(())
+    }
+
+    /// Mods open objects whose names only the store has.
+    #[test]
+    #[ignore = "requires the installed game and the packages of the player"]
+    fn installed_names_come_from_the_mods_and_the_store_too() -> anyhow::Result<()> {
+        use crate::name_guid_lookup::NameGuidLookup;
+        super::configure_for_tests()?;
+        let player = super::player_vfs()?;
+        let game = NameGuidLookup::read(&super::XML_RESOURCES.get().unwrap().vfs)?;
+        let (mut added, mut changed) = (0, 0);
+        for (hash, guid) in NameGuidLookup::read(player)?.rows() {
+            assert_eq!(super::guid_by_name_hash(hash), guid);
+            match game.by_hash(hash) {
+                0 => added += 1,
+                old if old != guid => {
+                    changed += 1;
+                    println!("CHANGED {hash:016X} {old:X} {guid:X}");
+                }
+                _ => {}
+            }
+        }
+        println!("NAMES added {added}, changed {changed}");
+        for name in [
+            "widgetRobot",
+            "widgetFishTank",
+            "SculptureFloorOctopus",
+            "SculptureFloorGryphon",
+            "petHouseCheapEP5",
+            "petBedLargeCanopyEP5",
+            "kittyBagTurtleShellEP5",
+            "scratchingPostPalmTreeEP5",
+        ] {
+            assert_ne!(super::guid_by_name(Some(name)), 0, "{name}");
+        }
+        Ok(())
+    }
+
+    /// Time of a start with and without the packages of the player.
+    #[test]
+    #[ignore = "requires the installed game and the packages of the player"]
+    fn installed_mounts_are_measured() -> anyhow::Result<()> {
+        let game = super::configured_path("OPENHOOD_GAME_DIR")?;
+        let temp = tempfile::tempdir()?;
+        for (name, user) in [("game", false), ("player", true)] {
+            for run in ["build", "cached", "cached"] {
+                let start = std::time::Instant::now();
+                let install = if user {
+                    oh_vfs::GameInstall::discover_with_user_content(&game, None)?
+                } else {
+                    oh_vfs::GameInstall::discover(&game)?
+                };
+                let found = start.elapsed();
+                let vfs =
+                    oh_vfs::Vfs::with_cache(install.sources().to_vec(), &temp.path().join(name))?;
+                println!(
+                    "MOUNT {name} {run}: {:?}, of it the search {found:?}, {} keys",
+                    start.elapsed(),
+                    vfs.len()
+                );
+                assert_eq!(vfs.cache_hit(), run == "cached");
+            }
+        }
         Ok(())
     }
 

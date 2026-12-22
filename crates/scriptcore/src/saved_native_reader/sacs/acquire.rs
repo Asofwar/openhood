@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 #[cfg(native_stubs)]
-use std::{ffi::c_void, sync::OnceLock};
+use std::{borrow::Cow, ffi::c_void, sync::OnceLock};
 
 use anyhow::Result;
 use oh_dbpf::Tgi;
@@ -40,8 +40,27 @@ fn load(key: Tgi) -> Graph {
     if key.type_id != GRAPH_TYPE {
         return Ok(None);
     }
-    let Some(bytes) = crate::resources::find_installed_resource(key)? else {
-        return Ok(None);
+    read_graph(key, crate::resources::find_installed_resource(key))
+}
+
+/// A graph whose stream or container is damaged is not loaded, like one that
+/// no package has. A sound container whose definitions cannot be read stays
+/// an error: the original may well read it.
+#[cfg(native_stubs)]
+fn read_graph(key: Tgi, stored: anyhow::Result<Option<Cow<'_, [u8]>>>) -> Graph {
+    let readable = stored.and_then(|bytes| {
+        if let Some(bytes) = &bytes {
+            oh_formats::rcol::parse(bytes)?;
+        }
+        Ok(bytes)
+    });
+    let bytes = match readable {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return Ok(None),
+        Err(error) => {
+            eprintln!("SACS_GRAPH_UNREADABLE key={key} error={error:#}");
+            return Ok(None);
+        }
     };
     Ok(Some(Arc::new(
         oh_formats::save_native::sacs::parse_graph_definitions(&bytes)?,

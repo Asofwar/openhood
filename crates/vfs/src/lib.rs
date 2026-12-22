@@ -5,11 +5,11 @@
 use std::{
     borrow::Cow,
     cmp::Reverse,
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs,
     hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
-    sync::OnceLock,
+    sync::{Mutex, OnceLock},
     time::SystemTime,
 };
 
@@ -29,7 +29,15 @@ pub struct Source {
     path: PathBuf,
     priority: i32,
     label: String,
+    /// Whether a package that cannot be opened is left out, not an error.
+    optional: bool,
 }
+
+/// The label of the store content. The game mounts it as one database.
+const STORE: &str = "DCCache";
+
+/// The label of the packages in the mod folder.
+const MODS: &str = "Mods";
 
 impl Source {
     /// Creates a source. Higher priorities override lower priorities; among
@@ -42,6 +50,7 @@ impl Source {
             path,
             priority,
             label,
+            optional: false,
         }
     }
 
@@ -126,6 +135,7 @@ struct File {
     label: String,
     stamp: Stamp,
     priority: i32,
+    optional: bool,
     package: OnceLock<Package>,
 }
 
@@ -205,15 +215,17 @@ impl Vfs {
     }
 
     fn open(sources: &[Source], path: Option<&Path>, refresh: bool) -> Result<Self> {
-        let (files, package_counts) = collect_files(sources)?;
+        // The index is that of the packages that open now, so that a mod held
+        // by another program costs neither its keys nor the stored index.
+        let files = open_optional(collect_files(sources)?)?;
         let manifest = cache::manifest(&files);
         if let Some(path) = path.filter(|_| !refresh) {
             if let Ok((rows, overrides)) = cache::load(path, &manifest, files.len()) {
                 return Ok(Self {
+                    package_counts: package_counts(&files),
                     files,
                     rows,
                     overrides,
-                    package_counts,
                     cache_hit: true,
                     shadowed: OnceLock::new(),
                 });
@@ -225,10 +237,10 @@ impl Vfs {
                 .with_context(|| format!("cannot save VFS cache {}", path.display()))?;
         }
         Ok(Self {
+            package_counts: package_counts(&files),
             files,
             rows,
             overrides,
-            package_counts,
             cache_hit: false,
             shadowed: OnceLock::new(),
         })
@@ -341,7 +353,10 @@ impl Vfs {
                 let archive = if let Some(known) = file.package.get() {
                     known
                 } else {
-                    opened = file.open()?;
+                    let Some(package) = kept(file.optional, &file.path, file.open())? else {
+                        continue;
+                    };
+                    opened = package;
                     &opened
                 };
                 for (entry, node) in archive.entries().iter().enumerate() {
@@ -360,8 +375,15 @@ impl Vfs {
             }
             others.sort_unstable_by_key(|row| (row.tgi, Reverse(row.package), row.entry));
             // A resource database can occur at most once in the result,
-            // even if its physical package has duplicate index entries.
-            others.dedup_by_key(|row| (row.tgi, row.package));
+            // even if its physical package has duplicate index entries. The
+            // files of the store are one database.
+            let store = |row: &ResourceRef| self.files[row.package as usize].label == STORE;
+            others.retain(|row| {
+                !store(row) || !self.get(&row.tgi).is_some_and(|winner| store(&winner))
+            });
+            others.dedup_by(|row, kept| {
+                row.tgi == kept.tgi && (row.package == kept.package || store(row) && store(kept))
+            });
             let _ = self.shadowed.set(others);
         }
         let rows = self.shadowed.get().context("missing resource copy index")?;
@@ -405,7 +427,8 @@ impl Vfs {
             .any(|row| matches(&self.files[row.package as usize].label)))
     }
 
-    /// Number of mounted packages containing this complete key. A deletion
+    /// Number of mounted databases containing this complete key: every package
+    /// is one, and the whole store is one. A deletion
     /// marker has an index entry even though there is no readable stream.
     pub fn copy_count(&self, key: &Tgi) -> Result<usize> {
         Ok(usize::from(self.get(key).is_some()) + self.other_sources(key)?.len())
@@ -457,7 +480,8 @@ impl Vfs {
     /// Visits every mounted copy of a resource type, including shadowed keys.
     ///
     /// The visitor receives the source priority, the exact key and bytes or a
-    /// resource read error. An unopened package is held only during its visit.
+    /// resource read error. An unopened package is held only during its visit,
+    /// and one of the player that no longer opens is left out.
     pub fn visit_physical_type(
         &self,
         type_id: u32,
@@ -468,7 +492,10 @@ impl Vfs {
             let package = if let Some(package) = file.package.get() {
                 package
             } else {
-                opened = file.open()?;
+                let Some(package) = kept(file.optional, &file.path, file.open())? else {
+                    continue;
+                };
+                opened = package;
                 &opened
             };
             for entry in package
@@ -512,13 +539,24 @@ impl Vfs {
     }
 }
 
-fn collect_files(sources: &[Source]) -> Result<(Vec<File>, BTreeMap<String, usize>)> {
+fn package_counts(files: &[File]) -> BTreeMap<String, usize> {
+    let mut counts = BTreeMap::new();
+    for file in files {
+        *counts.entry(file.label.clone()).or_default() += 1;
+    }
+    counts
+}
+
+fn collect_files(sources: &[Source]) -> Result<Vec<File>> {
     let mut owners = HashMap::new();
     for (source_id, source) in sources.iter().enumerate() {
         let path = source
             .path
             .canonicalize()
-            .with_context(|| format!("cannot resolve {}", source.path.display()))?;
+            .with_context(|| format!("cannot resolve {}", source.path.display()));
+        let Some(path) = kept(source.optional, &source.path, path)? else {
+            continue;
+        };
         if path.is_dir() {
             for path in find_packages(&path)? {
                 assign(&mut owners, path, source.priority, source_id);
@@ -536,21 +574,22 @@ fn collect_files(sources: &[Source]) -> Result<(Vec<File>, BTreeMap<String, usiz
     let mut ordered: Vec<_> = owners.into_iter().collect();
     ordered.sort_by_cached_key(|(path, rule)| (*rule, Reverse(mount_order(path))));
 
-    let mut package_counts = BTreeMap::new();
     let mut files = Vec::with_capacity(ordered.len());
     for (path, (priority, Reverse(source_id))) in ordered {
-        *package_counts
-            .entry(sources[source_id].label.clone())
-            .or_default() += 1;
+        let source = &sources[source_id];
+        let Some(stamp) = kept(source.optional, &path, Stamp::read(&path))? else {
+            continue;
+        };
         files.push(File {
-            stamp: Stamp::read(&path)?,
+            stamp,
             path,
-            label: sources[source_id].label.clone(),
+            label: source.label.clone(),
             priority,
+            optional: source.optional,
             package: OnceLock::new(),
         });
     }
-    Ok((files, package_counts))
+    Ok(files)
 }
 
 fn assign(
@@ -565,58 +604,140 @@ fn assign(
 }
 
 /// The order in which a wildcard of the game's configuration meets the
-/// packages: that of an NTFS directory, by name without regard to case.
-fn mount_order(path: &Path) -> Vec<String> {
-    path.components()
+/// packages: that of an NTFS directory, by name without regard to case. The
+/// path itself decides where a file system tells the cases apart.
+fn mount_order(path: &Path) -> (Vec<String>, PathBuf) {
+    let names = path
+        .components()
         .map(|part| part.as_os_str().to_string_lossy().to_uppercase())
-        .collect()
+        .collect();
+    (names, path.to_owned())
 }
 
 fn find_packages(path: &Path) -> Result<Vec<PathBuf>> {
-    let mut paths = Vec::new();
-    for item in WalkDir::new(path).follow_root_links(false) {
-        let item = item?;
-        if item.file_type().is_file()
-            && item.path().extension().is_some_and(|ext| {
-                ["package", "world", "dbc"]
-                    .iter()
-                    .any(|wanted| ext.eq_ignore_ascii_case(wanted))
-            })
-        {
-            paths.push(item.into_path());
+    Ok(by_name(walk_packages(path).collect::<Result<_, _>>()?))
+}
+
+/// The order decides which of two equal files wins, and not every file
+/// system lists a directory by name.
+fn by_name(mut paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    paths.sort_by_cached_key(|path| mount_order(path));
+    paths
+}
+
+/// The packages under a folder of the player, without the folders that
+/// cannot be read.
+fn find_user_packages(path: &Path) -> Vec<PathBuf> {
+    let readable = walk_packages(path).filter_map(|item| {
+        item.map_err(|error| log_once(format!("VFS_FOLDER_SKIPPED error={error}")))
+            .ok()
+    });
+    by_name(readable.collect())
+}
+
+fn walk_packages(path: &Path) -> impl Iterator<Item = walkdir::Result<PathBuf>> {
+    WalkDir::new(path)
+        .follow_root_links(false)
+        .into_iter()
+        .filter(|item| item.as_ref().map_or(true, is_package))
+        .map(|item| item.map(walkdir::DirEntry::into_path))
+}
+
+fn is_package(item: &walkdir::DirEntry) -> bool {
+    item.file_type().is_file()
+        && item.path().extension().is_some_and(|ext| {
+            ["package", "world", "dbc"]
+                .iter()
+                .any(|wanted| ext.eq_ignore_ascii_case(wanted))
+        })
+}
+
+/// Writes the line on its first occurrence: every mount of a process meets
+/// the same faults.
+fn log_once(line: String) {
+    static WRITTEN: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    if let Ok(mut written) = WRITTEN.lock() {
+        if !written.contains(&line) {
+            eprintln!("{line}");
+            written.insert(line);
         }
     }
-    // The order decides which of two equal files wins, and not every file
-    // system lists a directory by name.
-    paths.sort_by_cached_key(|path| mount_order(path));
-    Ok(paths)
+}
+
+/// The value, or nothing for a package of the player that is out of reach.
+/// The game goes on without such a package.
+fn kept<T>(optional: bool, path: &Path, value: Result<T>) -> Result<Option<T>> {
+    match value {
+        Err(error) if optional => {
+            log_once(format!(
+                "VFS_PACKAGE_SKIPPED path={:?} error={error:#}",
+                path.display().to_string()
+            ));
+            Ok(None)
+        }
+        value => value.map(Some),
+    }
+}
+
+/// Leaves out the packages of the player that do not open. The mods stay
+/// open, so that a copy chosen here can be read to the end of the session. The
+/// game opens a package on first use and closes a small one that is idle. The
+/// engine writes to some of the other files, so that these are closed again.
+fn open_optional(files: Vec<File>) -> Result<Vec<File>> {
+    let opened: Vec<_> = files
+        .par_iter()
+        .map(|file| file.optional.then(|| file.open()))
+        .collect();
+    let mut present = Vec::with_capacity(files.len());
+    for (file, package) in files.into_iter().zip(opened) {
+        if let Some(package) = package {
+            let Some(package) = kept(true, &file.path, package)? else {
+                continue;
+            };
+            if file.label == MODS {
+                let _ = file.package.set(package);
+            }
+        }
+        present.push(file);
+    }
+    Ok(present)
 }
 
 fn build_index(files: &[File]) -> Result<(Vec<ResourceRef>, usize)> {
     ensure!(u32::try_from(files.len()).is_ok(), "too many packages");
-    let indices: Result<Vec<_>> = files
+    let indices: Vec<Result<Vec<Tgi>>> = files
         .par_iter()
-        .enumerate()
-        .map(|(package, file)| {
-            let package_index = file.open()?;
-            let entries = package_index.entries();
+        .map(|file| {
+            let opened;
+            let package = match file.package.get() {
+                Some(package) => package,
+                None => {
+                    opened = file.open()?;
+                    &opened
+                }
+            };
+            let entries = package.entries();
             ensure!(
                 u32::try_from(entries.len()).is_ok(),
                 "too many entries in {}",
                 file.path.display()
             );
-            Ok(entries
-                .iter()
-                .enumerate()
-                .map(|(entry, node)| ResourceRef {
-                    tgi: node.tgi,
-                    package: package as u32,
-                    entry: entry as u32,
-                })
-                .collect::<Vec<_>>())
+            Ok(entries.iter().map(|entry| entry.tgi).collect())
         })
         .collect();
-    let mut rows: Vec<_> = indices?.into_iter().flatten().collect();
+    let mut rows = Vec::new();
+    for (package, index) in indices.into_iter().enumerate() {
+        rows.extend(
+            index?
+                .into_iter()
+                .enumerate()
+                .map(|(entry, tgi)| ResourceRef {
+                    tgi,
+                    package: package as u32,
+                    entry: entry as u32,
+                }),
+        );
+    }
     rows.par_sort_unstable_by_key(|row| (row.tgi, Reverse(row.package), row.entry));
     let total = rows.len();
     rows.dedup_by_key(|row| row.tgi);
