@@ -213,6 +213,9 @@ pub(in crate::saved_native_reader) struct Timeline {
     refused: bool,
     /// Nothing has been played since the Sim set out.
     fresh: bool,
+    /// The rest of the path when a stop last fell short of the goal. `None`
+    /// after a report that such passes bring the Sim no closer.
+    shortfall: Option<f32>,
 }
 
 impl Timeline {
@@ -265,6 +268,7 @@ impl Timeline {
             replies: [None; 3],
             refused: false,
             fresh: true,
+            shortfall: Some(f32::INFINITY),
         })
     }
 
