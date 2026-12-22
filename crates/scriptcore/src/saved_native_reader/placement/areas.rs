@@ -308,7 +308,7 @@ pub(super) fn side_box(areas: &[OwnArea]) -> Option<[[f32; 2]; 4]> {
 
 /// Edges of the tile grid, or diagonals of tiles, along one side of a box.
 /// A side that ends inside a tile takes the whole edge there.
-fn side_edges(from: [f32; 2], to: [f32; 2]) -> Vec<[[i32; 2]; 2]> {
+pub(super) fn side_edges(from: [f32; 2], to: [f32; 2]) -> Vec<[[i32; 2]; 2]> {
     const SLACK: f32 = 0.01;
     let way = [to[0] - from[0], to[1] - from[1]];
     let length = (way[0] * way[0] + way[1] * way[1]).sqrt();

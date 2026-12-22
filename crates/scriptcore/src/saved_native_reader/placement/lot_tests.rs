@@ -27,6 +27,8 @@ pub(in crate::saved_native_reader) mod options;
 mod sight;
 #[path = "special_lot_tests.rs"]
 mod special_lot;
+#[path = "grid_tests.rs"]
+mod tool_grid;
 
 const LOT: u64 = 73;
 const DEFINITION: Tgi = Tgi {
