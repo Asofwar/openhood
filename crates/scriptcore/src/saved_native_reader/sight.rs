@@ -260,15 +260,18 @@ pub(super) mod bridge {
         guid: u64,
         shape: SavedSpatialShape,
     ) -> Option<(IndexItem, bool)> {
-        let source = match shape {
+        let (state, exact) = query_state(reader, guid)?;
+        Some((body(sim_source(shape), state)?, exact))
+    }
+
+    fn sim_source(shape: SavedSpatialShape) -> BodySource {
+        match shape {
             SavedSpatialShape::Human => BodySource::Human,
             SavedSpatialShape::Species(species) => BodySource::Species {
                 centre: species.centre,
                 half: species.half,
             },
-        };
-        let (state, exact) = query_state(reader, guid)?;
-        Some((body(source, state)?, exact))
+        }
     }
 
     /// The index record of a plant (Tree component, no Sim or Model): its
@@ -430,6 +433,12 @@ pub(super) mod bridge {
     ) -> UnshapedReach {
         let sim = object.spatial.sim || reader.spatial_shapes.contains_key(&guid);
         let spatial = &object.spatial;
+        if sim {
+            let shape = super::super::sim_shape(reader, guid);
+            if let Some(item) = shape.and_then(|shape| body(sim_source(shape), state)) {
+                return UnshapedReach::Point(item.center, 0.0);
+            }
+        }
         if sim || (!spatial.model && !spatial.effect) {
             // A Sim without a restored shape, or a plant [`tree_record`]
             // could not place.

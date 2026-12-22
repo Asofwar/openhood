@@ -60,9 +60,9 @@ pub(super) struct OwnAreas {
     pub(super) model: Option<bool>,
     /// Bottom and top of the model box, when it is readable.
     pub(super) heights: Option<[f32; 2]>,
-    /// X and Z bounds `[left, back, right, front]` of a model box that the
-    /// stair check tests as a box.
-    pub(super) stair_box: Option<[f32; 4]>,
+    /// X and Z bounds `[left, back, right, front]` and the bottom and top of
+    /// the model box, for a subject whose stair check is established.
+    pub(super) stair_box: Option<([f32; 4], [f32; 2])>,
     /// Radius around the position that holds the model box and the stored
     /// box of every area in any facing, when the model box is readable.
     pub(super) reach: Option<f32>,
@@ -431,27 +431,20 @@ impl OwnAreas {
                 Some(true) => {
                     let flights = stair_flights(world.package(), test.lot);
                     let flights = answered("area_stairs_resource", flights, || detail(""))?;
-                    match self.reach {
+                    match (self.stair_box, self.reach) {
                         // Without flights neither stair test can meet anything.
                         _ if flights.is_empty() => {}
-                        _ if self.stair_box.is_some() => self.flights(verdict, check, &flights)?,
-                        None => verdict.unknown("area_stairs", || detail("model bounds")),
-                        Some(reach) => {
+                        (Some((plan, heights)), _) => {
+                            self.flights(verdict, check, &flights, plan, heights)?
+                        }
+                        (None, None) => verdict.unknown("area_stairs", || detail("model bounds")),
+                        (None, Some(reach)) => {
                             let region = stair_region(shape, test.local, reach).ok_or(Unsupported);
                             let region = answered("area_stairs_region", region, || detail(""))?;
-                            // Without a model box only the flight's own test
-                            // is left. It reads the flight's storeys, and
-                            // the option takes its landings away.
-                            let level = at.wrapping_sub(area.offset);
-                            let landing = if self.boxless() && test.has(STAIR_LANDINGS) {
-                                0.
-                            } else {
-                                LANDING
-                            };
-                            if let Some(flight) = flights.iter().find(|flight| {
-                                (!self.boxless() || flight.spans(level))
-                                    && flight_near(flight.limits, region, landing)
-                            }) {
+                            if let Some(flight) = flights
+                                .iter()
+                                .find(|flight| flight_near(flight.limits, region))
+                            {
                                 verdict.unknown("area_stairs", || {
                                     detail(&format!("flight={flight:?}"))
                                 });
@@ -482,25 +475,36 @@ impl OwnAreas {
         Ok(())
     }
 
-    /// The stair check of a subject whose model box has a height: the box
-    /// against every flight, the space over it and the landings on the
-    /// subject's level.
+    /// The stair check of a subject by its model box, given in its own frame.
+    /// A box with a height is tested against every flight, the space over it
+    /// and the landings on the subject's level. For a flat one the outline of
+    /// the area is.
     fn flights(
         &self,
         verdict: &mut Verdict,
         check: &AreaTest,
         flights: &[Flight],
+        plan: [f32; 4],
+        heights: [f32; 2],
     ) -> Result<(), Unsupported> {
-        let (Some(limits), Some(heights)) = (self.stair_box, self.heights) else {
-            return Ok(());
-        };
         let (test, lot) = (&check.test, check.lot);
+        let landings = !test.has(STAIR_LANDINGS);
         let level = check.at.wrapping_sub(check.area.offset);
-        let subject = turned(limits, test.local, test.angle);
+        let area = bounds(&check.shape).ok_or(Unsupported);
+        let area = answered("area_stairs_outline", area, || check.detail(self.owner, ""))?;
+        let flat = heights[1] - heights[0] < 0.1 && !keeps(plan, area);
+        let subject = turned(plan, test.local, test.angle);
+        // The original takes the bounds of the turned box, so a box upside
+        // down in height is tested the right way up.
+        let heights = [heights[0].min(heights[1]), heights[0].max(heights[1])];
         for flight in flights {
             let about = || check.detail(self.owner, &format!("flight={flight:?}"));
-            let mut hit = !test.has(STAIR_LANDINGS) && flight.lands_in(subject, level);
-            if !hit && flight.under(subject) {
+            let mut hit = if flat {
+                flight.crosses(&check.shape, area, level, landings)
+            } else {
+                landings && flight.lands_in(subject, level)
+            };
+            if !hit && !flat && flight.under(subject) {
                 let floor = |[x, z]: [f32; 2], level| {
                     let floor = lot.floor_at(LotPoint { x, y: 0., z }, level, false)?;
                     let platform = lot.deck.fountain([x, z], level)?;
@@ -701,7 +705,11 @@ impl OwnAreas {
                 Some(false) => {}
                 // A decided answer needs no exception.
                 _ if verdict.fail.is_some() => break,
-                None => verdict.unknown("area_sim", || detail(&format!("sim={id:016X} body"))),
+                None => verdict.unknown("area_sim", || {
+                    let gap = sight::chain_gap(reader, id);
+                    let gap = gap.map_or("known".into(), |gap| gap.to_string());
+                    detail(&format!("sim={id:016X} body chain={gap}"))
+                }),
                 Some(true) => match ask(id)? {
                     Some(true) => {}
                     Some(false) => {
@@ -719,8 +727,9 @@ impl OwnAreas {
 
 /// Whether a Sim on the area's level stands on the area. The original draws
 /// a human body as an octagon and any other as the rectangle of its box.
-/// `None` is a body without an exact upright pose, or one over the area
-/// that the original's Sim query, a sphere around `centre`, may still miss.
+/// `None` is a body near the area without an exact upright pose, or one over
+/// the area that the original's Sim query, a sphere around `centre`, may
+/// still miss.
 fn sim_overlap(
     reader: &Reader,
     lot: &LotView,
@@ -732,7 +741,14 @@ fn sim_overlap(
     let shape = sim_shape(reader, guid)?;
     let (body, exact) = sight::sim_record(reader, guid, shape)?;
     if !exact {
-        return None;
+        // Such a Sim hangs on a slot whose exact frame is not known, but how
+        // far its body can stand from there is.
+        let sight::UnshapedReach::Point([x, _, z], extra) = sight::unshaped_reach(reader, guid)
+        else {
+            return None;
+        };
+        let reach = radius + body.bound_squared.sqrt() + extra;
+        return ((x - centre[0]).hypot(z - centre[2]) > reach + 1e-3).then_some(false);
     }
     let [dx, dy, dz]: [f32; 3] = std::array::from_fn(|i| body.center[i] - centre[i]);
     let reach = radius + body.bound_squared.sqrt();
@@ -884,7 +900,10 @@ fn other_object(
             let (Some(subject), Some(other)) = (span, other) else {
                 return Ok(Other::Unknown("vertical"));
             };
-            match apart(subject, other, raised, counter) {
+            // Object flag 20 takes a garage door out of this rule.
+            let door = catalog.object_flags & 0x10_0000 == 0
+                && catalog.build_categories & 0x4000_010a != 0;
+            match apart(subject, other, raised, door) {
                 Some(true) => return Ok(Other::Skip),
                 Some(false) => {}
                 None => return Ok(Other::Unknown("vertical")),
@@ -916,16 +935,16 @@ fn height_span(reader: &Reader, object: &NativeObjectState) -> Option<[f32; 2]> 
 }
 
 /// Whether the model boxes of a pair are apart in height, so that their areas
-/// do not count. A wall object is compared by height alone, and below a
-/// counter or a door nothing is. A raised pair is also apart when the boxes
-/// miss each other from above, which is not read: `None`.
-fn apart(subject: [f32; 2], other: [f32; 2], raised: bool, counter: bool) -> Option<bool> {
+/// do not count. A wall object is compared by height alone, and nothing is
+/// apart below a door, a window or an arch. A raised pair is also apart when
+/// the boxes miss each other from above, which is not read: `None`.
+fn apart(subject: [f32; 2], other: [f32; 2], raised: bool, door: bool) -> Option<bool> {
     const NEAR: f32 = 1. / 65536.;
     let [below, above] = [other[0] - subject[1], subject[0] - other[1]];
     if raised {
         return (below > 0. || above > 0.).then_some(true);
     }
-    Some(above > NEAR || (below > NEAR && !counter))
+    Some(above > NEAR || (below > NEAR && !door))
 }
 
 /// Whether an object in a slot takes part in the overlap check: its catalog
@@ -1032,8 +1051,64 @@ struct Flight {
 }
 
 impl Flight {
-    fn spans(&self, level: i32) -> bool {
-        (self.levels[0]..=self.levels[1]).contains(&level)
+    /// Whether the outline of a flat subject on `level` meets the part of the
+    /// flight that this storey keeps clear. Each further storey takes 4 m
+    /// away, and at the ground 4 m stay at most. `landings` adds a metre at
+    /// an end on this level.
+    fn crosses(&self, outline: &[[f32; 2]], limits: [f32; 4], level: i32, landings: bool) -> bool {
+        const STOREY: f32 = 4.;
+        let [bottom, top] = self.levels;
+        if !(bottom..=top).contains(&level) {
+            return false;
+        }
+        let [x0, z0, x1, z1] = self.limits;
+        let mut part = [x0 + EDGE, z0 + EDGE, x1 - EDGE, z1 - EDGE];
+        let near = if landings { LANDING } else { 0. };
+        if limits[0] >= part[2] + near
+            || limits[2] <= part[0] - near
+            || limits[1] >= part[3] + near
+            || limits[3] <= part[1] - near
+        {
+            return false;
+        }
+        part = [
+            part[0] + EDGE,
+            part[1] + EDGE,
+            part[2] - EDGE,
+            part[3] - EDGE,
+        ];
+        // The sides of `part` at the lower and the upper end, and the way up.
+        let sides = match self.orientation {
+            0 => Some((2, 0, -1.)),
+            2 => Some((1, 3, 1.)),
+            4 => Some((0, 2, 1.)),
+            6 => Some((3, 1, -1.)),
+            _ => None,
+        };
+        if let Some((low, high, up)) = sides {
+            if top > bottom {
+                part[low] += up * STOREY * (level - 1 - bottom).max(0) as f32;
+                part[high] -= up * STOREY * (top - level - 1).max(0) as f32;
+                if matches!(level, -1 | 0) && level - bottom <= 1 {
+                    while (part[high] - part[low]) * up > STOREY {
+                        if level == bottom {
+                            part[high] -= up;
+                        } else {
+                            part[low] += up;
+                        }
+                    }
+                }
+            }
+            if landings && level == bottom {
+                part[low] -= up;
+            }
+            if landings && level == top {
+                part[high] += up;
+            }
+        }
+        let [x0, z0, x1, z1] = part;
+        let part = [[x0, z0], [x0, z1], [x1, z1], [x1, z0]];
+        bounds(&part).is_some_and(|edges| overlap(outline, limits, &part, edges))
     }
 
     /// Whether the box of the flight, without its outer centimetre, meets the
@@ -1116,8 +1191,9 @@ impl Flight {
     }
 }
 
-/// The box between the two saved ends of every modular stair flight. The original tests the area against
-/// the lot's flight table, which this resource saves.
+/// The box between the two saved ends of every modular stair flight. The
+/// original tests the area against the lot's flight table, which this
+/// resource saves.
 fn stair_flights(package: &Package, lot: u64) -> Result<Vec<Flight>, Unsupported> {
     let key = oh_dbpf::Tgi {
         type_id: lot::MODULAR_STAIRS_TYPE,
@@ -1164,18 +1240,29 @@ fn turned([left, back, right, front]: [f32; 4], [x, z]: [f32; 2], angle: f32) ->
     ]
 }
 
+/// Whether the model box in the subject's own frame, grown by 0.25 m, holds
+/// the area. The original compares it with the area's place on the lot, so
+/// this is true only beside the lot's corner.
+fn keeps([left, back, right, front]: [f32; 4], area: [f32; 4]) -> bool {
+    const NEAR: f32 = 0.25;
+    left - NEAR <= area[0]
+        && back - NEAR <= area[1]
+        && area[2] <= right + NEAR
+        && area[3] <= front + NEAR
+}
+
 /// How far a stair landing reaches past the end of its flight.
 const LANDING: f32 = 1.;
 
 /// Every stair test of the original starts from the flight's box or from
-/// a landing past it, so a flight whose box grown by `landing` misses
+/// a landing past it, so a flight whose box grown by a metre misses
 /// `region` cannot fail the area.
-fn flight_near(flight: [f32; 4], region: [f32; 4], landing: f32) -> bool {
+fn flight_near(flight: [f32; 4], region: [f32; 4]) -> bool {
     let [left, top, right, bottom] = flight;
-    region[0] <= right + landing
-        && left - landing <= region[2]
-        && region[1] <= bottom + landing
-        && top - landing <= region[3]
+    region[0] <= right + LANDING
+        && left - LANDING <= region[2]
+        && region[1] <= bottom + LANDING
+        && top - LANDING <= region[3]
 }
 
 /// The box that holds both the area and the object's own box, which the
@@ -1415,6 +1502,56 @@ mod tests {
     }
 
     #[test]
+    fn a_flat_outline_crosses_the_part_of_a_flight_its_storey_sees() {
+        // 8 m up towards larger x over two storeys.
+        let flight = Flight {
+            limits: [10., 20., 18., 21.],
+            levels: [0, 2],
+            ends: [[18., 20.], [10., 21.]],
+            orientation: 4,
+        };
+        let at = |flight: &Flight, x: f32, level, landings| {
+            let area = [x - 0.1, 20.4, x + 0.1, 20.6];
+            let [x0, z0, x1, z1] = area;
+            let outline = [[x0, z0], [x0, z1], [x1, z1], [x1, z0]];
+            flight.crosses(&outline, area, level, landings)
+        };
+        for (level, landings, inside, outside) in [
+            (0, false, [10.2, 13.8], [9.8, 14.3]),
+            (0, true, [9.2, 13.8], [8.8, 14.3]),
+            // The middle storey counts as the one above the lower end only
+            // on the two storeys at the ground.
+            (1, true, [10.2, 17.8], [9.8, 18.3]),
+            (2, true, [14.2, 18.8], [13.8, 19.2]),
+            (2, false, [14.2, 17.8], [13.8, 18.3]),
+        ] {
+            for (xs, answer) in [(inside, true), (outside, false)] {
+                for x in xs {
+                    assert_eq!(at(&flight, x, level, landings), answer, "{level} {x}");
+                }
+            }
+        }
+        assert!(!at(&flight, 12., 3, true) && !at(&flight, 12., -1, true));
+        // The other way up the storey above the ground keeps the far part.
+        let cellar = Flight {
+            limits: [10., 20., 16., 21.],
+            levels: [-1, 0],
+            ends: [[10., 20.], [16., 21.]],
+            orientation: 0,
+        };
+        assert!(at(&cellar, 13.5, 0, false) && !at(&cellar, 14.3, 0, false));
+        assert!(!at(&cellar, 11.7, -1, false) && at(&cellar, 12.3, -1, false));
+        // Steps within one storey count as a whole.
+        let steps = Flight {
+            levels: [0, 0],
+            ..flight
+        };
+        assert!(at(&steps, 17.8, 0, false) && !at(&steps, 18.8, 0, false));
+        assert!(at(&steps, 18.8, 0, true) && at(&steps, 9.2, 0, true));
+        assert!(!at(&steps, 19.2, 0, true));
+    }
+
+    #[test]
     fn a_pair_is_apart_in_height_by_the_model_boxes() {
         let tile = [5., 6.];
         // A ceiling lamp above it, and boxes that touch.
@@ -1425,9 +1562,9 @@ mod tests {
         assert_eq!(apart(tile, [5., 7.8], false, true), Some(false));
         assert_eq!(apart(tile, [6.5, 7.8], false, false), Some(true));
         assert_eq!(apart(tile, [6.5, 7.8], false, true), Some(false));
-        for counter in [false, true] {
-            assert_eq!(apart(tile, [3., 4.5], false, counter), Some(true));
-            assert_eq!(apart(tile, [6., 7.], false, counter), Some(false));
+        for door in [false, true] {
+            assert_eq!(apart(tile, [3., 4.5], false, door), Some(true));
+            assert_eq!(apart(tile, [6., 7.], false, door), Some(false));
         }
     }
 
@@ -1435,14 +1572,11 @@ mod tests {
     fn a_flight_meets_only_a_box_within_one_metre() {
         let flight = [14., 32., 14.25, 34.];
         // A landing reaches one metre past an end of the flight.
-        assert!(flight_near(flight, [15., 30., 16., 31.], LANDING));
-        assert!(flight_near(flight, [15.25, 35., 16., 36.], LANDING));
-        assert!(!flight_near(flight, [15.3, 30., 16., 36.], LANDING));
-        assert!(!flight_near(flight, [10., 20., 20., 30.9], LANDING));
-        // Without the landings only the flight itself counts.
-        assert!(!flight_near(flight, [15., 30., 16., 34.], 0.));
-        assert!(flight_near(flight, [14.2, 30., 16., 34.], 0.));
-        assert!(flight_near(flight, [10., 20., 20., 40.], LANDING));
+        assert!(flight_near(flight, [15., 30., 16., 31.]));
+        assert!(flight_near(flight, [15.25, 35., 16., 36.]));
+        assert!(!flight_near(flight, [15.3, 30., 16., 36.]));
+        assert!(!flight_near(flight, [10., 20., 20., 30.9]));
+        assert!(flight_near(flight, [10., 20., 20., 40.]));
     }
 
     #[test]

@@ -173,12 +173,8 @@ impl PlacementSubject {
                 model: model_box(reader, subject),
                 heights: model.map(|[low, high]| [low[1], high[1]]),
                 stair_box: model
-                    .filter(|[low, high]| {
-                        high[1] - low[1] >= 0.1
-                            && !on_roof(subject.location)
-                            && !subject.spatial.tree
-                    })
-                    .map(|[low, high]| [low[0], low[2], high[0], high[2]]),
+                    .filter(|_| !on_roof(subject.location) && !subject.spatial.tree)
+                    .map(|[low, high]| ([low[0], low[2], high[0], high[2]], [low[1], high[1]])),
                 // Every corner of a box within `most` of each axis lies
                 // within this radius of the origin.
                 reach: model.map(|[low, high]| {

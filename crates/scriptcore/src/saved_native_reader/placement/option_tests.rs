@@ -180,13 +180,7 @@ fn stair_landings_count_unless_the_option_allows_them() {
         };
         with_lot_scene(FRAME, false, &scene, |_| {
             let jig = jig(FREE_MODEL);
-            let named = |near| {
-                if near {
-                    (0, Some("area_stairs".to_owned()))
-                } else {
-                    YES
-                }
-            };
+            let named = |near| if near { NO } else { YES };
             assert_eq!(pose_answer(jig, 0, FREE_SPOT), named(landing), "{x}");
             assert_eq!(
                 pose_answer(jig, STAIR_LANDINGS, FREE_SPOT),
@@ -704,20 +698,41 @@ fn the_saved_front_doors_answer_a_search_with_a_created_tile() {
     };
     let model = oh_formats::objd::parse(&read(TILE)).unwrap().model_link;
     let parts = crate::object_factory::catalog_parts(&read(model.unwrap()), true, false, None);
-    let keys = parts.unwrap().0.footprint.unwrap();
-    let state = crate::footprints::load_created(keys).unwrap().unwrap();
-    let tile = model_request(TILE).object;
+    let model = parts.unwrap().0;
+    let state = crate::footprints::load_created(model.footprint.unwrap());
+    let state = state.unwrap().unwrap();
+    let tile = {
+        use crate::saved_native_reader as native;
+        use oh_world::native_objects::appearance::Appearance;
+        let look = Appearance::from_catalog(true, true);
+        let keys = Some([None; 2]);
+        let object = native::stage_object(TILE, model.visual, None, keys, true, look).unwrap();
+        assert!(native::publish_object(object));
+        let (at, ahead) = (native::DETACHED_POSITION, [0., 0., 1.]);
+        assert_eq!(native::add_object_to_managers(object.guid, 0, at, ahead), 1);
+        object.guid
+    };
     {
         let mut readers = READERS.lock().unwrap();
         let reader = readers.active.as_mut().unwrap();
         let state = ObjectFootprint::Loaded(state);
         reader.footprints.insert(tile, state);
         reader.components.entry(tile).or_default().script_class = Some("Script".into());
+        // Its model is a point on the floor, unlike the box of 1 m that an
+        // object without a model starts with.
+        let state = reader
+            .world
+            .get(reader.world.handle_for_guid(tile).unwrap());
+        let bounds = mounted::model_bounds(reader, state.unwrap())
+            .unwrap()
+            .unwrap();
+        assert!(bounds[1][1] - bounds[0][1] < 0.001, "{bounds:?}");
     }
     for start in [
         [1496.9291, 11.73172, 1428.979],
         [1484.0243, 11.73172, 1420.4744],
         [1457.5121, 10.9832, 1418.7137],
+        [1219.8784, 11.77063, 1458.9647],
     ] {
         for flags in [0x14, 0] {
             for accept in [true, false] {
@@ -735,4 +750,43 @@ fn the_saved_front_doors_answer_a_search_with_a_created_tile() {
             }
         }
     }
+}
+
+/// A Sim on a slot whose frame is not known exactly stands somewhere near the
+/// holder, so only an area it could reach waits for its body.
+#[test]
+fn a_sim_in_a_slot_far_from_the_area_leaves_it_free() {
+    use crate::saved_native_reader::{sight, slot_links, SavedSpatialShape};
+    with_lot_scene(FRAME, false, &Scene::default(), |_| {
+        let jig = jig(FREE_MODEL);
+        human_sims();
+        let holder = slot_holder(None);
+        let sim = model_request(MOVABLE_MODEL).object;
+        {
+            let mut readers = READERS.lock().unwrap();
+            let reader = readers.active.as_mut().unwrap();
+            let handle = reader.world.handle_for_guid(sim).unwrap();
+            let body = oh_world::native_objects::NativeSpatialComponents {
+                sim: true,
+                query_visible: true,
+                ..Default::default()
+            };
+            assert!(reader.world.configure_dynamic_sim(handle, body, false));
+            reader.spatial_shapes.insert(sim, SavedSpatialShape::Human);
+        }
+        assert_eq!(slot_links::attach_to_slot(sim, holder, 45, 0, 0), 0);
+        let exact = |guid| {
+            let readers = READERS.lock().unwrap();
+            let reader = readers.active.as_ref().unwrap();
+            sight::sim_record(reader, guid, SavedSpatialShape::Human).map(|(_, exact)| exact)
+        };
+        assert_eq!(exact(sim), Some(false));
+        assert_eq!(pose_answer(jig, 0, FREE_SPOT), YES);
+        stand(holder, FREE_SPOT);
+        assert_eq!(exact(sim), Some(false));
+        assert_eq!(
+            pose_answer(jig, 0, FREE_SPOT),
+            (0, Some("area_sim".to_owned()))
+        );
+    });
 }

@@ -2206,7 +2206,7 @@ fn a_sim_beside_the_area_leaves_it_free() {
 }
 
 #[test]
-fn a_stair_flight_within_a_metre_is_an_unanswered_check() {
+fn a_landing_of_a_stair_flight_stops_a_flat_subject() {
     let flight = |x: f32| {
         let mut bytes = words(&[6, 1, 42]);
         bytes.extend([7u16, 3, 5, 9].into_iter().flat_map(u16::to_le_bytes));
@@ -2223,22 +2223,18 @@ fn a_stair_flight_within_a_metre_is_an_unanswered_check() {
         bytes.extend(words(&[0, 0]));
         bytes
     };
-    // The jig's areas reach 0.4 m and its whole footprint 0.57 m around
-    // the spot at x 0.5; a flight from x 2.0 comes within one metre.
-    // The box of a model without geometry adds nothing to the areas, whose
-    // own reach ends one metre before x 1.9.
-    let near = (0, Some("area_stairs".to_owned()));
+    // The areas reach x 0.9. A landing reaches one metre before the flight,
+    // whatever box the flat, empty or turned over model has.
     let flat = [[-0.4, 0., -0.4], [0.4, 0., 0.4]];
     let empty = [[f32::MAX; 3], [f32::MIN; 3]];
     let upended = [[-0.4, 0.5, -0.4], [0.4, -0.5, 0.4]];
     for (corners, x, answer) in [
-        (flat, 2., near.clone()),
-        (flat, 2.2, (1, None)),
-        (empty, 1.85, near.clone()),
-        (empty, 2., (1, None)),
-        // A box turned over in height alone still has a floor area, which
-        // may hold the jig's areas.
-        (upended, 2., near),
+        (flat, 1.85, (0, None)),
+        (flat, 1.95, (1, None)),
+        (empty, 1.85, (0, None)),
+        (empty, 1.95, (1, None)),
+        (upended, 1.85, (0, None)),
+        (upended, 1.95, (1, None)),
     ] {
         let stairs = flight(x);
         let scene = Scene {
