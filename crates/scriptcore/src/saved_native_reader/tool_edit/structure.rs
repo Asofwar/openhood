@@ -3,6 +3,7 @@
 
 mod floors;
 pub(in crate::saved_native_reader) mod platforms;
+pub(in crate::saved_native_reader) mod pools;
 mod posts;
 mod roof;
 mod rooms;
@@ -163,15 +164,12 @@ pub(crate) fn submit_roof(previous: &Arc<Package>, lot: u64, edits: Vec<(Tgi, Ve
 /// Brings the objects that the engine keeps for parts of the lot up to an
 /// edit. `movable` asks the script whether an owner is out of use.
 pub(super) fn settle_owners(lot: u64, movable: impl Fn(u64) -> bool) {
-    if let Err(error) = crate::saved_native_reader::routes::platforms::settle(lot, movable) {
-        // No script called for it, so the session goes on.
-        eprintln!("PlatformManager cannot settle the owners of lot {lot:016X}: {error:#}");
-    }
+    crate::saved_native_reader::routes::deck_owners::settle(lot, movable);
 }
 
 /// Finishes the owners that a script used during the edit.
 pub(crate) fn settle_busy_owners() {
-    crate::saved_native_reader::routes::platforms::settle_busy(|owner| {
+    crate::saved_native_reader::routes::deck_owners::settle_busy(|owner| {
         crate::user_tools::events::world(25, owner, 0)
     });
 }
@@ -230,24 +228,50 @@ pub(in crate::saved_native_reader) fn build_parts(lot: u64, parts: &[Part]) -> i
     applied(work)
 }
 
-/// Builds or removes platform tiles and returns what redoes (`true`) or
-/// undoes the edit. The owners follow with [`settle_owners`].
+/// Builds deck tiles of a catalog kind or removes some and returns what
+/// redoes (`true`) or undoes the edit. The owners follow with [`settle_owners`].
 #[cfg(test)]
 pub(in crate::saved_native_reader) fn deck_in(
     lot: u64,
     tiles: &[[u32; 2]],
     level: i32,
-    build: bool,
+    kind: Option<u32>,
 ) -> impl Fn(bool) {
     use crate::catalog_products::lists::foundation_product;
-    let product = foundation_product(oh_formats::catalog_foundation::FOUNTAIN);
-    let product = product.expect("a platform product");
+    let product = kind.map(|kind| foundation_product(kind).expect("a product of the kind"));
     let mut work = Workspace::open(lot).unwrap();
     for &tile in tiles {
-        work.deck(tile, level, 15, build.then_some(product))
-            .unwrap();
+        work.deck(tile, level, 15, product).unwrap();
     }
     applied(work)
+}
+
+/// A pool of one curved corner with its first tile at `at`, undone as
+/// [`deck_in`] is.
+#[cfg(test)]
+pub(in crate::saved_native_reader) fn curved_pool_in(
+    lot: u64,
+    at: [u32; 2],
+    size: u32,
+    level: i32,
+) -> impl Fn(bool) {
+    use crate::catalog_products::lists::foundation_product;
+    let product = foundation_product(pools::POOL).expect("a pool");
+    let mut work = Workspace::open(lot).unwrap();
+    for by in 0..size * size {
+        let tile = [at[0] + by / size, at[1] + by % size];
+        work.deck(tile, level, 15, Some(product)).unwrap();
+    }
+    let anchor = at.map(|n| n as f32);
+    work.curve(anchor, [size; 2], level, 0, product, true)
+        .unwrap();
+    applied(work)
+}
+
+/// Whether water with its surface on the ground can be dug on a lot.
+#[cfg(test)]
+pub(in crate::saved_native_reader) fn can_dig(lot: u64) -> bool {
+    Workspace::open(lot).unwrap().water_level(0).is_ok()
 }
 
 /// The nearest kind of wall from `a` to `b`, undone as [`deck_in`] is.
@@ -409,6 +433,7 @@ impl Workspace {
     }
 
     pub(super) fn finish(mut self) -> Result<Option<Change>> {
+        self.finish_pools()?;
         if !self.walls.is_empty() {
             self.finish_walls()?;
         }

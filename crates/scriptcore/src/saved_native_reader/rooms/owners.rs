@@ -54,6 +54,7 @@ fn room_ids(id: u64) -> Vec<i32> {
     query("World_GetPoolRoomsImpl", id, |_, package| {
         Ok(pool_table(package, id)?
             .into_keys()
+            .filter(|&room| room != 0)
             .map(i32::from)
             .collect())
     })

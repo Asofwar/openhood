@@ -1,7 +1,15 @@
 //! Convert validated viewport gestures to native lot edits.
 
-use super::{history, lot, structure::Workspace};
-use crate::{catalog_products::lists, design::swap, scene_pick::kind};
+use super::{
+    history, lot,
+    structure::{
+        pools::{BUILT_FOUNTAIN, POOL},
+        Workspace,
+    },
+};
+use crate::{
+    catalog_products::lists, design::swap, saved_native_reader::foundation_kind, scene_pick::kind,
+};
 use anyhow::{ensure, Context, Result};
 use oh_dbpf::Tgi;
 use oh_formats::objd::build as catalog;
@@ -130,16 +138,12 @@ impl Gesture {
         let anchor = start.map(f32::round);
         let direction = self.turn.rem_euclid(8) as u32;
         let rotate = |[x, z]: [f32; 2]| match direction {
-            2 => [-z, x],
+            2 => [z, -x],
             4 => [-x, -z],
-            6 => [z, -x],
+            6 => [-z, x],
             _ => [x, z],
         };
-        let base = if level > work.levels[0] {
-            level - 1
-        } else {
-            level
-        };
+        let base = work.water_level(level)?;
         work.curve(anchor, size, base, direction, curve.cutout, curve.interior)?;
         for x in 0..size[0] {
             for z in 0..size[1] {
@@ -165,8 +169,14 @@ impl Gesture {
             0 | 8 | 30 => self.walls(&mut work, points, level)?,
             3 => {
                 let product = (!ctrl).then_some(self.keys[0]);
+                let kind = foundation_kind(self.keys[0].instance as i32)?;
+                let base = if matches!(kind, Some(POOL | BUILT_FOUNTAIN)) {
+                    work.water_level(level)?
+                } else {
+                    level
+                };
                 for tile in rectangle(points, work.size, false) {
-                    work.deck(tile, level, 15, product)?;
+                    work.deck(tile, base, 15, product)?;
                 }
             }
             6 | 27 => {

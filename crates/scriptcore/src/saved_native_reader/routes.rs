@@ -31,13 +31,13 @@ type Outcome = Result<[u8; RESULT_SIZE], Unsupported>;
 pub(crate) mod avoidance;
 pub(in crate::saved_native_reader) mod built_lots;
 pub(crate) mod create;
+pub(super) mod deck_owners;
 pub(crate) mod display;
 pub(super) mod door_portals;
 pub(crate) mod edited_lots;
 pub(crate) mod events;
 pub(super) mod follow;
 pub(super) mod obstruction;
-pub(super) mod platforms;
 pub(crate) mod portal_fill;
 pub(super) mod slot_portals;
 

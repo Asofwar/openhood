@@ -1,10 +1,14 @@
-//! Platforms that are built, changed and taken away in play.
+//! Platforms and pools that are built, changed and taken away in play.
 
 use std::collections::BTreeSet;
 
-use oh_formats::lot::{floors, managers};
+use oh_formats::{
+    catalog_foundation::FOUNTAIN,
+    lot::{floors, managers},
+};
 
 use super::*;
+use crate::user_tools::PlayMode;
 use crate::{
     object_factory::test_proxies,
     route_search::world_candidate::OtherAreas,
@@ -12,10 +16,9 @@ use crate::{
     saved_native_reader::{
         finish_editor_routing,
         footprints::{self, ObjectFootprint, ENABLE_CHANGED, ENABLE_UNCHANGED},
-        routes::{edited_lots, platforms},
-        tool_edit::structure,
+        routes::{deck_owners, edited_lots},
+        tool_edit::structure::{self, pools::POOL},
     },
-    user_tools::PlayMode,
 };
 use created_shapes::{scratch_slot, write_to};
 
@@ -45,6 +48,11 @@ fn listed(lot: u64, type_id: u32) -> Option<Vec<u8>> {
 /// The owners of the platforms of a lot, in the order of its list.
 fn owners(lot: u64) -> Vec<u64> {
     managers::platform_owners(&listed(lot, managers::PLATFORMS_TYPE).unwrap()).unwrap()
+}
+
+/// The owners of the pools and built fountains of a lot.
+fn pools(lot: u64) -> Vec<u64> {
+    listed(lot, managers::POOLS_TYPE).map_or(Vec::new(), |raw| managers::pool_owners(&raw).unwrap())
 }
 
 fn passages(lot: u64, owner: u64) -> usize {
@@ -78,31 +86,44 @@ fn exists(owner: u64) -> bool {
 }
 
 fn lane(side: &str, lane: usize) -> u32 {
-    crate::object_factory::override_id(&format!("RoutingSlot_Platform_{side}{lane}"))
+    lane_of("Platform", side, lane)
+}
+
+fn lane_of(kind: &str, side: &str, lane: usize) -> u32 {
+    crate::object_factory::override_id(&format!("RoutingSlot_{kind}_{side}{lane}"))
 }
 
 /// Opens and closes both areas of every lane of the owner.
 fn switch_lanes(owner: u64, lanes: usize) {
+    switch_lanes_of("Platform", owner, lanes);
+}
+
+fn switch_lanes_of(kind: &str, owner: u64, lanes: usize) {
     for at in 0..lanes {
         for side in ["Outside", "Inside"] {
             for to in [true, false] {
-                let answer = footprints::enable(owner, lane(side, at), to);
+                let answer = footprints::enable(owner, lane_of(kind, side, at), to);
                 assert_eq!(answer, ENABLE_CHANGED, "{side}{at}");
             }
         }
     }
-    let beyond = footprints::enable(owner, lane("Outside", lanes), true);
+    let beyond = footprints::enable(owner, lane_of(kind, "Outside", lanes), true);
     assert_eq!(beyond, ENABLE_UNCHANGED);
 }
 
 /// The first tile of 7 by 3 free tiles on the ground of a lot, away from its
 /// edges, decks, walls and rooms.
 fn place() -> (u64, [u32; 2]) {
-    place_on(&lots()).expect("a free place")
+    place_over(0)
+}
+
+/// Such a place with as many free levels below it.
+fn place_over(depth: u32) -> (u64, [u32; 2]) {
+    place_on(&lots(), depth).expect("a free place")
 }
 
 /// Such a place on one of these lots.
-fn place_on(lots: &[u64]) -> Option<(u64, [u32; 2])> {
+fn place_on(lots: &[u64], depth: u32) -> Option<(u64, [u32; 2])> {
     for &lot in lots {
         let Some(description) = resource(Tgi {
             type_id: types::LDES,
@@ -116,14 +137,19 @@ fn place_on(lots: &[u64]) -> Option<(u64, [u32; 2])> {
             continue;
         }
         let ground = u32::try_from(-description.level_range[0]).unwrap();
+        if ground < depth {
+            continue;
+        }
         let deck = resource(floors::deck_foundation_key(lot)).unwrap();
         let deck = floors::DeckFoundationLayer::parse(&deck).unwrap();
         let grids = [0, 2].map(|d| resource(lot::rooms::definition_key(lot, d)).unwrap());
         let grids = grids.each_ref().map(|g| lot::rooms::parse(g).unwrap());
         let free = |x: u32, z: u32| {
             let at = [x as f32 + 0.5, z as f32 + 0.5];
-            deck.products([x as i32, z as i32], ground) == Some([-1; 4])
-                && grids.iter().all(|grid| grid.room(at, ground) == Some(0))
+            (ground - depth..=ground).all(|layer| {
+                deck.products([x as i32, z as i32], layer) == Some([-1; 4])
+                    && grids.iter().all(|grid| grid.room(at, layer) == Some(0))
+            })
         };
         let [width, depth] = description.dimensions;
         for x in 2..width.saturating_sub(11) {
@@ -145,7 +171,7 @@ fn lots() -> Vec<u64> {
 }
 
 fn edit(lot: u64, tiles: &[[u32; 2]], build: bool) -> impl Fn(bool) {
-    let change = structure::deck_in(lot, tiles, 0, build);
+    let change = structure::deck_in(lot, tiles, 0, build.then_some(FOUNTAIN));
     settle(lot, true);
     move |redo| {
         change(redo);
@@ -154,7 +180,7 @@ fn edit(lot: u64, tiles: &[[u32; 2]], build: bool) -> impl Fn(bool) {
 }
 
 fn settle(lot: u64, movable: bool) {
-    platforms::settle(lot, |_| movable).unwrap();
+    assert!(deck_owners::settle(lot, |_| movable));
 }
 
 fn mode(editing: bool, lot: u64) {
@@ -166,19 +192,19 @@ fn mode(editing: bool, lot: u64) {
 /// The passages and areas that this engine builds are those of the original.
 #[test]
 #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
-fn the_platforms_of_an_original_save_need_no_change() {
+fn the_deck_owners_of_an_original_save_need_no_change() {
     options::with_p01(|_| {
         let mut readers = READERS.lock().unwrap();
         let reader = readers.active.as_mut().unwrap();
         let ids = reader.routing.as_ref().unwrap().lots.iter();
         for lot in ids.map(|lot| lot.id()).collect::<Vec<_>>() {
-            assert!(!platforms::restore(reader, lot).unwrap(), "{lot:016X}");
+            assert!(!deck_owners::restore(reader, lot).unwrap(), "{lot:016X}");
         }
         drop(readers);
         // Every owner was compared.
         let found = lots()
             .into_iter()
-            .map(|lot| platforms::unmatched(lot).unwrap());
+            .map(|lot| deck_owners::unmatched(lot).unwrap());
         let [rows, lost] = found.fold([0; 2], |[a, b], [c, d]| [a + c, b + d]);
         assert!(rows > 0);
         assert_eq!(lost, 0);
@@ -191,16 +217,18 @@ fn the_platforms_of_an_original_save_need_no_change() {
 fn a_wall_elsewhere_keeps_the_saved_owners() {
     let _proxies = test_proxies::bind(made, removed);
     options::with_p01(|_| {
-        let lists = |lot| [managers::PLATFORMS_TYPE].map(|type_id| listed(lot, type_id));
+        let lists = |lot| {
+            [managers::PLATFORMS_TYPE, managers::POOLS_TYPE].map(|type_id| listed(lot, type_id))
+        };
         let mut walled = BTreeSet::new();
         for lot in lots() {
             let before = lists(lot);
-            if platforms::unmatched(lot).unwrap()[0] == 0 {
+            if deck_owners::unmatched(lot).unwrap()[0] == 0 {
                 continue;
             }
             settle(lot, true);
             assert_eq!(lists(lot), before, "{lot:016X}");
-            let Some((_, [x, z])) = place_on(&[lot]) else {
+            let Some((_, [x, z])) = place_on(&[lot], 0) else {
                 continue;
             };
             mode(true, lot);
@@ -215,7 +243,7 @@ fn a_wall_elsewhere_keeps_the_saved_owners() {
             mode(false, lot);
             walled.insert(lot);
         }
-        assert!(!walled.is_empty());
+        assert!(walled.contains(&0xAE66_0050_4969_0880));
         assert_eq!(refusals(), []);
     });
 }
@@ -247,10 +275,11 @@ fn one_owner_that_fails_does_not_keep_the_others_from_their_edit() {
             let reader = readers.active.as_mut().unwrap();
             reader.locations.remove(&broken).unwrap();
         }
-        let _ = structure::deck_in(lot, &[[x, z]], 0, false);
-        let _ = structure::deck_in(lot, &[[x + 5, z + 2]], 0, true);
-        let failed = platforms::settle(lot, |_| true).unwrap_err().to_string();
-        assert!(failed.contains(&format!("{broken:016X}")), "{failed}");
+        let _ = structure::deck_in(lot, &[[x, z]], 0, None);
+        let _ = structure::deck_in(lot, &[[x + 5, z + 2]], 0, Some(FOUNTAIN));
+        assert!(!deck_owners::settle(lot, |_| true));
+        // The game goes on.
+        assert_eq!(refusals(), []);
         assert!(!exists(gone));
         assert_eq!((passages(lot, gone), rims(whole)), (0, 10));
         assert_eq!(passages(lot, whole), 10);
@@ -275,14 +304,14 @@ fn an_owner_in_use_gets_its_passages_when_it_is_free() {
         let _build = edit(lot, &[[x, z], [x + 1, z]], true);
         let owner = owners(lot).into_iter().find(|o| !known.contains(o));
         let owner = owner.unwrap();
-        let grow = structure::deck_in(lot, &[[x + 2, z]], 0, true);
+        let grow = structure::deck_in(lot, &[[x + 2, z]], 0, Some(FOUNTAIN));
         settle(lot, false);
-        platforms::settle_busy(|_| false);
+        deck_owners::settle_busy(|_| false);
         assert_eq!(passages(lot, owner), 6);
-        platforms::settle_busy(|_| true);
+        deck_owners::settle_busy(|_| true);
         assert_eq!(passages(lot, owner), 8);
         // Once is enough.
-        platforms::settle_busy(|_| panic!("asked again"));
+        deck_owners::settle_busy(|_| panic!("asked again"));
 
         grow(false);
         let slot = lane("Outside", 0);
@@ -291,10 +320,10 @@ fn an_owner_in_use_gets_its_passages_when_it_is_free() {
         finish_editor_routing();
         play(PlayMode::Live);
         // In play the script never lets an object be moved.
-        platforms::settle_busy(|_| false);
+        deck_owners::settle_busy(|_| false);
         assert_eq!(passages(lot, owner), 8);
         assert_eq!(footprints::enable(owner, slot, false), ENABLE_CHANGED);
-        platforms::settle_busy(|_| false);
+        deck_owners::settle_busy(|_| false);
         assert_eq!((passages(lot, owner), rims(owner)), (6, 6));
         assert_eq!(refusals(), []);
     });
@@ -414,7 +443,7 @@ fn a_built_platform_has_an_owner_with_lanes_through_every_edit() {
         switch_lanes(last, 8);
 
         // While a script uses the owner, it keeps its passages.
-        let grow = structure::deck_in(lot, &more, 0, true);
+        let grow = structure::deck_in(lot, &more, 0, Some(FOUNTAIN));
         settle(lot, false);
         assert_eq!((new(), passages(lot, last)), (vec![last], 8));
         settle(lot, true);
@@ -519,4 +548,273 @@ fn free_a_record(owner: u64) {
     crate::object_factory::destroy(spare);
     started(false);
     assert!(!exists(spare));
+}
+
+fn dig(lot: u64, tiles: &[[u32; 2]], build: bool) -> impl Fn(bool) {
+    let change = structure::deck_in(lot, tiles, -1, build.then_some(POOL));
+    settle(lot, true);
+    move |redo| {
+        change(redo);
+        settle(lot, true);
+    }
+}
+
+fn block([x, z]: [u32; 2], width: u32, depth: u32) -> Vec<[u32; 2]> {
+    let row = move |x| (z..z + depth).map(move |z| [x, z]);
+    (x..x + width).flat_map(row).collect()
+}
+
+fn walls_below(lot: u64) -> usize {
+    let graph = resource(Tgi {
+        type_id: types::LOT_WALL,
+        group: crate::save_handles::WALL_QUERY_GRAPH_GROUP,
+        instance: lot,
+    });
+    let graph = lot::parse_walls(&graph.unwrap()).unwrap();
+    let below = |id: &u32| graph.vertices[id].floor == -1;
+    let edges = graph.edges.iter();
+    edges.filter(|edge| edge.vertices.iter().all(below)).count()
+}
+
+#[test]
+#[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+fn a_built_pool_has_an_owner_with_lanes_through_every_edit() {
+    let _proxies = test_proxies::bind(made, removed);
+    options::with_p01(|_| {
+        let (lot, [x, z]) = place_over(1);
+        mode(true, lot);
+        let known = pools(lot);
+        let walls = walls_below(lot);
+        let new = || -> Vec<u64> {
+            let pools = pools(lot).into_iter();
+            pools.filter(|owner| !known.contains(owner)).collect()
+        };
+        let only = || {
+            let [owner] = new()[..] else {
+                panic!("{:X?}", new())
+            };
+            owner
+        };
+
+        let build = dig(lot, &block([x, z], 3, 3), true);
+        let first = only();
+        assert_eq!(walls_below(lot), walls + 12);
+        assert_eq!((passages(lot, first), rims(first)), (12, 0));
+        switch_lanes_of("Pool", first, 12);
+
+        // The same first tile, the same owner.
+        let enlarge = dig(lot, &block([x + 3, z], 3, 3), true);
+        assert_eq!((only(), passages(lot, first)), (first, 18));
+        assert_eq!(walls_below(lot), walls + 18);
+        switch_lanes_of("Pool", first, 18);
+
+        // Cut in two parts of four columns and of one. The latter has no water
+        // behind its long sides, so only its ends can be crossed.
+        let cut = dig(lot, &block([x + 4, z], 1, 3), false);
+        assert_eq!(new().len(), 2);
+        assert_eq!(passages(lot, first), 14);
+        let second = new().into_iter().find(|&owner| owner != first).unwrap();
+        assert_eq!(passages(lot, second), 2);
+        cut(false);
+        assert_eq!((only(), passages(lot, first)), (first, 18));
+        assert!(!exists(second));
+        enlarge(false);
+        assert_eq!((only(), passages(lot, first)), (first, 12));
+
+        // What stands beside the pool on the ground closes a side.
+        for movable in [true, false] {
+            let [x, z] = [x as i32, z as i32];
+            let wall = structure::wall_side(lot, [x, z], [x + 1, z], 0);
+            settle(lot, movable);
+            assert_eq!(passages(lot, first), 11);
+            wall(false);
+            settle(lot, true);
+            assert_eq!(passages(lot, first), 12);
+        }
+
+        build(false);
+        assert_eq!((new(), walls_below(lot)), (vec![], walls));
+        assert!(!exists(first));
+        build(true);
+        switch_lanes_of("Pool", only(), 12);
+        build(false);
+        assert_eq!(refusals(), []);
+    });
+}
+
+/// Until built fountains get owners, one from the save outlives its water.
+#[test]
+#[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+fn a_saved_fountain_keeps_its_owner_through_an_undone_edit() {
+    let _proxies = test_proxies::bind(made, removed);
+    options::with_p01(|_| {
+        let (lot, owner, tiles, level) = deck_owners::saved_fountain(&lots()).unwrap();
+        mode(true, lot);
+        let list = listed(lot, managers::POOLS_TYPE);
+        let all = pools(lot);
+        let before = passages(lot, owner);
+        assert_ne!(before, 0);
+        for tiles in [&tiles[..1], &tiles] {
+            let change = structure::deck_in(lot, tiles, level, None);
+            settle(lot, true);
+            assert!(exists(owner));
+            assert_eq!(passages(lot, owner), 0);
+            change(false);
+            settle(lot, true);
+            assert_eq!(listed(lot, managers::POOLS_TYPE), list);
+            assert_eq!((pools(lot), passages(lot, owner)), (all.clone(), before));
+        }
+        assert_eq!(refusals(), []);
+    });
+}
+
+/// A fountain that waits for its water has the first tile of the pool there.
+#[test]
+#[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_BOOT_SCRATCH"]
+fn a_pool_in_the_place_of_a_saved_fountain_keeps_its_own_owner() {
+    let _proxies = test_proxies::bind(made, removed);
+    let slot = scratch_slot("pool-over-fountain");
+    let mut saved = None;
+    options::with_p01(|_| {
+        let (lot, fountain, tiles, level) = deck_owners::saved_fountain(&lots()).unwrap();
+        let (_, [x, z]) = place_on(&[lot], 0).expect("a free place on the lot");
+        mode(true, lot);
+        let known = pools(lot);
+        let _ = structure::deck_in(lot, &tiles, level, Some(POOL));
+        settle(lot, true);
+        let owner = pools(lot).into_iter().find(|o| !known.contains(o)).unwrap();
+        let laid = passages(lot, owner);
+        assert_ne!(laid, 0);
+        let first = |owner: u64| {
+            let raw = listed(lot, managers::POOLS_TYPE).unwrap();
+            let mut rows = raw[8..].chunks_exact(14);
+            let row = rows.find(|row| row[6..] == owner.to_le_bytes()).unwrap();
+            row[2..6].to_vec()
+        };
+        assert_eq!(first(owner), first(fountain));
+
+        let list = listed(lot, managers::POOLS_TYPE);
+        let [x, z] = [x as i32, z as i32];
+        let _ = structure::wall_side(lot, [x, z], [x + 1, z], 0);
+        settle(lot, true);
+        assert_eq!(listed(lot, managers::POOLS_TYPE), list);
+        assert!(exists(owner) && exists(fountain));
+        assert_eq!((passages(lot, owner), passages(lot, fountain)), (laid, 0));
+
+        finish_editor_routing();
+        mode(false, lot);
+        free_a_record(owner);
+        write_to(&slot);
+        saved = Some((lot, owner, fountain, laid));
+    });
+    let (lot, owner, fountain, laid) = saved.unwrap();
+    options::with_save(&slot, |_| {
+        let found = {
+            let mut readers = READERS.lock().unwrap();
+            let reader = readers.active.as_mut().unwrap();
+            let moved = footprints::outdated::register(reader);
+            edited_lots::rebuild(reader, &moved)
+        };
+        assert!(found.rebuilt.contains(&lot));
+        assert!(found.refused.is_empty());
+        assert_eq!((passages(lot, owner), passages(lot, fountain)), (laid, 0));
+        switch_lanes_of("Pool", owner, laid);
+        assert_eq!(refusals(), []);
+    });
+    std::fs::remove_dir_all(&slot).unwrap();
+}
+
+#[test]
+#[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+fn a_pool_needs_a_level_below_the_ground() {
+    options::with_p01(|_| {
+        let place = |depth| place_over(depth).0;
+        assert!(structure::can_dig(place(1)));
+        assert_eq!(refusals(), []);
+        let flat = |&lot: &u64| {
+            let key = Tgi {
+                type_id: types::LDES,
+                group: 0,
+                instance: lot,
+            };
+            let raw = resource(key).unwrap();
+            let description = lot::parse_description(&raw).unwrap();
+            description.level_range[0] == 0 && description.build_buy_enabled
+        };
+        let lot = lots().into_iter().find(flat).unwrap();
+        assert!(!structure::can_dig(lot));
+        assert_eq!(refusals(), []);
+    });
+}
+
+#[test]
+#[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+fn a_curved_pool_is_crossed_along_its_curve() {
+    let _proxies = test_proxies::bind(made, removed);
+    options::with_p01(|_| {
+        let (lot, at) = place_over(1);
+        mode(true, lot);
+        let known = pools(lot);
+        let curves = || {
+            let raw = resource(lot::pools::resource_key(lot));
+            raw.map_or(0, |raw| lot::pools::parse(&raw).unwrap().len())
+        };
+        let before = curves();
+        let build = structure::curved_pool_in(lot, at, 3, -1);
+        settle(lot, true);
+        let owner = pools(lot).into_iter().find(|o| !known.contains(o)).unwrap();
+        // Two sides stay straight. Both ends of the curve are too close to
+        // them. The ground beside the curve has four obstacles.
+        assert_eq!((passages(lot, owner), rims(owner)), (10, 4));
+        switch_lanes_of("Pool", owner, 10);
+        assert_eq!(curves(), before + 1);
+
+        // Without one of its tiles the corner is no longer curved.
+        let [x, z] = at;
+        let cut = dig(lot, &[[x + 2, z + 2]], false);
+        assert_eq!(curves(), before);
+        assert_eq!(rims(owner), 0);
+        cut(false);
+        assert_eq!((curves(), rims(owner)), (before + 1, 4));
+        build(false);
+        settle(lot, true);
+        assert_eq!((pools(lot), curves()), (known, before));
+        assert_eq!(refusals(), []);
+    });
+}
+
+#[test]
+#[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_BOOT_SCRATCH"]
+fn built_pools_come_back_from_a_save() {
+    let _proxies = test_proxies::bind(made, removed);
+    let slot = scratch_slot("built-pools");
+    let mut saved = None;
+    options::with_p01(|_| {
+        let (lot, at) = place_over(1);
+        mode(true, lot);
+        let known = pools(lot);
+        let _build = dig(lot, &block(at, 3, 3), true);
+        finish_editor_routing();
+        mode(false, lot);
+        let owner = pools(lot).into_iter().find(|o| !known.contains(o)).unwrap();
+        free_a_record(owner);
+        write_to(&slot);
+        saved = Some((lot, owner, pools(lot)));
+    });
+    let (lot, owner, all) = saved.unwrap();
+    options::with_save(&slot, |_| {
+        assert_eq!(pools(lot), all);
+        let found = {
+            let mut readers = READERS.lock().unwrap();
+            let reader = readers.active.as_mut().unwrap();
+            let moved = footprints::outdated::register(reader);
+            edited_lots::rebuild(reader, &moved)
+        };
+        assert!(found.rebuilt.contains(&lot));
+        assert!(found.refused.is_empty());
+        assert_eq!(passages(lot, owner), 12);
+        switch_lanes_of("Pool", owner, 12);
+        assert_eq!(refusals(), []);
+    });
+    std::fs::remove_dir_all(&slot).unwrap();
 }

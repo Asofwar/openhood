@@ -15,9 +15,8 @@ use super::{
         terrain::{prepare_lot, prepare_lot_without},
         Reader, SavedNativeReader, READERS,
     },
-    built_lots, door_portals,
+    built_lots, deck_owners, door_portals,
     obstruction::query_world,
-    platforms,
 };
 use crate::{
     route_plan::Unsupported,
@@ -218,11 +217,11 @@ fn follow_doors(reader: &mut Reader, moved: &[u64], edited: &mut EditedLots) {
     }
 }
 
-/// Lays the passages and areas of the platforms, whose saved ones are of an
+/// Lays the passages and areas of the platforms and pools, whose saved ones are of an
 /// earlier moment. A lot that cannot be built with them gets its passages back.
 fn settle_decks(reader: &mut Reader, edited: &mut EditedLots) {
-    let lots = platforms::lots(reader).unwrap_or_else(|error| {
-        eprintln!("Cannot find the saved platforms: {error:#}");
+    let lots = deck_owners::lots(reader).unwrap_or_else(|error| {
+        eprintln!("Cannot find the saved platforms and pools: {error:#}");
         Vec::new()
     });
     for lot in lots {
@@ -234,13 +233,13 @@ fn settle_decks(reader: &mut Reader, edited: &mut EditedLots) {
         }
         let portals = routing.portals_on(lot);
         let edits = reader.portal_edits.lot_edits(lot);
-        let table = match platforms::restore(reader, lot) {
+        let table = match deck_owners::restore(reader, lot) {
             Ok(false) => continue,
             Ok(true) => query_world(reader, RouteFilter::default(), |world| {
                 prepare_lot(world, lot, true)
             }),
             Err(error) => {
-                eprintln!("Cannot read the platforms of lot {lot:016X}: {error:#}");
+                eprintln!("Cannot read the platforms and pools of lot {lot:016X}: {error:#}");
                 continue;
             }
         };
