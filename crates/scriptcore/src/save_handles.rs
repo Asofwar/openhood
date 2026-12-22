@@ -1266,14 +1266,19 @@ pub(super) struct PuddleLot {
     roofs: std::sync::OnceLock<RoofPlan>,
 }
 
-/// Point queries load a lot anew each time; its bad roofs are named once.
-fn first_roof_failure(lot_id: u64) -> bool {
-    static NAMED: std::sync::Mutex<std::collections::BTreeSet<u64>> =
-        std::sync::Mutex::new(std::collections::BTreeSet::new());
-    NAMED
+/// Every roof failure named so far. Point queries load a lot anew each time,
+/// so each reason is named once per lot.
+static ROOF_FAILURES: std::sync::Mutex<std::collections::BTreeSet<(u64, String)>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+fn name_roof_failure(lot_id: u64, error: &anyhow::Error) {
+    let reason = format!("{error:#}");
+    let mut named = ROOF_FAILURES
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(lot_id)
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if named.insert((lot_id, reason.clone())) {
+        eprintln!("LOT_FAIL check=weather_roofs lot={lot_id:016X}: {reason}");
+    }
 }
 
 /// Loads the puddle view of a saved lot. `None` for a diving lot, which
@@ -1372,18 +1377,16 @@ impl PuddleLot {
             .is_some_and(|sectors| sectors & part.sector != 0)
     }
 
-    /// The lot's roofs without those that cannot be read.
+    /// The lot's roofs without those that have no product. A lot whose roof
+    /// table cannot be read counts as open.
     fn roofs(&self) -> &RoofPlan {
         self.roofs.get_or_init(|| {
-            let (plan, failure) = match Roofs::read(&self.package, self.lot_id, self.dimensions) {
+            let (plan, failures) = match Roofs::read(&self.package, self.lot_id, self.dimensions) {
                 Ok(roofs) => roofs.plan(&self.package),
-                Err(error) => (RoofPlan::default(), Some(error)),
+                Err(error) => (RoofPlan::default(), vec![error]),
             };
-            if let Some(error) = failure.filter(|_| first_roof_failure(self.lot_id)) {
-                eprintln!(
-                    "LOT_FAIL check=weather_roofs lot={:016X}: {error:#}",
-                    self.lot_id
-                );
+            for error in &failures {
+                name_roof_failure(self.lot_id, error);
             }
             plan
         })
