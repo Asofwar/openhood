@@ -2596,3 +2596,163 @@ fn areas_the_game_generated_come_from_the_saved_routing_shapes() {
         assert_eq!(tile(&[6, 0xE, 1]), [Ok(true), Err(Unsupported)]);
     });
 }
+
+/// Only the asked lot is read, yet each edit counts at once and a rebuild
+/// that fails still refuses the question.
+#[test]
+fn a_portal_slot_follows_every_edit_as_the_refreshed_tables_do() {
+    use crate::saved_native_reader::rooms::{portal_slot, slot_speed::refreshed_portal_slot};
+    use oh_formats::lot_routing::{PortalCost, PortalEndpoint};
+    with_lot(|package| {
+        let edit = |change: &dyn Fn(&mut crate::saved_native_reader::Reader)| {
+            change(READERS.lock().unwrap().active.as_mut().unwrap());
+        };
+        let end = |x, z| PortalEndpoint { x, z, level: 0 };
+        let pair = |start, end| PortalCost {
+            owner: 8,
+            cost: 1.,
+            start,
+            end,
+        };
+        const ADULT: u32 = 0x120;
+        let at = [1.5, 5., 1.5, 1.];
+        // The entry and the exit, equal to those of the refreshed tables.
+        let ask = || {
+            [false, true].map(|exit| {
+                let found = portal_slot(8, at, ADULT, exit);
+                let expected = refreshed_portal_slot(8, at, ADULT, exit);
+                assert_eq!(found.is_ok(), expected.is_ok(), "{found:?} {expected:?}");
+                let found = found.ok();
+                assert_eq!(found, expected.ok());
+                found.map(|[x, _, z, _]| [x, z])
+            })
+        };
+        let unmoved = [Some([1.5, 1.5]); 2];
+        edit(&|reader| {
+            reader.lot_ids.insert(LOT);
+            let placed = crate::saved_native_reader::SavedPlacedLocation {
+                lot: LOT,
+                level: 0,
+                room: None,
+            };
+            reader.locations.insert(8, placed);
+        });
+        assert_eq!(ask(), unmoved);
+        let points = [
+            end(1.25, 1.5),
+            end(0.5, 0.5),
+            end(0.5, 0.75),
+            end(1.5, 1.25),
+        ];
+        edit(&|reader| {
+            let edits = &mut reader.portal_edits;
+            let handle = edits.add(LOT, pair(end(1.5, 1.5), end(0.5, 0.5)), 1, 0, 0);
+            assert!(edits.add_variant(handle, points, u64::MAX));
+        });
+        let varied = [Some([1.25, 1.5]), Some([1.5, 1.25])];
+        assert_eq!(ask(), varied);
+        edit(&|reader| reader.portal_edits.set_cost(LOT, 8, 7.));
+        assert_eq!(ask(), varied);
+        // A lock change and a shape edit leave the ends alone.
+        edit(&|reader| {
+            let routing = reader.routing.as_mut().unwrap();
+            assert!(routing.set_portal_lock(LOT, true));
+            routing.set_footprint_registration(8, false);
+        });
+        assert_eq!(ask(), varied);
+        edit(&|reader| reader.portal_edits.set_permissions(LOT, 8, u32::MAX));
+        assert_eq!(ask(), unmoved);
+        edit(&|reader| reader.portal_edits.set_permissions(LOT, 8, 0));
+        assert_eq!(ask(), varied);
+        // Publish the rebuilt tables, then edit the published ones.
+        edit(&|reader| {
+            let world = super::SavedSearchWorld::from_routing(
+                reader,
+                package,
+                &reader.routes.cache,
+                &|_, _| None,
+                Default::default(),
+                Default::default(),
+                None,
+            )
+            .unwrap();
+            let tables = world.lot_portals(LOT, None).unwrap().lot;
+            let rebuilt = tables.connectivity.clone();
+            drop(world);
+            reader.portal_edits.publish(LOT, rebuilt);
+            assert_eq!(reader.portal_edits.pending().count(), 0);
+        });
+        assert_eq!(ask(), varied);
+        edit(&|reader| reader.portal_edits.remove(LOT, 8));
+        assert_eq!(ask(), unmoved);
+        edit(&|reader| {
+            let nowhere = pair(end(f32::NAN, 0.), end(0.5, 0.5));
+            reader.portal_edits.add(LOT, nowhere, 1, 0, 0);
+        });
+        assert_eq!(ask(), [None; 2]);
+        // The edits of a cleared lot go with it.
+        edit(&|reader| reader.portal_edits.forget_lot(LOT));
+        assert_eq!(ask(), unmoved);
+        edit(&|reader| {
+            reader.routing.as_mut().unwrap().portal_locks.clear();
+        });
+        assert_eq!(ask(), [None; 2]);
+    });
+}
+
+/// Undo, attachment and destruction change where the owner stands, and with
+/// it which portals the next question reads.
+#[test]
+fn a_portal_slot_follows_its_owner_through_undo_attachment_and_destruction() {
+    use crate::saved_native_reader::{
+        destroy_saved, detach_from_parent,
+        rooms::{portal_slot, slot_speed::refreshed_portal_slot},
+        tool_edit, SavedPlacedLocation,
+    };
+    use oh_formats::lot_routing::{PortalCost, PortalEndpoint};
+    with_lot(|_| {
+        let edit = |change: &dyn Fn(&mut crate::saved_native_reader::Reader)| {
+            change(READERS.lock().unwrap().active.as_mut().unwrap());
+        };
+        let end = |x, z| PortalEndpoint { x, z, level: 0 };
+        const ADULT: u32 = 0x120;
+        let at = [1.5, 5., 1.5, 1.];
+        let snapped = [1.25, 5., 1.5, 1.];
+        let ask = || portal_slot(8, at, ADULT, false).unwrap();
+        let refreshed = || refreshed_portal_slot(8, at, ADULT, false).unwrap();
+        edit(&|reader| {
+            reader.pending_adds_started = true;
+            reader.lot_ids.insert(LOT);
+            for (guid, lot) in [(8, LOT), (9, 0)] {
+                let placed = SavedPlacedLocation {
+                    lot,
+                    level: 0,
+                    room: None,
+                };
+                reader.locations.insert(guid, placed);
+            }
+            let portal = PortalCost {
+                owner: 8,
+                cost: 1.,
+                start: end(1.5, 1.5),
+                end: end(0.5, 0.5),
+            };
+            let handle = reader.portal_edits.add(LOT, portal, 1, 0, 0);
+            let beside = [end(1.25, 1.5), end(0.5, 0.5), end(0.5, 0.5), end(1.5, 1.5)];
+            assert!(reader.portal_edits.add_variant(handle, beside, u64::MAX));
+        });
+        assert_eq!([ask(), refreshed()], [snapped; 2]);
+        let suspended = tool_edit::suspend(8);
+        assert_eq!(ask(), refreshed());
+        tool_edit::restore_suspended(suspended);
+        assert_eq!([ask(), refreshed()], [snapped; 2]);
+        // In the slot of an object outside every lot, then back on its own.
+        assert_eq!(crate::slots::attach_to_slot(8, 9, 45, 0, 0), 0);
+        assert_eq!(ask(), at);
+        assert_eq!(detach_from_parent(8), 1);
+        edit(&|reader| reader.locations.get_mut(&8).unwrap().lot = LOT);
+        assert_eq!([ask(), refreshed()], [snapped; 2]);
+        assert!(destroy_saved(8).unwrap().is_some());
+        assert_eq!(ask(), at);
+    });
+}

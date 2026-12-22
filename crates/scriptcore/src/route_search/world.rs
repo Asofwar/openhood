@@ -482,6 +482,23 @@ impl<'a> SavedSearchWorld<'a> {
         Some(world)
     }
 
+    /// A world for questions about the slots of single objects. Its portal
+    /// tables stay as saved; [`Self::current_lot`] reads the edited ones.
+    #[cfg(native_stubs)]
+    pub(crate) fn for_slot_queries(
+        reader: &'a crate::saved_native_reader::Reader,
+        package: &'a Package,
+        cache: &SearchCache,
+        ground: GroundHeight<'a>,
+    ) -> Option<Self> {
+        let mut world = Self::for_lot_queries(reader, package, cache, ground)?;
+        // Only a rebuild reads the shapes, and these take long to update.
+        if world.awaits_rebuild() {
+            world.portals = cache.edited_portals(world.routing?)?;
+        }
+        Some(world)
+    }
+
     /// Retain the first failed operation when a query must return a neutral value.
     pub(crate) fn trace_stage(&self, stage: &'static str) {
         crate::native_profile::stage(stage);
