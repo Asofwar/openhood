@@ -126,6 +126,82 @@ fn restored_actor_advances_one_edge_at_a_time_and_preserves_its_bindings() {
     assert!(matches!(driver.source, DriverSource::Saved(_)));
 }
 
+/// The first step from 1 to 9 where 1 leads to 2 and 3, 2 straight on and 3
+/// through 4. The numbers are the flags of 2, 3 and 4.
+fn step_past(between: [u32; 3], way: Way) -> Option<u32> {
+    let mut driver = fixture();
+    let graph = Arc::get_mut(&mut driver.graph).unwrap();
+    graph.transitions = [
+        (1, state(3, &[2, 3], vec![])),
+        (2, state(between[0], &[9], vec![])),
+        (3, state(between[1], &[4], vec![])),
+        (4, state(between[2], &[9], vec![])),
+        (9, state(0x101, &[], vec![])),
+    ]
+    .into();
+    next_edge(graph, 1, 9, way)
+}
+
+#[test]
+fn a_path_passes_through_public_states_but_not_through_explicit_public_ones() {
+    let blind = 0x101;
+    // The target itself is public and explicit here, and always accepted.
+    for (between, step) in [
+        ([1, blind, blind], Some(2)),
+        ([0x100, blind, blind], Some(2)),
+        ([9, blind, blind], Some(2)),
+        ([blind, 1, 0], Some(3)),
+        ([blind, 1, blind], None),
+        ([0x109, blind, 0], None),
+        // The shortest path wins, except over one without public states.
+        ([0, 0, 0], Some(2)),
+        ([1, 1, 0], Some(2)),
+        ([1, 0, 0], Some(3)),
+        ([1, 0, 0x100], Some(3)),
+    ] {
+        assert_eq!(step_past(between, Way::ToTarget), step, "{between:x?}");
+    }
+}
+
+#[test]
+fn the_way_back_into_a_loop_avoids_public_and_explicit_states() {
+    for (between, step) in [
+        ([0, 0, 0], Some(2)),
+        ([1, 0, 0], Some(3)),
+        ([0x100, 0, 0], Some(3)),
+        ([1, 0, 0x100], None),
+    ] {
+        assert_eq!(step_past(between, Way::ToLoop), step, "{between:x?}");
+    }
+}
+
+#[test]
+fn a_request_crosses_a_public_state_and_reports_it_on_the_way() {
+    for flags in [NORMAL, NORMAL | 4] {
+        let mut driver = fixture();
+        let graph = Arc::get_mut(&mut driver.graph).unwrap();
+        graph.transitions.insert(3, state(1, &[5], vec![]));
+        graph.transitions.insert(5, state(0x101, &[], vec![]));
+        let mut out = Frame::default();
+        subscribe(&mut driver);
+        assert_eq!(driver.request(22, 5, flags, &mut out), 0);
+        events(&mut out);
+        for (current, seen) in [
+            (2, vec![]),
+            (3, vec![(3, 3), (7, 2), (5, 22)]),
+            (5, vec![(3, 5), (7, 2), (5, 22), (11, 22), (11, 5)]),
+        ] {
+            assert!(driver.advance(&mut out, |_| true, || 0.));
+            assert_eq!(driver.actors[&22].current, current);
+            assert_eq!(events(&mut out), seen);
+        }
+        // Closed to every path once it is explicit too.
+        let graph = Arc::get_mut(&mut driver.graph).unwrap();
+        graph.transitions.get_mut(&3).unwrap().flags = 0x101;
+        assert_eq!(next_edge(graph, 1, 5, Way::ToTarget), None);
+    }
+}
+
 #[test]
 fn a_restored_playing_actor_without_a_live_clip_does_not_wait_for_it() {
     // Saved mid-edge with the playing control word, but no controller of
