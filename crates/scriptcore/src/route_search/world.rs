@@ -1005,7 +1005,7 @@ pub(super) mod tests {
             .with_overlay([(rooms::definition_key(0x77, 2), Some(grid))])
             .unwrap();
         let found = SearchCache::of_lots(&package, [0x77])
-            .movement_location(None, [0.75, 4.0, 0.5])
+            .movement_location(None, [0.5, 4.0, 0.25])
             .unwrap()
             .unwrap();
         assert_eq!((found.level, found.room), (0, Some(9)));

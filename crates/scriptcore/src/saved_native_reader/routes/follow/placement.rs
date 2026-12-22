@@ -312,8 +312,17 @@ mod tests {
         let _guard = TEST_WORLD
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _resources =
-            mount_saved_world(std::sync::Arc::new(lot_package(0., [0; 2])), None, None)?;
+        // The Location reads its room from the grid of its own definition.
+        let package = lot_package(0., [0; 2]);
+        let rooms = package
+            .entries()
+            .iter()
+            .find(|e| e.tgi == oh_formats::lot::rooms::resource_key(EDGE_LOT))
+            .map(|e| package.read(e).map(|bytes| bytes.into_owned()))
+            .transpose()?;
+        let package =
+            package.with_overlay([(oh_formats::lot::rooms::location_key(EDGE_LOT), rooms)])?;
+        let _resources = mount_saved_world(std::sync::Arc::new(package), None, None)?;
         let mut bytes = Fixture::on_floor(0).bytes();
         let mut put = |at: usize, word: [u8; 4]| bytes[at..at + 4].copy_from_slice(&word);
         put(20, (EDGE_LOT as u32).to_le_bytes());

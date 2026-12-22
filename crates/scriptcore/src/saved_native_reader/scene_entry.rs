@@ -511,8 +511,9 @@ mod tests {
         // A Location also needs the enclosure map.
         let complete =
             package.with_overlay([(lot::rooms::definition_key(lot, 1), Some(rooms.clone()))])?;
+        let undrawn = complete.with_overlay([(lot::rooms::definition_key(lot, 0), None)])?;
         let mount = save_resource_scope::mount_saved_world(package.into(), None, None)?;
-        let _world = reader::SavedNativeReader::mount(
+        let world = reader::SavedNativeReader::mount(
             NativeObjects::from_saved([])?,
             [],
             vec![],
@@ -566,7 +567,7 @@ mod tests {
 
         // Entering the manager locates the object and tells its script.
         drop(mount);
-        let _mount = save_resource_scope::mount_saved_world(complete.into(), None, None)?;
+        let mount = save_resource_scope::mount_saved_world(complete.into(), None, None)?;
         let object = reserve(false)?;
         {
             let mut readers = READERS.lock().unwrap();
@@ -600,6 +601,22 @@ mod tests {
                 "marker kind {kind}"
             );
         }
+        drop(readers);
+        let refused = || {
+            let calls = world.unsupported_calls()?;
+            anyhow::Ok(calls.contains_key("World_SetRoomMarkerSeed"))
+        };
+        assert!(!refused()?);
+
+        // Without the rooms of the scene the marker is refused by name.
+        drop(mount);
+        let _mount = save_resource_scope::mount_saved_world(undrawn.into(), None, None)?;
+        {
+            let mut readers = READERS.lock().unwrap();
+            let reader = readers.active.as_mut().unwrap();
+            reader::world_weather::marker(reader, object.guid, 0, true);
+        }
+        assert!(refused()?);
         Ok(())
     }
 

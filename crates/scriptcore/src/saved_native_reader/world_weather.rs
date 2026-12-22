@@ -223,6 +223,7 @@ pub(crate) fn strobe(id: u64, room: i32, delay: f32) {
 /// of definition 2, like the Location's. The other kinds mark the rooms the
 /// scene draws, which are those of definition 0.
 pub(super) fn marker(reader: &mut Reader, owner: u64, kind: u32, set: bool) {
+    let mut unread = false;
     let current = set
         .then(|| {
             let object = reader.world.get(reader.world.handle_for_guid(owner)?)?;
@@ -235,11 +236,16 @@ pub(super) fn marker(reader: &mut Reader, owner: u64, kind: u32, set: bool) {
             let room = if kind == 3 {
                 room as i16
             } else {
-                super::slot_links::own_room(reader, object, lot, location, 0)?
+                let room = super::slot_links::own_room(reader, object, lot, location, 0);
+                unread = room.is_none();
+                room?
             };
             Some((lot, room))
         })
         .flatten();
+    if unread {
+        super::record_unimplemented_in(reader, "World_SetRoomMarkerSeed");
+    }
     let previous = reader.room_markers.remove_scene_seed(kind, owner);
     if let Some((id, room)) = current {
         reader.room_markers.set(kind, id, owner, room);
