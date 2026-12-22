@@ -306,3 +306,39 @@ fn a_paused_follower_holds_the_group_where_it_stands() {
     settle(&mut driver, &mut out);
     assert_eq!(standing(&driver), [LAST, LAST]);
 }
+
+#[test]
+fn the_step_that_forms_the_group_reaches_no_target_for_the_others() {
+    let (mut driver, mut out) = gathering(vec![]);
+    ask(&mut driver, 22, 2, &mut out);
+    settle(&mut driver, &mut out);
+    // The waiting role wants to come here once more.
+    assert_eq!(driver.request(22, 2, NORMAL | REENTER, &mut out), 0);
+    ask(&mut driver, 23, 2, &mut out);
+    step(&mut driver, &mut out);
+    assert_eq!(standing(&driver), [2, 2]);
+    assert_eq!(driver.selected_actor, 23);
+    assert!(driver.actors[&23].destination.is_none());
+    assert!(driver.actors[&22].destination.is_some_and(|r| r.state == 2));
+}
+
+#[test]
+fn a_role_that_joins_late_goes_on_with_the_group() {
+    let (mut driver, mut out) = gathering(vec![]);
+    Arc::get_mut(&mut driver.graph).unwrap().actors.insert(24);
+    for role in [22, 23] {
+        ask(&mut driver, role, 3, &mut out);
+    }
+    settle(&mut driver, &mut out);
+    assert_eq!(standing(&driver), [3, 3]);
+    driver.set_actor(24, 803);
+    assert!(driver.enter(24, 3, &mut out).is_ok());
+    // An entry into a shared state leaves the leader in place.
+    assert_eq!(driver.selected_actor, 23);
+    for role in [22, 24, 23] {
+        ask(&mut driver, role, LAST, &mut out);
+    }
+    settle(&mut driver, &mut out);
+    assert_eq!(standing(&driver), [LAST, LAST]);
+    assert_eq!(driver.actors[&24].current, LAST);
+}

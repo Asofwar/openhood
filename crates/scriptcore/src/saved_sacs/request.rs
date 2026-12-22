@@ -1102,6 +1102,7 @@ impl SavedDriver {
                 self.actors.insert(actor, playback);
                 continue;
             }
+            let led = self.selected_actor == actor;
             let target = playback.destination.map(|r| r.state);
             let (current, entering) = (playback.current, playback.pending);
             if let Err((node, check)) = self.advance_actor(actor, &mut playback, out, scene) {
@@ -1121,8 +1122,11 @@ impl SavedDriver {
                     check,
                 });
             }
+            // The leader's target counts for the others only in a shared state
+            // and only if they were a group before this step.
             let reached = target.filter(|&target| {
-                playback.current == target
+                led && self.is_shared(target)
+                    && playback.current == target
                     && (current != target || playback.destination.map(|r| r.state) != Some(target))
             });
             self.actors.insert(actor, playback);

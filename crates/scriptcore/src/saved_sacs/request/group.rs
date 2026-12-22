@@ -31,7 +31,7 @@ impl Playback {
 }
 
 impl SavedDriver {
-    fn is_shared(&self, state: u32) -> bool {
+    pub(super) fn is_shared(&self, state: u32) -> bool {
         self.graph
             .transitions
             .get(&state)
