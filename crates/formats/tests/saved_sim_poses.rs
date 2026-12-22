@@ -10,6 +10,7 @@ fn reads_saved_sim_poses() -> Result<(), Box<dyn std::error::Error>> {
     let mut sims = 0;
     let mut tracks = 0;
     let mut samples = 0;
+    let mut mirrored = 0;
     let mut masks = BTreeSet::new();
     let mut clips = BTreeSet::new();
     for entry in package
@@ -48,6 +49,7 @@ fn reads_saved_sim_poses() -> Result<(), Box<dyn std::error::Error>> {
             }
             for sample in row.animation_samples {
                 assert!(sample.seconds.is_finite());
+                mirrored += u32::from(sample.mirrored);
                 assert!(sample.weight > 0. && sample.weight <= 1.);
                 assert_eq!(sample.clip.type_id, types::CLIP);
                 clips.insert(sample.clip);
@@ -56,7 +58,7 @@ fn reads_saved_sim_poses() -> Result<(), Box<dyn std::error::Error>> {
         })?;
     }
     eprintln!(
-        "sims={sims} tracks={tracks} active samples={samples} distinct clips={} masks={}",
+        "sims={sims} tracks={tracks} active samples={samples} mirrored={mirrored} distinct clips={} masks={}",
         clips.len(),
         masks.len()
     );

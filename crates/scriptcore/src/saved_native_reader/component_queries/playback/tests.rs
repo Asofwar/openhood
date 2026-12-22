@@ -73,6 +73,36 @@ pub(in crate::saved_native_reader) fn resource_with_table(
     bytes
 }
 
+/// The side belongs to the clip: a queued one brings its own, and the last
+/// pose of a clip stays on it.
+#[test]
+fn a_clip_plays_on_the_side_its_driver_chose() {
+    let ticket = |mirrored| {
+        Arc::new(ActiveClip {
+            mirrored,
+            ..ActiveClip::default()
+        })
+    };
+    let mut t = AnimationTracks::default();
+    let shown = |t: &AnimationTracks| (t.samples[0].clip_instance, t.samples[0].mirror);
+    t.queue_sacs(4, actor(11, 1., false), 0, ticket(true));
+    assert_eq!(shown(&t), (11, 1));
+    for (instance, mirrored) in [(12, false), (13, true)] {
+        let before = shown(&t);
+        t.mark_interruptible(4, false);
+        t.queue_sacs(4, actor(instance, 1., false), 1, ticket(mirrored));
+        assert_eq!(shown(&t), before);
+        t.advance(60.);
+        t.advance(0.125);
+        assert_eq!(shown(&t), (instance, u32::from(mirrored)));
+    }
+    t.advance(60.);
+    t.advance(60.);
+    assert_eq!(shown(&t), (13, 1));
+    t.play(4, actor(14, 1., false));
+    assert_eq!(shown(&t), (14, 0));
+}
+
 #[test]
 fn protection_is_local_to_current_and_latest_nodes_and_keeps_the_pending_ticket() {
     let mut t = AnimationTracks::default();

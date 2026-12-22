@@ -14,6 +14,8 @@ pub struct AnimationSample {
     pub seconds: f32,
     /// Contribution within the track after the saved transitions.
     pub weight: f32,
+    /// The clip plays with the left and right sides exchanged.
+    pub mirrored: bool,
 }
 
 /// Saved Animation component: the rig ordinal and every saved track slot.
@@ -170,7 +172,9 @@ fn read_actor_controller(
         reader.skip(if version == 1 { 18 } else { 0 })?;
     } else {
         let seconds = finite_float(reader, "animation clip time")?;
-        reader.skip(if version == 2 { 23 } else { 24 })?;
+        reader.skip(21)?;
+        let mirrored = reader.array()? != [0u8];
+        reader.skip(if version == 2 { 1 } else { 2 })?;
         if clip.type_id == types::CLIP {
             samples.push(AnimationSample {
                 priority,
@@ -178,6 +182,7 @@ fn read_actor_controller(
                 mask: (mask.type_id != 0).then_some(mask),
                 seconds,
                 weight: 1.,
+                mirrored,
             });
         }
     }
@@ -220,14 +225,15 @@ mod tests {
         bytes.push(0);
     }
 
-    fn actor(bytes: &mut Vec<u8>, version: u32, instance: u32, seconds: f32) {
+    fn actor(bytes: &mut Vec<u8>, version: u32, instance: u32, seconds: f32, mirrored: bool) {
         typed_controller(bytes, 0xb489_fc2c);
         push_words(bytes, [version, 0, types::CLIP, 7, instance, 1, 0, 0, 0, 0]);
         push_words(bytes, [0; 5]);
         push_words(bytes, [seconds.to_bits(), 88f32.to_bits(), 0, 0, 0, 0]);
-        bytes.extend([0; 3]);
+        // Three flags, the second for a mirrored clip.
+        bytes.extend([1, u8::from(mirrored), 1]);
         if version == 3 {
-            bytes.push(0);
+            bytes.push(1);
         }
     }
 
@@ -239,11 +245,11 @@ mod tests {
         push_words(&mut data, [1, 0, 1f32.to_bits(), 0.25f32.to_bits()]);
         typed_controller(&mut data, 0x07a1_1ba8);
         push_words(&mut data, [1]);
-        actor(&mut data, 2, 4, 2.);
+        actor(&mut data, 2, 4, 2., true);
         push_words(&mut data, [0; 4]);
-        actor(&mut data, 3, 5, 0.5);
+        actor(&mut data, 3, 5, 0.5, false);
         push_words(&mut data, [0, 0, 0, 0, 1]);
-        actor(&mut data, 3, 6, 0.);
+        actor(&mut data, 3, 6, 0., false);
         push_words(&mut data, [0; 4]);
 
         for end in 0..data.len() {
@@ -264,6 +270,8 @@ mod tests {
         );
         assert_eq!(samples[0].seconds, 2.);
         assert_eq!(samples[0].weight, 0.75);
+        assert!(samples[0].mirrored);
+        assert!(!samples[1].mirrored);
         assert_eq!(samples[1].clip.instance, 0x1_0000_0005);
         assert_eq!(samples[1].seconds, 0.5);
         assert_eq!(samples[1].weight, 0.25);
