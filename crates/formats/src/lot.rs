@@ -766,17 +766,21 @@ pub struct KeyTable<'a> {
     pub tail: &'a [u8],
 }
 
-/// Reads a version-three lot key table without interpreting its trailing index lists.
+/// Reads a lot key table without interpreting its trailing index lists.
+/// Version 2 lacks the service byte before the records.
 pub fn parse_key_table(bytes: &[u8]) -> Result<KeyTable<'_>, Error> {
     let mut reader = Reader::new(bytes, "lot key table");
     let version = u16::from_le_bytes(reader.array()?);
-    if version != 3 {
-        return Err(Error::Version {
-            kind: "lot key table",
-            version: u32::from(version),
-        });
+    match version {
+        2 => {}
+        3 => reader.skip(1)?,
+        _ => {
+            return Err(Error::Version {
+                kind: "lot key table",
+                version: u32::from(version),
+            })
+        }
     }
-    reader.skip(1)?;
     let mut rows = table(&mut reader, 18, "lot key records")?;
     let mut keys = BTreeMap::new();
     while !rows.remaining().is_empty() {
@@ -794,6 +798,18 @@ pub fn parse_key_table(bytes: &[u8]) -> Result<KeyTable<'_>, Error> {
         keys,
         tail: reader.remaining(),
     })
+}
+
+/// Reads a key table whose bytes the caller edits. Edits rely on the offsets
+/// of version 3, so an older table is refused.
+pub fn parse_editable_key_table(bytes: &[u8]) -> Result<KeyTable<'_>, Error> {
+    if bytes.starts_with(&2u16.to_le_bytes()) {
+        return Err(Error::Version {
+            kind: "editable lot key table",
+            version: 2,
+        });
+    }
+    parse_key_table(bytes)
 }
 
 /// An ordered terrain texture reference and its stored coverage count.
