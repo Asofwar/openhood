@@ -20,6 +20,8 @@ mod parcel;
 mod scene;
 mod structure;
 pub(crate) use super::lot_terrain::tools::{brush_ready, Stroke};
+#[cfg(test)]
+pub(super) use gesture::try_build;
 pub(crate) use gesture::{build, finish_area, roof_selection, Gesture};
 pub(crate) use history::terrain;
 pub(super) use history::History;

@@ -385,7 +385,7 @@ pub(crate) fn flight_through_the_tool(
     style: oh_dbpf::Tgi,
 ) {
     use crate::{
-        saved_native_reader::tool_edit::{build, change_history, Gesture},
+        saved_native_reader::tool_edit::{change_history, try_build, Gesture},
         scene_pick::kind,
     };
     const EMPTY: oh_dbpf::Tgi = oh_dbpf::Tgi {
@@ -395,13 +395,18 @@ pub(crate) fn flight_through_the_tool(
     };
     let (undo, redo) = (|| change_history(false), || change_history(true));
     let saved = passages(lot, stair.owner);
-    let foot = saved[0].1[0];
-    let height = crate::saved_native_reader::object_position(stair.owner)[1];
+    // Above the lower floor and well below the upper one.
+    let height = crate::saved_native_reader::object_position(stair.owner)[1] + 1.;
+    let build = |gesture: Gesture| match try_build(&gesture) {
+        Ok(done) => done,
+        Err(error) => panic!("{stair:?}: {error:#}"),
+    };
     let world = |[x, z]: [f32; 2]| {
         let readers = super::super::READERS.lock().unwrap();
         let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
         let plot = routing.lots.iter().find(|plot| plot.id() == lot).unwrap();
-        plot.local_to_world([x, height, z])
+        let [x, _, z] = plot.local_to_world([x, 0., z]);
+        [x, height, z]
     };
     let gesture = |tool, start, end| Gesture {
         tool,
@@ -417,8 +422,10 @@ pub(crate) fn flight_through_the_tool(
         stairs: (saved.len() as u32, false),
         single_sector: false,
     };
-    let on_foot = [foot.x, height, foot.z];
-    let demolish = || build(gesture(12, on_foot, on_foot));
+    // The passages end beside the flight, so its middle is picked.
+    let (from, to) = (stair.from, stair.to);
+    let middle = world([(from.x + to.x) / 2., (from.z + to.z) / 2.]);
+    let demolish = || build(gesture(12, middle, middle));
     let owners = || {
         let readers = super::super::READERS.lock().unwrap();
         let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
@@ -539,7 +546,7 @@ pub(crate) fn replace_doors(step: usize) -> Vec<DoorPlans> {
             let mut answer = None;
             replay(&plan, |_, done| {
                 let through = done.nodes.iter().any(|node| node.2 == owner);
-                answer = Some((through, done.status == Ok(PLANNED)));
+                answer = Some((through, done.status == Ok(0)));
             });
             answer.unwrap()
         };
@@ -665,19 +672,27 @@ pub(crate) fn suspend_other_owners(limit: usize) -> [usize; 3] {
                 mode: 3,
             })
             .collect();
-        let count = || {
-            let mut count = 0;
+        let walk = |through: &mut usize| {
+            let mut walked = Vec::new();
             replay(&plans, |_, done| {
-                count += usize::from(done.nodes.iter().any(|node| node.2 == owner));
+                *through += usize::from(done.nodes.iter().any(|node| node.2 == owner));
+                walked.push((done.status, done.nodes));
             });
-            count
+            walked
         };
-        through[0] += count();
-        let suspended = tool_edit::suspend(owner);
-        through[1] += count();
-        tool_edit::restore_suspended(suspended);
-        through[2] += count();
-        assert_same(&passages(lot, owner), &saved);
+        let table = listed(lot, |_| true);
+        let before = walk(&mut through[0]);
+        let mut sold = tool_edit::suspend(owner);
+        walk(&mut through[1]);
+        // Undo, redo and undo again.
+        for _ in 0..2 {
+            assert!(passages(lot, owner).is_empty(), "{owner:016X}");
+            tool_edit::restore_suspended(sold);
+            assert_eq!(listed(lot, |_| true), table, "{owner:016X}");
+            sold = tool_edit::suspend(owner);
+        }
+        tool_edit::restore_suspended(sold);
+        assert_eq!(walk(&mut through[2]), before, "{owner:016X}");
     }
     through
 }
@@ -730,6 +745,13 @@ type Passage = crate::route_search::planner::portal_cost::PortalObject;
 /// The owner's passages in the planner's table, in the order they were made,
 /// and the world points of their ends.
 fn passages(lot: u64, owner: u64) -> Vec<(Passage, [PlanPoint; 2])> {
+    let mut made = listed(lot, |passage| passage.owner == owner);
+    made.sort_by_key(|(passage, _)| passage.number);
+    made
+}
+
+/// Passages in the order of the planner's table of the lot.
+fn listed(lot: u64, keep: impl Fn(&Passage) -> bool) -> Vec<(Passage, [PlanPoint; 2])> {
     let package = crate::save_resource_scope::active_package()
         .ok()
         .flatten()
@@ -752,9 +774,7 @@ fn passages(lot: u64, owner: u64) -> Vec<(Passage, [PlanPoint; 2])> {
     // The ground outside.
     let table = table.prepared(4).ok().expect("current portal table");
     let list = table.connectivity.portal_list.iter();
-    let mut made: Vec<_> = list.filter(|p| p.owner == owner).collect();
-    made.sort_by_key(|p| p.number);
-    made.into_iter()
+    list.filter(|p| keep(p))
         .map(|p| {
             let ends = p.ends.map(|end| {
                 let [x, z] = view.world_xz([end.x, end.z]);
@@ -775,6 +795,8 @@ fn assert_same(made: &[(Passage, [PlanPoint; 2])], saved: &[(Passage, [PlanPoint
     for ((made, _), (saved, _)) in made.iter().zip(saved) {
         let mut same = made.clone();
         (same.id, same.number, same.owner) = (saved.id, saved.number, saved.owner);
+        // Only the pass over the saved tables reads it.
+        same.door = saved.door;
         let near = |a: &mut NodePoint, b: &NodePoint| {
             // The limit within which the original takes them for the same.
             if (a.x - b.x).abs().max((a.z - b.z).abs()) < 0.005 {

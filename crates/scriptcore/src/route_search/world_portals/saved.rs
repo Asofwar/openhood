@@ -304,20 +304,6 @@ impl LotPortalWorld<'_> {
     }
 }
 
-impl LotPortalWorld<'_> {
-    /// The owner was sold or its placement undone. The scripts that made its
-    /// passages do not hear of an undo, so these wait here for its return.
-    fn off_its_lot(&self, owner: u64) -> bool {
-        #[cfg(native_stubs)]
-        return self.world.reader.is_some_and(|r| r.is_unmanaged(owner));
-        #[cfg(not(native_stubs))]
-        {
-            let _ = owner;
-            false
-        }
-    }
-}
-
 impl PortalStateWorld for LotPortalWorld<'_> {
     fn portal_forbidden(&self, _: &PlanParams, owner: u64) -> bool {
         self.world
@@ -325,13 +311,9 @@ impl PortalStateWorld for LotPortalWorld<'_> {
             .forbidden_portals
             .binary_search(&owner)
             .is_ok()
-            || self.off_its_lot(owner)
     }
 
     fn portal_lot(&self, owner: u64) -> Option<u64> {
-        if self.off_its_lot(owner) {
-            return None;
-        }
         let handle = self.world.objects.handle_for_guid(owner)?;
         let object = self.world.objects.get(handle)?;
         object.location?;

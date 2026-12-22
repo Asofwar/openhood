@@ -5763,12 +5763,6 @@ fn update_room_marker(guid: u64, kind: u32, set: bool) {
 
 #[cfg_attr(not(native_stubs), allow(dead_code))]
 impl Reader {
-    /// The object is on no lot at the moment: sold, undone or taken along.
-    #[cfg(native_stubs)]
-    pub(super) fn is_unmanaged(&self, guid: u64) -> bool {
-        self.unmanaged.contains_key(&guid)
-    }
-
     /// Steps the query revision for a change of `guid` and of what hangs
     /// from it. A change that concerns anything else steps the bare counter.
     fn touch(&mut self, guid: u64) {
