@@ -348,6 +348,7 @@ namespace OpenHood.Compat
                 BootTrace.Stage("Live simulation " + elapsed + " ticks, " + driver.Frames
                     + " frames, " + driver.Dispatches + " managed dispatches"
                     + (failures == 0 ? "" : ", " + failures + " object event failures"));
+                ReportRestarts();
                 // Report the first frame, the first clock advance and each game hour.
                 long hour = Math.Max(1, workload.window.TargetTicks / 50);
                 workload.nextProgress = elapsed == 0 ? 1 : checked((elapsed / hour + 1) * hour);
@@ -373,12 +374,20 @@ namespace OpenHood.Compat
             }
         }
 
+        private static void ReportRestarts()
+        {
+            string restarts = ScriptRestarts.TakeSummary();
+            if (restarts != null)
+                BootTrace.Stage(restarts);
+        }
+
         internal static void Finish()
         {
             var workload = installed;
             installed = null;
             if (workload != null && workload.death != null)
                 workload.death.Stop();
+            ReportRestarts();
             if (workload != null && workload.frameDriver != null)
                 workload.frameDriver.Dispose();
         }

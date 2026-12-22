@@ -112,6 +112,55 @@ internal static class LegacyTaskTests
             "clock publication truncated the scheduler tick");
     }
 
+    // An object whose script ends stays with its execution mode, so the
+    // script starts again: a threaded one on the next tick.
+    private static void CheckRestarts()
+    {
+        long tick = ManagedTaskBridge.Now();
+        long entered = -1;
+        var ended = new Actor { ExecuteType = 3, Step = () => entered = ManagedTaskBridge.Now() };
+        Add(ended, 0);
+        ManagedTaskBridge.AdvanceTo(tick);
+        ManagedTaskBridge.AdvanceTo(tick);
+        Require(ended.Calls == 1 && entered == tick, "an ended script waits for the next tick");
+        ManagedTaskBridge.AdvanceTo(++tick);
+        Require(ended.Calls == 2 && entered == tick, "an ended threaded script starts again");
+        tick += 3;
+        ManagedTaskBridge.AdvanceTo(tick);
+        Require(ended.Calls == 5 && entered == tick, "one start on every tick of a long pass");
+
+        long woke = -1;
+        var sleeper = new Actor { ExecuteType = 3 };
+        sleeper.Step = () =>
+        {
+            entered = ManagedTaskBridge.Now();
+            ManagedTaskBridge.Sleep(3);
+            woke = ManagedTaskBridge.Now();
+        };
+        Add(sleeper, 0);
+        ManagedTaskBridge.AdvanceTo(tick);
+        ManagedTaskBridge.AdvanceTo(tick + 2);
+        Require(sleeper.Calls == 1 && woke == -1, "a sleeping stack is not started again");
+        ManagedTaskBridge.AdvanceTo(tick + 3);
+        Require(sleeper.Calls == 1 && woke == tick + 3, "a sleeping stack ends first");
+        ManagedTaskBridge.AdvanceTo(tick + 4);
+        Require(sleeper.Calls == 2 && entered == tick + 4, "the start after a sleeping stack ended");
+
+        int calls = ended.Calls;
+        Remove(ended.ObjectId.Value);
+        Remove(sleeper.ObjectId.Value);
+        ManagedTaskBridge.AdvanceTo(tick + 9);
+        Require(ended.Calls == calls && ended.Disposals == 1 && ended.Stops == 0,
+            "an object removed between two starts");
+        Require(sleeper.Calls == 2 && sleeper.Disposals == 1, "an object removed in its sleep");
+
+        var leaving = new Actor { ExecuteType = 3 };
+        leaving.Step = () => Remove(leaving.ObjectId.Value);
+        Add(leaving, 0);
+        ManagedTaskBridge.AdvanceTo(tick + 12);
+        Require(leaving.Calls == 1 && leaving.Disposals == 1, "an object that removes itself and ends");
+    }
+
     public static int Main()
     {
         var bind = typeof(ManagedTaskBridge).GetMethod("EnableSimClock",
@@ -241,6 +290,7 @@ internal static class LegacyTaskTests
         Require(threaded.Calls == 1 && threaded.Disposals == 1, "remove before a due wake in the same pass");
         Require(timer.Disposals == 1 && retired.Disposals == 1, "a task was disposed twice");
         CheckTickPublication();
+        CheckRestarts();
         Console.WriteLine("Managed task passes, removal and clock publication passed.");
         return 0;
     }

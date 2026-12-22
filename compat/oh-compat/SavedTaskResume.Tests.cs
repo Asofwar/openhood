@@ -169,8 +169,45 @@ public static class SavedTaskResumeTests
         VerifyPendingCreationCancellation();
         VerifyReleaseWithoutRemoval();
         VerifyLostReservation();
+        VerifyRestarts();
         VerifyLostPermit();
         VerifyResetFailure();
+    }
+
+    // The stack of a save ends once, then the object's own Simulate follows.
+    private static void VerifyRestarts()
+    {
+        var current = typeof(BootTrace).GetField("postLoadProxyScope", Statics);
+        var remove = typeof(BootTrace).GetMethod("RemoveSavedObjectProxy", Statics);
+        long tick = ManagedTaskBridge.Now();
+        Sims3.SimIFace.Simulator.Wait = ManagedTaskBridge.Sleep;
+        current.SetValue(null, scope);
+        var saved = Restore(81, 2, false, "RestoreObjectStack", 3);
+        ManagedTaskBridge.AdvanceTo(tick + 2);
+        Verify(saved, tick + 2);
+        ManagedTaskBridge.AdvanceTo(tick + 2);
+        Require(saved.Entries == 0, "not in the tick in which the saved stack ended");
+        ManagedTaskBridge.AdvanceTo(tick + 3);
+        Require(saved.Entries == 1 && saved.Resumes == 1, "the script starts again after its saved stack");
+        ManagedTaskBridge.AdvanceTo(tick + 13);
+        Require(saved.Entries == 1 && saved.Resumes == 2, "the new stack runs alone");
+
+        // A reset inside the script is a normal end for the bridge.
+        saved.AfterResume = () => { throw new Sims3.SimIFace.ResetException(); };
+        ManagedTaskBridge.AdvanceTo(tick + 24);
+        Require(saved.Entries == 2 && saved.Resets == 1, "the script was reset");
+        ManagedTaskBridge.AdvanceTo(tick + 25);
+        Require(saved.Entries == 3, "a reset script starts again");
+
+        // Destroyed while it waits for its next start: nothing is left to interrupt.
+        ManagedTaskBridge.AdvanceTo(tick + 35);
+        Require(saved.Resets == 2 && (int)remove.Invoke(null, new object[] { 81UL }) == 1,
+            "the reset object is removed");
+        ManagedTaskBridge.AdvanceTo(tick + 50);
+        Require(saved.Entries == 3 && saved.Resets == 2 && saved.Disposals == 1,
+            "a removed object does not start again");
+        current.SetValue(null, null);
+        Sims3.SimIFace.Simulator.Wait = null;
     }
 
     private static void VerifySavedTimersAndWakes()
@@ -451,7 +488,7 @@ public static class SavedTaskResumeTests
         {
             ManagedTaskBridge.Start(67, () => remove.Invoke(null, new object[] { 66UL }));
             bool failed = false;
-            try { ManagedTaskBridge.AdvanceTo(19); }
+            try { ManagedTaskBridge.AdvanceTo(ManagedTaskBridge.Now() + 1); }
             catch (InvalidOperationException error)
             {
                 failed = error.Message.Contains("Managed task 66 failed: Sims3.SimIFace.ResetException");
@@ -532,7 +569,7 @@ public static class SavedTaskResumeTests
         var lost = Restore(38, 1);
         Require(Cancel(38) == 1, "withdraw the native permit without retiring the saved stack");
         bool detected = false;
-        try { ManagedTaskBridge.AdvanceTo(19); }
+        try { ManagedTaskBridge.AdvanceTo(ManagedTaskBridge.Now() + 1); }
         catch (InvalidOperationException error) { detected = error.Message.Contains(38UL.ToString("X16")); }
         Require(detected && lost.Resumes == 0, "a missing continuation at the inclusive horizon identifies its GUID");
     }
@@ -556,9 +593,11 @@ public static class SavedTaskResumeTests
         return RestoreObjectStack(id);
     }
 
-    private static ScriptProxy Restore(ulong id, int ticks, bool invalidWord = false, string callback = "RestoreObjectStack")
+    private static ScriptProxy Restore(ulong id, int ticks, bool invalidWord = false, string callback = "RestoreObjectStack",
+        int execution = 0)
     {
         var proxy = NewProxy(id, ticks, invalidWord);
+        proxy.ExecuteType = execution;
         var restore = typeof(SavedTaskResumeTests).GetMethod(callback, Statics);
         typeof(BootTrace).GetMethod("RestoreInitialStack", Statics).Invoke(null,
             new object[] { scope, restore, id, proxy });

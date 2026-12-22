@@ -1381,12 +1381,11 @@ namespace OpenHood.Compat
                 {
                     if (!scope.Proxies.ContainsKey(id))
                     {
-                        StartCreatedWorker(scope, id, proxy, simulate, type);
+                        StartCreatedWorker(scope, id, proxy, type);
                         ++parked;
                         return;
                     }
-                    Thread worker = ManagedTaskBridge.StartParked(id,
-                        (Action)Delegate.CreateDelegate(typeof(Action), proxy, simulate));
+                    Thread worker = ManagedTaskBridge.StartSaved(id, proxy);
                     lock (scope.Workers)
                         scope.Workers.Add(id, worker);
                     ++parked;
@@ -1753,25 +1752,20 @@ namespace OpenHood.Compat
                 {
                     // The worker waits for native publication. It cannot take a permit
                     // from the task which is still inside CreateObject.
-                    var simulate = entry.Proxy.GetType().GetMethod("Simulate", Type.EmptyTypes);
-                    StartCreatedWorker(scope, guid, entry.Proxy, simulate, execution);
+                    StartCreatedWorker(scope, guid, entry.Proxy, execution);
                 }
                 entry.Ready = true;
                 return true;
             }
         }
 
-        private static void StartCreatedWorker(SavedProxyScope scope, ulong guid, object proxy,
-            MethodInfo simulate, int execution)
+        private static void StartCreatedWorker(SavedProxyScope scope, ulong guid, object proxy, int execution)
         {
-            if (simulate == null || simulate.ReturnType != typeof(void) || simulate.IsStatic)
-                throw new InvalidOperationException("The created object's simulation entry is unavailable.");
-            var action = (Action)Delegate.CreateDelegate(typeof(Action), proxy, simulate);
             lock (scope.Workers)
             {
                 if (scope.Workers.ContainsKey(guid))
                     throw new InvalidOperationException("A worker already owns this object.");
-                scope.Workers.Add(guid, ManagedTaskBridge.StartCreated(guid, action, execution));
+                scope.Workers.Add(guid, ManagedTaskBridge.StartCreated(guid, proxy, execution));
             }
         }
 

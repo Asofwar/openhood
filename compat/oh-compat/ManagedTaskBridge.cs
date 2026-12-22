@@ -424,15 +424,36 @@ namespace OpenHood.Compat
             return worker;
         }
 
-        internal static Thread StartCreated(ulong id, Action action, int execution)
+        /// <summary>Starts the script of a saved object that has no stack to continue.</summary>
+        internal static Thread StartSaved(ulong id, object proxy)
+        {
+            return StartParked(id, ProxyScript(proxy).Run);
+        }
+
+        internal static Thread StartCreated(ulong id, object proxy, int execution)
         {
             if (id == 0)
                 throw new ArgumentOutOfRangeException("id");
             if (execution < 2 || execution > 4)
                 throw new ArgumentOutOfRangeException("execution");
             Thread worker;
-            StartCore(id, action, null, out worker, execution);
+            StartCore(id, ProxyScript(proxy).Run, null, out worker, execution);
             return worker;
+        }
+
+        private static Script ProxyScript(object proxy)
+        {
+            Type type = proxy.GetType();
+            var execution = type.GetProperty("ExecuteType");
+            var simulate = type.GetMethod("Simulate", Type.EmptyTypes);
+            if (execution == null || simulate == null || simulate.ReturnType != typeof(void) || simulate.IsStatic)
+                throw new InvalidOperationException("The object's simulation entry is unavailable.");
+            return new Script
+            {
+                Owner = proxy,
+                Execution = Convert.ToInt32(execution.GetValue(proxy, null)),
+                Simulate = (Action)Delegate.CreateDelegate(typeof(Action), proxy, simulate)
+            };
         }
 
         /// <summary>Starts a managed action with an identifier allocated by this bridge.</summary>
@@ -468,7 +489,7 @@ namespace OpenHood.Compat
                     }
                     else
                         status = createdExecution != 0 ? Native.RegisterCreated(id, createdExecution)
-                            : legacyTask != null && legacyTask.Repeat ? Native.RegisterIdle(id) : Native.Register(id);
+                            : legacyTask != null && legacyTask.Execution == Script.Task ? Native.RegisterIdle(id) : Native.Register(id);
                 } while (allocateId && status == 0);
                 if (status == 0 && legacyTask != null)
                 {
@@ -551,11 +572,12 @@ namespace OpenHood.Compat
                         RequireSuccess(Native.Abandon(id), "release rejected saved worker");
                         return null;
                     }
-                    return StartWorker(id, () =>
+                    var script = ProxyScript(proxy);
+                    return StartWorker(id, () => script.RunFrom(() =>
                     {
                         if (!SavedTaskResume.RunCommitted(proxy))
                             throw new InvalidOperationException("The saved worker lost its stack: " + id.ToString("X16") + ".");
-                    });
+                    }));
                 }
                 catch
                 {
@@ -592,6 +614,12 @@ namespace OpenHood.Compat
             Removal removal;
             lock (removals)
                 return removals.TryGetValue(Thread.CurrentThread, out removal) ? removal : null;
+        }
+
+        private static bool IsRemovalReset(Exception error)
+        {
+            var removal = CurrentRemoval();
+            return removal != null && ReferenceEquals(error, removal.Reset);
         }
 
         internal static bool RetireRemoved(ulong id, Thread worker)
@@ -854,33 +882,74 @@ namespace OpenHood.Compat
             return true;
         }
 
-        // All executable ITask instances can be removed during a sleep.
-        // Only ScriptExecuteType.Task starts a new call after a normal return.
-        private sealed class LegacyTask
+        // Runs an object's script. The original leaves an object of the modes
+        // Threaded and Task in the table that it walks, whether Simulate
+        // returned, was reset or threw. An object without a stack starts anew
+        // when its turn comes: Task on the next pass, Threaded on the next tick.
+        private class Script
         {
+            internal const int Threaded = 3;
+            internal const int Task = 4;
+
+            internal object Owner;
             internal Action Simulate;
-            internal Action Stop;
-            internal IDisposable Target;
-            internal Thread Worker;
-            internal bool Repeat;
+            internal int Execution;
             internal volatile bool InCall;
-            internal bool Removing;
 
             internal void Run()
             {
+                RunFrom(Simulate);
+            }
+
+            // A restored stack is the first call, and only once.
+            internal void RunFrom(Action call)
+            {
                 while (true)
                 {
+                    string end = "returned";
                     InCall = true;
-                    try { Simulate(); }
+                    try { call(); }
+                    catch (Exception error)
+                    {
+                        if (Execution < Threaded || error is TaskCancelled || IsRemovalReset(error))
+                            throw;
+                        ReportFailure(CurrentTask(), error);
+                        end = "failed with " + error.GetBaseException().GetType().FullName;
+                    }
                     finally { InCall = false; }
-                    if (!Repeat)
+                    if (Execution < Threaded || !WaitForTurn())
                         return;
-                    int result = Native.YieldPass();
-                    if (result == 0)
-                        return;
-                    RequireSuccess(result, "yield to next pass");
+                    // Standalone Task objects are polls that return every time.
+                    if (Execution == Threaded || end != "returned")
+                        ScriptRestarts.Record(Owner, CurrentTask(), Now(), end);
+                    call = Simulate;
                 }
             }
+
+            // False when the object was removed in the meantime.
+            private bool WaitForTurn()
+            {
+                long next = Now() + 1;
+                while (true)
+                {
+                    int result = Execution == Task ? Native.YieldPass() : Native.Sleep(1);
+                    if (result == 0)
+                        return false;
+                    RequireSuccess(result, "wait for the next start");
+                    // An explicit wake does not bring the next start forward.
+                    if (Execution == Task || Now() >= next)
+                        return true;
+                }
+            }
+        }
+
+        // All executable ITask instances can be removed during a sleep.
+        private sealed class LegacyTask : Script
+        {
+            internal Action Stop;
+            internal IDisposable Target;
+            internal Thread Worker;
+            internal bool Removing;
         }
 
         private static IntPtr FindLegacy(ulong id)
@@ -912,7 +981,7 @@ namespace OpenHood.Compat
                         return 0;
                     if (!task.Removing)
                     {
-                        (task.Repeat ? pendingIdleRemovals : pendingRemovals).Enqueue(id);
+                        (task.Execution == Script.Task ? pendingIdleRemovals : pendingRemovals).Enqueue(id);
                         task.Removing = true;
                     }
                     return 1;
@@ -983,10 +1052,9 @@ namespace OpenHood.Compat
                     int execution = Convert.ToInt32(contract.GetProperty("ExecuteType").GetValue(task, null));
                     if (execution < 1 || execution > 4)
                         throw new InvalidOperationException("Invalid ITask execution mode.");
-                    var legacyTask = new LegacyTask { Target = (IDisposable)task };
+                    var legacyTask = new LegacyTask { Owner = task, Execution = execution, Target = (IDisposable)task };
                     if (execution != 1)
                     {
-                        legacyTask.Repeat = execution == 4;
                         legacyTask.Simulate = (Action)Delegate.CreateDelegate(typeof(Action), task, simulate);
                         legacyTask.Stop = (Action)Delegate.CreateDelegate(typeof(Action), task,
                             contract.GetMethod("Stop", Type.EmptyTypes));
@@ -1045,8 +1113,7 @@ namespace OpenHood.Compat
             {
                 // Only the exact exception supplied to the interpreter for
                 // this removal may escape the root without a script failure.
-                var removal = CurrentRemoval();
-                if (removal == null || !ReferenceEquals(error, removal.Reset))
+                if (!IsRemovalReset(error))
                     ReportFailure(id, error);
             }
             finally
