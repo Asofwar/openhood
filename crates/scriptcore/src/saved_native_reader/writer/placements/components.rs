@@ -1,10 +1,13 @@
 //! Re-encode live placement fields, carrying forward unmodified component
 //! data. Moving a placement between managers also moves its local key references.
 use super::{Id, Keys, Ordinals, Reader, SourceRow, Writer, SCRIPT};
-use crate::saved_native_reader::footprints::ObjectFootprint;
+use crate::saved_native_reader::{footprints::ObjectFootprint, map_tag, INITIAL_MODEL_BOUNDS};
 use anyhow::{ensure, Context, Result};
 use oh_dbpf::Tgi;
-use oh_formats::{lot::SACS_COMPONENT, types};
+use oh_formats::{
+    lot::{ModelBounds, SACS_COMPONENT},
+    types,
+};
 use oh_world::native_objects::{appearance::Appearance, NativeObjectState};
 use std::collections::BTreeMap;
 
@@ -213,16 +216,44 @@ fn drivers(reader: &Reader, writer: &mut Writer, id: u64, old: &[u8]) -> Result<
     Ok(out)
 }
 
+/// The state byte and the box a placement stores for a Model component.
+fn model_box(obj: &NativeObjectState, look: Appearance) -> Vec<u8> {
+    let bounds = look.saved_model_bounds.unwrap_or_else(|| {
+        // Saved Sims have no model key and the initial box.
+        let visual = obj.visual.filter(|_| !obj.spatial.sim);
+        match map_tag::model_bounds(look.bounds_source.or(visual)) {
+            Ok(corners) => ModelBounds {
+                proxy_state: 0,
+                corners,
+            },
+            // The state makes the scene entry read the unreadable box again.
+            Err(_) => ModelBounds {
+                proxy_state: u8::MAX,
+                corners: INITIAL_MODEL_BOUNDS,
+            },
+        }
+    });
+    let mut data = vec![bounds.proxy_state];
+    data.extend(
+        bounds
+            .corners
+            .as_flattened()
+            .iter()
+            .flat_map(|value| value.to_le_bytes()),
+    );
+    data
+}
+
 fn model(
     reader: &Reader,
-    id: u64,
+    obj: &NativeObjectState,
     keys: &mut Keys,
     version: u16,
     look: Appearance,
 ) -> Result<Vec<u8>> {
     let extra = reader
         .components
-        .get(&id)
+        .get(&obj.guid)
         .and_then(|p| p.transfer.as_deref());
     let mut data = keys.index(look.model_source)?.to_le_bytes().to_vec();
     for key in extra.map_or([None, None], |x| x.auxiliary) {
@@ -261,18 +292,7 @@ fn model(
     }
     data.extend(extra.map_or(0, |e| e.model_flags).to_le_bytes());
     data.extend(look.material.unwrap_or_default().to_le_bytes());
-    if let Some(bounds) = look.saved_model_bounds {
-        data.push(bounds.proxy_state);
-        data.extend(
-            bounds
-                .corners
-                .into_iter()
-                .flatten()
-                .flat_map(f32::to_le_bytes),
-        );
-    } else {
-        data.extend([0; 25]);
-    }
+    data.extend(model_box(obj, look));
     data.resize(data.len() + if version == 14 { 3 } else { 4 }, 0);
     Ok(data)
 }
@@ -387,7 +407,7 @@ pub(super) fn encode(
                 {
                     let mut updated = model(
                         reader,
-                        id,
+                        obj,
                         keys,
                         version,
                         look.context("missing model state")?,
@@ -412,6 +432,10 @@ pub(super) fn encode(
                                 .checked_sub(if version == 14 { 32 } else { 33 })
                                 .context("truncated model")?;
                             bytes[at..at + 4].copy_from_slice(&material.to_le_bytes());
+                            // Without a source the stored box is still the current one.
+                            if look.bounds_source.is_some() {
+                                bytes[at + 4..at + 29].copy_from_slice(&model_box(obj, look));
+                            }
                         }
                     }
                 }
@@ -527,6 +551,131 @@ mod tests {
         );
         reader::forget_sim_flags(BOAT);
         assert_eq!(super::created_steering(BOAT, 1, 6).unwrap()[8..12], [0; 4]);
+    }
+
+    /// A placement stores the box the Model component holds now.
+    #[test]
+    fn a_model_is_written_with_the_box_of_its_current_model() -> anyhow::Result<()> {
+        use oh_formats::{lot, types};
+        use oh_world::native_objects::{appearance::Appearance, *};
+        let _world = reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = |type_id, instance| oh_dbpf::Tgi {
+            type_id,
+            group: 0,
+            instance,
+        };
+        let catalog = key(types::VPXY, 0x73_0002);
+        let other = key(types::VPXY, 0x73_0003);
+        let boxes = [
+            [[-1., 0., -2.], [1., 3., 2.]],
+            [[-4., 0., -5.], [4., 6., 5.]],
+        ];
+        reader::sight::bridge::remember_bounds(catalog, boxes[0]);
+        reader::sight::bridge::remember_bounds(other, boxes[1]);
+        let saved = lot::ModelBounds {
+            proxy_state: 7,
+            corners: [[-9.; 3], [9.; 3]],
+        };
+        const NEW: u64 = 1;
+        const NAMED: u64 = 2;
+        const KEPT: u64 = 3;
+        const CHANGED: u64 = 4;
+        const SIM: u64 = 5;
+        let ids = [NEW, NAMED, KEPT, CHANGED, SIM];
+        let mut world = NativeObjects::from_saved(ids.map(|guid| NativeObjectState {
+            guid,
+            group: 1,
+            group_origin: [0.; 3],
+            group_heading: 0.,
+            destination_frame: None,
+            spatial: NativeSpatialComponents {
+                model: true,
+                sim: guid == SIM,
+                ..Default::default()
+            },
+            lighting_dimmer: None,
+            sacs: false,
+            audio: false,
+            catalog: None,
+            preset: None,
+            visual: Some(catalog),
+            slot_resource: None,
+            managed_record: None,
+            transform: None,
+            location: None,
+        }))?;
+        for guid in ids {
+            world.restore_appearance(
+                guid,
+                Appearance {
+                    bounds_source: matches!(guid, NAMED | CHANGED).then_some(other),
+                    saved_model_bounds: (guid == KEPT).then_some(saved),
+                    ..Appearance::from_saved(Some(0), None)
+                },
+            );
+        }
+        let _mounted = reader::SavedNativeReader::mount(
+            world,
+            [],
+            vec![],
+            1,
+            vec![],
+            Default::default(),
+            None,
+        )?;
+        let readers = reader::READERS.lock().unwrap();
+        let reader = readers.active.as_ref().unwrap();
+        let versions = [(super::MODEL, 16), (super::SIM, 1)].into();
+        // Material, state, corners, then four trailing bytes.
+        let tail = |state: u8, corners: [[f32; 3]; 2]| {
+            let mut bytes = vec![0; 4];
+            bytes.push(state);
+            bytes.extend(corners.as_flattened().iter().flat_map(|v| v.to_le_bytes()));
+            bytes.extend([0; 4]);
+            bytes
+        };
+        for (guid, expected) in [
+            (NEW, tail(0, boxes[0])),
+            (NAMED, tail(0, boxes[1])),
+            (KEPT, tail(7, saved.corners)),
+            (CHANGED, tail(0, boxes[1])),
+            (SIM, tail(0, reader::INITIAL_MODEL_BOUNDS)),
+        ] {
+            let mut keys = super::super::Keys::new(
+                &[],
+                lot::KeyTable {
+                    keys: Default::default(),
+                    tail: &[],
+                },
+            );
+            // Three keys, no presets, no design and no flags before the tail.
+            let original = matches!(guid, KEPT | CHANGED).then(|| super::SourceRow {
+                keys: keys.input.clone(),
+                parts: vec![(super::MODEL, [vec![0; 16], tail(7, saved.corners)].concat())],
+                script: None,
+                sequence: 0,
+            });
+            let object = reader
+                .world
+                .get(reader.world.handle_for_guid(guid).unwrap())
+                .unwrap();
+            let parts = super::encode(
+                reader,
+                &mut super::Writer::default(),
+                object,
+                original,
+                &mut keys,
+                &versions,
+            )?;
+            let (_, model) = parts
+                .iter()
+                .find(|(kind, _)| *kind == super::MODEL)
+                .unwrap();
+            assert_eq!(model[model.len() - 33..], expected, "object {guid}");
+        }
+        Ok(())
     }
 
     #[test]
