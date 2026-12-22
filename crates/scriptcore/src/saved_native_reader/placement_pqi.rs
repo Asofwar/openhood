@@ -102,7 +102,7 @@ fn refusal(
         .filter(|_| object.location.is_some())
     {
         let point = lot.local(pose.position);
-        let level = lot.nearest_level(point, false)?;
+        let level = lot.floor_level(point)?;
         let (frame, _) =
             crate::save_handles::lot_frame(package, lot.id).map_err(|_| Unsupported)?;
         let query = PlacementTest {

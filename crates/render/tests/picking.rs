@@ -53,14 +53,17 @@ fn camera_ray_respects_cutouts_ranges_depth_and_current_instance_stream() -> any
         InstanceBatch {
             mesh: &opaque,
             instances: 0..1,
+            opacity: 1.,
         },
         InstanceBatch {
             mesh: &cutout,
             instances: 1..2,
+            opacity: 1.,
         },
         InstanceBatch {
             mesh: &opaque,
             instances: 2..3,
+            opacity: 1.,
         },
     ];
     let mut stream = InstanceBuffer::new(&device, 3)?;

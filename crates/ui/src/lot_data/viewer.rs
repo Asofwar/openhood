@@ -548,8 +548,9 @@ pub fn open_lot_with_edits(
 }
 
 /// Threads that compose the textures of one lot, first of its walls and floors
-/// and then of its objects, which is most of the wait for it. All but one yield to
-/// the simulation and the frames. The result does not depend on the number.
+/// and then of its objects, which is most of the wait for it. Of the
+/// threads of all lots only one at a time does not yield to the simulation and the
+/// frames. The result does not depend on the number.
 fn texture_threads() -> usize {
     threads_on(std::thread::available_parallelism().map_or(1, usize::from))
 }
@@ -591,6 +592,7 @@ pub fn open_lot_until(
     let mut installed_parts = None;
     let mut world_source = None;
     let mut base_world_index = None;
+    let mut fading = Ok(objects::TreeFading::default());
     let installed_world = preset.strip_prefix("world:");
     let title = if is_demo {
         scene.replace(demo::courtyard())?;
@@ -605,6 +607,7 @@ pub fn open_lot_until(
             .filter(|root| !root.is_empty())
             .map(PathBuf::from);
         if let Some(root) = game_dir.or(configured_root.as_deref()) {
+            fading = objects::TreeFading::read(root);
             match GameInstall::discover_with_user_content(root, user_dir) {
                 Ok(install) => mounts.extend_from_slice(install.sources()),
                 Err(error) => issues.push(format!("World lot asset sources: {error:#}")),
@@ -665,6 +668,13 @@ pub fn open_lot_until(
         preview,
         stop,
     )?;
+    match fading {
+        Ok(fading) => {
+            let quality = TerrainLod::from_user_dir().tree_quality();
+            lot.objects.set_tree_fading(fading.with_quality(quality));
+        }
+        Err(error) => issues.push(format!("Tree fading near the camera: {error:#}")),
+    }
     lot.structure_issues.extend(issues);
     Ok(lot)
 }
@@ -4175,6 +4185,93 @@ mod camera_tests {
         let camera = |height| CameraView::look_at([12., height, 8.], target, 1.0, [0.08, 1_000.]);
         assert_eq!(selection.near_chunks(&camera(554.)?), 0b11);
         assert_eq!(selection.near_chunks(&camera(575.)?), 0);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the installed game, Aurora save, and a wgpu adapter"]
+    fn a_saved_tree_leaves_the_view_of_a_close_camera() -> Result<()> {
+        use anyhow::Context;
+        use glam::Vec3;
+        use oh_formats::speedtree::PlantType;
+        use oh_render::preview::{CascadeSettings, SceneLight, SceneRenderer};
+        use std::path::Path;
+
+        let package =
+            std::env::var("OPENHOOD_SAVED_LOT_NHD").context("set OPENHOOD_SAVED_LOT_NHD")?;
+        let game = std::env::var_os("OPENHOOD_GAME_DIR").context("set OPENHOOD_GAME_DIR")?;
+        let spec = format!("world:{package}#D063545B:00000000:AE66005049690AF0");
+        let gpu = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(gpu.request_adapter(&Default::default()))?;
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                required_features: adapter.features() & wgpu::Features::TEXTURE_COMPRESSION_BC,
+                ..Default::default()
+            }))?;
+        let preview = PreviewRenderer::new(&device, &queue);
+        let renderer = SceneRenderer::new(&device, &preview, CascadeSettings::default())?;
+        let target = RenderTarget::new(&device, [960, 540]);
+        let mut lot = open_lot_with_install(
+            &spec,
+            &[],
+            (Some(Path::new(&game)), None),
+            0,
+            256 << 20,
+            (&device, &queue),
+            &preview,
+        )?;
+        let options = LotFrameOptions {
+            view: BuildingView::Exterior,
+            roofs: RoofVisibility::ExteriorOnly,
+            light: SceneLight::default(),
+        };
+        let deadline = Instant::now() + Duration::from_secs(300);
+        let settle = |lot: &mut OpenLot, eye: Vec3, at: Vec3| {
+            let camera = CameraView::look_at(eye.to_array(), at.to_array(), 16. / 9., [0.1, 300.])?;
+            loop {
+                let (status, _) = lot.draw(
+                    (&device, &queue),
+                    &preview,
+                    &renderer,
+                    &target,
+                    &camera,
+                    &options,
+                )?;
+                device.poll(wgpu::PollType::wait_indefinitely())?;
+                if status.loading == 0
+                    && status.pending_resources == 0
+                    && status
+                        .next_animation_frame
+                        .is_none_or(|next| next > Duration::from_millis(16))
+                {
+                    return anyhow::Ok(());
+                }
+                ensure!(Instant::now() < deadline, "the lot did not settle");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let start = Vec3::from_array(lot.start.view(target.size)?.eye());
+        settle(&mut lot, start, Vec3::ZERO)?;
+        let trees = lot.objects.trees();
+        let (id, position, width) = trees
+            .iter()
+            .filter(|tree| tree.1 == PlantType::Large)
+            .map(|&(id, _, position, width)| (id, position, width))
+            .max_by(|a, b| a.2.total_cmp(&b.2))
+            .context("no large tree on the lot")?;
+        println!("{} fading trees, widest {width:.2} m", trees.len());
+        let look = position + Vec3::Y * 2.;
+        let mut opacity_at = |distance: f32| -> Result<f32> {
+            let eye = position + Vec3::new(0., 2., distance);
+            settle(&mut lot, eye, look)?;
+            Ok(lot.objects.tree_opacity(id))
+        };
+        let cushion = width * 0.6;
+        assert_eq!(opacity_at(cushion + 11.)?, 1.);
+        let near = opacity_at(cushion + 9.)?;
+        assert!((near - 0.9).abs() < 0.01, "{near}");
+        assert_eq!(opacity_at(cushion + 7.)?, 0.);
+        assert_eq!(opacity_at(cushion + 11.)?, 1.);
         Ok(())
     }
 }

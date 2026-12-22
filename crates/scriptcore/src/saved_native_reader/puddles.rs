@@ -50,21 +50,25 @@ fn wetness() -> f32 {
 /// Only the rain feature has a world-position implementation. Its quarter
 /// comes from the position, independently of the supplied coverage mask.
 pub(crate) fn world_feature(position: [f32; 3], flags: i32, _mask: u16) -> i8 {
-    if flags != 4 || crate::resources::installed_product_flags() & 0x8000 == 0 {
+    if flags != 4 {
         return 0;
+    }
+    lies_at(position).map(i8::from).unwrap_or_else(|_| {
+        super::record_unimplemented("World_HasFloorFeaturesWorldPosImpl");
+        0
+    })
+}
+
+/// Whether rain has left a puddle at a world point, on a lot or not.
+pub(super) fn lies_at(position: [f32; 3]) -> Result<bool, Unsupported> {
+    if crate::resources::installed_product_flags() & 0x8000 == 0 {
+        return Ok(false);
     }
     let wet = wetness();
     if !reaches_threshold(255., wet) {
-        return 0;
+        return Ok(false);
     }
-    noise()
-        .ok_or(Unsupported)
-        .and_then(|noise| rain_at(position, noise, wet))
-        .map(i8::from)
-        .unwrap_or_else(|_| {
-            super::record_unimplemented("World_HasFloorFeaturesWorldPosImpl");
-            0
-        })
+    rain_at(position, noise().ok_or(Unsupported)?, wet)
 }
 
 pub(super) fn rain_at(position: [f32; 3], noise: &Noise, wet: f32) -> Result<bool, Unsupported> {

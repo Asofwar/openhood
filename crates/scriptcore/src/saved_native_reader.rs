@@ -244,6 +244,9 @@ pub(crate) struct Reader {
     /// What clips asked for in vain, by name and check, each reported once.
     #[cfg(native_stubs)]
     clip_failures: HashSet<(String, String)>,
+    /// How often clips asked for names the audio tables do not have.
+    #[cfg(native_stubs)]
+    unresolved_clip_sounds: HashMap<String, u32>,
     /// Effects that end with their clips.
     #[cfg(native_stubs)]
     clip_effects: Vec<sacs::ClipEffect>,
@@ -353,6 +356,8 @@ pub(crate) struct Reader {
     floor_features: HashMap<u64, rooms::features::Grid>,
     #[cfg(native_stubs)]
     terrain_surfaces: rooms::terrain_surface::Cache,
+    #[cfg(native_stubs)]
+    rugs: footsteps::Rugs,
     #[cfg(any(native_stubs, test))]
     dynamic: HashMap<u64, DynamicObject>,
     /// Native objects that remain alive after losing their script binding.
@@ -475,6 +480,8 @@ pub(super) use created_sim::{stage_sim, CreatedSim};
 pub(crate) mod display_level;
 #[cfg(native_stubs)]
 pub(crate) mod footprints;
+#[cfg(native_stubs)]
+pub(crate) mod footsteps;
 #[cfg(any(native_stubs, test))]
 mod line_of_sight;
 pub(crate) mod location_events;
@@ -852,6 +859,8 @@ impl SavedNativeReader {
             #[cfg(native_stubs)]
             clip_effects: Vec::new(),
             #[cfg(native_stubs)]
+            unresolved_clip_sounds: HashMap::new(),
+            #[cfg(native_stubs)]
             clip_sounds: HashMap::new(),
             #[cfg(native_stubs)]
             created_sounds: HashMap::new(),
@@ -944,6 +953,8 @@ impl SavedNativeReader {
             floor_features: HashMap::new(),
             #[cfg(native_stubs)]
             terrain_surfaces: Default::default(),
+            #[cfg(native_stubs)]
+            rugs: Default::default(),
             #[cfg(any(native_stubs, test))]
             dynamic: HashMap::new(),
             #[cfg(native_stubs)]
@@ -4255,15 +4266,22 @@ pub(crate) fn remove_object_from_manager(guid: u64) {
     // Both global and lot managers send the footprint exit (0x0A) before
     // scene exit (0x0C). A global object can still own shapes on a lot.
     let manager = manager_of_object(reader, guid);
+    let sends_exit = manager.is_some_and(|id| {
+        id != 0 && (id == reader.global_object_group || reader.lot_ids.contains(&id))
+    });
     let created = motion::builds_shape(reader, guid);
-    if let Some(routing) = reader
-        .routing
-        .as_mut()
-        .filter(|routing| !created && routing.has_owner(guid))
-    {
-        let sends_exit = manager.is_some_and(|id| {
-            id != 0 && (id == reader.global_object_group || reader.lot_ids.contains(&id))
-        });
+    let dynamic = reader.dynamic.contains_key(&guid);
+    if sends_exit && (created || dynamic) {
+        // The lot that the object leaves takes its portals out.
+        drop_portals(reader, guid);
+    }
+    if let Some(routing) = reader.routing.as_mut().filter(|routing| {
+        if created {
+            !dynamic && routing.has_transition(guid)
+        } else {
+            routing.has_owner(guid)
+        }
+    }) {
         if !sends_exit || !routing.remove_owner_shapes(guid) {
             let count = reader
                 .unimplemented
@@ -4457,6 +4475,21 @@ fn is_new_clip_failure(reader: &mut Reader, check: &str, name: &str) -> bool {
     reader.clip_failures.insert(failure)
 }
 
+/// Counts a clip's name that the audio tables do not have. The original
+/// plays nothing then, so this is no failure. The log has the first time and
+/// each further power of ten.
+#[cfg(native_stubs)]
+fn count_unresolved_clip_sound(reader: &mut Reader, name: &str) {
+    let count = reader
+        .unresolved_clip_sounds
+        .entry(name.to_owned())
+        .or_default();
+    *count = count.saturating_add(1);
+    if *count == 10_u32.pow(count.ilog10()) {
+        eprintln!("CLIP_SOUND_UNRESOLVED name={name:?} count={count}");
+    }
+}
+
 /// Reports a sound of a clip that failed after its start.
 #[cfg(native_stubs)]
 fn report_clip_sound(reader: &mut Reader, clip: Tgi, check: &str, name: &str, detail: &str) {
@@ -4607,7 +4640,7 @@ fn submit_object_sound(
     let speed = crate::game_time::level();
     // Name modifiers can reenter ScriptCore. Recheck the world and the
     // component after invoking the managed callback without the reader lock.
-    let (modified, sim_voice) = crate::sound_modifiers::apply(owner, name, |key| pair.suffix(key));
+    let (modified, sim_voice) = crate::sound_modifiers::apply(owner, name, |key| pair.word(key));
     let name = modified.as_str();
     let event = || format!(" event={name:?}");
     let Ok(mut readers) = READERS.lock() else {
@@ -4670,6 +4703,11 @@ fn submit_object_sound(
         }
     };
     advance_sound_clock(reader);
+    let unknown = matches!(source, crate::object_audio::Source::Unplayable);
+    // A modifier may silence a sound by an empty name.
+    if clip.is_some() && unknown && !name.is_empty() {
+        count_unresolved_clip_sound(reader, name);
+    }
     match source {
         crate::object_audio::Source::Deleted
         | crate::object_audio::Source::QualityRejected
@@ -5493,29 +5531,36 @@ pub(crate) fn remove_portals(guid: u64) -> i8 {
     let Some(reader) = readers.active.as_mut() else {
         return 0;
     };
-    let Some(object) = reader
-        .world
-        .handle_for_guid(guid)
-        .and_then(|handle| reader.world.get(handle))
-    else {
+    if reader.world.handle_for_guid(guid).is_none() {
         return 0;
+    }
+    if reader.routing.is_none() {
+        *reader
+            .unimplemented
+            .entry("RouteManager_RemovePortals")
+            .or_default() += 1;
+        return 0;
+    }
+    i8::from(drop_portals(reader, guid))
+}
+
+/// Takes all portals of the object out of the lot where it stands.
+#[cfg(native_stubs)]
+fn drop_portals(reader: &mut Reader, guid: u64) -> bool {
+    let object = reader.world.handle_for_guid(guid);
+    let Some(object) = object.and_then(|handle| reader.world.get(handle)) else {
+        return false;
     };
     let lot = reader
         .locations
         .get(&guid)
         .map_or(object.group, |location| location.lot);
-    if let Some(routing) = reader.routing.as_mut() {
-        let removed = routing.remove_portals(lot, guid);
-        if removed {
-            reader.portal_edits.remove(lot, guid);
-        }
-        return i8::from(removed);
+    let routing = reader.routing.as_mut();
+    let removed = routing.is_some_and(|routing| routing.remove_portals(lot, guid));
+    if removed {
+        reader.portal_edits.remove(lot, guid);
     }
-    *reader
-        .unimplemented
-        .entry("RouteManager_RemovePortals")
-        .or_default() += 1;
-    0
+    removed
 }
 
 /// `RouteManager_SetOceanPortalOwner` stores the GUID in the world route
@@ -6139,11 +6184,11 @@ pub(crate) fn change_dynamic_footprint(
     let object = object.and_then(|handle| reader.world.get(handle));
     let parent = object.and_then(|object| object.transform?.parent);
     let lot = on_lot(owner).or_else(|| on_lot(parent?.guid));
-    // Only the placement test of the owner reads the level so far.
-    let places = matches!(kind, DynamicFootprintKind::Discourage { placement, .. } if placement);
-    let level_offset = places
-        .then(|| contour_level(lot, object?.location?, *vertices.first()?))
-        .flatten();
+    let own = object.and_then(|object| object.location);
+    let first = vertices.first().copied();
+    let level_offset = own
+        .zip(first)
+        .and_then(|(own, first)| contour_level(reader, lot, own, first));
     (lot.is_some() || allow_world)
         && reader
             .world
@@ -6151,15 +6196,21 @@ pub(crate) fn change_dynamic_footprint(
 }
 
 /// Levels from an owner up to its contour: the original takes the level of
-/// the first vertex on the owner's lot, and 0 outside every lot.
+/// the first vertex on the owner's lot, also when that vertex lies beside the
+/// lot, and 0 for an owner outside every lot.
 #[cfg(native_stubs)]
-fn contour_level(lot: Option<u64>, own: NativeLocation, first: [f32; 3]) -> Option<i8> {
+fn contour_level(
+    reader: &Reader,
+    lot: Option<u64>,
+    own: NativeLocation,
+    first: [f32; 3],
+) -> Option<i8> {
     let Some(lot) = lot else {
         return Some(0);
     };
     let package = crate::save_resource_scope::active_package().ok()??;
     let view = crate::route_search::world_lot::LotView::read(&package, lot)?;
-    let found = view.nearest_level(view.local(first), false).ok()?;
+    let found = lot_queries::nearest_level(reader, &package, &view, first).ok()?;
     let own = if own.level == i32::MAX { 0 } else { own.level };
     Some(found.wrapping_sub(own) as i8)
 }
@@ -7062,6 +7113,10 @@ fn range_query_candidates(
     radius: f32,
     kind: QueryKind,
 ) -> Option<QueryCandidates> {
+    let entry = match kind {
+        QueryKind::Collect => "Query_GetObjectsInRange",
+        QueryKind::Count => "Query_CountObjectsInRange",
+    };
     if radius < 0.0 {
         return None;
     }
@@ -7074,10 +7129,6 @@ fn range_query_candidates(
         || center.into_iter().any(f32::is_nan)
         || (infinite && !(radius * radius).is_finite())
     {
-        let entry = match kind {
-            QueryKind::Collect => "Query_GetObjectsInRange",
-            QueryKind::Count => "Query_CountObjectsInRange",
-        };
         // How the index walks such a query circle is not known yet.
         if std::env::var_os("OPENHOOD_QUERY_TRACE").is_some() {
             eprintln!(
@@ -7095,7 +7146,9 @@ fn range_query_candidates(
                 let mut reference = candidates.clone();
                 range_candidates_reference(reader, center, radius, &mut reference);
                 range_candidates_cached(reader, center, radius, candidates);
-                check_cached("range query", candidates, reference);
+                check_cached(candidates, reference, || {
+                    format!("{entry} center={center:?} radius={radius}")
+                });
             }
         }
         if std::env::var_os("OPENHOOD_QUERY_TRACE").is_some() {
@@ -7239,18 +7292,42 @@ fn query_cache_mode() -> QueryCacheMode {
 }
 
 /// Keeps the reference answer when the cached one differs, and says so.
+/// `call` names the query and its place.
 #[cfg(native_stubs)]
-fn check_cached(what: &str, cached: &mut QueryCandidates, reference: QueryCandidates) {
-    if cached.confirmed != reference.confirmed || cached.uncertain != reference.uncertain {
-        eprintln!(
-            "query cache mismatch in {what}: cached {} confirmed / {} uncertain, reference {} / {}",
-            cached.confirmed.len(),
-            cached.uncertain.len(),
-            reference.confirmed.len(),
-            reference.uncertain.len(),
-        );
+fn check_cached(
+    cached: &mut QueryCandidates,
+    reference: QueryCandidates,
+    call: impl FnOnce() -> String,
+) {
+    if let Some(difference) = cache_difference(cached, &reference) {
+        eprintln!("query cache mismatch in {}: {difference}", call());
         *cached = reference;
     }
+}
+
+/// The first object that differs between two answers, and their sizes.
+#[cfg(native_stubs)]
+fn cache_difference(cached: &QueryCandidates, reference: &QueryCandidates) -> Option<String> {
+    let lists = [
+        ("confirmed", &cached.confirmed, &reference.confirmed),
+        ("uncertain", &cached.uncertain, &reference.uncertain),
+    ];
+    let (list, at, [kept, fresh]) = lists.into_iter().find_map(|(name, kept, fresh)| {
+        (0..kept.len().max(fresh.len()))
+            .map(|at| (name, at, [kept.get(at), fresh.get(at)]))
+            .find(|(_, _, [kept, fresh])| kept != fresh)
+    })?;
+    let object =
+        |guid: Option<&u64>| guid.map_or_else(|| "none".to_owned(), |guid| format!("{guid:016X}"));
+    Some(format!(
+        "first={list}[{at}] cached={} reference={}, cached {} confirmed / {} uncertain, reference {} / {}",
+        object(kept),
+        object(fresh),
+        cached.confirmed.len(),
+        cached.uncertain.len(),
+        reference.confirmed.len(),
+        reference.uncertain.len(),
+    ))
 }
 
 /// Derived query data of the active reader, valid for one pair of world

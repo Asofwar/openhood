@@ -82,6 +82,10 @@ pub(crate) enum ObjectFootprint {
 /// queried, including after the footprint is registered again.
 pub(super) fn bind_lock(reader: &mut super::Reader, guid: u64, created: bool) -> bool {
     let dynamic = reader.dynamic.get(&guid);
+    // The same holds for a saved object whose shape is built in play.
+    if dynamic.is_none() && super::motion::builds_shape(reader, guid) {
+        return true;
+    }
     let Some(routing) = reader.routing.as_mut() else {
         return dynamic.is_some();
     };
@@ -471,6 +475,7 @@ fn with_loaded<R>(
     guid: u64,
     apply: impl FnOnce(&mut FootprintState, ShapeContext<'_>) -> Option<R>,
 ) -> Option<R> {
+    let created = reader.dynamic.contains_key(&guid) || super::motion::builds_shape(reader, guid);
     let ObjectFootprint::Loaded(state) = reader.footprints.get_mut(&guid)? else {
         return None;
     };
@@ -491,7 +496,7 @@ fn with_loaded<R>(
             routing: reader.routing.as_mut(),
             pose: reader.world.transform_pose(guid),
             shape_pose: reader.shape_poses.get_mut(&guid),
-            created: reader.dynamic.contains_key(&guid),
+            created,
             revision: &mut reader.query_revision,
             changes: &mut reader.query_changes,
         },
@@ -663,7 +668,8 @@ pub(super) struct ShapeContext<'a> {
     pub(super) pose: Option<NativeWorldPose>,
     /// Where its saved shapes were built and stand, when the owner has moved.
     pub(super) shape_pose: Option<&'a mut super::motion::ShapePose>,
-    /// [`super::motion::recarry`] builds the shape of a created object anew.
+    /// [`super::motion::recarry`] builds the shape anew, as
+    /// [`super::motion::builds_shape`] tells.
     pub(super) created: bool,
     /// Changed flags invalidate answers that read them.
     pub(super) revision: &'a mut u64,

@@ -4306,7 +4306,10 @@ mod tests {
 
     /// The way back from an off-screen place on a road leads through the doors
     /// of a lot whose scripts want to be asked about them. A script that opens
-    /// every door leaves the answer as it is without questions.
+    /// every door leaves the answer as it is without questions. No point is
+    /// known in this save where the doors are asked about and a place is found:
+    /// `a_door_that_the_script_locks_ends_the_only_plan` covers what an answer
+    /// changes.
     #[test]
     #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE"]
     fn a_way_back_from_the_road_asks_about_the_doors() -> Result<()> {
@@ -4316,11 +4319,16 @@ mod tests {
         let at = [1022.23553, 11.035907, 1555.9294];
         let (quiet, asked) = offscreen_road::lane_place(at, 60.0, 2);
         assert!(quiet.is_some() && asked.is_empty());
+        // The plans from here find a place and meet no door.
+        let open = [998.23553, 11.035907, 1531.9294];
+        let place = offscreen_road::lane_place(open, 60.0, 2);
+        assert!(matches!(place, (Some(Some(_)), _)));
         shore_places::ask_scripts_everywhere();
         // The outer `None` is a refused search, the inner one finds no place.
         let (found, asked) = offscreen_road::lane_place(at, 60.0, 2);
         assert_eq!(found.context("refused")?, quiet.context("refused")?);
         assert!(!asked.is_empty());
+        assert_eq!(offscreen_road::lane_place(open, 60.0, 2), place);
         Ok(())
     }
 

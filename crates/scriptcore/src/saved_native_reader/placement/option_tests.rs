@@ -406,6 +406,171 @@ fn a_lifted_sim_counts_on_the_floor_under_it() {
     }
 }
 
+/// Beside the lot the floors lie three metres apart from the world terrain,
+/// here at 1 m, whatever the height of the lot.
+#[test]
+fn the_terrain_beside_the_lot_gives_a_sim_its_level() {
+    crate::script_events::oh_world_intersection_enable_v1(Some(overlap_answer));
+    for (y, readable, touched) in [
+        (8., true, Some(true)),
+        (5., true, Some(false)),
+        (8., false, None),
+    ] {
+        let scene = Scene {
+            sim: [3.5, y, 4.1],
+            replaced: upper_storey(),
+            ..Scene::default()
+        };
+        with_lot_scene(FRAME, false, &scene, |_| {
+            let jig = jig(FREE_MODEL);
+            if !readable {
+                let mut readers = READERS.lock().unwrap();
+                let routing = readers.active.as_mut().unwrap().routing.as_mut().unwrap();
+                routing.terrain = crate::route_search::height::terrain::Terrain::unreadable();
+            }
+            // The floor of the area is as high as the Sim's feet.
+            let refused = pose_answer(jig, 0, [3.5, y, 3.5]).1;
+            let asked = std::mem::take(&mut OVERLAP_ANSWER.lock().unwrap().1);
+            let sims = asked.iter().any(|&(_, other, _)| other == 7);
+            assert_eq!(sims, touched == Some(true), "{y}");
+            assert_eq!(
+                unsupported_pqi().is_none(),
+                touched.is_some(),
+                "{refused:?}"
+            );
+        });
+    }
+}
+
+/// A body without a known shape matters only where the largest one reaches.
+#[test]
+fn a_sim_of_unknown_shape_leaves_distant_areas_answered() {
+    for (x, known) in [(5.9, true), (3., false)] {
+        let scene = Scene {
+            sim: [x, 5., 2.5],
+            ..Scene::default()
+        };
+        with_lot_scene(FRAME, false, &scene, |_| {
+            let jig = jig(FREE_MODEL);
+            let mut readers = READERS.lock().unwrap();
+            let shapes = &mut readers.active.as_mut().unwrap().spatial_shapes;
+            assert!(shapes.remove(&7).is_some());
+            drop(readers);
+            pose_answer(jig, 0, FREE_SPOT);
+            assert_eq!(unsupported_pqi().is_none(), known, "{x}");
+        });
+    }
+}
+
+/// The pose tested on the upper half of a flight still belongs to the storey
+/// below it.
+#[test]
+fn a_lifted_pose_is_tested_on_the_floor_under_it() {
+    let scene = Scene {
+        replaced: upper_storey(),
+        ..Scene::default()
+    };
+    with_lot_scene(FRAME, false, &scene, |_| {
+        let jig = jig(FREE_MODEL);
+        // The area of an object in the way on the ground.
+        neighbour(MOVABLE_MODEL, 1);
+        for (y, answer) in [(5., NO), (6.6, NO), (7.93, YES)] {
+            assert_eq!(pose_answer(jig, 0, [1.5, y, 0.5]).0, answer.0, "{y}");
+        }
+    });
+}
+
+/// Of two flights over each other the design tool takes the one of the storey
+/// under the picked point, also from its upper half.
+#[test]
+fn a_stair_picked_near_its_top_is_not_the_flight_above() {
+    use crate::saved_native_reader::rooms::design::{locate, Piece};
+    use oh_formats::lot::MODULAR_STAIRS_TYPE;
+    let key = |type_id| Tgi {
+        type_id,
+        group: 0,
+        instance: LOT,
+    };
+    // Version 3 keeps only the catalog ordinal of a style.
+    let mut stairs = words(&[3, 2]);
+    for (owner, level) in [(92, 1), (91, 0)] {
+        stairs.extend(words(&[owner]));
+        stairs.extend(7_u16.to_le_bytes());
+        stairs.extend(u64::from(owner).to_le_bytes());
+        let ends = [1_f32, 1.].map(f32::to_bits);
+        let last = [2_f32, 3.].map(f32::to_bits);
+        stairs.extend(words(&[0, ends[0], ends[1], level]));
+        stairs.extend(words(&[last[0], last[1], level + 1, 0]));
+    }
+    let mut keys = 3_u16.to_le_bytes().to_vec();
+    keys.push(0);
+    keys.extend(words(&[1, types::STAIR_STYLE, 0, 9, 0]));
+    keys.extend(7_u16.to_le_bytes());
+    let mut replaced = upper_storey();
+    replaced.push((key(MODULAR_STAIRS_TYPE), stairs));
+    replaced.push((key(types::LOT_KEYS), keys));
+    let scene = Scene {
+        replaced,
+        ..Scene::default()
+    };
+    with_lot_scene(FRAME, false, &scene, |_| {
+        for (y, flight) in [(5., 91), (6.6, 91), (8., 92)] {
+            let picked = locate(5, [1.5, y, 2.], false, false).unwrap();
+            let owner = match picked.target.piece {
+                Piece::Flight { owner, .. } => owner,
+                piece => panic!("{piece:?}"),
+            };
+            assert_eq!(owner, flight, "{y}");
+        }
+    });
+}
+
+/// `World_TestIfObjectsIntersect` finds a Sim that stands beside the lot, or
+/// more than halfway up to the next floor.
+#[test]
+fn a_pair_meets_the_body_of_a_sim_beside_the_lot_and_in_the_air() {
+    use crate::saved_native_reader::footprints::pair;
+    crate::script_events::oh_world_intersection_enable_v1(Some(overlap_answer));
+    for (sim, place, touched) in [
+        ([0.5, 5., 4.1], [0.5, 5., 3.5], true),
+        ([0.5, 5., 4.6], [0.5, 5., 3.5], false),
+        ([3.5, 6.6, 1.5], [3.5, 5., 1.5], true),
+        ([3.5, 7.93, 1.5], [3.5, 5., 1.5], false),
+    ] {
+        let lifted = sim[1] > 5.;
+        let scene = Scene {
+            sim,
+            replaced: if lifted { upper_storey() } else { vec![] },
+            ..Scene::default()
+        };
+        with_lot_scene(FRAME, false, &scene, |_| {
+            let jig = jig(FREE_MODEL);
+            let [x, y, z] = place;
+            let mut matrix = [0.; 16];
+            for (at, value) in [
+                (0, 1.),
+                (5, 1.),
+                (10, 1.),
+                (12, x),
+                (13, y),
+                (14, z),
+                (15, 1.),
+            ] {
+                matrix[at] = value;
+            }
+            crate::display_levels::set_active(LOT);
+            let met = pair::test(jig, 7, Some(matrix));
+            crate::display_levels::reset();
+            let asked = std::mem::take(&mut OVERLAP_ANSWER.lock().unwrap().1);
+            assert_eq!(
+                (met == 1, asked.len()),
+                (touched, usize::from(touched)),
+                "{sim:?}"
+            );
+        });
+    }
+}
+
 /// A Sim in the basement counts there and not on the ground above, also when
 /// it stands a little below the floor.
 #[test]
@@ -1111,6 +1276,112 @@ fn a_contour_from_a_script_is_tested_as_an_own_area() {
         assert!(change_dynamic_footprint(slot, kind, None));
         assert_eq!(pose_answer(slot, 0x2010, BESIDE), YES);
     });
+}
+
+/// A sprinkler or a barking dog: an object on tile (1, 0) keeps others off
+/// `half` metres around itself. The first vertex is the farthest one from
+/// the corner of the lot.
+fn keep_away(object: u64, half: f32, placement: bool) {
+    use oh_world::native_objects::DynamicFootprintKind::Discourage;
+    let kind = Discourage {
+        high_impassable: true,
+        placement,
+    };
+    // The contour is kept in the frame of its owner.
+    stand(object, NEAR_OWNER);
+    let [x, y, z] = NEAR_OWNER;
+    let corners = square(half).into_iter();
+    let corners = corners.map(|[dx, dz]| [x - dx, y, z - dz]).collect();
+    let added =
+        crate::saved_native_reader::change_dynamic_footprint(object, kind, Some((corners, true)));
+    assert!(added);
+}
+
+const NEAR_OWNER: [f32; 3] = [1.5, 5., 0.5];
+const TEMPORARY: u32 = 0x40;
+
+/// The game compares a contour only for an object it lists on a tile under
+/// the tested area, and an ordinary contour adds no tiles to that list. A
+/// contour may reach past the edge of the lot.
+#[test]
+fn a_contour_counts_only_beside_its_owner() {
+    /// Its own tile, a spot that reaches into it, the tile beside it.
+    const SPOTS: [[f32; 3]; 4] = [NEAR_OWNER, [0.9, 5., 0.5], [0.5, 5., 0.5], FREE_SPOT];
+    let empty = [[f32::MAX; 3], [f32::MIN; 3]];
+    let point = [[-0.1, 0., -0.1], [0.1, 0.1, 0.1]];
+    let wide = [[-1.2, 0., -0.1], [0.1, 0.1, 0.1]];
+    for (corners, own_areas, near) in [
+        (point, false, [NO, NO, YES, YES]),
+        (wide, false, [NO, NO, NO, YES]),
+        // A model without geometry lists nothing, but its areas do.
+        (empty, true, [NO, NO, YES, YES]),
+        (empty, false, [YES; 4]),
+    ] {
+        // The second contour starts beside the lot.
+        for half in [3., 4.] {
+            with_lot(|_| {
+                let subject = jig(FREE_MODEL);
+                let other = neighbour(FREE_MODEL, 1);
+                set_model_box(other, corners);
+                if !own_areas {
+                    with_areas(other, vec![]);
+                }
+                let answers = |options| SPOTS.map(|spot| pose_answer(subject, options, spot));
+                assert_eq!(answers(TEMPORARY), [YES; 4]);
+                keep_away(other, half, false);
+                let case = format!("{corners:?} areas={own_areas} {half}");
+                assert_eq!(answers(TEMPORARY), near, "{case}");
+                // Without the option only placement areas count.
+                let own = pose_answer(subject, 0, SPOTS[3]);
+                assert_eq!((own, pose_answer(subject, 0, SPOTS[2])), (YES, YES));
+            });
+        }
+    }
+}
+
+/// A contour for placement lists its owner on all of its tiles and counts
+/// with every option. The body of a Sim counts instead of its contour.
+#[test]
+fn a_contour_for_placement_counts_everywhere_unless_a_sim_has_it() {
+    use crate::saved_native_reader::SavedSpatialShape;
+    for (sim, answer) in [(false, NO), (true, YES)] {
+        with_lot(|_| {
+            let subject = jig(FREE_MODEL);
+            let other = neighbour(FREE_MODEL, 1);
+            if sim {
+                as_sim(other, SavedSpatialShape::Human);
+            }
+            keep_away(other, 3., true);
+            for options in [0, TEMPORARY] {
+                assert_eq!(pose_answer(subject, options, FREE_SPOT), answer, "{sim}");
+            }
+        });
+    }
+}
+
+/// PreferEmptyTiles with TemporaryPlacement: a contour takes the tile of its
+/// owner and no other. A placement area may exempt its owner from that test,
+/// although the test asks for routing areas.
+#[test]
+fn a_contour_takes_only_the_tile_of_its_owner() {
+    TEST_KINDS.with(|kinds| kinds.borrow_mut().insert(41, 5));
+    for (intersection, taken) in [(0, true), (4, false)] {
+        with_lot(|package| {
+            let other = neighbour(FREE_MODEL, 1);
+            set_model_box(other, [[-0.1, 0., -0.1], [0.1, 0.1, 0.1]]);
+            let mut own = area(5, 0.3, 1);
+            own.intersection = intersection;
+            with_areas(other, vec![own]);
+            keep_away(other, 3., false);
+            for (target, free) in [(NEAR_OWNER, !taken), ([0.5, 5., 0.5], true)] {
+                let mut query = model_request(MOVABLE_MODEL);
+                query.flags = 0x44;
+                let found = mounted::find(query, Some(package), |point, _| Ok(point == target));
+                let found = found.map(|found| found.is_some());
+                assert_eq!(found, Ok(free), "{intersection} {target:?}");
+            }
+        });
+    }
 }
 
 /// The contour lies on the level of its first vertex, here in a basement.
@@ -1855,7 +2126,8 @@ fn a_dynamic_slot_is_answered_at_the_edge_of_every_saved_platform() {
         let slots = slots.map(installed);
         let mut lots: Vec<_> = package.entries().iter().map(|entry| entry.tgi).collect();
         lots.retain(|key| key.type_id == types::LDES);
-        let (mut free, mut taken) = (0, 0);
+        let mut turns = [[0; 2]; 3];
+        let mut reached = Vec::new();
         for key in lots {
             let Some(lot) = LotView::read(package, key.instance) else {
                 continue;
@@ -1871,26 +2143,54 @@ fn a_dynamic_slot_is_answered_at_the_edge_of_every_saved_platform() {
                     let [x, z] = lot.world_xz([x, z]);
                     let spot = [x, y, z];
                     let mut answers = Vec::new();
+                    // The options of the portal, then those of a turn in place.
                     for (slot, flags) in slots
                         .into_iter()
-                        .flat_map(|s| [(s, 0x2010), (s, 0x10_2010)])
+                        .flat_map(|s| [(s, 0x2010), (s, 0x10_2010), (s, TURN)])
                     {
                         set_object_position(slot, spot);
                         assert!(script_contour(slot, spot, 0.25, true));
                         let before = unsupported_pqi();
-                        let (answer, _) = pose_answer(slot, flags, spot);
+                        let answer = pose_answer(slot, flags, spot);
                         assert_eq!(unsupported_pqi(), before, "{:016X} {spot:?}", key.instance);
                         answers.push(answer);
                         // The next one meets no trace of it.
                         set_object_position(slot, [0., 0., 0.]);
                     }
-                    assert_eq!(answers[..2], answers[2..]);
-                    free += answers.iter().filter(|&&answer| answer == 1).count();
-                    taken += answers.iter().filter(|&&answer| answer == 0).count();
+                    assert_eq!(answers[..3], answers[3..]);
+                    // A sprinkler two metres away covers the spot, but it is
+                    // on no tile under the slot.
+                    set_object_position(slots[1], [spot[0] + 2., spot[1], spot[2]]);
+                    assert!(script_contour(slots[1], spot, 3., false));
+                    set_object_position(slots[0], spot);
+                    assert!(script_contour(slots[0], spot, 0.25, true));
+                    let beside = pose_answer(slots[0], TURN, spot);
+                    if beside != answers[2] {
+                        reached.push((key.instance, spot, beside));
+                    }
+                    for slot in slots {
+                        let kind = |placement| {
+                            oh_world::native_objects::DynamicFootprintKind::Discourage {
+                                high_impassable: true,
+                                placement,
+                            }
+                        };
+                        crate::saved_native_reader::change_dynamic_footprint(
+                            slot,
+                            kind(true),
+                            None,
+                        );
+                        set_object_position(slot, [0., 0., 0.]);
+                    }
+                    for (count, answer) in turns.iter_mut().zip(&answers) {
+                        count[usize::from(answer.0 == 1)] += 1;
+                    }
                 }
             }
         }
-        assert!(free > 0 && taken > 0, "{free} {taken}");
+        // Taken and free places for each of the options.
+        assert_eq!(turns, [[95, 41], [95, 41], [18, 118]]);
+        assert!(reached.is_empty(), "{reached:?}");
     });
 }
 
