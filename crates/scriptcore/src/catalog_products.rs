@@ -1,7 +1,8 @@
 //! Object catalog handles held by the original managed BuildBuyProduct.
 
 use std::{
-    collections::BTreeMap,
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
     ffi::c_void,
     ptr,
     sync::{Arc, Mutex, OnceLock},
@@ -207,14 +208,47 @@ pub(crate) fn refund_rate() -> f32 {
     refund(resources::catalog_index().is_some())
 }
 
+/// The catalog of the game asks for each key once and leaves out a record that
+/// cannot be read, without a look at the packages below. The key then has no
+/// product, and a query goes on to the paired key.
+fn record(
+    key: Tgi,
+    stored: Result<Option<Cow<'_, [u8]>>>,
+    exists: impl FnOnce(Tgi) -> bool,
+) -> Option<Product> {
+    let parsed = stored.and_then(|data| {
+        let object = data.map(|data| objd::catalog_entry(&data)).transpose()?;
+        Ok(object.map(|object| Product::new(key, object)))
+    });
+    let product = parsed.unwrap_or_else(|error| {
+        static NAMED: Mutex<BTreeSet<Tgi>> = Mutex::new(BTreeSet::new());
+        // The patches remove records on purpose.
+        let removed = matches!(
+            error.downcast_ref::<oh_dbpf::DbpfError>(),
+            Some(oh_dbpf::DbpfError::NoResourceStream(_))
+        );
+        if !removed && NAMED.lock().is_ok_and(|mut named| named.insert(key)) {
+            eprintln!("CATALOG_RECORD_UNREADABLE key={key} error={error:#}");
+        }
+        None
+    });
+    // A record of custom content needs its model, under the exact key.
+    product.filter(|product| {
+        key.group & 0x0100_0000 == 0 || product.object.model_link.is_some_and(exists)
+    })
+}
+
 fn resolve(key: Tgi) -> Result<Option<Product>> {
     match key.type_id {
-        types::OBJD => find_product(key, |key| {
-            let Some(data) = resources::find_installed_resource(key)? else {
-                return Ok(None);
-            };
-            Ok(Some(Product::new(key, objd::catalog_entry(&data)?)))
-        }),
+        types::OBJD => {
+            // Only a missing mount is an error; a record fails for itself.
+            anyhow::ensure!(resources::catalog_index().is_some(), "no catalog");
+            let vfs = resources::player_vfs()?;
+            find_product(key, |key| {
+                let stored = resources::find_installed_resource(key);
+                Ok(record(key, stored, |model| vfs.get(&model).is_some()))
+            })
+        }
         types::OBJK => resources::player_vfs().and_then(|vfs| {
             static LINKS: OnceLock<BTreeMap<Tgi, Product>> = OnceLock::new();
             let links = LINKS.get_or_init(|| index_object_links(vfs));
@@ -490,6 +524,32 @@ mod tests {
         object.build_categories = 0x40;
         normalize_categories(&mut object);
         assert_eq!(object.build_categories, 0x40);
+    }
+
+    #[test]
+    fn a_damaged_record_costs_only_its_own_product() {
+        let key = Tgi {
+            type_id: types::OBJD,
+            group: 0,
+            instance: 7,
+        };
+        let damaged = || record(key, Ok(Some(Cow::Borrowed(&[0x1a, 0, 0][..]))), |_| true);
+        assert!(damaged().is_none());
+        assert!(record(key, Err(anyhow::anyhow!("bad stream")), |_| true).is_none());
+        assert!(record(key, Ok(None), |_| true).is_none());
+        // The paired record still answers.
+        let pair = Tgi {
+            group: 0x0800_0000,
+            ..key
+        };
+        let found = find_product(key, |asked| {
+            Ok(if asked == pair {
+                Some(Product::new(asked, objd::Object::default()))
+            } else {
+                damaged()
+            })
+        });
+        assert_eq!(found.unwrap().map(|product| product.key), Some(pair));
     }
 
     #[test]
