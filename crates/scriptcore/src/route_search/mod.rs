@@ -13,6 +13,8 @@
 
 pub(crate) mod candidate;
 pub(crate) mod filter;
+#[cfg(any(native_stubs, test))]
+mod filter_trace;
 pub(crate) mod geometry;
 pub(crate) mod goal_adjustment;
 pub(crate) mod goal_lot;

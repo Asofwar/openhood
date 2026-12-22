@@ -3715,6 +3715,37 @@ mod tests {
         Ok(())
     }
 
+    /// The scripts of the scout-o session failed to step aside of the door
+    /// that stopped a Sim: they limit the goals to the door's `RoomId`, and
+    /// then try once more without rooms.
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE"]
+    fn a_stopped_sim_steps_aside_in_the_room_of_the_door() -> Result<()> {
+        use crate::saved_native_reader::route_goal_replay::{placed, plan, Ask};
+        let _mount = mount_p01()?;
+        for (follower, door) in [
+            (0x8B09_0051_4BB8_3C10, 0x880F_00E0_8440_6780),
+            (0x8B09_0051_4BB8_38D0, 0xAE66_0050_4B90_EF30),
+            (0x8B09_0051_4BB8_38D0, 0xAE66_0050_4B90_F7C0),
+        ] {
+            let (center, (lot, _, room)) = placed(door).context("missing door")?;
+            for (target, radii, rooms) in
+                [(door, [1.0, 3.0], vec![room]), (0, [1.0, -1.0], Vec::new())]
+            {
+                let status = plan(&Ask {
+                    follower,
+                    target,
+                    center,
+                    radii,
+                    lot,
+                    rooms,
+                });
+                assert_eq!(status, 1, "{follower:016X} beside {door:016X}");
+            }
+        }
+        Ok(())
+    }
+
     /// The `walk-ad` stop at tick 7247: a Sim looks at another one through
     /// a wall one metre beside a window. The window box does not cover the
     /// hit, so the wall ends the line.
