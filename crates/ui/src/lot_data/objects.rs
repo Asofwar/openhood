@@ -1072,10 +1072,6 @@ impl LotObjects {
         }
     }
 
-    pub(super) fn set_hidden_doors(&mut self, ids: BTreeSet<u32>) {
-        self.hidden_doors = ids;
-    }
-
     /// The dynamically published tail has its own lifetime. Discard
     /// saved placements when the lot manager has removed the building.
     pub(super) fn clear_saved_placements(&mut self) {
