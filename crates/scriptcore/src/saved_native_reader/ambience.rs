@@ -18,7 +18,7 @@ use oh_audio::{
 use oh_dbpf::{Package, Tgi};
 use oh_formats::types;
 
-use super::{manager_for_position, Reader, READERS};
+use super::{error_detail, manager_for_position, trace_silent_sound, Reader, READERS};
 use crate::ambient_probes::{
     self, ListenerCurves, Listeners, ProbeWorld, Probes, View, OCEAN_CELL,
 };
@@ -542,27 +542,54 @@ impl ProbeWorld for Probe<'_> {
     }
 }
 
-struct Voices<'a> {
-    sounds: &'a mut ObjectSounds,
-    sources: &'a mut HashMap<u64, Source>,
+pub(super) struct Voices<'a> {
+    pub(super) sounds: &'a mut ObjectSounds,
+    pub(super) sources: &'a mut HashMap<u64, Source>,
+}
+
+/// The name an ambient voice is reserved under: its event's number.
+fn event_name(event: u64) -> String {
+    format!("{event:016X}")
+}
+
+/// The event of a voice named by [`event_name`]; no script names a sound so.
+pub(super) fn event_number(name: &str) -> Option<u64> {
+    let number = u64::from_str_radix(name, 16).ok()?;
+    (event_name(number) == name).then_some(number)
+}
+
+/// The event of an ambient voice, from the world's cache or the packages.
+pub(super) fn source(sources: &mut HashMap<u64, Source>, event: u64) -> Source {
+    let resolved = || {
+        crate::resources::player_vfs()
+            .and_then(|vfs| resolve_instance(vfs, event, mixer_quality()))
+            .unwrap_or_else(|error| {
+                trace_silent_sound(
+                    ENTRY,
+                    "resolve_error",
+                    &event_name(event),
+                    &error_detail(&error),
+                );
+                Source::Unsupported("resolve_error")
+            })
+    };
+    sources.entry(event).or_insert_with(resolved).clone()
+}
+
+const ENTRY: &str = "Ambience";
+
+fn trace_sample_error(name: &str, error: Option<anyhow::Error>) {
+    if let Some(error) = error {
+        trace_silent_sound(ENTRY, "sample", name, &error_detail(&error));
+    }
 }
 
 impl AmbienceHost for Voices<'_> {
     fn start(&mut self, event: u64, position: Option<[f32; 3]>) -> Option<u32> {
-        let source = self
-            .sources
-            .entry(event)
-            .or_insert_with(|| {
-                crate::resources::player_vfs()
-                    .ok()
-                    .and_then(|vfs| resolve_instance(vfs, event, mixer_quality()).ok())
-                    .unwrap_or(Source::Unsupported("resolve_error"))
-            })
-            .clone();
-        let Source::Resident(voice) = source else {
+        let Source::Resident(voice) = source(self.sources, event) else {
             return None;
         };
-        let name = format!("{event:016X}");
+        let name = event_name(event);
         let handle = match position {
             Some(position) => {
                 let spatial = voice.spatial.clone()?;
@@ -578,7 +605,8 @@ impl AmbienceHost for Voices<'_> {
                         self.sounds
                             .play_spatial(None, handle, clip, gain, spatial, None);
                     }
-                    _ => {
+                    silent => {
+                        trace_sample_error(&name, silent.err());
                         self.sounds.submit_positioned_unavailable(handle);
                     }
                 }
@@ -594,7 +622,8 @@ impl AmbienceHost for Voices<'_> {
                     Ok(Some((clip, gain))) => {
                         self.sounds.play_global(handle, clip, gain);
                     }
-                    _ => {
+                    silent => {
+                        trace_sample_error(&name, silent.err());
                         self.sounds.submit_positioned_unavailable(handle);
                     }
                 }

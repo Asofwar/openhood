@@ -1112,7 +1112,15 @@ impl PreparedSwarmSound {
                 .as_ref()
                 .is_some_and(|spatial| mixer.culls(spatial, source))
         });
-        let handle = match voice.and_then(|voice| Some((voice, voice.next_clip().ok()??))) {
+        let started = voice.and_then(|voice| {
+            let clip = voice.next_clip().unwrap_or_else(|error| {
+                let detail = crate::saved_native_reader::error_detail(&error);
+                crate::saved_native_reader::trace_silent_sound("Effect", "sample", "", &detail);
+                None
+            });
+            Some((voice, clip?))
+        });
+        let handle = match started {
             Some((voice, clip)) => Some(mixer.play_effect(
                 clip,
                 voice.gain,

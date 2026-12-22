@@ -3935,42 +3935,68 @@ pub(crate) fn visible_for_los(guid: u64, set: Option<bool>) -> i8 {
 
 #[cfg(native_stubs)]
 fn advance_sound_clock(reader: &mut Reader) {
+    advance_voices(reader);
+    music::poll(reader);
+    continue_playlists(reader);
+}
+
+/// Move the playing voices to the present.
+#[cfg(native_stubs)]
+fn advance_voices(reader: &mut Reader) {
     let nanos = reader.sound_epoch.elapsed().as_nanos();
     let frame = u64::try_from(nanos * u128::from(oh_audio::SAMPLE_RATE) / 1_000_000_000)
         .unwrap_or(u64::MAX);
     crate::recording::audio::advance(&mut reader.sounds, frame - reader.sound_frame);
     reader.sound_frame = frame;
-    music::poll(reader);
-    continue_playlists(reader);
 }
 
 /// Playlist events whose sample ended continue on the same ID with the
-/// next sample of their deck; one that cannot ends as its sample did.
+/// next sample of their deck; one that cannot ends as its sample did. An
+/// ambient voice carries the number of its event instead of a name, and
+/// nothing about it is refused, as when it starts.
 #[cfg(native_stubs)]
 fn continue_playlists(reader: &mut Reader) {
+    use crate::object_audio::Source;
+    const ENTRY: &str = "Audio_Playlist";
     for (handle, event) in reader.sounds.take_restarts() {
-        let next = match script_sound_source(reader, &event) {
-            (crate::object_audio::Source::Resident(voice), _) => voice.next_voice(),
-            (_, detail) => Err(anyhow::anyhow!("{detail}")),
+        let number = ambience::event_number(&event);
+        let (source, detail) = match number {
+            Some(number) => {
+                let source = ambience::source(&mut reader.ambient_sources, number);
+                (source, String::new())
+            }
+            None => script_sound_source(reader, &event),
         };
-        match next {
-            Ok(Some((clip, gain))) => {
-                reader.sounds.restart(handle, clip, gain);
+        let failed = match source {
+            Source::Resident(voice) => match voice.next_voice() {
+                Ok(Some((clip, gain))) => {
+                    // The time a long sample took to decode is not played.
+                    advance_voices(reader);
+                    reader.sounds.restart(handle, clip, gain);
+                    continue;
+                }
+                Ok(None) => None,
+                Err(error) => Some(("sample", error_detail(&error))),
+            },
+            Source::Unsupported(check) => Some((check, detail)),
+            Source::Deleted | Source::QualityRejected | Source::Unplayable => None,
+        };
+        reader.sounds.end_restart(handle);
+        match failed {
+            Some((check, detail)) if number.is_none() => {
+                refuse_script_sound(reader, ENTRY, check, &event, &detail);
             }
-            Ok(None) => {
-                reader.sounds.end_restart(handle);
-            }
-            Err(error) => {
-                reader.sounds.end_restart(handle);
-                refuse_script_sound(
-                    reader,
-                    "Audio_Playlist",
-                    "sample",
-                    &event,
-                    &error_detail(&error),
-                );
-            }
+            Some((check, detail)) => trace_silent_sound(ENTRY, check, &event, &detail),
+            None => {}
         }
+    }
+}
+
+/// Under `OPENHOOD_QUERY_TRACE`, name a sound that stays silent because its
+/// event or sample cannot be read, where no script call is there to refuse.
+pub(crate) fn trace_silent_sound(entry: &str, check: &str, name: &str, detail: &str) {
+    if sacs::query_trace() {
+        eprintln!("AUDIO_SILENT entry={entry} check={check} name={name:?}{detail}");
     }
 }
 
@@ -4481,6 +4507,11 @@ fn submit_object_sound(
             }
         }
     };
+    // Decoding a long sample takes time as well: the voice starts after it.
+    let next = match &source {
+        crate::object_audio::Source::Resident(voice) => voice.next_voice(),
+        _ => Ok(None),
+    };
     advance_sound_clock(reader);
     match source {
         crate::object_audio::Source::Deleted
@@ -4495,7 +4526,7 @@ fn submit_object_sound(
             if let Some(sim) = sim_voice {
                 voice.declare_sim(&mut reader.sounds, owner, handle, sim);
             }
-            match voice.next_voice() {
+            match next {
                 // A play its probability refuses, or whose sample is absent,
                 // completes without a voice.
                 Ok(None) => {
@@ -4591,8 +4622,7 @@ fn script_sound_source(reader: &mut Reader, name: &str) -> (crate::object_audio:
 }
 
 /// The part of a trace line that carries an error.
-#[cfg(native_stubs)]
-fn error_detail(error: &anyhow::Error) -> String {
+pub(crate) fn error_detail(error: &anyhow::Error) -> String {
     format!(" error={:?}", format!("{error:#}"))
 }
 
@@ -4643,6 +4673,7 @@ pub(crate) fn start_sound_at_position(name: &str, position: [f32; 3]) -> u32 {
                     return handle;
                 }
             };
+            advance_voices(reader);
             let started = match voice.spatial.clone() {
                 Some(spatial) => reader
                     .sounds
@@ -4717,6 +4748,7 @@ pub(crate) fn start_sound_by_id(handle: u32) -> i8 {
     };
     match voice.next_voice() {
         Ok(Some((clip, gain))) => {
+            advance_voices(reader);
             if !reader.sounds.play_global(handle, clip, gain) {
                 refuse_script_sound(reader, "Audio_StartSoundByIdImpl", "voice", &name, "");
             }
@@ -4789,6 +4821,7 @@ fn start_global(name: &str, entry: &'static str, create: bool) -> u32 {
                     return handle;
                 }
             };
+            advance_voices(reader);
             if !reader.sounds.play_global(handle, clip, gain) {
                 refuse_script_sound(reader, entry, "voice", name, "");
             }
