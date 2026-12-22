@@ -1202,12 +1202,13 @@ fn an_owner_hung_back_into_a_slot_registers_on_the_level_of_its_parent() -> anyh
 }
 
 #[test]
-fn an_owner_hung_onto_another_level_registers_there_if_the_lot_has_it() -> anyhow::Result<()> {
+fn an_owner_hung_onto_another_level_registers_there_if_a_lot_can_have_it() -> anyhow::Result<()> {
     let _fixture = TEST_WORLD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let _slots = mount_stage_slots()?;
-    for (level, usable) in [(1, true), (2, false)] {
+    // The lot has routing data for the first two floors.
+    for (level, usable) in [(1, true), (2, true), (12, true), (13, false)] {
         let mounted = mount_shape_owner_with(0, Some(stage(Default::default())))?;
         {
             let mut readers = READERS.lock().unwrap();

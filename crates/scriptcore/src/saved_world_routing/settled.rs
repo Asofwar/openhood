@@ -40,6 +40,10 @@ impl Settled {
     }
 }
 
+/// The floors that a lot can have. The original makes one of them that the
+/// lot lacks as soon as a shape registers there, and drops any other shape.
+const FLOORS: std::ops::RangeInclusive<i32> = -4..=12;
+
 /// Contour distance of the reference that every ordinary object shape has.
 pub(crate) const REFERENCE_PADDING: f32 = 0.123;
 
@@ -98,8 +102,8 @@ impl FirstShape {
 }
 
 impl LotShapeSpaces {
-    /// Takes the owner's shape from this lot to `level` of the lot `id`,
-    /// which has the spaces `target`, with `outline` in that lot's frame.
+    /// Takes the owner's shape from this lot to `level` of the lot `id`, with
+    /// `outline` in that lot's frame.
     ///
     /// The original builds the same shape, references and entries for a
     /// footprint on every lot; only the lot, level and outline differ.
@@ -107,7 +111,6 @@ impl LotShapeSpaces {
         &self,
         index: u32,
         (id, level): (u64, i32),
-        target: &Self,
         outline: Outline,
     ) -> Result<Settled, &'static str> {
         let (mut geometry, ids) = self.geometry.extract(index).ok_or("references")?;
@@ -142,7 +145,7 @@ impl LotShapeSpaces {
                     .position(|&known| self.geometry.record(known) == record);
                 let floor = space.floor.checked_add(shift);
                 let floor = floor
-                    .filter(|&floor| target.levels.iter().any(|other| other.floor == floor))
+                    .filter(|floor| FLOORS.contains(floor))
                     .ok_or("other_level")?;
                 entries.push((
                     floor,
@@ -193,18 +196,18 @@ impl SavedWorldRouting {
     /// Registers the shapes of a created object where the object stands. Such
     /// an owner has no saved shape, so every change builds its shapes anew.
     ///
-    /// A shape whose floor has no routing data gets no entries, and queries on
-    /// that floor refuse near it; the result tells whether every shape has its
-    /// floor. After an error the caller suspends the shape.
+    /// After an error the caller suspends the shape.
     #[track_caller]
     pub(crate) fn register_created(
         &mut self,
         owner: u64,
         (lot, level): (u64, i32),
         mut shapes: Vec<FirstShape>,
-    ) -> Result<bool, &'static str> {
+    ) -> Result<(), &'static str> {
         let to = *self.placement(lot).ok_or("other_lot")?;
-        let target = self.shape_spaces.get(&lot).ok_or("other_lot")?;
+        if !self.shape_spaces.contains_key(&lot) {
+            return Err("other_lot");
+        }
         let outlines = shapes.iter_mut().flat_map(|first| &mut first.outlines);
         for point in outlines.flatten().flatten() {
             let [x, _, z] = to.world_to_local([point[0], 0.0, point[1]]);
@@ -215,27 +218,17 @@ impl SavedWorldRouting {
         }
         let mut geometry = Geometry::default();
         let mut entries = Vec::new();
-        let base = self.footings.get(&lot).map(|footing| footing.base);
-        let mut complete = true;
         for first in shapes {
             let floor = level.wrapping_add(i32::from(first.level_offset));
-            let (shape, own) = first.build(owner, lot, floor);
-            let by = geometry.append(&shape);
-            if !target.levels.iter().any(|space| space.floor == floor) {
-                // The shape on the base level is in the world as well.
-                if base.map_or(true, |base| base == floor) {
-                    return Err("other_level");
-                }
-                complete = false;
+            if !FLOORS.contains(&floor) {
                 continue;
             }
+            let (shape, own) = first.build(owner, lot, floor);
+            let by = geometry.append(&shape);
             entries.extend(own.into_iter().map(|mut entry| {
                 entry.geometry_id += by;
                 (floor, entry)
             }));
-        }
-        if entries.is_empty() {
-            return Err("other_level");
         }
         let settled = Settled {
             lot,
@@ -244,7 +237,7 @@ impl SavedWorldRouting {
             entries,
         };
         if self.settled.get(&owner) == Some(&settled) && !self.stale_shapes.contains(&owner) {
-            return Ok(complete);
+            return Ok(());
         }
         self.mark_shapes_stale(owner);
         self.settled.insert(owner, settled);
@@ -262,7 +255,7 @@ impl SavedWorldRouting {
             return Err("refresh");
         }
         self.stale_shapes.remove(&owner);
-        Ok(complete)
+        Ok(())
     }
 
     /// Takes out what [`Self::register_created`] or [`Self::suspend_created`]
@@ -325,7 +318,7 @@ mod tests {
     #[test]
     fn a_floor_may_name_a_second_copy_of_the_listed_reference() -> anyhow::Result<()> {
         let outline = vec![vec![[0.5, 0.5], [1.5, 0.5], [1.5, 1.5]]];
-        let settle = |spaces: &LotShapeSpaces| spaces.settle(1, (9, 0), spaces, outline.clone());
+        let settle = |spaces: &LotShapeSpaces| spaces.settle(1, (9, 0), outline.clone());
 
         let settled = settle(&spaces_with_a_repeated_reference(0.25)?);
         let settled = settled.map_err(anyhow::Error::msg)?;

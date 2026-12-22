@@ -299,8 +299,7 @@ impl LotGeometry {
             .collect())
     }
 
-    /// Refuses near an owner whose shape on the floor is not established or
-    /// has no tables.
+    /// Refuses near an owner whose shape on the floor is not established.
     fn refuse_unknown(
         &self,
         floor: i32,

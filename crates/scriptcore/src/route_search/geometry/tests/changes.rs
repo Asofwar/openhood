@@ -544,3 +544,48 @@ fn an_arriving_owner_closes_the_cells_of_each_shape_on_its_own_floor() {
     let found = [-1, 0].map(|floor| [closed(1.0, floor), closed(3.0, floor)]);
     assert_eq!(found, [[true, false], [false, true]]);
 }
+
+/// The original makes the floor when a shape registers there: class 12 and
+/// the largest cost, until something covers the cell.
+#[cfg(native_stubs)]
+#[test]
+fn an_arriving_owner_brings_a_floor_that_the_lot_lacks() {
+    let mut lot = object_lot();
+    let (mut geometry, _) = lot.register.extract(2).unwrap();
+    let square = vec![[1.0, 1.0], [1.05, 1.0], [1.05, 1.05], [1.0, 1.05]];
+    geometry.shapes_mut()[0].groups[0] = oh_formats::lot_routing::ShapeGroup::new(vec![square]);
+    let entry = oh_formats::lot_routing::LevelGeometryRef {
+        geometry_id: 1,
+        metadata: 0,
+    };
+    let settled = crate::saved_world_routing::Settled {
+        lot: 0x77,
+        level: 3,
+        geometry,
+        entries: vec![(3, entry)],
+    };
+    let before = lot.levels.clone();
+    lot.settle([&settled].into_iter());
+    assert_eq!(lot.levels[..1], before[..]);
+    let cache = PortalCheckCache::default();
+    let on = |x, level| super::NodePoint { x, z: 1.02, level };
+    let owner = |x, level| lot.footprint_owner(on(x, level), &cache);
+    assert_eq!(owner(1.02, 3), Some(102));
+    assert_eq!(owner(3.0, 3), None);
+    let open = lot.cell(on(3.0, 3), &cache).unwrap().unwrap();
+    assert_eq!((open.class, open.cost), (12, f32::MAX));
+    assert_eq!(lot.cell(on(1.02, 2), &cache), Ok(None));
+}
+
+impl crate::route_search::geometry::LotGeometry {
+    /// The first object of the lot found around the point.
+    #[cfg(native_stubs)]
+    fn footprint_owner(&self, at: super::NodePoint, cache: &PortalCheckCache) -> Option<u64> {
+        let probe = crate::route_search::world_candidate::Probe::Circle {
+            at: [at.x, at.z],
+            radius: 0.05,
+        };
+        let found = self.active_footprints_in(at.level, probe, false, cache);
+        found.unwrap().first().map(|&(_, owner)| owner)
+    }
+}

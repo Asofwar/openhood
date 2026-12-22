@@ -30,8 +30,6 @@ mod world_blockers;
 #[cfg(native_stubs)]
 pub(crate) use settled::FirstShape;
 pub(crate) use settled::Settled;
-#[cfg(native_stubs)]
-pub(crate) use settled::REFERENCE_PADDING;
 use shape_spaces::LotShapeSpaces;
 #[cfg(test)]
 pub(crate) use walk::tests::fixture as routing_fixture;
@@ -620,9 +618,11 @@ impl SavedWorldRouting {
         if lot == home && !spaces.contradicts_placement_level(owner, level) {
             return Ok(Registration::Saved(key, outline));
         }
-        let target = self.shape_spaces.get(&lot).ok_or("other_lot")?;
+        if !self.shape_spaces.contains_key(&lot) {
+            return Err("other_lot");
+        }
         spaces
-            .settle(shape.index, (lot, level), target, outline)
+            .settle(shape.index, (lot, level), outline)
             .map(Registration::Settled)
     }
 

@@ -457,15 +457,7 @@ pub(super) fn place_created(reader: &mut Reader, guid: u64) {
     };
     let refused = match first {
         Ok(None) => return routing.withdraw_created(guid),
-        Ok(Some((place, shapes))) => match routing.register_created(guid, place, shapes) {
-            Ok(complete) => {
-                if !complete {
-                    trace_carry_refused(guid, "missing_floor", None, after, lot, level);
-                }
-                return;
-            }
-            Err(cause) => Some(cause),
-        },
+        Ok(Some((place, shapes))) => routing.register_created(guid, place, shapes).err(),
         Err(cause) => Some(cause),
     };
     if let Some(cause) = refused {

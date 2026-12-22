@@ -25,9 +25,6 @@ pub(super) struct Updates {
     /// every shape each may have, and the floors it may be on. Mask entries
     /// refer to them by [`unknown_index`].
     unknown: Vec<(u64, ShapeGroup, Option<Floors>)>,
-    /// Owners with bounds of a shape on a floor that the lot has no tables
-    /// for. The original makes such a floor when the owner registers.
-    floorless: Vec<(u64, [f32; 4], i32)>,
 }
 
 /// Whether an unknown owner may be on the floor.
@@ -254,18 +251,6 @@ impl LotGeometry {
         owners
             .filter(move |(owner, _, floors)| may_be_on(*floors, floor) && !cache.excepts(*owner))
             .map(|(owner, group, _)| (*owner, group.bounds))
-            .chain(self.floorless_on(floor, cache))
-    }
-
-    fn floorless_on<'a>(
-        &'a self,
-        floor: i32,
-        cache: &'a PortalCheckCache,
-    ) -> impl Iterator<Item = (u64, [f32; 4])> + 'a {
-        let owners = self.updates.floorless.iter();
-        owners
-            .filter(move |&&(owner, _, on)| on == floor && !cache.excepts(owner))
-            .map(|&(owner, bounds, _)| (owner, bounds))
     }
 
     /// The mask entry is of an unknown owner that does not reach the square.
@@ -421,43 +406,28 @@ impl LotGeometry {
         self.prepared = Arc::default();
     }
 
-    /// Adds shapes that came from another lot or level.
+    /// Adds shapes that came from another lot or level, with the floors that
+    /// the lot does not have yet.
     #[cfg(native_stubs)]
     pub(super) fn settle<'a>(
         &mut self,
         arrived: impl Iterator<Item = &'a crate::saved_world_routing::Settled>,
     ) {
         let mut entries = Vec::new();
-        let mut floorless = Vec::new();
         for settled in arrived {
-            for shape in settled.geometry.object_shapes() {
-                let floor = settled.level + i32::from(shape.level_offset);
-                if self.level(floor).is_none() {
-                    let groups = shape.groups.iter().filter(|g| !g.contours.is_empty());
-                    let padding = crate::saved_world_routing::REFERENCE_PADDING;
-                    floorless.extend(groups.map(|group| {
-                        let [x, z, right, bottom] = group.bounds;
-                        let bounds = [x - padding, z - padding, right + padding, bottom + padding];
-                        (shape.owner, bounds, floor)
-                    }));
-                }
-            }
             let by = Arc::make_mut(&mut self.register).append(&settled.geometry);
             entries.extend(settled.entries.iter().map(|&(floor, mut entry)| {
                 entry.geometry_id += by;
                 (floor, entry)
             }));
         }
-        if !floorless.is_empty() {
-            Arc::make_mut(&mut self.updates).floorless = floorless;
-        }
         let filter = PortalCheckCache::default();
         for (floor, entry) in entries {
-            // The owner is only registered on floors that the lot has.
-            let Some(at) = self.levels.iter().position(|level| level.floor == floor) else {
-                debug_assert!(false, "shape on missing floor {floor}");
-                continue;
-            };
+            let found = self.levels.iter().position(|level| level.floor == floor);
+            let at = found.unwrap_or_else(|| {
+                self.levels.push(Arc::new(Level::empty(floor)));
+                self.levels.len() - 1
+            });
             let part = usize::from(entry.metadata as u8);
             let group = self.raw_info(entry, &filter).ok().and_then(|info| {
                 let group = info.shape.groups.get(part)?;
@@ -476,6 +446,20 @@ impl LotGeometry {
 }
 
 impl Level {
+    /// The floor that the original makes when a shape registers where the lot
+    /// has none: no cell of it can be crossed.
+    #[cfg(native_stubs)]
+    fn empty(floor: i32) -> Self {
+        Self {
+            floor,
+            entries: Vec::new(),
+            nodes: Vec::new(),
+            masks: Vec::new(),
+            fallback: (12, f32::MAX),
+            temporary: Vec::new(),
+        }
+    }
+
     /// Dropping an object also removes it from lookups by owner. Mask
     /// indices reference positions in this table, not register IDs.
     fn discard(&mut self, deleted: &[usize]) {

@@ -47,18 +47,32 @@ fn created(areas: Vec<Area>) -> u64 {
 
 /// A created vehicle with these areas and the scene's slots.
 fn vehicle(areas: Vec<Area>) -> u64 {
+    staged(None, Some(3), areas)
+}
+
+/// A created object whose shapes are refused, as its model cannot be read.
+fn unreadable(steering: Option<u32>, areas: Vec<Area>) -> u64 {
+    let missing = Tgi {
+        type_id: types::MODL,
+        group: 0,
+        instance: 0xDEAD,
+    };
+    staged(Some(missing), steering, areas)
+}
+
+fn staged(visual: Option<Tgi>, steering: Option<u32>, areas: Vec<Area>) -> u64 {
     use crate::saved_native_reader::{
         add_object_to_managers, publish_object, stage_catalog_object, CatalogModel,
         DETACHED_POSITION,
     };
     use oh_world::native_objects::appearance::Appearance;
     let model = CatalogModel {
-        visual: None,
+        visual,
         slots: Some(Some(SLOTS)),
         footprint: Some([None; 2]),
         has_transform: true,
         appearance: Appearance::from_catalog(true, true),
-        steering: Some(3),
+        steering,
         lighting: None,
     };
     let staged = stage_catalog_object(MOVABLE_MODEL, model, Default::default()).unwrap();
@@ -328,50 +342,37 @@ fn an_object_without_an_enabled_routing_area_has_no_shape() {
     });
 }
 
-/// Lets the shapes of floor 1, for which the lot has no routing data, reach
-/// into the world, so that the shapes of an object there are refused.
-fn refuse_floor_one() {
-    let mut readers = READERS.lock().unwrap();
-    let routing = readers.active.as_mut().unwrap().routing.as_mut().unwrap();
-    routing.set_footing(LOT, [6, 4], 1);
-}
-
-/// The original registers the shapes one by one.
+/// The original makes a floor that the lot has no routing data for.
 #[test]
-fn a_floor_that_the_lot_lacks_leaves_the_other_shapes_in_place() {
+fn an_object_closes_its_cells_on_a_floor_that_the_lot_lacks() {
     with_floor(|package| {
-        let object = created(vec![area(6, 0), area(6, 1)]);
+        let object = created(vec![area(6, 0), area(6, 1), area(6, 13)]);
         set_object_position(object, HERE);
         let shapes = settled(object).unwrap();
-        let on: Vec<_> = shapes.geometry.object_shapes().collect();
-        assert_eq!(
-            on.iter().map(|s| s.level_offset).collect::<Vec<_>>(),
-            [0, 1]
-        );
-        assert!(shapes.entries.iter().all(|&(floor, _)| floor == 0));
-        assert_eq!(free(package, HERE), Ok(false));
-        assert_eq!(free(package, THERE), Ok(true));
-        // The original makes the floor and finds the object there.
-        assert_eq!(free_on(package, 1, HERE), Err(Unsupported));
-        assert_eq!(free_on(package, 1, THERE), Ok(true));
-        assert_eq!(free_on(package, 2, HERE), Ok(true));
+        let on = shapes.geometry.object_shapes().map(|s| s.level_offset);
+        // It has no floors above the twelfth.
+        assert_eq!(on.collect::<Vec<_>>(), [0, 1]);
+        let near = |floor| [HERE, THERE].map(|at| free_on(package, floor, at));
+        for floor in [0, 1] {
+            assert_eq!(near(floor), [Ok(false), Ok(true)], "{floor}");
+        }
+        assert_eq!(near(2), [Ok(true); 2]);
 
         set_object_position(object, THERE);
-        assert_eq!(free(package, HERE), Ok(true));
-        assert_eq!(free(package, THERE), Ok(false));
-        assert_eq!(free_on(package, 1, HERE), Ok(true));
-        assert_eq!(free_on(package, 1, THERE), Err(Unsupported));
+        for floor in [0, 1] {
+            assert_eq!(near(floor), [Ok(true), Ok(false)], "{floor}");
+        }
         remove_object_from_manager(object);
-        assert_eq!(free(package, THERE), Ok(true));
-        assert_eq!(free_on(package, 1, THERE), Ok(true));
+        for floor in [0, 1] {
+            assert_eq!(near(floor), [Ok(true); 2], "{floor}");
+        }
     });
 }
 
 #[test]
 fn a_shape_that_is_not_established_is_unknown_only_around_its_object() {
     with_floor(|package| {
-        refuse_floor_one();
-        let object = created(vec![area(6, 0), area(6, 1)]);
+        let object = unreadable(None, vec![area(6, 0), area(6, 1)]);
         set_object_position(object, HERE);
         assert_eq!(settled(object), None);
         assert_eq!(free(package, HERE), Err(Unsupported));
@@ -392,8 +393,7 @@ fn a_lock_on_an_object_without_an_established_shape_is_kept() {
     use crate::saved_native_reader::change_footprint_lock;
     use oh_world::native_objects::FootprintLockChange::{Add, Clear};
     with_floor(|package| {
-        refuse_floor_one();
-        let object = created(vec![area(6, 0), area(6, 1)]);
+        let object = unreadable(None, vec![area(6, 0), area(6, 1)]);
         set_object_position(object, HERE);
         let seen = || {
             let readers = READERS.lock().unwrap();
@@ -414,14 +414,18 @@ fn a_lock_on_an_object_without_an_established_shape_is_kept() {
 #[test]
 fn a_created_loose_vehicle_leaves_its_shape_where_it_was_registered() {
     with_floor(|package| {
-        refuse_floor_one();
-        for areas in [vec![area(6, 0)], vec![area(6, 0), area(6, 1)]] {
-            let closed = if areas.len() == 1 {
+        for readable in [true, false] {
+            let closed = if readable {
                 Ok(false)
             } else {
                 Err(Unsupported)
             };
-            let car = vehicle(areas);
+            let areas = vec![area(6, 0)];
+            let car = if readable {
+                vehicle(areas)
+            } else {
+                unreadable(Some(3), areas)
+            };
             set_object_position(car, HERE);
             assert_eq!(free(package, HERE), closed);
             set_object_position(car, THERE);
@@ -439,15 +443,14 @@ fn a_created_loose_vehicle_leaves_its_shape_where_it_was_registered() {
 #[test]
 fn a_refused_shape_is_unknown_only_on_its_own_floors() {
     with_floor(|package| {
-        refuse_floor_one();
         // Floor 0 is the only one with routing data.
-        let object = created(vec![area(6, 1)]);
+        let object = unreadable(None, vec![area(6, 1)]);
         set_object_position(object, HERE);
         assert_eq!(settled(object), None);
         assert_eq!(free_on(package, 0, HERE), Ok(true));
         assert_eq!(free_on(package, 1, HERE), Err(Unsupported));
         assert_eq!(free_on(package, 1, THERE), Ok(true));
-        let object = created(vec![area(6, 0), area(6, 1)]);
+        let object = unreadable(None, vec![area(6, 0), area(6, 1)]);
         set_object_position(object, THERE);
         assert_eq!(free_on(package, 0, THERE), Err(Unsupported));
     });
