@@ -742,8 +742,18 @@ fn visual_proxy_resolves_model_entries_and_skips_other_keys() {
         body.extend(value.to_le_bytes());
     }
     body.extend([0; 5]); // Unused word and footprint flag.
-    let mut proxy = b"VPXY".to_vec();
-    proxy.extend(keyed_resource(4, body, &[OBJK, model]));
+    let mut slotted = body.clone();
+    *slotted.last_mut().unwrap() = 1;
+    slotted.extend(0u32.to_le_bytes());
+    let proxy = |body| {
+        let mut proxy = b"VPXY".to_vec();
+        proxy.extend(keyed_resource(4, body, &[OBJK, model]));
+        proxy
+    };
+    let slotted = objd::parse_vpxy_slot_footprint(&proxy(slotted));
+    assert_eq!(slotted.unwrap(), Some(OBJK));
+    let proxy = proxy(body);
+    assert_eq!(objd::parse_vpxy_slot_footprint(&proxy).unwrap(), None);
     assert_eq!(objd::parse_vpxy(&proxy).unwrap(), [model]);
     assert_eq!(
         objd::parse_vpxy_bounds(&proxy).unwrap(),
@@ -761,6 +771,7 @@ proptest! {
         let _ = objd::parse_objk(&data);
         let _ = objd::parse_vpxy(&data);
         let _ = objd::parse_vpxy_bounds(&data);
+        let _ = objd::parse_vpxy_slot_footprint(&data);
         let _ = objd::parse_objk_visibility(&data);
         let _ = objd::parse_objk_steering_instance(&data);
         let _ = objd::parse_objk_allows_hiding(&data);

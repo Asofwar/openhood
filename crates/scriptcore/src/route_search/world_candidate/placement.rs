@@ -4,6 +4,8 @@ use super::{LotGrids, SavedSearchWorld, Unsupported};
 use crate::route_search::candidate::OCCUPYING_OBJECT;
 use crate::route_search::planner::world_grid::{bounds, overlap};
 use oh_formats::objd::Routing;
+#[cfg(native_stubs)]
+use oh_world::native_objects::NativeObjectState;
 use std::{cell::RefCell, collections::HashMap};
 
 type Point = [f32; 2];
@@ -13,6 +15,8 @@ struct Area {
     points: Vec<Point>,
     bounds: [f32; 4],
     intersection: u32,
+    /// The area only discourages placement (state flag 3).
+    discouraged: bool,
 }
 
 #[derive(Default, Clone)]
@@ -41,6 +45,39 @@ pub(crate) enum OtherAreas {
     /// areas for catalogs with the counter rule.
     Temporary,
 }
+
+/// Placement options that leave other objects or areas out of a test.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Skip {
+    /// Whole objects of the counter and door categories.
+    pub(crate) doors: bool,
+    /// Areas that only discourage placement.
+    pub(crate) discouraged: bool,
+}
+
+/// The lot an object stands on. Without an entry of its own it is the lot of
+/// the attachment's root, and `None` while the root is placed nowhere.
+#[cfg(native_stubs)]
+fn standing_lot(
+    reader: &crate::saved_native_reader::Reader,
+    state: &NativeObjectState,
+) -> Option<u64> {
+    let entry = |state: &NativeObjectState| reader.locations.get(&state.guid).map(|p| p.lot);
+    if let Some(lot) = entry(state) {
+        return Some(lot);
+    }
+    let world = &reader.world;
+    let parent = |state: &&NativeObjectState| {
+        let link = state.transform?.parent?;
+        world.get(world.handle_for_guid(link.guid)?)
+    };
+    let root = std::iter::successors(Some(state), parent).last()?;
+    entry(root).or_else(|| {
+        let placed = root.location?.level != i32::MAX;
+        placed.then_some(root.group)
+    })
+}
+
 pub(in crate::route_search) type PlacementCache =
     RefCell<HashMap<(u64, i32, bool, OtherAreas), Floor>>;
 
@@ -64,6 +101,12 @@ fn categories(catalog: &Routing) -> u32 {
         ..Default::default()
     }
     .categories()
+}
+
+/// Counters, doors and their relatives. Object flag 20 is the counter rule,
+/// which some options treat apart from the build categories.
+fn in_doorway(catalog: &Routing) -> bool {
+    catalog.object_flags & 0x10_0000 == 0 && categories(catalog) & 0x4000_010a != 0
 }
 
 fn yaw([_, axis, _, w]: [f32; 4]) -> f32 {
@@ -183,7 +226,7 @@ impl SavedSearchWorld<'_> {
             .and_then(|h| self.objects.get(h))
             .ok_or(Unsupported)?;
         let key = state.catalog.ok_or(Unsupported)?;
-        let data = crate::object_factory::catalog_resource(key)
+        let data = crate::object_factory::saved_or_catalog(key)
             .map_err(|_| Unsupported)?
             .ok_or(Unsupported)?;
         let cuts = oh_formats::objd::wall_cutouts(&data)
@@ -285,16 +328,17 @@ impl SavedSearchWorld<'_> {
         Ok(Projection {
             tile_exempt: !state.spatial.sim && footprint.allows_tile_overlap(),
             areas: areas
-                .flat_map(|(points, intersection)| {
+                .flat_map(|(points, intersection, discouraged)| {
                     crate::saved_native_reader::footprints::instances(reader, object, points)
-                        .map(move |p| (p, intersection))
+                        .map(move |p| (p, intersection, discouraged))
                 })
-                .filter_map(|(points, intersection)| {
+                .filter_map(|(points, intersection, discouraged)| {
                     let points = project(&points, [location.x, location.z], angle, offset);
                     Some(Area {
                         bounds: bounds(&points)?,
                         points,
                         intersection,
+                        discouraged,
                     })
                 })
                 .collect(),
@@ -328,11 +372,12 @@ impl SavedSearchWorld<'_> {
             .as_ref()
             .and_then(|routing| routing.generated_areas(lot, object, level, placed))
             .ok_or(Unsupported)?;
-        let areas = areas.into_iter().filter_map(|points| {
+        let areas = areas.into_iter().filter_map(|(points, discouraged)| {
             Some(Area {
                 bounds: bounds(points)?,
                 points: points.to_vec(),
                 intersection: 8,
+                discouraged,
             })
         });
         Ok(Projection {
@@ -422,13 +467,13 @@ impl SavedSearchWorld<'_> {
             let Some(location) = state.location.filter(|loc| loc.level != i32::MAX) else {
                 continue;
             };
-            let group = state.group;
+            let group = Some(state.group);
             #[cfg(native_stubs)]
-            let group = self
-                .reader
-                .and_then(|r| r.locations.get(&state.guid))
-                .map_or(group, |entry| entry.lot);
-            if group != lot || i8::try_from(level.wrapping_sub(location.level)).is_err() {
+            let group = match self.reader {
+                Some(reader) => standing_lot(reader, state),
+                None => group,
+            };
+            if group != Some(lot) || i8::try_from(level.wrapping_sub(location.level)).is_err() {
                 continue;
             }
             let has_footprint = state.spatial.footprint;
@@ -457,10 +502,8 @@ impl SavedSearchWorld<'_> {
                 OtherAreas::Placement => 5,
                 OtherAreas::Routing => 6,
                 OtherAreas::Temporary => {
-                    let catalog = self.catalog(state.guid)?.ok_or(Unsupported)?;
-                    if catalog.object_flags & 0x10_0000 == 0
-                        && categories(&catalog) & 0x4000_010a != 0
-                    {
+                    let catalog = self.catalog(state.guid)?;
+                    if catalog.is_some_and(|catalog| in_doorway(&catalog)) {
                         5
                     } else {
                         6
@@ -528,12 +571,21 @@ impl SavedSearchWorld<'_> {
         ignore: impl Fn(u64) -> bool,
     ) -> Result<bool, Unsupported> {
         Ok(self
-            .sim_placement_blocker(lot, polygon, level, whole_tile, other, ignore)?
+            .sim_placement_blocker(
+                lot,
+                polygon,
+                level,
+                whole_tile,
+                other,
+                Skip::default(),
+                ignore,
+            )?
             .is_some())
     }
 
     /// Retain the owner's complete ID for the placement error data.
     #[cfg(native_stubs)]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn sim_placement_blocker(
         &self,
         lot: u64,
@@ -541,6 +593,7 @@ impl SavedSearchWorld<'_> {
         level: i32,
         whole_tile: bool,
         other: OtherAreas,
+        skip: Skip,
         ignore: impl Fn(u64) -> bool,
     ) -> Result<Option<u64>, Unsupported> {
         let hits = self.intersections(lot, polygon, level, false, other, |object, area| {
@@ -551,6 +604,13 @@ impl SavedSearchWorld<'_> {
                 // Only active placement areas exempt their object, also
                 // when `other` selects the routing areas for the overlap.
                 return Ok((!object.projection.tile_exempt).then_some(object.owner));
+            }
+            let reader = self.reader.ok_or(Unsupported)?;
+            if self.skipped(object, area, skip)?
+                || crate::saved_native_reader::placement::idle_in_slot(reader, object.owner)
+                    .ok_or(Unsupported)?
+            {
+                return Ok(None);
             }
             let mask = area.intersection;
             if mask & 4 != 0 {
@@ -574,19 +634,20 @@ impl SavedSearchWorld<'_> {
     #[cfg(native_stubs)]
     /// Owners of this lot's registered areas selected by `other` on `level`
     /// that overlap `polygon`, in placement order. Areas that exempt
-    /// themselves from intersections, stacking areas and the two catalog
-    /// exemptions are skipped.
+    /// themselves from intersections, stacking areas, the two catalog
+    /// exemptions and what `skip` names are left out.
     pub(crate) fn area_placement_hits(
         &self,
         lot: u64,
         polygon: &[Point],
         level: i32,
         other: OtherAreas,
+        skip: Skip,
         ignore: impl Fn(u64) -> bool,
     ) -> Result<Vec<u64>, Unsupported> {
         self.intersections(lot, polygon, level, false, other, |object, area| {
             let mask = area.intersection;
-            if ignore(object.owner) || mask & 0x84 != 0 {
+            if ignore(object.owner) || mask & 0x84 != 0 || self.skipped(object, area, skip)? {
                 return Ok(None);
             }
             if mask & 0x300 != 0 {
@@ -601,6 +662,15 @@ impl SavedSearchWorld<'_> {
             }
             Ok(Some(object.owner))
         })
+    }
+
+    #[cfg(native_stubs)]
+    fn skipped(&self, object: &Placement, area: &Area, skip: Skip) -> Result<bool, Unsupported> {
+        Ok(skip.discouraged && area.discouraged
+            || skip.doors
+                && self
+                    .catalog(object.owner)?
+                    .is_some_and(|catalog| in_doorway(&catalog)))
     }
 
     fn intersections<T>(
@@ -654,6 +724,7 @@ mod tests {
             bounds: bounds(&body).unwrap(),
             points: body,
             intersection: 0,
+            discouraged: false,
         };
         let mut placed = vec![
             Placement {

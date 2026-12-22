@@ -321,6 +321,7 @@ pub(super) fn place_shapes(reader: &mut Reader, guid: u64, anywhere: bool) {
                 pose: after,
                 shape_pose: Some(&mut *poses),
                 created: reader.dynamic.contains_key(&guid),
+                revision: &mut reader.query_revision,
                 exterior: None,
                 copies: &[],
             };

@@ -132,6 +132,10 @@ impl LotShapeSpaces {
     }
 }
 
+/// The polygon of a generated area and whether it is the step of a stair.
+#[cfg(native_stubs)]
+pub(crate) type GeneratedArea<'a> = (&'a [[f32; 2]], bool);
+
 #[cfg(native_stubs)]
 impl SavedWorldRouting {
     /// The enabled routing areas that the game generated for `owner`, in lot
@@ -147,7 +151,7 @@ impl SavedWorldRouting {
         owner: u64,
         floor: i32,
         words: &[u32],
-    ) -> Option<Vec<&[[f32; 2]]>> {
+    ) -> Option<Vec<GeneratedArea<'_>>> {
         if self.stale_shapes.contains(&owner)
             || self.owner_removed(owner)
             || self.settled.contains_key(&owner)
@@ -170,13 +174,13 @@ impl SavedWorldRouting {
             if self.outlines.contains_key(&(lot, shape.index)) {
                 return None;
             }
-            for (group, count) in shape.groups.iter().zip(&mut found) {
+            for ((group, count), step) in shape.groups.iter().zip(&mut found).zip([false, true]) {
                 if !group.cached {
                     return None;
                 }
                 *count += group.contours.len();
                 if on_floor.contains(&shape.index) {
-                    areas.extend(group.contours.iter().map(Vec::as_slice));
+                    areas.extend(group.contours.iter().map(|c| (c.as_slice(), step)));
                 }
             }
         }

@@ -15,6 +15,8 @@ use std::sync::Arc;
 
 #[path = "basement_tests.rs"]
 mod basement;
+#[path = "option_tests.rs"]
+mod options;
 
 const LOT: u64 = 73;
 const DEFINITION: Tgi = Tgi {
@@ -51,6 +53,11 @@ const LEVEL_KEY_MODEL: Tgi = Tgi {
 /// The placement words of the inventing scrap catalog.
 const SCRAP_MODEL: Tgi = Tgi {
     instance: 108,
+    ..DEFINITION
+};
+/// Object flag 3 puts the catalog into the door category.
+const DOOR_MODEL: Tgi = Tgi {
+    instance: 109,
     ..DEFINITION
 };
 /// A footprint with one placement and routing area, 0.45 m along X.
@@ -98,7 +105,8 @@ fn level_key_definition(version: u32, placement: &[u32], level_key: u32) -> Vec<
         definition.extend(body);
         return definition;
     }
-    body.extend(words(&[0, 0, 0, 0, 0, 1]));
+    // The slot placement flags follow the key.
+    body.extend(words(&[0, 0, 0, 0, 0, 1, 0]));
     let mut definition = words(&[version, 4 + body.len() as u32, 36]);
     definition.extend(body);
     let kind = if level_key == 0 { 0 } else { types::OBJD };
@@ -240,9 +248,9 @@ fn package(
     let obstacle = geometry.shape(3, 6, 8, 1., 0);
     let traversable = geometry.shape(3, 9, 1, 1., 0);
     let mut shapes = vec![(obstacle, 1 << 18), (traversable, 1 << 29)];
-    if scene.conditional {
+    if let Some(selector) = scene.cover {
         let square = [[0., 0.], [6., 0.], [6., 4.], [0., 4.]];
-        shapes.push((geometry.outlined_shape(18, &square), u64::MAX));
+        shapes.push((geometry.outlined_shape(selector, &square), u64::MAX));
     }
     if scene.generated {
         geometry.owner = Some(8);
@@ -255,14 +263,21 @@ fn package(
     writer
         .add(key(types::LOT_LOCATION, 0), &bytes, false)
         .unwrap();
-    let placement = lot_routing::parse(&bytes).unwrap().placement();
+    // A saved lot reaches half a metre past its tiles, further than the
+    // routing tree of the fixture.
+    let mut whole = bytes.clone();
+    for (index, bound) in [-0.5_f32, -0.5, 6.5, 4.5].into_iter().enumerate() {
+        whole[223 + index * 4..][..4].copy_from_slice(&bound.to_le_bytes());
+    }
+    let placement = lot_routing::parse(&whole).unwrap().placement();
     let definition = catalog_definition(0x15, &[2, 0, 0x1c, 0, 0]);
     let profile = oh_formats::objd::routing(&definition).unwrap();
     assert_eq!((profile.object_flags, profile.movement_flags), (2, 0x1c));
     writer.add(DEFINITION, &definition, false).unwrap();
     let mut effect = b"RSLT".to_vec();
     effect.extend(words(&[4, 0, 0, 1, 0, 0, 45, 23]));
-    effect.extend(words(&[0; 13]));
+    let unit = 1_f32.to_bits();
+    effect.extend(words(&[unit, 0, 0, 0, 0, unit, 0, 0, 0, 0, unit, 0, 0]));
     let mut table = words(&[
         3,
         1,
@@ -304,6 +319,8 @@ fn package(
     let definition = level_key_definition(0x1a, &[0x3_0000, 0x2000, 0, 0x10, 0, 0], 7);
     assert!(oh_formats::objd::has_level_one_key(&definition).unwrap());
     writer.add(LEVEL_KEY_MODEL, &definition, false).unwrap();
+    let definition = catalog_definition(0x15, &[8, 0, 0, 0, 0]);
+    writer.add(DOOR_MODEL, &definition, false).unwrap();
     let definition = catalog_definition(0x16, &[0x1_0000, 0, 0x10, 0, 1]);
     writer.add(SCRAP_MODEL, &definition, false).unwrap();
     for (key, wall) in [(MOVABLE_MODEL, 0), (WALL_MODEL, 2)] {
@@ -384,8 +401,8 @@ struct Scene<'a> {
     stairs: Option<&'a [u8]>,
     /// A resource the save package lacks.
     missing: Option<Tgi>,
-    /// The whole lot lies under a routing shape of selector 18.
-    conditional: bool,
+    /// The whole lot lies under a routing shape of this selector.
+    cover: Option<i8>,
     /// Resources the save package has instead of the standard ones.
     replaced: Vec<(Tgi, Vec<u8>)>,
     /// The Sims have a Physics component.
@@ -405,7 +422,7 @@ impl Default for Scene<'_> {
             sim: [8., 5., 6.],
             stairs: None,
             missing: None,
-            conditional: false,
+            cover: None,
             replaced: Vec::new(),
             physics: false,
             generated: false,
@@ -438,6 +455,8 @@ fn with_lot_scene(frame: [f32; 4], houseboat: bool, scene: &Scene, run: impl FnO
         let entry = package.entries().iter().find(|e| e.tgi == key).unwrap();
         routing.lots.clear();
         routing.add_lot(&package.read(entry).unwrap()).unwrap();
+        routing.lots.clear();
+        routing.lots.push(lot);
     }
     let sim = NativeObjectState {
         guid: 7,
@@ -446,6 +465,7 @@ fn with_lot_scene(frame: [f32; 4], houseboat: bool, scene: &Scene, run: impl FnO
         group_heading: 0.,
         destination_frame: Some(NativeGroupFrame::default()),
         spatial: NativeSpatialComponents {
+            query_visible: true,
             sim: true,
             model: true,
             steering: true,
@@ -569,6 +589,11 @@ fn with_lot_scene(frame: [f32; 4], houseboat: bool, scene: &Scene, run: impl FnO
 }
 
 fn model_request(key: Tgi) -> mounted::Request {
+    footprint_request(key, None)
+}
+
+/// A created object, with the Footprint component when it has resource keys.
+fn footprint_request(key: Tgi, footprint: Option<[Option<Tgi>; 2]>) -> mounted::Request {
     use crate::saved_native_reader::{
         add_object_to_managers, publish_object, stage_object, DETACHED_POSITION,
     };
@@ -577,7 +602,7 @@ fn model_request(key: Tgi) -> mounted::Request {
         key,
         None,
         None,
-        None,
+        footprint,
         true,
         Appearance::from_catalog(true, true),
     )
@@ -671,9 +696,7 @@ fn placement_tests_the_whole_outline_and_only_ignores_named_obstacles() {
                     lot: LOT,
                     local,
                     angle: 0.,
-                    routable: false,
-                    off_lot: false,
-                    temporary: false,
+                    options: 0,
                     height: 0.,
                     ignored,
                 },
@@ -1135,16 +1158,21 @@ fn custom_depth_on_a_lot_tests_the_floor_and_keeps_its_height() {
             .as_mut()
             .unwrap()
             .sea_level = Some(6.);
-        let place = |range| {
+        let place = |sea, range| {
             let mut query = request();
             query.start = [1., 5., 1.];
             query.radius = 0.;
-            query.flags = super::depth::CUSTOM;
+            query.flags = super::depth::CUSTOM | sea;
             query.lot.depth = range;
             mounted::find(query, Some(package), |_, _| Ok(true))
         };
-        assert_eq!(place([0., 1.]), Ok(None));
-        assert_eq!(place([1., 2.]), Ok(Some(([1.5, 5., 1.5], 0.))));
+        assert_eq!(place(super::IN_SEA, [0., 1.]), Ok(None));
+        assert_eq!(
+            place(super::IN_SEA, [1., 2.]),
+            Ok(Some(([1.5, 5., 1.5], 0.)))
+        );
+        // Without AllowInSea the sea is no ground.
+        assert_eq!(place(0, [1., 2.]), Ok(None));
     });
 }
 
@@ -1593,10 +1621,7 @@ fn placement_pqi_distinguishes_missing_inputs_from_unsupported_constraints() {
                     placement_pqi::pose(method, 7, 0, null(), null(), argument),
                     0
                 );
-                assert_eq!(
-                    placement_pqi::pose(method, 7, 0x200, null(), pointer, argument),
-                    0
-                );
+                assert_eq!(placement_pqi::pose(method, 7, 0, bad, pointer, argument), 0);
                 assert_eq!(
                     READERS
                         .lock()
@@ -1609,7 +1634,7 @@ fn placement_pqi_distinguishes_missing_inputs_from_unsupported_constraints() {
                     Some(&1)
                 );
             }
-            assert_eq!(placement_pqi::test(7, 0x200, null(), pointer, null()), 0);
+            assert_eq!(placement_pqi::test(7, 0x200, null(), pointer, null()), 1);
             assert_eq!(placement_pqi::test(7, 0, bad, pointer, null()), 0);
         }
         let count = READERS
@@ -1621,7 +1646,7 @@ fn placement_pqi_distinguishes_missing_inputs_from_unsupported_constraints() {
             .unimplemented
             .get("World_TestObjectPlacementPQI")
             .copied();
-        assert_eq!(count, Some(2));
+        assert_eq!(count, Some(1));
     });
 }
 
@@ -1801,6 +1826,8 @@ fn own_areas_answer_an_established_failure_and_name_an_unanswered_check() {
 #[test]
 fn temporary_placement_tests_whole_tiles_against_routing_areas() {
     use crate::saved_native_reader::footprints::ObjectFootprint;
+    crate::route_search::height::foundation::TEST_KINDS
+        .with(|kinds| kinds.borrow_mut().insert(41, 5));
     with_lot(|package| {
         {
             let mut readers = READERS.lock().unwrap();
@@ -1823,13 +1850,16 @@ fn temporary_placement_tests_whole_tiles_against_routing_areas() {
         // has no routing area for the whole-tile test to hit.
         assert_ne!(search(4), Ok(Some(target)));
         assert_eq!(search(0x44), Ok(Some(target)));
-        // A Sim outline with TemporaryPlacement stays unsupported.
-        let mut sim = request();
-        sim.flags = 0x50;
-        assert_eq!(
-            mounted::find(sim, Some(package), |_, _| Ok(true)),
-            Err(Unsupported)
-        );
+        // A Sim's outline meets the same areas.
+        let sim = |flags| {
+            let mut sim = request();
+            sim.flags = flags;
+            sim.radius = f32::MAX;
+            mounted::find(sim, Some(package), |point, _| Ok(point == target))
+                .map(|found| found.map(|(point, _)| point))
+        };
+        assert_eq!(sim(0), Ok(None));
+        assert_eq!(sim(0x40), Ok(Some(target)));
     });
 }
 
@@ -1920,25 +1950,27 @@ extern "system" fn overlap_answer(first: u64, second: u64, matrix: &[[f32; 4]; 4
 
 /// A scripted model with a square placement area of half size `half` in
 /// the middle of `tile`.
-fn scripted_neighbour(tile: [f32; 2], half: f32) -> u64 {
+fn scripted_neighbour(catalog: Tgi, tile: [f32; 2], half: f32) -> u64 {
     use crate::{footprints::FootprintState, saved_native_reader::footprints::ObjectFootprint};
     use oh_formats::footprint::{Area, Footprint, AREA_ENABLED};
-    let object = model_request(MOVABLE_MODEL).object;
+    let object = footprint_request(catalog, Some([None; 2])).object;
+    // A placement area and a routing area of the same outline.
+    let area = |name, kind| Area {
+        name,
+        priority: 0,
+        flags: kind | AREA_ENABLED,
+        intersection: 0,
+        surface_type: 1,
+        extra_mask: None,
+        surface_attributes: 0,
+        level_offset: 0,
+        height: None,
+        bounds: [-half, -half, half, half],
+        points: vec![[-half, -half], [half, -half], [half, half], [-half, half]],
+    };
     let resource = Footprint {
         version: 6,
-        areas: vec![Area {
-            name: 0xB1,
-            priority: 0,
-            flags: 1 | AREA_ENABLED,
-            intersection: 0,
-            surface_type: 1,
-            extra_mask: None,
-            surface_attributes: 0,
-            level_offset: 0,
-            height: None,
-            bounds: [-half, -half, half, half],
-            points: vec![[-half, -half], [half, -half], [half, half], [-half, half]],
-        }],
+        areas: vec![area(0xB1, 1), area(0xB2, 2)],
         slots: vec![],
     };
     let mut state = FootprintState::created([None; 2], [Some(&resource), None]).unwrap();
@@ -1974,7 +2006,7 @@ fn own_areas_ask_managed_code_about_a_scripted_overlap() {
     crate::script_events::oh_world_intersection_enable_v1(Some(overlap_answer));
     with_lot(|_| {
         let jig = jig_request();
-        let other = scripted_neighbour([1., 0.], 0.3);
+        let other = scripted_neighbour(MOVABLE_MODEL, [1., 0.], 0.3);
         READERS
             .lock()
             .unwrap()
@@ -2045,7 +2077,7 @@ fn the_lot_search_asks_managed_code_and_tests_the_tile_again() {
         let jig = jig_request();
         // It reaches into tiles (1, 0) and (1, 2), whichever the spiral
         // tests first.
-        let other = scripted_neighbour([1., 1.], 0.7);
+        let other = scripted_neighbour(MOVABLE_MODEL, [1., 1.], 0.7);
         READERS
             .lock()
             .unwrap()
@@ -2156,37 +2188,25 @@ fn own_areas_answer_one_on_a_free_spot_without_sims_or_stairs() {
 }
 
 #[test]
-fn a_sim_within_the_query_radius_is_an_unanswered_check() {
-    let scene = Scene {
-        // The query circle of the 0.8 m areas has a radius of 0.71 m, the
-        // human body reaches 1.25 m further.
-        sim: [1.5, 5., 4.],
-        ..Scene::default()
-    };
-    with_lot_scene([0., 5., 0., 0.], false, &scene, |_| {
-        let jig = jig_request();
-        flat_jig(jig);
-        human_sims();
-        assert_eq!(
-            jig_answer(jig, FREE_SPOT),
-            (0, Some("area_world_objects".to_owned()))
-        );
-        assert_eq!(unsupported_pqi(), Some(1));
-    });
-    let scene = Scene {
-        sim: [2.5, 5., 4.],
-        ..Scene::default()
-    };
-    with_lot_scene([0., 5., 0., 0.], false, &scene, |_| {
-        let jig = jig_request();
-        flat_jig(jig);
-        human_sims();
-        assert_eq!(jig_answer(jig, FREE_SPOT), (1, None));
-    });
+fn a_sim_beside_the_area_leaves_it_free() {
+    // The query circle of the 0.8 m areas has a radius of 0.71 m, the
+    // human body reaches 1.25 m further. Neither Sim stands on an area.
+    for x in [1.5, 2.5] {
+        let scene = Scene {
+            sim: [x, 5., 4.],
+            ..Scene::default()
+        };
+        with_lot_scene([0., 5., 0., 0.], false, &scene, |_| {
+            let jig = jig_request();
+            flat_jig(jig);
+            human_sims();
+            assert_eq!(jig_answer(jig, FREE_SPOT), (1, None));
+        });
+    }
 }
 
 #[test]
-fn a_stair_flight_within_a_metre_is_an_unanswered_check() {
+fn a_landing_of_a_stair_flight_stops_a_flat_subject() {
     let flight = |x: f32| {
         let mut bytes = words(&[6, 1, 42]);
         bytes.extend([7u16, 3, 5, 9].into_iter().flat_map(u16::to_le_bytes));
@@ -2203,22 +2223,18 @@ fn a_stair_flight_within_a_metre_is_an_unanswered_check() {
         bytes.extend(words(&[0, 0]));
         bytes
     };
-    // The jig's areas reach 0.4 m and its whole footprint 0.57 m around
-    // the spot at x 0.5; a flight from x 2.0 comes within one metre.
-    // The box of a model without geometry adds nothing to the areas, whose
-    // own reach ends one metre before x 1.9.
-    let near = (0, Some("area_stairs".to_owned()));
+    // The areas reach x 0.9. A landing reaches one metre before the flight,
+    // whatever box the flat, empty or turned over model has.
     let flat = [[-0.4, 0., -0.4], [0.4, 0., 0.4]];
     let empty = [[f32::MAX; 3], [f32::MIN; 3]];
     let upended = [[-0.4, 0.5, -0.4], [0.4, -0.5, 0.4]];
     for (corners, x, answer) in [
-        (flat, 2., near.clone()),
-        (flat, 2.2, (1, None)),
-        (empty, 1.85, near.clone()),
-        (empty, 2., (1, None)),
-        // A box turned over in height alone still has a floor area, which
-        // may hold the jig's areas.
-        (upended, 2., near),
+        (flat, 1.85, (0, None)),
+        (flat, 1.95, (1, None)),
+        (empty, 1.85, (0, None)),
+        (empty, 1.95, (1, None)),
+        (upended, 1.85, (0, None)),
+        (upended, 1.95, (1, None)),
     ] {
         let stairs = flight(x);
         let scene = Scene {
@@ -2317,6 +2333,35 @@ fn plain_answer(object: u64, point: [f32; 3]) -> (i8, Option<String>) {
     pose_answer(object, 0, point)
 }
 
+#[test]
+fn a_script_can_switch_an_area_of_a_created_object() {
+    use crate::saved_native_reader::footprints;
+    const SPOT: [f32; 3] = [1.5, 5., 0.5];
+    const AREA: u32 = 0xB1;
+    with_lot(|_| {
+        let object = scripted_neighbour(MOVABLE_MODEL, [1., 0.], 0.3);
+        assert_eq!(plain_answer(7, SPOT), (0, None));
+        // 2 raises the managed event, 1 is an answer without a change.
+        assert_eq!(footprints::enable(object, AREA, false), 2);
+        assert_eq!(footprints::is_enabled(object, AREA), 0);
+        assert_eq!(plain_answer(7, SPOT), (1, None));
+        assert_eq!(footprints::enable(object, AREA, false), 1);
+        assert_eq!(footprints::reset(object), 1);
+        assert_eq!(footprints::is_enabled(object, AREA), 1);
+        assert_eq!(plain_answer(7, SPOT), (0, None));
+        // `BunkBedContainer.SetEnabledFootprints` switches every area.
+        for name in [AREA, 0xB2] {
+            assert_eq!(footprints::enable(object, name, false), 2);
+            assert_eq!(footprints::is_enabled(object, name), 0);
+        }
+        assert_eq!(plain_answer(7, SPOT), (1, None));
+        let readers = READERS.lock().unwrap();
+        let reader = readers.active.as_ref().unwrap();
+        assert!(reader.dynamic.contains_key(&object));
+        assert!(reader.unimplemented.is_empty());
+    });
+}
+
 #[allow(unsafe_code)]
 fn pose_answer(object: u64, options: u32, point: [f32; 3]) -> (i8, Option<String>) {
     use crate::saved_native_reader::{placement::REFUSED, placement_pqi};
@@ -2386,7 +2431,7 @@ fn every_unread_source_of_the_lot_contour_has_its_own_name() {
 #[test]
 fn a_footprint_of_selector_18_blocks_the_outline_and_own_areas() {
     let scene = Scene {
-        conditional: true,
+        cover: Some(18),
         ..Scene::default()
     };
     with_lot_scene([0., 5., 0., 0.], false, &scene, |_| {
@@ -2516,9 +2561,7 @@ fn an_outline_leaving_the_lot_names_what_it_could_not_read() {
                     lot,
                     local: [0.1, 0.5],
                     angle: 0.,
-                    routable: true,
-                    off_lot: true,
-                    temporary: false,
+                    options: 0x4_0010,
                     height: 0.,
                     ignored: &[],
                 },
@@ -2571,8 +2614,14 @@ fn areas_the_game_generated_come_from_the_saved_routing_shapes() {
             // Both areas are obstacles: their mask exempts nothing.
             for x in [0., 1.] {
                 let square = [[x, 0.], [x + 1., 0.], [x + 1., 1.], [x, 1.]];
-                let hits =
-                    world.area_placement_hits(LOT, &square, 0, OtherAreas::Routing, |_| false);
+                let hits = world.area_placement_hits(
+                    LOT,
+                    &square,
+                    0,
+                    OtherAreas::Routing,
+                    Default::default(),
+                    |_| false,
+                );
                 assert_eq!(hits, Ok(vec![8]));
             }
             let routing = reader.routing.as_ref().unwrap();

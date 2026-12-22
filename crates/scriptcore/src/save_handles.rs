@@ -136,8 +136,8 @@ struct PreparedSave {
     _resources: save_resource_scope::SavedWorldMount,
 }
 
-struct StagedNativeWorld {
-    reader: SavedNativeReader,
+pub(crate) struct StagedNativeWorld {
+    pub(crate) reader: SavedNativeReader,
     objn_substitutions: Option<u32>,
     deferred_catalog_changes: Option<i32>,
 }
@@ -2519,7 +2519,7 @@ fn saved_stair_level(
     })
 }
 
-fn stage_native_world(
+pub(crate) fn stage_native_world(
     saved: SavedWorldObjects,
     slot: &IndexedSaveSlot,
     graph: &save_objects::SavedObjects<'_>,
