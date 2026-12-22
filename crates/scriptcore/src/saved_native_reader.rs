@@ -2797,6 +2797,9 @@ fn destroy_dynamic_in(reader: &mut Reader, guid: u64) -> Option<bool> {
     if !reader.world.remove_dynamic(handle) {
         return refuse(reader, &"the world kept the object");
     }
+    if let Some(routing) = reader.routing.as_mut() {
+        routing.withdraw_created(guid);
+    }
     reader.object_tuning.forget(guid);
     reader.hand.forget(guid);
     world_weather::forget(reader, guid);
@@ -3110,6 +3113,7 @@ pub(crate) fn add_object_to_manager(guid: u64) {
     // Saved Audio still needs to know if the object left its manager previously.
     let pending = scene_entry::enter(reader, guid, ENTRY);
     reader.unmanaged.remove(&guid);
+    motion::place_created(reader, guid);
     let world = reader.handle;
     drop(readers);
     resume_object_sounds(world, guid, pending);
@@ -4195,10 +4199,11 @@ pub(crate) fn remove_object_from_manager(guid: u64) {
     // Both global and lot managers send the footprint exit (0x0A) before
     // scene exit (0x0C). A global object can still own shapes on a lot.
     let manager = manager_of_object(reader, guid);
+    let created = motion::builds_shape(reader, guid);
     if let Some(routing) = reader
         .routing
         .as_mut()
-        .filter(|routing| routing.has_owner(guid))
+        .filter(|routing| !created && routing.has_owner(guid))
     {
         let sends_exit = manager.is_some_and(|id| {
             id != 0 && (id == reader.global_object_group || reader.lot_ids.contains(&id))
@@ -4220,6 +4225,7 @@ pub(crate) fn remove_object_from_manager(guid: u64) {
     reader.spatial_guids.retain(|&candidate| candidate != guid);
     reader.object_tuning.forget(guid);
     reader.unmanaged.insert(guid, false);
+    motion::place_created(reader, guid);
     reader.query_revision = reader.query_revision.wrapping_add(1);
 }
 

@@ -89,7 +89,11 @@ pub(super) fn bind_lock(reader: &mut super::Reader, guid: u64, created: bool) ->
         if routing.stale_shapes().contains(&guid) {
             return false;
         }
-        if dynamic.manager.is_none() || !routing.has_owner(guid) {
+        // The shape of a created object keeps no other link to its lock.
+        if dynamic.manager.is_none()
+            || !routing.has_owner(guid)
+            || routing.settled().contains_key(&guid)
+        {
             return true;
         }
     }
@@ -214,18 +218,7 @@ pub(crate) fn hidden_with_world(guid: u64, flags: u32) {
             }
             let object = reader.world.get(reader.world.handle_for_guid(guid)?)?;
             let sim = object.spatial.sim;
-            let selector = if object
-                .catalog
-                .filter(|k| k.type_id == oh_formats::types::OBJD)
-                .and_then(|k| crate::object_factory::catalog_resource(k).ok().flatten())
-                .and_then(|bytes| oh_formats::objd::routing(&bytes).ok())
-                .is_some_and(|c| {
-                    c.object_flags & 0x10_0000 != 0 || c.build_categories & 0x4000_010a != 0
-                }) {
-                9
-            } else {
-                1
-            };
+            let (selector, _) = catalog_shape(object);
             let pose = reader.world.world_pose(guid)?;
             let polygons = exterior_polygons(state, pose, frames(reader, guid));
             let nav = reader.routing.as_mut()?;
@@ -236,6 +229,123 @@ pub(crate) fn hidden_with_world(guid: u64, flags: u32) {
                 .then_some(())
         },
     );
+}
+
+/// The selector that the object's catalog gives its shape, and the shape
+/// option for its build categories.
+fn catalog_shape(object: &oh_world::native_objects::NativeObjectState) -> (i8, u8) {
+    let routing = object
+        .catalog
+        .filter(|k| k.type_id == oh_formats::types::OBJD)
+        .and_then(|k| crate::object_factory::catalog_resource(k).ok().flatten())
+        .and_then(|bytes| oh_formats::objd::routing(&bytes).ok());
+    routing.map_or((1, 0), |c| {
+        let categories = crate::special_lot_placement::CatalogPlacement {
+            object_flags: c.object_flags,
+            build_categories: c.build_categories,
+            ..Default::default()
+        }
+        .categories();
+        let special = c.object_flags & 0x10_0000 != 0 || categories & 0x4000_010a != 0;
+        let selector = if special { 9 } else { 1 };
+        (selector, u8::from(categories & 0x600 != 0))
+    })
+}
+
+/// What the shape of a created object at `pose` is built from. `None` when
+/// none of its areas takes part in routing, and an error when the original's
+/// shape is not established.
+pub(super) fn first_shape(
+    reader: &super::Reader,
+    guid: u64,
+    pose: NativeWorldPose,
+    lot: u64,
+    level: i32,
+) -> Result<Option<crate::saved_world_routing::FirstShape>, &'static str> {
+    let Some(ObjectFootprint::Loaded(state)) = reader.footprints.get(&guid) else {
+        return Err("no_footprint");
+    };
+    let level_offset = match state.shape_levels() {
+        (levels, false) if levels.is_empty() => return Ok(None),
+        (levels, false) if levels.len() == 1 => levels[0],
+        (_, false) => return Err("several_shapes"),
+        (_, true) => return Err("slot_areas"),
+    };
+    let object = reader
+        .world
+        .handle_for_guid(guid)
+        .and_then(|handle| reader.world.get(handle))
+        .ok_or("no_object")?;
+    let routing = reader.routing.as_ref().ok_or("no_routing")?;
+    let [x, _, z] = pose.position;
+    // With Island Paradise the original adds references for swimmers and
+    // boats where the ground of such a lot lies below the sea.
+    if crate::resources::installed_product_flags() & 0x4_0000 != 0 {
+        let cache = &reader.routes.cache;
+        cache.fill(routing, || {
+            crate::save_resource_scope::active_package().ok().flatten()
+        });
+        let sea = routing.sea_level.unwrap_or(-100.);
+        if cache.reaches_water(lot, level).ok_or("no_lot_view")?
+            && routing.terrain.height(x, z).map_err(|_| "no_ground")? < f64::from(sea)
+        {
+            return Err("water");
+        }
+    }
+    let (selector, mut options) = catalog_shape(object);
+    let bounds = if object.spatial.model {
+        super::placement::mounted::model_bounds(reader, object).map_err(|_| "no_box")?
+    } else {
+        // A plant has no Model component, so its height is not measured.
+        None
+    };
+    if let Some([_, [_, top, _]]) = bounds {
+        let raised = crate::save_resource_scope::active_package()
+            .ok()
+            .flatten()
+            .and_then(|package| {
+                let at = pose.position;
+                crate::save_handles::height_above_level_on_lot(&package, lot, at, level).ok()
+            })
+            .ok_or("no_floor")?;
+        let top = top + raised;
+        options |= u8::from(top <= 1.54) << 1 | u8::from(top <= 1.9) << 2;
+    }
+    let on = level.wrapping_add(i32::from(level_offset));
+    if on as u8 == 0 && object.location.is_some_and(|l| l.flags & 0x2000 != 0) {
+        options |= 8;
+    }
+    let copies = frames(reader, guid);
+    let outlines = state.shape_outlines(false, level_offset).map(|areas| {
+        let copied = areas.into_iter().flat_map(|a| with_frames(copies, a));
+        copied.map(|points| to_world(pose, &points)).collect()
+    });
+    Ok(Some(crate::saved_world_routing::FirstShape {
+        outlines,
+        level_offset,
+        selector,
+        options,
+    }))
+}
+
+fn to_world(pose: NativeWorldPose, points: &[[f32; 2]]) -> Vec<[f32; 2]> {
+    let project = |&[x, z]: &[f32; 2]| {
+        let [x, _, z] = pose.transform_point([x, 0., z]);
+        [x, z]
+    };
+    points.iter().map(project).collect()
+}
+
+/// Reads the areas of a created object that no query needed so far.
+pub(super) fn load_created(reader: &mut super::Reader, guid: u64) {
+    if let Some(ObjectFootprint::Created(keys, active)) = reader.footprints.get(&guid) {
+        if let Ok(Some(mut state)) = footprints::load_created(*keys) {
+            state.registered = *active;
+            reader
+                .footprints
+                .insert(guid, ObjectFootprint::Loaded(state));
+        }
+    }
 }
 
 /// Registers a moved exterior owner again at its new pose.
@@ -258,15 +368,7 @@ fn exterior_polygons(
     state
         .placement_outlines(0, 6)
         .flat_map(|(points, ..)| with_frames(copies, points))
-        .map(|outline| {
-            outline
-                .iter()
-                .map(|&[x, z]| {
-                    let [x, _, z] = pose.transform_point([x, 0., z]);
-                    [x, z]
-                })
-                .collect()
-        })
+        .map(|outline| to_world(pose, &outline))
         .collect()
 }
 
@@ -475,7 +577,7 @@ pub(super) struct ShapeContext<'a> {
     pub(super) pose: Option<NativeWorldPose>,
     /// Where its saved shapes were built and stand, when the owner has moved.
     pub(super) shape_pose: Option<&'a mut super::motion::ShapePose>,
-    /// A created object on a lot has no routing shape to rebuild.
+    /// [`super::motion::recarry`] builds the shape of a created object anew.
     pub(super) created: bool,
     /// Changed flags invalidate answers that read them.
     pub(super) revision: &'a mut u64,

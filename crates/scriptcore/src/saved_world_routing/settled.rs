@@ -4,7 +4,8 @@ use std::collections::HashMap;
 
 use oh_formats::lot_routing::{Geometry, LevelGeometryRef, ShapeGroup};
 
-use super::{LotShapeSpaces, Outline, SavedWorldRouting};
+use super::{world_blockers::OwnerShapes, LotShapeSpaces, Outline, SavedWorldRouting};
+use crate::route_search::planner::world_blockers::ShapeOwner;
 
 /// The size and ground level of a lot, which decide what of its shapes the
 /// world sees.
@@ -35,6 +36,63 @@ impl Settled {
 
     pub(super) fn on_floor(&self, floor: i32) -> bool {
         self.entries.iter().any(|&(on, _)| on == floor)
+    }
+}
+
+/// Contour distance of the reference that every ordinary object shape has.
+pub(crate) const REFERENCE_PADDING: f32 = 0.123;
+
+/// What the original reads from an object and its footprint to build the
+/// shape for one floor. The saved shapes of ordinary objects, which the same
+/// code of the game built, have these values and no others.
+pub(crate) struct FirstShape {
+    /// World XZ outlines of the enabled routing areas: those without flag
+    /// `0x8`, then those with it.
+    pub(crate) outlines: [Outline; 2],
+    pub(crate) level_offset: i8,
+    pub(crate) selector: i8,
+    pub(crate) options: u8,
+}
+
+impl FirstShape {
+    /// Base traversal cost of an object that is not a Sim.
+    const COST: f32 = 10.0;
+
+    fn build(self, owner: u64, lot: u64, on: i32) -> (Geometry, Vec<LevelGeometryRef>) {
+        // A shape with areas of the second group has no reference to it.
+        let references: &[f32] = if self.outlines[1].is_empty() {
+            &[REFERENCE_PADDING]
+        } else {
+            &[]
+        };
+        let padded = !references.is_empty();
+        let [first, second] = self.outlines;
+        // The third group holds the areas of the slots.
+        let groups = [first, second, Vec::new()].map(ShapeGroup::new);
+        let mut entries = Vec::new();
+        for (id, kind) in [(1, 0), (2, 0x400)].into_iter().take(1 + references.len()) {
+            for (part, group) in (0..).zip(&groups) {
+                let filled = if group.contours.is_empty() { 0 } else { 0x200 };
+                entries.push(LevelGeometryRef {
+                    geometry_id: id,
+                    metadata: part | kind | filled,
+                });
+            }
+        }
+        let shape = ObjectShape {
+            index: 1,
+            lot,
+            owner,
+            clearance: 0.0,
+            flags: 3 << 26
+                | u32::from(padded) << 25
+                | u32::from(on as u8) << 16
+                | u32::from(self.selector as u8) << 8,
+            level_offset: self.level_offset,
+            options: self.options,
+            groups: groups.into(),
+        };
+        (Geometry::object(shape, Self::COST, references), entries)
     }
 }
 
@@ -104,9 +162,88 @@ impl LotShapeSpaces {
 }
 
 impl SavedWorldRouting {
+    /// The saved object shapes with the frame of their lot.
+    #[cfg(all(native_stubs, test))]
+    pub(crate) fn saved_shapes(
+        &self,
+    ) -> impl Iterator<Item = (&oh_formats::lot_routing::LotPlacement, &ObjectShape)> {
+        self.shape_spaces.iter().flat_map(move |(&lot, spaces)| {
+            let shapes = spaces.geometry.object_shapes();
+            shapes.filter_map(move |shape| Some((self.placement(lot)?, shape)))
+        })
+    }
+
     /// Shapes registered on another lot or level than their saved ones.
     pub(crate) fn settled(&self) -> &HashMap<u64, Settled> {
         &self.settled
+    }
+
+    /// Registers the shape of a created object where the object stands. Such
+    /// an owner has no saved shape, so every change builds its shape anew.
+    ///
+    /// After an error the caller suspends the shape.
+    #[track_caller]
+    pub(crate) fn register_created(
+        &mut self,
+        owner: u64,
+        (lot, level): (u64, i32),
+        mut first: FirstShape,
+    ) -> Result<(), &'static str> {
+        let to = *self.placement(lot).ok_or("other_lot")?;
+        let target = self.shape_spaces.get(&lot).ok_or("other_lot")?;
+        for point in first.outlines.iter_mut().flatten().flatten() {
+            let [x, _, z] = to.world_to_local([point[0], 0.0, point[1]]);
+            *point = [x, z];
+            if !(x.is_finite() && z.is_finite()) {
+                return Err("non_finite");
+            }
+        }
+        let floor = level.wrapping_add(i32::from(first.level_offset));
+        if !target.levels.iter().any(|space| space.floor == floor) {
+            return Err("other_level");
+        }
+        let (geometry, entries) = first.build(owner, lot, floor);
+        let settled = Settled {
+            lot,
+            level,
+            geometry,
+            entries: entries.into_iter().map(|entry| (floor, entry)).collect(),
+        };
+        if self.settled.get(&owner) == Some(&settled) && !self.stale_shapes.contains(&owner) {
+            return Ok(());
+        }
+        self.mark_shapes_stale(owner);
+        self.settled.insert(owner, settled);
+        // The world reads the kind of the owner here and the shape above.
+        self.world_shapes.insert(
+            owner,
+            OwnerShapes {
+                lot,
+                owner_kind: ShapeOwner::Object,
+                indices: Vec::new(),
+                level,
+            },
+        );
+        if !self.refresh_world_owner(owner) {
+            return Err("refresh");
+        }
+        self.stale_shapes.remove(&owner);
+        Ok(())
+    }
+
+    /// Takes out what [`Self::register_created`] or [`Self::suspend_created`]
+    /// left of the owner.
+    #[track_caller]
+    #[cfg(native_stubs)]
+    pub(crate) fn withdraw_created(&mut self, owner: u64) {
+        if !self.world_shapes.contains_key(&owner) && !self.misplaced.contains_key(&owner) {
+            self.stale_shapes.remove(&owner);
+            return;
+        }
+        self.mark_shapes_stale(owner);
+        self.world_shapes.remove(&owner);
+        self.stale_shapes.remove(&owner);
+        self.blockers.withdraw(owner);
     }
 
     /// The registered shape of the owner is on this level of the lot.

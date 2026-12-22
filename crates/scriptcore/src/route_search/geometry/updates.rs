@@ -388,13 +388,11 @@ impl LotGeometry {
                 debug_assert!(false, "shape on missing floor {floor}");
                 continue;
             };
-            let group = match self.raw_info(entry, &filter) {
-                Ok(info) if entry.metadata as u8 == 0 => {
-                    let group = info.shape.groups.first().cloned();
-                    group.map(|group| (group, info.padding))
-                }
-                _ => None,
-            };
+            let part = usize::from(entry.metadata as u8);
+            let group = self.raw_info(entry, &filter).ok().and_then(|info| {
+                let group = info.shape.groups.get(part)?;
+                Some((group.clone(), info.padding))
+            });
             let root = self.root_square();
             let level = Arc::make_mut(&mut self.levels[at]);
             let index = level.entries.len() as u32;

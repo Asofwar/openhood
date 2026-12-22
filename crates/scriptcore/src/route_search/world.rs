@@ -170,6 +170,15 @@ impl SearchCache {
         }))
     }
 
+    /// Whether an object on this level of the lot can stand in water: on the
+    /// ground of a submerged lot and on the lower deck of a houseboat. `None`
+    /// for a lot without a view.
+    pub(crate) fn reaches_water(&self, lot: u64, level: i32) -> Option<bool> {
+        let lots = &self.0.get()?.as_ref()?.lots;
+        let view = lots.iter().find(|view| view.id == lot)?;
+        Some(level == 0 && view.submerged || level == 1 && view.special)
+    }
+
     /// Read the lot views of the routing lots once, as the lot queries of a
     /// mounted reader do. The package is requested only while none are read,
     /// and a world without routing lots needs none.

@@ -297,6 +297,24 @@ impl FootprintState {
         ]
     }
 
+    /// Floors above the object with an enabled routing area, for each of which
+    /// the original builds a shape, and whether a slot area takes part.
+    #[cfg(native_stubs)]
+    pub(crate) fn shape_levels(&self) -> (Vec<i8>, bool) {
+        const ROUTING: u32 = AREA_ROUTING | AREA_ENABLED;
+        let routing = |list: &AreaList| {
+            let areas = list.shapes.iter().zip(&list.states);
+            let mut levels: Vec<i8> = areas
+                .filter(|(_, &flags)| flags & ROUTING == ROUTING)
+                .map(|(shape, _)| shape.level)
+                .collect();
+            levels.sort_unstable();
+            levels.dedup();
+            levels
+        };
+        (routing(&self.lists[0]), !routing(&self.lists[1]).is_empty())
+    }
+
     /// Only the primary placement list supplies hashes. Keep first occurrence
     /// order and distinguish a missing resource from one with zero areas.
     #[cfg(any(native_stubs, test))]

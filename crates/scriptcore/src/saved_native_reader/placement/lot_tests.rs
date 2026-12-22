@@ -15,6 +15,8 @@ use std::sync::Arc;
 
 #[path = "basement_tests.rs"]
 mod basement;
+#[path = "created_shape_tests.rs"]
+mod created_shapes;
 #[path = "option_tests.rs"]
 mod options;
 #[path = "special_lot_tests.rs"]
@@ -260,6 +262,9 @@ fn package(
         let groups: [&[_]; 2] = [&square(1.25), &square(0.25)];
         shapes.push((geometry.object_shape(1, &groups), 1 << 18));
     }
+    if scene.unshaped {
+        shapes.clear();
+    }
     geometry.leaf(0, &shapes);
     let bytes = geometry.bytes();
     writer
@@ -412,6 +417,9 @@ struct Scene<'a> {
     /// The furniture has a saved routing shape on floor 0: an area on tile
     /// (1, 0) and the step of a stair on tile (0, 0).
     generated: bool,
+    /// No routing shape covers a cell. Shapes that arrive in play split the
+    /// tree, which the coarse leaf of the standard ones does not allow.
+    unshaped: bool,
     /// Level -1 with a basement and a pool, and the routing shapes on it.
     basement: bool,
     /// Level of the furniture (GUID 8).
@@ -428,6 +436,7 @@ impl Default for Scene<'_> {
             replaced: Vec::new(),
             physics: false,
             generated: false,
+            unshaped: false,
             basement: false,
             furniture_level: 0,
         }

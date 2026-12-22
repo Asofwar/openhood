@@ -983,7 +983,18 @@ pub(super) fn height_above_floor_on_lot(
     lot_id: u64,
     position: [f32; 3],
 ) -> Result<f32> {
-    let (local, _, lowest, level) = saved_lot_point(package, lot_id, position, false)?;
+    let (_, _, _, level) = saved_lot_point(package, lot_id, position, false)?;
+    height_above_level_on_lot(package, lot_id, position, level)
+}
+
+/// Height of a world position above the floor of the given level of the lot.
+pub(super) fn height_above_level_on_lot(
+    package: &oh_dbpf::Package,
+    lot_id: u64,
+    position: [f32; 3],
+    level: i32,
+) -> Result<f32> {
+    let (local, _, lowest, _) = saved_lot_point(package, lot_id, position, false)?;
     let description = read_lot_resource(
         package,
         Tgi {
