@@ -1,11 +1,13 @@
 //! PlayAnimation installs a time-scaled CLIP on a single priority. The
 //! script owns the sleeping task and its wake-up callback.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::c_void;
 use std::sync::{Arc, OnceLock};
 
-use crate::saved_sacs::ActiveClip;
+use oh_formats::clip::EventKind;
+
+use crate::saved_sacs::{ActiveClip, ClipEvent, Listener};
 
 use super::{
     key_from_bytes, record_unimplemented, refuse_animation, with_components, AnimationTracks,
@@ -60,9 +62,15 @@ pub(crate) fn dispatch_finished(guid: u64) -> bool {
     match with_components(guid, |components| {
         components
             .animation_mut()
-            .map_or(0, AnimationTracks::take_finished)
+            .map(|tracks| (tracks.take_clip_events(), tracks.take_finished()))
+            .unwrap_or_default()
     }) {
-        Known::Saved(count) => deliver(guid, count),
+        Known::Saved((fired, count)) => {
+            fired
+                .into_iter()
+                .for_each(super::super::sacs::deliver_clip_event);
+            deliver(guid, count)
+        }
         Known::Missing | Known::Unmodelled => true,
     }
 }
@@ -116,8 +124,9 @@ pub(crate) fn advance(seconds: f32, unscaled: f32) -> bool {
                     offsets.push((owner, offset));
                 }
                 let count = tracks.take_finished();
-                if count != 0 {
-                    finished.push((owner, count));
+                let fired = tracks.take_clip_events();
+                if count != 0 || !fired.is_empty() {
+                    finished.push((owner, count, fired));
                 }
             }
         }
@@ -132,7 +141,10 @@ pub(crate) fn advance(seconds: f32, unscaled: f32) -> bool {
         super::super::slot_links::advance(reader);
     }
     let mut ok = true;
-    for (owner, count) in finished {
+    for (owner, count, fired) in finished {
+        fired
+            .into_iter()
+            .for_each(super::super::sacs::deliver_clip_event);
         ok &= deliver(owner, count);
     }
     #[cfg(native_stubs)]
@@ -154,6 +166,62 @@ fn duration(bytes: &[u8]) -> anyhow::Result<f32> {
     Ok((f32::from(clip.frame_count) - 1.) * clip.seconds_per_frame)
 }
 
+/// Script events a clip still has to send, in the order of their times.
+#[derive(Clone, Debug, PartialEq)]
+struct ScriptEvents {
+    listener: Listener,
+    pending: VecDeque<ScriptEvent>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ScriptEvent {
+    id: u32,
+    time: f32,
+    /// A clip that stops early sends this event at once.
+    survives_stop: bool,
+}
+
+impl ScriptEvents {
+    /// A clip whose table cannot be read plays without events. Neither
+    /// playback nor the state machine depends on them.
+    fn read(key: Tgi, bytes: &[u8], listener: Listener) -> Option<Self> {
+        let trace = |error: &oh_formats::clip::Error| {
+            if super::super::sacs::query_trace() {
+                eprintln!(
+                    "CLIP_EVENTS_UNREAD clip={:08X}:{:016X} check={error}",
+                    key.group, key.instance
+                );
+            }
+        };
+        let table = oh_formats::clip::parse_events(bytes)
+            .map_err(|error| trace(&error))
+            .ok()?;
+        table.stopped.as_ref().map(trace);
+        let pending: VecDeque<_> = table
+            .events
+            .iter()
+            .filter(|event| event.kind == EventKind::Script)
+            .map(|event| ScriptEvent {
+                id: event.id,
+                time: event.time,
+                survives_stop: event.survives_stop(),
+            })
+            .collect();
+        (!pending.is_empty()).then_some(Self { listener, pending })
+    }
+
+    /// Everything up to and including `time`, however long the frame was.
+    fn reach(&mut self, time: f32, fired: &mut Vec<ClipEvent>) {
+        while let Some(event) = self.pending.front().filter(|event| event.time <= time) {
+            fired.push(ClipEvent {
+                listener: self.listener,
+                id: event.id,
+            });
+            self.pending.pop_front();
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct Actor {
     key: Tgi,
@@ -165,13 +233,30 @@ struct Actor {
     notify: bool,
     interruptible: bool,
     procedural: Option<procedural::Motion>,
+    script: Option<ScriptEvents>,
 }
 
 impl Actor {
     fn load(key: Tgi, speed: f32, looping: bool, notify: bool) -> anyhow::Result<Self> {
+        Self::load_for(None, key, speed, looping, notify)
+    }
+
+    /// Only a driver, the `listener`, takes script events. A clip a script
+    /// plays directly sends them to nobody in the original either.
+    fn load_for(
+        listener: Option<Listener>,
+        key: Tgi,
+        speed: f32,
+        looping: bool,
+        notify: bool,
+    ) -> anyhow::Result<Self> {
         let key = clip_key(key);
         let bytes = crate::object_factory::saved_or_catalog(key)?;
         let duration = bytes.as_deref().map(duration).transpose()?;
+        let script = bytes
+            .as_deref()
+            .zip(listener)
+            .and_then(|(bytes, listener)| ScriptEvents::read(key, bytes, listener));
         Ok(Self {
             key,
             duration,
@@ -181,7 +266,28 @@ impl Actor {
             notify,
             interruptible: true,
             procedural: None,
+            script,
         })
+    }
+
+    /// Reaches the clip's present time. A clip does this when it starts too.
+    fn fire(&mut self, fired: &mut Vec<ClipEvent>) {
+        let ended = self
+            .duration
+            .filter(|&end| !self.looping && self.seconds > end);
+        if let Some(script) = &mut self.script {
+            // The end also sends what lies up to a second behind it.
+            script.reach(ended.map_or(self.seconds, |end| end + 1.), fired);
+        }
+    }
+
+    /// Ends a clip that has started, whether or not it reached its end.
+    fn stop(self, fired: &mut Vec<ClipEvent>) {
+        let (Some(end), Some(mut script)) = (self.duration, self.script) else {
+            return;
+        };
+        script.pending.retain(|event| event.survives_stop);
+        script.reach(end + 1., fired);
     }
 
     fn contributes(&self) -> Option<Tgi> {
@@ -234,11 +340,13 @@ impl Track {
         samples: &mut Arc<[SimSampleV1]>,
         occupied: &mut BTreeSet<u32>,
         priority: u32,
+        fired: &mut Vec<ClipEvent>,
     ) {
-        let Some(next) = self.next.take() else {
+        let Some(mut next) = self.next.take() else {
             return;
         };
         replace_sample(samples, occupied, priority, next.contributes());
+        next.fire(fired);
         self.current = Some(next);
         self.sacs = self.next_sacs.take();
         if let Some(ticket) = &self.sacs {
@@ -251,7 +359,30 @@ impl Track {
 pub(super) struct Playback {
     tracks: BTreeMap<u32, Track>,
     finished: usize,
+    fired: Vec<ClipEvent>,
     movement: [f32; 3],
+}
+
+impl Playback {
+    /// Puts `track` in place of whatever the priority played. A clip that
+    /// still waited there has not started and sends nothing.
+    fn install(&mut self, priority: u32, mut track: Track) {
+        // The old clip owes its events before the new one sends its first.
+        self.remove(priority);
+        if let Some(actor) = &mut track.current {
+            actor.fire(&mut self.fired);
+        }
+        self.tracks.insert(priority, track);
+    }
+
+    fn remove(&mut self, priority: u32) {
+        if let Some(track) = self.tracks.remove(&priority) {
+            self.finished += track.cancellations();
+            if let Some(actor) = track.current {
+                actor.stop(&mut self.fired);
+            }
+        }
+    }
 }
 
 fn replace_sample(
@@ -299,6 +430,16 @@ impl super::SavedComponents {
     }
 }
 
+impl super::SavedComponents {
+    /// Script events that came due since the last call.
+    #[cfg(native_stubs)]
+    pub(in crate::saved_native_reader) fn take_clip_events(&mut self) -> Vec<ClipEvent> {
+        self.animation_mut()
+            .map(AnimationTracks::take_clip_events)
+            .unwrap_or_default()
+    }
+}
+
 impl AnimationTracks {
     pub(super) fn has_live_pose(&self) -> bool {
         self.transform.is_some()
@@ -307,6 +448,10 @@ impl AnimationTracks {
                 .tracks
                 .keys()
                 .any(|&priority| self.has(priority))
+    }
+
+    fn take_clip_events(&mut self) -> Vec<ClipEvent> {
+        std::mem::take(&mut self.playback.fired)
     }
 
     fn take_finished(&mut self) -> usize {
@@ -321,9 +466,7 @@ impl AnimationTracks {
             current: actor,
             ..Track::default()
         };
-        if let Some(previous) = self.playback.tracks.insert(priority, track) {
-            self.playback.finished += previous.cancellations();
-        }
+        self.playback.install(priority, track);
         replace_sample(&mut self.samples, &mut self.occupied, priority, clip);
     }
 
@@ -342,9 +485,7 @@ impl AnimationTracks {
                 route: Some(run),
                 ..Track::default()
             };
-            if let Some(previous) = self.playback.tracks.insert(ROUTE_PRIORITY, track) {
-                self.playback.finished += previous.cancellations();
-            }
+            self.playback.install(ROUTE_PRIORITY, track);
         }
         self.occupied.insert(ROUTE_PRIORITY);
         let mut updated = self.samples.to_vec();
@@ -402,9 +543,7 @@ impl AnimationTracks {
         if priority == super::transform::PRIORITY {
             self.transform = None
         }
-        if let Some(track) = self.playback.tracks.remove(&priority) {
-            self.playback.finished += track.cancellations();
-        }
+        self.playback.remove(priority);
         replace_sample(&mut self.samples, &mut self.occupied, priority, None);
     }
 
@@ -427,9 +566,16 @@ impl AnimationTracks {
                 self.flags |= 0x40;
                 return;
             }
-            let current = track.current.take();
-            self.playback.finished += usize::from(current.is_some_and(|clip| clip.notify));
-            track.promote(&mut self.samples, &mut self.occupied, priority);
+            if let Some(mut current) = track.current.take() {
+                self.playback.finished += current.finish();
+                current.stop(&mut self.playback.fired);
+            }
+            track.promote(
+                &mut self.samples,
+                &mut self.occupied,
+                priority,
+                &mut self.playback.fired,
+            );
         }
     }
 
@@ -477,10 +623,11 @@ impl AnimationTracks {
         speed: f32,
         flags: u32,
         ticket: Arc<ActiveClip>,
+        listener: Listener,
     ) -> Result<(), &'static str> {
         // A looping JAZZ state selects another node after this clip
         // completes. The individual controller plays through once.
-        let Ok(actor) = Actor::load(key, speed, false, false) else {
+        let Ok(actor) = Actor::load_for(Some(listener), key, speed, false, false) else {
             return Err("clip_unreadable");
         };
         let resolved = actor.duration.is_some();
@@ -494,13 +641,9 @@ impl AnimationTracks {
 
     pub(in crate::saved_native_reader) fn cancel_playback(&mut self) {
         self.transform = None;
-        self.playback.finished += self
-            .playback
-            .tracks
-            .values()
-            .map(Track::cancellations)
-            .sum::<usize>();
-        self.playback.tracks.clear();
+        for priority in Vec::from_iter(self.playback.tracks.keys().copied()) {
+            self.playback.remove(priority);
+        }
         self.playback.movement = [0.; 3];
     }
 
@@ -545,11 +688,18 @@ impl AnimationTracks {
                         ticket.end.mark();
                     }
                     track.sacs = None;
-                    track.current = None;
+                    if let Some(actor) = track.current.take() {
+                        actor.stop(&mut self.playback.fired);
+                    }
                 }
             }
             if track.current.is_none() {
-                track.promote(&mut self.samples, &mut self.occupied, priority);
+                track.promote(
+                    &mut self.samples,
+                    &mut self.occupied,
+                    priority,
+                    &mut self.playback.fired,
+                );
             }
             let Some(actor) = &mut track.current else {
                 continue;
@@ -563,6 +713,7 @@ impl AnimationTracks {
                     }
                 }
                 actor.seconds += delta;
+                actor.fire(&mut self.playback.fired);
                 if let Some(ticket) = track
                     .sacs
                     .as_ref()
@@ -594,4 +745,6 @@ impl AnimationTracks {
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-pub(in crate::saved_native_reader) use tests::resource as fixture_clip;
+pub(in crate::saved_native_reader) use tests::{
+    resource as fixture_clip, resource_with_events as fixture_clip_with_events,
+};

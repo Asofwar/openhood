@@ -18,7 +18,7 @@ pub(super) use props::{PropOutcome, Scene};
 pub(super) use request::Place;
 #[cfg(any(native_stubs, test))]
 pub(super) use request::TrackChange;
-pub(super) use request::{Bridge, EnterRelease, Frame, Refusal};
+pub(super) use request::{Bridge, ClipEvent, EnterRelease, Frame, Listener, Refusal};
 
 pub(crate) const DRIVER_TAG: u8 = 0x20;
 
@@ -570,6 +570,14 @@ impl SavedDriver {
                 message: Vec::new(),
             });
         }
+    }
+
+    /// Passes a clip's script event through the filters.
+    pub(crate) fn clip_event(&mut self, id: u32) -> Option<Event> {
+        const SCRIPT_EVENT: u32 = 6;
+        let mut events = Vec::new();
+        self.emit(&mut events, SCRIPT_EVENT, id);
+        events.pop()
     }
 
     /// Whether a one-shot filter with exactly this key is registered.

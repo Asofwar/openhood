@@ -5,7 +5,7 @@ use super::{live_driver, record_unimplemented, Reader, READERS, SACS_ENTER_STATE
 use crate::route_search::scoring::NativeRandom;
 #[cfg(native_stubs)]
 use crate::saved_sacs::TrackChange;
-use crate::saved_sacs::{Bridge, EnterRelease, Frame, Refusal, SavedDriver};
+use crate::saved_sacs::{Bridge, ClipEvent, EnterRelease, Frame, Listener, Refusal, SavedDriver};
 use oh_dbpf::Tgi;
 #[cfg(native_stubs)]
 use oh_world::native_objects::effect::EffectCommand;
@@ -304,6 +304,11 @@ pub(super) fn commit(reader: &mut Reader, frame: &mut Frame, origin: &Origin) {
         }
     }
     #[cfg(native_stubs)]
+    let listener = match reader.object_handles.get(&origin.handle) {
+        Some(&ordinal) => Listener::Saved(ordinal),
+        None => Listener::Live(origin.handle),
+    };
+    #[cfg(native_stubs)]
     for change in frame.changes.drain(..) {
         let object = match change {
             TrackChange::StopAll { object }
@@ -320,7 +325,15 @@ pub(super) fn commit(reader: &mut Reader, frame: &mut Frame, origin: &Origin) {
         }
         let trace = query_trace().then(|| format!("{change:?}"));
         let applied = match reader.components.get_mut(&object) {
-            Some(components) => components.apply_sacs(change),
+            Some(components) => {
+                let applied = components.apply_sacs(change, listener);
+                // The original starts and stops clips before it reports
+                // the state, so these come before the events of this pass.
+                let fired = components.take_clip_events();
+                let events = fired.into_iter().map(|event| (frame.committed, event));
+                frame.clip_events.extend(events);
+                applied
+            }
             None => Err("no_components"),
         };
         if let Err(check) = applied {
@@ -340,6 +353,68 @@ pub(super) fn commit(reader: &mut Reader, frame: &mut Frame, origin: &Origin) {
             }
         }
     }
+    #[cfg(native_stubs)]
+    {
+        frame.committed = frame.events.len();
+    }
+}
+
+/// Passes the script event of a clip through the filters of its driver.
+fn heard_clip_event(
+    reader: &mut Reader,
+    ClipEvent { listener, id }: ClipEvent,
+) -> Option<crate::saved_event_queues::Event> {
+    let driver = match listener {
+        Listener::Live(handle) => driver(reader, handle),
+        Listener::Saved(ordinal) => match reader.payloads.get_mut(ordinal) {
+            Some(Some(super::SavedPayload::Driver(driver))) => Some(&mut **driver),
+            _ => None,
+        },
+    };
+    let event = driver.and_then(|driver| driver.clip_event(id));
+    if query_trace() {
+        let heard = event.is_some();
+        eprintln!("SACS_CLIP_EVENT driver={listener:X?} id={id} heard={heard}");
+    }
+    event
+}
+
+/// Turns the waiting clip events of the drivers that are `leaving` into
+/// events of the frame. Such a driver is gone when the frame is delivered.
+#[cfg(native_stubs)]
+fn settle_clip_events(
+    reader: &mut Reader,
+    frame: &mut Frame,
+    leaving: impl Fn(&mut Reader, Listener) -> bool,
+) {
+    let mut added = 0;
+    for (older, event) in std::mem::take(&mut frame.clip_events) {
+        let at = older + added;
+        if !leaving(reader, event.listener) {
+            frame.clip_events.push((at, event));
+        } else if let Some(event) = heard_clip_event(reader, event) {
+            frame.events.insert(at, event);
+            added += 1;
+        }
+    }
+    frame.committed += added;
+}
+
+/// Sends the script event of a clip. The filters are read only now, because
+/// the handler of an earlier event can change them, the driver or the world.
+pub(super) fn deliver_clip_event(clip_event: ClipEvent) {
+    let event = {
+        let Ok(mut readers) = READERS.lock() else {
+            return;
+        };
+        let Some(reader) = readers.active.as_mut() else {
+            return;
+        };
+        heard_clip_event(reader, clip_event)
+    };
+    if event.is_some_and(|event| !event.dispatch()) {
+        record_unimplemented("EventQueue_OnNativeEvent");
+    }
 }
 
 pub(super) fn deliver(frame: Frame) {
@@ -355,11 +430,16 @@ pub(super) fn deliver(frame: Frame) {
             record_unimplemented("Animation_SetPMAAnimationFinishedCallback");
         }
     }
-    for event in frame.events {
+    let mut fired = frame.clip_events.into_iter().peekable();
+    for (index, event) in frame.events.into_iter().enumerate() {
+        while let Some((_, event)) = fired.next_if(|&(older, _)| older <= index) {
+            deliver_clip_event(event);
+        }
         if !event.dispatch() {
             record_unimplemented("EventQueue_OnNativeEvent");
         }
     }
+    fired.for_each(|(_, event)| deliver_clip_event(event));
 }
 
 /// The driver behind a handle a script still holds.
@@ -550,6 +630,8 @@ pub(crate) fn update_sacs() -> usize {
             }
             commit(reader, &mut frame, &origin);
         }
+        #[cfg(native_stubs)]
+        settle_clip_events(reader, &mut frame, release::retires);
         release::retire_idle(reader);
     }
     deliver(frame);

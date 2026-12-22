@@ -215,6 +215,23 @@ impl SavedComponents {
         }
     }
 
+    /// Animation as `from_saved` leaves it for a clip a save caught playing.
+    #[cfg(all(test, native_stubs))]
+    pub(super) fn restore_sample(&mut self, clip: Tgi, seconds: f32) {
+        let sample = SimSampleV1 {
+            clip_group: clip.group,
+            clip_instance: clip.instance,
+            seconds,
+            weight: 1.,
+            ..Default::default()
+        };
+        self.animation = Some(AnimationTracks {
+            occupied: [sample.priority].into(),
+            samples: [sample].into(),
+            ..Default::default()
+        });
+    }
+
     pub(crate) fn has_pose(&self) -> bool {
         self.animation
             .as_ref()
@@ -240,6 +257,7 @@ impl SavedComponents {
     pub(super) fn apply_sacs(
         &mut self,
         change: crate::saved_sacs::TrackChange,
+        listener: crate::saved_sacs::Listener,
     ) -> Result<(), &'static str> {
         use crate::saved_sacs::TrackChange;
         let Some(tracks) = self.animation.as_mut() else {
@@ -267,7 +285,7 @@ impl SavedComponents {
                 flags,
                 ..
             } => {
-                return tracks.start_sacs(clip, priority, speed, flags, ticket);
+                return tracks.start_sacs(clip, priority, speed, flags, ticket, listener);
             }
         }
         Ok(())
@@ -1290,7 +1308,7 @@ mod tests {
     #[cfg(native_stubs)]
     #[test]
     fn only_a_created_object_is_known_to_lack_animation_for_a_play_node() -> anyhow::Result<()> {
-        use crate::saved_sacs::{ActiveClip, TrackChange};
+        use crate::saved_sacs::{ActiveClip, Listener, TrackChange};
         let _serial = TEST_WORLD
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1344,7 +1362,10 @@ mod tests {
             }),
         };
         // Its Play node therefore still reaches the refusal.
-        assert_eq!(clone_components.apply_sacs(play), Err("no_animation"));
+        assert_eq!(
+            clone_components.apply_sacs(play, Listener::Live(1)),
+            Err("no_animation")
+        );
         drop(readers);
         drop((saved_clone, created_clone));
         Ok(())

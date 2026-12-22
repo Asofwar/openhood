@@ -33,6 +33,29 @@ pub(in crate::saved_native_reader) fn resource(frames: u16, step: f32) -> Vec<u8
     bytes
 }
 
+/// The same clip with script events, given as identifiers and times.
+pub(in crate::saved_native_reader) fn resource_with_events(
+    frames: u16,
+    step: f32,
+    events: &[(u32, f32)],
+) -> Vec<u8> {
+    let mut bytes = resource(frames, step);
+    bytes[..4].copy_from_slice(&oh_formats::types::CLIP.to_le_bytes());
+    let table = bytes.len() as u32 - 24;
+    bytes[24..28].copy_from_slice(&table.to_le_bytes());
+    bytes.extend(b"=CE=");
+    let count = events.len() as u32;
+    for word in [0x103, count, count * 32, 4] {
+        bytes.extend(word.to_le_bytes());
+    }
+    for &(id, time) in events {
+        for word in [0xc1e4_0004, id, time.to_bits(), 0, 0, 3, 0, 0] {
+            bytes.extend(word.to_le_bytes());
+        }
+    }
+    bytes
+}
+
 #[test]
 fn protection_is_local_to_current_and_latest_nodes_and_keeps_the_pending_ticket() {
     let mut t = AnimationTracks::default();
@@ -105,7 +128,124 @@ fn actor(id: u64, speed: f32, notify: bool) -> Actor {
         interruptible: true,
         looping: false,
         seconds: 0.,
+        script: None,
     }
+}
+
+/// A clip of half a second for driver 7. Event 3 is dropped by a stop.
+fn scripted(speed: f32) -> Actor {
+    let event = |id, time, survives_stop| ScriptEvent {
+        id,
+        time,
+        survives_stop,
+    };
+    let pending = [
+        event(1, 0., true),
+        event(2, 0.25, true),
+        event(3, 0.25, false),
+        event(4, 0.5, true),
+    ];
+    Actor {
+        script: Some(ScriptEvents {
+            listener: Listener::Live(7),
+            pending: pending.into(),
+        }),
+        ..actor(11, speed, false)
+    }
+}
+
+fn fired(t: &mut AnimationTracks) -> Vec<u32> {
+    let fired = t.take_clip_events();
+    assert!(fired
+        .iter()
+        .all(|event| event.listener == Listener::Live(7)));
+    fired.iter().map(|event| event.id).collect()
+}
+
+#[test]
+fn a_stopped_clip_sends_only_the_events_that_survive_a_stop() {
+    let stops: [fn(&mut AnimationTracks); 4] = [
+        |t| t.stop(4),
+        AnimationTracks::stop_all,
+        |t| t.hold(4, key(9)),
+        |t| t.play(4, actor(12, 1., false)),
+    ];
+    for stop in stops {
+        let mut t = AnimationTracks::default();
+        t.queue_sacs(4, scripted(1.), 0, Arc::default());
+        assert_eq!(fired(&mut t), [1]);
+        stop(&mut t);
+        assert_eq!(fired(&mut t), [2, 4]);
+        stop(&mut t);
+        assert_eq!(fired(&mut t), [0; 0]);
+    }
+}
+
+#[test]
+fn event_times_follow_the_speed_of_the_clip() {
+    let mut t = AnimationTracks::default();
+    t.queue_sacs(4, scripted(0.5), 0, Arc::default());
+    fired(&mut t);
+    t.advance(0.25);
+    assert_eq!(fired(&mut t), [0; 0]);
+    t.advance(0.25);
+    assert_eq!(fired(&mut t), [2, 3]);
+    // Exactly at the end, and nothing more when the track notices it.
+    t.advance(0.5);
+    assert_eq!(fired(&mut t), [4]);
+    t.advance(0.5);
+    assert_eq!(fired(&mut t), [0; 0]);
+}
+
+#[test]
+fn a_waiting_clip_sends_nothing_until_it_starts() {
+    let mut t = AnimationTracks::default();
+    t.queue_sacs(4, actor(10, 1., false), 0, Arc::default());
+    t.mark_interruptible(4, false);
+    t.queue_sacs(4, scripted(1.), 1, Arc::default());
+    t.queue_sacs(4, scripted(1.), 1, Arc::default());
+    assert_eq!(fired(&mut t), [0; 0]);
+    t.advance(0.6);
+    assert_eq!(fired(&mut t), [0; 0]);
+    t.advance(0.1);
+    assert_eq!(fired(&mut t), [1]);
+    t.mark_interruptible(4, false);
+    t.queue_sacs(4, scripted(1.), 1, Arc::default());
+    t.stop(4);
+    assert_eq!(fired(&mut t), [2, 4]);
+}
+
+#[test]
+fn the_stop_of_one_clip_sends_its_rest_and_the_start_of_the_next() {
+    let mut t = AnimationTracks::default();
+    let [first, second] = [(); 2].map(|()| Arc::new(ActiveClip::default()));
+    t.queue_sacs(4, scripted(1.), 0, Arc::clone(&first));
+    t.mark_interruptible(4, false);
+    t.queue_sacs(4, scripted(1.), 1, Arc::clone(&second));
+    assert_eq!(fired(&mut t), [1]);
+    t.stop_clip(4, &first);
+    assert_eq!(fired(&mut t), [2, 4, 1]);
+    t.mark_interruptible(4, false);
+    t.queue_sacs(4, scripted(1.), 1, Arc::clone(&first));
+    t.stop_clip(4, &first);
+    assert_eq!(fired(&mut t), [0; 0]);
+    t.stop_clip(4, &second);
+    assert_eq!(fired(&mut t), [2, 4]);
+}
+
+#[test]
+fn a_clip_without_a_readable_table_still_plays() {
+    let bytes = resource_with_events(5, 0.125, &[(1, 0.)]);
+    let read = |bytes: &[u8]| ScriptEvents::read(key(1), bytes, Listener::Live(7));
+    assert_eq!(read(&bytes).unwrap().pending.len(), 1);
+    let table = resource(5, 0.125).len();
+    let mut damaged = bytes.clone();
+    damaged[table] = 0;
+    assert_eq!(read(&damaged), None);
+    let mut unknown = bytes;
+    unknown[table + 20] = 7;
+    assert_eq!(read(&unknown), None);
+    assert_eq!(duration(&unknown).unwrap(), 0.5);
 }
 
 #[test]
