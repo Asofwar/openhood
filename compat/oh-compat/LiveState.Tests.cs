@@ -212,24 +212,33 @@ public static class LiveStateTests
         var log = new List<string>();
         object state = NewState(log);
         Observe(state, 0);
+        // The player's own pause has no dialog.
         speed = 0;
-        Observe(state, 10);
-        Require(log.Count == 1, "an ordinary pause adds nothing");
+        for (int step = 0; step < 5; ++step)
+            Observe(state, 10);
+        Require(log.Count == 2 && log[1] == "LIVE_STATE tick=10 the session stands paused at speed level 0"
+            + " since tick 10, household Saved (saved, 2 members), no open dialog",
+            "name a pause once: " + string.Join("|", log.ToArray()));
         speed = 1;
         PlumbBob.SelectedActor = null;
         Observe(state, 20);
-        Require(log.Count == 2, "a running session without a household is not standing");
+        Require(log.Count == 3, "a running session without a household is not standing");
+
+        // A dialog of the game holds the simulator.
+        var dialog = new Sims3.UI.OpportunityDialog();
+        dialog.StartModal();
+        new Sims3.UI.PlainWindow().Listen();
         speed = 0;
-        for (int step = 0; step < 5; ++step)
-            Observe(state, 30);
-        Require(log.Count == 3 && log[2].StartsWith("LIVE_STATE tick=30 ")
-            && log[2].Contains("stands paused with no active household"),
-            "name a standing session once: " + string.Join("|", log.ToArray()));
+        Observe(state, 30);
+        Observe(state, 30);
+        Require(log.Count == 4 && log[3].StartsWith("LIVE_STATE tick=30 ")
+            && log[3].EndsWith("household none, open dialogs: OpportunityDialog"), "name the dialog: " + log[3]);
+        dialog.StopModal();
         speed = 1;
         Observe(state, 40);
         speed = 0;
         Observe(state, 50);
-        Require(log.Count == 4 && log[3].StartsWith("LIVE_STATE tick=50 "), "and again after it ran");
+        Require(log.Count == 5 && log[4].EndsWith("no open dialog"), "and again after it ran: " + log[4]);
         Reset();
     }
 
@@ -322,6 +331,55 @@ public static class LiveStateTests
     {
         if (!condition)
             throw new InvalidOperationException(message);
+    }
+}
+
+// The part of the original UI that knows which windows have handlers.
+namespace Sims3.UI
+{
+    public abstract class UIEventHandlerGlueBase
+    {
+        protected List<Delegate> mEventHandlers = new List<Delegate>();
+    }
+
+    public sealed class UIEventHandlerGlue : UIEventHandlerGlueBase
+    {
+        public UIEventHandlerGlue(Delegate handler) { mEventHandlers.Add(handler); }
+    }
+
+    public static class UIManager
+    {
+        private sealed class WindowEventData
+        {
+            public readonly Dictionary<uint, UIEventHandlerGlueBase> EventTypesAndCallbacks
+                = new Dictionary<uint, UIEventHandlerGlueBase>();
+        }
+
+        private static Dictionary<uint, WindowEventData> mEventRegistry = new Dictionary<uint, WindowEventData>();
+
+        public static void Register(uint window, Action handler)
+        {
+            var data = new WindowEventData();
+            data.EventTypesAndCallbacks.Add(1, new UIEventHandlerGlue(new Action(() => { })));
+            data.EventTypesAndCallbacks.Add(24, new UIEventHandlerGlue(handler));
+            mEventRegistry.Add(window, data);
+        }
+
+        public static void Remove(uint window) { mEventRegistry.Remove(window); }
+    }
+
+    public abstract class ModalDialog
+    {
+        public void StartModal() { UIManager.Register(5, OnTriggerDown); }
+        public void StopModal() { UIManager.Remove(5); }
+        protected void OnTriggerDown() { }
+    }
+
+    public sealed class OpportunityDialog : ModalDialog { }
+
+    public sealed class PlainWindow
+    {
+        public void Listen() { UIManager.Register(6, () => GetHashCode()); }
     }
 }
 
