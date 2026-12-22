@@ -1255,6 +1255,112 @@ fn a_contour_from_a_script_is_tested_as_an_own_area() {
     });
 }
 
+/// A sprinkler or a barking dog: an object on tile (1, 0) keeps others off
+/// `half` metres around itself. The first vertex is the farthest one from
+/// the corner of the lot.
+fn keep_away(object: u64, half: f32, placement: bool) {
+    use oh_world::native_objects::DynamicFootprintKind::Discourage;
+    let kind = Discourage {
+        high_impassable: true,
+        placement,
+    };
+    // The contour is kept in the frame of its owner.
+    stand(object, NEAR_OWNER);
+    let [x, y, z] = NEAR_OWNER;
+    let corners = square(half).into_iter();
+    let corners = corners.map(|[dx, dz]| [x - dx, y, z - dz]).collect();
+    let added =
+        crate::saved_native_reader::change_dynamic_footprint(object, kind, Some((corners, true)));
+    assert!(added);
+}
+
+const NEAR_OWNER: [f32; 3] = [1.5, 5., 0.5];
+const TEMPORARY: u32 = 0x40;
+
+/// The game compares a contour only for an object it lists on a tile under
+/// the tested area, and an ordinary contour adds no tiles to that list. A
+/// contour may reach past the edge of the lot.
+#[test]
+fn a_contour_counts_only_beside_its_owner() {
+    /// Its own tile, a spot that reaches into it, the tile beside it.
+    const SPOTS: [[f32; 3]; 4] = [NEAR_OWNER, [0.9, 5., 0.5], [0.5, 5., 0.5], FREE_SPOT];
+    let empty = [[f32::MAX; 3], [f32::MIN; 3]];
+    let point = [[-0.1, 0., -0.1], [0.1, 0.1, 0.1]];
+    let wide = [[-1.2, 0., -0.1], [0.1, 0.1, 0.1]];
+    for (corners, own_areas, near) in [
+        (point, false, [NO, NO, YES, YES]),
+        (wide, false, [NO, NO, NO, YES]),
+        // A model without geometry lists nothing, but its areas do.
+        (empty, true, [NO, NO, YES, YES]),
+        (empty, false, [YES; 4]),
+    ] {
+        // The second contour starts beside the lot.
+        for half in [3., 4.] {
+            with_lot(|_| {
+                let subject = jig(FREE_MODEL);
+                let other = neighbour(FREE_MODEL, 1);
+                set_model_box(other, corners);
+                if !own_areas {
+                    with_areas(other, vec![]);
+                }
+                let answers = |options| SPOTS.map(|spot| pose_answer(subject, options, spot));
+                assert_eq!(answers(TEMPORARY), [YES; 4]);
+                keep_away(other, half, false);
+                let case = format!("{corners:?} areas={own_areas} {half}");
+                assert_eq!(answers(TEMPORARY), near, "{case}");
+                // Without the option only placement areas count.
+                let own = pose_answer(subject, 0, SPOTS[3]);
+                assert_eq!((own, pose_answer(subject, 0, SPOTS[2])), (YES, YES));
+            });
+        }
+    }
+}
+
+/// A contour for placement lists its owner on all of its tiles and counts
+/// with every option. The body of a Sim counts instead of its contour.
+#[test]
+fn a_contour_for_placement_counts_everywhere_unless_a_sim_has_it() {
+    use crate::saved_native_reader::SavedSpatialShape;
+    for (sim, answer) in [(false, NO), (true, YES)] {
+        with_lot(|_| {
+            let subject = jig(FREE_MODEL);
+            let other = neighbour(FREE_MODEL, 1);
+            if sim {
+                as_sim(other, SavedSpatialShape::Human);
+            }
+            keep_away(other, 3., true);
+            for options in [0, TEMPORARY] {
+                assert_eq!(pose_answer(subject, options, FREE_SPOT), answer, "{sim}");
+            }
+        });
+    }
+}
+
+/// PreferEmptyTiles with TemporaryPlacement: a contour takes the tile of its
+/// owner and no other. A placement area may exempt its owner from that test,
+/// although the test asks for routing areas.
+#[test]
+fn a_contour_takes_only_the_tile_of_its_owner() {
+    TEST_KINDS.with(|kinds| kinds.borrow_mut().insert(41, 5));
+    for (intersection, taken) in [(0, true), (4, false)] {
+        with_lot(|package| {
+            let other = neighbour(FREE_MODEL, 1);
+            set_model_box(other, [[-0.1, 0., -0.1], [0.1, 0.1, 0.1]]);
+            let mut own = area(5, 0.3, 1);
+            own.intersection = intersection;
+            with_areas(other, vec![own]);
+            keep_away(other, 3., false);
+            for (target, free) in [(NEAR_OWNER, !taken), ([0.5, 5., 0.5], true)] {
+                let mut query = model_request(MOVABLE_MODEL);
+                query.flags = 0x44;
+                let found = mounted::find(query, Some(package), |point, _| Ok(point == target));
+                let found = found.map(|found| found.is_some());
+                assert_eq!(found, Ok(free), "{intersection} {target:?}");
+            }
+        });
+    }
+}
+
 /// The contour lies on the level of its first vertex, here in a basement.
 #[test]
 fn a_contour_from_a_script_keeps_its_own_level() {
@@ -1997,7 +2103,8 @@ fn a_dynamic_slot_is_answered_at_the_edge_of_every_saved_platform() {
         let slots = slots.map(installed);
         let mut lots: Vec<_> = package.entries().iter().map(|entry| entry.tgi).collect();
         lots.retain(|key| key.type_id == types::LDES);
-        let (mut free, mut taken) = (0, 0);
+        let mut turns = [[0; 2]; 3];
+        let mut reached = Vec::new();
         for key in lots {
             let Some(lot) = LotView::read(package, key.instance) else {
                 continue;
@@ -2013,26 +2120,54 @@ fn a_dynamic_slot_is_answered_at_the_edge_of_every_saved_platform() {
                     let [x, z] = lot.world_xz([x, z]);
                     let spot = [x, y, z];
                     let mut answers = Vec::new();
+                    // The options of the portal, then those of a turn in place.
                     for (slot, flags) in slots
                         .into_iter()
-                        .flat_map(|s| [(s, 0x2010), (s, 0x10_2010)])
+                        .flat_map(|s| [(s, 0x2010), (s, 0x10_2010), (s, TURN)])
                     {
                         set_object_position(slot, spot);
                         assert!(script_contour(slot, spot, 0.25, true));
                         let before = unsupported_pqi();
-                        let (answer, _) = pose_answer(slot, flags, spot);
+                        let answer = pose_answer(slot, flags, spot);
                         assert_eq!(unsupported_pqi(), before, "{:016X} {spot:?}", key.instance);
                         answers.push(answer);
                         // The next one meets no trace of it.
                         set_object_position(slot, [0., 0., 0.]);
                     }
-                    assert_eq!(answers[..2], answers[2..]);
-                    free += answers.iter().filter(|&&answer| answer == 1).count();
-                    taken += answers.iter().filter(|&&answer| answer == 0).count();
+                    assert_eq!(answers[..3], answers[3..]);
+                    // A sprinkler two metres away covers the spot, but it is
+                    // on no tile under the slot.
+                    set_object_position(slots[1], [spot[0] + 2., spot[1], spot[2]]);
+                    assert!(script_contour(slots[1], spot, 3., false));
+                    set_object_position(slots[0], spot);
+                    assert!(script_contour(slots[0], spot, 0.25, true));
+                    let beside = pose_answer(slots[0], TURN, spot);
+                    if beside != answers[2] {
+                        reached.push((key.instance, spot, beside));
+                    }
+                    for slot in slots {
+                        let kind = |placement| {
+                            oh_world::native_objects::DynamicFootprintKind::Discourage {
+                                high_impassable: true,
+                                placement,
+                            }
+                        };
+                        crate::saved_native_reader::change_dynamic_footprint(
+                            slot,
+                            kind(true),
+                            None,
+                        );
+                        set_object_position(slot, [0., 0., 0.]);
+                    }
+                    for (count, answer) in turns.iter_mut().zip(&answers) {
+                        count[usize::from(answer.0 == 1)] += 1;
+                    }
                 }
             }
         }
-        assert!(free > 0 && taken > 0, "{free} {taken}");
+        // Taken and free places for each of the options.
+        assert_eq!(turns, [[95, 41], [95, 41], [18, 118]]);
+        assert!(reached.is_empty(), "{reached:?}");
     });
 }
 

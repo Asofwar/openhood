@@ -6181,11 +6181,11 @@ pub(crate) fn change_dynamic_footprint(
     let object = object.and_then(|handle| reader.world.get(handle));
     let parent = object.and_then(|object| object.transform?.parent);
     let lot = on_lot(owner).or_else(|| on_lot(parent?.guid));
-    // Only the placement test of the owner reads the level so far.
-    let places = matches!(kind, DynamicFootprintKind::Discourage { placement, .. } if placement);
-    let level_offset = places
-        .then(|| contour_level(lot, object?.location?, *vertices.first()?))
-        .flatten();
+    let own = object.and_then(|object| object.location);
+    let first = vertices.first().copied();
+    let level_offset = own
+        .zip(first)
+        .and_then(|(own, first)| contour_level(reader, lot, own, first));
     (lot.is_some() || allow_world)
         && reader
             .world
@@ -6193,15 +6193,21 @@ pub(crate) fn change_dynamic_footprint(
 }
 
 /// Levels from an owner up to its contour: the original takes the level of
-/// the first vertex on the owner's lot, and 0 outside every lot.
+/// the first vertex on the owner's lot, also when that vertex lies beside the
+/// lot, and 0 for an owner outside every lot.
 #[cfg(native_stubs)]
-fn contour_level(lot: Option<u64>, own: NativeLocation, first: [f32; 3]) -> Option<i8> {
+fn contour_level(
+    reader: &Reader,
+    lot: Option<u64>,
+    own: NativeLocation,
+    first: [f32; 3],
+) -> Option<i8> {
     let Some(lot) = lot else {
         return Some(0);
     };
     let package = crate::save_resource_scope::active_package().ok()??;
     let view = crate::route_search::world_lot::LotView::read(&package, lot)?;
-    let found = view.nearest_level(view.local(first), false).ok()?;
+    let found = lot_queries::nearest_level(reader, &package, &view, first).ok()?;
     let own = if own.level == i32::MAX { 0 } else { own.level };
     Some(found.wrapping_sub(own) as i8)
 }
