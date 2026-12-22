@@ -105,7 +105,7 @@ fn object_snow_distinguishes_parent_catalog_and_script_exclusions() -> anyhow::R
     Ok(())
 }
 
-fn object(guid: u64, parent: Option<u64>) -> NativeObjectState {
+pub(in crate::saved_native_reader) fn object(guid: u64, parent: Option<u64>) -> NativeObjectState {
     NativeObjectState {
         guid,
         group: 42,
