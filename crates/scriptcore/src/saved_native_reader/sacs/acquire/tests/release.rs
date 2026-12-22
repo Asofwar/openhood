@@ -345,3 +345,91 @@ fn a_restored_driver_goes_on_after_its_last_handle_is_closed() -> Result<()> {
     assert!(!driver_lives(second));
     Ok(())
 }
+
+#[test]
+fn stopping_an_object_resets_its_drivers_and_closes_their_handles() -> Result<()> {
+    world!(world);
+    let handles = [0; 2].map(|_| acquire_on_host());
+    sacs::enter_sacs_state(handles[0], SOURCE, 1);
+    sacs::update_sacs();
+    let cup = prop();
+    assert_ne!(playing(), 0);
+    // A client of another object waits for the first driver to leave.
+    let waiter = acquire_on_host();
+    active(|reader| reader.runtime_driver_hosts.insert(waiter, HOST + 1));
+    sacs::enter_sacs_state(waiter, SOURCE, IDLE);
+    sacs::update_sacs();
+    let wait = LEAVE | WAIT_BRIDGE;
+    assert_eq!(sacs::request_state(waiter, SOURCE, 2, wait, 0, 0, 0), 0);
+    assert_eq!(
+        sacs::request_state(handles[0], SOURCE, 3, LEAVE, 0, waiter, SOURCE),
+        0
+    );
+    // A released driver is still on the list of the object.
+    close(handles[0]);
+    assert!(driver_lives(handles[0]));
+
+    assert_eq!(reader::stop_all_animation(HOST), 0);
+    assert_eq!(playing(), 0);
+    assert_eq!(reader::object_is_valid(cup), 0);
+    for handle in handles {
+        assert!(!driver_lives(handle));
+        assert_eq!(sacs::request_state(handle, SOURCE, 2, LEAVE, 0, 0, 0), -2);
+        close(handle);
+    }
+    assert!(active(|reader| reader.closed_drivers.is_empty()));
+    // The reset has answered the bridge, and the other object's driver stays.
+    sacs::update_sacs();
+    assert_eq!(playing(), clip(2).instance);
+    // Nothing is left to stop but the tracks; a new driver can be had.
+    close(waiter);
+    assert_eq!(reader::stop_all_animation(HOST), 0);
+    let fresh = acquire_on_host();
+    sacs::enter_sacs_state(fresh, SOURCE, 2);
+    sacs::update_sacs();
+    assert_eq!(playing(), clip(2).instance);
+    assert!(world.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn stopping_an_object_ends_a_restored_driver_too() -> Result<()> {
+    world!(world);
+    let saved = saved_on_the_way(LEAVE)?;
+    close(acquire_on_host());
+    active(|reader| {
+        reader.payloads[0] = Some(SavedPayload::Driver(Box::new(saved)));
+        reader.sacs_drivers.insert(HOST, vec![-1, 0]);
+    });
+    let handle = reader::load_object(world.handle(), 0);
+    assert_eq!(reader::stop_all_animation(HOST), 0);
+    assert!(!driver_lives(handle));
+    assert!(active(|reader| reader.sacs_drivers.is_empty()));
+    sacs::update_sacs();
+    assert_eq!(playing(), 0);
+    assert!(world.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn stopping_an_object_without_animation_still_ends_its_drivers() -> Result<()> {
+    world!(world);
+    // Neither code is a refusal: the managed caller only reads success.
+    assert_eq!(reader::stop_all_animation(0), -9);
+    let handle = acquire_on_host();
+    active(|reader| {
+        let bare = component_queries::SavedComponents::created_object(false);
+        reader.components.insert(HOST, bare);
+    });
+    assert_eq!(reader::stop_all_animation(HOST), -8);
+    assert!(!driver_lives(handle));
+    assert!(world.unsupported_calls()?.is_empty());
+    // Only an object whose components are not known is one.
+    active(|reader| reader.components.remove(&HOST));
+    assert_eq!(reader::stop_all_animation(HOST), -8);
+    assert_eq!(
+        world.unsupported_calls()?.get("SACS_StopAllAnimationImpl"),
+        Some(&1)
+    );
+    Ok(())
+}

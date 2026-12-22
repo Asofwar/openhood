@@ -189,6 +189,16 @@ fn refresh(reader: &mut Reader, owner: Option<u64>) {
     reader.slot_joints = joints;
 }
 
+fn refuse_rig(reader: &mut Reader, owner: u64, check: &str, child: u64) {
+    if crate::saved_native_reader::sacs::query_trace() {
+        eprintln!(
+            "ANIMATION_FAIL entry=SACS_SetRigImpl object={owner:016X} check={check} \
+             child={child:016X}"
+        );
+    }
+    record_unimplemented_in(reader, "SACS_SetRigImpl");
+}
+
 /// The object may have an Animation component without a Slots component.
 /// Releasing the old rig is unconditional, even for a missing replacement.
 pub(crate) fn set_rig(owner: u64, key: oh_dbpf::Tgi) -> i32 {
@@ -233,7 +243,7 @@ pub(crate) fn set_rig(owner: u64, key: oh_dbpf::Tgi) -> i32 {
     }
     c.rig_request = Some(key);
     if !records.is_empty() && super::release_children(reader, owner).is_err() {
-        record_unimplemented_in(reader, "SACS_SetRigImpl");
+        refuse_rig(reader, owner, "release_children", owner);
     }
     let controllers = reader
         .animation_rigs
@@ -263,7 +273,7 @@ pub(crate) fn set_rig(owner: u64, key: oh_dbpf::Tgi) -> i32 {
         };
         // A bone absent on the new rig leaves just that child detached.
         if result.is_err() {
-            record_unimplemented_in(reader, "SACS_SetRigImpl");
+            refuse_rig(reader, owner, "restore_child", child);
         }
     }
     0

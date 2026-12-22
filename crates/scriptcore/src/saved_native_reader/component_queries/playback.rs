@@ -8,8 +8,8 @@ use std::sync::{Arc, OnceLock};
 use crate::saved_sacs::ActiveClip;
 
 use super::{
-    key_from_bytes, record_unimplemented, with_components, AnimationTracks, Known, SimSampleV1,
-    Tgi, READERS,
+    key_from_bytes, record_unimplemented, refuse_animation, with_components, AnimationTracks,
+    Known, SimSampleV1, Tgi, READERS,
 };
 
 pub(crate) mod procedural;
@@ -86,8 +86,13 @@ pub(crate) fn play_animation(guid: u64, priority: u32, key: [u8; 16], speed: f32
         tracks.play(priority, actor);
         Ok::<_, anyhow::Error>(())
     });
-    if matches!(known, Known::Unmodelled | Known::Saved(Err(_))) || !dispatch_finished(guid) {
-        record_unimplemented("Animation_PlayAnimation");
+    let refused = match known {
+        Known::Unmodelled => Some("no_components"),
+        Known::Saved(Err(_)) => Some("clip_unreadable"),
+        _ => (!dispatch_finished(guid)).then_some("finished_callback"),
+    };
+    if let Some(check) = refused {
+        refuse_animation("Animation_PlayAnimation", guid, check);
     }
 }
 

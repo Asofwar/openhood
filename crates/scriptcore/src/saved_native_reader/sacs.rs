@@ -335,6 +335,12 @@ pub(super) fn deliver(frame: Frame) {
     #[cfg(native_stubs)]
     for guid in frame.changed {
         if !super::component_queries::playback::dispatch_finished(guid) {
+            if query_trace() {
+                eprintln!(
+                    "SACS_FAIL entry=Animation_SetPMAAnimationFinishedCallback object={guid:016X} \
+                     check=finished_callback"
+                );
+            }
             record_unimplemented("Animation_SetPMAAnimationFinishedCallback");
         }
     }

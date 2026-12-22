@@ -64,7 +64,7 @@ impl AnimationTracks {
         self.occupied.contains(&priority)
     }
 
-    fn stop_all(&mut self) {
+    pub(super) fn stop_all(&mut self) {
         self.occupied.clear();
         self.samples = Arc::default();
         self.cancel_playback();
@@ -362,6 +362,15 @@ fn with_components<R>(guid: u64, read: impl FnOnce(&mut SavedComponents) -> R) -
     }
 }
 
+/// Counts a refused call of `ScriptCore.Animation` and names the object and
+/// the refusing check under `OPENHOOD_QUERY_TRACE`.
+fn refuse_animation(entry: &'static str, guid: u64, check: &str) {
+    if super::sacs::query_trace() {
+        eprintln!("ANIMATION_FAIL entry={entry} object={guid:016X} check={check}");
+    }
+    record_unimplemented(entry);
+}
+
 pub(crate) fn measure_displacement(id: u64, bytes: [u8; 16]) -> [f32; 3] {
     let component = with_components(id, |c| c.has_animation_component());
     if !matches!(component, Known::Saved(true)) {
@@ -382,7 +391,7 @@ pub(crate) fn has_animation(guid: u64, priority: u32) -> u8 {
         Known::Missing => 0,
         Known::Saved(present) => u8::from(present),
         Known::Unmodelled => {
-            record_unimplemented("Animation_HasAnimation");
+            refuse_animation("Animation_HasAnimation", guid, "no_components");
             0
         }
     }
@@ -396,8 +405,10 @@ pub(crate) fn stop_all_animation(guid: u64) {
             tracks.stop_all();
         }
     });
-    if matches!(known, Known::Unmodelled) || !playback::dispatch_finished(guid) {
-        record_unimplemented("Animation_StopAllAnimation");
+    if matches!(known, Known::Unmodelled) {
+        refuse_animation("Animation_StopAllAnimation", guid, "no_components");
+    } else if !playback::dispatch_finished(guid) {
+        refuse_animation("Animation_StopAllAnimation", guid, "finished_callback");
     }
 }
 
@@ -409,8 +420,10 @@ pub(crate) fn play_pose(guid: u64, priority: u32, clip: [u8; 16]) {
             tracks.hold(priority, clip);
         }
     });
-    if matches!(known, Known::Unmodelled) || !playback::dispatch_finished(guid) {
-        record_unimplemented("Animation_PlayPose");
+    if matches!(known, Known::Unmodelled) {
+        refuse_animation("Animation_PlayPose", guid, "no_components");
+    } else if !playback::dispatch_finished(guid) {
+        refuse_animation("Animation_PlayPose", guid, "finished_callback");
     }
 }
 
@@ -423,7 +436,11 @@ pub(crate) fn force_discontinuous_on_parenting(guid: u64, enabled: bool) {
         }
     });
     if matches!(known, Known::Unmodelled) {
-        record_unimplemented("Animation_EnableDisableForceDiscontinuousOnParenting");
+        refuse_animation(
+            "Animation_EnableDisableForceDiscontinuousOnParenting",
+            guid,
+            "no_components",
+        );
     }
 }
 
@@ -478,7 +495,7 @@ pub(crate) fn reset_bind_pose(guid: u64, level: bool) {
 pub(crate) fn set_look_ats_hidden(guid: u64, hidden: bool) {
     let known = with_components(guid, |components| components.set_look_ats_hidden(hidden));
     if matches!(known, Known::Unmodelled) {
-        record_unimplemented("Animation_SetLookAtsHidden");
+        refuse_animation("Animation_SetLookAtsHidden", guid, "no_components");
     }
 }
 
@@ -486,7 +503,11 @@ pub(crate) fn set_look_ats_hidden(guid: u64, hidden: bool) {
 pub(crate) fn scuba_diving(guid: u64, enabled: bool) {
     let known = with_components(guid, |components| components.set_scuba(enabled));
     if matches!(known, Known::Unmodelled) {
-        record_unimplemented("Animation_EnableDisableScubaDivingMode");
+        refuse_animation(
+            "Animation_EnableDisableScubaDivingMode",
+            guid,
+            "no_components",
+        );
     }
 }
 
