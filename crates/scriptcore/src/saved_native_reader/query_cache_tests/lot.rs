@@ -487,6 +487,62 @@ fn a_hidden_owner_returns_where_it_stands_after_leaving_its_lot() -> anyhow::Res
     Ok(())
 }
 
+/// Clears the level of the owner's own Location, as leaving every lot does.
+fn clear_own_level() {
+    let mut readers = READERS.lock().unwrap();
+    let world = &mut readers.active.as_mut().unwrap().world;
+    let (group, location) = {
+        let object = world.get(world.handle_for_guid(17).unwrap()).unwrap();
+        (object.group, object.location.unwrap())
+    };
+    let level = i32::MAX;
+    world
+        .set_placement(17, group, NativeLocation { level, ..location })
+        .unwrap();
+}
+
+/// A venue takes its tables off the lot and hangs them back into the same
+/// slots. The slot gives a table the lot and level of its parent, while its
+/// own Location still names no level.
+#[test]
+fn an_owner_hung_back_into_a_slot_registers_on_the_level_of_its_parent() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mounted = mount_shape_owner()?;
+    set_hidden(true);
+    clear_own_level();
+    move_to(31.);
+    set_hidden(false);
+    assert_outline(&shape_outline(), &shifted(1.));
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+/// The original registers a footprint without a level on level 0.
+#[test]
+fn a_placement_without_a_level_registers_on_level_zero() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mounted = mount_shape_owner()?;
+    READERS
+        .lock()
+        .unwrap()
+        .active
+        .as_mut()
+        .unwrap()
+        .locations
+        .get_mut(&17)
+        .unwrap()
+        .level = i32::MAX;
+    clear_own_level();
+    move_to(31.);
+    assert_outline(&shape_outline(), &shifted(1.));
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
 #[test]
 fn an_undone_deletion_returns_the_shape_where_the_object_stands() -> anyhow::Result<()> {
     let _fixture = TEST_WORLD

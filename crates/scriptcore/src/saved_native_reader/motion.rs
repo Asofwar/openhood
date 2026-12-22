@@ -148,25 +148,38 @@ pub(super) fn carry_shapes(reader: &mut Reader, guid: u64) {
         return;
     }
     let before = poses.registered;
-    let level = reader
-        .world
-        .handle_for_guid(guid)
-        .and_then(|handle| reader.world.get(handle)?.location)
-        .map(|location| location.level);
-    // The footprint is registered where the object stands. Without a cached
+    // The footprint is registered where the object stands. A cached placement
+    // names both lot and level. For an attached object it is the one of its
+    // topmost parent, while the object's own Location may still have no level
+    // from the time it spent outside every lot. Without a cached
     // placement (as after detaching an object the global manager holds) the
     // lot under its position decides, by the rule route placement uses; lot 0
     // is outside every lot.
-    let lot = reader
-        .locations
-        .get(&guid)
-        .map(|placed| placed.lot)
-        .or_else(|| {
-            let global = reader.global_object_group;
-            let group =
-                manager_for_position(global, &reader.lot_ids, Some(&*routing), 0, after?.position)?;
-            Some(if group == global { 0 } else { group })
-        });
+    let global = reader.global_object_group;
+    let (lot, level) = match reader.locations.get(&guid) {
+        Some(placed) => (Some(placed.lot), Some(placed.level)),
+        None => {
+            let position = after.map(|pose| pose.position);
+            let group = position.and_then(|position| {
+                manager_for_position(global, &reader.lot_ids, Some(&*routing), 0, position)
+            });
+            let own = reader
+                .world
+                .handle_for_guid(guid)
+                .and_then(|handle| reader.world.get(handle)?.location);
+            let level = match (own, group, position) {
+                (Some(own), Some(lot), Some(position))
+                    if own.level == i32::MAX && lot != global =>
+                {
+                    location_at(own, lot, global, position, false).map(|(found, _)| found.level)
+                }
+                _ => own.map(|own| own.level),
+            };
+            (group.map(|id| if id == global { 0 } else { id }), level)
+        }
+    };
+    // The original registers a footprint without a level on level 0.
+    let level = level.map(|level| if level == i32::MAX { 0 } else { level });
     let carried = if let Some(exterior) = routing.blockers.exterior_info(guid) {
         let state = match reader.footprints.get(&guid) {
             Some(super::footprints::ObjectFootprint::Loaded(state)) => Some(state),
