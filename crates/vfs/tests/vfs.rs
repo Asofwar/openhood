@@ -201,6 +201,132 @@ fn discovers_addons_and_applies_mod_config_priorities() {
     );
 }
 
+/// An installation with a full build of the base game and of three packs, and
+/// the patches of four levels under the base game.
+fn patched_install(root: &Path) {
+    let full = |path: &str, priority: i32| {
+        package(
+            &root
+                .join(path)
+                .join("GameData/Shared/Packages/FullBuild.package"),
+            &[(KEY, path.as_bytes(), false), (OTHER, b"full", false)],
+        );
+        fs::write(
+            root.join(path).join("GameData/Shared/Resource.cfg"),
+            format!("Priority {priority}\nPackedFile Packages/FullBuild*.package\n"),
+        )
+        .unwrap();
+    };
+    for (path, priority) in [("", -798), ("EP1", -792), ("EP3", -768)] {
+        full(path, priority);
+    }
+    for (level, priority) in [(2, -791), (4, -779), (6, -767)] {
+        patch(
+            &root.join("GameData/Shared/DeltaPackages"),
+            level,
+            priority,
+            b"base",
+        );
+    }
+}
+
+fn patch(directory: &Path, level: u32, priority: i32, tag: &[u8]) {
+    let name = format!("p{level:02}/DeltaBuild_p{level:02}.package");
+    let own = Tgi {
+        instance: level.into(),
+        ..OTHER
+    };
+    package(
+        &directory.join(&name),
+        &[(own, tag, false), (KEY, tag, false)],
+    );
+    let config = format!("# patch\nPriority {priority}\nPackedFile {name}\nGroup 0x1 Audio\n");
+    fs::write(directory.join(format!("p{level:02}.cfg")), config).unwrap();
+}
+
+fn mounted(root: &Path, index: &Path) -> Vfs {
+    let install = GameInstall::discover(root).unwrap();
+    Vfs::with_cache(install.sources().to_vec(), index).unwrap()
+}
+
+#[test]
+fn a_patch_lies_above_the_full_build_of_its_pack_only() {
+    let temp = tempfile::tempdir().unwrap();
+    patched_install(temp.path());
+    let vfs = mounted(temp.path(), &temp.path().join("index"));
+    let level = |level| {
+        vfs.get(&Tgi {
+            instance: level,
+            ..OTHER
+        })
+    };
+    // No patch of a pack that is not installed.
+    assert!(level(2).is_some() && level(4).is_none() && level(6).is_some());
+    let owner = |key| vfs.source(&vfs.get(&key).unwrap()).unwrap();
+    assert!(owner(KEY).0.ends_with("p06/DeltaBuild_p06.package"));
+    // The patch belongs to its pack, whose other resources stay.
+    assert_eq!(owner(KEY).1, "EP3");
+    assert_eq!(owner(OTHER).1, "EP3");
+}
+
+#[test]
+fn a_patch_below_another_pack_does_not_reach_its_resources() {
+    let temp = tempfile::tempdir().unwrap();
+    patched_install(temp.path());
+    fs::remove_file(temp.path().join("GameData/Shared/DeltaPackages/p06.cfg")).unwrap();
+    let vfs = mounted(temp.path(), &temp.path().join("index"));
+    assert_eq!(vfs.read(&vfs.get(&KEY).unwrap()).unwrap().as_ref(), b"EP3");
+}
+
+#[test]
+fn the_latest_pack_replaces_single_patches_of_the_base_game() {
+    let temp = tempfile::tempdir().unwrap();
+    patched_install(temp.path());
+    let tag = |vfs: &Vfs, instance| {
+        let row = vfs.get(&Tgi { instance, ..OTHER }).unwrap();
+        vfs.read(&row).unwrap().into_owned()
+    };
+    // A copy in an earlier pack is never mounted.
+    patch(
+        &temp.path().join("EP1/GameData/Shared/DeltaPackages"),
+        2,
+        -791,
+        b"ep1",
+    );
+    let vfs = mounted(temp.path(), &temp.path().join("earlier"));
+    assert_eq!(tag(&vfs, 2), b"base");
+    patch(
+        &temp.path().join("EP3/GameData/Shared/DeltaPackages"),
+        2,
+        -791,
+        b"ep3",
+    );
+    let vfs = mounted(temp.path(), &temp.path().join("latest"));
+    assert_eq!(
+        (tag(&vfs, 2), tag(&vfs, 6)),
+        (b"ep3".to_vec(), b"base".to_vec())
+    );
+}
+
+#[test]
+fn an_unknown_line_of_a_patch_config_mounts_nothing_and_stops_nothing() {
+    let temp = tempfile::tempdir().unwrap();
+    patched_install(temp.path());
+    let config = temp.path().join("GameData/Shared/DeltaPackages/p06.cfg");
+    let file = "PackedFile p06/DeltaBuild_p06.package\n";
+    let top = |text: String| {
+        fs::write(&config, text).unwrap();
+        let vfs = mounted(temp.path(), &temp.path().join("index"));
+        vfs.read(&vfs.get(&KEY).unwrap()).unwrap().into_owned()
+    };
+    // Without a known priority the package has no place.
+    for lost in ["", "Priority high\n", "Priority -767\nSelect Language\n"] {
+        assert_eq!(top(format!("{lost}{file}")), b"EP3", "{lost}");
+    }
+    let odd = format!("Scan ../x\nSelect Language\nPriority 9\nEnd\nPriority -767\n{file}");
+    assert_eq!(top(odd), b"base");
+}
+
 #[test]
 fn mounts_only_the_named_profile_preset_package_at_priority_zero() {
     let temp = tempfile::tempdir().unwrap();

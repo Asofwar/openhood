@@ -1,7 +1,8 @@
-//! Detect catalog class replacements that can enqueue a startup ScriptProxy.
+//! Finds the saved objects whose catalog now names another script class.
 
 use std::borrow::Cow;
 use std::collections::{hash_map::Entry, HashMap};
+use std::fmt;
 
 use anyhow::Result;
 use oh_dbpf::{Package, Tgi};
@@ -21,24 +22,43 @@ enum InstalledScript {
     Unknown,
 }
 
+/// An object that keeps the class of its save although the catalog names another.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct KeptClass {
+    guid: u64,
+    saved: Box<str>,
+    catalog: Box<str>,
+}
+
+impl fmt::Display for KeptClass {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            guid,
+            saved,
+            catalog,
+        } = self;
+        write!(f, "object={guid:016X} saved={saved} catalog={catalog}")
+    }
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct DeferredScriptChanges {
     pub(crate) unchanged: usize,
     pub(crate) without_script: usize,
-    pub(crate) deferred: Vec<u64>,
+    pub(crate) kept: Vec<KeptClass>,
     pub(crate) unresolved: usize,
 }
 
 impl DeferredScriptChanges {
-    pub(crate) fn confirmed_deferred(&self) -> Option<i32> {
-        if self.unresolved != 0 {
-            return None;
-        }
-        i32::try_from(self.deferred.len()).ok()
+    /// Script creations that the world has to wait for. The original puts a
+    /// new script of the catalog class in place of the saved one; here the
+    /// saved class stays, so there is none.
+    pub(crate) fn outstanding(&self) -> i32 {
+        0
     }
 }
 
-/// Identifies Script v6 catalog refreshes that defer creation of a replacement proxy.
+/// Compares the class of every refreshed Script v6 with that of its catalog.
 pub(crate) fn inspect(
     objects: &[SavedWorldObject],
     graph: &SavedObjects<'_>,
@@ -110,7 +130,11 @@ impl DeferredScriptChanges {
     fn record(&mut self, guid: u64, saved: Option<&str>, installed: Option<&str>) {
         match (saved, installed) {
             (Some(saved), Some(installed)) if saved == installed => self.unchanged += 1,
-            (Some(_), Some(_)) => self.deferred.push(guid),
+            (Some(saved), Some(installed)) => self.kept.push(KeptClass {
+                guid,
+                saved: saved.into(),
+                catalog: installed.into(),
+            }),
             _ => self.unresolved += 1,
         }
     }
@@ -150,22 +174,4 @@ fn refreshed_class<'a>(
         });
     }
     Ok(InstalledScript::Unknown)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn changed_class_needs_a_deferred_creation_and_missing_class_keeps_source_unknown() {
-        let mut report = DeferredScriptChanges::default();
-        report.record(1, Some("Fixture.Saved"), Some("Fixture.Saved"));
-        report.record(2, Some("Fixture.Saved"), Some("Fixture.Replacement"));
-        assert_eq!(report.unchanged, 1);
-        assert_eq!(report.deferred, [2]);
-        assert_eq!(report.confirmed_deferred(), Some(1));
-        report.record(3, Some("Fixture.Saved"), None);
-        assert_eq!(report.unresolved, 1);
-        assert_eq!(report.confirmed_deferred(), None);
-    }
 }

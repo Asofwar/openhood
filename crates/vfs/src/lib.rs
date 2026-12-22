@@ -274,6 +274,13 @@ impl Vfs {
         self.read_indexed(resource)
     }
 
+    /// Whether the winning package only marks the resource as removed, as the
+    /// patches do. The key stays in the index and hides the older copies, but
+    /// [`Self::read`] fails.
+    pub fn is_removed(&self, resource: &ResourceRef) -> Result<bool> {
+        Ok(!self.locate(resource)?.2.has_stream())
+    }
+
     /// The resource to read later, apart from this VFS. It shares the open
     /// package. A removed copy is an error here already.
     pub fn stored(&self, resource: &ResourceRef) -> Result<StoredResource> {

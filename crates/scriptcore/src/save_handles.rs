@@ -2526,13 +2526,16 @@ pub(crate) fn stage_native_world(
                 );
                 let _ = writeln!(
                     io::stdout().lock(),
-                    "BOOT_STAGE\tChecked OBJN deferred catalog scripts ({} unchanged, {} without Script, {} replacements, {} unresolved)",
+                    "BOOT_STAGE\tChecked OBJN deferred catalog scripts ({} unchanged, {} without Script, {} with another class, {} unresolved)",
                     report.unchanged,
                     report.without_script,
-                    report.deferred.len(),
+                    report.kept.len(),
                     report.unresolved
                 );
-                report.confirmed_deferred()
+                for kept in &report.kept {
+                    let _ = writeln!(io::stdout().lock(), "SAVED_CLASS_KEPT {kept}");
+                }
+                Some(report.outstanding())
             })
         }
         _ => None,

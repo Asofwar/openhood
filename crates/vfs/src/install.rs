@@ -16,10 +16,14 @@ const MATCH_OPTIONS: MatchOptions = MatchOptions {
 
 const USER_PRESETS: &str = "userPresets.package";
 
+/// The packs by product level. The base game is level 1, the first pack 2.
 const PACK_ORDER: &[&str] = &[
-    "EP1", "SP1", "EP2", "SP2", "EP3", "SP3", "EP4", "SP4", "EP5", "SP5", "EP6", "SP6", "EP7",
-    "SP7", "EP8", "SP8", "EP9", "SP9", "EP10", "EP11",
+    "EP1", "SP1", "EP2", "SP2", "EP3", "SP3", "EP4", "SP4", "EP5", "SP5", "EP6", "SP6", "SP7",
+    "EP7", "EP8", "SP8", "EP9", "EP10", "SP9", "EP11",
 ];
+
+/// The patches of every product level, one `pNN.cfg` with its packages each.
+const DELTA_PACKAGES: &str = "GameData/Shared/DeltaPackages";
 
 /// An explicitly located base game and its discovered content sources.
 #[derive(Debug)]
@@ -42,11 +46,18 @@ impl GameInstall {
             sources: Vec::new(),
         };
         install.add_layer(&root, "Base game", -10_000)?;
+        let mut levels = vec![(1, "Base game")];
+        let mut latest = root.clone();
         for (order, label) in PACK_ORDER.iter().enumerate() {
             let path = root.join(label);
             if path.join("GameData").is_dir() {
                 install.add_layer(&path, label, -9_000 + order as i32 * 8)?;
+                levels.push((order + 2, label));
+                latest = path;
             }
+        }
+        for (level, label) in levels {
+            install.add_delta_packages([&latest, &root], level, label)?;
         }
         Ok(install)
     }
@@ -131,6 +142,8 @@ impl GameInstall {
             }
         }
         files.sort_unstable();
+        let deltas = root.join(DELTA_PACKAGES);
+        files.retain(|path| !path.starts_with(&deltas));
         for path in files {
             let priority = matching_priority(root, &path, &rules).unwrap_or_else(|| {
                 let name = path
@@ -149,6 +162,29 @@ impl GameInstall {
                 }
             });
             self.add_file(path, label, priority);
+        }
+        Ok(())
+    }
+
+    /// Mounts the patches of one installed level. The game looks for the
+    /// level's file under the latest installed pack, then under the base game,
+    /// and mounts nothing else from these directories.
+    fn add_delta_packages(&mut self, roots: [&Path; 2], level: usize, label: &str) -> Result<()> {
+        for root in roots {
+            let directory = root.join(DELTA_PACKAGES);
+            let config = directory.join(format!("p{level:02}.cfg"));
+            if !config.is_file() {
+                continue;
+            }
+            let rules = read_delta_rules(&config)?;
+            let mut files = find_packages(&directory)?;
+            files.sort_unstable();
+            for path in files {
+                if let Some(priority) = matching_priority(&directory, &path, &rules) {
+                    self.add_file(path, label, priority);
+                }
+            }
+            break;
         }
         Ok(())
     }
@@ -223,12 +259,7 @@ fn read_rules(scope: &Path, path: &Path) -> Result<Option<Vec<Rule>>> {
             }
         }
         if directive.eq_ignore_ascii_case("packedfile") {
-            let pattern = if let Some(quoted) = args.strip_prefix('"') {
-                quoted.split_once('"').map(|(pattern, _)| pattern)
-            } else {
-                args.split_whitespace().next()
-            }
-            .with_context(|| {
+            let pattern = packed_file(args).with_context(|| {
                 format!(
                     "invalid PackedFile at {}:{}",
                     path.display(),
@@ -248,6 +279,68 @@ fn read_rules(scope: &Path, path: &Path) -> Result<Option<Vec<Rule>>> {
         }
     }
     Ok(Some(rules))
+}
+
+fn packed_file(args: &str) -> Option<&str> {
+    if let Some(quoted) = args.strip_prefix('"') {
+        quoted.split_once('"').map(|(pattern, _)| pattern)
+    } else {
+        args.split_whitespace().next()
+    }
+}
+
+/// Reads a `pNN.cfg`. A line whose effect is not known is named in the log
+/// and skipped, with the packages whose priority would depend on it.
+fn read_delta_rules(path: &Path) -> Result<Vec<Rule>> {
+    let bytes = fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
+    let config = String::from_utf8_lossy(&bytes);
+    let mut rules = Vec::new();
+    let mut priority = None;
+    let mut conditional = 0usize;
+    for (index, line) in config.trim_start_matches('\u{feff}').lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (directive, args) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+        let args = args.trim();
+        let known = match directive.to_ascii_lowercase().as_str() {
+            "select" => {
+                conditional += 1;
+                false
+            }
+            "end" => {
+                conditional = conditional.saturating_sub(1);
+                false
+            }
+            _ if conditional != 0 => false,
+            // Names for groups and types; they mount nothing.
+            "group" | "filetype" => true,
+            "priority" => {
+                let number = args.split_whitespace().next();
+                priority = number.and_then(|number| number.parse().ok());
+                priority.is_some()
+            }
+            "packedfile" => {
+                let pattern = packed_file(args)
+                    .and_then(|pattern| within_scope(Path::new(""), pattern))
+                    .and_then(|pattern| Pattern::new(&pattern).ok());
+                let rule = pattern.zip(priority);
+                let known = rule.is_some();
+                rules.extend(rule.map(|(pattern, priority)| Rule { pattern, priority }));
+                known
+            }
+            _ => false,
+        };
+        if !known {
+            eprintln!(
+                "VFS_CONFIG_SKIPPED path={:?} line={} text={line:?}",
+                path.display().to_string(),
+                index + 1
+            );
+        }
+    }
+    Ok(rules)
 }
 
 fn within_scope(directory: &Path, pattern: &str) -> Option<String> {
