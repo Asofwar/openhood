@@ -42,8 +42,8 @@ pub(crate) enum Roof {
     None,
     /// The highest roof surface over the point.
     At(f32),
-    /// A roof whose surface is not modelled (diagonal and pagoda kinds)
-    /// covers the point: the wall runs up to the next floor instead.
+    /// A roof whose surface is not known covers the point, such as a pagoda
+    /// without its profile: the wall runs up to the next floor instead.
     Unresolved,
 }
 
