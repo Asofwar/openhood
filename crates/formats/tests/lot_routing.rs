@@ -150,6 +150,37 @@ fn reads_costs_across_variable_length_records() {
 }
 
 #[test]
+fn older_portal_records_end_before_the_door_and_the_variants() {
+    // The fields that a version adds: the wider permissions and the variants
+    // in 6, the door in 10.
+    for (version, size) in [(5u32, 90), (6, 98), (9, 98)] {
+        let mut bytes = fixture();
+        let first = 16 + 223 + 8;
+        bytes.splice(first + size..first + 102, []);
+        put_floats(&mut bytes, first + 40, [2.5]);
+        bytes[first + 36..first + 40].copy_from_slice(&(-1i32).to_le_bytes());
+        if version >= 6 {
+            bytes[first + 94..first + 98].copy_from_slice(&0u32.to_le_bytes());
+        }
+        let record = bytes[first..first + size].to_vec();
+        bytes.splice(first..first, record);
+        bytes[first - 8..first - 4].copy_from_slice(&version.to_le_bytes());
+        bytes[first - 4..first].copy_from_slice(&2u32.to_le_bytes());
+        bytes[16..20].copy_from_slice(&(8 + 2 * size as u32).to_le_bytes());
+        let costs = lot_routing::parse(&bytes).unwrap().portal_costs().unwrap();
+        assert_eq!(costs.len(), 2, "version {version}");
+        assert_eq!(costs[0], costs[1]);
+        assert_eq!((costs[1].owner, costs[1].cost), (0x031205, 2.5));
+        assert_eq!(costs[1].end.level, -1);
+        bytes[first - 8..first - 4].copy_from_slice(&4u32.to_le_bytes());
+        assert_eq!(
+            lot_routing::parse(&bytes).unwrap().portal_costs(),
+            Err(lot_routing::Error::PortalSection)
+        );
+    }
+}
+
+#[test]
 fn rejects_short_sections_and_does_not_read_unverified_portal_layouts() {
     let mut bytes = fixture();
     for length in 0..bytes.len() {
