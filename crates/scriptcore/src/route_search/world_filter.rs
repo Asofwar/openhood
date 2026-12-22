@@ -290,8 +290,8 @@ mod tests {
         let old = lot.shape(3, 19, 8, 1., 0);
         lot.leaf(0, &[(old, u64::MAX)]);
         let mut tables = lot.lot();
-        tables.connectivity.removed_footprints.push(101);
-        tables.connectivity.footprints.push(TunnelFootprint {
+        tables.connectivity_mut().removed_footprints.push(101);
+        tables.connectivity_mut().footprints.push(TunnelFootprint {
             id: 101,
             lot_id: 73,
             kind: TUNNEL,
@@ -316,10 +316,10 @@ mod tests {
             SavedSearchWorld::new(&objects, &package, [0x77], None, &|_, _| Some(0.)).unwrap();
         assert_eq!(world.connectivity_nodes(0x77), Ok(None));
         let mut lot = Fixture::default().lot();
-        lot.connectivity.lot_id = 0x77;
-        lot.connectivity.tunnels_built = true;
-        lot.connectivity.resize_areas(2);
-        lot.connectivity.areas[1].connected = true;
+        lot.connectivity_mut().lot_id = 0x77;
+        lot.connectivity_mut().tunnels_built = true;
+        lot.connectivity_mut().resize_areas(2);
+        lot.connectivity_mut().areas[1].connected = true;
         world.portals = Arc::from([(0x77, lot)]);
         assert_eq!(world.connectivity_nodes(0x77), Ok(Some(2)));
         assert_eq!(world.node_portals(0x77, 1), Ok(vec![]));

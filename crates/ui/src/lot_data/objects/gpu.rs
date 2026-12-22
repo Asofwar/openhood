@@ -72,12 +72,12 @@ impl PreparedObjectDraw<'_> {
 #[derive(Default)]
 struct DrawPlan {
     batches: BTreeMap<BatchKey, Range<u32>>,
-    /// Each fading tree has a batch of its own.
-    fading: Vec<FadingTree>,
+    /// Each fading object has a batch of its own.
+    fading: Vec<FadingObject>,
     stats: ObjectDrawStats,
 }
 
-struct FadingTree {
+struct FadingObject {
     key: BatchKey,
     instance: u32,
     opacity: f32,
@@ -181,11 +181,11 @@ impl<'a> CachePlan<'a> {
             }
             let end = start + opaque.len() as u32;
             plan.fading
-                .extend((end..).zip(&fading).map(|(instance, tree)| FadingTree {
+                .extend((end..).zip(&fading).map(|(instance, object)| FadingObject {
                     key: key.clone(),
                     instance,
-                    opacity: tree.opacity,
-                    distance: tree.distance,
+                    opacity: object.opacity,
+                    distance: object.distance,
                 }));
             if !opaque.is_empty() {
                 plan.batches.insert(key, start..end);
@@ -626,11 +626,12 @@ impl LotObjectGpu {
             mut fading,
             mut stats,
         } = plan;
-        // Blended trees go from far to near.
+        // Blended objects go from far to near.
         fading.sort_by(|a, b| b.distance.total_cmp(&a.distance));
-        let fading = fading
-            .into_iter()
-            .map(|tree| (tree.key, tree.instance..tree.instance + 1, tree.opacity));
+        let fading = fading.into_iter().map(|object| {
+            let instances = object.instance..object.instance + 1;
+            (object.key, instances, object.opacity)
+        });
         let batches: Vec<_> = batches
             .into_iter()
             .map(|(key, instances)| (key, instances, 1.))

@@ -198,6 +198,45 @@ pub unsafe extern "system" fn oh_saved_visit_suppressed_models_v1(
     }
 }
 
+/// The opacity of one model that is neither solid nor transparent.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FadedModelV1 {
+    pub guid: u64,
+    pub opacity: f32,
+}
+
+pub type FadedModelSinkV1 = extern "system" fn(*mut c_void, *const FadedModelV1);
+pub type VisitFadedModelsV1 =
+    unsafe extern "system" fn(*const u64, usize, Option<FadedModelSinkV1>, *mut c_void) -> i32;
+
+/// Visits the half-transparent models among the owners. The rest are solid or
+/// absent from the frame.
+///
+/// # Safety
+/// The caller lends `count` aligned and initialized owner IDs, and a valid
+/// context for all callbacks. A callback must not retain a borrowed row.
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "system" fn oh_saved_visit_faded_models_v1(
+    ids: *const u64,
+    count: usize,
+    sink: Option<FadedModelSinkV1>,
+    context: *mut c_void,
+) -> i32 {
+    // SAFETY: the caller lends the ID array and callback context for this visit.
+    unsafe {
+        visit(
+            ids,
+            count,
+            sink,
+            context,
+            crate::saved_native_reader::scene_entry::faded_models,
+        )
+    }
+}
+
 /// Visits a complete snapshot outside the reader lock.
 ///
 /// # Safety
