@@ -523,6 +523,18 @@ impl NativeObjects {
         objects: impl IntoIterator<Item = NativeObjectState>,
         slots: impl IntoIterator<Item = ((u64, u32), [[f32; 4]; 3])>,
     ) -> Result<Self> {
+        let slots = slots
+            .into_iter()
+            .map(|((parent, slot), matrix)| ((parent, slot, false), matrix));
+        Self::from_saved_with_links(objects, slots)
+    }
+
+    /// As [`Self::from_saved_with_slots`], with frames for links to rig bones
+    /// too. The flag in the key tells that the hash names a bone, not a slot.
+    pub fn from_saved_with_links(
+        objects: impl IntoIterator<Item = NativeObjectState>,
+        slots: impl IntoIterator<Item = ((u64, u32, bool), [[f32; 4]; 3])>,
+    ) -> Result<Self> {
         let objects: Vec<_> = objects.into_iter().collect();
         let mut parents = HashMap::with_capacity(objects.len());
         for object in &objects {
@@ -1440,11 +1452,12 @@ impl NativeObjects {
         Some(true)
     }
 
-    /// Current rigid transform, before converting to an affine basis.
+    /// Current rigid Transform pose, before converting to an affine basis.
+    /// It composes the static slot frames, not an animated joint.
     /// Available on saved placements with a fully resolved static slot chain.
     pub fn saved_world_transform(&self, guid: u64) -> Option<NativeTransform> {
         let index = (self.handle_for_guid(guid)? - self.first_handle) as usize;
-        self.world_poses.get(index)?.map(|pose| pose.transform)
+        self.world_poses.get(index)?.map(|pose| pose.body)
     }
 
     /// World rotation and translation of both loaded and runtime objects.
@@ -1455,6 +1468,18 @@ impl NativeObjects {
         }
         let (local, parent) = self.edit_frame(guid)?;
         Some(parent.map_or(local, |frame| frame.compose_child(local)))
+    }
+
+    /// The world pose the Transform component reports: composed through the
+    /// static slot frames. It differs from [`Self::world_pose`], the shown
+    /// one, only below an animated joint.
+    pub fn transform_pose(&self, guid: u64) -> Option<NativeWorldPose> {
+        match self.pose_for_handle(self.handle_for_guid(guid)?) {
+            Some(pose) if pose.body != pose.transform => {
+                Some(NativeWorldPose::from_affine(affine(pose.body)))
+            }
+            _ => self.world_pose(guid),
+        }
     }
 
     /// Returns the current world pose, if the placement chain is supported.
@@ -1525,7 +1550,7 @@ fn resolve_world_poses(
     by_guid: &HashMap<u64, u32>,
     first: u32,
     parent_order: Vec<u64>,
-    slots: impl IntoIterator<Item = ((u64, u32), Affine)>,
+    slots: impl IntoIterator<Item = ((u64, u32, bool), Affine)>,
 ) -> (Vec<Option<SavedPose>>, SavedChildren) {
     let mut by_slot = HashMap::new();
     for (key, matrix) in slots {
@@ -1549,10 +1574,10 @@ fn resolve_world_poses(
                 };
                 // The second saved byte asks for a slot on a rig bone; the
                 // first only registers the child as the slot's holder.
-                if parent.flags[1] != 0 {
-                    return None;
-                }
-                let slot = by_slot.get(&(parent.guid, parent.slot_hash))?.as_ref()?;
+                let bone = parent.flags[1] != 0;
+                let slot = by_slot
+                    .get(&(parent.guid, parent.slot_hash, bone))?
+                    .as_ref()?;
                 // An unresolved ancestor can leave its own slot when its parent
                 // is destroyed. Keep the static edges below it for that update.
                 let pose = poses[index_for(parent.guid)].map(|holder| holder.child(slot, local));

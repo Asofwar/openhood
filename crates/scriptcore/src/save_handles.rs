@@ -471,11 +471,15 @@ fn verify_managed_load(reader: &SavedNativeReader, status: i32) -> Result<()> {
     Ok(())
 }
 
-type StaticSlotMatrix = ((u64, u32), [[f32; 4]; 3]);
+/// Parent, slot or bone hash, whether it names a bone, and the frame.
+type StaticSlotMatrix = ((u64, u32, bool), [[f32; 4]; 3]);
 
+/// The static frames of the saved links. `resting_bone` gives the rest pose of
+/// a rig bone, for a bone that no slot of its owner follows.
 fn saved_static_slots(
     saved: &SavedWorldObjects,
     mut load: impl FnMut(Tgi) -> Option<lot::SlotTable>,
+    mut resting_bone: impl FnMut(Tgi, u32) -> Option<[[f32; 4]; 3]>,
 ) -> Vec<StaticSlotMatrix> {
     let slot_resources: HashMap<u64, Tgi> = saved
         .objects
@@ -490,21 +494,37 @@ fn saved_static_slots(
         .iter()
         .filter_map(|object| object.transform.as_ref()?.parent.as_ref())
         // Slots named by hash bind whatever the holder byte says; the second
-        // byte asks for a rig bone slot instead.
-        .filter(|parent| parent.flags[1] == 0)
-        .map(|parent| (parent.object_id, parent.slot_hash))
+        // byte asks for a rig bone instead.
+        .map(|parent| (parent.object_id, parent.slot_hash, parent.flags[1] != 0))
+        .collect();
+    let rigs: HashMap<u64, Tgi> = saved
+        .objects
+        .iter()
+        .filter_map(|object| Some((object.guid, object.animation_rig?)))
         .collect();
     let mut by_resource = HashMap::<Tgi, Option<lot::SlotTable>>::new();
     attached
         .into_iter()
-        .filter_map(|pair @ (parent, name)| {
-            let key = *slot_resources.get(&parent)?;
-            let rows = by_resource.entry(key).or_insert_with(|| load(key));
-            rows.as_ref()?
-                .static_placement_matrix(name)
-                .map(|matrix| (pair, matrix))
+        .filter_map(|link @ (parent, name, bone)| {
+            let rows = slot_resources.get(&parent).and_then(|&key| {
+                let rows = by_resource.entry(key).or_insert_with(|| load(key));
+                rows.as_ref()
+            });
+            let matrix = if bone {
+                rows.and_then(|rows| Some(rows.bone_slot(name)?.matrix))
+                    .or_else(|| resting_bone(*rigs.get(&parent)?, name))
+            } else {
+                rows?.static_placement_matrix(name)
+            };
+            matrix.map(|matrix| (link, matrix))
         })
         .collect()
+}
+
+fn saved_resting_bone(rig: Tgi, bone: u32) -> Option<[[f32; 4]; 3]> {
+    let bytes = crate::object_factory::saved_or_catalog(rig).ok()??;
+    let rig = oh_formats::rig::parse(&bytes).ok()?;
+    oh_world::native_objects::attachment::resting_bone_frame(&rig, bone)
 }
 
 #[derive(Clone, Copy)]
@@ -2435,7 +2455,7 @@ fn saved_placed_locations(
             let mut root = object;
             while let Some(parent) = root.transform?.parent {
                 // A rig bone slot binds only when the parent's rig has it.
-                if parent.flags[1] != 0 {
+                if parent.flags[1] != 0 && world.world_pose(root.guid).is_none() {
                     return None;
                 }
                 root = world.get(world.handle_for_guid(parent.guid)?)?;
@@ -2735,10 +2755,12 @@ pub(crate) fn stage_native_world(
             "BOOT_STAGE\tMoved saved stairs to their bottom slots ({settled})"
         );
     }
-    let slots = saved_static_slots(&saved, |key| {
-        crate::slots::read_slot_resource(key, |bytes| Ok(lot::parse_slot_table(bytes)?)).ok()
-    });
-    let mut world = NativeObjects::from_saved_with_slots(objects, slots)?;
+    let slots = saved_static_slots(
+        &saved,
+        |key| crate::slots::read_slot_resource(key, |bytes| Ok(lot::parse_slot_table(bytes)?)).ok(),
+        saved_resting_bone,
+    );
+    let mut world = NativeObjects::from_saved_with_links(objects, slots)?;
     for object in &saved.objects {
         if object.effect {
             world.mark_saved_effect(object.guid);
@@ -4367,11 +4389,15 @@ mod tests {
             .iter()
             .filter_map(|object| object.transform.as_ref()?.parent.as_ref())
             .any(|parent| shelf_guids.contains(&parent.object_id) && parent.flags[1] != 0));
-        let matrices = saved_static_slots(&saved, |key| {
-            load(key)
-                .ok()
-                .and_then(|bytes| lot::parse_slot_table(&bytes).ok())
-        });
+        let matrices = saved_static_slots(
+            &saved,
+            |key| {
+                load(key)
+                    .ok()
+                    .and_then(|bytes| lot::parse_slot_table(&bytes).ok())
+            },
+            |_, _| None,
+        );
         let objects: HashMap<_, _> = saved
             .objects
             .iter()
@@ -4379,7 +4405,10 @@ mod tests {
             .collect();
         let mut by_resource = HashMap::new();
         let mut containment_matrices = 0;
-        for &((parent, name), matrix) in &matrices {
+        for &((parent, name, bone), matrix) in &matrices {
+            if bone {
+                continue;
+            }
             let key = objects[&parent].slots.context("missing parent slot key")?;
             let table = by_resource
                 .entry(key)
@@ -4468,6 +4497,46 @@ mod tests {
         assert_eq!(lots, [46, 38]);
         let unsupported = staged.reader.unsupported_calls()?;
         assert_eq!(unsupported.get("World_GetLotType"), None);
+        Ok(())
+    }
+
+    /// The save keeps two objects on rig bones of their owners.
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save and installed slot resources"]
+    fn saved_bone_links_have_a_static_frame() -> Result<()> {
+        let path = std::env::var_os("OPENHOOD_BOOT_SAVE").context("missing save slot")?;
+        let slot = IndexedSaveSlot::open(std::path::Path::new(&path))?;
+        let bytes = slot.active_world_objects()?;
+        let graph = save_objects::parse(&bytes)?;
+        let saved = saved_world_objects::parse(slot.active_world(), &graph)?;
+        let frames: HashMap<_, _> = saved_static_slots(
+            &saved,
+            |key| {
+                crate::slots::find_slot_resource(key, |bytes| Ok(lot::parse_slot_table(bytes)?))
+                    .ok()?
+            },
+            saved_resting_bone,
+        )
+        .into_iter()
+        .collect();
+        let links = saved.objects.iter().filter_map(|object| {
+            let parent = object.transform.as_ref()?.parent.as_ref()?;
+            (parent.flags[1] != 0).then_some((object, parent))
+        });
+        let mut count = 0;
+        for (object, parent) in links {
+            let frame = frames.get(&(parent.object_id, parent.slot_hash, true));
+            eprintln!(
+                "{:016X} on {:016X}: effect {}, script {}, {frame:?}",
+                object.guid,
+                parent.object_id,
+                object.effect,
+                object.script.is_some()
+            );
+            assert!(frame.is_some(), "{:016X}", object.guid);
+            count += 1;
+        }
+        assert_eq!(count, 2);
         Ok(())
     }
 

@@ -97,7 +97,7 @@ fn apply(reader: &mut Reader, guid: u64, edit: Edit) -> Option<()> {
         }
         Edit::Position(position) => {
             // The detached setter has a separate manager and room update.
-            let current = world.world_pose(guid)?.position;
+            let current = world.transform_pose(guid)?.position;
             local.position = relative(NativeTransform {
                 position,
                 rotation: [0., 0., 0., 1.],

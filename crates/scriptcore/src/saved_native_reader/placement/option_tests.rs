@@ -1643,46 +1643,19 @@ pub(super) fn with_p01(run: impl FnOnce(&Arc<Package>)) {
     run(&package);
 }
 
-/// The frame of a bone is not known, so a Sim on one stands anywhere within
-/// the bone's reach of its holder, wherever it is shown. A bone without a
-/// known reach leaves every area open.
+/// A Sim on a bone stands at the static frame of the link, wherever the
+/// animated bone shows it.
 #[test]
-fn a_sim_on_a_bone_waits_wherever_the_bone_reaches() {
-    use crate::saved_native_reader::sight;
-    const RIG: Tgi = Tgi {
-        type_id: types::RIG,
-        group: 0,
-        instance: 0x109,
-    };
-    // The reach of the bone, the shift of a root and the lag of a link.
-    let far = |x| [FREE_SPOT[0] + x, FREE_SPOT[1], FREE_SPOT[2]];
-    for (frame, place, reach, answer) in [
-        ([20., 0., 0.], FREE_SPOT, Some(1.), None),
-        ([0., 0., 0.], far(30.), Some(1.), Some(true)),
-        ([0., 0., 0.], far(30.), Some(40.), None),
-        ([0., 0., 0.], far(30.), None, None),
-    ] {
+fn a_sim_on_a_bone_counts_at_the_static_frame() {
+    const HERE: [f32; 3] = [0., 0.4, 0.];
+    const AWAY: [f32; 3] = [20., 0.4, 0.];
+    for (frame, record, answer) in [(AWAY, HERE, false), (HERE, AWAY, true)] {
         with_lot_scene(FRAME, false, &Scene::default(), |_| {
             let jig = jig(FREE_MODEL);
             let holder = slot_holder(None);
-            stand(holder, place);
-            let dog = small_dog();
-            hold(dog, holder, true, frame, None);
-            {
-                let mut readers = READERS.lock().unwrap();
-                let reader = readers.active.as_mut().unwrap();
-                let group = |id| {
-                    let handle = reader.world.handle_for_guid(id).unwrap();
-                    reader.world.get(handle).unwrap().group
-                };
-                assert_eq!(group(dog), group(holder));
-                if let Some(reach) = reach {
-                    reader.animation_rigs.insert(holder, (RIG, false));
-                    sight::seed_bone_reach(RIG, 45, reach);
-                }
-            }
-            let found = beside_sims(jig);
-            assert_eq!(found, answer, "{frame:?} {place:?} {reach:?}");
+            stand(holder, FREE_SPOT);
+            hold(small_dog(), holder, true, frame, Some(record));
+            assert_eq!(beside_sims(jig), Some(answer), "{frame:?} {record:?}");
         });
     }
 }
