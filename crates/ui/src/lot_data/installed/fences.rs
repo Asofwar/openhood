@@ -22,7 +22,11 @@ use oh_formats::{
 use oh_vfs::Vfs;
 use oh_world::lot::{AssetKey, LotSpec, ObjectSpec};
 
-use super::{grid_point, resource, ObjectAppearance, WallHeights};
+use super::{
+    grid_point,
+    openings::{Fences, Section},
+    resource, ObjectAppearance, WallHeights,
+};
 
 /// How far above the floor the models stand that belong on top of a low wall.
 const ON_WALL: f32 = 1.;
@@ -44,6 +48,7 @@ pub(in crate::lot_data) struct Set {
     /// Posts off the lot or without a preset.
     skipped: usize,
     recipes: BTreeMap<Tgi, Recipe>,
+    issues: Vec<String>,
 }
 
 pub(super) fn read(
@@ -52,59 +57,24 @@ pub(super) fn read(
     keys: &BTreeMap<u16, Tgi>,
     segments: impl Iterator<Item = (u32, (Tgi, Recipe))>,
     program: impl Fn([u16; 3]) -> Option<(Tgi, Recipe)>,
-) -> Result<Set> {
+) -> Set {
     let mut set = Set::default();
     for (edge, (key, recipe)) in segments {
         set.segments.insert(edge, key);
         set.recipes.insert(key, recipe);
     }
-    let optional = |key: Tgi| -> Result<_> {
+    let stored = |key: Tgi| -> Result<_> {
         let entries = package.entries();
         let stored = entries.iter().any(|e| e.tgi == key && e.has_stream());
-        stored.then(|| resource(package, key)).transpose()
+        stored
+            .then(|| Ok(resource(package, key)?.into_owned()))
+            .transpose()
     };
-    let Some(posts) = optional(lot::companion_key(owner, fence_posts::TYPE))? else {
-        return Ok(set);
-    };
-    let posts = fence_posts::parse(&posts)?;
-    if posts.is_empty() {
-        return Ok(set);
+    // A lot with damaged posts keeps its segments and the finishes of its walls.
+    if let Err(error) = set.read_posts(stored, (owner, ground_level), keys, program) {
+        set.issues.push(format!("Fence posts: {error:#}"));
     }
-    let palette = optional(Tgi {
-        type_id: fence_posts::PALETTE_TYPE,
-        group: fence_posts::PALETTE_GROUP,
-        ..owner
-    })?;
-    let palette = palette.map_or(Ok(BTreeMap::new()), |data| {
-        fence_posts::parse_palette(&data)
-    })?;
-    // Many posts share a row of the palette.
-    let mut programs = BTreeMap::new();
-    for (row, style) in palette {
-        if let Some((key, recipe)) = program(style) {
-            programs.insert(row, key);
-            set.recipes.insert(key, recipe);
-        }
-    }
-    let heights = resource(
-        package,
-        Tgi {
-            type_id: types::LOT_GRID,
-            group: 0x0093_d6d4,
-            ..owner
-        },
-    )?;
-    let heights = lot::parse_height_grid(&heights)?;
-    for post in posts {
-        match place(&post, &heights, ground_level, keys) {
-            Some(placed) => set.posts.push(PlacedPost {
-                diffuse: programs.get(&post.finish).copied(),
-                ..placed
-            }),
-            None => set.skipped += 1,
-        }
-    }
-    Ok(set)
+    set
 }
 
 fn place(
@@ -127,13 +97,14 @@ fn place(
 }
 
 /// A fence preset with its proxies resolved to models.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct Preset {
     straight: Option<Tgi>,
     diagonal: Option<Tgi>,
     post: Option<Tgi>,
     half_wall: bool,
     lift: f32,
+    issues: Vec<String>,
 }
 
 fn installed_preset(vfs: &Vfs, key: Tgi) -> Result<Preset> {
@@ -142,54 +113,125 @@ fn installed_preset(vfs: &Vfs, key: Tgi) -> Result<Preset> {
     let FenceModels {
         half_wall, on_wall, ..
     } = models;
-    let model = |proxy: Option<Tgi>| -> Result<_> {
+    let mut issues = Vec::new();
+    let mut model = |proxy: Option<Tgi>| {
         // Presets without posts name a proxy that no package holds.
-        let Some(entry) = proxy.and_then(|proxy| vfs.get(&proxy)) else {
-            return Ok(None);
-        };
-        let model = super::proxy_model(vfs, &vfs.read(&entry)?)?;
-        model.context("missing fence model").map(Some)
+        let entry = proxy.and_then(|proxy| vfs.get(&proxy))?;
+        let read = || super::proxy_model(vfs, &vfs.read(&entry)?)?.context("missing fence model");
+        read()
+            .map_err(|error| issues.push(format!("{error:#}")))
+            .ok()
     };
     Ok(Preset {
-        straight: model(models.straight)?,
-        diagonal: model(models.diagonal)?,
-        post: model(models.post)?,
+        straight: model(models.straight),
+        diagonal: model(models.diagonal),
+        post: model(models.post),
         half_wall,
         lift: if on_wall { ON_WALL } else { 0. },
+        issues,
     })
 }
 
+/// Where a model stands, and whether it is on a low wall.
+#[derive(Clone, Copy)]
+enum Place {
+    Edge([[u32; 2]; 2], bool),
+    Post(Vec2, bool),
+}
+
 impl Set {
+    fn read_posts(
+        &mut self,
+        stored: impl Fn(Tgi) -> Result<Option<Vec<u8>>>,
+        (owner, ground_level): (Tgi, u32),
+        keys: &BTreeMap<u16, Tgi>,
+        program: impl Fn([u16; 3]) -> Option<(Tgi, Recipe)>,
+    ) -> Result<()> {
+        let Some(posts) = stored(lot::companion_key(owner, fence_posts::TYPE))? else {
+            return Ok(());
+        };
+        let posts = fence_posts::parse(&posts)?;
+        if posts.is_empty() {
+            return Ok(());
+        }
+        let palette = stored(Tgi {
+            type_id: fence_posts::PALETTE_TYPE,
+            group: fence_posts::PALETTE_GROUP,
+            ..owner
+        });
+        let palette = palette.and_then(|data| match data {
+            Some(data) => Ok(fence_posts::parse_palette(&data)?),
+            None => Ok(BTreeMap::new()),
+        });
+        let palette = palette.unwrap_or_else(|error| {
+            self.issues.push(format!("Fence post finishes: {error:#}"));
+            BTreeMap::new()
+        });
+        // Many posts share a row of the palette.
+        let mut programs = BTreeMap::new();
+        for (row, style) in palette {
+            if let Some((key, recipe)) = program(style) {
+                programs.insert(row, key);
+                self.recipes.insert(key, recipe);
+            }
+        }
+        let heights = stored(Tgi {
+            type_id: types::LOT_GRID,
+            group: 0x0093_d6d4,
+            ..owner
+        })?;
+        let heights = heights.context("missing floor heights")?;
+        let heights = lot::parse_height_grid(&heights)?;
+        for post in posts {
+            match place(&post, &heights, ground_level, keys) {
+                Some(placed) => self.posts.push(PlacedPost {
+                    diffuse: programs.get(&post.finish).copied(),
+                    ..placed
+                }),
+                None => self.skipped += 1,
+            }
+        }
+        Ok(())
+    }
+
     /// Puts up the segments and posts, and removes the edges from the walls
-    /// unless their preset has a low wall. Returns what could not be built.
+    /// unless their preset has a low wall. An edge whose preset cannot be read
+    /// keeps a low wall too. Returns what stands and what could not be built.
     pub(in crate::lot_data) fn apply(
         self,
         spec: &mut LotSpec,
         heights: &mut BTreeMap<u32, WallHeights>,
         vfs: &Vfs,
         appearance: &mut ObjectAppearance,
-    ) -> Vec<String> {
+    ) -> (Fences, Vec<String>) {
         self.build(spec, heights, appearance, |key| installed_preset(vfs, key))
     }
 
     fn build(
-        self,
+        mut self,
         spec: &mut LotSpec,
         heights: &mut BTreeMap<u32, WallHeights>,
         appearance: &mut ObjectAppearance,
         mut read: impl FnMut(Tgi) -> Result<Preset>,
-    ) -> Vec<String> {
-        let mut issues = Vec::new();
+    ) -> (Fences, Vec<String>) {
+        let mut issues = std::mem::take(&mut self.issues);
         let mut presets = BTreeMap::new();
         let mut find = |key: Tgi| -> Preset {
-            *presets.entry(key).or_insert_with(|| {
-                read(key).unwrap_or_else(|error| {
-                    issues.push(format!("Fence preset {key}: {error:#}"));
-                    Preset::default()
-                })
-            })
+            let preset = presets.entry(key).or_insert_with(|| {
+                let mut preset = read(key).unwrap_or_else(|error| Preset {
+                    half_wall: true,
+                    issues: vec![format!("{error:#}")],
+                    ..Default::default()
+                });
+                issues.extend(
+                    (preset.issues.drain(..)).map(|issue| format!("Fence preset {key}: {issue}")),
+                );
+                preset
+            });
+            preset.clone()
         };
-        // Model, level, position with its elevation, yaw and diffuse program.
+        let mut fences = Fences::default();
+        // Place, model, position with its elevation, yaw and diffuse program.
         let mut parts = Vec::new();
         spec.walls.retain(|wall| {
             let Some(height) = heights.get(&wall.id) else {
@@ -212,9 +254,12 @@ impl Set {
                 // The models run along +X from the edge's first vertex and stay level.
                 let yaw = (-along.y).atan2(along.x);
                 let elevation = height.bottom[0] + preset.lift;
-                parts.push((model, wall.level, from, elevation, yaw, diffuse));
+                let place = Place::Edge([wall.from, wall.to], preset.half_wall);
+                parts.push((place, model, wall.level, from, elevation, yaw, diffuse));
             }
-            if !preset.half_wall {
+            if preset.half_wall {
+                fences.low_walls.insert(wall.id);
+            } else {
                 heights.remove(&wall.id);
             }
             preset.half_wall
@@ -224,7 +269,8 @@ impl Set {
             if let Some(model) = preset.post {
                 let point = post.point * spec.cell_size;
                 let elevation = post.elevation + preset.lift;
-                parts.push((model, post.level, point, elevation, 0., post.diffuse));
+                let place = Place::Post(post.point, preset.half_wall);
+                parts.push((place, model, post.level, point, elevation, 0., post.diffuse));
             }
         }
         if self.skipped > 0 {
@@ -233,7 +279,7 @@ impl Set {
         let ids = spec.objects.iter().map(|object| object.id);
         let ids = ids.chain(appearance.native_ids.keys().copied());
         let mut last = ids.max().unwrap_or_default();
-        for (model, level, point, elevation, yaw, diffuse) in parts {
+        for (place, model, level, point, elevation, yaw, diffuse) in parts {
             let Some(floor) = spec.levels.iter().find(|item| item.id == level) else {
                 issues.push(format!("Fence on the missing level {level}"));
                 continue;
@@ -243,6 +289,16 @@ impl Set {
                 break;
             };
             last = id;
+            match place {
+                Place::Edge(ends, false) => fences.sections.push(Section { id, level, ends }),
+                Place::Post(point, false) => {
+                    let point = point.to_array().map(|value| value.round() as u32);
+                    fences.posts.push((level, point, id));
+                }
+                Place::Edge(_, true) | Place::Post(_, true) => {
+                    fences.low_parts.insert(id);
+                }
+            }
             spec.objects.push(ObjectSpec {
                 id,
                 level,
@@ -260,7 +316,7 @@ impl Set {
         for (key, program) in self.recipes {
             appearance.recipes.entry(key).or_insert(program);
         }
-        issues
+        (fences, issues)
     }
 }
 
@@ -287,7 +343,43 @@ mod tests {
             post: model(3),
             half_wall: key.instance == 2,
             lift: if key.instance == 2 { ON_WALL } else { 0. },
+            issues: Vec::new(),
         })
+    }
+
+    #[test]
+    fn damaged_posts_leave_the_segments_in_place() {
+        let owner = key(types::LDES, 1);
+        let program = |_: [u16; 3]| None;
+        let keys = BTreeMap::from([(4, key(build::FENCE, 1))]);
+        // One post of version two at (1, 1), the only point of a grid of one cell.
+        let mut posts = [2_u32, 1, 0].map(u32::to_le_bytes).concat();
+        posts.extend([1_f32; 2].map(f32::to_le_bytes).concat());
+        posts.extend(4_u16.to_le_bytes());
+        for (damaged, expected) in [
+            (fence_posts::TYPE, 0),
+            (fence_posts::PALETTE_TYPE, 1),
+            (types::LOT_GRID, 0),
+        ] {
+            let mut set = Set::default();
+            let stored = |key: Tgi| -> Result<_> {
+                Ok(Some(match key.type_id {
+                    kind if kind == damaged => vec![9; 4],
+                    fence_posts::TYPE => posts.clone(),
+                    fence_posts::PALETTE_TYPE => [1_u32, 0].map(u32::to_le_bytes).concat(),
+                    _ => {
+                        let mut grid = [1_u32, 2, 2, 1].map(u32::to_le_bytes).concat();
+                        grid.extend([0_f32; 4].map(f32::to_le_bytes).concat());
+                        grid
+                    }
+                }))
+            };
+            if let Err(error) = set.read_posts(stored, (owner, 0), &keys, program) {
+                set.issues.push(error.to_string());
+            }
+            assert_eq!(set.posts.len(), expected, "{damaged:08X}");
+            assert_eq!(set.issues.len(), 1, "{damaged:08X} {:?}", set.issues);
+        }
     }
 
     #[test]
@@ -334,12 +426,13 @@ mod tests {
             ..Default::default()
         };
         let mut appearance = ObjectAppearance::default();
-        let issues = set.build(&mut spec, &mut heights, &mut appearance, preset);
+        let (fences, issues) = set.build(&mut spec, &mut heights, &mut appearance, preset);
         assert_eq!(issues.len(), 1, "{issues:?}");
         assert!(issues[0].contains("0000000000000003"), "{issues:?}");
         let walls: Vec<_> = spec.walls.iter().map(|wall| wall.id).collect();
-        assert_eq!(walls, [plain.id, 10, 13]);
-        assert!(heights.keys().eq(&[10, 13]));
+        // The unreadable preset may be a half wall, so its edge keeps one.
+        assert_eq!(walls, [plain.id, 10, 13, 14]);
+        assert!(heights.keys().eq(&[10, 13, 14]));
 
         let ends: Vec<_> = spec
             .objects
@@ -366,6 +459,14 @@ mod tests {
             ]
         );
         let ids: Vec<_> = spec.objects.iter().map(|object| object.id).collect();
+        let sections: Vec<_> = fences.sections.iter().map(|s| (s.id, s.ends)).collect();
+        assert_eq!(
+            sections,
+            [(ids[0], [[1, 1], [1, 2]]), (ids[1], [[3, 2], [2, 3]])]
+        );
+        assert_eq!(fences.posts, [(spec.levels[0].id, [4, 5], ids[3])]);
+        assert_eq!(fences.low_walls, [13, 14].into());
+        assert_eq!(fences.low_parts, [ids[2]].into());
         assert_eq!(
             appearance.diffuse,
             BTreeMap::from([(ids[0], program), (ids[3], program)])

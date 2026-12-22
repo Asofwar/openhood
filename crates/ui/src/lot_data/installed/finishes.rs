@@ -373,7 +373,7 @@ pub(super) fn inspect(
                 .into_iter()
                 .filter_map(|(edge, program)| Some((edge, recipe_for(program)?))),
             fence_program,
-        )?,
+        ),
         wall_sides: walls.values().flatten().flatten().count(),
         floor_cells: floors.len() + floor_faces.len(),
         recipes,

@@ -58,6 +58,21 @@ pub fn parse(data: &[u8]) -> Result<Vec<Post>, Error> {
     Ok(posts)
 }
 
+/// Writes the posts as version four.
+pub fn encode(posts: &[Post]) -> Vec<u8> {
+    let mut data = 4u32.to_le_bytes().to_vec();
+    data.extend((posts.len() as u32).to_le_bytes());
+    for post in posts {
+        data.extend(post.floor.to_le_bytes());
+        for coordinate in post.position {
+            data.extend(coordinate.to_le_bytes());
+        }
+        data.extend(post.preset.to_le_bytes());
+        data.extend(post.finish.to_le_bytes());
+    }
+    data
+}
+
 /// Reads the finish palette: diffuse program, specular program and preset by row.
 pub fn parse_palette(data: &[u8]) -> Result<BTreeMap<u16, [u16; 3]>, Error> {
     let mut reader = Reader::new(data, KIND);

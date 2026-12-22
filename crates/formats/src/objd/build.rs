@@ -224,6 +224,8 @@ pub struct FenceModels {
     /// The part across a cell.
     pub diagonal: Option<oh_dbpf::Tgi>,
     pub post: Option<oh_dbpf::Tgi>,
+    /// Grid cells between the posts of a straight run.
+    pub post_spacing: u32,
     /// The product has a low wall of its own.
     pub half_wall: bool,
     /// The models stand on that wall rather than on the floor.
@@ -332,7 +334,11 @@ fn read(
             } else {
                 body.skip(if version < 5 { 48 } else { 12 })?;
             }
-            body.skip(4 + usize::from(version >= 6) + usize::from(version >= 9))?;
+            let post_spacing = body.word()?;
+            if let Some(models) = fence.as_deref_mut() {
+                models.post_spacing = post_spacing;
+            }
+            body.skip(usize::from(version >= 6) + usize::from(version >= 9))?;
             let extra = if version >= 10 {
                 body.skip(1 + 16)?;
                 body.byte()? != 0

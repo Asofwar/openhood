@@ -798,7 +798,8 @@ fn prepare_open_lot(
         finishes = installed::apply_surface_finishes(&mut lot, bindings, parts.ground_floors);
         wall_heights = parts.wall_heights;
         wall_geometry = parts.wall_geometry;
-        let fence_issues = fences.apply(&mut lot, &mut wall_heights, &vfs, &mut object_appearance);
+        let (fences, fence_issues) =
+            fences.apply(&mut lot, &mut wall_heights, &vfs, &mut object_appearance);
         if !fence_issues.is_empty() && wall_geometry == LotDetailStatus::Complete {
             wall_geometry = LotDetailStatus::Unknown;
         }
@@ -881,14 +882,15 @@ fn prepare_open_lot(
             }
             structure_issues.push("Built walls under a roof uncut: no roof definition".into());
         }
-        let (saved, hanging, mut opening_issues) = installed::openings::collect(
+        let (saved, mut hanging, mut opening_issues) = installed::openings::collect(
             &lot,
             &vfs,
             parts.lowest_level,
             &object_appearance.wall_locations,
             &object_appearance.native_ids,
         );
-        saved_openings = saved;
+        hanging.extend(&fences.low_parts);
+        saved_openings = saved.with_fences(fences);
         geometry = saved_openings.apply(
             &mut lot,
             &mut roof_details.near,
@@ -1425,6 +1427,7 @@ fn prepare_open_lot(
     objects.apply_placement_appearance(&object_appearance.diffuse, &object_appearance.plant_models);
     objects.scale_stilts(&object_appearance.stilt_scale);
     objects.set_wall_objects(on_wall);
+    objects.set_gates(geometry.gates.clone());
     let minspec_shaders = installed_settings.is_some_and(TerrainLod::force_minspec_shaders);
     let mirror_mode = if minspec_shaders {
         MirrorMode::Exterior
@@ -1452,6 +1455,7 @@ fn prepare_open_lot(
                 &object_appearance.plant_models,
             );
             objects.scale_stilts(&object_appearance.stilt_scale);
+            objects.set_gates(geometry.gates.clone());
             let target = SceneProbe::new(device, preview, 64)?;
             object_gpu.reserve_scene_probe(target.resident_bytes())?;
             Ok(ExteriorProbe {
@@ -3130,8 +3134,10 @@ impl OpenLot {
                 objects::ObjectFrame::default(),
             )
         } else {
-            self.objects
-                .hide_wall_objects(matches!(options.view, BuildingView::WallsDown(_)));
+            self.objects.hide_wall_objects(match options.view {
+                BuildingView::WallsDown(level) => Some(level),
+                _ => None,
+            });
             if let Some(build) = &self.build {
                 self.objects.set_hidden_doors(
                     build.hidden_doors(self.structures.as_ref().map(|s| &s.0), &self.visible_parts),
@@ -3642,6 +3648,7 @@ mod camera_tests {
         // Fence edges without a wall, half walls, and lots with half walls.
         let mut fences = [0; 3];
         let mut built_fences = 0;
+        let mut gates = 0;
         let (mut heights, mut holes) = (BTreeSet::new(), Vec::new());
         for key in lots {
             let read = match installed::read_lot_edit(save, key, base, Vec::new()) {
@@ -3653,7 +3660,7 @@ mod camera_tests {
             };
             let (mut spec, mut parts) = (read.spec, read.catalog);
             let (edges, objects) = (spec.walls.len(), spec.objects.len());
-            let mut issues = std::mem::take(&mut parts.finishes.fences).apply(
+            let (standing, mut issues) = std::mem::take(&mut parts.finishes.fences).apply(
                 &mut spec,
                 &mut parts.wall_heights,
                 &vfs,
@@ -3694,6 +3701,7 @@ mod camera_tests {
                 &appearance.wall_locations,
                 &appearance.native_ids,
             );
+            let saved = saved.with_fences(standing);
             if let Some(roof) = parts.roof {
                 let (roofs, details) = roof.apply(&mut spec, &vfs);
                 issues.extend(roofs);
@@ -3708,6 +3716,7 @@ mod camera_tests {
                         let near = &mut gables.near;
                         let cuts = saved.apply(&mut spec, near, &vfs, parts.lowest_level, &[]);
                         stray += cuts.issues.len();
+                        gates += cuts.gates.len();
                         windows += near.iter().filter(|g| !g.openings.is_empty()).count();
                         upper.retain(|(id, ..)| spec.walls.iter().any(|wall| wall.id == *id));
                         open = upper.len();
@@ -3755,13 +3764,13 @@ mod camera_tests {
         eprintln!("compared {compared} tops, {differ} differ");
         assert!(dropped.is_empty(), "{dropped:?}");
         assert_eq!(fences, [5081, 837, 21]);
-        eprintln!("{built_fences} fence segments and posts");
+        eprintln!("{built_fences} fence segments and posts, {gates} behind gates");
         assert!(compared > 2700, "{compared}");
         // Two walls of AE66005049690B40 start under the end of a higher roof;
         // the original raises them to it there.
         assert_eq!(differ, 6);
         // The other masks lie on no edge of the wall graph.
-        assert_eq!((windows, stray), (39, 151));
+        assert_eq!((windows, stray), (39, 105));
         eprintln!("storeys {heights:?} cm, holes {holes:?}");
         // The height of a storey maps the finish and the window masks.
         assert!(
