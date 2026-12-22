@@ -49,11 +49,35 @@ pub(super) fn prepare_lot(
     let view = world.lot_portals(id, None).ok_or(Unsupported)?;
     let mut lot = LotConnectivity::clone(&view.lot.connectivity);
     if geometry_changed {
-        lot.tunnels_built = false;
-        for area in &mut lot.areas {
-            area.connected = false;
-        }
+        disconnect(&mut lot);
     }
+    connect(world, id, lot)
+}
+
+/// The tables of a lot in new rooms, without the passages of these owners.
+pub(super) fn prepare_lot_without(
+    world: &SavedSearchWorld<'_>,
+    id: u64,
+    owners: &BTreeSet<u64>,
+) -> Result<LotConnectivity, Unsupported> {
+    let mut lot = world.without_owners(id, owners)?;
+    disconnect(&mut lot);
+    connect(world, id, lot)
+}
+
+fn disconnect(lot: &mut LotConnectivity) {
+    lot.tunnels_built = false;
+    for area in &mut lot.areas {
+        area.connected = false;
+    }
+}
+
+fn connect(
+    world: &SavedSearchWorld<'_>,
+    id: u64,
+    mut lot: LotConnectivity,
+) -> Result<LotConnectivity, Unsupported> {
+    let view = world.lot_portals(id, None).ok_or(Unsupported)?;
     if !view.rebuild(&mut lot)? {
         return Err(Unsupported);
     }

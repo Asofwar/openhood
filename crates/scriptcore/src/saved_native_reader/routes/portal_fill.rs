@@ -248,14 +248,6 @@ fn has_horse_entries(slots: Option<Tgi>, door: u32) -> bool {
     })
 }
 
-/// Whether the catalog calls the object a door, or cannot be read.
-pub(super) fn may_be_door(catalog: Option<Tgi>) -> bool {
-    let read = |key| crate::object_factory::catalog_resource(key).ok().flatten();
-    let bytes = catalog.and_then(read);
-    let record = bytes.and_then(|bytes| record(&bytes).ok());
-    record.map_or(true, |record| is_door(&record))
-}
-
 /// Doors, gates, arches and elevator doors, by the catalog.
 fn is_door(record: &objd::Routing) -> bool {
     record.object_flags & (1 << 20) != 0 || record.build_categories & 0x4000_010a != 0

@@ -8,15 +8,20 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{anyhow, Context, Result};
-use oh_dbpf::Tgi;
 
 use super::{
-    super::{terrain::prepare_lot, Reader, SavedNativeReader, READERS},
+    super::{
+        motion,
+        terrain::{prepare_lot, prepare_lot_without},
+        Reader, SavedNativeReader, READERS,
+    },
     built_lots,
     obstruction::query_world,
-    portal_fill, slot_portals,
 };
-use crate::route_search::world::RouteFilter;
+use crate::{
+    route_plan::Unsupported,
+    route_search::{planner::connectivity::LotConnectivity, world::RouteFilter},
+};
 
 /// What the load did about the tables that did not fit.
 #[derive(Debug, Default, PartialEq)]
@@ -26,7 +31,8 @@ pub(crate) struct EditedLots {
     /// The lot and owner of the passages that were taken out, in order.
     pub(crate) removed: BTreeSet<(u64, u64)>,
     pub(crate) rebuilt: Vec<u64>,
-    /// Lots whose tables could not be built. They keep the saved ones.
+    /// Lots whose tables could not be checked or built. They keep the saved
+    /// ones, with the passages that should have gone.
     pub(crate) refused: Vec<u64>,
 }
 
@@ -54,61 +60,91 @@ pub(in crate::saved_native_reader) fn rebuild(reader: &mut Reader, moved: &[u64]
     let Some(routing) = reader.routing.as_ref() else {
         return edited;
     };
+    let mut stale = BTreeMap::<u64, BTreeSet<u64>>::new();
     for (lot, owner) in routing.object_portals() {
         if outdated(reader, lot, owner, moved) {
-            edited.removed.insert((lot, owner));
-        }
-    }
-    if let Some(routing) = reader.routing.as_mut() {
-        for &(lot, owner) in &edited.removed {
-            routing.remove_portals(lot, owner);
-            reader.portal_edits.remove(lot, owner);
+            stale.entry(lot).or_default().insert(owner);
         }
     }
 
-    // The shapes of a sold object wait for its passages to go.
-    if let Some(routing) = reader.routing.as_mut() {
-        for &(_, owner) in &edited.removed {
-            if reader.world.handle_for_guid(owner).is_none() {
-                routing.remove_owner_shapes(owner);
-            }
-        }
-    }
-
-    let emptied: BTreeSet<u64> = edited.removed.iter().map(|&(lot, _)| lot).collect();
-    let lots: BTreeSet<u64> = reader
-        .routing
-        .iter()
-        .flat_map(|routing| routing.lots.iter().map(|lot| lot.id()))
-        .collect();
+    // One lot that cannot be built would refuse the routes of the whole world,
+    // so nothing changes before its new table is there.
+    let lots: BTreeSet<u64> = routing.lots.iter().map(|lot| lot.id()).collect();
+    let none = BTreeSet::new();
     let tables = query_world(reader, RouteFilter::default(), |world| {
         let mut tables = BTreeMap::new();
         for &id in &lots {
-            let Some(map) = world.lot_portals(id, None) else {
-                continue;
-            };
-            // Rooms that cannot be read leave the saved tables in use.
-            if emptied.contains(&id) || matches!(map.fits_rooms(), Ok(false)) {
-                tables.insert(id, prepare_lot(world, id, true));
+            let owners = stale.get(&id).unwrap_or(&none);
+            let fits = world.lot_portals(id, None).map(|map| map.fits_rooms());
+            match fits {
+                // A lot without routing data has no table either.
+                None if owners.is_empty() => {}
+                Some(Ok(true)) if owners.is_empty() => {}
+                Some(Ok(_)) => {
+                    tables.insert(id, prepare_lot_without(world, id, owners));
+                }
+                None | Some(Err(_)) => {
+                    tables.insert(id, Err(Unsupported));
+                }
             }
         }
         Ok(tables)
     });
     let Ok(tables) = tables else {
-        edited.refused.extend(emptied);
+        edited.refused.extend(lots);
         return edited;
     };
     for (id, table) in tables {
-        match table {
-            Ok(table) => {
-                reader.portal_edits.mark_lot(id, table.areas.len());
-                reader.portal_edits.publish(id, table);
-                edited.rebuilt.push(id);
-            }
-            Err(_) => edited.refused.push(id),
+        let Ok(table) = table else {
+            edited.refused.push(id);
+            continue;
+        };
+        let owners = stale.get(&id).unwrap_or(&none);
+        publish(reader, id, owners, table);
+        edited
+            .removed
+            .extend(owners.iter().map(|&owner| (id, owner)));
+        edited.rebuilt.push(id);
+    }
+    edited.refused.extend(close_shapes(reader, &edited.removed));
+    edited
+}
+
+/// Puts the new table of a lot in place, with the edits that led to it.
+fn publish(reader: &mut Reader, lot: u64, owners: &BTreeSet<u64>, table: LotConnectivity) {
+    for &owner in owners {
+        if let Some(routing) = reader.routing.as_mut() {
+            routing.remove_portals(lot, owner);
+        }
+        reader.portal_edits.remove(lot, owner);
+    }
+    reader.portal_edits.mark_lot(lot, table.areas.len());
+    reader.portal_edits.publish(lot, table);
+}
+
+/// The shapes of a sold object wait for its passages to go. Then the edge of
+/// its lot may be free, so that lot is connected once more. Returns the lots
+/// where that failed: they keep the table that has the shapes.
+fn close_shapes(reader: &mut Reader, removed: &BTreeSet<(u64, u64)>) -> Vec<u64> {
+    let mut lots = BTreeSet::new();
+    for &(lot, owner) in removed {
+        let sold = reader.world.handle_for_guid(owner).is_none();
+        let routing = reader.routing.as_mut();
+        if sold && routing.is_some_and(|routing| routing.remove_owner_shapes(owner)) {
+            lots.insert(lot);
         }
     }
-    edited
+    let mut refused = Vec::new();
+    for lot in lots {
+        let table = query_world(reader, RouteFilter::default(), |world| {
+            prepare_lot(world, lot, true)
+        });
+        match table {
+            Ok(table) => reader.portal_edits.publish(lot, table),
+            Err(Unsupported) => refused.push(lot),
+        }
+    }
+    refused
 }
 
 /// Whether the saved passages of the owner are not where it is now.
@@ -117,29 +153,50 @@ fn outdated(reader: &Reader, lot: u64, owner: u64, moved: &[u64]) -> bool {
     let Some(object) = object.and_then(|handle| reader.world.get(handle)) else {
         return true;
     };
-    if reader.lot_ids.contains(&object.group) && object.group != lot {
+    // Something in an inventory is far outside the world.
+    let (place, level) = motion::standing_place(reader, owner);
+    if reader.lot_ids.contains(&object.group) && object.group != lot
+        || place.is_some_and(|place| place != lot)
+    {
         return true;
     }
-    moved.binary_search(&owner).is_ok() && adder(object.catalog) == Adder::Script
-}
-
-/// Who adds the passages of an object when it starts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::saved_native_reader) enum Adder {
-    /// The scripts of ladders, spiral stairs and the like.
-    Script,
-    /// OpenHood corrects those of the engine's helpers.
-    Helper,
-    /// Nothing does that for a door, so a moved one keeps what it has.
-    Door,
-}
-
-pub(in crate::saved_native_reader) fn adder(catalog: Option<Tgi>) -> Adder {
-    if slot_portals::Kind::of_helper(catalog).is_some() {
-        Adder::Helper
-    } else if portal_fill::may_be_door(catalog) {
-        Adder::Door
-    } else {
-        Adder::Script
+    if !adds_at_start(reader, owner) {
+        return false;
     }
+    // Without a saved shape nothing tells whether it moved. The script adds
+    // the passages again in any case.
+    let level = level.map(|level| if level == i32::MAX { 0 } else { level });
+    let routing = reader.routing.as_ref();
+    moved.binary_search(&owner).is_ok()
+        || !level.is_some_and(|level| routing.is_some_and(|r| r.saved_at(owner, lot, level)))
+}
+
+/// Whether the script of the object adds its passages each time it starts.
+/// Others, such as doors, velvet ropes and the engine's helpers, do not, so
+/// after a move they keep what they have.
+pub(in crate::saved_native_reader) fn adds_at_start(reader: &Reader, owner: u64) -> bool {
+    const CLASSES: [&str; 18] = [
+        "Sims3.Gameplay.Abstracts.StaircaseSpiralClassic",
+        "Sims3.Gameplay.Abstracts.StaircaseSpiralRailClassic",
+        "Sims3.Gameplay.Objects.FirefighterPole",
+        "Sims3.Gameplay.Objects.Ladder",
+        "Sims3.Gameplay.Objects.HobbiesSkills.Cavaletti",
+        "Sims3.Gameplay.Objects.HobbiesSkills.DuckyWaterJump",
+        "Sims3.Gameplay.Objects.HobbiesSkills.FireRingJump",
+        "Sims3.Gameplay.Objects.HobbiesSkills.FireWallJump",
+        "Sims3.Gameplay.Objects.HobbiesSkills.GateJump",
+        "Sims3.Gameplay.Objects.HobbiesSkills.OxerJump",
+        "Sims3.Gameplay.Objects.HobbiesSkills.ScaryJump",
+        "Sims3.Gameplay.Objects.HobbiesSkills.TrainingPosts",
+        "Sims3.Gameplay.Objects.HobbiesSkills.TripleBarJump",
+        "Sims3.Gameplay.Objects.HobbiesSkills.WallJump",
+        "Sims3.Gameplay.Objects.HobbiesSkills.WaterJump",
+        "Sims3.Gameplay.Objects.RabbitHoles.HoverTrainStation",
+        "Sims3.Gameplay.Objects.RabbitHoles.Subway",
+        "Sims3.Gameplay.Objects.TubeElevator",
+    ];
+    let parts = reader.components.get(&owner);
+    let class = parts.and_then(|parts| parts.script_class.as_deref());
+    let name = class.and_then(|class| class.split(',').next());
+    name.is_some_and(|name| CLASSES.contains(&name.trim()))
 }

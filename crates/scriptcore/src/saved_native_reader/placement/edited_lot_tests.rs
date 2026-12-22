@@ -4,15 +4,13 @@ use super::*;
 use crate::{
     route_search::{planner::job::PlanPoint, world::RouteFilter},
     saved_native_reader::{
-        destroy_saved, finish_editor_routing, footprints, remove_portals, route_replay,
-        routes::{
-            edited_lots::{self, Adder},
-            obstruction::query_world,
-        },
-        set_object_position, tool_edit,
+        destroy_saved, finish_editor_routing, footprints, motion, remove_portals, route_replay,
+        routes::{edited_lots, obstruction::query_world},
+        set_object_position, tool_edit, SavedPlacedLocation,
     },
 };
 use created_shapes::{scratch_slot, write_to};
+use std::collections::BTreeSet;
 
 /// What a route search knows about the passages of a lot. The numbers of the
 /// passages are left out, since a rebuild may give new ones.
@@ -58,14 +56,22 @@ pub(super) fn rebuild() -> edited_lots::EditedLots {
     let mut readers = READERS.lock().unwrap();
     let reader = readers.active.as_mut().unwrap();
     let moved = footprints::outdated::register(reader);
+    drop(readers);
+    rebuild_after(&moved)
+}
+
+fn rebuild_after(moved: &[u64]) -> edited_lots::EditedLots {
+    let mut readers = READERS.lock().unwrap();
+    let reader = readers.active.as_mut().unwrap();
     let start = std::time::Instant::now();
-    let edited = edited_lots::rebuild(reader, &moved);
+    let edited = edited_lots::rebuild(reader, moved);
     eprintln!("EDITED {:?} {edited:016X?}", start.elapsed());
     edited
 }
 
 /// Nothing was edited in a save of the original. The game itself left one
-/// quarter of a tile of one lot out of date.
+/// quarter of a tile of one lot out of date. A moved ladder shows that the
+/// check does run.
 #[test]
 #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
 fn the_passages_of_an_original_save_fit_its_lots() {
@@ -74,6 +80,66 @@ fn the_passages_of_an_original_save_fit_its_lots() {
         assert!(edited.built.len() <= 1, "{edited:016X?}");
         edited.built.clear();
         assert_eq!(edited, edited_lots::EditedLots::default());
+
+        let (lot, owner) = scripted()[0];
+        let edited = rebuild_after(&[owner]);
+        assert_eq!(edited.removed, [(lot, owner)].into());
+        assert_eq!((edited.rebuilt, edited.refused), (vec![lot], vec![]));
+        assert_eq!(passages(lot, owner), 0);
+    });
+}
+
+/// One lot without readable rooms keeps its passages and stops nothing. On the
+/// others the passages of a ladder that is on another level now, and of a door
+/// that went into an inventory, are taken out.
+#[test]
+#[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+fn a_lot_that_cannot_be_built_does_not_stop_the_others() {
+    options::with_p01(|_| {
+        let door = door();
+        let owners = scripted();
+        eprintln!("SCRIPTED {owners:016X?}");
+        let broken = *owners.iter().find(|&&(lot, _)| lot != door.lot).unwrap();
+        let raised = *owners.iter().find(|&&(lot, _)| lot != broken.0).unwrap();
+        let kept = passages(broken.0, broken.1);
+        assert_ne!(kept, 0);
+        {
+            let mut readers = READERS.lock().unwrap();
+            let reader = readers.active.as_mut().unwrap();
+            let (lot, level) = motion::standing_place(reader, raised.1);
+            assert_eq!(lot, Some(raised.0));
+            let place = |lot, level| SavedPlacedLocation {
+                lot,
+                level,
+                room: None,
+            };
+            let up = place(raised.0, level.unwrap() + 1);
+            reader.locations.insert(raised.1, up);
+            reader.locations.insert(door.owner, place(0, i32::MAX));
+        }
+        let package = crate::save_resource_scope::active_package()
+            .unwrap()
+            .unwrap();
+        let rooms = lot::rooms::definition_key(broken.0, 2);
+        crate::save_resource_scope::replace_grids(&package, [(rooms, vec![0; 4])]).unwrap();
+
+        let edited = rebuild_after(&[broken.1]);
+        assert_eq!(edited.refused, [broken.0]);
+        assert_eq!(
+            edited.removed,
+            [raised, (door.lot, door.owner)].into_iter().collect()
+        );
+        assert_eq!(
+            edited.rebuilt,
+            BTreeSet::from([raised.0, door.lot])
+                .into_iter()
+                .collect::<Vec<_>>()
+        );
+        // Every search reads the tables of all lots.
+        assert_eq!(passages(broken.0, broken.1), kept);
+        assert_eq!(passages(raised.0, raised.1), 0);
+        assert_eq!(passages(door.lot, door.owner), 0);
+        assert_eq!(refusals(), [""; 0]);
     });
 }
 
@@ -106,9 +172,9 @@ fn door() -> Door {
             };
             let plot = lot_placement(reader, id);
             for portal in &map.lot.connectivity.portal_list {
-                let object = reader.world.handle_for_guid(portal.owner);
-                let catalog = object.and_then(|handle| reader.world.get(handle)?.catalog);
-                let door = catalog.is_some() && edited_lots::adder(catalog) == Adder::Door;
+                let parts = reader.components.get(&portal.owner);
+                let class = parts.and_then(|parts| parts.script_class.as_deref());
+                let door = class.is_some_and(|class| class.contains(".Door"));
                 let ground = portal.ends.iter().all(|end| end.level == 0);
                 let Some(inner) = portal.sides.iter().position(|&side| side > 16) else {
                     continue;
@@ -162,17 +228,13 @@ fn walk(door: &Door) -> (Result<u32, &'static str>, Vec<u64>) {
     answer.unwrap()
 }
 
-/// Ladders, spiral stairs and other owners whose scripts add their passages.
+/// Ladders, spiral stairs and others whose scripts add their passages at start.
 fn scripted() -> Vec<(u64, u64)> {
     let readers = READERS.lock().unwrap();
     let reader = readers.active.as_ref().unwrap();
     let mut found: Vec<_> = reader.routing.as_ref().unwrap().object_portals().collect();
     found.retain(|&(_, owner)| {
-        let handle = reader.world.handle_for_guid(owner);
-        let catalog = handle.and_then(|handle| reader.world.get(handle)?.catalog);
-        catalog.is_some()
-            && edited_lots::adder(catalog) == Adder::Script
-            && reader.world.children(owner).next().is_none()
+        edited_lots::adds_at_start(reader, owner) && reader.world.children(owner).next().is_none()
     });
     found.sort_unstable();
     found.dedup();

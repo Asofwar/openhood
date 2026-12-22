@@ -919,7 +919,7 @@ impl SavedWorldRouting {
         self.portals.iter().flat_map(|(&lot, portals)| {
             let owners = portals.iter().map(|portal| portal.owner);
             owners
-                .filter(|&owner| owner as u16 != LOT_EDGE)
+                .filter(|&owner| owner != 0 && owner as u16 != LOT_EDGE)
                 .map(move |owner| (lot, owner))
         })
     }

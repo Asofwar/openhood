@@ -75,6 +75,21 @@ impl super::world::SavedSearchWorld<'_> {
         Ok(true)
     }
 
+    /// The tables of a lot without the passages of these owners, before any
+    /// edit says so. A lot that cannot be built this way keeps what it has.
+    pub(crate) fn without_owners(
+        &self,
+        lot: u64,
+        owners: &std::collections::BTreeSet<u64>,
+    ) -> Result<LotConnectivity, Unsupported> {
+        let view = self.lot_portals(lot, None).ok_or(Unsupported)?;
+        let mut current = LotConnectivity::clone(&view.lot.connectivity);
+        for &owner in owners {
+            remove(&mut current, owner, None);
+        }
+        Ok(current)
+    }
+
     /// Whether the lot's portals changed since its tables were last built.
     pub(super) fn awaits_rebuild(&self, lot: u64) -> bool {
         let edits = self.reader.map(|reader| &reader.portal_edits.lots);
