@@ -233,13 +233,28 @@ public static class LiveStateTests
         Observe(state, 30);
         Require(log.Count == 4 && log[3].StartsWith("LIVE_STATE tick=30 ")
             && log[3].EndsWith("household none, open dialogs: OpportunityDialog"), "name the dialog: " + log[3]);
+        // Another dialog takes its place without the clock running between.
         dialog.StopModal();
+        ObserveLong(state, 30);
+        Require(log.Count == 4, "a closed dialog alone adds no line");
+        var second = new Sims3.UI.MessageDialog();
+        second.StartModal();
+        ObserveLong(state, 30);
+        Require(log.Count == 5 && log[4] == "LIVE_STATE tick=30 the same pause now has open dialogs: MessageDialog",
+            "name the later dialog once: " + string.Join("|", log.ToArray()));
+        second.StopModal();
         speed = 1;
         Observe(state, 40);
         speed = 0;
         Observe(state, 50);
-        Require(log.Count == 5 && log[4].EndsWith("no open dialog"), "and again after it ran: " + log[4]);
+        Require(log.Count == 6 && log[5].EndsWith("no open dialog"), "and again after it ran: " + log[5]);
         Reset();
+    }
+
+    private static void ObserveLong(object state, long ticks)
+    {
+        for (int step = 0; step < 200; ++step)
+            Observe(state, ticks);
     }
 
     private static object RegisterDriver(bool profile)
@@ -376,6 +391,7 @@ namespace Sims3.UI
     }
 
     public sealed class OpportunityDialog : ModalDialog { }
+    public sealed class MessageDialog : ModalDialog { }
 
     public sealed class PlainWindow
     {

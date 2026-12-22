@@ -14,6 +14,8 @@ namespace OpenHood.Compat
         private const string Prefix = "LIVE_STATE ";
         // The event of a pressed trigger in the original UI.
         private const uint TriggerDown = 24;
+        private const string NoDialog = "no open dialog";
+        private const int DialogSteps = 60;
         private const BindingFlags Static =
             BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
         private const BindingFlags Instance =
@@ -37,6 +39,8 @@ namespace OpenHood.Compat
         private long since;
         private long lastSpeed;
         private bool standing;
+        private string dialogs;
+        private int pausedSteps;
         private bool failed;
 
         internal LiveState(Assembly gameplay, object savedHousehold, Func<long> speed, Action<string> log)
@@ -91,8 +95,21 @@ namespace OpenHood.Compat
             // A dialog of the game can wait here for a player who is away.
             bool stands = lastSpeed == 0;
             if (stands && !standing)
+            {
+                dialogs = Fact(OpenDialogs);
+                pausedSteps = 0;
                 log(Prefix + "tick=" + ticks + " the session stands paused at speed level 0 since tick " + ticks
-                    + ", household " + HouseholdLabel(household) + ", " + Fact(OpenDialogs));
+                    + ", household " + HouseholdLabel(household) + ", " + dialogs);
+            }
+            // Another dialog can open while the clock still stands. The
+            // registry holds every window, so it is not read at each step.
+            else if (stands && ++pausedSteps % DialogSteps == 0)
+            {
+                string open = Fact(OpenDialogs);
+                if (open != dialogs && open != NoDialog)
+                    log(Prefix + "tick=" + ticks + " the same pause now has " + open);
+                dialogs = open;
+            }
             standing = stands;
         }
 
@@ -116,7 +133,7 @@ namespace OpenHood.Compat
                     if (handler.Target != null && IsDialog(handler.Target.GetType()))
                         dialogs.Add(handler.Target.GetType().Name);
             }
-            return dialogs.Count == 0 ? "no open dialog" : "open dialogs: " + string.Join(", ", dialogs.ToArray());
+            return dialogs.Count == 0 ? NoDialog : "open dialogs: " + string.Join(", ", dialogs.ToArray());
         }
 
         private static bool IsDialog(Type type)

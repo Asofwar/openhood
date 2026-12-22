@@ -182,12 +182,16 @@ fn live_window_cannot_bypass_failed_save_activation() -> anyhow::Result<()> {
             .arg("--script-boot-output")
             .arg(&directory)
             .env_remove("OPENHOOD_GAME_DIR")
+            .env("OPENHOOD_LIVE_NO_DIALOGS", if profile { "1" } else { "" })
             .output()?;
         assert!(!output.status.success());
         let report = fs::read_to_string(directory.join("report.md"))?;
         assert!(report.contains("set OPENHOOD_GAME_DIR"));
         let stages = fs::read_to_string(directory.join("live-stages.log"))?;
         assert!(stages.contains("read host configuration"));
+        for text in [&report, &stages] {
+            assert_eq!(text.contains("OPENHOOD_LIVE_NO_DIALOGS=1: "), profile);
+        }
         assert!(!stages.contains("Live simulation"));
         assert!(!report.contains("live frame"));
         assert_eq!(
