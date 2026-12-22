@@ -12,6 +12,7 @@ namespace OpenHood.Compat
     internal sealed class LiveDeath
     {
         private const string Prefix = "OPENHOOD_LIVE_METEOR: ";
+        private const int SceneLimit = 400;
         private const BindingFlags Instance =
             BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
         private const BindingFlags Static =
@@ -32,6 +33,8 @@ namespace OpenHood.Compat
         private FieldInfo errorField;
         private Delegate errorListener;
         private long nextCount;
+        private readonly Dictionary<object, string> scenes = new Dictionary<object, string>();
+        private int sceneLines;
         private HashSet<string> graves;
         private bool started;
         private bool watching = true;
@@ -236,17 +239,89 @@ namespace OpenHood.Compat
                 if (reaper == null)
                     continue;
                 object situation = find.Invoke(null, new[] { reaper });
+                bool dying = false;
                 string state = "situation " + TypeName(situation == null ? null : Get(situation, "Child"))
                     + ", runs " + Reaping(Get(reaper, "CurrentInteraction"));
                 foreach (object sim in Actors())
-                    if ((bool)Get(Get(sim, "SimDescription"), "IsDead"))
-                        state += ", " + Name(sim) + " runs " + TypeName(Get(sim, "CurrentInteraction"));
+                {
+                    if (!(bool)Get(Get(sim, "SimDescription"), "IsDead"))
+                        continue;
+                    dying = true;
+                    state += ", " + Name(sim) + " runs " + TypeName(Get(sim, "CurrentInteraction"));
+                    NoteScene(sim, true);
+                }
+                if (dying)
+                    NoteScene(reaper, false);
                 string known;
                 if (reapers.TryGetValue(reaper, out known) && known == state)
                     continue;
                 reapers[reaper] = state;
                 Report("the reaper 0x" + Id(reaper) + ": " + state);
             }
+        }
+
+        // Reaping starts only when both Sims are ready. What each one waits
+        // for is in its queue, its exit reasons and its synchronization.
+        private void NoteScene(object sim, bool victim)
+        {
+            if (sceneLines > SceneLimit)
+                return;
+            object queue = Get(sim, "InteractionQueue");
+            object kill = null;
+            var entries = new List<string>();
+            foreach (object entry in (IEnumerable)Get(queue, "InteractionList"))
+            {
+                object priority = Call(entry, "GetPriority");
+                entries.Add(entry.GetType().Name + " " + Get(priority, "Level") + "/" + Get(priority, "Value")
+                    + ((bool)Get(entry, "Cancelled") ? " cancelled" : "") + ((bool)Get(entry, "MustRun") ? " must-run" : ""));
+                if (kill == null && entry.GetType().FullName == "Sims3.Gameplay.Objects.Urnstone+KillSim")
+                    kill = entry;
+            }
+            object target = Get(sim, "SynchronizationTarget");
+            string scene = "queue [" + string.Join(", ", entries.ToArray()) + "], head "
+                + ((bool)Get(queue, "mIsHeadInteractionLocked") ? "locked" : "unlocked")
+                + ", runs " + ShortName(Get(queue, "RunningInteraction"))
+                + ", moves to " + ShortName(Get(queue, "TransitionInteraction"))
+                + ", exit reasons " + Get(sim, "ExitReason")
+                + ", sync " + Get(sim, "SynchronizationLevel") + " " + Get(sim, "SynchronizationRole")
+                + " with " + (target == null ? "nobody" : Name(target))
+                + (victim ? ", " + Stage(sim, kill) : "");
+            string known;
+            if (scenes.TryGetValue(sim, out known) && known == scene)
+                return;
+            scenes[sim] = scene;
+            Report(++sceneLines > SceneLimit ? "the scene changes too often to be named further"
+                : Name(sim) + " scene: " + scene);
+        }
+
+        // KillSim offers the reaction before its animation and the reaping
+        // after it, then loops until a higher priority ends it.
+        private string Stage(object sim, object kill)
+        {
+            if (kill == null)
+                return "no KillSim in the queue";
+            if (!(bool)Get(kill, "CancelDeath"))
+                return "KillSim after its loop";
+            if (Offers(sim, "Sims3.Gameplay.Services.GrimReaperSituation+ReapSoul"))
+                return "KillSim in its loop";
+            return Offers(sim, "Sims3.Gameplay.Actors.Sim+DeathReaction")
+                ? "KillSim in its death animation" : "KillSim before its death animation";
+        }
+
+        private static bool Offers(object sim, string interaction)
+        {
+            foreach (object offer in (IEnumerable)Get(sim, "Interactions"))
+            {
+                var definition = Get(offer, "InteractionDefinition").GetType();
+                if (definition.DeclaringType != null && definition.DeclaringType.FullName == interaction)
+                    return true;
+            }
+            return false;
+        }
+
+        private static string ShortName(object value)
+        {
+            return value == null ? "nothing" : value.GetType().Name;
         }
 
         // The reaper may turn to the same victim again, so the target is named.

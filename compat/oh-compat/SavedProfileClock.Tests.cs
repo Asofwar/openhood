@@ -165,9 +165,10 @@ public static class SavedProfileClockTests
         walker.CurrentInteraction = new Sims3.Gameplay.Objects.Urnstone.KillSim();
         observe.Invoke(meteor, new object[] { 375L });
         observe.Invoke(meteor, new object[] { 376L });
-        Require(log.Count == 1 && logged("the reaper 0x0000000000000033: situation " + typeof(Household).FullName
+        Require(log.Count == 3 && logged("the reaper 0x0000000000000033: situation " + typeof(Household).FullName
             + ", runs nothing, Sim 31 0x0000000000000031 runs Sims3.Gameplay.Objects.Urnstone+KillSim"),
             "name the step the death is in");
+        VerifyDeathScene(walker, reaper, () => observe.Invoke(meteor, new object[] { 376L }), log);
         log.Clear();
         var reaping = new Sims3.Gameplay.Services.GrimReaperSituation.ReapSoul { Target = walker };
         reaper.CurrentInteraction = reaping;
@@ -222,6 +223,51 @@ public static class SavedProfileClockTests
         stop.Invoke(kill, null);
 
         VerifyRefusals(request);
+    }
+
+    // The two Sims of a death wait for each other: say on what each one waits.
+    private static void VerifyDeathScene(Sims3.Gameplay.Actors.Sim victim, Sims3.Gameplay.Actors.Sim reaper,
+        Action observe, List<string> log)
+    {
+        const string start = "OPENHOOD_LIVE_METEOR: Sim 31 0x0000000000000031 scene: ";
+        Func<string, string> scene = change =>
+        {
+            log.Clear();
+            observe();
+            observe();
+            Require(log.Count == 1 && log[0].StartsWith(start), "one line for " + change);
+            return log[0].Substring(start.Length);
+        };
+        var kill = new Sims3.Gameplay.Objects.Urnstone.KillSim();
+        var queue = victim.InteractionQueue;
+        queue.InteractionList.Add(kill);
+        queue.RunningInteraction = kill;
+        Require(scene("a queued KillSim") == "queue [KillSim MaxDeath/0], head unlocked, runs KillSim, moves to nothing, "
+            + "exit reasons None, sync Completed None with nobody, KillSim before its death animation",
+            "name the whole state");
+        victim.Interactions.Add(new Sims3.Gameplay.Autonomy.InteractionObjectPair(
+            new Sims3.Gameplay.Actors.Sim.DeathReaction.Definition()));
+        Require(scene("the animation").EndsWith("KillSim in its death animation"), "the animation");
+        victim.Interactions.Add(new Sims3.Gameplay.Autonomy.InteractionObjectPair(
+            new Sims3.Gameplay.Services.GrimReaperSituation.ReapSoul.Definition()));
+        Require(scene("the loop").EndsWith("KillSim in its loop"), "the loop");
+        queue.InteractionList.Add(new Sims3.Gameplay.Objects.Urnstone.KillSim
+        {
+            Priority = new Sims3.Gameplay.Interactions.InteractionPriority { Level = "MaxDeath", Value = 1 },
+            Cancelled = true,
+            MustRun = true
+        });
+        queue.Lock();
+        victim.ExitReason = Sims3.Gameplay.Actors.ExitReason.HigherPriorityNext;
+        victim.SynchronizationLevel = Sims3.Gameplay.Actors.SyncLevel.Started;
+        victim.SynchronizationTarget = reaper;
+        string state = scene("the wait for each other");
+        Require(state.StartsWith("queue [KillSim MaxDeath/0, KillSim MaxDeath/1 cancelled must-run], head locked, ")
+            && state.Contains("exit reasons HigherPriorityNext, sync Started None with Sim 33 0x0000000000000033"), state);
+        kill.CancelDeath = false;
+        Require(scene("the end of the loop").EndsWith("KillSim after its loop"), "the end of the loop");
+        queue.InteractionList.Clear();
+        Require(scene("an empty queue").EndsWith("no KillSim in the queue"), "an empty queue");
     }
 
     // Each condition the game checks has its own name in the log.
@@ -512,6 +558,16 @@ namespace Sims3.Gameplay.Actors
         public bool Killable { get; set; }
         public int Deaths { get; private set; }
         public object CurrentInteraction { get; set; }
+        public ExitReason ExitReason { get; set; }
+        public SyncLevel SynchronizationLevel = SyncLevel.Completed;
+        public SyncRole SynchronizationRole = SyncRole.None;
+        public Sim SynchronizationTarget;
+        public readonly List<Autonomy.InteractionObjectPair> Interactions = new List<Autonomy.InteractionObjectPair>();
+
+        public sealed class DeathReaction
+        {
+            public sealed class Definition { }
+        }
 
         public bool CanBeKilled()
         {
@@ -525,6 +581,28 @@ namespace Sims3.Gameplay.Actors
             ++Deaths;
             return true;
         }
+    }
+
+    public enum ExitReason { None = 0, HigherPriorityNext = 0x10 }
+    public enum SyncLevel { Started, Completed }
+    public enum SyncRole { None }
+}
+
+namespace Sims3.Gameplay.Autonomy
+{
+    public sealed class InteractionObjectPair
+    {
+        public InteractionObjectPair(object definition) { InteractionDefinition = definition; }
+        public object InteractionDefinition { get; private set; }
+    }
+}
+
+namespace Sims3.Gameplay.Interactions
+{
+    public struct InteractionPriority
+    {
+        public string Level;
+        public float Value;
     }
 }
 
@@ -553,6 +631,11 @@ namespace Sims3.Gameplay.ActorSystems
 
     public sealed class InteractionQueue
     {
+        private bool mIsHeadInteractionLocked;
+        public readonly List<object> InteractionList = new List<object>();
+        public object RunningInteraction { get; set; }
+        public object TransitionInteraction { get; set; }
+        public void Lock() { mIsHeadInteractionLocked = !mIsHeadInteractionLocked; }
         public bool Killing { get; set; }
         public bool HasInteractionOfType(Objects.Urnstone.KillSim.Definition id) { return Killing; }
         public bool HasInteractionOfType(Type type) { throw new InvalidOperationException("Wrong overload."); }
@@ -599,6 +682,7 @@ namespace Sims3.Gameplay.Services
     {
         public sealed class ReapSoul
         {
+            public sealed class Definition { }
             private enum DeathProgress { NormalStarted }
             private readonly DeathProgress mDeathProgress = DeathProgress.NormalStarted;
             public Actors.Sim Target { get; set; }
@@ -623,6 +707,11 @@ namespace Sims3.Gameplay.Objects
 
         public sealed class KillSim
         {
+            public Interactions.InteractionPriority Priority = new Interactions.InteractionPriority { Level = "MaxDeath" };
+            public bool CancelDeath = true;
+            public bool Cancelled { get; set; }
+            public bool MustRun { get; set; }
+            public Interactions.InteractionPriority GetPriority() { return Priority; }
             public sealed class Definition { }
             public static readonly Definition Singleton = new Definition();
         }
