@@ -4024,6 +4024,7 @@ pub(crate) fn process_sound_completions() {
                 .particle_scene
                 .advance(clocks, &reader.world, &mut reader.sounds, &lot_at);
             finished_effects = reader.particle_scene.take_finished();
+            swarm::refuse_stalled(reader);
             ambience::update(reader, seconds);
             reader.scene_clock = now;
             report_unmanaged(reader);

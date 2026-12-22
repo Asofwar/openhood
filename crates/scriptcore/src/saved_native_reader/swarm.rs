@@ -266,6 +266,26 @@ pub(crate) fn transition(guid: u64, mut command: EffectCommand) -> i8 {
     }
 }
 
+/// How long an awaited visual may stand still for want of a pose or a
+/// resource. The installed effects that scripts wait for last up to 6 s.
+const STALL_SECONDS: f32 = 10.;
+
+/// A script waits for the end of these visuals, and it cannot come. Refuse
+/// their start, as for a visual that could not be built.
+#[cfg_attr(not(native_stubs), allow(dead_code))]
+pub(super) fn refuse_stalled(reader: &mut super::Reader) {
+    const ENTRY: &str = "Swarm_StartVisualEffect";
+    let stalled = std::mem::take(&mut reader.particle_scene.stalled);
+    if super::INITIALIZING_READER.load(std::sync::atomic::Ordering::Acquire) != reader.handle {
+        return;
+    }
+    for (guid, reason) in stalled {
+        let name = reader.world.effect(guid).map_or("", |e| &e.name);
+        eprintln!("{ENTRY}({guid:#018X}, {name}): a script waits for its end, but {reason}");
+        *reader.unimplemented.entry(ENTRY).or_default() += 1;
+    }
+}
+
 struct Instance {
     runtime: graph::Graph,
     attachment: Option<Box<attachment::Binding>>,
@@ -274,6 +294,8 @@ struct Instance {
     detached: Option<ParticlePose>,
     /// Whether the last start asked to be told of the end.
     notify: bool,
+    /// How long an awaited visual has failed to advance without a break.
+    stalled: f32,
 }
 
 impl Instance {
@@ -307,6 +329,18 @@ impl Instance {
             self.stop_on_hide = Some(effect.hide_events());
             self.runtime.stop(true, mixer);
         }
+    }
+
+    /// Counts a frame of `real` seconds in which the visual could not advance.
+    /// Returns true once, when a script has waited for its end for too long.
+    fn stall(&mut self, real: f32) -> bool {
+        if !self.notify || !self.runtime.is_running() {
+            return false;
+        }
+        let before = self.stalled;
+        // One long frame, such as a load, is no proof.
+        self.stalled += real.min(1.);
+        before < STALL_SECONDS && self.stalled >= STALL_SECONDS
     }
 }
 
@@ -350,6 +384,8 @@ pub(super) struct Scene {
     /// Effects started with a request to be told of their end that ended
     /// since the last `take_finished`.
     finished: Vec<u64>,
+    /// Awaited effects that cannot end, and why, for `refuse_stalled`.
+    stalled: Vec<(u64, String)>,
 }
 
 /// Loads named visuals for graphs and answers where a point lies.
@@ -482,6 +518,7 @@ impl Scene {
                         stop_on_hide: None,
                         detached: None,
                         notify,
+                        stalled: 0.,
                     });
                 }
                 if let Some(instance) = self.instances.get_mut(&guid) {
@@ -490,6 +527,7 @@ impl Scene {
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     instance.runtime.start(mixer, pose, &mut random)?;
                     instance.notify = notify;
+                    instance.stalled = 0.;
                 }
                 if let Some(params) = self.textures.get_mut(&guid) {
                     params.start();
@@ -591,15 +629,15 @@ impl Scene {
                     .world_pose(guid)
                     .map(|p| p.transform_affine(graph::IDENTITY))
             });
+            let step = if instance.runtime.follows_real_time() {
+                seconds.real
+            } else {
+                seconds.game
+            };
             if let Some(pose) = pose {
-                let seconds = if instance.runtime.follows_real_time() {
-                    seconds.real
-                } else {
-                    seconds.game
-                };
                 let error = instance
                     .runtime
-                    .advance(seconds, pose, eye, &mut random, mixer, &mut host)
+                    .advance(step, pose, eye, &mut random, mixer, &mut host)
                     .err()
                     .map(|error| format!("{error:#}"));
                 if error != instance.frame_error {
@@ -608,6 +646,13 @@ impl Scene {
                     }
                     instance.frame_error = error;
                 }
+            }
+            if pose.is_some() && instance.frame_error.is_none() {
+                instance.stalled = 0.;
+            } else if step > 0. && instance.stall(seconds.real) {
+                let error = instance.frame_error.as_deref();
+                let reason = pose.and(error).unwrap_or("it has no pose");
+                self.stalled.push((guid, reason.to_owned()));
             }
             if instance.runtime.take_finished() && instance.notify {
                 self.finished.push(guid);
@@ -1088,17 +1133,43 @@ mod tests {
     const SOFT: EffectCommand = EffectCommand::Stop { transition: 0 };
     const HARD: EffectCommand = EffectCommand::Stop { transition: 1 };
 
+    /// A saved object in the world of every `Burst`.
+    const HOLDER: u64 = 17;
+
     /// An effect of two one-second cycles whose particles live half a second.
     struct Burst {
         guid: u64,
         reader: super::super::SavedNativeReader,
+        /// The lot under the effect, or `None` where it cannot be resolved.
+        lot: Option<u64>,
         _fixture: std::sync::MutexGuard<'static, ()>,
     }
 
     impl Burst {
         fn new(flags: u32) -> Result<Self> {
+            Self::from_row(flags, meta::tests::row(0, "child"))
+        }
+
+        /// A burst whose particles also collide with the floor of their lot.
+        fn on_floor() -> Result<Self> {
+            let mut row = meta::tests::row(meta::SURFACES, "child");
+            row.environment.surfaces.push(oh_formats::swarm::Surface {
+                flags: 0,
+                id: surface::LEVEL_FLOOR_SURFACE,
+                bounce: 0.,
+                slide: 0.,
+                collision_radius: 0.,
+                death_probability: 0.,
+                pin_offset: 0.,
+                hit_effect: String::new(),
+                death_effect: String::new(),
+                points: Vec::new(),
+            });
+            Self::from_row(0, row)
+        }
+
+        fn from_row(flags: u32, mut row: oh_formats::swarm::Metaparticle) -> Result<Self> {
             use oh_formats::swarm::{CommandTarget, VisualCommand};
-            let mut row = meta::tests::row(0, "child");
             row.rate_cycles = 2;
             let mut effect = meta::tests::effect_with(vec![row], Vec::new());
             effect.flags = flags;
@@ -1125,7 +1196,7 @@ mod tests {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let reader = super::super::SavedNativeReader::mount(
-                NativeObjects::from_saved([])?,
+                NativeObjects::from_saved([super::super::slot_links::tests::object(HOLDER, None)])?,
                 [],
                 vec![],
                 7,
@@ -1141,8 +1212,30 @@ mod tests {
             Ok(Self {
                 guid,
                 reader,
+                lot: Some(0),
                 _fixture: fixture,
             })
+        }
+
+        /// Attaches the effect to a bone whose pose never becomes known.
+        fn hang_on_missing_bone(&self) {
+            use oh_world::native_objects::{attachment::NativeSlotFrame, NativeParent};
+            let mut readers = READERS.lock().unwrap();
+            let world = &mut readers.active.as_mut().unwrap().world;
+            let handle = world.handle_for_guid(self.guid).unwrap();
+            let mut transform = world.get(handle).unwrap().transform.unwrap();
+            transform.parent = Some(NativeParent {
+                guid: HOLDER,
+                slot_hash: 8,
+                flags: [1, 0],
+            });
+            let slot = NativeSlotFrame {
+                matrix: graph::IDENTITY,
+                bone_hash: 8,
+                resting_bone_frame: None,
+            };
+            assert!(world.attach_effect_to_saved_slot(self.guid, transform, slot));
+            assert!(world.world_pose(self.guid).is_none());
         }
 
         fn send(&self, command: EffectCommand) {
@@ -1157,10 +1250,11 @@ mod tests {
         fn run_at(&self, steps: usize, seconds: FrameSeconds) -> Vec<u64> {
             let mut readers = READERS.lock().unwrap();
             let reader = readers.active.as_mut().unwrap();
+            let lot = self.lot;
             for _ in 0..steps {
                 reader
                     .particle_scene
-                    .advance(seconds, &reader.world, &mut reader.sounds, &|_| Some(0));
+                    .advance(seconds, &reader.world, &mut reader.sounds, &|_| lot);
                 reader.sounds.render(&mut [[0.; 2]; 4800]);
             }
             reader.particle_scene.take_finished()
@@ -1257,6 +1351,93 @@ mod tests {
             assert_eq!(!burst.run_at(45, PAUSED).is_empty(), ends, "{flags:#X}");
             assert_eq!(burst.run(45).is_empty(), ends, "{flags:#X}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn an_awaited_effect_that_cannot_run_is_refused_once() -> Result<()> {
+        type Break = fn(&mut Burst);
+        let off_lot: Break = |burst| {
+            burst.lot = None;
+            burst.send(NOTIFY);
+        };
+        let unplaced: Break = |burst| {
+            burst.hang_on_missing_bone();
+            burst.send(NOTIFY);
+        };
+        let placed = Burst::on_floor()?;
+        placed.send(NOTIFY);
+        assert_eq!(placed.run(45), [placed.guid]);
+        drop(placed);
+        for (break_effect, waits) in [(off_lot, true), (unplaced, true), (unplaced, false)] {
+            let mut burst = Burst::on_floor()?;
+            break_effect(&mut burst);
+            if !waits {
+                burst.send(HARD);
+                burst.send(EffectCommand::Start {
+                    transition: 0,
+                    notify: false,
+                });
+            }
+            let refused = || {
+                refuse_stalled(READERS.lock().unwrap().active.as_mut().unwrap());
+                burst.reader.unsupported_calls()
+            };
+            // A pose or a resource may still arrive, and a pause is no wait.
+            ensure!(burst.run(80).is_empty());
+            let paused = FrameSeconds {
+                game: 0.,
+                real: 0.1,
+            };
+            ensure!(burst.run_at(80, paused).is_empty());
+            ensure!(refused()?.is_empty());
+            ensure!(burst.run(300).is_empty());
+            let expected = waits.then_some(("Swarm_StartVisualEffect", 1));
+            assert_eq!(refused()?, expected.into_iter().collect());
+        }
+        Ok(())
+    }
+
+    /// The live frame gives each visual its own clock and tells the scripts.
+    #[cfg(native_stubs)]
+    #[test]
+    fn a_live_frame_reports_an_end_on_the_clock_of_the_visual() -> Result<()> {
+        use crate::{game_time, script_events::take_effect_ends};
+        struct Paused;
+        impl Drop for Paused {
+            fn drop(&mut self) {
+                game_time::oh_saved_clock_stop();
+                game_time::set_paused(false);
+            }
+        }
+        let frames = |count| {
+            for _ in 0..count {
+                READERS.lock().unwrap().active.as_mut().unwrap().scene_clock =
+                    std::time::Instant::now() - std::time::Duration::from_millis(500);
+                super::super::process_sound_completions();
+            }
+            take_effect_ends()
+        };
+        for (flags, ends_on_pause) in [(0, false), (1 << 14, true)] {
+            let burst = Burst::new(flags)?;
+            let paused = Paused;
+            game_time::set_paused(true);
+            ensure!(game_time::oh_saved_clock_start(0) == 1);
+            take_effect_ends();
+            burst.send(NOTIFY);
+            let expected = vec![burst.guid; usize::from(ends_on_pause)];
+            assert_eq!(frames(12), expected, "{flags:#X}");
+            // Without the live clock the scene follows the real one.
+            drop(paused);
+            let expected = vec![burst.guid; usize::from(!ends_on_pause)];
+            assert_eq!(frames(12), expected, "{flags:#X}");
+        }
+        let burst = Burst::new(0)?;
+        burst.hang_on_missing_bone();
+        burst.send(NOTIFY);
+        ensure!(frames(30).is_empty());
+        let refused = burst.reader.unsupported_calls()?;
+        assert_eq!(refused.get("Swarm_StartVisualEffect"), Some(&1));
         Ok(())
     }
 

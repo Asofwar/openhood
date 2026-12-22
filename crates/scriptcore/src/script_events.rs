@@ -43,10 +43,23 @@ pub extern "system" fn oh_swarm_finished_enable_v1(callback: Option<EffectFinish
     i32::from(callback.is_some_and(|f| EFFECT_FINISHED.set(f).is_ok()))
 }
 
+#[cfg(all(test, native_stubs))]
+thread_local! {
+    static EFFECT_ENDS: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Effects whose end this thread reported since the last call.
+#[cfg(all(test, native_stubs))]
+pub(crate) fn take_effect_ends() -> Vec<u64> {
+    EFFECT_ENDS.take()
+}
+
 /// `VisualEffect.OnEffectFinished`. Its handlers start and stop effects, so
 /// no reader or world lock may be held here.
 #[cfg_attr(not(native_stubs), allow(dead_code))]
 pub(crate) fn effect_finished(effect: u64) {
+    #[cfg(all(test, native_stubs))]
+    EFFECT_ENDS.with_borrow_mut(|sent| sent.push(effect));
     if let Some(callback) = EFFECT_FINISHED.get() {
         callback(effect);
     }

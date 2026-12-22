@@ -694,7 +694,7 @@ impl Graph {
             }
             self.pass_on(index, Some(random));
         }
-        if self.started || self.stopping {
+        if self.is_running() {
             self.end_finished(mixer);
         }
         Ok(())
@@ -753,6 +753,11 @@ impl Graph {
     /// Which clock moves the visual. Its nested visuals share it.
     pub(super) fn follows_real_time(&self) -> bool {
         self.source.effect.flags & (GAME_TIME | REAL_TIME) == REAL_TIME
+    }
+
+    /// Whether the visual was started and has neither ended nor been stopped hard.
+    pub(super) fn is_running(&self) -> bool {
+        self.started || self.stopping
     }
 
     /// Whether the visual ended by itself since the last call. A soft stop only
