@@ -761,26 +761,38 @@ pub(crate) fn set_object_rotation(guid: u64, angle: f32) {
 }
 
 /// Whether SetPosition leaves the object in its manager: a Sim, a boat, a
-/// train, and a stroller unless it goes out into the world.
+/// train, and a stroller unless it goes out into the world. `None` when the
+/// product that tells a stroller from a car cannot be read.
 #[cfg(native_stubs)]
-fn keeps_manager(object: &super::NativeObjectState, into_world: bool) -> bool {
+fn keeps_manager(object: &super::NativeObjectState, into_world: bool) -> Option<bool> {
     const CAR: u32 = 2;
     let spatial = &object.spatial;
     let stroller = || {
-        object
+        let Some(key) = object
             .catalog
             .filter(|key| key.type_id == oh_formats::types::OBJD)
-            .and_then(|key| crate::object_factory::saved_or_catalog(key).ok().flatten())
-            .and_then(|bytes| oh_formats::objd::catalog_is_stroller(&bytes).ok())
-            .unwrap_or(false)
+        else {
+            return Ok(false);
+        };
+        match crate::object_factory::saved_or_catalog(key)? {
+            Some(product) => Ok(oh_formats::objd::catalog_is_stroller(&product)?),
+            None => Ok(false),
+        }
     };
-    spatial.sim
-        || spatial.steering
-            && match spatial.steering_kind {
-                1 | 4 | 5 => true,
-                CAR => !into_world && stroller(),
-                _ => false,
-            }
+    if spatial.sim || !spatial.steering {
+        return Some(spatial.sim);
+    }
+    match spatial.steering_kind {
+        1 | 4 | 5 => Some(true),
+        CAR if !into_world => stroller()
+            .or_else(|error: anyhow::Error| {
+                super::placement::refuse("set_position", || {
+                    format!("object={:016X} reason=product {error:#}", object.guid)
+                })
+            })
+            .ok(),
+        _ => Some(false),
+    }
 }
 
 #[cfg(native_stubs)]
@@ -822,7 +834,7 @@ pub(super) fn set_position(
             position,
         )?;
         let held = super::manager_of_object(reader, guid)?;
-        let follows = keeps_manager(state, destination == global);
+        let follows = keeps_manager(state, destination == global)?;
         let manager = if follows || held == 0 {
             held
         } else {
@@ -841,7 +853,8 @@ pub(super) fn set_position(
             location.flags &= !0x80;
         }
         if refresh {
-            let (location, placed) = location_at(location, destination, global, position, on_lot)?;
+            let (location, placed) =
+                place_at(reader, guid, location, destination, position, follows)?;
             // The world rejects a non-finite Location. Refuse before any commit.
             if !location.x.is_finite() || !location.z.is_finite() {
                 super::placement::trace("set_position", || {
@@ -849,12 +862,6 @@ pub(super) fn set_position(
                 });
                 return None;
             }
-            // A location that left a lot must explicitly report the outside
-            // room. An inventory object with no known lot stays unplaced.
-            let placed = placed.or_else(|| {
-                (resolved.is_some() || follows)
-                    .then(|| SavedPlacedLocation::outside(location.level))
-            });
             updates.push(Placement {
                 guid,
                 handle,
@@ -971,25 +978,67 @@ pub(super) fn locate_added(reader: &mut Reader, guid: u64, manager: u64, positio
     }
 }
 
-/// A detached object gets its world pose set anew, and its Location takes the
-/// lot, floor and room there. Its manager stays: a book from an inventory that
-/// a Sim puts down still belongs to the global one. `None` for a Sim and
-/// outside every lot.
+/// The Location of an object that hangs on nothing, once its pose is at
+/// `position` on `lot` or, for the global manager, outside every lot. There it
+/// loses the floor that it had on a lot.
 #[cfg(native_stubs)]
-pub(super) fn locate_detached(reader: &mut Reader, guid: u64) -> Option<SavedPlacedLocation> {
-    let object = reader.world.get(reader.world.handle_for_guid(guid)?)?;
-    let (group, location) = (object.group, object.location?);
-    if object.spatial.sim {
-        return None;
+fn place_at(
+    reader: &Reader,
+    guid: u64,
+    mut location: NativeLocation,
+    lot: u64,
+    position: [f32; 3],
+    follows: bool,
+) -> Option<(NativeLocation, Option<SavedPlacedLocation>)> {
+    let resolved = reader.locations.get(&guid);
+    let on_lot = match resolved {
+        Some(placed) => placed.lot != 0,
+        None => {
+            let group = reader.world.get(reader.world.handle_for_guid(guid)?)?.group;
+            location.level != i32::MAX && reader.lot_ids.contains(&group)
+        }
+    };
+    if let Some(placed) = resolved.filter(|_| !on_lot) {
+        location.level = placed.level;
     }
-    let position = object.world_position()?;
+    let global = reader.global_object_group;
+    let (location, placed) = location_at(location, lot, global, position, on_lot)?;
+    // A location that left a lot must explicitly report the outside room. An
+    // inventory object with no known lot stays unplaced.
+    let placed = placed.or_else(|| {
+        (on_lot || resolved.is_some() || follows)
+            .then(|| SavedPlacedLocation::outside(location.level))
+    });
+    Some((location, placed))
+}
+
+/// Takes the Location from the world point of an object that hangs on nothing,
+/// as TS3W does whenever its pose is set. Its manager stays: a book from an
+/// inventory that a Sim puts down still belongs to the global one. Only
+/// `Objects_SetPosition` changes that. The error names the check that could
+/// not decide the place, which then stays the old one.
+#[cfg(native_stubs)]
+pub(super) fn relocate(
+    reader: &mut Reader,
+    guid: u64,
+) -> Result<Option<SavedPlacedLocation>, String> {
+    let handle = reader.world.handle_for_guid(guid);
+    let Some(object) = handle.and_then(|handle| reader.world.get(handle)) else {
+        return Ok(None);
+    };
+    let Some(location) = object.location else {
+        return Ok(None);
+    };
+    let (group, sim) = (object.group, object.spatial.sim);
+    let position = object.world_position().ok_or("no_pose")?;
     let global = reader.global_object_group;
     let (lots, routing) = (&reader.lot_ids, reader.routing.as_ref());
-    let lot = manager_for_position(global, lots, routing, 0, position)?;
-    let (location, placed) = location_at(location, lot, global, position, false)?;
-    let placed = placed?;
-    reader.world.set_placement(guid, group, location)?;
-    Some(placed)
+    let lot = manager_for_position(global, lots, routing, 0, position).ok_or("lot")?;
+    let (location, placed) = place_at(reader, guid, location, lot, position, sim)
+        .ok_or_else(|| format!("floor lot={lot:016X}"))?;
+    let set = reader.world.set_placement(guid, group, location);
+    set.ok_or("location")?;
+    Ok(placed)
 }
 
 /// Walls or floors of a lot changed under its objects. None of them moved, but

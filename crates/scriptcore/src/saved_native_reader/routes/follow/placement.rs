@@ -52,9 +52,6 @@ pub(super) fn apply(
                         0,
                         position,
                     )?;
-                    // The Location takes its lot from the LDES frame, which
-                    // can disagree with the routing frame of the manager test
-                    // at a lot edge.
                     reason = "movement_location";
                     let location = reader
                         .routes
@@ -351,16 +348,13 @@ mod tests {
         let mut readers = READERS.lock().unwrap();
         let reader = readers.active.as_mut().unwrap();
         // The premise: the routing frame still puts the point on the lot.
-        assert_eq!(
-            super::manager_for_position(
-                GLOBAL,
-                &reader.lot_ids,
-                reader.routing.as_ref(),
-                0,
-                [1., 5., 2.001]
-            ),
-            Some(EDGE_LOT)
-        );
+        let routing = reader.routing.as_ref();
+        let place = routing.unwrap().lots.last().unwrap();
+        assert!(place.world_to_local([1., 5., 2.001])[2] <= 2.);
+        let manager = |z| {
+            super::manager_for_position(GLOBAL, &reader.lot_ids, routing, 0, [1., 5., z]).unwrap()
+        };
+        assert_eq!([2.001, 1.999].map(manager), [GLOBAL, EDGE_LOT]);
         let rotation = [0., 0., 0., 1.];
         assert!(super::apply(reader, 1, [1., 5., 1.4], rotation).is_ok());
         location_events::start(reader);

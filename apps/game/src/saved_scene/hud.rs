@@ -39,6 +39,7 @@ use geometry::{tint, Plane};
 pub(super) struct Source {
     resize: ResizeUiV1,
     control: Option<oh_scriptcore::ui_frame::TakeUiControlV1>,
+    quits: Option<oh_scriptcore::ui_frame::UiQuitRequestedV1>,
     windows: VisitUiFrameV1,
     font: Option<VisitUiFontV1>,
     pointer: Option<VisitUiPointerFrameV1>,
@@ -65,6 +66,13 @@ impl Source {
                             oh_scriptcore::ui_frame::TAKE_UI_CONTROL_SYMBOL_V1,
                         )
                         .context("find the live UI display request reader")?,
+                ),
+                quits: Some(
+                    *library
+                        .get::<oh_scriptcore::ui_frame::UiQuitRequestedV1>(
+                            oh_scriptcore::ui_frame::UI_QUIT_REQUESTED_SYMBOL_V1,
+                        )
+                        .context("find the live UI quit request reader")?,
                 ),
                 windows: *library
                     .get::<VisitUiFrameV1>(UI_FRAME_SYMBOL_V1)
@@ -194,6 +202,7 @@ impl Source {
         Self {
             resize,
             control: None,
+            quits: None,
             windows,
             font: None,
             pointer: None,
@@ -203,6 +212,21 @@ impl Source {
             images,
             bytes,
             _library: None,
+        }
+    }
+
+    /// [`Self::empty_fixture`] with requests of the scripts.
+    #[cfg(test)]
+    pub(super) fn request_fixture(
+        control: oh_scriptcore::ui_frame::TakeUiControlV1,
+        quits: oh_scriptcore::ui_frame::UiQuitRequestedV1,
+        cursor: TakeCursorPositionV1,
+    ) -> Self {
+        Self {
+            control: Some(control),
+            quits: Some(quits),
+            take_cursor: Some(cursor),
+            ..Self::empty_fixture()
         }
     }
 
@@ -257,6 +281,21 @@ pub(super) struct Layer {
 }
 
 impl Layer {
+    /// Whether the game quits, asked while nobody sees the window. A new mode
+    /// stays with the scripts until a frame takes it: they count the frames
+    /// until the window has answered it.
+    pub(super) fn quits_unseen(&self) -> bool {
+        self.source.quits.is_some_and(|quits| quits() != 0)
+    }
+
+    /// Drops a script's cursor move from the time nobody saw the window.
+    pub(super) fn drop_cursor_request(&self) {
+        if let Some(take) = self.source.take_cursor {
+            // SAFETY: the pinned DLL writes at most one pair of client pixels.
+            unsafe { take(&mut [0; 2]) };
+        }
+    }
+
     /// Resize in physical pixels, accounting for the viewport's scale.
     /// Refresh and fullscreen notifications use the device's actual mode.
     pub(super) fn apply_control(&mut self, ui: &egui::Ui) -> bool {

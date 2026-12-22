@@ -351,11 +351,21 @@ fn mount_shape_owner_as(
     level: i32,
     others: impl IntoIterator<Item = NativeObjectState>,
 ) -> anyhow::Result<SavedNativeReader> {
+    mount_shape_owner_of(None, spatial, level, others)
+}
+
+fn mount_shape_owner_of(
+    catalog: Option<oh_dbpf::Tgi>,
+    spatial: NativeSpatialComponents,
+    level: i32,
+    others: impl IntoIterator<Item = NativeObjectState>,
+) -> anyhow::Result<SavedNativeReader> {
     let others = Vec::from_iter(others);
     use crate::footprints::{FootprintState, SavedFootprint};
     use oh_formats::footprint::{Area, Footprint};
 
-    let owner = placed(17, [30., 0., 40.5], spatial, None);
+    let mut owner = placed(17, [30., 0., 40.5], spatial, None);
+    owner.catalog = catalog;
     let lot = 5;
     let locations = [17]
         .into_iter()
@@ -879,7 +889,7 @@ fn a_visitor_stands_in_the_way_on_the_other_lot() -> anyhow::Result<()> {
     let _fixture = TEST_WORLD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let _slots = mount_stage_slots()?;
+    let _resources = mount_stage_and_lots(&[(5, 30.), (99, 399.5)])?;
     let mounted = mount_owner_stage_and_sim(Default::default())?;
     let set_place = |lot, level| {
         let mut readers = READERS.lock().unwrap();
@@ -963,31 +973,18 @@ fn a_visitor_does_not_return_home_when_its_lot_is_deleted() -> anyhow::Result<()
     let _fixture = TEST_WORLD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let _slots = mount_stage_slots()?;
+    let _resources = mount_stage_and_lots(&[(5, 30.), (99, 399.5)])?;
     let mounted = mount_owner_stage_and_sim(Default::default())?;
     // Whether its saved place is free, and who sticks out of the other lot.
     let seen = || {
         let readers = READERS.lock().unwrap();
         let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
         let blockers = &routing.blockers;
-        let hits = blockers.point_overlaps([399.4, 40.6], 0.1, true, 0, 0, |_| Ok(true));
+        let hits = blockers.point_overlaps([401.9, 40.6], 0.1, true, 0, 0, |_| Ok(true));
         let owners = hits.unwrap().into_iter().map(|(_, owner)| owner);
         let home = [[30.7, 40.2], [30.7, 41.8]];
         let free = routing.blocker_clear(home, 0, [0; 2]);
         (free, owners.collect::<Vec<_>>())
-    };
-    let set_lot = |lot| {
-        let mut readers = READERS.lock().unwrap();
-        let locations = &mut readers.active.as_mut().unwrap().locations;
-        let room = Some(0);
-        locations.insert(
-            17,
-            SavedPlacedLocation {
-                lot,
-                level: 0,
-                room,
-            },
-        );
     };
     {
         let mut readers = READERS.lock().unwrap();
@@ -999,8 +996,7 @@ fn a_visitor_does_not_return_home_when_its_lot_is_deleted() -> anyhow::Result<()
         routing.set_footprint_registration(18, false);
         routing.restore_saved_shapes(17);
     }
-    set_lot(99);
-    move_to(399.);
+    move_to(401.2);
     assert_eq!(seen(), (true, vec![17]));
     lot_state::lifecycle::retire(READERS.lock().unwrap().active.as_mut().unwrap(), 99);
     assert!(!is_stale());
@@ -1015,16 +1011,56 @@ fn a_visitor_does_not_return_home_when_its_lot_is_deleted() -> anyhow::Result<()
         [reader.locations[&17].level, own]
     };
     assert_eq!(levels(), [i32::MAX; 2]);
-    set_position_of(17, [399., 3., 40.5]);
+    set_position_of(17, [401.2, 3., 40.5]);
     assert_eq!(levels(), [i32::MAX; 2]);
     // Turning on the spot finds no lot either, so nothing is refused.
     motion::set_object_rotation(17, 1.);
     assert!(!is_stale());
     assert_eq!(seen(), (true, vec![]));
-    set_lot(5);
     move_to(30.5);
     assert_outline(&shape_outline(), &shifted(0.5));
     assert!(!seen().0);
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+/// Every new point gives the Location its lot, floor and room, and the scripts
+/// hear of a change once. The manager stays, and a turn on the spot finds
+/// nothing new.
+#[test]
+fn a_transform_takes_the_location_along_and_keeps_the_manager() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _resources = mount_stage_and_lots(&[(5, 30.), (99, 60.)])?;
+    let mounted = mount_shape_owner_with(0, None)?;
+    {
+        let mut readers = READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        reader.lot_ids.insert(99);
+        let routing = reader.routing.as_mut().unwrap();
+        routing.add_fixture_lot((99, 18), [60., 40.])?;
+        location_events::start(reader);
+    }
+    let place = |x, y| {
+        move_to_height(x, y);
+        let mut readers = READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        let told = std::iter::from_fn(|| location_events::next(reader));
+        let told: Vec<_> = told.map(|update| (update.lot, update.level)).collect();
+        let placed = &reader.locations[&17];
+        let manager = crate::saved_native_reader::manager_of_object(reader, 17);
+        (placed.lot, placed.level, manager, told)
+    };
+    let home = place(30.5, 0.).2;
+    assert_eq!(place(30.25, 0.), (5, 0, home, vec![]));
+    assert_eq!(place(30.25, 3.1), (5, 1, home, vec![(5, 1)]));
+    let street = (0, i32::MAX);
+    assert_eq!(place(50., 0.), (0, i32::MAX, home, vec![street]));
+    assert_eq!(place(51., 0.), (0, i32::MAX, home, vec![]));
+    assert_eq!(place(60.25, 0.), (99, 0, home, vec![(99, 0)]));
+    motion::set_object_rotation(17, 1.);
+    assert_eq!(place(60.25, 0.), (99, 0, home, vec![]));
     assert!(mounted.unsupported_calls()?.is_empty());
     Ok(())
 }
@@ -1071,7 +1107,7 @@ fn a_visit_to_an_unread_lot_refuses_only_there_and_ends_at_home() -> anyhow::Res
     let _fixture = TEST_WORLD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let _slots = mount_stage_slots()?;
+    let _resources = mount_stage_and_lots(&[(5, 30.)])?;
     let mounted = mount_owner_stage_and_sim(Default::default())?;
     {
         let mut readers = READERS.lock().unwrap();
@@ -1256,7 +1292,7 @@ fn an_owner_on_a_vehicle_has_no_shape_until_it_is_taken_off() -> anyhow::Result<
     let _fixture = TEST_WORLD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let _slots = mount_stage_slots()?;
+    let _resources = mount_stage_and_lots(&[(5, 30.)])?;
     let steering = NativeSpatialComponents {
         steering: true,
         ..Default::default()
@@ -1344,7 +1380,7 @@ fn every_attachment_registers_the_shape_again() -> anyhow::Result<()> {
     let _fixture = TEST_WORLD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let _slots = mount_stage_slots()?;
+    let _resources = mount_stage_and_lots(&[(5, 30.)])?;
     let mounted = mount_owner_stage_and_sim(Default::default())?;
     attach_to(SIM);
     assert_unregistered();
@@ -1371,7 +1407,7 @@ fn a_rig_change_leaves_a_carried_owner_without_a_shape() -> anyhow::Result<()> {
     let _fixture = TEST_WORLD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let _slots = mount_stage_slots()?;
+    let _resources = mount_stage_and_lots(&[(5, 30.)])?;
     let mounted = mount_owner_stage_and_sim(Default::default())?;
     READERS
         .lock()
@@ -1442,7 +1478,7 @@ fn a_shape_below_the_attached_object_is_registered_again_too() -> anyhow::Result
     let _fixture = TEST_WORLD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let _slots = mount_stage_slots()?;
+    let _resources = mount_stage_and_lots(&[(5, 30.)])?;
     let mounted = mount_owner_stage_and_sim(Default::default())?;
     // Both slots together put the stage at (31, 41) on the lot and the owner
     // at (30, 45), half a turn round.
@@ -1474,7 +1510,7 @@ fn an_owner_let_go_outside_every_lot_has_no_shape_there() -> anyhow::Result<()> 
     let _fixture = TEST_WORLD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let _slots = mount_stage_slots()?;
+    let _resources = mount_stage_and_lots(&[(5, 30.)])?;
     let mounted = mount_owner_stage_and_sim(Default::default())?;
     {
         let mut readers = READERS.lock().unwrap();
@@ -1969,6 +2005,13 @@ fn a_detached_root_gives_its_slot_children_a_known_out_of_world_location() {
 fn mount_stage_and_lots(
     lots: &[(u64, f32)],
 ) -> anyhow::Result<crate::save_resource_scope::SavedWorldMount> {
+    mount_stage_lots_and(lots, None)
+}
+
+fn mount_stage_lots_and(
+    lots: &[(u64, f32)],
+    extra: Option<(oh_dbpf::Tgi, &[u8])>,
+) -> anyhow::Result<crate::save_resource_scope::SavedWorldMount> {
     use crate::route_search::world_lot::tests::lot_package_at;
     let mut all = oh_dbpf::PackageWriter::new();
     let table = look_target::tests::table_with_flags(0);
@@ -1978,6 +2021,9 @@ fn mount_stage_and_lots(
         for entry in lot.entries() {
             all.add(entry.tgi, &lot.read(entry)?, false)?;
         }
+    }
+    if let Some((key, data)) = extra {
+        all.add(key, data, false)?;
     }
     let package = oh_dbpf::Package::from_bytes(all.finish()?)?;
     crate::save_resource_scope::mount_saved_world(package.into(), None, None)
@@ -2139,9 +2185,10 @@ fn a_loose_vehicle_leaves_its_footprint_on_the_parking_space() -> anyhow::Result
     other.guid = ELSEWHERE;
     other.managed_record = Some(ELSEWHERE as u32);
     let mut space = stage(Default::default());
-    for (stage, x) in [(&mut space, 30.25), (&mut other, 60.25)] {
+    for (stage, x) in [(&mut space, 26.5), (&mut other, 56.5)] {
         if let Some(transform) = &mut stage.transform {
-            transform.position = [x, 0., 40.25];
+            // Their slots stand on the lots.
+            transform.position = [x, 0., 39.5];
         }
     }
     let mounted = mount_shape_owner_as(vehicle(), 0, [space, other])?;
@@ -2158,7 +2205,7 @@ fn a_loose_vehicle_leaves_its_footprint_on_the_parking_space() -> anyhow::Result
     put(30.5);
     attach_to(STAGE);
     let parked = standing();
-    let on_the_space = outline_on_the_stage().map(|[x, z]| [x + 3.75, z + 0.75]);
+    let on_the_space = outline_on_the_stage();
     assert_outline(&parked.as_ref().unwrap().1, &on_the_space);
     // Out of the space and along the drive.
     detach_from_parent(17);
@@ -2250,10 +2297,13 @@ fn a_rebuilt_lot_registers_a_loose_vehicle_where_it_stands() -> anyhow::Result<(
 }
 
 /// Mounts the vehicle at home on lot 5, with lot 99 to visit.
-fn mount_visiting_vehicle(steering_kind: u32) -> anyhow::Result<SavedNativeReader> {
+fn mount_visiting_vehicle(
+    steering_kind: u32,
+    catalog: Option<oh_dbpf::Tgi>,
+) -> anyhow::Result<SavedNativeReader> {
     let mut parts = vehicle();
     parts.steering_kind = steering_kind;
-    let mounted = mount_shape_owner_as(parts, 0, None)?;
+    let mounted = mount_shape_owner_of(catalog, parts, 0, None)?;
     let mut readers = READERS.lock().unwrap();
     let reader = readers.active.as_mut().unwrap();
     reader.lot_ids.insert(99);
@@ -2288,7 +2338,7 @@ fn the_kind_of_steering_decides_whether_a_vehicle_joins_a_lot() -> anyhow::Resul
         (4, false),
         (5, false),
     ] {
-        let mounted = mount_visiting_vehicle(kind)?;
+        let mounted = mount_visiting_vehicle(kind, None)?;
         set_position_of(17, [60.5, 0., 40.5]);
         let readers = READERS.lock().unwrap();
         let reader = readers.active.as_ref().unwrap();
@@ -2302,6 +2352,89 @@ fn the_kind_of_steering_decides_whether_a_vehicle_joins_a_lot() -> anyhow::Resul
     Ok(())
 }
 
+fn manager_of_vehicle() -> Option<u64> {
+    let readers = READERS.lock().unwrap();
+    manager_of_object(readers.active.as_ref().unwrap(), 17)
+}
+
+/// A script may put a car down that still follows a route.
+#[test]
+fn a_car_on_a_route_joins_the_lot_it_is_put_on() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _resources = mount_stage_and_lots(&[(5, 30.), (99, 60.)])?;
+    let mounted = mount_visiting_vehicle(2, None)?;
+    {
+        let mut readers = READERS.lock().unwrap();
+        let followers = &mut readers.active.as_mut().unwrap().routes.followers;
+        followers.insert(17, routes::follow::Follower::without_paths());
+    }
+    set_position_of(17, [60.5, 0., 40.5]);
+    assert_eq!(manager_of_vehicle(), Some(99));
+    assert_eq!(visited_lot(), Some(99));
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+const PRODUCT: oh_dbpf::Tgi = oh_dbpf::Tgi {
+    type_id: oh_formats::types::OBJD,
+    group: 0,
+    instance: 3,
+};
+
+/// No lot takes a stroller over, but the world does.
+#[test]
+fn a_stroller_joins_only_the_world() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut product = placement::lot_mounted::tests::catalog_definition(0x15, &[0; 5]);
+    // The first subcategories are followed by three more words.
+    let high = product.len() - 16;
+    for stroller in [true, false] {
+        product[high..][..4].copy_from_slice(&(u32::from(stroller) << 23).to_le_bytes());
+        assert_eq!(oh_formats::objd::catalog_is_stroller(&product)?, stroller);
+        let lots = [(5, 30.), (99, 60.)];
+        let _resources = mount_stage_lots_and(&lots, Some((PRODUCT, &product)))?;
+        let mounted = mount_visiting_vehicle(2, Some(PRODUCT))?;
+        set_position_of(17, [60.5, 0., 40.5]);
+        let expected = if stroller { 5 } else { 99 };
+        assert_eq!(manager_of_vehicle(), Some(expected));
+        set_position_of(17, [-200., 0., 40.5]);
+        assert_eq!(manager_of_vehicle(), Some(GLOBAL));
+        assert!(mounted.unsupported_calls()?.is_empty());
+    }
+    Ok(())
+}
+
+/// A car whose product cannot be read may be a stroller.
+#[test]
+fn a_car_with_an_unreadable_product_is_not_moved() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let lots = [(5, 30.), (99, 60.)];
+    let _resources = mount_stage_lots_and(&lots, Some((PRODUCT, &[1, 2, 3])))?;
+    let mounted = mount_visiting_vehicle(2, Some(PRODUCT))?;
+    let pose = || {
+        let readers = READERS.lock().unwrap();
+        readers.active.as_ref().unwrap().world.world_pose(17)
+    };
+    let before = pose();
+    placement::REFUSED.with(|refused| refused.borrow_mut().take());
+    set_object_position(17, [60.5, 0., 40.5]);
+    assert_eq!(pose(), before);
+    assert_eq!(manager_of_vehicle(), Some(5));
+    let refused = placement::REFUSED.with(|refused| refused.borrow_mut().take());
+    assert_eq!(refused.as_deref(), Some("set_position"));
+    let calls = mounted.unsupported_calls()?;
+    assert!(calls
+        .iter()
+        .any(|call| format!("{call:?}").contains("Objects_SetPosition")));
+    Ok(())
+}
+
 /// The lot under a vehicle registers it, whatever lot it belongs to.
 #[test]
 fn a_rebuilt_lot_registers_only_the_vehicles_that_stand_on_it() -> anyhow::Result<()> {
@@ -2309,7 +2442,7 @@ fn a_rebuilt_lot_registers_only_the_vehicles_that_stand_on_it() -> anyhow::Resul
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let _resources = mount_stage_and_lots(&[(5, 30.), (99, 60.)])?;
-    let mounted = mount_visiting_vehicle(4)?;
+    let mounted = mount_visiting_vehicle(4, None)?;
     set_position_of(17, [60.5, 0., 40.5]);
     let rebuild =
         |lot| motion::refresh_rooms(READERS.lock().unwrap().active.as_mut().unwrap(), lot);

@@ -17,12 +17,20 @@ pub(crate) struct Node {
     pub rotations: Arc<[JointRotationV1]>,
     pub translations: Arc<[JointTranslationV1]>,
     pub state: State,
+    pub opacity: f32,
+}
+
+impl Node {
+    fn is_transparent(&self) -> bool {
+        self.opacity < oh_world::native_objects::appearance::TRANSPARENT
+    }
 }
 
 pub(crate) enum Sink {
     V2(SimSinkV2),
     V3(SimSinkV3),
     V4(SimSinkV4),
+    V5(SimSinkV5),
 }
 
 pub(crate) fn visit_nodes<'a>(
@@ -32,39 +40,44 @@ pub(crate) fn visit_nodes<'a>(
     sink: Sink,
     context: *mut c_void,
 ) -> Result<i32> {
+    let transparent = matches!(sink, Sink::V5(_));
     publish(
-        nodes,
+        nodes
+            .iter()
+            .filter(|node| transparent || !node.is_transparent()),
         vfs,
         |node| need.map_or(true, |need| need(context, node.guid, node.handle) != 0),
         |actor, node| {
-            let frame = SimActorV3 {
-                base: actor,
-                rotations: node.rotations.as_ref().into(),
+            let frame = SimActorV5 {
+                base: SimActorV4 {
+                    base: SimActorV3 {
+                        base: actor,
+                        rotations: node.rotations.as_ref().into(),
+                    },
+                    translations: node.translations.as_ref().into(),
+                },
+                opacity: node.opacity,
             };
             match sink {
-                Sink::V2(sink) => sink(context, &frame.base),
-                Sink::V3(sink) => sink(context, &frame),
-                Sink::V4(sink) => sink(
-                    context,
-                    &SimActorV4 {
-                        base: frame,
-                        translations: node.translations.as_ref().into(),
-                    },
-                ),
+                Sink::V2(sink) => sink(context, &frame.base.base.base),
+                Sink::V3(sink) => sink(context, &frame.base.base),
+                Sink::V4(sink) => sink(context, &frame.base),
+                Sink::V5(sink) => sink(context, &frame),
             }
             Ok(())
         },
     )
 }
 
-fn publish<'a>(
-    nodes: &[Node],
+fn publish<'a, 'n>(
+    nodes: impl Iterator<Item = &'n Node>,
     vfs: impl Fn() -> Result<&'a Vfs>,
     need: impl Fn(&Node) -> bool,
     mut send: impl FnMut(SimActorV2, &Node) -> Result<()>,
 ) -> Result<i32> {
-    let count = i32::try_from(nodes.len())?;
+    let mut count = 0i32;
     for node in nodes {
+        count = count.checked_add(1).context("too many Sims")?;
         let status = match node.state.frame_status() {
             READY if node.world.is_none() => UNPLACED,
             status => status,
@@ -151,7 +164,7 @@ fn visit_heads(
             }
         }
         let visited = publish(
-            &nodes,
+            nodes.iter(),
             crate::resources::player_vfs,
             |node| need.map_or(true, |need| need(context, node.guid, node.handle) != 0),
             |actor, node| {
@@ -265,6 +278,19 @@ pub extern "system" fn oh_saved_visit_sim_pose_v4(
     context: *mut c_void,
 ) -> i32 {
     visit_lot(lot, need, sink.map(Sink::V4), context)
+}
+
+/// V4 with the opacity of every Sim, including the transparent ones.
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+#[no_mangle]
+pub extern "system" fn oh_saved_visit_sim_pose_v5(
+    lot: u64,
+    need: Option<NeedSimModelV1>,
+    sink: Option<SimSinkV5>,
+    context: *mut c_void,
+) -> i32 {
+    visit_lot(lot, need, sink.map(Sink::V5), context)
 }
 
 /// # Safety

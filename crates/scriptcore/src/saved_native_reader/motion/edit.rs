@@ -120,6 +120,8 @@ fn apply(reader: &mut Reader, guid: u64, edit: Edit) -> Option<()> {
     {
         return None;
     }
+    // The Location of an attached object is that of its root.
+    let moved = changed && reference.is_none() && old.position != local.position;
     let before = subtree_insertions(reader, guid);
     let bases = super::child_bases(reader, guid);
     let world = &mut reader.world;
@@ -132,6 +134,9 @@ fn apply(reader: &mut Reader, guid: u64, edit: Edit) -> Option<()> {
     }
     if changed {
         let position = reader.world.world_pose(guid)?.position;
+        if moved && location.is_some() {
+            update_location(reader, guid);
+        }
         reindex_moved(reader, before);
         pose_changed(reader, guid, pose, false);
         super::register_again(reader, bases);
@@ -140,6 +145,23 @@ fn apply(reader: &mut Reader, guid: u64, edit: Edit) -> Option<()> {
             .place_owner(guid, crate::object_audio::audio_position(position));
     }
     Some(())
+}
+
+/// Without a mounted save there are no lots to ask.
+fn update_location(reader: &mut Reader, guid: u64) {
+    let mounted = crate::save_resource_scope::active_package();
+    if reader.routing.is_none() || matches!(mounted, Ok(None)) {
+        return;
+    }
+    match super::relocate(reader, guid) {
+        Ok(Some(placed)) => reader.locations.insert(guid, placed),
+        Ok(None) => {
+            reader.locations.remove(&guid);
+        }
+        Err(check) => {
+            crate::saved_native_reader::refuse_place_in(reader, "OnObjectLotUpdate", guid, &check);
+        }
+    }
 }
 
 fn levelled(pose: NativeTransform) -> Option<NativeTransform> {

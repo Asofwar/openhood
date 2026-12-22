@@ -326,7 +326,7 @@ $env:OPENHOOD_LIVE_SIMS = '1'
 каждого игрового часа:
 
 ```text
-SIM_HOUR tick=2250 sim=… name="…" lot=… home=1 active=1 pos=10.5,3,8 refused=0 interaction=… for=1200 target=… kind=other posture=… asleep=0 queue=1 head=… route=none lod=high updated=38 hunger=-20.5 energy=… bladder=… hygiene=… social=… fun=… held=none venue=Residential with=none meta=1 disabled=0 inturn=0 emptyfor=900 last=… lastseen=905 begun=2 lastok=1 lastauto=1 exit=None mood=20 job=none role=none service=none hidden=0
+SIM_HOUR tick=2250 sim=… name="…" lot=… home=1 active=1 pos=10.5,3,8 refused=0 interaction=… for=1200 target=… kind=other posture=… asleep=0 queue=1 head=… route=none lod=high updated=38 hunger=-20.5 energy=… bladder=… hygiene=… social=… fun=… held=none venue=Residential with=none meta=1 disabled=0 inturn=0 emptyfor=900 last=… lastseen=905 begun=2 lastok=1 lastauto=1 exit=None mood=20 job=none role=none service=none hidden=0 opacity=1 shown=1 room=2 outside=0
 SIM_HOUR_END tick=2250 hour=13.2 sims=120 cut=0 failed=0 ms=1.9
 ```
 
@@ -358,6 +358,8 @@ SIM_HOUR_END tick=2250 hour=13.2 sims=120 cut=0 failed=0 ms=1.9
 | `mood` | Настроение числом. |
 | `job`, `role`, `service` | Классы работы, роли и службы. |
 | `hidden` | `1`: игра спрятала сима в доме, потому что на участок не смотрят. |
+| `opacity`, `shown` | Непрозрачность модели от 0 до 1 с учётом родителей. `shown=1`: модель попадёт в кадр, если её участок рисуется. |
+| `room`, `outside` | Комната сима на участке и ответ `World_IsPositionOutside` для его места. |
 
 `hour` в последней строке — час игровых суток.
 
@@ -560,14 +562,18 @@ LIVE_STATE tick=… the session stands paused at speed level 0 since tick …, h
 перерисовка не пришла за 250 мс. Два таких вызова подряд без нарисованного
 кадра означают, что окна никто не видит. Тогда следующий шаг начинает сам
 главный поток, сразу после предыдущего, поэтому скорость игры не зависит от
-частоты этих вызовов. Шаги идут в том же цикле и по одному, с той же проверкой
+частоты этих вызовов. Между началами таких шагов проходит не меньше 1/60 с:
+видимое окно сдерживает монитор, а здесь игра на паузе рисовала бы участок так
+часто, как успевает видеокарта. Более долгий шаг не ждёт. Шаги идут в том же цикле и по одному, с той же проверкой
 времени кадра, той же удерживаемой скоростью `OPENHOOD_LIVE_SPEED` и тем же
 целевым тактом. Ошибка шага, выход игры из сцены и закрытие окна завершают
 сеанс как обычно.
 
 Участок в невидимом сеансе по-прежнему отрисовывается в текстуру: шаг ждёт
-этот кадр. Не рисуются само окно и HUD, ввод и запросы управления окном ждут
-возвращения окна. Первый видимый кадр останавливает самостоятельный запуск: главный
+этот кадр. Не рисуются само окно и HUD, ввод ждёт возвращения окна. Запрос игры
+на выход закрывает сеанс сразу, запрос размера или полного экрана выполняется
+в первом видимом кадре. Перемещение курсора, о котором сценарий попросил в это время,
+отбрасывается. Первый видимый кадр останавливает самостоятельный запуск: главный
 поток доводит начатый шаг, и дальше шаги снова начинает окно. Своих изменений
 фокуса и состояния окна хост не делает.
 
