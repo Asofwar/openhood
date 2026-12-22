@@ -586,6 +586,9 @@ fn find_packages(path: &Path) -> Result<Vec<PathBuf>> {
             paths.push(item.into_path());
         }
     }
+    // The order decides which of two equal files wins, and not every file
+    // system lists a directory by name.
+    paths.sort_by_cached_key(|path| mount_order(path));
     Ok(paths)
 }
 
