@@ -147,6 +147,25 @@ pub(super) fn shape_bases(reader: &Reader, guid: u64) -> Vec<(u64, NativeWorldPo
         .collect()
 }
 
+/// Remembers where the shapes of the object and of everything attached to it
+/// were built, before a move that leaves them there. A later carry projects
+/// them from that pose.
+#[cfg(native_stubs)]
+pub(super) fn remember_shape_poses(reader: &mut Reader, guid: u64) {
+    let Some(routing) = reader.routing.as_ref() else {
+        return;
+    };
+    for (id, _) in subtree_insertions(reader, guid) {
+        if !reader.shape_poses.contains_key(&id)
+            && (routing.has_lot_shape(id) || routing.blockers.exterior_info(id).is_some())
+        {
+            if let Some(pose) = reader.world.world_pose(id) {
+                reader.shape_poses.insert(id, ShapePose::at(pose));
+            }
+        }
+    }
+}
+
 /// A new or lost parent makes the original register the footprint of the
 /// object and of everything attached to it again.
 #[cfg(native_stubs)]
@@ -244,8 +263,9 @@ pub(super) fn place_shapes(reader: &mut Reader, guid: u64, anywhere: bool) {
         .unwrap_or_default();
     // The original registers a footprint without a level on level 0.
     let level = level.map(|level| if level == i32::MAX { 0 } else { level });
-    let changed_level = matches!((lot, level), (Some(lot), Some(level))
-        if lot != 0 && routing.contradicts_placement_level(lot, guid, level));
+    let changed_space = exterior.is_none()
+        && matches!((lot, level), (Some(lot), Some(level))
+            if lot != 0 && !routing.registered_at(guid, lot, level));
     let was_stale = routing.stale_shapes().contains(&guid);
     let Some(poses) = reader.shape_poses.get_mut(&guid) else {
         if was_stale {
@@ -273,7 +293,7 @@ pub(super) fn place_shapes(reader: &mut Reader, guid: u64, anywhere: bool) {
             };
             super::footprints::mark_shapes(guid, state, context);
         }
-    } else if after == Some(poses.registered) && !routing.is_uncarried(guid) && !changed_level {
+    } else if after == Some(poses.registered) && !routing.is_uncarried(guid) && !changed_space {
         return;
     }
     let before = poses.registered;

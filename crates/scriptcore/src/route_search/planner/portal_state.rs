@@ -48,6 +48,9 @@ pub(crate) struct PortalCheckCache {
     /// Route filter banks and owners exempted from its geometry checks.
     pub(crate) options: Option<crate::route_search::options::RouteOptions>,
     pub(crate) ignored: Vec<u64>,
+    /// Owners whose shapes the query does not count. Where they stand may
+    /// be unknown.
+    pub(crate) excepted: Vec<u64>,
     pub(crate) forbidden: Vec<u64>,
     /// Changes relative to the lot's saved geometry for this search.
     pub(crate) footprints: Vec<TunnelFootprint>,
@@ -62,6 +65,18 @@ impl PortalCheckCache {
             params,
             ..Self::default()
         }
+    }
+
+    pub(crate) fn excepting<'a>(mut self, owners: impl IntoIterator<Item = &'a u64>) -> Self {
+        self.excepted.extend(owners);
+        self
+    }
+
+    /// Whether the query passes the owner's shapes wherever they stand.
+    pub(crate) fn excepts(&self, owner: u64) -> bool {
+        self.ignored.contains(&owner)
+            || self.excepted.contains(&owner)
+            || self.params.is_some_and(|params| params.router == owner)
     }
 
     /// The packed value of a cache entry, for tests and diagnostics.

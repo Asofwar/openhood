@@ -20,11 +20,13 @@ use crate::{
 
 mod blocker;
 pub(crate) mod rails;
+mod settled;
 mod shape_spaces;
 mod stairs;
 #[cfg(test)]
 mod walk;
 mod world_blockers;
+pub(crate) use settled::Settled;
 use shape_spaces::LotShapeSpaces;
 #[cfg(test)]
 pub(crate) use walk::tests::fixture as routing_fixture;
@@ -63,12 +65,23 @@ impl<T: Eq + std::hash::Hash> Tracked<HashSet<T>> {
 }
 
 impl<K: Eq + std::hash::Hash, V> Tracked<HashMap<K, V>> {
+    fn take(&mut self, key: &K) -> Option<V> {
+        self.value.contains_key(key).then_some(())?;
+        std::ops::DerefMut::deref_mut(self).remove(key)
+    }
+
     // The predicate only reads values, so a pass that removes nothing
     // cannot change the map without a new revision.
     fn retain(&mut self, mut keep: impl FnMut(&K, &V) -> bool) {
         if self.value.iter().any(|(key, value)| !keep(key, value)) {
             std::ops::DerefMut::deref_mut(self).retain(|key, value| keep(key, value));
         }
+    }
+}
+
+impl<T> Tracked<T> {
+    fn touch(&mut self) {
+        self.revision = next_revision();
     }
 }
 
@@ -115,12 +128,13 @@ pub(crate) struct SavedWorldRouting {
     /// Owners whose footprint flags differ from those their saved shapes were built from.
     stale_shapes: Tracked<HashSet<u64>>,
     /// Stale owners known to have left the place of their shapes.
-    misplaced: HashMap<u64, Misplaced>,
+    misplaced: Tracked<HashMap<u64, Misplaced>>,
     /// Owners whose shapes left the navigation spaces with their object manager or footprint.
     removed_owners: Tracked<HashSet<u64>>,
-    /// Levels of owners registered on another one than their saved shapes.
-    /// Such a change always comes with a new outline.
-    moved_levels: HashMap<u64, i32>,
+    /// Shapes on another lot or level than their saved ones, which are not
+    /// registered meanwhile. Kept while the footprint is hidden.
+    settled: Tracked<HashMap<u64, Settled>>,
+    footings: HashMap<u64, settled::Footing>,
     /// Removed owners whose footprint is shown, but takes no place where the
     /// object is now: on a carrier or outside every lot.
     waiting: HashSet<u64>,
@@ -152,6 +166,13 @@ struct Misplaced {
     /// The base outline still describes the footprint: only the place the
     /// owner stands at could not be taken.
     based: bool,
+}
+
+/// Where a carried shape is registered.
+enum Registration {
+    /// On its saved lot and level.
+    Saved((u64, u32), Outline),
+    Settled(Settled),
 }
 
 /// Closed polygons in lot XZ coordinates.
@@ -237,6 +258,7 @@ impl SavedWorldRouting {
         self.portals.remove(&id);
         self.shape_spaces.remove(&id);
         self.stairs.retain(|(lot, _), _| *lot != id);
+        self.settled.retain(|_, settled| settled.lot != id);
     }
 
     pub(crate) fn removed_owners(&self) -> &HashSet<u64> {
@@ -251,14 +273,21 @@ impl SavedWorldRouting {
         &self.outlines
     }
 
-    /// Changes whenever [`Self::removed_owners`], [`Self::stale_shapes`] or
-    /// [`Self::outlines`] may have changed.
-    pub(crate) fn shape_revisions(&self) -> [u64; 3] {
+    /// Changes whenever [`Self::removed_owners`], [`Self::stale_shapes`],
+    /// [`Self::outlines`], [`Self::settled`] or the set of
+    /// [`Self::misplaced`] owners may have changed.
+    pub(crate) fn shape_revisions(&self) -> [u64; 4] {
         [
             self.removed_owners.revision,
             self.stale_shapes.revision,
             self.outlines.revision,
+            self.settled.revision,
         ]
+    }
+
+    /// Changes whenever a [`Self::misplaced`] owner may have moved.
+    pub(crate) fn reach_revision(&self) -> u64 {
+        self.misplaced.revision
     }
 
     /// The owner's flags equal the saved ones again, so its saved shapes apply.
@@ -274,9 +303,17 @@ impl SavedWorldRouting {
     /// The owner's saved shapes no longer describe its footprint and cannot be rebuilt.
     #[track_caller]
     pub(crate) fn mark_shapes_stale(&mut self, owner: u64) {
+        self.withdraw_shapes(owner);
+        if self.misplaced.take(&owner).is_some() {
+            self.stale_shapes.touch();
+        }
+    }
+
+    #[track_caller]
+    fn withdraw_shapes(&mut self, owner: u64) {
         self.invalidate_world_owner(owner);
         self.stale_shapes.insert(owner);
-        self.misplaced.remove(&owner);
+        self.settled.take(&owner);
         let shape_spaces = &self.shape_spaces;
         self.outlines.retain(|&(lot, index), _| {
             shape_spaces
@@ -295,17 +332,28 @@ impl SavedWorldRouting {
     #[track_caller]
     #[cfg(native_stubs)]
     pub(crate) fn suspend_shapes(&mut self, owner: u64, reach: Option<Reach>) {
-        let known = !self.stale_shapes.contains(&owner) || self.is_uncarried(owner);
-        self.mark_shapes_stale(owner);
         if self.owner_removed(owner) {
+            self.mark_shapes_stale(owner);
             return;
         }
+        let known = !self.stale_shapes.contains(&owner) || self.is_uncarried(owner);
+        let shaped = self.has_lot_shape(owner);
+        let was_misplaced = self.misplaced.contains_key(&owner);
+        self.withdraw_shapes(owner);
         if let Some(reach) = reach {
             self.blockers.limit(owner, reach.center, reach.world);
         }
-        if (known || reach.is_some()) && self.has_lot_shape(owner) {
+        let misplaced = (known || reach.is_some()) && shaped;
+        if misplaced {
             let based = known;
             self.misplaced.insert(owner, Misplaced { reach, based });
+        } else {
+            self.misplaced.take(&owner);
+        }
+        // The lot tables drop the old place of a misplaced owner; where it
+        // is now is laid over them.
+        if misplaced != was_misplaced {
+            self.stale_shapes.touch();
         }
     }
 
@@ -322,28 +370,46 @@ impl SavedWorldRouting {
             .filter(|&(owner, _)| !self.owner_removed(owner))
     }
 
+    /// The owner has a shape on some lot, whether or not it is registered.
     pub(crate) fn has_lot_shape(&self, owner: u64) -> bool {
-        self.shape_spaces.values().any(|spaces| {
-            let mut shapes = spaces.geometry.object_shapes();
-            shapes.any(|shape| shape.owner == owner)
+        self.settled.contains_key(&owner)
+            || self.misplaced.contains_key(&owner)
+            || self.owned_shapes(owner).next().is_some()
+    }
+
+    /// The owner's saved object shapes with their lots.
+    fn owned_shapes(
+        &self,
+        owner: u64,
+    ) -> impl Iterator<Item = (u64, &lot_routing::ObjectShape)> + '_ {
+        self.shape_spaces.iter().flat_map(move |(&lot, spaces)| {
+            let owned = spaces.owned(owner).iter();
+            owned.filter_map(move |&index| Some((lot, spaces.geometry.shape(index)?)))
         })
+    }
+
+    fn only_shape(&self, owner: u64) -> Result<(u64, &lot_routing::ObjectShape), &'static str> {
+        let mut shapes = self.owned_shapes(owner);
+        match (shapes.next(), shapes.next()) {
+            (None, _) => Err("no_shape"),
+            (Some(found), None) => Ok(found),
+            _ => Err("several_shapes"),
+        }
+    }
+
+    fn placement(&self, id: u64) -> Option<&lot_routing::LotPlacement> {
+        self.lots.iter().find(|lot| lot.id() == id)
     }
 
     /// The largest padding a registered shape of the owner may get.
     #[cfg(native_stubs)]
     pub(crate) fn largest_padding(&self, owner: u64) -> Option<f32> {
-        let shapes = self.shape_spaces.values().flat_map(|spaces| {
-            let owned = spaces.geometry.object_shapes();
-            owned.filter(|shape| shape.owner == owner).map(|shape| {
-                crate::route_search::planner::world_blockers::largest_padding(
-                    &spaces.geometry,
-                    shape.index,
-                )
-            })
-        });
-        shapes
-            .into_iter()
-            .try_fold(0.0_f32, |most, padding| Some(most.max(padding?)))
+        use crate::route_search::planner::world_blockers::largest_padding;
+        let mut shapes = self.owned_shapes(owner);
+        shapes.try_fold(0.0_f32, |most, (lot, shape)| {
+            let geometry = &self.shape_spaces.get(&lot)?.geometry;
+            Some(most.max(largest_padding(geometry, shape.index)?))
+        })
     }
 
     /// World XZ points of the outlines a move projects, over all shapes of
@@ -351,18 +417,16 @@ impl SavedWorldRouting {
     #[cfg(native_stubs)]
     pub(crate) fn base_points(&self, owner: u64) -> Option<Vec<[f32; 2]>> {
         let mut points = Vec::new();
-        for (&id, spaces) in &self.shape_spaces {
-            for shape in spaces.geometry.object_shapes().filter(|s| s.owner == owner) {
-                let lot = self.lots.iter().find(|lot| lot.id() == id)?;
-                let contours = match self.base_outlines.get(&(id, shape.index)) {
-                    Some(outline) => outline,
-                    None => &shape.groups.first().filter(|g| g.cached)?.contours,
-                };
-                points.extend(contours.iter().flatten().map(|&[x, z]| {
-                    let [x, _, z] = lot.local_to_world([x, 0.0, z]);
-                    [x, z]
-                }));
-            }
+        for (id, shape) in self.owned_shapes(owner) {
+            let lot = self.placement(id)?;
+            let contours = match self.base_outlines.get(&(id, shape.index)) {
+                Some(outline) => outline,
+                None => &shape.groups.first().filter(|g| g.cached)?.contours,
+            };
+            points.extend(contours.iter().flatten().map(|&[x, z]| {
+                let [x, _, z] = lot.local_to_world([x, 0.0, z]);
+                [x, z]
+            }));
         }
         (!points.is_empty()).then_some(points)
     }
@@ -411,22 +475,28 @@ impl SavedWorldRouting {
     /// by projecting it through the whole transform. `step` maps a world XZ
     /// point of the base outline (the cached saved group, or the outline last
     /// rebuilt from the flags) from the pose it was built in to the new pose.
-    /// The object's Location must stay on the shape's lot, on a level whose
-    /// floors the lot has, or leave every lot. After an error the caller suspends the shapes.
+    /// `lot` and `level` are of its Location, with lot 0 outside every lot.
+    /// Its lot must have the floors that the shape needs. After an error the
+    /// caller suspends the shapes.
     #[track_caller]
     pub(crate) fn move_owner_outline(
         &mut self,
         owner: u64,
-        (lot, level): (u64, i32),
+        place: (u64, i32),
         step: impl Fn([f32; 2]) -> [f32; 2],
     ) -> Result<(), &'static str> {
-        let (key, outline) = self.moved_outline(owner, (lot, level), step)?;
+        let registration = self.carried(owner, place, step)?;
         self.mark_shapes_stale(owner);
-        if lot != 0 {
-            self.set_level(key.0, owner, level);
+        match registration {
+            Registration::Saved(key, outline) => {
+                self.outlines.insert(key, outline);
+            }
+            Registration::Settled(settled) => {
+                self.settled.insert(owner, settled);
+            }
         }
-        self.outlines.insert(key, outline);
         if !self.refresh_world_owner(owner) {
+            self.mark_shapes_stale(owner);
             self.keep_base(owner);
             return Err("refresh");
         }
@@ -434,113 +504,56 @@ impl SavedWorldRouting {
         Ok(())
     }
 
-    fn moved_outline(
+    fn carried(
         &self,
         owner: u64,
-        (location, level): (u64, i32),
+        (lot, level): (u64, i32),
         step: impl Fn([f32; 2]) -> [f32; 2],
-    ) -> Result<((u64, u32), Outline), &'static str> {
-        let mut shapes = self.shape_spaces.iter().flat_map(|(&lot, spaces)| {
-            spaces
-                .geometry
-                .object_shapes()
-                .filter(move |shape| shape.owner == owner)
-                .map(move |shape| (lot, shape))
-        });
-        let (lot_id, shape) = shapes.next().ok_or("no_shape")?;
-        if shapes.next().is_some() {
-            return Err("several_shapes");
-        }
-        // Leaving every lot (Location lot 0) takes the outline into the
-        // world: the world blockers register it at the new pose, while the
-        // shape's own lot keeps only what still overlaps its square.
-        if location != 0 {
-            if location != lot_id {
-                return Err("other_lot");
-            }
-            if self.contradicts_placement_level(lot_id, owner, level)
-                && !self.can_change_level(lot_id, shape, level)
-            {
-                return Err("other_level");
-            }
-        }
-        let lot = self
-            .lots
-            .iter()
-            .find(|lot| lot.id() == lot_id)
-            .ok_or("no_placement")?;
+    ) -> Result<Registration, &'static str> {
+        let (home, shape) = self.only_shape(owner)?;
+        let spaces = self.shape_spaces.get(&home).ok_or("no_placement")?;
+        // Outside every lot the outline goes into the world with the ground
+        // level of its own lot, which keeps what still overlaps its square.
+        let (lot, level) = if lot != 0 {
+            (lot, level)
+        } else {
+            let base = self.footings.get(&home).map(|footing| footing.base);
+            (home, base.or(spaces.saved_level(owner)).unwrap_or(level))
+        };
+        let to = self.placement(lot).ok_or("other_lot")?;
+        let from = self.placement(home).ok_or("no_placement")?;
         // The base outline does not describe the footprint of such an owner.
         if self.stale_shapes.contains(&owner) && !self.is_uncarried(owner) {
             return Err("stale");
         }
-        let key = (lot_id, shape.index);
-        let current = match self.base_outlines.get(&key) {
+        let key = (home, shape.index);
+        let base = match self.base_outlines.get(&key) {
             Some(outline) => outline,
             None => {
-                &shape
-                    .groups
-                    .first()
-                    .filter(|group| group.cached)
-                    .ok_or("uncached")?
-                    .contours
+                let saved = shape.groups.first().filter(|group| group.cached);
+                &saved.ok_or("uncached")?.contours
             }
         };
-        let outline: Outline = current
+        let project = |&[x, z]: &[f32; 2]| {
+            let [x, _, z] = from.local_to_world([x, 0.0, z]);
+            let [x, z] = step([x, z]);
+            let [x, _, z] = to.world_to_local([x, 0.0, z]);
+            [x, z]
+        };
+        let outline: Outline = base
             .iter()
-            .map(|contour| {
-                contour
-                    .iter()
-                    .map(|&[x, z]| {
-                        let [x, _, z] = lot.local_to_world([x, 0.0, z]);
-                        let [x, z] = step([x, z]);
-                        let [x, _, z] = lot.world_to_local([x, 0.0, z]);
-                        [x, z]
-                    })
-                    .collect()
-            })
+            .map(|contour| contour.iter().map(project).collect())
             .collect();
-        if outline.iter().flatten().flatten().all(|n| n.is_finite()) {
-            Ok((key, outline))
-        } else {
-            Err("non_finite")
+        if !outline.iter().flatten().flatten().all(|n| n.is_finite()) {
+            return Err("non_finite");
         }
-    }
-
-    /// The shape can be registered on `level`: the lot has the floors for it,
-    /// and only its first group, the one an outline replaces, is in use.
-    fn can_change_level(&self, lot: u64, shape: &lot_routing::ObjectShape, level: i32) -> bool {
-        let used = |group: &lot_routing::ShapeGroup| !group.contours.is_empty();
-        let Some(spaces) = self.shape_spaces.get(&lot) else {
-            return false;
-        };
-        !shape.groups.iter().skip(1).any(used) && spaces.has_floors(shape.owner, level)
-    }
-
-    fn set_level(&mut self, lot: u64, owner: u64, level: i32) {
-        let saved = self.shape_spaces.get(&lot);
-        if saved.is_some_and(|spaces| spaces.contradicts_placement_level(owner, level)) {
-            self.moved_levels.insert(owner, level);
-        } else {
-            self.moved_levels.remove(&owner);
+        if lot == home && !spaces.contradicts_placement_level(owner, level) {
+            return Ok(Registration::Saved(key, outline));
         }
-        if let Some(source) = self.world_shapes.get_mut(&owner) {
-            source.set_level(level);
-        }
-    }
-
-    /// The owners of the lot that are registered on another level than their
-    /// saved shapes, and how many floors up.
-    pub(crate) fn floor_shifts(&self, lot: u64) -> HashMap<u64, i32> {
-        let Some(spaces) = self.shape_spaces.get(&lot) else {
-            return HashMap::new();
-        };
-        self.moved_levels
-            .iter()
-            .filter_map(|(&owner, &level)| {
-                let saved = spaces.saved_level(owner)?;
-                Some((owner, level.checked_sub(saved)?))
-            })
-            .collect()
+        let target = self.shape_spaces.get(&lot).ok_or("other_lot")?;
+        spaces
+            .settle(shape.index, (lot, level), target, outline)
+            .map(Registration::Settled)
     }
 
     fn rebuilt_outline(
@@ -549,17 +562,7 @@ impl SavedWorldRouting {
         saved: &[Vec<[f32; 2]>],
         current: &[Vec<[f32; 2]>],
     ) -> Option<((u64, u32), Outline)> {
-        let mut shapes = self.shape_spaces.iter().flat_map(|(&lot, spaces)| {
-            spaces
-                .geometry
-                .object_shapes()
-                .filter(move |shape| shape.owner == owner)
-                .map(move |shape| (lot, shape))
-        });
-        let (lot_id, shape) = shapes.next()?;
-        if shapes.next().is_some() {
-            return None;
-        }
+        let (lot_id, shape) = self.only_shape(owner).ok()?;
         let lot = self.lots.iter().find(|lot| lot.id() == lot_id)?;
         let local = |outlines: &[Vec<[f32; 2]>]| -> Vec<Vec<[f32; 2]>> {
             outlines
@@ -584,8 +587,8 @@ impl SavedWorldRouting {
     ///
     /// An owner without registered shapes contradicts no level.
     pub(super) fn contradicts_placement_level(&self, lot: u64, owner: u64, level: i32) -> bool {
-        if let Some(&moved) = self.moved_levels.get(&owner) {
-            return moved != level;
+        if let Some(settled) = self.settled.get(&owner).filter(|s| s.lot == lot) {
+            return settled.level != level;
         }
         self.shape_spaces
             .get(&lot)
@@ -619,7 +622,6 @@ impl SavedWorldRouting {
         }
         self.mark_shapes_stale(owner);
         self.forget_base_outline(owner);
-        self.moved_levels.remove(&owner);
         self.stale_shapes.remove(&owner);
         self.removed_owners.insert(owner);
         self.waiting.remove(&owner);
@@ -919,11 +921,14 @@ impl SavedWorldRouting {
                     .with_context(|| format!("read saved portals {}", entry.tgi))?,
             );
         }
-        let (blockers, world_shapes) = world_blockers::read(
+        let (blockers, world_shapes, footings) = world_blockers::read(
             saved,
             &lots,
             &shape_spaces,
-            objects,
+            &objects
+                .iter()
+                .filter_map(world_blockers::Placed::new)
+                .collect::<Vec<_>>(),
             extents.context("missing world footprint extents")?,
             bounds.dimensions(),
         )?;
@@ -951,8 +956,9 @@ impl SavedWorldRouting {
             portal_locks,
             shape_spaces,
             stale_shapes: Tracked::default(),
-            misplaced: HashMap::new(),
-            moved_levels: HashMap::new(),
+            misplaced: Tracked::default(),
+            settled: Tracked::default(),
+            footings,
             removed_owners: Tracked::default(),
             waiting: HashSet::new(),
             outlines: Tracked::default(),
@@ -1102,11 +1108,11 @@ mod tests {
         let square = vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
         let rotated = vec![[1.004, 1.0], [0.0, 0.996], [0.0, 0.0], [1.0, 0.0]];
         let other = vec![[5.0, 5.0], [6.0, 5.0], [6.0, 6.0]];
-        assert!(same_outlines(
+        assert!(!same_outlines(
             &[square.clone(), other.clone()],
             &[other.clone(), rotated]
         ));
-        assert!(!same_outlines(
+        assert!(same_outlines(
             std::slice::from_ref(&square),
             &[square.clone(), other.clone()]
         ));

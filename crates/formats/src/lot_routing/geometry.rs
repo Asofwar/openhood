@@ -84,6 +84,83 @@ impl Geometry {
             GeometryData::Proxy { .. } => None,
         }
     }
+
+    /// An object shape in a register of its own, where it is record 1 and the
+    /// references to it follow, with the register IDs these records have here.
+    ///
+    /// `None` when the shape is missing, is not of type 4, or a listed
+    /// reference does not lead straight to it.
+    pub fn extract(&self, index: u32) -> Option<(Self, Vec<u32>)> {
+        let mut shape = *self.record(index)?;
+        let GeometryData::Shape { slot, .. } = &mut shape.data else {
+            return None;
+        };
+        if shape.kind != 4 {
+            return None;
+        }
+        *slot = 0;
+        let mut ids = vec![index];
+        let mut records = vec![shape];
+        let mut links = Vec::new();
+        for &id in self.proxies(index)? {
+            if id == 0 {
+                links.push(0);
+                continue;
+            }
+            let at = match ids.iter().position(|&known| known == id) {
+                Some(at) => at,
+                None => {
+                    let mut proxy = *self.record(id)?;
+                    if proxy.proxy_target != Some(index) {
+                        return None;
+                    }
+                    proxy.proxy_target = Some(1);
+                    ids.push(id);
+                    records.push(proxy);
+                    ids.len() - 1
+                }
+            };
+            links.push(at as u32 + 1);
+        }
+        let mut shape = self.shape(index)?.clone();
+        shape.index = 1;
+        let geometry = Self {
+            records,
+            shapes: vec![shape],
+            proxies: vec![links.into()],
+        };
+        Some((geometry, ids))
+    }
+
+    /// The direct shapes, for changes that keep their register IDs.
+    pub fn shapes_mut(&mut self) -> &mut [ObjectShape] {
+        &mut self.shapes
+    }
+
+    /// Adds the records of another register after the present ones, and
+    /// returns how far that moved their IDs.
+    pub fn append(&mut self, other: &Self) -> u32 {
+        let by = self.records.len() as u32;
+        let slots = self.shapes.len() as u32;
+        self.records.extend(other.records.iter().map(|record| {
+            let mut record = *record;
+            record.proxy_target = record.proxy_target.map(|id| id + by);
+            if let GeometryData::Shape { slot, .. } = &mut record.data {
+                *slot += slots;
+            }
+            record
+        }));
+        self.shapes.extend(other.shapes.iter().map(|shape| {
+            let mut shape = shape.clone();
+            shape.index += by;
+            shape
+        }));
+        self.proxies.extend(other.proxies.iter().map(|links| {
+            let moved = |&id: &u32| if id == 0 { 0 } else { id + by };
+            links.iter().map(moved).collect()
+        }));
+        by
+    }
 }
 
 /// The shared header and polygon groups of a direct routing shape.
@@ -126,6 +203,24 @@ pub struct ShapeGroup {
     pub bounds: [f32; 4],
     /// Whether the loader can use these polygons without rebuilding the footprint.
     pub cached: bool,
+}
+
+impl ShapeGroup {
+    /// A usable group with these polygons.
+    pub fn new(contours: Vec<Vec<[f32; 2]>>) -> Self {
+        let mut bounds = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+        for &[x, z] in contours.iter().flatten() {
+            bounds[0] = bounds[0].min(x);
+            bounds[1] = bounds[1].min(z);
+            bounds[2] = bounds[2].max(x);
+            bounds[3] = bounds[3].max(z);
+        }
+        Self {
+            contours,
+            bounds,
+            cached: true,
+        }
+    }
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -390,8 +485,8 @@ mod tests {
         bytes
     }
 
-    #[test]
-    fn version_four_reads_single_proxy_links_and_migrates_shape_bits() {
+    /// Two object shapes with a reference each and one without.
+    fn linked_register() -> Vec<u8> {
         let mut bytes = [4_u32, 5, 4, 1, 1, 5, 1, 2]
             .into_iter()
             .flat_map(u32::to_le_bytes)
@@ -412,6 +507,12 @@ mod tests {
                 bytes.extend([255, 7]);
             }
         }
+        bytes
+    }
+
+    #[test]
+    fn version_four_reads_single_proxy_links_and_migrates_shape_bits() {
+        let mut bytes = linked_register();
         let register = parse(&bytes).unwrap();
         assert_eq!(register.proxies(1), Some(&[4][..]));
         assert_eq!(register.proxies(2), Some(&[5][..]));
@@ -527,6 +628,31 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_shape_moves_to_another_register_with_its_references() {
+        let register = parse(&linked_register()).unwrap();
+        let (alone, ids) = register.extract(1).unwrap();
+        assert_eq!(ids, [1, 4]);
+        assert_eq!(alone.proxies(1), Some(&[2][..]));
+        let mut other = register.clone();
+        let by = other.append(&alone);
+        assert_eq!(by, 5);
+        let shape = other.shape(6).unwrap();
+        assert_eq!((shape.index, shape.owner), (6, register.owner(1).unwrap()));
+        assert_eq!(shape.groups, register.shape(1).unwrap().groups);
+        assert_eq!(other.proxies(6), Some(&[7][..]));
+        assert_eq!(other.record(7).unwrap().proxy_target, Some(6));
+        assert_eq!(
+            other.record(7).unwrap().data,
+            register.record(4).unwrap().data
+        );
+        assert_eq!(other.record(4), register.record(4));
+        // Neither a reference nor a shape of another type can be moved.
+        assert!(register.extract(4).is_none());
+        assert!(register.extract(2).is_none());
+        assert!(register.extract(9).is_none());
     }
 
     #[test]

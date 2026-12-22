@@ -135,10 +135,8 @@ impl LotGeometry {
         cache: &PortalCheckCache,
         raw: bool,
     ) -> Result<Option<(LevelGeometryRef, ShapeInfo<'a>)>, Unsupported> {
-        if let Some((owner, _)) = self.unknown(index) {
-            let excepted = cache.ignored.contains(owner)
-                || cache.params.is_some_and(|params| params.router == *owner);
-            return if excepted { Ok(None) } else { Err(Unsupported) };
+        if let Some(&(owner, _)) = self.unknown(index) {
+            return cache.excepts(owner).then_some(None).ok_or(Unsupported);
         }
         let Some(&entry) = level.entries.get(index as usize) else {
             let item = level
@@ -189,9 +187,11 @@ impl LotGeometry {
             if mask.mask & sample.bit.unwrap_or(1) == 0 {
                 continue;
             }
-            let (entry, info) = self
-                .group_info(&level, mask.level_index, cache, true)?
-                .ok_or(Unsupported)?;
+            // Only the place of an excepted unknown owner has no group.
+            let Some((entry, info)) = self.group_info(&level, mask.level_index, cache, true)?
+            else {
+                continue;
+            };
             if !open_class(info.class) {
                 let owner = if entry.geometry_id == 0 {
                     info.owner

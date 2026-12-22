@@ -102,6 +102,7 @@ impl Joint {
         self.waiting = false;
         self.rig = rig;
         let frame = self.frame(reader)?;
+        crate::saved_native_reader::motion::remember_shape_poses(reader, child);
         if reader
             .world
             .update_slot_frame(child, self.parent, frame)

@@ -54,28 +54,30 @@ impl SavedWorldRouting {
                         && (ignored.contains(&owner)
                             || self.owner_removed(owner)
                             || self.misplaced.contains_key(&owner)
-                            || self.moved_levels.contains_key(&owner))
+                            || self.settled.contains_key(&owner))
                 })
             })
             .collect();
-        // An owner registered on another level is on that one instead, and
-        // the saved tree does not name a shape that has moved into the lot.
-        let shifts = self.floor_shifts(lot.id());
-        for space in &spaces.levels {
-            for index in space.entries.iter().map(|entry| entry.geometry_id) {
-                let Some(shape) = spaces.geometry.shape(index) else {
-                    continue;
-                };
-                let owner = shape.owner;
-                let moved = self.outlines.contains_key(&(lot.id(), shape.index));
-                let shift = shifts.get(&owner).copied().or(moved.then_some(0));
-                if !ignored.contains(&owner)
-                    && !self.owner_removed(owner)
-                    && !self.misplaced.contains_key(&owner)
-                    && shift.is_some_and(|by| space.floor.checked_add(by) == Some(floor))
-                {
-                    candidates.insert(shape.index);
-                }
+        // The saved tree does not name a shape that has moved into the lot.
+        for &(_, index) in self.outlines.keys().filter(|&&(id, _)| id == lot.id()) {
+            let owner = spaces.geometry.owner(index).unwrap_or_default();
+            if !ignored.contains(&owner)
+                && !self.owner_removed(owner)
+                && level.entries.iter().any(|entry| entry.geometry_id == index)
+            {
+                candidates.insert(index);
+            }
+        }
+        for (owner, settled) in self.settled.iter() {
+            if settled.lot == lot.id()
+                && settled.on_floor(floor)
+                && !ignored.contains(owner)
+                && !self.owner_removed(*owner)
+                && !settled
+                    .shape()
+                    .is_some_and(|s| misses_cached_shape(segment, s))
+            {
+                return false;
             }
         }
         // A changed footprint invalidates the saved contours of its owner.

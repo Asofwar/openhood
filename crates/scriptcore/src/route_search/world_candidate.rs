@@ -529,7 +529,7 @@ impl CandidateWorld for SavedSearchWorld<'_> {
             } else {
                 return Ok(None);
             };
-        let cache = footprints::query_cache(path_type, 0);
+        let cache = footprints::query_cache(path_type, 0).excepting([&self.filter.follower]);
         self.lot_footprints_between(lot, start, end, 0.0001, true, &cache)
             .map(Some)
     }

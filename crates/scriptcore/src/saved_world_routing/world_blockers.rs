@@ -6,28 +6,47 @@ use anyhow::{ensure, Context, Result};
 use oh_dbpf::Package;
 use oh_formats::{lot, lot_routing::LotPlacement, types};
 
-use super::{LotShapeSpaces, SavedWorldObject, SavedWorldRouting, WorldBlockers};
+use super::{settled::Footing, LotShapeSpaces, SavedWorldObject, SavedWorldRouting, WorldBlockers};
 use crate::route_search::planner::world_blockers::ShapeOwner;
 
 pub(super) struct OwnerShapes {
     lot: u64,
-    dimensions: [u32; 2],
     owner_kind: ShapeOwner,
     indices: Vec<u32>,
-    /// The level whose shapes reach out of the lot, and the object's own.
-    base: i32,
+    /// The level the shapes were saved on.
     level: i32,
 }
 
-impl OwnerShapes {
-    pub(super) fn set_level(&mut self, level: i32) {
-        self.level = level;
-    }
+/// A saved object whose shapes may be on a lot.
+#[derive(Clone, Copy)]
+pub(super) struct Placed {
+    guid: u64,
+    /// The lot whose object manager holds it.
+    group: u64,
+    kind: ShapeOwner,
+    level: i32,
+}
 
-    fn on_base(&self) -> bool {
-        self.level == self.base
+impl Placed {
+    pub(super) fn new(object: &SavedWorldObject) -> Option<Self> {
+        Some(Self {
+            guid: object.guid,
+            group: object.group_id,
+            kind: if object.sim_component {
+                ShapeOwner::Sim
+            } else {
+                ShapeOwner::Object
+            },
+            level: object.location?.level,
+        })
     }
 }
+
+type Registered = (
+    WorldBlockers,
+    HashMap<u64, OwnerShapes>,
+    HashMap<u64, Footing>,
+);
 
 fn level_owner([x, _, z]: [f32; 3], level: i32) -> u64 {
     let coord = |value| (f64::from(value) * 3.0) as i64 as u16 as u64;
@@ -38,10 +57,10 @@ pub(super) fn read(
     package: &Package,
     lots: &[LotPlacement],
     spaces: &HashMap<u64, LotShapeSpaces>,
-    objects: &[SavedWorldObject],
+    objects: &[Placed],
     extents: [f32; 4],
     size: [usize; 2],
-) -> Result<(WorldBlockers, HashMap<u64, OwnerShapes>)> {
+) -> Result<Registered> {
     let [x, z, far_x, far_z] = extents;
     ensure!(
         [far_x - x, far_z - z] == size.map(|s| s as f32),
@@ -50,10 +69,12 @@ pub(super) fn read(
     let mut blockers = WorldBlockers::new(extents)
         .map_err(|_| anyhow::anyhow!("invalid world footprint extents"))?;
     let mut owners = HashMap::new();
+    let mut footings = HashMap::new();
     let mut groups = HashMap::<_, Vec<_>>::new();
     for object in objects {
-        groups.entry(object.group_id).or_default().push(object);
+        groups.entry(object.group).or_default().push(object);
     }
+    let by_guid: HashMap<_, _> = objects.iter().map(|object| (object.guid, object)).collect();
     let descriptions: HashMap<_, _> = package
         .entries()
         .iter()
@@ -68,6 +89,8 @@ pub(super) fn read(
         let bytes = package.read(desc)?;
         let desc = lot::parse_description(&bytes)?;
         let base = i32::from(desc.class == 1 && desc.subtype == Some(80));
+        let dimensions = desc.dimensions;
+        footings.insert(lot, Footing { dimensions, base });
         let aggregate = level_owner(desc.origin, base);
         let space = spaces
             .get(&lot)
@@ -83,15 +106,8 @@ pub(super) fn read(
                 ids.entry(shape.owner).or_default().push(id);
             }
         }
-        let on_lot = groups.get(&lot).into_iter().flatten().filter_map(|object| {
-            let level = object.location?.level;
-            let kind = if object.sim_component {
-                ShapeOwner::Sim
-            } else {
-                ShapeOwner::Object
-            };
-            Some((object.guid, kind, level))
-        });
+        let on_lot = groups.get(&lot).into_iter().flatten();
+        let on_lot = on_lot.map(|object| (object.guid, object.kind, object.level));
         for (owner, owner_kind, level) in on_lot.chain([(aggregate, ShapeOwner::Other, base)]) {
             let Some(indices) = ids.remove(&owner) else {
                 continue;
@@ -115,17 +131,27 @@ pub(super) fn read(
                     owner,
                     OwnerShapes {
                         lot,
-                        dimensions: desc.dimensions,
                         owner_kind,
                         indices,
-                        base,
                         level,
                     },
                 );
             }
         }
+        // The manager of another lot, such as her home for a visiting Sim,
+        // holds the other owners. They join the world when they register again.
+        for (owner, indices) in ids {
+            if let Some(object) = by_guid.get(&owner) {
+                owners.entry(owner).or_insert(OwnerShapes {
+                    lot,
+                    owner_kind: object.kind,
+                    indices,
+                    level: object.level,
+                });
+            }
+        }
     }
-    Ok((blockers, owners))
+    Ok((blockers, owners, footings))
 }
 
 impl SavedWorldRouting {
@@ -157,10 +183,10 @@ impl SavedWorldRouting {
 
     #[track_caller]
     pub(super) fn invalidate_world_owner(&mut self, owner: u64) {
-        if let Some(source) = self.world_shapes.get(&owner) {
-            self.dirty_lots.insert(source.lot);
-        }
-        let on_base = self.world_shapes.get(&owner).is_some_and(|s| s.on_base());
+        let saved = self.world_shapes.get(&owner).map(|source| source.lot);
+        let settled = self.settled.get(&owner).map(|settled| settled.lot);
+        self.dirty_lots.extend(saved.into_iter().chain(settled));
+        let on_base = self.registered_on_base(owner);
         if on_base || self.blockers.exterior_info(owner).is_some() {
             for bounds in self.blockers.released_bounds(owner) {
                 self.grid.clear_bounds(bounds);
@@ -175,36 +201,62 @@ impl SavedWorldRouting {
         }
     }
 
+    /// The owner's shapes are on the level that reaches out of its lot.
+    fn registered_on_base(&self, owner: u64) -> bool {
+        let settled = self.settled.get(&owner).map(|s| (s.lot, s.level));
+        let saved = || self.world_shapes.get(&owner).map(|s| (s.lot, s.level));
+        settled.or_else(saved).is_some_and(|(lot, level)| {
+            let footing = self.footings.get(&lot);
+            footing.is_some_and(|footing| footing.base == level)
+        })
+    }
+
     #[track_caller]
     pub(super) fn refresh_world_owner(&mut self, owner: u64) -> bool {
         if self.owner_removed(owner) {
             return true;
         }
+        let settled = self.settled.get(&owner);
         let Some(source) = self.world_shapes.get(&owner) else {
+            // Without its kind the world cannot classify the shape.
+            if settled.is_some() {
+                return false;
+            }
             if self.blockers.exterior_info(owner).is_none() {
                 self.blockers.resolved(owner);
             }
             return true;
         };
-        self.dirty_lots.insert(source.lot);
-        if !source.on_base() {
+        let lot = settled.map_or(source.lot, |settled| settled.lot);
+        self.dirty_lots.insert(lot);
+        let Some(footing) = self.footings.get(&lot) else {
+            return false;
+        };
+        if !self.registered_on_base(owner) {
             self.blockers.resolved(owner);
             return true;
         }
-        let Some(&placement) = self.lots.iter().find(|lot| lot.id() == source.lot) else {
+        let Some(&placement) = self.lots.iter().find(|found| found.id() == lot) else {
             return false;
         };
-        let Some(space) = self.shape_spaces.get(&source.lot) else {
-            return false;
+        let (geometry, indices) = match settled {
+            Some(settled) => (&settled.geometry, &[1][..]),
+            None => match self.shape_spaces.get(&lot) {
+                Some(space) => (&space.geometry, source.indices.as_slice()),
+                None => return false,
+            },
         };
-        for &index in &source.indices {
-            let outline = self.outlines.get(&(source.lot, index)).map(Vec::as_slice);
+        for &index in indices {
+            let outline = match settled {
+                Some(_) => None,
+                None => self.outlines.get(&(lot, index)).map(Vec::as_slice),
+            };
             if self
                 .blockers
                 .add_lot_shape(
                     placement,
-                    source.dimensions,
-                    &space.geometry,
+                    footing.dimensions,
+                    geometry,
                     index,
                     source.owner_kind,
                     outline,
@@ -262,13 +314,16 @@ mod tests {
                 17,
                 OwnerShapes {
                     lot: 5,
-                    dimensions: [2, 2],
                     owner_kind: ShapeOwner::Object,
                     indices: vec![1],
-                    base: 0,
                     level: floor as i32,
                 },
             );
+            let footing = Footing {
+                dimensions: [2, 2],
+                base: 0,
+            };
+            routing.footings.insert(5, footing);
             let count = 17 * 16;
             routing.grid.width = 17;
             routing.grid.height = 16;
@@ -284,6 +339,59 @@ mod tests {
             });
             Ok(routing)
         }
+
+        /// Another lot of the same kind with an owner of its own.
+        pub(crate) fn add_fixture_lot(&mut self, ids: (u32, u32), origin: [f32; 2]) -> Result<()> {
+            use crate::route_search::planner::world_blockers::tests::placement_data_at;
+
+            let data = placement_data_at(0x80, 0, ids, origin);
+            let lot = oh_formats::lot_routing::parse(&data)?;
+            let id = lot.placement().id();
+            self.lots.push(lot.placement());
+            self.shape_spaces.insert(id, LotShapeSpaces::read(&lot)?);
+            let footing = Footing {
+                dimensions: [2, 2],
+                base: 0,
+            };
+            self.footings.insert(id, footing);
+            Ok(())
+        }
+    }
+
+    /// A Sim stays in the manager of her home while her shape is on the lot
+    /// she visits.
+    #[test]
+    fn a_shape_on_a_lot_knows_its_owner_from_another_manager() -> Result<()> {
+        use crate::route_search::planner::world_blockers::tests::placement_data_on;
+
+        let data = placement_data_on(0x80, 0);
+        let lot = oh_formats::lot_routing::parse(&data)?;
+        let package = crate::route_search::world_lot::tests::lot_package_at(
+            5,
+            [30., 0., 40.],
+            0.,
+            [0; 2],
+            &[0, 1, 2],
+        );
+        let guest = Placed {
+            guid: 17,
+            group: 99,
+            kind: ShapeOwner::Sim,
+            level: 0,
+        };
+        let (world, owners, _) = read(
+            &package,
+            &[lot.placement()],
+            &HashMap::from([(5, LotShapeSpaces::read(&lot)?)]),
+            &[guest],
+            [0., 0., 64., 64.],
+            [64; 2],
+        )?;
+        let shapes = owners.get(&17).context("missing owner")?;
+        assert_eq!(shapes.lot, 5);
+        assert!(shapes.owner_kind == ShapeOwner::Sim);
+        assert_eq!(world.outlines_for(Some(17)).count(), 0);
+        Ok(())
     }
 
     #[test]
@@ -386,22 +494,30 @@ mod tests {
             lots.push(lot.placement());
             spaces.insert(lot.placement().id(), LotShapeSpaces::read(&lot)?);
         }
-        let (world, owners) = read(
+        let (world, owners, footings) = read(
             &package,
             &lots,
             &spaces,
-            &saved.objects,
+            &saved
+                .objects
+                .iter()
+                .filter_map(Placed::new)
+                .collect::<Vec<_>>(),
             [0., 0., 2048., 2048.],
             [2048; 2],
         )?;
         assert_eq!(lots.len(), 84);
-        assert_eq!(
-            owners
-                .values()
-                .map(|shapes| shapes.indices.len())
-                .sum::<usize>(),
-            2959
-        );
+        let count = |keep: &dyn Fn(u64, &OwnerShapes) -> bool| -> usize {
+            let kept = owners.iter().filter(|(&owner, shapes)| keep(owner, shapes));
+            kept.map(|(_, shapes)| shapes.indices.len()).sum()
+        };
+        // Those that the world registers at load, and all known ones.
+        let managers: HashMap<_, _> = saved.objects.iter().map(|o| (o.guid, o.group_id)).collect();
+        let at_load = |owner: u64, shapes: &OwnerShapes| {
+            managers[&owner] == shapes.lot && shapes.level == footings[&shapes.lot].base
+        };
+        assert_eq!(count(&at_load), 2959);
+        assert_eq!(count(&|_, _| true), 8022);
         let mut outlines = world.outlines();
         let (id, owner, mask, outline) = outlines.next().context("missing protruding footprint")?;
         let lot = lots
@@ -421,8 +537,9 @@ mod tests {
         // and return the owner to its original footprint.
         let (&guid, source) = owners
             .iter()
-            .filter(|(_, source)| {
+            .filter(|(&guid, source)| {
                 source.lot == id
+                    && at_load(guid, source)
                     && source.indices.len() == 1
                     && source.owner_kind == ShapeOwner::Object
             })
@@ -450,6 +567,7 @@ mod tests {
         routing.shape_spaces = spaces;
         routing.blockers = world;
         routing.world_shapes = owners;
+        routing.footings = footings;
         let cells = 512 * 512;
         routing.grid.width = 512;
         routing.grid.height = 512;

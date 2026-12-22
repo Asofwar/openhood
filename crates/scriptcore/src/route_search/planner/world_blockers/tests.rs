@@ -185,8 +185,18 @@ pub(crate) fn placement_data(mask: u64) -> Vec<u8> {
 }
 
 pub(crate) fn placement_data_on(mask: u64, floor: u32) -> Vec<u8> {
+    placement_data_at(mask, floor, (5, 17), [30., 40.])
+}
+
+/// The same lot under another ID, for another owner, with its corner at `origin`.
+pub(crate) fn placement_data_at(
+    mask: u64,
+    floor: u32,
+    (lot, owner): (u32, u32),
+    origin: [f32; 2],
+) -> Vec<u8> {
     let mut data = vec![0; 16 + 223];
-    for (at, word) in [(0, 5_u32), (4, 2), (12, 223), (20, 5)] {
+    for (at, word) in [(0, 5_u32), (4, 2), (12, 223), (20, lot)] {
         data[at..at + 4].copy_from_slice(&word.to_le_bytes());
     }
     for (matrix, sign) in [(16 + 43, -1.), (16 + 107, 1.)] {
@@ -194,8 +204,8 @@ pub(crate) fn placement_data_on(mask: u64, floor: u32) -> Vec<u8> {
             (0, 1_f32),
             (5, 1.),
             (10, 1.),
-            (12, sign * 30.),
-            (14, sign * 40.),
+            (12, sign * origin[0]),
+            (14, sign * origin[1]),
             (15, 1.),
         ] {
             let at = matrix + index * 4;
@@ -212,9 +222,9 @@ pub(crate) fn placement_data_on(mask: u64, floor: u32) -> Vec<u8> {
         2,
         1,
         4,
-        5,
+        lot,
         0,
-        17,
+        owner,
         0,
         1_f32.to_bits(),
         1,

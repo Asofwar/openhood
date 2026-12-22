@@ -37,6 +37,7 @@ pub(super) fn apply(
             .and_then(|handle| reader.world.get(handle))
             .is_some_and(|object| object.spatial.sim);
     let bases = crate::saved_native_reader::motion::lag_bases(reader, guid);
+    crate::saved_native_reader::motion::remember_shape_poses(reader, guid);
     let changed = reader
         .world
         .set_route_pose(guid, position, rotation, |object, _| {
@@ -230,6 +231,73 @@ mod tests {
         assert_eq!(reader.locations[&1].room, Some(-1));
         assert_eq!(reader.manager_adds, adds);
         drop(readers);
+        assert!(mounted.unsupported_calls()?.is_empty());
+        Ok(())
+    }
+
+    /// The shape stays behind while its owner walks. The next registration
+    /// projects it from where it was built, not from where the walk ended.
+    #[test]
+    fn a_walk_does_not_displace_the_shape_that_is_registered_after_it() -> anyhow::Result<()> {
+        let _guard = TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let package = crate::route_search::world_lot::tests::lot_package_at(
+            5,
+            [30., 0., 40.],
+            0.,
+            [0; 2],
+            &[0, 1, 2],
+        );
+        let _resources = mount_saved_world(package.into(), None, None)?;
+        let mut sim = walker(17);
+        sim.group = GLOBAL;
+        sim.transform = Some(NativeTransform {
+            position: [30., 0., 40.5],
+            rotation: [0., 0., 0., 1.],
+            parent: None,
+        });
+        let mut routing = crate::saved_world_routing::SavedWorldRouting::shoreline_fixture()?;
+        routing.restore_saved_shapes(17);
+        let room = Some(0);
+        let mounted = SavedNativeReader::mount(
+            NativeObjects::from_saved([sim])?,
+            [],
+            Vec::new(),
+            GLOBAL,
+            vec![SavedLotBinding {
+                id: 5,
+                editable: 1,
+                reserved: 0,
+            }],
+            HashMap::from([(
+                17,
+                SavedPlacedLocation {
+                    lot: 5,
+                    level: 0,
+                    room,
+                },
+            )]),
+            Some(routing),
+        )?;
+        let outline = {
+            let mut readers = READERS.lock().unwrap();
+            let reader = readers.active.as_mut().unwrap();
+            for x in [40., 50., 31.] {
+                assert!(super::apply(reader, 17, [x, 0., 40.5], [0., 0., 0., 1.]).is_ok());
+            }
+            let handle = reader.world.handle_for_guid(17).unwrap();
+            let place = [30.5, 0., 40.5];
+            crate::saved_native_reader::motion::set_position(reader, 17, handle, place).unwrap();
+            let routing = reader.routing.as_ref().unwrap();
+            assert!(!routing.stale_shapes().contains(&17));
+            routing.outlines()[&(5, 1)].clone()
+        };
+        let expected = [[0.7, 0.3], [1.7, 0.3], [1.7, 1.3], [0.7, 1.3]];
+        for (point, expected) in outline[0].iter().zip(expected) {
+            assert!((point[0] - expected[0]).abs() < 1e-3, "{outline:?}");
+            assert!((point[1] - expected[1]).abs() < 1e-3, "{outline:?}");
+        }
         assert!(mounted.unsupported_calls()?.is_empty());
         Ok(())
     }

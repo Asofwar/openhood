@@ -502,7 +502,8 @@ pub(super) fn mark_shapes(guid: u64, state: &FootprintState, context: ShapeConte
         }
         return;
     }
-    let uncarried = routing.is_uncarried(guid);
+    // The outline is rebuilt on its saved lot and level, and carried from there.
+    let uncarried = routing.is_uncarried(guid) || routing.settled().contains_key(&guid);
     let upright = super::motion::upright;
     let world = |pose: &NativeWorldPose, saved: bool| -> Vec<Vec<[f32; 2]>> {
         state

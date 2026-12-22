@@ -239,7 +239,10 @@ fn shape_outline() -> Vec<Vec<[f32; 2]>> {
         let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
         (
             routing.stale_shapes().contains(&17),
-            routing.outlines().get(&(5, 1)).cloned(),
+            match routing.settled().get(&17) {
+                Some(settled) => settled.shape().map(|s| s.groups[0].contours.clone()),
+                None => routing.outlines().get(&(5, 1)).cloned(),
+            },
         )
     };
     assert!(!stale);
@@ -684,7 +687,90 @@ fn a_change_of_level_takes_the_shape_to_the_new_level() -> anyhow::Result<()> {
 
 /// A car from one lot parks on another one 370 m away, and drives home later.
 #[test]
-fn a_visit_to_another_lot_refuses_only_there_and_ends_at_home() -> anyhow::Result<()> {
+fn a_visitor_stands_in_the_way_on_the_other_lot() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _slots = mount_stage_slots()?;
+    let mounted = mount_owner_stage_and_sim(Default::default())?;
+    let set_place = |lot, level| {
+        let mut readers = READERS.lock().unwrap();
+        let locations = &mut readers.active.as_mut().unwrap().locations;
+        let room = Some(0);
+        locations.insert(17, SavedPlacedLocation { lot, level, room });
+    };
+    // The owners in the way of a line at world X `x` on each floor, and
+    // whether the world sees the owner beside its lot.
+    let clear = |x: f32| {
+        let readers = READERS.lock().unwrap();
+        let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+        let line = [[x, 40.2], [x, 41.8]];
+        [0, 1].map(|floor| routing.blocker_clear(line, floor, [0; 2]))
+    };
+    let world_owners = |x: f32| {
+        let readers = READERS.lock().unwrap();
+        let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+        let hits = routing
+            .blockers
+            .point_overlaps([x, 40.6], 0.1, true, 0, 0, |_| Ok(true));
+        hits.map(|hits| hits.into_iter().map(|(_, owner)| owner).collect::<Vec<_>>())
+    };
+    {
+        let mut readers = READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        reader.locations.get_mut(&STAGE).unwrap().lot = 99;
+        let place = [396., 0., 39.5];
+        reader.world.set_saved_position(STAGE, place).unwrap();
+        let routing = reader.routing.as_mut().unwrap();
+        routing.blockers =
+            crate::route_search::planner::world_blockers::WorldBlockers::new([0., 0., 512., 512.])
+                .unwrap();
+        routing.add_fixture_lot((99, 18), [399.5, 40.])?;
+        routing.set_footprint_registration(18, false);
+        routing.restore_saved_shapes(17);
+    }
+    assert_eq!(clear(400.), [true; 2]);
+    attach_to(STAGE);
+    // It is registered as at home: turned by the slot, on the ground floor.
+    assert_outline(&shape_outline(), &outline_on_the_stage());
+    assert_eq!(clear(400.), [false, true]);
+    assert_eq!(
+        world_owners(399.4),
+        Ok(vec![17]),
+        "its reference sticks out"
+    );
+    assert_eq!(clear(30.7), [true; 2], "the place it left");
+    assert_eq!(world_owners(29.9), Ok(vec![]), "the place it left");
+    assert!(walk_known(400., 40.5) && walk_known(30.5, 40.5) && walk_known(200., 40.5));
+    // Hidden and shown again it is still there.
+    set_hidden(true);
+    assert_eq!(clear(400.), [true; 2]);
+    set_hidden(false);
+    assert_eq!(clear(400.), [false, true]);
+    // Changed flags are read there as well.
+    footprints::enable(17, 1, false);
+    assert_eq!(clear(400.), [true; 2]);
+    footprints::enable(17, 1, true);
+    assert_outline(&shape_outline(), &outline_on_the_stage());
+    assert_eq!(clear(400.), [false, true]);
+    detach_from_parent(17);
+    // Upstairs on the other lot.
+    set_place(99, 1);
+    move_to_height(400., 3.);
+    assert_eq!(clear(400.7), [true, false]);
+    assert_eq!(world_owners(399.4), Ok(vec![]));
+    set_place(5, 0);
+    move_to(30.5);
+    assert_outline(&shape_outline(), &shifted(0.5));
+    assert_eq!(clear(400.7), [true; 2]);
+    assert_eq!(clear(31.3), [false, true]);
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+/// The other lot's routing data is not known, so nothing can be registered.
+#[test]
+fn a_visit_to_an_unread_lot_refuses_only_there_and_ends_at_home() -> anyhow::Result<()> {
     let _fixture = TEST_WORLD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
