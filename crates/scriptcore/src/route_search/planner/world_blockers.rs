@@ -10,6 +10,8 @@ use crate::{
 
 mod contour;
 mod registration;
+#[cfg(native_stubs)]
+pub(crate) use registration::{largest_padding, widest_contour};
 
 #[cfg(test)]
 pub(crate) mod tests;
@@ -18,6 +20,10 @@ type Point = [f32; 2];
 type Bounds = [f32; 4];
 
 const BUCKET: f32 = 256.0;
+
+/// The world grid marks whole 4 m cells an outline crosses, so an outline
+/// changes answers up to one cell diagonal (rounded up) away from itself.
+const CELL_REACH: f32 = 6.0;
 
 fn water_only(mask: u64) -> bool {
     mask != 0 && mask & 0xffff_f020_3fff_f87f == 0
@@ -123,14 +129,47 @@ impl Blocker {
     }
 }
 
+/// The point is at most `distance` away from the segment. A distance that
+/// cannot be computed counts as near.
+pub(crate) fn within(point: Point, from: Point, to: Point, distance: f32) -> bool {
+    let [dx, dz] = [to[0] - from[0], to[1] - from[1]];
+    let [x, z] = [point[0] - from[0], point[1] - from[1]];
+    let length = dx * dx + dz * dz;
+    let at = if length > 0.0 {
+        ((x * dx + z * dz) / length).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let found = (x - dx * at).hypot(z - dz * at);
+    found.is_nan() || found <= distance
+}
+
+/// An owner whose shapes were invalidated and not registered again.
+struct Unknown {
+    /// Where they were invalidated.
+    site: &'static Location<'static>,
+    /// Centre and radius of a circle that holds every shape it may have.
+    reach: Option<(Point, f32)>,
+}
+
+impl Unknown {
+    /// A shape of this owner may change the answer within `padding` of the
+    /// segment. Without a known reach it always may.
+    fn touches(&self, from: Point, to: Point, padding: f32) -> bool {
+        let Some((center, radius)) = self.reach else {
+            return true;
+        };
+        within(center, from, to, radius + padding + CELL_REACH)
+    }
+}
+
 /// Footprints extending beyond a lot, indexed independently of the routing tiles.
 pub(crate) struct WorldBlockers {
     extents: Bounds,
     width: usize,
     buckets: Vec<Vec<usize>>,
     entries: Vec<Blocker>,
-    /// Invalidated owners and where each was invalidated.
-    stale: HashMap<u64, &'static Location<'static>>,
+    stale: HashMap<u64, Unknown>,
     exterior: HashMap<u64, (bool, i8)>,
 }
 
@@ -216,8 +255,13 @@ impl WorldBlockers {
     /// even references whose query key is the complement of the owner.
     #[track_caller]
     pub(crate) fn invalidate(&mut self, source: u64, mut clear: impl FnMut(u64, u64, u64)) {
-        self.stale.insert(source, Location::caller());
-        self.exterior.remove(&source);
+        self.stale.insert(
+            source,
+            Unknown {
+                site: Location::caller(),
+                reach: None,
+            },
+        );
         let previous = self.entries.len();
         self.entries.retain(|entry| {
             if entry.source == source {
@@ -241,34 +285,43 @@ impl WorldBlockers {
         self.exterior.get(&owner).copied()
     }
 
+    /// Limits the refusals of an invalidated owner to a circle that holds
+    /// every shape it may have.
+    #[track_caller]
+    pub(crate) fn limit(&mut self, source: u64, center: Point, radius: f32) {
+        let unknown = self.stale.entry(source).or_insert(Unknown {
+            site: Location::caller(),
+            reach: None,
+        });
+        unknown.reach = Some((center, radius));
+    }
+
+    /// The owner has no footprint in the world any more.
+    pub(crate) fn withdraw(&mut self, source: u64) {
+        self.stale.remove(&source);
+        self.exterior.remove(&source);
+    }
+
     pub(crate) fn resolved(&mut self, source: u64) {
         self.stale.remove(&source);
     }
 
-    fn require_known(&self, follower: u64, ignored: &[u64]) -> Result<(), Unsupported> {
-        if self
-            .stale
-            .keys()
-            .any(|&id| id != follower && !ignored.contains(&id))
-        {
-            Err(Unsupported)
-        } else {
-            Ok(())
-        }
-    }
-
-    /// The lowest owner whose shapes are invalidated and not yet registered
-    /// again, other than the follower and the ignored objects.
-    #[cfg_attr(not(native_stubs), allow(dead_code))]
+    /// The lowest owner whose shapes are invalidated, not yet registered
+    /// again and possibly within `padding` of the segment, other than the
+    /// follower and the ignored objects.
     fn unknown_owner(
         &self,
+        [from, to]: [Point; 2],
+        padding: f32,
         follower: u64,
         ignored: &[u64],
     ) -> Option<(u64, &'static Location<'static>)> {
         self.stale
             .iter()
-            .map(|(&id, &site)| (id, site))
-            .filter(|&(id, _)| id != follower && !ignored.contains(&id))
+            .filter(|&(id, unknown)| {
+                *id != follower && !ignored.contains(id) && unknown.touches(from, to, padding)
+            })
+            .map(|(&id, unknown)| (id, unknown.site))
             .min_by_key(|&(id, _)| id)
     }
 
@@ -285,7 +338,9 @@ impl WorldBlockers {
     ) -> SegmentRefusal {
         if !from.into_iter().chain(to).all(f32::is_finite) {
             SegmentRefusal::NonFinite
-        } else if let Some((owner, site)) = self.unknown_owner(params.follower, ignored) {
+        } else if let Some((owner, site)) =
+            self.unknown_owner([from, to], 0.0, params.follower, ignored)
+        {
             SegmentRefusal::UnknownOwner { owner, site }
         } else if let Some(point) = failed_height {
             SegmentRefusal::Height(point)
@@ -304,7 +359,12 @@ impl WorldBlockers {
         path_type: u32,
         above_sea: impl Fn(Point) -> Result<bool, Unsupported>,
     ) -> Result<Vec<(u64, u64)>, Unsupported> {
-        self.require_known(follower, &[])?;
+        if self
+            .unknown_owner([point, point], radius, follower, &[])
+            .is_some()
+        {
+            return Err(Unsupported);
+        }
         let [x, z] = point;
         let bounds = [x - radius, z - radius, x + radius, z + radius];
         if radius < 0.0 || !bounds.into_iter().all(f32::is_finite) {
@@ -426,7 +486,12 @@ impl WorldBlockers {
         if !from.into_iter().chain(to).all(f32::is_finite) {
             return Err(Unsupported);
         }
-        self.require_known(follower, ignored)?;
+        if self
+            .unknown_owner([from, to], 0.0, follower, ignored)
+            .is_some()
+        {
+            return Err(Unsupported);
+        }
         let required = path_type_mask(path_type);
         for index in self.covered([from[0], from[1], to[0], to[1]]) {
             for &id in &self.buckets[index] {

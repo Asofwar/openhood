@@ -127,6 +127,7 @@ pub(super) fn apply(
         }
     }
     crate::saved_native_reader::motion::trace_footprint_lag(reader, bases, "route");
+    crate::saved_native_reader::motion::carry_stale_subtree(reader, guid);
     reader.query_revision = reader.query_revision.wrapping_add(1);
     Ok(camera::update_follow(reader))
 }

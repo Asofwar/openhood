@@ -14,6 +14,19 @@ pub(super) struct OwnerShapes {
     dimensions: [u32; 2],
     owner_kind: ShapeOwner,
     indices: Vec<u32>,
+    /// The level whose shapes reach out of the lot, and the object's own.
+    base: i32,
+    level: i32,
+}
+
+impl OwnerShapes {
+    pub(super) fn set_level(&mut self, level: i32) {
+        self.level = level;
+    }
+
+    fn on_base(&self) -> bool {
+        self.level == self.base
+    }
 }
 
 fn level_owner([x, _, z]: [f32; 3], level: i32) -> u64 {
@@ -70,28 +83,20 @@ pub(super) fn read(
                 ids.entry(shape.owner).or_default().push(id);
             }
         }
-        let on_lot = groups
-            .get(&lot)
-            .into_iter()
-            .flatten()
-            .filter(|object| {
-                object
-                    .location
-                    .is_some_and(|location| location.level == base)
-            })
-            .map(|object| {
-                let kind = if object.sim_component {
-                    ShapeOwner::Sim
-                } else {
-                    ShapeOwner::Object
-                };
-                (object.guid, kind)
-            });
-        for (owner, owner_kind) in on_lot.chain([(aggregate, ShapeOwner::Other)]) {
+        let on_lot = groups.get(&lot).into_iter().flatten().filter_map(|object| {
+            let level = object.location?.level;
+            let kind = if object.sim_component {
+                ShapeOwner::Sim
+            } else {
+                ShapeOwner::Object
+            };
+            Some((object.guid, kind, level))
+        });
+        for (owner, owner_kind, level) in on_lot.chain([(aggregate, ShapeOwner::Other, base)]) {
             let Some(indices) = ids.remove(&owner) else {
                 continue;
             };
-            for &index in &indices {
+            for &index in indices.iter().filter(|_| level == base) {
                 blockers
                     .add_lot_shape(
                         placement,
@@ -113,6 +118,8 @@ pub(super) fn read(
                         dimensions: desc.dimensions,
                         owner_kind,
                         indices,
+                        base,
+                        level,
                     },
                 );
             }
@@ -153,7 +160,8 @@ impl SavedWorldRouting {
         if let Some(source) = self.world_shapes.get(&owner) {
             self.dirty_lots.insert(source.lot);
         }
-        if self.world_shapes.contains_key(&owner) || self.blockers.exterior_info(owner).is_some() {
+        let on_base = self.world_shapes.get(&owner).is_some_and(|s| s.on_base());
+        if on_base || self.blockers.exterior_info(owner).is_some() {
             for bounds in self.blockers.released_bounds(owner) {
                 self.grid.clear_bounds(bounds);
             }
@@ -162,7 +170,7 @@ impl SavedWorldRouting {
             });
             // A hidden footprint registers no shapes, so nothing is unknown.
             if self.owner_removed(owner) {
-                self.blockers.resolved(owner);
+                self.blockers.withdraw(owner);
             }
         }
     }
@@ -173,9 +181,16 @@ impl SavedWorldRouting {
             return true;
         }
         let Some(source) = self.world_shapes.get(&owner) else {
+            if self.blockers.exterior_info(owner).is_none() {
+                self.blockers.resolved(owner);
+            }
             return true;
         };
         self.dirty_lots.insert(source.lot);
+        if !source.on_base() {
+            self.blockers.resolved(owner);
+            return true;
+        }
         let Some(&placement) = self.lots.iter().find(|lot| lot.id() == source.lot) else {
             return false;
         };
@@ -250,6 +265,8 @@ mod tests {
                     dimensions: [2, 2],
                     owner_kind: ShapeOwner::Object,
                     indices: vec![1],
+                    base: 0,
+                    level: floor as i32,
                 },
             );
             let count = 17 * 16;

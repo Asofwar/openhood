@@ -5,15 +5,36 @@ use std::{
     sync::Arc,
 };
 
-use super::{edit, Level, LotGeometry, PortalCheckCache, Unsupported};
-use oh_formats::lot_routing::ObjectShape;
+use super::{edit, Level, LotGeometry, PortalCheckCache, Square, Unsupported};
+use oh_formats::lot_routing::{ObjectShape, ShapeGroup};
 
+/// Centre in lot XZ and radius.
+type Circle = ([f32; 2], f32);
 type Outlines = HashMap<u32, Vec<Vec<[f32; 2]>>>;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct Updates {
     stale: HashSet<u64>,
     replacements: HashMap<u32, ObjectShape>,
+    /// Owners that stand here without a readable outline, and a contour
+    /// around every shape each may have. Mask entries of the floors refer to
+    /// them by [`unknown_index`].
+    unknown: Vec<(u64, ShapeGroup)>,
+}
+
+/// Counts down from the end, where no saved or temporary entry reaches.
+fn unknown_index(position: usize) -> u32 {
+    u32::MAX - position as u32
+}
+
+/// An octagon around the circle.
+fn around([x, z]: [f32; 2], radius: f32) -> ShapeGroup {
+    let corner = radius * 1.09;
+    let contour = (0..8).map(|i| {
+        let (sin, cos) = (i as f32 * std::f32::consts::FRAC_PI_4).sin_cos();
+        [x + cos * corner, z + sin * corner]
+    });
+    edit::group(vec![contour.collect()])
 }
 
 /// The search cache owns the unmodified lot. Mutate just the mounted
@@ -29,6 +50,7 @@ pub(crate) fn apply_updates(
     if removed.is_empty() && stale.is_empty() && outlines.is_empty() {
         return;
     }
+    let unplaced = routing.misplaced().map(|(owner, _)| owner).collect();
     let mut by_lot = HashMap::<u64, Outlines>::new();
     for (&(lot, index), contours) in outlines {
         by_lot
@@ -39,12 +61,63 @@ pub(crate) fn apply_updates(
     for (id, lot) in Arc::make_mut(portals) {
         if let Some(geometry) = &mut lot.geometry {
             let shapes = by_lot.remove(id).unwrap_or_default();
-            geometry.update(removed, stale, &shapes);
+            geometry.update(
+                removed,
+                stale,
+                &unplaced,
+                &routing.floor_shifts(*id),
+                &shapes,
+            );
+            let unknown = routing.misplaced().map(|(owner, reach)| {
+                let local = reach.map(|reach| {
+                    let [x, z] = reach.center;
+                    let [x, _, z] = geometry.placement.world_to_local([x, 0.0, z]);
+                    ([x, z], reach.lot)
+                });
+                (owner, local)
+            });
+            let unknown = unknown.collect::<Vec<_>>();
+            geometry.mark_unknown(&unknown);
         }
     }
 }
 
 impl LotGeometry {
+    /// Makes every cell that such an owner may touch unsupported, on all
+    /// floors, since its level may be what is unknown. `None` is everywhere.
+    pub(super) fn mark_unknown(&mut self, owners: &[(u64, Option<Circle>)]) {
+        let root = self.root_square();
+        let mut unknown = Vec::new();
+        for &(owner, reach) in owners {
+            let (center, radius) = reach.unwrap_or(([root.x, root.z], root.size));
+            let group = around(center, radius);
+            if root.overlaps_group(&group, 0.0) {
+                unknown.push((owner, group));
+            }
+        }
+        if unknown.is_empty() {
+            return;
+        }
+        for floor in &mut self.levels {
+            let level = Arc::make_mut(floor);
+            for (position, (_, group)) in unknown.iter().enumerate() {
+                level.add_group(root, unknown_index(position), group, 0.0);
+            }
+        }
+        Arc::make_mut(&mut self.updates).unknown = unknown;
+        self.prepared = Arc::default();
+    }
+
+    pub(super) fn unknown(&self, index: u32) -> Option<&(u64, ShapeGroup)> {
+        self.updates.unknown.get((u32::MAX - index) as usize)
+    }
+
+    /// The mask entry is of an unknown owner that does not reach the square.
+    pub(super) fn beyond_unknown(&self, index: u32, square: Square) -> bool {
+        self.unknown(index)
+            .is_some_and(|(_, group)| !square.overlaps_group(group, 0.0))
+    }
+
     pub(in crate::route_search) fn live_shape(&self, id: u32) -> Result<&ObjectShape, Unsupported> {
         let shape = self
             .updates
@@ -89,10 +162,16 @@ impl LotGeometry {
 
     /// Applies the changes to this lot's copy. A shape that cannot be
     /// rebuilt only makes queries that reach its owner unsupported.
+    ///
+    /// Of the `stale` owners, the `unplaced` ones have left the cells of their
+    /// shapes; [`Self::mark_unknown`] covers the cells they may be in now.
+    /// `shifts` says how many floors up an owner is registered now.
     pub(super) fn update(
         &mut self,
         removed: &HashSet<u64>,
         stale: &HashSet<u64>,
+        unplaced: &HashSet<u64>,
+        shifts: &HashMap<u64, i32>,
         outlines: &Outlines,
     ) {
         let mut changes = Updates::default();
@@ -115,8 +194,10 @@ impl LotGeometry {
         let mut touched = !changes.stale.is_empty();
         let mut levels = self.levels.clone();
         let filter = PortalCheckCache::default();
+        let mut shifted = Vec::new();
         for floor in &mut levels {
             let mut deleted = Vec::new();
+            let mut left = Vec::new();
             let mut rebuild = Vec::new();
             for (index, &entry) in floor.entries.iter().enumerate() {
                 let Some(owner) = self.register.owner(entry.geometry_id) else {
@@ -144,19 +225,25 @@ impl LotGeometry {
                 } else if stale.contains(&info.shape.owner) {
                     changes.stale.insert(info.shape.owner);
                     touched = true;
+                    if unplaced.contains(&info.shape.owner) {
+                        left.push(index);
+                    }
+                } else if let Some(&shift) = shifts.get(&info.shape.owner) {
+                    deleted.push(index);
+                    shifted.push((floor.floor.saturating_add(shift), entry, info.padding));
                 } else if entry.metadata as u8 == 0 {
                     if let Some(shape) = changes.replacements.get(&info.shape.index) {
                         rebuild.push((index, &shape.groups[0], info.padding));
                     }
                 }
             }
-            if deleted.is_empty() && rebuild.is_empty() {
+            if deleted.is_empty() && left.is_empty() && rebuild.is_empty() {
                 continue;
             }
             touched = true;
             let level = Arc::make_mut(floor);
             let mut remove = vec![false; level.entries.len()];
-            for &index in &deleted {
+            for &index in deleted.iter().chain(&left) {
                 remove[index] = true;
             }
             for &(index, _, _) in &rebuild {
@@ -168,6 +255,27 @@ impl LotGeometry {
             }
             if !deleted.is_empty() {
                 level.discard(&deleted);
+            }
+        }
+        for (floor, entry, padding) in shifted {
+            // The owner is only moved to floors that the lot has.
+            let Some(level) = levels.iter_mut().find(|level| level.floor == floor) else {
+                debug_assert!(false, "owner moved to missing floor {floor}");
+                continue;
+            };
+            let level = Arc::make_mut(level);
+            let index = level.entries.len() as u32;
+            level.entries.push(entry);
+            if entry.metadata as u8 != 0 {
+                continue;
+            }
+            let shape = self.raw_info(entry, &filter).ok().map(|info| info.shape);
+            let group = shape.and_then(|shape| {
+                let moved = changes.replacements.get(&shape.index);
+                moved.unwrap_or(shape).groups.first()
+            });
+            if let Some(group) = group {
+                level.add_group(self.root_square(), index, group, padding);
             }
         }
         if !touched && changes.replacements.is_empty() {

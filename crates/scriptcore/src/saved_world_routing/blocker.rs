@@ -3,6 +3,7 @@ use std::collections::HashSet;
 use oh_formats::lot_routing::{LotPlacement, ObjectShape};
 
 use super::SavedWorldRouting;
+use crate::route_search::planner::world_blockers::within;
 
 impl SavedWorldRouting {
     // The saved geometry can rule out an obstruction. Proving a hit also
@@ -16,7 +17,14 @@ impl SavedWorldRouting {
         if !segment.iter().flatten().all(|value| value.is_finite()) {
             return false;
         }
-        let [start, _] = segment;
+        let [start, end] = segment;
+        // An owner that left its saved place may stand here on any floor.
+        if self.misplaced().any(|(owner, reach)| {
+            !ignored.contains(&owner)
+                && reach.map_or(true, |reach| within(reach.center, start, end, reach.lot))
+        }) {
+            return false;
+        }
         let mut lots = self
             .lots
             .iter()
@@ -42,10 +50,34 @@ impl SavedWorldRouting {
             .copied()
             .filter(|&index| {
                 !spaces.geometry.owner(index).is_some_and(|owner| {
-                    owner != 0 && (ignored.contains(&owner) || self.owner_removed(owner))
+                    owner != 0
+                        && (ignored.contains(&owner)
+                            || self.owner_removed(owner)
+                            || self.misplaced.contains_key(&owner)
+                            || self.moved_levels.contains_key(&owner))
                 })
             })
             .collect();
+        // An owner registered on another level is on that one instead, and
+        // the saved tree does not name a shape that has moved into the lot.
+        let shifts = self.floor_shifts(lot.id());
+        for space in &spaces.levels {
+            for index in space.entries.iter().map(|entry| entry.geometry_id) {
+                let Some(shape) = spaces.geometry.shape(index) else {
+                    continue;
+                };
+                let owner = shape.owner;
+                let moved = self.outlines.contains_key(&(lot.id(), shape.index));
+                let shift = shifts.get(&owner).copied().or(moved.then_some(0));
+                if !ignored.contains(&owner)
+                    && !self.owner_removed(owner)
+                    && !self.misplaced.contains_key(&owner)
+                    && shift.is_some_and(|by| space.floor.checked_add(by) == Some(floor))
+                {
+                    candidates.insert(shape.index);
+                }
+            }
+        }
         // A changed footprint invalidates the saved contours of its owner.
         if candidates.iter().any(|&index| {
             spaces

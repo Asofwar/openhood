@@ -135,6 +135,11 @@ impl LotGeometry {
         cache: &PortalCheckCache,
         raw: bool,
     ) -> Result<Option<(LevelGeometryRef, ShapeInfo<'a>)>, Unsupported> {
+        if let Some((owner, _)) = self.unknown(index) {
+            let excepted = cache.ignored.contains(owner)
+                || cache.params.is_some_and(|params| params.router == *owner);
+            return if excepted { Ok(None) } else { Err(Unsupported) };
+        }
         let Some(&entry) = level.entries.get(index as usize) else {
             let item = level
                 .temporary

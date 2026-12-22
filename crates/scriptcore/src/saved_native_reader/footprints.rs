@@ -38,7 +38,7 @@ fn frames(reader: &super::Reader, object: u64) -> &[PlantFrame] {
         .unwrap_or_default()
 }
 
-fn with_frames<'a>(
+pub(super) fn with_frames<'a>(
     frames: &'a [PlantFrame],
     points: &'a [[f32; 2]],
 ) -> impl Iterator<Item = std::borrow::Cow<'a, [[f32; 2]]>> + 'a {
@@ -468,21 +468,24 @@ fn with_component<R>(
 }
 
 /// Saved routing and the owner's world pose, for rebuilding its outline.
-struct ShapeContext<'a> {
-    routing: Option<&'a mut crate::saved_world_routing::SavedWorldRouting>,
-    pose: Option<NativeWorldPose>,
+pub(super) struct ShapeContext<'a> {
+    pub(super) routing: Option<&'a mut crate::saved_world_routing::SavedWorldRouting>,
+    pub(super) pose: Option<NativeWorldPose>,
     /// Where its saved shapes were built and stand, when the owner has moved.
-    shape_pose: Option<&'a mut super::motion::ShapePose>,
+    pub(super) shape_pose: Option<&'a mut super::motion::ShapePose>,
     /// Created lot shapes still require the lot geometry builder.
-    created: bool,
-    exterior: Option<(bool, i8)>,
-    copies: &'a [PlantFrame],
+    pub(super) created: bool,
+    pub(super) exterior: Option<(bool, i8)>,
+    pub(super) copies: &'a [PlantFrame],
 }
 
 /// Rebuilds the owner's saved routing outline after a footprint change.
 ///
 /// Areas are object-local XZ polygons; an upright pose maps them to world XZ.
-fn mark_shapes(guid: u64, state: &FootprintState, context: ShapeContext<'_>) {
+///
+/// The outline of an owner that could not be carried is rebuilt as well, but
+/// stays unusable until [`super::motion::recarry`] finds a place for it.
+pub(super) fn mark_shapes(guid: u64, state: &FootprintState, context: ShapeContext<'_>) {
     let Some(routing) = context.routing else {
         return;
     };
@@ -495,10 +498,11 @@ fn mark_shapes(guid: u64, state: &FootprintState, context: ShapeContext<'_>) {
                 exterior_polygons(state, pose, context.copies),
             );
         } else {
-            routing.mark_shapes_stale(guid);
+            routing.suspend_shapes(guid, None);
         }
         return;
     }
+    let uncarried = routing.is_uncarried(guid);
     let upright = super::motion::upright;
     let world = |pose: &NativeWorldPose, saved: bool| -> Vec<Vec<[f32; 2]>> {
         state
@@ -524,6 +528,9 @@ fn mark_shapes(guid: u64, state: &FootprintState, context: ShapeContext<'_>) {
             shape_pose.registered = shape_pose.saved;
             shape_pose.base = shape_pose.saved;
         }
+        if uncarried {
+            routing.suspend_shapes(guid, None);
+        }
         return;
     }
     match (saved_pose.filter(upright), context.pose.filter(upright)) {
@@ -533,6 +540,9 @@ fn mark_shapes(guid: u64, state: &FootprintState, context: ShapeContext<'_>) {
                 if let Some(shape_pose) = shape_pose.as_mut() {
                     shape_pose.registered = pose;
                     shape_pose.base = pose;
+                }
+                if uncarried {
+                    routing.suspend_shapes(guid, None);
                 }
             }
         }
@@ -555,7 +565,10 @@ pub(crate) fn enable(guid: u64, name: u32, enable: bool) -> i32 {
     match lookup {
         Lookup::Absent => ENABLE_ABSENT,
         Lookup::Unknown | Lookup::Known(false) => ENABLE_UNCHANGED,
-        Lookup::Known(true) => ENABLE_CHANGED,
+        Lookup::Known(true) => {
+            super::motion::recarry(guid);
+            ENABLE_CHANGED
+        }
     }
 }
 
@@ -585,6 +598,7 @@ pub(crate) fn reset(guid: u64) -> i8 {
         }
         Some(())
     });
+    super::motion::recarry(guid);
     i8::from(!matches!(lookup, Lookup::Absent))
 }
 

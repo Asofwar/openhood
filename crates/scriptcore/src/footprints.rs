@@ -238,6 +238,13 @@ impl FootprintState {
         self.routing_areas(saved).collect()
     }
 
+    /// Every area point in object-local XZ, whatever the flags are.
+    #[cfg(native_stubs)]
+    pub(crate) fn area_points(&self) -> impl Iterator<Item = &[[f32; 2]]> {
+        let shapes = self.lists.iter().flat_map(|list| &list.shapes);
+        shapes.map(|shape| shape.points.as_slice())
+    }
+
     /// Visit routing polygons without allocating a list for each point query.
     pub(crate) fn routing_areas(&self, saved: bool) -> impl Iterator<Item = &[[f32; 2]]> {
         let list = &self.lists[0];

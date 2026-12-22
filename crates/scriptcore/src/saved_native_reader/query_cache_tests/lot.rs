@@ -434,7 +434,7 @@ fn the_carry_trace_names_the_cause_poses_and_location() -> anyhow::Result<()> {
         .world_pose(17)
         .context("pose")?;
     assert_eq!(
-        motion::carry_refused_line(17, "other_lot", pose, None, Some(99), Some(0)),
+        motion::carry_refused_line(17, "other_lot", Some(pose), None, Some(99), Some(0)),
         "ROUTE_NOTE stage=carry carry_refused=0000000000000011 cause=other_lot \
          before=30,0,40.5/up:0,1,0 after=none lot=0000000000000063 level=0"
     );
@@ -512,6 +512,242 @@ fn a_hidden_owner_returns_where_it_stands_after_leaving_its_lot() -> anyhow::Res
     Ok(())
 }
 
+/// Whether a short walk near world X/Z has an answer.
+fn walk_known(x: f32, z: f32) -> bool {
+    let readers = READERS.lock().unwrap();
+    let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+    let params = Default::default();
+    routing
+        .blockers
+        .segment_blocked([x, z], [x + 0.5, z], &params, false, &[], |_| Ok(true))
+        .is_ok()
+}
+
+fn is_stale() -> bool {
+    let readers = READERS.lock().unwrap();
+    let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+    routing.stale_shapes().contains(&17)
+}
+
+#[test]
+fn an_owner_that_cannot_be_carried_refuses_only_around_itself() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mounted = mount_shape_owner()?;
+    set_location_lot(99);
+    move_to(36.);
+    assert!(is_stale());
+    assert!(!walk_known(36., 40.5));
+    assert!(walk_known(60., 5.), "far away");
+    let clear = |x: f32| {
+        let readers = READERS.lock().unwrap();
+        let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+        routing.blocker_clear([[x, 40.2], [x, 41.8]], 0, [0; 2])
+    };
+    assert!(clear(30.8), "the place it left");
+    set_location_lot(99);
+    move_to(31.);
+    assert!(!clear(31.8), "it may stand there on any floor");
+    // The refusal follows the object.
+    move_to(60.);
+    assert!(!walk_known(60., 40.5));
+    assert!(walk_known(30., 5.));
+    // Back on its lot, even at the pose it was last registered at.
+    set_location_lot(5);
+    move_to(30.);
+    assert!(!is_stale());
+    assert_outline(&shape_outline(), &shifted(0.));
+    assert!(walk_known(60., 40.5));
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn hiding_or_destroying_an_uncarried_owner_lifts_its_refusal() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mounted = mount_shape_owner()?;
+    set_location_lot(99);
+    move_to(36.);
+    set_hidden(true);
+    assert!(walk_known(36., 40.5));
+    // Shown on the other lot it refuses again, and is readable back home.
+    set_hidden(false);
+    assert!(!walk_known(36., 40.5));
+    set_hidden(true);
+    set_location_lot(5);
+    move_to(31.);
+    set_hidden(false);
+    assert_outline(&shape_outline(), &shifted(1.));
+    set_location_lot(99);
+    move_to(36.);
+    assert!(begin_initialization(mounted.handle()));
+    assert!(begin_pending_adds(mounted.handle()));
+    assert!(set_publication_order(mounted.handle(), &[17]));
+    assert_eq!(destroy_saved(17)?, Some(true));
+    assert!(walk_known(36., 40.5));
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn flags_changed_away_from_the_lot_do_not_make_the_shape_usable_there() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mounted = mount_shape_owner()?;
+    set_location_lot(99);
+    move_to(36.);
+    footprints::enable(17, 1, false);
+    assert!(is_stale());
+    // Back on the lot the shape shows the new flags, then the old ones.
+    set_location_lot(5);
+    move_to(31.);
+    assert!(shape_outline().iter().all(Vec::is_empty));
+    footprints::enable(17, 1, true);
+    assert_outline(&shape_outline(), &shifted(1.));
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn flags_changed_on_a_tilted_owner_are_read_once_it_stands_upright() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mounted = mount_shape_owner()?;
+    tilt_to(30.5, 0.5, 0.);
+    footprints::enable(17, 1, false);
+    assert!(is_stale());
+    move_to(31.);
+    assert!(shape_outline().iter().all(Vec::is_empty));
+    footprints::enable(17, 1, true);
+    assert_outline(&shape_outline(), &shifted(1.));
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+/// The only one of the lot's two floors where the owner stands in the way of
+/// a line at world X `x`.
+fn blocked_floor(x: f32) -> Option<i32> {
+    let readers = READERS.lock().unwrap();
+    let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+    let blocked = |floor: &i32| !routing.blocker_clear([[x, 40.2], [x, 41.8]], *floor, [0; 2]);
+    let floors: Vec<_> = [0, 1].into_iter().filter(blocked).collect();
+    <[i32; 1]>::try_from(floors).ok().map(|[floor]| floor)
+}
+
+/// Climbing stairs changes the level of a Sim within her lot. Her footprint
+/// is registered on the new level, and nothing refuses.
+#[test]
+fn a_change_of_level_takes_the_shape_to_the_new_level() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mounted = mount_shape_owner()?;
+    let set_level = |level| {
+        let mut readers = READERS.lock().unwrap();
+        let locations = &mut readers.active.as_mut().unwrap().locations;
+        locations.get_mut(&17).unwrap().level = level;
+    };
+    let protrudes = || {
+        let readers = READERS.lock().unwrap();
+        let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+        let shapes = routing.blockers.outlines_for(Some(17));
+        shapes.count() > 0
+    };
+    move_to(31.);
+    assert_eq!(blocked_floor(31.8), Some(0));
+    // Only the ground level reaches into the world around the lot.
+    assert!(protrudes());
+    set_level(1);
+    move_to_height(30.5, 3.);
+    assert_outline(&shape_outline(), &shifted(0.5));
+    assert_eq!(blocked_floor(31.3), Some(1));
+    move_to_height(31., 3.);
+    assert_eq!(blocked_floor(31.8), Some(1));
+    assert!(!protrudes());
+    assert!(walk_known(31., 40.5));
+    // Hidden and shown again she is still upstairs.
+    set_hidden(true);
+    set_hidden(false);
+    assert_eq!(blocked_floor(31.8), Some(1));
+    set_level(0);
+    move_to(31.);
+    assert_eq!(blocked_floor(31.8), Some(0));
+    assert!(protrudes());
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+/// A car from one lot parks on another one 370 m away, and drives home later.
+#[test]
+fn a_visit_to_another_lot_refuses_only_there_and_ends_at_home() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _slots = mount_stage_slots()?;
+    let mounted = mount_owner_stage_and_sim(Default::default())?;
+    {
+        let mut readers = READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        reader.locations.get_mut(&STAGE).unwrap().lot = 99;
+        let place = [396., 0., 39.5];
+        reader.world.set_saved_position(STAGE, place).unwrap();
+        let routing = reader.routing.as_mut().unwrap();
+        routing.blockers =
+            crate::route_search::planner::world_blockers::WorldBlockers::new([0., 0., 512., 512.])
+                .unwrap();
+        routing.restore_saved_shapes(17);
+    }
+    attach_to(STAGE);
+    assert!(is_stale());
+    // The lot has no shape for it, so its new place refuses instead.
+    assert!(!walk_known(400., 40.5));
+    assert!(walk_known(200., 40.5), "far from both places");
+    assert!(walk_known(30.5, 40.5), "the place it left");
+    assert_eq!(blocked_floor(30.7), None);
+    let clear_floors = {
+        let readers = READERS.lock().unwrap();
+        let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+        let line = [[30.7, 40.2], [30.7, 41.8]];
+        [0, 1].map(|floor| routing.blocker_clear(line, floor, [0; 2]))
+    };
+    assert_eq!(clear_floors, [true; 2]);
+    detach_from_parent(17);
+    move_to(30.5);
+    assert_outline(&shape_outline(), &shifted(0.5));
+    assert!(walk_known(400., 40.5));
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+/// An object without a saved shape that a carrier lets go of has nothing to
+/// register, and is not left behind as out of date.
+#[test]
+fn a_released_object_without_a_shape_is_not_stale() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mounted = mount_owner_stage_and_sim(Default::default())?;
+    let (removed, stale) = {
+        let mut readers = READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        reader.routing.as_mut().unwrap().wait_for_place(STAGE);
+        motion::carry_shapes(reader, STAGE);
+        let routing = reader.routing.as_ref().unwrap();
+        (
+            routing.owner_removed(STAGE),
+            routing.stale_shapes().contains(&STAGE),
+        )
+    };
+    assert!(!removed && !stale);
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
 /// Clears the level of the owner's own Location, as leaving every lot does.
 fn clear_own_level() {
     let mut readers = READERS.lock().unwrap();
@@ -583,28 +819,24 @@ fn an_owner_hung_back_into_a_slot_registers_on_the_level_of_its_parent() -> anyh
 }
 
 #[test]
-fn an_owner_hung_onto_another_level_than_its_shape_stays_unusable() -> anyhow::Result<()> {
+fn an_owner_hung_onto_another_level_registers_there_if_the_lot_has_it() -> anyhow::Result<()> {
     let _fixture = TEST_WORLD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let _slots = mount_stage_slots()?;
-    let mounted = mount_shape_owner_with(0, Some(stage(Default::default())))?;
-    {
-        let mut readers = READERS.lock().unwrap();
-        let locations = &mut readers.active.as_mut().unwrap().locations;
-        locations.get_mut(&STAGE).unwrap().level = 1;
+    for (level, usable) in [(1, true), (2, false)] {
+        let mounted = mount_shape_owner_with(0, Some(stage(Default::default())))?;
+        {
+            let mut readers = READERS.lock().unwrap();
+            let locations = &mut readers.active.as_mut().unwrap().locations;
+            locations.get_mut(&STAGE).unwrap().level = level;
+        }
+        hang_hidden_owner_on_the_stage();
+        set_hidden(false);
+        assert_eq!(!is_stale(), usable, "{level}");
+        assert!(mounted.unsupported_calls()?.is_empty());
     }
-    hang_hidden_owner_on_the_stage();
-    set_hidden(false);
-    assert!(is_stale());
-    assert!(mounted.unsupported_calls()?.is_empty());
     Ok(())
-}
-
-fn is_stale() -> bool {
-    let readers = READERS.lock().unwrap();
-    let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
-    routing.stale_shapes().contains(&17)
 }
 
 /// Without a placement or a level of its own, the owner takes the level of
@@ -622,12 +854,13 @@ fn an_owner_without_a_placement_or_level_registers_on_the_floor_beneath() -> any
         &[0, 1, 2],
     );
     let _resources = crate::save_resource_scope::mount_saved_world(package.into(), None, None)?;
-    for (height, usable) in [(3.1, true), (0.1, false)] {
+    for (height, level) in [(3.1, 1), (0.1, 0)] {
         let mounted = mount_shape_owner_with(1, None)?;
         forget_location();
         clear_own_level();
         move_to_height(30.25, height);
-        assert_eq!(!is_stale(), usable, "{height}");
+        assert_outline(&shape_outline(), &shifted(0.25));
+        assert_eq!(blocked_floor(30.95), Some(level), "{height}");
         assert!(mounted.unsupported_calls()?.is_empty());
     }
     Ok(())

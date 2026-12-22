@@ -351,6 +351,8 @@ pub(crate) mod tests {
             stairs: Default::default(),
             shape_spaces: Default::default(),
             stale_shapes: Default::default(),
+            misplaced: Default::default(),
+            moved_levels: Default::default(),
             removed_owners: Default::default(),
             waiting: Default::default(),
             outlines: Default::default(),

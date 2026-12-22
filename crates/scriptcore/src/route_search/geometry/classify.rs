@@ -161,6 +161,9 @@ impl LotGeometry {
         };
         let mut blocked = false;
         for mask in sample.masks {
+            if self.beyond_unknown(mask.level_index, area) {
+                continue;
+            }
             let Some((mut entry, info)) =
                 self.group_info(sample.level, mask.level_index, cache, false)?
             else {
@@ -215,6 +218,9 @@ impl LotGeometry {
         let mut tunnel = false;
         let mut lock = false;
         for mask in masks {
+            if self.beyond_unknown(mask.level_index, square) {
+                continue;
+            }
             let Some((entry, info)) = self.group_info(level, mask.level_index, cache, false)?
             else {
                 continue;

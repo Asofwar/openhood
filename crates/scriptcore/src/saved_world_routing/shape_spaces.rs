@@ -70,6 +70,31 @@ impl LotShapeSpaces {
             .is_some_and(|&registered| registered != Some(level))
     }
 
+    /// The level the owner's saved shapes were registered on.
+    pub(super) fn saved_level(&self, owner: u64) -> Option<i32> {
+        self.placement_levels.get(&owner).copied().flatten()
+    }
+
+    /// The lot has every floor that the owner's shapes need on `level`.
+    pub(super) fn has_floors(&self, owner: u64, level: i32) -> bool {
+        let Some(shift) = self.saved_level(owner).and_then(|l| level.checked_sub(l)) else {
+            return false;
+        };
+        let owned = |id: u32| {
+            self.geometry
+                .owner(id)
+                .is_some_and(|o| o == owner || !o == owner)
+        };
+        let mut used = self
+            .levels
+            .iter()
+            .filter(|space| space.entries.iter().any(|entry| owned(entry.geometry_id)));
+        used.all(|space| {
+            let floor = space.floor.checked_add(shift);
+            self.levels.iter().any(|other| Some(other.floor) == floor)
+        })
+    }
+
     fn first_owner_shape(&self, owner: u64) -> Option<u32> {
         for space in &self.levels {
             let mut found = None;
