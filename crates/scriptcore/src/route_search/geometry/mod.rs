@@ -30,7 +30,7 @@ use oh_formats::lot_routing::{
 
 pub(crate) use shape::ShapeInfo;
 #[cfg(native_stubs)]
-pub(crate) use updates::{apply_unknown, apply_updates};
+pub(crate) use updates::{apply_unknown, apply_updates, AppliedEdits};
 
 /// Side of the smallest leaf, eight cells of 0.125 m. The saved bounds are
 /// padded by the same distance.

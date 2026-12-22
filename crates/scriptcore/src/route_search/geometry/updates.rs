@@ -1,5 +1,7 @@
 //! Changes to registered object footprints made during managed post-load.
 
+#[cfg(native_stubs)]
+use std::collections::BTreeSet;
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -37,29 +39,51 @@ fn around([x, z]: [f32; 2], radius: f32) -> ShapeGroup {
     edit::group(vec![contour.collect()])
 }
 
+/// Everything that decides how the tables of one lot are edited.
+#[cfg(native_stubs)]
+#[derive(Default, PartialEq)]
+struct LotEdits {
+    removed: BTreeSet<u64>,
+    stale: BTreeSet<u64>,
+    unplaced: BTreeSet<u64>,
+    outlines: Outlines,
+    arrived: Vec<crate::saved_world_routing::Settled>,
+}
+
+/// The edits behind the tables that [`apply_updates`] made last.
+#[cfg(native_stubs)]
+#[derive(Default)]
+pub(crate) struct AppliedEdits(HashMap<u64, LotEdits>);
+
 /// The search cache owns the unmodified lot. Mutate just the mounted
-/// world's copy and only the floors touched by a footprint change.
+/// world's copy and only the floors touched by a footprint change. A lot
+/// whose edits are those of the `last` tables is taken from them.
 #[cfg(native_stubs)]
 pub(crate) fn apply_updates(
     portals: &mut Arc<[(u64, crate::route_search::world_portals::LotPortals)]>,
+    last: Option<(
+        &[(u64, crate::route_search::world_portals::LotPortals)],
+        &AppliedEdits,
+    )>,
     routing: &crate::saved_world_routing::SavedWorldRouting,
-) {
+) -> AppliedEdits {
+    let mut applied = AppliedEdits::default();
     let removed = routing.removed_owners();
     let stale = routing.stale_shapes();
     let outlines = routing.outlines();
     let settled = routing.settled();
     if removed.is_empty() && stale.is_empty() && outlines.is_empty() && settled.is_empty() {
-        return;
+        return applied;
     }
     // A shape that stands elsewhere is not on its saved lot and level.
-    let removed = removed.iter().chain(settled.keys()).copied().collect();
+    let removed: HashSet<_> = removed.iter().chain(settled.keys()).copied().collect();
     let mut arrived = HashMap::<u64, Vec<_>>::new();
     for (&owner, shape) in settled {
         if !routing.owner_removed(owner) {
             arrived.entry(shape.lot).or_default().push((owner, shape));
         }
     }
-    let unplaced = routing.misplaced().map(|(owner, _)| owner).collect();
+    let unplaced: HashSet<_> = routing.misplaced().map(|(owner, _)| owner).collect();
     let mut by_lot = HashMap::<u64, Outlines>::new();
     for (&(lot, index), contours) in outlines {
         by_lot
@@ -67,15 +91,50 @@ pub(crate) fn apply_updates(
             .or_default()
             .insert(index, contours.clone());
     }
-    for (id, lot) in Arc::make_mut(portals) {
-        if let Some(geometry) = &mut lot.geometry {
-            let shapes = by_lot.remove(id).unwrap_or_default();
-            geometry.update(&removed, stale, &unplaced, &shapes);
-            let mut arrived = arrived.remove(id).unwrap_or_default();
-            arrived.sort_unstable_by_key(|&(owner, _)| owner);
-            geometry.settle(arrived.into_iter().map(|(_, shape)| shape));
+    for (at, (id, lot)) in Arc::make_mut(portals).iter_mut().enumerate() {
+        let Some(geometry) = &mut lot.geometry else {
+            continue;
+        };
+        let mut arrived = arrived.remove(id).unwrap_or_default();
+        arrived.sort_unstable_by_key(|&(owner, _)| owner);
+        let mut edits = LotEdits {
+            outlines: by_lot.remove(id).unwrap_or_default(),
+            arrived: arrived
+                .into_iter()
+                .map(|(_, shape)| shape.clone())
+                .collect(),
+            ..LotEdits::default()
+        };
+        for owner in geometry.entry_owners() {
+            // A proxy is registered under the complement of its owner.
+            for owner in [owner, !owner] {
+                for (all, here) in [
+                    (&removed, &mut edits.removed),
+                    (stale, &mut edits.stale),
+                    (&unplaced, &mut edits.unplaced),
+                ] {
+                    if all.contains(&owner) {
+                        here.insert(owner);
+                    }
+                }
+            }
         }
+        if edits == LotEdits::default() {
+            continue;
+        }
+        let same = last.and_then(|(tables, last)| {
+            let (found, lot) = tables.get(at)?;
+            (found == id && last.0.get(id) == Some(&edits)).then_some(lot.geometry.as_ref()?)
+        });
+        if let Some(same) = same {
+            geometry.clone_from(same);
+        } else {
+            geometry.update(&removed, stale, &unplaced, &edits.outlines);
+            geometry.settle(edits.arrived.iter());
+        }
+        applied.0.insert(*id, edits);
     }
+    applied
 }
 
 /// Lays the places where misplaced owners may be over the tables that
@@ -105,6 +164,13 @@ pub(crate) fn apply_unknown(
 }
 
 impl LotGeometry {
+    /// Owners in the tables of the floors, with repeats.
+    #[cfg(native_stubs)]
+    fn entry_owners(&self) -> impl Iterator<Item = u64> + '_ {
+        let entries = self.levels.iter().flat_map(|level| &level.entries);
+        entries.filter_map(|entry| self.register.owner(entry.geometry_id))
+    }
+
     /// Makes every cell that such an owner may touch unsupported, on all
     /// floors, since its level may be what is unknown. `None` is everywhere.
     pub(in crate::route_search) fn mark_unknown(&mut self, owners: &[(u64, Option<Circle>)]) {
