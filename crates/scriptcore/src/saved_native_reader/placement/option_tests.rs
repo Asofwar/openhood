@@ -762,6 +762,37 @@ fn a_curved_pool_edge_below_an_area_over_water_stops_it() {
     }
 }
 
+/// What lies in an ordinary slot moves with its holder and asks for no test
+/// of its own. A catalog may ask for one, which is not implemented.
+#[test]
+fn an_object_in_a_slot_of_the_subject_is_tested_only_when_its_catalog_asks() {
+    use crate::saved_native_reader::slot_links;
+    // The slot placement flags end the record before the 36 bytes of keys.
+    let mut marked = catalog_definition(0x1a, &[0; 6]);
+    let at = marked.len() - 40;
+    marked[at..at + 4].copy_from_slice(&0x800_0000_u32.to_le_bytes());
+    assert_eq!(
+        oh_formats::objd::slot_placement_flags(&marked).ok(),
+        Some(0x800_0000)
+    );
+    let scene = Scene {
+        replaced: vec![(JIG_MODEL, marked)],
+        ..Scene::default()
+    };
+    let unread = (0, Some("subject_children".to_owned()));
+    for (catalog, answer) in [(MOVABLE_MODEL, YES), (JIG_MODEL, unread)] {
+        with_lot_scene(FRAME, false, &scene, |_| {
+            let jig = slot_holder(None);
+            with_areas(jig, vec![area(7, 0.4, 3)]);
+            set_model_box(jig, [[f32::MAX; 3], [f32::MIN; 3]]);
+            human_sims();
+            let child = model_request(catalog).object;
+            assert_eq!(slot_links::attach_to_slot(child, jig, 45, 0, 0), 0);
+            assert_eq!(pose_answer(jig, 0, FREE_SPOT), answer);
+        });
+    }
+}
+
 /// A flight stops a subject on a roof by the model box alone, however flat.
 #[test]
 fn a_subject_on_a_roof_may_not_touch_a_flight() {
@@ -1069,6 +1100,11 @@ fn a_carried_puppy_lets_the_saved_lot_answer_where_to_put_it_down() {
     });
 }
 
+/// The active Sim of the P01 save.
+const ACTIVE_SIM: u64 = 0x880F_00E0_8440_7590;
+/// The slot a Sim carries things in.
+const CARRY: u32 = 0x2688_AAC9;
+
 /// Poses of a live run that a height check or a pool left open.
 #[test]
 #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
@@ -1136,6 +1172,33 @@ fn turned_answer(object: u64, flags: u32, at: [f32; 3], angle: f32) -> (i8, Opti
         )
     };
     (answer, REFUSED.with(|refused| refused.borrow_mut().take()))
+}
+
+/// The active Sim carries a child and looks for a place, as in a live run.
+#[test]
+#[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+fn the_active_sim_with_a_child_in_its_arms_finds_a_place() {
+    const CHILD: u64 = 0x8B09_0051_4BB8_1540;
+    const PLACE: [f32; 3] = [969.4273, 11.722_595, 1706.4951];
+    with_p01(|package| {
+        {
+            let readers = READERS.lock().unwrap();
+            let world = &readers.active.as_ref().unwrap().world;
+            let child = world.get(world.handle_for_guid(CHILD).unwrap()).unwrap();
+            let parent = child.transform.unwrap().parent.unwrap();
+            assert_eq!((parent.guid, parent.slot_hash), (ACTIVE_SIM, CARRY));
+        }
+        crate::script_events::oh_world_intersection_enable_v1(Some(overlap_answer));
+        *OVERLAP_ANSWER.lock().unwrap() = (1, Vec::new());
+        assert_eq!(pose_answer(ACTIVE_SIM, 0, PLACE).1, None);
+        for accept in [true, false] {
+            let mut query = request();
+            (query.object, query.start, query.flags) = (ACTIVE_SIM, PLACE, 0x14);
+            (query.lot.facings, query.radius) = (0xff, 1e7);
+            let found = mounted::find(query, Some(package), |_, _| Ok(accept));
+            assert_eq!(found.map(|hit| hit.is_some()), Ok(accept));
+        }
+    });
 }
 
 /// Creates an installed scripted object with the model, slots and areas of
