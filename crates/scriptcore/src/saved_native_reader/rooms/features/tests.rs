@@ -327,3 +327,103 @@ fn adjacent_marks_share_one_border_and_refresh_with_the_active_height_grid() -> 
     assert_eq!(changed[0].heights, [2.5, 3., 3., 3.]);
     Ok(())
 }
+
+/// The scripts also name the world lot. Only ordinary lots have leaves.
+#[test]
+fn leaves_of_the_world_lot_are_ignored_without_a_refusal() -> Result<()> {
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let objects = NativeObjects::from_saved([])?;
+    let reader =
+        SavedNativeReader::mount(objects, [], vec![], 1, vec![], Default::default(), None)?;
+    leaves::drop_from_trees(u64::MAX, 1.);
+    leaves::decay(u64::MAX, 1.);
+    assert_eq!(reader.unsupported_calls()?, Default::default());
+    Ok(())
+}
+
+/// The tree manager of the seasons scripts drops or decays leaves on every lot
+/// at each update. A refusal on one of them stops an ordinary session.
+#[test]
+#[ignore = "requires OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+fn saved_world_drops_and_decays_leaves_on_every_lot() -> Result<()> {
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let path = std::env::var_os("OPENHOOD_BOOT_SAVE").context("missing save slot")?;
+    let slot = crate::save_slot::IndexedSaveSlot::open(std::path::Path::new(&path))?;
+    let graph = slot.active_world_objects()?;
+    let graph = oh_formats::save_objects::parse(&graph)?;
+    let mut saved = crate::saved_world_objects::parse(slot.active_world(), &graph)?;
+    saved.objects.retain(|object| object.spatial.tree);
+    let package = std::sync::Arc::new(Package::open(
+        std::env::var_os("OPENHOOD_TEST_SAVE_WORLD").context("missing save world")?,
+    )?);
+    let lots: Vec<_> = package
+        .entries()
+        .iter()
+        .filter(|entry| entry.tgi.type_id == types::LDES && entry.tgi.group == 0)
+        .map(|entry| entry.tgi.instance)
+        .collect();
+    let _mount = mount_saved_world(package.clone(), None, None)?;
+    let trees = saved.objects.iter().map(|object| {
+        let pose = object.transform.as_ref().expect("missing tree transform");
+        oh_world::native_objects::NativeObjectState {
+            guid: object.guid,
+            group: object.group_id,
+            group_origin: [0.; 3],
+            group_heading: 0.,
+            destination_frame: Some(Default::default()),
+            spatial: object.spatial,
+            lighting_dimmer: None,
+            sacs: false,
+            audio: false,
+            catalog: object.catalog,
+            preset: None,
+            visual: object.visual,
+            slot_resource: None,
+            managed_record: None,
+            location: object.location,
+            transform: Some(oh_world::native_objects::NativeTransform {
+                position: pose.position,
+                rotation: pose.rotation,
+                parent: None,
+            }),
+        }
+    });
+    let bindings = lots.iter().map(|&id| SavedLotBinding {
+        id,
+        editable: 1,
+        reserved: 0,
+    });
+    let reader = SavedNativeReader::mount(
+        NativeObjects::from_saved(trees)?,
+        [],
+        vec![],
+        1,
+        bindings.collect(),
+        Default::default(),
+        None,
+    )?;
+    reader.set_components(&saved.objects)?;
+    let covered = || {
+        let readers = crate::saved_native_reader::READERS.lock().unwrap();
+        let grids = &readers.active.as_ref().unwrap().floor_features;
+        lots.iter()
+            .filter(|id| {
+                grids
+                    .get(id)
+                    .is_some_and(|g| g.leaf_cells().next().is_some())
+            })
+            .count()
+    };
+    lots.iter().for_each(|&id| leaves::drop_from_trees(id, 1.));
+    let after_drop = covered();
+    lots.iter().for_each(|&id| leaves::decay(id, 1.));
+    eprintln!("{} lots, {after_drop} with fallen leaves", lots.len());
+    assert_eq!(reader.unsupported_calls()?, Default::default());
+    assert!(after_drop > 0);
+    assert_eq!(covered(), 0);
+    Ok(())
+}

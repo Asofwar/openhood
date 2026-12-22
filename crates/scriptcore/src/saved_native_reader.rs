@@ -394,6 +394,8 @@ pub(crate) struct Reader {
     #[cfg(native_stubs)]
     query_cache: std::cell::RefCell<QueryCache>,
     #[cfg(native_stubs)]
+    shelter: std::cell::RefCell<roof_above::Cache>,
+    #[cfg(native_stubs)]
     spatial_shapes: HashMap<u64, SavedSpatialShape>,
     #[cfg(native_stubs)]
     tree_bounds: HashMap<u64, plant_bounds::GroupBounds>,
@@ -936,6 +938,8 @@ impl SavedNativeReader {
             query_revision: 0,
             #[cfg(native_stubs)]
             query_cache: Default::default(),
+            #[cfg(native_stubs)]
+            shelter: Default::default(),
             #[cfg(native_stubs)]
             spatial_shapes: HashMap::new(),
             #[cfg(native_stubs)]
@@ -4464,7 +4468,7 @@ fn script_sound_source(reader: &mut Reader, name: &str) -> (crate::object_audio:
 /// point. Its ID comes from the pool of script sounds, apart from object
 /// sounds; zero when that pool is exhausted. An event the installation
 /// closes or rejects, or one that cannot play, completes at once, as for
-/// object sounds.
+/// object sounds. An event that is not positional plays as a 2D voice.
 #[cfg(native_stubs)]
 pub(crate) fn start_sound_at_position(name: &str, position: [f32; 3]) -> u32 {
     const ENTRY: &str = "Audio_StartSoundAtPositionImpl";
@@ -4500,18 +4504,16 @@ pub(crate) fn start_sound_at_position(name: &str, position: [f32; 3]) -> u32 {
                 reader.sounds.submit_positioned_unavailable(handle);
                 return handle;
             };
-            match voice.spatial.clone() {
-                Some(spatial) => {
-                    if !reader
-                        .sounds
-                        .play_spatial(None, handle, clip, gain, spatial, None)
-                    {
-                        refuse_script_sound(reader, ENTRY, "voice", name, &place());
-                    }
-                }
-                // TS3W posts a world point for any event; a voice without
-                // a distance response is not a validated case.
-                None => refuse_script_sound(reader, ENTRY, "non_positional", name, &place()),
+            let started = match voice.spatial.clone() {
+                Some(spatial) => reader
+                    .sounds
+                    .play_spatial(None, handle, clip, gain, spatial, None),
+                // TS3W posts the point for any event, but only a positional
+                // one reads it. The rest play as from `start_sound`.
+                None => reader.sounds.play_global(handle, clip, gain),
+            };
+            if !started {
+                refuse_script_sound(reader, ENTRY, "voice", name, &place());
             }
         }
         crate::object_audio::Source::Unsupported(check) => {

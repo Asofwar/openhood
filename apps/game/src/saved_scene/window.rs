@@ -35,8 +35,10 @@ use super::{
 
 mod speed;
 mod step;
+mod weather;
 
 pub(crate) use speed::requested as requested_speed;
+pub(crate) use weather::{requested as requested_weather, LiveWeather};
 
 /// Shared only by the window and the saved-lot render worker. Detail requests
 /// for other lots must never overwrite the displayed household frame.

@@ -356,14 +356,54 @@ fn a_refused_script_sound_is_counted_and_names_its_check() -> Result<()> {
     assert_eq!(
         script_sound_refusal_line(
             "Audio_StartSoundAtPositionImpl",
-            "non_positional",
+            "no_samples",
             "odd",
             " position=[1.0, 2.0, 3.0]"
         ),
-        "AUDIO_FAIL entry=Audio_StartSoundAtPositionImpl check=non_positional name=\"odd\" \
+        "AUDIO_FAIL entry=Audio_StartSoundAtPositionImpl check=no_samples name=\"odd\" \
          position=[1.0, 2.0, 3.0]"
     );
     drop(mounted);
+    Ok(())
+}
+
+#[test]
+fn an_event_without_distance_response_ignores_the_point_it_is_started_at() -> Result<()> {
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let mounted = mount()?;
+    insert_silent("flat");
+    let far = start_sound_at_position("flat", [9_000., 0., 9_000.]);
+    assert_eq!(far, 1001);
+    update(|reader| {
+        assert!(reader.sounds.is_active(far));
+        assert_eq!(reader.sounds.effect_position(far), None);
+    });
+    assert!(can_post_load(mounted.handle()));
+    assert_eq!(stop_sound(far), 1);
+    assert_eq!(finished(), [(far, None)]);
+    Ok(())
+}
+
+/// The seasons scripts start these at the lightning's position.
+#[test]
+#[ignore = "requires OPENHOOD_GAME_DIR and OPENHOOD_BOOT_SCRATCH for installed audio"]
+fn installed_thunder_sounds_at_any_distance() -> Result<()> {
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let mounted = mount()?;
+    for name in ["thunder_near", "thunder_medium", "thunder_far"] {
+        let handle = start_sound_at_position(name, [700., 50., 700.]);
+        assert_ne!(handle, 0, "{name}");
+        update(|reader| {
+            assert!(reader.sounds.is_active(handle), "{name}");
+            let mut frames = vec![[0.; 2]; 48_000];
+            reader.sounds.render(&mut frames);
+            assert!(frames.iter().flatten().any(|&s| s != 0.), "{name}");
+        });
+        stop_sound(handle);
+    }
+    // The one positional event of the set.
+    assert_ne!(start_sound_at_position("thunder_future", [0.; 3]), 0);
+    assert!(can_post_load(mounted.handle()));
     Ok(())
 }
 

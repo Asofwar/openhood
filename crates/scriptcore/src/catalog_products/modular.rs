@@ -197,4 +197,24 @@ mod tests {
             [2, 17, 18, 19, 20, 17, 18, 19, 20]
         );
     }
+
+    /// The registry of modular buy mode objects reads every such resource at
+    /// startup, so each installed one must load and give up its key table.
+    #[test]
+    #[ignore = "requires OPENHOOD_GAME_DIR and OPENHOOD_BOOT_SCRATCH"]
+    fn every_installed_modular_object_has_a_readable_key_table() -> anyhow::Result<()> {
+        let vfs = resources::player_vfs()?;
+        let [mut objects, mut keys] = [0; 2];
+        for resource in vfs.iter_type(objd::MODULAR_OBJECT) {
+            let key = resource.tgi();
+            let object = objd::modular_object(&vfs.read(&resource)?)
+                .unwrap_or_else(|error| panic!("{key:?}: {error}"));
+            assert!(!object.keys.is_empty(), "{key:?}");
+            keys += object.keys.len();
+            objects += 1;
+        }
+        eprintln!("{objects} modular objects, {keys} keys");
+        assert!(objects > 0);
+        Ok(())
+    }
 }

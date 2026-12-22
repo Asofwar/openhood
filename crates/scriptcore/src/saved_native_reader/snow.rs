@@ -87,38 +87,7 @@ fn snowy() -> bool {
     crate::weather::with(|settings| snow_amount(&settings.values()) > 0.)
 }
 
-/// The lot's greenhouse centre in world space. A lot keeps one circle,
-/// around the greenhouse added to it last: saved objects join in save
-/// order when the world loads, objects created since then after them in
-/// the order they joined their lot.
-pub(super) fn greenhouse_center(reader: &Reader, lot: u64) -> Option<[f32; 3]> {
-    let mut last: Option<((u8, u64), u64)> = None;
-    for (index, object) in reader.world.iter().enumerate() {
-        let dynamic = reader.dynamic.get(&object.guid);
-        let on_lot = match dynamic {
-            Some(dynamic) => dynamic.manager == Some(lot),
-            None => object.group == lot,
-        };
-        let Some(catalog) = object
-            .catalog
-            .filter(|catalog| on_lot && catalog.type_id == oh_formats::types::OBJD)
-        else {
-            continue;
-        };
-        let marked = crate::object_factory::saved_or_catalog(catalog)
-            .ok()
-            .flatten()
-            .is_some_and(|bytes| {
-                oh_formats::objd::catalog_marks_greenhouse(&bytes).unwrap_or(false)
-            });
-        let order = dynamic.map_or((0, index as u64), |dynamic| (1, dynamic.manager_order));
-        if marked && !last.is_some_and(|(best, _)| order <= best) {
-            last = Some((order, object.guid));
-        }
-    }
-    last.and_then(|(_, guid)| reader.world.world_pose(guid))
-        .map(|pose| pose.position)
-}
+pub(super) use super::roof_above::greenhouse_center;
 
 fn in_greenhouse(reader: &Reader, lot: u64, [x, _, z]: [f32; 3]) -> bool {
     greenhouse_center(reader, lot).is_some_and(|[cx, _, cz]| {

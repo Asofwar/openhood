@@ -161,8 +161,9 @@ impl NativeObjects {
         if state.location? == location && state.group == group {
             return Some(());
         }
-        state.group = group;
+        let regrouped = std::mem::replace(&mut state.group, group) != group;
         state.location = Some(location);
+        self.regroupings += u64::from(regrouped);
         self.bump_revision();
         Some(())
     }

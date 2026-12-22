@@ -1,11 +1,14 @@
 //! Vertical shelter at a world position.
 
+use std::sync::Arc;
+
 use oh_dbpf::Package;
+
+pub(super) use cache::{greenhouse_center, Cache};
 
 use super::{lot_queries, record_unimplemented, snow, READERS};
 use crate::{
     rain_puddles::part_centre,
-    roof_volumes::outline,
     route_plan::Unsupported,
     route_search::{
         height::foundation::sector_mask,
@@ -13,10 +16,16 @@ use crate::{
     },
 };
 
+mod cache;
 #[cfg(test)]
 mod tests;
 
-fn covered(lot: &LotView, point: LotPoint, package: &Package) -> Result<bool, Unsupported> {
+fn covered(
+    lot: &LotView,
+    point: LotPoint,
+    package: &Arc<Package>,
+    cache: &mut Cache,
+) -> Result<bool, Unsupported> {
     let level = i32::from(lot.nearest_level(point, false)? as i8);
     if level < -1 {
         return Ok(true);
@@ -34,13 +43,14 @@ fn covered(lot: &LotView, point: LotPoint, package: &Package) -> Result<bool, Un
         .checked_add(i32::try_from(layers - layer - 1).map_err(|_| Unsupported)?)
         .ok_or(Unsupported)?;
     let centre = part_centre(tile, sector);
-    let mut roofs =
-        outline::Roofs::read(package, lot.id, [width, depth]).map_err(|_| Unsupported)?;
+    let roofs = cache
+        .roofs(package, lot.id, [width, depth])
+        .map_err(|_| Unsupported)?;
     for floor in level..=top {
         let above = floor > level;
         if (above && lot.floor_in_sectors(tile, floor, sector)?)
             || roofs
-                .covers(centre, floor, above)
+                .covers(package, centre, floor, above)
                 .map_err(|_| Unsupported)?
         {
             return Ok(true);
@@ -61,13 +71,13 @@ pub(crate) fn at_position(position: [f32; 3]) -> i8 {
         let Some(reader) = readers.active.as_ref() else {
             return Ok(false);
         };
-        let package = package.as_deref().ok_or(Unsupported)?;
+        let package = package.as_ref().ok_or(Unsupported)?;
         lot_queries::with_world(reader, Some(package), |world| {
             let Some(lot) = world.lot_containing(position[0], position[2])? else {
                 return Ok(false);
             };
             let point = lot.local(position);
-            if covered(lot, point, package)? {
+            if covered(lot, point, package, &mut reader.shelter.borrow_mut())? {
                 return Ok(true);
             }
             // Greenhouses use the actual local position, not the sector centre.

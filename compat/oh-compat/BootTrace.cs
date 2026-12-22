@@ -292,6 +292,15 @@ namespace OpenHood.Compat
             return SavedProfileWorkload.CurrentGameSpeed();
         }
 
+        /// <summary>
+        /// Asks the game's season scripts for one season or one weather with the next frame.
+        /// The other number is zero.
+        /// </summary>
+        public static void RequestLiveWeather(int season, int weather)
+        {
+            SavedProfileWorkload.RequestWeather(Assembly.Load("SimIFace"), season, weather, Stage);
+        }
+
         /// <summary>Runs one frame for the live window. A speed of -1 keeps the current setting.</summary>
         public static long AdvanceSavedFrame(int speed)
         {
@@ -438,11 +447,13 @@ namespace OpenHood.Compat
             Construct(scriptCore, "ScriptCore.Simulator");
             PublishEventQueueFactory(scriptCore);
             PublishRandomGenerator(scriptCore);
+            Construct(scriptCore, "ScriptCore.DataFactory");
             // Startup tasks can create a FastStreamWriter before a save is selected.
             // The stream provider must outlive those writers, including their finalizers.
             Construct(scriptCore, "ScriptCore.StreamHost");
             Construct(scriptCore, "ScriptCore.LocalizedStringService");
             Construct(scriptCore, "ScriptCore.EAText");
+            Construct(scriptCore, "ScriptCore.EATrace");
             Construct(scriptCore, "ScriptCore.NameGuidMapService");
             // SimIFace caches the provider on first access. New Sim descriptions
             // need it for ID allocation, including those created by pet genetics.
@@ -473,7 +484,14 @@ namespace OpenHood.Compat
             Construct(scriptCore, "ScriptCore.DebugDraw");
             Construct(scriptCore, "ScriptCore.VideoRecorder");
             VideoSettingsMarshaler.EnableNotifications(scriptCore);
+            // The seasons scripts restore the saved weather while the world starts.
+            // Without this service their task ends on its first call.
+            Construct(scriptCore, "ScriptCore.WeatherControl");
+            // Cheats and debug commands register here while the gameplay starts.
+            Construct(scriptCore, "ScriptCore.CommandSystem");
             Construct(scriptCore, "ScriptCore.UserToolUtils");
+            Construct(scriptCore, "ScriptCore.CTProductModularObject");
+            Construct(scriptCore, "ScriptCore.ProfilerUtils");
             Construct(scriptCore, "ScriptCore.Slots");
             Construct(scriptCore, "ScriptCore.Animation");
             if (SavedTaskResume.Enabled)
@@ -494,9 +512,10 @@ namespace OpenHood.Compat
                 Construct(scriptCore, "ScriptCore.Objects");
                 Construct(scriptCore, "ScriptCore.Queries");
             }
+            Assembly simInterface = Assembly.Load("SimIFace");
+            ScriptServices.Report(simInterface, SavedTaskResume.Enabled, Console.Out);
             Construct(gameplay, "Sims3.Gameplay.Gameflow");
 
-            Assembly simInterface = Assembly.Load("SimIFace");
             Invoke(simInterface, "Sims3.SimIFace.Simulator", "OnPostInit");
             string selectedSave = Environment.GetEnvironmentVariable("OPENHOOD_BOOT_SAVE");
             Stage("bind the managed simulation clock to scheduler ticks");
@@ -2319,7 +2338,8 @@ namespace OpenHood.Compat
         private static void Construct(Assembly assembly, string name)
         {
             Stage(name + " constructor");
-            Activator.CreateInstance(assembly.GetType(name, true));
+            // The host does not check visibility: the ProfilerUtils constructor is private.
+            Activator.CreateInstance(assembly.GetType(name, true), true);
             ManagedTaskBridge.CheckFailures();
             ResourceBridge.CheckFailures();
         }
