@@ -1111,6 +1111,7 @@ impl SavedNativeReader {
         reader.animation_rigs = animation_rigs;
         reader.query_revision = reader.query_revision.wrapping_add(1);
         reader.look_bindings.get_mut().clear();
+        slot_links::follow_saved_bones(reader);
         Ok(())
     }
 
@@ -2191,6 +2192,8 @@ pub(super) fn attach_effect_to_slot(
     Ok(attached)
 }
 
+/// The static pose of the owner: the original composes slots with the
+/// Transform, not with an animated joint above it.
 #[cfg(native_stubs)]
 pub(super) fn object_slot_pose(
     guid: u64,
@@ -2202,7 +2205,7 @@ pub(super) fn object_slot_pose(
     let world = &readers.active.as_ref()?.world;
     let object = world.get(world.handle_for_guid(guid)?)?;
     object.transform?;
-    Some((object.slot_resource, world.world_pose(guid)))
+    Some((object.slot_resource, world.transform_pose(guid)))
 }
 
 #[cfg(native_stubs)]

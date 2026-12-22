@@ -248,6 +248,43 @@ fn a_clip_leaves_the_body_on_the_frame_of_the_slot() -> Result<()> {
     Ok(())
 }
 
+/// A script that asks for a slot of the held object gets it at the static
+/// place of the object, as it does for the object itself.
+#[test]
+fn a_slot_of_a_held_object_stands_on_the_static_frame() -> Result<()> {
+    stage!(handle, &[(PARENT | OCCUPY, 1, 0., &to_bone(HELD))]);
+    active(|reader| {
+        let copy = |guid| {
+            let handle = reader.world.handle_for_guid(guid).unwrap();
+            reader.world.get(handle).unwrap().clone()
+        };
+        let (host, mut item) = (copy(HOST), copy(ITEM));
+        item.spatial.slots = true;
+        item.slot_resource = Some(slots());
+        reader.world = NativeObjects::from_saved([host, item])?;
+        Ok::<_, anyhow::Error>(())
+    })?;
+    enter(handle);
+    let body = reader::object_position(ITEM);
+    assert_eq!(body, [3.75, 2., 1.5]);
+    assert_ne!(position(), body);
+    // The slot of the hand turns the item a quarter, and the slot of the
+    // item is at (4, 2, 1) in its axes.
+    let place = [body[0] - 1., body[1] + 2., body[2] + 4.];
+    let matrix = crate::slots::slot_matrix(ITEM, SLOT);
+    let origin: Vec<_> = matrix[48..60]
+        .chunks_exact(4)
+        .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
+        .collect();
+    let point = crate::slots::slot_position(ITEM, SLOT, 0, 0);
+    assert_eq!(origin, point);
+    // The turn of the slot rounds in the last place.
+    let near = point.iter().zip(place).all(|(a, b)| (a - b).abs() < 1e-5);
+    assert!(near, "{point:?} {place:?}");
+    assert_eq!(unsupported(), [""; 0]);
+    Ok(())
+}
+
 #[test]
 fn the_body_of_an_object_on_a_bare_bone_stands_on_the_resting_bone() -> Result<()> {
     stage!(handle, &[(PARENT, 1, 0., &to_bone(BARE))]);
