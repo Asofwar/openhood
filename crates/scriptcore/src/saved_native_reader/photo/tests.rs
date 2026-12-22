@@ -16,8 +16,8 @@ fn mounted_batch_excludes_the_full_subject_id_and_rejects_a_partial_reply() -> R
         saved_world_routing::routing_fixture,
     };
     use oh_world::native_objects::{
-        NativeGroupFrame, NativeObjectState, NativeObjects, NativeSpatialComponents,
-        NativeTransform,
+        appearance::Appearance, NativeGroupFrame, NativeObjectState, NativeObjects,
+        NativeSpatialComponents, NativeTransform,
     };
     let _serial = TEST_WORLD.lock().unwrap_or_else(|error| error.into_inner());
     let mut routing = routing_fixture(7, false);
@@ -80,6 +80,72 @@ fn mounted_batch_excludes_the_full_subject_id_and_rejects_a_partial_reply() -> R
         eyes: [[8., 2., 0.]; PHOTO_VIEWS],
         ..Default::default()
     };
+    // The world, not the renderer, tells a hidden Sim from a missing model.
+    let lot = placement.id();
+    let lone = |id: u64| absent_subjects(lot, &asked(lot, &[id]));
+    let (cause, states) = lone(id);
+    assert_eq!(cause, Cause::Ours, "a visible Sim without a model");
+    assert_eq!(
+        states,
+        "1234000000000007 is visible, but no Sim model was requested"
+    );
+    assert_eq!(
+        lone(0xdead),
+        (
+            Cause::Ours,
+            "000000000000DEAD is not an object of this world".to_owned()
+        )
+    );
+    let removed = Subject {
+        guid: 0xdead,
+        known: true,
+        on_lot: true,
+    };
+    assert_eq!(
+        absent_subjects(lot, &[removed]),
+        (
+            Cause::Hidden,
+            "000000000000DEAD is no longer in the world".to_owned()
+        )
+    );
+    // The Sim stands on the lot when asked, then drives off or visits.
+    let place = |lot| {
+        let mut readers = READERS.lock().unwrap();
+        let locations = &mut readers.active.as_mut().unwrap().locations;
+        let mut at = super::super::SavedPlacedLocation::outside(0);
+        at.lot = lot;
+        locations.insert(id, at);
+    };
+    place(0x30);
+    let elsewhere = asked(lot, &[id]);
+    place(lot);
+    let before = asked(lot, &[id]);
+    assert_eq!(absent_subjects(lot, &before).0, Cause::Ours, "it stayed");
+    for (now, at) in [(0, "outside all lots"), (0x30, "on 0000000000000030")] {
+        place(now);
+        assert_eq!(
+            absent_subjects(lot, &before),
+            (
+                Cause::Left,
+                format!("1234000000000007 is no longer on the photo's lot but {at}")
+            )
+        );
+    }
+    let (cause, _) = absent_subjects(lot, &elsewhere);
+    assert_eq!(cause, Cause::Ours, "it never was on the photo's lot");
+    {
+        let mut readers = READERS.lock().unwrap();
+        let world = &mut readers.active.as_mut().unwrap().world;
+        let shown = Appearance::from_catalog(true, true);
+        world.restore_appearance(id, shown.with_saved_visibility(0x8811));
+    }
+    assert_eq!(
+        lone(id),
+        (
+            Cause::Hidden,
+            "1234000000000007 is hidden by the scripts".to_owned()
+        )
+    );
     let trace: TracePhotoV1 = oh_trace_photo_v1;
     let run = |ids: &[u64], batch: &mut PhotoRaysV1| {
         // SAFETY: this batch and the GUID slice live until the call completes.
@@ -94,6 +160,30 @@ fn mounted_batch_excludes_the_full_subject_id_and_rejects_a_partial_reply() -> R
     assert_eq!(rays.fractions, [0.; PHOTO_VIEWS]);
     assert_eq!(run(&[], &mut rays), 0);
     Ok(())
+}
+
+#[test]
+fn a_picture_missing_through_our_own_fault_outweighs_a_hidden_subject() {
+    let missing = Absent::Visible("visible, but its Sim model failed to build");
+    let cause = |absent: &[Absent]| {
+        let absent: Vec<_> = absent.iter().map(|&why| (7, why)).collect();
+        explain(&absent).0
+    };
+    assert_eq!(cause(&[Absent::Hidden]), Cause::Hidden);
+    assert_eq!(cause(&[Absent::Hidden, Absent::Lot]), Cause::Hidden);
+    assert_eq!(cause(&[Absent::Gone]), Cause::Hidden);
+    assert_eq!(cause(&[Absent::Hidden, Absent::Left(0)]), Cause::Left);
+    assert_eq!(cause(&[missing]), Cause::Ours);
+    assert_eq!(cause(&[Absent::Hidden, missing]), Cause::Ours);
+    assert_eq!(cause(&[Absent::Left(0), missing]), Cause::Ours);
+    assert_eq!(cause(&[Absent::Hidden, Absent::Unknown]), Cause::Ours);
+    // A photo of a lot alone is not implemented.
+    assert_eq!(cause(&[Absent::Lot]), Cause::Ours);
+    assert_eq!(
+        explain(&[(7, Absent::Hidden), (0x20, Absent::Lot)]).1,
+        "0000000000000007 is hidden by the scripts, \
+         0000000000000020 is a lot, which has no model"
+    );
 }
 
 fn placed(source: BodySource, position: Point) -> IndexItem {

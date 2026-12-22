@@ -96,5 +96,16 @@ fn a_photo_frames_a_posed_offscreen_actor_without_advancing_the_live_view() -> R
         start.view([640, 480])?.target(),
         lot.start.view([640, 480])?.target()
     );
+    // A Sim the last frame did not draw differs from one without a model.
+    let absent = |renderer: &SavedSceneRenderer, lot, guid| {
+        assert!(!renderer.has_photo_subject(lot, &[guid]));
+        renderer.absent_photo_subjects(lot, &[guid])
+    };
+    assert!(renderer.has_photo_subject(5, &[guid + 1, guid]));
+    let (_, lot, _) = renderer.lots.get_mut(&5).context("photo lot")?;
+    lot.set_actor_visible(7, false);
+    assert!(absent(&renderer, 5, guid).contains("loaded but not drawn"));
+    assert!(absent(&renderer, 5, guid + 1).contains("nothing of it"));
+    assert!(absent(&renderer, 6, guid).contains("not resident"));
     Ok(())
 }

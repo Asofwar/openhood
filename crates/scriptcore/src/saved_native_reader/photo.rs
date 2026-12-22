@@ -110,6 +110,153 @@ impl<'a> Obstacles<'a> {
     }
 }
 
+/// What the world knows of a photo subject the renderer has no model of.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Absent {
+    /// A lot id. OpenHood does not frame a lot alone.
+    Lot,
+    /// The scripts removed the object.
+    Gone,
+    /// The scripts keep the object out of the scene.
+    Hidden,
+    /// It went from the photo's lot to this one, or to zero outside all lots,
+    /// while the photo waited.
+    Left(u64),
+    /// This world did not have the object when the scripts named it.
+    Unknown,
+    /// It should have been drawn.
+    Visible(&'static str),
+}
+
+impl std::fmt::Display for Absent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Left(0) => "no longer on the photo's lot but outside all lots",
+            Self::Left(lot) => return write!(f, "no longer on the photo's lot but on {lot:016X}"),
+            Self::Unknown => "not an object of this world",
+            Self::Lot => "a lot, which has no model",
+            Self::Gone => "no longer in the world",
+            Self::Hidden => "hidden by the scripts",
+            Self::Visible(model) => model,
+        })
+    }
+}
+
+/// A photo subject as the scripts named it, before any wait.
+#[derive(Clone, Copy)]
+pub(crate) struct Subject {
+    guid: u64,
+    known: bool,
+    on_lot: bool,
+}
+
+fn lot_of(reader: &Reader, guid: u64) -> Option<u64> {
+    super::scene_entry::location(reader, guid).map(|at| at.lot)
+}
+
+/// Notes where the subjects are when the photo is asked, to tell a Sim that
+/// leaves during the wait from one OpenHood misplaced or never loaded.
+pub(crate) fn asked(lot: u64, subjects: &[u64]) -> Vec<Subject> {
+    let readers = READERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let reader = readers.active.as_ref();
+    let subject = |&guid| Subject {
+        guid,
+        known: reader.is_some_and(|reader| reader.world.handle_for_guid(guid).is_some()),
+        on_lot: reader.is_some_and(|reader| lot_of(reader, guid) == Some(lot)),
+    };
+    subjects.iter().map(subject).collect()
+}
+
+fn absent(reader: &Reader, lot: u64, subject: Subject) -> Absent {
+    let guid = subject.guid;
+    let Some(object) = reader
+        .world
+        .handle_for_guid(guid)
+        .and_then(|handle| reader.world.get(handle))
+    else {
+        return if reader.lot_ids.contains(&guid) {
+            Absent::Lot
+        } else if subject.known {
+            Absent::Gone
+        } else {
+            Absent::Unknown
+        };
+    };
+    if reader
+        .dynamic
+        .get(&guid)
+        .is_some_and(|object| !object.published)
+    {
+        return Absent::Visible("visible, but not registered with the scene");
+    }
+    if !super::scene_entry::model_visible(reader, guid) {
+        return Absent::Hidden;
+    }
+    use crate::sim_frame::{BUILDING, FAILED};
+    let status = crate::sim_models::snapshot(reader.handle, |id, state| {
+        (id == guid).then(|| state.frame_status())
+    })
+    .pop();
+    if let Some(now) = lot_of(reader, guid) {
+        if subject.on_lot && now != lot && status != Some(FAILED) {
+            return Absent::Left(now);
+        }
+    }
+    Absent::Visible(match status {
+        Some(BUILDING) => "visible, but its Sim model is still being built",
+        Some(FAILED) => "visible, but its Sim model failed to build",
+        Some(_) => "visible, but its Sim model was not drawn on the photo's lot",
+        None if object.spatial.sim => "visible, but no Sim model was requested",
+        None => "visible, but its object model was not loaded",
+    })
+}
+
+/// Why a photo has no picture, seen over all its subjects.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Cause {
+    /// OpenHood failed to show at least one subject.
+    Ours,
+    /// The scripts hid or removed the subjects.
+    Hidden,
+    /// A subject left the lot while the photo waited.
+    Left,
+}
+
+/// The cause and the state of every subject.
+fn explain(absent: &[(u64, Absent)]) -> (Cause, String) {
+    let any = |test: fn(&Absent) -> bool| absent.iter().any(|(_, why)| test(why));
+    let cause = if any(|why| matches!(why, Absent::Visible(_) | Absent::Unknown)) {
+        Cause::Ours
+    } else if any(|why| matches!(why, Absent::Left(_))) {
+        Cause::Left
+    } else if any(|why| matches!(why, Absent::Hidden | Absent::Gone)) {
+        Cause::Hidden
+    } else {
+        Cause::Ours
+    };
+    let states: Vec<_> = absent
+        .iter()
+        .map(|(guid, why)| format!("{guid:016X} is {why}"))
+        .collect();
+    (cause, states.join(", "))
+}
+
+pub(crate) fn absent_subjects(lot: u64, subjects: &[Subject]) -> (Cause, String) {
+    let readers = READERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(reader) = readers.active.as_ref() else {
+        return (Cause::Ours, "no active photo world".to_owned());
+    };
+    let absent: Vec<_> = subjects
+        .iter()
+        .map(|&subject| (subject.guid, absent(reader, lot, subject)))
+        .collect();
+    explain(&absent)
+}
+
 fn trace(lot: u64, subjects: &[u64], rays: &PhotoRaysV1) -> Result<[f32; PHOTO_VIEWS]> {
     let readers = READERS
         .lock()

@@ -487,7 +487,7 @@ pub(crate) mod object_clone;
 #[cfg(any(native_stubs, test))]
 pub(crate) mod outside_lot;
 #[cfg(native_stubs)]
-mod photo;
+pub(crate) mod photo;
 #[cfg(any(native_stubs, test))]
 mod physics_bodies;
 #[cfg(any(native_stubs, test))]
