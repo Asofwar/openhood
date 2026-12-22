@@ -10,14 +10,19 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use oh_dbpf::Package;
-use oh_formats::{objd, types};
+use oh_dbpf::{Package, Tgi};
+use oh_formats::{
+    lot::{fence_posts, parse_key_table},
+    objd::{self, build},
+    types,
+};
 use oh_world::native_objects::{NativeObjectState, NativeTransform};
 
 use super::super::{
-    footprints::pair, lot_queries::with_world, motion, offscreen_road::slope, wall_placement,
-    Reader,
+    footprints::pair, lot_queries::with_world, motion, offscreen_road::slope, sight,
+    wall_placement, Reader,
 };
+use super::bytes;
 use crate::{
     route_plan::Unsupported,
     route_search::{
@@ -41,6 +46,8 @@ pub(in crate::saved_native_reader) enum Rest {
     /// It floats on the water over the ground, or lies on the ground without
     /// any.
     Afloat,
+    /// It stands on the fence post nearest to it.
+    OnPost,
     /// It moves, but the height over the ground is not established. The word
     /// names what decides it.
     Unknown(&'static str),
@@ -159,6 +166,9 @@ impl Objects {
                     .map(|ground| Lift::Over(object.position[1] - ground))
                     .ok_or("ground"),
                 Rest::Afloat => Ok(Lift::Water(self.lot)),
+                Rest::OnPost => post_top(package, self.lot, object.point)
+                    .map(Lift::Over)
+                    .ok_or("fence"),
                 Rest::Ground | Rest::Stays => Ok(Lift::Over(0.)),
             };
             match lift {
@@ -222,6 +232,39 @@ fn ground(reader: &Reader, package: &Package, [x, _, z]: [f32; 3]) -> Option<f32
         world.floor_height_at(x, z, 0, false)
     })
     .ok()
+}
+
+/// How far the fence post at the grid point nearest to the lot point rises over
+/// the ground, zero without a post.
+fn post_top(package: &Package, lot: u64, point: Point) -> Option<f32> {
+    /// Taken for a model without a height.
+    const DEFAULT_TOP: f32 = 3.;
+    const LOW_WALL: f32 = 1.;
+    let key = |type_id| Tgi {
+        type_id,
+        group: 0,
+        instance: lot,
+    };
+    let Some(posts) = bytes(package, key(fence_posts::TYPE)).ok()? else {
+        return Some(0.);
+    };
+    let corner = point.map(|v| (v + 0.5).floor());
+    let posts = fence_posts::parse(&posts).ok()?;
+    let mut posts = posts.iter();
+    let Some(post) = posts.find(|post| (post.floor, post.position) == (0, corner)) else {
+        return Some(0.);
+    };
+    let keys = bytes(package, key(types::LOT_KEYS)).ok()??;
+    let product = *parse_key_table(&keys).ok()?.keys.get(&post.preset)?;
+    let data = crate::object_factory::saved_or_catalog(product).ok()??;
+    let (models, _) = build::fence_models(&data).ok()?;
+    let [_, high] = sight::bridge::model_bounds(models.post.or(models.straight)?)?;
+    let top = if high[1] < 0.001 {
+        DEFAULT_TOP
+    } else {
+        high[1]
+    };
+    Some(if models.on_wall { top + LOW_WALL } else { top })
 }
 
 /// How far the water of the lot stands over its ground level at the point: in
@@ -389,7 +432,7 @@ pub(in crate::saved_native_reader) fn rest(
     } else if product.wall_placement & AT_WALL != 0 {
         Rest::Unknown("wall")
     } else if areas.any_placement_surface(ON_FENCE) {
-        Rest::Unknown("fence")
+        Rest::OnPost
     } else if product.object_flags & UNDER_CEILING != 0 {
         Rest::Unknown("ceiling")
     } else {

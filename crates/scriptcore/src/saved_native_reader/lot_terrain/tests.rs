@@ -290,6 +290,10 @@ fn object(guid: u64, [x, z]: [f32; 2], height: f32, level: i32) -> NativeObjectS
 
 /// Gives the object an area of 0.8 m, which can lie on a slope or not.
 fn give_area(guid: u64, slope: bool) {
+    give_surface(guid, if slope { 4 } else { 0 });
+}
+
+fn give_surface(guid: u64, surface_attributes: u32) {
     use oh_formats::footprint::{Area, Footprint, AREA_ENABLED};
     let area = Area {
         name: 1,
@@ -298,7 +302,7 @@ fn give_area(guid: u64, slope: bool) {
         intersection: 0,
         surface_type: 1,
         extra_mask: None,
-        surface_attributes: if slope { 4 } else { 0 },
+        surface_attributes,
         level_offset: 0,
         height: None,
         bounds: [-0.4, -0.4, 0.4, 0.4],
@@ -448,6 +452,84 @@ fn a_floating_object_keeps_to_the_water_when_the_ground_changes() -> Result<()> 
     }
     set_height(ID, 3., 3., 4.9);
     assert!(near(5.2));
+    assert!(reader.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+/// The post at the nearest grid point carries the lamp, at the height of the
+/// post model and of the low wall under it.
+#[test]
+fn an_object_on_a_fence_keeps_to_the_top_of_its_post() -> Result<()> {
+    use crate::saved_native_reader::sight;
+    use oh_formats::{
+        lot::fence_posts::{self, Post},
+        objd::build,
+    };
+    const LAMP: u64 = 41;
+    const NO_POST: u64 = 42;
+    let key = |type_id, instance| Tgi {
+        type_id,
+        group: 0,
+        instance,
+    };
+    let fence = key(build::FENCE, 0x153);
+    let [model, wall] = [0x154, 0x155].map(|id| key(types::VPXY, id));
+    let words = |rows: &[u32]| {
+        rows.iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>()
+    };
+    let mut body = words(&[0, 15]);
+    body.extend([0; 16 + 2 + 12 + 1 + 29]);
+    // Two missing segments and the post, then the wall.
+    body.extend(words(&[u32::MAX, u32::MAX, 0]));
+    body.extend([0; 4 + 1 + 1 + 1 + 16]);
+    body.extend([1, 1, 1, 0, 0, 0]);
+    let mut record = words(&[10, body.len() as u32 + 4, 36]);
+    record.extend(body);
+    record.extend(words(&[2]));
+    let mut keys = vec![3, 0, 0];
+    keys.extend(words(&[1]));
+    for tgi in [model, wall] {
+        record.extend(words(&[tgi.type_id, tgi.group]));
+        record.extend(tgi.instance.to_le_bytes());
+    }
+    keys.extend(words(&[fence.type_id, fence.group]));
+    keys.extend(fence.instance.to_le_bytes());
+    keys.extend(7_u16.to_le_bytes());
+    let post = Post {
+        floor: 0,
+        position: [3., 2.],
+        preset: 7,
+        finish: 0,
+    };
+    let lot = vec![
+        (key(fence_posts::TYPE, ID), fence_posts::encode(&[post])),
+        (key(types::LOT_KEYS, ID), keys),
+        (fence, record),
+        product([0; 6]),
+    ];
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let base = package_with(false, -1., lot)?;
+    let _resources = mount_saved_world(Arc::new(base), None, None)?;
+    sight::bridge::remember_bounds(model, [[0.; 3], [0.1, 0.75, 0.1]]);
+    let lamps = [(LAMP, [2.75, 2.25]), (NO_POST, [1.25, 2.25])];
+    let lamps = lamps.map(|(guid, at)| {
+        let mut lamp = object(guid, at, 1.75, 0);
+        lamp.catalog = Some(product([0; 6]).0);
+        lamp
+    });
+    let reader = mount_with(lamps.to_vec())?;
+    for guid in [LAMP, NO_POST] {
+        give_surface(guid, 0x14);
+    }
+    set_height(ID, 2., 2., 6.);
+    let ground = |x| level_height(x, 2.25, 0);
+    assert!(ground(2.75) > 5.);
+    assert!((height(LAMP) - ground(2.75) - 1.75).abs() < 0.001);
+    assert!((height(NO_POST) - ground(1.25)).abs() < 0.001);
     assert!(reader.unsupported_calls()?.is_empty());
     Ok(())
 }
