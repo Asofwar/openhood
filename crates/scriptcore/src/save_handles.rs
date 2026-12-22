@@ -4201,6 +4201,26 @@ mod tests {
         Ok(())
     }
 
+    /// The way back from an off-screen place on a road leads through the doors
+    /// of a lot whose scripts want to be asked about them. A script that opens
+    /// every door leaves the answer as it is without questions.
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE"]
+    fn a_way_back_from_the_road_asks_about_the_doors() -> Result<()> {
+        use crate::saved_native_reader::{offscreen_road, shore_places};
+        let _mount = mount_p01()?;
+        // A Sim stands here, in a house with doors to the street.
+        let at = [1022.23553, 11.035907, 1555.9294];
+        let (quiet, asked) = offscreen_road::lane_place(at, 60.0, 2);
+        assert!(quiet.is_some() && asked.is_empty());
+        shore_places::ask_scripts_everywhere();
+        // The outer `None` is a refused search, the inner one finds no place.
+        let (found, asked) = offscreen_road::lane_place(at, 60.0, 2);
+        assert_eq!(found.context("refused")?, quiet.context("refused")?);
+        assert!(!asked.is_empty());
+        Ok(())
+    }
+
     /// The `walk-ad` stop at tick 7247: a Sim looks at another one through
     /// a wall one metre beside a window. The window box does not cover the
     /// hit, so the wall ends the line.
