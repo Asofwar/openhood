@@ -3653,7 +3653,7 @@ fn native_forwarder(
             ),
             ("ScriptCore.ScriptProxy", "ScriptProxy_SetResetState") => (
                 Void, &[Scalar("u64"), Scalar("i32")],
-                "crate::saved_native_reader::set_reset_state(_arg0, _arg1);",
+                "crate::tasks::request_reset(_arg0, _arg1);",
             ),
             ("ScriptCore.GameUtils", "GameUtils_IsWorldInstalled") => (
                 Scalar("i8"), &[Scalar("u32")],

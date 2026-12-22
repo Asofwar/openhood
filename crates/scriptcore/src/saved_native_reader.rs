@@ -349,7 +349,6 @@ pub(crate) struct Reader {
     joined_managers: HashMap<u64, (u64, u64)>,
     /// Objects whose scripts asked the simulator for a reset.
     #[cfg(native_stubs)]
-    reset_requests: BTreeSet<u64>,
     /// Objects removed from their object manager and not yet destroyed,
     /// with whether a frame has already reported that state.
     #[cfg(native_stubs)]
@@ -912,7 +911,6 @@ impl SavedNativeReader {
             #[cfg(native_stubs)]
             joined_managers: HashMap::new(),
             #[cfg(native_stubs)]
-            reset_requests: BTreeSet::new(),
             #[cfg(native_stubs)]
             unmanaged: BTreeMap::new(),
             #[cfg(native_stubs)]
@@ -1265,42 +1263,6 @@ pub(crate) fn set_world_tool(tool: u32) {
     };
     if listening {
         ambience::tool_changed(tool);
-    }
-}
-
-/// `ScriptProxy_SetResetState` marks or clears the object's reset request in
-/// the simulator.
-#[cfg(native_stubs)]
-pub(crate) fn set_reset_state(guid: u64, status: i32) {
-    let Ok(mut readers) = READERS.lock() else {
-        return;
-    };
-    let Some(reader) = readers.active.as_mut() else {
-        return;
-    };
-    if !apply_reset_state(&mut reader.reset_requests, guid, status) {
-        *reader
-            .unimplemented
-            .entry("ScriptProxy_SetResetState")
-            .or_default() += 1;
-    }
-}
-
-/// Applies a managed `eResetStatus`: 0 is `kResetNone`, 1 is
-/// `kResetRequested`. The simulator consumes a request on its next update,
-/// so loading only records it. Returns `false` for a status outside the enum.
-#[cfg(any(native_stubs, test))]
-fn apply_reset_state(requests: &mut BTreeSet<u64>, guid: u64, status: i32) -> bool {
-    match status {
-        0 => {
-            requests.remove(&guid);
-            true
-        }
-        1 => {
-            requests.insert(guid);
-            true
-        }
-        _ => false,
     }
 }
 
@@ -2786,7 +2748,6 @@ pub(super) fn disable_script(guid: u64) -> Result<Option<bool>> {
     }
     queue_removal(reader, guid);
     reader.query_revision = reader.query_revision.wrapping_add(1);
-    reader.reset_requests.remove(&guid);
     Ok(Some(true))
 }
 
@@ -2985,7 +2946,6 @@ fn destroy_saved_in(reader: &mut Reader, guid: u64) -> Result<Option<bool>> {
     reader.animation_rigs.remove(&guid);
     reader.cas_scene.remove(guid);
     reader.look_bindings.get_mut().remove(&guid);
-    reader.reset_requests.remove(&guid);
     scene_entry::forget(reader, guid);
     Ok(Some(remove_proxy && !reader.disabled_scripts.remove(&guid)))
 }
@@ -8885,17 +8845,6 @@ mod tests {
                 .roads = None;
         }
         assert_eq!(at(8., 7., 0), Some(1));
-    }
-
-    #[test]
-    fn a_reset_request_is_recorded_until_cleared() {
-        let mut requests = BTreeSet::new();
-        assert!(apply_reset_state(&mut requests, 7, 1));
-        assert!(requests.contains(&7));
-        assert!(apply_reset_state(&mut requests, 7, 0));
-        assert!(requests.is_empty());
-        assert!(!apply_reset_state(&mut requests, 7, 2));
-        assert!(requests.is_empty());
     }
 
     #[test]

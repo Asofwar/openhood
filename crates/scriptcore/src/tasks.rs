@@ -1,6 +1,6 @@
 //! Process-local native entry points for the managed worker bridge.
 
-use oh_scripthost::scheduler::{Execution, FirstPermit, ScheduleError};
+use oh_scripthost::scheduler::{Execution, FirstPermit, ScheduleError, Suspension};
 use oh_scripthost::task_runtime::{RunningTask, TaskRuntime, TaskRuntimeError, TaskWorker};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -21,6 +21,8 @@ type LegacyRegistration = extern "system" fn(*mut c_void, u64) -> i32;
 static LEGACY_REGISTRATION: OnceLock<LegacyRegistration> = OnceLock::new();
 type LegacyRemoval = extern "system" fn(u64) -> i32;
 static LEGACY_REMOVAL: OnceLock<LegacyRemoval> = OnceLock::new();
+type ResetRequest = extern "system" fn(u64, i32) -> i32;
+static RESET_REQUEST: OnceLock<ResetRequest> = OnceLock::new();
 type LegacyLookup = extern "system" fn(u64) -> *mut c_void;
 static LEGACY_LOOKUP: OnceLock<LegacyLookup> = OnceLock::new();
 type HeapSize = extern "system" fn() -> i64;
@@ -728,6 +730,40 @@ fn suspend(operation: impl FnOnce(&mut RunningTask) -> Result<bool, TaskRuntimeE
     })
 }
 
+/// Installs the rooted callback that keeps the reset requests with the script stacks.
+#[no_mangle]
+pub extern "system" fn oh_task_set_reset_request(callback: Option<ResetRequest>) -> i32 {
+    match callback {
+        Some(callback) if RESET_REQUEST.set(callback).is_ok() => 1,
+        _ => ERROR,
+    }
+}
+
+/// `ScriptProxy_SetResetState`: asks for a reset of the object's script (1) or
+/// withdraws the request (0). Any other status is recorded as unsupported.
+#[cfg(any(native_stubs, test))]
+pub(crate) fn request_reset(id: u64, status: i32) {
+    if RESET_REQUEST.get().map_or(0, |request| request(id, status)) != 1 {
+        crate::saved_native_reader::record_unimplemented("ScriptProxy_SetResetState");
+    }
+}
+
+/// Whether a reset may take the permit from this worker now. A native wait
+/// other than sleep has a callback to deliver and is left to finish.
+#[no_mangle]
+pub extern "system" fn oh_task_can_interrupt(id: u64) -> i32 {
+    native(ERROR, || {
+        if !valid_id(id) {
+            return ERROR;
+        }
+        match tasks().runtime.suspension(id) {
+            Ok(Some(Suspension::External)) | Ok(None) => 0,
+            Ok(Some(_)) => i32::from(!control::in_native_wait(id)),
+            Err(_) => ERROR,
+        }
+    })
+}
+
 /// Queues a sleeping worker. Returns zero for an optional request with no sleeper.
 #[no_mangle]
 pub extern "system" fn oh_task_wake(id: u64, assert_if_not_sleeping: i8) -> i8 {
@@ -809,6 +845,38 @@ mod tests {
         assert_eq!(oh_task_enter(ID), 0);
         assert_eq!(oh_task_begin_pass(), 1);
         assert_eq!(oh_task_dispatch(tick), 0);
+    }
+
+    #[test]
+    fn only_a_sleeping_worker_can_be_interrupted() {
+        let _guard = NATIVE.lock().unwrap();
+        let _world = crate::saved_native_reader::TEST_WORLD.lock().unwrap();
+        const ID: u64 = 0x1_0000_00a1;
+        let tick = oh_task_now();
+        assert_eq!(oh_task_can_interrupt(0), ERROR);
+        assert_eq!(oh_task_can_interrupt(ID), 0, "no worker");
+        assert_eq!(oh_task_register_waiting(ID), 1);
+        assert_eq!(oh_task_can_interrupt(ID), 1, "a restored stack");
+        assert_eq!(oh_task_wake(ID, 0), 1);
+        let worker = std::thread::spawn(move || {
+            assert_eq!(oh_task_enter(ID), 1);
+            assert_eq!(oh_task_can_interrupt(ID), 0, "it holds the permit");
+            assert_eq!(oh_task_sleep(9), 0);
+            assert_eq!(oh_task_finish(), 1);
+        });
+        assert_eq!(oh_task_dispatch(tick), ID);
+        assert_eq!(oh_task_wait_idle(5000), 1);
+        assert_eq!(oh_task_can_interrupt(ID), 1, "asleep");
+        control::NATIVE_WAITS.lock().unwrap().insert(ID);
+        assert_eq!(
+            oh_task_can_interrupt(ID),
+            0,
+            "a wait that delivers a result"
+        );
+        control::NATIVE_WAITS.lock().unwrap().remove(&ID);
+        assert_eq!(oh_task_cancel(ID), 1);
+        worker.join().unwrap();
+        assert_eq!(oh_task_can_interrupt(ID), 0);
     }
 
     #[test]
