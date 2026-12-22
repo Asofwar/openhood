@@ -534,6 +534,10 @@ fn start_hand() {
         reader.routing = Some(routing);
     });
     HAND.set(Some(Vec::new()));
+    // Tests can share one thread.
+    FUNDS.set(None);
+    ON_PICKUP.set(None);
+    crate::user_tools::funds::TEST_PRICES.set(None);
 }
 
 /// The events since the last call, without the counters of the queues.
@@ -588,7 +592,14 @@ fn an_undone_sale_places_the_object_again() -> anyhow::Result<()> {
     let _mounted = mount([object(1, None)])?;
     start_hand();
     // Without the first event the scripts take the return for a new purchase.
-    assert!(tool_edit::record_delete(LOT, vec![1], false, true, 0.));
+    assert!(tool_edit::record_delete(
+        LOT,
+        vec![1],
+        false,
+        true,
+        || 0.,
+        false
+    ));
     assert_eq!(hand_events(), [(32, 1, 0), (35, 1, 2), (40, 1, 0)]);
     tool_edit::change_history(false);
     let returned = [
@@ -602,7 +613,14 @@ fn an_undone_sale_places_the_object_again() -> anyhow::Result<()> {
     assert_eq!(hand_events(), returned);
     assert_eq!(portals(1), [0.5]);
     // Clearing a lot of blueprints told the scripts nothing about a hand.
-    assert!(tool_edit::record_delete(LOT, vec![1], true, true, 0.));
+    assert!(tool_edit::record_delete(
+        LOT,
+        vec![1],
+        true,
+        true,
+        || 0.,
+        false
+    ));
     tool_edit::change_history(false);
     assert_eq!(hand_events(), [(18, 1, LOT), (35, 1, 3)]);
     Ok(())
@@ -717,7 +735,14 @@ fn a_broom_returns_to_the_stand_that_its_pickup_handler_left() -> anyhow::Result
         );
     }
     // The same for a sale by a click and its undo.
-    assert!(tool_edit::record_delete(LOT, vec![2], false, true, 0.));
+    assert!(tool_edit::record_delete(
+        LOT,
+        vec![2],
+        false,
+        true,
+        || 0.,
+        false
+    ));
     let sold = [(32, 2, 0), (34, 2, 1), (35, 2, 2), (40, 2, 0)];
     assert_eq!(hand_events(), sold);
     for _ in 0..2 {
@@ -729,6 +754,24 @@ fn a_broom_returns_to_the_stand_that_its_pickup_handler_left() -> anyhow::Result
         tool_edit::change_history(true);
         assert_eq!((hand_events(), stands_in(2)), (taken(4).to_vec(), None));
     }
+    Ok(())
+}
+
+/// The command wants a place that is gone by now, but the handler has already
+/// taken the broom out of its stand.
+#[test]
+fn a_broom_stays_in_its_stand_when_the_undo_of_its_move_fails() -> anyhow::Result<()> {
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let (_mounted, _world, link) = mount_stand()?;
+    let in_slot = |guid| NativeTransform {
+        parent: Some(NativeParent { guid, ..link }),
+        ..pose_at(0.)
+    };
+    tool_edit::record_placed(LOT, 2, in_slot(99), in_slot(1), false, None, 0.);
+    hand_events();
+    tool_edit::change_history(false);
+    assert_eq!(stands_in(2), Some(1));
+    assert_eq!(hand_events(), [(32, 2, 3), (36, 2, 1), (35, 2, 7)]);
     Ok(())
 }
 
@@ -843,7 +886,14 @@ fn a_sale_pays_the_depreciated_value_and_its_undo_takes_it_back() -> anyhow::Res
     let paid = funds::sale(1, None, true);
     assert_eq!(paid, -37.);
     hand_events();
-    assert!(tool_edit::record_delete(LOT, vec![1], false, true, paid));
+    assert!(tool_edit::record_delete(
+        LOT,
+        vec![1],
+        false,
+        true,
+        || paid,
+        false
+    ));
     assert_eq!(
         hand_events(),
         [(32, 1, 0), (35, 1, 2), (40, 1, 0), (50, 0, 37)]
@@ -931,7 +981,7 @@ fn the_price_of_the_catalog_is_what_the_family_pays() -> anyhow::Result<()> {
     use crate::{catalog_products, resources, user_tools::funds};
     use std::ptr::null_mut;
     let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
-    extern "system" fn no_xml(_: *const u8, _: usize) -> *mut std::ffi::c_void {
+    extern "system" fn no_xml(_: *const u8, _: usize, _: *const u16) -> *mut std::ffi::c_void {
         null_mut()
     }
     // Another test in this process may have mounted the packages.
@@ -964,5 +1014,189 @@ fn the_price_of_the_catalog_is_what_the_family_pays() -> anyhow::Result<()> {
     }
     eprintln!("{checked} prices compared");
     assert!(checked > 5);
+    Ok(())
+}
+
+/// Leaving build mode clears the history. What stood on a stowed object is in
+/// the family inventory by then, while a sold object must still go.
+#[test]
+fn clearing_the_history_keeps_what_the_family_inventory_took() -> anyhow::Result<()> {
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let _mounted = mount([object(1, None), object(2, Some(1)), object(3, None)])?;
+    with(|reader| {
+        // Only a published world destroys a saved object.
+        reader.pending_adds_started = true;
+        start(reader);
+    });
+    let exists = |id| with(|reader| reader.world.handle_for_guid(id).is_some());
+    assert!(tool_edit::record_delete(
+        LOT,
+        vec![2],
+        false,
+        true,
+        || 0.,
+        true
+    ));
+    // What the scripts do with an object that they put into an inventory.
+    crate::saved_native_reader::detach_from_parent(2);
+    crate::saved_native_reader::set_object_hidden(2, u32::MAX);
+    crate::saved_native_reader::set_object_position(2, [-20_000.; 3]);
+    assert!(tool_edit::record_delete(
+        LOT,
+        vec![3],
+        false,
+        true,
+        || 0.,
+        false
+    ));
+    tool_edit::flush(false);
+    assert_eq!([1, 2, 3].map(exists), [true, true, false]);
+    Ok(())
+}
+
+/// Object 1 is the plan, objects 2 and 3 are the furniture of its room.
+fn build_room(price: f32) -> Option<f32> {
+    use crate::user_tools::funds;
+    let key = Tgi {
+        type_id: types::OBJD,
+        group: 0,
+        instance: 9,
+    };
+    funds::TEST_PRICES.set(Some((price, price as i32)));
+    let paid = funds::room([key; 2].into_iter())?;
+    assert!(tool_edit::record_realized(LOT, &[1], &[2, 3], paid));
+    Some(paid)
+}
+
+#[test]
+fn the_furniture_of_a_room_sells_for_no_more_than_the_room_cost() -> anyhow::Result<()> {
+    use crate::user_tools::funds;
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let _mounted = mount([object(1, None), object(2, None), object(3, None)])?;
+    start_hand();
+    FUNDS.set(Some(199));
+    assert_eq!(build_room(100.), None);
+    FUNDS.set(Some(1000));
+    assert_eq!(build_room(100.), Some(200.));
+    assert_eq!(FUNDS.get(), Some(800));
+    for id in [2, 3] {
+        assert!(tool_edit::record_delete(
+            LOT,
+            vec![id],
+            false,
+            true,
+            || funds::sale(id, None, true),
+            false
+        ));
+    }
+    assert_eq!(FUNDS.get(), Some(1000));
+    Ok(())
+}
+
+#[test]
+fn an_undone_room_returns_exactly_what_it_cost() -> anyhow::Result<()> {
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let _mounted = mount([object(1, None), object(2, None), object(3, None)])?;
+    start_hand();
+    FUNDS.set(Some(1000));
+    assert_eq!(build_room(100.25), Some(200.5));
+    // The undo returns what the room cost, not what the catalog asks now.
+    crate::user_tools::funds::TEST_PRICES.set(Some((7., 7)));
+    for _ in 0..3 {
+        assert_eq!(FUNDS.get(), Some(800));
+        tool_edit::change_history(false);
+        assert_eq!(FUNDS.get(), Some(1000));
+        tool_edit::change_history(true);
+    }
+    Ok(())
+}
+
+/// Only the plan itself is free in the blueprint mode. A chair that is put
+/// down there can be sold later.
+#[test]
+fn an_ordinary_object_costs_money_in_the_blueprint_mode() -> anyhow::Result<()> {
+    use crate::{display_levels, user_tools::funds};
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let _mounted = mount([object(1, None)])?;
+    let _world = mount_saved_world(package_with_room(3)?, None, None)?;
+    start_hand();
+    with(|reader| reader.play_mode = crate::user_tools::PlayMode::Blueprint);
+    let id = held_object()?;
+    display_levels::set_active(LOT);
+    funds::TEST_PRICES.set(Some((100., 0)));
+    FUNDS.set(Some(99));
+    let placed = tool_edit::place(id, [0.5, 0., 0.25], true, 0, false, false);
+    display_levels::reset();
+    assert_eq!(placed, tool_edit::Placing::CannotAfford);
+    Ok(())
+}
+
+/// The object may refuse its place only once the family can pay for it.
+#[test]
+fn the_funds_are_checked_before_an_object_may_refuse_its_place() -> anyhow::Result<()> {
+    use crate::{display_levels, user_tools::funds};
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let _mounted = mount([object(1, None)])?;
+    let _world = mount_saved_world(package_with_room(3)?, None, None)?;
+    start_hand();
+    let id = held_object()?;
+    with(|reader| {
+        reader.components.entry(id).or_default().script_class = Some("Test.Chair".into());
+    });
+    display_levels::set_active(LOT);
+    funds::TEST_PRICES.set(Some((100., 0)));
+    let put_down = |funds| {
+        FUNDS.set(Some(funds));
+        let placed = tool_edit::place(id, [0.5, 0., 0.25], true, 0, false, false);
+        (placed, hand_events())
+    };
+    let results = [put_down(99), put_down(100)];
+    display_levels::reset();
+    use tool_edit::Placing::{CannotAfford, Invalid};
+    let asked = vec![(51, 0, 0), (49, 0, 0)];
+    let refused = [asked.clone(), vec![(26, id, 0)]].concat();
+    assert_eq!(results, [(CannotAfford, asked), (Invalid, refused)]);
+    Ok(())
+}
+
+#[test]
+fn the_value_of_a_sale_is_asked_after_the_pickup() -> anyhow::Result<()> {
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let _mounted = mount([object(1, None)])?;
+    start_hand();
+    let mut heard = Seen::new();
+    let value = || {
+        heard = hand_events();
+        0.
+    };
+    assert!(tool_edit::record_delete(
+        LOT,
+        vec![1],
+        false,
+        true,
+        value,
+        false
+    ));
+    assert_eq!(heard, [(32, 1, 0)]);
+    Ok(())
+}
+
+/// Not a number would stay in the money put aside, and no later command
+/// could pay or return anything.
+#[test]
+fn a_price_that_is_not_a_number_does_not_spoil_the_next_ones() -> anyhow::Result<()> {
+    use crate::user_tools::funds;
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let _mounted = mount([object(1, None), object(2, None), object(3, None)])?;
+    start_hand();
+    FUNDS.set(Some(1000));
+    for (id, price) in [(1, f32::NAN), (2, f32::INFINITY)] {
+        funds::TEST_PRICES.set(Some((price, 0)));
+        let paid = funds::purchase(None).unwrap();
+        assert_eq!(buy(id, paid), Some(1000));
+        assert_eq!(funds::sale(id, None, false), 0.);
+    }
+    funds::TEST_PRICES.set(Some((100., 0)));
+    assert_eq!(buy(3, funds::purchase(None).unwrap()), Some(900));
     Ok(())
 }
