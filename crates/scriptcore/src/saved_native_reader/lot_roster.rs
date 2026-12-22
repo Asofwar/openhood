@@ -52,6 +52,28 @@ pub(super) fn transfer_created(reader: &mut Reader, guid: u64, destination: u64)
     true
 }
 
+/// A child in a slot of a moved item takes the lot of the new manager too.
+#[cfg(native_stubs)]
+pub(super) fn transfer_child(reader: &mut Reader, guid: u64, destination: u64) {
+    if let Some(&super::SavedPlacedLocation { level, room, .. }) = reader.locations.get(&guid) {
+        let placed = if destination == reader.global_object_group {
+            super::SavedPlacedLocation::outside(level)
+        } else {
+            super::SavedPlacedLocation {
+                lot: destination,
+                level,
+                room,
+            }
+        };
+        reader.locations.insert(guid, placed);
+    }
+    if !reader.dynamic.contains_key(&guid) {
+        transfer_saved(reader, guid, destination);
+    } else if !transfer_created(reader, guid, destination) {
+        super::record_unimplemented_in(reader, "World_MoveObjectToObjectManager");
+    }
+}
+
 pub(super) fn return_to_global(reader: &mut Reader, guid: u64) -> bool {
     let Some(&(manager, _)) = reader.joined_managers.get(&guid) else {
         return false;

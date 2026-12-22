@@ -2899,7 +2899,6 @@ pub(super) fn destroy_saved(guid: u64) -> Result<Option<bool>> {
     destroy_saved_in(reader, guid)
 }
 
-#[cfg(native_stubs)]
 /// `destroy_saved` would refuse this object. The scripts must not hear of a
 /// destruction that is known not to happen.
 #[cfg(native_stubs)]
@@ -2919,6 +2918,7 @@ pub(super) fn destruction_refused(guid: u64) -> bool {
     })
 }
 
+#[cfg(native_stubs)]
 fn destroy_saved_in(reader: &mut Reader, guid: u64) -> Result<Option<bool>> {
     if reader.dynamic.contains_key(&guid) {
         return Ok(None);
@@ -3834,21 +3834,25 @@ pub(crate) fn move_object_to_manager(guid: u64, destination: u64) {
         })
         && !reader.locations.contains_key(&guid);
     let saved = object.managed_record.is_some() && source.is_some_and(|manager| manager != 0);
-    if item && (destination == reader.global_object_group || reader.lot_ids.contains(&destination))
-    {
-        if reader.dynamic.contains_key(&guid) {
-            if !reader.unmanaged.contains_key(&guid)
+    let known = destination == reader.global_object_group || reader.lot_ids.contains(&destination);
+    // Slot children follow their owner to its manager.
+    let children = motion::joining_children(reader, guid, destination);
+    if let Some(children) = children.filter(|_| known) {
+        let moved = if item && reader.dynamic.contains_key(&guid) {
+            !reader.unmanaged.contains_key(&guid)
                 && lot_roster::transfer_created(reader, guid, destination)
-            {
-                return;
-            }
-        } else if saved {
+        } else if item && saved {
             lot_roster::transfer_saved(reader, guid, destination);
+            true
+        } else {
+            destination == reader.global_object_group && lot_roster::return_to_global(reader, guid)
+        };
+        if moved {
+            for child in children {
+                lot_roster::transfer_child(reader, child, destination);
+            }
             return;
         }
-    }
-    if destination == reader.global_object_group && lot_roster::return_to_global(reader, guid) {
-        return;
     }
     let count = reader
         .unimplemented

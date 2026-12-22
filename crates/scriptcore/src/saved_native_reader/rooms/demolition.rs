@@ -212,7 +212,9 @@ pub(crate) fn bulldoze(id: u64, allow_destruction: bool, finish: bool) {
             .context("concurrent lot edit")?;
             reader.terrain_edits.insert(id, reset.surface);
             reader.refreshed_lots.remove(&id);
-            objects.apply(reader, id, reset.routing, &mut proxies)?;
+            objects
+                .announced(&announced)
+                .apply(reader, id, reset.routing, &mut proxies)?;
             Ok(Some(false))
         });
         objects::notify(&proxies, &announced);

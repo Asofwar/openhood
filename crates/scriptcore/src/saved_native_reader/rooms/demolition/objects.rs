@@ -103,6 +103,14 @@ impl Removal {
         self.order
     }
 
+    /// An object that a handler brought to the lot meanwhile was not announced
+    /// and stays.
+    pub(super) fn announced(mut self, announced: &[u64]) -> Self {
+        self.owners.retain(|guid| announced.contains(guid));
+        self.order.retain(|guid| announced.contains(guid));
+        self
+    }
+
     pub(super) fn apply(
         self,
         reader: &mut Reader,
@@ -156,7 +164,9 @@ pub(crate) fn clear_objects(id: u64) -> Result<()> {
     let announced = with(id, |reader| Removal::prepare(reader, id))?.announce();
     let mut proxies = Vec::new();
     let result = with(id, |reader| {
-        Removal::prepare(reader, id)?.apply(reader, id, None, &mut proxies)
+        Removal::prepare(reader, id)?
+            .announced(&announced)
+            .apply(reader, id, None, &mut proxies)
     });
     notify(&proxies, &announced);
     result

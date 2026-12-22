@@ -3,8 +3,8 @@ use crate::{
     route_search::world_lot::tests::lot_package,
     save_resource_scope::mount_saved_world,
     saved_native_reader::{
-        can_get_proxy, lot_state, motion, rooms, route_candidates::Tree, tool_edit, Reader,
-        SavedLotBinding, SavedNativeReader, SavedPlacedLocation, READERS, TEST_WORLD,
+        can_get_proxy, lot_roster, lot_state, motion, rooms, route_candidates::Tree, tool_edit,
+        Reader, SavedLotBinding, SavedNativeReader, SavedPlacedLocation, READERS, TEST_WORLD,
     },
 };
 use oh_dbpf::{Package, Tgi};
@@ -255,6 +255,9 @@ extern "system" fn record(event: u32, object: u64, lot: u64, _level: i32, _room:
             drop(OnReturn);
         }
     }
+    if event == 19 && object == 79 {
+        with(|reader| lot_roster::transfer_saved(reader, 80, LOT));
+    }
     let mut seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
     seen.push((event, object, lot));
 }
@@ -338,6 +341,26 @@ fn clearing_a_lot_announces_its_objects_while_they_exist() -> anyhow::Result<()>
     drain();
     assert_eq!(seen(), [(19, 2, LOT), (19, 1, LOT)]);
     assert!([1, 2].iter().all(|&guid| !can_get_proxy(guid, false)));
+    Ok(())
+}
+
+#[test]
+fn an_object_brought_to_a_lot_being_cleared_is_not_destroyed_unannounced() -> anyhow::Result<()> {
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut late = object(80, None);
+    late.group = OTHER;
+    let _mounted = mount([object(79, None), late])?;
+    with(|reader| {
+        reader.pending_adds_started = true;
+        start(reader);
+    });
+    listen();
+    rooms::demolition::clear_objects(LOT)?;
+    assert_eq!(seen(), [(19, 79, LOT)]);
+    assert_eq!(
+        [79, 80].map(|guid| can_get_proxy(guid, false)),
+        [false, true]
+    );
     Ok(())
 }
 

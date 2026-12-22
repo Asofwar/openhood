@@ -626,16 +626,9 @@ pub(super) fn refresh_rooms(reader: &mut Reader, lot: u64) -> anyhow::Result<()>
     Ok(())
 }
 
-/// A manager visits attached children with Location in slot insertion order.
-/// Their room is inherited from the root. A child leaving the lot must also
-/// lose its own stored level, which becomes visible after detachment.
+/// The slot children of `root` that a change to `manager` takes along.
 #[cfg(native_stubs)]
-fn collect_children(
-    reader: &Reader,
-    root: u64,
-    manager: u64,
-    updates: &mut Vec<Placement>,
-) -> Option<()> {
+pub(super) fn joining_children(reader: &Reader, root: u64, manager: u64) -> Option<Vec<u64>> {
     let children = |id, out: &mut Vec<u64>| {
         out.extend(
             reader
@@ -655,7 +648,20 @@ fn collect_children(
                 && super::manager_of_object(reader, guid)? != manager,
         )
     };
-    for guid in super::manager_joiners(root, children, joins)? {
+    super::manager_joiners(root, children, joins)
+}
+
+/// A manager visits attached children with Location in slot insertion order.
+/// Their room is inherited from the root. A child leaving the lot must also
+/// lose its own stored level, which becomes visible after detachment.
+#[cfg(native_stubs)]
+fn collect_children(
+    reader: &Reader,
+    root: u64,
+    manager: u64,
+    updates: &mut Vec<Placement>,
+) -> Option<()> {
+    for guid in joining_children(reader, root, manager)? {
         let handle = reader.world.handle_for_guid(guid)?;
         let location = reader.world.get(handle)?.location?;
         let (location, placed) = if manager == reader.global_object_group {
