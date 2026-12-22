@@ -16,10 +16,13 @@ use crate::{
     route_search::planner::{streets::Components, world_blockers::WorldBlockers},
     save_slot::IndexedSaveSlot,
     saved_world_objects::SavedWorldObject,
+    tracked::Tracked,
 };
 
 #[cfg(test)]
 mod blocker;
+#[cfg(all(test, native_stubs))]
+mod installed_worlds;
 pub(crate) mod rails;
 mod settled;
 mod shape_spaces;
@@ -35,75 +38,6 @@ pub(crate) use settled::Settled;
 use shape_spaces::LotShapeSpaces;
 #[cfg(test)]
 pub(crate) use walk::tests::fixture as routing_fixture;
-
-/// A set with the revision of its last mutable access. Revisions come
-/// from one process-wide counter, so a set with an unchanged revision is
-/// unchanged, whichever routing it belongs to.
-pub(crate) struct Tracked<T> {
-    value: T,
-    revision: u64,
-}
-
-fn next_revision() -> u64 {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-}
-
-impl<T: Default> Default for Tracked<T> {
-    fn default() -> Self {
-        Self {
-            value: T::default(),
-            revision: next_revision(),
-        }
-    }
-}
-
-// A no-op edit keeps the revision, so searches keep sharing their tables.
-impl<T: Eq + std::hash::Hash> Tracked<HashSet<T>> {
-    fn insert(&mut self, value: T) -> bool {
-        !self.value.contains(&value) && std::ops::DerefMut::deref_mut(self).insert(value)
-    }
-
-    fn remove(&mut self, value: &T) -> bool {
-        self.value.contains(value) && std::ops::DerefMut::deref_mut(self).remove(value)
-    }
-}
-
-impl<K: Eq + std::hash::Hash, V> Tracked<HashMap<K, V>> {
-    fn take(&mut self, key: &K) -> Option<V> {
-        self.value.contains_key(key).then_some(())?;
-        std::ops::DerefMut::deref_mut(self).remove(key)
-    }
-
-    // The predicate only reads values, so a pass that removes nothing
-    // cannot change the map without a new revision.
-    fn retain(&mut self, mut keep: impl FnMut(&K, &V) -> bool) {
-        if self.value.iter().any(|(key, value)| !keep(key, value)) {
-            std::ops::DerefMut::deref_mut(self).retain(|key, value| keep(key, value));
-        }
-    }
-}
-
-impl<T> Tracked<T> {
-    fn touch(&mut self) {
-        self.revision = next_revision();
-    }
-}
-
-impl<T> std::ops::Deref for Tracked<T> {
-    type Target = T;
-
-    fn deref(&self) -> &T {
-        &self.value
-    }
-}
-
-impl<T> std::ops::DerefMut for Tracked<T> {
-    fn deref_mut(&mut self) -> &mut T {
-        self.revision = next_revision();
-        &mut self.value
-    }
-}
 
 pub(crate) struct SavedWorldRouting {
     /// Lots whose ground or registered shapes changed since the last world build.
@@ -321,16 +255,16 @@ impl SavedWorldRouting {
     /// [`Self::misplaced`] owners may have changed.
     pub(crate) fn shape_revisions(&self) -> [u64; 4] {
         [
-            self.removed_owners.revision,
-            self.stale_shapes.revision,
-            self.outlines.revision,
-            self.settled.revision,
+            self.removed_owners.revision(),
+            self.stale_shapes.revision(),
+            self.outlines.revision(),
+            self.settled.revision(),
         ]
     }
 
     /// Changes whenever a [`Self::misplaced`] owner may have moved.
     pub(crate) fn reach_revision(&self) -> u64 {
-        self.misplaced.revision
+        self.misplaced.revision()
     }
 
     /// The owner's flags equal the saved ones again, so its saved shapes apply.
@@ -484,7 +418,7 @@ impl SavedWorldRouting {
         }
     }
 
-    fn placement(&self, id: u64) -> Option<&lot_routing::LotPlacement> {
+    pub(crate) fn placement(&self, id: u64) -> Option<&lot_routing::LotPlacement> {
         self.lots.iter().find(|lot| lot.id() == id)
     }
 
@@ -814,22 +748,18 @@ impl SavedWorldRouting {
                 .is_some_and(|lot| self.modular_stair(lot, owner).is_some())
     }
 
+    /// Write or remove the record of a modular flight. Its passages follow
+    /// separately.
     pub(crate) fn edit_stair(
         &mut self,
         lot: u64,
         stair: oh_formats::lot::ModularStairPlacement,
-        portals: &[lot_routing::PortalCost],
-        active: bool,
+        present: bool,
     ) {
-        let owner = stair.owner;
-        self.remove_portals(lot, owner);
-        if active {
-            self.stairs.insert((lot, owner), stair);
-            for &portal in portals {
-                self.add_portal(lot, portal);
-            }
+        if present {
+            self.stairs.insert((lot, stair.owner), stair);
         } else {
-            self.stairs.remove(&(lot, owner));
+            self.stairs.remove(&(lot, stair.owner));
         }
     }
 
@@ -972,17 +902,31 @@ impl SavedWorldRouting {
         slot: &IndexedSaveSlot,
         objects: &[SavedWorldObject],
     ) -> Result<Self> {
-        let installed = slot.installed_base()?;
-        let load = |type_id| resource(slot.active_world(), installed, type_id);
+        Self::open_packages(
+            slot.active_world(),
+            slot.installed_base()?,
+            slot.active_world_name(),
+            objects,
+        )
+    }
+
+    /// Reads the world in `saved`, taking what it lacks from `installed`.
+    fn open_packages(
+        saved: &Package,
+        installed: &Package,
+        name: Option<&str>,
+        objects: &[SavedWorldObject],
+    ) -> Result<Self> {
+        let load = |type_id| resource(saved, installed, type_id);
         let graph = world_routing::parse(&load(world_routing::TYPE_ID)?)?;
         let components = Components::new(&graph);
-        let bounds = world_bounds::parse(&load(world_bounds::TYPE_ID)?)?;
+        let bounds = match find_resource(saved, installed, world_bounds::TYPE_ID)? {
+            Some(bytes) => world_bounds::parse(&bytes)?,
+            None => world_bounds::WorldBounds::open(graph.dimensions.map(|t| t as usize * 32)),
+        };
         let heightmap = world_heightmap::WorldHeightmap::parse(&load(world_heightmap::TYPE_ID)?)?;
         let terrain = crate::route_search::height::terrain::Terrain::read_named(
-            slot.active_world(),
-            installed,
-            &heightmap,
-            slot.active_world_name(),
+            saved, installed, &heightmap, name,
         )?;
         let extents = load(WORLD_DESCRIPTION)
             .ok()
@@ -991,7 +935,7 @@ impl SavedWorldRouting {
             Ok(bytes) => Some(world_water::parse(&bytes)?.sea_level),
             Err(_) => None,
         };
-        let ponds = ponds(slot.active_world(), installed)?;
+        let ponds = ponds(saved, installed)?;
         let roads = match load(world_roads::TYPE_ID) {
             Ok(bytes) => Some(crate::road_network::Roads::new(world_roads::parse(&bytes)?)),
             Err(_) => None,
@@ -1002,7 +946,6 @@ impl SavedWorldRouting {
                 && heightmap.spacing() == 1.0,
             "unsupported alignment of saved world routing resources"
         );
-        let saved = slot.active_world();
         let mut lot_ids: HashSet<_> = saved
             .entries()
             .iter()
@@ -1140,20 +1083,34 @@ fn ponds(saved: &Package, installed: &Package) -> Result<Vec<world_pond::WorldPo
     Ok(ponds.into_values().collect())
 }
 
-fn resource<'a>(saved: &'a Package, installed: &'a Package, type_id: u32) -> Result<Cow<'a, [u8]>> {
-    let key = Tgi {
+fn world_key(type_id: u32) -> Tgi {
+    Tgi {
         type_id,
         group: 0,
         instance: 1,
-    };
+    }
+}
+
+fn resource<'a>(saved: &'a Package, installed: &'a Package, type_id: u32) -> Result<Cow<'a, [u8]>> {
+    find_resource(saved, installed, type_id)?
+        .with_context(|| format!("missing routing resource {}", world_key(type_id)))
+}
+
+fn find_resource<'a>(
+    saved: &'a Package,
+    installed: &'a Package,
+    type_id: u32,
+) -> Result<Option<Cow<'a, [u8]>>> {
+    let key = world_key(type_id);
     for package in [saved, installed] {
         let mut entries = package.entries().iter().filter(|entry| entry.tgi == key);
         if let Some(entry) = entries.next() {
             ensure!(entries.next().is_none(), "duplicate routing resource {key}");
-            return package.read(entry).with_context(|| format!("read {key}"));
+            let bytes = package.read(entry).with_context(|| format!("read {key}"))?;
+            return Ok(Some(bytes));
         }
     }
-    anyhow::bail!("missing routing resource {key}")
+    Ok(None)
 }
 
 /// Each saved contour has an area of its own with the same vertices in any
@@ -1210,30 +1167,6 @@ fn add_new_portal(
 #[cfg(test)]
 mod tests {
     use super::built_from;
-
-    #[test]
-    fn only_a_change_moves_a_tracked_revision() {
-        let mut set = super::Tracked::<std::collections::HashSet<u64>>::default();
-        let other = super::Tracked::<std::collections::HashSet<u64>>::default();
-        assert_ne!(set.revision, other.revision);
-        let created = set.revision;
-        assert!(!set.contains(&1));
-        assert_eq!(set.revision, created);
-        assert!(!set.remove(&1));
-        assert_eq!(set.revision, created);
-        set.insert(1);
-        let inserted = set.revision;
-        assert!(inserted > created);
-        assert!(!set.insert(1));
-        assert_eq!(set.revision, inserted);
-        let mut map = super::Tracked::<std::collections::HashMap<u64, u8>>::default();
-        map.insert(1, 2);
-        let filled = map.revision;
-        map.retain(|_, _| true);
-        assert_eq!(map.revision, filled);
-        map.retain(|&key, _| key != 1);
-        assert!(map.revision > filled && map.is_empty());
-    }
 
     #[test]
     fn matches_outlines_by_vertex_sets_within_tolerance() {

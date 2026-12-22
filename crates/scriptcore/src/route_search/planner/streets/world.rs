@@ -181,7 +181,7 @@ fn streets<'a>(world: &'a SavedSearchWorld<'_>) -> Result<StreetGraph<'a>, Unsup
         .updated_exits
         .get_or_init(|| {
             super::waypoints::exit_changes(
-                world.portals.iter().map(|(_, lot)| &lot.connectivity),
+                world.portals.iter().map(|(_, lot)| &*lot.connectivity),
                 &routing.components,
             )
         })

@@ -411,6 +411,18 @@ mod tests {
         assert_eq!(level_height(2.005, 1., 1), 8.);
         assert_eq!(level_height(2.02, 1., 1), 1.);
         assert_eq!(level_height(16., 1., 1), -100.);
+
+        // A print lies on the floor of the storey it is made on.
+        let readers = crate::saved_native_reader::READERS.lock().unwrap();
+        let reader = readers.active.as_ref().unwrap();
+        for (point, height) in [
+            ([1., 6.3, 1.], 6.25),
+            ([1., 8.1, 1.], 8.),
+            ([3., 1., 1.], 1.),
+        ] {
+            let ground = crate::saved_native_reader::swarm::snow_ground(reader, point)?;
+            assert_eq!(ground, height, "{point:?}");
+        }
         Ok(())
     }
 

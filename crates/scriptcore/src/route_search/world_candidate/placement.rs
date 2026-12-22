@@ -3,14 +3,21 @@
 use super::{LotGrids, SavedSearchWorld, Unsupported};
 use crate::route_search::candidate::OCCUPYING_OBJECT;
 use crate::route_search::planner::world_grid::{bounds, overlap};
+#[cfg(native_stubs)]
+use crate::{
+    route_search::world_candidate::area_queries::WallCache,
+    saved_native_reader::{query_cache_mode, QueryCacheMode},
+};
 use oh_formats::objd::Routing;
 #[cfg(native_stubs)]
 use oh_world::native_objects::NativeObjectState;
+#[cfg(native_stubs)]
+use std::{cell::OnceCell, rc::Rc};
 use std::{cell::RefCell, collections::HashMap};
 
 type Point = [f32; 2];
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct Area {
     points: Vec<Point>,
     bounds: [f32; 4],
@@ -23,16 +30,33 @@ struct Area {
     listed: Option<Result<Tiles, Unsupported>>,
 }
 
+impl Area {
+    /// Whether the area only stands for a contour that was not worked out.
+    fn unread(&self) -> bool {
+        self.listed.as_ref().is_some_and(Result::is_err)
+    }
+}
+
 /// First X and Z, then the ends past the last ones.
 type Tiles = [i32; 4];
 
-#[derive(Default, Clone)]
+#[derive(Default, Clone, PartialEq)]
 struct Projection {
     tile_exempt: bool,
     areas: Vec<Area>,
 }
 
-#[derive(Clone)]
+impl Projection {
+    /// The areas for a query that needs their exact outlines.
+    fn read(self) -> Result<Vec<Area>, Unsupported> {
+        if self.areas.iter().any(Area::unread) {
+            return Err(Unsupported);
+        }
+        Ok(self.areas)
+    }
+}
+
+#[derive(Clone, PartialEq)]
 pub(in crate::route_search) struct Placement {
     owner: u64,
     flags: u32,
@@ -91,6 +115,34 @@ fn standing_lot(
 
 pub(in crate::route_search) type PlacementCache =
     RefCell<HashMap<(u64, i32, bool, OtherAreas), Floor>>;
+
+#[cfg(native_stubs)]
+pub(in crate::route_search) type IdleCache = RefCell<HashMap<u64, Option<bool>>>;
+
+/// What the searches of one placement query worked out, for the next world
+/// that the query builds after a script had its turn.
+#[cfg(native_stubs)]
+#[derive(Default)]
+pub(crate) struct Learned {
+    /// The mounted save it belongs to.
+    save: u32,
+    objects: Option<Objects>,
+    /// The state of the lot's package that `walls` was read from. A search
+    /// keeps its package to the end, but a pose test takes the newest one for
+    /// each of its runs.
+    package: u64,
+    walls: Rc<WallCache>,
+    /// How often `objects` were taken over by a next world.
+    reused: u32,
+}
+
+#[cfg(native_stubs)]
+struct Objects {
+    state: crate::saved_native_reader::PlacementState,
+    placements: Rc<PlacementCache>,
+    idle: Rc<IdleCache>,
+    sims: Rc<OnceCell<Vec<u64>>>,
+}
 
 impl LotGrids {
     fn touches_grid(&self, limits: [f32; 4], level: i32) -> bool {
@@ -188,6 +240,119 @@ fn project(points: &[Point], [x, z]: Point, angle: f32, [u, v]: Point) -> Vec<Po
 }
 
 impl SavedSearchWorld<'_> {
+    /// Share what earlier worlds of the same search read. What depends on
+    /// objects is dropped when anything about them may have changed.
+    #[cfg(native_stubs)]
+    pub(crate) fn share(&mut self, learned: &mut Learned) {
+        self.share_as(learned, query_cache_mode());
+    }
+
+    #[cfg(native_stubs)]
+    pub(crate) fn share_as(&mut self, learned: &mut Learned, mode: QueryCacheMode) {
+        let Some(reader) = self.reader else {
+            return;
+        };
+        let (save, state) = reader.placement_state();
+        if mode == QueryCacheMode::Off {
+            reader.resources().forget();
+        }
+        if learned.save != save || mode == QueryCacheMode::Off {
+            *learned = Learned {
+                save,
+                ..Learned::default()
+            };
+        }
+        let package = crate::save_resource_scope::revision();
+        if std::mem::replace(&mut learned.package, package) != package {
+            learned.walls = Rc::default();
+        }
+        self.candidate.walls = Rc::clone(&learned.walls);
+        let mut kept = learned.objects.take().filter(|kept| kept.state == state);
+        if let (Some(objects), QueryCacheMode::Check) = (&kept, mode) {
+            // A script can refuse thousands of places, so the checks of one
+            // search get rarer the longer it runs.
+            learned.reused += 1;
+            if learned.reused.is_power_of_two() {
+                if let Some(difference) = self.stale(objects) {
+                    eprintln!("query cache mismatch in a placement search: {difference}");
+                    kept = None;
+                }
+            }
+        }
+        if let Some(objects) = &kept {
+            // What could not be read is tried again after each question.
+            objects
+                .placements
+                .borrow_mut()
+                .retain(|_, floor| floor.is_ok());
+            objects.idle.borrow_mut().retain(|_, idle| idle.is_some());
+        }
+        let objects = learned.objects.insert(kept.unwrap_or_else(|| Objects {
+            state,
+            placements: Rc::clone(&self.candidate.placements),
+            idle: Rc::clone(&self.candidate.idle),
+            sims: Rc::clone(&self.candidate.sims),
+        }));
+        self.candidate.placements = Rc::clone(&objects.placements);
+        self.candidate.idle = Rc::clone(&objects.idle);
+        self.candidate.sims = Rc::clone(&objects.sims);
+    }
+
+    /// The first thing in `kept` that reads differently now.
+    #[cfg(native_stubs)]
+    fn stale(&self, kept: &Objects) -> Option<String> {
+        self.reader?.resources().forget();
+        for (&(lot, level, categories_only, other), old) in &*kept.placements.borrow() {
+            let new = self.collect_placements(lot, level, categories_only, other);
+            if *old == new {
+                continue;
+            }
+            let object = match (old, &new) {
+                (Ok(old), Ok(new)) => (0..old.len().max(new.len()))
+                    .map(|i| [old.get(i), new.get(i)])
+                    .find(|[old, new]| old != new)
+                    .map(|pair| pair.map(|entry| entry.map(|entry| entry.owner))),
+                _ => None,
+            };
+            return Some(format!(
+                "lot={lot:016X} level={level} other={other:?} first={object:X?} cached={:?} fresh={:?}",
+                old.as_ref().map(Vec::len),
+                new.as_ref().map(Vec::len)
+            ));
+        }
+        let idle = kept.idle.borrow();
+        let idle = idle
+            .iter()
+            .find(|(&object, &old)| old != self.idle_in_slot(object));
+        if let Some((object, old)) = idle {
+            return Some(format!("idle={object:016X} cached={old:?}"));
+        }
+        let old = kept.sims.get()?;
+        let new = self.sims();
+        (old != new).then(|| format!("sims cached={} fresh={}", old.len(), new.len()))
+    }
+
+    /// The Sims among the objects, in the order of the registry.
+    #[cfg(native_stubs)]
+    pub(crate) fn sims(&self) -> &[u64] {
+        self.candidate.sims.get_or_init(|| {
+            let sims = self.objects.iter().filter(|object| object.spatial.sim);
+            sims.map(|object| object.guid).collect()
+        })
+    }
+
+    /// `placement::idle_in_slot`, asked once for every object.
+    #[cfg(native_stubs)]
+    pub(crate) fn idle_in_slot(&self, object: u64) -> Option<bool> {
+        let reader = self.reader?;
+        *self
+            .candidate
+            .idle
+            .borrow_mut()
+            .entry(object)
+            .or_insert_with(|| crate::saved_native_reader::placement::idle_in_slot(reader, object))
+    }
+
     /// A placed object stores compact yaw relative to its own lot. When
     /// moving from a different group the search uses the world pose directly.
     #[cfg(native_stubs)]
@@ -501,7 +666,9 @@ impl SavedSearchWorld<'_> {
                 if let Some(lanes) = lanes {
                     lanes
                 } else {
-                    match footprints::load(saved.clone()).map_err(|_| Unsupported)? {
+                    let loaded =
+                        footprints::load_from(&reader.resources().footprints, saved.clone());
+                    match loaded.map_err(|_| Unsupported)? {
                         Some(state) => pending = state,
                         None => {
                             return self.generated_projection(state, level, mask, &saved.states)
@@ -514,7 +681,7 @@ impl SavedSearchWorld<'_> {
                 if registered_only && !registered {
                     return Ok(Projection::default());
                 }
-                pending = footprints::load_created(*keys)
+                pending = footprints::load_created_from(&reader.resources().footprints, *keys)
                     .map_err(|_| Unsupported)?
                     .ok_or(Unsupported)?;
                 &pending
@@ -630,7 +797,7 @@ impl SavedSearchWorld<'_> {
     ) -> Result<Vec<(Vec<Point>, u32)>, Unsupported> {
         Ok(self
             .projection(object, level, 5, true)?
-            .areas
+            .read()?
             .into_iter()
             .map(|a| (a.points, a.intersection))
             .collect())
@@ -644,7 +811,7 @@ impl SavedSearchWorld<'_> {
     ) -> Result<Vec<Vec<Point>>, Unsupported> {
         Ok(self
             .projection(object, level, mask, false)?
-            .areas
+            .read()?
             .into_iter()
             .map(|area| area.points)
             .collect())
@@ -857,10 +1024,8 @@ impl SavedSearchWorld<'_> {
                 // when `other` selects the routing areas for the overlap.
                 return Ok((!object.projection.tile_exempt).then_some(object.owner));
             }
-            let reader = self.reader.ok_or(Unsupported)?;
             if self.skipped(object, area, skip)?
-                || crate::saved_native_reader::placement::idle_in_slot(reader, object.owner)
-                    .ok_or(Unsupported)?
+                || self.idle_in_slot(object.owner).ok_or(Unsupported)?
             {
                 return Ok(None);
             }
@@ -958,7 +1123,7 @@ impl SavedSearchWorld<'_> {
                 }) && overlap(polygon, limits, &area.points, area.bounds)
                 {
                     if let Some(hit) = select(object, area)? {
-                        if listed.is_some_and(Result::is_err) {
+                        if area.unread() {
                             #[cfg(native_stubs)]
                             crate::saved_native_reader::placement::trace("unread_contour", || {
                                 format!("object={:016X} lot={lot:016X} level={level}", object.owner)

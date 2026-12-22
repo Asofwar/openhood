@@ -150,7 +150,7 @@ fn what_is_not_established_is_refused_by_name() {
 fn table(portal: PortalObject) -> LotPortals {
     let portal = Arc::new(portal);
     LotPortals {
-        connectivity: LotConnectivity {
+        connectivity: Arc::new(LotConnectivity {
             lot_id: LOT,
             portal_list: vec![portal.clone()],
             areas: vec![
@@ -164,7 +164,7 @@ fn table(portal: PortalObject) -> LotPortals {
                 },
             ],
             ..LotConnectivity::default()
-        },
+        }),
         ..LotPortals::default()
     }
 }
@@ -278,7 +278,7 @@ fn tables(package: &Package) -> (Vec<LotView>, Vec<(u64, LotPortals)>) {
 
 fn without_variants(tables: &mut [(u64, LotPortals)]) {
     for (_, table) in tables {
-        for portal in &mut table.connectivity.portal_list {
+        for portal in &mut table.connectivity_mut().portal_list {
             let portal = Arc::make_mut(portal);
             portal.variants.clear();
             portal.permissions = u64::MAX;
@@ -289,7 +289,7 @@ fn without_variants(tables: &mut [(u64, LotPortals)]) {
 #[test]
 #[ignore = "requires the installed game and the Aurora Skies P01 saved world"]
 fn the_fill_reproduces_stored_passages_and_completes_the_installed_worlds() {
-    extern "system" fn no_xml(_: *const u8, _: usize) -> *mut std::ffi::c_void {
+    extern "system" fn no_xml(_: *const u8, _: usize, _: *const u16) -> *mut std::ffi::c_void {
         std::ptr::null_mut()
     }
     crate::resources::oh_xml_enable(Some(no_xml));

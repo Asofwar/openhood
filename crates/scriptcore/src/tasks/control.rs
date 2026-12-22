@@ -1,7 +1,7 @@
 //! Scheduler checks for TaskControl. The managed thunk owns all object roots,
 //! boxed frames and typed field operations. No GC reference lives in Rust.
 
-use super::{oh_task_current, tasks, valid_id, yielding};
+use super::{oh_task_current, tasks, valid_id, yielding, PARKED_SLEEP};
 use oh_scripthost::scheduler::Suspension;
 use std::collections::BTreeSet;
 use std::ffi::c_void;
@@ -26,6 +26,7 @@ enum Operation {
     Capture,
     Resume,
     ChecksumHandle,
+    CapturedCalls,
 }
 
 /// Install the rooted managed callback before starting any script workers.
@@ -41,6 +42,11 @@ fn invoke(operation: Operation, id: u64, a: Pointer, b: Pointer) -> Pointer {
     DISPATCH.get().map_or(null_mut(), |callback| {
         callback(operation as u32, id, a, b, 0, 0)
     })
+}
+
+/// Script calls that kept their frame for a save since the last question.
+pub(crate) fn captured_calls() -> u64 {
+    invoke(Operation::CapturedCalls, 0, null_mut(), null_mut()) as usize as u64
 }
 
 pub(super) struct Snapshot {
@@ -88,6 +94,17 @@ pub(super) fn in_native_wait(id: u64) -> bool {
     NATIVE_WAITS.lock().is_ok_and(|waits| waits.contains(&id))
 }
 
+/// The `mSleepTicks` of a suspended script. A script waits for a wake only
+/// after a sleep of at least [`PARKED_SLEEP`], and its context keeps that value.
+/// The save code refuses -2, an engine wait without a native call to save.
+fn saved_ticks(state: Suspension) -> i32 {
+    match state {
+        Suspension::Ready | Suspension::External => -1,
+        Suspension::Sleeping(ticks) => i32::try_from(ticks).unwrap_or(i32::MAX),
+        Suspension::Waiting => PARKED_SLEEP as i32,
+    }
+}
+
 pub(crate) fn get(id: u64, methods_only: i32, context: Pointer) -> i32 {
     let (Some(dispatch), Ok(state)) = (DISPATCH.get(), tasks().runtime.suspension(id)) else {
         return 0;
@@ -97,12 +114,10 @@ pub(crate) fn get(id: u64, methods_only: i32, context: Pointer) -> i32 {
     }
     // The managed adapter initializes the output to the empty context. An
     // absent stack is a successful query, unlike an invalid self-inspection.
-    let ticks = match state {
-        None => return 1,
-        Some(Suspension::Ready | Suspension::External) => -1,
-        Some(Suspension::Sleeping(ticks)) => i32::try_from(ticks).unwrap_or(i32::MAX),
-        Some(Suspension::Waiting) => -2,
+    let Some(state) = state else {
+        return 1;
     };
+    let ticks = saved_ticks(state);
     let handle = if in_native_wait(id) {
         let handle = yielding::external();
         if handle == 0 {
@@ -182,4 +197,18 @@ fn checksum_for(operation: Operation, method: Pointer, output: Pointer) -> i32 {
         return 0;
     }
     i32::from(!invoke(operation, 0, method, output).is_null())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `Sleep(uint.MaxValue)` is stored as the longest sleep the adapter
+    /// accepts, so the script is saved and goes on waiting for its wake.
+    #[test]
+    fn a_script_that_waits_for_a_wake_can_be_saved() {
+        assert_eq!(saved_ticks(Suspension::Waiting), -1001);
+        assert_eq!(saved_ticks(Suspension::Sleeping(7)), 7);
+        assert_eq!(saved_ticks(Suspension::Ready), -1);
+    }
 }

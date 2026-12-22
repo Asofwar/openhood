@@ -419,7 +419,7 @@ mod tests {
         ) -> Option<u32> {
             let spaces = self.shape_spaces.get_mut(&lot)?;
             let (mut copy, _) = spaces.geometry.extract(index)?;
-            let shape = copy.shapes_mut().first_mut()?;
+            let shape = copy.shape_mut(1)?;
             shape.level_offset = level;
             shape.groups[0].contours = vec![contour.to_vec()];
             let owner = shape.owner;
@@ -432,8 +432,7 @@ mod tests {
         pub(crate) fn use_second_group(&mut self, lot: u64, index: u32) -> Option<()> {
             use oh_formats::lot_routing::ShapeGroup;
             let spaces = self.shape_spaces.get_mut(&lot)?;
-            let mut shapes = spaces.geometry.shapes_mut().iter_mut();
-            let shape = shapes.find(|shape| shape.index == index)?;
+            let shape = spaces.geometry.shape_mut(index)?;
             let areas = std::mem::take(&mut shape.groups.first_mut()?.contours);
             shape.groups = [vec![], areas, vec![]].map(ShapeGroup::new).into();
             Some(())
@@ -598,7 +597,7 @@ mod tests {
             let mut spaces = LotShapeSpaces::read(&lot)?;
             // Its shape upstairs hangs over the left edge of the lot.
             let (mut upper, _) = spaces.geometry.extract(1).context("no shape")?;
-            let shape = &mut upper.shapes_mut()[0];
+            let shape = upper.shape_mut(1).unwrap();
             shape.level_offset = 1;
             let square = vec![[-0.5, 0.5], [0.4, 0.5], [0.4, 1.4], [-0.5, 1.4]];
             shape.groups[0] = oh_formats::lot_routing::ShapeGroup::new(vec![square]);

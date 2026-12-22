@@ -16,11 +16,10 @@ use anyhow::{Context, Result};
 use oh_scriptcore::{
     lot_focus::PointOnHouseboatV1, saved_camera::SavedCameraView, SavedLotSelection,
 };
-use oh_world::lot_lighting_job::FRAME_BUDGET;
 
 use super::{
     device::DeviceLoss, photo_queue, window, LiveSceneSources, LotDetails, SavedSceneRenderer,
-    Status, OTHER_LOT_LIGHTING,
+    Status,
 };
 
 /// Distance from the camera's target within which a lot without a priority is
@@ -261,8 +260,9 @@ impl View {
             self.settling = None;
             return shown;
         }
-        // A frame without a time leaves the window's picture alone. It looks from
-        // the window's place, so that the models seen from there load first.
+        // The lot loads as in a frame, but nobody sees it: drawing it as well would
+        // double the time of every frame until the switch. It looks from the
+        // window's place, so that the models seen from there load first.
         let live = sources.map(|sources| (sources, None));
         let start = renderer.lots.get_mut(&wanted).map(|(_, lot, _)| {
             let local = |point| {
@@ -276,10 +276,12 @@ impl View {
             }
             start
         });
+        renderer.unseen = true;
         let frame = selections
             .get(&wanted)
             .context("the lot is not in the saved world")
             .and_then(|selection| renderer.draw_other_lot(game, selection, sources, live));
+        renderer.unseen = false;
         if let Some((start, (_, lot, _))) = start.zip(renderer.lots.get_mut(&wanted)) {
             lot.start = start;
         }
@@ -331,9 +333,9 @@ fn show(renderer: &mut SavedSceneRenderer, old: u64, new: u64) -> Result<()> {
         window.lock().change_lot(from.map(|(_, lot, _)| lot), to)?;
         window.lot = new;
     }
-    for (lot, budget) in [(old, OTHER_LOT_LIGHTING), (new, FRAME_BUDGET)] {
+    for (lot, watched) in [(old, false), (new, true)] {
         if let Some((_, lot, _)) = renderer.lots.get_mut(&lot) {
-            lot.set_lighting_budget(budget);
+            lot.set_watched(watched);
         }
     }
     renderer.last_view = None;
@@ -696,6 +698,7 @@ mod tests {
             eframe::egui::TextureId::default(),
         ));
         gpu.window = Some(surface.clone());
+        gpu.detail_target = None;
 
         let mut view = View::with_places(game, &selections, home);
         let details = Mutex::new(LotDetails::new(selections.keys().copied(), home));
@@ -795,6 +798,7 @@ mod tests {
                     settings: Default::default(),
                 });
                 ensure!(gpu.redraw()?, "the window was not drawn");
+                ensure!(gpu.detail_target.is_none(), "drew a lot nobody sees");
                 let phase = match (was == shown, switched) {
                     (false, _) => 1,
                     (true, None) => 0,

@@ -1,13 +1,16 @@
 //! The indexed geometry register read by the native lot routing manager.
 
+use std::sync::Arc;
+
 use super::Error;
 
-/// Shapes and proxy records in the saved geometry register.
+/// Shapes and proxy records in the saved geometry register. Copies share the
+/// shapes, so that a register with a few more costs little.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Geometry {
     records: Vec<GeometryRecord>,
-    shapes: Vec<ObjectShape>,
-    proxies: Vec<Box<[u32]>>,
+    shapes: Vec<Arc<ObjectShape>>,
+    proxies: Vec<Arc<[u32]>>,
 }
 
 /// An entry at a saved register index.
@@ -64,14 +67,14 @@ impl Geometry {
     /// Direct shape for a register ID. Proxies have no contours of their own.
     pub fn shape(&self, index: u32) -> Option<&ObjectShape> {
         match self.record(index)?.data {
-            GeometryData::Shape { slot, .. } => self.shapes.get(slot as usize),
+            GeometryData::Shape { slot, .. } => self.shapes.get(slot as usize).map(AsRef::as_ref),
             GeometryData::Proxy { .. } => None,
         }
     }
 
     /// Direct object shapes (serialized type 4) in file order.
     pub fn object_shapes(&self) -> impl Iterator<Item = &ObjectShape> {
-        self.shapes.iter().filter(|shape| {
+        self.shapes.iter().map(AsRef::as_ref).filter(|shape| {
             self.record(shape.index)
                 .is_some_and(|entry| entry.kind == 4)
         })
@@ -126,7 +129,7 @@ impl Geometry {
         shape.index = 1;
         let geometry = Self {
             records,
-            shapes: vec![shape],
+            shapes: vec![shape.into()],
             proxies: vec![links.into()],
         };
         Some((geometry, ids))
@@ -162,7 +165,7 @@ impl Geometry {
         let links = (2..).take(references.len()).collect();
         Self {
             records,
-            shapes: vec![shape],
+            shapes: vec![shape.into()],
             proxies: vec![links],
         }
     }
@@ -184,14 +187,20 @@ impl Geometry {
                     bounds: None,
                 },
             }],
-            shapes: vec![shape],
-            proxies: vec![Box::default()],
+            shapes: vec![shape.into()],
+            proxies: vec![Arc::default()],
         }
     }
 
-    /// The direct shapes, for changes that keep their register IDs.
-    pub fn shapes_mut(&mut self) -> &mut [ObjectShape] {
-        &mut self.shapes
+    /// The direct shape of a register ID, for a change that keeps the ID.
+    /// Copies of the register keep the old one.
+    pub fn shape_mut(&mut self, index: u32) -> Option<&mut ObjectShape> {
+        match self.record(index)?.data {
+            GeometryData::Shape { slot, .. } => {
+                self.shapes.get_mut(slot as usize).map(Arc::make_mut)
+            }
+            GeometryData::Proxy { .. } => None,
+        }
     }
 
     /// Adds the records of another register after the present ones, and
@@ -208,9 +217,9 @@ impl Geometry {
             record
         }));
         self.shapes.extend(other.shapes.iter().map(|shape| {
-            let mut shape = shape.clone();
+            let mut shape = ObjectShape::clone(shape);
             shape.index += by;
-            shape
+            shape.into()
         }));
         self.proxies.extend(other.proxies.iter().map(|links| {
             let moved = |&id: &u32| if id == 0 { 0 } else { id + by };
@@ -308,11 +317,11 @@ impl<'a> Reader<'a> {
         self.take(size)
     }
 
-    fn links(&mut self, version: u32) -> Result<Box<[u32]>, Error> {
-        if version == 4 {
+    fn links(&mut self, version: u32) -> Result<Arc<[u32]>, Error> {
+        if version < 5 {
             return Ok(match self.word()? {
-                0 => Box::new([]),
-                id => Box::new([id]),
+                0 => Arc::new([]),
+                id => Arc::new([id]),
             });
         }
         Ok(self
@@ -355,7 +364,7 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Geometry, Error> {
     let mut input = Reader(bytes);
     let version = input.word()?;
     let shortest_record = match version {
-        4 => 12,
+        3 | 4 => 12,
         10 | 11 => 25,
         _ => return Err(Error::Geometry),
     };
@@ -380,7 +389,7 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Geometry, Error> {
         let mut direct_owner = None;
         let data = if kind == 1 {
             proxy_target = Some(input.word()?);
-            if version == 4 {
+            if version < 5 {
                 GeometryData::Proxy {
                     padding: 0.123,
                     permissions: u64::MAX,
@@ -403,7 +412,7 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Geometry, Error> {
             proxies.push(attached);
             let clearance = input.float()?;
             let mut flags = input.word()?;
-            if version == 4 && has_proxies {
+            if version < 5 && has_proxies {
                 // Older registers include the attached shape in the five-bit count.
                 const COUNT: u32 = 31 << 26;
                 let units = if matches!(kind, 4 | 5) {
@@ -420,11 +429,12 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Geometry, Error> {
             };
             let (level_offset, options, subject) = match kind {
                 4 | 5 => {
-                    let [offset, options] = input.field()?;
+                    let [offset] = input.field()?;
                     let options = match version {
-                        4 => 0xc0,
-                        10 => options | 0x40,
-                        _ => options,
+                        3 => 0xc0,
+                        4 => input.field::<1>().map(|_| 0xc0)?,
+                        10 => input.field::<1>()?[0] | 0x40,
+                        _ => input.field::<1>()?[0],
                     };
                     (offset as i8, options, 0)
                 }
@@ -433,7 +443,7 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Geometry, Error> {
                 _ => (0, 0, 0),
             };
             let slot = shapes.len() as u32;
-            shapes.push(ObjectShape {
+            shapes.push(Arc::new(ObjectShape {
                 index,
                 lot,
                 owner,
@@ -442,7 +452,7 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Geometry, Error> {
                 level_offset,
                 options,
                 groups,
-            });
+            }));
             GeometryData::Shape {
                 slot,
                 cost,
@@ -595,6 +605,21 @@ mod tests {
         }
         bytes.push(0);
         assert!(parse(&bytes).is_err());
+    }
+
+    #[test]
+    fn version_three_has_no_options_byte() {
+        let mut bytes = linked_register();
+        let newer = parse(&bytes).unwrap();
+        bytes[0] = 3;
+        assert!(parse(&bytes).is_err());
+        // The options byte ends the first and the third record.
+        bytes.pop();
+        bytes.remove(8 + 24 + 8 + 38 - 1);
+        assert_eq!(parse(&bytes).unwrap(), newer);
+        for end in 0..bytes.len() {
+            assert!(parse(&bytes[..end]).is_err());
+        }
     }
 
     #[test]

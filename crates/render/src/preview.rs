@@ -18,7 +18,7 @@ pub use gpu::{
     ScenePicker, SceneProbe, SceneRenderer, SceneSurface, SceneTimes, SeaMaterialSource,
     SeaProfile, Skinning, SkinningPipeline, StaticBatch, TerrainPaintLayer, TerrainShadowFrame,
     WorldFarTerrainSource, WorldTerrainChunk, WorldTerrainLightMaps, WorldTerrainNormalMaps,
-    WorldTerrainPaint,
+    WorldTerrainPaint, SHADOWLESS, SOLID,
 };
 pub use shadows::{camera_cascades, Cascade, CascadeSettings, TerrainShadowCamera};
 pub use view::{CameraView, GammaCurve, Instance, SkyGradient, TerrainFog, ViewFrustum};

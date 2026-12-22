@@ -1317,7 +1317,11 @@ pub(crate) mod tests {
         let _models = crate::sim_models::SERIAL
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        extern "system" fn no_parser(_: *const u8, _: usize) -> *mut std::ffi::c_void {
+        extern "system" fn no_parser(
+            _: *const u8,
+            _: usize,
+            _: *const u16,
+        ) -> *mut std::ffi::c_void {
             std::ptr::null_mut()
         }
         // The rig of a Sim template comes from the installed species table.

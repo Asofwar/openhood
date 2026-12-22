@@ -24,6 +24,9 @@ const UPLOADS_PER_FRAME: usize = 2;
 /// Most parts that one plant shows at once: branches, fronds and two leaf levels.
 const PORTIONS: usize = 4;
 
+/// Range of the indices of a part and whether it wears the bark.
+type PartKey = (u32, u32, bool);
+
 /// Bark or atlas with the smaller levels that its file brings.
 pub(super) struct PlantImage {
     base: PreparedTexture,
@@ -278,7 +281,7 @@ impl PlantCache {
     fn plan(&mut self, frame: &PlantFrame) {
         self.transforms.clear();
         self.draws.clear();
-        let mut solid: BTreeMap<Tgi, BTreeMap<(u32, u32, bool), Vec<Instance>>> = BTreeMap::new();
+        let mut solid: BTreeMap<Tgi, BTreeMap<PartKey, Vec<Instance>>> = BTreeMap::new();
         for plant in &frame.instances {
             // Dropped since the frame was made. The next frame shows its picture.
             if !self.kinds.contains_key(&plant.kind) {
@@ -356,7 +359,7 @@ impl PlantCache {
 
 fn push(
     transforms: &mut Vec<Instance>,
-    (start, end, bark): (u32, u32, bool),
+    (start, end, bark): PartKey,
     instances: impl IntoIterator<Item = Instance>,
 ) -> PlantPart {
     let first = transforms.len() as u32;

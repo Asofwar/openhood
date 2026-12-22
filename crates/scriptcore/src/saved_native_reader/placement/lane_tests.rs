@@ -202,7 +202,7 @@ fn the_outer_area_of_a_pool_lies_on_the_floor_above_it() {
 }
 
 #[test]
-fn stairs_have_no_area_for_a_script_and_an_unknown_lane_is_refused() {
+fn stairs_have_no_area_for_a_script() {
     let ends = [end(1.78, 0), end(2.18, 0)];
     with_owner(None, &[6, 0xE], ends, 0, |_| {
         let lane = name("Platform", "Outside");
@@ -234,13 +234,37 @@ fn stairs_have_no_area_for_a_script_and_an_unknown_lane_is_refused() {
         assert_eq!(footprints::reset(OWNER), 1);
         assert_eq!(refusals(), []);
     });
-    let platform = (managers::PLATFORMS_TYPE, 1);
-    with_owner(Some(platform), &[6, 0xE, 1, 1], ends, 0, |_| {
-        let lane = crate::object_factory::override_id("RoutingSlot_Platform_Outside7");
-        let unchanged = footprints::ENABLE_UNCHANGED;
-        assert_eq!(footprints::enable(OWNER, lane, true), unchanged);
-        assert_eq!(refusals(), [(CALLS[0].to_owned(), 1)]);
-    });
+}
+
+/// A build edit can take the lane away while a Sim is on it. The original
+/// switches the areas it finds under the name, and here it finds none.
+#[test]
+fn a_lane_that_is_gone_is_left_alone() {
+    let lists = [
+        ("Platform", managers::PLATFORMS_TYPE, 1),
+        ("Pool", managers::POOLS_TYPE, 7),
+    ];
+    for (kind, type_id, version) in lists {
+        let ends = [end(1.78, 0), end(2.18, 0)];
+        with_owner(Some((type_id, version)), &[1, 1, 6, 0xE], ends, 0, |_| {
+            let gone = crate::object_factory::override_id(&format!("RoutingSlot_{kind}_Outside7"));
+            let lane = name(kind, "Outside");
+            assert_eq!(
+                footprints::enable(OWNER, lane, true),
+                footprints::ENABLE_CHANGED
+            );
+            for to in [true, false] {
+                assert_eq!(
+                    footprints::enable(OWNER, gone, to),
+                    footprints::ENABLE_UNCHANGED
+                );
+            }
+            assert_eq!(footprints::is_enabled(OWNER, gone), 0);
+            // The lane that is left keeps its state.
+            assert_eq!(footprints::is_enabled(OWNER, lane), 1);
+            assert_eq!(refusals(), [], "{kind}");
+        });
+    }
 }
 
 /// The original builds the areas anew when it loads the lot.
@@ -291,7 +315,7 @@ fn the_areas_follow_their_owner_its_lanes_and_its_end() {
         // The lane is gone with its portal, and another one has its own place.
         let unchanged = footprints::ENABLE_UNCHANGED;
         assert_eq!(footprints::enable(OWNER, lane, true), unchanged);
-        assert_eq!(refusals(), [(CALLS[0].to_owned(), 1)]);
+        assert_eq!(refusals(), []);
         portals(&|routing| {
             let [start, end] = [end(2.78, 0), end(3.18, 0)];
             let portal = PortalCost {

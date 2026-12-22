@@ -123,6 +123,11 @@ pub(super) struct Trail {
     lod: [f32; 3],
 }
 
+/// The longest the row lasts, or `None` if only a stop ends it.
+pub(super) fn lifespan(row: &oh_formats::swarm::Ribbon) -> Option<f32> {
+    (row.flags & HOLD == 0).then_some(row.lifetime[1])
+}
+
 impl Trail {
     pub(super) fn new(
         effect: Arc<ParticleEffect>,

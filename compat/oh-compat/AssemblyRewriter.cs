@@ -67,6 +67,7 @@ namespace OpenHood.Compat
             {
                 dependencies.Dispose();
                 SavedTaskRewrite.ClearOriginalImages();
+                TaskFrameCapture.ClearCalls();
             }
             return true;
         }
@@ -81,63 +82,104 @@ namespace OpenHood.Compat
                 return RewriteLocked(image);
         }
 
+        private static readonly HashSet<string> gameAssemblies = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "ScriptCore", "SimIFace", "Sims3Metadata", "UI", "Sims3GameplaySystems", "Sims3GameplayObjects",
+            "Sims3StoreObjects"
+        };
+        private static readonly HashSet<Guid> unread = new HashSet<Guid>();
+
+        /// <summary>
+        /// Mono reads a method body at its first call, so a mod with a damaged body can still run. Such a mod
+        /// keeps its own image, and the log names it once. An error in an assembly of the game stops the start.
+        /// </summary>
+        internal static void KeepUnread(ModuleDefinition module, Exception error)
+        {
+            string name = module.Assembly.Name.Name;
+            if (gameAssemblies.Contains(name))
+                throw new InvalidOperationException("Cannot rewrite " + name + ": " + error.Message, error);
+            TaskFrameCapture.Forget(module.Mvid);
+            if (unread.Add(module.Mvid))
+                Console.Error.WriteLine("SCRIPT_ASSEMBLY_NOT_REWRITTEN " + name + ", saves do not keep tasks that wait in it: "
+                    + error.GetType().Name + ": " + error.Message.Replace("\r", "").Replace("\n", " "));
+        }
+
+        internal static bool IsUnread(ModuleDefinition module)
+        {
+            return unread.Contains(module.Mvid);
+        }
+
         private static byte[] RewriteLocked(byte[] image)
         {
             using (var input = new MemoryStream(image, false))
             using (var assembly = AssemblyDefinition.ReadAssembly(input, dependencies.Reader()))
             {
-                var module = assembly.MainModule;
-                AssemblyNameReference redirect = null;
-                foreach (var type in module.GetTypeReferences())
+                try
                 {
-                    if (!IsQueueTypeFrom(type, "System"))
-                        continue;
-
-                    if (redirect == null)
-                        redirect = FindOrAddRedirect(module);
-                    type.Scope = redirect;
+                    return Rewrite(assembly, image);
                 }
-
-                bool selfReferenceBound = BindUnsignedSelfReference(module);
-                bool reflectionRedirected = RedirectReflection(module);
-                bool fieldLookupRedirected = RedirectPersistedFieldLookup(module);
-                bool inheritedLookupRedirected = RedirectInheritedSavedFieldLookup(module);
-                bool fieldListRedirected = RedirectSavedFieldList(module);
-                bool checksumRedirected = RedirectSavedMethodChecksum(module);
-                bool objectCreationRepaired = RepairObjectCreation(module);
-                bool objectCreationRedirected = RedirectObjectCreation(module);
-                bool lockKeysRedirected = RouteLockBridge.Redirect(module);
-                bool footprintRedirected = FootprintBridge.Redirect(module);
-                bool puddlesRedirected = PuddleBridge.Redirect(module);
-                bool pondsRedirected = PondBridge.Redirect(module);
-                bool roadPlacesRedirected = RoadPlacesBridge.Redirect(module);
-                bool soundCallbacksRedirected = AudioCallbackBridge.Redirect(module);
-                bool soundModifiersRedirected = AudioModifierBridge.Redirect(module);
-                bool soundArraysRedirected = SoundArrayBridge.Redirect(module);
-                bool frameWaitAdapted = RedirectSceneWait(module, "GameUtils", "GameUtils_WaitForFrameEvaluation",
-                    "WaitForFrameEvaluation");
-                bool detailWaitAdapted = RedirectSceneWait(module, "World", "World_WaitForDetailedLots",
-                    "WaitForDetailedLots");
-                bool sceneWaitAdapted = RedirectSceneWait(module, "GameUtils", "GameUtils_WaitForSceneReadiness",
-                    "WaitForSceneReadiness");
-                bool enumHashRedirected = EnumSimpleHash.Redirect(module);
-                bool continuationRedirected = SavedTaskRewrite.Rewrite(module, dependencies.Reader());
-                bool captureRedirected = TaskFrameCapture.Rewrite(module, image);
-                if (redirect == null && !selfReferenceBound && !reflectionRedirected
-                    && !fieldLookupRedirected && !inheritedLookupRedirected && !fieldListRedirected
-                    && !checksumRedirected && !objectCreationRepaired
-                    && !objectCreationRedirected && !lockKeysRedirected && !footprintRedirected && !puddlesRedirected && !pondsRedirected && !roadPlacesRedirected && !soundCallbacksRedirected && !soundModifiersRedirected && !soundArraysRedirected
-                    && !frameWaitAdapted && !detailWaitAdapted && !sceneWaitAdapted && !enumHashRedirected && !continuationRedirected
-                    && !captureRedirected)
+                catch (Exception error)
+                {
+                    KeepUnread(assembly.MainModule, error);
                     return image;
-
-                using (var output = new MemoryStream())
-                {
-                    assembly.Write(output);
-                    if (continuationRedirected)
-                        SavedTaskRewrite.NoteRewritten(module);
-                    return output.ToArray();
                 }
+            }
+        }
+
+        private static byte[] Rewrite(AssemblyDefinition assembly, byte[] image)
+        {
+            var module = assembly.MainModule;
+            AssemblyNameReference redirect = null;
+            foreach (var type in module.GetTypeReferences())
+            {
+                if (!IsQueueTypeFrom(type, "System"))
+                    continue;
+
+                if (redirect == null)
+                    redirect = FindOrAddRedirect(module);
+                type.Scope = redirect;
+            }
+
+            bool selfReferenceBound = BindUnsignedSelfReference(module);
+            bool reflectionRedirected = RedirectReflection(module);
+            bool fieldLookupRedirected = RedirectPersistedFieldLookup(module);
+            bool inheritedLookupRedirected = RedirectInheritedSavedFieldLookup(module);
+            bool fieldListRedirected = RedirectSavedFieldList(module);
+            bool checksumRedirected = RedirectSavedMethodChecksum(module);
+            bool methodHandlesRedirected = RedirectMethodHandles(module);
+            bool objectCreationRepaired = RepairObjectCreation(module);
+            bool objectCreationRedirected = RedirectObjectCreation(module);
+            bool lockKeysRedirected = RouteLockBridge.Redirect(module);
+            bool footprintRedirected = FootprintBridge.Redirect(module);
+            bool puddlesRedirected = PuddleBridge.Redirect(module);
+            bool pondsRedirected = PondBridge.Redirect(module);
+            bool roadPlacesRedirected = RoadPlacesBridge.Redirect(module);
+            bool soundCallbacksRedirected = AudioCallbackBridge.Redirect(module);
+            bool soundModifiersRedirected = AudioModifierBridge.Redirect(module);
+            bool soundArraysRedirected = SoundArrayBridge.Redirect(module);
+            bool frameWaitAdapted = RedirectSceneWait(module, "GameUtils", "GameUtils_WaitForFrameEvaluation",
+                "WaitForFrameEvaluation");
+            bool detailWaitAdapted = RedirectSceneWait(module, "World", "World_WaitForDetailedLots",
+                "WaitForDetailedLots");
+            bool sceneWaitAdapted = RedirectSceneWait(module, "GameUtils", "GameUtils_WaitForSceneReadiness",
+                "WaitForSceneReadiness");
+            bool enumHashRedirected = EnumSimpleHash.Redirect(module);
+            bool continuationRedirected = SavedTaskRewrite.Rewrite(module, dependencies.Reader());
+            bool captureRedirected = TaskFrameCapture.Rewrite(module, image, dependencies.Modules);
+            if (redirect == null && !selfReferenceBound && !reflectionRedirected
+                && !fieldLookupRedirected && !inheritedLookupRedirected && !fieldListRedirected
+                && !checksumRedirected && !methodHandlesRedirected && !objectCreationRepaired
+                && !objectCreationRedirected && !lockKeysRedirected && !footprintRedirected && !puddlesRedirected && !pondsRedirected && !roadPlacesRedirected && !soundCallbacksRedirected && !soundModifiersRedirected && !soundArraysRedirected
+                && !frameWaitAdapted && !detailWaitAdapted && !sceneWaitAdapted && !enumHashRedirected && !continuationRedirected
+                && !captureRedirected)
+                return image;
+
+            using (var output = new MemoryStream())
+            {
+                assembly.Write(output);
+                if (continuationRedirected)
+                    SavedTaskRewrite.NoteRewritten(module);
+                return output.ToArray();
             }
         }
 
@@ -406,12 +448,13 @@ namespace OpenHood.Compat
             var type = module.GetType(writer ? "ScriptCore.PersistedClass" : "Sims3.SimIFace.RenameAttribute");
             if (type == null)
                 return false;
-            bool changed = false;
+            bool changed = false, present = false;
             foreach (var method in type.Methods.Where(m => m.HasBody
                 && m.Name == (writer ? "InitFieldList" : "FindFieldByOldName")))
                 foreach (var instruction in method.Body.Instructions)
                 {
                     var target = instruction.Operand as MethodReference;
+                    present |= target != null && target.Name == "ListSavedFields";
                     if (instruction.OpCode != OpCodes.Callvirt || target == null || target.Name != "GetFields"
                         || target.DeclaringType.FullName != "System.Type" || target.Parameters.Count != 1)
                         continue;
@@ -419,6 +462,9 @@ namespace OpenHood.Compat
                     instruction.Operand = module.ImportReference(typeof(AssemblyRewriter).GetMethod("ListSavedFields"));
                     changed = true;
                 }
+            if (!changed && !present)
+                throw new InvalidOperationException("Saves would lose fields: " + type.FullName
+                    + " of this " + module.Assembly.Name.Name + " has no known GetFields call.");
             return changed;
         }
 
@@ -436,9 +482,7 @@ namespace OpenHood.Compat
 
         private static bool RedirectInheritedSavedFieldLookup(ModuleDefinition module)
         {
-            if (module.Assembly.Name.Name != "ScriptCore"
-                || (module.Mvid != new Guid("3af857ee-565f-4f38-9ede-12b34a086c39")
-                    && module.Mvid != new Guid("68bdb599-81c9-42aa-a5f2-20f2cf7ae4d2")))
+            if (module.Assembly.Name.Name != "ScriptCore")
                 return false;
             var persist = module.GetType("ScriptCore.Persist");
             if (persist == null)
@@ -449,7 +493,8 @@ namespace OpenHood.Compat
                 && method.Parameters[0].ParameterType.FullName == "System.Type"
                 && method.Parameters[1].ParameterType.MetadataType == MetadataType.String);
             if (lookup == null)
-                return false;
+                throw new InvalidOperationException("Saved fields would not be read: ScriptCore.Persist"
+                    + " of this ScriptCore has no known LookupField.");
 
             var returns = lookup.Body.Instructions.Where(instruction => instruction.OpCode == OpCodes.Ret).ToArray();
             var fallback = module.ImportReference(typeof(AssemblyRewriter).GetMethod("CompleteInheritedSavedFieldLookup"));
@@ -471,28 +516,24 @@ namespace OpenHood.Compat
             return returns.Length != 0;
         }
 
-        /// <summary>Recovers a unique private base field after the original saved field lookup fails.</summary>
+        /// <summary>
+        /// Finds the saved field nearest to the type, private base fields included, as the
+        /// original GetField does. Keeps the result of the game's own search otherwise.
+        /// </summary>
         public static System.Reflection.FieldInfo CompleteInheritedSavedFieldLookup(
             System.Reflection.FieldInfo field, Type owner, string name)
         {
-            if (field != null || owner == null || String.IsNullOrEmpty(name))
+            if (String.IsNullOrEmpty(name))
                 return field;
-            const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance
-                | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic
-                | System.Reflection.BindingFlags.DeclaredOnly;
-            System.Reflection.FieldInfo inherited = null;
-            for (var type = owner.BaseType; type != null; type = type.BaseType)
+            for (var type = owner; type != null; type = type.BaseType)
             {
-                var matches = type.GetMember(name, System.Reflection.MemberTypes.Field, flags);
-                if (matches.Length == 0)
-                    continue;
-                if (matches.Length != 1 || inherited != null)
-                    return null;
-                inherited = (System.Reflection.FieldInfo)matches[0];
-                if (!inherited.IsPrivate)
-                    return null;
+                var matches = type.GetMember(name, System.Reflection.MemberTypes.Field,
+                    System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public
+                    | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.DeclaredOnly);
+                if (matches.Length != 0)
+                    return (System.Reflection.FieldInfo)matches[0];
             }
-            return inherited;
+            return field;
         }
 
         /// <summary>Selects the installed reader's per-field path for a persisted field table.</summary>
@@ -578,6 +619,23 @@ namespace OpenHood.Compat
                 }
             }
             return changed;
+        }
+
+        // The save writer asks for a frame's method by handle alone. The original runtime answers for
+        // a method of a generic type, this one throws and would end the whole save.
+        private static bool RedirectMethodHandles(ModuleDefinition module)
+        {
+            if (module.Assembly.Name.Name != "ScriptCore")
+                return false;
+            var calls = module.GetTypes().SelectMany(type => type.Methods).Where(method => method.HasBody)
+                .SelectMany(method => method.Body.Instructions)
+                .Where(instruction => instruction.OpCode == OpCodes.Call && instruction.Operand is MethodReference
+                    && ((MethodReference)instruction.Operand).FullName == "System.Reflection.MethodBase "
+                        + "System.Reflection.MethodBase::GetMethodFromHandle(System.RuntimeMethodHandle)")
+                .ToArray();
+            foreach (var call in calls)
+                call.Operand = module.ImportReference(typeof(SavedTaskResume).GetMethod("MethodFromHandle"));
+            return calls.Length != 0;
         }
 
         private static bool IsLocalAddress(Instruction instruction, string type)

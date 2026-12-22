@@ -21,7 +21,8 @@ pub(crate) struct LotPortals {
     /// Level masks and the geometry register, independent of the portal layout.
     pub(crate) geometry: Option<super::geometry::LotGeometry>,
     /// Resolved portal references, component roots and transitions.
-    pub(crate) connectivity: LotConnectivity,
+    /// Shared by the copies of the tables: an edit of one lot copies them all.
+    pub(crate) connectivity: Arc<LotConnectivity>,
     /// `LotRouting+0x14`: index of the main entrance portal, `-1` for none.
     pub(crate) main_entrance: i32,
     /// `LotRouting+0xE0..+0x110`: lot-to-world rows.
@@ -91,7 +92,7 @@ impl Reader<'_> {
     }
 }
 
-/// Read a portal from section version 6 or later.
+/// Read a portal from section version 5 or later.
 fn portal(reader: &mut Reader, version: u32, id: u32) -> Option<PortalObject> {
     let owner = reader.u64()?;
     let number = reader.u32()?;
@@ -109,7 +110,12 @@ fn portal(reader: &mut Reader, version: u32, id: u32) -> Option<PortalObject> {
     reader.skip(8)?;
     let sides = [reader.u16()?, reader.u16()?];
     let flags = reader.u16()?;
-    let permissions = reader.u64()?;
+    let permissions = if version >= 6 {
+        reader.u64()?
+    } else {
+        reader.skip(4)?;
+        u64::MAX
+    };
     let waypoint = reader.u32()?;
     let waypoint_position = [reader.f32()?, reader.f32()?];
     let door = if version >= 10 {
@@ -117,7 +123,7 @@ fn portal(reader: &mut Reader, version: u32, id: u32) -> Option<PortalObject> {
     } else {
         None
     };
-    let count = reader.count()?;
+    let count = if version >= 6 { reader.count()? } else { 0 };
     if count > reader.bytes.len().saturating_sub(reader.at) / 56 {
         return None;
     }
@@ -246,7 +252,7 @@ impl LotPortals {
         let lot_area = if special { 5 } else { 4 };
         (reader.at == reader.bytes.len()).then_some(Self {
             geometry: super::geometry::LotGeometry::read(bytes),
-            connectivity: LotConnectivity {
+            connectivity: Arc::new(LotConnectivity {
                 lot_id,
                 internal_count,
                 edge_count,
@@ -262,11 +268,16 @@ impl LotPortals {
                 matrices,
                 shared_area: lot_area,
                 ..LotConnectivity::default()
-            },
+            }),
             main_entrance,
             local_to_world,
             lot_area,
         })
+    }
+
+    /// The connectivity of this copy alone.
+    pub(crate) fn connectivity_mut(&mut self) -> &mut LotConnectivity {
+        Arc::make_mut(&mut self.connectivity)
     }
 
     /// Front-door queries address the lot-wide list, independently of boundary exits.
@@ -336,11 +347,11 @@ fn read_portals(section: &[u8]) -> Option<Portals> {
         at: 0,
     };
     let version = reader.u32()?;
-    if !(6..=10).contains(&version) {
+    if !(5..=10).contains(&version) {
         return None;
     }
     let count = reader.count()?;
-    if count > section.len().saturating_sub(reader.at) / 98 {
+    if count > section.len().saturating_sub(reader.at) / 90 {
         return None;
     }
     let mut portals = HashMap::with_capacity(count);
@@ -523,19 +534,19 @@ mod tests {
         assert_eq!(lot.front_door(2), 0xBB);
         assert_eq!(lot.front_door(3), 0);
         for invalid in [-1, 2] {
-            lot.connectivity.front_doors[1] = invalid;
+            lot.connectivity_mut().front_doors[1] = invalid;
             assert_eq!(lot.front_door(1), 0);
             assert_eq!(lot.front_door(0), 0xBB);
         }
-        lot.connectivity.front_doors[0] = -1;
+        lot.connectivity_mut().front_doors[0] = -1;
         assert_eq!(lot.front_door(0), 0);
     }
 
     #[test]
     fn adjacent_rooms_use_both_ends_and_ignore_direction_cost_and_shared_exits() {
         let mut lot = LotPortals::read(&lot_location(10, 1, 1), true).unwrap();
-        lot.connectivity.resize_areas(23);
-        let area = &mut lot.connectivity.areas[17];
+        lot.connectivity_mut().resize_areas(23);
+        let area = &mut lot.connectivity_mut().areas[17];
         for (sides, flags) in [
             ([17, 22], 1),
             ([19, 17], 0),
@@ -590,6 +601,35 @@ mod tests {
             assert_eq!(world.portal(5, 2), None);
             assert!(lot.area_current(5));
         }
+    }
+
+    /// Such portals are open to every path and have no door and no variants.
+    #[test]
+    fn reads_the_portals_of_the_oldest_shipped_worlds() {
+        let mut section = Vec::new();
+        word(&mut section, 5);
+        word(&mut section, 2);
+        for (id, owner) in [(2, 0xAA), (1, 0xBB)] {
+            let mut record = Vec::new();
+            portal_record(&mut record, id, owner, [5, 3], 2);
+            // The permissions are one word, which the game skips.
+            record.splice(74..82, 7u32.to_le_bytes());
+            record.truncate(90);
+            section.extend(record);
+        }
+        let portals = read_portals(&section).unwrap();
+        let portal = &portals[&1];
+        assert_eq!((portal.owner, portal.cost, portal.tag), (0xBB, 2.5, 0xb828));
+        assert_eq!((portal.sides, portal.flags), ([5, 3], 2));
+        assert_eq!(portal.permissions, u64::MAX);
+        assert_eq!(portal.waypoint, 0x0081_4006);
+        assert_eq!(portal.waypoint_position, [8.5, 7.25]);
+        assert_eq!(portal.door, None);
+        assert!(portal.variants.is_empty());
+        section.pop();
+        assert!(read_portals(&section).is_none());
+        section[0] = 4;
+        assert!(read_portals(&section).is_none());
     }
 
     #[test]

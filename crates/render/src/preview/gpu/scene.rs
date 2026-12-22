@@ -32,8 +32,8 @@ mod sky;
 mod timing;
 pub use probe::SceneProbe;
 use resources::{
-    set_opacity, FadedCharacter, LightParameters, MaterialPipelines, Resources,
-    TerrainBloomPipelines, TerrainShadowView,
+    set_opacity, FadedModel, LightParameters, MaterialPipelines, Resources, TerrainBloomPipelines,
+    TerrainShadowView,
 };
 use timing::{FrameQueries, TimestampReadback};
 pub use timing::{PendingSceneTiming, SceneTimes};
@@ -57,9 +57,16 @@ pub struct SceneInstances<'a> {
 
 impl SceneInstances<'_> {
     /// Whether a batch is mixed with the scene behind it. Without atlas frames
-    /// for the billboards a fading batch stays solid.
+    /// for the billboards a fading tree stays solid.
     fn blends(&self, batch: &InstanceBatch<'_>) -> bool {
-        self.buffer.supports_billboards() && batch.opacity > 0. && batch.opacity < 1.
+        batch.opacity > 0.
+            && batch.opacity < 1.
+            && !batch.mesh.meteor_shadow
+            && (self.buffer.supports_billboards() || !self.is_billboard(batch))
+    }
+
+    fn is_billboard(&self, batch: &InstanceBatch<'_>) -> bool {
+        self.transforms[batch.instances.start as usize].uses_billboard_frames()
     }
 
     /// Whether a pass draws a batch solid. Shadow maps keep even a hidden one.
@@ -295,6 +302,16 @@ impl SceneRenderer {
     ) -> Result<PreparedTerrainShadow<'_>> {
         let guard = self.lock_terrain_shadow()?;
         let view = self.terrain_shadow_view(device, frame)?;
+        if self.no_render {
+            // Nothing will be drawn with it.
+            return Ok(PreparedTerrainShadow {
+                renderer: self,
+                frame,
+                view,
+                timing: None,
+                _guard: guard,
+            });
+        }
         prepare_batches(queue, scene)?;
         let queries = (timestamps && device.features().contains(Features::TIMESTAMP_QUERY))
             .then(|| FrameQueries::new(device, 1));
@@ -754,8 +771,8 @@ impl SceneRenderer {
         Ok(timing)
     }
 
-    /// Blends trees near the camera and fading characters over the solid scene,
-    /// from far to near. Both write depth, so they share one order.
+    /// Blends trees near the camera, fading characters and fading objects over
+    /// the solid scene, from far to near. All write depth, so they share one order.
     fn draw_faded(
         &self,
         preview: &PreviewRenderer,
@@ -769,15 +786,15 @@ impl SceneRenderer {
             let faded = Faded::Character(batch, fade.opacity);
             Some((eye.distance(fade.position), faded))
         });
-        let trees = scene.objects.iter().flat_map(|objects| {
+        let objects = scene.objects.iter().flat_map(|objects| {
             objects
                 .batches
                 .iter()
                 .filter(|batch| objects.blends(batch))
                 .map(move |batch| {
-                    let tree = &objects.transforms[batch.instances.start as usize];
-                    let faded = Faded::Tree(objects, batch);
-                    (eye.distance(tree.position()), faded)
+                    let object = &objects.transforms[batch.instances.start as usize];
+                    let faded = Faded::Object(objects, batch);
+                    (eye.distance(object.position()), faded)
                 })
         });
         let plants = plants.into_iter().flat_map(|plants| {
@@ -785,16 +802,28 @@ impl SceneRenderer {
                 .fading()
                 .map(move |(position, draw)| (eye.distance(position), Faded::Plant(plants, draw)))
         });
-        let mut faded: Vec<_> = characters.chain(trees).chain(plants).collect();
+        let mut faded: Vec<_> = characters.chain(objects).chain(plants).collect();
         if faded.is_empty() {
             return;
         }
         faded.sort_by(|(a, _), (b, _)| b.total_cmp(a));
         pass.set_bind_group(0, &preview.view, &[]);
         pass.set_bind_group(2, lighting, &[]);
+        // Only the nearest surface of a mesh, found by the first draw.
+        let nearest = |pass: &mut RenderPass<'_>,
+                       mesh: &GpuMesh,
+                       parts: Option<&[usize]>,
+                       instances: &std::ops::Range<u32>| {
+            let FadedModel { depth, front, back } = &self.resources.faded_model;
+            for pipeline in [depth, front, back] {
+                pass.set_pipeline(pipeline);
+                let instances = InstanceDraw::Batched(instances.clone());
+                preview.draw_solid(pass, mesh, parts, instances, bloom, None);
+            }
+        };
         for ((_, faded), mark) in faded.into_iter().zip((1..=0xff).cycle()) {
             match faded {
-                Faded::Tree(objects, batch) => {
+                Faded::Object(objects, batch) if objects.is_billboard(batch) => {
                     pass.set_vertex_buffer(1, objects.buffer.buffer.slice(..));
                     objects
                         .buffer
@@ -806,16 +835,17 @@ impl SceneRenderer {
                 Faded::Plant(plants, draw) => {
                     plants.draw_fading(pass, &self.resources.plants, draw);
                 }
+                Faded::Object(objects, batch) => {
+                    pass.set_vertex_buffer(1, objects.buffer.buffer.slice(..));
+                    pass.set_stencil_reference(mark);
+                    set_opacity(pass, batch.opacity);
+                    nearest(pass, batch.mesh, None, &batch.instances);
+                }
                 Faded::Character(batch, opacity) => {
                     pass.set_vertex_buffer(1, preview.surface_instance(batch.mesh).slice(..));
-                    set_opacity(pass, opacity);
                     pass.set_stencil_reference(mark);
-                    let FadedCharacter { depth, front, back } = &self.resources.faded_character;
-                    for pipeline in [depth, front, back] {
-                        pass.set_pipeline(pipeline);
-                        let instances = InstanceDraw::Batched(0..1);
-                        preview.draw_solid(pass, batch.mesh, batch.parts, instances, bloom, None);
-                    }
+                    set_opacity(pass, opacity);
+                    nearest(pass, batch.mesh, batch.parts, &(0..1));
                 }
             }
         }
@@ -957,7 +987,7 @@ fn scene_pass<'a>(
 }
 
 enum Faded<'a> {
-    Tree(&'a SceneInstances<'a>, &'a InstanceBatch<'a>),
+    Object(&'a SceneInstances<'a>, &'a InstanceBatch<'a>),
     Plant(&'a PlantInstances<'a>, &'a PlantDraw<'a>),
     Character(&'a StaticBatch<'a>, f32),
 }
