@@ -296,7 +296,6 @@ pub(crate) unsafe fn generic(
     let Some(Product { key, object }) = products.live.get(&handle).cloned() else {
         return ptr::null_mut();
     };
-    let flags = object.routing();
     match operation {
         0 if !instance.is_null() && !group.is_null() && !type_id.is_null() => unsafe {
             instance.cast::<u64>().write_unaligned(key.instance);
@@ -330,24 +329,7 @@ pub(crate) unsafe fn generic(
         }
         PRICE if !value.is_null() => {
             drop(products);
-            let scales = crate::user_tools::price_scales();
-            let price = if matches!(
-                key.type_id,
-                objd::build::WATER | objd::build::SCULPT | objd::build::PAINT
-            ) {
-                scales.map_or(object.price, |s| object.price * s.build)
-            } else {
-                charged_price(
-                    object.price,
-                    if key.type_id == types::OBJD {
-                        flags.build_categories
-                    } else {
-                        1
-                    },
-                    object.function_categories,
-                    scales,
-                )
-            };
+            let price = shown_price(key, &object);
             unsafe { value.cast::<f32>().write_unaligned(price) };
         }
         6 if !value.is_null() => unsafe {
@@ -420,6 +402,28 @@ fn object_word(operation: u32, flags: objd::Routing) -> Option<u32> {
         IS_GIFTABLE => (flags.secondary_flags >> 7) & 1,
         _ => return None,
     })
+}
+
+/// The price that the catalog shows and the tools charge.
+fn shown_price(key: Tgi, object: &objd::Object) -> f32 {
+    let scales = crate::user_tools::price_scales();
+    if matches!(
+        key.type_id,
+        objd::build::WATER | objd::build::SCULPT | objd::build::PAINT
+    ) {
+        return scales.map_or(object.price, |s| object.price * s.build);
+    }
+    let build = if key.type_id == types::OBJD {
+        object.routing().build_categories
+    } else {
+        1
+    };
+    charged_price(object.price, build, object.function_categories, scales)
+}
+
+pub(crate) fn object_price(key: Tgi) -> Option<f32> {
+    let product = resolve(key).ok().flatten()?;
+    Some(shown_price(product.key, &product.object))
 }
 
 /// For an object, any low build bit wins over the buy categories. The
