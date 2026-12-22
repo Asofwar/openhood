@@ -1,4 +1,5 @@
 use std::{
+    cmp::Reverse,
     fs, io,
     path::{Component, Path, PathBuf},
 };
@@ -6,7 +7,7 @@ use std::{
 use anyhow::{ensure, Context, Result};
 use glob::{MatchOptions, Pattern};
 
-use crate::{find_packages, Source};
+use crate::{find_packages, mount_order, Source};
 
 const MATCH_OPTIONS: MatchOptions = MatchOptions {
     case_sensitive: false,
@@ -86,29 +87,12 @@ impl GameInstall {
         if let Some(path) = user_presets(&root)? {
             self.add_file(path, USER_PRESETS, 0);
         }
-        for (name, priority) in [
-            ("DCCache", 500),
-            ("InstalledWorlds", 500),
-            ("Library", 500),
-            ("Collections", 500),
-        ] {
-            let path = root.join(name);
-            if path.is_dir() {
-                for file in find_packages(&path)? {
-                    self.add_file(file, name, priority);
-                }
-            }
-        }
         let mods = root.join("Mods");
         if mods.is_dir() {
             if let Some(rules) = read_rules(&mods, &mods.join("Resource.cfg"))? {
-                for file in find_packages(&mods)? {
-                    if let Some(priority) = matching_priority(&mods, &file, &rules) {
-                        self.add_file(file, "Mods", priority);
-                    }
-                }
+                self.add_matching(&mods, find_packages(&mods)?, &rules, "Mods");
             } else {
-                for (folder, priority) in [("Packages", 500), ("DCCache", 500), ("Overrides", 1000)]
+                for (folder, priority) in [("DCCache", 500), ("Packages", 500), ("Overrides", 1000)]
                 {
                     let path = mods.join(folder);
                     if path.is_dir() {
@@ -116,6 +100,17 @@ impl GameInstall {
                             self.add_file(file, "Mods", priority);
                         }
                     }
+                }
+            }
+        }
+        // The game does not mount these as packages of one list, so that its
+        // rule for equal priorities says nothing about them. Of two files the
+        // last one wins, and the mods win over all.
+        for name in ["Collections", "Library", "InstalledWorlds", "DCCache"] {
+            let path = root.join(name);
+            if path.is_dir() {
+                for file in find_packages(&path)?.into_iter().rev() {
+                    self.add_file(file, name, 500);
                 }
             }
         }
@@ -141,11 +136,12 @@ impl GameInstall {
                 files.extend(find_packages(&path)?);
             }
         }
-        files.sort_unstable();
         let deltas = root.join(DELTA_PACKAGES);
         files.retain(|path| !path.starts_with(&deltas));
-        for path in files {
-            let priority = matching_priority(root, &path, &rules).unwrap_or_else(|| {
+        let mut unmatched = self.add_matching(root, files, &rules, label);
+        unmatched.sort_by_cached_key(|path| mount_order(path));
+        for path in unmatched {
+            let priority = {
                 let name = path
                     .file_name()
                     .unwrap_or_default()
@@ -160,7 +156,7 @@ impl GameInstall {
                 } else {
                     fallback
                 }
-            });
+            };
             self.add_file(path, label, priority);
         }
         Ok(())
@@ -177,16 +173,34 @@ impl GameInstall {
                 continue;
             }
             let rules = read_delta_rules(&config)?;
-            let mut files = find_packages(&directory)?;
-            files.sort_unstable();
-            for path in files {
-                if let Some(priority) = matching_priority(&directory, &path, &rules) {
-                    self.add_file(path, label, priority);
-                }
-            }
+            self.add_matching(&directory, find_packages(&directory)?, &rules, label);
             break;
         }
         Ok(())
+    }
+
+    /// Mounts the files that the rules name, in the order in which the rules
+    /// meet them, and returns the others.
+    fn add_matching(
+        &mut self,
+        scope: &Path,
+        files: Vec<PathBuf>,
+        rules: &[Rule],
+        label: &str,
+    ) -> Vec<PathBuf> {
+        let mut matched = Vec::new();
+        let mut unmatched = Vec::new();
+        for path in files {
+            match matching_rule(scope, &path, rules) {
+                Some((priority, Reverse(rule))) => matched.push((rule, path, priority)),
+                None => unmatched.push(path),
+            }
+        }
+        matched.sort_by_cached_key(|(rule, path, _)| (*rule, mount_order(path)));
+        for (_, path, priority) in matched {
+            self.add_file(path, label, priority);
+        }
+        unmatched
     }
 
     fn add_file(&mut self, path: PathBuf, label: &str, priority: i32) {
@@ -365,12 +379,15 @@ fn within_scope(directory: &Path, pattern: &str) -> Option<String> {
     Some(parts.join("/"))
 }
 
-fn matching_priority(scope: &Path, path: &Path, rules: &[Rule]) -> Option<i32> {
+/// The highest priority among the rules that name the file, and the first of
+/// the rules that give it.
+fn matching_rule(scope: &Path, path: &Path, rules: &[Rule]) -> Option<(i32, Reverse<usize>)> {
     let relative = path.strip_prefix(scope).ok()?;
     let path = relative.to_string_lossy().replace('\\', "/");
     rules
         .iter()
-        .filter(|rule| rule.pattern.matches_with(&path, MATCH_OPTIONS))
-        .map(|rule| rule.priority)
+        .enumerate()
+        .filter(|(_, rule)| rule.pattern.matches_with(&path, MATCH_OPTIONS))
+        .map(|(index, rule)| (rule.priority, Reverse(index)))
         .max()
 }

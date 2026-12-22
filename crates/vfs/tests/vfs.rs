@@ -328,6 +328,47 @@ fn an_unknown_line_of_a_patch_config_mounts_nothing_and_stops_nothing() {
 }
 
 #[test]
+fn among_equal_priorities_the_package_mounted_first_wins() {
+    let temp = tempfile::tempdir().unwrap();
+    let packages = temp.path().join("GameData/Shared/Packages");
+    // By name without regard to case, as the directory lists them.
+    for (name, bytes) in [
+        ("FullBuild0", b"0"),
+        ("Fullbuild1", b"1"),
+        ("FullBuild2", b"2"),
+    ] {
+        package(
+            &packages.join(name).with_extension("package"),
+            &[(KEY, bytes, false)],
+        );
+    }
+    fs::write(
+        temp.path().join("GameData/Shared/Resource.cfg"),
+        "Priority 1\nPackedFile Packages/FullBuild*.package\n",
+    )
+    .unwrap();
+    let top = |vfs: &Vfs| vfs.read(&vfs.get(&KEY).unwrap()).unwrap().into_owned();
+    assert_eq!(top(&mounted(temp.path(), &temp.path().join("index"))), b"0");
+
+    // A mod: the earlier line first, whatever the names. Mods lie above the
+    // store content of the same priority.
+    let user = temp.path().join("user");
+    for (path, bytes) in [
+        ("Mods/Packages/z.package", b"z"),
+        ("Mods/Packages/a/a.package", b"a"),
+        ("DCCache/dcdb0.dbc", b"d"),
+    ] {
+        package(&user.join(path), &[(KEY, bytes, false)]);
+    }
+    let config = "Priority 500\nPackedFile Packages/*.package\nPackedFile Packages/*/*.package\n";
+    fs::write(user.join("Mods/Resource.cfg"), config).unwrap();
+    let install = GameInstall::discover(temp.path()).unwrap();
+    let install = install.with_user_content(&user).unwrap();
+    let vfs = Vfs::with_cache(install.sources().to_vec(), &temp.path().join("user-index"));
+    assert_eq!(top(&vfs.unwrap()), b"z");
+}
+
+#[test]
 fn mounts_only_the_named_profile_preset_package_at_priority_zero() {
     let temp = tempfile::tempdir().unwrap();
     let game = temp.path().join("game");
