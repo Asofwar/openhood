@@ -10,8 +10,11 @@ use crate::{
 };
 use oh_dbpf::{Package, Tgi};
 use std::{
+    collections::BTreeSet,
     ffi::c_void,
+    io::Write,
     sync::{mpsc, Arc},
+    time::Instant,
 };
 
 const HOUSEHOLD: u32 = 0x0b3a_415e;
@@ -113,6 +116,9 @@ impl View {
 fn queue(owner: Arc<Package>, views: Vec<View>, send: mpsc::Sender<bool>, wait: bool) {
     let requests: Vec<_> = views.iter().map(|v| v.request).collect();
     let finish = move |scenes: Vec<Scene>| {
+        let start = Instant::now();
+        let asked = views.len();
+        let mut drawn = 0;
         let mut complete = views.len() == scenes.len();
         let mut previous = None;
         let mut iter = views.into_iter().peekable();
@@ -120,9 +126,16 @@ fn queue(owner: Arc<Package>, views: Vec<View>, send: mpsc::Sender<bool>, wait: 
             let Some(view) = iter.next() else { break };
             let current = Some(view.request.template);
             let next = iter.peek().map(|v| v.request.template);
-            complete &= view.draw(&owner, &scene, current != previous, current != next);
+            let ready = view.draw(&owner, &scene, current != previous, current != next);
+            drawn += usize::from(ready);
+            complete &= ready;
             previous = current;
         }
+        let _ = writeln!(
+            std::io::stdout().lock(),
+            "BOOT_STAGE\tDrew {drawn} of {asked} lot and household pictures in {} ms",
+            start.elapsed().as_millis()
+        );
         let _ = send.send(complete);
     };
     if wait {
@@ -179,14 +192,19 @@ pub(crate) fn lots(id: u64, cache: u64, mask: u32, group: Option<u32>, callback:
     });
 }
 
-fn missing(ids: Vec<u64>, present: impl Fn(Tgi) -> bool) -> impl Iterator<Item = Tgi> {
+/// An edited lot keeps its old picture until the new one is drawn.
+fn outdated(
+    ids: Vec<u64>,
+    edited: BTreeSet<u64>,
+    present: impl Fn(Tgi) -> bool,
+) -> impl Iterator<Item = Tgi> {
     ids.into_iter().filter_map(move |instance| {
         let key = Tgi {
             type_id: FIRST_LOT + LARGE,
             group: 0,
             instance,
         };
-        (!present(key)).then_some(Tgi {
+        (edited.contains(&instance) || !present(key)).then_some(Tgi {
             type_id: LOT,
             ..key
         })
@@ -201,7 +219,7 @@ pub(crate) fn dirty(callback: *mut c_void) {
             let owner = scope::active_package().ok()??;
             let ids = saved_native_reader::thumbnail_lots()?;
             windows::process_thumbnails();
-            let views: Vec<_> = missing(ids, windows::image_exists)
+            let views: Vec<_> = outdated(ids, scope::lots_to_redraw(), windows::image_exists)
                 .map(|source| View::new(&owner, source, source.instance, 1 << LARGE, false))
                 .collect::<Option<_>>()?;
             if views.is_empty() {
@@ -219,19 +237,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dirty_lots_only_request_missing_large_exteriors() {
-        let views: Vec<_> = missing(vec![8, 13, 21], |k| {
+    fn dirty_lots_only_request_missing_or_edited_large_exteriors() {
+        let views: Vec<_> = outdated(vec![8, 13, 21], BTreeSet::from([21, 34]), |k| {
             assert_eq!((k.type_id, k.group), (0xd84e_7fc6, 0));
             k.instance != 13
         })
         .collect();
         assert_eq!(
             views,
-            [Tgi {
+            [13, 21].map(|instance| Tgi {
                 type_id: LOT,
                 group: 0,
-                instance: 13
-            }]
+                instance
+            })
         );
         let request = description(views[0], LARGE);
         assert_eq!((request.template, request.kind, request.size), (13, 4, 2));

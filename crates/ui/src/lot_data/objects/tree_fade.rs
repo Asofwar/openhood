@@ -5,11 +5,10 @@ use std::{io::ErrorKind, path::Path, time::Duration};
 use anyhow::{Context, Result};
 use glam::Vec3;
 use oh_formats::speedtree::PlantType;
+use oh_render::preview::SOLID;
 
 /// Opacity below this counts as hidden.
 const HIDDEN: f32 = 0.005;
-/// Opacity from here on counts as full.
-const OPAQUE: f32 = 0.999;
 /// A tree on its way to this opacity or below lets clicks through.
 const UNCLICKABLE: f32 = 0.3;
 
@@ -134,7 +133,7 @@ impl TreeFading {
 
     /// Moves the drawn opacity towards the one for the current distance.
     pub(super) fn step(&self, opacity: f32, by_distance: f32, elapsed: Duration) -> Step {
-        let target = if by_distance >= OPAQUE {
+        let target = if by_distance >= SOLID {
             1.
         } else if by_distance < self.threshold {
             0.
@@ -143,7 +142,7 @@ impl TreeFading {
         };
         let opacity = opacity.min(by_distance);
         let change = elapsed.as_secs_f32() / self.time;
-        let arrives = by_distance < HIDDEN || (target - opacity).abs() <= change.max(1. - OPAQUE);
+        let arrives = by_distance < HIDDEN || (target - opacity).abs() <= change.max(1. - SOLID);
         Step {
             opacity: if arrives {
                 target
