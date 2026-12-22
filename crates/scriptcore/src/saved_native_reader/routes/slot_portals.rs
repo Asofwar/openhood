@@ -523,7 +523,7 @@ mod tests {
     #[test]
     #[ignore = "requires the installed game"]
     fn the_installed_name_table_names_every_helper() {
-        extern "system" fn no_xml(_: *const u8, _: usize) -> *mut std::ffi::c_void {
+        extern "system" fn no_xml(_: *const u8, _: usize, _: *const u16) -> *mut std::ffi::c_void {
             std::ptr::null_mut()
         }
         crate::resources::oh_xml_enable(Some(no_xml));
