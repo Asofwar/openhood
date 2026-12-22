@@ -1,10 +1,16 @@
 //! Exercise an installed movement table without mounting a player profile.
 
 use super::*;
-use crate::saved_native_reader::route_animation::locomotion::{name_hash, HUMAN};
-use oh_formats::clip;
+use crate::saved_native_reader::route_animation::locomotion::{name_hash, Profile, HUMAN};
+use crate::sim_frame::pose::{self, sample_pose};
+use glam::{Quat, Vec3};
+use oh_anim::Skeleton;
+use oh_formats::{clip, types};
 use oh_vfs::{GameInstall, Vfs};
-use std::cell::OnceCell;
+use std::{
+    cell::OnceCell,
+    f32::consts::{FRAC_PI_2, PI},
+};
 
 thread_local! {
     static INSTALL:OnceCell<(Vfs,tempfile::TempDir)>=const {OnceCell::new()};
@@ -38,6 +44,208 @@ fn installed() -> anyhow::Result<Arc<Table>> {
     let table = Arc::new(Table::load(&vfs, products).unwrap());
     INSTALL.with(|cell| assert!(cell.set((vfs, temp)).is_ok()));
     Ok(table)
+}
+
+/// How far the steadier foot glides over the floor while a track plays, and
+/// where both feet are in each frame, seen from the actor.
+fn feet(
+    track: &Track,
+    skeleton: &Skeleton,
+    unmirrored: bool,
+) -> anyhow::Result<(f32, Vec<[Vec3; 2]>)> {
+    use anyhow::Context;
+    let slots = ["b__L_Foot__", "b__R_Foot__"].map(|name| {
+        let slot = skeleton
+            .joints()
+            .iter()
+            .position(|joint| joint.name == name);
+        slot.context("missing foot").unwrap()
+    });
+    let (mut glide, mut frames, mut before) = (0., Vec::new(), None);
+    for step in 0..=60u8 {
+        let seconds = track.duration() * f32::from(step) / 60.;
+        let mut samples = Vec::new();
+        let delta = track.frame(0., seconds, &mut samples).unwrap();
+        if unmirrored {
+            samples.iter_mut().for_each(|sample| sample.mirror = 0);
+        }
+        let pose = sample_pose(skeleton, &samples, &[], read)?;
+        let local = slots.map(|slot| pose.world()[slot].w_axis.truncate());
+        let body = |foot| Quat::from_array(delta.rotation) * foot + Vec3::from(delta.position);
+        let world = local.map(body);
+        if let Some(before) = before.replace(world) {
+            let moved = |foot: usize| (world[foot] - before[foot]).with_y(0.).length();
+            glide += moved(0).min(moved(1));
+        }
+        frames.push(local);
+    }
+    Ok((glide, frames))
+}
+
+fn read(key: Tgi) -> anyhow::Result<std::borrow::Cow<'static, [u8]>> {
+    use anyhow::Context;
+    INSTALL.with(|files| {
+        let vfs = &files.get().context("no installation")?.0;
+        let entry = vfs.get(&key).with_context(|| format!("missing {key}"))?;
+        Ok(vfs.read(&entry)?.into_owned().into())
+    })
+}
+
+fn skeleton(name: &str) -> anyhow::Result<Skeleton> {
+    let instance = name.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        hash.wrapping_mul(0x0100_0000_01b3) ^ u64::from(byte.to_ascii_lowercase())
+    });
+    let key = Tgi {
+        type_id: types::RIG,
+        group: 0,
+        instance,
+    };
+    pose::load_skeleton(key, read)
+}
+
+/// The only mirrored clips of an animal, whose skeleton has its sides on another
+/// axis. The rig keeps the small shifts of the clavicles and thigh sockets on
+/// their own side, so the image is a few centimetres off there.
+#[test]
+#[ignore = "requires installed game packages in OPENHOOD_GAME_DIR"]
+fn installed_dog_leaves_the_stairs_to_the_left_as_the_image_of_the_right() -> anyhow::Result<()> {
+    use anyhow::Context;
+    let table = installed()?;
+    let skeleton = skeleton("adRig")?;
+    let pairs: Vec<_> = skeleton
+        .joints()
+        .iter()
+        .enumerate()
+        .filter(|(_, joint)| joint.name.contains("_L_"))
+        .filter_map(|(left, joint)| {
+            let name = joint.name.replace("_L_", "_R_");
+            let right = skeleton
+                .joints()
+                .iter()
+                .position(|joint| joint.name == name)?;
+            Some((left, right))
+        })
+        .collect();
+    assert!(pairs.len() > 40);
+    let spec = [name_hash("WalkStairs"), 32, 4096, 0x400];
+    let row = table.stairs(spec, 2).context("no left exit")?;
+    for phase in [Phase::StopLeft, Phase::StopRight] {
+        let track = row.track_from(&table, phase, measure, load).unwrap();
+        let mut worst = [0_f32; 2];
+        for step in 0..=20u8 {
+            let mut samples = Vec::new();
+            let seconds = track.duration() * f32::from(step) / 20.;
+            track.frame(0., seconds, &mut samples).unwrap();
+            let plain = sample_pose(&skeleton, &samples, &[], read)?;
+            samples.iter_mut().for_each(|sample| sample.mirror ^= 1);
+            let mirrored = sample_pose(&skeleton, &samples, &[], read)?;
+            for &(left, right) in &pairs {
+                let place =
+                    |pose: &oh_anim::Pose, joint: usize| pose.world()[joint].w_axis.truncate();
+                let image = place(&plain, right) * Vec3::new(-1., 1., 1.);
+                for (worst, pose) in worst.iter_mut().zip([&mirrored, &plain]) {
+                    *worst = worst.max(place(pose, left).distance(image));
+                }
+            }
+        }
+        println!(
+            "{phase:?}: off by {:.3}, unmirrored {:.3}",
+            worst[0], worst[1]
+        );
+        assert!(worst[0] < 0.05 && worst[1] > 0.2, "{phase:?} {worst:?}");
+    }
+    Ok(())
+}
+
+/// A body at rest is its own image, but only on the axis of its species.
+#[test]
+#[ignore = "requires installed game packages in OPENHOOD_GAME_DIR"]
+fn installed_sims_at_rest_are_their_own_mirror_images() -> anyhow::Result<()> {
+    installed()?;
+    for (name, animal) in [
+        ("auRig", false),
+        ("cuRig", false),
+        ("puRig", false),
+        ("adRig", true),
+        ("alRig", true),
+        ("acRig", true),
+        ("ahRig", true),
+        ("cdRig", true),
+        ("ccRig", true),
+        ("chRig", true),
+        ("abRig", true),
+    ] {
+        let mut skeleton = skeleton(name)?;
+        let rest: Vec<_> = skeleton.joints().iter().map(|joint| joint.rest).collect();
+        let off = |skeleton: &Skeleton| -> anyhow::Result<f32> {
+            let mut image = rest.clone();
+            skeleton.mirror(&mut image)?;
+            let [before, after] = [skeleton.evaluate(&rest)?, skeleton.evaluate(&image)?];
+            let joints = skeleton.joints().iter().enumerate();
+            // The rest are service points without a body part.
+            let body = joints.filter(|(_, joint)| joint.name.starts_with("b__"));
+            Ok(body.fold(0., |worst, (index, _)| {
+                let [a, b] = [&before, &after].map(|pose| pose.world()[index].w_axis);
+                a.distance(b).max(worst)
+            }))
+        };
+        let right = off(&skeleton)?;
+        skeleton.set_animal(!animal);
+        let wrong = off(&skeleton)?;
+        println!("{name}: off by {right:.4}, on the other axis {wrong:.4}");
+        assert!(right < 0.1 && wrong > 2. * right, "{name}: {right} {wrong}");
+    }
+    Ok(())
+}
+
+/// The game stores a turn in place to one side only.
+#[test]
+#[ignore = "requires installed game packages in OPENHOOD_GAME_DIR"]
+fn installed_turns_to_both_sides_are_mirror_images() -> anyhow::Result<()> {
+    let table = installed()?;
+    for (rig, age) in [("auRig", 32), ("auRig", 8), ("cuRig", 4), ("puRig", 2)] {
+        let skeleton = skeleton(rig)?;
+        let profile = Profile::requested([0, age, 4096, HUMAN]);
+        let row = table.choose(name_hash("Walk"), profile).unwrap();
+        let cycle = &table.cycles[row.phases[&Phase::Turn]];
+        for angle in [FRAC_PI_2, PI - 0.01] {
+            let turn = |angle| {
+                cycle
+                    .track(measure, load, [0., 0., angle])
+                    .unwrap()
+                    .unwrap()
+            };
+            let mut mirrored = [Vec::new(), Vec::new()];
+            let tracks = [turn(angle), turn(-angle)];
+            let mut glides = Vec::new();
+            let mut frames = Vec::new();
+            for (track, mirrored) in tracks.iter().zip(&mut mirrored) {
+                track.mirrors(mirrored);
+                for unmirrored in [false, true] {
+                    let (glide, seen) = feet(track, &skeleton, unmirrored)?;
+                    glides.push(glide);
+                    frames.push(seen);
+                }
+            }
+            println!("{rig} {age} {angle:.2} {mirrored:?} glide {glides:.3?}");
+            assert_ne!(mirrored[0], mirrored[1], "{rig} {age}");
+            // Played as stored, one side slides over the floor.
+            assert!((glides[0] - glides[2]).abs() < 0.005, "{glides:?}");
+            assert!(glides[1].max(glides[3]) > 0.1, "{glides:?}");
+            for ([left, right], [other_left, other_right]) in frames[0].iter().zip(&frames[2]) {
+                let flip = Vec3::new(-1., 1., 1.);
+                assert!(
+                    left.abs_diff_eq(*other_right * flip, 5e-3),
+                    "{left} {other_right}"
+                );
+                assert!(
+                    right.abs_diff_eq(*other_left * flip, 5e-3),
+                    "{right} {other_left}"
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 #[test]

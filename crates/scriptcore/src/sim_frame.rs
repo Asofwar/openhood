@@ -98,6 +98,8 @@ pub struct SimSampleV1 {
     pub mask: SimKeyV1,
     pub seconds: f32,
     pub weight: f32,
+    /// Nonzero to exchange the left and right sides of the sampled pose.
+    pub mirror: u32,
 }
 
 impl From<oh_formats::lot::AnimationSample> for SimSampleV1 {
@@ -109,6 +111,7 @@ impl From<oh_formats::lot::AnimationSample> for SimSampleV1 {
             mask: sample.mask.map(Into::into).unwrap_or_default(),
             seconds: sample.seconds,
             weight: sample.weight,
+            mirror: 0,
         }
     }
 }
@@ -198,7 +201,7 @@ pub type SimSinkV2 = extern "system" fn(*mut c_void, *const SimActorV2);
 /// Returns the number of visited placements or a negative value on error.
 pub type VisitSimFrameV2 =
     extern "system" fn(u64, Option<NeedSimModelV1>, Option<SimSinkV2>, *mut c_void) -> i32;
-pub const SYMBOL_V2: &[u8] = b"oh_saved_visit_sim_frame_v2\0";
+pub const SYMBOL_V2: &[u8] = b"oh_saved_visit_sim_pose_v2\0";
 
 /// Final parent-local XYZW rotation after CLIP and BOND.
 /// The index is the zero-based joint slot in RIG file order.
@@ -220,7 +223,7 @@ pub struct SimActorV3 {
 pub type SimSinkV3 = extern "system" fn(*mut c_void, *const SimActorV3);
 pub type VisitSimFrameV3 =
     extern "system" fn(u64, Option<NeedSimModelV1>, Option<SimSinkV3>, *mut c_void) -> i32;
-pub const SYMBOL_V3: &[u8] = b"oh_saved_visit_sim_frame_v3\0";
+pub const SYMBOL_V3: &[u8] = b"oh_saved_visit_sim_pose_v3\0";
 
 /// Final parent-local XYZ position after CLIP and BOND, in RIG file order.
 /// This replaces the sampled translation rather than adding a displacement.
@@ -244,12 +247,15 @@ pub type SimSinkV4 = extern "system" fn(*mut c_void, *const SimActorV4);
 /// Returns the placement count or a negative value on error.
 pub type VisitSimFrameV4 =
     extern "system" fn(u64, Option<NeedSimModelV1>, Option<SimSinkV4>, *mut c_void) -> i32;
-pub const SYMBOL_V4: &[u8] = b"oh_saved_visit_sim_frame_v4\0";
+pub const SYMBOL_V4: &[u8] = b"oh_saved_visit_sim_pose_v4\0";
 
 #[cfg(target_pointer_width = "64")]
 #[test]
 fn actor_records_extend_the_previous_abi_without_reordering_it() {
     use std::mem::offset_of;
+    // A change here needs new names for every visitor that lends samples.
+    assert_eq!(size_of::<SimSampleV1>(), 48);
+    assert_eq!(offset_of!(SimSampleV1, mirror), 40);
     assert_eq!(size_of::<SimActorV2>(), 96);
     assert_eq!(offset_of!(SimActorV3, base), 0);
     assert_eq!(offset_of!(SimActorV3, rotations), 96);
@@ -291,7 +297,7 @@ pub type UiSimSinkV1 = extern "system" fn(*mut c_void, *const SimActorV2, *const
 /// Returns the actor count or a negative value on failure.
 pub type VisitUiSimFrameV1 =
     extern "system" fn(Option<NeedSimModelV1>, Option<UiSimSinkV1>, *mut c_void) -> i32;
-pub const UI_SIM_SYMBOL_V1: &[u8] = b"oh_visit_ui_sim_frame_v1\0";
+pub const UI_SIM_SYMBOL_V1: &[u8] = b"oh_visit_ui_sim_pose_v1\0";
 
 /// Interaction-menu head, with the material mask and procedural gaze.
 pub const UI_FRAME_MENU: u32 = 1;
@@ -337,7 +343,7 @@ pub type UiSimSinkV2 = extern "system" fn(*mut c_void, *const SimActorV2, *const
 /// Like V1, including unmasked head, full-model and explicit-bounds views.
 pub type VisitUiSimFrameV2 =
     extern "system" fn(Option<NeedSimModelV1>, Option<UiSimSinkV2>, *mut c_void) -> i32;
-pub const UI_SIM_SYMBOL_V2: &[u8] = b"oh_visit_ui_sim_frame_v2\0";
+pub const UI_SIM_SYMBOL_V2: &[u8] = b"oh_visit_ui_sim_pose_v2\0";
 
 pub type ReadLightRigV1 = extern "system" fn(u64) -> u32;
 pub const LIGHT_RIG_SYMBOL_V1: &[u8] = b"oh_object_light_rig_v1\0";

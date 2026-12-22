@@ -195,7 +195,7 @@ fn visit_heads(
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]
 #[no_mangle]
-pub extern "system" fn oh_visit_ui_sim_frame_v1(
+pub extern "system" fn oh_visit_ui_sim_pose_v1(
     need: Option<NeedSimModelV1>,
     sink: Option<UiSimSinkV1>,
     context: *mut c_void,
@@ -208,7 +208,7 @@ pub extern "system" fn oh_visit_ui_sim_frame_v1(
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]
 #[no_mangle]
-pub extern "system" fn oh_visit_ui_sim_frame_v2(
+pub extern "system" fn oh_visit_ui_sim_pose_v2(
     need: Option<NeedSimModelV1>,
     sink: Option<UiSimSinkV2>,
     context: *mut c_void,
@@ -232,7 +232,7 @@ fn visit_private(need: Option<NeedSimModelV1>, sink: PrivateSink, context: *mut 
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]
 #[no_mangle]
-pub extern "system" fn oh_saved_visit_sim_frame_v2(
+pub extern "system" fn oh_saved_visit_sim_pose_v2(
     lot: u64,
     need: Option<NeedSimModelV1>,
     sink: Option<SimSinkV2>,
@@ -245,7 +245,7 @@ pub extern "system" fn oh_saved_visit_sim_frame_v2(
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]
 #[no_mangle]
-pub extern "system" fn oh_saved_visit_sim_frame_v3(
+pub extern "system" fn oh_saved_visit_sim_pose_v3(
     lot: u64,
     need: Option<NeedSimModelV1>,
     sink: Option<SimSinkV3>,
@@ -258,7 +258,7 @@ pub extern "system" fn oh_saved_visit_sim_frame_v3(
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]
 #[no_mangle]
-pub extern "system" fn oh_saved_visit_sim_frame_v4(
+pub extern "system" fn oh_saved_visit_sim_pose_v4(
     lot: u64,
     need: Option<NeedSimModelV1>,
     sink: Option<SimSinkV4>,

@@ -17,7 +17,7 @@ pub(super) struct Definition {
 }
 
 impl Table {
-    fn stairs(&self, spec: [u32; 4], direction: i32) -> Option<Definition> {
+    pub(super) fn stairs(&self, spec: [u32; 4], direction: i32) -> Option<Definition> {
         let requested = Profile::requested(spec);
         let best = |style| {
             self.stairs
@@ -46,7 +46,7 @@ impl Definition {
         self.track_from(table()?, phase, clip_speed::motion, clip_speed::root)
     }
 
-    fn track_from(
+    pub(super) fn track_from(
         &self,
         table: &Table,
         phase: Phase,
@@ -259,8 +259,12 @@ impl StairMotion {
             self.clock = (self.clock + dt).min(duration);
             samples.clear();
             self.track.frame(0., self.clock, samples)?;
+            // A side exit reuses the last clip of the other side.
+            let mirror = matches!(self.phase, Phase::StopLeft | Phase::StopRight)
+                && self.definition.flags[2];
             for sample in samples.iter_mut() {
                 sample.priority = 10_000;
+                sample.mirror ^= u32::from(mirror);
             }
             // The clip carries the body along the flight by itself. The Sim
             // stays where the clip began and moves by its length at the end,
@@ -394,6 +398,45 @@ mod tests {
             let near = seen.iter().zip(wanted).all(|(a, b)| (a - b).abs() < 1e-5);
             assert!(near, "{seen:?} {wanted:?}");
         }
+    }
+
+    /// The left exit of a dog plays the clips of the right one the other way round.
+    #[test]
+    fn a_mirrored_stop_leaves_the_flight_itself_alone() {
+        const PASS: &str = r#"start="s" stepLeft="l" stepRight="r" stopLeft="a" stopRight="b""#;
+        let bytes = format!(
+            r#"<LocomotionConfig><Defaults>
+                <Variant direction="downExitLeft" species="dog" {PASS} mirrorStop="true"/>
+                <Variant direction="downExitRight" species="dog" {PASS}/>
+            </Defaults></LocomotionConfig>"#
+        );
+        super::super::use_test_table(Some(bytes.as_bytes()));
+        let place = |position| NativeTransform {
+            position,
+            rotation: [0., 0., 0., 1.],
+            parent: None,
+        };
+        let (from, to) = (place([0., 3., 0.]), place([0., 0., 3.]));
+        for (direction, stop) in [(2, 1), (3, 0)] {
+            let mut motion =
+                StairMotion::new([0, 32, 4096, 0x400], direction, 9, from, to).unwrap();
+            for (phase, expected) in [
+                (Phase::StepLeft, 0),
+                (Phase::StopLeft, stop),
+                (Phase::StopRight, stop),
+            ] {
+                motion.track = motion.definition.track(phase).unwrap();
+                motion.phase = phase;
+                motion.clock = 0.;
+                let mut samples = Vec::new();
+                motion
+                    .tick(0.01, &mut from.clone(), &mut None, |_| false, &mut samples)
+                    .unwrap();
+                let mirrors: Vec<_> = samples.iter().map(|sample| sample.mirror).collect();
+                assert_eq!(mirrors, [expected], "direction {direction}, {phase:?}");
+            }
+        }
+        super::super::use_test_table(None);
     }
 
     fn sin2() -> f32 {

@@ -188,7 +188,8 @@ fn tracing_reports_mirrored_root_movement_only_on_an_active_track() {
         .unwrap();
     let mut line = Timeline::build(table, body, measure, resource).unwrap();
     assert!(line.trace().is_none());
-    line.frame(request(1.), 0.125).unwrap().unwrap();
+    let frame = line.frame(request(1.), 0.125).unwrap().unwrap();
+    assert!(frame.samples.iter().all(|sample| sample.mirror == 1));
     let trace = line.trace().unwrap();
     assert!(trace.mirror);
     assert_eq!(trace.constituents, [true]);
