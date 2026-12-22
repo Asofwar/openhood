@@ -6,7 +6,7 @@ use super::{
 use anyhow::{anyhow, ensure, Context, Result};
 use oh_dbpf::Tgi;
 use oh_formats::lot::ModelBounds;
-use std::{cell::RefCell, collections::HashMap, ffi::c_void};
+use std::{borrow::Cow, cell::RefCell, collections::HashMap, ffi::c_void};
 
 pub(super) mod lots;
 #[cfg(test)]
@@ -137,7 +137,7 @@ fn bounds(reader: &mut Reader, guid: u64) -> Result<Option<Bounds>> {
     Ok(Some(result))
 }
 
-/// Results by resource key. A failure is `None`.
+/// Results by resource key. `None` for a resource that cannot be decoded.
 type Remembered<T> = RefCell<HashMap<Tgi, Option<T>>>;
 
 /// What the boxes of refreshed objects were read from. The scene queries
@@ -148,18 +148,24 @@ pub(super) struct RefreshedBoxes {
     bounds: Remembered<Option<Bounds>>,
 }
 
+type Lookup<'a> = dyn FnMut(Tgi) -> Result<Option<Cow<'static, [u8]>>> + 'a;
+
+/// A failed read is not kept, so a later query tries again.
 fn remember<T: Copy>(
     cache: &Remembered<T>,
     key: Tgi,
-    read: impl FnOnce() -> Result<T>,
+    lookup: &mut Lookup<'_>,
+    read: impl FnOnce(&mut Lookup<'_>) -> Result<T>,
 ) -> Result<T> {
     if let Some(&known) = cache.borrow().get(&key) {
         return known.with_context(|| format!("unreadable model resource {key}"));
     }
-    let result = read();
-    cache
-        .borrow_mut()
-        .insert(key, result.as_ref().ok().copied());
+    let mut unread = false;
+    let result = read(&mut |key| lookup(key).inspect_err(|_| unread = true));
+    if !unread {
+        let known = result.as_ref().ok().copied();
+        cache.borrow_mut().insert(key, known);
+    }
     result
 }
 
@@ -187,20 +193,24 @@ pub(super) fn local_bounds(
             reader.world.saved_model_source(guid),
             || {
                 let catalog = object.catalog.context("missing primary catalog")?;
-                remember(&reader.refreshed_boxes.proxies, catalog, || {
-                    crate::time_controller::catalog_proxy(
-                        catalog,
-                        &mut crate::object_factory::saved_or_catalog,
-                    )
-                })
+                remember(
+                    &reader.refreshed_boxes.proxies,
+                    catalog,
+                    &mut crate::object_factory::saved_or_catalog,
+                    |mut read| crate::time_controller::catalog_proxy(catalog, &mut read),
+                )
             },
             |key| {
-                remember(&reader.refreshed_boxes.bounds, key, || {
-                    Ok(crate::object_factory::saved_or_catalog(key)?
-                        .as_deref()
-                        .map(oh_formats::objd::parse_vpxy_bounds)
-                        .transpose()?)
-                })
+                remember(
+                    &reader.refreshed_boxes.bounds,
+                    key,
+                    &mut crate::object_factory::saved_or_catalog,
+                    |read| {
+                        let data = read(key)?;
+                        let bounds = data.as_deref().map(oh_formats::objd::parse_vpxy_bounds);
+                        Ok(bounds.transpose()?)
+                    },
+                )
             },
         )?,
         None => model_bounds(reader.world.model_bounds_source(guid).or(object.visual))?,

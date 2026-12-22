@@ -339,6 +339,29 @@ fn a_catalog_refresh_uses_its_new_key_and_preserves_the_box_when_the_proxy_is_mi
 }
 
 #[test]
+fn only_a_failure_to_read_a_model_resource_is_tried_again() {
+    let parse = |read: &mut Lookup<'_>| {
+        let data = read(PROXY)?.context("missing")?;
+        ensure!(*data == *b"good", "corrupt");
+        Ok(1)
+    };
+    let cache = Remembered::default();
+    let failed = remember(&cache, PROXY, &mut |_| Err(anyhow!("busy")), parse);
+    assert!(failed.is_err());
+    let good = &mut |_| Ok(Some(Cow::Borrowed(&b"good"[..])));
+    assert_eq!(remember(&cache, PROXY, good, parse).ok(), Some(1));
+    assert_eq!(
+        remember(&cache, PROXY, &mut |_| unreachable!(), parse).ok(),
+        Some(1)
+    );
+
+    let cache = Remembered::default();
+    let corrupt = &mut |_| Ok(Some(Cow::Borrowed(&b"evil"[..])));
+    assert!(remember(&cache, PROXY, corrupt, parse).is_err());
+    assert!(remember(&cache, PROXY, &mut |_| unreachable!(), parse).is_err());
+}
+
+#[test]
 fn the_object_box_is_local_and_does_not_require_a_transform() -> Result<()> {
     let _serial = TEST_WORLD.lock().unwrap_or_else(|error| error.into_inner());
     let corners = [-1., 0., -2., 3., 4., 1.];

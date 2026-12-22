@@ -3446,6 +3446,7 @@ mod tests {
             measured += 1;
         }
         eprintln!("boxes measured: {measured}, unread: {unread}");
+        assert_eq!(unread, 0);
         assert!(measured > 12_000);
         Ok(())
     }
