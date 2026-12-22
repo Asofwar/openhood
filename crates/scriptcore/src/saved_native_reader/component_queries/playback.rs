@@ -227,6 +227,24 @@ impl Track {
             .filter(|actor| actor.notify)
             .count()
     }
+
+    /// Starts the queued clip in place of the current one, if there is any.
+    fn promote(
+        &mut self,
+        samples: &mut Arc<[SimSampleV1]>,
+        occupied: &mut BTreeSet<u32>,
+        priority: u32,
+    ) {
+        let Some(next) = self.next.take() else {
+            return;
+        };
+        replace_sample(samples, occupied, priority, next.contributes());
+        self.current = Some(next);
+        self.sacs = self.next_sacs.take();
+        if let Some(ticket) = &self.sacs {
+            AnimationTracks::apply_mask(samples, priority, ticket);
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -390,6 +408,31 @@ impl AnimationTracks {
         replace_sample(&mut self.samples, &mut self.occupied, priority, None);
     }
 
+    /// Takes the clip of one ticket off its track, playing or queued. A clip
+    /// behind it moves up, and one that has ended leaves its last pose.
+    pub(super) fn stop_clip(&mut self, priority: u32, ticket: &Arc<ActiveClip>) {
+        let Some(track) = self.playback.tracks.get_mut(&priority) else {
+            return;
+        };
+        let owns = |slot: &Option<Arc<ActiveClip>>| {
+            slot.as_ref().is_some_and(|slot| Arc::ptr_eq(slot, ticket))
+        };
+        if owns(&track.next_sacs) {
+            track.next_sacs = None;
+            let queued = track.next.take();
+            self.playback.finished += usize::from(queued.is_some_and(|clip| clip.notify));
+        } else if owns(&track.sacs) {
+            if track.next.is_none() {
+                self.stop(priority);
+                self.flags |= 0x40;
+                return;
+            }
+            let current = track.current.take();
+            self.playback.finished += usize::from(current.is_some_and(|clip| clip.notify));
+            track.promote(&mut self.samples, &mut self.occupied, priority);
+        }
+    }
+
     fn mark_interruptible(&mut self, priority: u32, enabled: bool) {
         if let Some(track) = self.playback.tracks.get_mut(&priority) {
             for node in track.current.iter_mut().chain(&mut track.next) {
@@ -506,20 +549,7 @@ impl AnimationTracks {
                 }
             }
             if track.current.is_none() {
-                let Some(next) = track.next.take() else {
-                    continue;
-                };
-                replace_sample(
-                    &mut self.samples,
-                    &mut self.occupied,
-                    priority,
-                    next.contributes(),
-                );
-                track.current = Some(next);
-                track.sacs = track.next_sacs.take();
-                if let Some(ticket) = &track.sacs {
-                    Self::apply_mask(&mut self.samples, priority, ticket);
-                }
+                track.promote(&mut self.samples, &mut self.occupied, priority);
             }
             let Some(actor) = &mut track.current else {
                 continue;

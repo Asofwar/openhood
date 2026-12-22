@@ -136,6 +136,7 @@ fn reset_drivers(reader: &mut Reader, guid: u64, frame: &mut Frame) -> usize {
         }
         if let Some(Some(SavedPayload::Driver(driver))) = reader.payloads.get_mut(ordinal) {
             driver.request(0, RESET, 0, frame);
+            driver.stop_clips(frame);
             let origin = Origin::detached("stop_all", 0, Some(driver.graph_key()));
             super::commit(reader, frame, &origin);
             count += 1;
@@ -158,6 +159,7 @@ fn reset_drivers(reader: &mut Reader, guid: u64, frame: &mut Frame) -> usize {
         let origin = Origin::new(reader, "stop_all", handle);
         if let Some(driver) = driver(reader, handle) {
             driver.request(0, RESET, 0, frame);
+            driver.stop_clips(frame);
             super::commit(reader, frame, &origin);
             count += 1;
         }

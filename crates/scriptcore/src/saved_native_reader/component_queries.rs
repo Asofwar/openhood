@@ -256,6 +256,9 @@ impl SavedComponents {
                     tracks.flags |= 0x40;
                 }
             }
+            TrackChange::StopClip {
+                priority, ticket, ..
+            } => tracks.stop_clip(priority, &ticket),
             TrackChange::Play {
                 clip,
                 priority,

@@ -6,7 +6,7 @@ use oh_formats::save_native::sacs::ClipSource;
 use oh_formats::save_native::sacs::{Action, State};
 use std::collections::{BTreeSet, VecDeque};
 
-mod closing;
+pub(super) mod closing;
 #[cfg(native_stubs)]
 mod snapshot;
 
@@ -71,6 +71,12 @@ pub(crate) enum TrackChange {
     Stop {
         object: u64,
         priority: u32,
+    },
+    /// Takes one clip off its track. Another one there stays.
+    StopClip {
+        object: u64,
+        priority: u32,
+        ticket: Arc<ActiveClip>,
     },
     Play {
         object: u64,
@@ -628,7 +634,6 @@ impl SavedDriver {
             for object in self.bindings.values().copied().filter(|&guid| guid != 0) {
                 out.changes.push(TrackChange::StopAll { object });
             }
-            self.stop_left_behind(out);
             for name in self.graph.actors.clone() {
                 self.clear_walker(name, out);
                 self.actors.insert(name, Playback::default());
@@ -1108,9 +1113,7 @@ impl SavedDriver {
             Self::notify_bridge(p, p.current, state.flags & ONE_SHOT != 0, out);
         }
         if flags & INTERRUPT != 0 {
-            for (object, priority) in std::mem::take(&mut p.tracks).into_keys() {
-                out.changes.push(TrackChange::Stop { object, priority });
-            }
+            out.changes.extend(p.take_clips());
             p.playing = false;
             p.watched = false;
         }
@@ -1182,7 +1185,7 @@ impl SavedDriver {
                     p.playing &= !p.tracks.is_empty();
                     p.watched &= !p.tracks.is_empty();
                 }
-                TrackChange::StopAll { .. } => unreachable!(),
+                TrackChange::StopAll { .. } | TrackChange::StopClip { .. } => unreachable!(),
             }
             out.changes.push(change);
         }
