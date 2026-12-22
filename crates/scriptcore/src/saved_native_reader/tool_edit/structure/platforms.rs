@@ -87,43 +87,46 @@ pub(in crate::saved_native_reader) fn is_open(
 
 /// Catalog kinds of the deck products of a lot.
 #[derive(Default)]
-pub(in crate::saved_native_reader) struct Kinds(BTreeMap<i32, bool>);
+pub(in crate::saved_native_reader) struct Kinds(BTreeMap<i32, Option<u32>>);
 
 impl Kinds {
-    pub(in crate::saved_native_reader) fn is_platform(&mut self, product: i32) -> Result<bool> {
+    pub(in crate::saved_native_reader) fn kind(&mut self, product: i32) -> Result<Option<u32>> {
         if product == -1 {
-            return Ok(false);
+            return Ok(None);
         }
         #[cfg(test)]
         {
             use crate::route_search::height::foundation::TEST_KINDS;
             if let Some(kind) = TEST_KINDS.with(|kinds| kinds.borrow().get(&product).copied()) {
-                return Ok(kind == catalog::FOUNTAIN);
+                return Ok(Some(kind));
             }
         }
         if let Some(&known) = self.0.get(&product) {
             return Ok(known);
         }
         let kind = crate::saved_native_reader::foundation_kind(product)?;
-        // The catalog kind of fountain foundations is that of platforms.
-        let platform = kind == Some(catalog::FOUNTAIN);
-        self.0.insert(product, platform);
-        Ok(platform)
+        self.0.insert(product, kind);
+        Ok(kind)
     }
 }
 
-/// The platform sectors of each layer that has some.
-fn decks(raw: &[u8], kinds: &mut Kinds) -> Result<BTreeMap<u32, BTreeSet<Sector>>> {
+/// The products on the sectors of each layer.
+pub(super) type Decks = BTreeMap<u32, BTreeMap<Sector, i32>>;
+
+/// The sectors of one catalog kind and their products, for each layer that
+/// has some.
+pub(super) fn decks(raw: &[u8], wanted: u32, kinds: &mut Kinds) -> Result<Decks> {
     let grid = DeckFoundationLayer::parse(raw)?;
     let [width, depth, layers] = grid.dimensions();
-    let mut decks = BTreeMap::<u32, BTreeSet<Sector>>::new();
+    let mut decks = Decks::new();
     for layer in 0..layers {
         for x in 0..i32::try_from(width)? {
             for z in 0..i32::try_from(depth)? {
                 let products = grid.products([x, z], layer).unwrap_or([-1; 4]);
                 for (sector, product) in products.into_iter().enumerate() {
-                    if kinds.is_platform(product)? {
-                        decks.entry(layer).or_default().insert((x, z, sector));
+                    if kinds.kind(product)? == Some(wanted) {
+                        let layer = decks.entry(layer).or_default();
+                        layer.insert((x, z, sector), product);
                     }
                 }
             }
@@ -132,25 +135,30 @@ fn decks(raw: &[u8], kinds: &mut Kinds) -> Result<BTreeMap<u32, BTreeSet<Sector>
     Ok(decks)
 }
 
-/// The edges of the wall graph on the sides of a level's platforms. The two
-/// halves of a diagonal through a tile are one edge.
-fn edges(area: &BTreeSet<Sector>) -> BTreeSet<rooms::Edge> {
-    let mut edges: BTreeSet<_> = sides(area)
+/// The edges of the wall graph on the sides of a level's decks and the
+/// products there. The two halves of a diagonal through a tile are one edge.
+pub(super) fn edges(area: &BTreeMap<Sector, i32>) -> BTreeMap<rooms::Edge, i32> {
+    let sectors = area.keys().copied().collect();
+    let mut edges: BTreeMap<_, _> = sides(&sectors)
         .iter()
-        .map(|side| rooms::ordered(side.ends[0], side.ends[1]))
+        .map(|side| {
+            let ends = rooms::ordered(side.ends[0], side.ends[1]);
+            (ends, area[&side.sector])
+        })
         .collect();
     let halves: Vec<_> = edges
-        .iter()
+        .keys()
         .copied()
         .filter(|[a, b]| (a[0] - b[0]).abs() == 1)
         .collect();
     for [a, b] in halves {
         // Only the first half starts at a corner.
         let far = [2 * b[0] - a[0], 2 * b[1] - a[1]];
-        if a[0] % 2 == 0 && edges.contains(&rooms::ordered(b, far)) {
+        if a[0] % 2 == 0 && edges.contains_key(&rooms::ordered(b, far)) {
             edges.remove(&rooms::ordered(a, b));
-            edges.remove(&rooms::ordered(b, far));
-            edges.insert(rooms::ordered(a, far));
+            if let Some(product) = edges.remove(&rooms::ordered(b, far)) {
+                edges.insert(rooms::ordered(a, far), product);
+            }
         }
     }
     edges
@@ -164,15 +172,21 @@ impl Workspace {
             return Ok(());
         };
         let mut kinds = Kinds::default();
-        let after = decks(after, &mut kinds)?;
+        let after = decks(after, catalog::FOUNTAIN, &mut kinds)?;
         let before = match bytes(&self.package, deck)? {
-            Some(raw) => decks(&raw, &mut kinds)?,
+            Some(raw) => decks(&raw, catalog::FOUNTAIN, &mut kinds)?,
             None => BTreeMap::new(),
         };
         let layers: BTreeSet<_> = before.keys().chain(after.keys()).copied().collect();
         let changed = layers
             .into_iter()
-            .filter(|layer| before.get(layer) != after.get(layer))
+            .filter(|layer| {
+                let sectors = |decks: &Decks| {
+                    let layer = decks.get(layer)?;
+                    Some(layer.keys().copied().collect::<Vec<_>>())
+                };
+                sectors(&before) != sectors(&after)
+            })
             .map(|layer| Ok(self.levels[0] + i32::try_from(layer)?))
             .collect::<Result<BTreeSet<i32>>>()?;
         if changed.is_empty() {
@@ -200,9 +214,9 @@ impl Workspace {
                     return true;
                 }
                 let [a, b] = ends.map(|end| end.position.map(|n| (2. * n).round() as i32));
-                wanted.remove(&rooms::ordered(a, b))
+                wanted.remove(&rooms::ordered(a, b)).is_some()
             });
-            for ends in wanted {
+            for ends in wanted.into_keys() {
                 let mut vertices = [0; 2];
                 for (id, end) in vertices.iter_mut().zip(ends) {
                     let position = end.map(|n| n as f32 / 2.);
@@ -265,12 +279,14 @@ mod tests {
         area.remove(&(0, 0, 0));
         area.remove(&(0, 0, 1));
         assert_eq!(sides(&area).len(), 4);
-        let edges = edges(&area);
-        assert_eq!(edges.len(), 3);
-        assert!(edges.contains(&[[0, 0], [2, 2]]));
+        let edges =
+            |area: BTreeSet<Sector>| edges(&area.into_iter().map(|sector| (sector, 7)).collect());
+        let cut = edges(area);
+        assert_eq!(cut.len(), 3);
+        assert_eq!(cut.get(&[[0, 0], [2, 2]]), Some(&7));
         // A single sector ends at the centre of the tile.
         let one = BTreeSet::from([(0, 0, 2)]);
-        assert_eq!(super::edges(&one).len(), 3);
+        assert_eq!(edges(one).len(), 3);
     }
 
     #[test]

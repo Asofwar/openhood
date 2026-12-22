@@ -388,7 +388,7 @@ pub(super) fn reconcile(
     };
     let Some(key) = object.slot_resource else {
         return match kind {
-            Kind::Platform => super::platforms::relay(reader, lot, owner),
+            Kind::Platform => super::deck_owners::relay(reader, lot, owner),
             Kind::Stairs if object.has_slots() => reconcile_flight(reader, owner, lot),
             _ => Ok(false),
         };

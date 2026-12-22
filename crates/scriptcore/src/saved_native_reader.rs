@@ -398,6 +398,9 @@ pub(crate) struct Reader {
     /// that it still has the passages from before.
     #[cfg(native_stubs)]
     busy_owners: BTreeSet<(u64, u64)>,
+    /// Lots without a level for a pool, each of which is logged once.
+    #[cfg(native_stubs)]
+    dry_lots: BTreeSet<u64>,
     /// The world's user tool starts at 302.
     #[cfg(native_stubs)]
     tool: u32,
@@ -994,6 +997,8 @@ impl SavedNativeReader {
             play_mode: crate::user_tools::PlayMode::default(),
             #[cfg(native_stubs)]
             busy_owners: BTreeSet::new(),
+            #[cfg(native_stubs)]
+            dry_lots: BTreeSet::new(),
             #[cfg(native_stubs)]
             tool: 0x12E,
             lot_ids: lots.iter().map(|lot| lot.id).collect(),
