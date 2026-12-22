@@ -296,6 +296,11 @@ namespace OpenHood.Compat
             return Invoke(camera, id, args, out result);
         }
 
+        internal static bool World(uint id, out object result, params object[] args)
+        {
+            return Invoke(world, id, args, out result);
+        }
+
         private static bool Invoke(Binding[] events, uint id, object[] args, out object result)
         {
             result = null;

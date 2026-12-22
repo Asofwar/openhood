@@ -307,3 +307,58 @@ fn opening_turn_uses_the_first_style_and_arrival_uses_the_requested_style() {
     };
     expect_clip(line.frame(arrival, 0.5).unwrap().unwrap(), "x_arrive");
 }
+
+/// The path is shorter than any movement, the goal lies `step` metres away.
+fn away(step: f32) -> Request {
+    Request {
+        step,
+        replans: true,
+        ..request(0.5)
+    }
+}
+
+#[test]
+fn a_goal_out_of_reach_of_one_step_is_handed_to_the_scripts() {
+    let kept = timeline(3);
+    let profile = &kept.program.profile;
+    let limit = (profile.start_length + profile.stop_length) * 0.5;
+    assert!(limit > 0.5);
+    let mut line = kept.clone();
+    let step = line.frame(away(limit), 0.05).unwrap().unwrap();
+    assert_eq!((step.phase, line.question()), (Phase::Step, None));
+
+    let far = away(f32::from_bits(limit.to_bits() + 1));
+    let mut line = kept.clone();
+    assert!(line.frame(far, 0.05).unwrap().is_none());
+    assert_eq!(line.question(), Some(Ask::OffPath));
+    // The repeated frame ends the run without a step and asks no more.
+    let mut line = kept;
+    line.reply(Ask::OffPath, true);
+    assert!(line.frame(far, 0.05).unwrap().is_none());
+    assert_eq!(line.question(), None);
+    assert!(line.frame(far, 0.05).unwrap().is_none());
+    assert_eq!(line.question(), None);
+}
+
+#[test]
+fn the_scripts_are_not_asked_to_replan_when_they_cannot_or_the_route_stops() {
+    let far = away(2.);
+    let deaf = Request {
+        replans: false,
+        ..far
+    };
+    let mut line = timeline(3);
+    assert_eq!(line.frame(deaf, 0.05).unwrap().unwrap().phase, Phase::Step);
+    // The original tries another alignment first when only the rear offset
+    // makes the path too short.
+    let rear = Request { rear: 0.6, ..far };
+    let mut line = timeline(3);
+    assert_eq!(line.frame(rear, 0.05).unwrap().unwrap().phase, Phase::Step);
+    let stopped = Request {
+        stop: Some(0),
+        ..far
+    };
+    let mut line = timeline(3);
+    assert!(line.frame(stopped, 0.05).unwrap().is_none());
+    assert_eq!(line.question(), None);
+}

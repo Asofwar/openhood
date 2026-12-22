@@ -1,7 +1,10 @@
 //! One body activation owns both projection caches for its current path.
 //! See docs/scriptcore/RouteVehicleMotion.md and docs/scriptcore/RouteMotion.md.
 
-use super::{route_animation::Animation, Body, Reader, RoutingPath, Unsupported};
+use super::{
+    route_animation::{Animation, Ask},
+    Body, Reader, RoutingPath, Unsupported,
+};
 use crate::route_search::planner::path::{advance::Cursor, segments};
 use crate::saved_world_routing::rails::Journey;
 use crate::sim_frame::SimSampleV1;
@@ -98,6 +101,9 @@ impl Motion {
         let Some(settings) = reader.world.vehicle_route_settings(guid) else {
             return;
         };
+        if let Some(body) = self.track() {
+            body.replans = settings.avoidance.handle_obstructions;
+        }
         let prediction = match &mut self.drive {
             Drive::Simple(body) => body.prediction.as_mut(),
             Drive::Animated(body) => Some(&mut body.prediction),
@@ -199,6 +205,20 @@ impl Motion {
             if let Some(body) = self.track().filter(|body| body.timeline.playing()) {
                 body.timeline.interrupted();
             }
+        }
+    }
+
+    /// The step was not taken: the scripts have to be asked first.
+    pub(super) fn question(&self) -> Option<Ask> {
+        match &self.drive {
+            Drive::Animated(body) => body.timeline.question(),
+            _ => None,
+        }
+    }
+
+    pub(super) fn reply(&mut self, ask: Ask, allowed: bool) {
+        if let Some(body) = self.track() {
+            body.timeline.reply(ask, allowed);
         }
     }
 

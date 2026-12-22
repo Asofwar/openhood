@@ -9,7 +9,7 @@ mod locomotion;
 pub(crate) use locomotion::estimated_travel_time;
 #[cfg(test)]
 pub(super) use locomotion::use_test_table;
-pub(super) use locomotion::{Request, StairMotion, Timeline};
+pub(super) use locomotion::{Ask, Request, StairMotion, Timeline};
 
 pub(super) fn angle([x, _, z]: [f32; 3], [dx, _, dz]: [f32; 3]) -> f32 {
     let norm = ((x * x + z * z) * (dx * dx + dz * dz)).sqrt();

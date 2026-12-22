@@ -6,7 +6,7 @@ use super::{
     SavedPayload, Unsupported, READERS,
 };
 use crate::{
-    route_event_bridge::Event,
+    route_event_bridge::{Event, Question},
     saved_native_reader::{camera, record_unimplemented_in},
     saved_routes::progress::Notice,
 };
@@ -330,12 +330,19 @@ fn changes(reader: &mut Reader, guid: u64, seconds: f32) -> Result<Vec<[u32; 2]>
     actor.segments.changes(path, index, simple)
 }
 
-fn advance(
-    reader: &mut Reader,
-    guid: u64,
-    seconds: f32,
-    time: u64,
-) -> Result<(Progress, Option<Notice>, bool), Failure> {
+enum Advanced {
+    /// Nothing has changed yet: the scripts must be asked first.
+    Asked(route_animation::Ask, Question),
+    Moved(Progress, Option<Notice>, bool),
+}
+
+fn question(guid: u64, ask: route_animation::Ask) -> Question {
+    match ask {
+        route_animation::Ask::OffPath => Question::OffPath { follower: guid },
+    }
+}
+
+fn advance(reader: &mut Reader, guid: u64, seconds: f32, time: u64) -> Result<Advanced, Failure> {
     let old = transform(reader, guid)?;
     let actor = &reader.routes.followers[&guid];
     let path = actor.paths.get(actor.index).ok_or(Unsupported)?;
@@ -352,6 +359,9 @@ fn advance(
     }
     let step = motion.step(path, seconds, actor.stop.mode, old.position, old.rotation);
     let p = at("step", step)?;
+    if let Some(ask) = motion.question() {
+        return Ok(Advanced::Asked(ask, question(guid, ask)));
+    }
     // Every lookup that can refuse the step comes before the object moves,
     // so a retried step starts from the same pose.
     let samples = motion.take_samples();
@@ -450,7 +460,7 @@ fn advance(
             actor.slot, actor.index, p.distance, p.position, p.stopped, p.finished
         );
     }
-    Ok((p, notice, lost))
+    Ok(Advanced::Moved(p, notice, lost))
 }
 
 /// An event handler may destroy a follower or start a replacement even when
@@ -562,9 +572,20 @@ impl Run {
                 return Ok(());
             }
         }
-        let Some((progress, notice, lost)) = self.with(|r| advance(r, self.guid, seconds, time))?
-        else {
-            return Ok(());
+        // Each question is kept with its reply, so a frame asks it only once.
+        let (progress, notice, lost) = loop {
+            match self.with(|r| advance(r, self.guid, seconds, time))? {
+                None => return Ok(()),
+                Some(Advanced::Moved(progress, notice, lost)) => break (progress, notice, lost),
+                Some(Advanced::Asked(ask, question)) => {
+                    let allowed = question.ask();
+                    self.with(|reader| {
+                        let actor = reader.routes.followers.get_mut(&self.guid);
+                        actor.ok_or(Unsupported)?.motion.reply(ask, allowed);
+                        Ok::<_, Failure>(())
+                    })?;
+                }
+            }
         };
         if lost {
             camera::disable_object_follow();

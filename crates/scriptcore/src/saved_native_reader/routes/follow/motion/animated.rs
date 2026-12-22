@@ -23,6 +23,8 @@ pub(super) struct Animated {
     pub(super) velocity: Point,
     pub(super) samples: Option<Vec<SimSampleV1>>,
     pub(super) prediction: Prediction,
+    /// Obstructions met on the way are handed to the scripts.
+    pub(super) replans: bool,
     rear: f32,
     options: u64,
 }
@@ -84,6 +86,7 @@ impl Animated {
             rear,
             options,
             prediction,
+            replans: true,
             distance: 0.,
             velocity: [0.; 3],
             samples: None,
@@ -132,6 +135,8 @@ impl Animated {
         let mut req = Request {
             remaining,
             stop,
+            rear: self.rear,
+            replans: self.replans,
             ..Default::default()
         };
         if let Some(node) = path
@@ -198,6 +203,9 @@ impl Animated {
         };
         let request = self.request(path, position, rotation, stop)?;
         let Some(frame) = self.timeline.frame(request, seconds)? else {
+            if self.timeline.question().is_some() {
+                return Ok(progress);
+            }
             progress.finished = stop.is_none();
             progress.stopped = stop.is_some();
             if progress.finished && self.options & KEEP_REAR == 0 {

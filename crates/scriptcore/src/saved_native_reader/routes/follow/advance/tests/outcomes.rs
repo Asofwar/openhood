@@ -2,11 +2,16 @@
 
 use super::animated::walker;
 use super::*;
+use crate::route_event_bridge::tests::handle;
 use crate::saved_native_reader::{
     component_queries::SavedComponents, route_animation::Timeline, routes::follow::motion::Motion,
     SavedNativeReader, TEST_WORLD,
 };
-use std::sync::{Arc, MutexGuard};
+use std::{
+    cell::RefCell,
+    rc::Rc,
+    sync::{Arc, MutexGuard},
+};
 
 const SIM: u64 = 213;
 const STEP: f32 = 0.125;
@@ -92,10 +97,30 @@ fn scene(length: f32, x: f32) -> Scene {
     }
 }
 
+impl Drop for Scene {
+    fn drop(&mut self) {
+        handle(None);
+    }
+}
+
 fn actor<T>(edit: impl FnOnce(&mut Follower) -> T) -> T {
     let mut readers = READERS.lock().unwrap();
     let r = readers.active.as_mut().unwrap();
     edit(r.routes.followers.get_mut(&SIM).unwrap())
+}
+
+/// Record the questions and give each the same answer.
+fn listen(allowed: bool, mut then: impl FnMut() + 'static) -> Rc<RefCell<Vec<Question>>> {
+    let asked = Rc::new(RefCell::new(Vec::new()));
+    let log = Rc::clone(&asked);
+    handle(Some(Box::new(move |question| {
+        // A handler may use the reader at once.
+        assert!(READERS.try_lock().is_ok());
+        log.borrow_mut().push(question.clone());
+        then();
+        allowed
+    })));
+    asked
 }
 
 /// Play frames until the follower is gone and return every event's kind and
@@ -129,14 +154,17 @@ fn assert_no_failure(seen: &[(u16, u32)]) {
 #[test]
 fn an_undisturbed_route_ends_with_an_arrival_and_no_failure() {
     let _scene = scene(3., 1000.);
+    let asked = listen(false, || ());
     let seen = finish(|_, _| ());
     assert_no_failure(&seen);
     assert_eq!(seen, [(15, u32::MAX), (3, 6), (5, 0)]);
+    assert!(asked.borrow().is_empty());
 }
 
 #[test]
 fn a_cancelled_route_reports_the_stop_alone() {
     let _scene = scene(6., 1000.);
+    let asked = listen(false, || ());
     // The request arrives between two frames, as a script would send it.
     let run = runs().unwrap()[0];
     run.play(1, STEP, &mut |_| Ok(())).unwrap();
@@ -145,6 +173,7 @@ fn a_cancelled_route_reports_the_stop_alone() {
     let seen = finish(|_, _| ());
     assert_no_failure(&seen);
     assert_eq!(seen, [(3, 2)]);
+    assert!(asked.borrow().is_empty());
 }
 
 #[test]
@@ -162,4 +191,57 @@ fn a_route_replaced_from_a_callback_reports_nothing_more_of_the_old_run() {
     let seen = finish(|_, _| ());
     assert_no_failure(&seen);
     assert_eq!(seen.last(), Some(&(5, 0)));
+}
+
+#[test]
+fn a_sim_left_beside_its_path_is_reported_once_before_the_stop() {
+    let _scene = scene(0.5, 1002.);
+    let asked = listen(true, || ());
+    let seen = finish(|_, event| {
+        if event.kind == 3 {
+            assert_eq!(event.position[0], 1000., "the end is still taken");
+        }
+    });
+    assert_eq!(*asked.borrow(), [Question::OffPath { follower: SIM }]);
+    assert_no_failure(&seen);
+    assert_eq!(seen, [(15, u32::MAX), (3, 6), (5, 0)]);
+}
+
+#[test]
+fn a_sim_that_does_not_handle_obstructions_takes_the_long_step() {
+    use oh_world::native_objects::vehicle::VehicleRouteUpdate;
+    let _scene = scene(0.5, 1002.);
+    let asked = listen(true, || ());
+    READERS
+        .lock()
+        .unwrap()
+        .active
+        .as_mut()
+        .unwrap()
+        .world
+        .update_vehicle_route(SIM, VehicleRouteUpdate::HandleObstructions(false));
+    let seen = finish(|_, _| ());
+    assert!(asked.borrow().is_empty());
+    assert_eq!(seen.last(), Some(&(5, 0)));
+}
+
+#[test]
+fn a_route_stopped_or_replaced_by_the_off_path_handler_does_not_arrive() {
+    let _scene = scene(0.5, 1002.);
+    let asked = listen(true, || actor(|a| a.stop.mode = Some(0)));
+    let seen = finish(|_, _| ());
+    assert_eq!(asked.borrow().len(), 1);
+    assert_eq!(seen, [(15, u32::MAX), (3, 2)]);
+    drop(_scene);
+
+    let _scene = scene(0.5, 1002.);
+    let asked = listen(true, || actor(|a| a.run += 1));
+    let run = runs().unwrap()[0];
+    let mut seen = Vec::new();
+    run.play(1, STEP, &mut |event| {
+        seen.push(event.kind);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!((seen, asked.borrow().len()), (vec![15], 1));
 }

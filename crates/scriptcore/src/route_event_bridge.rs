@@ -97,9 +97,60 @@ impl Event {
     }
 }
 
+type OffPath = extern "system" fn(u64);
+
+static OFF_PATH: OnceLock<OffPath> = OnceLock::new();
+
+#[no_mangle]
+pub extern "system" fn oh_save_enable_route_off_path(callback: Option<OffPath>) -> i32 {
+    i32::from(callback.is_some_and(|delegate| OFF_PATH.set(delegate).is_ok()))
+}
+
+/// A world event whose handler decides how the route goes on. No reader or
+/// payload borrow may be held while it is asked.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Question {
+    /// World event 58 with an empty obstacle list and a forced replan.
+    OffPath { follower: u64 },
+}
+
+impl Question {
+    /// Without a handler nothing is forbidden.
+    pub(crate) fn ask(&self) -> bool {
+        #[cfg(test)]
+        if let Some(allowed) = tests::answer(self) {
+            return allowed;
+        }
+        match self {
+            Self::OffPath { follower } => {
+                if let Some(send) = OFF_PATH.get() {
+                    send(*follower);
+                }
+                true
+            }
+        }
+    }
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use std::cell::RefCell;
+
+    type Handler = Box<dyn FnMut(&Question) -> bool>;
+
+    thread_local! {
+        static HANDLER: RefCell<Option<Handler>> = const { RefCell::new(None) };
+    }
+
+    /// Stand in for the scripts until the returned handler is replaced.
+    pub(crate) fn handle(handler: Option<Handler>) {
+        HANDLER.with(|slot| *slot.borrow_mut() = handler);
+    }
+
+    pub(super) fn answer(question: &Question) -> Option<bool> {
+        HANDLER.with(|slot| slot.borrow_mut().as_mut().map(|handler| handler(question)))
+    }
 
     #[test]
     fn missing_and_aliased_event_vectors_follow_the_output_contract() {
