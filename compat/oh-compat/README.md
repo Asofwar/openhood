@@ -41,7 +41,7 @@ $sources = @(
     'ManagedTaskBridge.cs', 'TaskProbe.cs', 'BootTrace.cs', 'ResourceBridge.cs', 'UiEventBridge.cs',
     'CameraFollowBridge.cs', 'PhotoBridge.cs', 'SacsEventBridge.cs', 'AnimationPlaybackBridge.cs', 'CasModelBridge.cs',
     'SavedTaskResume.cs', 'SavedTaskRewrite.cs', 'TaskControlBridge.cs', 'OriginalScriptImports.cs', 'TaskFrameCapture.cs', 'SavedProfileClock.cs', 'SavedProfileSpeed.cs',
-    'SavedProfileFrameDriver.cs', 'LiveWeather.cs',
+    'SavedProfileFrameDriver.cs', 'LiveWeather.cs', 'LiveDeath.cs',
     'RouteLockBridge.cs', 'FootprintBridge.cs', 'PuddleBridge.cs', 'PondBridge.cs', 'RoadPlacesBridge.cs', 'AudioCallbackBridge.cs', 'AudioModifierBridge.cs', 'SoundArrayBridge.cs',
     'VideoSettingsMarshaler.cs', 'SlotNamesMarshaler.cs', 'StreamBufferMarshaler.cs', 'FloatArrayMarshaler.cs', 'RouteRoomMarshaler.cs', 'PlacementValidator.cs', 'WorldReadyBarrier.cs',
     'TaskPassBudget.cs', 'LiveState.cs', 'HostCulture.cs', 'EnumSimpleHash.cs', 'MintLayout.cs',
@@ -69,6 +69,10 @@ foreach ($fixture in @('Tests.cs', 'PInvokeManifest.Tests.cs', 'PInvokeRedirect.
 ```
 
 `SacsEventBridge.Tests.cs` запускает и `cargo test -p oh-scripthost --test compat`. Нужны `OPENHOOD_MONO_DIR` и `OPENHOOD_MONO_CECIL`; без них тест пропускается.
+
+`SavedProfileClock.Tests.cs` с одним аргументом, папкой извлечённых сборок игры
+(`Sims3GameplaySystems.dll` и другие), вместо обычных проверок ищет в них все
+члены, которые трасса смерти читает по имени в строках `scene:` и `sun:`.
 
 Результаты сборки лежат в `$shimOut`. В репозиторий входят только исходники и синтетические тесты.
 

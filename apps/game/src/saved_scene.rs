@@ -66,7 +66,8 @@ mod weather;
 mod window;
 
 pub(super) use window::{
-    requested_speed, requested_weather, LiveWeather, LiveWindow, WindowDriver,
+    requested_death, requested_speed, requested_weather, LiveDeath, LiveWeather, LiveWindow,
+    WindowDriver,
 };
 
 type SubmissionMarker = extern "system" fn(u8);

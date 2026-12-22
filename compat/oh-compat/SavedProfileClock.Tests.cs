@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Reflection;
 using OpenHood.Compat;
 using Sims3.Gameplay.CAS;
@@ -8,8 +9,13 @@ using Speed = Sims3.SimIFace.Gameflow.GameSpeed;
 
 public static class SavedProfileClockTests
 {
-    public static int Main()
+    public static int Main(string[] arguments)
     {
+        if (arguments.Length == 1)
+        {
+            VerifyInstalledDeathMembers(arguments[0]);
+            return 0;
+        }
         var sample = typeof(ManagedTaskBridge).GetMethod("SecondsOfDay",
             BindingFlags.NonPublic | BindingFlags.Static);
         var at = (Func<long, float>)Delegate.CreateDelegate(typeof(Func<long, float>), sample);
@@ -78,6 +84,7 @@ public static class SavedProfileClockTests
         Rejects(() => observe.Invoke(window, null));
         VerifyWorkload(saved);
         VerifySelection();
+        VerifyLiveDeath();
         return 0;
     }
 
@@ -96,6 +103,281 @@ public static class SavedProfileClockTests
         Require(read() == 0x21, "follow a new selection even when low bits coincide");
         Sims3.Gameplay.Core.PlumbBob.SelectedActor = null;
         Require(read() == 0, "forget a vanished selection");
+    }
+
+    // Every member the scene and sun lines read by name, in the game's own
+    // assemblies. The argument is the folder with the extracted script DLLs.
+    private static void VerifyInstalledDeathMembers(string directory)
+    {
+        var type = typeof(BootTrace).Assembly.GetType("OpenHood.Compat.LiveDeath", true);
+        var load = new Func<string, Assembly>(name =>
+            Assembly.LoadFrom(System.IO.Path.Combine(directory, name + ".dll")));
+        load("ScriptCore");
+        var simInterface = load("SimIFace");
+        load("UI");
+        load("Sims3GameplayObjects");
+        var gameplay = load("Sims3GameplaySystems");
+        const BindingFlags any = BindingFlags.Static | BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+        const string sim = "Sims3.Gameplay.Actors.Sim";
+        const string queue = "Sims3.Gameplay.ActorSystems.InteractionQueue";
+        const string interaction = "Sims3.Gameplay.Interactions.InteractionInstance";
+        const string change = "Sims3.Gameplay.ActorSystems.SimTemperature+GetSkinColorChange";
+        var member = type.GetMethod("Member", any);
+        foreach (string name in new[]
+        {
+            sim + "/Position", sim + "/IsOutside", sim + "/CurrentOutfitCategory", sim + "/BuffManager",
+            sim + "/Motives", sim + "/InteractionQueue", sim + "/ExitReason", sim + "/SynchronizationLevel",
+            sim + "/SynchronizationRole", sim + "/SynchronizationTarget", sim + "/Interactions",
+            queue + "/InteractionList", queue + "/mIsHeadInteractionLocked", queue + "/RunningInteraction",
+            queue + "/TransitionInteraction", interaction + "/Cancelled", interaction + "/MustRun",
+            interaction + "/InteractionDefinition", change + "/InteractionDefinition", change + "+Definition/BuffToAdd",
+            "Sims3.Gameplay.Interactions.InteractionPriority/Level",
+            "Sims3.Gameplay.Interactions.InteractionPriority/Value",
+            "Sims3.Gameplay.Autonomy.InteractionObjectPair/InteractionDefinition"
+        })
+        {
+            var parts = name.Split('/');
+            Require(member.Invoke(null, new object[] { gameplay.GetType(parts[0], true), parts[1] }) != null, name);
+        }
+        var named = type.GetMethod("NamedMethod", any);
+        foreach (string name in new[]
+        {
+            sim + "/FlagIsSet/CurrentOutfitCanHaveSuntan",
+            "Sims3.Gameplay.ActorSystems.BuffManager/HasElement/Suntanned",
+            "Sims3.Gameplay.Autonomy.Motives/GetValue/Temperature"
+        })
+        {
+            var parts = name.Split('/');
+            object method = named.Invoke(null, new object[] { gameplay.GetType(parts[0], true), parts[1], parts[2] });
+            Require(method != null, name);
+        }
+        var clock = gameplay.GetType("Sims3.Gameplay.Utilities.SimClock", true);
+        var seasons = gameplay.GetType("Sims3.Gameplay.Seasons.SeasonsManager", true);
+        Require(gameplay.GetType(interaction, true).GetMethod("GetPriority", Type.EmptyTypes) != null
+            && clock.GetProperty("HoursPassedOfDay", any) != null && clock.GetMethod("IsNightTime", Type.EmptyTypes) != null
+            && seasons.GetProperty("Enabled", any) != null && seasons.GetProperty("Temperature", any) != null
+            && seasons.GetMethod("IsShelteredFromPrecipitation",
+                new[] { simInterface.GetType("Sims3.SimIFace.Vector3", true) }) != null, "the inputs of the sun line");
+        Console.WriteLine("verified the members of the death trace in the installed assemblies");
+    }
+
+    private static void VerifyLiveDeath()
+    {
+        var fixture = typeof(SavedProfileClockTests).Assembly;
+        var type = typeof(BootTrace).Assembly.GetType("OpenHood.Compat.LiveDeath", true);
+        var observe = type.GetMethod("Observe", BindingFlags.Instance | BindingFlags.NonPublic);
+        var stop = type.GetMethod("Stop", BindingFlags.Instance | BindingFlags.NonPublic);
+        var log = new List<string>();
+        Func<Household, bool, object> request = (household, direct) => Activator.CreateInstance(type,
+            BindingFlags.Instance | BindingFlags.NonPublic, null, new object[]
+            {
+                fixture, fixture, fixture, household, 10, direct, 37L, new Action<string>(log.Add)
+            }, null);
+        Func<string, bool> logged = text => log.Exists(line =>
+            line.StartsWith("OPENHOOD_LIVE_METEOR: ") && line.Contains(text));
+
+        // The meteor falls once, at the selected Sim, from a task of the game.
+        var walker = new Sims3.Gameplay.Actors.Sim(0x31);
+        var parent = new Sims3.Gameplay.Actors.Sim(0x32);
+        parent.SimDescription.IsPregnant = true;
+        var home = new Household();
+        home.AllActors.AddRange(new[] { parent, walker });
+        Sims3.Gameplay.Core.PlumbBob.SelectedActor = walker;
+        object meteor = request(home, false);
+        observe.Invoke(meteor, new object[] { 369L });
+        Require(Sims3.SimIFace.Simulator.Tasks.Count == 0 && log.Count == 1, "nothing happens before the minute");
+        observe.Invoke(meteor, new object[] { 370L });
+        observe.Invoke(meteor, new object[] { 371L });
+        Require(Sims3.SimIFace.Simulator.Tasks.Count == 1, "one task for one request");
+        Require(Sims3.Gameplay.Objects.Miscellaneous.Meteor.Strikes.Count == 0, "no game call outside a script task");
+        Sims3.SimIFace.Simulator.RunTasks();
+        Require(Sims3.Gameplay.Objects.Miscellaneous.Meteor.Strikes.Count == 1
+            && Sims3.Gameplay.Objects.Miscellaneous.Meteor.Strikes[0].X == 0x31, "strike the selected Sim");
+        Require(logged("Sim 32 0x0000000000000032 cannot be killed: pregnant")
+            && logged("Sim 31 0x0000000000000031 can be killed"), "report the household once it is watched");
+        Require(log.FindAll(line => line.Contains(" sun: hour 14.5")).Count == 2, "the inputs at the start");
+
+        // Changes only: the Sim walks to the street, KillSim is queued, the Sim is gone.
+        log.Clear();
+        observe.Invoke(meteor, new object[] { 372L });
+        Require(log.Count == 0, "an unchanged household is not logged again");
+        walker.LotCurrent.IsWorldLot = true;
+        observe.Invoke(meteor, new object[] { 373L });
+        Require(log.Count == 1 && logged("cannot be killed: on the world lot"), "name the lot");
+        walker.LotCurrent.IsWorldLot = false;
+        walker.InWorld = false;
+        observe.Invoke(meteor, new object[] { 373L });
+        Require(logged("can be killed, death style None, taken out of the world"),
+            "a strike that stops before Kill leaves its victim invisible");
+        walker.InWorld = true;
+        walker.InteractionQueue.Killing = true;
+        observe.Invoke(meteor, new object[] { 374L });
+        Require(logged("cannot be killed: KillSim is already queued"), "an accepted Kill is visible");
+
+        // The scene is named by its actors' interactions, once per change.
+        log.Clear();
+        var reaper = new Sims3.Gameplay.Actors.Sim(0x33);
+        reaper.SimDescription.CreatedSim = reaper;
+        Sims3.Gameplay.Services.GrimReaper.Instance = new Sims3.Gameplay.Services.GrimReaper();
+        Sims3.Gameplay.Services.GrimReaper.Instance.Pool.AddRange(
+            new[] { reaper.SimDescription, parent.SimDescription });
+        Sims3.Gameplay.Services.ServiceSituation.Current =
+            new Sims3.Gameplay.Services.Situation { Child = new Household() };
+        walker.SimDescription.IsDead = true;
+        walker.CurrentInteraction = new Sims3.Gameplay.Objects.Urnstone.KillSim();
+        observe.Invoke(meteor, new object[] { 375L });
+        observe.Invoke(meteor, new object[] { 376L });
+        Require(log.Count == 3 && logged("the reaper 0x0000000000000033: situation " + typeof(Household).FullName
+            + ", runs nothing, Sim 31 0x0000000000000031 runs Sims3.Gameplay.Objects.Urnstone+KillSim"),
+            "name the step the death is in");
+        VerifyDeathScene(walker, reaper, meteor, () => observe.Invoke(meteor, new object[] { 376L }), log);
+        log.Clear();
+        var reaping = new Sims3.Gameplay.Services.GrimReaperSituation.ReapSoul { Target = walker };
+        reaper.CurrentInteraction = reaping;
+        observe.Invoke(meteor, new object[] { 377L });
+        Require(log.Count == 1 && logged("runs " + reaping.GetType().FullName
+            + " of Sim 31 0x0000000000000031 (NormalStarted)"), "name whose soul is reaped");
+        // The second reaping of a victim that is already gone.
+        reaping.Target = new Sims3.Gameplay.Actors.Sim(0x31) { SimDescription = null };
+        observe.Invoke(meteor, new object[] { 378L });
+        Require(log.Count == 2 && logged(" of a removed Sim 0x0000000000000031"), "survive a removed target");
+        Sims3.Gameplay.Services.GrimReaper.Instance = null;
+        home.AllActors.Remove(walker);
+        var urnstones = Sims3.SimIFace.Queries.Urnstones;
+        urnstones.Add(new Sims3.Gameplay.Objects.Urnstone(0x41) { DeadSimsDescription = walker.SimDescription });
+        observe.Invoke(meteor, new object[] { 450L });
+        Require(logged("Sim 31 0x0000000000000031 left") && logged("urnstones in the world: 1")
+            && logged("a new urnstone 0x0000000000000041 of Sim 31"), "report the end of the death");
+        log.Clear();
+        urnstones.Add(new Sims3.Gameplay.Objects.Urnstone(0x42));
+        observe.Invoke(meteor, new object[] { 500L });
+        Require(log.Count == 2 && logged("urnstones in the world: 2")
+            && logged("a new urnstone 0x0000000000000042 of nobody"), "report only the new urnstone");
+
+        // Script errors reach the log while the request lives.
+        log.Clear();
+        ScriptCore.ExceptionTrap.OnScriptError(new ScriptCore.ScriptProxy { Target = walker },
+            new InvalidOperationException("no\r\ngraph"));
+        Require(log.Count == 1 && logged("script error in Sims3.Gameplay.Actors.Sim")
+            && logged("no | graph"), "one line for one script error");
+        stop.Invoke(meteor, null);
+        Require(ScriptCore.ExceptionTrap.OnScriptError == null, "remove only the own listener");
+
+        // The direct request passes over a Sim the game protects.
+        log.Clear();
+        Sims3.Gameplay.Core.PlumbBob.SelectedActor = parent;
+        walker.InteractionQueue.Killing = false;
+        home.AllActors.Add(walker);
+        object kill = request(home, true);
+        observe.Invoke(kill, new object[] { 370L });
+        Sims3.SimIFace.Simulator.RunTasks();
+        Require(walker.Deaths == 1 && parent.Deaths == 0, "kill the Sim that can be killed");
+        Require(logged("Sim 32 0x0000000000000032 cannot be killed: pregnant")
+            && logged("Sim.Kill(Meteor) returned True"), "name the refusal and the answer");
+        stop.Invoke(kill, null);
+
+        log.Clear();
+        walker.LotCurrent.IsWorldLot = true;
+        kill = request(home, true);
+        observe.Invoke(kill, new object[] { 370L });
+        Sims3.SimIFace.Simulator.RunTasks();
+        Require(walker.Deaths == 1 && logged("no Sim of the household can be killed"), "never force a death");
+        stop.Invoke(kill, null);
+
+        VerifyRefusals(request);
+    }
+
+    // The two Sims of a death wait for each other: say on what each one waits.
+    private static void VerifyDeathScene(Sims3.Gameplay.Actors.Sim victim, Sims3.Gameplay.Actors.Sim reaper,
+        object request, Action observe, List<string> log)
+    {
+        const string start = "OPENHOOD_LIVE_METEOR: Sim 31 0x0000000000000031 scene: ";
+        Func<string, string> scene = change =>
+        {
+            log.Clear();
+            observe();
+            observe();
+            Require(log.Count == 1 && log[0].StartsWith(start), "one line for " + change);
+            return log[0].Substring(start.Length);
+        };
+        var kill = new Sims3.Gameplay.Objects.Urnstone.KillSim();
+        var queue = victim.InteractionQueue;
+        queue.InteractionList.Add(kill);
+        queue.RunningInteraction = kill;
+        Require(scene("a queued KillSim") == "queue [KillSim MaxDeath/0], head unlocked, runs KillSim, moves to nothing, "
+            + "exit reasons None, sync Completed None with nobody, KillSim before its death animation",
+            "name the whole state");
+        victim.Interactions.Add(new Sims3.Gameplay.Autonomy.InteractionObjectPair(
+            new Sims3.Gameplay.Actors.Sim.DeathReaction.Definition()));
+        Require(scene("the animation").EndsWith("KillSim in its death animation"), "the animation");
+        victim.Interactions.Add(new Sims3.Gameplay.Autonomy.InteractionObjectPair(
+            new Sims3.Gameplay.Services.GrimReaperSituation.ReapSoul.Definition()));
+        Require(scene("the loop").EndsWith("KillSim in its loop"), "the loop");
+        queue.InteractionList.Add(new Sims3.Gameplay.Objects.Urnstone.KillSim
+        {
+            Priority = new Sims3.Gameplay.Interactions.InteractionPriority { Level = "MaxDeath", Value = 1 },
+            Cancelled = true,
+            MustRun = true
+        });
+        queue.Lock();
+        victim.ExitReason = Sims3.Gameplay.Actors.ExitReason.HigherPriorityNext;
+        victim.SynchronizationLevel = Sims3.Gameplay.Actors.SyncLevel.Started;
+        victim.SynchronizationTarget = reaper;
+        string state = scene("the wait for each other");
+        Require(state.StartsWith("queue [KillSim MaxDeath/0, KillSim MaxDeath/1 cancelled must-run], head locked, ")
+            && state.Contains("exit reasons HigherPriorityNext, sync Started None with Sim 33 0x0000000000000033"), state);
+        // A hidden tan reaction keeps the social from ending KillSim. The game orders it by these inputs.
+        queue.InteractionList.Insert(1, new Sims3.Gameplay.ActorSystems.SimTemperature.GetSkinColorChange());
+        log.Clear();
+        observe();
+        observe();
+        Require(log.Count == 2 && log[0] == "OPENHOOD_LIVE_METEOR: Sim 31 0x0000000000000031 sun: hour 14.5, night False, "
+            + "at (49, 0, 0), outside True, under a roof False, wears Swimwear, can tan True, tanned False, "
+            + "temperature 45.5, air 90" && log[1].Contains("GetSkinColorChange(Suntanned) MaxDeath/0 must-run, "),
+            string.Join("\n", log.ToArray()));
+        // One unreadable input does not hide the others.
+        victim.Motives = null;
+        var report = typeof(BootTrace).Assembly.GetType("OpenHood.Compat.LiveDeath", true)
+            .GetMethod("ReportSun", BindingFlags.Instance | BindingFlags.NonPublic);
+        log.Clear();
+        report.Invoke(request, new object[] { victim });
+        Require(log.Count == 1 && log[0].Contains("tanned False, temperature unreadable (")
+            && log[0].EndsWith("), air 90"), string.Join("\n", log.ToArray()));
+        victim.Motives = new Sims3.Gameplay.Autonomy.Motives();
+        queue.InteractionList.Clear();
+        Require(scene("an empty queue").EndsWith("no KillSim in the queue"), "an empty queue");
+    }
+
+    // Each condition the game checks has its own name in the log.
+    private static void VerifyRefusals(Func<Household, bool, object> request)
+    {
+        object reader = request(new Household(), true);
+        var refusal = reader.GetType().GetMethod("Refusal", BindingFlags.Instance | BindingFlags.NonPublic);
+        var cases = new Dictionary<string, Action<Sims3.Gameplay.Actors.Sim>>
+        {
+            { "an imaginary friend that is not real", sim => sim.Imaginary = true },
+            { "an animal with a role", sim => sim.SimDescription.AssignedRole = new Sims3.Gameplay.Roles.NPCAnimal() },
+            { "a time traveler", sim => sim.OccultManager.Traveler = true },
+            { "a holographic projection", sim => sim.Projected = true },
+            { "pregnant", sim => sim.SimDescription.IsPregnant = true },
+            { "a ghost", sim => sim.SimDescription.IsGhost = true },
+            { "no interaction queue", sim => sim.InteractionQueue = null },
+            { "KillSim is already queued", sim => sim.InteractionQueue.Killing = true },
+            { "a service Sim on the job", sim => sim.OnJob = true },
+            { "on the world lot, outside every lot", sim => sim.LotCurrent.IsWorldLot = true },
+            { "not selectable, with no selectable Sim on the lot", sim => sim.IsNPC = true },
+            { "on a diving lot without diving", sim => sim.LotCurrent.IsDivingLot = true },
+            { "a condition this trace does not know", sim => { } }
+        };
+        foreach (var entry in cases)
+        {
+            var sim = new Sims3.Gameplay.Actors.Sim(0x41);
+            Require(refusal.Invoke(reader, new object[] { sim }) == null, "an ordinary Sim can be killed");
+            entry.Value(sim);
+            sim.Killable = false;
+            Require((string)refusal.Invoke(reader, new object[] { sim }) == entry.Key, "expected: " + entry.Key);
+        }
+        reader.GetType().GetMethod("Stop", BindingFlags.Instance | BindingFlags.NonPublic).Invoke(reader, null);
     }
 
     private static void VerifyWorkload(Household saved)
@@ -265,6 +547,38 @@ namespace Sims3.SimIFace
         public ulong mValue;
     }
 
+    public static class Simulator
+    {
+        public static readonly List<object> Tasks = new List<object>();
+        public static ObjectGuid AddObject(object task)
+        {
+            Tasks.Add(task);
+            return new ObjectGuid();
+        }
+
+        public static void RunTasks()
+        {
+            foreach (Sims3.Gameplay.OneShotFunctionTask task in Tasks)
+                task.Function();
+            Tasks.Clear();
+        }
+    }
+
+    public static class Queries
+    {
+        public static readonly List<object> Urnstones = new List<object>();
+        public static Array GetObjects(Type type)
+        {
+            return type == typeof(Sims3.Gameplay.Objects.Urnstone) ? Urnstones.ToArray() : null;
+        }
+    }
+
+    public struct Vector3
+    {
+        public float X;
+        public override string ToString() { return "(" + X + ", 0, 0)"; }
+    }
+
     public class Gameflow
     {
         public enum GameSpeed
@@ -295,7 +609,280 @@ namespace Sims3.Gameplay.Actors
 
     public sealed class Sim : ScriptObject
     {
-        public Sim(ulong id) { ObjectId = new SimIFace.ObjectGuid { mValue = id }; }
+        public Sim(ulong id)
+        {
+            ObjectId = new SimIFace.ObjectGuid { mValue = id };
+            SimDescription = new CAS.SimDescription { FullName = "Sim " + id.ToString("x") };
+            OccultManager = new ActorSystems.OccultManager();
+            InteractionQueue = new ActorSystems.InteractionQueue();
+            LotCurrent = new Core.Lot();
+            Killable = true;
+            InWorld = true;
+        }
+
+        public CAS.SimDescription SimDescription { get; set; }
+        public ActorSystems.OccultManager OccultManager { get; private set; }
+        public ActorSystems.InteractionQueue InteractionQueue { get; set; }
+        public Core.Lot LotCurrent { get; private set; }
+        public SimIFace.Vector3 Position
+        {
+            get { return new SimIFace.Vector3 { X = ObjectId.mValue }; }
+        }
+
+        public bool InWorld { get; set; }
+        public bool IsNPC { get; set; }
+        public bool Imaginary { get; set; }
+        public bool Projected { get; set; }
+        public bool OnJob { get; set; }
+        public bool Killable { get; set; }
+        public int Deaths { get; private set; }
+        public object CurrentInteraction { get; set; }
+        public ExitReason ExitReason { get; set; }
+        public SyncLevel SynchronizationLevel = SyncLevel.Completed;
+        public SyncRole SynchronizationRole = SyncRole.None;
+        public Sim SynchronizationTarget;
+        public enum SimFlags : uint { CurrentOutfitCanHaveSuntan = 4 }
+        public bool FlagIsSet(SimFlags flags) { return flags == SimFlags.CurrentOutfitCanHaveSuntan; }
+        public bool IsOutside { get { return true; } }
+        public string CurrentOutfitCategory { get { return "Swimwear"; } }
+        public Autonomy.Motives Motives = new Autonomy.Motives();
+        public ActorSystems.BuffManager BuffManager = new ActorSystems.BuffManager();
+        public readonly List<Autonomy.InteractionObjectPair> Interactions = new List<Autonomy.InteractionObjectPair>();
+
+        public sealed class DeathReaction
+        {
+            public sealed class Definition { }
+        }
+
+        public bool CanBeKilled()
+        {
+            return Killable && !SimDescription.IsPregnant && !InteractionQueue.Killing && !LotCurrent.IsWorldLot;
+        }
+
+        public bool Kill(CAS.SimDescription.DeathType type)
+        {
+            if (type != CAS.SimDescription.DeathType.Meteor)
+                throw new InvalidOperationException("Expected the meteor's own death type.");
+            ++Deaths;
+            return true;
+        }
+    }
+
+    public enum ExitReason { None = 0, HigherPriorityNext = 0x10 }
+    public enum SyncLevel { Started, Completed }
+    public enum SyncRole { None }
+}
+
+namespace Sims3.Gameplay.Seasons
+{
+    public static class SeasonsManager
+    {
+        public static bool Enabled { get { return true; } }
+        public static float Temperature { get { return 90; } }
+        public static bool IsShelteredFromPrecipitation(object sim) { throw new InvalidOperationException("Wrong overload."); }
+        public static bool IsShelteredFromPrecipitation(SimIFace.Vector3 position) { return false; }
+    }
+}
+
+namespace Sims3.Gameplay.Autonomy
+{
+    public enum CommodityKind { None, Temperature }
+
+    public sealed class Motives
+    {
+        public float GetValue(CommodityKind kind) { return kind == CommodityKind.Temperature ? 45.5f : 0; }
+    }
+
+    public sealed class InteractionObjectPair
+    {
+        public InteractionObjectPair(object definition) { InteractionDefinition = definition; }
+        public object InteractionDefinition { get; private set; }
+    }
+}
+
+namespace Sims3.Gameplay.Interactions
+{
+    public struct InteractionPriority
+    {
+        public string Level;
+        public float Value;
+    }
+}
+
+namespace Sims3.Gameplay.ActorSystems
+{
+    public enum BuffNames { None, Suntanned }
+
+    public class GenericManager
+    {
+        public bool HasElement(ulong guid) { throw new InvalidOperationException("Wrong overload."); }
+    }
+
+    // The game hides the inherited method behind one of its own.
+    public sealed class BuffManager : GenericManager
+    {
+        public bool HasElement(BuffNames buff) { return buff != BuffNames.Suntanned; }
+    }
+
+    public static class SimTemperature
+    {
+        public sealed class GetSkinColorChange
+        {
+            public sealed class Definition { public readonly BuffNames BuffToAdd = BuffNames.Suntanned; }
+            public readonly Definition InteractionDefinition = new Definition();
+            public bool Cancelled { get { return false; } }
+            public bool MustRun { get { return true; } }
+            public Interactions.InteractionPriority GetPriority()
+            {
+                return new Interactions.InteractionPriority { Level = "MaxDeath" };
+            }
+        }
+    }
+
+    public sealed class OccultManager
+    {
+        public enum OccultTypes
+        {
+            TimeTraveler = 1
+        }
+
+        public bool Traveler { get; set; }
+        public bool HasOccultType(OccultTypes type) { return Traveler; }
+    }
+
+    public sealed class OccultImaginaryFriend
+    {
+        public bool IsReal { get { return false; } }
+        public static bool TryGetOccultFromSim(Actors.Sim sim, out OccultImaginaryFriend occult)
+        {
+            occult = sim.Imaginary ? new OccultImaginaryFriend() : null;
+            return sim.Imaginary;
+        }
+    }
+
+    public sealed class InteractionQueue
+    {
+        private bool mIsHeadInteractionLocked;
+        public readonly List<object> InteractionList = new List<object>();
+        public object RunningInteraction { get; set; }
+        public object TransitionInteraction { get; set; }
+        public void Lock() { mIsHeadInteractionLocked = !mIsHeadInteractionLocked; }
+        public bool Killing { get; set; }
+        public bool HasInteractionOfType(Objects.Urnstone.KillSim.Definition id) { return Killing; }
+        public bool HasInteractionOfType(Type type) { throw new InvalidOperationException("Wrong overload."); }
+    }
+}
+
+namespace Sims3.Gameplay.Core
+{
+    public sealed class Lot
+    {
+        public bool IsWorldLot { get; set; }
+        public bool IsDivingLot { get; set; }
+    }
+}
+
+namespace Sims3.Gameplay.Roles
+{
+    public class NPCAnimal { }
+}
+
+namespace Sims3.Gameplay.Situations
+{
+    public static class HolographicProjectionSituation
+    {
+        public static bool IsSimHolographicallyProjected(Actors.Sim sim) { return sim.Projected; }
+    }
+}
+
+namespace Sims3.Gameplay.Services
+{
+    public static class ServiceSituation
+    {
+        public static bool IsSimOnJob(Actors.Sim sim) { return sim.OnJob; }
+        public static Situation Current;
+        public static Situation FindServiceSituationInvolving(Actors.Sim sim) { return Current; }
+    }
+
+    public sealed class Situation
+    {
+        public object Child { get; set; }
+    }
+
+    public sealed class GrimReaperSituation
+    {
+        public sealed class ReapSoul
+        {
+            public sealed class Definition { }
+            private enum DeathProgress { NormalStarted }
+            private readonly DeathProgress mDeathProgress = DeathProgress.NormalStarted;
+            public Actors.Sim Target { get; set; }
+            public override string ToString() { return mDeathProgress.ToString(); }
+        }
+    }
+
+    public sealed class GrimReaper
+    {
+        public static GrimReaper Instance { get; set; }
+        public readonly List<CAS.SimDescription> Pool = new List<CAS.SimDescription>();
+    }
+}
+
+namespace Sims3.Gameplay.Objects
+{
+    public class Urnstone
+    {
+        public Urnstone(ulong id) { ObjectId = new SimIFace.ObjectGuid { mValue = id }; }
+        public SimIFace.ObjectGuid ObjectId { get; private set; }
+        public CAS.SimDescription DeadSimsDescription { get; set; }
+
+        public sealed class KillSim
+        {
+            public Interactions.InteractionPriority Priority = new Interactions.InteractionPriority { Level = "MaxDeath" };
+            public bool Cancelled { get; set; }
+            public bool MustRun { get; set; }
+            public Interactions.InteractionPriority GetPriority() { return Priority; }
+            public sealed class Definition { }
+            public static readonly Definition Singleton = new Definition();
+        }
+    }
+}
+
+namespace Sims3.Gameplay.Objects.Miscellaneous
+{
+    public static class Meteor
+    {
+        public static readonly List<SimIFace.Vector3> Strikes = new List<SimIFace.Vector3>();
+        public static void TriggerMeteorEvent(SimIFace.Vector3 position) { Strikes.Add(position); }
+        public static void TriggerMeteorEvent(SimIFace.Vector3 position, bool telescope, bool notify)
+        {
+            throw new InvalidOperationException("Expected the game's one-argument entry point.");
+        }
+    }
+}
+
+namespace ScriptCore
+{
+    public sealed class ScriptProxy
+    {
+        public object Target { get; set; }
+    }
+
+    public static class ExceptionTrap
+    {
+        public delegate void ScriptError(ScriptProxy proxy, Exception error);
+        public static ScriptError OnScriptError;
+    }
+}
+
+namespace Sims3.Gameplay
+{
+    public delegate void Function();
+
+    public sealed class OneShotFunctionTask
+    {
+        public OneShotFunctionTask(Function function) { Function = function; }
+        public Function Function { get; private set; }
     }
 }
 
@@ -348,6 +935,25 @@ namespace Sims3.Gameplay.CAS
     public sealed class Household
     {
         public static Household ActiveHousehold { get; set; }
+        public readonly List<Actors.Sim> AllActors = new List<Actors.Sim>();
+    }
+
+    public sealed class SimDescription
+    {
+        public enum DeathType : uint
+        {
+            None = 0,
+            Meteor = 7
+        }
+
+        public string FullName { get; set; }
+        public object AssignedRole;
+        public bool IsPregnant { get; set; }
+        public bool IsGhost { get; set; }
+        public bool CanBeKilledOnJob { get; set; }
+        public DeathType DeathStyle { get { return DeathType.None; } }
+        public bool IsDead { get; set; }
+        public Actors.Sim CreatedSim { get; set; }
     }
 }
 
@@ -370,6 +976,8 @@ namespace Sims3.Gameplay.Utilities
         public static long TicksAdvanced { get; set; }
         public static long Counter { get; set; }
         public static long CurrentTicks { get { return StartTicks + TicksAdvanced + Counter; } }
+        public static float HoursPassedOfDay { get { return 14.5f; } }
+        public static bool IsNightTime() { return false; }
 
         public static long ConvertToTicks(float interval, TimeUnit unit)
         {

@@ -12,7 +12,8 @@ use serde::Serialize;
 
 use crate::process_memory::ProcessMemory;
 use crate::saved_scene::{
-    requested_speed, requested_weather, LiveWeather, SavedSceneBinding, WindowDriver,
+    requested_death, requested_speed, requested_weather, LiveDeath, LiveWeather, SavedSceneBinding,
+    WindowDriver,
 };
 
 const BOOT_TRACE: &str = "OpenHood.Compat.BootTrace";
@@ -132,12 +133,16 @@ pub(crate) fn run() -> Result<()> {
         // Checked before the long load, not after it.
         let requested = std::env::var_os("OPENHOOD_LIVE_SPEED");
         let (keep_speed, warning) = requested_speed(requested.as_deref(), saved_profile.is_some())?;
-        if let Some(warning) = warning {
-            stage(&warning)?;
-        }
+        let requested = std::env::var_os("OPENHOOD_LIVE_METEOR");
+        let (death, death_warning) =
+            requested_death(requested.as_deref(), saved_profile.is_some())?;
         let requested = std::env::var_os("OPENHOOD_LIVE_WEATHER");
-        let (weather, warning) = requested_weather(requested.as_deref(), saved_profile.is_some())?;
-        if let Some(warning) = warning {
+        let (weather, weather_warning) =
+            requested_weather(requested.as_deref(), saved_profile.is_some())?;
+        for warning in [warning, death_warning, weather_warning]
+            .into_iter()
+            .flatten()
+        {
             stage(&warning)?;
         }
         boot_result(host.invoke_static(BOOT_TRACE, "Run", &[])?)?;
@@ -146,7 +151,7 @@ pub(crate) fn run() -> Result<()> {
             &library,
             scene,
             live.then_some(keep_speed),
-            weather,
+            (weather, death),
             saved_profile.as_deref(),
             profile_path.as_deref(),
         )?;
@@ -196,7 +201,7 @@ fn run_saved_session(
     scene: &SavedSceneBinding,
     // `None` runs without a window; the window may keep a requested speed.
     live: Option<Option<i32>>,
-    weather: Option<LiveWeather>,
+    (weather, death): (Option<LiveWeather>, Option<LiveDeath>),
     output: Option<&Path>,
     mono: Option<&Path>,
 ) -> Result<()> {
@@ -218,6 +223,14 @@ fn run_saved_session(
             &[ManagedValue::I32(season), ManagedValue::I32(weather)],
         )
         .context("request weather in the live session")?;
+    }
+    if let Some(LiveDeath { minutes, direct }) = death {
+        host.invoke_static(
+            BOOT_TRACE,
+            "RequestLiveDeath",
+            &[ManagedValue::I32(minutes), ManagedValue::Bool(direct)],
+        )
+        .context("request a death in the live session")?;
     }
     let window = live
         .map(|keep_speed| {

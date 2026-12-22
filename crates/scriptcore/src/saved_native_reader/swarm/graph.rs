@@ -710,7 +710,8 @@ impl Graph {
                     .iter()
                     .all(|gate| gate.sample(pose, view.eye).is_some());
             let scope = &mut self.scopes[index];
-            if selected != scope.selected {
+            // A start forgets the selection but not what ran before it.
+            if selected != scope.selected || !selected && scope.running {
                 scope.winding = !selected && scope.running;
                 scope.running = selected;
             }
@@ -1488,6 +1489,30 @@ pub(super) mod tests {
     }
 
     impl Stage {
+        fn restart(&mut self) {
+            self.graph
+                .start(&mut self.mixer, Some(IDENTITY), &mut self.random)
+                .unwrap();
+        }
+
+        /// One update of a tenth of a second.
+        fn step(&mut self, distance: f32) {
+            let view = View {
+                eye: [distance, 0., 0.],
+                forward: [-1., 0., 0.],
+            };
+            self.graph
+                .advance(
+                    0.1,
+                    IDENTITY,
+                    view,
+                    &mut self.random,
+                    &mut self.mixer,
+                    &mut self.host,
+                )
+                .unwrap();
+        }
+
         /// Advances with the eye at one distance and reports whether anything
         /// was active after the first update and after the last one.
         fn watch(&mut self, distance: f32, seconds: u32) -> [bool; 2] {
@@ -1609,6 +1634,66 @@ pub(super) mod tests {
         let mut stage = optional_only(2);
         assert_eq!(stage.watch(NEAR, 1), [true, true]);
         assert_eq!(stage.watch(FAR, 1), [false, false]);
+    }
+
+    /// A root that is not persistent holds a persistent visual that only
+    /// runs near the view.
+    fn persistent_child() -> Stage {
+        let mut place = burst(0, 2);
+        place.target = CommandTarget::Visual(0);
+        let node = VisualNode {
+            flags: PERSISTENT,
+            seed: 0,
+            lod_distances: vec![0., 100., 200.],
+            extended_lod_weights: [0.; 3],
+            commands: vec![burst(0, 3)],
+        };
+        started(0, vec![place], vec![node])
+    }
+
+    #[test]
+    fn a_start_out_of_reach_forgets_the_nested_visual_that_ran_before() {
+        for hard in [true, false] {
+            let mut stage = persistent_child();
+            assert_eq!(stage.watch(NEAR, 1), [true, true]);
+            stage.graph.stop(hard, &mut stage.mixer);
+            stage.restart();
+            // Nothing runs out here, so the root ends and stays ended.
+            assert!(!stage.watch(FAR, 5)[1]);
+            assert!(!stage.graph.started, "hard: {hard}");
+            assert_eq!(stage.watch(NEAR, 1), [false, false]);
+        }
+    }
+
+    #[test]
+    fn a_nested_visual_selected_again_while_it_winds_down_keeps_running() {
+        let mut stage = persistent_child();
+        stage.graph.scopes[0].persistent = true;
+        assert_eq!(stage.watch(NEAR, 1), [true, true]);
+        assert!(stage.watch(FAR, 1)[0], "its particles still fade");
+        let mut stage = persistent_child();
+        stage.graph.scopes[0].persistent = true;
+        stage.watch(NEAR, 1);
+        stage.step(FAR);
+        assert!(stage.graph.scopes[1].winding);
+        stage.step(NEAR);
+        let nested = &stage.graph.scopes[1];
+        assert!(nested.running && !nested.winding);
+        assert_eq!(stage.watch(NEAR, 1), [true, true]);
+    }
+
+    #[test]
+    fn a_start_during_a_soft_stop_plays_the_visual_again() {
+        let mut stage = started(0, vec![burst(0, 2)], Vec::new());
+        stage.watch(NEAR, 1);
+        stage.graph.stop(false, &mut stage.mixer);
+        stage.step(NEAR);
+        assert!(stage.graph.stopping);
+        stage.restart();
+        assert_eq!(stage.watch(NEAR, 1), [true, true]);
+        // The new play still ends by itself.
+        assert_eq!(stage.watch(NEAR, 5), [true, false]);
+        assert!(!stage.graph.started && !stage.graph.stopping);
     }
 
     #[test]

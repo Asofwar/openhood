@@ -123,6 +123,7 @@ pub(crate) fn dispatch_simulation(runtime: &TaskRuntime) -> bool {
     let advanced = dispatch_interval(&GAME_TIME, runtime, |end, seconds, unscaled| {
         if seconds > 0. {
             update_sacs();
+            crate::saved_native_reader::long_sacs_waits(end);
             if !advance_routes(end, seconds) {
                 return false;
             }

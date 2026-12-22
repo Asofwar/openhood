@@ -301,6 +301,16 @@ namespace OpenHood.Compat
             SavedProfileWorkload.RequestWeather(Assembly.Load("SimIFace"), season, weather, Stage);
         }
 
+        /// <summary>
+        /// Asks the game for one death after the given game minutes: a meteor at the
+        /// selected Sim, or its own Sim.Kill for a household Sim that can be killed.
+        /// </summary>
+        public static void RequestLiveDeath(int minutes, bool direct)
+        {
+            SavedProfileWorkload.RequestDeath(Assembly.Load("SimIFace"), endLoadObjects.DeclaringType.Assembly,
+                minutes, direct, Stage);
+        }
+
         /// <summary>Runs one frame for the live window. A speed of -1 keeps the current setting.</summary>
         public static long AdvanceSavedFrame(int speed)
         {

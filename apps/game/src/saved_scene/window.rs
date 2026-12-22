@@ -33,10 +33,12 @@ use super::{
     SavedSceneRenderer, SceneRequest, Status, WgpuSetupExisting,
 };
 
+mod death;
 mod speed;
 mod step;
 mod weather;
 
+pub(crate) use death::{requested as requested_death, LiveDeath};
 pub(crate) use speed::requested as requested_speed;
 pub(crate) use weather::{requested as requested_weather, LiveWeather};
 

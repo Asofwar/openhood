@@ -20,6 +20,8 @@ pub(crate) mod clips;
 #[cfg_attr(native_stubs, allow(unsafe_code))]
 pub(crate) mod composite;
 #[cfg(native_stubs)]
+pub(crate) mod long_wait;
+#[cfg(native_stubs)]
 pub(super) mod props;
 pub(super) mod release;
 #[cfg(native_stubs)]
