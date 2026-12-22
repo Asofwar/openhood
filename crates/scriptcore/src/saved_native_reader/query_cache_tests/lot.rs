@@ -158,39 +158,45 @@ fn mount_shape_owner() -> anyhow::Result<SavedNativeReader> {
 /// Loads a footprint for the owner whose areas have these flags and floor
 /// offsets. Area `n` is named `n + 1`; the first one makes the saved shape.
 fn load_areas(areas: &[(u32, i8)]) -> anyhow::Result<()> {
+    load_slot_areas(areas, &[])
+}
+
+/// The names of the slot areas follow those of the placement areas.
+fn load_slot_areas(areas: &[(u32, i8)], slots: &[(u32, i8)]) -> anyhow::Result<()> {
     use crate::footprints::{FootprintState, SavedFootprint};
     use oh_formats::footprint::{Area, Footprint};
 
+    let mut list = (0_u8..)
+        .zip(areas.iter().chain(slots))
+        .map(|(n, &(flags, level_offset))| {
+            let [x, far] = [0.2, 1.2].map(|x| x + f32::from(n) * 1.5);
+            Area {
+                name: u32::from(n) + 1,
+                priority: 0,
+                flags,
+                points: vec![[x, -0.2], [far, -0.2], [far, 0.8], [x, 0.8]],
+                intersection: 0,
+                surface_type: 0,
+                extra_mask: None,
+                surface_attributes: 0,
+                level_offset,
+                height: None,
+                bounds: [x, -0.2, far, 0.8],
+            }
+        })
+        .collect::<Vec<_>>();
     let resource = Footprint {
         version: 6,
-        areas: (0_u8..)
-            .zip(areas)
-            .map(|(n, &(flags, level_offset))| {
-                let [x, far] = [0.2, 1.2].map(|x| x + f32::from(n) * 1.5);
-                Area {
-                    name: u32::from(n) + 1,
-                    priority: 0,
-                    flags,
-                    points: vec![[x, -0.2], [far, -0.2], [far, 0.8], [x, 0.8]],
-                    intersection: 0,
-                    surface_type: 0,
-                    extra_mask: None,
-                    surface_attributes: 0,
-                    level_offset,
-                    height: None,
-                    bounds: [x, -0.2, far, 0.8],
-                }
-            })
-            .collect(),
-        slots: Vec::new(),
+        slots: list.split_off(areas.len()),
+        areas: list,
     };
     let saved = SavedFootprint {
         registered: true,
         angle: None,
         resources: [None; 2],
-        states: [areas.iter().map(|area| area.0).collect(), Vec::new()],
+        states: [areas, slots].map(|list| list.iter().map(|area| area.0).collect()),
     };
-    let state = FootprintState::new(saved, [Some(&resource), None]).context("footprint state")?;
+    let state = FootprintState::new(saved, [Some(&resource); 2]).context("footprint state")?;
     let mut readers = READERS.lock().unwrap();
     let reader = readers.active.as_mut().unwrap();
     reader
@@ -275,10 +281,11 @@ fn a_footprint_over_two_floors_is_rebuilt_floor_by_floor() -> anyhow::Result<()>
     Ok(())
 }
 
-/// The original adds a shape for the floor of an area that was enabled.
-/// OpenHood cannot, so it must not answer that the floor is free.
+/// The original adds a shape for the floor of an area that was enabled. One
+/// that the lot has no routing data for is left out, and an object without any
+/// other shape is refused.
 #[test]
-fn an_area_enabled_on_a_floor_without_a_shape_refuses() -> anyhow::Result<()> {
+fn an_area_on_a_floor_that_the_lot_lacks_leaves_the_other_shapes() -> anyhow::Result<()> {
     let _guard = TEST_WORLD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -290,6 +297,10 @@ fn an_area_enabled_on_a_floor_without_a_shape_refuses() -> anyhow::Result<()> {
             .misplaced()
             .any(|(id, reach)| id == 17 && reach.is_some());
         (routing.stale_shapes().contains(&17), around)
+    };
+    let on = || {
+        let shapes = built_shapes().unwrap_or_default().into_iter();
+        shapes.map(|(floor, ..)| floor).collect::<Vec<_>>()
     };
     for floors in [1, 2] {
         let _mounted = mount_shape_owner()?;
@@ -303,10 +314,15 @@ fn an_area_enabled_on_a_floor_without_a_shape_refuses() -> anyhow::Result<()> {
         load_areas(&[(0x6, 0), (0x6, 1), (0x2, 2), (0xa, 2)])?;
         for area in [3, 4] {
             footprints::enable(17, area, true);
-            assert_eq!(refuses(), (true, true), "area {area}, {floors} shapes");
-            // Another change does not make the missing shape readable.
+            assert_eq!(refuses(), (false, false), "area {area}, {floors} shapes");
+            assert_eq!(on(), [0, 1], "area {area}, {floors} shapes");
             footprints::enable(17, 1, false);
+            assert_eq!(on(), [1], "area {area}, {floors} shapes");
+            // Another change does not make the missing shape readable.
+            footprints::enable(17, 2, false);
             assert_eq!(refuses(), (true, true), "area {area}, {floors} shapes");
+            footprints::enable(17, 2, true);
+            assert_eq!(on(), [1], "area {area}, {floors} shapes");
             footprints::enable(17, area, false);
             assert_eq!(refuses(), (false, false), "area {area}, {floors} shapes");
             assert!(shape_outline().is_empty());
@@ -317,8 +333,8 @@ fn an_area_enabled_on_a_floor_without_a_shape_refuses() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Areas with this flag make the second group of the shape. OpenHood does
-/// not rebuild that group, so a change of it refuses.
+/// Areas with this flag make the second group of the shape. A change of it
+/// builds the whole shape anew.
 #[test]
 fn an_area_of_the_second_group_stays_out_of_the_first() -> anyhow::Result<()> {
     let _guard = TEST_WORLD
@@ -329,9 +345,196 @@ fn an_area_of_the_second_group_stays_out_of_the_first() -> anyhow::Result<()> {
     footprints::enable(17, 3, true);
     assert_eq!(shape_outline().len(), 2);
     footprints::enable(17, 2, false);
-    assert!(is_stale());
+    assert_eq!(shape_outline().len(), 2);
     footprints::enable(17, 2, true);
     assert_eq!(shape_outline().len(), 2);
+    Ok(())
+}
+
+/// The floor, the first two groups and the number of references of each
+/// shape that was built anew for the owner.
+type BuiltShape = (i8, [Vec<Vec<[f32; 2]>>; 2], usize);
+
+fn built_shapes() -> Option<Vec<BuiltShape>> {
+    let readers = READERS.lock().unwrap();
+    let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+    let settled = routing.settled().get(&17)?;
+    let shapes = settled.geometry.object_shapes().map(|shape| {
+        let group = |at: usize| shape.groups[at].contours.clone();
+        let references = settled.geometry.proxies(shape.index).unwrap_or_default();
+        let level = shape.level_offset;
+        (level, [group(0), group(1)], references.len())
+    });
+    Some(shapes.collect())
+}
+
+fn carry_refusals() -> Vec<(u64, String)> {
+    motion::CARRY_REFUSED.with(|refused| std::mem::take(&mut *refused.borrow_mut()))
+}
+
+/// The trace names a refusal once, also when changed flags started it.
+#[test]
+fn a_refusal_after_changed_flags_has_a_trace_line() -> anyhow::Result<()> {
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _mounted = mount_shape_owner()?;
+    let refused = |cause: &str| vec![(17, cause.to_owned())];
+    // None of these areas makes the saved shape.
+    load_areas(&[(0x2, 1), (0x6, 0)])?;
+    carry_refusals();
+    footprints::enable(17, 2, false);
+    assert!(is_stale());
+    assert_eq!(carry_refusals(), refused("no_outline"));
+    motion::recarry(17);
+    assert_eq!(carry_refusals(), []);
+    Ok(())
+}
+
+/// Shapes for several floors stay behind on the way to another lot.
+#[test]
+fn a_board_refused_on_another_lot_has_a_trace_line() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _resources = mount_stage_and_lots(&[(5, 30.), (99, 60.)])?;
+    let _mounted = mount_shape_owner()?;
+    {
+        let mut readers = READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        reader.lot_ids.insert(99);
+        let routing = reader.routing.as_mut().unwrap();
+        routing.add_fixture_lot((99, 18), [60., 40.])?;
+        routing
+            .add_floor_shape(5, 1, 1, &shifted(1.5))
+            .context("second shape")?;
+    }
+    load_areas(&[(0x6, 0), (0x6, 1), (0xa, 1)])?;
+    footprints::enable(17, 3, true);
+    set_position_of(17, [60.25, 0., 40.5]);
+    assert!(!is_stale());
+    carry_refusals();
+    footprints::enable(17, 3, false);
+    assert!(is_stale());
+    assert_eq!(carry_refusals(), [(17, "several_shapes".to_owned())]);
+    motion::recarry(17);
+    assert_eq!(carry_refusals(), []);
+    Ok(())
+}
+
+/// A saved object whose only area is closed again takes up no place.
+#[test]
+fn an_object_without_an_open_area_leaves_its_place() -> anyhow::Result<()> {
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mounted = mount_shape_owner()?;
+    load_areas(&[(0xe, 0)])?;
+    footprints::enable(17, 1, false);
+    assert_eq!(built_shapes(), Some(Vec::new()));
+    let readers = READERS.lock().unwrap();
+    let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+    assert!(!routing.stale_shapes().contains(&17));
+    drop(readers);
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+/// The script of a pool ladder or a diving board opens the slot area of the
+/// lane that a Sim is using.
+#[test]
+fn a_lane_in_use_closes_its_place() -> anyhow::Result<()> {
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mounted = mount_shape_owner()?;
+    load_slot_areas(&[(0x6, 0), (0xa, 0)], &[(0x3, 0)])?;
+    let groups = || {
+        let readers = READERS.lock().unwrap();
+        let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+        assert!(!routing.stale_shapes().contains(&17));
+        let shape = routing.settled().get(&17)?.shape()?;
+        let groups = shape.groups.iter().map(|group| group.contours.clone());
+        Some(groups.collect::<Vec<_>>())
+    };
+    footprints::enable(17, 3, true);
+    let shape = groups().context("no shape")?;
+    let [first, second, slots] = &shape[..] else {
+        panic!("{shape:?}");
+    };
+    assert_eq!((first.len(), second.len(), slots.len()), (2, 0, 1));
+    assert_outline(&first[1..], &shifted(3.));
+    assert_outline(slots, &shifted(3.));
+    // A dive opens the landing place as well.
+    footprints::enable(17, 2, true);
+    let shape = groups().context("no shape")?;
+    assert_eq!(shape.iter().map(Vec::len).collect::<Vec<_>>(), [2, 1, 1]);
+    footprints::enable(17, 2, false);
+    footprints::enable(17, 3, false);
+    assert_eq!(groups(), None);
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+/// A diving board opens an area of the second group under itself while a Sim
+/// dives. The board has a shape for each of its floors, and it does not move.
+#[test]
+fn a_diving_board_stays_readable_during_a_dive() -> anyhow::Result<()> {
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _resources = mount_stage_and_lots(&[(5, 30.)])?;
+    let mounted = mount_shape_owner()?;
+    {
+        let mut readers = READERS.lock().unwrap();
+        let routing = readers.active.as_mut().unwrap().routing.as_mut().unwrap();
+        routing
+            .add_floor_shape(5, 1, 1, &shifted(1.5))
+            .context("second shape")?;
+    }
+    load_areas(&[(0x6, 0), (0x6, 1), (0xa, 1)])?;
+    let usable = || {
+        let readers = READERS.lock().unwrap();
+        let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+        !routing.stale_shapes().contains(&17) && routing.misplaced().count() == 0
+    };
+    // Hiding the board, or an edit that gives its place another room number,
+    // records its pose although the board does not move.
+    let hide_and_show = || {
+        set_hidden(true);
+        set_hidden(false);
+    };
+    let edit_a_wall = || set_position_of(17, [30., 0., 40.5]);
+    let nothing = || {};
+    let ways: [&dyn Fn(); 3] = [&nothing, &hide_and_show, &edit_a_wall];
+    for before in ways {
+        before();
+        assert!(usable());
+        footprints::enable(17, 3, true);
+        assert!(usable());
+        let shapes = built_shapes().context("no shapes")?;
+        let [(0, [first, none], 1), (1, [upper, landing], 0)] = &shapes[..] else {
+            panic!("{shapes:?}");
+        };
+        assert!(none.is_empty());
+        assert_outline(first, &SAVED_SHAPE);
+        assert_outline(upper, &shifted(1.5));
+        assert_outline(landing, &shifted(3.));
+        // Another change in the meantime keeps the landing place.
+        footprints::enable(17, 1, false);
+        assert!(usable());
+        let shapes = built_shapes().context("no shapes")?;
+        let [(1, [_, landing], 0)] = &shapes[..] else {
+            panic!("{shapes:?}");
+        };
+        assert_outline(landing, &shifted(3.));
+        footprints::enable(17, 1, true);
+        // Afterwards the saved shapes apply again.
+        footprints::enable(17, 3, false);
+        assert!(usable());
+        assert_eq!(built_shapes(), None);
+    }
+    assert!(mounted.unsupported_calls()?.is_empty());
     Ok(())
 }
 
