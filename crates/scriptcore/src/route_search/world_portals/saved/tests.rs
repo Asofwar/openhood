@@ -280,7 +280,7 @@ fn moved_tunnel_affects_the_start_and_the_approach_after_subdivision() {
     };
     assert_eq!(map.start_open(&cache, at(1.)), Ok(true));
     assert_eq!(map.start_open(&cache, at(0.02)), Ok(false));
-    assert_eq!(map.segment_blocked(&cache, at(0.5), at(0.1)), Ok(false));
+    assert_eq!(map.segment_blocked(&cache, at(0.5), at(0.2)), Ok(false));
     assert_eq!(map.segment_blocked(&cache, at(0.5), at(0.01)), Ok(true));
 }
 
@@ -378,6 +378,51 @@ fn the_trace_lists_each_closed_portal_and_cause_once() {
         " portal_closed=owner:00000000000000AB,cause:entry,lot:0000000000000077,at:1.5,2,0 \
          portal_closed=owner:00000000000000AB,cause:one_way,lot:0000000000000077"
     );
+}
+
+#[cfg(native_stubs)]
+#[test]
+fn the_plan_lists_closed_portals_and_failed_steps_apart_from_the_filter() {
+    use crate::route_search::planner::portal_walk::{FailedStep, WalkWorld};
+    let objs = NativeObjects::from_saved([]).unwrap();
+    let package = lot_package(0.0, [0, 0]);
+    let mut world =
+        SavedSearchWorld::new(&objs, &package, [0x77], None, &|_, _| Some(0.0)).unwrap();
+    world.portals = Arc::from([(0x77, exterior(1))]);
+    world.plan_trace = Some(std::cell::RefCell::default());
+    let map = world.lot_portals(0x77, None).unwrap();
+    let trace = world.plan_trace.as_ref().unwrap();
+    let close = || {
+        for owner in 1..=5 {
+            let portal = PortalObject {
+                owner,
+                ..PortalObject::default()
+            };
+            map.trace_closed(&portal, "one_way", None);
+        }
+    };
+    close();
+    trace.borrow_mut().push_str(" plan_start=1,2,0");
+    close();
+    let at = NodePoint {
+        x: 1.5,
+        z: 2.0,
+        level: 1,
+    };
+    for _ in 0..5 {
+        map.trace_failed(FailedStep::Portals, at, at, [4, 5]);
+    }
+    let trace = trace.borrow();
+    let (filter, plan) = trace.split_once(" plan_start=1,2,0").unwrap();
+    for part in [filter, plan] {
+        assert_eq!(part.matches(" portal_closed=").count(), 4);
+        assert!(part.contains("owner:0000000000000001,"));
+    }
+    assert!(!filter.contains(" plan_failed="));
+    assert_eq!(plan.matches(" plan_failed=").count(), 4);
+    assert!(plan.ends_with(
+        " plan_failed=step:portals,lot:0000000000000077,from:1.5,2,1,to:1.5,2,1,areas:4,5"
+    ));
 }
 
 /// A door's lock question comes just before its ends are classified, so the

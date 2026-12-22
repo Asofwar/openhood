@@ -2,7 +2,7 @@ pub(crate) mod changes;
 mod filters;
 mod package;
 
-use super::LotGeometry;
+use super::{extent, LotGeometry};
 use crate::route_plan::Unsupported;
 use crate::route_search::planner::connectivity::PortalGoal;
 use crate::route_search::{
@@ -16,10 +16,8 @@ use crate::route_search::{
     world_space::{point_class, point_open},
 };
 
-/// A complete version 10 lot with one routing floor. Its padded bounds
-/// [-0.5, -0.5, 6.5, 4.5] produce an 8 by 6 m search area inside a 16 m
-/// root square; the nodes a test adds form the tree of that square's first
-/// quarter.
+/// A complete version 10 lot with one routing floor. Its saved bounds
+/// [0.5, 0.5, 5.5, 3.5] produce an 8 m square and an 8 by 6 m search area.
 #[derive(Default)]
 pub(crate) struct Fixture {
     shapes: Vec<u8>,
@@ -170,7 +168,7 @@ impl Fixture {
                 put(base + index * 4, 1.0_f32.to_bits());
             }
         }
-        for (index, value) in [-0.5_f32, -0.5, 6.5, 4.5].into_iter().enumerate() {
+        for (index, value) in [0.5_f32, 0.5, 5.5, 3.5].into_iter().enumerate() {
             put(223 + index * 4, value.to_bits());
         }
         words(&mut bytes, [10, 0]);
@@ -189,13 +187,7 @@ impl Fixture {
         for &(id, part) in &self.entries {
             words(&mut levels, [id, part]);
         }
-        // The 8 m extent needs a 16 m root square; the tree a test builds
-        // describes its first quarter, which covers the whole lot.
-        if self.node_count == 0 {
-            words(&mut levels, [0]);
-        } else {
-            words(&mut levels, [self.node_count + 1, 1 | 0b1000 << 24]);
-        }
+        words(&mut levels, [self.node_count]);
         levels.extend(&self.nodes);
         words(
             &mut bytes,
@@ -247,19 +239,16 @@ fn chooses_quadrants_and_uses_the_floor_default_for_missing_children() {
 }
 
 #[test]
-fn an_extent_equal_to_a_power_of_two_gets_the_next_larger_root_square() {
-    // The padded 8 m extent is itself a power of two; the saved tree is
-    // built for a 16 m root, so its first quarter alone covers the lot.
-    let mut f = Fixture::default();
-    let floor = f.shape(7, 0, 12, 1.0, 0);
-    f.leaf(0, &[(floor, u64::MAX)]);
-    let lot = f.lot();
-    assert_eq!(
-        lot.geometry.as_ref().unwrap().root(-1),
-        Some([-1.0, -1.0, 16.0])
-    );
-    for (x, z) in [(-0.5, -0.5), (3.5, 2.5), (6.5, 4.5)] {
-        assert_eq!(point_class(&lot, x, z, -1), Ok(Some(0)));
+fn the_tree_starts_a_whole_leaf_outside_the_saved_bounds() {
+    // Placement bounds are half a metre outside the nominal lot.
+    for (bounds, max, side) in [
+        ([-0.5, -0.5, 64.5, 64.5], [66.0, 66.0], 128.0),
+        ([-0.5, -0.5, 20.5, 30.5], [22.0, 32.0], 64.0),
+        ([-0.5, -0.5, 20.5, 25.5], [22.0, 27.0], 32.0),
+        // An extent that already is a power of two is its own root.
+        ([-0.5, -0.5, 60.5, 40.5], [62.0, 42.0], 64.0),
+    ] {
+        assert_eq!(extent(bounds), Some(([[-2.0, -2.0], max], side)));
     }
 }
 
@@ -332,7 +321,7 @@ fn whole_quarter_and_sixteenth_use_the_correct_bit_and_bounds() {
     f.leaf((1 << 5) | (1 << 13), &[(a, 1 << 4), (b, 1 << 18)]);
     let g = f.geometry();
     let cache = PortalCheckCache::new(None);
-    assert_eq!(g.root(-1), Some([-1.0, -1.0, 16.0]));
+    assert_eq!(g.root(-1), Some([-1.0, -1.0, 8.0]));
     assert_eq!(g.root(0), None);
     let q = g.cell(at(6.0, 1.0), &cache).unwrap().unwrap();
     assert_eq!((q.x, q.z, q.size, q.class, q.cost), (5.0, 1.0, 4.0, 1, 4.0));

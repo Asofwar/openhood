@@ -1,10 +1,9 @@
 //! In-place edits on a route's private copy of a floor.
 
-use super::{Level, LevelMaskRef, Node, Square};
+use super::{Level, LevelMaskRef, Node, Square, LEAF};
 use oh_formats::lot_routing::ShapeGroup;
 
 const HOMOGENEOUS: u32 = 0x00ff_fff8;
-const BASE_SIZE: f32 = 0.125;
 
 /// One bit per homogeneous square of the three coarsest resolutions.
 fn homogeneous(mask: u64) -> u32 {
@@ -92,12 +91,13 @@ impl Level {
     }
 
     /// Insert at a node known to intersect the footprint. Old masks in a
-    /// coarse leaf cover every child when that leaf becomes a branch.
+    /// leaf coarser than [`LEAF`] are whole and cover every child when that
+    /// leaf becomes a branch. The smallest leaf keeps its partial masks.
     fn insert(&mut self, node: usize, square: Square, edit: &Insert<'_>) {
         let mut children = match self.nodes[node].clone() {
             Node::Branch(children) => children,
             Node::Leaf { header, range } => {
-                let mask = if square.size <= BASE_SIZE {
+                let mask = if square.size <= LEAF {
                     edit.mask(square)
                 } else if square.covered_by(edit.group, edit.padding) {
                     u64::MAX
@@ -117,7 +117,7 @@ impl Level {
                     };
                     return;
                 }
-                if square.size <= BASE_SIZE {
+                if square.size <= LEAF {
                     return;
                 }
                 if range.is_empty() {

@@ -8,6 +8,9 @@ use super::*;
 mod passages;
 use std::{cell::RefCell, collections::BTreeSet, sync::Arc};
 
+/// Step, start and goal X, and the two areas of a failed attempt.
+type Failed = (FailedStep, f32, f32, [u16; 2]);
+
 #[derive(Default)]
 struct Map {
     searches: RefCell<Vec<(NodePoint, NodePoint, u32)>>,
@@ -16,6 +19,7 @@ struct Map {
     no_start: bool,
     wet: bool,
     fail_before: usize,
+    failed: RefCell<Vec<Failed>>,
 }
 
 fn point(x: f32) -> NodePoint {
@@ -180,6 +184,9 @@ impl ComponentWorld for Map {
 }
 
 impl WalkWorld for Map {
+    fn trace_failed(&self, step: FailedStep, from: NodePoint, to: NodePoint, areas: [u16; 2]) {
+        self.failed.borrow_mut().push((step, from.x, to.x, areas));
+    }
     fn bounds(&self) -> Result<Bounds, Unsupported> {
         Ok(Bounds {
             size: [8.0, 8.0],
@@ -341,6 +348,31 @@ fn blocked_door_does_not_publish_a_partial_path() {
     assert!(result.used_portals);
     assert!(result.answer.plan.is_none());
     assert!(map.searches.borrow().is_empty());
+}
+
+#[test]
+fn a_failed_attempt_names_its_step() {
+    let failed = |map: Map, x: f32| {
+        let result = walk(&map, &mut lot(), &call(&[goal(x)]), PlanOutput::Plan).unwrap();
+        assert_eq!(result.answer.status, 5);
+        map.failed.into_inner()
+    };
+    let locked = Map {
+        locked: true,
+        ..Map::default()
+    };
+    assert_eq!(failed(locked, 6.), [(FailedStep::Portals, 1., 6., [1, 3])]);
+    let closed = || Map {
+        fail_before: usize::MAX,
+        ..Map::default()
+    };
+    let leg = FailedStep::Leg {
+        crossing: 0,
+        owner: 101,
+    };
+    assert_eq!(failed(closed(), 6.), [(leg, 1., 2., [1, 3])]);
+    assert_eq!(leg.to_string(), "leg:0:0000000000000065");
+    assert_eq!(failed(closed(), 1.5), [(FailedStep::Area, 1., 1.5, [1, 1])]);
 }
 
 #[test]

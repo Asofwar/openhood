@@ -10,37 +10,34 @@ fn tunnel() -> TunnelFootprint {
         level: -1,
         cost: 2.0,
         class: 0,
-        polygon: [[0.0, 0.0], [0.04, 0.0], [0.04, 0.04], [0.0, 0.04]],
+        polygon: [[0.0, 0.0], [0.32, 0.0], [0.32, 0.32], [0.0, 0.32]],
     }
 }
 
 #[test]
-fn adding_a_tunnel_refines_the_last_eighth_into_sixty_four_cells() {
+fn adding_a_tunnel_refines_the_last_metre_into_sixty_four_cells() {
     let g = Fixture::default().geometry();
     let mut cache = PortalCheckCache::new(Some(PlanParams::default()));
-    let probe = |x, cache: &PortalCheckCache| g.cell(at(x, 0.03), cache).unwrap().unwrap();
-    let unchanged = probe(0.04, &cache);
-    assert_eq!((unchanged.class, unchanged.size), (12, 16.0));
+    let probe = |x, cache: &PortalCheckCache| g.cell(at(x, 0.24), cache).unwrap().unwrap();
+    let unchanged = probe(0.32, &cache);
+    assert_eq!((unchanged.class, unchanged.size), (12, 8.0));
     cache.footprints.push(tunnel());
-    let quarter = probe(0.01, &cache);
-    assert_eq!(
-        (quarter.class, quarter.cost, quarter.size),
-        (0, 2.0, 0.03125)
-    );
+    let quarter = probe(0.08, &cache);
+    assert_eq!((quarter.class, quarter.cost, quarter.size), (0, 2.0, 0.25));
     assert!(quarter.tunnel);
-    let fringe = probe(0.04, &cache);
-    assert_eq!((fringe.class, fringe.size), (0, 0.015625));
-    assert_eq!(probe(0.046875, &cache).class, 12);
+    let fringe = probe(0.32, &cache);
+    assert_eq!((fringe.class, fringe.size), (0, 0.125));
+    assert_eq!(probe(0.375, &cache).class, 12);
     assert!(!probe(-0.0001, &cache).tunnel);
     cache.flags = 1 << 19;
-    assert_eq!(probe(0.04, &cache).class, 12);
+    assert_eq!(probe(0.32, &cache).class, 12);
     cache.flags = 0;
     cache.footprints[0].class = 8;
-    let locked = probe(0.04, &cache);
+    let locked = probe(0.32, &cache);
     assert_eq!(locked.class, 8);
     assert_eq!(g.obstacles(locked, &cache).unwrap(), [(19, 501, 73)]);
     cache.footprints.clear();
-    assert_eq!(probe(0.04, &cache), unchanged);
+    assert_eq!(probe(0.32, &cache), unchanged);
 }
 
 #[test]
@@ -55,17 +52,44 @@ fn insertion_keeps_prior_whole_leaf_masks_and_filters_locks_by_intersection() {
     cache.footprints.push(TunnelFootprint {
         id: 502,
         kind: LOCK,
-        polygon: [[0.03125, 0.0], [0.05, 0.0], [0.05, 0.04], [0.03125, 0.04]],
+        polygon: [[0.25, 0.0], [0.4, 0.0], [0.4, 0.32], [0.25, 0.32]],
         ..tunnel()
     });
-    let before = g.cell(at(0.02, 0.02), &cache).unwrap().unwrap();
-    let after = g.cell(at(0.04, 0.02), &cache).unwrap().unwrap();
+    let before = g.cell(at(0.16, 0.16), &cache).unwrap().unwrap();
+    let after = g.cell(at(0.32, 0.16), &cache).unwrap().unwrap();
     assert_eq!((before.class, before.tunnel, before.lock), (0, true, false));
     assert_eq!((after.class, after.tunnel, after.lock), (0, true, true));
     assert_eq!(g.cell(at(6.0, 0.02), &cache).unwrap().unwrap().class, 9);
     assert_eq!(g.obstacles(before, &cache).unwrap(), [(5, 102, 73)]);
     cache.ignored.push(501);
-    assert_eq!(g.cell(at(0.02, 0.02), &cache).unwrap().unwrap().class, 9);
+    assert_eq!(g.cell(at(0.16, 0.16), &cache).unwrap().unwrap().class, 9);
+}
+
+#[test]
+fn insertion_keeps_the_partial_masks_of_a_saved_metre() {
+    let mut f = Fixture::default();
+    let floor = f.shape(7, 10, 0, 1.0, 0);
+    let wall = f.shape(3, 5, 9, 1.0, 0);
+    for quarter in [0b1000, 0b1000, 0b0001] {
+        f.branch(quarter);
+    }
+    f.leaf(0, &[(floor, u64::MAX), (wall, 0x0101_0101_0101_0101)]);
+    let g = f.geometry();
+    let mut cache = PortalCheckCache::default();
+    let classes = |cache: &PortalCheckCache| {
+        [(0.06, 0.6), (0.2, 0.6), (0.6, 0.6)]
+            .map(|(x, z)| g.cell(at(x, z), cache).unwrap().unwrap().class)
+    };
+    assert_eq!(classes(&cache), [9, 0, 0]);
+    cache.footprints.push(TunnelFootprint {
+        kind: LOCK,
+        class: 8,
+        polygon: [[0.5, 0.5], [0.8, 0.5], [0.8, 0.8], [0.5, 0.8]],
+        ..tunnel()
+    });
+    let [strip, beside, _] = classes(&cache);
+    assert_eq!([strip, beside], [9, 0]);
+    assert!(g.cell(at(0.6, 0.6), &cache).unwrap().unwrap().lock);
 }
 
 #[test]
@@ -111,7 +135,7 @@ fn existing_owner_reuses_the_saved_mask_until_removed() {
     cache.footprints.clear();
     cache.removed_footprints.push(101);
     let cleared = g.cell(old, &cache).unwrap().unwrap();
-    assert_eq!((cleared.class, cleared.size), (12, 16.0));
+    assert_eq!((cleared.class, cleared.size), (12, 8.0));
     cache.footprints.push(TunnelFootprint {
         id: 101,
         ..tunnel()

@@ -132,6 +132,9 @@ impl JobWorld for SavedSearchWorld<'_> {
             use std::fmt::Write;
             let mut trace = trace.borrow_mut();
             let _ = write!(trace, " path_status={}", answer.status);
+            if answer.status == 0 && matches!(output, PlanOutput::Plan) {
+                let _ = write!(trace, " plan_goal_index={goal_index}");
+            }
             for obstacle in answer.obstacles.iter().flatten().take(3) {
                 let _ = write!(
                     trace,
