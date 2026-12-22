@@ -316,6 +316,57 @@ fn a_closed_driver_without_props_waits_for_the_roles_of_its_clip() -> Result<()>
     Ok(())
 }
 
+/// The host becomes a Sim whose model is not there.
+fn without_model(handle: u32) -> Result<()> {
+    active(|reader| {
+        let mut objects = Vec::new();
+        for guid in [HOST, ITEM, SHELF] {
+            let object = reader.world.handle_for_guid(guid).unwrap();
+            let mut object = reader.world.get(object).unwrap().clone();
+            object.spatial.sim = guid == HOST;
+            objects.push(object);
+        }
+        reader.world = NativeObjects::from_saved(objects)?;
+        let outfit = Tgi {
+            type_id: types::SIMO,
+            ..clip(1)
+        };
+        let sim = component_queries::SavedComponents::created_sim(outfit, true);
+        reader.components.insert(HOST, sim);
+        Ok::<_, anyhow::Error>(())
+    })?;
+    enter(handle);
+    assert_eq!(link().map(|link| link.slot_hash), Some(SLOT));
+    let [x, y, z] = HELD_AT;
+    assert_eq!(position(), [x + 0.5, y, z + 0.25]);
+    play(0.125);
+    // The item waits for the pose, whatever the clip has shown so far.
+    let waits = active(|reader| reader.slot_joints.get(&ITEM).map(|joint| joint.waits()));
+    assert_eq!(waits, Some(true));
+    assert_eq!(unsupported(), [""; 0]);
+    Ok(())
+}
+
+#[test]
+fn an_object_waits_at_the_resting_bone_for_the_model_of_a_sim() -> Result<()> {
+    use crate::sim_models;
+    stage!(handle, &[(PARENT, 1, 0., &to_bone(HELD))]);
+    let _models = sim_models::SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let world = active(|reader| reader.handle);
+    let _jobs = sim_models::begin(world, [HOST]);
+    let result = without_model(handle);
+    sim_models::clear(world);
+    result
+}
+
+#[test]
+fn a_sim_whose_model_failed_still_takes_an_object() -> Result<()> {
+    stage!(handle, &[(PARENT, 1, 0., &to_bone(HELD))]);
+    without_model(handle)
+}
+
 #[test]
 fn a_clip_stopped_with_its_driver_still_attaches() -> Result<()> {
     stage!(handle, &[(PARENT, 1, 0.5, &to_bone(HELD))]);

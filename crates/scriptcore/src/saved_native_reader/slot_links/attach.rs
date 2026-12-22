@@ -20,8 +20,20 @@ pub(in crate::saved_native_reader) struct Joint {
     bone: u32,
     rig: oh_dbpf::Tgi,
     samples: Vec<crate::sim_frame::SimSampleV1>,
-    /// Waiting for the Sim model; set on the first wait to trace it once.
+    /// The child stands at the resting bone or at an old pose, because the
+    /// Sim has no model yet. Set before the first wait is traced.
     waiting: bool,
+    traced: bool,
+}
+
+/// A Sim is posed by its model, which needs the outfit's bone adjustments.
+fn lacks_model(reader: &Reader, owner: u64) -> bool {
+    let world = &reader.world;
+    world
+        .handle_for_guid(owner)
+        .and_then(|handle| world.get(handle))
+        .is_some_and(|owner| owner.spatial.sim)
+        && crate::sim_models::built_model(reader.handle, owner).is_none()
 }
 
 impl Joint {
@@ -41,8 +53,15 @@ impl Joint {
             bone,
             rig,
             samples,
-            waiting: false,
+            waiting: lacks_model(reader, parent.guid),
+            traced: false,
         })
+    }
+
+    /// Whether the Sim's pose is still to come.
+    #[cfg(test)]
+    pub(in crate::saved_native_reader) fn waits(&self) -> bool {
+        self.waiting
     }
 
     pub(super) fn frame(&self, reader: &Reader) -> Result<[[f32; 4]; 3]> {
@@ -57,7 +76,11 @@ impl Joint {
             .and_then(|h| reader.world.get(h))
             .context("missing joint owner")?;
         if owner.spatial.sim {
-            look_target::sim_joint(reader, parent, self.bone)?.context("unresolved Sim pose")
+            match look_target::sim_joint(reader, parent, self.bone)? {
+                Some(frame) => Ok(frame),
+                // The original takes the bone of the rig, posed or not.
+                None => look_target::resting_joint(self.rig, self.bone),
+            }
         } else {
             look_target::object_joint(reader, parent, self.rig, self.bone)
         }
@@ -81,27 +104,23 @@ impl Joint {
             .animation_rigs
             .get(&parent)
             .context("missing slot rig")?;
-        if rig == self.rig
+        if !self.waiting
+            && rig == self.rig
             && self.samples == samples
             && !reader.time_controllers.contains_key(&parent)
         {
             return Ok(true);
         }
-        // The pose needs the outfit's bone adjustments. Until the model is
-        // assembled the child keeps its last frame and the joint retries.
-        let sim = reader
-            .world
-            .handle_for_guid(parent)
-            .and_then(|h| reader.world.get(h))
-            .is_some_and(|owner| owner.spatial.sim);
-        if sim && crate::sim_models::is_building(reader.handle, parent) {
-            if !self.waiting && std::env::var_os("OPENHOOD_QUERY_TRACE").is_some() {
+        // Until the model is assembled the child keeps its last frame and
+        // the joint retries.
+        if lacks_model(reader, parent) {
+            if !self.traced && std::env::var_os("OPENHOOD_QUERY_TRACE").is_some() {
                 eprintln!(
-                    "SLOTS_FAIL wait=building child={child:016X} parent={parent:016X} bone={:08X}",
+                    "SLOTS_FAIL wait=model child={child:016X} parent={parent:016X} bone={:08X}",
                     self.bone
                 );
             }
-            self.waiting = true;
+            (self.waiting, self.traced) = (true, true);
             return Ok(true);
         }
         self.waiting = false;

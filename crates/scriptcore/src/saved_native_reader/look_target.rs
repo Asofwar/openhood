@@ -235,6 +235,17 @@ pub(super) fn object_joint(
     Ok(Some([x, y, z]))
 }
 
+/// The bone where the rig itself puts it. `None` for an unknown bone.
+pub(super) fn resting_joint(key: Tgi, bone: u32) -> Result<Option<Frame>> {
+    let bytes = resource(key)?;
+    let rig = oh_formats::rig::parse(&bytes)?;
+    if !rig.bones.iter().any(|joint| joint.hash == bone) {
+        return Ok(None);
+    }
+    let frame = resting_bone_frame(&rig, bone).context("invalid resting joint chain")?;
+    Ok(Some(frame))
+}
+
 /// None outside means no pose has been built. None inside means a missing joint.
 pub(super) fn sim_joint(reader: &Reader, target: u64, bone: u32) -> Result<Option<Option<Frame>>> {
     with_pose(reader, target, |skeleton, pose| {
