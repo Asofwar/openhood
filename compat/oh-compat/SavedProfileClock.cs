@@ -144,6 +144,7 @@ namespace OpenHood.Compat
         private SavedProfileClock window;
         private SavedProfileFrameDriver frameDriver;
         private LiveWeather weather;
+        private LiveDeath death;
         private long nextProgress;
         private LiveState state;
         private bool ended;
@@ -259,6 +260,19 @@ namespace OpenHood.Compat
                 workload.window.TargetTicks / 50, log);
         }
 
+        // Minutes count from the start of the prepared window.
+        internal static void RequestDeath(Assembly simInterface, Assembly scriptCore, int minutes, bool direct,
+            Action<string> log)
+        {
+            var workload = installed;
+            if (workload == null || workload.window == null || workload.changeSpeed == null)
+                throw new InvalidOperationException("Requesting a death requires a live interactive window.");
+            if (workload.death != null)
+                throw new InvalidOperationException("A death is already requested.");
+            workload.death = new LiveDeath(workload.gameplay, simInterface, scriptCore, workload.savedHousehold,
+                minutes, direct, workload.window.TargetTicks / 3000, log);
+        }
+
         private static Func<long> BindSelection(Assembly gameplay)
         {
             var marker = gameplay.GetType("Sims3.Gameplay.Core.PlumbBob", true);
@@ -315,6 +329,8 @@ namespace OpenHood.Compat
             long elapsed = workload.window.ObserveElapsedTicks();
             if (workload.weather != null)
                 workload.weather.Observe(elapsed);
+            if (workload.death != null)
+                workload.death.Observe(elapsed);
             var driver = workload.frameDriver;
             if (driver != null && elapsed >= workload.nextProgress)
             {
@@ -351,6 +367,8 @@ namespace OpenHood.Compat
         {
             var workload = installed;
             installed = null;
+            if (workload != null && workload.death != null)
+                workload.death.Stop();
             if (workload != null && workload.frameDriver != null)
                 workload.frameDriver.Dispose();
         }
