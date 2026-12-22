@@ -1068,6 +1068,18 @@ fn a_moved_holder_gives_new_records_to_every_object_down_the_chain() {
 }
 
 #[test]
+fn a_moved_holder_gives_new_sight_bodies_to_every_object_down_the_chain() {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _reader = food_on_a_held_plate();
+    route_candidates::open_sight();
+    route_candidates::assert_sight_follows("untouched", true, &[]);
+    set_object_position(0x80, [850., 0., 840.]);
+    route_candidates::assert_sight_follows("moved holder", true, &[0x81, 0x82]);
+}
+
+#[test]
 fn sight_and_rays_take_the_static_pose_of_a_joint_slot_grandchild() {
     let _fixture = TEST_WORLD
         .lock()
