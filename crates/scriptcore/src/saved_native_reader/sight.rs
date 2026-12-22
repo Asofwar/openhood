@@ -264,6 +264,82 @@ pub(super) mod bridge {
         Some((body(sim_source(shape), state)?, exact))
     }
 
+    /// Where a Sim's body stands: its record and the position of its
+    /// Transform, or a point the record's origin stays near.
+    pub(crate) enum SimStand {
+        At(IndexItem, [f32; 3]),
+        Near(IndexItem, [f32; 3], f32),
+    }
+
+    /// The body a held Sim keeps in the index: its own, posed by the static
+    /// frame of its slot over the holder's Transform. Below an animated link
+    /// only the reach of that link is known.
+    pub(crate) fn sim_stand(
+        reader: &Reader,
+        guid: u64,
+        shape: SavedSpatialShape,
+    ) -> Option<SimStand> {
+        let world = &reader.world;
+        let (item, exact) = sim_record(reader, guid, shape)?;
+        let animated = animated_chain(reader, guid)?;
+        if !animated && exact {
+            let shown = || {
+                let object = world.get(world.handle_for_guid(guid)?)?;
+                world
+                    .saved_world_transform(guid)
+                    .or_else(|| object.world_transform())
+            };
+            let own = world.has_record_frame(guid);
+            let pose = (!own).then(shown).flatten();
+            let pose = pose.or_else(|| world.body_insertion(guid))?;
+            return Some(SimStand::At(item, pose.position));
+        }
+        if !animated && loaded_chain(reader, guid) == Ok(LoadedChain::Linked) {
+            // A slot without a joint shows the child at its static frame.
+            if let Some(pose) = world.body_insertion(guid) {
+                let object = world.get(world.handle_for_guid(guid)?)?;
+                let state = BodyState {
+                    position: pose.position,
+                    rotation: pose.rotation,
+                    shown: object.spatial.query_visible,
+                    visible_for_los: world.visible_for_los(guid),
+                };
+                let item = body(sim_source(shape), state)?;
+                return Some(SimStand::At(item, pose.position));
+            }
+        }
+        let reach = if animated {
+            joint_reach(reader, guid, item.center, 0.)?
+        } else {
+            unshaped_reach(reader, guid)
+        };
+        match reach {
+            UnshapedReach::Point(point, extra) => Some(SimStand::Near(item, point, extra)),
+            _ => None,
+        }
+    }
+
+    /// Whether the pose OpenHood keeps for an object can differ from its
+    /// record because of an animated link: its own link to a bone, or a link
+    /// to a bone or a joint above it. `None` for a broken chain.
+    fn animated_chain(reader: &Reader, guid: u64) -> Option<bool> {
+        let world = &reader.world;
+        let mut current = guid;
+        for depth in 0..world.len() {
+            let object = world.get(world.handle_for_guid(current)?)?;
+            let Some(parent) = object.transform.and_then(|t| t.parent) else {
+                return Some(false);
+            };
+            let joint =
+                || world.has_record_frame(current) || reader.slot_joints.contains_key(&current);
+            if parent.flags[1] != 0 || (depth > 0 && joint()) {
+                return Some(true);
+            }
+            current = parent.guid;
+        }
+        None
+    }
+
     fn sim_source(shape: SavedSpatialShape) -> BodySource {
         match shape {
             SavedSpatialShape::Human => BodySource::Human,
@@ -475,6 +551,7 @@ pub(super) mod bridge {
         let mut current = guid;
         for _ in 0..world.len() {
             match loaded_chain(reader, current) {
+                Ok(LoadedChain::Linked) if animated_chain(reader, current)? => {}
                 Ok(LoadedChain::Linked) => {
                     let (anchor, _) = query_state(reader, current)?;
                     return Some(UnshapedReach::Point(anchor.position, reach));
@@ -799,8 +876,8 @@ pub(super) mod bridge {
 
 #[cfg(native_stubs)]
 pub(crate) use bridge::{
-    can_see_object, chain_gap, model_box_record, sim_record, tree_record, unshaped_in_range,
-    unshaped_reach,
+    can_see_object, chain_gap, model_box_record, sim_record, sim_stand, tree_record,
+    unshaped_in_range, unshaped_reach, SimStand,
 };
 #[cfg(all(native_stubs, test))]
 pub(crate) use bridge::{seed_bone_reach, sight_answer};

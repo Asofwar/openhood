@@ -25,7 +25,7 @@ use crate::{
     saved_native_reader::{
         component_queries::on_roof,
         footprints::scripted,
-        line_of_sight::Shape,
+        line_of_sight::{IndexItem, Shape},
         map_tag::{self, Bounds},
         sight, sim_shape, Reader,
     },
@@ -695,16 +695,15 @@ impl OwnAreas {
         // Sims come from the tiles under the area and from the world index
         // around them. Both reach any body that overlaps the area.
         let disc = sim_disc(shape, lot.dimensions()).ok_or(Unsupported);
-        let [x, z, radius] = answered("area_sim_disc", disc, || detail(""))?;
-        let floor = lot.floor_at(LotPoint { x, y: 0., z }, at, false);
-        let floor = answered("area_sim_floor", floor, || detail(""))?;
-        let [wx, wz] = lot.world_xz([x, z]);
+        let disc = answered("area_sim_disc", disc, || detail(""))?;
+        let query = SimQuery::new(lot, shape, disc, at);
+        let query = answered("area_sim_floor", query, || detail(""))?;
         for object in reader.world.iter() {
             let id = object.guid;
             if !object.spatial.sim || ignore(id) {
                 continue;
             }
-            match sim_overlap(reader, lot, id, ([wx, floor, wz], radius), at, shape) {
+            match sim_overlap(reader, lot, id, &query, at, shape) {
                 Some(false) => {}
                 // A decided answer needs no exception.
                 _ if verdict.fail.is_some() => break,
@@ -730,42 +729,33 @@ impl OwnAreas {
 
 /// Whether a Sim on the area's level stands on the area. The original draws
 /// a human body as an octagon and any other as the rectangle of its box.
-/// `None` is a body near the area without an exact upright pose, or one over
-/// the area that the original's Sim query, a sphere around `centre`, may
-/// still miss.
+/// A held Sim counts with its own body. `None` is a body near the area
+/// without an exact upright pose, or one on the rim of the Sim query.
 fn sim_overlap(
     reader: &Reader,
     lot: &LotView,
     guid: u64,
-    (centre, radius): ([f32; 3], f32),
+    query: &SimQuery,
     level: i32,
     area: &[[f32; 2]],
 ) -> Option<bool> {
-    let shape = sim_shape(reader, guid)?;
-    let (body, exact) = sight::sim_record(reader, guid, shape)?;
-    if !exact {
-        // Such a Sim hangs on a slot whose exact frame is not known, but how
-        // far its body can stand from there is.
-        let sight::UnshapedReach::Point([x, _, z], extra) = sight::unshaped_reach(reader, guid)
-        else {
-            return None;
-        };
-        let reach = radius + body.bound_squared.sqrt() + extra;
-        return ((x - centre[0]).hypot(z - centre[2]) > reach + 1e-3).then_some(false);
-    }
-    let [dx, dy, dz]: [f32; 3] = std::array::from_fn(|i| body.center[i] - centre[i]);
-    let reach = radius + body.bound_squared.sqrt();
-    // A tolerance for the rounding of the squared sums of the original.
-    let flat = (dx * dx + dz * dz).sqrt();
-    if flat > reach + 1e-3 {
+    let state = reader.world.get(reader.world.handle_for_guid(guid)?)?;
+    if !state.spatial.query_visible {
+        // Both queries take only the records of shown objects.
         return Some(false);
     }
-    let state = reader.world.get(reader.world.handle_for_guid(guid)?)?;
-    let position = reader
-        .world
-        .saved_world_transform(guid)
-        .or_else(|| state.world_transform())?
-        .position;
+    let shape = sim_shape(reader, guid)?;
+    let (body, position) = match sight::sim_stand(reader, guid, shape)? {
+        sight::SimStand::At(body, position) => (body, position),
+        sight::SimStand::Near(body, [x, _, z], extra) => {
+            let reach = query.radius + body.bound_squared.sqrt() + extra;
+            return (query.flat([x, z]) > reach + 1e-3).then_some(false);
+        }
+    };
+    let found = query.finds(&body);
+    if found == Some(false) {
+        return Some(false);
+    }
     if lot.nearest_level(lot.local(position), false).ok()? != level {
         return Some(false);
     }
@@ -793,8 +783,88 @@ fn sim_overlap(
     if !overlap(&corners, bounds(&corners)?, area, bounds(area)?) {
         return Some(false);
     }
-    let near = (flat * flat + dy * dy).sqrt() <= reach - 1e-3;
-    (near && state.spatial.query_visible).then_some(true)
+    found
+}
+
+/// The original's Sim queries for an area: a sphere around the whole tiles
+/// under it and one over each of them, on the area's floor.
+struct SimQuery {
+    /// World `[x, z]` and radius of the wide sphere.
+    centre: [f32; 2],
+    radius: f32,
+    /// Heights the centre of the wide sphere may have.
+    wide: [f32; 2],
+    /// Lowest and highest centre of all the spheres.
+    span: [f32; 2],
+}
+
+impl SimQuery {
+    /// Lift of a sphere over a pool or a platform.
+    const LIFT: f32 = 2.75;
+
+    fn new(
+        lot: &LotView,
+        shape: &[[f32; 2]],
+        [x, z, radius]: [f32; 3],
+        level: i32,
+    ) -> Result<Self, Unsupported> {
+        let [left, top, right, bottom] = bounds(shape).ok_or(Unsupported)?;
+        let [width, depth] = lot.dimensions();
+        let tiles = |low: f32, high: f32, size: f32| {
+            (low.floor().max(0.) as i32)..(high.ceil().min(size) as i32)
+        };
+        let floor = lot.floor_at(LotPoint { x, y: 0., z }, level, false)?;
+        let mut lifted = false;
+        let mut span = [floor; 2];
+        for tile_z in tiles(top, bottom, depth) {
+            for tile_x in tiles(left, right, width) {
+                let [x, z] = [tile_x as f32 + 0.5, tile_z as f32 + 0.5];
+                let mut y = lot.floor_at(LotPoint { x, y: 0., z }, level, false)?;
+                if matches!(lot.foundation_kind([tile_x, tile_z], level)?, Some(3 | 6)) {
+                    lifted = true;
+                    y += Self::LIFT;
+                }
+                span = [span[0].min(y), span[1].max(y)];
+            }
+        }
+        // Which tile lifts the wide sphere is only known when all agree.
+        let top = if lifted { floor + Self::LIFT } else { floor };
+        Ok(Self {
+            centre: lot.world_xz([x, z]),
+            radius,
+            wide: [floor, top],
+            span: [span[0], span[1].max(top)],
+        })
+    }
+
+    fn flat(&self, [x, z]: [f32; 2]) -> f32 {
+        (x - self.centre[0]).hypot(z - self.centre[1])
+    }
+
+    /// Whether a query takes a body: its centre, or the lower end of a human
+    /// capsule, lies within the radius and the body's bound. `None` on the
+    /// rim, where the rounding of the original decides.
+    fn finds(&self, body: &IndexItem) -> Option<bool> {
+        let [x, y, z] = body.center;
+        let foot = match body.shape {
+            Shape::Capsule { half_height, .. } => y - half_height,
+            Shape::Box { .. } => y,
+        };
+        let flat = self.flat([x, z]);
+        let reach = self.radius + body.bound_squared.sqrt();
+        let apart = |[low, high]: [f32; 2]| {
+            let off = |y: f32| (low - y).max(y - high).max(0.);
+            flat.hypot(off(y).min(off(foot)))
+        };
+        // The wide sphere holds the circles of the tiles on its own floor.
+        if apart(self.span) > reach + 1e-3 {
+            return Some(false);
+        }
+        self.wide
+            .iter()
+            .all(|&y| apart([y; 2]) <= reach - 1e-3)
+            .then_some(true)
+    }
 }
 
 /// Centre `[x, z]` and radius of the original's Sim query for an area:
