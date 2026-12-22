@@ -2076,3 +2076,21 @@ fn a_parent_on_another_level_without_a_move_takes_the_shapes_of_its_children_the
     }
     Ok(())
 }
+
+/// Nothing is registered for the chairs of a table outside every lot.
+#[test]
+fn a_parent_outside_every_lot_leaves_its_children_without_shapes() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _resources = mount_stage_and_lots(&[(5, 30.)])?;
+    let mounted = mount_owner_on_a_stage_at(0.1)?;
+    move_stage_to([50.25, 0.1, 40.25]);
+    assert_unregistered();
+    move_stage_to([30.25, 0.1, 40.25]);
+    assert_eq!(registered_place(), None);
+    let on_the_stage = outline_on_the_stage().map(|[x, z]| [x + 3.75, z + 0.75]);
+    assert_outline(&shape_outline(), &on_the_stage);
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
