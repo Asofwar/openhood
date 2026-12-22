@@ -8,7 +8,7 @@ use oh_formats::lot_routing::PortalEndpoint;
 
 use super::{
     planner::{
-        connectivity::LotConnectivity,
+        connectivity::{refresh_area, LotConnectivity},
         portal_cost::{PortalObject, PortalVariant},
         portal_search::NodePoint,
         tunnels::{footprint_id, LOCK, TUNNEL},
@@ -35,7 +35,7 @@ impl super::world::SavedSearchWorld<'_> {
             let lot = Arc::make_mut(&mut current.connectivity);
             lot.lock_callbacks = enabled;
             if let Some(changes) = changes {
-                if let Some(snapshot) = &changes.rebuilt {
+                if let Some(snapshot) = changes.rebuilt.get() {
                     lot.clone_from(snapshot.as_ref());
                     lot.lock_callbacks = enabled;
                     current.main_entrance = lot.main_entrance;
@@ -44,10 +44,36 @@ impl super::world::SavedSearchWorld<'_> {
                 if self.replay_lot(*id, lot, edits, changes)? {
                     current.main_entrance = lot.main_entrance;
                 }
+                // Building changes the lot again and again, so there the areas
+                // wait until they are needed, or until it ends.
+                let ready = lot.tunnels_built && lot.areas.iter().all(|area| area.connected);
+                if !ready && edits.editing() != Some(*id) && self.connect_lot(*id, lot).is_ok() {
+                    current.main_entrance = lot.main_entrance;
+                    let _ = changes.rebuilt.set(Box::new(lot.clone()));
+                }
             }
         }
         self.portals = updated;
         self.updated_exits.take();
+        Ok(())
+    }
+
+    /// Connect all areas of the table that are not ready yet.
+    pub(crate) fn connect_lot(
+        &self,
+        id: u64,
+        lot: &mut LotConnectivity,
+    ) -> Result<(), Unsupported> {
+        let view = self.lot_portals(id, None).ok_or(Unsupported)?;
+        if !view.rebuild(lot)? {
+            return Err(Unsupported);
+        }
+        for index in 0..lot.areas.len() {
+            let area = u16::try_from(index).map_err(|_| Unsupported)?;
+            if !refresh_area(&view, lot, area)? {
+                return Err(Unsupported);
+            }
+        }
         Ok(())
     }
 
@@ -114,7 +140,7 @@ impl super::world::SavedSearchWorld<'_> {
                 self.replay_lot(lot, &mut current, edits, changes)?;
                 (Cow::Owned(current), None)
             }
-            Some(changes) => match changes.rebuilt.as_deref() {
+            Some(changes) => match changes.rebuilt.get().map(|table| &**table) {
                 Some(snapshot) => (Cow::Borrowed(snapshot), None),
                 None => (saved, Some(&changes.permissions)),
             },
@@ -199,14 +225,19 @@ fn instantiate(
 
 /// A portal is shared by the lot list and up to two area tables. Preserve
 /// this identity even when the serialized table and lot list differ in order.
-fn update_properties(lot: &mut LotConnectivity, edits: &LotEdits) {
-    if edits.costs.is_empty() && edits.permissions.is_empty() {
+/// The tunnel of a portal inside one area has a copy of its cost.
+pub(super) fn update_properties(
+    lot: &mut LotConnectivity,
+    costs: &BTreeMap<u64, f32>,
+    permissions: &BTreeMap<u64, u64>,
+) {
+    if costs.is_empty() && permissions.is_empty() {
         return;
     }
     let mut replacements = BTreeMap::new();
     let mut update = |reference: &mut Arc<PortalObject>| {
-        let cost = edits.costs.get(&reference.owner);
-        let permissions = edits.permissions.get(&reference.owner);
+        let cost = costs.get(&reference.owner);
+        let permissions = permissions.get(&reference.owner);
         if cost.is_some() || permissions.is_some() {
             let replacement = replacements.entry(reference.id).or_insert_with(|| {
                 Arc::new(PortalObject {
@@ -224,6 +255,12 @@ fn update_properties(lot: &mut LotConnectivity, edits: &LotEdits) {
     for area in &mut lot.areas {
         for portal in area.portals.iter_mut().flatten().chain(&mut area.internal) {
             update(portal);
+        }
+    }
+    for portal in replacements.values() {
+        let ids = [TUNNEL, LOCK].map(|kind| footprint_id(portal.number, kind));
+        for shape in lot.footprints.iter_mut().filter(|f| ids.contains(&f.id)) {
+            shape.cost = portal.cost;
         }
     }
 }
@@ -282,7 +319,7 @@ fn replay(
     changes: &LotEdits,
     locate: impl Fn(NodePoint) -> Result<u16, Unsupported>,
 ) -> Result<bool, Unsupported> {
-    update_properties(lot, changes);
+    update_properties(lot, &changes.costs, &changes.permissions);
     for &area in &changes.dirty_areas {
         if let Some(record) = lot.areas.get_mut(usize::from(area)) {
             record.connected = false;

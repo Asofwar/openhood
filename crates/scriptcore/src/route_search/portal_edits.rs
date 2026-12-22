@@ -2,9 +2,14 @@
 //! Destroying an external handle releases access to the object, but does
 //! not remove the portal from the lot.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::OnceLock,
+};
 
 use oh_formats::lot_routing::{PortalCost, PortalEndpoint};
+
+use super::world_portal_sync::update_properties;
 
 const HANDLE_TYPE: u32 = 0x2800_0000;
 const INDEX_MASK: u32 = 0x00ff_ffff;
@@ -22,7 +27,9 @@ pub(crate) struct LotEdits {
     #[cfg(native_stubs)]
     pub(super) entrance: Entrance,
     pub(super) dirty_areas: BTreeSet<u16>,
-    pub(super) rebuilt: Option<Box<super::planner::connectivity::LotConnectivity>>,
+    /// The tables with all edits below. The first search after an edit keeps
+    /// what it had to build, so that the next ones need not build it again.
+    pub(super) rebuilt: OnceLock<Box<super::planner::connectivity::LotConnectivity>>,
     /// Kept in order because removal swaps in the last portal.
     pub(super) changes: Vec<Change>,
     /// Only the last cost assigned to each saved owner matters.
@@ -43,7 +50,7 @@ impl LotEdits {
 impl LotEdits {
     /// The tables of the lot need more than new costs, permissions and doors.
     pub(super) fn awaits_rebuild(&self) -> bool {
-        self.rebuilt.is_none() && (self.structural() || self.entrance.refresh_boundary)
+        self.rebuilt.get().is_none() && (self.structural() || self.entrance.refresh_boundary)
     }
 }
 
@@ -124,7 +131,7 @@ impl PortalEdits {
     pub(crate) fn set_entrance(&mut self, lot: u64, entrance: Entrance) {
         let edits = self.lots.entry(lot).or_default();
         edits.entrance = entrance;
-        edits.rebuilt = None;
+        edits.rebuilt = OnceLock::new();
     }
 
     /// Retain a completed boundary update without ending a build session.
@@ -134,7 +141,7 @@ impl PortalEdits {
         lot: u64,
         current: super::planner::connectivity::LotConnectivity,
     ) {
-        self.lots.entry(lot).or_default().rebuilt = Some(Box::new(current));
+        self.lots.entry(lot).or_default().rebuilt = Box::new(current).into();
     }
 
     #[cfg(native_stubs)]
@@ -184,7 +191,7 @@ impl PortalEdits {
             return;
         }
         let edits = self.lots.entry(lot).or_default();
-        edits.rebuilt = None;
+        edits.rebuilt = OnceLock::new();
         if room == 0 {
             edits.dirty_areas.extend(0..16);
         } else {
@@ -197,7 +204,7 @@ impl PortalEdits {
     #[cfg(native_stubs)]
     pub(crate) fn mark_lot(&mut self, lot: u64, areas: usize) {
         let edits = self.lots.entry(lot).or_default();
-        edits.rebuilt = None;
+        edits.rebuilt = OnceLock::new();
         edits.dirty_areas.extend((0..areas).map(|area| area as u16));
     }
 
@@ -207,7 +214,7 @@ impl PortalEdits {
             return;
         }
         let edits = self.lots.entry(lot).or_default();
-        edits.rebuilt = None;
+        edits.rebuilt = OnceLock::new();
         edits.dirty_areas.extend(sides.iter().copied());
     }
 
@@ -230,7 +237,7 @@ impl PortalEdits {
     pub(crate) fn pending(&self) -> impl Iterator<Item = u64> + '_ {
         self.lots
             .iter()
-            .filter_map(|(&id, edits)| edits.rebuilt.is_none().then_some(id))
+            .filter_map(|(&id, edits)| edits.rebuilt.get().is_none().then_some(id))
     }
 
     /// Publishing a world rebuild does not end a Build/Buy session.
@@ -240,7 +247,7 @@ impl PortalEdits {
         lot: u64,
         current: super::planner::connectivity::LotConnectivity,
     ) {
-        self.lots.entry(lot).or_default().rebuilt = Some(Box::new(current));
+        self.lots.entry(lot).or_default().rebuilt = Box::new(current).into();
     }
 
     pub(crate) fn add(
@@ -251,7 +258,7 @@ impl PortalEdits {
         flags: i32,
         permissions: u64,
     ) -> u32 {
-        self.lots.entry(lot).or_default().rebuilt = None;
+        self.lots.entry(lot).or_default().rebuilt = OnceLock::new();
         let index = self.added.len();
         let edge = portal.owner as u16 == 0x1205;
         self.added.push(AddedPortal {
@@ -276,13 +283,13 @@ impl PortalEdits {
 
     pub(crate) fn remove_pair(&mut self, lot: u64, pair: PortalCost) {
         let edits = self.lots.entry(lot).or_default();
-        edits.rebuilt = None;
+        edits.rebuilt = OnceLock::new();
         edits.changes.push(Change::RemovePair(pair));
     }
 
     pub(crate) fn remove(&mut self, lot: u64, owner: u64) {
         let data = self.lots.entry(lot).or_default();
-        data.rebuilt = None;
+        data.rebuilt = OnceLock::new();
         data.costs.remove(&owner);
         data.permissions.remove(&owner);
         data.changes.push(Change::Remove(owner));
@@ -293,7 +300,7 @@ impl PortalEdits {
     #[cfg(any(native_stubs, test))]
     pub(crate) fn hide(&mut self, lot: u64, owner: u64) {
         let data = self.lots.entry(lot).or_default();
-        data.rebuilt = None;
+        data.rebuilt = OnceLock::new();
         data.hidden.insert(owner);
     }
 
@@ -301,16 +308,19 @@ impl PortalEdits {
     pub(crate) fn show(&mut self, owner: u64) {
         for data in self.lots.values_mut() {
             if data.hidden.remove(&owner) {
-                data.rebuilt = None;
+                data.rebuilt = OnceLock::new();
             }
         }
     }
 
     pub(crate) fn set_permissions(&mut self, lot: u64, owner: u64, flags: u32) {
         let data = self.lots.entry(lot).or_default();
-        data.rebuilt = None;
         let mask = u64::from(flags);
         data.permissions.insert(owner, mask);
+        if let Some(table) = data.rebuilt.get_mut() {
+            let permissions = BTreeMap::from([(owner, mask)]);
+            update_properties(table, &BTreeMap::new(), &permissions);
+        }
         // The edit applies to the portals now on the lot. Keep previously
         // removed handles and any later additions independent of this write.
         for change in data.changes.iter().rev() {
@@ -325,8 +335,12 @@ impl PortalEdits {
     }
 
     pub(crate) fn set_cost(&mut self, lot: u64, owner: u64, cost: f32) {
-        self.lots.entry(lot).or_default().rebuilt = None;
-        self.lots.entry(lot).or_default().costs.insert(owner, cost);
+        let data = self.lots.entry(lot).or_default();
+        data.costs.insert(owner, cost);
+        if let Some(table) = data.rebuilt.get_mut() {
+            let costs = BTreeMap::from([(owner, cost)]);
+            update_properties(table, &costs, &BTreeMap::new());
+        }
         for added in &mut self.added {
             if added.lot == lot && added.portal.owner == owner {
                 added.portal.cost = cost;
@@ -363,7 +377,7 @@ impl PortalEdits {
         };
         added.variants.push((points, availability));
         let lot = added.lot;
-        self.lots.entry(lot).or_default().rebuilt = None;
+        self.lots.entry(lot).or_default().rebuilt = OnceLock::new();
         true
     }
 }

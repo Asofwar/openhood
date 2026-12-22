@@ -166,16 +166,17 @@ struct Door {
 
 /// The first such door of the world, with nothing else in its room's tile.
 fn door() -> Door {
+    let lots = {
+        let readers = READERS.lock().unwrap();
+        let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+        routing.lots.iter().map(|lot| lot.id()).collect()
+    };
+    door_on(lots).expect("a door into the open")
+}
+
+fn door_on(ids: Vec<u64>) -> Option<Door> {
     let readers = READERS.lock().unwrap();
     let reader = readers.active.as_ref().unwrap();
-    let ids: Vec<u64> = reader
-        .routing
-        .as_ref()
-        .unwrap()
-        .lots
-        .iter()
-        .map(|l| l.id())
-        .collect();
     let found = query_world(reader, RouteFilter::default(), |world| {
         for id in ids {
             let Some(map) = world.lot_portals(id, None) else {
@@ -208,7 +209,7 @@ fn door() -> Door {
         }
         Ok(None)
     });
-    found.unwrap().expect("a door into the open")
+    found.unwrap()
 }
 
 fn lot_placement(
@@ -487,4 +488,165 @@ fn rooms_of(lot: u64) -> Vec<Vec<u8>> {
         package.read(entry).unwrap().into_owned()
     };
     grids.chain([walls]).map(read).collect()
+}
+
+/// The whole table of a lot as a search sees it.
+fn whole_table(lot: u64) -> crate::route_search::planner::connectivity::LotConnectivity {
+    let readers = READERS.lock().unwrap();
+    let reader = readers.active.as_ref().unwrap();
+    let read = query_world(reader, RouteFilter::default(), |world| {
+        let map = world.lot_portals(lot, None).ok_or(Unsupported)?;
+        Ok((*map.lot.connectivity).clone())
+    });
+    read.unwrap()
+}
+
+/// Whether the next search has to build anything on the lot.
+fn waits(lot: u64) -> bool {
+    let readers = READERS.lock().unwrap();
+    let edits = &readers.active.as_ref().unwrap().portal_edits;
+    let waits = edits.pending().any(|id| id == lot);
+    waits
+}
+
+/// Forgets the table, so that the next search builds every area again.
+fn forget_table(lot: u64) {
+    let areas = whole_table(lot).areas.len();
+    let mut readers = READERS.lock().unwrap();
+    let edits = &mut readers.active.as_mut().unwrap().portal_edits;
+    edits.mark_lot(lot, areas);
+}
+
+fn editing(lot: u64, editing: bool) {
+    let mut readers = READERS.lock().unwrap();
+    let edits = &mut readers.active.as_mut().unwrap().portal_edits;
+    edits.mode(editing, lot);
+}
+
+/// Leaves build mode after new ground, which builds every area once.
+fn leave_new_ground(lot: u64) {
+    editing(lot, true);
+    {
+        let mut readers = READERS.lock().unwrap();
+        let routing = readers.active.as_mut().unwrap().routing.as_mut();
+        routing.unwrap().dirty_lots.insert(lot);
+    }
+    finish_editor_routing();
+}
+
+/// When build mode ends, the scripts give every door its cost again. That and
+/// other changes of a passage must not cost each later search the whole lot.
+#[test]
+#[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+fn a_changed_passage_leaves_the_table_of_its_lot_ready() {
+    use crate::saved_native_reader::{
+        rooms::changes::door_lock, set_portal_cost, set_portal_permissions,
+    };
+    options::with_p01(|_| {
+        let door = door();
+        // Its passage lies inside one area, so a tunnel has the cost as well.
+        let inner = {
+            let readers = READERS.lock().unwrap();
+            let reader = readers.active.as_ref().unwrap();
+            let lots = reader.routing.as_ref().unwrap().lots.iter();
+            let lots: Vec<_> = lots.map(|lot| lot.id()).collect();
+            let found = query_world(reader, RouteFilter::default(), |world| {
+                Ok(lots.into_iter().find_map(|id| {
+                    let map = world.lot_portals(id, None)?;
+                    let mut portals = map.lot.connectivity.portal_list.iter();
+                    let inner = portals.find(|p| {
+                        let object = reader.world.handle_for_guid(p.owner);
+                        let object = object.and_then(|handle| reader.world.get(handle));
+                        p.sides[0] == p.sides[1]
+                            && p.sides[0] != u16::MAX
+                            && object.is_some_and(|object| object.group == id)
+                    })?;
+                    Some((id, inner.owner))
+                }))
+            });
+            found.unwrap().expect("a passage inside an area")
+        };
+        for (lot, owner) in [(door.lot, door.owner), inner] {
+            leave_new_ground(lot);
+            assert!(!waits(lot));
+            let ready = |changed: &str| {
+                assert!(!waits(lot), "{changed}");
+                let kept = whole_table(lot);
+                assert!(kept.tunnels_built && kept.areas.iter().all(|area| area.connected));
+                let route = walk(&door);
+                forget_table(lot);
+                assert_eq!(whole_table(lot), kept, "{changed}");
+                assert_eq!(walk(&door), route, "{changed}");
+                assert!(!waits(lot), "{changed}");
+                kept
+            };
+            let first = ready("ground");
+            assert_eq!(set_portal_cost(owner, 77.), 1);
+            let costly = ready("cost");
+            assert_ne!(costly, first);
+            let tunnels = |cost: f32| {
+                let shapes = costly.footprints.iter();
+                shapes.filter(|shape| shape.cost == cost).count()
+            };
+            assert_eq!(tunnels(77.) != 0, owner == inner.1);
+            assert_eq!(set_portal_permissions(owner, 0x100), 1);
+            assert_ne!(ready("permissions"), costly);
+            // The first search after these builds the table and keeps it.
+            door_lock(owner, true);
+            assert!(waits(lot));
+            whole_table(lot);
+            ready("lock");
+            assert_eq!(remove_portals(owner), 1);
+            assert!(waits(lot));
+            whole_table(lot);
+            ready("removed");
+        }
+        assert_eq!(refusals(), [""; 0]);
+    });
+}
+
+/// Prints what a route through a door costs once the door has another cost.
+#[test]
+#[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+fn the_time_of_a_route_after_a_door_changed_its_cost() {
+    options::with_p01(|_| {
+        let mut lots: Vec<_> = {
+            let readers = READERS.lock().unwrap();
+            let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+            let size = |[.., width, depth]: [f32; 4]| width * depth;
+            let lots = routing.lots.iter();
+            lots.map(|lot| (size(lot.local_bounds()), lot.id()))
+                .collect()
+        };
+        lots.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let mut lots = lots.into_iter();
+        let door = lots.find_map(|(_, lot)| door_on(vec![lot])).unwrap();
+        let time = |what: &str| {
+            for _ in 0..3 {
+                let start = std::time::Instant::now();
+                let route = walk(&door);
+                eprintln!(
+                    "COST lot={:016X} {what} {:?} {:?}",
+                    door.lot,
+                    start.elapsed(),
+                    route.0
+                );
+            }
+        };
+        time("saved");
+        leave_new_ground(door.lot);
+        time("left");
+        assert_eq!(
+            crate::saved_native_reader::set_portal_cost(door.owner, 3.),
+            1
+        );
+        time("cost");
+        forget_table(door.lot);
+        time("built once");
+        // Build mode keeps no table, as every change did before.
+        editing(door.lot, true);
+        forget_table(door.lot);
+        time("built each time");
+        editing(door.lot, false);
+    });
 }

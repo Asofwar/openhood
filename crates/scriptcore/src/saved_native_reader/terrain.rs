@@ -5,7 +5,7 @@ use crate::{
     route_plan::Unsupported,
     route_search::{
         planner::{
-            connectivity::{refresh_area, LotConnectivity},
+            connectivity::LotConnectivity,
             streets::{world::nearest_component, Components},
             world_grid::WorldGrid,
         },
@@ -77,16 +77,7 @@ fn connect(
     id: u64,
     mut lot: LotConnectivity,
 ) -> Result<LotConnectivity, Unsupported> {
-    let view = world.lot_portals(id, None).ok_or(Unsupported)?;
-    if !view.rebuild(&mut lot)? {
-        return Err(Unsupported);
-    }
-    for index in 0..lot.areas.len() {
-        let area = u16::try_from(index).map_err(|_| Unsupported)?;
-        if !refresh_area(&view, &mut lot, area)? {
-            return Err(Unsupported);
-        }
-    }
+    world.connect_lot(id, &mut lot)?;
     Ok(lot)
 }
 
