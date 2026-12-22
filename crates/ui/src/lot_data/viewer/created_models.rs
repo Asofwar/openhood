@@ -285,7 +285,7 @@ mod tests {
         show(&mut objects, &[placement], |key| {
             (key == product).then(|| Contact {
                 lines: vec![[[-0.5, -0.5], [0.5, -0.5]]],
-                opening: false,
+                fills: None,
             })
         })?;
         assert_eq!(objects.walls_of_guid(5), Some(vec![wall]));

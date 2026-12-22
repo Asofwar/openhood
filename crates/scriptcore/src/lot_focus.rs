@@ -126,6 +126,18 @@ pub const GET_EDITED_LOT_SYMBOL_V1: &[u8] = b"openhood_edited_lot_v1\0";
 pub type BuildModeV1 = extern "system" fn() -> i32;
 pub const BUILD_MODE_SYMBOL_V1: &[u8] = b"openhood_build_mode_v1\0";
 
+/// Identifies the answers of [`DoorStaysV1`] for the doors of a lot: they are asked for
+/// again when it changes. Zero while every door hides with its lowered wall.
+pub type DoorRuleV1 = extern "system" fn(u64) -> u64;
+pub const DOOR_RULE_SYMBOL_V1: &[u8] = b"openhood_door_rule_v1\0";
+
+/// Whether a door stays in sight in live mode while its wall is down, or a negative
+/// number when that cannot be told now. The answer can come from the scripts: only the
+/// thread that runs the steps may ask, between two steps and without a lock, once for
+/// each time the wall goes down.
+pub type DoorStaysV1 = extern "system" fn(u64) -> i32;
+pub const DOOR_STAYS_SYMBOL_V1: &[u8] = b"openhood_door_stays_v1\0";
+
 /// Moves a world point into the stationary frame of a houseboat's lot.
 pub type PointOnHouseboatV1 = extern "system" fn(u64, Option<&mut [f32; 3]>);
 pub const POINT_ON_HOUSEBOAT_SYMBOL_V1: &[u8] = b"openhood_point_on_houseboat_v1\0";

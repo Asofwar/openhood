@@ -251,7 +251,7 @@ impl OpenLot {
             &floors,
             &base.room_surfaces,
             &base.wall_heights,
-            &cuts.floors,
+            &cuts,
         )?;
         self.structures = if let Some(structures) = rebuilt {
             let (mesh, issues) = structures.upload(device, queue, preview, |key| {

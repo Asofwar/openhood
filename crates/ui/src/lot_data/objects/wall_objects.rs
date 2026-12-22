@@ -12,12 +12,18 @@ const GRID_EPSILON: f32 = 0.001;
 /// Start and end of a line on the floor plan, in the object's own axes.
 pub(in crate::lot_data) type Line = [[f32; 2]; 2];
 
+/// What an object is to the opening it fills.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::lot_data) enum Fills {
+    Door,
+    Window,
+}
+
 /// How a product that hides with walls touches them.
 #[derive(Clone, Debug, Default)]
 pub(in crate::lot_data) struct Contact {
     pub lines: Vec<Line>,
-    /// It is a door or a window.
-    pub opening: bool,
+    pub fills: Option<Fills>,
 }
 
 /// The walls a placement hides with.
@@ -25,8 +31,8 @@ pub(in crate::lot_data) struct Contact {
 pub(in crate::lot_data) struct Behind {
     /// Walls it stands on. Nothing hides it when there are none.
     pub walls: Vec<u32>,
-    /// It is a door or a window, which build mode leaves in place.
-    pub opening: bool,
+    /// Build mode leaves doors and windows in place.
+    pub fills: Option<Fills>,
     /// It is a part of a low wall, which goes only with all walls of its level.
     pub low_wall: bool,
 }
@@ -97,7 +103,7 @@ impl WallObjects {
         });
         Some(Behind {
             walls: walls.map(|wall| wall.id).collect(),
-            opening: contact.opening,
+            fills: contact.fills,
             low_wall: false,
         })
     }
@@ -160,6 +166,51 @@ fn stands_on([from, to]: [[u32; 2]; 2], cell: f32, a: Vec2, b: Vec2) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_painting_on_a_diagonal_wall_hides_with_that_wall_only() -> anyhow::Result<()> {
+        let mut lot = crate::lot_data::demo::courtyard();
+        let mut wall = lot.walls[0].clone();
+        wall.room = None;
+        // Both diagonals of the cell (4, 4), its sides, and the next diagonals in line.
+        let edges = [
+            [[4, 4], [5, 5]],
+            [[4, 5], [5, 4]],
+            [[4, 4], [5, 4]],
+            [[4, 4], [4, 5]],
+            [[5, 5], [6, 6]],
+            [[3, 6], [4, 5]],
+        ];
+        lot.walls = (0..)
+            .zip(edges)
+            .map(|(id, [from, to])| oh_world::lot::WallSpec {
+                id,
+                from,
+                to,
+                ..wall.clone()
+            })
+            .collect();
+        let mut walls = WallObjects::new(&lot, &[]);
+        let painting = lot.objects[0].model.0;
+        let contact = Contact {
+            lines: vec![[[-0.5, -0.5], [0.5, -0.5]]],
+            fills: None,
+        };
+        walls.learn(painting, || Some(contact));
+        // Half a cell in front of the middle of the wall, on either side of it.
+        for (eighth, expected) in [(1, 1), (3, 0), (5, 1), (7, 0)] {
+            let yaw = std::f32::consts::FRAC_PI_4 * eighth as f32;
+            let stand = Stand {
+                level: wall.level,
+                origin: Vec2::splat(4.5) + Vec2::new(yaw.sin(), yaw.cos()) * 0.5,
+                yaw,
+                scale: 1.,
+            };
+            let behind = walls.behind(painting, stand).unwrap();
+            assert_eq!(behind.walls, [expected], "turned by {eighth}/8");
+        }
+        Ok(())
+    }
 
     #[test]
     fn a_wall_object_hides_with_the_walls_behind_it_only() {

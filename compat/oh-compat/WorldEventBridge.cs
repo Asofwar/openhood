@@ -415,8 +415,10 @@ namespace OpenHood.Compat
             try
             {
                 object value;
-                if (!Invoke(world, id, new object[] { guid }, out value) || !(value is int)) return 0;
-                result = (int)value;
+                if (!Invoke(world, id, new object[] { guid }, out value)) return 0;
+                if (value is bool) result = (bool)value ? 1 : 0;
+                else if (value is int) result = (int)value;
+                else return 0;
                 return 1;
             }
             catch (Exception error)

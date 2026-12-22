@@ -6,6 +6,8 @@ pub(crate) mod changes;
 pub(crate) mod demolition;
 #[cfg(native_stubs)]
 pub(crate) mod design;
+#[cfg(native_stubs)]
+mod door_sight;
 pub(crate) mod entrance;
 pub(crate) mod features;
 mod finishes;
