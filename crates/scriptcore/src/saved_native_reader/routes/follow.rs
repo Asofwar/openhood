@@ -29,7 +29,7 @@ pub(crate) mod walk;
 pub(in crate::saved_native_reader) use advance::TravelClock;
 pub(crate) use advance::{advance_routes, routing_motion, set_travel_interval};
 #[cfg(all(test, native_stubs))]
-pub(in crate::saved_native_reader) use hourly::oh_sim_hour_v1;
+pub(in crate::saved_native_reader) use hourly::oh_sim_hour_v2;
 
 #[cfg(test)]
 pub(super) mod tests;
@@ -76,7 +76,7 @@ pub(in crate::saved_native_reader) struct Follower {
 
 impl Follower {
     #[cfg(test)]
-    pub(super) fn without_paths() -> Self {
+    pub(in crate::saved_native_reader) fn without_paths() -> Self {
         Self {
             slot: 0,
             run: 1,

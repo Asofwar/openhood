@@ -45,7 +45,7 @@ pub(crate) mod world_lot_goals;
 #[cfg(native_stubs)]
 mod world_path;
 mod world_portal_area;
-mod world_portal_sync;
+pub(crate) mod world_portal_sync;
 pub(crate) mod world_portals;
 pub(crate) mod world_slots;
 pub(crate) mod world_space;

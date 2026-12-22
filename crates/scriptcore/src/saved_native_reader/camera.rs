@@ -53,6 +53,28 @@ impl ObjectFollow {
     }
 }
 
+/// Where an object is in the world, on whichever lot. The result is 0 for an
+/// object without a place, which the scripts' camera does not follow either.
+#[allow(unsafe_code)]
+#[no_mangle]
+pub extern "system" fn openhood_object_position_v1(guid: u64, out: Option<&mut [f32; 3]>) -> i32 {
+    let position = READERS.read().ok().and_then(|readers| {
+        let follow = ObjectFollow {
+            guid,
+            offset: [0.; 3],
+            closing: false,
+        };
+        follow.target(readers.active.as_ref()?)
+    });
+    match (out, position.filter(|&point| point != [0.; 3])) {
+        (Some(out), Some(position)) => {
+            *out = position;
+            1
+        }
+        _ => 0,
+    }
+}
+
 pub(super) const MAIN_CONTROLLER: u32 = 1;
 
 /// The camera manager selects Main at startup. Map view and manual navigation
@@ -808,6 +830,10 @@ mod tests {
         let mut read = || oh_script_camera_v1(Some(&mut pose), Some(&mut followed));
         assert_eq!(read(), 1);
         assert_eq!((pose, followed), ([6., 7., 5., 7., 3., -1.], 11));
+        let mut place = [0.; 3];
+        assert_eq!(openhood_object_position_v1(11, Some(&mut place)), 1);
+        assert_eq!(place, [7., 2., 1.]);
+        assert_eq!(openhood_object_position_v1(12, Some(&mut place)), 0);
         disable_object_follow();
         assert_eq!(oh_script_camera_v1(Some(&mut pose), Some(&mut followed)), 1);
         assert_eq!(followed, 0);

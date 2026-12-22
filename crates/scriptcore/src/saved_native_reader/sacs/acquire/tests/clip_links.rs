@@ -76,6 +76,10 @@ fn package_of(bytes: &[u8]) -> Result<crate::save_resource_scope::SavedWorldMoun
         &without_pair(look_target::fixture_rig()),
         false,
     )?;
+    let mut raised = look_target::fixture_rig();
+    // The height of the first bone follows three counts and its X.
+    raised[16..20].copy_from_slice(&3f32.to_le_bytes());
+    writer.add(raised_rig(), &raised, false)?;
     writer.add(slots(), &look_target::fixture_slots(0), false)?;
     let package = Package::from_bytes(writer.finish()?)?;
     crate::save_resource_scope::mount_saved_world(package.into(), None, None)
@@ -93,6 +97,14 @@ fn unpaired_rig() -> Tgi {
     Tgi {
         type_id: types::RIG,
         ..clip(2)
+    }
+}
+
+/// The same bones with [`BARE`] two metres higher.
+fn raised_rig() -> Tgi {
+    Tgi {
+        type_id: types::RIG,
+        ..clip(3)
     }
 }
 
@@ -199,6 +211,124 @@ fn a_clip_puts_an_object_in_a_hand_and_back_on_the_floor() -> Result<()> {
     assert_eq!(holder(HOST), None);
     assert_eq!(position(), [4., 0., 4.]);
     assert_eq!(unsupported(), [""; 0]);
+    Ok(())
+}
+
+/// The body of an object in a slot stands on the slot's own frame, not where
+/// the bone shows it, also when the two objects are of different groups.
+#[test]
+fn a_clip_leaves_the_body_on_the_frame_of_the_slot() -> Result<()> {
+    use reader::sight::{self, bridge};
+    stage!(handle, &[(PARENT | OCCUPY, 1, 0., &to_bone(HELD))]);
+    active(|reader| {
+        let item = reader.world.handle_for_guid(ITEM).unwrap();
+        let mut item = reader.world.get(item).unwrap().clone();
+        let host = reader.world.handle_for_guid(HOST).unwrap();
+        let host = reader.world.get(host).unwrap().clone();
+        item.group = host.group + 1;
+        item.spatial.model = true;
+        item.spatial.query_visible = true;
+        reader.world = NativeObjects::from_saved([host, item])?;
+        Ok::<_, anyhow::Error>(())
+    })?;
+    enter(handle);
+    active(|reader| {
+        assert_eq!(sight::chain_gap(reader, ITEM), None);
+        let body = bridge::ray_state(reader, ITEM).unwrap();
+        // The slot turns the offset by a quarter.
+        assert_eq!(body.position, [4. - 0.25, 2., 1. + 0.5]);
+        assert_ne!(
+            body.position,
+            reader.world.world_pose(ITEM).unwrap().position
+        );
+        // A query far away leaves the object out for certain.
+        let reach = bridge::unshaped_reach(reader, ITEM);
+        assert_eq!(reach.in_range([90., 0., 90.], 1.), Some(false));
+    });
+    Ok(())
+}
+
+#[test]
+fn the_body_of_an_object_on_a_bare_bone_stands_on_the_resting_bone() -> Result<()> {
+    stage!(handle, &[(PARENT, 1, 0., &to_bone(BARE))]);
+    enter(handle);
+    let place = |frame: [[f32; 4]; 3]| frame.map(|row| row[3]);
+    let record = || active(|reader| reader.world.record_frame(ITEM).map(place));
+    assert_eq!(record(), Some(BARE_AT));
+    // A script that names the bone itself gets the frame of its slot.
+    let local = |bone| NativeTransform {
+        position: [0.; 3],
+        rotation: [0., 0., 0., 1.],
+        parent: Some(NativeParent {
+            guid: SHELF,
+            slot_hash: bone,
+            flags: [0, 1],
+        }),
+    };
+    for (bone, at) in [(HELD, [4., 2., 1.]), (BARE, BARE_AT)] {
+        assert_eq!(reader::slot_links::attach_bone(ITEM, local(bone), false), 0);
+        assert_eq!(record(), Some(at));
+    }
+    Ok(())
+}
+
+/// A Sim that turns and walks takes the body of what it holds along, still on
+/// the frame of the slot. The released object stands where its body was.
+#[test]
+fn a_walking_sim_carries_the_body_of_the_object_in_its_hand() -> Result<()> {
+    use reader::sight::{self, bridge};
+    stage!(
+        handle,
+        &[
+            (PARENT | OCCUPY, 1, 0., &to_bone(HELD)),
+            (UNPARENT, 2, 0.25, &[CUP]),
+        ]
+    );
+    active(|reader| {
+        let copy = |guid| {
+            let handle = reader.world.handle_for_guid(guid).unwrap();
+            reader.world.get(handle).unwrap().clone()
+        };
+        let (mut host, mut item) = (copy(HOST), copy(ITEM));
+        (host.spatial.sim, host.spatial.steering) = (true, true);
+        (item.spatial.model, item.spatial.query_visible) = (true, true);
+        reader.world = NativeObjects::from_saved([host, item])?;
+        Ok::<_, anyhow::Error>(())
+    })?;
+    let body = || {
+        active(|reader| {
+            assert_eq!(sight::chain_gap(reader, ITEM), None);
+            bridge::ray_state(reader, ITEM).unwrap().position
+        })
+    };
+    enter(handle);
+    assert_eq!(body(), [3.75, 2., 1.5]);
+    active(|reader| {
+        let step = reader
+            .world
+            .set_route_pose(HOST, [20., 0., 30.], [0., 1., 0., 0.], |_, _| None);
+        assert_eq!(step, Some(true));
+    });
+    assert_eq!(body(), [16.25, 2., 28.5]);
+    play(0.25);
+    assert_eq!(link(), None);
+    assert_eq!(active(|reader| reader.world.record_frame(ITEM)), None);
+    assert_eq!((body(), position()), ([16.25, 2., 28.5], [16.25, 2., 28.5]));
+    Ok(())
+}
+
+#[test]
+fn a_new_rig_gives_the_body_on_a_bare_bone_its_new_place() -> Result<()> {
+    stage!(handle, &[(PARENT, 1, 0., &to_bone(BARE))]);
+    enter(handle);
+    let height = || active(|reader| reader.world.record_frame(ITEM).map(|frame| frame[1][3]));
+    assert_eq!(height(), Some(1.));
+    active(|reader| {
+        let host = component_queries::SavedComponents::created_object(true);
+        reader.components.entry(HOST).or_insert(host);
+    });
+    assert_eq!(reader::slot_links::set_rig(HOST, raised_rig()), 0);
+    assert_eq!(height(), Some(3.));
     Ok(())
 }
 
@@ -1033,6 +1163,44 @@ fn a_graph_that_holds_poses_keeps_the_effect_of_an_ended_clip() -> Result<()> {
     play_out();
     assert_eq!(effect(), None);
     assert_eq!(unsupported(), [""; 0]);
+    Ok(())
+}
+
+/// Whether the effect of a clip of `priority` is there after its end.
+fn outlives_its_clip(priority: u32, sacs: bool) -> Result<bool> {
+    stage!(
+        handle,
+        &[(EFFECT, 1, 0., &sparks(HELD))],
+        |graph: &mut GraphDefinitions| graph.priority = priority
+    );
+    // The clip takes the priority of the graph.
+    active(|reader| {
+        let objects = [HOST, ITEM, SHELF].map(|guid| {
+            let handle = reader.world.handle_for_guid(guid).unwrap();
+            let mut object = reader.world.get(handle).unwrap().clone();
+            object.sacs = sacs;
+            object
+        });
+        reader.world = NativeObjects::from_saved(objects)?;
+        Ok::<_, anyhow::Error>(())
+    })?;
+    enter(handle);
+    let first = effect().expect("an effect");
+    play_out();
+    let left = effect();
+    assert!(left.is_none() || left == Some(first));
+    assert_eq!(reader::stop_all_animation(HOST), 0);
+    play_out();
+    assert_eq!(effect(), None);
+    assert_eq!(unsupported(), [""; 0]);
+    Ok(left.is_some())
+}
+
+#[test]
+fn a_clip_of_the_usual_priority_holds_its_effect_on_an_object_with_sacs() -> Result<()> {
+    assert!(outlives_its_clip(10_000, true)?);
+    assert!(!outlives_its_clip(10_000, false)?);
+    assert!(!outlives_its_clip(17_500, true)?);
     Ok(())
 }
 

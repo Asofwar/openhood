@@ -8,6 +8,8 @@ pub(super) mod slope;
 #[cfg(test)]
 mod tests;
 
+#[cfg(native_stubs)]
+use crate::route_search::world_callbacks::{PortalCalls, PortalQuery};
 use crate::{
     road_network::{quick_sort, Curve, RoadPlace, Roads},
     route_plan::Unsupported,
@@ -95,25 +97,48 @@ fn choose(
     Ok(None)
 }
 
+/// The way back from the road is an ordinary route job of the original, so
+/// scripts are asked about its doors. `None` is a refusal, which is recorded.
 #[cfg(native_stubs)]
 fn search(
     object: u64,
     position: [f32; 3],
     kind: u32,
     distance: f32,
-) -> Result<Option<RoadPlace>, Unsupported> {
-    let package = crate::save_resource_scope::active_package().map_err(|_| Unsupported)?;
-    let readers = super::READERS.lock().map_err(|_| Unsupported)?;
-    let Some(reader) = readers.active.as_ref() else {
-        return Ok(None);
-    };
-    mounted(reader, package.as_deref(), object, position, kind, distance)
+    invoke: impl FnMut(PortalQuery) -> Result<u32, Unsupported>,
+) -> Option<Option<RoadPlace>> {
+    let package = crate::save_resource_scope::active_package().ok().flatten();
+    super::routes::query_portals(
+        "World_FindPlaceOnRoadOffScreen",
+        |reader, calls| {
+            let (package, calls) = (package.as_deref(), Some(calls));
+            mounted(reader, package, calls, object, position, kind, distance)
+        },
+        invoke,
+    )
+}
+
+/// The script call without an object for a place on a driving lane, whose
+/// portal questions get `answer`. Returns the owners asked about.
+#[cfg(all(native_stubs, test))]
+pub(crate) fn lane_place(
+    position: [f32; 3],
+    distance: f32,
+    answer: u32,
+) -> (Option<Option<RoadPlace>>, Vec<u64>) {
+    let mut asked = Vec::new();
+    let found = search(0, position, 0, distance, |query| {
+        asked.push(query.owner);
+        Ok(answer)
+    });
+    (found, asked)
 }
 
 #[cfg(native_stubs)]
 fn mounted(
     reader: &super::Reader,
     package: Option<&oh_dbpf::Package>,
+    calls: Option<&PortalCalls>,
     object: u64,
     position: [f32; 3],
     kind: u32,
@@ -154,7 +179,7 @@ fn mounted(
             options,
             ..RouteFilter::default()
         },
-        None,
+        calls,
     )
     .ok_or(Unsupported)?;
     world.world_failure()?;
@@ -223,18 +248,15 @@ pub(crate) unsafe fn find(
         return 0;
     }
     let origin = unsafe { position.cast::<[f32; 3]>().read_unaligned() };
-    match search(object, origin, kind, distance) {
-        Ok(Some(place)) => {
+    let ask = crate::route_lock_bridge::portal_locked;
+    match search(object, origin, kind, distance, ask) {
+        Some(Some(place)) => {
             unsafe {
                 xyz.write_unaligned(place.position);
                 xyzw.write_unaligned(place.rotation);
             }
             1
         }
-        Ok(None) => 0,
-        Err(Unsupported) => {
-            super::record_unimplemented("World_FindPlaceOnRoadOffScreen");
-            0
-        }
+        Some(None) | None => 0,
     }
 }

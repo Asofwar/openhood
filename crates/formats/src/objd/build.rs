@@ -216,19 +216,40 @@ pub fn presets_xml(kind: u32, data: &[u8]) -> Result<Vec<PresetXml>, Error> {
     Ok(designs)
 }
 
-/// The segment OBJD is the first of three object links in a fence product.
-/// Old catalogs store the key inline instead of an index into the key table.
+/// The models a fence product is built from.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FenceModels {
+    /// The part between two posts along a grid line, one cell long.
+    pub straight: Option<oh_dbpf::Tgi>,
+    /// The part across a cell.
+    pub diagonal: Option<oh_dbpf::Tgi>,
+    pub post: Option<oh_dbpf::Tgi>,
+    /// Grid cells between the posts of a straight run.
+    pub post_spacing: u32,
+    /// The product has a low wall of its own.
+    pub half_wall: bool,
+    /// The models stand on that wall rather than on the floor.
+    pub on_wall: bool,
+}
+
+/// The models of a fence product. Old catalogs store the keys inline instead
+/// of indices into the key table.
+pub fn fence_models(data: &[u8]) -> Result<(FenceModels, Object), Error> {
+    let mut models = FenceModels::default();
+    let product = read(FENCE, data, None, Some(&mut models))?;
+    Ok((models, product))
+}
+
+/// The straight segment link of a fence product.
 pub fn fence_segment(data: &[u8]) -> Result<(Option<oh_dbpf::Tgi>, Object), Error> {
-    let mut link = None;
-    let product = read(FENCE, data, None, Some(&mut link))?;
-    Ok((link, product))
+    fence_models(data).map(|(models, product)| (models.straight, product))
 }
 
 fn read(
     kind: u32,
     data: &[u8],
     mut designs: Option<&mut Vec<PresetXml>>,
-    segment: Option<&mut Option<oh_dbpf::Tgi>>,
+    mut fence: Option<&mut FenceModels>,
 ) -> Result<Object, Error> {
     let mut src = Reader(data);
     let version = src.word()?;
@@ -297,24 +318,27 @@ fn read(
             fields.subcategory = body.word()?;
         }
         FENCE => {
-            if let Some(link) = segment {
-                *link = if version < 5 {
-                    let key = oh_dbpf::Tgi {
-                        type_id: body.word()?,
-                        group: body.word()?,
-                        instance: body.long()?,
+            if let Some(models) = fence.as_deref_mut() {
+                for link in [&mut models.straight, &mut models.diagonal, &mut models.post] {
+                    *link = if version < 5 {
+                        let key = oh_dbpf::Tgi {
+                            type_id: body.word()?,
+                            group: body.word()?,
+                            instance: body.long()?,
+                        };
+                        (key.type_id != 0).then_some(key)
+                    } else {
+                        lookup(&keys, body.count()?)?
                     };
-                    body.skip(32)?;
-                    (key.type_id != 0).then_some(key)
-                } else {
-                    let key = lookup(&keys, body.count()?)?;
-                    body.skip(8)?;
-                    key
-                };
+                }
             } else {
                 body.skip(if version < 5 { 48 } else { 12 })?;
             }
-            body.skip(4 + usize::from(version >= 6) + usize::from(version >= 9))?;
+            let post_spacing = body.word()?;
+            if let Some(models) = fence.as_deref_mut() {
+                models.post_spacing = post_spacing;
+            }
+            body.skip(usize::from(version >= 6) + usize::from(version >= 9))?;
             let extra = if version >= 10 {
                 body.skip(1 + 16)?;
                 body.byte()? != 0
@@ -322,8 +346,12 @@ fn read(
                 version == 8
             };
             if extra {
-                body.skip(1)?;
+                let on_wall = body.byte()? != 0;
                 fields.half_wall = lookup(&keys, body.count()?)?.is_some();
+                if let Some(models) = fence {
+                    models.half_wall = fields.half_wall;
+                    models.on_wall = fields.half_wall && on_wall;
+                }
             }
         }
         types::ROOF_STYLE => {
@@ -396,6 +424,35 @@ mod tests {
             record.extend(id.to_le_bytes());
         }
         assert_eq!(fence_segment(&record).unwrap().0.unwrap().instance, 22);
+    }
+    #[test]
+    fn a_half_wall_fence_names_three_models_and_its_wall() {
+        for (index, on_wall) in [(3u32, 1u8), (3, 0), (u32::MAX, 1)] {
+            let mut body = 0u32.to_le_bytes().to_vec();
+            body.extend(prefix());
+            for link in [1u32, 0, 2] {
+                body.extend(link.to_le_bytes());
+            }
+            body.extend([0; 4 + 1 + 1 + 1 + 16]);
+            body.extend([1, on_wall]);
+            body.extend(index.to_le_bytes());
+            let mut record = 10u32.to_le_bytes().to_vec();
+            record.extend((body.len() as u32 + 4).to_le_bytes());
+            record.extend(68u32.to_le_bytes());
+            record.extend(body);
+            record.extend(4u32.to_le_bytes());
+            for id in [11u64, 22, 33, 44] {
+                record.extend(types::VPXY.to_le_bytes());
+                record.extend(1u32.to_le_bytes());
+                record.extend(id.to_le_bytes());
+            }
+            let (models, product) = fence_models(&record).unwrap();
+            let links = [models.straight, models.diagonal, models.post];
+            assert_eq!(links.map(|key| key.unwrap().instance), [22, 11, 33]);
+            assert_eq!(models.half_wall, index == 3);
+            assert_eq!(models.on_wall, index == 3 && on_wall == 1);
+            assert_eq!(product.build.unwrap().half_wall, index == 3);
+        }
     }
     #[test]
     fn deck_kind_precedes_designs_and_subcategory_follows_geometry() {

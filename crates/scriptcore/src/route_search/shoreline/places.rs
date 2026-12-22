@@ -66,8 +66,8 @@ impl SavedSearchWorld<'_> {
     }
 
     /// A place is good if it reaches the outside of its lot through any doors,
-    /// or else if the origin walks to it without one. The original passes no
-    /// plan parameters here, so door locks do not count.
+    /// or else if the Sim walks to it without one. The original passes no
+    /// plan parameters here, so permissions and script answers do not count.
     fn accessible(&self, lot: u64, from: Point, to: Point) -> Result<bool, Unsupported> {
         let [from, to] = [from, to].map(|[x, z]| PlanPoint { x, z, level: 0 });
         self.trace_stage("shore.exits");

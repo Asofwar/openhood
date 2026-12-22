@@ -150,3 +150,51 @@ fn octagonal_pagoda_blends_faces_and_corners_beside_the_truncated_top() {
     let slope = roof.height([22., 16.], Some(&profiles)).unwrap();
     assert!((3.0..6.).contains(&slope));
 }
+
+#[test]
+fn a_roof_shelters_without_its_eaves_and_a_round_one_by_whole_tiles() {
+    let shape = |kind| RoofShape {
+        kind,
+        start: [2.; 2],
+        end: [10.; 2],
+        rise: 0.5,
+        square_ridge_x: true,
+    };
+    let lot = [40.; 2];
+    for (point, inside) in [([2.1, 6.], true), ([1.9, 6.], false)] {
+        assert_eq!(shelters(shape(5), lot, point), inside, "{point:?}");
+    }
+    // The rim is a circle around (6, 6), the octagon stands on the middle
+    // of the tile there and is 11 tiles wide.
+    for (point, inside) in [
+        ([1.1, 6.5], true),
+        ([0.9, 6.5], false),
+        ([11.9, 6.5], true),
+        ([12.1, 6.5], false),
+        ([2.4, 2.5], false),
+        ([3.5, 3.5], true),
+    ] {
+        assert_eq!(shelters(shape(8), lot, point), inside, "{point:?}");
+    }
+}
+
+/// The lot edge cuts the eaves on the x side only. From exactly 9 m the
+/// flat top is built and the longer side counts, below that always x.
+#[test]
+fn a_built_mansard_shelters_by_its_longer_side() {
+    for (size, z, inside, outside) in [
+        ([10., 10.], 15.5, 12.9, 13.1),
+        ([8., 9.], 14.5, 11.9, 12.1),
+        ([8., 8.9], 14.45, 9.7, 9.8),
+    ] {
+        let shape = RoofShape {
+            kind: 30,
+            start: [0., 10.],
+            end: [size[0], 10. + size[1]],
+            rise: 0.5,
+            square_ridge_x: true,
+        };
+        assert!(shelters(shape, [40.; 2], [inside, z]), "{size:?}");
+        assert!(!shelters(shape, [40.; 2], [outside, z]), "{size:?}");
+    }
+}
