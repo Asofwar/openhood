@@ -1,4 +1,5 @@
 using System;
+using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using OpenHood.Compat;
@@ -247,6 +248,40 @@ internal static class LegacyTaskTests
         Require((string)Internal("ScriptFailures", "TakeSummary") == report[1]
             && Internal("ScriptFailures", "TakeSummary") == null, "a total is shown once");
 
+        // The log stays small: a line for each new pair, then for powers of two.
+        TextWriter console = Console.Out;
+        var log = new StringWriter();
+        Console.SetOut(log);
+        try
+        {
+            for (int i = 0; i < 1000; ++i)
+                Internal("ScriptFailures", "Record", new object(), 7UL, 1L, new FormatException("often"));
+        }
+        finally { Console.SetOut(console); }
+        string[] lines = log.ToString().Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+        Require(lines.Length == 10 && lines[9].EndsWith("number 512"), "bounded log: " + lines.Length);
+        Require(((string)Internal("ScriptFailures", "TakeSummary")).Contains("FormatException 1000"),
+            "the total counts every failure");
+        log = new StringWriter();
+        Console.SetOut(log);
+        try
+        {
+            foreach (Type type in typeof(object).Assembly.GetTypes())
+            {
+                if (!typeof(Exception).IsAssignableFrom(type) || type.IsAbstract
+                    || type.GetConstructor(new[] { typeof(string) }) == null)
+                    continue;
+                Internal("ScriptFailures", "Record", new object(), 7UL, 1L,
+                    Activator.CreateInstance(type, "cause of " + type.Name));
+            }
+        }
+        finally { Console.SetOut(console); }
+        lines = log.ToString().Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+        // A few constructors take a parameter name or ignore the text.
+        int named = Array.FindAll(lines, line => line.Contains(" first ") && line.Contains("cause of ")).Length;
+        Require(named > 50, "pairs past the first twenty name their cause: " + named + " of " + lines.Length);
+        Internal("ScriptFailures", "TakeSummary");
+
         // Like the original, an error in the clean-up is noted and the object is gone.
         var broken = new Actor { ExecuteType = 3, Step = () => { } };
         broken.OnDispose = () => { throw new FormatException("dispose"); };
@@ -269,6 +304,18 @@ internal static class LegacyTaskTests
             stopped = error.Message.Contains("Native task operation failed: register");
         }
         Require(stopped, "a failure of the bridge ends the session");
+
+        // Without memory the next start would only fail again.
+        typeof(ManagedTaskBridge).GetField("firstFailure", BindingFlags.Static | BindingFlags.NonPublic)
+            .SetValue(null, null);
+        Add(new Actor { ExecuteType = 3, Step = () => { throw new OutOfMemoryException(); } }, 0);
+        stopped = false;
+        try { ManagedTaskBridge.AdvanceTo(tick + 7); }
+        catch (InvalidOperationException error)
+        {
+            stopped = error.Message.Contains("System.OutOfMemoryException");
+        }
+        Require(stopped, "a lack of memory ends the session");
     }
 
     public static int Main()

@@ -54,7 +54,9 @@ namespace OpenHood.Compat
     // and counts as failed.
     internal static class ScriptFailures
     {
+        // Pairs of place and error with a full first line, and with a first line at all.
         private const int DetailedPairs = 20;
+        private const int NamedPairs = 1000;
         private static readonly ScriptTally tally = new ScriptTally("SCRIPT_TASK_FAILED");
         private static string first;
 
@@ -64,20 +66,23 @@ namespace OpenHood.Compat
             string key = ScriptRestarts.ScriptName(owner) + " " + cause.GetType().FullName;
             string place = key + ", object " + id.ToString("X16")
                 + ", tick " + tick.ToString(CultureInfo.InvariantCulture);
-            string line;
+            string line = null;
             lock (tally)
             {
                 long count = tally.Add(key);
-                if (count == 1 && tally.Keys <= DetailedPairs)
+                if (count == 1 && tally.Keys <= NamedPairs)
                     line = "SCRIPT_TASK_FAILED first " + place + ": "
-                        + OneLine(cause.GetType().FullName + ": " + cause.Message + "\n" + cause.StackTrace);
-                else
+                        + OneLine(cause.GetType().FullName + ": " + cause.Message
+                            + (tally.Keys <= DetailedPairs ? "\n" + cause.StackTrace : string.Empty));
+                // A script can fail on every tick. The total has the full count.
+                else if (count > 1 && (count & (count - 1)) == 0)
                     line = "SCRIPT_TASK_FAILED again " + place + ", number "
                         + count.ToString(CultureInfo.InvariantCulture);
                 if (first == null)
                     first = line;
             }
-            BootTrace.Stage(line);
+            if (line != null)
+                BootTrace.Stage(line);
         }
 
         internal static string TakeSummary()

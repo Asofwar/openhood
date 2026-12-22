@@ -915,7 +915,7 @@ namespace OpenHood.Compat
                     catch (Exception error)
                     {
                         if (error is TaskCancelled || IsRemovalReset(error)
-                            || error.GetBaseException() is BridgeFailure)
+                            || EndsSession(error))
                             throw;
                         ScriptFailures.Record(Owner, CurrentTask(), Now(), error);
                         if (!keepPlaying)
@@ -1011,7 +1011,7 @@ namespace OpenHood.Compat
             try { call(); }
             catch (Exception error)
             {
-                if (error.GetBaseException() is BridgeFailure)
+                if (EndsSession(error))
                     throw;
                 ScriptFailures.Record(owner, id, Now(), error);
                 if (!keepPlaying)
@@ -1177,6 +1177,13 @@ namespace OpenHood.Compat
         private sealed class BridgeFailure : InvalidOperationException
         {
             internal BridgeFailure(string message) : base(message) { }
+        }
+
+        // Everything else that leaves a script is the script's own error.
+        private static bool EndsSession(Exception error)
+        {
+            Exception cause = error.GetBaseException();
+            return cause is BridgeFailure || cause is OutOfMemoryException;
         }
 
         internal static void CheckFailures()
