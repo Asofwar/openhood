@@ -31,7 +31,9 @@ use crate::{
     saved_native_reader::{
         clear_lot_place, SavedNativeReader, SavedPlacedLocation, RUNNING_LOCATION,
     },
-    saved_world_objects::{self, deferred_scripts, resource_substitutions, SavedWorldObjects},
+    saved_world_objects::{
+        self, deferred_scripts, resource_substitutions, SavedWorldObject, SavedWorldObjects,
+    },
     saved_world_routing::SavedWorldRouting,
     scene_ray::{roofs::Roof as RoofPiece, WallBox},
     world_load::index_lots,
@@ -305,18 +307,9 @@ fn read_saved_objects(id: u32) -> Result<()> {
         graph.resource_key_count(),
         saved_household.member_ids.len(),
     );
-    let native_reader = match saved_world_objects::parse(&package, &graph)
+    let staged = saved_world_objects::parse(&package, &graph)
         .and_then(|saved| stage_native_world(saved, slot, &graph))
-    {
-        Ok(reader) => Some(reader),
-        Err(error) => {
-            let _ = writeln!(
-                io::stderr().lock(),
-                "Could not stage saved native objects: {error:#}"
-            );
-            None
-        }
-    };
+        .context("stage saved native objects")?;
     let stream = SaveStream::open(objects.into_owned())
         .map_err(|status| anyhow!("could not open the saved object stream ({status})"))?;
     let world_identity = match crate::world_name::for_save(slot) {
@@ -360,18 +353,16 @@ fn read_saved_objects(id: u32) -> Result<()> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .mount(&name, slot.companion_packages());
     }
-    if let Some(staged) = &native_reader {
-        crate::saved_native_reader::camera::flight::load(staged.reader.handle(), slot);
-        crate::saved_native_reader::world_weather::load_profiles(staged.reader.handle(), slot);
-        if let Err(error) = staged
-            .reader
-            .initialize_grid(slot.active_world(), world_identity)
-        {
-            let _ = writeln!(
-                io::stderr().lock(),
-                "Saved water routing unavailable: {error:#}"
-            );
-        }
+    crate::saved_native_reader::camera::flight::load(staged.reader.handle(), slot);
+    crate::saved_native_reader::world_weather::load_profiles(staged.reader.handle(), slot);
+    if let Err(error) = staged
+        .reader
+        .initialize_grid(slot.active_world(), world_identity)
+    {
+        let _ = writeln!(
+            io::stderr().lock(),
+            "Saved water routing unavailable: {error:#}"
+        );
     }
     {
         resources::read_saved_lot(lot_key).context("read active lot from the mounted save")?;
@@ -379,18 +370,16 @@ fn read_saved_objects(id: u32) -> Result<()> {
         // Neither the slot registry nor a world lock is held across managed reentry.
         let status = save_stream_bridge::read_objects(
             &stream,
-            native_reader.as_ref().map(|world| &world.reader),
+            Some(&staged.reader),
             household,
             &saved_household,
-            native_reader
-                .as_ref()
-                .and_then(|world| world.deferred_catalog_changes),
+            staged.deferred_catalog_changes,
         )?;
         let StagedNativeWorld {
             reader,
             objn_substitutions,
             ..
-        } = native_reader.context("selected save has no staged native reader")?;
+        } = staged;
         let managed = (status == save_stream_bridge::WORLD_PREPARED)
             .then(|| ManagedSaveLease(reader.handle()));
         let verification = verify_managed_load(&reader, status);
@@ -2592,6 +2581,15 @@ fn saved_stair_level(
     })
 }
 
+/// A world without its routing answers route queries as if nothing were in
+/// the way, so the load stops when any of the routing cannot be read.
+fn world_routing(
+    slot: &IndexedSaveSlot,
+    objects: &[SavedWorldObject],
+) -> Result<SavedWorldRouting> {
+    SavedWorldRouting::open_for_objects(slot, objects).context("read the world routing of the save")
+}
+
 pub(crate) fn stage_native_world(
     saved: SavedWorldObjects,
     slot: &IndexedSaveSlot,
@@ -2847,19 +2845,10 @@ pub(crate) fn stage_native_world(
         );
     }
     let native_payloads = slot.active_world_native_payloads()?;
-    let routing =
-        native_payloads.as_ref().and_then(|_| {
-            match SavedWorldRouting::open_for_objects(slot, &saved.objects) {
-                Ok(routing) => Some(routing),
-                Err(error) => {
-                    let _ = writeln!(
-                        io::stderr().lock(),
-                        "Saved world routing unavailable: {error:#}"
-                    );
-                    None
-                }
-            }
-        });
+    let routing = native_payloads
+        .is_some()
+        .then(|| world_routing(slot, &saved.objects))
+        .transpose()?;
     if let Some(routing) = &routing {
         let _ = writeln!(
             io::stdout().lock(),
@@ -3544,6 +3533,30 @@ mod tests {
         }));
         assert!(lease.release(|handle| handle == 42));
         assert!(lease.release(|_| panic!("a released reader cannot be released again")));
+    }
+
+    #[test]
+    fn a_world_whose_routing_cannot_be_read_stops_the_load() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let slot = dir.path().join("Fixture.sims3");
+        std::fs::create_dir(&slot)?;
+        let mut writer = PackageWriter::new();
+        writer.add(
+            oh_dbpf::Tgi {
+                type_id: 1,
+                group: 0,
+                instance: 1,
+            },
+            b"no routing",
+            false,
+        )?;
+        std::fs::write(slot.join("Lost Town_0x00000001.nhd"), writer.finish()?)?;
+        let slot = IndexedSaveSlot::open(&slot)?;
+        let error = world_routing(&slot, &[])
+            .err()
+            .context("a world without routing")?;
+        assert!(format!("{error:#}").starts_with("read the world routing of the save: "));
+        Ok(())
     }
 
     /// The loader hands the box of each placement to the scene queries.
