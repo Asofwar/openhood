@@ -2236,7 +2236,7 @@ pub(super) fn dynamic_floor_location(
         flat_floor_at(lot, bytes, local, position[1]).context("no unique matching flat floor")
     })
     .ok()??;
-    let room = save_resource_scope::with_resource(&lot::rooms::resource_key(id), |bytes| {
+    let room = save_resource_scope::with_resource(&lot::rooms::location_key(id), |bytes| {
         lot.room(bytes, local, level)
             .context("no room at the selected floor")
     })
@@ -2319,8 +2319,9 @@ fn flat_floor_at(
     found
 }
 
+/// The room grid of an object's Location.
 fn saved_room_bytes(world: &oh_dbpf::Package, id: u64) -> Option<std::borrow::Cow<'_, [u8]>> {
-    let key = lot::rooms::resource_key(id);
+    let key = lot::rooms::location_key(id);
     let mut entries = world.entries().iter().filter(|entry| entry.tgi == key);
     let entry = entries.next()?;
     if entries.next().is_some() {
@@ -4336,8 +4337,19 @@ mod tests {
         for room in 0_i16..32 {
             bytes.extend(room.to_le_bytes());
         }
+        // Each room definition numbers the rooms on its own; a Location takes
+        // the rooms of definition 2.
+        let mut other = bytes[..16].to_vec();
+        other.extend([99_i16; 32].into_iter().flat_map(i16::to_le_bytes));
         let mut writer = PackageWriter::new();
-        writer.add(lot::rooms::resource_key(lot_id), &bytes, false)?;
+        for definition in [0, 1, 3] {
+            writer.add(
+                lot::rooms::definition_key(lot_id, definition),
+                &other,
+                false,
+            )?;
+        }
+        writer.add(lot::rooms::definition_key(lot_id, 2), &bytes, false)?;
         let package = Package::from_bytes(writer.finish()?)?;
         let states = [(1, 0, 0), (2, 2, 0), (3, 0, i32::MAX)].map(|(guid, flags, level)| {
             NativeObjectState {

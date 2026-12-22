@@ -58,13 +58,15 @@ fn with_children(
     })
 }
 
-/// A location with a recomputed local position uses the current lot placement.
+/// The room of the chosen definition at an object's own Location. A location
+/// with a recomputed local position uses the current lot placement.
 #[cfg(native_stubs)]
-fn own_room(
+pub(super) fn own_room(
     reader: &Reader,
     object: &super::NativeObjectState,
     lot: u64,
     location: super::NativeLocation,
+    definition: i32,
 ) -> Option<i16> {
     use oh_formats::lot::rooms;
     let local = if location.flags & 0x80 == 0 {
@@ -84,7 +86,7 @@ fn own_room(
     let Ok(layer) = u32::try_from(location.level.checked_sub(lowest)?) else {
         return Some(0);
     };
-    crate::save_resource_scope::with_resource(&rooms::resource_key(lot), |bytes| {
+    crate::save_resource_scope::with_resource(&rooms::definition_key(lot, definition), |bytes| {
         Ok(rooms::parse(bytes)?.room(local, layer).unwrap_or(0))
     })
     .ok()?
@@ -116,7 +118,9 @@ fn own_location(reader: &Reader, guid: u64) -> Option<SavedPlacedLocation> {
     }
     let level = location.level;
     #[cfg(native_stubs)]
-    let room = own_room(reader, object, lot, location);
+    use oh_formats::lot::rooms::LOCATION;
+    #[cfg(native_stubs)]
+    let room = own_room(reader, object, lot, location, LOCATION);
     #[cfg(not(native_stubs))]
     let room = None;
     Some(SavedPlacedLocation { lot, level, room })

@@ -218,12 +218,26 @@ pub(crate) fn strobe(id: u64, room: i32, delay: f32) {
 }
 
 /// Remove the old registration by owner before publishing a move.
+///
+/// A seed keeps the tile of its owner's Location. Public rooms (3) are rooms
+/// of definition 2, like the Location's. The other kinds mark the rooms the
+/// scene draws, which are those of definition 0.
 pub(super) fn marker(reader: &mut Reader, owner: u64, kind: u32, set: bool) {
     let current = set
         .then(|| {
             let object = reader.world.get(reader.world.handle_for_guid(owner)?)?;
-            let (lot, _, room) = reader.resolved_location(owner, object.location?)?;
-            reader.lot_ids.contains(&lot).then_some((lot, room as i16))
+            let mut location = object.location?;
+            let (lot, level, room) = reader.resolved_location(owner, location)?;
+            if !reader.lot_ids.contains(&lot) {
+                return None;
+            }
+            location.level = level;
+            let room = if kind == 3 {
+                room as i16
+            } else {
+                super::slot_links::own_room(reader, object, lot, location, 0)?
+            };
+            Some((lot, room))
         })
         .flatten();
     let previous = reader.room_markers.remove_scene_seed(kind, owner);

@@ -113,8 +113,7 @@ impl SearchCache {
     /// The Location of a moved object. Like the lot query, take the first
     /// lot in cell order whose closed rectangle in its own LDES frame holds
     /// the point; `None` outside every lot. Then select the level without the
-    /// floor test, and read the room from the standard room definition also
-    /// used to mount saved objects. `extents` are the world extents whose
+    /// floor test, and read the room from the definition every Location uses. `extents` are the world extents whose
     /// X/Z minimum anchors the lot cells.
     pub(crate) fn movement_location(
         &self,
@@ -158,7 +157,7 @@ impl SearchCache {
             .find(|g| g.id == view.id)
             .ok_or_else(|| failure("grids"))?;
         let room = grids
-            .room_grid(0)
+            .room_grid(oh_formats::lot::rooms::LOCATION as u32)
             .ok()
             .and_then(|rooms| rooms.room(point, view.layer(level)?));
         Ok(Some(LotLocation {
@@ -990,6 +989,26 @@ pub(super) mod tests {
         // The edited tables below it are not built again.
         assert_eq!(step(3.25), ([true, false], true));
         assert_eq!(step(0.5), ([false, true], true));
+    }
+
+    #[cfg(native_stubs)]
+    #[test]
+    fn a_moved_object_takes_its_room_from_the_location_definition() {
+        use oh_formats::lot::rooms;
+        // `lot_package` writes room 5 of definition 0 only.
+        let package = lot_package(0.0, [5, 0]);
+        let key = rooms::resource_key(0x77);
+        let entry = package.entries().iter().find(|e| e.tgi == key).unwrap();
+        let mut grid = package.read(entry).unwrap().into_owned();
+        grid[16..18].copy_from_slice(&9_i16.to_le_bytes());
+        let package = package
+            .with_overlay([(rooms::definition_key(0x77, 2), Some(grid))])
+            .unwrap();
+        let found = SearchCache::of_lots(&package, [0x77])
+            .movement_location(None, [0.75, 4.0, 0.5])
+            .unwrap()
+            .unwrap();
+        assert_eq!((found.level, found.room), (0, Some(9)));
     }
 
     #[cfg(native_stubs)]
