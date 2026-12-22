@@ -222,6 +222,9 @@ pub(in crate::saved_native_reader) struct Timeline {
     /// The rest of the path when a stop last fell short of the goal. `None`
     /// after a report that such passes bring the Sim no closer.
     shortfall: Option<f32>,
+    /// A start or a loop has been launched on this route. A short route has
+    /// only a turn and a step.
+    launched: bool,
     /// What the clips have sent since the caller last asked. A dropped or
     /// repeated step takes its events with it.
     heard: Vec<Heard>,
@@ -278,6 +281,7 @@ impl Timeline {
             refused: false,
             fresh: true,
             shortfall: Some(f32::INFINITY),
+            launched: false,
             heard: Vec::new(),
         })
     }

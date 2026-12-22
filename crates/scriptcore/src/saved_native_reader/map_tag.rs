@@ -179,7 +179,7 @@ pub(crate) fn measured_box(guid: u64) -> Option<Bounds> {
 }
 
 /// The Model component's current box before any world or display transform.
-pub(super) fn local_bounds(
+pub(crate) fn local_bounds(
     reader: &Reader,
     object: &oh_world::native_objects::NativeObjectState,
 ) -> Result<Bounds> {

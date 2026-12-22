@@ -112,6 +112,7 @@ fn particle_jet_rate_is_quantized_per_birth_and_per_instance() -> Result<()> {
                 batches: &[InstanceBatch {
                     mesh: &model,
                     instances: 0..transforms.len() as u32,
+                    opacity: 1.,
                 }],
             }),
         };

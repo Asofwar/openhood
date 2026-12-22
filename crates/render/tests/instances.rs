@@ -81,6 +81,7 @@ fn indoor_directional_light_survives_a_shared_billboard_stream() -> anyhow::Resu
                 batches: &[InstanceBatch {
                     mesh: &mesh,
                     instances: 0..1,
+                    opacity: 1.,
                 }],
                 individual_draws: false,
             }),
@@ -181,6 +182,7 @@ fn a_tilt_turns_a_lying_mesh_and_its_normal_toward_the_camera() -> anyhow::Resul
                 batches: &[InstanceBatch {
                     mesh: &mesh,
                     instances: 0..1,
+                    opacity: 1.,
                 }],
                 individual_draws: false,
             }),
@@ -233,5 +235,92 @@ fn a_tilt_turns_a_lying_mesh_and_its_normal_toward_the_camera() -> anyhow::Resul
         "{lying:?}"
     );
     assert!(pollster::block_on(validation.pop()).is_none());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a local wgpu adapter"]
+fn a_fading_billboard_mixes_with_the_scene_behind_it() -> anyhow::Result<()> {
+    use oh_formats::rcol::Mesh;
+    use oh_render::preview::{
+        prepare_mesh, wgpu, CascadeSettings, InstanceBatch, InstanceBuffer, PixelLayout,
+        PreparedTexture, PreviewRenderer, RenderTarget, SceneBatches, SceneInstances, SceneLight,
+        SceneRenderer,
+    };
+
+    let gpu = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(gpu.request_adapter(&Default::default()))?;
+    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+    let preview = PreviewRenderer::new(&device, &queue);
+    let settings = CascadeSettings {
+        resolution: 64,
+        ..Default::default()
+    };
+    let renderer = SceneRenderer::new(&device, &preview, settings)?;
+    let target = RenderTarget::new(&device, [1, 1]);
+    let view = CameraView::look_at([0., 0., 2.], [0.; 3], 1., [0.1, 10.])?;
+    let triangle = prepare_mesh(&Mesh {
+        positions: vec![[-1., -1., 0.], [1., -1., 0.], [0., 1., 0.]],
+        normals: vec![[0., 0., 1.]; 3],
+        uvs: vec![[0.5; 2]; 3],
+        indices: vec![0, 1, 2],
+        ..Default::default()
+    })?;
+    let white = PreparedTexture {
+        size: [1; 2],
+        row_pitch: 4,
+        layout: PixelLayout::Rgba8,
+        data: vec![255; 4],
+    };
+    let images = preview.upload_images(&device, &queue, &[white]);
+    let mesh = preview.upload(&device, &triangle, &images, &[Some(0)])?;
+    let mut stream = InstanceBuffer::new(&device, 1)?;
+    stream.enable_billboards(&device)?;
+    let red = |opacity: f32| -> anyhow::Result<f32> {
+        let scene = SceneBatches {
+            objects: Some(SceneInstances {
+                buffer: &stream,
+                transforms: &[Instance::new([0.; 3], 1., 0.)],
+                batches: &[InstanceBatch {
+                    mesh: &mesh,
+                    instances: 0..1,
+                    opacity,
+                }],
+                individual_draws: false,
+            }),
+            ..Default::default()
+        };
+        let light = SceneLight {
+            shadows: false,
+            ..Default::default()
+        };
+        renderer.draw((&device, &queue), &preview, &target, &view, &scene, light)?;
+        let pixel = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 4,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            target.color.texture().as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &pixel,
+                layout: Default::default(),
+            },
+            target.color.texture().size(),
+        );
+        encoder.map_buffer_on_submit(&pixel, wgpu::MapMode::Read, .., |result| result.unwrap());
+        queue.submit([encoder.finish()]);
+        device.poll(wgpu::PollType::wait_indefinitely())?;
+        let red = pixel.slice(..).get_mapped_range()?[0];
+        Ok(f32::from(red) / 255.)
+    };
+    let (background, solid) = (red(0.)?, red(1.)?);
+    assert!((background - 0.09).abs() < 0.01, "{background}");
+    assert!(solid > background + 0.1, "{solid}");
+    let mixed = red(0.75)?;
+    let expected = background * 0.25 + solid * 0.75;
+    assert!((mixed - expected).abs() < 0.02, "{mixed} {expected}");
     Ok(())
 }

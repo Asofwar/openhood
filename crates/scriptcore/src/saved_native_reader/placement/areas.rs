@@ -731,11 +731,16 @@ impl OwnAreas {
     }
 }
 
+/// Farther from its Sim than any body reaches, in metres. The largest species
+/// box of the installed table reaches less than half as far.
+const FARTHEST_BODY: f32 = 4.;
+
 /// Whether a Sim on the area's level stands on the area. The original draws
 /// a human body as an octagon and any other as the rectangle of its box.
 /// A held Sim counts with its own body. An error names what is not known of
-/// a body near the area: its shape, pose or level, a tilt, or that it lies on
-/// the rim of the Sim query.
+/// a body near the area: its shape, bone or level, a tilt, or that it lies on
+/// the rim of the Sim query. An unknown pose is an error at any distance, as
+/// nothing tells how far the body is.
 fn sim_overlap(
     reader: &Reader,
     world: &SavedSearchWorld<'_>,
@@ -747,11 +752,19 @@ fn sim_overlap(
 ) -> Result<bool, &'static str> {
     let state = reader.world.handle_for_guid(guid);
     let state = state.and_then(|handle| reader.world.get(handle));
-    if !state.ok_or("missing")?.spatial.query_visible {
+    let state = state.ok_or("missing")?;
+    if !state.spatial.query_visible {
         // Both queries take only the records of shown objects.
         return Ok(false);
     }
-    let shape = sim_shape(reader, guid).ok_or("shape")?;
+    let Some(shape) = sim_shape(reader, guid) else {
+        let alone = state.transform.filter(|pose| pose.parent.is_none());
+        let far = alone.is_some_and(|pose| {
+            let [x, _, z] = pose.position;
+            query.misses([x, z], FARTHEST_BODY)
+        });
+        return far.then_some(false).ok_or("shape");
+    };
     let (body, position) = match sight::sim_stand(reader, guid, shape).ok_or("pose")? {
         sight::SimStand::At(body, position) => (body, position),
         sight::SimStand::Near(body, [x, _, z], extra) => {
@@ -763,14 +776,7 @@ fn sim_overlap(
     if found == Some(false) {
         return Ok(false);
     }
-    let point = lot.local(position);
-    let stands = if lot.contains(point) {
-        lot.floor_level(point)
-    } else {
-        let [x, _, z] = position;
-        let terrain = world.ground_sample([x, z], 0, false, false, false);
-        terrain.and_then(|terrain| lot.floor_level_over_terrain(point, terrain))
-    };
+    let stands = world.body_level(lot, position);
     if stands.map_err(|_| "level")? != level {
         return Ok(false);
     }
@@ -802,13 +808,12 @@ fn sim_overlap(
     found.ok_or("rim")
 }
 
-/// One sphere of the original's Sim queries. Where the original's height is
-/// not known exactly, its centre lies between the two given ones.
+/// One sphere of the original's Sim queries.
 struct SimSphere {
     /// World `[x, z]`.
     centre: [f32; 2],
     radius: f32,
-    heights: [f32; 2],
+    height: f32,
 }
 
 impl SimSphere {
@@ -827,17 +832,9 @@ impl SimSphere {
         };
         let flat = self.flat([x, z]);
         let reach = self.radius + body.bound_squared.sqrt();
-        let apart = |[low, high]: [f32; 2]| {
-            let off = |y: f32| (low - y).max(y - high).max(0.);
-            flat.hypot(off(y).min(off(foot)))
-        };
-        if apart(self.heights) > reach + 1e-3 {
-            return Some(false);
-        }
-        self.heights
-            .iter()
-            .all(|&y| apart([y; 2]) <= reach - 1e-3)
-            .then_some(true)
+        let [y, foot] = [y, foot].map(|y| (y - self.height).abs());
+        let past = flat.hypot(y.min(foot)) - reach;
+        (past.abs() > 1e-3).then_some(past < 0.)
     }
 }
 
@@ -862,29 +859,28 @@ impl SimQuery {
             (low.floor().max(0.) as i32)..(high.ceil().min(size) as i32)
         };
         let floor = lot.floor_at(LotPoint { x, y: 0., z }, level, false)?;
-        let mut lifted = false;
         let mut spheres = Vec::new();
         for tile_z in tiles(top, bottom, depth) {
             for tile_x in tiles(left, right, width) {
                 let [x, z] = [tile_x as f32 + 0.5, tile_z as f32 + 0.5];
                 let mut y = lot.floor_at(LotPoint { x, y: 0., z }, level, false)?;
                 if matches!(lot.foundation_kind([tile_x, tile_z], level)?, Some(3 | 6)) {
-                    lifted = true;
                     y += Self::LIFT;
                 }
                 spheres.push(SimSphere {
                     centre: lot.world_xz([x, z]),
                     radius: std::f32::consts::FRAC_1_SQRT_2,
-                    heights: [y; 2],
+                    height: y,
                 });
             }
         }
-        // Which tile lifts the wide sphere is only known when all agree.
-        let top = if lifted { floor + Self::LIFT } else { floor };
+        // The point at its centre alone lifts the wide sphere.
+        let lifted = lot.in_pool(LotPoint { x, y: 0., z }, level)?;
+        let height = if lifted { floor + Self::LIFT } else { floor };
         spheres.push(SimSphere {
             centre: lot.world_xz([x, z]),
             radius,
-            heights: [floor, top],
+            height,
         });
         Ok(Self(spheres))
     }
@@ -1379,6 +1375,24 @@ const LANDING: f32 = 1.;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only the middle of an area lifts the wide sphere over a pool.
+    #[test]
+    fn a_pool_beside_the_middle_of_an_area_lifts_only_its_own_tile() {
+        use crate::route_search::height::foundation::tests::{mounted, package};
+        let objects = oh_world::native_objects::NativeObjects::from_saved([]).unwrap();
+        let package = package([11; 4], 0, 0.);
+        let world = mounted(&objects, &package, None);
+        let lot = world.lot(0x77).unwrap();
+        let heights = |high: f32| {
+            let shape = [[0.2, 0.2], [high, 0.2], [high, high], [0.2, high]];
+            let disc = sim_disc(&shape, lot.dimensions()).unwrap();
+            let query = SimQuery::new(lot, &shape, disc, 0).unwrap();
+            query.0.iter().map(|s| s.height).collect::<Vec<_>>()
+        };
+        assert_eq!(heights(0.8), [7.75, 7.75]);
+        assert_eq!(heights(1.8), [7.75, 5., 5., 5., 5.]);
+    }
 
     fn sector() -> AreaSector {
         AreaSector::default()

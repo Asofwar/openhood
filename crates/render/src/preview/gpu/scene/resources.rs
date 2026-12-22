@@ -56,6 +56,32 @@ pub(super) struct MaterialPipelines {
     pub depth_only: bool,
 }
 
+/// Mixes a fading surface with the scene by the opacity in the blend constant.
+/// The target alpha stays the bloom mask of the scene behind.
+pub(super) const FADED: BlendState = BlendState {
+    color: BlendComponent {
+        src_factor: BlendFactor::Constant,
+        dst_factor: BlendFactor::OneMinusConstant,
+        operation: BlendOperation::Add,
+    },
+    alpha: BlendComponent {
+        src_factor: BlendFactor::Zero,
+        dst_factor: BlendFactor::One,
+        operation: BlendOperation::Add,
+    },
+};
+
+/// Sets the opacity that [`FADED`] pipelines use.
+pub(super) fn set_opacity(pass: &mut RenderPass<'_>, opacity: f32) {
+    let value = f64::from(opacity);
+    pass.set_blend_constant(Color {
+        r: value,
+        g: value,
+        b: value,
+        a: value,
+    });
+}
+
 pub(super) struct TerrainBloomPipelines {
     pub painted: RenderPipeline,
     pub baked: RenderPipeline,
@@ -69,6 +95,7 @@ pub(super) struct Resources {
     pub particle_models: RenderPipeline,
     pub fullbright: RenderPipeline,
     pub interior: RenderPipeline,
+    pub faded_billboards: RenderPipeline,
     pub terrain_bloom: TerrainBloomPipelines,
     pub probe_color: MaterialPipelines,
     pub depth: MaterialPipelines,
@@ -209,6 +236,15 @@ impl Resources {
             &lightmap_vertex_layouts(),
             None,
         );
+        let faded_billboards = scene_pipeline(
+            device,
+            &color_layout,
+            &shader,
+            ("shaded_scene", vertex_entry(true)),
+            None,
+            &vertex_layouts(true),
+            Some(FADED),
+        );
         let blend_terrain_bloom = BlendState {
             color: BlendComponent::REPLACE,
             alpha: BlendComponent {
@@ -291,6 +327,7 @@ impl Resources {
             ),
             fullbright,
             interior,
+            faded_billboards,
             terrain_bloom,
             probe_color,
             depth,
