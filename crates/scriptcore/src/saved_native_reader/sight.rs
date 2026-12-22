@@ -11,24 +11,6 @@ pub(super) const LOT_BUILD_REACH: f32 = 1.0;
 pub(super) const ROOF_REACH: f32 = 10.0;
 /// Bounds a Model component starts with.
 pub(crate) const INITIAL_MODEL_BOUNDS: [[f32; 3]; 2] = [[-0.5, 0.0, -0.5], [0.5, 1.0, 0.5]];
-
-/// The bounds source of a restored Model component. The null source stands
-/// for an object without a model that kept the initial box. Its catalog entry
-/// can still name a model, like that of a bunk bed helper. A Sim draws its
-/// outfit without a model key, and its queries keep the catalog bounds.
-#[cfg(native_stubs)]
-pub(crate) fn restored_bounds_source(
-    sim: bool,
-    model: Option<oh_dbpf::Tgi>,
-    saved: Option<oh_formats::lot::ModelBounds>,
-) -> Option<oh_dbpf::Tgi> {
-    let initial = saved.is_some_and(|saved| saved.corners == INITIAL_MODEL_BOUNDS);
-    (!sim && model.is_none() && initial).then_some(oh_dbpf::Tgi {
-        type_id: 0,
-        group: 0,
-        instance: 0,
-    })
-}
 /// Reach of a body OpenHood cannot shape: pets and models without bounds.
 pub(super) const UNSHAPED_REACH: f32 = 50.0;
 /// Distance a body must clear past a query radius to count as out of it,
@@ -205,6 +187,7 @@ pub(super) mod bridge {
         SavedSpatialShape, READERS,
     };
     use super::*;
+    use crate::route_plan::Unsupported;
     use oh_dbpf::Tgi;
     use oh_world::native_objects::NativeObjectState;
     use std::collections::HashMap;
@@ -329,6 +312,27 @@ pub(super) mod bridge {
         bounds
     }
 
+    /// The local box the scene queries measure an object with a Model
+    /// component by. A placement carries its own, which can differ from the
+    /// box of the catalog model. A Sim keeps the bounds of its catalog model.
+    /// `Ok(None)` for an object that names no model and has no stored box.
+    pub(in crate::saved_native_reader) fn object_bounds(
+        reader: &Reader,
+        object: &NativeObjectState,
+    ) -> Result<Option<[[f32; 3]; 2]>, Unsupported> {
+        let world = &reader.world;
+        if !object.spatial.sim && world.saved_model_bounds(object.guid).is_some() {
+            if let Ok(bounds) = super::super::map_tag::local_bounds(reader, object) {
+                return Ok(Some(bounds));
+            }
+        }
+        world
+            .model_bounds_source(object.guid)
+            .or(object.visual)
+            .map(|key| model_bounds(key).ok_or(Unsupported))
+            .transpose()
+    }
+
     pub(in crate::saved_native_reader) fn ray_state(
         reader: &Reader,
         guid: u64,
@@ -401,12 +405,7 @@ pub(super) mod bridge {
             // could not place.
             return UnshapedReach::Point(state.position, UNSHAPED_REACH);
         }
-        let Some(bounds) = reader
-            .world
-            .model_bounds_source(guid)
-            .or(object.visual)
-            .and_then(model_bounds)
-        else {
+        let Ok(Some(bounds)) = object_bounds(reader, object) else {
             return UnshapedReach::Point(state.position, UNSHAPED_REACH);
         };
         let source = BodySource::Model {
@@ -538,11 +537,7 @@ pub(super) mod bridge {
             return None;
         }
         let chain = loaded_chain(reader, guid).ok()?;
-        let bounds = reader
-            .world
-            .model_bounds_source(guid)
-            .or(object.visual)
-            .and_then(model_bounds)?;
+        let bounds = object_bounds(reader, object).ok()??;
         let source = BodySource::Model {
             bounds,
             steering: object.spatial.steering,

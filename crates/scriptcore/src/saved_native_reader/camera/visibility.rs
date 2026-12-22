@@ -293,10 +293,8 @@ fn sphere_at(
         position = steering_position(reader, object, position)?;
     }
     let sphere = if object.spatial.model {
-        let bounds = match reader.world.model_bounds_source(guid).or(object.visual) {
-            Some(key) => sight::bridge::model_bounds(key).ok_or(Unsupported)?,
-            None => sight::INITIAL_MODEL_BOUNDS,
-        };
+        let bounds =
+            sight::bridge::object_bounds(reader, object)?.unwrap_or(sight::INITIAL_MODEL_BOUNDS);
         Sphere::from_bounds(position, bounds)
     } else {
         Sphere {

@@ -181,15 +181,8 @@ pub(in crate::saved_native_reader) fn model_bounds(
     subject: &NativeObjectState,
 ) -> Result<Option<slope::Bounds>, Unsupported> {
     if subject.spatial.model {
-        let bounds = match reader
-            .world
-            .model_bounds_source(subject.guid)
-            .or(subject.visual)
-        {
-            Some(key) => sight::bridge::model_bounds(key).ok_or(Unsupported)?,
-            None => sight::INITIAL_MODEL_BOUNDS,
-        };
-        Ok(Some(bounds))
+        let bounds = sight::bridge::object_bounds(reader, subject)?;
+        Ok(Some(bounds.unwrap_or(sight::INITIAL_MODEL_BOUNDS)))
     } else if subject.spatial.tree {
         Err(Unsupported)
     } else {

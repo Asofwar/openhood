@@ -6,7 +6,7 @@ use super::{
 use anyhow::{anyhow, ensure, Context, Result};
 use oh_dbpf::Tgi;
 use oh_formats::lot::ModelBounds;
-use std::ffi::c_void;
+use std::{cell::RefCell, collections::HashMap, ffi::c_void};
 
 pub(super) mod lots;
 #[cfg(test)]
@@ -137,6 +137,41 @@ fn bounds(reader: &mut Reader, guid: u64) -> Result<Option<Bounds>> {
     Ok(Some(result))
 }
 
+/// Results by resource key. A failure is `None`.
+type Remembered<T> = RefCell<HashMap<Tgi, Option<T>>>;
+
+/// What the boxes of refreshed objects were read from. The scene queries
+/// measure these objects as often as the others.
+#[derive(Default)]
+pub(super) struct RefreshedBoxes {
+    proxies: Remembered<Tgi>,
+    bounds: Remembered<Option<Bounds>>,
+}
+
+fn remember<T: Copy>(
+    cache: &Remembered<T>,
+    key: Tgi,
+    read: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    if let Some(&known) = cache.borrow().get(&key) {
+        return known.with_context(|| format!("unreadable model resource {key}"));
+    }
+    let result = read();
+    cache
+        .borrow_mut()
+        .insert(key, result.as_ref().ok().copied());
+    result
+}
+
+/// The box the scene queries measure an object by.
+#[cfg(test)]
+pub(crate) fn measured_box(guid: u64) -> Option<Bounds> {
+    let readers = READERS.lock().unwrap();
+    let reader = readers.active.as_ref()?;
+    let object = reader.world.get(reader.world.handle_for_guid(guid)?)?;
+    sight::bridge::object_bounds(reader, object).ok()?
+}
+
 /// The Model component's current box before any world or display transform.
 pub(super) fn local_bounds(
     reader: &Reader,
@@ -151,16 +186,21 @@ pub(super) fn local_bounds(
             reader.visual_bindings.get(&guid).copied(),
             reader.world.saved_model_source(guid),
             || {
-                crate::time_controller::catalog_proxy(
-                    object.catalog.context("missing primary catalog")?,
-                    &mut crate::object_factory::saved_or_catalog,
-                )
+                let catalog = object.catalog.context("missing primary catalog")?;
+                remember(&reader.refreshed_boxes.proxies, catalog, || {
+                    crate::time_controller::catalog_proxy(
+                        catalog,
+                        &mut crate::object_factory::saved_or_catalog,
+                    )
+                })
             },
             |key| {
-                Ok(crate::object_factory::saved_or_catalog(key)?
-                    .as_deref()
-                    .map(oh_formats::objd::parse_vpxy_bounds)
-                    .transpose()?)
+                remember(&reader.refreshed_boxes.bounds, key, || {
+                    Ok(crate::object_factory::saved_or_catalog(key)?
+                        .as_deref()
+                        .map(oh_formats::objd::parse_vpxy_bounds)
+                        .transpose()?)
+                })
             },
         )?,
         None => model_bounds(reader.world.model_bounds_source(guid).or(object.visual))?,

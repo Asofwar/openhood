@@ -293,6 +293,8 @@ pub(crate) struct Reader {
     #[cfg(native_stubs)]
     visual_bindings: HashMap<u64, VisualBinding>,
     #[cfg(native_stubs)]
+    refreshed_boxes: map_tag::RefreshedBoxes,
+    #[cfg(native_stubs)]
     animation_rigs: HashMap<u64, (Tgi, bool)>,
     #[cfg(native_stubs)]
     cas_scene: cas_scene::Scene,
@@ -547,7 +549,7 @@ pub(crate) use sight::can_see_object;
 #[cfg(all(native_stubs, test))]
 pub(crate) use sight::sight_answer;
 #[cfg(native_stubs)]
-pub(crate) use sight::{restored_bounds_source, INITIAL_MODEL_BOUNDS};
+pub(crate) use sight::INITIAL_MODEL_BOUNDS;
 #[cfg(native_stubs)]
 mod bridge_deck;
 #[cfg(native_stubs)]
@@ -860,6 +862,8 @@ impl SavedNativeReader {
             time_controllers: HashMap::new(),
             #[cfg(native_stubs)]
             visual_bindings: HashMap::new(),
+            #[cfg(native_stubs)]
+            refreshed_boxes: Default::default(),
             #[cfg(native_stubs)]
             animation_rigs: HashMap::new(),
             #[cfg(native_stubs)]

@@ -65,12 +65,7 @@ impl Reader {
         if !object.spatial.model {
             return Ok(0.);
         }
-        let [min, max] = self
-            .world
-            .model_bounds_source(guid)
-            .or(object.visual)
-            .and_then(super::sight::bridge::model_bounds)
-            .ok_or(Unsupported)?;
+        let [min, max] = super::sight::bridge::object_bounds(self, object)?.ok_or(Unsupported)?;
         Ok(max[0] - min[0])
     }
 

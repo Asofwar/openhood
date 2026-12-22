@@ -103,10 +103,8 @@ impl Actor {
         };
         let bounds = if subject.spatial.model {
             Some(
-                match reader.world.model_bounds_source(object).or(subject.visual) {
-                    Some(key) => sight::bridge::model_bounds(key).ok_or(Unsupported)?,
-                    None => sight::INITIAL_MODEL_BOUNDS,
-                },
+                sight::bridge::object_bounds(reader, subject)?
+                    .unwrap_or(sight::INITIAL_MODEL_BOUNDS),
             )
         } else {
             None
