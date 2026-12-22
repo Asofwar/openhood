@@ -7,6 +7,8 @@ use std::collections::BTreeMap;
 
 use crate::rcol::{reader::Reader, Error};
 
+/// Curve of a level that lacks one of the later sections: always 1.
+const FLAT_CURVE: &str = "BezierSpline 0 1 0 { 2 0 1 1 0 0.1 1 1 1 0 0.1 }";
 const HEADER: &[u8] = b"\xe8\x03\x00\x00\x0c\x00\x00\x00__IdvSpt_02_";
 /// First section of a newer writer. The original stops reading here.
 const NEWER_SECTIONS: u32 = 75_000;
@@ -32,6 +34,73 @@ pub struct Recipe {
     pub leaves: Vec<Leaf>,
     /// Frond kinds.
     pub fronds: Vec<Frond>,
+    /// Which shoots become fronds.
+    pub frond_rule: FrondRule,
+    /// First level that gets a surface. Lower ones only carry their children.
+    pub first_drawn_level: i32,
+    /// Turn of the whole plant around the vertical.
+    pub turn: f32,
+    /// Keeps shoots above the ground, if the plant asks for it.
+    pub floor: Option<Floor>,
+    /// How many branches each level of detail draws.
+    pub branch_details: Details,
+    /// How many fronds each level of detail draws.
+    pub frond_details: Details,
+}
+
+/// Decides for a new shoot whether it is a branch, a frond or nothing.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FrondRule {
+    /// Whether the plant has fronds at all.
+    pub enabled: bool,
+    /// First level that the rule applies to.
+    pub first_level: i32,
+    /// Position on the parent that separates the two outcomes. A negative value
+    /// exchanges them.
+    pub threshold: f32,
+    /// How many shoots up the position is taken from: 0 is the shoot itself.
+    pub ancestor: u32,
+    /// Outcomes beyond and before the threshold.
+    pub outcomes: [Growth; 2],
+    /// Segments of every frond, if it does not follow its level.
+    pub segments: Option<u32>,
+}
+
+/// What grows at one place of a parent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Growth {
+    /// A ribbon with a leaf texture.
+    Frond,
+    /// A round branch.
+    Branch,
+    /// Nothing.
+    None,
+}
+
+/// Bends shoots that come back down to the ground.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Floor {
+    /// Height of the floor.
+    pub height: f32,
+    /// First level that the floor stops.
+    pub first_level: i32,
+    /// Growth of the remaining depth along the shoot.
+    pub exponent: f32,
+    /// Share of the depth that remains at the tip.
+    pub depth: f32,
+}
+
+/// Selection of shoots for the levels of detail.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Details {
+    /// Number of levels of detail.
+    pub count: u32,
+    /// Share of the total weight that the nearest and the farthest level keep.
+    pub shares: [f32; 2],
+    /// Largest random part in the order of the shoots.
+    pub random: f32,
+    /// How far below the heaviest shoot a shoot still counts as large.
+    pub large: f32,
 }
 
 /// One branch level.
@@ -71,6 +140,46 @@ pub struct Level {
     pub least_detail: [f32; 2],
     /// Flares at the base of the branch.
     pub flares: Flares,
+    /// Share of the sides along the branch.
+    pub sides_profile: Curve,
+    /// Unevenness of the bark.
+    pub bumps: Bumps,
+    /// Chance that a child grows, over its place in the range of children.
+    pub density: Curve,
+    /// Position below which a child is dropped. A negative value drops the
+    /// children above it.
+    pub prune: f32,
+    /// How many shoots up the position for `prune` is taken from. 0 is the
+    /// child, `u32::MAX` the trunk.
+    pub prune_ancestor: u32,
+    /// Moves children to the bends of the branch.
+    pub snap: Option<Snap>,
+}
+
+/// Waves and noise on the surface of a branch.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Bumps {
+    /// Height of the waves as a share of the plant size.
+    pub height: f32,
+    /// Waves along the branch.
+    pub along: f32,
+    /// Waves around the branch.
+    pub around: f32,
+    /// Height of the noise as a share of the plant size.
+    pub noise: f32,
+    /// Strength of both along the branch.
+    pub profile: Curve,
+}
+
+/// Children grow from the nearest ring of their parent.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Snap {
+    /// Chance that a child is moved.
+    pub chance: f32,
+    /// Smallest bend at the ring, in degrees.
+    pub angle: f32,
+    /// Children that one ring takes.
+    pub limit: i32,
 }
 
 /// Bulges around the base of a branch. Pairs hold a mean and its deviation.
@@ -154,7 +263,8 @@ pub struct ControlPoint {
 /// # Errors
 ///
 /// Returns an error for another header, an unknown tag, a payload of the wrong
-/// size and a missing or non-finite value.
+/// size and a missing or non-finite value. Sections that older writers do not
+/// know may be missing and keep the defaults of the original.
 pub fn recipe(spt: &[u8]) -> Result<Recipe, Error> {
     let (plant, roots) = read_values(spt)?;
     let levels = plant.count(1014)?;
@@ -162,6 +272,10 @@ pub fn recipe(spt: &[u8]) -> Result<Recipe, Error> {
         return Err(Error::Invalid("SPT branch level count"));
     }
     let leaves = plant.count(1006)?;
+    let number = |tag, default| plant.later(tag, default, |values, tag| values.number(tag, 0));
+    let word = |tag, default| plant.later(tag, default, |values, tag| values.word(tag, 0));
+    let flag = |tag| plant.later(tag, false, |values, tag| values.flag(tag, 0));
+    let growth = |tag| plant.later(tag, Growth::Frond, Values::growth);
     Ok(Recipe {
         seed: plant.word(2005, 0)?,
         flare_seed: plant.word(16_013, 0)?,
@@ -193,6 +307,28 @@ pub fn recipe(spt: &[u8]) -> Result<Recipe, Error> {
                 })
             })
             .collect::<Result<_, Error>>()?,
+        frond_rule: FrondRule {
+            enabled: plant.flag(13_007, 0)?,
+            first_level: plant.word(13_002, 0)? as i32,
+            threshold: number(25_002, 0.)?,
+            ancestor: word(25_003, 0)?,
+            outcomes: [growth(25_004)?, growth(25_005)?],
+            segments: flag(25_007)?.then(|| word(25_006, 1)).transpose()?,
+        },
+        first_drawn_level: word(29_002, 0)? as i32,
+        turn: number(74_002, 0.)?,
+        floor: flag(27_002)?
+            .then(|| {
+                Ok::<_, Error>(Floor {
+                    height: number(27_003, 0.)?,
+                    first_level: word(27_004, 1)? as i32,
+                    exponent: number(27_005, 1.)?,
+                    depth: number(27_006, 1.)?,
+                })
+            })
+            .transpose()?,
+        branch_details: plant.details([9007, 9012, 9008, 9013, 9014])?,
+        frond_details: plant.details([13_009, 13_010, 13_011, 13_012, 13_013])?,
     })
 }
 
@@ -200,6 +336,14 @@ fn read_level(values: &Values<'_>, index: usize) -> Result<Level, Error> {
     let curve = |tag| Curve::parse(values.text(tag, index)?);
     let number = |tag| values.number(tag, index);
     let word = |tag| values.word(tag, index);
+    let later_curve = |tag| {
+        let text = values.later(tag, FLAT_CURVE, |values, tag| values.text(tag, index))?;
+        Curve::parse(text)
+    };
+    let later = |tag, default| values.later(tag, default, |values, tag| values.number(tag, index));
+    let later_word =
+        |tag, default| values.later(tag, default, |values, tag| values.word(tag, index));
+    let later_flag = |tag| values.later(tag, false, |values, tag| values.flag(tag, index));
     Ok(Level {
         disturbance: curve(6000)?,
         gravity: curve(6001)?,
@@ -214,9 +358,9 @@ fn read_level(values: &Values<'_>, index: usize) -> Result<Level, Error> {
         segments: word(6009)?,
         children: [number(6010)?, number(6011)?],
         frequency: number(6012)?,
-        twist: (number(26_021)?, curve(26_022)?),
-        same_twist: values.flag(26_023, index)?,
-        least_detail: [number(26_005)?, number(26_006)?],
+        twist: (later(26_021, 0.)?, later_curve(26_022)?),
+        same_twist: later_flag(26_023)?,
+        least_detail: [later(26_005, 1.)?, later(26_006, 1.)?],
         flares: Flares {
             count: word(16_003)?,
             balance: number(16_004)?,
@@ -227,6 +371,26 @@ fn read_level(values: &Values<'_>, index: usize) -> Result<Level, Error> {
             length: [number(16_010)?, number(16_011)?],
             length_exponent: number(16_012)?,
         },
+        sides_profile: later_curve(26_013)?,
+        bumps: Bumps {
+            height: later(26_004, 0.)?,
+            along: later(26_015, 30.)?,
+            around: later(26_016, 5.)?,
+            noise: later(26_017, 0.)?,
+            profile: later_curve(26_018)?,
+        },
+        density: later_curve(26_019)?,
+        prune: later(26_007, 0.)?,
+        prune_ancestor: later_word(26_008, 0)?,
+        snap: later_flag(26_009)?
+            .then(|| {
+                Ok::<_, Error>(Snap {
+                    chance: later(26_010, 1.)?,
+                    angle: later(26_011, 0.)?,
+                    limit: later_word(26_012, 1)? as i32,
+                })
+            })
+            .transpose()?,
     })
 }
 
@@ -311,6 +475,20 @@ impl<'a> Values<'a> {
         self.array(tag, index).map(u32::from_le_bytes)
     }
 
+    /// Value of a later section. Only a tag that is missing completely keeps its
+    /// default, since the values of the levels have no other link to them.
+    fn later<T>(
+        &self,
+        tag: u32,
+        default: T,
+        read: impl FnOnce(&Self, u32) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        if self.len(tag) == 0 {
+            return Ok(default);
+        }
+        read(self, tag)
+    }
+
     fn count(&self, tag: u32) -> Result<usize, Error> {
         self.word(tag, 0).map(|count| count as usize)
     }
@@ -325,6 +503,27 @@ impl<'a> Values<'a> {
             .is_finite()
             .then_some(number)
             .ok_or(Error::Invalid("SPT number"))
+    }
+
+    fn growth(&self, tag: u32) -> Result<Growth, Error> {
+        match self.word(tag, 0)? {
+            0 => Ok(Growth::Frond),
+            1 => Ok(Growth::Branch),
+            2 => Ok(Growth::None),
+            _ => Err(Error::Invalid("SPT growth")),
+        }
+    }
+
+    /// `tags` hold the count, the nearest and farthest share, the random part
+    /// and the width of the large shoots.
+    fn details(&self, tags: [u32; 5]) -> Result<Details, Error> {
+        let [count, nearest, farthest, random, large] = tags;
+        Ok(Details {
+            count: self.word(count, 0)?,
+            shares: [self.number(nearest, 0)?, self.number(farthest, 0)?],
+            random: self.number(random, 0)?,
+            large: self.number(large, 0)?,
+        })
     }
 
     fn vector(&self, tag: u32, index: usize) -> Result<[f32; 3], Error> {
@@ -573,6 +772,11 @@ mod tests {
         word(data, tag, value.to_bits());
     }
 
+    fn flag(data: &mut Vec<u8>, tag: u32, value: bool) {
+        mark(data, tag);
+        data.push(value.into());
+    }
+
     fn text(data: &mut Vec<u8>, tag: u32, value: &str) {
         word(data, tag, value.len() as u32);
         data.extend(value.as_bytes());
@@ -609,8 +813,19 @@ mod tests {
         number(data, 26_006, 0.7);
         number(data, 26_021, 45.);
         text(data, 26_022, CURVE);
-        data.extend(26_023u32.to_le_bytes());
-        data.push(1);
+        flag(data, 26_023, true);
+        for tag in [26_013, 26_018, 26_019] {
+            text(data, tag, CURVE);
+        }
+        for (tag, value) in [(26_004, 0.01), (26_015, 30.), (26_016, 5.), (26_017, 0.02)] {
+            number(data, tag, value);
+        }
+        number(data, 26_007, -0.4);
+        word(data, 26_008, u32::MAX);
+        flag(data, 26_009, flares > 0);
+        number(data, 26_010, 0.5);
+        number(data, 26_011, 12.);
+        word(data, 26_012, 2);
     }
 
     fn sample() -> Vec<u8> {
@@ -632,6 +847,27 @@ mod tests {
         details(&mut data, 3);
         details(&mut data, 0);
         word(&mut data, 16_013, 77);
+        word(&mut data, 13_002, 1);
+        flag(&mut data, 13_007, true);
+        number(&mut data, 25_002, -0.5);
+        for (tag, value) in [(25_003, 1), (25_004, 0), (25_005, 2), (25_006, 4)] {
+            word(&mut data, tag, value);
+        }
+        flag(&mut data, 25_007, true);
+        flag(&mut data, 27_002, true);
+        word(&mut data, 27_004, u32::MAX);
+        for (tag, value) in [(27_003, 0.1), (27_005, 2.), (27_006, 0.6), (74_002, 20.)] {
+            number(&mut data, tag, value);
+        }
+        word(&mut data, 29_002, 0);
+        word(&mut data, 9007, 2);
+        word(&mut data, 13_009, 3);
+        for tag in [9008, 9012, 9013, 9014] {
+            number(&mut data, tag, (tag - 9007) as f32);
+        }
+        for tag in 13_010..=13_013 {
+            number(&mut data, tag, (tag - 13_009) as f32);
+        }
         mark(&mut data, ROOTS);
         word(&mut data, 40_002, 1);
         for (tag, value) in [(40_003, 0.02), (40_004, 0.05), (40_005, 2.)] {
@@ -664,6 +900,16 @@ mod tests {
         assert_eq!((trunk.children, trunk.frequency), ([0.25, 0.75], 40.));
         assert_eq!((trunk.twist.0, trunk.same_twist), (45., true));
         assert_eq!(trunk.flares.length, [10., 11.]);
+        assert_eq!((trunk.prune, trunk.prune_ancestor), (-0.4, u32::MAX));
+        assert_eq!(trunk.snap.unwrap().limit, 2);
+        assert_eq!(recipe.levels[1].snap, None);
+        let rule = recipe.frond_rule;
+        assert_eq!(rule.outcomes, [Growth::Frond, Growth::None]);
+        assert_eq!((rule.ancestor, rule.segments), (1, Some(4)));
+        assert_eq!(recipe.floor.unwrap().first_level, -1);
+        let details = |details: Details| (details.shares, details.random, details.large);
+        assert_eq!(details(recipe.branch_details), ([5., 1.], 6., 7.));
+        assert_eq!(details(recipe.frond_details), ([1., 2.], 3., 4.));
     }
 
     #[test]
@@ -709,6 +955,62 @@ mod tests {
         let mut unknown = sample();
         mark(&mut unknown, 75_001);
         assert!(recipe(&unknown).is_err());
+    }
+
+    /// Older writers do not know the later sections.
+    #[test]
+    fn a_missing_later_section_keeps_the_defaults_of_the_original() {
+        let mut data = HEADER.to_vec();
+        let mut skipped = 0;
+        let all = sample();
+        let mut reader = Reader::new(&all[HEADER.len()..], "sample");
+        while !reader.remaining().is_empty() {
+            let start = reader.remaining();
+            let tag = reader.word().unwrap();
+            let size = match payload(tag).unwrap() {
+                Payload::Bytes(size) => size,
+                _ => reader.count().unwrap(),
+            };
+            reader.take(size).unwrap();
+            let length = start.len() - reader.remaining().len();
+            if matches!(tag / 1000, 25 | 26 | 27 | 29 | 74) {
+                skipped += 1;
+            } else {
+                data.extend(&start[..length]);
+            }
+        }
+        assert!(skipped > 40);
+        let old = recipe(&data).unwrap();
+        let rule = old.frond_rule;
+        assert_eq!(rule.outcomes, [Growth::Frond; 2]);
+        assert_eq!(
+            (rule.threshold, rule.ancestor, rule.segments),
+            (0., 0, None)
+        );
+        assert_eq!((old.floor, old.first_drawn_level, old.turn), (None, 0, 0.));
+        for level in old.levels.iter().chain([&old.roots.level]) {
+            assert_eq!(level.least_detail, [1.; 2]);
+            assert_eq!((level.twist.0, level.same_twist), (0., false));
+            assert_eq!(
+                (level.prune, level.prune_ancestor, level.snap),
+                (0., 0, None)
+            );
+            let bumps = &level.bumps;
+            assert_eq!((bumps.height, bumps.noise), (0., 0.));
+            assert_eq!((bumps.along, bumps.around), (30., 5.));
+            for curve in [
+                &level.density,
+                &level.sides_profile,
+                &bumps.profile,
+                &level.twist.1,
+            ] {
+                assert_eq!(curve.range, [0., 1.]);
+                assert!(curve.points.iter().all(|point| point.at[1] == 1.));
+            }
+        }
+        // A section that only some levels have cannot be assigned.
+        number(&mut data, 26_005, 0.5);
+        assert!(recipe(&data).is_err());
     }
 
     #[test]
