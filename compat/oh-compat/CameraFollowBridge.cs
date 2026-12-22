@@ -13,8 +13,6 @@ namespace OpenHood.Compat
         private static Action<bool> mapView;
         private static Action<bool> atMaxZoom;
 
-        // DeliverMap result for a handler whose script threw, apart from a failed binding.
-
         [UnmanagedFunctionPointer(CallingConvention.Winapi)]
         private delegate void FollowSink(ulong owner, uint enabled);
 

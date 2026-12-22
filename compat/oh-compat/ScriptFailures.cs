@@ -30,6 +30,8 @@ namespace OpenHood.Compat
             return count + 1;
         }
 
+        internal string Name { get { return name; } }
+
         internal int Keys { get { return counts.Count; } }
 
         // Null when nothing was added since the last call.
@@ -61,6 +63,7 @@ namespace OpenHood.Compat
         private static readonly object gate = new object();
         private static ScriptTally tally = new ScriptTally("SCRIPT_TASK_FAILED");
         private static ScriptTally yields = new ScriptTally("SCRIPT_EVENT_YIELD");
+        private static ScriptTally resetYields = new ScriptTally("SCRIPT_RESET_YIELD");
         private static string first;
 
         // Errors before the session keep their lines in the log. The count and
@@ -73,6 +76,7 @@ namespace OpenHood.Compat
                 before = first == null ? null : tally.Summary();
                 tally = new ScriptTally("SCRIPT_TASK_FAILED");
                 yields = new ScriptTally("SCRIPT_EVENT_YIELD");
+                resetYields = new ScriptTally("SCRIPT_RESET_YIELD");
                 first = null;
             }
             if (before != null)
@@ -89,9 +93,34 @@ namespace OpenHood.Compat
         internal static bool NoteEventYield(uint type, uint subtype, uint id, Exception error)
         {
             Exception cause = error.GetBaseException();
-            if (!(error is TargetInvocationException) || cause.GetType() != typeof(Exception)
-                || !cause.Message.StartsWith("Attempting to yield in a non-yielding context", StringComparison.Ordinal))
+            if (!(error is TargetInvocationException) || !IsRefusedWait(cause))
                 return false;
+            NoteYield(yields, "event " + type + "/" + subtype + " id " + id, "the handler waits outside of a task", cause);
+            return true;
+        }
+
+        /// <summary>
+        /// The same refusal while an object is reset between two of its turns
+        /// or removed. The original gives that stack one run without a task,
+        /// prints the error and drops what is left.
+        /// </summary>
+        internal static bool NoteResetYield(object owner, Exception error)
+        {
+            Exception cause = error.GetBaseException();
+            if (!IsRefusedWait(cause))
+                return false;
+            NoteYield(resetYields, ScriptRestarts.ScriptName(owner), "the script waits while it is reset outside of its task", cause);
+            return true;
+        }
+
+        private static bool IsRefusedWait(Exception cause)
+        {
+            return cause.GetType() == typeof(Exception)
+                && cause.Message.StartsWith("Attempting to yield in a non-yielding context", StringComparison.Ordinal);
+        }
+
+        private static void NoteYield(ScriptTally tally, string place, string reason, Exception cause)
+        {
             var path = new List<string>();
             foreach (var frame in new System.Diagnostics.StackTrace(cause).GetFrames() ?? new System.Diagnostics.StackFrame[0])
             {
@@ -103,15 +132,20 @@ namespace OpenHood.Compat
                 if (path.Count == 6)
                     break;
             }
-            string key = "event " + type + "/" + subtype + " id " + id + " in " + (path.Count == 0 ? "unknown" : path[0]);
+            string key = place + " in " + (path.Count == 0 ? "unknown" : path[0]);
             long count;
             lock (gate)
-                count = yields.Add(key);
+                count = tally.Add(key);
             if ((count & (count - 1)) == 0)
-                BootTrace.Stage("SCRIPT_EVENT_YIELD " + key + ", number " + count.ToString(CultureInfo.InvariantCulture)
-                    + ": the handler waits outside of a task and ends here, as in the original; at "
+                BootTrace.Stage(tally.Name + " " + key + ", number " + count.ToString(CultureInfo.InvariantCulture)
+                    + ": " + reason + " and ends here, as in the original; at "
                     + string.Join(" < ", path.ToArray()));
-            return true;
+        }
+
+        internal static string TakeResetYields()
+        {
+            lock (gate)
+                return resetYields.TakeSummary();
         }
 
         internal static string TakeYields()

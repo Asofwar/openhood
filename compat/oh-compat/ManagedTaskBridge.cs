@@ -736,6 +736,22 @@ namespace OpenHood.Compat
             }
         }
 
+        /// <summary>
+        /// A script on this thread called native code, which now calls a script
+        /// function. No exception can cross the native frames between the two.
+        /// </summary>
+        internal static void EnterCallback()
+        {
+            if (Script.Current != null)
+                ++Script.Current.Nested;
+        }
+
+        internal static void LeaveCallback()
+        {
+            if (Script.Current != null)
+                --Script.Current.Nested;
+        }
+
         // The original looks for requests before it runs any script of the
         // frame or tick. A wait on something other than sleep stays whole. Its
         // request is served at the next sleep.
@@ -757,7 +773,14 @@ namespace OpenHood.Compat
                     resetQueue.RemoveAt(0);
                     if (!scripts.TryGetValue(id, out script) || !script.ResetRequested)
                         continue;
-                    if (Native.CanInterrupt(id) != 1)
+                    // The script behind a sleeping callback goes on when the
+                    // callback ends. It needs a permit for that, so the
+                    // sleeper is woken and reset on its own turn.
+                    bool nested = script.Nested != 0;
+                    bool sleeps = Native.CanInterrupt(id) == 1;
+                    if (nested && sleeps && Native.Wake(id, 0) < 0)
+                        throw new BridgeFailure("Native task operation failed: wake a callback for a reset");
+                    if (nested || !sleeps)
                     {
                         waiting.Add(id);
                         continue;
@@ -1026,6 +1049,8 @@ namespace OpenHood.Compat
             internal Action Simulate;
             internal int Execution;
             internal volatile bool InCall;
+            // Script functions below native calls of this script. Written by its worker only.
+            internal volatile int Nested;
             // Guarded by the script table.
             internal bool ResetRequested;
             // The method that asked, for the trace.
@@ -1102,19 +1127,40 @@ namespace OpenHood.Compat
                 }
                 catch (Exception error)
                 {
-                    bool cut = interruption != null && error is TaskCancelled;
+                    var pass = interruption;
+                    var removal = CurrentRemoval();
+                    bool withoutTask = pass != null && pass.Delivered || removal != null && removal.Reset != null;
+                    bool cut = pass != null && error is TaskCancelled
+                        || withoutTask && ScriptFailures.NoteResetYield(Owner, error);
                     if (!cut && !(delivered != null && ReferenceEquals(error, delivered)))
                     {
                         if (error is TaskCancelled || IsRemovalReset(error)
                             || EndsSession(error))
                             throw;
                         ScriptFailures.Record(Owner, Id, Now(), error);
-                        if (!keepPlaying)
+                        // Resets also run while a save loads. The original only
+                        // prints what leaves their handler, so loading goes on.
+                        if (!keepPlaying && delivered == null)
                             throw;
                         return "failed with " + error.GetBaseException().GetType().FullName;
                     }
                 }
                 return delivered == null ? "returned" : "was reset";
+            }
+
+            // A callback ended with the reset of its script. The request is
+            // made again, so that the script behind it is reset as well. It is
+            // served like one that a script makes for itself.
+            internal void RepeatReset(Exception error)
+            {
+                if (delivered == null || !ReferenceEquals(error, delivered))
+                    return;
+                lock (scripts)
+                {
+                    ResetRequested = true;
+                    if (!resetQueue.Contains(Id))
+                        resetQueue.Add(Id);
+                }
             }
 
             // The object has a stack from here on, so that it can be reset.
@@ -1154,7 +1200,8 @@ namespace OpenHood.Compat
                 else
                     pass.Delivered = true;
                 delivered = NewReset(simulator);
-                ScriptResets.Record(Owner, Id, Now(), pass == null ? "on its turn" : "in the reset pass",
+                ScriptResets.Record(Owner, Id, Now(), pass != null ? "in the reset pass"
+                    : Nested != 0 ? "inside a callback" : "on its turn",
                     ResetRequester);
                 throw delivered;
             }
@@ -1390,11 +1437,11 @@ namespace OpenHood.Compat
                 if (status == 0)
                 {
                     if (CurrentRemoval() != null)
-                        SavedTaskResume.InterruptBeforeEntry(id);
+                        SavedTaskResume.InterruptBeforeEntry(id, false);
                     else if (saved != null && saved.InterruptedBeforeEntry)
                     {
                         entered = true;
-                        saved.RunFrom(() => SavedTaskResume.InterruptBeforeEntry(id));
+                        saved.RunFrom(() => SavedTaskResume.InterruptBeforeEntry(id, true));
                     }
                     return;
                 }
@@ -1474,8 +1521,12 @@ namespace OpenHood.Compat
                 ReportFailure(id, error);
             else if (cause is TaskCancelled || IsRemovalReset(cause)
                 || cause.GetType().FullName == "Sims3.SimIFace.ResetException")
+            {
                 Console.Error.WriteLine("The task of callback " + callback + " ended inside it, object "
                     + id.ToString("X16"));
+                if (Script.Current != null)
+                    Script.Current.RepeatReset(cause);
+            }
             else
                 ScriptFailures.RecordAs("callback " + callback, id, Now(), error);
         }

@@ -347,8 +347,6 @@ pub(crate) struct Reader {
     #[cfg(native_stubs)]
     // Saved object GUID to its current manager and the order it joined.
     joined_managers: HashMap<u64, (u64, u64)>,
-    /// Objects whose scripts asked the simulator for a reset.
-    #[cfg(native_stubs)]
     /// Objects removed from their object manager and not yet destroyed,
     /// with whether a frame has already reported that state.
     #[cfg(native_stubs)]
@@ -910,7 +908,6 @@ impl SavedNativeReader {
             disabled_scripts: HashSet::new(),
             #[cfg(native_stubs)]
             joined_managers: HashMap::new(),
-            #[cfg(native_stubs)]
             #[cfg(native_stubs)]
             unmanaged: BTreeMap::new(),
             #[cfg(native_stubs)]
