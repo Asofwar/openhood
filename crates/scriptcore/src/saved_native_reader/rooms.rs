@@ -91,18 +91,11 @@ pub(crate) fn at_position(id: u64, position: [f32; 3], definition: i32) -> i16 {
         if tile[0] as u32 >= width || tile[1] as u32 >= depth {
             return Ok(None);
         }
-        let level = if lot.contains(point) {
-            lot.nearest_level(point, false)
-        } else {
-            // Tile coordinates wrap to signed bytes, but the height lookup
-            // still uses the original point outside the lot.
-            super::lot_queries::with_world(reader, Some(package), |world| {
-                let ground = world.ground_sample(lot.world_xz(xz), 0, false, false, false)?;
-                lot.nearest_level_over_terrain(point, ground)
-            })
-        }
-        .ok()
-        .context("cannot determine room level")?;
+        // Tile coordinates wrap to signed bytes, but the height lookup
+        // still uses the original point outside the lot.
+        let level = super::lot_queries::nearest_level(reader, package, &lot, position)
+            .ok()
+            .context("cannot determine room level")?;
         let mask = sector_mask(xz.map(|v| v - v.floor()));
         Ok(lot
             .layer(i32::from(level as i8))
@@ -141,8 +134,7 @@ fn portals<T: Default>(
     f(&map)
 }
 
-/// Like [`portals`], but leaves the tables of the other lots alone unless
-/// one of them awaits a rebuild.
+/// Like [`portals`], but leaves the tables of the other lots alone.
 fn lot_slots<T: Default>(
     reader: &Reader,
     package: &Package,
@@ -156,7 +148,8 @@ fn lot_slots<T: Default>(
         return Ok(T::default());
     }
     let ground = |x, z| ground_height(reader, package, x, z);
-    let world = SavedSearchWorld::for_slot_queries(reader, package, &reader.routes.cache, &ground)
+    let cache = &reader.routes.cache;
+    let world = SavedSearchWorld::for_slot_queries(reader, package, cache, &ground, lot)
         .context("missing lot routing")?;
     let current = world.current_lot(lot);
     let current = current.map_err(|_| anyhow!("invalid portal updates"))?;

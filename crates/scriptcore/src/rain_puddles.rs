@@ -198,9 +198,12 @@ impl Drained {
 /// reach the threshold at full wetness; then on every level the parts
 /// that are open to the sky, outside the drained puddles, floored above the
 /// ground, in room 0, and on the ground over a level tile.
-pub(crate) fn admissible_parts(lot: &impl PuddleLot, noise: &Noise) -> Vec<Part> {
+pub(crate) fn admissible_parts(
+    lot: &impl PuddleLot,
+    noise: &Noise,
+    drained: &Drained,
+) -> Vec<Part> {
     let [width, depth] = lot.dimensions();
-    let drained = Drained::new(lot, noise);
     let mut candidates = std::collections::BTreeSet::new();
     for x in 0..=width as i32 {
         for z in 0..=depth as i32 {
@@ -220,7 +223,7 @@ pub(crate) fn admissible_parts(lot: &impl PuddleLot, noise: &Noise) -> Vec<Part>
                 tile: [x, z],
                 sector,
             };
-            if admissible(lot, &drained, part) {
+            if admissible(lot, drained, part) {
                 parts.push(part);
             }
         }
@@ -424,6 +427,10 @@ mod tests {
             }
         }
         Noise::new(512, texels).unwrap()
+    }
+
+    fn admissible_parts(lot: &Flat, noise: &Noise) -> Vec<Part> {
+        super::admissible_parts(lot, noise, &Drained::new(lot, noise))
     }
 
     #[test]

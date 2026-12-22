@@ -71,17 +71,10 @@ pub(in crate::saved_native_reader) fn roof_peak(
     if let Some(data) = resource(types::LOT_ROOF)? {
         let roof = lot::parse_roof(&data)?;
         if !roof.pieces.is_empty() {
-            let data = resource(types::LOT_KEYS)?.context("missing lot construction keys")?;
-            let keys = lot::parse_key_table(&data)?;
+            let mut kinds = crate::roof_volumes::Kinds::new(id);
             let mut profiles = None;
             for piece in roof.pieces {
-                let key = keys
-                    .keys
-                    .get(&piece.shape_ref)
-                    .filter(|key| key.type_id == types::ROOF_STYLE)
-                    .context("missing roof style key")?;
-                let (kind, _) = crate::roof_volumes::read_style(package, *key)?
-                    .context("missing roof style")?;
+                let kind = kinds.kind(package, piece.shape_ref);
                 if !matches!(kind, 1..=14 | 17..=30) {
                     continue;
                 }

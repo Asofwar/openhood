@@ -514,11 +514,22 @@ fn an_unknown_owner_refuses_the_cells_it_may_touch() {
     let mut outside = base.clone();
     outside.mark_unknown(&[(900, Some(([90.0, 90.0], 1.0)), None)]);
     assert_eq!(outside, base);
-    // The lot has floor -1 only.
+    cache.ignored.clear();
+    // The lot has floor -1 only. Its cells stay, and the floors without
+    // tables refuse near the owner.
     let mut above = base.clone();
     above.mark_unknown(&[(900, Some(([3.25, 3.25], 1.0)), Some([0, 1]))]);
-    assert_eq!(above, base);
-    cache.ignored.clear();
+    assert_eq!(above.levels, base.levels);
+    let probe = |floor, at| {
+        let probe = crate::route_search::world_candidate::Probe::Circle { at, radius: 0.1 };
+        above.active_footprints_in(floor, probe, false, &cache)
+    };
+    assert!(probe(-1, [3.0, 3.0]).is_ok());
+    for floor in [0, 1] {
+        assert_eq!(probe(floor, [3.0, 3.0]), Err(Unsupported));
+        assert_eq!(probe(floor, [0.75, 0.75]), Ok(Vec::new()));
+    }
+    assert_eq!(probe(2, [3.0, 3.0]), Ok(Vec::new()));
     let mut anywhere = base;
     anywhere.mark_unknown(&[(900, None, None)]);
     assert_eq!(anywhere.cell(far, &cache), Err(Unsupported));
@@ -693,4 +704,123 @@ fn an_arriving_owner_closes_the_cells_of_each_shape_on_its_own_floor() {
     };
     let found = [-1, 0].map(|floor| [closed(1.0, floor), closed(3.0, floor)]);
     assert_eq!(found, [[true, false], [false, true]]);
+}
+
+#[cfg(native_stubs)]
+const CONTOUR: [[f32; 2]; 4] = [[0.5, 0.5], [1.0, 0.5], [1.0, 1.0], [0.5, 1.0]];
+
+/// Class and cost of the cell at `x` for a Sim, on a floor with this contour.
+#[cfg(native_stubs)]
+fn beside(
+    contour: &crate::saved_world_routing::Settled,
+    x: f32,
+    router: u64,
+    primary: u64,
+) -> (i8, f32) {
+    let mut fixture = Fixture::on_floor(0);
+    let floor = fixture.shape(7, 10, 0, 1.0, 0);
+    fixture.leaf(0x00ff_fff8, &[(floor, u64::MAX)]);
+    let mut lot = fixture.geometry();
+    lot.arrive(contour);
+    let mut cache = PortalCheckCache::new(Some(PlanParams {
+        path_type: 0x104,
+        router,
+    }));
+    cache.options = Some(crate::route_search::options::RouteOptions {
+        primary,
+        secondary: 0,
+    });
+    let point = super::NodePoint {
+        x,
+        z: 0.75,
+        level: 0,
+    };
+    let cell = lot.cell(point, &cache).unwrap().unwrap();
+    (cell.class, cell.cost)
+}
+
+#[test]
+#[cfg(native_stubs)]
+fn a_contour_around_a_sim_makes_its_cells_dear_without_closing_them() {
+    let outline = vec![CONTOUR.to_vec()];
+    let contour = crate::saved_world_routing::Settled::around_sim(102, (0x77, 0), outline, true);
+    let cell = |x, router| beside(&contour, x, router, 0);
+    assert_eq!(cell(0.75, 7), (1, 100_000.0));
+    // A route that people block does not pass a standing Sim.
+    assert_eq!(beside(&contour, 0.75, 7, 4).0, 8);
+    // The reference reaches 0.123 m farther than the outline.
+    assert_eq!(cell(1.1, 7), (1, 100_000.0));
+    assert_eq!(cell(1.4, 7), (0, 1.0));
+    // The Sim does not stand in its own way.
+    assert_eq!(cell(0.75, 102), (0, 1.0));
+}
+
+/// The scripts ask for such a contour where a Sim sits or a pet lies.
+#[test]
+#[cfg(native_stubs)]
+fn a_contour_that_is_not_high_stays_open_where_people_block() {
+    let outline = vec![CONTOUR.to_vec()];
+    let contour = crate::saved_world_routing::Settled::around_sim(102, (0x77, 0), outline, false);
+    let cell = |x, router| beside(&contour, x, router, 0);
+    assert_eq!(cell(0.75, 7), (1, 100_000.0));
+    assert_eq!(beside(&contour, 0.75, 7, 4), (1, 5_000.0));
+    // It has no reference that would reach farther.
+    assert_eq!(cell(1.1, 7), (0, 1.0));
+    assert_eq!(cell(0.75, 102), (0, 1.0));
+}
+
+#[test]
+#[cfg(native_stubs)]
+fn a_private_contour_costs_its_own_object_only() {
+    let outline = vec![CONTOUR.to_vec()];
+    let contour = crate::saved_world_routing::Settled::private(102, (0x77, 0), outline, 35.0);
+    let cell = |x, router| beside(&contour, x, router, 0);
+    assert_eq!(cell(0.75, 7), (0, 1.0));
+    assert_eq!(cell(0.75, 102), (1, 35.0));
+    assert_eq!(cell(1.1, 102), (0, 1.0));
+}
+
+/// The original makes the floor when a shape registers there: class 12 and
+/// the largest cost, until something covers the cell.
+#[cfg(native_stubs)]
+#[test]
+fn an_arriving_owner_brings_a_floor_that_the_lot_lacks() {
+    let mut lot = object_lot();
+    let (mut geometry, _) = lot.register.extract(2).unwrap();
+    let square = vec![[1.0, 1.0], [1.05, 1.0], [1.05, 1.05], [1.0, 1.05]];
+    geometry.shapes_mut()[0].groups[0] = oh_formats::lot_routing::ShapeGroup::new(vec![square]);
+    let entry = oh_formats::lot_routing::LevelGeometryRef {
+        geometry_id: 1,
+        metadata: 0,
+    };
+    let settled = crate::saved_world_routing::Settled {
+        lot: 0x77,
+        level: 3,
+        geometry,
+        entries: vec![(3, entry)],
+    };
+    let before = lot.levels.clone();
+    lot.settle([&settled].into_iter());
+    assert_eq!(lot.levels[..1], before[..]);
+    let cache = PortalCheckCache::default();
+    let on = |x, level| super::NodePoint { x, z: 1.02, level };
+    let owner = |x, level| lot.footprint_owner(on(x, level), &cache);
+    assert_eq!(owner(1.02, 3), Some(102));
+    assert_eq!(owner(3.0, 3), None);
+    let open = lot.cell(on(3.0, 3), &cache).unwrap().unwrap();
+    assert_eq!((open.class, open.cost), (12, f32::MAX));
+    assert_eq!(lot.cell(on(1.02, 2), &cache), Ok(None));
+}
+
+impl crate::route_search::geometry::LotGeometry {
+    /// The first object of the lot found around the point.
+    #[cfg(native_stubs)]
+    fn footprint_owner(&self, at: super::NodePoint, cache: &PortalCheckCache) -> Option<u64> {
+        let probe = crate::route_search::world_candidate::Probe::Circle {
+            at: [at.x, at.z],
+            radius: 0.05,
+        };
+        let found = self.active_footprints_in(at.level, probe, false, cache);
+        found.unwrap().first().map(|&(_, owner)| owner)
+    }
 }

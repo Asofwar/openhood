@@ -39,7 +39,7 @@ impl Pieces {
         let grid = lot.floor_grid().ok().context("invalid roof elevations")?;
         let mut pieces = Vec::with_capacity(roof.pieces.len());
         let mut profiles = None;
-        for (record, shape) in roof.pieces.iter().zip(shapes(package, id, roof)?) {
+        for (record, shape) in roof.pieces.iter().zip(shapes(package, id, roof)) {
             let level = record.floors[0];
             if !(low.max(0)..=high).contains(&level) || !matches!(shape.kind, 1..=14 | 17..=30) {
                 continue;

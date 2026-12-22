@@ -13,7 +13,7 @@ use std::ffi::c_void;
 use std::sync::OnceLock;
 
 use super::{
-    look_target, queried_pose_in, record_unimplemented, record_unimplemented_in, Reader, Readers,
+    display_pose, look_target, record_unimplemented, record_unimplemented_in, Reader, Readers,
     READERS, READER_SLOT_MASK,
 };
 use phase::{Event, Phase, Task};
@@ -205,7 +205,7 @@ fn arc(origin: [f32; 3], forward: [f32; 3], point: [f32; 3]) -> Option<f32> {
 }
 
 fn angle(reader: &Reader, task: &Task) -> anyhow::Result<Option<f32>> {
-    let Some(pose) = queried_pose_in(reader, task.owner)
+    let Some(pose) = display_pose(reader, task.owner)
         .map_err(|_| anyhow::anyhow!("invalid look-at owner transform"))?
     else {
         return Ok(None);

@@ -43,6 +43,24 @@ pub(crate) fn upload(
     data: &PreparedTexture,
     srgb: bool,
 ) -> Texture {
+    // Color images get a linear-light box chain so trilinear sampling can minify
+    // finishes without aliasing. BC data keeps its single authored level.
+    let mips = if srgb {
+        data.srgb_mip_chain()
+    } else {
+        Vec::new()
+    };
+    upload_levels(device, queue, data, srgb, &mips)
+}
+
+/// Uploads an image with the smaller levels it comes with.
+pub(crate) fn upload_levels(
+    device: &Device,
+    queue: &Queue,
+    data: &PreparedTexture,
+    srgb: bool,
+    mips: &[([u32; 2], Vec<u8>)],
+) -> Texture {
     let format = match (data.layout, srgb) {
         (PixelLayout::Bc1, true) => TextureFormat::Bc1RgbaUnormSrgb,
         (PixelLayout::Bc1, false) => TextureFormat::Bc1RgbaUnorm,
@@ -50,13 +68,6 @@ pub(crate) fn upload(
         (PixelLayout::Bc3, false) => TextureFormat::Bc3RgbaUnorm,
         (PixelLayout::Rgba8, true) => TextureFormat::Rgba8UnormSrgb,
         (PixelLayout::Rgba8, false) => TextureFormat::Rgba8Unorm,
-    };
-    // Color images get a linear-light box chain so trilinear sampling can minify
-    // finishes without aliasing. BC data keeps its single authored level.
-    let mips = if srgb {
-        data.srgb_mip_chain()
-    } else {
-        Vec::new()
     };
     let texture = image_with_mips(
         device,

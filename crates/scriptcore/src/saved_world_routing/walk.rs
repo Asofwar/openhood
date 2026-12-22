@@ -355,11 +355,15 @@ pub(crate) mod tests {
             settled: Default::default(),
             footings: Default::default(),
             removed_owners: Default::default(),
+            #[cfg(native_stubs)]
+            scripted: Default::default(),
             waiting: Default::default(),
             outlines: Default::default(),
             base_outlines: Default::default(),
             blockers: super::super::WorldBlockers::new([0., 0., 16., 16.]).unwrap(),
             world_shapes: Default::default(),
+            #[cfg(native_stubs)]
+            portal_fills: Default::default(),
         }
     }
 

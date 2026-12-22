@@ -30,7 +30,7 @@ fn opens_installed_application_assemblies_from_memory() -> Result<()> {
     assert_eq!(report.source_images, 10);
     assert_eq!(report.framework_replacements, 3);
     assert_eq!(report.application_images, 7);
-    assert_eq!(report.resolved_assembly_references, 35);
+    assert_eq!(report.resolved_assembly_references, 36);
     assert_eq!(report.resolved_compatibility_references, 7);
     assert!(matches!(
         host.invoke_static("Sims3.Metadata.Complate", "get_IsRunningFromGame", &[])?,

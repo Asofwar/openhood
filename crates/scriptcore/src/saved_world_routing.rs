@@ -27,6 +27,8 @@ mod stairs;
 #[cfg(test)]
 mod walk;
 mod world_blockers;
+#[cfg(all(native_stubs, test))]
+pub(crate) use settled::private_key;
 #[cfg(native_stubs)]
 pub(crate) use settled::FirstShape;
 pub(crate) use settled::Settled;
@@ -138,6 +140,9 @@ pub(crate) struct SavedWorldRouting {
     /// registered meanwhile. Kept while the footprint is hidden.
     settled: Tracked<HashMap<u64, Settled>>,
     footings: HashMap<u64, settled::Footing>,
+    /// Sims whose contour the running scripts have set or removed.
+    #[cfg(native_stubs)]
+    scripted: HashSet<u64>,
     /// Removed owners whose footprint is shown, but takes no place where the
     /// object is now: on a carrier or outside every lot.
     waiting: HashSet<u64>,
@@ -149,6 +154,9 @@ pub(crate) struct SavedWorldRouting {
     base_outlines: HashMap<(u64, u32), Outline>,
     /// Lot footprints that reach into the world.
     pub(crate) blockers: WorldBlockers,
+    /// Passages saved without variants, completed at the end of the load.
+    #[cfg(native_stubs)]
+    pub(crate) portal_fills: crate::saved_native_reader::PortalFills,
     world_shapes: HashMap<u64, world_blockers::OwnerShapes>,
 }
 
@@ -437,6 +445,12 @@ impl SavedWorldRouting {
             || self.owned_shapes(owner).next().is_some()
     }
 
+    /// The save holds a shape of the owner on some lot.
+    #[cfg(native_stubs)]
+    pub(crate) fn has_saved_shape(&self, owner: u64) -> bool {
+        self.owned_shapes(owner).next().is_some()
+    }
+
     /// The owner's saved object shapes with their lots.
     fn owned_shapes(
         &self,
@@ -631,9 +645,11 @@ impl SavedWorldRouting {
         if lot == home && !spaces.contradicts_placement_level(owner, level) {
             return Ok(Registration::Saved(key, outline));
         }
-        let target = self.shape_spaces.get(&lot).ok_or("other_lot")?;
+        if !self.shape_spaces.contains_key(&lot) {
+            return Err("other_lot");
+        }
         spaces
-            .settle(shape.index, (lot, level), target, outline)
+            .settle(shape.index, (lot, level), outline)
             .map(Registration::Settled)
     }
 
@@ -1066,11 +1082,18 @@ impl SavedWorldRouting {
             settled: Tracked::default(),
             footings,
             removed_owners: Tracked::default(),
+            #[cfg(native_stubs)]
+            scripted: Default::default(),
             waiting: HashSet::new(),
             outlines: Tracked::default(),
             base_outlines: HashMap::new(),
             blockers,
             world_shapes,
+            #[cfg(native_stubs)]
+            portal_fills: crate::saved_native_reader::PortalFills::new(
+                objects,
+                crate::resources::installed_product_flags() & 0x200 != 0,
+            ),
         })
     }
 }
