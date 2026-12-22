@@ -109,7 +109,7 @@ struct SavedEffect;
 
 impl NativeObjects {
     pub fn mark_saved_effect(&mut self, guid: u64) {
-        self.bump_revision();
+        self.touch(guid);
         if let Some(entity) = self
             .handle_for_guid(guid)
             .and_then(|h| self.entity_for_handle(h))
@@ -131,7 +131,7 @@ impl NativeObjects {
         forward: [f32; 3],
         up: [f32; 3],
     ) -> bool {
-        self.bump_revision();
+        self.touch(guid);
         let Some(handle) = self.handle_for_guid(guid) else {
             return false;
         };
@@ -160,7 +160,7 @@ impl NativeObjects {
         true
     }
     pub fn insert_effect(&mut self, guid: u64, mut effect: Effect) -> bool {
-        self.bump_revision();
+        self.touch(guid);
         let Some(entity) = self
             .handle_for_guid(guid)
             .and_then(|h| self.entity_for_handle(h))
@@ -221,7 +221,7 @@ impl NativeObjects {
             effect.never_hide = enabled;
             let hidden = effect.scene_hidden;
             effect.set_scene_hidden(hidden);
-            self.bump_revision();
+            self.touch(guid);
         }
         self.world.get(entity)
     }
@@ -229,7 +229,7 @@ impl NativeObjects {
     /// `Swarm_SetEffectColorScale` sends parameter 6 to the effect component.
     /// Returns `None` when the object has no such component.
     pub fn set_effect_color_scale(&mut self, guid: u64, scale: [f32; 3]) -> Option<()> {
-        self.bump_revision();
+        self.touch(guid);
         let entity = self.entity_for_handle(self.handle_for_guid(guid)?)?;
         self.world.get_mut::<Effect>(entity)?.color_scale = Some(scale);
         Some(())
@@ -238,7 +238,7 @@ impl NativeObjects {
     pub fn set_effect_pick_overrider(&mut self, guid: u64, target: u64) -> Option<()> {
         let entity = self.entity_for_handle(self.handle_for_guid(guid)?)?;
         self.world.get_mut::<Effect>(entity)?.pick_overrider = target;
-        self.bump_revision();
+        self.touch(guid);
         Some(())
     }
 
@@ -246,12 +246,12 @@ impl NativeObjects {
     pub fn set_effect_auto_destroy(&mut self, guid: u64, enabled: bool) -> Option<&Effect> {
         let entity = self.entity_for_handle(self.handle_for_guid(guid)?)?;
         self.world.get_mut::<Effect>(entity)?.auto_destroy = enabled;
-        self.bump_revision();
+        self.touch(guid);
         self.world.get(entity)
     }
 
     pub fn effect_transition(&mut self, guid: u64, command: EffectCommand) -> Option<bool> {
-        self.bump_revision();
+        self.touch(guid);
         let entity = self.entity_for_handle(self.handle_for_guid(guid)?)?;
         Some(self.world.get_mut::<Effect>(entity)?.transition(command))
     }

@@ -51,13 +51,13 @@ impl NativeObjects {
         let current = current.filter(finite_matrix);
         if slot.resting_bone_frame != current {
             slot.resting_bone_frame = current;
-            self.bump_revision();
+            self.touch(guid);
         }
     }
 
     /// Stops using the rest pose for slots whose parent has started animation.
     pub fn invalidate_resting_attachment_bones(&mut self, parent: u64) {
-        self.bump_revision();
+        self.touch(parent);
         for child in self.dynamic.values() {
             let follows_parent = self
                 .world
@@ -81,7 +81,7 @@ impl NativeObjects {
         offset: NativeTransform,
         slot: NativeSlotFrame,
     ) -> bool {
-        self.bump_revision();
+        self.touch(guid);
         let Some(parent) = offset.parent else {
             return false;
         };

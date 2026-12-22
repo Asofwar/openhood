@@ -17,6 +17,7 @@ use std::{ffi::c_void, sync::OnceLock};
 use {crate::simulator_table::SimulatorTables, std::collections::HashSet};
 
 use anyhow::{anyhow, ensure, Context, Result};
+use oh_world::change_log::ChangeLog;
 use oh_world::lot_detail::Status as LotDetailStatus;
 #[cfg(native_stubs)]
 use oh_world::native_objects::NativeTransform;
@@ -402,7 +403,11 @@ pub(crate) struct Reader {
     /// world revision it keys [`Reader::query_cache`].
     #[cfg_attr(not(native_stubs), allow(dead_code))]
     query_revision: u64,
-    /// Query records derived from the world, rebuilt after any change.
+    /// The objects its latest steps concern.
+    #[cfg_attr(not(native_stubs), allow(dead_code))]
+    query_changes: ChangeLog,
+    /// Query records derived from the world, brought up to date after any
+    /// change.
     #[cfg(native_stubs)]
     query_cache: std::cell::RefCell<QueryCache>,
     #[cfg(native_stubs)]
@@ -517,6 +522,8 @@ pub(crate) mod placement_pqi;
 pub(crate) mod plant_bounds;
 #[cfg(any(native_stubs, test))]
 mod query_index;
+#[cfg(all(test, native_stubs))]
+pub(crate) mod query_speed;
 #[cfg(native_stubs)]
 pub(crate) mod roof_above;
 #[cfg(native_stubs)]
@@ -973,6 +980,7 @@ impl SavedNativeReader {
             #[cfg(native_stubs)]
             map_tag_lots: HashMap::new(),
             query_revision: 0,
+            query_changes: ChangeLog::default(),
             #[cfg(native_stubs)]
             query_cache: Default::default(),
             #[cfg(native_stubs)]
@@ -1090,6 +1098,7 @@ impl SavedNativeReader {
             .context("saved native reader was unmounted")?;
         reader.visual_bindings = bindings;
         reader.animation_rigs = animation_rigs;
+        reader.query_revision = reader.query_revision.wrapping_add(1);
         reader.look_bindings.get_mut().clear();
         slot_links::follow_saved_bones(reader);
         Ok(())
@@ -2624,6 +2633,7 @@ fn stage_identified_object(
         );
         if let Some(Some(rig)) = animation.animation_rig {
             reader.animation_rigs.insert(guid, (rig, false));
+            reader.touch(guid);
             // A Sim-kind Steering of any catalog object reads the row of this rig.
             if steering == Some(1) {
                 set_steering_flags(guid, Some(rig), crate::resources::rig_steering_flags);
@@ -2766,7 +2776,7 @@ pub(super) fn rollback_object(object: StagedObject) {
                 created_sim::remove(reader, object.guid);
                 #[cfg(native_stubs)]
                 scene_entry::forget(reader, object.guid);
-                reader.query_revision = reader.query_revision.wrapping_add(1);
+                reader.touch(object.guid);
                 reader.locations.remove(&object.guid);
                 reader.dynamic.remove(&object.guid);
                 #[cfg(native_stubs)]
@@ -2801,7 +2811,7 @@ pub(super) fn disable_script(guid: u64) -> Result<Option<bool>> {
         return Ok(Some(false));
     }
     queue_removal(reader, guid);
-    reader.query_revision = reader.query_revision.wrapping_add(1);
+    reader.touch(guid);
     Ok(Some(true))
 }
 
@@ -2849,7 +2859,7 @@ fn destroy_dynamic_in(reader: &mut Reader, guid: u64) -> Option<bool> {
     reader
         .particle_scene
         .release(guid, release_pose, &mut reader.sounds);
-    reader.query_revision = reader.query_revision.wrapping_add(1);
+    reader.touch(guid);
     reader.locations.remove(&guid);
     reader.time_controllers.remove(&guid);
     reader.look_bindings.get_mut().remove(&guid);
@@ -2986,12 +2996,12 @@ fn destroy_saved_in(reader: &mut Reader, guid: u64) -> Result<Option<bool>> {
     }
     reader.routes.forget(guid);
     reader.sounds.remove_owner(guid);
-    reader.query_revision = reader.query_revision.wrapping_add(1);
+    reader.touch(guid);
     reader.locations.remove(&guid);
     reader.joined_managers.remove(&guid);
     reader.time_controllers.remove(&guid);
     reader.visual_bindings.remove(&guid);
-    reader.query_revision = reader.query_revision.wrapping_add(1);
+    reader.touch(guid);
     reader.spatial_shapes.remove(&guid);
     reader.tree_bounds.remove(&guid);
     reader.particle_scene.remove(guid, &mut reader.sounds);
@@ -3915,7 +3925,7 @@ pub(crate) fn set_object_hidden(guid: u64, flags: u32) {
         return;
     };
     if reader.world.set_object_visible(guid, flags & 5 == 0) {
-        reader.query_revision = reader.query_revision.wrapping_add(1);
+        reader.touch(guid);
     }
     footprints::set_registered(reader, guid, flags & 2 == 0);
 }
@@ -4272,7 +4282,7 @@ pub(crate) fn remove_object_from_manager(guid: u64) {
     reader.object_tuning.forget(guid);
     reader.unmanaged.insert(guid, false);
     motion::place_created(reader, guid);
-    reader.query_revision = reader.query_revision.wrapping_add(1);
+    reader.touch(guid);
 }
 
 /// An object outside its manager at a frame boundary still lacks the
@@ -5696,6 +5706,22 @@ fn update_room_marker(guid: u64, kind: u32, set: bool) {
     }
 }
 
+#[cfg_attr(not(native_stubs), allow(dead_code))]
+impl Reader {
+    /// Steps the query revision for a change of `guid` and of what hangs
+    /// from it. A change that concerns anything else steps the bare counter.
+    fn touch(&mut self, guid: u64) {
+        self.query_revision = self.query_revision.wrapping_add(1);
+        self.query_changes.note(self.query_revision, Some(guid));
+    }
+
+    /// Steps the query revision for a change no range record depends on.
+    fn touch_none(&mut self) {
+        self.query_revision = self.query_revision.wrapping_add(1);
+        self.query_changes.note(self.query_revision, None);
+    }
+}
+
 impl Reader {
     /// A saved placement may establish the lot and level before its room is known.
     fn own_location_fields(
@@ -6514,7 +6540,7 @@ fn set_spatial_shape(guid: u64, shape: SavedSpatialShape) -> i32 {
     {
         return 0;
     }
-    reader.query_revision = reader.query_revision.wrapping_add(1);
+    reader.touch(guid);
     reader.spatial_shapes.insert(guid, shape);
     1
 }
@@ -7186,7 +7212,7 @@ fn range_candidates_cached(
             None => candidates.add_range_matches((0..range.records.len()).map(evaluate)),
         }
         add_unindexed_range_candidates(reader, center, radius, candidates, |guid| {
-            range.spatial.contains(&guid)
+            range.spatial.contains_key(&guid)
         });
     });
 }
@@ -7228,7 +7254,7 @@ fn check_cached(what: &str, cached: &mut QueryCandidates, reference: QueryCandid
 }
 
 /// Derived query data of the active reader, valid for one pair of world
-/// and reader revisions.
+/// and reader revisions. The range records have a key of their own.
 #[cfg(native_stubs)]
 #[derive(Default)]
 struct QueryCache {
@@ -7254,6 +7280,7 @@ fn with_query_cache<R>(reader: &Reader, f: impl FnOnce(&mut QueryCache) -> R) ->
         };
         *cache = QueryCache {
             key: Some(key),
+            range: cache.range.take(),
             buildings: [keep(sight, sight_kept), keep(point, point_kept)],
             ..QueryCache::default()
         };
@@ -7264,7 +7291,9 @@ fn with_query_cache<R>(reader: &Reader, f: impl FnOnce(&mut QueryCache) -> R) ->
 #[cfg(native_stubs)]
 impl QueryCache {
     fn range(&mut self, reader: &Reader) -> &RangeCache {
-        self.range.get_or_insert_with(|| RangeCache::new(reader))
+        let kept = self.range.take().and_then(|range| range.refreshed(reader));
+        self.range
+            .insert(kept.unwrap_or_else(|| RangeCache::new(reader)))
     }
 
     fn lots(&mut self, reader: &Reader) -> &LotCache {
@@ -7408,42 +7437,150 @@ impl RangeRecord {
 }
 
 /// The range records of the saved spatial objects in index order.
+///
+/// A record depends on its object, on the objects it hangs from and on saved
+/// data, so after a change only the changed objects and what is attached to
+/// them are built again.
 #[cfg(native_stubs)]
 struct RangeCache {
+    /// World and reader revisions of the records.
+    key: (u64, u64),
+    /// [`Self::GONE`] where an object left its place in the order.
     guids: Vec<u64>,
     visible: Vec<bool>,
     records: Vec<RangeRecord>,
     grid: query_index::SpatialGrid,
-    spatial: HashSet<u64>,
+    /// Where each object stands in the lists above.
+    spatial: HashMap<u64, usize>,
+    /// Objects whose resources could not be read. The next read may succeed
+    /// without a change of the object, so they are built again each time.
+    unsettled: HashSet<u64>,
 }
 
 #[cfg(native_stubs)]
 impl RangeCache {
+    const GONE: u64 = 0;
+
     fn new(reader: &Reader) -> Self {
-        let guids = reader.spatial_guids.clone();
-        let visible = guids
-            .iter()
-            .map(|&guid| {
-                reader
-                    .world
-                    .handle_for_guid(guid)
-                    .and_then(|handle| reader.world.get(handle))
-                    .is_some_and(|object| object.spatial.query_visible)
-            })
-            .collect();
-        let records: Vec<_> = guids
-            .iter()
-            .map(|&guid| RangeRecord::new(reader, guid))
-            .collect();
-        let grid = query_index::SpatialGrid::new(records.iter().map(RangeRecord::reach));
-        let spatial = guids.iter().copied().collect();
-        Self {
-            guids,
-            visible,
-            records,
-            grid,
-            spatial,
+        let mut cache = Self {
+            key: (reader.world.revision(), reader.query_revision),
+            guids: Vec::new(),
+            visible: Vec::new(),
+            records: Vec::new(),
+            grid: query_index::SpatialGrid::default(),
+            spatial: HashMap::new(),
+            unsettled: HashSet::new(),
+        };
+        for &guid in &reader.spatial_guids {
+            let built = cache.build(reader, guid);
+            cache.push(guid, built);
         }
+        cache
+    }
+
+    /// The cache brought up to the present revisions, or `None` when some
+    /// change since did not name its object.
+    fn refreshed(mut self, reader: &Reader) -> Option<Self> {
+        let key = (reader.world.revision(), reader.query_revision);
+        if self.key == key {
+            return Some(self);
+        }
+        let mut changed = reader.world.changed_since(self.key.0)?;
+        changed.extend(reader.query_changes.objects(self.key.1, key.1)?);
+        changed.extend(&self.unsettled);
+        let mut pending: Vec<u64> = changed.iter().copied().collect();
+        while let Some(owner) = pending.pop() {
+            for child in reader.world.children(owner) {
+                if changed.insert(child.guid) {
+                    pending.push(child.guid);
+                }
+            }
+        }
+
+        // An insertion always goes to the end of the order. Undo can put an
+        // object back in the middle: then all that follow it move behind it.
+        let mut place = 0;
+        let mut moved = HashMap::new();
+        let mut last = Vec::new();
+        for &guid in &reader.spatial_guids {
+            while self.guids.get(place).is_some_and(|&kept| kept != guid) {
+                moved.extend(self.take(place));
+                place += 1;
+            }
+            if place == self.guids.len() {
+                last.push(guid);
+            }
+            place = self.guids.len().min(place + 1);
+        }
+        for place in place..self.guids.len() {
+            self.take(place);
+        }
+        for &guid in &changed {
+            if let Some(&place) = self.spatial.get(&guid) {
+                let (visible, record) = self.build(reader, guid);
+                self.visible[place] = visible;
+                let old = std::mem::replace(&mut self.records[place], record);
+                let (old, new) = (old.reach(), self.records[place].reach());
+                if old != new {
+                    self.grid.remove(place, old);
+                    self.grid.insert(place, new);
+                }
+            }
+        }
+        for guid in last {
+            let kept = moved.remove(&guid).filter(|_| !changed.contains(&guid));
+            let built = kept.unwrap_or_else(|| self.build(reader, guid));
+            self.push(guid, built);
+        }
+        self.unsettled
+            .retain(|guid| self.spatial.contains_key(guid));
+        // Too many places left behind, or an object listed twice.
+        let live = reader.spatial_guids.len();
+        if self.guids.len() > 2 * live + 64 || self.spatial.len() != live {
+            return None;
+        }
+        self.key = key;
+        #[cfg(test)]
+        query_speed::assert_rebuilt(&self, reader);
+        Some(self)
+    }
+
+    fn build(&mut self, reader: &Reader, guid: u64) -> (bool, RangeRecord) {
+        let object = reader
+            .world
+            .handle_for_guid(guid)
+            .and_then(|handle| reader.world.get(handle));
+        let record = RangeRecord::new(reader, guid);
+        let settled = !matches!(record, RangeRecord::Unshaped(_))
+            && object.map_or(true, |object| sight::settled_bounds(reader, object));
+        if settled {
+            self.unsettled.remove(&guid);
+        } else {
+            self.unsettled.insert(guid);
+        }
+        let visible = object.is_some_and(|object| object.spatial.query_visible);
+        (visible, record)
+    }
+
+    fn push(&mut self, guid: u64, (visible, record): (bool, RangeRecord)) {
+        let place = self.guids.len();
+        self.grid.insert(place, record.reach());
+        self.spatial.insert(guid, place);
+        self.guids.push(guid);
+        self.visible.push(visible);
+        self.records.push(record);
+    }
+
+    /// Empties a place. What stays there is never in range.
+    fn take(&mut self, place: usize) -> Option<(u64, (bool, RangeRecord))> {
+        let guid = std::mem::replace(&mut self.guids[place], Self::GONE);
+        if guid == Self::GONE {
+            return None;
+        }
+        let record = std::mem::replace(&mut self.records[place], RangeRecord::Never);
+        self.grid.remove(place, record.reach());
+        self.spatial.remove(&guid);
+        Some((guid, (self.visible[place], record)))
     }
 
     fn evaluate(&self, index: usize, center: [f32; 3], radius: f32) -> RangeMatch {

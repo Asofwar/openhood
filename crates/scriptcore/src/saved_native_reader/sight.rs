@@ -323,6 +323,16 @@ pub(super) mod bridge {
             .transpose()
     }
 
+    /// Whether [`object_bounds`] did not pass over a stored box it could not
+    /// restore. Such a read may succeed later.
+    pub(in crate::saved_native_reader) fn settled_bounds(
+        reader: &Reader,
+        object: &NativeObjectState,
+    ) -> bool {
+        reader.world.saved_model_bounds(object.guid).is_none()
+            || super::super::map_tag::local_bounds(reader, object).is_ok()
+    }
+
     pub(in crate::saved_native_reader) fn ray_state(
         reader: &Reader,
         guid: u64,
@@ -609,6 +619,8 @@ pub(super) mod bridge {
     }
 }
 
+#[cfg(native_stubs)]
+pub(super) use bridge::settled_bounds;
 #[cfg(all(native_stubs, test))]
 pub(crate) use bridge::sight_answer;
 #[cfg(native_stubs)]

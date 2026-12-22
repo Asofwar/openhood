@@ -163,6 +163,7 @@ fn reserve(
     if let Some(shape) = shape {
         reader.spatial_shapes.insert(guid, shape);
     }
+    reader.touch(guid);
     if let Some(keys) = keys {
         reader
             .footprints
@@ -232,6 +233,6 @@ fn publish(object: StagedObject, manager: u64, bound: bool) -> bool {
     {
         super::record_unimplemented_in(reader, "Objects_Clone");
     }
-    reader.query_revision = reader.query_revision.wrapping_add(1);
+    reader.touch(guid);
     true
 }
