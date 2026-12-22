@@ -548,8 +548,9 @@ pub fn open_lot_with_edits(
 }
 
 /// Threads that compose the textures of one lot, first of its walls and floors
-/// and then of its objects, which is most of the wait for it. All but one yield to
-/// the simulation and the frames. The result does not depend on the number.
+/// and then of its objects, which is most of the wait for it. Of the
+/// threads of all lots only one at a time does not yield to the simulation and the
+/// frames. The result does not depend on the number.
 fn texture_threads() -> usize {
     threads_on(std::thread::available_parallelism().map_or(1, usize::from))
 }
