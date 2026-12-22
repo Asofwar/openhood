@@ -47,7 +47,7 @@ pub(super) struct ObjectModel {
     radius: f32,
 }
 
-enum ObjectImage {
+pub(super) enum ObjectImage {
     /// With the smaller levels of its upload.
     Static(PreparedTexture, MipLevels),
     Animated(TextureSequence),
@@ -64,7 +64,7 @@ impl ObjectImage {
         Self::Static(image, levels)
     }
 
-    fn frame(&self, index: usize) -> Upload<'_> {
+    pub(super) fn frame(&self, index: usize) -> Upload<'_> {
         match self {
             Self::Static(image, levels) => (image, Some(levels)),
             Self::Animated(sequence) => (&sequence.frames()[index], None),

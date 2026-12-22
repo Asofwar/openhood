@@ -388,6 +388,7 @@ pub(crate) fn load_geometry(
                         rcol::FLAT_MIRROR_SHADER
                             | rcol::DROP_SHADOW_SHADER
                             | rcol::PARTICLE_JET_SHADER
+                            | rcol::PRECIPITATION_SHADER
                     )
                 )
             };

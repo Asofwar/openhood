@@ -132,3 +132,38 @@ fn strobe_rooms_do_not_inherit_fog_or_black_light_delays() -> Result<()> {
     });
     Ok(())
 }
+
+#[test]
+fn the_scene_learns_what_falls_and_how_hard() -> Result<()> {
+    let _serial = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let id = 7;
+    let _mount = SavedNativeReader::mount(
+        NativeObjects::from_saved([])?,
+        [],
+        vec![],
+        42,
+        vec![SavedLotBinding {
+            id,
+            editable: 1,
+            reserved: 0,
+        }],
+        Default::default(),
+        None,
+    )?;
+    assert!(!snapshot(id)?.environment.precipitation.falls());
+    let mut values = weather::with(|settings| settings.values());
+    values[index::PRECIPITATION_TYPE] = 5.;
+    values[index::PRECIPITATION_INTENSITY] = 0.25;
+    assert!(weather::with(|settings| settings.set(&values)));
+    let falling = snapshot(id)?.environment.precipitation;
+    // Without a heightmap no layer of the rain counts as underground.
+    assert_eq!(
+        (falling.kind, falling.strength, falling.ground),
+        (5, 0.25, f32::MIN)
+    );
+    weather::reset(0);
+    assert!(!snapshot(id)?.environment.precipitation.falls());
+    Ok(())
+}

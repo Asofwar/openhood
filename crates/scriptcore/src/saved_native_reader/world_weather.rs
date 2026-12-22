@@ -4,6 +4,7 @@ use super::{lot_state, Reader, READERS};
 use crate::weather::{self, index};
 use anyhow::{anyhow, Result};
 use oh_world::lot_weather::{AreaFog, Environment, HouseLights, Room, Snapshot};
+use oh_world::precipitation::Precipitation;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 mod grid;
@@ -47,6 +48,21 @@ pub(super) struct Lot {
     shell_revision: u64,
     ground: ground::Cache,
     grid: grid::Cache,
+}
+
+/// What falls round the camera of the last frame.
+fn precipitation(reader: &Reader, values: &[f32]) -> Precipitation {
+    let ground = reader
+        .applied_camera
+        .zip(reader.routing.as_ref())
+        .and_then(|(view, routing)| routing.heightmap.sample_height(view.eye[0], view.eye[2]));
+    Precipitation {
+        kind: values[index::PRECIPITATION_TYPE] as u32,
+        strength: values[index::PRECIPITATION_INTENSITY],
+        seconds: crate::game_time::shader_seconds(),
+        // Off the heightmap no layer of rain is below the ground.
+        ground: ground.unwrap_or(f32::MIN),
+    }
 }
 
 fn update(action: impl FnOnce(&mut Reader)) {
@@ -357,6 +373,7 @@ pub(crate) fn snapshot(id: u64) -> Result<Snapshot> {
         snow,
         leaf_loss: values[index::LEAF_LOSS],
         foliage_color: values[index::FOLIAGE_COLOR],
+        precipitation: precipitation(reader, &values),
     };
     Ok(Snapshot {
         environment,

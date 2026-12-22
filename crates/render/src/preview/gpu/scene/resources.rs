@@ -3,7 +3,7 @@ use std::{
     sync::{Mutex, OnceLock, PoisonError},
 };
 
-use super::super::{particle_jet, sea};
+use super::super::{particle_jet, precipitation, sea};
 use super::gamma::GammaBlit;
 use super::sky::SkyPass;
 use super::{
@@ -35,7 +35,7 @@ pub(super) struct LightParameters {
     pub black_light: [[f32; 4]; 2],
 }
 
-pub(super) struct ShadowView {
+pub struct ShadowView {
     pub layer: TextureView,
     pub matrix: Buffer,
     pub bind: BindGroup,
@@ -164,6 +164,10 @@ pub(super) struct Resources {
     pub lighting_buffer: Buffer,
     pub lighting: BindGroup,
     pub gamma_blit: Mutex<Option<GammaBlit>>,
+    /// Held only while it rains.
+    pub precipitation: Mutex<Option<precipitation::Precipitation>>,
+    /// Built with the renderer: at the first drop they would hold up a frame.
+    pub rain_pipelines: precipitation::Pipelines,
     view_layout: BindGroupLayout,
     lighting_bindings: LightingBindings,
     terrain_shadows: [OnceLock<TerrainShadowView>; 2],
@@ -209,6 +213,8 @@ impl Resources {
                     include_str!("../sea.wgsl"),
                     "\n",
                     include_str!("../particle_jet.wgsl"),
+                    "\n",
+                    include_str!("../precipitation.wgsl"),
                     "\n",
                     include_str!("particle_models.wgsl"),
                     "\n",
@@ -393,6 +399,12 @@ impl Resources {
             None,
         );
         let meteor = meteor_pipeline(device, &view_layout, &shader);
+        let rain_pipelines = precipitation::Pipelines::new(
+            device,
+            &shader,
+            preview,
+            [&lighting_bindings.layout, &view_layout],
+        );
         depth.meteor_shadow = Some(meteor.clone());
         terrain_depth.meteor_shadow = Some(meteor);
         Self {
@@ -421,12 +433,22 @@ impl Resources {
             lighting_buffer,
             lighting,
             gamma_blit: Mutex::new(None),
+            precipitation: Mutex::new(None),
+            rain_pipelines,
             view_layout,
             lighting_bindings,
             terrain_shadows: std::array::from_fn(|_| OnceLock::new()),
             diffuse_lighting: Mutex::new(None),
             sky: OnceLock::new(),
         }
+    }
+
+    pub fn precipitation(&self, device: &Device, places: usize) -> precipitation::Precipitation {
+        let size = precipitation::cover_texels();
+        let texture = shadow_texture(device, "Rain cover depth map", size, 1);
+        let layer = texture.create_view(&TextureViewDescriptor::default());
+        let cover = shadow_view(device, &self.view_layout, layer);
+        precipitation::Precipitation::new(device, cover, places)
     }
 
     pub fn sky(&self, device: &Device) -> &SkyPass {

@@ -9,6 +9,9 @@ use super::{material::parameters, vrtf::Layout, Error, Rcol};
 
 /// MATD shader selecting the particle-jet stream.
 pub const PARTICLE_JET_SHADER: u32 = 0xff5e_6908;
+/// MATD shader of falling rain, hail and snow. It reads the same stream and
+/// parameters as a jet and hides whole births instead of slowing them.
+pub const PRECIPITATION_SHADER: u32 = 0xe2e3_d67a;
 
 /// A decoded part. Its triangle indices remain in the parent mesh.
 #[derive(Debug, Clone)]

@@ -17,6 +17,7 @@ mod heads;
 mod particle_jet;
 mod picking;
 mod portrait;
+mod precipitation;
 mod scene;
 mod sea;
 mod skinning;
@@ -25,6 +26,7 @@ mod world_terrain;
 pub use heads::{HeadDraw, HeadLights, HeadPipeline};
 pub use picking::{PickSample, PickedGeometry, ScenePicker};
 pub use portrait::{PortraitProgram, PortraitSurface};
+pub use precipitation::PrecipitationDraw;
 pub use scene::{
     BurntFloor, BurntMaterial, BurntVertex, IndicatorDraw, ParticleModel, ParticleModelDraw,
     ParticlePass, ParticleSprite, ParticleVelocityBasis, PendingSceneTiming, PreparedTerrainShadow,
