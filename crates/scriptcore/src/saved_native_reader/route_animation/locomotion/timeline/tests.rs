@@ -349,25 +349,26 @@ fn excess_after_a_stop_starts_another_pass_using_the_base_cycle() {
     for remaining in [8., 7., 6., 5., 4., 3., 2., 1.] {
         line.frame(request(remaining), 0.5).unwrap().unwrap();
     }
-    let mut exactly = line.clone();
     let threshold = line.program.profile.step_length * line.program.profile.max_scale;
     assert!((threshold - 0.25).abs() < f32::EPSILON);
-    let mut above = line.clone();
-    expect_clip(
-        exactly.frame(request(threshold), 0.125).unwrap().unwrap(),
-        "x_step",
-    );
-    expect_clip(
-        above
-            .frame(request(f32::from_bits(threshold.to_bits() + 1)), 0.125)
-            .unwrap()
-            .unwrap(),
-        "x_start",
-    );
-    expect_clip(line.frame(request(3.), 0.5).unwrap().unwrap(), "x_start");
-    expect_clip(line.frame(request(2.), 0.5).unwrap().unwrap(), "x_base");
-    expect_clip(line.frame(request(1.), 0.5).unwrap().unwrap(), "x_stop");
-    assert!(line.frame(request(3.), 0.125).is_err());
+    // A new pass decides as at the start of a route: a rest too short for a
+    // start and a stop is left to the last step.
+    for (remaining, name) in [
+        (threshold, "x_step"),
+        (f32::from_bits(threshold.to_bits() + 1), "x_step"),
+        (0.99, "x_step"),
+        (1., "x_start"),
+    ] {
+        let frame = line.clone().frame(request(remaining), 0.125);
+        expect_clip(frame.unwrap().unwrap(), name);
+    }
+    // Nothing remembers the first pass: a rest that did not shrink is walked
+    // once more.
+    for _ in 0..2 {
+        expect_clip(line.frame(request(3.), 0.5).unwrap().unwrap(), "x_start");
+        expect_clip(line.frame(request(2.), 0.5).unwrap().unwrap(), "x_base");
+        expect_clip(line.frame(request(1.), 0.5).unwrap().unwrap(), "x_stop");
+    }
 }
 
 #[test]

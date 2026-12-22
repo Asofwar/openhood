@@ -299,14 +299,15 @@ fn installed_walk_and_run_have_playable_intervals() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Walk one straight path and name what stops it.
+/// Walk one straight path. Gives the distance left at its end, or names what
+/// stops it.
 fn try_gait(
     table: &Arc<Table>,
     spec: [u32; 4],
     flags: u32,
     length: f32,
     stop: Option<i32>,
-) -> Result<(), String> {
+) -> Result<f32, String> {
     let body = table
         .animated(spec, flags, 0., None, measure)
         .map_err(|_| "build".to_owned())?;
@@ -325,12 +326,9 @@ fn try_gait(
         let before = (line.stage, line.current, line.target);
         let last = line.active.as_ref().map(|active| active.phase);
         match line.frame(input, 1. / 10.) {
-            // A route ends early when its next movement has no clip. The
-            // last step covers its distance away from the path.
-            Ok(None) if stop.is_none() && left > 0.6 && last != Some(Phase::Step) => {
-                return Err(format!("{before:?} after {last:?} ends short"));
-            }
-            Ok(None) => return Ok(()),
+            // The last step covers its distance away from the path.
+            Ok(None) if last == Some(Phase::Step) => return Ok(0.),
+            Ok(None) => return Ok(left),
             Ok(Some(moved)) => left = (left - moved.path_distance().unwrap_or(0.)).max(0.),
             Err(Unsupported) => return Err(format!("{before:?} after {last:?}")),
         }
@@ -338,9 +336,11 @@ fn try_gait(
     Err("endless".to_owned())
 }
 
-/// Leaves out boats, their crews and riders, who are carried along the path,
-/// stairs, which have a player of their own, styles no script asks for, and
-/// the trot of the young, which their gaits skip and scripts never ask for.
+/// Leaves out crews and riders, who are carried along the path, boats, which
+/// have a list of their own, stairs, which have a player of their own, a
+/// style no script asks for, the run with a cane, whose clips stay on the
+/// spot, and the trot of the young, which their gaits skip and scripts never
+/// ask for.
 fn walked(name: &str, age: u32, species: u32) -> bool {
     let foreign = [
         "Boat",
@@ -354,6 +354,61 @@ fn walked(name: &str, age: u32, species: u32) -> bool {
         && !name.contains("Stairs")
         && !matches!(name, "Stroll" | "ElderCaneRun")
         && (name != "PetTrot" || age != 4 || !matches!(species, 0x300..=0x500))
+}
+
+/// A boat with animated steering leads its crew with its own clips.
+const BOATS: [(&str, u32, &[u32]); 18] = [
+    ("Jetski", 0xd00, &[0]),
+    ("JetskiFast", 0xd00, &[0]),
+    ("Speedboat", 0xe00, &[0]),
+    ("SpeedboatFast", 0xe00, &[0]),
+    ("RowboatSingleDriver", 0xf00, &[0]),
+    ("Sailboat", 0x4500, &[0]),
+    ("BoatWindSurfBoard", 0x4600, &[4, 32]),
+    ("BoatWindSurfBoardTrick1", 0x4600, &[4, 32]),
+    ("BoatWindSurfBoardTrick2", 0x4600, &[4, 32]),
+    ("BoatWindSurfBoardTrick3", 0x4600, &[4, 32]),
+    ("BoatWindSurfBoardTrick4", 0x4600, &[4, 32]),
+    ("BoatWindSurfBoardFail", 0x4600, &[4, 32]),
+    ("HouseboatObjectWalk", 0x4100, &[4, 8, 32, 64]),
+    ("HouseboatObjectRun", 0x4100, &[4, 8, 32, 64]),
+    ("HouseboatObjectWalk", 0x4200, &[32]),
+    ("HouseboatObjectRun", 0x4200, &[32]),
+    ("HouseboatObjectWalk", 0x4300, &[32]),
+    ("HouseboatObjectRun", 0x4300, &[32]),
+];
+
+#[test]
+#[ignore = "requires installed game packages in OPENHOOD_GAME_DIR"]
+fn installed_boats_never_miss_a_clip() -> anyhow::Result<()> {
+    let table = installed()?;
+    let mut failed = 0;
+    for (name, species, ages) in BOATS {
+        for &age in ages {
+            let spec = [name_hash(name), age, 0, species];
+            let body = table.animated(spec, 3, 0., None, measure).unwrap();
+            println!(
+                "BOAT {name} {species:X}/{age} start={} stop={} step={} scale={}..{}",
+                body.start_length,
+                body.stop_length,
+                body.step_length,
+                body.min_scale,
+                body.max_scale
+            );
+            for length in [0.3, 1., 1.9, 3.7, 7.3, 11., 30., 60., 120.] {
+                for stop in [None, Some(0), Some(1), Some(2)] {
+                    // Without a step to close the rest, a boat is put at its goal.
+                    let end = try_gait(&table, spec, 3, length, stop);
+                    if end.is_err() || stop.is_none() && end != Ok(0.) {
+                        println!("BOAT_END {name} {species:X}/{age} length={length} stop={stop:?} {end:?}");
+                    }
+                    failed += u32::from(end.is_err());
+                }
+            }
+        }
+    }
+    assert_eq!(failed, 0);
+    Ok(())
 }
 
 /// Every other style for everybody who walks, whether or not the two meet.
@@ -393,7 +448,12 @@ fn installed_gaits_never_miss_a_clip() -> anyhow::Result<()> {
                     .chain([0, 1, 2].map(|mode| (3, 30., Some(mode))));
                 for (flags, length, stop) in runs {
                     tried += 1;
-                    if let Err(what) = try_gait(&table, spec, flags, length, stop) {
+                    // A route ends early when its next movement has no clip.
+                    let end = match try_gait(&table, spec, flags, length, stop) {
+                        Ok(left) if stop.is_none() && left > 0.6 => Err("ends short".to_owned()),
+                        end => end,
+                    };
+                    if let Err(what) = end {
                         let who = format!("{species:X}/{age}/{}", gender / 4096);
                         let run = format!("{who} flags={flags} length={length} stop={stop:?}");
                         failures.entry((name.clone(), what)).or_default().push(run);
