@@ -208,6 +208,10 @@ impl Change {
             .cache
             .update_elevations(id, &ground, water.as_deref());
         built_lots::mark(reader, id);
+        if let Some(routing) = &mut reader.routing {
+            // A slope can part a room, or join its parts again.
+            routing.dirty_lots.insert(id);
+        }
         if let Some(initial) = initial {
             reader.terrain_edits.insert(id, initial);
         }

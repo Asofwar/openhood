@@ -3,8 +3,9 @@
 use super::super::Reader;
 use crate::{route_search::world::SearchCache, save_resource_scope};
 
-/// Says that a lot was edited, once the package has its new grids. This holds until the world is unmounted, since the routing data in the package
-/// stays that of the original.
+/// Says that a lot was edited, once the package has its new grids. This holds
+/// until the world is unmounted, since the routing data in the package stays
+/// that of the original.
 pub(in crate::saved_native_reader) fn mark(reader: &mut Reader, lot: u64) {
     let package = save_resource_scope::active_package();
     if let (Some(routing), Ok(Some(package))) = (&mut reader.routing, package) {

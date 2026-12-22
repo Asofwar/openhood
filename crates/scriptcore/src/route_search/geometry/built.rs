@@ -26,6 +26,9 @@ const STEEP: i8 = 28;
 const HOLE: i8 = 29;
 /// Pond water and its shores, which decide about their tiles themselves.
 const WATER: [i8; 4] = [26, 27, 30, 31];
+/// Every wall and floor shape counts a second time, this much wider and under
+/// a class of its own. That keeps Sims off the walls and the edges of floors.
+const MARGIN: f32 = 0.123;
 
 /// Brings the shapes of a lot in line with its grids in the package. Returns
 /// the levels where they were not. A lot with grids that cannot be read keeps
@@ -137,22 +140,22 @@ impl LotGeometry {
         classes.next().unwrap_or(10)
     }
 
-    /// The place of a shape in the order of its level, and its register ID.
-    fn position(&self, level: i32, kind: Kind) -> Option<(usize, u32)> {
-        let mut entries = self.entries(level)?.iter().enumerate();
-        entries.find_map(|(at, entry)| {
+    /// The register ID of a shape.
+    fn position(&self, level: i32, kind: Kind) -> Option<u32> {
+        let mut entries = self.entries(level)?.iter();
+        entries.find_map(|entry| {
             let record = self.register.record(entry.geometry_id)?;
             let shape = self.register.shape(entry.geometry_id)?;
             let found = matches!(record.kind, 6 | 10)
                 && shape.selector() == kind.category
                 && (shape.flags as i8 == 0) == kind.open;
-            found.then_some((at, entry.geometry_id))
+            found.then_some(entry.geometry_id)
         })
     }
 
     fn saved_contours(&self, level: i32, kind: Kind) -> Vec<Contour> {
         self.position(level, kind)
-            .and_then(|(_, id)| self.register.shape(id))
+            .and_then(|id| self.register.shape(id))
             .into_iter()
             .flat_map(|shape| &shape.groups)
             .flat_map(|group| group.contours.clone())
@@ -195,24 +198,24 @@ impl LotGeometry {
     /// Takes the finish away with its floor, since its cells count as crossed.
     fn drop_finish(&mut self, level: i32, floor: &Tiles) {
         let mut changes = Vec::new();
-        for (at, entry) in self.entries(level).unwrap_or_default().iter().enumerate() {
+        for entry in self.entries(level).unwrap_or_default() {
             let shape = self.register.shape(entry.geometry_id);
             let Some(shape) = shape.filter(|shape| shape.selector() == FINISH) else {
                 continue;
             };
             let contours = shape.groups.iter().flat_map(|group| &group.contours);
             if let Some(left) = cut(contours, floor) {
-                changes.push((at, entry.geometry_id, left));
+                changes.push((entry.geometry_id, left));
             }
         }
-        for (at, id, contours) in changes {
-            self.replace(level, at, id, contours);
+        for (id, contours) in changes {
+            self.replace(level, id, contours);
         }
     }
 
     fn put(&mut self, level: i32, kind: Kind, closed: i8, contours: Vec<Contour>) {
-        if let Some((at, id)) = self.position(level, kind) {
-            self.replace(level, at, id, contours);
+        if let Some(id) = self.position(level, kind) {
+            self.replace(level, id, contours);
             return;
         }
         if contours.is_empty() {
@@ -234,7 +237,7 @@ impl LotGeometry {
         };
         let record = if kind.category == WALL { 10 } else { 6 };
         let cost = if kind.category == STEEP { 11. } else { 1. };
-        let fresh = Geometry::direct(record, shape, cost);
+        let fresh = Geometry::direct(record, shape, cost, &[MARGIN]);
         let id = Arc::make_mut(&mut self.register).append(&fresh) + 1;
         let found = self.levels.iter().position(|item| item.floor == level);
         let index = found.unwrap_or_else(|| {
@@ -244,16 +247,19 @@ impl LotGeometry {
             self.levels.len() - 1
         });
         let entries = &mut Arc::make_mut(&mut self.levels[index]).entries;
-        entries.push(LevelGeometryRef {
-            geometry_id: id,
-            metadata: 0,
-        });
-        let at = entries.len() - 1;
-        self.replace(level, at, id, contours);
+        // The word of the wider one says that it is a reference.
+        entries.extend([(id, 0), (id + 1, 0x400)].map(|(geometry_id, metadata)| {
+            LevelGeometryRef {
+                geometry_id,
+                metadata,
+            }
+        }));
+        self.replace(level, id, contours);
     }
 
-    /// Gives an entry of a level other contours at the same place in its order.
-    fn replace(&mut self, level: i32, at: usize, id: u32, contours: Vec<Contour>) {
+    /// Gives a shape of a level other contours. Each entry that leads to it
+    /// keeps its place in the order and its padding.
+    fn replace(&mut self, level: i32, id: u32, contours: Vec<Contour>) {
         const FILLED: u32 = 0x200;
 
         // An entry that refers to another shape keeps what it has.
@@ -266,16 +272,30 @@ impl LotGeometry {
             return;
         };
         let level = Arc::make_mut(level);
-        let mut removed = vec![false; level.entries.len()];
-        removed[at] = true;
+        let padding = |entry: &LevelGeometryRef| {
+            let record = self.register.record(entry.geometry_id)?;
+            match record.data {
+                GeometryData::Shape { .. } => (entry.geometry_id == id).then_some(0.),
+                GeometryData::Proxy { padding, .. } => {
+                    (record.proxy_target == Some(id)).then_some(padding)
+                }
+            }
+        };
+        let paddings: Vec<Option<f32>> = level.entries.iter().map(padding).collect();
+        let removed: Vec<bool> = paddings.iter().map(Option::is_some).collect();
         level.remove_groups(&removed);
         let group = ShapeGroup::new(contours);
-        let metadata = &mut level.entries[at].metadata;
-        if group.contours.is_empty() {
-            *metadata &= !FILLED;
-        } else {
-            *metadata |= FILLED;
-            level.add_group(root, at as u32, &group, 0.);
+        for (at, padding) in paddings.into_iter().enumerate() {
+            let Some(padding) = padding else {
+                continue;
+            };
+            let metadata = &mut level.entries[at].metadata;
+            if group.contours.is_empty() {
+                *metadata &= !FILLED;
+            } else {
+                *metadata |= FILLED;
+                level.add_group(root, at as u32, &group, padding);
+            }
         }
         if let Some(shape) = Arc::make_mut(&mut self.register).shape_mut(id) {
             shape.groups = vec![group];
