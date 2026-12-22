@@ -124,14 +124,19 @@ namespace OpenHood.Compat
             return plans;
         }
 
-        internal static bool CanResume(SavedTaskFrame[] frames)
+        internal static bool CanResume(SavedTaskFrame[] frames, out string reason)
         {
+            reason = null;
             try
             {
                 Analyze(frames, SavedTaskLayout.Find);
                 return true;
             }
-            catch (Rejected) { return false; }
+            catch (Rejected rejected)
+            {
+                reason = rejected.Message;
+                return false;
+            }
         }
 
         private static Action<SavedTaskStack> BuildEntry(SavedTaskFrame root, Plan plan)
@@ -684,7 +689,15 @@ namespace OpenHood.Compat
             /// <summary>Repeats the only call of a delegate and returns its result.</summary>
             internal void EmitDelegate()
             {
+                il.Emit(OpCodes.Ldarg, (short)plan.ChainArgument);
+                il.Emit(OpCodes.Ldc_I4, plan.Index);
+                il.Emit(OpCodes.Ldc_I4, TaskFrameCapture.RestoredInvoke);
+                il.Emit(OpCodes.Ldnull);
+                il.Emit(OpCodes.Call, typeof(TaskFrameCapture).GetMethod("EnterRestored"));
                 EmitNextCall();
+                il.Emit(OpCodes.Ldc_I4, TaskFrameCapture.RestoredInvoke);
+                il.Emit(OpCodes.Call, typeof(TaskFrameCapture).GetMethod("Leave"));
+                il.Emit(OpCodes.Pop);
                 il.Emit(OpCodes.Ret);
             }
 

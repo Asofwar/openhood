@@ -14,6 +14,7 @@ namespace OpenHood.Compat
         {
             internal int Site;
             internal RuntimeMethodHandle Handle;
+            internal RuntimeTypeHandle Owner;
             internal object Receiver;
             internal object[] Values;
             internal object[] Evaluation;
@@ -23,7 +24,7 @@ namespace OpenHood.Compat
 
             internal MethodBase Method
             {
-                get { return Restored == null ? MethodBase.GetMethodFromHandle(Handle) : Restored.Method; }
+                get { return Restored == null ? MethodBase.GetMethodFromHandle(Handle, Owner) : Restored.Method; }
             }
         }
 
@@ -39,22 +40,33 @@ namespace OpenHood.Compat
             internal uint? Checksum;
         }
 
-        private sealed class Edge
-        {
-            internal MethodDefinition Caller;
-            internal Instruction Call;
-        }
-
         private static readonly Dictionary<Tuple<Guid, string>, Layout> layouts =
             new Dictionary<Tuple<Guid, string>, Layout>();
         private static readonly Dictionary<int, int> ordinals = new Dictionary<int, int>();
         private static readonly HashSet<int> sleepSites = new HashSet<int>();
+        private static readonly HashSet<int> delegateSites = new HashSet<int>();
+        // What can wait: methods, virtual calls by name, delegate types.
+        private static readonly HashSet<string> waiting = new HashSet<string>(StringComparer.Ordinal);
+        // From each of these to what waits when it does. Emptied with the input metadata.
+        private static readonly Dictionary<string, HashSet<string>> callers =
+            new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+        private static readonly HashSet<Guid> scanned = new HashSet<Guid>();
         private static readonly HashSet<Guid> capturedModules = new HashSet<Guid>();
         private static readonly Dictionary<OpCode, OpCode> wide = WideBranches();
-        private static readonly Dictionary<string, MethodReference> helpers =
-            new Dictionary<string, MethodReference>(StringComparer.Ordinal);
+        // Queries and notifications that most of the game calls. A few of their implementations can
+        // reach a wait, and following them would put a capture into three times as many methods.
+        // A stack that waits below one is refused by name.
+        private static readonly System.Text.RegularExpressions.Regex quiet = new System.Text.RegularExpressions.Regex(
+            @"^(get_\w+|Is[A-Z]\w*|Get|Get\w*Path|GetInteractionName|GetThumbnailKey|Test|CreateInstance\w*|Dispose|Destroy"
+            + "|ImportContent|Init|CleanUp|Cleanup|Start|AddToWorld|RemoveFromWorld|AddComponent|AddInteraction|SetValue"
+            + "|AddElement|AddElementPaused|RemoveElement|AddInternal|AddExitReason|SendEvent|PlayReaction|SwitchLight"
+            + "|ToTooltipString|TriggerOnRemoveFromInventoryEvent)$");
+        private static readonly Dictionary<string, MethodReference> helpers = new Dictionary<string, MethodReference>();
         private static ModuleDefinition helperModule;
         private static int nextSite;
+        private static int entered;
+        // A restored delegate Invoke has no call site in the images.
+        internal const int RestoredInvoke = -1;
         [ThreadStatic] private static List<Activation> active;
         [ThreadStatic] private static Dictionary<int, List<object>> operands;
 
@@ -149,66 +161,122 @@ namespace OpenHood.Compat
                 && method.Parameters.Count == 1 && method.Parameters[0].ParameterType.MetadataType == MetadataType.UInt32;
         }
 
-        // Follow direct calls out of simulation entries. Reverse reachability from
-        // the sleep and virtual simulation calls excludes unrelated hot methods.
-        internal static bool Rewrite(ModuleDefinition module, byte[] image)
+        private static string DelegateName(MethodReference method)
+        {
+            return "d:" + method.DeclaringType.GetElementType().FullName;
+        }
+
+        // A direct call reaches the named method, and a virtual one any method with that name.
+        private static string[] Names(MethodReference method, bool dispatched)
+        {
+            if (Sleep(method))
+                return new[] { "sleep" };
+            string name = method.Name.Substring(method.Name.LastIndexOf('.') + 1);
+            if (name == "ctor" || name == "cctor" || name == "RestoreSavedTaskContext" || quiet.IsMatch(name))
+                return new string[0];
+            string direct = method.DeclaringType.GetElementType().FullName + "::" + method.Name + "/"
+                + method.Parameters.Count;
+            if (!dispatched)
+                return new[] { direct };
+            string any = "v:" + name + "/" + method.Parameters.Count;
+            return name == "Invoke" ? new[] { direct, any, DelegateName(method) } : new[] { direct, any };
+        }
+
+        private static bool Captured(ModuleDefinition module)
         {
             string name = module.Assembly.Name.Name;
-            if ((name != "ScriptCore" && name != "Sims3GameplaySystems" && name != "Sims3GameplayObjects"
-                && name != "Sims3StoreObjects") || module.Assembly.Name.HasPublicKey
-                || (module.Attributes & ModuleAttributes.StrongNameSigned) != 0)
-                return false;
-            var work = new Queue<MethodDefinition>(module.GetTypes().SelectMany(t => t.Methods)
-                .Where(method => method.HasBody && Simulation(method)));
-            var seen = new HashSet<MethodDefinition>();
-            var incoming = new Dictionary<MethodDefinition, List<Edge>>();
-            var selected = new Dictionary<MethodDefinition, HashSet<Instruction>>();
-            var reachable = new Queue<Edge>();
-            while (work.Count != 0)
-            {
-                var method = work.Dequeue();
-                if (!seen.Add(method))
-                    continue;
-                foreach (var call in method.Body.Instructions)
-                {
-                    if (call.OpCode != OpCodes.Call && call.OpCode != OpCodes.Callvirt)
-                        continue;
-                    var target = (MethodReference)call.Operand;
-                    if (Sleep(target) || Simulation(target))
-                    {
-                        reachable.Enqueue(new Edge { Caller = method, Call = call });
-                        continue;
-                    }
-                    var local = target.GetElementMethod() as MethodDefinition;
-                    if (local == null || local.Module != module || !local.HasBody || local.IsConstructor
-                        || local.Name == "RestoreSavedTaskContext")
-                        continue;
-                    List<Edge> edges;
-                    if (!incoming.TryGetValue(local, out edges))
-                        incoming.Add(local, edges = new List<Edge>());
-                    edges.Add(new Edge { Caller = method, Call = call });
-                    if (!seen.Contains(local))
-                        work.Enqueue(local);
-                }
-            }
+            return (name == "SimIFace" || name == "ScriptCore" || name == "Sims3GameplaySystems"
+                || name == "Sims3GameplayObjects" || name == "Sims3StoreObjects") && !module.Assembly.Name.HasPublicKey
+                && (module.Attributes & ModuleAttributes.StrongNameSigned) == 0;
+        }
 
-            while (reachable.Count != 0)
+        private static IEnumerable<MethodDefinition> Bodies(ModuleDefinition module)
+        {
+            // The facade itself is the wait. Its caller is the saved leaf.
+            return module.GetTypes().Where(type => type.FullName != "Sims3.SimIFace.Simulator")
+                .SelectMany(type => type.Methods).Where(method => method.HasBody);
+        }
+
+        private static bool Calls(Instruction op)
+        {
+            return op.OpCode == OpCodes.Call || op.OpCode == OpCodes.Callvirt;
+        }
+
+        private static void Scan(ModuleDefinition module)
+        {
+            foreach (var method in Bodies(module))
             {
-                var edge = reachable.Dequeue();
-                HashSet<Instruction> calls;
-                if (!selected.TryGetValue(edge.Caller, out calls))
+                var self = method.IsConstructor ? new string[0] : Names(method, method.IsVirtual);
+                foreach (var op in method.Body.Instructions)
                 {
-                    selected.Add(edge.Caller, calls = new HashSet<Instruction>());
-                    List<Edge> callers;
-                    if (incoming.TryGetValue(edge.Caller, out callers))
-                        foreach (var caller in callers)
-                            reachable.Enqueue(caller);
+                    var target = op.Operand as MethodReference;
+                    if (target == null)
+                        continue;
+                    if (Calls(op) && self.Length != 0)
+                        foreach (string name in Names(target, op.OpCode == OpCodes.Callvirt))
+                            Reach(name, self);
+                    else if (op.OpCode == OpCodes.Newobj && op.Previous != null
+                        && (op.Previous.OpCode == OpCodes.Ldftn || op.Previous.OpCode == OpCodes.Ldvirtftn))
+                        foreach (string name in Names((MethodReference)op.Previous.Operand, false))
+                            Reach(name, new[] { DelegateName(target) });
                 }
-                calls.Add(edge.Call);
             }
+        }
+
+        private static void Reach(string from, string[] to)
+        {
+            HashSet<string> found;
+            if (!callers.TryGetValue(from, out found))
+                callers.Add(from, found = new HashSet<string>(StringComparer.Ordinal));
+            found.UnionWith(to);
+        }
+
+        // Walk back from every sleep to the calls that can reach it. An implementation may come in
+        // a later image than its caller, so this covers all of them before the first is rewritten.
+        private static void FindWaits(IEnumerable<ModuleDefinition> modules)
+        {
+            bool found = false;
+            foreach (var module in modules.Where(Captured))
+                if (scanned.Add(module.Mvid))
+                {
+                    Scan(module);
+                    found = true;
+                }
+            if (!found)
+                return;
+            var next = new Queue<string>(new[] { "sleep", "v:Simulate/0" });
+            waiting.UnionWith(next);
+            var seen = new HashSet<string>(next, StringComparer.Ordinal);
+            while (next.Count != 0)
+            {
+                HashSet<string> reached;
+                if (callers.TryGetValue(next.Dequeue(), out reached))
+                    foreach (string name in reached.Where(seen.Add))
+                    {
+                        waiting.Add(name);
+                        next.Enqueue(name);
+                    }
+            }
+        }
+
+        internal static void ClearCalls()
+        {
+            callers.Clear();
+        }
+
+        internal static bool Rewrite(ModuleDefinition module, byte[] image, IEnumerable<ModuleDefinition> inputs)
+        {
+            if (!Captured(module))
+                return false;
+            FindWaits(inputs.Concat(new[] { module }));
             bool changed = false;
-            foreach (var pair in selected)
-                changed |= Instrument(pair.Key, pair.Value, image);
+            foreach (var method in Bodies(module).Where(method => !method.IsConstructor))
+            {
+                var calls = new HashSet<Instruction>(method.Body.Instructions.Where(op => Calls(op)
+                    && Names((MethodReference)op.Operand, op.OpCode == OpCodes.Callvirt).Any(waiting.Contains)));
+                if (calls.Count != 0)
+                    changed |= Instrument(method, calls, image);
+            }
             helpers.Clear();
             helperModule = null;
             return changed;
@@ -227,7 +295,6 @@ namespace OpenHood.Compat
             var slots = method.Parameters.Select(parameter => parameter.ParameterType)
                 .Concat(body.Variables.Select(variable => variable.VariableType)).ToArray();
             if ((!method.IsStatic && method.DeclaringType.IsValueType) || slots.Any(Unsupported)
-                || method.HasGenericParameters || method.DeclaringType.HasGenericParameters
                 || (!body.InitLocals && body.Variables.Count != 0))
                 return false;
             var original = body.Instructions.ToArray();
@@ -256,14 +323,19 @@ namespace OpenHood.Compat
             {
                 var call = original[i];
                 if (!calls.Contains(call) || call.Next == null
-                    || (call.Previous != null && call.Previous.OpCode.OpCodeType == OpCodeType.Prefix))
+                    || (Head(call) != call && Head(call).OpCode != OpCodes.Constrained))
                     continue;
                 int site = ++nextSite;
                 layout.Calls[i] = site;
                 ordinals.Add(site, i);
                 if (Sleep((MethodReference)call.Operand))
                     sleepSites.Add(site);
-                captures.Add(site, OperandSources(call, boundaries));
+                // The runtime supplies the body of a delegate Invoke. Its frame is made from the call's operands.
+                var target = (MethodReference)call.Operand;
+                bool invoke = target.Name == "Invoke" && waiting.Contains(DelegateName(target));
+                if (invoke)
+                    delegateSites.Add(site);
+                captures.Add(site, OperandSources(call, boundaries, invoke));
             }
             // Collect the additions and place them in one pass. A long method has thousands of them,
             // and every insertion into the body moves all instructions behind it.
@@ -274,7 +346,7 @@ namespace OpenHood.Compat
             foreach (var pair in captures)
             {
                 var call = original[ordinals[pair.Key]];
-                targets.Add(call, InstrumentCall(method, slots, call, pair.Key, before, after));
+                targets.Add(Head(call), InstrumentCall(method, slots, call, pair.Key, before, after));
             }
             if (targets.Count == 0)
                 return false;
@@ -286,7 +358,7 @@ namespace OpenHood.Compat
                 if (!calls.Any(call => call.Offset >= handler.TryStart.Offset
                     && (handler.TryEnd == null || call.Offset < handler.TryEnd.Offset)))
                     continue;
-                var load = Instruction.Create(OpCodes.Ldtoken, method);
+                var load = Instruction.Create(OpCodes.Ldtoken, Self(method));
                 Lead(before, handler.HandlerStart, new List<Instruction>
                     { load, Instruction.Create(OpCodes.Call, Helper(method.Module, "Unwind")) });
                 targets[handler.HandlerStart] = load;
@@ -332,27 +404,12 @@ namespace OpenHood.Compat
             return true;
         }
 
-        // A later addition at the same place comes first.
-        private static void Lead(Dictionary<Instruction, List<Instruction>> added, Instruction place,
-            List<Instruction> items)
+        // A call on a type parameter begins at its prefix. Nothing can stand between the two.
+        private static Instruction Head(Instruction call)
         {
-            List<Instruction> rest;
-            if (added.TryGetValue(place, out rest))
-                items.AddRange(rest);
-            added[place] = items;
-        }
-
-        private static MethodReference Helper(ModuleDefinition module, string name)
-        {
-            if (helperModule != module)
-            {
-                helperModule = module;
-                helpers.Clear();
-            }
-            MethodReference method;
-            if (!helpers.TryGetValue(name, out method))
-                helpers.Add(name, method = module.ImportReference(typeof(TaskFrameCapture).GetMethod(name)));
-            return method;
+            while (call.Previous != null && call.Previous.OpCode.OpCodeType == OpCodeType.Prefix)
+                call = call.Previous;
+            return call;
         }
 
         private static Instruction Target(Dictionary<Instruction, Instruction> targets, Instruction destination)
@@ -371,12 +428,13 @@ namespace OpenHood.Compat
 
         // Walk the straight-line expression backwards. A producer whose result is
         // still on the stack below all call arguments is part of the saved frame.
-        private static List<Instruction> OperandSources(Instruction call, HashSet<Instruction> boundaries)
+        // With arguments, the operands of the call itself follow them.
+        private static List<Instruction> OperandSources(Instruction call, HashSet<Instruction> boundaries, bool arguments)
         {
             var target = (MethodReference)call.Operand;
-            int needed = target.Parameters.Count + (target.HasThis ? 1 : 0);
+            int needed = arguments ? 0 : target.Parameters.Count + (target.HasThis ? 1 : 0);
             var results = new List<Instruction>();
-            for (var next = call; next.Previous != null && !boundaries.Contains(next); next = next.Previous)
+            for (var next = Head(call); next.Previous != null && !boundaries.Contains(next); next = next.Previous)
             {
                 var op = next.Previous;
                 if (op.OpCode.FlowControl != FlowControl.Next && op.OpCode.FlowControl != FlowControl.Call)
@@ -456,11 +514,74 @@ namespace OpenHood.Compat
                 il.Add(Instruction.Create(OpCodes.Dup));
                 if (types[i].IsValueType)
                     il.Add(Instruction.Create(OpCodes.Box, types[i]));
-                il.Add(Instruction.Create(OpCodes.Ldc_I4, site));
-                il.Add(Instruction.Create(OpCodes.Ldc_I4, i));
+                il.Add(Int(site));
+                il.Add(Int(i));
                 il.Add(Instruction.Create(OpCodes.Call, remember));
                 Lead(after, sources[i], il);
             }
+        }
+
+        // A later addition at the same place comes first.
+        private static void Lead(Dictionary<Instruction, List<Instruction>> added, Instruction place,
+            List<Instruction> items)
+        {
+            List<Instruction> rest;
+            if (added.TryGetValue(place, out rest))
+                items.AddRange(rest);
+            added[place] = items;
+        }
+
+        private static MethodReference Helper(ModuleDefinition module, string name)
+        {
+            if (helperModule != module)
+            {
+                helperModule = module;
+                helpers.Clear();
+            }
+            MethodReference method;
+            if (!helpers.TryGetValue(name, out method))
+                helpers.Add(name, method = module.ImportReference(typeof(TaskFrameCapture).GetMethod(name)));
+            return method;
+        }
+
+        private static Instruction Int(int value)
+        {
+            return value >= sbyte.MinValue && value <= sbyte.MaxValue
+                ? Instruction.Create(OpCodes.Ldc_I4_S, (sbyte)value) : Instruction.Create(OpCodes.Ldc_I4, value);
+        }
+
+        // Inside a generic type or method a token names the running instantiation.
+        private static TypeReference SelfType(MethodDefinition method)
+        {
+            var type = method.DeclaringType;
+            if (!type.HasGenericParameters)
+                return type;
+            var instance = new GenericInstanceType(type);
+            foreach (var parameter in type.GenericParameters)
+                instance.GenericArguments.Add(parameter);
+            return instance;
+        }
+
+        private static MethodReference Self(MethodDefinition method)
+        {
+            MethodReference self = method;
+            if (method.DeclaringType.HasGenericParameters)
+            {
+                self = new MethodReference(method.Name, method.ReturnType, SelfType(method))
+                {
+                    HasThis = method.HasThis, ExplicitThis = method.ExplicitThis, CallingConvention = method.CallingConvention
+                };
+                foreach (var parameter in method.Parameters)
+                    self.Parameters.Add(new ParameterDefinition(parameter.ParameterType));
+                foreach (var parameter in method.GenericParameters)
+                    self.GenericParameters.Add(new GenericParameter(parameter.Name, self));
+            }
+            if (!method.HasGenericParameters)
+                return self;
+            var instance = new GenericInstanceMethod(self);
+            foreach (var parameter in method.GenericParameters)
+                instance.GenericArguments.Add(parameter);
+            return instance;
         }
 
         /// <summary>Copy one pending evaluation operand without consuming it.</summary>
@@ -482,17 +603,18 @@ namespace OpenHood.Compat
         {
             var module = method.Module;
             var il = new List<Instruction>();
-            var start = Instruction.Create(OpCodes.Ldc_I4, site);
+            var start = Int(site);
             il.Add(start);
-            il.Add(Instruction.Create(OpCodes.Ldtoken, method));
+            il.Add(Instruction.Create(OpCodes.Ldtoken, Self(method)));
+            il.Add(Instruction.Create(OpCodes.Ldtoken, SelfType(method)));
             il.Add(Instruction.Create(method.IsStatic ? OpCodes.Ldnull : OpCodes.Ldarg_0));
-            il.Add(Instruction.Create(OpCodes.Ldc_I4, slots.Length));
+            il.Add(Int(slots.Length));
             il.Add(Instruction.Create(OpCodes.Newarr, module.TypeSystem.Object));
             for (int i = 0; i < slots.Length; ++i)
             {
                 var type = slots[i];
                 il.Add(Instruction.Create(OpCodes.Dup));
-                il.Add(Instruction.Create(OpCodes.Ldc_I4, i));
+                il.Add(Int(i));
                 il.Add(Load(method, i, false));
                 if (type.IsByReference)
                 {
@@ -508,12 +630,12 @@ namespace OpenHood.Compat
             {
                 // Compare addresses only while both managed frames are suspended. No
                 // address is ever dereferenced, persisted or passed to native code.
-                il.Add(Instruction.Create(OpCodes.Ldc_I4, slots.Length));
+                il.Add(Int(slots.Length));
                 il.Add(Instruction.Create(OpCodes.Newarr, module.TypeSystem.IntPtr));
                 for (int i = 0; i < slots.Length; ++i)
                 {
                     il.Add(Instruction.Create(OpCodes.Dup));
-                    il.Add(Instruction.Create(OpCodes.Ldc_I4, i));
+                    il.Add(Int(i));
                     il.Add(Load(method, i, !slots[i].IsByReference));
                     il.Add(Instruction.Create(OpCodes.Conv_I));
                     il.Add(Instruction.Create(OpCodes.Stelem_I));
@@ -524,10 +646,10 @@ namespace OpenHood.Compat
             il.Add(Instruction.Create(OpCodes.Call, Helper(module, "Enter")));
 
             // The pending call's return value stays beneath the write-back arguments.
-            Lead(before, call, il);
+            Lead(before, Head(call), il);
             il = new List<Instruction>();
             var done = Instruction.Create(OpCodes.Pop);
-            il.Add(Instruction.Create(OpCodes.Ldc_I4, site));
+            il.Add(Int(site));
             il.Add(Instruction.Create(OpCodes.Call, Helper(module, "Leave")));
             if (slots.Length != 0)
             {
@@ -540,7 +662,7 @@ namespace OpenHood.Compat
                     var apply = new GenericInstanceMethod(write);
                     apply.GenericArguments.Add(type.IsByReference ? ((ByReferenceType)type).ElementType : type);
                     il.Add(Instruction.Create(OpCodes.Dup));
-                    il.Add(Instruction.Create(OpCodes.Ldc_I4, i));
+                    il.Add(Int(i));
                     il.Add(Load(method, i, !type.IsByReference));
                     il.Add(Instruction.Create(OpCodes.Call, apply));
                 }
@@ -550,11 +672,20 @@ namespace OpenHood.Compat
             return start;
         }
 
+        /// <summary>The number of captured calls since the last question.</summary>
+        internal static int TakeEntered()
+        {
+            return System.Threading.Interlocked.Exchange(ref entered, 0);
+        }
+
         /// <summary>Enter a call that can suspend the current managed worker.</summary>
-        public static void Enter(int site, RuntimeMethodHandle method, object receiver, object[] values, IntPtr[] addresses)
+        public static void Enter(int site, RuntimeMethodHandle method, RuntimeTypeHandle owner, object receiver,
+            object[] values, IntPtr[] addresses)
         {
             if (active == null)
                 active = new List<Activation>();
+            // One worker runs at a time. A lost count between threads does not matter to a profile.
+            ++entered;
             List<object> evaluation;
             object[] collected = null;
             if (operands != null && operands.TryGetValue(site, out evaluation))
@@ -562,7 +693,7 @@ namespace OpenHood.Compat
                 collected = evaluation.ToArray();
                 operands.Remove(site);
             }
-            active.Add(new Activation { Site = site, Handle = method,
+            active.Add(new Activation { Site = site, Handle = method, Owner = owner,
                 Receiver = receiver, Values = values, Addresses = addresses, Evaluation = collected });
         }
 
@@ -685,28 +816,59 @@ namespace OpenHood.Compat
             return null;
         }
 
-        internal static bool Describe(Activation[] chain, out SavedTaskFrame[] frames)
+        // A caller that enters the only target of a delegate. Its count and index have no meaning
+        // for a single target, and a save does not keep them.
+        private static SavedTaskFrame InvokeFrame(Delegate handler, object[] arguments)
         {
-            frames = new SavedTaskFrame[chain.Length];
-            // An outer call outside the instrumented graph leaves only the inner part of the stack.
-            bool complete = Simulation(chain[0].Method);
-            for (int i = 0; i < frames.Length; ++i)
+            var method = handler.GetType().GetMethod("Invoke");
+            var parameters = method.GetParameters();
+            var values = new object[parameters.Length + 5];
+            for (int i = 0; i < parameters.Length; ++i)
+            {
+                // The evaluation stack holds small integers and enumerations as Int32.
+                var type = parameters[i].ParameterType;
+                object value = arguments[i];
+                if (value is int && type.IsEnum)
+                    value = Enum.ToObject(type, value);
+                else if (value is int && type.IsPrimitive && type != typeof(IntPtr) && type != typeof(UIntPtr))
+                    value = Convert.ChangeType(value, type);
+                values[i] = value;
+            }
+            values[parameters.Length] = IntPtr.Zero;
+            values[parameters.Length + 1] = IntPtr.Zero;
+            values[parameters.Length + 2] = handler;
+            values[parameters.Length + 4] = handler.Target;
+            return new SavedTaskFrame(method, 0, handler, values, null);
+        }
+
+        /// <summary>Turns activations into saved frames. An owner is the activation of a frame, or -1.</summary>
+        internal static bool Describe(Activation[] chain, out SavedTaskFrame[] frames, out int[] owners, out string reason)
+        {
+            var result = new List<SavedTaskFrame>();
+            var origin = new List<int>();
+            var positions = new int[chain.Length];
+            reason = Simulation(chain[0].Method) ? null : "the stack starts below a call that is not followed";
+            for (int i = 0; i < chain.Length; ++i)
             {
                 var entry = chain[i];
                 var values = (object[])entry.Values.Clone();
                 var restored = entry.Restored;
+                var evaluation = restored == null ? entry.Evaluation : restored.Evaluation;
+                SavedTaskFrame invoke = null;
                 uint word = 0;
+                positions[i] = result.Count;
                 if (restored != null)
                     word = restored.Word;
                 else
                 {
                     var source = SavedTaskLayout.Find(entry.Method);
                     int ordinal;
-                    int resume;
+                    int resume = 0;
                     int depth;
+                    string fault = null;
                     if (source == null || !ordinals.TryGetValue(entry.Site, out ordinal)
                         || ordinal >= source.Body.Instructions.Count)
-                        complete = false;
+                        fault = "no original body";
                     else
                     {
                         var site = source.Body.Instructions[ordinal];
@@ -714,15 +876,25 @@ namespace OpenHood.Compat
                         try
                         {
                             var layout = MintLayout.Build(source);
-                            if (target == null || !layout.TryGetReturn(site, out resume)
-                                || !layout.TryGetDepth(site, out depth)
-                                || depth != target.Parameters.Count + (target.HasThis ? 1 : 0)
-                                    + (entry.Evaluation == null ? 0 : entry.Evaluation.Length))
-                                complete = false;
-                            else
-                                word = (uint)resume;
+                            bool known = target != null && layout.TryGetReturn(site, out resume);
+                            word = known ? (uint)resume : 0;
+                            int arguments = target == null ? 0 : target.Parameters.Count + (target.HasThis ? 1 : 0);
+                            int kept = evaluation == null ? 0 : evaluation.Length;
+                            if (!known || !layout.TryGetDepth(site, out depth))
+                                fault = "no saved position for the call";
+                            else if (delegateSites.Contains(entry.Site) ? kept != depth : depth != arguments + kept)
+                                fault = "unknown operands of the call";
+                            else if (delegateSites.Contains(entry.Site) && i + 1 < chain.Length)
+                            {
+                                var handler = evaluation[depth - arguments] as Delegate;
+                                if (handler == null)
+                                    fault = "no delegate";
+                                else
+                                    invoke = InvokeFrame(handler, evaluation.Skip(depth - arguments + 1).ToArray());
+                                evaluation = evaluation.Take(depth - arguments).ToArray();
+                            }
                         }
-                        catch (NotSupportedException) { complete = false; }
+                        catch (NotSupportedException error) { fault = error.Message; }
                     }
                     var types = TaskControlBridge.SlotTypes(entry.Method);
                     for (int field = 0; field < values.Length; ++field)
@@ -730,35 +902,49 @@ namespace OpenHood.Compat
                         if (!types[field].IsByRef)
                             continue;
                         var root = FindSource(chain, i, field);
-                        if (root != null && frames[root.Frame].Values[root.Field] is SavedTaskReference)
-                            root = (SavedTaskReference)frames[root.Frame].Values[root.Field];
                         if (root == null)
                         {
-                            complete = false;
+                            fault = "a reference without a source";
                             continue;
                         }
-                        frames[root.Frame].Values[root.Field] = values[field];
+                        root = new SavedTaskReference(positions[root.Frame], root.Field);
+                        root = result[root.Frame].Values[root.Field] as SavedTaskReference ?? root;
+                        result[root.Frame].Values[root.Field] = values[field];
                         values[field] = root;
                     }
+                    if (fault != null && reason == null)
+                        reason = entry.Method.DeclaringType.FullName + "." + entry.Method.Name + ": " + fault;
                 }
-                frames[i] = new SavedTaskFrame(entry.Method, word, entry.Receiver, values,
-                    restored == null ? entry.Evaluation : restored.Evaluation)
-                    { Template = restored == null ? null : restored.Template };
+                result.Add(new SavedTaskFrame(entry.Method, word, entry.Receiver, values, evaluation)
+                    { Template = restored == null ? null : restored.Template });
+                origin.Add(i);
+                if (invoke != null)
+                {
+                    result.Add(invoke);
+                    origin.Add(-1);
+                }
             }
-            return complete;
+            frames = result.ToArray();
+            owners = origin.ToArray();
+            return reason == null;
         }
 
-        internal static bool Replace(Activation[] chain, SavedTaskFrame[] frames, int frame, int field, object value)
+        internal static bool Replace(Activation[] chain, int[] owners, SavedTaskFrame[] frames, int frame, int field,
+            object value)
         {
+            if (owners[frame] < 0)
+                return false;
             if (value is SavedTaskReference)
                 return ((SavedTaskReference)value).SameSlot(frames[frame].Values[field] as SavedTaskReference);
             frames[frame].Values[field] = value;
-            chain[frame].Values[field] = value;
+            chain[owners[frame]].Values[field] = value;
             // A forwarded ref aliases the same storage. Apply at the deepest active
             // alias so a later write by the callee survives its return to the owner.
             for (int i = frames.Length - 1; i >= frame; --i)
             {
-                var entry = chain[i];
+                if (owners[i] < 0)
+                    continue;
+                var entry = chain[owners[i]];
                 for (int slot = 0; slot < entry.Values.Length; ++slot)
                 {
                     var alias = frames[i].Values[slot] as SavedTaskReference;

@@ -14,7 +14,7 @@ namespace OpenHood.Compat
         private enum Operation : uint
         {
             Get = 1, Methods, Set, GetValue, SetValue, Resolve, Link, Checksum, Capture, Resume,
-            ChecksumHandle
+            ChecksumHandle, CapturedCalls
         }
 
         [UnmanagedFunctionPointer(CallingConvention.Winapi)]
@@ -59,7 +59,9 @@ namespace OpenHood.Compat
         {
             internal SavedTaskFrame[] Frames;
             internal TaskFrameCapture.Activation[] Active;
+            internal int[] Owners;
             internal bool Complete;
+            internal string Reason;
             internal Delegate Callback;
             internal RuntimeMethodHandle Yielded;
         }
@@ -79,6 +81,8 @@ namespace OpenHood.Compat
         {
             try
             {
+                if (op == Operation.CapturedCalls)
+                    return new IntPtr(TaskFrameCapture.TakeEntered());
                 if (op == Operation.Checksum || op == Operation.ChecksumHandle)
                 {
                     var method = op == Operation.ChecksumHandle
@@ -131,7 +135,7 @@ namespace OpenHood.Compat
                 {
                     if (state == null)
                         return native == 0 ? yes : IntPtr.Zero;
-                    return Export(state, opaque.MarshalNativeToManaged(a), op == Operation.Methods, ticks, native)
+                    return Export(id, state, opaque.MarshalNativeToManaged(a), op == Operation.Methods, ticks, native)
                         ? yes : IntPtr.Zero;
                 }
                 return state == null ? IntPtr.Zero : SlotOperation(op, id, state, a, b);
@@ -156,7 +160,8 @@ namespace OpenHood.Compat
                 if (!live.TryGetValue(id, out snapshot))
                     return null;
                 if (snapshot.Frames == null)
-                    snapshot.Complete = TaskFrameCapture.Describe(snapshot.Active, out snapshot.Frames);
+                    snapshot.Complete = TaskFrameCapture.Describe(snapshot.Active, out snapshot.Frames,
+                        out snapshot.Owners, out snapshot.Reason);
                 return snapshot;
             }
         }
@@ -264,12 +269,23 @@ namespace OpenHood.Compat
             return copy;
         }
 
-        private static bool Export(Snapshot snapshot, object context, bool methodsOnly, int ticks, uint native)
+        private static bool Export(ulong id, Snapshot snapshot, object context, bool methodsOnly, int ticks, uint native)
         {
-            if (context == null || (!methodsOnly && !snapshot.Complete))
+            if (context == null)
                 return false;
-            if (!methodsOnly && native == 0 && snapshot.Active != null && !SavedTaskStack.CanResume(snapshot.Frames))
-                return false;
+            if (!methodsOnly)
+            {
+                string reason = snapshot.Complete ? null : snapshot.Reason ?? "a wait below a call that is not followed";
+                if (reason == null && native == 0 && snapshot.Active != null)
+                    SavedTaskStack.CanResume(snapshot.Frames, out reason);
+                if (reason != null)
+                {
+                    var leaf = snapshot.Frames[snapshot.Frames.Length - 1].Method;
+                    Console.Error.WriteLine("SAVED_TASK_NOT_KEPT object " + id.ToString("X16") + ", waits in "
+                        + leaf.DeclaringType.FullName + "." + leaf.Name + ": " + reason);
+                    return false;
+                }
+            }
             var frameType = Field(context.GetType(), "mFrames").FieldType.GetElementType();
             var fieldType = Field(frameType, "mFields").FieldType.GetElementType();
             var referenceType = frameType.Assembly.GetType("ScriptCore.TaskFieldReference");
@@ -281,7 +297,7 @@ namespace OpenHood.Compat
                 // Retain the original translator's auxiliary offsets for imported frames.
                 object frame = source.Template != null && source.Template.GetType() == frameType && frameType.IsValueType
                     ? RuntimeHelpers.GetObjectValue(source.Template) : Activator.CreateInstance(frameType);
-                Put(frame, "mMethodHandle", source.Method.MethodHandle);
+                Put(frame, "mMethodHandle", SavedTaskResume.Export(source.Method));
                 Put(frame, "mThisObj", source.This);
                 Put(frame, "mIPOffset", source.Word);
                 Put(frame, "mSPOffset", (uint)source.Evaluation.Length);
@@ -409,7 +425,7 @@ namespace OpenHood.Compat
                 return IntPtr.Zero;
             bool changed = state.Active == null
                 ? SavedTaskResume.Replace(id, frames, target.Frame, target.Field, value)
-                : TaskFrameCapture.Replace(state.Active, frames, target.Frame, target.Field, value);
+                : TaskFrameCapture.Replace(state.Active, state.Owners, frames, target.Frame, target.Field, value);
             return changed ? yes : IntPtr.Zero;
         }
     }

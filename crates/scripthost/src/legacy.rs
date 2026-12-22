@@ -419,7 +419,13 @@ impl ScriptHost {
         // Cecil needs sibling type metadata while writing attributes and other signatures.
         // Those assemblies never leave process memory.
         let needs_rewrite = |image: &Image| {
-            (redirect_imports && image.metadata.name == "ScriptCore")
+            // Game code that can wait keeps its frames for a save. SimIFace and the store objects
+            // have no other reason to be rewritten.
+            (redirect_imports
+                && matches!(
+                    image.metadata.name.as_str(),
+                    "SimIFace" | "ScriptCore" | "Sims3StoreObjects"
+                ))
                 || image.metadata.library_references.iter().any(|reference| {
                     reference.assembly == "System"
                         && reference.class == "Sims3.Collections.PriorityQueue"

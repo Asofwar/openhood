@@ -26,6 +26,7 @@ enum Operation {
     Capture,
     Resume,
     ChecksumHandle,
+    CapturedCalls,
 }
 
 /// Install the rooted managed callback before starting any script workers.
@@ -41,6 +42,11 @@ fn invoke(operation: Operation, id: u64, a: Pointer, b: Pointer) -> Pointer {
     DISPATCH.get().map_or(null_mut(), |callback| {
         callback(operation as u32, id, a, b, 0, 0)
     })
+}
+
+/// Script calls that kept their frame for a save since the last question.
+pub(crate) fn captured_calls() -> u64 {
+    invoke(Operation::CapturedCalls, 0, null_mut(), null_mut()) as usize as u64
 }
 
 pub(super) struct Snapshot {

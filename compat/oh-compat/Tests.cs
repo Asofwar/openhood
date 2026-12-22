@@ -576,6 +576,11 @@ internal static class Tests
                 il.Emit(OpCodes.Ldloca_S, localChecksum);
                 il.Emit(OpCodes.Call, original);
                 il.Emit(OpCodes.Pop);
+                il.Emit(OpCodes.Ldloc_S, localEntry);
+                il.Emit(OpCodes.Ldfld, entryHandle);
+                il.Emit(OpCodes.Call, module.ImportReference(typeof(System.Reflection.MethodBase)
+                    .GetMethod("GetMethodFromHandle", new[] { typeof(RuntimeMethodHandle) })));
+                il.Emit(OpCodes.Pop);
                 il.Emit(OpCodes.Ret);
                 tasks.Methods.Add(method);
             }
@@ -593,6 +598,8 @@ internal static class Tests
                     var target = (MethodReference)call.Operand;
                     Check(target.Name == (isSavedReader ? "TryGetSavedMethodChecksum" : "GetMethodChecksum"),
                         "checksum call site is scoped");
+                    Check(((MethodReference)method.Body.Instructions[11].Operand).Name == "MethodFromHandle",
+                        "a frame's method is found without its declaring type");
                     Check(method.Body.Instructions[3].OpCode == OpCodes.Stfld, "retains initialized method handle");
                     Check(method.Body.Instructions[5].OpCode == (isSavedReader ? OpCodes.Nop : OpCodes.Ldfld),
                         "uses concrete MethodInfo for the saved call");

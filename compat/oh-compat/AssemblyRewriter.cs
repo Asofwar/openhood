@@ -67,6 +67,7 @@ namespace OpenHood.Compat
             {
                 dependencies.Dispose();
                 SavedTaskRewrite.ClearOriginalImages();
+                TaskFrameCapture.ClearCalls();
             }
             return true;
         }
@@ -103,6 +104,7 @@ namespace OpenHood.Compat
                 bool fieldLookupRedirected = RedirectPersistedFieldLookup(module);
                 bool inheritedLookupRedirected = RedirectInheritedSavedFieldLookup(module);
                 bool checksumRedirected = RedirectSavedMethodChecksum(module);
+                bool methodHandlesRedirected = RedirectMethodHandles(module);
                 bool objectCreationRepaired = RepairObjectCreation(module);
                 bool objectCreationRedirected = RedirectObjectCreation(module);
                 bool lockKeysRedirected = RouteLockBridge.Redirect(module);
@@ -121,10 +123,10 @@ namespace OpenHood.Compat
                     "WaitForSceneReadiness");
                 bool enumHashRedirected = EnumSimpleHash.Redirect(module);
                 bool continuationRedirected = SavedTaskRewrite.Rewrite(module, dependencies.Reader());
-                bool captureRedirected = TaskFrameCapture.Rewrite(module, image);
+                bool captureRedirected = TaskFrameCapture.Rewrite(module, image, dependencies.Modules);
                 if (redirect == null && !selfReferenceBound && !reflectionRedirected
                     && !fieldLookupRedirected && !inheritedLookupRedirected
-                    && !checksumRedirected && !objectCreationRepaired
+                    && !checksumRedirected && !methodHandlesRedirected && !objectCreationRepaired
                     && !objectCreationRedirected && !lockKeysRedirected && !footprintRedirected && !puddlesRedirected && !pondsRedirected && !roadPlacesRedirected && !soundCallbacksRedirected && !soundModifiersRedirected && !soundArraysRedirected
                     && !frameWaitAdapted && !detailWaitAdapted && !sceneWaitAdapted && !enumHashRedirected && !continuationRedirected
                     && !captureRedirected)
@@ -539,6 +541,23 @@ namespace OpenHood.Compat
                 }
             }
             return changed;
+        }
+
+        // The save writer asks for a frame's method by handle alone. The original runtime answers for
+        // a method of a generic type, this one throws and would end the whole save.
+        private static bool RedirectMethodHandles(ModuleDefinition module)
+        {
+            if (module.Assembly.Name.Name != "ScriptCore")
+                return false;
+            var calls = module.GetTypes().SelectMany(type => type.Methods).Where(method => method.HasBody)
+                .SelectMany(method => method.Body.Instructions)
+                .Where(instruction => instruction.OpCode == OpCodes.Call && instruction.Operand is MethodReference
+                    && ((MethodReference)instruction.Operand).FullName == "System.Reflection.MethodBase "
+                        + "System.Reflection.MethodBase::GetMethodFromHandle(System.RuntimeMethodHandle)")
+                .ToArray();
+            foreach (var call in calls)
+                call.Operand = module.ImportReference(typeof(SavedTaskResume).GetMethod("MethodFromHandle"));
+            return calls.Length != 0;
         }
 
         private static bool IsLocalAddress(Instruction instruction, string type)
