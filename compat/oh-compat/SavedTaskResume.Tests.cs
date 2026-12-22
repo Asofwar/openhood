@@ -182,6 +182,7 @@ public static class SavedTaskResumeTests
         VerifyReleaseWithoutRemoval();
         VerifyLostReservation();
         VerifyRestarts();
+        VerifyAbandonedCalls();
         VerifyProxyModes();
         VerifyScriptlessDisposal();
         VerifyResets();
@@ -237,6 +238,40 @@ public static class SavedTaskResumeTests
         ManagedTaskBridge.AdvanceTo(tick + 50);
         Require(saved.Entries == 3 && saved.Resets == 2 && saved.Disposals == 1,
             "a removed object does not start again");
+        current.SetValue(null, null);
+        Sims3.SimIFace.Simulator.Wait = null;
+    }
+
+    // A failed script starts again on its thread. Calls that it left pending are not its callers.
+    private static void VerifyAbandonedCalls()
+    {
+        var current = typeof(BootTrace).GetField("postLoadProxyScope", Statics);
+        var remove = typeof(BootTrace).GetMethod("RemoveSavedObjectProxy", Statics);
+        var keepPlaying = typeof(ManagedTaskBridge).GetMethod("KeepPlaying", Statics);
+        var pending = typeof(TaskFrameCapture).GetMethod("Snapshot", Statics);
+        long tick = ManagedTaskBridge.Now();
+        Sims3.SimIFace.Simulator.Wait = ManagedTaskBridge.Sleep;
+        current.SetValue(null, scope);
+        keepPlaying.Invoke(null, new object[] { true });
+        var failing = Restore(1083, 2, false, "RestoreObjectStack", 3);
+        ManagedTaskBridge.AdvanceTo(tick + 2);
+        ManagedTaskBridge.AdvanceTo(tick + 3);
+        failing.AfterResume = () =>
+        {
+            TaskFrameCapture.Enter(0, default(RuntimeMethodHandle), default(RuntimeTypeHandle), null, new object[0],
+                null, TaskFrameCapture.Depth());
+            throw new ArgumentException("abandoned");
+        };
+        ManagedTaskBridge.AdvanceTo(tick + 13);
+        ManagedTaskBridge.AdvanceTo(tick + 14);
+        Require(failing.Failures == 1 && failing.Entries == 2, "the failed script started again");
+        object left = "not asked";
+        failing.AfterResume = () => { left = pending.Invoke(null, new object[] { true }); };
+        ManagedTaskBridge.AdvanceTo(tick + 24);
+        Require(left == null, "an abandoned call stays below the new start");
+        keepPlaying.Invoke(null, new object[] { false });
+        Require((int)remove.Invoke(null, new object[] { 1083UL }) == 1, "the restarted object is removed");
+        ManagedTaskBridge.AdvanceTo(tick + 40);
         current.SetValue(null, null);
         Sims3.SimIFace.Simulator.Wait = null;
     }
