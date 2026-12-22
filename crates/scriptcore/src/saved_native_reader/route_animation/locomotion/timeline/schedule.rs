@@ -122,8 +122,8 @@ impl Timeline {
         self.stopping = Some(mode);
         self.target = 0;
         self.refit = false;
-        // Nothing has moved the Sim yet, at most the first turn has begun.
-        if matches!(self.stage, Stage::Begin | Stage::Start) {
+        // At most a turn or a single step has begun.
+        if !self.launched || matches!(self.stage, Stage::Begin | Stage::Start) {
             self.stage = Stage::Done;
             self.active = None;
             return;
@@ -266,6 +266,7 @@ impl Timeline {
             return Err(Unsupported);
         }
         self.fresh = false;
+        self.launched |= matches!(phase, Phase::Start | Phase::SpeedInto | Phase::Cycle);
         let group = self.group_tracks(phase, style, axes)?;
         let players = std::iter::once(None).chain(group.members().map(Some));
         self.heard
