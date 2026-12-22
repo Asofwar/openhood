@@ -1008,9 +1008,6 @@ impl<'a> LiveApp<'a> {
     /// steps and starts the next one if the Mono thread has not done so.
     /// Returns `true` when the session should close.
     fn unseen_frame(&mut self, ctx: &egui::Context) -> Result<bool> {
-        if self.hud.quits_unseen() {
-            return Ok(true);
-        }
         let mut taken = false;
         loop {
             match self.steps.poll()? {
@@ -1028,6 +1025,10 @@ impl<'a> LiveApp<'a> {
         }
         if let Some(file) = self.samples.as_mut().filter(|_| taken) {
             std::io::Write::flush(file)?;
+        }
+        // The finished steps are taken first, so that none of them is lost.
+        if self.hud.quits_unseen() {
+            return Ok(true);
         }
         if self.steps.link.in_flight() {
             return Ok(false);
@@ -2194,7 +2195,13 @@ mod tests {
                 quit: 1,
                 ..Default::default()
             });
-            assert!(rig.closes_unseen(), "the game's exit waits for the window");
+            // Steps finish before the call that closes the window.
+            let before = *rig.app.result.as_ref().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let closing = rig.undrawn();
+            assert!(closing.contains(&egui::ViewportCommand::Close));
+            let after = *rig.app.result.as_ref().unwrap();
+            assert!(after > before, "the last steps are lost: {before}");
         })?;
         window.map(drop)
     }
