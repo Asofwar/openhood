@@ -23,8 +23,8 @@ use crate::{
         world_lot::{AreaSector, LotPoint, LotView},
     },
     saved_native_reader::{
-        component_queries::on_roof, footprints::scripted, line_of_sight::Shape, sight, sim_shape,
-        Reader,
+        component_queries::on_roof, footprints::scripted, line_of_sight::Shape, map_tag, sight,
+        sim_shape, Reader,
     },
     special_lot_placement::CatalogPlacement,
 };
@@ -60,6 +60,9 @@ pub(super) struct OwnAreas {
     pub(super) model: Option<bool>,
     /// Bottom and top of the model box, when it is readable.
     pub(super) heights: Option<[f32; 2]>,
+    /// X and Z bounds `[left, back, right, front]` of a model box that the
+    /// stair check tests as a box.
+    pub(super) stair_box: Option<[f32; 4]>,
     /// Radius around the position that holds the model box and the stored
     /// box of every area in any facing, when the model box is readable.
     pub(super) reach: Option<f32>,
@@ -431,6 +434,7 @@ impl OwnAreas {
                     match self.reach {
                         // Without flights neither stair test can meet anything.
                         _ if flights.is_empty() => {}
+                        _ if self.stair_box.is_some() => self.flights(verdict, check, &flights)?,
                         None => verdict.unknown("area_stairs", || detail("model bounds")),
                         Some(reach) => {
                             let region = stair_region(shape, test.local, reach).ok_or(Unsupported);
@@ -473,6 +477,44 @@ impl OwnAreas {
                     verdict.unknown("area_pool_table", || detail(&format!("tile={tile:?}")));
                     break;
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// The stair check of a subject whose model box has a height: the box
+    /// against every flight, the space over it and the landings on the
+    /// subject's level.
+    fn flights(
+        &self,
+        verdict: &mut Verdict,
+        check: &AreaTest,
+        flights: &[Flight],
+    ) -> Result<(), Unsupported> {
+        let (Some(limits), Some(heights)) = (self.stair_box, self.heights) else {
+            return Ok(());
+        };
+        let (test, lot) = (&check.test, check.lot);
+        let level = check.at.wrapping_sub(check.area.offset);
+        let subject = turned(limits, test.local, test.angle);
+        for flight in flights {
+            let about = || check.detail(self.owner, &format!("flight={flight:?}"));
+            let mut hit = !test.has(STAIR_LANDINGS) && flight.lands_in(subject, level);
+            if !hit && flight.under(subject) {
+                let floor = |[x, z]: [f32; 2], level| {
+                    let floor = lot.floor_at(LotPoint { x, y: 0., z }, level, false)?;
+                    let platform = lot.deck.fountain([x, z], level)?;
+                    Ok([floor, if platform { floor + 0.1875 } else { floor }])
+                };
+                let base = floor(test.local, level).map(|[floor, _]| floor + test.height);
+                let base = answered("area_stairs_floor", base, about)?;
+                let [bottom, top] = flight.levels;
+                let upper = answered("area_stairs_floor", floor(flight.ends[0], top), about)?;
+                let lower = answered("area_stairs_floor", floor(flight.ends[1], bottom), about)?;
+                hit = flight.meets(subject, heights.map(|y| base + y), upper, lower[1]);
+            }
+            if hit {
+                verdict.fail(Some((0xe8, 0)), "area_stairs", about);
             }
         }
         Ok(())
@@ -601,6 +643,10 @@ impl OwnAreas {
         // object's own pose after the lock is released. An allowance clears
         // the whole object.
         let level = at.wrapping_sub(check.area.offset);
+        let [x, z] = test.local;
+        let floor = lot.floor_at(LotPoint { x, y: 0., z }, level, false);
+        let base = answered("area_object_floor", floor, || detail(""))? + test.height;
+        let span = self.heights.map(|heights| heights.map(|y| base + y));
         let ask = |id| -> Result<Option<bool>, Unsupported> {
             let matrix = lot.pose_matrix(test.local, test.angle, level);
             let matrix = answered("area_object_pose", matrix, || detail(""))?;
@@ -610,7 +656,7 @@ impl OwnAreas {
             Ok(hits) => {
                 for id in hits {
                     let helper = test.has(PLATFORM_WALLS);
-                    let other = other_object(reader, id, self, helper);
+                    let other = other_object(reader, id, self, (at, span), helper);
                     let other = answered("area_object_state", other, || {
                         detail(&format!("other={id:016X}"))
                     })?;
@@ -765,6 +811,7 @@ fn other_object(
     reader: &Reader,
     id: u64,
     subject: &OwnAreas,
+    (level, span): (i32, Option<[f32; 2]>),
     skip_helper: bool,
 ) -> Result<Other, Unsupported> {
     let state = reader
@@ -815,16 +862,70 @@ fn other_object(
     }
     // A pair of which one object stands on a roof or has object flag 10 may
     // be apart in height, as may any pair with such a wall object. An empty
-    // model box never is. The separation itself is only partly analysed.
+    // model box never is.
     let raised = catalog.object_flags & 0x400 != 0 || on_roof(state.location);
-    if !subject.boxless() && (raised != subject.on_roof || catalog.wall_placement & 0x403f != 0) {
-        return Ok(Other::Unknown("vertical"));
+    let raised = raised != subject.on_roof;
+    let mounted = catalog.wall_placement & 0x403f != 0;
+    if !subject.boxless() && (raised || mounted) {
+        // A lifted wall object is exempt, but its lift is not read.
+        if !raised && catalog.object_flags & 0x100_0000 != 0 {
+            return Ok(Other::Unknown("lifted"));
+        }
+        let Some(location) = state.location else {
+            return Ok(Other::Unknown("vertical"));
+        };
+        let on = if location.level == i32::MAX {
+            0
+        } else {
+            location.level
+        };
+        if on == level {
+            let other = height_span(reader, state);
+            let (Some(subject), Some(other)) = (span, other) else {
+                return Ok(Other::Unknown("vertical"));
+            };
+            match apart(subject, other, raised, counter) {
+                Some(true) => return Ok(Other::Skip),
+                Some(false) => {}
+                None => return Ok(Other::Unknown("vertical")),
+            }
+        }
     }
     Ok(match model_box(reader, state) {
         Some(false) => Other::Skip,
         None => Other::Unknown("model bounds"),
         Some(true) => Other::Overlap,
     })
+}
+
+/// World heights of the bottom and top of an object's model box in its pose.
+fn height_span(reader: &Reader, object: &NativeObjectState) -> Option<[f32; 2]> {
+    if !object.spatial.model {
+        return None;
+    }
+    let [low, high] = map_tag::local_bounds(reader, object).ok()?;
+    let pose = reader.world.world_pose(object.guid)?;
+    let middle = std::array::from_fn(|i| (low[i] + high[i]) * 0.5);
+    let [_, middle, _] = pose.transform_point(middle);
+    let half: f32 = [pose.x_axis(), pose.up, pose.z_axis()]
+        .iter()
+        .enumerate()
+        .map(|(i, axis)| axis[1].abs() * (high[i] - low[i]) * 0.5)
+        .sum();
+    Some([middle - half, middle + half])
+}
+
+/// Whether the model boxes of a pair are apart in height, so that their areas
+/// do not count. A wall object is compared by height alone, and below a
+/// counter or a door nothing is. A raised pair is also apart when the boxes
+/// miss each other from above, which is not read: `None`.
+fn apart(subject: [f32; 2], other: [f32; 2], raised: bool, counter: bool) -> Option<bool> {
+    const NEAR: f32 = 1. / 65536.;
+    let [below, above] = [other[0] - subject[1], subject[0] - other[1]];
+    if raised {
+        return (below > 0. || above > 0.).then_some(true);
+    }
+    Some(above > NEAR || (below > NEAR && !counter))
 }
 
 /// Whether an object in a slot takes part in the overlap check: its catalog
@@ -924,11 +1025,94 @@ struct Flight {
     /// `[left, top, right, bottom]`.
     limits: [f32; 4],
     levels: [i32; 2],
+    /// The upper end `[x, z]` and the lower one.
+    ends: [[f32; 2]; 2],
+    /// Direction in quarter turns times two.
+    orientation: u32,
 }
 
 impl Flight {
     fn spans(&self, level: i32) -> bool {
         (self.levels[0]..=self.levels[1]).contains(&level)
+    }
+
+    /// Whether the box of the flight, without its outer centimetre, meets the
+    /// rectangle.
+    fn under(&self, [left, back, right, front]: [f32; 4]) -> bool {
+        let [x0, z0, x1, z1] = self.limits;
+        left <= x1 - EDGE && x0 + EDGE <= right && back <= z1 - EDGE && z0 + EDGE <= front
+    }
+
+    /// Whether a box that meets the flight from above meets its steps or the
+    /// 2.5 m over its upper end. `upper` is the floor at the upper end, plain
+    /// and with its platform, and `lower` the one at the lower end.
+    fn meets(
+        &self,
+        [left, back, right, front]: [f32; 4],
+        [bottom, top]: [f32; 2],
+        upper: [f32; 2],
+        lower: f32,
+    ) -> bool {
+        const RISE: f32 = 0.75;
+        let [x0, z0, x1, z1] = self.limits;
+        let [low, high] = [upper[1].min(lower), upper[1].max(lower)];
+        if bottom <= high + 2.5 && high - 0.02 <= top {
+            return true;
+        }
+        if bottom > high || low > top {
+            return false;
+        }
+        // The original looks for corners of the common box on both sides of
+        // the slope, once that box is made 0.75 m higher.
+        let xs = [left.max(x0 + EDGE), right.min(x1 - EDGE)];
+        let zs = [back.max(z0 + EDGE), front.min(z1 - EDGE)];
+        let ys = [bottom.max(low), top.min(high) + 0.75];
+        let step = |x: f32, z: f32| {
+            let [end_x, end_z] = self.ends[0];
+            let run = match self.orientation {
+                0 | 4 => (x - end_x).abs(),
+                2 | 6 => (z - end_z).abs(),
+                _ => 0.,
+            };
+            upper[0] - run * RISE - 0.15
+        };
+        let above = xs
+            .iter()
+            .flat_map(|&x| zs.map(|z| step(x, z)))
+            .flat_map(|step| ys.map(|y| step <= y));
+        let count = above.filter(|&above| above).count();
+        count != 0 && count != 8
+    }
+
+    /// Whether the rectangle covers a landing on this level: the metre past
+    /// the end of the flight, over its width.
+    fn lands_in(&self, [left, back, right, front]: [f32; 4], level: i32) -> bool {
+        let [upper, lower] = self.ends;
+        let step = match self.orientation {
+            0 => [-LANDING, 0.],
+            2 => [0., LANDING],
+            4 => [LANDING, 0.],
+            6 => [0., -LANDING],
+            // The original leaves the landings of another direction unset.
+            _ => return false,
+        };
+        let covers = |end: [f32; 2], other: [f32; 2], step: [f32; 2]| {
+            // Across the flight a landing runs from one end to the other.
+            let far: [f32; 2] = std::array::from_fn(|i| {
+                if step[i] == 0. {
+                    other[i]
+                } else {
+                    end[i] + step[i]
+                }
+            });
+            left + EDGE < end[0].max(far[0])
+                && end[0].min(far[0]) < right - EDGE
+                && back + EDGE < end[1].max(far[1])
+                && end[1].min(far[1]) < front - EDGE
+        };
+        let [bottom, top] = self.levels;
+        (top == level && covers(upper, lower, step))
+            || (bottom == level && covers(lower, upper, step.map(|v| -v)))
     }
 }
 
@@ -952,9 +1136,32 @@ fn stair_flights(package: &Package, lot: u64) -> Result<Vec<Flight>, Unsupported
             Flight {
                 limits: [a.x.min(b.x), a.z.min(b.z), a.x.max(b.x), a.z.max(b.z)],
                 levels: [a.level.min(b.level), a.level.max(b.level)],
+                ends: [[a.x, a.z], [b.x, b.z]],
+                orientation: flight.orientation,
             }
         })
         .collect())
+}
+
+/// The box of a flight and the subject's box at a landing lose this margin.
+const EDGE: f32 = 0.01;
+
+/// Bounds of a rectangle of the subject's frame at a position and angle.
+fn turned([left, back, right, front]: [f32; 4], [x, z]: [f32; 2], angle: f32) -> [f32; 4] {
+    let (s, c) = angle.sin_cos();
+    let corners = [[left, back], [right, back], [right, front], [left, front]];
+    let corners = corners.map(|[u, v]| [u * c + v * s + x, v * c - u * s + z]);
+    let edge = |i: usize, pick: fn(f32, f32) -> f32| {
+        let mut values = corners.iter().map(|corner| corner[i]);
+        let first = values.next().unwrap_or_default();
+        values.fold(first, pick)
+    };
+    [
+        edge(0, f32::min),
+        edge(1, f32::min),
+        edge(0, f32::max),
+        edge(1, f32::max),
+    ]
 }
 
 /// How far a stair landing reaches past the end of its flight.
@@ -1127,6 +1334,8 @@ mod tests {
             Ok(vec![Flight {
                 limits: [14., 32., 14.25, 34.],
                 levels: [0, 1],
+                ends: [[14., 34.], [14.25, 32.]],
+                orientation: 4,
             }])
         );
         assert_eq!(
@@ -1147,6 +1356,79 @@ mod tests {
             sim_disc(&[[33., 1.], [35., 1.], [35., 2.], [33., 2.]], [32., 40.]),
             Some([32., 1.5, 0.5])
         );
+    }
+
+    #[test]
+    fn a_box_meets_a_flight_or_a_landing_on_its_own_level() {
+        // Up towards smaller x, from the ground to level 1.
+        let flight = Flight {
+            limits: [13., 20., 17., 21.],
+            levels: [0, 1],
+            ends: [[13., 20.], [17., 21.]],
+            orientation: 0,
+        };
+        let at = |x: f32, z: f32| turned([-0.5, -0.5, 0.5, 0.5], [x, z], 0.);
+        assert!(flight.under(at(15.5, 20.5)));
+        assert!(!flight.under(at(12.5, 20.5)) && !flight.under(at(15.5, 21.5)));
+        // The upper landing lies past x = 13, the lower one past x = 17.
+        for (x, level, answer) in [
+            (12.5, 1, true),
+            (12.5, 0, false),
+            (11.5, 1, false),
+            (17.5, 0, true),
+            (17.5, 1, false),
+            (18.5, 0, false),
+        ] {
+            assert_eq!(flight.lands_in(at(x, 20.5), level), answer, "{x} {level}");
+        }
+        assert!(!flight.lands_in(at(12.5, 21.5), 1));
+        // Both ends on one level have both landings.
+        let flat = Flight {
+            levels: [0, 0],
+            ..flight
+        };
+        assert!(flat.lands_in(at(12.5, 20.5), 0) && flat.lands_in(at(17.5, 20.5), 0));
+        // Steps from 11 m down to 8 m at x = 17, on a floor at 8 m.
+        let meets = |x: f32, bottom: f32, height: f32| {
+            flight.meets(at(x, 20.5), [bottom, bottom + height], [11., 11.], 8.)
+        };
+        assert!(meets(15.5, 8., 1.8) && meets(16.8, 8., 1.));
+        // Over the upper floor the space for a head stays free.
+        assert!(meets(15.5, 11., 1.) && !meets(15.5, 13.6, 1.));
+        // A storey below nothing reaches the steps.
+        assert!(!meets(15.5, 5., 1.));
+        // A box turned by an eighth reaches further.
+        let [left, back, right, front] = turned(
+            [-0.5, -0.5, 0.5, 0.5],
+            [2., 3.],
+            std::f32::consts::FRAC_PI_4,
+        );
+        let reach = std::f32::consts::FRAC_1_SQRT_2;
+        for (edge, expected) in [
+            (left, 2. - reach),
+            (back, 3. - reach),
+            (right, 2. + reach),
+            (front, 3. + reach),
+        ] {
+            assert!((edge - expected).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn a_pair_is_apart_in_height_by_the_model_boxes() {
+        let tile = [5., 6.];
+        // A ceiling lamp above it, and boxes that touch.
+        assert_eq!(apart(tile, [7.4, 7.9], true, false), Some(true));
+        assert_eq!(apart(tile, [3., 4.9], true, false), Some(true));
+        assert_eq!(apart(tile, [6., 7.], true, false), None);
+        // A door from the floor up, and a wall object above or below.
+        assert_eq!(apart(tile, [5., 7.8], false, true), Some(false));
+        assert_eq!(apart(tile, [6.5, 7.8], false, false), Some(true));
+        assert_eq!(apart(tile, [6.5, 7.8], false, true), Some(false));
+        for counter in [false, true] {
+            assert_eq!(apart(tile, [3., 4.5], false, counter), Some(true));
+            assert_eq!(apart(tile, [6., 7.], false, counter), Some(false));
+        }
     }
 
     #[test]

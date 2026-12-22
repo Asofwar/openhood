@@ -615,6 +615,14 @@ fn an_object_on_a_roof_skips_the_sims_and_the_height_above() {
     }
 }
 
+/// Moves the model of a created object, whose Location is already set.
+fn stand(object: u64, position: [f32; 3]) {
+    let mut readers = READERS.lock().unwrap();
+    let world = &mut readers.active.as_mut().unwrap().world;
+    let handle = world.handle_for_guid(object).unwrap();
+    assert!(world.set_dynamic_position(handle, position));
+}
+
 #[test]
 fn a_roof_flag_on_one_object_of_a_pair_asks_for_their_heights() {
     let vertical = (0, Some("area_object".to_owned()));
@@ -628,6 +636,7 @@ fn a_roof_flag_on_one_object_of_a_pair_asks_for_their_heights() {
             let object = jig(FREE_MODEL);
             set_model_box(object, [[-0.2, 0., -0.2], [0.2, 0.1, 0.2]]);
             let neighbour = scripted_neighbour(MOVABLE_MODEL, [0., 2.], 0.4);
+            stand(neighbour, FREE_SPOT);
             for (id, _) in [(object, own), (neighbour, other)]
                 .into_iter()
                 .filter(|&(_, roof)| roof)
@@ -636,5 +645,94 @@ fn a_roof_flag_on_one_object_of_a_pair_asks_for_their_heights() {
             }
             assert_eq!(pose_answer(object, 0, FREE_SPOT), answer, "{own} {other}");
         });
+    }
+}
+
+#[test]
+fn a_raised_object_overhead_leaves_the_spot_free() {
+    for (bottom, answer) in [(2.4, YES), (0.05, (0, Some("area_object".to_owned())))] {
+        with_lot(|_| {
+            let object = jig(FREE_MODEL);
+            set_model_box(object, [[-0.2, 0., -0.2], [0.2, 0.1, 0.2]]);
+            let lamp = scripted_neighbour(MOVABLE_MODEL, [0., 2.], 0.4);
+            stand(lamp, FREE_SPOT);
+            set_model_box(lamp, [[-0.1, bottom, -0.1], [0.1, bottom + 0.4, 0.1]]);
+            put_on_roof(lamp);
+            assert_eq!(pose_answer(object, 0, FREE_SPOT), answer, "{bottom}");
+        });
+    }
+}
+
+/// A Sim the game resets while loading looks for a free tile beside the front
+/// door with a created tile. Its script may reject every spot, so the search
+/// has to answer for all of them.
+#[test]
+#[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+fn the_saved_front_doors_answer_a_search_with_a_created_tile() {
+    use crate::saved_native_reader::footprints::ObjectFootprint;
+    extern "system" fn no_xml(_: *const u8, _: usize) -> *mut std::ffi::c_void {
+        std::ptr::null_mut()
+    }
+    // The OBJD of `ReservedTile`.
+    const TILE: Tgi = Tgi {
+        type_id: types::OBJD,
+        group: 0,
+        instance: 1986,
+    };
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    crate::resources::oh_xml_enable(Some(no_xml));
+    let path = std::env::var_os("OPENHOOD_BOOT_SAVE").expect("missing save slot");
+    let slot = crate::save_slot::IndexedSaveSlot::open(std::path::Path::new(&path)).unwrap();
+    let bytes = slot.active_world_objects().unwrap();
+    let graph = oh_formats::save_objects::parse(&bytes).unwrap();
+    let saved = crate::saved_world_objects::parse(slot.active_world(), &graph).unwrap();
+    let identity = crate::world_name::for_save(&slot).ok();
+    let package = slot.active_world_package();
+    let _mount = mount_saved_world(package.clone(), identity, None).unwrap();
+    let staged = crate::save_handles::stage_native_world(saved, &slot, &graph).unwrap();
+    staged
+        .reader
+        .initialize_grid(slot.active_world(), identity)
+        .unwrap();
+
+    let read = |key| {
+        crate::object_factory::catalog_resource(key)
+            .unwrap()
+            .unwrap()
+    };
+    let model = oh_formats::objd::parse(&read(TILE)).unwrap().model_link;
+    let parts = crate::object_factory::catalog_parts(&read(model.unwrap()), true, false, None);
+    let keys = parts.unwrap().0.footprint.unwrap();
+    let state = crate::footprints::load_created(keys).unwrap().unwrap();
+    let tile = model_request(TILE).object;
+    {
+        let mut readers = READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        let state = ObjectFootprint::Loaded(state);
+        reader.footprints.insert(tile, state);
+        reader.components.entry(tile).or_default().script_class = Some("Script".into());
+    }
+    for start in [
+        [1496.9291, 11.73172, 1428.979],
+        [1484.0243, 11.73172, 1420.4744],
+        [1457.5121, 10.9832, 1418.7137],
+    ] {
+        for flags in [0x14, 0] {
+            for accept in [true, false] {
+                let mut query = request();
+                (query.object, query.start, query.flags) = (tile, start, flags);
+                (query.lot.facings, query.radius) = (0xff, 1e7);
+                let mut asked = 0;
+                let found = mounted::find(query, Some(&package), |_, _| {
+                    asked += 1;
+                    Ok(accept)
+                });
+                let found = found.map(|hit| hit.is_some());
+                assert_eq!(found, Ok(accept), "{start:?} {flags:#x}");
+                assert!(asked > 0);
+            }
+        }
     }
 }
