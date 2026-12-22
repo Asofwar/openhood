@@ -986,6 +986,8 @@ pub(super) struct ObjectAppearance {
     pub stilt_scale: BTreeMap<u32, f32>,
     pub stair_parts: BTreeMap<u32, (u64, Option<u32>)>,
     pub native_ids: BTreeMap<u32, u64>,
+    /// Owners of the slots that placements stand in.
+    pub parents: BTreeMap<u32, u64>,
     pub hideable: BTreeSet<u32>,
     pub wall_locations: BTreeMap<u32, lot::PlacementLocation>,
     placements: usize,
@@ -1155,6 +1157,7 @@ fn read_objects(
         let rotation = Quat::from_array(transform.rotation);
         let position = Vec3::from_array(transform.position);
         if let Some(parent) = transform.parent {
+            recipes.parents.insert(index, parent.object_id);
             attachments.add_child(
                 parent,
                 attachments::Child {

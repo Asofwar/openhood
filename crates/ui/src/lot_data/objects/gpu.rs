@@ -1298,6 +1298,7 @@ mod tests {
             handle: 1,
             key: lot.objects[0].model.0,
             catalog: None,
+            parent: None,
             position: Vec3::new(5., 0., 5.),
             scale: 1.,
             yaw: 0.,
