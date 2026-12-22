@@ -689,6 +689,50 @@ fn a_raised_object_counts_only_when_the_model_boxes_meet() {
     }
 }
 
+/// Under a roof its surface decides, not the storey above. A piece of the
+/// subject's own storey stops what reaches through it.
+#[test]
+fn a_roof_stops_a_model_that_reaches_through_it() {
+    // The piece begins at x = 2.9 and rises a metre per metre.
+    const UNDER: [f32; 3] = [3.5, 5., 1.5];
+    let mut scene = Scene::default();
+    scene.replaced = basement::roof(0, 1.);
+    with_lot_scene(FRAME, false, &scene, |_| {
+        let object = jig(JIG_MODEL);
+        for (low, high, answer) in [
+            (0., 1.8, NO),
+            // Too low to be stopped, and wholly above the surface.
+            (0., 0.15, YES),
+            (1.5, 2.5, YES),
+        ] {
+            set_model_box(object, [[-0.2, low, -0.2], [0.2, high, 0.2]]);
+            assert_eq!(pose_answer(object, 0, UNDER), answer, "{low}..{high}");
+            assert_eq!(pose_answer(object, 0, FREE_SPOT), YES, "{low}..{high}");
+        }
+    });
+}
+
+/// Below ground the storey above is three metres up.
+#[test]
+fn the_ground_stops_a_model_taller_than_the_basement() {
+    let scene = Scene {
+        basement: true,
+        physics: true,
+        ..Scene::default()
+    };
+    with_lot_scene(FRAME, false, &scene, |_| {
+        let object = jig(FREE_MODEL);
+        let mut inside = area(7, 0.4, 3);
+        inside.surface_attributes = 1;
+        with_areas(object, vec![inside]);
+        for (high, answer) in [(2.9, YES), (3., YES), (3.5, NO)] {
+            set_model_box(object, [[-0.2, 0., -0.2], [0.2, high, 0.2]]);
+            let below = [0.5, 2., 2.5];
+            assert_eq!(pose_answer(object, 0, below), answer, "{high}");
+        }
+    });
+}
+
 /// A flight stops a subject on a roof by the model box alone, however flat.
 #[test]
 fn a_subject_on_a_roof_may_not_touch_a_flight() {

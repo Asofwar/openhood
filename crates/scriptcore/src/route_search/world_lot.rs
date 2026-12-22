@@ -328,7 +328,7 @@ impl LotView {
     }
 
     /// Interpolate the floor height at this point and level in x87 precision.
-    pub(super) fn floor(&self, point: LotPoint, level: i32) -> Result<f64, Unsupported> {
+    pub(crate) fn floor(&self, point: LotPoint, level: i32) -> Result<f64, Unsupported> {
         let grid = self.floor_grid()?;
         let available = level.clamp(self.lowest, self.highest);
         let base = grid

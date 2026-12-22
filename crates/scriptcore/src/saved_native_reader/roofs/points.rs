@@ -16,15 +16,25 @@ use oh_formats::lot;
 use oh_world::lot_roof::Piece;
 use std::{ffi::c_void, mem::size_of};
 
-struct Surfaces {
-    lot: LotView,
-    pieces: Vec<Piece>,
+/// The constructed roof pieces of one lot, with heights in its own frame.
+pub(crate) struct Pieces {
+    list: Vec<Piece>,
     profiles: Option<peaks::Profiles>,
 }
 
-impl Surfaces {
-    fn read(package: &Package, id: u64, roof: &lot::Roof) -> Result<Self> {
-        let lot = LotView::read(package, id).context("missing roof lot")?;
+impl Pieces {
+    /// The saved roof of lot `id`, or no pieces when it has none.
+    pub(crate) fn read(package: &Package, id: u64, lot: &LotView) -> Result<Self> {
+        match read(package, id)? {
+            Some(roof) => Self::construct(package, id, lot, &roof),
+            None => Ok(Self {
+                list: Vec::new(),
+                profiles: None,
+            }),
+        }
+    }
+
+    fn construct(package: &Package, id: u64, lot: &LotView, roof: &lot::Roof) -> Result<Self> {
         let [low, high] = lot.level_range();
         let grid = lot.floor_grid().ok().context("invalid roof elevations")?;
         let mut pieces = Vec::with_capacity(roof.pieces.len());
@@ -46,16 +56,49 @@ impl Surfaces {
             pieces.push(piece);
         }
         Ok(Self {
-            lot,
-            pieces,
+            list: pieces,
             profiles,
         })
     }
 
-    fn highest(&self, point: [f32; 2]) -> Option<f32> {
-        self.pieces
+    /// Whether a piece of storey `level` or of the one below, or any higher
+    /// one, lies over the point, eaves included.
+    pub(crate) fn over(&self, point: [f32; 2], level: i32) -> bool {
+        self.list
             .iter()
+            .any(|piece| piece.level >= level - 1 && piece.covers(point))
+    }
+
+    /// The highest roof surface at the point between the storey below `level`
+    /// and the second one above it, and at least the lot's base height. A
+    /// piece of a higher storey counts without its eaves.
+    pub(crate) fn surface(&self, point: [f32; 2], level: i32) -> f32 {
+        self.list
+            .iter()
+            .filter(|piece| (level - 1..=level + 2).contains(&piece.level))
+            .filter(|piece| level >= piece.level || piece.within_eaves(point))
             .filter_map(|piece| piece.height(point, self.profiles.as_ref()))
+            .fold(0., f32::max)
+    }
+}
+
+struct Surfaces {
+    lot: LotView,
+    roof: Pieces,
+}
+
+impl Surfaces {
+    fn read(package: &Package, id: u64, roof: &lot::Roof) -> Result<Self> {
+        let lot = LotView::read(package, id).context("missing roof lot")?;
+        let roof = Pieces::construct(package, id, &lot, roof)?;
+        Ok(Self { lot, roof })
+    }
+
+    fn highest(&self, point: [f32; 2]) -> Option<f32> {
+        let roof = &self.roof;
+        roof.list
+            .iter()
+            .filter_map(|piece| piece.height(point, roof.profiles.as_ref()))
             .filter(|value| value.is_finite())
             .max_by(f32::total_cmp)
     }
@@ -96,10 +139,11 @@ impl Surfaces {
 
     fn sample(&self, request: u32, mut random: JobRandom) -> Result<Vec<u32>> {
         let mut output = Vec::new();
-        if self.pieces.is_empty() || request == 0 {
+        let Pieces { list, profiles } = &self.roof;
+        if list.is_empty() || request == 0 {
             return Ok(output);
         }
-        let len = u32::try_from(self.pieces.len())?;
+        let len = u32::try_from(list.len())?;
         let values = usize::try_from(request)?
             .checked_mul(3)
             .context("roof sample count")?;
@@ -110,7 +154,7 @@ impl Surfaces {
         output.try_reserve_exact(values)?;
         for _ in 0..request * 2 {
             let [u, v] = [(); 2].map(|_| coordinate(&mut random));
-            let piece = &self.pieces[random.below(len) as usize];
+            let piece = &list[random.below(len) as usize];
             let Some([x, z]) = piece.sample([u, v]) else {
                 continue;
             };
@@ -119,7 +163,7 @@ impl Surfaces {
             // even out at an overhang where the slope dips below it.
             let point = LotPoint { x, z, y: 0. };
             let mut position = self.lot.world_point(point);
-            for other in &self.pieces {
+            for other in list {
                 if !other.covers([x, z]) {
                     continue;
                 }
@@ -129,7 +173,7 @@ impl Surfaces {
                     .ok()
                     .context("invalid roof story height")?;
                 position[1] = position[1].max(floor);
-                if let Some(y) = other.height([x, z], self.profiles.as_ref()) {
+                if let Some(y) = other.height([x, z], profiles.as_ref()) {
                     position[1] = position[1].max(self.lot.world_point(LotPoint { y, ..point })[1]);
                 }
             }
