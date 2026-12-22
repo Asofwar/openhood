@@ -2,10 +2,18 @@
 //! that owns Mono. The window keeps presenting while a step runs; the step
 //! itself issues the same managed and native calls, in the same order, as
 //! when the window waited for it.
+//!
+//! A window that draws nothing cannot start steps at their usual rate: eframe
+//! calls it ten times a second at most. The Mono thread then starts the next
+//! step itself, from the same loop and still one at a time.
 
 use std::{
     collections::VecDeque,
-    sync::mpsc::{self, Receiver, Sender, TryRecvError},
+    sync::{
+        atomic::{AtomicBool, AtomicI64, Ordering},
+        mpsc::{self, Receiver, Sender, TryRecvError},
+        Arc, Mutex, MutexGuard, PoisonError,
+    },
     time::Instant,
 };
 
@@ -34,6 +42,37 @@ pub(super) struct Completed {
     /// The game has left the live scene. This step may have no frame, and the
     /// window closes in order.
     pub(super) ended: bool,
+    /// The game clock of the step's frame, if the active lot delivered one.
+    pub(super) seconds: Option<f32>,
+    pub(super) scene_hidden: bool,
+    /// The speed command the step carried, or -1.
+    pub(super) command: i32,
+    /// The Mono thread has started the next step without the window.
+    pub(super) goes_on: bool,
+}
+
+/// What both ends read between two steps.
+struct Shared {
+    speeds: Mutex<SpeedKeys>,
+    /// Nobody sees the window, so it does not start the steps.
+    unseen: AtomicBool,
+    /// No step starts without the window at or after this tick.
+    limit: AtomicI64,
+}
+
+impl Shared {
+    fn speeds(&self) -> MutexGuard<'_, SpeedKeys> {
+        self.speeds.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether the Mono thread starts the next step itself. The window still
+    /// judges a last step, an ended game and a step without a frame.
+    fn goes_on(&self, done: &Completed) -> bool {
+        self.unseen.load(Ordering::Acquire)
+            && !done.ended
+            && done.seconds.is_some_and(f32::is_finite)
+            && done.ticks < self.limit.load(Ordering::Acquire)
+    }
 }
 
 /// The window's end of the handoff. At most one step is in flight.
@@ -41,15 +80,22 @@ pub(super) struct Link {
     requests: Sender<Request>,
     completed: Receiver<Result<Completed>>,
     in_flight: bool,
+    shared: Arc<Shared>,
 }
 
 /// The Mono thread's end of the handoff.
 pub(super) struct Server {
     requests: Receiver<Request>,
     completed: Sender<Result<Completed>>,
+    shared: Arc<Shared>,
 }
 
 pub(super) fn pair() -> (Link, Server) {
+    let shared = Arc::new(Shared {
+        speeds: Mutex::default(),
+        unseen: AtomicBool::new(false),
+        limit: AtomicI64::new(i64::MAX),
+    });
     let (requests, incoming) = mpsc::channel();
     let (finished, completed) = mpsc::channel();
     (
@@ -57,10 +103,12 @@ pub(super) fn pair() -> (Link, Server) {
             requests,
             completed,
             in_flight: false,
+            shared: shared.clone(),
         },
         Server {
             requests: incoming,
             completed: finished,
+            shared,
         },
     )
 }
@@ -68,6 +116,20 @@ pub(super) fn pair() -> (Link, Server) {
 impl Link {
     pub(super) fn in_flight(&self) -> bool {
         self.in_flight
+    }
+
+    pub(super) fn speeds(&self) -> MutexGuard<'_, SpeedKeys> {
+        self.shared.speeds()
+    }
+
+    /// Whether the steps go on without the window. After `false` the running
+    /// step is the last one that the window did not start, or the next one.
+    pub(super) fn set_unseen(&self, unseen: bool) {
+        self.shared.unseen.store(unseen, Ordering::Release);
+    }
+
+    pub(super) fn set_limit(&self, limit: i64) {
+        self.shared.limit.store(limit, Ordering::Release);
     }
 
     /// Never waits. A failed step is returned as an error, so a render failure
@@ -78,7 +140,7 @@ impl Link {
         }
         match self.completed.try_recv() {
             Ok(result) => {
-                self.in_flight = false;
+                self.in_flight = result.as_ref().is_ok_and(|done| done.goes_on);
                 result.map(Some)
             }
             Err(TryRecvError::Empty) => Ok(None),
@@ -130,20 +192,35 @@ impl Server {
                     let _ = done.send(());
                 }
                 Request::Step {
-                    speed,
+                    mut speed,
                     follow,
                     read_speed,
-                } => match step(driver, surface, speed, follow, read_speed, profile) {
-                    Ok(done) => {
-                        ticks = done.ticks;
-                        if self.completed.send(Ok(done)).is_err() {
-                            break;
+                } => loop {
+                    let mut done = match step(driver, surface, speed, follow, read_speed, profile) {
+                        Ok(done) => done,
+                        Err(error) => {
+                            let _ = self.completed.send(Err(anyhow::anyhow!("{error:#}")));
+                            return Err(error);
                         }
+                    };
+                    ticks = done.ticks;
+                    let goes_on = self.shared.goes_on(&done);
+                    done.goes_on = goes_on;
+                    let current = done.speed;
+                    if self.completed.send(Ok(done)).is_err() {
+                        return Ok(ticks);
                     }
-                    Err(error) => {
-                        let _ = self.completed.send(Err(anyhow::anyhow!("{error:#}")));
-                        return Err(error);
+                    if !goes_on {
+                        break;
                     }
+                    // What the window does between two steps of its own.
+                    let mut speeds = self.shared.speeds();
+                    if let Some(current) = current {
+                        speeds.kept.observe(current);
+                    }
+                    speed = speeds.next();
+                    drop(speeds);
+                    surface.lock()?.completed_seconds = None;
                 },
             }
         }
@@ -194,13 +271,19 @@ fn step(
         let micros = finished.duration_since(started).as_micros();
         (profile.frame)(u64::try_from(micros).unwrap_or(u64::MAX));
     }
-    let speed = read_speed.then(|| driver.current_speed()).transpose()?;
+    let current = read_speed.then(|| driver.current_speed()).transpose()?;
+    let ended = driver.ended()?;
+    let viewport = surface.lock()?;
     Ok(Completed {
         ticks,
         started,
         finished,
-        speed,
-        ended: driver.ended()?,
+        speed: current,
+        ended,
+        seconds: viewport.completed_seconds,
+        scene_hidden: viewport.scene_hidden,
+        command: speed,
+        goes_on: false,
     })
 }
 
@@ -525,6 +608,105 @@ mod tests {
         })?;
         assert_eq!(ticks, 50);
         Ok(())
+    }
+
+    /// Reads results until the server waits for the window again.
+    fn settle(link: &mut Link) -> Vec<Completed> {
+        let mut all = Vec::new();
+        while link.in_flight() {
+            match link.poll().unwrap() {
+                Some(done) => all.push(done),
+                None => thread::yield_now(),
+            }
+        }
+        all
+    }
+
+    fn unseen_rig<R: Send>(
+        frames: bool,
+        window: impl FnOnce(Link, &Surface) -> R + Send,
+    ) -> (R, i64, Vec<i32>) {
+        let surface = Surface::new(7, no_display);
+        let (link, server) = pair();
+        let mut driver = Timed {
+            surface: surface.clone(),
+            ticks: 0,
+            speeds: Vec::new(),
+            frames,
+        };
+        let (seen, ticks) = thread::scope(|scope| {
+            let window = scope.spawn(|| window(link, &surface));
+            let ticks = server.serve(&mut driver, &surface, None).unwrap();
+            (window.join().unwrap(), ticks)
+        });
+        (seen, ticks, driver.speeds)
+    }
+
+    #[test]
+    fn an_unseen_window_starts_one_step_and_the_rest_follow_in_order() {
+        let (seen, ticks, commands) = unseen_rig(true, |mut link, _| {
+            link.set_unseen(true);
+            link.set_limit(250);
+            // A key that still waited when the window went out of sight.
+            link.speeds().press(0);
+            link.speeds().press(2);
+            let first = link.speeds().next();
+            link.launch(first, false, false).unwrap();
+            settle(&mut link)
+        });
+        // One launch, ten steps: each has its own frame, clock and times.
+        assert_eq!(ticks, 250);
+        assert_eq!(commands, [0, 2, -1, -1, -1, -1, -1, -1, -1, -1]);
+        assert_eq!(seen.iter().map(|d| d.command).collect::<Vec<_>>(), commands);
+        for (n, done) in (1..).zip(&seen) {
+            assert_eq!((done.ticks, done.goes_on), (n * 25, n < 10));
+            assert_eq!(done.seconds, Some(done.ticks as f32));
+        }
+        assert!(seen.windows(2).all(|two| two[0].finished <= two[1].started));
+    }
+
+    #[test]
+    fn a_window_that_is_seen_again_starts_its_own_steps() {
+        let (_, _, commands) = unseen_rig(true, |mut link, _| {
+            link.set_unseen(true);
+            link.launch(1, false, false).unwrap();
+            for _ in 0..3 {
+                while link.poll().unwrap().is_none() {
+                    thread::yield_now();
+                }
+                assert!(link.in_flight());
+                assert!(link.launch(1, false, false).is_err());
+            }
+            link.set_unseen(false);
+            let rest = settle(&mut link);
+            assert!(!rest.last().unwrap().goes_on);
+            link.launch(3, false, false).unwrap();
+            assert_eq!(settle(&mut link).len(), 1);
+        });
+        assert_eq!((commands[0], commands[commands.len() - 1]), (1, 3));
+    }
+
+    #[test]
+    fn an_unseen_step_without_a_frame_is_the_last_one() {
+        let (seen, ticks, _) = unseen_rig(false, |mut link, surface| {
+            surface.lock().unwrap().completed_seconds = None;
+            link.set_unseen(true);
+            link.launch(-1, false, false).unwrap();
+            settle(&mut link)
+        });
+        assert_eq!((seen.len(), seen[0].seconds, ticks), (1, None, 25));
+    }
+
+    #[test]
+    fn a_window_that_closes_out_of_sight_ends_the_service() {
+        let (_, ticks, commands) = unseen_rig(true, |mut link, _| {
+            link.set_unseen(true);
+            link.launch(-1, false, false).unwrap();
+            while link.poll().unwrap().is_none() {
+                thread::yield_now();
+            }
+        });
+        assert_eq!(ticks, commands.len() as i64 * 25);
     }
 
     fn drain(keys: &mut SpeedKeys) -> Vec<i32> {
