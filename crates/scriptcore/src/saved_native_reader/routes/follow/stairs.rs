@@ -154,11 +154,7 @@ fn start(
             .components
             .get(&id)
             .is_some_and(|c| c.samples().is_some())
-        && (reader
-            .components
-            .get(&id)
-            .is_some_and(|c| c.forced_animation())
-            || camera::steering_visible(reader, id).unwrap_or(false)
+        && (camera::steering_visible(reader, id).unwrap_or(false)
             || camera::steering_at(reader, id, from.position).unwrap_or(false)
             || camera::steering_at(reader, id, to.position).unwrap_or(false));
     super::detach(reader, id);

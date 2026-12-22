@@ -212,6 +212,8 @@ pub(in crate::saved_native_reader) struct Timeline {
     question: Option<Ask>,
     replies: [Option<bool>; 3],
     refused: bool,
+    /// Nothing has been played since the Sim set out.
+    fresh: bool,
 }
 
 impl Timeline {
@@ -264,6 +266,7 @@ impl Timeline {
             question: None,
             replies: [None; 3],
             refused: false,
+            fresh: true,
         })
     }
 

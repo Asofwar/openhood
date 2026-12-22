@@ -76,17 +76,6 @@ impl Controller {
 }
 
 impl SavedComponents {
-    pub(in crate::saved_native_reader) fn forced_animation(&self) -> bool {
-        self.animation.as_ref().is_some_and(|t| t.forced != 0)
-    }
-
-    #[cfg(test)]
-    pub(in crate::saved_native_reader) fn force_animation(&mut self) {
-        if let Some(tracks) = &mut self.animation {
-            tracks.forced = 1;
-        }
-    }
-
     fn controller(&self) -> Option<&Controller> {
         let tracks = self.animation.as_ref()?;
         if tracks.bind_pose {
@@ -169,12 +158,10 @@ pub(crate) fn set(id: u64, hash: u32, xyz: [u8; 12], duration: f32) {
     });
 }
 
-pub(crate) fn force(id: u64, value: i32) {
-    with_components(id, |component| {
-        if let Some(t) = component.animation_mut() {
-            t.forced = value as u8;
-        }
-    });
+/// The body of a route depends on visibility alone and does not read this
+/// flag. What else the original uses it for is not established.
+pub(crate) fn force(id: u64, _value: i32) {
+    with_components(id, |_| {});
 }
 
 pub(crate) fn frame(lot: u64) -> Option<Vec<PositionV1>> {

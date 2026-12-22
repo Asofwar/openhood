@@ -314,20 +314,24 @@ pub(super) mod bridge {
 
     /// The local box the scene queries measure an object with a Model
     /// component by. A placement carries its own, which can differ from the
-    /// box of the catalog model. A Sim keeps the bounds of its catalog model.
+    /// box of the catalog model. A Sim's component never takes the model its
+    /// catalog names, so without another box it keeps the initial one.
     /// `Ok(None)` for an object that names no model and has no stored box.
     pub(in crate::saved_native_reader) fn object_bounds(
         reader: &Reader,
         object: &NativeObjectState,
     ) -> Result<Option<[[f32; 3]; 2]>, Unsupported> {
         let world = &reader.world;
-        if !object.spatial.sim && world.saved_model_bounds(object.guid).is_some() {
+        if world.saved_model_bounds(object.guid).is_some() {
             if let Ok(bounds) = super::super::map_tag::local_bounds(reader, object) {
                 return Ok(Some(bounds));
             }
         }
-        world
-            .model_bounds_source(object.guid)
+        let source = world.model_bounds_source(object.guid);
+        if object.spatial.sim && source.is_none() {
+            return Ok(Some(INITIAL_MODEL_BOUNDS));
+        }
+        source
             .or(object.visual)
             .map(|key| model_bounds(key).ok_or(Unsupported))
             .transpose()

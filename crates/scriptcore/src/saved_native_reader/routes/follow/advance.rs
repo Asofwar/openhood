@@ -784,7 +784,7 @@ pub(crate) fn advance_routes(time: u64, seconds: f32) -> bool {
     advance_with(time, seconds, &mut Event::deliver)
 }
 
-fn advance_with(
+pub(super) fn advance_with(
     time: u64,
     seconds: f32,
     send: &mut impl FnMut(Event) -> Result<(), Unsupported>,

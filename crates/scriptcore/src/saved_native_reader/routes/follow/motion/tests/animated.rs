@@ -94,6 +94,41 @@ fn hidden_motion_keeps_the_same_track_and_reprojects_only_after_it_finishes() {
     assert_eq!(sample.seconds, 0.125);
 }
 
+/// The answer needs a pose the object has, so the frame ends before it.
+#[test]
+fn a_question_within_a_long_frame_waits_for_the_next_one() {
+    let mut motion = visible(3);
+    motion.set_species(0x200);
+    let mut path = straight(3.);
+    path.rotation = [0., 1., 0., 0.];
+    path.nodes[0].flags = 8;
+    let (mut position, mut rotation) = ([0.; 3], FORWARD);
+    let mut frames = 0;
+    let mut step = |motion: &mut Motion| {
+        let mut next = motion.clone();
+        let step = next.step(&path, 1. / 3., None, position, rotation).unwrap();
+        if next.question().is_some() {
+            return Some((position, rotation));
+        }
+        assert!(!step.finished && frames < 20);
+        (position, rotation) = (step.position, step.rotation);
+        *motion = next;
+        frames += 1;
+        None
+    };
+    let (asked_at, facing) = loop {
+        if let Some(pose) = step(&mut motion) {
+            break pose;
+        }
+    };
+    // The object is at the goal already, and has not turned yet.
+    assert!((asked_at[2] - 3.).abs() < 0.05, "{asked_at:?}");
+    assert_eq!(facing, FORWARD);
+    motion.reply(Ask::Turn, true);
+    assert!(step(&mut motion).is_none());
+    assert_ne!(rotation, FORWARD);
+}
+
 impl Motion {
     pub(in crate::saved_native_reader::routes::follow) fn synthetic(flags: u32) -> Self {
         visible(flags)
