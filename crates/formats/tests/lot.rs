@@ -294,6 +294,29 @@ fn lot_key_table_uses_stored_ordinals() {
     assert!(lot::parse_key_table(&bytes[..42]).is_err());
 }
 
+/// The older tables of one installed world lack the service byte.
+#[test]
+fn older_lot_key_table_is_read_but_not_offered_for_edits() {
+    let mut bytes = vec![2, 0];
+    words(&mut bytes, &[1, 100, 3]);
+    bytes.extend(71u64.to_le_bytes());
+    bytes.extend(7u16.to_le_bytes());
+    words(&mut bytes, &[0]);
+    let older = bytes.clone();
+    let keys = lot::parse_key_table(&older).unwrap();
+    assert_eq!(keys.keys[&7].instance, 71);
+    assert_eq!(keys.tail, [0; 4]);
+    assert!(lot::parse_editable_key_table(&older).is_err());
+    bytes[0] = 3;
+    bytes.insert(2, 0);
+    assert_eq!(
+        lot::parse_editable_key_table(&bytes).unwrap().keys,
+        keys.keys
+    );
+    bytes[0] = 4;
+    assert!(lot::parse_key_table(&bytes).is_err());
+}
+
 #[test]
 fn terrain_mask_checks_partial_blocks_at_the_texture_edges() {
     let mut bytes = Vec::new();
@@ -538,6 +561,73 @@ fn lot_object_container_checks_record_region_and_reads_component_versions() {
     saved[48..52].fill(0);
     saved[44..48].copy_from_slice(&trailer_offset.to_le_bytes());
     assert!(lot::parse_placements(&saved).is_err());
+}
+
+/// An empty container with the table a lot of an installed world can bring.
+fn container_with_natives(group: u32, natives: &[u8]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    words(&mut bytes, &[20, 1, types::OBJK, 0, 1, types::VPXY, 0]);
+    words(&mut bytes, &[0; 4]);
+    let length = u32::try_from(natives.len()).unwrap();
+    words(&mut bytes, &[68, length, group, 4, 0, u32::MAX]);
+    bytes.extend(natives);
+    bytes
+}
+
+fn two_natives() -> Vec<u8> {
+    let mut bytes = b"NOBJ".to_vec();
+    words(&mut bytes, &[0x101, 2, 28, 0, 44, 44]);
+    words(&mut bytes, &[0x2860_b6d5, 0, 0x0535_970a, 3]);
+    bytes.extend([1, 2, 3, 4, 5]);
+    bytes
+}
+
+#[test]
+fn lot_object_container_keeps_its_own_native_table_and_group_record() {
+    let bytes = container_with_natives(u32::MAX, &two_natives());
+    let lot = lot::parse_placements(&bytes).unwrap();
+    assert_eq!(lot.group_record, None);
+    let natives = lot.native_payloads().unwrap().unwrap();
+    let bodies: Vec<_> = natives
+        .iter()
+        .map(|(at, row)| (at, row.type_id, row.bytes))
+        .collect();
+    assert_eq!(
+        bodies,
+        [
+            (0, 0x2860_b6d5, &[1u8, 2, 3][..]),
+            (1, 0x0535_970a, &[4, 5][..]),
+        ]
+    );
+
+    let bytes = container_with_natives(0, &two_natives());
+    let lot = lot::parse_placements(&bytes).unwrap();
+    assert_eq!(lot.group_record, Some(0));
+
+    let mut saved = container_with_natives(7, &[]);
+    saved[44..48].fill(0);
+    let lot = lot::parse_placements(&saved).unwrap();
+    assert_eq!(lot.group_record, Some(7));
+    assert!(lot.native_payloads().unwrap().is_none());
+}
+
+#[test]
+fn lot_object_container_rejects_a_damaged_native_table() {
+    let natives = two_natives();
+    let mut other_tag = natives.clone();
+    other_tag[0] = b'X';
+    assert!(lot::parse_placements(&container_with_natives(0, &other_tag)).is_err());
+    assert!(lot::parse_placements(&container_with_natives(0, &natives[..27])).is_err());
+
+    let mut gap = container_with_natives(0, &natives);
+    gap[44] -= 1;
+    assert!(lot::parse_placements(&gap).is_err());
+
+    let mut outside = natives;
+    outside[40] = 6;
+    let bytes = container_with_natives(0, &outside);
+    let lot = lot::parse_placements(&bytes).unwrap();
+    assert!(lot.native_payloads().is_err());
 }
 
 #[test]

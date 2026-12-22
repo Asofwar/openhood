@@ -601,6 +601,10 @@ mod tests {
         key_group: u32,
         components: &[(u32, u16, &[u8])],
     ) -> Result<Package> {
+        package_of(&placement_bytes(class, guids, components), key_group)
+    }
+
+    fn package_of(placements: &[u8], key_group: u32) -> Result<Package> {
         let mut writer = PackageWriter::new();
         let mut list = [2u32.to_le_bytes(), 1u32.to_le_bytes()].concat();
         list.extend(GROUP.to_le_bytes());
@@ -612,7 +616,7 @@ mod tests {
                 group: 0,
                 instance: GROUP,
             },
-            &placement_bytes(class, guids, components),
+            placements,
             false,
         )?;
         let mut keys = vec![3, 0, 0];
@@ -998,6 +1002,40 @@ mod tests {
                 ),
                 expected
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_a_saved_container_with_its_own_native_objects() -> Result<()> {
+        let graph_bytes = graph_bytes();
+        let graph = save_objects::parse(&graph_bytes)?;
+        for count in [0_u32, 1] {
+            let mut objn = placement_bytes(CLASS, &[OBJECT], &[]);
+            let start = objn.len() as u32;
+            objn.extend(b"NOBJ");
+            let bodies = 28 + 8 * count;
+            for word in [0x101, count, 28, 0, bodies, bodies] {
+                put_word(&mut objn, word);
+            }
+            for _ in 0..count {
+                put_word(&mut objn, 0x2860_b6d5);
+                put_word(&mut objn, 0);
+                objn.push(1);
+            }
+            let length = objn.len() as u32 - start;
+            for (at, word) in [(44, start), (48, length), (52, u32::MAX)] {
+                objn[at..at + 4].copy_from_slice(&word.to_le_bytes());
+            }
+            let result = parse(&package_of(&objn, LOT_KEYS_GROUP)?, &graph);
+            if count == 0 {
+                assert_eq!(result?.objects.len(), 1);
+            } else {
+                assert_eq!(
+                    result.unwrap_err().to_string(),
+                    "saved placements have their own native objects"
+                );
+            }
         }
         Ok(())
     }
