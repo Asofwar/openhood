@@ -609,6 +609,8 @@ pub(super) fn summarize(reader: &Reader) {
 pub(super) mod direct_test;
 
 #[cfg(test)]
+pub(crate) mod replay;
+#[cfg(test)]
 pub(crate) mod speed;
 
 #[cfg(test)]

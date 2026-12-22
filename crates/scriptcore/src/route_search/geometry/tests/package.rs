@@ -1,10 +1,64 @@
 //! Optional validation against a local world package. No game data is retained.
 
 use super::{at, point_class, CellWorld, LotPortals, PlanParams, PortalCheckCache, PortalGoal};
-use crate::route_search::geometry::Node;
+use crate::route_search::geometry::{Level, LotGeometry, Node};
 use crate::route_search::planner::point_check;
 use oh_dbpf::Package;
 use oh_formats::types;
+
+/// Shapes of one outline whose saved cells do not cover that outline. A tree
+/// with a wrong origin moves the cells of every shape by the same distance.
+fn misplaced_shapes(lot: &LotGeometry, level: &Level) -> usize {
+    let mut cells = vec![[f32::MAX, f32::MAX, f32::MIN, f32::MIN]; level.entries.len()];
+    let mut pending = vec![(0usize, lot.root_square())];
+    while let Some((index, square)) = pending.pop() {
+        match &level.nodes[index] {
+            Node::Branch(children) => pending.extend(
+                (0..4)
+                    .filter(|&q| children[q] != 0)
+                    .map(|q| (children[q] as usize, square.child(q))),
+            ),
+            Node::Leaf { range, .. } => {
+                let size = square.size / 8.0;
+                let [left, bottom] = [square.x, square.z].map(|v| v - square.size * 0.5);
+                for entry in &level.masks[range.clone()] {
+                    let covered = &mut cells[entry.level_index as usize];
+                    for bit in (0..64).filter(|bit| entry.mask >> bit & 1 != 0) {
+                        let x = left + (bit % 8) as f32 * size;
+                        let z = bottom + (bit / 8) as f32 * size;
+                        covered[0] = covered[0].min(x);
+                        covered[1] = covered[1].min(z);
+                        covered[2] = covered[2].max(x + size);
+                        covered[3] = covered[3].max(z + size);
+                    }
+                }
+            }
+        }
+    }
+    let [left, bottom, right, top] = lot.placement.local_bounds();
+    let mut misplaced = 0;
+    for (entry, covered) in level.entries.iter().zip(cells) {
+        let Some(shape) = lot.register.shape(entry.geometry_id) else {
+            continue;
+        };
+        let mut groups = shape.groups.iter().filter(|g| !g.contours.is_empty());
+        let (Some(group), None) = (groups.next(), groups.next()) else {
+            continue;
+        };
+        let [x0, z0, x1, z1] = group.bounds;
+        if covered[0] > covered[2] || x0 < left || z0 < bottom || x1 > right || z1 > top {
+            continue;
+        }
+        // The cells may miss the tip of a corner, never a whole cell.
+        let slack = 0.125;
+        let covers = covered[0] <= x0 + slack
+            && covered[1] <= z0 + slack
+            && covered[2] >= x1 - slack
+            && covered[3] >= z1 - slack;
+        misplaced += usize::from(!covers);
+    }
+    misplaced
+}
 
 #[test]
 #[ignore = "requires OPENHOOD_TEST_ROUTE_WORLD pointing to a world with saved routing spaces"]
@@ -12,6 +66,7 @@ fn classifies_points_on_every_lot_floor() {
     let path = std::env::var_os("OPENHOOD_TEST_ROUTE_WORLD").expect("world package");
     let package = Package::open(std::path::PathBuf::from(path)).unwrap();
     let mut totals = [0usize; 7];
+    let mut misplaced = 0;
     let cache = PortalCheckCache::default();
     let mut planned = PortalCheckCache::new(Some(PlanParams {
         path_type: 0x104,
@@ -69,6 +124,7 @@ fn classifies_points_on_every_lot_floor() {
             if level.nodes.is_empty() {
                 continue;
             }
+            misplaced += misplaced_shapes(lot, level);
             // Leaves of the ground floor reach every side of the lot; a root
             // square of the wrong size would scale them into a corner.
             let mut reach = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
@@ -98,10 +154,7 @@ fn classifies_points_on_every_lot_floor() {
                 }
             }
             if level.floor == 0 {
-                // The saved trees leave the outer half metre of padding to
-                // the floor default.
-                let [left, bottom, right, top] = lot.placement.local_bounds();
-                let inner = [left + 0.5, bottom + 0.5, right - 0.5, top - 0.5];
+                let inner = lot.placement.local_bounds();
                 assert!(
                     reach[0] <= inner[0]
                         && reach[1] <= inner[1]
@@ -116,6 +169,7 @@ fn classifies_points_on_every_lot_floor() {
     eprintln!(
         "Lots {lots}, floors {floors}, groups {groups}, probes {probes}, leaf centers {leaves}, endpoints {endpoints}, floods {floods}"
     );
+    assert_eq!(misplaced, 0, "shapes away from their saved cells");
     assert!(lots > 0 && floors > 0 && leaves > 0);
     assert!(endpoints > 0 && floods > 0);
 }

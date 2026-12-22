@@ -390,6 +390,7 @@ impl ComponentWorld for LotPortalWorld<'_> {
 
     /// `OPENHOOD_ROUTE_TRACE` lists the first portals that closed an edge
     /// without a locked state: crossed against one-way, or a closed end.
+    /// The goal filter and each plan have their own list.
     #[cfg(native_stubs)]
     fn trace_closed(&self, portal: &PortalObject, cause: &'static str, point: Option<NodePoint>) {
         use std::fmt::Write;
@@ -398,11 +399,9 @@ impl ComponentWorld for LotPortalWorld<'_> {
             return;
         };
         let mut trace = trace.borrow_mut();
-        if trace.matches(" portal_closed=").count() >= LIMIT {
-            return;
-        }
         let entry = format!(" portal_closed=owner:{:016X},cause:{cause}", portal.owner);
-        if trace.contains(&entry) {
+        let listed = current_plan(&trace);
+        if listed.matches(" portal_closed=").count() >= LIMIT || listed.contains(&entry) {
             return;
         }
         let _ = write!(trace, "{entry},lot:{:016X}", self.lot.connectivity.lot_id);
@@ -482,7 +481,47 @@ fn local(p: NodePoint) -> LotPoint {
     }
 }
 
+/// The fields of the plan in progress, or those of the goal filter before it.
+#[cfg(native_stubs)]
+fn current_plan(trace: &str) -> &str {
+    &trace[trace.rfind(" plan_start=").unwrap_or(0)..]
+}
+
 impl WalkWorld for LotPortalWorld<'_> {
+    /// `OPENHOOD_ROUTE_TRACE` names the step that ended each of the first
+    /// attempts of a plan on a lot.
+    #[cfg(native_stubs)]
+    fn trace_failed(
+        &self,
+        step: crate::route_search::planner::portal_walk::FailedStep,
+        from: NodePoint,
+        to: NodePoint,
+        areas: [u16; 2],
+    ) {
+        use std::fmt::Write;
+        const LIMIT: usize = 4;
+        let Some(trace) = &self.world.plan_trace else {
+            return;
+        };
+        let mut trace = trace.borrow_mut();
+        if current_plan(&trace).matches(" plan_failed=").count() >= LIMIT {
+            return;
+        }
+        let _ = write!(
+            trace,
+            " plan_failed=step:{step},lot:{:016X},from:{},{},{},to:{},{},{},areas:{},{}",
+            self.id(),
+            from.x,
+            from.z,
+            from.level,
+            to.x,
+            to.z,
+            to.level,
+            areas[0],
+            areas[1],
+        );
+    }
+
     fn bounds(&self) -> Result<Bounds, Unsupported> {
         let view = self.view()?;
         Ok(Bounds {

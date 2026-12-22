@@ -61,6 +61,10 @@ fn mount() -> Result<SavedNativeReader> {
     routing.extents = Some([0., 0., 16., 16.]);
     let mut location = Fixture::on_floor(0).bytes();
     location[20..28].copy_from_slice(&ID.to_le_bytes());
+    // A 6 by 4 m lot: its bounds are half a metre outside.
+    for (at, bound) in [-0.5_f32, -0.5, 6.5, 4.5].into_iter().enumerate() {
+        location[223 + at * 4..227 + at * 4].copy_from_slice(&bound.to_le_bytes());
+    }
     routing
         .lots
         .push(oh_formats::lot_routing::parse(&location)?.placement());

@@ -26,8 +26,37 @@ pub(crate) struct Bounds {
     pub(crate) margin: f32,
 }
 
+/// The step that ended an attempt to cross one lot. Diagnostics only.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum FailedStep {
+    /// The cells of the only area.
+    Area,
+    /// The start or goal area has no connected portals.
+    Isolated,
+    /// The chain of portals between the areas.
+    Portals,
+    /// The cells up to the portal entered by this crossing.
+    Leg { crossing: usize, owner: u64 },
+    /// The cells from the last portal to the goals.
+    Goal,
+}
+
+impl std::fmt::Display for FailedStep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Area => f.write_str("area"),
+            Self::Isolated => f.write_str("isolated"),
+            Self::Portals => f.write_str("portals"),
+            Self::Leg { crossing, owner } => write!(f, "leg:{crossing}:{owner:016X}"),
+            Self::Goal => f.write_str("goal"),
+        }
+    }
+}
+
 /// Geometry operations in the local coordinates of one lot.
 pub(crate) trait WalkWorld: ComponentWorld + ConnectivityWorld {
+    /// Diagnostics: an attempt between two local points ended at `step`.
+    fn trace_failed(&self, _: FailedStep, _from: NodePoint, _to: NodePoint, _areas: [u16; 2]) {}
     fn bounds(&self) -> Result<Bounds, Unsupported>;
     fn cost_key(&self) -> u64;
     fn wet(&self, point: NodePoint) -> Result<bool, Unsupported>;
@@ -330,6 +359,7 @@ fn follow<W: WalkWorld>(
     lot: &LotConnectivity,
     cache: &mut PortalCheckCache,
     mut query: Query<'_>,
+    areas: [u16; 2],
     steps: &[u32],
     mut route: Route,
 ) -> Result<WalkResult, Unsupported> {
@@ -344,10 +374,15 @@ fn follow<W: WalkWorld>(
         return Err(Unsupported);
     }
     let mut exit = None;
-    for crossing in steps.chunks_exact(2) {
+    for (index, crossing) in steps.chunks_exact(2).enumerate() {
         let (entry, end) = door(crossing[0], false)?;
         let part = components::leg(world, lot, cache, query.start, end)?;
         if part.status != 0 {
+            let step = FailedStep::Leg {
+                crossing: index,
+                owner: entry.owner,
+            };
+            world.trace_failed(step, query.start, end, areas);
             return Ok(WalkResult::failed(part.status, true));
         }
         route.append(world, cache, part, exit, Some(entry))?;
@@ -358,6 +393,7 @@ fn follow<W: WalkWorld>(
     query.any_area = steps.is_empty() || route.obstacles.is_some();
     let part = components::search(world, lot, cache, query)?;
     if part.status != 0 {
+        world.trace_failed(FailedStep::Goal, query.start, query.focus, areas);
         return Ok(WalkResult::failed(part.status, true));
     }
     let goal = part.index;
@@ -441,17 +477,20 @@ fn attempt<W: WalkWorld>(
             return route.finish(world, lot, &cache, direct.index, false);
         }
         if components_of(lot, from).len() < 2 {
+            world.trace_failed(FailedStep::Area, start, focus, [from, to]);
             return Ok(WalkResult::failed(direct.status, false));
         }
     }
     let required = open && !collect;
     if required && (components_of(lot, from).is_empty() || components_of(lot, to).is_empty()) {
+        world.trace_failed(FailedStep::Isolated, start, focus, [from, to]);
         return Ok(WalkResult::failed(5, false));
     }
     let Some(steps) = transitions(world, lot, &mut cache, query, [from, to], required)? else {
+        world.trace_failed(FailedStep::Portals, start, focus, [from, to]);
         return Ok(WalkResult::failed(5, true));
     };
-    follow(world, lot, &mut cache, query, &steps, route)
+    follow(world, lot, &mut cache, query, [from, to], &steps, route)
 }
 
 /// Retry an unreachable focus with the first goal of each remaining area.

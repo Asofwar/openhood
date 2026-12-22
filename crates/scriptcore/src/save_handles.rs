@@ -3560,6 +3560,111 @@ mod tests {
         Ok(())
     }
 
+    /// Repeats the plans listed in `OPENHOOD_REPLAY`, a line each of
+    /// `line status path_status x z level x z level goals flags mode`.
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_REPLAY"]
+    fn replays_traced_plans() -> Result<()> {
+        use crate::{
+            route_search::planner::job::PlanPoint,
+            saved_native_reader::route_replay::{replay, TracedPlan},
+        };
+        let _mount = mount_p01()?;
+        let list = std::fs::read_to_string(std::env::var("OPENHOOD_REPLAY")?)?;
+        let rows: Vec<Vec<&str>> = list.lines().map(|l| l.split(' ').collect()).collect();
+        let plans = rows
+            .iter()
+            .map(|r| {
+                let point = |i: usize| -> Result<PlanPoint> {
+                    Ok(PlanPoint {
+                        x: r[i].parse()?,
+                        z: r[i + 1].parse()?,
+                        level: r[i + 2].parse()?,
+                    })
+                };
+                Ok(TracedPlan {
+                    start: point(3)?,
+                    goal: point(6)?,
+                    flags: u32::from_str_radix(r[10], 16)?,
+                    mode: r[11].parse()?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        replay(&plans, |index, done| {
+            let row = &rows[index];
+            println!(
+                "REPLAY {} live={}/{} now={:?} lots={:X?} nodes={} trace={}",
+                row[0],
+                row[1],
+                row[2],
+                done.status,
+                done.lots,
+                done.nodes.len(),
+                done.trace
+            );
+            if std::env::var_os("OPENHOOD_REPLAY_NODES").is_some() {
+                for node in done.nodes {
+                    println!("  NODE {node:X?}");
+                }
+            }
+        });
+        Ok(())
+    }
+
+    /// The live run answered 16 to these plans between the ground beside
+    /// the played Sim's house and its first floor.
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE"]
+    fn the_played_sim_walks_in_and_out_of_her_house() -> Result<()> {
+        use crate::{
+            route_search::planner::job::PlanPoint,
+            saved_native_reader::route_replay::{replay, TracedPlan},
+        };
+        let _mount = mount_p01()?;
+        let at = |x, z, level| PlanPoint { x, z, level };
+        let room = at(968.6701, 1720.2648, 1);
+        let plans: Vec<_> = [at(967.2051, 1689.749, 0), at(1006.2414, 1689.765, 0)]
+            .into_iter()
+            .flat_map(|yard| [(yard, room), (room, yard)])
+            .map(|(start, goal)| TracedPlan {
+                start,
+                goal,
+                flags: 0x0100_8000,
+                mode: 3,
+            })
+            .collect();
+        let mut failed = Vec::new();
+        replay(&plans, |index, done| {
+            let climbs = done.nodes.windows(2).any(|n| n[0].1 != n[1].1);
+            if done.status != Ok(0) || !climbs {
+                failed.push((index, done.status, done.trace));
+            }
+        });
+        assert!(failed.is_empty(), "{failed:#?}");
+        Ok(())
+    }
+
+    /// Mounts the save in `OPENHOOD_BOOT_SAVE` with its routing grid.
+    fn mount_p01() -> Result<(impl Sized, impl Sized)> {
+        extern "system" fn no_xml(_: *const u8, _: usize) -> *mut std::ffi::c_void {
+            std::ptr::null_mut()
+        }
+        assert_eq!(crate::resources::oh_xml_enable(Some(no_xml)), 1);
+        let path = std::env::var_os("OPENHOOD_BOOT_SAVE").context("missing save slot")?;
+        let slot = IndexedSaveSlot::open(std::path::Path::new(&path))?;
+        let bytes = slot.active_world_objects()?;
+        let graph = save_objects::parse(&bytes)?;
+        let saved = saved_world_objects::parse(slot.active_world(), &graph)?;
+        let identity = crate::world_name::for_save(&slot).ok();
+        let mount =
+            save_resource_scope::mount_saved_world(slot.active_world_package(), identity, None)?;
+        let staged = stage_native_world(saved, &slot, &graph)?;
+        staged
+            .reader
+            .initialize_grid(slot.active_world(), identity)?;
+        Ok((staged, mount))
+    }
+
     /// Two Sims of the save stood beside these flights for 48 game hours:
     /// without slots a flight has no lanes and its script reports it as full.
     #[test]

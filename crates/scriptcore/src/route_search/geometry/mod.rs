@@ -32,6 +32,10 @@ pub(crate) use shape::ShapeInfo;
 #[cfg(native_stubs)]
 pub(crate) use updates::{apply_unknown, apply_updates};
 
+/// Padding around the saved bounds: the side of the smallest saved leaf,
+/// eight cells of 0.125 m.
+const MARGIN: f32 = 1.0;
+
 #[derive(Clone, Debug)]
 pub(crate) struct LotGeometry {
     pub(crate) placement: LotPlacement,
@@ -180,6 +184,19 @@ struct Sample<'a> {
     clearance: Option<Square>,
 }
 
+/// The padded rectangle of a lot and the side of its root square.
+fn extent([left, bottom, right, top]: [f32; 4]) -> Option<([[f32; 2]; 2], f32)> {
+    let min = [(left - MARGIN).floor(), (bottom - MARGIN).floor()];
+    let max = [(right + MARGIN).ceil(), (top + MARGIN).ceil()];
+    let width = max[0] - min[0];
+    let height = max[1] - min[1];
+    if !(width > 0.0 && height > 0.0) {
+        return None;
+    }
+    let side = (width.max(height) as u32).checked_next_power_of_two()? as f32;
+    Some(([min, max], side))
+}
+
 impl LotGeometry {
     pub(crate) fn read(bytes: &[u8]) -> Option<Self> {
         let lot = lot_routing::parse(bytes).ok()?;
@@ -192,19 +209,7 @@ impl LotGeometry {
             }
             levels.push(Arc::new(Level::read(level)?));
         }
-        let [left, bottom, right, top] = placement.local_bounds();
-        let min = [(left - 0.125).floor(), (bottom - 0.125).floor()];
-        let max = [(right + 0.125).ceil(), (top + 0.125).ceil()];
-        let width = max[0] - min[0];
-        let height = max[1] - min[1];
-        if !(width > 0.0 && height > 0.0) {
-            return None;
-        }
-        // The root square is the smallest power of two strictly greater than
-        // the extent: an extent of exactly 32 m gets a 64 m root.
-        let side = (width.max(height) as u32)
-            .checked_add(1)?
-            .checked_next_power_of_two()? as f32;
+        let ([min, max], side) = extent(placement.local_bounds())?;
         Some(Self {
             placement,
             register: Arc::new(register),
