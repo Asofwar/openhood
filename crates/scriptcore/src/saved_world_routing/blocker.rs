@@ -70,12 +70,11 @@ impl SavedWorldRouting {
         }
         for (owner, settled) in self.settled.iter() {
             if settled.lot == lot.id()
-                && settled.on_floor(floor)
                 && !ignored.contains(owner)
                 && !self.owner_removed(*owner)
                 && !settled
-                    .shape()
-                    .is_some_and(|s| misses_cached_shape(segment, s))
+                    .shapes_on(floor)
+                    .all(|shape| misses_cached_shape(segment, shape))
             {
                 return false;
             }

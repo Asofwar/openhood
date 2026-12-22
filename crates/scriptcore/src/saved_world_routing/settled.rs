@@ -31,12 +31,16 @@ pub(crate) struct Settled {
 
 #[cfg(test)]
 impl Settled {
+    /// The first shape.
+    #[cfg(test)]
     pub(crate) fn shape(&self) -> Option<&ObjectShape> {
         self.geometry.shape(1)
     }
 
-    pub(super) fn on_floor(&self, floor: i32) -> bool {
-        self.entries.iter().any(|&(on, _)| on == floor)
+    /// The shapes in the table of this floor, once for each of their groups.
+    pub(super) fn shapes_on(&self, floor: i32) -> impl Iterator<Item = &ObjectShape> {
+        let entries = self.entries.iter().filter(move |&&(on, _)| on == floor);
+        entries.filter_map(|(_, entry)| self.geometry.shape(entry.geometry_id))
     }
 }
 

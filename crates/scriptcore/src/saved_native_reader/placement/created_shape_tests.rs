@@ -295,6 +295,35 @@ fn an_object_over_several_floors_has_a_shape_on_each() {
     });
 }
 
+/// Each floor is closed by the shape for that floor, not by the first one.
+#[test]
+fn a_line_on_an_upper_floor_meets_the_shape_of_that_floor() {
+    with_floor(|_| {
+        {
+            let mut readers = READERS.lock().unwrap();
+            let routing = readers.active.as_mut().unwrap().routing.as_mut().unwrap();
+            routing.add_floor(LOT, 1);
+        }
+        // The upper area is two metres further along X.
+        let mut upper = area(6, 1);
+        for [x, _] in &mut upper.points {
+            *x += 2.;
+        }
+        upper.bounds = [1.7, -0.3, 2.3, 0.3];
+        let object = created(vec![area(6, 0), upper]);
+        set_object_position(object, HERE);
+        let [x, _, z] = HERE;
+        let clear = |x: f32, floor: i32| {
+            let readers = READERS.lock().unwrap();
+            let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+            routing.blocker_clear([[x, z - 1.], [x, z + 1.]], floor, [0; 2])
+        };
+        assert_eq!([0, 1].map(|floor| clear(x, floor)), [false, true]);
+        assert_eq!([0, 1].map(|floor| clear(x + 2., floor)), [true, false]);
+        assert_eq!([0, 1].map(|floor| clear(x + 4., floor)), [true, true]);
+    });
+}
+
 /// The original marks what ends low enough above the floor of its level.
 #[test]
 fn the_options_tell_how_high_above_the_floor_the_object_ends() {
