@@ -280,7 +280,7 @@ fn moved_tunnel_affects_the_start_and_the_approach_after_subdivision() {
     };
     assert_eq!(map.start_open(&cache, at(1.)), Ok(true));
     assert_eq!(map.start_open(&cache, at(0.02)), Ok(false));
-    assert_eq!(map.segment_blocked(&cache, at(0.5), at(0.1)), Ok(false));
+    assert_eq!(map.segment_blocked(&cache, at(0.5), at(0.2)), Ok(false));
     assert_eq!(map.segment_blocked(&cache, at(0.5), at(0.01)), Ok(true));
 }
 

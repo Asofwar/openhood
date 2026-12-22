@@ -32,9 +32,9 @@ pub(crate) use shape::ShapeInfo;
 #[cfg(native_stubs)]
 pub(crate) use updates::{apply_unknown, apply_updates};
 
-/// Padding around the saved bounds: the side of the smallest saved leaf,
-/// eight cells of 0.125 m.
-const MARGIN: f32 = 1.0;
+/// Side of the smallest leaf, eight cells of 0.125 m. The saved bounds are
+/// padded by the same distance.
+const LEAF: f32 = 1.0;
 
 #[derive(Clone, Debug)]
 pub(crate) struct LotGeometry {
@@ -186,8 +186,8 @@ struct Sample<'a> {
 
 /// The padded rectangle of a lot and the side of its root square.
 fn extent([left, bottom, right, top]: [f32; 4]) -> Option<([[f32; 2]; 2], f32)> {
-    let min = [(left - MARGIN).floor(), (bottom - MARGIN).floor()];
-    let max = [(right + MARGIN).ceil(), (top + MARGIN).ceil()];
+    let min = [(left - LEAF).floor(), (bottom - LEAF).floor()];
+    let max = [(right + LEAF).ceil(), (top + LEAF).ceil()];
     let width = max[0] - min[0];
     let height = max[1] - min[1];
     if !(width > 0.0 && height > 0.0) {
