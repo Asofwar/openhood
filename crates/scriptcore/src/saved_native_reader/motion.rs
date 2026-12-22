@@ -89,6 +89,12 @@ pub(super) fn reindex_moved(
 /// where it is, unless the vehicle has `joined` another manager.
 #[cfg(native_stubs)]
 fn pose_changed(reader: &mut Reader, guid: u64, before: Option<NativeWorldPose>, joined: bool) {
+    move_shapes(reader, guid, before, joined);
+    super::routes::door_portals::follow(reader, guid, false);
+}
+
+#[cfg(native_stubs)]
+fn move_shapes(reader: &mut Reader, guid: u64, before: Option<NativeWorldPose>, joined: bool) {
     reader.touch(guid);
     let left = !joined && is_loose_vehicle(reader, guid);
     if builds_shape(reader, guid) {
@@ -382,6 +388,7 @@ pub(super) fn place_shapes(reader: &mut Reader, guid: u64, anywhere: bool) {
 #[cfg(native_stubs)]
 fn build_anew(reader: &mut Reader, guid: u64, lot: Option<u64>, level: Option<i32>) {
     let after = reader.world.transform_pose(guid);
+    let door = super::routes::door_portals::owns(reader, guid);
     let built = match (after, lot, level) {
         (None, ..) => Err("no_pose"),
         (_, None | Some(0), _) => Err("no_lot"),
@@ -395,8 +402,8 @@ fn build_anew(reader: &mut Reader, guid: u64, lot: Option<u64>, level: Option<i3
         return;
     };
     let registered = built.and_then(|((lot, level), shapes)| {
-        // Its portals would stay behind.
-        if routing.leaves_transition(guid, lot, level) {
+        // Its portals would stay behind, except those of a door.
+        if !door && routing.leaves_transition(guid, lot, level) {
             return Err("transition");
         }
         routing.register_created(guid, (lot, level), shapes)

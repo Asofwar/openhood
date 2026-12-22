@@ -3748,6 +3748,49 @@ mod tests {
         Ok(())
     }
 
+    /// The passages that the engine gives a door follow from its slots alone.
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+    fn every_saved_door_gets_exactly_its_saved_passages() -> Result<()> {
+        let _mount = mount_p01()?;
+        let compared = crate::saved_native_reader::route_replay::compare_saved_doors();
+        let (doors, passages, differing) = compared;
+        println!(
+            "{doors} doors, {passages} passages, {} differ",
+            differing.len()
+        );
+        for line in &differing {
+            println!("{line}");
+        }
+        assert!(doors > 100);
+        assert!(differing.is_empty());
+        Ok(())
+    }
+
+    /// Every twentieth door of the save is sold and replaced by a new one.
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+    fn a_new_door_opens_the_way_that_a_sold_one_closed() -> Result<()> {
+        let _mount = mount_p01()?;
+        let plans = crate::saved_native_reader::route_replay::replace_doors(20);
+        let count = |test: &dyn Fn(usize) -> bool| (0..plans.len()).filter(|&i| test(i)).count();
+        let through = [0, 1, 2].map(|n| count(&|i| plans[i].through[n]));
+        let found = [0, 1, 2].map(|n| count(&|i| plans[i].found[n]));
+        // Rooms that this door alone leads into.
+        let closed = count(&|i| plans[i].found[0] && !plans[i].found[1]);
+        let reopened = count(&|i| plans[i].found[0] && !plans[i].found[1] && plans[i].found[2]);
+        println!(
+            "{} doors; saved, sold, new: through {through:?}, found {found:?}",
+            plans.len()
+        );
+        println!("{closed} rooms closed without the door, {reopened} open again");
+        assert!(closed > 0);
+        assert_eq!(closed, reopened);
+        assert_eq!(through[1], 0);
+        assert_eq!(through[0], through[2]);
+        Ok(())
+    }
+
     /// Repeats the plans listed in `OPENHOOD_REPLAY`, a line each of
     /// `line status path_status x z level x z level goals flags mode`.
     #[test]

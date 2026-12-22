@@ -17,6 +17,8 @@ use std::sync::Arc;
 mod basement;
 #[path = "created_shape_tests.rs"]
 mod created_shapes;
+#[path = "door_tests.rs"]
+mod doors;
 #[path = "lane_tests.rs"]
 mod lanes;
 #[path = "option_tests.rs"]

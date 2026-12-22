@@ -355,7 +355,7 @@ pub(crate) mod tests {
             settled: Default::default(),
             footings: Default::default(),
             removed_owners: Default::default(),
-            unread_stairs: Default::default(),
+            refused: Default::default(),
             waiting: Default::default(),
             outlines: Default::default(),
             base_outlines: Default::default(),

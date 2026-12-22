@@ -128,8 +128,9 @@ pub(crate) struct SavedWorldRouting {
     pub(crate) portal_locks: HashMap<u64, bool>,
     shape_spaces: HashMap<u64, LotShapeSpaces>,
     stairs: HashMap<(u64, u64), oh_formats::lot::ModularStairPlacement>,
-    /// Saved flights whose missing record was named in the log.
-    pub(crate) unread_stairs: HashSet<u64>,
+    /// What was refused to an owner without ending the session. Each is
+    /// named in the log once.
+    refused: HashSet<(&'static str, u64)>,
     /// Owners whose footprint flags differ from those their saved shapes were built from.
     stale_shapes: Tracked<HashSet<u64>>,
     /// Stale owners known to have left the place of their shapes.
@@ -715,7 +716,13 @@ impl SavedWorldRouting {
             || self.has_transition(owner)
     }
 
-    /// The owner has portals or a stair, whose teardown is not reconstructed.
+    /// The owner is a modular flight, whose teardown is not reconstructed.
+    #[cfg(native_stubs)]
+    pub(super) fn has_stair(&self, owner: u64) -> bool {
+        self.stairs.keys().any(|&(_, stair)| stair == owner)
+    }
+
+    /// The owner has portals or a stair.
     pub(super) fn has_transition(&self, owner: u64) -> bool {
         self.portals
             .values()
@@ -826,6 +833,26 @@ impl SavedWorldRouting {
         }
     }
 
+    /// Name a refusal that leaves the session running, once for each owner.
+    pub(crate) fn refuse_once(&mut self, call: &'static str, owner: u64, reason: &str) {
+        if self.refused.insert((call, owner)) {
+            eprintln!("{call}: {reason}, object {owner:016X}");
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn refused(&self) -> &HashSet<(&'static str, u64)> {
+        &self.refused
+    }
+
+    /// Lots and owners of all passages.
+    #[cfg(test)]
+    pub(crate) fn portal_owners(&self) -> std::collections::BTreeSet<(u64, u64)> {
+        let lots = self.portals.iter();
+        lots.flat_map(|(&lot, list)| list.iter().map(move |p| (lot, p.owner)))
+            .collect()
+    }
+
     #[cfg(test)]
     pub(crate) fn flight_owners(&self, lot: u64) -> std::collections::BTreeSet<u64> {
         let owners = self.stairs.keys().filter(|key| key.0 == lot);
@@ -878,6 +905,14 @@ impl SavedWorldRouting {
             .into_iter()
             .flatten()
             .filter(move |portal| portal.owner == owner)
+    }
+
+    /// The lots on which the owner has a passage.
+    #[cfg(native_stubs)]
+    pub(super) fn portal_lots(&self, owner: u64) -> Vec<u64> {
+        let owned = |portals: &[lot_routing::PortalCost]| portals.iter().any(|p| p.owner == owner);
+        let lots = self.portals.iter().filter(|(_, portals)| owned(portals));
+        lots.map(|(&lot, _)| lot).collect()
     }
 
     /// World X/Z and level (raised to 0) of the lot's main entrance portal start.
@@ -1081,7 +1116,7 @@ impl SavedWorldRouting {
             settled: Tracked::default(),
             footings,
             removed_owners: Tracked::default(),
-            unread_stairs: HashSet::new(),
+            refused: HashSet::new(),
             waiting: HashSet::new(),
             outlines: Tracked::default(),
             base_outlines: HashMap::new(),

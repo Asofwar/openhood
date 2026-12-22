@@ -470,6 +470,167 @@ pub(crate) fn flight_through_the_tool(
     assert_eq!(owners(), before);
 }
 
+/// Compares the passages that every saved door gets with its saved ones.
+/// Returns the number of doors and passages and what differs.
+pub(crate) fn compare_saved_doors() -> (usize, usize, Vec<String>) {
+    let mut readers = super::super::READERS.lock().unwrap();
+    let reader = readers.active.as_mut().unwrap();
+    let doors = door_portals::saved_doors(reader);
+    let (mut count, mut differing) = (0, Vec::new());
+    for &(lot, owner) in &doors {
+        let made = door_portals::passages_of(reader, owner, lot).expect("known door");
+        let routing = reader.routing.as_ref().unwrap();
+        let mut saved: Vec<_> = routing.portals_for_owner(lot, owner).copied().collect();
+        count += saved.len();
+        let mut extra = Vec::new();
+        for passage in &made {
+            match saved
+                .iter()
+                .position(|p| slot_portals::matches_pair(p, &passage.pair))
+            {
+                Some(index) => drop(saved.remove(index)),
+                None => extra.push(passage.pair),
+            }
+        }
+        if !extra.is_empty() || !saved.is_empty() {
+            differing.push(format!(
+                "{lot:016X} {owner:016X} made {extra:?} saved {saved:?}"
+            ));
+        }
+    }
+    (doors.len(), count, differing)
+}
+
+/// What a plan through a door found: with the door, without it, and with a
+/// new one of the same kind in its place.
+pub(crate) struct DoorPlans {
+    pub(crate) through: [bool; 3],
+    pub(crate) found: [bool; 3],
+}
+
+/// Takes every `step`-th saved door out, puts a new one there, moves, turns
+/// and sells that, and brings the saved door back.
+pub(crate) fn replace_doors(step: usize) -> Vec<DoorPlans> {
+    use crate::saved_native_reader::{
+        motion,
+        rooms::{entrance::set_front_door, front_door},
+        set_object_position, tool_edit, READERS,
+    };
+    let doors = {
+        let readers = READERS.lock().unwrap();
+        door_portals::saved_doors(readers.active.as_ref().unwrap())
+    };
+    let mut plans = Vec::new();
+    for (lot, door) in doors.into_iter().step_by(step) {
+        let saved = passages(lot, door);
+        let [start, goal] = saved[0].1;
+        let plan = [TracedPlan {
+            start,
+            goal,
+            flags: 0x0100_8000,
+            mode: 3,
+        }];
+        let walk = |owner: u64| {
+            let mut answer = None;
+            replay(&plan, |_, done| {
+                let through = done.nodes.iter().any(|node| node.2 == owner);
+                answer = Some((through, done.status == Ok(PLANNED)));
+            });
+            answer.unwrap()
+        };
+        let with_saved = walk(door);
+        let suspended = tool_edit::suspend(door);
+        assert!(passages(lot, door).is_empty(), "{door:016X}");
+        let without = walk(door);
+
+        let (copy, pose) = new_door_like(door);
+        let [x, y, z] = pose.position;
+        let place = || {
+            set_object_position(copy, pose.position);
+            let mut readers = READERS.lock().unwrap();
+            let reader = readers.active.as_mut().unwrap();
+            motion::place_pose(reader, copy, pose).expect("pose");
+        };
+        place();
+        assert_same(&passages(lot, copy), &saved);
+        let with_new = walk(copy);
+        let chosen = front_door(lot, 1);
+        assert!(set_front_door(lot, copy, 1), "{door:016X}");
+        assert_eq!(front_door(lot, 1), copy);
+        // One tile aside: the old place has no passage left.
+        set_object_position(copy, [x + 1., y, z]);
+        let moved = passages(lot, copy);
+        assert_eq!(moved.len(), saved.len(), "{door:016X}");
+        for ((_, moved), (_, saved)) in moved.iter().zip(&saved) {
+            for (moved, saved) in moved.iter().zip(saved) {
+                assert!((moved.x - saved.x - 1.).abs() < 0.01, "{door:016X}");
+                assert!((moved.z - saved.z).abs() < 0.01, "{door:016X}");
+            }
+        }
+        place();
+        assert_same(&passages(lot, copy), &saved);
+        let sold = tool_edit::suspend(copy);
+        assert!(passages(lot, copy).is_empty(), "{door:016X}");
+        assert_eq!(front_door(lot, 1), 0);
+        assert!(!set_front_door(lot, copy, 1));
+        tool_edit::restore_suspended(sold);
+        assert_same(&passages(lot, copy), &saved);
+        drop(tool_edit::suspend(copy));
+        tool_edit::restore_suspended(suspended);
+        assert_same(&passages(lot, door), &saved);
+        assert_eq!(walk(door), with_saved, "{door:016X}");
+        assert!(set_front_door(lot, chosen, 1));
+        plans.push(DoorPlans {
+            through: [with_saved.0, without.0, with_new.0],
+            found: [with_saved.1, without.1, with_new.1],
+        });
+    }
+    plans
+}
+
+/// A created object with the catalog record, slots and footprint of a saved
+/// door, and the pose of that door.
+fn new_door_like(door: u64) -> (u64, oh_world::native_objects::NativeTransform) {
+    use crate::saved_native_reader::{
+        add_object_to_managers, footprints, publish_object, stage_catalog_object, CatalogModel,
+        DETACHED_POSITION, READERS,
+    };
+    use oh_world::native_objects::appearance::Appearance;
+    let (state, pose, footprint) = {
+        let mut readers = READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        footprints::load_saved(reader, door);
+        let handle = reader.world.handle_for_guid(door).unwrap();
+        let pose = reader.world.current_rigid_transform(door).unwrap();
+        let state = reader.world.get(handle).unwrap().clone();
+        let Some(footprints::ObjectFootprint::Loaded(footprint)) = reader.footprints.get(&door)
+        else {
+            panic!("no footprint: {door:016X}");
+        };
+        (state, pose, footprint.clone())
+    };
+    let model = CatalogModel {
+        visual: state.visual,
+        slots: Some(state.slot_resource),
+        footprint: Some([None; 2]),
+        has_transform: true,
+        appearance: Appearance::from_catalog(true, true),
+        steering: None,
+        lighting: None,
+    };
+    let staged = stage_catalog_object(state.catalog.unwrap(), model, Default::default()).unwrap();
+    assert!(publish_object(staged));
+    let managed = add_object_to_managers(staged.guid, 0, DETACHED_POSITION, [0., 0., 1.]);
+    assert_eq!(managed, 1);
+    let mut footprint = footprint;
+    footprint.registered = true;
+    let mut readers = READERS.lock().unwrap();
+    let reader = readers.active.as_mut().unwrap();
+    let footprint = footprints::ObjectFootprint::Loaded(footprint);
+    reader.footprints.insert(staged.guid, footprint);
+    (staged.guid, pose)
+}
+
 type Passage = crate::route_search::planner::portal_cost::PortalObject;
 
 /// The owner's passages in the planner's table, in the order they were made,

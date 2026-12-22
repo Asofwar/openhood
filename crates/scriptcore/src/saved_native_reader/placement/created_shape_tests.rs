@@ -139,7 +139,7 @@ fn a_saved_flight_without_a_record_is_named_once() {
                 "{:?}",
                 reader.unimplemented
             );
-            reader.routing.as_ref().unwrap().unread_stairs.len()
+            reader.routing.as_ref().unwrap().refused().len()
         };
         // Being built: the record comes later.
         assert_eq!(named(), 0);
