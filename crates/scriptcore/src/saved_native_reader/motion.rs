@@ -166,8 +166,17 @@ pub(super) fn remember_shape_poses(reader: &mut Reader, guid: u64) {
     }
 }
 
-/// A new or lost parent makes the original register the footprint of the
-/// object and of everything attached to it again.
+/// [`shape_bases`] of what is attached to the object, without itself.
+#[cfg(native_stubs)]
+fn child_bases(reader: &Reader, guid: u64) -> Vec<(u64, NativeWorldPose)> {
+    let mut bases = shape_bases(reader, guid);
+    bases.retain(|&(id, _)| id != guid);
+    bases
+}
+
+/// The original registers the footprints of an object and of everything
+/// attached to it again when its parent changes, and those of the attached
+/// objects also when the object itself moves.
 #[cfg(native_stubs)]
 pub(super) fn register_again(reader: &mut Reader, bases: Vec<(u64, NativeWorldPose)>) {
     for (id, before) in bases {
@@ -631,6 +640,7 @@ pub(super) fn set_position(
     let dynamic = reader.dynamic.contains_key(&guid);
     let before = subtree_insertions(reader, guid);
     let pose = reader.world.world_pose(guid);
+    let bases = child_bases(reader, guid);
     let mut updates = Vec::new();
 
     // Resolve the destination and validate the entire attachment chain before
@@ -716,6 +726,7 @@ pub(super) fn set_position(
         pose_changed(reader, guid, pose);
     }
     if moved {
+        register_again(reader, bases);
         reader
             .sounds
             .place_owner(guid, crate::object_audio::audio_position(position));

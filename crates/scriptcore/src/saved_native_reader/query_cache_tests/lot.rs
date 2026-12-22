@@ -1206,6 +1206,46 @@ fn a_rig_change_leaves_a_carried_owner_without_a_shape() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A table that is moved or turned takes the outlines of the chairs along.
+#[test]
+fn a_moved_parent_registers_the_shapes_of_its_children_again() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _slots = mount_stage_slots()?;
+    let mounted = mount_owner_stage_and_sim(Default::default())?;
+    attach_to(STAGE);
+    let move_stage = |x: f32| {
+        let mut readers = READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        let handle = reader.world.handle_for_guid(STAGE).unwrap();
+        motion::set_position(reader, STAGE, handle, [x, 0., 39.5]).unwrap();
+    };
+    move_stage(27.);
+    let moved = outline_on_the_stage().map(|[x, z]| [x + 0.5, z]);
+    assert_outline(&shape_outline(), &moved);
+    // Half a turn about the stage at local (-3.5, -0.5).
+    motion::set_object_transform(STAGE, half_turn_at([26.5, 0., 39.5]));
+    let turned = outline_on_the_stage().map(|[x, z]| [-7. - x, -1. - z]);
+    assert_outline(&shape_outline(), &turned);
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+fn half_turn_at([x, y, z]: [f32; 3]) -> [u8; 64] {
+    let rows: [[f32; 4]; 4] = [
+        [-1., 0., 0., 0.],
+        [0., 1., 0., 0.],
+        [0., 0., -1., 0.],
+        [x, y, z, 1.],
+    ];
+    let mut bytes = [0; 64];
+    for (at, value) in rows.into_iter().flatten().enumerate() {
+        bytes[at * 4..at * 4 + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    bytes
+}
+
 /// Something hanging on the attached object goes along with it.
 #[test]
 fn a_shape_below_the_attached_object_is_registered_again_too() -> anyhow::Result<()> {
