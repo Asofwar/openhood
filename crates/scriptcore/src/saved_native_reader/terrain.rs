@@ -121,7 +121,7 @@ fn rebuild(reader: &mut Reader) -> Result<(), Unsupported> {
     reader.routes.cache = cache;
     reader.routes.layout_changed = false;
     routing.dirty_lots.clear();
-    reader.query_revision = reader.query_revision.wrapping_add(1);
+    reader.touch_none();
     Ok(())
 }
 

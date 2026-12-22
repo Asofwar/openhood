@@ -20,8 +20,8 @@ pub(crate) use write::{save_game, save_world};
 
 use crate::{
     resources,
-    roof_volumes::outline::Roofs,
-    route_search::height::foundation::{deck_bytes, fountain_at},
+    roof_volumes::outline::{RoofPlan, Roofs},
+    route_search::height::foundation::{deck_bytes, fountain_at, Deck},
     save_resource_scope,
     save_slot::IndexedSaveSlot,
     save_stream::SaveStream,
@@ -471,11 +471,15 @@ fn verify_managed_load(reader: &SavedNativeReader, status: i32) -> Result<()> {
     Ok(())
 }
 
-type StaticSlotMatrix = ((u64, u32), [[f32; 4]; 3]);
+/// Parent, slot or bone hash, whether it names a bone, and the frame.
+type StaticSlotMatrix = ((u64, u32, bool), [[f32; 4]; 3]);
 
+/// The static frames of the saved links. `resting_bone` gives the rest pose of
+/// a rig bone, for a bone that no slot of its owner follows.
 fn saved_static_slots(
     saved: &SavedWorldObjects,
     mut load: impl FnMut(Tgi) -> Option<lot::SlotTable>,
+    mut resting_bone: impl FnMut(Tgi, u32) -> Option<[[f32; 4]; 3]>,
 ) -> Vec<StaticSlotMatrix> {
     let slot_resources: HashMap<u64, Tgi> = saved
         .objects
@@ -490,21 +494,37 @@ fn saved_static_slots(
         .iter()
         .filter_map(|object| object.transform.as_ref()?.parent.as_ref())
         // Slots named by hash bind whatever the holder byte says; the second
-        // byte asks for a rig bone slot instead.
-        .filter(|parent| parent.flags[1] == 0)
-        .map(|parent| (parent.object_id, parent.slot_hash))
+        // byte asks for a rig bone instead.
+        .map(|parent| (parent.object_id, parent.slot_hash, parent.flags[1] != 0))
+        .collect();
+    let rigs: HashMap<u64, Tgi> = saved
+        .objects
+        .iter()
+        .filter_map(|object| Some((object.guid, object.animation_rig?)))
         .collect();
     let mut by_resource = HashMap::<Tgi, Option<lot::SlotTable>>::new();
     attached
         .into_iter()
-        .filter_map(|pair @ (parent, name)| {
-            let key = *slot_resources.get(&parent)?;
-            let rows = by_resource.entry(key).or_insert_with(|| load(key));
-            rows.as_ref()?
-                .static_placement_matrix(name)
-                .map(|matrix| (pair, matrix))
+        .filter_map(|link @ (parent, name, bone)| {
+            let rows = slot_resources.get(&parent).and_then(|&key| {
+                let rows = by_resource.entry(key).or_insert_with(|| load(key));
+                rows.as_ref()
+            });
+            let matrix = if bone {
+                rows.and_then(|rows| Some(rows.bone_slot(name)?.matrix))
+                    .or_else(|| resting_bone(*rigs.get(&parent)?, name))
+            } else {
+                rows?.static_placement_matrix(name)
+            };
+            matrix.map(|matrix| (link, matrix))
         })
         .collect()
+}
+
+fn saved_resting_bone(rig: Tgi, bone: u32) -> Option<[[f32; 4]; 3]> {
+    let bytes = crate::object_factory::saved_or_catalog(rig).ok()??;
+    let rig = oh_formats::rig::parse(&bytes).ok()?;
+    oh_world::native_objects::attachment::resting_bone_frame(&rig, bone)
 }
 
 #[derive(Clone, Copy)]
@@ -1032,14 +1052,32 @@ pub(super) fn room_at_lot_position(
     Ok(lot_location_on_lot(package, lot_id, position, definition)?.2)
 }
 
+/// The lot frames read so far and the package they come from. An edit of a lot
+/// mounts a new package, and the weak reference keeps the address of the old
+/// one from being used again.
+type LotFrames = (
+    std::sync::Weak<oh_dbpf::Package>,
+    HashMap<u64, SavedLotFootprint>,
+);
+
 /// Whether the saved lot's own frame holds the world X and Z, the test by
 /// which `World_GetLotLocationImpl` picks the lot. [`lot_location_on_lot`]
 /// derives its local position from the same frame.
 pub(super) fn lot_frame_holds(
-    package: &oh_dbpf::Package,
+    package: &std::sync::Arc<oh_dbpf::Package>,
     lot_id: u64,
     position: [f32; 3],
 ) -> Result<bool> {
+    static FRAMES: Mutex<Option<LotFrames>> = Mutex::new(None);
+    let mut frames = FRAMES.lock().unwrap_or_else(PoisonError::into_inner);
+    let mounted = frames
+        .take()
+        .filter(|(owner, _)| owner.as_ptr() == std::sync::Arc::as_ptr(package));
+    let (_, read) = frames
+        .insert(mounted.unwrap_or_else(|| (std::sync::Arc::downgrade(package), HashMap::new())));
+    if let Some(frame) = read.get(&lot_id) {
+        return Ok(frame.holds(position));
+    }
     let bytes = read_lot_resource(
         package,
         Tgi {
@@ -1048,7 +1086,9 @@ pub(super) fn lot_frame_holds(
             instance: lot_id,
         },
     )?;
-    Ok(SavedLotFootprint::parse(&bytes)?.holds(position))
+    let frame = SavedLotFootprint::parse(&bytes)?;
+    read.insert(lot_id, frame);
+    Ok(frame.holds(position))
 }
 
 /// Lot-local tile, level and room of a world position on an ordinary saved lot.
@@ -1273,6 +1313,11 @@ pub(super) struct PuddleLot {
     exterior: Vec<u8>,
     sea_level: Option<f32>,
     cut_by_sea: bool,
+    /// Read by the first question about weather.
+    roofs: std::sync::OnceLock<RoofPlan>,
+    deck: std::sync::OnceLock<Deck>,
+    /// Lot-local centre of the greenhouse.
+    greenhouse: Option<[f32; 2]>,
 }
 
 /// Loads the puddle view of a saved lot. `None` for a diving lot, which
@@ -1313,6 +1358,9 @@ pub(super) fn puddle_lot(
         heights,
         sea_level,
         cut_by_sea: false,
+        roofs: Default::default(),
+        deck: Default::default(),
+        greenhouse: None,
     };
     lot.cut_by_sea = lot.edge_below_sea();
     Ok(Some(lot))
@@ -1356,15 +1404,62 @@ impl PuddleLot {
             return false;
         };
         let bit = part.sector.trailing_zeros() as usize;
-        let masked = lot::floors::FloorMask::parse(&self.mask)
-            .ok()
-            .and_then(|mask| mask.sectors(part.tile, layer))
-            .is_some_and(|sectors| sectors & part.sector != 0);
-        masked
+        self.masked(part)
             && lot::floors::FloorPatterns::parse(&self.patterns)
                 .ok()
                 .and_then(|patterns| patterns.pattern(part.tile, layer, bit))
                 .is_some_and(|pattern| pattern != 0)
+    }
+
+    fn masked(&self, part: crate::rain_puddles::Part) -> bool {
+        self.layer(part.level)
+            .zip(lot::floors::FloorMask::parse(&self.mask).ok())
+            .and_then(|(layer, mask)| mask.sectors(part.tile, layer))
+            .is_some_and(|sectors| sectors & part.sector != 0)
+    }
+
+    /// The lot's roofs. A lot whose roof table cannot be read counts as open.
+    fn roofs(&self) -> &RoofPlan {
+        self.roofs.get_or_init(|| {
+            Roofs::read(&self.package, self.lot_id, self.dimensions)
+                .map(|roofs| roofs.plan(&self.package))
+                .unwrap_or_else(|error| {
+                    crate::roof_volumes::name_failure(self.lot_id, &error);
+                    RoofPlan::default()
+                })
+        })
+    }
+
+    /// Puddles keep away from the greenhouse at this world position.
+    pub(super) fn set_greenhouse(&mut self, centre: Option<[f32; 3]>) {
+        let footprint = SavedLotFootprint {
+            frame: self.frame,
+            dimensions: self.dimensions,
+            level_range: self.level_range,
+        };
+        self.greenhouse = centre.map(|centre| footprint.local_position(centre));
+    }
+
+    /// A pool or a fountain takes up the whole tile.
+    fn basin(&self, part: crate::rain_puddles::Part) -> bool {
+        self.deck
+            .get_or_init(|| {
+                Deck::read(
+                    &self.package,
+                    self.lot_id,
+                    self.dimensions,
+                    self.level_range,
+                    self.version,
+                )
+            })
+            .material(part.tile, part.level)
+            .is_ok_and(|kind| matches!(kind, Some(3 | 6)))
+    }
+
+    /// A floor above the part on any level.
+    fn floored(&self, part: crate::rain_puddles::Part) -> bool {
+        (part.level + 1..=self.level_range[1])
+            .any(|level| self.floor_at(crate::rain_puddles::Part { level, ..part }))
     }
 
     fn room_at(&self, part: crate::rain_puddles::Part) -> Option<i16> {
@@ -1396,36 +1491,38 @@ impl PuddleLot {
     /// floor sectors. The sea and the wetness map do not enter this test.
     pub(super) fn uncovered_for_leaves(&self, part: crate::rain_puddles::Part) -> bool {
         let centre = crate::rain_puddles::part_centre(part.tile, part.sector);
-        !(part.level..=self.level_range[1]).any(|level| {
-            (level > part.level && self.floor_at(crate::rain_puddles::Part { level, ..part }))
-                || crate::roof_volumes::covers(
-                    &self.package,
-                    self.lot_id,
-                    self.dimensions,
-                    centre,
-                    level,
-                )
-                .is_ok_and(|covered| covered == Some(true))
-        })
+        !self.floored(part) && !self.roofs().stops_leaves(centre, part.level)
     }
 
-    /// Snow may lie on the part: not below ground, not a ground sector sunk
-    /// under the lot terrain, and not an outdoor floor sheltered by a roof
-    /// on its level or above or by a floor above. On the ground floor only
-    /// a floor at least a metre over the sea counts as sheltered; bare
-    /// ground under a roof stays open.
+    /// Snow may lie on the part and rain may gather there: not below
+    /// ground, not a ground sector sunk under the lot terrain, and not an
+    /// outdoor floor sheltered by a roof or by a floor above. On the ground
+    /// floor only a floor at least a metre over the sea counts as
+    /// sheltered; bare ground under a roof stays open.
     fn snow_open(&self, part: crate::rain_puddles::Part) -> bool {
+        part.level >= 0 && !(part.level == 0 && self.sunk(part)) && !self.sheltered(part)
+    }
+
+    /// An outdoor floor under a roof or under a floor above, but not that of
+    /// a pool or fountain. On the ground floor only a floor at least a metre
+    /// over the sea counts.
+    fn sheltered(&self, part: crate::rain_puddles::Part) -> bool {
         use crate::rain_puddles::PuddleLot as _;
 
-        if part.level < 0 || (part.level == 0 && self.sunk(part)) {
-            return false;
-        }
-        if !self.floor_at(part)
+        let floor = if part.level == 0 {
+            self.masked(part)
+        } else {
+            self.floor_at(part)
+        };
+        if !floor
             || !self
                 .room_at(part)
                 .is_some_and(|room| self.outdoor_room(room))
         {
-            return true;
+            return false;
+        }
+        if self.basin(part) {
+            return false;
         }
         let centre = crate::rain_puddles::part_centre(part.tile, part.sector);
         if part.level == 0 {
@@ -1434,17 +1531,11 @@ impl PuddleLot {
                 .map(|sea| f64::from(sea - self.frame.origin[1] + 1.));
             if let (Some(floor), Some(limit)) = (self.floor(0, centre), limit) {
                 if floor < limit {
-                    return true;
+                    return false;
                 }
             }
         }
-        let roofed = (part.level..=self.level_range[1]).any(|level| {
-            crate::roof_volumes::covers(&self.package, self.lot_id, self.dimensions, centre, level)
-                .is_ok_and(|covered| covered == Some(true))
-        });
-        let floored = (part.level + 1..=self.level_range[1])
-            .any(|level| self.floor_at(crate::rain_puddles::Part { level, ..part }));
-        !(roofed || floored)
+        self.floored(part) || self.roofs().keeps_dry(centre, part.level)
     }
 
     /// Both vertices of the sector's outer edge have lot terrain above the
@@ -1452,15 +1543,8 @@ impl PuddleLot {
     fn sunk(&self, part: crate::rain_puddles::Part) -> bool {
         use crate::rain_puddles::PuddleLot as _;
 
-        let [x, z] = part.tile;
-        let edge = match part.sector {
-            1 => [[x, z], [x + 1, z]],
-            2 => [[x + 1, z], [x + 1, z + 1]],
-            4 => [[x, z + 1], [x + 1, z + 1]],
-            _ => [[x, z], [x, z + 1]],
-        };
         let terrain = lot::floors::TerrainGrid::parse(&self.terrain).ok();
-        edge.into_iter().all(|[vx, vz]| {
+        part.edge().into_iter().all(|[vx, vz]| {
             let vertex = [vx as f32, vz as f32];
             match (
                 terrain.as_ref().and_then(|t| t.height(vertex)),
@@ -1602,7 +1686,7 @@ impl PuddleLot {
             modes.insert(key, mode);
             Ok(mode)
         };
-        let roofs = WallSource::roofs(self, &keys);
+        let roofs = WallSource::roofs(self);
         let source = WallSource {
             lot: self,
             roofs: if require_roofs {
@@ -1645,9 +1729,6 @@ impl PuddleLot {
     }
 }
 
-/// Catalog roof products, whose kind word picks the surface shape.
-const ROOF_PRODUCT: u32 = 0x91ed_bd3e;
-
 /// A saved lot with its roof surfaces, as its walls read them.
 struct WallSource<'a> {
     lot: &'a PuddleLot,
@@ -1656,9 +1737,9 @@ struct WallSource<'a> {
 }
 
 impl WallSource<'_> {
-    /// Keep unknown products and missing elevations for the uncertainty
+    /// Keep unknown kinds and missing elevations for the uncertainty
     /// test on a ray crossing that piece.
-    fn roofs(lot: &PuddleLot, keys: &lot::KeyTable<'_>) -> Result<Vec<RoofPiece>> {
+    fn roofs(lot: &PuddleLot) -> Result<Vec<RoofPiece>> {
         let key = Tgi {
             type_id: types::LOT_ROOF,
             group: 0,
@@ -1669,25 +1750,15 @@ impl WallSource<'_> {
             return Ok(Vec::new());
         };
         let roof = lot::parse_roof(&package.read(entry)?)?;
-        let mut kinds: HashMap<u16, Option<u32>> = HashMap::new();
+        let mut kinds = crate::roof_volumes::Kinds::new(lot.lot_id);
         let mut roofs = Vec::new();
         let mut profiles = None;
         for piece in &roof.pieces {
-            let kind = *kinds.entry(piece.shape_ref).or_insert_with(|| {
-                let key = keys
-                    .keys
-                    .get(&piece.shape_ref)
-                    .filter(|key| key.type_id == ROOF_PRODUCT)?;
-                crate::roof_volumes::read_style(package, *key)
-                    .ok()
-                    .flatten()
-                    .map(|(kind, _)| kind)
-            });
             let level = piece.floors[0];
             let corner = piece.start.map(f32::floor);
             let base = lot.wall_floor(level, corner);
             let shape = crate::roof_surface::RoofShape {
-                kind: kind.unwrap_or(0),
+                kind: kinds.kind(package, piece.shape_ref),
                 square_ridge_x: roof.square_ridge_x,
                 start: piece.start,
                 end: piece.end,
@@ -1792,68 +1863,17 @@ impl crate::rain_puddles::PuddleLot for PuddleLot {
         ]
     }
 
-    /// Open to the sky: not below ground, not a ground sector sunk under
-    /// the lot terrain, not under a roof on its level or above, and not an
-    /// outdoor floor with a floor above it. Roof floors whose coverage is
-    /// not modelled count as open.
     fn open_to_sky(&self, part: crate::rain_puddles::Part) -> bool {
-        if part.level < 0 {
-            return false;
-        }
-        let centre = crate::rain_puddles::part_centre(part.tile, part.sector);
-        let roofed = (part.level..=self.level_range[1]).any(|level| {
-            crate::roof_volumes::covers(&self.package, self.lot_id, self.dimensions, centre, level)
-                .is_ok_and(|covered| covered == Some(true))
-        });
-        if roofed {
-            return false;
-        }
-        let [x, z] = part.tile;
-        if part.level == 0 {
-            let edge = match part.sector {
-                1 => [[x, z], [x + 1, z]],
-                2 => [[x + 1, z], [x + 1, z + 1]],
-                4 => [[x, z + 1], [x + 1, z + 1]],
-                _ => [[x, z], [x, z + 1]],
-            };
-            let terrain = lot::floors::TerrainGrid::parse(&self.terrain).ok();
-            let sunk = edge.into_iter().all(|[vx, vz]| {
-                let vertex = [vx as f32, vz as f32];
-                match (
-                    terrain.as_ref().and_then(|t| t.height(vertex)),
-                    self.floor(0, vertex),
-                ) {
-                    (Some(ground), Some(floor)) => ground > floor,
-                    _ => false,
-                }
-            });
-            if sunk {
-                return false;
-            }
-        }
-        let covered = (part.level + 1..=self.level_range[1])
-            .any(|level| self.floor_at(crate::rain_puddles::Part { level, ..part }));
-        if !covered || !self.floor_at(part) {
-            return true;
-        }
-        if !self
-            .room_at(part)
-            .is_some_and(|room| self.outdoor_room(room))
-        {
-            return true;
-        }
-        if part.level == 0 {
-            let centre = crate::rain_puddles::part_centre(part.tile, part.sector);
-            let limit = self
-                .sea_level
-                .map(|sea| f64::from(sea - self.frame.origin[1] + 1.));
-            if let (Some(floor), Some(limit)) = (self.floor(0, centre), limit) {
-                if floor < limit {
-                    return true;
-                }
-            }
-        }
-        false
+        let [x, z] = crate::rain_puddles::part_centre(part.tile, part.sector);
+        let radius = crate::saved_native_reader::snow::GREENHOUSE_RADIUS;
+        !self
+            .greenhouse
+            .is_some_and(|[cx, cz]| (x - cx).powi(2) + (z - cz).powi(2) < radius * radius)
+            && self.snow_open(part)
+    }
+
+    fn sheltered(&self, part: crate::rain_puddles::Part) -> bool {
+        PuddleLot::sheltered(self, part)
     }
 
     fn has_floor(&self, part: crate::rain_puddles::Part) -> bool {
@@ -2075,7 +2095,7 @@ pub(super) fn position_is_outside_on_lot(
         saved_lot_point(package, lot_id, position, false)?;
     let read = |key| read_lot_resource(package, key);
     // Only the roofs of the point's own storey count, without their eaves.
-    if Roofs::read(package, lot_id, [width, depth])?.covers(package, [x, z], level, false)? {
+    if Roofs::read(package, lot_id, [width, depth])?.covers(package, [x, z], level, false) {
         return Ok(false);
     }
 
@@ -2435,7 +2455,7 @@ fn saved_placed_locations(
             let mut root = object;
             while let Some(parent) = root.transform?.parent {
                 // A rig bone slot binds only when the parent's rig has it.
-                if parent.flags[1] != 0 {
+                if parent.flags[1] != 0 && world.world_pose(root.guid).is_none() {
                     return None;
                 }
                 root = world.get(world.handle_for_guid(parent.guid)?)?;
@@ -2552,7 +2572,7 @@ pub(crate) fn stage_native_world(
         .and_then(resource_substitutions::world_load_version);
     let deferred_catalog_changes = match (&world_load_version, &signatures) {
         (Ok(version), Ok(signatures)) if resource_substitutions::uses_modern_group_reader(*version) => {
-            resources::player_vfs().ok().and_then(|vfs| {
+            resources::player_vfs().ok().map(|vfs| {
                 let report = deferred_scripts::inspect(
                     &saved.objects,
                     graph,
@@ -2562,13 +2582,16 @@ pub(crate) fn stage_native_world(
                 );
                 let _ = writeln!(
                     io::stdout().lock(),
-                    "BOOT_STAGE\tChecked OBJN deferred catalog scripts ({} unchanged, {} without Script, {} replacements, {} unresolved)",
+                    "BOOT_STAGE\tChecked OBJN deferred catalog scripts ({} unchanged, {} without Script, {} with another class, {} unresolved)",
                     report.unchanged,
                     report.without_script,
-                    report.deferred.len(),
+                    report.kept.len(),
                     report.unresolved
                 );
-                report.confirmed_deferred()
+                for kept in &report.kept {
+                    let _ = writeln!(io::stdout().lock(), "SAVED_CLASS_KEPT {kept}");
+                }
+                report.outstanding()
             })
         }
         _ => None,
@@ -2735,10 +2758,12 @@ pub(crate) fn stage_native_world(
             "BOOT_STAGE\tMoved saved stairs to their bottom slots ({settled})"
         );
     }
-    let slots = saved_static_slots(&saved, |key| {
-        crate::slots::read_slot_resource(key, |bytes| Ok(lot::parse_slot_table(bytes)?)).ok()
-    });
-    let mut world = NativeObjects::from_saved_with_slots(objects, slots)?;
+    let slots = saved_static_slots(
+        &saved,
+        |key| crate::slots::read_slot_resource(key, |bytes| Ok(lot::parse_slot_table(bytes)?)).ok(),
+        saved_resting_bone,
+    );
+    let mut world = NativeObjects::from_saved_with_links(objects, slots)?;
     for object in &saved.objects {
         if object.effect {
             world.mark_saved_effect(object.guid);
@@ -2982,6 +3007,38 @@ mod tests {
     use super::*;
 
     mod lot_surfaces;
+    mod weather_cover;
+
+    fn puddle_lot_fixture(
+        package: oh_dbpf::Package,
+        lot_id: u64,
+        dimensions: [u32; 2],
+        levels: u32,
+        [mask, patterns, rooms]: [Vec<u8>; 3],
+    ) -> PuddleLot {
+        PuddleLot {
+            package: package.into(),
+            version: 0,
+            lot_id,
+            frame: NativeGroupFrame {
+                origin: [0.; 3],
+                heading: 0.,
+            },
+            dimensions,
+            level_range: [0, levels as i32 - 1],
+            heights: Vec::new(),
+            terrain: Vec::new(),
+            mask,
+            patterns,
+            rooms,
+            exterior: Vec::new(),
+            sea_level: None,
+            cut_by_sea: false,
+            roofs: Default::default(),
+            deck: Default::default(),
+            greenhouse: None,
+        }
+    }
 
     #[cfg(native_stubs)]
     #[test]
@@ -3486,6 +3543,46 @@ mod tests {
         Ok(())
     }
 
+    /// Post-load asks every script object where it stands. `OPENHOOD_BOOT_SAVE`
+    /// may also name a slot that OpenHood wrote.
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+    fn every_saved_script_object_answers_its_location() -> Result<()> {
+        extern "system" fn no_xml(_: *const u8, _: usize) -> *mut std::ffi::c_void {
+            std::ptr::null_mut()
+        }
+        crate::resources::oh_xml_enable(Some(no_xml));
+        let path = std::env::var_os("OPENHOOD_BOOT_SAVE").context("missing save slot")?;
+        let slot = IndexedSaveSlot::open(std::path::Path::new(&path))?;
+        let bytes = slot.active_world_objects()?;
+        let graph = save_objects::parse(&bytes)?;
+        let saved = saved_world_objects::parse(slot.active_world(), &graph)?;
+        let objects: Vec<_> = saved
+            .objects
+            .iter()
+            .filter(|object| object.script.is_some())
+            .filter_map(|object| Some((object.guid, object.spatial.sim, object.location?)))
+            .collect();
+        let identity = crate::world_name::for_save(&slot).ok();
+        let _mount =
+            save_resource_scope::mount_saved_world(slot.active_world_package(), identity, None)?;
+        let _staged = stage_native_world(saved, &slot, &graph)?;
+        let mut flags = std::collections::BTreeMap::<_, u32>::new();
+        let mut unresolved = Vec::new();
+        for &(guid, sim, location) in &objects {
+            *flags.entry((sim, location.flags)).or_default() += 1;
+            if crate::saved_native_reader::object_location(guid).is_none() {
+                unresolved.push((guid, sim, location));
+            }
+        }
+        eprintln!("{} script objects, (sim, flags): {flags:x?}", objects.len());
+        for (guid, sim, location) in &unresolved {
+            eprintln!("unresolved {guid:016X} sim {sim} {location:?}");
+        }
+        assert!(unresolved.is_empty(), "{} unresolved", unresolved.len());
+        Ok(())
+    }
+
     /// Plans every saved route from its follower and from the other
     /// followers' positions, timing each plan. With `OPENHOOD_ROUTE_GOLDEN`
     /// set, the exact results are written to that file when it is absent
@@ -3594,6 +3691,45 @@ mod tests {
         Ok(())
     }
 
+    /// Asking for the passages of a saved pool, ladder, platform or fountain
+    /// again, as its script does once a player has placed it by hand, leaves
+    /// them as saved.
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE"]
+    fn asking_again_keeps_the_passages_of_the_saved_helpers() -> Result<()> {
+        let _mount = mount_p01()?;
+        let ends = crate::saved_native_reader::route_replay::stair_ends();
+        let counts = crate::saved_native_reader::route_replay::reconcile_helpers();
+        println!("helpers as saved, changed and refused: {counts:?}");
+        for kind in ["Pool", "Ladder", "Platform", "Fountain", "Stairs"] {
+            let [kept, changed, refused] = counts[kind];
+            assert!(kept > 0, "{kind}");
+            assert_eq!([changed, refused], [0, 0], "{kind}");
+        }
+        // The ends of the stairs stay open and on their level.
+        assert_eq!(ends.len(), 1024);
+        let closed: Vec<_> = ends
+            .iter()
+            .filter(|(.., class)| !matches!(class, Some(0 | 1 | 13)))
+            .collect();
+        assert!(closed.is_empty(), "{closed:?}");
+        let after = crate::saved_native_reader::route_replay::stair_ends();
+        assert_eq!(after, ends);
+        Ok(())
+    }
+
+    /// A route that may pass movable obstacles still does not cut across a
+    /// staircase.
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE"]
+    fn a_line_past_obstacles_does_not_cross_a_saved_staircase() -> Result<()> {
+        let _mount = mount_p01()?;
+        let [clear, closed] = crate::saved_native_reader::route_replay::lines_over_stairs();
+        println!("lines along stair lanes: {clear} clear, {closed} closed");
+        assert_eq!([clear, closed], [0, 512]);
+        Ok(())
+    }
+
     /// Repeats the plans listed in `OPENHOOD_REPLAY`, a line each of
     /// `line status path_status x z level x z level goals flags mode`.
     #[test]
@@ -3640,6 +3776,14 @@ mod tests {
             if std::env::var_os("OPENHOOD_REPLAY_NODES").is_some() {
                 for node in done.nodes {
                     println!("  NODE {node:X?}");
+                }
+                match done.smoothed {
+                    Ok(paths) => {
+                        for path in paths {
+                            println!("  SMOOTH {:08X} {:?}", path.hash, path.nodes);
+                        }
+                    }
+                    Err(_) => println!("  SMOOTH refused"),
                 }
             }
         });
@@ -3804,6 +3948,49 @@ mod tests {
         assert_eq!(codes[9], 0, "refused");
         assert!(codes[0] > 0 && codes[3] > 0 && codes[4] > 0, "{codes:?}");
         assert!(stopped > 0);
+        Ok(())
+    }
+
+    /// Times the position of every named slot, on the saved world and after
+    /// edits of its portals. With `OPENHOOD_SLOT_GOLDEN` set, the exact
+    /// answers are written to that file when it is absent and must equal it
+    /// otherwise. `OPENHOOD_SLOT_STRIDE` thins the owners without a portal
+    /// after the edits (default 40).
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+    fn saved_slot_positions_match_the_golden_record() -> Result<()> {
+        let (staged, _mount) = mount_p01()?;
+        let stride = std::env::var("OPENHOOD_SLOT_STRIDE")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(40);
+        let text = crate::saved_native_reader::rooms::slot_speed::record_slot_positions(stride);
+        println!(
+            "SLOT_SPEED unsupported={:?}",
+            staged.reader.unsupported_calls()?
+        );
+        if let Some(golden) = std::env::var_os("OPENHOOD_SLOT_GOLDEN") {
+            match std::fs::read_to_string(&golden) {
+                Ok(expected) => {
+                    let first = expected.lines().zip(text.lines()).position(|(a, b)| a != b);
+                    assert!(
+                        expected == text,
+                        "slots differ from the golden record at line {first:?}"
+                    );
+                }
+                Err(_) => std::fs::write(&golden, &text)?,
+            }
+        }
+        Ok(())
+    }
+
+    /// Times range queries after edits of the saved world. Each answer must
+    /// equal the one that evaluates every record afresh.
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+    fn saved_range_queries_answer_as_the_reference_after_every_edit() -> Result<()> {
+        let _mount = mount_p01()?;
+        crate::saved_native_reader::query_speed::time_range_queries();
         Ok(())
     }
 
@@ -4201,6 +4388,34 @@ mod tests {
         Ok(())
     }
 
+    /// The way back from an off-screen place on a road leads through the doors
+    /// of a lot whose scripts want to be asked about them. A script that opens
+    /// every door leaves the answer as it is without questions. No point is
+    /// known in this save where the doors are asked about and a place is found:
+    /// `a_door_that_the_script_locks_ends_the_only_plan` covers what an answer
+    /// changes.
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE"]
+    fn a_way_back_from_the_road_asks_about_the_doors() -> Result<()> {
+        use crate::saved_native_reader::{offscreen_road, shore_places};
+        let _mount = mount_p01()?;
+        // A Sim stands here, in a house with doors to the street.
+        let at = [1022.23553, 11.035907, 1555.9294];
+        let (quiet, asked) = offscreen_road::lane_place(at, 60.0, 2);
+        assert!(quiet.is_some() && asked.is_empty());
+        // The plans from here find a place and meet no door.
+        let open = [998.23553, 11.035907, 1531.9294];
+        let place = offscreen_road::lane_place(open, 60.0, 2);
+        assert!(matches!(place, (Some(Some(_)), _)));
+        shore_places::ask_scripts_everywhere();
+        // The outer `None` is a refused search, the inner one finds no place.
+        let (found, asked) = offscreen_road::lane_place(at, 60.0, 2);
+        assert_eq!(found.context("refused")?, quiet.context("refused")?);
+        assert!(!asked.is_empty());
+        assert_eq!(offscreen_road::lane_place(open, 60.0, 2), place);
+        Ok(())
+    }
+
     /// The `walk-ad` stop at tick 7247: a Sim looks at another one through
     /// a wall one metre beside a window. The window box does not cover the
     /// hit, so the wall ends the line.
@@ -4367,11 +4582,15 @@ mod tests {
             .iter()
             .filter_map(|object| object.transform.as_ref()?.parent.as_ref())
             .any(|parent| shelf_guids.contains(&parent.object_id) && parent.flags[1] != 0));
-        let matrices = saved_static_slots(&saved, |key| {
-            load(key)
-                .ok()
-                .and_then(|bytes| lot::parse_slot_table(&bytes).ok())
-        });
+        let matrices = saved_static_slots(
+            &saved,
+            |key| {
+                load(key)
+                    .ok()
+                    .and_then(|bytes| lot::parse_slot_table(&bytes).ok())
+            },
+            |_, _| None,
+        );
         let objects: HashMap<_, _> = saved
             .objects
             .iter()
@@ -4379,7 +4598,10 @@ mod tests {
             .collect();
         let mut by_resource = HashMap::new();
         let mut containment_matrices = 0;
-        for &((parent, name), matrix) in &matrices {
+        for &((parent, name, bone), matrix) in &matrices {
+            if bone {
+                continue;
+            }
             let key = objects[&parent].slots.context("missing parent slot key")?;
             let table = by_resource
                 .entry(key)
@@ -4468,6 +4690,51 @@ mod tests {
         assert_eq!(lots, [46, 38]);
         let unsupported = staged.reader.unsupported_calls()?;
         assert_eq!(unsupported.get("World_GetLotType"), None);
+        Ok(())
+    }
+
+    /// The save keeps two objects on rig bones of their owners.
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save and installed slot resources"]
+    fn saved_bone_links_have_a_static_frame() -> Result<()> {
+        let path = std::env::var_os("OPENHOOD_BOOT_SAVE").context("missing save slot")?;
+        let slot = IndexedSaveSlot::open(std::path::Path::new(&path))?;
+        let bytes = slot.active_world_objects()?;
+        let graph = save_objects::parse(&bytes)?;
+        let saved = saved_world_objects::parse(slot.active_world(), &graph)?;
+        let frames: HashMap<_, _> = saved_static_slots(
+            &saved,
+            |key| {
+                crate::slots::find_slot_resource(key, |bytes| Ok(lot::parse_slot_table(bytes)?))
+                    .ok()?
+            },
+            saved_resting_bone,
+        )
+        .into_iter()
+        .collect();
+        let links = saved.objects.iter().filter_map(|object| {
+            let parent = object.transform.as_ref()?.parent.as_ref()?;
+            (parent.flags[1] != 0).then_some((object, parent))
+        });
+        let mut count = 0;
+        for (object, parent) in links {
+            let frame = frames.get(&(parent.object_id, parent.slot_hash, true));
+            eprintln!(
+                "{:016X} on {:016X}: effect {}, script {}, {frame:?}",
+                object.guid,
+                parent.object_id,
+                object.effect,
+                object.script.is_some()
+            );
+            assert!(frame.is_some(), "{:016X}", object.guid);
+            // The holder's rig has the bone, so the object follows it on screen.
+            let holder = saved.objects.iter().find(|o| o.guid == parent.object_id);
+            let rig = holder.and_then(|holder| holder.animation_rig);
+            let bone = rig.and_then(|rig| saved_resting_bone(rig, parent.slot_hash));
+            assert!(bone.is_some(), "{:016X}", object.guid);
+            count += 1;
+        }
+        assert_eq!(count, 2);
         Ok(())
     }
 
@@ -5147,7 +5414,7 @@ mod tests {
 #[test]
 #[ignore = "requires the Aurora Skies P01 saved world and OPENHOOD_GAME_DIR"]
 fn saved_lots_find_rain_puddles() -> Result<()> {
-    use crate::rain_puddles::{admissible_parts, puddles, Noise};
+    use crate::rain_puddles::{admissible_parts, puddles, Drained, Noise};
 
     let path = std::env::var_os("OPENHOOD_TEST_SAVE_WORLD").context("missing P01 save world")?;
     let package = std::sync::Arc::new(oh_dbpf::Package::open(std::path::PathBuf::from(path))?);
@@ -5181,23 +5448,37 @@ fn saved_lots_find_rain_puddles() -> Result<()> {
         .filter(|entry| entry.tgi.type_id == types::LDES)
         .map(|entry| entry.tgi.instance)
         .collect();
+    let user = std::env::var_os("OPENHOOD_USER_DIR").context("set OPENHOOD_USER_DIR")?;
+    let base = oh_dbpf::Package::open(
+        std::path::PathBuf::from(user).join("InstalledWorlds/Aurora Skies.world"),
+    )?;
+    let water = base
+        .entries()
+        .iter()
+        .find(|entry| entry.tgi.type_id == oh_formats::world_water::TYPE_ID)
+        .context("the installed world has no water")?;
+    let sea = oh_formats::world_water::parse(&base.read(water)?)?.sea_level;
     let (mut loaded, mut diving, mut parts_total, mut wet_total, mut dry_failures) =
         (0, 0, 0, 0, 0);
+    let (mut sheltered, mut drained) = (0, 0);
     for lot_id in &lots {
-        match puddle_lot(package.clone(), *lot_id, Some(10.)) {
+        match puddle_lot(package.clone(), *lot_id, Some(sea)) {
             Ok(Some(lot)) => {
                 loaded += 1;
-                let parts = admissible_parts(&lot, &noise);
+                let dried = Drained::new(&lot, &noise);
+                let parts = admissible_parts(&lot, &noise, &dried);
                 parts_total += parts.len();
                 wet_total += puddles(&lot, &noise, &parts, 1.).len();
                 assert!(puddles(&lot, &noise, &parts, 0.05).is_empty());
+                sheltered += crate::rain_puddles::sheltered_parts(&lot).count();
+                drained += dried.nodes();
             }
             Ok(None) => diving += 1,
             Err(_) => dry_failures += 1,
         }
     }
     println!(
-        "noise {width}x{height}; {} lots: {loaded} loaded, {diving} diving, {dry_failures} without data; {parts_total} admissible parts, {wet_total} puddles at full wetness",
+        "noise {width}x{height}, sea {sea}; {} lots: {loaded} loaded, {diving} diving, {dry_failures} without data; {parts_total} admissible parts, {wet_total} puddles at full wetness; {sheltered} sheltered parts drain {drained} nodes",
         lots.len()
     );
     ensure!(loaded > 0, "no saved lot loaded");
@@ -5322,12 +5603,35 @@ fn a_lot_frame_holds_its_border_and_nothing_past_it() {
     assert!(!turned.holds([110.0, 5.0, 210.0]));
 }
 
+/// An edit of a lot mounts a new package, and no answer of the old one is left.
+#[cfg(test)]
+#[test]
+fn a_moved_lot_frame_is_read_from_the_new_package() -> Result<()> {
+    use crate::route_search::world_lot::tests::lot_package_at;
+    let lot_at = |x| {
+        let package = lot_package_at(5, [x, 0., 40.], 0., [0; 2], &[0, 1]);
+        std::sync::Arc::new(package)
+    };
+    let (old, new) = (lot_at(30.), lot_at(60.));
+    for _ in 0..2 {
+        for (package, x) in [(&old, 30.5), (&new, 60.5)] {
+            assert!(lot_frame_holds(package, 5, [x, 0., 40.5])?);
+            assert!(!lot_frame_holds(package, 5, [90.5 - x, 0., 40.5])?);
+        }
+    }
+    drop(old);
+    for x in [70., 80., 90.] {
+        assert!(lot_frame_holds(&lot_at(x), 5, [x + 0.5, 0., 40.5])?);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 #[test]
 #[ignore = "requires the Aurora Skies P01 saved world"]
 fn every_border_point_a_lot_frame_holds_gets_a_lot_location() -> Result<()> {
     let path = std::env::var_os("OPENHOOD_TEST_SAVE_WORLD").context("missing P01 save world")?;
-    let package = oh_dbpf::Package::open(std::path::PathBuf::from(path))?;
+    let package = std::sync::Arc::new(oh_dbpf::Package::open(std::path::PathBuf::from(path))?);
     let (mut lots, mut held, mut rounded_out) = (0, 0, 0);
     for entry in package
         .entries()

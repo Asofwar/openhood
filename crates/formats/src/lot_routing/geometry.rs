@@ -3,7 +3,7 @@
 use super::Error;
 
 /// Shapes and proxy records in the saved geometry register.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Geometry {
     records: Vec<GeometryRecord>,
     shapes: Vec<ObjectShape>,
@@ -164,6 +164,28 @@ impl Geometry {
             records,
             shapes: vec![shape],
             proxies: vec![links],
+        }
+    }
+
+    /// A register of one contour that counts for `subject` alone (type 11),
+    /// which becomes record 1. It has no references.
+    pub fn private(mut shape: ObjectShape, cost: f32, subject: u64) -> Self {
+        shape.index = 1;
+        Self {
+            records: vec![GeometryRecord {
+                kind: 11,
+                proxy_target: None,
+                owner: Some(shape.owner),
+                data: GeometryData::Shape {
+                    slot: 0,
+                    cost,
+                    has_proxies: false,
+                    subject,
+                    bounds: None,
+                },
+            }],
+            shapes: vec![shape],
+            proxies: vec![Box::default()],
         }
     }
 

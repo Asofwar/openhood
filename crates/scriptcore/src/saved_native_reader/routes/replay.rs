@@ -3,7 +3,11 @@
 use super::*;
 use crate::route_search::planner::{
     job::{GoalRecord, JobWorld, PlanCall, PlanOutput, PlanParams, PlanPoint, StartRecord},
+    path::{PathPlan, PathWorld, RoutingPath},
+    portal_search::NodePoint,
+    postprocess::smooth_connections,
     quadtree::CellWorld,
+    RoutingJob,
 };
 
 /// One traced plan: `plan_start`, `plan_goal`, `plan_flags` and `plan_mode`.
@@ -28,6 +32,9 @@ pub(crate) struct Replayed {
     pub(crate) goal_cell: Option<GoalCell>,
     /// World points of the plan with their levels and portal owners.
     pub(crate) nodes: Vec<([f32; 3], i16, u64)>,
+    /// The movement intervals of the plan after their connections were
+    /// smoothed, as when a script follows the route.
+    pub(crate) smoothed: Result<Vec<RoutingPath>, Unsupported>,
 }
 
 /// Plan with the options and path type of an adult Sim. A portal lock
@@ -89,15 +96,16 @@ pub(crate) fn replay(plans: &[TracedPlan], mut each: impl FnMut(usize, Replayed)
         let answer = world.plan_path(&call, &mut 0, &mut 0, PlanOutput::Plan);
         let stage = world.last_stage();
         let status = answer.as_ref().map(|a| a.status).map_err(|_| stage);
-        let nodes = answer
-            .ok()
-            .and_then(|a| a.plan)
-            .map_or_else(Vec::new, |plan| {
-                plan.nodes
-                    .iter()
-                    .map(|n| (n.position, n.level, n.object))
-                    .collect()
-            });
+        let mut made = answer.ok().and_then(|a| a.plan);
+        let smoothed = made
+            .as_mut()
+            .map_or(Ok(Vec::new()), |plan| smoothed(&world, &params, plan));
+        let nodes = made.map_or_else(Vec::new, |plan| {
+            plan.nodes
+                .iter()
+                .map(|n| (n.position, n.level, n.object))
+                .collect()
+        });
         let goal_cell = lots[1]
             .and_then(|id| world.lot_portals(id, None))
             .and_then(|map| {
@@ -118,9 +126,41 @@ pub(crate) fn replay(plans: &[TracedPlan], mut each: impl FnMut(usize, Replayed)
                     .map(RefCell::into_inner)
                     .unwrap_or_default(),
                 nodes,
+                smoothed,
             },
         );
     }
+}
+
+/// Splits a plan into movement intervals and smooths their connections.
+fn smoothed(
+    world: &SavedSearchWorld<'_>,
+    params: &PlanParams,
+    plan: &mut PathPlan,
+) -> Result<Vec<RoutingPath>, Unsupported> {
+    let job = RoutingJob {
+        starts: &[],
+        goals: &[],
+        path_type: params.path_type,
+        options: [0x1000_0008_20A1_4510, 2],
+        follower: 0,
+    };
+    let records = world.split_subpaths(&job, params, plan)?;
+    let mut paths = Vec::new();
+    let mut previous = world.first_node(plan);
+    for record in &records {
+        let mut path = RoutingPath::default();
+        if !world.fill_subpath(&job, plan, previous, record, 0, &mut path)? {
+            return Err(Unsupported);
+        }
+        previous = record.end;
+        paths.push(path);
+    }
+    if let Some(path) = paths.last_mut() {
+        world.close_route(path)?;
+    }
+    smooth_connections(world, &mut paths, params)?;
+    Ok(paths)
 }
 
 /// Answers of `RouteManager_RoutingBlockerCheck2d` by code, with refusals
@@ -185,4 +225,108 @@ pub(crate) fn blocker_answers() -> ([usize; 10], usize) {
     })
     .expect("search world");
     (codes, stopped)
+}
+
+/// Reconcile every engine-made helper of the save as its script does once it
+/// is placed by hand. Counts the helpers with passages by kind: left as saved,
+/// changed and refused.
+pub(crate) fn reconcile_helpers() -> std::collections::BTreeMap<String, [usize; 3]> {
+    let mut readers = super::super::READERS.lock().expect("reader lock");
+    let reader = readers.active.as_mut().expect("mounted reader");
+    let objects = reader.world.iter();
+    let helpers: Vec<_> = objects
+        .filter_map(|o| Some((o.group, o.guid, slot_portals::Kind::of_helper(o.catalog)?)))
+        .collect();
+    let mut counts = std::collections::BTreeMap::new();
+    for (lot, owner, kind) in helpers {
+        let passages = |reader: &Reader| -> Vec<_> {
+            let routing = reader.routing.as_ref().expect("routing");
+            routing.portals_for_owner(lot, owner).copied().collect()
+        };
+        let saved = passages(reader);
+        if saved.is_empty() {
+            continue;
+        }
+        let place = match slot_portals::reconcile(reader, owner, 0) {
+            Ok(false) => 0,
+            Ok(true) => 1,
+            Err(_) => 2,
+        };
+        if place != 0 {
+            println!(
+                "{kind:?} {owner:016X} on {lot:016X}: {} passages, now {}",
+                saved.len(),
+                passages(reader).len()
+            );
+        }
+        counts.entry(format!("{kind:?}")).or_insert([0; 3])[place] += 1;
+    }
+    counts
+}
+
+/// How many lines along the lanes of saved stairs, on the level of their lower
+/// end, are clear and closed for a route that may pass movable obstacles.
+pub(crate) fn lines_over_stairs() -> [usize; 2] {
+    let ends = stair_ends();
+    let readers = super::super::READERS.lock().expect("reader lock");
+    let reader = readers.active.as_ref().expect("mounted reader");
+    let params = PlanParams {
+        path_type: 0x2110,
+        pedestrian: true,
+        ..PlanParams::default()
+    };
+    let mut counts = [0; 2];
+    super::obstruction::query_world(reader, RouteFilter::default(), |world| {
+        for lane in ends.chunks_exact(2) {
+            let [([id, _], from, _), (_, to, _)] = [lane[0], lane[1]];
+            let lot = world.lot(id).ok_or(Unsupported)?;
+            let level = from.level.min(to.level);
+            let [from, to] = [from, to].map(|end| {
+                let [x, z] = lot.world_xz([end.x, end.z]);
+                PlanPoint { x, z, level }
+            });
+            let clear = world.lot_ray(id, from, to, &params, true)?;
+            counts[usize::from(!clear)] += 1;
+        }
+        Ok(())
+    })
+    .expect("search world");
+    counts
+}
+
+/// Every end of a stair passage with its lot, its owner and the class of the
+/// grid cell it lies in, in the order of the lot tables.
+pub(crate) fn stair_ends() -> Vec<([u64; 2], NodePoint, Option<i8>)> {
+    let readers = super::super::READERS.lock().expect("reader lock");
+    let reader = readers.active.as_ref().expect("mounted reader");
+    let routing = reader.routing.as_ref().expect("routing");
+    let params = PlanParams {
+        path_type: 0x2110,
+        pedestrian: true,
+        ..PlanParams::default()
+    };
+    let mut ends = Vec::new();
+    super::obstruction::query_world(reader, RouteFilter::default(), |world| {
+        for lot in &routing.lots {
+            let Some(map) = world.lot_portals(lot.id(), None) else {
+                continue;
+            };
+            let cache = map.plan_cache(&params);
+            for portal in &map.lot.connectivity.portal_list {
+                let owner = reader.world.handle_for_guid(portal.owner);
+                let catalog = owner.and_then(|handle| reader.world.get(handle)?.catalog);
+                if slot_portals::Kind::of_helper(catalog) != Some(slot_portals::Kind::Stairs) {
+                    continue;
+                }
+                for end in portal.ends {
+                    let geometry = map.lot.geometry.as_ref().ok_or(Unsupported)?;
+                    let class = geometry.cell(end, &cache)?.map(|cell| cell.class);
+                    ends.push(([lot.id(), portal.owner], end, class));
+                }
+            }
+        }
+        Ok(())
+    })
+    .expect("search world");
+    ends
 }

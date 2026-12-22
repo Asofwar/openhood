@@ -261,7 +261,8 @@ fn renders_installed_lot_ground_and_catalog_objects() -> anyhow::Result<()> {
             .unwrap();
         assert_eq!((mirror.level, mirror.room), (0, Some(room)));
     }
-    assert_eq!(spec.objects.len(), 58);
+    // 58 saved objects and the borders of the flower beds: 18 segments and 18 posts.
+    assert_eq!(spec.objects.len(), 94);
     let ground = spec.floors.iter().filter(|floor| floor.level == 0).count();
     assert_eq!(ground, 177);
     let upper: std::collections::BTreeSet<_> = spec
@@ -287,7 +288,7 @@ fn renders_installed_lot_ground_and_catalog_objects() -> anyhow::Result<()> {
         assert_eq!(
             visible.iter().any(|&index| {
                 let part = &actual_building.parts()[index];
-                part.kind == StructureKind::Wall && part.id == 0
+                part.kind == StructureKind::Wall && part.id == 0 && !part.lowered()
             }),
             should_draw,
             "cutaway of the west-facing wall at eye X={eye_x}"
@@ -421,7 +422,8 @@ fn renders_installed_lot_ground_and_catalog_objects() -> anyhow::Result<()> {
     for entry in room_indices {
         oh_formats::lot::room_grid::parse_index(&world.read(entry)?)?;
     }
-    assert!(spec.materials.iter().any(|material| {
+    // The gables are walls with finishes of their own, not cut out of the distance model.
+    assert!(!spec.materials.iter().any(|material| {
         material.texture.is_some_and(|texture| {
             texture.0.type_id == oh_formats::types::DDS
                 && texture.0.group == imposter.group
@@ -541,7 +543,7 @@ fn renders_installed_lot_ground_and_catalog_objects() -> anyhow::Result<()> {
     {
         println!("{issue}");
     }
-    assert_eq!(status.drawn, 57, "{:?}", status.issues);
+    assert_eq!(status.drawn, 93, "{:?}", status.issues);
     assert!(status
         .issues
         .iter()
@@ -553,7 +555,7 @@ fn renders_installed_lot_ground_and_catalog_objects() -> anyhow::Result<()> {
     assert!(status.next_animation_frame.is_some());
     assert!(
         status.issues.iter().any(|issue| {
-            issue.contains("finish programs identified for 130 wall sides and 309 floor cells")
+            issue.contains("finish programs identified for 178 wall sides and 309 floor cells")
         }),
         "{:?}",
         status.issues

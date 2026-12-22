@@ -4,7 +4,10 @@ use std::{
     marker::PhantomData,
     ops::Deref,
     panic::{catch_unwind, AssertUnwindSafe},
-    sync::{Arc, Condvar, Mutex, OnceLock, Weak},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Condvar, Mutex, OnceLock, Weak,
+    },
     thread,
 };
 
@@ -173,8 +176,16 @@ impl AssetServer {
     ///
     /// Idle entries can be evicted. A decode that cannot fit alongside pinned
     /// entries reports failure. Worker scratch allocations are outside this limit.
+    /// These servers load scenery while the game runs, so of the
+    /// workers of all of them only one at a time does not yield to it.
     pub fn with_resident_limit(vfs: Vfs, workers: usize, budget_bytes: usize) -> Result<Self> {
         Self::open(vfs, workers, budget_bytes, true)
+    }
+
+    /// Tells whether the scenery of this server is on screen. If not, it gives
+    /// way to the one that is.
+    pub fn set_watched(&self, watched: bool) {
+        self.shared.watched.store(watched, Ordering::Relaxed);
     }
 
     fn open(vfs: Vfs, workers: usize, budget_bytes: usize, strict: bool) -> Result<Self> {
@@ -184,6 +195,7 @@ impl AssetServer {
                 vfs,
                 available: Condvar::new(),
                 strict,
+                watched: AtomicBool::new(true),
                 cache: Mutex::new(Cache {
                     metrics: Metrics {
                         budget_bytes,
@@ -329,6 +341,8 @@ impl Drop for AssetServer {
 struct Shared {
     vfs: Vfs,
     available: Condvar,
+    /// This scenery is on screen, that of a neighbour gives way to it.
+    watched: AtomicBool,
     strict: bool,
     cache: Mutex<Cache>,
 }
@@ -357,8 +371,13 @@ impl Shared {
                 #[cfg(feature = "profiling")]
                 let _zone = tracy_client::Client::running()
                     .map(|client| client.span(tracy_client::span_location!("Decode resource"), 0));
-                catch_unwind(AssertUnwindSafe(|| decoder(&self.vfs, key.1)))
-                    .unwrap_or_else(|_| Err(anyhow::anyhow!("decoder panicked for {}", key.1)))
+                let decode = || catch_unwind(AssertUnwindSafe(|| decoder(&self.vfs, key.1)));
+                if self.strict {
+                    crate::background::share(self.watched.load(Ordering::Relaxed), decode)
+                } else {
+                    decode()
+                }
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("decoder panicked for {}", key.1)))
             };
             let mut cache = self.cache.lock().unwrap();
             cache.running -= 1;

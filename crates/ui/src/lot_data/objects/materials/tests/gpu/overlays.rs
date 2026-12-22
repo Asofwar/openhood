@@ -117,15 +117,7 @@ fn installed_scratch_and_reset_match_each_furniture_lod() -> Result<()> {
     let target = RenderTarget::new(&view.device, [512; 2]);
     let output = std::env::var_os("OPENHOOD_TEST_OVERLAY_OUTPUT").map(PathBuf::from);
     for (index, lod) in levels.iter().enumerate() {
-        let center = Vec3::from_array(
-            objects.placements[0]
-                .transform
-                .transform_point(lod.mesh.center),
-        );
-        let eye = center + Vec3::new(0.5, 0.6, 1.).normalize() * (lod.mesh.radius * 2.7);
-        objects.lod_distance =
-            eye.distance(objects.placements[0].position) / 2f32.powf(index as f32 - 0.5);
-        let camera = CameraView::look_at(eye.to_array(), center.to_array(), 1., [0.001, 50.])?;
+        let camera = lod_view(&mut objects, &levels, index, Vec3::new(0.5, 0.6, 1.), 2.7)?;
         let mut draw = |active: bool| -> Result<_> {
             let overlay = active.then_some(scratch);
             objects.set_object_overlays(overlay.as_slice());

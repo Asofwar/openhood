@@ -20,7 +20,13 @@ pub(super) fn lot_query_candidates(
             let mut reference = candidates.clone();
             lot_candidates_reference(reader, lot, room, &mut reference);
             lot_candidates_cached(reader, lot, room, candidates);
-            check_cached("lot query", candidates, reference);
+            check_cached(candidates, reference, || {
+                let entry = match kind {
+                    QueryKind::Collect => "Query_GetObjectsOnLot",
+                    QueryKind::Count => "Query_CountObjectsOnLot",
+                };
+                format!("{entry} lot={lot:016X} room={room}")
+            });
         }
     })
 }
@@ -34,7 +40,7 @@ pub(super) fn transfer_saved(reader: &mut Reader, guid: u64, destination: u64) {
         .joined_managers
         .insert(guid, (destination, reader.manager_adds));
     reader.locations.moved(guid);
-    reader.query_revision = reader.query_revision.wrapping_add(1);
+    reader.touch(guid);
 }
 
 /// The same change for a created item. One that no manager held only joins.
@@ -49,7 +55,7 @@ pub(super) fn transfer_created(reader: &mut Reader, guid: u64, destination: u64)
     reader.object_tuning.forget(guid);
     reader.locations.moved(guid);
     super::motion::place_created(reader, guid);
-    reader.query_revision = reader.query_revision.wrapping_add(1);
+    reader.touch(guid);
     true
 }
 

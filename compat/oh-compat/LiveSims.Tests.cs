@@ -151,6 +151,10 @@ public static class LiveSimsTests
         values[2] = 3f;
         values[3] = follows > 0 ? 7.5f : float.NaN;
         values[4] = refused;
+        values[5] = 0.004f;
+        values[6] = 1f;
+        values[7] = float.NaN;
+        values[8] = 0f;
         return follows;
     }
 
@@ -209,7 +213,7 @@ public static class LiveSimsTests
             + " lot=000000000000AE66 home=none active=1 pos=1.5,-2,3 refused=0 interaction=none posture=Actors.Standing asleep=0"
             + " queue=0 head=none route=none lod=low updated=none hunger=none energy=none bladder=none hygiene=none social=none fun=none held=none"
             + " venue=Residential with=none meta=1 disabled=0 inturn=0 emptyfor=none last=none lastseen=none begun=0 lastok=0 lastauto=0"
-            + " exit=None mood=0 job=none role=none service=none hidden=0",
+            + " exit=None mood=0 job=none role=none service=none hidden=0 opacity=0.004 shown=1 room=none outside=0",
             "an idle Sim: " + Log[0]);
         Require(Log[1].StartsWith("SIM_HOUR_END tick=0 hour=10 sims=1 cut=0 failed=0 ms="), "the cost: " + Log[1]);
 
@@ -325,7 +329,7 @@ public static class LiveSimsTests
         Require(Log[0].EndsWith(" held=energy|bladder venue=Pool"
             + " with=Situations.GroupingSituation(leader=0000000000000011,members=2,check=1)|Situations.Party"
             + " meta=0 disabled=2 inturn=1 emptyfor=59 last=Interactions.Work lastseen=60 begun=1 lastok=1 lastauto=0"
-            + " exit=Finished|Canceled mood=-31 job=Interactions.Work role=Actors.Clerk service=Actors.Postman hidden=1"),
+            + " exit=Finished|Canceled mood=-31 job=Interactions.Work role=Actors.Clerk service=Actors.Postman hidden=1 opacity=0.004 shown=1 room=none outside=0"),
             "why a Sim stands: " + Log[0]);
         group.mLeader = null;
         group.mParticipants = null;
@@ -394,7 +398,7 @@ public static class LiveSimsTests
 
     private static void VerifyNative()
     {
-        var values = new float[5];
+        var values = new float[9];
         object answer = trace.GetMethod("Read", BindingFlags.Static | BindingFlags.NonPublic)
             .Invoke(null, new object[] { 7UL, values, 0UL });
         Require((int)answer == -1 && Array.TrueForAll(values, float.IsNaN), "no saved world, no place");

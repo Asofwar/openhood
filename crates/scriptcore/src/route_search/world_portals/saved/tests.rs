@@ -146,6 +146,129 @@ fn a_closed_nearest_member_can_leave_an_open_exit_unreachable() {
     }
 }
 
+/// Joins two areas by a door that no path type may use.
+fn add_door(path: &mut LotConnectivity, sides: [u16; 2], ends: [NodePoint; 2], cost: f32) {
+    let door = Arc::new(PortalObject {
+        id: 9,
+        owner: 129,
+        sides,
+        ends,
+        cost,
+        ..PortalObject::default()
+    });
+    path.resize_areas(sides.map(usize::from).into_iter().max().unwrap() + 1);
+    for area in sides {
+        let area = &mut path.areas[usize::from(area)];
+        area.connected = true;
+        area.components.push(0);
+        area.portals.push(Some(Arc::clone(&door)));
+        area.links.push(vec![]);
+    }
+    path.portal_list.push(door);
+}
+
+/// Closed cells part a room from the outside, and only a door leads through
+/// them. A plan takes the door, the walk does not.
+#[test]
+fn a_walk_without_a_plan_does_not_pass_a_door_in_a_wall() {
+    // Without questions the door is open.
+    assert!(plan_through_a_door(None));
+}
+
+/// The script's answer about the door decides whether the plan succeeds.
+#[test]
+fn a_door_that_the_script_locks_ends_the_only_plan() {
+    use crate::route_search::planner::portal_state::{LOCKED, UNLOCKED};
+    assert!(plan_through_a_door(Some(UNLOCKED)));
+    assert!(!plan_through_a_door(Some(LOCKED)));
+}
+
+/// Whether a plan leads out of the room when the script gives `answer`.
+fn plan_through_a_door(answer: Option<u32>) -> bool {
+    use crate::route_search::{planner::portal_walk::walk, world_callbacks::PortalCalls};
+    let mut door = crate::route_search::world::tests::object(129, [0.6, 0.0, 0.25], Some(0));
+    door.group = 0x77;
+    let objs = NativeObjects::from_saved([door]).unwrap();
+    let package = lot_package(0.0, [1, 1]);
+    // The answer to the only question, which the first pass meets.
+    let mut calls = PortalCalls::new(1);
+    let mut asked = 0;
+    loop {
+        let mut world =
+            SavedSearchWorld::new(&objs, &package, [0x77], None, &|_, _| Some(0.0)).unwrap();
+        let grids = &mut Arc::make_mut(&mut world.candidate.lots)[0];
+        grids.rooms[2] = grids.rooms[0].clone();
+        let mut f = Fixture::on_floor(0);
+        let floor = f.shape(7, 10, 0, 1.0, 0);
+        let wall = f.shape(6, 21, 10, 1.0, 0);
+        // The eight one-metre cells around x and z from 0 to 1. A wall from edge
+        // to edge is no bar: the search passes from a root edge to the opposite one.
+        f.leaf(0, &[(floor, u64::MAX), (wall, 0x07_0507)]);
+        let mut lot = f.lot();
+        let path = &mut lot.connectivity;
+        path.lot_id = 0x77;
+        path.shared_area = 4;
+        path.tunnels_built = true;
+        path.lock_callbacks = answer.is_some();
+        let at = |x| PlanPoint {
+            x,
+            z: 0.25,
+            level: 0,
+        };
+        let [room, outside] = [0.5, 2.5].map(|x| {
+            let point = path.local(at(x));
+            world.grids(0x77).unwrap().portal_area(point).unwrap()
+        });
+        assert_eq!((room, outside), (17, 4));
+        let ends = [path.local(at(0.6)), path.local(at(2.25))];
+        add_door(path, [room, outside], ends, 1.0);
+        world.callbacks = Some(&calls);
+        world.portals = Arc::from([(0x77, lot)]);
+        let map = world.lot_portals(0x77, Some(0x100)).unwrap();
+        let call = job::PlanCall {
+            params: &job::PlanParams {
+                path_type: 0x100,
+                ..job::PlanParams::default()
+            },
+            starts: &[job::StartRecord {
+                x: 0.5,
+                z: 0.25,
+                ..job::StartRecord::default()
+            }],
+            goals: &[job::GoalRecord {
+                x: 2.5,
+                z: 0.25,
+                weight: 1.0,
+                ..job::GoalRecord::default()
+            }],
+            goal: at(2.5),
+            weight: 1.0,
+            flags: 0,
+            mode: 0,
+        };
+        let mut path = map.lot.connectivity.clone();
+        let plan = walk(&map, &mut path, &call, job::PlanOutput::Plan).unwrap();
+        let planned = plan.answer.status == 0;
+        assert!(plan.used_portals);
+        assert_eq!(map.walkable(at(0.5), at(0.6)), Ok(true));
+        assert_eq!(map.walkable(at(0.5), at(2.5)), Ok(false));
+        if calls.finished() {
+            assert_eq!(asked > 0, answer.is_some());
+            return planned;
+        }
+        asked += calls
+            .answer(
+                |query| {
+                    assert_eq!(query.owner, 129);
+                    answer.ok_or(Unsupported)
+                },
+                || true,
+            )
+            .asked;
+        assert!(asked < 20);
+    }
+}
+
 /// One door, closed to the path type of the plan, leads from the room of the
 /// point to the exits. The original's shore search has no plan parameters.
 #[test]
@@ -159,42 +282,31 @@ fn a_search_without_a_plan_passes_a_locked_door_but_walks_through_none() {
         z: 0.5,
         level: -1,
     };
-    let mut lot = exterior(1);
-    let path = &mut lot.connectivity;
-    let room = world.grids(0x77).unwrap().portal_area(path.local(at(0.5)));
-    let room = room.unwrap();
+    let room = exterior(1).connectivity.local(at(0.5));
+    let room = world.grids(0x77).unwrap().portal_area(room).unwrap();
     let outside = room + 1;
-    path.shared_area = outside;
-    path.areas.clear();
-    path.resize_areas(usize::from(outside) + 1);
-    let end = path.local(at(1.5));
-    let door = Arc::new(PortalObject {
-        id: 9,
-        owner: 129,
-        sides: [room, outside],
-        ends: [end; 2],
-        cost: 1.0,
-        ..PortalObject::default()
-    });
-    for area in [room, outside] {
-        let area = &mut path.areas[usize::from(area)];
-        area.connected = true;
-        area.components.push(0);
-        area.portals.push(Some(Arc::clone(&door)));
-        area.links.push(vec![]);
-    }
-    // A second component, or no search is needed.
-    path.areas[usize::from(outside)].components.push(1);
-    path.portal_list.push(door);
-    world.portals = Arc::from([(0x77, lot)]);
-    let map = world.lot_portals(0x77, None).unwrap();
     let plan = job::PlanParams {
         path_type: 0x105,
         ..job::PlanParams::default()
     };
-    assert_eq!(map.reached_exits(Some(&plan), at(0.5), true), Ok(vec![]));
-    assert_eq!(map.reached_exits(None, at(0.5), true), Ok(vec![0]));
+    // A price of 1e6 closes the door for every search.
+    for (cost, reached) in [(1.0, vec![0]), (1e6, vec![])] {
+        let mut lot = exterior(1);
+        let path = &mut lot.connectivity;
+        path.shared_area = outside;
+        path.areas.clear();
+        let ends = [path.local(at(1.5)); 2];
+        add_door(path, [room, outside], ends, cost);
+        // A second component, or no search is needed.
+        path.areas[usize::from(outside)].components.push(1);
+        world.portals = Arc::from([(0x77, lot)]);
+        let map = world.lot_portals(0x77, None).unwrap();
+        assert_eq!(map.reached_exits(Some(&plan), at(0.5), true), Ok(vec![]));
+        assert_eq!(map.reached_exits(None, at(0.5), true), Ok(reached));
+    }
 
+    world.portals = Arc::from([(0x77, exterior(1))]);
+    let map = world.lot_portals(0x77, None).unwrap();
     assert_eq!(map.walkable(at(0.5), at(1.5)), Ok(true));
     world.portals = Arc::from([(0x77, exterior(8))]);
     let map = world.lot_portals(0x77, None).unwrap();

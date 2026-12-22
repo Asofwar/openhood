@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{collections::BTreeMap, fs, path::Path, str::FromStr};
 
 use anyhow::{ensure, Context, Result};
 
@@ -17,25 +17,53 @@ pub fn active_lot_objects_high_lod(game: &Path, user: &Path) -> Result<Option<bo
     selected_flag(game, user, "ForceActiveLotObjectsToHighLOD")
 }
 
+/// Reads the camera speed, in metres per second, above which a game with one
+/// detailed lot (`MaxActiveLots = 1`) keeps that lot. The profile may ask for
+/// more lots and a higher speed, which only suits a renderer that shows them.
+pub fn one_lot_camera_speed(game: &Path) -> Result<Option<f32>> {
+    read_graphics_rules(game, SPEED, parse_one_lot_speed)
+}
+
+const SPEED: &str = "CameraSpeedThreshold";
+
+fn parse_one_lot_speed(rules: &str) -> Result<Option<f32>> {
+    parse_property(rules, SPEED, "[options]\nmaxactivelots = 1\n", "")
+}
+
 fn selected_flag(game: &Path, user: &Path, property: &str) -> Result<Option<bool>> {
+    selected_property(game, user, property)
+}
+
+fn selected_property<T>(game: &Path, user: &Path, property: &str) -> Result<Option<T>>
+where
+    T: FromStr<Err: std::error::Error + Send + Sync + 'static>,
+{
     let options = fs::read_to_string(user.join("Options.ini")).unwrap_or_default();
     let defaults = fs::read_to_string(user.join("DeviceConfig.log")).unwrap_or_default();
     if options.is_empty() && defaults.is_empty() {
         return Ok(None);
     }
     read_graphics_rules(game, property, |rules| {
-        parse_flag(rules, property, &options, &defaults)
+        parse_property(rules, property, &options, &defaults)
     })
 }
 
 #[cfg(test)]
 fn parse_shadows(rules: &str, options: &str, defaults: &str) -> Result<Option<bool>> {
-    parse_flag(rules, "RenderShadowsEnabled", options, defaults)
+    parse_property(rules, "RenderShadowsEnabled", options, defaults)
 }
 
 // Device defaults already contain the hardware choice. Only the installed
-// setting numbers and their literal boolean properties are needed here.
-fn parse_flag(rules: &str, property: &str, options: &str, defaults: &str) -> Result<Option<bool>> {
+// setting numbers and their literal properties are needed here.
+fn parse_property<T>(
+    rules: &str,
+    property: &str,
+    options: &str,
+    defaults: &str,
+) -> Result<Option<T>>
+where
+    T: FromStr<Err: std::error::Error + Send + Sync + 'static>,
+{
     let mut symbols = BTreeMap::new();
     let mut flag = None;
     let mut lines = rule_lines(rules);
@@ -62,9 +90,10 @@ fn parse_flag(rules: &str, property: &str, options: &str, defaults: &str) -> Res
                     break;
                 }
                 (Some("setting"), Some(name), _) => {
-                    setting = name
-                        .strip_prefix('$')
-                        .and_then(|symbol| symbols.get(symbol).copied());
+                    setting = match name.strip_prefix('$') {
+                        Some(symbol) => symbols.get(symbol).copied(),
+                        None => name.parse().ok(),
+                    };
                     if let Some(number) = setting {
                         settings.entry(number).or_insert(None);
                     }
@@ -157,6 +186,26 @@ end
     }
 
     #[test]
+    fn the_number_of_active_lots_selects_the_camera_speed_threshold() -> Result<()> {
+        let rules = "
+option MaxActiveLots
+    setting 1
+        prop $ConfigGroup MaxActiveLots 1
+        prop $ConfigGroup CameraSpeedThreshold 1.5
+    setting 6
+        prop $ConfigGroup MaxActiveLots 6
+        prop $ConfigGroup CameraSpeedThreshold 24.0
+end
+";
+        assert_eq!(parse_one_lot_speed(rules)?, Some(1.5));
+        let speed = |options| parse_property::<f32>(rules, SPEED, options, "");
+        assert_eq!(speed("[options]\nmaxactivelots = 1\n")?, Some(1.5));
+        assert_eq!(speed("[options]\nmaxactivelots = 6\n")?, Some(24.));
+        assert_eq!(speed("[options]\nmaxactivelots = 5\n")?, None);
+        Ok(())
+    }
+
+    #[test]
     fn texture_quality_selects_the_active_lot_high_lod_flag() -> Result<()> {
         let rules = r#"
 seti Low 1
@@ -169,7 +218,7 @@ option TextureQuality
         prop $ConfigGroup ForceActiveLotObjectsToHighLOD true
 end
 "#;
-        let flag = |options| parse_flag(rules, "ForceActiveLotObjectsToHighLOD", options, "");
+        let flag = |options| parse_property(rules, "ForceActiveLotObjectsToHighLOD", options, "");
         assert_eq!(flag("TextureQuality=1")?, Some(false));
         assert_eq!(flag("texturequality = 2")?, Some(true));
         assert_eq!(flag("TextureQuality=7")?, None);

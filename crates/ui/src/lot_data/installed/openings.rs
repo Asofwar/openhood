@@ -5,11 +5,15 @@ use glam::{Mat2, Vec2};
 use oh_dbpf::Tgi;
 use oh_formats::lot::PlacementLocation;
 use oh_formats::objd::{self, DirectedWallCutout};
+use oh_formats::{footprint, types};
 use oh_render::preview::PixelLayout;
 use oh_vfs::Vfs;
 use oh_world::lot::{LotSpec, ObjectSpec, Opening};
 
-use crate::{lot_data::objects, viewer_data::TextureOptions};
+use crate::{
+    lot_data::objects::{self, place_line, Behind, Contact, Stand, WallObjects},
+    viewer_data::TextureOptions,
+};
 
 const GRID_EPSILON: f32 = 0.001;
 // Matches the alpha-test threshold in the object and shadow preview shaders.
@@ -21,13 +25,13 @@ use oh_world::lot_build::Opening as Live;
 struct Definition {
     walls: Vec<DirectedWallCutout>,
     floor: Option<objd::FloorCutout>,
-    hangs: bool,
+    contact: Option<Contact>,
     door: bool,
 }
 
 fn read_cutouts(vfs: &Vfs, key: Tgi) -> Result<Definition> {
     let entry = vfs
-        .get(&key)
+        .find(&key)
         .with_context(|| format!("missing OBJD {key}"))?;
     let bytes = vfs.read(&entry)?;
     let object = objd::catalog_entry(&bytes)?;
@@ -37,11 +41,69 @@ fn read_cutouts(vfs: &Vfs, key: Tgi) -> Result<Definition> {
         None
     };
     Ok(Definition {
-        hangs: object.hidden_by_lowered_walls(),
+        contact: contact(vfs, &object),
         door: !object.wall_cutouts.is_empty() && object.build_categories & (4 | 8 | 0x100) == 0,
         walls: object.wall_cutouts,
         floor,
     })
+}
+
+/// How a catalog object touches its walls, if it hides with them.
+pub(in crate::lot_data) fn wall_contact(vfs: &Vfs, key: Tgi) -> Option<Contact> {
+    read_cutouts(vfs, key).ok()?.contact
+}
+
+/// The lines of the wall cutouts, or the back of the object along its whole width.
+fn contact(vfs: &Vfs, object: &objd::Object) -> Option<Contact> {
+    if !object.hidden_by_lowered_walls() {
+        return None;
+    }
+    let mut holes = (object.wall_cutouts.iter())
+        .filter(|cut| cut.mask.is_some())
+        .peekable();
+    let lines = if holes.peek().is_some() {
+        holes
+            .filter(|cut| cut.mode == 0)
+            .map(|cut| [cut.start, cut.end])
+            .collect()
+    } else if object.backs_onto_wall() {
+        let [left, right] = back(placement_width(vfs, object).unwrap_or_default());
+        vec![[[left, BACK], [right, BACK]]]
+    } else {
+        Vec::new()
+    };
+    Some(Contact {
+        lines,
+        opening: object.fills_opening(),
+    })
+}
+
+/// Widens the X bounds of an object to at least the tile it stands on.
+fn back([left, right]: [f32; 2]) -> [f32; 2] {
+    if right - left > 1. {
+        [left, right]
+    } else {
+        [-0.5, 0.5]
+    }
+}
+
+/// The X bounds of the placement footprint on the object's own floor.
+fn placement_width(vfs: &Vfs, object: &objd::Object) -> Option<[f32; 2]> {
+    let read = |key: Tgi| vfs.read(&vfs.find(&key)?).ok();
+    let objk = read(object.model_link.filter(|key| key.type_id == types::OBJK)?)?;
+    let named = objd::parse_objk_footprint_keys(&objk).ok()?[0];
+    let key = named.or_else(|| {
+        let vpxy = read(objd::parse_objk(&objk).ok()??)?;
+        (objd::parse_vpxy_references(&vpxy).ok()?.into_iter())
+            .map(|reference| reference.key)
+            .find(|key| key.type_id == footprint::TYPE_ID)
+    })?;
+    let areas = footprint::parse(&read(key)?).ok()?.areas;
+    (areas.iter())
+        .filter(|area| area.level_offset == 0)
+        .flat_map(|area| &area.points)
+        .map(|point| [point[0]; 2])
+        .reduce(|[left, right], [x, _]| [left.min(x), right.max(x)])
 }
 
 /// Retain only the resolved initial placements. An owner's live rows
@@ -51,6 +113,27 @@ pub(in crate::lot_data) struct Saved {
     initial: Vec<Live>,
     original: BTreeMap<(u32, u32), Vec<Opening>>,
     doors: BTreeMap<u64, u32>,
+    fences: Fences,
+}
+
+/// The model of a fence on one edge.
+pub(in crate::lot_data) struct Section {
+    pub id: u32,
+    pub level: u32,
+    pub ends: [[u32; 2]; 2],
+}
+
+/// The placements that fences are built from.
+#[derive(Default)]
+pub(in crate::lot_data) struct Fences {
+    /// Sections a gate replaces, so without the caps of low walls.
+    pub sections: Vec<Section>,
+    /// Posts by level and grid point.
+    pub posts: Vec<(u32, [u32; 2], u32)>,
+    /// Edges with a low wall. An object in one leaves it whole.
+    pub low_walls: BTreeSet<u32>,
+    /// Models on low walls, which go out of sight when walls are lowered.
+    pub low_parts: BTreeSet<u32>,
 }
 
 #[derive(Default)]
@@ -58,15 +141,22 @@ pub(in crate::lot_data) struct Geometry {
     pub issues: Vec<String>,
     pub floors: Vec<Rectangle>,
     pub doors: BTreeMap<u32, BTreeSet<(u32, u32)>>,
+    /// Fence sections and posts that a gate stands in place of.
+    pub gates: BTreeSet<u32>,
 }
 
+/// Where the back of a wall object without a mask touches its wall, in tiles from the
+/// object along its own Z axis.
+const BACK: f32 = -0.5;
+
+/// Collects the holes objects cut, and the walls of every object that hides with them.
 pub(in crate::lot_data) fn collect(
-    lot: &LotSpec,
+    (lot, gables): (&LotSpec, &[GableWall]),
     vfs: &Vfs,
     lowest: i32,
     locations: &BTreeMap<u32, PlacementLocation>,
     owners: &BTreeMap<u32, u64>,
-) -> (Saved, BTreeSet<u32>, Vec<String>) {
+) -> (Saved, WallObjects, Vec<String>) {
     let mut saved = Saved::default();
     for w in &lot.walls {
         if !w.openings.is_empty() {
@@ -75,7 +165,7 @@ pub(in crate::lot_data) fn collect(
     }
     let mut definitions = BTreeMap::new();
     let mut issues = Vec::new();
-    let mut on_wall = BTreeSet::new();
+    let mut on_wall = WallObjects::new(lot, gables);
     for object in &lot.objects {
         let key = object.model.0;
         let Ok(def) = definitions
@@ -86,8 +176,26 @@ pub(in crate::lot_data) fn collect(
         };
         let owner = owners.get(&object.id).copied().unwrap_or_default();
         let location = locations.get(&object.id).copied();
-        if def.hangs {
-            on_wall.insert(object.id);
+        on_wall.learn(key, || def.contact.clone());
+        if let Some(contact) = &def.contact {
+            let [x, _, z] = object.position;
+            let drawn = Stand {
+                level: object.level,
+                origin: Vec2::new(x, z),
+                yaw: object.yaw,
+                scale: object.scale,
+            };
+            // Few saved Locations are off the walls that their models are drawn on.
+            let behind = [stand(object, location, lowest), Some(drawn)]
+                .into_iter()
+                .flatten()
+                .filter_map(|stand| on_wall.behind(key, stand))
+                .find(|behind| !behind.walls.is_empty())
+                .unwrap_or(Behind {
+                    opening: contact.opening,
+                    ..Behind::default()
+                });
+            on_wall.insert_saved(object.id, behind);
         }
         if def.door && owner != 0 {
             saved.doors.insert(owner, object.id);
@@ -141,6 +249,11 @@ pub(in crate::lot_data) fn collect(
 }
 
 impl Saved {
+    /// Opens these fences too wherever an object cuts through them.
+    pub(in crate::lot_data) fn with_fences(self, fences: Fences) -> Self {
+        Self { fences, ..self }
+    }
+
     pub(in crate::lot_data) fn apply(
         &self,
         lot: &mut LotSpec,
@@ -169,6 +282,8 @@ impl Saved {
             .iter()
             .filter(|row| !overridden.contains(&(row.owner, row.kind == Live::WALL)));
         let mut masks = BTreeMap::new();
+        let mut crossed = BTreeSet::new();
+        let mut joints = BTreeSet::new();
         for row in initial.chain(live) {
             let Some(texture) = row.mask() else { continue };
             let Some(level) = row
@@ -178,11 +293,45 @@ impl Saved {
             else {
                 continue;
             };
+            let [a, b] = [row.a, row.b].map(Vec2::from_array);
+            let mut matched = false;
+            if row.kind == Live::WALL {
+                let sections = self.fences.sections.iter();
+                for section in sections.filter(|section| section.level == level) {
+                    if wall_coordinates(section.ends, lot.cell_size, a, b).is_none() {
+                        continue;
+                    }
+                    matched = true;
+                    result.gates.insert(section.id);
+                    if !crossed.insert((row.owner, section.id)) {
+                        continue;
+                    }
+                    // No post stands between two sections of the same gate.
+                    for point in section.ends {
+                        if !joints.insert((row.owner, level, point)) {
+                            let posts = self.fences.posts.iter();
+                            result.gates.extend(
+                                posts
+                                    .filter(|post| (post.0, post.1) == (level, point))
+                                    .map(|post| post.2),
+                            );
+                        }
+                    }
+                }
+            }
+            let low_wall = lot.walls.iter().any(|wall| {
+                wall.level == level
+                    && self.fences.low_walls.contains(&wall.id)
+                    && wall_coordinates([wall.from, wall.to], lot.cell_size, a, b).is_some()
+            });
+            matched |= low_wall;
             let runs = match masks
                 .entry(texture)
                 .or_insert_with(|| read_mask(vfs, texture))
             {
                 Ok(runs) => runs,
+                // A gate needs no mask: its whole section is gone.
+                Err(_) if matched => continue,
                 Err(error) => {
                     result
                         .issues
@@ -196,12 +345,13 @@ impl Saved {
                     .extend(runs.iter().map(|span| Rectangle::new(level, row, span)));
                 continue;
             }
-            let [a, b] = [row.a, row.b].map(Vec2::from_array);
-            let mut matched = false;
             for wall in lot.walls.iter_mut().filter(|w| w.level == level) {
                 let ends = [wall.from, wall.to];
                 if let Some(along) = wall_coordinates(ends, lot.cell_size, a, b) {
                     matched = true;
+                    if self.fences.low_walls.contains(&wall.id) {
+                        continue;
+                    }
                     append_openings(&mut wall.openings, wall.height, along, runs);
                     if let Some(&id) = self.doors.get(&row.owner) {
                         result
@@ -240,6 +390,17 @@ fn cut_line(
     if cut.mode != 0 {
         return None;
     }
+    let stand = stand(object, location, lowest_level)?;
+    let (a, b) = place_line(stand, [cut.start, cut.end])?;
+    Some((stand.level, a, b))
+}
+
+/// Where an object meets its walls.
+fn stand(
+    object: &ObjectSpec,
+    location: Option<PlacementLocation>,
+    lowest_level: i32,
+) -> Option<Stand> {
     let (level, origin) = match location {
         // A saved object cuts at its saved Location tile and level.
         Some(location) => {
@@ -252,21 +413,12 @@ fn cut_line(
         }
         None => return None,
     };
-    let ([ax, az], [bx, bz]) = (cut.start, cut.end);
-    let rotation = Mat2::from_angle(-object.yaw);
-    let map = |x, z| {
-        (origin + rotation * Vec2::new(x, z) * object.scale).map(|value| {
-            let snapped = value.round();
-            if (value - snapped).abs() <= GRID_EPSILON {
-                snapped
-            } else {
-                value
-            }
-        })
-    };
-    let (a, b) = (map(ax, az), map(bx, bz));
-    (a.is_finite() && b.is_finite() && a.distance_squared(b) > GRID_EPSILON.powi(2))
-        .then_some((level, a, b))
+    Some(Stand {
+        level,
+        origin,
+        yaw: object.yaw,
+        scale: object.scale,
+    })
 }
 
 fn wall_coordinates([from, to]: [[u32; 2]; 2], cell: f32, a: Vec2, b: Vec2) -> Option<[f32; 2]> {
@@ -401,6 +553,77 @@ mod tests {
     }
 
     #[test]
+    fn a_gate_takes_the_place_of_its_fence_sections() -> Result<()> {
+        let mut lot = crate::lot_data::demo::courtyard();
+        lot.walls.truncate(1);
+        let low = lot.walls[0].id;
+        let [from, to] = [lot.walls[0].from, lot.walls[0].to];
+        lot.walls[0].openings.clear();
+        let level = lot.walls[0].level;
+        let section = |id, from, to| Section {
+            id,
+            level,
+            ends: [from, to],
+        };
+        let gate = |owner, a: [u32; 2], b: [u32; 2]| {
+            let [a, b] = [a, b].map(|p| p.map(|c| c as f32 * lot.cell_size));
+            Live {
+                owner,
+                kind: Live::WALL,
+                level: level as i32,
+                a,
+                b,
+                ..Live::default()
+            }
+            .with_mask("00B2D882:00000000:0000000000000001".parse().unwrap())
+        };
+        let saved = Saved {
+            // A gate of one cell, a gate of two, and one in a low wall.
+            initial: vec![
+                gate(5, [1, 1], [1, 2]),
+                gate(6, [5, 1], [3, 1]),
+                gate(7, from, to),
+            ],
+            fences: Fences {
+                sections: vec![
+                    section(20, [1, 1], [1, 2]),
+                    section(21, [1, 2], [1, 3]),
+                    section(22, [3, 1], [4, 1]),
+                    section(23, [4, 1], [5, 1]),
+                    section(24, [5, 1], [6, 1]),
+                ],
+                posts: vec![
+                    (level, [1, 1], 30),
+                    (level, [1, 2], 31),
+                    (level, [3, 1], 32),
+                    (level, [4, 1], 33),
+                    (level + 1, [4, 1], 34),
+                    (level, [5, 1], 35),
+                ],
+                low_walls: BTreeSet::from([low]),
+                low_parts: BTreeSet::new(),
+            },
+            ..Default::default()
+        };
+        let vfs = Vfs::new(Vec::new())?;
+        // The post between the two halves of a gate goes with the sections.
+        let cuts = saved.apply(&mut lot, &mut [], &vfs, 0, &[]);
+        assert_eq!(cuts.gates, BTreeSet::from([20, 22, 23, 33]));
+        assert!(cuts.issues.is_empty(), "{:?}", cuts.issues);
+        assert!(lot.walls[0].openings.is_empty());
+
+        // A gate taken away during the session gives its sections back.
+        let gone = Live {
+            owner: 6,
+            kind: Live::CLEAR_WALL,
+            ..Live::default()
+        };
+        let cuts = saved.apply(&mut lot, &mut [], &vfs, 0, &[gone]);
+        assert_eq!(cuts.gates, BTreeSet::from([20]));
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires installed game and the Aurora Skies NHD"]
     fn aurora_wall_masks_follow_the_saved_location() -> Result<()> {
         let world = std::env::var_os("OPENHOOD_SAVED_LOT_NHD").context("set saved NHD")?;
@@ -416,8 +639,8 @@ mod tests {
         let mut sources = install.sources().to_vec();
         sources.push(oh_vfs::Source::new(world, 0));
         let vfs = Vfs::new(sources)?;
-        let (saved, _, mut issues) = collect(
-            &installed.spec,
+        let (saved, on_wall, mut issues) = collect(
+            (&installed.spec, &[]),
             &vfs,
             installed.catalog.lowest_level,
             &installed.catalog.object_appearance.wall_locations,
@@ -434,6 +657,36 @@ mod tests {
                 )
                 .issues,
         );
+        // An object that has not moved finds the same walls by its pose, as it will
+        // after a move, as by its saved Location.
+        let mut bound = 0;
+        let mut free = BTreeMap::<_, usize>::new();
+        let mut strays = Vec::new();
+        for object in &installed.spec.objects {
+            let Some(behind) = on_wall.get(object.id) else {
+                continue;
+            };
+            let [x, _, z] = object.position;
+            let stand = Stand {
+                level: object.level,
+                origin: Vec2::new(x, z),
+                yaw: object.yaw,
+                scale: object.scale,
+            };
+            bound += usize::from(!behind.walls.is_empty());
+            if behind.walls.is_empty() {
+                *free.entry(object.model.0).or_default() += 1;
+            }
+            let found = on_wall.behind(object.model.0, stand);
+            if found.as_ref() != Some(behind) {
+                strays.push((object.id, object.position, behind, found));
+            }
+        }
+        eprintln!(
+            "{bound} objects on walls, without one {free:?}, {} strays: {strays:?}",
+            strays.len()
+        );
+        assert!(bound > 0 && strays.is_empty());
         let opened = installed
             .spec
             .walls

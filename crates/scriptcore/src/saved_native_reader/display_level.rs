@@ -114,6 +114,25 @@ fn live_view_of(
     }
 }
 
+/// The lot that an editing mode keeps in full detail wherever the camera looks.
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+#[no_mangle]
+pub extern "system" fn openhood_edited_lot_v1() -> u64 {
+    super::tool_edit::play_mode()
+        .filter(|mode| mode.editor())
+        .and_then(|_| display_levels::active())
+        .unwrap_or(0)
+}
+
+/// Whether the world is in Build mode.
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+#[no_mangle]
+pub extern "system" fn openhood_build_mode_v1() -> i32 {
+    i32::from(super::tool_edit::play_mode() == Some(crate::user_tools::PlayMode::Build))
+}
+
 /// # Safety
 ///
 /// A non-null output must be writable for one `LiveViewV1`.
@@ -173,6 +192,19 @@ mod tests {
         assert_eq!(view.shown_level(), None);
         display_levels::with_lot(9, || Some(DisplayLevels::loaded(1, [0, 1], true)), |_| ());
         display_levels::set_active(9);
+        // Only an editing mode holds the active lot.
+        let set_mode = |mode| {
+            let mut readers = super::super::READERS.lock().unwrap();
+            readers.active.as_mut().unwrap().play_mode = mode;
+        };
+        assert_eq!(openhood_edited_lot_v1(), 0);
+        set_mode(crate::user_tools::PlayMode::Build);
+        assert_eq!(openhood_edited_lot_v1(), 9);
+        assert_eq!(openhood_build_mode_v1(), 1);
+        set_mode(crate::user_tools::PlayMode::Buy);
+        assert_eq!(openhood_edited_lot_v1(), 9);
+        assert_eq!(openhood_build_mode_v1(), 0);
+        set_mode(crate::user_tools::PlayMode::Live);
         crate::user_tools::init_manager();
         crate::user_tools::generic(301);
         let view = live_view().expect("a mounted world reports its view");

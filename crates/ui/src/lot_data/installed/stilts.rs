@@ -6,7 +6,7 @@ use oh_dbpf::{Package, Tgi};
 use oh_formats::{
     character_materials::Recipe,
     lot::{self, stilts},
-    objd, types,
+    objd,
 };
 use oh_vfs::Vfs;
 use oh_world::lot::{AssetKey, LotSpec, ObjectSpec};
@@ -49,15 +49,11 @@ pub(super) fn read(
 }
 
 fn model(vfs: &Vfs, product: Tgi) -> Result<(Tgi, f32)> {
-    let source = vfs.get(&product).context("missing foundation product")?;
+    let source = vfs.find(&product).context("missing foundation product")?;
     let proxy = objd::build::stilt_proxy(&vfs.read(&source)?)?;
-    let source = vfs.get(&proxy).context("missing foundation proxy")?;
+    let source = vfs.find(&proxy).context("missing foundation proxy")?;
     let data = vfs.read(&source)?;
-    let model = objd::parse_vpxy(&data)?
-        .into_iter()
-        .filter(|key| matches!(key.type_id, types::MODL | types::MLOD) && vfs.get(key).is_some())
-        .min_by_key(|key| key.type_id != types::MODL)
-        .context("missing foundation model")?;
+    let model = super::proxy_model(vfs, &data)?.context("missing foundation model")?;
     // Some meshes include a negative skirt that continues below the terrain.
     // Scale from the authored origin to the top, preserving that skirt.
     let height = objd::parse_vpxy_bounds(&data)?[1][1];

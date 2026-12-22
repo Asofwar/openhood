@@ -14,8 +14,8 @@ pub(super) use clearance::tool_slots;
 mod placement;
 #[cfg(native_stubs)]
 pub(super) use attach::{
-    advance, attach, attach_bone_in, attach_to_joint, refresh_owner, restore_attachment, Joint,
-    NO_BONE,
+    advance, attach, attach_bone_in, attach_to_joint, follow_saved_bones, refresh_owner,
+    restore_attachment, Joint, NO_BONE,
 };
 #[cfg(native_stubs)]
 pub(crate) use attach::{attach_bone, attach_to_slot, attach_with_offset, set_rig};
@@ -134,16 +134,50 @@ pub(super) fn release_children(reader: &mut Reader, owner: u64) -> anyhow::Resul
     use anyhow::Context;
 
     let bases = super::motion::shape_bases(reader, owner);
+    // The children get no new pose here, so each keeps the Location that it
+    // had with its parent.
+    let mut places: std::collections::HashMap<_, _> = reader
+        .world
+        .children(owner)
+        .filter_map(|child| {
+            let placed = reader.locations.get(&child.guid)?;
+            Some((child.guid, SavedPlacedLocation { ..*placed }))
+        })
+        .collect();
     let children = reader
         .world
         .release_children(owner)
         .context("cannot release the destroyed object's slot links")?;
     for guid in children {
-        after_detach(reader, guid);
+        propagate(reader, guid, places.remove(&guid), false);
     }
     let below = bases.into_iter().filter(|&(id, _)| id != owner).collect();
     super::motion::register_again(reader, below);
     Ok(())
+}
+
+/// Names a release after which the original writes no world pose back: the
+/// local pose becomes the world pose until something places the object.
+/// OpenHood leaves the object at its static place.
+#[cfg(native_stubs)]
+pub(super) fn trace_unplaced(reader: &Reader, guid: u64, via: &str) {
+    if !super::sacs::query_trace() {
+        return;
+    }
+    let world = &reader.world;
+    let object = world.handle_for_guid(guid).and_then(|h| world.get(h));
+    let Some(local) = object.and_then(|object| object.transform) else {
+        return;
+    };
+    if let Some(link) = local.parent {
+        eprintln!(
+            "SLOTS_UNPLACED via={via} object={guid:016X} parent={:016X} slot={:08X} local={:?} static={:?}",
+            link.guid,
+            link.slot_hash,
+            local.position,
+            world.transform_pose(guid).map(|pose| pose.position)
+        );
+    }
 }
 
 pub(super) fn detach(reader: &mut Reader, guid: u64) -> Option<bool> {
@@ -159,6 +193,19 @@ pub(super) fn detach(reader: &mut Reader, guid: u64) -> Option<bool> {
 }
 
 fn after_detach(reader: &mut Reader, guid: u64) {
+    #[cfg(native_stubs)]
+    let placed = if reader.routing.is_some() {
+        super::motion::relocate(reader, guid).unwrap_or_else(|(entry, check)| {
+            super::refuse_place_in(reader, entry, guid, &check);
+            // It has not moved, so the place it had with its parent is nearest.
+            let held = reader.locations.get(&guid);
+            let held = held.map(|placed| SavedPlacedLocation { ..*placed });
+            held.or_else(|| own_location(reader, guid))
+        })
+    } else {
+        own_location(reader, guid)
+    };
+    #[cfg(not(native_stubs))]
     let placed = own_location(reader, guid);
     propagate(reader, guid, placed, false);
 }
@@ -166,7 +213,7 @@ fn after_detach(reader: &mut Reader, guid: u64) {
 fn propagate(reader: &mut Reader, guid: u64, placed: Option<SavedPlacedLocation>, blocked: bool) {
     // The new root can move the object even when it holds no entry of its own.
     reader.locations.moved(guid);
-    reader.query_revision = reader.query_revision.wrapping_add(1);
+    reader.touch(guid);
     #[cfg(native_stubs)]
     {
         reader.particle_scene.forget_attachment(guid);

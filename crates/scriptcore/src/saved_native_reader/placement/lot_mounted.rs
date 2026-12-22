@@ -29,17 +29,23 @@ use std::{cell::OnceCell, collections::HashSet};
 
 #[cfg(test)]
 #[path = "lot_tests.rs"]
-mod tests;
+pub(in crate::saved_native_reader) mod tests;
 
+/// MustHaveLineOfSightToCenter.
+const IN_SIGHT: u32 = 1;
 const STAY_IN_ROOM: u32 = 2;
 const CHECK_TILE: u32 = 4;
+/// AllowPlacementInRoofs.
+const IN_ROOFS: u32 = 0x20;
 const MATERIAL: u32 = 0x800 | 0x1000 | 0x2_0000;
 // AllowOffLot only exempts an outline from the lot bounds. A Sim octagon at
 // a tile centre stays inside, and an area-free model has no outline.
-const LOT_FLAGS: u32 = STAY_IN_ROOM
+const LOT_FLAGS: u32 = IN_SIGHT
+    | STAY_IN_ROOM
     | CHECK_TILE
     | 8
     | ROUTABLE
+    | IN_ROOFS
     | TEMPORARY
     | STREETS
     | SIDEWALKS
@@ -57,7 +63,11 @@ const LOT_FLAGS: u32 = STAY_IN_ROOM
 /// test behaves as if they were clear. ForceSameDirection and AllowOnSlopes
 /// matter only off the lot.
 const IGNORED: u32 = IN_FRONT_OF_DOORS | TUNNELS | 0x4000 | PLATFORM_WALLS | 0x20_0000;
+/// The walls that separate rooms of definition 2. The sight test reads this
+/// graph, not the one of the diagonal walls.
+const ROOM_WALLS: u32 = 0x002e_7b1c;
 type Hit = ([f32; 3], f32);
+type Line = [[f32; 2]; 2];
 
 struct Probe {
     position: [f32; 3],
@@ -79,6 +89,10 @@ pub(super) struct Placement {
     from_pool: bool,
     /// Diagonal walls of the start level and of the level above it.
     walls: [OnceCell<Result<HashSet<[i32; 2]>, Unsupported>>; 2],
+    /// The exact start point on the lot.
+    eye: [f32; 2],
+    /// Walls of the start level that can hide a candidate from the start.
+    screens: OnceCell<Result<Vec<Line>, Unsupported>>,
     /// A candidate to test again once managed code has answered its questions.
     replay: Option<Replay>,
     /// Tiles taken from the search so far, for the trace.
@@ -93,10 +107,10 @@ struct Replay {
     index: usize,
 }
 
-fn diagonals(package: &Package, id: u64, level: i32) -> Result<HashSet<[i32; 2]>, Unsupported> {
+fn wall_graph(package: &Package, id: u64, group: u32) -> Result<lot::Walls, Unsupported> {
     let key = Tgi {
         type_id: types::LOT_WALL,
-        group: crate::save_handles::WALL_QUERY_GRAPH_GROUP,
+        group,
         instance: id,
     };
     let entry = package
@@ -105,7 +119,25 @@ fn diagonals(package: &Package, id: u64, level: i32) -> Result<HashSet<[i32; 2]>
         .find(|e| e.tgi == key)
         .ok_or(Unsupported)?;
     let bytes = package.read(entry).map_err(|_| Unsupported)?;
-    let graph = lot::parse_walls(&bytes).map_err(|_| Unsupported)?;
+    lot::parse_walls(&bytes).map_err(|_| Unsupported)
+}
+
+/// The walls of a level that block the sight. A wall counts for the level
+/// of its first end.
+fn screens(package: &Package, id: u64, level: i32) -> Result<Vec<Line>, Unsupported> {
+    let graph = wall_graph(package, id, ROOM_WALLS)?;
+    let ends = graph
+        .edges
+        .iter()
+        .map(|e| e.vertices.map(|v| &graph.vertices[&v]));
+    Ok(ends
+        .filter(|[first, _]| first.floor == level)
+        .map(|ends| ends.map(|end| end.position))
+        .collect())
+}
+
+fn diagonals(package: &Package, id: u64, level: i32) -> Result<HashSet<[i32; 2]>, Unsupported> {
+    let graph = wall_graph(package, id, crate::save_handles::WALL_QUERY_GRAPH_GROUP)?;
     let mut tiles = HashSet::new();
     for edge in graph.edges {
         let [a, b] = edge.vertices.map(|v| &graph.vertices[&v]);
@@ -148,10 +180,7 @@ impl Placement {
         if request.flags & depth::POND != 0 {
             return Ok(None);
         }
-        if request.flags & !LOT_FLAGS != 0
-            || request.initial >= 0
-            || (options.facings != 0 && options.facings & 255 == 0)
-        {
+        if request.flags & !LOT_FLAGS != 0 || (options.facings != 0 && options.facings & 255 == 0) {
             return refuse("lot_options", || {
                 format!(
                     "object={:016X} lot={:016X} flags={:#x} initial={} facings={:#x}",
@@ -225,6 +254,8 @@ impl Placement {
             level,
             from_pool,
             walls: Default::default(),
+            eye: [start.x, start.z],
+            screens: OnceCell::new(),
             replay: None,
             tried: 0,
             rejected: Rejected::default(),
@@ -392,6 +423,22 @@ impl Placement {
                 continue;
             }
             let centre = [x + 0.5, z + 0.5];
+            // The sight line keeps the start level, even for a raised tile.
+            if request.flags & IN_SIGHT != 0 {
+                let screens = self
+                    .screens
+                    .get_or_init(|| screens(package, self.lot, base))
+                    .as_ref()
+                    .map_err(|_| Unsupported);
+                let line = [self.eye, centre];
+                let hidden = Step::LotSight
+                    .named(screens, about)?
+                    .iter()
+                    .any(|wall| crate::save_handles::segment_crosses_wall(line, *wall));
+                if hidden {
+                    continue;
+                }
+            }
             let allowed = self
                 .rooms
                 .allows(|kind| world.placement_room(self.lot, level, centre, kind));
@@ -413,13 +460,13 @@ impl Placement {
             }
             // A roof piece of the candidate's own level covers the tile.
             // Below ground there are none.
-            if level >= 0 {
+            if level >= 0 && request.flags & IN_ROOFS == 0 {
                 let read = || Roofs::read(package, self.lot, [width, depth]);
                 let covered = match &mut roofs {
                     Some(roofs) => Ok(roofs),
                     none => read().map(|roofs| none.insert(roofs)),
                 }
-                .and_then(|roofs| roofs.covers(package, centre, level, true))
+                .map(|roofs| roofs.covers(package, centre, level, true))
                 .map_err(|_| Unsupported);
                 if Step::LotRoof.named(covered, about)? {
                     continue;

@@ -393,3 +393,55 @@ fn invalid_v4_records_discard_even_previously_collected_actors() -> Result<()> {
     }
     Ok(())
 }
+
+extern "system" fn faded_source(
+    frame: u64,
+    need: Option<NeedSimModelV1>,
+    sink: Option<abi::SimSinkV5>,
+    ctx: *mut c_void,
+) -> i32 {
+    let (Some(need), Some(sink)) = (need, sink) else {
+        return -1;
+    };
+    let mut actor = SimActorV5 {
+        base: SimActorV4 {
+            base: SimActorV3 {
+                base: held_actor(&[]),
+                rotations: [].as_slice().into(),
+            },
+            translations: [].as_slice().into(),
+        },
+        opacity: match frame {
+            1 => 0.5,
+            4 => f32::NAN,
+            _ => 0.,
+        },
+    };
+    if frame == 3 {
+        actor.base.base.base.status = abi::BUILDING;
+    }
+    need(ctx, 12, 4);
+    sink(ctx, &actor);
+    1
+}
+
+#[test]
+fn v5_keeps_the_place_of_a_transparent_sim_and_does_not_wait_for_its_model() -> Result<()> {
+    let scratch = tempfile::tempdir()?;
+    let vfs = Vfs::with_cache(Vec::new(), &scratch.path().join("index"))?;
+    let read = |frame| {
+        let source = Source::V5(faded_source);
+        read_frame(source, frame, &vfs, &|_, _| true, &|_| true)
+    };
+    for (frame, opacity) in [(1, 0.5), (2, 0.)] {
+        let (inputs, stats) = read(frame)?;
+        assert_eq!(inputs[&4].opacity, opacity);
+        assert_eq!(inputs[&4].pose.world[3], [3., 4., 5.]);
+        assert_eq!(stats.placed, 1);
+    }
+    let (inputs, stats) = read(3)?;
+    assert!(inputs.is_empty());
+    assert_eq!((stats.building, stats.detail_pending), (1, false));
+    assert!(read(4).is_err());
+    Ok(())
+}

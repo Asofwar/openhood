@@ -97,7 +97,7 @@ pub(crate) fn replace_channels(guid: u64, expected: Tgi, channels: Channels) -> 
         .transfer
         .get_or_insert_with(|| Box::new(Extras::default()));
     install_channels(extras, channels);
-    reader.query_revision = reader.query_revision.wrapping_add(1);
+    reader.touch(guid);
     true
 }
 
@@ -174,7 +174,7 @@ pub(crate) fn install(
     if let Some(channels) = channels {
         install_channels(extras, channels);
     }
-    reader.query_revision = reader.query_revision.wrapping_add(1);
+    reader.touch(guid);
     true
 }
 

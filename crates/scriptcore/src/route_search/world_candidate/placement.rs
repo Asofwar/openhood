@@ -17,7 +17,14 @@ struct Area {
     intersection: u32,
     /// The area only discourages placement (state flag 3).
     discouraged: bool,
+    /// The tiles the owner is listed on, where a test has to meet one of
+    /// them before it sees the area. An error stands for a contour that could
+    /// not be worked out: a test that may meet it has no answer.
+    listed: Option<Result<Tiles, Unsupported>>,
 }
+
+/// First X and Z, then the ends past the last ones.
+type Tiles = [i32; 4];
 
 #[derive(Default, Clone)]
 struct Projection {
@@ -33,6 +40,10 @@ pub(in crate::route_search) struct Placement {
 }
 
 type Floor = Result<Vec<Placement>, Unsupported>;
+
+/// Area flags of which one is enough to list the owner on its tiles.
+#[cfg(native_stubs)]
+const LISTING_AREAS: u32 = 0x11;
 
 /// Which flags select another object's areas for an intersection test.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -82,14 +93,20 @@ pub(in crate::route_search) type PlacementCache =
     RefCell<HashMap<(u64, i32, bool, OtherAreas), Floor>>;
 
 impl LotGrids {
-    fn touches_grid(&self, [x, z, end_x, end_z]: [f32; 4], level: i32) -> bool {
-        if !(self.lowest..=self.highest).contains(&level) {
-            return false;
-        }
-        let touches = |min: f32, max: f32, size: u32| {
-            min.floor().clamp(0., size as f32) < max.ceil().clamp(0., size as f32)
-        };
-        touches(x, end_x, self.width) && touches(z, end_z, self.depth)
+    fn touches_grid(&self, limits: [f32; 4], level: i32) -> bool {
+        let [x, z, end_x, end_z] = self.tiles(limits);
+        (self.lowest..=self.highest).contains(&level) && x < end_x && z < end_z
+    }
+
+    /// The tiles of the lot under a rectangle.
+    fn tiles(&self, [x, z, end_x, end_z]: [f32; 4]) -> Tiles {
+        let [width, depth] = [self.width, self.depth].map(|size| size as f32);
+        [
+            x.floor().clamp(0., width) as i32,
+            z.floor().clamp(0., depth) as i32,
+            end_x.ceil().clamp(0., width) as i32,
+            end_z.ceil().clamp(0., depth) as i32,
+        ]
     }
 }
 
@@ -244,8 +261,212 @@ impl SavedSearchWorld<'_> {
         Ok(pivot(catalog, flags, cuts, width))
     }
 
+    /// The areas of a placed object with the one a script gave it, which the
+    /// game keeps in the same component. The game also registers an object
+    /// that gets or loses such an area; here its own areas stay as they were.
     #[cfg(native_stubs)]
     fn placed_areas(
+        &self,
+        object: u64,
+        level: i32,
+        mask: u32,
+        registered_only: bool,
+    ) -> Result<Projection, Unsupported> {
+        let mut projection = self.resource_areas(object, level, mask, registered_only)?;
+        if let Some((area, tile_exempt)) = self.script_area(object, level, mask) {
+            projection.areas.push(area);
+            projection.tile_exempt |= tile_exempt;
+        }
+        Ok(projection)
+    }
+
+    /// The area of a script and whether its owner is exempt from the test of
+    /// a whole tile. A Sim is left out: other objects meet its body, not its
+    /// areas.
+    #[cfg(native_stubs)]
+    fn script_area(&self, object: u64, level: i32, mask: u32) -> Option<(Area, bool)> {
+        use oh_world::native_objects::DynamicFootprintKind::Discourage;
+        let contour = self.objects.dynamic_footprint(object, false)?;
+        let Discourage {
+            high_impassable,
+            placement,
+        } = contour.kind
+        else {
+            return None;
+        };
+        let flags = 6 | u32::from(placement) | if high_impassable { 0 } else { 8 };
+        let state = self.objects.get(self.objects.handle_for_guid(object)?)?;
+        if state.spatial.sim || flags & mask != mask {
+            return None;
+        }
+        let location = state.location.filter(|loc| loc.level != i32::MAX)?;
+        let area = |points: Vec<Point>, listed| {
+            Some(Area {
+                bounds: bounds(&points)?,
+                points,
+                intersection: 0,
+                discouraged: !high_impassable,
+                listed: Some(listed),
+            })
+        };
+        match self.listed_contour(state, location, contour, flags, level) {
+            Ok(None) => None,
+            Ok(Some((points, tiles, exempt))) => Some((area(points, Ok(tiles))?, exempt)),
+            Err(Unsupported) => {
+                // However it is turned, it stays in this square. The pivot
+                // of a diagonal object lies up to 0.55 m from its place.
+                let far = contour.points.iter().map(|[x, z]| x.hypot(*z));
+                let far = far.fold(0., f32::max) + 0.55;
+                let [x, z] = [location.x, location.z];
+                let square = [[-far, -far], [far, -far], [far, far], [-far, far]];
+                let square = square.map(|[dx, dz]| [x + dx, z + dz]).to_vec();
+                Some((area(square, Err(Unsupported))?, false))
+            }
+        }
+    }
+
+    /// The outline of a contour with `flags` on its lot, the tiles its owner
+    /// is listed on and whether the owner is exempt from the test of a whole
+    /// tile. `None` when nothing meets the contour on `level`.
+    #[cfg(native_stubs)]
+    fn listed_contour(
+        &self,
+        state: &NativeObjectState,
+        location: oh_world::native_objects::NativeLocation,
+        contour: &oh_world::native_objects::DynamicContour,
+        flags: u32,
+        level: i32,
+    ) -> Result<Option<(Vec<Point>, Tiles, bool)>, Unsupported> {
+        use crate::saved_native_reader::footprints::pair;
+        let object = state.guid;
+        let offset = i32::from(contour.level_offset.ok_or(Unsupported)?);
+        if level.wrapping_sub(location.level) != offset {
+            return Ok(None);
+        }
+        let reader = self.reader.ok_or(Unsupported)?;
+        let own = pair::state(reader, object)?;
+        if own.is_none() && reader.footprints.contains_key(&object) {
+            // The outlines of a generated footprint are not in its state.
+            return Err(Unsupported);
+        }
+        let own = own.as_deref();
+        let (angle, pivot) = self.area_frame(state, location, own.and_then(|own| own.angle))?;
+        let place = |points: &[Point]| project(points, [location.x, location.z], angle, pivot);
+        let points = place(&contour.points);
+        let listing = own
+            .into_iter()
+            .flat_map(|own| own.outlines_with_any(LISTING_AREAS))
+            .map(|(points, offset)| (place(points), i32::from(offset)))
+            .chain((flags & LISTING_AREAS != 0).then(|| (points.clone(), offset)));
+        let Some(listed) = self.listed_tiles(state, location, offset, place, listing)? else {
+            return Ok(None);
+        };
+        let exempt = own.is_some_and(|own| own.allows_tile_overlap());
+        Ok(Some((points, listed, exempt)))
+    }
+
+    /// The tiles whose lists hold an object on the level `offset` above its
+    /// own: one rectangle around the tiles under its model box, or the tile
+    /// it stands on without a model, and the tiles under each of `areas`.
+    /// `None` when that level lists it nowhere.
+    #[cfg(native_stubs)]
+    fn listed_tiles(
+        &self,
+        state: &NativeObjectState,
+        location: oh_world::native_objects::NativeLocation,
+        offset: i32,
+        place: impl Fn(&[Point]) -> Vec<Point>,
+        areas: impl Iterator<Item = (Vec<Point>, i32)>,
+    ) -> Result<Option<Tiles>, Unsupported> {
+        // Only what lies further inside a tile lists the object there.
+        const INSET: f32 = 0.025;
+        let under = |points: &[Point]| {
+            let [x, z, end_x, end_z] = bounds(points).ok_or(Unsupported)?;
+            let first = [x, z].map(|v| (v + INSET).floor() as i32);
+            let end = [end_x, end_z].map(|v| (v - INSET).ceil() as i32);
+            Ok([first[0], first[1], end[0], end[1]])
+        };
+        let mut tiles = if state.spatial.model {
+            let reader = self.reader.ok_or(Unsupported)?;
+            let [low, high] = crate::saved_native_reader::map_tag::local_bounds(reader, state)
+                .map_err(|_| Unsupported)?;
+            // The box of a model without geometry lists the object nowhere.
+            if low[0] > high[0] || low[2] > high[2] {
+                None
+            } else {
+                let [x, z, end_x, end_z] = under(&place(&[
+                    [low[0], low[2]],
+                    [high[0], low[2]],
+                    [high[0], high[2]],
+                    [low[0], high[2]],
+                ]))?;
+                Some([x, z, end_x.max(x + 1), end_z.max(z + 1)])
+            }
+        } else {
+            let [x, z] = [location.x, location.z].map(|v| v.floor() as i32);
+            Some([x, z, x + 1, z + 1])
+        };
+        let mut levels = [0; 2];
+        for (points, offset) in areas.filter(|(points, _)| !points.is_empty()) {
+            let [x, z, end_x, end_z] = under(&points)?;
+            if x == end_x || z == end_z {
+                continue;
+            }
+            tiles = Some(match tiles {
+                Some([a, b, c, d]) => [a.min(x), b.min(z), c.max(end_x), d.max(end_z)],
+                None => [x, z, end_x, end_z],
+            });
+            levels = [levels[0].min(offset), levels[1].max(offset)];
+        }
+        if (levels[0]..=levels[1]).contains(&offset) {
+            return Ok(tiles);
+        }
+        // This flag lists an object on further levels above, by a number of
+        // the catalog that is not read here.
+        let catalog = self.catalog(state.guid)?;
+        if offset > 0 && catalog.is_some_and(|entry| entry.object_flags & 0x400_0000 != 0) {
+            return Err(Unsupported);
+        }
+        Ok(None)
+    }
+
+    /// The angle and the pivot of an object's areas on its lot. `kept` is the
+    /// angle its footprint component holds.
+    #[cfg(native_stubs)]
+    fn area_frame(
+        &self,
+        state: &NativeObjectState,
+        location: oh_world::native_objects::NativeLocation,
+        kept: Option<f32>,
+    ) -> Result<(f32, Point), Unsupported> {
+        let angle = if location.flags & 0x80 != 0 {
+            kept.unwrap_or(0.)
+        } else {
+            let transform = self
+                .objects
+                .current_rigid_transform(state.guid)
+                .ok_or(Unsupported)?;
+            lot_angle(
+                transform.rotation,
+                state.destination_frame.ok_or(Unsupported)?.heading,
+            )
+        };
+        if ![angle, location.x, location.z]
+            .into_iter()
+            .all(f32::is_finite)
+        {
+            return Err(Unsupported);
+        }
+        let pivot = if diagonal_angle(angle) {
+            self.diagonal_pivot(state.guid, location.flags)?
+        } else {
+            [0.; 2]
+        };
+        Ok((angle, pivot))
+    }
+
+    #[cfg(native_stubs)]
+    fn resource_areas(
         &self,
         object: u64,
         level: i32,
@@ -271,16 +492,23 @@ impl SavedSearchWorld<'_> {
         let pending;
         let footprint = match reader.footprints.get(&object) {
             Some(ObjectFootprint::Saved(saved)) => {
-                if registered_only && !saved.registered
-                    || !saved.states.iter().flatten().any(|f| f & mask == mask)
-                {
+                let saved_active = saved.states.iter().flatten().any(|f| f & mask == mask);
+                // A lane that a script opened; no saved flag shows it.
+                let lanes = reader.lanes.get(&object).filter(|_| mask == 5);
+                if registered_only && !saved.registered || !saved_active && lanes.is_none() {
                     return Ok(Projection::default());
                 }
-                match footprints::load(saved.clone()).map_err(|_| Unsupported)? {
-                    Some(state) => pending = state,
-                    None => return self.generated_projection(state, level, mask, &saved.states),
+                if let Some(lanes) = lanes {
+                    lanes
+                } else {
+                    match footprints::load(saved.clone()).map_err(|_| Unsupported)? {
+                        Some(state) => pending = state,
+                        None => {
+                            return self.generated_projection(state, level, mask, &saved.states)
+                        }
+                    }
+                    &pending
                 }
-                &pending
             }
             Some(ObjectFootprint::Created(keys, registered)) => {
                 if registered_only && !registered {
@@ -302,29 +530,7 @@ impl SavedSearchWorld<'_> {
         if areas.peek().is_none() {
             return Ok(Projection::default());
         }
-        let angle = if location.flags & 0x80 != 0 {
-            footprint.angle.unwrap_or(0.)
-        } else {
-            let transform = self
-                .objects
-                .current_rigid_transform(object)
-                .ok_or(Unsupported)?;
-            lot_angle(
-                transform.rotation,
-                state.destination_frame.ok_or(Unsupported)?.heading,
-            )
-        };
-        if ![angle, location.x, location.z]
-            .into_iter()
-            .all(f32::is_finite)
-        {
-            return Err(Unsupported);
-        }
-        let offset = if diagonal_angle(angle) {
-            self.diagonal_pivot(object, location.flags)?
-        } else {
-            [0.; 2]
-        };
+        let (angle, offset) = self.area_frame(state, location, footprint.angle)?;
         Ok(Projection {
             tile_exempt: !state.spatial.sim && footprint.allows_tile_overlap(),
             areas: areas
@@ -339,6 +545,7 @@ impl SavedSearchWorld<'_> {
                         points,
                         intersection,
                         discouraged,
+                        listed: None,
                     })
                 })
                 .collect(),
@@ -347,8 +554,9 @@ impl SavedSearchWorld<'_> {
 
     /// The areas of stairs, platforms, pools and built fountains, which the
     /// game generates. Every generator gives its routing areas intersection
-    /// mask 8. Placement areas appear in no saved shape, so an active one
-    /// has no answer; without one nothing exempts the object from a tile.
+    /// mask 8. Placement areas appear in no saved shape, so one saved active
+    /// has no answer unless it is a lane. Without one nothing exempts the object
+    /// from a tile.
     #[cfg(native_stubs)]
     fn generated_projection(
         &self,
@@ -358,7 +566,17 @@ impl SavedSearchWorld<'_> {
         [placed, slots]: &[Vec<u32>; 2],
     ) -> Result<Projection, Unsupported> {
         let active = |words: &[u32], mask| words.iter().any(|word| word & mask == mask);
-        if mask != 6 || active(placed, 5) || active(slots, 6) {
+        if active(slots, mask) {
+            return Err(Unsupported);
+        }
+        // A lane left open in the save is closed after the load.
+        if active(placed, 5) && !self.has_lanes(state.guid)? {
+            return Err(Unsupported);
+        }
+        if mask == 5 {
+            return Ok(Projection::default());
+        }
+        if mask != 6 {
             return Err(Unsupported);
         }
         let reader = self.reader.ok_or(Unsupported)?;
@@ -378,6 +596,7 @@ impl SavedSearchWorld<'_> {
                 points: points.to_vec(),
                 intersection: 8,
                 discouraged,
+                listed: None,
             })
         });
         Ok(Projection {
@@ -558,6 +777,39 @@ impl SavedSearchWorld<'_> {
         })
     }
 
+    /// Those of `objects` whose placement areas reach into a polygon, in
+    /// their order, and those whose areas are not known.
+    #[cfg(native_stubs)]
+    pub(crate) fn placed_among(
+        &self,
+        lot: u64,
+        polygon: &[Point],
+        level: i32,
+        objects: &[u64],
+    ) -> Result<[Vec<u64>; 2], Unsupported> {
+        let limits = bounds(polygon).ok_or(Unsupported)?;
+        let reader = self.reader.ok_or(Unsupported)?;
+        let [mut placed, mut unknown] = [vec![], vec![]];
+        for &object in objects {
+            let handle = self.objects.handle_for_guid(object);
+            let Some(state) = handle.and_then(|handle| self.objects.get(handle)) else {
+                continue;
+            };
+            if standing_lot(reader, state) != Some(lot) {
+                continue;
+            }
+            let Ok(found) = self.projection(object, level, 5, true) else {
+                unknown.push(object);
+                continue;
+            };
+            let mut areas = found.areas.iter();
+            if areas.any(|area| overlap(polygon, limits, &area.points, area.bounds)) {
+                placed.push(object);
+            }
+        }
+        Ok([placed, unknown])
+    }
+
     /// The early tile test exempts a whole object. Once the facing is known
     /// each area is compared separately against the Sim's actual outline.
     #[cfg(native_stubs)]
@@ -683,9 +935,14 @@ impl SavedSearchWorld<'_> {
         select: impl Fn(&Placement, &Area) -> Result<Option<T>, Unsupported>,
     ) -> Result<Vec<T>, Unsupported> {
         let limits = bounds(polygon).ok_or(Unsupported)?;
-        if !self.grids(lot)?.touches_grid(limits, level) {
+        let grids = self.grids(lot)?;
+        if !grids.touches_grid(limits, level) {
             return Ok(vec![]);
         }
+        let near = |[x, z, end_x, end_z]: Tiles| {
+            let [low_x, low_z, high_x, high_z] = grids.tiles(limits);
+            low_x.max(x) < high_x.min(end_x) && low_z.max(z) < high_z.min(end_z)
+        };
         let mut cache = self.candidate.placements.borrow_mut();
         let objects = cache
             .entry((lot, level, categories_only, other))
@@ -695,8 +952,19 @@ impl SavedSearchWorld<'_> {
         let mut hits = Vec::new();
         for object in objects {
             for area in &object.projection.areas {
-                if overlap(polygon, limits, &area.points, area.bounds) {
+                let listed = area.listed.as_ref();
+                if listed.map_or(true, |tiles| {
+                    tiles.as_ref().map_or(true, |&tiles| near(tiles))
+                }) && overlap(polygon, limits, &area.points, area.bounds)
+                {
                     if let Some(hit) = select(object, area)? {
+                        if listed.is_some_and(Result::is_err) {
+                            #[cfg(native_stubs)]
+                            crate::saved_native_reader::placement::trace("unread_contour", || {
+                                format!("object={:016X} lot={lot:016X} level={level}", object.owner)
+                            });
+                            return Err(Unsupported);
+                        }
                         hits.push(hit);
                         break;
                     }
@@ -725,6 +993,7 @@ mod tests {
             points: body,
             intersection: 0,
             discouraged: false,
+            listed: None,
         };
         let mut placed = vec![
             Placement {

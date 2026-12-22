@@ -280,7 +280,8 @@ impl NativeObjects {
     }
 
     /// Replace only the slot's local frame after animation sampling.
-    /// This keeps the attachment order, local offset and holder intact.
+    /// This keeps the attachment order, local offset and holder intact. The
+    /// frame of a link without a record is the static one: it becomes the record.
     pub fn update_slot_frame(
         &mut self,
         guid: u64,
@@ -298,11 +299,12 @@ impl NativeObjects {
         if children[index].1 == frame {
             return Some(false);
         }
-        let pose = self.pose_for_handle(owner)?.recorded_child(
-            &frame,
-            self.record_frames.get(&child),
-            local,
-        );
+        let record = self.record_frames.get(&child).unwrap_or(&children[index].1);
+        let record = *record;
+        let pose = self
+            .pose_for_handle(owner)?
+            .recorded_child(&frame, Some(&record), local);
+        self.record_frames.insert(child, record);
         self.replace_subtree(child, local, pose)?;
         self.saved_children
             .get_mut(&owner)
@@ -324,7 +326,8 @@ impl NativeObjects {
         }
     }
 
-    /// Releases the parent link, keeping the current world transform and any descendants.
+    /// Releases the parent link, keeping the static world transform and any descendants.
+    /// A child shown on an animated joint moves to where the static frames put it.
     /// Returns `Some(false)` for a missing link. An unresolved pose leaves the link intact.
     pub fn detach_from_parent(&mut self, guid: u64) -> Option<bool> {
         self.unlink(guid, true)
@@ -364,11 +367,12 @@ impl NativeObjects {
             } else {
                 compose(&slot.resting_bone_frame?, &slot.matrix)
             };
-            self.saved_world_transform(parent.guid)?
+            self.pose_for_handle(self.handle_for_guid(parent.guid)?)?
+                .body
                 .compose_child(NativeTransform::from_slot(&frame))
                 .compose_child(state.transform?)
         } else {
-            self.pose_for_handle(handle)?.transform
+            self.pose_for_handle(handle)?.body
         };
         if dynamic.is_some() {
             if !self.place_dynamic(handle, state.group, Some(pose)) {

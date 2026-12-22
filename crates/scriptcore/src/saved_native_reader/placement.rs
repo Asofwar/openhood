@@ -5,7 +5,7 @@ use crate::route_plan::Unsupported;
 #[cfg(native_stubs)]
 pub(super) mod allowance;
 #[cfg(native_stubs)]
-mod areas;
+pub(super) mod areas;
 #[cfg(native_stubs)]
 mod depth;
 #[cfg(native_stubs)]
@@ -13,7 +13,7 @@ mod depth;
 mod interop;
 mod lot;
 #[cfg(native_stubs)]
-mod lot_mounted;
+pub(super) mod lot_mounted;
 #[cfg(native_stubs)]
 pub(super) mod mounted;
 mod platform;
@@ -239,6 +239,7 @@ steps! {
     LotMissing => "search_lot_missing",
     LotStorey => "search_lot_storey",
     LotWalls => "search_lot_walls",
+    LotSight => "search_lot_sight",
     LotTileBlocked => "search_lot_tile_blocked",
     LotRoom => "search_lot_room",
     LotFloor => "search_lot_floor",

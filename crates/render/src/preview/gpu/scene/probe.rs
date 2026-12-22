@@ -383,8 +383,31 @@ impl SceneRenderer {
         if probe.is_pending() {
             return Ok(false);
         }
-        let (device, queue) = gpu;
         let views = SceneProbe::views(camera, probe_yaw)?;
+        for face in 0..FACE_COUNT {
+            self.capture_probe_face(gpu, preview, probe, (&views, probe_yaw, face), scene, light)?;
+        }
+        Ok(true)
+    }
+
+    /// Captures one face, so that a frame need not encode the scene six times.
+    /// The faces go in order with the same [`SceneProbe::views`]. The last one
+    /// starts the readback; until then the probe shows its previous cube.
+    pub fn capture_probe_face(
+        &self,
+        (device, queue): (&Device, &Queue),
+        preview: &PreviewRenderer,
+        probe: &mut SceneProbe,
+        (views, probe_yaw, index): (&[CameraView; FACE_COUNT], f32, usize),
+        scene: &SceneBatches<'_>,
+        light: SceneLight,
+    ) -> Result<()> {
+        ensure!(!probe.is_pending(), "the last capture is still being read");
+        let (face, view) = probe
+            .faces
+            .get(index)
+            .zip(views.get(index))
+            .context("a reflection probe has six faces")?;
         if let Some(sky) = &mut probe.sky {
             if let Some(reference) = sky.reference.as_ref() {
                 sky.pass = Some(SkyReflectionPass::new(device, queue, reference)?);
@@ -424,7 +447,7 @@ impl SceneRenderer {
             bytemuck::bytes_of(&params),
         );
         let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
-            label: Some("Exterior reflection faces"),
+            label: Some("Exterior reflection face"),
         });
         let clear = Color {
             r: CLEAR_CHANNEL,
@@ -434,10 +457,10 @@ impl SceneRenderer {
         };
         // All six views have the same eye for the vertex distance term.
         preview.write_camera(queue, &views[0], probe_yaw);
-        for (index, (face, view)) in probe.faces.iter().zip(views).enumerate() {
+        {
             queue.write_buffer(&face.matrix, 0, bytemuck::bytes_of(&view.matrix));
             let sky_face = sky.map(|(sky, gradient)| {
-                let vertex_count = sky.write_face(queue, index, &view, gradient, probe_yaw);
+                let vertex_count = sky.write_face(queue, index, view, gradient, probe_yaw);
                 (sky, vertex_count)
             });
             let mut pass = color_pass(
@@ -461,6 +484,10 @@ impl SceneRenderer {
             );
             draw_batches(preview, &mut pass, scene, BatchPass::DropShadow);
         }
+        if index + 1 < FACE_COUNT {
+            queue.submit([encoder.finish()]);
+            return Ok(());
+        }
         encoder.copy_texture_to_buffer(
             probe.texture.as_image_copy(),
             TexelCopyBufferInfo {
@@ -479,6 +506,129 @@ impl SceneRenderer {
         });
         probe.pending = Some(receiver);
         queue.submit([encoder.finish()]);
-        Ok(true)
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::preview::{
+        CascadeSettings, InteriorLightmapPart, PixelLayout, PreparedMesh, PreparedTexture,
+        StaticBatch, Vertex,
+    };
+
+    /// A quad of two draw ranges in front of the +Z face.
+    fn quad() -> PreparedMesh {
+        let corners = [[-4., 26.], [4., 26.], [4., 34.], [-4., 34.]];
+        PreparedMesh {
+            vertices: corners
+                .map(|[x, y]| Vertex {
+                    position: [x, y, 8.],
+                    normal: [0., 0., -1.],
+                    uv: [0.; 2],
+                })
+                .into(),
+            triangles: vec![0, 1, 2, 0, 2, 3, 0, 2, 1, 0, 3, 2],
+            lines: vec![0, 1],
+            parts: vec![0..6, 6..12],
+            drop_shadows: Vec::new(),
+            indicators: Vec::new(),
+            center: [0., 30., 8.],
+            radius: 6.,
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a local wgpu adapter"]
+    fn a_capture_over_six_frames_is_the_one_made_at_once() -> Result<()> {
+        let instance = Instance::new(InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+        let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+        let preview = PreviewRenderer::new(&device, &queue);
+        let renderer = SceneRenderer::new(&device, &preview, CascadeSettings::default())?;
+        let red = PreparedTexture {
+            size: [1, 1],
+            row_pitch: 4,
+            layout: PixelLayout::Rgba8,
+            data: vec![255, 0, 0, 255],
+        };
+        let materials = preview.bind_images([&preview.upload_image(&device, &queue, &red)]);
+        let mut mesh = preview.upload(&device, &quad(), &materials, &[Some(0); 2])?;
+        let camera = CameraView::look_at([0., 0., 3.], [0.; 3], 1., [0.1, 100.])?;
+        let light = SceneLight {
+            toward_light: [0., 0., -1.],
+            shadows: false,
+            timestamps: false,
+        };
+        let pixels = |probe: &mut SceneProbe| {
+            device.poll(PollType::wait_indefinitely())?;
+            let pixels = probe.read_faces()?;
+            assert!(probe.poll((&device, &queue), &preview)?);
+            anyhow::Ok(pixels)
+        };
+        let [mut once, mut spread] = [(); 2].map(|()| SceneProbe::new(&device, &preview, 16));
+        let (once, spread) = (once.as_mut().unwrap(), spread.as_mut().unwrap());
+        {
+            let surfaces = [StaticBatch {
+                mesh: &mesh,
+                parts: None,
+            }];
+            let scene = SceneBatches {
+                surfaces: &surfaces,
+                objects: None,
+            };
+            assert!(renderer.capture_probe(
+                (&device, &queue),
+                &preview,
+                once,
+                (&camera, 0.),
+                &scene,
+                light
+            )?);
+            let views = SceneProbe::views(&camera, 0.)?;
+            for face in 0..FACE_COUNT {
+                assert!(!spread.is_pending());
+                renderer.capture_probe_face(
+                    (&device, &queue),
+                    &preview,
+                    spread,
+                    (&views, 0., face),
+                    &scene,
+                    light,
+                )?;
+            }
+            assert!(spread.is_pending());
+        }
+        let expected = pixels(once)?;
+        assert!(expected[4].iter().any(|pixel| pixel[0] > 100));
+        assert!(pixels(spread)? == expected);
+
+        // Equal parts of a room share one material.
+        let map = preview.upload_lightmap(&device, &queue, [1, 1], &[[255; 4]])?;
+        let part = |room| {
+            Some(InteriorLightmapPart {
+                lightmap: 0,
+                room: Some(room),
+                ambient: [0.1; 3],
+                uv_scale: 1.,
+            })
+        };
+        let mut count = |rooms: [u32; 2]| {
+            let parts = rooms.map(part);
+            preview.set_mesh_interior_lightmaps(
+                &device,
+                &mut mesh,
+                &[[0.; 2]; 4],
+                &[&map],
+                &parts,
+            )?;
+            let maps = mesh.interior_lightmaps.as_ref().context("no light maps")?;
+            assert!(maps.parts.iter().all(Option::is_some));
+            anyhow::Ok((maps.effects.len(), maps.parts[0] == maps.parts[1]))
+        };
+        assert_eq!(count([3, 3])?, (1, true));
+        assert_eq!(count([3, 4])?, (2, false));
+        Ok(())
     }
 }

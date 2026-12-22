@@ -17,6 +17,7 @@ pub(in crate::lot_data) struct TerrainLod {
     high_lighting_quality: Option<bool>,
     bloom_enabled: bool,
     draw_distance: Option<DrawDistance>,
+    tree_quality: Option<u8>,
 }
 
 impl TerrainLod {
@@ -65,6 +66,14 @@ impl TerrainLod {
                 "2" | "3" => self.bloom_enabled = true,
                 _ => {}
             }
+        } else if key.eq_ignore_ascii_case("TreeQuality") {
+            if let Some(quality) = value
+                .parse()
+                .ok()
+                .filter(|quality| (1..=4).contains(quality))
+            {
+                self.tree_quality = Some(quality);
+            }
         } else if let Some(quality) = DrawDistance::from_option(key, value) {
             self.draw_distance = Some(quality);
         }
@@ -73,6 +82,11 @@ impl TerrainLod {
     /// Returns the saved Draw Distance or the valid device default, when available.
     pub(in crate::lot_data) fn draw_distance(self) -> Option<DrawDistance> {
         self.draw_distance
+    }
+
+    /// Returns the saved tree quality from 1 to 4 or the valid device default.
+    pub(in crate::lot_data) fn tree_quality(self) -> Option<u8> {
+        self.tree_quality
     }
 
     /// Returns the native shadow-map side length for the installed lighting quality.
@@ -218,6 +232,16 @@ mod tests {
             assert_eq!(settings.shadow_map_resolution(), expected);
         }
         assert_eq!(TerrainLod::default().shadow_map_resolution(), 2048);
+    }
+
+    #[test]
+    fn reads_tree_quality_and_skips_invalid_values() {
+        let device = "=== Default Options ===\nTreeQuality 2";
+        for (options, expected) in [("", 2), ("TreeQuality=4", 4), ("treequality=5", 2)] {
+            let settings = TerrainLod::from_settings(options, device);
+            assert_eq!(settings.tree_quality(), Some(expected));
+        }
+        assert_eq!(TerrainLod::default().tree_quality(), None);
     }
 
     #[test]

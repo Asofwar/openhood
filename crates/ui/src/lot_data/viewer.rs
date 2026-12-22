@@ -54,7 +54,10 @@ const EXTERIOR_PROBE_INTERVAL: Duration = Duration::from_secs(900);
 struct ExteriorProbe {
     target: SceneProbe,
     objects: LotObjects,
+    /// When the last capture began. Without it the capture starts (again).
     requested_at: Option<Instant>,
+    /// Views, light and next face of a capture that takes one face a frame.
+    capture: Option<([CameraView; 6], SceneLight, usize)>,
 }
 
 struct WorldTerrainSelection {
@@ -175,6 +178,9 @@ impl WorldTerrainSelection {
 
 impl ExteriorProbe {
     fn until_capture(&self) -> Duration {
+        if self.capture.is_some() {
+            return Duration::ZERO;
+        }
         self.requested_at.map_or(Duration::ZERO, |requested_at| {
             EXTERIOR_PROBE_INTERVAL.saturating_sub(requested_at.elapsed())
         })
@@ -449,7 +455,8 @@ pub struct OpenLot {
     streets: Option<WorldContextMesh>,
     clear_noon_lighting: bool,
     minspec_shaders: bool,
-    lighting_budget: Duration,
+    /// The lot is on screen, not one beside it.
+    watched: bool,
     profile_bloom: Option<bool>,
     neighborhood_lods: Vec<WorldContextMesh>,
     saved_exterior: Option<WorldContextMesh>,
@@ -459,7 +466,7 @@ pub struct OpenLot {
     build: Option<build_update::Building>,
     finishes_live: Option<finishes_live::Building>,
     wall_geometry: LotDetailStatus,
-    lot_lighting: Option<oh_world::lot_lighting_job::LotLightingJob>,
+    lot_lighting: Option<room_light::RoomLight>,
     /// Solver level of lot level 0 for [`Self::lot_lighting`]: the lot's lowest level.
     lot_lighting_lowest_level: i32,
     /// Signed display level restored when no floor is explicitly opened.
@@ -547,12 +554,24 @@ pub fn open_lot_with_edits(
     )
 }
 
-/// Threads that compose the wall and floor textures of one lot, which take
-/// most of the time to open it. Half of a small processor stays free for the
-/// simulation and the frames. The result does not depend on the number.
+/// Threads that compose the textures of one lot, first of its walls and floors
+/// and then of its objects, which is most of the wait for it. Of the
+/// threads of all lots only one at a time does not yield to the simulation and the
+/// frames. The result does not depend on the number.
 fn texture_threads() -> usize {
-    let processors = std::thread::available_parallelism().map_or(1, usize::from);
-    (processors / 2).clamp(1, 4)
+    threads_on(std::thread::available_parallelism().map_or(1, usize::from))
+}
+
+/// Half of the processors. Eight threads still show a lot sooner than four, for
+/// some 50 MiB more at the peak; more were not measured.
+fn threads_on(processors: usize) -> usize {
+    (processors / 2).clamp(2, 8)
+}
+
+#[test]
+fn a_lot_loads_on_half_of_the_processors_within_two_and_eight() {
+    let threads = [1, 2, 4, 6, 16, 32].map(threads_on);
+    assert_eq!(threads, [2, 2, 2, 3, 8, 8]);
 }
 
 fn ensure_wanted(stop: &AtomicBool) -> Result<()> {
@@ -580,6 +599,7 @@ pub fn open_lot_until(
     let mut installed_parts = None;
     let mut world_source = None;
     let mut base_world_index = None;
+    let mut fading = Ok(objects::TreeFading::default());
     let installed_world = preset.strip_prefix("world:");
     let title = if is_demo {
         scene.replace(demo::courtyard())?;
@@ -594,6 +614,7 @@ pub fn open_lot_until(
             .filter(|root| !root.is_empty())
             .map(PathBuf::from);
         if let Some(root) = game_dir.or(configured_root.as_deref()) {
+            fading = objects::TreeFading::read(root);
             match GameInstall::discover_with_user_content(root, user_dir) {
                 Ok(install) => mounts.extend_from_slice(install.sources()),
                 Err(error) => issues.push(format!("World lot asset sources: {error:#}")),
@@ -640,7 +661,8 @@ pub fn open_lot_until(
         let priority = if Some(index) == base_world_index {
             -1
         } else {
-            index as i32
+            // Above the world of the lot, which has 0.
+            index as i32 + 1
         };
         Source::new(path, priority)
     }));
@@ -654,6 +676,13 @@ pub fn open_lot_until(
         preview,
         stop,
     )?;
+    match fading {
+        Ok(fading) => {
+            let quality = TerrainLod::from_user_dir().tree_quality();
+            lot.objects.set_tree_fading(fading.with_quality(quality));
+        }
+        Err(error) => issues.push(format!("Tree fading near the camera: {error:#}")),
+    }
     lot.structure_issues.extend(issues);
     Ok(lot)
 }
@@ -765,7 +794,7 @@ fn prepare_open_lot(
     let mut lot_lighting_lowest_level = 0;
     let mut terrain_openings = Vec::new();
     let mut lot_lighting_display_level = 0;
-    let mut on_wall = BTreeSet::new();
+    let mut on_wall = objects::WallObjects::default();
     let mut saved_openings = installed::openings::Saved::default();
     let mut geometry = installed::openings::Geometry::default();
     let installed_settings = installed_parts
@@ -794,9 +823,16 @@ fn prepare_open_lot(
         object_appearance = parts.object_appearance;
         let mut bindings = parts.finishes;
         let stilts = std::mem::take(&mut bindings.stilts);
+        let fences = std::mem::take(&mut bindings.fences);
         finishes = installed::apply_surface_finishes(&mut lot, bindings, parts.ground_floors);
         wall_heights = parts.wall_heights;
         wall_geometry = parts.wall_geometry;
+        let (fences, fence_issues) =
+            fences.apply(&mut lot, &mut wall_heights, &vfs, &mut object_appearance);
+        if !fence_issues.is_empty() && wall_geometry == LotDetailStatus::Complete {
+            wall_geometry = LotDetailStatus::Unknown;
+        }
+        structure_issues.extend(fence_issues);
         if let Some(ground) = parts.world_ground {
             let ground_color = installed::world_ground::close_color(
                 &vfs, &ground, lot.size, dimensions,
@@ -836,8 +872,10 @@ fn prepare_open_lot(
                 Err(error) => structure_issues
                     .push(format!("Room lighting: NoLight rig unavailable: {error:#}")),
             }
-            lot_lighting = Some(job);
+            lot_lighting = Some(room_light::RoomLight::new(job));
             room_surfaces = rooms.surfaces;
+            room_surfaces.wall_classes =
+                installed::wall_classes(&vfs, &lot, parts.lowest_level, &parts.wall_products);
         } else if !lot.walls.is_empty() && wall_geometry == LotDetailStatus::Complete {
             wall_geometry = LotDetailStatus::Unknown;
         }
@@ -875,14 +913,22 @@ fn prepare_open_lot(
             }
             structure_issues.push("Built walls under a roof uncut: no roof definition".into());
         }
-        let (saved, hanging, mut opening_issues) = installed::openings::collect(
-            &lot,
+        let (saved, mut hanging, mut opening_issues) = installed::openings::collect(
+            (&lot, &roof_details.near),
             &vfs,
             parts.lowest_level,
             &object_appearance.wall_locations,
             &object_appearance.native_ids,
         );
-        saved_openings = saved;
+        // The caps of low walls go with their walls, which only walls down lowers.
+        for &id in &fences.low_parts {
+            let part = objects::Behind {
+                low_wall: true,
+                ..Default::default()
+            };
+            hanging.insert_saved(id, part);
+        }
+        saved_openings = saved.with_fences(fences);
         geometry = saved_openings.apply(
             &mut lot,
             &mut roof_details.near,
@@ -899,11 +945,11 @@ fn prepare_open_lot(
         scene.replace(lot.clone())?;
     }
     let assets = if is_demo {
-        demo::open_assets(vfs, 2, budget, locale, textures)?
+        demo::open_assets(vfs, texture_threads(), budget, locale, textures)?
     } else {
         objects::open(
             vfs,
-            2,
+            texture_threads(),
             budget,
             locale,
             textures,
@@ -1419,6 +1465,8 @@ fn prepare_open_lot(
     objects.apply_placement_appearance(&object_appearance.diffuse, &object_appearance.plant_models);
     objects.scale_stilts(&object_appearance.stilt_scale);
     objects.set_wall_objects(on_wall);
+    objects.set_saved_parents(object_appearance.parents.clone());
+    objects.set_gates(geometry.gates.clone());
     let minspec_shaders = installed_settings.is_some_and(TerrainLod::force_minspec_shaders);
     let mirror_mode = if minspec_shaders {
         MirrorMode::Exterior
@@ -1446,12 +1494,14 @@ fn prepare_open_lot(
                 &object_appearance.plant_models,
             );
             objects.scale_stilts(&object_appearance.stilt_scale);
+            objects.set_gates(geometry.gates.clone());
             let target = SceneProbe::new(device, preview, 64)?;
             object_gpu.reserve_scene_probe(target.resident_bytes())?;
             Ok(ExteriorProbe {
                 target,
                 objects,
                 requested_at: None,
+                capture: None,
             })
         })();
         match result {
@@ -1517,7 +1567,7 @@ fn prepare_open_lot(
         streets,
         clear_noon_lighting: false,
         minspec_shaders,
-        lighting_budget: oh_world::lot_lighting_job::FRAME_BUDGET,
+        watched: true,
         profile_bloom: installed_settings.and_then(TerrainLod::bloom_high_resolution),
         neighborhood_lods,
         saved_exterior,
@@ -2056,6 +2106,7 @@ mod floor_marks;
 mod indicators;
 mod photo;
 mod picking;
+mod room_light;
 mod terrain_update;
 mod weather;
 pub use super::objects::{ClockPose, LiveMedia, MediaCommand, ObjectMaterial, ObjectOverlay};
@@ -2295,17 +2346,20 @@ impl OpenLot {
                 [light, dark]
             });
             job.set_window_daylight(direction.to_array(), camera.sun_color(), sky);
-            if !job.settled() {
-                job.frame(self.lighting_budget);
+            if let Err(error) = job.advance(self.watched) {
+                self.structure_issues
+                    .push(format!("Room lighting: {error:#}"));
+                self.lot_lighting = None;
             }
         }
         Ok(())
     }
 
-    /// Shortens the time that one frame may spend on solving room light. A
-    /// frame solves at least one room.
-    pub fn set_lighting_budget(&mut self, budget: Duration) {
-        self.lighting_budget = budget;
+    /// Tells whether this lot is on screen. The loading of a neighbour gives
+    /// way to it.
+    pub fn set_watched(&mut self, watched: bool) {
+        self.watched = watched;
+        self.assets.set_watched(watched);
     }
 
     /// Reports whether the installed lot's wall chunks were prepared and uploaded.
@@ -2712,6 +2766,13 @@ impl OpenLot {
             })
     }
 
+    /// For tests: gives the courtyard, which no world package has placed, a corner
+    /// in world space. A real lot would leave its place.
+    #[doc(hidden)]
+    pub fn place_in_world(&mut self, origin: [f32; 3]) {
+        self.world_origin = Some(origin);
+    }
+
     /// Maps a saved world-space effect into the active lot's rendering coordinates.
     pub fn particle_position(&self, world: [f32; 3], require_inside: bool) -> Option<[f32; 3]> {
         let relative = Vec3::from_array(world) - Vec3::from_array(self.world_origin?);
@@ -2920,6 +2981,14 @@ impl OpenLot {
             surfaces.push(terrain);
             self.picking.surface(Surface::LotTerrain);
         }
+        let gaze = structures::Gaze {
+            eye: camera.eye(),
+            direction: Some(camera.direction()),
+            focus: self.wall_cutaway_focus,
+        };
+        let lowered = (self.structures.as_ref())
+            .map(|(structures, _)| structures.lowered_walls(gaze, options.view))
+            .unwrap_or_default();
         if !cas && options.view == BuildingView::SavedExterior {
             let shell = self
                 .saved_exterior
@@ -2933,11 +3002,11 @@ impl OpenLot {
                 self.picking.surface(Surface::Shell);
             }
         } else if let Some((structures, mesh)) = self.structures.as_ref().filter(|_| !cas) {
-            structures.visible_parts_with_focus(
-                camera.eye(),
+            structures.visible_parts_from(
+                gaze,
                 options.view,
+                &lowered,
                 options.roofs,
-                self.wall_cutaway_focus,
                 &mut self.visible_parts,
             )?;
             self.weather.filter(structures, &mut self.visible_parts);
@@ -2950,7 +3019,9 @@ impl OpenLot {
         let selected = match options.view {
             BuildingView::SavedExterior => Some(&[][..]),
             BuildingView::Exterior => None,
-            BuildingView::Cutaway(level) | BuildingView::WallsDown(level) => {
+            BuildingView::WallsUp(level)
+            | BuildingView::Cutaway(level)
+            | BuildingView::WallsDown(level) => {
                 let elevation = self
                     .levels
                     .iter()
@@ -2995,6 +3066,9 @@ impl OpenLot {
                 }
             } else {
                 probe.objects.release_probe_resources();
+                if probe.capture.take().is_some() {
+                    probe.requested_at = None;
+                }
             }
             if let Err(error) = probe.target.poll(gpu, preview) {
                 self.structure_issues
@@ -3005,7 +3079,11 @@ impl OpenLot {
             live && exterior && !probe.target.is_pending() && probe.until_capture().is_zero()
         }) {
             let result = (|| -> Result<()> {
-                let views = SceneProbe::views(camera, self.probe_yaw)?;
+                // A change of the scene has cleared the time: start again.
+                let (views, light, face) = match probe.capture.take() {
+                    Some(begun) if probe.requested_at.is_some() => begun,
+                    _ => (SceneProbe::views(camera, self.probe_yaw)?, options.light, 0),
+                };
                 let mut frame = probe
                     .objects
                     .update_probe(&self.assets, &views, &self.object_gpu);
@@ -3014,8 +3092,11 @@ impl OpenLot {
                     .values()
                     .any(|state| matches!(state, ObjectStatus::Loading))
                 {
+                    probe.capture = (face > 0).then_some((views, light, face));
                     return Ok(());
                 }
+                let view = &views[face];
+                probe.objects.keep_visible(&mut frame, view);
                 if let Some(source) = &solver {
                     probe.objects.apply_interior_light(
                         &mut frame,
@@ -3035,7 +3116,7 @@ impl OpenLot {
                 capture_surfaces.extend(exterior_terrain_batches(
                     &self.exterior_terrain,
                     world_terrain_near_chunks.unwrap_or_default(),
-                    |bounds| views.iter().any(|view| view.aabb_visible(bounds)),
+                    |bounds| view.aabb_visible(bounds),
                 ));
                 capture_surfaces.extend(
                     self.distant_terrain
@@ -3043,9 +3124,7 @@ impl OpenLot {
                         .chain(&self.neighborhood_lods)
                         .chain(&self.streets)
                         .filter_map(|mesh| {
-                            mesh.batch_if_visible(|bounds| {
-                                views.iter().any(|view| view.aabb_visible(bounds))
-                            })
+                            mesh.batch_if_visible(|bounds| view.aabb_visible(bounds))
                         }),
                 );
                 if let Some((structures, mesh)) = &self.structures {
@@ -3071,22 +3150,27 @@ impl OpenLot {
                     },
                 ));
                 let prepared = self.object_gpu.prepare(gpu, preview, &frame)?;
-                let submitted =
-                    renderer.capture_probe(
-                        gpu,
-                        preview,
-                        &mut probe.target,
-                        (camera, self.probe_yaw),
-                        &SceneBatches {
-                            surfaces: &capture_surfaces,
-                            objects: Some(prepared.scene_instances_with_individual_draws(
-                                self.individual_object_draws,
-                            )),
-                        },
-                        options.light,
-                    )?;
-                if submitted {
+                let scene = SceneBatches {
+                    surfaces: &capture_surfaces,
+                    objects: Some(
+                        prepared
+                            .scene_instances_with_individual_draws(self.individual_object_draws),
+                    ),
+                };
+                renderer.capture_probe_face(
+                    gpu,
+                    preview,
+                    &mut probe.target,
+                    (&views, self.probe_yaw, face),
+                    &scene,
+                    light,
+                )?;
+                if face == 0 {
                     probe.requested_at = Some(Instant::now());
+                }
+                if face + 1 < views.len() {
+                    probe.capture = Some((views, light, face + 1));
+                } else {
                     probe.objects.release_probe_resources();
                 }
                 Ok(())
@@ -3124,8 +3208,14 @@ impl OpenLot {
                 objects::ObjectFrame::default(),
             )
         } else {
-            self.objects
-                .hide_wall_objects(matches!(options.view, BuildingView::WallsDown(_)));
+            let lowered = (options.view.opened_level())
+                .filter(|_| self.structures.is_some())
+                .map(|level| objects::LoweredWalls {
+                    level,
+                    walls: lowered,
+                    all: matches!(options.view, BuildingView::WallsDown(_)),
+                });
+            self.objects.set_lowered_walls(lowered);
             if let Some(build) = &self.build {
                 self.objects.set_hidden_doors(
                     build.hidden_doors(self.structures.as_ref().map(|s| &s.0), &self.visible_parts),
@@ -3427,7 +3517,7 @@ mod camera_tests {
             Light, LightShape, LightState, LightingCell, RoomLight, Window, WindowSun,
             GLOBAL_DETAIL,
         };
-        use oh_world::lot_lighting_job::{LevelInput, LotLightingJob, START_POLLS};
+        use oh_world::lot_lighting_job::{LevelInput, LotLightingJob};
 
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
@@ -3502,25 +3592,30 @@ mod camera_tests {
         lot.interior_lightmaps = interior_lightmaps::UploadedLightmaps::new(
             interior_lightmaps::LightmapRooms::new(&rooms),
         );
-        lot.lot_lighting = Some(LotLightingJob::new(
+        lot.lot_lighting = Some(room_light::RoomLight::new(LotLightingJob::new(
             vec![input],
             &BTreeSet::new(),
             0,
             true,
             GLOBAL_DETAIL,
-        ));
-        for frame in 1..=START_POLLS + 4 {
-            let (status, _) = lot.draw(gpu, &preview, &renderer, &target, &camera, &options)?;
-            let first_applied = frame >= START_POLLS + 2;
-            assert_eq!(
-                lot.lot_lighting_readiness() == LotDetailStatus::Complete,
-                first_applied
-            );
-            assert_eq!(lot.interior_lightmaps_ready(), frame == START_POLLS + 4);
-            if !lot.interior_lightmaps_ready() {
+        )));
+        // Every frame shows the light of before or the complete new one.
+        let settle = |lot: &mut OpenLot, camera: &CameraView| {
+            let point = [0.5, 1., 0.5];
+            let old = lot.interior_light_at(1, point);
+            let begin = Instant::now();
+            loop {
+                let (status, _) = lot.draw(gpu, &preview, &renderer, &target, camera, &options)?;
+                if lot.interior_lightmaps_ready() {
+                    return anyhow::Ok(());
+                }
+                assert_eq!(lot.interior_light_at(1, point), old);
                 assert_eq!(status.next_animation_frame, Some(Duration::ZERO));
+                assert!(begin.elapsed() < Duration::from_secs(10));
             }
-        }
+        };
+        settle(&mut lot, &camera)?;
+        assert_eq!(lot.lot_lighting_readiness(), LotDetailStatus::Complete);
         assert_eq!(
             lot.lot_lighting.as_ref().unwrap().applied_detail(0, 3),
             Some(2)
@@ -3558,12 +3653,7 @@ mod camera_tests {
         assert_eq!(lot.interior_object_light_at(2, point, None), None);
         let sky = SkyGradient::new([[0.; 3], [0.; 3], [0.; 3], [1., 0., 0.]], [0., 1., 0.])?;
         let camera = camera.with_sky_gradient(sky);
-        lot.draw(gpu, &preview, &renderer, &target, &camera, &options)?;
-        assert!(!lot.interior_lightmaps_ready());
-        assert_eq!(lot.interior_light_at(1, point), Some(before));
-        assert_eq!(lot.interior_object_light_at(1, point, None), Some(object));
-        lot.draw(gpu, &preview, &renderer, &target, &camera, &options)?;
-        assert!(lot.interior_lightmaps_ready());
+        settle(&mut lot, &camera)?;
         let after = lot.interior_light_at(1, point).unwrap();
         assert!(after[0] > before[0], "{before:?} -> {after:?}");
         assert_ne!(lot.interior_object_light_at(1, point, None), Some(object));
@@ -3633,6 +3723,10 @@ mod camera_tests {
         let mut dropped = Vec::new();
         let (mut compared, mut differ) = (0, 0);
         let (mut windows, mut stray) = (0, 0);
+        // Fence edges without a wall, half walls, and lots with half walls.
+        let mut fences = [0; 3];
+        let mut built_fences = 0;
+        let mut gates = 0;
         let (mut heights, mut holes) = (BTreeSet::new(), Vec::new());
         for key in lots {
             let read = match installed::read_lot_edit(save, key, base, Vec::new()) {
@@ -3642,11 +3736,27 @@ mod camera_tests {
                     continue;
                 }
             };
-            let (mut spec, parts) = (read.spec, read.catalog);
+            let (mut spec, mut parts) = (read.spec, read.catalog);
+            let (edges, objects) = (spec.walls.len(), spec.objects.len());
+            let (standing, mut issues) = std::mem::take(&mut parts.finishes.fences).apply(
+                &mut spec,
+                &mut parts.wall_heights,
+                &vfs,
+                &mut parts.object_appearance,
+            );
+            built_fences += spec.objects.len() - objects;
             let built = spec.walls.len();
+            let halves = (parts.wall_heights.values())
+                .filter(|heights| heights.half_wall.is_some())
+                .count();
+            fences[0] += edges - built;
+            fences[1] += halves;
+            fences[2] += usize::from(halves > 0);
             // Walls without a floor plane above them.
             let mut upper: Vec<_> = (spec.walls.iter())
                 .filter(|wall| wall.level > 0 && wall.id & 0x8000_0000 == 0)
+                // A half wall ends inside a sheet of a full storey, by its cutout.
+                .filter(|wall| parts.wall_heights[&wall.id].half_wall.is_none())
                 .filter(|wall| spec.levels.iter().all(|level| level.id != wall.level + 1))
                 .filter_map(|wall| {
                     let heights = parts.wall_heights.get(&wall.id)?;
@@ -3655,20 +3765,21 @@ mod camera_tests {
                 .collect();
             let finishes =
                 installed::apply_surface_finishes(&mut spec, parts.finishes, parts.ground_floors);
-            let mut issues: Vec<_> = read
-                .issues
-                .into_iter()
-                .filter(|issue| issue.contains("wall") && !issue.contains("identified"))
-                .collect();
+            issues.extend(
+                read.issues
+                    .into_iter()
+                    .filter(|issue| issue.contains("wall") && !issue.contains("identified")),
+            );
             let mut open = 0;
             let appearance = &parts.object_appearance;
             let (saved, ..) = installed::openings::collect(
-                &spec,
+                (&spec, &[]),
                 &vfs,
                 parts.lowest_level,
                 &appearance.wall_locations,
                 &appearance.native_ids,
             );
+            let saved = saved.with_fences(standing);
             if let Some(roof) = parts.roof {
                 let (roofs, details) = roof.apply(&mut spec, &vfs);
                 issues.extend(roofs);
@@ -3683,6 +3794,7 @@ mod camera_tests {
                         let near = &mut gables.near;
                         let cuts = saved.apply(&mut spec, near, &vfs, parts.lowest_level, &[]);
                         stray += cuts.issues.len();
+                        gates += cuts.gates.len();
                         windows += near.iter().filter(|g| !g.openings.is_empty()).count();
                         upper.retain(|(id, ..)| spec.walls.iter().any(|wall| wall.id == *id));
                         open = upper.len();
@@ -3729,12 +3841,14 @@ mod camera_tests {
         }
         eprintln!("compared {compared} tops, {differ} differ");
         assert!(dropped.is_empty(), "{dropped:?}");
-        assert!(compared > 3900, "{compared}");
+        assert_eq!(fences, [5081, 837, 21]);
+        eprintln!("{built_fences} fence segments and posts, {gates} behind gates");
+        assert!(compared > 2700, "{compared}");
         // Two walls of AE66005049690B40 start under the end of a higher roof;
         // the original raises them to it there.
         assert_eq!(differ, 6);
         // The other masks lie on no edge of the wall graph.
-        assert_eq!((windows, stray), (39, 151));
+        assert_eq!((windows, stray), (39, 105));
         eprintln!("storeys {heights:?} cm, holes {holes:?}");
         // The height of a storey maps the finish and the window masks.
         assert!(
@@ -4128,6 +4242,93 @@ mod camera_tests {
         let camera = |height| CameraView::look_at([12., height, 8.], target, 1.0, [0.08, 1_000.]);
         assert_eq!(selection.near_chunks(&camera(554.)?), 0b11);
         assert_eq!(selection.near_chunks(&camera(575.)?), 0);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the installed game, Aurora save, and a wgpu adapter"]
+    fn a_saved_tree_leaves_the_view_of_a_close_camera() -> Result<()> {
+        use anyhow::Context;
+        use glam::Vec3;
+        use oh_formats::speedtree::PlantType;
+        use oh_render::preview::{CascadeSettings, SceneLight, SceneRenderer};
+        use std::path::Path;
+
+        let package =
+            std::env::var("OPENHOOD_SAVED_LOT_NHD").context("set OPENHOOD_SAVED_LOT_NHD")?;
+        let game = std::env::var_os("OPENHOOD_GAME_DIR").context("set OPENHOOD_GAME_DIR")?;
+        let spec = format!("world:{package}#D063545B:00000000:AE66005049690AF0");
+        let gpu = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(gpu.request_adapter(&Default::default()))?;
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                required_features: adapter.features() & wgpu::Features::TEXTURE_COMPRESSION_BC,
+                ..Default::default()
+            }))?;
+        let preview = PreviewRenderer::new(&device, &queue);
+        let renderer = SceneRenderer::new(&device, &preview, CascadeSettings::default())?;
+        let target = RenderTarget::new(&device, [960, 540]);
+        let mut lot = open_lot_with_install(
+            &spec,
+            &[],
+            (Some(Path::new(&game)), None),
+            0,
+            256 << 20,
+            (&device, &queue),
+            &preview,
+        )?;
+        let options = LotFrameOptions {
+            view: BuildingView::Exterior,
+            roofs: RoofVisibility::ExteriorOnly,
+            light: SceneLight::default(),
+        };
+        let deadline = Instant::now() + Duration::from_secs(300);
+        let settle = |lot: &mut OpenLot, eye: Vec3, at: Vec3| {
+            let camera = CameraView::look_at(eye.to_array(), at.to_array(), 16. / 9., [0.1, 300.])?;
+            loop {
+                let (status, _) = lot.draw(
+                    (&device, &queue),
+                    &preview,
+                    &renderer,
+                    &target,
+                    &camera,
+                    &options,
+                )?;
+                device.poll(wgpu::PollType::wait_indefinitely())?;
+                if status.loading == 0
+                    && status.pending_resources == 0
+                    && status
+                        .next_animation_frame
+                        .is_none_or(|next| next > Duration::from_millis(16))
+                {
+                    return anyhow::Ok(());
+                }
+                ensure!(Instant::now() < deadline, "the lot did not settle");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let start = Vec3::from_array(lot.start.view(target.size)?.eye());
+        settle(&mut lot, start, Vec3::ZERO)?;
+        let trees = lot.objects.trees();
+        let (id, position, width) = trees
+            .iter()
+            .filter(|tree| tree.1 == PlantType::Large)
+            .map(|&(id, _, position, width)| (id, position, width))
+            .max_by(|a, b| a.2.total_cmp(&b.2))
+            .context("no large tree on the lot")?;
+        println!("{} fading trees, widest {width:.2} m", trees.len());
+        let look = position + Vec3::Y * 2.;
+        let mut opacity_at = |distance: f32| -> Result<f32> {
+            let eye = position + Vec3::new(0., 2., distance);
+            settle(&mut lot, eye, look)?;
+            Ok(lot.objects.tree_opacity(id))
+        };
+        let cushion = width * 0.6;
+        assert_eq!(opacity_at(cushion + 11.)?, 1.);
+        let near = opacity_at(cushion + 9.)?;
+        assert!((near - 0.9).abs() < 0.01, "{near}");
+        assert_eq!(opacity_at(cushion + 7.)?, 0.);
+        assert_eq!(opacity_at(cushion + 11.)?, 1.);
         Ok(())
     }
 }

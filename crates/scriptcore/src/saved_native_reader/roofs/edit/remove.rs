@@ -205,7 +205,7 @@ fn gables(
     if selected.is_empty() {
         return Ok(());
     }
-    let shapes = super::shapes(package, id, roof)?;
+    let shapes = super::shapes(package, id, roof);
     let size = graph.grid_size.map(|n| (n - 1) as f32);
     let mut endpoints = BTreeSet::new();
     let positions = |walls: &lot::Walls, edge: &lot::WallEdge| {

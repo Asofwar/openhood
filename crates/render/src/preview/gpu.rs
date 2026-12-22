@@ -9,7 +9,7 @@ use super::{
     PixelLayout, PreparedCube, PreparedMesh, PreparedTexture, Vertex,
 };
 use crate::character_material::{ComposedMaterial, ComposedTexture, Map, MaterialSlot};
-use crate::gpu_texture::{image, upload};
+use crate::gpu_texture::{image, upload, upload_levels};
 
 mod debug_lines;
 mod drop_shadow;
@@ -40,7 +40,8 @@ pub use world_terrain::{
 };
 
 const COLOR: TextureFormat = TextureFormat::Rgba8Unorm;
-const DEPTH: TextureFormat = TextureFormat::Depth24Plus;
+/// The stencil lets a fading character colour each pixel once.
+const DEPTH: TextureFormat = TextureFormat::Depth24PlusStencil8;
 const ATTRIBUTES: [VertexAttribute; 3] =
     vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2];
 const INSTANCE_ATTRIBUTES: [VertexAttribute; 7] = vertex_attr_array![3 => Float32x4, 4 => Float32x2, 10 => Float32x4, 11 => Float32x3, 12 => Float32x3, 13 => Float32, 14 => Float32x4];
@@ -100,9 +101,24 @@ impl OrbitCamera {
     }
 }
 
+/// A character at or above this opacity is drawn like any solid model.
+const SOLID: f32 = 0.999;
+
+/// A character at or below this opacity casts no shadow.
+const SHADOWLESS: f32 = 0.01;
+
+/// The opacity and the lot position of a half-transparent character.
+#[derive(Clone, Copy)]
+struct Fade {
+    opacity: f32,
+    position: Vec3,
+}
+
 /// Model geometry and material bindings resident on the GPU.
 pub struct GpuMesh {
     vertex: Buffer,
+    /// Present while the whole character is half transparent.
+    fade: Option<Fade>,
     portrait: Vec<Option<BindGroup>>,
     /// Lighting and waterline for a character already skinned into lot space.
     room_instance: Option<(InstanceTransform, Buffer)>,
@@ -307,6 +323,15 @@ impl GpuMesh {
         Ok(())
     }
 
+    /// Mixes a character at `position` with the scene behind it. A solid one
+    /// stays in the ordinary pass.
+    pub fn set_opacity(&mut self, opacity: f32, position: [f32; 3]) {
+        self.fade = (opacity < SOLID).then_some(Fade {
+            opacity,
+            position: position.into(),
+        });
+    }
+
     fn has_solid_part(&self, part: usize) -> bool {
         !self.meteor_shadow
             && !self.particle_jets.iter().any(|jet| jet.ordinal == part)
@@ -348,7 +373,9 @@ impl GpuMesh {
     }
 
     fn casts_terrain_shadows(&self) -> bool {
-        !self.is_baked_lot && self.sea_surface.is_none()
+        !self.is_baked_lot
+            && self.sea_surface.is_none()
+            && self.fade.is_none_or(|fade| fade.opacity > SHADOWLESS)
     }
 
     /// Shares the source ground's world textures and chunk LOD state without its local paint.
@@ -474,6 +501,13 @@ pub struct GpuMaterials {
 pub struct GpuImage {
     binding: BindGroup,
     view: TextureView,
+}
+
+impl GpuImage {
+    /// The number of levels it was uploaded with, the base included.
+    pub fn level_count(&self) -> u32 {
+        self.view.texture().mip_level_count()
+    }
 }
 
 /// Role of the second sampler when resolving a live object material.
@@ -631,6 +665,9 @@ fn write_instance_stream<T: bytemuck::Pod>(
 pub struct InstanceBatch<'a> {
     pub mesh: &'a GpuMesh,
     pub instances: std::ops::Range<u32>,
+    /// One for a solid batch. The scene pass blends a billboard batch below one
+    /// over the solid geometry. At zero it only casts a shadow.
+    pub opacity: f32,
 }
 
 enum InstanceDraw {
@@ -962,6 +999,18 @@ impl PreviewRenderer {
         self.bind_material_texture(device, &upload(device, queue, data, true))
     }
 
+    /// [`Self::upload_image`] with the [`PreparedTexture::srgb_mip_chain`] made
+    /// before, on another thread: it takes most of the time of an upload.
+    pub fn upload_image_levels(
+        &self,
+        device: &Device,
+        queue: &Queue,
+        data: &PreparedTexture,
+        levels: &[([u32; 2], Vec<u8>)],
+    ) -> GpuImage {
+        self.bind_material_texture(device, &upload_levels(device, queue, data, true, levels))
+    }
+
     /// Uploads a baked-lot atlas for sampling its stored color values directly.
     pub fn upload_baked_lot_image(
         &self,
@@ -1260,12 +1309,19 @@ impl PreviewRenderer {
             "invalid interior light-map parts"
         );
         let mut effects = Vec::new();
+        // Most walls and floors of a room share a finish and with it the binding.
+        let mut made = BTreeMap::new();
         let parts: Vec<_> = parts
             .iter()
             .zip(&mesh.part_images)
             .map(|(&part, &image)| {
                 let (part, image) = part.zip(image)?;
                 let [r, g, b] = part.ambient;
+                let look = [r, g, b, part.uv_scale].map(f32::to_bits);
+                let key = (image, part.lightmap, part.room, look);
+                if let Some(binding) = made.get(&key) {
+                    return Some(BindGroup::clone(binding));
+                }
                 let params = device.create_buffer_init(&util::BufferInitDescriptor {
                     label: Some("Preview interior light-map material"),
                     contents: bytemuck::bytes_of(&[[0.0f32, r, g, b], [0., 0., 1., part.uv_scale]]),
@@ -1284,6 +1340,7 @@ impl PreviewRenderer {
                 if let Some(room) = part.room {
                     effects.push((room, params, [0.; 2]));
                 }
+                made.insert(key, binding.clone());
                 Some(binding)
             })
             .collect();
@@ -1610,6 +1667,7 @@ impl PreviewRenderer {
         )?;
         Ok(GpuMesh {
             vertex,
+            fade: None,
             room_instance: None,
             portrait: Vec::new(),
             vertex_count: mesh.vertices.len(),
@@ -1835,7 +1893,7 @@ impl PreviewRenderer {
                     pass.set_vertex_buffer(1, buffer.buffer.slice(..));
                     pass.set_pipeline(&self.filled);
                     buffer.bind_billboards(&mut pass, &self.filled_billboards);
-                    for batch in batches {
+                    for batch in batches.iter().filter(|batch| batch.opacity > 0.) {
                         self.draw_solid(
                             &mut pass,
                             batch.mesh,
@@ -1931,6 +1989,13 @@ impl PreviewRenderer {
         .or_else(|| mesh.lighting_parts.get(part).and_then(Option::as_ref))
         .or_else(|| mesh.part_images[part].map(|index| &mesh.materials.bindings[index].binding))
         .unwrap_or(&self.neutral)
+    }
+
+    /// The room light and waterline of a surface, or none of both.
+    fn surface_instance<'a>(&'a self, mesh: &'a GpuMesh) -> &'a Buffer {
+        mesh.room_instance
+            .as_ref()
+            .map_or(&self.identity, |(_, buffer)| buffer)
     }
 
     fn draw_solid(

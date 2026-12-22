@@ -84,7 +84,7 @@ fn summarize(vfs: &Vfs, part: &casp::CasPart<'_>) -> PartSummary {
             summary.unresolved.push(*link);
             continue;
         }
-        let resource = vfs.get(&key);
+        let resource = vfs.find(&key);
         if resource.is_some() {
             summary.links.available += 1;
         } else {
@@ -112,7 +112,7 @@ fn summarize(vfs: &Vfs, part: &casp::CasPart<'_>) -> PartSummary {
                         .map(|reference| GeometryLink {
                             level: reference.level,
                             key: reference.key,
-                            available: vfs.get(&reference.key).is_some(),
+                            available: vfs.find(&reference.key).is_some(),
                         }),
                 ),
                 Err(_) => summary.visual_errors += 1,

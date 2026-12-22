@@ -1,8 +1,7 @@
 //! Publish a Steering transform and the static slot chains attached to it.
 
 use super::{
-    finite_matrix, NativeGroupFrame, NativeLocation, NativeObjectState, NativeObjects,
-    NativeTransform, SavedPose,
+    NativeGroupFrame, NativeLocation, NativeObjectState, NativeObjects, NativeTransform, SavedPose,
 };
 use bevy_ecs::entity::Entity;
 
@@ -50,13 +49,13 @@ impl NativeObjects {
         let mut pending = vec![(root, SavedPose::root(transform))];
         let mut updates = Vec::new();
         while let Some((handle, pose)) = pending.pop() {
-            if !finite_matrix(&pose.matrix) {
+            if !pose.valid() {
                 return None;
             }
             let entity = self.entity_for_handle(handle)?;
             let object = self.world.get::<NativeObjectState>(entity)?;
             let location = if object.location.is_some() {
-                let (group, location) = locate(object, pose.transform.position)?;
+                let (group, location) = locate(object, pose.body.position)?;
                 if !location.x.is_finite() || !location.z.is_finite() {
                     return None;
                 }
@@ -100,7 +99,7 @@ impl NativeObjects {
             }
             self.store_pose(handle, pose);
         }
-        self.bump_revision();
+        self.touch(guid);
         Some(true)
     }
 }

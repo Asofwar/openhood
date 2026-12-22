@@ -340,6 +340,94 @@ fn a_known_wall_or_fence_under_the_area_is_an_established_failure() {
     });
 }
 
+/// The front of a cookie maker takes no wall or fence along its tile.
+#[test]
+fn a_side_that_must_stay_free_takes_no_wall() {
+    const FRONT: u32 = 0x200;
+    // One segment along the front of tile (1, 1), from (1, 2) to (2, 2).
+    let graph = words(&[
+        1,
+        0,
+        7,
+        5,
+        0,
+        0,
+        0,
+        2,
+        1,
+        1_f32.to_bits(),
+        2_f32.to_bits(),
+        0,
+        2,
+        2_f32.to_bits(),
+        2_f32.to_bits(),
+        0,
+        1,
+        0,
+        1,
+        1,
+        1,
+        0,
+        2,
+        0,
+    ]);
+    let wall = Tgi {
+        type_id: oh_formats::catalog_wall::TYPE,
+        ..FENCE
+    };
+    let unread = (0, Some("whole_wall".to_owned()));
+    let scene = |product: Option<(Tgi, u32)>, sides: u32| {
+        let mut scene = match product {
+            Some((key, _)) => walled(key),
+            None => Scene::default(),
+        };
+        if let Some((key, flags)) = product.filter(|(key, _)| *key == wall) {
+            let mut data = wall_product(1);
+            let at = data.len() - 24;
+            data[at..at + 4].copy_from_slice(&flags.to_le_bytes());
+            scene.replaced.push((key, data));
+        }
+        let query = Tgi {
+            type_id: types::LOT_WALL,
+            group: crate::save_handles::WALL_QUERY_GRAPH_GROUP,
+            instance: LOT,
+        };
+        let catalog = catalog_definition(0x1a, &[0, 0, sides, 0x1c, 0, 0]);
+        scene
+            .replaced
+            .extend([(query, graph.clone()), (JIG_MODEL, catalog)]);
+        scene
+    };
+    let answers = |product, sides, spot: [f32; 3], half: f32| {
+        let mut answer = None;
+        with_lot_scene(FRAME, false, &scene(product, sides), |_| {
+            let jig = jig(JIG_MODEL);
+            with_areas(jig, vec![area(7, half, 3)]);
+            answer = Some(pose_answer(jig, 0, spot));
+        });
+        answer.unwrap()
+    };
+    let [behind, before] = [[1.5, 5., 1.5], [1.5, 5., 2.5]];
+    // The rim of a platform has a product without the flag.
+    for (product, with_front) in [
+        (Some((FENCE, 0)), NO),
+        (Some((wall, 0x100)), NO),
+        (Some((wall, 0)), YES),
+        (None, unread),
+    ] {
+        assert_eq!(
+            answers(product, FRONT, behind, 0.4),
+            with_front,
+            "{product:?}"
+        );
+        assert_eq!(answers(product, 0, behind, 0.4), YES, "{product:?}");
+        // The other sides of that tile, and the wall at the back.
+        assert_eq!(answers(product, 0x1c0, behind, 0.4), YES, "{product:?}");
+        assert_eq!(answers(product, FRONT, before, 0.4), YES, "{product:?}");
+    }
+    assert_eq!(answers(Some((FENCE, 0)), 0x80, before, 0.4), NO);
+}
+
 #[test]
 fn a_sim_on_the_area_is_left_to_managed_code() {
     crate::script_events::oh_world_intersection_enable_v1(Some(overlap_answer));
@@ -362,6 +450,266 @@ fn a_sim_on_the_area_is_left_to_managed_code() {
                     .all(|&(a, b, _)| a == jig && [7, 9].contains(&b)));
             });
         }
+    }
+}
+
+/// A Sim on the pavement reaches over the edge of the lot. Its level comes
+/// from the world terrain there.
+#[test]
+fn a_sim_beside_the_lot_counts_where_it_reaches_the_area() {
+    crate::script_events::oh_world_intersection_enable_v1(Some(overlap_answer));
+    const EDGE: [f32; 3] = [0.5, 5., 3.5];
+    for (z, touched) in [(3.95, true), (4.1, true), (4.6, false)] {
+        let scene = Scene {
+            sim: [0.5, 5., z],
+            ..Scene::default()
+        };
+        with_lot_scene(FRAME, false, &scene, |_| {
+            let jig = jig(FREE_MODEL);
+            assert_eq!(pose_answer(jig, 0, EDGE).0, i8::from(!touched), "{z}");
+            let asked = std::mem::take(&mut OVERLAP_ANSWER.lock().unwrap().1);
+            assert_eq!((unsupported_pqi(), !asked.is_empty()), (None, touched));
+        });
+    }
+}
+
+/// The level of a Sim is the highest floor under it. A Sim in the air more
+/// than halfway up to the next floor still counts below.
+#[test]
+fn a_lifted_sim_counts_on_the_floor_under_it() {
+    crate::script_events::oh_world_intersection_enable_v1(Some(overlap_answer));
+    for (y, touched) in [(6.4, true), (6.6, true), (7.93, false)] {
+        let scene = Scene {
+            sim: [3.5, y, 1.5],
+            replaced: upper_storey(),
+            ..Scene::default()
+        };
+        with_lot_scene(FRAME, false, &scene, |_| {
+            let jig = jig(FREE_MODEL);
+            pose_answer(jig, 0, [3.5, 5., 1.5]);
+            let asked = std::mem::take(&mut OVERLAP_ANSWER.lock().unwrap().1);
+            let sims = asked.iter().any(|&(_, other, _)| other == 7);
+            assert_eq!((unsupported_pqi(), sims), (None, touched), "{y}");
+        });
+    }
+}
+
+/// Beside the lot the floors lie three metres apart from the world terrain,
+/// here at 1 m, whatever the height of the lot.
+#[test]
+fn the_terrain_beside_the_lot_gives_a_sim_its_level() {
+    crate::script_events::oh_world_intersection_enable_v1(Some(overlap_answer));
+    for (y, readable, touched) in [
+        (8., true, Some(true)),
+        (5., true, Some(false)),
+        (8., false, None),
+    ] {
+        let scene = Scene {
+            sim: [3.5, y, 4.1],
+            replaced: upper_storey(),
+            ..Scene::default()
+        };
+        with_lot_scene(FRAME, false, &scene, |_| {
+            let jig = jig(FREE_MODEL);
+            if !readable {
+                let mut readers = READERS.lock().unwrap();
+                let routing = readers.active.as_mut().unwrap().routing.as_mut().unwrap();
+                routing.terrain = crate::route_search::height::terrain::Terrain::unreadable();
+            }
+            // The floor of the area is as high as the Sim's feet.
+            let refused = pose_answer(jig, 0, [3.5, y, 3.5]).1;
+            let asked = std::mem::take(&mut OVERLAP_ANSWER.lock().unwrap().1);
+            let sims = asked.iter().any(|&(_, other, _)| other == 7);
+            assert_eq!(sims, touched == Some(true), "{y}");
+            assert_eq!(
+                unsupported_pqi().is_none(),
+                touched.is_some(),
+                "{refused:?}"
+            );
+        });
+    }
+}
+
+/// A body without a known shape matters only where the largest one reaches.
+#[test]
+fn a_sim_of_unknown_shape_leaves_distant_areas_answered() {
+    // The distance counts from the place in the world, also when the pose was
+    // stored before its group moved.
+    for (x, origin, known) in [(5.9, 0., true), (3., 0., false), (3., 20., false)] {
+        let scene = Scene {
+            sim: [x, 5., 2.5],
+            sim_origin: [origin, 0., 0.],
+            ..Scene::default()
+        };
+        with_lot_scene(FRAME, false, &scene, |_| {
+            let jig = jig(FREE_MODEL);
+            let mut readers = READERS.lock().unwrap();
+            let shapes = &mut readers.active.as_mut().unwrap().spatial_shapes;
+            assert!(shapes.remove(&7).is_some());
+            drop(readers);
+            pose_answer(jig, 0, FREE_SPOT);
+            assert_eq!(unsupported_pqi().is_none(), known, "{x}");
+        });
+    }
+}
+
+/// The pose tested on the upper half of a flight still belongs to the storey
+/// below it.
+#[test]
+fn a_lifted_pose_is_tested_on_the_floor_under_it() {
+    let scene = Scene {
+        replaced: upper_storey(),
+        ..Scene::default()
+    };
+    with_lot_scene(FRAME, false, &scene, |_| {
+        let jig = jig(FREE_MODEL);
+        // The area of an object in the way on the ground.
+        neighbour(MOVABLE_MODEL, 1);
+        for (y, answer) in [(5., NO), (6.6, NO), (7.93, YES)] {
+            assert_eq!(pose_answer(jig, 0, [1.5, y, 0.5]).0, answer.0, "{y}");
+        }
+    });
+}
+
+/// Of two flights over each other the design tool takes the one of the storey
+/// under the picked point, also from its upper half.
+#[test]
+fn a_stair_picked_near_its_top_is_not_the_flight_above() {
+    use crate::saved_native_reader::rooms::design::{locate, Piece};
+    use oh_formats::lot::MODULAR_STAIRS_TYPE;
+    let key = |type_id| Tgi {
+        type_id,
+        group: 0,
+        instance: LOT,
+    };
+    // Version 3 keeps only the catalog ordinal of a style.
+    let mut stairs = words(&[3, 2]);
+    for (owner, level) in [(92, 1), (91, 0)] {
+        stairs.extend(words(&[owner]));
+        stairs.extend(7_u16.to_le_bytes());
+        stairs.extend(u64::from(owner).to_le_bytes());
+        let ends = [1_f32, 1.].map(f32::to_bits);
+        let last = [2_f32, 3.].map(f32::to_bits);
+        stairs.extend(words(&[0, ends[0], ends[1], level]));
+        stairs.extend(words(&[last[0], last[1], level + 1, 0]));
+    }
+    let mut keys = 3_u16.to_le_bytes().to_vec();
+    keys.push(0);
+    keys.extend(words(&[1, types::STAIR_STYLE, 0, 9, 0]));
+    keys.extend(7_u16.to_le_bytes());
+    let mut replaced = upper_storey();
+    replaced.push((key(MODULAR_STAIRS_TYPE), stairs));
+    replaced.push((key(types::LOT_KEYS), keys));
+    let scene = Scene {
+        replaced,
+        ..Scene::default()
+    };
+    with_lot_scene(FRAME, false, &scene, |_| {
+        for (y, flight) in [(5., 91), (6.6, 91), (8., 92)] {
+            let picked = locate(5, [1.5, y, 2.], false, false).unwrap();
+            let owner = match picked.target.piece {
+                Piece::Flight { owner, .. } => owner,
+                piece => panic!("{piece:?}"),
+            };
+            assert_eq!(owner, flight, "{y}");
+        }
+    });
+}
+
+/// `World_TestIfObjectsIntersect` finds a Sim that stands beside the lot, or
+/// more than halfway up to the next floor.
+#[test]
+fn a_pair_meets_the_body_of_a_sim_beside_the_lot_and_in_the_air() {
+    crate::script_events::oh_world_intersection_enable_v1(Some(overlap_answer));
+    for (sim, place, touched) in [
+        ([0.5, 5., 4.1], [0.5, 5., 3.5], true),
+        ([0.5, 5., 4.6], [0.5, 5., 3.5], false),
+        ([3.5, 6.6, 1.5], [3.5, 5., 1.5], true),
+        ([3.5, 7.93, 1.5], [3.5, 5., 1.5], false),
+    ] {
+        let lifted = sim[1] > 5.;
+        let scene = Scene {
+            sim,
+            replaced: if lifted { upper_storey() } else { vec![] },
+            ..Scene::default()
+        };
+        with_lot_scene(FRAME, false, &scene, |_| {
+            let jig = jig(FREE_MODEL);
+            assert_eq!(pair_meets(jig, 7, place), touched, "{sim:?}");
+        });
+    }
+}
+
+/// Whether the jig at an unturned pose meets a body, whose script then says no.
+fn pair_meets(jig: u64, other: u64, [x, y, z]: [f32; 3]) -> bool {
+    let mut matrix = [0.; 16];
+    for (at, value) in [
+        (0, 1.),
+        (5, 1.),
+        (10, 1.),
+        (12, x),
+        (13, y),
+        (14, z),
+        (15, 1.),
+    ] {
+        matrix[at] = value;
+    }
+    crate::display_levels::set_active(LOT);
+    let met = crate::saved_native_reader::footprints::pair::test(jig, other, Some(matrix));
+    crate::display_levels::reset();
+    let asked = std::mem::take(&mut OVERLAP_ANSWER.lock().unwrap().1);
+    assert_eq!(asked.len(), usize::from(met == 1));
+    met == 1
+}
+
+/// An animated bone shows a held Sim on the next storey. Its body stays at the
+/// static frame of the link, and so does its level.
+#[test]
+fn a_pair_takes_the_level_of_a_held_sim_from_its_transform() {
+    crate::script_events::oh_world_intersection_enable_v1(Some(overlap_answer));
+    let scene = Scene {
+        replaced: upper_storey(),
+        ..Scene::default()
+    };
+    for (own, shown, touched) in [(0.4, 3.4, true), (3.4, 0.4, false)] {
+        with_lot_scene(FRAME, false, &scene, |_| {
+            let jig = jig(FREE_MODEL);
+            let holder = slot_holder(None);
+            stand(holder, [3.5, 5., 1.5]);
+            let dog = small_dog();
+            hold(dog, holder, true, [0., shown, 0.], Some([0., own, 0.]));
+            assert_eq!(pair_meets(jig, dog, [3.5, 5., 1.5]), touched, "{own}");
+        });
+    }
+}
+
+/// A Sim in the basement counts there and not on the ground above, also when
+/// it stands a little below the floor.
+#[test]
+fn a_sim_below_the_ground_counts_in_the_basement() {
+    crate::script_events::oh_world_intersection_enable_v1(Some(overlap_answer));
+    for (y, below, touched) in [
+        (2., true, true),
+        (1.95, true, true),
+        (3.6, true, true),
+        (3.6, false, false),
+        (5., true, false),
+    ] {
+        let scene = Scene {
+            sim: [0.5, y, 2.5],
+            basement: true,
+            ..Scene::default()
+        };
+        with_lot_scene(FRAME, false, &scene, |_| {
+            let jig = jig(FREE_MODEL);
+            let mut inside = area(7, 0.4, 3);
+            inside.surface_attributes = if below { 1 } else { 3 };
+            with_areas(jig, vec![inside]);
+            pose_answer(jig, 0, [0.5, if below { 2. } else { 5. }, 2.5]);
+            let asked = std::mem::take(&mut OVERLAP_ANSWER.lock().unwrap().1);
+            let sims = asked.iter().any(|&(_, other, _)| other == 7);
+            assert_eq!((unsupported_pqi(), sims), (None, touched), "{y} {below}");
+        });
     }
 }
 
@@ -522,6 +870,29 @@ fn an_object_taken_into_a_slot_frees_its_old_spot() {
         let local = reader.routing.as_ref().unwrap().lots[0].world_to_local(holder);
         assert_eq!([location.x, location.z], [local[0], local[2]]);
         assert_eq!((location.level, location.flags & 0x80), (0, 0));
+    });
+}
+
+/// The Location of a carried object is under its static place, not where the
+/// animated hand shows it.
+#[test]
+fn an_object_on_a_tray_in_a_hand_is_located_at_its_static_place() {
+    use crate::saved_native_reader::{object_position, slot_links};
+    with_lot_scene(FRAME, false, &Scene::default(), |_| {
+        let object = lot_object();
+        let tray = slot_holder(Some(LOT));
+        let holder = slot_holder(Some(LOT));
+        stand(holder, FREE_SPOT);
+        hold(tray, holder, false, [2., 0.4, 0.], Some([0., 0.4, 0.]));
+        assert_eq!(slot_links::attach_to_slot(object, tray, 45, 0, 0), 0);
+        let place = object_position(object);
+        let readers = READERS.lock().unwrap();
+        let reader = readers.active.as_ref().unwrap();
+        assert_ne!(reader.world.world_pose(object).unwrap().position, place);
+        let handle = reader.world.handle_for_guid(object).unwrap();
+        let location = reader.world.get(handle).unwrap().location.unwrap();
+        let local = reader.routing.as_ref().unwrap().lots[0].world_to_local(place);
+        assert_eq!([location.x, location.z], [local[0], local[2]]);
     });
 }
 
@@ -1019,6 +1390,173 @@ fn a_contour_from_a_script_is_tested_as_an_own_area() {
     });
 }
 
+/// A sprinkler or a barking dog: an object on tile (1, 0) keeps others off
+/// `half` metres around itself. The first vertex is the farthest one from
+/// the corner of the lot.
+fn keep_away(object: u64, half: f32, placement: bool) {
+    use oh_world::native_objects::DynamicFootprintKind::Discourage;
+    let kind = Discourage {
+        high_impassable: true,
+        placement,
+    };
+    // The contour is kept in the frame of its owner.
+    stand(object, NEAR_OWNER);
+    let [x, y, z] = NEAR_OWNER;
+    let corners = square(half).into_iter();
+    let corners = corners.map(|[dx, dz]| [x - dx, y, z - dz]).collect();
+    let added =
+        crate::saved_native_reader::change_dynamic_footprint(object, kind, Some((corners, true)));
+    assert!(added);
+}
+
+const NEAR_OWNER: [f32; 3] = [1.5, 5., 0.5];
+const TEMPORARY: u32 = 0x40;
+
+/// The game compares a contour only for an object it lists on a tile under
+/// the tested area, and an ordinary contour adds no tiles to that list. A
+/// contour may reach past the edge of the lot.
+#[test]
+fn a_contour_counts_only_beside_its_owner() {
+    /// Its own tile, a spot that reaches into it, the tile beside it.
+    const SPOTS: [[f32; 3]; 4] = [NEAR_OWNER, [0.9, 5., 0.5], [0.5, 5., 0.5], FREE_SPOT];
+    let empty = [[f32::MAX; 3], [f32::MIN; 3]];
+    let point = [[-0.1, 0., -0.1], [0.1, 0.1, 0.1]];
+    let wide = [[-1.2, 0., -0.1], [0.1, 0.1, 0.1]];
+    for (corners, own_areas, near) in [
+        (point, false, [NO, NO, YES, YES]),
+        (wide, false, [NO, NO, NO, YES]),
+        // A model without geometry lists nothing, but its areas do.
+        (empty, true, [NO, NO, YES, YES]),
+        (empty, false, [YES; 4]),
+    ] {
+        // The second contour starts beside the lot.
+        for half in [3., 4.] {
+            with_lot(|_| {
+                let subject = jig(FREE_MODEL);
+                let other = neighbour(FREE_MODEL, 1);
+                set_model_box(other, corners);
+                if !own_areas {
+                    with_areas(other, vec![]);
+                }
+                let answers = |options| SPOTS.map(|spot| pose_answer(subject, options, spot));
+                assert_eq!(answers(TEMPORARY), [YES; 4]);
+                keep_away(other, half, false);
+                let case = format!("{corners:?} areas={own_areas} {half}");
+                assert_eq!(answers(TEMPORARY), near, "{case}");
+                // Without the option only placement areas count.
+                let own = pose_answer(subject, 0, SPOTS[3]);
+                assert_eq!((own, pose_answer(subject, 0, SPOTS[2])), (YES, YES));
+            });
+        }
+    }
+}
+
+/// A contour for placement lists its owner on all of its tiles and counts
+/// with every option. The body of a Sim counts instead of its contour.
+#[test]
+fn a_contour_for_placement_counts_everywhere_unless_a_sim_has_it() {
+    use crate::saved_native_reader::SavedSpatialShape;
+    for (sim, answer) in [(false, NO), (true, YES)] {
+        with_lot(|_| {
+            let subject = jig(FREE_MODEL);
+            let other = neighbour(FREE_MODEL, 1);
+            if sim {
+                as_sim(other, SavedSpatialShape::Human);
+            }
+            keep_away(other, 3., true);
+            for options in [0, TEMPORARY] {
+                assert_eq!(pose_answer(subject, options, FREE_SPOT), answer, "{sim}");
+            }
+        });
+    }
+}
+
+/// PreferEmptyTiles with TemporaryPlacement: a contour takes the tile of its
+/// owner and no other. A placement area may exempt its owner from that test,
+/// although the test asks for routing areas.
+#[test]
+fn a_contour_takes_only_the_tile_of_its_owner() {
+    TEST_KINDS.with(|kinds| kinds.borrow_mut().insert(41, 5));
+    for (intersection, taken) in [(0, true), (4, false)] {
+        with_lot(|package| {
+            let other = neighbour(FREE_MODEL, 1);
+            set_model_box(other, [[-0.1, 0., -0.1], [0.1, 0.1, 0.1]]);
+            let mut own = area(5, 0.3, 1);
+            own.intersection = intersection;
+            with_areas(other, vec![own]);
+            keep_away(other, 3., false);
+            for (target, free) in [(NEAR_OWNER, !taken), ([0.5, 5., 0.5], true)] {
+                let mut query = model_request(MOVABLE_MODEL);
+                query.flags = 0x44;
+                let found = mounted::find(query, Some(package), |point, _| Ok(point == target));
+                let found = found.map(|found| found.is_some());
+                assert_eq!(found, Ok(free), "{intersection} {target:?}");
+            }
+        });
+    }
+}
+
+/// The lot with a room below tile (0, 0), and a catalog with `flags`.
+fn over_a_basement(flags: u32, test: impl FnOnce()) {
+    // Moving an object reads one more room grid.
+    let mut rooms = words(&[1, 6, 4, 2]);
+    rooms.extend([0; 2 * 6 * 4 * 4 * 2]);
+    let rooms = (oh_formats::lot::rooms::definition_key(LOT, 1), rooms);
+    let catalog = (JIG_MODEL, catalog_definition(0x1a, &[flags, 0, 0, 0, 0, 0]));
+    let scene = Scene {
+        basement: true,
+        physics: true,
+        replaced: vec![rooms, catalog],
+        ..Scene::default()
+    };
+    with_lot_scene(FRAME, false, &scene, |_| test());
+}
+
+const UPSTAIRS: [f32; 3] = [0.5, 5., 0.5];
+const DOWNSTAIRS: [f32; 3] = [0.5, 2., 0.5];
+
+/// A contour on another level than its owner counts only when an area of the
+/// owner lists it there. The area itself need not be enabled.
+#[test]
+fn a_contour_counts_only_on_a_level_its_owner_is_listed_on() {
+    use crate::saved_native_reader::set_object_position;
+    for (listing, answer) in [(false, YES), (true, NO)] {
+        over_a_basement(0, || {
+            let subject = jig(FREE_MODEL);
+            let other = neighbour(FREE_MODEL, 1);
+            set_model_box(other, [[-0.1, 0., -0.1], [0.1, 0.1, 0.1]]);
+            let mut below = area(1, 0.3, 1);
+            below.level_offset = -1;
+            with_areas(other, if listing { vec![below] } else { vec![] });
+            set_object_position(other, UPSTAIRS);
+            assert_eq!(pose_answer(subject, TEMPORARY, DOWNSTAIRS), YES);
+            assert!(script_contour(other, DOWNSTAIRS, 0.4, false));
+            let got = pose_answer(subject, TEMPORARY, DOWNSTAIRS);
+            assert_eq!(got, answer, "{listing}");
+            assert_eq!(pose_answer(subject, TEMPORARY, UPSTAIRS), YES);
+        });
+    }
+}
+
+/// Object flag 26 lists an object on more levels above, by a number that is
+/// not read. Only a test that meets the contour goes without an answer.
+#[test]
+fn a_contour_with_an_unread_listing_refuses_only_the_places_it_covers() {
+    use crate::saved_native_reader::set_object_position;
+    let refused = (0, Some("area_object".to_owned()));
+    for (flags, answer) in [(0, YES), (0x400_0000, refused)] {
+        over_a_basement(flags, || {
+            let subject = jig(FREE_MODEL);
+            let other = neighbour(JIG_MODEL, 1);
+            with_areas(other, vec![]);
+            set_object_position(other, DOWNSTAIRS);
+            assert!(script_contour(other, UPSTAIRS, 0.4, false));
+            let answers = [UPSTAIRS, FREE_SPOT].map(|spot| pose_answer(subject, TEMPORARY, spot));
+            assert_eq!(answers, [answer, YES], "{flags:#x}");
+        });
+    }
+}
+
 /// The contour lies on the level of its first vertex, here in a basement.
 #[test]
 fn a_contour_from_a_script_keeps_its_own_level() {
@@ -1119,6 +1657,371 @@ fn the_saved_front_doors_answer_a_search_with_a_created_tile() {
     });
 }
 
+/// A clip puts a laptop on a kitchen counter. Neither a range query nor the
+/// search for a free place may then lose track of where it stands.
+#[test]
+#[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+fn a_laptop_on_a_counter_leaves_queries_and_searches_answered() {
+    use crate::saved_native_reader::{range_query_candidates, slot_links, QueryKind};
+    use oh_world::native_objects::NativeTransform;
+    const LAPTOP: u64 = 0x880F_00E0_8440_2F50;
+    const COUNTER: u64 = 0x880F_00E0_8440_7090;
+    const SIM: u64 = 0x8B09_0051_4BB8_3B90;
+    with_p01(|package| {
+        let place = {
+            let mut readers = READERS.lock().unwrap();
+            let reader = readers.active.as_mut().unwrap();
+            let counter = reader.world.handle_for_guid(COUNTER).unwrap();
+            let key = reader.world.get(counter).unwrap().slot_resource.unwrap();
+            let table = crate::slots::find_slot_resource(key, |bytes| {
+                Ok(oh_formats::lot::parse_slot_table(bytes)?)
+            });
+            let table = table.unwrap().unwrap();
+            // A slot on the worktop.
+            let mut slots = table.containment.iter();
+            let slot = slots.find(|slot| slot.bone_hash != 0 && slot.matrix[1][3] > 0.5);
+            let slot = slot.unwrap();
+            let still = NativeTransform {
+                position: [0.; 3],
+                rotation: [0., 0., 0., 1.],
+                parent: None,
+            };
+            let bone = slot.bone_hash;
+            let code = slot_links::attach_to_joint(reader, LAPTOP, COUNTER, bone, still, false);
+            assert_eq!(code.unwrap(), 0);
+            assert!(reader.world.set_object_visible(LAPTOP, true));
+            let at = slot.matrix.map(|row| row[3]);
+            let counter = reader.world.world_pose(COUNTER).unwrap();
+            counter.transform_point(at)
+        };
+        const STREET: [f32; 3] = [1422.764, 10.98175, 1575.4402];
+        for (centre, near) in [(place, true), (STREET, false)] {
+            let found = range_query_candidates(centre, 0.5, QueryKind::Collect).unwrap();
+            assert_eq!(found.uncertain, [0; 0], "{centre:?}");
+            assert_eq!(found.confirmed.contains(&LAPTOP), near, "{centre:?}");
+        }
+        // Two refused calls of a played session.
+        const PAVEMENT: [f32; 3] = [1323.1195, 11.064148, 1630.3325];
+        for (start, flags, world_only) in [(STREET, 0x594, true), (PAVEMENT, 0, false)] {
+            let mut query = request();
+            (query.object, query.start, query.flags) = (SIM, start, flags);
+            (query.world_only, query.radius) = (world_only, 1e7);
+            query.lot.facings = 0xff;
+            let found = mounted::find(query, Some(package), |_, _| Ok(true));
+            assert!(found.is_ok(), "{start:?} {flags:#x} {:?}", found.err());
+        }
+    });
+}
+
+/// The matrix of the routing data can put a point just outside a lot onto its
+/// edge. The original goes by the lot's own frame, so the point is on no lot
+/// and both calls have an answer.
+#[test]
+fn an_object_just_outside_the_edge_of_a_lot_stands_on_no_lot() {
+    use crate::saved_native_reader::{
+        component_queries::tomb_room, manager_for_position, object_height_above_floor,
+    };
+    let mut water = words(&[1, 7, 5]);
+    water.extend(words(&[0; 35]));
+    let water = (oh_formats::lot::floors::terrain_grid_key(LOT), water);
+    // The matrix of the fixture has its origin at zero.
+    for (x, height, room) in [(0., 0., -1), (0.001, 1., 0)] {
+        let scene = Scene {
+            sim: [x, 6., 1.],
+            replaced: vec![water.clone()],
+            ..Scene::default()
+        };
+        with_lot_scene([1e-4, 5., 0., 0.], false, &scene, |_| {
+            let answer = (object_height_above_floor(7), tomb_room(7));
+            assert_eq!(answer, (height, room), "{x}");
+            let readers = READERS.lock().unwrap();
+            let reader = readers.active.as_ref().unwrap();
+            let routing = reader.routing.as_ref();
+            let global = reader.global_object_group;
+            let manager = manager_for_position(global, &reader.lot_ids, routing, 0, [x, 6., 1.]);
+            assert_eq!(manager, Some(if room == 0 { LOT } else { global }), "{x}");
+            let refused = &reader.unimplemented;
+            assert_eq!(refused.len(), 0, "{x} {refused:?}");
+        });
+    }
+}
+
+/// The manager of a point is the one lot whose own frame holds it, in every
+/// installed world: at the middle of each lot and on both sides of its
+/// borders, within the centimetre where the frame decides and beyond it.
+#[test]
+#[ignore = "requires an installed game in OPENHOOD_GAME_DIR"]
+fn the_lots_of_every_installed_world_are_found_by_their_own_frames() {
+    use crate::saved_native_reader::manager_for_position;
+    use std::path::{Path, PathBuf};
+    const GLOBAL: u64 = 1;
+    fn worlds(dir: &Path, found: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.extension().is_some_and(|kind| kind == "world") {
+                found.push(path);
+            }
+        }
+    }
+    let game = PathBuf::from(std::env::var_os("OPENHOOD_GAME_DIR").unwrap());
+    let mut files = Vec::new();
+    for root in std::fs::read_dir(&game).unwrap().flatten() {
+        let shared = root.path().join("GameData/Shared/NonPackaged/Worlds");
+        worlds(&shared, &mut files);
+    }
+    worlds(&game.join("GameData/Shared/NonPackaged/Worlds"), &mut files);
+    files.sort();
+    assert!(!files.is_empty());
+    let mut wrong = Vec::new();
+    for file in files {
+        let package = std::sync::Arc::new(Package::open(&file).unwrap());
+        let mount = crate::save_resource_scope::mount_saved_world(package.clone(), None, None);
+        let _mount = mount.unwrap();
+        let mut routing =
+            crate::saved_world_routing::SavedWorldRouting::shoreline_fixture_on(0).unwrap();
+        routing.lots = Vec::from_iter(
+            package
+                .entries()
+                .iter()
+                .filter(|entry| entry.tgi.type_id == types::LOT_LOCATION)
+                .map(|entry| {
+                    let bytes = package.read(entry).unwrap();
+                    oh_formats::lot_routing::parse(&bytes).unwrap().placement()
+                }),
+        );
+        let (mut odd, mut shared, mut points) = (0, 0, 0);
+        for lot in &routing.lots {
+            let id = lot.id();
+            let [min_x, min_z, max_x, max_z] = lot.local_bounds();
+            if [min_x, min_z] != [-0.5; 2] {
+                odd += 1;
+                println!("{id:016X} {:?}", lot.local_bounds());
+            }
+            let (width, depth) = (max_x.floor(), max_z.floor());
+            let middle = [width / 2., depth / 2.];
+            let mut asked = vec![middle];
+            for off in [-0.3, -0.02, -0.005, 0., 0.005, 0.02] {
+                asked.extend([
+                    [off, middle[1]],
+                    [width - off, middle[1]],
+                    [middle[0], off],
+                    [middle[0], depth - off],
+                ]);
+            }
+            for [x, z] in asked {
+                let point = lot.local_to_world([x, 0., z]);
+                let near = routing.lots.iter().filter(|other| {
+                    let [x, _, z] = other.world_to_local(point);
+                    let [.., max_x, max_z] = other.local_bounds();
+                    x > -2. && z > -2. && x < max_x + 2. && z < max_z + 2.
+                });
+                let holding = Vec::from_iter(near.map(|lot| lot.id()).filter(|&id| {
+                    crate::save_handles::lot_frame_holds(&package, id, point).unwrap()
+                }));
+                let expected = match holding[..] {
+                    [] => Some(GLOBAL),
+                    [lot] => Some(lot),
+                    _ => None,
+                };
+                points += 1;
+                shared += usize::from(holding.len() > 1);
+                let known = std::collections::BTreeSet::new();
+                let found = manager_for_position(GLOBAL, &known, Some(&routing), 0, point);
+                if found != expected {
+                    wrong.push(format!("{id:016X} {x} {z}: {found:X?}, not {expected:X?}"));
+                }
+            }
+        }
+        let name = file.file_stem().unwrap().to_string_lossy();
+        let lots = routing.lots.len();
+        println!("{name}: lots={lots} odd={odd} points={points} on_two_lots={shared}");
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} {:#?}",
+        wrong.len(),
+        wrong.iter().take(20)
+    );
+}
+
+/// A Sim takes a book from a shelf and puts it back: once let go, the book
+/// stands on the lot, though the global manager still holds it.
+#[test]
+#[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+fn a_book_let_go_by_a_sim_is_an_object_of_the_lot() {
+    use crate::saved_native_reader::{
+        detach_from_parent, lot_roster, object_location, object_manager_id, set_object_position,
+        slot_links, QueryKind,
+    };
+    use oh_world::native_objects::NativeTransform;
+    const BOOK: u64 = 0x880F_00E0_9462_A990;
+    const HOME: u64 = 0xAE66_0050_4969_0AF0;
+    /// The bone of the right hand of the slot table.
+    const HAND: u32 = 0x9AAF_EDC7;
+    let on_lot = |room| {
+        let found = lot_roster::lot_query_candidates(HOME, room, QueryKind::Collect).unwrap();
+        assert_eq!(found.uncertain, [0; 0], "{room}");
+        found.confirmed.contains(&BOOK)
+    };
+    with_p01(|_| {
+        let global = object_manager_id(BOOK);
+        set_object_position(ACTIVE_SIM, [969.278, 11.722_595, 1692.3269]);
+        assert!(!on_lot(-1));
+        let still = NativeTransform {
+            position: [0.; 3],
+            rotation: [0., 0., 0., 1.],
+            parent: None,
+        };
+        {
+            let mut readers = READERS.lock().unwrap();
+            let reader = readers.active.as_mut().unwrap();
+            let code = slot_links::attach_to_joint(reader, BOOK, ACTIVE_SIM, HAND, still, false);
+            assert_eq!(code.unwrap(), 0);
+        }
+        assert!(on_lot(-1));
+        let held = object_location(BOOK);
+        assert_eq!(detach_from_parent(BOOK), 1);
+        assert_eq!(object_location(BOOK), held);
+        assert_eq!(held.unwrap().0, HOME);
+        assert_eq!(object_manager_id(BOOK), global);
+        // The global manager compares only whether the room is the asked one.
+        assert_eq!([-1, 0, 1, 26].map(on_lot), [true, true, false, false]);
+    });
+}
+
+/// The place is that of the own world point: none on the street, also for an
+/// object of the lot's own manager, and the floor of the carrier for a Sim.
+#[test]
+#[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+fn a_released_object_or_sim_is_where_it_stands() {
+    use crate::saved_native_reader::{
+        detach_from_parent, lot_roster, move_object_to_manager, object_location, object_manager_id,
+        set_object_position, slot_links, QueryKind,
+    };
+    const BOOK: u64 = 0x880F_00E0_9462_A990;
+    const CHILD: u64 = 0x8B09_0051_4BB8_1540;
+    const HOME: u64 = 0xAE66_0050_4969_0AF0;
+    const CARRY: u32 = 0x2688_AAC9;
+    const INSIDE: [f32; 3] = [969.278, 11.722_595, 1692.3269];
+    const STREET: [f32; 3] = [1422.764, 10.98175, 1575.4402];
+    with_p01(|_| {
+        move_object_to_manager(BOOK, HOME);
+        assert_eq!(object_manager_id(BOOK), HOME);
+        for id in [BOOK, CHILD] {
+            for (point, place) in [
+                (INSIDE, (HOME, 1, 26)),
+                (STREET, (0, i32::MAX, -1)),
+                (INSIDE, (HOME, 1, 26)),
+            ] {
+                detach_from_parent(id);
+                set_object_position(ACTIVE_SIM, INSIDE);
+                assert_eq!(slot_links::attach_to_slot(id, ACTIVE_SIM, CARRY, 0, 0), 0);
+                set_object_position(ACTIVE_SIM, point);
+                let manager = object_manager_id(id);
+                assert_eq!(detach_from_parent(id), 1);
+                assert_eq!(object_location(id), Some(place), "{id:X} {point:?}");
+                assert_eq!(object_manager_id(id), manager);
+                let listed = |room| {
+                    let kind = QueryKind::Collect;
+                    let found = lot_roster::lot_query_candidates(HOME, room, kind).unwrap();
+                    assert_eq!(found.uncertain, [0; 0], "{room}");
+                    found.confirmed.contains(&id)
+                };
+                // The lot's manager lists all it holds, wherever it stands,
+                // unless a room is asked for.
+                let (home, own) = (place.0 == HOME, manager == HOME);
+                let lists = [-1, 26].map(listed);
+                assert_eq!(lists, [home || own, home && own], "{id:X} {point:?}");
+            }
+        }
+    });
+}
+
+/// A lot whose floors cannot be read leaves a released object the place it
+/// had with its holder and counts the refusal.
+#[test]
+fn a_release_on_an_unreadable_lot_is_refused_by_name() {
+    use crate::saved_native_reader::{detach_from_parent, SavedPlacedLocation};
+    let mut rooms = words(&[1, 6, 4, 1]);
+    rooms.extend([0; 6 * 4 * 8]);
+    let rooms = (oh_formats::lot::rooms::definition_key(LOT, 1), rooms);
+    for missing in [None, Some(oh_formats::lot::floors::height_grid_key(LOT))] {
+        let refused = usize::from(missing.is_some());
+        let scene = Scene {
+            sim: [2., 5., 1.],
+            missing,
+            replaced: vec![rooms.clone()],
+            ..Scene::default()
+        };
+        with_lot_scene(FRAME, false, &scene, |_| {
+            hold(8, 9, false, [0.; 3], None);
+            let old = SavedPlacedLocation {
+                lot: LOT,
+                level: 1,
+                room: Some(3),
+            };
+            {
+                let mut readers = READERS.lock().unwrap();
+                let reader = readers.active.as_mut().unwrap();
+                reader.locations.insert(8, old);
+            }
+            assert_eq!(detach_from_parent(8), 1);
+            let readers = READERS.lock().unwrap();
+            let reader = readers.active.as_ref().unwrap();
+            let counted = reader.unimplemented.get("OnObjectLotUpdate_Floor");
+            assert_eq!(counted.copied().unwrap_or(0), refused);
+            let placed = &reader.locations[&8];
+            assert_eq!((placed.lot, placed.level), (LOT, refused as i32));
+        });
+    }
+}
+
+/// A point has one lot, whoever asks: at every edge of every saved lot the
+/// manager of a point is the lot that the lot's own frame gives.
+#[test]
+#[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+fn the_manager_of_a_point_is_the_lot_of_the_frame_at_every_edge() {
+    use crate::saved_native_reader::{manager_for_position, saved_frame_lot};
+    with_p01(|_| {
+        let points: Vec<[f32; 3]> = {
+            let readers = READERS.lock().unwrap();
+            let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+            let lots = routing.lots.iter().flat_map(|lot| {
+                let [_, _, width, depth] = lot.local_bounds().map(|v| v - 0.5);
+                (-60..=60_i16).flat_map(move |i| {
+                    let step = f32::from(i);
+                    let off = step.signum() * (step.abs() / 60.).powi(3) * 0.4;
+                    let along = (step + 60.) / 120.;
+                    let [x, z] = [along * width, along * depth];
+                    [[off, z], [width + off, z], [x, off], [x, depth + off]]
+                        .map(|[x, z]| lot.local_to_world([x, 0., z]))
+                })
+            });
+            lots.collect()
+        };
+        let mut matrix_differs = 0;
+        for &point in &points {
+            let frame = saved_frame_lot(point)
+                .ok()
+                .map(|lot| lot.map(|(_, lot)| lot));
+            let readers = READERS.lock().unwrap();
+            let reader = readers.active.as_ref().unwrap();
+            let global = reader.global_object_group;
+            let routing = reader.routing.as_ref();
+            let manager = manager_for_position(global, &reader.lot_ids, routing, 0, point);
+            let manager = manager.map(|lot| Some(lot).filter(|&lot| lot != global));
+            assert_eq!(manager, frame, "{point:?}");
+            let by_matrix = routing.unwrap().lots.iter().find(|lot| {
+                let [x, _, z] = lot.world_to_local(point);
+                let [_, _, width, depth] = lot.local_bounds().map(|v| v - 0.5);
+                (0.0..=width).contains(&x) && (0.0..=depth).contains(&z)
+            });
+            matrix_differs += usize::from(Some(by_matrix.map(|lot| lot.id())) != frame);
+        }
+        assert!(matrix_differs > 0);
+    });
+}
+
 /// Gives a created object the body of a shown Sim.
 fn as_sim(object: u64, shape: crate::saved_native_reader::SavedSpatialShape) -> u64 {
     let mut readers = READERS.lock().unwrap();
@@ -1151,7 +2054,7 @@ fn moved([x, y, z]: [f32; 3]) -> [[f32; 4]; 3] {
 
 /// Puts `child` into a slot, or onto a bone, of `holder`: shown at `frame`,
 /// with the body at `record`.
-fn hold(child: u64, holder: u64, bone: bool, frame: [f32; 3], record: Option<[f32; 3]>) {
+pub(super) fn hold(child: u64, holder: u64, bone: bool, frame: [f32; 3], record: Option<[f32; 3]>) {
     use oh_world::native_objects::{NativeParent, NativeTransform, SlotAttachment};
     let local = NativeTransform {
         position: [0.; 3],
@@ -1249,6 +2152,26 @@ fn a_dug_hole_finds_bare_ground_beside_the_dog() {
             let found = mounted::find(query, Some(package), |_, _| Ok(true));
             assert!(matches!(found, Ok(Some(_))), "{flags:#x}");
         }
+    });
+}
+
+/// A cookie maker from a scrap heap takes no wall along its front.
+#[test]
+#[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+fn a_broken_cookie_maker_finds_a_place_on_the_scrap_yard() {
+    // The OBJD of `fortuneCookieMaker`.
+    const MAKER: Tgi = Tgi {
+        type_id: types::OBJD,
+        group: 0x0800_0000,
+        instance: 0x98_975A,
+    };
+    with_p01(|package| {
+        let maker = installed(MAKER);
+        let mut query = request();
+        (query.object, query.start) = (maker, [1497.3578, 10.60672, 1400.1254]);
+        (query.lot.facings, query.radius) = (0xff, 1e7);
+        let found = mounted::find(query, Some(package), |_, _| Ok(true));
+        assert!(matches!(found, Ok(Some(_))));
     });
 }
 
@@ -1482,6 +2405,8 @@ fn the_active_sim_with_a_child_in_its_arms_finds_a_place() {
 fn a_dynamic_slot_is_answered_at_the_edge_of_every_saved_platform() {
     use crate::route_search::world_lot::{LotPoint, LotView};
     use crate::saved_native_reader::set_object_position;
+    /// The object of the platform itself is not in the way.
+    const RUN: u32 = 0x35_A240;
     // Two installed OBJDs carry the name `DynamicSlot`.
     let slots = [0x37F, 0xDF1].map(|instance| Tgi {
         type_id: types::OBJD,
@@ -1494,7 +2419,8 @@ fn a_dynamic_slot_is_answered_at_the_edge_of_every_saved_platform() {
         let slots = slots.map(installed);
         let mut lots: Vec<_> = package.entries().iter().map(|entry| entry.tgi).collect();
         lots.retain(|key| key.type_id == types::LDES);
-        let (mut free, mut taken) = (0, 0);
+        let mut turns = [[0; 2]; 4];
+        let mut reached = Vec::new();
         for key in lots {
             let Some(lot) = LotView::read(package, key.instance) else {
                 continue;
@@ -1510,26 +2436,130 @@ fn a_dynamic_slot_is_answered_at_the_edge_of_every_saved_platform() {
                     let [x, z] = lot.world_xz([x, z]);
                     let spot = [x, y, z];
                     let mut answers = Vec::new();
+                    // The options of the portal, those of a turn in place
+                    // and those of a run onto a platform.
                     for (slot, flags) in slots
                         .into_iter()
-                        .flat_map(|s| [(s, 0x2010), (s, 0x10_2010)])
+                        .flat_map(|s| [0x2010, 0x10_2010, TURN, RUN].map(|flags| (s, flags)))
                     {
                         set_object_position(slot, spot);
                         assert!(script_contour(slot, spot, 0.25, true));
                         let before = unsupported_pqi();
-                        let (answer, _) = pose_answer(slot, flags, spot);
+                        let answer = pose_answer(slot, flags, spot);
                         assert_eq!(unsupported_pqi(), before, "{:016X} {spot:?}", key.instance);
                         answers.push(answer);
                         // The next one meets no trace of it.
                         set_object_position(slot, [0., 0., 0.]);
                     }
-                    assert_eq!(answers[..2], answers[2..]);
-                    free += answers.iter().filter(|&&answer| answer == 1).count();
-                    taken += answers.iter().filter(|&&answer| answer == 0).count();
+                    assert_eq!(answers[..4], answers[4..]);
+                    // A sprinkler two metres away covers the spot, but it is
+                    // on no tile under the slot.
+                    set_object_position(slots[1], [spot[0] + 2., spot[1], spot[2]]);
+                    assert!(script_contour(slots[1], spot, 3., false));
+                    set_object_position(slots[0], spot);
+                    assert!(script_contour(slots[0], spot, 0.25, true));
+                    let beside = pose_answer(slots[0], TURN, spot);
+                    if beside != answers[2] {
+                        reached.push((key.instance, spot, beside));
+                    }
+                    for slot in slots {
+                        let kind = |placement| {
+                            oh_world::native_objects::DynamicFootprintKind::Discourage {
+                                high_impassable: true,
+                                placement,
+                            }
+                        };
+                        crate::saved_native_reader::change_dynamic_footprint(
+                            slot,
+                            kind(true),
+                            None,
+                        );
+                        set_object_position(slot, [0., 0., 0.]);
+                    }
+                    for (count, answer) in turns.iter_mut().zip(&answers) {
+                        count[usize::from(answer.0 == 1)] += 1;
+                    }
                 }
             }
         }
-        assert!(free > 0 && taken > 0, "{free} {taken}");
+        // Taken and free places for each of the options.
+        assert_eq!(turns, [[95, 41], [95, 41], [18, 118], [18, 118]]);
+        assert!(reached.is_empty(), "{reached:?}");
+    });
+}
+
+/// `AllowIntersectionWithPlatformWalls` leaves the object of a platform out,
+/// so a slot in the middle of its routing areas is free.
+#[test]
+#[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+fn a_platform_object_is_left_out_with_its_option() {
+    use crate::route_search::world_lot::{LotPoint, LotView};
+    use crate::saved_native_reader::set_object_position;
+    const RUNS: [u32; 2] = [0x25_A240, 0x35_A240];
+    let slot = Tgi {
+        type_id: types::OBJD,
+        group: 0,
+        instance: 0x37F,
+    };
+    with_p01(|package| {
+        crate::script_events::oh_world_intersection_enable_v1(Some(overlap_answer));
+        // Scripts allow no overlap unless they say otherwise.
+        *OVERLAP_ANSWER.lock().unwrap() = (0, Vec::new());
+        let slot = installed(slot);
+        let number = crate::resources::guid_by_name(Some("PlatformHelper"));
+        let mut platforms = 0;
+        let mut spots = Vec::new();
+        {
+            let readers = READERS.lock().unwrap();
+            let reader = readers.active.as_ref().unwrap();
+            for object in reader.world.iter() {
+                let Some(key) = object.catalog else { continue };
+                if (key.type_id, key.group, key.instance) != (types::OBJD, 0, number) {
+                    continue;
+                }
+                platforms += 1;
+                let Some(ObjectFootprint::Saved(saved)) = reader.footprints.get(&object.guid)
+                else {
+                    continue;
+                };
+                let lot = reader
+                    .locations
+                    .get(&object.guid)
+                    .map_or(object.group, |p| p.lot);
+                let level = object.location.unwrap().level;
+                let routing = reader.routing.as_ref().unwrap();
+                let areas = routing.generated_areas(lot, object.guid, level, &saved.states[0]);
+                for (points, _) in areas.unwrap() {
+                    let middle = |axis: usize| {
+                        points.iter().map(|point| point[axis]).sum::<f32>() / points.len() as f32
+                    };
+                    spots.push((lot, level, [middle(0), middle(1)]));
+                }
+            }
+        }
+        let mut counts = [[0; 2]; 2];
+        for &(lot, level, [x, z]) in &spots {
+            let lot = LotView::read(package, lot).unwrap();
+            let y = lot
+                .floor_at(LotPoint { x, y: 0., z }, level, false)
+                .unwrap();
+            let [wx, wz] = lot.world_xz([x, z]);
+            let spot = [wx, y, wz];
+            let answers = RUNS.map(|flags| {
+                set_object_position(slot, spot);
+                assert!(script_contour(slot, spot, 0.1, true));
+                let answer = pose_answer(slot, flags, spot);
+                set_object_position(slot, [0.; 3]);
+                answer
+            });
+            for (count, answer) in counts.iter_mut().zip(answers) {
+                count[usize::from(answer.0 == 1)] += 1;
+            }
+        }
+        assert_eq!(
+            (platforms, spots.len(), counts),
+            (27, 736, [[736, 0], [445, 291]])
+        );
     });
 }
 
@@ -1563,7 +2593,7 @@ fn installed(catalog: Tgi) -> u64 {
 }
 
 /// Mounts the save in `OPENHOOD_BOOT_SAVE` with its routing grid.
-pub(super) fn with_p01(run: impl FnOnce(&Arc<Package>)) {
+pub(in crate::saved_native_reader) fn with_p01(run: impl FnOnce(&Arc<Package>)) {
     extern "system" fn no_xml(_: *const u8, _: usize) -> *mut std::ffi::c_void {
         std::ptr::null_mut()
     }
@@ -1587,46 +2617,70 @@ pub(super) fn with_p01(run: impl FnOnce(&Arc<Package>)) {
     run(&package);
 }
 
-/// The frame of a bone is not known, so a Sim on one stands anywhere within
-/// the bone's reach of its holder, wherever it is shown. A bone without a
-/// known reach leaves every area open.
+/// A Sim on a bone stands at the static frame of the link, wherever the
+/// animated bone shows it.
 #[test]
-fn a_sim_on_a_bone_waits_wherever_the_bone_reaches() {
-    use crate::saved_native_reader::sight;
-    const RIG: Tgi = Tgi {
-        type_id: types::RIG,
-        group: 0,
-        instance: 0x109,
-    };
-    // The reach of the bone, the shift of a root and the lag of a link.
-    let far = |x| [FREE_SPOT[0] + x, FREE_SPOT[1], FREE_SPOT[2]];
-    for (frame, place, reach, answer) in [
-        ([20., 0., 0.], FREE_SPOT, Some(1.), None),
-        ([0., 0., 0.], far(30.), Some(1.), Some(true)),
-        ([0., 0., 0.], far(30.), Some(40.), None),
-        ([0., 0., 0.], far(30.), None, None),
-    ] {
+fn a_sim_on_a_bone_counts_at_the_static_frame() {
+    const HERE: [f32; 3] = [0., 0.4, 0.];
+    const AWAY: [f32; 3] = [20., 0.4, 0.];
+    for (frame, record, answer) in [(AWAY, HERE, false), (HERE, AWAY, true)] {
         with_lot_scene(FRAME, false, &Scene::default(), |_| {
             let jig = jig(FREE_MODEL);
             let holder = slot_holder(None);
-            stand(holder, place);
-            let dog = small_dog();
-            hold(dog, holder, true, frame, None);
-            {
-                let mut readers = READERS.lock().unwrap();
-                let reader = readers.active.as_mut().unwrap();
-                let group = |id| {
-                    let handle = reader.world.handle_for_guid(id).unwrap();
-                    reader.world.get(handle).unwrap().group
-                };
-                assert_eq!(group(dog), group(holder));
-                if let Some(reach) = reach {
-                    reader.animation_rigs.insert(holder, (RIG, false));
-                    sight::seed_bone_reach(RIG, 45, reach);
-                }
-            }
-            let found = beside_sims(jig);
-            assert_eq!(found, answer, "{frame:?} {place:?} {reach:?}");
+            stand(holder, FREE_SPOT);
+            hold(small_dog(), holder, true, frame, Some(record));
+            assert_eq!(beside_sims(jig), Some(answer), "{frame:?} {record:?}");
         });
     }
+}
+
+/// Two placements of live runs beside a Sim. A horse turned on the lot while
+/// a Sim walked past on the street, and a Sim with a toddler on the arm
+/// looked for a place to put it down.
+#[test]
+#[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+fn a_passer_by_and_a_carried_toddler_leave_the_places_of_live_runs_answered() {
+    use crate::route_search::world_lot::{LotPoint, LotView};
+    use crate::saved_native_reader::{detach_from_parent, set_object_position, slot_links};
+    const WALKER: u64 = 0x8B09_0051_4BB8_3920;
+    const TODDLER: u64 = 0x8B09_0051_4BB8_1540;
+    let jig = |group, instance| {
+        installed(Tgi {
+            type_id: types::OBJD,
+            group,
+            instance,
+        })
+    };
+    with_p01(|package| {
+        crate::script_events::oh_world_intersection_enable_v1(Some(overlap_answer));
+        *OVERLAP_ANSWER.lock().unwrap() = (1, Vec::new());
+        set_object_position(WALKER, [1275.6963, 11.022_955, 1530.053]);
+        let turn = 2. * (-0.623_717_25_f32).atan2(0.781_650_07);
+        let place = [1274.5896, 11.027_879, 1529.0436];
+        turned_answer(jig(0x4800_0000, 0x98_AAB9), 0x5_A240, place, turn);
+        let asked = std::mem::take(&mut OVERLAP_ANSWER.lock().unwrap().1);
+        assert!(asked.iter().any(|pair| pair.1 == WALKER));
+        assert_eq!(unsupported_pqi(), None);
+
+        set_object_position(ACTIVE_SIM, [1446.9912, 11.059_647, 1731.1786]);
+        detach_from_parent(TODDLER);
+        let held = slot_links::attach_to_slot(TODDLER, ACTIVE_SIM, 0x2688_AAC9, 1, 0);
+        assert_eq!(held, 0);
+        let lot = LotView::read(package, 0xAE66_0050_4969_0820).unwrap();
+        let [a, b] = [[0., 0.], [1., 0.]].map(|point| lot.world_xz(point));
+        let heading = (a[1] - b[1]).atan2(b[0] - a[0]);
+        for instance in [0x86A, 0x120F, 0x98_99D5] {
+            let jig = jig(0, instance);
+            for ([x, z], angle) in [
+                ([14.5, 11.5], 0.),
+                ([14.5, 8.5], 4.712_389),
+                ([11.5, 9.5], std::f32::consts::FRAC_PI_2),
+            ] {
+                let y = lot.floor_at(LotPoint { x, y: 0., z }, 1, false).unwrap();
+                let [x, z] = lot.world_xz([x, z]);
+                turned_answer(jig, 0x16, [x, y, z], angle + heading);
+                assert_eq!(unsupported_pqi(), None, "{instance:X} {x} {z}");
+            }
+        }
+    });
 }

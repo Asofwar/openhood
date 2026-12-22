@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use anyhow::{anyhow, Context, Result};
 use oh_world::native_objects::NativeWorldPose;
 
-use super::{SavedNativeReader, READERS};
+use super::{ChangeLog, SavedNativeReader, READERS};
 use crate::{
     footprints::{self, FootprintState, SavedFootprint},
     record_native_call,
@@ -82,6 +82,10 @@ pub(crate) enum ObjectFootprint {
 /// queried, including after the footprint is registered again.
 pub(super) fn bind_lock(reader: &mut super::Reader, guid: u64, created: bool) -> bool {
     let dynamic = reader.dynamic.get(&guid);
+    // The same holds for a saved object whose shape is built in play.
+    if dynamic.is_none() && super::motion::builds_shape(reader, guid) {
+        return true;
+    }
     let Some(routing) = reader.routing.as_mut() else {
         return dynamic.is_some();
     };
@@ -125,6 +129,17 @@ pub(super) fn registered(
     }
 }
 
+/// Hiding flags took the footprint out of the routing world.
+pub(super) fn is_hidden(reader: &super::Reader, guid: u64) -> bool {
+    let shown = match reader.footprints.get(&guid) {
+        Some(ObjectFootprint::Saved(state)) => state.registered,
+        Some(ObjectFootprint::Loaded(state)) => state.registered,
+        Some(ObjectFootprint::Created(_, active)) => *active,
+        None | Some(ObjectFootprint::Unavailable) => true,
+    };
+    !shown
+}
+
 /// Whether the object hangs, at any depth, on a Sim or on an object with
 /// Steering. The original keeps such footprints out of the routing world.
 pub(super) fn on_carrier(reader: &super::Reader, guid: u64) -> bool {
@@ -152,7 +167,7 @@ fn register(reader: &mut super::Reader, guid: u64, enabled: bool, anywhere: bool
         Some(ObjectFootprint::Created(_, active)) => *active = enabled,
         _ => return,
     }
-    reader.query_revision = reader.query_revision.wrapping_add(1);
+    reader.touch(guid);
     if reader.unmanaged.contains_key(&guid) {
         return;
     }
@@ -164,7 +179,7 @@ fn register(reader: &mut super::Reader, guid: u64, enabled: bool, anywhere: bool
     if enabled {
         // A hidden footprint returns where its object stands now.
         super::motion::place_shapes(reader, guid, anywhere);
-    } else if let Some(pose) = reader.world.world_pose(guid).filter(|_| shaped) {
+    } else if let Some(pose) = reader.world.transform_pose(guid).filter(|_| shaped) {
         reader
             .shape_poses
             .entry(guid)
@@ -184,7 +199,7 @@ pub(crate) fn hidden_with_world(guid: u64, flags: u32) {
             return;
         };
         if r.world.set_object_visible(guid, flags & 5 == 0) {
-            r.query_revision = r.query_revision.wrapping_add(1);
+            r.touch(guid);
         }
         let enabled = flags & 2 == 0;
         if registered(r, guid, ENTRY) != Some(!enabled) {
@@ -220,7 +235,7 @@ pub(crate) fn hidden_with_world(guid: u64, flags: u32) {
             let object = reader.world.get(reader.world.handle_for_guid(guid)?)?;
             let sim = object.spatial.sim;
             let (selector, _) = catalog_shape(object);
-            let pose = reader.world.world_pose(guid)?;
+            let pose = reader.world.transform_pose(guid)?;
             let polygons = exterior_polygons(state, pose, frames(reader, guid));
             let nav = reader.routing.as_mut()?;
             if nav.owner_removed(guid) {
@@ -253,25 +268,23 @@ fn catalog_shape(object: &oh_world::native_objects::NativeObjectState) -> (i8, u
     })
 }
 
-/// What the shape of a created object at `pose` is built from. `None` when
-/// none of its areas takes part in routing, and an error when the original's
-/// shape is not established.
-pub(super) fn first_shape(
+/// What the shapes of a created object at `pose` are built from, one for each
+/// floor with an area that takes part in routing. An error when the
+/// original's shape is not established.
+pub(super) fn first_shapes(
     reader: &super::Reader,
     guid: u64,
     pose: NativeWorldPose,
     lot: u64,
     level: i32,
-) -> Result<Option<crate::saved_world_routing::FirstShape>, &'static str> {
+) -> Result<Vec<crate::saved_world_routing::FirstShape>, &'static str> {
     let Some(ObjectFootprint::Loaded(state)) = reader.footprints.get(&guid) else {
         return Err("no_footprint");
     };
-    let level_offset = match state.shape_levels() {
-        (levels, false) if levels.is_empty() => return Ok(None),
-        (levels, false) if levels.len() == 1 => levels[0],
-        (_, false) => return Err("several_shapes"),
-        (_, true) => return Err("slot_areas"),
-    };
+    let levels = state.shape_levels();
+    if levels.is_empty() {
+        return Ok(Vec::new());
+    }
     let object = reader
         .world
         .handle_for_guid(guid)
@@ -312,21 +325,23 @@ pub(super) fn first_shape(
         let top = top + raised;
         options |= u8::from(top <= 1.54) << 1 | u8::from(top <= 1.9) << 2;
     }
-    let on = level.wrapping_add(i32::from(level_offset));
-    if on as u8 == 0 && object.location.is_some_and(|l| l.flags & 0x2000 != 0) {
-        options |= 8;
-    }
     let copies = frames(reader, guid);
-    let outlines = state.shape_outlines(false, level_offset).map(|areas| {
-        let copied = areas.into_iter().flat_map(|a| with_frames(copies, a));
-        copied.map(|points| to_world(pose, &points)).collect()
-    });
-    Ok(Some(crate::saved_world_routing::FirstShape {
-        outlines,
-        level_offset,
-        selector,
-        options,
-    }))
+    let shape = |level_offset| {
+        let on = level.wrapping_add(i32::from(level_offset));
+        let marked = on as u8 == 0 && object.location.is_some_and(|l| l.flags & 0x2000 != 0);
+        let outlines = state.shape_outlines(false, level_offset).map(|areas| {
+            let copied = areas.into_iter().flat_map(|a| with_frames(copies, a));
+            copied.map(|points| to_world(pose, &points)).collect()
+        });
+        crate::saved_world_routing::FirstShape {
+            outlines,
+            level_offset,
+            selector,
+            options: options | u8::from(marked) << 3,
+            owner_kind: crate::route_search::planner::world_blockers::ShapeOwner::Object,
+        }
+    };
+    Ok(levels.into_iter().map(shape).collect())
 }
 
 fn to_world(pose: NativeWorldPose, points: &[[f32; 2]]) -> Vec<[f32; 2]> {
@@ -335,6 +350,23 @@ fn to_world(pose: NativeWorldPose, points: &[[f32; 2]]) -> Vec<[f32; 2]> {
         [x, z]
     };
     points.iter().map(project).collect()
+}
+
+/// Reads the areas of a saved object whose flags nothing has asked for yet.
+#[cfg(native_stubs)]
+pub(super) fn load_saved(reader: &mut super::Reader, guid: u64) {
+    let Some(ObjectFootprint::Saved(saved)) = reader.footprints.get(&guid) else {
+        return;
+    };
+    let Ok(resources) = footprints::read_resources(saved.resources) else {
+        return;
+    };
+    let resources = resources.each_ref().map(Option::as_ref);
+    if let Some(state) = FootprintState::new(saved.clone(), resources) {
+        reader
+            .footprints
+            .insert(guid, ObjectFootprint::Loaded(state));
+    }
 }
 
 /// Reads the areas of a created object that no query needed so far.
@@ -446,46 +478,116 @@ impl SavedNativeReader {
     }
 }
 
-/// Runs `apply` on the object's footprint state, reading its resources on first use.
+/// Runs `apply` on the state that [`with_component`] has read.
 ///
-/// The resources are read without the reader lock. `apply` also receives
-/// the saved routing so it can mark the owner's shapes, and answers `None`
-/// for a request OpenHood cannot model.
-fn with_footprint<R>(
+/// `apply` also receives the saved routing so it can mark the owner's
+/// shapes, and answers `None` for a request OpenHood cannot model.
+fn with_loaded<R>(
+    reader: &mut super::Reader,
     guid: u64,
-    entry: &'static str,
     apply: impl FnOnce(&mut FootprintState, ShapeContext<'_>) -> Option<R>,
-) -> Lookup<R> {
-    with_component(
-        guid,
-        entry,
-        |_| true,
-        |reader, _| {
-            let ObjectFootprint::Loaded(state) = reader.footprints.get_mut(&guid)? else {
-                return None;
-            };
-            let copies = reader
-                .components
-                .get(&guid)
-                .and_then(|c| c.tree.as_ref()?.footprint.as_deref())
-                .unwrap_or_default();
-            let exterior = reader
-                .routing
-                .as_ref()
-                .and_then(|nav| nav.blockers.exterior_info(guid));
-            apply(
-                state,
-                ShapeContext {
-                    copies,
-                    exterior,
-                    routing: reader.routing.as_mut(),
-                    pose: reader.world.world_pose(guid),
-                    shape_pose: reader.shape_poses.get_mut(&guid),
-                    created: reader.dynamic.contains_key(&guid),
-                    revision: &mut reader.query_revision,
-                },
-            )
+) -> Option<R> {
+    let created = reader.dynamic.contains_key(&guid) || super::motion::builds_shape(reader, guid);
+    let ObjectFootprint::Loaded(state) = reader.footprints.get_mut(&guid)? else {
+        return None;
+    };
+    let copies = reader
+        .components
+        .get(&guid)
+        .and_then(|c| c.tree.as_ref()?.footprint.as_deref())
+        .unwrap_or_default();
+    let exterior = reader
+        .routing
+        .as_ref()
+        .and_then(|nav| nav.blockers.exterior_info(guid));
+    apply(
+        state,
+        ShapeContext {
+            copies,
+            exterior,
+            routing: reader.routing.as_mut(),
+            pose: reader.world.transform_pose(guid),
+            shape_pose: reader.shape_poses.get_mut(&guid),
+            created,
+            revision: &mut reader.query_revision,
+            changes: &mut reader.query_changes,
         },
+    )
+}
+
+/// Runs `apply` on the lane areas of an owner whose areas the engine built,
+/// or on none for one without such areas, as a stair.
+///
+/// The original keeps them in the list of the other areas. They never form
+/// its routing shape, so switching one leaves that shape as it is.
+fn with_lanes<R>(
+    reader: &mut super::Reader,
+    guid: u64,
+    apply: impl FnOnce(Option<&mut FootprintState>) -> Result<R, &'static str>,
+) -> Result<R, &'static str> {
+    let Some(ObjectFootprint::Saved(saved)) = reader.footprints.get(&guid) else {
+        return Err("unreadable");
+    };
+    let words = &saved.states[0];
+    if words.iter().all(|word| word & 1 == 0) {
+        let lot = reader.locations.get(&guid).map(|placed| placed.lot);
+        let routing = reader.routing.as_ref();
+        let stair = lot
+            .zip(routing)
+            .and_then(|(lot, r)| r.modular_stair(lot, guid));
+        return stair.map_or(Err("unknown_areas"), |_| apply(None));
+    }
+    // Build/Buy authors the areas anew after an edit, and so does the load of
+    // a lot, all of them disabled whatever the saved words say.
+    if !reader
+        .lanes
+        .get(&guid)
+        .is_some_and(FootprintState::has_placement_area)
+    {
+        let mut saved = saved.clone();
+        let areas = super::rooms::lane_areas(reader, guid)
+            .map_err(|_| "no_slots")?
+            .ok_or("unknown_areas")?;
+        saved.registered = true;
+        saved.states = [areas.iter().map(|area| area.flags).collect(), Vec::new()];
+        let areas = oh_formats::footprint::Footprint {
+            version: 0,
+            areas,
+            slots: Vec::new(),
+        };
+        let lanes = FootprintState::new(saved, [Some(&areas), None]).ok_or("no_slots")?;
+        reader.lanes.insert(guid, lanes);
+    }
+    apply(reader.lanes.get_mut(&guid))
+}
+
+/// `OPENHOOD_ROUTE_TRACE` names the switched lane or why nothing was switched.
+fn trace_enable(guid: u64, name: u32, enable: bool, result: Result<(), &str>) {
+    if std::env::var_os("OPENHOOD_ROUTE_TRACE").is_none() {
+        return;
+    }
+    let catalog = READERS.lock().ok().and_then(|readers| {
+        let world = &readers.active.as_ref()?.world;
+        let key = world.get(world.handle_for_guid(guid)?)?.catalog?;
+        Some(key.instance)
+    });
+    eprintln!("{}", enable_line(guid, catalog, name, enable, result));
+}
+
+fn enable_line(
+    guid: u64,
+    catalog: Option<u64>,
+    name: u32,
+    enable: bool,
+    result: Result<(), &str>,
+) -> String {
+    let catalog = catalog.map_or("none".to_owned(), |key| key.to_string());
+    let (kind, cause) = match result {
+        Ok(()) => ("lane_switched", String::new()),
+        Err(cause) => ("enable_refused", format!(" cause={cause}")),
+    };
+    format!(
+        "ROUTE_NOTE stage=footprint {kind}={guid:016X} catalog={catalog} area={name:08X} enable={enable}{cause}"
     )
 }
 
@@ -578,12 +680,27 @@ pub(super) struct ShapeContext<'a> {
     pub(super) pose: Option<NativeWorldPose>,
     /// Where its saved shapes were built and stand, when the owner has moved.
     pub(super) shape_pose: Option<&'a mut super::motion::ShapePose>,
-    /// [`super::motion::recarry`] builds the shape of a created object anew.
+    /// [`super::motion::recarry`] builds the shape anew, as
+    /// [`super::motion::builds_shape`] tells.
     pub(super) created: bool,
     /// Changed flags invalidate answers that read them.
     pub(super) revision: &'a mut u64,
+    pub(super) changes: &'a mut ChangeLog,
     pub(super) exterior: Option<(bool, i8)>,
     pub(super) copies: &'a [PlantFrame],
+}
+
+/// The changed flags ask for more than new first groups of the saved shapes
+/// for the floors `levels`: other areas of the second group or of slots, or a
+/// shape for a floor that has none. The game sets such flags while a Sim uses
+/// a lane or dives from a board, so that others keep clear.
+pub(super) fn needs_new_shapes(state: &FootprintState, levels: &[i8]) -> bool {
+    let others = |saved, level| {
+        let [_, second, slots] = state.shape_outlines(saved, level);
+        [second, slots]
+    };
+    let changed = |&level: &i8| others(false, level) != others(true, level);
+    state.opens_floor_beyond(levels) || levels.iter().any(changed)
 }
 
 /// Rebuilds the owner's saved routing outline after a footprint change.
@@ -594,6 +711,7 @@ pub(super) struct ShapeContext<'a> {
 /// stays unusable until [`super::motion::recarry`] finds a place for it.
 pub(super) fn mark_shapes(guid: u64, state: &FootprintState, context: ShapeContext<'_>) {
     *context.revision = context.revision.wrapping_add(1);
+    context.changes.note(*context.revision, Some(guid));
     let Some(routing) = context.routing else {
         return;
     };
@@ -614,7 +732,9 @@ pub(super) fn mark_shapes(guid: u64, state: &FootprintState, context: ShapeConte
         return;
     }
     // The outline is rebuilt on its saved lot and level, and carried from there.
-    let uncarried = routing.is_uncarried(guid) || routing.settled().contains_key(&guid);
+    let settled = routing.settled().get(&guid);
+    let settled = settled.is_some_and(|at| !routing.saved_at(guid, at.lot, at.level));
+    let uncarried = routing.is_uncarried(guid) || settled;
     let upright = super::motion::upright;
     let levels = routing.shape_levels(guid);
     let world = |pose: &NativeWorldPose, outlines: Vec<&[[f32; 2]]>| -> Vec<Vec<[f32; 2]>> {
@@ -645,13 +765,9 @@ pub(super) fn mark_shapes(guid: u64, state: &FootprintState, context: ShapeConte
         }
         return;
     }
-    // Only the first group of a saved shape can be rebuilt.
-    let second = |saved, level| state.shape_outlines(saved, level)[1].clone();
-    if state.opens_floor_beyond(&levels)
-        || levels
-            .iter()
-            .any(|&level| second(false, level) != second(true, level))
-    {
+    let left_behind = saved_pose != context.pose && routing.outgrows_carry(guid);
+    if left_behind || needs_new_shapes(state, &levels) {
+        // The next carry builds them.
         routing.mark_shapes_stale(guid);
         return;
     }
@@ -660,7 +776,7 @@ pub(super) fn mark_shapes(guid: u64, state: &FootprintState, context: ShapeConte
             let floors: Vec<_> = levels
                 .into_iter()
                 .map(|level| {
-                    let [first, _] = state.shape_outlines(false, level);
+                    let [first, ..] = state.shape_outlines(false, level);
                     FloorAreas {
                         level,
                         areas: world(&saved, state.floor_outlines(level)),
@@ -684,17 +800,50 @@ pub(super) fn mark_shapes(guid: u64, state: &FootprintState, context: ShapeConte
 
 /// Applies an enable request and reports whether the managed event is due.
 pub(crate) fn enable(guid: u64, name: u32, enable: bool) -> i32 {
-    let lookup = with_footprint(guid, ENABLE, |state, context| {
-        let changed = state.enable(name, enable);
-        if changed {
-            mark_shapes(guid, state, context);
-        }
-        Some(changed)
-    });
+    let mut cause = "no_state";
+    let lookup = with_component(
+        guid,
+        ENABLE,
+        |_| true,
+        |reader, engine_built| {
+            if engine_built.is_some() {
+                let changed = with_lanes(reader, guid, |lanes| {
+                    let Some(lanes) = lanes else {
+                        return Ok(false);
+                    };
+                    if lanes.named_areas(name).next().is_none() {
+                        return Err("no_lane");
+                    }
+                    Ok(lanes.enable(name, enable))
+                });
+                let changed = changed.map_err(|refused| cause = refused).ok()?;
+                if changed {
+                    reader.touch(guid);
+                }
+                return Some((changed, true));
+            }
+            cause = "unreadable";
+            with_loaded(reader, guid, |state, context| {
+                let changed = state.enable(name, enable);
+                if changed {
+                    mark_shapes(guid, state, context);
+                }
+                Some((changed, false))
+            })
+        },
+    );
     match lookup {
         Lookup::Absent => ENABLE_ABSENT,
-        Lookup::Unknown | Lookup::Known(false) => ENABLE_UNCHANGED,
-        Lookup::Known(true) => {
+        Lookup::Unknown => {
+            trace_enable(guid, name, enable, Err(cause));
+            ENABLE_UNCHANGED
+        }
+        Lookup::Known((false, _)) => ENABLE_UNCHANGED,
+        Lookup::Known((true, true)) => {
+            trace_enable(guid, name, enable, Ok(()));
+            ENABLE_CHANGED
+        }
+        Lookup::Known((true, false)) => {
             super::motion::recarry(guid);
             ENABLE_CHANGED
         }
@@ -711,20 +860,52 @@ pub(crate) fn enable_import(guid: u64, name: u32, enable_area: bool) -> i8 {
 }
 
 pub(crate) fn is_enabled(guid: u64, name: u32) -> i8 {
-    match with_footprint(guid, IS_ENABLED, |state, _| Some(state.is_enabled(name))) {
+    let lookup = with_component(
+        guid,
+        IS_ENABLED,
+        |_| true,
+        |reader, engine_built| {
+            if engine_built.is_some() {
+                let enabled = |lanes: Option<&mut FootprintState>| {
+                    Ok(lanes.is_some_and(|lanes| lanes.is_enabled(name)))
+                };
+                return with_lanes(reader, guid, enabled).ok();
+            }
+            with_loaded(reader, guid, |state, _| Some(state.is_enabled(name)))
+        },
+    );
+    match lookup {
         Lookup::Known(enabled) => i8::from(enabled),
         Lookup::Absent | Lookup::Unknown => 0,
     }
 }
 
 pub(crate) fn reset(guid: u64) -> i8 {
-    let lookup = with_footprint(guid, RESET, |state, context| {
-        if state.reset() {
-            mark_shapes(guid, state, context);
-        }
-        Some(())
-    });
-    super::motion::recarry(guid);
+    let lookup = with_component(
+        guid,
+        RESET,
+        |_| true,
+        |reader, engine_built| {
+            if engine_built.is_some() {
+                let changed = with_lanes(reader, guid, |lanes| {
+                    Ok(lanes.is_some_and(FootprintState::reset))
+                });
+                if changed.ok()? {
+                    reader.touch(guid);
+                }
+                return Some(false);
+            }
+            with_loaded(reader, guid, |state, context| {
+                if state.reset() {
+                    mark_shapes(guid, state, context);
+                }
+                Some(true)
+            })
+        },
+    );
+    if !matches!(lookup, Lookup::Known(false)) {
+        super::motion::recarry(guid);
+    }
     i8::from(!matches!(lookup, Lookup::Absent))
 }
 
@@ -750,6 +931,18 @@ mod tests {
         FootprintLockChange::{Add, Clear, Remove, Set},
         FootprintRouteContext, NativeObjects,
     };
+
+    #[test]
+    fn the_trace_names_the_object_the_area_and_the_cause() {
+        assert_eq!(
+            enable_line(0x1F, Some(2295), 0xAB, true, Err("no_lane")),
+            "ROUTE_NOTE stage=footprint enable_refused=000000000000001F catalog=2295 area=000000AB enable=true cause=no_lane"
+        );
+        assert_eq!(
+            enable_line(0x1F, None, 0xAB, false, Ok(())),
+            "ROUTE_NOTE stage=footprint lane_switched=000000000000001F catalog=none area=000000AB enable=false"
+        );
+    }
 
     fn reserve(keys: Option<[Option<Tgi>; 2]>) -> Result<reader::StagedObject> {
         let catalog = Tgi {

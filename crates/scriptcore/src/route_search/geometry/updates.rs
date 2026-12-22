@@ -217,8 +217,7 @@ impl LotGeometry {
         for &(owner, reach, floors) in owners {
             let (center, radius) = reach.unwrap_or(([root.x, root.z], root.size));
             let group = around(center, radius);
-            let here = self.levels.iter().any(|l| may_be_on(floors, l.floor));
-            if here && root.overlaps_group(&group, 0.0) {
+            if root.overlaps_group(&group, 0.0) {
                 unknown.push((owner, group, floors));
             }
         }
@@ -241,8 +240,8 @@ impl LotGeometry {
         self.updates.unknown.get((u32::MAX - index) as usize)
     }
 
-    /// The unknown owners on the floor that the query counts, with bounds of
-    /// their places.
+    /// The owners that the query counts and whose shapes on the floor are not
+    /// in its tables, with bounds of their places.
     pub(in crate::route_search) fn unknown_bounds<'a>(
         &'a self,
         floor: i32,
@@ -271,6 +270,27 @@ impl LotGeometry {
             return Err(unreadable::refuse(shape.owner));
         }
         Ok(shape)
+    }
+
+    /// The entry is of an owner that the query passes, and whose own outline
+    /// is out of date.
+    pub(in crate::route_search) fn excepts_stale(
+        &self,
+        level: &Level,
+        index: u32,
+        cache: &PortalCheckCache,
+    ) -> bool {
+        if self.updates.stale.is_empty() {
+            return false;
+        }
+        let entry = level.entries.get(index as usize);
+        let owner = entry.and_then(|entry| self.register.owner(entry.geometry_id));
+        // A proxy is registered under the complement of its owner.
+        owner.is_some_and(|owner| {
+            [owner, !owner]
+                .iter()
+                .any(|id| self.updates.stale.contains(id) && cache.excepts(*id))
+        })
     }
 
     /// Diagnostics: the owner whose unreadable shape makes the cell at `point`
@@ -305,6 +325,11 @@ impl LotGeometry {
     #[cfg(all(test, native_stubs))]
     pub(in crate::route_search) fn mark_stale(&mut self, owner: u64) {
         Arc::make_mut(&mut self.updates).stale.insert(owner);
+    }
+
+    #[cfg(all(test, native_stubs))]
+    pub(in crate::route_search) fn arrive(&mut self, shape: &crate::saved_world_routing::Settled) {
+        self.settle([shape].into_iter());
     }
 
     /// Applies the changes to this lot's copy. A shape that cannot be
@@ -407,7 +432,8 @@ impl LotGeometry {
         self.prepared = Arc::default();
     }
 
-    /// Adds shapes that came from another lot or level.
+    /// Adds shapes that came from another lot or level, with the floors that
+    /// the lot does not have yet.
     #[cfg(native_stubs)]
     pub(super) fn settle<'a>(
         &mut self,
@@ -423,11 +449,11 @@ impl LotGeometry {
         }
         let filter = PortalCheckCache::default();
         for (floor, entry) in entries {
-            // The owner is only registered on floors that the lot has.
-            let Some(at) = self.levels.iter().position(|level| level.floor == floor) else {
-                debug_assert!(false, "shape on missing floor {floor}");
-                continue;
-            };
+            let found = self.levels.iter().position(|level| level.floor == floor);
+            let at = found.unwrap_or_else(|| {
+                self.levels.push(Arc::new(Level::empty(floor)));
+                self.levels.len() - 1
+            });
             let part = usize::from(entry.metadata as u8);
             let group = self.raw_info(entry, &filter).ok().and_then(|info| {
                 let group = info.shape.groups.get(part)?;
@@ -446,6 +472,20 @@ impl LotGeometry {
 }
 
 impl Level {
+    /// The floor that the original makes when a shape registers where the lot
+    /// has none: no cell of it can be crossed.
+    #[cfg(native_stubs)]
+    fn empty(floor: i32) -> Self {
+        Self {
+            floor,
+            entries: Vec::new(),
+            nodes: Vec::new(),
+            masks: Vec::new(),
+            fallback: (12, f32::MAX),
+            temporary: Vec::new(),
+        }
+    }
+
     /// Dropping an object also removes it from lookups by owner. Mask
     /// indices reference positions in this table, not register IDs.
     fn discard(&mut self, deleted: &[usize]) {

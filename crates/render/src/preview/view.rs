@@ -621,6 +621,11 @@ pub(super) struct BillboardInstance {
 }
 
 impl Instance {
+    pub(super) fn position(&self) -> Vec3 {
+        let [x, y, z, _] = self.transform.position_scale;
+        Vec3::new(x, y, z)
+    }
+
     pub(super) const IDENTITY: Self = Self {
         transform: InstanceTransform {
             position_scale: [0., 0., 0., 1.],

@@ -140,6 +140,15 @@ impl Terrain {
             .sample(xz.map(|v| v.round_ties_even() as i64 as u32))
     }
 
+    /// The first block of a world, without its mesh.
+    #[cfg(test)]
+    pub(crate) fn unreadable() -> Self {
+        Self {
+            size: [1; 2],
+            ..Self::default()
+        }
+    }
+
     /// Height of the first intersection on a vertical ray. Keep the final
     /// subtraction unrounded for comparisons with a bridge deck.
     pub(crate) fn height(&self, x: f32, z: f32) -> Result<f64, Unsupported> {

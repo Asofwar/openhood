@@ -1545,6 +1545,7 @@ fn prepared_terrain_shadow_draws_casters_from_the_separate_depth_scene() -> anyh
     let batches = [InstanceBatch {
         mesh: &caster,
         instances: 0..1,
+        opacity: 1.,
     }];
     let color_scene = SceneBatches {
         surfaces: &[StaticBatch {

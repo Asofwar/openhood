@@ -58,6 +58,15 @@ pub(crate) const ROBOT: u32 = 16;
 type ModifierSink =
     extern "system" fn(u32, u64, *mut u8, *const u8, *mut f32, *mut f32, *mut u32) -> i32;
 
+/// What a modifier that OpenHood answers itself does to a name.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Word {
+    /// Follows the name after an underscore.
+    Append(String),
+    /// Nothing is heard.
+    Silence,
+}
+
 static SINK: OnceLock<ModifierSink> = OnceLock::new();
 static TABLE: OnceLock<Option<Modifiers>> = OnceLock::new();
 
@@ -74,7 +83,7 @@ pub extern "system" fn oh_audio_enable_modifiers(sink: Option<ModifierSink>) -> 
 pub(crate) fn apply(
     owner: u64,
     name: &str,
-    suffix: impl FnMut(u32) -> Option<String>,
+    word: impl FnMut(u32) -> Option<Word>,
 ) -> (String, Option<SimVoice>) {
     let table = TABLE.get_or_init(|| {
         crate::resources::player_vfs()
@@ -83,7 +92,7 @@ pub(crate) fn apply(
     });
     let mut voice = None;
     let name = match table {
-        Some(table) => rewrite_with(table, name, suffix, |kind, skill, buffer| {
+        Some(table) => rewrite_with(table, name, word, |kind, skill, buffer| {
             if let Some(reported) = SINK
                 .get()
                 .and_then(|sink| call(*sink, kind, owner, skill, buffer))
@@ -109,7 +118,7 @@ fn rewrite(
 fn rewrite_with(
     table: &Modifiers,
     name: &str,
-    mut suffix: impl FnMut(u32) -> Option<String>,
+    mut word: impl FnMut(u32) -> Option<Word>,
     mut modify: impl FnMut(Kind, Option<&str>, &mut [u8; NAME_BUFFER]),
 ) -> String {
     let Some(keys) = table.keys(name) else {
@@ -119,7 +128,10 @@ fn rewrite_with(
     let length = name.len().min(NAME_BUFFER - 1);
     buffer[..length].copy_from_slice(&name.as_bytes()[..length]);
     for &key in keys {
-        if let Some(value) = suffix(key) {
+        if let Some(word) = word(key) {
+            let Word::Append(value) = word else {
+                return String::new();
+            };
             let end = buffer
                 .iter()
                 .position(|&b| b == 0)
@@ -261,6 +273,21 @@ mod tests {
             seen,
             vec![(Kind::Sim, None), (Kind::Skill, Some("guitar".to_owned()))]
         );
+    }
+
+    #[test]
+    fn a_silenced_name_is_empty_whatever_follows() {
+        let table = table();
+        let name = |silence| {
+            let word = |key| match key {
+                0x1234_5678 if silence => Some(Word::Silence),
+                0x1234_5678 => Some(Word::Append("wood".into())),
+                _ => None,
+            };
+            rewrite_with(&table, "vo_laugh", word, |_, _, buffer| append(buffer, "x"))
+        };
+        assert_eq!(name(false), "vo_laughx_woodx");
+        assert_eq!(name(true), "");
     }
 
     #[test]

@@ -1,11 +1,15 @@
 //! A generated image must never collide with its encoded placeholder. Keep
 //! the unmasked pixels once, then cache each active window's masked texture.
-use super::super::sims::portrait::{ModelId, Request};
+use super::super::sims::portrait::{subject, ModelId, Request};
 use super::*;
+use std::collections::BTreeSet;
 
 #[derive(Default)]
 pub(super) struct Cache {
     pub(super) models: Vec<ModelId>,
+    /// Sims whose models this and the last painted frame need.
+    wanted: BTreeSet<u64>,
+    pub(super) subjects: BTreeSet<u64>,
     images: HashMap<Request, Picture>,
 }
 
@@ -30,6 +34,7 @@ impl Cache {
         limit: u32,
         render: impl FnOnce(Request) -> Result<Vec<u8>>,
     ) -> Result<State> {
+        self.wanted.extend(subject(image));
         let Some(request) = Request::new(image, &self.models) else {
             return Ok(State::Unresolved);
         };
@@ -87,6 +92,7 @@ impl Cache {
     }
 
     pub(super) fn finish_frame(&mut self) {
+        self.subjects = std::mem::take(&mut self.wanted);
         self.images.retain(|_, picture| {
             picture
                 .masks

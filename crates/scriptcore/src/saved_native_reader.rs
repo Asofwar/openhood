@@ -17,6 +17,7 @@ use std::{ffi::c_void, sync::OnceLock};
 use {crate::simulator_table::SimulatorTables, std::collections::HashSet};
 
 use anyhow::{anyhow, ensure, Context, Result};
+use oh_world::change_log::ChangeLog;
 use oh_world::lot_detail::Status as LotDetailStatus;
 #[cfg(native_stubs)]
 use oh_world::native_objects::NativeTransform;
@@ -240,9 +241,15 @@ pub(crate) struct Reader {
     /// Samples already refused because the mixer could not decode them.
     #[cfg(native_stubs)]
     failed_samples: HashSet<String>,
-    /// Names and checks of the clip sounds already reported as unplayable.
+    /// What clips asked for in vain, by name and check, each reported once.
     #[cfg(native_stubs)]
-    clip_sound_failures: HashSet<(String, String)>,
+    clip_failures: HashSet<(String, String)>,
+    /// How often clips asked for names the audio tables do not have.
+    #[cfg(native_stubs)]
+    unresolved_clip_sounds: HashMap<String, u32>,
+    /// Effects that end with their clips.
+    #[cfg(native_stubs)]
+    clip_effects: Vec<sacs::ClipEffect>,
     /// The clips whose events started object sounds, by the sound's ID. An
     /// ID stays here until another object sound takes it.
     #[cfg(native_stubs)]
@@ -349,6 +356,8 @@ pub(crate) struct Reader {
     floor_features: HashMap<u64, rooms::features::Grid>,
     #[cfg(native_stubs)]
     terrain_surfaces: rooms::terrain_surface::Cache,
+    #[cfg(native_stubs)]
+    rugs: footsteps::Rugs,
     #[cfg(any(native_stubs, test))]
     dynamic: HashMap<u64, DynamicObject>,
     /// Native objects that remain alive after losing their script binding.
@@ -399,7 +408,11 @@ pub(crate) struct Reader {
     /// world revision it keys [`Reader::query_cache`].
     #[cfg_attr(not(native_stubs), allow(dead_code))]
     query_revision: u64,
-    /// Query records derived from the world, rebuilt after any change.
+    /// The objects its latest steps concern.
+    #[cfg_attr(not(native_stubs), allow(dead_code))]
+    query_changes: ChangeLog,
+    /// Query records derived from the world, brought up to date after any
+    /// change.
     #[cfg(native_stubs)]
     query_cache: std::cell::RefCell<QueryCache>,
     #[cfg(native_stubs)]
@@ -411,6 +424,10 @@ pub(crate) struct Reader {
     /// Saved and registered shape poses of moved or hidden routing owners.
     #[cfg(native_stubs)]
     shape_poses: HashMap<u64, motion::ShapePose>,
+    /// The areas on the lanes of platforms and pools that scripts have
+    /// switched. The engine builds them, so no resource describes them.
+    #[cfg(native_stubs)]
+    pub(crate) lanes: HashMap<u64, crate::footprints::FootprintState>,
     /// Owners moved without carrying their shapes, for the trace only.
     #[cfg(native_stubs)]
     footprint_lag: HashMap<u64, motion::FootprintLag>,
@@ -463,6 +480,8 @@ pub(super) use created_sim::{stage_sim, CreatedSim};
 pub(crate) mod display_level;
 #[cfg(native_stubs)]
 pub(crate) mod footprints;
+#[cfg(native_stubs)]
+pub(crate) mod footsteps;
 #[cfg(any(native_stubs, test))]
 mod line_of_sight;
 pub(crate) mod location_events;
@@ -510,6 +529,8 @@ pub(crate) mod placement_pqi;
 pub(crate) mod plant_bounds;
 #[cfg(any(native_stubs, test))]
 mod query_index;
+#[cfg(all(test, native_stubs))]
+pub(crate) mod query_speed;
 #[cfg(native_stubs)]
 pub(crate) mod roof_above;
 #[cfg(native_stubs)]
@@ -552,6 +573,7 @@ pub(crate) use routes::{
         route_destination_obstruction, route_point_obstruction, route_point_routable,
         route_sim_obstruction, routing_blocker_check_2d, set_route_profile, slot_obstruction,
     },
+    portal_fill::PortalFills,
     route_start_argument,
     slot_portals::refresh as refresh_slot_portals,
 };
@@ -833,7 +855,11 @@ impl SavedNativeReader {
             #[cfg(native_stubs)]
             failed_samples: Default::default(),
             #[cfg(native_stubs)]
-            clip_sound_failures: HashSet::new(),
+            clip_failures: HashSet::new(),
+            #[cfg(native_stubs)]
+            clip_effects: Vec::new(),
+            #[cfg(native_stubs)]
+            unresolved_clip_sounds: HashMap::new(),
             #[cfg(native_stubs)]
             clip_sounds: HashMap::new(),
             #[cfg(native_stubs)]
@@ -927,6 +953,8 @@ impl SavedNativeReader {
             floor_features: HashMap::new(),
             #[cfg(native_stubs)]
             terrain_surfaces: Default::default(),
+            #[cfg(native_stubs)]
+            rugs: Default::default(),
             #[cfg(any(native_stubs, test))]
             dynamic: HashMap::new(),
             #[cfg(native_stubs)]
@@ -963,6 +991,7 @@ impl SavedNativeReader {
             #[cfg(native_stubs)]
             map_tag_lots: HashMap::new(),
             query_revision: 0,
+            query_changes: ChangeLog::default(),
             #[cfg(native_stubs)]
             query_cache: Default::default(),
             #[cfg(native_stubs)]
@@ -973,6 +1002,8 @@ impl SavedNativeReader {
             tree_bounds: HashMap::new(),
             #[cfg(native_stubs)]
             shape_poses: HashMap::new(),
+            #[cfg(native_stubs)]
+            lanes: HashMap::new(),
             #[cfg(native_stubs)]
             footprint_lag: HashMap::new(),
             #[cfg(native_stubs)]
@@ -1078,7 +1109,9 @@ impl SavedNativeReader {
             .context("saved native reader was unmounted")?;
         reader.visual_bindings = bindings;
         reader.animation_rigs = animation_rigs;
+        reader.query_revision = reader.query_revision.wrapping_add(1);
         reader.look_bindings.get_mut().clear();
+        slot_links::follow_saved_bones(reader);
         Ok(())
     }
 
@@ -2159,6 +2192,8 @@ pub(super) fn attach_effect_to_slot(
     Ok(attached)
 }
 
+/// The static pose of the owner: the original composes slots with the
+/// Transform, not with an animated joint above it.
 #[cfg(native_stubs)]
 pub(super) fn object_slot_pose(
     guid: u64,
@@ -2170,7 +2205,7 @@ pub(super) fn object_slot_pose(
     let world = &readers.active.as_ref()?.world;
     let object = world.get(world.handle_for_guid(guid)?)?;
     object.transform?;
-    Some((object.slot_resource, world.world_pose(guid)))
+    Some((object.slot_resource, world.transform_pose(guid)))
 }
 
 #[cfg(native_stubs)]
@@ -2258,7 +2293,7 @@ pub(super) fn has_scene_object(guid: u64) -> bool {
 pub(super) fn sim_frame(lot: u64) -> Option<Vec<crate::sim_frame::publish::Node>> {
     let private = crate::windows::scene::attached_objects();
     sim_nodes(|reader, guid| {
-        if private.contains(&guid) || !scene_entry::model_visible(reader, guid) {
+        if private.contains(&guid) || !scene_entry::model_present(reader, guid) {
             return None;
         }
         // Slot parents and global placement groups can change the rendering lot.
@@ -2267,7 +2302,7 @@ pub(super) fn sim_frame(lot: u64) -> Option<Vec<crate::sim_frame::publish::Node>
             .world
             .world_pose(guid)
             .map(|pose| [pose.x_axis(), pose.up, pose.z_axis(), pose.position]);
-        Some((level, world))
+        Some((level, world, scene_entry::opacity(reader, guid)))
     })
 }
 
@@ -2281,27 +2316,39 @@ pub(super) fn private_sim_frame(objects: &[u64]) -> Option<Vec<crate::sim_frame:
                 .world
                 .model_draw_state(guid)
                 .is_some_and(|m| m.do_not_draw))
-        .then_some((0, Some(origin)))
+        .then_some((0, Some(origin), 1.))
     })?;
     nodes.sort_by_key(|node| objects.iter().position(|&guid| guid == node.guid));
     Some(nodes)
 }
 
+/// The models of Sims for their portraits. Those need neither a place in the
+/// world nor a lot that is drawn, so a Sim at work has one too.
 #[cfg(native_stubs)]
-pub(super) fn sculpture_pose(owner: u64) -> Option<crate::sim_frame::publish::Node> {
-    sim_nodes(|_, guid| (owner == guid).then_some((0, None)))?.pop()
+pub(super) fn portrait_sims(sims: &[u64]) -> Option<Vec<crate::sim_frame::publish::Node>> {
+    let origin = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.], [0.; 3]];
+    sim_nodes(|_, guid| sims.contains(&guid).then_some((0, Some(origin), 1.)))
 }
 
 #[cfg(native_stubs)]
+pub(super) fn sculpture_pose(owner: u64) -> Option<crate::sim_frame::publish::Node> {
+    sim_nodes(|_, guid| (owner == guid).then_some((0, None, 1.)))?.pop()
+}
+
+/// A Sim's floor, its place in the world and its opacity.
+#[cfg(native_stubs)]
+type SimPlacement = (i32, Option<[[f32; 3]; 4]>, f32);
+
+#[cfg(native_stubs)]
 fn sim_nodes(
-    placement: impl Fn(&Reader, u64) -> Option<(i32, Option<[[f32; 3]; 4]>)>,
+    placement: impl Fn(&Reader, u64) -> Option<SimPlacement>,
 ) -> Option<Vec<crate::sim_frame::publish::Node>> {
     let readers = READERS.lock().ok()?;
     let Some(reader) = readers.active.as_ref() else {
         return Some(Vec::new());
     };
     Some(crate::sim_models::snapshot(reader.handle, |guid, state| {
-        let (level, world) = placement(reader, guid)?;
+        let (level, world, opacity) = placement(reader, guid)?;
         let object = reader.world.handle_for_guid(guid)?;
         let handle = match state {
             crate::sim_models::State::Built(model) => model.frame_handle,
@@ -2331,6 +2378,7 @@ fn sim_nodes(
                 .and_then(|item| item.samples())
                 .unwrap_or_default(),
             state: state.clone(),
+            opacity,
         })
     }))
 }
@@ -2596,6 +2644,7 @@ fn stage_identified_object(
         );
         if let Some(Some(rig)) = animation.animation_rig {
             reader.animation_rigs.insert(guid, (rig, false));
+            reader.touch(guid);
             // A Sim-kind Steering of any catalog object reads the row of this rig.
             if steering == Some(1) {
                 set_steering_flags(guid, Some(rig), crate::resources::rig_steering_flags);
@@ -2738,7 +2787,7 @@ pub(super) fn rollback_object(object: StagedObject) {
                 created_sim::remove(reader, object.guid);
                 #[cfg(native_stubs)]
                 scene_entry::forget(reader, object.guid);
-                reader.query_revision = reader.query_revision.wrapping_add(1);
+                reader.touch(object.guid);
                 reader.locations.remove(&object.guid);
                 reader.dynamic.remove(&object.guid);
                 #[cfg(native_stubs)]
@@ -2773,7 +2822,7 @@ pub(super) fn disable_script(guid: u64) -> Result<Option<bool>> {
         return Ok(Some(false));
     }
     queue_removal(reader, guid);
-    reader.query_revision = reader.query_revision.wrapping_add(1);
+    reader.touch(guid);
     Ok(Some(true))
 }
 
@@ -2810,6 +2859,7 @@ fn destroy_dynamic_in(reader: &mut Reader, guid: u64) -> Option<bool> {
     }
     if let Some(routing) = reader.routing.as_mut() {
         routing.withdraw_created(guid);
+        routing.forget_contours(guid);
     }
     reader.object_tuning.forget(guid);
     reader.hand.forget(guid);
@@ -2821,7 +2871,7 @@ fn destroy_dynamic_in(reader: &mut Reader, guid: u64) -> Option<bool> {
     reader
         .particle_scene
         .release(guid, release_pose, &mut reader.sounds);
-    reader.query_revision = reader.query_revision.wrapping_add(1);
+    reader.touch(guid);
     reader.locations.remove(&guid);
     reader.time_controllers.remove(&guid);
     reader.look_bindings.get_mut().remove(&guid);
@@ -2941,6 +2991,9 @@ fn destroy_saved_in(reader: &mut Reader, guid: u64) -> Result<Option<bool>> {
             "saved portal or stair owners need their native teardown"
         );
     }
+    if let Some(routing) = reader.routing.as_mut() {
+        routing.forget_contours(guid);
+    }
     let remove_proxy = object.managed_record.is_some();
     let sacs = object.sacs;
     slot_links::release_children(reader, guid)?;
@@ -2958,18 +3011,19 @@ fn destroy_saved_in(reader: &mut Reader, guid: u64) -> Result<Option<bool>> {
     }
     reader.routes.forget(guid);
     reader.sounds.remove_owner(guid);
-    reader.query_revision = reader.query_revision.wrapping_add(1);
+    reader.touch(guid);
     reader.locations.remove(&guid);
     reader.joined_managers.remove(&guid);
     reader.time_controllers.remove(&guid);
     reader.visual_bindings.remove(&guid);
-    reader.query_revision = reader.query_revision.wrapping_add(1);
+    reader.touch(guid);
     reader.spatial_shapes.remove(&guid);
     reader.tree_bounds.remove(&guid);
     reader.particle_scene.remove(guid, &mut reader.sounds);
     reader.footprints.remove(&guid);
     reader.footprint_lag.remove(&guid);
     reader.shape_poses.remove(&guid);
+    reader.lanes.remove(&guid);
     reader.components.remove(&guid);
     crate::sim_models::forget(guid);
     reader.animation_rigs.remove(&guid);
@@ -3225,6 +3279,15 @@ fn index_managed_body(reader: &mut Reader, handle: u32, guid: u64) {
     }
 }
 
+/// The matrix of the routing data and the lot's own frame round differently,
+/// by under half a millimetre in a saved world. TS3W goes by the frame, so it
+/// decides within this distance of an edge. Farther away both agree and the
+/// lot resource need not be read, as some callers ask every frame.
+#[cfg(native_stubs)]
+const LOT_EDGE: f32 = 0.01;
+
+/// The manager of a world position: the lot there, as [`saved_frame_lot`]
+/// finds it, or the global one.
 #[cfg(native_stubs)]
 fn manager_for_position(
     global: u64,
@@ -3242,26 +3305,74 @@ fn manager_for_position(
     if position == DETACHED_POSITION {
         return (global != 0).then_some(global);
     }
+    let lot = lot_among(&routing?.lots, position).ok()?;
+    lot.or((global != 0).then_some(global))
+}
+
+/// What the routing rectangle of a lot tells about the lot's own frame.
+#[cfg(native_stubs)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum FrameSide {
+    Inside,
+    Outside,
+    /// Only the frame can tell. The rectangle has an opinion on a border and
+    /// none when it is stored without its margin.
+    Open(Option<bool>),
+}
+
+/// Compares a point in lot coordinates with a stored routing rectangle, which
+/// carries half a tile of margin around whole tiles. Four lots of Isla
+/// Paradiso are stored without it, so the rectangle says nothing about them.
+#[cfg(native_stubs)]
+fn frame_side([min_x, min_z, max_x, max_z]: [f32; 4], [x, _, z]: [f32; 3]) -> FrameSide {
+    let (width, depth) = (max_x - 0.5, max_z - 0.5);
+    if min_x != -0.5 || min_z != -0.5 || width.fract() != 0.0 || depth.fract() != 0.0 {
+        return FrameSide::Open(None);
+    }
+    let sides = [x, width - x, z, depth - z];
+    let inside = sides.into_iter().fold(f32::INFINITY, f32::min);
+    if inside.abs() < LOT_EDGE {
+        FrameSide::Open(Some(inside >= 0.))
+    } else if inside > 0. {
+        FrameSide::Inside
+    } else {
+        FrameSide::Outside
+    }
+}
+
+/// The lot whose own frame holds X and Z, as TS3W picks it; the height takes
+/// no part. The order of TS3W's lot list is not established, so a point that
+/// two frames hold stays undecided. The error names the check that failed.
+#[cfg(native_stubs)]
+fn lot_among(
+    lots: &[oh_formats::lot_routing::LotPlacement],
+    position: [f32; 3],
+) -> Result<Option<u64>, String> {
     let [x, _, z] = position;
     let mut selected = None;
-    for lot in &routing?.lots {
-        if !lot.contains_world_xz([x, 0.0, z]) {
-            continue;
-        }
-        let [min_x, min_z, max_x, max_z] = lot.local_bounds();
-        let (width, depth) = (max_x - 0.5, max_z - 0.5);
-        if min_x != -0.5 || min_z != -0.5 || width.fract() != 0.0 || depth.fract() != 0.0 {
-            return None;
-        }
-        let [x, _, z] = lot.world_to_local([x, 0.0, z]);
-        if (0.0..=width).contains(&x)
-            && (0.0..=depth).contains(&z)
-            && selected.replace(lot.id()).is_some()
-        {
-            return None;
+    for lot in lots {
+        let id = lot.id();
+        let holds = match frame_side(lot.local_bounds(), lot.world_to_local([x, 0.0, z])) {
+            FrameSide::Inside => true,
+            FrameSide::Outside => false,
+            FrameSide::Open(guess) => {
+                let package = crate::save_resource_scope::active_package();
+                match package.map_err(|_| "save_scope".to_owned())? {
+                    Some(package) => crate::save_handles::lot_frame_holds(&package, id, position)
+                        .map_err(|error| {
+                        format!("lot_frame lot={id:016X} error=\"{error:#}\"")
+                    })?,
+                    None => guess.ok_or_else(|| format!("lot_bounds lot={id:016X}"))?,
+                }
+            }
+        };
+        if holds {
+            if let Some(first) = selected.replace(id) {
+                return Err(format!("two_lots lots={first:016X},{id:016X}"));
+            }
         }
     }
-    selected.or((global != 0).then_some(global))
+    Ok(selected)
 }
 
 /// `World_IsPosInsideGreenhouseImpl` tests a circle on the lot under the point
@@ -3603,34 +3714,10 @@ const OUTSIDE_WORLD_HEIGHT: f32 = -100.;
 #[cfg(native_stubs)]
 type SavedPointLot = (std::sync::Arc<oh_dbpf::Package>, u64);
 
-#[cfg(native_stubs)]
-fn saved_point_lot(position: [f32; 3]) -> Option<Option<SavedPointLot>> {
-    if !position[0].is_finite() || !position[2].is_finite() {
-        return Some(None);
-    }
-    let Some(package) = crate::save_resource_scope::active_package().ok()? else {
-        return Some(None);
-    };
-    let readers = READERS.lock().ok()?;
-    let reader = readers.active.as_ref()?;
-    let lot = manager_for_position(
-        reader.global_object_group,
-        &reader.lot_ids,
-        reader.routing.as_ref(),
-        0,
-        position,
-    )?;
-    Some((lot != reader.global_object_group).then_some((package, lot)))
-}
-
 /// The lot `World_GetLotLocationImpl` reports for a world position, or the
 /// name of the check that could not decide it. `Ok(None)` is a point on no lot.
 ///
-/// TS3W takes the first lot whose own frame holds X and Z; the height takes
-/// no part. The routing placement, padded by half a tile, only preselects
-/// the lots to test, because its matrix rounds differently at the border.
-/// The order of TS3W's lot list is not established, so a point two frames
-/// hold stays undecided.
+/// Without a mounted save there is no lot either.
 #[cfg(native_stubs)]
 fn saved_frame_lot(position: [f32; 3]) -> Result<Option<SavedPointLot>, String> {
     let [x, _, z] = position;
@@ -3642,45 +3729,13 @@ fn saved_frame_lot(position: [f32; 3]) -> Result<Option<SavedPointLot>, String> 
     else {
         return Ok(None);
     };
-    let candidates = {
+    let lot = {
         let readers = READERS.lock().map_err(|_| "reader_lock".to_owned())?;
         let reader = readers.active.as_ref().ok_or("no_reader")?;
         let routing = reader.routing.as_ref().ok_or("no_routing")?;
-        frame_candidates(routing.lots.iter().map(|lot| {
-            let near = lot.contains_world_xz([x, 0.0, z]);
-            (lot.id(), lot.local_bounds(), near)
-        }))?
+        lot_among(&routing.lots, position)?
     };
-    let mut selected = None;
-    for id in candidates {
-        let holds = crate::save_handles::lot_frame_holds(&package, id, position)
-            .map_err(|error| format!("lot_frame lot={id:016X} error=\"{error:#}\""))?;
-        if holds {
-            if let Some(first) = selected.replace(id) {
-                return Err(format!("two_lots lots={first:016X},{id:016X}"));
-            }
-        }
-    }
-    Ok(selected.map(|lot| (package, lot)))
-}
-
-/// The lots whose padded routing rectangle is near the point, from each
-/// lot's id, routing bounds and nearness. The preselection is sound only
-/// while every rectangle carries the half-tile margin around whole tiles,
-/// so any other rectangle refuses the query, whichever lot it belongs to.
-#[cfg(native_stubs)]
-fn frame_candidates(lots: impl Iterator<Item = (u64, [f32; 4], bool)>) -> Result<Vec<u64>, String> {
-    let mut near_lots = Vec::new();
-    for (id, [min_x, min_z, max_x, max_z], near) in lots {
-        let (width, depth) = (max_x - 0.5, max_z - 0.5);
-        if min_x != -0.5 || min_z != -0.5 || width.fract() != 0.0 || depth.fract() != 0.0 {
-            return Err(format!("lot_bounds lot={id:016X}"));
-        }
-        if near {
-            near_lots.push(id);
-        }
-    }
-    Ok(near_lots)
+    Ok(lot.map(|lot| (package, lot)))
 }
 
 /// `World_GetRoomIdAtPosImpl` finds the lot as `World_GetLotLocationImpl`
@@ -3891,7 +3946,7 @@ pub(crate) fn set_object_hidden(guid: u64, flags: u32) {
         return;
     };
     if reader.world.set_object_visible(guid, flags & 5 == 0) {
-        reader.query_revision = reader.query_revision.wrapping_add(1);
+        reader.touch(guid);
     }
     footprints::set_registered(reader, guid, flags & 2 == 0);
 }
@@ -4221,15 +4276,22 @@ pub(crate) fn remove_object_from_manager(guid: u64) {
     // Both global and lot managers send the footprint exit (0x0A) before
     // scene exit (0x0C). A global object can still own shapes on a lot.
     let manager = manager_of_object(reader, guid);
+    let sends_exit = manager.is_some_and(|id| {
+        id != 0 && (id == reader.global_object_group || reader.lot_ids.contains(&id))
+    });
     let created = motion::builds_shape(reader, guid);
-    if let Some(routing) = reader
-        .routing
-        .as_mut()
-        .filter(|routing| !created && routing.has_owner(guid))
-    {
-        let sends_exit = manager.is_some_and(|id| {
-            id != 0 && (id == reader.global_object_group || reader.lot_ids.contains(&id))
-        });
+    let dynamic = reader.dynamic.contains_key(&guid);
+    if sends_exit && (created || dynamic) {
+        // The lot that the object leaves takes its portals out.
+        drop_portals(reader, guid);
+    }
+    if let Some(routing) = reader.routing.as_mut().filter(|routing| {
+        if created {
+            !dynamic && routing.has_transition(guid)
+        } else {
+            routing.has_owner(guid)
+        }
+    }) {
         if !sends_exit || !routing.remove_owner_shapes(guid) {
             let count = reader
                 .unimplemented
@@ -4248,7 +4310,7 @@ pub(crate) fn remove_object_from_manager(guid: u64) {
     reader.object_tuning.forget(guid);
     reader.unmanaged.insert(guid, false);
     motion::place_created(reader, guid);
-    reader.query_revision = reader.query_revision.wrapping_add(1);
+    reader.touch(guid);
 }
 
 /// An object outside its manager at a frame boundary still lacks the
@@ -4416,11 +4478,26 @@ fn clip_detail(clip: Tgi) -> String {
     format!(" clip={clip}")
 }
 
-/// Clips repeat, so each of their sounds is reported once.
+/// Clips repeat, so each of their failures is reported once.
 #[cfg(native_stubs)]
 fn is_new_clip_failure(reader: &mut Reader, check: &str, name: &str) -> bool {
     let failure = (name.to_owned(), check.to_owned());
-    reader.clip_sound_failures.insert(failure)
+    reader.clip_failures.insert(failure)
+}
+
+/// Counts a clip's name that the audio tables do not have. The original
+/// plays nothing then, so this is no failure. The log has the first time and
+/// each further power of ten.
+#[cfg(native_stubs)]
+fn count_unresolved_clip_sound(reader: &mut Reader, name: &str) {
+    let count = reader
+        .unresolved_clip_sounds
+        .entry(name.to_owned())
+        .or_default();
+    *count = count.saturating_add(1);
+    if *count == 10_u32.pow(count.ilog10()) {
+        eprintln!("CLIP_SOUND_UNRESOLVED name={name:?} count={count}");
+    }
 }
 
 /// Reports a sound of a clip that failed after its start.
@@ -4573,7 +4650,7 @@ fn submit_object_sound(
     let speed = crate::game_time::level();
     // Name modifiers can reenter ScriptCore. Recheck the world and the
     // component after invoking the managed callback without the reader lock.
-    let (modified, sim_voice) = crate::sound_modifiers::apply(owner, name, |key| pair.suffix(key));
+    let (modified, sim_voice) = crate::sound_modifiers::apply(owner, name, |key| pair.word(key));
     let name = modified.as_str();
     let event = || format!(" event={name:?}");
     let Ok(mut readers) = READERS.lock() else {
@@ -4636,6 +4713,11 @@ fn submit_object_sound(
         }
     };
     advance_sound_clock(reader);
+    let unknown = matches!(source, crate::object_audio::Source::Unplayable);
+    // A modifier may silence a sound by an empty name.
+    if clip.is_some() && unknown && !name.is_empty() {
+        count_unresolved_clip_sound(reader, name);
+    }
     match source {
         crate::object_audio::Source::Deleted
         | crate::object_audio::Source::QualityRejected
@@ -5459,29 +5541,36 @@ pub(crate) fn remove_portals(guid: u64) -> i8 {
     let Some(reader) = readers.active.as_mut() else {
         return 0;
     };
-    let Some(object) = reader
-        .world
-        .handle_for_guid(guid)
-        .and_then(|handle| reader.world.get(handle))
-    else {
+    if reader.world.handle_for_guid(guid).is_none() {
         return 0;
+    }
+    if reader.routing.is_none() {
+        *reader
+            .unimplemented
+            .entry("RouteManager_RemovePortals")
+            .or_default() += 1;
+        return 0;
+    }
+    i8::from(drop_portals(reader, guid))
+}
+
+/// Takes all portals of the object out of the lot where it stands.
+#[cfg(native_stubs)]
+fn drop_portals(reader: &mut Reader, guid: u64) -> bool {
+    let object = reader.world.handle_for_guid(guid);
+    let Some(object) = object.and_then(|handle| reader.world.get(handle)) else {
+        return false;
     };
     let lot = reader
         .locations
         .get(&guid)
         .map_or(object.group, |location| location.lot);
-    if let Some(routing) = reader.routing.as_mut() {
-        let removed = routing.remove_portals(lot, guid);
-        if removed {
-            reader.portal_edits.remove(lot, guid);
-        }
-        return i8::from(removed);
+    let routing = reader.routing.as_mut();
+    let removed = routing.is_some_and(|routing| routing.remove_portals(lot, guid));
+    if removed {
+        reader.portal_edits.remove(lot, guid);
     }
-    *reader
-        .unimplemented
-        .entry("RouteManager_RemovePortals")
-        .or_default() += 1;
-    0
+    removed
 }
 
 /// `RouteManager_SetOceanPortalOwner` stores the GUID in the world route
@@ -5669,6 +5758,22 @@ fn update_room_marker(guid: u64, kind: u32, set: bool) {
             "World_ClearRoomMarkerSeed"
         };
         record_unimplemented_in(reader, entry);
+    }
+}
+
+#[cfg_attr(not(native_stubs), allow(dead_code))]
+impl Reader {
+    /// Steps the query revision for a change of `guid` and of what hangs
+    /// from it. A change that concerns anything else steps the bare counter.
+    fn touch(&mut self, guid: u64) {
+        self.query_revision = self.query_revision.wrapping_add(1);
+        self.query_changes.note(self.query_revision, Some(guid));
+    }
+
+    /// Steps the query revision for a change no range record depends on.
+    fn touch_none(&mut self) {
+        self.query_revision = self.query_revision.wrapping_add(1);
+        self.query_changes.note(self.query_revision, None);
     }
 }
 
@@ -5880,7 +5985,7 @@ pub(crate) fn object_position(guid: u64) -> [f32; 3] {
             return Some(Some(if dynamic.has_transform {
                 reader
                     .world
-                    .world_pose(guid)
+                    .transform_pose(guid)
                     .map_or(DETACHED_POSITION, |pose| pose.position)
             } else {
                 [0.; 3]
@@ -5891,7 +5996,7 @@ pub(crate) fn object_position(guid: u64) -> [f32; 3] {
         if object.transform.is_none() {
             return Some(Some([0.0; 3]));
         }
-        Some(world.world_pose(guid).map(|pose| pose.position))
+        Some(world.transform_pose(guid).map(|pose| pose.position))
     })();
     match position {
         None => [0.0; 3],
@@ -5903,7 +6008,7 @@ pub(crate) fn object_position(guid: u64) -> [f32; 3] {
     }
 }
 
-/// World pose of a saved or created object for the transform queries.
+/// Transform pose of a saved or created object for the transform queries.
 ///
 /// `Ok(None)` is an absent object or one without Transform, for which the
 /// original returns its defaults. `Err` is a pose OpenHood cannot resolve.
@@ -5917,13 +6022,24 @@ pub(crate) fn queried_pose(
     let Some(reader) = readers.active.as_ref() else {
         return Ok(None);
     };
-    queried_pose_in(reader, guid)
+    display_pose(reader, guid)
 }
 
+/// The shown pose, which follows animated joints, with the results of
+/// [`queried_pose`].
 #[cfg(native_stubs)]
 fn queried_pose_in(
     reader: &Reader,
     guid: u64,
+) -> Result<Option<oh_world::native_objects::NativeWorldPose>, ()> {
+    pose_in(reader, guid, NativeObjects::world_pose)
+}
+
+#[cfg(native_stubs)]
+fn pose_in(
+    reader: &Reader,
+    guid: u64,
+    pose: impl Fn(&NativeObjects, u64) -> Option<oh_world::native_objects::NativeWorldPose>,
 ) -> Result<Option<oh_world::native_objects::NativeWorldPose>, ()> {
     let world = &reader.world;
     let has_transform = match reader.dynamic.get(&guid) {
@@ -5939,18 +6055,19 @@ fn queried_pose_in(
     if !has_transform {
         return Ok(None);
     }
-    world.world_pose(guid).map(Some).ok_or(())
+    pose(world, guid).map(Some).ok_or(())
 }
 
 /// The mounted world has no live lot-to-houseboat bindings. Only such a
 /// binding can give a flagged Location an extra display frame. Neither the
 /// saved lot type nor the flag alone changes the resolved world pose.
+/// Like the plain query it reads the Transform, not an animated joint.
 #[cfg(native_stubs)]
 pub(crate) fn display_pose(
     reader: &Reader,
     guid: u64,
 ) -> Result<Option<oh_world::native_objects::NativeWorldPose>, ()> {
-    queried_pose_in(reader, guid)
+    pose_in(reader, guid, NativeObjects::transform_pose)
 }
 
 /// Translation of the display transform, including the object's parent slot.
@@ -5978,37 +6095,56 @@ pub(crate) fn object_display_position(guid: u64) -> [f32; 3] {
 /// height stays zero, as for an object the placement service never updated.
 #[cfg(native_stubs)]
 pub(crate) fn object_height_above_floor(guid: u64) -> f32 {
-    let measure = || -> Option<f32> {
+    let measure = || -> Result<f32, String> {
         let mut current = guid;
         for _ in 0..64 {
-            let Some(pose) = queried_pose(current).ok()? else {
-                return Some(0.0);
+            let Some(pose) = queried_pose(current).map_err(|()| "no_pose")? else {
+                return Ok(0.0);
             };
-            if let Some((package, lot)) = saved_point_lot(pose.position)? {
+            if let Some((package, lot)) = saved_frame_lot(pose.position)? {
                 return crate::save_handles::height_above_floor_on_lot(
                     &package,
                     lot,
                     pose.position,
                 )
-                .ok();
+                .map_err(|error| format!("lot_query lot={lot:016X} error=\"{error:#}\""));
             }
-            let parent = {
-                let readers = READERS.lock().ok()?;
-                let world = &readers.active.as_ref()?.world;
-                let object = world.get(world.handle_for_guid(current)?)?;
+            let parent = with_object(current, |object| {
                 object.transform.and_then(|transform| transform.parent)
-            };
-            match parent {
+            });
+            match parent.ok_or("no_object")? {
                 Some(parent) => current = parent.guid,
-                None => return Some(0.0),
+                None => return Ok(0.0),
             }
         }
-        None
+        Err("parent_chain".into())
     };
-    measure().unwrap_or_else(|| {
-        record_unimplemented("Objects_GetHeightAboveFloor");
+    measure().unwrap_or_else(|check| {
+        refuse_place("Objects_GetHeightAboveFloor", guid, &check);
         0.0
     })
+}
+
+/// Counts a refused answer about where an object stands. Under
+/// `OPENHOOD_QUERY_TRACE` it names the object, its position and the check.
+#[cfg(native_stubs)]
+fn refuse_place(entry: &'static str, guid: u64, check: &str) {
+    let mut readers = READERS.lock().ok();
+    if let Some(reader) = readers.as_mut().and_then(|readers| readers.active.as_mut()) {
+        refuse_place_in(reader, entry, guid, check);
+    }
+}
+
+#[cfg(native_stubs)]
+fn refuse_place_in(reader: &mut Reader, entry: &'static str, guid: u64, check: &str) {
+    if sacs::query_trace() {
+        let position = queried_pose_in(reader, guid).ok().flatten();
+        let position = position.map(|pose| pose.position);
+        eprintln!(
+            "PLACE_FAIL entry={entry} object={guid:016X} position={position:?} check={check}"
+        );
+    }
+    record_unimplemented_in(reader, entry);
 }
 
 /// Records a drop shadow request; objects without a Model component ignore it.
@@ -6044,10 +6180,11 @@ pub(crate) fn change_dynamic_footprint(
     }
     let Some((vertices, allow_world)) = add else {
         // A private removal reports whether a contour was registered.
-        return reader
-            .world
-            .remove_dynamic_footprint(owner, kind)
-            .is_some_and(|had| had || kind != DynamicFootprintKind::Private);
+        let had = reader.world.remove_dynamic_footprint(owner, kind);
+        if had.is_some() {
+            route_dynamic_footprint(reader, owner, kind, false);
+        }
+        return had.is_some_and(|had| had || kind != DynamicFootprintKind::Private);
     };
     let global = reader.global_object_group;
     let on_lot = |id| {
@@ -6058,27 +6195,80 @@ pub(crate) fn change_dynamic_footprint(
     let object = object.and_then(|handle| reader.world.get(handle));
     let parent = object.and_then(|object| object.transform?.parent);
     let lot = on_lot(owner).or_else(|| on_lot(parent?.guid));
-    // Only the placement test of the owner reads the level so far.
-    let places = matches!(kind, DynamicFootprintKind::Discourage { placement, .. } if placement);
-    let level_offset = places
-        .then(|| contour_level(lot, object?.location?, *vertices.first()?))
-        .flatten();
-    (lot.is_some() || allow_world)
+    let own = object.and_then(|object| object.location);
+    let level_offset = own.and_then(|own| contour_level(reader, lot, own, *vertices.first()?));
+    let added = (lot.is_some() || allow_world)
         && reader
             .world
-            .add_dynamic_footprint(owner, kind, &vertices, level_offset)
+            .add_dynamic_footprint(owner, kind, &vertices, level_offset);
+    if added {
+        route_dynamic_footprint(reader, owner, kind, allow_world);
+    }
+    added
+}
+
+/// Takes a changed contour over into the routing tables: the one that
+/// discourages others from walking through a Sim, and the private one.
+#[cfg(native_stubs)]
+fn route_dynamic_footprint(
+    reader: &mut Reader,
+    owner: u64,
+    kind: oh_world::native_objects::DynamicFootprintKind,
+    anywhere: bool,
+) {
+    use oh_world::native_objects::DynamicFootprintKind;
+    if kind == DynamicFootprintKind::Private {
+        reader.query_revision = reader.query_revision.wrapping_add(1);
+        if reader.world.dynamic_footprint(owner, true).is_some() {
+            motion::place_private(reader, owner, anywhere);
+        } else if let Some(routing) = reader.routing.as_mut() {
+            routing.remove_private(owner);
+        }
+        return;
+    }
+    let object = reader.world.handle_for_guid(owner);
+    let sim = object
+        .and_then(|handle| reader.world.get(handle))
+        .is_some_and(|object| object.spatial.sim);
+    if !sim {
+        // It is not a part of the footprint of an object yet. The contour is
+        // stored for the placement tests, and the trace names the owner.
+        if reader.world.dynamic_footprint(owner, false).is_some() {
+            motion::trace_contour(reader, owner, "contour_of_an_object");
+        }
+        return;
+    }
+    reader.query_revision = reader.query_revision.wrapping_add(1);
+    // Either change shows a hidden footprint again.
+    if footprints::is_hidden(reader, owner) {
+        footprints::set_registered(reader, owner, true);
+    }
+    motion::place_contour(reader, owner, anywhere);
 }
 
 /// Levels from an owner up to its contour: the original takes the level of
-/// the first vertex on the owner's lot, and 0 outside every lot.
+/// the first vertex on the owner's lot, also when that vertex lies beside the
+/// lot, and 0 for an owner outside every lot.
 #[cfg(native_stubs)]
-fn contour_level(lot: Option<u64>, own: NativeLocation, first: [f32; 3]) -> Option<i8> {
+fn contour_level(
+    reader: &Reader,
+    lot: Option<u64>,
+    own: NativeLocation,
+    first: [f32; 3],
+) -> Option<i8> {
     let Some(lot) = lot else {
         return Some(0);
     };
-    let package = crate::save_resource_scope::active_package().ok()??;
-    let view = crate::route_search::world_lot::LotView::read(&package, lot)?;
-    let found = view.nearest_level(view.local(first), false).ok()?;
+    // The lots already read answer for a vertex on the lot.
+    let cached = reader.routes.cache.nearest_level(lot, first).flatten();
+    let found = match cached {
+        Some(found) => found,
+        None => {
+            let package = crate::save_resource_scope::active_package().ok()??;
+            let view = crate::route_search::world_lot::LotView::read(&package, lot)?;
+            lot_queries::nearest_level(reader, &package, &view, first).ok()?
+        }
+    };
     let own = if own.level == i32::MAX { 0 } else { own.level };
     Some(found.wrapping_sub(own) as i8)
 }
@@ -6459,7 +6649,7 @@ fn set_spatial_shape(guid: u64, shape: SavedSpatialShape) -> i32 {
     {
         return 0;
     }
-    reader.query_revision = reader.query_revision.wrapping_add(1);
+    reader.touch(guid);
     reader.spatial_shapes.insert(guid, shape);
     1
 }
@@ -6981,6 +7171,10 @@ fn range_query_candidates(
     radius: f32,
     kind: QueryKind,
 ) -> Option<QueryCandidates> {
+    let entry = match kind {
+        QueryKind::Collect => "Query_GetObjectsInRange",
+        QueryKind::Count => "Query_CountObjectsInRange",
+    };
     if radius < 0.0 {
         return None;
     }
@@ -6993,10 +7187,6 @@ fn range_query_candidates(
         || center.into_iter().any(f32::is_nan)
         || (infinite && !(radius * radius).is_finite())
     {
-        let entry = match kind {
-            QueryKind::Collect => "Query_GetObjectsInRange",
-            QueryKind::Count => "Query_CountObjectsInRange",
-        };
         // How the index walks such a query circle is not known yet.
         if std::env::var_os("OPENHOOD_QUERY_TRACE").is_some() {
             eprintln!(
@@ -7014,7 +7204,9 @@ fn range_query_candidates(
                 let mut reference = candidates.clone();
                 range_candidates_reference(reader, center, radius, &mut reference);
                 range_candidates_cached(reader, center, radius, candidates);
-                check_cached("range query", candidates, reference);
+                check_cached(candidates, reference, || {
+                    format!("{entry} center={center:?} radius={radius}")
+                });
             }
         }
         if std::env::var_os("OPENHOOD_QUERY_TRACE").is_some() {
@@ -7131,7 +7323,7 @@ fn range_candidates_cached(
             None => candidates.add_range_matches((0..range.records.len()).map(evaluate)),
         }
         add_unindexed_range_candidates(reader, center, radius, candidates, |guid| {
-            range.spatial.contains(&guid)
+            range.spatial.contains_key(&guid)
         });
     });
 }
@@ -7158,22 +7350,46 @@ fn query_cache_mode() -> QueryCacheMode {
 }
 
 /// Keeps the reference answer when the cached one differs, and says so.
+/// `call` names the query and its place.
 #[cfg(native_stubs)]
-fn check_cached(what: &str, cached: &mut QueryCandidates, reference: QueryCandidates) {
-    if cached.confirmed != reference.confirmed || cached.uncertain != reference.uncertain {
-        eprintln!(
-            "query cache mismatch in {what}: cached {} confirmed / {} uncertain, reference {} / {}",
-            cached.confirmed.len(),
-            cached.uncertain.len(),
-            reference.confirmed.len(),
-            reference.uncertain.len(),
-        );
+fn check_cached(
+    cached: &mut QueryCandidates,
+    reference: QueryCandidates,
+    call: impl FnOnce() -> String,
+) {
+    if let Some(difference) = cache_difference(cached, &reference) {
+        eprintln!("query cache mismatch in {}: {difference}", call());
         *cached = reference;
     }
 }
 
+/// The first object that differs between two answers, and their sizes.
+#[cfg(native_stubs)]
+fn cache_difference(cached: &QueryCandidates, reference: &QueryCandidates) -> Option<String> {
+    let lists = [
+        ("confirmed", &cached.confirmed, &reference.confirmed),
+        ("uncertain", &cached.uncertain, &reference.uncertain),
+    ];
+    let (list, at, [kept, fresh]) = lists.into_iter().find_map(|(name, kept, fresh)| {
+        (0..kept.len().max(fresh.len()))
+            .map(|at| (name, at, [kept.get(at), fresh.get(at)]))
+            .find(|(_, _, [kept, fresh])| kept != fresh)
+    })?;
+    let object =
+        |guid: Option<&u64>| guid.map_or_else(|| "none".to_owned(), |guid| format!("{guid:016X}"));
+    Some(format!(
+        "first={list}[{at}] cached={} reference={}, cached {} confirmed / {} uncertain, reference {} / {}",
+        object(kept),
+        object(fresh),
+        cached.confirmed.len(),
+        cached.uncertain.len(),
+        reference.confirmed.len(),
+        reference.uncertain.len(),
+    ))
+}
+
 /// Derived query data of the active reader, valid for one pair of world
-/// and reader revisions.
+/// and reader revisions. The range records have a key of their own.
 #[cfg(native_stubs)]
 #[derive(Default)]
 struct QueryCache {
@@ -7199,6 +7415,7 @@ fn with_query_cache<R>(reader: &Reader, f: impl FnOnce(&mut QueryCache) -> R) ->
         };
         *cache = QueryCache {
             key: Some(key),
+            range: cache.range.take(),
             buildings: [keep(sight, sight_kept), keep(point, point_kept)],
             ..QueryCache::default()
         };
@@ -7209,7 +7426,9 @@ fn with_query_cache<R>(reader: &Reader, f: impl FnOnce(&mut QueryCache) -> R) ->
 #[cfg(native_stubs)]
 impl QueryCache {
     fn range(&mut self, reader: &Reader) -> &RangeCache {
-        self.range.get_or_insert_with(|| RangeCache::new(reader))
+        let kept = self.range.take().and_then(|range| range.refreshed(reader));
+        self.range
+            .insert(kept.unwrap_or_else(|| RangeCache::new(reader)))
     }
 
     fn lots(&mut self, reader: &Reader) -> &LotCache {
@@ -7353,42 +7572,150 @@ impl RangeRecord {
 }
 
 /// The range records of the saved spatial objects in index order.
+///
+/// A record depends on its object, on the objects it hangs from and on saved
+/// data, so after a change only the changed objects and what is attached to
+/// them are built again.
 #[cfg(native_stubs)]
 struct RangeCache {
+    /// World and reader revisions of the records.
+    key: (u64, u64),
+    /// [`Self::GONE`] where an object left its place in the order.
     guids: Vec<u64>,
     visible: Vec<bool>,
     records: Vec<RangeRecord>,
     grid: query_index::SpatialGrid,
-    spatial: HashSet<u64>,
+    /// Where each object stands in the lists above.
+    spatial: HashMap<u64, usize>,
+    /// Objects whose resources could not be read. The next read may succeed
+    /// without a change of the object, so they are built again each time.
+    unsettled: HashSet<u64>,
 }
 
 #[cfg(native_stubs)]
 impl RangeCache {
+    const GONE: u64 = 0;
+
     fn new(reader: &Reader) -> Self {
-        let guids = reader.spatial_guids.clone();
-        let visible = guids
-            .iter()
-            .map(|&guid| {
-                reader
-                    .world
-                    .handle_for_guid(guid)
-                    .and_then(|handle| reader.world.get(handle))
-                    .is_some_and(|object| object.spatial.query_visible)
-            })
-            .collect();
-        let records: Vec<_> = guids
-            .iter()
-            .map(|&guid| RangeRecord::new(reader, guid))
-            .collect();
-        let grid = query_index::SpatialGrid::new(records.iter().map(RangeRecord::reach));
-        let spatial = guids.iter().copied().collect();
-        Self {
-            guids,
-            visible,
-            records,
-            grid,
-            spatial,
+        let mut cache = Self {
+            key: (reader.world.revision(), reader.query_revision),
+            guids: Vec::new(),
+            visible: Vec::new(),
+            records: Vec::new(),
+            grid: query_index::SpatialGrid::default(),
+            spatial: HashMap::new(),
+            unsettled: HashSet::new(),
+        };
+        for &guid in &reader.spatial_guids {
+            let built = cache.build(reader, guid);
+            cache.push(guid, built);
         }
+        cache
+    }
+
+    /// The cache brought up to the present revisions, or `None` when some
+    /// change since did not name its object.
+    fn refreshed(mut self, reader: &Reader) -> Option<Self> {
+        let key = (reader.world.revision(), reader.query_revision);
+        if self.key == key {
+            return Some(self);
+        }
+        let mut changed = reader.world.changed_since(self.key.0)?;
+        changed.extend(reader.query_changes.objects(self.key.1, key.1)?);
+        changed.extend(&self.unsettled);
+        let mut pending: Vec<u64> = changed.iter().copied().collect();
+        while let Some(owner) = pending.pop() {
+            for child in reader.world.children(owner) {
+                if changed.insert(child.guid) {
+                    pending.push(child.guid);
+                }
+            }
+        }
+
+        // An insertion always goes to the end of the order. Undo can put an
+        // object back in the middle: then all that follow it move behind it.
+        let mut place = 0;
+        let mut moved = HashMap::new();
+        let mut last = Vec::new();
+        for &guid in &reader.spatial_guids {
+            while self.guids.get(place).is_some_and(|&kept| kept != guid) {
+                moved.extend(self.take(place));
+                place += 1;
+            }
+            if place == self.guids.len() {
+                last.push(guid);
+            }
+            place = self.guids.len().min(place + 1);
+        }
+        for place in place..self.guids.len() {
+            self.take(place);
+        }
+        for &guid in &changed {
+            if let Some(&place) = self.spatial.get(&guid) {
+                let (visible, record) = self.build(reader, guid);
+                self.visible[place] = visible;
+                let old = std::mem::replace(&mut self.records[place], record);
+                let (old, new) = (old.reach(), self.records[place].reach());
+                if old != new {
+                    self.grid.remove(place, old);
+                    self.grid.insert(place, new);
+                }
+            }
+        }
+        for guid in last {
+            let kept = moved.remove(&guid).filter(|_| !changed.contains(&guid));
+            let built = kept.unwrap_or_else(|| self.build(reader, guid));
+            self.push(guid, built);
+        }
+        self.unsettled
+            .retain(|guid| self.spatial.contains_key(guid));
+        // Too many places left behind, or an object listed twice.
+        let live = reader.spatial_guids.len();
+        if self.guids.len() > 2 * live + 64 || self.spatial.len() != live {
+            return None;
+        }
+        self.key = key;
+        #[cfg(test)]
+        query_speed::assert_rebuilt(&self, reader);
+        Some(self)
+    }
+
+    fn build(&mut self, reader: &Reader, guid: u64) -> (bool, RangeRecord) {
+        let object = reader
+            .world
+            .handle_for_guid(guid)
+            .and_then(|handle| reader.world.get(handle));
+        let record = RangeRecord::new(reader, guid);
+        let settled = !matches!(record, RangeRecord::Unshaped(_))
+            && object.map_or(true, |object| sight::settled_bounds(reader, object));
+        if settled {
+            self.unsettled.remove(&guid);
+        } else {
+            self.unsettled.insert(guid);
+        }
+        let visible = object.is_some_and(|object| object.spatial.query_visible);
+        (visible, record)
+    }
+
+    fn push(&mut self, guid: u64, (visible, record): (bool, RangeRecord)) {
+        let place = self.guids.len();
+        self.grid.insert(place, record.reach());
+        self.spatial.insert(guid, place);
+        self.guids.push(guid);
+        self.visible.push(visible);
+        self.records.push(record);
+    }
+
+    /// Empties a place. What stays there is never in range.
+    fn take(&mut self, place: usize) -> Option<(u64, (bool, RangeRecord))> {
+        let guid = std::mem::replace(&mut self.guids[place], Self::GONE);
+        if guid == Self::GONE {
+            return None;
+        }
+        let record = std::mem::replace(&mut self.records[place], RangeRecord::Never);
+        self.grid.remove(place, record.reach());
+        self.spatial.remove(&guid);
+        Some((guid, (self.visible[place], record)))
     }
 
     fn evaluate(&self, index: usize, center: [f32; 3], radius: f32) -> RangeMatch {
@@ -8469,6 +8796,7 @@ mod tests {
             drop(readers);
             routes::follow::check_mounted_motion(route, guid);
             routes::tests::check_reentrant_portal_event(route);
+            routes::tests::check_portal_query();
             routes::tests::check_batch_stops_on_a_world_change(guid);
         }
         assert_eq!(with_driver(driver, |item| item.param(3)), Some(7));

@@ -14,10 +14,11 @@ use oh_world::lot::{
 };
 use oh_world::lot_detail::Status;
 
-use super::structures::WallHeights;
+use super::structures::{WallHeights, HALF_WALL_HEIGHT};
 
 mod attachments;
 pub(super) mod daylight;
+pub(super) mod fences;
 pub(super) mod finishes;
 pub(super) mod lot_context;
 pub(super) mod lot_paint;
@@ -28,6 +29,7 @@ mod roof_grid;
 pub(super) mod roofs;
 pub(super) mod room_lights;
 pub use room_lights::{custom_head_lights, pie_menu_lights, portrait_lights};
+pub(super) use wall_lighting::classes as wall_classes;
 mod rooms;
 pub(super) mod sea_material;
 pub(super) mod sea_mesh;
@@ -115,6 +117,8 @@ pub(super) struct CatalogParts {
     pub roof: Option<roofs::RoofResources>,
     pub attachments: attachments::Resources,
     pub upper_edges: Vec<roofs::UpperEdge>,
+    /// Catalog product of each edge of the main wall graph.
+    pub wall_products: BTreeMap<u32, Tgi>,
     pub wall_heights: BTreeMap<u32, WallHeights>,
     pub wall_geometry: Status,
     pub world_ground: Option<world_ground::WorldGround>,
@@ -274,6 +278,7 @@ pub(super) fn read_lot_edit(
     };
     let mut upper_edges = Vec::new();
     let mut wall_labels = BTreeMap::new();
+    let mut wall_products = BTreeMap::new();
     let mut wall_heights = BTreeMap::new();
     let wall_geometry = match read_walls(
         &package,
@@ -281,7 +286,7 @@ pub(super) fn read_lot_edit(
         &heights,
         &mut spec,
         &mut upper_edges,
-        &mut wall_labels,
+        (&mut wall_labels, &mut wall_products),
         &mut wall_heights,
     ) {
         Ok((skipped, platform, notes)) => {
@@ -431,6 +436,7 @@ pub(super) fn read_lot_edit(
             roof,
             attachments,
             upper_edges,
+            wall_products,
             wall_heights,
             wall_geometry,
             world_ground,
@@ -559,7 +565,7 @@ fn read_walls(
     heights: &lot::HeightGrid<'_>,
     spec: &mut LotSpec,
     upper_edges: &mut Vec<roofs::UpperEdge>,
-    wall_labels: &mut BTreeMap<u32, [u32; 2]>,
+    (wall_labels, wall_products): (&mut BTreeMap<u32, [u32; 2]>, &mut BTreeMap<u32, Tgi>),
     wall_heights: &mut BTreeMap<u32, WallHeights>,
 ) -> Result<(BTreeMap<&'static str, usize>, usize, Vec<String>)> {
     // The wall renderer reads slots +0x64 and +0x6c of the native lot build data.
@@ -648,7 +654,12 @@ fn read_walls(
             let product = (keys.get(&row.metadata).copied())
                 .filter(|key| key.type_id == catalog_wall::TYPE)
                 .filter(|_| (roofs.iter()).any(|roof| roofs::may_cut(roof, from.floor, positions)));
+            let half_wall =
+                (keys.get(&row.metadata).copied()).filter(|key| key.type_id == objd::build::FENCE);
             let [top_a, top_b] = [(a, bottom_a), (b, bottom_b)].map(|([x, z], bottom)| {
+                if half_wall.is_some() {
+                    return bottom + HALF_WALL_HEIGHT;
+                }
                 heights
                     .sample(next, x, z)
                     .filter(|&top| product.is_none() || top > bottom)
@@ -672,6 +683,7 @@ fn read_walls(
                 WallHeights {
                     bottom: [bottom_a, bottom_b],
                     top: [top_a, top_b],
+                    half_wall,
                 },
             );
             spec.walls.push(WallSpec {
@@ -684,6 +696,9 @@ fn read_walls(
                 material: 0,
                 openings: Vec::new(),
             });
+            if let Some(&key) = keys.get(&row.metadata) {
+                wall_products.insert(edge.id, key);
+            }
             let labels = side_rooms.get(&edge.id);
             if labels.is_none() && keys.get(&row.metadata).is_some_and(bounds_rooms) {
                 roomless += 1;
@@ -809,6 +824,7 @@ fn add_platform_walls(
             WallHeights {
                 bottom,
                 top: bottom.map(|height| height + PLATFORM_WALL_HEIGHT),
+                half_wall: None,
             },
         );
         spec.walls.push(WallSpec {
@@ -970,6 +986,8 @@ pub(super) struct ObjectAppearance {
     pub stilt_scale: BTreeMap<u32, f32>,
     pub stair_parts: BTreeMap<u32, (u64, Option<u32>)>,
     pub native_ids: BTreeMap<u32, u64>,
+    /// Owners of the slots that placements stand in.
+    pub parents: BTreeMap<u32, u64>,
     pub hideable: BTreeSet<u32>,
     pub wall_locations: BTreeMap<u32, lot::PlacementLocation>,
     placements: usize,
@@ -1139,6 +1157,7 @@ fn read_objects(
         let rotation = Quat::from_array(transform.rotation);
         let position = Vec3::from_array(transform.position);
         if let Some(parent) = transform.parent {
+            recipes.parents.insert(index, parent.object_id);
             attachments.add_child(
                 parent,
                 attachments::Child {
@@ -1253,6 +1272,14 @@ fn object_spec(
         tilt,
         scale: 1.,
     })
+}
+
+/// The installed model a model proxy names, the full one before a single detail level.
+fn proxy_model(vfs: &oh_vfs::Vfs, proxy: &[u8]) -> Result<Option<Tgi>> {
+    Ok(objd::parse_vpxy(proxy)?
+        .into_iter()
+        .filter(|key| matches!(key.type_id, types::MODL | types::MLOD) && vfs.find(key).is_some())
+        .min_by_key(|key| key.type_id != types::MODL))
 }
 
 fn resource(package: &Package, key: Tgi) -> Result<Cow<'_, [u8]>> {
@@ -1523,6 +1550,17 @@ mod tests {
     /// Reads a lot of two walls on a 5 by 5 grid; `rooms` is its room graph resource.
     /// Returns the walls' labels and the notes.
     fn walls_beside(rooms: Option<&[u8]>) -> Result<(Labels, Vec<String>)> {
+        let (labels, notes, heights) = walls_of(catalog_wall::TYPE, rooms)?;
+        assert!(heights
+            .values()
+            .all(|wall| wall.top == [3.; 2] && wall.half_wall.is_none()));
+        Ok((labels, notes))
+    }
+
+    type Heights = BTreeMap<u32, WallHeights>;
+
+    /// The same lot whose edges name a product of type `product`.
+    fn walls_of(product: u32, rooms: Option<&[u8]>) -> Result<(Labels, Vec<String>, Heights)> {
         static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!("oh-ui-walls-{}-{next}", std::process::id()));
@@ -1554,7 +1592,7 @@ mod tests {
         };
         package.add(sides_key, &sides, false)?;
         let mut keys = vec![3, 0, 0];
-        keys.extend([1, catalog_wall::TYPE, 0].map(u32::to_le_bytes).concat());
+        keys.extend([1, product, 0].map(u32::to_le_bytes).concat());
         keys.extend(9u64.to_le_bytes());
         keys.extend(1u16.to_le_bytes());
         package.add(lot::companion_key(key, types::LOT_KEYS), &keys, false)?;
@@ -1568,19 +1606,33 @@ mod tests {
         spec.size = [5, 5];
         spec.walls.clear();
         let (mut upper, mut labels) = (Vec::new(), BTreeMap::new());
+        let mut wall_heights = BTreeMap::new();
         let (skipped, _, notes) = read_walls(
             &Package::open(&path)?,
             (key, 0),
             &lot::parse_height_grid(&heights)?,
             &mut spec,
             &mut upper,
-            &mut labels,
-            &mut BTreeMap::new(),
+            (&mut labels, &mut BTreeMap::new()),
+            &mut wall_heights,
         )?;
         std::fs::remove_file(&path)?;
         assert!(skipped.is_empty(), "{skipped:?}");
         assert_eq!(spec.walls.len(), 2);
-        Ok((labels, notes))
+        Ok((labels, notes, wall_heights))
+    }
+
+    #[test]
+    fn a_fence_edge_is_read_as_a_low_wall_of_its_preset() -> Result<()> {
+        let rooms = room_graph(&[[1., 1.], [2., 1.]], &[], [0; 2]);
+        let (_, notes, heights) = walls_of(objd::build::FENCE, Some(&rooms))?;
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(heights.len(), 2);
+        for wall in heights.values() {
+            assert_eq!((wall.bottom, wall.top), ([0.; 2], [1.025; 2]));
+            assert_eq!(wall.half_wall.map(|key| key.instance), Some(9));
+        }
+        Ok(())
     }
 
     /// A wall graph resource on floor 0 whose edges all carry `labels`.
@@ -1879,7 +1931,17 @@ mod tests {
             walls.len()
         );
         // 70 of them are platform walls.
-        assert_eq!((walls.len(), supported, slab), (1463, 452, 603));
+        assert_eq!((walls.len(), supported, slab), (1463, 430, 603));
+        // Fences of that storey are low walls and do not reach the slab.
+        let fences = walls
+            .iter()
+            .filter(|wall| wall.level == 2)
+            .filter_map(|wall| lot.catalog.wall_heights.get(&wall.id))
+            .filter(|heights| {
+                heights.half_wall.is_some() && heights.top == [0.75 + HALF_WALL_HEIGHT; 2]
+            })
+            .count();
+        assert_eq!(fences, 22);
         assert_eq!(walls.iter().filter(|wall| wall.level == 0).count(), 38);
         assert_eq!(
             lot.catalog
@@ -1888,7 +1950,7 @@ mod tests {
                 .filter(|heights| heights.bottom[0] != heights.bottom[1]
                     || heights.top[0] != heights.top[1])
                 .count(),
-            68
+            62
         );
         assert_eq!(slab_elevation, Some(3.75));
         Ok(())

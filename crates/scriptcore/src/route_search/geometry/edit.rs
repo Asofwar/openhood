@@ -25,6 +25,16 @@ fn homogeneous(mask: u64) -> u32 {
     header
 }
 
+/// The mask at half the resolution, in the first quarter of a leaf. A cell
+/// is set when any of the four it replaces was.
+fn halved(mask: u64) -> u64 {
+    (0..16)
+        .filter(|cell| mask & (0x0303 << (2 * (cell % 4) + 16 * (cell / 4))) != 0)
+        .fold(0, |quarter, cell| {
+            quarter | 1 << (cell % 4 + 8 * (cell / 4))
+        })
+}
+
 pub(super) fn group(contours: Vec<Vec<[f32; 2]>>) -> ShapeGroup {
     ShapeGroup::new(contours)
 }
@@ -90,9 +100,11 @@ impl Level {
         self.insert(0, square, &edit);
     }
 
-    /// Insert at a node known to intersect the footprint. Old masks in a
-    /// leaf coarser than [`LEAF`] are whole and cover every child when that
-    /// leaf becomes a branch. The smallest leaf keeps its partial masks.
+    /// Insert at a node known to intersect the footprint. A leaf coarser than
+    /// [`LEAF`] gets whole masks only, but one that was merged can have
+    /// partial ones. When it becomes a branch, every old mask covers every
+    /// child: a mask from a merge has cells in all four of them. The smallest
+    /// leaf keeps its partial masks.
     fn insert(&mut self, node: usize, square: Square, edit: &Insert<'_>) {
         let mut children = match self.nodes[node].clone() {
             Node::Branch(children) => children,
@@ -166,13 +178,15 @@ impl Level {
 
     fn remove(&mut self, node: usize, removed: &[bool]) -> Change {
         match self.nodes[node].clone() {
-            Node::Leaf { range, .. } => {
+            Node::Leaf { header: old, range } => {
                 let drop =
                     |item: &LevelMaskRef| removed.get(item.level_index as usize) == Some(&true);
                 if !self.masks[range.clone()].iter().any(drop) {
                     return Change::Same;
                 }
                 let start = self.masks.len();
+                // Only squares that are not homogeneous yet are looked at again.
+                // In a merged leaf the others may be so by its first quarter.
                 let mut header = HOMOGENEOUS;
                 for index in range {
                     let item = self.masks[index];
@@ -182,7 +196,7 @@ impl Level {
                     }
                 }
                 self.nodes[node] = Node::Leaf {
-                    header,
+                    header: old | header,
                     range: start..self.masks.len(),
                 };
                 if start == self.masks.len() {
@@ -209,18 +223,20 @@ impl Level {
                 if children == [0; 4] {
                     return Change::Empty;
                 }
-                self.nodes[node] = self.merged(children).unwrap_or(Node::Branch(children));
+                self.nodes[node] = self.merge(children).unwrap_or(Node::Branch(children));
                 Change::Modified
             }
         }
     }
 
-    fn merged(&self, children: [u32; 4]) -> Option<Node> {
+    /// Join four leaves with equal entries. The first quarter alone settles
+    /// which squares of the joined leaf count as homogeneous.
+    fn merge(&mut self, children: [u32; 4]) -> Option<Node> {
         if children.contains(&0) {
             return None;
         }
         let first = &self.nodes[children[0] as usize];
-        let Node::Leaf { range, .. } = first else {
+        let Node::Leaf { range, .. } = first.clone() else {
             return None;
         };
         for i in children {
@@ -237,6 +253,20 @@ impl Level {
                 return None;
             }
         }
-        Some(first.clone())
+        let start = self.masks.len();
+        let mut header = HOMOGENEOUS;
+        for index in range {
+            let LevelMaskRef { level_index, mask } = self.masks[index];
+            let quarter = halved(mask);
+            header &= homogeneous(quarter);
+            self.masks.push(LevelMaskRef {
+                level_index,
+                mask: quarter * 0x0000_0011_0000_0011,
+            });
+        }
+        Some(Node::Leaf {
+            header,
+            range: start..self.masks.len(),
+        })
     }
 }

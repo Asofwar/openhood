@@ -38,21 +38,24 @@ fn rows(mut bytes: &[u8]) -> Option<Vec<(u64, String)>> {
 pub(crate) fn mapped(instance: u64) -> Option<&'static str> {
     static KEYS: OnceLock<HashMap<u64, (i32, String)>> = OnceLock::new();
     let vfs = super::player_vfs().ok().or_else(super::catalog_index)?;
-    let names = KEYS.get_or_init(|| {
-        let mut names = HashMap::<u64, (i32, String)>::new();
-        let _ = vfs.visit_physical_type(oh_formats::types::NMAP, |priority, _, bytes| {
-            let Some(entries) = bytes.ok().and_then(|data| rows(&data)) else {
-                return;
-            };
-            for (id, text) in entries {
-                if names.get(&id).map_or(true, |(old, _)| priority > *old) {
-                    names.insert(id, (priority, text));
-                }
-            }
-        });
-        names
-    });
+    let names = KEYS.get_or_init(|| collect(vfs));
     names.get(&instance).map(|(_, text)| text.as_str())
+}
+
+fn collect(vfs: &oh_vfs::Vfs) -> HashMap<u64, (i32, String)> {
+    let mut names = HashMap::<u64, (i32, String)>::new();
+    let _ = vfs.visit_physical_type(oh_formats::types::NMAP, |priority, _, bytes| {
+        let Some(entries) = bytes.ok().and_then(|data| rows(&data)) else {
+            return;
+        };
+        // The winner comes last among equals; a table names a key once.
+        for (id, text) in entries.into_iter().rev() {
+            if names.get(&id).map_or(true, |(old, _)| priority >= *old) {
+                names.insert(id, (priority, text));
+            }
+        }
+    });
+    names
 }
 
 pub(crate) fn simulation_name(key: [u8; 16]) -> *mut c_void {
@@ -64,6 +67,36 @@ pub(crate) fn simulation_name(key: [u8; 16]) -> *mut c_void {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_name_comes_from_the_package_mounted_first() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut sources = Vec::new();
+        for (file, texts) in [("first", ["one", "again"]), ("second", ["two", "more"])] {
+            let mut bytes = vec![];
+            for word in [1u32, 2] {
+                bytes.extend(word.to_le_bytes());
+            }
+            for text in texts {
+                bytes.extend(9u64.to_le_bytes());
+                bytes.extend((text.len() as u32).to_le_bytes());
+                bytes.extend(text.as_bytes());
+            }
+            let mut writer = oh_dbpf::PackageWriter::new();
+            let key = oh_dbpf::Tgi {
+                type_id: oh_formats::types::NMAP,
+                group: 0,
+                instance: 1,
+            };
+            writer.add(key, &bytes, false)?;
+            let path = root.path().join(file);
+            std::fs::write(&path, writer.finish()?)?;
+            sources.push(oh_vfs::Source::new(path, 5));
+        }
+        let names = collect(&oh_vfs::Vfs::new(sources)?);
+        assert_eq!(names[&9].1, "one");
+        Ok(())
+    }
 
     #[test]
     fn name_maps_distinguish_the_high_word_and_reject_truncation() {

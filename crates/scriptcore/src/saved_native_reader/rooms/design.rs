@@ -130,7 +130,7 @@ pub(crate) fn locate(kind: u32, position: [f32; 3], flood: bool, paint: bool) ->
     if !position.into_iter().all(f32::is_finite) {
         return None;
     }
-    let (package, id) = super::super::saved_point_lot(position)??;
+    let (package, id) = super::super::saved_frame_lot(position).ok()??;
     let view = LotView::read(&package, id)?;
     let point = view.local(position);
     if !view.contains(point) {
@@ -138,7 +138,12 @@ pub(crate) fn locate(kind: u32, position: [f32; 3], flood: bool, paint: bool) ->
     }
     let xz = [point.x, point.z];
     let lot = Lot::read(&package, id).ok()?;
-    let level = view.nearest_level(point, false).ok()?;
+    // Flights and railings belong to the storey under the point.
+    let level = match kind {
+        STAIRS | RAILING => view.floor_level(point),
+        _ => view.nearest_level(point, false),
+    }
+    .ok()?;
     let part = Part::at(xz, level);
     let layer = view.layer(level)?;
     match kind {
