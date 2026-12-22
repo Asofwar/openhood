@@ -103,6 +103,10 @@ impl Settled {
     }
 }
 
+/// The floors that a lot can have. The original makes one of them that the
+/// lot lacks as soon as a shape registers there, and drops any other shape.
+const FLOORS: std::ops::RangeInclusive<i32> = -4..=12;
+
 /// Contour distance of the reference that every ordinary object shape has.
 pub(crate) const REFERENCE_PADDING: f32 = 0.123;
 
@@ -179,8 +183,8 @@ impl FirstShape {
 }
 
 impl LotShapeSpaces {
-    /// Takes the owner's shape from this lot to `level` of the lot `id`,
-    /// which has the spaces `target`, with `outline` in that lot's frame.
+    /// Takes the owner's shape from this lot to `level` of the lot `id`, with
+    /// `outline` in that lot's frame.
     ///
     /// The original builds the same shape, references and entries for a
     /// footprint on every lot; only the lot, level and outline differ.
@@ -188,7 +192,6 @@ impl LotShapeSpaces {
         &self,
         index: u32,
         (id, level): (u64, i32),
-        target: &Self,
         outline: Outline,
     ) -> Result<Settled, &'static str> {
         let (mut geometry, ids) = self.geometry.extract(index).ok_or("references")?;
@@ -223,7 +226,7 @@ impl LotShapeSpaces {
                     .position(|&known| self.geometry.record(known) == record);
                 let floor = space.floor.checked_add(shift);
                 let floor = floor
-                    .filter(|&floor| target.levels.iter().any(|other| other.floor == floor))
+                    .filter(|floor| FLOORS.contains(floor))
                     .ok_or("other_level")?;
                 entries.push((
                     floor,
@@ -276,18 +279,18 @@ impl SavedWorldRouting {
     /// A saved object gets its shapes the same way while its flags ask for
     /// others than the saved ones.
     ///
-    /// A floor without routing data gets no shape, as the original gives each
-    /// its own; the result tells whether every shape has its floor. After an
-    /// error the caller suspends the shape.
+    /// After an error the caller suspends the shape.
     #[track_caller]
     pub(crate) fn register_created(
         &mut self,
         owner: u64,
         (lot, level): (u64, i32),
         mut shapes: Vec<FirstShape>,
-    ) -> Result<bool, &'static str> {
+    ) -> Result<(), &'static str> {
         let to = *self.placement(lot).ok_or("other_lot")?;
-        let target = self.shape_spaces.get(&lot).ok_or("other_lot")?;
+        if !self.shape_spaces.contains_key(&lot) {
+            return Err("other_lot");
+        }
         let outlines = shapes.iter_mut().flat_map(|first| &mut first.outlines);
         for point in outlines.flatten().flatten() {
             let [x, _, z] = to.world_to_local([point[0], 0.0, point[1]]);
@@ -298,20 +301,12 @@ impl SavedWorldRouting {
         }
         let mut geometry = Geometry::default();
         let mut entries = Vec::new();
-        let base = self.footings.get(&lot).map(|footing| footing.base);
-        let mut complete = true;
-        let closed = shapes.is_empty();
         let owner_kind = shapes
             .first()
             .map_or(ShapeOwner::Object, |first| first.owner_kind);
         for first in shapes {
             let floor = level.wrapping_add(i32::from(first.level_offset));
-            if !target.levels.iter().any(|space| space.floor == floor) {
-                // The shape on the base level is in the world as well.
-                if base.map_or(true, |base| base == floor) {
-                    return Err("other_level");
-                }
-                complete = false;
+            if !FLOORS.contains(&floor) {
                 continue;
             }
             let (shape, own) = first.build(owner, lot, floor);
@@ -321,9 +316,6 @@ impl SavedWorldRouting {
                 (floor, entry)
             }));
         }
-        if entries.is_empty() && !closed {
-            return Err("other_level");
-        }
         let settled = Settled {
             lot,
             level,
@@ -331,7 +323,7 @@ impl SavedWorldRouting {
             entries,
         };
         if self.settled.get(&owner) == Some(&settled) && !self.stale_shapes.contains(&owner) {
-            return Ok(complete);
+            return Ok(());
         }
         self.mark_shapes_stale(owner);
         self.settled.insert(owner, settled);
@@ -353,7 +345,7 @@ impl SavedWorldRouting {
             return Err("refresh");
         }
         self.stale_shapes.remove(&owner);
-        Ok(complete)
+        Ok(())
     }
 
     /// Takes out what [`Self::register_created`] or [`Self::suspend_created`]
@@ -398,8 +390,7 @@ impl SavedWorldRouting {
 
     /// Registers the contour around a Sim, in world XZ, where the Sim stands,
     /// in place of every other shape of that Sim. After an error the Sim has
-    /// no shape. The result tells whether the lot has the floor of the contour.
-    /// Without it there is no shape and no cell that it could make dear.
+    /// no shape.
     #[track_caller]
     #[cfg(native_stubs)]
     pub(crate) fn register_sim_contour(
@@ -409,7 +400,7 @@ impl SavedWorldRouting {
         level_offset: i8,
         contour: Vec<[f32; 2]>,
         high: bool,
-    ) -> Result<bool, &'static str> {
+    ) -> Result<(), &'static str> {
         self.clear_sim_contour(owner)?;
         self.removed_owners.remove(&owner);
         let first = FirstShape::around_sim(vec![contour], level_offset, high);
@@ -417,10 +408,7 @@ impl SavedWorldRouting {
         if registered.is_err() {
             self.remove_owner_shapes(owner);
         }
-        match registered {
-            Err("other_level") => Ok(false),
-            registered => registered,
-        }
+        registered
     }
 
     /// Registers the contour around a Sim outside every lot.
@@ -454,7 +442,7 @@ impl SavedWorldRouting {
         lot: Option<(u64, i32)>,
         mut contour: Vec<[f32; 2]>,
         cost: f32,
-    ) -> Result<bool, &'static str> {
+    ) -> Result<(), &'static str> {
         self.remove_private(guid);
         let key = private_key(guid);
         let Some((lot, level)) = lot else {
@@ -463,7 +451,7 @@ impl SavedWorldRouting {
                 self.remove_private(guid);
                 return Err("exterior_register");
             }
-            return Ok(true);
+            return Ok(());
         };
         let to = self.placement(lot).ok_or("other_lot")?;
         for point in &mut contour {
@@ -473,16 +461,18 @@ impl SavedWorldRouting {
                 return Err("non_finite");
             }
         }
-        let target = self.shape_spaces.get(&lot).ok_or("other_lot")?;
-        if !target.levels.iter().any(|space| space.floor == level) {
-            return Ok(false);
+        if !self.shape_spaces.contains_key(&lot) {
+            return Err("other_lot");
+        }
+        if !FLOORS.contains(&level) {
+            return Ok(());
         }
         self.removed_owners.remove(&key);
         self.mark_shapes_stale(key);
         let settled = Settled::private(guid, (lot, level), vec![contour], cost);
         self.settled.insert(key, settled);
         self.stale_shapes.remove(&key);
-        Ok(true)
+        Ok(())
     }
 
     /// Takes out the contour that counts for `guid` alone, also a saved one.
@@ -577,7 +567,7 @@ mod tests {
     #[test]
     fn a_floor_may_name_a_second_copy_of_the_listed_reference() -> anyhow::Result<()> {
         let outline = vec![vec![[0.5, 0.5], [1.5, 0.5], [1.5, 1.5]]];
-        let settle = |spaces: &LotShapeSpaces| spaces.settle(1, (9, 0), spaces, outline.clone());
+        let settle = |spaces: &LotShapeSpaces| spaces.settle(1, (9, 0), outline.clone());
 
         let settled = settle(&spaces_with_a_repeated_reference(0.25)?);
         let settled = settled.map_err(anyhow::Error::msg)?;
@@ -619,12 +609,12 @@ mod tests {
         routing.clear_sim_contour(17).map_err(anyhow::Error::msg)?;
         assert!(routing.owner_removed(17) && routing.has_scripted_contour(17));
         assert_eq!(registered(&routing), None);
-        for (place, answer) in [((5, 7), Ok(false)), ((9, 0), Err("other_lot"))] {
+        for (place, answer) in [((5, 13), Ok(())), ((9, 0), Err("other_lot"))] {
             assert_eq!(
                 routing.register_sim_contour(17, place, 0, square.to_vec(), true),
                 answer
             );
-            assert!(routing.owner_removed(17));
+            assert!(floors(&routing, 17).is_empty());
         }
         Ok(())
     }
@@ -647,19 +637,18 @@ mod tests {
     #[cfg(native_stubs)]
     fn a_contour_is_on_the_floor_of_its_sim_plus_its_own_offset() -> anyhow::Result<()> {
         let mut routing = SavedWorldRouting::shoreline_fixture()?;
-        routing.add_floor(5, 1);
         let mut place = |level, offset| {
             let placed =
                 routing.register_sim_contour(18, (5, level), offset, SQUARE.to_vec(), true);
             // Such a shape closes nothing, so nothing is connected anew.
             assert!(routing.dirty_lots.is_empty());
             assert_eq!(routing.blockers.outlines_for(Some(18)).count(), 0);
-            placed.map(|_| floors(&routing, 18))
+            placed.map(|()| floors(&routing, 18))
         };
         assert_eq!(place(1, 0), Ok(vec![1]));
         assert_eq!(place(1, -1), Ok(vec![0]));
         assert_eq!(place(0, 1), Ok(vec![1]));
-        assert_eq!(place(0, 2), Ok(vec![]), "a floor without routing data");
+        assert_eq!(place(12, 1), Ok(vec![]), "no lot has such a floor");
         Ok(())
     }
 
@@ -671,9 +660,9 @@ mod tests {
         let key = private_key(18);
         for (lot, corner) in [(5, [1., 1.]), (9, [0., 0.]), (5, [1., 1.])] {
             let placed = routing.register_sim_contour(18, (lot, 0), 0, SQUARE.to_vec(), true);
-            assert_eq!(placed, Ok(true));
+            assert_eq!(placed, Ok(()));
             let placed = routing.register_private(18, Some((lot, 0)), SQUARE.to_vec(), 35.0);
-            assert_eq!(placed, Ok(true));
+            assert_eq!(placed, Ok(()));
             for owner in [18, key] {
                 let settled = &routing.settled()[&owner];
                 let shape = settled.shape().expect("a shape");
@@ -685,7 +674,7 @@ mod tests {
         routing.forget_lot(5);
         assert!(floors(&routing, 18).is_empty() && floors(&routing, key).is_empty());
         let placed = routing.register_private(18, Some((9, 0)), SQUARE.to_vec(), 35.0);
-        assert_eq!(placed, Ok(true));
+        assert_eq!(placed, Ok(()));
         assert_eq!(floors(&routing, key), [0]);
         assert!(!routing.waits_for_place(key));
         Ok(())
@@ -717,7 +706,7 @@ mod tests {
         let before = routing.shape_revisions();
         let place = Some((5, 0));
         let placed = routing.register_private(17, place, SQUARE.to_vec(), 200.0);
-        assert_eq!(placed, Ok(true));
+        assert_eq!(placed, Ok(()));
         assert_ne!(routing.shape_revisions(), before);
         assert_eq!(floors(&routing, key), [0]);
         let shape = routing.settled()[&key].shape().expect("a shape");
@@ -725,12 +714,12 @@ mod tests {
         assert!(routing.has_lot_shape(17) && !routing.settled().contains_key(&17));
         assert!(routing.dirty_lots.is_empty());
 
-        let missing = routing.register_private(17, Some((5, 7)), SQUARE.to_vec(), 200.0);
-        assert_eq!(missing, Ok(false));
+        let above = routing.register_private(17, Some((5, 13)), SQUARE.to_vec(), 200.0);
+        assert_eq!(above, Ok(()));
         assert!(floors(&routing, key).is_empty());
 
         let outside = routing.register_private(17, None, SQUARE.to_vec(), 200.0);
-        assert_eq!(outside, Ok(true));
+        assert_eq!(outside, Ok(()));
         assert_eq!(routing.blockers.exterior_info(key), Some((false, 25)));
         // The grid of the world does not know who asks.
         assert_eq!(routing.blockers.outlines_for(Some(key)).count(), 0);
@@ -826,7 +815,7 @@ mod tests {
                 let place = (lot.placement().id(), (shape.flags >> 16) as i8 as i32);
                 let outline = shape.groups[0].contours.clone();
                 let mut built = Settled::around_sim(shape.owner, place, outline.clone(), true);
-                let saved = spaces.settle(shape.index, place, &spaces, outline);
+                let saved = spaces.settle(shape.index, place, outline);
                 let mut saved = saved.map_err(anyhow::Error::msg)?;
                 without_top(&mut saved);
                 // The bounds of an empty group and the order of the entries

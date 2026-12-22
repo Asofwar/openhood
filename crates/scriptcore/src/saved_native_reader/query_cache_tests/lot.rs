@@ -286,11 +286,10 @@ fn a_footprint_over_two_floors_is_rebuilt_floor_by_floor() -> anyhow::Result<()>
     Ok(())
 }
 
-/// The original adds a shape for the floor of an area that was enabled. One
-/// that the lot has no routing data for is left out, and an object without any
-/// other shape is refused.
+/// The original adds a shape for the floor of an area that was enabled, also
+/// where the lot has no routing data for it.
 #[test]
-fn an_area_on_a_floor_that_the_lot_lacks_leaves_the_other_shapes() -> anyhow::Result<()> {
+fn an_area_on_a_floor_that_the_lot_lacks_adds_its_shape() -> anyhow::Result<()> {
     let _guard = TEST_WORLD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -320,14 +319,14 @@ fn an_area_on_a_floor_that_the_lot_lacks_leaves_the_other_shapes() -> anyhow::Re
         for area in [3, 4] {
             footprints::enable(17, area, true);
             assert_eq!(refuses(), (false, false), "area {area}, {floors} shapes");
-            assert_eq!(on(), [0, 1], "area {area}, {floors} shapes");
+            assert_eq!(on(), [0, 1, 2], "area {area}, {floors} shapes");
             footprints::enable(17, 1, false);
-            assert_eq!(on(), [1], "area {area}, {floors} shapes");
-            // Another change does not make the missing shape readable.
+            assert_eq!(on(), [1, 2], "area {area}, {floors} shapes");
             footprints::enable(17, 2, false);
-            assert_eq!(refuses(), (true, true), "area {area}, {floors} shapes");
+            assert_eq!(refuses(), (false, false), "area {area}, {floors} shapes");
+            assert_eq!(on(), [2], "area {area}, {floors} shapes");
             footprints::enable(17, 2, true);
-            assert_eq!(on(), [1], "area {area}, {floors} shapes");
+            assert_eq!(on(), [1, 2], "area {area}, {floors} shapes");
             footprints::enable(17, area, false);
             assert_eq!(refuses(), (false, false), "area {area}, {floors} shapes");
             assert!(shape_outline().is_empty());
@@ -1451,12 +1450,13 @@ fn an_owner_hung_back_into_a_slot_registers_on_the_level_of_its_parent() -> anyh
 }
 
 #[test]
-fn an_owner_hung_onto_another_level_registers_there_if_the_lot_has_it() -> anyhow::Result<()> {
+fn an_owner_hung_onto_another_level_registers_there_if_a_lot_can_have_it() -> anyhow::Result<()> {
     let _fixture = TEST_WORLD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let _slots = mount_stage_slots()?;
-    for (level, usable) in [(1, true), (2, false)] {
+    // The lot has routing data for the first two floors.
+    for (level, usable) in [(1, true), (2, true), (12, true), (13, false)] {
         let mounted = mount_shape_owner_with(0, Some(stage(Default::default())))?;
         {
             let mut readers = READERS.lock().unwrap();
@@ -2530,8 +2530,8 @@ fn a_rebuilt_first_group_stays_with_the_second() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A balloon has a shape for every floor that it reaches. All of them move
-/// to each floor that the lot has.
+/// A balloon has a shape for every floor that it reaches. All of them move,
+/// also to a lot without routing data for one of the floors.
 #[test]
 fn the_shapes_for_several_floors_move_together() -> anyhow::Result<()> {
     let _fixture = TEST_WORLD
@@ -2555,12 +2555,7 @@ fn the_shapes_for_several_floors_move_together() -> anyhow::Result<()> {
     };
     stands(30.5, 5, 0.5);
     // The other lot has no third floor yet.
-    let (on, shapes) = shapes_at(60.25).context("refused")?;
-    let [(0, [ground, _], 1)] = &shapes[..] else {
-        panic!("{shapes:?}");
-    };
-    assert_eq!(on, 99);
-    assert_outline(ground, &shifted(0.25));
+    stands(60.25, 99, 0.25);
     change_routing(|routing| routing.add_floor(99, 2));
     stands(60.5, 99, 0.5);
     stands(30.25, 5, 0.25);

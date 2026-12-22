@@ -263,17 +263,15 @@ pub(super) fn place_contour(reader: &mut Reader, guid: u64, anywhere: bool) {
         return;
     };
     let placed = match (contour, lot, level) {
-        (None, ..) => routing.clear_sim_contour(guid).map(|()| None),
+        (None, ..) => routing.clear_sim_contour(guid),
         (Some((None, ..)), ..) => Err("no_pose"),
-        (Some((Some(points), _, high)), Some(0), _) => routing
-            .register_sim_contour_in_world(guid, points, high)
-            .map(|()| None),
+        (Some((Some(points), _, high)), Some(0), _) => {
+            routing.register_sim_contour_in_world(guid, points, high)
+        }
         (Some((Some(points), Some(offset), high)), Some(lot), Some(level)) => {
             // The original registers a footprint without a level on level 0.
             let level = if level == i32::MAX { 0 } else { level };
-            routing
-                .register_sim_contour(guid, (lot, level), offset, points, high)
-                .map(|on_floor| (!on_floor).then_some("missing_floor"))
+            routing.register_sim_contour(guid, (lot, level), offset, points, high)
         }
         _ => Err("no_place"),
     };
@@ -283,11 +281,10 @@ pub(super) fn place_contour(reader: &mut Reader, guid: u64, anywhere: bool) {
     }
     let products = crate::resources::installed_product_flags();
     let note = match placed {
-        Ok(None) => (lot != Some(0)
+        Ok(()) => (lot != Some(0)
             && routing.has_owner(guid)
             && over_sea(reader, guid, lot, level, products))
         .then_some("sea_references"),
-        Ok(note) => note,
         Err(cause) => Some(cause),
     };
     if let Some(cause) = note {
@@ -367,15 +364,10 @@ pub(super) fn place_private(reader: &mut Reader, guid: u64, anywhere: bool) {
         let points = points.ok_or("no_pose")?;
         routing.register_private(guid, place, points, COSTS[usize::from(!boat)])
     });
-    let cause = match placed {
-        Ok(true) => return,
-        Ok(false) => "missing_private_floor",
-        Err(cause) => {
-            routing.remove_private(guid);
-            cause
-        }
-    };
-    trace_contour(reader, guid, cause);
+    if let Err(cause) = placed {
+        routing.remove_private(guid);
+        trace_contour(reader, guid, cause);
+    }
 }
 
 /// Registers the shapes of a shown footprint at the object's current pose.
@@ -573,10 +565,7 @@ fn build_anew(reader: &mut Reader, guid: u64, lot: Option<u64>, level: Option<i3
     let poses = reader.shape_poses.get_mut(&guid);
     let before = poses.as_ref().map(|poses| poses.registered);
     let cause = match registered {
-        Ok(complete) => {
-            if !complete {
-                trace_carry_refused(guid, "missing_floor", before, after, lot, level);
-            }
+        Ok(()) => {
             if let (Some(poses), Some(after)) = (poses, after) {
                 poses.registered = after;
             }
@@ -705,15 +694,7 @@ pub(super) fn place_created(reader: &mut Reader, guid: u64) {
     };
     let refused = match first {
         Ok(None) => return routing.withdraw_created(guid),
-        Ok(Some((place, shapes))) => match routing.register_created(guid, place, shapes) {
-            Ok(complete) => {
-                if !complete {
-                    trace_carry_refused(guid, "missing_floor", None, after, lot, level);
-                }
-                return;
-            }
-            Err(cause) => Some(cause),
-        },
+        Ok(Some((place, shapes))) => routing.register_created(guid, place, shapes).err(),
         Err(cause) => Some(cause),
     };
     if let Some(cause) = refused {

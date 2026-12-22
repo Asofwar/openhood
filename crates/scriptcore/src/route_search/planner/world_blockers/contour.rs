@@ -40,11 +40,15 @@ fn normal(a: Point, b: Point) -> Option<Point> {
     Some([-(z * inverse), x * inverse])
 }
 
-fn offset(previous: Point, vertex: Point, next: Point) -> Result<Point, Unsupported> {
+/// Without an edge on either side the vertex moves like the one `before` it.
+fn offset(
+    before: Option<Point>,
+    [previous, vertex, next]: [Point; 3],
+) -> Result<Point, Unsupported> {
     let (incoming, outgoing) = match (normal(previous, vertex), normal(vertex, next)) {
         (Some(a), Some(b)) => (a, b),
         (Some(n), None) | (None, Some(n)) => return Ok(n),
-        (None, None) => return Err(Unsupported),
+        (None, None) => return before.ok_or(Unsupported),
     };
     let sum = [incoming[0] + outgoing[0], incoming[1] + outgoing[1]];
     let Some(inverse) = inverse_length(sum) else {
@@ -71,8 +75,10 @@ pub(super) fn expand(outline: &mut Vec<Point>, mut distance: f32) -> Result<(), 
     }
     let mut result = Vec::with_capacity(n);
     let [mut previous, mut vertex] = [outline[n - 2], outline[n - 1]];
+    let mut before = None;
     for &next in outline.iter() {
-        let direction = offset(previous, vertex, next)?;
+        let direction = offset(before, [previous, vertex, next])?;
+        before = Some(direction);
         let moved = |by: f32| [vertex[0] + direction[0] * by, vertex[1] + direction[1] * by];
         if result.is_empty() && outline_contains(outline, moved(distance)) {
             distance = -distance;
