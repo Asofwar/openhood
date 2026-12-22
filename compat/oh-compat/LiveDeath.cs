@@ -1,6 +1,7 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Reflection;
 
 namespace OpenHood.Compat
@@ -34,6 +35,7 @@ namespace OpenHood.Compat
         private Delegate errorListener;
         private long nextCount;
         private readonly Dictionary<object, string> scenes = new Dictionary<object, string>();
+        private readonly HashSet<object> tanning = new HashSet<object>();
         private int sceneLines;
         private HashSet<string> graves;
         private bool started;
@@ -272,7 +274,14 @@ namespace OpenHood.Compat
             foreach (object entry in (IEnumerable)Get(queue, "InteractionList"))
             {
                 object priority = Call(entry, "GetPriority");
-                entries.Add(entry.GetType().Name + " " + Get(priority, "Level") + "/" + Get(priority, "Value")
+                string name = entry.GetType().Name;
+                if (entry.GetType().FullName == "Sims3.Gameplay.ActorSystems.SimTemperature+GetSkinColorChange")
+                {
+                    name += "(" + Get(Get(entry, "InteractionDefinition"), "BuffToAdd") + ")";
+                    if (tanning.Add(sim))
+                        ReportSun(sim);
+                }
+                entries.Add(name + " " + Get(priority, "Level") + "/" + Get(priority, "Value")
                     + ((bool)Get(entry, "Cancelled") ? " cancelled" : "") + ((bool)Get(entry, "MustRun") ? " must-run" : ""));
                 if (kill == null && entry.GetType().FullName == "Sims3.Gameplay.Objects.Urnstone+KillSim")
                     kill = entry;
@@ -300,12 +309,70 @@ namespace OpenHood.Compat
         {
             if (kill == null)
                 return "no KillSim in the queue";
-            if (!(bool)Get(kill, "CancelDeath"))
-                return "KillSim after its loop";
             if (Offers(sim, "Sims3.Gameplay.Services.GrimReaperSituation+ReapSoul"))
                 return "KillSim in its loop";
             return Offers(sim, "Sims3.Gameplay.Actors.Sim+DeathReaction")
                 ? "KillSim in its death animation" : "KillSim before its death animation";
+        }
+
+        // The game's inputs for tanning a Sim. The reaction it queues for that
+        // stands between KillSim and the social of the reaper.
+        private void ReportSun(object sim)
+        {
+            var clock = gameplay.GetType("Sims3.Gameplay.Utilities.SimClock", true);
+            var seasons = gameplay.GetType("Sims3.Gameplay.Seasons.SeasonsManager", true);
+            Report(Name(sim) + " sun: hour "
+                + Read(() => clock.GetProperty("HoursPassedOfDay", Static).GetValue(null, null))
+                + ", night " + Read(() => clock.GetMethod("IsNightTime", Type.EmptyTypes).Invoke(null, null))
+                + ", at " + Read(() => Get(sim, "Position"))
+                + ", outside " + Read(() => Get(sim, "IsOutside"))
+                + ", under a roof " + Read(() =>
+                {
+                    object position = Get(sim, "Position");
+                    return seasons.GetMethod("IsShelteredFromPrecipitation", new[] { position.GetType() })
+                        .Invoke(null, new[] { position });
+                })
+                + ", wears " + Read(() => Get(sim, "CurrentOutfitCategory"))
+                + ", can tan " + Read(() => Named(sim, "FlagIsSet", "CurrentOutfitCanHaveSuntan"))
+                + ", tanned " + Read(() => Named(Get(sim, "BuffManager"), "HasElement", "Suntanned"))
+                + ", temperature " + Read(() => Named(Get(sim, "Motives"), "GetValue", "Temperature"))
+                + ", air " + Read(() => (bool)seasons.GetProperty("Enabled", Static).GetValue(null, null)
+                    ? seasons.GetProperty("Temperature", Static).GetValue(null, null) : "without seasons"));
+        }
+
+        // One input that cannot be read must not hide the others.
+        private static string Read(Func<object> input)
+        {
+            try
+            {
+                return Convert.ToString(input(), CultureInfo.InvariantCulture);
+            }
+            catch (Exception error)
+            {
+                return "unreadable (" + Unwrap(error).Message + ")";
+            }
+        }
+
+        // A call whose only argument is a value of an enumeration of the game.
+        private static object Named(object target, string name, string value)
+        {
+            var method = NamedMethod(target.GetType(), name, value);
+            return method.Invoke(target, new[] { Enum.Parse(method.GetParameters()[0].ParameterType, value) });
+        }
+
+        // A base class of the game may have a method with the same name and
+        // another argument, so the enumeration decides.
+        private static MethodInfo NamedMethod(Type type, string name, string value)
+        {
+            var found = Array.FindAll(type.GetMethods(Instance), method =>
+            {
+                var parameters = method.GetParameters();
+                return method.Name == name && parameters.Length == 1 && parameters[0].ParameterType.IsEnum
+                    && Enum.IsDefined(parameters[0].ParameterType, value);
+            });
+            if (found.Length != 1)
+                throw new MissingMethodException(type.FullName, name + "(" + value + ")");
+            return found[0];
         }
 
         private static bool Offers(object sim, string interaction)
@@ -347,10 +414,13 @@ namespace OpenHood.Compat
                 + ", death style " + Get(Get(sim, "SimDescription"), "DeathStyle")
                 + ((bool)Get(sim, "InWorld") ? "" : ", taken out of the world");
             string known;
-            if (states.TryGetValue(sim, out known) && known == state)
+            bool watched = states.TryGetValue(sim, out known);
+            if (watched && known == state)
                 return;
             states[sim] = state;
             Report(Name(sim) + " " + state);
+            if (!watched)
+                ReportSun(sim);
         }
 
         // Null when the game would accept Kill.
@@ -473,15 +543,21 @@ namespace OpenHood.Compat
         // A property or a field, whichever the game declares.
         private static object Get(object target, string name)
         {
-            var type = target.GetType();
+            var member = Member(target.GetType(), name);
+            var property = member as PropertyInfo;
+            return property != null ? property.GetValue(target, null) : ((FieldInfo)member).GetValue(target);
+        }
+
+        private static MemberInfo Member(Type type, string name)
+        {
             for (var level = type; level != null; level = level.BaseType)
             {
                 var property = level.GetProperty(name, Instance | BindingFlags.DeclaredOnly);
                 if (property != null && property.GetIndexParameters().Length == 0)
-                    return property.GetValue(target, null);
+                    return property;
                 var field = level.GetField(name, Instance | BindingFlags.DeclaredOnly);
                 if (field != null)
-                    return field.GetValue(target);
+                    return field;
             }
             throw new MissingMemberException(type.FullName, name);
         }

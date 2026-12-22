@@ -70,6 +70,10 @@ foreach ($fixture in @('Tests.cs', 'PInvokeManifest.Tests.cs', 'PInvokeRedirect.
 
 `SacsEventBridge.Tests.cs` запускает и `cargo test -p oh-scripthost --test compat`. Нужны `OPENHOOD_MONO_DIR` и `OPENHOOD_MONO_CECIL`; без них тест пропускается.
 
+`SavedProfileClock.Tests.cs` с одним аргументом, папкой извлечённых сборок игры
+(`Sims3GameplaySystems.dll` и другие), вместо обычных проверок ищет в них все
+члены, которые трасса смерти читает по имени в строках `scene:` и `sun:`.
+
 Результаты сборки лежат в `$shimOut`. В репозиторий входят только исходники и синтетические тесты.
 
 ### Восстановление и повторное выполнение задач с нативным планировщиком
