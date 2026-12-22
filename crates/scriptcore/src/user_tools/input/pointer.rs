@@ -421,7 +421,11 @@ impl Action {
                 return;
             }
             if hand::hand_attach(object.id, false) {
-                events::pickup(object.id, false, object.key.unwrap_or(EMPTY));
+                events::pickup(
+                    object.id,
+                    events::Pickup::Grabbed,
+                    object.key.unwrap_or(EMPTY),
+                );
             }
             return;
         };
@@ -439,7 +443,14 @@ impl Action {
             }
             let placed = match snap {
                 Some(pose) => tool_edit::place_in_slot(id, pose, created),
-                None => tool_edit::place(id, hit.point, created, self.turn, self.choice.id == 28),
+                None => tool_edit::place(
+                    id,
+                    hit.point,
+                    created,
+                    self.turn,
+                    self.choice.id == 28,
+                    hit.kind == kind::WALL,
+                ),
             };
             if placed {
                 release(&self.choice, id);

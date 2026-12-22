@@ -75,10 +75,20 @@ pub(crate) fn world(id: u32, target: u64, value: u64) -> bool {
         .is_some_and(|(_, _, callback)| callback(id, target, value, std::ptr::null()) == 1)
 }
 
-pub(super) fn pickup(id: u64, created: bool, key: Tgi) {
+/// Pickup types of World event 32.
+#[derive(Clone, Copy)]
+pub(crate) enum Pickup {
+    Grabbed = 0,
+    Created = 1,
+    UndoGrab = 3,
+}
+
+pub(crate) fn pickup(id: u64, kind: Pickup, key: Tgi) {
+    // A handler reads the place of the object, as with every other event.
+    crate::saved_native_reader::location_events::flush();
     if let Some((_, _, callback)) = SINKS.get() {
         let bytes = crate::resources::managed_key_bytes(Some(key));
-        callback(32, id, u64::from(created), bytes.as_ptr());
+        callback(32, id, kind as u64, bytes.as_ptr());
     }
 }
 

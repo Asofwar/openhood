@@ -3,8 +3,9 @@ use crate::{
     route_search::world_lot::tests::lot_package,
     save_resource_scope::mount_saved_world,
     saved_native_reader::{
-        can_get_proxy, lot_roster, lot_state, motion, rooms, route_candidates::Tree, tool_edit,
-        Reader, SavedLotBinding, SavedNativeReader, SavedPlacedLocation, READERS, TEST_WORLD,
+        can_get_proxy, lot_roster, lot_state, manager_of_object, motion, rooms,
+        route_candidates::Tree, tool_edit, Reader, SavedLotBinding, SavedNativeReader,
+        SavedPlacedLocation, READERS, TEST_WORLD,
     },
     script_events::take_lot_events,
 };
@@ -442,5 +443,351 @@ fn joining_trees_announces_the_ones_that_go() -> anyhow::Result<()> {
     drain();
     assert_eq!(seen(), [(19, 2, LOT)]);
     assert!(can_get_proxy(1, false) && !can_get_proxy(2, false));
+    Ok(())
+}
+
+thread_local! {
+    /// Hand tool events that this test thread sent, once it listens.
+    static HAND: std::cell::RefCell<Option<Seen>> = const { std::cell::RefCell::new(None) };
+    /// The lot of an object when the scripts heard that it goes.
+    static DELETED_ON: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// What this test thread does itself when the scripts hear of a pickup.
+    static ON_PICKUP: std::cell::Cell<Option<fn(u64)>> = const { std::cell::Cell::new(None) };
+}
+
+extern "system" fn ignore(_: usize) {}
+extern "system" fn ignore_notice(_: u32, _: u32, _: u32) {}
+
+/// Does what `PortalComponent` does: a pickup takes the portals away and a
+/// placement adds them again. Other tests see the refusal they had before.
+#[allow(unsafe_code)]
+extern "system" fn hand_event(event: u32, id: u64, value: u64, data: *const u8) -> i32 {
+    let listening = HAND.with_borrow_mut(|seen| {
+        let Some(seen) = seen else { return false };
+        // The last byte of slot data tells a placement from a movement.
+        let value = if event == 36 {
+            // SAFETY: slot events carry five bytes.
+            u64::from(unsafe { *data.add(4) })
+        } else {
+            value
+        };
+        seen.push((event, id, value));
+        true
+    });
+    if listening {
+        match (event, value) {
+            (32, _) => {
+                crate::saved_native_reader::remove_portals(id);
+                if let Some(handler) = ON_PICKUP.get() {
+                    handler(id);
+                }
+            }
+            (35, 2) => DELETED_ON.set(with(|reader| manager_of_object(reader, id))),
+            (35, 0 | 7) => with(|reader| add_test_portal(reader, id)),
+            _ => {}
+        }
+    }
+    0
+}
+
+fn add_test_portal(reader: &mut Reader, owner: u64) {
+    use oh_formats::lot_routing::{PortalCost, PortalEndpoint};
+    let transform = reader.world.current_rigid_transform(owner).unwrap();
+    let [x, _, z] = transform.position;
+    let end = |x| PortalEndpoint { x, z, level: 0 };
+    let portal = PortalCost {
+        owner,
+        cost: 1.,
+        start: end(x),
+        end: end(x + 1.),
+    };
+    assert!(reader.routing.as_mut().unwrap().add_portal(LOT, portal));
+}
+
+fn portals(id: u64) -> Vec<f32> {
+    with(|reader| {
+        let routing = reader.routing.as_ref().unwrap();
+        let portals = routing.portals_for_owner(LOT, id);
+        portals.map(|portal| portal.start.x).collect()
+    })
+}
+
+fn start_hand() {
+    use crate::route_search::planner::world_blockers::tests::placement_data_at;
+    crate::user_tools::events::oh_user_tool_callbacks_v1(
+        Some(ignore),
+        Some(ignore_notice),
+        Some(hand_event),
+    );
+    with(|reader| {
+        start(reader);
+        let mut routing = crate::saved_world_routing::routing_fixture(0, false);
+        // Two by two tiles from the world origin.
+        let lot = placement_data_at(0x80, 0, (LOT as u32, 17), [0.; 2]);
+        let lot = oh_formats::lot_routing::parse(&lot).unwrap();
+        routing.lots.push(lot.placement());
+        reader.routing = Some(routing);
+    });
+    HAND.set(Some(Vec::new()));
+}
+
+/// The events since the last call, without the counters of the queues.
+fn hand_events() -> Seen {
+    let mut seen = HAND.with_borrow_mut(|seen| std::mem::take(seen.as_mut().unwrap()));
+    seen.retain(|event| event.0 != 66);
+    seen
+}
+
+fn pose_at(x: f32) -> NativeTransform {
+    NativeTransform {
+        position: [x, 0., 0.25],
+        rotation: [0., 0., 0., 1.],
+        parent: None,
+    }
+}
+
+/// The scripts hear the pickup while the object is still on its lot. Later
+/// it stands on lot 0, where its portals are not found.
+#[test]
+fn an_undone_purchase_takes_the_portals_away_and_a_redo_returns_them() -> anyhow::Result<()> {
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let _mounted = mount([object(1, None)])?;
+    start_hand();
+    tool_edit::record_placed(LOT, 1, pose_at(0.5), pose_at(0.5), true, None);
+    assert_eq!(hand_events(), [(18, 1, LOT), (35, 1, 0)]);
+    assert_eq!(portals(1), [0.5]);
+    tool_edit::change_history(false);
+    assert_eq!(
+        hand_events(),
+        [(32, 1, 3), (35, 1, 2), (35, 1, 5), (35, 1, 3)]
+    );
+    assert_eq!(DELETED_ON.get(), Some(LOT));
+    assert!(portals(1).is_empty());
+    tool_edit::change_history(true);
+    let returned = [
+        (32, 1, 1),
+        (39, 1, 0),
+        (37, 1, 0),
+        (18, 1, LOT),
+        (35, 1, 0),
+        (35, 1, 4),
+    ];
+    assert_eq!(hand_events(), returned);
+    assert_eq!(portals(1), [0.5]);
+    Ok(())
+}
+
+#[test]
+fn an_undone_sale_places_the_object_again() -> anyhow::Result<()> {
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let _mounted = mount([object(1, None)])?;
+    start_hand();
+    // Without the first event the scripts take the return for a new purchase.
+    assert!(tool_edit::record_delete(LOT, vec![1], false, true));
+    assert_eq!(hand_events(), [(32, 1, 0), (35, 1, 2), (40, 1, 0)]);
+    tool_edit::change_history(false);
+    let returned = [
+        (32, 1, 1),
+        (39, 1, 0),
+        (37, 1, 0),
+        (18, 1, LOT),
+        (35, 1, 0),
+        (35, 1, 3),
+    ];
+    assert_eq!(hand_events(), returned);
+    assert_eq!(portals(1), [0.5]);
+    // Clearing a lot of blueprints told the scripts nothing about a hand.
+    assert!(tool_edit::record_delete(LOT, vec![1], true, true));
+    tool_edit::change_history(false);
+    assert_eq!(hand_events(), [(18, 1, LOT), (35, 1, 3)]);
+    Ok(())
+}
+
+#[test]
+fn an_undone_move_carries_the_portals_back() -> anyhow::Result<()> {
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let _mounted = mount([object(1, None)])?;
+    // A move reads the level and room of its new place from the lot.
+    let _world = mount_saved_world(package_with_room(3)?, None, None)?;
+    start_hand();
+    crate::saved_native_reader::set_object_position(1, [1.5, 0., 0.25]);
+    tool_edit::record_placed(LOT, 1, pose_at(0.5), pose_at(1.5), false, None);
+    hand_events();
+    assert_eq!(portals(1), [1.5]);
+    for (redo, edit, x) in [(false, 3, 0.5), (true, 4, 1.5)] {
+        tool_edit::change_history(redo);
+        let moved = [
+            (32, 1, 3),
+            (39, 1, 0),
+            (37, 1, 0),
+            (35, 1, 7),
+            (35, 1, edit),
+        ];
+        assert_eq!(hand_events(), moved);
+        assert_eq!(portals(1), [x]);
+    }
+    Ok(())
+}
+
+/// Object 1 has a slot, and object 2 stands in it like a broom in its stand.
+fn mount_stand() -> anyhow::Result<(
+    SavedNativeReader,
+    crate::save_resource_scope::SavedWorldMount,
+    NativeParent,
+)> {
+    use crate::saved_native_reader::{look_target::fixture_slots, slot_links};
+    let slots = Tgi {
+        type_id: oh_formats::lot::RSLT_TYPE,
+        group: 0,
+        instance: 7,
+    };
+    let mut stand = object(1, None);
+    stand.slot_resource = Some(slots);
+    let mounted = mount([stand, object(2, None)])?;
+    let package = package_with_room(3)?.with_overlay([(slots, Some(fixture_slots(0)))]);
+    let world = mount_saved_world(Arc::new(package?), None, None)?;
+    start_hand();
+    let link = NativeParent {
+        guid: 1,
+        slot_hash: 10,
+        flags: [0; 2],
+    };
+    let pose = NativeTransform {
+        position: [0.; 3],
+        rotation: [0., 0., 0., 1.],
+        parent: Some(link),
+    };
+    let attached = with(|reader| slot_links::restore_attachment(reader, 2, pose))?;
+    assert_eq!(attached, 0);
+    // The pickup handler of a broom lets go of the stand itself.
+    ON_PICKUP.set(Some(|id| {
+        with(|reader| slot_links::detach(reader, id));
+    }));
+    Ok((mounted, world, link))
+}
+
+fn stands_in(id: u64) -> Option<u64> {
+    with(|reader| {
+        let object = reader.world.get(reader.world.handle_for_guid(id)?)?;
+        Some(object.transform?.parent?.guid)
+    })
+}
+
+#[test]
+fn a_broom_returns_to_the_stand_that_its_pickup_handler_left() -> anyhow::Result<()> {
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let (_mounted, _world, link) = mount_stand()?;
+    let pose = NativeTransform {
+        parent: Some(link),
+        ..pose_at(0.)
+    };
+    tool_edit::record_placed(LOT, 2, pose, pose, true, None);
+    hand_events();
+    let taken = |edit| {
+        [
+            (32, 2, 3),
+            (34, 2, 1),
+            (35, 2, 2),
+            (35, 2, 5),
+            (35, 2, edit),
+        ]
+    };
+    let returned = |edit| {
+        [
+            (32, 2, 1),
+            (36, 2, 0),
+            (36, 2, 1),
+            (18, 2, LOT),
+            (35, 2, 0),
+            (35, 2, edit),
+        ]
+    };
+    for _ in 0..2 {
+        tool_edit::change_history(false);
+        assert_eq!((hand_events(), stands_in(2)), (taken(3).to_vec(), None));
+        tool_edit::change_history(true);
+        assert_eq!(
+            (hand_events(), stands_in(2)),
+            (returned(4).to_vec(), Some(1))
+        );
+    }
+    // The same for a sale by a click and its undo.
+    assert!(tool_edit::record_delete(LOT, vec![2], false, true));
+    let sold = [(32, 2, 0), (34, 2, 1), (35, 2, 2), (40, 2, 0)];
+    assert_eq!(hand_events(), sold);
+    for _ in 0..2 {
+        tool_edit::change_history(false);
+        assert_eq!(
+            (hand_events(), stands_in(2)),
+            (returned(3).to_vec(), Some(1))
+        );
+        tool_edit::change_history(true);
+        assert_eq!((hand_events(), stands_in(2)), (taken(4).to_vec(), None));
+    }
+    Ok(())
+}
+
+/// A board moved from the wall to the ground changes its model and footprint
+/// with the placement mode, so undo and redo must name it.
+#[test]
+fn undo_and_redo_carry_the_placement_mode() -> anyhow::Result<()> {
+    use crate::saved_native_reader::wall_placement::stored;
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let _mounted = mount([object(1, None), object(2, None)])?;
+    let _world = mount_saved_world(package_with_room(3)?, None, None)?;
+    start_hand();
+    crate::saved_native_reader::set_object_position(1, [1.5, 0., 0.25]);
+    tool_edit::record_placed(LOT, 1, pose_at(0.5), pose_at(1.5), false, Some(1));
+    hand_events();
+    assert_eq!(with(|reader| stored(reader, 1)), 1);
+    for (redo, edit, mode) in [(false, 3, 0), (true, 4, 1)] {
+        tool_edit::change_history(redo);
+        let moved = [
+            (32, 1, 3),
+            (42, 1, mode),
+            (39, 1, 0),
+            (37, 1, 0),
+            (42, 1, mode),
+            (35, 1, 7),
+            (35, 1, edit),
+        ];
+        assert_eq!(hand_events(), moved);
+        assert_eq!(with(|reader| stored(reader, 1)), mode as u32);
+    }
+    tool_edit::record_placed(LOT, 2, pose_at(0.5), pose_at(0.5), true, Some(1));
+    hand_events();
+    tool_edit::change_history(false);
+    assert_eq!(hand_events()[..3], [(32, 2, 3), (42, 2, 0), (35, 2, 2)]);
+    tool_edit::change_history(true);
+    let returned = [(32, 2, 1), (42, 2, 1), (39, 2, 0), (37, 2, 0), (42, 2, 1)];
+    assert_eq!(hand_events()[..5], returned);
+    Ok(())
+}
+
+/// The scripts took the portals away. When the command then fails, the object
+/// stays where it is and must get them back.
+#[test]
+fn an_object_that_a_failed_undo_leaves_in_place_gets_its_portals_back() -> anyhow::Result<()> {
+    use crate::user_tools::PlayMode;
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let _mounted = mount([object(1, None), object(2, None)])?;
+    start_hand();
+    with(|reader| reader.play_mode = PlayMode::Blueprint);
+    for id in [1, 2] {
+        tool_edit::record_placed(LOT, id, pose_at(0.5), pose_at(0.5), true, None);
+    }
+    // Outside of the blueprint mode one undo takes both. Object 2 goes first.
+    with(|reader| reader.play_mode = PlayMode::Build);
+    ON_PICKUP.set(Some(|id| {
+        if id == 1 {
+            with(|reader| reader.unmanaged.insert(2, true));
+        }
+    }));
+    hand_events();
+    tool_edit::change_history(false);
+    let seen = hand_events();
+    assert_eq!(seen.last(), Some(&(35, 1, 7)));
+    assert!(seen.contains(&(35, 1, 2)) && !seen.contains(&(35, 1, 3)));
+    assert_eq!(portals(1), [0.5]);
     Ok(())
 }
