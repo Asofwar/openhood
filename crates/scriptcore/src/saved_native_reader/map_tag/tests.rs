@@ -184,6 +184,68 @@ fn restored_model_bounds_survive_a_null_key_and_a_failed_model_change() -> Resul
     Ok(())
 }
 
+/// A bunk bed helper has no model. Its catalog entry names the bed.
+#[test]
+fn a_restored_object_without_a_model_keeps_the_initial_box_in_every_query() -> Result<()> {
+    use super::super::{placement::mounted, restored_bounds_source, sight};
+    use oh_world::native_objects::appearance::Appearance;
+
+    let _serial = TEST_WORLD.lock().unwrap_or_else(|error| error.into_inner());
+    const HELPER: u64 = 5;
+    let bed = Tgi {
+        instance: 0x73_0001,
+        ..PROXY
+    };
+    let corners = [[-1., 0., -2.], [1., 3., 2.]];
+    sight::bridge::remember_bounds(bed, corners);
+    let mut helper = object(HELPER);
+    helper.visual = Some(bed);
+    let initial = ModelBounds {
+        proxy_state: 0,
+        corners: sight::INITIAL_MODEL_BOUNDS,
+    };
+    let model = Tgi {
+        type_id: oh_formats::types::MODL,
+        ..bed
+    };
+    let point = ModelBounds {
+        corners: [[0.; 3]; 2],
+        ..initial
+    };
+    let world = mount(vec![helper])?;
+    for (source, saved, expected) in [
+        (None, initial, sight::INITIAL_MODEL_BOUNDS),
+        (Some(model), initial, corners),
+        (None, point, corners),
+    ] {
+        let mut readers = READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        reader.world.restore_appearance(
+            HELPER,
+            Appearance {
+                model_source: source,
+                saved_model_bounds: Some(saved),
+                bounds_source: restored_bounds_source(false, source, Some(saved)),
+                ..Appearance::from_saved(Some(0), None)
+            },
+        );
+        let object = reader
+            .world
+            .get(reader.world.handle_for_guid(HELPER).unwrap())
+            .unwrap();
+        let width = expected[1][0] - expected[0][0];
+        assert_eq!(reader.route_model_width(HELPER).ok(), Some(width));
+        assert_eq!(
+            mounted::model_bounds(reader, object).ok().flatten(),
+            Some(expected)
+        );
+    }
+    // A Sim has no model key either.
+    assert_eq!(restored_bounds_source(true, None, Some(initial)), None);
+    assert!(can_post_load(world.handle()));
+    Ok(())
+}
+
 #[test]
 fn a_requested_proxy_refresh_requires_a_model_key_and_replaces_the_saved_corners() -> Result<()> {
     let _serial = TEST_WORLD.lock().unwrap_or_else(|error| error.into_inner());
