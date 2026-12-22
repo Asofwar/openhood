@@ -1122,12 +1122,17 @@ impl SavedDriver {
                     check,
                 });
             }
+            // The leader's target counts for the others only in a shared state
+            // and only if they were a group before this step.
             let reached = target.filter(|&target| {
-                playback.current == target
+                led && self.is_shared(target)
+                    && playback.current == target
                     && (current != target || playback.destination.map(|r| r.state) != Some(target))
             });
             self.actors.insert(actor, playback);
-            if led && self.selected_actor == actor {
+            // Also in the step that has just formed the group: the others take
+            // over the return state now, since the next step can end the group.
+            if self.selected_actor == actor {
                 self.follow_leader(actor, reached, out);
             }
         }
@@ -1659,16 +1664,7 @@ impl SavedDriver {
                             return Err(refuse(Check::Speed(speed.to_bits())));
                         }
                         let key = self
-                            .resolve_clip(owner, actor, *flags, clip, |key| {
-                                #[cfg(native_stubs)]
-                                if let Some(exists) = crate::object_factory::clip_exists(*key) {
-                                    return exists;
-                                }
-                                // Without a mounted catalog the graph can still
-                                // select its primary key. Playback checks it again.
-                                let _ = key;
-                                true
-                            })
+                            .resolve_clip(owner, actor, *flags, clip, |key| props.has_clip(*key))
                             .map_err(|check| refuse(Check::Clip { actor, check }))?;
                         self.trace_missing_animation(state, reference, actor, object, clip, key);
                         TrackChange::Play {

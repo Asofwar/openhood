@@ -430,7 +430,9 @@ mod tests {
 
     #[test]
     fn standalone_registration_cannot_take_a_live_or_pending_world_id() {
-        let _world = crate::saved_native_reader::TEST_WORLD.lock().unwrap();
+        let _world = crate::saved_native_reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut tables = SimulatorTables::after_pending_adds(17, &[10, 11]).unwrap();
         tables.add_created(12).unwrap();
         tables.destroy(11);
