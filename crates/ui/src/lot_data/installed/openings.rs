@@ -31,7 +31,7 @@ struct Definition {
 
 fn read_cutouts(vfs: &Vfs, key: Tgi) -> Result<Definition> {
     let entry = vfs
-        .get(&key)
+        .find(&key)
         .with_context(|| format!("missing OBJD {key}"))?;
     let bytes = vfs.read(&entry)?;
     let object = objd::catalog_entry(&bytes)?;

@@ -671,6 +671,27 @@ fn a_stop_during_the_first_turn_ends_the_route() {
     assert!(line.frame(stop, 0.125).unwrap().is_none());
 }
 
+/// Such a route has neither a start nor a loop, so a stop finds no movement
+/// to bring to an end.
+#[test]
+fn a_stop_during_the_only_step_ends_the_route() {
+    for (turn, phase) in [(0., Phase::Step), (1., Phase::Turn)] {
+        let mut line = timeline(3);
+        let short = Request {
+            step: 0.25,
+            final_turn: turn,
+            ..request(0.25)
+        };
+        let frame = line.frame(short, 0.05).unwrap().unwrap();
+        assert_eq!(frame.phase, phase);
+        let stop = Request {
+            stop: Some(1),
+            ..short
+        };
+        assert!(line.frame(stop, 0.05).unwrap().is_none(), "{phase:?}");
+    }
+}
+
 #[test]
 fn a_repeated_step_does_not_send_its_events_twice() {
     let _events = use_events();

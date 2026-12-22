@@ -220,5 +220,5 @@ fn default_preset(part: &casp::CasPart<'_>) -> Result<Option<Complate>> {
 }
 
 fn available(vfs: &Vfs, key: Tgi) -> bool {
-    key.type_id == types::DDS && vfs.get(&key).is_some()
+    key.type_id == types::DDS && vfs.find(&key).is_some()
 }

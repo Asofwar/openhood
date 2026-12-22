@@ -30,8 +30,8 @@ mod sky;
 mod timing;
 pub use probe::SceneProbe;
 use resources::{
-    set_opacity, LightParameters, MaterialPipelines, Resources, TerrainBloomPipelines,
-    TerrainShadowView,
+    set_opacity, FadedCharacter, LightParameters, MaterialPipelines, Resources,
+    TerrainBloomPipelines, TerrainShadowView,
 };
 use timing::{FrameQueries, TimestampReadback};
 pub use timing::{PendingSceneTiming, SceneTimes};
@@ -673,6 +673,7 @@ impl SceneRenderer {
                 preview,
                 &mut pass,
                 scene,
+                camera.eye().into(),
                 (lighting.as_ref(), bloom.is_some()),
             );
             if let Some(objects) = &scene.objects {
@@ -739,41 +740,62 @@ impl SceneRenderer {
         Ok(timing)
     }
 
-    /// Blends everything that fades near the camera over the solid scene.
+    /// Blends trees near the camera and fading characters over the solid scene,
+    /// from far to near. Both write depth, so they share one order.
     fn draw_faded(
         &self,
         preview: &PreviewRenderer,
         pass: &mut RenderPass<'_>,
         scene: &SceneBatches<'_>,
+        eye: Vec3,
         (lighting, bloom): (&BindGroup, bool),
     ) {
-        let Some(objects) = &scene.objects else {
-            return;
-        };
-        let mut faded = objects
-            .batches
-            .iter()
-            .filter(|batch| objects.blends(batch))
-            .peekable();
-        if faded.peek().is_none() {
+        let characters = scene.surfaces.iter().filter_map(|batch| {
+            let fade = batch.mesh.fade?;
+            let faded = Faded::Character(batch, fade.opacity);
+            Some((eye.distance(fade.position), faded))
+        });
+        let trees = scene.objects.iter().flat_map(|objects| {
+            objects
+                .batches
+                .iter()
+                .filter(|batch| objects.blends(batch))
+                .map(move |batch| {
+                    let tree = &objects.transforms[batch.instances.start as usize];
+                    let faded = Faded::Tree(objects, batch);
+                    (eye.distance(tree.position()), faded)
+                })
+        });
+        let mut faded: Vec<_> = characters.chain(trees).collect();
+        if faded.is_empty() {
             return;
         }
+        faded.sort_by(|(a, _), (b, _)| b.total_cmp(a));
         pass.set_bind_group(0, &preview.view, &[]);
         pass.set_bind_group(2, lighting, &[]);
-        pass.set_vertex_buffer(1, objects.buffer.buffer.slice(..));
-        objects
-            .buffer
-            .bind_billboards(pass, &self.resources.faded_billboards);
-        for batch in faded {
-            set_opacity(pass, batch.opacity);
-            preview.draw_solid(
-                pass,
-                batch.mesh,
-                None,
-                InstanceDraw::Batched(batch.instances.clone()),
-                bloom,
-                None,
-            );
+        for ((_, faded), mark) in faded.into_iter().zip((1..=0xff).cycle()) {
+            match faded {
+                Faded::Tree(objects, batch) => {
+                    pass.set_vertex_buffer(1, objects.buffer.buffer.slice(..));
+                    objects
+                        .buffer
+                        .bind_billboards(pass, &self.resources.faded_billboards);
+                    set_opacity(pass, batch.opacity);
+                    let instances = InstanceDraw::Batched(batch.instances.clone());
+                    preview.draw_solid(pass, batch.mesh, None, instances, bloom, None);
+                }
+                Faded::Character(batch, opacity) => {
+                    pass.set_vertex_buffer(1, preview.surface_instance(batch.mesh).slice(..));
+                    set_opacity(pass, opacity);
+                    pass.set_stencil_reference(mark);
+                    let FadedCharacter { depth, front, back } = &self.resources.faded_character;
+                    for pipeline in [depth, front, back] {
+                        pass.set_pipeline(pipeline);
+                        let instances = InstanceDraw::Batched(0..1);
+                        preview.draw_solid(pass, batch.mesh, batch.parts, instances, bloom, None);
+                    }
+                }
+            }
         }
     }
 
@@ -902,11 +924,19 @@ fn scene_pass<'a>(
                 load: clear.map_or(LoadOp::Load, |_| LoadOp::Clear(1.0)),
                 store: keep_depth,
             }),
-            stencil_ops: None,
+            stencil_ops: Some(Operations {
+                load: LoadOp::Clear(0),
+                store: StoreOp::Discard,
+            }),
         }),
         timestamp_writes,
         ..Default::default()
     })
+}
+
+enum Faded<'a> {
+    Tree(&'a SceneInstances<'a>, &'a InstanceBatch<'a>),
+    Character(&'a StaticBatch<'a>, f32),
 }
 
 #[derive(Clone, Copy)]
@@ -973,17 +1003,18 @@ fn draw_batches_with_casters(
                 preserve_alpha,
             } => preview.draw_mirrors(pass, mesh, parts, instances, probe, preserve_alpha),
         };
+    // Shadow maps keep what the main pass draws in a pass of its own.
+    let depth_only =
+        matches!(batch_pass, BatchPass::Material(pipelines, _, _) if pipelines.depth_only);
     if let BatchPass::Material(pipelines, _, _) = batch_pass {
         pass.set_pipeline(&pipelines.regular);
     }
     if !scene.surfaces.is_empty() {
         for batch in scene.surfaces {
-            let instance = batch
-                .mesh
-                .room_instance
-                .as_ref()
-                .map_or(&preview.identity, |(_, buffer)| buffer);
-            pass.set_vertex_buffer(1, instance.slice(..));
+            if !depth_only && batch.mesh.fade.is_some() {
+                continue;
+            }
+            pass.set_vertex_buffer(1, preview.surface_instance(batch.mesh).slice(..));
             let mut regular = None;
             let restore = if let BatchPass::Material(pipelines, terrain_bloom, _) = batch_pass {
                 regular = Some(&pipelines.regular);
@@ -1040,8 +1071,6 @@ fn draw_batches_with_casters(
         } else {
             None
         };
-        let depth_only =
-            matches!(batch_pass, BatchPass::Material(pipelines, _, _) if pipelines.depth_only);
         for batch in objects.batches {
             if !SceneInstances::solid(batch.opacity, objects.blends(batch), depth_only) {
                 continue;

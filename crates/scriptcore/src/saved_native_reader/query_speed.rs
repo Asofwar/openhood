@@ -5,6 +5,7 @@
 //! with the reference, which evaluates all records afresh.
 
 use std::{
+    collections::{BTreeMap, BTreeSet},
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
@@ -55,15 +56,43 @@ pub(super) fn assert_rebuilt(cache: &RangeCache, reader: &Reader) {
     assert_eq!(grid, fresh_grid, "range grid");
 }
 
+/// The objects with a range record, in index order.
+pub(crate) fn range_order() -> Vec<u64> {
+    with_reader(|reader| {
+        let cache = reader.query_cache.borrow();
+        let guids = &cache.range.as_ref().expect("range records in use").guids;
+        let live = guids.iter().filter(|&&guid| guid != RangeCache::GONE);
+        live.copied().collect()
+    })
+}
+
 /// Brings the range records up to date and compares answers with the
-/// reference. `partly` tells whether only the changed objects may be built.
-pub(crate) fn assert_range_follows(what: &str, partly: bool) {
+/// reference. `partly` tells whether only the changed objects may be built,
+/// and `changed` which records come, go or differ, by GUID.
+pub(crate) fn assert_range_follows(what: &str, partly: bool, changed: &[u64]) {
+    let records = |cache: &RangeCache| -> BTreeMap<u64, (bool, String)> {
+        let live = cache.spatial.iter();
+        live.map(|(&guid, &at)| {
+            let record = format!("{:?}", cache.records[at]);
+            (guid, (cache.visible[at], record))
+        })
+        .collect()
+    };
     with_reader(|reader| {
         {
             let mut cache = reader.query_cache.borrow_mut();
             let kept = cache.range.take().expect("range records in use");
-            cache.range = kept.refreshed(reader);
-            assert_eq!(cache.range.is_some(), partly, "{what}");
+            let before = records(&kept);
+            let next = kept.refreshed(reader);
+            assert_eq!(next.is_some(), partly, "{what}");
+            let next = next.unwrap_or_else(|| RangeCache::new(reader));
+            let after = records(&next);
+            let known: BTreeSet<_> = before.keys().chain(after.keys()).collect();
+            let differ = known
+                .into_iter()
+                .filter(|&id| before.get(id) != after.get(id));
+            assert_eq!(differ.copied().collect::<Vec<_>>(), changed, "{what}");
+            cache.range = Some(next);
         }
         for centre in [[0.; 3], [1.5, 5., 1.5], [8., 5., 6.], [12., 5., 6.]] {
             for radius in RADII {
@@ -167,6 +196,31 @@ fn rebuild() {
     });
 }
 
+/// Times the full walks `OPENHOOD_QUERY_CACHE=check` adds to each query.
+fn full_walks(sims: &[(u64, [f32; 3])]) {
+    with_reader(|reader| {
+        let started = Instant::now();
+        for &(_, at) in sims {
+            range_candidates_reference(reader, at, 10., &mut QueryCandidates::default());
+        }
+        let range = started.elapsed() / sims.len() as u32;
+        let lots: Vec<_> = reader.lot_ids.iter().copied().collect();
+        let time = |room: i32, walk: fn(&Reader, u64, i32, &mut QueryCandidates)| {
+            let started = Instant::now();
+            for &lot in &lots {
+                walk(reader, lot, room, &mut QueryCandidates::default());
+            }
+            started.elapsed() / lots.len() as u32
+        };
+        println!(
+            "RANGE_SPEED full walk per query: range {range:?}, lot {:?}, lot room 0 {:?}; {} lots",
+            time(-1, lot_roster::lot_candidates_reference),
+            time(0, lot_roster::lot_candidates_reference),
+            lots.len()
+        );
+    });
+}
+
 pub(crate) fn time_range_queries() {
     TIMED.store(true, Ordering::Relaxed);
     with_reader(|reader| reader.pending_adds_started = true);
@@ -186,6 +240,7 @@ pub(crate) fn time_range_queries() {
         lamps.len()
     );
     rebuild();
+    full_walks(&sims);
     after_each("untouched", &sims, |_, _| ());
     after_each("moved sim", &sims, |guid, [x, y, z]| {
         set_object_position(guid, [x + 0.25, y, z]);

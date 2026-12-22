@@ -1278,7 +1278,7 @@ fn object_spec(
 fn proxy_model(vfs: &oh_vfs::Vfs, proxy: &[u8]) -> Result<Option<Tgi>> {
     Ok(objd::parse_vpxy(proxy)?
         .into_iter()
-        .filter(|key| matches!(key.type_id, types::MODL | types::MLOD) && vfs.get(key).is_some())
+        .filter(|key| matches!(key.type_id, types::MODL | types::MLOD) && vfs.find(key).is_some())
         .min_by_key(|key| key.type_id != types::MODL))
 }
 
@@ -1931,7 +1931,17 @@ mod tests {
             walls.len()
         );
         // 70 of them are platform walls.
-        assert_eq!((walls.len(), supported, slab), (1463, 452, 603));
+        assert_eq!((walls.len(), supported, slab), (1463, 430, 603));
+        // Fences of that storey are low walls and do not reach the slab.
+        let fences = walls
+            .iter()
+            .filter(|wall| wall.level == 2)
+            .filter_map(|wall| lot.catalog.wall_heights.get(&wall.id))
+            .filter(|heights| {
+                heights.half_wall.is_some() && heights.top == [0.75 + HALF_WALL_HEIGHT; 2]
+            })
+            .count();
+        assert_eq!(fences, 22);
         assert_eq!(walls.iter().filter(|wall| wall.level == 0).count(), 38);
         assert_eq!(
             lot.catalog
@@ -1940,7 +1950,7 @@ mod tests {
                 .filter(|heights| heights.bottom[0] != heights.bottom[1]
                     || heights.top[0] != heights.top[1])
                 .count(),
-            68
+            62
         );
         assert_eq!(slab_elevation, Some(3.75));
         Ok(())

@@ -506,7 +506,7 @@ fn read<T, E: std::error::Error + 'static>(
     parse: impl FnOnce(&[u8]) -> Result<T, E>,
 ) -> Result<T, MorphProblem> {
     let entry = vfs
-        .get(&key)
+        .find(&key)
         .ok_or(MorphProblem::MissingResource { resource: key })?;
     let error = |reason| MorphProblem::Unreadable {
         resource: key,

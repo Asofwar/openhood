@@ -27,6 +27,8 @@ mod stairs;
 #[cfg(test)]
 mod walk;
 mod world_blockers;
+#[cfg(all(native_stubs, test))]
+pub(crate) use settled::private_key;
 #[cfg(native_stubs)]
 pub(crate) use settled::FirstShape;
 pub(crate) use settled::Settled;
@@ -138,6 +140,9 @@ pub(crate) struct SavedWorldRouting {
     /// registered meanwhile. Kept while the footprint is hidden.
     settled: Tracked<HashMap<u64, Settled>>,
     footings: HashMap<u64, settled::Footing>,
+    /// Sims whose contour the running scripts have set or removed.
+    #[cfg(native_stubs)]
+    scripted: HashSet<u64>,
     /// Removed owners whose footprint is shown, but takes no place where the
     /// object is now: on a carrier or outside every lot.
     waiting: HashSet<u64>,
@@ -438,6 +443,12 @@ impl SavedWorldRouting {
         self.settled.contains_key(&owner)
             || self.misplaced.contains_key(&owner)
             || self.owned_shapes(owner).next().is_some()
+    }
+
+    /// The save holds a shape of the owner on some lot.
+    #[cfg(native_stubs)]
+    pub(crate) fn has_saved_shape(&self, owner: u64) -> bool {
+        self.owned_shapes(owner).next().is_some()
     }
 
     /// The owner's saved object shapes with their lots.
@@ -1071,6 +1082,8 @@ impl SavedWorldRouting {
             settled: Tracked::default(),
             footings,
             removed_owners: Tracked::default(),
+            #[cfg(native_stubs)]
+            scripted: Default::default(),
             waiting: HashSet::new(),
             outlines: Tracked::default(),
             base_outlines: HashMap::new(),

@@ -179,6 +179,15 @@ impl SearchCache {
         Some(level == 0 && view.submerged || level == 1 && view.special)
     }
 
+    /// The level of the lot nearest to a world position, without the floor
+    /// test. The outer `None` means that the lot's view is not read yet.
+    #[cfg(native_stubs)]
+    pub(crate) fn nearest_level(&self, lot: u64, position: [f32; 3]) -> Option<Option<i32>> {
+        let data = self.0.get()?.as_ref()?;
+        let view = data.lots.iter().find(|view| view.id == lot)?;
+        Some(view.nearest_level(view.local(position), false).ok())
+    }
+
     /// Read the lot views of the routing lots once, as the lot queries of a
     /// mounted reader do. The package is requested only while none are read,
     /// and a world without routing lots needs none.
@@ -196,6 +205,15 @@ impl SearchCache {
             let ids = routing.lots.iter().map(|lot| lot.id());
             self.0
                 .get_or_init(|| SavedLots::read_mounted(&package, ids, routing));
+        }
+    }
+
+    /// Puts the ground of every lot under the sea.
+    #[cfg(all(test, native_stubs))]
+    pub(crate) fn submerge(&mut self) {
+        let lots = self.0.get_mut().and_then(Option::as_mut).expect("lots");
+        for view in Arc::get_mut(&mut lots.lots).expect("lots in use") {
+            view.submerged = true;
         }
     }
 
@@ -586,6 +604,19 @@ impl<'a> SavedSearchWorld<'a> {
         self.lots.iter().find(|lot| lot.id == id)
     }
 
+    /// The level by which TS3W compares a body with an area of `lot`: that of
+    /// the highest floor below the point. The body can stand beside the lot,
+    /// where the floors follow the world terrain.
+    #[cfg(native_stubs)]
+    pub(crate) fn body_level(&self, lot: &LotView, at: [f32; 3]) -> Result<i32, Unsupported> {
+        let point = lot.local(at);
+        if lot.contains(point) {
+            return lot.floor_level(point);
+        }
+        let terrain = self.ground_sample([at[0], at[2]], 0, false, false, false)?;
+        lot.floor_level_over_terrain(point, terrain)
+    }
+
     /// First lot in hierarchy order whose closed bounds contain the point.
     pub(crate) fn lot_containing(&self, x: f32, z: f32) -> Result<Option<&LotView>, Unsupported> {
         Ok(self
@@ -599,6 +630,20 @@ impl<'a> SavedSearchWorld<'a> {
             Some(lot) => lot.point_level(position),
             None => Ok(0),
         }
+    }
+
+    /// Level of a point on a smoothed path: the floor below in a pool, else
+    /// the nearest level with a floor, or 0 outside all lots.
+    pub(super) fn level_of_curve(&self, position: [f32; 3]) -> Result<i32, Unsupported> {
+        let Some(lot) = self.lot_containing(position[0], position[2])? else {
+            return Ok(0);
+        };
+        let point = lot.local(position);
+        let level = lot.floor_level(point)?;
+        if lot.in_pool(point, level)? {
+            return Ok(level);
+        }
+        lot.nearest_level(point, true)
     }
 
     /// Use the object's Location level at `+0x18`, treating `INT_MAX` as 0.

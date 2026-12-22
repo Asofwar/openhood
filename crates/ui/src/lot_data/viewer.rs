@@ -548,8 +548,9 @@ pub fn open_lot_with_edits(
 }
 
 /// Threads that compose the textures of one lot, first of its walls and floors
-/// and then of its objects, which is most of the wait for it. All but one yield to
-/// the simulation and the frames. The result does not depend on the number.
+/// and then of its objects, which is most of the wait for it. Of the
+/// threads of all lots only one at a time does not yield to the simulation and the
+/// frames. The result does not depend on the number.
 fn texture_threads() -> usize {
     threads_on(std::thread::available_parallelism().map_or(1, usize::from))
 }
@@ -653,7 +654,8 @@ pub fn open_lot_until(
         let priority = if Some(index) == base_world_index {
             -1
         } else {
-            index as i32
+            // Above the world of the lot, which has 0.
+            index as i32 + 1
         };
         Source::new(path, priority)
     }));
@@ -2750,6 +2752,13 @@ impl OpenLot {
                     .floor(level.id, [x, z])
                     .is_some()
             })
+    }
+
+    /// For tests: gives the courtyard, which no world package has placed, a corner
+    /// in world space. A real lot would leave its place.
+    #[doc(hidden)]
+    pub fn place_in_world(&mut self, origin: [f32; 3]) {
+        self.world_origin = Some(origin);
     }
 
     /// Maps a saved world-space effect into the active lot's rendering coordinates.

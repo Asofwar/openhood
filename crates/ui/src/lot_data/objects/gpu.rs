@@ -7,10 +7,10 @@ use std::{
 use anyhow::{ensure, Result};
 use oh_render::preview::{
     wgpu, CameraView, FullBrightPart, GpuCube, GpuImage, GpuMesh, Instance, InstanceBatch,
-    InstanceBuffer, MirrorMode, PreparedTexture, PreviewRenderer, RenderTarget, SceneInstances,
+    InstanceBuffer, MirrorMode, PreviewRenderer, RenderTarget, SceneInstances,
 };
 
-use super::{clocks::PosedClock, BatchKey, ObjectFrame, TextureFrame};
+use super::{clocks::PosedClock, BatchKey, ObjectFrame, TextureFrame, Upload};
 use crate::viewer_data::ColorLod;
 use oh_render::preview::{Influence, SceneSurface, Skinning, SkinningPipeline, Vertex};
 
@@ -86,7 +86,7 @@ struct FadingTree {
 
 struct CachePlan<'a> {
     meshes: BTreeMap<BatchKey, (&'a ColorLod, Option<&'a PosedClock>)>,
-    images: BTreeMap<TextureFrame, (u64, Option<&'a PreparedTexture>)>,
+    images: BTreeMap<TextureFrame, (u64, Option<Upload<'a>>)>,
     bytes: u64,
 }
 
@@ -414,11 +414,15 @@ impl LotObjectGpu {
         }
         for (key, (bytes, data)) in shared.images {
             if let std::collections::btree_map::Entry::Vacant(entry) = self.images.entry(key) {
-                let data = data.ok_or_else(|| {
+                let (data, levels) = data.ok_or_else(|| {
                     anyhow::anyhow!("evicted texture still needed by the GPU draw plan")
                 })?;
                 main.stats.texture_uploads += 1;
-                entry.insert((renderer.upload_image(device, queue, data), bytes));
+                let image = match levels {
+                    Some(levels) => renderer.upload_image_levels(device, queue, data, levels),
+                    None => renderer.upload_image(device, queue, data),
+                };
+                entry.insert((image, bytes));
             }
         }
         for (key, (lod, clock)) in shared.meshes {
@@ -1015,7 +1019,8 @@ mod tests {
         objects.bind_native_ids(&ids, &Default::default());
         let center = objects.placements[0].position;
         let camera = CameraView::look_at(
-            (center + Vec3::Z * 2.).to_array(),
+            // The clock keeps its movable hands only in the LOD of the nearest 1.6 m.
+            (center + Vec3::Z).to_array(),
             center.to_array(),
             1.,
             [0.01, 30.],

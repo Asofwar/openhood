@@ -167,6 +167,28 @@ impl Geometry {
         }
     }
 
+    /// A register of one contour that counts for `subject` alone (type 11),
+    /// which becomes record 1. It has no references.
+    pub fn private(mut shape: ObjectShape, cost: f32, subject: u64) -> Self {
+        shape.index = 1;
+        Self {
+            records: vec![GeometryRecord {
+                kind: 11,
+                proxy_target: None,
+                owner: Some(shape.owner),
+                data: GeometryData::Shape {
+                    slot: 0,
+                    cost,
+                    has_proxies: false,
+                    subject,
+                    bounds: None,
+                },
+            }],
+            shapes: vec![shape],
+            proxies: vec![Box::default()],
+        }
+    }
+
     /// The direct shapes, for changes that keep their register IDs.
     pub fn shapes_mut(&mut self) -> &mut [ObjectShape] {
         &mut self.shapes

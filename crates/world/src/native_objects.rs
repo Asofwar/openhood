@@ -1537,6 +1537,20 @@ impl NativeObjects {
     }
 }
 
+impl NativeObjects {
+    /// The objects whose handle is at least `first`, in the order of handles.
+    /// A new object always gets a higher handle than all before it.
+    pub fn iter_from(&self, first: u32) -> impl Iterator<Item = (u32, &NativeObjectState)> {
+        let skipped = first.saturating_sub(self.first_handle) as usize;
+        let saved = (self.first_handle..).zip(&self.by_handle).skip(skipped);
+        let dynamic = self.dynamic.range(first..);
+        saved
+            .map(|(handle, entity)| (handle, *entity))
+            .chain(dynamic.map(|(handle, object)| (*handle, object.entity)))
+            .filter_map(|(handle, entity)| Some((handle, self.world.get(entity)?)))
+    }
+}
+
 fn reserve_native_handles(count: u32) -> Result<u32> {
     let mut next = NEXT_HANDLE
         .lock()
@@ -1692,6 +1706,30 @@ mod tests {
         assert!(!world.visible_for_los(18));
         assert!(!world.set_visible_for_los(19, false));
         assert!(!world.visible_for_los(19));
+        Ok(())
+    }
+
+    #[test]
+    fn new_objects_follow_the_last_handle_seen() -> Result<()> {
+        let mut world = NativeObjects::from_saved([object(17, None), object(18, None)])?;
+        let from = |world: &NativeObjects, first| -> Vec<_> {
+            let objects = world.iter_from(first);
+            objects
+                .map(|(handle, object)| (handle, object.guid))
+                .collect()
+        };
+        let guids = |rows: &[(u32, u64)]| rows.iter().map(|row| row.1).collect::<Vec<_>>();
+        let all = from(&world, 0);
+        assert_eq!(guids(&all), [17, 18]);
+        assert_eq!(guids(&from(&world, all[1].0)), [18]);
+        let next = all[1].0 + 1;
+        assert_eq!(from(&world, next), []);
+        let first = world.insert_dynamic(object(19, None))?;
+        let second = world.insert_dynamic(object(20, None))?;
+        assert_eq!(from(&world, next), [(first, 19), (second, 20)]);
+        assert!(world.remove_dynamic(first));
+        assert_eq!(from(&world, next), [(second, 20)]);
+        assert_eq!(from(&world, second + 1), []);
         Ok(())
     }
 
