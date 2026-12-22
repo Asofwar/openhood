@@ -151,10 +151,10 @@ pub(super) struct Viewport {
     pub(super) scene_hidden: bool,
     pub(super) portrait_models: Vec<super::sims::portrait::ModelId>,
     pub(super) heads: super::sims::private::Images,
-    image: Option<(RenderTarget, egui::TextureId)>,
-    camera: Option<LotCamera>,
+    pub(super) image: Option<(RenderTarget, egui::TextureId)>,
+    pub(super) camera: Option<LotCamera>,
     pose: Option<SavedCameraView>,
-    free_camera: bool,
+    pub(super) free_camera: bool,
     manual: Option<ManualCamera>,
     follow: Option<Follow>,
     floors_below_roof: usize,
@@ -206,6 +206,37 @@ impl Viewport {
 
     pub(super) fn interactive(&self) -> bool {
         self.manual.is_some()
+    }
+
+    /// Where the window's own camera is in the world, if it has replaced the
+    /// camera of the scripts.
+    pub(super) fn own_pose(&self) -> Option<SavedCameraView> {
+        Some(self.manual.as_ref()?.last?.pose)
+    }
+
+    /// Shows another lot from the same place. Each lot is drawn in its own
+    /// coordinates, so the window's camera is carried over through the world.
+    /// The floor keys counted the floors of the old lot.
+    pub(super) fn change_lot(&mut self, old: Option<&OpenLot>, new: &OpenLot) -> Result<()> {
+        let camera = self.camera.take().zip(old).filter(|_| self.free_camera);
+        if let Some((camera, old)) = camera {
+            let (eye, target) = old
+                .camera_world_pose(&camera.view([16, 9])?)
+                .context("cannot place the window camera in the saved world")?;
+            let local = |point| {
+                new.particle_position(point, false)
+                    .map(Vec3::from_array)
+                    .context("cannot place the window camera on the next lot")
+            };
+            let mut camera = new.start;
+            camera.aim_at(local(eye)?, local(target)?);
+            self.camera = Some(camera);
+        }
+        self.floors_below_roof = 0;
+        self.keyboard_floors = false;
+        self.game_view = None;
+        self.last_progress = None;
+        Ok(())
     }
 
     pub(super) fn selected_actor(&self) -> Option<u64> {

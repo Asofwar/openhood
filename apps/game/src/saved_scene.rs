@@ -20,9 +20,10 @@ use oh_render::preview::{
 use oh_scriptcore::{
     floor_marks::{VisitFloorMarksV1, VISIT_FLOOR_MARKS_V1},
     lot_focus::{
-        CopyRoofRisesV1, DrawLotRoofV1, GetDarkLotV1, GetLiveViewV1, GetLotFocusV1, LiveViewV1,
-        LotFocusV1, RoofBuffersV1, COPY_ROOF_RISES_SYMBOL_V1, DARK_LOT_SYMBOL_V1,
-        DRAW_LOT_ROOF_SYMBOL_V1, GET_LIVE_VIEW_SYMBOL_V1, GET_LOT_FOCUS_SYMBOL_V1,
+        CopyRoofRisesV1, DrawLotRoofV1, GetDarkLotV1, GetEditedLotV1, GetLiveViewV1, GetLotFocusV1,
+        LiveViewV1, LotFocusV1, RoofBuffersV1, COPY_ROOF_RISES_SYMBOL_V1, DARK_LOT_SYMBOL_V1,
+        DRAW_LOT_ROOF_SYMBOL_V1, GET_EDITED_LOT_SYMBOL_V1, GET_LIVE_VIEW_SYMBOL_V1,
+        GET_LOT_FOCUS_SYMBOL_V1,
     },
     lot_terrain::{CopyLotTerrainV1, COPY_LOT_TERRAIN_SYMBOL_V1},
     lot_weather::{VisitLotWeatherV1, VISIT_LOT_WEATHER_V1},
@@ -72,6 +73,7 @@ mod recording;
 mod screen_effect;
 mod sims;
 pub(super) mod startup_thumbnails;
+mod view_lot;
 mod weather;
 mod window;
 
@@ -136,6 +138,7 @@ struct LiveSceneSources {
     pick: pick::Source,
     focus: GetLotFocusV1,
     live_view: GetLiveViewV1,
+    edited_lot: GetEditedLotV1,
     lot_edits: oh_scriptcore::lot_terrain::VisitLotEditsV1,
     dark_lot: GetDarkLotV1,
     draw_roof: DrawLotRoofV1,
@@ -211,6 +214,9 @@ impl LiveSceneSources {
         // SAFETY: the versioned getter writes one LiveViewV1 synchronously.
         let live_view = *unsafe { library.get::<GetLiveViewV1>(GET_LIVE_VIEW_SYMBOL_V1) }
             .context("find the live wall mode and display level")?;
+        // SAFETY: this versioned export takes nothing and returns one lot GUID.
+        let edited_lot = *unsafe { library.get::<GetEditedLotV1>(GET_EDITED_LOT_SYMBOL_V1) }
+            .context("find the lot that an editing mode holds")?;
         // SAFETY: the versioned exporter synchronously fills one lot grid.
         let terrain = *unsafe { library.get::<CopyLotTerrainV1>(COPY_LOT_TERRAIN_SYMBOL_V1) }
             .context("find the live lot terrain getter")?;
@@ -297,6 +303,7 @@ impl LiveSceneSources {
             pick: pick::Source::load(library)?,
             focus,
             live_view,
+            edited_lot,
             // SAFETY: this versioned export visits borrowed lot resources synchronously.
             lot_edits: *unsafe { library.get(oh_scriptcore::lot_terrain::VISIT_LOT_EDITS_V1) }
                 .context("find the live lot resource visitor")?,
@@ -751,7 +758,7 @@ impl SavedSceneWorker {
         spatial_readiness: LotSpatialReadiness,
     ) -> Result<Self> {
         let selection = SavedLotSelection::open(save).context("select the saved household lot")?;
-        let active_lot = selection.key.instance;
+        let home = selection.key.instance;
         let selections: BTreeMap<_, _> = selection
             .world_lots()?
             .into_iter()
@@ -765,19 +772,19 @@ impl SavedSceneWorker {
                 )
             })
             .collect();
-        Self::start_with_lots(game, live, spatial_readiness, active_lot, selections)
+        Self::start_with_lots(game, live, spatial_readiness, home, selections)
     }
 
     fn start_with_lots(
         game: &Path,
         live: Option<LiveSceneSources>,
         spatial_readiness: LotSpatialReadiness,
-        active_lot: u64,
+        home: u64,
         selections: BTreeMap<u64, SavedLotSelection>,
     ) -> Result<Self> {
         let details = Arc::new(Mutex::new(LotDetails::new(
             selections.keys().copied(),
-            active_lot,
+            home,
         )));
         let worker_details = Arc::clone(&details);
         let game = game.to_path_buf();
@@ -792,12 +799,16 @@ impl SavedSceneWorker {
                 let mut waiting_photos = photo_queue::Waiting::default();
                 let mut kept_lot = photo_queue::Kept::default();
                 let mut classes = LotClasses::default();
+                // The lot of the window. The driver asks for the frames of `home`
+                // all session long and gets those of the lot the camera looks at.
+                let mut shown = home;
+                let mut view = None;
                 for message in incoming {
                     match message {
                         SceneRequest::Window(source, camera, set_display, reply) => {
                             let result = saved_renderer(&mut renderer).and_then(|renderer| {
                                 ensure!(renderer.window.is_none(), "live window already attached");
-                                let window = window::Surface::new(active_lot, set_display);
+                                let window = window::Surface::new(shown, set_display);
                                 let live = LiveWindow::new(renderer, &window, source, Some(camera));
                                 renderer.window = Some(window);
                                 Ok(live)
@@ -813,7 +824,7 @@ impl SavedSceneWorker {
                             let _ = reply.send(result);
                         }
                         SceneRequest::CasTextures(request) => {
-                            request.execute(saved_renderer(&mut renderer), &game, active_lot);
+                            request.execute(saved_renderer(&mut renderer), &game, shown);
                         }
                         SceneRequest::Photo(request, reply) => {
                             if !selections.contains_key(&request.lot) {
@@ -827,7 +838,7 @@ impl SavedSceneWorker {
                             // lot is drawn for its photo with the next frame.
                             let ready = live.is_none()
                                 || photo_queue::cannot_wait(&request)
-                                || (request.lot == active_lot
+                                || (request.lot == shown
                                     && has_photo_subject(&renderer, request.lot, &request.subjects));
                             let (lot, subjects) = (request.lot, request.subjects.clone());
                             if let Some((request, reply)) = waiting_photos.offer(request, reply, ready) {
@@ -842,7 +853,7 @@ impl SavedSceneWorker {
                         SceneRequest::GroupPortrait(request, reply) => {
                             let result = catch_unwind(AssertUnwindSafe(|| {
                                 let renderer = saved_renderer(&mut renderer)?;
-                                let (assets, sims) = gallery.sources(&game, renderer.lots.get_mut(&active_lot)
+                                let (assets, sims) = gallery.sources(&game, renderer.lots.get_mut(&shown)
                                     .map(|(_, lot, sims)| (lot.character_assets(), sims)))?;
                                 let validation = renderer.device.push_error_scope(wgpu::ErrorFilter::Validation);
                                 let pixels = sims.group_portrait(request, assets.vfs(), (&renderer.device, &renderer.queue), &renderer.preview);
@@ -856,7 +867,7 @@ impl SavedSceneWorker {
                         SceneRequest::ExportPortrait(request, reply) => {
                             let result = catch_unwind(AssertUnwindSafe(|| {
                                 let renderer = saved_renderer(&mut renderer)?;
-                                let (assets, sims) = gallery.sources(&game, renderer.lots.get_mut(&active_lot)
+                                let (assets, sims) = gallery.sources(&game, renderer.lots.get_mut(&shown)
                                     .map(|(_, lot, sims)| (lot.character_assets(), sims)))?;
                                 let validation = renderer.device.push_error_scope(wgpu::ErrorFilter::Validation);
                                 let pixels = sims.export_portrait(request.frame, &request.bytes, request.model.as_deref(), assets, (&renderer.device, &renderer.queue), &renderer.preview);
@@ -872,7 +883,7 @@ impl SavedSceneWorker {
                         SceneRequest::Portrait(request, reply) => {
                             let result = catch_unwind(AssertUnwindSafe(|| {
                                 let renderer = saved_renderer(&mut renderer)?;
-                                let (_, lot, sims) = renderer.lots.get_mut(&active_lot)
+                                let (_, lot, sims) = renderer.lots.get_mut(&shown)
                                     .context("missing active portrait lot")?;
                                 let validation = renderer.device.push_error_scope(wgpu::ErrorFilter::Validation);
                                 let pixels = sims.portrait(request, lot, (&renderer.device, &renderer.queue), &renderer.preview);
@@ -884,16 +895,31 @@ impl SavedSceneWorker {
                             let _ = reply.send(result);
                         }
                         SceneRequest::Frame(request) => {
-                            if let Some(Ok(renderer)) = renderer.as_mut().filter(|_| request.lot_id == active_lot) {
+                            let window_frame = request.lot_id == home;
+                            if let Some(Ok(renderer)) = renderer.as_mut().filter(|_| window_frame) {
                                 renderer.advance_loading(&game, &selections, live);
+                                if let Some(sources) = live {
+                                    let view = view.get_or_insert_with(|| view_lot::View::open(&game, &selections, home));
+                                    match view.seen(renderer, sources) {
+                                        Ok(Some(seen)) => shown = view.follow(
+                                            renderer,
+                                            (seen, shown),
+                                            (&worker_details, &kept_lot),
+                                            (&game, &selections, live),
+                                        ),
+                                        Ok(None) => {}
+                                        Err(error) => eprintln!("Could not follow the camera to its lot: {error:#}"),
+                                    }
+                                }
                             }
-                            if let Some(sources) = live.filter(|_| request.lot_id == active_lot) {
+                            let lot_id = if window_frame { shown } else { request.lot_id };
+                            if let Some(sources) = live.filter(|_| window_frame) {
                                 // Before the window's frame, which then leaves its own
                                 // particle view, mosaic and screen coverage as the last.
                                 photo_queue::serve_other_lot(
                                     &mut waiting_photos,
                                     &mut kept_lot,
-                                    active_lot,
+                                    shown,
                                     &mut PhotoLots {
                                         renderer: &mut renderer,
                                         details: &worker_details,
@@ -906,16 +932,16 @@ impl SavedSceneWorker {
                             let mut detail_request = None;
                             let result = (|| {
                                 let selection = selections
-                                    .get(&request.lot_id)
+                                    .get(&lot_id)
                                     .context("requested lot does not match the saved world")?;
                                 let revision = {
                                     let mut details = worker_details.lock().map_err(|_| {
                                         anyhow::anyhow!("saved lot detail lock poisoned")
                                     })?;
                                     let revision = details
-                                        .requested_revision(request.lot_id)
+                                        .requested_revision(lot_id)
                                         .context("saved lot detail is not requested")?;
-                                    detail_request = details.next_frame(request.lot_id);
+                                    detail_request = details.next_frame(lot_id);
                                     revision
                                 };
                                 let frame = draw_lot(
@@ -928,7 +954,7 @@ impl SavedSceneWorker {
                                 worker_details.lock().map_err(|_| {
                                     anyhow::anyhow!("saved lot detail lock poisoned")
                                 })?.publish_nodes(
-                                    DetailRequest { lot: request.lot_id, revision },
+                                    DetailRequest { lot: lot_id, revision },
                                     frame.pending_nodes,
                                 );
                                 Ok(frame)
@@ -941,14 +967,14 @@ impl SavedSceneWorker {
                                     spatial_readiness,
                                 );
                             }
-                            let (drawn, lot_id) = (result.is_ok(), request.lot_id);
+                            let drawn = result.is_ok();
                             let _ = request.reply.send(result);
                             if !drawn {
                                 // No later frame is promised, and a waiting photo blocks detach.
                                 end_photo_waits(&renderer, waiting_photos.abandon(), photo_queue::WaitEnded::Aborted);
-                            } else if live.is_some() && lot_id == active_lot {
-                                let released = waiting_photos.after_frame(active_lot, photo_queue::Models::Unknown, |subjects| {
-                                    has_photo_subject(&renderer, active_lot, subjects)
+                            } else if live.is_some() && window_frame {
+                                let released = waiting_photos.after_frame(shown, photo_queue::Models::Unknown, |subjects| {
+                                    has_photo_subject(&renderer, shown, subjects)
                                 });
                                 for (request, reply) in released.capture {
                                     let _ = reply.send(capture_photo(&mut renderer, &request, live));
@@ -963,7 +989,7 @@ impl SavedSceneWorker {
                                 .and_then(|details| details.requested_revision(request.lot));
                             if current == Some(request.revision) {
                                 let selection = &selections[&request.lot];
-                                let result = if request.lot == active_lot {
+                                let result = if request.lot == shown {
                                     draw_lot(&mut renderer, &game, selection, live, None).map(Some)
                                 } else {
                                     saved_renderer(&mut renderer).and_then(|renderer| {
@@ -1004,7 +1030,7 @@ impl SavedSceneWorker {
                             drop(guard);
                             let selection = &selections[&request.lot];
                             let scan = live.map(|sources| (sources, None));
-                            let result = if request.lot == active_lot {
+                            let result = if request.lot == shown {
                                 draw_lot(&mut renderer, &game, selection, live, scan).map(Some)
                             } else {
                                 saved_renderer(&mut renderer).and_then(|renderer| {
@@ -1027,7 +1053,10 @@ impl SavedSceneWorker {
                             }
                         }
                         SceneRequest::Evict(lot) => {
-                            if let Some(Ok(renderer)) = renderer.as_mut().filter(|_| !kept_lot.holds(lot)) {
+                            // The camera may have asked for the lot since.
+                            let unused = !kept_lot.holds(lot)
+                                && worker_details.lock().is_ok_and(|details| details.requested_revision(lot).is_none());
+                            if let Some(Ok(renderer)) = renderer.as_mut().filter(|_| unused) {
                                 renderer.close_lot(lot);
                             }
                         }
