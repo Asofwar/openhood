@@ -9,10 +9,7 @@ use oh_formats::{
 };
 use oh_world::native_objects::NativeObjectState;
 
-use crate::{
-    route_search::world_lot::{LotPoint, LotView},
-    saved_native_reader::world_facing_rotation,
-};
+use crate::{route_search::world_lot::LotView, saved_native_reader::world_facing_rotation};
 
 pub(super) fn read(package: &Package) -> HashMap<(u64, u64), ModularStairPlacement> {
     let mut stairs = HashMap::new();
@@ -152,10 +149,7 @@ pub(super) fn settle(package: &Package, objects: &mut [NativeObjectState]) -> us
         let Some(view) = view.as_ref() else {
             continue;
         };
-        let floor = |x, z, level| {
-            view.routing_floor(LotPoint { x, y: 0., z }, level, true)
-                .ok()
-        };
+        let floor = |x, z, level| view.stair_floor([x, z], level).ok();
         let to_world = |[x, y, z]: [f32; 3]| {
             let [x, z] = view.world_xz([x, z]);
             [x, y, z]

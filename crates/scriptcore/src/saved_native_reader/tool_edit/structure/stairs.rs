@@ -4,7 +4,8 @@ use super::super::{history, Gesture};
 use super::{bytes, ensure, lot, types, Context, Reader, Result, Tgi, Workspace, READERS};
 use crate::{
     catalog_products::lists, design::swap, object_factory, resources::read_installed_resource,
-    saved_native_reader::add_object_to_managers, saved_world_routing::SavedWorldRouting,
+    route_search::world_lot::on_lot, saved_native_reader::add_object_to_managers,
+    saved_world_routing::SavedWorldRouting,
 };
 use oh_formats::{
     lot::{
@@ -251,10 +252,11 @@ impl Workspace {
     fn stair_pose(&self, path: &Flight) -> Result<([f32; 3], [f32; 3])> {
         let lanes = SavedWorldRouting::stair_lanes(path).context("invalid stair width")?;
         let start = lanes.first().context("stair without lanes")?.start;
-        let [x, z] =
-            std::array::from_fn(|axis| [start.x, start.z][axis].clamp(0., self.size[axis] as f32));
         let height = lot::floors::HeightGrid::parse(&self.heights)?
-            .height([x, z], self.layer(start.level)?)
+            .height(
+                on_lot([start.x, start.z], self.size),
+                self.layer(start.level)?,
+            )
             .context("point outside elevation grid")? as f32;
         SavedWorldRouting::stair_pose(path, height, |at| self.plot.local_to_world(at))
             .context("invalid stair direction")

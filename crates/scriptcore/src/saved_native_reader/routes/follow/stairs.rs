@@ -120,6 +120,19 @@ fn unanimated(reader: &mut Reader, id: u64, spec: [u32; 4], direction: i32) {
     refuse(reader, id, &stage);
 }
 
+/// `OPENHOOD_ROUTE_TRACE` shows how a pass began and ended. An ordinary route
+/// has no step while a Sim is on the stairs.
+fn trace(reader: &Reader, id: u64, state: std::fmt::Arguments<'_>, at: &NativeTransform) {
+    if reader.routes.trace.is_some() {
+        let _ = writeln!(
+            std::io::stderr(),
+            "ROUTE_STAIRS follower={id:016X} {state} position={:?} rotation={:?}",
+            at.position,
+            at.rotation
+        );
+    }
+}
+
 /// Start the pass, or put the Sim at the far end when nobody can see it.
 /// The code is the script's `StairTraversalResult`.
 fn start(
@@ -165,9 +178,18 @@ fn start(
     }
     let Some(motion) = motion.flatten() else {
         // The original also takes the script's rotation as it is here.
-        return Ok((2, placement::apply(reader, id, to.position, to.rotation)?));
+        let lost = placement::apply(reader, id, to.position, to.rotation)?;
+        trace(reader, id, format_args!("state=skipped"), &to);
+        return Ok((2, lost));
     };
     let lost = placement::apply(reader, id, from.position, from.rotation)?;
+    let direction = portal.direction;
+    trace(
+        reader,
+        id,
+        format_args!("state=started direction={direction}"),
+        &from,
+    );
     reader.routes.run_id = reader.routes.run_id.wrapping_add(1);
     let run = reader.routes.run_id;
     route_animation::set_body(reader, id, false);
@@ -328,6 +350,7 @@ pub(super) fn advance(seconds: f32) -> bool {
                     let start = before.start;
                     lost |= placement::apply(reader, id, start.position, start.rotation)
                         .unwrap_or(false);
+                    trace(reader, id, format_args!("state=failed"), &start);
                     release(reader, id, before.run);
                     finished.push((before.portal.owner, id, false));
                     continue;
@@ -337,6 +360,8 @@ pub(super) fn advance(seconds: f32) -> bool {
             release(reader, id, actor.run);
             let success =
                 !actor.motion.returning() || actor.portal.slots[0] == actor.portal.slots[1];
+            let state = format_args!("state=ended success={success}");
+            trace(reader, id, state, &actor.from);
             finished.push((actor.portal.owner, id, success));
         }
     }
