@@ -59,7 +59,7 @@ rtk proxy $mono $mcs -sdk:4.5 -langversion:5 -warnaserror -platform:x86 -target:
 if ($LASTEXITCODE -ne 0) { throw 'oh-vp6 build failed' }
 
 Copy-Item -LiteralPath $cecil -Destination (Join-Path $shimOut 'Mono.Cecil.dll')
-foreach ($fixture in @('Tests.cs', 'PInvokeManifest.Tests.cs', 'PInvokeRedirect.Tests.cs', 'PlacementValidator.Tests.cs', 'BootTrace.Tests.cs', 'UiEventBridge.Tests.cs', 'PhotoBridge.Tests.cs', 'SacsEventBridge.Tests.cs', 'AnimationPlaybackBridge.Tests.cs', 'CasModelBridge.Tests.cs', 'SavedProfileClock.Tests.cs', 'LiveWeather.Tests.cs', 'TaskPassBudget.Tests.cs', 'LiveState.Tests.cs', 'HostCulture.Tests.cs', 'EnumSimpleHash.Tests.cs', 'MintLayout.Tests.cs', 'SavedTaskStack.Tests.cs', 'TaskFrameCapture.Tests.cs', 'RouteLockBridge.Tests.cs', 'MethodReplacement.Tests.cs', 'Replacements.Tests.cs')) {
+foreach ($fixture in @('Tests.cs', 'PInvokeManifest.Tests.cs', 'PInvokeRedirect.Tests.cs', 'PlacementValidator.Tests.cs', 'BootTrace.Tests.cs', 'UiEventBridge.Tests.cs', 'WorldEventBridge.Tests.cs', 'PhotoBridge.Tests.cs', 'SacsEventBridge.Tests.cs', 'AnimationPlaybackBridge.Tests.cs', 'CasModelBridge.Tests.cs', 'SavedProfileClock.Tests.cs', 'LiveWeather.Tests.cs', 'TaskPassBudget.Tests.cs', 'LiveState.Tests.cs', 'HostCulture.Tests.cs', 'EnumSimpleHash.Tests.cs', 'MintLayout.Tests.cs', 'SavedTaskStack.Tests.cs', 'TaskFrameCapture.Tests.cs', 'RouteLockBridge.Tests.cs', 'MethodReplacement.Tests.cs', 'Replacements.Tests.cs')) {
     $testSource = (Resolve-Path -LiteralPath (Join-Path 'compat\oh-compat' $fixture)).Path
     rtk proxy $mono $mcs -sdk:4.5 -langversion:5 -warnaserror "-r:$cecil" "-r:$shim" "-out:$test" $testSource
     if ($LASTEXITCODE -ne 0) { throw "oh-compat test compilation failed for $fixture" }

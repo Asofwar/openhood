@@ -14,11 +14,54 @@ pub extern "system" fn oh_world_lot_event_enable_v1(callback: Option<LotEvent>) 
     i32::from(callback.is_some_and(|f| LOT_EVENT.set(f).is_ok()))
 }
 
+#[cfg(test)]
+thread_local! {
+    static LOT_EVENTS: std::cell::RefCell<Vec<(u32, u64, i32)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Lot events that this thread sent since the last call.
+#[cfg(test)]
+pub(crate) fn take_lot_events() -> Vec<(u32, u64, i32)> {
+    LOT_EVENTS.take()
+}
+
 /// Deliver lifecycle notifications only after releasing the reader and the
 /// package lock. An event handler may inspect the lot or edit it immediately.
 pub(crate) fn lot_event(event: u32, id: u64, value: i32) {
+    #[cfg(test)]
+    LOT_EVENTS.with_borrow_mut(|sent| sent.push((event, id, value)));
     if let Some(callback) = LOT_EVENT.get() {
         callback(event, id, value);
+    }
+}
+
+type EffectFinished = extern "system" fn(u64);
+static EFFECT_FINISHED: OnceLock<EffectFinished> = OnceLock::new();
+
+#[no_mangle]
+pub extern "system" fn oh_swarm_finished_enable_v1(callback: Option<EffectFinished>) -> i32 {
+    i32::from(callback.is_some_and(|f| EFFECT_FINISHED.set(f).is_ok()))
+}
+
+#[cfg(all(test, native_stubs))]
+thread_local! {
+    static EFFECT_ENDS: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Effects whose end this thread reported since the last call.
+#[cfg(all(test, native_stubs))]
+pub(crate) fn take_effect_ends() -> Vec<u64> {
+    EFFECT_ENDS.take()
+}
+
+/// `VisualEffect.OnEffectFinished`. Its handlers start and stop effects, so
+/// no reader or world lock may be held here.
+#[cfg_attr(not(native_stubs), allow(dead_code))]
+pub(crate) fn effect_finished(effect: u64) {
+    #[cfg(all(test, native_stubs))]
+    EFFECT_ENDS.with_borrow_mut(|sent| sent.push(effect));
+    if let Some(callback) = EFFECT_FINISHED.get() {
+        callback(effect);
     }
 }
 
@@ -57,6 +100,13 @@ pub(crate) fn method(id: u32, ty: *const u16, name: *const u16) {
 pub(crate) fn camera_method(id: u32, ty: *const u16, name: *const u16) {
     if let Some((register, _)) = HANDLERS.get().filter(|_| id < 5) {
         register(2, id, ty as usize, name as usize);
+    }
+}
+
+/// Swarm knows one event, the end of an effect.
+pub(crate) fn effect_method(id: u32, ty: *const u16, name: *const u16) {
+    if let Some((register, _)) = HANDLERS.get().filter(|_| id == 0) {
+        register(3, id, ty as usize, name as usize);
     }
 }
 

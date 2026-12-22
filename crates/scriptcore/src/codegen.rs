@@ -3427,7 +3427,7 @@ fn native_forwarder(
                 "crate::saved_native_reader::swarm::set_frame(_arg0,crate::native::read_vector3(_arg1.0),crate::native::read_vector3(_arg2.0),crate::native::read_vector3(_arg3.0));",
             ),
             ("ScriptCore.VisualEffect", "Swarm_RegisterCallbackMethod") => (
-                Void, &[Scalar("u32"),AbiKind::WideString,AbiKind::WideString], "crate::saved_native_reader::swarm::register(_arg0,unsafe {crate::wide_path(_arg1)}.map(|s|s.to_string_lossy().into_owned()),unsafe {crate::wide_path(_arg2)}.map(|s|s.to_string_lossy().into_owned()));",
+                Void, &[Scalar("u32"),AbiKind::WideString,AbiKind::WideString], "crate::script_events::effect_method(_arg0, _arg1, _arg2);",
             ),
             ("ScriptCore.VisualEffect", "Swarm_StartVisualEffect") => (
                 Scalar("i8"), &[Scalar("u64"),Scalar("i32"),Scalar("i32")], "crate::saved_native_reader::swarm::transition(_arg0, oh_world::native_objects::effect::EffectCommand::Start{transition:_arg1,notify:_arg2 as u8 != 0})",

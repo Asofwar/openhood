@@ -3996,6 +3996,7 @@ pub(crate) fn process_sound_completions() {
     let mut target_lost = false;
     let mut zoom_event = None;
     let mut flight_completed = None;
+    let mut finished_effects = Vec::new();
     if let Ok(mut readers) = READERS.lock() {
         if let Some(reader) = readers.active.as_mut() {
             advance_sound_clock(reader);
@@ -4015,9 +4016,15 @@ pub(crate) fn process_sound_completions() {
                 let lot = manager_for_position(global, lots, routing, 0, position)?;
                 Some(if lot == global { 0 } else { lot })
             };
+            let clocks = swarm::FrameSeconds {
+                game: crate::game_time::take_particle_seconds().unwrap_or(seconds),
+                real: seconds,
+            };
             reader
                 .particle_scene
-                .advance(seconds, &reader.world, &mut reader.sounds, &lot_at);
+                .advance(clocks, &reader.world, &mut reader.sounds, &lot_at);
+            finished_effects = reader.particle_scene.take_finished();
+            swarm::refuse_stalled(reader);
             ambience::update(reader, seconds);
             reader.scene_clock = now;
             report_unmanaged(reader);
@@ -4033,6 +4040,9 @@ pub(crate) fn process_sound_completions() {
     }
     if target_lost {
         camera::disable_object_follow();
+    }
+    for effect in finished_effects {
+        crate::script_events::effect_finished(effect);
     }
     // The scripts' finished callbacks run on the host thread, outside the
     // reader lock: a callback may start the next sound.
