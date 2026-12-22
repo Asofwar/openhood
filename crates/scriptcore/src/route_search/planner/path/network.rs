@@ -6,7 +6,7 @@ use super::super::{
     world_grid::{Shore, WorldGrid},
 };
 use super::{
-    links::{kind, squared, vertex, Travel, UNREACHABLE},
+    links::{kind, squared, vertex, Answers, Travel, UNREACHABLE},
     PathWorld, Unsupported, Waypoint,
 };
 
@@ -51,6 +51,13 @@ fn index(world: &impl PathWorld, key: Waypoint) -> Result<usize, Unsupported> {
 impl Travel {
     /// A small disk is a first attempt only. A failed search starts fresh.
     pub(super) fn search(&mut self, world: &impl PathWorld) -> Result<Walk, Unsupported> {
+        self.answers = Answers::for_search(world.graph()?.nodes.len());
+        let walk = self.search_twice(world);
+        self.answers = Answers::default();
+        walk
+    }
+
+    fn search_twice(&mut self, world: &impl PathWorld) -> Result<Walk, Unsupported> {
         self.circle = self.limit(world)?;
         let first = self.walk(world)?;
         if !first.path.is_empty() || self.circle.is_none() {
@@ -128,6 +135,7 @@ impl Travel {
         }];
         let mut open = Heap::default();
         let mut closed = vec![false; world.graph()?.nodes.len() + 256];
+        let mut estimates = vec![None; closed.len()];
         open.push((0, best));
         while let Some(current) = open.next() {
             let node = visits[current as usize];
@@ -144,14 +152,18 @@ impl Travel {
             *mark = true;
             let parent = node.parent.map(|i| visits[i as usize].key);
             self.neighbors(world, node.key, |next, kind| {
-                if closed[index(world, next)?] {
+                let at = index(world, next)?;
+                if closed[at] {
                     return Ok(());
                 }
                 let step = self.step(world, node.key, next, kind, parent)?;
                 if step.is_nan() || step >= UNREACHABLE {
                     return Ok(());
                 }
-                let estimate = self.estimate(world, next)?;
+                let estimate = match estimates[at] {
+                    Some(estimate) => estimate,
+                    None => *estimates[at].insert(self.estimate(world, next)?),
+                };
                 let cost = node.cost + step;
                 let number = u32::try_from(visits.len()).map_err(|_| Unsupported)?;
                 visits.push(Visit {
