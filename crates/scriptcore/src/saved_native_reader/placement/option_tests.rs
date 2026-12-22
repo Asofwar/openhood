@@ -1175,6 +1175,77 @@ fn a_laptop_on_a_counter_leaves_queries_and_searches_answered() {
     });
 }
 
+/// The matrix of the routing data can put a point just outside a lot onto its
+/// edge. The original goes by the lot's own frame, so the point is on no lot
+/// and both calls have an answer.
+#[test]
+fn an_object_just_outside_the_edge_of_a_lot_stands_on_no_lot() {
+    use crate::saved_native_reader::{component_queries::tomb_room, object_height_above_floor};
+    let mut water = words(&[1, 7, 5]);
+    water.extend(words(&[0; 35]));
+    let water = (oh_formats::lot::floors::terrain_grid_key(LOT), water);
+    // The matrix of the fixture has its origin at zero.
+    for (x, height, room) in [(0., 0., -1), (0.001, 1., 0)] {
+        let scene = Scene {
+            sim: [x, 6., 1.],
+            replaced: vec![water.clone()],
+            ..Scene::default()
+        };
+        with_lot_scene([1e-4, 5., 0., 0.], false, &scene, |_| {
+            let answer = (object_height_above_floor(7), tomb_room(7));
+            assert_eq!(answer, (height, room), "{x}");
+            let readers = READERS.lock().unwrap();
+            let refused = &readers.active.as_ref().unwrap().unimplemented;
+            assert_eq!(refused.len(), 0, "{x} {refused:?}");
+        });
+    }
+}
+
+/// A Sim takes a book from a shelf and puts it back: once let go, the book
+/// stands on the lot, though the global manager still holds it.
+#[test]
+#[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+fn a_book_let_go_by_a_sim_is_an_object_of_the_lot() {
+    use crate::saved_native_reader::{
+        detach_from_parent, lot_roster, object_location, object_manager_id, set_object_position,
+        slot_links, QueryKind,
+    };
+    use oh_world::native_objects::NativeTransform;
+    const BOOK: u64 = 0x880F_00E0_9462_A990;
+    const HOME: u64 = 0xAE66_0050_4969_0AF0;
+    /// The bone of the right hand of the slot table.
+    const HAND: u32 = 0x9AAF_EDC7;
+    let on_lot = |room| {
+        let found = lot_roster::lot_query_candidates(HOME, room, QueryKind::Collect).unwrap();
+        assert_eq!(found.uncertain, [0; 0], "{room}");
+        found.confirmed.contains(&BOOK)
+    };
+    with_p01(|_| {
+        let global = object_manager_id(BOOK);
+        set_object_position(ACTIVE_SIM, [969.278, 11.722_595, 1692.3269]);
+        assert!(!on_lot(-1));
+        let still = NativeTransform {
+            position: [0.; 3],
+            rotation: [0., 0., 0., 1.],
+            parent: None,
+        };
+        {
+            let mut readers = READERS.lock().unwrap();
+            let reader = readers.active.as_mut().unwrap();
+            let code = slot_links::attach_to_joint(reader, BOOK, ACTIVE_SIM, HAND, still, false);
+            assert_eq!(code.unwrap(), 0);
+        }
+        assert!(on_lot(-1));
+        let held = object_location(BOOK);
+        assert_eq!(detach_from_parent(BOOK), 1);
+        assert_eq!(object_location(BOOK), held);
+        assert_eq!(held.unwrap().0, HOME);
+        assert_eq!(object_manager_id(BOOK), global);
+        // The global manager compares only whether the room is the asked one.
+        assert_eq!([-1, 0, 1, 26].map(on_lot), [true, true, false, false]);
+    });
+}
+
 /// Gives a created object the body of a shown Sim.
 fn as_sim(object: u64, shape: crate::saved_native_reader::SavedSpatialShape) -> u64 {
     let mut readers = READERS.lock().unwrap();
