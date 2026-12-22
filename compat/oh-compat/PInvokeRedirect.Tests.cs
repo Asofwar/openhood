@@ -476,8 +476,6 @@ internal static class PInvokeRedirectTests
             "late cleanup cannot release a later result");
         CheckDamagedXml(marshaler, bridge, parse);
 
-        IntPtr rejected = ParseXml(parse, Encoding.UTF8.GetBytes("<!DOCTYPE root [<!ENTITY x 'value'>]><root>&x;</root>"));
-        Require(rejected == IntPtr.Zero, "DTD resource is rejected");
     }
 
     /// A document of a mod is read up to its first error, and an end tag closes
@@ -493,6 +491,15 @@ internal static class PInvokeRedirectTests
             new[] { "<a/></a><b/>", "<a />" },
             new[] { "<a/><b/>", "<a />" },
             new[] { "<a><b/></a", "<a><b /></a>" },
+            // A document type is read over and defines nothing; a reference
+            // to an entity of it is an unknown one.
+            new[] { "<?xml version='1.0'?>\n<!DOCTYPE a>\n<a><b/></a>", "<a><b /></a>" },
+            new[] { "<!DOCTYPE a SYSTEM 'file:///c:/none.dtd'><a>1<b/></a>", "<a>1<b /></a>" },
+            new[] { "<!DOCTYPE a [<!ELEMENT a (#PCDATA)> <!ENTITY x \"]>\">]><a><b/>&x;<c/></a>", "<a><b /></a>" },
+            new[] { "<!DOCTYPE a [<!ENTITY x SYSTEM 'c:/windows/win.ini'>]><a>&x;</a>", "<a />" },
+            new[] { "<!DOCTYPE><a/>", "" },
+            new[] { "<!doctype a><a/>", "" },
+            new[] { "<!DOCTYPE a [<!ENTITY x", "" },
             new[] { "not a document", "" }
         })
         {
@@ -501,6 +508,12 @@ internal static class PInvokeRedirectTests
             Require(document != null && document.OuterXml == sample[1],
                 "damaged XML " + sample[0] + " gives " + (document == null ? "no document" : document.OuterXml));
         }
+        var levels = new StringBuilder();
+        while (levels.Length < 2000000)
+            levels.Append("<a>");
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        Require(ParseXml(parse, Encoding.UTF8.GetBytes(levels.ToString())) != IntPtr.Zero
+            && watch.Elapsed.TotalSeconds < 10, "a file of start tags ends the reading, not the session");
         Require(ParseXml(parse, new byte[2048001]) == IntPtr.Zero, "a longer resource has no document");
         bridge.GetMethod("CheckFailures", BindingFlags.Static | BindingFlags.NonPublic).Invoke(null, null);
     }
@@ -1202,7 +1215,7 @@ internal static class PInvokeRedirectTests
         GCHandle pin = GCHandle.Alloc(bytes, GCHandleType.Pinned);
         try
         {
-            return (IntPtr)parse.Invoke(null, new object[] { pin.AddrOfPinnedObject(), new UIntPtr((uint)bytes.Length) });
+            return (IntPtr)parse.Invoke(null, new object[] { pin.AddrOfPinnedObject(), new UIntPtr((uint)bytes.Length), IntPtr.Zero });
         }
         finally
         {

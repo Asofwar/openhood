@@ -15,7 +15,7 @@ namespace OpenHood.Compat
         private static Exception firstFailure;
 
         [UnmanagedFunctionPointer(CallingConvention.Winapi)]
-        private delegate IntPtr XmlParser(IntPtr data, UIntPtr length);
+        private delegate IntPtr XmlParser(IntPtr data, UIntPtr length, IntPtr source);
 
         [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_xml_enable", ExactSpelling = true)]
         private static extern int EnableNative(IntPtr callback);
@@ -33,7 +33,7 @@ namespace OpenHood.Compat
                 throw new InvalidOperationException("Unable to parse an installed XML resource: " + error.GetType().FullName);
         }
 
-        private static IntPtr Parse(IntPtr data, UIntPtr length)
+        private static IntPtr Parse(IntPtr data, UIntPtr length, IntPtr source)
         {
             try
             {
@@ -58,16 +58,15 @@ namespace OpenHood.Compat
                 }
                 catch (XmlException error)
                 {
+                    // The settings refuse every document type, also a correct one.
                     string text;
                     using (var reader = new StreamReader(new MemoryStream(bytes, false), Encoding.UTF8, true))
                         text = reader.ReadToEnd();
-                    // What the original makes of a document type is not known.
-                    if (text.Contains("<!DOCTYPE"))
-                        throw;
-                    document = new DamagedXml(text).Read();
-                    XmlElement root = document.DocumentElement;
-                    Console.Error.WriteLine("XML_DAMAGED root=" + (root == null ? "none" : root.Name)
-                        + " error=" + error.Message);
+                    var partial = new DamagedXml(text);
+                    document = partial.Read();
+                    if (partial.Stopped)
+                        Console.Error.WriteLine("XML_DAMAGED key=" + Marshal.PtrToStringUni(source)
+                            + " error=" + error.Message.Substring(0, Math.Min(error.Message.Length, 200)));
                 }
                 return OpaqueReferenceMarshaler.TransferResult(document);
             }
@@ -82,13 +81,22 @@ namespace OpenHood.Compat
     /// <summary>
     /// Reads a document that is not well-formed as the original does: up to the
     /// first error, with the elements met before it. An end tag closes the
-    /// current element without a look at its name.
+    /// current element without a look at its name. A document type is read over:
+    /// it opens no file and defines no entity.
     /// </summary>
     internal sealed class DamagedXml
     {
         private readonly string text;
         private readonly XmlDocument document = new XmlDocument { XmlResolver = null };
         private int position;
+        private int depth;
+
+        /// Adding a node walks all elements around it, so that a file of
+        /// nothing but start tags would hold the session for hours.
+        private const int MaxDepth = 256;
+
+        /// Whether the reading ended before the end of the document.
+        internal bool Stopped { get; private set; }
 
         internal DamagedXml(string text)
         {
@@ -97,11 +105,13 @@ namespace OpenHood.Compat
 
         internal XmlDocument Read()
         {
+            XmlNode parent = document;
+            Stopped = true;
             try
             {
-                XmlNode parent = document;
                 while (parent != null && position < text.Length)
                     parent = Step(parent);
+                Stopped = parent != document;
             }
             catch (XmlException)
             {
@@ -131,8 +141,11 @@ namespace OpenHood.Compat
             if (Skip("</"))
             {
                 bool closed = Name() != null && Space() && Skip(">");
+                depth--;
                 return closed && parent != document ? parent.ParentNode : null;
             }
+            if (Skip("<!"))
+                return Declaration(false) ? parent : null;
             position++;
             return Element(parent);
         }
@@ -163,7 +176,55 @@ namespace OpenHood.Compat
                 element.SetAttribute(attribute, value);
             }
             parent.AppendChild(element);
-            return element;
+            return ++depth > MaxDepth ? null : element;
+        }
+
+        /// What follows "<!": words and quoted texts up to the end sign.
+        private bool Declaration(bool nested)
+        {
+            string kind = Name();
+            bool type = kind == "DOCTYPE" && !nested;
+            if (!type && kind != "ENTITY" && kind != "ELEMENT" && kind != "ATTLIST" && kind != "NOTATION")
+                return false;
+            bool empty = true;
+            while (Space() && position < text.Length)
+            {
+                if (Skip(">"))
+                    return !type || !empty;
+                if (type && Skip("["))
+                {
+                    if (!InternalSubset())
+                        return false;
+                    continue;
+                }
+                string quote = text.Substring(position, 1);
+                if (quote == "'" || quote == "\"")
+                {
+                    position++;
+                    if (Until(quote) == null)
+                        return false;
+                    position++;
+                }
+                else
+                {
+                    while (position < text.Length && " \t\r\n>".IndexOf(text[position]) < 0)
+                        position++;
+                }
+                empty = false;
+            }
+            return false;
+        }
+
+        private bool InternalSubset()
+        {
+            while (position < text.Length && !Skip("]"))
+            {
+                if (!Skip("<!"))
+                    position++;
+                else if (!Declaration(true))
+                    return false;
+            }
+            return position < text.Length;
         }
 
         private XmlNode AddText(XmlNode parent, string value)

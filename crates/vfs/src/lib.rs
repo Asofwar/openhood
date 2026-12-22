@@ -5,11 +5,11 @@
 use std::{
     borrow::Cow,
     cmp::Reverse,
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs,
     hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
-    sync::OnceLock,
+    sync::{Mutex, OnceLock},
     time::SystemTime,
 };
 
@@ -35,6 +35,9 @@ pub struct Source {
 
 /// The label of the store content. The game mounts it as one database.
 const STORE: &str = "DCCache";
+
+/// The label of the packages in the mod folder.
+const MODS: &str = "Mods";
 
 impl Source {
     /// Creates a source. Higher priorities override lower priorities; among
@@ -212,7 +215,9 @@ impl Vfs {
     }
 
     fn open(sources: &[Source], path: Option<&Path>, refresh: bool) -> Result<Self> {
-        let files = collect_files(sources)?;
+        // The index is that of the packages that open now, so that a mod held
+        // by another program costs neither its keys nor the stored index.
+        let files = open_optional(collect_files(sources)?)?;
         let manifest = cache::manifest(&files);
         if let Some(path) = path.filter(|_| !refresh) {
             if let Ok((rows, overrides)) = cache::load(path, &manifest, files.len()) {
@@ -226,12 +231,8 @@ impl Vfs {
                 });
             }
         }
-        let packages = files.len();
-        let (files, rows, overrides) = build_index(files)?;
-        // The manifest names every file, so that an index without some of
-        // them is not stored: the next mount tries them again.
-        let complete = files.len() == packages;
-        if let Some(path) = path.filter(|_| complete) {
+        let (rows, overrides) = build_index(&files)?;
+        if let Some(path) = path {
             cache::save(path, &manifest, &rows, overrides)
                 .with_context(|| format!("cannot save VFS cache {}", path.display()))?;
         }
@@ -352,7 +353,10 @@ impl Vfs {
                 let archive = if let Some(known) = file.package.get() {
                     known
                 } else {
-                    opened = file.open()?;
+                    let Some(package) = kept(file.optional, &file.path, file.open())? else {
+                        continue;
+                    };
+                    opened = package;
                     &opened
                 };
                 for (entry, node) in archive.entries().iter().enumerate() {
@@ -545,7 +549,10 @@ fn collect_files(sources: &[Source]) -> Result<Vec<File>> {
         let path = source
             .path
             .canonicalize()
-            .with_context(|| format!("cannot resolve {}", source.path.display()))?;
+            .with_context(|| format!("cannot resolve {}", source.path.display()));
+        let Some(path) = kept(source.optional, &source.path, path)? else {
+            continue;
+        };
         if path.is_dir() {
             for path in find_packages(&path)? {
                 assign(&mut owners, path, source.priority, source_id);
@@ -565,12 +572,16 @@ fn collect_files(sources: &[Source]) -> Result<Vec<File>> {
 
     let mut files = Vec::with_capacity(ordered.len());
     for (path, (priority, Reverse(source_id))) in ordered {
+        let source = &sources[source_id];
+        let Some(stamp) = kept(source.optional, &path, Stamp::read(&path))? else {
+            continue;
+        };
         files.push(File {
-            stamp: Stamp::read(&path)?,
+            stamp,
             path,
-            label: sources[source_id].label.clone(),
+            label: source.label.clone(),
             priority,
-            optional: sources[source_id].optional,
+            optional: source.optional,
             package: OnceLock::new(),
         });
     }
@@ -597,30 +608,99 @@ fn mount_order(path: &Path) -> Vec<String> {
 }
 
 fn find_packages(path: &Path) -> Result<Vec<PathBuf>> {
-    let mut paths = Vec::new();
-    for item in WalkDir::new(path).follow_root_links(false) {
-        let item = item?;
-        if item.file_type().is_file()
-            && item.path().extension().is_some_and(|ext| {
-                ["package", "world", "dbc"]
-                    .iter()
-                    .any(|wanted| ext.eq_ignore_ascii_case(wanted))
-            })
-        {
-            paths.push(item.into_path());
-        }
-    }
-    Ok(paths)
+    Ok(walk_packages(path).collect::<Result<_, _>>()?)
 }
 
-/// Indexes the files and returns those that belong to the index. A package of
-/// the player that cannot be opened is named in the log and left out.
-fn build_index(files: Vec<File>) -> Result<(Vec<File>, Vec<ResourceRef>, usize)> {
+/// The packages under a folder of the player, without the folders that
+/// cannot be read.
+fn find_user_packages(path: &Path) -> Vec<PathBuf> {
+    walk_packages(path)
+        .filter_map(|item| {
+            item.map_err(|error| log_once(format!("VFS_FOLDER_SKIPPED error={error}")))
+                .ok()
+        })
+        .collect()
+}
+
+fn walk_packages(path: &Path) -> impl Iterator<Item = walkdir::Result<PathBuf>> {
+    WalkDir::new(path)
+        .follow_root_links(false)
+        .into_iter()
+        .filter(|item| item.as_ref().map_or(true, is_package))
+        .map(|item| item.map(walkdir::DirEntry::into_path))
+}
+
+fn is_package(item: &walkdir::DirEntry) -> bool {
+    item.file_type().is_file()
+        && item.path().extension().is_some_and(|ext| {
+            ["package", "world", "dbc"]
+                .iter()
+                .any(|wanted| ext.eq_ignore_ascii_case(wanted))
+        })
+}
+
+/// Writes the line on its first occurrence: every mount of a process meets
+/// the same faults.
+fn log_once(line: String) {
+    static WRITTEN: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    if let Ok(mut written) = WRITTEN.lock() {
+        if !written.contains(&line) {
+            eprintln!("{line}");
+            written.insert(line);
+        }
+    }
+}
+
+/// The value, or nothing for a package of the player that is out of reach.
+/// The game goes on without such a package.
+fn kept<T>(optional: bool, path: &Path, value: Result<T>) -> Result<Option<T>> {
+    match value {
+        Err(error) if optional => {
+            log_once(format!(
+                "VFS_PACKAGE_SKIPPED path={:?} error={error:#}",
+                path.display().to_string()
+            ));
+            Ok(None)
+        }
+        value => value.map(Some),
+    }
+}
+
+/// Leaves out the packages of the player that do not open. The mods stay
+/// open, as in the game; the engine writes to some of the other files.
+fn open_optional(files: Vec<File>) -> Result<Vec<File>> {
+    let opened: Vec<_> = files
+        .par_iter()
+        .map(|file| file.optional.then(|| file.open()))
+        .collect();
+    let mut present = Vec::with_capacity(files.len());
+    for (file, package) in files.into_iter().zip(opened) {
+        if let Some(package) = package {
+            let Some(package) = kept(true, &file.path, package)? else {
+                continue;
+            };
+            if file.label == MODS {
+                let _ = file.package.set(package);
+            }
+        }
+        present.push(file);
+    }
+    Ok(present)
+}
+
+fn build_index(files: &[File]) -> Result<(Vec<ResourceRef>, usize)> {
     ensure!(u32::try_from(files.len()).is_ok(), "too many packages");
     let indices: Vec<Result<Vec<Tgi>>> = files
         .par_iter()
         .map(|file| {
-            let package = file.open()?;
+            let opened;
+            let package = match file.package.get() {
+                Some(package) => package,
+                None => {
+                    opened = file.open()?;
+                    &opened
+                }
+            };
             let entries = package.entries();
             ensure!(
                 u32::try_from(entries.len()).is_ok(),
@@ -630,32 +710,22 @@ fn build_index(files: Vec<File>) -> Result<(Vec<File>, Vec<ResourceRef>, usize)>
             Ok(entries.iter().map(|entry| entry.tgi).collect())
         })
         .collect();
-    let mut kept = Vec::with_capacity(files.len());
     let mut rows = Vec::new();
-    for (file, index) in files.into_iter().zip(indices) {
-        match index {
-            Ok(keys) => {
-                let package = kept.len() as u32;
-                rows.extend(
-                    keys.into_iter()
-                        .enumerate()
-                        .map(|(entry, tgi)| ResourceRef {
-                            tgi,
-                            package,
-                            entry: entry as u32,
-                        }),
-                );
-                kept.push(file);
-            }
-            Err(error) if file.optional => {
-                eprintln!("VFS_PACKAGE_SKIPPED label={} error={error:#}", file.label);
-            }
-            Err(error) => return Err(error),
-        }
+    for (package, index) in indices.into_iter().enumerate() {
+        rows.extend(
+            index?
+                .into_iter()
+                .enumerate()
+                .map(|(entry, tgi)| ResourceRef {
+                    tgi,
+                    package: package as u32,
+                    entry: entry as u32,
+                }),
+        );
     }
     rows.par_sort_unstable_by_key(|row| (row.tgi, Reverse(row.package), row.entry));
     let total = rows.len();
     rows.dedup_by_key(|row| row.tgi);
     let overrides = total - rows.len();
-    Ok((kept, rows, overrides))
+    Ok((rows, overrides))
 }

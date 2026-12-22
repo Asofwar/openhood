@@ -143,7 +143,7 @@ fn installed_catalog_toy_can_enter_its_pose_during_script_construction() -> Resu
     extern "system" fn remove(_: u64) -> i32 {
         1
     }
-    extern "system" fn unused_parser(_: *const u8, _: usize) -> *mut c_void {
+    extern "system" fn unused_parser(_: *const u8, _: usize, _: *const u16) -> *mut c_void {
         std::ptr::null_mut()
     }
     let _guard = TEST_WORLD

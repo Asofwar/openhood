@@ -710,3 +710,111 @@ fn a_damaged_user_package_is_left_out_and_a_damaged_game_package_is_an_error() {
     fs::write(game.join("GameData/b.package"), b"not a package").unwrap();
     assert!(mount(&game).is_err());
 }
+
+/// A game package and two mods that replace its resource, the first of them
+/// under a rule of `Resource.cfg`.
+fn modded(root: &Path) -> impl Fn() -> anyhow::Result<Vfs> {
+    let game = root.join("game");
+    let user = root.join("user");
+    let index = root.join("index");
+    package(&game.join("GameData/a.package"), &[(KEY, b"game", false)]);
+    for name in ["Mods/Packages/a", "Mods/Packages/deep/b"] {
+        let file = user.join(name).with_extension("package");
+        package(&file, &[(KEY, name.as_bytes(), false)]);
+    }
+    fs::write(
+        user.join("Mods/Resource.cfg"),
+        "Priority 500\nPackedFile Packages/*.package\nPackedFile Packages/*/*.package\n",
+    )
+    .unwrap();
+    move || {
+        let install = GameInstall::discover(&game)?.with_user_content(&user)?;
+        Vfs::with_cache(install.sources().to_vec(), &index)
+    }
+}
+
+fn winner(vfs: &Vfs) -> String {
+    let bytes = vfs.read(&vfs.get(&KEY).unwrap()).unwrap().into_owned();
+    String::from_utf8(bytes).unwrap()
+}
+
+#[cfg(windows)]
+#[test]
+fn a_locked_mod_is_left_out_even_when_the_index_is_cached() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let mount = modded(temp.path());
+    assert_eq!(winner(&mount().unwrap()), "Mods/Packages/a");
+    assert!(mount().unwrap().cache_hit());
+
+    let mut lock = OpenOptions::new();
+    lock.read(true).write(true).share_mode(0);
+    let mods = temp.path().join("user/Mods/Packages");
+    let first = lock.open(mods.join("a.package")).unwrap();
+    let vfs = mount().unwrap();
+    assert_eq!(winner(&vfs), "Mods/Packages/deep/b");
+    assert_eq!(vfs.copy_count(&KEY).unwrap(), 2);
+    drop(vfs);
+
+    let second = lock.open(mods.join("deep/b.package")).unwrap();
+    assert_eq!(winner(&mount().unwrap()), "game");
+    // The next start does not build the index again while the mods stay away.
+    assert!(mount().unwrap().cache_hit());
+
+    drop((first, second));
+    assert_eq!(winner(&mount().unwrap()), "Mods/Packages/a");
+}
+
+#[test]
+fn a_bad_line_of_the_mod_config_leaves_out_the_mods_and_not_the_game() {
+    let temp = tempfile::tempdir().unwrap();
+    let mount = modded(temp.path());
+    let config = temp.path().join("user/Mods/Resource.cfg");
+    let rule = "PackedFile Packages/*.package\n";
+    // The game reads the number like `wcstol`, and gives up the whole file
+    // when there is none.
+    for (line, expected) in [
+        ("Priority 500;", "Mods/Packages/a"),
+        ("Priority 0x1F4", "Mods/Packages/a"),
+        ("Priority -99999999999", "game"),
+        ("Priority abc", "game"),
+        ("Priority", "game"),
+        ("Priority 500\nPackedFile \"Packages/a.package", "game"),
+        (
+            "Priority 500\nPackedFile Packages/[a.package",
+            "Mods/Packages/a",
+        ),
+        (
+            "Priority 500\nPackedFile Packages/b**c.package",
+            "Mods/Packages/a",
+        ),
+    ] {
+        fs::write(&config, format!("{line}\n{rule}")).unwrap();
+        assert_eq!(winner(&mount().unwrap()), expected, "{line}");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn an_unreadable_folder_of_mods_costs_only_its_own_packages() {
+    let temp = tempfile::tempdir().unwrap();
+    let mount = modded(temp.path());
+    let folder = temp.path().join("user/Mods/Packages/deep");
+    let access = |change: [&str; 2]| {
+        let done = std::process::Command::new("icacls")
+            .arg(&folder)
+            .args(change)
+            .output()
+            .unwrap();
+        assert!(done.status.success());
+    };
+    access(["/deny", "*S-1-1-0:(RD)"]);
+    let denied = fs::read_dir(&folder).is_err();
+    let mounted = mount();
+    access(["/remove:d", "*S-1-1-0"]);
+    assert!(denied, "the folder is still readable");
+    let vfs = mounted.unwrap();
+    assert_eq!(winner(&vfs), "Mods/Packages/a");
+    assert_eq!(vfs.copy_count(&KEY).unwrap(), 2);
+}
