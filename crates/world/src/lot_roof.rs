@@ -10,7 +10,7 @@ mod surface;
 mod tests;
 
 pub use grid::RoofShape;
-pub use outline::contains;
+pub use outline::{contains, shelters};
 pub use peaks::{constructed_kind, height};
 pub use profiles::Profiles;
 pub use radial::RadialMesh;

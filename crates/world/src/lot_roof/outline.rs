@@ -36,6 +36,29 @@ pub fn contains(mut shape: RoofShape, lot: Point, point: Point, eaves: bool) -> 
     }
 }
 
+/// Whether the piece keeps rain and snow off the point: its outline
+/// without eaves. A round piece uses an octagon of whole tiles instead of
+/// its rim, an odd number of tiles wide around the middle of a tile.
+pub fn shelters(shape: RoofShape, lot: Point, point: Point) -> bool {
+    if !matches!(shape.kind, 7..=9 | 22 | 29 | 30) {
+        return contains(shape, lot, point, false);
+    }
+    let centre = round_geometry(shape, lot)
+        .centre
+        .map(|v| if v.fract() == 0. { v + 0.5 } else { v });
+    let [lo, hi] = round_bounds(shape, lot);
+    let eaves = if matches!(shape.kind, 7 | 8) { 1. } else { 0. };
+    let across = f64::from(std::f32::consts::SQRT_2) * f64::from(hi[0] - lo[0] - eaves);
+    let mut tiles = across.floor();
+    if tiles % 2. == 0. {
+        tiles -= 1.;
+    }
+    let long = (tiles * 0.5) as f32;
+    let short = long - (tiles / 3.).floor() as f32;
+    let local = [0, 1].map(|i| point[i] - centre[i]);
+    fan(long, short, local, None)
+}
+
 fn side(a: Point, b: Point, p: Point) -> f32 {
     (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])
 }
@@ -116,16 +139,23 @@ pub(super) struct Round {
     pub(super) cap: Option<Point>,
 }
 
-pub(super) fn round_geometry(shape: RoofShape, lot: Point) -> Round {
-    let mansard = matches!(shape.kind, 29 | 30)
-        && (0..2).any(|i| (shape.start[i] - shape.end[i]).abs() >= 9.);
+/// The authored rectangle with its eaves, cut at the lot.
+fn round_bounds(shape: RoofShape, lot: Point) -> [Point; 2] {
     let reach = if matches!(shape.kind, 22 | 29) {
         PAGODA_OVERHANG
     } else {
         0.5
     };
-    let lo = [0, 1].map(|i| (shape.start[i].min(shape.end[i]) - reach).max(0.));
-    let hi = [0, 1].map(|i| (shape.start[i].max(shape.end[i]) + reach).min(lot[i]));
+    [
+        [0, 1].map(|i| (shape.start[i].min(shape.end[i]) - reach).max(0.)),
+        [0, 1].map(|i| (shape.start[i].max(shape.end[i]) + reach).min(lot[i])),
+    ]
+}
+
+pub(super) fn round_geometry(shape: RoofShape, lot: Point) -> Round {
+    let mansard = matches!(shape.kind, 29 | 30)
+        && (0..2).any(|i| (shape.start[i] - shape.end[i]).abs() >= 9.);
+    let [lo, hi] = round_bounds(shape, lot);
     let size = [0, 1].map(|i| hi[i] - lo[i]);
     if mansard {
         let width = size[0].max(size[1]);
