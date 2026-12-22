@@ -961,15 +961,14 @@ impl SavedSceneWorker {
                                 .and_then(|details| details.requested_revision(request.lot));
                             if current == Some(request.revision) {
                                 let selection = &selections[&request.lot];
-                                let result = classes.ensure_residential(selection).and_then(|()| {
-                                    if request.lot == active_lot {
-                                        draw_lot(&mut renderer, &game, selection, live, None).map(Some)
-                                    } else {
-                                        let renderer = saved_renderer(&mut renderer)?;
+                                let result = if request.lot == active_lot {
+                                    draw_lot(&mut renderer, &game, selection, live, None).map(Some)
+                                } else {
+                                    saved_renderer(&mut renderer).and_then(|renderer| {
                                         renderer.advance_loading(&game, &selections, live);
                                         renderer.draw_other_lot(&game, selection, live, None)
-                                    }
-                                });
+                                    })
+                                };
                                 match result.transpose() {
                                     Some(result) => complete_detail_frame(
                                         &worker_details,
@@ -1161,7 +1160,7 @@ fn draw_lot(
 struct LotClasses(BTreeMap<u64, u32>);
 
 impl LotClasses {
-    /// Community lots open for a photo only.
+    /// The thumbnail of a community lot would open it on the frame thread.
     fn ensure_residential(&mut self, selection: &SavedLotSelection) -> Result<()> {
         let key = selection.key;
         let class = match self.0.entry(key.instance) {
@@ -1994,7 +1993,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires OPENHOOD_BOOT_SAVE"]
-    fn only_a_residential_lot_opens_for_detail() -> Result<()> {
+    fn only_a_residential_lot_gets_a_thumbnail() -> Result<()> {
         let save = std::env::var_os("OPENHOOD_BOOT_SAVE").context("set OPENHOOD_BOOT_SAVE")?;
         let home = SavedLotSelection::open(Path::new(&save))?;
         let mut classes = LotClasses::default();
