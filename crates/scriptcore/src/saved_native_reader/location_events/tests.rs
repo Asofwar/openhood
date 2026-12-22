@@ -757,6 +757,24 @@ fn a_broom_returns_to_the_stand_that_its_pickup_handler_left() -> anyhow::Result
     Ok(())
 }
 
+/// The command wants a place that is gone by now, but the handler has already
+/// taken the broom out of its stand.
+#[test]
+fn a_broom_stays_in_its_stand_when_the_undo_of_its_move_fails() -> anyhow::Result<()> {
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let (_mounted, _world, link) = mount_stand()?;
+    let in_slot = |guid| NativeTransform {
+        parent: Some(NativeParent { guid, ..link }),
+        ..pose_at(0.)
+    };
+    tool_edit::record_placed(LOT, 2, in_slot(99), in_slot(1), false, None, 0.);
+    hand_events();
+    tool_edit::change_history(false);
+    assert_eq!(stands_in(2), Some(1));
+    assert_eq!(hand_events(), [(32, 2, 3), (36, 2, 1), (35, 2, 7)]);
+    Ok(())
+}
+
 /// Places an object for that price and returns the money left.
 fn buy(id: u64, price: f32) -> Option<i32> {
     tool_edit::record_placed(LOT, id, pose_at(0.5), pose_at(0.5), true, None, price);

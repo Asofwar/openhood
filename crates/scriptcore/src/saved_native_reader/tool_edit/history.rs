@@ -181,8 +181,8 @@ impl Member {
         reader.locations.moved(id);
         rooms::changes::follow(reader, id);
         reader.tool_history.removed.remove(&id);
-        if let Some(parent) = state.attachment.and_then(|pose| pose.parent) {
-            effects.steps.push(Step::Slot(id, parent, Some(true)));
+        if let Some(pose) = state.attachment {
+            effects.steps.push(Step::Return(id, pose));
         }
         if let Some(index) = state.position_in_index {
             if !reader.spatial_guids.contains(&id) {
@@ -378,12 +378,10 @@ impl Command {
                 }
                 let local = *lot != reader.global_object_group;
                 if apply_pose(reader, *id, if redo { *to } else { *from }).is_none() {
-                    if local {
-                        // The scripts saw it picked up, but it stays in place.
-                        effects.event(35, *id, UNDO_PLACED);
-                    }
+                    // `put_back` tells the scripts that it stays in place.
                     return false;
                 }
+                effects.lifted.remove(id);
                 let modes = modes.map(|[a, b]| if redo { [a, b] } else { [b, a] });
                 if let Some([_, mode]) = modes {
                     wall_placement::store(reader, *id, mode);
@@ -496,6 +494,9 @@ enum Step {
     World(u32, u64, u64),
     /// `None` leaves the slot, `Some(false)` hovers over it, `Some(true)` is placed.
     Slot(u64, NativeParent, Option<bool>),
+    /// Stands in its slot again. The pickup handler of a broom lets go of the
+    /// stand even when the pickup only announces the returning object.
+    Return(u64, NativeTransform),
     Created(u64, Tgi),
 }
 
@@ -525,6 +526,12 @@ fn attached_pose(reader: &Reader, id: u64) -> Option<NativeTransform> {
     super::edit_pose(reader, id).filter(|pose| pose.parent.is_some())
 }
 
+/// Puts an object back into the slot of `pose`, unless it is still there.
+fn attach_again(reader: &mut Reader, id: u64, pose: NativeTransform) -> bool {
+    attached_pose(reader, id).is_some_and(|now| now.parent == pose.parent)
+        || slot_links::restore_attachment(reader, id, pose).is_ok_and(|code| code == 0)
+}
+
 impl Effects {
     fn pay(&mut self, amount: f32) {
         self.paid += f64::from(amount);
@@ -551,8 +558,8 @@ impl Effects {
                 continue;
             }
             if let Some(pose) = pose {
-                let attached = slot_links::restore_attachment(reader, id, pose);
-                if let Some(parent) = pose.parent.filter(|_| attached.is_ok_and(|code| code == 0)) {
+                let attached = attach_again(reader, id, pose);
+                if let Some(parent) = pose.parent.filter(|_| attached) {
                     self.steps.push(Step::Slot(id, parent, Some(true)));
                 }
             }
@@ -642,6 +649,15 @@ impl Effects {
                     events::world(event, id, value);
                 }
                 Step::Slot(id, link, placed) => events::slot(id, link, placed),
+                Step::Return(id, pose) => {
+                    let attached = READERS.lock().is_ok_and(|mut readers| {
+                        let reader = readers.active.as_mut();
+                        reader.is_some_and(|reader| attach_again(reader, id, pose))
+                    });
+                    if let Some(link) = pose.parent.filter(|_| attached) {
+                        events::slot(id, link, Some(true));
+                    }
+                }
                 Step::Created(id, key) => events::pickup(id, events::Pickup::Created, key),
             }
         }
@@ -1077,7 +1093,7 @@ fn lift(lot: u64, ids: &[u64], kind: events::Pickup, on_ground: bool) -> Lifted 
 #[derive(Default)]
 struct Grabbed {
     leaving: Vec<(u64, u64, bool)>,
-    moving: Vec<(u64, Tgi)>,
+    moving: Vec<(u64, Tgi, Option<NativeTransform>)>,
 }
 
 fn grabbed(reader: &Reader, redo: bool) -> Grabbed {
@@ -1123,7 +1139,8 @@ fn grabbed(reader: &Reader, redo: bool) -> Grabbed {
                     )
             }
             Command::Move { lot, id, .. } if here(*lot, *id) => {
-                found.moving.push((*id, product(reader, *id)));
+                let slot = attached_pose(reader, *id);
+                found.moving.push((*id, product(reader, *id), slot));
             }
             _ => {}
         }
@@ -1139,10 +1156,11 @@ pub(crate) fn change_history(redo: bool) {
         .ok()
         .and_then(|readers| Some(grabbed(readers.active.as_ref()?, redo)))
         .unwrap_or_default();
-    for (id, key) in grabbed.moving {
-        events::pickup(id, events::Pickup::UndoGrab, key);
-    }
     let mut lifted = Lifted::new();
+    for (id, key, slot) in grabbed.moving {
+        events::pickup(id, events::Pickup::UndoGrab, key);
+        lifted.insert(id, slot);
+    }
     for (lot, id, on_ground) in grabbed.leaving {
         let one = lift(lot, &[id], events::Pickup::UndoGrab, on_ground);
         if one.is_empty() {
