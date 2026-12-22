@@ -107,8 +107,23 @@ public static class BootTraceTests
             Require(LotManager.GetLot(11).mLotType == LotType.Commercial
                 && LotManager.GetLot(12).mLotType == LotType.Residential,
                 "a lot takes the type of its saved description");
-            Require(World.LotTypeEvents == "11=1 12=0 ",
-                "every saved lot is told once, in the order it was added, and the world lot is not");
+            Require(World.LotLoadEvents == "11=1 11 levels 12=0 12 levels ",
+                "every saved lot hears its type, then its levels, and the world lot does not");
+
+            // The original records what a script's handler throws and loads on.
+            World.LotLoadEvents = "";
+            World.ThrowOnLotAdded = 11;
+            World.ThrowOnLotType = 12;
+            LotManager.PreWorldLoad();
+            prepare.Invoke(null, args);
+            Require(LotManager.GetLot(11) == null && LotManager.GetLot(12) != null,
+                "a throwing handler of one lot leaves the next lot its event");
+            types.Invoke(null, new object[] { fixture, rows, 2 });
+            World.ThrowOnLotAdded = World.ThrowOnLotType = 0;
+            Require(World.LotLoadEvents == "11 levels 12 levels ", "the load goes on: " + World.LotLoadEvents);
+            string failures = System.Text.Encoding.UTF8.GetString(BootTrace.ScriptFailureReport());
+            Require(failures.Contains("callback lot event 13 System.InvalidOperationException 1")
+                && failures.Contains("callback lot event 16 "), "failed lot events are named: " + failures);
 
             var groupArgs = new object[] { fixture, fixture, group };
             LoadSaveManager.Group = new ObjectGroup(group + 1);
@@ -1114,10 +1129,13 @@ namespace Sims3.SimIFace
 
         private static void OnLotAdded(ulong lotId, bool editable)
         {
+            if (lotId == ThrowOnLotAdded) throw new InvalidOperationException("handler");
             LotAdded(lotId, editable);
         }
 
-        internal static string LotTypeEvents = "";
+        internal static string LotLoadEvents = "";
+        internal static ulong ThrowOnLotAdded;
+        internal static ulong ThrowOnLotType;
 
         public static LotType GetLotType(ulong lotId)
         {
@@ -1126,8 +1144,14 @@ namespace Sims3.SimIFace
 
         private static void OnLotTypeChanged(ulong lotId, int lotType)
         {
-            LotTypeEvents += lotId + "=" + lotType + " ";
+            if (lotId == ThrowOnLotType) throw new InvalidOperationException("handler");
             Sims3.Gameplay.Core.LotManager.GetLot(lotId).mLotType = (LotType)lotType;
+            LotLoadEvents += lotId + "=" + lotType + " ";
+        }
+
+        private static void OnLotLevelInfoChange(ulong lotId)
+        {
+            LotLoadEvents += lotId + " levels ";
         }
 
         private static void OnFinishedLoadingSaveGame(uint count)
@@ -1217,13 +1241,15 @@ namespace Sims3.Gameplay.Core
         public static void PreWorldLoad()
         {
             ++Preloads;
+            lots.Clear();
             lots.Add(ulong.MaxValue, new Lot(ulong.MaxValue, false));
             World.LotAdded = (id, editable) => lots.Add(id, new Lot(id, editable));
         }
 
         public static Lot GetLot(ulong id)
         {
-            return lots[id];
+            Lot lot;
+            return lots.TryGetValue(id, out lot) ? lot : null;
         }
     }
 }
