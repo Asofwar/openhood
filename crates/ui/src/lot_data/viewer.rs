@@ -845,7 +845,13 @@ fn prepare_open_lot(
             let (issues, details) = roof.apply(&mut lot, &vfs);
             structure_issues.extend(issues);
             roof_details = details;
-            match roof.active_gables(&mut lot, &parts.upper_edges, &finishes.walls, &roof_details) {
+            match roof.active_gables(
+                &mut lot,
+                &parts.upper_edges,
+                &finishes.walls,
+                &roof_details,
+                &vfs,
+            ) {
                 Ok(gables) => {
                     roof_details.walls = gables.walls;
                     roof_details.near = gables.near;
@@ -855,7 +861,7 @@ fn prepare_open_lot(
                             wall_geometry = LotDetailStatus::Unknown;
                         }
                         structure_issues
-                            .push(format!("Skipped {count} upper wall edges: {reason}"));
+                            .push(format!("Built {count} walls under a roof uncut: {reason}"));
                     }
                 }
                 Err(error) => {
@@ -867,7 +873,7 @@ fn prepare_open_lot(
             if wall_geometry == LotDetailStatus::Complete {
                 wall_geometry = LotDetailStatus::Unknown;
             }
-            structure_issues.push("Skipped upper wall edges without a roof definition".into());
+            structure_issues.push("Built walls under a roof uncut: no roof definition".into());
         }
         let (saved, hanging, mut opening_issues) = installed::openings::collect(
             &lot,
@@ -3627,6 +3633,7 @@ mod camera_tests {
         let mut dropped = Vec::new();
         let (mut compared, mut differ) = (0, 0);
         let (mut windows, mut stray) = (0, 0);
+        let (mut heights, mut holes) = (BTreeSet::new(), Vec::new());
         for key in lots {
             let read = match installed::read_lot_edit(save, key, base, Vec::new()) {
                 Ok(read) => read,
@@ -3643,7 +3650,7 @@ mod camera_tests {
                 .filter(|wall| spec.levels.iter().all(|level| level.id != wall.level + 1))
                 .filter_map(|wall| {
                     let heights = parts.wall_heights.get(&wall.id)?;
-                    Some(([wall.from, wall.to], heights.top))
+                    Some((wall.id, [wall.from, wall.to], heights.top))
                 })
                 .collect();
             let finishes =
@@ -3653,7 +3660,7 @@ mod camera_tests {
                 .into_iter()
                 .filter(|issue| issue.contains("wall") && !issue.contains("identified"))
                 .collect();
-            let open = upper.len();
+            let mut open = 0;
             let appearance = &parts.object_appearance;
             let (saved, ..) = installed::openings::collect(
                 &spec,
@@ -3665,21 +3672,42 @@ mod camera_tests {
             if let Some(roof) = parts.roof {
                 let (roofs, details) = roof.apply(&mut spec, &vfs);
                 issues.extend(roofs);
-                match roof.active_gables(&mut spec, &parts.upper_edges, &finishes.walls, &details) {
+                match roof.active_gables(
+                    &mut spec,
+                    &parts.upper_edges,
+                    &finishes.walls,
+                    &details,
+                    &vfs,
+                ) {
                     Ok(mut gables) => {
                         let near = &mut gables.near;
                         let cuts = saved.apply(&mut spec, near, &vfs, parts.lowest_level, &[]);
                         stray += cuts.issues.len();
                         windows += near.iter().filter(|g| !g.openings.is_empty()).count();
-                        upper.extend(gables.near.iter().map(|g| ([g.from, g.to], g.top)));
+                        upper.retain(|(id, ..)| spec.walls.iter().any(|wall| wall.id == *id));
+                        open = upper.len();
+                        let near = &gables.near;
+                        upper.extend(near.iter().map(|g| (g.id, [g.from, g.to], g.top)));
+                        for wall in &gables.near {
+                            heights.insert((wall.height * 100.).round() as i32);
+                            if wall.height < 2.9 {
+                                eprintln!("  low {} {} {}", wall.id, wall.level, wall.height);
+                            }
+                            holes.extend(
+                                (wall.openings.iter())
+                                    .map(|hole| hole.vertical[1] - hole.vertical[0])
+                                    .max_by(f32::total_cmp),
+                            );
+                        }
                         for (reason, count) in gables.skipped {
-                            issues.push(format!("Skipped {count} upper wall edges: {reason}"));
+                            issues
+                                .push(format!("Built {count} walls under a roof uncut: {reason}"));
                         }
                     }
                     Err(error) => issues.push(format!("gables: {error:#}")),
                 }
                 let faces = roof.distance_walls().unwrap_or_default();
-                for (ends, tops) in &upper {
+                for (_, ends, tops) in &upper {
                     for along in [0.02, 0.98] {
                         let ours = tops[0] + (tops[1] - tops[0]) * along;
                         if let Some(theirs) = distance_top(&faces, *ends, along) {
@@ -3707,6 +3735,16 @@ mod camera_tests {
         assert_eq!(differ, 6);
         // The other masks lie on no edge of the wall graph.
         assert_eq!((windows, stray), (39, 151));
+        eprintln!("storeys {heights:?} cm, holes {holes:?}");
+        // The height of a storey maps the finish and the window masks.
+        assert!(
+            heights.iter().all(|cm| (290..=310).contains(cm)),
+            "{heights:?}"
+        );
+        assert!(
+            holes.iter().all(|hole| (0.8..2.9).contains(hole)),
+            "{holes:?}"
+        );
         Ok(())
     }
 

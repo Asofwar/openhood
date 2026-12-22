@@ -11,8 +11,6 @@ pub const TYPE: u32 = 0x9151_E6BC;
 pub const POOL: u64 = 0xACCB_E77E_B1D1_8D97;
 /// Instance of the `Fountain` wall.
 pub const FOUNTAIN: u64 = 0xE2E6_DC49_C73E_D2D5;
-/// Instance of the `Attic` wall, which fills the end of a gable roof.
-pub const ATTIC: u64 = 0xC8FB_CFC5_30F5_246A;
 /// Instance of the `Platform` wall.
 pub const PLATFORM: u64 = 0x2A6F_465F_137C_E4C0;
 
@@ -470,6 +468,5 @@ mod tests {
         assert_eq!(fnv("Pool"), POOL);
         assert_eq!(fnv("Fountain"), FOUNTAIN);
         assert_eq!(fnv("Platform"), PLATFORM);
-        assert_eq!(fnv("Attic"), ATTIC);
     }
 }

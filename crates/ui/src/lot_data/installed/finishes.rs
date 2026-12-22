@@ -149,14 +149,11 @@ pub(in crate::lot_data) struct Bindings {
 
 /// Resolves the visible building surfaces to their stored diffuse programs.
 ///
-/// `upper_edges` are the wall graph edges of the gable ends, which carry finishes like
-/// the walls of `spec`.
 pub(super) fn inspect(
     package: &Package,
     lot: Tgi,
     spec: &LotSpec,
     _ground_level: u32,
-    upper_edges: &[u32],
     stairs: &mut Stairs,
 ) -> Result<Bindings> {
     let keys_data = resource(package, lot::companion_key(lot, types::LOT_KEYS))?;
@@ -233,7 +230,6 @@ pub(super) fn inspect(
         .walls
         .iter()
         .map(|wall| wall.id)
-        .chain(upper_edges.iter().copied())
         .map(|id| (id, [wall_program(id, 0), wall_program(id, 1)]))
         .collect();
 

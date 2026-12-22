@@ -198,9 +198,10 @@ fn underside([x, y, z]: Point) -> Point {
 
 /// Keep the wall's own finish on each side. The graph identifies an
 /// actual wall; a projected eave alone never creates one. Edges in `built`
-/// already have their wall.
+/// already have their wall. The ordinary walls of all built edges leave the
+/// lot; an edge no roof can cut keeps its ordinary wall and is counted.
 pub(super) fn gables(
-    lot: &LotSpec,
+    lot: &mut LotSpec,
     edges: &[UpperEdge],
     built: &BTreeSet<u32>,
     finishes: &BTreeMap<u32, [u32; 2]>,
@@ -246,16 +247,6 @@ pub(super) fn gables(
             skip("no finish");
             continue;
         }
-        let Some(below) = lot
-            .levels
-            .iter()
-            .map(|l| l.elevation)
-            .filter(|&h| h < base)
-            .max_by(f32::total_cmp)
-        else {
-            skip("no storey below");
-            continue;
-        };
         let free = edge.points.map(|point| {
             !edges.iter().any(|other| {
                 if other.id == edge.id
@@ -276,12 +267,15 @@ pub(super) fn gables(
             to: edge.points[1],
             base,
             top,
-            height: base - below,
+            height: edge.height,
             front_outside,
             free,
             openings: Vec::new(),
         });
     }
+    let cut: BTreeSet<_> = gables.near.iter().map(|wall| wall.id).collect();
+    lot.walls
+        .retain(|wall| !cut.contains(&wall.id) && !built.contains(&wall.id));
 }
 
 #[cfg(test)]
@@ -303,6 +297,83 @@ mod tests {
             [24., 20.],
         )
         .unwrap()
+    }
+
+    fn edge(id: u32, points: [[u32; 2]; 2]) -> UpperEdge {
+        UpperEdge {
+            id,
+            level: 2,
+            points,
+            height: 3.,
+            product: Tgi {
+                type_id: oh_formats::catalog_wall::TYPE,
+                group: 0,
+                instance: 1,
+            },
+        }
+    }
+
+    fn plain_wall(edge: &UpperEdge) -> oh_world::lot::WallSpec {
+        oh_world::lot::WallSpec {
+            id: edge.id,
+            level: edge.level,
+            room: None,
+            from: edge.points[0],
+            to: edge.points[1],
+            height: 3.,
+            material: 0,
+            openings: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_gable_keeps_the_height_of_its_wall_whatever_the_roof_base() {
+        // The roof corner lies 1 mm above the plane of its own floor.
+        let mut lot = crate::lot_data::demo::courtyard();
+        let mut piece = piece(1);
+        piece.base = lot.levels[1].elevation + 0.001;
+        let edges = [edge(8, [[6, 9], [6, 10]])];
+        let mut walls = Gables::default();
+        gables(
+            &mut lot,
+            &edges,
+            &BTreeSet::new(),
+            &BTreeMap::from([(8, [3, 4])]),
+            (&[(5, 2, &piece)], None),
+            &mut walls,
+        );
+        assert_eq!(walls.near[0].height, 3.);
+    }
+
+    #[test]
+    fn only_a_wall_that_a_roof_can_cut_becomes_a_gable() {
+        let mut lot = crate::lot_data::demo::courtyard();
+        let edges = [
+            edge(108, [[6, 8], [6, 9]]),
+            edge(109, [[6, 9], [6, 10]]),
+            edge(110, [[2, 2], [2, 3]]),
+        ];
+        lot.walls = edges.iter().map(plain_wall).collect();
+        let finishes = BTreeMap::from([(108, [3, 4]), (110, [3, 4])]);
+        let cut = |lot: &mut LotSpec, roofs: &[(u32, u32, &Piece)]| {
+            let mut walls = Gables::default();
+            let none = BTreeSet::new();
+            gables(lot, &edges, &none, &finishes, (roofs, None), &mut walls);
+            walls
+        };
+        // The style of the roof is unreadable, or its kind has no gable.
+        for roofs in [&[][..], &[(5, 2, &piece(8))]] {
+            assert!(cut(&mut lot, roofs).near.is_empty());
+            assert_eq!(lot.walls.len(), 3);
+        }
+        let walls = cut(&mut lot, &[(5, 2, &piece(1))]);
+        assert_eq!(walls.near.iter().map(|w| w.id).collect::<Vec<_>>(), [108]);
+        assert_eq!(
+            walls.skipped,
+            BTreeMap::from([("no finish", 1), ("no roof ends at them", 1)])
+        );
+        let plain: Vec<_> = lot.walls.iter().map(|wall| wall.id).collect();
+        assert_eq!(plain, [109, 110]);
     }
 
     #[test]
@@ -337,27 +408,22 @@ mod tests {
         assert!(normals.iter().any(|n| n.y < 0.));
         assert!(normals.iter().any(|n| n.y == 0.));
         let edges = [
-            UpperEdge {
-                id: 8,
-                level: 2,
-                points: [[6, 8], [6, 9]],
-            },
-            UpperEdge {
-                id: 9,
-                level: 2,
-                points: [[6, 9], [6, 10]],
-            },
-            UpperEdge {
-                id: 10,
-                level: 2,
-                points: [[2, 2], [2, 3]],
-            },
+            edge(8, [[6, 8], [6, 9]]),
+            edge(9, [[6, 9], [6, 10]]),
+            edge(10, [[2, 2], [2, 3]]),
         ];
         let finishes = BTreeMap::from([(8, [3, 4]), (9, [3, 4]), (10, [3, 4])]);
         let mut walls = Gables::default();
         let none = BTreeSet::new();
         let roofs = [(5, 2, &details.pieces[&5])];
-        gables(&lot, &edges, &none, &finishes, (&roofs, None), &mut walls);
+        gables(
+            &mut lot,
+            &edges,
+            &none,
+            &finishes,
+            (&roofs, None),
+            &mut walls,
+        );
         assert_eq!(walls.skipped, BTreeMap::from([("no roof ends at them", 1)]));
         assert_eq!(walls.near.len(), 2);
         assert_eq!(walls.near[0].free, [true, false]);
@@ -371,7 +437,7 @@ mod tests {
         let mut authored = Gables::default();
         let built = BTreeSet::from([8]);
         gables(
-            &lot,
+            &mut lot,
             &edges,
             &built,
             &finishes,
