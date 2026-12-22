@@ -196,157 +196,176 @@ pub struct ParticleDraw {
     pub sort_offset: f32,
 }
 
-/// Looks up a named visual and resolves particle, sound and child visual commands.
+/// The rows of a Swarm library and the names of its visuals.
 ///
-/// All directory and row boundaries come from the binary. Unsupported
-/// component types in the selected visual return an error.
-pub fn particle_effect(input: &[u8], name: &str) -> Result<Option<ParticleEffect>, Error> {
-    let mut reader = Reader::new(input);
-    if reader.u16()? != 2 {
-        return Err(Error::Unsupported("binary"));
-    }
-    let mut particles = Vec::new();
-    let mut sounds = Vec::new();
-    let mut metaparticles = Vec::new();
-    let mut sequences = Vec::new();
-    let mut models = Vec::new();
-    let mut ribbons = Vec::new();
-    let mut beams = Vec::new();
-    let mut particle_version = None;
-    let mut sound_version = None;
-    loop {
-        let kind = reader.u16()?;
-        if kind == u16::MAX {
-            break;
-        }
-        let version = reader.u16()?;
-        let count = reader.count()?;
-        if kind == 1 {
-            if particle_version.replace(version).is_some() {
-                return Err(Error::Invalid("duplicate particle section"));
-            }
-            if version != 5 {
-                return Err(Error::Unsupported("particle"));
-            }
-        }
-        if kind == 5 {
-            if sound_version.replace(version).is_some() {
-                return Err(Error::Invalid("duplicate sound section"));
-            }
-            if version != 1 {
-                return Err(Error::Unsupported("sound"));
-            }
-        }
-        if (kind == 2 || kind == 4) && version != 1 {
-            return Err(Error::Unsupported("metaparticle or sequence"));
-        }
-        for _ in 0..count {
-            let start = reader.offset;
-            skip_effect_row(&mut reader, kind, version)?;
-            if kind == 1 {
-                particles.push(&input[start..reader.offset]);
-            }
-            if kind == 5 {
-                sounds.push(&input[start..reader.offset]);
-            }
-            if kind == 2 {
-                metaparticles.push(&input[start..reader.offset]);
-            }
-            if kind == 4 {
-                sequences.push(&input[start..reader.offset]);
-            }
-            if kind == 8 {
-                models.push(&input[start..reader.offset]);
-            }
-            if kind == 14 {
-                ribbons.push(&input[start..reader.offset]);
-            }
-            if kind == 15 {
-                beams.push(&input[start..reader.offset]);
-            }
-        }
-    }
-    skip_resources(&mut reader)?;
-
-    let visual_version = reader.u16()?;
-    if visual_version != 2 {
-        return Err(Error::Unsupported("visual"));
-    }
-    let visuals = visual_rows(&mut reader)?;
-    let mut found = None;
-    loop {
-        let index = reader.u32()?;
-        if index == u32::MAX {
-            break;
-        }
-        let entry = reader.string()?;
-        if entry.eq_ignore_ascii_case(name.as_bytes()) && found.replace(index).is_some() {
-            return Err(Error::Invalid("duplicate visual name"));
-        }
-    }
-    if reader.offset != input.len() {
-        return Err(Error::Invalid("bytes after name table"));
-    }
-    let Some(index) = found else {
-        return Ok(None);
-    };
-    VisualGraphReader {
-        particles: &particles,
-        sound_rows: &sounds,
-        visual_rows: &visuals,
-        meta_rows: &metaparticles,
-        sequence_rows: &sequences,
-        model_rows: &models,
-        ribbon_rows: &ribbons,
-        beam_rows: &beams,
-        emitters: Vec::new(),
-        sounds: Vec::new(),
-        subvisuals: Vec::new(),
-        metaparticles: Vec::new(),
-        sequences: Vec::new(),
-        models: Vec::new(),
-        ribbons: Vec::new(),
-        beams: Vec::new(),
-        particle_indices: HashMap::new(),
-        sound_indices: HashMap::new(),
-        meta_indices: HashMap::new(),
-        sequence_indices: HashMap::new(),
-        model_indices: HashMap::new(),
-        ribbon_indices: HashMap::new(),
-        beam_indices: HashMap::new(),
-        visual_indices: HashMap::new(),
-        visiting: HashSet::new(),
-    }
-    .read(index as usize)
-    .map(Some)
+/// All directory and row boundaries come from the binary. Reading them once
+/// serves any number of visuals.
+pub struct Library<'a> {
+    particles: Vec<&'a [u8]>,
+    sounds: Vec<&'a [u8]>,
+    metaparticles: Vec<&'a [u8]>,
+    sequences: Vec<&'a [u8]>,
+    models: Vec<&'a [u8]>,
+    ribbons: Vec<&'a [u8]>,
+    beams: Vec<&'a [u8]>,
+    visuals: Vec<&'a [u8]>,
+    names: Vec<(&'a [u8], u32)>,
 }
 
-/// The names of every visual in the library, in the order of its name table.
-pub fn effect_names(input: &[u8]) -> Result<Vec<String>, Error> {
-    let mut reader = Reader::new(input);
-    if reader.u16()? != 2 {
-        return Err(Error::Unsupported("binary"));
-    }
-    loop {
-        let kind = reader.u16()?;
-        if kind == u16::MAX {
-            break;
+/// Looks up a named visual and resolves particle, sound and child visual commands.
+///
+/// Unsupported component types in the selected visual return an error.
+pub fn particle_effect(input: &[u8], name: &str) -> Result<Option<ParticleEffect>, Error> {
+    Library::read(input)?.effect(name)
+}
+
+impl<'a> Library<'a> {
+    pub fn read(input: &'a [u8]) -> Result<Self, Error> {
+        let mut reader = Reader::new(input);
+        if reader.u16()? != 2 {
+            return Err(Error::Unsupported("binary"));
         }
-        let version = reader.u16()?;
-        for _ in 0..reader.count()? {
-            skip_effect_row(&mut reader, kind, version)?;
+        let mut particles = Vec::new();
+        let mut sounds = Vec::new();
+        let mut metaparticles = Vec::new();
+        let mut sequences = Vec::new();
+        let mut models = Vec::new();
+        let mut ribbons = Vec::new();
+        let mut beams = Vec::new();
+        let mut particle_version = None;
+        let mut sound_version = None;
+        loop {
+            let kind = reader.u16()?;
+            if kind == u16::MAX {
+                break;
+            }
+            let version = reader.u16()?;
+            let count = reader.count()?;
+            if kind == 1 {
+                if particle_version.replace(version).is_some() {
+                    return Err(Error::Invalid("duplicate particle section"));
+                }
+                if version != 5 {
+                    return Err(Error::Unsupported("particle"));
+                }
+            }
+            if kind == 5 {
+                if sound_version.replace(version).is_some() {
+                    return Err(Error::Invalid("duplicate sound section"));
+                }
+                if version != 1 {
+                    return Err(Error::Unsupported("sound"));
+                }
+            }
+            if (kind == 2 || kind == 4) && version != 1 {
+                return Err(Error::Unsupported("metaparticle or sequence"));
+            }
+            for _ in 0..count {
+                let start = reader.offset;
+                skip_effect_row(&mut reader, kind, version)?;
+                if kind == 1 {
+                    particles.push(&input[start..reader.offset]);
+                }
+                if kind == 5 {
+                    sounds.push(&input[start..reader.offset]);
+                }
+                if kind == 2 {
+                    metaparticles.push(&input[start..reader.offset]);
+                }
+                if kind == 4 {
+                    sequences.push(&input[start..reader.offset]);
+                }
+                if kind == 8 {
+                    models.push(&input[start..reader.offset]);
+                }
+                if kind == 14 {
+                    ribbons.push(&input[start..reader.offset]);
+                }
+                if kind == 15 {
+                    beams.push(&input[start..reader.offset]);
+                }
+            }
         }
+        skip_resources(&mut reader)?;
+
+        let visual_version = reader.u16()?;
+        if visual_version != 2 {
+            return Err(Error::Unsupported("visual"));
+        }
+        let visuals = visual_rows(&mut reader)?;
+        let mut names = Vec::new();
+        loop {
+            let index = reader.u32()?;
+            if index == u32::MAX {
+                break;
+            }
+            names.push((reader.string()?, index));
+        }
+        if reader.offset != input.len() {
+            return Err(Error::Invalid("bytes after name table"));
+        }
+        Ok(Self {
+            particles,
+            sounds,
+            metaparticles,
+            sequences,
+            models,
+            ribbons,
+            beams,
+            visuals,
+            names,
+        })
     }
-    skip_resources(&mut reader)?;
-    if reader.u16()? != 2 {
-        return Err(Error::Unsupported("visual"));
+
+    /// The name of every visual, in the order of the name table.
+    pub fn names(&self) -> impl Iterator<Item = std::borrow::Cow<'a, str>> + '_ {
+        self.names
+            .iter()
+            .map(|(name, _)| String::from_utf8_lossy(name))
     }
-    visual_rows(&mut reader)?;
-    let mut names = Vec::new();
-    while reader.u32()? != u32::MAX {
-        names.push(String::from_utf8_lossy(reader.string()?).into_owned());
+
+    /// The visual with this name, compared without regard to ASCII case.
+    pub fn effect(&self, name: &str) -> Result<Option<ParticleEffect>, Error> {
+        let mut found = self
+            .names
+            .iter()
+            .filter(|(entry, _)| entry.eq_ignore_ascii_case(name.as_bytes()));
+        let Some((_, index)) = found.next() else {
+            return Ok(None);
+        };
+        if found.next().is_some() {
+            return Err(Error::Invalid("duplicate visual name"));
+        }
+        VisualGraphReader {
+            particles: &self.particles,
+            sound_rows: &self.sounds,
+            visual_rows: &self.visuals,
+            meta_rows: &self.metaparticles,
+            sequence_rows: &self.sequences,
+            model_rows: &self.models,
+            ribbon_rows: &self.ribbons,
+            beam_rows: &self.beams,
+            emitters: Vec::new(),
+            sounds: Vec::new(),
+            subvisuals: Vec::new(),
+            metaparticles: Vec::new(),
+            sequences: Vec::new(),
+            models: Vec::new(),
+            ribbons: Vec::new(),
+            beams: Vec::new(),
+            particle_indices: HashMap::new(),
+            sound_indices: HashMap::new(),
+            meta_indices: HashMap::new(),
+            sequence_indices: HashMap::new(),
+            model_indices: HashMap::new(),
+            ribbon_indices: HashMap::new(),
+            beam_indices: HashMap::new(),
+            visual_indices: HashMap::new(),
+            visiting: HashSet::new(),
+        }
+        .read(*index as usize)
+        .map(Some)
     }
-    Ok(names)
 }
 
 /// Reads the visual rows and the index of their identifiers after them.

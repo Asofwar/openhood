@@ -2123,20 +2123,20 @@ pub(super) mod tests {
     /// Effects of the installed library without their images: complete, with
     /// parts left out, or not playable at all, and what costs them the parts.
     #[test]
-    #[ignore = "surveys the installed Swarm library; takes minutes"]
+    #[ignore = "surveys the installed Swarm library"]
     fn installed_effects_by_what_they_lack() -> Result<()> {
         use std::collections::BTreeMap;
-        struct Library {
-            bytes: Vec<u8>,
+        struct Library<'a> {
+            rows: oh_formats::swarm::Library<'a>,
             inner: TestHost,
         }
-        impl Host for Library {
+        impl Host for Library<'_> {
             fn effect(&mut self, name: &str) -> Result<Option<Arc<LoadedParticleEffect>>> {
                 let name = name.to_ascii_lowercase();
                 if let Some(effect) = self.inner.effects.get(&name) {
                     return Ok(Some(effect.clone()));
                 }
-                let Some(effect) = oh_formats::swarm::particle_effect(&self.bytes, &name)? else {
+                let Some(effect) = self.rows.effect(&name)? else {
                     return Ok(None);
                 };
                 let effect = Arc::new(LoadedParticleEffect {
@@ -2171,9 +2171,10 @@ pub(super) mod tests {
         let vfs = crate::resources::player_vfs()?;
         let key = oh_formats::swarm::RESOURCE_KEY;
         let bytes = vfs.read(&vfs.get(&key).context("Swarm library")?)?;
-        let names = oh_formats::swarm::effect_names(&bytes)?;
+        let rows = oh_formats::swarm::Library::read(&bytes)?;
+        let names: Vec<_> = rows.names().map(|name| name.into_owned()).collect();
         let mut host = Library {
-            bytes: bytes.to_vec(),
+            rows,
             inner: TestHost::default(),
         };
         // The number that starts the row or the hash that ends it is no cause.
