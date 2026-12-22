@@ -921,12 +921,19 @@ impl LotObjects {
             let Some(model) = frame.models.get(&placement.key) else {
                 continue;
             };
-            if let CullVolume::Bounds([low, high]) = CullVolume::of(placement, model) {
+            let crown = match model.lods.as_slice() {
+                [lod] => lod.vertical_billboard.as_ref(),
+                _ => None,
+            };
+            if let Some(crown) = crown {
+                // The box of the tree itself: one round the turned tree is wider.
+                let [low, high] = crown.culling_bounds(Vec3::ZERO, 0., placement.scale);
                 let [x, z] = [0, 2].map(|axis| [low[axis], high[axis]]);
+                let turned = Instance::new(placement.position.to_array(), 1., placement.yaw);
                 fan(&std::array::from_fn::<_, CROWN_CORNERS, _>(|corner| {
                     let (sin, cos) = (corner as f32 / CROWN_CORNERS as f32 * TAU).sin_cos();
                     let at = |[low, high]: [f32; 2], side| (low + high + side * (high - low)) / 2.;
-                    [at(x, cos), high[1], at(z, sin)]
+                    turned.transform_point([at(x, cos), high[1], at(z, sin)])
                 }));
             } else if self.stairs.contains(&placement.id) {
                 let mut points = (model.lods.iter().take(1))
@@ -1009,6 +1016,13 @@ impl LotObjects {
             ))
         };
         self.placements.iter().filter_map(tree).collect()
+    }
+
+    /// Placement ID and owner.
+    #[cfg(test)]
+    pub(super) fn owner(&self, index: usize) -> Option<(u32, u64)> {
+        let placement = &self.placements[index];
+        Some((placement.id, placement.native_id?))
     }
 
     #[cfg(test)]
@@ -2104,6 +2118,8 @@ mod tests {
         plant.model.0.instance = 0x7777;
         plant.position = [20., 1., 7.];
         lot.objects = vec![object, plant];
+        // The tree turns, and its crown with it.
+        lot.objects[1].yaw = TAU / 4.;
         let mut objects = LotObjects::new(&lot, 32.)?;
         let eye = [12., 2., 7.];
         let camera = CameraView::look_at(eye, [12., 2., 6.], 1., [0.1, 40.])?;
@@ -2126,12 +2142,22 @@ mod tests {
         let ellipse = TAU / 2. * 1.5 * 1.;
         let covered: f32 = crown.iter().copied().map(area).sum();
         assert!((0.95..1.).contains(&(covered / ellipse)), "{covered}");
-        let [low, high] = [f32::min, f32::max].map(|pick| {
-            (crown.iter().flatten().map(|corner| corner[0]))
-                .reduce(pick)
-                .unwrap()
-        });
-        assert_eq!([low, high], [19., 22.]);
+        let edges = |axis: usize| {
+            [f32::min, f32::max].map(|pick| {
+                (crown.iter().flatten().map(|corner| corner[axis]))
+                    .reduce(pick)
+                    .unwrap()
+            })
+        };
+        for (edge, wanted) in [(edges(0), [19., 21.]), (edges(2), [5., 8.])] {
+            assert!((edge[0] - wanted[0]).abs() < 1e-4, "{edge:?}");
+            assert!((edge[1] - wanted[1]).abs() < 1e-4, "{edge:?}");
+        }
+        objects.placements[1].yaw = 0.6;
+        let mut turned = Vec::new();
+        objects.rain_sheets(&frame, eye, &mut turned);
+        let same: f32 = turned.into_iter().map(area).sum();
+        assert!((same - covered).abs() < 1e-3, "{same} {covered}");
         let mut far = Vec::new();
         objects.rain_sheets(&frame, [120., 2., 7.], &mut far);
         assert!(far.is_empty());

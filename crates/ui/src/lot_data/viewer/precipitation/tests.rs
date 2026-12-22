@@ -1,6 +1,6 @@
 //! Rain over a saved house with the installed models. Pictures go to
 //! `OPENHOOD_TEST_FRAME_OUTPUT` when it is set, never to the repository.
-use std::{path::Path, time::Instant};
+use std::{collections::BTreeSet, path::Path, time::Instant};
 
 use anyhow::{ensure, Context, Result};
 use glam::Vec3;
@@ -254,7 +254,16 @@ fn rain_falls_round_a_saved_house_and_not_in_it() -> Result<()> {
         save(&format!("{name}-rain"), &rain)?;
         assert_eq!(changed(&dry, &rain) > 0, wet, "{name}");
     }
-    // From the hall below the roof, and from there into the open yard.
+    // From the hall below the roof, and from there into the yard. Crowns reach
+    // over this part of it, so the trees have to go.
+    let plants: BTreeSet<_> = (stage.lot.objects.trees().iter())
+        .map(|&(id, ..)| id)
+        .collect();
+    let owners: Vec<_> = (0..stage.lot.objects.placements_len())
+        .filter_map(|index| stage.lot.objects.owner(index))
+        .filter_map(|(id, owner)| plants.contains(&id).then_some(owner))
+        .collect();
+    stage.lot.objects.set_suppressed_models(&owners);
     let eye = [6., floor + 1.6, 13.];
     for (name, ahead, wet) in [("hall", 1., false), ("yard", -1.6, true)] {
         let [x, y, z] = eye;
