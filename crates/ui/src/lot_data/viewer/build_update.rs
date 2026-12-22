@@ -160,6 +160,11 @@ impl OpenLot {
             self.interior_lightmaps.invalidate();
             self.structure_issues.extend(cuts.issues);
             build.doors = cuts.doors;
+            if let Some(probe) = &mut self.exterior_probe {
+                probe.objects.set_gates(cuts.gates.clone());
+                probe.requested_at = None;
+            }
+            self.objects.set_gates(cuts.gates);
         }
         build.overrides = next.openings;
         build.force = next.force_door_check;

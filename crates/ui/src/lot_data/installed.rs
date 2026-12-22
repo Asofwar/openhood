@@ -14,10 +14,11 @@ use oh_world::lot::{
 };
 use oh_world::lot_detail::Status;
 
-use super::structures::WallHeights;
+use super::structures::{WallHeights, HALF_WALL_HEIGHT};
 
 mod attachments;
 pub(super) mod daylight;
+pub(super) mod fences;
 pub(super) mod finishes;
 pub(super) mod lot_context;
 pub(super) mod lot_paint;
@@ -648,7 +649,12 @@ fn read_walls(
             let product = (keys.get(&row.metadata).copied())
                 .filter(|key| key.type_id == catalog_wall::TYPE)
                 .filter(|_| (roofs.iter()).any(|roof| roofs::may_cut(roof, from.floor, positions)));
+            let half_wall =
+                (keys.get(&row.metadata).copied()).filter(|key| key.type_id == objd::build::FENCE);
             let [top_a, top_b] = [(a, bottom_a), (b, bottom_b)].map(|([x, z], bottom)| {
+                if half_wall.is_some() {
+                    return bottom + HALF_WALL_HEIGHT;
+                }
                 heights
                     .sample(next, x, z)
                     .filter(|&top| product.is_none() || top > bottom)
@@ -672,6 +678,7 @@ fn read_walls(
                 WallHeights {
                     bottom: [bottom_a, bottom_b],
                     top: [top_a, top_b],
+                    half_wall,
                 },
             );
             spec.walls.push(WallSpec {
@@ -809,6 +816,7 @@ fn add_platform_walls(
             WallHeights {
                 bottom,
                 top: bottom.map(|height| height + PLATFORM_WALL_HEIGHT),
+                half_wall: None,
             },
         );
         spec.walls.push(WallSpec {
@@ -1255,6 +1263,14 @@ fn object_spec(
     })
 }
 
+/// The installed model a model proxy names, the full one before a single detail level.
+fn proxy_model(vfs: &oh_vfs::Vfs, proxy: &[u8]) -> Result<Option<Tgi>> {
+    Ok(objd::parse_vpxy(proxy)?
+        .into_iter()
+        .filter(|key| matches!(key.type_id, types::MODL | types::MLOD) && vfs.get(key).is_some())
+        .min_by_key(|key| key.type_id != types::MODL))
+}
+
 fn resource(package: &Package, key: Tgi) -> Result<Cow<'_, [u8]>> {
     let entry = package
         .entries()
@@ -1523,6 +1539,17 @@ mod tests {
     /// Reads a lot of two walls on a 5 by 5 grid; `rooms` is its room graph resource.
     /// Returns the walls' labels and the notes.
     fn walls_beside(rooms: Option<&[u8]>) -> Result<(Labels, Vec<String>)> {
+        let (labels, notes, heights) = walls_of(catalog_wall::TYPE, rooms)?;
+        assert!(heights
+            .values()
+            .all(|wall| wall.top == [3.; 2] && wall.half_wall.is_none()));
+        Ok((labels, notes))
+    }
+
+    type Heights = BTreeMap<u32, WallHeights>;
+
+    /// The same lot whose edges name a product of type `product`.
+    fn walls_of(product: u32, rooms: Option<&[u8]>) -> Result<(Labels, Vec<String>, Heights)> {
         static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!("oh-ui-walls-{}-{next}", std::process::id()));
@@ -1554,7 +1581,7 @@ mod tests {
         };
         package.add(sides_key, &sides, false)?;
         let mut keys = vec![3, 0, 0];
-        keys.extend([1, catalog_wall::TYPE, 0].map(u32::to_le_bytes).concat());
+        keys.extend([1, product, 0].map(u32::to_le_bytes).concat());
         keys.extend(9u64.to_le_bytes());
         keys.extend(1u16.to_le_bytes());
         package.add(lot::companion_key(key, types::LOT_KEYS), &keys, false)?;
@@ -1568,6 +1595,7 @@ mod tests {
         spec.size = [5, 5];
         spec.walls.clear();
         let (mut upper, mut labels) = (Vec::new(), BTreeMap::new());
+        let mut wall_heights = BTreeMap::new();
         let (skipped, _, notes) = read_walls(
             &Package::open(&path)?,
             (key, 0),
@@ -1575,12 +1603,25 @@ mod tests {
             &mut spec,
             &mut upper,
             &mut labels,
-            &mut BTreeMap::new(),
+            &mut wall_heights,
         )?;
         std::fs::remove_file(&path)?;
         assert!(skipped.is_empty(), "{skipped:?}");
         assert_eq!(spec.walls.len(), 2);
-        Ok((labels, notes))
+        Ok((labels, notes, wall_heights))
+    }
+
+    #[test]
+    fn a_fence_edge_is_read_as_a_low_wall_of_its_preset() -> Result<()> {
+        let rooms = room_graph(&[[1., 1.], [2., 1.]], &[], [0; 2]);
+        let (_, notes, heights) = walls_of(objd::build::FENCE, Some(&rooms))?;
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(heights.len(), 2);
+        for wall in heights.values() {
+            assert_eq!((wall.bottom, wall.top), ([0.; 2], [1.025; 2]));
+            assert_eq!(wall.half_wall.map(|key| key.instance), Some(9));
+        }
+        Ok(())
     }
 
     /// A wall graph resource on floor 0 whose edges all carry `labels`.

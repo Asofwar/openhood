@@ -14,6 +14,15 @@ use super::{grid_point, push_face, xyz, WallHeights, WallSide};
 /// wall line (local analysis of TS3W.exe 1.67.2).
 pub const WALL_THICKNESS: f32 = 0.15;
 
+/// Full thickness of the low wall that some fence presets name, in meters.
+const HALF_WALL_THICKNESS: f32 = 0.13;
+
+/// Height of that low wall above the floor at each of its ends, in meters.
+pub(in crate::lot_data) const HALF_WALL_HEIGHT: f32 = 1.025;
+
+/// Height one repeat of a wall texture covers on a low wall, in meters.
+const TEXTURE_HEIGHT: f32 = 3.;
+
 /// Top cap color: the default `wallTopColor` of the `WallTop` effect, 0.25 in linear
 /// light, stored as an sRGB texel. The cap shader uses no texture.
 pub(super) const WALL_TOP_COLOR: [u8; 4] = [137, 137, 137, 255];
@@ -22,8 +31,9 @@ pub(super) const WALL_TOP_COLOR: [u8; 4] = [137, 137, 137, 255];
 /// It lies past the cap edge, inside the neighboring cell.
 const CAP_PROBE: f32 = 0.25;
 
-/// A shared wall endpoint: level, bottom elevation bits and grid point.
-type JoinNode = (u32, u32, [u32; 2]);
+/// A shared wall endpoint: level, whether the wall is low, bottom elevation bits
+/// and grid point.
+type JoinNode = (u32, bool, u32, [u32; 2]);
 
 /// Longest miter, in half thicknesses, kept at a sharp corner.
 const MITER_LIMIT: f32 = 4.;
@@ -43,34 +53,36 @@ pub(in crate::lot_data) struct WallEnds {
 /// Computes the mitered ends of every wall where it meets other walls of its floor.
 ///
 /// Walls join when they share a grid endpoint, a level and a bottom elevation at that
-/// endpoint (`elevation` gives a wall's bottom at its `from` and `to` ends). Each
+/// endpoint, as `heights` gives it. Low walls join only each other, as in the
+/// original, so an ordinary wall stays closed where a low wall meets it. Each
 /// side is cut where it meets the nearest side of the neighboring wall around that
 /// endpoint, so L corners close, T junctions butt into the through wall and straight
 /// runs continue unchanged.
 pub(in crate::lot_data) fn wall_joins(
     walls: &[WallSpec],
     cell: f32,
-    elevation: impl Fn(&WallSpec) -> [f32; 2],
+    heights: impl Fn(&WallSpec) -> WallHeights,
 ) -> Vec<WallEnds> {
-    let half = WALL_THICKNESS * 0.5;
     let mut nodes: BTreeMap<JoinNode, Vec<(usize, Vec2)>> = BTreeMap::new();
     for (index, wall) in walls.iter().enumerate() {
         let along = (grid_point(wall.to, cell) - grid_point(wall.from, cell)).normalize_or_zero();
         if along == Vec2::ZERO {
             continue;
         }
-        let bottom = elevation(wall).map(f32::to_bits);
+        let heights = heights(wall);
+        let bottom = heights.bottom.map(f32::to_bits);
         for (point, outgoing, bottom) in
             [(wall.from, along, bottom[0]), (wall.to, -along, bottom[1])]
         {
             nodes
-                .entry((wall.level, bottom, point))
+                .entry((wall.level, heights.half_wall.is_some(), bottom, point))
                 .or_default()
                 .push((index, outgoing));
         }
     }
     let mut ends = vec![WallEnds::default(); walls.len()];
-    for incident in nodes.values() {
+    for ((_, low, ..), incident) in &nodes {
+        let half = half_thickness(*low);
         for &(index, outgoing) in incident {
             let at_start = outgoing
                 .dot(grid_point(walls[index].to, cell) - grid_point(walls[index].from, cell))
@@ -114,6 +126,15 @@ pub(in crate::lot_data) fn wall_joins(
         }
     }
     ends
+}
+
+/// Distance from a wall's grid line to each of its sides.
+fn half_thickness(low: bool) -> f32 {
+    0.5 * if low {
+        HALF_WALL_THICKNESS
+    } else {
+        WALL_THICKNESS
+    }
 }
 
 /// Distance along `u` from the shared endpoint where the line `offset + t·u` crosses
@@ -199,7 +220,7 @@ impl WallGeometry<'_> {
 
     fn point(&self, fraction: f32, side: usize) -> Vec2 {
         let along = self.to - self.from;
-        let offset = along.perp().normalize() * (WALL_THICKNESS * 0.5);
+        let offset = along.perp().normalize() * half_thickness(self.heights.half_wall.is_some());
         let offset = if side == 0 { offset } else { -offset };
         self.from + along * self.reach(fraction, side) + offset
     }
@@ -210,7 +231,11 @@ impl WallGeometry<'_> {
             WallSide::Front => 0,
             WallSide::Back => 1,
         };
-        let height = self.wall.height;
+        // A low wall shows the bottom of its texture at the scale of a full storey.
+        let height = match self.heights.half_wall {
+            Some(_) => TEXTURE_HEIGHT,
+            None => self.wall.height,
+        };
         let along = (self.to - self.from).normalize();
         let normal = along.perp() * if side == 0 { 1. } else { -1. };
         let columns = self.columns();
@@ -342,11 +367,12 @@ mod tests {
         WallHeights {
             bottom: [elevation; 2],
             top: [elevation + height; 2],
+            half_wall: None,
         }
     }
 
     fn joins(walls: &[WallSpec]) -> Vec<WallEnds> {
-        wall_joins(walls, 1., |_| [0.; 2])
+        wall_joins(walls, 1., |_| flat(0., 3.))
     }
 
     const HALF: f32 = WALL_THICKNESS * 0.5;
@@ -425,8 +451,51 @@ mod tests {
         let ends = joins(&[wall(0, [0, 0], [2, 0]), upper]);
         assert_eq!(ends[0].free, [true, true]);
         let walls = [wall(0, [0, 0], [2, 0]), wall(1, [2, 0], [2, 2])];
-        let ends = wall_joins(&walls, 1., |wall| [wall.id as f32; 2]);
+        let ends = wall_joins(&walls, 1., |wall| flat(wall.id as f32, 3.));
         assert_eq!(ends[0].free, [true, true]);
+    }
+
+    fn low(elevation: f32) -> WallHeights {
+        WallHeights {
+            half_wall: Some("0418FE2A:00000000:AEA22B2BC2D2228D".parse().unwrap()),
+            ..flat(elevation, HALF_WALL_HEIGHT)
+        }
+    }
+
+    #[test]
+    fn a_low_wall_joins_low_walls_and_leaves_a_full_wall_closed() {
+        let walls = [
+            wall(0, [0, 0], [2, 0]),
+            wall(1, [2, 0], [4, 0]),
+            wall(2, [4, 0], [4, 2]),
+        ];
+        let heights = |wall: &WallSpec| if wall.id == 0 { flat(0., 3.) } else { low(0.) };
+        let ends = wall_joins(&walls, 1., heights);
+        assert_eq!(ends[0].free, [true, true]);
+        assert_eq!(ends[1].free, [true, false]);
+        assert_eq!(ends[1].end.map(f32::abs), [HALF_WALL_THICKNESS / 2.; 2]);
+    }
+
+    #[test]
+    fn a_low_wall_is_thinner_and_shows_the_bottom_of_its_texture() {
+        let mut half = wall(0, [0, 0], [4, 0]);
+        half.height = HALF_WALL_HEIGHT;
+        let geometry = WallGeometry {
+            wall: &half,
+            from: Vec2::ZERO,
+            to: Vec2::new(4., 0.),
+            heights: low(2.),
+            ends: &WallEnds::default(),
+        };
+        let mut side = Mesh::default();
+        geometry.side_faces(&mut side, WallSide::Front, half.height);
+        assert_eq!(side.positions.len(), side.uvs.len());
+        for (position, uv) in side.positions.iter().zip(&side.uvs) {
+            assert_eq!(position[2], HALF_WALL_THICKNESS / 2.);
+            let up = position[1] - 2.;
+            assert!(up.abs() < 1e-5 || (up - 1.025).abs() < 1e-5, "{up}");
+            assert!((uv[1] - (1. - up / 3.)).abs() < 1e-5, "{uv:?} at {up}");
+        }
     }
 
     #[test]
@@ -500,6 +569,7 @@ mod tests {
             heights: WallHeights {
                 bottom: [0., 1.],
                 top: [3., 4.],
+                half_wall: None,
             },
             ends: &ends,
         };

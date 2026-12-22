@@ -292,12 +292,7 @@ impl Stairs {
             let source = vfs
                 .get(&proxy)
                 .with_context(|| format!("missing stair proxy {proxy}"))?;
-            let model = objd::parse_vpxy(&vfs.read(&source)?)?
-                .into_iter()
-                .filter(|key| {
-                    matches!(key.type_id, types::MODL | types::MLOD) && vfs.get(key).is_some()
-                })
-                .min_by_key(|key| key.type_id != types::MODL)
+            let model = super::proxy_model(vfs, &vfs.read(&source)?)?
                 .with_context(|| format!("no model for stair proxy {proxy}"))?;
             models.insert(proxy, model);
             Ok(Some(model))
