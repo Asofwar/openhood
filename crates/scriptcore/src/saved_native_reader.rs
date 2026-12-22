@@ -2415,7 +2415,7 @@ struct DynamicObject {
     scene_floor: Option<([f32; 3], SavedPlacedLocation)>,
 }
 
-#[cfg(any(native_stubs, test))]
+#[cfg(test)]
 pub(super) fn stage_object(
     catalog: Tgi,
     visual: Option<Tgi>,
@@ -2464,7 +2464,7 @@ pub(super) struct CatalogModel {
     pub(super) lighting: Option<bool>,
 }
 
-#[cfg(any(native_stubs, test))]
+#[cfg(test)]
 pub(super) fn stage_catalog_object(
     catalog: Tgi,
     model: CatalogModel,

@@ -59,6 +59,12 @@ impl SavedDriver {
         self.displace(role)
     }
 
+    /// Keeps an effect a clip started. It goes with the driver, like a prop.
+    pub(crate) fn keep_effect(&mut self, start: u32, object: u64) {
+        self.bindings.insert(start, object);
+        self.owned_props.insert(start);
+    }
+
     #[cfg(test)]
     pub(crate) fn own_role(&mut self, role: u32) {
         self.owned_props.insert(role);

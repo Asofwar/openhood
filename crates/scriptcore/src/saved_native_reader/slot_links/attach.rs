@@ -332,7 +332,7 @@ pub(in crate::saved_native_reader) fn attach_bone_in(
         return Ok(NO_COMPONENT);
     }
     let bone = link.slot_hash;
-    attach_joint(reader, child, local, bone, false)
+    attach_joint(reader, child, local, bone, None)
 }
 
 /// Attaches an object to a bone the way the clips do. A slot of the parent
@@ -371,28 +371,33 @@ pub(in crate::saved_native_reader) fn attach_to_joint(
         }),
         ..offset
     };
-    let containment = slot.is_some_and(|slot| slot.flags.is_some());
-    attach_joint(reader, child, local, bone, containment)
+    let slot = slot.map(|slot| (slot.flags.is_some(), slot.matrix));
+    attach_joint(reader, child, local, bone, slot)
 }
 
-/// The child and the owner in `local` are known to exist.
+/// The child and the owner in `local` are known to exist. A `slot` on the bone
+/// is given with whether it is a containment slot and with its frame. That
+/// frame is the bone of an owner that has no rig.
 fn attach_joint(
     reader: &mut Reader,
     child: u64,
     local: NativeTransform,
     bone: u32,
-    containment: bool,
+    slot: Option<(bool, [[f32; 4]; 3])>,
 ) -> Result<i32> {
     let link = local.parent.context("missing bone owner")?;
     if bone == 0 {
         return Ok(NO_BONE);
     }
-    let Some(joint) = Joint::new(reader, link, bone) else {
+    let joint = Joint::new(reader, link, bone);
+    let frame = match &joint {
+        Some(joint) => joint.resolve(reader)?,
+        None => slot.map(|(_, frame)| frame),
+    };
+    let Some(frame) = frame else {
         return Ok(NO_BONE);
     };
-    let Some(frame) = joint.resolve(reader)? else {
-        return Ok(NO_BONE);
-    };
+    let containment = slot.is_some_and(|(containment, _)| containment);
     let bases = super::super::motion::shape_bases(reader, child);
     let before = super::super::motion::subtree_insertions(reader, child);
     let status = reader
@@ -401,7 +406,7 @@ fn attach_joint(
         .context("unresolved bone attachment")?;
     super::super::motion::reindex_moved(reader, before);
     if status == SlotAttachment::Attached {
-        attached(reader, child, link.guid, Some(joint));
+        attached(reader, child, link.guid, joint);
     } else if status == SlotAttachment::Unchanged {
         reader.query_revision = reader.query_revision.wrapping_add(1);
     }

@@ -68,6 +68,18 @@ pub struct Attachment {
     pub origin: [f32; 3],
 }
 
+/// The visual effect an [`EventKind::Effect`] event starts, and where. The
+/// event's name is the name of the effect.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EffectStart {
+    /// Name hash the effect is kept under until an event stops it.
+    pub start: u32,
+    /// Name hash of the role whose object carries the effect.
+    pub target: u32,
+    /// Name hash of the carrier's bone.
+    pub bone: u32,
+}
+
 /// One timed event of a clip.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Event<'a> {
@@ -132,12 +144,28 @@ impl Event<'_> {
         })
     }
 
-    /// Name hash of the role an unparent or destroy event acts on. `None`
-    /// for the other types.
+    /// The data of an effect event. `None` for the other types.
+    pub fn effect(&self) -> Option<EffectStart> {
+        if self.kind != EventKind::Effect {
+            return None;
+        }
+        let name = |index: usize| word(self.payload, index * 4, "event effect").ok();
+        Some(EffectStart {
+            start: name(2)?,
+            target: name(3)?,
+            bone: name(4)?,
+        })
+    }
+
+    /// Name hash of the role an unparent or destroy event acts on, or of the
+    /// effect that is stopped. `None` for the other types.
     pub fn role(&self) -> Option<u32> {
-        matches!(self.kind, EventKind::Unparent | EventKind::DestroyProp)
-            .then(|| word(self.payload, 0, "event role").ok())
-            .flatten()
+        matches!(
+            self.kind,
+            EventKind::Unparent | EventKind::DestroyProp | EventKind::StopEffect
+        )
+        .then(|| word(self.payload, 0, "event role").ok())
+        .flatten()
     }
 
     /// The name in a sound event, without its zero byte. `None` for the other

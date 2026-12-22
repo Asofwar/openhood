@@ -1,13 +1,14 @@
 //! Clips attach the objects of a driver's roles to bones, release them,
-//! destroy the driver's own props and let objects sound.
+//! destroy the driver's own props, let objects sound and show effects.
 
+use super::super::swarm::{create_in, transition_in};
 use super::super::{
     motion, record_unimplemented_in, slot_links, start_target_sound, Reader, CLIP_SOUND,
 };
 use super::{listening_driver, props, query_trace, Origin};
 use crate::saved_sacs::{BoneLink, ClipAction, Listener, PreviousLink, RoleAction};
 use anyhow::{Context, Result};
-use oh_world::native_objects::NativeTransform;
+use oh_world::native_objects::{effect::EffectCommand, NativeTransform};
 
 /// Name hashes of the roles a sound event looks for: `object` and `surface`.
 const OBJECT_ROLE: u32 = 0xb61d_e6b4;
@@ -68,6 +69,8 @@ pub(super) fn resolve(
                 name,
             })
         }
+        // An effect goes with its driver, and that driver is leaving.
+        RoleAction::Effect { .. } | RoleAction::StopEffect { .. } => None,
     }
 }
 
@@ -88,6 +91,27 @@ fn current_link(reader: &Reader, object: u64) -> Option<PreviousLink> {
 /// Gives back a sound, which only [`play`] can start.
 pub(super) fn carry_out(reader: &mut Reader, action: ClipAction) -> Option<ClipAction> {
     match action {
+        ClipAction::Role {
+            listener,
+            action:
+                RoleAction::Effect {
+                    start,
+                    target,
+                    link,
+                    name,
+                },
+        } => start_effect(reader, listener, start, target, link, &name)?,
+        ClipAction::Role {
+            listener,
+            action: RoleAction::StopEffect { start },
+        } => {
+            let effect = listening_driver(reader, listener)?.role_object(start)?;
+            reader.world.effect(effect)?;
+            if query_trace() {
+                eprintln!("CLIP_EVENT_EFFECT object={effect:016X} action=stop");
+            }
+            transition_in(reader, effect, EffectCommand::Stop { transition: 0 });
+        }
         ClipAction::Role { listener, action } => {
             let action = resolve(reader, listener, action)?;
             return carry_out(reader, action);
@@ -116,6 +140,52 @@ pub(super) fn carry_out(reader: &mut Reader, action: ClipAction) -> Option<ClipA
         ClipAction::Script { .. } | ClipAction::Show(_) => {}
     }
     None
+}
+
+/// An effect started before under the same name starts again, wherever this
+/// event puts it. Without a carrier or its bone the effect stays where it is.
+fn start_effect(
+    reader: &mut Reader,
+    listener: Listener,
+    start: u32,
+    target: u32,
+    link: BoneLink,
+    name: &str,
+) -> Option<()> {
+    let driver = listening_driver(reader, listener)?;
+    let (held, target) = (driver.role_object(start), driver.role_object(target));
+    let held = held.filter(|&object| reader.world.handle_for_guid(object).is_some());
+    let effect = match held {
+        Some(object) => {
+            reader.world.effect(object)?;
+            object
+        }
+        None => {
+            let effect = create_in(reader, name.to_owned())?;
+            listening_driver(reader, listener)?.keep_effect(start, effect);
+            effect
+        }
+    };
+    if query_trace() {
+        let target = target.unwrap_or_default();
+        eprintln!(
+            "CLIP_EVENT_EFFECT object={effect:016X} action=start name={name:?} target={target:016X} bone={:08X}",
+            link.bone
+        );
+    }
+    if let Some(target) = target {
+        // No script knows of the effect, so a lost place stops nothing.
+        if let Err(error) = attach(reader, effect, target, link) {
+            eprintln!("Cannot attach effect {name:?} at a clip event: {error:#}");
+        }
+    }
+    transition_in(reader, effect, EffectCommand::Stop { transition: 0 });
+    let command = EffectCommand::Start {
+        transition: 0,
+        notify: false,
+    };
+    transition_in(reader, effect, command);
+    Some(())
 }
 
 /// Starts the sound of an event of the clip that `object` plays. Name

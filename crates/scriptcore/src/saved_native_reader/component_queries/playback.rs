@@ -185,6 +185,33 @@ fn role_action(event: &Event<'_>, mirrored: bool) -> Option<RoleAction> {
             role: event.role()?,
         });
     }
+    let link = |bone, offset| BoneLink {
+        bone,
+        offset,
+        occupy: event.occupies(),
+        keep: event.restores(),
+        mirrored,
+    };
+    if event.kind == EventKind::StopEffect {
+        return Some(RoleAction::StopEffect {
+            start: event.role()?,
+        });
+    }
+    if let Some(effect) = event.effect() {
+        let offset = NativeTransform {
+            position: [0.; 3],
+            rotation: [0., 0., 0., 1.],
+            parent: None,
+        };
+        let mut link = link(effect.bone, offset);
+        (link.occupy, link.keep) = (false, false);
+        return Some(RoleAction::Effect {
+            start: effect.start,
+            target: effect.target,
+            link,
+            name: std::str::from_utf8(event.name).ok()?.into(),
+        });
+    }
     if event.kind == EventKind::Unparent {
         return Some(RoleAction::Detach {
             role: event.role()?,
@@ -196,17 +223,14 @@ fn role_action(event: &Event<'_>, mirrored: bool) -> Option<RoleAction> {
     Some(RoleAction::Attach {
         child: attachment.child,
         parent: attachment.parent,
-        link: BoneLink {
-            bone: attachment.bone,
-            offset: NativeTransform {
+        link: link(
+            attachment.bone,
+            NativeTransform {
                 position: attachment.origin,
                 rotation: slot_rotation(x, y, z),
                 parent: None,
             },
-            occupy: event.occupies(),
-            keep: event.restores(),
-            mirrored,
-        },
+        ),
     })
 }
 
@@ -239,7 +263,11 @@ impl PendingEvents {
                         id: event.id,
                     },
                     EventKind::Visibility => ClipAction::Show(event.shows()?),
-                    EventKind::Parent | EventKind::Unparent | EventKind::DestroyProp => {
+                    EventKind::Parent
+                    | EventKind::Unparent
+                    | EventKind::DestroyProp
+                    | EventKind::Effect
+                    | EventKind::StopEffect => {
                         let (listener, mirrored) = driver?;
                         ClipAction::Role {
                             listener,

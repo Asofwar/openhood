@@ -21,7 +21,11 @@ const BARE_AT: [f32; 3] = [0., 1., 0.];
 const PARENT: u32 = 1;
 const UNPARENT: u32 = 2;
 const SOUND: u32 = 3;
+const EFFECT: u32 = 5;
 const DESTROY: u32 = 9;
+const STOP_EFFECT: u32 = 10;
+/// The name an effect is kept under.
+const SPARKS: u32 = 77;
 const DISABLED: u32 = 0x1000;
 const RESTORE: u32 = 0x2000;
 const OCCUPY: u32 = 0x4000;
@@ -400,6 +404,102 @@ fn a_sound_that_cannot_be_built_does_not_stop_the_session() -> Result<()> {
     assert!(reader::begin_initialization(world));
     enter(handle);
     assert_eq!(unsupported(), [""; 0]);
+    Ok(())
+}
+
+/// Starts an effect without a name at a bone of the shelf. The renderer
+/// builds nothing for it. The words hold no name, an empty one is stored.
+fn sparks(bone: u32) -> [u32; 6] {
+    [0, 0, SPARKS, SOURCE, bone, 0]
+}
+
+fn effect(handle: u32) -> Option<u64> {
+    with_driver(handle, |driver| driver.role_object(SPARKS)).flatten()
+}
+
+fn started(effect: u64) -> bool {
+    reader::swarm::has_started(effect) == 1
+}
+
+#[test]
+fn an_effect_starts_at_a_bone_and_stops_under_its_name() -> Result<()> {
+    stage!(
+        handle,
+        &[
+            (EFFECT, 1, 0., &sparks(HELD)),
+            (STOP_EFFECT, 2, 0.25, &[SPARKS, 0]),
+            (EFFECT, 3, 0.375, &sparks(BARE)),
+        ]
+    );
+    enter(handle);
+    let first = effect(handle).expect("an effect");
+    assert!(started(first));
+    let place = |object| active(|reader| reader.world.world_pose(object).unwrap().position);
+    assert_eq!(place(first), HELD_AT);
+    // It shares the hand with whatever is held there.
+    assert_eq!(holder(HOST), None);
+    play(0.25);
+    assert!(!started(first));
+    play(0.125);
+    assert_eq!(effect(handle), Some(first));
+    assert!(started(first));
+    assert_eq!(place(first), BARE_AT);
+    close(handle);
+    play(60.);
+    play(60.);
+    sacs::update_sacs();
+    assert!(!driver_lives(handle));
+    assert_eq!(reader::object_is_valid(first), 0);
+    assert_eq!(unsupported(), [""; 0]);
+    Ok(())
+}
+
+#[test]
+fn an_object_without_a_skeleton_carries_an_effect_in_its_slot() -> Result<()> {
+    stage!(handle, &[(EFFECT, 1, 0., &sparks(HELD))]);
+    active(|reader| reader.animation_rigs.remove(&HOST));
+    enter(handle);
+    let effect = effect(handle).expect("an effect");
+    let link = reader::parent_attachment(effect).flatten();
+    assert_eq!(
+        link.map(|link| (link.guid, link.slot_hash)),
+        Some((HOST, SLOT))
+    );
+    assert_eq!(unsupported(), [""; 0]);
+    Ok(())
+}
+
+/// Prints how many effects of the installed game's clips can be read.
+#[test]
+#[ignore = "uses the installed game through the player mount"]
+fn installed_clip_effects_are_read() -> Result<()> {
+    use std::collections::BTreeMap;
+    let vfs = crate::resources::player_vfs()?;
+    let mut names = BTreeMap::<String, usize>::new();
+    for entry in vfs.iter_type(types::CLIP) {
+        let Ok(bytes) = vfs.read(&entry) else {
+            continue;
+        };
+        let Ok(table) = oh_formats::clip::parse_events(&bytes) else {
+            continue;
+        };
+        for event in table.events.iter().filter(|event| event.effect().is_some()) {
+            *names
+                .entry(String::from_utf8_lossy(event.name).into_owned())
+                .or_default() += 1;
+        }
+    }
+    let mut found = BTreeMap::<String, [usize; 2]>::new();
+    for (name, events) in &names {
+        let kind = match oh_assets::swarm::load_particle_effect(vfs, name) {
+            Ok(Some(_)) => "read".into(),
+            Ok(None) => "unknown".into(),
+            Err(error) => format!("error {error:#}"),
+        };
+        let count = found.entry(kind).or_default();
+        *count = [count[0] + 1, count[1] + events];
+    }
+    eprintln!("R75 clip effects names={} {found:#?}", names.len());
     Ok(())
 }
 

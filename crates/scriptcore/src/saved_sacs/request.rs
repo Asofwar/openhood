@@ -138,11 +138,26 @@ pub(crate) enum RoleAction {
         link: BoneLink,
     },
     /// With `restore`, the object goes back to the link an attachment kept.
-    Detach { role: u32, restore: bool },
+    Detach {
+        role: u32,
+        restore: bool,
+    },
     /// Only a prop of the driver itself.
-    Destroy { role: u32 },
+    Destroy {
+        role: u32,
+    },
     /// The roles named `object` and `surface` say what sounds and on what.
     Sound(Arc<str>),
+    /// Starts a visual effect that the driver keeps under the name `start`.
+    Effect {
+        start: u32,
+        target: u32,
+        link: BoneLink,
+        name: Arc<str>,
+    },
+    StopEffect {
+        start: u32,
+    },
 }
 
 /// How a clip attaches an object to a bone.

@@ -1,4 +1,4 @@
-use oh_formats::clip::{parse_events, Error, EventKind};
+use oh_formats::clip::{parse_events, EffectStart, Error, EventKind};
 use proptest::prelude::*;
 
 struct Record {
@@ -290,4 +290,42 @@ proptest! {
             let _ = parse_events(&bytes);
         }
     }
+}
+
+#[test]
+fn effects_are_named_by_what_starts_and_stops_them_and_a_sound_by_its_name() {
+    let record = |kind, payload, id| Record {
+        kind,
+        payload,
+        ..script(id, 0.)
+    };
+    let mut bytes = resource(
+        0x103,
+        3,
+        &[record(5, 24, 1), record(10, 8, 2), record(3, 128, 3)],
+    );
+    let data = 64 + 28 + 8;
+    for index in 0..6 {
+        bytes[data + index * 4..][..4].copy_from_slice(&(index as u32).to_le_bytes());
+    }
+    let sound = data + 24 + 36 + 8 + 36;
+    bytes[sound..][..6].copy_from_slice(b"step\0x");
+    let table = parse_events(&bytes).unwrap();
+    let [start, stop, step] = &table.events[..] else {
+        panic!("{table:?}")
+    };
+    let expected = EffectStart {
+        start: 2,
+        target: 3,
+        bone: 4,
+    };
+    assert_eq!((start.effect(), start.role()), (Some(expected), None));
+    assert_eq!((stop.effect(), stop.role()), (None, Some(0x0707_0707)));
+    assert_eq!(step.sound(), Some(&b"step"[..]));
+    assert_eq!((start.sound(), step.effect()), (None, None));
+
+    // A name may fill its field without a zero byte.
+    bytes[sound..][..128].fill(b'a');
+    let table = parse_events(&bytes).unwrap();
+    assert_eq!(table.events[2].sound(), Some(&[b'a'; 128][..]));
 }
