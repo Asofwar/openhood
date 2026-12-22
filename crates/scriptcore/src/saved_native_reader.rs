@@ -240,6 +240,13 @@ pub(crate) struct Reader {
     /// Samples already refused because the mixer could not decode them.
     #[cfg(native_stubs)]
     failed_samples: HashSet<String>,
+    /// Names and checks of the clip sounds already reported as unplayable.
+    #[cfg(native_stubs)]
+    clip_sound_failures: HashSet<(String, String)>,
+    /// The clips whose events started object sounds, by the sound's ID. An
+    /// ID stays here until another object sound takes it.
+    #[cfg(native_stubs)]
+    clip_sounds: HashMap<u32, Tgi>,
     /// Sounds made by `Audio_CreateSoundImpl` that wait for
     /// `Audio_StartSoundByIdImpl`, with the event's name and voice; `None`
     /// when the create made no sound.
@@ -404,6 +411,10 @@ pub(crate) struct Reader {
     /// Saved and registered shape poses of moved or hidden routing owners.
     #[cfg(native_stubs)]
     shape_poses: HashMap<u64, motion::ShapePose>,
+    /// The areas on the lanes of platforms and pools that scripts have
+    /// switched. The engine builds them, so no resource describes them.
+    #[cfg(native_stubs)]
+    pub(crate) lanes: HashMap<u64, crate::footprints::FootprintState>,
     /// Owners moved without carrying their shapes, for the trace only.
     #[cfg(native_stubs)]
     footprint_lag: HashMap<u64, motion::FootprintLag>,
@@ -826,6 +837,10 @@ impl SavedNativeReader {
             #[cfg(native_stubs)]
             failed_samples: Default::default(),
             #[cfg(native_stubs)]
+            clip_sound_failures: HashSet::new(),
+            #[cfg(native_stubs)]
+            clip_sounds: HashMap::new(),
+            #[cfg(native_stubs)]
             created_sounds: HashMap::new(),
             #[cfg(native_stubs)]
             music: HashMap::new(),
@@ -962,6 +977,8 @@ impl SavedNativeReader {
             tree_bounds: HashMap::new(),
             #[cfg(native_stubs)]
             shape_poses: HashMap::new(),
+            #[cfg(native_stubs)]
+            lanes: HashMap::new(),
             #[cfg(native_stubs)]
             footprint_lag: HashMap::new(),
             #[cfg(native_stubs)]
@@ -2276,6 +2293,14 @@ pub(super) fn private_sim_frame(objects: &[u64]) -> Option<Vec<crate::sim_frame:
     Some(nodes)
 }
 
+/// The models of Sims for their portraits. Those need neither a place in the
+/// world nor a lot that is drawn, so a Sim at work has one too.
+#[cfg(native_stubs)]
+pub(super) fn portrait_sims(sims: &[u64]) -> Option<Vec<crate::sim_frame::publish::Node>> {
+    let origin = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.], [0.; 3]];
+    sim_nodes(|_, guid| sims.contains(&guid).then_some((0, Some(origin))))
+}
+
 #[cfg(native_stubs)]
 pub(super) fn sculpture_pose(owner: u64) -> Option<crate::sim_frame::publish::Node> {
     sim_nodes(|_, guid| (owner == guid).then_some((0, None)))?.pop()
@@ -2415,7 +2440,7 @@ struct DynamicObject {
     scene_floor: Option<([f32; 3], SavedPlacedLocation)>,
 }
 
-#[cfg(any(native_stubs, test))]
+#[cfg(test)]
 pub(super) fn stage_object(
     catalog: Tgi,
     visual: Option<Tgi>,
@@ -2464,7 +2489,7 @@ pub(super) struct CatalogModel {
     pub(super) lighting: Option<bool>,
 }
 
-#[cfg(any(native_stubs, test))]
+#[cfg(test)]
 pub(super) fn stage_catalog_object(
     catalog: Tgi,
     model: CatalogModel,
@@ -2797,6 +2822,9 @@ fn destroy_dynamic_in(reader: &mut Reader, guid: u64) -> Option<bool> {
     if !reader.world.remove_dynamic(handle) {
         return refuse(reader, &"the world kept the object");
     }
+    if let Some(routing) = reader.routing.as_mut() {
+        routing.withdraw_created(guid);
+    }
     reader.object_tuning.forget(guid);
     reader.hand.forget(guid);
     world_weather::forget(reader, guid);
@@ -2956,6 +2984,7 @@ fn destroy_saved_in(reader: &mut Reader, guid: u64) -> Result<Option<bool>> {
     reader.footprints.remove(&guid);
     reader.footprint_lag.remove(&guid);
     reader.shape_poses.remove(&guid);
+    reader.lanes.remove(&guid);
     reader.components.remove(&guid);
     crate::sim_models::forget(guid);
     reader.animation_rigs.remove(&guid);
@@ -3110,6 +3139,7 @@ pub(crate) fn add_object_to_manager(guid: u64) {
     // Saved Audio still needs to know if the object left its manager previously.
     let pending = scene_entry::enter(reader, guid, ENTRY);
     reader.unmanaged.remove(&guid);
+    motion::place_created(reader, guid);
     let world = reader.handle;
     drop(readers);
     resume_object_sounds(world, guid, pending);
@@ -3210,6 +3240,15 @@ fn index_managed_body(reader: &mut Reader, handle: u32, guid: u64) {
     }
 }
 
+/// The matrix of the routing data and the lot's own frame round differently,
+/// by under half a millimetre in a saved world. TS3W goes by the frame, so it
+/// decides within this distance of an edge. Farther away both agree and the
+/// lot resource need not be read, as some callers ask every frame.
+#[cfg(native_stubs)]
+const LOT_EDGE: f32 = 0.01;
+
+/// The manager of a world position: the lot there, as [`saved_frame_lot`]
+/// finds it, or the global one.
 #[cfg(native_stubs)]
 fn manager_for_position(
     global: u64,
@@ -3238,11 +3277,17 @@ fn manager_for_position(
         if min_x != -0.5 || min_z != -0.5 || width.fract() != 0.0 || depth.fract() != 0.0 {
             return None;
         }
-        let [x, _, z] = lot.world_to_local([x, 0.0, z]);
-        if (0.0..=width).contains(&x)
-            && (0.0..=depth).contains(&z)
-            && selected.replace(lot.id()).is_some()
-        {
+        let [local_x, _, local_z] = lot.world_to_local([x, 0.0, z]);
+        let sides = [local_x, width - local_x, local_z, depth - local_z];
+        let inside = sides.into_iter().fold(f32::INFINITY, f32::min);
+        let package = (inside.abs() < LOT_EDGE).then(crate::save_resource_scope::active_package);
+        let holds = match package.transpose().ok()?.flatten() {
+            Some(package) => {
+                crate::save_handles::lot_frame_holds(&package, lot.id(), position).ok()?
+            }
+            None => inside >= 0.,
+        };
+        if holds && selected.replace(lot.id()).is_some() {
             return None;
         }
     }
@@ -3587,26 +3632,6 @@ const OUTSIDE_WORLD_HEIGHT: f32 = -100.;
 
 #[cfg(native_stubs)]
 type SavedPointLot = (std::sync::Arc<oh_dbpf::Package>, u64);
-
-#[cfg(native_stubs)]
-fn saved_point_lot(position: [f32; 3]) -> Option<Option<SavedPointLot>> {
-    if !position[0].is_finite() || !position[2].is_finite() {
-        return Some(None);
-    }
-    let Some(package) = crate::save_resource_scope::active_package().ok()? else {
-        return Some(None);
-    };
-    let readers = READERS.lock().ok()?;
-    let reader = readers.active.as_ref()?;
-    let lot = manager_for_position(
-        reader.global_object_group,
-        &reader.lot_ids,
-        reader.routing.as_ref(),
-        0,
-        position,
-    )?;
-    Some((lot != reader.global_object_group).then_some((package, lot)))
-}
 
 /// The lot `World_GetLotLocationImpl` reports for a world position, or the
 /// name of the check that could not decide it. `Ok(None)` is a point on no lot.
@@ -3970,15 +3995,20 @@ fn advance_sound_clock(reader: &mut Reader) {
 }
 
 /// Counts each sample the mixer could not decode as one refusal, named by
-/// its key. What the original answers then is not established.
+/// its key. What the original answers then is not established. A sample that
+/// only clips have sounded is reported once and not counted.
 #[cfg(native_stubs)]
 fn refuse_failed_samples(reader: &mut Reader) {
     // Nothing is refused before the initialization: the samples wait.
     if INITIALIZING_READER.load(Ordering::Acquire) != reader.handle {
         return;
     }
-    for (key, detail) in crate::object_audio::take_failed_samples() {
-        if reader.failed_samples.insert(key.clone()) {
+    for ((key, clip), detail) in crate::object_audio::take_failed_samples() {
+        if let Some(clip) = clip {
+            if !reader.failed_samples.contains(&key) {
+                report_clip_sound(reader, clip, "sample", &key, &detail);
+            }
+        } else if reader.failed_samples.insert(key.clone()) {
             refuse_script_sound(reader, "Audio_Mixer", "sample", &key, &detail);
         }
     }
@@ -4001,8 +4031,11 @@ fn continue_playlists(reader: &mut Reader) {
             }
             None => script_sound_source(reader, &event),
         };
+        // Ambient voices share the IDs of object sounds.
+        let clip = reader.clip_sounds.get(&handle).copied();
+        let clip = clip.filter(|_| number.is_none());
         let failed = match source {
-            Source::Resident(voice) => match voice.next_voice() {
+            Source::Resident(voice) => match voice.next_voice_for(clip) {
                 Some((clip, gain)) => {
                     reader.sounds.restart(handle, clip, gain);
                     continue;
@@ -4013,12 +4046,15 @@ fn continue_playlists(reader: &mut Reader) {
             Source::Deleted | Source::QualityRejected | Source::Unplayable => None,
         };
         reader.sounds.end_restart(handle);
-        match failed {
-            Some((check, detail)) if number.is_none() => {
+        match (failed, clip) {
+            (Some((check, detail)), Some(clip)) => {
+                report_clip_sound(reader, clip, check, &event, &detail);
+            }
+            (Some((check, detail)), None) if number.is_none() => {
                 refuse_script_sound(reader, ENTRY, check, &event, &detail);
             }
-            Some((check, detail)) => trace_silent_sound(ENTRY, check, &event, &detail),
-            None => {}
+            (Some((check, detail)), None) => trace_silent_sound(ENTRY, check, &event, &detail),
+            (None, _) => {}
         }
     }
 }
@@ -4195,10 +4231,11 @@ pub(crate) fn remove_object_from_manager(guid: u64) {
     // Both global and lot managers send the footprint exit (0x0A) before
     // scene exit (0x0C). A global object can still own shapes on a lot.
     let manager = manager_of_object(reader, guid);
+    let created = motion::builds_shape(reader, guid);
     if let Some(routing) = reader
         .routing
         .as_mut()
-        .filter(|routing| routing.has_owner(guid))
+        .filter(|routing| !created && routing.has_owner(guid))
     {
         let sends_exit = manager.is_some_and(|id| {
             id != 0 && (id == reader.global_object_group || reader.lot_ids.contains(&id))
@@ -4220,6 +4257,7 @@ pub(crate) fn remove_object_from_manager(guid: u64) {
     reader.spatial_guids.retain(|&candidate| candidate != guid);
     reader.object_tuning.forget(guid);
     reader.unmanaged.insert(guid, false);
+    motion::place_created(reader, guid);
     reader.query_revision = reader.query_revision.wrapping_add(1);
 }
 
@@ -4308,6 +4346,7 @@ fn resume_object_sounds(world: u32, owner: u64, pending: Vec<(u32, String)>) {
             RETAIN,
             Some(id),
             "Audio_StartObjectSoundImpl",
+            None,
         );
     }
 }
@@ -4340,7 +4379,14 @@ struct SoundRequest<'a> {
     target: Option<u64>,
     name: &'a str,
     flags: u32,
+    /// The clip whose event asks, with [`CLIP_SOUND`] as the entry.
+    clip: Option<Tgi>,
 }
+
+/// The entry of a sound that an event of a clip starts. No script knows of it
+/// or waits for it, so one that cannot play only leaves a line.
+#[cfg(native_stubs)]
+const CLIP_SOUND: &str = "clip_event";
 
 #[cfg(native_stubs)]
 impl SoundRequest<'_> {
@@ -4350,22 +4396,59 @@ impl SoundRequest<'_> {
         if INITIALIZING_READER.load(Ordering::Acquire) != reader.handle {
             return;
         }
-        if sacs::query_trace() {
+        let shown = match self.clip {
+            Some(_) => is_new_clip_failure(reader, check, self.name),
+            None => sacs::query_trace(),
+        };
+        if shown {
             eprintln!("{}", self.refusal_line(check, &detail()));
         }
-        record_unimplemented_in(reader, self.entry);
+        if self.clip.is_none() {
+            record_unimplemented_in(reader, self.entry);
+        }
     }
 
     fn refusal_line(&self, check: &str, detail: &str) -> String {
         let target = self
             .target
             .map_or_else(|| "none".to_owned(), |id| format!("{id:016X}"));
+        let clip = self.clip.map_or_else(String::new, clip_detail);
         format!(
             "AUDIO_FAIL entry={} check={check} object={:016X} target={target} \
-             name={:?} flags={}{detail}",
+             name={:?} flags={}{clip}{detail}",
             self.entry, self.owner, self.name, self.flags
         )
     }
+}
+
+#[cfg(native_stubs)]
+fn clip_detail(clip: Tgi) -> String {
+    format!(" clip={clip}")
+}
+
+/// Clips repeat, so each of their sounds is reported once.
+#[cfg(native_stubs)]
+fn is_new_clip_failure(reader: &mut Reader, check: &str, name: &str) -> bool {
+    let failure = (name.to_owned(), check.to_owned());
+    reader.clip_sound_failures.insert(failure)
+}
+
+/// Reports a sound of a clip that failed after its start.
+#[cfg(native_stubs)]
+fn report_clip_sound(reader: &mut Reader, clip: Tgi, check: &str, name: &str, detail: &str) {
+    if is_new_clip_failure(reader, check, name) {
+        let detail = clip_detail(clip) + detail;
+        eprintln!(
+            "{}",
+            script_sound_refusal_line(CLIP_SOUND, check, name, &detail)
+        );
+    }
+}
+
+/// Starts a sound that an event of `clip` asks for.
+#[cfg(native_stubs)]
+fn start_clip_sound(owner: u64, surface: Option<u64>, name: &str, clip: Tgi) -> u32 {
+    start_sound_of(owner, surface, name, 0, CLIP_SOUND, Some(clip))
 }
 
 #[cfg(native_stubs)]
@@ -4381,6 +4464,18 @@ pub(crate) fn start_target_sound(
     flags: u32,
     entry: &'static str,
 ) -> u32 {
+    start_sound_of(owner, target, name, flags, entry, None)
+}
+
+#[cfg(native_stubs)]
+fn start_sound_of(
+    owner: u64,
+    target: Option<u64>,
+    name: &str,
+    flags: u32,
+    entry: &'static str,
+    clip: Option<Tgi>,
+) -> u32 {
     // The original reads no other flag. Either one lifts the camera range.
     let ranged = flags & (RETAIN | OUTSIDE_SCENE) == 0;
     let request = SoundRequest {
@@ -4389,6 +4484,7 @@ pub(crate) fn start_target_sound(
         target,
         name,
         flags,
+        clip,
     };
     let none = String::new;
     let speed = crate::game_time::level();
@@ -4459,6 +4555,7 @@ pub(crate) fn start_target_sound(
         flags,
         None,
         entry,
+        clip,
     )
 }
 
@@ -4470,6 +4567,7 @@ fn submit_object_sound(
     flags: u32,
     reserved: Option<u32>,
     entry: &'static str,
+    clip: Option<Tgi>,
 ) -> u32 {
     let owner = pair.owner;
     let request = SoundRequest {
@@ -4478,6 +4576,7 @@ fn submit_object_sound(
         target: pair.target,
         name,
         flags,
+        clip,
     };
     let requested = name;
     let vocal = name.starts_with(VOICE_PREFIX);
@@ -4514,6 +4613,10 @@ fn submit_object_sound(
         return 0;
     }
     reader.sounds.set_event(owner, handle, name);
+    match clip {
+        Some(clip) => reader.clip_sounds.insert(handle, clip),
+        None => reader.clip_sounds.remove(&handle),
+    };
     if flags & OUTSIDE_SCENE != 0 {
         reader.sounds.keep_outside_scene(owner, handle);
     }
@@ -4556,7 +4659,7 @@ fn submit_object_sound(
             if let Some(sim) = sim_voice {
                 voice.declare_sim(&mut reader.sounds, owner, handle, sim);
             }
-            match voice.next_voice() {
+            match voice.next_voice_for(request.clip) {
                 // A play its probability refuses, or whose sample is absent,
                 // completes without a voice.
                 None => {
@@ -5787,7 +5890,7 @@ pub(crate) fn object_position(guid: u64) -> [f32; 3] {
             return Some(Some(if dynamic.has_transform {
                 reader
                     .world
-                    .world_pose(guid)
+                    .transform_pose(guid)
                     .map_or(DETACHED_POSITION, |pose| pose.position)
             } else {
                 [0.; 3]
@@ -5798,7 +5901,7 @@ pub(crate) fn object_position(guid: u64) -> [f32; 3] {
         if object.transform.is_none() {
             return Some(Some([0.0; 3]));
         }
-        Some(world.world_pose(guid).map(|pose| pose.position))
+        Some(world.transform_pose(guid).map(|pose| pose.position))
     })();
     match position {
         None => [0.0; 3],
@@ -5810,7 +5913,7 @@ pub(crate) fn object_position(guid: u64) -> [f32; 3] {
     }
 }
 
-/// World pose of a saved or created object for the transform queries.
+/// Transform pose of a saved or created object for the transform queries.
 ///
 /// `Ok(None)` is an absent object or one without Transform, for which the
 /// original returns its defaults. `Err` is a pose OpenHood cannot resolve.
@@ -5824,13 +5927,24 @@ pub(crate) fn queried_pose(
     let Some(reader) = readers.active.as_ref() else {
         return Ok(None);
     };
-    queried_pose_in(reader, guid)
+    display_pose(reader, guid)
 }
 
+/// The shown pose, which follows animated joints, with the results of
+/// [`queried_pose`].
 #[cfg(native_stubs)]
 fn queried_pose_in(
     reader: &Reader,
     guid: u64,
+) -> Result<Option<oh_world::native_objects::NativeWorldPose>, ()> {
+    pose_in(reader, guid, NativeObjects::world_pose)
+}
+
+#[cfg(native_stubs)]
+fn pose_in(
+    reader: &Reader,
+    guid: u64,
+    pose: impl Fn(&NativeObjects, u64) -> Option<oh_world::native_objects::NativeWorldPose>,
 ) -> Result<Option<oh_world::native_objects::NativeWorldPose>, ()> {
     let world = &reader.world;
     let has_transform = match reader.dynamic.get(&guid) {
@@ -5846,18 +5960,19 @@ fn queried_pose_in(
     if !has_transform {
         return Ok(None);
     }
-    world.world_pose(guid).map(Some).ok_or(())
+    pose(world, guid).map(Some).ok_or(())
 }
 
 /// The mounted world has no live lot-to-houseboat bindings. Only such a
 /// binding can give a flagged Location an extra display frame. Neither the
 /// saved lot type nor the flag alone changes the resolved world pose.
+/// Like the plain query it reads the Transform, not an animated joint.
 #[cfg(native_stubs)]
 pub(crate) fn display_pose(
     reader: &Reader,
     guid: u64,
 ) -> Result<Option<oh_world::native_objects::NativeWorldPose>, ()> {
-    queried_pose_in(reader, guid)
+    pose_in(reader, guid, NativeObjects::transform_pose)
 }
 
 /// Translation of the display transform, including the object's parent slot.
@@ -5885,37 +6000,56 @@ pub(crate) fn object_display_position(guid: u64) -> [f32; 3] {
 /// height stays zero, as for an object the placement service never updated.
 #[cfg(native_stubs)]
 pub(crate) fn object_height_above_floor(guid: u64) -> f32 {
-    let measure = || -> Option<f32> {
+    let measure = || -> Result<f32, String> {
         let mut current = guid;
         for _ in 0..64 {
-            let Some(pose) = queried_pose(current).ok()? else {
-                return Some(0.0);
+            let Some(pose) = queried_pose(current).map_err(|()| "no_pose")? else {
+                return Ok(0.0);
             };
-            if let Some((package, lot)) = saved_point_lot(pose.position)? {
+            if let Some((package, lot)) = saved_frame_lot(pose.position)? {
                 return crate::save_handles::height_above_floor_on_lot(
                     &package,
                     lot,
                     pose.position,
                 )
-                .ok();
+                .map_err(|error| format!("lot_query lot={lot:016X} error=\"{error:#}\""));
             }
-            let parent = {
-                let readers = READERS.lock().ok()?;
-                let world = &readers.active.as_ref()?.world;
-                let object = world.get(world.handle_for_guid(current)?)?;
+            let parent = with_object(current, |object| {
                 object.transform.and_then(|transform| transform.parent)
-            };
-            match parent {
+            });
+            match parent.ok_or("no_object")? {
                 Some(parent) => current = parent.guid,
-                None => return Some(0.0),
+                None => return Ok(0.0),
             }
         }
-        None
+        Err("parent_chain".into())
     };
-    measure().unwrap_or_else(|| {
-        record_unimplemented("Objects_GetHeightAboveFloor");
+    measure().unwrap_or_else(|check| {
+        refuse_place("Objects_GetHeightAboveFloor", guid, &check);
         0.0
     })
+}
+
+/// Counts a refused answer about where an object stands. Under
+/// `OPENHOOD_QUERY_TRACE` it names the object, its position and the check.
+#[cfg(native_stubs)]
+fn refuse_place(entry: &'static str, guid: u64, check: &str) {
+    let mut readers = READERS.lock().ok();
+    if let Some(reader) = readers.as_mut().and_then(|readers| readers.active.as_mut()) {
+        refuse_place_in(reader, entry, guid, check);
+    }
+}
+
+#[cfg(native_stubs)]
+fn refuse_place_in(reader: &mut Reader, entry: &'static str, guid: u64, check: &str) {
+    if sacs::query_trace() {
+        let position = queried_pose_in(reader, guid).ok().flatten();
+        let position = position.map(|pose| pose.position);
+        eprintln!(
+            "PLACE_FAIL entry={entry} object={guid:016X} position={position:?} check={check}"
+        );
+    }
+    record_unimplemented_in(reader, entry);
 }
 
 /// Records a drop shadow request; objects without a Model component ignore it.
@@ -5956,18 +6090,38 @@ pub(crate) fn change_dynamic_footprint(
             .remove_dynamic_footprint(owner, kind)
             .is_some_and(|had| had || kind != DynamicFootprintKind::Private);
     };
-    let on_lot = reader
-        .locations
-        .get(&owner)
-        .is_some_and(|placed| placed.lot != 0 && placed.lot != reader.global_object_group)
-        || reader
+    let global = reader.global_object_group;
+    let on_lot = |id| {
+        let placed = reader.locations.get(&id).map(|placed| placed.lot);
+        placed.filter(|&lot| lot != 0 && lot != global)
+    };
+    let object = reader.world.handle_for_guid(owner);
+    let object = object.and_then(|handle| reader.world.get(handle));
+    let parent = object.and_then(|object| object.transform?.parent);
+    let lot = on_lot(owner).or_else(|| on_lot(parent?.guid));
+    // Only the placement test of the owner reads the level so far.
+    let places = matches!(kind, DynamicFootprintKind::Discourage { placement, .. } if placement);
+    let level_offset = places
+        .then(|| contour_level(lot, object?.location?, *vertices.first()?))
+        .flatten();
+    (lot.is_some() || allow_world)
+        && reader
             .world
-            .handle_for_guid(owner)
-            .and_then(|handle| reader.world.get(handle))
-            .and_then(|object| object.transform?.parent)
-            .and_then(|parent| reader.locations.get(&parent.guid))
-            .is_some_and(|placed| placed.lot != 0 && placed.lot != reader.global_object_group);
-    (on_lot || allow_world) && reader.world.add_dynamic_footprint(owner, kind, &vertices)
+            .add_dynamic_footprint(owner, kind, &vertices, level_offset)
+}
+
+/// Levels from an owner up to its contour: the original takes the level of
+/// the first vertex on the owner's lot, and 0 outside every lot.
+#[cfg(native_stubs)]
+fn contour_level(lot: Option<u64>, own: NativeLocation, first: [f32; 3]) -> Option<i8> {
+    let Some(lot) = lot else {
+        return Some(0);
+    };
+    let package = crate::save_resource_scope::active_package().ok()??;
+    let view = crate::route_search::world_lot::LotView::read(&package, lot)?;
+    let found = view.nearest_level(view.local(first), false).ok()?;
+    let own = if own.level == i32::MAX { 0 } else { own.level };
+    Some(found.wrapping_sub(own) as i8)
 }
 
 /// Returns the world forward axis; `(0, 0, 1)` without an object or Transform.
@@ -8232,6 +8386,7 @@ mod tests {
         );
         let graph = Arc::new(GraphDefinitions {
             flags: 0,
+            clip_names: Default::default(),
             transitions: Default::default(),
             priority: 0,
             overlay: 0,
@@ -8355,6 +8510,7 @@ mod tests {
             drop(readers);
             routes::follow::check_mounted_motion(route, guid);
             routes::tests::check_reentrant_portal_event(route);
+            routes::tests::check_portal_query();
             routes::tests::check_batch_stops_on_a_world_change(guid);
         }
         assert_eq!(with_driver(driver, |item| item.param(3)), Some(7));
@@ -8592,6 +8748,7 @@ mod tests {
         let facial = acquire_driver_with(guid, facial_idle, -2, |_| {
             Ok(Some(Arc::new(GraphDefinitions {
                 flags: 0,
+                clip_names: Default::default(),
                 transitions: Default::default(),
                 priority: 0,
                 overlay: 0,

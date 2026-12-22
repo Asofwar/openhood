@@ -135,7 +135,7 @@ impl SavedSearchWorld<'_> {
             #[cfg(native_stubs)]
             Entry::Vacant(entry) => {
                 let bytes =
-                    crate::object_factory::catalog_resource(key).map_err(|_| Unsupported)?;
+                    crate::object_factory::saved_or_catalog(key).map_err(|_| Unsupported)?;
                 entry.insert(
                     bytes
                         .as_deref()

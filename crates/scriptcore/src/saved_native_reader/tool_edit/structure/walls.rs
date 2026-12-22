@@ -6,10 +6,10 @@ use crate::save_handles::WALL_QUERY_GRAPH_GROUP as MAIN;
 
 #[derive(Clone, Copy)]
 pub(super) struct Segment {
-    a: [i32; 2],
-    b: [i32; 2],
-    floor: i32,
-    product: Option<Tgi>,
+    pub(super) a: [i32; 2],
+    pub(super) b: [i32; 2],
+    pub(super) floor: i32,
+    pub(super) product: Option<Tgi>,
 }
 
 impl Workspace {
@@ -94,6 +94,7 @@ impl Workspace {
         product: Tgi,
     ) -> Result<()> {
         self.wall(at, at, floor, Some(product))?;
+        self.posts.push((floor, at, product));
         self.walls.push(Segment {
             a: at,
             b: at,
@@ -212,6 +213,9 @@ impl Workspace {
                     }
                     _ => {}
                 }
+            }
+            if group == MAIN {
+                self.finish_posts(&graph, &attributes)?;
             }
             if changed.is_empty() {
                 continue;

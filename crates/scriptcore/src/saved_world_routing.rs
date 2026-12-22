@@ -27,6 +27,8 @@ mod stairs;
 #[cfg(test)]
 mod walk;
 mod world_blockers;
+#[cfg(native_stubs)]
+pub(crate) use settled::FirstShape;
 pub(crate) use settled::Settled;
 use shape_spaces::LotShapeSpaces;
 #[cfg(test)]
@@ -155,6 +157,8 @@ pub(crate) struct SavedWorldRouting {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Reach {
     pub(crate) center: [f32; 2],
+    /// The lowest and the highest floor of a lot that they are on, when known.
+    pub(crate) floors: Option<[i32; 2]>,
     /// With the padding used on a lot.
     pub(crate) lot: f32,
     /// With the wider margins of the world's own contours.
@@ -263,6 +267,13 @@ impl SavedWorldRouting {
         Ok(())
     }
 
+    /// The size and ground level that the world blockers need of a lot.
+    #[cfg(all(native_stubs, test))]
+    pub(crate) fn set_footing(&mut self, lot: u64, dimensions: [u32; 2], base: i32) {
+        self.footings
+            .insert(lot, settled::Footing { dimensions, base });
+    }
+
     #[cfg(native_stubs)]
     pub(crate) fn forget_lot(&mut self, id: u64) {
         self.lots.retain(|p| p.id() != id);
@@ -365,7 +376,16 @@ impl SavedWorldRouting {
         let was_misplaced = self.misplaced.contains_key(&owner);
         self.withdraw_shapes(owner);
         if let Some(reach) = reach {
-            self.blockers.limit(owner, reach.center, reach.world);
+            // Only the shape on the base level of a lot is in the world too.
+            let base = lot.and_then(|lot| self.footings.get(&lot)).map(|f| f.base);
+            if base
+                .zip(reach.floors)
+                .is_some_and(|(base, [low, high])| !(low..=high).contains(&base))
+            {
+                self.blockers.resolved(owner);
+            } else {
+                self.blockers.limit(owner, reach.center, reach.world);
+            }
         }
         let misplaced = (known || reach.is_some()) && shaped;
         if misplaced {
@@ -378,6 +398,21 @@ impl SavedWorldRouting {
         // The lot tables drop the old place of a misplaced owner; where it
         // is now is laid over them.
         if misplaced != was_misplaced {
+            self.stale_shapes.touch();
+        }
+    }
+
+    /// [`Self::suspend_shapes`] for a created object, which need not have had
+    /// a shape before.
+    #[track_caller]
+    #[cfg(native_stubs)]
+    pub(crate) fn suspend_created(&mut self, owner: u64, lot: Option<u64>, reach: Option<Reach>) {
+        self.blockers.invalidate(owner, |_, _, _| {});
+        self.suspend_shapes(owner, lot, reach);
+        if !self.owner_removed(owner) {
+            let based = false;
+            self.misplaced
+                .insert(owner, Misplaced { lot, reach, based });
             self.stale_shapes.touch();
         }
     }
@@ -438,7 +473,10 @@ impl SavedWorldRouting {
     #[cfg(native_stubs)]
     pub(crate) fn largest_padding(&self, owner: u64) -> Option<f32> {
         use crate::route_search::planner::world_blockers::largest_padding;
-        let mut shapes = self.owned_shapes(owner);
+        let mut shapes = self.owned_shapes(owner).peekable();
+        if shapes.peek().is_none() {
+            return Some(settled::REFERENCE_PADDING);
+        }
         shapes.try_fold(0.0_f32, |most, (lot, shape)| {
             let geometry = &self.shape_spaces.get(&lot)?.geometry;
             Some(most.max(largest_padding(geometry, shape.index)?))
@@ -795,6 +833,11 @@ impl SavedWorldRouting {
         owner: u64,
     ) -> Option<&oh_formats::lot::ModularStairPlacement> {
         self.stairs.get(&(lot, owner))
+    }
+
+    #[cfg(all(test, native_stubs))]
+    pub(crate) fn add_stair(&mut self, lot: u64, stair: oh_formats::lot::ModularStairPlacement) {
+        self.stairs.insert((lot, stair.owner), stair);
     }
 
     pub(super) fn portals_for_owner(

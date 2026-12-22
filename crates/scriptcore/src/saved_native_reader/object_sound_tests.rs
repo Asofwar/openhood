@@ -85,7 +85,7 @@ fn nonretained_requests_check_camera_range_before_reserving_an_id() -> Result<()
 fn a_sample_the_mixer_cannot_decode_is_refused_once() -> Result<()> {
     let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
     let failed = |key: &str| {
-        crate::object_audio::sample_failed(key.into(), &anyhow::anyhow!("corrupt"));
+        crate::object_audio::sample_failed(key.into(), None, &anyhow::anyhow!("corrupt"));
     };
     failed("of the world before");
     let mounted = mount_uninitialized()?;
@@ -536,6 +536,7 @@ fn a_refused_request_names_the_check_and_its_arguments() {
         target: None,
         name: "base_tv",
         flags: 1,
+        clip: None,
     };
     assert_eq!(
         request.refusal_line("base_tv", ""),
@@ -552,6 +553,16 @@ fn a_refused_request_names_the_check_and_its_arguments() {
         request.refusal_line("unreadable_event", " event=\"shot_b\""),
         "AUDIO_FAIL entry=Audio_StartObjectSoundImpl check=unreadable_event \
          object=000000000000002A target=0000000000000007 name=\"shot\" flags=0 event=\"shot_b\""
+    );
+    let request = SoundRequest {
+        entry: CLIP_SOUND,
+        clip: Some(CLIP),
+        ..request
+    };
+    assert_eq!(
+        request.refusal_line("voice", ""),
+        "AUDIO_FAIL entry=clip_event check=voice object=000000000000002A \
+         target=0000000000000007 name=\"shot\" flags=0 clip=6B20C4F3:00000000:0000000000000005"
     );
 }
 
@@ -1262,6 +1273,41 @@ fn an_ambient_playlist_continues_on_its_id() -> Result<()> {
         assert!(reader.unimplemented.is_empty());
     });
     assert!(can_post_load(mounted.handle()));
+    Ok(())
+}
+
+const CLIP: Tgi = Tgi {
+    type_id: oh_formats::types::CLIP,
+    group: 0,
+    instance: 5,
+};
+
+/// The next sample of a playlist belongs to whoever started it.
+#[test]
+fn a_playlist_of_a_clip_is_only_reported() -> Result<()> {
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let _mounted = mount()?;
+    for (of_clip, refused) in [(true, None), (false, Some(1)), (true, Some(1))] {
+        update(|reader| {
+            reader.sound_sources.insert("list".into(), playlist());
+        });
+        let id = if of_clip {
+            start_clip_sound(OWNER, None, "list", CLIP)
+        } else {
+            start_object_sound(OWNER, "list", 0, START)
+        };
+        assert_ne!(id, 0);
+        update(|reader| {
+            let broken = Source::Unsupported("sample_key");
+            reader.sound_sources.insert("list".into(), broken);
+            reader.sounds.advance_frames(SAMPLE_END);
+            continue_playlists(reader);
+            reader.sounds.process_completions();
+            assert_eq!(reader.sounds.take_finished(), [(id, Some(OWNER))]);
+            assert_eq!(reader.unimplemented.get("Audio_Playlist").copied(), refused);
+            assert_eq!(reader.clip_sound_failures.len(), 1);
+        });
+    }
     Ok(())
 }
 

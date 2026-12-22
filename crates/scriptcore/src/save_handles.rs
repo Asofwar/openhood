@@ -20,7 +20,7 @@ pub(crate) use write::{save_game, save_world};
 
 use crate::{
     resources,
-    roof_volumes::outline::Roofs,
+    roof_volumes::outline::{RoofPlan, Roofs},
     route_search::height::foundation::{deck_bytes, fountain_at},
     save_resource_scope,
     save_slot::IndexedSaveSlot,
@@ -136,8 +136,8 @@ struct PreparedSave {
     _resources: save_resource_scope::SavedWorldMount,
 }
 
-struct StagedNativeWorld {
-    reader: SavedNativeReader,
+pub(crate) struct StagedNativeWorld {
+    pub(crate) reader: SavedNativeReader,
     objn_substitutions: Option<u32>,
     deferred_catalog_changes: Option<i32>,
 }
@@ -471,11 +471,15 @@ fn verify_managed_load(reader: &SavedNativeReader, status: i32) -> Result<()> {
     Ok(())
 }
 
-type StaticSlotMatrix = ((u64, u32), [[f32; 4]; 3]);
+/// Parent, slot or bone hash, whether it names a bone, and the frame.
+type StaticSlotMatrix = ((u64, u32, bool), [[f32; 4]; 3]);
 
+/// The static frames of the saved links. `resting_bone` gives the rest pose of
+/// a rig bone, for a bone that no slot of its owner follows.
 fn saved_static_slots(
     saved: &SavedWorldObjects,
     mut load: impl FnMut(Tgi) -> Option<lot::SlotTable>,
+    mut resting_bone: impl FnMut(Tgi, u32) -> Option<[[f32; 4]; 3]>,
 ) -> Vec<StaticSlotMatrix> {
     let slot_resources: HashMap<u64, Tgi> = saved
         .objects
@@ -490,21 +494,37 @@ fn saved_static_slots(
         .iter()
         .filter_map(|object| object.transform.as_ref()?.parent.as_ref())
         // Slots named by hash bind whatever the holder byte says; the second
-        // byte asks for a rig bone slot instead.
-        .filter(|parent| parent.flags[1] == 0)
-        .map(|parent| (parent.object_id, parent.slot_hash))
+        // byte asks for a rig bone instead.
+        .map(|parent| (parent.object_id, parent.slot_hash, parent.flags[1] != 0))
+        .collect();
+    let rigs: HashMap<u64, Tgi> = saved
+        .objects
+        .iter()
+        .filter_map(|object| Some((object.guid, object.animation_rig?)))
         .collect();
     let mut by_resource = HashMap::<Tgi, Option<lot::SlotTable>>::new();
     attached
         .into_iter()
-        .filter_map(|pair @ (parent, name)| {
-            let key = *slot_resources.get(&parent)?;
-            let rows = by_resource.entry(key).or_insert_with(|| load(key));
-            rows.as_ref()?
-                .static_placement_matrix(name)
-                .map(|matrix| (pair, matrix))
+        .filter_map(|link @ (parent, name, bone)| {
+            let rows = slot_resources.get(&parent).and_then(|&key| {
+                let rows = by_resource.entry(key).or_insert_with(|| load(key));
+                rows.as_ref()
+            });
+            let matrix = if bone {
+                rows.and_then(|rows| Some(rows.bone_slot(name)?.matrix))
+                    .or_else(|| resting_bone(*rigs.get(&parent)?, name))
+            } else {
+                rows?.static_placement_matrix(name)
+            };
+            matrix.map(|matrix| (link, matrix))
         })
         .collect()
+}
+
+fn saved_resting_bone(rig: Tgi, bone: u32) -> Option<[[f32; 4]; 3]> {
+    let bytes = crate::object_factory::saved_or_catalog(rig).ok()??;
+    let rig = oh_formats::rig::parse(&bytes).ok()?;
+    oh_world::native_objects::attachment::resting_bone_frame(&rig, bone)
 }
 
 #[derive(Clone, Copy)]
@@ -983,7 +1003,18 @@ pub(super) fn height_above_floor_on_lot(
     lot_id: u64,
     position: [f32; 3],
 ) -> Result<f32> {
-    let (local, _, lowest, level) = saved_lot_point(package, lot_id, position, false)?;
+    let (_, _, _, level) = saved_lot_point(package, lot_id, position, false)?;
+    height_above_level_on_lot(package, lot_id, position, level)
+}
+
+/// Height of a world position above the floor of the given level of the lot.
+pub(super) fn height_above_level_on_lot(
+    package: &oh_dbpf::Package,
+    lot_id: u64,
+    position: [f32; 3],
+    level: i32,
+) -> Result<f32> {
+    let (local, _, lowest, _) = saved_lot_point(package, lot_id, position, false)?;
     let description = read_lot_resource(
         package,
         Tgi {
@@ -1262,6 +1293,18 @@ pub(super) struct PuddleLot {
     exterior: Vec<u8>,
     sea_level: Option<f32>,
     cut_by_sea: bool,
+    /// Read by the first question about weather.
+    roofs: std::sync::OnceLock<RoofPlan>,
+}
+
+/// Point queries load a lot anew each time; its bad roofs are named once.
+fn first_roof_failure(lot_id: u64) -> bool {
+    static NAMED: std::sync::Mutex<std::collections::BTreeSet<u64>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    NAMED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(lot_id)
 }
 
 /// Loads the puddle view of a saved lot. `None` for a diving lot, which
@@ -1302,6 +1345,7 @@ pub(super) fn puddle_lot(
         heights,
         sea_level,
         cut_by_sea: false,
+        roofs: Default::default(),
     };
     lot.cut_by_sea = lot.edge_below_sea();
     Ok(Some(lot))
@@ -1345,15 +1389,41 @@ impl PuddleLot {
             return false;
         };
         let bit = part.sector.trailing_zeros() as usize;
-        let masked = lot::floors::FloorMask::parse(&self.mask)
-            .ok()
-            .and_then(|mask| mask.sectors(part.tile, layer))
-            .is_some_and(|sectors| sectors & part.sector != 0);
-        masked
+        self.masked(part)
             && lot::floors::FloorPatterns::parse(&self.patterns)
                 .ok()
                 .and_then(|patterns| patterns.pattern(part.tile, layer, bit))
                 .is_some_and(|pattern| pattern != 0)
+    }
+
+    fn masked(&self, part: crate::rain_puddles::Part) -> bool {
+        self.layer(part.level)
+            .zip(lot::floors::FloorMask::parse(&self.mask).ok())
+            .and_then(|(layer, mask)| mask.sectors(part.tile, layer))
+            .is_some_and(|sectors| sectors & part.sector != 0)
+    }
+
+    /// The lot's roofs without those that cannot be read.
+    fn roofs(&self) -> &RoofPlan {
+        self.roofs.get_or_init(|| {
+            let (plan, failure) = match Roofs::read(&self.package, self.lot_id, self.dimensions) {
+                Ok(roofs) => roofs.plan(&self.package),
+                Err(error) => (RoofPlan::default(), Some(error)),
+            };
+            if let Some(error) = failure.filter(|_| first_roof_failure(self.lot_id)) {
+                eprintln!(
+                    "LOT_FAIL check=weather_roofs lot={:016X}: {error:#}",
+                    self.lot_id
+                );
+            }
+            plan
+        })
+    }
+
+    /// A floor above the part on any level.
+    fn floored(&self, part: crate::rain_puddles::Part) -> bool {
+        (part.level + 1..=self.level_range[1])
+            .any(|level| self.floor_at(crate::rain_puddles::Part { level, ..part }))
     }
 
     fn room_at(&self, part: crate::rain_puddles::Part) -> Option<i16> {
@@ -1385,31 +1455,26 @@ impl PuddleLot {
     /// floor sectors. The sea and the wetness map do not enter this test.
     pub(super) fn uncovered_for_leaves(&self, part: crate::rain_puddles::Part) -> bool {
         let centre = crate::rain_puddles::part_centre(part.tile, part.sector);
-        !(part.level..=self.level_range[1]).any(|level| {
-            (level > part.level && self.floor_at(crate::rain_puddles::Part { level, ..part }))
-                || crate::roof_volumes::covers(
-                    &self.package,
-                    self.lot_id,
-                    self.dimensions,
-                    centre,
-                    level,
-                )
-                .is_ok_and(|covered| covered == Some(true))
-        })
+        !self.floored(part) && !self.roofs().stops_leaves(centre, part.level)
     }
 
-    /// Snow may lie on the part: not below ground, not a ground sector sunk
-    /// under the lot terrain, and not an outdoor floor sheltered by a roof
-    /// on its level or above or by a floor above. On the ground floor only
-    /// a floor at least a metre over the sea counts as sheltered; bare
-    /// ground under a roof stays open.
+    /// Snow may lie on the part and rain may gather there: not below
+    /// ground, not a ground sector sunk under the lot terrain, and not an
+    /// outdoor floor sheltered by a roof or by a floor above. On the ground
+    /// floor only a floor at least a metre over the sea counts as
+    /// sheltered; bare ground under a roof stays open.
     fn snow_open(&self, part: crate::rain_puddles::Part) -> bool {
         use crate::rain_puddles::PuddleLot as _;
 
         if part.level < 0 || (part.level == 0 && self.sunk(part)) {
             return false;
         }
-        if !self.floor_at(part)
+        let floor = if part.level == 0 {
+            self.masked(part)
+        } else {
+            self.floor_at(part)
+        };
+        if !floor
             || !self
                 .room_at(part)
                 .is_some_and(|room| self.outdoor_room(room))
@@ -1427,13 +1492,7 @@ impl PuddleLot {
                 }
             }
         }
-        let roofed = (part.level..=self.level_range[1]).any(|level| {
-            crate::roof_volumes::covers(&self.package, self.lot_id, self.dimensions, centre, level)
-                .is_ok_and(|covered| covered == Some(true))
-        });
-        let floored = (part.level + 1..=self.level_range[1])
-            .any(|level| self.floor_at(crate::rain_puddles::Part { level, ..part }));
-        !(roofed || floored)
+        !self.floored(part) && !self.roofs().keeps_dry(centre, part.level)
     }
 
     /// Both vertices of the sector's outer edge have lot terrain above the
@@ -1781,68 +1840,8 @@ impl crate::rain_puddles::PuddleLot for PuddleLot {
         ]
     }
 
-    /// Open to the sky: not below ground, not a ground sector sunk under
-    /// the lot terrain, not under a roof on its level or above, and not an
-    /// outdoor floor with a floor above it. Roof floors whose coverage is
-    /// not modelled count as open.
     fn open_to_sky(&self, part: crate::rain_puddles::Part) -> bool {
-        if part.level < 0 {
-            return false;
-        }
-        let centre = crate::rain_puddles::part_centre(part.tile, part.sector);
-        let roofed = (part.level..=self.level_range[1]).any(|level| {
-            crate::roof_volumes::covers(&self.package, self.lot_id, self.dimensions, centre, level)
-                .is_ok_and(|covered| covered == Some(true))
-        });
-        if roofed {
-            return false;
-        }
-        let [x, z] = part.tile;
-        if part.level == 0 {
-            let edge = match part.sector {
-                1 => [[x, z], [x + 1, z]],
-                2 => [[x + 1, z], [x + 1, z + 1]],
-                4 => [[x, z + 1], [x + 1, z + 1]],
-                _ => [[x, z], [x, z + 1]],
-            };
-            let terrain = lot::floors::TerrainGrid::parse(&self.terrain).ok();
-            let sunk = edge.into_iter().all(|[vx, vz]| {
-                let vertex = [vx as f32, vz as f32];
-                match (
-                    terrain.as_ref().and_then(|t| t.height(vertex)),
-                    self.floor(0, vertex),
-                ) {
-                    (Some(ground), Some(floor)) => ground > floor,
-                    _ => false,
-                }
-            });
-            if sunk {
-                return false;
-            }
-        }
-        let covered = (part.level + 1..=self.level_range[1])
-            .any(|level| self.floor_at(crate::rain_puddles::Part { level, ..part }));
-        if !covered || !self.floor_at(part) {
-            return true;
-        }
-        if !self
-            .room_at(part)
-            .is_some_and(|room| self.outdoor_room(room))
-        {
-            return true;
-        }
-        if part.level == 0 {
-            let centre = crate::rain_puddles::part_centre(part.tile, part.sector);
-            let limit = self
-                .sea_level
-                .map(|sea| f64::from(sea - self.frame.origin[1] + 1.));
-            if let (Some(floor), Some(limit)) = (self.floor(0, centre), limit) {
-                if floor < limit {
-                    return true;
-                }
-            }
-        }
-        false
+        self.snow_open(part)
     }
 
     fn has_floor(&self, part: crate::rain_puddles::Part) -> bool {
@@ -2424,7 +2423,7 @@ fn saved_placed_locations(
             let mut root = object;
             while let Some(parent) = root.transform?.parent {
                 // A rig bone slot binds only when the parent's rig has it.
-                if parent.flags[1] != 0 {
+                if parent.flags[1] != 0 && world.world_pose(root.guid).is_none() {
                     return None;
                 }
                 root = world.get(world.handle_for_guid(parent.guid)?)?;
@@ -2519,7 +2518,7 @@ fn saved_stair_level(
     })
 }
 
-fn stage_native_world(
+pub(crate) fn stage_native_world(
     saved: SavedWorldObjects,
     slot: &IndexedSaveSlot,
     graph: &save_objects::SavedObjects<'_>,
@@ -2724,10 +2723,12 @@ fn stage_native_world(
             "BOOT_STAGE\tMoved saved stairs to their bottom slots ({settled})"
         );
     }
-    let slots = saved_static_slots(&saved, |key| {
-        crate::slots::read_slot_resource(key, |bytes| Ok(lot::parse_slot_table(bytes)?)).ok()
-    });
-    let mut world = NativeObjects::from_saved_with_slots(objects, slots)?;
+    let slots = saved_static_slots(
+        &saved,
+        |key| crate::slots::read_slot_resource(key, |bytes| Ok(lot::parse_slot_table(bytes)?)).ok(),
+        saved_resting_bone,
+    );
+    let mut world = NativeObjects::from_saved_with_links(objects, slots)?;
     for object in &saved.objects {
         if object.effect {
             world.mark_saved_effect(object.guid);
@@ -2971,6 +2972,36 @@ mod tests {
     use super::*;
 
     mod lot_surfaces;
+    mod weather_cover;
+
+    fn puddle_lot_fixture(
+        package: oh_dbpf::Package,
+        lot_id: u64,
+        dimensions: [u32; 2],
+        levels: u32,
+        [mask, patterns, rooms]: [Vec<u8>; 3],
+    ) -> PuddleLot {
+        PuddleLot {
+            package: package.into(),
+            version: 0,
+            lot_id,
+            frame: NativeGroupFrame {
+                origin: [0.; 3],
+                heading: 0.,
+            },
+            dimensions,
+            level_range: [0, levels as i32 - 1],
+            heights: Vec::new(),
+            terrain: Vec::new(),
+            mask,
+            patterns,
+            rooms,
+            exterior: Vec::new(),
+            sea_level: None,
+            cut_by_sea: false,
+            roofs: Default::default(),
+        }
+    }
 
     #[cfg(native_stubs)]
     #[test]
@@ -4223,6 +4254,26 @@ mod tests {
         Ok(())
     }
 
+    /// The way back from an off-screen place on a road leads through the doors
+    /// of a lot whose scripts want to be asked about them. A script that opens
+    /// every door leaves the answer as it is without questions.
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE"]
+    fn a_way_back_from_the_road_asks_about_the_doors() -> Result<()> {
+        use crate::saved_native_reader::{offscreen_road, shore_places};
+        let _mount = mount_p01()?;
+        // A Sim stands here, in a house with doors to the street.
+        let at = [1022.23553, 11.035907, 1555.9294];
+        let (quiet, asked) = offscreen_road::lane_place(at, 60.0, 2);
+        assert!(quiet.is_some() && asked.is_empty());
+        shore_places::ask_scripts_everywhere();
+        // The outer `None` is a refused search, the inner one finds no place.
+        let (found, asked) = offscreen_road::lane_place(at, 60.0, 2);
+        assert_eq!(found.context("refused")?, quiet.context("refused")?);
+        assert!(!asked.is_empty());
+        Ok(())
+    }
+
     /// The `walk-ad` stop at tick 7247: a Sim looks at another one through
     /// a wall one metre beside a window. The window box does not cover the
     /// hit, so the wall ends the line.
@@ -4389,11 +4440,15 @@ mod tests {
             .iter()
             .filter_map(|object| object.transform.as_ref()?.parent.as_ref())
             .any(|parent| shelf_guids.contains(&parent.object_id) && parent.flags[1] != 0));
-        let matrices = saved_static_slots(&saved, |key| {
-            load(key)
-                .ok()
-                .and_then(|bytes| lot::parse_slot_table(&bytes).ok())
-        });
+        let matrices = saved_static_slots(
+            &saved,
+            |key| {
+                load(key)
+                    .ok()
+                    .and_then(|bytes| lot::parse_slot_table(&bytes).ok())
+            },
+            |_, _| None,
+        );
         let objects: HashMap<_, _> = saved
             .objects
             .iter()
@@ -4401,7 +4456,10 @@ mod tests {
             .collect();
         let mut by_resource = HashMap::new();
         let mut containment_matrices = 0;
-        for &((parent, name), matrix) in &matrices {
+        for &((parent, name, bone), matrix) in &matrices {
+            if bone {
+                continue;
+            }
             let key = objects[&parent].slots.context("missing parent slot key")?;
             let table = by_resource
                 .entry(key)
@@ -4490,6 +4548,46 @@ mod tests {
         assert_eq!(lots, [46, 38]);
         let unsupported = staged.reader.unsupported_calls()?;
         assert_eq!(unsupported.get("World_GetLotType"), None);
+        Ok(())
+    }
+
+    /// The save keeps two objects on rig bones of their owners.
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save and installed slot resources"]
+    fn saved_bone_links_have_a_static_frame() -> Result<()> {
+        let path = std::env::var_os("OPENHOOD_BOOT_SAVE").context("missing save slot")?;
+        let slot = IndexedSaveSlot::open(std::path::Path::new(&path))?;
+        let bytes = slot.active_world_objects()?;
+        let graph = save_objects::parse(&bytes)?;
+        let saved = saved_world_objects::parse(slot.active_world(), &graph)?;
+        let frames: HashMap<_, _> = saved_static_slots(
+            &saved,
+            |key| {
+                crate::slots::find_slot_resource(key, |bytes| Ok(lot::parse_slot_table(bytes)?))
+                    .ok()?
+            },
+            saved_resting_bone,
+        )
+        .into_iter()
+        .collect();
+        let links = saved.objects.iter().filter_map(|object| {
+            let parent = object.transform.as_ref()?.parent.as_ref()?;
+            (parent.flags[1] != 0).then_some((object, parent))
+        });
+        let mut count = 0;
+        for (object, parent) in links {
+            let frame = frames.get(&(parent.object_id, parent.slot_hash, true));
+            eprintln!(
+                "{:016X} on {:016X}: effect {}, script {}, {frame:?}",
+                object.guid,
+                parent.object_id,
+                object.effect,
+                object.script.is_some()
+            );
+            assert!(frame.is_some(), "{:016X}", object.guid);
+            count += 1;
+        }
+        assert_eq!(count, 2);
         Ok(())
     }
 

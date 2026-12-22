@@ -223,6 +223,7 @@ fn publish(object: StagedObject, manager: u64, bound: bool) -> bool {
     if let Some(dynamic) = reader.dynamic.get_mut(&guid) {
         dynamic.published = true;
     }
+    super::motion::place_created(reader, guid);
     if bound
         && reader.pending_adds_started
         && !reader.disabled_scripts.contains(&guid)

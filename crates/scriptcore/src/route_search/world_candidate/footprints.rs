@@ -288,6 +288,7 @@ impl SavedSearchWorld<'_> {
 
     /// Test the actual local outline, including selectors skipped by a
     /// passability-only query. The object's own shape is not an obstacle.
+    /// `tunnels` admits the two selectors of tunnel portals.
     #[cfg(native_stubs)]
     pub(crate) fn placement_shape_clear(
         &self,
@@ -295,6 +296,7 @@ impl SavedSearchWorld<'_> {
         level: i32,
         object: u64,
         polygon: &[[f32; 2]],
+        tunnels: bool,
     ) -> Result<bool, Unsupported> {
         let (key, tables) = self.lot_register(lot)?;
         let geometry = tables.geometry.as_ref().ok_or(Unsupported)?;
@@ -310,6 +312,7 @@ impl SavedSearchWorld<'_> {
                 continue;
             }
             match hit.kind()? {
+                19 | 24 if tunnels => {}
                 // Selector 18 depends on the routing host's lot-edge flag,
                 // which stays on. See `host_sub_path_footprints`.
                 2 | 4 | 9 | 12 | 13 | 17 | 18 | 19 | 21 | 23 | 24 => return Ok(false),
@@ -317,6 +320,21 @@ impl SavedSearchWorld<'_> {
             }
         }
         Ok(true)
+    }
+
+    /// Whether no routing shape lies under the outline.
+    #[cfg(all(native_stubs, test))]
+    pub(crate) fn unshaped(
+        &self,
+        lot: u64,
+        level: i32,
+        polygon: &[[f32; 2]],
+    ) -> Result<bool, Unsupported> {
+        let (_, tables) = self.lot_register(lot)?;
+        let geometry = tables.geometry.as_ref().ok_or(Unsupported)?;
+        let cache = PortalCheckCache::default();
+        let hits = geometry.active_footprints_in(level, Probe::Convex(polygon), false, &cache)?;
+        Ok(hits.is_empty())
     }
 
     pub(in crate::route_search) fn footprint_blocks(

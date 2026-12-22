@@ -5,6 +5,13 @@ use crate::saved_native_reader::route_animation::{
 };
 use oh_formats::clip::{Channel, Clip, Key, Values};
 
+fn load(key: Tgi, _: bool) -> Result<GaitClip, Unsupported> {
+    Ok(GaitClip {
+        clip: resource(key)?,
+        events: clip_speed::test_events(),
+    })
+}
+
 fn resource(key: Tgi) -> Result<Clip<'static>, Unsupported> {
     let end = if key == clip_key("x_step", 1)? {
         0.25
@@ -40,7 +47,7 @@ fn timeline(flags: u32) -> Timeline {
     let body = table
         .animated([0, 32, 4096, 0x100], flags, 0., None, measure)
         .unwrap();
-    Timeline::build(table, body, measure, resource).unwrap()
+    Timeline::build(table, body, measure, load).unwrap()
 }
 
 fn request(remaining: f32) -> Request {
@@ -186,7 +193,7 @@ fn tracing_reports_mirrored_root_movement_only_on_an_active_track() {
     let body = table
         .animated([0, 32, 4096, 0x100], 0, 0., None, measure)
         .unwrap();
-    let mut line = Timeline::build(table, body, measure, resource).unwrap();
+    let mut line = Timeline::build(table, body, measure, load).unwrap();
     assert!(line.trace().is_none());
     let frame = line.frame(request(1.), 0.125).unwrap().unwrap();
     assert!(frame.samples.iter().all(|sample| sample.mirror == 1));
@@ -223,7 +230,7 @@ fn chain(high: Option<&str>, low: bool) -> Timeline {
     let body = table
         .animated([style, 32, 4096, 0x100], 3, 0., None, measure)
         .unwrap();
-    Timeline::build(table, body, measure, resource).unwrap()
+    Timeline::build(table, body, measure, load).unwrap()
 }
 
 fn expect_clip(frame: Frame, name: &str) {
@@ -285,7 +292,10 @@ fn stumbled() -> Timeline {
     let body = table
         .animated([style, 32, 4096, 0x100], 3, 0., None, measure)
         .unwrap();
-    Timeline::build(table, body, measure, resource).unwrap()
+    Timeline::build(table, body, measure, |key, _| {
+        resource(key).map(GaitClip::from)
+    })
+    .unwrap()
 }
 
 #[test]
@@ -308,7 +318,12 @@ fn a_style_without_a_clip_to_leave_it_sets_out_anew() {
     let body = table
         .animated([style, 32, 4096, 0x100], 3, 0., Some(old), measure)
         .unwrap();
-    lower.retarget(Timeline::build(table, body, measure, resource).unwrap());
+    lower.retarget(
+        Timeline::build(table, body, measure, |key, _| {
+            resource(key).map(GaitClip::from)
+        })
+        .unwrap(),
+    );
     lower.restore();
     for (remaining, name) in [(3., "x_start"), (2., "x_cycle"), (1., "x_stop")] {
         let frame = lower.frame(request(remaining), 0.5).unwrap().unwrap();
@@ -331,7 +346,10 @@ fn a_sim_that_cannot_set_out_has_finished_its_route() {
     for (flags, clip) in [(0, None), (3, Some("x_start"))] {
         let mut body = table.animated(spec, flags, 0., None, measure).unwrap();
         body.cycle_length = 1.;
-        let mut line = Timeline::build(Arc::clone(&table), body, measure, resource).unwrap();
+        let mut line = Timeline::build(Arc::clone(&table), body, measure, |key, _| {
+            resource(key).map(GaitClip::from)
+        })
+        .unwrap();
         for remaining in [9., 8.] {
             let frame = line.frame(request(remaining), 0.5).unwrap();
             assert_eq!(frame.is_some(), clip.is_some());
@@ -554,4 +572,141 @@ fn the_step_is_tested_only_when_no_final_turn_was_possible() {
     let (asked, phase, line) = settle(&line, faced, false);
     assert_eq!((asked, phase), (vec![], Some(Phase::Step)));
     assert!(!line.refused());
+}
+
+/// The last event lies behind the end of the clip.
+fn use_events() -> impl Drop {
+    clip_speed::use_test_events(&[(1, 0.), (2, 0.25), (3, 0.75)])
+}
+
+/// Who sent what: 0 stands for the change to the next clip.
+fn sent(line: &mut Timeline) -> Vec<(Option<u64>, u32)> {
+    let events = line.take_events().into_iter();
+    events
+        .map(|(member, action)| match action {
+            ClipAction::NextGait => (member, 0),
+            ClipAction::Script { id, .. } => (member, id),
+            other => panic!("{other:?}"),
+        })
+        .collect()
+}
+
+#[test]
+fn every_clip_of_a_gait_sends_its_events_once() {
+    let _events = use_events();
+    let own = |ids: &[u32]| ids.iter().map(|&id| (None, id)).collect::<Vec<_>>();
+    let mut line = timeline(3);
+    line.frame(request(3.), 0.125).unwrap().unwrap();
+    assert_eq!(sent(&mut line), own(&[0, 1]));
+    line.frame(request(3.), 0.0625).unwrap().unwrap();
+    assert_eq!(sent(&mut line), []);
+    // An event fires when its time is reached, not only when it is passed.
+    line.frame(request(3.), 0.0625).unwrap().unwrap();
+    assert_eq!(sent(&mut line), own(&[2]));
+    // Several steps can go by before anybody asks.
+    line.frame(request(3.), 0.25).unwrap().unwrap();
+    line.frame(request(2.), 0.5).unwrap().unwrap();
+    line.frame(request(1.), 0.125).unwrap().unwrap();
+    assert_eq!(sent(&mut line), own(&[3, 0, 1, 2, 3, 0, 1]));
+}
+
+#[test]
+fn a_stop_that_cuts_a_loop_sends_the_rest_of_its_script_events() {
+    let _events = use_events();
+    for mode in [0, 1] {
+        let mut line = timeline(3);
+        line.frame(request(3.), 0.5).unwrap().unwrap();
+        let cycle = line.frame(request(2.), 0.125).unwrap().unwrap();
+        assert_eq!(cycle.phase, Phase::Cycle);
+        sent(&mut line);
+        let stop = Request {
+            stop: Some(mode),
+            ..request(1.75)
+        };
+        let frame = line.frame(stop, 0.125).unwrap().unwrap();
+        assert_eq!(frame.phase, Phase::Stop);
+        let events = [(None, 2), (None, 3), (None, 0), (None, 1)];
+        assert_eq!(sent(&mut line), events);
+    }
+}
+
+#[test]
+fn a_stop_leaves_a_clip_that_already_stops_or_changes_the_style() {
+    let _events = use_events();
+    let stopped = |remaining| Request {
+        stop: Some(0),
+        ..request(remaining)
+    };
+    let mut line = timeline(3);
+    while line.frame(request(3.), 0.125).unwrap().unwrap().phase != Phase::Stop {}
+    sent(&mut line);
+    for ids in [&[2][..], &[], &[3]] {
+        let frame = line.frame(stopped(0.5), 0.125).unwrap().unwrap();
+        assert_eq!(frame.phase, Phase::Stop);
+        let events: Vec<_> = ids.iter().map(|&id| (None, id)).collect();
+        assert_eq!(sent(&mut line), events);
+    }
+    assert!(line.frame(stopped(0.), 0.125).unwrap().is_none());
+
+    let mut line = chain(Some("x_rapid"), true);
+    line.frame(request(5.), 0.5).unwrap().unwrap();
+    expect_clip(line.frame(request(4.), 0.25).unwrap().unwrap(), "x_fast");
+    expect_clip(line.frame(stopped(3.5), 0.25).unwrap().unwrap(), "x_fast");
+    expect_clip(line.frame(stopped(3.), 0.25).unwrap().unwrap(), "x_rapid");
+}
+
+#[test]
+fn a_stop_during_the_first_turn_ends_the_route() {
+    let mut line = timeline(3);
+    let turning = Request {
+        initial_turn: 1.,
+        ..request(3.)
+    };
+    let frame = line.frame(turning, 0.125).unwrap().unwrap();
+    assert_eq!(frame.phase, Phase::Turn);
+    let stop = Request {
+        stop: Some(1),
+        ..turning
+    };
+    assert!(line.frame(stop, 0.125).unwrap().is_none());
+}
+
+#[test]
+fn a_repeated_step_does_not_send_its_events_twice() {
+    let _events = use_events();
+    let mut line = timeline(3);
+    let mut dropped = line.clone();
+    dropped.frame(request(3.), 0.25).unwrap().unwrap();
+    line.frame(request(3.), 0.25).unwrap().unwrap();
+    assert_eq!(sent(&mut line), [(None, 0), (None, 1), (None, 2)]);
+}
+
+#[test]
+fn a_hidden_follower_goes_on_sending() {
+    let _events = use_events();
+    let mut line = timeline(3);
+    line.frame(request(3.), 0.125).unwrap().unwrap();
+    sent(&mut line);
+    line.hidden(1.).unwrap().unwrap();
+    assert_eq!(sent(&mut line), [(None, 2), (None, 3)]);
+    assert!(line.hidden(1.).unwrap().is_none());
+    assert_eq!(sent(&mut line), []);
+}
+
+#[test]
+fn a_group_member_sends_the_events_of_its_own_clip() {
+    let _events = use_events();
+    let mut line = timeline(3);
+    line.attach(&[oh_world::native_objects::vehicle::RouteMember {
+        guid: 42,
+        spec: [0, 32, 4096, 0x100],
+    }])
+    .unwrap();
+    line.frame(request(3.), 0.25).unwrap().unwrap();
+    let mut events = sent(&mut line);
+    events.sort();
+    let member = Some(42);
+    let own = [(None, 0), (None, 1), (None, 2)];
+    assert_eq!(events[..3], own);
+    assert_eq!(events[3..], [(member, 0), (member, 1), (member, 2)]);
 }

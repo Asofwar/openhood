@@ -69,7 +69,7 @@ impl SavedDriver {
     }
 
     /// Stops all work of an idle driver without a handle. It may stay a
-    /// little longer for its props, but plays, answers and reports nothing.
+    /// little longer for its clips, but plays, answers and reports nothing.
     pub(crate) fn settle(&mut self) {
         self.event_queue = None;
         for playback in self.actors.values_mut() {
@@ -97,17 +97,20 @@ impl SavedDriver {
         }
     }
 
-    /// Whether a clip this driver started still plays while it has props.
-    /// In the original each clip shares the role records it binds, and an
-    /// owned object goes with the last holder of its role.
-    pub(crate) fn props_in_use(&self) -> bool {
-        self.owned_props
+    /// Whether a clip this driver started still plays and needs its roles:
+    /// for its events, or because the driver has props. In the original each
+    /// clip shares the role records, and an owned object goes with the last
+    /// holder of its role.
+    pub(crate) fn roles_in_use(&self) -> bool {
+        let props = self
+            .owned_props
             .iter()
-            .any(|role| self.bindings.get(role).is_some_and(|&object| object != 0))
-            && self
-                .actors
-                .values()
-                .flat_map(|playback| playback.tracks.values())
-                .any(|clip| clip.strong_count() != 0)
+            .any(|role| self.bindings.get(role).is_some_and(|&object| object != 0));
+        self.actors
+            .values()
+            .flat_map(|playback| playback.tracks.values())
+            .chain(self.left_clips.iter().map(|(_, clip)| clip))
+            .filter_map(std::sync::Weak::upgrade)
+            .any(|clip| props || clip.names_roles.get().is_some())
     }
 }

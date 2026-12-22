@@ -111,7 +111,7 @@ impl From<oh_formats::lot::AnimationSample> for SimSampleV1 {
             mask: sample.mask.map(Into::into).unwrap_or_default(),
             seconds: sample.seconds,
             weight: sample.weight,
-            mirror: 0,
+            mirror: sample.mirrored.into(),
         }
     }
 }
@@ -202,6 +202,16 @@ pub type SimSinkV2 = extern "system" fn(*mut c_void, *const SimActorV2);
 pub type VisitSimFrameV2 =
     extern "system" fn(u64, Option<NeedSimModelV1>, Option<SimSinkV2>, *mut c_void) -> i32;
 pub const SYMBOL_V2: &[u8] = b"oh_saved_visit_sim_pose_v2\0";
+
+/// Visits the models of the named Sims wherever they are, for their portraits.
+pub type VisitPortraitSimsV1 = unsafe extern "system" fn(
+    *const u64,
+    usize,
+    Option<NeedSimModelV1>,
+    Option<SimSinkV2>,
+    *mut c_void,
+) -> i32;
+pub const PORTRAIT_SIMS_SYMBOL_V1: &[u8] = b"oh_visit_portrait_sims_v1\0";
 
 /// Final parent-local XYZW rotation after CLIP and BOND.
 /// The index is the zero-based joint slot in RIG file order.

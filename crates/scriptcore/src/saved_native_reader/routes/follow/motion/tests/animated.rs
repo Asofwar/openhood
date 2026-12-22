@@ -129,6 +129,56 @@ fn a_question_within_a_long_frame_waits_for_the_next_one() {
     assert_ne!(rotation, FORWARD);
 }
 
+/// The scripts are asked before the last turn. The tick that asks is played
+/// again after the answer, within a frame or as a frame of its own.
+#[test]
+fn long_and_short_frames_send_the_same_events() {
+    use crate::saved_native_reader::route_animation::use_test_events;
+    use crate::saved_sacs::ClipAction;
+    let _events = use_test_events(&[(1, 0.), (2, 0.25), (3, 0.75)]);
+    let mut path = straight(3.);
+    path.rotation = [0., 1., 0., 0.];
+    path.nodes[0].flags = 8;
+    let walk = |ticks: u8| {
+        let mut motion = visible(3);
+        motion.set_species(0x200);
+        let (mut position, mut rotation) = ([0.; 3], FORWARD);
+        let (mut heard, mut questions) = (Vec::new(), 0);
+        for _ in 0..600 {
+            let mut next = motion.clone();
+            let seconds = f32::from(ticks) / 30.;
+            let step = next.step(&path, seconds, None, position, rotation).unwrap();
+            if next.question().is_some() {
+                questions += 1;
+                motion.reply(Ask::Turn, true);
+                continue;
+            }
+            heard.extend(
+                next.take_events()
+                    .into_iter()
+                    .map(|(_, action)| match action {
+                        ClipAction::Script { id, .. } => id,
+                        ClipAction::NextGait => 0,
+                        _ => unreachable!(),
+                    }),
+            );
+            if step.finished {
+                break;
+            }
+            (position, rotation) = (step.position, step.rotation);
+            motion = next;
+        }
+        (heard, questions)
+    };
+    let (short, questions) = walk(1);
+    assert_eq!(questions, 1);
+    assert_eq!(short[..2], [0, 1]);
+    assert!(short.iter().filter(|&&id| id == 1).count() > 2, "{short:?}");
+    for ticks in [3, 10] {
+        assert_eq!(walk(ticks), (short.clone(), 1), "{ticks}");
+    }
+}
+
 impl Motion {
     pub(in crate::saved_native_reader::routes::follow) fn synthetic(flags: u32) -> Self {
         visible(flags)

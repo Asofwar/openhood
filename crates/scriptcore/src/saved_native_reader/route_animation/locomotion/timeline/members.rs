@@ -1,6 +1,6 @@
 //! A shared phase clock drives distinct controllers. Only the primary
 //! track contributes displacement to the follower's path cursor.
-use super::{Phase, Program, SimSampleV1, Style, Timeline, Track, Unsupported};
+use super::{Heard, Phase, Program, SimSampleV1, Style, Timeline, Track, Unsupported};
 use oh_world::native_objects::vehicle::RouteMember;
 use std::sync::Arc;
 
@@ -9,6 +9,7 @@ struct Member {
     guid: u64,
     track: Arc<Track>,
     samples: Vec<SimSampleV1>,
+    sent: usize,
 }
 
 #[derive(Clone, Default)]
@@ -19,12 +20,31 @@ impl Tracks {
         self.0.retain(|m| next.iter().any(|(id, _)| *id == m.guid));
     }
 
-    pub(super) fn sample(&mut self, from: f32, to: f32, length: f32) -> Result<(), Unsupported> {
+    pub(super) fn members(&self) -> impl Iterator<Item = u64> + '_ {
+        self.0.iter().map(|m| m.guid)
+    }
+
+    pub(super) fn cut(&self, heard: &mut Vec<Heard>) {
+        for m in &self.0 {
+            let events = m.track.cut(m.sent);
+            heard.extend(events.map(|event| (Some(m.guid), event)));
+        }
+    }
+
+    pub(super) fn sample(
+        &mut self,
+        from: f32,
+        to: f32,
+        length: f32,
+        heard: &mut Vec<Heard>,
+    ) -> Result<(), Unsupported> {
         for m in &mut self.0 {
             let end = m.track.duration();
             let time = |t: f32| if t >= length { end } else { (t / length) * end };
             m.samples.clear();
             m.track.frame(time(from), time(to), &mut m.samples)?;
+            let events = m.track.events(&mut m.sent, time(to));
+            heard.extend(events.map(|event| (Some(m.guid), event)));
         }
         Ok(())
     }
@@ -65,6 +85,7 @@ impl Timeline {
                     guid,
                     track: Arc::new(track),
                     samples: Vec::new(),
+                    sent: 0,
                 });
             }
         }

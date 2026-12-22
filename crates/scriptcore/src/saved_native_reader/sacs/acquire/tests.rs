@@ -6,7 +6,11 @@ use oh_world::native_objects::{NativeObjectState, NativeObjects};
 const HOST: u64 = 0xfedc_ba98_7654_3210;
 
 #[cfg(native_stubs)]
+mod clip_carry;
+#[cfg(native_stubs)]
 mod clip_events;
+#[cfg(native_stubs)]
+mod clip_links;
 #[cfg(native_stubs)]
 mod death;
 #[cfg(native_stubs)]
@@ -192,6 +196,7 @@ fn installed_catalog_toy_can_enter_its_pose_during_script_construction() -> Resu
 fn graph() -> Arc<GraphDefinitions> {
     Arc::new(GraphDefinitions {
         flags: 0,
+        clip_names: Default::default(),
         name: 12,
         actors: [22].into(),
         parameters: [(1, 23), (0x1dc8_5dfc, 8)].into(),

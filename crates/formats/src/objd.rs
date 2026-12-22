@@ -278,6 +278,12 @@ pub fn catalog_marks_greenhouse(data: &[u8]) -> Result<bool, Error> {
     Ok(parse_catalog(data, false)?.secondary_flags & (1 << 17) != 0)
 }
 
+/// A Car with bit 55 of the first subcategories is a stroller, which no lot
+/// takes over.
+pub fn catalog_is_stroller(data: &[u8]) -> Result<bool, Error> {
+    Ok(parse_catalog(data, false)?.first_subcategories & (1 << 55) != 0)
+}
+
 /// Whether a world object's footprint can close water routing cells.
 pub fn catalog_blocks_water(data: &[u8]) -> Result<bool, Error> {
     const EXCLUDED: u64 = (1 << 5) | (1 << 6) | (1 << 9) | (1 << 16);
@@ -1012,13 +1018,29 @@ pub struct VisualReference {
 
 /// Reads indexed visual resources without filtering their types.
 pub fn parse_vpxy_references(data: &[u8]) -> Result<Vec<VisualReference>, Error> {
-    read_vpxy(data).map(|(references, _)| references)
+    read_vpxy(data).map(|(references, _, _)| references)
 }
 
 /// Reads the model-space bounding box of a VPXY as its minimum and maximum
 /// corners. TS3W sizes an object's physics box from it.
 pub fn parse_vpxy_bounds(data: &[u8]) -> Result<[[f32; 3]; 2], Error> {
-    let (_, mut tail) = read_vpxy(data)?;
+    let (_, mut tail, _) = read_vpxy(data)?;
+    read_vpxy_bounds(&mut tail)
+}
+
+/// Reads the footprint resource with the slot areas that a modular VPXY
+/// names after its bounds.
+pub fn parse_vpxy_slot_footprint(data: &[u8]) -> Result<Option<Tgi>, Error> {
+    let (_, mut tail, keys) = read_vpxy(data)?;
+    read_vpxy_bounds(&mut tail)?;
+    tail.word()?;
+    if tail.byte()? == 0 {
+        return Ok(None);
+    }
+    lookup(&keys, tail.count()?)
+}
+
+fn read_vpxy_bounds(tail: &mut Reader<'_>) -> Result<[[f32; 3]; 2], Error> {
     if tail.byte()? != 2 {
         return Err(Error::Invalid("VPXY bounds tag"));
     }
@@ -1032,12 +1054,15 @@ pub fn parse_vpxy_bounds(data: &[u8]) -> Result<[[f32; 3]; 2], Error> {
 /// Reads the Model state a VPXY stores after its box. TS3W copies it to the
 /// component together with the box.
 pub fn parse_vpxy_model_state(data: &[u8]) -> Result<u8, Error> {
-    let (_, mut tail) = read_vpxy(data)?;
+    let (_, mut tail, _) = read_vpxy(data)?;
     tail.array::<25>()?;
     tail.byte()
 }
 
-fn read_vpxy(data: &[u8]) -> Result<(Vec<VisualReference>, Reader<'_>), Error> {
+/// The references, the reader after them and the key table.
+type Vpxy<'a> = (Vec<VisualReference>, Reader<'a>, Vec<Tgi>);
+
+fn read_vpxy(data: &[u8]) -> Result<Vpxy<'_>, Error> {
     let data = if data.starts_with(b"VPXY") {
         data
     } else {
@@ -1072,7 +1097,7 @@ fn read_vpxy(data: &[u8]) -> Result<(Vec<VisualReference>, Reader<'_>), Error> {
             _ => return Err(Error::Invalid("VPXY entry type")),
         }
     }
-    Ok((references, body))
+    Ok((references, body, keys))
 }
 
 fn material_preset<'a>(body: &mut Reader<'a>, version: u32) -> Result<(u32, Reader<'a>), Error> {

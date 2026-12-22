@@ -61,6 +61,7 @@ pub(super) fn configure_in(
 /// Post event 0x0B. The default scene is independent of the object's manager.
 /// The caller submits deferred sounds after releasing the reader lock.
 pub(super) fn enter(reader: &mut Reader, guid: u64, origin: &'static str) -> Vec<(u32, String)> {
+    super::motion::place_created(reader, guid);
     let Some(object) = reader
         .world
         .handle_for_guid(guid)
@@ -178,6 +179,7 @@ pub(super) fn model_visible(reader: &Reader, guid: u64) -> bool {
         && !reader.hand.hides(guid)
         && super::lot_state::modes::model_visible(reader, guid)
         && !state.is_some_and(|m| m.do_not_draw)
+        && !reader.world.is_transparent(guid)
 }
 
 /// A CAS room and the models attached to it share a scene-local base plane.
@@ -207,6 +209,7 @@ pub(crate) fn suppressed_models(owners: &[u64]) -> Option<Vec<u64>> {
                         .world
                         .model_draw_state(guid)
                         .is_some_and(|m| m.do_not_draw)
+                    || reader.world.is_transparent(guid)
             })
             .collect(),
     )

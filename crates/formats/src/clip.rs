@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 mod events;
 mod mask;
-pub use events::{parse_events, Event, EventKind, Events};
+pub use events::{parse_events, Attachment, EffectStart, Event, EventKind, Events};
 pub use mask::parse_track_mask;
 
 /// Failure decoding an animation section, its directory, or its keys.
@@ -186,6 +186,17 @@ fn ik_name(field: &[u8]) -> Result<(&str, u32), Error> {
 /// Reads the name from the section directory without decoding frame data.
 pub fn name(data: &[u8]) -> Result<&str, Error> {
     section_name(section(data)?)
+}
+
+/// The file the animation was made in, as its section names it.
+pub fn source_name(data: &[u8]) -> Result<&str, Error> {
+    let section = section(data)?;
+    let start = word(section, 44, "source name offset")? as usize;
+    let tail = section.get(start..).filter(|_| start >= 48);
+    let tail = tail.ok_or(Error::Invalid("source name range"))?;
+    let end = tail.iter().position(|&byte| byte == 0);
+    let end = end.ok_or(Error::Invalid("source name terminator"))?;
+    std::str::from_utf8(&tail[..end]).map_err(|_| Error::Invalid("source name encoding"))
 }
 
 /// Actor named by the CLIP wrapper, independent of the animation name.

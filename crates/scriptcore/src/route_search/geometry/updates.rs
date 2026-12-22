@@ -13,16 +13,25 @@ use oh_formats::lot_routing::{ObjectShape, ShapeGroup};
 
 /// Centre in lot XZ and radius.
 type Circle = ([f32; 2], f32);
+/// The lowest and the highest floor.
+type Floors = [i32; 2];
 type Outlines = HashMap<u32, Vec<Vec<[f32; 2]>>>;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct Updates {
     stale: HashSet<u64>,
     replacements: HashMap<u32, ObjectShape>,
-    /// Owners that stand here without a readable outline, and a contour
-    /// around every shape each may have. Mask entries of the floors refer to
-    /// them by [`unknown_index`].
-    unknown: Vec<(u64, ShapeGroup)>,
+    /// Owners that stand here without a readable outline, a contour around
+    /// every shape each may have, and the floors it may be on. Mask entries
+    /// refer to them by [`unknown_index`].
+    unknown: Vec<(u64, ShapeGroup, Option<Floors>)>,
+}
+
+/// Whether an unknown owner may be on the floor.
+fn may_be_on(floors: Option<Floors>, floor: i32) -> bool {
+    floors.map_or(true, |[lowest, highest]| {
+        (lowest..=highest).contains(&floor)
+    })
 }
 
 /// Counts down from the end, where no saved or temporary entry reaches.
@@ -56,7 +65,18 @@ struct LotEdits {
 /// The edits behind the tables that [`apply_updates`] made last.
 #[cfg(native_stubs)]
 #[derive(Default)]
-pub(crate) struct AppliedEdits(HashMap<u64, LotEdits>);
+pub(crate) struct AppliedEdits {
+    lots: HashMap<u64, LotEdits>,
+    /// Positions of the unmodified lots whose tables name an owner, so that
+    /// a change looks only at its own lots.
+    owners: Option<Arc<HashMap<u64, Vec<usize>>>>,
+}
+
+/// A proxy is registered under the complement of its owner.
+#[cfg(native_stubs)]
+fn either(owner: u64) -> u64 {
+    owner.min(!owner)
+}
 
 /// The search cache owns the unmodified lot. Mutate just the mounted
 /// world's copy and only the floors touched by a footprint change. A lot
@@ -70,7 +90,10 @@ pub(crate) fn apply_updates(
     )>,
     routing: &crate::saved_world_routing::SavedWorldRouting,
 ) -> AppliedEdits {
-    let mut applied = AppliedEdits::default();
+    let mut applied = AppliedEdits {
+        lots: HashMap::new(),
+        owners: last.and_then(|(_, last)| last.owners.clone()),
+    };
     let removed = routing.removed_owners();
     let stale = routing.stale_shapes();
     let outlines = routing.outlines();
@@ -94,40 +117,49 @@ pub(crate) fn apply_updates(
             .or_default()
             .insert(index, contours.clone());
     }
+    let owners = applied.owners.get_or_insert_with(|| {
+        let mut lots = HashMap::<u64, Vec<usize>>::new();
+        for (at, (_, lot)) in portals.iter().enumerate() {
+            for owner in lot.geometry.iter().flat_map(LotGeometry::entry_owners) {
+                let lots = lots.entry(either(owner)).or_default();
+                if lots.last() != Some(&at) {
+                    lots.push(at);
+                }
+            }
+        }
+        Arc::new(lots)
+    });
+    let mut here = HashMap::<usize, LotEdits>::new();
+    let mut sort = |all: &HashSet<u64>, part: fn(&mut LotEdits) -> &mut BTreeSet<u64>| {
+        for &owner in all {
+            for &at in owners.get(&either(owner)).into_iter().flatten() {
+                part(here.entry(at).or_default()).insert(owner);
+            }
+        }
+    };
+    sort(&removed, |edits| &mut edits.removed);
+    sort(stale, |edits| &mut edits.stale);
+    sort(&unplaced, |edits| &mut edits.unplaced);
     for (at, (id, lot)) in Arc::make_mut(portals).iter_mut().enumerate() {
         let Some(geometry) = &mut lot.geometry else {
             continue;
         };
         let mut arrived = arrived.remove(id).unwrap_or_default();
         arrived.sort_unstable_by_key(|&(owner, _)| owner);
-        let mut edits = LotEdits {
+        let edits = LotEdits {
             outlines: by_lot.remove(id).unwrap_or_default(),
             arrived: arrived
                 .into_iter()
                 .map(|(_, shape)| shape.clone())
                 .collect(),
-            ..LotEdits::default()
+            ..here.remove(&at).unwrap_or_default()
         };
-        for owner in geometry.entry_owners() {
-            // A proxy is registered under the complement of its owner.
-            for owner in [owner, !owner] {
-                for (all, here) in [
-                    (&removed, &mut edits.removed),
-                    (stale, &mut edits.stale),
-                    (&unplaced, &mut edits.unplaced),
-                ] {
-                    if all.contains(&owner) {
-                        here.insert(owner);
-                    }
-                }
-            }
-        }
         if edits == LotEdits::default() {
             continue;
         }
         let same = last.and_then(|(tables, last)| {
             let (found, lot) = tables.get(at)?;
-            (found == id && last.0.get(id) == Some(&edits)).then_some(lot.geometry.as_ref()?)
+            (found == id && last.lots.get(id) == Some(&edits)).then_some(lot.geometry.as_ref()?)
         });
         if let Some(same) = same {
             geometry.clone_from(same);
@@ -135,7 +167,7 @@ pub(crate) fn apply_updates(
             geometry.update(&removed, stale, &unplaced, &edits.outlines);
             geometry.settle(edits.arrived.iter());
         }
-        applied.0.insert(*id, edits);
+        applied.lots.insert(*id, edits);
     }
     applied
 }
@@ -158,7 +190,7 @@ pub(crate) fn apply_unknown(
                     let [x, _, z] = geometry.placement.world_to_local([x, 0.0, z]);
                     ([x, z], reach.lot)
                 });
-                (owner, local)
+                (owner, local, reach.and_then(|reach| reach.floors))
             });
             let unknown = unknown.collect::<Vec<_>>();
             geometry.mark_unknown(&unknown);
@@ -174,50 +206,58 @@ impl LotGeometry {
         entries.filter_map(|entry| self.register.owner(entry.geometry_id))
     }
 
-    /// Makes every cell that such an owner may touch unsupported, on all
-    /// floors, since its level may be what is unknown. `None` is everywhere.
-    pub(in crate::route_search) fn mark_unknown(&mut self, owners: &[(u64, Option<Circle>)]) {
+    /// Makes every cell that such an owner may touch unsupported. Without a
+    /// circle it may be anywhere, and without floors on any of them.
+    pub(in crate::route_search) fn mark_unknown(
+        &mut self,
+        owners: &[(u64, Option<Circle>, Option<Floors>)],
+    ) {
         let root = self.root_square();
         let mut unknown = Vec::new();
-        for &(owner, reach) in owners {
+        for &(owner, reach, floors) in owners {
             let (center, radius) = reach.unwrap_or(([root.x, root.z], root.size));
             let group = around(center, radius);
-            if root.overlaps_group(&group, 0.0) {
-                unknown.push((owner, group));
+            let here = self.levels.iter().any(|l| may_be_on(floors, l.floor));
+            if here && root.overlaps_group(&group, 0.0) {
+                unknown.push((owner, group, floors));
             }
         }
         if unknown.is_empty() {
             return;
         }
-        for floor in &mut self.levels {
-            let level = Arc::make_mut(floor);
-            for (position, (_, group)) in unknown.iter().enumerate() {
-                level.add_group(root, unknown_index(position), group, 0.0);
+        for level in &mut self.levels {
+            for (position, (_, group, floors)) in unknown.iter().enumerate() {
+                if may_be_on(*floors, level.floor) {
+                    let level = Arc::make_mut(level);
+                    level.add_group(root, unknown_index(position), group, 0.0);
+                }
             }
         }
         Arc::make_mut(&mut self.updates).unknown = unknown;
         self.prepared = Arc::default();
     }
 
-    pub(super) fn unknown(&self, index: u32) -> Option<&(u64, ShapeGroup)> {
+    pub(super) fn unknown(&self, index: u32) -> Option<&(u64, ShapeGroup, Option<Floors>)> {
         self.updates.unknown.get((u32::MAX - index) as usize)
     }
 
-    /// The unknown owners that the query counts, with bounds of their places.
+    /// The unknown owners on the floor that the query counts, with bounds of
+    /// their places.
     pub(in crate::route_search) fn unknown_bounds<'a>(
         &'a self,
+        floor: i32,
         cache: &'a PortalCheckCache,
     ) -> impl Iterator<Item = (u64, [f32; 4])> + 'a {
         let owners = self.updates.unknown.iter();
         owners
-            .filter(|(owner, _)| !cache.excepts(*owner))
-            .map(|(owner, group)| (*owner, group.bounds))
+            .filter(move |(owner, _, floors)| may_be_on(*floors, floor) && !cache.excepts(*owner))
+            .map(|(owner, group, _)| (*owner, group.bounds))
     }
 
     /// The mask entry is of an unknown owner that does not reach the square.
     pub(super) fn beyond_unknown(&self, index: u32, square: Square) -> bool {
         self.unknown(index)
-            .is_some_and(|(_, group)| !square.overlaps_group(group, 0.0))
+            .is_some_and(|(_, group, _)| !square.overlaps_group(group, 0.0))
     }
 
     pub(in crate::route_search) fn live_shape(&self, id: u32) -> Result<&ObjectShape, Unsupported> {
@@ -249,7 +289,7 @@ impl LotGeometry {
                     .group_info(&level, mask.level_index, cache, false)
                     .is_err()
         })?;
-        if let Some(&(owner, _)) = self.unknown(mask.level_index) {
+        if let Some(&(owner, ..)) = self.unknown(mask.level_index) {
             return Some(owner);
         }
         let entry = level.entries.get(mask.level_index as usize)?;
@@ -388,13 +428,11 @@ impl LotGeometry {
                 debug_assert!(false, "shape on missing floor {floor}");
                 continue;
             };
-            let group = match self.raw_info(entry, &filter) {
-                Ok(info) if entry.metadata as u8 == 0 => {
-                    let group = info.shape.groups.first().cloned();
-                    group.map(|group| (group, info.padding))
-                }
-                _ => None,
-            };
+            let part = usize::from(entry.metadata as u8);
+            let group = self.raw_info(entry, &filter).ok().and_then(|info| {
+                let group = info.shape.groups.get(part)?;
+                Some((group.clone(), info.padding))
+            });
             let root = self.root_square();
             let level = Arc::make_mut(&mut self.levels[at]);
             let index = level.entries.len() as u32;

@@ -56,6 +56,9 @@ pub(crate) struct World {
     floor_lots: Option<Vec<SceneLot>>,
     /// The last scene ray.
     scene: Option<Scene>,
+    /// The last ray of the window's own camera, see
+    /// [`openhood_ground_in_view_v1`].
+    window_scene: Option<Scene>,
 }
 
 /// Prepare the ambience of the active world without layers: the layer
@@ -101,6 +104,7 @@ pub(crate) fn start(world: Option<&str>, moon_day: Option<u32>, world_mode: u32)
                 emitters: Vec::new(),
                 floor_lots: None,
                 scene: None,
+                window_scene: None,
             });
         }
     }
@@ -248,6 +252,53 @@ pub(super) fn update(reader: &mut Reader, seconds: f32) {
         .update(seconds, listeners.emitters, &world.emitters, &mut host);
 }
 
+/// The point that a camera of the window looks at. A free camera has only a
+/// direction, so it takes the scene ray of the listener.
+#[allow(unsafe_code)]
+#[no_mangle]
+pub extern "system" fn openhood_ground_in_view_v1(
+    view: Option<&crate::saved_camera::SavedCameraView>,
+    out: Option<&mut [f32; 3]>,
+) -> i32 {
+    let (Some(view), Some(out)) = (view, out) else {
+        return 0;
+    };
+    let hit = READERS.lock().ok().and_then(|mut readers| {
+        let reader = readers.active.as_mut()?;
+        let world = reader.ambience.as_mut()?;
+        let package = world.package.clone();
+        let probe = Probe {
+            global: reader.global_object_group,
+            lots: &reader.lot_ids,
+            routing: reader.routing.as_ref(),
+            package: package.as_deref(),
+            objects: &reader.world,
+            footprints: &reader.footprints,
+        };
+        let view = View {
+            eye: view.eye,
+            target: view.target,
+            zoom_range: None,
+        };
+        scene_hit(
+            &mut world.window_scene,
+            &mut world.floor_lots,
+            package.clone(),
+            &probe,
+            view,
+        )
+    });
+    let [_, farthest] = ambient_probes::ZOOM_RANGE;
+    let distance = |hit: [f32; 3]| glam::Vec3::from(hit).distance(view.eye.into());
+    match hit.filter(|&hit| distance(hit) <= farthest) {
+        Some(hit) => {
+            *out = hit;
+            1
+        }
+        None => 0,
+    }
+}
+
 /// Where the view ray first meets the terrain or a lot floor. The ray is
 /// cast again only when the camera moves; otherwise the last hit holds.
 fn scene_hit(
@@ -257,7 +308,7 @@ fn scene_hit(
     probe: &Probe<'_>,
     view: View,
 ) -> Option<[f32; 3]> {
-    use crate::scene_ray::{self, Ray, MOVE_TOLERANCE};
+    use crate::scene_ray::{self, MOVE_TOLERANCE};
 
     let lots = floor_lots.get_or_insert_with(|| {
         let Some(package) = package else {
@@ -310,33 +361,18 @@ fn scene_hit(
             return last.hit;
         }
     }
-    let hit = Ray::view(view.eye, view.target).and_then(|ray| {
-        let terrain = probe.routing.map(|routing| &routing.heightmap);
-        scene_ray::cast(ray, terrain, shown.iter()).map(|t| ray.at(t))
-    });
-    // With the walls up, the first wall between the eye and that point
-    // (or the target, when the ray met nothing) takes its place.
-    let hit = if walls_up {
-        let end = hit.unwrap_or(view.target);
-        let walls: Vec<scene_ray::WallLot<'_>> = lots
-            .iter()
-            .zip(&tops)
-            .map(|((_, floors, walls), &top)| scene_ray::WallLot {
-                frame: scene_ray::FloorLot::frame(floors),
-                walls,
-                top,
-            })
-            .collect();
-        if moved(view.eye, end) {
-            scene_ray::wall_hit(view.eye, end, walls.iter())
-                .map(|t| std::array::from_fn(|i| view.eye[i] + (end[i] - view.eye[i]) * t))
-                .or(hit)
-        } else {
-            hit
-        }
-    } else {
-        hit
-    };
+    let walls: Vec<scene_ray::WallLot<'_>> = lots
+        .iter()
+        .zip(&tops)
+        .filter(|_| walls_up)
+        .map(|((_, floors, walls), &top)| scene_ray::WallLot {
+            frame: scene_ray::FloorLot::frame(floors),
+            walls,
+            top,
+        })
+        .collect();
+    let terrain = probe.routing.map(|routing| &routing.heightmap);
+    let hit = cast_view(view, terrain, &shown, &walls);
     *scene = Some(Scene {
         view,
         tops,
@@ -344,6 +380,27 @@ fn scene_hit(
         hit,
     });
     hit
+}
+
+fn cast_view(
+    view: View,
+    terrain: Option<&impl crate::scene_ray::Terrain>,
+    floors: &[impl crate::scene_ray::FloorLot],
+    walls: &[crate::scene_ray::WallLot<'_>],
+) -> Option<[f32; 3]> {
+    use crate::scene_ray::{cast, wall_hit, Ray, MOVE_TOLERANCE};
+
+    let hit = Ray::view(view.eye, view.target)
+        .and_then(|ray| cast(ray, terrain, floors).map(|t| ray.at(t)));
+    // With the walls up, the first wall between the eye and that point
+    // (or the target, when the ray met nothing) takes its place.
+    let end = hit.unwrap_or(view.target);
+    if (0..3).all(|i| (view.eye[i] - end[i]).abs() <= MOVE_TOLERANCE) {
+        return hit;
+    }
+    wall_hit(view.eye, end, walls)
+        .map(|t| std::array::from_fn(|i| view.eye[i] + (end[i] - view.eye[i]) * t))
+        .or(hit)
 }
 
 /// A lot's floors and wall boxes for the scene ray.
@@ -633,6 +690,57 @@ impl AmbienceHost for Voices<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_view_ray_stops_at_the_ground_or_the_wall_in_front_of_it() {
+        use crate::scene_ray::{Terrain, WallBox, WallLot};
+        /// Flat ground at 5 m, 100 m on a side.
+        struct Flat;
+        impl Terrain for Flat {
+            fn spacing(&self) -> f32 {
+                10.
+            }
+            fn vertices(&self) -> [usize; 2] {
+                [11, 11]
+            }
+            fn height(&self, _: usize, _: usize) -> Option<f32> {
+                Some(5.)
+            }
+        }
+        let wall = WallBox {
+            a: [20., 40.],
+            b: [20., 60.],
+            bottom: 5.,
+            top: 8.,
+            level: 0,
+            exact_top: true,
+        };
+        let house = WallLot {
+            frame: ([0.; 3], 0.),
+            walls: &[wall],
+            top: None,
+        };
+        let floors: [Shown<'_>; 0] = [];
+        let look = |target, walls: &[WallLot<'_>]| {
+            let view = View {
+                eye: [12., 15., 50.],
+                target,
+                zoom_range: None,
+            };
+            cast_view(view, Some(&Flat), &floors, walls)
+        };
+        let near = |point: Option<[f32; 3]>, x: f32, y: f32| {
+            let point = point.expect("the ray meets the scene");
+            let off = [point[0] - x, point[1] - y, point[2] - 50.];
+            assert!(off.iter().all(|v| v.abs() < 0.2), "{point:?}");
+        };
+        // The distance of the given target does not matter.
+        near(look([13., 14., 50.], &[]), 22., 5.);
+        near(look([52., -25., 50.], &[]), 22., 5.);
+        near(look([13., 14., 50.], &[house]), 20., 7.);
+        assert_eq!(look([13., 15.5, 50.], &[]), None);
+        assert_eq!(look([13., 15., 50.], &[]), None);
+    }
 
     #[test]
     fn the_tool_message_marks_whether_the_live_tool_is_active() {

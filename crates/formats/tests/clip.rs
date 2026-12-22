@@ -44,6 +44,17 @@ fn reads_the_name_without_decoding_channels() {
 }
 
 #[test]
+fn reads_the_name_of_the_source_file() {
+    let mut bytes = fixture();
+    assert_eq!(clip::source_name(&bytes).unwrap(), "source");
+    // The section starts at 56 and has the offset of the name at 44.
+    for offset in [47u32, 4096, u32::MAX] {
+        bytes[100..104].copy_from_slice(&offset.to_le_bytes());
+        assert!(clip::source_name(&bytes).is_err());
+    }
+}
+
+#[test]
 fn decodes_indexed_vectors_packed_vectors_and_quaternions() {
     let bytes = fixture();
     let decoded = clip::parse(&bytes).unwrap();

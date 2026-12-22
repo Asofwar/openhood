@@ -1,6 +1,6 @@
 //! Script events of the clips a driver plays reach the driver's queue.
 
-use super::props::{end_clips, resources};
+use super::props::{end_clips, resources, HIDING};
 use super::release::*;
 use super::*;
 use crate::saved_event_queues::{
@@ -8,7 +8,10 @@ use crate::saved_event_queues::{
     tests::{connect, drain},
 };
 use crate::saved_native_reader::{self as reader, component_queries, sacs};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{
+    atomic::{AtomicU32, Ordering},
+    Mutex,
+};
 
 const SACS: u32 = 0x50;
 const ENTRY: u32 = 3;
@@ -266,6 +269,166 @@ fn events_after_the_host_was_destroyed_have_no_recipient() -> Result<()> {
     drain(queue);
     play(1.);
     assert_eq!(drain(queue), [(SCRIPT, 101)]);
+    release(queue);
+    assert!(world.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+/// Gives the host a visual state and says whether its model draws.
+fn visual_host() {
+    use oh_world::native_objects::appearance::Appearance;
+    active(|reader| {
+        let shown = Appearance::from_catalog(true, true);
+        reader.world.restore_appearance(HOST, shown);
+    });
+}
+
+fn hidden() -> bool {
+    reader::object_hidden_flags(HOST) & 1 != 0
+}
+
+fn play_hiding(object: u64) {
+    let mut key = [0; 16];
+    key[4..8].copy_from_slice(&4u32.to_le_bytes());
+    key[8..].copy_from_slice(&HIDING.to_le_bytes());
+    component_queries::playback::play_animation(object, 1, key, 1., false);
+}
+
+#[test]
+fn a_clip_hides_and_shows_its_object_without_a_state_machine() -> Result<()> {
+    world!(world);
+    acquire_on_host();
+    visual_host();
+    active(|reader| {
+        // An ordinary object, not one of the interface.
+        let object = component_queries::SavedComponents::created_object(true);
+        reader.components.insert(HOST, object);
+    });
+    assert!(!hidden());
+    play_hiding(HOST);
+    assert!(hidden(), "the event at the start of the clip");
+    play(0.125);
+    assert!(hidden());
+    play(0.125);
+    assert!(!hidden());
+    play(0.125);
+    assert!(hidden());
+    // These events do not outlive a stop, so the object stays hidden.
+    component_queries::stop_all_animation(HOST);
+    assert!(hidden());
+    play_hiding(HOST);
+    play(60.);
+    assert!(!hidden(), "the event at the end of the clip");
+    assert!(world.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_hidden_sim_lets_go_of_the_effects_that_end_by_themselves() -> Result<()> {
+    use oh_world::native_objects::{appearance::Appearance, NativeParent, NativeTransform};
+    world!(world);
+    acquire_on_host();
+    active(|reader| {
+        let mut host = reader
+            .world
+            .get(reader.world.handle_for_guid(HOST).unwrap())
+            .unwrap()
+            .clone();
+        host.spatial.slots = true;
+        host.destination_frame = Some(Default::default());
+        host.transform = Some(NativeTransform {
+            position: [0.; 3],
+            rotation: [0., 0., 0., 1.],
+            parent: None,
+        });
+        reader.world = NativeObjects::from_saved([host])?;
+        let shown = Appearance::from_catalog(true, true);
+        reader.world.restore_appearance(HOST, shown);
+        let sim = component_queries::SavedComponents::created_sim(clip(1), true);
+        reader.components.insert(HOST, sim);
+        Ok::<_, anyhow::Error>(())
+    })?;
+    let [kept, freed] = [false, true].map(|ends| {
+        let effect = reader::swarm::create(Some("fixture".into()));
+        reader::swarm::set_auto_destroy(effect, ends);
+        active(|reader| {
+            let hand = NativeParent {
+                guid: HOST,
+                slot_hash: 0x8401_0000,
+                flags: [0; 2],
+            };
+            let frame = [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.]];
+            let attached = reader.world.attach_to_slot(effect, hand, frame, false);
+            assert!(attached.is_some());
+        });
+        effect
+    });
+    play_hiding(HOST);
+    assert!(hidden());
+    let attached = active(|reader| {
+        reader
+            .world
+            .children(HOST)
+            .map(|c| c.guid)
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(attached, [kept]);
+    assert_eq!(reader::object_is_valid(freed), 1);
+    assert!(world.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn an_object_of_the_interface_hides_only_its_model() -> Result<()> {
+    world!(world);
+    acquire_on_host();
+    visual_host();
+    let drawn = || {
+        active(|reader| {
+            reader.world.advance_material_blends(0.);
+            !reader.world.model_draw_state(HOST).unwrap().hidden
+        })
+    };
+    play_hiding(HOST);
+    assert!(!hidden());
+    assert!(!drawn());
+    play(60.);
+    assert!(!hidden());
+    assert!(drawn());
+    assert!(world.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn script_events_see_the_visibility_events_before_them() -> Result<()> {
+    use crate::saved_sacs::{Listener, TrackChange};
+    static SEEN: Mutex<Vec<(u32, bool)>> = Mutex::new(Vec::new());
+    world!(world);
+    let (handle, queue) = listening(|[_, _, id]| SEEN.lock().unwrap().push((id, hidden())));
+    visual_host();
+    active(|reader| {
+        let mut object = component_queries::SavedComponents::created_object(true);
+        let change = TrackChange::Play {
+            object: HOST,
+            priority: 1,
+            clip: Tgi {
+                instance: HIDING,
+                ..clip(1)
+            },
+            speed: 1.,
+            flags: 1,
+            ticket: Arc::default(),
+        };
+        assert!(object.apply_sacs(change, Listener::Live(handle)).is_ok());
+        reader.components.insert(HOST, object);
+    });
+    play(60.);
+    assert_eq!(
+        *SEEN.lock().unwrap(),
+        [(100, false), (101, true), (102, false)]
+    );
+    assert!(!hidden());
+    drain(queue);
     release(queue);
     assert!(world.unsupported_calls()?.is_empty());
     Ok(())

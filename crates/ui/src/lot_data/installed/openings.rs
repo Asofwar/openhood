@@ -51,6 +51,27 @@ pub(in crate::lot_data) struct Saved {
     initial: Vec<Live>,
     original: BTreeMap<(u32, u32), Vec<Opening>>,
     doors: BTreeMap<u64, u32>,
+    fences: Fences,
+}
+
+/// The model of a fence on one edge.
+pub(in crate::lot_data) struct Section {
+    pub id: u32,
+    pub level: u32,
+    pub ends: [[u32; 2]; 2],
+}
+
+/// The placements that fences are built from.
+#[derive(Default)]
+pub(in crate::lot_data) struct Fences {
+    /// Sections a gate replaces, so without the caps of low walls.
+    pub sections: Vec<Section>,
+    /// Posts by level and grid point.
+    pub posts: Vec<(u32, [u32; 2], u32)>,
+    /// Edges with a low wall. An object in one leaves it whole.
+    pub low_walls: BTreeSet<u32>,
+    /// Models on low walls, which go out of sight when walls are lowered.
+    pub low_parts: BTreeSet<u32>,
 }
 
 #[derive(Default)]
@@ -58,6 +79,8 @@ pub(in crate::lot_data) struct Geometry {
     pub issues: Vec<String>,
     pub floors: Vec<Rectangle>,
     pub doors: BTreeMap<u32, BTreeSet<(u32, u32)>>,
+    /// Fence sections and posts that a gate stands in place of.
+    pub gates: BTreeSet<u32>,
 }
 
 pub(in crate::lot_data) fn collect(
@@ -141,6 +164,11 @@ pub(in crate::lot_data) fn collect(
 }
 
 impl Saved {
+    /// Opens these fences too wherever an object cuts through them.
+    pub(in crate::lot_data) fn with_fences(self, fences: Fences) -> Self {
+        Self { fences, ..self }
+    }
+
     pub(in crate::lot_data) fn apply(
         &self,
         lot: &mut LotSpec,
@@ -169,6 +197,8 @@ impl Saved {
             .iter()
             .filter(|row| !overridden.contains(&(row.owner, row.kind == Live::WALL)));
         let mut masks = BTreeMap::new();
+        let mut crossed = BTreeSet::new();
+        let mut joints = BTreeSet::new();
         for row in initial.chain(live) {
             let Some(texture) = row.mask() else { continue };
             let Some(level) = row
@@ -178,11 +208,45 @@ impl Saved {
             else {
                 continue;
             };
+            let [a, b] = [row.a, row.b].map(Vec2::from_array);
+            let mut matched = false;
+            if row.kind == Live::WALL {
+                let sections = self.fences.sections.iter();
+                for section in sections.filter(|section| section.level == level) {
+                    if wall_coordinates(section.ends, lot.cell_size, a, b).is_none() {
+                        continue;
+                    }
+                    matched = true;
+                    result.gates.insert(section.id);
+                    if !crossed.insert((row.owner, section.id)) {
+                        continue;
+                    }
+                    // No post stands between two sections of the same gate.
+                    for point in section.ends {
+                        if !joints.insert((row.owner, level, point)) {
+                            let posts = self.fences.posts.iter();
+                            result.gates.extend(
+                                posts
+                                    .filter(|post| (post.0, post.1) == (level, point))
+                                    .map(|post| post.2),
+                            );
+                        }
+                    }
+                }
+            }
+            let low_wall = lot.walls.iter().any(|wall| {
+                wall.level == level
+                    && self.fences.low_walls.contains(&wall.id)
+                    && wall_coordinates([wall.from, wall.to], lot.cell_size, a, b).is_some()
+            });
+            matched |= low_wall;
             let runs = match masks
                 .entry(texture)
                 .or_insert_with(|| read_mask(vfs, texture))
             {
                 Ok(runs) => runs,
+                // A gate needs no mask: its whole section is gone.
+                Err(_) if matched => continue,
                 Err(error) => {
                     result
                         .issues
@@ -196,12 +260,13 @@ impl Saved {
                     .extend(runs.iter().map(|span| Rectangle::new(level, row, span)));
                 continue;
             }
-            let [a, b] = [row.a, row.b].map(Vec2::from_array);
-            let mut matched = false;
             for wall in lot.walls.iter_mut().filter(|w| w.level == level) {
                 let ends = [wall.from, wall.to];
                 if let Some(along) = wall_coordinates(ends, lot.cell_size, a, b) {
                     matched = true;
+                    if self.fences.low_walls.contains(&wall.id) {
+                        continue;
+                    }
                     append_openings(&mut wall.openings, wall.height, along, runs);
                     if let Some(&id) = self.doors.get(&row.owner) {
                         result
@@ -398,6 +463,77 @@ mod tests {
         );
         cut.mode = 1;
         assert!(cut_line(&object, Some(location), -1, &cut).is_none());
+    }
+
+    #[test]
+    fn a_gate_takes_the_place_of_its_fence_sections() -> Result<()> {
+        let mut lot = crate::lot_data::demo::courtyard();
+        lot.walls.truncate(1);
+        let low = lot.walls[0].id;
+        let [from, to] = [lot.walls[0].from, lot.walls[0].to];
+        lot.walls[0].openings.clear();
+        let level = lot.walls[0].level;
+        let section = |id, from, to| Section {
+            id,
+            level,
+            ends: [from, to],
+        };
+        let gate = |owner, a: [u32; 2], b: [u32; 2]| {
+            let [a, b] = [a, b].map(|p| p.map(|c| c as f32 * lot.cell_size));
+            Live {
+                owner,
+                kind: Live::WALL,
+                level: level as i32,
+                a,
+                b,
+                ..Live::default()
+            }
+            .with_mask("00B2D882:00000000:0000000000000001".parse().unwrap())
+        };
+        let saved = Saved {
+            // A gate of one cell, a gate of two, and one in a low wall.
+            initial: vec![
+                gate(5, [1, 1], [1, 2]),
+                gate(6, [5, 1], [3, 1]),
+                gate(7, from, to),
+            ],
+            fences: Fences {
+                sections: vec![
+                    section(20, [1, 1], [1, 2]),
+                    section(21, [1, 2], [1, 3]),
+                    section(22, [3, 1], [4, 1]),
+                    section(23, [4, 1], [5, 1]),
+                    section(24, [5, 1], [6, 1]),
+                ],
+                posts: vec![
+                    (level, [1, 1], 30),
+                    (level, [1, 2], 31),
+                    (level, [3, 1], 32),
+                    (level, [4, 1], 33),
+                    (level + 1, [4, 1], 34),
+                    (level, [5, 1], 35),
+                ],
+                low_walls: BTreeSet::from([low]),
+                low_parts: BTreeSet::new(),
+            },
+            ..Default::default()
+        };
+        let vfs = Vfs::new(Vec::new())?;
+        // The post between the two halves of a gate goes with the sections.
+        let cuts = saved.apply(&mut lot, &mut [], &vfs, 0, &[]);
+        assert_eq!(cuts.gates, BTreeSet::from([20, 22, 23, 33]));
+        assert!(cuts.issues.is_empty(), "{:?}", cuts.issues);
+        assert!(lot.walls[0].openings.is_empty());
+
+        // A gate taken away during the session gives its sections back.
+        let gone = Live {
+            owner: 6,
+            kind: Live::CLEAR_WALL,
+            ..Live::default()
+        };
+        let cuts = saved.apply(&mut lot, &mut [], &vfs, 0, &[gone]);
+        assert_eq!(cuts.gates, BTreeSet::from([20]));
+        Ok(())
     }
 
     #[test]

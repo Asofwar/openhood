@@ -147,7 +147,7 @@ fn a_destination_does_not_ask_where_an_excluded_owner_stands() {
             let lot = &mut std::sync::Arc::make_mut(&mut tables)[0].1;
             let unknown: Vec<_> = owners
                 .iter()
-                .map(|&id| (id, Some(([0.5, 0.5], 0.3))))
+                .map(|&id| (id, Some(([0.5, 0.5], 0.3)), None))
                 .collect();
             lot.geometry.as_mut().unwrap().mark_unknown(&unknown);
             world.portals = tables;

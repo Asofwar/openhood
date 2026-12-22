@@ -1,7 +1,9 @@
 //! Phase transitions for a single follower. Only an expired controller
 //! advances its count or changes the current style.
 
-use super::{fit, Arc, Ask, Entry, Phase, Playing, Request, Stage, Style, Timeline, Unsupported};
+use super::{
+    fit, Arc, Ask, ClipAction, Entry, Phase, Playing, Request, Stage, Style, Timeline, Unsupported,
+};
 use std::f32::consts::FRAC_PI_4;
 
 pub(in super::super) fn turn_time(angle: f32, species: u32) -> Result<f32, Unsupported> {
@@ -120,12 +122,16 @@ impl Timeline {
         self.stopping = Some(mode);
         self.target = 0;
         self.refit = false;
-        if self.stage == Stage::Begin {
+        // Nothing has moved the Sim yet, at most the first turn has begun.
+        if matches!(self.stage, Stage::Begin | Stage::Start) {
             self.stage = Stage::Done;
+            self.active = None;
             return;
         }
-        if mode < 2 {
-            self.active = None;
+        // A clip that stops, turns, steps or changes the style plays on.
+        let cut = |active: &Playing| matches!(active.phase, Phase::Start | Phase::Cycle);
+        if mode < 2 && self.active.as_ref().is_some_and(cut) {
+            self.cut();
         }
         if !matches!(self.stage, Stage::Done | Stage::Step | Stage::Align) {
             self.stage = Stage::Slowing;
@@ -260,11 +266,16 @@ impl Timeline {
             return Err(Unsupported);
         }
         self.fresh = false;
+        let group = self.group_tracks(phase, style, axes)?;
+        let players = std::iter::once(None).chain(group.members().map(Some));
+        self.heard
+            .extend(players.map(|player| (player, ClipAction::NextGait)));
         self.active = Some(Playing {
             phase,
             track: Arc::new(track),
-            group: self.group_tracks(phase, style, axes)?,
+            group,
             clock: 0.,
+            sent: 0,
             rate,
             gain,
         });

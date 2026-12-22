@@ -235,6 +235,17 @@ pub(super) fn object_joint(
     Ok(Some([x, y, z]))
 }
 
+/// The bone where the rig itself puts it. `None` for an unknown bone.
+pub(super) fn resting_joint(key: Tgi, bone: u32) -> Result<Option<Frame>> {
+    let bytes = resource(key)?;
+    let rig = oh_formats::rig::parse(&bytes)?;
+    if !rig.bones.iter().any(|joint| joint.hash == bone) {
+        return Ok(None);
+    }
+    let frame = resting_bone_frame(&rig, bone).context("invalid resting joint chain")?;
+    Ok(Some(frame))
+}
+
 /// None outside means no pose has been built. None inside means a missing joint.
 pub(super) fn sim_joint(reader: &Reader, target: u64, bone: u32) -> Result<Option<Option<Frame>>> {
     with_pose(reader, target, |skeleton, pose| {
@@ -352,6 +363,11 @@ pub(super) fn local_target(reader: &Reader, owner: u64, world: [f32; 3]) -> Resu
 }
 
 #[cfg(test)]
+pub(in crate::saved_native_reader) use tests::{
+    rig as fixture_rig, table_with_flags as fixture_slots,
+};
+
+#[cfg(test)]
 pub(super) mod tests {
     use super::*;
     use crate::saved_native_reader::{NativeObjects, SavedNativeReader, READERS, TEST_WORLD};
@@ -394,6 +410,7 @@ pub(super) mod tests {
         table_with_flags(0x0080_0000)
     }
 
+    /// Bone 2 has a routing slot 9, bone 3 a containment slot 10.
     pub(in crate::saved_native_reader) fn table_with_flags(flags: u32) -> Vec<u8> {
         let mut chunk = b"RSLT".to_vec();
         chunk.extend(
@@ -423,7 +440,8 @@ pub(super) mod tests {
         data
     }
 
-    fn rig() -> Vec<u8> {
+    /// Bones 2 and 3. Bone 2 is the opposite of both.
+    pub(in crate::saved_native_reader) fn rig() -> Vec<u8> {
         let mut data: Vec<_> = [4u32, 2, 2]
             .into_iter()
             .flat_map(u32::to_le_bytes)
@@ -450,6 +468,8 @@ pub(super) mod tests {
         };
         use crate::sim_frame::{pose::tests::linear_clip, SimSampleV1};
         use oh_formats::types;
+        /// The owner's pose, the static frame of row 10 and two metres up.
+        const ROW: [f32; 3] = [6., 8., 29.];
         let _serial = TEST_WORLD
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -506,23 +526,37 @@ pub(super) mod tests {
         };
         assert_eq!(bind(999, 0., 0), 8);
         assert_eq!(bind(3, 0., 1), 5);
+        let shown = || {
+            let readers = READERS.lock().unwrap();
+            let world = &readers.active.as_ref().unwrap().world;
+            world.world_pose(12).unwrap().position
+        };
+        // Scripts read the static pose, which animation never moves.
+        let point = || {
+            let point = crate::saved_native_reader::object_position(12);
+            assert_eq!(
+                crate::saved_native_reader::object_display_position(12),
+                point
+            );
+            point
+        };
+        // No slot follows bone 2 except a routing row, which a bone lookup
+        // skips: the child stands on the bone's rest pose.
+        assert_eq!(bind(2, 2., 0), 0);
+        assert_eq!((shown(), point()), ([10., 7., 30.], [10., 7., 30.]));
+        // The containment row 10 follows bone 3 and lends its own frame.
         assert_eq!(bind(3, 2., 0), 0);
-        assert_eq!(
-            crate::saved_native_reader::object_display_position(12),
-            [9., 7.5, 30.]
-        );
+        assert_eq!((shown(), point()), ([9., 7.5, 30.], ROW));
         assert_eq!(bind(3, 0.5, 0), 1);
-        assert_eq!(
-            crate::saved_native_reader::object_display_position(12),
-            [9., 6., 30.]
-        );
+        assert_eq!(shown(), [9., 6., 30.]);
+        assert_eq!(point(), [ROW[0], ROW[1] - 1.5, ROW[2]]);
         let link = crate::saved_native_reader::parent_attachment(12)
             .flatten()
             .unwrap();
         assert_eq!((link.guid, link.slot_hash, link.flags), (11, 3, [0, 1]));
         assert_eq!(crate::slots::attach_to_slot(12, 11, 10, 1, 0), 0);
-        let point = || crate::saved_native_reader::object_display_position(12);
-        assert_eq!(point(), [9., 5.5, 30.]);
+        assert_eq!(shown(), [9., 5.5, 30.]);
+        assert_eq!(point(), [ROW[0], ROW[1] - 2., ROW[2]]);
         for (seconds, y) in [(0.25, 6.), (0.75, 8.)] {
             let sample = SimSampleV1 {
                 clip_instance: clip_key.instance,
@@ -544,12 +578,15 @@ pub(super) mod tests {
                 .unwrap()
                 .route_samples(1, &[sample]);
             assert!(crate::saved_native_reader::component_queries::playback::advance(0.1, 0.1));
-            assert_eq!(point(), [10., y, 30.]);
+            assert_eq!(shown(), [10., y, 30.]);
+            assert_eq!(point(), [ROW[0], ROW[1] - 2., ROW[2]]);
         }
         assert_eq!(crate::saved_native_reader::detach_from_parent(12), 1);
         crate::saved_native_reader::component_queries::stop_all_animation(11);
         assert!(crate::saved_native_reader::component_queries::playback::advance(0.1, 0.1));
-        assert_eq!(point(), [10., 8., 30.]);
+        // The original writes back the static pose it read before the detach.
+        assert_eq!(point(), [ROW[0], ROW[1] - 2., ROW[2]]);
+        assert_eq!(shown(), point());
         assert!(mounted.unsupported_calls()?.is_empty());
         Ok(())
     }

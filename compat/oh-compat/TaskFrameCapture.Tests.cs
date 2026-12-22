@@ -92,6 +92,20 @@ public sealed class CatchingWorker
     }
 }
 
+public sealed class DelegateWorker
+{
+    private readonly Action step;
+    public DelegateWorker() { step = Step; }
+    private static void Step() { Sims3.SimIFace.Simulator.Sleep(12); }
+
+    public void Simulate()
+    {
+        step();
+        if (step == null)
+            Step();
+    }
+}
+
 public static class TaskFrameCaptureTests
 {
     private static readonly ICustomMarshaler opaque = OpaqueReferenceMarshaler.GetInstance(string.Empty);
@@ -172,6 +186,23 @@ public static class TaskFrameCaptureTests
         }
     }
 
+    // The capture does not follow a delegate. Such a stack must not be saved without its Invoke frame.
+    private static void InspectDelegate(uint ticks)
+    {
+        Require(ticks == 12 && Call("Capture", IntPtr.Zero, IntPtr.Zero) != IntPtr.Zero, "delegate worker capture");
+        var context = opaque.MarshalManagedToNative(new ScriptCore.TaskContext());
+        try
+        {
+            Require(Call("Methods", context, IntPtr.Zero) != IntPtr.Zero, "method list below a delegate");
+            Require(Call("Get", context, IntPtr.Zero) == IntPtr.Zero, "a stack below a delegate is refused");
+        }
+        finally
+        {
+            Call("Resume", IntPtr.Zero, IntPtr.Zero);
+            opaque.CleanUpNativeData(context);
+        }
+    }
+
     public static void Main()
     {
         Require(AssemblyRewriter.TryGetSavedMethodChecksum(typeof(FrameWorker).GetMethod("Simulate"), out original),
@@ -225,6 +256,9 @@ public static class TaskFrameCaptureTests
         var catching = Activator.CreateInstance(loaded.GetType("CatchingWorker"));
         catching.GetType().GetMethod("Simulate").Invoke(catching, null);
         Require(handled && snapshot.Invoke(null, new object[] { true }) == null, "no abandoned frame after catch");
+        loaded.GetType("Sims3.SimIFace.Simulator").GetField("OnSleep").SetValue(null, (Action<uint>)InspectDelegate);
+        var delegating = Activator.CreateInstance(loaded.GetType("DelegateWorker"));
+        delegating.GetType().GetMethod("Simulate").Invoke(delegating, null);
         Require(AssemblyRewriter.ClearDependencies(), "release input metadata");
     }
 }

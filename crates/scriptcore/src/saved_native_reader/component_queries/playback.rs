@@ -5,9 +5,11 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::c_void;
 use std::sync::{Arc, OnceLock};
 
-use oh_formats::clip::EventKind;
+use oh_formats::audio_layers::name_hash;
+use oh_formats::clip::{Event, EventKind};
+use oh_world::native_objects::{slot_rotation, NativeTransform};
 
-use crate::saved_sacs::{ActiveClip, ClipEvent, Listener};
+use crate::saved_sacs::{ActiveClip, BoneLink, ClipAction, ClipEvent, Listener, RoleAction};
 
 use super::{
     key_from_bytes, record_unimplemented, refuse_animation, with_components, AnimationTracks,
@@ -62,7 +64,7 @@ pub(crate) fn dispatch_finished(guid: u64) -> bool {
     match with_components(guid, |components| {
         components
             .animation_mut()
-            .map(|tracks| (tracks.take_clip_events(), tracks.take_finished()))
+            .map(|tracks| (tracks.take_clip_events(guid), tracks.take_finished()))
             .unwrap_or_default()
     }) {
         Known::Saved((fired, count)) => {
@@ -124,7 +126,7 @@ pub(crate) fn advance(seconds: f32, unscaled: f32) -> bool {
                     offsets.push((owner, offset));
                 }
                 let count = tracks.take_finished();
-                let fired = tracks.take_clip_events();
+                let fired = tracks.take_clip_events(owner);
                 if count != 0 || !fired.is_empty() {
                     finished.push((owner, count, fired));
                 }
@@ -166,25 +168,87 @@ fn duration(bytes: &[u8]) -> anyhow::Result<f32> {
     Ok((f32::from(clip.frame_count) - 1.) * clip.seconds_per_frame)
 }
 
-/// Script events a clip still has to send, in the order of their times.
+/// Events a clip still has to send, in the order of their times.
 #[derive(Clone, Debug, PartialEq)]
-struct ScriptEvents {
-    listener: Listener,
-    pending: VecDeque<ScriptEvent>,
-}
+struct PendingEvents(VecDeque<PendingEvent>);
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct ScriptEvent {
-    id: u32,
+#[derive(Clone, Debug, PartialEq)]
+struct PendingEvent {
     time: f32,
     /// A clip that stops early sends this event at once.
     survives_stop: bool,
+    action: ClipAction,
 }
 
-impl ScriptEvents {
+/// Hashes of the names a sound event looks for: `object` and `surface`.
+const OBJECT_ROLE: u32 = 0xb61d_e6b4;
+const SURFACE_ROLE: u32 = 0x6d56_a3be;
+
+fn role_action(
+    event: &Event<'_>,
+    mirrored: bool,
+    named: impl Fn(u32) -> u32,
+) -> Option<RoleAction> {
+    if event.kind == EventKind::DestroyProp {
+        return Some(RoleAction::Destroy {
+            role: named(event.role()?),
+        });
+    }
+    let link = |bone, offset| BoneLink {
+        bone,
+        offset,
+        occupy: event.occupies(),
+        keep: event.restores(),
+        mirrored,
+    };
+    if event.kind == EventKind::StopEffect {
+        return Some(RoleAction::StopEffect {
+            start: named(event.role()?),
+        });
+    }
+    if let Some(effect) = event.effect() {
+        let offset = NativeTransform {
+            position: [0.; 3],
+            rotation: [0., 0., 0., 1.],
+            parent: None,
+        };
+        let mut link = link(effect.bone, offset);
+        (link.occupy, link.keep) = (false, false);
+        return Some(RoleAction::Effect {
+            start: named(effect.start),
+            target: named(effect.target),
+            link,
+            name: std::str::from_utf8(event.name).ok()?.into(),
+        });
+    }
+    if event.kind == EventKind::Unparent {
+        return Some(RoleAction::Detach {
+            role: named(event.role()?),
+            restore: event.restores(),
+        });
+    }
+    let attachment = event.attachment()?;
+    let [x, y, z] = attachment.axes;
+    Some(RoleAction::Attach {
+        child: named(attachment.child),
+        parent: named(attachment.parent),
+        link: link(
+            attachment.bone,
+            NativeTransform {
+                position: attachment.origin,
+                rotation: slot_rotation(x, y, z),
+                parent: None,
+            },
+        ),
+    })
+}
+
+impl PendingEvents {
     /// A clip whose table cannot be read plays without events. Neither
-    /// playback nor the state machine depends on them.
-    fn read(key: Tgi, bytes: &[u8], listener: Listener) -> Option<Self> {
+    /// playback nor the state machine depends on them. Script events and the
+    /// roles of the others need a `driver`, given with what it knows of the
+    /// clip. The rest acts on the object that plays the clip.
+    fn read(key: Tgi, bytes: &[u8], driver: Option<(Listener, &ActiveClip)>) -> Option<Self> {
         let trace = |error: &oh_formats::clip::Error| {
             if super::super::sacs::query_trace() {
                 eprintln!(
@@ -197,28 +261,131 @@ impl ScriptEvents {
             .map_err(|error| trace(&error))
             .ok()?;
         table.stopped.as_ref().map(trace);
+        let source = || {
+            let source = oh_formats::clip::source_name(bytes).ok()?;
+            Some(name_hash(source))
+        };
+        let names = driver.map(|(_, clip)| clip.names.roles(key, source));
+        let named = |name| {
+            let role = names.as_ref().and_then(|names| names.get(&name));
+            role.copied().unwrap_or(name)
+        };
         let pending: VecDeque<_> = table
             .events
             .iter()
-            .filter(|event| event.kind == EventKind::Script)
-            .map(|event| ScriptEvent {
-                id: event.id,
-                time: event.time,
-                survives_stop: event.survives_stop(),
+            .filter(|event| !event.disabled())
+            .filter_map(|event| {
+                let action = match event.kind {
+                    EventKind::Script => ClipAction::Script {
+                        listener: driver?.0,
+                        id: event.id,
+                    },
+                    EventKind::Visibility => ClipAction::Show(event.shows()?),
+                    EventKind::Parent
+                    | EventKind::Unparent
+                    | EventKind::DestroyProp
+                    | EventKind::Effect
+                    | EventKind::StopEffect => {
+                        let (listener, clip) = driver?;
+                        ClipAction::Role {
+                            listener,
+                            action: role_action(event, clip.mirrored, named)?,
+                        }
+                    }
+                    EventKind::Sound => {
+                        let name = std::str::from_utf8(event.sound()?).ok()?.into();
+                        match driver {
+                            Some((listener, _)) => ClipAction::Role {
+                                listener,
+                                action: RoleAction::Sound {
+                                    owner: named(OBJECT_ROLE),
+                                    surface: named(SURFACE_ROLE),
+                                    name,
+                                    clip: key,
+                                },
+                            },
+                            None => ClipAction::Sound {
+                                owner: None,
+                                surface: None,
+                                name,
+                                clip: key,
+                            },
+                        }
+                    }
+                    _ => return None,
+                };
+                Some(PendingEvent {
+                    time: event.time,
+                    survives_stop: event.survives_stop(),
+                    action,
+                })
             })
             .collect();
-        (!pending.is_empty()).then_some(Self { listener, pending })
+        (!pending.is_empty()).then_some(Self(pending))
+    }
+
+    fn name_roles(&self) -> bool {
+        let role = |event: &PendingEvent| matches!(event.action, ClipAction::Role { .. });
+        self.0.iter().any(role)
     }
 
     /// Everything up to and including `time`, however long the frame was.
-    fn reach(&mut self, time: f32, fired: &mut Vec<ClipEvent>) {
-        while let Some(event) = self.pending.front().filter(|event| event.time <= time) {
-            fired.push(ClipEvent {
-                listener: self.listener,
-                id: event.id,
-            });
-            self.pending.pop_front();
-        }
+    fn reach(&mut self, time: f32, fired: &mut Vec<ClipAction>) {
+        let due = self.0.partition_point(|event| event.time <= time);
+        fired.extend(self.0.drain(..due).map(|event| event.action));
+    }
+}
+
+/// The events of a gait clip. Everyone who walks with the clip shares them
+/// and only counts how many were sent.
+#[derive(Clone, Debug, Default)]
+pub(in crate::saved_native_reader) struct GaitEvents(Arc<[PendingEvent]>);
+
+impl GaitEvents {
+    pub(in crate::saved_native_reader) fn read(key: Tgi, bytes: &[u8], mirrored: bool) -> Self {
+        // A gait has no graph, so its clips name the roles themselves.
+        let clip = ActiveClip {
+            mirrored,
+            ..ActiveClip::default()
+        };
+        PendingEvents::read(key, bytes, Some((Listener::Gait, &clip)))
+            .map(|events| Self(events.0.into_iter().collect()))
+            .unwrap_or_default()
+    }
+
+    /// Script events by id and time.
+    #[cfg(test)]
+    pub(in crate::saved_native_reader) fn scripts(events: &[(u32, f32)]) -> Self {
+        let event = |&(id, time)| PendingEvent {
+            time,
+            survives_stop: true,
+            action: ClipAction::Script {
+                listener: Listener::Gait,
+                id,
+            },
+        };
+        Self(events.iter().map(event).collect())
+    }
+
+    /// Everything up to and including `time` that was not sent before.
+    pub(in crate::saved_native_reader) fn reach(
+        &self,
+        sent: &mut usize,
+        time: f32,
+    ) -> impl Iterator<Item = ClipAction> + '_ {
+        let rest = &self.0[*sent..];
+        let due = rest.partition_point(|event| event.time <= time);
+        *sent += due;
+        rest[..due].iter().map(|event| event.action.clone())
+    }
+
+    /// What a clip that is cut after `sent` events still sends at once.
+    pub(in crate::saved_native_reader) fn cut(
+        &self,
+        sent: usize,
+    ) -> impl Iterator<Item = ClipAction> + '_ {
+        let rest = self.0[sent..].iter().filter(|event| event.survives_stop);
+        rest.map(|event| event.action.clone())
     }
 }
 
@@ -233,7 +400,7 @@ struct Actor {
     notify: bool,
     interruptible: bool,
     procedural: Option<procedural::Motion>,
-    script: Option<ScriptEvents>,
+    events: Option<PendingEvents>,
 }
 
 impl Actor {
@@ -241,10 +408,10 @@ impl Actor {
         Self::load_for(None, key, speed, looping, notify)
     }
 
-    /// Only a driver, the `listener`, takes script events. A clip a script
-    /// plays directly sends them to nobody in the original either.
+    /// Only a `driver` takes script events and knows roles. A clip a script
+    /// plays directly sends such events to nobody in the original either.
     fn load_for(
-        listener: Option<Listener>,
+        driver: Option<(Listener, &ActiveClip)>,
         key: Tgi,
         speed: f32,
         looping: bool,
@@ -253,10 +420,9 @@ impl Actor {
         let key = clip_key(key);
         let bytes = crate::object_factory::saved_or_catalog(key)?;
         let duration = bytes.as_deref().map(duration).transpose()?;
-        let script = bytes
+        let events = bytes
             .as_deref()
-            .zip(listener)
-            .and_then(|(bytes, listener)| ScriptEvents::read(key, bytes, listener));
+            .and_then(|bytes| PendingEvents::read(key, bytes, driver));
         Ok(Self {
             key,
             duration,
@@ -266,28 +432,28 @@ impl Actor {
             notify,
             interruptible: true,
             procedural: None,
-            script,
+            events,
         })
     }
 
     /// Reaches the clip's present time. A clip does this when it starts too.
-    fn fire(&mut self, fired: &mut Vec<ClipEvent>) {
+    fn fire(&mut self, fired: &mut Vec<ClipAction>) {
         let ended = self
             .duration
             .filter(|&end| !self.looping && self.seconds > end);
-        if let Some(script) = &mut self.script {
+        if let Some(events) = &mut self.events {
             // The end also sends what lies up to a second behind it.
-            script.reach(ended.map_or(self.seconds, |end| end + 1.), fired);
+            events.reach(ended.map_or(self.seconds, |end| end + 1.), fired);
         }
     }
 
     /// Ends a clip that has started, whether or not it reached its end.
-    fn stop(self, fired: &mut Vec<ClipEvent>) {
-        let (Some(end), Some(mut script)) = (self.duration, self.script) else {
+    fn stop(self, fired: &mut Vec<ClipAction>) {
+        let (Some(end), Some(mut events)) = (self.duration, self.events) else {
             return;
         };
-        script.pending.retain(|event| event.survives_stop);
-        script.reach(end + 1., fired);
+        events.0.retain(|event| event.survives_stop);
+        events.reach(end + 1., fired);
     }
 
     fn contributes(&self) -> Option<Tgi> {
@@ -340,7 +506,7 @@ impl Track {
         samples: &mut Arc<[SimSampleV1]>,
         occupied: &mut BTreeSet<u32>,
         priority: u32,
-        fired: &mut Vec<ClipEvent>,
+        fired: &mut Vec<ClipAction>,
     ) {
         let Some(mut next) = self.next.take() else {
             return;
@@ -350,7 +516,7 @@ impl Track {
         self.current = Some(next);
         self.sacs = self.next_sacs.take();
         if let Some(ticket) = &self.sacs {
-            AnimationTracks::apply_mask(samples, priority, ticket);
+            AnimationTracks::apply_ticket(samples, priority, ticket);
         }
     }
 }
@@ -359,7 +525,7 @@ impl Track {
 pub(super) struct Playback {
     tracks: BTreeMap<u32, Track>,
     finished: usize,
-    fired: Vec<ClipEvent>,
+    fired: Vec<ClipAction>,
     movement: [f32; 3],
 }
 
@@ -431,11 +597,14 @@ impl super::SavedComponents {
 }
 
 impl super::SavedComponents {
-    /// Script events that came due since the last call.
+    /// Events that came due on the tracks of `object` since the last call.
     #[cfg(native_stubs)]
-    pub(in crate::saved_native_reader) fn take_clip_events(&mut self) -> Vec<ClipEvent> {
+    pub(in crate::saved_native_reader) fn take_clip_events(
+        &mut self,
+        object: u64,
+    ) -> Vec<ClipEvent> {
         self.animation_mut()
-            .map(AnimationTracks::take_clip_events)
+            .map(|tracks| tracks.take_clip_events(object))
             .unwrap_or_default()
     }
 }
@@ -450,8 +619,11 @@ impl AnimationTracks {
                 .any(|&priority| self.has(priority))
     }
 
-    fn take_clip_events(&mut self) -> Vec<ClipEvent> {
+    fn take_clip_events(&mut self, object: u64) -> Vec<ClipEvent> {
         std::mem::take(&mut self.playback.fired)
+            .into_iter()
+            .map(|action| ClipEvent { object, action })
+            .collect()
     }
 
     fn take_finished(&mut self) -> usize {
@@ -600,19 +772,19 @@ impl AnimationTracks {
         let key = actor.contributes();
         self.replace(priority, Some(actor), key);
         if let Some(track) = self.playback.tracks.get_mut(&priority) {
-            Self::apply_mask(&mut self.samples, priority, &ticket);
+            Self::apply_ticket(&mut self.samples, priority, &ticket);
             track.sacs = Some(ticket);
         }
     }
 
-    fn apply_mask(samples: &mut Arc<[SimSampleV1]>, priority: u32, ticket: &ActiveClip) {
-        if let Some(mask) = ticket.mask {
-            if let Some(sample) = Arc::make_mut(samples)
-                .iter_mut()
-                .find(|s| s.priority == priority)
-            {
-                sample.mask = mask.into();
-            }
+    /// Gives a new sample the mask and the side its driver chose.
+    fn apply_ticket(samples: &mut Arc<[SimSampleV1]>, priority: u32, ticket: &ActiveClip) {
+        if let Some(sample) = Arc::make_mut(samples)
+            .iter_mut()
+            .find(|s| s.priority == priority)
+        {
+            sample.mask = ticket.mask.map(Into::into).unwrap_or_default();
+            sample.mirror = ticket.mirrored.into();
         }
     }
 
@@ -627,10 +799,14 @@ impl AnimationTracks {
     ) -> Result<(), &'static str> {
         // A looping JAZZ state selects another node after this clip
         // completes. The individual controller plays through once.
-        let Ok(actor) = Actor::load_for(Some(listener), key, speed, false, false) else {
+        let driver = Some((listener, &*ticket));
+        let Ok(actor) = Actor::load_for(driver, key, speed, false, false) else {
             return Err("clip_unreadable");
         };
         let resolved = actor.duration.is_some();
+        if actor.events.as_ref().is_some_and(PendingEvents::name_roles) {
+            ticket.names_roles.get_or_init(|| ());
+        }
         self.queue_sacs(priority, actor, flags, ticket);
         if resolved {
             Ok(())
@@ -747,4 +923,5 @@ mod tests;
 #[cfg(test)]
 pub(in crate::saved_native_reader) use tests::{
     resource as fixture_clip, resource_with_events as fixture_clip_with_events,
+    resource_with_table as fixture_clip_with_table,
 };

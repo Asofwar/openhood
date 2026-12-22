@@ -75,12 +75,16 @@ pub(in crate::saved_native_reader) fn close(reader: &mut Reader, handle: u32) {
     if hosted(reader, handle) {
         if let Some(driver) = driver(reader, handle) {
             driver.resume_restored();
+            if driver.is_idle() {
+                driver.settle();
+            }
             if driver.needs_update() {
                 schedule(reader, handle);
             }
         }
+        // The next update drops it. Events of this frame may still need its
+        // roles or those of another closed driver.
         reader.closed_drivers.insert(handle);
-        retire_idle(reader);
     } else {
         retire(reader, handle);
     }
@@ -218,6 +222,7 @@ fn reset_drivers(reader: &mut Reader, guid: u64, frame: &mut Frame) -> usize {
 pub(super) fn retires(reader: &mut Reader, listener: Listener) -> bool {
     let handle = match listener {
         Listener::Live(handle) => Some(handle),
+        Listener::Gait => None,
         Listener::Saved(ordinal) => {
             let mut handles = reader.object_handles.iter();
             handles.find_map(|(&handle, &slot)| (slot == ordinal).then_some(handle))
@@ -241,7 +246,7 @@ pub(super) fn retire_idle(reader: &mut Reader) {
             continue;
         }
         driver.settle();
-        let kept = driver.props_in_use();
+        let kept = driver.roles_in_use();
         unschedule(reader, handle);
         if !kept {
             retire(reader, handle);

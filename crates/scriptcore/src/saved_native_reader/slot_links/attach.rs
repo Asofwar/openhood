@@ -3,7 +3,7 @@
 use std::io::{self, Write};
 
 use anyhow::{ensure, Context, Result};
-use oh_formats::lot::parse_slot_table;
+use oh_formats::lot::{parse_slot_table, StaticSlot};
 use oh_world::native_objects::{NativeParent, NativeTransform, SlotAttachment};
 
 use super::super::{look_target, record_unimplemented_in, Reader, SavedPlacedLocation, READERS};
@@ -12,6 +12,7 @@ pub(super) const BAD_CHILD: i32 = 1001;
 pub(super) const BAD_PARENT: i32 = 1002;
 pub(super) const NO_COMPONENT: i32 = 3;
 pub(super) const MISSING_SLOT: i32 = 4;
+pub(in crate::saved_native_reader) const NO_BONE: i32 = 8;
 
 /// An animated attachment follows the joint even while the owner stands still.
 pub(in crate::saved_native_reader) struct Joint {
@@ -19,8 +20,20 @@ pub(in crate::saved_native_reader) struct Joint {
     bone: u32,
     rig: oh_dbpf::Tgi,
     samples: Vec<crate::sim_frame::SimSampleV1>,
-    /// Waiting for the Sim model; set on the first wait to trace it once.
+    /// The child stands at the resting bone or at an old pose, because the
+    /// Sim has no model yet. Set before the first wait is traced.
     waiting: bool,
+    traced: bool,
+}
+
+/// A Sim is posed by its model, which needs the outfit's bone adjustments.
+fn lacks_model(reader: &Reader, owner: u64) -> bool {
+    let world = &reader.world;
+    world
+        .handle_for_guid(owner)
+        .and_then(|handle| world.get(handle))
+        .is_some_and(|owner| owner.spatial.sim)
+        && crate::sim_models::built_model(reader.handle, owner).is_none()
 }
 
 impl Joint {
@@ -40,8 +53,15 @@ impl Joint {
             bone,
             rig,
             samples,
-            waiting: false,
+            waiting: lacks_model(reader, parent.guid),
+            traced: false,
         })
+    }
+
+    /// Whether the Sim's pose is still to come.
+    #[cfg(test)]
+    pub(in crate::saved_native_reader) fn waits(&self) -> bool {
+        self.waiting
     }
 
     pub(super) fn frame(&self, reader: &Reader) -> Result<[[f32; 4]; 3]> {
@@ -56,7 +76,11 @@ impl Joint {
             .and_then(|h| reader.world.get(h))
             .context("missing joint owner")?;
         if owner.spatial.sim {
-            look_target::sim_joint(reader, parent, self.bone)?.context("unresolved Sim pose")
+            match look_target::sim_joint(reader, parent, self.bone)? {
+                Some(frame) => Ok(frame),
+                // The original takes the bone of the rig, posed or not.
+                None => look_target::resting_joint(self.rig, self.bone),
+            }
         } else {
             look_target::object_joint(reader, parent, self.rig, self.bone)
         }
@@ -80,27 +104,23 @@ impl Joint {
             .animation_rigs
             .get(&parent)
             .context("missing slot rig")?;
-        if rig == self.rig
+        if !self.waiting
+            && rig == self.rig
             && self.samples == samples
             && !reader.time_controllers.contains_key(&parent)
         {
             return Ok(true);
         }
-        // The pose needs the outfit's bone adjustments. Until the model is
-        // assembled the child keeps its last frame and the joint retries.
-        let sim = reader
-            .world
-            .handle_for_guid(parent)
-            .and_then(|h| reader.world.get(h))
-            .is_some_and(|owner| owner.spatial.sim);
-        if sim && crate::sim_models::is_building(reader.handle, parent) {
-            if !self.waiting && std::env::var_os("OPENHOOD_QUERY_TRACE").is_some() {
+        // Until the model is assembled the child keeps its last frame and
+        // the joint retries.
+        if lacks_model(reader, parent) {
+            if !self.traced && std::env::var_os("OPENHOOD_QUERY_TRACE").is_some() {
                 eprintln!(
-                    "SLOTS_FAIL wait=building child={child:016X} parent={parent:016X} bone={:08X}",
+                    "SLOTS_FAIL wait=model child={child:016X} parent={parent:016X} bone={:08X}",
                     self.bone
                 );
             }
-            self.waiting = true;
+            (self.waiting, self.traced) = (true, true);
             return Ok(true);
         }
         self.waiting = false;
@@ -185,7 +205,9 @@ fn refresh(reader: &mut Reader, owner: Option<u64>) {
                 record_unimplemented_in(reader, entry);
                 let _ = writeln!(
                     io::stderr().lock(),
-                    "Cannot update slot of {child:016X}: {error:#}"
+                    "Cannot update slot of {child:016X} on {:016X} bone {:08X}: {error:#}",
+                    binding.parent.guid,
+                    binding.bone
                 );
                 true
             }
@@ -304,13 +326,12 @@ pub(crate) fn attach_bone(child: u64, local: NativeTransform, force: bool) -> i3
     }
 }
 
-fn attach_bone_in(
+pub(in crate::saved_native_reader) fn attach_bone_in(
     reader: &mut Reader,
     child: u64,
     local: NativeTransform,
     force: bool,
 ) -> Result<i32> {
-    const NO_BONE: i32 = 8;
     let link = local.parent.context("missing bone owner")?;
     let world = &reader.world;
     if world
@@ -331,24 +352,96 @@ fn attach_bone_in(
     if !owner.has_slots() {
         return Ok(NO_COMPONENT);
     }
-    if link.slot_hash == 0 {
+    let bone = link.slot_hash;
+    let row = bone_row(owner.slot_resource, bone)?;
+    attach_joint(reader, child, local, bone, row)
+}
+
+/// Attaches an object to a bone the way the clips do. A slot of the parent
+/// that follows this bone takes the object, and only such a slot can be
+/// occupied. The offset is relative to the bone, whatever the slot adds.
+pub(in crate::saved_native_reader) fn attach_to_joint(
+    reader: &mut Reader,
+    child: u64,
+    parent: u64,
+    bone: u32,
+    offset: NativeTransform,
+    occupy: bool,
+) -> Result<i32> {
+    let world = &reader.world;
+    let state = |guid| world.handle_for_guid(guid).and_then(|h| world.get(h));
+    if state(child).and_then(|child| child.transform).is_none() {
+        return Ok(BAD_CHILD);
+    }
+    let Some(owner) = state(parent) else {
+        return Ok(BAD_PARENT);
+    };
+    if !owner.has_slots() {
+        return Ok(NO_COMPONENT);
+    }
+    let slot = bone_row(owner.slot_resource, bone)?;
+    let local = NativeTransform {
+        parent: Some(NativeParent {
+            guid: parent,
+            slot_hash: slot.map_or(bone, |slot| slot.name_hash),
+            flags: [u8::from(occupy), u8::from(slot.is_none())],
+        }),
+        ..offset
+    };
+    attach_joint(reader, child, local, bone, slot)
+}
+
+/// The slot of the table that follows `bone`.
+fn bone_row(slots: Option<oh_dbpf::Tgi>, bone: u32) -> Result<Option<StaticSlot>> {
+    let row = slots.map(|key| {
+        crate::slots::find_slot_resource(key, |bytes| {
+            Ok(parse_slot_table(bytes)?.bone_slot(bone).copied())
+        })
+    });
+    Ok(row.transpose()?.flatten().flatten())
+}
+
+/// The child and the owner in `local` are known to exist. `row` is the slot
+/// that follows the bone. The body keeps the frame of that slot, or without
+/// one the resting bone: animation moves only what is seen. A link that names
+/// the slot itself also takes its frame for the bone of an owner without a rig.
+fn attach_joint(
+    reader: &mut Reader,
+    child: u64,
+    local: NativeTransform,
+    bone: u32,
+    row: Option<StaticSlot>,
+) -> Result<i32> {
+    let link = local.parent.context("missing bone owner")?;
+    if bone == 0 {
         return Ok(NO_BONE);
     }
-    let Some(joint) = Joint::new(reader, link, link.slot_hash) else {
+    let slot = row.filter(|_| link.flags[1] == 0);
+    let joint = Joint::new(reader, link, bone);
+    let frame = match &joint {
+        Some(joint) => joint.resolve(reader)?,
+        None => slot.map(|slot| slot.matrix),
+    };
+    let Some(frame) = frame else {
         return Ok(NO_BONE);
     };
-    let Some(frame) = joint.resolve(reader)? else {
-        return Ok(NO_BONE);
+    let record = match (row, &joint) {
+        (Some(row), _) => row.matrix,
+        (None, Some(joint)) => {
+            look_target::resting_joint(joint.rig, bone)?.context("missing resting bone")?
+        }
+        (None, None) => return Ok(NO_BONE),
     };
+    let containment = slot.is_some_and(|slot| slot.flags.is_some());
     let bases = super::super::motion::shape_bases(reader, child);
     let before = super::super::motion::subtree_insertions(reader, child);
     let status = reader
         .world
-        .attach_with_offset(child, local, frame, false)
+        .attach_with_record(child, local, frame, record, containment, true)
         .context("unresolved bone attachment")?;
     super::super::motion::reindex_moved(reader, before);
     if status == SlotAttachment::Attached {
-        attached(reader, child, link.guid, Some(joint));
+        attached(reader, child, link.guid, joint);
     } else if status == SlotAttachment::Unchanged {
         reader.query_revision = reader.query_revision.wrapping_add(1);
     }
@@ -431,7 +524,7 @@ pub(in crate::saved_native_reader) fn restore_attachment(
 
 /// `offset` carries the local transform and whether a repeated attachment
 /// to the same slot replaces it.
-fn attach(
+pub(in crate::saved_native_reader) fn attach(
     reader: &mut Reader,
     child: u64,
     link: NativeParent,
@@ -553,8 +646,41 @@ fn attached(reader: &mut Reader, child: u64, parent: u64, joint: Option<Joint>) 
         .map(|p| SavedPlacedLocation { ..*p });
     let blocked = reader.world.snow_blocked(parent).unwrap_or(false);
     super::propagate(reader, child, placed, blocked);
+    follow_holder(reader, child);
     if let Some(joint) = joint {
         reader.slot_joints.insert(child, joint);
+    }
+}
+
+/// An attached object's Location takes its point from its own world matrix
+/// and its level from the root of the attachment, so the spot it was taken
+/// from is free at once. A walking root keeps the subtree up to date.
+fn follow_holder(reader: &mut Reader, child: u64) {
+    let Some(placed) = reader.locations.get(&child).filter(|p| p.lot != 0) else {
+        return;
+    };
+    let level = placed.level;
+    let lots = reader.routing.as_ref().map(|routing| &routing.lots);
+    let Some(lot) = lots.and_then(|lots| lots.iter().find(|lot| lot.id() == placed.lot).copied())
+    else {
+        return;
+    };
+    let mut pending = vec![child];
+    while let Some(guid) = pending.pop() {
+        let world = &mut reader.world;
+        pending.extend(world.children(guid).map(|child| child.guid));
+        let Some(state) = world.handle_for_guid(guid).and_then(|h| world.get(h)) else {
+            continue;
+        };
+        let (group, location) = (state.group, state.location);
+        let (Some(mut location), Some(pose)) = (location, world.world_pose(guid)) else {
+            continue;
+        };
+        [location.x, _, location.z] = lot.world_to_local(pose.position);
+        location.level = level;
+        location.flags &= !0x80;
+        // A non-finite pose leaves the stored Location.
+        let _ = world.set_placement(guid, group, location);
     }
 }
 

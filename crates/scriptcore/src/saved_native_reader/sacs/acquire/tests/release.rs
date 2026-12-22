@@ -63,7 +63,11 @@ pub(super) fn graph_with_exit() -> Arc<GraphDefinitions> {
 }
 
 pub(super) fn acquire_on_host() -> u32 {
-    let handle = acquire_driver_with(HOST, key(2), -2, |_| Ok(Some(graph_with_exit())));
+    acquire_graph_on_host(graph_with_exit())
+}
+
+pub(super) fn acquire_graph_on_host(graph: Arc<GraphDefinitions>) -> u32 {
+    let handle = acquire_driver_with(HOST, key(2), -2, |_| Ok(Some(graph)));
     assert_eq!(handle >> 24, u32::from(DRIVER_TAG));
     // Several clients drive this host, which has no rig for `SetActor`.
     with_driver(handle, |driver| driver.set_actor(SOURCE, HOST));
@@ -159,10 +163,11 @@ fn an_idle_driver_without_props_goes_with_its_handle() -> Result<()> {
     sacs::update_sacs();
     // The arrival took the destination; the clip needs no driver.
     close(handle);
-    assert!(!driver_lives(handle));
-    assert_eq!(playing(), clip(2).instance);
     let fresh = acquire_on_host();
     close(fresh);
+    sacs::update_sacs();
+    assert!(!driver_lives(handle));
+    assert_eq!(playing(), clip(2).instance);
     assert!(!driver_lives(fresh));
     assert!(world.unsupported_calls()?.is_empty());
     Ok(())
@@ -212,8 +217,12 @@ fn a_bridge_to_a_driver_that_is_gone_does_not_spoil_the_save() -> Result<()> {
         0
     );
     close(target);
-    assert!(!driver_lives(target));
     let writer = create();
+    // The target may have left by the time of the save or be about to.
+    assert_eq!(save_object(writer, target), -1);
+    assert_eq!(save_object(writer, source), 0);
+    active(sacs::release::retire_idle);
+    assert!(!driver_lives(target));
     assert_eq!(save_object(writer, target), -1);
     assert_eq!(save_object(writer, source), 0);
     close(source);

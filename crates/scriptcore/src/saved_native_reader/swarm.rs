@@ -30,7 +30,7 @@ use oh_world::native_objects::{
     effect::{Effect, EffectCommand},
 };
 
-use super::{stage_object, READERS};
+use super::{stage_catalog_object_in, CatalogModel, READERS};
 
 static PARTICLE_RANDOM: LazyLock<Mutex<ParticleRandom>> = LazyLock::new(|| {
     Mutex::new(ParticleRandom::new(
@@ -40,35 +40,35 @@ static PARTICLE_RANDOM: LazyLock<Mutex<ParticleRandom>> = LazyLock::new(|| {
 
 pub(crate) fn create(name: Option<String>) -> u64 {
     let Some(name) = name else { return 0 };
-    let effect = Effect::new(name);
-    let Ok(object) = stage_object(
-        effect.object_key(),
-        None,
-        None,
-        None,
-        true,
-        Appearance::from_catalog(false, true),
-    ) else {
-        return 0;
-    };
     let Ok(mut readers) = READERS.lock() else {
         return 0;
     };
-    let Some(reader) = readers
+    readers
         .active
         .as_mut()
-        .filter(|r| r.handle == object.reader)
-    else {
-        return 0;
+        .and_then(|reader| create_in(reader, name))
+        .unwrap_or(0)
+}
+
+/// An effect object at the origin, not started.
+pub(super) fn create_in(reader: &mut super::Reader, name: String) -> Option<u64> {
+    let effect = Effect::new(name);
+    let model = CatalogModel {
+        visual: None,
+        slots: None,
+        footprint: None,
+        has_transform: true,
+        appearance: Appearance::from_catalog(false, true),
+        steering: None,
+        lighting: None,
     };
+    let key = effect.object_key();
+    let object = stage_catalog_object_in(reader, key, model, Default::default()).ok()?;
     if !reader.world.insert_effect(object.guid, effect) {
-        return 0;
+        return None;
     }
-    let Some(dynamic) = reader.dynamic.get_mut(&object.guid) else {
-        return 0;
-    };
-    dynamic.published = true;
-    object.guid
+    reader.dynamic.get_mut(&object.guid)?.published = true;
+    Some(object.guid)
 }
 
 pub(crate) fn has_started(guid: u64) -> i8 {
@@ -577,7 +577,10 @@ impl Scene {
     pub(super) fn release_pose(&self, world: &NativeObjects, guid: u64) -> Option<ParticlePose> {
         let effect = world.effect(guid)?;
         let instance = self.instances.get(&guid)?;
-        if !effect.auto_destroy || instance.pending_hide(effect) {
+        // The removal ends a started effect at once. One that was stopped
+        // before keeps its last particles.
+        let ends = effect.started() && !effect.auto_destroy;
+        if ends || instance.pending_hide(effect) {
             return None;
         }
         Some(world.world_pose(guid)?.transform_affine(graph::IDENTITY))
@@ -1342,6 +1345,33 @@ mod tests {
             burst.run(5);
             ensure!(super::super::destroy_dynamic(burst.guid) == Some(false));
             assert_eq!(burst.run(45), vec![burst.guid; expected]);
+        }
+        Ok(())
+    }
+
+    /// The stop has cleared the started bit, so the removal of the object
+    /// finds nothing to end and the last particles fade.
+    #[cfg(native_stubs)]
+    #[test]
+    fn a_softly_stopped_effect_fades_after_its_object_is_gone() -> Result<()> {
+        for by_gait in [false, true] {
+            let burst = Burst::new(0)?;
+            burst.send(NOTIFY);
+            burst.run(5);
+            if by_gait {
+                let mut readers = READERS.lock().unwrap();
+                let reader = readers.active.as_mut().unwrap();
+                let effects = [(1, burst.guid)].into();
+                reader.routes.gait_effects.insert(HOLDER, effects);
+                super::super::sacs::retire_gait_effects(reader, HOLDER);
+            } else {
+                burst.send(SOFT);
+                ensure!(super::super::destroy_dynamic(burst.guid) == Some(false));
+            }
+            assert_eq!(super::super::object_is_valid(burst.guid), 0);
+            ensure!(burst.run(1).is_empty(), "its particles still fade");
+            assert_eq!(burst.run(10), [burst.guid]);
+            ensure!(scene(|scene| scene.instances.is_empty()));
         }
         Ok(())
     }

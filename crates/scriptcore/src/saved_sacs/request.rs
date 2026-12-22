@@ -4,7 +4,9 @@ use super::*;
 #[cfg(test)]
 use oh_formats::save_native::sacs::ClipSource;
 use oh_formats::save_native::sacs::{Action, State};
+use oh_world::native_objects::NativeTransform;
 use std::collections::{BTreeSet, VecDeque};
+use std::sync::Arc;
 
 pub(super) mod closing;
 mod group;
@@ -64,7 +66,7 @@ pub(crate) struct Frame {
     pub enter_releases: Vec<EnterRelease>,
     #[cfg(native_stubs)]
     pub changed: BTreeSet<u64>,
-    /// Script events of the clips the changes stopped or started, each with
+    /// Events of the clips the changes stopped or started, each with
     /// the number of `events` that are older.
     pub clip_events: Vec<(usize, ClipEvent)>,
     /// How many of `events` belong to changes that were applied before.
@@ -81,14 +83,110 @@ pub(crate) struct Frame {
 pub(crate) enum Listener {
     Live(u32),
     Saved(usize),
+    /// No driver but the gait of the object that plays the clip.
+    Gait,
 }
 
-/// A script event of a clip whose time has come.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// An event of a clip whose time has come.
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ClipEvent {
-    pub listener: Listener,
-    pub id: u32,
+    /// The object that plays the clip.
+    pub object: u64,
+    pub action: ClipAction,
 }
+
+// Only the mounted world plays clips; plain tests have no player.
+#[cfg_attr(not(native_stubs), allow(dead_code))]
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum ClipAction {
+    Script {
+        listener: Listener,
+        id: u32,
+    },
+    Show(bool),
+    /// A gait goes on to another clip, and the effects of the last one end.
+    NextGait,
+    /// Acts on whatever objects hold the roles when the event is carried out.
+    Role {
+        listener: Listener,
+        action: RoleAction,
+    },
+    Attach {
+        child: u64,
+        parent: u64,
+        link: BoneLink,
+    },
+    /// Releases an object, or puts it back where it was.
+    Detach {
+        object: u64,
+        back: Option<PreviousLink>,
+    },
+    Destroy {
+        object: u64,
+    },
+    Sound {
+        /// `None` for the object that plays the clip.
+        owner: Option<u64>,
+        surface: Option<u64>,
+        name: Arc<str>,
+        clip: oh_dbpf::Tgi,
+    },
+}
+
+/// An event that names roles by their hashes.
+#[cfg_attr(not(native_stubs), allow(dead_code))]
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum RoleAction {
+    Attach {
+        child: u32,
+        parent: u32,
+        link: BoneLink,
+    },
+    /// With `restore`, the object goes back to the link an attachment kept.
+    Detach {
+        role: u32,
+        restore: bool,
+    },
+    /// Only a prop of the driver itself.
+    Destroy {
+        role: u32,
+    },
+    /// What sounds and on what, each only if its role has an object.
+    Sound {
+        owner: u32,
+        surface: u32,
+        name: Arc<str>,
+        clip: oh_dbpf::Tgi,
+    },
+    /// Starts a visual effect that the driver keeps under the name `start`.
+    Effect {
+        start: u32,
+        target: u32,
+        link: BoneLink,
+        name: Arc<str>,
+    },
+    StopEffect {
+        start: u32,
+    },
+}
+
+/// How a clip attaches an object to a bone.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct BoneLink {
+    pub bone: u32,
+    /// The place of the object relative to the bone, without a parent.
+    pub offset: NativeTransform,
+    pub occupy: bool,
+    /// Keep the link that is replaced for a later release.
+    pub keep: bool,
+    /// The clip plays mirrored and takes the opposite bone.
+    pub mirrored: bool,
+}
+
+/// Where a role's object was before a clip attached it: relative to the
+/// parent it names, or in the world without one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct PreviousLink(pub NativeTransform);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Bridge {
@@ -1667,6 +1765,12 @@ impl SavedDriver {
                             .resolve_clip(owner, actor, *flags, clip, |key| props.has_clip(*key))
                             .map_err(|check| refuse(Check::Clip { actor, check }))?;
                         self.trace_missing_animation(state, reference, actor, object, clip, key);
+                        // A prop this pass creates is bound only after it.
+                        let names = self.event_names(|role| {
+                            self.bindings.contains_key(&role)
+                                || self.owned_props.contains(&role)
+                                || props.live_binding(self, role).is_some()
+                        });
                         TrackChange::Play {
                             object,
                             priority,
@@ -1676,6 +1780,7 @@ impl SavedDriver {
                             ticket: Arc::new(ActiveClip {
                                 mirrored: mirrored.contains(&actor),
                                 mask: *mask,
+                                names,
                                 ..ActiveClip::default()
                             }),
                         }

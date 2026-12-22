@@ -5,7 +5,9 @@ use std::sync::Arc;
 use oh_formats::save_native::route::{Destination, DestinationShape, RouteGoal};
 use oh_world::native_objects::{rotate_vector, NativeObjects, NativeTransform};
 
-use super::super::{Reader, Readers, SavedPayload, SavedRoute, READERS, READER_SLOT_MASK};
+use super::super::{
+    record_unimplemented, Reader, Readers, SavedPayload, SavedRoute, READERS, READER_SLOT_MASK,
+};
 
 #[cfg(test)]
 mod tests;
@@ -163,6 +165,11 @@ pub(crate) fn add(
     scores: Option<Option<Vec<f32>>>,
     mut shape: DestinationShape,
 ) -> bool {
+    if matches!(shape, DestinationShape::Radial { target_id, .. } if is_pose_unreadable(target_id))
+    {
+        record_unimplemented(ADD_RADIAL);
+        return false;
+    }
     append(handle, tag, weight, scores, |world, _| {
         if let DestinationShape::Radial {
             target_id,
@@ -239,11 +246,27 @@ fn append(
     })
 }
 
+const ADD_RADIAL: &str = "Route_AddRadialRangeDestination";
+
 fn target_pose(world: &NativeObjects, guid: u64) -> Option<NativeTransform> {
     if guid == 0 {
         return None;
     }
     world.current_rigid_transform(guid)
+}
+
+/// The object has a Transform, but its place in the world is not known. A
+/// goal around it would keep world coordinates that a search reads as local.
+fn is_pose_unreadable(guid: u64) -> bool {
+    let Ok(readers) = READERS.lock() else {
+        return false;
+    };
+    readers.active.as_ref().is_some_and(|reader| {
+        let object = reader.world.handle_for_guid(guid);
+        let object = object.and_then(|handle| reader.world.get(handle));
+        object.is_some_and(|object| object.transform.is_some())
+            && target_pose(&reader.world, guid).is_none()
+    })
 }
 
 fn local_radial(target: NativeTransform, center: [f32; 3], cone: [f32; 3]) -> ([f32; 3], [f32; 3]) {

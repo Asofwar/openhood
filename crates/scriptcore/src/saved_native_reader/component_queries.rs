@@ -10,7 +10,7 @@ use std::sync::{Arc, OnceLock};
 use oh_dbpf::Tgi;
 use oh_world::native_objects::NativeGroupFrame;
 
-use super::{record_unimplemented, saved_frame_lot, saved_point_lot, READERS};
+use super::{record_unimplemented, saved_frame_lot, READERS};
 use crate::saved_world_objects::SavedWorldObject;
 use crate::sim_frame::SimSampleV1;
 
@@ -348,7 +348,7 @@ impl SavedComponents {
 }
 
 /// Native layout of a resource key: type, group, then instance.
-fn key_bytes(key: Option<Tgi>) -> [u8; 16] {
+pub(in crate::saved_native_reader) fn key_bytes(key: Option<Tgi>) -> [u8; 16] {
     let mut bytes = [0; 16];
     if let Some(key) = key {
         bytes[..4].copy_from_slice(&key.type_id.to_le_bytes());
@@ -806,15 +806,15 @@ pub(crate) fn tomb_room(guid: u64) -> i16 {
     }
     let [x, y, z] = super::object_position(guid);
     let floor = [x, y - super::object_height_above_floor(guid), z];
-    let Some(found) = saved_point_lot(floor) else {
-        record_unimplemented(ENTRY);
-        return -1;
+    let room = || -> Result<i16, String> {
+        let Some((package, lot)) = saved_frame_lot(floor)? else {
+            return Ok(-1);
+        };
+        crate::save_handles::room_at_lot_position(&package, lot, floor, 0)
+            .map_err(|error| format!("lot_query lot={lot:016X} error=\"{error:#}\""))
     };
-    let Some((package, lot)) = found else {
-        return -1;
-    };
-    crate::save_handles::room_at_lot_position(&package, lot, floor, 0).unwrap_or_else(|_| {
-        record_unimplemented(ENTRY);
+    room().unwrap_or_else(|check| {
+        super::refuse_place(ENTRY, guid, &check);
         -1
     })
 }
@@ -828,7 +828,7 @@ pub(crate) fn is_on_roof(guid: u64) -> bool {
     super::with_object(guid, |object| on_roof(object.location)).unwrap_or(false)
 }
 
-fn on_roof(location: Option<oh_world::native_objects::NativeLocation>) -> bool {
+pub(super) fn on_roof(location: Option<oh_world::native_objects::NativeLocation>) -> bool {
     location.is_some_and(|location| location.flags & ON_ROOF != 0)
 }
 

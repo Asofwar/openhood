@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use glam::Vec3;
-use oh_world::lot::LotSpec;
+use oh_world::lot::{LotSpec, WallSpec};
 
 type Point = [u32; 2];
 
@@ -20,9 +20,10 @@ pub(super) struct WallGrid {
 }
 
 impl WallGrid {
-    pub(super) fn new(lot: &LotSpec) -> Self {
+    /// Keeps the walls that `cuts` allows to be cut away.
+    pub(super) fn new(lot: &LotSpec, cuts: impl Fn(&WallSpec) -> bool) -> Self {
         let mut levels = BTreeMap::<_, Vec<_>>::new();
-        for wall in &lot.walls {
+        for wall in lot.walls.iter().filter(|wall| cuts(wall)) {
             levels.entry(wall.level).or_default().push(Edge {
                 wall: wall.id,
                 ends: [wall.from, wall.to],
