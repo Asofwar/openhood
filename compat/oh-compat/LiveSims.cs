@@ -30,14 +30,21 @@ namespace OpenHood.Compat
         private readonly FieldInfo description, firstName, lastName, household, homeLot, lotCurrent, posture, asleep;
         private readonly FieldInfo queue, interactions, headActive, running, startedAt, ticks, pair, target;
         private readonly FieldInfo components, routeActions, autonomy, detailed, updated;
-        private readonly FieldInfo motives, motiveTable, motiveValue;
+        private readonly FieldInfo motives, motiveTable, motiveValue, motiveDecays;
+        private readonly FieldInfo situations, situationList, leader, members, memberKeys, groupCheck, alarm;
+        private readonly FieldInfo metaAllowed, metaDisabled, inTurn, emptySince;
+        private readonly FieldInfo lastWorked, lastOwnChoice, exitReason, hidden, mood, moodValue;
+        private readonly FieldInfo service, role, careers, job, venue;
+        private readonly Type grouping;
         private readonly Type routing;
         private readonly int[] motiveKeys;
         private readonly System.Collections.Generic.Dictionary<Type, string> kindNames =
             new System.Collections.Generic.Dictionary<Type, string>();
         private readonly System.Collections.Generic.Dictionary<ulong, float> refusedBefore =
             new System.Collections.Generic.Dictionary<ulong, float>();
-        private long next;
+        private readonly System.Collections.Generic.Dictionary<ulong, Past> pasts =
+            new System.Collections.Generic.Dictionary<ulong, Past>();
+        private long next, nextLook;
         private int failures;
         private bool stopped;
 
@@ -52,7 +59,9 @@ namespace OpenHood.Compat
             Type manager = gameplay.GetType(game + "Core.LotManager", true);
             actors = Field(manager, "sActorList");
             activeLot = Field(manager, "sActiveLot");
-            lotId = Field(gameplay.GetType(game + "Core.Lot", true), "mLotId");
+            Type lot = gameplay.GetType(game + "Core.Lot", true);
+            lotId = Field(lot, "mLotId");
+            venue = Field(lot, "mMetaAutonomyType");
             Type sim = gameplay.GetType(game + "Actors.Sim", true);
             proxy = Field(sim, "mParent");
             description = Field(sim, "mSimDescription");
@@ -80,7 +89,31 @@ namespace OpenHood.Compat
             updated = Field(autonomy.FieldType, "mLastTime");
             motives = Field(autonomy.FieldType, "mMotives");
             motiveTable = Field(motives.FieldType, "mMotives");
-            motiveValue = Field(gameplay.GetType(game + "Autonomy.Motive", true), "mValue");
+            Type motive = gameplay.GetType(game + "Autonomy.Motive", true);
+            motiveValue = Field(motive, "mValue");
+            motiveDecays = Field(motive, "mInstanceHasDecay");
+            situations = Field(autonomy.FieldType, "mSituationComponent");
+            situationList = Field(situations.FieldType, "mSituations");
+            grouping = gameplay.GetType(game + "Situations.GroupingSituation", true);
+            leader = Field(grouping, "mLeader");
+            members = Field(grouping, "mParticipants");
+            memberKeys = Field(members.FieldType, "mKeys");
+            groupCheck = Field(grouping, "mValidationAlarmHandle");
+            alarm = Field(groupCheck.FieldType, "mId");
+            metaAllowed = Field(autonomy.FieldType, "AllowedToRunMetaAutonomy");
+            metaDisabled = Field(autonomy.FieldType, "mAutonomyDisabledCount");
+            inTurn = Field(autonomy.FieldType, "InAutonomyManagerQueue");
+            emptySince = Field(autonomy.FieldType, "mTimeInteractionQueueBecameEmpty");
+            lastWorked = Field(sim, "mLastInteractionSucceeded");
+            lastOwnChoice = Field(sim, "mLastInteractionWasAutonomous");
+            exitReason = Field(sim, "mExitReason");
+            hidden = Field(sim, "WasHiddenForLowAutonomy");
+            mood = Field(sim, "mMoodManager");
+            moodValue = Field(mood.FieldType, "mMoodValue");
+            service = Field(description.FieldType, "Service");
+            role = Field(description.FieldType, "AssignedRole");
+            careers = Field(description.FieldType, "CareerManager");
+            job = Field(careers.FieldType, "mJob");
             Type kinds = gameplay.GetType(game + "Autonomy.CommodityKind", true);
             motiveKeys = Array.ConvertAll(motiveNames, name => Convert.ToInt32(Enum.Parse(kinds, name)));
             Type script = Type.GetType("ScriptCore.ScriptProxy, ScriptCore", false)
@@ -116,7 +149,14 @@ namespace OpenHood.Compat
         // session and the game's own clock.
         internal void Observe(long elapsed, long clock)
         {
-            if (stopped || elapsed < next)
+            if (stopped)
+                return;
+            if (elapsed >= nextLook)
+            {
+                nextLook = elapsed + Math.Max(1, hourTicks / 60);
+                Look(clock);
+            }
+            if (elapsed < next)
                 return;
             next = checked((elapsed / hourTicks + 1) * hourTicks);
             var watch = Stopwatch.StartNew();
@@ -145,7 +185,7 @@ namespace OpenHood.Compat
                     }
                     log(line);
                 }
-                log("SIM_HOUR_END tick=" + Number(elapsed) + " sims=" + Number(count)
+                log("SIM_HOUR_END tick=" + Number(elapsed) + " hour=" + Short((float)(clock % (24 * hourTicks)) / hourTicks) + " sims=" + Number(count)
                     + " cut=" + Number(Math.Max(0, count - MaxSims)) + " failed=" + Number(failed) + " ms="
                     + watch.Elapsed.TotalMilliseconds.ToString("0.0", CultureInfo.InvariantCulture));
             }
@@ -210,6 +250,7 @@ namespace OpenHood.Compat
             if (follows == 2)
                 line.Append(" walked=").Append(Short(values[3]));
             AppendMotives(line, sim, clock);
+            AppendReasons(line, id, sim, about, lot, clock);
             return line.ToString();
         }
 
@@ -221,6 +262,7 @@ namespace OpenHood.Compat
             float minutes = mind == null ? 0 : (float)updated.GetValue(mind);
             line.Append(" updated=").Append(minutes == 0 ? "none"
                 : Number(Math.Max(0, clock - (long)(minutes * (double)hourTicks / 60))));
+            string held = string.Empty;
             object set = mind == null ? null : motives.GetValue(mind);
             var table = set == null ? null : (IDictionary)motiveTable.GetValue(set);
             for (int i = 0; i < motiveNames.Length; ++i)
@@ -228,7 +270,113 @@ namespace OpenHood.Compat
                 object motive = table == null ? null : table[motiveKeys[i]];
                 line.Append(' ').Append(motiveNames[i].ToLowerInvariant()).Append('=')
                     .Append(motive == null ? "none" : Short((float)motiveValue.GetValue(motive)));
+                if (motive != null && !(bool)motiveDecays.GetValue(motive))
+                    held += (held.Length == 0 ? "" : "|") + motiveNames[i].ToLowerInvariant();
             }
+            // Some venues hold needs of visitors in place.
+            line.Append(" held=").Append(held.Length == 0 ? "none" : held);
+        }
+
+        // What keeps a Sim from choosing something: who it is with, whether the
+        // town wide choice is open to it, what it did last and how that ended.
+        private void AppendReasons(StringBuilder line, ulong id, object sim, object about, object lot, long clock)
+        {
+            object mind = autonomy.GetValue(sim);
+            line.Append(" venue=").Append(lot == null ? "none" : venue.GetValue(lot).ToString())
+                .Append(" with=");
+            object holder = mind == null ? null : situations.GetValue(mind);
+            var list = holder == null ? null : (IList)situationList.GetValue(holder);
+            int named = 0;
+            if (list != null)
+                foreach (object situation in list)
+                    if (situation != null)
+                    {
+                        line.Append(named++ == 0 ? "" : "|").Append(TypeName(situation));
+                        if (grouping.IsInstanceOfType(situation))
+                            AppendGroup(line, situation);
+                    }
+            if (named == 0)
+                line.Append("none");
+            if (mind != null)
+            {
+                long since = (long)ticks.GetValue(emptySince.GetValue(mind));
+                line.Append(" meta=").Append((bool)metaAllowed.GetValue(mind) ? 1 : 0)
+                    .Append(" disabled=").Append(Number((int)metaDisabled.GetValue(mind)))
+                    .Append(" inturn=").Append((bool)inTurn.GetValue(mind) ? 1 : 0)
+                    .Append(" emptyfor=").Append(since <= 0 ? "none" : Number(clock - since));
+            }
+            Past past;
+            if (!pasts.TryGetValue(id, out past))
+                past = new Past();
+            line.Append(" last=").Append(past.Name).Append(" lastseen=")
+                .Append(past.Name == "none" ? "none" : Number(clock - past.Seen))
+                .Append(" begun=").Append(Number(past.Begun))
+                .Append(" lastok=").Append((bool)lastWorked.GetValue(sim) ? 1 : 0)
+                .Append(" lastauto=").Append((bool)lastOwnChoice.GetValue(sim) ? 1 : 0)
+                .Append(" exit=").Append(exitReason.GetValue(sim).ToString().Replace(", ", "|"));
+            past.Begun = 0;
+            object feeling = mood.GetValue(sim);
+            line.Append(" mood=").Append(feeling == null ? "none" : Number((int)moodValue.GetValue(feeling)));
+            object career = about == null ? null : careers.GetValue(about);
+            line.Append(" job=").Append(TypeName(career == null ? null : job.GetValue(career)))
+                .Append(" role=").Append(TypeName(about == null ? null : role.GetValue(about)))
+                .Append(" service=").Append(TypeName(about == null ? null : service.GetValue(about)))
+                .Append(" hidden=").Append((bool)hidden.GetValue(sim) ? 1 : 0);
+        }
+
+        // The game checks a group every quarter of an hour by an alarm,
+        // and only that check ends it for tired or unhappy members.
+        private void AppendGroup(StringBuilder line, object group)
+        {
+            object first = leader.GetValue(group);
+            object table = members.GetValue(group);
+            var keys = table == null ? null : (ICollection)memberKeys.GetValue(table);
+            uint check = (uint)alarm.GetValue(groupCheck.GetValue(group));
+            line.Append("(leader=").Append(first == null ? "none" : Id(first).ToString("X16"))
+                .Append(",members=").Append(Number(keys == null ? 0 : keys.Count))
+                .Append(",check=").Append(check == 0 ? 0 : 1).Append(')');
+        }
+
+        // The game forgets which interaction ended, so the trace looks once a
+        // game minute. One that begins and ends between two looks is missed.
+        private void Look(long clock)
+        {
+            try
+            {
+                var sims = (IList)actors.GetValue(null);
+                for (int i = 0; sims != null && i < sims.Count && i < MaxSims; ++i)
+                {
+                    object plans = sims[i] == null ? null : queue.GetValue(sims[i]);
+                    if (plans == null || !(bool)headActive.GetValue(plans))
+                        continue;
+                    var entries = (IList)interactions.GetValue(plans);
+                    if (entries == null || entries.Count == 0 || entries[0] == null)
+                        continue;
+                    ulong id = Id(sims[i]);
+                    Past past;
+                    if (!pasts.TryGetValue(id, out past))
+                        pasts.Add(id, past = new Past());
+                    string name = TypeName(entries[0]);
+                    long started = (long)ticks.GetValue(startedAt.GetValue(entries[0]));
+                    if (name != past.Name || started != past.Started)
+                        ++past.Begun;
+                    past.Name = name;
+                    past.Started = started;
+                    past.Seen = clock;
+                }
+            }
+            catch (Exception error)
+            {
+                nextLook = long.MaxValue;
+                log("SIM_HOUR_FAIL look " + Line(error));
+            }
+        }
+
+        private sealed class Past
+        {
+            internal string Name = "none";
+            internal long Started, Seen;
+            internal int Begun;
         }
 
         // The steps the script still has on its route, the current one included.

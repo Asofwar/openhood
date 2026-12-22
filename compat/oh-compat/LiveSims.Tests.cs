@@ -21,14 +21,25 @@ namespace Sims3.SimIFace
 namespace Sims3.Gameplay.Utilities
 {
     public struct DateAndTime { public long Ticks; }
+    public struct AlarmHandle { public uint mId; }
+    public class PairedListDictionary<TKey, TValue> { protected List<TKey> mKeys = new List<TKey>(); public void Add(TKey key) { mKeys.Add(key); } }
 }
 
 namespace Sims3.Gameplay.Autonomy
 {
     public enum CommodityKind { Bladder = 6, Hunger = 7, Energy = 8, Hygiene = 9, Fun = 10, Social = 16 }
-    public class Motive { protected float mValue; public Motive(float value) { mValue = value; } }
+    public class Motive { protected float mValue; public bool mInstanceHasDecay = true; public Motive(float value) { mValue = value; } }
     public class Motives { public Dictionary<int, Motive> mMotives = new Dictionary<int, Motive>(); }
-    public class Autonomy { public bool mbHighLOD; public float mLastTime; public Motives mMotives = new Motives(); }
+    public class SituationComponent { public List<object> mSituations = new List<object>(); }
+    public class Autonomy
+    {
+        public bool mbHighLOD, InAutonomyManagerQueue, AllowedToRunMetaAutonomy = true;
+        public float mLastTime;
+        public int mAutonomyDisabledCount;
+        public Utilities.DateAndTime mTimeInteractionQueueBecameEmpty;
+        public SituationComponent mSituationComponent = new SituationComponent();
+        public Motives mMotives = new Motives();
+    }
     public class InteractionObjectPair { public object mTarget; }
 }
 
@@ -47,6 +58,17 @@ namespace Sims3.Gameplay.Interactions
     public class Eat : InteractionInstance { public class Bite<T> : InteractionInstance { } }
 }
 
+namespace Sims3.Gameplay.Situations
+{
+    public class Party { }
+    public class GroupingSituation
+    {
+        public Sim mLeader;
+        public Utilities.PairedListDictionary<Sim, string> mParticipants = new Utilities.PairedListDictionary<Sim, string>();
+        public Utilities.AlarmHandle mValidationAlarmHandle;
+    }
+}
+
 namespace Sims3.Gameplay.ObjectComponents
 {
     public class RoutingComponent { protected List<object> mRouteActions = new List<object>(); }
@@ -55,17 +77,27 @@ namespace Sims3.Gameplay.ObjectComponents
 
 namespace Sims3.Gameplay.Core
 {
-    public class Lot { public ulong mLotId; }
+    public enum MetaAutonomyType { Residential, Pool }
+    public class Lot { public ulong mLotId; public MetaAutonomyType mMetaAutonomyType; }
     public class LotManager { public static List<Sim> sActorList = new List<Sim>(); public static Lot sActiveLot; }
 }
 
 namespace Sims3.Gameplay.Actors
 {
     public class Household { public ulong mLotId; }
+    public class Clerk { }
+    public class Postman { }
+    public class CareerManager { public object mJob; }
+    public class MoodManager { public int mMoodValue; }
+    [Flags]
+    public enum ExitReason { None = 0, Finished = 1, Canceled = 2 }
     public class SimDescription
     {
         public string mFirstName = "Ann", mLastName = "O\"Hara";
         public Household mHousehold;
+        public CareerManager CareerManager = new CareerManager();
+        public Clerk AssignedRole;
+        public Postman Service;
     }
     public class InteractionQueue
     {
@@ -90,7 +122,10 @@ namespace Sims3.Gameplay.Actors
     {
         public SimDescription mSimDescription = new SimDescription();
         public object mPosture;
-        public bool mIsSleeping;
+        public bool mIsSleeping, mLastInteractionSucceeded, mLastInteractionWasAutonomous, WasHiddenForLowAutonomy;
+        protected ExitReason mExitReason;
+        public ExitReason Leave { set { mExitReason = value; } }
+        public MoodManager mMoodManager = new MoodManager();
         public InteractionQueue mInteractionQueue = new InteractionQueue();
         public Autonomy.Autonomy mAutonomy = new Autonomy.Autonomy();
         public Sim(ulong id) : base(id) { }
@@ -123,6 +158,7 @@ public static class LiveSimsTests
     {
         VerifyOptIn();
         VerifyLine();
+        VerifyReasons();
         VerifyHours();
         VerifyFailure();
         VerifyCost();
@@ -171,9 +207,11 @@ public static class LiveSimsTests
         Observe(sims, 0);
         Require(Log.Count == 2 && Log[0] == "SIM_HOUR tick=0 sim=000000000000880F name=\"Ann O'Hara\""
             + " lot=000000000000AE66 home=none active=1 pos=1.5,-2,3 refused=0 interaction=none posture=Actors.Standing asleep=0"
-            + " queue=0 head=none route=none lod=low updated=none hunger=none energy=none bladder=none hygiene=none social=none fun=none",
+            + " queue=0 head=none route=none lod=low updated=none hunger=none energy=none bladder=none hygiene=none social=none fun=none held=none"
+            + " venue=Residential with=none meta=1 disabled=0 inturn=0 emptyfor=none last=none lastseen=none begun=0 lastok=0 lastauto=0"
+            + " exit=None mood=0 job=none role=none service=none hidden=0",
             "an idle Sim: " + Log[0]);
-        Require(Log[1].StartsWith("SIM_HOUR_END tick=0 sims=1 cut=0 failed=0 ms="), "the cost: " + Log[1]);
+        Require(Log[1].StartsWith("SIM_HOUR_END tick=0 hour=10 sims=1 cut=0 failed=0 ms="), "the cost: " + Log[1]);
 
         Log.Clear();
         var eat = new Eat { InteractionStartedAt = { Ticks = 1040 } };
@@ -249,6 +287,56 @@ public static class LiveSimsTests
         Require(Log[0].Contains(" home=none "), "a household without a home: " + Log[0]);
     }
 
+    // Why a Sim that could choose something stands still.
+    private static void VerifyReasons()
+    {
+        var saved = LotManager.sActorList;
+        var pool = new Lot { mLotId = 5, mMetaAutonomyType = MetaAutonomyType.Pool };
+        var sim = new Sim(0x11) { mLotCurrent = pool, mLastInteractionSucceeded = true, WasHiddenForLowAutonomy = true, Leave = ExitReason.Finished | ExitReason.Canceled };
+        LotManager.sActorList = new List<Sim> { sim };
+        object sims = Create();
+        var eat = new Eat { InteractionStartedAt = { Ticks = 1010 } };
+        sim.mInteractionQueue.mInteractionList.Add(eat);
+        sim.mInteractionQueue.mInteractionList.Add(new Eat());
+        sim.mInteractionQueue.mIsHeadInteractionActive = true;
+        Observe(sims, 20);
+        Observe(sims, 30);
+        sim.mInteractionQueue.mInteractionList[0] = new Work { InteractionStartedAt = { Ticks = 1040 } };
+        Observe(sims, 40);
+        sim.mInteractionQueue.mInteractionList.Clear();
+        sim.mInteractionQueue.mIsHeadInteractionActive = false;
+        sim.mAutonomy.mTimeInteractionQueueBecameEmpty.Ticks = 1041;
+        sim.mAutonomy.mAutonomyDisabledCount = 2;
+        sim.mAutonomy.AllowedToRunMetaAutonomy = false;
+        sim.mAutonomy.InAutonomyManagerQueue = true;
+        sim.mAutonomy.mMotives.mMotives[7] = new Motive(80);
+        sim.mAutonomy.mMotives.mMotives[8] = new Motive(80) { mInstanceHasDecay = false };
+        sim.mAutonomy.mMotives.mMotives[6] = new Motive(80) { mInstanceHasDecay = false };
+        var group = new Sims3.Gameplay.Situations.GroupingSituation { mLeader = sim, mValidationAlarmHandle = new Sims3.Gameplay.Utilities.AlarmHandle { mId = 3 } };
+        group.mParticipants.Add(sim);
+        group.mParticipants.Add(new Sim(0x12));
+        sim.mAutonomy.mSituationComponent.mSituations.AddRange(new object[] { null, group, new Sims3.Gameplay.Situations.Party() });
+        sim.mMoodManager.mMoodValue = -31;
+        sim.mSimDescription.CareerManager.mJob = new Work();
+        sim.mSimDescription.AssignedRole = new Clerk();
+        sim.mSimDescription.Service = new Postman();
+        Log.Clear();
+        Observe(sims, 100);
+        Require(Log[0].EndsWith(" held=energy|bladder venue=Pool"
+            + " with=Situations.GroupingSituation(leader=0000000000000011,members=2,check=1)|Situations.Party"
+            + " meta=0 disabled=2 inturn=1 emptyfor=59 last=Interactions.Work lastseen=60 begun=1 lastok=1 lastauto=0"
+            + " exit=Finished|Canceled mood=-31 job=Interactions.Work role=Actors.Clerk service=Actors.Postman hidden=1"),
+            "why a Sim stands: " + Log[0]);
+        group.mLeader = null;
+        group.mParticipants = null;
+        group.mValidationAlarmHandle = new Sims3.Gameplay.Utilities.AlarmHandle();
+        Log.Clear();
+        Observe(sims, 200);
+        Require(Log[0].Contains(" with=Situations.GroupingSituation(leader=none,members=0,check=0)|")
+            && Log[0].Contains(" last=Interactions.Work lastseen=160 begun=0 "), "a group without a check: " + Log[0]);
+        LotManager.sActorList = saved;
+    }
+
     private static void VerifyHours()
     {
         Log.Clear();
@@ -280,7 +368,7 @@ public static class LiveSimsTests
         Log.Clear();
         LotManager.sActorList = null;
         Observe(sims, 900);
-        Require(Log.Count == 1 && Log[0].StartsWith("SIM_HOUR_END tick=900 sims=0"), "no list, no Sims");
+        Require(Log.Count == 1 && Log[0].StartsWith("SIM_HOUR_END tick=900 hour=19 sims=0"), "no list, no Sims");
     }
 
     private static void VerifyCost()
@@ -293,6 +381,15 @@ public static class LiveSimsTests
         Observe(sims, 0);
         Require(Log.Count == 501 && Log[500].Contains(" sims=600 cut=100 "), "a bound on the lines: " + Log.Count);
         Console.WriteLine(Log[500]);
+        foreach (Sim sim in LotManager.sActorList)
+        {
+            sim.mInteractionQueue.mInteractionList.Add(new Eat());
+            sim.mInteractionQueue.mIsHeadInteractionActive = true;
+        }
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        for (int tick = 1; tick < 100; ++tick)
+            Observe(sims, tick);
+        Console.WriteLine("99 looks at 500 Sims: " + watch.Elapsed.TotalMilliseconds.ToString("0.0") + " ms");
     }
 
     private static void VerifyNative()
