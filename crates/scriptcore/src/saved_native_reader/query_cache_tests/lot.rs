@@ -2248,3 +2248,75 @@ fn a_rebuilt_lot_registers_a_loose_vehicle_where_it_stands() -> anyhow::Result<(
     assert!(mounted.unsupported_calls()?.is_empty());
     Ok(())
 }
+
+/// Mounts the vehicle at home on lot 5, with lot 99 to visit.
+fn mount_visiting_vehicle(steering_kind: u32) -> anyhow::Result<SavedNativeReader> {
+    let mut parts = vehicle();
+    parts.steering_kind = steering_kind;
+    let mounted = mount_shape_owner_as(parts, 0, None)?;
+    let mut readers = READERS.lock().unwrap();
+    let reader = readers.active.as_mut().unwrap();
+    reader.lot_ids.insert(99);
+    let routing = reader.routing.as_mut().unwrap();
+    routing.add_fixture_lot((99, 18), [60., 40.])?;
+    // The saved owner is not in the manager of its lot yet.
+    lot_roster::transfer_saved(reader, 17, 5);
+    drop(readers);
+    Ok(mounted)
+}
+
+/// The other lot that the vehicle's footprint is registered on.
+fn visited_lot() -> Option<u64> {
+    let readers = READERS.lock().unwrap();
+    let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+    routing.settled().get(&17).map(|settled| settled.lot)
+}
+
+/// Cars and bicycles join the lot that SetPosition puts them on. Boats and
+/// trains stay in their manager, and so does the place they block.
+#[test]
+fn the_kind_of_steering_decides_whether_a_vehicle_joins_a_lot() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _resources = mount_stage_and_lots(&[(5, 30.), (99, 60.)])?;
+    for (kind, joins) in [
+        (0, true),
+        (1, false),
+        (2, true),
+        (3, true),
+        (4, false),
+        (5, false),
+    ] {
+        let mounted = mount_visiting_vehicle(kind)?;
+        set_position_of(17, [60.5, 0., 40.5]);
+        let readers = READERS.lock().unwrap();
+        let reader = readers.active.as_ref().unwrap();
+        let expected = if joins { 99 } else { 5 };
+        assert_eq!(manager_of_object(reader, 17), Some(expected), "kind {kind}");
+        assert_eq!(reader.locations[&17].lot, 99, "kind {kind}");
+        drop(readers);
+        assert_eq!(visited_lot(), joins.then_some(99), "kind {kind}");
+        assert!(mounted.unsupported_calls()?.is_empty());
+    }
+    Ok(())
+}
+
+/// The lot under a vehicle registers it, whatever lot it belongs to.
+#[test]
+fn a_rebuilt_lot_registers_only_the_vehicles_that_stand_on_it() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _resources = mount_stage_and_lots(&[(5, 30.), (99, 60.)])?;
+    let mounted = mount_visiting_vehicle(4)?;
+    set_position_of(17, [60.5, 0., 40.5]);
+    let rebuild =
+        |lot| motion::refresh_rooms(READERS.lock().unwrap().active.as_mut().unwrap(), lot);
+    rebuild(5)?;
+    assert_eq!(visited_lot(), None);
+    rebuild(99)?;
+    assert_eq!(visited_lot(), Some(99));
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}

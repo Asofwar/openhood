@@ -278,6 +278,12 @@ pub fn catalog_marks_greenhouse(data: &[u8]) -> Result<bool, Error> {
     Ok(parse_catalog(data, false)?.secondary_flags & (1 << 17) != 0)
 }
 
+/// A Car with bit 55 of the first subcategories is a stroller, which no lot
+/// takes over.
+pub fn catalog_is_stroller(data: &[u8]) -> Result<bool, Error> {
+    Ok(parse_catalog(data, false)?.first_subcategories & (1 << 55) != 0)
+}
+
 /// Whether a world object's footprint can close water routing cells.
 pub fn catalog_blocks_water(data: &[u8]) -> Result<bool, Error> {
     const EXCLUDED: u64 = (1 << 5) | (1 << 6) | (1 << 9) | (1 << 16);

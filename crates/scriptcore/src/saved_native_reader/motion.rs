@@ -759,6 +759,30 @@ pub(crate) fn set_object_forward(guid: u64, direction: [f32; 3]) {
 pub(crate) fn set_object_rotation(guid: u64, angle: f32) {
     edit::rotate(guid, Some(super::y_rotation(angle)), "Objects_SetRotation")
 }
+
+/// Whether SetPosition leaves the object in its manager: a Sim, a boat, a
+/// train, and a stroller unless it goes out into the world.
+#[cfg(native_stubs)]
+fn keeps_manager(object: &super::NativeObjectState, into_world: bool) -> bool {
+    const CAR: u32 = 2;
+    let spatial = &object.spatial;
+    let stroller = || {
+        object
+            .catalog
+            .filter(|key| key.type_id == oh_formats::types::OBJD)
+            .and_then(|key| crate::object_factory::saved_or_catalog(key).ok().flatten())
+            .and_then(|bytes| oh_formats::objd::catalog_is_stroller(&bytes).ok())
+            .unwrap_or(false)
+    };
+    spatial.sim
+        || spatial.steering
+            && match spatial.steering_kind {
+                1 | 4 | 5 => true,
+                CAR => !into_world && stroller(),
+                _ => false,
+            }
+}
+
 #[cfg(native_stubs)]
 pub(super) fn set_position(
     reader: &mut Reader,
@@ -798,8 +822,7 @@ pub(super) fn set_position(
             position,
         )?;
         let held = super::manager_of_object(reader, guid)?;
-        let follows = state.spatial.sim
-            || (state.spatial.steering && reader.routes.followers.contains_key(&guid));
+        let follows = keeps_manager(state, destination == global);
         let manager = if follows || held == 0 {
             held
         } else {
@@ -998,12 +1021,16 @@ pub(super) fn refresh_rooms(reader: &mut Reader, lot: u64) -> anyhow::Result<()>
         update.apply(reader);
         register_again(reader, bases);
     }
-    // The original registers every object of a rebuilt lot again, also the
-    // vehicles that have left their footprints behind.
-    for guid in super::lot_roster::contents(reader, lot) {
-        if is_loose_vehicle(reader, guid) {
-            carry_shapes(reader, guid);
-        }
+    // The original registers every object that stands on a rebuilt lot again,
+    // also the vehicles that have left their footprints behind.
+    let on_lot = reader.locations.iter().filter(|(_, p)| p.lot == lot);
+    let mut vehicles: Vec<_> = on_lot
+        .map(|(&guid, _)| guid)
+        .filter(|&guid| is_loose_vehicle(reader, guid))
+        .collect();
+    vehicles.sort_unstable();
+    for guid in vehicles {
+        carry_shapes(reader, guid);
     }
     Ok(())
 }

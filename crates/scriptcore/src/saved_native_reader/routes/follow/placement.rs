@@ -27,9 +27,8 @@ pub(super) fn apply(
     }
     let tracing = reader.routes.trace.is_some();
     // A Sim or an active route follower reports the lot under it but keeps
-    // its object manager, together with the objects it carries. This is the
-    // `follows` rule of `motion::set_position` (`sim || steering && follower`):
-    // `set_route_pose` accepts only a Steering root, so it needs no test here.
+    // its object manager, together with the objects it carries.
+    // `motion::set_position` can move a routed car to another manager.
     let follows = reader.routes.followers.contains_key(&guid)
         || reader
             .world
