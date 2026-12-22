@@ -346,7 +346,15 @@ mod tests {
         assert_eq!(component.samples[0].seconds, 2.);
         assert_eq!(reader.remaining(), [0xff]);
 
-        // The original refuses a scaled controller without a nested one.
+        // A held pose has speed zero, so its length is infinite.
+        let mut held = data.clone();
+        held[tail..tail + 4].copy_from_slice(&0f32.to_le_bytes());
+        held[tail + 4..tail + 8].copy_from_slice(&f32::INFINITY.to_le_bytes());
+        let mut reader = Reader::new(&held, "test held pose");
+        assert_eq!(read_component(&mut reader).unwrap().samples[0].seconds, 2.);
+        assert_eq!(reader.remaining(), [0xff]);
+
+        // The game never saves a scaled controller without a nested one.
         data.splice(nested..tail, [1, 0, 0, 0, 0, 0, 0, 0]);
         assert!(read_component(&mut Reader::new(&data, "test empty scale")).is_err());
     }
