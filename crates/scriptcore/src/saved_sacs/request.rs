@@ -116,6 +116,9 @@ pub(crate) enum ClipAction {
         object: u64,
         back: Option<PreviousLink>,
     },
+    Destroy {
+        object: u64,
+    },
 }
 
 /// An event that names roles by their hashes.
@@ -129,6 +132,8 @@ pub(crate) enum RoleAction {
     },
     /// With `restore`, the object goes back to the link an attachment kept.
     Detach { role: u32, restore: bool },
+    /// Only a prop of the driver itself.
+    Destroy { role: u32 },
 }
 
 /// How a clip attaches an object to a bone.

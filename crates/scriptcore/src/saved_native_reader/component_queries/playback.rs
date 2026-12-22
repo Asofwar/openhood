@@ -180,6 +180,11 @@ struct PendingEvent {
 }
 
 fn role_action(event: &Event<'_>, mirrored: bool) -> Option<RoleAction> {
+    if event.kind == EventKind::DestroyProp {
+        return Some(RoleAction::Destroy {
+            role: event.role()?,
+        });
+    }
     if event.kind == EventKind::Unparent {
         return Some(RoleAction::Detach {
             role: event.role()?,
@@ -234,7 +239,7 @@ impl PendingEvents {
                         id: event.id,
                     },
                     EventKind::Visibility => ClipAction::Show(event.shows()?),
-                    EventKind::Parent | EventKind::Unparent => {
+                    EventKind::Parent | EventKind::Unparent | EventKind::DestroyProp => {
                         let (listener, mirrored) = driver?;
                         ClipAction::Role {
                             listener,

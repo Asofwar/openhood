@@ -1,7 +1,8 @@
-//! Clips attach the objects of a driver's roles to bones and release them.
+//! Clips attach the objects of a driver's roles to bones, release them and
+//! destroy the driver's own props.
 
 use super::super::{motion, record_unimplemented_in, slot_links, Reader};
-use super::{listening_driver, query_trace};
+use super::{listening_driver, props, query_trace, Origin};
 use crate::saved_sacs::{BoneLink, ClipAction, Listener, PreviousLink, RoleAction};
 use anyhow::{Context, Result};
 use oh_world::native_objects::NativeTransform;
@@ -45,6 +46,11 @@ pub(super) fn resolve(
             };
             Some(ClipAction::Detach { object, back })
         }
+        RoleAction::Destroy { role } => {
+            let driver = listening_driver(reader, listener)?;
+            let object = driver.take_prop(role)?;
+            Some(ClipAction::Destroy { object })
+        }
     }
 }
 
@@ -80,6 +86,16 @@ pub(super) fn carry_out(reader: &mut Reader, action: ClipAction) {
         ClipAction::Detach { object, back } => {
             let result = detach(reader, object, back);
             report(reader, object, "detach", result);
+        }
+        ClipAction::Destroy { object } => {
+            if reader.world.handle_for_guid(object).is_none() {
+                return;
+            }
+            if query_trace() {
+                eprintln!("CLIP_EVENT_DESTROY object={object:016X}");
+            }
+            let origin = Origin::detached("clip_event", 0, None);
+            props::retire(reader, [object], &origin);
         }
         ClipAction::Script { .. } | ClipAction::Show(_) => {}
     }

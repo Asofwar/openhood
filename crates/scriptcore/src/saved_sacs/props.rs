@@ -53,6 +53,12 @@ impl SavedDriver {
         self.owned_props.contains(&role)
     }
 
+    /// Takes the object out of a role the driver owns, to destroy it. The
+    /// role stays owned.
+    pub(crate) fn take_prop(&mut self, role: u32) -> Option<u64> {
+        self.displace(role)
+    }
+
     #[cfg(test)]
     pub(crate) fn own_role(&mut self, role: u32) {
         self.owned_props.insert(role);

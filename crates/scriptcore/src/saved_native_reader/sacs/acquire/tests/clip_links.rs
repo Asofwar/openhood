@@ -1,4 +1,4 @@
-//! Clips attach the objects of a driver's roles to bones.
+//! Clips attach the objects of a driver's roles to bones and destroy its props.
 
 use super::release::*;
 use super::*;
@@ -19,6 +19,7 @@ const BARE_AT: [f32; 3] = [0., 1., 0.];
 
 const PARENT: u32 = 1;
 const UNPARENT: u32 = 2;
+const DESTROY: u32 = 9;
 const DISABLED: u32 = 0x1000;
 const RESTORE: u32 = 0x2000;
 const OCCUPY: u32 = 0x4000;
@@ -273,6 +274,44 @@ fn a_prop_of_the_driver_does_not_occupy_the_hand() -> Result<()> {
     enter(handle);
     assert_eq!(link().map(|link| link.flags), Some([0, 0]));
     assert_eq!(holder(HOST), None);
+    assert_eq!(unsupported(), [""; 0]);
+    Ok(())
+}
+
+#[test]
+fn a_clip_destroys_only_the_props_of_its_own_driver() -> Result<()> {
+    stage!(handle, &[(DESTROY, 1, 0.25, &[CUP])]);
+    enter(handle);
+    play(60.);
+    // A script bound this object, so the driver leaves it alone.
+    assert_eq!(reader::object_is_valid(ITEM), 1);
+    assert_eq!(unsupported(), [""; 0]);
+    Ok(())
+}
+
+#[test]
+fn a_destroyed_prop_leaves_its_role_empty() -> Result<()> {
+    stage!(handle, &[(DESTROY, 1, 0.25, &[CUP])]);
+    // Any object created in this world will do for a prop.
+    let item = reader::swarm::create(Some("fixture".into()));
+    with_driver(handle, |driver| {
+        driver.set_actor(CUP, item);
+        driver.own_role(CUP);
+    });
+    enter(handle);
+    assert_eq!(reader::object_is_valid(item), 1);
+    play(0.25);
+    assert_eq!(reader::object_is_valid(item), 0);
+    let left = with_driver(handle, |driver| {
+        (driver.role_object(CUP), driver.owns_role(CUP))
+    });
+    assert_eq!(left, Some((None, true)));
+    // Nothing is left for the end of the driver to destroy again.
+    close(handle);
+    play(60.);
+    play(60.);
+    sacs::update_sacs();
+    assert!(!driver_lives(handle));
     assert_eq!(unsupported(), [""; 0]);
     Ok(())
 }
