@@ -158,13 +158,7 @@ pub(super) fn fallback(reader: &Reader, guid: u64, stage: &'static str, outcome:
 pub(super) fn transform(reader: &Reader, guid: u64) -> Result<NativeTransform, Unsupported> {
     reader
         .world
-        .saved_world_transform(guid)
-        .or_else(|| {
-            reader
-                .world
-                .get(reader.world.handle_for_guid(guid)?)?
-                .world_transform()
-        })
+        .current_rigid_transform(guid)
         .ok_or(Unsupported)
 }
 

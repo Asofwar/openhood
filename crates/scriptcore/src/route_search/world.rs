@@ -591,16 +591,34 @@ impl<'a> SavedSearchWorld<'a> {
         }
         let transform = self
             .objects
-            .saved_world_transform(object)
-            .or_else(|| state.world_transform())
+            .current_rigid_transform(object)
             .ok_or(Unsupported)?;
         let [x, y, z] = transform.position;
         Ok(Some((transform.rotation, [x, y, z, 0.0])))
     }
 }
 
+#[cfg(native_stubs)]
+impl SavedSearchWorld<'_> {
+    /// `OPENHOOD_ROUTE_TRACE` lists the first objects a plan ranges around.
+    fn trace_target(&self, object: u64) {
+        use std::fmt::Write;
+        const LIMIT: usize = 4;
+        let Some(trace) = &self.plan_trace else {
+            return;
+        };
+        let mut trace = trace.borrow_mut();
+        let field = format!(" goal_target={object:016X}");
+        if trace.matches(" goal_target=").count() < LIMIT && !trace.contains(&field) {
+            let _ = trace.write_str(&field);
+        }
+    }
+}
+
 impl RadialWorld for SavedSearchWorld<'_> {
     fn object_transform(&self, object: u64) -> Option<([f32; 4], [f32; 4])> {
+        #[cfg(native_stubs)]
+        self.trace_target(object);
         let result = self.transform(object);
         self.settle(result, None)
     }
@@ -763,6 +781,7 @@ impl SearchWorld for SavedSearchWorld<'_> {
 pub(super) mod tests {
     use oh_world::native_objects::{
         NativeGroupFrame, NativeLocation, NativeObjectState, NativeParent, NativeTransform,
+        SlotAttachment,
     };
 
     use super::super::world_lot::tests::lot_package;
@@ -800,6 +819,40 @@ pub(super) mod tests {
                 level,
             }),
         }
+    }
+
+    /// A plate put on a table during play is a route target like any other.
+    #[test]
+    fn an_object_created_in_play_stands_in_the_slot_that_holds_it() {
+        let holder = |guid, position| {
+            let mut state = object(guid, position, None);
+            state.spatial.slots = true;
+            state
+        };
+        let mut objects = NativeObjects::from_saved([holder(1, [3.0, 1.0, 2.0])]).unwrap();
+        let frame = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.75],
+            [0.0, 0.0, 1.0, 0.5],
+        ];
+        for (guid, below) in [(2, 1), (3, 2)] {
+            objects.insert_dynamic(holder(guid, [9.0; 3])).unwrap();
+            let parent = NativeParent {
+                guid: below,
+                slot_hash: 7,
+                flags: [1, 0],
+            };
+            assert_eq!(
+                objects.attach_to_slot(guid, parent, frame, true),
+                Some(SlotAttachment::Attached)
+            );
+        }
+        let package = lot_package(0.0, [0, 0]);
+        let world = SavedSearchWorld::new(&objects, &package, [0x77], None, &|_, _| None).unwrap();
+        let place = |guid| RadialWorld::object_transform(&world, guid).map(|pose| pose.1);
+        assert_eq!(place(2), Some([3.0, 1.75, 2.5, 0.0]));
+        assert_eq!(place(3), Some([3.0, 2.5, 3.0, 0.0]));
+        assert_eq!(world.world_failure(), Ok(()));
     }
 
     #[test]
