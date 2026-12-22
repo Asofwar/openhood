@@ -763,6 +763,9 @@ impl SavedNativeReader {
         locations: HashMap<u64, SavedPlacedLocation>,
         #[cfg(native_stubs)] routing: Option<SavedWorldRouting>,
     ) -> Result<Self> {
+        // Samples that failed in the world before are not this one's.
+        #[cfg(native_stubs)]
+        crate::object_audio::take_failed_samples();
         let mut bindings = Vec::new();
         for binding in scripts {
             let handle = world
@@ -3961,6 +3964,10 @@ fn advance_sound_clock(reader: &mut Reader) {
 /// its key. What the original answers then is not established.
 #[cfg(native_stubs)]
 fn refuse_failed_samples(reader: &mut Reader) {
+    // Nothing is refused before the initialization: the samples wait.
+    if INITIALIZING_READER.load(Ordering::Acquire) != reader.handle {
+        return;
+    }
     for (key, detail) in crate::object_audio::take_failed_samples() {
         if reader.failed_samples.insert(key.clone()) {
             refuse_script_sound(reader, "Audio_Mixer", "sample", &key, &detail);

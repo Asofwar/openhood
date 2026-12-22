@@ -6,6 +6,18 @@ const OWNER: u64 = 42;
 const START: &str = "Audio_StartObjectSoundImpl";
 
 fn mount() -> Result<SavedNativeReader> {
+    let mounted = mount_uninitialized()?;
+    assert!(begin_initialization(mounted.handle()));
+    // The silent samples last a third of a millisecond. The clock stands
+    // still, so that only `advance_frames` of a test can end them.
+    update(|reader| {
+        reader.sound_epoch = std::time::Instant::now() + std::time::Duration::from_secs(86_400);
+        reader.sound_frame = 0;
+    });
+    Ok(mounted)
+}
+
+fn mount_uninitialized() -> Result<SavedNativeReader> {
     let object = NativeObjectState {
         guid: OWNER,
         group: 1,
@@ -29,15 +41,7 @@ fn mount() -> Result<SavedNativeReader> {
         }),
     };
     let world = NativeObjects::from_saved([object])?;
-    let mounted = SavedNativeReader::mount(world, [], vec![], 1, vec![], Default::default(), None)?;
-    assert!(begin_initialization(mounted.handle()));
-    // The silent samples last a third of a millisecond. The clock stands
-    // still, so that only `advance_frames` of a test can end them.
-    update(|reader| {
-        reader.sound_epoch = std::time::Instant::now() + std::time::Duration::from_secs(86_400);
-        reader.sound_frame = 0;
-    });
-    Ok(mounted)
+    SavedNativeReader::mount(world, [], vec![], 1, vec![], Default::default(), None)
 }
 
 fn update(f: impl FnOnce(&mut Reader)) {
@@ -80,15 +84,23 @@ fn nonretained_requests_check_camera_range_before_reserving_an_id() -> Result<()
 #[test]
 fn a_sample_the_mixer_cannot_decode_is_refused_once() -> Result<()> {
     let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
-    let _mounted = mount()?;
-    crate::object_audio::take_failed_samples();
-    for (key, count) in [("a", 1), ("a", 1), ("b", 2)] {
+    let failed = |key: &str| {
         crate::object_audio::sample_failed(key.into(), &anyhow::anyhow!("corrupt"));
+    };
+    failed("of the world before");
+    let mounted = mount_uninitialized()?;
+    // While the world loads nothing is counted, and nothing is lost.
+    failed("a");
+    loading_audio();
+    update(|reader| assert!(reader.unimplemented.is_empty()));
+    assert!(begin_initialization(mounted.handle()));
+    for (key, count) in [("a", 1), ("b", 1), ("a", 2)] {
         update(|reader| {
             advance_sound_clock(reader);
             advance_sound_clock(reader);
             assert_eq!(reader.unimplemented.get("Audio_Mixer"), Some(&count));
         });
+        failed(key);
     }
     Ok(())
 }
