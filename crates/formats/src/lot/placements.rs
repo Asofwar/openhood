@@ -42,6 +42,11 @@ pub struct Placements<'a> {
 }
 
 impl<'a> Placements<'a> {
+    /// Whether the trailer holds more than the header of an empty table.
+    pub fn has_own_natives(&self) -> bool {
+        self.native_table.len() > MIN_TRAILER_BYTES
+    }
+
     /// Native objects of this container alone, indexed by its components and
     /// scripts. `None` if they use the table of the saved world instead.
     pub fn native_payloads(&self) -> Result<Option<NativePayloads<'a>>, save_native::Error> {
@@ -158,9 +163,9 @@ pub struct Placement<'a> {
     pub transform: Option<PlacementTransform>,
     /// Saved Location component, when present.
     pub location: Option<PlacementLocation>,
-    /// The stored elevation offset in both supported Location versions.
+    /// The elevation offset of the Location component.
     pub location_elevation: Option<f32>,
-    /// Lot-local yaw in radians, saved only by Location version four.
+    /// Lot-local yaw in radians. Location version 3 does not store it.
     pub location_angle: Option<f32>,
     /// Physics component's persisted line-of-sight visibility; version zero defaults to true.
     pub physics_visible_for_los: Option<bool>,
@@ -204,9 +209,9 @@ pub struct Placement<'a> {
     pub sacs_drivers: Vec<i32>,
     /// Key ordinals of the current and delayed outfits in the Sim component.
     pub sim_outfit_refs: Option<[u16; 2]>,
-    /// Geometry-state hash and packed ARGB from the version 8 VisualState component.
+    /// Geometry-state hash and packed ARGB of the VisualState component.
     pub visual_state: Option<(u32, u32)>,
-    /// The leading flag word of the version 8 VisualState component. Bit 0
+    /// The leading flag word of the VisualState component. Bit 0
     /// admits the object's shapes to native spatial queries.
     pub visual_state_flags: Option<u16>,
     /// Version-six script metadata if this placement has a verified managed link.

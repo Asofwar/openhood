@@ -27,6 +27,7 @@ pub(crate) const LOT_KEYS_GROUP: u32 = 0x00F0_B54D;
 const SCRIPT: u32 = 0x2317_7498;
 const SIM: u32 = 0x2270_6efa;
 const STEERING: u32 = 0x61bd_317c;
+const LOCATION: u32 = 0x4619_22c8;
 const FOOTPRINT: u32 = 0xc807_312a;
 const MODEL: u32 = 0x2954_e734;
 /// Native VisualState component.
@@ -151,12 +152,21 @@ impl SavedWorldObjects {
 /// table of its own has local indices, which would name other objects there.
 pub(crate) fn require_world_natives(placements: &lot::Placements<'_>) -> Result<()> {
     ensure!(
-        placements
-            .native_payloads()?
-            .map_or(true, |natives| natives.is_empty()),
+        !placements.has_own_natives(),
         "saved placements have their own native objects"
     );
     Ok(())
+}
+
+/// Two layouts of installed worlds that the writer cannot produce. A save with
+/// such a record must not load, or its next save would shift what follows.
+pub(crate) fn require_saved_component(kind: u32, version: u16) -> Result<()> {
+    let name = match (kind, version) {
+        (LOCATION, 2) => "Location",
+        (MODEL, 13) => "Model",
+        _ => return Ok(()),
+    };
+    anyhow::bail!("{name} version {version} cannot be saved")
 }
 
 /// Reads all joined groups without guessing where one placement ends.
@@ -220,7 +230,8 @@ pub(crate) fn parse(package: &Package, graph: &SavedObjects<'_>) -> Result<Saved
         };
         let key_bytes =
             read_resource(package, &resources, keys_key).context("read saved placement keys")?;
-        let keys = lot::parse_key_table(&key_bytes).context("parse saved placement keys")?;
+        let keys =
+            lot::parse_editable_key_table(&key_bytes).context("parse saved placement keys")?;
         groups.push(SavedWorldGroup {
             key,
             data_record,
@@ -234,6 +245,11 @@ pub(crate) fn parse(package: &Package, graph: &SavedObjects<'_>) -> Result<Saved
             .read_records(&keys, |placement| {
                 if join.is_ok() {
                     join = (|| {
+                        for &kind in &placement.prefix.components {
+                            if let Some(&version) = placements.component_versions.get(&kind) {
+                                require_saved_component(kind, version)?;
+                            }
+                        }
                         let object = join_placement(
                             graph,
                             &classes,
@@ -559,7 +575,6 @@ mod tests {
     }
 
     fn placement_bytes(class: &str, guids: &[u64], components: &[(u32, u16, &[u8])]) -> Vec<u8> {
-        const LOCATION: u32 = 0x4619_22c8;
         let mut bytes = Vec::new();
         for word in [20, 1, types::OBJK, 0, 1, types::VPXY, 0] {
             put_word(&mut bytes, word);
@@ -614,10 +629,14 @@ mod tests {
         key_group: u32,
         components: &[(u32, u16, &[u8])],
     ) -> Result<Package> {
-        package_of(&placement_bytes(class, guids, components), key_group)
+        package_of(
+            &placement_bytes(class, guids, components),
+            &key_bytes(),
+            key_group,
+        )
     }
 
-    fn package_of(placements: &[u8], key_group: u32) -> Result<Package> {
+    fn package_of(placements: &[u8], keys: &[u8], key_group: u32) -> Result<Package> {
         let mut writer = PackageWriter::new();
         let mut list = [2u32.to_le_bytes(), 1u32.to_le_bytes()].concat();
         list.extend(GROUP.to_le_bytes());
@@ -632,6 +651,19 @@ mod tests {
             placements,
             false,
         )?;
+        writer.add(
+            Tgi {
+                type_id: LOT_KEYS,
+                group: key_group,
+                instance: GROUP,
+            },
+            keys,
+            false,
+        )?;
+        Ok(Package::from_bytes(writer.finish()?)?)
+    }
+
+    fn key_bytes() -> Vec<u8> {
         let mut keys = vec![3, 0, 0];
         put_word(&mut keys, 4);
         put_word(&mut keys, CATALOG.type_id);
@@ -646,16 +678,7 @@ mod tests {
             keys.extend_from_slice(&(0x1_0000_0000u64 + u64::from(ordinal)).to_le_bytes());
             keys.extend(ordinal.to_le_bytes());
         }
-        writer.add(
-            Tgi {
-                type_id: LOT_KEYS,
-                group: key_group,
-                instance: GROUP,
-            },
-            &keys,
-            false,
-        )?;
-        Ok(Package::from_bytes(writer.finish()?)?)
+        keys
     }
 
     #[cfg(native_stubs)]
@@ -1023,7 +1046,8 @@ mod tests {
     fn rejects_a_saved_container_with_its_own_native_objects() -> Result<()> {
         let graph_bytes = graph_bytes();
         let graph = save_objects::parse(&graph_bytes)?;
-        for count in [0_u32, 1] {
+        // No table entries, one, and none but bytes after the header.
+        for (count, extra) in [(0_u32, 0), (1, 0), (0, 4)] {
             let mut objn = placement_bytes(CLASS, &[OBJECT], &[]);
             let start = objn.len() as u32;
             objn.extend(b"NOBJ");
@@ -1036,12 +1060,13 @@ mod tests {
                 put_word(&mut objn, 0);
                 objn.push(1);
             }
+            objn.extend(vec![0; extra]);
             let length = objn.len() as u32 - start;
             for (at, word) in [(44, start), (48, length), (52, u32::MAX)] {
                 objn[at..at + 4].copy_from_slice(&word.to_le_bytes());
             }
-            let result = parse(&package_of(&objn, LOT_KEYS_GROUP)?, &graph);
-            if count == 0 {
+            let result = parse(&package_of(&objn, &key_bytes(), LOT_KEYS_GROUP)?, &graph);
+            if (count, extra) == (0, 0) {
                 assert_eq!(result?.objects.len(), 1);
             } else {
                 assert_eq!(
@@ -1050,6 +1075,44 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_saved_layouts_the_writer_cannot_produce() -> Result<()> {
+        let graph_bytes = graph_bytes();
+        let graph = save_objects::parse(&graph_bytes)?;
+        let refusal = |placements: &[u8], keys: &[u8]| -> Result<Option<String>> {
+            let package = package_of(placements, keys, LOT_KEYS_GROUP)?;
+            Ok(parse(&package, &graph)
+                .err()
+                .map(|error| error.root_cause().to_string()))
+        };
+        // The version of the last component ends the container.
+        let mut location = placement_bytes(CLASS, &[OBJECT], &[]);
+        let end = location.len();
+        location[end - 2] = 2;
+        assert_eq!(
+            refusal(&location, &key_bytes())?.as_deref(),
+            Some("Location version 2 cannot be saved")
+        );
+        let model = placement_bytes(CLASS, &[OBJECT], &[(MODEL, 13, &[0; 47])]);
+        assert_eq!(
+            refusal(&model, &key_bytes())?.as_deref(),
+            Some("Model version 13 cannot be saved")
+        );
+        // A version no record uses does not keep a save from loading.
+        let mut unused = placement_bytes(CLASS, &[OBJECT], &[]);
+        for word in [MODEL, 4, 13 << 16] {
+            put_word(&mut unused, word);
+        }
+        assert_eq!(refusal(&unused, &key_bytes())?, None);
+        // Version 2 of the key table lacks the byte after the version.
+        let mut keys = key_bytes();
+        keys[0] = 2;
+        keys.remove(2);
+        let error = refusal(&placement_bytes(CLASS, &[OBJECT], &[]), &keys)?;
+        assert!(error.is_some_and(|error| error.contains("editable lot key table")));
         Ok(())
     }
 
