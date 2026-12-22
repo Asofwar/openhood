@@ -231,7 +231,7 @@ impl Resident {
             clocks::positions(sources.positions, id, &mut positions)?;
             lot.set_clock_poses(&positions);
             lot.set_created_models(&renderer.device, &created)?;
-            let (materials, overlays) = sources
+            let (materials, overlays, _) = sources
                 .materials
                 .snapshot(lot.material_owners(), &created)?;
             lot.set_design_images(&materials, |key| sources.materials.design_image(key))?;
