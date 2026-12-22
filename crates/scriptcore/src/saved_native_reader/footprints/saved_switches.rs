@@ -1,6 +1,6 @@
-//! Every footprint area of a mounted save answers the three script calls.
+//! The footprint areas of a mounted save answer the three script calls.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use super::{
     enable, is_enabled, overlap, Lookup, ObjectFootprint, ENABLE, ENABLE_CHANGED, IS_ENABLED,
@@ -35,8 +35,9 @@ fn names(guid: u64) -> Vec<u32> {
     names
 }
 
-/// Switches each area to and fro and asks which Sims stand on it.
-pub(crate) fn switch_every_saved_area() {
+/// Switches each area of one object of every catalog key to and fro and asks
+/// which Sims stand on it. All objects of the save take a quarter of an hour.
+pub(crate) fn switch_every_kind() {
     let (owner, lane) = FIRST_LANE;
     assert_eq!(enable(owner, lane, true), ENABLE_CHANGED);
     assert_eq!(is_enabled(owner, lane), 1);
@@ -45,7 +46,10 @@ pub(crate) fn switch_every_saved_area() {
     let owners: Vec<u64> = {
         let readers = READERS.lock().unwrap();
         let world = &readers.active.as_ref().unwrap().world;
-        let objects = world.iter().filter(|object| object.spatial.footprint);
+        let mut kinds = HashSet::new();
+        let objects = world
+            .iter()
+            .filter(|object| object.spatial.footprint && kinds.insert(object.catalog));
         objects.map(|object| object.guid).collect()
     };
     let mut refusals: BTreeMap<&str, Vec<(u64, u32)>> = BTreeMap::new();

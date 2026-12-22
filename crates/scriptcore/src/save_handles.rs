@@ -3914,9 +3914,9 @@ mod tests {
     #[cfg(native_stubs)]
     #[test]
     #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
-    fn every_saved_footprint_area_can_be_switched() -> Result<()> {
+    fn every_kind_of_saved_footprint_can_be_switched() -> Result<()> {
         let _mount = mount_p01()?;
-        crate::saved_native_reader::footprints::saved_switches::switch_every_saved_area();
+        crate::saved_native_reader::footprints::saved_switches::switch_every_kind();
         Ok(())
     }
 
