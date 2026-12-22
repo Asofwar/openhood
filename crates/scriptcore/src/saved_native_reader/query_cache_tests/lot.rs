@@ -1299,11 +1299,7 @@ fn a_transform_onto_the_shared_border_of_two_lots_keeps_the_place() -> anyhow::R
         let routing = reader.routing.as_mut().unwrap();
         routing.add_fixture_lot((99, 18), [32., 40.])?;
     }
-    let refused = || {
-        mounted
-            .unsupported_calls()
-            .map(|calls| Vec::from_iter(calls))
-    };
+    let refused = || mounted.unsupported_calls().map(Vec::from_iter);
     for (x, lot, refusals) in [
         (31., 5, 0),
         (31.999, 5, 0),
