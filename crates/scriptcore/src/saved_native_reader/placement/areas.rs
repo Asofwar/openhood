@@ -81,8 +81,6 @@ pub(super) struct OwnAreas {
     pub(super) scripted: bool,
     /// The editor build restriction is active in an editor mode.
     pub(super) restricted_editor: bool,
-    /// The subject carries children in slots.
-    pub(super) slotted: bool,
     /// Roofs of the lot that was tested last.
     pub(super) roofs: RefCell<Option<(u64, Roofs)>>,
 }
@@ -277,9 +275,6 @@ impl OwnAreas {
             verdict.unknown("whole_build_restriction", || {
                 format!("object={owner:016X} lot={:016X}", test.lot)
             });
-        }
-        if self.slotted {
-            verdict.unknown("whole_slots", || format!("object={owner:016X}"));
         }
         verdict.finish(owner)
     }

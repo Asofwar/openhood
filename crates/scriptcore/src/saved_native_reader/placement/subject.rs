@@ -197,7 +197,6 @@ impl PlacementSubject {
                 on_roof: on_roof(subject.location),
                 scripted: scripted(reader, owner),
                 restricted_editor: modes::is_restricted() && reader.play_mode.editor(),
-                slotted: !children.is_empty(),
                 roofs: Default::default(),
                 areas,
             })

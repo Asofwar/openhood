@@ -404,6 +404,20 @@ fn an_area_for_bare_terrain_is_an_answered_subject() {
     });
 }
 
+/// An effect in an effect slot asks for no placement test of its own.
+#[test]
+fn an_attached_effect_leaves_own_areas_answered() {
+    use crate::saved_native_reader::slot_links;
+    with_lot(|_| {
+        let jig = slot_holder(None);
+        with_areas(jig, vec![area(7, 0.4, 3)]);
+        set_model_box(jig, [[f32::MAX; 3], [f32::MIN; 3]]);
+        human_sims();
+        assert_eq!(slot_links::attach_to_slot(10, jig, 45, 0, 0), 0);
+        assert_eq!(pose_answer(jig, 0, FREE_SPOT), YES);
+    });
+}
+
 #[test]
 fn a_disabled_own_area_leaves_the_ordinary_catalog_rule() {
     use crate::saved_native_reader::footprints;
@@ -774,6 +788,43 @@ fn a_dug_hole_finds_bare_ground_beside_the_dog() {
             let found = mounted::find(query, Some(package), |_, _| Ok(true));
             assert!(matches!(found, Ok(Some(_))), "{flags:#x}");
         }
+    });
+}
+
+/// The stereo the scripts put on a lot plays its effect while they look.
+#[test]
+#[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+fn a_stereo_with_an_effect_finds_the_place_it_finds_without() {
+    use crate::saved_native_reader::slot_links;
+    // The OBJD of `StereoMediocre`.
+    const STEREO: Tgi = Tgi {
+        type_id: types::OBJD,
+        group: 0,
+        instance: 0x5C0,
+    };
+    with_p01(|package| {
+        let stereo = installed(STEREO);
+        let search = || {
+            let mut query = request();
+            (query.object, query.start) = (stereo, [953.1709, 10.972_595, 1687.2867]);
+            (query.lot.facings, query.radius) = (0xff, 1e7);
+            mounted::find(query, Some(package), |_, _| Ok(true)).map(|hit| hit.is_some())
+        };
+        assert_eq!(search(), Ok(true));
+        let (effect, slot) = {
+            let readers = READERS.lock().unwrap();
+            let world = &readers.active.as_ref().unwrap().world;
+            let mut objects = world.iter();
+            let effect = objects
+                .find(|o| o.spatial.effect && o.transform.is_some_and(|t| t.parent.is_none()));
+            let state = world.get(world.handle_for_guid(stereo).unwrap()).unwrap();
+            let slots = crate::slots::read_slot_resource(state.slot_resource.unwrap(), |bytes| {
+                Ok(oh_formats::lot::parse_slot_table(bytes)?)
+            });
+            (effect.unwrap().guid, slots.unwrap().effects[0].name_hash)
+        };
+        assert_eq!(slot_links::attach_to_slot(effect, stereo, slot, 0, 0), 0);
+        assert_eq!(search(), Ok(true));
     });
 }
 
