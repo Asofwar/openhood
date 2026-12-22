@@ -43,6 +43,15 @@ fn side(a: Point, b: Point, p: Point) -> f32 {
 /// Diagonal pieces use two diamonds. The expanded left tip has an
 /// inward centimetre bias, while the three other tips point outwards.
 fn diagonal(shape: RoofShape, point: Point, eaves: bool) -> bool {
+    diamond(shape, point, 1., 0.01) && (eaves || diamond(shape, point, 0., 0.01))
+}
+
+/// The expanded outline of a diagonal piece without the tolerance.
+pub(super) fn exact_diagonal(shape: RoofShape, point: Point) -> bool {
+    diamond(shape, point, 1., 0.)
+}
+
+fn diamond(shape: RoofShape, point: Point, reach: f32, margin: f32) -> bool {
     let ([x, z], [u, v]) = roof_order(shape.start, shape.end);
     let a = [(x + z + u - v) * 0.5, (x + z - u + v) * 0.5];
     let b = [(x - z + u + v) * 0.5, (z - x + u + v) * 0.5];
@@ -51,21 +60,18 @@ fn diagonal(shape: RoofShape, point: Point, eaves: bool) -> bool {
     } else {
         [[x, z], a, [u, v], b]
     };
-    let inside = |reach: f32| {
-        let left = [
-            left[0] - reach + if reach == 0. { -0.01 } else { 0.01 },
-            left[1],
-        ];
-        let right = [right[0] + reach + 0.01, right[1]];
-        let top = [top[0], top[1] - reach - 0.01];
-        let bottom = [bottom[0], bottom[1] + reach + 0.01];
-        if side(left, right, point) < 0. {
-            side(left, top, point) >= 0. && side(top, right, point) >= 0.
-        } else {
-            side(right, bottom, point) >= 0. && side(bottom, left, point) >= 0.
-        }
-    };
-    inside(1.) && (eaves || inside(0.))
+    let left = [
+        left[0] - reach + if reach == 0. { -margin } else { margin },
+        left[1],
+    ];
+    let right = [right[0] + reach + margin, right[1]];
+    let top = [top[0], top[1] - reach - margin];
+    let bottom = [bottom[0], bottom[1] + reach + margin];
+    if side(left, right, point) < 0. {
+        side(left, top, point) >= 0. && side(top, right, point) >= 0.
+    } else {
+        side(right, bottom, point) >= 0. && side(bottom, left, point) >= 0.
+    }
 }
 
 fn length([x, z]: Point) -> f64 {

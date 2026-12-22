@@ -2,7 +2,7 @@
 
 use super::{
     answered,
-    areas::{sectors, surface_passes, OwnArea, OwnAreas, GROUND},
+    areas::{idle_in_slot, sectors, surface_passes, OwnArea, OwnAreas, GROUND},
     options::{IGNORE_DISCOURAGED, IN_FRONT_OF_DOORS, IN_SEA, PLATFORM_WALLS, TEMPORARY, TUNNELS},
     refuse, Unsupported, ALLOW_OFF_LOT, ROUTABLE,
 };
@@ -22,8 +22,8 @@ use crate::{
     },
     special_lot_placement::CatalogPlacement,
 };
-use oh_formats::{lot, objd, types};
-use oh_world::native_objects::{effect::EFFECT_OBJECT, NativeObjectState};
+use oh_formats::{objd, types};
+use oh_world::native_objects::NativeObjectState;
 
 #[derive(Clone, Copy)]
 pub(in crate::saved_native_reader) struct PlacementTest<'a> {
@@ -135,7 +135,8 @@ pub(in crate::saved_native_reader) enum Refusal {
 /// Keep the catalog and attachment checks out of the per-facing loop.
 pub(in crate::saved_native_reader) struct PlacementSubject {
     owner: u64,
-    children: Vec<u64>,
+    /// Everything attached to the subject, at any depth.
+    contents: Vec<u64>,
     pub(super) level: i32,
     pub(super) sim_outline: bool,
     own: Option<OwnAreas>,
@@ -157,7 +158,7 @@ impl PlacementSubject {
             ordinary_subject(subject, level)?;
             car_build_restriction(reader, subject)?;
         }
-        let children = effect_children(reader, subject)?;
+        idle_children(reader, subject)?;
         let own = if areas.is_empty() {
             None
         } else {
@@ -184,7 +185,7 @@ impl PlacementSubject {
         };
         Ok(Self {
             owner,
-            children,
+            contents: contents(reader, owner),
             level,
             sim_outline: subject.spatial.sim,
             own,
@@ -250,7 +251,7 @@ impl PlacementSubject {
             return refuse("subject_angle", about);
         }
         let ignore =
-            |id| id == self.owner || self.children.contains(&id) || test.ignored.contains(&id);
+            |id| id == self.owner || self.contents.contains(&id) || test.ignored.contains(&id);
         if let Some(own) = &self.own {
             return own.refusal(world.reader(), world, lot, test, level, ignore);
         }
@@ -549,43 +550,36 @@ fn own_area_subject(
     Ok(())
 }
 
-/// An effect slot has no containment flags. An effect has no OBJD to
-/// request a separate placement check, whether saved or created by Swarm.
-fn effect_children(reader: &Reader, subject: &NativeObjectState) -> Result<Vec<u64>, Unsupported> {
-    let mut children = reader.world.children(subject.guid).peekable();
-    if children.peek().is_none() {
-        return Ok(Vec::new());
+/// Everything attached to an object, at any depth. No test of the object
+/// meets it, whatever its slot says.
+fn contents(reader: &Reader, owner: u64) -> Vec<u64> {
+    let mut found: Vec<u64> = reader.world.children(owner).map(|c| c.guid).collect();
+    let mut next = 0;
+    while let Some(&holder) = found.get(next) {
+        found.extend(reader.world.children(holder).map(|c| c.guid));
+        next += 1;
     }
-    let Some(key) = subject.slot_resource else {
-        return refuse("subject_children", || {
-            format!("object={:016X} slots=none", subject.guid)
-        });
-    };
-    let table = crate::slots::read_slot_resource(key, |bytes| Ok(lot::parse_slot_table(bytes)?))
-        .map_err(|_| Unsupported)?;
-    children
-        .map(|child| {
-            let parent = child.transform.and_then(|t| t.parent).ok_or(Unsupported)?;
-            let slot = parent.slot_hash;
-            if !child
-                .catalog
-                .is_some_and(|key| key.type_id == EFFECT_OBJECT)
-                || (!child.spatial.effect && reader.world.effect(child.guid).is_none())
-                || child.spatial.footprint
-                || reader.world.children(child.guid).next().is_some()
-                || !table.effects.iter().any(|s| s.name_hash == slot)
-                || table.containment.iter().any(|s| s.name_hash == slot)
-            {
-                return refuse("subject_children", || {
-                    format!(
-                        "object={:016X} child={:016X} slot={slot:#010x}",
-                        subject.guid, child.guid
-                    )
-                });
-            }
-            Ok(child.guid)
-        })
-        .collect()
+    found
+}
+
+/// The original places an object in a slot of the subject on its own only
+/// when the slot or the object's catalog asks for it, as the overlap check
+/// does. What a Sim carries, and an effect, never do. The separate test of
+/// a child that counts is not implemented.
+fn idle_children(reader: &Reader, subject: &NativeObjectState) -> Result<(), Unsupported> {
+    for child in reader.world.children(subject.guid) {
+        if idle_in_slot(reader, child.guid) != Some(true) {
+            return refuse("subject_children", || {
+                let parent = child.transform.and_then(|t| t.parent);
+                let slot = parent.map_or(0, |parent| parent.slot_hash);
+                format!(
+                    "object={:016X} child={:016X} slot={slot:#010x}",
+                    subject.guid, child.guid
+                )
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Secondary OBJD flag that tests the storey below a point above level 0.

@@ -226,35 +226,40 @@ fn a_supplied_pose_below_ground_needs_a_basement_floor() {
 /// Adds one roof piece of `level` over the corners (2.9, 1.1) and (3.9, 2.9).
 /// The half-metre eaves reach the tile centres at x = 2.5.
 fn roofed(base: &Package, level: u32) -> Package {
-    let key = |type_id| Tgi {
-        type_id,
-        group: 0,
-        instance: LOT,
-    };
     let mut writer = PackageWriter::new();
     for entry in base.entries() {
         writer
             .add(entry.tgi, &base.read(entry).unwrap(), false)
             .unwrap();
     }
+    for (key, bytes) in roof(level, 0.25) {
+        writer.add(key, &bytes, false).unwrap();
+    }
+    Package::from_bytes(writer.finish().unwrap()).unwrap()
+}
+
+/// The resources of that piece with this slope.
+pub(super) fn roof(level: u32, slope: f32) -> Vec<(Tgi, Vec<u8>)> {
+    let key = |type_id| Tgi {
+        type_id,
+        group: 0,
+        instance: LOT,
+    };
     let mut keys = vec![3, 0, 0];
     keys.extend(words(&[1, types::ROOF_STYLE, 0, LOT as u32, 0]));
     keys.extend(2_u16.to_le_bytes());
-    let style = words(&[2, 24, 0, 5, 0, 0, 0.25_f32.to_bits(), 0]);
-    let mut roof = words(&[5, 0, 0.25_f32.to_bits(), 0, 0]);
+    let style = words(&[2, 24, 0, 5, 0, 0, slope.to_bits(), 0]);
+    let mut roof = words(&[5, 0, slope.to_bits(), 0, 0]);
     roof.push(1);
     let [x, z, u, v] = [2.9_f32, 1.1, 3.9, 2.9].map(f32::to_bits);
     roof.extend(words(&[1, 10, x, z, level, u, v, level]));
     roof.extend(2_u16.to_le_bytes());
     roof.extend(0.5_f32.to_le_bytes());
-    for (type_id, bytes) in [
-        (types::LOT_KEYS, keys),
-        (types::ROOF_STYLE, style),
-        (types::LOT_ROOF, roof),
-    ] {
-        writer.add(key(type_id), &bytes, false).unwrap();
-    }
-    Package::from_bytes(writer.finish().unwrap()).unwrap()
+    vec![
+        (key(types::LOT_KEYS), keys),
+        (key(types::ROOF_STYLE), style),
+        (key(types::LOT_ROOF), roof),
+    ]
 }
 
 #[test]
