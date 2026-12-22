@@ -4,6 +4,7 @@
 use super::release::*;
 use super::*;
 use crate::saved_native_reader::{self as reader, component_queries, look_target, sacs};
+use crate::saved_sacs::{ClipAction, ClipEvent};
 use oh_dbpf::{Package, PackageWriter};
 use oh_formats::{lot::RSLT_TYPE, types};
 use oh_world::native_objects::{NativeParent, NativeTransform};
@@ -585,6 +586,31 @@ fn a_closed_driver_without_props_waits_for_the_roles_of_its_clip() -> Result<()>
     Ok(())
 }
 
+/// A handler of an earlier event of the frame may let go of any driver.
+#[test]
+fn closing_a_driver_leaves_the_events_of_the_others_in_this_frame() -> Result<()> {
+    stage!(handle, &[(PARENT, 1, 0.5, &to_bone(HELD))]);
+    enter(handle);
+    close(handle);
+    sacs::update_sacs();
+    // The last clip ends, and its event waits behind such a handler.
+    let fired = active(|reader| {
+        let host = reader.components.get_mut(&HOST).unwrap();
+        for _ in 0..2 {
+            host.animation_mut().unwrap().advance(60.);
+        }
+        host.take_clip_events(HOST)
+    });
+    let other = acquire_on_host();
+    close(other);
+    fired.into_iter().for_each(sacs::deliver_clip_event);
+    assert_eq!(link().map(|link| link.slot_hash), Some(SLOT));
+    sacs::update_sacs();
+    assert!(!driver_lives(handle) && !driver_lives(other));
+    assert_eq!(unsupported(), [""; 0]);
+    Ok(())
+}
+
 /// The host becomes a Sim whose model is not there.
 fn without_model(handle: u32) -> Result<()> {
     active(|reader| {
@@ -829,6 +855,63 @@ fn an_effect_starts_at_a_bone_and_stops_under_its_name() -> Result<()> {
     sacs::update_sacs();
     assert!(!driver_lives(handle));
     assert_eq!(reader::object_is_valid(first), 0);
+    assert_eq!(unsupported(), [""; 0]);
+    Ok(())
+}
+
+/// Lets the host walk with the clip of state 2 and sends all its events.
+fn walk() {
+    let bytes = crate::object_factory::saved_or_catalog(clip(2))
+        .unwrap()
+        .unwrap();
+    let events = component_queries::playback::GaitEvents::read(clip(2), &bytes, false);
+    let next = std::iter::once(ClipAction::NextGait);
+    for action in next.chain(events.reach(&mut 0, 9.)) {
+        let object = HOST;
+        sacs::deliver_clip_event(ClipEvent { object, action });
+    }
+}
+
+fn gait_effect() -> Option<u64> {
+    active(|reader| reader.routes.gait_effects.get(&HOST)?.get(&SPARKS).copied())
+}
+
+#[test]
+fn an_effect_of_a_gait_ends_with_the_clip_that_started_it() -> Result<()> {
+    const WALKER: u32 = 0x050c_5d67;
+    let sparks = [0, 0, SPARKS, WALKER, HELD, 0];
+    stage!(_handle, &[(EFFECT, 1, 0., &sparks)]);
+    walk();
+    let first = gait_effect().expect("an effect");
+    assert!(started(first));
+    let place = |object| active(|reader| reader.world.world_pose(object).unwrap().position);
+    assert_eq!(place(first), HELD_AT);
+    // The next clip starts its own, though the event has the same name.
+    walk();
+    let second = gait_effect().expect("an effect");
+    assert_ne!(first, second);
+    assert_eq!(reader::object_is_valid(first), 0);
+    // Nobody walks any more.
+    assert!(reader::advance_routes(1, 0.125));
+    assert_eq!(gait_effect(), None);
+    assert_eq!(reader::object_is_valid(second), 0);
+    assert_eq!(unsupported(), [""; 0]);
+    Ok(())
+}
+
+#[test]
+fn a_gait_stops_only_the_effects_of_its_own_clip() -> Result<()> {
+    const WALKER: u32 = 0x050c_5d67;
+    let sparks = [0, 0, SPARKS, WALKER, HELD, 0];
+    let stop = (STOP_EFFECT, 2, 0.25, [SPARKS, 0]);
+    stage!(
+        handle,
+        &[(EFFECT, 1, 0., &sparks), (stop.0, stop.1, stop.2, &stop.3)]
+    );
+    walk();
+    assert!(!started(gait_effect().expect("an effect")));
+    // The driver of the same object knows nothing of it.
+    assert_eq!(effect(handle), None);
     assert_eq!(unsupported(), [""; 0]);
     Ok(())
 }

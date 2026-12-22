@@ -83,6 +83,8 @@ pub(crate) struct Frame {
 pub(crate) enum Listener {
     Live(u32),
     Saved(usize),
+    /// No driver but the gait of the object that plays the clip.
+    Gait,
 }
 
 /// An event of a clip whose time has come.
@@ -102,6 +104,8 @@ pub(crate) enum ClipAction {
         id: u32,
     },
     Show(bool),
+    /// A gait goes on to another clip, and the effects of the last one end.
+    NextGait,
     /// Acts on whatever objects hold the roles when the event is carried out.
     Role {
         listener: Listener,

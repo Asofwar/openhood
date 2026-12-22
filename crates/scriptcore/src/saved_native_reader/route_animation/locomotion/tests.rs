@@ -1,6 +1,7 @@
 use std::cell::Cell;
 
-use super::*;
+use super::{clip_speed::GaitClip, *};
+use crate::{saved_native_reader::component_queries::playback::GaitEvents, saved_sacs::ClipAction};
 
 fn fixture(xml: &str) -> Table {
     let source = format!("<LocomotionConfig>{xml}</LocomotionConfig>");
@@ -264,10 +265,37 @@ fn weighted_track_uses_the_same_normalized_time_for_both_clips() {
         interval(&clip, mirror, 0., span)?.measure()
     };
     let track = data.cycles[0]
-        .track(measure, resource, [2., 0., 0.])
+        .track(
+            measure,
+            |key, _| {
+                let long = key == clip_key("x_long", 1)?;
+                Ok(GaitClip {
+                    clip: resource(key)?,
+                    events: GaitEvents::scripts(if long {
+                        &[(1, 0.), (2, 0.5), (3, 1.5)]
+                    } else {
+                        &[(9, 0.), (9, 0.25)]
+                    }),
+                })
+            },
+            [2., 0., 0.],
+        )
         .unwrap()
         .unwrap();
     assert_eq!(track.duration(), 0.75);
+    // Only the clip from above sends events, at its own share of the length.
+    let mut count = 0;
+    let mut sent = |clock| {
+        let ids = track.events(&mut count, clock).map(|action| match action {
+            ClipAction::Script { id, .. } => id,
+            other => panic!("{other:?}"),
+        });
+        ids.collect::<Vec<_>>()
+    };
+    assert_eq!(sent(0.25), [1]);
+    assert_eq!(sent(0.375), [2]);
+    assert_eq!(sent(0.625), [0; 0]);
+    assert_eq!(sent(0.75), [3]);
     let mut samples = vec![];
     let Delta { position, .. } = track.frame(0., 0.375, &mut samples).unwrap();
     assert!((position[2] - 0.5).abs() < 1e-6);
@@ -285,7 +313,7 @@ fn weighted_track_uses_the_same_normalized_time_for_both_clips() {
         clip_key("x_long", 1).unwrap().instance
     );
     let second = data.cycles[0]
-        .track(measure, |_| panic!("cached"), [2., 0., 0.])
+        .track(measure, |_, _| panic!("cached"), [2., 0., 0.])
         .unwrap()
         .unwrap();
     assert!(second.frame(0.5, 1.5, &mut vec![]).is_err());

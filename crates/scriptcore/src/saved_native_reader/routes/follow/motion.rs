@@ -200,6 +200,12 @@ impl Motion {
         self.track()?.samples.take()
     }
 
+    pub(super) fn take_events(&mut self) -> Vec<super::route_animation::Heard> {
+        self.track()
+            .map(|body| body.timeline.take_events())
+            .unwrap_or_default()
+    }
+
     pub(super) fn reconcile(&mut self, owned: bool) {
         if !owned {
             if let Some(body) = self.track().filter(|body| body.timeline.playing()) {

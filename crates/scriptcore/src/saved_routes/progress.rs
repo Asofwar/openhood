@@ -14,6 +14,8 @@ pub(crate) enum Notice {
     Travel([f32; 3]),
     Stopped(u32),
     Destination,
+    /// A script event of the clip that moves the follower.
+    Animation(u32),
 }
 
 impl SavedRoute {
@@ -91,6 +93,7 @@ impl SavedRoute {
             Notice::Segment(from, to) => (15, [from, to], [0.; 3]),
             Notice::Stopped(reason) => (3, [reason, 0], [0.; 3]),
             Notice::Destination => (5, [0; 2], [0.; 3]),
+            Notice::Animation(id) => (19, [id, 0], [0.; 3]),
             Notice::Travel(direction) => (4, [0; 2], direction),
         };
         let plan = &mut self.plan;

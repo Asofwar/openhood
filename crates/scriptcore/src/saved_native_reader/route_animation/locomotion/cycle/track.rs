@@ -1,8 +1,9 @@
 //! A selected controller is immutable. Cursors belong to individual followers.
 
-use super::{Choice, Clip, Cycle, Motion, Tgi, Unsupported};
+use super::{Choice, Cycle, GaitClip, Motion, Tgi, Unsupported};
 use crate::{
     saved_native_reader::route_animation::clip_speed::{interval, Delta},
+    saved_sacs::ClipAction,
     sim_frame::SimSampleV1,
 };
 use std::sync::Arc;
@@ -18,7 +19,7 @@ enum Source {
     Clip {
         key: Tgi,
         mirror: bool,
-        data: Arc<Clip<'static>>,
+        data: Arc<GaitClip>,
     },
     Blend {
         pair: Box<[Track; 2]>,
@@ -30,7 +31,7 @@ impl Cycle {
     pub(in super::super) fn track(
         &self,
         measure: impl Fn(Tgi, bool) -> Result<Motion, Unsupported>,
-        load: impl Fn(Tgi) -> Result<Clip<'static>, Unsupported>,
+        load: impl Fn(Tgi, bool) -> Result<GaitClip, Unsupported>,
         axes: [f32; 3],
     ) -> Result<Option<Track>, Unsupported> {
         self.choice(measure, axes)?
@@ -42,13 +43,13 @@ impl Cycle {
 impl Choice<'_> {
     fn bind(
         self,
-        load: &impl Fn(Tgi) -> Result<Clip<'static>, Unsupported>,
+        load: &impl Fn(Tgi, bool) -> Result<GaitClip, Unsupported>,
     ) -> Result<Track, Unsupported> {
         let (movement, source) = match self {
             Self::Clip(sample) => {
                 let data = sample
                     .data
-                    .get_or_init(|| load(sample.key).map(Arc::new))
+                    .get_or_init(|| load(sample.key, sample.mirror).map(Arc::new))
                     .as_ref()
                     .map_err(|_| Unsupported)?;
                 let delta = sample.motion.delta.ok_or(Unsupported)?;
@@ -98,6 +99,30 @@ impl Track {
         self.movement.seconds
     }
 
+    /// Of two blended clips only the one from above sends its events.
+    fn heard(&self) -> (&GaitClip, f32) {
+        match &self.source {
+            Source::Clip { data, .. } => (data, self.duration()),
+            Source::Blend { pair, .. } => pair[1].heard(),
+        }
+    }
+
+    /// The events that `clock` has reached since `sent` was last counted.
+    pub(in super::super) fn events(
+        &self,
+        sent: &mut usize,
+        clock: f32,
+    ) -> impl Iterator<Item = ClipAction> + '_ {
+        let (clip, end) = self.heard();
+        let time = if clock >= self.duration() {
+            // The end also sends what lies up to a second behind it.
+            end + 1.
+        } else {
+            (f64::from(end) / f64::from(self.duration()) * f64::from(clock)) as f32
+        };
+        clip.events.reach(sent, time)
+    }
+
     pub(in super::super) fn frame(
         &self,
         from: f32,
@@ -119,7 +144,7 @@ impl Track {
     ) -> Result<Delta, Unsupported> {
         match &self.source {
             Source::Clip { key, mirror, data } => {
-                let movement = interval(data, *mirror, from, to)?;
+                let movement = interval(&data.clip, *mirror, from, to)?;
                 samples.push(SimSampleV1 {
                     priority:
                         crate::saved_native_reader::component_queries::playback::ROUTE_PRIORITY,

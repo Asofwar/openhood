@@ -1,9 +1,8 @@
 //! Staircase clips are directional. Walking style defaults can supply
 //! individual controllers missing from a more specific profile.
 use super::{clip_speed, cycle::Track, table, Phase, Profile, Table, Unsupported, Variant};
-use crate::sim_frame::SimSampleV1;
+use crate::{saved_sacs::ClipAction, sim_frame::SimSampleV1};
 use oh_dbpf::Tgi;
-use oh_formats::clip::Clip;
 use oh_world::native_objects::NativeTransform;
 use std::f32::consts::FRAC_1_SQRT_2;
 
@@ -43,7 +42,7 @@ impl Table {
 
 impl Definition {
     fn track(&self, phase: Phase) -> Result<Track, Unsupported> {
-        self.track_from(table()?, phase, clip_speed::motion, clip_speed::root)
+        self.track_from(table()?, phase, clip_speed::motion, clip_speed::gait)
     }
 
     pub(super) fn track_from(
@@ -51,7 +50,7 @@ impl Definition {
         table: &Table,
         phase: Phase,
         measure: impl Fn(Tgi, bool) -> Result<clip_speed::Motion, Unsupported>,
-        load: impl Fn(Tgi) -> Result<Clip<'static>, Unsupported>,
+        load: impl Fn(Tgi, bool) -> Result<clip_speed::GaitClip, Unsupported>,
     ) -> Result<Track, Unsupported> {
         let index = *self.variant.phases.get(&phase).ok_or(Unsupported)?;
         let track = table.cycles[index]
@@ -98,6 +97,9 @@ pub(in crate::saved_native_reader) struct StairMotion {
     phase: Phase,
     track: Track,
     clock: f32,
+    sent: usize,
+    /// What the clips have sent since the caller last asked.
+    heard: Vec<ClipAction>,
     origin: NativeTransform,
     destination: NativeTransform,
     returning: bool,
@@ -130,6 +132,8 @@ impl StairMotion {
             phase,
             track,
             clock: 0.,
+            sent: 0,
+            heard: vec![ClipAction::NextGait],
             origin,
             destination,
             returning: false,
@@ -168,6 +172,8 @@ impl StairMotion {
         self.track = self.definition.track(next)?;
         self.phase = next;
         self.clock = 0.;
+        self.sent = 0;
+        self.heard.push(ClipAction::NextGait);
         Ok(true)
     }
 
@@ -231,6 +237,10 @@ impl StairMotion {
         Ok(at)
     }
 
+    pub(in crate::saved_native_reader) fn take_events(&mut self) -> Vec<ClipAction> {
+        std::mem::take(&mut self.heard)
+    }
+
     pub(in crate::saved_native_reader) fn returning(&self) -> bool {
         self.returning
     }
@@ -262,6 +272,8 @@ impl StairMotion {
             // A side exit reuses the last clip of the other side.
             let mirror = matches!(self.phase, Phase::StopLeft | Phase::StopRight)
                 && self.definition.flags[2];
+            self.heard
+                .extend(self.track.events(&mut self.sent, self.clock));
             for sample in samples.iter_mut() {
                 sample.priority = 10_000;
                 sample.mirror ^= u32::from(mirror);
@@ -299,6 +311,48 @@ mod tests {
         assert_eq!(row.first(2), (Phase::TwoSteps, 1));
         assert_eq!(row.first(10), (Phase::Start, 8));
         assert!(row.variant.phases.contains_key(&Phase::StepLeft));
+    }
+
+    #[test]
+    fn every_clip_of_a_climb_sends_its_events_once() {
+        let bytes = br#"<LocomotionConfig><Defaults><Variant direction="up"
+            start="s" stepLeft="l" stepRight="r" stopLeft="a" stopRight="b"/>
+            </Defaults></LocomotionConfig>"#;
+        super::super::use_test_table(Some(bytes));
+        let _events = clip_speed::use_test_events(&[(1, 0.), (2, 0.25), (3, 0.75)]);
+        let at = |z| NativeTransform {
+            position: [0., 0., z],
+            rotation: [0., 0., 0., 1.],
+            parent: None,
+        };
+        let (mut from, mut goal) = (at(0.), None);
+        let mut motion = StairMotion::new([0, 32, 4096, 0x100], 1, 3, from, at(3.)).unwrap();
+        // A climb plays its clips half as fast again.
+        let mut climb = |seconds: f32| {
+            let step = motion.tick(
+                seconds / 1.5,
+                &mut from,
+                &mut goal,
+                |_| false,
+                &mut Vec::new(),
+            );
+            let ids = motion.take_events().into_iter().map(|action| match action {
+                ClipAction::NextGait => 0,
+                ClipAction::Script { id, .. } => id,
+                other => panic!("{other:?}"),
+            });
+            (ids.collect::<Vec<_>>(), step.unwrap().1)
+        };
+        assert_eq!(climb(0.125), (vec![0, 1], false));
+        assert_eq!(climb(0.125), (vec![2], false));
+        assert_eq!(climb(0.125), (vec![], false));
+        // The rest of the frame belongs to the next clip.
+        assert_eq!(climb(0.25), (vec![3, 0, 1], false));
+        let (rest, done) = climb(10.);
+        super::super::use_test_table(None);
+        assert!(done);
+        assert_eq!(rest[..2], [2, 3]);
+        assert!(rest[2..].chunks(4).all(|clip| clip == [0, 1, 2, 3]));
     }
 
     /// The scripts give the far end no facing of its own.
@@ -469,7 +523,7 @@ mod tests {
             let entry = vfs.get(&key).ok_or(Unsupported)?;
             let data = vfs.read(&entry).map_err(|_| Unsupported)?;
             let parsed = clip::parse_root_motion(&data).map_err(|_| Unsupported)?;
-            Ok(Clip { name: "", ..parsed })
+            Ok(clip::Clip { name: "", ..parsed })
         };
         let measure = |key, mirror| clip_speed::evaluate(&load(key)?, mirror);
         let mut gaps = Vec::new();
@@ -497,7 +551,9 @@ mod tests {
                         TurnLeft, TurnRight,
                     ] {
                         let known = row.variant.phases.contains_key(&phase);
-                        match row.track_from(&table, phase, measure, load) {
+                        match row.track_from(&table, phase, measure, |key, _| {
+                            load(key).map(clip_speed::GaitClip::from)
+                        }) {
                             Ok(track) => {
                                 // The body moves inside the clip, not with it.
                                 assert_eq!(track.movement().position, [0.; 3]);

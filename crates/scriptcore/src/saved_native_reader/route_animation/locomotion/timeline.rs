@@ -2,13 +2,12 @@
 //! and decoded root channels are shared across followers.
 
 use super::{
-    clip_speed::{self, Delta, Motion},
+    clip_speed::{self, Delta, GaitClip, Motion},
     cycle::Track,
     fit::{fit, Fit},
     Animated, Phase, Table, Tgi, Unsupported, Variant,
 };
-use crate::sim_frame::SimSampleV1;
-use oh_formats::clip::Clip;
+use crate::{saved_sacs::ClipAction, sim_frame::SimSampleV1};
 use std::{borrow::Cow, sync::Arc};
 
 #[cfg(test)]
@@ -21,7 +20,10 @@ mod schedule;
 pub(super) use schedule::turn_time;
 
 type Measure = fn(Tgi, bool) -> Result<Motion, Unsupported>;
-type Load = fn(Tgi) -> Result<Clip<'static>, Unsupported>;
+type Load = fn(Tgi, bool) -> Result<GaitClip, Unsupported>;
+/// An event of a clip, with the member of the group that plays it. `None`
+/// stands for the follower itself.
+pub(in crate::saved_native_reader) type Heard = (Option<u64>, ClipAction);
 
 fn human(species: u32) -> bool {
     matches!(species, 0x100 | 0x10000 | 0x900 | 0xa00 | 0xb00)
@@ -125,6 +127,7 @@ struct Playing {
     track: Arc<Track>,
     group: members::Tracks,
     clock: f32,
+    sent: usize,
     rate: f32,
     gain: f32,
 }
@@ -165,15 +168,18 @@ impl Playing {
         self.clock >= self.track.duration()
     }
 
-    fn advance(&mut self, seconds: f32) -> Result<Frame, Unsupported> {
+    fn advance(&mut self, seconds: f32, heard: &mut Vec<Heard>) -> Result<Frame, Unsupported> {
         if !seconds.is_finite() || seconds < 0. {
             return Err(Unsupported);
         }
         let end = (self.clock + seconds * self.rate).min(self.track.duration());
         let mut samples = Vec::new();
         let delta = self.track.frame(self.clock, end, &mut samples)?;
-        self.group.sample(self.clock, end, self.track.duration())?;
+        self.group
+            .sample(self.clock, end, self.track.duration(), heard)?;
         self.clock = end;
+        let events = self.track.events(&mut self.sent, end);
+        heard.extend(events.map(|event| (None, event)));
         Ok(Frame {
             phase: self.phase,
             delta,
@@ -216,6 +222,9 @@ pub(in crate::saved_native_reader) struct Timeline {
     /// The rest of the path when a stop last fell short of the goal. `None`
     /// after a report that such passes bring the Sim no closer.
     shortfall: Option<f32>,
+    /// What the clips have sent since the caller last asked. A dropped or
+    /// repeated step takes its events with it.
+    heard: Vec<Heard>,
 }
 
 impl Timeline {
@@ -224,7 +233,7 @@ impl Timeline {
             Arc::clone(super::table()?),
             profile,
             clip_speed::motion,
-            clip_speed::root,
+            clip_speed::gait,
         )
     }
 
@@ -269,6 +278,7 @@ impl Timeline {
             refused: false,
             fresh: true,
             shortfall: Some(f32::INFINITY),
+            heard: Vec::new(),
         })
     }
 
@@ -382,7 +392,12 @@ impl Timeline {
         if active.ended() {
             return Ok(None);
         }
-        active.advance(seconds).map(|frame| Some(frame.samples))
+        let frame = active.advance(seconds, &mut self.heard)?;
+        Ok(Some(frame.samples))
+    }
+
+    pub(in crate::saved_native_reader) fn take_events(&mut self) -> Vec<Heard> {
+        std::mem::take(&mut self.heard)
     }
 
     pub(in crate::saved_native_reader) fn frame(
@@ -402,7 +417,7 @@ impl Timeline {
         }
         self.active
             .as_mut()
-            .map(|active| active.advance(seconds))
+            .map(|active| active.advance(seconds, &mut self.heard))
             .transpose()
     }
 }

@@ -33,6 +33,9 @@ pub(super) mod release;
 #[cfg(native_stubs)]
 pub(crate) mod strings;
 
+#[cfg(native_stubs)]
+pub(super) use clip_links::retire_gait_effects;
+
 const REQUEST: &str = "SACS_RequestStateImpl";
 
 /// Read once: track changes are committed every frame.
@@ -373,6 +376,7 @@ fn listening_driver(reader: &mut Reader, listener: Listener) -> Option<&mut Save
             Some(Some(super::SavedPayload::Driver(driver))) => Some(&mut **driver),
             _ => None,
         },
+        Listener::Gait => None,
     }
 }
 
@@ -414,7 +418,7 @@ fn settle_clip_events(
                 if leaving(reader, listener)
                     && !listening_driver(reader, listener).is_some_and(|d| d.roles_in_use()) =>
             {
-                if let Some(action) = clip_links::resolve(reader, listener, action) {
+                if let Some(action) = clip_links::resolve(reader, event.object, listener, action) {
                     frame.clip_events.push((at, ClipEvent { action, ..event }));
                 }
             }
@@ -446,7 +450,7 @@ pub(super) fn deliver_clip_event(clip_event: ClipEvent) {
             }
             #[cfg(native_stubs)]
             action => {
-                sound = clip_links::carry_out(reader, action);
+                sound = clip_links::carry_out(reader, clip_event.object, action);
                 None
             }
             // Only a mounted world plays clips.

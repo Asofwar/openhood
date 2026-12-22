@@ -1,7 +1,10 @@
 use super::*;
 use crate::saved_native_reader::{
-    camera, component_queries::SavedComponents, route_animation::Timeline,
-    routes::follow::motion::Motion, SavedNativeReader, SavedPlacedLocation, TEST_WORLD,
+    camera,
+    component_queries::SavedComponents,
+    route_animation::{use_test_events, Timeline},
+    routes::follow::motion::Motion,
+    SavedNativeReader, SavedPlacedLocation, TEST_WORLD,
 };
 use oh_world::native_objects::{NativeLocation, NativeObjectState};
 use std::sync::Arc;
@@ -40,13 +43,8 @@ pub(super) fn walker(guid: u64, origin: [f32; 3]) -> NativeObjectState {
     object
 }
 
-#[test]
-fn the_camera_switches_bodies_without_restarting_a_live_clip() -> anyhow::Result<()> {
-    let _guard = TEST_WORLD
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let guid = 213;
-    let origin = [1000., 0., 0.];
+/// Mounts a Sim that walks along a route with synthetic clips.
+fn walking(guid: u64, origin: [f32; 3]) -> anyhow::Result<SavedNativeReader> {
     let object = walker(guid, origin);
     let world = NativeObjects::from_saved([object])?;
     let route = bicycle_route(guid);
@@ -61,7 +59,7 @@ fn the_camera_switches_bodies_without_restarting_a_live_clip() -> anyhow::Result
         Arc::clone(&plan.subpaths)
     };
     let routing = crate::saved_world_routing::routing_fixture(7, false);
-    let _mount = SavedNativeReader::mount(
+    let mount = SavedNativeReader::mount(
         world,
         [],
         vec![Some(route)],
@@ -102,6 +100,17 @@ fn the_camera_switches_bodies_without_restarting_a_live_clip() -> anyhow::Result
             },
         );
     }
+    Ok(mount)
+}
+
+#[test]
+fn the_camera_switches_bodies_without_restarting_a_live_clip() -> anyhow::Result<()> {
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let guid = 213;
+    let origin = [1000., 0., 0.];
+    let _mount = walking(guid, origin)?;
     let mut frames = Vec::new();
     let run = runs().unwrap()[0];
     for (frame, eye) in [[1000., 0., -10.], [0., 0., -10.], [1000., 0., -10.]]
@@ -864,5 +873,61 @@ fn a_failing_follower_is_refused_once_and_the_others_still_move() -> anyhow::Res
     location_events::tests::listen();
     assert!(advance_with(6, 0.125, &mut |_| Ok(())));
     assert_eq!(location_events::tests::seen(), [(17, moving, 0)]);
+    Ok(())
+}
+
+/// The synthetic clips send 1 at once, 2 after a quarter of a second and 3 at
+/// their end.
+#[test]
+fn a_route_hears_the_script_events_of_its_gait() -> anyhow::Result<()> {
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _events = use_test_events(&[(1, 0.), (2, 0.25), (3, 0.75)]);
+    let guid = 233;
+    let origin = [1000., 0., 0.];
+    let _mount = walking(guid, origin)?;
+    camera::set_position_and_target([1000., 0., -10.], origin);
+    set_travel_interval(guid, 0.01);
+    let run = runs().unwrap()[0];
+    let mut heard = Vec::new();
+    for time in 1..=2 {
+        let mut listen = |event: Event| {
+            // A script may destroy the Sim or start another route here.
+            assert!(READERS.try_lock().is_ok(), "the reader is locked");
+            heard.push((time, event.kind, event.data[0]));
+            Ok(())
+        };
+        run.play(time, 0.125, &mut listen).unwrap();
+    }
+    heard.retain(|&(_, kind, _)| matches!(kind, 4 | 19));
+    let travel = |time| (time, 4, 0);
+    // The clip has moved on before the route reports the distance.
+    assert_eq!(heard, [(1, 19, 1), travel(1), (2, 19, 2), travel(2)]);
+    Ok(())
+}
+
+#[test]
+fn a_listener_that_ends_the_route_ends_its_events() -> anyhow::Result<()> {
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _events = use_test_events(&[(1, 0.), (2, 0.25), (3, 0.75)]);
+    let guid = 234;
+    let origin = [1000., 0., 0.];
+    let _mount = walking(guid, origin)?;
+    camera::set_position_and_target([1000., 0., -10.], origin);
+    let run = runs().unwrap()[0];
+    let mut heard = Vec::new();
+    let mut listen = |event: Event| {
+        if event.kind == 19 {
+            crate::saved_native_reader::reset_steering(guid);
+            heard.push(event.data[0]);
+        }
+        Ok(())
+    };
+    // One long frame reaches the first two events.
+    run.play(1, 0.25, &mut listen).unwrap();
+    assert_eq!(heard, [1]);
     Ok(())
 }

@@ -1,6 +1,5 @@
-use super::{clip_key, locomotion, Motion, OnceLock, Tgi, Unsupported};
+use super::{clip_key, clip_speed::GaitClip, locomotion, Motion, OnceLock, Tgi, Unsupported};
 use locomotion::Side;
-use oh_formats::clip::Clip;
 use std::sync::Arc;
 
 mod track;
@@ -32,6 +31,19 @@ impl Cycle {
             source: Source::Direct(key),
             samples: OnceLock::new(),
             initial: OnceLock::new(),
+        }
+    }
+
+    /// Every clip of the cycle that has a name.
+    #[cfg(test)]
+    pub(super) fn keys(&self) -> Vec<Tgi> {
+        match &self.source {
+            Source::Direct(key) => key.iter().copied().collect(),
+            Source::Controller(controller) => controller
+                .clips
+                .iter()
+                .filter_map(|clip| clip_key(&clip.name, clip.products).ok())
+                .collect(),
         }
     }
 
@@ -179,7 +191,7 @@ fn side_from_name(name: &str) -> Option<Side> {
 struct Sample {
     key: Tgi,
     mirror: bool,
-    data: OnceLock<Result<Arc<Clip<'static>>, Unsupported>>,
+    data: OnceLock<Result<Arc<GaitClip>, Unsupported>>,
     motion: Motion,
     blend_up: bool,
 }

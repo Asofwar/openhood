@@ -23,13 +23,15 @@ mod cycle;
 mod estimate;
 pub(crate) use estimate::estimated_travel_time;
 mod fit;
+#[cfg(test)]
+mod gait_events;
 mod stairs;
 pub(in crate::saved_native_reader) use stairs::StairMotion;
 mod timeline;
 pub(super) use animated::Animated;
 use animated::Member;
 use cycle::Cycle;
-pub(in crate::saved_native_reader) use timeline::{Ask, Request, Timeline};
+pub(in crate::saved_native_reader) use timeline::{Ask, Heard, Request, Timeline};
 
 #[cfg(test)]
 mod tests;

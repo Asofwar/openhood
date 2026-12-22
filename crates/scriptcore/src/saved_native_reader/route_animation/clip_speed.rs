@@ -12,6 +12,7 @@ use oh_world::native_objects::{rotate_vector, NativeTransform};
 use crate::{
     estimates::{inverse_sqrt, reciprocal},
     route_plan::Unsupported,
+    saved_native_reader::component_queries::playback::GaitEvents,
 };
 
 #[cfg(test)]
@@ -56,6 +57,27 @@ fn data(clip: Tgi) -> Result<std::borrow::Cow<'static, [u8]>, Unsupported> {
 #[cfg(test)]
 thread_local! {
     static TEST_CLIPS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TEST_EVENTS: std::cell::RefCell<GaitEvents> = std::cell::RefCell::default();
+}
+
+/// Gives every synthetic clip loaded on this thread these script events, by
+/// id and time, for as long as the result lives.
+#[cfg(test)]
+#[must_use]
+pub(in crate::saved_native_reader) fn use_test_events(events: &[(u32, f32)]) -> impl Drop {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_EVENTS.with(|cell| cell.take());
+        }
+    }
+    TEST_EVENTS.with(|cell| cell.replace(GaitEvents::scripts(events)));
+    Reset
+}
+
+#[cfg(test)]
+pub(super) fn test_events() -> GaitEvents {
+    TEST_EVENTS.with(|cell| cell.borrow().clone())
 }
 
 /// Synthetic clips: every key moves the root straight ahead, 1 m over 0.5 s.
@@ -84,14 +106,35 @@ fn test_clip() -> Clip<'static> {
     }
 }
 
-pub(super) fn root(key: Tgi) -> Result<Clip<'static>, Unsupported> {
+/// What a follower needs of a clip: its root movement and its events.
+pub(super) struct GaitClip {
+    pub(super) clip: Clip<'static>,
+    pub(super) events: GaitEvents,
+}
+
+impl From<Clip<'static>> for GaitClip {
+    fn from(clip: Clip<'static>) -> Self {
+        Self {
+            clip,
+            events: GaitEvents::default(),
+        }
+    }
+}
+
+pub(super) fn gait(key: Tgi, mirror: bool) -> Result<GaitClip, Unsupported> {
     #[cfg(test)]
     if TEST_CLIPS.with(std::cell::Cell::get) {
-        return Ok(test_clip());
+        return Ok(GaitClip {
+            clip: test_clip(),
+            events: test_events(),
+        });
     }
     let bytes = data(key)?;
     let clip = clip::parse_root_motion(&bytes).map_err(|_| Unsupported)?;
-    Ok(Clip { name: "", ..clip })
+    Ok(GaitClip {
+        clip: Clip { name: "", ..clip },
+        events: GaitEvents::read(key, &bytes, mirror),
+    })
 }
 
 pub(super) fn motion(clip: Tgi, mirror: bool) -> Result<Motion, Unsupported> {

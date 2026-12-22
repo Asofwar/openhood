@@ -8,7 +8,10 @@ use super::{
 use crate::{
     route_plan::Unsupported,
     route_search::world::RouteFilter,
-    saved_native_reader::{camera, manager_for_position, routes::obstruction::query_world},
+    saved_native_reader::{
+        camera, manager_for_position, routes::obstruction::query_world, sacs::deliver_clip_event,
+    },
+    saved_sacs::ClipEvent,
 };
 use oh_world::native_objects::NativeTransform;
 use std::{cell::Cell, io::Write, sync::OnceLock};
@@ -286,6 +289,7 @@ pub(super) fn detach(reader: &mut Reader, id: u64) {
 /// dispatch pass.
 pub(super) fn advance(seconds: f32) -> bool {
     let mut finished = Vec::new();
+    let mut events = Vec::new();
     let mut lost = false;
     let mut valid = true;
     {
@@ -336,6 +340,10 @@ pub(super) fn advance(seconds: f32) -> bool {
                 }
                 Ok(done)
             });
+            if update.is_ok() {
+                let heard = actor.motion.take_events().into_iter();
+                events.extend(heard.map(|action| ClipEvent { object: id, action }));
+            }
             match update {
                 Ok(false) => {
                     reader.routes.stairs.insert(id, actor);
@@ -364,6 +372,7 @@ pub(super) fn advance(seconds: f32) -> bool {
     if lost {
         camera::disable_object_follow();
     }
+    events.into_iter().for_each(deliver_clip_event);
     for (stairs, actor, success) in finished {
         if !COMPLETED
             .get()

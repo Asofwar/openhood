@@ -120,6 +120,9 @@ pub(super) struct State {
     pub(super) unanimated_stairs: std::collections::BTreeSet<([u32; 4], i32)>,
     /// Follower runs already refused at a stage of the frame step.
     pub(super) refused: std::collections::BTreeSet<(u64, u64, &'static str)>,
+    /// Effects the present clip of a gait has started, by who walks and by
+    /// the name of the start event.
+    pub(super) gait_effects: BTreeMap<u64, BTreeMap<u32, u64>>,
 }
 
 impl State {
@@ -148,6 +151,7 @@ impl State {
             fallbacks: RefCell::default(),
             unanimated_stairs: Default::default(),
             refused: Default::default(),
+            gait_effects: BTreeMap::new(),
         }
     }
 

@@ -9,8 +9,11 @@ use super::{
 };
 use crate::{
     route_event_bridge::{Event, Question},
-    saved_native_reader::{camera, location_events, record_unimplemented_in},
+    saved_native_reader::{
+        camera, location_events, record_unimplemented_in, sacs::deliver_clip_event,
+    },
     saved_routes::progress::Notice,
+    saved_sacs::{ClipAction, ClipEvent},
 };
 use oh_world::native_objects::{rotate_vector, NativeTransform};
 use std::{collections::BTreeMap, io::Write};
@@ -342,7 +345,7 @@ fn refused_since(reader: &Reader, before: &BTreeMap<&'static str, usize>) -> Opt
 enum Advanced {
     /// Nothing has changed yet: the scripts must be asked first.
     Asked(Ask, Question),
-    Moved(Progress, Option<Notice>, bool),
+    Moved(Progress, Option<Notice>, bool, Vec<ClipEvent>),
 }
 
 /// Describe the last movement of `motion` to the scripts.
@@ -409,6 +412,13 @@ fn advance(reader: &mut Reader, guid: u64, seconds: f32, time: u64) -> Result<Ad
     // Every lookup that can refuse the step comes before the object moves,
     // so a retried step starts from the same pose.
     let samples = motion.take_samples();
+    let events = motion.take_events().into_iter();
+    let events = events
+        .map(|(member, action)| ClipEvent {
+            object: member.unwrap_or(guid),
+            action,
+        })
+        .collect();
     let animated = reader
         .components
         .get(&guid)
@@ -504,7 +514,7 @@ fn advance(reader: &mut Reader, guid: u64, seconds: f32, time: u64) -> Result<Ad
             actor.slot, actor.index, p.distance, p.position, p.stopped, p.finished
         );
     }
-    Ok(Advanced::Moved(p, notice, lost))
+    Ok(Advanced::Moved(p, notice, lost, events))
 }
 
 /// An event handler may destroy a follower or start a replacement even when
@@ -642,10 +652,12 @@ impl Run {
             }
         }
         // Each question is kept with its reply, so a frame asks it only once.
-        let (progress, notice, lost) = loop {
+        let (progress, notice, lost, events) = loop {
             match self.with(|r| advance(r, self.guid, seconds, time))? {
                 None => return Ok(()),
-                Some(Advanced::Moved(progress, notice, lost)) => break (progress, notice, lost),
+                Some(Advanced::Moved(progress, notice, lost, events)) => {
+                    break (progress, notice, lost, events)
+                }
                 Some(Advanced::Asked(ask, question)) => {
                     let before = self.with(|r| Ok::<_, Failure>(refused_calls(r)))?;
                     let allowed = question.ask();
@@ -671,6 +683,15 @@ impl Run {
         location_events::flush();
         if lost {
             camera::disable_object_follow();
+        }
+        for event in events {
+            match event.action {
+                // The listener of the route hears the clips of its follower.
+                ClipAction::Script { id, .. } if event.object == self.guid => {
+                    self.report(Notice::Animation(id), send)?;
+                }
+                _ => deliver_clip_event(event),
+            }
         }
         if let Some(notice) = notice {
             self.report(notice, send)?;
@@ -774,6 +795,29 @@ fn runs() -> Result<Vec<Run>, Unsupported> {
     Ok(runs)
 }
 
+#[cfg(native_stubs)]
+/// The effects of a gait go with it, however the route ended.
+fn end_gait_effects(reader: &mut Reader) {
+    let routes = &reader.routes;
+    let walks = |id: &u64| {
+        routes.followers.contains_key(id)
+            || routes.stairs.contains_key(id)
+            || routes
+                .followers
+                .values()
+                .any(|f| f.animation.members.iter().any(|m| m.guid == *id))
+    };
+    let idle: Vec<u64> = routes
+        .gait_effects
+        .keys()
+        .copied()
+        .filter(|id| !walks(id))
+        .collect();
+    for id in idle {
+        crate::saved_native_reader::sacs::retire_gait_effects(reader, id);
+    }
+}
+
 pub(crate) fn advance_routes(time: u64, seconds: f32) -> bool {
     advance_with(time, seconds, &mut Event::deliver)
 }
@@ -841,6 +885,8 @@ pub(super) fn advance_with(
                 followers.get(guid).is_some_and(|f| f.run == *run)
                     || stairs.get(guid).is_some_and(|s| s.run == *run)
             });
+            #[cfg(native_stubs)]
+            end_gait_effects(reader);
         }
     }
     true
