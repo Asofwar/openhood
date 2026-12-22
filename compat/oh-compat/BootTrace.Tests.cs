@@ -409,8 +409,10 @@ public static class BootTraceTests
 
     private sealed class DerivedQueryTarget : QueryTarget { }
 
-    private sealed class QueryProxy
+    private sealed class QueryProxy : IDisposable
     {
+        public int Disposals;
+        public void Dispose() { ++Disposals; }
         private readonly object target;
         private readonly Action read;
 
@@ -644,6 +646,8 @@ public static class BootTraceTests
         Require((int)barrierType.GetProperty("Pending", instance).GetValue(barrier, null) == 1,
             "saved deletion consumes exactly its own startup reservation");
         Require(lookup.Invoke(null, call) == null, "deleted saved proxies are no longer visible");
+        Require(((QueryProxy)proxies[1UL]).Disposals == 0 && ((QueryProxy)proxies[2UL]).Disposals == 0,
+            "a scope that is not active yet disposes nothing");
         var promoted = new List<ulong>();
         Action<ulong, object> register = (id, proxy) => promoted.Add(id);
         boot.GetMethod("PublishSavedPendingAdds", statics).Invoke(null,

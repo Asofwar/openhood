@@ -76,7 +76,7 @@ namespace ScriptCore
         public Action AfterResume;
         public Action OnReset;
         public Action OnDispose;
-        public int Resets, Leaves, Disposals, LeavesAtDispose;
+        public int Failures, Resets, Leaves, Disposals, LeavesAtDispose;
         public ulong ResetTask;
 
         public void Stop() { throw new InvalidOperationException("Unexpected stop after a reset."); }
@@ -106,6 +106,12 @@ namespace ScriptCore
                 ResetTask = ManagedTaskBridge.CurrentTask();
                 if (OnReset != null)
                     OnReset();
+            }
+            catch (Exception)
+            {
+                // The original resets the object and passes the error on.
+                ++Failures;
+                throw;
             }
             finally { ++Leaves; }
         }
@@ -170,6 +176,8 @@ public static class SavedTaskResumeTests
         VerifyReleaseWithoutRemoval();
         VerifyLostReservation();
         VerifyRestarts();
+        VerifyProxyModes();
+        VerifyScriptlessDisposal();
         VerifyLostPermit();
         VerifyResetFailure();
     }
@@ -198,6 +206,19 @@ public static class SavedTaskResumeTests
         Require(saved.Entries == 2 && saved.Resets == 1, "the script was reset");
         ManagedTaskBridge.AdvanceTo(tick + 25);
         Require(saved.Entries == 3, "a reset script starts again");
+
+        // The catch of the saved frame sees an error, then a new stack starts.
+        var keepPlaying = typeof(ManagedTaskBridge).GetMethod("KeepPlaying", Statics);
+        keepPlaying.Invoke(null, new object[] { true });
+        var failing = Restore(82, 2, false, "RestoreObjectStack", 3);
+        failing.AfterResume = () => { throw new ArgumentException("saved"); };
+        ManagedTaskBridge.AdvanceTo(tick + 27);
+        Require(failing.Entries == 0 && failing.Failures == 1 && failing.Leaves == 1,
+            "an error passes the catch of the saved frame");
+        ManagedTaskBridge.AdvanceTo(tick + 28);
+        Require(failing.Entries == 1 && failing.Resumes == 1, "the script starts again after an error");
+        keepPlaying.Invoke(null, new object[] { false });
+        Require((int)remove.Invoke(null, new object[] { 82UL }) == 1, "the failed object is removed");
 
         // Destroyed while it waits for its next start: nothing is left to interrupt.
         ManagedTaskBridge.AdvanceTo(tick + 35);
@@ -289,6 +310,67 @@ public static class SavedTaskResumeTests
         ManagedTaskBridge.Start(40, () => Require(RestoreObjectStack(39), "the loader commits the running stack"));
         Require(ManagedTaskBridge.AdvanceTo(18) == 3, "a running worker receives only its saved timer");
         Verify(valid, 17);
+    }
+
+    private static void VerifyProxyModes()
+    {
+        var current = typeof(BootTrace).GetField("postLoadProxyScope", Statics);
+        var remove = typeof(BootTrace).GetMethod("RemoveSavedObjectProxy", Statics);
+        var workers = (IDictionary)scope.GetType().GetField("Workers", Instance).GetValue(scope);
+        long tick = ManagedTaskBridge.Now();
+        Sims3.SimIFace.Simulator.Wait = ManagedTaskBridge.Sleep;
+        current.SetValue(null, scope);
+
+        // A Task proxy starts again on the next pass, also at the same tick.
+        var task = Restore(83, 1, false, "RestoreObjectStack", 4);
+        ManagedTaskBridge.AdvanceTo(++tick);
+        Require(task.Resumes == 1 && task.Entries == 0, "the saved stack of a Task proxy");
+        ManagedTaskBridge.AdvanceTo(tick);
+        Require(task.Entries == 1, "a Task proxy starts again on the next pass");
+        Require((int)remove.Invoke(null, new object[] { 83UL }) == 1, "remove the Task proxy");
+
+        var created = new ScriptProxy { ObjectId = new ScriptProxy.GuidValue(84), ExecuteType = 3 };
+        proxies.Add(84, created);
+        var start = typeof(ManagedTaskBridge).GetMethod("StartSaved", Statics);
+        workers.Add(84UL, start.Invoke(null, new object[] { 84UL, created }));
+        ManagedTaskBridge.AdvanceTo(tick);
+        Require(created.Entries == 1, "a proxy without a saved stack starts");
+        ManagedTaskBridge.AdvanceTo(tick += 10);
+        Require(created.Resumes == 1 && created.Entries == 1, "its script ends");
+        ManagedTaskBridge.AdvanceTo(++tick);
+        Require(created.Entries == 2, "and starts again");
+        Require((int)remove.Invoke(null, new object[] { 84UL }) == 1, "remove that proxy");
+        current.SetValue(null, null);
+        Sims3.SimIFace.Simulator.Wait = null;
+    }
+
+    // Most objects have no script to run. The original disposes them too, and
+    // a car's Dispose takes the task that drives it.
+    private static void VerifyScriptlessDisposal()
+    {
+        var current = typeof(BootTrace).GetField("postLoadProxyScope", Statics);
+        var remove = typeof(BootTrace).GetMethod("RemoveSavedObjectProxy", Statics);
+        Action<ulong> destroy = id => Require((int)remove.Invoke(null, new object[] { id }) == 1, "remove " + id);
+        long tick = ManagedTaskBridge.Now();
+        Sims3.SimIFace.Simulator.Wait = ManagedTaskBridge.Sleep;
+        current.SetValue(null, scope);
+        var car = new ScriptProxy { ObjectId = new ScriptProxy.GuidValue(85), ExecuteType = 1 };
+        proxies.Add(85, car);
+        var driver = Restore(86, 1, false, "RestoreObjectStack", 3);
+        car.OnDispose = () => destroy(86);
+        int disposedInTask = -1;
+        driver.AfterResume = () =>
+        {
+            destroy(85);
+            disposedInTask = car.Disposals;
+        };
+        ManagedTaskBridge.AdvanceTo(tick + 3);
+        Require(disposedInTask == 0 && car.Disposals == 1, "a scriptless object is disposed after the current permit");
+        Require(driver.Resumes == 1 && driver.Entries == 0 && driver.Disposals == 1,
+            "its task is gone before the next start");
+        Require((int)remove.Invoke(null, new object[] { 85UL }) == 0 && car.Disposals == 1, "disposed once");
+        current.SetValue(null, null);
+        Sims3.SimIFace.Simulator.Wait = null;
     }
 
     // The managed facade drops the I1 result. Exercise that exact boundary

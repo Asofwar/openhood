@@ -356,6 +356,15 @@ namespace OpenHood.Compat
             return dispatches;
         }
 
+        /// <summary>
+        /// Lists the script errors of the session as UTF-8: the first in full, then the totals.
+        /// Empty when no script failed.
+        /// </summary>
+        public static byte[] ScriptFailureReport()
+        {
+            return Encoding.UTF8.GetBytes(ScriptFailures.Report());
+        }
+
         private static void FinishSavedTrace()
         {
             if (UsesTracy())
@@ -1807,16 +1816,15 @@ namespace OpenHood.Compat
         {
             try
             {
-                bool retire;
+                // Objects without a script of their own are disposed as well.
+                // Their Dispose can remove tasks that serve them.
                 lock (scope.Workers)
                 {
-                    retire = scope.Workers.ContainsKey(guid);
-                    if (retire)
-                        scope.RetiringWorkers.Enqueue(new KeyValuePair<ulong, IDisposable>(guid, (IDisposable)proxy));
+                    if (!scope.Workers.ContainsKey(guid))
+                        SavedTaskResume.Discard(guid);
+                    scope.RetiringWorkers.Enqueue(new KeyValuePair<ulong, IDisposable>(guid, (IDisposable)proxy));
                 }
-                if (!retire)
-                    SavedTaskResume.Discard(guid);
-                else if (ManagedTaskBridge.CurrentTask() == 0)
+                if (ManagedTaskBridge.CurrentTask() == 0)
                     RetireDestroyedWorkers();
                 if (scope.Readiness != null)
                     scope.Readiness.Remove(guid);
@@ -1855,12 +1863,15 @@ namespace OpenHood.Compat
                         if (scope.RetiringWorkers.Count == 0)
                             return;
                         removal = scope.RetiringWorkers.Dequeue();
-                        worker = scope.Workers[removal.Key];
+                        scope.Workers.TryGetValue(removal.Key, out worker);
                     }
-                    ManagedTaskBridge.RetireRemoved(removal.Key, worker);
-                    lock (scope.Workers)
-                        scope.Workers.Remove(removal.Key);
-                    removal.Value.Dispose();
+                    if (worker != null)
+                    {
+                        ManagedTaskBridge.RetireRemoved(removal.Key, worker);
+                        lock (scope.Workers)
+                            scope.Workers.Remove(removal.Key);
+                    }
+                    ManagedTaskBridge.RunCleanup(removal.Value, removal.Key, removal.Value.Dispose);
                 }
             }
             finally

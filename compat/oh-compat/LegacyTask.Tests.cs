@@ -66,7 +66,13 @@ internal static class LegacyTaskTests
             Require(Disposals == 0, "stopped after disposal");
             ++Stops;
         }
-        public void Dispose() { ++Disposals; }
+        public Action OnDispose;
+        public void Dispose()
+        {
+            ++Disposals;
+            if (OnDispose != null)
+                OnDispose();
+        }
     }
 
     private static void Require(bool condition, string message)
@@ -128,6 +134,12 @@ internal static class LegacyTaskTests
         tick += 3;
         ManagedTaskBridge.AdvanceTo(tick);
         Require(ended.Calls == 5 && entered == tick, "one start on every tick of a long pass");
+        ManagedTaskBridge.Wake(ended.ObjectId.Value);
+        ManagedTaskBridge.AdvanceTo(tick);
+        ManagedTaskBridge.AdvanceTo(tick);
+        Require(ended.Calls == 5, "an early wake does not bring the next start forward");
+        ManagedTaskBridge.AdvanceTo(++tick);
+        Require(ended.Calls == 6 && entered == tick, "the start after an early wake");
 
         long woke = -1;
         var sleeper = new Actor { ExecuteType = 3 };
@@ -159,6 +171,104 @@ internal static class LegacyTaskTests
         Add(leaving, 0);
         ManagedTaskBridge.AdvanceTo(tick + 12);
         Require(leaving.Calls == 1 && leaving.Disposals == 1, "an object that removes itself and ends");
+
+        // The script delays a call by returning until its time has come.
+        long due = tick + 15;
+        int fired = 0;
+        var delayed = new Actor { ExecuteType = 3 };
+        delayed.Step = () =>
+        {
+            if (ManagedTaskBridge.Now() < due)
+                return;
+            ++fired;
+            Remove(delayed.ObjectId.Value);
+        };
+        Add(delayed, 0);
+        ManagedTaskBridge.AdvanceTo(due - 1);
+        Require(delayed.Calls == 3 && fired == 0, "a polling script starts on every tick");
+        ManagedTaskBridge.AdvanceTo(due + 2);
+        Require(delayed.Calls == 4 && fired == 1 && delayed.Disposals == 1, "its delayed call happens once");
+
+        // Polls would hide the scripts that were lost, so they have their own total.
+        Require((string)Internal("ScriptRestarts", "TakeSummary") == "SCRIPT_RESTART total 1; LegacyTaskTests+Actor returned 1",
+            "a script that had run for a while");
+        Require((string)Internal("ScriptRestarts", "TakePolls") == "SCRIPT_POLL total 12; LegacyTaskTests+Actor 12",
+            "scripts that returned at once");
+        Require(Internal("ScriptRestarts", "TakeSummary") == null && Internal("ScriptRestarts", "TakePolls") == null,
+            "totals are shown once");
+    }
+
+    private static object Internal(string type, string method, params object[] arguments)
+    {
+        return typeof(ManagedTaskBridge).Assembly.GetType("OpenHood.Compat." + type, true)
+            .GetMethod(method, BindingFlags.Static | BindingFlags.NonPublic).Invoke(null, arguments);
+    }
+
+    private static void CheckScriptFailures()
+    {
+        long tick = ManagedTaskBridge.Now();
+        Internal("ManagedTaskBridge", "KeepPlaying", true);
+        Require((string)Internal("ScriptFailures", "Report") == "", "no script has failed yet");
+        var threaded = new Actor { ExecuteType = 3 };
+        threaded.Step = () =>
+        {
+            if (threaded.Calls < 3)
+                throw new ArgumentException("bad\nrequest " + threaded.Calls);
+        };
+        Add(threaded, 0);
+        ManagedTaskBridge.AdvanceTo(tick);
+        Require(threaded.Calls == 1, "a failed script waits for its next turn");
+        ManagedTaskBridge.AdvanceTo(tick + 1);
+        ManagedTaskBridge.AdvanceTo(tick + 2);
+        Require(threaded.Calls == 3, "a failed threaded script starts again");
+
+        var poll = new Actor { ExecuteType = 4 };
+        poll.Step = () =>
+        {
+            if (poll.Calls == 1)
+                throw new FormatException("poll");
+        };
+        Add(poll, 0);
+        ManagedTaskBridge.AdvanceTo(tick + 3);
+        ManagedTaskBridge.AdvanceTo(tick + 3);
+        Require(poll.Calls >= 2, "a failed poll starts again");
+
+        var single = new Actor { ExecuteType = 2, Step = () => { throw new FormatException("once"); } };
+        Add(single, 0);
+        ManagedTaskBridge.AdvanceTo(tick + 5);
+        Require(single.Calls == 1, "a single call does not start again");
+
+        var report = ((string)Internal("ScriptFailures", "Report")).Split('\n');
+        Require(report.Length == 2 && report[0].Contains("LegacyTaskTests+Actor")
+            && report[0].Contains("System.ArgumentException: bad | request 1") && report[0].Contains(" at "),
+            "the first failure leads the report: " + report[0]);
+        Require(report[1] == "SCRIPT_TASK_FAILED total 4; LegacyTaskTests+Actor System.ArgumentException 2"
+            + "; LegacyTaskTests+Actor System.FormatException 2", "count and list: " + report[1]);
+        Require((string)Internal("ScriptFailures", "TakeSummary") == report[1]
+            && Internal("ScriptFailures", "TakeSummary") == null, "a total is shown once");
+
+        // Like the original, an error in the clean-up is noted and the object is gone.
+        var broken = new Actor { ExecuteType = 3, Step = () => { } };
+        broken.OnDispose = () => { throw new FormatException("dispose"); };
+        Add(broken, 0);
+        ManagedTaskBridge.AdvanceTo(tick + 5);
+        Remove(broken.ObjectId.Value);
+        ManagedTaskBridge.AdvanceTo(tick + 5);
+        Require(broken.Disposals == 1 && ((string)Internal("ScriptFailures", "TakeSummary")).Contains(
+            "FormatException 3"), "an error in Dispose does not end the session");
+
+        // The bridge itself failing is no script error, even inside a script.
+        Remove(threaded.ObjectId.Value);
+        Remove(poll.ObjectId.Value);
+        Add(new Actor { ExecuteType = 3,
+            Step = () => ManagedTaskBridge.Start(ManagedTaskBridge.CurrentTask(), () => { }) }, 0);
+        bool stopped = false;
+        try { ManagedTaskBridge.AdvanceTo(tick + 6); }
+        catch (InvalidOperationException error)
+        {
+            stopped = error.Message.Contains("Native task operation failed: register");
+        }
+        Require(stopped, "a failure of the bridge ends the session");
     }
 
     public static int Main()
@@ -291,6 +401,7 @@ internal static class LegacyTaskTests
         Require(timer.Disposals == 1 && retired.Disposals == 1, "a task was disposed twice");
         CheckTickPublication();
         CheckRestarts();
+        CheckScriptFailures();
         Console.WriteLine("Managed task passes, removal and clock publication passed.");
         return 0;
     }

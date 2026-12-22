@@ -163,6 +163,7 @@ namespace OpenHood.Compat
         private static Exception firstClockFailure;
         private static long nextManagedId = 1023;
         private static string firstFailure;
+        private static volatile bool keepPlaying;
         [ThreadStatic] private static ulong restoringBeforeFirstPermit;
 
         internal static bool IsInitialRestore(ulong id)
@@ -576,7 +577,7 @@ namespace OpenHood.Compat
                     return StartWorker(id, () => script.RunFrom(() =>
                     {
                         if (!SavedTaskResume.RunCommitted(proxy))
-                            throw new InvalidOperationException("The saved worker lost its stack: " + id.ToString("X16") + ".");
+                            throw new BridgeFailure("The saved worker lost its stack: " + id.ToString("X16") + ".");
                     }));
                 }
                 catch
@@ -695,6 +696,7 @@ namespace OpenHood.Compat
             if (enteredLiveState == null && BootTrace.HasPreparedSave())
                 throw new InvalidOperationException("The prepared saved world has not reached scene readiness.");
 
+            BootTrace.RetireDestroyedWorkers();
             RetireLegacyTasks(true);
             RequireSuccess(Native.BeginPass(), "begin dispatch pass");
             var timer = Stopwatch.StartNew();
@@ -788,7 +790,7 @@ namespace OpenHood.Compat
             if (result == -1)
                 throw new TaskCancelled();
             if (result < 0)
-                throw new InvalidOperationException("The registered renderer did not complete the saved-lot frame.");
+                throw new BridgeFailure("The registered renderer did not complete the saved-lot frame.");
             callback.DynamicInvoke(id, result == 1, 4, false);
         }
 
@@ -800,10 +802,10 @@ namespace OpenHood.Compat
             if (result == -1)
                 throw new TaskCancelled();
             if (result == -3)
-                throw new NotSupportedException("Unverified detailed-lot state for lot "
+                throw new BridgeFailure("Unverified detailed-lot state for lot "
                     + lotId.ToString("X16") + ", flags " + flags.ToString("X8") + ".");
             if (result < 0)
-                throw new InvalidOperationException("The world cannot evaluate the requested detailed lots.");
+                throw new BridgeFailure("The world cannot evaluate the requested detailed lots.");
             callback.DynamicInvoke(id, result == 1, 4, false);
         }
 
@@ -817,7 +819,7 @@ namespace OpenHood.Compat
             if (result == -1)
                 throw new TaskCancelled();
             if (result != 1)
-                throw new InvalidOperationException("The world cannot evaluate scene readiness.");
+                throw new BridgeFailure("The world cannot evaluate scene readiness.");
             callback.DynamicInvoke(id, true, 4, false);
         }
 
@@ -907,21 +909,26 @@ namespace OpenHood.Compat
                 while (true)
                 {
                     string end = "returned";
+                    long started = Now();
                     InCall = true;
                     try { call(); }
                     catch (Exception error)
                     {
-                        if (Execution < Threaded || error is TaskCancelled || IsRemovalReset(error))
+                        if (error is TaskCancelled || IsRemovalReset(error)
+                            || error.GetBaseException() is BridgeFailure)
                             throw;
-                        ReportFailure(CurrentTask(), error);
+                        ScriptFailures.Record(Owner, CurrentTask(), Now(), error);
+                        if (!keepPlaying)
+                            throw;
                         end = "failed with " + error.GetBaseException().GetType().FullName;
                     }
                     finally { InCall = false; }
+                    bool polled = end == "returned" && Now() == started;
                     if (Execution < Threaded || !WaitForTurn())
                         return;
                     // Standalone Task objects are polls that return every time.
                     if (Execution == Threaded || end != "returned")
-                        ScriptRestarts.Record(Owner, CurrentTask(), Now(), end);
+                        ScriptRestarts.Record(Owner, CurrentTask(), Now(), end, polled);
                     call = Simulate;
                 }
             }
@@ -996,6 +1003,22 @@ namespace OpenHood.Compat
 
         // A task can request its own destruction. Wait until no worker holds a
         // permit, and never hold dispatchSync while the task unwinds or disposes.
+        /// <summary>
+        /// Runs an object's own Stop or Dispose. The original notes an error there and goes on.
+        /// </summary>
+        internal static void RunCleanup(object owner, ulong id, Action call)
+        {
+            try { call(); }
+            catch (Exception error)
+            {
+                if (error.GetBaseException() is BridgeFailure)
+                    throw;
+                ScriptFailures.Record(owner, id, Now(), error);
+                if (!keepPlaying)
+                    throw;
+            }
+        }
+
         private static void RetireLegacyTasks(bool beginPass)
         {
             while (true)
@@ -1017,11 +1040,11 @@ namespace OpenHood.Compat
                 try
                 {
                     if (inCall && !reset)
-                        task.Stop();
+                        RunCleanup(task.Owner, id, task.Stop);
                 }
                 finally
                 {
-                    try { task.Target.Dispose(); }
+                    try { RunCleanup(task.Owner, id, task.Target.Dispose); }
                     finally
                     {
                         lock (dispatchSync)
@@ -1138,7 +1161,22 @@ namespace OpenHood.Compat
         private static void RequireSuccess(int status, string operation)
         {
             if (status != 1)
-                throw new InvalidOperationException("Native task operation failed: " + operation);
+                throw new BridgeFailure("Native task operation failed: " + operation);
+        }
+
+        /// <summary>
+        /// Lets the session go on when an object's script fails, as the original does.
+        /// Startup and offline checks stay strict. A failure of the bridge is always fatal.
+        /// </summary>
+        internal static void KeepPlaying(bool keep)
+        {
+            keepPlaying = keep;
+        }
+
+        // An error of the host, even when it surfaces inside a script.
+        private sealed class BridgeFailure : InvalidOperationException
+        {
+            internal BridgeFailure(string message) : base(message) { }
         }
 
         internal static void CheckFailures()
