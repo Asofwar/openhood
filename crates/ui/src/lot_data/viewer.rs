@@ -54,7 +54,10 @@ const EXTERIOR_PROBE_INTERVAL: Duration = Duration::from_secs(900);
 struct ExteriorProbe {
     target: SceneProbe,
     objects: LotObjects,
+    /// When the last capture began. Without it the capture starts (again).
     requested_at: Option<Instant>,
+    /// Views, light and next face of a capture that takes one face a frame.
+    capture: Option<([CameraView; 6], SceneLight, usize)>,
 }
 
 struct WorldTerrainSelection {
@@ -175,6 +178,9 @@ impl WorldTerrainSelection {
 
 impl ExteriorProbe {
     fn until_capture(&self) -> Duration {
+        if self.capture.is_some() {
+            return Duration::ZERO;
+        }
         self.requested_at.map_or(Duration::ZERO, |requested_at| {
             EXTERIOR_PROBE_INTERVAL.saturating_sub(requested_at.elapsed())
         })
@@ -449,7 +455,8 @@ pub struct OpenLot {
     streets: Option<WorldContextMesh>,
     clear_noon_lighting: bool,
     minspec_shaders: bool,
-    lighting_budget: Duration,
+    /// The lot is on screen, not one beside it.
+    watched: bool,
     profile_bloom: Option<bool>,
     neighborhood_lods: Vec<WorldContextMesh>,
     saved_exterior: Option<WorldContextMesh>,
@@ -459,7 +466,7 @@ pub struct OpenLot {
     build: Option<build_update::Building>,
     finishes_live: Option<finishes_live::Building>,
     wall_geometry: LotDetailStatus,
-    lot_lighting: Option<oh_world::lot_lighting_job::LotLightingJob>,
+    lot_lighting: Option<room_light::RoomLight>,
     /// Solver level of lot level 0 for [`Self::lot_lighting`]: the lot's lowest level.
     lot_lighting_lowest_level: i32,
     /// Signed display level restored when no floor is explicitly opened.
@@ -865,7 +872,7 @@ fn prepare_open_lot(
                 Err(error) => structure_issues
                     .push(format!("Room lighting: NoLight rig unavailable: {error:#}")),
             }
-            lot_lighting = Some(job);
+            lot_lighting = Some(room_light::RoomLight::new(job));
             room_surfaces = rooms.surfaces;
             room_surfaces.wall_classes =
                 installed::wall_classes(&vfs, &lot, parts.lowest_level, &parts.wall_products);
@@ -1489,6 +1496,7 @@ fn prepare_open_lot(
                 target,
                 objects,
                 requested_at: None,
+                capture: None,
             })
         })();
         match result {
@@ -1554,7 +1562,7 @@ fn prepare_open_lot(
         streets,
         clear_noon_lighting: false,
         minspec_shaders,
-        lighting_budget: oh_world::lot_lighting_job::FRAME_BUDGET,
+        watched: true,
         profile_bloom: installed_settings.and_then(TerrainLod::bloom_high_resolution),
         neighborhood_lods,
         saved_exterior,
@@ -2093,6 +2101,7 @@ mod floor_marks;
 mod indicators;
 mod photo;
 mod picking;
+mod room_light;
 mod terrain_update;
 mod weather;
 pub use super::objects::{ClockPose, LiveMedia, MediaCommand, ObjectMaterial, ObjectOverlay};
@@ -2332,17 +2341,20 @@ impl OpenLot {
                 [light, dark]
             });
             job.set_window_daylight(direction.to_array(), camera.sun_color(), sky);
-            if !job.settled() {
-                job.frame(self.lighting_budget);
+            if let Err(error) = job.advance(self.watched) {
+                self.structure_issues
+                    .push(format!("Room lighting: {error:#}"));
+                self.lot_lighting = None;
             }
         }
         Ok(())
     }
 
-    /// Shortens the time that one frame may spend on solving room light. A
-    /// frame solves at least one room.
-    pub fn set_lighting_budget(&mut self, budget: Duration) {
-        self.lighting_budget = budget;
+    /// Tells whether this lot is on screen. The loading of a neighbour gives
+    /// way to it.
+    pub fn set_watched(&mut self, watched: bool) {
+        self.watched = watched;
+        self.assets.set_watched(watched);
     }
 
     /// Reports whether the installed lot's wall chunks were prepared and uploaded.
@@ -3049,6 +3061,9 @@ impl OpenLot {
                 }
             } else {
                 probe.objects.release_probe_resources();
+                if probe.capture.take().is_some() {
+                    probe.requested_at = None;
+                }
             }
             if let Err(error) = probe.target.poll(gpu, preview) {
                 self.structure_issues
@@ -3059,7 +3074,11 @@ impl OpenLot {
             live && exterior && !probe.target.is_pending() && probe.until_capture().is_zero()
         }) {
             let result = (|| -> Result<()> {
-                let views = SceneProbe::views(camera, self.probe_yaw)?;
+                // A change of the scene has cleared the time: start again.
+                let (views, light, face) = match probe.capture.take() {
+                    Some(begun) if probe.requested_at.is_some() => begun,
+                    _ => (SceneProbe::views(camera, self.probe_yaw)?, options.light, 0),
+                };
                 let mut frame = probe
                     .objects
                     .update_probe(&self.assets, &views, &self.object_gpu);
@@ -3068,8 +3087,11 @@ impl OpenLot {
                     .values()
                     .any(|state| matches!(state, ObjectStatus::Loading))
                 {
+                    probe.capture = (face > 0).then_some((views, light, face));
                     return Ok(());
                 }
+                let view = &views[face];
+                probe.objects.keep_visible(&mut frame, view);
                 if let Some(source) = &solver {
                     probe.objects.apply_interior_light(
                         &mut frame,
@@ -3089,7 +3111,7 @@ impl OpenLot {
                 capture_surfaces.extend(exterior_terrain_batches(
                     &self.exterior_terrain,
                     world_terrain_near_chunks.unwrap_or_default(),
-                    |bounds| views.iter().any(|view| view.aabb_visible(bounds)),
+                    |bounds| view.aabb_visible(bounds),
                 ));
                 capture_surfaces.extend(
                     self.distant_terrain
@@ -3097,9 +3119,7 @@ impl OpenLot {
                         .chain(&self.neighborhood_lods)
                         .chain(&self.streets)
                         .filter_map(|mesh| {
-                            mesh.batch_if_visible(|bounds| {
-                                views.iter().any(|view| view.aabb_visible(bounds))
-                            })
+                            mesh.batch_if_visible(|bounds| view.aabb_visible(bounds))
                         }),
                 );
                 if let Some((structures, mesh)) = &self.structures {
@@ -3125,22 +3145,27 @@ impl OpenLot {
                     },
                 ));
                 let prepared = self.object_gpu.prepare(gpu, preview, &frame)?;
-                let submitted =
-                    renderer.capture_probe(
-                        gpu,
-                        preview,
-                        &mut probe.target,
-                        (camera, self.probe_yaw),
-                        &SceneBatches {
-                            surfaces: &capture_surfaces,
-                            objects: Some(prepared.scene_instances_with_individual_draws(
-                                self.individual_object_draws,
-                            )),
-                        },
-                        options.light,
-                    )?;
-                if submitted {
+                let scene = SceneBatches {
+                    surfaces: &capture_surfaces,
+                    objects: Some(
+                        prepared
+                            .scene_instances_with_individual_draws(self.individual_object_draws),
+                    ),
+                };
+                renderer.capture_probe_face(
+                    gpu,
+                    preview,
+                    &mut probe.target,
+                    (&views, self.probe_yaw, face),
+                    &scene,
+                    light,
+                )?;
+                if face == 0 {
                     probe.requested_at = Some(Instant::now());
+                }
+                if face + 1 < views.len() {
+                    probe.capture = Some((views, light, face + 1));
+                } else {
                     probe.objects.release_probe_resources();
                 }
                 Ok(())
@@ -3487,7 +3512,7 @@ mod camera_tests {
             Light, LightShape, LightState, LightingCell, RoomLight, Window, WindowSun,
             GLOBAL_DETAIL,
         };
-        use oh_world::lot_lighting_job::{LevelInput, LotLightingJob, START_POLLS};
+        use oh_world::lot_lighting_job::{LevelInput, LotLightingJob};
 
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
@@ -3562,25 +3587,30 @@ mod camera_tests {
         lot.interior_lightmaps = interior_lightmaps::UploadedLightmaps::new(
             interior_lightmaps::LightmapRooms::new(&rooms),
         );
-        lot.lot_lighting = Some(LotLightingJob::new(
+        lot.lot_lighting = Some(room_light::RoomLight::new(LotLightingJob::new(
             vec![input],
             &BTreeSet::new(),
             0,
             true,
             GLOBAL_DETAIL,
-        ));
-        for frame in 1..=START_POLLS + 4 {
-            let (status, _) = lot.draw(gpu, &preview, &renderer, &target, &camera, &options)?;
-            let first_applied = frame >= START_POLLS + 2;
-            assert_eq!(
-                lot.lot_lighting_readiness() == LotDetailStatus::Complete,
-                first_applied
-            );
-            assert_eq!(lot.interior_lightmaps_ready(), frame == START_POLLS + 4);
-            if !lot.interior_lightmaps_ready() {
+        )));
+        // Every frame shows the light of before or the complete new one.
+        let settle = |lot: &mut OpenLot, camera: &CameraView| {
+            let point = [0.5, 1., 0.5];
+            let old = lot.interior_light_at(1, point);
+            let begin = Instant::now();
+            loop {
+                let (status, _) = lot.draw(gpu, &preview, &renderer, &target, camera, &options)?;
+                if lot.interior_lightmaps_ready() {
+                    return anyhow::Ok(());
+                }
+                assert_eq!(lot.interior_light_at(1, point), old);
                 assert_eq!(status.next_animation_frame, Some(Duration::ZERO));
+                assert!(begin.elapsed() < Duration::from_secs(10));
             }
-        }
+        };
+        settle(&mut lot, &camera)?;
+        assert_eq!(lot.lot_lighting_readiness(), LotDetailStatus::Complete);
         assert_eq!(
             lot.lot_lighting.as_ref().unwrap().applied_detail(0, 3),
             Some(2)
@@ -3618,12 +3648,7 @@ mod camera_tests {
         assert_eq!(lot.interior_object_light_at(2, point, None), None);
         let sky = SkyGradient::new([[0.; 3], [0.; 3], [0.; 3], [1., 0., 0.]], [0., 1., 0.])?;
         let camera = camera.with_sky_gradient(sky);
-        lot.draw(gpu, &preview, &renderer, &target, &camera, &options)?;
-        assert!(!lot.interior_lightmaps_ready());
-        assert_eq!(lot.interior_light_at(1, point), Some(before));
-        assert_eq!(lot.interior_object_light_at(1, point, None), Some(object));
-        lot.draw(gpu, &preview, &renderer, &target, &camera, &options)?;
-        assert!(lot.interior_lightmaps_ready());
+        settle(&mut lot, &camera)?;
         let after = lot.interior_light_at(1, point).unwrap();
         assert!(after[0] > before[0], "{before:?} -> {after:?}");
         assert_ne!(lot.interior_object_light_at(1, point, None), Some(object));

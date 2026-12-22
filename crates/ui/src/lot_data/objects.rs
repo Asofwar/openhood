@@ -245,6 +245,24 @@ enum CullVolume {
 }
 
 impl CullVolume {
+    fn of(placement: &Placement, model: &ObjectModel) -> Self {
+        let atlas = match model.lods.as_slice() {
+            [lod] => lod.vertical_billboard.as_ref(),
+            _ => None,
+        };
+        match atlas {
+            Some(atlas) => Self::Bounds(atlas.culling_bounds(
+                placement.position,
+                placement.yaw,
+                placement.scale,
+            )),
+            None => Self::Sphere(
+                placement.position.to_array(),
+                model.radius * placement.scale,
+            ),
+        }
+    }
+
     fn visible(&self, view: &CameraView) -> bool {
         match *self {
             Self::Sphere(center, radius) => view.sphere_visible(center, radius),
@@ -320,6 +338,10 @@ struct BatchKey {
 }
 
 impl BatchKey {
+    fn images(&self) -> impl Iterator<Item = TextureFrame> + '_ {
+        self.colors.iter().chain(&self.overlays).flatten().copied()
+    }
+
     fn fullbright_part(&self, lod: &ColorLod, index: usize) -> Option<PartFullBright> {
         let part = lod.fullbright_parts.get(index).copied().flatten()?;
         let image = self.colors.get(index).copied().flatten()?;
@@ -1010,6 +1032,19 @@ impl LotObjects {
         frame
     }
 
+    /// Leaves the instances that one face of the probe sees.
+    pub(super) fn keep_visible(&self, frame: &mut ObjectFrame, view: &CameraView) {
+        let models = &frame.models;
+        frame.groups.retain_mut(|group| {
+            let model = &models[&group.key];
+            group.instances.retain(|instance| {
+                let placement = &self.placements[instance.placement_index];
+                CullVolume::of(placement, model).visible(view)
+            });
+            !group.instances.is_empty()
+        });
+    }
+
     fn update_visible(
         &mut self,
         assets: FrameAssets<'_>,
@@ -1087,42 +1122,31 @@ impl LotObjects {
                 ObjectStatus::Hidden
             } else if let Some(model) = model {
                 let distance = eye.distance(placement.position);
-                let atlas = match model.lods.as_slice() {
-                    [lod] => lod.vertical_billboard.as_ref(),
-                    _ => None,
-                };
+                let volume = CullVolume::of(placement, model);
                 let (mut opacity, mut clickable) = (1., true);
-                let volume = match atlas {
-                    Some(atlas) => {
-                        let bounds = atlas.culling_bounds(
-                            placement.position,
-                            placement.yaw,
-                            placement.scale,
-                        );
-                        // Trees out of view fade too, so none appears half-faded.
-                        let by_distance = self.tree_fading.by_distance(
-                            atlas.plant_type,
-                            eye,
-                            placement.position,
-                            atlas.width(placement.yaw + self.world_heading, placement.scale),
-                        );
-                        if let Some((elapsed, by_distance)) = assets.fade.zip(by_distance) {
-                            let current = tree_opacity.remove(&placement.id).unwrap_or(1.);
-                            let step = self.tree_fading.step(current, by_distance, elapsed);
-                            opacity = step.opacity;
-                            clickable = step.clickable;
-                            frame.trees_fading |= step.moving;
-                            if opacity < 1. {
-                                tree_opacity.insert(placement.id, opacity);
-                            }
+                if let [ColorLod {
+                    vertical_billboard: Some(atlas),
+                    ..
+                }] = model.lods.as_slice()
+                {
+                    // Trees out of view fade too, so none appears half-faded.
+                    let by_distance = self.tree_fading.by_distance(
+                        atlas.plant_type,
+                        eye,
+                        placement.position,
+                        atlas.width(placement.yaw + self.world_heading, placement.scale),
+                    );
+                    if let Some((elapsed, by_distance)) = assets.fade.zip(by_distance) {
+                        let current = tree_opacity.remove(&placement.id).unwrap_or(1.);
+                        let step = self.tree_fading.step(current, by_distance, elapsed);
+                        opacity = step.opacity;
+                        clickable = step.clickable;
+                        frame.trees_fading |= step.moving;
+                        if opacity < 1. {
+                            tree_opacity.insert(placement.id, opacity);
                         }
-                        CullVolume::Bounds(bounds)
                     }
-                    None => CullVolume::Sphere(
-                        placement.position.to_array(),
-                        model.radius * placement.scale,
-                    ),
-                };
+                }
                 // A meteor can project into view even from outside the camera volume.
                 // Probe captures have no dynamic shadow map of their own.
                 let meteor = placement.transform.is_meteor_shadow();
@@ -1643,6 +1667,62 @@ mod tests {
                 .len()
                 + 1
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_probe_face_draws_only_the_objects_it_sees() -> Result<()> {
+        use crate::lot_data::demo;
+        let mut lot = demo::courtyard();
+        lot.objects.truncate(2);
+        lot.objects[1].model = lot.objects[0].model;
+        lot.objects[0].position = [5., 0., 1.];
+        lot.objects[1].position = [5., 0., 11.];
+        let mut objects = LotObjects::new(&lot, 32.)?;
+        let mut server = AssetServer::new(Vfs::new(Vec::new())?, 1, 1024)?;
+        server.register(|_, key| {
+            let mut lods = demo::model(key)?.unwrap();
+            for lod in &mut lods {
+                lod.colors.iter_mut().for_each(Vec::clear);
+            }
+            Ok(LoadedAsset::new(ObjectModel { lods, radius: 2. }, 1))
+        })?;
+        // The probe looks from 30 metres above the camera.
+        let camera = CameraView::look_at([5., -29., 6.], [5., -29., 7.], 1., [0.1, 40.])?;
+        let views = oh_render::preview::SceneProbe::views(&camera, 0.)?;
+        let start = Instant::now();
+        let mut seen = Vec::new();
+        loop {
+            let load = || FrameAssets {
+                server: &server,
+                gpu: None,
+                now: Instant::now(),
+                fade: None,
+            };
+            let all = |volume: CullVolume| views.iter().any(|view| volume.visible(view));
+            let (whole, _) = objects.update_visible(load(), Vec3::new(5., 1., 6.), None, None, all);
+            if whole.groups.is_empty() {
+                ensure!(start.elapsed() < Duration::from_secs(5), "never loaded");
+                std::thread::sleep(Duration::from_millis(1));
+                continue;
+            }
+            for view in &views {
+                let (mut frame, _) =
+                    objects.update_visible(load(), Vec3::new(5., 1., 6.), None, None, all);
+                objects.keep_visible(&mut frame, view);
+                assert!(frame.groups.iter().all(|group| !group.instances.is_empty()));
+                seen.push(
+                    frame
+                        .groups
+                        .iter()
+                        .map(|g| g.instances.len())
+                        .sum::<usize>(),
+                );
+            }
+            break;
+        }
+        seen.sort_unstable();
+        assert_eq!(seen, [0, 0, 0, 0, 1, 1]);
         Ok(())
     }
 
