@@ -53,6 +53,8 @@ pub(in crate::saved_native_reader) enum Rest {
     AtWall {
         hung: bool,
     },
+    /// It is held by the floor above, this far under it.
+    UnderCeiling(f32),
     /// It moves, but the height over the ground is not established. The word
     /// names what decides it.
     Unknown(&'static str),
@@ -88,6 +90,8 @@ enum Lift {
     Water(u64),
     /// This much over the ground at the wall.
     Wall(u64, f32),
+    /// This far under the floor above.
+    Ceiling(u64, f32),
 }
 
 /// The tiles that share any of the vertices from `low` to `high`.
@@ -183,6 +187,13 @@ impl Objects {
                     })
                     .map(|over| Lift::Wall(self.lot, over))
                     .ok_or("wall"),
+                Rest::UnderCeiling(below) => {
+                    if has_shell(reader, package, self.lot) {
+                        Err("shell")
+                    } else {
+                        Ok(Lift::Ceiling(self.lot, below))
+                    }
+                }
                 Rest::OnPost => post_top(package, self.lot, object.point)
                     .map(Lift::Over)
                     .ok_or("fence"),
@@ -229,6 +240,9 @@ fn place(
             let height = water_lift(reader, package, lot, pose.position).ok_or("water")?;
             floor(reader)? + height
         }
+        Lift::Ceiling(lot, below) => {
+            ceiling(reader, package, lot, pose.position).ok_or("ceiling")? - below
+        }
         Lift::Wall(lot, height) => wall_ground(reader, package, lot, guid).ok_or("wall")? + height,
     };
     let pose = NativeTransform {
@@ -253,6 +267,37 @@ fn ground(reader: &Reader, package: &Package, [x, _, z]: [f32; 3]) -> Option<f32
         world.floor_height_at(x, z, 0, false)
     })
     .ok()
+}
+
+/// The floor over the ground level.
+fn ceiling(reader: &Reader, package: &Package, lot: u64, at: [f32; 3]) -> Option<f32> {
+    with_world(reader, Some(package), |world| {
+        let lot = world.lot(lot).ok_or(Unsupported)?;
+        let floor = lot.floor(lot.local(at), 1)?;
+        Ok((floor + f64::from(lot.origin[1])) as f32)
+    })
+    .ok()
+}
+
+/// Whether a building shell stands on the lot. Its rooms have ceilings of their
+/// own, which are not established.
+fn has_shell(reader: &Reader, package: &Package, lot: u64) -> bool {
+    const SHELL: u32 = 1 << 26;
+    with_world(reader, Some(package), |world| {
+        for object in reader.world.iter() {
+            let placed = object.location;
+            let placed = placed.and_then(|at| reader.location_fields(object, at));
+            if placed.is_some_and(|placed| placed.lot == lot)
+                && world
+                    .catalog(object.guid)?
+                    .is_some_and(|product| product.object_flags & SHELL != 0)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    })
+    .unwrap_or(true)
 }
 
 /// The ground half a metre behind the object, where the wall stands. An object
@@ -424,7 +469,10 @@ pub(in crate::saved_native_reader) fn rest(
     const POSTS: u32 = 0x80;
     const ON_WATER: u32 = 0x8_0000;
     const WITH_WATER: u32 = 0x1_0000;
-    const UNDER_CEILING: u32 = 0x800_0400;
+    const AT_CEILING: u32 = 0x800_0000;
+    const STOREY_UNDER_CEILING: u32 = 0x400;
+    const CEILING_THICKNESS: f32 = 0.15;
+    const STOREY: f32 = 2.85;
     const AT_WALL: u32 = 0x403F;
     const ON_FENCE: u32 = 0x10;
 
@@ -477,8 +525,10 @@ pub(in crate::saved_native_reader) fn rest(
         Rest::AtWall { hung: on_wall }
     } else if areas.any_placement_surface(ON_FENCE) {
         Rest::OnPost
-    } else if product.object_flags & UNDER_CEILING != 0 {
-        Rest::Unknown("ceiling")
+    } else if product.object_flags & AT_CEILING != 0 {
+        Rest::UnderCeiling(CEILING_THICKNESS)
+    } else if product.object_flags & STOREY_UNDER_CEILING != 0 {
+        Rest::UnderCeiling(CEILING_THICKNESS + STOREY)
     } else {
         Rest::Ground
     }

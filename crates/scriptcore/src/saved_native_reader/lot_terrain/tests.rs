@@ -588,6 +588,48 @@ fn an_object_at_a_wall_takes_the_ground_at_the_wall() -> Result<()> {
     Ok(())
 }
 
+/// The floor above does not move with the ground. An object of the ceiling keeps
+/// to it, and to nothing on a lot with a building shell.
+#[test]
+fn an_object_of_the_ceiling_keeps_to_the_floor_above() -> Result<()> {
+    const FAN: u64 = 46;
+    const PLATE: u64 = 47;
+    const SHELL: u64 = 48;
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let named = |instance, flags| {
+        let (key, data) = product([flags, 0, 0, 0, 0, 0]);
+        (Tgi { instance, ..key }, data)
+    };
+    let products = [named(1, 0x800_0000), named(2, 0x400), named(3, 1 << 26)];
+    let keys = [products[0].0, products[1].0, products[2].0];
+    let base = package_with(false, -1., products.to_vec())?;
+    let _resources = mount_saved_world(Arc::new(base), None, None)?;
+    let made = |guid, key, height| {
+        let mut object = object(guid, [2.5, 2.5], height, 0);
+        object.catalog = Some(key);
+        object
+    };
+    for shell in [false, true] {
+        let mut objects = vec![made(FAN, keys[0], 2.5), made(PLATE, keys[1], 0.5)];
+        if shell {
+            objects.push(made(SHELL, keys[2], 0.));
+        }
+        let reader = mount_with(objects)?;
+        for guid in [FAN, PLATE] {
+            give_area(guid, true);
+        }
+        set_height(ID, 2., 2., if shell { 5.5 } else { 6. });
+        let expected = if shell { [7.5, 5.5] } else { [7.85, 5.] };
+        for (guid, expected) in [FAN, PLATE].into_iter().zip(expected) {
+            assert!((height(guid) - expected).abs() < 0.001, "{guid} {shell}");
+        }
+        assert!(reader.unsupported_calls()?.is_empty());
+    }
+    Ok(())
+}
+
 #[test]
 fn level_furniture_and_sims_refuse_an_edit_of_their_tiles() -> Result<()> {
     const CHAIR: u64 = 30;
