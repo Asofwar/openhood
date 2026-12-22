@@ -409,14 +409,21 @@ pub(crate) fn blueprint_key(key: Tgi) -> Option<Tgi> {
 }
 
 pub(crate) fn stair_owner() -> Option<Tgi> {
+    helper("StairsHelper", "Sims3.Gameplay.Core.Stairs")
+}
+
+/// The object that the engine places for a built part. The original finds it
+/// by the number that the installed name table gives the name; the catalog
+/// name of the product is a text key.
+fn helper(name: &str, class: &str) -> Option<Tgi> {
+    let number = resources::guid_by_name(Some(name));
     objects()?.iter().find_map(|product| {
-        let object = &product.object;
-        if !object.internal_name.eq_ignore_ascii_case("StairsHelper") {
+        if product.key.group != 0 || product.key.instance != number {
             return None;
         }
-        let data = resources::read_installed_resource(object.model_link?).ok()?;
-        let class = objd::parse_objk_script_class(&data).ok()??;
-        (class == "Sims3.Gameplay.Core.Stairs").then_some(product.key)
+        let data = resources::read_installed_resource(product.object.model_link?).ok()?;
+        let script = objd::parse_objk_script_class(&data).ok()??;
+        (script == class).then_some(product.key)
     })
 }
 
