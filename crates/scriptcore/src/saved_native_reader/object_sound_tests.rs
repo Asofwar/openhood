@@ -31,6 +31,12 @@ fn mount() -> Result<SavedNativeReader> {
     let world = NativeObjects::from_saved([object])?;
     let mounted = SavedNativeReader::mount(world, [], vec![], 1, vec![], Default::default(), None)?;
     assert!(begin_initialization(mounted.handle()));
+    // The silent samples last a third of a millisecond. The clock stands
+    // still, so that only `advance_frames` of a test can end them.
+    update(|reader| {
+        reader.sound_epoch = std::time::Instant::now() + std::time::Duration::from_secs(86_400);
+        reader.sound_frame = 0;
+    });
     Ok(mounted)
 }
 
