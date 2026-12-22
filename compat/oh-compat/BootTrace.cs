@@ -731,6 +731,19 @@ namespace OpenHood.Compat
             return method;
         }
 
+        // The original records what a script's handler of a load event throws and loads
+        // on. Any other error means that the handler never ran, and stops the load.
+        private static void NotifySavedWorld(Type world, uint id, params object[] arguments)
+        {
+            string name = id == 5 ? "OnWorldLoadStarted" : id == 7 ? "OnWorldLoadFinished" : "OnFinishedLoadingSaveGame";
+            MethodInfo handler = SavedWorldNotification(world, name, Type.GetTypeArray(arguments));
+            try { WorldEventBridge.Notify(id, () => handler.Invoke(null, arguments), arguments); }
+            catch (TargetInvocationException error)
+            {
+                ManagedTaskBridge.CallbackFailed("world event " + id, 0, error);
+            }
+        }
+
         private static bool TryActivatePreparedSave(SavedProxyScope scope)
         {
             Type world = Assembly.Load("SimIFace").GetType("Sims3.SimIFace.World", true);
@@ -758,13 +771,13 @@ namespace OpenHood.Compat
             if (!scope.Activation.Notify(scope.Readiness, payload, producer,
                 count =>
                 {
-                    WorldEventBridge.Notify(10, () => SavedWorldNotification(world, "OnFinishedLoadingSaveGame", new[] { typeof(uint) }).Invoke(null, new object[] { count }), count);
+                    NotifySavedWorld(world, 10, count);
                     CheckSavedActivationCallbacks(scope);
                     Stage("delivered original World.OnFinishedLoadingSaveGame (" + count + ")");
                 },
                 () =>
                 {
-                    WorldEventBridge.Notify(7, () => SavedWorldNotification(world, "OnWorldLoadFinished", Type.EmptyTypes).Invoke(null, null));
+                    NotifySavedWorld(world, 7);
                     CheckSavedActivationCallbacks(scope);
                     Stage("delivered original World.OnWorldLoadFinished");
                 }))
@@ -899,7 +912,10 @@ namespace OpenHood.Compat
                 Assembly gameplay = Assembly.Load("Sims3GameplaySystems");
                 if (nativeReaderHandle != 0)
                 {
-                    WorldEventBridge.Notify(5, () => Invoke(simInterface, "Sims3.SimIFace.World", "OnWorldLoadStarted"));
+                    NotifySavedWorld(simInterface.GetType("Sims3.SimIFace.World", true), 5);
+                    ManagedTaskBridge.CheckFailures();
+                    ResourceBridge.CheckFailures();
+                    Stage("delivered original World.OnWorldLoadStarted");
                     PrepareSavedLots(simInterface, gameplay, globalGroup, savedLots, savedLotCount);
                     readiness.Block();
                     readiness.ObserveDeferredCatalogChanges(deferredCatalogChanges);
@@ -989,16 +1005,33 @@ namespace OpenHood.Compat
             VerifyRegisteredLot(getLot, ulong.MaxValue, false);
             foreach (var lot in lots)
             {
-                WorldEventBridge.Notify(13, () => lotAdded.Invoke(null, new object[] { lot.Key, lot.Value }), lot.Key, lot.Value);
-                VerifyRegisteredLot(getLot, lot.Key, lot.Value);
+                if (NotifySavedLot(13, lotAdded, lot.Key, lot.Value))
+                    VerifyRegisteredLot(getLot, lot.Key, lot.Value);
             }
             ManagedTaskBridge.CheckFailures();
             ResourceBridge.CheckFailures();
             Stage("registered saved lots through original callbacks (" + count + " lots and world lot)");
         }
 
+        // The original records what a script's handler of a lot event throws and loads
+        // on. An error of this layer still stops the load in CheckFailures.
+        private static bool NotifySavedLot(uint id, MethodInfo handler, params object[] arguments)
+        {
+            try
+            {
+                WorldEventBridge.Notify(id, () => handler.Invoke(null, arguments), arguments);
+                return true;
+            }
+            catch (Exception error)
+            {
+                ManagedTaskBridge.CallbackFailed("lot event " + id, (ulong)arguments[0], error);
+                return false;
+            }
+        }
+
         // Lot.mLotType is not saved. A lot stays residential until this event, which
-        // the original sends for every lot when it reads the lot's description.
+        // the original sends for every lot when it reads the lot's description. The
+        // lot's display levels follow in the same read.
         private static void NotifySavedLotTypes(Assembly simInterface, IntPtr rows, int count)
         {
             const int lotRowSize = sizeof(ulong) + 2 * sizeof(int);
@@ -1007,7 +1040,8 @@ namespace OpenHood.Compat
             MethodInfo getType = world.GetMethod("GetLotType", flags, null, new[] { typeof(ulong) }, null);
             MethodInfo changed = world.GetMethod("OnLotTypeChanged", flags, null,
                 new[] { typeof(ulong), typeof(int) }, null);
-            if (getType == null || changed == null)
+            MethodInfo levels = world.GetMethod("OnLotLevelInfoChange", flags, null, new[] { typeof(ulong) }, null);
+            if (getType == null || changed == null || levels == null)
                 throw new InvalidOperationException("The saved lot type contract is unavailable.");
 
             var totals = new SortedDictionary<int, int>();
@@ -1015,7 +1049,8 @@ namespace OpenHood.Compat
             {
                 ulong lot = unchecked((ulong)Marshal.ReadInt64(rows, index * lotRowSize));
                 int type = Convert.ToInt32(getType.Invoke(null, new object[] { lot }));
-                WorldEventBridge.Notify(16, () => changed.Invoke(null, new object[] { lot, type }), lot, type);
+                NotifySavedLot(16, changed, lot, type);
+                NotifySavedLot(68, levels, lot);
                 int total;
                 totals.TryGetValue(type, out total);
                 totals[type] = total + 1;
