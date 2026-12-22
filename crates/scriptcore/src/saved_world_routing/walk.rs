@@ -362,6 +362,8 @@ pub(crate) mod tests {
             base_outlines: Default::default(),
             blockers: super::super::WorldBlockers::new([0., 0., 16., 16.]).unwrap(),
             world_shapes: Default::default(),
+            #[cfg(native_stubs)]
+            portal_fills: Default::default(),
         }
     }
 

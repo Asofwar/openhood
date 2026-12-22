@@ -44,6 +44,8 @@ pub struct Object {
     pub product_set: u32,
     pub visible_in_world_builder: bool,
     pub levels: u32,
+    /// Width of the opening of a door or gate, in tiles.
+    pub passage_width: u32,
     pub build: Option<build::BuildFields>,
     pub finish: Option<FinishProduct>,
     pub show_in_catalog: bool,
@@ -209,7 +211,16 @@ pub struct Routing {
     pub secondary_flags: u32,
     pub wall_placement: u32,
     pub movement_flags: u32,
+    /// Width of the opening of a door or gate, in tiles.
+    pub passage_width: u32,
     pub build_categories: u32,
+}
+
+impl Routing {
+    /// A rug: who walks on its tile sounds as if walking on the object.
+    pub fn covers_floor(&self) -> bool {
+        self.build_categories & (1 << 12) != 0 || self.secondary_flags & (1 << 6) != 0
+    }
 }
 
 impl Object {
@@ -220,6 +231,7 @@ impl Object {
             secondary_flags: self.secondary_flags,
             wall_placement: self.wall_placement,
             movement_flags: self.movement_flags,
+            passage_width: self.passage_width,
             build_categories: self.build_categories,
         }
     }
@@ -617,6 +629,8 @@ fn catalog_parts(data: &[u8], decode_presets: bool) -> Result<(Object, u32, Read
         u32::from_le_bytes(std::array::from_fn(|i| placement[placement.len() - 16 + i]));
     let movement_flags =
         u32::from_le_bytes(std::array::from_fn(|i| placement[placement.len() - 12 + i]));
+    let passage_width =
+        u32::from_le_bytes(std::array::from_fn(|i| placement[placement.len() - 8 + i]));
     let levels = u32::from_le_bytes(std::array::from_fn(|i| placement[placement.len() - 4 + i]));
     let cutouts = usize::from(body.byte()?);
     let wall_cutouts = body
@@ -665,6 +679,7 @@ fn catalog_parts(data: &[u8], decode_presets: bool) -> Result<(Object, u32, Read
         .filter(|first| plants.all(|key| key == *first));
     let object = Object {
         levels,
+        passage_width,
         second_subcategories,
         object_flags,
         secondary_flags,

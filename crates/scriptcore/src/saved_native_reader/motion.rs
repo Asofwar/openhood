@@ -89,7 +89,7 @@ pub(super) fn reindex_moved(
 /// where it is, unless the vehicle has `joined` another manager.
 #[cfg(native_stubs)]
 fn pose_changed(reader: &mut Reader, guid: u64, before: Option<NativeWorldPose>, joined: bool) {
-    reader.query_revision = reader.query_revision.wrapping_add(1);
+    reader.touch(guid);
     let left = !joined && is_loose_vehicle(reader, guid);
     if builds_shape(reader, guid) {
         if !left {
@@ -425,8 +425,8 @@ pub(super) fn place_shapes(reader: &mut Reader, guid: u64, anywhere: bool) {
     if exterior.is_none() && !routing.has_lot_shape(guid) {
         if waited {
             routing.forget_shapeless(guid);
-            // Building a lot shape for it is not supported, so the object
-            // is no obstacle there. A world footprint ended on the carrier.
+            // Building a lot shape for a Sim is not supported, so it is no
+            // obstacle there. A world footprint ended on the carrier.
             if footprint.is_some_and(|state| state.routing_areas(false).next().is_some()) {
                 let before = reader.shape_poses.get(&guid).map(|p| p.registered);
                 trace_carry_refused(guid, "no_shape", before, after, lot, level);
@@ -486,6 +486,7 @@ pub(super) fn place_shapes(reader: &mut Reader, guid: u64, anywhere: bool) {
                 shape_pose: Some(&mut *poses),
                 created: reader.dynamic.contains_key(&guid),
                 revision: &mut reader.query_revision,
+                changes: &mut reader.query_changes,
                 exterior: None,
                 copies: &[],
             };
@@ -635,24 +636,25 @@ pub(super) fn standing_place(reader: &Reader, guid: u64) -> (Option<u64>, Option
     }
 }
 
-/// A created object with a footprint has no saved shape to carry. A Sim's
+/// An object with a footprint but no saved shape has none to carry, so its
+/// shape is built from the footprint. It was created in play, or it was saved
+/// with every routing area off, on a carrier, or outside every lot. A Sim's
 /// and a footprint in the world are registered elsewhere.
 #[cfg(native_stubs)]
 pub(super) fn builds_shape(reader: &Reader, guid: u64) -> bool {
     let world = &reader.world;
-    reader.dynamic.contains_key(&guid)
-        && reader.footprints.contains_key(&guid)
+    reader.footprints.contains_key(&guid)
         && world
             .handle_for_guid(guid)
             .and_then(|handle| world.get(handle))
             .is_some_and(|object| !object.spatial.sim)
-        && reader
-            .routing
-            .as_ref()
-            .is_some_and(|routing| routing.blockers.exterior_info(guid).is_none())
+        && reader.routing.as_ref().is_some_and(|routing| {
+            routing.blockers.exterior_info(guid).is_none()
+                && (reader.dynamic.contains_key(&guid) || !routing.has_saved_shape(guid))
+        })
 }
 
-/// Builds the shape of a created object where it stands now, or takes it out
+/// Builds the shape of such an object where it stands now, or takes it out
 /// where the original registers none: without a manager, on a Sim or a
 /// vehicle, outside every lot, and without an enabled routing area.
 #[cfg(native_stubs)]
@@ -670,14 +672,20 @@ pub(super) fn place_created(reader: &mut Reader, guid: u64) {
             return;
         }
     }
+    footprints::load_saved(reader, guid);
     footprints::load_created(reader, guid);
     let after = reader.world.world_pose(guid);
     let (lot, level) = standing_place(reader, guid);
     // The original registers a footprint without a level on level 0.
     let level = level.map(|level| if level == i32::MAX { 0 } else { level });
     let held = super::manager_of_object(reader, guid).is_some_and(|manager| manager != 0);
-    let shown = matches!(reader.footprints.get(&guid),
-        Some(ObjectFootprint::Loaded(state)) if state.registered);
+    let shown = match reader.footprints.get(&guid) {
+        Some(ObjectFootprint::Loaded(state)) => state.registered,
+        // Its areas could not be read. That matters only when one is on, and
+        // then `first_shapes` refuses.
+        Some(ObjectFootprint::Saved(state)) => state.registered && state.routes(),
+        _ => false,
+    };
     let absent = !held || !shown || lot == Some(0) || footprints::on_carrier(reader, guid);
     let first = match (after, lot, level) {
         _ if absent => Ok(None),

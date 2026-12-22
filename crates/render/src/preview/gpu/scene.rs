@@ -30,7 +30,8 @@ mod sky;
 mod timing;
 pub use probe::SceneProbe;
 use resources::{
-    LightParameters, MaterialPipelines, Resources, TerrainBloomPipelines, TerrainShadowView,
+    set_opacity, LightParameters, MaterialPipelines, Resources, TerrainBloomPipelines,
+    TerrainShadowView,
 };
 use timing::{FrameQueries, TimestampReadback};
 pub use timing::{PendingSceneTiming, SceneTimes};
@@ -53,11 +54,22 @@ pub struct SceneInstances<'a> {
 }
 
 impl SceneInstances<'_> {
+    /// Whether a batch is mixed with the scene behind it. Without atlas frames
+    /// for the billboards a fading batch stays solid.
+    fn blends(&self, batch: &InstanceBatch<'_>) -> bool {
+        self.buffer.supports_billboards() && batch.opacity > 0. && batch.opacity < 1.
+    }
+
+    /// Whether a pass draws a batch solid. Shadow maps keep even a hidden one.
+    fn solid(opacity: f32, blends: bool, depth_only: bool) -> bool {
+        depth_only || (opacity > 0. && !blends)
+    }
+
     /// Counts regular indexed object draws in the main color pass.
     pub fn draw_calls(&self) -> usize {
         self.batches
             .iter()
-            .filter(|batch| batch.mesh.sea_surface.is_none())
+            .filter(|batch| batch.opacity > 0. && batch.mesh.sea_surface.is_none())
             .map(|batch| {
                 let parts = (0..batch.mesh.draws.len())
                     .filter(|&part| batch.mesh.has_solid_part(part))
@@ -657,6 +669,12 @@ impl SceneRenderer {
                     surface.draw(&mut pass, batch.mesh, batch.parts);
                 }
             }
+            self.draw_faded(
+                preview,
+                &mut pass,
+                scene,
+                (lighting.as_ref(), bloom.is_some()),
+            );
             if let Some(objects) = &scene.objects {
                 preview.draw_particle_jets(
                     (device, queue),
@@ -719,6 +737,44 @@ impl SceneRenderer {
         });
         queue.submit([encoder.finish()]);
         Ok(timing)
+    }
+
+    /// Blends everything that fades near the camera over the solid scene.
+    fn draw_faded(
+        &self,
+        preview: &PreviewRenderer,
+        pass: &mut RenderPass<'_>,
+        scene: &SceneBatches<'_>,
+        (lighting, bloom): (&BindGroup, bool),
+    ) {
+        let Some(objects) = &scene.objects else {
+            return;
+        };
+        let mut faded = objects
+            .batches
+            .iter()
+            .filter(|batch| objects.blends(batch))
+            .peekable();
+        if faded.peek().is_none() {
+            return;
+        }
+        pass.set_bind_group(0, &preview.view, &[]);
+        pass.set_bind_group(2, lighting, &[]);
+        pass.set_vertex_buffer(1, objects.buffer.buffer.slice(..));
+        objects
+            .buffer
+            .bind_billboards(pass, &self.resources.faded_billboards);
+        for batch in faded {
+            set_opacity(pass, batch.opacity);
+            preview.draw_solid(
+                pass,
+                batch.mesh,
+                None,
+                InstanceDraw::Batched(batch.instances.clone()),
+                bloom,
+                None,
+            );
+        }
     }
 
     fn lock_terrain_shadow(&self) -> Result<MutexGuard<'_, ()>> {
@@ -984,7 +1040,12 @@ fn draw_batches_with_casters(
         } else {
             None
         };
+        let depth_only =
+            matches!(batch_pass, BatchPass::Material(pipelines, _, _) if pipelines.depth_only);
         for batch in objects.batches {
+            if !SceneInstances::solid(batch.opacity, objects.blends(batch), depth_only) {
+                continue;
+            }
             let instances = if objects.individual_draws {
                 InstanceDraw::Individual(batch.instances.clone())
             } else {
@@ -1006,6 +1067,24 @@ fn draw_batches_with_casters(
                 continue;
             }
             draw(pass, batch.mesh, None, instances, regular);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SceneInstances;
+
+    #[test]
+    fn a_hidden_batch_keeps_only_its_shadow() {
+        for (opacity, blends, color) in [
+            (0., false, false),
+            (0.5, true, false),
+            (0.5, false, true),
+            (1., false, true),
+        ] {
+            assert_eq!(SceneInstances::solid(opacity, blends, false), color);
+            assert!(SceneInstances::solid(opacity, blends, true));
         }
     }
 }

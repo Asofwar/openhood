@@ -3,6 +3,7 @@
 use super::*;
 use crate::route_search::planner::{
     job::{GoalRecord, JobWorld, PlanCall, PlanOutput, PlanParams, PlanPoint, StartRecord},
+    portal_search::NodePoint,
     quadtree::CellWorld,
 };
 
@@ -185,4 +186,78 @@ pub(crate) fn blocker_answers() -> ([usize; 10], usize) {
     })
     .expect("search world");
     (codes, stopped)
+}
+
+/// Reconcile every engine-made helper of the save as its script does on
+/// startup. Counts the helpers with passages by kind: left as saved,
+/// changed and refused.
+pub(crate) fn reconcile_helpers() -> std::collections::BTreeMap<String, [usize; 3]> {
+    let mut readers = super::super::READERS.lock().expect("reader lock");
+    let reader = readers.active.as_mut().expect("mounted reader");
+    let objects = reader.world.iter();
+    let helpers: Vec<_> = objects
+        .filter_map(|o| Some((o.group, o.guid, slot_portals::Kind::of_helper(o.catalog)?)))
+        .collect();
+    let mut counts = std::collections::BTreeMap::new();
+    for (lot, owner, kind) in helpers {
+        let passages = |reader: &Reader| -> Vec<_> {
+            let routing = reader.routing.as_ref().expect("routing");
+            routing.portals_for_owner(lot, owner).copied().collect()
+        };
+        let saved = passages(reader);
+        if saved.is_empty() {
+            continue;
+        }
+        let place = match slot_portals::reconcile(reader, owner, 0) {
+            Ok(false) => 0,
+            Ok(true) => 1,
+            Err(_) => 2,
+        };
+        if place != 0 {
+            println!(
+                "{kind:?} {owner:016X} on {lot:016X}: {} passages, now {}",
+                saved.len(),
+                passages(reader).len()
+            );
+        }
+        counts.entry(format!("{kind:?}")).or_insert([0; 3])[place] += 1;
+    }
+    counts
+}
+
+/// Every end of a stair passage with its lot, its owner and the class of the
+/// grid cell it lies in, in the order of the lot tables.
+pub(crate) fn stair_ends() -> Vec<([u64; 2], NodePoint, Option<i8>)> {
+    let readers = super::super::READERS.lock().expect("reader lock");
+    let reader = readers.active.as_ref().expect("mounted reader");
+    let routing = reader.routing.as_ref().expect("routing");
+    let params = PlanParams {
+        path_type: 0x2110,
+        pedestrian: true,
+        ..PlanParams::default()
+    };
+    let mut ends = Vec::new();
+    super::obstruction::query_world(reader, RouteFilter::default(), |world| {
+        for lot in &routing.lots {
+            let Some(map) = world.lot_portals(lot.id(), None) else {
+                continue;
+            };
+            let cache = map.plan_cache(&params);
+            for portal in &map.lot.connectivity.portal_list {
+                let owner = reader.world.handle_for_guid(portal.owner);
+                let catalog = owner.and_then(|handle| reader.world.get(handle)?.catalog);
+                if slot_portals::Kind::of_helper(catalog) != Some(slot_portals::Kind::Stairs) {
+                    continue;
+                }
+                for end in portal.ends {
+                    let geometry = map.lot.geometry.as_ref().ok_or(Unsupported)?;
+                    let class = geometry.cell(end, &cache)?.map(|cell| cell.class);
+                    ends.push(([lot.id(), portal.owner], end, class));
+                }
+            }
+        }
+        Ok(())
+    })
+    .expect("search world");
+    ends
 }

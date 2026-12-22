@@ -72,7 +72,16 @@ impl PreparedObjectDraw<'_> {
 #[derive(Default)]
 struct DrawPlan {
     batches: BTreeMap<BatchKey, Range<u32>>,
+    /// Each fading tree has a batch of its own.
+    fading: Vec<FadingTree>,
     stats: ObjectDrawStats,
+}
+
+struct FadingTree {
+    key: BatchKey,
+    instance: u32,
+    opacity: f32,
+    distance: f32,
 }
 
 struct CachePlan<'a> {
@@ -157,21 +166,30 @@ impl<'a> CachePlan<'a> {
                     .or_insert_with(|| frame.planned_image(image));
             }
             let start = transforms.len() as u32;
-            if let Some(indices) = placements.as_deref_mut() {
-                indices.extend(
-                    group.instances[..count]
-                        .iter()
-                        .map(|instance| instance.placement_index),
-                );
+            let (opaque, fading): (Vec<_>, Vec<_>) = group.instances[..count]
+                .iter()
+                .partition(|instance| instance.opacity >= 1.);
+            for instance in opaque.iter().chain(&fading) {
+                if let Some(indices) = placements.as_deref_mut() {
+                    indices.push(if instance.clickable {
+                        instance.placement_index
+                    } else {
+                        super::UNCLICKABLE
+                    });
+                }
+                transforms.push(instance.transform);
             }
-            transforms.extend(
-                group
-                    .instances
-                    .iter()
-                    .take(count)
-                    .map(|instance| instance.transform),
-            );
-            plan.batches.insert(key, start..transforms.len() as u32);
+            let end = start + opaque.len() as u32;
+            plan.fading
+                .extend((end..).zip(&fading).map(|(instance, tree)| FadingTree {
+                    key: key.clone(),
+                    instance,
+                    opacity: tree.opacity,
+                    distance: tree.distance,
+                }));
+            if !opaque.is_empty() {
+                plan.batches.insert(key, start..end);
+            }
             plan.stats.omitted_by_budget += group.instances.len() - count;
         }
         plan
@@ -543,12 +561,24 @@ impl LotObjectGpu {
         plan: DrawPlan,
         transforms: &'a [Instance],
     ) -> PreparedObjectDraw<'a> {
-        let DrawPlan { batches, mut stats } = plan;
+        let DrawPlan {
+            batches,
+            mut fading,
+            mut stats,
+        } = plan;
+        // Blended trees go from far to near.
+        fading.sort_by(|a, b| b.distance.total_cmp(&a.distance));
+        let fading = fading
+            .into_iter()
+            .map(|tree| (tree.key, tree.instance..tree.instance + 1, tree.opacity));
         let batches: Vec<_> = batches
             .into_iter()
-            .map(|(key, instances)| InstanceBatch {
+            .map(|(key, instances)| (key, instances, 1.))
+            .chain(fading)
+            .map(|(key, instances, opacity)| InstanceBatch {
                 mesh: &self.meshes[&key].0,
                 instances,
+                opacity,
             })
             .collect();
         stats.instances = transforms.len();
@@ -592,7 +622,7 @@ mod tests {
     use crate::{
         lot_data::{
             demo,
-            objects::{LotObjects, ObjectGroup, ObjectModel},
+            objects::{media::FrameModel, LotObjects, ObjectGroup, ObjectInstance, ObjectModel},
         },
         viewer_data::{PartFullBright, TextureOptions},
     };
@@ -812,6 +842,67 @@ mod tests {
 
         model.lods[0].fullbright_parts[0] = None;
         assert!(replacement.fullbright_part(&model.lods[0], 0).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_fading_tree_has_its_own_batch_and_can_let_clicks_through() -> Result<()> {
+        let mesh = demo::courtyard().objects[0].model.0;
+        let model = ObjectModel {
+            lods: demo::model(mesh)?.expect("demo model"),
+            radius: 0.,
+        };
+        let instance = |placement_index, opacity, clickable| ObjectInstance {
+            id: 0,
+            model: mesh,
+            transform: Instance::new([placement_index as f32, 0., 0.], 1., 0.),
+            placement_index,
+            opacity,
+            clickable,
+            distance: 0.,
+        };
+        let frame = ObjectFrame {
+            groups: vec![ObjectGroup {
+                clock: None,
+                meteor: false,
+                key: mesh,
+                lod: 0,
+                instances: vec![
+                    instance(5, 0., false),
+                    instance(6, 1., true),
+                    instance(7, 0.9, true),
+                    instance(8, 0.4, false),
+                ],
+                lod_index: 0,
+                distance: 0.,
+                surface: Default::default(),
+                overlays: Vec::new(),
+                colors: Vec::new(),
+            }],
+            models: BTreeMap::from([(mesh, FrameModel::Resident(Arc::new(model)))]),
+            ..Default::default()
+        };
+        let mut cache = CachePlan {
+            meshes: BTreeMap::new(),
+            images: BTreeMap::new(),
+            bytes: 0,
+        };
+        let (mut transforms, mut placements) = (Vec::new(), Vec::new());
+        let plan = cache.draw(
+            &frame,
+            (8, u64::MAX),
+            &mut transforms,
+            Some(&mut placements),
+        );
+        let skip = crate::lot_data::objects::UNCLICKABLE;
+        assert_eq!(placements, [6, skip, 7, skip]);
+        assert_eq!(plan.batches.into_values().next(), Some(0..1));
+        let fading: Vec<_> = plan
+            .fading
+            .iter()
+            .map(|tree| (tree.instance, tree.opacity))
+            .collect();
+        assert_eq!(fading, [(1, 0.), (2, 0.9), (3, 0.4)]);
         Ok(())
     }
 

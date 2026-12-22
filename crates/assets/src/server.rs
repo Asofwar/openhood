@@ -173,6 +173,7 @@ impl AssetServer {
     ///
     /// Idle entries can be evicted. A decode that cannot fit alongside pinned
     /// entries reports failure. Worker scratch allocations are outside this limit.
+    /// These servers load scenery while the game runs, so all workers but one yield to it.
     pub fn with_resident_limit(vfs: Vfs, workers: usize, budget_bytes: usize) -> Result<Self> {
         Self::open(vfs, workers, budget_bytes, true)
     }
@@ -198,7 +199,12 @@ impl AssetServer {
             let shared = server.shared.clone();
             thread::Builder::new()
                 .name(format!("asset-{index}"))
-                .spawn(move || shared.run())?;
+                .spawn(move || {
+                    if shared.strict && index > 0 {
+                        crate::background::yield_to_foreground();
+                    }
+                    shared.run();
+                })?;
         }
         Ok(server)
     }

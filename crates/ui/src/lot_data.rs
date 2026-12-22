@@ -174,7 +174,10 @@ fn prepare_lot_textures(
     };
     std::thread::scope(|scope| {
         for _ in 1..threads.min(keys.len()) {
-            scope.spawn(work);
+            scope.spawn(|| {
+                oh_assets::background::yield_to_foreground();
+                work();
+            });
         }
         work();
     });
