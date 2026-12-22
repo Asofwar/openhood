@@ -4016,9 +4016,13 @@ pub(crate) fn process_sound_completions() {
                 let lot = manager_for_position(global, lots, routing, 0, position)?;
                 Some(if lot == global { 0 } else { lot })
             };
+            let clocks = swarm::FrameSeconds {
+                game: crate::game_time::take_particle_seconds().unwrap_or(seconds),
+                real: seconds,
+            };
             reader
                 .particle_scene
-                .advance(seconds, &reader.world, &mut reader.sounds, &lot_at);
+                .advance(clocks, &reader.world, &mut reader.sounds, &lot_at);
             finished_effects = reader.particle_scene.take_finished();
             ambience::update(reader, seconds);
             reader.scene_clock = now;

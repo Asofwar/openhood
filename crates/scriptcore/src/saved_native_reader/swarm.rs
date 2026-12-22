@@ -310,6 +310,23 @@ impl Instance {
     }
 }
 
+/// What passed since the last frame on the two clocks a visual can follow.
+#[derive(Clone, Copy)]
+pub(super) struct FrameSeconds {
+    /// Follows the game speed and stands still on pause.
+    pub(super) game: f32,
+    pub(super) real: f32,
+}
+
+impl From<f32> for FrameSeconds {
+    fn from(seconds: f32) -> Self {
+        Self {
+            game: seconds,
+            real: seconds,
+        }
+    }
+}
+
 type Sources = HashMap<String, Result<Option<Arc<LoadedParticleEffect>>, String>>;
 
 #[derive(Default)]
@@ -549,12 +566,13 @@ impl Scene {
 
     pub(super) fn advance(
         &mut self,
-        seconds: f32,
+        seconds: impl Into<FrameSeconds>,
         world: &NativeObjects,
         mixer: &mut oh_audio::ObjectSounds,
         lot_at: &dyn Fn([f32; 3]) -> Option<u64>,
     ) {
         let Some(eye) = self.view else { return };
+        let seconds = seconds.into();
         let mut host = SceneHost {
             sources: &mut self.sources,
             buildings: &mut self.buildings,
@@ -574,6 +592,11 @@ impl Scene {
                     .map(|p| p.transform_affine(graph::IDENTITY))
             });
             if let Some(pose) = pose {
+                let seconds = if instance.runtime.follows_real_time() {
+                    seconds.real
+                } else {
+                    seconds.game
+                };
                 let error = instance
                     .runtime
                     .advance(seconds, pose, eye, &mut random, mixer, &mut host)
@@ -1128,12 +1151,16 @@ mod tests {
 
         /// Runs the scene in steps of a tenth and returns the reported ends.
         fn run(&self, steps: usize) -> Vec<u64> {
+            self.run_at(steps, 0.1.into())
+        }
+
+        fn run_at(&self, steps: usize, seconds: FrameSeconds) -> Vec<u64> {
             let mut readers = READERS.lock().unwrap();
             let reader = readers.active.as_mut().unwrap();
             for _ in 0..steps {
                 reader
                     .particle_scene
-                    .advance(0.1, &reader.world, &mut reader.sounds, &|_| Some(0));
+                    .advance(seconds, &reader.world, &mut reader.sounds, &|_| Some(0));
                 reader.sounds.render(&mut [[0.; 2]; 4800]);
             }
             reader.particle_scene.take_finished()
@@ -1213,6 +1240,22 @@ mod tests {
             burst.run(5);
             ensure!(super::super::destroy_dynamic(burst.guid) == Some(false));
             assert_eq!(burst.run(45), vec![burst.guid; expected]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_paused_game_holds_every_effect_but_those_on_the_real_clock() -> Result<()> {
+        const PAUSED: FrameSeconds = FrameSeconds {
+            game: 0.,
+            real: 0.1,
+        };
+        for (flags, ends) in [(0, false), (1 << 14, true), (3 << 13, false)] {
+            let burst = Burst::new(flags)?;
+            burst.send(NOTIFY);
+            burst.run(5);
+            assert_eq!(!burst.run_at(45, PAUSED).is_empty(), ends, "{flags:#X}");
+            assert_eq!(burst.run(45).is_empty(), ends, "{flags:#X}");
         }
         Ok(())
     }

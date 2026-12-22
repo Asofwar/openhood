@@ -17,6 +17,8 @@ struct LiveClock {
     frame_seconds: f32,
     effect_seconds: f32,
     shader_seconds: f32,
+    // Scaled time that the particle scene has not consumed yet.
+    particle_seconds: f32,
     // None while a callback can reenter the bridge, or after a failed delivery.
     routed_through: Option<u64>,
 }
@@ -50,6 +52,7 @@ impl GameTime {
             frame_seconds: 0.0,
             effect_seconds: 0.,
             shader_seconds: 0.,
+            particle_seconds: 0.,
             routed_through: Some(horizon),
         });
         true
@@ -75,6 +78,7 @@ impl GameTime {
             // The frame shader clock uses the continuous scaled interval.
             // The scheduler quantizes and limits its own backlog separately.
             live.effect_seconds += interval;
+            live.particle_seconds += interval;
             live.shader_seconds = (live.shader_seconds + interval) % 50_000.;
             live.pending_seconds += interval;
             let due = (live.pending_seconds * TICK_SECONDS.recip()) as u32;
@@ -89,6 +93,11 @@ impl GameTime {
                 .min(i64::MAX as u64);
         }
         Some(live.horizon)
+    }
+
+    fn take_particle_seconds(&mut self) -> Option<f32> {
+        let live = self.live.as_mut()?;
+        Some(std::mem::take(&mut live.particle_seconds))
     }
 }
 
@@ -194,6 +203,12 @@ pub(crate) fn paused() -> i8 {
     i8::from(state().paused)
 }
 
+/// Scaled time since the last call, or `None` before the live clock starts.
+#[cfg(native_stubs)]
+pub(crate) fn take_particle_seconds() -> Option<f32> {
+    state().take_particle_seconds()
+}
+
 #[cfg(native_stubs)]
 pub(crate) fn effect_seconds() -> f32 {
     state().live.as_ref().map_or(0., |time| time.effect_seconds)
@@ -258,6 +273,21 @@ mod tests {
         time.next_frame(start + Duration::from_millis(5125));
         assert_eq!(time.live.as_ref().unwrap().shader_seconds, 0.125);
         assert_eq!(time.live.as_ref().unwrap().effect_seconds, 50_000.125);
+    }
+
+    #[test]
+    fn particle_time_stops_on_pause_follows_the_speed_and_is_taken_once() {
+        let mut time = GameTime::new();
+        let start = Instant::now();
+        assert_eq!(time.take_particle_seconds(), None, "no live clock yet");
+        assert!(time.start(0, start));
+        time.scale = 4.;
+        time.next_frame(start + Duration::from_millis(125));
+        assert_eq!(time.take_particle_seconds(), Some(0.5));
+        assert_eq!(time.take_particle_seconds(), Some(0.));
+        time.paused = true;
+        time.next_frame(start + Duration::from_millis(250));
+        assert_eq!(time.take_particle_seconds(), Some(0.));
     }
 
     #[test]

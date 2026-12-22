@@ -750,6 +750,11 @@ impl Graph {
         self.finished = !self.scopes[0].running;
     }
 
+    /// Which clock moves the visual. Its nested visuals share it.
+    pub(super) fn follows_real_time(&self) -> bool {
+        self.source.effect.flags & (GAME_TIME | REAL_TIME) == REAL_TIME
+    }
+
     /// Whether the visual ended by itself since the last call. A soft stop only
     /// lets it end; a hard one ends it silently, as in TS3W.
     pub(super) fn take_finished(&mut self) -> bool {
@@ -861,6 +866,9 @@ const PLACEMENT_OPTIONAL: u32 = 1;
 const PERSISTENT: u32 = 1 << 5;
 /// Visual flag: every stop is a hard one.
 const ALWAYS_HARD_STOP: u32 = 1 << 6;
+/// Visual flags: the clock of the visual. Without either it follows the game.
+const GAME_TIME: u32 = 1 << 13;
+const REAL_TIME: u32 = 1 << 14;
 
 fn ensure_neutral_modifiers(p: &ComponentPlacement) -> Result<()> {
     ensure!(
