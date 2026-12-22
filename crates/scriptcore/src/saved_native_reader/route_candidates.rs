@@ -9,8 +9,10 @@ pub(super) use ray::visibility::refused as refused_sight;
 #[cfg(test)]
 pub(super) use ray::visibility::{assert_sight_follows, fresh_sight, open_sight};
 pub(crate) use ray::visibility::{can_see_point, can_see_sky};
+#[cfg(all(test, native_stubs))]
+pub(crate) use ray::Buildings;
+pub(crate) use ray::RouteScene;
 pub(super) use ray::Tree;
-pub(crate) use ray::{Buildings, RouteScene};
 
 fn choose(
     hits: &mut Vec<RangeMatch>,
