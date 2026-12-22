@@ -297,6 +297,7 @@ namespace OpenHood.Compat
         {
             if (context == null)
                 return false;
+            bool named = false;
             if (!methodsOnly)
             {
                 string reason = snapshot.Complete ? null : snapshot.Reason ?? "a wait below a call that is not followed";
@@ -305,7 +306,8 @@ namespace OpenHood.Compat
                 if (reason != null)
                     return Refuse(id, snapshot, reason);
                 // The save code asks for the context first and then drops it without a message.
-                if (native != 0)
+                named = native != 0;
+                if (named)
                     NotKeep(id, snapshot, "a wait inside a native call");
             }
             var frameType = Field(context.GetType(), "mFrames").FieldType.GetElementType();
@@ -332,8 +334,8 @@ namespace OpenHood.Compat
                     var types = SlotTypes(source.Method);
                     if (types == null || types.Length != source.Values.Length
                         || !AssemblyRewriter.TryGetSavedMethodChecksum(source.Method, out checksum))
-                        return Refuse(id, snapshot, "frame " + i + " " + source.Method.DeclaringType.FullName + "."
-                            + source.Method.Name + ": unknown slots or checksum");
+                        return !named && Refuse(id, snapshot, "frame " + i + " " + source.Method.DeclaringType.FullName
+                            + "." + source.Method.Name + ": unknown slots or checksum");
                     Put(frame, "mMethodChecksum", checksum);
                     var fields = Array.CreateInstance(fieldType, types.Length);
                     for (int index = 0; index < fields.Length; ++index)

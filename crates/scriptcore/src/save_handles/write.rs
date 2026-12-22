@@ -347,6 +347,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_failed_named_save_is_counted_with_its_code() {
+        let before = oh_save_outcome_v1() >> 32;
+        assert_eq!(save_game(u32::MAX, false, false), 1);
+        assert_eq!(oh_save_outcome_v1(), (before + 1) << 32 | 1);
+    }
+
+    #[test]
     fn base_export_preserves_overrides_and_excludes_deleted_resources() -> Result<()> {
         let key = |instance| Tgi {
             type_id: 7,

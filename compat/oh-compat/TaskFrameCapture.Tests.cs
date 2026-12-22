@@ -342,10 +342,10 @@ public static class TaskFrameCaptureTests
     private static uint original;
     private static SavedTaskStack replay;
 
-    private static IntPtr Call(string operation, IntPtr a, IntPtr b)
+    private static IntPtr Call(string operation, IntPtr a, IntPtr b, uint native = 0)
     {
         var kind = Enum.Parse(invoke.GetParameters()[0].ParameterType, operation);
-        return (IntPtr)invoke.Invoke(null, new object[] { kind, 61UL, a, b, 5, 0u });
+        return (IntPtr)invoke.Invoke(null, new object[] { kind, 61UL, a, b, 5, native });
     }
 
     private static void Require(bool condition, string detail)
@@ -558,6 +558,25 @@ public static class TaskFrameCaptureTests
     }
 
     // Runs an action that is saved and loaded at every wait, as if the player did so each time.
+    // The save code drops a stack that waits inside a native call. The log names it once, whatever else it lacks.
+    private static void NamesNativeWaitOnce(string name, bool complete)
+    {
+        var context = opaque.MarshalManagedToNative(new ScriptCore.TaskContext());
+        var error = Console.Error;
+        var log = new StringWriter();
+        Console.SetError(log);
+        try { Call("Get", context, IntPtr.Zero, 1); }
+        finally
+        {
+            Console.SetError(error);
+            opaque.CleanUpNativeData(context);
+        }
+        string text = log.ToString();
+        Require(text.Split(new[] { "SAVED_TASK_NOT_KEPT object " }, StringSplitOptions.None).Length == 2,
+            name + " named once: " + text);
+        Require(!complete || text.Contains(": a wait inside a native call"), name + " native wait: " + text);
+    }
+
     private static string RunWithSaves(Assembly loaded, string name, int waits, string refusal)
     {
         var worker = Activator.CreateInstance(loaded.GetType("ActWorker"));
@@ -578,6 +597,7 @@ public static class TaskFrameCaptureTests
                 Console.SetError(error);
                 Require(kept == (refusal == null), name + " kept " + kept + ": " + log);
                 Require(refusal == null || log.ToString().Contains(refusal), name + " refused as: " + log);
+                NamesNativeWaitOnce(name, refusal == null);
                 if (!kept)
                     return;
                 frames = SavedFrames();

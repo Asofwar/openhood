@@ -192,6 +192,10 @@ public static class SavedTaskStackTests
             new SavedTaskFrame(wait, WordAfter(wait, "Sleep"), null, waitValues, null),
         };
         string reason;
+        Require(SavedTaskStack.Create(new[] { frames[0], frames[2] }, Original, out reason) == null
+            && reason.Contains("does not reach the next frame: ") && reason.Contains("Actor.Step")
+            && reason.Contains(", no object, next ") && reason.EndsWith("Walker.Wait"),
+            "a missing frame is named with its neighbours: " + reason);
         var stack = SavedTaskStack.Create(frames, Original, out reason);
         Require(stack != null, "the nested stack is accepted: " + reason);
 

@@ -1,4 +1,5 @@
 using System;
+using System.Collections;
 using System.Diagnostics;
 using System.IO;
 using System.Reflection;
@@ -128,6 +129,14 @@ namespace OpenHood.Compat
                 return "a modal window is open";
             if ((bool)ui.GetType("Sims3.UI.ScreenGrabController", true).GetProperty("InProgress", Static).GetValue(null, null))
                 return "a screen capture is running";
+            var locked = options.GetType().GetField("mUIDisableSave", BindingFlags.Instance | BindingFlags.NonPublic);
+            if (locked == null)
+                throw new MissingFieldException(options.GetType().FullName, "mUIDisableSave");
+            if ((bool)locked.GetValue(options))
+                return "the interface has locked saves";
+            object town = Get(responder, "EditTownModel");
+            if (town != null && ((ICollection)Method(town.GetType(), "GetGameBinInfoList").Invoke(town, null)).Count != 0)
+                return "the clipboard of Edit Town is not empty";
             object hud = Get(responder, "HudModel");
             if ((bool)Method(hud.GetType(), "CheckForEmergency", typeof(string).MakeByRefType()).Invoke(hud, reason))
                 return "an emergency at home (" + reason[0] + ")";

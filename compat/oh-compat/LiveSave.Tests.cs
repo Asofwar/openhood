@@ -83,6 +83,8 @@ public static class LiveSaveTests
             { "locked saves (Ui/Locked)", on => Sims3.Gameplay.Gameflow.Locked = on },
             { "a modal window is open", on => Sims3.UI.UIManager.Modal = on },
             { "a screen capture is running", on => Sims3.UI.ScreenGrabController.InProgress = on },
+            { "the interface has locked saves", on => Options.Current.Lock(on) },
+            { "the clipboard of Edit Town is not empty", on => EditTownModel.Lots = on ? 1 : 0 },
             { "an emergency at home (Death)", on => HudModel.Emergency = on }
         };
         foreach (var obstacle in obstacles)
@@ -231,6 +233,12 @@ namespace Sims3.Gameplay.UI
             Name = null;
         }
 
+        public static Options Current;
+        private bool mUIDisableSave;
+        public Options() { Current = this; }
+        public void Lock(bool on) { mUIDisableSave = on; }
+        public bool Locked { get { return mUIDisableSave; } }
+
         public string SaveName { get { return Name; } set { Name = value; } }
         public bool SaveGameInProgress { get { return Running; } }
         public bool CanSaveGame() { return Savable; }
@@ -246,8 +254,16 @@ namespace Sims3.Gameplay.UI
         public bool SaveGame(bool synchronous, bool useName) { return false; }
     }
 
+    public sealed class EditTownModel
+    {
+        public static int Lots;
+        public List<string> GetGameBinInfoList() { return new List<string>(new string[Lots]); }
+    }
+
     public class Responder
     {
+        private readonly EditTownModel town = new EditTownModel();
+        public EditTownModel EditTownModel { get { return town; } }
         private static readonly Responder instance = new Responder();
         private readonly Options options = new Options();
         private readonly HudModel hud = new HudModel();
