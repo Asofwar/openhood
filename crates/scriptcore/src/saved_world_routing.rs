@@ -128,6 +128,8 @@ pub(crate) struct SavedWorldRouting {
     pub(crate) portal_locks: HashMap<u64, bool>,
     shape_spaces: HashMap<u64, LotShapeSpaces>,
     stairs: HashMap<(u64, u64), oh_formats::lot::ModularStairPlacement>,
+    /// Saved flights whose missing record was named in the log.
+    pub(crate) unread_stairs: HashSet<u64>,
     /// Owners whose footprint flags differ from those their saved shapes were built from.
     stale_shapes: Tracked<HashSet<u64>>,
     /// Stale owners known to have left the place of their shapes.
@@ -824,6 +826,12 @@ impl SavedWorldRouting {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn flight_owners(&self, lot: u64) -> std::collections::BTreeSet<u64> {
+        let owners = self.stairs.keys().filter(|key| key.0 == lot);
+        owners.map(|key| key.1).collect()
+    }
+
     pub(crate) fn stair_lanes(
         stair: &oh_formats::lot::ModularStairPlacement,
     ) -> Option<Vec<lot_routing::PortalCost>> {
@@ -1073,6 +1081,7 @@ impl SavedWorldRouting {
             settled: Tracked::default(),
             footings,
             removed_owners: Tracked::default(),
+            unread_stairs: HashSet::new(),
             waiting: HashSet::new(),
             outlines: Tracked::default(),
             base_outlines: HashMap::new(),

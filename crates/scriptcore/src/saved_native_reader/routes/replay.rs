@@ -376,6 +376,100 @@ pub(crate) fn rebuild_flight(lot: u64, stair: oh_formats::lot::ModularStairPlace
     climbed
 }
 
+/// Demolish a saved flight and build the same one with the build tool, each
+/// with undo and redo, then demolish the saved one while it is hidden.
+/// `style` is the product of the flight.
+pub(crate) fn flight_through_the_tool(
+    lot: u64,
+    stair: oh_formats::lot::ModularStairPlacement,
+    style: oh_dbpf::Tgi,
+) {
+    use crate::{
+        saved_native_reader::tool_edit::{build, change_history, Gesture},
+        scene_pick::kind,
+    };
+    const EMPTY: oh_dbpf::Tgi = oh_dbpf::Tgi {
+        type_id: 0,
+        group: 0,
+        instance: 0,
+    };
+    let (undo, redo) = (|| change_history(false), || change_history(true));
+    let saved = passages(lot, stair.owner);
+    let foot = saved[0].1[0];
+    let height = crate::saved_native_reader::object_position(stair.owner)[1];
+    let world = |[x, z]: [f32; 2]| {
+        let readers = super::super::READERS.lock().unwrap();
+        let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+        let plot = routing.lots.iter().find(|plot| plot.id() == lot).unwrap();
+        plot.local_to_world([x, height, z])
+    };
+    let gesture = |tool, start, end| Gesture {
+        tool,
+        keys: [style, EMPTY, EMPTY],
+        xml: None,
+        mode: 0,
+        modifiers: 0,
+        start,
+        end,
+        target: kind::OBJECT,
+        turn: stair.orientation as i32,
+        dimensions: None,
+        stairs: (saved.len() as u32, false),
+        single_sector: false,
+    };
+    let on_foot = [foot.x, height, foot.z];
+    let demolish = || build(gesture(12, on_foot, on_foot));
+    let owners = || {
+        let readers = super::super::READERS.lock().unwrap();
+        let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+        routing.flight_owners(lot)
+    };
+    let before = owners();
+
+    assert!(demolish(), "{stair:?}");
+    assert!(passages(lot, stair.owner).is_empty());
+    undo();
+    assert_same(&passages(lot, stair.owner), &saved);
+    redo();
+    assert!(passages(lot, stair.owner).is_empty());
+
+    let corner = world([stair.from.x, stair.from.z]);
+    assert!(build(gesture(16, corner, corner)), "{stair:?}");
+    let made = owners().into_iter().find(|owner| !before.contains(owner));
+    let made = made.expect("a new flight");
+    assert_same(&passages(lot, made), &saved);
+    undo();
+    assert!(passages(lot, made).is_empty());
+    redo();
+    assert_same(&passages(lot, made), &saved);
+    assert!(demolish(), "{stair:?}");
+    assert!(passages(lot, made).is_empty());
+    undo();
+    assert_same(&passages(lot, made), &saved);
+    // The new flight again and the first demolition.
+    undo();
+    undo();
+    assert!(passages(lot, made).is_empty());
+    assert_same(&passages(lot, stair.owner), &saved);
+
+    // Scripts take the passages of a hidden flight away.
+    let mut readers = super::super::READERS.lock().unwrap();
+    let reader = readers.active.as_mut().unwrap();
+    assert!(reader
+        .routing
+        .as_mut()
+        .unwrap()
+        .remove_portals(lot, stair.owner));
+    reader.portal_edits.remove(lot, stair.owner);
+    drop(readers);
+    assert!(demolish(), "{stair:?}");
+    for step in [undo as fn(), redo, undo] {
+        step();
+        assert!(passages(lot, stair.owner).is_empty(), "{stair:?}");
+    }
+    assert_eq!(owners(), before);
+}
+
 type Passage = crate::route_search::planner::portal_cost::PortalObject;
 
 /// The owner's passages in the planner's table, in the order they were made,

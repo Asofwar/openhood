@@ -307,11 +307,22 @@ fn flight(stair: &ModularStairPlacement, pets: bool) -> Result<Vec<Generated>, U
 }
 
 fn reconcile_flight(reader: &mut Reader, owner: u64, lot: u64) -> Result<bool, Unsupported> {
-    let routing = reader.routing.as_ref().ok_or(Unsupported)?;
+    let routing = reader.routing.as_mut().ok_or(Unsupported)?;
     let Some(stair) = routing.modular_stair(lot, owner) else {
-        // The script of a new flight starts before its record is written.
-        let fresh = routing.portals_for_owner(lot, owner).next().is_none();
-        return if fresh { Ok(false) } else { Err(Unsupported) };
+        if routing.portals_for_owner(lot, owner).next().is_some() {
+            return Err(Unsupported);
+        }
+        // The script of a new flight starts before its record is written, and
+        // a demolished one has none. A flight of the save must have one. It
+        // stays closed without it, which is no reason to end the session.
+        let expected =
+            !reader.dynamic.contains_key(&owner) && !reader.unmanaged.contains_key(&owner);
+        if expected && routing.unread_stairs.insert(owner) {
+            eprintln!(
+                "RouteManager_AddStairPortals: no readable record of stair {owner:016X} on lot {lot:016X}, it stays closed"
+            );
+        }
+        return Ok(false);
     };
     let generated = flight(stair, pets_installed())?;
     apply(reader, owner, lot, Kind::Stairs, generated)

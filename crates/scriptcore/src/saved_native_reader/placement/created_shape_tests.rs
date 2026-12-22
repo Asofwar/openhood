@@ -106,6 +106,55 @@ fn with_slot_areas(object: u64, areas: Vec<Area>, slots: Vec<Area>) -> u64 {
     object
 }
 
+/// A flight has slots, but no table of its own. One of the save without a
+/// readable record is named once and does not end the session.
+#[test]
+fn a_saved_flight_without_a_record_is_named_once() {
+    use crate::saved_native_reader::{
+        publish_object, routes::slot_portals::refresh, stage_catalog_object, CatalogModel,
+    };
+    use oh_world::native_objects::appearance::Appearance;
+    with_lot_scene([0., 5., 0., 0.], false, &Scene::default(), |_| {
+        let model = CatalogModel {
+            visual: None,
+            slots: Some(None),
+            footprint: None,
+            has_transform: true,
+            appearance: Appearance::from_catalog(true, true),
+            steering: None,
+            lighting: None,
+        };
+        let staged = stage_catalog_object(MOVABLE_MODEL, model, Default::default()).unwrap();
+        assert!(publish_object(staged));
+        let at = [0., 0., 1.];
+        let managed =
+            crate::saved_native_reader::add_object_to_managers(staged.guid, LOT, HERE, at);
+        assert_eq!(managed, 1);
+        let named = || {
+            assert_eq!(refresh(staged.guid, 3), 0);
+            let readers = READERS.lock().unwrap();
+            let reader = readers.active.as_ref().unwrap();
+            assert!(
+                reader.unimplemented.is_empty(),
+                "{:?}",
+                reader.unimplemented
+            );
+            reader.routing.as_ref().unwrap().unread_stairs.len()
+        };
+        // Being built: the record comes later.
+        assert_eq!(named(), 0);
+        let mut readers = READERS.lock().unwrap();
+        readers
+            .active
+            .as_mut()
+            .unwrap()
+            .dynamic
+            .remove(&staged.guid);
+        drop(readers);
+        assert_eq!([named(), named()], [1, 1]);
+    });
+}
+
 fn settled(object: u64) -> Option<Settled> {
     let readers = READERS.lock().unwrap();
     let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();

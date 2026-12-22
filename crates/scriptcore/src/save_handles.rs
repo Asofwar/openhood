@@ -3695,6 +3695,56 @@ mod tests {
         Ok(())
     }
 
+    /// Building and demolishing with the tool, through its history.
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+    fn the_stair_tool_keeps_the_passages_through_undo_and_redo() -> Result<()> {
+        use crate::saved_native_reader::route_replay::flight_through_the_tool;
+        use oh_formats::{lot, types};
+        extern "system" fn create(_: u64, _: *const u8, _: usize) -> i32 {
+            1
+        }
+        extern "system" fn remove(_: u64) -> i32 {
+            1
+        }
+        let _mount = mount_p01()?;
+        let _proxies = crate::object_factory::test_proxies::bind(create, remove);
+        let package = save_resource_scope::active_package()?.context("mounted package")?;
+        let mut tried = 0;
+        for entry in package.entries() {
+            if entry.tgi.type_id != lot::MODULAR_STAIRS_TYPE || tried == 5 {
+                continue;
+            }
+            let id = entry.tgi.instance;
+            let read = |type_id| {
+                let key = Tgi {
+                    type_id,
+                    group: 0,
+                    instance: id,
+                };
+                let entry = package.entries().iter().find(|e| e.tgi == key);
+                anyhow::Ok(package.read(entry.context("missing lot resource")?)?)
+            };
+            if !lot::parse_description(&read(types::LDES)?)?.build_buy_enabled {
+                continue;
+            }
+            let keys = lot::parse_key_table(&read(types::LOT_KEYS)?)?.keys;
+            let groups = lot::parse_modular_stair_groups(&package.read(entry)?)?;
+            // One storey, as the tool builds.
+            let group = groups
+                .iter()
+                .find(|g| g.placement.from.level == g.placement.to.level + 1);
+            let Some(group) = group else {
+                continue;
+            };
+            crate::display_levels::set_active(id);
+            flight_through_the_tool(id, group.placement, keys[&group.style.catalog]);
+            tried += 1;
+        }
+        assert_eq!(tried, 5);
+        Ok(())
+    }
+
     /// Repeats the plans listed in `OPENHOOD_REPLAY`, a line each of
     /// `line status path_status x z level x z level goals flags mode`.
     #[test]
