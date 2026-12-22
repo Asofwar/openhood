@@ -1,0 +1,243 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Reflection;
+
+namespace OpenHood.Compat
+{
+    // Names the active actor, its household and the game state of a live
+    // session, and logs one line whenever one of them changes. A quiet step
+    // costs three getters. It only reads the game's own state.
+    internal sealed class LiveState
+    {
+        private const string Prefix = "LIVE_STATE ";
+        private const BindingFlags Static =
+            BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+        private const BindingFlags Instance =
+            BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+
+        private readonly Assembly gameplay;
+        private readonly object savedHousehold;
+        private readonly Action<string> log;
+        private readonly Func<object> selectedActor;
+        private readonly Func<object> activeHousehold;
+        private readonly Func<object> subState;
+        private readonly Func<bool> isLive;
+        private object home;
+        private object actor;
+        private object household;
+        private object sub;
+        private string mode;
+        private string before;
+        private string now;
+        private long since;
+        private bool failed;
+
+        internal LiveState(Assembly gameplay, object savedHousehold, Action<string> log)
+        {
+            this.gameplay = gameplay;
+            this.savedHousehold = savedHousehold;
+            this.log = log;
+            selectedActor = Getter(gameplay.GetType("Sims3.Gameplay.Core.PlumbBob", true), "get_SelectedActor");
+            activeHousehold = Getter(gameplay.GetType("Sims3.Gameplay.CAS.Household", true), "get_ActiveHousehold");
+            subState = Getter(gameplay.GetType("Sims3.Gameplay.GameStates", true), "GetInWorldSubState");
+            isLive = SavedProfileFrameDriver.BindLiveState(gameplay);
+        }
+
+        // False once the game has left live mode for another main or sub state.
+        internal bool IsLive
+        {
+            get { return isLive(); }
+        }
+
+        // Called between frames on the driver thread. Never throws: a trace
+        // must not end the session it explains.
+        internal void Observe(long ticks)
+        {
+            try
+            {
+                Read(ticks);
+                failed = false;
+            }
+            catch (Exception error)
+            {
+                if (!failed)
+                    log(Prefix + "tick=" + ticks + " cannot be read: " + error.GetBaseException().Message);
+                failed = true;
+            }
+        }
+
+        // The current state for an error message, with the one it replaced.
+        internal string Describe(long ticks)
+        {
+            Observe(ticks);
+            return (before == null ? "" : "before: " + before + "; ") + "now: " + (now ?? "unknown")
+                + ", since tick " + since;
+        }
+
+        private void Read(long ticks)
+        {
+            object newActor = selectedActor();
+            object newHousehold = activeHousehold();
+            object newSub = subState();
+            // Sub states are single objects, so the name is read once for each.
+            string newMode = newSub != null && ReferenceEquals(newSub, sub) ? mode : Mode(newSub);
+            bool first = now == null;
+            if (!first && ReferenceEquals(newActor, actor) && ReferenceEquals(newHousehold, household)
+                && newMode == mode)
+                return;
+
+            string label = "actor " + ActorLabel(newActor) + ", household " + HouseholdLabel(newHousehold)
+                + ", state " + newMode;
+            if (first)
+            {
+                home = Value(savedHousehold, "LotHome");
+                log(Prefix + "tick=" + ticks + " starts with " + label);
+            }
+            else
+            {
+                before = now;
+                string reasons = Reasons(ReferenceEquals(newActor, actor) ? null : actor);
+                log(Prefix + "tick=" + ticks + " from " + before + " to " + label
+                    + (reasons.Length == 0 ? "" : "; reason: " + reasons));
+            }
+            actor = newActor;
+            household = newHousehold;
+            sub = newSub;
+            mode = newMode;
+            now = label;
+            since = ticks;
+        }
+
+        private string Mode(object newSub)
+        {
+            var states = gameplay.GetType("Sims3.Gameplay.InWorldState+SubState", true);
+            if (newSub != null)
+                return "InWorld/" + Enum.ToObject(states, Value(newSub, "StateId"));
+            var game = gameplay.GetType("Sims3.Gameplay.GameStates", true);
+            object machine = Value(Field(game, "sSingleton", Static).GetValue(null), "mStateMachine");
+            var main = Enum.ToObject(gameplay.GetType("Sims3.Gameplay.GameState", true),
+                Value(machine, "CurStateId")).ToString();
+            // Between two sub states the game already names the next one.
+            return main != "InWorld" ? main
+                : "InWorld/None, next " + game.GetProperty("NextInWorldStateId", Static).GetValue(null, null);
+        }
+
+        private static string ActorLabel(object sim)
+        {
+            if (sim == null)
+                return "none";
+            ulong id = (ulong)Value(Value(sim, "ObjectId"), "mValue");
+            return id.ToString("X16") + " " + Fact(() => (string)Value(sim, "Name"));
+        }
+
+        private string HouseholdLabel(object value)
+        {
+            if (value == null)
+                return "none";
+            return Fact(() => (string)Value(value, "Name")) + " ("
+                + (ReferenceEquals(value, savedHousehold) ? "saved" : "not the saved one") + ", "
+                + Fact(() => Value(value, "NumMembers").ToString()) + " members)";
+        }
+
+        // What the game itself says about the change. Nothing here is a guess
+        // about the script that made it.
+        private string Reasons(object lostActor)
+        {
+            var reasons = new List<string>();
+            Action<Func<string>> add = read =>
+            {
+                string reason = Fact(read);
+                if (reason != null)
+                    reasons.Add(reason);
+            };
+            if (lostActor != null)
+            {
+                add(() => (bool)Value(lostActor, "HasBeenDestroyed") ? "the previous actor is destroyed" : null);
+                add(() =>
+                {
+                    object description = Value(lostActor, "SimDescription");
+                    if (description == null)
+                        return "the previous actor has no description";
+                    string death = Value(description, "DeathStyle").ToString();
+                    return ((bool)Value(description, "IsNeverSelectable")
+                        ? "the previous actor can no longer be selected, death style " + death
+                        : death == "None" ? null : "the previous actor has death style " + death);
+                });
+            }
+            add(() => ReferenceEquals(Value(savedHousehold, "LotHome"), home)
+                ? null : "the saved household left its home lot");
+            add(() =>
+            {
+                string family = gameplay.GetType("Sims3.Gameplay.Services.ServiceSituation", true)
+                    .GetProperty("LeavingToFamilySelection", Static).GetValue(null, null).ToString();
+                return family == "NoGo" ? null : "the game leaves for family selection: " + family;
+            });
+            add(ServicesAtHome);
+            return string.Join("; ", reasons.ToArray());
+        }
+
+        private string ServicesAtHome()
+        {
+            if (home == null)
+                return null;
+            var names = new List<string>();
+            var services = (IEnumerable)gameplay.GetType("Sims3.Gameplay.Services.Services", true)
+                .GetProperty("AllServices", Static).GetValue(null, null);
+            foreach (object service in services)
+            {
+                var assigned = service.GetType().GetMethod("IsAnySimAssignedToLot", Instance, null,
+                    new[] { home.GetType() }, null);
+                if (assigned == null)
+                    throw new MissingMethodException(service.GetType().FullName, "IsAnySimAssignedToLot");
+                if ((bool)assigned.Invoke(service, new[] { home }))
+                    names.Add(Value(service, "ServiceType").ToString());
+            }
+            return names.Count == 0 ? null
+                : string.Join(", ", names.ToArray()) + " is assigned to the saved home lot";
+        }
+
+        private static string Fact(Func<string> read)
+        {
+            try
+            {
+                return read();
+            }
+            catch (Exception error)
+            {
+                return "unreadable (" + error.GetBaseException().Message + ")";
+            }
+        }
+
+        private static Func<object> Getter(Type type, string name)
+        {
+            var method = type.GetMethod(name, Static, null, Type.EmptyTypes, null);
+            if (method == null || method.ReturnType.IsValueType)
+                throw new MissingMethodException(type.FullName, name);
+            return (Func<object>)Delegate.CreateDelegate(typeof(Func<object>), method);
+        }
+
+        private static object Value(object target, string name)
+        {
+            // An override hides the property of the same name in its base type.
+            for (var type = target.GetType(); type != null; type = type.BaseType)
+            {
+                var property = type.GetProperty(name, Instance | BindingFlags.DeclaredOnly);
+                if (property != null && property.GetGetMethod(true) != null)
+                    return property.GetValue(target, null);
+                var field = type.GetField(name, Instance | BindingFlags.DeclaredOnly);
+                if (field != null)
+                    return field.GetValue(target);
+            }
+            throw new MissingMemberException(target.GetType().FullName, name);
+        }
+
+        private static FieldInfo Field(Type type, string name, BindingFlags flags)
+        {
+            var field = type.GetField(name, flags);
+            if (field == null)
+                throw new MissingFieldException(type.FullName, name);
+            return field;
+        }
+    }
+}

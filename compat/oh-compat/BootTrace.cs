@@ -312,6 +312,12 @@ namespace OpenHood.Compat
             }
         }
 
+        /// <summary>Returns 1 once the game has left the live scene and the window should close.</summary>
+        public static long LiveSessionEnded()
+        {
+            return SavedProfileWorkload.Ended ? 1 : 0;
+        }
+
         /// <summary>Measures ordinary live frames and returns the observed game tick delta.</summary>
         public static long RunSavedProfile()
         {

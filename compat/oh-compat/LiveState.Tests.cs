@@ -1,0 +1,394 @@
+using System;
+using System.Collections.Generic;
+using System.Reflection;
+using OpenHood.Compat;
+using Sims3.Gameplay;
+using Sims3.Gameplay.Actors;
+using Sims3.Gameplay.CAS;
+using Sims3.Gameplay.Core;
+using Sims3.Gameplay.Services;
+using Sims3.Gameplay.Utilities;
+
+public static class LiveStateTests
+{
+    private const BindingFlags Static = BindingFlags.Static | BindingFlags.NonPublic;
+    private const BindingFlags Instance = BindingFlags.Instance | BindingFlags.NonPublic;
+    private static readonly Assembly Fixture = typeof(LiveStateTests).Assembly;
+    private static readonly Household Saved = new Household { Name = "Saved" };
+    private static readonly Sim Dog = new Sim(0x880F00E0844075D0, "Dog", Saved);
+
+    public static int Main()
+    {
+        SimClockUtils.Activate();
+        Reset();
+        VerifyTrace();
+        VerifyTraceSurvivesFailures();
+        VerifyMeasurement();
+        VerifyLiveSession();
+        return 0;
+    }
+
+    private static void Reset()
+    {
+        PlumbBob.SelectedActor = Dog;
+        GameStates.Main = GameState.InWorld;
+        GameStates.Sub = InWorldState.SubState.LiveMode;
+        GameStates.NextInWorldStateId = InWorldState.SubState.None;
+        ServiceSituation.LeavingToFamilySelection = ServiceSituation.FamilySelectionReason.NoGo;
+        Sims3.Gameplay.Services.Services.AllServices.Clear();
+        Dog.HasBeenDestroyed = false;
+        Dog.SimDescription.IsNeverSelectable = false;
+        SimClock.Counter = 0;
+    }
+
+    private static void VerifyTrace()
+    {
+        var log = new List<string>();
+        object state = NewState(log);
+        Observe(state, 0);
+        Require(log.Count == 1 && log[0].Contains("actor 880F00E0844075D0 Dog")
+            && log[0].Contains("household Saved (saved, 2 members)") && log[0].Contains("InWorld/LiveMode"),
+            "the first line names the start: " + string.Join("|", log.ToArray()));
+        for (int step = 1; step < 5; ++step)
+            Observe(state, step);
+        Require(log.Count == 1, "an unchanged session adds no line");
+
+        // The game over of the social worker clears the selection.
+        Sims3.Gameplay.Services.Services.AllServices.Add(new Service("GrimReaper", null));
+        Sims3.Gameplay.Services.Services.AllServices.Add(new Service("SocialWorkerChildProtection", Saved.LotHome));
+        PlumbBob.SelectedActor = null;
+        Observe(state, 91712);
+        Require(log.Count == 2 && log[1].StartsWith("LIVE_STATE tick=91712 ")
+            && log[1].Contains("from actor 880F00E0844075D0 Dog, household Saved (saved, 2 members), state InWorld/LiveMode")
+            && log[1].Contains("to actor none, household none, state InWorld/LiveMode")
+            && log[1].Contains("SocialWorkerChildProtection is assigned to the saved home lot")
+            && !log[1].Contains("GrimReaper"), "a lost household names its service: " + log[1]);
+
+        // The label of the old actor was taken while the Sim still existed.
+        Reset();
+        Observe(state, 91722);
+        Dog.HasBeenDestroyed = true;
+        Dog.SimDescription.IsNeverSelectable = true;
+        var other = new Household { Name = "Other" };
+        PlumbBob.SelectedActor = new Sim(0x21, "Stranger", other);
+        Observe(state, 91732);
+        Require(log.Count == 4 && log[3].Contains("household Other (not the saved one")
+            && log[3].Contains("the previous actor is destroyed")
+            && log[3].Contains("the previous actor can no longer be selected"), "name another household: " + log[3]);
+
+        ServiceSituation.LeavingToFamilySelection = ServiceSituation.FamilySelectionReason.Reaper;
+        GameStates.Sub = InWorldState.SubState.None;
+        GameStates.NextInWorldStateId = InWorldState.SubState.PlayFlow;
+        Observe(state, 91742);
+        Require(log.Count == 5 && log[4].Contains("state InWorld/None, next PlayFlow")
+            && log[4].Contains("the game leaves for family selection: Reaper"), "name the next sub state: " + log[4]);
+        GameStates.Main = GameState.ToMainMenu;
+        Observe(state, 91752);
+        Require(log.Count == 6 && log[5].Contains("state ToMainMenu"), "name the main state: " + log[5]);
+        Reset();
+    }
+
+    private static void VerifyTraceSurvivesFailures()
+    {
+        var log = new List<string>();
+        object state = NewState(log);
+        Observe(state, 0);
+        GameStates.Fail = true;
+        Observe(state, 10);
+        Observe(state, 20);
+        GameStates.Fail = false;
+        Require(log.Count == 2 && log[1].Contains("cannot be read") && log[1].Contains("state machine"),
+            "a failed read is reported once and never ends the session: " + string.Join("|", log.ToArray()));
+        Observe(state, 30);
+        Require(log.Count == 2, "a recovered read of the same state adds nothing");
+    }
+
+    private static void VerifyMeasurement()
+    {
+        Register(true);
+        Require(Prepare() == 112500, "prepare the measurement");
+        Require(BootTrace.AdvanceSavedFrame(-1) == 10 && BootTrace.LiveSessionEnded() == 0, "measure a frame");
+        nextFrame = () => { PlumbBob.SelectedActor = null; };
+        string error = Failure(() => BootTrace.AdvanceSavedFrame(-1));
+        Require(error.Contains("the saved household is not active") && !error.Contains("scene is not ready")
+            && error.Contains("before: actor 880F00E0844075D0 Dog, household Saved")
+            && error.Contains("now: actor none, household none, state InWorld/LiveMode"),
+            "the measurement names the household: " + error);
+        Require(Failure(() => BootTrace.AdvanceSavedFrame(-1)).Contains("invalidated"), "it stays invalid");
+        Finish();
+
+        Register(true);
+        Prepare();
+        BootTrace.AdvanceSavedFrame(-1);
+        nextFrame = () => { ready = false; };
+        error = Failure(() => BootTrace.AdvanceSavedFrame(-1));
+        Require(error.Contains("the scene is not ready") && !error.Contains("household is not active"),
+            "the measurement names the scene: " + error);
+        Finish();
+    }
+
+    private static void VerifyLiveSession()
+    {
+        Register(false);
+        Prepare();
+        Require(BootTrace.AdvanceSavedFrame(-1) == 10, "advance the live session");
+
+        // Without a household the game still runs its own dialog.
+        nextFrame = () => { PlumbBob.SelectedActor = null; };
+        Require(BootTrace.AdvanceSavedFrame(-1) == 20 && BootTrace.LiveSessionEnded() == 0,
+            "a lost household does not end a live session");
+        Require(BootTrace.AdvanceSavedFrame(-1) == 30 && BootTrace.LiveSessionEnded() == 0, "and later frames run");
+
+        // Its family selection resets the calendar and is not supported here.
+        nextFrame = () =>
+        {
+            GameStates.Sub = InWorldState.SubState.PlayFlow;
+            SimClock.Counter = 0;
+            SimClock.TicksAdvanced += 7;
+        };
+        Require(BootTrace.AdvanceSavedFrame(-1) == 30 && BootTrace.LiveSessionEnded() == 1,
+            "another game state ends the session in order with its last tick");
+        int before = frames;
+        Require(BootTrace.AdvanceSavedFrame(-1) == 30 && frames == before, "an ended session runs no frame");
+        Finish();
+        SimClock.TicksAdvanced = 0;
+
+        // A failure of the host stays a failure while the game is in live mode.
+        Register(false);
+        Prepare();
+        nextFrame = () => { throw new InvalidOperationException("unsupported live operation"); };
+        Require(Failure(() => BootTrace.AdvanceSavedFrame(-1)).Contains("unsupported live operation"), "keep refusals");
+        nextFrame = () => { SimClock.Counter = -5; };
+        Require(Failure(() => BootTrace.AdvanceSavedFrame(-1)).Contains("clock changed"), "keep the clock check");
+        Finish();
+    }
+
+    private static int frames;
+    private static bool ready;
+    private static Action nextFrame;
+
+    private static Type Workload
+    {
+        get { return typeof(BootTrace).Assembly.GetType("OpenHood.Compat.SavedProfileWorkload", true); }
+    }
+
+    // The scheduler and the renderer are native, so a fixture frame replaces both.
+    private static void Register(bool profile)
+    {
+        Reset();
+        ready = true;
+        frames = 0;
+        nextFrame = null;
+        Workload.GetMethod("Register", Static).Invoke(null, new object[]
+        {
+            Fixture, Saved, new Func<bool>(() => ready), new Action(() => { }), new Action(() =>
+            {
+                ++frames;
+                SimClock.Counter += 10;
+                var change = nextFrame;
+                nextFrame = null;
+                if (change != null)
+                    change();
+            })
+        });
+        var workload = Workload.GetField("installed", Static).GetValue(null);
+        Workload.GetMethod("WatchState", Instance).Invoke(workload, new object[] { new Action<string>(line => { }) });
+        if (!profile)
+            Workload.GetField("changeSpeed", Instance).SetValue(workload, new Action<int>(speed => { }));
+    }
+
+    private static long Prepare()
+    {
+        return (long)Workload.GetMethod("Prepare", Static).Invoke(null, null);
+    }
+
+    private static void Finish()
+    {
+        Workload.GetMethod("Finish", Static).Invoke(null, null);
+        Reset();
+    }
+
+    private static object NewState(List<string> log)
+    {
+        return Activator.CreateInstance(typeof(BootTrace).Assembly.GetType("OpenHood.Compat.LiveState", true),
+            Instance, null, new object[] { Fixture, Saved, new Action<string>(log.Add) }, null);
+    }
+
+    private static void Observe(object state, long ticks)
+    {
+        state.GetType().GetMethod("Observe", Instance).Invoke(state, new object[] { ticks });
+    }
+
+    private static string Failure(Action operation)
+    {
+        try
+        {
+            operation();
+        }
+        catch (InvalidOperationException error)
+        {
+            return error.Message;
+        }
+        throw new InvalidOperationException("The operation was accepted.");
+    }
+
+    private static void Require(bool condition, string message)
+    {
+        if (!condition)
+            throw new InvalidOperationException(message);
+    }
+}
+
+namespace Sims3.SimIFace
+{
+    public struct ObjectGuid
+    {
+        public ulong mValue;
+    }
+}
+
+namespace Sims3.Gameplay
+{
+    public enum GameState { Startup, ToMainMenu, MainMenu, ToInWorld, InWorld }
+
+    public sealed class InWorldState
+    {
+        public enum SubState { LiveMode = 0, BuildMode = 1, PlayFlow = 15, None = 21 }
+    }
+
+    public sealed class InWorldSubState
+    {
+        public int StateId { get; set; }
+    }
+
+    public sealed class StateMachine
+    {
+        public int CurStateId
+        {
+            get
+            {
+                if (GameStates.Fail)
+                    throw new InvalidOperationException("state machine");
+                return (int)GameStates.Main;
+            }
+        }
+    }
+
+    public sealed class GameStates
+    {
+        private static GameStates sSingleton = new GameStates();
+        private StateMachine mStateMachine = new StateMachine();
+
+        public static bool Fail;
+        public static GameState Main;
+        public static InWorldState.SubState Sub;
+        public static InWorldState.SubState NextInWorldStateId { get; set; }
+
+        public static bool IsLiveState
+        {
+            get { return Main == GameState.InWorld && Sub == InWorldState.SubState.LiveMode; }
+        }
+
+        public static InWorldSubState GetInWorldSubState()
+        {
+            sSingleton.mStateMachine.CurStateId.ToString();
+            return Main == GameState.InWorld && Sub != InWorldState.SubState.None
+                ? new InWorldSubState { StateId = (int)Sub } : null;
+        }
+    }
+}
+
+namespace Sims3.Gameplay.Core
+{
+    public sealed class Lot { }
+
+    public static class PlumbBob
+    {
+        public static Sim SelectedActor { get; set; }
+    }
+}
+
+namespace Sims3.Gameplay.Actors
+{
+    public sealed class Sim
+    {
+        public Sim(ulong id, string name, Household household)
+        {
+            ObjectId = new SimIFace.ObjectGuid { mValue = id };
+            Name = name;
+            Household = household;
+            SimDescription = new SimDescription();
+        }
+
+        public SimIFace.ObjectGuid ObjectId { get; private set; }
+        public string Name { get; private set; }
+        public Household Household { get; private set; }
+        public SimDescription SimDescription { get; private set; }
+        public bool HasBeenDestroyed { get; set; }
+    }
+}
+
+namespace Sims3.Gameplay.CAS
+{
+    public sealed class SimDescription
+    {
+        public enum DeathType { None, Meteor }
+        public DeathType DeathStyle { get; set; }
+        public bool IsNeverSelectable { get; set; }
+    }
+
+    public sealed class Household
+    {
+        private readonly Lot home = new Lot();
+        public static Household ActiveHousehold
+        {
+            get { return PlumbBob.SelectedActor == null ? null : PlumbBob.SelectedActor.Household; }
+        }
+        public string Name { get; set; }
+        public int NumMembers { get { return 2; } }
+        public Lot LotHome { get { return home; } }
+    }
+}
+
+namespace Sims3.Gameplay.Services
+{
+    public sealed class Service
+    {
+        private readonly Lot assigned;
+        public Service(string type, Lot assigned) { ServiceType = type; this.assigned = assigned; }
+        public string ServiceType { get; private set; }
+        public bool IsAnySimAssignedToLot(Lot lot) { return assigned != null && ReferenceEquals(lot, assigned); }
+    }
+
+    public static class Services
+    {
+        public static readonly List<Service> All = new List<Service>();
+        public static List<Service> AllServices { get { return All; } }
+    }
+
+    public static class ServiceSituation
+    {
+        public enum FamilySelectionReason { NoGo = 1, SocialWorker, Reaper }
+        public static FamilySelectionReason LeavingToFamilySelection { get; set; }
+    }
+}
+
+namespace Sims3.Gameplay.Utilities
+{
+    public enum TimeUnit { Hours = 2 }
+
+    public sealed class SimClockUtils
+    {
+        private static SimClockUtils sSingleton;
+        public static void Activate() { if (sSingleton == null) sSingleton = new SimClockUtils(); }
+    }
+
+    public static class SimClock
+    {
+        internal static long StartTicks { get; set; }
+        public static long TicksAdvanced { get; set; }
+        public static long Counter { get; set; }
+        public static long CurrentTicks { get { return StartTicks + TicksAdvanced + Counter; } }
+        public static long ConvertToTicks(float interval, TimeUnit unit) { return (long)(interval * 2250); }
+    }
+}

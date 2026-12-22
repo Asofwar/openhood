@@ -379,3 +379,12 @@ namespace Sims3.Gameplay.Utilities
         }
     }
 }
+
+namespace Sims3.Gameplay
+{
+    public static class GameStates
+    {
+        public static bool IsLiveState { get { return true; } }
+        public static object GetInWorldSubState() { return null; }
+    }
+}
