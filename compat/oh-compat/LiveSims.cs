@@ -27,7 +27,7 @@ namespace OpenHood.Compat
         private readonly Progress progress;
         private readonly Action<string> log;
         private readonly FieldInfo actors, activeLot, lotId, proxy, objectId, guid;
-        private readonly FieldInfo description, firstName, lastName, lotCurrent, posture, asleep;
+        private readonly FieldInfo description, firstName, lastName, household, homeLot, lotCurrent, posture, asleep;
         private readonly FieldInfo queue, interactions, headActive, running, startedAt, ticks, pair, target;
         private readonly FieldInfo components, routeActions, autonomy, detailed, updated;
         private readonly FieldInfo motives, motiveTable, motiveValue;
@@ -35,6 +35,8 @@ namespace OpenHood.Compat
         private readonly int[] motiveKeys;
         private readonly System.Collections.Generic.Dictionary<Type, string> kindNames =
             new System.Collections.Generic.Dictionary<Type, string>();
+        private readonly System.Collections.Generic.Dictionary<ulong, float> refusedBefore =
+            new System.Collections.Generic.Dictionary<ulong, float>();
         private long next;
         private int failures;
         private bool stopped;
@@ -56,6 +58,8 @@ namespace OpenHood.Compat
             description = Field(sim, "mSimDescription");
             firstName = Field(description.FieldType, "mFirstName");
             lastName = Field(description.FieldType, "mLastName");
+            household = Field(description.FieldType, "mHousehold");
+            homeLot = Field(household.FieldType, "mLotId");
             lotCurrent = Field(sim, "mLotCurrent");
             posture = Field(sim, "mPosture");
             asleep = Field(sim, "mIsSleeping");
@@ -161,13 +165,15 @@ namespace OpenHood.Compat
                 .Append(" sim=").Append(id.ToString("X16"))
                 .Append(" name=\"").Append(about == null ? string.Empty : Name(about)).Append('"')
                 .Append(" lot=").Append(lot == null ? "none" : ((ulong)lotId.GetValue(lot)).ToString("X16"))
+                .Append(" home=").Append(Home(about, lot))
                 .Append(" active=").Append(lot != null && ReferenceEquals(lot, active) ? 1 : 0);
 
-            var values = new float[4];
+            var values = new float[5];
             ulong carrier = 0;
             int follows = id == 0 ? -1 : progress(id, values, out carrier);
             line.Append(" pos=").Append(follows < 0 || float.IsNaN(values[0]) ? "none"
                 : Short(values[0]) + "," + Short(values[1]) + "," + Short(values[2]));
+            line.Append(" refused=").Append(follows < 0 ? "none" : Short(Refused(id, values[4])));
 
             object plans = queue.GetValue(sim);
             var entries = plans == null ? null : (IList)interactions.GetValue(plans);
@@ -244,6 +250,25 @@ namespace OpenHood.Compat
             object script = proxy.GetValue(sim);
             return script == null || !objectId.DeclaringType.IsInstanceOfType(script)
                 ? 0 : (ulong)guid.GetValue(objectId.GetValue(script));
+        }
+
+        // At low detail a Sim that stands at home is at rest; one that stands
+        // elsewhere with refused plans is locked in.
+        private string Home(object about, object lot)
+        {
+            object family = about == null ? null : household.GetValue(about);
+            ulong home = family == null ? 0 : (ulong)homeLot.GetValue(family);
+            return home == 0 || lot == null ? "none" : home == (ulong)lotId.GetValue(lot) ? "1" : "0";
+        }
+
+        // Plans without a route since the last line of this Sim. A count that
+        // fell belongs to a world loaded since then.
+        private float Refused(ulong id, float total)
+        {
+            float before;
+            refusedBefore.TryGetValue(id, out before);
+            refusedBefore[id] = total;
+            return total < before ? total : total - before;
         }
 
         private string Name(object about)
@@ -326,7 +351,7 @@ namespace OpenHood.Compat
         }
 
         [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_sim_hour_v1", ExactSpelling = true)]
-        private static extern int ReadNative(ulong guid, [Out, MarshalAs(UnmanagedType.LPArray, SizeConst = 4)] float[] values,
+        private static extern int ReadNative(ulong guid, [Out, MarshalAs(UnmanagedType.LPArray, SizeConst = 5)] float[] values,
             out ulong carrier);
     }
 }

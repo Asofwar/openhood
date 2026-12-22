@@ -113,6 +113,113 @@ namespace OpenHood.Compat
             }
         }
 
+        private const uint PortalIsLocked = 1;
+        private static readonly bool traceLocks =
+            Environment.GetEnvironmentVariable("OPENHOOD_ROUTE_TRACE") == "1";
+        private static readonly System.Collections.Generic.HashSet<string> tracedLocks =
+            new System.Collections.Generic.HashSet<string>();
+
+        // The script answers only "locked". These are the values its common
+        // door rules compare; privacy, animals, owner lists, resort rooms and
+        // the rules of other portals are not among them.
+        private static void TraceLock(ulong lot, ulong router, ulong owner, short from, short to, bool initial)
+        {
+            string pass = " router=" + router.ToString("X16") + " owner=" + owner.ToString("X16")
+                + " from=" + from + " to=" + to;
+            string values;
+            try
+            {
+                values = LockValues(ScriptObject(router), ScriptObject(owner), from, to);
+            }
+            catch (Exception error)
+            {
+                values = " unread=" + error.GetBaseException().GetType().Name;
+            }
+            WriteLock("ROUTE_LOCK lot=" + lot.ToString("X16") + pass
+                + " initial=" + (initial ? 1 : 0) + values);
+        }
+
+        // Once for each cause: a door may be locked again for another one. A
+        // trace that cannot be written must not become an answer to the plan.
+        internal static void WriteLock(string line)
+        {
+            lock (tracedLocks)
+                if (!tracedLocks.Add(line))
+                    return;
+            try
+            {
+                Console.Error.WriteLine(line);
+            }
+            catch (System.IO.IOException)
+            {
+            }
+        }
+
+        // The lookup the script's own handler has just made for both objects.
+        private static object ScriptObject(ulong guid)
+        {
+            Type simulator = Type.GetType("Sims3.SimIFace.Simulator, SimIFace", true);
+            Type id = simulator.Assembly.GetType("Sims3.SimIFace.ObjectGuid", true);
+            object proxy = simulator.GetMethod("GetProxy", new[] { id })
+                .Invoke(null, new[] { Activator.CreateInstance(id, guid) });
+            return proxy == null ? null
+                : simulator.Assembly.GetType("Sims3.SimIFace.IScriptProxy", true).GetProperty("Target").GetValue(proxy, null);
+        }
+
+        // Reads fields only. A value the object does not have is left out.
+        internal static string LockValues(object sim, object portal, int from, int to)
+        {
+            var line = new System.Text.StringBuilder(" type=")
+                .Append(portal == null ? "none" : portal.GetType().FullName.Replace("Sims3.Gameplay.", ""));
+            object value;
+            if (Read(portal, "mLockType", out value))
+                line.Append(" lock=").Append(value);
+            if (Read(portal, "mLockOwner", out value))
+                line.Append(" lockowner=").Append(Identity(value));
+            if (Read(portal, "mOneWayDestinationRoomId", out value))
+                line.Append(" oneway=").Append(Convert.ToInt32(value) == NoRoom ? "none" : value.ToString());
+            object rooms;
+            if (Read(portal, "mLotCurrent", out value) && Read(value, "mSavedData", out value)
+                && Read(value, "mHiddenRooms", out rooms) && rooms is System.Collections.IList)
+            {
+                var hidden = (System.Collections.IList)rooms;
+                line.Append(" hidden=").Append(hidden.Contains(from) ? 1 : 0).Append(hidden.Contains(to) ? 1 : 0);
+            }
+            object gender, about, flags;
+            Read(sim, "mSimDescription", out about);
+            if (Read(portal, "mGender", out gender))
+                line.Append(" gender=").Append(gender);
+            if (Read(about, "mSimFlags", out flags) && flags is Enum)
+                line.Append(" simgender=").Append(Enum.ToObject(flags.GetType(),
+                    Convert.ToUInt32(flags) & Convert.ToUInt32(Enum.Parse(flags.GetType(), "GenderMask"))));
+            return line.Append(" sim=").Append(Identity(about)).ToString();
+        }
+
+        // The game's mark for a door that is open both ways.
+        private const int NoRoom = 0x8FFF;
+
+        private static string Identity(object about)
+        {
+            object id;
+            return Read(about, "mSimDescriptionId", out id) ? ((ulong)id).ToString("X16") : "none";
+        }
+
+        private static bool Read(object from, string name, out object value)
+        {
+            value = null;
+            for (Type at = from == null ? null : from.GetType(); at != null; at = at.BaseType)
+            {
+                var field = at.GetField(name, System.Reflection.BindingFlags.Instance
+                    | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic
+                    | System.Reflection.BindingFlags.DeclaredOnly);
+                if (field == null)
+                    continue;
+                value = field.GetValue(from);
+                return true;
+            }
+            return false;
+        }
+
         private static int QueryPortalLocked(ulong lot, ulong router, ulong owner, ushort from, ushort to,
             byte locked, out uint result)
         {
@@ -123,6 +230,8 @@ namespace OpenHood.Compat
             try
             {
                 result = listener(lot, router, owner, unchecked((short)from), unchecked((short)to), locked != 0);
+                if (result == PortalIsLocked && traceLocks)
+                    TraceLock(lot, router, owner, unchecked((short)from), unchecked((short)to), locked != 0);
                 return 1;
             }
             catch (Exception error)

@@ -22,6 +22,9 @@ use crate::{
     saved_routes::{replan_unavailable, SavedRoute},
 };
 
+/// The status of a plan that found a route.
+const PLANNED: u32 = 1;
+
 type Outcome = Result<[u8; RESULT_SIZE], Unsupported>;
 
 pub(crate) mod avoidance;
@@ -106,6 +109,8 @@ pub(super) struct State {
     display: display::Options,
     events: events::Arguments,
     completed: u64,
+    /// Plans without a route by the object that asked, for the hourly trace.
+    refused_plans: RefCell<BTreeMap<u64, u32>>,
     trace: Option<Trace>,
     /// Engine fallbacks taken instead of stopping, by stage; reported without a trace.
     fallbacks: RefCell<BTreeMap<&'static str, u64>>,
@@ -137,6 +142,7 @@ impl State {
             display: display::Options::default(),
             events: events::Arguments::default(),
             completed: 0,
+            refused_plans: RefCell::default(),
             trace: Trace::new(std::env::var("OPENHOOD_ROUTE_TRACE").as_deref().ok()),
             fallbacks: RefCell::default(),
             unanimated_stairs: Default::default(),
@@ -160,6 +166,7 @@ impl State {
         self.followers.remove(&guid);
         self.stairs.remove(&guid);
         self.intervals.remove(&guid);
+        self.refused_plans.get_mut().remove(&guid);
     }
 
     pub(super) fn invalidate_lot_layout(&mut self) {
@@ -339,6 +346,10 @@ fn run_plan(
         }
         attempt.outcome = Err(Unsupported);
         attempt.stage = calls.refusal();
+    }
+    if attempt.status() != PLANNED {
+        let mut refused = reader.routes.refused_plans.borrow_mut();
+        *refused.entry(route.follower()).or_default() += 1;
     }
     if let (Some(trace), Some(slot)) = (&reader.routes.trace, slot) {
         trace.record(slot, &attempt);

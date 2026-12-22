@@ -393,9 +393,21 @@ namespace OpenHood.Compat
         // Everything after the first such call rests on a refused answer, so it proves nothing.
         private static bool liveContinueAnnounced;
 
+        /// Ends the session on a refused call, unless a scouting run keeps going.
+        private static void ContinueOrStop(string message)
+        {
+            if (!LiveContinueRequested())
+                throw new InvalidOperationException(message);
+            if (liveContinueAnnounced)
+                return;
+            liveContinueAnnounced = true;
+            Console.Error.WriteLine("LIVE_CONTINUE the session keeps going past unsupported calls");
+        }
+
         private static bool LiveContinueRequested()
         {
-            return LiveContinue() == 1;
+            // A measurement or a check without a window stays strict even when the variable is left set.
+            return LiveWindowRequested() && !SavedProfileRequested() && LiveContinue() == 1;
         }
 
         [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_live_continue", ExactSpelling = true)]
@@ -689,15 +701,7 @@ namespace OpenHood.Compat
                 {
                     CheckSavedLookupFailure(scope);
                     if (CanPostLoad(scope.Reader) != 1)
-                    {
-                        if (!LiveContinueRequested())
-                            throw new InvalidOperationException("The live saved world requested an unsupported native operation.");
-                        if (!liveContinueAnnounced)
-                        {
-                            liveContinueAnnounced = true;
-                            Console.Error.WriteLine("LIVE_CONTINUE the session keeps going past unsupported calls");
-                        }
-                    }
+                        ContinueOrStop("The live saved world requested an unsupported native operation.");
                 }, profile);
         }
 
@@ -792,7 +796,7 @@ namespace OpenHood.Compat
             ManagedTaskBridge.CheckFailures();
             ResourceBridge.CheckFailures();
             if (CanPostLoad(scope.Reader) != 1)
-                throw new InvalidOperationException("Saved world activation requested an unsupported native operation.");
+                ContinueOrStop("Saved world activation requested an unsupported native operation.");
         }
 
         private static void TraceRestoredCalendar(Assembly gameplay)
