@@ -66,7 +66,7 @@ fn stands(object: u64, position: [f32; 3], rotation: [f32; 4]) -> i8 {
 #[test]
 #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
 fn a_lot_turned_residential_gets_a_mailbox_and_a_trash_can() -> Result<()> {
-    extern "system" fn no_xml(_: *const u8, _: usize) -> *mut std::ffi::c_void {
+    extern "system" fn no_xml(_: *const u8, _: usize, _: *const u16) -> *mut std::ffi::c_void {
         std::ptr::null_mut()
     }
     extern "system" fn made(_: u64, _: *const u8, _: usize) -> i32 {
