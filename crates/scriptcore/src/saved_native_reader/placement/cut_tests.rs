@@ -164,7 +164,7 @@ fn a_sold_door_closes_its_wall_until_an_undo() {
             vec![door],
             false,
             true,
-            0.,
+            || 0.,
             false
         ));
         assert!(cuts(door).is_empty());
@@ -204,7 +204,7 @@ fn a_save_says_that_a_moved_door_is_open() {
             vec![door],
             false,
             true,
-            0.,
+            || 0.,
             false
         ));
         tool_edit::change_history(false);
@@ -231,7 +231,7 @@ fn undo_goes_back_through_moves_and_a_sale() {
             vec![door],
             false,
             true,
-            0.,
+            || 0.,
             false
         ));
         assert!(cuts(door).is_empty());
@@ -259,7 +259,7 @@ fn two_doors_in_one_wall_keep_their_own_cuts() {
             vec![first],
             false,
             true,
-            0.,
+            || 0.,
             false
         ));
         assert!(cuts(first).is_empty());

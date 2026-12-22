@@ -86,6 +86,17 @@ pub(in crate::saved_native_reader) fn restore_suspended(mut member: Member) {
     member.enter(readers.active.as_mut().unwrap(), &mut Effects::default());
 }
 
+/// Records a room without walls, floors and materials.
+#[cfg(test)]
+pub(in crate::saved_native_reader) fn record_realized(
+    lot: u64,
+    sources: &[u64],
+    created: &[u64],
+    paid: f32,
+) -> bool {
+    realized(lot, sources, created, &mut None, &mut None, paid)
+}
+
 struct Suspended {
     attachment: Option<NativeTransform>,
     position_in_index: Option<usize>,
@@ -821,12 +832,16 @@ pub(super) fn surfaces(
 
 /// Construction resources and material overrides have already been
 /// published. The caller keeps them for rollback until all managers agree.
+///
+/// `paid` is the price of all created objects. Their command keeps it, so an
+/// undo returns exactly that.
 pub(super) fn realized(
     lot: u64,
     sources: &[u64],
     created: &[u64],
     geometry: &mut Option<super::structure::Change>,
     materials: &mut Option<FinishChange>,
+    paid: f32,
 ) -> bool {
     update(|reader, effects| {
         if sources.is_empty()
@@ -867,9 +882,10 @@ pub(super) fn realized(
                 creation: true,
                 blueprint: false,
                 hand: false,
-                paid: 0.,
+                paid,
                 stowed: false,
             });
+            effects.pay(paid);
             for &id in created {
                 rooms::changes::follow(reader, id);
                 effects.event(18, id, lot);
@@ -881,13 +897,14 @@ pub(super) fn realized(
     })
 }
 
-/// `stowed` tells a move into the family inventory from a sale.
+/// `stowed` tells a move into the family inventory from a sale. `paid` is
+/// asked once the scripts know that the hand took the objects.
 pub(in crate::saved_native_reader) fn delete(
     lot: u64,
     ids: Vec<u64>,
     blueprint: bool,
     record: bool,
-    paid: f32,
+    paid: impl FnOnce() -> f32,
     stowed: bool,
 ) -> bool {
     // The original grabs an object even when a click sells it. A return after
@@ -902,6 +919,7 @@ pub(in crate::saved_native_reader) fn delete(
     } else {
         Lifted::new()
     };
+    let paid = paid();
     update(|reader, effects| {
         effects.lifted = lifted;
         let mut objects = ids
