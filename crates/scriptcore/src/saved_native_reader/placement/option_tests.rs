@@ -2,7 +2,7 @@
 //! the catalog words and the area of the game's turn-in-place jigs.
 
 use super::*;
-use crate::route_search::height::foundation::TEST_KINDS;
+use crate::route_search::{height::foundation::TEST_KINDS, world::SavedSearchWorld};
 use crate::{footprints::FootprintState, saved_native_reader::footprints::ObjectFootprint};
 use oh_formats::{
     footprint::{Area, Footprint},
@@ -1766,6 +1766,199 @@ fn a_search_sees_what_its_script_changed() {
             assert_eq!(during == before, name == "nothing", "{name}");
         });
     }
+}
+
+/// The objects of tile (1, 0) in a world of the search that keeps `learned`.
+fn shared_hits(
+    package: &Package,
+    learned: &mut crate::route_search::world_candidate::Learned,
+    mode: crate::saved_native_reader::QueryCacheMode,
+) -> Vec<u64> {
+    use crate::route_search::world_candidate::{OtherAreas, Skip};
+    let readers = READERS.lock().unwrap();
+    let reader = readers.active.as_ref().unwrap();
+    let cache = &reader.routes.cache;
+    let world = SavedSearchWorld::for_lot_queries(reader, package, cache, &|_, _| None);
+    let mut world = world.unwrap();
+    world.share_as(learned, mode);
+    let tile = [[1.1, 0.1], [1.9, 0.1], [1.9, 0.9], [1.1, 0.9]];
+    let other = OtherAreas::Placement;
+    let hits = world.area_placement_hits(LOT, &tile, 0, other, Skip::default(), |_| false);
+    hits.unwrap()
+}
+
+/// The areas of an object change without a word to any counter.
+#[test]
+fn the_check_of_the_query_cache_finds_stale_areas_and_off_keeps_none() {
+    use crate::saved_native_reader::QueryCacheMode::{Check, Off, On};
+    for (mode, noticed) in [(On, false), (Check, true), (Off, true)] {
+        with_lot(|package| {
+            let object = neighbour(FREE_MODEL, 1);
+            let learned = &mut Default::default();
+            let before = shared_hits(package, learned, mode);
+            assert!(before.contains(&object), "{mode:?}");
+            with_areas(object, vec![]);
+            let after = shared_hits(package, learned, mode);
+            assert_eq!(!after.contains(&object), noticed, "{mode:?}");
+        });
+    }
+}
+
+/// Every counter of `placement_state` on its own drops what a search kept.
+#[test]
+fn each_counter_of_the_placement_state_drops_the_kept_areas() {
+    use crate::saved_native_reader::{QueryCacheMode::On, Reader, SavedPlacedLocation};
+    type Step = fn(&mut Reader, &Arc<Package>);
+    let steps: [(&str, Step, bool); 6] = [
+        ("nothing", |_, _| {}, false),
+        (
+            "registry",
+            |reader, _| {
+                let handle = reader.world.handle_for_guid(10).unwrap();
+                assert!(reader.world.remove_saved_leaf(handle));
+            },
+            true,
+        ),
+        ("query", |reader, _| reader.query_revision += 1, true),
+        (
+            "locations",
+            |reader, _| {
+                let lot = SavedPlacedLocation {
+                    lot: LOT,
+                    level: 0,
+                    room: Some(0),
+                };
+                reader.locations.insert(7, lot);
+            },
+            true,
+        ),
+        ("package", |_, package| edit(package, FREE_MODEL), true),
+        (
+            "shapes",
+            |reader, _| {
+                let routing = reader.routing.as_mut().unwrap();
+                routing.set_footprint_registration(8, false);
+            },
+            true,
+        ),
+    ];
+    for (name, step, noticed) in steps {
+        with_lot(|_| {
+            let object = neighbour(FREE_MODEL, 1);
+            let package = crate::save_resource_scope::active_package();
+            let package = package.unwrap().unwrap();
+            let learned = &mut Default::default();
+            assert!(shared_hits(&package, learned, On).contains(&object));
+            {
+                let mut readers = READERS.lock().unwrap();
+                let reader = readers.active.as_mut().unwrap();
+                let (_, before) = reader.placement_state();
+                step(reader, &package);
+                let (_, after) = reader.placement_state();
+                let changed = (0..4).filter(|&i| before.0[i] != after.0[i]).count();
+                let changed = changed + usize::from(before.1 != after.1);
+                assert_eq!(changed, usize::from(noticed), "{name}");
+            }
+            // The kept areas would still hold the object.
+            with_areas(object, vec![]);
+            let hits = shared_hits(&package, learned, On);
+            assert_eq!(!hits.contains(&object), noticed, "{name}");
+        });
+    }
+}
+
+/// Publishes the package with `key` cut out and written again.
+fn edit(package: &Arc<Package>, key: Tgi) {
+    let entry = package.entries().iter().find(|entry| entry.tgi == key);
+    let bytes = package.read(entry.unwrap()).unwrap().into_owned();
+    publish(package, key, bytes);
+}
+
+fn publish(package: &Arc<Package>, key: Tgi, bytes: Vec<u8>) {
+    let next = package.with_overlay([(key, Some(bytes))]).unwrap();
+    let changed = [key].into();
+    crate::save_resource_scope::install_lot(package, next, &changed, || Some(())).unwrap();
+}
+
+#[test]
+fn an_edit_of_the_package_makes_its_catalogs_and_footprints_read_again() {
+    use crate::footprints::{load_from, SavedFootprint};
+    let scene = Scene {
+        replaced: vec![(JIG_MODEL, catalog_definition(0x1a, &[0; 6]))],
+        ..Scene::default()
+    };
+    with_lot_scene(FRAME, false, &scene, |_| {
+        let object = jig(JIG_MODEL);
+        let active = || {
+            crate::save_resource_scope::active_package()
+                .unwrap()
+                .unwrap()
+        };
+        let read = |package: &Package| {
+            let readers = READERS.lock().unwrap();
+            let reader = readers.active.as_ref().unwrap();
+            let cache = &reader.routes.cache;
+            let world = SavedSearchWorld::for_lot_queries(reader, package, cache, &|_, _| None);
+            let flags = world
+                .unwrap()
+                .catalog(object)
+                .unwrap()
+                .unwrap()
+                .object_flags;
+            let saved = SavedFootprint {
+                registered: true,
+                angle: Some(0.),
+                resources: [Some(FOOTPRINT), None],
+                states: [vec![1], vec![]],
+            };
+            let state = load_from(&reader.resources().footprints, saved);
+            let mut state = state.unwrap().unwrap();
+            (flags, [1, 9].map(|name| state.enable(name, true)))
+        };
+        let package = active();
+        assert_eq!(read(&package), (0, [true, false]));
+        let catalog = catalog_definition(0x1a, &[0x4000_0000, 0, 0, 0, 0, 0]);
+        publish(&package, JIG_MODEL, catalog);
+        let package = active();
+        let entry = package.entries().iter().find(|e| e.tgi == FOOTPRINT);
+        let mut footprint = package.read(entry.unwrap()).unwrap().into_owned();
+        // The name follows the tag, the version and the count of the areas.
+        let block = footprint.windows(4).position(|word| word == b"FTPT");
+        footprint[block.unwrap() + 9] = 9;
+        publish(&package, FOOTPRINT, footprint);
+        assert_eq!(read(&active()), (0x4000_0000, [false, true]));
+    });
+}
+
+/// A pose test reads the newest package for each of its runs.
+#[test]
+fn a_wall_edited_while_a_script_answers_counts_in_the_next_run() {
+    use crate::saved_native_reader::QueryCacheMode::On;
+    let learned = &mut Default::default();
+    with_lot(|_| {
+        let mut crossed = |fresh: bool| {
+            let package = crate::save_resource_scope::active_package();
+            let package = package.unwrap().unwrap();
+            let readers = READERS.lock().unwrap();
+            let reader = readers.active.as_ref().unwrap();
+            let cache = &reader.routes.cache;
+            let world = SavedSearchWorld::for_lot_queries(reader, &package, cache, &|_, _| None);
+            let mut world = world.unwrap();
+            if !fresh {
+                world.share_as(learned, On);
+            }
+            let lot = [[0., 0.], [6., 0.], [6., 4.], [0., 4.]];
+            world.area_wall(LOT, &lot, 0).unwrap()
+        };
+        let before = crossed(false);
+        for (key, bytes) in walled(FENCE).replaced {
+            let package = crate::save_resource_scope::active_package();
+            publish(&package.unwrap().unwrap(), key, bytes);
+        }
+        let after = crossed(false);
+        assert_ne!(after, before);
+        assert_eq!(after, crossed(true));
+    });
 }
 
 /// The lot with a room below tile (0, 0), and a catalog with `flags`.

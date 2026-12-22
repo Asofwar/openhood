@@ -45,9 +45,13 @@ impl Resources {
     pub(super) fn refresh(&self) {
         let revision = crate::save_resource_scope::revision();
         if self.revision.replace(revision) != revision {
-            self.catalogs.borrow_mut().clear();
-            self.footprints.clear();
+            self.forget();
         }
+    }
+
+    pub(crate) fn forget(&self) {
+        self.catalogs.borrow_mut().clear();
+        self.footprints.clear();
     }
 }
 
