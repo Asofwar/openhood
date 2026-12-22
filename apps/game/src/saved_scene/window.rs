@@ -2099,6 +2099,9 @@ mod tests {
         extern "system" fn control() -> UiControlV1 {
             CONTROL.lock().unwrap().take().unwrap_or_default()
         }
+        extern "system" fn quits() -> u32 {
+            CONTROL.lock().unwrap().map_or(0, |control| control.quit)
+        }
         unsafe extern "C" fn cursor(point: *mut [i32; 2]) -> i32 {
             let Some(place) = CURSOR.lock().unwrap().take() else {
                 return 0;
@@ -2113,7 +2116,7 @@ mod tests {
                 .any(|command| matches!(command, egui::ViewportCommand::CursorPosition(_)))
         };
         let size = egui::ViewportCommand::InnerSize(egui::vec2(640., 480.));
-        let source = hud::Source::request_fixture(control, cursor);
+        let source = hud::Source::request_fixture(control, quits, cursor);
         let (window, _) = unseen_session(source, None, [0, 0], |rig| {
             rig.drawn();
             rig.hide(3);
@@ -2124,7 +2127,7 @@ mod tests {
                 ..Default::default()
             });
             let hidden = rig.hide(8);
-            assert!(CONTROL.lock().unwrap().is_none());
+            assert!(CONTROL.lock().unwrap().is_some());
             assert!(!hidden.contains(&size) && !moves(&hidden));
             // Seen again: the size is applied once, the old move is forgotten.
             let mut seen = Vec::new();
