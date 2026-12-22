@@ -190,7 +190,7 @@ fn leave_lots(reader: &mut Reader, guid: u64) {
     let Some((group, Some(mut own))) = object.map(|o| (o.group, o.location)) else {
         return;
     };
-    super::super::motion::clear_lot_place(&mut own);
+    super::super::clear_lot_place(&mut own);
     // Only a missing object has no placement to set.
     let _ = reader.world.set_placement(guid, group, own);
 }
