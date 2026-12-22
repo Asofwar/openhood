@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::Result;
 use oh_dbpf::{Package, Tgi};
-use oh_formats::{catalog_wall, lot, types};
+use oh_formats::{catalog_wall, lot, objd::build, types};
 use oh_vfs::Vfs;
 use oh_world::lot_lighting::{
     attic_outside, write_wall_edge, CatalogWall, LightingRoof, LitWallEdge,
@@ -17,9 +17,9 @@ use oh_world::lot_lighting_job::LevelInput;
 
 use super::resource;
 
-/// Resource type of fence presets. In the original an edge of a preset that
-/// names a wall is lit as that wall; the solver does not take low walls yet.
-pub(super) const FENCE_PRESET: u32 = oh_formats::objd::build::FENCE;
+/// Resource type of fence presets. An edge of a preset that names a wall is
+/// lit as that wall.
+pub(super) const FENCE_PRESET: u32 = build::FENCE;
 /// Group of the main wall graph.
 const MAIN_GRAPH: u32 = 0x002e_7b1e;
 /// Group of the platform wall graph.
@@ -39,6 +39,8 @@ pub(super) fn catalog_key(instance: u64) -> Tgi {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Lookup {
     Found(catalog_wall::CatalogWall),
+    /// A fence preset without a low wall of its own.
+    NoWall,
     Missing,
     Unreadable,
 }
@@ -50,8 +52,6 @@ pub(super) enum Skip {
     NotWall,
     /// The catalog wall is not a plain wall or lacks the queue flag.
     Filtered,
-    /// The key names a fence preset. Its low wall, if it has one, is not lit yet.
-    Fence,
     /// The catalog wall resource is missing.
     Missing,
     /// The catalog wall resource does not parse.
@@ -64,31 +64,21 @@ pub(super) fn resolve(
     key: Tgi,
     lookup: &mut impl FnMut(Tgi) -> Lookup,
 ) -> std::result::Result<CatalogWall, Skip> {
-    if key.type_id == FENCE_PRESET {
-        // Most presets name no wall; the few that do stay unlit for now.
-        return Err(Skip::Fence);
-    }
-    if key.type_id != catalog_wall::TYPE {
+    if key.type_id != catalog_wall::TYPE && key.type_id != FENCE_PRESET {
         return Err(Skip::NotWall);
     }
     // When the key is missing the game falls back to some loaded catalog
     // wall; which one is not established, so the edge is skipped instead.
     let wall = match lookup(key) {
         Lookup::Found(wall) => wall,
+        Lookup::NoWall => return Err(Skip::NotWall),
         Lookup::Missing => return Err(Skip::Missing),
         Lookup::Unreadable => return Err(Skip::Unreadable),
     };
     if wall.field_8c != 0 {
         return Err(Skip::Filtered);
     }
-    let wall = CatalogWall {
-        kind: wall.kind,
-        flags: wall.flags,
-        shape: wall.shape,
-        platform: key == catalog_key(catalog_wall::PLATFORM),
-        pool_or_fountain: key == catalog_key(catalog_wall::POOL)
-            || key == catalog_key(catalog_wall::FOUNTAIN),
-    };
+    let wall = catalog(key, &wall);
     if !wall.queued() {
         return Err(Skip::Filtered);
     }
@@ -118,8 +108,6 @@ pub(in crate::lot_data) struct WallLightingReport {
     pub not_wall: usize,
     /// Edges dropped by the catalog wall queue filters.
     pub filtered: usize,
-    /// Edges naming a fence preset.
-    pub fences: usize,
     /// Edges whose catalog wall is missing.
     pub missing: usize,
     /// Edges whose catalog wall does not parse.
@@ -142,10 +130,6 @@ impl WallLightingReport {
                 issues.push(format!("Room lighting: {count} wall edges {what}"));
             }
         };
-        push(
-            self.fences,
-            "name fence presets, whose low walls are not lit yet",
-        );
         push(self.missing, "name catalog walls that are not installed");
         push(self.unreadable, "name unreadable catalog walls");
         push(self.off_grid, "have corners off the cell grid");
@@ -278,6 +262,33 @@ pub(in crate::lot_data) fn installed_wall(vfs: &Vfs, key: Tgi) -> Lookup {
         .map_or(Lookup::Unreadable, Lookup::Found)
 }
 
+/// Reads the wall that lights an edge: the edge's own, or the low wall of its
+/// fence preset.
+pub(super) fn installed_lit_wall(vfs: &Vfs, key: Tgi) -> Lookup {
+    if key.type_id != FENCE_PRESET {
+        return installed_wall(vfs, key);
+    }
+    let Some(entry) = vfs.get(&key) else {
+        return Lookup::Missing;
+    };
+    let preset = vfs.read(&entry).ok();
+    match preset.and_then(|data| build::fence_models(&data).ok()) {
+        Some((models, _)) => (models.wall).map_or(Lookup::NoWall, |wall| installed_wall(vfs, wall)),
+        None => Lookup::Unreadable,
+    }
+}
+
+fn catalog(key: Tgi, wall: &catalog_wall::CatalogWall) -> CatalogWall {
+    CatalogWall {
+        kind: wall.kind,
+        flags: wall.flags,
+        shape: wall.shape,
+        platform: key == catalog_key(catalog_wall::PLATFORM),
+        pool_or_fountain: key == catalog_key(catalog_wall::POOL)
+            || key == catalog_key(catalog_wall::FOUNTAIN),
+    }
+}
+
 impl WallLighting {
     /// Writes every queued edge into the solver of its first vertex's
     /// level. Edges write in queue order (main graph, then platforms), so
@@ -300,7 +311,6 @@ impl WallLighting {
                     *match skip {
                         Skip::NotWall => &mut report.not_wall,
                         Skip::Filtered => &mut report.filtered,
-                        Skip::Fence => &mut report.fences,
                         Skip::Missing => &mut report.missing,
                         Skip::Unreadable => &mut report.unreadable,
                     } += 1;
@@ -397,11 +407,19 @@ mod tests {
         );
         assert_eq!(resolve(wall(2), &mut lookup), Err(Skip::Unreadable));
         assert_eq!(resolve(wall(3), &mut lookup), Err(Skip::Missing));
+        // A preset is lit as the low wall it names.
         let fence = Tgi {
             type_id: FENCE_PRESET,
             ..wall(1)
         };
-        assert_eq!(resolve(fence, &mut lookup), Err(Skip::Fence));
+        assert_eq!(resolve(fence, &mut lookup), Err(Skip::Missing));
+        let mut lookup = |_| Lookup::NoWall;
+        assert_eq!(resolve(fence, &mut lookup), Err(Skip::NotWall));
+        let mut lookup = |_| Lookup::Found(catalog(11, 0, 0xFDCB));
+        let low = resolve(fence, &mut lookup).unwrap();
+        assert_eq!(low.category(), 5);
+        assert!(low.layers(false)[..4].iter().all(|&layer| layer));
+        let mut lookup = table(&walls);
         let zero = Tgi {
             type_id: 0,
             group: 0,

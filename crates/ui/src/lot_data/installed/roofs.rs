@@ -77,7 +77,7 @@ fn attic_edges(
             .or_insert_with(|| lookup(edge.product));
         match wall {
             Lookup::Found(wall) if wall.kind == 2 => attic.push(*edge),
-            Lookup::Found(_) => {}
+            Lookup::Found(_) | Lookup::NoWall => {}
             Lookup::Missing | Lookup::Unreadable => {
                 *skipped.entry("unknown wall product").or_insert(0) += 1;
             }

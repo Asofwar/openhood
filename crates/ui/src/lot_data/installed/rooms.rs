@@ -52,7 +52,7 @@ impl RoomLighting {
         let issues = match &self.walls {
             Ok(walls) => walls
                 .apply(&mut levels, roofs, |key| match vfs {
-                    Some(vfs) => wall_lighting::installed_wall(vfs, key),
+                    Some(vfs) => wall_lighting::installed_lit_wall(vfs, key),
                     None => wall_lighting::Lookup::Missing,
                 })
                 .issues(),
