@@ -285,7 +285,7 @@ fn the_mounted_search_uses_the_actor_body_and_samples_the_selected_street() {
     assert_eq!(model.radius, 0.75_f32.sqrt());
     for (radius, z) in [(30., 55.5), (200., 225.5)] {
         for object in [0, 17, 19, 88] {
-            let place = mounted(reader, Some(&package), object, origin, 4, radius)
+            let place = mounted(reader, Some(&package), None, object, origin, 4, radius)
                 .unwrap()
                 .unwrap();
             assert_eq!(place.position, [32., 1., z]);
@@ -301,7 +301,8 @@ fn the_mounted_search_uses_the_actor_body_and_samples_the_selected_street() {
     });
     let jig = actors::Actor::read(reader, &world, 21).unwrap().unwrap();
     assert_eq!(jig.radius, f32::INFINITY);
-    let place = mounted(reader, Some(&package), 21, origin, 4, 30.).map(|p| p.unwrap().position);
+    let place =
+        mounted(reader, Some(&package), None, 21, origin, 4, 30.).map(|p| p.unwrap().position);
     assert_eq!(place, Ok([32., 1., 55.5]));
     reader.applied_camera = None;
 
@@ -317,8 +318,9 @@ fn the_mounted_search_uses_the_actor_body_and_samples_the_selected_street() {
     let mut lane = road(1.);
     lane.points = [[1., 1.], [3., 1.], [5., 1.], [7., 1.]];
     routing.roads = Some(network(vec![lane]));
-    let drive =
-        |reader: &super::super::Reader| mounted(reader, Some(&package), 19, [2., 1., 1.], 0, 2.);
+    let drive = |reader: &super::super::Reader| {
+        mounted(reader, Some(&package), None, 19, [2., 1., 1.], 0, 2.)
+    };
     assert_eq!(drive(reader), Ok(None));
     let routing = reader.routing.as_mut().unwrap();
     for (node, point) in routing.graph.nodes.iter_mut().zip([[16, 8], [32, 24]]) {

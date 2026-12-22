@@ -277,7 +277,7 @@ impl SavedSearchWorld<'_> {
                 if registered_only && !saved.registered || !saved_active && lanes.is_none() {
                     return Ok(Projection::default());
                 }
-                if let Some(lanes) = lanes.filter(|_| !saved_active) {
+                if let Some(lanes) = lanes {
                     lanes
                 } else {
                     match footprints::load(saved.clone()).map_err(|_| Unsupported)? {
@@ -355,7 +355,8 @@ impl SavedSearchWorld<'_> {
     /// The areas of stairs, platforms, pools and built fountains, which the
     /// game generates. Every generator gives its routing areas intersection
     /// mask 8. Placement areas appear in no saved shape, so one saved active
-    /// has no answer; without one nothing exempts the object from a tile.
+    /// has no answer unless it is a lane. Without one nothing exempts the object
+    /// from a tile.
     #[cfg(native_stubs)]
     fn generated_projection(
         &self,
@@ -365,7 +366,17 @@ impl SavedSearchWorld<'_> {
         [placed, slots]: &[Vec<u32>; 2],
     ) -> Result<Projection, Unsupported> {
         let active = |words: &[u32], mask| words.iter().any(|word| word & mask == mask);
-        if mask != 6 || active(placed, 5) || active(slots, 6) {
+        if active(slots, mask) {
+            return Err(Unsupported);
+        }
+        // A lane left open in the save is closed after the load.
+        if active(placed, 5) && !self.has_lanes(state.guid)? {
+            return Err(Unsupported);
+        }
+        if mask == 5 {
+            return Ok(Projection::default());
+        }
+        if mask != 6 {
             return Err(Unsupported);
         }
         let reader = self.reader.ok_or(Unsupported)?;

@@ -38,17 +38,24 @@ pub fn contains(mut shape: RoofShape, lot: Point, point: Point, eaves: bool) -> 
 
 /// Whether the piece keeps rain and snow off the point: its outline
 /// without eaves. A round piece uses an octagon of whole tiles instead of
-/// its rim, an odd number of tiles wide around the middle of a tile.
+/// its rim, an odd number of tiles wide around the middle of a tile. A
+/// mansard with a flat top measures its longer side, the others their x.
 pub fn shelters(shape: RoofShape, lot: Point, point: Point) -> bool {
     if !matches!(shape.kind, 7..=9 | 22 | 29 | 30) {
         return contains(shape, lot, point, false);
     }
-    let centre = round_geometry(shape, lot)
+    let round = round_geometry(shape, lot);
+    let centre = round
         .centre
         .map(|v| if v.fract() == 0. { v + 0.5 } else { v });
     let [lo, hi] = round_bounds(shape, lot);
-    let eaves = if matches!(shape.kind, 7 | 8) { 1. } else { 0. };
-    let across = f64::from(std::f32::consts::SQRT_2) * f64::from(hi[0] - lo[0] - eaves);
+    let [x, z] = [0, 1].map(|i| hi[i] - lo[i]);
+    let width = match (shape.kind, round.cap) {
+        (7 | 8, _) => x - 1.,
+        (_, Some(_)) => x.max(z),
+        _ => x,
+    };
+    let across = f64::from(std::f32::consts::SQRT_2) * f64::from(width);
     let mut tiles = across.floor();
     if tiles % 2. == 0. {
         tiles -= 1.;

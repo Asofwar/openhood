@@ -1,7 +1,7 @@
 //! Which quarter tiles of a lot rain, snow and falling leaves reach.
 
 use super::{puddle_lot_fixture, PuddleLot};
-use crate::rain_puddles::{Part, PuddleLot as _};
+use crate::rain_puddles::{admissible_parts, Noise, Part, PuddleLot as _};
 use oh_dbpf::{Package, PackageWriter, Tgi};
 use oh_formats::types;
 
@@ -9,7 +9,7 @@ const ID: u64 = 0x77;
 const SIDE: u32 = 12;
 const LEVELS: u32 = 4;
 
-/// Catalog kind, start, end and level of one roof.
+/// Catalog kind, start, end and level of one roof. Kind 0 has no product.
 type Piece = (u32, [f32; 2], [f32; 2], i32);
 
 fn words(values: &[u32]) -> Vec<u8> {
@@ -34,7 +34,8 @@ fn lot(pieces: &[Piece], floors: &[u32]) -> PuddleLot {
     roof.extend(words(&[pieces.len() as u32]));
     for (index, &(kind, start, end, level)) in pieces.iter().enumerate() {
         let ordinal = index as u16 + 1;
-        keys.extend(words(&[types::ROOF_STYLE, 0, u32::from(ordinal), 0]));
+        let style_type = if kind == 0 { 0 } else { types::ROOF_STYLE };
+        keys.extend(words(&[style_type, 0, u32::from(ordinal), 0]));
         keys.extend(ordinal.to_le_bytes());
         let style = words(&[2, 24, 0, kind, 0, 0, 0.5_f32.to_bits(), 0]);
         writer
@@ -86,17 +87,71 @@ fn open(lot: &PuddleLot, part: Part) -> bool {
 #[test]
 fn a_roof_of_every_kind_keeps_snow_puddles_and_leaves_off_a_floor() {
     for kind in (1..=14).chain(17..=30) {
-        let lot = lot(&[(kind, [2., 2.], [10., 10.], 1)], &[0]);
-        let diamond = matches!(kind, 10..=14 | 17 | 23..=26 | 28);
-        // An axis-aligned box describes a diamond without area.
+        // A diagonal roof is stored by two opposite corners of its diamond.
+        let diagonal = matches!(kind, 10..=14 | 17 | 23..=26 | 28);
+        let [start, end] = if diagonal {
+            [[2., 6.], [10., 6.]]
+        } else {
+            [[2., 2.], [10., 10.]]
+        };
+        let lot = lot(&[(kind, start, end, 1)], &[0]);
         let under = part([6, 6], 1, 0);
-        if !diamond {
-            assert!(!open(&lot, under), "kind {kind}");
-            assert!(!lot.uncovered_for_leaves(under), "kind {kind}");
-        }
-        assert!(open(&lot, part([0, 0], 1, 0)), "kind {kind}");
-        assert!(lot.uncovered_for_leaves(part([0, 0], 1, 0)), "kind {kind}");
+        assert!(!open(&lot, under), "kind {kind}");
+        assert!(!lot.uncovered_for_leaves(under), "kind {kind}");
+        let beside = part(if diagonal { [2, 2] } else { [0, 0] }, 1, 0);
+        assert!(open(&lot, beside), "kind {kind}");
+        assert!(lot.uncovered_for_leaves(beside), "kind {kind}");
     }
+}
+
+#[test]
+fn a_roof_without_a_product_leaves_the_others_standing() {
+    let lot = lot(
+        &[(0, [0., 0.], [4., 4.], 1), (5, [6., 6.], [10., 10.], 1)],
+        &[0],
+    );
+    assert!(open(&lot, part([1, 1], 1, 0)));
+    let under = part([7, 7], 1, 0);
+    assert!(!open(&lot, under));
+    assert!(!lot.uncovered_for_leaves(under));
+}
+
+#[test]
+fn each_roof_failure_of_a_lot_is_named_once() {
+    let named = |id: u64| {
+        let failures = super::super::ROOF_FAILURES.lock().unwrap();
+        failures.iter().filter(|(lot, _)| *lot == id).count()
+    };
+    let ask = |id: u64, roof: Option<&[u8]>| {
+        let mut lot = lot(&[(0, [0., 0.], [4., 4.], 1)], &[0]);
+        lot.lot_id = id;
+        let mut writer = PackageWriter::new();
+        for entry in lot.package.entries() {
+            let bytes = lot.package.read(entry).unwrap();
+            let bytes = match roof {
+                Some(bad) if entry.tgi.type_id == types::LOT_ROOF => bad,
+                _ => &bytes,
+            };
+            let tgi = Tgi {
+                instance: id,
+                ..entry.tgi
+            };
+            writer.add(tgi, bytes, false).unwrap();
+        }
+        lot.package = Package::from_bytes(writer.finish().unwrap())
+            .unwrap()
+            .into();
+        assert!(open(&lot, part([1, 1], 1, 0)));
+    };
+    let id = 0x5EED_0000_0000_0123;
+    ask(id, None);
+    ask(id, None);
+    assert_eq!(named(id), 1);
+    // The table itself becomes unreadable later.
+    ask(id, Some(&[5]));
+    ask(id, Some(&[5]));
+    assert_eq!(named(id), 2);
+    assert_eq!(named(id + 1), 0);
 }
 
 #[test]
@@ -127,6 +182,24 @@ fn only_leaves_stop_at_the_eaves_of_a_higher_roof() {
     let same = lot(&[(5, [2., 2.], [10., 10.], 0)], &[0]);
     assert!(open(&same, eave));
     assert!(same.uncovered_for_leaves(eave));
+}
+
+#[test]
+fn a_roof_dries_the_whole_puddle_around_it() {
+    let noise = Noise::new(1, vec![255]).unwrap();
+    let count = |pieces: &[Piece]| {
+        let mut lot = lot(pieces, &[0]);
+        lot.heights = words(&[1, SIDE + 1, SIDE + 1, LEVELS]);
+        for level in 0..LEVELS {
+            let height = (level as f32 * 3.).to_le_bytes();
+            let vertices = (SIDE + 1) * (SIDE + 1);
+            lot.heights.extend(height.repeat(vertices as usize));
+        }
+        admissible_parts(&lot, &noise).len()
+    };
+    assert_eq!(count(&[]), (SIDE * SIDE * 4) as usize);
+    // One wet surface covers the lot and reaches under the roof.
+    assert_eq!(count(&[(5, [4., 4.], [6., 6.], 1)]), 0);
 }
 
 /// The original marks the columns under full roofs once for all levels.

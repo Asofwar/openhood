@@ -3,7 +3,7 @@
 use super::Error;
 
 /// Shapes and proxy records in the saved geometry register.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Geometry {
     records: Vec<GeometryRecord>,
     shapes: Vec<ObjectShape>,

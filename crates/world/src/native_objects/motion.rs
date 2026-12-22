@@ -76,14 +76,14 @@ impl SavedPose {
         self.recorded_child(slot, None, local)
     }
 
-    fn valid(&self) -> bool {
+    pub(super) fn valid(&self) -> bool {
         finite_matrix(&self.matrix)
-            && self
-                .transform
-                .position
-                .iter()
-                .chain(&self.transform.rotation)
-                .all(|v| v.is_finite())
+            && [self.transform, self.body].iter().all(|pose| {
+                pose.position
+                    .iter()
+                    .chain(&pose.rotation)
+                    .all(|v| v.is_finite())
+            })
     }
 }
 

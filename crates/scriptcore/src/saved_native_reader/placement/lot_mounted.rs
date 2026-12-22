@@ -29,7 +29,7 @@ use std::{cell::OnceCell, collections::HashSet};
 
 #[cfg(test)]
 #[path = "lot_tests.rs"]
-mod tests;
+pub(in crate::saved_native_reader) mod tests;
 
 /// MustHaveLineOfSightToCenter.
 const IN_SIGHT: u32 = 1;

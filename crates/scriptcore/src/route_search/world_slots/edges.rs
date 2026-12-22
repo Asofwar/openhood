@@ -101,6 +101,27 @@ impl Pair {
 }
 
 impl SavedSearchWorld<'_> {
+    /// How the pairs of a platform or a pool stand; `None` for any other
+    /// object.
+    fn edge_pair(&self, lot: u64, object: u64) -> Result<Option<Pair>, Unsupported> {
+        Ok(if self.is_platform_owner(lot, object)? {
+            Some(PLATFORM)
+        } else if self.is_pool_owner(lot, object)? {
+            Some(POOL)
+        } else {
+            None
+        })
+    }
+
+    /// Whether the engine builds lanes on the sides of the object. A save
+    /// may keep one of their areas enabled, but the original builds them
+    /// anew when it loads the lot, all disabled.
+    #[cfg(native_stubs)]
+    pub(crate) fn has_lanes(&self, object: u64) -> Result<bool, Unsupported> {
+        let lot = self.slot_lot(object).ok_or(Unsupported)?;
+        Ok(self.edge_pair(lot, object)?.is_some())
+    }
+
     /// The pairs of slots of a platform or a pool; empty for any other object.
     fn edge_slots(&self, object: u64) -> Result<Vec<(Pair, [StaticSlot; 2])>, Unsupported> {
         let Some((lot, routing)) = self.slot_lot(object).zip(self.routing) else {
@@ -110,11 +131,7 @@ impl SavedSearchWorld<'_> {
         if portals.peek().is_none() {
             return Ok(Vec::new());
         }
-        let pair = if self.is_platform_owner(lot, object)? {
-            PLATFORM
-        } else if self.is_pool_owner(lot, object)? {
-            POOL
-        } else {
+        let Some(pair) = self.edge_pair(lot, object)? else {
             return Ok(Vec::new());
         };
         let view = self.lot(lot).ok_or(Unsupported)?;
@@ -139,9 +156,12 @@ impl SavedSearchWorld<'_> {
 
     /// The placement areas around the slots of a platform or a pool, outer
     /// and inner in turn: squares of one metre along the axes of the owner,
-    /// disabled as the engine makes them.
+    /// disabled as the engine makes them. `None` for any other object.
     #[cfg(native_stubs)]
-    pub(crate) fn lane_areas(&self, object: u64) -> Result<Vec<Area>, Unsupported> {
+    pub(crate) fn lane_areas(&self, object: u64) -> Result<Option<Vec<Area>>, Unsupported> {
+        if !self.has_lanes(object)? {
+            return Ok(None);
+        }
         const HALF: f32 = 0.5;
         let area = |slot: &StaticSlot, level_offset| {
             let [x, z] = [slot.matrix[0][3], slot.matrix[2][3]];
@@ -162,12 +182,13 @@ impl SavedSearchWorld<'_> {
             }
         };
         let pairs = self.edge_slots(object)?;
-        Ok(pairs
+        let areas = pairs
             .iter()
             .flat_map(|(pair, [outside, inside])| {
                 [area(outside, pair.outside_level), area(inside, 0)]
             })
-            .collect())
+            .collect();
+        Ok(Some(areas))
     }
 }
 

@@ -321,6 +321,56 @@ fn parent_destruction_releases_bone_and_slot_children_and_resolves_their_subtree
 }
 
 #[test]
+fn an_effect_is_hidden_while_its_parent_is_faded_out() -> Result<()> {
+    use crate::native_objects::appearance::{Appearance, Command};
+    let mut world = NativeObjects::from_saved([owner(1)])?;
+    world.restore_appearance(1, Appearance::from_catalog(true, true));
+    world.insert_dynamic(object(3, None))?;
+    world.restore_appearance(3, Appearance::from_catalog(false, true));
+    assert!(world.insert_effect(3, Effect::new("fixture".into())));
+    let link = NativeTransform {
+        position: [0.; 3],
+        rotation: [0., 0., 0., 1.],
+        parent: Some(NativeParent {
+            guid: 1,
+            slot_hash: SEAT,
+            flags: [0, 0],
+        }),
+    };
+    let frame = NativeSlotFrame {
+        matrix: SLOT,
+        bone_hash: 0,
+        resting_bone_frame: None,
+    };
+    assert!(world.attach_effect_to_saved_slot(3, link, frame));
+    let fade = |world: &mut NativeObjects, target, duration, steps: &[f32]| {
+        world.update_appearance(1, Command::Opacity { target, duration });
+        let mut hidden = Vec::new();
+        for &seconds in steps {
+            world.advance_material_blends(seconds);
+            hidden.push(world.effect(3).unwrap().hidden);
+        }
+        hidden
+    };
+    world.advance_material_blends(0.);
+    // The scene looks at the parent when its opacity passes a step, here at
+    // 0.25 and at zero, and not at 0.15.
+    let out = fade(&mut world, 0., 1., &[0.5, 0.25, 0.1, 0.15]);
+    assert_eq!(out, [false, false, false, true]);
+    assert_eq!(world.effect(3).unwrap().hide_events(), 1);
+    // On the way back it looks at 0.1 and at 0.5.
+    let back = fade(&mut world, 1., 1., &[0.1, 0.15, 0.25, 0.5]);
+    assert_eq!(back, [true, true, false, false]);
+    assert_eq!(fade(&mut world, 0.15, 0., &[0.]), [true]);
+    assert!(!world.set_effect_never_hide(3, true).unwrap().hidden);
+    assert!(world.set_effect_never_hide(3, false).unwrap().hidden);
+    assert_eq!(world.detach_from_parent(3), Some(true));
+    world.advance_material_blends(0.);
+    assert!(!world.effect(3).unwrap().hidden);
+    Ok(())
+}
+
+#[test]
 fn effects_follow_attachment_order_with_no_duplicate_for_an_offset_update() -> Result<()> {
     use crate::native_objects::appearance::Appearance;
     let mut world = NativeObjects::from_saved([owner(1), child(2, 1, SEAT, [1, 0])])?;
@@ -432,5 +482,122 @@ fn a_body_composes_the_static_frames_of_every_link_above_it() -> Result<()> {
         Some(Attached)
     );
     assert_eq!(bodies(&world), [1010., 1110., 1110.5]);
+    Ok(())
+}
+
+/// A steering owner 1 half a turn about Y with child 2 on an animated joint
+/// and grandchild 3 in the child's plain slot. The joint shows the child one
+/// metre up; its static frame is ten metres up and three forward.
+fn turned_holder() -> Result<NativeObjects> {
+    use crate::native_objects::SlotAttachment::Attached;
+    let lift = |up, forward| [[1., 0., 0., 0.], [0., 1., 0., up], [0., 0., 1., forward]];
+    let local = |parent| NativeTransform {
+        position: [0.; 3],
+        rotation: [0., 0., 0., 1.],
+        parent: Some(seat(parent)),
+    };
+    let mut root = owner(1);
+    root.spatial.steering = true;
+    let transform = root.transform.as_mut().unwrap();
+    transform.position = [20., 0., 30.];
+    transform.rotation = [0., 1., 0., 0.];
+    let mut world = NativeObjects::from_saved([root, owner(2), owner(3)])?;
+    assert_eq!(
+        world.attach_with_record(2, local(1), lift(1., 0.), lift(10., 3.), true, false),
+        Some(Attached)
+    );
+    assert_eq!(
+        world.attach_to_slot(3, seat(2), lift(0.5, 1.), true),
+        Some(Attached)
+    );
+    Ok(world)
+}
+
+#[test]
+fn a_turned_holder_and_a_route_step_carry_the_static_chain() -> Result<()> {
+    let mut world = turned_holder()?;
+    let bodies =
+        |world: &NativeObjects| [2, 3].map(|id| world.body_insertion(id).unwrap().position);
+    assert_eq!(bodies(&world), [[20., 10., 27.], [20., 10.5, 26.]]);
+    assert_eq!(
+        world.set_route_pose(1, [40., 0., 30.], [0., 0., 0., 1.], |_, _| None),
+        Some(true)
+    );
+    assert_eq!(bodies(&world), [[40., 10., 33.], [40., 10.5, 34.]]);
+    assert_eq!(world.world_pose(2).unwrap().position, [40., 1., 30.]);
+    Ok(())
+}
+
+#[test]
+fn transform_edits_read_and_write_the_static_pose() -> Result<()> {
+    let mut world = turned_holder()?;
+    // Every reader of the Transform sees the static pose, not the shown one.
+    assert_eq!(
+        world.saved_world_transform(2).unwrap().position,
+        [20., 10., 27.]
+    );
+    assert_eq!(world.transform_pose(3).unwrap().position, [20., 10.5, 26.]);
+    assert_eq!(world.world_pose(2).unwrap().position, [20., 1., 30.]);
+    let (mut local, frame) = world.edit_frame(2).unwrap();
+    assert_eq!(frame.unwrap().position, [20., 10., 27.]);
+    local.position = [1., 0., 0.];
+    world.write_edit_pose(2, local).unwrap();
+    assert_eq!(
+        world.body_insertion(2).unwrap().position,
+        frame.unwrap().compose_child(local).position
+    );
+    Ok(())
+}
+
+#[test]
+fn a_detached_joint_child_stands_at_its_static_pose() -> Result<()> {
+    let mut world = turned_holder()?;
+    assert_eq!(world.detach_from_parent(2), Some(true));
+    for pose in [
+        world.world_pose(2).unwrap().position,
+        world.body_insertion(2).unwrap().position,
+    ] {
+        assert_eq!(pose, [20., 10., 27.]);
+    }
+    assert_eq!(world.body_insertion(3).unwrap().position, [20., 10.5, 26.]);
+    Ok(())
+}
+
+#[test]
+fn a_non_finite_static_frame_is_rejected() -> Result<()> {
+    let mut world = NativeObjects::from_saved([owner(1), owner(2)])?;
+    let local = NativeTransform {
+        position: [0.; 3],
+        rotation: [0., 0., 0., 1.],
+        parent: Some(seat(1)),
+    };
+    let mut record = SLOT;
+    record[1][3] = f32::NAN;
+    assert_eq!(
+        world.attach_with_record(2, local, SLOT, record, true, false),
+        None
+    );
+    assert_eq!(world.slot_occupant(1, SEAT), None);
+    Ok(())
+}
+
+#[test]
+fn a_saved_bone_link_uses_the_frame_of_its_bone() -> Result<()> {
+    let slot = |height| [[1., 0., 0., 0.], [0., 1., 0., height], [0., 0., 1., 0.]];
+    let objects = [
+        owner(1),
+        child(2, 1, SEAT, [0, 1]),
+        child(3, 1, SEAT, [1, 0]),
+        child(4, 1, SEAT + 1, [0, 1]),
+    ];
+    // A bone and a slot may share the hash. Bone SEAT + 1 is absent.
+    let frames = [((1, SEAT, true), slot(5.)), ((1, SEAT, false), slot(2.))];
+    let mut world = NativeObjects::from_saved_with_links(objects, frames)?;
+    let lifts = [2, 3, 4].map(|id| {
+        let base = world.world_pose(1).unwrap().position[1] + 2.;
+        world.world_pose(id).map(|pose| pose.position[1] - base)
+    });
+    assert_eq!(lifts, [Some(5.), Some(2.), None]);
+    assert_eq!(world.detach_from_parent(2), Some(true));
     Ok(())
 }

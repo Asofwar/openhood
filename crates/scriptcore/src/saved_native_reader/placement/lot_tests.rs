@@ -82,7 +82,10 @@ fn words(values: &[u32]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
-fn catalog_definition(version: u32, placement: &[u32]) -> Vec<u8> {
+pub(in crate::saved_native_reader) fn catalog_definition(
+    version: u32,
+    placement: &[u32],
+) -> Vec<u8> {
     level_key_definition(version, placement, 0)
 }
 
@@ -2469,9 +2472,9 @@ fn a_footprint_of_selector_18_blocks_the_outline_and_own_areas() {
 
 #[test]
 fn the_hourly_trace_reads_the_place_and_the_route_of_a_sim() {
-    use crate::saved_native_reader::routes::follow::oh_sim_hour_v1 as read;
+    use crate::saved_native_reader::routes::follow::oh_sim_hour_v2 as read;
     with_lot_scene([0., 5., 0., 0.], false, &Scene::default(), |_| {
-        let mut out = [0.; 5];
+        let mut out = [0.; 9];
         let mut carrier = 9;
         assert_eq!(read(7, None, None), -1);
         assert_eq!(read(7, Some(&mut out), Some(&mut carrier)), 0);
@@ -2481,7 +2484,20 @@ fn the_hourly_trace_reads_the_place_and_the_route_of_a_sim() {
         reader.routes.add_test_follower(7);
         drop(lock);
         assert_eq!(read(7, Some(&mut out), Some(&mut carrier)), 1);
-        assert!(out.iter().all(|v| v.is_finite()));
+        assert!(out[..5].iter().all(|v| v.is_finite()));
+        let mut shows = |target| {
+            use oh_world::native_objects::appearance::{Appearance, Command};
+            let mut lock = READERS.lock().unwrap();
+            let world = &mut lock.active.as_mut().unwrap().world;
+            world.restore_appearance(7, Appearance::from_catalog(true, true));
+            let duration = 0.;
+            world.update_appearance(7, Command::Opacity { target, duration });
+            world.advance_material_blends(0.);
+            drop(lock);
+            assert_eq!(read(7, Some(&mut out), Some(&mut carrier)), 1);
+            [out[5], out[6]]
+        };
+        assert_eq!([shows(1.), shows(0.)], [[1., 1.], [0., 0.]]);
         // Only this Sim's own plans without a route count, each of them once.
         for (follower, total) in [(7, 1.), (10, 1.), (7, 2.)] {
             let route = crate::saved_native_reader::create_routes::create(follower, 0x2110);
@@ -2500,7 +2516,7 @@ fn the_hourly_trace_reads_the_place_and_the_route_of_a_sim() {
             .clone();
         // An unknown object has no place, and asking is no unsupported call.
         assert_eq!(read(0xdead, Some(&mut out), Some(&mut carrier)), 0);
-        assert!(out[..4].iter().all(|v| v.is_nan()));
+        assert!(out[..4].iter().chain(&out[5..]).all(|v| v.is_nan()));
         let lock = READERS.lock().unwrap();
         assert_eq!(lock.active.as_ref().unwrap().unimplemented, calls);
         let child = lock.active.as_ref().unwrap().world.handle_for_guid(10);

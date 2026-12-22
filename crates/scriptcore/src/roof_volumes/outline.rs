@@ -48,26 +48,33 @@ impl Roofs {
         })
     }
 
-    /// Every piece with its product resolved.
-    pub(crate) fn plan(mut self, package: &Package) -> Result<RoofPlan> {
+    /// The pieces whose products resolve, and why the others did not.
+    pub(crate) fn plan(mut self, package: &Package) -> (RoofPlan, Vec<anyhow::Error>) {
         let mut pieces = Vec::new();
+        let mut failures = Vec::new();
         if let Some(roof) = &self.roof {
             for piece in &roof.pieces {
                 let kind = match self.styles.get(&piece.shape_ref) {
                     Some(kind) => *kind,
-                    None => {
-                        let kind = style_kind(package, self.id, &mut self.keys, piece.shape_ref)?;
-                        self.styles.insert(piece.shape_ref, kind);
-                        kind
-                    }
+                    None => match style_kind(package, self.id, &mut self.keys, piece.shape_ref) {
+                        Ok(kind) => {
+                            self.styles.insert(piece.shape_ref, kind);
+                            kind
+                        }
+                        Err(error) => {
+                            failures.push(error);
+                            continue;
+                        }
+                    },
                 };
                 pieces.push((piece.floors[0], shape(roof, piece, kind)));
             }
         }
-        Ok(RoofPlan {
+        let plan = RoofPlan {
             lot: self.lot,
             pieces,
-        })
+        };
+        (plan, failures)
     }
 
     /// `package` is the one these roofs were read from.
@@ -99,6 +106,7 @@ impl Roofs {
 
 /// The roofs of one lot as the weather meets them.
 #[cfg(native_stubs)]
+#[derive(Default)]
 pub(crate) struct RoofPlan {
     lot: Point,
     /// Level and shape.

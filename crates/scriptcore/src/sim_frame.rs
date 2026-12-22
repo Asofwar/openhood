@@ -259,6 +259,22 @@ pub type VisitSimFrameV4 =
     extern "system" fn(u64, Option<NeedSimModelV1>, Option<SimSinkV4>, *mut c_void) -> i32;
 pub const SYMBOL_V4: &[u8] = b"oh_saved_visit_sim_pose_v4\0";
 
+/// V4 and how much of the model its scripts let through: 0 is transparent,
+/// 1 is solid. V5 also visits the transparent Sims, which V2 to V4 leave out:
+/// they are not drawn, but their effects and props still need their place.
+#[repr(C)]
+pub struct SimActorV5 {
+    pub base: SimActorV4,
+    pub opacity: f32,
+}
+
+/// Receives one borrowed V5 snapshot.
+pub type SimSinkV5 = extern "system" fn(*mut c_void, *const SimActorV5);
+/// Returns the placement count or a negative value on error.
+pub type VisitSimFrameV5 =
+    extern "system" fn(u64, Option<NeedSimModelV1>, Option<SimSinkV5>, *mut c_void) -> i32;
+pub const SYMBOL_V5: &[u8] = b"oh_saved_visit_sim_pose_v5\0";
+
 #[cfg(target_pointer_width = "64")]
 #[test]
 fn actor_records_extend_the_previous_abi_without_reordering_it() {
@@ -273,6 +289,9 @@ fn actor_records_extend_the_previous_abi_without_reordering_it() {
     assert_eq!(offset_of!(SimActorV4, base), 0);
     assert_eq!(offset_of!(SimActorV4, translations), 112);
     assert_eq!(size_of::<SimActorV4>(), 128);
+    assert_eq!(offset_of!(SimActorV5, base), 0);
+    assert_eq!(offset_of!(SimActorV5, opacity), 128);
+    assert_eq!(size_of::<SimActorV5>(), 136);
     assert_eq!(offset_of!(JointTranslationV1, translation), 4);
     assert_eq!(size_of::<JointTranslationV1>(), 16);
 }
