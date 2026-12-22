@@ -121,6 +121,11 @@ pub const GET_LIVE_VIEW_SYMBOL_V1: &[u8] = b"openhood_get_live_view_v1\0";
 pub type GetEditedLotV1 = extern "system" fn() -> u64;
 pub const GET_EDITED_LOT_SYMBOL_V1: &[u8] = b"openhood_edited_lot_v1\0";
 
+/// Whether the world is in Build mode, which keeps doors and windows in sight
+/// when it lowers walls. Buy and Blueprint modes do not.
+pub type BuildModeV1 = extern "system" fn() -> i32;
+pub const BUILD_MODE_SYMBOL_V1: &[u8] = b"openhood_build_mode_v1\0";
+
 /// Moves a world point into the stationary frame of a houseboat's lot.
 pub type PointOnHouseboatV1 = extern "system" fn(u64, Option<&mut [f32; 3]>);
 pub const POINT_ON_HOUSEBOAT_SYMBOL_V1: &[u8] = b"openhood_point_on_houseboat_v1\0";

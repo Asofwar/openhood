@@ -5,7 +5,7 @@ use crate::route_plan::Unsupported;
 #[cfg(native_stubs)]
 pub(super) mod allowance;
 #[cfg(native_stubs)]
-mod areas;
+pub(super) mod areas;
 #[cfg(native_stubs)]
 mod depth;
 #[cfg(native_stubs)]
@@ -29,6 +29,27 @@ pub(crate) use platform::is_on_platform;
 pub(super) use subject::{support_failure, PlacementSubject, PlacementTest, Refusal};
 #[cfg(test)]
 mod tests;
+
+/// Package resources the queries of one mounted save read again and again.
+/// They depend on their key until an edit or an import changes the world.
+#[cfg(native_stubs)]
+#[derive(Default)]
+pub(crate) struct Resources {
+    revision: std::cell::Cell<u64>,
+    pub(crate) catalogs: crate::route_search::world_slots::CatalogCache,
+    pub(crate) footprints: crate::footprints::Files,
+}
+
+#[cfg(native_stubs)]
+impl Resources {
+    pub(super) fn refresh(&self) {
+        let revision = crate::save_resource_scope::revision();
+        if self.revision.replace(revision) != revision {
+            self.catalogs.borrow_mut().clear();
+            self.footprints.clear();
+        }
+    }
+}
 
 const DIRECTIONS: [[i32; 2]; 8] = [
     [1, 0],

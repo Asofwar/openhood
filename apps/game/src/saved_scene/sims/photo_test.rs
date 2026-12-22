@@ -121,7 +121,9 @@ fn a_photo_frames_a_posed_offscreen_actor_without_advancing_the_live_view() -> R
 }
 
 thread_local! {
-    static SIM: std::cell::Cell<([f32; 3], f32)> = const { std::cell::Cell::new(([0.; 3], 1.)) };
+    /// Level, place and opacity.
+    static SIM: std::cell::Cell<(i32, [f32; 3], f32)> =
+        const { std::cell::Cell::new((0, [0.; 3], 1.)) };
 }
 
 extern "system" fn sim_source(
@@ -133,14 +135,14 @@ extern "system" fn sim_source(
     let (Some(need), Some(sink)) = (need, sink) else {
         return -1;
     };
-    let (place, opacity) = SIM.get();
+    let (level, place, opacity) = SIM.get();
     let actor = abi::SimActorV5 {
         base: SimActorV4 {
             base: SimActorV3 {
                 base: SimActorV2 {
                     guid: 12,
                     handle: 7,
-                    level: 0,
+                    level,
                     world: [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.], place],
                     status: abi::READY,
                     samples: [].as_slice().into(),
@@ -191,7 +193,7 @@ fn the_window_stays_on_a_followed_sim_that_turns_transparent_in_a_house() -> Res
     viewport.follow_away(12, place);
     let mut seen = Vec::new();
     for opacity in [1., 0., 1.] {
-        SIM.set((place, opacity));
+        SIM.set((0, place, opacity));
         let source = Some(Source::V5(sim_source));
         let focus = scene.prepare(source, lot_id, lot, gpu, &renderer.preview, Some(12))?;
         assert_eq!(scene.actors[&7].shown, opacity > 0.);
@@ -208,5 +210,30 @@ fn the_window_stays_on_a_followed_sim_that_turns_transparent_in_a_house() -> Res
     let feet = Vec3::from_array(lot.particle_position(place, false).context("place")?);
     let above = Vec3::from_array(camera.target()) - feet;
     assert!((above - Vec3::Y * crate::saved_scene::window::BODY_MIDDLE).length() < 1e-3);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a local wgpu adapter, no game data"]
+fn a_transparent_actor_keeps_its_place_and_is_neither_drawn_nor_covered() -> Result<()> {
+    let renderer = SavedSceneRenderer::open()?;
+    let gpu = (&renderer.device, &renderer.queue);
+    let mut lot = open_courtyard(demo::courtyard(), gpu, &renderer.preview)?;
+    lot.place_in_world([0.; 3]);
+    let mut scene = Scene::default();
+    let pipelines = Pipelines::get(&mut scene.pipelines, gpu.0)?;
+    let (mesh, skin) = triangle(&renderer, &pipelines.skinning)?;
+    lot.set_actor_mesh(7, mesh);
+    scene.actors.insert(7, actor(12, skin)?);
+    let everyone = std::iter::once(0).collect();
+    for (opacity, shown) in [(1., true), (0.5, true), (0., false), (1., true)] {
+        SIM.set((1, [3., 0., 5.], opacity));
+        let source = Some(Source::V5(sim_source));
+        scene.prepare(source, 1, &mut lot, gpu, &renderer.preview, None)?;
+        assert_eq!(lot.photo_character(7).is_some(), shown, "{opacity}");
+        let covered = scene.mosaic_bounds(&everyone).len();
+        assert_eq!(covered, usize::from(shown), "{opacity}");
+        assert!(scene.particle_anchors.contains_key(&12));
+    }
     Ok(())
 }

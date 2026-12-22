@@ -310,6 +310,18 @@ impl WallGeometry<'_> {
         }
     }
 
+    /// Closes the raised end of every sloped column with an opening above that opening,
+    /// where the next wall goes on.
+    pub fn close_above_openings(&self, mesh: &mut Mesh, top: [f32; 2]) {
+        for column in self.columns().windows(2) {
+            let [left, right] = [column[0], column[1]];
+            let top = self.column_top(left, right, top);
+            if top[0] != top[1] {
+                self.close_above_opening(mesh, [left, right], top);
+            }
+        }
+    }
+
     /// Emits the section of the wall above the opening of a sloped column, at its
     /// raised end.
     fn close_above_opening(&self, mesh: &mut Mesh, [left, right]: [f32; 2], top: [f32; 2]) {
@@ -341,8 +353,7 @@ impl WallGeometry<'_> {
     }
 
     /// Emits the cap at the heights `top` of both ends, leaving out columns opened up
-    /// to the top. A sloped column with an opening has its cap under the opening, and
-    /// closes the raised end above it, where the next wall goes on.
+    /// to the top. A sloped column with an opening has its cap under the opening.
     ///
     /// The cap is split along the wall line into a front and a back half. A half is
     /// emitted only if `keep` accepts a point a quarter meter out on its side, at the
@@ -359,7 +370,6 @@ impl WallGeometry<'_> {
             let top = if closed {
                 top
             } else if top[0] != top[1] {
-                self.close_above_opening(mesh, [left, right], top);
                 let Some(span) = last else { continue };
                 span
             } else {
@@ -699,6 +709,7 @@ mod tests {
             assert_eq!(highest(&sides, &|x| x != end), 0.2);
             let mut cap = Mesh::default();
             geometry.cap(&mut cap, top, |_| true);
+            geometry.close_above_openings(&mut cap, top);
             assert_eq!(highest(&cap, &|x| x != end), 0.2);
             // The section of the next wall over the opening is closed at the joint.
             let section: Vec<_> = (cap.positions.iter().zip(&cap.normals))

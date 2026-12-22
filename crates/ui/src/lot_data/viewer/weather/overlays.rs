@@ -155,6 +155,10 @@ impl Kind {
             shape.push(Cover {
                 leaves: 0,
                 snow: 0,
+                snow_quarters: match self {
+                    Self::Leaves => 0,
+                    Self::Snow => cell.snow_quarters,
+                },
                 ..cell
             });
         }
@@ -176,15 +180,34 @@ impl Kind {
             } else {
                 [1, 2, 3, 1, 3, 0]
             };
-            let positions = [[x, z], [x, z + 1.], [x + 1., z + 1.], [x + 1., z]];
-            vertices.extend(order.map(|index| {
-                let [x, z] = positions[index];
-                BurntVertex {
-                    position: [x, cell.heights[index] + 0.01, z],
-                    room: [0., 0., 0., code],
-                    light_uv: [0.; 2],
+            // The centre lies on that diagonal, which is the higher one.
+            let centre = (nw + se).max(sw + ne) / 2.;
+            let corners = [
+                [x, nw, z],
+                [x, sw, z + 1.],
+                [x + 1., se, z + 1.],
+                [x + 1., ne, z],
+                [x + 0.5, centre, z + 0.5],
+            ];
+            let mut push = |indices: &[usize]| {
+                vertices.extend(indices.iter().map(|&index| {
+                    let [x, y, z] = corners[index];
+                    BurntVertex {
+                        position: [x, y + 0.01, z],
+                        room: [0., 0., 0., code],
+                        light_uv: [0.; 2],
+                    }
+                }));
+            };
+            if matches!(self, Self::Leaves) || cell.snow_quarters == 15 {
+                push(&order);
+                continue;
+            }
+            for (side, quarter) in [8, 4, 2, 1].into_iter().enumerate() {
+                if cell.snow_quarters & quarter != 0 {
+                    push(&[side, (side + 1) % 4, 4]);
                 }
-            }));
+            }
         }
         vertices
     }
@@ -268,11 +291,12 @@ mod tests {
             cell: [63, 5],
             heights: [1., 2., 3., 4.],
             leaves: 87,
-            snow: 0,
+            ..Default::default()
         };
         let edge = Cover {
             cell: [0, 63],
             snow: 200,
+            snow_quarters: 15,
             ..Default::default()
         };
         let (shape, mask) = Kind::Leaves.mask(&[leaf, edge]);
@@ -281,6 +305,35 @@ mod tests {
         assert_eq!((mask[4032], frost[383]), (0, 0));
         assert_eq!(Kind::Leaves.triangles(&shape).len(), 6);
         assert_eq!(snow[0].cell, [0, 63]);
+        assert_eq!(Kind::Snow.triangles(&snow).len(), 6);
         assert_eq!(Kind::Leaves.mask(&[Cover { leaves: 1, ..leaf }]).0, shape);
+    }
+
+    #[test]
+    fn snow_draws_only_the_open_quarters_on_the_floor_surface() {
+        let cell = Cover {
+            cell: [2, 5],
+            snow: 200,
+            // Towards -z and towards -x.
+            snow_quarters: 1 | 8,
+            heights: [1., 2., 3., 2.5],
+            ..Default::default()
+        };
+        let (shape, _) = Kind::Snow.mask(&[cell]);
+        let drawn: Vec<_> = Kind::Snow
+            .triangles(&shape)
+            .iter()
+            .map(|vertex| vertex.position)
+            .collect();
+        let [nw, sw, ne] = [[2., 1.01, 5.], [2., 2.01, 6.], [3., 2.51, 5.]];
+        // The floor folds along the higher diagonal, from 2 to 2.5.
+        let centre = [2.5, 2.26, 5.5];
+        assert_eq!(drawn, [nw, sw, centre, ne, nw, centre]);
+        // Another set of quarters needs new geometry.
+        let other = Cover {
+            snow_quarters: 1,
+            ..cell
+        };
+        assert_ne!(Kind::Snow.mask(&[other]).0, shape);
     }
 }

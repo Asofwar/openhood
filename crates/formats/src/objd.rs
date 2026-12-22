@@ -87,13 +87,21 @@ pub struct Object {
     pub placement_masks: u64,
 }
 
-/// OnWall (`0x4000`), WallAtMinZEdge (`0x0002`) and CanBeMovedUpDownOnWall (`0x20000`), as
-/// named by s3pi. In walls-down captures of the original client the objects with all three
-/// bits (wall sconces) disappear with the walls, while wall mirrors (`0xCC02`) and a smoke
-/// alarm (`0x4002`) stay visible above the lowered walls.
-pub const LOWERED_WITH_WALL: u32 = 0x0002_4002;
-/// Observed on every fence gate and on no door or window.
+/// Object flag of the products that go out of sight with a lowered wall.
+pub const HIDE_WHEN_WALL_DOWN: u32 = 0x40;
+/// Wall placement bit of every fence gate and of no door or window.
 pub const FENCE_GATE: u32 = 0x1000;
+/// Object flag of doors that the build categories do not name.
+const DOOR_FLAG: u32 = 0x0010_0000;
+/// Build categories of doors, windows, garage doors and arches.
+const OPENING_CATEGORIES: u32 = 0x4000_010e;
+/// Wall placement bits that name the tile sides which need a wall, and all side bits
+/// together with the ones that must have none.
+const WALL_SIDES: u32 = 0x3f;
+const ALL_SIDES: u32 = 0xfff;
+/// The back side of the tile.
+const BACK_SIDE: u32 = 0x2;
+const ON_WALL: u32 = 0x4000;
 
 /// Catalog-controlled opening in a building surface.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -191,11 +199,28 @@ impl Object {
         self.show_in_catalog && (self.function_categories != 0 || self.room_categories != 0)
     }
 
-    /// Disappears with lowered walls: wall-height objects that slide up and down the wall,
-    /// and objects that fill a wall opening (doors and windows) other than fence gates.
+    /// Disappears with the lowered wall it stands on. The product's own flag decides,
+    /// neither its category nor the window or shelf it belongs to. One without a wall
+    /// placement stands on no wall.
     pub fn hidden_by_lowered_walls(&self) -> bool {
-        self.wall_placement & LOWERED_WITH_WALL == LOWERED_WITH_WALL
-            || (!self.wall_cutouts.is_empty() && self.wall_placement & FENCE_GATE == 0)
+        self.object_flags & HIDE_WHEN_WALL_DOWN != 0
+            && self.wall_placement != 0
+            && self.wall_placement & FENCE_GATE == 0
+    }
+
+    /// Whether the product fills an opening: a door, a window or an arch. Build mode
+    /// leaves these in place when it lowers walls.
+    pub fn fills_opening(&self) -> bool {
+        self.object_flags & DOOR_FLAG != 0 || self.build_categories & OPENING_CATEGORIES != 0
+    }
+
+    /// Whether a product without wall cutouts stands with its back to a wall. One that
+    /// names no side at all but hangs on a wall does too.
+    pub fn backs_onto_wall(&self) -> bool {
+        match self.wall_placement & ALL_SIDES {
+            0 => self.wall_placement & ON_WALL != 0,
+            sides => sides & WALL_SIDES & BACK_SIDE != 0,
+        }
     }
 }
 

@@ -20,7 +20,7 @@ mod created_shapes;
 #[path = "lane_tests.rs"]
 mod lanes;
 #[path = "option_tests.rs"]
-mod options;
+pub(in crate::saved_native_reader) mod options;
 #[path = "sight_tests.rs"]
 mod sight;
 #[path = "special_lot_tests.rs"]
@@ -507,6 +507,8 @@ fn with_lot_kind(frame: [f32; 4], houseboat: bool, run: impl FnOnce(&Package)) {
 struct Scene<'a> {
     /// World position of the Sim (GUID 7).
     sim: [f32; 3],
+    /// Where the frame of the Sim's group was when its pose was stored.
+    sim_origin: [f32; 3],
     /// The lot's saved modular stairs resource.
     stairs: Option<&'a [u8]>,
     /// A resource the save package lacks.
@@ -537,6 +539,7 @@ impl Default for Scene<'_> {
     fn default() -> Self {
         Self {
             sim: [8., 5., 6.],
+            sim_origin: [0.; 3],
             stairs: None,
             missing: None,
             cover: None,
@@ -583,7 +586,7 @@ fn with_lot_scene(frame: [f32; 4], houseboat: bool, scene: &Scene, run: impl FnO
     let sim = NativeObjectState {
         guid: 7,
         group: 2,
-        group_origin: [0.; 3],
+        group_origin: scene.sim_origin,
         group_heading: 0.,
         destination_frame: Some(NativeGroupFrame::default()),
         spatial: NativeSpatialComponents {
@@ -603,7 +606,7 @@ fn with_lot_scene(frame: [f32; 4], houseboat: bool, scene: &Scene, run: impl FnO
         slot_resource: None,
         managed_record: Some(1),
         transform: Some(NativeTransform {
-            position: scene.sim,
+            position: [0, 1, 2].map(|i| scene.sim[i] + scene.sim_origin[i]),
             rotation: [0., 0., 0., 1.],
             parent: None,
         }),
@@ -616,6 +619,7 @@ fn with_lot_scene(frame: [f32; 4], houseboat: bool, scene: &Scene, run: impl FnO
     };
     let furniture = NativeObjectState {
         guid: 8,
+        group_origin: [0.; 3],
         group: LOT,
         spatial: NativeSpatialComponents {
             footprint: true,
@@ -3068,7 +3072,7 @@ fn only_a_failed_rebuild_of_the_own_lot_refuses_a_portal_slot() {
                 },
                 state: None,
             };
-            routing.edit_stair(LOT, flight, &[], true);
+            routing.edit_stair(LOT, flight, true);
             reader.lot_ids.insert(LOT);
             let placed = SavedPlacedLocation {
                 lot: LOT,
