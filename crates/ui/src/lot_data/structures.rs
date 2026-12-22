@@ -751,6 +751,10 @@ pub(super) fn prepare_with_openings(
                         [true, true] => covering(point, y(point)) == under,
                         _ => under.is_none(),
                     });
+                    // The end faces belong to no floor, so they are built once.
+                    if under.is_none() {
+                        geometry.close_above_openings(&mut mesh, top);
+                    }
                 }
                 push_part(
                     &mut mesh,
@@ -2055,6 +2059,26 @@ mod tests {
         let cutaway = floors(BuildingView::Cutaway(1))?;
         assert!(!cutaway.is_empty());
         assert_eq!(floors(BuildingView::WallsDown(1))?, cutaway);
+        Ok(())
+    }
+
+    #[test]
+    fn a_sloped_wall_is_closed_above_its_opening_once() -> Result<()> {
+        let mut lot = crate::lot_data::demo::courtyard();
+        for wall in &mut lot.walls {
+            wall.openings = vec![oh_world::lot::Opening {
+                along: [0., 1.],
+                vertical: [1., 2.],
+            }];
+        }
+        let structures = prepare_structures(&lot)?.unwrap();
+        let parts = &structures.parts;
+        assert!(parts.iter().any(|part| part.under.is_some()));
+        let sloped = |part: &&StructurePart| {
+            part.kind == StructureKind::Wall && part.raised[0] != part.raised[1]
+        };
+        assert!(parts.iter().any(|part| sloped(&part)));
+        assert!(parts.iter().filter(sloped).all(|part| part.under.is_none()));
         Ok(())
     }
 

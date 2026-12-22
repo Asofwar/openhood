@@ -1,4 +1,4 @@
-//! Fading characters are mixed with the scene as a whole.
+//! Fading characters and objects are mixed with the scene as a whole.
 use anyhow::Result;
 use oh_formats::rcol::{Mesh, MeshPart};
 use oh_render::preview::{
@@ -243,5 +243,47 @@ fn an_actor_loses_its_shadow_only_at_the_end_of_its_fade() -> Result<()> {
     assert_eq!(draw(&[&ground, &actor])?, shaded);
     actor.set_opacity(0.01, [0., 1., 0.]);
     assert_eq!(draw(&[&ground, &actor])?, lit);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a local wgpu adapter"]
+fn a_fading_object_is_mixed_as_a_whole_in_the_order_of_the_actors() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let view = front()?;
+    let wall = fixture.squares(2, 2., &[(BLUE_PAINT, -1.)])?;
+    // The green inside of the item is drawn before its red cover.
+    let item = fixture.squares(2, 1., &[(GREEN_PAINT, 0.), (RED_PAINT, 0.2)])?;
+    let mut actor = fixture.squares(2, 1., &[([200, 200, 200, 255], 0.)])?;
+    let mut stream = InstanceBuffer::new(&fixture.device, 1)?;
+    let back = fixture.pixel(&view, &[&wall], None, unlit())?;
+    let grey = fixture.pixel(&view, &[&actor], None, unlit())?;
+    actor.set_opacity(0.5, [0.; 3]);
+    // A stream with the atlas frames of a tree draws the item the same way.
+    for billboards in [false, true] {
+        if billboards {
+            stream.enable_billboards(&fixture.device)?;
+        }
+        let draw = |z: f32, opacity: f32, meshes: &[&GpuMesh]| {
+            let objects = SceneInstances {
+                buffer: &stream,
+                transforms: &[Instance::new([0., 0., z], 1., 0.)],
+                batches: &[InstanceBatch {
+                    mesh: &item,
+                    instances: 0..1,
+                    opacity,
+                }],
+                individual_draws: false,
+            };
+            fixture.pixel(&view, meshes, Some(objects), unlit())
+        };
+        let solid = draw(0.5, 1., &[&wall])?;
+        assert!(solid[0] > solid[GREEN] + 0.3, "{solid:?}");
+        assert_close(draw(0.5, 0.25, &[&wall])?, mix(back, solid, 0.25));
+        let behind = mix(mix(back, solid, 0.25), grey, 0.5);
+        assert_close(draw(-0.5, 0.25, &[&wall, &actor])?, behind);
+        let before = mix(mix(back, grey, 0.5), solid, 0.25);
+        assert_close(draw(0.5, 0.25, &[&wall, &actor])?, before);
+    }
     Ok(())
 }

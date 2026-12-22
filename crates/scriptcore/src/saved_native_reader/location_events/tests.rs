@@ -981,7 +981,7 @@ fn the_price_of_the_catalog_is_what_the_family_pays() -> anyhow::Result<()> {
     use crate::{catalog_products, resources, user_tools::funds};
     use std::ptr::null_mut;
     let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
-    extern "system" fn no_xml(_: *const u8, _: usize) -> *mut std::ffi::c_void {
+    extern "system" fn no_xml(_: *const u8, _: usize, _: *const u16) -> *mut std::ffi::c_void {
         null_mut()
     }
     // Another test in this process may have mounted the packages.

@@ -623,7 +623,7 @@ fn an_owner_on_another_level_leaves_its_old_floor() {
         &Default::default(),
     );
     let (mut geometry, _) = lot.register.extract(2).unwrap();
-    geometry.shapes_mut()[0].groups[0] =
+    geometry.shape_mut(1).unwrap().groups[0] =
         oh_formats::lot_routing::ShapeGroup::new(vec![polygon.clone()]);
     let entry = |geometry_id| {
         (
@@ -677,7 +677,8 @@ fn an_arriving_owner_closes_the_cells_of_each_shape_on_its_own_floor() {
     for (floor, x) in [(-1, 1.0), (0, 3.0)] {
         let square = vec![[x, 1.0], [x + 0.05, 1.0], [x + 0.05, 1.05], [x, 1.05]];
         let (mut own, _) = lot.register.extract(2).unwrap();
-        own.shapes_mut()[0].groups[0] = oh_formats::lot_routing::ShapeGroup::new(vec![square]);
+        own.shape_mut(1).unwrap().groups[0] =
+            oh_formats::lot_routing::ShapeGroup::new(vec![square]);
         let geometry_id = geometry.append(&own) + 1;
         let metadata = 0;
         entries.push((
@@ -706,6 +707,80 @@ fn an_arriving_owner_closes_the_cells_of_each_shape_on_its_own_floor() {
     assert_eq!(found, [[true, false], [false, true]]);
 }
 
+#[cfg(native_stubs)]
+const CONTOUR: [[f32; 2]; 4] = [[0.5, 0.5], [1.0, 0.5], [1.0, 1.0], [0.5, 1.0]];
+
+/// Class and cost of the cell at `x` for a Sim, on a floor with this contour.
+#[cfg(native_stubs)]
+fn beside(
+    contour: &crate::saved_world_routing::Settled,
+    x: f32,
+    router: u64,
+    primary: u64,
+) -> (i8, f32) {
+    let mut fixture = Fixture::on_floor(0);
+    let floor = fixture.shape(7, 10, 0, 1.0, 0);
+    fixture.leaf(0x00ff_fff8, &[(floor, u64::MAX)]);
+    let mut lot = fixture.geometry();
+    lot.arrive(contour);
+    let mut cache = PortalCheckCache::new(Some(PlanParams {
+        path_type: 0x104,
+        router,
+    }));
+    cache.options = Some(crate::route_search::options::RouteOptions {
+        primary,
+        secondary: 0,
+    });
+    let point = super::NodePoint {
+        x,
+        z: 0.75,
+        level: 0,
+    };
+    let cell = lot.cell(point, &cache).unwrap().unwrap();
+    (cell.class, cell.cost)
+}
+
+#[test]
+#[cfg(native_stubs)]
+fn a_contour_around_a_sim_makes_its_cells_dear_without_closing_them() {
+    let outline = vec![CONTOUR.to_vec()];
+    let contour = crate::saved_world_routing::Settled::around_sim(102, (0x77, 0), outline, true);
+    let cell = |x, router| beside(&contour, x, router, 0);
+    assert_eq!(cell(0.75, 7), (1, 100_000.0));
+    // A route that people block does not pass a standing Sim.
+    assert_eq!(beside(&contour, 0.75, 7, 4).0, 8);
+    // The reference reaches 0.123 m farther than the outline.
+    assert_eq!(cell(1.1, 7), (1, 100_000.0));
+    assert_eq!(cell(1.4, 7), (0, 1.0));
+    // The Sim does not stand in its own way.
+    assert_eq!(cell(0.75, 102), (0, 1.0));
+}
+
+/// The scripts ask for such a contour where a Sim sits or a pet lies.
+#[test]
+#[cfg(native_stubs)]
+fn a_contour_that_is_not_high_stays_open_where_people_block() {
+    let outline = vec![CONTOUR.to_vec()];
+    let contour = crate::saved_world_routing::Settled::around_sim(102, (0x77, 0), outline, false);
+    let cell = |x, router| beside(&contour, x, router, 0);
+    assert_eq!(cell(0.75, 7), (1, 100_000.0));
+    assert_eq!(beside(&contour, 0.75, 7, 4), (1, 5_000.0));
+    // It has no reference that would reach farther.
+    assert_eq!(cell(1.1, 7), (0, 1.0));
+    assert_eq!(cell(0.75, 102), (0, 1.0));
+}
+
+#[test]
+#[cfg(native_stubs)]
+fn a_private_contour_costs_its_own_object_only() {
+    let outline = vec![CONTOUR.to_vec()];
+    let contour = crate::saved_world_routing::Settled::private(102, (0x77, 0), outline, 35.0);
+    let cell = |x, router| beside(&contour, x, router, 0);
+    assert_eq!(cell(0.75, 7), (0, 1.0));
+    assert_eq!(cell(0.75, 102), (1, 35.0));
+    assert_eq!(cell(1.1, 102), (0, 1.0));
+}
+
 /// The original makes the floor when a shape registers there: class 12 and
 /// the largest cost, until something covers the cell.
 #[cfg(native_stubs)]
@@ -714,7 +789,8 @@ fn an_arriving_owner_brings_a_floor_that_the_lot_lacks() {
     let mut lot = object_lot();
     let (mut geometry, _) = lot.register.extract(2).unwrap();
     let square = vec![[1.0, 1.0], [1.05, 1.0], [1.05, 1.05], [1.0, 1.05]];
-    geometry.shapes_mut()[0].groups[0] = oh_formats::lot_routing::ShapeGroup::new(vec![square]);
+    geometry.shape_mut(1).unwrap().groups[0] =
+        oh_formats::lot_routing::ShapeGroup::new(vec![square]);
     let entry = oh_formats::lot_routing::LevelGeometryRef {
         geometry_id: 1,
         metadata: 0,

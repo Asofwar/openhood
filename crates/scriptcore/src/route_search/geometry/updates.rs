@@ -72,6 +72,15 @@ pub(crate) struct AppliedEdits {
     owners: Option<Arc<HashMap<u64, Vec<usize>>>>,
 }
 
+#[cfg(all(test, native_stubs))]
+impl AppliedEdits {
+    /// The unmodified tables of this lot are others now.
+    pub(crate) fn forget(&mut self, lot: u64) {
+        self.lots.remove(&lot);
+        self.owners = None;
+    }
+}
+
 /// A proxy is registered under the complement of its owner.
 #[cfg(native_stubs)]
 fn either(owner: u64) -> u64 {
@@ -272,6 +281,27 @@ impl LotGeometry {
         Ok(shape)
     }
 
+    /// The entry is of an owner that the query passes, and whose own outline
+    /// is out of date.
+    pub(in crate::route_search) fn excepts_stale(
+        &self,
+        level: &Level,
+        index: u32,
+        cache: &PortalCheckCache,
+    ) -> bool {
+        if self.updates.stale.is_empty() {
+            return false;
+        }
+        let entry = level.entries.get(index as usize);
+        let owner = entry.and_then(|entry| self.register.owner(entry.geometry_id));
+        // A proxy is registered under the complement of its owner.
+        owner.is_some_and(|owner| {
+            [owner, !owner]
+                .iter()
+                .any(|id| self.updates.stale.contains(id) && cache.excepts(*id))
+        })
+    }
+
     /// Diagnostics: the owner whose unreadable shape makes the cell at `point`
     /// unsupported.
     #[cfg(native_stubs)]
@@ -306,12 +336,17 @@ impl LotGeometry {
         Arc::make_mut(&mut self.updates).stale.insert(owner);
     }
 
+    #[cfg(all(test, native_stubs))]
+    pub(in crate::route_search) fn arrive(&mut self, shape: &crate::saved_world_routing::Settled) {
+        self.settle([shape].into_iter());
+    }
+
     /// Applies the changes to this lot's copy. A shape that cannot be
     /// rebuilt only makes queries that reach its owner unsupported.
     ///
     /// Of the `stale` owners, the `unplaced` ones have left the cells of their
     /// shapes; [`Self::mark_unknown`] covers the cells they may be in now.
-    pub(super) fn update(
+    pub(in crate::route_search) fn update(
         &mut self,
         removed: &HashSet<u64>,
         stale: &HashSet<u64>,

@@ -42,7 +42,7 @@ $sources = @(
     'CameraFollowBridge.cs', 'PhotoBridge.cs', 'SacsEventBridge.cs', 'AnimationPlaybackBridge.cs', 'CasModelBridge.cs',
     'SavedTaskResume.cs', 'SavedTaskRewrite.cs', 'TaskControlBridge.cs', 'OriginalScriptImports.cs', 'TaskFrameCapture.cs', 'SavedProfileClock.cs', 'SavedProfileSpeed.cs',
     'SavedProfileFrameDriver.cs', 'LiveWeather.cs', 'LiveDeath.cs', 'LiveSims.cs', 'LiveCamera.cs',
-    'RouteLockBridge.cs', 'FootprintBridge.cs', 'PuddleBridge.cs', 'PondBridge.cs', 'RoadPlacesBridge.cs', 'AudioCallbackBridge.cs', 'AudioModifierBridge.cs', 'SoundArrayBridge.cs',
+    'RouteLockBridge.cs', 'RouteQueryBridge.cs', 'FootprintBridge.cs', 'PuddleBridge.cs', 'PondBridge.cs', 'RoadPlacesBridge.cs', 'AudioCallbackBridge.cs', 'AudioModifierBridge.cs', 'SoundArrayBridge.cs',
     'VideoSettingsMarshaler.cs', 'SlotNamesMarshaler.cs', 'StreamBufferMarshaler.cs', 'FloatArrayMarshaler.cs', 'RouteRoomMarshaler.cs', 'PlacementValidator.cs', 'WorldReadyBarrier.cs',
     'TaskPassBudget.cs', 'ScriptFailures.cs', 'ScriptRestarts.cs', 'LiveState.cs', 'HostCulture.cs', 'EnumSimpleHash.cs', 'MintLayout.cs',
     'SavedTaskStack.cs', 'SavedTaskLayout.cs', 'MethodReplacement.cs', 'ReplacementGate.cs',
@@ -59,7 +59,7 @@ rtk proxy $mono $mcs -sdk:4.5 -langversion:5 -warnaserror -platform:x86 -target:
 if ($LASTEXITCODE -ne 0) { throw 'oh-vp6 build failed' }
 
 Copy-Item -LiteralPath $cecil -Destination (Join-Path $shimOut 'Mono.Cecil.dll')
-foreach ($fixture in @('Tests.cs', 'PInvokeManifest.Tests.cs', 'PInvokeRedirect.Tests.cs', 'PlacementValidator.Tests.cs', 'BootTrace.Tests.cs', 'UiEventBridge.Tests.cs', 'WorldEventBridge.Tests.cs', 'PhotoBridge.Tests.cs', 'SacsEventBridge.Tests.cs', 'AnimationPlaybackBridge.Tests.cs', 'CasModelBridge.Tests.cs', 'SavedProfileClock.Tests.cs', 'LiveWeather.Tests.cs', 'LiveCamera.Tests.cs', 'TaskPassBudget.Tests.cs', 'LiveState.Tests.cs', 'HostCulture.Tests.cs', 'EnumSimpleHash.Tests.cs', 'MintLayout.Tests.cs', 'SavedTaskStack.Tests.cs', 'TaskFrameCapture.Tests.cs', 'RouteLockBridge.Tests.cs', 'MethodReplacement.Tests.cs', 'Replacements.Tests.cs')) {
+foreach ($fixture in @('Tests.cs', 'PInvokeManifest.Tests.cs', 'PInvokeRedirect.Tests.cs', 'PhotoBridge.Tests.cs', 'SacsEventBridge.Tests.cs', 'AnimationPlaybackBridge.Tests.cs', 'CasModelBridge.Tests.cs', 'SavedProfileClock.Tests.cs', 'LiveWeather.Tests.cs', 'LiveCamera.Tests.cs', 'TaskPassBudget.Tests.cs', 'LiveState.Tests.cs', 'HostCulture.Tests.cs', 'EnumSimpleHash.Tests.cs', 'MintLayout.Tests.cs', 'SavedTaskStack.Tests.cs', 'TaskFrameCapture.Tests.cs', 'MethodReplacement.Tests.cs', 'Replacements.Tests.cs')) {
     $testSource = (Resolve-Path -LiteralPath (Join-Path 'compat\oh-compat' $fixture)).Path
     rtk proxy $mono $mcs -sdk:4.5 -langversion:5 -warnaserror "-r:$cecil" "-r:$shim" "-out:$test" $testSource
     if ($LASTEXITCODE -ne 0) { throw "oh-compat test compilation failed for $fixture" }
@@ -68,7 +68,9 @@ foreach ($fixture in @('Tests.cs', 'PInvokeManifest.Tests.cs', 'PInvokeRedirect.
 }
 ```
 
-`SacsEventBridge.Tests.cs` запускает и `cargo test -p oh-scripthost --test compat`. Нужны `OPENHOOD_MONO_DIR` и `OPENHOOD_MONO_CECIL`; без них тест пропускается.
+Те же проверки запускает `cargo test -p oh-scripthost --test compat`. Нужны `OPENHOOD_MONO_DIR` и
+`OPENHOOD_MONO_CECIL`; без них тест пропускается. Фикстуры с нативной библиотекой из следующего раздела
+запускает тот же файл с `-- --ignored` и `OPENHOOD_NATIVE_LIBRARY`. Новая фикстура попадает в набор сама.
 
 `SavedProfileClock.Tests.cs` с одним аргументом, папкой извлечённых сборок игры
 (`Sims3GameplaySystems.dll` и другие), вместо обычных проверок ищет в них все
@@ -87,7 +89,7 @@ if ($LASTEXITCODE -ne 0) { throw 'the death trace does not match the installed a
 
 ### Восстановление и повторное выполнение задач с нативным планировщиком
 
-Для проверок `SavedTaskResume.Tests.cs`, `LegacyTask.Tests.cs` и `OriginalScriptImports.Tests.cs` требуется [библиотека с нативными привязками](../../docs/script-host.md#нативные-импорты-и-проверка-s04).
+Для десяти проверок из команды ниже требуется [библиотека с нативными привязками](../../docs/script-host.md#нативные-импорты-и-проверка-s04).
 После её сборки продолжите в той же сессии PowerShell. Mono ищет библиотеку
 по имени импорта `OpenHoodTaskBridge` рядом с тестовой сборкой.
 
@@ -96,7 +98,7 @@ if (-not $env:OPENHOOD_NATIVE_LIBRARY -or -not (Test-Path -LiteralPath $env:OPEN
     throw 'Set OPENHOOD_NATIVE_LIBRARY to the built oh_scriptcore.dll'
 }
 Copy-Item -LiteralPath $env:OPENHOOD_NATIVE_LIBRARY -Destination (Join-Path $shimOut 'OpenHoodTaskBridge.dll')
-foreach ($fixture in @('SavedTaskResume.Tests.cs', 'LegacyTask.Tests.cs', 'OriginalScriptImports.Tests.cs')) {
+foreach ($fixture in @('SavedTaskResume.Tests.cs', 'LegacyTask.Tests.cs', 'OriginalScriptImports.Tests.cs', 'BootTrace.Tests.cs', 'LiveSims.Tests.cs', 'PlacementValidator.Tests.cs', 'RouteLockBridge.Tests.cs', 'RouteQueryBridge.Tests.cs', 'UiEventBridge.Tests.cs', 'WorldEventBridge.Tests.cs')) {
     $testSource = (Resolve-Path -LiteralPath (Join-Path 'compat\oh-compat' $fixture)).Path
     rtk proxy $mono $mcs -sdk:4.5 -langversion:5 -warnaserror "-r:$cecil" "-r:$shim" "-out:$test" $testSource
     if ($LASTEXITCODE -ne 0) { throw "oh-compat test compilation failed for $fixture" }

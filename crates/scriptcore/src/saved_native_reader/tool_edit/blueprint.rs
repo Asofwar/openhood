@@ -449,7 +449,7 @@ mod tests {
     #[ignore = "requires OPENHOOD_GAME_DIR with the installed object catalog"]
     fn every_object_of_an_installed_room_plan_has_a_price() -> Result<()> {
         use crate::{catalog_products, resources};
-        extern "system" fn no_xml(_: *const u8, _: usize) -> *mut std::ffi::c_void {
+        extern "system" fn no_xml(_: *const u8, _: usize, _: *const u16) -> *mut std::ffi::c_void {
             std::ptr::null_mut()
         }
         // Another test in this process may have mounted the packages.

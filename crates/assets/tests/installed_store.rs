@@ -3,8 +3,23 @@
 use std::{collections::BTreeSet, env, path::PathBuf};
 
 use anyhow::{ensure, Context, Result};
-use oh_formats::{lot, rig, types};
+use oh_dbpf::Tgi;
+use oh_formats::{
+    lot::{self, StaticSlot},
+    rig, types,
+};
 use oh_vfs::{GameInstall, Vfs};
+
+/// The treadmill, whose containment slot the game binds to another bone of
+/// the same rig: the only binding of a store copy that the game does not have.
+const REBOUND: [(Tgi, u32); 1] = [(
+    Tgi {
+        type_id: types::RSLT,
+        group: 0,
+        instance: 0x4a5e_ec23_a419_4282,
+    },
+    0xd0de_ca8e,
+)];
 
 /// Every name by which a save or a script can mean a slot or a bone.
 fn names(type_id: u32, bytes: &[u8]) -> Result<BTreeSet<(u8, u32)>> {
@@ -29,6 +44,28 @@ fn names(type_id: u32, bytes: &[u8]) -> Result<BTreeSet<(u8, u32)>> {
     Ok(names)
 }
 
+/// Names of the slots that stand elsewhere in the second table.
+fn moved(before: &[u8], after: &[u8]) -> Result<Vec<u32>> {
+    let (before, after) = (
+        lot::parse_slot_table(before)?,
+        lot::parse_slot_table(after)?,
+    );
+    let mut moved = Vec::new();
+    for (old, new) in [
+        (&before.routing, &after.routing),
+        (&before.containment, &after.containment),
+        (&before.effects, &after.effects),
+    ] {
+        let place = |slot: &StaticSlot| (slot.name_hash, slot.matrix, slot.offset);
+        moved.extend(
+            old.iter()
+                .filter(|slot| !new.iter().any(|other| place(other) == place(slot)))
+                .map(|slot| slot.name_hash),
+        );
+    }
+    Ok(moved)
+}
+
 /// The game wins over the store, and its copy of a slot table or a rig has
 /// every slot and bone of the store copy. Prints only keys and counts.
 #[test]
@@ -50,7 +87,8 @@ fn the_game_copy_keeps_every_slot_and_bone_of_the_store_copy() -> Result<()> {
     let outside = mount("game", outside)?;
     let all = mount("all", install.sources().to_vec())?;
 
-    let (mut shared, mut hidden, mut lost) = (0, 0, 0);
+    let (mut shared, mut hidden, mut unread) = (0, 0, 0);
+    let (mut lost, mut rebound) = (Vec::new(), Vec::new());
     for row in inside.iter() {
         let key = row.tgi();
         let Some(other) = outside.get(&key) else {
@@ -78,19 +116,38 @@ fn the_game_copy_keeps_every_slot_and_bone_of_the_store_copy() -> Result<()> {
                 before.err(),
                 after.err()
             );
+            unread += 1;
             continue;
         };
         if key.type_id == types::RSLT {
             println!("SLOTS {key}: {:?} -> {:?}", counts(&old)?, counts(&new)?);
+            for name in moved(&old, &new)? {
+                println!("MOVED {key}: slot {name:08X}");
+            }
         } else {
             println!("BONES {key}: {} -> {}", before.len(), after.len());
         }
-        for (kind, name) in before.difference(after) {
+        for &(kind, name) in before.difference(after) {
             println!("LOST {key}: kind {kind} name {name:08X}");
-            lost += 1;
+            // The kinds above three are the bones to which slots are bound.
+            if kind > 3 {
+                rebound.push((key, name));
+            } else {
+                lost.push((key, name));
+            }
         }
     }
-    println!("STORE shares {shared} keys with the game, hides {hidden}, lost names {lost}");
+    println!(
+        "STORE shares {shared} keys with the game, hides {hidden}, unread {unread}, lost names {}, rebound {}",
+        lost.len(),
+        rebound.len()
+    );
     ensure!(hidden == 0, "the store hides {hidden} resources");
+    ensure!(unread == 0, "{unread} copies cannot be read");
+    ensure!(lost.is_empty(), "the game copy lacks {lost:X?}");
+    ensure!(
+        rebound.iter().all(|pair| REBOUND.contains(pair)),
+        "the game copy binds slots to other bones: {rebound:X?}"
+    );
     Ok(())
 }

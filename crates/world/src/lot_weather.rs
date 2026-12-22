@@ -162,6 +162,9 @@ pub struct Cover {
     pub cell: [u8; 2],
     pub leaves: u8,
     pub snow: u8,
+    /// Quarters with snow: 1 towards -z, 2 towards +x, 4 towards +z, 8
+    /// towards -x.
+    pub snow_quarters: u8,
     pub heights: [f32; 4],
 }
 

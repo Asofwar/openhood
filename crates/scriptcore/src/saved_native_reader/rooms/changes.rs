@@ -118,18 +118,31 @@ pub(crate) fn door_lock(guid: u64, notify: bool) {
     })
 }
 
-#[derive(Clone, Copy)]
-struct Placement {
-    owner: u64,
+/// Where an object stands on its lot.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::saved_native_reader) struct Placement {
+    pub(in crate::saved_native_reader) owner: u64,
     lot: u64,
-    xz: [f32; 2],
-    level: i32,
-    yaw: f32,
+    pub(in crate::saved_native_reader) xz: [f32; 2],
+    pub(in crate::saved_native_reader) level: i32,
+    pub(in crate::saved_native_reader) yaw: f32,
     flags: u32,
 }
 
 impl Placement {
-    fn read(reader: &Reader, owner: u64) -> Option<Self> {
+    #[cfg(test)]
+    pub(in crate::saved_native_reader) fn at(xz: [f32; 2], yaw: f32) -> Self {
+        Self {
+            owner: 1,
+            lot: 1,
+            xz,
+            level: 0,
+            yaw,
+            flags: 0,
+        }
+    }
+
+    pub(in crate::saved_native_reader) fn read(reader: &Reader, owner: u64) -> Option<Self> {
         let lot = manager_of_object(reader, owner)?;
         if !reader.lot_ids.contains(&lot) {
             return None;
@@ -157,9 +170,13 @@ impl Placement {
         })
     }
 
+    /// The nearest eighth turn.
+    pub(in crate::saved_native_reader) fn octant(self) -> i32 {
+        ((self.yaw / std::f32::consts::FRAC_PI_4).round_ties_even() as i32).rem_euclid(8)
+    }
+
     fn wall(self, cuts: &[objd::DirectedWallCutout]) -> Vec<Opening> {
-        let octant =
-            ((self.yaw / std::f32::consts::FRAC_PI_4).round_ties_even() as i32).rem_euclid(8);
+        let octant = self.octant();
         let mut rows = Vec::new();
         for (index, cut) in cuts.iter().enumerate() {
             let Some(mask) = cut.mask.filter(|_| cut.mode == 0) else {

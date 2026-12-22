@@ -23,6 +23,13 @@ struct SavedWorld {
     entries: HashMap<Tgi, usize>,
     #[cfg(native_stubs)]
     household_thumbnails: crate::household_thumbnails::Index,
+    /// Pictures of the installed world. The save lists those that still hold
+    /// and stores none of them.
+    #[cfg(native_stubs)]
+    base_pictures: HashMap<Tgi, Resource>,
+    /// Lots edited since their exterior was drawn.
+    #[cfg(native_stubs)]
+    redraw_lots: std::collections::BTreeSet<u64>,
     photos: HashMap<Tgi, Resource>,
     imported: HashMap<Tgi, Resource>,
     #[cfg(native_stubs)]
@@ -39,6 +46,17 @@ struct SavedWorld {
     outfits: Arc<OnceLock<Mutex<OutfitTable>>>,
 }
 
+impl SavedWorld {
+    /// The installed world's picture, as long as the save lists it as valid.
+    fn base_picture(&self, _key: &Tgi) -> Option<Resource> {
+        #[cfg(native_stubs)]
+        if self.household_thumbnails.is_valid(_key) {
+            return self.base_pictures.get(_key).cloned();
+        }
+        None
+    }
+}
+
 pub(crate) type SavedOutfits = HashMap<Tgi, Arc<[u8]>>;
 type OutfitTable = HashMap<Tgi, CachedOutfit>;
 
@@ -49,6 +67,22 @@ struct CachedOutfit {
 }
 
 static SAVED_WORLD: Mutex<Option<SavedWorld>> = Mutex::new(None);
+
+/// Counts the lot edits and imports that replaced or added resources of the
+/// mounted world.
+#[cfg(native_stubs)]
+static EDITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// While this stays the same, a catalog or footprint key gives the same bytes.
+#[cfg(native_stubs)]
+pub(crate) fn revision() -> u64 {
+    EDITS.load(std::sync::atomic::Ordering::Acquire)
+}
+
+#[cfg(native_stubs)]
+fn edited() {
+    EDITS.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
 
 pub(crate) struct SavedWorldMount {
     _guard: (),
@@ -88,6 +122,37 @@ impl SavedWorldMount {
     }
 }
 
+#[cfg(native_stubs)]
+impl SavedWorldMount {
+    /// Indexes the pictures of the installed world. They are read on demand.
+    pub(crate) fn set_base_pictures(&self, base: &Arc<Package>) {
+        let pictures = base
+            .entries()
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| {
+                crate::household_thumbnails::is_image(entry.tgi) && entry.has_stream()
+            })
+            .map(|(index, entry)| (entry.tgi, Resource::Entry(Arc::clone(base), index)))
+            .collect();
+        let mut mounted = SAVED_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(world) = mounted.as_mut() {
+            world.base_pictures = pictures;
+        }
+    }
+}
+
+/// Lots whose drawn exterior no longer shows them.
+#[cfg(native_stubs)]
+pub(crate) fn lots_to_redraw() -> std::collections::BTreeSet<u64> {
+    SAVED_WORLD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .map(|world| world.redraw_lots.clone())
+        .unwrap_or_default()
+}
+
 /// Mounts exact world resources until the exclusive owner is dropped.
 pub(crate) fn mount_saved_world(
     package: Arc<Package>,
@@ -117,6 +182,10 @@ pub(crate) fn mount_saved_world(
             entries,
             #[cfg(native_stubs)]
             household_thumbnails,
+            #[cfg(native_stubs)]
+            base_pictures: HashMap::new(),
+            #[cfg(native_stubs)]
+            redraw_lots: Default::default(),
             photos: HashMap::new(),
             imported: HashMap::new(),
             #[cfg(native_stubs)]
@@ -178,6 +247,9 @@ pub(crate) fn publish_thumbnail(
     }
     world.entries.remove(&key);
     world.imported.insert(key, Resource::Bytes(data.into()));
+    if key.type_id == crate::household_thumbnails::LARGE_LOT_IMAGE && key.group == 0 {
+        world.redraw_lots.remove(&key.instance);
+    }
     true
 }
 
@@ -336,6 +408,7 @@ pub(crate) fn import_resources(
                 world.imported.insert(key, Resource::Bytes(bytes));
             }
         }
+        edited();
         Ok(())
     })
     .context("no active world for imported resources")?
@@ -638,6 +711,10 @@ pub(crate) fn install_lot(
         }
     }
     world.package = next;
+    edited();
+    world
+        .redraw_lots
+        .extend(changed.iter().map(|key| key.instance));
     Some(())
 }
 
@@ -653,14 +730,18 @@ pub(crate) fn replace_grids(
         .map_err(|_| anyhow!("saved world mount lock is poisoned"))?;
     let world = mounted.as_mut().context("no mounted world")?;
     ensure!(Arc::ptr_eq(previous, &world.package), "stale grid edit");
+    let mut lots = Vec::new();
     let replacements = edits
         .into_iter()
         .map(|(key, bytes)| {
             let index = *world.entries.get(&key).context("missing edited resource")?;
+            lots.push(key.instance);
             Ok((index, bytes))
         })
         .collect::<Result<Vec<_>>>()?;
     world.package = Arc::new(previous.with_replacements(replacements)?);
+    edited();
+    world.redraw_lots.extend(lots);
     Ok(())
 }
 
@@ -759,6 +840,7 @@ fn read_resource<R>(
                 .map(|&index| Resource::Entry(Arc::clone(&world.package), index))
                 .or_else(|| world.photos.get(key).cloned())
                 .or_else(|| world.imported.get(key).cloned())
+                .or_else(|| world.base_picture(key))
         })
     };
     let Some(resource) = resource.or_else(|| saved_outfit(key).map(Resource::Bytes)) else {
@@ -899,6 +981,121 @@ pub(crate) mod tests {
             Ok(())
         })?;
         assert!(!contains(&outfit));
+        Ok(())
+    }
+
+    #[cfg(native_stubs)]
+    fn lot_picture(instance: u64) -> Tgi {
+        Tgi {
+            type_id: crate::household_thumbnails::LARGE_LOT_IMAGE,
+            group: 0,
+            instance,
+        }
+    }
+
+    /// The save of the original lists the lots whose picture in the
+    /// installed world still holds and stores the pictures of the others.
+    #[cfg(native_stubs)]
+    #[test]
+    fn a_picture_the_save_calls_valid_comes_from_the_installed_world() -> Result<()> {
+        let _serial = crate::saved_native_reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let [valid, own, stale, absent] = [1, 2, 3, 4].map(lot_picture);
+        let mut index = [0x100u32, 2].map(u32::to_le_bytes).concat();
+        for key in [valid, absent] {
+            index.extend(key.type_id.to_le_bytes());
+            index.extend(key.group.to_le_bytes());
+            index.extend(key.instance.to_le_bytes());
+        }
+        let mut world = PackageWriter::new();
+        world.add(crate::household_thumbnails::VALIDATION, &index, true)?;
+        world.add(own, b"drawn", false)?;
+        let world = Arc::new(Package::from_bytes(world.finish()?)?);
+        let mut base = PackageWriter::new();
+        for key in [valid, own, stale, KEY] {
+            base.add(key, b"installed", false)?;
+        }
+        let base = Arc::new(Package::from_bytes(base.finish()?)?);
+        let mount = mount_saved_world(Arc::clone(&world), None, None)?;
+        mount.set_base_pictures(&base);
+        let picture = |key: Tgi| with_resource(&key, |bytes| Ok(bytes.to_vec()));
+        assert_eq!(picture(valid)?.as_deref(), Some(&b"installed"[..]));
+        assert_eq!(picture(own)?.as_deref(), Some(&b"drawn"[..]));
+        for key in [stale, absent, KEY] {
+            assert_eq!(picture(key)?, None, "{key}");
+        }
+        // Reading a picture leaves nothing to write.
+        assert!(changes(&world)?.resources.is_empty());
+        invalidate_images(&world, &[valid], false);
+        assert_eq!(picture(valid)?, None);
+        Ok(())
+    }
+
+    #[cfg(native_stubs)]
+    #[test]
+    fn an_edited_lot_is_drawn_again_and_shows_its_old_picture_until_then() -> Result<()> {
+        let _serial = crate::saved_native_reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let picture = lot_picture(9);
+        let grid = Tgi {
+            instance: picture.instance,
+            ..KEY
+        };
+        let _mount = mount_saved_world(package_with(&[grid, picture])?, None, None)?;
+        let current = || active_package().map(|world| world.expect("a mounted world"));
+        assert!(lots_to_redraw().is_empty());
+        replace_grids(&current()?, [(grid, b"dug up ground".to_vec())])?;
+        assert_eq!(lots_to_redraw(), [9].into());
+        assert!(contains(&picture));
+        let world = current()?;
+        let revision = thumbnail_revision(&world, picture).context("a revision")?;
+        assert!(!publish_thumbnail(&world, picture, revision, Vec::new()));
+        assert_eq!(lots_to_redraw(), [9].into(), "a failed drawing stays due");
+        assert!(publish_thumbnail(
+            &world,
+            picture,
+            revision,
+            b"new".to_vec()
+        ));
+        assert!(lots_to_redraw().is_empty());
+        let next = world.with_replacements([(0, b"built a house".to_vec())])?;
+        install_lot(&world, next, &[grid].into(), || Some(())).context("the edit")?;
+        assert_eq!(lots_to_redraw(), [9].into());
+        Ok(())
+    }
+
+    /// Every lot of the P01 save has a picture, eight of them in the save.
+    #[cfg(native_stubs)]
+    #[test]
+    #[ignore = "requires OPENHOOD_GAME_DIR and OPENHOOD_BOOT_SAVE"]
+    fn the_p01_save_leaves_no_lot_to_draw() -> Result<()> {
+        let _serial = crate::saved_native_reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let path = std::env::var_os("OPENHOOD_BOOT_SAVE").context("missing save slot")?;
+        let slot = crate::save_slot::IndexedSaveSlot::open(std::path::Path::new(&path))?;
+        let world = slot.active_world_package();
+        let mount = mount_saved_world(Arc::clone(&world), None, None)?;
+        let missing = || {
+            let lots = world
+                .entries()
+                .iter()
+                .filter(|e| e.tgi.type_id == types::LDES);
+            lots.filter(|lot| !crate::windows::image_exists(lot_picture(lot.tgi.instance)))
+                .count()
+        };
+        let before = missing();
+        let start = std::time::Instant::now();
+        mount.set_base_pictures(slot.installed_base_package()?);
+        eprintln!(
+            "indexed in {:.1?}; {before} lots without the installed world, {} with it",
+            start.elapsed(),
+            missing()
+        );
+        assert!(before > 70);
+        assert_eq!(missing(), 0);
         Ok(())
     }
 

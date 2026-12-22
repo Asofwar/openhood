@@ -229,11 +229,11 @@ fn installed_saved_models() -> Result<()> {
         assert!(issues.is_empty());
         assert_eq!((geometries, vertices), (629, 376_074));
         assert_eq!((bound, textures.len()), (566, 141));
-        assert_eq!((fabrics, hair, coat, face), (267, 67, 10, 267));
+        assert_eq!((fabrics, hair, coat, face), (278, 67, 10, 267));
     } else {
         assert_eq!((geometries, vertices), (610, 333_805));
         assert_eq!((bound, textures.len()), (552, 131));
-        assert_eq!((fabrics, hair, coat, face), (259, 58, 10, 260));
+        assert_eq!((fabrics, hair, coat, face), (270, 58, 10, 260));
         assert!(issues.keys().all(|&(_, present)| !present));
         assert_eq!(issues.values().sum::<usize>(), 14);
     }
