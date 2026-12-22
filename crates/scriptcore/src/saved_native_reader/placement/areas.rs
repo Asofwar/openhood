@@ -935,8 +935,7 @@ fn sim_overlap(
         return Ok(false);
     }
     let Some(shape) = sim_shape(reader, guid) else {
-        let alone = state.transform.filter(|pose| pose.parent.is_none());
-        let far = alone.is_some_and(|pose| {
+        let far = state.world_transform().is_some_and(|pose| {
             let [x, _, z] = pose.position;
             query.misses([x, z], FARTHEST_BODY)
         });

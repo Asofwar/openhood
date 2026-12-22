@@ -1052,14 +1052,32 @@ pub(super) fn room_at_lot_position(
     Ok(lot_location_on_lot(package, lot_id, position, definition)?.2)
 }
 
+/// The lot frames read so far and the package they come from. An edit of a lot
+/// mounts a new package, and the weak reference keeps the address of the old
+/// one from being used again.
+type LotFrames = (
+    std::sync::Weak<oh_dbpf::Package>,
+    HashMap<u64, SavedLotFootprint>,
+);
+
 /// Whether the saved lot's own frame holds the world X and Z, the test by
 /// which `World_GetLotLocationImpl` picks the lot. [`lot_location_on_lot`]
 /// derives its local position from the same frame.
 pub(super) fn lot_frame_holds(
-    package: &oh_dbpf::Package,
+    package: &std::sync::Arc<oh_dbpf::Package>,
     lot_id: u64,
     position: [f32; 3],
 ) -> Result<bool> {
+    static FRAMES: Mutex<Option<LotFrames>> = Mutex::new(None);
+    let mut frames = FRAMES.lock().unwrap_or_else(PoisonError::into_inner);
+    let mounted = frames
+        .take()
+        .filter(|(owner, _)| owner.as_ptr() == std::sync::Arc::as_ptr(package));
+    let (_, read) = frames
+        .insert(mounted.unwrap_or_else(|| (std::sync::Arc::downgrade(package), HashMap::new())));
+    if let Some(frame) = read.get(&lot_id) {
+        return Ok(frame.holds(position));
+    }
     let bytes = read_lot_resource(
         package,
         Tgi {
@@ -1068,7 +1086,9 @@ pub(super) fn lot_frame_holds(
             instance: lot_id,
         },
     )?;
-    Ok(SavedLotFootprint::parse(&bytes)?.holds(position))
+    let frame = SavedLotFootprint::parse(&bytes)?;
+    read.insert(lot_id, frame);
+    Ok(frame.holds(position))
 }
 
 /// Lot-local tile, level and room of a world position on an ordinary saved lot.
@@ -5543,12 +5563,35 @@ fn a_lot_frame_holds_its_border_and_nothing_past_it() {
     assert!(!turned.holds([110.0, 5.0, 210.0]));
 }
 
+/// An edit of a lot mounts a new package, and no answer of the old one is left.
+#[cfg(test)]
+#[test]
+fn a_moved_lot_frame_is_read_from_the_new_package() -> Result<()> {
+    use crate::route_search::world_lot::tests::lot_package_at;
+    let lot_at = |x| {
+        let package = lot_package_at(5, [x, 0., 40.], 0., [0; 2], &[0, 1]);
+        std::sync::Arc::new(package)
+    };
+    let (old, new) = (lot_at(30.), lot_at(60.));
+    for _ in 0..2 {
+        for (package, x) in [(&old, 30.5), (&new, 60.5)] {
+            assert!(lot_frame_holds(package, 5, [x, 0., 40.5])?);
+            assert!(!lot_frame_holds(package, 5, [90.5 - x, 0., 40.5])?);
+        }
+    }
+    drop(old);
+    for x in [70., 80., 90.] {
+        assert!(lot_frame_holds(&lot_at(x), 5, [x + 0.5, 0., 40.5])?);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 #[test]
 #[ignore = "requires the Aurora Skies P01 saved world"]
 fn every_border_point_a_lot_frame_holds_gets_a_lot_location() -> Result<()> {
     let path = std::env::var_os("OPENHOOD_TEST_SAVE_WORLD").context("missing P01 save world")?;
-    let package = oh_dbpf::Package::open(std::path::PathBuf::from(path))?;
+    let package = std::sync::Arc::new(oh_dbpf::Package::open(std::path::PathBuf::from(path))?);
     let (mut lots, mut held, mut rounded_out) = (0, 0, 0);
     for entry in package
         .entries()
