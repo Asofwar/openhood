@@ -444,6 +444,7 @@ pub(super) fn detach_in(reader: &mut Reader, owner: u64, destroy: bool) {
         .collect();
     for effect in effects {
         if !destroy {
+            super::slot_links::trace_unplaced(reader, effect, "detach_effects");
             super::slot_links::detach(reader, effect);
         } else if super::destroy_dynamic_in(reader, effect).is_some() {
             reader.particle_scene.remove(effect, &mut reader.sounds);

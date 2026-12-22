@@ -55,7 +55,7 @@ impl NativeObjects {
             let entity = self.entity_for_handle(handle)?;
             let object = self.world.get::<NativeObjectState>(entity)?;
             let location = if object.location.is_some() {
-                let (group, location) = locate(object, pose.transform.position)?;
+                let (group, location) = locate(object, pose.body.position)?;
                 if !location.x.is_finite() || !location.z.is_finite() {
                     return None;
                 }

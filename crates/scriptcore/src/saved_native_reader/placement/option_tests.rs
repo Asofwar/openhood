@@ -525,6 +525,29 @@ fn an_object_taken_into_a_slot_frees_its_old_spot() {
     });
 }
 
+/// The Location of a carried object is under its static place, not where the
+/// animated hand shows it.
+#[test]
+fn an_object_on_a_tray_in_a_hand_is_located_at_its_static_place() {
+    use crate::saved_native_reader::{object_position, slot_links};
+    with_lot_scene(FRAME, false, &Scene::default(), |_| {
+        let object = lot_object();
+        let tray = slot_holder(Some(LOT));
+        let holder = slot_holder(Some(LOT));
+        stand(holder, FREE_SPOT);
+        hold(tray, holder, false, [2., 0.4, 0.], Some([0., 0.4, 0.]));
+        assert_eq!(slot_links::attach_to_slot(object, tray, 45, 0, 0), 0);
+        let place = object_position(object);
+        let readers = READERS.lock().unwrap();
+        let reader = readers.active.as_ref().unwrap();
+        assert_ne!(reader.world.world_pose(object).unwrap().position, place);
+        let handle = reader.world.handle_for_guid(object).unwrap();
+        let location = reader.world.get(handle).unwrap().location.unwrap();
+        let local = reader.routing.as_ref().unwrap().lots[0].world_to_local(place);
+        assert_eq!([location.x, location.z], [local[0], local[2]]);
+    });
+}
+
 /// A created object with the scene's slot table, on the lot or nowhere yet.
 pub(super) fn slot_holder(lot: Option<u64>) -> u64 {
     use crate::saved_native_reader::{
@@ -1207,7 +1230,7 @@ fn moved([x, y, z]: [f32; 3]) -> [[f32; 4]; 3] {
 
 /// Puts `child` into a slot, or onto a bone, of `holder`: shown at `frame`,
 /// with the body at `record`.
-fn hold(child: u64, holder: u64, bone: bool, frame: [f32; 3], record: Option<[f32; 3]>) {
+pub(super) fn hold(child: u64, holder: u64, bone: bool, frame: [f32; 3], record: Option<[f32; 3]>) {
     use oh_world::native_objects::{NativeParent, NativeTransform, SlotAttachment};
     let local = NativeTransform {
         position: [0.; 3],

@@ -14,8 +14,8 @@ pub(super) use clearance::tool_slots;
 mod placement;
 #[cfg(native_stubs)]
 pub(super) use attach::{
-    advance, attach, attach_bone_in, attach_to_joint, refresh_owner, restore_attachment, Joint,
-    NO_BONE,
+    advance, attach, attach_bone_in, attach_to_joint, follow_saved_bones, refresh_owner,
+    restore_attachment, Joint, NO_BONE,
 };
 #[cfg(native_stubs)]
 pub(crate) use attach::{attach_bone, attach_to_slot, attach_with_offset, set_rig};
@@ -144,6 +144,30 @@ pub(super) fn release_children(reader: &mut Reader, owner: u64) -> anyhow::Resul
     let below = bases.into_iter().filter(|&(id, _)| id != owner).collect();
     super::motion::register_again(reader, below);
     Ok(())
+}
+
+/// Names a release after which the original writes no world pose back: the
+/// local pose becomes the world pose until something places the object.
+/// OpenHood leaves the object at its static place.
+#[cfg(native_stubs)]
+pub(super) fn trace_unplaced(reader: &Reader, guid: u64, via: &str) {
+    if !super::sacs::query_trace() {
+        return;
+    }
+    let world = &reader.world;
+    let object = world.handle_for_guid(guid).and_then(|h| world.get(h));
+    let Some(local) = object.and_then(|object| object.transform) else {
+        return;
+    };
+    if let Some(link) = local.parent {
+        eprintln!(
+            "SLOTS_UNPLACED via={via} object={guid:016X} parent={:016X} slot={:08X} local={:?} static={:?}",
+            link.guid,
+            link.slot_hash,
+            local.position,
+            world.transform_pose(guid).map(|pose| pose.position)
+        );
+    }
 }
 
 pub(super) fn detach(reader: &mut Reader, guid: u64) -> Option<bool> {

@@ -140,6 +140,31 @@ impl Joint {
     }
 }
 
+/// The original links a loaded object to its bone in the scene as an attachment
+/// at play time does, so it follows the animation from the first frame on. A
+/// joint that cannot be read leaves the object on its saved frame.
+pub(in crate::saved_native_reader) fn follow_saved_bones(reader: &mut Reader) {
+    let links: Vec<_> = reader
+        .world
+        .iter()
+        .filter_map(|object| Some((object.guid, object.transform?.parent?)))
+        .filter(|(child, link)| link.flags[1] != 0 && reader.world.world_pose(*child).is_some())
+        .collect();
+    for (child, link) in links {
+        let Some(mut joint) = Joint::new(reader, link, link.slot_hash) else {
+            continue;
+        };
+        match joint.frame(reader) {
+            Ok(_) => {
+                // The object still stands on the static frame.
+                joint.waiting = true;
+                reader.slot_joints.insert(child, joint);
+            }
+            Err(error) => eprintln!("Saved object {child:016X} keeps its frame: {error:#}"),
+        }
+    }
+}
+
 /// The animated joint of a bone row, or `None` when the parent has no rig
 /// and the row's static record frame is the whole pose. A Sim or an object
 /// with an Animation component is expected to have a rig, so that fallback
@@ -671,7 +696,7 @@ fn follow_holder(reader: &mut Reader, child: u64) {
             continue;
         };
         let (group, location) = (state.group, state.location);
-        let (Some(mut location), Some(pose)) = (location, world.world_pose(guid)) else {
+        let (Some(mut location), Some(pose)) = (location, world.transform_pose(guid)) else {
             continue;
         };
         [location.x, _, location.z] = lot.world_to_local(pose.position);

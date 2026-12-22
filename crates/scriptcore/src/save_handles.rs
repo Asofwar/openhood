@@ -4534,6 +4534,11 @@ mod tests {
                 object.script.is_some()
             );
             assert!(frame.is_some(), "{:016X}", object.guid);
+            // The holder's rig has the bone, so the object follows it on screen.
+            let holder = saved.objects.iter().find(|o| o.guid == parent.object_id);
+            let rig = holder.and_then(|holder| holder.animation_rig);
+            let bone = rig.and_then(|rig| saved_resting_bone(rig, parent.slot_hash));
+            assert!(bone.is_some(), "{:016X}", object.guid);
             count += 1;
         }
         assert_eq!(count, 2);
