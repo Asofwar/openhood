@@ -916,11 +916,11 @@ fn a_visitor_does_not_return_home_when_its_lot_is_deleted() -> anyhow::Result<()
     set_lot(99);
     move_to(399.);
     assert_eq!(seen(), (true, vec![17]));
-    {
-        let mut readers = READERS.lock().unwrap();
-        let routing = readers.active.as_mut().unwrap().routing.as_mut().unwrap();
-        routing.forget_lot(99);
-    }
+    lot_state::lifecycle::retire(READERS.lock().unwrap().active.as_mut().unwrap(), 99);
+    assert!(!is_stale());
+    assert_eq!(seen(), (true, vec![]));
+    // Turning on the spot finds no lot either, so nothing is refused.
+    motion::set_object_rotation(17, 1.);
     assert!(!is_stale());
     assert_eq!(seen(), (true, vec![]));
     set_lot(5);

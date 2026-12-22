@@ -180,7 +180,7 @@ fn owned(key: Tgi) -> bool {
         )
 }
 
-fn retire(reader: &mut Reader, id: u64) {
+pub(in crate::saved_native_reader) fn retire(reader: &mut Reader, id: u64) {
     // Occupants and possessions in their inventory survive demolition.
     // Move any such survivors to the global manager in native roster order.
     for guid in lot_roster::contents(reader, id) {
@@ -195,6 +195,19 @@ fn retire(reader: &mut Reader, id: u64) {
             lot_roster::transfer_saved(reader, guid, global);
         }
         if let Some(location) = reader.locations.get_mut(&guid).filter(|loc| loc.lot == id) {
+            location.lot = 0;
+            location.room = Some(-1);
+        }
+    }
+    // A visiting Sim stays with the manager of her home.
+    let visitors = reader
+        .locations
+        .iter()
+        .filter(|(_, placed)| placed.lot == id);
+    let mut visitors: Vec<_> = visitors.map(|(&guid, _)| guid).collect();
+    visitors.sort_unstable();
+    for guid in visitors {
+        if let Some(location) = reader.locations.get_mut(&guid) {
             location.lot = 0;
             location.room = Some(-1);
         }
