@@ -4,7 +4,7 @@
 use super::{apply_pose, events, manager_of_object, user_tools, NativeTransform, Reader, READERS};
 use crate::design::swap::FinishChange;
 use crate::saved_native_reader::lot_terrain::tools::{Stroke, TerrainChange};
-use crate::saved_native_reader::{footprints, lot_state, resume_object_sounds, slot_links};
+use crate::saved_native_reader::{footprints, lot_state, resume_object_sounds, rooms, slot_links};
 use oh_world::native_objects::NativeParent;
 use std::collections::{BTreeSet, VecDeque};
 
@@ -79,6 +79,7 @@ impl Member {
 
     fn leave(&mut self, reader: &mut Reader, effects: &mut Effects) {
         let id = self.id;
+        rooms::changes::close(reader, id);
         let attachment = super::edit_pose(reader, id)
             .filter(|pose| pose.parent.is_some() && slot_links::detach(reader, id) == Some(true));
         if let Some(parent) = attachment.and_then(|pose| pose.parent) {
@@ -132,6 +133,7 @@ impl Member {
         };
         reader.unmanaged.remove(&id);
         reader.locations.moved(id);
+        rooms::changes::follow(reader, id);
         reader.tool_history.removed.remove(&id);
         if let Some(parent) = state.attachment.and_then(|pose| pose.parent) {
             effects.slots.push((id, parent, true));
@@ -300,6 +302,7 @@ impl Command {
                 {
                     return false;
                 }
+                rooms::changes::follow(reader, *id);
                 if *lot != reader.global_object_group {
                     let (previous, next) = if redo { (*from, *to) } else { (*to, *from) };
                     effects.transition(*id, previous, next);
@@ -689,6 +692,7 @@ pub(super) fn realized(
                 blueprint: false,
             });
             for &id in created {
+                rooms::changes::follow(reader, id);
                 effects.events.push((18, id, lot));
             }
         }
@@ -698,7 +702,12 @@ pub(super) fn realized(
     })
 }
 
-pub(super) fn delete(lot: u64, ids: Vec<u64>, blueprint: bool, record: bool) -> bool {
+pub(in crate::saved_native_reader) fn delete(
+    lot: u64,
+    ids: Vec<u64>,
+    blueprint: bool,
+    record: bool,
+) -> bool {
     update(|reader, effects| {
         let mut objects = ids
             .into_iter()
@@ -736,12 +745,19 @@ pub(super) fn delete(lot: u64, ids: Vec<u64>, blueprint: bool, record: bool) -> 
     })
 }
 
-pub(super) fn placed(lot: u64, id: u64, from: NativeTransform, to: NativeTransform, created: bool) {
+pub(in crate::saved_native_reader) fn placed(
+    lot: u64,
+    id: u64,
+    from: NativeTransform,
+    to: NativeTransform,
+    created: bool,
+) {
     update(|reader, effects| {
         if manager_of_object(reader, id) != Some(lot) {
             return false;
         }
         if created || from != to {
+            rooms::changes::follow(reader, id);
             effects.transition(id, from, to);
             let command = if created {
                 Command::Objects {

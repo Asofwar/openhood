@@ -9,7 +9,7 @@ use oh_world::lot_build::{Opening, Snapshot};
 use std::collections::BTreeMap;
 
 use super::{portals, query, record_unimplemented, READERS};
-use crate::saved_native_reader::{manager_of_object, Reader};
+use crate::saved_native_reader::{manager_of_object, record_unimplemented_in, Reader};
 
 #[derive(Default)]
 struct Changes {
@@ -297,6 +297,24 @@ pub(crate) fn spatial(guid: u64, entry: &'static str) {
         entry == "Objects_DoPostReachingValidSpatialConfiguration",
         entry,
     );
+}
+
+/// Cuts the wall or floor where an object that a tool placed, moved or
+/// restored now stands. What the hand holds cuts nothing.
+pub(crate) fn follow(reader: &mut Reader, guid: u64) {
+    let stands = !reader.hand.holds(guid);
+    refresh(reader, guid, stands);
+}
+
+/// Closes the cut of an object that is about to leave its lot.
+pub(crate) fn close(reader: &mut Reader, guid: u64) {
+    refresh(reader, guid, false);
+}
+
+fn refresh(reader: &mut Reader, guid: u64, open: bool) {
+    if update(reader, guid, None, open).is_err() {
+        record_unimplemented_in(reader, "UserToolUtils_UserToolGenericImpl");
+    }
 }
 
 #[cfg(test)]
