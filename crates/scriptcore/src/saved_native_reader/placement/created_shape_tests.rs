@@ -112,9 +112,10 @@ fn with_slot_areas(object: u64, areas: Vec<Area>, slots: Vec<Area>) -> u64 {
 fn a_saved_flight_without_a_record_is_named_once() {
     use crate::saved_native_reader::{
         publish_object, routes::slot_portals::refresh, stage_catalog_object, CatalogModel,
+        DETACHED_POSITION,
     };
     use oh_world::native_objects::appearance::Appearance;
-    with_lot_scene([0., 5., 0., 0.], false, &Scene::default(), |_| {
+    with_floor(|_| {
         let model = CatalogModel {
             visual: None,
             slots: Some(None),
@@ -127,9 +128,14 @@ fn a_saved_flight_without_a_record_is_named_once() {
         let staged = stage_catalog_object(MOVABLE_MODEL, model, Default::default()).unwrap();
         assert!(publish_object(staged));
         let at = [0., 0., 1.];
-        let managed =
-            crate::saved_native_reader::add_object_to_managers(staged.guid, LOT, HERE, at);
+        let managed = crate::saved_native_reader::add_object_to_managers(
+            staged.guid,
+            0,
+            DETACHED_POSITION,
+            at,
+        );
         assert_eq!(managed, 1);
+        set_object_position(staged.guid, HERE);
         let named = || {
             assert_eq!(refresh(staged.guid, 3), 0);
             let readers = READERS.lock().unwrap();

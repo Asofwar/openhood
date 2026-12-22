@@ -345,6 +345,7 @@ fn a_save_between_sale_and_undo_brings_no_passage_back() {
         let sold = scripted()[0];
         let before = table(sold.0);
         let suspended = tool_edit::suspend(sold.1);
+        assert_eq!(passages(sold.0, sold.1), 0);
         write_to(&slot);
         tool_edit::restore_suspended(suspended);
         assert_eq!(table(sold.0), before);

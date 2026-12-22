@@ -132,11 +132,22 @@ fn refuse(reader: &mut Reader, owner: u64, call: &'static str, reason: &str) {
     }
 }
 
-/// The door left its lot, which takes all its passages out.
+/// The object left its lot and may return. A door loses its passages, those
+/// of another object wait for [`enter`].
 pub(in crate::saved_native_reader) fn leave(reader: &mut Reader, owner: u64) {
     if owns(reader, owner) {
         leave_all_but(reader, owner, None);
+    } else if let Some(routing) = &reader.routing {
+        for lot in routing.portal_lots(owner) {
+            reader.portal_edits.hide(lot, owner);
+        }
     }
+}
+
+/// The object returned to its lot.
+pub(in crate::saved_native_reader) fn enter(reader: &mut Reader, owner: u64) {
+    reader.portal_edits.show(owner);
+    follow(reader, owner, false);
 }
 
 fn leave_all_but(reader: &mut Reader, owner: u64, stay: Option<u64>) {

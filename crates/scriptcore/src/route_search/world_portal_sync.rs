@@ -301,7 +301,10 @@ fn replay(
             }
         }
     }
-    Ok(!changes.changes.is_empty())
+    for &owner in &changes.hidden {
+        remove(lot, owner, None);
+    }
+    Ok(changes.structural())
 }
 
 #[cfg(test)]
@@ -394,6 +397,30 @@ mod tests {
             &current.areas[5].internal[0]
         ));
         assert!(Arc::ptr_eq(&saved.portal_list[2], &current.portal_list[2]));
+    }
+
+    #[test]
+    fn the_portals_of_a_hidden_owner_return_with_their_edits() {
+        let mut edits = PortalEdits::default();
+        edits.set_cost(9, 88, 9.);
+        edits.hide(9, 88);
+        let mut current = lot();
+        let area = |_: NodePoint| panic!();
+        assert_eq!(
+            replay(&mut current, &edits, &edits.lots[&9], area),
+            Ok(true)
+        );
+        let owners: Vec<_> = current.portal_list.iter().map(|p| p.owner).collect();
+        assert_eq!(owners, [99]);
+        assert!(!current.tunnels_built);
+        edits.show(88);
+        let mut current = lot();
+        assert_eq!(
+            replay(&mut current, &edits, &edits.lots[&9], area),
+            Ok(false)
+        );
+        let costs: Vec<_> = current.portal_list.iter().map(|p| p.cost).collect();
+        assert_eq!(costs, [9., 9., 2.]);
     }
 
     #[test]

@@ -314,6 +314,11 @@ pub(crate) fn roof_selection(tool: u32, product: Tgi) {
 pub(crate) fn build(gesture: Gesture) -> bool {
     gesture.edit().unwrap_or(false)
 }
+/// [`build`] with the reason of a refusal.
+#[cfg(test)]
+pub(in crate::saved_native_reader) fn try_build(gesture: &Gesture) -> Result<bool> {
+    gesture.edit()
+}
 pub(crate) fn finish_area(gesture: Gesture) -> bool {
     gesture.floor_area().unwrap_or(false)
 }

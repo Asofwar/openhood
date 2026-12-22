@@ -151,7 +151,7 @@ impl Member {
             crate::saved_native_reader::motion::carry_shapes(reader, id);
         }
         // Scripts do not hear of an undo, so nothing else brings them back.
-        crate::saved_native_reader::routes::door_portals::follow(reader, id, false);
+        crate::saved_native_reader::routes::door_portals::enter(reader, id);
         reader.world.set_object_visible(id, state.visible);
         reader.world.queue_model_scene_entry(id);
         if state.active_audio {

@@ -2,7 +2,7 @@
 //! Destroying an external handle releases access to the object, but does
 //! not remove the portal from the lot.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use oh_formats::lot_routing::{PortalCost, PortalEndpoint};
 
@@ -21,20 +21,29 @@ pub(crate) struct PortalEdits {
 pub(crate) struct LotEdits {
     #[cfg(native_stubs)]
     pub(super) entrance: Entrance,
-    pub(super) dirty_areas: std::collections::BTreeSet<u16>,
+    pub(super) dirty_areas: BTreeSet<u16>,
     pub(super) rebuilt: Option<Box<super::planner::connectivity::LotConnectivity>>,
     /// Kept in order because removal swaps in the last portal.
     pub(super) changes: Vec<Change>,
     /// Only the last cost assigned to each saved owner matters.
     pub(super) costs: BTreeMap<u64, f32>,
     pub(super) permissions: BTreeMap<u64, u64>,
+    /// Owners off the lot whose portals wait for their return.
+    pub(super) hidden: BTreeSet<u64>,
+}
+
+impl LotEdits {
+    /// The list of portals differs from the saved one.
+    pub(super) fn structural(&self) -> bool {
+        !self.changes.is_empty() || !self.hidden.is_empty()
+    }
 }
 
 #[cfg(native_stubs)]
 impl LotEdits {
     /// The tables of the lot need more than new costs, permissions and doors.
     pub(super) fn awaits_rebuild(&self) -> bool {
-        self.rebuilt.is_none() && (!self.changes.is_empty() || self.entrance.refresh_boundary)
+        self.rebuilt.is_none() && (self.structural() || self.entrance.refresh_boundary)
     }
 }
 
@@ -279,6 +288,24 @@ impl PortalEdits {
         data.changes.push(Change::Remove(owner));
     }
 
+    /// The owner was sold or its placement undone. Its script made the portals
+    /// and does not hear of an undo, so they are kept for [`Self::show`].
+    #[cfg(any(native_stubs, test))]
+    pub(crate) fn hide(&mut self, lot: u64, owner: u64) {
+        let data = self.lots.entry(lot).or_default();
+        data.rebuilt = None;
+        data.hidden.insert(owner);
+    }
+
+    #[cfg(any(native_stubs, test))]
+    pub(crate) fn show(&mut self, owner: u64) {
+        for data in self.lots.values_mut() {
+            if data.hidden.remove(&owner) {
+                data.rebuilt = None;
+            }
+        }
+    }
+
     pub(crate) fn set_permissions(&mut self, lot: u64, owner: u64, flags: u32) {
         let data = self.lots.entry(lot).or_default();
         data.rebuilt = None;
@@ -399,6 +426,27 @@ mod tests {
         assert_eq!(item.permissions, 0x1000_0001);
         assert_eq!(item.variants, [(points, 7)]);
         assert_eq!(item.portal, portal);
+    }
+
+    #[test]
+    fn a_hidden_portal_keeps_its_handle_and_its_edits() {
+        let mut edits = PortalEdits::default();
+        let portal = PortalCost {
+            owner: 87,
+            ..Default::default()
+        };
+        let handle = edits.add(4, portal, 0, 0, 1);
+        edits.hide(4, 87);
+        assert_eq!(edits.handle_lot(handle), Some(4));
+        let points = [PortalEndpoint::default(); 4];
+        assert!(edits.add_variant(handle, points, 7));
+        edits.set_permissions(4, 87, 5);
+        edits.show(87);
+        assert_eq!(edits.handle_lot(handle), Some(4));
+        assert!(edits.lots[&4].hidden.is_empty());
+        assert_eq!(edits.lots[&4].changes, [Change::Add(0)]);
+        assert_eq!(edits.added[0].permissions, 5);
+        assert_eq!(edits.added[0].variants, [(points, 7)]);
     }
 
     #[test]
