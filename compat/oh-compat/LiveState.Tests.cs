@@ -25,6 +25,8 @@ public static class LiveStateTests
         VerifyTraceSurvivesFailures();
         VerifyMeasurement();
         VerifyLiveSession();
+        VerifyFrameDriver();
+        VerifyStandingPause();
         return 0;
     }
 
@@ -39,6 +41,7 @@ public static class LiveStateTests
         Dog.HasBeenDestroyed = false;
         Dog.SimDescription.IsNeverSelectable = false;
         SimClock.Counter = 0;
+        speed = 3;
     }
 
     private static void VerifyTrace()
@@ -49,18 +52,23 @@ public static class LiveStateTests
         Require(log.Count == 1 && log[0].Contains("actor 880F00E0844075D0 Dog")
             && log[0].Contains("household Saved (saved, 2 members)") && log[0].Contains("InWorld/LiveMode"),
             "the first line names the start: " + string.Join("|", log.ToArray()));
+        Require(log[0].EndsWith(", speed 3"), "the line names the speed: " + log[0]);
         for (int step = 1; step < 5; ++step)
+        {
+            speed = step % 3 + 1;
             Observe(state, step);
+        }
         Require(log.Count == 1, "an unchanged session adds no line");
 
         // The game over of the social worker clears the selection.
+        speed = 1;
         Sims3.Gameplay.Services.Services.AllServices.Add(new Service("GrimReaper", null));
         Sims3.Gameplay.Services.Services.AllServices.Add(new Service("SocialWorkerChildProtection", Saved.LotHome));
         PlumbBob.SelectedActor = null;
         Observe(state, 91712);
         Require(log.Count == 2 && log[1].StartsWith("LIVE_STATE tick=91712 ")
-            && log[1].Contains("from actor 880F00E0844075D0 Dog, household Saved (saved, 2 members), state InWorld/LiveMode")
-            && log[1].Contains("to actor none, household none, state InWorld/LiveMode")
+            && log[1].Contains("from actor 880F00E0844075D0 Dog, household Saved (saved, 2 members), state InWorld/LiveMode, speed 2 to")
+            && log[1].Contains("to actor none, household none, state InWorld/LiveMode, speed 1; reason")
             && log[1].Contains("SocialWorkerChildProtection is assigned to the saved home lot")
             && !log[1].Contains("GrimReaper"), "a lost household names its service: " + log[1]);
 
@@ -163,6 +171,83 @@ public static class LiveStateTests
         Finish();
     }
 
+    // The frame driver itself, with only its native scheduler step replaced.
+    private static void VerifyFrameDriver()
+    {
+        // The game leaves during the step: no clock check and no frame follow.
+        object driver = RegisterDriver(false);
+        Prepare();
+        int steps = 0;
+        SetSchedule(driver, () =>
+        {
+            ++steps;
+            GameStates.Sub = InWorldState.SubState.PlayFlow;
+            return 1;
+        });
+        Require(BootTrace.AdvanceSavedFrame(-1) == 0 && BootTrace.LiveSessionEnded() == 1 && steps == 1,
+            "a game that leaves during a step ends the session in order");
+        Finish();
+
+        // The game has already left: the step does not run.
+        driver = RegisterDriver(false);
+        Prepare();
+        SetSchedule(driver, () => { throw new InvalidOperationException("the scheduler ran"); });
+        GameStates.Sub = InWorldState.SubState.PlayFlow;
+        Require(BootTrace.AdvanceSavedFrame(-1) == 0 && BootTrace.LiveSessionEnded() == 1,
+            "a game that left between steps ends the session in order");
+        Finish();
+
+        // A measurement never tolerates that.
+        driver = RegisterDriver(true);
+        Prepare();
+        GameStates.Sub = InWorldState.SubState.PlayFlow;
+        string error = Failure(() => BootTrace.AdvanceSavedFrame(-1));
+        Require(error.Contains("left the original live state") && error.Contains("now: actor")
+            && error.Contains("InWorld/PlayFlow"), "the measurement names the state: " + error);
+        Finish();
+    }
+
+    private static void VerifyStandingPause()
+    {
+        var log = new List<string>();
+        object state = NewState(log);
+        Observe(state, 0);
+        speed = 0;
+        Observe(state, 10);
+        Require(log.Count == 1, "an ordinary pause adds nothing");
+        speed = 1;
+        PlumbBob.SelectedActor = null;
+        Observe(state, 20);
+        Require(log.Count == 2, "a running session without a household is not standing");
+        speed = 0;
+        for (int step = 0; step < 5; ++step)
+            Observe(state, 30);
+        Require(log.Count == 3 && log[2].StartsWith("LIVE_STATE tick=30 ")
+            && log[2].Contains("stands paused with no active household"),
+            "name a standing session once: " + string.Join("|", log.ToArray()));
+        speed = 1;
+        Observe(state, 40);
+        speed = 0;
+        Observe(state, 50);
+        Require(log.Count == 4 && log[3].StartsWith("LIVE_STATE tick=50 "), "and again after it ran");
+        Reset();
+    }
+
+    private static object RegisterDriver(bool profile)
+    {
+        Reset();
+        return Workload.GetMethod("RegisterLive", Static).Invoke(null, new object[]
+        {
+            Fixture, Fixture, Saved, 7UL, new Func<bool>(() => GameStates.IsLiveState), new Action(() => { }), profile
+        });
+    }
+
+    private static void SetSchedule(object driver, Func<int> step)
+    {
+        driver.GetType().GetField("schedule", Instance).SetValue(driver, step);
+    }
+
+    private static long speed;
     private static int frames;
     private static bool ready;
     private static Action nextFrame;
@@ -192,6 +277,7 @@ public static class LiveStateTests
             })
         });
         var workload = Workload.GetField("installed", Static).GetValue(null);
+        Workload.GetField("readSpeed", Instance).SetValue(workload, new Func<long>(() => speed));
         Workload.GetMethod("WatchState", Instance).Invoke(workload, new object[] { new Action<string>(line => { }) });
         if (!profile)
             Workload.GetField("changeSpeed", Instance).SetValue(workload, new Action<int>(speed => { }));
@@ -211,7 +297,7 @@ public static class LiveStateTests
     private static object NewState(List<string> log)
     {
         return Activator.CreateInstance(typeof(BootTrace).Assembly.GetType("OpenHood.Compat.LiveState", true),
-            Instance, null, new object[] { Fixture, Saved, new Action<string>(log.Add) }, null);
+            Instance, null, new object[] { Fixture, Saved, new Func<long>(() => speed), new Action<string>(log.Add) }, null);
     }
 
     private static void Observe(object state, long ticks)
@@ -245,10 +331,25 @@ namespace Sims3.SimIFace
     {
         public ulong mValue;
     }
+
+    public class Gameflow
+    {
+        public enum GameSpeed { Pause, Normal, Double, Triple, Skip }
+    }
 }
 
 namespace Sims3.Gameplay
 {
+    public static class Gameflow
+    {
+        public enum SetGameSpeedContext { User = 2, Automation = 3 }
+        public static SimIFace.Gameflow.GameSpeed CurrentGameSpeed { get; private set; }
+        public static void SetGameSpeed(SimIFace.Gameflow.GameSpeed speed, SetGameSpeedContext context)
+        {
+            CurrentGameSpeed = speed;
+        }
+    }
+
     public enum GameState { Startup, ToMainMenu, MainMenu, ToInWorld, InWorld }
 
     public sealed class InWorldState

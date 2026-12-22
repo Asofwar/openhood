@@ -161,6 +161,8 @@ pub(super) mod tests {
         locked: bool,
         /// What the game itself sets during the next step.
         pub(in super::super) then: Option<i32>,
+        /// The game leaves the live scene during the next step.
+        pub(in super::super) leaves: bool,
         /// Commands received, `-1` included.
         commands: Vec<i32>,
     }
@@ -172,6 +174,7 @@ pub(super) mod tests {
                 resume: 1,
                 then: None,
                 locked: false,
+                leaves: false,
                 commands: Vec::new(),
             }
         }
@@ -203,6 +206,10 @@ pub(super) mod tests {
         fn selected_actor(&mut self) -> Result<Option<u64>> {
             Ok(None)
         }
+
+        fn ended(&mut self) -> Result<bool> {
+            Ok(self.leaves)
+        }
     }
 
     impl WindowDriver for Arc<Mutex<Game>> {
@@ -216,6 +223,10 @@ pub(super) mod tests {
 
         fn selected_actor(&mut self) -> Result<Option<u64>> {
             Ok(None)
+        }
+
+        fn ended(&mut self) -> Result<bool> {
+            self.lock().unwrap().ended()
         }
     }
 

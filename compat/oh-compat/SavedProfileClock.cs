@@ -194,7 +194,7 @@ namespace OpenHood.Compat
 
         private void WatchState(Action<string> log)
         {
-            state = new LiveState(gameplay, savedHousehold, log);
+            state = new LiveState(gameplay, savedHousehold, readSpeed, log);
         }
 
         private string DescribeState()

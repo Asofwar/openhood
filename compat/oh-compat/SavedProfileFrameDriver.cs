@@ -11,6 +11,8 @@ namespace OpenHood.Compat
         private readonly ulong lotId;
         private readonly Func<bool> sceneReady;
         private bool clockRunning;
+        // One native scheduler step, which returns its dispatches. A fixture replaces it.
+        private Func<int> schedule;
         internal long Frames { get; private set; }
         internal long Dispatches { get; private set; }
         // Set for an interactive session: the game may leave the live state.
@@ -23,6 +25,7 @@ namespace OpenHood.Compat
                 throw new ArgumentOutOfRangeException("lotId");
             this.lotId = lotId;
             this.sceneReady = sceneReady;
+            schedule = Schedule;
         }
 
         internal static Func<bool> BindLiveState(Assembly gameplay)
@@ -39,6 +42,20 @@ namespace OpenHood.Compat
             if (HasLeft != null && HasLeft())
                 return;
             RequireScene();
+            int dispatched = schedule();
+            // The next game state may already have reset the managed clock.
+            if (HasLeft != null && HasLeft())
+                return;
+            ManagedTaskBridge.VerifySimClock();
+            RequireScene();
+            if (Render(lotId, ManagedTaskBridge.WorldSecondsOfDay()) == 0)
+                throw new InvalidOperationException("No completed rendered frame for the active saved lot.");
+            Frames = checked(Frames + 1);
+            Dispatches = checked(Dispatches + dispatched);
+        }
+
+        private int Schedule()
+        {
             if (!clockRunning)
             {
                 if (StartClock(checked((ulong)ManagedTaskBridge.Now())) != 1)
@@ -49,16 +66,7 @@ namespace OpenHood.Compat
             ulong horizon = NextFrame();
             if (horizon > long.MaxValue)
                 throw new InvalidOperationException("Unable to advance the saved-world game clock.");
-            int dispatched = ManagedTaskBridge.AdvanceTo((long)horizon);
-            // The next game state may already have reset the managed clock.
-            if (HasLeft != null && HasLeft())
-                return;
-            ManagedTaskBridge.VerifySimClock();
-            RequireScene();
-            if (Render(lotId, ManagedTaskBridge.WorldSecondsOfDay()) == 0)
-                throw new InvalidOperationException("No completed rendered frame for the active saved lot.");
-            Frames = checked(Frames + 1);
-            Dispatches = checked(Dispatches + dispatched);
+            return ManagedTaskBridge.AdvanceTo((long)horizon);
         }
 
         private void RequireScene()

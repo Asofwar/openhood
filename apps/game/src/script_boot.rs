@@ -222,6 +222,7 @@ fn run_saved_session(
     let elapsed_wall_ns = started.elapsed().as_nanos();
     let after_workload = cfg!(windows).then(ProcessMemory::sample).transpose();
     let frames = driver_count(host, "SavedFrameCount", &[]);
+    let ended = host.ended();
     let finish = driver_count(host, "FinishSavedProfile", &[]);
     let profile = mono.map(|_| host.finish_profile()).transpose();
     let elapsed_ticks = workload?;
@@ -234,10 +235,7 @@ fn run_saved_session(
         before_workload,
         after_workload: after_workload?,
     };
-    stage(&format!(
-        "completed {} live frames, {} task dispatches, {} elapsed game ticks",
-        window.frames, window.task_dispatches, elapsed_ticks
-    ))?;
+    stage(&window.summary(ended?))?;
     window.validate(output.is_some())?;
     if let (Some(path), Some(profile)) = (mono, profile?) {
         write_profile(path, &profile)?;
@@ -280,6 +278,20 @@ fn driver_count(host: &mut ScriptHost, method: &str, args: &[ManagedValue]) -> R
 }
 
 impl SavedProfileWindow {
+    /// The session's last line. `ended` means that the game left the scene.
+    fn summary(&self, ended: bool) -> String {
+        if ended {
+            return format!(
+                "the game ended the session at tick {} after {} live frames and {} task dispatches",
+                self.elapsed_ticks, self.frames, self.task_dispatches
+            );
+        }
+        format!(
+            "completed {} live frames, {} task dispatches, {} elapsed game ticks",
+            self.frames, self.task_dispatches, self.elapsed_ticks
+        )
+    }
+
     fn validate(&self, profile: bool) -> Result<()> {
         ensure!(self.frames > 0, "no completed live frames");
         if profile {
@@ -387,6 +399,28 @@ mod tests {
         ] {
             assert_constructed_before_gameplay(service);
         }
+    }
+
+    #[test]
+    fn the_last_line_tells_an_early_end_from_a_closed_window() {
+        let run = SavedProfileWindow {
+            target_ticks: 100,
+            elapsed_ticks: 40,
+            frames: 9,
+            task_dispatches: 5,
+            elapsed_wall_ns: 1,
+            before_workload: None,
+            after_workload: None,
+        };
+        assert_eq!(
+            run.summary(false),
+            "completed 9 live frames, 5 task dispatches, 40 elapsed game ticks"
+        );
+        assert_eq!(
+            run.summary(true),
+            "the game ended the session at tick 40 after 9 live frames and 5 task dispatches"
+        );
+        assert!(run.validate(false).is_ok(), "an early end is no failure");
     }
 
     #[test]

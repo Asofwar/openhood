@@ -168,11 +168,16 @@ $env:OPENHOOD_LIVE_WEATHER = 'storm'
 В последних строках сцена покидает `LiveMode`. Живой сеанс поддерживает
 только его: участок рисуется для семьи сохранения.
 
-- **Обычный сеанс.** Потеря активной семьи его не прерывает. Игра идёт
-  дальше, окно с паузой ждёт ответа пользователя, как любое другое. Когда
+- **Обычный сеанс.** Его не прерывает никакая смена активной семьи: ни
+  потеря, ни выбор другой. Окно с паузой ждёт ответа пользователя, как любое
+  другое; OpenHood сам на него не отвечает. После переезда в другую семью
+  сеанс по-прежнему рисует участок, с которым запущен, а камера по **F** ждёт
+  персонажа на этом участке. Когда
   игра покидает `LiveMode`, хост пишет строку `LIVE_SESSION_END …` с
-  состоянием до и после и закрывает окно. Код возврата нулевой, поэтому
-  разведку, которая закончилась раньше срока, отличай по этой строке.
+  состоянием до и после и закрывает окно. Код возврата нулевой.
+  Последней идёт строка `the game ended the session at tick …` вместо обычной
+  `completed … live frames`: по ней видно, что сеанс закончила игра, а не
+  пользователь.
   Отказ нативного вызова и ошибка кадра по-прежнему завершают сеанс ошибкой.
 - **Замер P01.** Становится недействительным. Ошибка называет нарушенное
   условие (`the scene is not ready`, `the saved household is not active`),
@@ -182,7 +187,7 @@ $env:OPENHOOD_LIVE_WEATHER = 'storm'
 одна строка:
 
 ```text
-LIVE_STATE tick=… from actor … , household … (saved, 2 members), state InWorld/LiveMode to actor none, household none, state InWorld/LiveMode; reason: SocialWorkerChildProtection is assigned to the saved home lot
+LIVE_STATE tick=… from actor … , household … (saved, 2 members), state InWorld/LiveMode, speed 3 to actor none, household none, state InWorld/LiveMode, speed 0; reason: SocialWorkerChildProtection is assigned to the saved home lot
 ```
 
 `tick` — такт последнего завершённого шага до изменения. Хост сравнивает
@@ -191,6 +196,12 @@ LIVE_STATE tick=… from actor … , household … (saved, 2 members), state InW
 персонаж удалён или его больше нельзя выбрать, семья покинула участок, игра
 уходит к выбору семьи, на участок назначена служба. Это признаки, а не
 доказанная причина. Если их нет, `reason` отсутствует.
+
+`speed` — скорость игры: 0 — пауза, 1–3 — обычные скорости. Смена одной только
+скорости строки не даёт. Если сеанс встал на паузу без активной семьи, в журнал
+один раз идёт строка `LIVE_STATE tick=… the session stands paused with no active
+household until the player answers the game`. Она повторится, если игра пойдёт
+дальше и снова встанет.
 
 ## Граница кадра
 

@@ -727,13 +727,26 @@ struct Steps {
     speeds: step::SpeedKeys,
 }
 
+/// What the window finds when it asks for the running step.
+enum Polled {
+    Waiting,
+    Done(step::Completed),
+    /// The game left the live scene at this tick. The step may have no frame.
+    Ended(i64),
+}
+
 impl Steps {
-    fn poll(&mut self) -> Result<Option<step::Completed>> {
-        let done = self.link.poll()?;
-        if let Some(speed) = done.as_ref().and_then(|done| done.speed) {
+    fn poll(&mut self) -> Result<Polled> {
+        let Some(done) = self.link.poll()? else {
+            return Ok(Polled::Waiting);
+        };
+        if done.ended {
+            return Ok(Polled::Ended(done.ticks));
+        }
+        if let Some(speed) = done.speed {
             self.speeds.kept.observe(speed);
         }
-        Ok(done)
+        Ok(Polled::Done(done))
     }
 
     /// Applies the input that `hud` has just dispatched or left to the window.
@@ -877,20 +890,23 @@ impl<'a> LiveApp<'a> {
             ui.available_size().max(egui::vec2(1., 1.)),
             egui::Sense::click_and_drag(),
         );
-        let completed = self.steps.poll()?;
-        if let Some(done) = &completed {
-            if done.ended {
-                *self.result = Ok(done.ticks);
+        let completed = match self.steps.poll()? {
+            Polled::Waiting => false,
+            Polled::Done(done) => {
+                self.complete(ui, &done)?;
+                true
+            }
+            Polled::Ended(ticks) => {
+                *self.result = Ok(ticks);
                 return Ok(true);
             }
-            self.complete(ui, done)?;
-        }
+        };
         let boundary = !self.steps.link.in_flight();
         let id = self.target(ui, rect)?;
         if let Some((_, false)) = self.shown {
             paint_viewport(ui, rect, id);
         }
-        if completed.is_some() {
+        if completed {
             self.hud.paint(ui, rect)?;
             if let Some(recording) = &self.recording {
                 recording.request(ui.ctx());
@@ -1546,7 +1562,7 @@ mod tests {
                     steps.input(viewport, hud, ui, response, drag);
                 });
             steps.launch(false).unwrap();
-            while steps.poll().unwrap().is_none() {
+            while matches!(steps.poll().unwrap(), Polled::Waiting) {
                 std::thread::yield_now();
             }
         }
@@ -1561,6 +1577,77 @@ mod tests {
         fn kept(&self) -> bool {
             self.steps.speeds.kept.is_active()
         }
+    }
+
+    #[test]
+    fn a_step_in_which_the_game_left_is_the_last_one() {
+        SessionRig::run(no_keys, |rig| {
+            rig.step(Vec::new(), None);
+            rig.game.lock().unwrap().leaves = true;
+            rig.steps.launch(false).unwrap();
+            let last = loop {
+                match rig.steps.poll().unwrap() {
+                    Polled::Waiting => std::thread::yield_now(),
+                    last => break last,
+                }
+            };
+            assert!(matches!(last, Polled::Ended(2)));
+        });
+    }
+
+    #[test]
+    #[ignore = "requires a wgpu adapter, draws no scene"]
+    fn the_window_closes_in_order_when_the_game_leaves_the_scene() -> Result<()> {
+        let renderer = SavedSceneRenderer::open()?;
+        extern "system" fn display(_: u32, _: u32, _: u32, _: u8) {}
+        let surface = Surface::new(7, display);
+        let window = LiveWindow::new(&renderer, &surface, hud::Source::empty_fixture(), None);
+        let gpu = pollster::block_on(egui_wgpu::RenderState::create(
+            &egui_wgpu::WgpuConfiguration {
+                wgpu_setup: window.setup.into(),
+                ..Default::default()
+            },
+            &renderer.instance,
+            None,
+            Default::default(),
+        ))?;
+        let (link, server) = step::pair();
+        let (source, window_surface) = (window.source, window.surface);
+        // The only step has no frame, as when the game leaves during it.
+        let mut game = Game::new();
+        game.leaves = true;
+        let (result, served) = std::thread::scope(|scope| {
+            let window = scope.spawn(move || {
+                let ctx = egui::Context::default();
+                let mut result = Ok(0);
+                let mut app = LiveApp::new(
+                    gpu,
+                    window_surface,
+                    hud::Layer::new(source),
+                    link,
+                    None,
+                    &mut result,
+                );
+                loop {
+                    let mut output = ctx.run_ui(Default::default(), |ui| app.pass(ui));
+                    output.textures_delta.clear();
+                    let closes = output
+                        .viewport_output
+                        .values()
+                        .any(|viewport| viewport.commands.contains(&egui::ViewportCommand::Close));
+                    if closes {
+                        break;
+                    }
+                    std::thread::yield_now();
+                }
+                drop(app);
+                result
+            });
+            let served = server.serve(&mut game, &surface, None);
+            (window.join().unwrap(), served)
+        });
+        assert_eq!((result?, served?), (1, 1));
+        Ok(())
     }
 
     const HUD: f32 = 100.;

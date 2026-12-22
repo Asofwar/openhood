@@ -6,8 +6,8 @@ using System.Reflection;
 namespace OpenHood.Compat
 {
     // Names the active actor, its household and the game state of a live
-    // session, and logs one line whenever one of them changes. A quiet step
-    // costs three getters. It only reads the game's own state.
+    // session, and logs one line whenever one of them changes. The speed goes
+    // into the line but causes none. A quiet step costs four getters. It only reads the game's own state.
     internal sealed class LiveState
     {
         private const string Prefix = "LIVE_STATE ";
@@ -23,6 +23,7 @@ namespace OpenHood.Compat
         private readonly Func<object> activeHousehold;
         private readonly Func<object> subState;
         private readonly Func<bool> isLive;
+        private readonly Func<long> speed;
         private object home;
         private object actor;
         private object household;
@@ -31,12 +32,15 @@ namespace OpenHood.Compat
         private string before;
         private string now;
         private long since;
+        private long lastSpeed;
+        private bool standing;
         private bool failed;
 
-        internal LiveState(Assembly gameplay, object savedHousehold, Action<string> log)
+        internal LiveState(Assembly gameplay, object savedHousehold, Func<long> speed, Action<string> log)
         {
             this.gameplay = gameplay;
             this.savedHousehold = savedHousehold;
+            this.speed = speed;
             this.log = log;
             selectedActor = Getter(gameplay.GetType("Sims3.Gameplay.Core.PlumbBob", true), "get_SelectedActor");
             activeHousehold = Getter(gameplay.GetType("Sims3.Gameplay.CAS.Household", true), "get_ActiveHousehold");
@@ -71,11 +75,25 @@ namespace OpenHood.Compat
         internal string Describe(long ticks)
         {
             Observe(ticks);
-            return (before == null ? "" : "before: " + before + "; ") + "now: " + (now ?? "unknown")
+            return (before == null ? "" : "before: " + before + "; ") + "now: " + (now == null ? "unknown" : now + ", speed " + lastSpeed)
                 + ", since tick " + since;
         }
 
         private void Read(long ticks)
+        {
+            long previousSpeed = lastSpeed;
+            lastSpeed = speed();
+            ReadChange(ticks, previousSpeed);
+
+            // A dialog of the game can wait here for a player who is away.
+            bool stands = lastSpeed == 0 && household == null;
+            if (stands && !standing)
+                log(Prefix + "tick=" + ticks
+                    + " the session stands paused with no active household until the player answers the game");
+            standing = stands;
+        }
+
+        private void ReadChange(long ticks, long previousSpeed)
         {
             object newActor = selectedActor();
             object newHousehold = activeHousehold();
@@ -92,13 +110,13 @@ namespace OpenHood.Compat
             if (first)
             {
                 home = Value(savedHousehold, "LotHome");
-                log(Prefix + "tick=" + ticks + " starts with " + label);
+                log(Prefix + "tick=" + ticks + " starts with " + label + ", speed " + lastSpeed);
             }
             else
             {
-                before = now;
+                before = now + ", speed " + previousSpeed;
                 string reasons = Reasons(ReferenceEquals(newActor, actor) ? null : actor);
-                log(Prefix + "tick=" + ticks + " from " + before + " to " + label
+                log(Prefix + "tick=" + ticks + " from " + before + " to " + label + ", speed " + lastSpeed
                     + (reasons.Length == 0 ? "" : "; reason: " + reasons));
             }
             actor = newActor;
