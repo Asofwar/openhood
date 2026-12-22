@@ -190,7 +190,7 @@ fn register_decoders(
             }
             (None, None) if key.type_id == types::ANIM => {
                 let entry = vfs
-                    .get(&key)
+                    .find(&key)
                     .with_context(|| format!("missing ANIM {key}"))?;
                 ObjectImage::Animated(TextureSequence::decode(
                     &vfs.read(&entry)?,

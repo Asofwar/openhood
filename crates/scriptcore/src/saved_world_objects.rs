@@ -663,6 +663,47 @@ mod tests {
         Ok(())
     }
 
+    /// A build of OpenHood that did not read the patches of the packs saved
+    /// new objects without signatures and under the class of that time.
+    #[cfg(native_stubs)]
+    #[test]
+    fn a_saved_class_stays_when_the_catalog_names_another() -> Result<()> {
+        let graph_bytes = graph_bytes();
+        let graph = save_objects::parse(&graph_bytes)?;
+        let world = package(CLASS, &[OBJECT], LOT_KEYS_GROUP, &[])?;
+        let mut objects = parse(&world, &graph)?.objects;
+        let catalog = Tgi {
+            type_id: types::OBJK,
+            ..CATALOG
+        };
+        objects[0].catalog = Some(catalog);
+        for (class, kept, unchanged) in [
+            (
+                "Fixture.Newer",
+                Some("object=000000003B9ACA01 saved=Fixture.Object catalog=Fixture.Newer"),
+                0,
+            ),
+            (CLASS, None, 1),
+        ] {
+            let bytes = crate::object_factory::tests::objk(&[SCRIPT], &[("scriptClass", class)]);
+            let mut writer = PackageWriter::new();
+            writer.add(catalog, &bytes, false)?;
+            let root = tempfile::tempdir()?;
+            let path = root.path().join("catalog.package");
+            std::fs::write(&path, writer.finish()?)?;
+            let vfs = oh_vfs::Vfs::new(vec![oh_vfs::Source::new(path, 0)])?;
+
+            let report =
+                deferred_scripts::inspect(&objects, &graph, &world, &vfs, &Default::default());
+            let lines: Vec<_> = report.kept.iter().map(ToString::to_string).collect();
+            assert_eq!(lines, Vec::from_iter(kept));
+            assert_eq!((report.unchanged, report.unresolved), (unchanged, 0));
+            // The world does not wait for a creation that never comes.
+            assert_eq!(report.outstanding(), 0);
+        }
+        Ok(())
+    }
+
     #[test]
     fn resolves_the_task_stack_slot_to_the_saved_object() -> Result<()> {
         let graph_bytes = graph_bytes();

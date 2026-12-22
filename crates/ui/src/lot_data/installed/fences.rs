@@ -181,7 +181,7 @@ struct Preset {
 }
 
 fn installed_preset(vfs: &Vfs, key: Tgi) -> Result<Preset> {
-    let entry = vfs.get(&key).context("missing from the catalog")?;
+    let entry = vfs.find(&key).context("missing from the catalog")?;
     let (models, _) = build::fence_models(&vfs.read(&entry)?)?;
     let FenceModels {
         half_wall, on_wall, ..
@@ -189,7 +189,7 @@ fn installed_preset(vfs: &Vfs, key: Tgi) -> Result<Preset> {
     let mut issues = Vec::new();
     let mut model = |proxy: Option<Tgi>| {
         // Presets without posts name a proxy that no package holds.
-        let entry = proxy.and_then(|proxy| vfs.get(&proxy))?;
+        let entry = proxy.and_then(|proxy| vfs.find(&proxy))?;
         let read = || super::proxy_model(vfs, &vfs.read(&entry)?)?.context("missing fence model");
         read()
             .map_err(|error| issues.push(format!("{error:#}")))

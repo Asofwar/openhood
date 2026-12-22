@@ -137,6 +137,9 @@ fn cas_textures(vfs: &Vfs) -> Result<References> {
     let mut result = References::default();
     let mut pending = BTreeSet::new();
     for entry in vfs.iter_type(types::CASP) {
+        if vfs.is_removed(&entry)? {
+            continue;
+        }
         result.roots += 1;
         let bytes = vfs.read(&entry)?;
         let Ok(part) = casp::parse(&bytes) else {

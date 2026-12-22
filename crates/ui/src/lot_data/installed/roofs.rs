@@ -615,19 +615,7 @@ impl RoofResources {
             .key(self.roof.material_refs[0], types::ROOF_PATTERN)
             .or(style.default_pattern)
             .context("missing roof pattern")?;
-        let proxy = objd::parse_roof_pattern(&read_catalog(vfs, pattern)?)?[0]
-            .context("missing roof top material proxy")?;
-        let material = objd::parse_vpxy_references(&read_catalog(vfs, proxy)?)?
-            .into_iter()
-            .find(|link| link.key.type_id == types::MATD)
-            .context("missing roof top MATD")?;
-        let bytes = read_catalog(vfs, material.key)?;
-        let texture = rcol::parse(&bytes)?
-            .material_textures()?
-            .into_iter()
-            .find(|binding| binding.parameter == rcol::DIFFUSE_MAP)
-            .context("missing roof top diffuse map")?;
-        Ok(texture.texture)
+        pattern_texture(vfs, pattern)
     }
 
     fn load_profiles(&self, details: &mut RoofDetails, shape: &Piece, vfs: &Vfs) -> Result<()> {
@@ -1051,9 +1039,26 @@ fn overlaps_box(points: [glam::Vec2; 3], min: glam::Vec2, max: glam::Vec2) -> bo
     })
 }
 
+/// The diffuse map of the top material of a roof pattern.
+fn pattern_texture(vfs: &Vfs, pattern: Tgi) -> Result<Tgi> {
+    let proxy = objd::parse_roof_pattern(&read_catalog(vfs, pattern)?)?[0]
+        .context("missing roof top material proxy")?;
+    let material = objd::parse_vpxy_references(&read_catalog(vfs, proxy)?)?
+        .into_iter()
+        .find(|link| link.key.type_id == types::MATD)
+        .context("missing roof top MATD")?;
+    let bytes = read_catalog(vfs, material.key)?;
+    let texture = rcol::parse(&bytes)?
+        .material_textures()?
+        .into_iter()
+        .find(|binding| binding.parameter == rcol::DIFFUSE_MAP)
+        .context("missing roof top diffuse map")?;
+    Ok(texture.texture)
+}
+
 fn read_catalog(vfs: &Vfs, key: Tgi) -> Result<std::borrow::Cow<'_, [u8]>> {
     let entry = vfs
-        .get(&key)
+        .find(&key)
         .with_context(|| format!("missing {key} in catalog"))?;
     vfs.read(&entry)
 }
@@ -1061,6 +1066,30 @@ fn read_catalog(vfs: &Vfs, key: Tgi) -> Result<std::borrow::Cow<'_, [u8]>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires local Steam 1.67.2 game content"]
+    fn every_installed_roof_pattern_has_its_top_texture() -> Result<()> {
+        let game = std::env::var_os("OPENHOOD_GAME_DIR").context("set OPENHOOD_GAME_DIR")?;
+        let install =
+            oh_vfs::GameInstall::discover_with_user_content(std::path::Path::new(&game), None)?;
+        let vfs = Vfs::new(install.sources().to_vec())?;
+        let (mut patterns, mut failed) = (0, 0);
+        for row in vfs.iter_type(types::ROOF_PATTERN) {
+            if vfs.is_removed(&row)? {
+                continue;
+            }
+            patterns += 1;
+            let texture = pattern_texture(&vfs, row.tgi());
+            if !texture.is_ok_and(|key| vfs.find(&key).is_some()) {
+                println!("ROOF {} has no top texture", row.tgi());
+                failed += 1;
+            }
+        }
+        println!("ROOF patterns {patterns}, failed {failed}");
+        ensure!(patterns > 0 && failed == 0, "roof patterns lost textures");
+        Ok(())
+    }
 
     #[test]
     fn a_wall_is_cut_for_its_catalog_kind_under_a_roof_of_its_floor() {

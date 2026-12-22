@@ -1275,7 +1275,7 @@ fn object_spec(
 fn proxy_model(vfs: &oh_vfs::Vfs, proxy: &[u8]) -> Result<Option<Tgi>> {
     Ok(objd::parse_vpxy(proxy)?
         .into_iter()
-        .filter(|key| matches!(key.type_id, types::MODL | types::MLOD) && vfs.get(key).is_some())
+        .filter(|key| matches!(key.type_id, types::MODL | types::MLOD) && vfs.find(key).is_some())
         .min_by_key(|key| key.type_id != types::MODL))
 }
 

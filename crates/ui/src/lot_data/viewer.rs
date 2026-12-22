@@ -654,7 +654,8 @@ pub fn open_lot_until(
         let priority = if Some(index) == base_world_index {
             -1
         } else {
-            index as i32
+            // Above the world of the lot, which has 0.
+            index as i32 + 1
         };
         Source::new(path, priority)
     }));

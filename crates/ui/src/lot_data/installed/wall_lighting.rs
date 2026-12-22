@@ -255,7 +255,7 @@ fn graph_edges(
 
 /// Reads a catalog wall from the installed catalog.
 pub(in crate::lot_data) fn installed_wall(vfs: &Vfs, key: Tgi) -> Lookup {
-    let Some(entry) = vfs.get(&key) else {
+    let Some(entry) = vfs.find(&key) else {
         return Lookup::Missing;
     };
     vfs.read(&entry)

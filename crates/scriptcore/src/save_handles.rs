@@ -2552,7 +2552,7 @@ pub(crate) fn stage_native_world(
         .and_then(resource_substitutions::world_load_version);
     let deferred_catalog_changes = match (&world_load_version, &signatures) {
         (Ok(version), Ok(signatures)) if resource_substitutions::uses_modern_group_reader(*version) => {
-            resources::player_vfs().ok().and_then(|vfs| {
+            resources::player_vfs().ok().map(|vfs| {
                 let report = deferred_scripts::inspect(
                     &saved.objects,
                     graph,
@@ -2562,13 +2562,16 @@ pub(crate) fn stage_native_world(
                 );
                 let _ = writeln!(
                     io::stdout().lock(),
-                    "BOOT_STAGE\tChecked OBJN deferred catalog scripts ({} unchanged, {} without Script, {} replacements, {} unresolved)",
+                    "BOOT_STAGE\tChecked OBJN deferred catalog scripts ({} unchanged, {} without Script, {} with another class, {} unresolved)",
                     report.unchanged,
                     report.without_script,
-                    report.deferred.len(),
+                    report.kept.len(),
                     report.unresolved
                 );
-                report.confirmed_deferred()
+                for kept in &report.kept {
+                    let _ = writeln!(io::stdout().lock(), "SAVED_CLASS_KEPT {kept}");
+                }
+                report.outstanding()
             })
         }
         _ => None,

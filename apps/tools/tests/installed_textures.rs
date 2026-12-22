@@ -57,6 +57,9 @@ fn installed_cas_part_texture_payloads_decode() -> Result<()> {
     let vfs = Vfs::new(install.sources().to_vec())?;
     let mut keys = BTreeSet::new();
     for resource in vfs.iter_type(types::CASP) {
+        if vfs.is_removed(&resource)? {
+            continue;
+        }
         let bytes = vfs.read(&resource)?;
         let part = casp::parse(&bytes).with_context(|| format!("CASP {}", resource.tgi()))?;
         for link in part.links {
