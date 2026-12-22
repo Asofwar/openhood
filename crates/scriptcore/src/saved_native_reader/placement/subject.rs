@@ -139,6 +139,8 @@ pub(in crate::saved_native_reader) struct PlacementSubject {
     contents: Vec<u64>,
     pub(super) level: i32,
     pub(super) sim_outline: bool,
+    /// The catalog keeps the subject off platforms.
+    off_platforms: bool,
     own: Option<OwnAreas>,
 }
 
@@ -160,11 +162,17 @@ impl PlacementSubject {
             car_build_restriction(reader, subject)?;
         }
         idle_children(reader, subject)?;
+        let mut off_platforms = false;
         let own = if areas.is_empty() {
+            if !subject.spatial.sim {
+                let (catalog, _) = own_catalog(subject)?;
+                off_platforms = catalog.object_flags & NO_PLATFORM != 0;
+            }
             None
         } else {
             own_area_subject(subject, level, &areas)?;
             let (catalog, _) = own_catalog(subject)?;
+            off_platforms = catalog.object_flags & NO_PLATFORM != 0;
             let model = subject
                 .spatial
                 .model
@@ -179,6 +187,7 @@ impl PlacementSubject {
                 uneven: false,
                 water: catalog.object_flags & WATER_OBJECT != 0,
                 on_roof: on_roof(subject.location),
+                off_platforms,
                 scripted: scripted(reader, owner),
                 restricted_editor: modes::is_restricted() && reader.play_mode.editor(),
                 roofs: Default::default(),
@@ -190,6 +199,7 @@ impl PlacementSubject {
             contents: contents(reader, owner),
             level,
             sim_outline: subject.spatial.sim,
+            off_platforms,
             own,
         })
     }
@@ -280,7 +290,14 @@ impl PlacementSubject {
             return own.refusal(world.reader(), world, lot, test, level, ignore);
         }
         if !self.sim_outline {
-            return Ok(None);
+            let platform = self.off_platforms && {
+                let platform = lot.deck.fountain(test.local, level);
+                answered("whole_platform", platform, about)?
+            };
+            return Ok(platform.then_some(Refusal::Area {
+                code: Some((0xf2, 0)),
+                owner: self.owner,
+            }));
         }
         let shape = test.outline();
         let support = support_failure(lot, level, &shape, self.owner);
@@ -518,9 +535,13 @@ fn catalog_placement(profile: &objd::Object) -> CatalogPlacement {
 /// Whether no unmodelled catalog rule of the whole object applies on this
 /// level. Above the ground floor secondary flag 1 tests the storey below,
 /// and on level 1 the key added in OBJD version 0x19 selects a test that is
-/// not analysed.
+/// not analysed. The rule of [`NO_PLATFORM`] is tested at each position.
 fn plain_catalog(catalog: &CatalogPlacement, level: i32, level_key: bool) -> bool {
-    catalog.only_rooms_matter()
+    let known = CatalogPlacement {
+        object_flags: catalog.object_flags & !NO_PLATFORM,
+        ..*catalog
+    };
+    known.only_rooms_matter()
         && !(level > 0 && catalog.secondary_flags & STOREY_BELOW != 0)
         && !(level == 1 && level_key)
 }
@@ -630,6 +651,9 @@ fn idle_children(reader: &Reader, subject: &NativeObjectState) -> Result<(), Uns
     }
     Ok(())
 }
+
+/// Object flag of a catalog that may not stand on a platform, as bookcases.
+const NO_PLATFORM: u32 = 0x4000_0000;
 
 /// Secondary OBJD flag that tests the storey below a point above level 0.
 const STOREY_BELOW: u32 = 0x2;

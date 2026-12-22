@@ -77,6 +77,8 @@ pub(super) struct OwnAreas {
     /// The Location flag of a subject that stands on a roof. It lifts the
     /// Sim and height checks.
     pub(super) on_roof: bool,
+    /// The catalog keeps the subject off platforms.
+    pub(super) off_platforms: bool,
     /// The subject's Script component allows a managed overlap exception.
     pub(super) scripted: bool,
     /// The editor build restriction is active in an editor mode.
@@ -275,6 +277,14 @@ impl OwnAreas {
             verdict.unknown("whole_build_restriction", || {
                 format!("object={owner:016X} lot={:016X}", test.lot)
             });
+        }
+        if self.off_platforms && verdict.fail.is_none() {
+            let about = || format!("object={owner:016X} lot={:016X}", test.lot);
+            match lot.deck.fountain(test.local, level) {
+                Ok(false) => {}
+                Ok(true) => verdict.fail(Some((0xf2, 0)), "whole_platform", about),
+                Err(Unsupported) => verdict.unknown("whole_platform", about),
+            }
         }
         verdict.finish(owner)
     }

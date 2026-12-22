@@ -233,6 +233,32 @@ fn an_area_stays_on_the_platform_of_its_centre() {
     });
 }
 
+/// Object flag 30, as on bookcases, keeps an object off platforms. Only the
+/// tested point counts, with or without own areas.
+#[test]
+fn a_catalog_flag_keeps_an_object_off_platforms() {
+    const PLATFORM: [f32; 3] = [3.5, 5., 2.5];
+    TEST_KINDS.with(|kinds| kinds.borrow_mut().insert(41, 5));
+    for (flags, on_platform) in [(0, YES), (0x4000_0000, NO)] {
+        for areas in [true, false] {
+            with_catalog([flags, 0, 0, 0, 0, 0], |object| {
+                if !areas {
+                    with_areas(object, vec![]);
+                }
+                for (options, spot, answer) in [
+                    (0, FREE_SPOT, YES),
+                    (0, PLATFORM, on_platform.clone()),
+                    (PLATFORM_WALLS, PLATFORM, on_platform.clone()),
+                    (PLATFORM_WALLS, [2.8, 5., 2.5], YES),
+                ] {
+                    let got = pose_answer(object, options, spot);
+                    assert_eq!(got, answer, "{flags:#x} {areas} {options:#x} {spot:?}");
+                }
+            });
+        }
+    }
+}
+
 #[test]
 fn a_floor_object_needs_a_flat_floor() {
     const SPOT: [f32; 3] = [0.5, 5., 2.5];
@@ -384,7 +410,7 @@ fn catalog_words_without_a_placement_rule_do_not_refuse_own_areas() {
         });
     }
     // Flags with a rule, or that name a build category with one.
-    for flags in [0x8, 0x80, 0x400, 0x2000, 0x10_0000, 0x100_0000, 0x4000_0000] {
+    for flags in [0x8, 0x80, 0x400, 0x2000, 0x10_0000, 0x100_0000, 0x2000_0000] {
         with_catalog([flags, 0, 0, 0, 0, 0], |jig| {
             assert_eq!(pose_answer(jig, TURN, FREE_SPOT), refused, "{flags:#x}");
         });
