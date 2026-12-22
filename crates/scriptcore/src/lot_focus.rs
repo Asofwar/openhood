@@ -117,6 +117,10 @@ impl LiveViewV1 {
 pub type GetLiveViewV1 = unsafe extern "C" fn(*mut LiveViewV1) -> i32;
 pub const GET_LIVE_VIEW_SYMBOL_V1: &[u8] = b"openhood_get_live_view_v1\0";
 
+/// The active lot while Build, Buy or Blueprint mode edits it, or zero.
+pub type GetEditedLotV1 = extern "system" fn() -> u64;
+pub const GET_EDITED_LOT_SYMBOL_V1: &[u8] = b"openhood_edited_lot_v1\0";
+
 #[cfg(test)]
 mod tests {
     use super::*;
