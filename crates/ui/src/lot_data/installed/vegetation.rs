@@ -1,9 +1,13 @@
-use std::f32::consts::TAU;
+use std::{
+    collections::BTreeSet,
+    f32::consts::TAU,
+    sync::{Mutex, PoisonError},
+};
 
 use anyhow::{ensure, Context, Result};
 use glam::Vec3;
 use oh_dbpf::Tgi;
-use oh_formats::{rcol::Mesh, speedtree};
+use oh_formats::{rcol::Mesh, speedtree, types};
 use oh_render::preview::{prepare_mesh, Instance};
 use oh_vfs::Vfs;
 
@@ -95,12 +99,52 @@ fn frame_transform(from: [[f32; 2]; 4], to: [[f32; 2]; 4]) -> Option<[f32; 4]> {
         .then_some(bounds)
 }
 
-/// Builds a camera-facing plane with the original vertical atlas frames.
-pub(crate) fn load(vfs: &Vfs, model: Tgi) -> Result<ColorLod> {
-    let spt = Tgi {
+/// Base game tree that the original draws for a plant without a definition, such
+/// as store content that this player does not have.
+const FALLBACK: Tgi = Tgi {
+    type_id: types::SPT2,
+    group: 0,
+    instance: 0x68ce_ee7b_a239_93b4,
+};
+
+fn definition(model: Tgi) -> Tgi {
+    Tgi {
         type_id: speedtree::SPT,
         ..model
-    };
+    }
+}
+
+/// The plant to draw for `model`: itself, or the fallback when its definition is
+/// missing and the one of the fallback is not.
+fn drawn_plant(model: Tgi, exists: impl Fn(&Tgi) -> bool) -> Tgi {
+    if !exists(&definition(model)) && exists(&definition(FALLBACK)) {
+        FALLBACK
+    } else {
+        model
+    }
+}
+
+/// Reports a missing plant once, however often its model is loaded again.
+fn report_missing(model: Tgi) {
+    static REPORTED: Mutex<BTreeSet<Tgi>> = Mutex::new(BTreeSet::new());
+    let mut reported = REPORTED.lock().unwrap_or_else(PoisonError::into_inner);
+    if reported.insert(model) {
+        eprintln!(
+            "TREE_MISSING key={} drawn={}",
+            definition(model),
+            definition(FALLBACK)
+        );
+    }
+}
+
+/// Builds a camera-facing plane with the original vertical atlas frames.
+pub(crate) fn load(vfs: &Vfs, model: Tgi) -> Result<ColorLod> {
+    let requested = model;
+    let model = drawn_plant(requested, |key| vfs.find(key).is_some());
+    if model != requested {
+        report_missing(requested);
+    }
+    let spt = definition(model);
     let entry = vfs
         .find(&spt)
         .with_context(|| format!("missing SpeedTree definition {spt}"))?;
@@ -220,6 +264,42 @@ mod tests {
             from.map(|[u, v]| [u0 * (1. - u) + u1 * u, v0 * (1. - v) + v1 * v]),
             to
         );
+    }
+
+    #[test]
+    fn only_a_plant_without_a_definition_gets_the_fallback() {
+        let plant = Tgi {
+            type_id: types::SPT2,
+            group: 0,
+            instance: 1,
+        };
+        let with = |keys: &[Tgi]| drawn_plant(plant, |key| keys.contains(key));
+        assert_eq!(with(&[definition(FALLBACK)]), FALLBACK);
+        assert_eq!(with(&[definition(FALLBACK), definition(plant)]), plant);
+        // The metadata alone does not draw a plant.
+        assert_eq!(with(&[definition(FALLBACK), plant]), FALLBACK);
+        // Without the fallback the error names the plant that was asked for.
+        assert_eq!(with(&[]), plant);
+    }
+
+    #[test]
+    #[ignore = "requires OPENHOOD_GAME_DIR pointing to a base-game installation"]
+    fn a_plant_missing_from_the_installation_draws_the_base_game_tree() -> Result<()> {
+        let root = std::env::var_os("OPENHOOD_GAME_DIR").context("missing OPENHOOD_GAME_DIR")?;
+        let install = GameInstall::discover(std::path::Path::new(&root))?;
+        let vfs = Vfs::new(install.sources().to_vec())?;
+        // Store plant that Aurora Skies places 578 times.
+        let store = Tgi {
+            instance: 0x10c3_4230_49f2_4c02,
+            ..FALLBACK
+        };
+        assert!(vfs.find(&definition(store)).is_none());
+        let tree = load(&vfs, store)?;
+        let fallback = load(&vfs, FALLBACK)?;
+        assert_eq!((tree.key, tree.colors), (FALLBACK, fallback.colors));
+        let frames = |lod: &Option<VerticalBillboard>| lod.as_ref().map(|tree| tree.frames.len());
+        assert_eq!(frames(&tree.vertical_billboard), Some(9));
+        Ok(())
     }
 
     #[test]
