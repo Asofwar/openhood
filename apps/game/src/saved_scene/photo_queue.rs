@@ -42,6 +42,10 @@ pub(super) enum Models {
     /// The lot itself is not open yet. Such frames show no model whatever the
     /// photo does, so they count neither as its tries nor to any limit.
     Opening,
+    /// Some rooms have no light of their own yet and show the default one.
+    /// The light comes within frames whatever the models do, so a photo waits
+    /// for it beyond [`TRIES`].
+    Unlit,
     Loading,
     Settled,
 }
@@ -52,8 +56,17 @@ impl Models {
         match self {
             Self::Opening => u32::MAX,
             Self::Unknown => WAIT_FRAMES,
-            Self::Loading => LOAD_FRAMES,
+            Self::Unlit | Self::Loading => LOAD_FRAMES,
             Self::Settled => TRIES,
+        }
+    }
+
+    /// The live frame on which a photo with a ready subject is taken.
+    fn patience(self) -> u32 {
+        match self {
+            Self::Opening | Self::Unlit => self.limit(),
+            Self::Loading => TRIES,
+            Self::Unknown | Self::Settled => 0,
         }
     }
 }
@@ -140,7 +153,8 @@ impl<R> Waiting<R> {
     }
 
     /// After a drawn live frame of `lot`. While the lot still loads its
-    /// models a photo with a ready subject waits on, but not beyond [`TRIES`].
+    /// models or its light a photo with a ready subject waits on, but not
+    /// beyond [`Models::patience`].
     pub(super) fn after_frame(
         &mut self,
         lot: u64,
@@ -158,7 +172,7 @@ impl<R> Waiting<R> {
             let tried = frames + 1;
             if request.lot != lot {
                 self.queue.push((request, reply, frames));
-            } else if (models != Models::Loading || tried >= TRIES) && ready(&request.subjects) {
+            } else if tried >= models.patience() && ready(&request.subjects) {
                 released.capture.push((request, reply));
             } else if tried >= models.limit() {
                 released.expired.push((request, reply));
@@ -461,6 +475,26 @@ mod tests {
         let last = waiting.after_frame(5, Models::Loading, |_| true);
         assert_eq!(replies(&last.capture), ['b']);
         assert!(last.expired.is_empty());
+    }
+
+    #[test]
+    fn a_photo_waits_for_the_light_beyond_its_tries_but_not_for_ever() {
+        let mut waiting = Waiting::default();
+        assert!(waiting.offer(on_lot(5, 7), 'a', false).is_none());
+        for _ in 0..TRIES {
+            let released = waiting.after_frame(5, Models::Unlit, |_| true);
+            assert!(released.capture.is_empty());
+        }
+        // The models had their tries meanwhile.
+        let lit = waiting.after_frame(5, Models::Loading, |_| true);
+        assert_eq!(replies(&lit.capture), ['a']);
+        assert!(waiting.offer(on_lot(5, 7), 'b', false).is_none());
+        for _ in 1..LOAD_FRAMES {
+            let released = waiting.after_frame(5, Models::Unlit, |_| true);
+            assert!(released.capture.is_empty());
+        }
+        let last = waiting.after_frame(5, Models::Unlit, |_| true);
+        assert_eq!(replies(&last.capture), ['b']);
     }
 
     #[test]
