@@ -2238,13 +2238,13 @@ impl OpenLot {
         }
     }
 
-    /// Replace the per-mesh suppression list without detaching an object's children.
     /// Half-transparent models by owner. As with fading trees, the reflection
     /// probe keeps them solid.
     pub fn set_faded_models(&mut self, rows: &[(u64, f32)]) {
         self.objects.set_faded_models(rows);
     }
 
+    /// Replace the per-mesh suppression list without detaching an object's children.
     pub fn set_suppressed_models(&mut self, ids: &[u64]) {
         self.objects.set_suppressed_models(ids);
         if let Some(probe) = &mut self.exterior_probe {

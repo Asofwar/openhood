@@ -12,7 +12,7 @@ use oh_assets::{
 };
 use oh_dbpf::Tgi;
 use oh_formats::{character_materials::Recipe, types};
-use oh_render::preview::{CameraView, Instance, PreparedTexture, ViewFrustum};
+use oh_render::preview::{CameraView, Instance, PreparedTexture, ViewFrustum, SHADOWLESS};
 use oh_vfs::Vfs;
 use oh_world::lot::LotSpec;
 use oh_world::lot_detail::{ModelNode, PrimaryModel};
@@ -223,10 +223,6 @@ fn placement_instance(position: Vec3, scale: f32, yaw: f32, tilt: Option<Quat>) 
         None => instance,
     }
 }
-
-/// A model at or below this opacity casts no shadow. The one per cent of its
-/// colour that is left cannot be seen, so it is not drawn at all.
-const SHADOWLESS: f32 = 0.01;
 
 enum CullVolume {
     Sphere([f32; 3], f32),
@@ -1046,6 +1042,7 @@ impl LotObjects {
                 || (!self.focus_visible && placement.allow_hiding)
                 || !self.lot_visible[usize::from(!placement.in_room)]
                 || self.materials.suppressed(placement.native_id)
+                // The one per cent of its colour that is left cannot be seen.
                 || faded <= SHADOWLESS
             {
                 ObjectStatus::Hidden

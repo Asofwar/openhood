@@ -230,9 +230,8 @@ pub(crate) fn suppressed_models(owners: &[u64]) -> Option<Vec<u64>> {
     )
 }
 
-/// A model at or above this opacity is drawn solid.
-const SOLID: f32 = 0.999;
-
+/// The half-transparent models. One that never fades is drawn solid until it
+/// becomes transparent, but still passes its opacity on.
 pub(crate) fn faded_models(
     owners: &[u64],
 ) -> Option<Vec<crate::model_frame::materials::FadedModelV1>> {
@@ -243,11 +242,17 @@ pub(crate) fn faded_models(
     Some(
         owners
             .iter()
+            .filter(|&&guid| {
+                !reader
+                    .world
+                    .model_draw_state(guid)
+                    .is_some_and(|m| m.never_fade)
+            })
             .map(|&guid| crate::model_frame::materials::FadedModelV1 {
                 guid,
                 opacity: opacity(reader, guid),
             })
-            .filter(|model| (TRANSPARENT..SOLID).contains(&model.opacity))
+            .filter(|model| (TRANSPARENT..1.).contains(&model.opacity))
             .collect(),
     )
 }

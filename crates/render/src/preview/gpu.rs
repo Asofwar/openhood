@@ -101,11 +101,11 @@ impl OrbitCamera {
     }
 }
 
-/// A character at or above this opacity is drawn like any solid model.
-const SOLID: f32 = 0.999;
+/// A model at or above this opacity is drawn solid.
+pub const SOLID: f32 = 0.999;
 
-/// A character at or below this opacity casts no shadow.
-const SHADOWLESS: f32 = 0.01;
+/// A model at or below this opacity casts no shadow.
+pub const SHADOWLESS: f32 = 0.01;
 
 /// The opacity and the lot position of a half-transparent character.
 #[derive(Clone, Copy)]

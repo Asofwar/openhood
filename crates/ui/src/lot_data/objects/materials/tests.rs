@@ -275,7 +275,8 @@ fn a_faded_owner_leaves_only_near_the_end_of_its_fade() -> Result<()> {
     let mut pair = Pair::new()?;
     pair.frame(0, &[])?;
     for (opacity, expected) in [
-        (0.4, &[(FIRST, 0.4), (SECOND, 1.)][..]),
+        (0.999, &[(FIRST, 1.), (SECOND, 1.)][..]),
+        (0.4, &[(FIRST, 0.4), (SECOND, 1.)]),
         (0.011, &[(FIRST, 0.011), (SECOND, 1.)]),
         (0.01, &[(SECOND, 1.)]),
     ] {

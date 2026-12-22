@@ -1,6 +1,7 @@
 //! Material bindings retain MLOD group ordinals across per-instance draw batches.
 
 use super::{Arc, BTreeMap, ColorLod, LotObjects, Placement, PreparedTexture, Tgi};
+use oh_render::preview::SOLID;
 
 /// The selected diffuse map for an authored group in a specific MLOD.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -175,7 +176,8 @@ impl LotObjects {
 
     pub(in crate::lot_data) fn set_faded_models(&mut self, rows: &[(u64, f32)]) {
         self.materials.faded.clear();
-        self.materials.faded.extend(rows.iter().copied());
+        let half_transparent = rows.iter().copied().filter(|row| row.1 < SOLID);
+        self.materials.faded.extend(half_transparent);
     }
 
     pub(in crate::lot_data) fn material_owners(&self) -> &[u64] {
