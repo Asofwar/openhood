@@ -186,18 +186,14 @@ fn complete(
             let Some(record) = catalog()? else {
                 return Ok(None);
             };
-            if is_door(&record) {
+            if portal.flags & PLATFORM != 0 {
+                // This set replaces that of a door.
+                made = Some(helper(Kind::Platform)?);
+            } else if is_door(&record) {
                 if portal.door.is_some_and(horse_entries) {
                     return Err(Refusal::HorseEntries);
                 }
                 made = Some(Generated::door(pair, &record));
-            }
-            if portal.flags & PLATFORM != 0 {
-                let mut platform = helper(Kind::Platform)?;
-                if let Some(door) = made {
-                    platform.variants.splice(0..0, door.variants);
-                }
-                made = Some(platform);
             }
         }
     }
@@ -276,7 +272,7 @@ fn replace(id: u64, table: &mut LotPortals, made: &HashMap<(u64, u64), Fill>) {
             })
         }));
     };
-    let lot = &mut table.connectivity;
+    let lot = table.connectivity_mut();
     lot.portal_list.iter_mut().for_each(&mut update);
     for area in &mut lot.areas {
         let portals = area.portals.iter_mut().flatten();

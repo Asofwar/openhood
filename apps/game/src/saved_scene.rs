@@ -20,11 +20,11 @@ use oh_render::preview::{
 use oh_scriptcore::{
     floor_marks::{VisitFloorMarksV1, VISIT_FLOOR_MARKS_V1},
     lot_focus::{
-        CopyRoofRisesV1, DrawLotRoofV1, GetDarkLotV1, GetEditedLotV1, GetLiveViewV1, GetLotFocusV1,
-        LiveViewV1, LotFocusV1, LotsFrozenV1, PointOnHouseboatV1, RoofBuffersV1,
-        COPY_ROOF_RISES_SYMBOL_V1, DARK_LOT_SYMBOL_V1, DRAW_LOT_ROOF_SYMBOL_V1,
-        GET_EDITED_LOT_SYMBOL_V1, GET_LIVE_VIEW_SYMBOL_V1, GET_LOT_FOCUS_SYMBOL_V1,
-        LOTS_FROZEN_SYMBOL_V1, POINT_ON_HOUSEBOAT_SYMBOL_V1,
+        BuildModeV1, CopyRoofRisesV1, DrawLotRoofV1, GetDarkLotV1, GetEditedLotV1, GetLiveViewV1,
+        GetLotFocusV1, LiveViewV1, LotFocusV1, LotsFrozenV1, PointOnHouseboatV1, RoofBuffersV1,
+        BUILD_MODE_SYMBOL_V1, COPY_ROOF_RISES_SYMBOL_V1, DARK_LOT_SYMBOL_V1,
+        DRAW_LOT_ROOF_SYMBOL_V1, GET_EDITED_LOT_SYMBOL_V1, GET_LIVE_VIEW_SYMBOL_V1,
+        GET_LOT_FOCUS_SYMBOL_V1, LOTS_FROZEN_SYMBOL_V1, POINT_ON_HOUSEBOAT_SYMBOL_V1,
     },
     lot_terrain::{CopyLotTerrainV1, COPY_LOT_TERRAIN_SYMBOL_V1},
     lot_weather::{VisitLotWeatherV1, VISIT_LOT_WEATHER_V1},
@@ -51,10 +51,6 @@ use oh_world::lot_detail::{
 
 const FRAME_SIZE: [u32; 2] = [640, 360];
 const ASSET_BUDGET: usize = 256 * 1024 * 1024;
-/// Time a frame may solve room light for a lot that the window does not show.
-/// One solve takes 0.3 to 0.9 ms (median) and up to 20 ms, a whole lot 15 to
-/// 85 ms. A photo waits for this light, see [`photo_queue::Models::Unlit`].
-const OTHER_LOT_LIGHTING: Duration = Duration::from_millis(8);
 
 mod clocks;
 mod created_models;
@@ -135,7 +131,7 @@ struct LiveSceneSources {
     sims: sims::Source,
     pool_surface: oh_scriptcore::sim_frame::GetPoolSurfaceV1,
     heads: sims::private::Source,
-    created_models: oh_scriptcore::model_frame::VisitModelFrameV2,
+    created_models: oh_scriptcore::model_frame::VisitModelFrameV4,
     tool_model: extern "system" fn() -> u64,
     slot_models: oh_scriptcore::model_frame::VisitSlotModelsV1,
     particle_jet: oh_scriptcore::model_frame::GetParticleJetV1,
@@ -145,6 +141,7 @@ struct LiveSceneSources {
     focus: GetLotFocusV1,
     live_view: GetLiveViewV1,
     edited_lot: GetEditedLotV1,
+    build_mode: BuildModeV1,
     lots_frozen: LotsFrozenV1,
     point_on_houseboat: PointOnHouseboatV1,
     ground_in_view: GetGroundInViewV1,
@@ -319,6 +316,9 @@ impl LiveSceneSources {
             focus,
             live_view,
             edited_lot,
+            // SAFETY: this versioned export takes nothing and returns a flag.
+            build_mode: *unsafe { library.get::<BuildModeV1>(BUILD_MODE_SYMBOL_V1) }
+                .context("find the build mode flag")?,
             // SAFETY: this versioned export takes nothing and returns a flag.
             lots_frozen: *unsafe { library.get::<LotsFrozenV1>(LOTS_FROZEN_SYMBOL_V1) }
                 .context("find the hold on the detailed lots")?,
@@ -1561,6 +1561,8 @@ struct SavedSceneRenderer {
     screen_effect: Option<Result<screen_effect::ScreenEffect, String>>,
     target: RenderTarget,
     detail_target: Option<RenderTarget>,
+    /// The lot is only being made ready: it loads, but draws no picture.
+    unseen: bool,
     lots: BTreeMap<u64, (LotState, OpenLot, sims::Scene)>,
     live_shadows: Option<bool>,
     /// The installed `ForceActiveLotObjectsToHighLOD` choice, read once.
@@ -1661,6 +1663,7 @@ impl SavedSceneRenderer {
             screen_effect: None,
             target,
             detail_target: None,
+            unseen: false,
             lots: BTreeMap::new(),
             live_shadows: None,
             active_lot_high_lod: None,
@@ -1769,7 +1772,7 @@ impl SavedSceneRenderer {
         });
         self.loader = loader;
         if let Some((lot_id, state, mut lot)) = opened {
-            lot.set_lighting_budget(OTHER_LOT_LIGHTING);
+            lot.set_watched(false);
             let lot = (state, lot, sims::Scene::default());
             if let Some((_, old, _)) = self.lots.insert(lot_id, lot) {
                 lot_loader::discard(old);
@@ -1891,9 +1894,12 @@ impl SavedSceneRenderer {
             .unwrap_or_default();
         let environment = weather.environment;
         let scene_visible = live.map_or(true, |(sources, _)| (sources.scene_draw)() != 0);
-        let settings = live
+        let mut settings = live
             .map(|(sources, _)| (sources.scene_settings)())
             .unwrap_or_default();
+        if self.unseen {
+            settings.no_render = 1;
+        }
         let focus = match live {
             Some((sources, _)) => sources.lot_focus()?,
             None => None,
@@ -1995,7 +2001,8 @@ impl SavedSceneRenderer {
             media::publish(sources.media, lot, &created)?;
         }
         lot.set_tool_model(live.map_or(0, |(sources, _)| (sources.tool_model)()));
-        let (bound, overlays) = live
+        lot.set_build_mode(live.is_some_and(|(sources, _)| (sources.build_mode)() != 0));
+        let (bound, overlays, faded) = live
             .map(|(sources, _)| sources.materials.snapshot(lot.material_owners(), &created))
             .transpose()?
             .unwrap_or_default();
@@ -2010,6 +2017,7 @@ impl SavedSceneRenderer {
             .transpose()?
             .unwrap_or_default();
         lot.set_suppressed_models(&suppressed);
+        lot.set_faded_models(&faded);
         let jet_rate = |guid| {
             let jet = live.map_or_else(Default::default, |(sources, _)| {
                 (sources.particle_jet)(guid)
@@ -2053,7 +2061,7 @@ impl SavedSceneRenderer {
             };
             // Untimed detail scans must not overwrite the last displayed
             // offscreen texture while a scripted image request is pending.
-            let target = if matches!(live, Some((_, Some(_)))) {
+            let target = if self.unseen || matches!(live, Some((_, Some(_)))) {
                 &self.target
             } else {
                 &*self
@@ -2092,7 +2100,7 @@ impl SavedSceneRenderer {
             None => None,
         };
         lot.set_pick_cursor(pick.as_ref().map(|request| request.uv));
-        let coverage = live.and_then(|(sources, _)| {
+        let coverage = live.filter(|_| !self.unseen).and_then(|(sources, _)| {
             let epoch = (sources.coverage_epoch)();
             (epoch != 0).then_some((epoch, sources.publish_coverage))
         });

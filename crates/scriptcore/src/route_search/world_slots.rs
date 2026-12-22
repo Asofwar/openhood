@@ -33,9 +33,12 @@ mod stairs;
 
 type Matrix = [[f32; 4]; 4];
 
+/// The query words of OBJDs by key, `None` for a key no package holds.
+pub(crate) type CatalogCache = RefCell<HashMap<Tgi, Option<objd::Routing>>>;
+
 #[derive(Default)]
 pub(super) struct SlotData {
-    catalogs: RefCell<HashMap<Tgi, Option<objd::Routing>>>,
+    catalogs: CatalogCache,
     tables: RefCell<HashMap<Tgi, Vec<StaticSlot>>>,
     platforms: RefCell<HashMap<u64, Vec<u64>>>,
 }
@@ -129,7 +132,14 @@ impl SavedSearchWorld<'_> {
         else {
             return Ok(None);
         };
-        let mut catalogs = self.slots.catalogs.borrow_mut();
+        // A mounted reader keeps them for all of its searches.
+        #[cfg(native_stubs)]
+        let catalogs = self
+            .reader
+            .map_or(&self.slots.catalogs, |reader| &reader.resources().catalogs);
+        #[cfg(not(native_stubs))]
+        let catalogs = &self.slots.catalogs;
+        let mut catalogs = catalogs.borrow_mut();
         let catalog = match catalogs.entry(key) {
             Entry::Occupied(entry) => entry.into_mut(),
             #[cfg(native_stubs)]
@@ -363,7 +373,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        portals.connectivity.portal_list = vec![
+        portals.connectivity_mut().portal_list = vec![
             make(23, 0, 0.1).into(),
             make(24, 2, 0.2).into(),
             make(24, 0, 0.3).into(),

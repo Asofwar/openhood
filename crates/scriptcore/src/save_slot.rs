@@ -26,7 +26,7 @@ pub(crate) const SAVE_OBJECTS_KEY: Tgi = Tgi {
 
 pub(crate) struct IndexedSaveSlot {
     #[cfg(native_stubs)]
-    installed_base: std::sync::OnceLock<std::result::Result<Package, String>>,
+    installed_base: std::sync::OnceLock<std::result::Result<Arc<Package>, String>>,
     worlds: Vec<SlotPackage>,
     #[cfg(any(native_stubs, test))]
     companions: Vec<SlotPackage>,
@@ -169,9 +169,16 @@ impl IndexedSaveSlot {
 
     #[cfg(native_stubs)]
     pub(crate) fn installed_base(&self) -> Result<&Package> {
+        self.installed_base_package().map(Arc::as_ref)
+    }
+
+    #[cfg(native_stubs)]
+    pub(crate) fn installed_base_package(&self) -> Result<&Arc<Package>> {
         self.installed_base
             .get_or_init(|| {
-                crate::world_load::open_saved_world_base(self).map_err(|error| format!("{error:#}"))
+                crate::world_load::open_saved_world_base(self)
+                    .map(Arc::new)
+                    .map_err(|error| format!("{error:#}"))
             })
             .as_ref()
             .map_err(|error| anyhow::anyhow!("{error}"))

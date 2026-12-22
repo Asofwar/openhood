@@ -26,6 +26,10 @@ pub(in crate::saved_native_reader) struct Joint {
     /// Sim has no model yet. Set before the first wait is traced.
     waiting: bool,
     traced: bool,
+    /// The save made this link, not a script call that could be refused.
+    saved: bool,
+    /// An unreadable bone of a saved link is logged once.
+    logged: bool,
     /// An event of a clip made this link, so no script waits for it.
     of_clip: bool,
 }
@@ -59,6 +63,8 @@ impl Joint {
             samples,
             waiting: lacks_model(reader, parent.guid),
             traced: false,
+            saved: false,
+            logged: false,
             of_clip: false,
         })
     }
@@ -145,6 +151,32 @@ impl Joint {
     }
 }
 
+/// The original links a loaded object to its bone in the scene as an attachment
+/// at play time does, so it follows the animation from the first frame on. A
+/// joint that cannot be read leaves the object on its saved frame.
+pub(in crate::saved_native_reader) fn follow_saved_bones(reader: &mut Reader) {
+    let links: Vec<_> = reader
+        .world
+        .iter()
+        .filter_map(|object| Some((object.guid, object.transform?.parent?)))
+        .filter(|(child, link)| link.flags[1] != 0 && reader.world.world_pose(*child).is_some())
+        .collect();
+    for (child, link) in links {
+        let Some(mut joint) = Joint::new(reader, link, link.slot_hash) else {
+            continue;
+        };
+        match joint.frame(reader) {
+            Ok(_) => {
+                // The object still stands on the static frame.
+                joint.waiting = true;
+                joint.saved = true;
+                reader.slot_joints.insert(child, joint);
+            }
+            Err(error) => eprintln!("Saved object {child:016X} keeps its frame: {error:#}"),
+        }
+    }
+}
+
 /// The animated joint of a bone row, or `None` when the parent has no rig
 /// and the row's static record frame is the whole pose. A Sim or an object
 /// with an Animation component is expected to have a rig, so that fallback
@@ -201,6 +233,13 @@ fn refresh(reader: &mut Reader, owner: Option<u64>) {
         }
         match binding.update(reader, child) {
             Ok(active) => active,
+            // The object keeps its last frame until the bone is back.
+            Err(error) if binding.saved => {
+                if !std::mem::replace(&mut binding.logged, true) {
+                    eprintln!("Saved object {child:016X} keeps its last frame: {error:#}");
+                }
+                true
+            }
             Err(error) if binding.of_clip => {
                 let name = format!("follow {child:016X}");
                 if is_new_clip_failure(reader, &format!("{error:#}"), &name) {
@@ -277,7 +316,11 @@ pub(crate) fn set_rig(owner: u64, key: oh_dbpf::Tgi) -> i32 {
                 parent.flags[1] == 0
                     && reader.world.slot_occupant(owner, parent.slot_hash) == Some(child.guid),
             );
-            records.push((child.guid, local));
+            let saved = reader
+                .slot_joints
+                .get(&child.guid)
+                .is_some_and(|joint| joint.saved);
+            records.push((child.guid, local, saved));
         }
     }
     c.rig_request = Some(key);
@@ -304,7 +347,7 @@ pub(crate) fn set_rig(owner: u64, key: oh_dbpf::Tgi) -> i32 {
     reader.look_bindings.get_mut().remove(&owner);
     reader.world.invalidate_resting_attachment_bones(owner);
     reader.touch(owner);
-    for (child, local) in records {
+    for (child, local, saved) in records {
         let result = if local.parent.is_some_and(|p| p.flags[1] != 0) {
             attach_bone_in(reader, child, local, false)
         } else {
@@ -313,6 +356,9 @@ pub(crate) fn set_rig(owner: u64, key: oh_dbpf::Tgi) -> i32 {
         // A bone absent on the new rig leaves just that child detached.
         if result.is_err() {
             refuse_rig(reader, owner, "restore_child", child);
+        }
+        if let Some(joint) = reader.slot_joints.get_mut(&child) {
+            joint.saved = saved;
         }
     }
     0
@@ -691,7 +737,7 @@ fn follow_holder(reader: &mut Reader, child: u64) {
             continue;
         };
         let (group, location) = (state.group, state.location);
-        let (Some(mut location), Some(pose)) = (location, world.world_pose(guid)) else {
+        let (Some(mut location), Some(pose)) = (location, world.transform_pose(guid)) else {
             continue;
         };
         [location.x, _, location.z] = lot.world_to_local(pose.position);
@@ -702,12 +748,12 @@ fn follow_holder(reader: &mut Reader, child: u64) {
     }
 }
 
-/// A script that finds the object where a clip has put it relies on the link
-/// from then on.
+/// A script that finds the object where a clip or the save has put it relies
+/// on the link from then on.
 fn linked_by_script(reader: &mut Reader, child: u64, code: i32) -> i32 {
     if code == status_code(SlotAttachment::Unchanged) {
         if let Some(joint) = reader.slot_joints.get_mut(&child) {
-            joint.of_clip = false;
+            (joint.of_clip, joint.saved) = (false, false);
         }
     }
     code

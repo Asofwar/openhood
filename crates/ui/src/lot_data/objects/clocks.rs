@@ -88,7 +88,7 @@ impl ClockBindings {
 }
 
 fn load_skin(vfs: &Vfs, lod: &ColorLod, rig_key: Tgi) -> Result<ObjectSkin> {
-    let read = |key| vfs.read(&vfs.get(&key).with_context(|| format!("missing {key}"))?);
+    let read = |key| vfs.read(&vfs.find(&key).with_context(|| format!("missing {key}"))?);
     let bytes = read(lod.source)?;
     let model = rcol::parse(&bytes)?;
     let weights = if lod.source.type_id == types::MLOD {

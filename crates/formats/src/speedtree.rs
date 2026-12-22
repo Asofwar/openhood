@@ -1,4 +1,5 @@
-//! Original SpeedTree resources of the base game: billboards, bounds and the plant recipe.
+//! Original SpeedTree resources of the base game: billboards, bounds, the plant recipe
+//! and the branches grown from it.
 
 use oh_dbpf::Tgi;
 
@@ -7,9 +8,14 @@ use crate::{
     types,
 };
 
+mod growth;
 mod recipe;
 
-pub use recipe::{recipe, ControlPoint, Curve, Flares, Frond, Leaf, Level, Recipe, Roots};
+pub use growth::{grow, Plant, Ring, Shoot, Shoots};
+pub use recipe::{
+    recipe, Bumps, ControlPoint, Curve, Details, Flares, Floor, Frond, FrondRule, Growth, Leaf,
+    Level, Recipe, Roots, Snap,
+};
 
 /// Resource holding the legacy SpeedTree procedural definition and image atlas metadata.
 pub const SPT: u32 = 0x00b5_52ea;

@@ -18,6 +18,8 @@ pub(crate) mod group;
 mod neighbours;
 mod overlap;
 pub(crate) mod pair;
+#[cfg(all(native_stubs, test))]
+pub(crate) mod saved_switches;
 pub(crate) mod social;
 pub(crate) use neighbours::overlapping_objects;
 #[cfg(native_stubs)]
@@ -129,6 +131,17 @@ pub(super) fn registered(
     }
 }
 
+/// Hiding flags took the footprint out of the routing world.
+pub(super) fn is_hidden(reader: &super::Reader, guid: u64) -> bool {
+    let shown = match reader.footprints.get(&guid) {
+        Some(ObjectFootprint::Saved(state)) => state.registered,
+        Some(ObjectFootprint::Loaded(state)) => state.registered,
+        Some(ObjectFootprint::Created(_, active)) => *active,
+        None | Some(ObjectFootprint::Unavailable) => true,
+    };
+    !shown
+}
+
 /// Whether the object hangs, at any depth, on a Sim or on an object with
 /// Steering. The original keeps such footprints out of the routing world.
 pub(super) fn on_carrier(reader: &super::Reader, guid: u64) -> bool {
@@ -168,7 +181,7 @@ fn register(reader: &mut super::Reader, guid: u64, enabled: bool, anywhere: bool
     if enabled {
         // A hidden footprint returns where its object stands now.
         super::motion::place_shapes(reader, guid, anywhere);
-    } else if let Some(pose) = reader.world.world_pose(guid).filter(|_| shaped) {
+    } else if let Some(pose) = reader.world.transform_pose(guid).filter(|_| shaped) {
         reader
             .shape_poses
             .entry(guid)
@@ -224,7 +237,7 @@ pub(crate) fn hidden_with_world(guid: u64, flags: u32) {
             let object = reader.world.get(reader.world.handle_for_guid(guid)?)?;
             let sim = object.spatial.sim;
             let (selector, _) = catalog_shape(object);
-            let pose = reader.world.world_pose(guid)?;
+            let pose = reader.world.transform_pose(guid)?;
             let polygons = exterior_polygons(state, pose, frames(reader, guid));
             let nav = reader.routing.as_mut()?;
             if nav.owner_removed(guid) {
@@ -327,6 +340,7 @@ pub(super) fn first_shapes(
             level_offset,
             selector,
             options: options | u8::from(marked) << 3,
+            owner_kind: crate::route_search::planner::world_blockers::ShapeOwner::Object,
         }
     };
     Ok(levels.into_iter().map(shape).collect())
@@ -494,7 +508,7 @@ fn with_loaded<R>(
             copies,
             exterior,
             routing: reader.routing.as_mut(),
-            pose: reader.world.world_pose(guid),
+            pose: reader.world.transform_pose(guid),
             shape_pose: reader.shape_poses.get_mut(&guid),
             created,
             revision: &mut reader.query_revision,
@@ -799,9 +813,7 @@ pub(crate) fn enable(guid: u64, name: u32, enable: bool) -> i32 {
                     let Some(lanes) = lanes else {
                         return Ok(false);
                     };
-                    if lanes.named_areas(name).next().is_none() {
-                        return Err("no_lane");
-                    }
+                    // As for any object, a name without an area switches none.
                     Ok(lanes.enable(name, enable))
                 });
                 let changed = changed.map_err(|refused| cause = refused).ok()?;
@@ -923,8 +935,8 @@ mod tests {
     #[test]
     fn the_trace_names_the_object_the_area_and_the_cause() {
         assert_eq!(
-            enable_line(0x1F, Some(2295), 0xAB, true, Err("no_lane")),
-            "ROUTE_NOTE stage=footprint enable_refused=000000000000001F catalog=2295 area=000000AB enable=true cause=no_lane"
+            enable_line(0x1F, Some(2295), 0xAB, true, Err("no_slots")),
+            "ROUTE_NOTE stage=footprint enable_refused=000000000000001F catalog=2295 area=000000AB enable=true cause=no_slots"
         );
         assert_eq!(
             enable_line(0x1F, None, 0xAB, false, Ok(())),

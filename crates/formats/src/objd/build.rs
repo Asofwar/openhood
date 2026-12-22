@@ -228,6 +228,8 @@ pub struct FenceModels {
     pub post_spacing: u32,
     /// The product has a low wall of its own.
     pub half_wall: bool,
+    /// The catalog wall it names for that.
+    pub wall: Option<oh_dbpf::Tgi>,
     /// The models stand on that wall rather than on the floor.
     pub on_wall: bool,
 }
@@ -347,9 +349,11 @@ fn read(
             };
             if extra {
                 let on_wall = body.byte()? != 0;
-                fields.half_wall = lookup(&keys, body.count()?)?.is_some();
+                let wall = lookup(&keys, body.count()?)?;
+                fields.half_wall = wall.is_some();
                 if let Some(models) = fence {
                     models.half_wall = fields.half_wall;
+                    models.wall = wall;
                     models.on_wall = fields.half_wall && on_wall;
                 }
             }
@@ -450,6 +454,7 @@ mod tests {
             let links = [models.straight, models.diagonal, models.post];
             assert_eq!(links.map(|key| key.unwrap().instance), [22, 11, 33]);
             assert_eq!(models.half_wall, index == 3);
+            assert_eq!(models.wall.is_some(), index == 3);
             assert_eq!(models.on_wall, index == 3 && on_wall == 1);
             assert_eq!(product.build.unwrap().half_wall, index == 3);
         }
