@@ -2831,6 +2831,11 @@ pub(crate) fn stage_native_world(
             routing.heightmap.dimensions(),
             routing.lots.len(),
         );
+    } else if native_payloads.is_none() {
+        let _ = writeln!(
+            io::stdout().lock(),
+            "BOOT_STAGE\tNo world routing: the save has no native payload table"
+        );
     }
     let locations = if lot_footprints.len() == saved_lots.len() {
         saved_placed_locations(
