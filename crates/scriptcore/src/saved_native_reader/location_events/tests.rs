@@ -202,6 +202,21 @@ fn a_rebuilt_room_updates_the_objects_in_it() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A Sim stays when the lot is bulldozed, and its room is gone.
+#[test]
+fn a_bulldozed_lot_updates_the_room_of_what_stays() -> anyhow::Result<()> {
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut sim = object(1, None);
+    sim.spatial.sim = true;
+    let _mounted = mount([sim])?;
+    let _world = mount_saved_world(package_with_room(3)?, None, None)?;
+    with(start);
+    rooms::demolition::bulldoze(LOT, false, false);
+    assert_eq!(updates(), [update(1, LOT, 0, 0)]);
+    assert!(with(|reader| reader.unimplemented.is_empty()));
+    Ok(())
+}
+
 #[test]
 fn a_destroyed_object_names_the_lot_it_leaves() -> anyhow::Result<()> {
     let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);

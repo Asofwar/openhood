@@ -20,7 +20,7 @@ use super::{
 };
 use crate::{
     save_handles::WALL_QUERY_GRAPH_GROUP,
-    saved_native_reader::{lot_roster, lot_state},
+    saved_native_reader::{lot_roster, lot_state, motion, record_unimplemented_in},
 };
 
 pub(crate) use objects::clear_objects;
@@ -215,6 +215,11 @@ pub(crate) fn bulldoze(id: u64, allow_destruction: bool, finish: bool) {
             objects
                 .announced(&announced)
                 .apply(reader, id, reset.routing, &mut proxies)?;
+            // What stays stands in no room of the old building any more.
+            if let Err(error) = motion::refresh_rooms(reader, id) {
+                eprintln!("Cannot place the objects of a bulldozed lot: {error:#}");
+                record_unimplemented_in(reader, "OnObjectLotUpdate");
+            }
             Ok(Some(false))
         });
         objects::notify(&proxies, &announced);
