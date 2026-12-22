@@ -219,3 +219,90 @@ fn a_save_keeps_the_wait_for_the_others() {
     settle(&mut restored, &mut out);
     assert_eq!(standing(&restored), [LAST, LAST]);
 }
+
+#[test]
+fn the_group_shares_the_return_state_from_the_moment_it_forms() {
+    let (mut driver, mut out) = gathering(vec![]);
+    ask(&mut driver, 22, 2, &mut out);
+    settle(&mut driver, &mut out);
+    assert_eq!(driver.actors[&22].returning, 2);
+    ask(&mut driver, 23, LAST, &mut out);
+    step(&mut driver, &mut out);
+    assert_eq!(standing(&driver), [2, 2]);
+    assert_eq!(driver.selected_actor, 23);
+    // A return asked for before the leader takes its next step.
+    ask(&mut driver, 22, 0, &mut out);
+    assert!(driver.actors[&22]
+        .destination
+        .is_some_and(|request| request.state == LAST));
+    settle(&mut driver, &mut out);
+    assert_eq!(standing(&driver), [LAST, LAST]);
+}
+
+#[test]
+fn a_partner_that_is_cleared_leaves_the_waiting_role_until_a_reset() {
+    let (mut driver, mut out) = gathering(vec![]);
+    ask(&mut driver, 22, LAST, &mut out);
+    settle(&mut driver, &mut out);
+    driver.set_actor(23, 0);
+    // Only an arrival ends the wait. The waiting role takes no steps itself.
+    settle(&mut driver, &mut out);
+    assert_eq!(driver.actors[&22].current, 2);
+    assert_eq!(driver.actors[&22].control, CONTROL_GROUP);
+
+    assert_eq!(driver.request(22, RESET, NORMAL, &mut out), 0);
+    assert_eq!(driver.actors[&22].control, 0);
+    // Alone it passes the join state.
+    assert!(driver.enter(22, 1, &mut out).is_ok());
+    ask(&mut driver, 22, LAST, &mut out);
+    settle(&mut driver, &mut out);
+    assert_eq!(driver.actors[&22].current, LAST);
+}
+
+#[test]
+fn a_partner_that_enters_again_still_completes_the_group() {
+    let (mut driver, mut out) = gathering(vec![]);
+    ask(&mut driver, 22, LAST, &mut out);
+    settle(&mut driver, &mut out);
+    assert!(driver.enter(23, 1, &mut out).is_ok());
+    settle(&mut driver, &mut out);
+    assert_eq!(standing(&driver), [2, 1]);
+    ask(&mut driver, 23, LAST, &mut out);
+    settle(&mut driver, &mut out);
+    assert_eq!(standing(&driver), [LAST, LAST]);
+}
+
+#[test]
+fn a_waiting_role_that_enters_again_waits_no_longer_and_gathers_anew() {
+    let (mut driver, mut out) = gathering(vec![]);
+    ask(&mut driver, 22, LAST, &mut out);
+    settle(&mut driver, &mut out);
+    assert!(driver.enter(22, 1, &mut out).is_ok());
+    settle(&mut driver, &mut out);
+    assert_eq!(standing(&driver), [1, 1]);
+    assert_eq!(driver.actors[&22].control, 0);
+    // The other role is the first in the join state now.
+    ask(&mut driver, 23, LAST, &mut out);
+    settle(&mut driver, &mut out);
+    assert_eq!(standing(&driver), [1, 2]);
+    ask(&mut driver, 22, LAST, &mut out);
+    settle(&mut driver, &mut out);
+    assert_eq!(standing(&driver), [LAST, LAST]);
+}
+
+#[test]
+fn a_paused_follower_holds_the_group_where_it_stands() {
+    let (mut driver, mut out) = gathering(vec![]);
+    for role in [22, 23] {
+        ask(&mut driver, role, LAST, &mut out);
+        step(&mut driver, &mut out);
+    }
+    assert_eq!(driver.selected_actor, 23);
+    assert!(driver.set_paused(22, true));
+    settle(&mut driver, &mut out);
+    // The target is no shared state, so nobody sets out for it alone.
+    assert_eq!(standing(&driver), [2, 2]);
+    assert!(driver.set_paused(22, false));
+    settle(&mut driver, &mut out);
+    assert_eq!(standing(&driver), [LAST, LAST]);
+}

@@ -1102,7 +1102,6 @@ impl SavedDriver {
                 self.actors.insert(actor, playback);
                 continue;
             }
-            let led = self.selected_actor == actor;
             let target = playback.destination.map(|r| r.state);
             let (current, entering) = (playback.current, playback.pending);
             if let Err((node, check)) = self.advance_actor(actor, &mut playback, out, scene) {
@@ -1127,7 +1126,9 @@ impl SavedDriver {
                     && (current != target || playback.destination.map(|r| r.state) != Some(target))
             });
             self.actors.insert(actor, playback);
-            if led && self.selected_actor == actor {
+            // Also in the step that has just formed the group: the others take
+            // over the return state now, since the next step can end the group.
+            if self.selected_actor == actor {
                 self.follow_leader(actor, reached, out);
             }
         }
