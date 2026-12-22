@@ -564,8 +564,15 @@ pub(crate) fn submit_finish(change: FinishChange) -> bool {
 
 pub(crate) fn terrain(lot: u64, stroke: Stroke<'_>) -> bool {
     update(|reader, effects| {
-        let Ok(Some(change)) = TerrainChange::prepare(reader, lot, stroke) else {
-            return false;
+        let change = match TerrainChange::prepare(reader, lot, stroke) {
+            Ok(Some(change)) => change,
+            Ok(None) => return false,
+            Err(error) => {
+                if super::super::sacs::query_trace() {
+                    eprintln!("TERRAIN_FAIL lot={lot:016X} error=\"{error:#}\"");
+                }
+                return false;
+            }
         };
         let mut command = Command::Terrain(Box::new(change));
         if !command.apply(reader, true, effects) {

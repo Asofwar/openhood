@@ -32,6 +32,16 @@ impl Product {
     }
 }
 
+/// Whether the object hangs on a wall at a height of its own.
+pub(super) fn hangs(product: &objd::Object, location: Option<NativeLocation>) -> bool {
+    Product {
+        object: product.object_flags,
+        wall: product.wall_placement,
+        categories: product.first_subcategories,
+    }
+    .movable(location)
+}
+
 fn product(
     reader: &mut Reader,
     guid: u64,

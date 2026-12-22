@@ -91,14 +91,29 @@ pub(in crate::saved_native_reader) fn mounted_limit() -> Result<f32, Unsupported
     Ok(tolerance(&vfs.read(&entry).map_err(|_| Unsupported)?))
 }
 
-/// No active placement areas means no exemption. Registration controls
-/// spatial queries, but the object's own areas count even before insertion.
+/// How far the ground under the object may differ, `None` for any slope.
 #[cfg(native_stubs)]
 pub(in crate::saved_native_reader) fn limit(
     reader: &super::super::Reader,
     world: &crate::route_search::world::SavedSearchWorld<'_>,
     subject: &oh_world::native_objects::NativeObjectState,
 ) -> Result<Option<f32>, Unsupported> {
+    if stands_on_slope(reader, world, subject)? {
+        Ok(None)
+    } else {
+        mounted_limit().map(Some)
+    }
+}
+
+/// Whether the object, or a Sim, can stand on uneven ground. No active
+/// placement areas means no exemption. Registration controls spatial queries,
+/// but the object's own areas count even before insertion.
+#[cfg(native_stubs)]
+pub(in crate::saved_native_reader) fn stands_on_slope(
+    reader: &super::super::Reader,
+    world: &crate::route_search::world::SavedSearchWorld<'_>,
+    subject: &oh_world::native_objects::NativeObjectState,
+) -> Result<bool, Unsupported> {
     use super::super::footprints::ObjectFootprint;
     use crate::footprints::{load, load_created};
 
@@ -107,7 +122,7 @@ pub(in crate::saved_native_reader) fn limit(
             .catalog(subject.guid)?
             .is_some_and(|c| exempt(c.object_flags, c.build_categories))
     {
-        return Ok(None);
+        return Ok(true);
     }
     let pending;
     let state = match reader.footprints.get(&subject.guid) {
@@ -127,11 +142,7 @@ pub(in crate::saved_native_reader) fn limit(
         None if !subject.spatial.footprint => None,
         None | Some(ObjectFootprint::Unavailable) => return Err(Unsupported),
     };
-    if state.is_some_and(|state| state.all_placement_surfaces(4)) {
-        Ok(None)
-    } else {
-        mounted_limit().map(Some)
-    }
+    Ok(state.is_some_and(|state| state.all_placement_surfaces(4)))
 }
 
 #[cfg(test)]

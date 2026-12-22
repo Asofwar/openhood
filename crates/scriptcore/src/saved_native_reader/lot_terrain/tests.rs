@@ -4,13 +4,16 @@ use crate::{
     save_resource_scope::{active_package, mount_saved_world},
     saved_lot_groups::SavedLotBinding,
     saved_native_reader::{
-        lot_queries::level_height, terrain_height, SavedNativeReader, TEST_WORLD,
+        footprints::ObjectFootprint, lot_queries::level_height, terrain_height, tool_edit,
+        SavedNativeReader, SavedPlacedLocation, SavedSpatialShape, TEST_WORLD,
     },
     saved_world_routing::routing_fixture,
     script_events::take_lot_events,
 };
 use oh_dbpf::PackageWriter;
-use oh_world::native_objects::NativeObjects;
+use oh_world::native_objects::{
+    NativeLocation, NativeObjectState, NativeObjects, NativeSpatialComponents, NativeTransform,
+};
 
 const ID: u64 = 0x77;
 const SIZE: [u32; 2] = [6, 5];
@@ -58,6 +61,20 @@ fn package(covered: bool) -> Result<Package> {
 }
 
 fn mount() -> Result<SavedNativeReader> {
+    mount_with(vec![])
+}
+
+fn mount_with(objects: Vec<NativeObjectState>) -> Result<SavedNativeReader> {
+    let locations = objects.iter().map(|object| {
+        let level = object.location.map_or(0, |at| at.level);
+        let placed = SavedPlacedLocation {
+            lot: ID,
+            level,
+            room: Some(0),
+        };
+        (object.guid, placed)
+    });
+    let locations = locations.collect();
     let mut routing = routing_fixture(0, false);
     routing.extents = Some([0., 0., 16., 16.]);
     let mut location = Fixture::on_floor(0).bytes();
@@ -70,7 +87,7 @@ fn mount() -> Result<SavedNativeReader> {
         .lots
         .push(oh_formats::lot_routing::parse(&location)?.placement());
     SavedNativeReader::mount(
-        NativeObjects::from_saved([])?,
+        NativeObjects::from_saved(objects)?,
         [],
         vec![],
         1,
@@ -79,7 +96,7 @@ fn mount() -> Result<SavedNativeReader> {
             editable: 1,
             reserved: 0,
         }],
-        Default::default(),
+        locations,
         Some(routing),
     )
 }
@@ -225,5 +242,203 @@ fn malformed_water_grid_cannot_publish_a_partial_edit() -> Result<()> {
     assert_eq!(copy(0, &mut [0.; 42]), 0);
     assert_eq!(terrain_height(1., 1., false), 5.);
     assert_eq!(reader.unsupported_calls()?.len(), 1);
+    Ok(())
+}
+
+/// An object with a footprint over the lot point, at a height over level 0 of
+/// the unedited lot.
+fn object(guid: u64, [x, z]: [f32; 2], height: f32, level: i32) -> NativeObjectState {
+    NativeObjectState {
+        guid,
+        group: ID,
+        group_origin: [0.; 3],
+        group_heading: 0.,
+        destination_frame: None,
+        spatial: NativeSpatialComponents {
+            footprint: true,
+            model: true,
+            ..Default::default()
+        },
+        lighting_dimmer: None,
+        sacs: false,
+        audio: false,
+        catalog: None,
+        preset: None,
+        visual: None,
+        slot_resource: None,
+        managed_record: None,
+        transform: Some(NativeTransform {
+            position: [x, 5. + height, z],
+            rotation: [0., 0., 0., 1.],
+            parent: None,
+        }),
+        location: Some(NativeLocation {
+            flags: 0,
+            x,
+            z,
+            level,
+        }),
+    }
+}
+
+/// Gives the object an area of 0.8 m, which can lie on a slope or not.
+fn give_area(guid: u64, slope: bool) {
+    use oh_formats::footprint::{Area, Footprint, AREA_ENABLED};
+    let area = Area {
+        name: 1,
+        priority: 0,
+        flags: 5 | AREA_ENABLED,
+        intersection: 0,
+        surface_type: 1,
+        extra_mask: None,
+        surface_attributes: if slope { 4 } else { 0 },
+        level_offset: 0,
+        height: None,
+        bounds: [-0.4, -0.4, 0.4, 0.4],
+        points: vec![[-0.4, -0.4], [0.4, -0.4], [0.4, 0.4], [-0.4, 0.4]],
+    };
+    let resource = Footprint {
+        version: 6,
+        areas: vec![area],
+        slots: vec![],
+    };
+    let resources = [Some(&resource), None];
+    let mut state = crate::footprints::FootprintState::created([None; 2], resources).unwrap();
+    state.angle = Some(0.);
+    let mut readers = READERS.lock().unwrap();
+    let reader = readers.active.as_mut().unwrap();
+    let state = ObjectFootprint::Loaded(state);
+    reader.footprints.insert(guid, state);
+}
+
+fn height(guid: u64) -> f32 {
+    let readers = READERS.lock().unwrap();
+    let world = &readers.active.as_ref().unwrap().world;
+    world.world_pose(guid).unwrap().position[1]
+}
+
+/// Levels every inner vertex of the lot.
+fn level_lot(height: f32) -> bool {
+    let start = [2., height, 2.];
+    let stroke = tools::Stroke {
+        tool: 14,
+        key: floors::height_grid_key(ID),
+        mode: 0,
+        modifiers: 0,
+        start,
+        end: start,
+        trail: &[],
+        width: None,
+        softness: None,
+        elapsed_ms: 0.,
+    };
+    tool_edit::terrain(ID, stroke)
+}
+
+const SLOPED: u64 = 20;
+const TREE: u64 = 21;
+const UPSTAIRS: u64 = 22;
+
+fn mount_garden() -> Result<SavedNativeReader> {
+    let mut tree = object(TREE, [3.5, 2.5], -0.25, 0);
+    tree.spatial.tree = true;
+    tree.spatial.model = false;
+    let sloped = object(SLOPED, [2.5, 2.5], 0., 0);
+    let upstairs = object(UPSTAIRS, [2.5, 2.5], 3., 1);
+    let mounted = mount_with(vec![sloped, tree, upstairs])?;
+    for guid in [SLOPED, TREE, UPSTAIRS] {
+        give_area(guid, true);
+    }
+    Ok(mounted)
+}
+
+#[test]
+fn what_can_stand_on_a_slope_and_plants_follow_an_edited_vertex() -> Result<()> {
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _resources = mount_saved_world(Arc::new(package(false)?), None, None)?;
+    let reader = mount_garden()?;
+    let ground = |x| level_height(x, 2.5, 0);
+    // This vertex touches the tile of neither.
+    set_height(ID, 1., 4., 6.);
+    assert_eq!([SLOPED, TREE].map(height), [5., 4.75]);
+    // This one only that of the first.
+    set_height(ID, 2., 2., 6.);
+    assert!(ground(2.5) > 5.);
+    assert_eq!([SLOPED, TREE].map(height), [ground(2.5), 4.75]);
+    set_height(ID, 3., 2., 4.);
+    assert_eq!(
+        [SLOPED, TREE].map(height),
+        [ground(2.5), ground(3.5) - 0.25]
+    );
+    assert_ne!(height(TREE), 4.75);
+    assert_eq!(height(UPSTAIRS), 8.);
+    assert!(reader.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+/// Undo and redo put the objects on the ground of that moment.
+#[test]
+fn objects_follow_a_levelled_lot_and_its_undo_and_redo() -> Result<()> {
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _resources = mount_saved_world(Arc::new(package(false)?), None, None)?;
+    let reader = mount_garden()?;
+    let heights = || [SLOPED, TREE, UPSTAIRS].map(height);
+    let marked = || {
+        let mut readers = READERS.lock().unwrap();
+        let routing = readers.active.as_mut().unwrap().routing.as_mut();
+        std::mem::take(&mut routing.unwrap().dirty_lots).contains(&ID)
+    };
+    assert!(level_lot(7.));
+    assert_eq!((heights(), marked()), ([7., 6.75, 8.], true));
+    tool_edit::change_history(false);
+    assert_eq!((heights(), marked()), ([5., 4.75, 8.], true));
+    tool_edit::change_history(true);
+    assert_eq!((heights(), marked()), ([7., 6.75, 8.], true));
+    assert!(reader.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn level_furniture_and_sims_refuse_an_edit_of_their_tiles() -> Result<()> {
+    const CHAIR: u64 = 30;
+    const SIM: u64 = 31;
+    const UNREAD: u64 = 32;
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _resources = mount_saved_world(Arc::new(package(false)?), None, None)?;
+    let mut sim = object(SIM, [4.5, 3.5], 0., 0);
+    sim.spatial.sim = true;
+    sim.spatial.footprint = false;
+    let chair = object(CHAIR, [1.5, 1.5], 0., 0);
+    let unread = object(UNREAD, [4.5, 0.5], 0., 0);
+    let reader = mount_with(vec![chair, sim, unread])?;
+    give_area(CHAIR, false);
+    {
+        let mut readers = READERS.lock().unwrap();
+        let active = readers.active.as_mut().unwrap();
+        active.spatial_shapes.insert(SIM, SavedSpatialShape::Human);
+    }
+    take_lot_events();
+    for [x, z] in [[1., 1.], [2., 2.], [1., 2.], [4., 3.], [5., 4.]] {
+        set_height(ID, x, z, 6.);
+        assert_eq!(level_height(x, z, 0), 5., "{x} {z}");
+    }
+    // Leaving the ground as it is does no harm.
+    set_height(ID, 2., 2., 5.);
+    assert_eq!(take_lot_events(), [(15, ID, 0)]);
+    set_height(ID, 3., 2., 6.);
+    assert_eq!(level_height(3., 2., 0), 6.);
+    assert_eq!([CHAIR, SIM].map(height), [5.; 2]);
+    assert!(reader.unsupported_calls()?.is_empty());
+    // Whether an object without a readable footprint needs level ground is
+    // not known.
+    set_height(ID, 4., 1., 6.);
+    assert_eq!(level_height(4., 1., 0), 5.);
+    assert!(reader.unsupported_calls()?.is_empty());
     Ok(())
 }

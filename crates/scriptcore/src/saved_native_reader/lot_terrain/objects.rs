@@ -1,0 +1,346 @@
+//! The objects that stand on the ground of a lot while it is edited.
+//!
+//! An object that needs level ground, and a Sim, refuse an edit of the tiles
+//! they stand on. A plant and an object that can stand on a slope follow the
+//! ground and keep their point, level and facing.
+
+use std::{
+    collections::BTreeSet,
+    sync::{Mutex, PoisonError},
+};
+
+use anyhow::{Context, Result};
+use oh_dbpf::Package;
+use oh_formats::{objd, types};
+use oh_world::native_objects::{NativeObjectState, NativeTransform};
+
+use super::super::{
+    footprints::pair, lot_queries::with_world, motion, offscreen_road::slope, wall_placement,
+    Reader,
+};
+use crate::{
+    route_plan::Unsupported,
+    route_search::{
+        planner::world_grid::{bounds, overlap},
+        world::SavedSearchWorld,
+        world_lot::LotView,
+    },
+    special_lot_placement::CatalogPlacement,
+};
+
+type Point = [f32; 2];
+
+/// What the object does when the ground under it changes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::saved_native_reader) enum Rest {
+    Stays,
+    /// It stands right on the ground.
+    Ground,
+    /// It keeps the depth at which it was planted.
+    Planted,
+    /// It moves, but the height over the ground is not established. The word
+    /// names what decides it.
+    Unknown(&'static str),
+}
+
+struct Standing {
+    guid: u64,
+    position: [f32; 3],
+    /// `None` when the areas cannot be read. Then only the point counts.
+    outlines: Option<Vec<Vec<Point>>>,
+    point: Point,
+    /// Refuses an edit of its tiles. `None` when that cannot be told.
+    blocks: Option<bool>,
+    rest: Rest,
+}
+
+/// What stands on the ground level of a lot near the edited vertices.
+pub(super) struct Objects(Vec<Standing>);
+
+/// An object that follows the ground, with its height over it.
+pub(super) struct Follower {
+    guid: u64,
+    offset: f32,
+}
+
+/// The tiles that share any of the vertices from `low` to `high`.
+fn tiles(low: [u32; 2], high: [u32; 2]) -> [f32; 4] {
+    let [x, z] = low.map(|v| v as f32 - 1.);
+    let [end_x, end_z] = high.map(|v| v as f32 + 1.);
+    [x, z, end_x, end_z]
+}
+
+impl Standing {
+    fn reaches(&self, area: [f32; 4]) -> bool {
+        let [x, z, end_x, end_z] = area;
+        let Some(outlines) = &self.outlines else {
+            return (x..=end_x).contains(&self.point[0]) && (z..=end_z).contains(&self.point[1]);
+        };
+        let square = [[x, z], [end_x, z], [end_x, end_z], [x, end_z]];
+        outlines
+            .iter()
+            .any(|outline| bounds(outline).is_some_and(|b| overlap(&square, area, outline, b)))
+    }
+}
+
+impl Objects {
+    /// Everything that reaches into the tiles around the vertices.
+    pub(super) fn read(
+        reader: &Reader,
+        package: &Package,
+        id: u64,
+        [low, high]: [[u32; 2]; 2],
+    ) -> Result<Self> {
+        let area = tiles(low, high);
+        let found = with_world(reader, Some(package), |world| {
+            let lot = world.lot(id).ok_or(Unsupported)?;
+            let mut found = Vec::new();
+            for object in reader.world.iter() {
+                let Some(standing) = outlines(reader, world, lot, object)? else {
+                    continue;
+                };
+                if standing.reaches(area) {
+                    found.push(standing.decide(reader, world, object));
+                }
+            }
+            Ok(found)
+        });
+        found
+            .ok()
+            .context("unreadable objects on the lot")
+            .map(Self)
+    }
+
+    /// Whether an object refuses an edit of the four tiles around the vertex.
+    /// One that cannot be read refuses it too.
+    pub(super) fn refuse(&self, vertex: [u32; 2]) -> bool {
+        let area = tiles(vertex, vertex);
+        let mut near = self.0.iter().filter(|object| object.reaches(area));
+        near.any(|object| {
+            object.blocks.unwrap_or_else(|| {
+                note(object.guid, "unread");
+                true
+            })
+        })
+    }
+
+    /// Those that follow the ground at the vertices, which still has its old
+    /// height.
+    pub(super) fn followers(
+        &self,
+        reader: &mut Reader,
+        package: &Package,
+        vertices: impl Iterator<Item = [u32; 2]> + Clone,
+    ) -> Vec<Follower> {
+        let mut followers = Vec::new();
+        for object in &self.0 {
+            if object.rest == Rest::Stays || !vertices.clone().any(|v| object.reaches(tiles(v, v)))
+            {
+                continue;
+            }
+            let guid = object.guid;
+            let offset = match object.rest {
+                Rest::Unknown(reason) => Err(reason),
+                Rest::Planted => ground(reader, package, object.position)
+                    .map(|ground| object.position[1] - ground)
+                    .ok_or("ground"),
+                Rest::Ground | Rest::Stays => Ok(0.),
+            };
+            match offset {
+                Ok(offset) => followers.push(Follower { guid, offset }),
+                Err(reason) => note(guid, reason),
+            }
+        }
+        followers
+    }
+}
+
+/// Puts the followers on the ground as it is now.
+pub(super) fn settle(reader: &mut Reader, followers: &[Follower]) -> Result<()> {
+    if followers.is_empty() {
+        return Ok(());
+    }
+    let package = crate::save_resource_scope::active_package()?.context("missing lot package")?;
+    for follower in followers {
+        let guid = follower.guid;
+        if let Err(reason) = place(reader, &package, follower) {
+            note(guid, reason);
+        }
+    }
+    Ok(())
+}
+
+fn place(
+    reader: &mut Reader,
+    package: &Package,
+    &Follower { guid, offset }: &Follower,
+) -> Result<(), &'static str> {
+    let (pose, holder) = reader.world.edit_frame(guid).ok_or("pose")?;
+    if holder.is_some() {
+        return Err("held");
+    }
+    let [x, _, z] = pose.position;
+    let y = ground(reader, package, pose.position).ok_or("ground")? + offset;
+    let pose = NativeTransform {
+        position: [x, y, z],
+        ..pose
+    };
+    motion::place_pose(reader, guid, pose).ok_or("place")
+}
+
+/// An edit of the ground is answered even when one object near it is not. Each
+/// reason is written once, and no call counts as unsupported.
+fn note(guid: u64, reason: &'static str) {
+    static WRITTEN: Mutex<BTreeSet<&'static str>> = Mutex::new(BTreeSet::new());
+    let mut written = WRITTEN.lock().unwrap_or_else(PoisonError::into_inner);
+    if written.insert(reason) {
+        eprintln!("TERRAIN_NOTE object={guid:016X} stays reason={reason}");
+    }
+}
+
+fn ground(reader: &Reader, package: &Package, [x, _, z]: [f32; 3]) -> Option<f32> {
+    with_world(reader, Some(package), |world| {
+        world.floor_height_at(x, z, 0, false)
+    })
+    .ok()
+}
+
+/// The object with its areas on the ground level of this lot. What a holder
+/// carries goes with the holder, but a Sim has a body of its own.
+fn outlines(
+    reader: &Reader,
+    world: &SavedSearchWorld<'_>,
+    lot: &LotView,
+    object: &NativeObjectState,
+) -> Result<Option<Standing>, Unsupported> {
+    let guid = object.guid;
+    let sim = object.spatial.sim;
+    let held = object.transform.is_some_and(|t| t.parent.is_some());
+    let Some(location) = object.location.filter(|_| sim || !held) else {
+        return Ok(None);
+    };
+    let placed = reader.location_fields(object, location);
+    if !placed.is_some_and(|placed| (placed.lot, placed.level) == (lot.id, 0)) {
+        return Ok(None);
+    }
+    let Some(pose) = reader.world.transform_pose(guid) else {
+        return Ok(None);
+    };
+    let outlines = if sim {
+        pair::body(reader, world, guid, lot, 0).map(|body| vec![body])
+    } else {
+        let areas = world.pair_outlines(guid, 0);
+        areas.map(|areas| areas.into_iter().map(|(points, _)| points).collect())
+    };
+    let point = lot.local(pose.position);
+    Ok(Some(Standing {
+        guid,
+        position: pose.position,
+        outlines: outlines.ok(),
+        point: [point.x, point.z],
+        blocks: None,
+        rest: Rest::Stays,
+    }))
+}
+
+impl Standing {
+    fn decide(
+        mut self,
+        reader: &Reader,
+        world: &SavedSearchWorld<'_>,
+        object: &NativeObjectState,
+    ) -> Self {
+        const ON_CEILING: u32 = 0x400;
+        let uneven = slope::stands_on_slope(reader, world, object);
+        let solid = object.spatial.model && object.spatial.footprint;
+        self.blocks = if object.spatial.sim {
+            Some(true)
+        } else if !solid {
+            Some(false)
+        } else {
+            let catalog = world.catalog(self.guid);
+            let on_ceiling =
+                catalog.map(|catalog| catalog.is_some_and(|c| c.object_flags & ON_CEILING != 0));
+            match (on_ceiling, &uneven) {
+                (Ok(true), _) | (_, Ok(true)) => Some(false),
+                (Ok(false), Ok(false)) => Some(true),
+                _ => None,
+            }
+        };
+        self.rest = match uneven {
+            Ok(uneven) => rest(reader, object, uneven),
+            Err(Unsupported) => Rest::Unknown("areas"),
+        };
+        self
+    }
+}
+
+/// How the object follows the ground. `uneven` tells whether it can stand on
+/// a slope.
+pub(in crate::saved_native_reader) fn rest(
+    reader: &Reader,
+    object: &NativeObjectState,
+    uneven: bool,
+) -> Rest {
+    /// Selected by the catalog alone.
+    const GROUND_SUBCATEGORY: u64 = 0x8000_0000;
+    const GROUND_CATEGORIES: u32 = 0xE00;
+    /// Some products of this category stay. Which ones is not established.
+    const POSTS: u32 = 0x80;
+    const ON_WATER: u32 = 0x8_0000;
+    const UNDER_CEILING: u32 = 0x800_0400;
+    const AT_WALL: u32 = 0x403F;
+    const ON_FENCE: u32 = 0x10;
+
+    let held = object.transform.map_or(true, |t| t.parent.is_some());
+    let registered = pair::state(reader, object.guid);
+    if held || matches!(&registered, Ok(None)) {
+        return Rest::Stays;
+    }
+    let Ok(Some(areas)) = registered else {
+        return Rest::Unknown("areas");
+    };
+    if !areas.registered || reader.routes.followers.contains_key(&object.guid) {
+        return Rest::Stays;
+    }
+    if object.spatial.sim {
+        return Rest::Ground;
+    }
+    if object.spatial.tree {
+        return Rest::Planted;
+    }
+    let Some(key) = object.catalog.filter(|key| key.type_id == types::OBJD) else {
+        return if uneven { Rest::Ground } else { Rest::Stays };
+    };
+    let data = crate::object_factory::saved_or_catalog(key).ok().flatten();
+    let Some(product) = data.and_then(|data| objd::catalog_entry(&data).ok()) else {
+        return Rest::Unknown("catalog");
+    };
+    let categories = CatalogPlacement {
+        object_flags: product.object_flags,
+        build_categories: product.build_categories,
+        ..Default::default()
+    }
+    .categories();
+    let on_wall = wall_placement::hangs(&product, object.location);
+    let by_catalog = product.first_subcategories & GROUND_SUBCATEGORY != 0
+        || categories & GROUND_CATEGORIES != 0;
+    if !by_catalog && (!uneven || on_wall) {
+        return Rest::Stays;
+    }
+    if categories & POSTS != 0 {
+        Rest::Unknown("post")
+    } else if !product.wall_cutouts.is_empty() {
+        Rest::Unknown("wall_cutout")
+    } else if product.wall_placement & AT_WALL != 0 {
+        Rest::Unknown("wall")
+    } else if product.object_flags & ON_WATER != 0 {
+        Rest::Unknown("water")
+    } else if product.object_flags & UNDER_CEILING != 0 {
+        Rest::Unknown("ceiling")
+    } else if areas.any_placement_surface(ON_FENCE) {
+        Rest::Unknown("fence")
+    } else {
+        Rest::Ground
+    }
+}

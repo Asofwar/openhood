@@ -98,7 +98,7 @@ fn related(r: &Reader, first: u64, mut next: u64) -> bool {
     true
 }
 
-fn body(
+pub(in crate::saved_native_reader) fn body(
     r: &Reader,
     world: &SavedSearchWorld<'_>,
     id: u64,

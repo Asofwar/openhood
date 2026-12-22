@@ -408,6 +408,14 @@ impl FootprintState {
         any
     }
 
+    /// Whether any active placement area has the requested surface flag.
+    #[cfg(native_stubs)]
+    pub(crate) fn any_placement_surface(&self, mask: u32) -> bool {
+        self.active_placement_shapes()
+            .iter()
+            .any(|(_, shape)| shape.surface_attributes & mask != 0)
+    }
+
     /// Removing a ground-level floor can expose terrain under any
     /// placement area. Upstairs, every enabled placement area at the
     /// affected offset must accept a surface other than the floor.
