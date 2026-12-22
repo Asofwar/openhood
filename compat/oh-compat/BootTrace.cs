@@ -904,6 +904,7 @@ namespace OpenHood.Compat
                     readiness.Block();
                     readiness.ObserveDeferredCatalogChanges(deferredCatalogChanges);
                     Invoke(beginLoadObjects.DeclaringType.Assembly, "ScriptCore.LoadSaveManager", "OnObjectGroupsPreLoad");
+                    NotifySavedLotTypes(simInterface, savedLots, savedLotCount);
                 }
                 Stage("read saved script objects through LoadSaveManager.BeginLoadObjects");
                 beginLoadObjects.Invoke(null, new object[] { streamHandle, nativeReaderHandle });
@@ -994,6 +995,37 @@ namespace OpenHood.Compat
             ManagedTaskBridge.CheckFailures();
             ResourceBridge.CheckFailures();
             Stage("registered saved lots through original callbacks (" + count + " lots and world lot)");
+        }
+
+        // Lot.mLotType is not saved. A lot stays residential until this event, which
+        // the original sends for every lot when it reads the lot's description.
+        private static void NotifySavedLotTypes(Assembly simInterface, IntPtr rows, int count)
+        {
+            const int lotRowSize = sizeof(ulong) + 2 * sizeof(int);
+            const BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
+            Type world = simInterface.GetType("Sims3.SimIFace.World", true);
+            MethodInfo getType = world.GetMethod("GetLotType", flags, null, new[] { typeof(ulong) }, null);
+            MethodInfo changed = world.GetMethod("OnLotTypeChanged", flags, null,
+                new[] { typeof(ulong), typeof(int) }, null);
+            if (getType == null || changed == null)
+                throw new InvalidOperationException("The saved lot type contract is unavailable.");
+
+            var totals = new SortedDictionary<int, int>();
+            for (int index = 0; index < count; ++index)
+            {
+                ulong lot = unchecked((ulong)Marshal.ReadInt64(rows, index * lotRowSize));
+                int type = Convert.ToInt32(getType.Invoke(null, new object[] { lot }));
+                WorldEventBridge.Notify(16, () => changed.Invoke(null, new object[] { lot, type }), lot, type);
+                int total;
+                totals.TryGetValue(type, out total);
+                totals[type] = total + 1;
+            }
+            ManagedTaskBridge.CheckFailures();
+            ResourceBridge.CheckFailures();
+            var report = new List<string>();
+            foreach (var pair in totals)
+                report.Add("type " + pair.Key + ": " + pair.Value);
+            Stage("delivered saved lot types (" + string.Join(", ", report) + ")");
         }
 
         private static void VerifyRegisteredLot(MethodInfo getLot, ulong lotId, bool editable)
