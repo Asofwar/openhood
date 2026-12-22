@@ -543,7 +543,7 @@ pub(crate) use routes::{
     obstruction::{
         idle_at_current_location, object_obstruction, obstruction_at_world_or_lot_point,
         route_destination_obstruction, route_point_obstruction, route_point_routable,
-        route_sim_obstruction, set_route_profile, slot_obstruction,
+        route_sim_obstruction, routing_blocker_check_2d, set_route_profile, slot_obstruction,
     },
     route_start_argument,
     slot_portals::refresh as refresh_slot_portals,
@@ -5525,48 +5525,6 @@ pub(crate) fn footprint_has_lock_key(guid: u64, kind: u32, key: u64) -> i8 {
         return 0;
     };
     i8::from(reader.world.footprint_has_lock_key(guid, kind, key))
-}
-
-/// Answers a saved floor query whose candidates are all known to miss.
-#[cfg(native_stubs)]
-pub(crate) fn routing_blocker_check_2d(
-    points: [[u8; 8]; 2],
-    floors: [i32; 2],
-    options: [u64; 2],
-    mut ignored: [u64; 2],
-) -> i32 {
-    const UNAVAILABLE: i32 = 8;
-    let Ok(mut readers) = READERS.lock() else {
-        return UNAVAILABLE;
-    };
-    let Some(reader) = readers.active.as_mut() else {
-        return UNAVAILABLE;
-    };
-    if reader.world.handle_for_guid(ignored[0]).is_none() {
-        ignored[0] = 0;
-    }
-    let segment = points.map(|point| {
-        let (x, z) = point.split_at(4);
-        [
-            f32::from_le_bytes(x.try_into().unwrap()),
-            f32::from_le_bytes(z.try_into().unwrap()),
-        ]
-    });
-    if floors[0] == floors[1]
-        && options == [0; 2]
-        && reader
-            .routing
-            .as_ref()
-            .is_some_and(|routing| routing.blocker_clear(segment, floors[0], ignored))
-    {
-        return 0;
-    }
-    let count = reader
-        .unimplemented
-        .entry("RouteManager_RoutingBlockerCheck2d")
-        .or_default();
-    *count = count.saturating_add(1);
-    UNAVAILABLE
 }
 
 #[cfg(native_stubs)]

@@ -228,6 +228,46 @@ pub(crate) fn object_obstruction(
     })
 }
 
+/// Test the segment between two world points on the level of the first one.
+/// The level of the end has no effect.
+pub(crate) fn routing_blocker_check_2d(
+    points: [[u8; 8]; 2],
+    level: i32,
+    options: [u64; 2],
+    ignored: [u64; 2],
+    path_type: u32,
+) -> i32 {
+    let Ok(mut readers) = READERS.lock() else {
+        return 8;
+    };
+    let Some(reader) = readers.active.as_mut() else {
+        return 8;
+    };
+    let segment = points.map(|[a, b, c, d, e, f, g, h]| {
+        [
+            f32::from_le_bytes([a, b, c, d]),
+            f32::from_le_bytes([e, f, g, h]),
+        ]
+    });
+    let filter = RouteFilter {
+        options,
+        ..Default::default()
+    };
+    let answer = if segment.iter().flatten().all(|value| value.is_finite()) {
+        query_world(reader, filter, |world| {
+            let code = world.segment_blocker(segment, level, ignored, path_type)?;
+            world.world_failure()?;
+            Ok(code)
+        })
+    } else {
+        Err(Unsupported)
+    };
+    answer.unwrap_or_else(|Unsupported| {
+        record_unimplemented_in(reader, "RouteManager_RoutingBlockerCheck2d");
+        8
+    })
+}
+
 /// Test one routing slot without creating or reusing a route. The ignored
 /// object is a separate reference, never the follower of the temporary filter.
 pub(crate) fn slot_obstruction(

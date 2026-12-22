@@ -608,6 +608,52 @@ fn parent_and_immediate_child_exclusions_are_independent() {
 }
 
 #[test]
+fn a_segment_between_two_points_names_the_highest_cause() {
+    let ends = [[0.25, 0.5], [1.75, 0.5]];
+    for (category, options, code) in [
+        (1, 0, 3),
+        (1, PASS_THROUGH_OBJECTS, 0),
+        (9, 0, 6),
+        (12, 0, 4),
+        (12, primary::PASS_THROUGH_WALLS, 0),
+        (10, 0, 7),
+        (16, 0, 0),
+        (16, INCLUDE_LOT_TERRAIN, 7),
+        (19, 0, 7),
+        (24, 0, 7),
+        (20, 0, 0),
+        (20, primary::BLOCKED_BY_PEOPLE, 1),
+    ] {
+        with_shapes(&[category], |world| {
+            world.filter.options[0] = options;
+            assert_eq!(
+                world.segment_blocker(ends, 0, [0; 2], 0),
+                Ok(code),
+                "category {category}, options {options:x}"
+            );
+        });
+    }
+    with_shapes(&[1, 1], |world| {
+        let ask = |ignored| world.segment_blocker(ends, 0, ignored, 0);
+        assert_eq!(ask([101, 0]), Ok(3));
+        assert_eq!(ask([0, 102]), Ok(3));
+        assert_eq!(ask([101, 102]), Ok(0));
+        // An object that left the world excludes nothing.
+        assert_eq!(ask([900, 102]), Ok(3));
+        // A clear segment, a floor without shapes and a start off the lots.
+        assert_eq!(
+            world.segment_blocker([ends[0], [0.6, 0.5]], 0, [0; 2], 0),
+            Ok(0)
+        );
+        assert_eq!(world.segment_blocker(ends, 1, [0; 2], 0), Ok(0));
+        assert_eq!(
+            world.segment_blocker([[-9., 0.5], ends[1]], 0, [0; 2], 0),
+            Ok(8)
+        );
+    });
+}
+
+#[test]
 fn secondary_wall_segment_requires_more_than_nine_tenths() {
     assert_eq!(wall_check_end([0.9, 0.0], [0.0, 0.0]), None);
     assert_eq!(wall_check_end([1.0, 2.0], [3.0, 2.0]), Some([2.5, 2.0]));

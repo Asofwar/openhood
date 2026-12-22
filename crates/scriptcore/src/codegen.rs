@@ -3051,7 +3051,7 @@ fn native_forwarder(
             ("ScriptCore.RouteManager", "RouteManager_RoutingBlockerCheck2d") => (
                 Scalar("i32"),
                 &[AbiKind::Aggregate(8), Scalar("i32"), AbiKind::Aggregate(8), Scalar("i32"), Scalar("u64"), Scalar("u64"), Scalar("u64"), Scalar("u64"), Scalar("u32")],
-                "crate::saved_native_reader::routing_blocker_check_2d([_arg0.0, _arg2.0], [_arg1, _arg3], [_arg4, _arg5], [_arg6, _arg7])",
+                "crate::saved_native_reader::routing_blocker_check_2d([_arg0.0, _arg2.0], _arg1, [_arg4, _arg5], [_arg6, _arg7], _arg8)",
             ),
             ("ScriptCore.RouteManager", "RouteManager_GetDynamicAvoidanceFootprintRectForAgeSpecies") => (
                 AbiKind::Aggregate(16), &[Scalar("u32")],
@@ -6294,7 +6294,7 @@ mod tests {
         ]);
         let generated = generate_stubs(&json!([declaration]).to_string()).unwrap();
         assert!(generated.rust_source.contains(
-            "routing_blocker_check_2d([_arg0.0, _arg2.0], [_arg1, _arg3], [_arg4, _arg5], [_arg6, _arg7])"
+            "routing_blocker_check_2d([_arg0.0, _arg2.0], _arg1, [_arg4, _arg5], [_arg6, _arg7], _arg8)"
         ));
     }
 
