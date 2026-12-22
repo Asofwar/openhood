@@ -32,6 +32,21 @@ pub fn flat_finish_key() -> oh_dbpf::Tgi {
     catalog_key("FlatRoofFloor", oh_formats::catalog_wall::FINISH_TYPE)
 }
 
+/// The product of every roof piece whose own product is not installed.
+pub fn missing_style_key() -> oh_dbpf::Tgi {
+    catalog_key("Gable", oh_formats::types::ROOF_STYLE)
+}
+
+/// The product to look up for a stored key. Loading a lot replaces the
+/// former tall gable, which no shipped package holds, by the present one.
+pub fn current_style_key(stored: oh_dbpf::Tgi) -> oh_dbpf::Tgi {
+    if stored == catalog_key("TallGableMountain", oh_formats::types::ROOF_STYLE) {
+        catalog_key("TallGable", oh_formats::types::ROOF_STYLE)
+    } else {
+        stored
+    }
+}
+
 /// Default automatic roof product.
 pub fn default_style_key() -> oh_dbpf::Tgi {
     catalog_key("Hipped", oh_formats::types::ROOF_STYLE)
