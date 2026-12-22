@@ -3951,6 +3951,16 @@ mod tests {
         Ok(())
     }
 
+    /// A session once ended because a script switched the lane of a platform.
+    #[cfg(native_stubs)]
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+    fn every_kind_of_saved_footprint_can_be_switched() -> Result<()> {
+        let _mount = mount_p01()?;
+        crate::saved_native_reader::footprints::saved_switches::switch_every_kind();
+        Ok(())
+    }
+
     /// Mounts the save in `OPENHOOD_BOOT_SAVE` with its routing grid.
     fn mount_p01() -> Result<(StagedNativeWorld, impl Sized)> {
         extern "system" fn no_xml(_: *const u8, _: usize) -> *mut std::ffi::c_void {
