@@ -361,7 +361,8 @@ impl SavedSearchWorld<'_> {
         let mut cache = PortalCheckCache::new(Some(PlanParams {
             path_type: check.path_type,
             router: check.reference,
-        }));
+        }))
+        .excepting([&check.object]);
         let mut options = check.options;
         if mode != Segment::WallsOnly && check.blocking {
             options.primary |= primary::BLOCKED_BY_PEOPLE;

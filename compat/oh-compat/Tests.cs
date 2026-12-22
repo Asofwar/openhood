@@ -26,7 +26,9 @@ internal static class Tests
         InvokesRedirectedMemberReferences();
         InvokesRedirectedReflection();
         UsesScalarFieldLookupOnlyInReader();
-        RestoresUnambiguousInheritedSavedFields();
+        ListsSavedFieldsOfEveryBaseClass();
+        RestoresInheritedSavedFields();
+        RefusesScriptCoreWithoutTheSavedFieldCalls();
         ChecksumsNormalizedCil();
         ResolvesCapturedDispatch();
         UsesChecksumOnlyInSavedTaskReader();
@@ -742,12 +744,143 @@ internal static class Tests
                 il.Emit(OpCodes.Pop);
                 il.Emit(OpCodes.Ret);
             }
+            var list = new MethodDefinition("InitFieldList", MethodAttributes.Public | MethodAttributes.Static,
+                module.ImportReference(typeof(System.Reflection.FieldInfo[])));
+            list.Parameters.Add(new ParameterDefinition(module.ImportReference(typeof(Type))));
+            persisted.Methods.Add(list);
+            var listIl = list.Body.GetILProcessor();
+            listIl.Emit(OpCodes.Ldarg_0);
+            listIl.Emit(OpCodes.Ldc_I4_S, (sbyte)52);
+            listIl.Emit(OpCodes.Callvirt, module.ImportReference(typeof(Type).GetMethod("GetFields",
+                new[] { typeof(System.Reflection.BindingFlags) })));
+            listIl.Emit(OpCodes.Ret);
             fixture.Write(stream);
             return stream.ToArray();
         }
     }
 
-    private static void RestoresUnambiguousInheritedSavedFields()
+#pragma warning disable 169, 414
+    private class SavedRoot<T>
+    {
+        private T item;
+        private int hidden = 1;
+        public int covered = 8;
+        protected int shared = 2;
+    }
+
+    private class SavedMiddle : SavedRoot<string>
+    {
+        private int hidden = 3;
+        private new int covered = 7;
+        public int open = 4;
+        public static int common = 5;
+    }
+
+    private sealed class SavedLeaf : SavedMiddle
+    {
+        private int own = 6;
+    }
+
+#pragma warning restore 169, 414
+
+    // The game's writer lists the fields of an object with one GetFields call. Its own
+    // saves hold the fields of the class first, then those of every base, private ones
+    // and hidden names included.
+    private static void ListsSavedFieldsOfEveryBaseClass()
+    {
+        foreach (var site in new[]
+        {
+            new[] { "ScriptCore", "ScriptCore", "PersistedClass", "InitFieldList" },
+            new[] { "SimIFace", "Sims3.SimIFace", "RenameAttribute", "FindFieldByOldName" }
+        })
+        {
+            byte[] image = AssemblyRewriter.Rewrite(CreateFieldListFixture(site));
+            Check(ReferenceEquals(AssemblyRewriter.Rewrite(image), image), "field list redirected only once");
+            var type = System.Reflection.Assembly.Load(image).GetType(site[1] + "." + site[2]);
+            Func<string, Type, string> list = (method, owner) => String.Join(" ", Array.ConvertAll(
+                (System.Reflection.FieldInfo[])type.GetMethod(method).Invoke(null, new object[] { owner }),
+                field => field.DeclaringType.Name + "." + field.Name));
+            Check(list(site[3], typeof(SavedLeaf)) == "SavedLeaf.own SavedMiddle.hidden SavedMiddle.covered SavedMiddle.open "
+                + "SavedRoot`1.item SavedRoot`1.hidden SavedRoot`1.covered SavedRoot`1.shared", "fields of every base in the saved order");
+            var fields = (System.Reflection.FieldInfo[])type.GetMethod(site[3])
+                .Invoke(null, new object[] { typeof(SavedLeaf) });
+            var saved = new SavedLeaf();
+            fields[4].SetValue(saved, "kept");
+            for (int index = 0; index < fields.Length; ++index)
+                if (index != 4)
+                    fields[index].SetValue(saved, 10 + index);
+            var loaded = new SavedLeaf();
+            foreach (var field in fields)
+            {
+                // The reader knows the name alone and gives both values to the nearest field.
+                if (field == fields[5] || field == fields[6])
+                    continue;
+                var found = AssemblyRewriter.CompleteInheritedSavedFieldLookup(typeof(SavedLeaf).GetField(field.Name,
+                    System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public
+                    | System.Reflection.BindingFlags.NonPublic), typeof(SavedLeaf), field.Name);
+                found.SetValue(loaded, field.GetValue(saved));
+                Check(Equals(field.GetValue(loaded), field.GetValue(saved)), "saved and loaded " + field.Name);
+            }
+            Check(Equals(fields[1].GetValue(saved), 11) && Equals(fields[5].GetValue(saved), 15),
+                "both fields of a hidden name are written");
+            Check(list(site[3], typeof(object)) == "", "a class without fields");
+            Check(!list("Other", typeof(SavedLeaf)).Contains("SavedRoot`1.item"), "other callers keep GetFields");
+        }
+    }
+
+    private static byte[] CreateFieldListFixture(string[] site)
+    {
+        using (var fixture = AssemblyDefinition.CreateAssembly(
+            new AssemblyNameDefinition(site[0], new Version(1, 0)), site[0], ModuleKind.Dll))
+        using (var stream = new MemoryStream())
+        {
+            var module = fixture.MainModule;
+            var type = new TypeDefinition(site[1], site[2], TypeAttributes.Public, module.TypeSystem.Object);
+            module.Types.Add(type);
+            foreach (string name in new[] { site[3], "Other" })
+            {
+                var method = new MethodDefinition(name, MethodAttributes.Public | MethodAttributes.Static,
+                    module.ImportReference(typeof(System.Reflection.FieldInfo[])));
+                method.Parameters.Add(new ParameterDefinition(module.ImportReference(typeof(Type))));
+                type.Methods.Add(method);
+                var il = method.Body.GetILProcessor();
+                il.Emit(OpCodes.Ldarg_0);
+                il.Emit(OpCodes.Ldc_I4_S, (sbyte)(System.Reflection.BindingFlags.Instance
+                    | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic));
+                il.Emit(OpCodes.Callvirt, module.ImportReference(typeof(Type).GetMethod("GetFields",
+                    new[] { typeof(System.Reflection.BindingFlags) })));
+                il.Emit(OpCodes.Ret);
+            }
+            fixture.Write(stream);
+            return stream.ToArray();
+        }
+    }
+
+    // A save written or read with half of the fields looks healthy, so an unknown build
+    // has to stop at the start.
+    private static void RefusesScriptCoreWithoutTheSavedFieldCalls()
+    {
+        foreach (var site in new[]
+        {
+            new[] { "ScriptCore", "ScriptCore", "PersistedClass", "Renamed" },
+            new[] { "SimIFace", "Sims3.SimIFace", "RenameAttribute", "Renamed" },
+            new[] { "ScriptCore", "ScriptCore", "Persist", "Renamed" }
+        })
+        {
+            string reason = null;
+            try
+            {
+                AssemblyRewriter.Rewrite(CreateFieldListFixture(site));
+            }
+            catch (InvalidOperationException error)
+            {
+                reason = error.Message;
+            }
+            Check(reason != null && reason.Contains(site[2]), "named refusal of an unknown " + site[2]);
+        }
+    }
+
+    private static void RestoresInheritedSavedFields()
     {
         using (var gameplay = AssemblyDefinition.CreateAssembly(
             new AssemblyNameDefinition("Sims3GameplaySystems", new Version(1, 0)),
@@ -782,7 +915,6 @@ internal static class Tests
             var actor = fixtures.GetType("Fixture.Actor");
 
             var module = scriptCore.MainModule;
-            module.Mvid = new Guid("3af857ee-565f-4f38-9ede-12b34a086c39");
             var persist = new TypeDefinition("ScriptCore", "Persist", TypeAttributes.Public, module.TypeSystem.Object);
             module.Types.Add(persist);
             var method = new MethodDefinition("LookupField", MethodAttributes.Public | MethodAttributes.Static,
@@ -834,7 +966,8 @@ internal static class Tests
                 && ReferenceEquals(containerField.GetValue(outside), loadedTable), "outside seat graph");
             Check(ReferenceEquals(((object[])insideField.GetValue(loadedTable))[0], inside)
                 && ReferenceEquals(containerField.GetValue(inside), loadedTable), "inside seat graph");
-            Check(lookup.Invoke(null, new object[] { tableType, "hidden" }) == null, "ambiguous base field rejected");
+            var hiddenField = (System.Reflection.FieldInfo)lookup.Invoke(null, new object[] { tableType, "hidden" });
+            Check(hiddenField != null && hiddenField.DeclaringType == tableType.BaseType, "nearest field of a hidden name");
             Check(ReferenceEquals(lookup.Invoke(null, new object[] { tableType, "own" }), tableType.GetField("own")),
                 "declared field remains available");
         }

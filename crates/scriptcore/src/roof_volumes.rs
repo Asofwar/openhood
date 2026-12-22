@@ -29,7 +29,7 @@ pub(crate) fn saved_resource(package: &Package, key: Tgi) -> Result<Option<Cow<'
 }
 
 #[cfg(native_stubs)]
-pub(super) fn read_style(package: &Package, key: Tgi) -> Result<Option<(u32, u32)>> {
+fn read_style(package: &Package, key: Tgi) -> Result<Option<(u32, u32)>> {
     let resource = match saved_resource(package, key)? {
         Some(resource) => resource,
         None => {
@@ -62,6 +62,14 @@ impl Kinds {
             lot,
             keys: None,
             known: HashMap::new(),
+        }
+    }
+
+    /// Of a lot under edit, whose key table differs from the saved one.
+    pub(crate) fn with_keys(lot: u64, keys: BTreeMap<u16, Tgi>) -> Self {
+        Self {
+            keys: Some(keys),
+            ..Self::new(lot)
         }
     }
 

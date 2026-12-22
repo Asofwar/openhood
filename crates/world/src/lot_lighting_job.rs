@@ -5,6 +5,7 @@
 //! расчёта комнат в OpenHood».
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 mod weather;
@@ -99,8 +100,9 @@ struct LevelJob {
     rooms: Vec<RoomJob>,
     pools: [WallTexelPool; 3],
     floor: Vec<Option<FloorCell>>,
-    /// Wall pool texture and textures 0, 1, 2 for each detail.
-    textures: [[Vec<u32>; 4]; 3],
+    /// Wall pool texture and textures 0, 1, 2 for each detail. A clone of the
+    /// job copies the ones it solves, when it does.
+    textures: [[Arc<Vec<u32>>; 4]; 3],
     /// The solver's own directional light maps, made the first time a
     /// room is solved while the solver is active.
     basis: Option<BasisMaps>,
@@ -332,6 +334,38 @@ impl LotLightingJob {
                 }
             }
         }
+    }
+
+    /// Solves everything that is left. Takes long: not for the thread that
+    /// draws the frames, which gives a clone away and takes it back with
+    /// [`Self::adopt`].
+    pub fn settle(&mut self) {
+        while !self.settled() {
+            self.frame(Duration::MAX);
+        }
+    }
+
+    /// Takes the maps of a settled clone. Whatever changed here since it was
+    /// made is left to solve again.
+    pub fn adopt(&mut self, solved: Self) {
+        let now = std::mem::replace(self, solved);
+        if let Some((direction, color, sky)) = now.daylight {
+            self.set_window_daylight(direction, color, sky);
+        }
+        self.set_dark_lot(now.dark_lot);
+        let gain = |effects: &BTreeMap<u32, weather::Effect>, room| {
+            effects.get(&room).map_or(1., |effect| effect.gain)
+        };
+        for room in self.levels.iter_mut().flat_map(|level| &mut level.rooms) {
+            if !room.sunny
+                && room.phase == Phase::Done
+                && gain(&self.effects, room.id) != gain(&now.effects, room.id)
+            {
+                room.phase = Phase::Relighting;
+            }
+        }
+        self.effects = now.effects;
+        self.set_shown_level(now.shown);
     }
 
     /// Lightmap texture `k` (0 walls, 1 floors, 2 ceilings, 3 near lights)
@@ -581,6 +615,7 @@ impl LevelJob {
                 vec![0; (fw * fh) as usize],
                 vec![0; (fw * fh) as usize],
             ]
+            .map(Arc::new)
         });
         Self {
             input,
@@ -746,7 +781,7 @@ impl LevelJob {
             &parts,
             room,
             ambient,
-            &mut self.textures[detail][0],
+            Arc::make_mut(&mut self.textures[detail][0]).as_mut_slice(),
             wall_stride,
         );
         let t = DETAILS[detail].texels_per_cell;
@@ -799,7 +834,7 @@ impl LevelJob {
                 id,
                 tile,
                 m,
-                &mut self.textures[detail][k],
+                Arc::make_mut(&mut self.textures[detail][k]).as_mut_slice(),
                 stride,
             );
         }
@@ -892,6 +927,7 @@ pub fn texels_per_cell(detail: usize) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lot_lighting::GLOBAL_DETAIL;
 
     fn level(level: i32, rooms: [u32; 4]) -> LevelInput {
         let cell = LightingCell {
@@ -937,6 +973,124 @@ mod tests {
         job.frame(Duration::MAX);
         job.frame(Duration::MAX);
         assert_eq!(job.room_ambient(0, 3), Some(ambient));
+    }
+
+    /// Room 3 with a window to the sky, below room 5 without one.
+    fn window_job() -> LotLightingJob {
+        use crate::lot_lighting::{Light, LightState, Window};
+        let axes = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
+        let position = [1., 1.5, 2.];
+        let window = Window {
+            position,
+            axes,
+            half: [1.; 2],
+            area: 4.,
+            shaft: 0.,
+            color: [0.7; 3],
+            gain: 1.,
+            enabled: true,
+            circle: false,
+            sun: WindowSun::new(axes, [0., 1., 0.], [1.; 3], [0.8, 0.5, 0.2], None, false),
+        };
+        let light = RoomLight {
+            light: Light {
+                position,
+                intensity: 1.,
+                gain: 1.,
+                color: [1.; 3],
+            },
+            shape: LightShape::Window(window, false),
+            state: LightState::new(7, [1.; 3], true),
+        };
+        let mut lit = level(0, [3; 4]);
+        lit.lights.insert(3, vec![light]);
+        let levels = vec![lit, level(1, [5; 4])];
+        LotLightingJob::new(levels, &BTreeSet::new(), 0, true, GLOBAL_DETAIL)
+    }
+
+    #[test]
+    fn a_clone_solved_elsewhere_brings_the_same_maps_at_once() {
+        let maps = |job: &LotLightingJob| {
+            [0, 1].map(|level| [0, 1, 2, 3].map(|k| job.texture(level, 2, k).0.to_vec()))
+        };
+        let mut by_frames = window_job();
+        for _ in 0..START_POLLS + 4 {
+            by_frames.frame(Duration::MAX);
+        }
+        assert!(by_frames.settled());
+        let mut job = window_job();
+        let mut solved = job.clone();
+        solved.settle();
+        assert_eq!(job.applied_detail(0, 3), None);
+        job.adopt(solved);
+        assert!(job.settled());
+        assert_eq!(job.applied_detail(0, 3), Some(2));
+        assert!(maps(&job) == maps(&by_frames));
+        // Maps that nobody writes to are not copied with the job.
+        let copy = job.clone();
+        assert_eq!(
+            copy.texture(0, 2, 0).0.as_ptr(),
+            job.texture(0, 2, 0).0.as_ptr()
+        );
+    }
+
+    #[test]
+    fn what_changed_while_a_clone_was_solved_is_solved_afterwards() {
+        let foggy = crate::lot_weather::Room {
+            id: 5,
+            fog: 1,
+            ..Default::default()
+        };
+        let sky = Some([[1., 0., 0.]; 2]);
+        let change = |job: &mut LotLightingJob| {
+            job.set_window_daylight([0., 1., 0.], [1.; 3], sky);
+            job.set_room_effects(&[foggy], 0., 0);
+            job.set_dark_lot(true);
+        };
+        let mut expected = window_job();
+        change(&mut expected);
+        expected.settle();
+
+        let mut job = window_job();
+        let mut solved = job.clone();
+        change(&mut job);
+        solved.settle();
+        let first = solved.room_ambient(0, 3);
+        job.adopt(solved);
+        assert!(!job.settled());
+        assert_eq!(
+            job.room_ambient(0, 3),
+            first,
+            "the old light stays meanwhile"
+        );
+        let mut solved = job.clone();
+        solved.settle();
+        job.adopt(solved);
+        assert!(job.settled());
+        for (level, room) in [(0, 3), (1, 5)] {
+            assert_eq!(
+                job.room_ambient(level, room),
+                expected.room_ambient(level, room)
+            );
+        }
+        assert_ne!(job.room_ambient(0, 3), first);
+
+        // A floor opened meanwhile keeps its place in the queue.
+        let mut job = LotLightingJob::new(
+            vec![level(0, [3; 4]), level(1, [5; 4])],
+            &BTreeSet::new(),
+            0,
+            true,
+            GLOBAL_DETAIL,
+        );
+        let mut solved = job.clone();
+        job.set_shown_level(1);
+        solved.settle();
+        let coarse = solved.applied_detail(1, 5);
+        job.adopt(solved);
+        assert!(!job.settled());
+        job.settle();
+        assert!(job.applied_detail(1, 5) > coarse);
     }
 
     #[test]

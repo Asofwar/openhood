@@ -16,6 +16,7 @@ use crate::{
     route_search::planner::{streets::Components, world_blockers::WorldBlockers},
     save_slot::IndexedSaveSlot,
     saved_world_objects::SavedWorldObject,
+    tracked::Tracked,
 };
 
 #[cfg(test)]
@@ -27,81 +28,14 @@ mod stairs;
 #[cfg(test)]
 mod walk;
 mod world_blockers;
+#[cfg(all(native_stubs, test))]
+pub(crate) use settled::private_key;
 #[cfg(native_stubs)]
 pub(crate) use settled::FirstShape;
 pub(crate) use settled::Settled;
 use shape_spaces::LotShapeSpaces;
 #[cfg(test)]
 pub(crate) use walk::tests::fixture as routing_fixture;
-
-/// A set with the revision of its last mutable access. Revisions come
-/// from one process-wide counter, so a set with an unchanged revision is
-/// unchanged, whichever routing it belongs to.
-pub(crate) struct Tracked<T> {
-    value: T,
-    revision: u64,
-}
-
-fn next_revision() -> u64 {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-}
-
-impl<T: Default> Default for Tracked<T> {
-    fn default() -> Self {
-        Self {
-            value: T::default(),
-            revision: next_revision(),
-        }
-    }
-}
-
-// A no-op edit keeps the revision, so searches keep sharing their tables.
-impl<T: Eq + std::hash::Hash> Tracked<HashSet<T>> {
-    fn insert(&mut self, value: T) -> bool {
-        !self.value.contains(&value) && std::ops::DerefMut::deref_mut(self).insert(value)
-    }
-
-    fn remove(&mut self, value: &T) -> bool {
-        self.value.contains(value) && std::ops::DerefMut::deref_mut(self).remove(value)
-    }
-}
-
-impl<K: Eq + std::hash::Hash, V> Tracked<HashMap<K, V>> {
-    fn take(&mut self, key: &K) -> Option<V> {
-        self.value.contains_key(key).then_some(())?;
-        std::ops::DerefMut::deref_mut(self).remove(key)
-    }
-
-    // The predicate only reads values, so a pass that removes nothing
-    // cannot change the map without a new revision.
-    fn retain(&mut self, mut keep: impl FnMut(&K, &V) -> bool) {
-        if self.value.iter().any(|(key, value)| !keep(key, value)) {
-            std::ops::DerefMut::deref_mut(self).retain(|key, value| keep(key, value));
-        }
-    }
-}
-
-impl<T> Tracked<T> {
-    fn touch(&mut self) {
-        self.revision = next_revision();
-    }
-}
-
-impl<T> std::ops::Deref for Tracked<T> {
-    type Target = T;
-
-    fn deref(&self) -> &T {
-        &self.value
-    }
-}
-
-impl<T> std::ops::DerefMut for Tracked<T> {
-    fn deref_mut(&mut self) -> &mut T {
-        self.revision = next_revision();
-        &mut self.value
-    }
-}
 
 pub(crate) struct SavedWorldRouting {
     /// Lots whose ground or registered shapes changed since the last world build.
@@ -138,6 +72,9 @@ pub(crate) struct SavedWorldRouting {
     /// registered meanwhile. Kept while the footprint is hidden.
     settled: Tracked<HashMap<u64, Settled>>,
     footings: HashMap<u64, settled::Footing>,
+    /// Sims whose contour the running scripts have set or removed.
+    #[cfg(native_stubs)]
+    scripted: HashSet<u64>,
     /// Removed owners whose footprint is shown, but takes no place where the
     /// object is now: on a carrier or outside every lot.
     waiting: HashSet<u64>,
@@ -316,16 +253,16 @@ impl SavedWorldRouting {
     /// [`Self::misplaced`] owners may have changed.
     pub(crate) fn shape_revisions(&self) -> [u64; 4] {
         [
-            self.removed_owners.revision,
-            self.stale_shapes.revision,
-            self.outlines.revision,
-            self.settled.revision,
+            self.removed_owners.revision(),
+            self.stale_shapes.revision(),
+            self.outlines.revision(),
+            self.settled.revision(),
         ]
     }
 
     /// Changes whenever a [`Self::misplaced`] owner may have moved.
     pub(crate) fn reach_revision(&self) -> u64 {
-        self.misplaced.revision
+        self.misplaced.revision()
     }
 
     /// The owner's flags equal the saved ones again, so its saved shapes apply.
@@ -809,22 +746,18 @@ impl SavedWorldRouting {
                 .is_some_and(|lot| self.modular_stair(lot, owner).is_some())
     }
 
+    /// Write or remove the record of a modular flight. Its passages follow
+    /// separately.
     pub(crate) fn edit_stair(
         &mut self,
         lot: u64,
         stair: oh_formats::lot::ModularStairPlacement,
-        portals: &[lot_routing::PortalCost],
-        active: bool,
+        present: bool,
     ) {
-        let owner = stair.owner;
-        self.remove_portals(lot, owner);
-        if active {
-            self.stairs.insert((lot, owner), stair);
-            for &portal in portals {
-                self.add_portal(lot, portal);
-            }
+        if present {
+            self.stairs.insert((lot, stair.owner), stair);
         } else {
-            self.stairs.remove(&(lot, owner));
+            self.stairs.remove(&(lot, stair.owner));
         }
     }
 
@@ -1077,6 +1010,8 @@ impl SavedWorldRouting {
             settled: Tracked::default(),
             footings,
             removed_owners: Tracked::default(),
+            #[cfg(native_stubs)]
+            scripted: Default::default(),
             waiting: HashSet::new(),
             outlines: Tracked::default(),
             base_outlines: HashMap::new(),
@@ -1203,30 +1138,6 @@ fn add_new_portal(
 #[cfg(test)]
 mod tests {
     use super::built_from;
-
-    #[test]
-    fn only_a_change_moves_a_tracked_revision() {
-        let mut set = super::Tracked::<std::collections::HashSet<u64>>::default();
-        let other = super::Tracked::<std::collections::HashSet<u64>>::default();
-        assert_ne!(set.revision, other.revision);
-        let created = set.revision;
-        assert!(!set.contains(&1));
-        assert_eq!(set.revision, created);
-        assert!(!set.remove(&1));
-        assert_eq!(set.revision, created);
-        set.insert(1);
-        let inserted = set.revision;
-        assert!(inserted > created);
-        assert!(!set.insert(1));
-        assert_eq!(set.revision, inserted);
-        let mut map = super::Tracked::<std::collections::HashMap<u64, u8>>::default();
-        map.insert(1, 2);
-        let filled = map.revision;
-        map.retain(|_, _| true);
-        assert_eq!(map.revision, filled);
-        map.retain(|&key, _| key != 1);
-        assert!(map.revision > filled && map.is_empty());
-    }
 
     #[test]
     fn matches_outlines_by_vertex_sets_within_tolerance() {

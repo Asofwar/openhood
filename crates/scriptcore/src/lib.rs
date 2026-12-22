@@ -305,6 +305,8 @@ pub use tasks::yielding as task_yields;
 mod thumbnail_manager;
 #[cfg(native_stubs)]
 mod time_controller;
+#[cfg(any(native_stubs, test))]
+mod tracked;
 mod travel_settings;
 #[cfg(native_stubs)]
 mod user_tools;

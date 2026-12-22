@@ -51,10 +51,6 @@ use oh_world::lot_detail::{
 
 const FRAME_SIZE: [u32; 2] = [640, 360];
 const ASSET_BUDGET: usize = 256 * 1024 * 1024;
-/// Time a frame may solve room light for a lot that the window does not show.
-/// One solve takes 0.3 to 0.9 ms (median) and up to 20 ms, a whole lot 15 to
-/// 85 ms. A photo waits for this light, see [`photo_queue::Models::Unlit`].
-const OTHER_LOT_LIGHTING: Duration = Duration::from_millis(8);
 
 mod clocks;
 mod created_models;
@@ -1565,6 +1561,8 @@ struct SavedSceneRenderer {
     screen_effect: Option<Result<screen_effect::ScreenEffect, String>>,
     target: RenderTarget,
     detail_target: Option<RenderTarget>,
+    /// The lot is only being made ready: it loads, but draws no picture.
+    unseen: bool,
     lots: BTreeMap<u64, (LotState, OpenLot, sims::Scene)>,
     live_shadows: Option<bool>,
     /// The installed `ForceActiveLotObjectsToHighLOD` choice, read once.
@@ -1665,6 +1663,7 @@ impl SavedSceneRenderer {
             screen_effect: None,
             target,
             detail_target: None,
+            unseen: false,
             lots: BTreeMap::new(),
             live_shadows: None,
             active_lot_high_lod: None,
@@ -1773,7 +1772,7 @@ impl SavedSceneRenderer {
         });
         self.loader = loader;
         if let Some((lot_id, state, mut lot)) = opened {
-            lot.set_lighting_budget(OTHER_LOT_LIGHTING);
+            lot.set_watched(false);
             let lot = (state, lot, sims::Scene::default());
             if let Some((_, old, _)) = self.lots.insert(lot_id, lot) {
                 lot_loader::discard(old);
@@ -1895,9 +1894,12 @@ impl SavedSceneRenderer {
             .unwrap_or_default();
         let environment = weather.environment;
         let scene_visible = live.map_or(true, |(sources, _)| (sources.scene_draw)() != 0);
-        let settings = live
+        let mut settings = live
             .map(|(sources, _)| (sources.scene_settings)())
             .unwrap_or_default();
+        if self.unseen {
+            settings.no_render = 1;
+        }
         let focus = match live {
             Some((sources, _)) => sources.lot_focus()?,
             None => None,
@@ -2059,7 +2061,7 @@ impl SavedSceneRenderer {
             };
             // Untimed detail scans must not overwrite the last displayed
             // offscreen texture while a scripted image request is pending.
-            let target = if matches!(live, Some((_, Some(_)))) {
+            let target = if self.unseen || matches!(live, Some((_, Some(_)))) {
                 &self.target
             } else {
                 &*self
@@ -2098,7 +2100,7 @@ impl SavedSceneRenderer {
             None => None,
         };
         lot.set_pick_cursor(pick.as_ref().map(|request| request.uv));
-        let coverage = live.and_then(|(sources, _)| {
+        let coverage = live.filter(|_| !self.unseen).and_then(|(sources, _)| {
             let epoch = (sources.coverage_epoch)();
             (epoch != 0).then_some((epoch, sources.publish_coverage))
         });
