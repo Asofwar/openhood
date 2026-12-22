@@ -92,6 +92,13 @@ impl Part {
         }
     }
 
+    /// Both ends of the outer edge and the centre of the tile.
+    fn nodes(self) -> [Node; 3] {
+        let [a, b] = self.edge();
+        let [x, z] = self.tile;
+        [a.map(|v| 2 * v), b.map(|v| 2 * v), [2 * x + 1, 2 * z + 1]]
+    }
+
     /// Floor queries cross the lot boundary with signed byte coordinates.
     pub(crate) fn at(xz: [f32; 2], level: i32) -> Self {
         Self {
@@ -114,6 +121,8 @@ pub(crate) trait PuddleLot {
     fn world(&self, point: [f32; 2], height: f64) -> [f32; 3];
     /// The part is open to the sky.
     fn open_to_sky(&self, part: Part) -> bool;
+    /// A roof or a floor above keeps the part's own floor dry.
+    fn sheltered(&self, part: Part) -> bool;
     /// A floor covers the part (levels above the ground).
     fn has_floor(&self, part: Part) -> bool;
     /// Room number of the part in the outdoor room definition.
@@ -123,13 +132,75 @@ pub(crate) trait PuddleLot {
     fn sea_level(&self) -> Option<f32>;
 }
 
+/// A lattice node in half tiles: a tile corner is even, a centre is odd.
+type Node = [i32; 2];
+
+pub(crate) fn sheltered_parts(lot: &impl PuddleLot) -> impl Iterator<Item = Part> + '_ {
+    let [width, depth] = lot.dimensions().map(|n| n as i32);
+    (0..=lot.top_level())
+        .flat_map(move |level| (0..width).map(move |x| (level, x)))
+        .flat_map(move |(level, x)| (0..depth).map(move |z| (level, [x, z])))
+        .flat_map(|(level, tile)| {
+            [1, 2, 4, 8].map(|sector| Part {
+                level,
+                tile,
+                sector,
+            })
+        })
+        .filter(|&part| lot.sheltered(part))
+}
+
+/// The puddles that touch a shelter. At full wetness a puddle spreads over
+/// the neighbouring corners and centres of tiles, and one sheltered quarter
+/// at any of them dries up the whole of it.
+#[derive(Debug, Default)]
+pub(crate) struct Drained(std::collections::HashSet<(i32, Node)>);
+
+impl Drained {
+    pub(crate) fn new(lot: &impl PuddleLot, noise: &Noise) -> Self {
+        let [width, depth] = lot.dimensions().map(|n| n as i32);
+        let mut seen = std::collections::HashSet::new();
+        let mut drained = std::collections::HashSet::new();
+        let mut open: Vec<(i32, Node)> = sheltered_parts(lot)
+            .flat_map(|part| part.nodes().map(|node| (part.level, node)))
+            .collect();
+        while let Some((level, node)) = open.pop() {
+            let [x, z] = node;
+            if !(0..=2 * width).contains(&x)
+                || !(0..=2 * depth).contains(&z)
+                || !seen.insert((level, node))
+                || !wet_node(lot, noise, level, node)
+            {
+                continue;
+            }
+            drained.insert((level, node));
+            for [dx, dz] in [[2, 0], [0, 2], [1, 1], [1, -1]] {
+                open.extend([[x + dx, z + dz], [x - dx, z - dz]].map(|node| (level, node)));
+            }
+        }
+        Self(drained)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn nodes(&self) -> usize {
+        self.0.len()
+    }
+
+    fn holds(&self, part: Part) -> bool {
+        part.nodes()
+            .into_iter()
+            .any(|node| self.0.contains(&(part.level, node)))
+    }
+}
+
 /// The quarter tiles that may hold a puddle: those with an end of the outer
 /// edge on a lattice vertex whose noise, taken at the ground floor, could
 /// reach the threshold at full wetness; then on every level the parts
-/// that are open to the sky, floored above the ground, in room 0, and on
-/// the ground over a level tile.
+/// that are open to the sky, outside the drained puddles, floored above the
+/// ground, in room 0, and on the ground over a level tile.
 pub(crate) fn admissible_parts(lot: &impl PuddleLot, noise: &Noise) -> Vec<Part> {
     let [width, depth] = lot.dimensions();
+    let drained = Drained::new(lot, noise);
     let mut candidates = std::collections::BTreeSet::new();
     for x in 0..=width as i32 {
         for z in 0..=depth as i32 {
@@ -149,7 +220,7 @@ pub(crate) fn admissible_parts(lot: &impl PuddleLot, noise: &Noise) -> Vec<Part>
                 tile: [x, z],
                 sector,
             };
-            if admissible(lot, part) {
+            if admissible(lot, &drained, part) {
                 parts.push(part);
             }
         }
@@ -170,8 +241,13 @@ const AROUND_VERTEX: [(i32, i32, u8); 8] = [
 ];
 
 fn wet_vertex(lot: &impl PuddleLot, noise: &Noise, vertex: [i32; 2]) -> bool {
-    let point = vertex.map(|v| v as f32);
-    let Some(floor) = lot.floor(0, point) else {
+    wet_node(lot, noise, 0, vertex.map(|v| 2 * v))
+}
+
+/// The noise at the node could reach the threshold at full wetness.
+fn wet_node(lot: &impl PuddleLot, noise: &Noise, level: i32, node: Node) -> bool {
+    let point = node.map(|v| v as f32 * 0.5);
+    let Some(floor) = lot.floor(level, point) else {
         return false;
     };
     let world = lot.world(point, floor);
@@ -179,20 +255,20 @@ fn wet_vertex(lot: &impl PuddleLot, noise: &Noise, vertex: [i32; 2]) -> bool {
 }
 
 /// Test membership without building the complete set for a point query.
-pub(crate) fn admits(lot: &impl PuddleLot, noise: &Noise, part: Part) -> bool {
+pub(crate) fn admits(lot: &impl PuddleLot, noise: &Noise, drained: &Drained, part: Part) -> bool {
     (0..=lot.top_level()).contains(&part.level)
         && part
             .edge()
             .into_iter()
             .any(|vertex| wet_vertex(lot, noise, vertex))
-        && admissible(lot, part)
+        && admissible(lot, drained, part)
 }
 
 fn below_sea(lot: &impl PuddleLot, world: [f32; 3]) -> bool {
     lot.cut_by_sea() && lot.sea_level().is_some_and(|sea| sea > world[1])
 }
 
-fn admissible(lot: &impl PuddleLot, part: Part) -> bool {
+fn admissible(lot: &impl PuddleLot, drained: &Drained, part: Part) -> bool {
     let [width, depth] = lot.dimensions();
     let [x, z] = part.tile;
     if x < 0 || z < 0 || x >= width as i32 || z >= depth as i32 {
@@ -201,7 +277,7 @@ fn admissible(lot: &impl PuddleLot, part: Part) -> bool {
     if !lot.open_to_sky(part) || (part.level > 0 && !lot.has_floor(part)) {
         return false;
     }
-    if lot.room(part) != Some(0) {
+    if lot.room(part) != Some(0) || drained.holds(part) {
         return false;
     }
     if part.level == 0 {
@@ -276,6 +352,8 @@ mod tests {
 
     struct Flat {
         size: [u32; 2],
+        top: i32,
+        shelter: Option<Part>,
         open: bool,
         room: i16,
         tilt: f64,
@@ -287,7 +365,7 @@ mod tests {
             self.size
         }
         fn top_level(&self) -> i32 {
-            0
+            self.top
         }
         fn floor(&self, _: i32, [x, _]: [f32; 2]) -> Option<f64> {
             Some(f64::from(x) * self.tilt)
@@ -295,8 +373,11 @@ mod tests {
         fn world(&self, [x, z]: [f32; 2], height: f64) -> [f32; 3] {
             [x + 10., height as f32, z + 20.]
         }
-        fn open_to_sky(&self, _: Part) -> bool {
-            self.open
+        fn open_to_sky(&self, part: Part) -> bool {
+            self.open && !self.sheltered(part)
+        }
+        fn sheltered(&self, part: Part) -> bool {
+            self.shelter == Some(part)
         }
         fn has_floor(&self, _: Part) -> bool {
             true
@@ -315,6 +396,8 @@ mod tests {
     fn flat() -> Flat {
         Flat {
             size: [2, 1],
+            top: 0,
+            shelter: None,
             open: true,
             room: 0,
             tilt: 0.,
@@ -368,6 +451,45 @@ mod tests {
     }
 
     #[test]
+    fn a_puddle_that_touches_a_shelter_dries_up_whole() {
+        let lot = |shelter| Flat {
+            size: [12, 8],
+            shelter,
+            ..flat()
+        };
+        // Two puddles, four dry metres apart.
+        let noise = spots(&[[2, 3], [3, 3], [4, 3], [9, 3]], 255);
+        let all = admissible_parts(&lot(None), &noise);
+        let near = |part: &Part| part.tile[0] <= 5;
+        assert!(all.iter().any(near) && !all.iter().all(near));
+
+        // The shelter meets the far end of the first puddle only.
+        let left = admissible_parts(&lot(Some(ground([1, 3], 8))), &noise);
+        let far: Vec<_> = all.iter().copied().filter(|p| !near(p)).collect();
+        assert_eq!(left, far);
+
+        // Beside both puddles it dries neither.
+        let clear = admissible_parts(&lot(Some(ground([6, 6], 1))), &noise);
+        assert_eq!(clear, all);
+    }
+
+    #[test]
+    fn a_shelter_dries_the_puddles_of_its_own_level_only() {
+        let noise = Noise::new(1, vec![255]).unwrap();
+        let lot = Flat {
+            top: 1,
+            shelter: Some(Part {
+                level: 1,
+                ..ground([0, 0], 1)
+            }),
+            ..flat()
+        };
+        let parts = admissible_parts(&lot, &noise);
+        assert_eq!(parts.len(), 8);
+        assert!(parts.iter().all(|part| part.level == 0));
+    }
+
+    #[test]
     fn single_part_queries_match_the_precomputed_set() {
         for lot in [
             flat(),
@@ -379,12 +501,17 @@ mod tests {
                 tilt: 0.1,
                 ..flat()
             },
+            Flat {
+                shelter: Some(ground([0, 0], 8)),
+                ..flat()
+            },
         ] {
             for noise in [
                 Noise::new(1, vec![25]).unwrap(),
                 Noise::new(1, vec![26]).unwrap(),
             ] {
                 let parts = admissible_parts(&lot, &noise);
+                let drained = Drained::new(&lot, &noise);
                 for level in -1..=1 {
                     for x in -1..=2 {
                         for sector in [1, 2, 4, 8] {
@@ -393,7 +520,7 @@ mod tests {
                                 tile: [x, 0],
                                 sector,
                             };
-                            assert_eq!(admits(&lot, &noise, part), parts.contains(&part));
+                            assert_eq!(admits(&lot, &noise, &drained, part), parts.contains(&part));
                         }
                     }
                 }

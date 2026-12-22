@@ -1,7 +1,7 @@
 //! Which quarter tiles of a lot rain, snow and falling leaves reach.
 
 use super::{puddle_lot_fixture, PuddleLot};
-use crate::rain_puddles::{Part, PuddleLot as _};
+use crate::rain_puddles::{admissible_parts, Noise, Part, PuddleLot as _};
 use oh_dbpf::{Package, PackageWriter, Tgi};
 use oh_formats::types;
 
@@ -182,6 +182,24 @@ fn only_leaves_stop_at_the_eaves_of_a_higher_roof() {
     let same = lot(&[(5, [2., 2.], [10., 10.], 0)], &[0]);
     assert!(open(&same, eave));
     assert!(same.uncovered_for_leaves(eave));
+}
+
+#[test]
+fn a_roof_dries_the_whole_puddle_around_it() {
+    let noise = Noise::new(1, vec![255]).unwrap();
+    let count = |pieces: &[Piece]| {
+        let mut lot = lot(pieces, &[0]);
+        lot.heights = words(&[1, SIDE + 1, SIDE + 1, LEVELS]);
+        for level in 0..LEVELS {
+            let height = (level as f32 * 3.).to_le_bytes();
+            let vertices = (SIDE + 1) * (SIDE + 1);
+            lot.heights.extend(height.repeat(vertices as usize));
+        }
+        admissible_parts(&lot, &noise).len()
+    };
+    assert_eq!(count(&[]), (SIDE * SIDE * 4) as usize);
+    // One wet surface covers the lot and reaches under the roof.
+    assert_eq!(count(&[(5, [4., 4.], [6., 6.], 1)]), 0);
 }
 
 /// The original marks the columns under full roofs once for all levels.

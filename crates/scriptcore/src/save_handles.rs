@@ -1436,11 +1436,14 @@ impl PuddleLot {
     /// floor only a floor at least a metre over the sea counts as
     /// sheltered; bare ground under a roof stays open.
     fn snow_open(&self, part: crate::rain_puddles::Part) -> bool {
+        part.level >= 0 && !(part.level == 0 && self.sunk(part)) && !self.sheltered(part)
+    }
+
+    /// An outdoor floor under a roof or under a floor above. On the ground
+    /// floor only a floor at least a metre over the sea counts.
+    fn sheltered(&self, part: crate::rain_puddles::Part) -> bool {
         use crate::rain_puddles::PuddleLot as _;
 
-        if part.level < 0 || (part.level == 0 && self.sunk(part)) {
-            return false;
-        }
         let floor = if part.level == 0 {
             self.masked(part)
         } else {
@@ -1451,7 +1454,7 @@ impl PuddleLot {
                 .room_at(part)
                 .is_some_and(|room| self.outdoor_room(room))
         {
-            return true;
+            return false;
         }
         let centre = crate::rain_puddles::part_centre(part.tile, part.sector);
         if part.level == 0 {
@@ -1460,11 +1463,11 @@ impl PuddleLot {
                 .map(|sea| f64::from(sea - self.frame.origin[1] + 1.));
             if let (Some(floor), Some(limit)) = (self.floor(0, centre), limit) {
                 if floor < limit {
-                    return true;
+                    return false;
                 }
             }
         }
-        !self.floored(part) && !self.roofs().keeps_dry(centre, part.level)
+        self.floored(part) || self.roofs().keeps_dry(centre, part.level)
     }
 
     /// Both vertices of the sector's outer edge have lot terrain above the
@@ -1807,6 +1810,10 @@ impl crate::rain_puddles::PuddleLot for PuddleLot {
 
     fn open_to_sky(&self, part: crate::rain_puddles::Part) -> bool {
         self.snow_open(part)
+    }
+
+    fn sheltered(&self, part: crate::rain_puddles::Part) -> bool {
+        PuddleLot::sheltered(self, part)
     }
 
     fn has_floor(&self, part: crate::rain_puddles::Part) -> bool {
@@ -5130,7 +5137,7 @@ mod tests {
 #[test]
 #[ignore = "requires the Aurora Skies P01 saved world and OPENHOOD_GAME_DIR"]
 fn saved_lots_find_rain_puddles() -> Result<()> {
-    use crate::rain_puddles::{admissible_parts, puddles, Noise};
+    use crate::rain_puddles::{admissible_parts, puddles, Drained, Noise};
 
     let path = std::env::var_os("OPENHOOD_TEST_SAVE_WORLD").context("missing P01 save world")?;
     let package = std::sync::Arc::new(oh_dbpf::Package::open(std::path::PathBuf::from(path))?);
@@ -5166,6 +5173,7 @@ fn saved_lots_find_rain_puddles() -> Result<()> {
         .collect();
     let (mut loaded, mut diving, mut parts_total, mut wet_total, mut dry_failures) =
         (0, 0, 0, 0, 0);
+    let (mut sheltered, mut drained) = (0, 0);
     for lot_id in &lots {
         match puddle_lot(package.clone(), *lot_id, Some(10.)) {
             Ok(Some(lot)) => {
@@ -5174,13 +5182,15 @@ fn saved_lots_find_rain_puddles() -> Result<()> {
                 parts_total += parts.len();
                 wet_total += puddles(&lot, &noise, &parts, 1.).len();
                 assert!(puddles(&lot, &noise, &parts, 0.05).is_empty());
+                sheltered += crate::rain_puddles::sheltered_parts(&lot).count();
+                drained += Drained::new(&lot, &noise).nodes();
             }
             Ok(None) => diving += 1,
             Err(_) => dry_failures += 1,
         }
     }
     println!(
-        "noise {width}x{height}; {} lots: {loaded} loaded, {diving} diving, {dry_failures} without data; {parts_total} admissible parts, {wet_total} puddles at full wetness",
+        "noise {width}x{height}; {} lots: {loaded} loaded, {diving} diving, {dry_failures} without data; {parts_total} admissible parts, {wet_total} puddles at full wetness; {sheltered} sheltered parts drain {drained} nodes",
         lots.len()
     );
     ensure!(loaded > 0, "no saved lot loaded");
