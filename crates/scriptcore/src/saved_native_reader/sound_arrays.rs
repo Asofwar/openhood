@@ -164,8 +164,7 @@ fn start_child(reader: &mut Reader, (object, name): &(u64, String), gain: f32) -
                     crate::object_audio::resolve(vfs, name, crate::object_audio::mixer_quality())
                 })
                 .unwrap_or(crate::object_audio::Source::Unsupported("resolve_error"));
-            reader.sound_sources.insert(name.clone(), source.clone());
-            source
+            reader.sound_sources.insert(name.clone(), source)
         }
     };
     let crate::object_audio::Source::Resident(voice) = source else {
@@ -184,8 +183,7 @@ fn start_child(reader: &mut Reader, (object, name): &(u64, String), gain: f32) -
             .sounds
             .set_property(handle, oh_audio::property::GAIN, gain);
     }
-    let clip = voice.next_clip();
-    let Some(event_gain) = voice.roll() else {
+    let Ok(Some((clip, event_gain))) = voice.next_voice() else {
         reader.sounds.submit_positioned_unavailable(handle);
         return Some(handle);
     };

@@ -136,8 +136,8 @@ pub(super) fn poll(reader: &mut Reader) {
             Err(mpsc::TryRecvError::Disconnected) => {}
             Ok(voice) => {
                 voice.declare(sounds, None, id);
-                if let Some(gain) = voice.roll() {
-                    if sounds.play_global(id, voice.next_clip(), gain) {
+                if let Ok(Some((clip, gain))) = voice.next_voice() {
+                    if sounds.play_global(id, clip, gain) {
                         return false;
                     }
                 }

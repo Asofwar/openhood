@@ -43,6 +43,11 @@ impl ResidentPcm {
         })
     }
 
+    /// Memory of the shared samples.
+    pub fn bytes(&self) -> usize {
+        std::mem::size_of_val(&*self.samples)
+    }
+
     /// Channels per frame.
     pub fn channels(&self) -> usize {
         self.channels
