@@ -87,7 +87,14 @@ struct Generated {
 }
 
 impl Generated {
-    fn new(view: &LotView, kind: Kind, pair: PortalCost, pets: bool) -> Result<Self, Unsupported> {
+    /// `in_water` tells whether a point lies in the pool or fountain that
+    /// the kind leads into.
+    fn new(
+        kind: Kind,
+        pair: PortalCost,
+        pets: bool,
+        in_water: impl Fn(End) -> Result<bool, Unsupported>,
+    ) -> Result<Self, Unsupported> {
         let mut generated = Self {
             pair,
             permissions: u64::MAX,
@@ -117,6 +124,9 @@ impl Generated {
         // Four offsets run along the portal axis. The return leg starts at
         // the opposite endpoint, so its offsets have the opposite sign.
         let offsets: &[([f32; 4], u64)] = match kind {
+            Kind::Stairs if quarters_over_landing(dx, dz) != 1. => {
+                &[([0.359, 0., 0., 0.], 0xdb_0780)]
+            }
             Kind::Stairs => &[
                 (
                     [0.04100001, 0.43559998, 0.025399998, -0.029999971],
@@ -139,30 +149,40 @@ impl Generated {
             ],
             _ => &[],
         };
-        let inside = |p: End| {
-            let point = LotPoint {
-                x: p.x,
-                y: 0.,
-                z: p.z,
-            };
-            if kind == Kind::Platform {
-                view.fountain(point, p.level)
-            } else {
-                view.in_pool(point, p.level)
-            }
-        };
         for &([s, e, t, u], mask) in offsets {
             let points = [shift(a, s), shift(b, e), shift(b, -t), shift(a, -u)];
             if kind == Kind::Stairs
-                || (inside(points[1])?
-                    && inside(points[2])?
-                    && !inside(points[0])?
-                    && !inside(points[3])?)
+                || (in_water(points[1])?
+                    && in_water(points[2])?
+                    && !in_water(points[0])?
+                    && !in_water(points[3])?)
             {
                 generated.variants.push((points, mask));
             }
         }
         Ok(generated)
+    }
+}
+
+/// How many quarter metres a stair pair is longer than 0.83 m, to the
+/// nearest whole number with ties to even. At exactly one, cats and small
+/// dogs start and end elsewhere than large dogs. Every other length moves
+/// only the start of the way there, alike for all of them.
+fn quarters_over_landing(dx: f32, dz: f32) -> f32 {
+    let length = (f64::from(dx) * f64::from(dx) + f64::from(dz) * f64::from(dz)).sqrt();
+    (((length - f64::from(0.83f32)) * 4.) as f32).round_ties_even()
+}
+
+fn in_water(view: &LotView, kind: Kind, p: End) -> Result<bool, Unsupported> {
+    let point = LotPoint {
+        x: p.x,
+        y: 0.,
+        z: p.z,
+    };
+    if kind == Kind::Platform {
+        view.fountain(point, p.level)
+    } else {
+        view.in_pool(point, p.level)
     }
 }
 
@@ -210,7 +230,8 @@ fn generate(
                 end: end(b)?,
                 cost: kind.cost(),
             };
-            generated.push(Generated::new(view, kind, pair, pets)?);
+            let water = |p| in_water(view, kind, p);
+            generated.push(Generated::new(kind, pair, pets, water)?);
         }
         Ok(Some(generated))
     })
@@ -336,5 +357,80 @@ mod tests {
         assert!(matches_pair(&a, &b));
         std::mem::swap(&mut b.start, &mut b.end);
         assert!(!matches_pair(&a, &b));
+    }
+
+    fn stairs(start: End, end: End) -> Generated {
+        let pair = PortalCost {
+            owner: 1,
+            start,
+            end,
+            cost: Kind::Stairs.cost(),
+        };
+        Generated::new(Kind::Stairs, pair, true, |_| unreachable!()).unwrap()
+    }
+
+    #[test]
+    fn only_a_stair_pair_of_one_step_length_has_two_pet_variants() {
+        let masks = |length: f32| {
+            let end = End {
+                x: length,
+                z: 0.,
+                level: 1,
+            };
+            let generated = stairs(End::default(), end);
+            assert_eq!(generated.permissions, 0x7ff);
+            let masks = generated.variants.into_iter().map(|(_, mask)| mask);
+            masks.collect::<Vec<_>>()
+        };
+        for length in [0.96, 1.08, 1.2] {
+            assert_eq!(masks(length), [0x18_0780, 0xc3_0780], "{length}");
+        }
+        for length in [0.5, 0.95, 1.21, 1.58, 4.83] {
+            assert_eq!(masks(length), [0xdb_0780], "{length}");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the Aurora Skies P01 saved world"]
+    fn stair_variants_match_every_saved_stair_passage() {
+        use crate::route_search::world_portals::LotPortals;
+        let path = std::env::var_os("OPENHOOD_TEST_SAVE_WORLD").expect("P01 save world");
+        let package = oh_dbpf::Package::open(std::path::PathBuf::from(path)).unwrap();
+        let mut found = [0; 3];
+        let mut worst = 0f32;
+        for entry in package.entries() {
+            if entry.tgi.type_id != types::LOT_LOCATION {
+                continue;
+            }
+            let bytes = package.read(entry).unwrap();
+            let Some(lot) = LotPortals::read(&bytes, false) else {
+                continue;
+            };
+            for portal in &lot.connectivity.portal_list {
+                if portal.cost != Kind::Stairs.cost() || portal.permissions != 0x7ff {
+                    continue;
+                }
+                let end = |i: usize| End {
+                    x: portal.ends[i].x,
+                    z: portal.ends[i].z,
+                    level: portal.ends[i].level,
+                };
+                let made = stairs(end(0), end(1)).variants;
+                let context = format!("{:016X} {:?}", portal.owner, portal.ends);
+                assert_eq!(made.len(), portal.variants.len(), "{context}");
+                found[made.len()] += 1;
+                for ((points, mask), saved) in made.iter().zip(&portal.variants) {
+                    assert_eq!(*mask, saved.mask, "{context}");
+                    for (point, saved_point) in points.iter().zip(&saved.points) {
+                        assert_eq!(point.level, saved_point.level, "{context}");
+                        let gap = (point.x - saved_point.x).hypot(point.z - saved_point.z);
+                        worst = worst.max(gap);
+                        assert!(gap < 1e-3, "{context}: {points:?} {:?}", saved.points);
+                    }
+                }
+            }
+        }
+        println!("{found:?} saved stair passages, worst gap {worst} m");
+        assert_eq!(found, [0, 510, 2]);
     }
 }
