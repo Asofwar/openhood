@@ -2117,6 +2117,14 @@ fn standing() -> Option<(u64, Vec<Vec<[f32; 2]>>)> {
     Some((lot, shape_outline()))
 }
 
+fn vehicle() -> NativeSpatialComponents {
+    NativeSpatialComponents {
+        footprint: true,
+        steering: true,
+        ..Default::default()
+    }
+}
+
 /// A vehicle that hangs on nothing keeps its footprint where it was last
 /// registered: SetPosition, turning and driving on the lot leave it there.
 /// Another lot, a parking space, hiding and showing register it again.
@@ -2136,12 +2144,7 @@ fn a_loose_vehicle_leaves_its_footprint_on_the_parking_space() -> anyhow::Result
             transform.position = [x, 0., 40.25];
         }
     }
-    let vehicle = NativeSpatialComponents {
-        footprint: true,
-        steering: true,
-        ..Default::default()
-    };
-    let mounted = mount_shape_owner_as(vehicle, 0, [space, other])?;
+    let mounted = mount_shape_owner_as(vehicle(), 0, [space, other])?;
     {
         let mut readers = READERS.lock().unwrap();
         let reader = readers.active.as_mut().unwrap();
@@ -2192,6 +2195,56 @@ fn a_loose_vehicle_leaves_its_footprint_on_the_parking_space() -> anyhow::Result
     let shown = back.unwrap().1.remove(0);
     let shown: Vec<_> = shown.into_iter().map(|[x, z]| [x + 0.5, z]).collect();
     assert_outline(&standing().unwrap().1, &shown);
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+/// A refused place of a vehicle stays refused while it drives off, and goes
+/// with the lot that it is on.
+#[test]
+fn the_refused_place_of_a_loose_vehicle_ends_with_its_lot() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _resources = mount_stage_and_lots(&[(5, 30.), (99, 60.)])?;
+    let mounted = mount_shape_owner_as(vehicle(), 0, None)?;
+    {
+        let mut readers = READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        reader.lot_ids.insert(99);
+        let routing = reader.routing.as_mut().unwrap();
+        routing.add_fixture_lot((99, 18), [60., 40.])?;
+        routing.drop_fixture_spaces(99);
+    }
+    let put = |x: f32| set_position_of(17, [x, 0., 40.5]);
+    put(60.5);
+    assert!(!walk_known(60.5, 40.5));
+    put(61.5);
+    assert!(!walk_known(60.5, 40.5), "where it was to be registered");
+    lot_state::lifecycle::retire(READERS.lock().unwrap().active.as_mut().unwrap(), 99);
+    assert!(walk_known(60.5, 40.5) && walk_known(61.5, 40.5));
+    put(50.);
+    assert!(walk_known(60.5, 40.5) && walk_known(50., 40.5));
+    put(30.5);
+    assert_outline(&shape_outline(), &shifted(0.5));
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+/// A lot whose walls or floors changed registers all its objects again.
+#[test]
+fn a_rebuilt_lot_registers_a_loose_vehicle_where_it_stands() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _resources = mount_stage_and_lots(&[(5, 30.)])?;
+    let mounted = mount_shape_owner_as(vehicle(), 0, None)?;
+    let put = |x: f32| set_position_of(17, [x, 0., 40.5]);
+    put(30.5);
+    put(31.);
+    assert_outline(&shape_outline(), &shifted(0.5));
+    motion::refresh_rooms(READERS.lock().unwrap().active.as_mut().unwrap(), 5)?;
+    assert_outline(&shape_outline(), &shifted(1.));
     assert!(mounted.unsupported_calls()?.is_empty());
     Ok(())
 }

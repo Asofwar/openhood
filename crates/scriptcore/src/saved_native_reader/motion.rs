@@ -84,10 +84,10 @@ pub(super) fn reindex_moved(
 
 /// The object moved from the world pose `before`. Its routing shapes
 /// follow it as the original registers its footprint again at the new pose.
-#[cfg(native_stubs)]
 ///
 /// The original leaves the footprint of a vehicle that hangs on nothing
 /// where it is, unless the vehicle has `joined` another manager.
+#[cfg(native_stubs)]
 fn pose_changed(reader: &mut Reader, guid: u64, before: Option<NativeWorldPose>, joined: bool) {
     reader.query_revision = reader.query_revision.wrapping_add(1);
     if !reader
@@ -304,7 +304,7 @@ pub(super) fn place_shapes(reader: &mut Reader, guid: u64, anywhere: bool) {
         if was_stale {
             let reach =
                 after.and_then(|after| shape_reach(routing, guid, None, footprint, copies, after));
-            routing.suspend_shapes(guid, reach);
+            routing.suspend_shapes(guid, lot, reach);
         }
         return;
     };
@@ -367,7 +367,7 @@ pub(super) fn place_shapes(reader: &mut Reader, guid: u64, anywhere: bool) {
                 .then_some(poses.base);
             let reach =
                 after.and_then(|after| shape_reach(routing, guid, base, footprint, copies, after));
-            routing.suspend_shapes(guid, reach);
+            routing.suspend_shapes(guid, lot, reach);
         }
     }
 }
@@ -882,6 +882,13 @@ pub(super) fn refresh_rooms(reader: &mut Reader, lot: u64) -> anyhow::Result<()>
         let bases = child_bases(reader, update.guid);
         update.apply(reader);
         register_again(reader, bases);
+    }
+    // The original registers every object of a rebuilt lot again, also the
+    // vehicles that have left their footprints behind.
+    for guid in super::lot_roster::contents(reader, lot) {
+        if is_loose_vehicle(reader, guid) {
+            carry_shapes(reader, guid);
+        }
     }
     Ok(())
 }
