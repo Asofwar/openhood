@@ -71,6 +71,15 @@ fn graph_with_decision(
     decision_reference: u32,
     decision: Vec<u8>,
 ) -> Vec<u8> {
+    graph_with_clip_names(actor_reference, decision_reference, decision, &[])
+}
+
+fn graph_with_clip_names(
+    actor_reference: u32,
+    decision_reference: u32,
+    decision: Vec<u8>,
+    clip_names: &[[u32; 3]],
+) -> Vec<u8> {
     const TYPES: [u32; 5] = [
         sacs::GRAPH_TYPE,
         0x02ee_db2f,
@@ -90,17 +99,11 @@ fn graph_with_decision(
             0x1000_0002,
             1,
             0x1000_0003,
-            0,
-            0xdead_beef,
-            0x103,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
+            clip_names.len() as u32,
         ],
     );
+    put_words(&mut root, clip_names.as_flattened());
+    put_words(&mut root, &[0xdead_beef, 0x103, 0, 0, 0, 0, 0, 0]);
     let mut actor = b"S_AD".to_vec();
     put_words(&mut actor, &[0x100, 1, 0]);
     let mut parameter = b"S_PD".to_vec();
@@ -137,6 +140,26 @@ fn resolves_only_declared_jazz_definitions_through_rcol() {
     assert!(graph.empty_states.is_empty());
     assert!(sacs::parse_graph_definitions(&graph_fixture(0x1000_0002)).is_err());
     assert!(sacs::parse_graph_definitions(&graph_fixture(0x1000_0011)).is_err());
+}
+
+#[test]
+fn a_graph_says_which_role_a_clip_means_by_a_name() {
+    let rows = [
+        [70, 71, 1],
+        [70, 72, 2],
+        [80, 71, 3],
+        // A later row for the same name replaces the earlier one.
+        [80, 71, 4],
+        // Incomplete rows say nothing.
+        [0, 71, 1],
+        [70, 0, 1],
+        [70, 73, 0],
+    ];
+    let bytes = graph_with_clip_names(0x1000_0001, 0, Vec::new(), &rows);
+    let graph = sacs::parse_graph_definitions(&bytes).unwrap();
+    let names: Vec<_> = graph.clip_names.into_iter().collect();
+    assert_eq!(names, [((70, 71), 1), ((70, 72), 2), ((80, 71), 4)]);
+    assert_eq!(graph.flags, 0x103);
 }
 
 #[test]

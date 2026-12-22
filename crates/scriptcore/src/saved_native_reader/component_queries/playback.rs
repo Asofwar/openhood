@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::c_void;
 use std::sync::{Arc, OnceLock};
 
+use oh_formats::audio_layers::name_hash;
 use oh_formats::clip::{Event, EventKind};
 use oh_world::native_objects::{slot_rotation, NativeTransform};
 
@@ -179,10 +180,18 @@ struct PendingEvent {
     action: ClipAction,
 }
 
-fn role_action(event: &Event<'_>, mirrored: bool) -> Option<RoleAction> {
+/// Hashes of the names a sound event looks for: `object` and `surface`.
+const OBJECT_ROLE: u32 = 0xb61d_e6b4;
+const SURFACE_ROLE: u32 = 0x6d56_a3be;
+
+fn role_action(
+    event: &Event<'_>,
+    mirrored: bool,
+    named: impl Fn(u32) -> u32,
+) -> Option<RoleAction> {
     if event.kind == EventKind::DestroyProp {
         return Some(RoleAction::Destroy {
-            role: event.role()?,
+            role: named(event.role()?),
         });
     }
     let link = |bone, offset| BoneLink {
@@ -194,7 +203,7 @@ fn role_action(event: &Event<'_>, mirrored: bool) -> Option<RoleAction> {
     };
     if event.kind == EventKind::StopEffect {
         return Some(RoleAction::StopEffect {
-            start: event.role()?,
+            start: named(event.role()?),
         });
     }
     if let Some(effect) = event.effect() {
@@ -206,23 +215,23 @@ fn role_action(event: &Event<'_>, mirrored: bool) -> Option<RoleAction> {
         let mut link = link(effect.bone, offset);
         (link.occupy, link.keep) = (false, false);
         return Some(RoleAction::Effect {
-            start: effect.start,
-            target: effect.target,
+            start: named(effect.start),
+            target: named(effect.target),
             link,
             name: std::str::from_utf8(event.name).ok()?.into(),
         });
     }
     if event.kind == EventKind::Unparent {
         return Some(RoleAction::Detach {
-            role: event.role()?,
+            role: named(event.role()?),
             restore: event.restores(),
         });
     }
     let attachment = event.attachment()?;
     let [x, y, z] = attachment.axes;
     Some(RoleAction::Attach {
-        child: attachment.child,
-        parent: attachment.parent,
+        child: named(attachment.child),
+        parent: named(attachment.parent),
         link: link(
             attachment.bone,
             NativeTransform {
@@ -237,9 +246,9 @@ fn role_action(event: &Event<'_>, mirrored: bool) -> Option<RoleAction> {
 impl PendingEvents {
     /// A clip whose table cannot be read plays without events. Neither
     /// playback nor the state machine depends on them. Script events and the
-    /// roles of the others need a `driver`, given with whether it mirrors
-    /// the clip. The rest acts on the object that plays the clip.
-    fn read(key: Tgi, bytes: &[u8], driver: Option<(Listener, bool)>) -> Option<Self> {
+    /// roles of the others need a `driver`, given with what it knows of the
+    /// clip. The rest acts on the object that plays the clip.
+    fn read(key: Tgi, bytes: &[u8], driver: Option<(Listener, &ActiveClip)>) -> Option<Self> {
         let trace = |error: &oh_formats::clip::Error| {
             if super::super::sacs::query_trace() {
                 eprintln!(
@@ -252,6 +261,15 @@ impl PendingEvents {
             .map_err(|error| trace(&error))
             .ok()?;
         table.stopped.as_ref().map(trace);
+        let source = || {
+            let source = oh_formats::clip::source_name(bytes).ok()?;
+            Some(name_hash(source))
+        };
+        let names = driver.map(|(_, clip)| clip.names.roles(key, source));
+        let named = |name| {
+            let role = names.as_ref().and_then(|names| names.get(&name));
+            role.copied().unwrap_or(name)
+        };
         let pending: VecDeque<_> = table
             .events
             .iter()
@@ -268,10 +286,10 @@ impl PendingEvents {
                     | EventKind::DestroyProp
                     | EventKind::Effect
                     | EventKind::StopEffect => {
-                        let (listener, mirrored) = driver?;
+                        let (listener, clip) = driver?;
                         ClipAction::Role {
                             listener,
-                            action: role_action(event, mirrored)?,
+                            action: role_action(event, clip.mirrored, named)?,
                         }
                     }
                     EventKind::Sound => {
@@ -279,7 +297,11 @@ impl PendingEvents {
                         match driver {
                             Some((listener, _)) => ClipAction::Role {
                                 listener,
-                                action: RoleAction::Sound(name),
+                                action: RoleAction::Sound {
+                                    owner: named(OBJECT_ROLE),
+                                    surface: named(SURFACE_ROLE),
+                                    name,
+                                },
                             },
                             None => ClipAction::Sound {
                                 owner: None,
@@ -334,7 +356,7 @@ impl Actor {
     /// Only a `driver` takes script events and knows roles. A clip a script
     /// plays directly sends such events to nobody in the original either.
     fn load_for(
-        driver: Option<(Listener, bool)>,
+        driver: Option<(Listener, &ActiveClip)>,
         key: Tgi,
         speed: f32,
         looping: bool,
@@ -722,7 +744,7 @@ impl AnimationTracks {
     ) -> Result<(), &'static str> {
         // A looping JAZZ state selects another node after this clip
         // completes. The individual controller plays through once.
-        let driver = Some((listener, ticket.mirrored));
+        let driver = Some((listener, &*ticket));
         let Ok(actor) = Actor::load_for(driver, key, speed, false, false) else {
             return Err("clip_unreadable");
         };

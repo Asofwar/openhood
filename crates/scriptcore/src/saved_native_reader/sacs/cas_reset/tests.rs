@@ -18,6 +18,7 @@ fn graph() -> Arc<GraphDefinitions> {
     };
     Arc::new(GraphDefinitions {
         flags: 0,
+        clip_names: Default::default(),
         name: name("cas"),
         actors: [name("x")].into(),
         parameters: parameters(0).into(),

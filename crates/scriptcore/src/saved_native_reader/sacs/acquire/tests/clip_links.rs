@@ -43,12 +43,17 @@ fn to_bone(bone: u32) -> [u32; 20] {
 
 macro_rules! stage {
     ($handle:ident, $events:expr) => {
+        stage!($handle, $events, |_: &mut GraphDefinitions| {});
+    };
+    ($handle:ident, $events:expr, $graph:expr) => {
         let _guard = TEST_WORLD
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _world = mount()?;
         let _resources = package($events)?;
-        let $handle = acquire_on_host();
+        let mut graph = graph_with_exit();
+        $graph(Arc::get_mut(&mut graph).unwrap());
+        let $handle = acquire_graph_on_host(graph);
         place($handle)?;
     };
 }
@@ -253,6 +258,224 @@ fn a_disabled_event_and_a_role_without_an_object_do_nothing() -> Result<()> {
     assert_eq!(link(), None);
     assert_eq!(position(), [4., 0., 4.]);
     assert_eq!(unsupported(), [""; 0]);
+    Ok(())
+}
+
+/// A name in the events of a clip that is no role of the graph.
+const PLATE: u32 = 99;
+/// A role of the graph that no object was ever set for.
+const VACANT: u32 = 98;
+const OTHER: u32 = 97;
+/// The hashes of `NamespaceMap0From`, `NamespaceMap0To` and of the third pair,
+/// `NamespaceMap2From` and `NamespaceMap2To`.
+const NAME_PAIRS: [[u32; 2]; 2] = [[0xdc15_1bb4, 0x9233_9a8f], [0xeb04_37aa, 0xa638_37e5]];
+
+/// The clip of state 2 calls the item a plate.
+fn plate_to_bone(bone: u32) -> [u32; 20] {
+    let mut data = to_bone(bone);
+    data[0] = PLATE;
+    data
+}
+
+/// The clip of state 2 and a name, as the table of the graph has them.
+fn table_key(name: u32) -> (u32, u32) {
+    (clip(2).instance as u32, name)
+}
+
+#[test]
+fn a_graph_gives_the_names_of_a_clip_their_roles() -> Result<()> {
+    stage!(
+        handle,
+        &[
+            (PARENT | OCCUPY | RESTORE, 1, 0., &plate_to_bone(HELD)),
+            (UNPARENT | RESTORE, 2, 0.25, &[PLATE]),
+        ],
+        |graph: &mut GraphDefinitions| {
+            graph.clip_names = [(table_key(PLATE), CUP)].into();
+        }
+    );
+    enter(handle);
+    assert_eq!(holder(HOST), Some(ITEM));
+    play(0.25);
+    assert_eq!((holder(HOST), link()), (None, None));
+    assert_eq!(unsupported(), [""; 0]);
+    Ok(())
+}
+
+#[test]
+fn a_name_of_a_role_that_means_another_role_moves_only_that_one() -> Result<()> {
+    stage!(
+        handle,
+        &[(PARENT, 1, 0., &to_bone(HELD))],
+        |graph: &mut GraphDefinitions| {
+            graph.actors.insert(OTHER);
+            graph.clip_names = [(table_key(CUP), OTHER)].into();
+        }
+    );
+    // The clip says the name of the item's role and means the shelf.
+    with_driver(handle, |driver| driver.set_actor(OTHER, SHELF));
+    enter(handle);
+    assert_eq!(link(), None);
+    assert_eq!(position(), [4., 0., 4.]);
+    let moved = reader::parent_attachment(SHELF).flatten();
+    assert_eq!(moved.map(|link| link.guid), Some(HOST));
+    assert_eq!(unsupported(), [""; 0]);
+    Ok(())
+}
+
+#[test]
+fn a_graph_names_the_prop_a_clip_destroys() -> Result<()> {
+    stage!(
+        handle,
+        &[(DESTROY, 1, 0., &[PLATE])],
+        |graph: &mut GraphDefinitions| {
+            graph.clip_names = [(table_key(PLATE), CUP)].into();
+        }
+    );
+    let prop = reader::swarm::create(Some("fixture".into()));
+    with_driver(handle, |driver| {
+        driver.set_actor(CUP, prop);
+        driver.own_role(CUP);
+    });
+    enter(handle);
+    assert_eq!(reader::object_is_valid(prop), 0);
+    assert_eq!(unsupported(), [""; 0]);
+    Ok(())
+}
+
+#[test]
+fn a_graph_names_an_effect_and_its_carrier() -> Result<()> {
+    let mut data = sparks(HELD);
+    (data[2], data[3]) = (PLATE, OTHER);
+    stage!(
+        handle,
+        &[(EFFECT, 1, 0., &data), (STOP_EFFECT, 2, 0.25, &[PLATE, 0])],
+        |graph: &mut GraphDefinitions| {
+            graph.clip_names = [(table_key(PLATE), CUP), (table_key(OTHER), SOURCE)].into();
+        }
+    );
+    // The role of the effect has one already, so it starts that one.
+    let effect = reader::swarm::create(Some("fixture".into()));
+    with_driver(handle, |driver| driver.set_actor(CUP, effect));
+    enter(handle);
+    assert!(started(effect));
+    let link = reader::parent_attachment(effect).flatten();
+    assert_eq!(link.map(|link| link.guid), Some(HOST));
+    play(0.25);
+    assert!(!started(effect));
+    assert_eq!(unsupported(), [""; 0]);
+    Ok(())
+}
+
+#[test]
+fn a_graph_can_have_a_clip_by_its_source() -> Result<()> {
+    let source = (oh_formats::audio_layers::name_hash("ma"), PLATE);
+    // The key of the clip comes first, even when its row says nothing of use.
+    for (rows, held) in [
+        (vec![(source, CUP)], Some(HOST)),
+        (vec![(source, CUP), (table_key(98), CUP)], None),
+    ] {
+        stage!(
+            handle,
+            &[(PARENT, 1, 0., &plate_to_bone(HELD))],
+            |graph: &mut GraphDefinitions| graph.clip_names = rows.into_iter().collect()
+        );
+        enter(handle);
+        assert_eq!(link().map(|link| link.guid), held);
+    }
+    Ok(())
+}
+
+#[test]
+fn the_names_of_another_clip_mean_nothing() -> Result<()> {
+    stage!(
+        handle,
+        &[(PARENT, 1, 0., &plate_to_bone(HELD))],
+        |graph: &mut GraphDefinitions| {
+            graph.clip_names = [((1, PLATE), CUP)].into();
+        }
+    );
+    enter(handle);
+    assert_eq!(link(), None);
+    Ok(())
+}
+
+#[test]
+fn a_vacant_role_leaves_a_name_to_the_role_called_so() -> Result<()> {
+    stage!(
+        handle,
+        &[(PARENT, 1, 0., &to_bone(HELD))],
+        |graph: &mut GraphDefinitions| {
+            graph.actors.insert(VACANT);
+            graph.clip_names = [(table_key(CUP), VACANT)].into();
+        }
+    );
+    enter(handle);
+    assert_eq!(link().map(|link| link.guid), Some(HOST));
+    Ok(())
+}
+
+#[test]
+fn a_graph_names_the_object_that_sounds() -> Result<()> {
+    stage!(
+        handle,
+        &[(SOUND, 1, 0., &sound("shot"))],
+        |graph: &mut GraphDefinitions| {
+            // The hash of `object`.
+            graph.clip_names = [(table_key(0xb61d_e6b4), CUP)].into();
+        }
+    );
+    listen();
+    enter(handle);
+    assert_eq!(heard(), [Some(ITEM)]);
+    Ok(())
+}
+
+#[test]
+fn a_script_gives_a_name_its_role_by_parameters() -> Result<()> {
+    let [[from, to], _] = NAME_PAIRS;
+    stage!(
+        handle,
+        &[(PARENT, 1, 0., &plate_to_bone(HELD))],
+        |graph: &mut GraphDefinitions| {
+            // The name is the declared default, the role comes from a script.
+            graph.parameters.extend([(from, PLATE), (to, 0)]);
+        }
+    );
+    with_driver(handle, |driver| driver.set_param(to, CUP));
+    enter(handle);
+    assert_eq!(link().map(|link| link.guid), Some(HOST));
+    Ok(())
+}
+
+#[test]
+fn a_gap_ends_the_pairs_of_name_parameters() -> Result<()> {
+    let [_, [from, to]] = NAME_PAIRS;
+    stage!(
+        handle,
+        &[(PARENT, 1, 0., &plate_to_bone(HELD))],
+        |graph: &mut GraphDefinitions| {
+            graph.parameters.extend([(from, PLATE), (to, CUP)]);
+        }
+    );
+    enter(handle);
+    assert_eq!(link(), None);
+    Ok(())
+}
+
+#[test]
+fn the_table_of_a_graph_comes_before_the_parameters() -> Result<()> {
+    let [[from, to], _] = NAME_PAIRS;
+    stage!(
+        handle,
+        &[(PARENT, 1, 0., &plate_to_bone(HELD))],
+        |graph: &mut GraphDefinitions| {
+            graph.clip_names = [(table_key(PLATE), CUP)].into();
+            graph.parameters.extend([(from, PLATE), (to, SOURCE)]);
+        }
+    );
+    enter(handle);
+    assert_eq!(link().map(|link| link.guid), Some(HOST));
     Ok(())
 }
 
