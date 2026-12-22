@@ -1674,7 +1674,10 @@ mod tests {
         let updated: Vec<_> = updated.collect();
         for (mount, sources) in [("installed", mounted), ("updated", updated)] {
             let vfs = Vfs::new(sources)?;
-            let names: Vec<_> = data_sound_names(&vfs).into_iter().collect();
+            // The loading music of one pack is the only resident loop with an
+            // introduction; the engine names it.
+            let named = std::iter::once("sims3_ep9_load_loop".to_owned());
+            let names: Vec<_> = named.chain(data_sound_names(&vfs)).collect();
             let (next, results) = (AtomicUsize::new(0), Mutex::new(Vec::new()));
             // Whether the sample is there; an error when it does not decode.
             let decode = |clip: &Clip| {

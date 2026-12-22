@@ -395,3 +395,36 @@ fn a_stream_reads_any_range_as_the_whole_sound() {
         }
     }
 }
+
+#[test]
+fn a_resident_loop_after_an_introduction_starts_at_its_own_block() {
+    let block = |head: i16| {
+        let sound = Snr {
+            channels: 1,
+            rate: 44_100,
+            frames: 1_000,
+            looping: false,
+            granules: 4,
+            head: vec![head; 47],
+        };
+        sound.bytes()[8..].to_vec()
+    };
+    let resident = |start: u32| {
+        let mut bytes = (0x0500_0000u32 | 44_100).to_be_bytes().to_vec();
+        bytes.extend((0x2000_0000u32 | 2_000).to_be_bytes());
+        bytes.extend(start.to_be_bytes());
+        bytes.extend([block(1_000), block(2_000)].concat());
+        bytes
+    };
+    let audio = decode(&resident(1_000)).unwrap();
+    assert_eq!(
+        (audio.samples.len(), audio.loop_start),
+        (2_000, Some(1_000))
+    );
+    // Both parts open with their own PCM block.
+    assert_eq!(audio.samples[0], 1_000. / 32_768.);
+    assert_eq!(audio.samples[1_000], 2_000. / 32_768.);
+    for start in [999, 1_001, 2_000] {
+        assert_eq!(decode(&resident(start)).unwrap_err(), Error::Layout);
+    }
+}

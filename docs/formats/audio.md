@@ -173,6 +173,12 @@ cargo run -p oh-tools --bin s3inspect -- audio-formats $env:OPENHOOD_GAME_DIR
 `every_resident_ea_layer3_sample_decodes` в `crates/assets/tests`
 повторяет прогон на установке.
 
+Резидентный звук EA Layer 3 с повтором хранит по смещению 8 первый кадр
+повтора. Ненулевой кадр открывает отдельный блок данных; вступление и
+повторяемая часть имеют собственные фильтры и фрагменты PCM, как в SNS.
+В 1.67.2 такой звук один: музыка загрузки `sims3_ep9_load_loop` (EP9),
+18 200 кадров вступления и 5 682 596 кадров повтора.
+
 ## EA Layer 3 в паре SNR и SNS
 
 `oh_formats::audio_ealayer3::decode_stream` получает заголовок SNR со

@@ -43,7 +43,7 @@ fn word(data: &[u8], offset: usize) -> Result<u32, Error> {
 ///
 /// Header: format word (version 0, codec 5, channels − 1 in bits 18–23,
 /// sample rate in the low 18 bits), info word (storage 0 in bits 30–31,
-/// loop flag in bit 29, frame count below), a zero loop start when
+/// loop flag in bit 29, frame count below), the first frame of the loop when
 /// looping, then data blocks (`flag << 24 | size`, frame count, payload).
 pub fn decode(bytes: &[u8]) -> Result<Decoded, Error> {
     decode_sample(bytes, None)
@@ -114,31 +114,36 @@ impl Stream {
         let segment = |bytes: &[u8], first: usize, count: usize| {
             Segment::open(bytes, first, count, channels, sample_rate, sns.is_some())
         };
-        let segments = if let Some(bytes) = sns {
+        let (bytes, start, offset) = if let Some(bytes) = sns {
             let (start, offset) = match (looping, snr.len()) {
                 (false, 8) => (0, 0),
                 (true, 16) => (word(snr, 8)? as usize, word(snr, 12)? as usize),
                 _ => return Err(Error::Layout),
             };
-            if start >= frames || offset >= bytes.len() || (start == 0) != (offset == 0) {
+            if offset >= bytes.len() {
                 return Err(Error::Layout);
             }
-            if start == 0 {
-                vec![segment(bytes, 0, frames)?]
-            } else {
-                // The introduction and the repeating part have independent
-                // filter histories, each with its own lead-in and PCM prefix.
-                loop_start = Some(start);
-                vec![
-                    segment(&bytes[..offset], 0, start)?,
-                    segment(&bytes[offset..], start, frames - start)?,
-                ]
-            }
+            (bytes, start, offset)
+        } else if looping {
+            let start = word(snr, 8)? as usize;
+            let blocks = &snr[12..];
+            (blocks, start, loop_block(blocks, start)?)
         } else {
-            if looping && word(snr, 8)? != 0 {
-                return Err(Error::Unsupported);
-            }
-            vec![segment(&snr[if looping { 12 } else { 8 }..], 0, frames)?]
+            (&snr[8..], 0, 0)
+        };
+        if start >= frames || (start == 0) != (offset == 0) {
+            return Err(Error::Layout);
+        }
+        let segments = if start == 0 {
+            vec![segment(bytes, 0, frames)?]
+        } else {
+            // The introduction and the repeating part have independent
+            // filter histories, each with its own lead-in and PCM prefix.
+            loop_start = Some(start);
+            vec![
+                segment(&bytes[..offset], 0, start)?,
+                segment(&bytes[offset..], start, frames - start)?,
+            ]
         };
         Ok(Self {
             sample_rate,
@@ -173,6 +178,24 @@ impl Stream {
         }
         Ok(())
     }
+}
+
+/// Offset of the data block that begins with frame `start`. A resident
+/// header has only the frame of the loop, which opens a block.
+fn loop_block(bytes: &[u8], start: usize) -> Result<usize, Error> {
+    let (mut at, mut frames) = (0, 0);
+    while frames < start {
+        let size = (word(bytes, at)? & 0xff_ffff) as usize;
+        if size < 8 {
+            return Err(Error::Layout);
+        }
+        frames += word(bytes, at + 4)? as usize;
+        at += size;
+    }
+    if frames != start {
+        return Err(Error::Layout);
+    }
+    Ok(at)
 }
 
 fn rate_index(sample_rate: u32) -> Result<usize, Error> {
