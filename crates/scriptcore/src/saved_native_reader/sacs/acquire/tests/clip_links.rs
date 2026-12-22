@@ -237,8 +237,18 @@ fn a_disabled_event_and_a_role_without_an_object_do_nothing() -> Result<()> {
 
 #[test]
 fn a_mirrored_clip_uses_the_opposite_bone() -> Result<()> {
-    use crate::saved_sacs::{ActiveClip, Listener, TrackChange};
     stage!(handle, &[(PARENT, 1, 0., &to_bone(HELD))]);
+    play_mirrored(handle);
+    play(0.125);
+    assert_eq!(link().map(|link| link.slot_hash), Some(BARE));
+    let [x, y, z] = BARE_AT;
+    assert_eq!(position(), [x - 0.5, y, z + 0.25]);
+    assert_eq!(unsupported(), [""; 0]);
+    Ok(())
+}
+
+fn play_mirrored(handle: u32) {
+    use crate::saved_sacs::{ActiveClip, Listener, TrackChange};
     active(|reader| {
         let change = TrackChange::Play {
             object: HOST,
@@ -254,10 +264,54 @@ fn a_mirrored_clip_uses_the_opposite_bone() -> Result<()> {
         let host = reader.components.get_mut(&HOST).unwrap();
         assert!(host.apply_sacs(change, Listener::Live(handle)).is_ok());
     });
+}
+
+#[test]
+fn the_last_clip_of_a_closed_driver_still_finds_its_roles() -> Result<()> {
+    stage!(
+        handle,
+        &[
+            (EFFECT, 1, 0., &sparks(HELD)),
+            (PARENT, 2, 0.25, &to_bone(HELD)),
+        ]
+    );
+    // The driver has no work left as soon as its state is entered.
+    sacs::enter_sacs_state(handle, SOURCE, 2);
+    close(handle);
+    sacs::update_sacs();
+    // No script reaches the driver any more.
+    assert_eq!(effect(handle), None);
+    let sparks = active(|reader| reader.runtime_drivers[&handle].role_object(SPARKS));
+    let sparks = sparks.expect("an effect");
+    assert!(started(sparks));
+    assert_eq!(link(), None);
     play(0.125);
-    assert_eq!(link().map(|link| link.slot_hash), Some(BARE));
-    let [x, y, z] = BARE_AT;
-    assert_eq!(position(), [x - 0.5, y, z + 0.25]);
+    sacs::update_sacs();
+    play(0.125);
+    assert_eq!(link().map(|link| link.slot_hash), Some(SLOT));
+    play(60.);
+    play(60.);
+    sacs::update_sacs();
+    assert!(!driver_lives(handle));
+    assert_eq!(reader::object_is_valid(sparks), 0);
+    // The item belongs to no driver and stays in the hand.
+    assert_eq!(link().map(|link| link.slot_hash), Some(SLOT));
+    assert_eq!(unsupported(), [""; 0]);
+    Ok(())
+}
+
+#[test]
+fn a_closed_driver_without_props_waits_for_the_roles_of_its_clip() -> Result<()> {
+    stage!(handle, &[(PARENT, 1, 0.25, &to_bone(HELD))]);
+    enter(handle);
+    close(handle);
+    sacs::update_sacs();
+    play(0.25);
+    assert_eq!(link().map(|link| link.slot_hash), Some(SLOT));
+    play(60.);
+    play(60.);
+    sacs::update_sacs();
+    assert!(!driver_lives(handle));
     assert_eq!(unsupported(), [""; 0]);
     Ok(())
 }

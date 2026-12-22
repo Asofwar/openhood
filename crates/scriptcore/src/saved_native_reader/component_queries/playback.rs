@@ -300,6 +300,11 @@ impl PendingEvents {
         (!pending.is_empty()).then_some(Self(pending))
     }
 
+    fn name_roles(&self) -> bool {
+        let role = |event: &PendingEvent| matches!(event.action, ClipAction::Role { .. });
+        self.0.iter().any(role)
+    }
+
     /// Everything up to and including `time`, however long the frame was.
     fn reach(&mut self, time: f32, fired: &mut Vec<ClipAction>) {
         let due = self.0.partition_point(|event| event.time <= time);
@@ -722,6 +727,9 @@ impl AnimationTracks {
             return Err("clip_unreadable");
         };
         let resolved = actor.duration.is_some();
+        if actor.events.as_ref().is_some_and(PendingEvents::name_roles) {
+            ticket.names_roles.get_or_init(|| ());
+        }
         self.queue_sacs(priority, actor, flags, ticket);
         if resolved {
             Ok(())

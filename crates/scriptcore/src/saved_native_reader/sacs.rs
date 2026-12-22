@@ -409,7 +409,11 @@ fn settle_clip_events(
                     added += 1;
                 }
             }
-            ClipAction::Role { listener, action } if leaving(reader, listener) => {
+            // A driver whose clips still need its roles stays for them.
+            ClipAction::Role { listener, action }
+                if leaving(reader, listener)
+                    && !listening_driver(reader, listener).is_some_and(|d| d.roles_in_use()) =>
+            {
                 if let Some(action) = clip_links::resolve(reader, listener, action) {
                     frame.clip_events.push((at, ClipEvent { action, ..event }));
                 }
@@ -654,7 +658,7 @@ pub(super) fn first_driver(reader: &Reader, guid: u64, key: oh_dbpf::Tgi) -> Opt
         }
     }
     // Runtime slots are allocated in order. Priority is not part of the key.
-    // A closed driver that only waits for its props has left the component.
+    // A closed driver that only waits for its clips has left the component.
     reader
         .runtime_driver_hosts
         .iter()

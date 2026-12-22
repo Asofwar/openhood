@@ -70,6 +70,8 @@ pub(crate) struct ActiveClip {
     pub mirrored: bool,
     pub mask: Option<Tgi>,
     pub end: ClipEnd,
+    /// Set once if the clip has events that look for roles of its driver.
+    pub names_roles: std::sync::OnceLock<()>,
 }
 
 /// Set once a clip has played to its end. It outlives the clip and tells an
