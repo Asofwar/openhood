@@ -25,6 +25,7 @@ pub(crate) struct World {
     pub(crate) forbidden: Vec<[f32; 2]>,
     pub(crate) locked: BTreeSet<Waypoint>,
     pub(crate) roots: std::collections::BTreeMap<Waypoint, u32>,
+    pub(crate) asked: RefCell<Vec<Waypoint>>,
     pub(crate) reachable: Vec<(PlanPoint, u32)>,
     pub(crate) probes: RefCell<Vec<(PlanPoint, bool)>>,
     pub(crate) gates: std::collections::BTreeMap<u64, LotExits>,
@@ -109,6 +110,7 @@ impl PathWorld for World {
         })
     }
     fn exit_root(&self, key: Waypoint) -> Result<u32, Unsupported> {
+        self.asked.borrow_mut().push(key);
         Ok(self.roots.get(&key).copied().unwrap_or(u32::MAX))
     }
     fn exit_point(

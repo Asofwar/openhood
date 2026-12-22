@@ -1431,7 +1431,7 @@ fn prepare_open_lot(
         &finishes.floors,
         &room_surfaces,
         &wall_heights,
-        &geometry.floors,
+        &geometry,
     )?
     .map(|structures| -> Result<_> {
         // Room light maps follow on the first frame, see `OpenLot::refresh_interior_lightmaps`.
@@ -1597,9 +1597,7 @@ fn prepare_open_lot(
             wall_heights,
             textures,
             saved: saved_openings,
-            doors: geometry.doors,
             revision: 0,
-            force: false,
             overrides: Vec::new(),
             cleared: false,
         }),
@@ -2372,6 +2370,12 @@ impl OpenLot {
         Ok(())
     }
 
+    /// GPU bytes for the models and images of the objects, which the main view
+    /// shares with the reflection.
+    pub fn set_object_gpu_budget(&mut self, bytes: u64) {
+        self.object_gpu.set_budget(bytes);
+    }
+
     /// Tells whether this lot is on screen. The loading of a neighbour gives
     /// way to it.
     pub fn set_watched(&mut self, watched: bool) {
@@ -3022,7 +3026,7 @@ impl OpenLot {
             structures.visible_parts_from(
                 gaze,
                 options.view,
-                &lowered,
+                (&lowered, self.objects.build_mode()),
                 options.roofs,
                 &mut self.visible_parts,
             )?;
@@ -3229,15 +3233,13 @@ impl OpenLot {
                 .filter(|_| self.structures.is_some())
                 .map(|level| objects::LoweredWalls {
                     level,
+                    from_outer: (self.structures.as_ref())
+                        .map(|(structures, _)| structures.slopes_from_outer_walls(level, &lowered))
+                        .unwrap_or_default(),
                     walls: lowered,
                     all: matches!(options.view, BuildingView::WallsDown(_)),
                 });
             self.objects.set_lowered_walls(lowered);
-            if let Some(build) = &self.build {
-                self.objects.set_hidden_doors(
-                    build.hidden_doors(self.structures.as_ref().map(|s| &s.0), &self.visible_parts),
-                );
-            }
             self.objects.update_with_terrain_shadow(
                 &self.assets,
                 camera,

@@ -26,6 +26,12 @@ impl Opening {
     pub const WALL: u32 = 2;
     pub const CLEAR_FLOOR: u32 = 3;
     pub const FLOOR: u32 = 4;
+    /// A wall opening of a window.
+    pub const WINDOW: u32 = 5;
+
+    pub fn cuts_wall(&self) -> bool {
+        matches!(self.kind, Self::WALL | Self::WINDOW)
+    }
 
     pub fn with_mask(mut self, key: Tgi) -> Self {
         self.texture_type = key.type_id;
@@ -47,6 +53,5 @@ impl Opening {
 pub struct Snapshot {
     pub revision: u64,
     pub cleared: bool,
-    pub force_door_check: bool,
     pub openings: Vec<Opening>,
 }

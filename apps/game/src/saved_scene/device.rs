@@ -151,6 +151,54 @@ pub(super) fn driver_state(device: &wgpu::Device) -> String {
     "unknown".to_owned()
 }
 
+/// GPU bytes for the objects of one lot. The main view of a full lot and its
+/// reflection do not fit into the base budget together, and then each capture
+/// uploads models again; the largest home seen so far needs about 400 MiB.
+/// A card with little memory keeps the base.
+/// So does one that was `lost` before, perhaps for want of memory.
+pub(super) fn object_budget(adapter: &wgpu::Adapter, lost: bool) -> u64 {
+    object_budget_for(adapter.get_info().device_type, own_memory(adapter), lost)
+}
+
+fn object_budget_for(kind: wgpu::DeviceType, own_memory: Option<u64>, lost: bool) -> u64 {
+    /// The object budget is a small part of such a card even with several lots open.
+    const ENOUGH: u64 = 4 << 30;
+    let large = !lost
+        && kind == wgpu::DeviceType::DiscreteGpu
+        && own_memory.is_some_and(|bytes| bytes >= ENOUGH - ENOUGH / 16);
+    if large {
+        448 << 20
+    } else {
+        super::ASSET_BUDGET as u64
+    }
+}
+
+/// Memory of the card itself, without what it borrows from the system.
+fn own_memory(adapter: &wgpu::Adapter) -> Option<u64> {
+    #[cfg(not(target_vendor = "apple"))]
+    // SAFETY: the calls only read the properties of an adapter that the guard keeps alive.
+    if let Some(vulkan) = unsafe { adapter.as_hal::<wgpu::hal::api::Vulkan>() } {
+        const DEVICE_LOCAL: u32 = 1;
+        let instance = vulkan.shared_instance().raw_instance();
+        let memory =
+            unsafe { instance.get_physical_device_memory_properties(vulkan.raw_physical_device()) };
+        return memory.memory_heaps[..memory.memory_heap_count as usize]
+            .iter()
+            .filter(|heap| heap.flags.as_raw() & DEVICE_LOCAL != 0)
+            .map(|heap| heap.size)
+            .max();
+    }
+    #[cfg(windows)]
+    // SAFETY: as above.
+    if let Some(dx12) = unsafe { adapter.as_hal::<wgpu::hal::api::Dx12>() } {
+        let description = unsafe { dx12.raw_adapter().GetDesc() };
+        return description
+            .ok()
+            .map(|description| description.DedicatedVideoMemory as u64);
+    }
+    None
+}
+
 /// Whether a lost device may be replaced now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Next {
@@ -283,6 +331,45 @@ impl<T> Patient<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_card_with_memory_of_its_own_gets_the_larger_object_budget() {
+        use wgpu::DeviceType::{Cpu, DiscreteGpu, IntegratedGpu, VirtualGpu};
+        let budget = |kind, gib: Option<u64>, lost| {
+            object_budget_for(kind, gib.map(|g| g << 30), lost) >> 20
+        };
+        assert_eq!(budget(DiscreteGpu, Some(24), true), 256);
+        let mib = |kind, gib| budget(kind, gib, false);
+        assert_eq!(mib(DiscreteGpu, Some(4)), 448);
+        assert_eq!(mib(DiscreteGpu, Some(24)), 448);
+        assert_eq!(mib(DiscreteGpu, Some(3)), 256);
+        assert_eq!(mib(DiscreteGpu, None), 256);
+        // These call the memory of the system their own.
+        for kind in [IntegratedGpu, VirtualGpu, Cpu] {
+            assert_eq!(mib(kind, Some(24)), 256);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a local wgpu adapter"]
+    fn the_adapter_tells_its_own_memory() {
+        for backends in [wgpu::Backends::VULKAN, wgpu::Backends::DX12] {
+            let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+            descriptor.backends = backends;
+            let instance = wgpu::Instance::new(descriptor);
+            let adapter = pollster::block_on(instance.request_adapter(&Default::default()));
+            if let Ok(adapter) = adapter {
+                let memory = own_memory(&adapter);
+                eprintln!(
+                    "{backends:?} {:?}: {} MiB of its own, objects {} MiB",
+                    adapter.get_info().device_type,
+                    memory.map_or(0, |bytes| bytes >> 20),
+                    object_budget(&adapter, false) >> 20
+                );
+                assert!(memory.is_some());
+            }
+        }
+    }
 
     /// Builds a device per entry: `true` works, `false` is lost in the making.
     struct Machine {

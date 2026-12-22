@@ -256,6 +256,21 @@ impl OpenLot {
         self.objects.set_build_mode(build);
     }
 
+    /// Which doors stay in sight in live mode while their walls are down. `rule` names the
+    /// answers of the next frame of the window and is zero when every door hides. Without
+    /// one the next frame is another view, which leaves the doors as they are.
+    ///
+    /// `answers` are those to [`Self::waiting_doors`] under the same rule. The viewer
+    /// never asks: the scripts must not run while it draws.
+    pub fn set_live_doors(&mut self, rule: Option<u64>, answers: &[(u64, bool)]) {
+        self.objects.set_live_doors(rule, answers);
+    }
+
+    /// The doors whose walls went down, or whose rule changed, since their last answer.
+    pub fn waiting_doors(&self) -> Vec<u64> {
+        self.objects.waiting_doors().collect()
+    }
+
     /// Arm the next visible view. Coordinates start at the upper left.
     pub fn set_pick_cursor(&mut self, cursor: Option<[f32; 2]>) {
         self.picking.request(cursor);

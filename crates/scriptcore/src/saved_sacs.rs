@@ -13,6 +13,7 @@ use event_names::EventNames;
 mod clip_names;
 mod event_names;
 mod props;
+pub(crate) mod repair;
 mod request;
 #[cfg(native_stubs)]
 pub(super) use props::{PropOutcome, Scene};
@@ -133,6 +134,9 @@ pub(crate) struct SavedDriver {
     loop_settled: bool,
     /// Loaded from a save and not set in motion yet.
     restored: bool,
+    /// The saved state of a driver whose graph no package has. The driver runs
+    /// empty, and this goes back into the next save.
+    kept: Option<Box<Driver>>,
     event_queue: Option<Arc<SavedEventQueue>>,
     filters: Vec<EventFilter>,
     /// Links that clips replaced, by the role of the attached object.
@@ -203,6 +207,7 @@ impl SavedDriver {
             random_history: BTreeMap::new(),
             loop_settled: false,
             restored: true,
+            kept: None,
             event_queue: None,
             left_clips: Vec::new(),
             previous_links: BTreeMap::new(),
@@ -214,6 +219,29 @@ impl SavedDriver {
     #[cfg(any(native_stubs, test))]
     pub(crate) fn definition(&self) -> (Tgi, Arc<GraphDefinitions>) {
         (self.graph_key(), Arc::clone(&self.graph))
+    }
+
+    /// Objects its actors are bound to.
+    #[cfg_attr(not(native_stubs), allow(dead_code))]
+    pub(crate) fn bound_objects(&self) -> impl Iterator<Item = u64> + '_ {
+        self.bindings
+            .values()
+            .copied()
+            .filter(|&object| object != 0)
+    }
+
+    /// A restored driver whose graph no package has. It has no actors, but the
+    /// graph can come back with its package, so the state is not lost.
+    #[cfg_attr(not(native_stubs), allow(dead_code))]
+    pub(crate) fn without_graph(saved: Driver) -> Result<Self> {
+        let mut driver = Self::new(repair::empty_driver(saved.graph), Arc::default())?;
+        driver.kept = Some(Box::new(saved));
+        Ok(driver)
+    }
+
+    /// Its definition is a stand-in that no other driver may share.
+    pub(crate) fn lacks_graph(&self) -> bool {
+        self.kept.is_some()
     }
 
     /// The JAZZ resource this driver runs.
@@ -252,6 +280,7 @@ impl SavedDriver {
             random_history: BTreeMap::new(),
             loop_settled: false,
             restored: false,
+            kept: None,
             event_queue: None,
             left_clips: Vec::new(),
             previous_links: BTreeMap::new(),
@@ -671,11 +700,11 @@ fn text_number(units: &[u16]) -> Result<u32> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use oh_formats::save_native::sacs::{Actor, Track, GRAPH_TYPE};
 
-    pub(super) fn fixture() -> Result<SavedDriver> {
+    pub(crate) fn fixture() -> Result<SavedDriver> {
         let graph = Arc::new(GraphDefinitions {
             flags: 0,
             clip_names: Default::default(),

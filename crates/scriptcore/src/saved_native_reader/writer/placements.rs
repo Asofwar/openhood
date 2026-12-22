@@ -147,9 +147,10 @@ fn table(id: u64) -> Tgi {
 impl Group {
     fn read(package: &Package, id: u64, rows: &mut HashMap<u64, SourceRow>) -> Result<Self> {
         let key_bytes = resource(package, table(id))?;
-        let table = lot::parse_key_table(&key_bytes)?;
+        let table = lot::parse_editable_key_table(&key_bytes)?;
         let bytes = resource(package, objn(id))?;
         let parsed = lot::parse_placements(&bytes)?;
+        saved_world_objects::require_world_natives(&parsed)?;
         // 'records' is the validated contiguous region inside this OBJN.
         let start = (parsed.records.as_ptr() as usize)
             .checked_sub(bytes.as_ptr() as usize)
@@ -455,4 +456,39 @@ pub(crate) fn graph(
         changes.insert(table(group.id), group.keys.encode()?);
     }
     Ok(graph)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oh_dbpf::PackageWriter;
+    use oh_formats::types;
+
+    #[test]
+    fn a_container_with_its_own_native_objects_is_not_rewritten() -> Result<()> {
+        let empty = [0x101, 0, 28, 0, 28, 28];
+        let one = [0x101, 1, 28, 0, 36, 36, 0x2860_b6d5, 0];
+        for (table_words, refused) in [(&empty[..], false), (&one[..], true)] {
+            let mut natives = b"NOBJ".to_vec();
+            natives.extend(table_words.iter().flat_map(|word: &u32| word.to_le_bytes()));
+            let mut bytes = Vec::new();
+            for word in [20, 1, types::OBJK, 0, 1, types::VPXY, 0, 0, 0, 0, 0] {
+                bytes.extend(word.to_le_bytes());
+            }
+            for word in [68, natives.len() as u32, u32::MAX, 4, 0, 0] {
+                bytes.extend(word.to_le_bytes());
+            }
+            bytes.extend(natives);
+            let mut package = PackageWriter::new();
+            package.add(objn(7), &bytes, false)?;
+            package.add(table(7), &[3, 0, 0, 0, 0, 0, 0], false)?;
+            let package = Package::from_bytes(package.finish()?)?;
+            let error = Group::read(&package, 7, &mut HashMap::new()).err();
+            assert_eq!(
+                error.map(|error| error.to_string()).as_deref(),
+                refused.then_some("saved placements have their own native objects")
+            );
+        }
+        Ok(())
+    }
 }

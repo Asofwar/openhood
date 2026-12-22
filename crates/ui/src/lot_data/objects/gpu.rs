@@ -26,6 +26,9 @@ pub struct ObjectDrawStats {
     pub resident_bytes: u64,
 }
 
+/// The bytes of a cached resource and the number of the draw that last used it.
+type Use = (u64, u64);
+
 /// Shared geometry, images and transforms for instanced lot drawing.
 pub struct LotObjectGpu {
     budget: u64,
@@ -33,9 +36,10 @@ pub struct LotObjectGpu {
     buffer: InstanceBuffer,
     transforms: Vec<Instance>,
     shadow_transforms: Vec<Instance>,
-    meshes: BTreeMap<BatchKey, (GpuMesh, u64, Option<Skinning>)>,
+    meshes: BTreeMap<BatchKey, (GpuMesh, Use, Option<Skinning>)>,
     skinning: Option<SkinningPipeline>,
-    images: BTreeMap<TextureFrame, (GpuImage, u64)>,
+    images: BTreeMap<TextureFrame, (GpuImage, Use)>,
+    draws: u64,
     reflection_probe: Option<(Arc<GpuCube>, u64)>,
     mirror_mode: MirrorMode,
     scene_probe_bytes: u64,
@@ -196,13 +200,13 @@ impl<'a> CachePlan<'a> {
     }
 }
 
-/// Drops what the draw does not need until the budget holds, and no more: the
-/// main view and the reflection share the cache, and what one of them drops
-/// without need the other uploads again in the same frame.
+/// Drops what the draw does not need until the budget holds, and no more, the
+/// longest unused first: the main view and the reflection share the cache, and
+/// what one of them drops the other uploads again in the same frame.
 fn make_room<M, I>(
     mut over: u64,
-    (meshes, mesh_bytes): (&mut BTreeMap<BatchKey, M>, impl Fn(&M) -> u64),
-    (images, image_bytes): (&mut BTreeMap<TextureFrame, I>, impl Fn(&I) -> u64),
+    (meshes, mesh_use): (&mut BTreeMap<BatchKey, M>, impl Fn(&M) -> Use),
+    (images, image_use): (&mut BTreeMap<TextureFrame, I>, impl Fn(&I) -> Use),
     mesh_needed: impl Fn(&BatchKey) -> bool,
     image_needed: impl Fn(&TextureFrame) -> bool,
 ) {
@@ -213,31 +217,43 @@ fn make_room<M, I>(
     for image in meshes.keys().flat_map(BatchKey::images) {
         *users.entry(image).or_default() += 1;
     }
-    images.retain(|key, image| {
-        let keep = over == 0 || image_needed(key) || users.contains_key(key);
-        if !keep {
-            over = over.saturating_sub(image_bytes(image));
+    let mut unused: Vec<_> = images
+        .iter()
+        .filter(|(key, _)| !image_needed(key) && !users.contains_key(key))
+        .map(|(key, image)| (image_use(image), *key))
+        .collect();
+    unused.sort_by_key(|((_, used), _)| *used);
+    for ((bytes, _), key) in unused {
+        if over == 0 {
+            return;
         }
-        keep
-    });
-    meshes.retain(|key, mesh| {
-        if over == 0 || mesh_needed(key) {
-            return true;
+        images.remove(&key);
+        over = over.saturating_sub(bytes);
+    }
+    let mut unused: Vec<_> = meshes
+        .iter()
+        .filter(|(key, _)| !mesh_needed(key))
+        .map(|(key, mesh)| (mesh_use(mesh), key.clone()))
+        .collect();
+    unused.sort_by_key(|((_, used), _)| *used);
+    for ((bytes, _), key) in unused {
+        if over == 0 {
+            return;
         }
-        over = over.saturating_sub(mesh_bytes(mesh));
+        meshes.remove(&key);
+        over = over.saturating_sub(bytes);
         // The mesh's bindings hold its images, so they go together.
         for image in key.images() {
             if let Some(count) = users.get_mut(&image) {
                 *count -= 1;
                 if *count == 0 && !image_needed(&image) {
                     if let Some(image) = images.remove(&image) {
-                        over = over.saturating_sub(image_bytes(&image));
+                        over = over.saturating_sub(image_use(&image).0);
                     }
                 }
             }
         }
-        false
-    });
+    }
 }
 
 /// Uses the smaller levels a loading thread has made. This is the frame thread.
@@ -255,8 +271,12 @@ fn upload_image(
 impl LotObjectGpu {
     pub(super) fn resident_static_image(&self, frame: TextureFrame) -> Option<u64> {
         (frame.key.type_id != oh_formats::types::ANIM)
-            .then(|| self.images.get(&frame).map(|(_, bytes)| *bytes))
+            .then(|| self.images.get(&frame).map(|(_, (bytes, _))| *bytes))
             .flatten()
+    }
+
+    pub(in crate::lot_data) fn set_budget(&mut self, bytes: u64) {
+        self.budget = bytes;
     }
 
     /// Reserves instance space inside the given total GPU payload budget.
@@ -277,6 +297,7 @@ impl LotObjectGpu {
             meshes: BTreeMap::new(),
             skinning: None,
             images: BTreeMap::new(),
+            draws: 0,
             reflection_probe: None,
             mirror_mode: MirrorMode::Sharp,
             scene_probe_bytes: 0,
@@ -455,6 +476,17 @@ impl LotObjectGpu {
                 .any(|image| image.index & super::media::LIVE_BIT != 0)
                 || shared.meshes.contains_key(key)
         });
+        self.draws += 1;
+        for key in shared.meshes.keys() {
+            if let Some((_, (_, used), _)) = self.meshes.get_mut(key) {
+                *used = self.draws;
+            }
+        }
+        for key in shared.images.keys() {
+            if let Some((_, (_, used))) = self.images.get_mut(key) {
+                *used = self.draws;
+            }
+        }
         let over = self
             .resident_bytes()
             .saturating_add(new_mesh_bytes)
@@ -463,8 +495,8 @@ impl LotObjectGpu {
             .saturating_sub(self.budget);
         make_room(
             over,
-            (&mut self.meshes, |(_, bytes, _)| *bytes),
-            (&mut self.images, |(_, bytes)| *bytes),
+            (&mut self.meshes, |(_, size, _)| *size),
+            (&mut self.images, |(_, size)| *size),
             |key| shared.meshes.contains_key(key),
             |key| shared.images.contains_key(key),
         );
@@ -478,7 +510,7 @@ impl LotObjectGpu {
                 })?;
                 main.stats.texture_uploads += 1;
                 let image = upload_image((device, queue), renderer, (data, levels));
-                entry.insert((image, bytes));
+                entry.insert((image, (bytes, self.draws)));
             }
         }
         for (key, (lod, clock)) in shared.meshes {
@@ -607,7 +639,7 @@ impl LotObjectGpu {
                 )?;
             }
             let bytes = mesh_bytes(lod, &key);
-            self.meshes.insert(key, (mesh, bytes, skin));
+            self.meshes.insert(key, (mesh, (bytes, self.draws), skin));
             main.stats.mesh_uploads += 1;
         }
         Ok((
@@ -655,8 +687,16 @@ impl LotObjectGpu {
 
     fn resident_bytes(&self) -> u64 {
         self.fixed_bytes()
-            + self.meshes.values().map(|(_, bytes, _)| bytes).sum::<u64>()
-            + self.images.values().map(|(_, bytes)| bytes).sum::<u64>()
+            + self
+                .meshes
+                .values()
+                .map(|(_, (bytes, _), _)| bytes)
+                .sum::<u64>()
+            + self
+                .images
+                .values()
+                .map(|(_, (bytes, _))| bytes)
+                .sum::<u64>()
     }
 
     fn fixed_bytes(&self) -> u64 {
@@ -729,17 +769,17 @@ mod tests {
             fullbright_placement: None,
         };
         // Image 1 belongs to no mesh, image 3 to two of them.
-        let left = |over, needed: u64| {
+        let left = |over, needed: u64, used: [u64; 3]| {
             let mut meshes = BTreeMap::from([
-                (mesh(1, &[2, 3]), 10),
-                (mesh(2, &[3]), 10),
-                (mesh(3, &[4, 4]), 10),
+                (mesh(1, &[2, 3]), (10, used[0])),
+                (mesh(2, &[3]), (10, used[1])),
+                (mesh(3, &[4, 4]), (10, used[2])),
             ]);
-            let mut images = BTreeMap::from([1, 2, 3, 4].map(|id| (image(id), 100)));
+            let mut images = BTreeMap::from([1, 2, 3, 4].map(|id| (image(id), (100, 0))));
             make_room(
                 over,
-                (&mut meshes, |bytes| *bytes),
-                (&mut images, |bytes| *bytes),
+                (&mut meshes, |size| *size),
+                (&mut images, |size| *size),
                 |key| key.mesh == tgi(needed),
                 |key| {
                     mesh(needed, &[needed + 1])
@@ -751,11 +791,14 @@ mod tests {
             let images: Vec<_> = images.keys().map(|key| key.key.instance).collect();
             (meshes, images)
         };
-        assert_eq!(left(0, 3), (vec![1, 2, 3], vec![1, 2, 3, 4]));
-        assert_eq!(left(100, 3), (vec![1, 2, 3], vec![2, 3, 4]));
-        assert_eq!(left(101, 3), (vec![2, 3], vec![3, 4]));
-        assert_eq!(left(220, 3), (vec![3], vec![4]));
-        assert_eq!(left(u64::MAX, 2), (vec![2], vec![3]));
+        assert_eq!(left(0, 3, [0; 3]), (vec![1, 2, 3], vec![1, 2, 3, 4]));
+        assert_eq!(left(100, 3, [0; 3]), (vec![1, 2, 3], vec![2, 3, 4]));
+        assert_eq!(left(101, 3, [0; 3]), (vec![2, 3], vec![3, 4]));
+        assert_eq!(left(220, 3, [0; 3]), (vec![3], vec![4]));
+        assert_eq!(left(u64::MAX, 2, [0; 3]), (vec![2], vec![3]));
+        // What the last draw used stays while something older can go.
+        assert_eq!(left(101, 3, [2, 1, 2]), (vec![1, 3], vec![2, 3, 4]));
+        assert_eq!(left(120, 1, [2, 2, 1]), (vec![1, 2], vec![2, 3]));
     }
 
     #[test]

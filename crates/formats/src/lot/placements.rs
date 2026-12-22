@@ -5,12 +5,17 @@ use oh_dbpf::Tgi;
 use super::{finite_float, read_inline_preset, table, CompositorPreset, Error, KeyTable, Reader};
 use crate::{
     character_materials::{parse_recipe, read_step, EmbeddedRecipe, Recipe, Step},
+    save_native::{self, NativePayloads},
     speedtree, types,
 };
 
-mod animation;
+/// Saved state of the Animation component.
+pub mod animation;
 pub use animation::AnimationSample;
+use animation::AnimationState;
 
+/// Component tag of the saved [`AnimationState`].
+pub const ANIMATION_COMPONENT: u32 = 0xee17_c6ad;
 const SCRIPT_COMPONENT: u32 = 0x2317_7498;
 const LOCATION_COMPONENT: u32 = 0x4619_22c8;
 const FOOTPRINT_COMPONENT: u32 = 0xc807_312a;
@@ -33,6 +38,27 @@ pub struct Placements<'a> {
     pub records: &'a [u8],
     /// Raw model component metadata following its version word.
     pub model_metadata: &'a [u8],
+    /// Zero-based OBJS record of the managed object group. The lots of an
+    /// installed world have none until their first load creates it.
+    pub group_record: Option<u32>,
+    /// The container's own `NOBJ` table, empty if it uses the table of the world.
+    pub native_table: &'a [u8],
+}
+
+impl<'a> Placements<'a> {
+    /// Whether the trailer holds more than the header of an empty table.
+    pub fn has_own_natives(&self) -> bool {
+        self.native_table.len() > MIN_TRAILER_BYTES
+    }
+
+    /// Native objects of this container alone, indexed by its components and
+    /// scripts. `None` if they use the table of the saved world instead.
+    pub fn native_payloads(&self) -> Result<Option<NativePayloads<'a>>, save_native::Error> {
+        if self.native_table.is_empty() {
+            return Ok(None);
+        }
+        save_native::parse_table(self.native_table).map(Some)
+    }
 }
 
 /// Common object fields that precede all serialized component data.
@@ -141,15 +167,15 @@ pub struct Placement<'a> {
     pub transform: Option<PlacementTransform>,
     /// Saved Location component, when present.
     pub location: Option<PlacementLocation>,
-    /// The stored elevation offset in both supported Location versions.
+    /// The elevation offset of the Location component.
     pub location_elevation: Option<f32>,
-    /// Lot-local yaw in radians, saved only by Location version four.
+    /// Lot-local yaw in radians. Location version 3 does not store it.
     pub location_angle: Option<f32>,
     /// Physics component's persisted line-of-sight visibility; version zero defaults to true.
     pub physics_visible_for_los: Option<bool>,
     /// First word of the Steering payload. Kind 1 participates in slot avoidance.
     pub steering_kind: Option<u32>,
-    /// Age and species flags the version 6 Steering payload stores; older
+    /// Age and species flags of the Steering payload from version 4; older
     /// payloads have none and the component derives them from its rig.
     pub steering_flags: Option<u32>,
     /// Saved dimmer from the version 2 Lighting component.
@@ -183,13 +209,15 @@ pub struct Placement<'a> {
     pub animation_tracks: Vec<u32>,
     /// Active clips in track and transition order, excluding the pending queue.
     pub animation_samples: Vec<AnimationSample>,
+    /// Names of the saved controllers that were moving the object.
+    pub animation_moving: Vec<&'static str>,
     /// NOBJ indices of the drivers listed by the SACS component.
     pub sacs_drivers: Vec<i32>,
     /// Key ordinals of the current and delayed outfits in the Sim component.
     pub sim_outfit_refs: Option<[u16; 2]>,
-    /// Geometry-state hash and packed ARGB from the version 8 VisualState component.
+    /// Geometry-state hash and packed ARGB of the VisualState component.
     pub visual_state: Option<(u32, u32)>,
-    /// The leading flag word of the version 8 VisualState component. Bit 0
+    /// The leading flag word of the VisualState component. Bit 0
     /// admits the object's shapes to native spatial queries.
     pub visual_state_flags: Option<u16>,
     /// Version-six script metadata if this placement has a verified managed link.
@@ -426,6 +454,7 @@ impl<'a> Placements<'a> {
             let mut animation_controller_count = 0;
             let mut animation_tracks = Vec::new();
             let mut animation_samples = Vec::new();
+            let mut animation_moving = Vec::new();
             let mut sacs_drivers = Vec::new();
             let mut sim_outfit_refs = None;
             let mut visual_state = None;
@@ -450,7 +479,7 @@ impl<'a> Placements<'a> {
                             slots_ref = Some(u16::from_le_bytes(value));
                         })
                         .map_err(Error::from),
-                    (0x2954_e734, 14 | 16) => {
+                    (0x2954_e734, 13 | 14 | 16) => {
                         read_model(&mut reader, version, keys, &mut texture_recipes).map(|model| {
                             model_preset = model.preset;
                             model_material = Some(model.material);
@@ -459,24 +488,28 @@ impl<'a> Placements<'a> {
                             model_bounds = Some(model.bounds);
                         })
                     }
-                    (0x50b3_d17c, 8) => reader
+                    (0x50b3_d17c, 7 | 8) => reader
                         .array::<10>()
                         .map(|body| {
-                            visual_state_flags = Some(u16::from_le_bytes([body[0], body[1]]));
+                            // Version 7 predates this flag, and its reader sets it.
+                            let implied = if version == 7 { 0x800 } else { 0 };
+                            visual_state_flags =
+                                Some(u16::from_le_bytes([body[0], body[1]]) | implied);
                             visual_state = Some((
                                 u32::from_le_bytes(body[2..6].try_into().unwrap()),
                                 u32::from_le_bytes(body[6..10].try_into().unwrap()),
                             ));
                         })
                         .map_err(Error::from),
-                    (0xee17_c6ad, 7) => animation::read_component(&mut reader).map(|component| {
-                        animation_ref = Some(component.rig);
-                        animation_controller_count = component.tracks.len();
-                        animation_samples = component.samples;
-                        animation_tracks = component
-                            .tracks
-                            .into_iter()
-                            .filter_map(|(priority, present)| present.then_some(priority))
+                    (ANIMATION_COMPONENT, 7) => AnimationState::read(&mut reader).map(|state| {
+                        animation_ref = Some(state.rig);
+                        animation_samples = state.samples();
+                        animation_moving = state.moving();
+                        let tracks = state.tracks.unwrap_or_default();
+                        animation_controller_count = tracks.len();
+                        animation_tracks = tracks
+                            .iter()
+                            .filter_map(|track| track.root.as_ref().map(|_| track.priority))
                             .collect();
                     }),
                     (SIM_COMPONENT, _) => reader
@@ -496,7 +529,7 @@ impl<'a> Placements<'a> {
                         physics_visible_for_los = Some(true);
                         Ok(())
                     }
-                    (STEERING_COMPONENT, 1 | 2 | 6) => {
+                    (STEERING_COMPONENT, 1..=6) => {
                         read_steering(&mut reader, version).map(|(kind, flags)| {
                             steering_kind = Some(kind);
                             steering_flags = flags;
@@ -526,7 +559,7 @@ impl<'a> Placements<'a> {
                             lighting_color = Some([channel(6), channel(10), channel(14)]);
                         })
                         .map_err(Error::from),
-                    (LOCATION_COMPONENT, 3 | 4) => {
+                    (LOCATION_COMPONENT, 2..=4) => {
                         read_location(&mut reader, version).map(|(value, elevation, angle)| {
                             location = Some(value);
                             location_angle = angle;
@@ -543,6 +576,8 @@ impl<'a> Placements<'a> {
                 };
                 decoded.map_err(|source| Error::Component {
                     record,
+                    object: prefix.id,
+                    offset: self.records.len() - reader.remaining().len(),
                     hash: *hash,
                     version,
                     source: Box::new(source),
@@ -576,6 +611,7 @@ impl<'a> Placements<'a> {
                     animation_controller_count,
                     animation_tracks,
                     animation_samples,
+                    animation_moving,
                     sacs_drivers,
                     sim_outfit_refs,
                     visual_state,
@@ -595,7 +631,8 @@ impl<'a> Placements<'a> {
     }
 }
 
-const TRAILER_BYTES: usize = 28;
+/// Header of an empty `NOBJ` table, the smallest trailer.
+const MIN_TRAILER_BYTES: usize = 28;
 
 /// Separates a placement container's record region from the component version table.
 pub fn parse_placements(bytes: &[u8]) -> Result<Placements<'_>, Error> {
@@ -618,13 +655,12 @@ pub fn parse_placements(bytes: &[u8]) -> Result<Placements<'_>, Error> {
     let heading = coordinate()?;
     let trailer_offset = reader.count()?;
     let trailer_bytes = reader.count()?;
-    let region_word = reader.word()?;
+    let group_record = reader.word()?;
     // Saved worlds end with the component table and leave both trailer fields zero.
     let no_trailer = trailer_offset == 0 && trailer_bytes == 0;
     if !no_trailer
-        && (trailer_bytes != TRAILER_BYTES
-            || trailer_offset.checked_add(trailer_bytes) != Some(bytes.len())
-            || region_word != u32::MAX)
+        && (trailer_bytes < MIN_TRAILER_BYTES
+            || trailer_offset.checked_add(trailer_bytes) != Some(bytes.len()))
     {
         return Err(Error::Invalid("lot object region descriptor"));
     }
@@ -640,7 +676,8 @@ pub fn parse_placements(bytes: &[u8]) -> Result<Placements<'_>, Error> {
         .checked_sub(trailer_bytes)
         .ok_or(Error::Invalid("lot object trailer length"))?;
     let mut entries = Reader::new(reader.take(component_bytes)?, "lot object component table");
-    if !no_trailer && !reader.remaining().starts_with(b"NOBJ") {
+    let native_table = reader.remaining();
+    if !no_trailer && !native_table.starts_with(b"NOBJ") {
         return Err(Error::Invalid("lot object trailer tag"));
     }
     let mut component_versions = BTreeMap::new();
@@ -651,7 +688,7 @@ pub fn parse_placements(bytes: &[u8]) -> Result<Placements<'_>, Error> {
         let mut row = Reader::new(entries.take(bytes)?, "lot object component metadata");
         row.skip(2)?;
         let version = u16::from_le_bytes(row.array()?);
-        if matches!((hash, version), (0x2954_e734, 14 | 16)) {
+        if matches!((hash, version), (0x2954_e734, 13 | 14 | 16)) {
             model_metadata = row.remaining();
         }
         if component_versions.insert(hash, version).is_some() {
@@ -665,6 +702,8 @@ pub fn parse_placements(bytes: &[u8]) -> Result<Placements<'_>, Error> {
         component_versions,
         records,
         model_metadata,
+        group_record: (group_record != u32::MAX).then_some(group_record),
+        native_table,
     })
 }
 
@@ -822,7 +861,8 @@ fn read_location(
         level: i32::from_le_bytes(reader.array()?),
     };
     let elevation = f32::from_le_bytes(reader.array()?);
-    let angle = if version == 4 {
+    // Only version 3 lacks the angle.
+    let angle = if version != 3 {
         Some(f32::from_le_bytes(reader.array()?))
     } else {
         None
@@ -851,20 +891,25 @@ fn read_sacs(reader: &mut Reader<'_>) -> Result<Vec<i32>, Error> {
         .collect()
 }
 
-/// Returns the Steering kind and, from version 6, the saved age and species flags.
+/// Returns the Steering kind and, from version 4, the saved age and species flags.
 fn read_steering(reader: &mut Reader<'_>, version: u16) -> Result<(u32, Option<u32>), Error> {
     let kind = u32::from_le_bytes(reader.array()?);
-    let flags = if version == 6 {
+    if version >= 5 {
         reader.skip(4)?;
-        Some(u32::from_le_bytes(reader.array()?))
+    }
+    let flags = if version >= 4 {
+        Some(reader.word()?)
     } else {
         None
     };
     if version >= 2 && reader.array::<1>()?[0] != 0 {
         reader.skip(28)?;
     }
-    if version == 6 {
-        reader.skip(12)?;
+    if version >= 3 {
+        reader.skip(4)?;
+    }
+    if version >= 6 {
+        reader.skip(8)?;
     }
     Ok((kind, flags))
 }
@@ -941,7 +986,11 @@ fn read_model<'a>(
     for coordinate in corners.as_flattened_mut() {
         *coordinate = f32::from_le_bytes(reader.array()?);
     }
-    reader.skip(if version == 14 { 3 } else { 4 })?;
+    reader.skip(match version {
+        13 => 2,
+        14 => 3,
+        _ => 4,
+    })?;
     Ok(PlacementModel {
         preset: model_preset,
         material,
@@ -997,16 +1046,14 @@ mod tests {
             keys: BTreeMap::new(),
             tail: &[],
         };
-        for version in [14, 16] {
+        for version in [13, 14, 16] {
             let mut records = record(41, &[component]);
             records.extend([0; 16]);
             records.extend(0x1234_5678_u32.to_le_bytes());
             records.push(0xa4);
             records.extend(bounds.into_iter().flatten().flat_map(f32::to_le_bytes));
-            records.extend([1, 0, 1]);
-            if version == 16 {
-                records.push(1);
-            }
+            records.extend([1, 0]);
+            records.extend(vec![1; usize::from(version - 13).min(2)]);
             records.extend(record(42, &[]));
             records.extend([0; 4]);
             let data = without_trailer(&records, 2, &[(component, version)]);
@@ -1101,14 +1148,14 @@ mod tests {
 
     #[test]
     fn reads_location_versions_without_consuming_the_next_record() {
-        for version in [3, 4] {
+        for version in [2, 3, 4] {
             let mut first = record(42, &[LOCATION_COMPONENT]);
             first.extend(32_u32.to_le_bytes());
             first.extend(12.5_f32.to_le_bytes());
             first.extend((-6.25_f32).to_le_bytes());
             first.extend((-2_i32).to_le_bytes());
             first.extend(1.25_f32.to_le_bytes());
-            if version == 4 {
+            if version != 3 {
                 first.extend(0.001_f32.to_le_bytes());
             }
             let second = record(43, &[]);
@@ -1124,7 +1171,7 @@ mod tests {
                 .read_records(&keys, |row| found.push(row))
                 .unwrap();
             let location = found[0].location.unwrap();
-            assert_eq!(found[0].location_angle, (version == 4).then_some(0.001));
+            assert_eq!(found[0].location_angle, (version != 3).then_some(0.001));
             assert_eq!(found[1].location_angle, None);
             assert_eq!(found[0].location_elevation, Some(1.25));
             assert_eq!(found[1].location_elevation, None);
@@ -1136,6 +1183,31 @@ mod tests {
             assert_eq!(found[1].prefix.id, 43);
             assert_eq!(found[1].record_bytes, second);
             assert!(found[1].location.is_none());
+        }
+    }
+
+    #[test]
+    fn older_visual_state_has_the_same_body_and_implies_one_flag() {
+        let component = 0x50b3_d17c;
+        let keys = KeyTable {
+            keys: BTreeMap::new(),
+            tail: &[],
+        };
+        for (version, flags) in [(7, 0x801), (8, 1)] {
+            let mut records = record(42, &[component]);
+            records.extend([1, 0]);
+            records.extend(7_u32.to_le_bytes());
+            records.extend(9_u32.to_le_bytes());
+            records.extend([0; 4]);
+            let data = without_trailer(&records, 1, &[(component, version)]);
+            let mut found = Vec::new();
+            parse_placements(&data)
+                .unwrap()
+                .read_records(&keys, |row| {
+                    found.push((row.visual_state, row.visual_state_flags))
+                })
+                .unwrap();
+            assert_eq!(found, [(Some((7, 9)), Some(flags))]);
         }
     }
 
@@ -1211,10 +1283,18 @@ mod tests {
             keys: BTreeMap::new(),
             tail: &[],
         };
-        assert!(matches!(
-            parsed.read_records(&keys, |_| panic!("visited an unsupported record")),
-            Err(Error::Component { record: 0, hash, version: 7, .. }) if hash == animator
-        ));
+        let error = parsed
+            .read_records(&keys, |_| panic!("visited an unsupported record"))
+            .unwrap_err();
+        // The object, the type and the place are what a report needs.
+        let stop = record(42, &[animator]).len() + 3 + 5 * 4;
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "lot object #0 000000000000002A, component EE17C6AD v7, \
+                 byte {stop} of the records: unknown animation controller 1234ABCD"
+            )
+        );
     }
 
     #[test]
@@ -1243,18 +1323,32 @@ mod tests {
 
     #[test]
     fn reads_saved_steering_with_or_without_a_pose() {
-        for (version, flag, length) in [(1, 0, 4), (2, 0, 5), (2, 1, 33), (6, 0, 25), (6, 1, 53)] {
+        // Version 3 appends a number, 4 the flags and 5 a word before them.
+        for (version, pose_at, flag, length) in [
+            (1, None, 0, 4),
+            (2, Some(4), 0, 5),
+            (2, Some(4), 1, 33),
+            (3, Some(4), 0, 9),
+            (3, Some(4), 1, 37),
+            (4, Some(8), 0, 13),
+            (4, Some(8), 1, 41),
+            (5, Some(12), 0, 17),
+            (5, Some(12), 1, 45),
+            (6, Some(12), 0, 25),
+            (6, Some(12), 1, 53),
+        ] {
             let mut data = vec![0; length + 1];
             data[..4].copy_from_slice(&3u32.to_le_bytes());
-            if version >= 2 {
-                data[if version == 6 { 12 } else { 4 }] = flag;
+            if let Some(at) = pose_at {
+                data[at] = flag;
             }
-            if version == 6 {
-                data[8..12].copy_from_slice(&0x420u32.to_le_bytes());
+            if version >= 4 {
+                let at = pose_at.unwrap();
+                data[at - 4..at].copy_from_slice(&0x420u32.to_le_bytes());
             }
             data[length] = 0xa7;
             let mut reader = Reader::new(&data, "saved steering");
-            let flags = (version == 6).then_some(0x420);
+            let flags = (version >= 4).then_some(0x420);
             assert_eq!(read_steering(&mut reader, version).unwrap(), (3, flags));
             assert_eq!(reader.remaining(), [0xa7]);
             let mut truncated = Reader::new(&data[..length - 1], "saved steering");
@@ -1367,6 +1461,8 @@ mod tests {
             component_versions: BTreeMap::new(),
             records: &[],
             model_metadata: &metadata,
+            group_record: None,
+            native_table: &[],
         };
         let rules = placements.parse_texture_rules(&keys).unwrap();
         let first = inline(&[2, 1]);
@@ -1402,6 +1498,7 @@ mod tests {
             animation_controller_count: 0,
             animation_tracks: Vec::new(),
             animation_samples: Vec::new(),
+            animation_moving: Vec::new(),
             sacs_drivers: Vec::new(),
             sim_outfit_refs: None,
             visual_state: None,
@@ -1526,6 +1623,8 @@ mod tests {
             component_versions: BTreeMap::from([(model_component, 16)]),
             records: &records,
             model_metadata: &[],
+            group_record: None,
+            native_table: &[],
         };
         placements
             .read_records(&keys, |placement| {
@@ -1612,6 +1711,8 @@ mod tests {
             component_versions: BTreeMap::from([(transform, 3), (trees, 0)]),
             records: &records,
             model_metadata: &[],
+            group_record: None,
+            native_table: &[],
         };
         let mut visited = 0;
         placements

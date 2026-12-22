@@ -58,6 +58,7 @@ pub(super) struct Surface {
     set_display: super::SetDisplayModeV1,
     viewport: Arc<Mutex<Viewport>>,
     redraw_queued: Arc<AtomicBool>,
+    pub(super) doors: super::doors::Doors,
 }
 
 impl Surface {
@@ -67,6 +68,7 @@ impl Surface {
             set_display,
             viewport: Arc::default(),
             redraw_queued: Arc::default(),
+            doors: Default::default(),
         }
     }
 
@@ -3187,6 +3189,7 @@ pub(super) mod tests {
         ));
         renderer.last_view = Some(LastView {
             lot: 7,
+            door_rule: 0,
             camera: None,
             focus: None,
             // The wall mode cached from the live frame, not read from the DLL.

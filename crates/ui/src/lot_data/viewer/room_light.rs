@@ -5,14 +5,23 @@
 
 use std::ops::{Deref, DerefMut};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};
 use oh_world::lot_lighting_job::LotLightingJob;
 
+/// The pause after a thread that did not start: every attempt copies the light.
+const RETRY: Duration = Duration::from_secs(1);
+
+type Solve = Box<dyn FnOnce() + Send>;
+
 pub(super) struct RoomLight {
     /// The light on screen, with the changes that are still to be solved.
     shown: LotLightingJob,
-    solving: Option<Receiver<LotLightingJob>>,
+    solving: Option<(Receiver<LotLightingJob>, JoinHandle<()>)>,
+    /// When the last thread did not start, which is told once.
+    refused: Option<Instant>,
 }
 
 impl Deref for RoomLight {
@@ -33,16 +42,36 @@ impl RoomLight {
         Self {
             shown,
             solving: None,
+            refused: None,
         }
     }
 
     /// Takes a finished light and starts on the changes since. The light of
     /// the lot on screen keeps the normal priority.
     pub(super) fn advance(&mut self, watched: bool) -> Result<()> {
-        if let Some(solving) = &self.solving {
+        self.advance_with(watched, |solve| {
+            std::thread::Builder::new()
+                .name("room-light".to_owned())
+                .spawn(solve)
+        })
+    }
+
+    fn advance_with(
+        &mut self,
+        watched: bool,
+        start: impl FnOnce(Solve) -> std::io::Result<JoinHandle<()>>,
+    ) -> Result<()> {
+        if let Some((solving, thread)) = &self.solving {
             match solving.try_recv() {
                 Ok(solved) => self.shown.adopt(solved),
-                Err(TryRecvError::Empty) => return Ok(()),
+                Err(TryRecvError::Empty) => {
+                    // The lot may have come on screen since the start. The
+                    // thread lowers itself only once it runs, so repeat this.
+                    if watched {
+                        oh_assets::background::raise(thread);
+                    }
+                    return Ok(());
+                }
                 Err(TryRecvError::Disconnected) => bail!("the solver of the room light died"),
             }
             self.solving = None;
@@ -50,20 +79,33 @@ impl RoomLight {
         if self.shown.settled() {
             return Ok(());
         }
+        if self.refused.is_some_and(|at| at.elapsed() < RETRY) {
+            return Ok(());
+        }
         let mut job = self.shown.clone();
         let (sender, solving) = mpsc::channel();
-        std::thread::Builder::new()
-            .name("room-light".to_owned())
-            .spawn(move || {
-                if watched {
-                    job.settle();
-                } else {
-                    oh_assets::background::share(false, || job.settle());
+        let started = start(Box::new(move || {
+            if watched {
+                job.settle();
+            } else {
+                oh_assets::background::share(false, || job.settle());
+            }
+            // Nobody listens when the lot was closed.
+            let _ = sender.send(job);
+        }));
+        // The system may be short of threads for a moment: the light stays as
+        // it is, and a later frame tries again.
+        match started {
+            Ok(thread) => {
+                self.solving = Some((solving, thread));
+                self.refused = None;
+            }
+            Err(error) => {
+                if self.refused.replace(Instant::now()).is_none() {
+                    eprintln!("Room light waits for a thread: {error}");
                 }
-                // Nobody listens when the lot was closed.
-                let _ = sender.send(job);
-            })?;
-        self.solving = Some(solving);
+            }
+        }
         Ok(())
     }
 }
@@ -129,9 +171,31 @@ mod tests {
     }
 
     #[test]
+    fn a_thread_that_does_not_start_costs_no_light() {
+        let mut light = RoomLight::new(room());
+        shown(&mut light);
+        let old = light.room_ambient(0, 3);
+        light.set_dark_lot(true);
+        let mut tries = 0;
+        for _ in 0..5 {
+            light
+                .advance_with(true, |_| {
+                    tries += 1;
+                    Err(std::io::ErrorKind::WouldBlock.into())
+                })
+                .unwrap();
+            assert_eq!(light.room_ambient(0, 3), old);
+            assert!(!light.settled());
+        }
+        assert_eq!(tries, 1, "every attempt copies the light");
+        light.refused = Instant::now().checked_sub(RETRY);
+        assert_ne!(shown(&mut light).last().unwrap().1, old);
+    }
+
+    #[test]
     fn a_solver_that_died_is_an_error_and_not_a_wait_without_an_end() {
         let mut light = RoomLight::new(room());
-        light.solving = Some(mpsc::channel().1);
+        light.solving = Some((mpsc::channel().1, std::thread::spawn(|| ())));
         assert!(light.advance(true).is_err());
     }
 }

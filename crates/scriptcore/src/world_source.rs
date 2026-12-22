@@ -1,0 +1,225 @@
+//! What a new game reads from an installed `.world` package.
+//!
+//! The counterpart of [`crate::save_slot`] for a start without a save: the
+//! package itself is the only source, and there is no household.
+
+use std::borrow::Cow;
+use std::io::{self, Write};
+use std::path::Path;
+use std::sync::Arc;
+
+use anyhow::{bail, ensure, Context, Result};
+use oh_dbpf::{Package, Tgi};
+use oh_formats::{save_native, save_objects};
+
+use crate::save_slot::SAVE_OBJECTS_KEY;
+use crate::saved_world_objects::resource_substitutions;
+use crate::sky_time::{self, SkyTimes};
+use crate::world_load::metadata;
+use crate::world_name::{self, WorldIdentity};
+
+struct WorldSource {
+    file_name: String,
+    package: Package,
+    identity: WorldIdentity,
+    /// Localization key of the title. Not every installed world has one.
+    title: Option<Arc<[u16]>>,
+    sky_times: SkyTimes,
+    load_version: u16,
+}
+
+impl WorldSource {
+    /// `shared_sky` supplies the `SkyCommon.ini` of the installation for a
+    /// world without its own.
+    fn read(
+        path: &Path,
+        package: Package,
+        shared_sky: impl FnOnce() -> Result<Option<Vec<u8>>>,
+    ) -> Result<Self> {
+        let part = |name: Option<&std::ffi::OsStr>| name?.to_str().map(str::to_owned);
+        let file_name = part(path.file_name()).context("invalid world file name")?;
+        let stem = part(path.file_stem()).context("invalid world file name")?;
+        let load_version = resource_substitutions::world_load_version(&package)?;
+        ensure!(
+            resource_substitutions::uses_modern_group_reader(load_version),
+            "world description version {load_version} predates separate object managers"
+        );
+        // Each container brings its own table. One table for the whole world is
+        // the layout of a save.
+        ensure!(
+            unique(&package, save_native::NATIVE_PAYLOAD_KEY)?.is_none(),
+            "the world has the native object table of a save"
+        );
+        Ok(Self {
+            identity: world_name::for_world(&package, &stem)?,
+            title: metadata::package_name(&package)?,
+            sky_times: sky_time::for_world(&package, shared_sky)?,
+            file_name,
+            package,
+            load_version,
+        })
+    }
+
+    /// The graph of the global object group. The lots have none before their
+    /// first load.
+    fn objects(&self) -> Result<Cow<'_, [u8]>> {
+        unique(&self.package, SAVE_OBJECTS_KEY)?.context("missing world script object graph")
+    }
+}
+
+fn unique(package: &Package, key: Tgi) -> Result<Option<Cow<'_, [u8]>>> {
+    let mut entries = package.entries().iter().filter(|entry| entry.tgi == key);
+    let Some(entry) = entries.next() else {
+        return Ok(None);
+    };
+    ensure!(entries.next().is_none(), "duplicate world resource {key}");
+    Ok(Some(package.read(entry)?))
+}
+
+/// Reads the source of a new game. Placing its objects comes next and does not
+/// exist yet, so this always ends in an error that names the step.
+pub(crate) fn start(path: &Path, package: Package) -> Result<()> {
+    let world = WorldSource::read(path, package, sky_time::shared)?;
+    let objects = world.objects()?;
+    let graph = save_objects::parse(&objects).context("index world script objects")?;
+    let title = world.title.as_deref().map(String::from_utf16_lossy);
+    let _ = writeln!(
+        io::stdout().lock(),
+        "BOOT_STAGE\tRead the world of a new game from {} (name {:#010x}, type {}, title {}, sunrise {}, sunset {}, description version {}, {} script object records)",
+        world.file_name,
+        world.identity.name,
+        world.identity.world_type,
+        title.as_deref().unwrap_or("none"),
+        world.sky_times.sunrise,
+        world.sky_times.sunset,
+        world.load_version,
+        graph.record_count()
+    );
+    bail!("placing the objects of an installed world is not supported yet")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oh_dbpf::PackageWriter;
+
+    const HEADER: Tgi = Tgi {
+        type_id: 0x9062_4c1b,
+        group: 0,
+        instance: 1,
+    };
+    const SKY: Tgi = Tgi {
+        type_id: 0x1f88_6ead,
+        group: 0,
+        instance: 0x5e20_253a_f53e_517f,
+    };
+
+    fn world(resources: &[(Tgi, &[u8])]) -> Result<Package> {
+        let mut writer = PackageWriter::new();
+        for (key, bytes) in resources {
+            writer.add(*key, bytes, true)?;
+        }
+        Ok(Package::from_bytes(writer.finish()?)?)
+    }
+
+    fn no_sky() -> Result<Option<Vec<u8>>> {
+        Ok(None)
+    }
+
+    #[test]
+    fn a_new_game_uses_the_records_of_its_world() -> Result<()> {
+        let identity = Tgi {
+            type_id: 0x296a_6258,
+            group: 0,
+            instance: 1,
+        };
+        let title = Tgi {
+            type_id: 0xd9bd_0909,
+            ..identity
+        };
+        let package = world(&[
+            (HEADER, &[14, 0]),
+            (identity, &[1, 0, 7, 0, 0, 0, 3, 0, 0, 0]),
+            (title, &[2, 0, 0, 0, b'T', 0, b'k', 0]),
+            (SKY, b"[MiscSkyParams]\nSunriseTime=5\n"),
+            (SAVE_OBJECTS_KEY, b"graph"),
+        ])?;
+        let source = WorldSource::read(Path::new("worlds/Town.world"), package, || {
+            panic!("the world has its own sky")
+        })?;
+        assert_eq!(source.file_name, "Town.world");
+        assert_eq!((source.identity.name, source.identity.world_type), (7, 3));
+        assert_eq!(source.title.as_deref(), Some(&[84, 107][..]));
+        assert_eq!(source.sky_times.sunrise, 5.0);
+        assert_eq!(source.load_version, 14);
+        assert_eq!(source.objects()?.as_ref(), b"graph");
+        Ok(())
+    }
+
+    #[test]
+    fn a_world_without_records_uses_its_file_name_and_the_shared_sky() -> Result<()> {
+        let package = world(&[(HEADER, &[13, 0])])?;
+        let source = WorldSource::read(Path::new("Sunset Valley.world"), package, || {
+            Ok(Some(b"[MiscSkyParams]\nSunsetTime=19\n".to_vec()))
+        })?;
+        assert_eq!(
+            (source.identity.name, source.identity.world_type),
+            (0x0859_db3c, 0)
+        );
+        assert_eq!(source.title, None);
+        assert_eq!(source.sky_times.sunset, 19.0);
+        assert!(source.objects().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn names_what_a_new_game_cannot_read() -> Result<()> {
+        let sky = (SKY, &b"[MiscSkyParams]\n"[..]);
+        for (resources, expected) in [
+            (vec![sky], "missing base world load header"),
+            (
+                vec![(HEADER, &[6, 0][..]), sky],
+                "world description version 6 predates separate object managers",
+            ),
+            (
+                vec![
+                    (HEADER, &[14, 0][..]),
+                    sky,
+                    (save_native::NATIVE_PAYLOAD_KEY, b"NOBJ"),
+                ],
+                "the world has the native object table of a save",
+            ),
+            (vec![(HEADER, &[14, 0][..])], "no SkyCommon.ini"),
+        ] {
+            let error = WorldSource::read(Path::new("Town.world"), world(&resources)?, no_sky)
+                .err()
+                .context("expected a refusal")?;
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires OPENHOOD_GAME_DIR, and OPENHOOD_USER_DIR for store worlds"]
+    fn every_installed_world_is_a_source_of_a_new_game() -> Result<()> {
+        let root = std::env::var_os("OPENHOOD_GAME_DIR").context("set OPENHOOD_GAME_DIR")?;
+        let install = oh_vfs::GameInstall::discover_with_user_content(Path::new(&root), None)?;
+        let mut worlds = 0;
+        for path in install.sources().iter().map(|source| source.path()) {
+            if !path
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("world"))
+            {
+                continue;
+            }
+            let source = WorldSource::read(path, Package::open(path)?, || Ok(sky_time::loose()))
+                .with_context(|| path.display().to_string())?;
+            assert!(source.identity.name > 0, "{}", source.file_name);
+            save_objects::parse(&source.objects()?).with_context(|| path.display().to_string())?;
+            worlds += 1;
+        }
+        println!("{worlds} installed worlds");
+        assert!(worlds > 0);
+        Ok(())
+    }
+}

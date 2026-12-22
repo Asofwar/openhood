@@ -2,7 +2,7 @@
 //! script callback nor a pointer into its data is retained here.
 use anyhow::Result;
 use oh_render::preview::{CameraView, GammaCurve, PartLighting};
-use oh_world::lot_weather::{AreaFog, Snapshot};
+use oh_world::lot_weather::{AreaFog, Environment, Snapshot};
 
 use super::{interior_lightmaps::LightmapRooms, BuildingView, CharacterFrame, OpenLot, Structures};
 
@@ -15,6 +15,12 @@ pub(super) struct Weather {
     pub(super) state: Snapshot,
     overlays: overlays::Overlays,
     black_light: Option<[[f32; 4]; 2]>,
+}
+
+/// Whether the reflection has to be taken again. It is not for the light of
+/// the weather, which only filters the last one.
+fn shows_other_parts(old: &Environment, new: &Environment) -> bool {
+    old.show_interior != new.show_interior || old.show_exterior != new.show_exterior
 }
 
 impl Weather {
@@ -109,13 +115,10 @@ impl OpenLot {
             probe.objects.set_lot_visibility(inside, outside);
             probe.objects.set_exterior_lod(env.use_shell != 0);
             let old = self.weather.state.environment;
-            let changed = probe
+            probe
                 .target
                 .set_diffuse_filter([env.lighting.probe_saturation, env.lighting.probe_intensity]);
-            if changed
-                || old.show_interior != env.show_interior
-                || old.show_exterior != env.show_exterior
-            {
+            if shows_other_parts(&old, &env) {
                 probe.requested_at = None;
             }
         }
@@ -168,5 +171,21 @@ impl OpenLot {
                 light.sunlight,
                 [light.bloom_threshold, light.bloom_intensity],
             ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_fade_of_the_light_does_not_take_the_reflection_again() {
+        let old = Environment::default();
+        let mut new = old;
+        new.lighting.probe_saturation = 0.7;
+        new.lighting.probe_intensity = 0.2;
+        assert!(!shows_other_parts(&old, &new));
+        new.show_exterior = 0;
+        assert!(shows_other_parts(&old, &new));
     }
 }

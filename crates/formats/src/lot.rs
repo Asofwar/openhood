@@ -26,9 +26,9 @@ pub mod world_ground;
 pub mod world_mesh;
 pub mod world_roads;
 pub use placements::{
-    parse_placement_prefix, parse_placements, AnimationSample, ModelBounds, ParentSlot, Placement,
-    PlacementFootprint, PlacementLocation, PlacementPrefix, PlacementScript, PlacementTransform,
-    Placements, PlantGroup, PlantInstance, SACS_COMPONENT,
+    animation, parse_placement_prefix, parse_placements, AnimationSample, ModelBounds, ParentSlot,
+    Placement, PlacementFootprint, PlacementLocation, PlacementPrefix, PlacementScript,
+    PlacementTransform, Placements, PlantGroup, PlantInstance, ANIMATION_COMPONENT, SACS_COMPONENT,
 };
 pub use stairs::{
     parse_modular_stair_groups, parse_modular_stairs, ModularRailing, ModularStairGroup,
@@ -49,9 +49,15 @@ pub enum Error {
     Invalid(&'static str),
     #[error("truncated {0}")]
     Truncated(&'static str),
-    #[error("lot object #{record}, component {hash:08X} v{version}: {source}")]
+    /// The record has no length, so the reader cannot step over it.
+    #[error("unknown animation controller {0:08X}")]
+    UnknownController(u32),
+    /// `offset` is the byte of the record table where reading stopped.
+    #[error("lot object #{record} {object:016X}, component {hash:08X} v{version}, byte {offset} of the records: {source}")]
     Component {
         record: u32,
+        object: u64,
+        offset: usize,
         hash: u32,
         version: u16,
         source: Box<Error>,
@@ -766,17 +772,21 @@ pub struct KeyTable<'a> {
     pub tail: &'a [u8],
 }
 
-/// Reads a version-three lot key table without interpreting its trailing index lists.
+/// Reads a lot key table without interpreting its trailing index lists.
+/// Version 2 lacks the service byte before the records.
 pub fn parse_key_table(bytes: &[u8]) -> Result<KeyTable<'_>, Error> {
     let mut reader = Reader::new(bytes, "lot key table");
     let version = u16::from_le_bytes(reader.array()?);
-    if version != 3 {
-        return Err(Error::Version {
-            kind: "lot key table",
-            version: u32::from(version),
-        });
+    match version {
+        2 => {}
+        3 => reader.skip(1)?,
+        _ => {
+            return Err(Error::Version {
+                kind: "lot key table",
+                version: u32::from(version),
+            })
+        }
     }
-    reader.skip(1)?;
     let mut rows = table(&mut reader, 18, "lot key records")?;
     let mut keys = BTreeMap::new();
     while !rows.remaining().is_empty() {
@@ -794,6 +804,18 @@ pub fn parse_key_table(bytes: &[u8]) -> Result<KeyTable<'_>, Error> {
         keys,
         tail: reader.remaining(),
     })
+}
+
+/// Reads a key table whose bytes the caller edits. Edits rely on the offsets
+/// of version 3, so an older table is refused.
+pub fn parse_editable_key_table(bytes: &[u8]) -> Result<KeyTable<'_>, Error> {
+    if bytes.starts_with(&2u16.to_le_bytes()) {
+        return Err(Error::Version {
+            kind: "editable lot key table",
+            version: 2,
+        });
+    }
+    parse_key_table(bytes)
 }
 
 /// An ordered terrain texture reference and its stored coverage count.

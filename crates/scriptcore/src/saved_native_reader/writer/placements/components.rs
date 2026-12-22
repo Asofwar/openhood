@@ -140,7 +140,11 @@ fn location(reader: &Reader, obj: &NativeObjectState, version: u16, old: &[u8]) 
 /// [`new_steering`] with the flags the component has; a version that stores
 /// them is refused while they are not known.
 fn created_steering(id: u64, kind: u32, version: u16) -> Result<Vec<u8>> {
-    let flags = if version == 6 {
+    ensure!(
+        (1..=6).contains(&version),
+        "Steering version {version} cannot be saved"
+    );
+    let flags = if version >= 4 {
         crate::saved_native_reader::steering_source(id)
             .map_err(|refusal| anyhow::anyhow!("unresolved Steering flags: {}", refusal.reason()))?
     } else {
@@ -150,20 +154,33 @@ fn created_steering(id: u64, kind: u32, version: u16) -> Result<Vec<u8>> {
 }
 
 /// The Steering record of a component created during play: its kind, from
-/// version 6 its age and species flags after one word, no pose.
+/// version 5 one word, from version 4 its age and species flags, no pose.
 fn new_steering(kind: u32, flags: u32, version: u16) -> Vec<u8> {
     let mut bytes = kind.to_le_bytes().to_vec();
-    if version == 6 {
+    if version >= 5 {
         bytes.extend([0; 4]);
+    }
+    if version >= 4 {
         bytes.extend(flags.to_le_bytes());
     }
     if version >= 2 {
         bytes.push(0);
     }
-    if version == 6 {
-        bytes.extend([0; 12]);
+    if version >= 3 {
+        bytes.extend([0; 4]);
+    }
+    if version >= 6 {
+        bytes.extend([0; 8]);
     }
     bytes
+}
+
+/// Whether a stored record has the layout of `version`. The containers of one
+/// save differ in version, and an object can move between them.
+fn steering_fits(bytes: &[u8], version: u16) -> bool {
+    const POSE: usize = 28;
+    let bare = new_steering(0, 0, version).len();
+    bytes.len() == bare || (version >= 2 && bytes.len() == bare + POSE)
 }
 
 fn footprint(reader: &Reader, id: u64, keys: &mut Keys, old: &[u8]) -> Result<Option<Vec<u8>>> {
@@ -385,6 +402,7 @@ pub(super) fn encode(
         let version = *versions
             .get(kind)
             .context("unsupported placement manager")?;
+        crate::saved_world_objects::require_saved_component(*kind, version)?;
         match *kind {
             SCRIPT => {
                 let (name, update) = class.context("script has no class")?;
@@ -504,10 +522,7 @@ pub(super) fn encode(
                 *bytes = drivers(reader, writer, id, bytes)?;
             }
             STEERING => {
-                if bytes.is_empty()
-                    || (version == 1 && bytes.len() != 4)
-                    || (version == 6 && bytes.len() < 25)
-                {
+                if !steering_fits(bytes, version) {
                     *bytes = created_steering(id, obj.spatial.steering_kind, version)?;
                 }
             }
@@ -565,6 +580,89 @@ mod tests {
         );
         reader::forget_sim_flags(BOAT);
         assert_eq!(super::created_steering(BOAT, 1, 6).unwrap()[8..12], [0; 4]);
+    }
+
+    /// A record has no length, so a short one would shift the next object.
+    #[test]
+    fn a_created_steering_of_every_version_is_read_back_to_its_end() -> anyhow::Result<()> {
+        use oh_formats::{lot, types};
+        let _world = reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        const BOAT: u64 = 0xb0a8;
+        let rig = oh_dbpf::Tgi {
+            type_id: types::RIG,
+            group: 0,
+            instance: 8,
+        };
+        reader::set_steering_flags(BOAT, Some(rig), |_| Ok(0xe20));
+        for version in 1_u16..=6 {
+            let steering = super::created_steering(BOAT, 1, version)?;
+            let mut records = Vec::new();
+            for (id, kinds) in [(1_u64, &[super::STEERING][..]), (2, &[])] {
+                records.extend(id.to_le_bytes());
+                records.extend(10_u32.to_le_bytes());
+                records.extend((kinds.len() as u32).to_le_bytes());
+                records.extend(kinds.iter().flat_map(|kind| kind.to_le_bytes()));
+                records.extend([0; 6]);
+                if !kinds.is_empty() {
+                    records.extend(&steering);
+                }
+            }
+            records.extend([0; 4]);
+            let header = [
+                20,
+                1,
+                types::OBJK,
+                0,
+                1,
+                types::VPXY,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ];
+            let mut bytes: Vec<u8> = header.iter().flat_map(|v| v.to_le_bytes()).collect();
+            for word in [records.len() as u32, 2] {
+                bytes.extend(word.to_le_bytes());
+            }
+            bytes.extend(records);
+            for word in [super::STEERING, 4, u32::from(version) << 16] {
+                bytes.extend(word.to_le_bytes());
+            }
+            let keys = lot::KeyTable {
+                keys: Default::default(),
+                tail: &[],
+            };
+            let mut found = Vec::new();
+            lot::parse_placements(&bytes)?.read_records(&keys, |row| {
+                found.push((row.prefix.id, row.steering_kind, row.steering_flags));
+            })?;
+            let flags = (version >= 4).then_some(0xe20);
+            assert_eq!(
+                found,
+                [(1, Some(1), flags), (2, None, None)],
+                "version {version}"
+            );
+            // Kept as stored, with a pose too; another version is written anew.
+            for stored in 1..=6 {
+                let bare = super::new_steering(1, 0, stored);
+                assert_eq!(super::steering_fits(&bare, version), stored == version);
+                let posed = [bare, vec![0; 28]].concat();
+                assert_eq!(
+                    super::steering_fits(&posed, version),
+                    stored == version && version >= 2
+                );
+            }
+        }
+        reader::forget_sim_flags(BOAT);
+        let error = super::created_steering(BOAT, 1, 0).unwrap_err();
+        assert_eq!(error.to_string(), "Steering version 0 cannot be saved");
+        Ok(())
     }
 
     /// A placement stores the box the Model component holds now.
@@ -725,6 +823,128 @@ mod tests {
                 .unwrap();
             let end = model.len() - trailing;
             assert_eq!(model[end - 29..end], expected, "object {guid} {version}");
+        }
+        // Containers can list a version no record used before.
+        let object = reader
+            .world
+            .get(reader.world.handle_for_guid(NEW).unwrap())
+            .unwrap();
+        for (kind, version, expected) in [
+            (super::MODEL, 13, "Model version 13 cannot be saved"),
+            (super::LOCATION, 2, "Location version 2 cannot be saved"),
+        ] {
+            let mut keys = super::super::Keys::new(
+                &[],
+                lot::KeyTable {
+                    keys: Default::default(),
+                    tail: &[],
+                },
+            );
+            let row = super::SourceRow {
+                keys: keys.input.clone(),
+                parts: vec![(kind, vec![0; 47])],
+                script: None,
+                sequence: 0,
+            };
+            let versions = [(super::MODEL, 16), (kind, version)].into();
+            let error = super::encode(
+                reader,
+                &mut super::Writer::default(),
+                object,
+                Some(row),
+                &mut keys,
+                &versions,
+            )
+            .unwrap_err();
+            assert_eq!(error.to_string(), expected);
+        }
+        Ok(())
+    }
+
+    /// Saving carries a component over, whatever its controllers are. Only the
+    /// key of the rig follows the table of the lot.
+    #[test]
+    fn a_saved_animation_is_written_back_as_it_was() -> anyhow::Result<()> {
+        use oh_formats::lot::{self, animation::AnimationState};
+        use oh_world::native_objects::{NativeObjectState, NativeObjects, NativeSpatialComponents};
+        let _guard = reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mounted = reader::SavedNativeReader::mount(
+            NativeObjects::from_saved([])?,
+            [],
+            vec![],
+            1,
+            vec![],
+            Default::default(),
+            None,
+        )?;
+        let readers = reader::READERS.lock().unwrap();
+        let reader = readers.active.as_ref().unwrap();
+        let object = NativeObjectState {
+            guid: 1,
+            group: 1,
+            group_origin: [0.; 3],
+            group_heading: 0.,
+            destination_frame: None,
+            spatial: NativeSpatialComponents::default(),
+            lighting_dimmer: None,
+            sacs: false,
+            audio: false,
+            catalog: None,
+            preset: None,
+            visual: None,
+            slot_resource: None,
+            managed_record: None,
+            transform: None,
+            location: None,
+        };
+        let rig = oh_dbpf::Tgi {
+            type_id: oh_formats::types::RIG,
+            group: 0,
+            instance: 5,
+        };
+        // One track: a pet in mid-jump around turning wheels. The first word
+        // of the wheels is one the game never writes.
+        let mut saved = vec![3, 0, 1];
+        for word in [1, 1, 10_000, 1, 0x0ba1_85df, 1, 0] {
+            saved.extend(u32::to_le_bytes(word));
+        }
+        saved.push(0);
+        for word in [1, 1, 0x060c_aeef, 1, 0] {
+            saved.extend(u32::to_le_bytes(word));
+        }
+        saved.push(0);
+        for word in [9, 1, 7, 8, 9] {
+            saved.extend(u32::to_le_bytes(word));
+        }
+        AnimationState::parse(&saved)?;
+        for moved in [false, true] {
+            let ordinals: super::Ordinals = [(3, rig)].into();
+            let table = |keys| lot::KeyTable { keys, tail: &[] };
+            let mut keys = super::Keys::new(&[], table(ordinals.clone()));
+            let mut source = keys.input.clone();
+            if moved {
+                keys = super::Keys::new(&[], table(Default::default()));
+                source = std::sync::Arc::new(ordinals);
+            }
+            let parts = super::encode(
+                reader,
+                &mut super::Writer::default(),
+                &object,
+                Some(super::SourceRow {
+                    keys: source,
+                    parts: vec![(super::ANIMATION, saved.clone())],
+                    script: None,
+                    sequence: 0,
+                }),
+                &mut keys,
+                &[(super::ANIMATION, 7)].into(),
+            )?;
+            let mut expected = saved.clone();
+            expected[..2].copy_from_slice(&keys.index(Some(rig))?.to_le_bytes());
+            assert_eq!(expected == saved, !moved);
+            assert_eq!(parts, [(super::ANIMATION, expected)]);
         }
         Ok(())
     }
