@@ -328,6 +328,22 @@ fn adjacent_marks_share_one_border_and_refresh_with_the_active_height_grid() -> 
     Ok(())
 }
 
+/// The scene also draws lots while no world is mounted. A mounted world whose
+/// resources cannot be read stays a refusal.
+#[test]
+fn burns_are_empty_without_a_world_and_refused_without_its_resources() -> Result<()> {
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    assert!(burns::frame(ID)?.is_empty());
+    let reader = mount()?;
+    let error = burns::frame(ID).unwrap_err();
+    assert_eq!(error.to_string(), "missing lot resources");
+    drop(reader);
+    assert!(burns::frame(ID)?.is_empty());
+    Ok(())
+}
+
 /// The scripts also name the world lot. Only ordinary lots have leaves.
 #[test]
 fn leaves_of_the_world_lot_are_ignored_without_a_refusal() -> Result<()> {

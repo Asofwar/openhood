@@ -18,6 +18,8 @@ pub(crate) mod group;
 mod neighbours;
 mod overlap;
 pub(crate) mod pair;
+#[cfg(all(native_stubs, test))]
+pub(crate) mod saved_switches;
 pub(crate) mod social;
 pub(crate) use neighbours::overlapping_objects;
 #[cfg(native_stubs)]
@@ -127,6 +129,17 @@ pub(super) fn registered(
             None
         }
     }
+}
+
+/// Hiding flags took the footprint out of the routing world.
+pub(super) fn is_hidden(reader: &super::Reader, guid: u64) -> bool {
+    let shown = match reader.footprints.get(&guid) {
+        Some(ObjectFootprint::Saved(state)) => state.registered,
+        Some(ObjectFootprint::Loaded(state)) => state.registered,
+        Some(ObjectFootprint::Created(_, active)) => *active,
+        None | Some(ObjectFootprint::Unavailable) => true,
+    };
+    !shown
 }
 
 /// Whether the object hangs, at any depth, on a Sim or on an object with
@@ -327,6 +340,7 @@ pub(super) fn first_shapes(
             level_offset,
             selector,
             options: options | u8::from(marked) << 3,
+            owner_kind: crate::route_search::planner::world_blockers::ShapeOwner::Object,
         }
     };
     Ok(levels.into_iter().map(shape).collect())
@@ -799,9 +813,7 @@ pub(crate) fn enable(guid: u64, name: u32, enable: bool) -> i32 {
                     let Some(lanes) = lanes else {
                         return Ok(false);
                     };
-                    if lanes.named_areas(name).next().is_none() {
-                        return Err("no_lane");
-                    }
+                    // As for any object, a name without an area switches none.
                     Ok(lanes.enable(name, enable))
                 });
                 let changed = changed.map_err(|refused| cause = refused).ok()?;
@@ -923,8 +935,8 @@ mod tests {
     #[test]
     fn the_trace_names_the_object_the_area_and_the_cause() {
         assert_eq!(
-            enable_line(0x1F, Some(2295), 0xAB, true, Err("no_lane")),
-            "ROUTE_NOTE stage=footprint enable_refused=000000000000001F catalog=2295 area=000000AB enable=true cause=no_lane"
+            enable_line(0x1F, Some(2295), 0xAB, true, Err("no_slots")),
+            "ROUTE_NOTE stage=footprint enable_refused=000000000000001F catalog=2295 area=000000AB enable=true cause=no_slots"
         );
         assert_eq!(
             enable_line(0x1F, None, 0xAB, false, Ok(())),

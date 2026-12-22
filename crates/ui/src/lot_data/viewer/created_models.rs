@@ -4,7 +4,11 @@ use glam::{Mat3, Quat, Vec3};
 use oh_dbpf::Tgi;
 use oh_render::preview::wgpu;
 
-use super::{installed::openings, objects::CreatedPlacement, OpenLot};
+use super::{
+    installed::openings,
+    objects::{Contact, CreatedPlacement, LotObjects},
+    OpenLot,
+};
 
 /// One published Model node. Its transform is in world space, including any parent.
 #[derive(Clone, Copy)]
@@ -14,6 +18,8 @@ pub struct CreatedModel {
     pub key: Tgi,
     /// The object's catalog key, if it is known.
     pub catalog: Option<Tgi>,
+    /// The object whose slot it stands in, such as a shelf.
+    pub parent: Option<u64>,
     pub world: [[f32; 3]; 4],
     pub level: i32,
     pub in_room: bool,
@@ -53,16 +59,28 @@ impl OpenLot {
                 }
             }
         }
-        for product in local.iter().filter_map(|node| node.catalog) {
-            let vfs = self.assets.vfs();
-            (self.objects).learn_wall_object(product, || openings::wall_lines(vfs, product));
-        }
-        let count = self.objects.set_created_models(&local)?;
+        let vfs = self.assets.vfs();
+        let count = show(&mut self.objects, &local, |product| {
+            openings::wall_contact(vfs, product)
+        })?;
         if let Some(probe) = &mut self.exterior_probe {
             probe.objects.set_created_models(&local)?;
         }
         self.object_gpu.reserve_instances(device, count)
     }
+}
+
+/// Publishes the placements after reading how their products touch walls, so that a
+/// new one hides with its wall from its first frame.
+fn show(
+    objects: &mut LotObjects,
+    placements: &[CreatedPlacement],
+    contact: impl Fn(Tgi) -> Option<Contact>,
+) -> Result<usize> {
+    for product in placements.iter().filter_map(|node| node.catalog) {
+        objects.learn_wall_object(product, || contact(product));
+    }
+    objects.set_created_models(placements)
 }
 
 /// The lot placement of one created model, or why it cannot be drawn. The
@@ -91,6 +109,7 @@ fn place(
         handle: node.handle,
         key: node.key,
         catalog: node.catalog,
+        parent: node.parent,
         position,
         scale,
         yaw,
@@ -188,7 +207,6 @@ mod tests {
 
     #[test]
     fn a_scaled_model_is_placed_at_its_size_and_a_sheared_one_is_reported_alone() -> Result<()> {
-        use crate::lot_data::objects::LotObjects;
         let lot = crate::lot_data::demo::courtyard();
         let mut objects = LotObjects::new(&lot, 50.)?;
         let count = objects.placements_len();
@@ -197,6 +215,7 @@ mod tests {
             handle,
             key: lot.objects[0].model.0,
             catalog: None,
+            parent: None,
             world: [
                 basis.x_axis.to_array(),
                 basis.y_axis.to_array(),
@@ -233,6 +252,47 @@ mod tests {
     }
 
     #[test]
+    fn a_new_product_is_bound_to_its_wall_by_the_key_the_world_publishes() -> Result<()> {
+        use crate::lot_data::objects::WallObjects;
+        let mut lot = crate::lot_data::demo::courtyard();
+        lot.walls.truncate(1);
+        let wall = &mut lot.walls[0];
+        (wall.from, wall.to) = ([2, 4], [3, 4]);
+        wall.room = None;
+        let (wall, level) = (wall.id, wall.level);
+        let mut objects = LotObjects::new(&lot, 50.)?;
+        objects.set_wall_objects(WallObjects::new(&lot, &[]));
+        let product = Tgi {
+            type_id: oh_formats::types::OBJD,
+            group: 3,
+            instance: 77,
+        };
+        let at = Vec3::new(2.5, 0., 4.5);
+        let node = CreatedModel {
+            guid: 5,
+            handle: 5,
+            key: lot.objects[0].model.0,
+            catalog: Some(product),
+            parent: Some(6),
+            world: [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.], at.to_array()],
+            level: 0,
+            in_room: true,
+            allow_hiding: false,
+            meteor: None,
+        };
+        let placement = place(&node, level, at, Mat3::IDENTITY, Vec3::Y)?;
+        assert_eq!(placement.parent, Some(6));
+        show(&mut objects, &[placement], |key| {
+            (key == product).then(|| Contact {
+                lines: vec![[[-0.5, -0.5], [0.5, -0.5]]],
+                opening: false,
+            })
+        })?;
+        assert_eq!(objects.walls_of_guid(5), Some(vec![wall]));
+        Ok(())
+    }
+
+    #[test]
     fn world_heading_is_removed_before_yaw_reaches_the_instance() -> Result<()> {
         let lot = Mat3::from_rotation_y(1.3);
         let world = lot * Mat3::from_rotation_y(-0.7);
@@ -260,7 +320,7 @@ mod tests {
     #[test]
     #[ignore = "requires OPENHOOD_GAME_DIR with EP2 and an offscreen wgpu adapter"]
     fn installed_meteor_shadow_projects_the_animated_model_only_into_depth() -> Result<()> {
-        use crate::lot_data::{demo, objects::LotObjects, viewer::open_lot};
+        use crate::lot_data::{demo, viewer::open_lot};
         use oh_render::preview::{
             CameraView, CascadeSettings, PreviewRenderer, RenderTarget, SceneBatches, SceneLight,
             SceneRenderer, StaticBatch, TerrainShadowCamera, TerrainShadowFrame,
@@ -321,6 +381,7 @@ mod tests {
                 instance: 10_001_853,
             },
             catalog: None,
+            parent: None,
             world: [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.], [13., -10., 10.]],
             level: 1,
             in_room: false,

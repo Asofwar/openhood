@@ -20,7 +20,7 @@ mod created_shapes;
 #[path = "lane_tests.rs"]
 mod lanes;
 #[path = "option_tests.rs"]
-mod options;
+pub(in crate::saved_native_reader) mod options;
 #[path = "sight_tests.rs"]
 mod sight;
 #[path = "special_lot_tests.rs"]
@@ -507,6 +507,8 @@ fn with_lot_kind(frame: [f32; 4], houseboat: bool, run: impl FnOnce(&Package)) {
 struct Scene<'a> {
     /// World position of the Sim (GUID 7).
     sim: [f32; 3],
+    /// Where the frame of the Sim's group was when its pose was stored.
+    sim_origin: [f32; 3],
     /// The lot's saved modular stairs resource.
     stairs: Option<&'a [u8]>,
     /// A resource the save package lacks.
@@ -537,6 +539,7 @@ impl Default for Scene<'_> {
     fn default() -> Self {
         Self {
             sim: [8., 5., 6.],
+            sim_origin: [0.; 3],
             stairs: None,
             missing: None,
             cover: None,
@@ -583,7 +586,7 @@ fn with_lot_scene(frame: [f32; 4], houseboat: bool, scene: &Scene, run: impl FnO
     let sim = NativeObjectState {
         guid: 7,
         group: 2,
-        group_origin: [0.; 3],
+        group_origin: scene.sim_origin,
         group_heading: 0.,
         destination_frame: Some(NativeGroupFrame::default()),
         spatial: NativeSpatialComponents {
@@ -603,7 +606,7 @@ fn with_lot_scene(frame: [f32; 4], houseboat: bool, scene: &Scene, run: impl FnO
         slot_resource: None,
         managed_record: Some(1),
         transform: Some(NativeTransform {
-            position: scene.sim,
+            position: [0, 1, 2].map(|i| scene.sim[i] + scene.sim_origin[i]),
             rotation: [0., 0., 0., 1.],
             parent: None,
         }),
@@ -616,6 +619,7 @@ fn with_lot_scene(frame: [f32; 4], houseboat: bool, scene: &Scene, run: impl FnO
     };
     let furniture = NativeObjectState {
         guid: 8,
+        group_origin: [0.; 3],
         group: LOT,
         spatial: NativeSpatialComponents {
             footprint: true,
@@ -2873,6 +2877,36 @@ fn a_portal_slot_follows_every_edit_as_the_refreshed_tables_do() {
         assert_eq!(ask(), varied);
         edit(&|reader| reader.portal_edits.set_cost(LOT, 8, 7.));
         assert_eq!(ask(), varied);
+        // The next search sees an edit of a passage. The cached tables and
+        // those of a search from before do not, although they share the rest.
+        edit(&|reader| {
+            let of_search = |reader: &super::Reader| {
+                let world = super::SavedSearchWorld::from_routing(
+                    reader,
+                    package,
+                    &reader.routes.cache,
+                    &|_, _| None,
+                    Default::default(),
+                    Default::default(),
+                    None,
+                )
+                .unwrap();
+                let tables = world.lot_portals(LOT, None).unwrap().lot;
+                Arc::clone(&tables.connectivity)
+            };
+            let of_cache = |reader: &super::Reader| {
+                let routing = reader.routing.as_ref().unwrap();
+                let tables = reader.routes.cache.edited_portals(routing).unwrap();
+                let (_, tables) = tables.iter().find(|&&(lot, _)| lot == LOT).unwrap();
+                Arc::clone(&tables.connectivity)
+            };
+            let (older, cached) = (of_search(reader), of_cache(reader));
+            let before = [&older, &cached].map(|tables| (**tables).clone());
+            reader.portal_edits.set_cost(LOT, 8, 9.);
+            assert_ne!(of_search(reader), older);
+            assert!(Arc::ptr_eq(&of_cache(reader), &cached));
+            assert_eq!([&older, &cached].map(|tables| (**tables).clone()), before);
+        });
         // A lock change and a shape edit leave the ends alone.
         edit(&|reader| {
             let routing = reader.routing.as_mut().unwrap();
@@ -2897,7 +2931,7 @@ fn a_portal_slot_follows_every_edit_as_the_refreshed_tables_do() {
             )
             .unwrap();
             let tables = world.lot_portals(LOT, None).unwrap().lot;
-            let rebuilt = tables.connectivity.clone();
+            let rebuilt = (*tables.connectivity).clone();
             drop(world);
             reader.portal_edits.publish(LOT, rebuilt);
             assert_eq!(reader.portal_edits.pending().count(), 0);
@@ -3068,7 +3102,7 @@ fn only_a_failed_rebuild_of_the_own_lot_refuses_a_portal_slot() {
                 },
                 state: None,
             };
-            routing.edit_stair(LOT, flight, &[], true);
+            routing.edit_stair(LOT, flight, true);
             reader.lot_ids.insert(LOT);
             let placed = SavedPlacedLocation {
                 lot: LOT,

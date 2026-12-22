@@ -4,7 +4,10 @@ use std::{
     marker::PhantomData,
     ops::Deref,
     panic::{catch_unwind, AssertUnwindSafe},
-    sync::{Arc, Condvar, Mutex, OnceLock, Weak},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Condvar, Mutex, OnceLock, Weak,
+    },
     thread,
 };
 
@@ -179,6 +182,12 @@ impl AssetServer {
         Self::open(vfs, workers, budget_bytes, true)
     }
 
+    /// Tells whether the scenery of this server is on screen. If not, it gives
+    /// way to the one that is.
+    pub fn set_watched(&self, watched: bool) {
+        self.shared.watched.store(watched, Ordering::Relaxed);
+    }
+
     fn open(vfs: Vfs, workers: usize, budget_bytes: usize, strict: bool) -> Result<Self> {
         ensure!(workers > 0, "asset pool needs at least one worker");
         let server = Self {
@@ -186,6 +195,7 @@ impl AssetServer {
                 vfs,
                 available: Condvar::new(),
                 strict,
+                watched: AtomicBool::new(true),
                 cache: Mutex::new(Cache {
                     metrics: Metrics {
                         budget_bytes,
@@ -331,6 +341,8 @@ impl Drop for AssetServer {
 struct Shared {
     vfs: Vfs,
     available: Condvar,
+    /// This scenery is on screen, that of a neighbour gives way to it.
+    watched: AtomicBool,
     strict: bool,
     cache: Mutex<Cache>,
 }
@@ -361,7 +373,7 @@ impl Shared {
                     .map(|client| client.span(tracy_client::span_location!("Decode resource"), 0));
                 let decode = || catch_unwind(AssertUnwindSafe(|| decoder(&self.vfs, key.1)));
                 if self.strict {
-                    crate::background::share(decode)
+                    crate::background::share(self.watched.load(Ordering::Relaxed), decode)
                 } else {
                     decode()
                 }

@@ -21,7 +21,8 @@ pub(crate) struct LotPortals {
     /// Level masks and the geometry register, independent of the portal layout.
     pub(crate) geometry: Option<super::geometry::LotGeometry>,
     /// Resolved portal references, component roots and transitions.
-    pub(crate) connectivity: LotConnectivity,
+    /// Shared by the copies of the tables: an edit of one lot copies them all.
+    pub(crate) connectivity: Arc<LotConnectivity>,
     /// `LotRouting+0x14`: index of the main entrance portal, `-1` for none.
     pub(crate) main_entrance: i32,
     /// `LotRouting+0xE0..+0x110`: lot-to-world rows.
@@ -246,7 +247,7 @@ impl LotPortals {
         let lot_area = if special { 5 } else { 4 };
         (reader.at == reader.bytes.len()).then_some(Self {
             geometry: super::geometry::LotGeometry::read(bytes),
-            connectivity: LotConnectivity {
+            connectivity: Arc::new(LotConnectivity {
                 lot_id,
                 internal_count,
                 edge_count,
@@ -262,11 +263,16 @@ impl LotPortals {
                 matrices,
                 shared_area: lot_area,
                 ..LotConnectivity::default()
-            },
+            }),
             main_entrance,
             local_to_world,
             lot_area,
         })
+    }
+
+    /// The connectivity of this copy alone.
+    pub(crate) fn connectivity_mut(&mut self) -> &mut LotConnectivity {
+        Arc::make_mut(&mut self.connectivity)
     }
 
     /// Front-door queries address the lot-wide list, independently of boundary exits.
@@ -523,19 +529,19 @@ mod tests {
         assert_eq!(lot.front_door(2), 0xBB);
         assert_eq!(lot.front_door(3), 0);
         for invalid in [-1, 2] {
-            lot.connectivity.front_doors[1] = invalid;
+            lot.connectivity_mut().front_doors[1] = invalid;
             assert_eq!(lot.front_door(1), 0);
             assert_eq!(lot.front_door(0), 0xBB);
         }
-        lot.connectivity.front_doors[0] = -1;
+        lot.connectivity_mut().front_doors[0] = -1;
         assert_eq!(lot.front_door(0), 0);
     }
 
     #[test]
     fn adjacent_rooms_use_both_ends_and_ignore_direction_cost_and_shared_exits() {
         let mut lot = LotPortals::read(&lot_location(10, 1, 1), true).unwrap();
-        lot.connectivity.resize_areas(23);
-        let area = &mut lot.connectivity.areas[17];
+        lot.connectivity_mut().resize_areas(23);
+        let area = &mut lot.connectivity_mut().areas[17];
         for (sides, flags) in [
             ([17, 22], 1),
             ([19, 17], 0),

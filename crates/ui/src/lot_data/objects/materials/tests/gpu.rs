@@ -1,6 +1,8 @@
 //! Exercise the actual instance pass, including image and mesh cache keys.
 use super::*;
 use crate::lot_data::objects::LotObjectGpu;
+use crate::viewer_data::ColorLod;
+use glam::Vec3;
 use oh_render::preview::{wgpu, PreviewRenderer, RenderTarget};
 
 mod overlays;
@@ -79,6 +81,43 @@ impl View {
     }
 }
 
+/// A camera whose distance selects one LOD of the first placement. A longer lens keeps the
+/// projected size of a view from `reach` mesh radii, so every LOD fills the target alike.
+fn lod_view(
+    objects: &mut LotObjects,
+    levels: &[ColorLod],
+    index: usize,
+    direction: Vec3,
+    reach: f32,
+) -> Result<CameraView> {
+    let placement = &objects.placements[0];
+    let mesh = &levels[index].mesh;
+    let center = Vec3::from_array(placement.transform.transform_point(mesh.center));
+    let near = mesh.radius * reach;
+    let offset = center.distance(placement.position);
+    let ranges: Option<Vec<_>> = levels
+        .iter()
+        .map(|level| level.distances.filter(|[near, far]| far > near))
+        .collect();
+    // The current LOD holds its whole range, so go past the end of the previous one.
+    let distance = match ranges.as_deref() {
+        Some(ranges) if index > 0 => near.max((ranges[index - 1][1] + offset) * 1.01),
+        Some(ranges) => near.min((ranges[0][1] - offset) * 0.99),
+        None => near,
+    };
+    ensure!(distance > mesh.radius, "LOD {index} ends inside the mesh");
+    let eye = center + direction.normalize() * distance;
+    // Models without authored ranges switch at doublings of the lot's own distance.
+    let lod_distance = eye.distance(placement.position) / 2f32.powf(index as f32 - 0.5);
+    objects.lod_distance = lod_distance;
+    let lens = 2. * ((std::f32::consts::FRAC_PI_4 / 2.).tan() * near / distance).atan();
+    let depths = [
+        (distance - 2. * mesh.radius).max(0.001),
+        distance + 2. * mesh.radius,
+    ];
+    CameraView::look_at_with_horizontal_fov(eye.to_array(), center.to_array(), 1., depths, lens)
+}
+
 #[test]
 #[ignore = "requires a GPU adapter without a window"]
 fn diffuse_and_reset_affect_only_the_selected_instance_pixels() -> Result<()> {
@@ -131,7 +170,6 @@ fn draw_installed_model(
 ) -> Result<Vec<usize>> {
     use crate::lot_data::objects::open_assets;
     use crate::viewer_data::{load_geometry, TextureOptions};
-    use glam::Vec3;
     use oh_assets::catalog::Catalog;
     use oh_formats::rcol;
     use std::collections::BTreeSet;
@@ -210,16 +248,7 @@ fn draw_installed_model(
     let mut changes = Vec::new();
     for (index, lod) in levels.iter().enumerate() {
         let mut changed = 0;
-        let center = Vec3::from_array(
-            objects.placements[0]
-                .transform
-                .transform_point(lod.mesh.center),
-        );
-        let eye = center + Vec3::new(0.5, 1., 0.6).normalize() * (lod.mesh.radius * 3.);
-        // Keep the same projected size while exercising each LOD's own material set.
-        objects.lod_distance =
-            eye.distance(objects.placements[0].position) / 2f32.powf(index as f32 - 0.5);
-        let camera = CameraView::look_at(eye.to_array(), center.to_array(), 1., [0.001, 50.])?;
+        let camera = lod_view(&mut objects, &levels, index, Vec3::new(0.5, 1., 0.6), 3.)?;
         let mut ready = |rows: &[ObjectMaterial]| -> Result<_> {
             objects.set_object_materials(rows);
             let deadline = Instant::now() + Duration::from_secs(20);
