@@ -934,7 +934,7 @@ pub(crate) mod tests {
     }
 
     /// An OBJK with the given components and text properties and no keys.
-    fn objk(components: &[u32], properties: &[(&str, &str)]) -> Vec<u8> {
+    pub(crate) fn objk(components: &[u32], properties: &[(&str, &str)]) -> Vec<u8> {
         let mut data = 7_u32.to_le_bytes().to_vec();
         data.resize(12, 0);
         data.push(components.len() as u8);

@@ -67,15 +67,14 @@ impl Workspace {
         let data = bytes(&self.package, self.key(types::LOT_ROOF, 0))?.context("missing roof")?;
         let roof = lot::parse_roof(&data)?;
         let keys = lot::parse_key_table(&self.key_data)?.keys;
+        let mut kinds = crate::roof_volumes::Kinds::with_keys(self.lot, keys);
         let size = self.size.map(|n| n as f32);
         let mut best = None;
         for (i, piece) in roof.pieces.iter().enumerate() {
-            let Some(key) = keys.get(&piece.shape_ref) else {
+            let kind = kinds.kind(&self.package, piece.shape_ref);
+            if kind == 0 {
                 continue;
-            };
-            let Some((kind, _)) = crate::roof_volumes::read_style(&self.package, *key)? else {
-                continue;
-            };
+            }
             let mut shape = piece_shape(piece, &roof, kind);
             shape.kind = constructed_kind(shape);
             if !contains(shape, size, point, true) {
@@ -268,6 +267,8 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use oh_dbpf::Package;
+
     #[test]
     fn gable_edges_follow_the_ridge_and_its_tie_breaker() {
         let mut s = RoofShape {
@@ -285,5 +286,88 @@ mod tests {
         assert_eq!(endpoints(s)[0], [[2, 3], [2, 7]]);
         s.kind = 5;
         assert!(endpoints(s).is_empty());
+    }
+
+    /// A 12 by 12 lot with one roof over tiles 2 to 10, whose product key is
+    /// `own`, and a save with these roof products.
+    fn workspace(own: Tgi, products: &[(Tgi, u32)]) -> Workspace {
+        use crate::route_search::geometry::tests::Fixture;
+        const LOT: u64 = 73;
+        let words = |values: &[u32]| -> Vec<u8> {
+            values
+                .iter()
+                .flat_map(|value| value.to_le_bytes())
+                .collect()
+        };
+        let mut key_data = vec![3, 0, 0];
+        key_data.extend(words(&[1, own.type_id, own.group]));
+        key_data.extend(own.instance.to_le_bytes());
+        key_data.extend(1_u16.to_le_bytes());
+        let [near, far, rise] = [2_f32, 10., 0.5].map(f32::to_bits);
+        let mut roof = words(&[5, 0, rise, 0, 0]);
+        roof.push(1);
+        roof.extend(words(&[1, 1, near, near, 1, far, far, 1]));
+        roof.extend(1_u16.to_le_bytes());
+        roof.extend(rise.to_le_bytes());
+        let mut writer = oh_dbpf::PackageWriter::new();
+        let key = Tgi {
+            type_id: types::LOT_ROOF,
+            group: 0,
+            instance: LOT,
+        };
+        writer.add(key, &roof, false).unwrap();
+        for &(key, kind) in products {
+            let style = words(&[2, 24, 0, kind, 0, 0, rise, 0]);
+            writer.add(key, &style, false).unwrap();
+        }
+        let mut geometry = Fixture::on_floor(0);
+        geometry.leaf(0, &[]);
+        let bytes = geometry.bytes();
+        let plot = oh_formats::lot_routing::parse(&bytes).unwrap();
+        Workspace {
+            lot: LOT,
+            roof_tool: true,
+            stair: None,
+            package: Package::from_bytes(writer.finish().unwrap())
+                .unwrap()
+                .into(),
+            plot: plot.placement(),
+            size: [12; 2],
+            levels: [0, 2],
+            heights: Vec::new(),
+            keys: Default::default(),
+            key_data,
+            old_count: 1,
+            key_additions: Vec::new(),
+            streams: Default::default(),
+            rooms: Default::default(),
+            walls: Vec::new(),
+            posts: Vec::new(),
+            floor_palette: None,
+        }
+    }
+
+    #[test]
+    fn the_roof_tool_picks_a_roof_without_a_product_as_a_gable() {
+        let own = Tgi {
+            type_id: types::ROOF_STYLE,
+            group: 0,
+            instance: 5,
+        };
+        let gable = oh_world::lot_roof::missing_style_key();
+        let pick = |own, products: &[_], point| {
+            let work = workspace(own, products);
+            work.hit_roof(point).ok().map(|(_, _, shape)| shape.kind)
+        };
+        let middle = [6., 6.];
+        assert_eq!(pick(own, &[(own, 5), (gable, 1)], middle), Some(5));
+        assert_eq!(pick(own, &[(gable, 1)], middle), Some(1));
+        let none = Tgi {
+            type_id: 0,
+            instance: 0,
+            ..own
+        };
+        assert_eq!(pick(none, &[(gable, 1)], middle), Some(1));
+        assert_eq!(pick(own, &[(gable, 1)], [0.5, 0.5]), None);
     }
 }

@@ -806,6 +806,35 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// A clip role that no actor holds is saved with a zero name. The original
+    /// skips it on load, as well as a name that the graph does not declare.
+    #[test]
+    #[cfg(native_stubs)]
+    fn a_clip_role_without_an_actor_is_restored_and_written_back() -> Result<()> {
+        use oh_formats::save_native::{sacs, sacs::Layer, write, NativePayload};
+        let driver = fixture()?;
+        let DriverSource::Saved(mut saved) = driver.source else {
+            panic!("expected saved driver");
+        };
+        let bindings = vec![(22, 22), (0, 0xd78_1541), (24, 5)];
+        saved.actors[0].track.layers = vec![Layer {
+            id: 7,
+            value: 1,
+            flags: [0; 3],
+            bindings: bindings.clone(),
+        }];
+        let state = SavedDriver::new(saved, driver.graph)?
+            .persisted(|_| None)
+            .context("a saved driver has a state")?;
+        let bytes = write::driver(&state)?;
+        let read = sacs::parse_driver(NativePayload {
+            type_id: sacs::DRIVER_TYPE,
+            bytes: &bytes,
+        })?;
+        assert_eq!(read.actors[0].track.layers[0].bindings, bindings);
+        Ok(())
+    }
+
     #[test]
     fn runtime_drivers_share_declarations_and_start_with_independent_state() -> Result<()> {
         let saved = fixture()?;

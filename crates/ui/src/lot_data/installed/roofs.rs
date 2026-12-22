@@ -10,7 +10,9 @@ use oh_formats::{lot, objd, rcol, texture, types};
 use oh_render::preview::{PixelLayout, PreparedTexture};
 use oh_vfs::Vfs;
 use oh_world::lot::{AssetKey, Axis, GridRect, LotSpec, MaterialSpec, RoofShape, RoofSpec};
-use oh_world::lot_roof::{Piece, Profiles, RoofShape as SavedShape};
+use oh_world::lot_roof::{
+    current_style_key, missing_style_key, Piece, Profiles, RoofShape as SavedShape,
+};
 
 use super::{
     grid_point,
@@ -77,7 +79,7 @@ fn attic_edges(
             .or_insert_with(|| lookup(edge.product));
         match wall {
             Lookup::Found(wall) if wall.kind == 2 => attic.push(*edge),
-            Lookup::Found(_) => {}
+            Lookup::Found(_) | Lookup::NoWall => {}
             Lookup::Missing | Lookup::Unreadable => {
                 *skipped.entry("unknown wall product").or_insert(0) += 1;
             }
@@ -615,19 +617,7 @@ impl RoofResources {
             .key(self.roof.material_refs[0], types::ROOF_PATTERN)
             .or(style.default_pattern)
             .context("missing roof pattern")?;
-        let proxy = objd::parse_roof_pattern(&read_catalog(vfs, pattern)?)?[0]
-            .context("missing roof top material proxy")?;
-        let material = objd::parse_vpxy_references(&read_catalog(vfs, proxy)?)?
-            .into_iter()
-            .find(|link| link.key.type_id == types::MATD)
-            .context("missing roof top MATD")?;
-        let bytes = read_catalog(vfs, material.key)?;
-        let texture = rcol::parse(&bytes)?
-            .material_textures()?
-            .into_iter()
-            .find(|binding| binding.parameter == rcol::DIFFUSE_MAP)
-            .context("missing roof top diffuse map")?;
-        Ok(texture.texture)
+        pattern_texture(vfs, pattern)
     }
 
     fn load_profiles(&self, details: &mut RoofDetails, shape: &Piece, vfs: &Vfs) -> Result<()> {
@@ -687,10 +677,12 @@ impl RoofResources {
     }
 
     fn style(&self, vfs: &Vfs, piece: &lot::RoofPiece) -> Result<objd::RoofStyle> {
-        let key = self
+        let own = self
             .key(piece.shape_ref, types::ROOF_STYLE)
-            .context("missing roof style")?;
-        Ok(objd::parse_roof_style(&read_catalog(vfs, key)?)?)
+            .context("missing roof style");
+        style_or_default(own, |key| {
+            Ok(objd::parse_roof_style(&read_catalog(vfs, key)?)?)
+        })
     }
 
     fn key(&self, ordinal: u16, type_id: u32) -> Option<Tgi> {
@@ -699,6 +691,19 @@ impl RoofResources {
             .copied()
             .filter(|key| key.type_id == type_id)
     }
+}
+
+/// The style of a roof piece with this product key. As in the original, a
+/// piece whose product cannot be found is built from the `Gable` product.
+fn style_or_default(
+    own: Result<Tgi>,
+    read: impl Fn(Tgi) -> Result<objd::RoofStyle>,
+) -> Result<objd::RoofStyle> {
+    own.and_then(|key| read(current_style_key(key)))
+        .or_else(|missing| {
+            read(missing_style_key())
+                .map_err(|error| missing.context(format!("not built, {error:#}")))
+        })
 }
 
 /// The distance mesh stores the original atlas coordinates. Accept a
@@ -1051,9 +1056,26 @@ fn overlaps_box(points: [glam::Vec2; 3], min: glam::Vec2, max: glam::Vec2) -> bo
     })
 }
 
+/// The diffuse map of the top material of a roof pattern.
+fn pattern_texture(vfs: &Vfs, pattern: Tgi) -> Result<Tgi> {
+    let proxy = objd::parse_roof_pattern(&read_catalog(vfs, pattern)?)?[0]
+        .context("missing roof top material proxy")?;
+    let material = objd::parse_vpxy_references(&read_catalog(vfs, proxy)?)?
+        .into_iter()
+        .find(|link| link.key.type_id == types::MATD)
+        .context("missing roof top MATD")?;
+    let bytes = read_catalog(vfs, material.key)?;
+    let texture = rcol::parse(&bytes)?
+        .material_textures()?
+        .into_iter()
+        .find(|binding| binding.parameter == rcol::DIFFUSE_MAP)
+        .context("missing roof top diffuse map")?;
+    Ok(texture.texture)
+}
+
 fn read_catalog(vfs: &Vfs, key: Tgi) -> Result<std::borrow::Cow<'_, [u8]>> {
     let entry = vfs
-        .get(&key)
+        .find(&key)
         .with_context(|| format!("missing {key} in catalog"))?;
     vfs.read(&entry)
 }
@@ -1061,6 +1083,30 @@ fn read_catalog(vfs: &Vfs, key: Tgi) -> Result<std::borrow::Cow<'_, [u8]>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires local Steam 1.67.2 game content"]
+    fn every_installed_roof_pattern_has_its_top_texture() -> Result<()> {
+        let game = std::env::var_os("OPENHOOD_GAME_DIR").context("set OPENHOOD_GAME_DIR")?;
+        let install =
+            oh_vfs::GameInstall::discover_with_user_content(std::path::Path::new(&game), None)?;
+        let vfs = Vfs::new(install.sources().to_vec())?;
+        let (mut patterns, mut failed) = (0, 0);
+        for row in vfs.iter_type(types::ROOF_PATTERN) {
+            if vfs.is_removed(&row)? {
+                continue;
+            }
+            patterns += 1;
+            let texture = pattern_texture(&vfs, row.tgi());
+            if !texture.is_ok_and(|key| vfs.find(&key).is_some()) {
+                println!("ROOF {} has no top texture", row.tgi());
+                failed += 1;
+            }
+        }
+        println!("ROOF patterns {patterns}, failed {failed}");
+        ensure!(patterns > 0 && failed == 0, "roof patterns lost textures");
+        Ok(())
+    }
 
     #[test]
     fn a_wall_is_cut_for_its_catalog_kind_under_a_roof_of_its_floor() {
@@ -1113,6 +1159,42 @@ mod tests {
         assert!(!may_cut(&roof, 0, [[2., 3.], [2., 4.]]));
         assert!(!may_cut(&roof, 1, [[1., 3.], [2., 3.]]));
         assert!(may_cut(&roof, 1, [[0., 0.], [1., 1.]]));
+    }
+
+    #[test]
+    fn a_roof_without_a_product_is_drawn_as_a_gable() {
+        let own = Tgi {
+            type_id: types::ROOF_STYLE,
+            group: 0,
+            instance: 5,
+        };
+        // FNV-64 of the former name, which loading a lot replaces.
+        let former = Tgi {
+            instance: 0x170b_2198_8761_354e,
+            ..own
+        };
+        let tall = current_style_key(former);
+        assert_ne!(tall, former);
+        let kind = |own: Result<Tgi>, installed: &[(Tgi, u32)]| {
+            let read = |key| {
+                let found = installed.iter().find(|(product, _)| *product == key);
+                let &(_, kind) = found.context("not installed")?;
+                Ok(objd::RoofStyle {
+                    kind,
+                    default_pattern: None,
+                    default_floor: None,
+                    default_slope: 0.5,
+                    flags: 0,
+                })
+            };
+            style_or_default(own, read).map(|style| style.kind)
+        };
+        let gable = (missing_style_key(), 1);
+        assert_eq!(kind(Ok(own), &[(own, 5), gable]).unwrap(), 5);
+        assert_eq!(kind(Ok(own), &[gable]).unwrap(), 1);
+        assert_eq!(kind(Err(anyhow::anyhow!("no key")), &[gable]).unwrap(), 1);
+        assert_eq!(kind(Ok(former), &[(tall, 6), gable]).unwrap(), 6);
+        assert!(kind(Ok(own), &[]).is_err());
     }
 
     #[test]

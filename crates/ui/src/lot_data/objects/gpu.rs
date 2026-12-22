@@ -72,12 +72,12 @@ impl PreparedObjectDraw<'_> {
 #[derive(Default)]
 struct DrawPlan {
     batches: BTreeMap<BatchKey, Range<u32>>,
-    /// Each fading tree has a batch of its own.
-    fading: Vec<FadingTree>,
+    /// Each fading object has a batch of its own.
+    fading: Vec<FadingObject>,
     stats: ObjectDrawStats,
 }
 
-struct FadingTree {
+struct FadingObject {
     key: BatchKey,
     instance: u32,
     opacity: f32,
@@ -181,11 +181,11 @@ impl<'a> CachePlan<'a> {
             }
             let end = start + opaque.len() as u32;
             plan.fading
-                .extend((end..).zip(&fading).map(|(instance, tree)| FadingTree {
+                .extend((end..).zip(&fading).map(|(instance, object)| FadingObject {
                     key: key.clone(),
                     instance,
-                    opacity: tree.opacity,
-                    distance: tree.distance,
+                    opacity: object.opacity,
+                    distance: object.distance,
                 }));
             if !opaque.is_empty() {
                 plan.batches.insert(key, start..end);
@@ -193,6 +193,62 @@ impl<'a> CachePlan<'a> {
             plan.stats.omitted_by_budget += group.instances.len() - count;
         }
         plan
+    }
+}
+
+/// Drops what the draw does not need until the budget holds, and no more: the
+/// main view and the reflection share the cache, and what one of them drops
+/// without need the other uploads again in the same frame.
+fn make_room<M, I>(
+    mut over: u64,
+    (meshes, mesh_bytes): (&mut BTreeMap<BatchKey, M>, impl Fn(&M) -> u64),
+    (images, image_bytes): (&mut BTreeMap<TextureFrame, I>, impl Fn(&I) -> u64),
+    mesh_needed: impl Fn(&BatchKey) -> bool,
+    image_needed: impl Fn(&TextureFrame) -> bool,
+) {
+    if over == 0 {
+        return;
+    }
+    let mut users = BTreeMap::<TextureFrame, usize>::new();
+    for image in meshes.keys().flat_map(BatchKey::images) {
+        *users.entry(image).or_default() += 1;
+    }
+    images.retain(|key, image| {
+        let keep = over == 0 || image_needed(key) || users.contains_key(key);
+        if !keep {
+            over = over.saturating_sub(image_bytes(image));
+        }
+        keep
+    });
+    meshes.retain(|key, mesh| {
+        if over == 0 || mesh_needed(key) {
+            return true;
+        }
+        over = over.saturating_sub(mesh_bytes(mesh));
+        // The mesh's bindings hold its images, so they go together.
+        for image in key.images() {
+            if let Some(count) = users.get_mut(&image) {
+                *count -= 1;
+                if *count == 0 && !image_needed(&image) {
+                    if let Some(image) = images.remove(&image) {
+                        over = over.saturating_sub(image_bytes(&image));
+                    }
+                }
+            }
+        }
+        false
+    });
+}
+
+/// Uses the smaller levels a loading thread has made. This is the frame thread.
+fn upload_image(
+    (device, queue): (&wgpu::Device, &wgpu::Queue),
+    renderer: &PreviewRenderer,
+    (data, levels): Upload<'_>,
+) -> GpuImage {
+    match levels {
+        Some(levels) => renderer.upload_image_levels(device, queue, data, levels),
+        None => renderer.upload_image(device, queue, data),
     }
 }
 
@@ -399,16 +455,19 @@ impl LotObjectGpu {
                 .any(|image| image.index & super::media::LIVE_BIT != 0)
                 || shared.meshes.contains_key(key)
         });
-        if self
+        let over = self
             .resident_bytes()
             .saturating_add(new_mesh_bytes)
             .saturating_add(new_image_bytes)
             .saturating_add(new_buffer_bytes)
-            > self.budget
-        {
-            self.meshes.retain(|key, _| shared.meshes.contains_key(key));
-            self.images.retain(|key, _| shared.images.contains_key(key));
-        }
+            .saturating_sub(self.budget);
+        make_room(
+            over,
+            (&mut self.meshes, |(_, bytes, _)| *bytes),
+            (&mut self.images, |(_, bytes)| *bytes),
+            |key| shared.meshes.contains_key(key),
+            |key| shared.images.contains_key(key),
+        );
         if new_buffer_bytes > 0 {
             self.buffer.enable_billboards(device)?;
         }
@@ -418,10 +477,7 @@ impl LotObjectGpu {
                     anyhow::anyhow!("evicted texture still needed by the GPU draw plan")
                 })?;
                 main.stats.texture_uploads += 1;
-                let image = match levels {
-                    Some(levels) => renderer.upload_image_levels(device, queue, data, levels),
-                    None => renderer.upload_image(device, queue, data),
-                };
+                let image = upload_image((device, queue), renderer, (data, levels));
                 entry.insert((image, bytes));
             }
         }
@@ -570,11 +626,12 @@ impl LotObjectGpu {
             mut fading,
             mut stats,
         } = plan;
-        // Blended trees go from far to near.
+        // Blended objects go from far to near.
         fading.sort_by(|a, b| b.distance.total_cmp(&a.distance));
-        let fading = fading
-            .into_iter()
-            .map(|tree| (tree.key, tree.instance..tree.instance + 1, tree.opacity));
+        let fading = fading.into_iter().map(|object| {
+            let instances = object.instance..object.instance + 1;
+            (object.key, instances, object.opacity)
+        });
         let batches: Vec<_> = batches
             .into_iter()
             .map(|(key, instances)| (key, instances, 1.))
@@ -646,6 +703,80 @@ mod tests {
         let (bytes, upload) = frame.planned_image(key);
         assert_eq!(bytes, 16);
         assert!(upload.is_none());
+    }
+
+    #[test]
+    fn a_full_cache_drops_no_more_than_the_draw_lacks() {
+        let tgi = |instance| Tgi {
+            type_id: types::DDS,
+            group: 0,
+            instance,
+        };
+        let image = |instance| TextureFrame {
+            key: tgi(instance),
+            index: 0,
+        };
+        let mesh = |id, images: &[u64]| BatchKey {
+            burned_glass: false,
+            sculpture: None,
+            video: None,
+            clock: None,
+            meteor: false,
+            mesh: tgi(id),
+            lod: 0,
+            colors: images.iter().map(|&id| Some(image(id))).collect(),
+            overlays: Vec::new(),
+            fullbright_placement: None,
+        };
+        // Image 1 belongs to no mesh, image 3 to two of them.
+        let left = |over, needed: u64| {
+            let mut meshes = BTreeMap::from([
+                (mesh(1, &[2, 3]), 10),
+                (mesh(2, &[3]), 10),
+                (mesh(3, &[4, 4]), 10),
+            ]);
+            let mut images = BTreeMap::from([1, 2, 3, 4].map(|id| (image(id), 100)));
+            make_room(
+                over,
+                (&mut meshes, |bytes| *bytes),
+                (&mut images, |bytes| *bytes),
+                |key| key.mesh == tgi(needed),
+                |key| {
+                    mesh(needed, &[needed + 1])
+                        .images()
+                        .any(|used| used == *key)
+                },
+            );
+            let meshes: Vec<_> = meshes.keys().map(|key| key.mesh.instance).collect();
+            let images: Vec<_> = images.keys().map(|key| key.key.instance).collect();
+            (meshes, images)
+        };
+        assert_eq!(left(0, 3), (vec![1, 2, 3], vec![1, 2, 3, 4]));
+        assert_eq!(left(100, 3), (vec![1, 2, 3], vec![2, 3, 4]));
+        assert_eq!(left(101, 3), (vec![2, 3], vec![3, 4]));
+        assert_eq!(left(220, 3), (vec![3], vec![4]));
+        assert_eq!(left(u64::MAX, 2), (vec![2], vec![3]));
+    }
+
+    #[test]
+    #[ignore = "requires a local wgpu adapter"]
+    fn an_image_goes_to_the_gpu_with_the_levels_of_its_loading_thread() -> Result<()> {
+        let gpu = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(gpu.request_adapter(&Default::default()))?;
+        let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+        let preview = PreviewRenderer::new(&device, &queue);
+        let image = oh_render::preview::PreparedTexture {
+            size: [8, 8],
+            row_pitch: 32,
+            layout: oh_render::preview::PixelLayout::Rgba8,
+            data: vec![255; 256],
+        };
+        // Made by the frame thread there would be four of them.
+        let levels = vec![([4, 4], vec![255; 64])];
+        let uploaded = |levels| super::upload_image((&device, &queue), &preview, (&image, levels));
+        assert_eq!(uploaded(Some(&levels)).level_count(), 2);
+        assert_eq!(uploaded(None).level_count(), 4);
+        Ok(())
     }
 
     #[test]
@@ -1019,7 +1150,8 @@ mod tests {
         objects.bind_native_ids(&ids, &Default::default());
         let center = objects.placements[0].position;
         let camera = CameraView::look_at(
-            (center + Vec3::Z * 2.).to_array(),
+            // The clock keeps its movable hands only in the LOD of the nearest 1.6 m.
+            (center + Vec3::Z).to_array(),
             center.to_array(),
             1.,
             [0.01, 30.],
@@ -1166,6 +1298,8 @@ mod tests {
             guid: 1,
             handle: 1,
             key: lot.objects[0].model.0,
+            catalog: None,
+            parent: None,
             position: Vec3::new(5., 0., 5.),
             scale: 1.,
             yaw: 0.,

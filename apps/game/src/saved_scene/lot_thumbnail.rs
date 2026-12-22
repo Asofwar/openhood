@@ -177,11 +177,10 @@ fn building_view(group: u32, level_id: impl FnOnce(i32) -> Option<u32>) -> Resul
         return Ok(BuildingView::Exterior);
     };
     let id = level_id((index / 2) as i32).context("lot thumbnail floor is absent")?;
-    // With no cutaway focus, the opened level retains every full-height wall.
     Ok(if index & 1 == 0 {
         BuildingView::WallsDown(id)
     } else {
-        BuildingView::Cutaway(id)
+        BuildingView::WallsUp(id)
     })
 }
 
@@ -232,7 +231,7 @@ impl Resident {
             clocks::positions(sources.positions, id, &mut positions)?;
             lot.set_clock_poses(&positions);
             lot.set_created_models(&renderer.device, &created)?;
-            let (materials, overlays) = sources
+            let (materials, overlays, _) = sources
                 .materials
                 .snapshot(lot.material_owners(), &created)?;
             lot.set_design_images(&materials, |key| sources.materials.design_image(key))?;
@@ -334,9 +333,9 @@ mod tests {
         assert_eq!(building_view(0, |_| panic!())?, BuildingView::Exterior);
         let id = |level: i32| (level <= 1).then_some(level as u32 + 2);
         assert_eq!(building_view(1, id)?, BuildingView::WallsDown(2));
-        assert_eq!(building_view(2, id)?, BuildingView::Cutaway(2));
+        assert_eq!(building_view(2, id)?, BuildingView::WallsUp(2));
         assert_eq!(building_view(3, id)?, BuildingView::WallsDown(3));
-        assert_eq!(building_view(4, id)?, BuildingView::Cutaway(3));
+        assert_eq!(building_view(4, id)?, BuildingView::WallsUp(3));
         assert!(building_view(u32::MAX, id).is_err());
         Ok(())
     }
@@ -348,6 +347,39 @@ mod tests {
         assert_eq!(camera.fov, 67f32.to_radians());
         assert_eq!(camera.scale, 1.4);
         assert!(Camera::parse(b"[DefaultLot]\nView=(1,2,nan)\n").is_err());
+        Ok(())
+    }
+
+    /// Prints what one picture costs. The machine decides the numbers.
+    #[test]
+    #[ignore = "requires OPENHOOD_GAME_DIR, OPENHOOD_BOOT_SAVE and a GPU"]
+    fn the_saved_home_is_drawn_for_its_picture() -> Result<()> {
+        let _test = super::super::INSTALLED_SCENE_TEST
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let game = std::env::var_os("OPENHOOD_GAME_DIR").context("set OPENHOOD_GAME_DIR")?;
+        let save = std::env::var_os("OPENHOOD_BOOT_SAVE").context("set OPENHOOD_BOOT_SAVE")?;
+        let home = SavedLotSelection::open(Path::new(&save))?;
+        let renderer = SavedSceneRenderer::open()?;
+        let frame = LotThumbnailV1 {
+            lot: home.key.instance,
+            extent: [256, 256],
+            first: 1,
+            last: 1,
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            let start = Instant::now();
+            let mut resident = Resident::load(&renderer, Path::new(&game), &home, None)?;
+            let loaded = start.elapsed();
+            let pixels = resident.pixels(&renderer, frame)?;
+            eprintln!(
+                "opened in {loaded:.1?}, drawn in {:.1?}",
+                start.elapsed() - loaded
+            );
+            assert_eq!(pixels.len(), 256 * 256 * 4);
+            assert!(pixels.chunks_exact(4).any(|pixel| pixel != &pixels[..4]));
+        }
         Ok(())
     }
 }

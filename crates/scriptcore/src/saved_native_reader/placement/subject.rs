@@ -2,7 +2,10 @@
 
 use super::{
     answered,
-    areas::{idle_in_slot, sectors, surface_passes, OwnArea, OwnAreas, GROUND},
+    areas::{
+        idle_in_slot, known_surface, sectors, side_box, surface_passes, OwnArea, OwnAreas,
+        FREE_SIDES, GROUND,
+    },
     options::{IGNORE_DISCOURAGED, IN_FRONT_OF_DOORS, IN_SEA, PLATFORM_WALLS, TEMPORARY, TUNNELS},
     refuse, Unsupported, ALLOW_OFF_LOT, ROUTABLE,
 };
@@ -156,6 +159,7 @@ impl PlacementSubject {
             .and_then(|h| reader.world.get(h))
             .ok_or(Unsupported)?;
         let mut areas = placement_areas(reader, subject)?;
+        let side_box = side_box(&areas);
         areas.extend(contour_area(reader, owner)?);
         if areas.is_empty() {
             ordinary_subject(subject, level)?;
@@ -188,9 +192,12 @@ impl PlacementSubject {
                 water: catalog.object_flags & WATER_OBJECT != 0,
                 on_roof: on_roof(subject.location),
                 off_platforms,
+                free_sides: catalog.wall_placement & FREE_SIDES,
+                side_box,
                 scripted: scripted(reader, owner),
                 restricted_editor: modes::is_restricted() && reader.play_mode.editor(),
                 roofs: Default::default(),
+                stairs: Default::default(),
                 areas,
             })
         };
@@ -535,10 +542,12 @@ fn catalog_placement(profile: &objd::Object) -> CatalogPlacement {
 /// Whether no unmodelled catalog rule of the whole object applies on this
 /// level. Above the ground floor secondary flag 1 tests the storey below,
 /// and on level 1 the key added in OBJD version 0x19 selects a test that is
-/// not analysed. The rule of [`NO_PLATFORM`] is tested at each position.
+/// not analysed. The rule of [`NO_PLATFORM`] is tested at each position, and
+/// so are the [`FREE_SIDES`], which an object without areas does not have.
 fn plain_catalog(catalog: &CatalogPlacement, level: i32, level_key: bool) -> bool {
     let known = CatalogPlacement {
         object_flags: catalog.object_flags & !NO_PLATFORM,
+        wall_placement: catalog.wall_placement & !FREE_SIDES,
         ..*catalog
     };
     known.only_rooms_matter()
@@ -610,7 +619,7 @@ fn own_area_subject(
         ));
     }
     if let Some(area) = areas.iter().find(|a| {
-        !matches!(a.surface, 0x1..=0x3 | 0x40)
+        !known_surface(a.surface)
             || a.intersection & !0x8 != 0
             || a.attributes & !7 != 0
             || a.points.is_empty()

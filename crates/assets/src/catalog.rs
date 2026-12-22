@@ -35,7 +35,7 @@ pub fn visit_model_lods(vfs: &Vfs, key: Tgi, mut visit: impl FnMut(ModelLod)) ->
         "expected MODL or MLOD"
     );
     let entry = vfs
-        .get(&key)
+        .find(&key)
         .with_context(|| format!("missing model {key}"))?;
     let bytes = vfs.read(&entry)?;
     let graph = rcol::parse(&bytes)?;
@@ -49,7 +49,7 @@ pub fn visit_model_lods(vfs: &Vfs, key: Tgi, mut visit: impl FnMut(ModelLod)) ->
     } else {
         for lod in graph.lods()? {
             if let Ok(mesh) = graph.decode_lod(&lod, |target| {
-                vfs.get(&target).and_then(|entry| vfs.read(&entry).ok())
+                vfs.find(&target).and_then(|entry| vfs.read(&entry).ok())
             }) {
                 visit(ModelLod {
                     id: lod.id,
@@ -149,7 +149,7 @@ impl<'a> Catalog<'a> {
         ensure!(key.type_id == types::OBJD, "expected an OBJD resource key");
         let entry = self
             .vfs
-            .get(&key)
+            .find(&key)
             .with_context(|| format!("missing OBJD {key}"))?;
         let bytes = self.vfs.read(&entry)?;
         let properties =
@@ -194,7 +194,7 @@ impl<'a> Catalog<'a> {
             .into_iter()
             .filter(|texture| self.has_image(*texture))
             .collect();
-        object.textures.retain(|key| self.vfs.get(key).is_some());
+        object.textures.retain(|key| self.vfs.find(key).is_some());
         Ok(object)
     }
 
@@ -203,7 +203,7 @@ impl<'a> Catalog<'a> {
         let key = if key.type_id == types::OBJK {
             let Some(key) = self
                 .vfs
-                .get(&key)
+                .find(&key)
                 .and_then(|entry| self.vfs.read(&entry).ok())
                 .and_then(|bytes| objd::parse_objk(&bytes).ok().flatten())
             else {
@@ -214,7 +214,7 @@ impl<'a> Catalog<'a> {
             key
         };
         if key.type_id == types::VPXY {
-            let Some(entry) = self.vfs.get(&key) else {
+            let Some(entry) = self.vfs.find(&key) else {
                 return Vec::new();
             };
             let mut models = self
@@ -233,7 +233,7 @@ impl<'a> Catalog<'a> {
         matches!(key.type_id, types::DDS | types::IMAG_PNG)
             && self
                 .vfs
-                .get(&key)
+                .find(&key)
                 .and_then(|entry| self.vfs.read(&entry).ok())
                 .is_some_and(|bytes| texture::parse(&bytes).is_ok())
     }

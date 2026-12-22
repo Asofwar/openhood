@@ -1738,25 +1738,29 @@ mod tests {
     }
 
     #[test]
-    fn a_routing_rectangle_without_the_half_tile_margin_refuses_the_lot_search() {
-        use crate::saved_native_reader::frame_candidates;
+    fn a_routing_rectangle_without_the_half_tile_margin_leaves_the_lot_to_its_frame() {
+        use crate::saved_native_reader::{frame_side, FrameSide};
 
         let whole = [-0.5, -0.5, 30.5, 20.5];
-        assert_eq!(
-            frame_candidates([(7, whole, false), (9, whole, true)].into_iter()),
-            Ok(vec![9])
-        );
+        for (x, side) in [
+            (15., FrameSide::Inside),
+            (0.02, FrameSide::Inside),
+            (0.005, FrameSide::Open(Some(true))),
+            (-0.005, FrameSide::Open(Some(false))),
+            (30.005, FrameSide::Open(Some(false))),
+            (30.02, FrameSide::Outside),
+        ] {
+            assert_eq!(frame_side(whole, [x, 5., 10.]), side, "{x}");
+        }
         for odd in [
             [0.0, -0.5, 30.5, 20.5],
             [-0.5, 0.0, 30.5, 20.5],
             [-0.5, -0.5, 30.0, 20.5],
             [-0.5, -0.5, 30.5, 20.25],
         ] {
-            // The odd rectangle refuses even when the point is far from it.
-            assert_eq!(
-                frame_candidates([(9, whole, true), (7, odd, false)].into_iter()),
-                Err("lot_bounds lot=0000000000000007".to_owned())
-            );
+            for x in [15., 400.] {
+                assert_eq!(frame_side(odd, [x, 5., 10.]), FrameSide::Open(None));
+            }
         }
     }
 

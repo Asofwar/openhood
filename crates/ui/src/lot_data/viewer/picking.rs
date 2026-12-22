@@ -244,9 +244,16 @@ impl OpenLot {
             .collect())
     }
 
-    /// The hand preview draws in the main view but never occludes its drop target.
+    /// The hand preview draws in the main view, also with walls down, but never occludes
+    /// its drop target.
     pub fn set_tool_model(&mut self, guid: u64) {
         self.picking.held = self.objects.index_of_guid(guid);
+        self.objects.set_held(guid);
+    }
+
+    /// Build mode keeps doors and windows in sight when their walls are lowered.
+    pub fn set_build_mode(&mut self, build: bool) {
+        self.objects.set_build_mode(build);
     }
 
     /// Arm the next visible view. Coordinates start at the upper left.

@@ -63,7 +63,7 @@ fn read_dds(vfs: &Vfs, key: Tgi) -> Result<Cow<'_, [u8]>> {
         "expected a terrain color DDS key"
     );
     let entry = vfs
-        .get(&key)
+        .find(&key)
         .with_context(|| format!("missing terrain color texture {key}"))?;
     vfs.read(&entry)
 }
