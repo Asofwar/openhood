@@ -559,3 +559,114 @@ fn installed_graphs_list_the_requests_that_cross_a_public_state() -> Result<()> 
     anyhow::ensure!(counts.contains_key("graphs"), "no installed graphs");
     Ok(())
 }
+
+/// An actor on its way into a loop has the next target already queued. Every
+/// selection is drawn at random and clips take no time, so only the choice of
+/// the next state counts.
+///
+/// Rows: `R58T` a loop and the targets with a path that no run reached, `R58U`
+/// those that only some runs reached, `R58V` the totals.
+#[test]
+#[ignore = "reads every installed JAZZ graph through the player mount"]
+fn installed_loops_let_go_of_an_actor_with_a_target_elsewhere() -> Result<()> {
+    const RUNS: u64 = 12;
+    const STEPS: u32 = 120;
+    let vfs = crate::resources::player_vfs()?;
+    let mut counts = BTreeMap::<&str, usize>::new();
+    for entry in vfs.iter_type(sacs::GRAPH_TYPE) {
+        let Ok(mut graph) = sacs::parse_graph_definitions(&vfs.read(&entry)?) else {
+            continue;
+        };
+        for node in graph
+            .transitions
+            .values_mut()
+            .flat_map(|state| state.nodes.values_mut())
+        {
+            let branches = match node {
+                Action::Next(_) | Action::Random { .. } => continue,
+                Action::Select { cases, .. } => {
+                    cases.iter().map(|(_, links)| links.clone()).collect()
+                }
+                Action::Prop { links, .. }
+                | Action::Mirror { links, .. }
+                | Action::Animate { links, .. } => vec![links.clone()],
+            };
+            let even = |links| (1f32.to_bits(), links);
+            *node = Action::Random {
+                flags: 0,
+                choices: branches.into_iter().map(even).collect(),
+            };
+        }
+        let graph = Arc::new(graph);
+        let states = |flag: u32| {
+            let states = graph.transitions.iter();
+            states.filter(move |(_, state)| state.flags & flag != 0)
+        };
+        for (&home, _) in states(LOOP) {
+            let mut rows = BTreeMap::<&str, Vec<String>>::new();
+            for (&target, _) in states(PUBLIC).filter(|&(&target, _)| target != home) {
+                if path_step(&graph, home, target, |flags| {
+                    flags & PUBLIC != 0 && flags & EXPLICIT != 0
+                })
+                .is_none()
+                {
+                    continue;
+                }
+                *counts.entry("pairs").or_default() += 1;
+                let mut reached = 0;
+                for run in 0..RUNS {
+                    let mut driver = SavedDriver::new_runtime(entry.tgi(), graph.clone(), -2);
+                    let mut out = Frame::default();
+                    driver.set_actor(X, 801);
+                    let mut role = driver.take_playback(X);
+                    (role.current, role.pending, role.returning) = (home, home, home);
+                    role.destination = Some(Request {
+                        state: home,
+                        flags: NORMAL,
+                    });
+                    role.dirty = true;
+                    driver.actors.insert(X, role);
+                    driver.request(X, target, NORMAL, &mut out);
+                    let mut seed = run * 0x9E37_79B9 + 1;
+                    let mut random = || {
+                        seed = seed
+                            .wrapping_mul(0x5851_F42D_4C95_7F2D)
+                            .wrapping_add(0x1405_7B7E);
+                        (seed >> 33) as f64 / f64::from(1u32 << 31)
+                    };
+                    for _ in 0..STEPS {
+                        if !driver.advance(&mut out, |_| true, &mut random) {
+                            *counts.entry("refused").or_default() += 1;
+                            break;
+                        }
+                        if driver.actors[&X].current == target {
+                            reached += 1;
+                            break;
+                        }
+                    }
+                }
+                let row = match reached {
+                    0 => "R58T",
+                    RUNS => continue,
+                    _ => "R58U",
+                };
+                *counts.entry(row).or_default() += 1;
+                rows.entry(row).or_default().push(format!("{target:08X}"));
+            }
+            for (row, targets) in rows {
+                *counts
+                    .entry(if row == "R58T" { "loops_T" } else { "loops_U" })
+                    .or_default() += 1;
+                println!(
+                    "{row}\t{:016X}\t{home:08X}\t{}\t{}",
+                    entry.tgi().instance,
+                    targets.len(),
+                    targets.join(" ")
+                );
+            }
+        }
+    }
+    println!("R58V\t{counts:?}");
+    anyhow::ensure!(counts.contains_key("pairs"), "no installed graphs");
+    Ok(())
+}

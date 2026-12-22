@@ -541,7 +541,7 @@ fn play_stop_and_replacement_share_the_entry_but_next_waits_for_the_last_track()
     let mut driver = fixture();
     let mut branch = state(
         3,
-        &[],
+        &[3],
         vec![
             playback(Some(11), &[1]),
             playback(None, &[2]),
@@ -673,7 +673,7 @@ fn a_prop_whose_resource_is_not_found_creates_nothing_and_the_pass_goes_on() {
 #[test]
 fn play_on_an_object_without_animation_is_skipped_and_not_awaited() {
     let mut driver = fixture();
-    let mut branch = state(3, &[], vec![playback(Some(11), &[]), Action::Next(3)]);
+    let mut branch = state(3, &[3], vec![playback(Some(11), &[]), Action::Next(3)]);
     branch.roots = vec![0, 1];
     Arc::get_mut(&mut driver.graph)
         .unwrap()
@@ -2078,6 +2078,165 @@ fn only_the_leading_clip_of_an_entry_takes_the_place_of_a_queued_bridge_wait() {
     assert!(both(node(own, 0x60, 0)));
 }
 
+/// The fixture with a loop in state 4 that names 2 next and that no path
+/// crosses, and with the exits of 4 and 2 in place of the usual ones.
+fn looping(exits: &[u32], between: &[u32]) -> SavedDriver {
+    let mut driver = fixture();
+    let graph = Arc::get_mut(&mut driver.graph).unwrap();
+    let round = state(0x109, exits, vec![Action::Next(2)]);
+    graph.transitions.insert(4, round);
+    graph.transitions.insert(2, state(0, between, vec![]));
+    subscribe(&mut driver);
+    driver
+}
+
+#[test]
+fn a_loop_on_the_way_to_a_target_does_not_start_its_round() {
+    let mut driver = looping(&[2, 5], &[4]);
+    let mut out = Frame::default();
+    assert_eq!(driver.request(22, 4, NORMAL, &mut out), 0);
+    assert_eq!(driver.request(22, 5, NORMAL, &mut out), 0);
+    events(&mut out);
+    while driver.actors[&22].current != 4 {
+        assert!(driver.needs_update());
+        step(&mut driver, &mut out);
+    }
+    // From 2 no path leads to 5, so its round would strand the actor there.
+    step(&mut driver, &mut out);
+    assert_eq!(driver.actors[&22].current, 5);
+}
+
+#[test]
+fn a_loop_without_a_target_starts_its_round_and_a_state_it_cannot_reach_is_no_round() {
+    // Without a round and a way back the loop state follows itself.
+    for (exits, next) in [(vec![2, 5], 2), (vec![5], 4)] {
+        let mut driver = looping(&exits, &[4]);
+        let mut out = Frame::default();
+        let _ = driver.enter(22, 4, &mut out);
+        step(&mut driver, &mut out);
+        assert_eq!(driver.actors[&22].current, 4);
+        assert_eq!(driver.actors[&22].pending, next);
+    }
+}
+
+#[test]
+fn a_target_without_a_path_gives_way_to_the_next_one() {
+    let mut driver = looping(&[2, 5], &[4]);
+    let mut out = Frame::default();
+    let mut role = driver.take_playback(22);
+    role.current = 2;
+    role.dirty = true;
+    role.destination = Some(Request {
+        state: 5,
+        flags: NORMAL,
+    });
+    role.queue.push_back(Request {
+        state: 4,
+        flags: NORMAL,
+    });
+    driver.actors.insert(22, role);
+    // Only the loop leads from 2 to 5.
+    assert_eq!(step(&mut driver, &mut out), []);
+    assert_eq!(step(&mut driver, &mut out)[..1], [(3, 4)]);
+
+    let mut role = driver.take_playback(22);
+    (role.current, role.pending, role.loop_state) = (2, 0, 0);
+    role.dirty = true;
+    role.destination = Some(Request {
+        state: 5,
+        flags: NORMAL,
+    });
+    driver.actors.insert(22, role);
+    // With an empty queue the actor is idle and says so.
+    assert_eq!(step(&mut driver, &mut out), [(11, 22), (11, 2)]);
+    assert!(driver.actors[&22].destination.is_none() && !driver.needs_update());
+}
+
+#[test]
+fn an_actor_inside_a_round_returns_to_the_loop_if_only_that_leads_to_the_target() {
+    let mut driver = looping(&[2, 5], &[4]);
+    let mut out = Frame::default();
+    let mut role = driver.take_playback(22);
+    (role.current, role.pending, role.loop_state) = (2, 0, 4);
+    role.dirty = true;
+    role.destination = Some(Request {
+        state: 5,
+        flags: NORMAL,
+    });
+    driver.actors.insert(22, role);
+    step(&mut driver, &mut out);
+    assert_eq!(driver.actors[&22].current, 4);
+    step(&mut driver, &mut out);
+    assert_eq!(driver.actors[&22].current, 5);
+}
+
+#[test]
+fn a_request_without_a_path_changes_nothing_and_answers_nothing() {
+    // The actor stands in 5, stands in 2 or already has a target.
+    for (current, loop_state, target) in [(5, 0, None), (2, 0, None), (5, 0, Some(3))] {
+        let mut driver = looping(&[2, 5], &[4]);
+        let graph = Arc::get_mut(&mut driver.graph).unwrap();
+        for state in [3, 5] {
+            graph
+                .transitions
+                .get_mut(&state)
+                .unwrap()
+                .successors
+                .clear();
+        }
+        let mut out = Frame::default();
+        let mut role = driver.take_playback(22);
+        (role.current, role.pending, role.loop_state) = (current, 0, loop_state);
+        role.destination = target.map(|state| Request { state, flags: 0 });
+        let before = role.dirty;
+        driver.actors.insert(22, role);
+        out.bridge = Some((123, 22));
+        let state = if current == 2 { 5 } else { 1 };
+        assert_eq!(driver.request(22, state, NORMAL | CLEAR, &mut out), 0);
+        out.bridge = None;
+        let role = &driver.actors[&22];
+        assert_eq!(role.destination.map(|r| r.state), target);
+        assert_eq!(role.dirty, before);
+        assert!(role.queue.is_empty() && role.callbacks.is_empty());
+        assert_eq!((role.current, role.pending), (current, 0));
+        assert!(events(&mut out).is_empty() && !driver.needs_update());
+    }
+}
+
+#[test]
+fn the_path_of_a_queued_request_begins_where_the_last_one_ends() {
+    let mut driver = looping(&[2, 5], &[4]);
+    let mut out = Frame::default();
+    // 5 leads to 3 only, so 4 is reached from there and not from 5.
+    assert_eq!(driver.request(22, 5, NORMAL | REENTER, &mut out), 0);
+    let graph = Arc::get_mut(&mut driver.graph).unwrap();
+    graph.transitions.get_mut(&5).unwrap().successors.clear();
+    assert_eq!(driver.request(22, 4, NORMAL, &mut out), 0);
+    assert!(driver.actors[&22].queue.is_empty());
+}
+
+#[test]
+fn a_request_inside_the_round_leaves_at_once_unless_the_loop_is_explicit() {
+    for (flags, way) in [(9, vec![4, 5]), (0x109, vec![4, 5])] {
+        let mut driver = looping(&[2, 5], &[4]);
+        let graph = Arc::get_mut(&mut driver.graph).unwrap();
+        graph.transitions.get_mut(&4).unwrap().flags = flags;
+        let mut out = Frame::default();
+        let mut role = driver.take_playback(22);
+        (role.current, role.pending, role.loop_state) = (2, 0, 4);
+        driver.actors.insert(22, role);
+        assert_eq!(driver.request(22, 5, NORMAL, &mut out), 0);
+        let role = &driver.actors[&22];
+        let explicit = flags & EXPLICIT != 0;
+        assert_eq!((role.pending == 4, role.loop_state), (!explicit, 4));
+        for current in way {
+            assert!(driver.needs_update());
+            step(&mut driver, &mut out);
+            assert_eq!(driver.actors[&22].current, current);
+        }
+    }
+}
+
 #[test]
 fn another_object_in_a_role_keeps_its_transition_and_the_clip_it_waits_for() {
     let (mut driver, mut out) = playing_in_the_first_state(3);
@@ -2199,4 +2358,60 @@ fn a_bridge_wait_survives_a_save_and_its_answer_does_too() {
     assert!(!restored.needs_update());
     assert!(restored.resume_bridge(22));
     assert_eq!(control(&restored), 0);
+}
+
+/// A Sim breathing on its feet or on a dining chair, on its way back to the
+/// loop state with a target beyond it: a script or another driver waits for
+/// that target. The loop state names a state of its own round next.
+#[test]
+#[ignore = "uses local JAZZ package"]
+fn installed_idle_loops_let_go_of_a_sim_that_is_asked_elsewhere() -> Result<()> {
+    let root = std::env::var("OPENHOOD_GAME_DIR")?;
+    let package =
+        oh_dbpf::Package::open(std::path::Path::new(&root).join("Game/Bin/Jazz/JazzData.package"))?;
+    let x = 0x050c_5d67;
+    for (instance, home, round, target) in [
+        // idle: standing_idle to standing
+        (0xe9a2_077e_d456_29ff, 0x7c34_5e4e, 0x5b19_7a4e, 0xa048_2d0d),
+        // ChairDining: SitIdles to RouteFail
+        (0x446c_9ce1_af1b_84b7, 0xeb52_5b1c, 0x4da1_92aa, 0xe9a4_4068),
+    ] {
+        let entry = package
+            .entries()
+            .iter()
+            .find(|entry| {
+                entry.tgi.type_id == oh_formats::save_native::sacs::GRAPH_TYPE
+                    && entry.tgi.instance == instance
+            })
+            .context("installed graph")?;
+        let graph = Arc::new(oh_formats::save_native::sacs::parse_graph_definitions(
+            &package.read(entry)?,
+        )?);
+        let mut driver = SavedDriver::new_runtime(entry.tgi, graph, -2);
+        let mut out = Frame::default();
+        subscribe(&mut driver);
+        driver.set_actor(x, 801);
+        let mut role = driver.take_playback(x);
+        (role.current, role.pending, role.loop_state) = (round, home, 0);
+        driver.actors.insert(x, role);
+        out.bridge = Some((123, x));
+        assert_eq!(driver.request(x, target, NORMAL, &mut out), 0);
+        out.bridge = None;
+        let mut seen = Vec::new();
+        for _ in 0..200 {
+            driver.advance(&mut out, |_| true, || 0.);
+            seen.extend(events(&mut out));
+            // Every clip plays to its end between two updates.
+            out.changes.clear();
+            if seen.contains(&(3, target)) {
+                break;
+            }
+        }
+        let entered: Vec<_> = seen.iter().filter(|e| e.0 == 3).take(12).collect();
+        assert!(
+            seen.contains(&(3, target)),
+            "{instance:016X} never reaches {target:08X}: {entered:08X?}"
+        );
+    }
+    Ok(())
 }

@@ -280,6 +280,13 @@ impl Playback {
         }
     }
 
+    /// Keeps the bridge of a request until the actor reaches `state`.
+    fn remember_bridge(&mut self, state: u32, out: &Frame) {
+        if let Some((handle, name)) = out.bridge {
+            self.callbacks.push((state, Bridge::Live(handle, name)));
+        }
+    }
+
     pub(super) fn into_bridges(self) -> impl Iterator<Item = Bridge> {
         self.callbacks.into_iter().map(|(_, bridge)| bridge)
     }
@@ -673,12 +680,10 @@ impl SavedDriver {
         if !self.graph.states.contains(&state) {
             return -3;
         }
-        if let Some((handle, name)) = out.bridge {
-            playback.callbacks.push((state, Bridge::Live(handle, name)));
-        }
         if playback.destination.is_none() && playback.loop_state == state
             || flags & DUPLICATE == 0 && playback.destination.is_some_and(|r| r.state == state)
         {
+            playback.remember_bridge(state, out);
             return 0;
         }
         let priority = flags as i32 / 0x1000;
@@ -688,19 +693,20 @@ impl SavedDriver {
                 DriverSource::Runtime { _priority, .. } => *_priority = priority,
             }
         }
-        let from = if playback.loop_state != 0 {
-            playback.loop_state
-        } else if playback.current != 0 {
-            playback.current
-        } else {
-            playback.pending
-        };
+        let (from, direct) = self.start_of_path(playback, flags & CLEAR != 0);
         if from == state && flags & REENTER == 0 {
+            playback.remember_bridge(state, out);
             Self::notify_bridge(playback, state, false, out);
             self.emit(&mut out.events, 3, state);
             self.emit(&mut out.events, 5, actor);
             return 0;
         }
+        let Some(edge) = next_edge(&self.graph, from, state, Way::ToTarget) else {
+            // The original drops such a request without any answer too.
+            self.trace_no_path(actor, from, state);
+            return 0;
+        };
+        playback.remember_bridge(state, out);
         if flags & INTERRUPT_LOCAL != 0 {
             flags &= !INTERRUPT_LOCAL;
             if playback.playing {
@@ -719,12 +725,64 @@ impl SavedDriver {
                 .is_some_and(|r| r.flags & WAIT_BRIDGE == 0);
         } else {
             self.start(actor, playback, request, out);
-            if playback.current != 0 {
-                playback.pending = next_edge(&self.graph, from, state, Way::ToTarget).unwrap_or(0);
-                playback.loop_state = 0;
+            if direct {
+                playback.pending = edge;
+                if playback.current == playback.loop_state {
+                    playback.loop_state = 0;
+                }
             }
         }
         0
+    }
+
+    /// The state the path of a new request begins in, and whether the actor
+    /// stands there and can take the first step at once. A request behind
+    /// others begins where they end. One made inside the round of an
+    /// explicit loop begins in the loop state, where the actor returns first.
+    fn start_of_path(&self, p: &Playback, clear: bool) -> (u32, bool) {
+        let last = p.queue.back().copied().or(p.destination);
+        if let Some(last) = last.filter(|_| !clear) {
+            return (last.state, false);
+        }
+        if p.current == 0 {
+            return (p.pending, false);
+        }
+        let explicit = |state: &State| state.flags & EXPLICIT != 0;
+        if p.loop_state != p.current
+            && self
+                .graph
+                .transitions
+                .get(&p.loop_state)
+                .is_some_and(explicit)
+        {
+            return (p.loop_state, false);
+        }
+        (p.current, true)
+    }
+
+    fn trace_no_path(&self, actor: u32, from: u32, target: u32) {
+        #[cfg(native_stubs)]
+        if crate::saved_native_reader::sacs::query_trace() {
+            let graph = self.definition().0;
+            eprintln!(
+                "SACS_NO_PATH graph={:08X}:{:08X}:{:016X} actor={actor:08X} from={from:08X} target={target:08X}",
+                graph.type_id, graph.group, graph.instance
+            );
+        }
+        #[cfg(not(native_stubs))]
+        let _ = (actor, from, target);
+    }
+}
+
+/// The next state towards the target of an actor or, inside the round of a
+/// loop, back to the loop.
+fn next_on_the_way(p: &Playback, graph: &GraphDefinitions) -> Option<u32> {
+    match p.destination {
+        Some(request) if p.loop_state == 0 || p.loop_state == p.current => {
+            next_edge(graph, p.current, request.state, Way::ToTarget)
+        }
+        _ if p.loop_state != 0 => next_edge(graph, p.current, p.loop_state, Way::ToLoop),
+        _ => None,
     }
 }
 
@@ -993,12 +1051,22 @@ impl SavedDriver {
             return Ok(());
         }
         if p.pending == 0 {
-            if let Some(request) = p.destination {
-                p.pending = next_edge(&graph, p.current, request.state, Way::ToTarget).unwrap_or(0);
-            }
+            Self::settle_loop(p, &graph);
+            p.pending = next_on_the_way(p, &graph).unwrap_or(0);
         }
         if p.pending == 0 {
             p.dirty = false;
+            if let Some(request) = p.destination.take() {
+                // No path leads there: the next target takes its place.
+                self.trace_no_path(actor, p.current, request.state);
+                if let Some(&request) = p.queue.front() {
+                    self.start(actor, p, request, out);
+                    p.queue.pop_front();
+                } else if p.loop_state == 0 {
+                    self.emit(&mut out.events, 11, self.actor_id(actor));
+                    self.emit(&mut out.events, 11, p.current);
+                }
+            }
             return Ok(());
         }
         let Some(state) = graph.transitions.get(&p.pending) else {
@@ -1037,7 +1105,11 @@ impl SavedDriver {
         if let Some(destination) = &mut p.destination {
             destination.flags &= !INTERRUPT;
         }
+        // The graph names the state after a loop's own round. On the way to
+        // a target the path decides, and a state no edge leads to is none.
+        let mut own_round = Self::settle_loop(p, &graph);
         if p.destination.is_some_and(|r| r.state == p.current) {
+            own_round = true;
             p.destination = None;
             if let Some(&request) = p.queue.front() {
                 self.start(actor, p, request, out);
@@ -1055,9 +1127,10 @@ impl SavedDriver {
                 );
             }
         }
-        if state.flags & LOOP != 0 && p.destination.is_none() {
-            p.loop_state = p.current;
-            self.loop_settled = true;
+        if state.flags & LOOP != 0 {
+            own_round = p.destination.is_none();
+            p.loop_state = if own_round { p.current } else { 0 };
+            self.loop_settled |= own_round;
         }
         // A one-shot state returns to a state that a path leads to. A loop
         // always has one here, to itself, so it leaves the state as it is.
@@ -1067,6 +1140,10 @@ impl SavedDriver {
         {
             p.returning = p.current;
         }
+        let next = next.filter(|&next| {
+            let again = p.loop_state != 0 && p.current == next;
+            own_round && (again || state.successors.contains(&next))
+        });
         for change in changes {
             match change {
                 TrackChange::Play {
@@ -1112,14 +1189,7 @@ impl SavedDriver {
                 p.playing = false;
             }
         }
-        p.pending = next
-            .or_else(|| {
-                let (target, way) = p
-                    .destination
-                    .map_or((p.loop_state, Way::ToLoop), |r| (r.state, Way::ToTarget));
-                next_edge(&graph, p.current, target, way)
-            })
-            .unwrap_or(0);
+        p.pending = next.or_else(|| next_on_the_way(p, &graph)).unwrap_or(0);
         if state.flags & 0x3f != 0 {
             self.emit(&mut out.events, 3, p.current);
             if !p.playing {
@@ -1132,6 +1202,25 @@ impl SavedDriver {
             self.emit(&mut out.events, 11, p.current);
         }
         Ok(())
+    }
+
+    /// Lets go of the loop once a path leads from inside its round to a
+    /// target elsewhere. Returns whether the round may go on: false while
+    /// the actor first has to return to the loop state.
+    fn settle_loop(p: &mut Playback, graph: &GraphDefinitions) -> bool {
+        let Some(request) = p.destination else {
+            return true;
+        };
+        if p.loop_state == 0 || p.loop_state == request.state {
+            return true;
+        }
+        let looping = |state: &State| state.flags & LOOP != 0;
+        let open = !graph.transitions.get(&p.current).is_some_and(looping)
+            && next_edge(graph, p.current, request.state, Way::ToTarget).is_some();
+        if open {
+            p.loop_state = 0;
+        }
+        open
     }
 
     fn finish_wait(
