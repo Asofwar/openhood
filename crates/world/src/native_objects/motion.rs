@@ -162,7 +162,7 @@ impl NativeObjects {
         let regrouped = std::mem::replace(&mut state.group, group) != group;
         state.location = Some(location);
         self.regroupings += u64::from(regrouped);
-        self.bump_revision();
+        self.touch(guid);
         Some(())
     }
 
@@ -242,7 +242,7 @@ impl NativeObjects {
         for (handle, _, pose) in changes {
             self.store_pose(handle, pose);
         }
-        self.bump_revision();
+        self.touch_handle(handle);
         Some(())
     }
 
@@ -278,7 +278,7 @@ impl NativeObjects {
             transform.position = position;
             self.replace_saved_transform(guid, transform, transform)?;
         } else {
-            self.bump_revision();
+            self.touch(guid);
         }
         let mut state = self.world.get_mut::<NativeObjectState>(entity)?;
         if let Some(location) = &mut state.location {
@@ -301,7 +301,7 @@ impl NativeObjects {
             transform.rotation = rotation;
             self.replace_saved_transform(guid, transform, transform)?;
         } else {
-            self.bump_revision();
+            self.touch(guid);
         }
         let mut state = self.world.get_mut::<NativeObjectState>(entity)?;
         if let Some(location) = &mut state.location {

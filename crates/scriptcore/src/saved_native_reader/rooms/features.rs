@@ -7,7 +7,7 @@ use oh_dbpf::{Package, Tgi};
 use oh_formats::{lot, types};
 
 use super::{query, resource, Lot, Reader, RoomGrid};
-use crate::saved_native_reader::puddles::TileRain;
+use crate::saved_native_reader::{puddles::TileRain, snow};
 
 mod burns;
 pub(crate) mod leaves;
@@ -249,9 +249,10 @@ pub(crate) fn tiles_to(
                 .routing
                 .as_ref()
                 .and_then(|routing| routing.sea_level);
+            let greenhouse = snow::greenhouse_center(reader, id);
             let grid = mounted(reader, package, id)?;
             let weather = if flags & RAIN != 0 {
-                TileRain::mounted(package, id, sea)?
+                TileRain::mounted(package, id, sea, greenhouse)?
             } else {
                 None
             };

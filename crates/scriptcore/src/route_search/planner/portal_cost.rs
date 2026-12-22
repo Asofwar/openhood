@@ -47,6 +47,9 @@ pub(crate) struct PortalObject {
     /// `+0x58`: bit 0 — entry only from the first side, bit 1 — both ends
     /// count as the first side.
     pub(crate) flags: u8,
+    /// `+0x6C`: which of its owner's doors the portal passes, by the owner's
+    /// horse entry slots.
+    pub(crate) door: Option<u32>,
     /// `+0x78`: path types the default ends serve.
     pub(crate) permissions: u64,
     pub(crate) variants: Vec<PortalVariant>,

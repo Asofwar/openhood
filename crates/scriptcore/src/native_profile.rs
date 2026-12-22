@@ -639,27 +639,37 @@ mod tests {
         NESTED.with(|nested| assert!(nested.borrow().is_empty()));
     }
 
+    /// Sleeps and returns how long that really took. On a loaded machine it is
+    /// much longer than asked, so a test takes its upper bounds from this.
+    fn slept(time: std::time::Duration) -> u64 {
+        let start = Instant::now();
+        std::thread::sleep(time);
+        saturating_ns(start.elapsed())
+    }
+
     #[test]
     fn a_scheduler_wait_inside_nested_calls_reaches_no_native_time() {
         let dir = tempfile::tempdir().unwrap();
         let profile = leaked(dir.path().join("profile.tsv"));
         let wait = std::time::Duration::from_millis(40);
-        {
+        let start = Instant::now();
+        let waited = {
             let _outer = call(profile, 0, "Simulator_Run");
             {
                 let _sleep = call(profile, 1, "Simulator_SleepImpl");
-                blocked(|| std::thread::sleep(wait));
+                blocked(|| slept(wait))
             }
-        }
+        };
+        let most = saturating_ns(start.elapsed()) - waited;
         // Outside any open call the wait is simply run.
         assert_eq!(blocked(|| 7), 7);
         let outer_ns = profile.outer_ns.load(Ordering::Relaxed);
-        assert!(outer_ns < 20_000_000, "{outer_ns}");
+        assert!(outer_ns <= most, "{outer_ns} {most}");
         let state = profile.lock();
         for row in ranked(&state.entries) {
-            assert!(row.total_ns < 20_000_000, "{row:?}");
+            assert!(row.total_ns <= most, "{row:?} {most}");
             assert!(row.self_ns <= row.total_ns, "{row:?}");
-            assert!(row.max_ns < 20_000_000, "{row:?}");
+            assert!(row.max_ns <= most, "{row:?} {most}");
         }
         drop(state);
         NESTED.with(|nested| assert!(nested.borrow().is_empty()));
@@ -670,35 +680,35 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let profile = leaked(dir.path().join("profile.tsv"));
         let step = std::time::Duration::from_millis(50);
-        {
+        let start = Instant::now();
+        let (waited, nested) = {
             let _load = call(profile, 0, "Load");
             blocked(|| {
-                std::thread::sleep(step);
-                working(|| {
+                let before = slept(step);
+                let nested = working(|| {
                     let _inner = call(profile, 1, "Inner");
-                    std::thread::sleep(step);
+                    slept(step)
                 });
                 working(|| std::thread::sleep(step));
-                std::thread::sleep(step);
-            });
-        }
+                (before + slept(step), nested)
+            })
+        };
+        let most = saturating_ns(start.elapsed()) - waited;
         let outer_ns = profile.outer_ns.load(Ordering::Relaxed);
         // Two working sections count; the two waits around them do not.
-        // The upper bounds leave room for a loaded machine but stay below the
-        // totals that counting a wait or the nested call twice would give.
-        assert!((100_000_000..170_000_000).contains(&outer_ns), "{outer_ns}");
+        // A counted wait or a nested call counted twice exceeds what is left
+        // of the whole time without the waits.
+        let expected = 100_000_000..=most;
+        assert!(expected.contains(&outer_ns), "{outer_ns} {most}");
         let state = profile.lock();
         let rows = ranked(&state.entries);
         let load = rows.iter().find(|row| row.function == "Load").unwrap();
         let inner = rows.iter().find(|row| row.function == "Inner").unwrap();
-        assert!(
-            load.total_ns >= 100_000_000 && load.total_ns < 170_000_000,
-            "{load:?}"
-        );
+        assert!(expected.contains(&load.total_ns), "{load:?} {most}");
         assert!(inner.total_ns >= 50_000_000, "{inner:?}");
         assert!(
-            load.self_ns >= 50_000_000 && load.self_ns < 95_000_000,
-            "{load:?}"
+            (50_000_000..=most - nested).contains(&load.self_ns),
+            "{load:?} {most} {nested}"
         );
     }
 

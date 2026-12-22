@@ -74,8 +74,8 @@ pub(crate) struct ActiveClip {
     pub end: ClipEnd,
     /// Set once if the clip has events that look for roles of its driver.
     pub names_roles: std::sync::OnceLock<()>,
-    /// The graph holds its poses: a clip that has ended keeps its effects
-    /// until its track takes another clip or stops.
+    /// The clip holds its pose: once it has ended it keeps its effects until
+    /// its track takes another clip or stops.
     pub holds_pose: bool,
     pub names: EventNames,
 }

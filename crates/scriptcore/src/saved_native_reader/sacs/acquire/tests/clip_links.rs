@@ -1166,6 +1166,44 @@ fn a_graph_that_holds_poses_keeps_the_effect_of_an_ended_clip() -> Result<()> {
     Ok(())
 }
 
+/// Whether the effect of a clip of `priority` is there after its end.
+fn outlives_its_clip(priority: u32, sacs: bool) -> Result<bool> {
+    stage!(
+        handle,
+        &[(EFFECT, 1, 0., &sparks(HELD))],
+        |graph: &mut GraphDefinitions| graph.priority = priority
+    );
+    // The clip takes the priority of the graph.
+    active(|reader| {
+        let objects = [HOST, ITEM, SHELF].map(|guid| {
+            let handle = reader.world.handle_for_guid(guid).unwrap();
+            let mut object = reader.world.get(handle).unwrap().clone();
+            object.sacs = sacs;
+            object
+        });
+        reader.world = NativeObjects::from_saved(objects)?;
+        Ok::<_, anyhow::Error>(())
+    })?;
+    enter(handle);
+    let first = effect().expect("an effect");
+    play_out();
+    let left = effect();
+    assert!(left.is_none() || left == Some(first));
+    assert_eq!(reader::stop_all_animation(HOST), 0);
+    play_out();
+    assert_eq!(effect(), None);
+    assert_eq!(unsupported(), [""; 0]);
+    Ok(left.is_some())
+}
+
+#[test]
+fn a_clip_of_the_usual_priority_holds_its_effect_on_an_object_with_sacs() -> Result<()> {
+    assert!(outlives_its_clip(10_000, true)?);
+    assert!(!outlives_its_clip(10_000, false)?);
+    assert!(!outlives_its_clip(17_500, true)?);
+    Ok(())
+}
+
 #[test]
 fn an_effect_in_a_role_outlives_its_clip() -> Result<()> {
     stage!(

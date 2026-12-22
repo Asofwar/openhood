@@ -89,7 +89,7 @@ pub(super) fn reindex_moved(
 /// where it is, unless the vehicle has `joined` another manager.
 #[cfg(native_stubs)]
 fn pose_changed(reader: &mut Reader, guid: u64, before: Option<NativeWorldPose>, joined: bool) {
-    reader.query_revision = reader.query_revision.wrapping_add(1);
+    reader.touch(guid);
     let left = !joined && is_loose_vehicle(reader, guid);
     if builds_shape(reader, guid) {
         if !left {
@@ -324,6 +324,7 @@ pub(super) fn place_shapes(reader: &mut Reader, guid: u64, anywhere: bool) {
                 shape_pose: Some(&mut *poses),
                 created: reader.dynamic.contains_key(&guid),
                 revision: &mut reader.query_revision,
+                changes: &mut reader.query_changes,
                 exterior: None,
                 copies: &[],
             };
@@ -403,10 +404,7 @@ fn build_anew(reader: &mut Reader, guid: u64, lot: Option<u64>, level: Option<i3
     let poses = reader.shape_poses.get_mut(&guid);
     let before = poses.as_ref().map(|poses| poses.registered);
     let cause = match registered {
-        Ok(complete) => {
-            if !complete {
-                trace_carry_refused(guid, "missing_floor", before, after, lot, level);
-            }
+        Ok(()) => {
             if let (Some(poses), Some(after)) = (poses, after) {
                 poses.registered = after;
             }
@@ -535,15 +533,7 @@ pub(super) fn place_created(reader: &mut Reader, guid: u64) {
     };
     let refused = match first {
         Ok(None) => return routing.withdraw_created(guid),
-        Ok(Some((place, shapes))) => match routing.register_created(guid, place, shapes) {
-            Ok(complete) => {
-                if !complete {
-                    trace_carry_refused(guid, "missing_floor", None, after, lot, level);
-                }
-                return;
-            }
-            Err(cause) => Some(cause),
-        },
+        Ok(Some((place, shapes))) => routing.register_created(guid, place, shapes).err(),
         Err(cause) => Some(cause),
     };
     if let Some(cause) = refused {
