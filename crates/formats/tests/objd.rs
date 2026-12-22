@@ -254,6 +254,7 @@ fn water_routing_reads_the_first_subcategory_mask_after_both_categories() {
             (1, 1 << 9, false),
             (1, 1 << 16, false),
             (1, 1 << 37 | 1 << 8, true),
+            (1, 1 << 55, true),
         ] {
             let mut body = 0u32.to_le_bytes().to_vec();
             let pos = placed_catalog_fields(&mut body, version, 0, 1);
@@ -266,6 +267,8 @@ fn water_routing_reads_the_first_subcategory_mask_after_both_categories() {
             }
             let bytes = keyed_resource(version, body, &[OBJK]);
             assert_eq!(objd::catalog_blocks_water(&bytes).unwrap(), expected);
+            let stroller = mask == 1 << 55;
+            assert_eq!(objd::catalog_is_stroller(&bytes).unwrap(), stroller);
         }
     }
 }
