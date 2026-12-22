@@ -14,12 +14,16 @@ use std::{ffi::c_void, ptr};
 
 mod blueprint;
 mod gesture;
+mod grid;
 mod history;
 mod parcel;
 mod scene;
 mod structure;
 pub(crate) use super::lot_terrain::tools::{brush_ready, Stroke};
 pub(crate) use gesture::{build, finish_area, roof_selection, Gesture};
+pub(crate) use grid::aim;
+#[cfg(test)]
+pub(super) use grid::on_floor;
 pub(crate) use history::terrain;
 pub(super) use history::History;
 pub(crate) use history::{change_history, flush, replace, report, submit_finish};
