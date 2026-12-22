@@ -9,6 +9,8 @@ use oh_world::native_objects::{rotate_vector, slot_rotation, NativeTransform};
 enum Edit {
     Matrix(NativeTransform),
     Level(NativeTransform),
+    /// The object keeps its point, lot, level and room.
+    Height(f32),
     Rotation([f32; 4]),
     Position([f32; 3]),
 }
@@ -78,10 +80,14 @@ fn apply(reader: &mut Reader, guid: u64, edit: Edit) -> Option<()> {
         Edit::Matrix(pose) | Edit::Level(pose) => {
             local = relative(pose);
             local.parent = old.parent;
-            if let (Edit::Matrix(_), Some(at)) = (edit, &mut location) {
+            if let (Edit::Matrix(_), Some(at)) = (&edit, &mut location) {
                 at.flags &= !0x80
             }
             matrix_changes(old, local)
+        }
+        Edit::Height(y) => {
+            local.position[1] = y;
+            old.position != local.position
         }
         Edit::Rotation(rotation) => {
             local.rotation = relative(NativeTransform {
@@ -121,7 +127,8 @@ fn apply(reader: &mut Reader, guid: u64, edit: Edit) -> Option<()> {
         return None;
     }
     // The Location of an attached object is that of its root.
-    let moved = changed && reference.is_none() && old.position != local.position;
+    let keeps_place = matches!(edit, Edit::Height(_));
+    let moved = changed && !keeps_place && reference.is_none() && old.position != local.position;
     let before = subtree_insertions(reader, guid);
     let bases = super::child_bases(reader, guid);
     let world = &mut reader.world;
@@ -202,6 +209,15 @@ pub(in crate::saved_native_reader) fn place_pose(
     pose: NativeTransform,
 ) -> Option<()> {
     apply(reader, guid, Edit::Matrix(pose))
+}
+
+/// Lifts or lowers an object that hangs on nothing.
+pub(in crate::saved_native_reader) fn set_height(
+    reader: &mut Reader,
+    guid: u64,
+    y: f32,
+) -> Option<()> {
+    apply(reader, guid, Edit::Height(y))
 }
 
 pub(crate) fn set_object_transform(guid: u64, bytes: [u8; 64]) {

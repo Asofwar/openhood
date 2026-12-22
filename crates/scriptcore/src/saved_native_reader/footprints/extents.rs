@@ -57,6 +57,12 @@ impl PlantFrame {
             .collect()
     }
 
+    /// How far the plant gets from the owner when its own areas get so far.
+    pub(super) fn reach(&self, own: f32) -> f32 {
+        let [[c, s], [x, z]] = [self.axis, self.origin];
+        c.hypot(s) * own + x.hypot(z)
+    }
+
     pub(super) fn project(&self, [x, z]: [f32; 2]) -> [f32; 2] {
         let [c, s] = self.axis;
         [

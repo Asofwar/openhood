@@ -33,6 +33,17 @@ pub(crate) fn instances<'a>(
     with_frames(frames(reader, object), points)
 }
 
+/// How far the areas of the object get from it when a single instance of them
+/// gets so far.
+pub(super) fn reach(reader: &super::Reader, object: u64, own: f32) -> f32 {
+    let frames = frames(reader, object);
+    if frames.is_empty() {
+        return own;
+    }
+    let distances = frames.iter().map(|frame| frame.reach(own));
+    distances.fold(0., f32::max)
+}
+
 fn frames(reader: &super::Reader, object: u64) -> &[PlantFrame] {
     reader
         .components

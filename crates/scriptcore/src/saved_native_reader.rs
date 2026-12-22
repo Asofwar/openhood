@@ -350,6 +350,8 @@ pub(crate) struct Reader {
     #[cfg(native_stubs)]
     terrain_edits: HashMap<u64, lot_terrain::Surface>,
     #[cfg(native_stubs)]
+    terrain_objects: lot_terrain::objects::Known,
+    #[cfg(native_stubs)]
     tool_history: tool_edit::History,
     global_object_group: u64,
     pub(crate) locations: location_events::Locations,
@@ -948,6 +950,8 @@ impl SavedNativeReader {
             lot_focus: lot_focus::Focus::new(),
             #[cfg(native_stubs)]
             terrain_edits: HashMap::new(),
+            #[cfg(native_stubs)]
+            terrain_objects: Default::default(),
             #[cfg(native_stubs)]
             tool_history: tool_edit::History::default(),
             global_object_group,

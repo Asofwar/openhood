@@ -67,7 +67,7 @@ pub(crate) fn brush_ready(tool: u32, key: Tgi) -> bool {
 
 impl TerrainChange {
     pub(in crate::saved_native_reader) fn prepare(
-        reader: &Reader,
+        reader: &mut Reader,
         id: u64,
         stroke: Stroke<'_>,
     ) -> Result<Option<Self>> {

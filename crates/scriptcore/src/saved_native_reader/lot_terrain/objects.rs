@@ -4,10 +4,7 @@
 //! they stand on. A plant and an object that can stand on a slope follow the
 //! ground and keep their point, level and facing.
 
-use std::{
-    collections::BTreeSet,
-    sync::{Mutex, PoisonError},
-};
+use std::collections::{BTreeSet, HashMap};
 
 use anyhow::{Context, Result};
 use oh_dbpf::{Package, Tgi};
@@ -16,14 +13,18 @@ use oh_formats::{
     objd::{self, build},
     types,
 };
-use oh_world::native_objects::{NativeObjectState, NativeTransform};
+use oh_world::native_objects::NativeObjectState;
 
 use super::super::{
-    footprints::pair, lot_queries::with_world, motion, offscreen_road::slope, sight,
-    wall_placement, Reader,
+    footprints::{self, pair, ObjectFootprint},
+    lot_queries::with_world,
+    motion,
+    offscreen_road::slope,
+    sight, wall_placement, Reader,
 };
 use super::bytes;
 use crate::{
+    footprints::{reach, read_resources},
     route_plan::Unsupported,
     route_search::{
         planner::world_grid::{bounds, overlap},
@@ -37,7 +38,7 @@ type Point = [f32; 2];
 
 /// What the object does when the ground under it changes.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(in crate::saved_native_reader) enum Rest {
+enum Rest {
     Stays,
     /// It stands right on the ground.
     Ground,
@@ -63,12 +64,74 @@ pub(in crate::saved_native_reader) enum Rest {
 struct Standing {
     guid: u64,
     position: [f32; 3],
-    /// `None` when the areas cannot be read. Then only the point counts.
-    outlines: Option<Vec<Vec<Point>>>,
+    /// With their bounds. `None` when the areas cannot be read. Then only the
+    /// point counts.
+    outlines: Option<Vec<(Vec<Point>, [f32; 4])>>,
     point: Point,
-    /// Refuses an edit of its tiles. `None` when that cannot be told.
-    blocks: Option<bool>,
+    /// Refuses an edit of its tiles.
+    blocks: bool,
     rest: Rest,
+}
+
+type Keys = [Option<Tgi>; 2];
+
+/// What every edit of a session asks again, and the notes it has written.
+#[derive(Default)]
+pub(in crate::saved_native_reader) struct Known {
+    /// `None` for resources that cannot be read.
+    reaches: HashMap<Keys, Option<Reach>>,
+    /// Whether the product is a building shell.
+    shells: HashMap<Tgi, bool>,
+    written: BTreeSet<&'static str>,
+}
+
+#[derive(Clone, Copy)]
+struct Reach {
+    /// The number of placement areas, `None` without their resource.
+    areas: Option<usize>,
+    distance: f32,
+}
+
+impl Known {
+    fn reach(&mut self, keys: Keys) -> Option<Reach> {
+        *self.reaches.entry(keys).or_insert_with(|| {
+            let [placement, slots] = read_resources(keys).ok()?;
+            let areas = placement.as_ref().map(|resource| resource.areas.len());
+            let placement = placement.iter().flat_map(|resource| &resource.areas);
+            let slots = slots.iter().flat_map(|resource| &resource.slots);
+            let outlines = placement.chain(slots).map(|area| area.points.as_slice());
+            Some(Reach {
+                areas,
+                distance: reach(outlines),
+            })
+        })
+    }
+
+    /// Whether the areas of the object certainly end before a point so far from
+    /// it. That needs no outline.
+    fn misses(&mut self, reader: &Reader, object: &NativeObjectState, distance: f32) -> bool {
+        /// The pivot of a diagonal object lies up to 0.55 m from its place.
+        const PIVOT: f32 = 0.55;
+        let guid = object.guid;
+        if object.spatial.sim
+            || reader.lanes.contains_key(&guid)
+            || reader.world.dynamic_footprint(guid, false).is_some()
+        {
+            return false;
+        }
+        let own = match reader.footprints.get(&guid) {
+            None => return !object.spatial.footprint,
+            Some(ObjectFootprint::Unavailable) => None,
+            Some(ObjectFootprint::Loaded(state)) => Some(state.reach()),
+            Some(ObjectFootprint::Created(keys, _)) => self.reach(*keys).map(|r| r.distance),
+            // Another number of areas means that the game made them itself.
+            Some(ObjectFootprint::Saved(saved)) => self
+                .reach(saved.resources)
+                .filter(|r| r.areas.map_or(true, |n| n == saved.states[0].len()))
+                .map(|r| r.distance),
+        };
+        own.is_some_and(|own| distance > footprints::reach(reader, guid, own) + PIVOT)
+    }
 }
 
 /// What stands on the ground level of a lot near the edited vertices.
@@ -110,49 +173,47 @@ impl Standing {
         let square = [[x, z], [end_x, z], [end_x, end_z], [x, end_z]];
         outlines
             .iter()
-            .any(|outline| bounds(outline).is_some_and(|b| overlap(&square, area, outline, b)))
+            .any(|(outline, bounds)| overlap(&square, area, outline, *bounds))
     }
 }
 
 impl Objects {
-    /// Everything that reaches into the tiles around the vertices.
+    /// Everything that reaches into the tiles around the vertices. A lot
+    /// without routing data is edited without its objects.
     pub(super) fn read(
-        reader: &Reader,
+        reader: &mut Reader,
         package: &Package,
         id: u64,
         [low, high]: [[u32; 2]; 2],
-    ) -> Result<Self> {
+    ) -> Self {
         let area = tiles(low, high);
-        let found = with_world(reader, Some(package), |world| {
+        let candidates = candidates(reader, id, area);
+        for &guid in &candidates {
+            footprints::load_saved(reader, guid);
+            footprints::load_created(reader, guid);
+        }
+        let near = with_world(reader, Some(package), |world| {
             let lot = world.lot(id).ok_or(Unsupported)?;
-            let mut found = Vec::new();
-            for object in reader.world.iter() {
-                let Some(standing) = outlines(reader, world, lot, object)? else {
-                    continue;
-                };
-                if standing.reaches(area) {
-                    found.push(standing.decide(reader, world, object));
-                }
-            }
-            Ok(found)
+            let objects = candidates.iter().filter_map(|&guid| {
+                let object = reader.world.get(reader.world.handle_for_guid(guid)?)?;
+                let standing = outlines(reader, world, lot, object)?;
+                let reaches = standing.reaches(area);
+                reaches.then(|| standing.decide(reader, world, object))
+            });
+            Ok(objects.collect())
         });
-        found
-            .ok()
-            .context("unreadable objects on the lot")
-            .map(|near| Self { lot: id, near })
+        let near = near.unwrap_or_else(|Unsupported| {
+            note(reader, id, "routing");
+            Vec::new()
+        });
+        Self { lot: id, near }
     }
 
     /// Whether an object refuses an edit of the four tiles around the vertex.
-    /// One that cannot be read refuses it too.
     pub(super) fn refuse(&self, vertex: [u32; 2]) -> bool {
         let area = tiles(vertex, vertex);
-        let mut near = self.near.iter().filter(|object| object.reaches(area));
-        near.any(|object| {
-            object.blocks.unwrap_or_else(|| {
-                note(object.guid, "unread");
-                true
-            })
-        })
+        let mut blocking = self.near.iter().filter(|object| object.blocks);
+        blocking.any(|object| object.reaches(area))
     }
 
     /// Those that follow the ground at the vertices, which still has its old
@@ -164,6 +225,7 @@ impl Objects {
         vertices: impl Iterator<Item = ([u32; 2], bool)> + Clone,
     ) -> Vec<Follower> {
         let mut followers = Vec::new();
+        let mut shell = None;
         for object in &self.near {
             let afloat = object.rest == Rest::Afloat;
             let mut vertices = vertices.clone().filter(|&(_, raised)| raised || afloat);
@@ -188,7 +250,7 @@ impl Objects {
                     .map(|over| Lift::Wall(self.lot, over))
                     .ok_or("wall"),
                 Rest::UnderCeiling(below) => {
-                    if has_shell(reader, package, self.lot) {
+                    if *shell.get_or_insert_with(|| has_shell(reader, self.lot)) {
                         Err("shell")
                     } else {
                         Ok(Lift::Ceiling(self.lot, below))
@@ -201,7 +263,7 @@ impl Objects {
             };
             match lift {
                 Ok(lift) => followers.push(Follower { guid, lift }),
-                Err(reason) => note(guid, reason),
+                Err(reason) => note(reader, guid, reason),
             }
         }
         followers
@@ -217,7 +279,7 @@ pub(super) fn settle(reader: &mut Reader, followers: &[Follower]) -> Result<()> 
     for follower in followers {
         let guid = follower.guid;
         if let Err(reason) = place(reader, &package, follower) {
-            note(guid, reason);
+            note(reader, guid, reason);
         }
     }
     Ok(())
@@ -232,32 +294,36 @@ fn place(
     if holder.is_some() {
         return Err("held");
     }
-    let [x, _, z] = pose.position;
     let floor = |reader: &Reader| ground(reader, package, pose.position).ok_or("ground");
-    let y = match *lift {
-        Lift::Over(height) => floor(reader)? + height,
+    let (base, height) = match *lift {
+        Lift::Over(height) => (floor(reader)?, height),
         Lift::Water(lot) => {
             let height = water_lift(reader, package, lot, pose.position).ok_or("water")?;
-            floor(reader)? + height
+            (floor(reader)?, height)
         }
         Lift::Ceiling(lot, below) => {
-            ceiling(reader, package, lot, pose.position).ok_or("ceiling")? - below
+            let ceiling = ceiling(reader, package, lot, pose.position).ok_or("ceiling")?;
+            let base = floor(reader)?;
+            (base, ceiling - below - base)
         }
-        Lift::Wall(lot, height) => wall_ground(reader, package, lot, guid).ok_or("wall")? + height,
+        Lift::Wall(lot, height) => {
+            let base = wall_ground(reader, package, lot, guid).ok_or("wall")?;
+            (base, height)
+        }
     };
-    let pose = NativeTransform {
-        position: [x, y, z],
-        ..pose
-    };
-    motion::place_pose(reader, guid, pose).ok_or("place")
+    motion::set_height(reader, guid, base + height).ok_or("place")?;
+    // The Location keeps the height over the ground.
+    let stored = reader.components.get(&guid).map_or(0., |c| c.elevation);
+    if stored != height {
+        reader.components.entry(guid).or_default().elevation = height;
+    }
+    Ok(())
 }
 
 /// An edit of the ground is answered even when one object near it is not. Each
-/// reason is written once, and no call counts as unsupported.
-fn note(guid: u64, reason: &'static str) {
-    static WRITTEN: Mutex<BTreeSet<&'static str>> = Mutex::new(BTreeSet::new());
-    let mut written = WRITTEN.lock().unwrap_or_else(PoisonError::into_inner);
-    if written.insert(reason) {
+/// reason is written once a session, and no call counts as unsupported.
+fn note(reader: &mut Reader, guid: u64, reason: &'static str) {
+    if reader.terrain_objects.written.insert(reason) {
         eprintln!("TERRAIN_NOTE object={guid:016X} stays reason={reason}");
     }
 }
@@ -281,23 +347,29 @@ fn ceiling(reader: &Reader, package: &Package, lot: u64, at: [f32; 3]) -> Option
 
 /// Whether a building shell stands on the lot. Its rooms have ceilings of their
 /// own, which are not established.
-fn has_shell(reader: &Reader, package: &Package, lot: u64) -> bool {
+fn has_shell(reader: &mut Reader, lot: u64) -> bool {
     const SHELL: u32 = 1 << 26;
-    with_world(reader, Some(package), |world| {
-        for object in reader.world.iter() {
-            let placed = object.location;
-            let placed = placed.and_then(|at| reader.location_fields(object, at));
-            if placed.is_some_and(|placed| placed.lot == lot)
-                && world
-                    .catalog(object.guid)?
-                    .is_some_and(|product| product.object_flags & SHELL != 0)
-            {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    })
-    .unwrap_or(true)
+    let mut shells = std::mem::take(&mut reader.terrain_objects.shells);
+    let found = reader.world.iter().any(|object| {
+        let key = object.catalog.filter(|key| key.type_id == types::OBJD);
+        let placed = object.location;
+        let placed = placed.and_then(|at| reader.location_fields(object, at));
+        let (Some(key), Some(placed)) = (key, placed) else {
+            return false;
+        };
+        placed.lot == lot
+            && *shells.entry(key).or_insert_with(|| {
+                let data = crate::object_factory::saved_or_catalog(key);
+                let product = data.map(|data| data.map(|data| objd::routing(&data)));
+                match product {
+                    Ok(None) => false,
+                    Ok(Some(Ok(product))) => product.object_flags & SHELL != 0,
+                    _ => true,
+                }
+            })
+    });
+    reader.terrain_objects.shells = shells;
+    found
 }
 
 /// The ground half a metre behind the object, where the wall stands. An object
@@ -385,42 +457,55 @@ fn water_lift(reader: &Reader, package: &Package, lot: u64, at: [f32; 3]) -> Opt
     .ok()
 }
 
-/// The object with its areas on the ground level of this lot. What a holder
-/// carries goes with the holder, but a Sim has a body of its own.
+/// The objects on the ground level of the lot that may reach into the area. What
+/// a holder carries goes with the holder, but a Sim has a body of its own.
+fn candidates(reader: &mut Reader, lot: u64, [x, z, end_x, end_z]: [f32; 4]) -> Vec<u64> {
+    let mut known = std::mem::take(&mut reader.terrain_objects);
+    let objects = reader.world.iter().filter(|object| {
+        let held = object.transform.is_some_and(|t| t.parent.is_some());
+        let Some(at) = object.location.filter(|_| object.spatial.sim || !held) else {
+            return false;
+        };
+        let placed = reader.location_fields(object, at);
+        let beyond = [x - at.x, at.x - end_x, z - at.z, at.z - end_z];
+        placed.is_some_and(|placed| (placed.lot, placed.level) == (lot, 0))
+            && !known.misses(reader, object, beyond.into_iter().fold(0., f32::max))
+    });
+    let found = objects.map(|object| object.guid).collect();
+    reader.terrain_objects = known;
+    found
+}
+
+/// The object with its areas on the ground level of this lot.
 fn outlines(
     reader: &Reader,
     world: &SavedSearchWorld<'_>,
     lot: &LotView,
     object: &NativeObjectState,
-) -> Result<Option<Standing>, Unsupported> {
+) -> Option<Standing> {
     let guid = object.guid;
     let sim = object.spatial.sim;
-    let held = object.transform.is_some_and(|t| t.parent.is_some());
-    let Some(location) = object.location.filter(|_| sim || !held) else {
-        return Ok(None);
-    };
-    let placed = reader.location_fields(object, location);
-    if !placed.is_some_and(|placed| (placed.lot, placed.level) == (lot.id, 0)) {
-        return Ok(None);
-    }
-    let Some(pose) = reader.world.transform_pose(guid) else {
-        return Ok(None);
-    };
+    let pose = reader.world.transform_pose(guid)?;
     let outlines = if sim {
         pair::body(reader, world, guid, lot, 0).map(|body| vec![body])
     } else {
         let areas = world.pair_outlines(guid, 0);
         areas.map(|areas| areas.into_iter().map(|(points, _)| points).collect())
     };
+    let outlines = outlines.map(|outlines| {
+        let outlines = outlines.into_iter();
+        let bounded = outlines.filter_map(|outline| bounds(&outline).map(|b| (outline, b)));
+        bounded.collect()
+    });
     let point = lot.local(pose.position);
-    Ok(Some(Standing {
+    Some(Standing {
         guid,
         position: pose.position,
         outlines: outlines.ok(),
         point: [point.x, point.z],
-        blocks: None,
+        blocks: false,
         rest: Rest::Stays,
-    }))
+    })
 }
 
 impl Standing {
@@ -433,20 +518,13 @@ impl Standing {
         const ON_CEILING: u32 = 0x400;
         let uneven = slope::stands_on_slope(reader, world, object);
         let solid = object.spatial.model && object.spatial.footprint;
-        self.blocks = if object.spatial.sim {
-            Some(true)
-        } else if !solid {
-            Some(false)
-        } else {
-            let catalog = world.catalog(self.guid);
-            let on_ceiling =
-                catalog.map(|catalog| catalog.is_some_and(|c| c.object_flags & ON_CEILING != 0));
-            match (on_ceiling, &uneven) {
-                (Ok(true), _) | (_, Ok(true)) => Some(false),
-                (Ok(false), Ok(false)) => Some(true),
-                _ => None,
-            }
-        };
+        // One that cannot be read lets the ground be edited.
+        self.blocks = object.spatial.sim
+            || solid
+                && matches!(uneven, Ok(false))
+                && world.catalog(self.guid).is_ok_and(|catalog| {
+                    !catalog.is_some_and(|c| c.object_flags & ON_CEILING != 0)
+                });
         self.rest = match uneven {
             Ok(uneven) => rest(reader, object, uneven),
             Err(Unsupported) => Rest::Unknown("areas"),
@@ -457,11 +535,7 @@ impl Standing {
 
 /// How the object follows the ground. `uneven` tells whether it can stand on
 /// a slope.
-pub(in crate::saved_native_reader) fn rest(
-    reader: &Reader,
-    object: &NativeObjectState,
-    uneven: bool,
-) -> Rest {
+fn rest(reader: &Reader, object: &NativeObjectState, uneven: bool) -> Rest {
     /// Selected by the catalog alone.
     const GROUND_SUBCATEGORY: u64 = 0x8000_0000;
     const GROUND_CATEGORIES: u32 = 0xE00;

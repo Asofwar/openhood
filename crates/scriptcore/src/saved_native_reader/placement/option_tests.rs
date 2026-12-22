@@ -1203,54 +1203,6 @@ fn an_object_on_a_moved_table_blocks_only_its_new_spot() {
     });
 }
 
-/// What the ground carries in a played save already stands as the rule for an
-/// edited ground says, so the rule finds the height again.
-#[test]
-#[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
-fn the_objects_of_the_save_stand_where_the_ground_puts_them() {
-    use crate::saved_native_reader::{
-        lot_queries::with_world, lot_terrain::objects, offscreen_road::slope,
-    };
-    use std::collections::BTreeMap;
-    with_p01(|package| {
-        let readers = READERS.lock().unwrap();
-        let reader = readers.active.as_ref().unwrap();
-        let mut seen: BTreeMap<String, (usize, usize, Vec<String>)> = BTreeMap::new();
-        with_world(reader, Some(package), |world| {
-            for object in reader.world.iter() {
-                let placed = object.location;
-                let placed = placed.and_then(|at| reader.location_fields(object, at));
-                if !placed.is_some_and(|p| p.lot != 0 && p.level == 0) {
-                    continue;
-                }
-                let uneven = slope::stands_on_slope(reader, world, object);
-                let rest = uneven.map(|uneven| objects::rest(reader, object, uneven));
-                let Some(pose) = reader.world.transform_pose(object.guid) else {
-                    continue;
-                };
-                let [x, y, z] = pose.position;
-                let above = world
-                    .floor_height_at(x, z, 0, false)
-                    .map(|ground| y - ground);
-                let entry = seen.entry(format!("{rest:?}")).or_default();
-                entry.0 += 1;
-                if above.map_or(true, |above| above.abs() > 0.001) {
-                    entry.1 += 1;
-                    let key = object.catalog.map_or(0, |key| key.instance);
-                    entry.2.push(format!("{key:X}:{above:?}"));
-                }
-            }
-            Ok(())
-        })
-        .unwrap();
-        for (rest, (count, off, mut list)) in seen {
-            list.sort();
-            list.truncate(25);
-            println!("{rest}: {count}, off the ground {off} {list:?}");
-        }
-    });
-}
-
 /// Sets the Location flag of an object that stands on a roof.
 fn put_on_roof(object: u64) {
     let mut readers = READERS.lock().unwrap();

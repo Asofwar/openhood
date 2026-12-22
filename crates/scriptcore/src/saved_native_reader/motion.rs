@@ -16,7 +16,7 @@ mod edit;
 #[cfg(native_stubs)]
 pub(crate) use edit::set_object_transform;
 #[cfg(native_stubs)]
-pub(super) use edit::{level_pose, matrix, place_pose};
+pub(super) use edit::{level_pose, matrix, place_pose, set_height};
 
 fn facing([x, y, z]: [f32; 3]) -> Option<[f32; 4]> {
     use crate::route_search::radial::normalize;

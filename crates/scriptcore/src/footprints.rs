@@ -408,6 +408,13 @@ impl FootprintState {
         any
     }
 
+    /// How far any of its areas gets from the owner, whatever their flags.
+    #[cfg(native_stubs)]
+    pub(crate) fn reach(&self) -> f32 {
+        let shapes = self.lists.iter().flat_map(|list| &list.shapes);
+        reach(shapes.map(|shape| shape.points.as_slice()))
+    }
+
     /// Whether any active placement area has the requested surface flag.
     #[cfg(native_stubs)]
     pub(crate) fn any_placement_surface(&self, mask: u32) -> bool {
@@ -519,6 +526,13 @@ impl FootprintState {
                 })
         })
     }
+}
+
+/// The distance of the farthest of these object-local points.
+#[cfg(native_stubs)]
+pub(crate) fn reach<'a>(outlines: impl Iterator<Item = &'a [[f32; 2]]>) -> f32 {
+    let distances = outlines.flatten().map(|[x, z]| x.hypot(*z));
+    distances.fold(0., f32::max)
 }
 
 /// Reads both FTPT resources, first from the saved world and then from the

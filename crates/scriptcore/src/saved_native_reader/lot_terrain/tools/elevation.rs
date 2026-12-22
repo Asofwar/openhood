@@ -86,7 +86,7 @@ impl<'a> Grids<'a> {
 }
 
 pub(super) fn level(
-    reader: &Reader,
+    reader: &mut Reader,
     package: &Package,
     lot: &Ground,
     [[x0, z0], [x1, z1]]: [[u32; 2]; 2],
@@ -105,7 +105,7 @@ pub(super) fn level(
 }
 
 pub(super) fn sculpt(
-    reader: &Reader,
+    reader: &mut Reader,
     package: &Package,
     lot: &Ground,
     operation: u32,
@@ -138,7 +138,7 @@ pub(super) fn sculpt(
 }
 
 fn collect(
-    reader: &Reader,
+    reader: &mut Reader,
     package: &Package,
     lot: &Ground,
     points: impl IntoIterator<Item = ([u32; 2], f32)>,
@@ -153,7 +153,7 @@ fn collect(
     let Some(range) = range(points.iter().map(|&(at, _)| at)) else {
         return Ok(None);
     };
-    let objects = Objects::read(reader, package, lot.lot, range)?;
+    let objects = Objects::read(reader, package, lot.lot, range);
     let mut vertices = Vec::new();
     for (at, weight) in points {
         let before = grids.sample(at)?;
@@ -213,7 +213,7 @@ impl Change {
         let edited = edited.map(|edit| (edit.at, edit.before.height != edit.after.height));
         let followers = match range(edited.clone().map(|(at, _)| at)) {
             Some(range) => {
-                Objects::read(reader, package, id, range)?.followers(reader, package, edited)
+                Objects::read(reader, package, id, range).followers(reader, package, edited)
             }
             None => Vec::new(),
         };

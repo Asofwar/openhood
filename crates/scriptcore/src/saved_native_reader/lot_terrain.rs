@@ -152,7 +152,7 @@ fn edit(
         "invalid lot elevation dimensions"
     );
     let old = grid.vertex(point, layer).context("missing ground vertex")?;
-    let objects = Objects::read(reader, package, id, [point; 2])?;
+    let objects = Objects::read(reader, package, id, [point; 2]);
     let heights = [old, target];
     if !constraints::allowed(package, id, &grid, point, layer, heights, &objects)? {
         return Ok(false);

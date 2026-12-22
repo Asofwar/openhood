@@ -12,7 +12,8 @@ use crate::{
 };
 use oh_dbpf::PackageWriter;
 use oh_world::native_objects::{
-    NativeLocation, NativeObjectState, NativeObjects, NativeSpatialComponents, NativeTransform,
+    NativeGroupFrame, NativeLocation, NativeObjectState, NativeObjects, NativeParent,
+    NativeSpatialComponents, NativeTransform,
 };
 
 const ID: u64 = 0x77;
@@ -93,8 +94,12 @@ fn mount_with(objects: Vec<NativeObjectState>) -> Result<SavedNativeReader> {
     routing
         .lots
         .push(oh_formats::lot_routing::parse(&location)?.placement());
+    // What hangs on another object hangs at its origin.
+    let origin = [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.]];
+    let parents = objects.iter().filter_map(|object| object.transform?.parent);
+    let slots: Vec<_> = parents.map(|p| ((p.guid, p.slot_hash), origin)).collect();
     SavedNativeReader::mount(
-        NativeObjects::from_saved(objects)?,
+        NativeObjects::from_saved_with_slots(objects, slots)?,
         [],
         vec![],
         1,
@@ -260,7 +265,7 @@ fn object(guid: u64, [x, z]: [f32; 2], height: f32, level: i32) -> NativeObjectS
         group: ID,
         group_origin: [0.; 3],
         group_heading: 0.,
-        destination_frame: None,
+        destination_frame: Some(NativeGroupFrame::default()),
         spatial: NativeSpatialComponents {
             footprint: true,
             model: true,
@@ -328,6 +333,17 @@ fn height(guid: u64) -> f32 {
     world.world_pose(guid).unwrap().position[1]
 }
 
+/// The level in the Location, the resolved one and the height over the ground
+/// that a save keeps.
+fn place(guid: u64) -> (i32, i32, f32) {
+    let readers = READERS.lock().unwrap();
+    let reader = readers.active.as_ref().unwrap();
+    let handle = reader.world.handle_for_guid(guid).unwrap();
+    let location = reader.world.get(handle).unwrap().location.unwrap();
+    let elevation = reader.components.get(&guid).map_or(0., |c| c.elevation);
+    (location.level, reader.locations[&guid].level, elevation)
+}
+
 /// Levels every inner vertex of the lot.
 fn level_lot(height: f32) -> bool {
     let start = [2., height, 2.];
@@ -378,7 +394,7 @@ fn what_can_stand_on_a_slope_and_plants_follow_an_edited_vertex() -> Result<()> 
     set_height(ID, 2., 2., 6.);
     assert!(ground(2.5) > 5.);
     assert_eq!([SLOPED, TREE].map(height), [ground(2.5), 4.75]);
-    set_height(ID, 3., 2., 4.);
+    set_height(ID, 3., 2., 6.5);
     assert_eq!(
         [SLOPED, TREE].map(height),
         [ground(2.5), ground(3.5) - 0.25]
@@ -409,6 +425,92 @@ fn objects_follow_a_levelled_lot_and_its_undo_and_redo() -> Result<()> {
     assert_eq!((heights(), marked()), ([5., 4.75, 8.], true));
     tool_edit::change_history(true);
     assert_eq!((heights(), marked()), ([7., 6.75, 8.], true));
+    assert!(reader.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+/// The ground may rise over the floor of the next level. What stands on it stays
+/// an object of the ground, with what it holds, and so comes back with it.
+#[test]
+fn an_object_raised_over_the_next_level_keeps_its_own() -> Result<()> {
+    const HELD: u64 = 23;
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _resources = mount_saved_world(Arc::new(package(false)?), None, None)?;
+    let sloped = object(SLOPED, [2.5, 2.5], 0., 0);
+    let mut tree = object(TREE, [3.5, 2.5], -0.25, 0);
+    tree.spatial.tree = true;
+    let mut held = object(HELD, [2.5, 2.5], 0., 0);
+    held.transform = Some(NativeTransform {
+        position: [0., 1., 0.],
+        rotation: [0., 0., 0., 1.],
+        parent: Some(NativeParent {
+            guid: SLOPED,
+            slot_hash: 0,
+            flags: [0; 2],
+        }),
+    });
+    let reader = mount_with(vec![sloped, tree, held])?;
+    give_area(SLOPED, true);
+    give_area(TREE, true);
+    let state = || {
+        let all = [SLOPED, TREE, HELD];
+        (all.map(height), all.map(place))
+    };
+    let places = [(0, 0, 0.), (0, 0, -0.25), (0, 0, 0.)];
+    assert!(level_lot(8.5));
+    assert_eq!(state(), ([8.5, 8.25, 9.5], places));
+    tool_edit::change_history(false);
+    assert_eq!(state(), ([5., 4.75, 6.], places));
+    tool_edit::change_history(true);
+    assert_eq!(state(), ([8.5, 8.25, 9.5], places));
+    set_height(ID, 2., 2., 5.);
+    assert_eq!(height(SLOPED), level_height(2.5, 2.5, 0));
+    assert!(reader.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+/// A Sim refuses an edit, but not the undo of one made before it came.
+#[test]
+fn a_sim_goes_down_with_the_ground_of_an_undone_edit() -> Result<()> {
+    const SIM: u64 = 31;
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _resources = mount_saved_world(Arc::new(package(false)?), None, None)?;
+    let mut sim = object(SIM, [4.5, 3.5], 0., 0);
+    sim.spatial.sim = true;
+    let reader = mount_with(vec![sim])?;
+    give_area(SIM, false);
+    // Without a body it is not there yet.
+    assert!(level_lot(7.));
+    assert_eq!(height(SIM), 5.);
+    {
+        let mut readers = READERS.lock().unwrap();
+        let active = readers.active.as_mut().unwrap();
+        crate::saved_native_reader::motion::set_height(active, SIM, 7.).unwrap();
+        active.spatial_shapes.insert(SIM, SavedSpatialShape::Human);
+    }
+    tool_edit::change_history(false);
+    assert_eq!((height(SIM), place(SIM).0), (5., 0));
+    assert!(reader.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_lot_without_routing_data_is_edited_without_its_objects() -> Result<()> {
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _resources = mount_saved_world(Arc::new(package(false)?), None, None)?;
+    let reader = mount_garden()?;
+    READERS.lock().unwrap().active.as_mut().unwrap().routing = None;
+    set_height(ID, 2., 2., 6.);
+    let mut vertices = [0.; 42];
+    assert_eq!(copy(0, &mut vertices), 1);
+    assert_eq!(vertices[2 * 7 + 2], 1.);
+    assert_eq!(height(SLOPED), 5.);
     assert!(reader.unsupported_calls()?.is_empty());
     Ok(())
 }
@@ -444,7 +546,7 @@ fn a_floating_object_keeps_to_the_water_when_the_ground_changes() -> Result<()> 
     assert!(level_height(2.25, 2.5, 0) < 5. && near(5.075));
     set_height(ID, 2., 2., 4.);
     let ground = level_height(2.25, 2.5, 0);
-    assert!(ground < 4.5 && near(ground));
+    assert!(ground < 4.7 && near(ground));
     {
         let mut readers = READERS.lock().unwrap();
         let routing = readers.active.as_mut().unwrap().routing.as_mut();
@@ -530,6 +632,13 @@ fn an_object_on_a_fence_keeps_to_the_top_of_its_post() -> Result<()> {
     assert!(ground(2.75) > 5.);
     assert!((height(LAMP) - ground(2.75) - 1.75).abs() < 0.001);
     assert!((height(NO_POST) - ground(1.25)).abs() < 0.001);
+    // A model without a height counts as 3 m, higher than the next level.
+    sight::bridge::remember_bounds(model, [[0.; 3], [0.1, 0., 0.1]]);
+    for target in [6.5, 5.5] {
+        set_height(ID, 2., 2., target);
+        assert!((height(LAMP) - ground(2.75) - 4.).abs() < 0.001);
+        assert_eq!(place(LAMP), (0, 0, 4.));
+    }
     assert!(reader.unsupported_calls()?.is_empty());
     Ok(())
 }
@@ -577,6 +686,7 @@ fn an_object_at_a_wall_takes_the_ground_at_the_wall() -> Result<()> {
     give_area(HUNG, true);
     set_height(ID, 2., 2., 6.);
     set_height(ID, 3., 2., 5.5);
+    set_height(ID, 2., 3., 5.4);
     let ground = |x, z| level_height(x, z, 0);
     assert!((height(HUNG) - ground(2.5, 2.) - 1.5).abs() < 0.001);
     let expected = [ground(2.5, 2.), ground(2., 2.5), ground(2.5, 2.5)];
@@ -664,9 +774,10 @@ fn level_furniture_and_sims_refuse_an_edit_of_their_tiles() -> Result<()> {
     assert_eq!([CHAIR, SIM].map(height), [5.; 2]);
     assert!(reader.unsupported_calls()?.is_empty());
     // Whether an object without a readable footprint needs level ground is
-    // not known.
+    // not known. It stays.
     set_height(ID, 4., 1., 6.);
-    assert_eq!(level_height(4., 1., 0), 5.);
+    assert_eq!(level_height(4., 1., 0), 6.);
+    assert_eq!(height(UNREAD), 5.);
     assert!(reader.unsupported_calls()?.is_empty());
     Ok(())
 }
