@@ -48,7 +48,7 @@ fn rows(view: &LotView, stair: &ModularStairPlacement) -> Result<Vec<StaticSlot>
 
 impl SavedSearchWorld<'_> {
     /// The routing slots of a modular stair; empty for any other object.
-    pub(crate) fn stair_slots(&self, object: u64) -> Result<Vec<StaticSlot>, Unsupported> {
+    pub(super) fn stair_slots(&self, object: u64) -> Result<Vec<StaticSlot>, Unsupported> {
         let Some((lot, stair)) = self.slot_lot(object).and_then(|lot| {
             let stair = self.routing?.modular_stair(lot, object)?;
             Some((lot, stair))
@@ -60,7 +60,7 @@ impl SavedSearchWorld<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::super::{
         world::tests::object,
         world_lot::{tests::lot_package, LotPoint},
@@ -130,7 +130,7 @@ mod tests {
     }
 
     /// `lot_package` turned by `heading`.
-    fn turned_package(heading: f32) -> oh_dbpf::Package {
+    pub(in super::super) fn turned_package(heading: f32) -> oh_dbpf::Package {
         let package = lot_package(0., [0; 2]);
         let entry = package
             .entries()

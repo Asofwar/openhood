@@ -362,13 +362,23 @@ fn excess_after_a_stop_starts_another_pass_using_the_base_cycle() {
         let frame = line.clone().frame(request(remaining), 0.125);
         expect_clip(frame.unwrap().unwrap(), name);
     }
-    // Nothing remembers the first pass: a rest that did not shrink is walked
-    // once more.
-    for _ in 0..2 {
+    // A rest that did not shrink is walked once more, and reported once.
+    for pass in 0..3 {
         expect_clip(line.frame(request(3.), 0.5).unwrap().unwrap(), "x_start");
+        assert_eq!(line.shortfall, [Some(3.), None, None][pass]);
         expect_clip(line.frame(request(2.), 0.5).unwrap().unwrap(), "x_base");
         expect_clip(line.frame(request(1.), 0.5).unwrap().unwrap(), "x_stop");
     }
+    // The scripts can end such a walk, whether it is about to set out again or
+    // already on its way.
+    let stop = Request {
+        stop: Some(2),
+        ..request(3.)
+    };
+    assert!(line.clone().frame(stop, 0.5).unwrap().is_none());
+    expect_clip(line.frame(request(3.), 0.5).unwrap().unwrap(), "x_start");
+    expect_clip(line.frame(stop, 0.5).unwrap().unwrap(), "x_stop");
+    assert!(line.frame(stop, 0.5).unwrap().is_none());
 }
 
 #[test]

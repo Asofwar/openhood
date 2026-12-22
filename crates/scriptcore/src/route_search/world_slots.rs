@@ -17,6 +17,8 @@ use super::{
 };
 use crate::route_plan::Unsupported;
 
+#[cfg(native_stubs)]
+mod edges;
 mod obstruction;
 mod ray;
 mod shell;
@@ -163,7 +165,7 @@ impl SavedSearchWorld<'_> {
         else {
             #[cfg(native_stubs)]
             {
-                let rows = self.stair_slots(object)?;
+                let rows = self.built_slots(object)?;
                 if !rows.is_empty() {
                     return read(&rows);
                 }

@@ -70,6 +70,18 @@ impl Timeline {
         {
             return Ok(());
         }
+        if let Some(last) = self.shortfall {
+            let stalled = remaining >= last;
+            self.shortfall = (!stalled).then_some(remaining);
+            if stalled {
+                use std::io::Write;
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "GAIT_STALLED style={:08X} remaining={remaining}",
+                    profile.variant.style
+                );
+            }
+        }
         if self.program.base.style != profile.variant.style {
             let program = Arc::make_mut(&mut self.program);
             let cycle = *program.base.phases.get(&Phase::Cycle).ok_or(Unsupported)?;
@@ -153,7 +165,7 @@ impl Timeline {
         length
     }
 
-    fn minimum(&self, start: bool) -> f32 {
+    pub(super) fn minimum(&self, start: bool) -> f32 {
         self.shortest(start, self.program.profile.min_scale)
     }
 

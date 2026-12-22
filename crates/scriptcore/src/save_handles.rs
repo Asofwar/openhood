@@ -3760,7 +3760,7 @@ mod tests {
     }
 
     /// Mounts the save in `OPENHOOD_BOOT_SAVE` with its routing grid.
-    fn mount_p01() -> Result<(impl Sized, impl Sized)> {
+    fn mount_p01() -> Result<(StagedNativeWorld, impl Sized)> {
         extern "system" fn no_xml(_: *const u8, _: usize) -> *mut std::ffi::c_void {
             std::ptr::null_mut()
         }
@@ -3809,7 +3809,7 @@ mod tests {
             (0xAE66_0050_4B91_68C0, 0x8B09_0051_4BB8_3C80),
         ];
         for ((stair, sim), height) in FLIGHTS.into_iter().zip([3., 0.75]) {
-            let slots = crate::saved_native_reader::rooms::stair_slots(stair)?;
+            let slots = crate::saved_native_reader::rooms::built_slots(stair)?;
             assert_eq!(slots.len(), 4);
             let place = |name, exit| crate::slots::slot_position(stair, name, HUMAN_ADULT, exit);
             let (top, bottom) = (place(TOP, 0), place(BOTTOM, 1));
@@ -3848,6 +3848,125 @@ mod tests {
             }
         }
         assert!(staged.reader.unsupported_calls()?.is_empty());
+        Ok(())
+    }
+
+    /// A script counts the lanes of a platform or a pool by its routing
+    /// slots. Without a lane it ends the route of a Sim who stands beside it.
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE"]
+    fn saved_platforms_and_pools_have_a_lane_for_each_portal() -> Result<()> {
+        use crate::saved_native_reader::{placement::is_on_platform, rooms::lanes};
+        let (staged, _mount) = mount_p01()?;
+        let mut faults = Vec::new();
+        let mut kinds = std::collections::BTreeMap::<_, [usize; 3]>::new();
+        for owner in lanes::owners() {
+            let guid = owner.guid;
+            let slots = crate::saved_native_reader::rooms::built_slots(guid)?;
+            let kind = owner.kind;
+            let row = kinds
+                .entry((kind.unwrap_or("other"), owner.table.is_some()))
+                .or_default();
+            row[0] += 1;
+            row[1] += owner.portals.len();
+            row[2] += slots.len();
+            if slots.is_empty() && owner.table.unwrap_or_default() == 0 {
+                faults.push(format!("{guid:016X} {kind:?} {:?} has none", owner.catalog));
+            }
+            let Some(kind) = kind else {
+                continue;
+            };
+            let run = if kind == "Platform" { 0.4 } else { 0.975 };
+            if slots.len() != owner.portals.len() * 2 {
+                faults.push(format!("{guid:016X} {kind} {} slots", slots.len()));
+                continue;
+            }
+            for (lane, portal) in owner.portals.iter().enumerate() {
+                let [[a, b], [c, d]] = [portal[0].0, portal[1].0];
+                if ((a - c).hypot(b - d) - run).abs() > 0.01 {
+                    faults.push(format!("{guid:016X} {kind} {lane} {portal:?}"));
+                }
+                for (side, exit, (xz, _)) in
+                    [("Outside", false, portal[0]), ("Inside", true, portal[1])]
+                {
+                    let at = lanes::position(guid, lanes::slot(kind, side, lane), exit);
+                    let away = (at[0] - xz[0]).hypot(at[2] - xz[1]);
+                    let raised = is_on_platform(at) != 0;
+                    if away > 0.01 || (kind == "Platform" && raised != exit) {
+                        faults.push(format!("{guid:016X} {kind} {side}{lane} {at:?} {xz:?}"));
+                    }
+                }
+            }
+        }
+        println!("LANES (kind, table) [objects, portals, slots] {kinds:?}");
+        assert!(faults.is_empty(), "{} {faults:#?}", faults.len());
+        assert!(staged.reader.unsupported_calls()?.is_empty());
+        Ok(())
+    }
+
+    /// Prints the lanes a script may use at each platform on the paths of
+    /// the plans in `OPENHOOD_REPLAY` (see `replays_traced_plans`).
+    /// A row starts with `label:GUID of the Sim:count`.
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_REPLAY"]
+    fn traced_plans_find_a_lane_at_their_platforms() -> Result<()> {
+        use crate::{
+            route_search::planner::job::PlanPoint,
+            saved_native_reader::{
+                rooms::lanes,
+                route_replay::{replay, TracedPlan},
+            },
+        };
+        let mount = mount_p01()?;
+        let list = std::fs::read_to_string(std::env::var("OPENHOOD_REPLAY")?)?;
+        let rows: Vec<Vec<&str>> = list.lines().map(|l| l.split(' ').collect()).collect();
+        let mut plans = Vec::new();
+        for row in &rows {
+            let point = |i: usize| -> Result<PlanPoint> {
+                Ok(PlanPoint {
+                    x: row[i].parse()?,
+                    z: row[i + 1].parse()?,
+                    level: row[i + 2].parse()?,
+                })
+            };
+            plans.push(TracedPlan {
+                start: point(3)?,
+                goal: point(6)?,
+                flags: u32::from_str_radix(row[10], 16)?,
+                mode: row[11].parse()?,
+            });
+        }
+        let mut paths = Vec::new();
+        replay(&plans, |_, done| paths.push((done.status, done.nodes)));
+        let platforms: Vec<_> = lanes::owners()
+            .into_iter()
+            .filter(|owner| owner.kind == Some("Platform"))
+            .map(|owner| owner.guid)
+            .collect();
+        for (row, (status, nodes)) in rows.iter().zip(paths) {
+            println!("LANE {} {status:?} nodes={}", row[0], nodes.len());
+            let mut found = None;
+            for (index, (at, level, owner)) in nodes.iter().enumerate() {
+                if *owner == 0 {
+                    continue;
+                }
+                let from = nodes[index.saturating_sub(1)].0;
+                if !platforms.contains(owner) {
+                    continue;
+                }
+                let start = std::time::Instant::now();
+                let free = lanes::platform_lanes(*owner, from, *at);
+                let time = start.elapsed();
+                let sim = row[0].split(':').nth(1).context("missing Sim")?;
+                let sim = u64::from_str_radix(sim, 16)?;
+                let clear = lanes::clear_lanes(*owner, from, &free, sim);
+                println!("  {index} {owner:016X} {at:?} level={level} {time:?} lanes={free:?} clear={clear:?}");
+                found = Some(found.unwrap_or(false) || !clear.is_empty());
+            }
+            assert_ne!(found, Some(false), "{}", row[0]);
+        }
+        let unsupported = mount.0.reader.unsupported_calls()?;
+        anyhow::ensure!(unsupported.is_empty(), "{unsupported:?}");
         Ok(())
     }
 

@@ -405,6 +405,12 @@ impl LotView {
         self.routing_floor(LotPoint { x, y: 0., z }, level, true)
     }
 
+    /// Floor height at the side of a platform or a pool, without the lift.
+    pub(crate) fn edge_floor(&self, at: [f32; 2], level: i32) -> Result<f32, Unsupported> {
+        let [x, z] = on_lot(at, [self.width, self.depth]);
+        self.floor_at(LotPoint { x, y: 0., z }, level, true)
+    }
+
     pub(super) fn water_at(&self, point: LotPoint) -> Result<Option<f64>, Unsupported> {
         if !self.contains(point) {
             return Ok(None);

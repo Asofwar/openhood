@@ -192,7 +192,7 @@ impl SavedSearchWorld<'_> {
     }
 
     #[cfg(any(native_stubs, test))]
-    fn is_pool_owner(&self, lot: u64, object: u64) -> Result<bool, Unsupported> {
+    pub(super) fn is_pool_owner(&self, lot: u64, object: u64) -> Result<bool, Unsupported> {
         let key = Tgi {
             type_id: managers::POOLS_TYPE,
             group: 0,
@@ -418,7 +418,7 @@ impl SavedSearchWorld<'_> {
                 && parent(owner) == Some(check.object)
     }
 
-    fn is_platform_owner(&self, lot: u64, owner: u64) -> Result<bool, Unsupported> {
+    pub(super) fn is_platform_owner(&self, lot: u64, owner: u64) -> Result<bool, Unsupported> {
         let mut records = self.slots.platforms.borrow_mut();
         let owners = match records.entry(lot) {
             Entry::Occupied(entry) => entry.into_mut(),
