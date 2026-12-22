@@ -7,7 +7,7 @@ mod color;
 mod jet_rate;
 mod scratch;
 mod visibility;
-pub use color::{ColorMessage, ColorMessage as OpacityMessage, ModelColor};
+pub use color::{ColorMessage, ColorMessage as OpacityMessage, ModelColor, TRANSPARENT};
 pub use jet_rate::JetRate;
 pub use scratch::SCRATCH_FIXUP;
 
@@ -1012,6 +1012,7 @@ impl NativeObjects {
             }
         }
         self.advance_colors(seconds);
+        self.follow_parent_fades();
         let mut completed = Vec::new();
         for (entity, mut blend, mut draw) in self
             .world
