@@ -160,6 +160,18 @@ impl PortalCalls {
             && self.guesses.borrow().is_empty()
     }
 
+    /// Why a pass that waits for no answer is still not finished.
+    pub(crate) fn refusal(&self) -> &'static str {
+        let consumed = &self.answers[..self.next.get()];
+        if consumed.last().is_some_and(|(_, answer)| answer.is_err()) {
+            "plan.portal-lock.callback"
+        } else if self.diverged.get() {
+            "plan.portal-lock.changed"
+        } else {
+            "plan.portal-lock.unasked"
+        }
+    }
+
     pub(crate) fn disabled(&mut self) -> impl Iterator<Item = u64> + '_ {
         self.disabled.get_mut().iter().copied()
     }
@@ -236,15 +248,20 @@ impl SavedSearchWorld<'_> {
         to: u16,
         initially_locked: bool,
     ) -> Result<u32, Unsupported> {
-        self.trace_stage("plan.portal-lock");
-        self.callbacks.ok_or(Unsupported)?.query(PortalQuery {
+        let query = PortalQuery {
             lot,
             router,
             owner,
             from,
             to,
             initially_locked,
-        })
+        };
+        // An answered question leaves the stage alone: what fails after it
+        // is a check of the search that asked.
+        self.callbacks
+            .ok_or(Unsupported)
+            .and_then(|calls| calls.query(query))
+            .inspect_err(|_| self.trace_stage("plan.portal-lock"))
     }
 
     pub(crate) fn portal_callbacks_disabled(&self, lot: u64) -> bool {
@@ -388,15 +405,28 @@ mod tests {
     }
 
     #[test]
+    fn an_answer_the_pass_never_asked_for_is_told_apart() {
+        let mut calls = PortalCalls::new(7);
+        assert!(calls.query(QUERY).is_ok());
+        assert_eq!(calls.answer(|_| Ok(1), || true).asked, 1);
+        assert_eq!(calls.refusal(), "plan.portal-lock.unasked");
+    }
+
+    #[test]
     fn a_changed_request_or_callback_failure_never_opens_an_edge() {
-        for (reply, next) in [
-            (Err(Unsupported), QUERY),
-            (Ok(2), PortalQuery { owner: 88, ..QUERY }),
+        for (reply, next, refusal) in [
+            (Err(Unsupported), QUERY, "plan.portal-lock.callback"),
+            (
+                Ok(2),
+                PortalQuery { owner: 88, ..QUERY },
+                "plan.portal-lock.changed",
+            ),
         ] {
             let mut calls = PortalCalls::new(7);
             assert!(calls.query(QUERY).is_ok());
             assert_eq!(calls.answer(|_| reply, || true).asked, 1);
             assert_eq!(calls.query(next), Err(Unsupported));
+            assert_eq!(calls.refusal(), refusal);
             assert_eq!(calls.pending(), None);
             assert!(!calls.finished());
             assert_eq!(calls.query(QUERY), Err(Unsupported));

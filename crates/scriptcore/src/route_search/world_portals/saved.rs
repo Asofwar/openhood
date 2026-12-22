@@ -40,6 +40,46 @@ impl LotPortalWorld<'_> {
         self.world.lot(self.id()).ok_or(Unsupported)
     }
 
+    /// `OPENHOOD_ROUTE_TRACE` lists the first checks of a lot that a plan
+    /// could not make. The search only learns that one of them failed.
+    #[cfg(native_stubs)]
+    fn trace_refused(&self, cause: std::fmt::Arguments<'_>) {
+        use std::fmt::Write;
+        const LIMIT: usize = 4;
+        let Some(trace) = &self.world.plan_trace else {
+            return;
+        };
+        let mut trace = trace.borrow_mut();
+        let field = format!(" lot_refused=lot:{:016X},cause:{cause}", self.id());
+        if trace.matches(" lot_refused=").count() < LIMIT && !trace.contains(&field) {
+            let _ = trace.write_str(&field);
+        }
+    }
+
+    #[cfg(not(native_stubs))]
+    fn trace_refused(&self, _: std::fmt::Arguments<'_>) {}
+
+    #[cfg(native_stubs)]
+    fn trace_cell_refused(&self, cache: &PortalCheckCache, point: NodePoint) {
+        if self.world.plan_trace.is_none() {
+            return;
+        }
+        let NodePoint { x, z, level } = point;
+        match self
+            .geometry()
+            .map(|geometry| geometry.unreadable_owner(point, cache))
+        {
+            Ok(Some(owner)) => {
+                self.trace_refused(format_args!("shape:{owner:016X},at:{x},{z},{level}"));
+            }
+            Ok(None) => self.trace_refused(format_args!("cell,at:{x},{z},{level}")),
+            Err(Unsupported) => self.trace_refused(format_args!("no_geometry")),
+        }
+    }
+
+    #[cfg(not(native_stubs))]
+    fn trace_cell_refused(&self, _: &PortalCheckCache, _: NodePoint) {}
+
     pub(crate) fn plan_cache(&self, params: &job::PlanParams) -> PortalCheckCache {
         let mut cache = PortalCheckCache::new(Some(PlanParams {
             path_type: self.path_type.unwrap_or(params.path_type),
@@ -170,7 +210,9 @@ impl LotPortalWorld<'_> {
     pub(crate) fn exit_root(&self, index: u16) -> Result<u16, Unsupported> {
         let index = u16::from(index as u8);
         let area = self.lot.connectivity.shared_area;
-        let lot = self.current(area)?;
+        let lot = self
+            .current(area)
+            .inspect_err(|_| self.trace_refused(format_args!("area:{area}")))?;
         let Some(group) = lot
             .areas
             .get(usize::from(area))
@@ -178,13 +220,19 @@ impl LotPortalWorld<'_> {
         else {
             return Ok(u16::MAX);
         };
-        let door = lot.portal(area, index).ok_or(Unsupported)?;
+        let door = lot.portal(area, index).ok_or_else(|| {
+            self.trace_refused(format_args!("exit:{index}"));
+            Unsupported
+        })?;
         let mut cache = PortalCheckCache::new(None);
         cache.flags = PORTAL_SEARCH;
         lot.seed_geometry(&mut cache);
         for (side, &room) in door.sides.iter().enumerate() {
             let point = door.ends[if door.shared_ends() { 0 } else { side }];
-            if room != u16::MAX && !point_open(self.lot, &cache, lot.lot_id, point)? {
+            if room != u16::MAX
+                && !point_open(self.lot, &cache, lot.lot_id, point)
+                    .inspect_err(|_| self.trace_cell_refused(&cache, point))?
+            {
                 return Ok(u16::MAX);
             }
         }
@@ -325,7 +373,11 @@ impl ComponentWorld for LotPortalWorld<'_> {
         cache: &PortalCheckCache,
         p: NodePoint,
     ) -> Result<Option<i8>, Unsupported> {
-        Ok(self.geometry()?.cell(p, cache)?.map(|c| c.class))
+        let cell = self
+            .geometry()
+            .and_then(|geometry| geometry.cell(p, cache))
+            .inspect_err(|_| self.trace_cell_refused(cache, p))?;
+        Ok(cell.map(|c| c.class))
     }
 
     fn has_tree(&self, level: i32) -> bool {
@@ -365,7 +417,9 @@ impl ComponentWorld for LotPortalWorld<'_> {
         portal: &PortalObject,
         second: bool,
     ) -> Result<u32, Unsupported> {
-        portal_state::portal_state(self, Some(cache), portal, second)
+        portal_state::portal_state(self, Some(cache), portal, second).inspect_err(|_| {
+            self.trace_refused(format_args!("portal:{:016X}", portal.owner));
+        })
     }
 
     fn saved_class(&self, id: u64, level: i32) -> Result<Option<i8>, Unsupported> {
