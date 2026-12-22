@@ -5725,10 +5725,14 @@ pub(crate) fn footprint_has_lock_key(guid: u64, kind: u32, key: u64) -> i8 {
 #[cfg(native_stubs)]
 pub(crate) use sacs::release::stop_all_animation;
 
+/// Location flags of the running world: `0x409` is the enclosure, `0x10` asks
+/// for a new angle. A record leaves them out, and a loader ignores them.
+pub(crate) const RUNNING_LOCATION: u32 = 0x419;
+
 fn unplaced_location(location: NativeLocation) -> bool {
     // The loader may set bit 1. Setting a direction adds bit 4 without
     // assigning a lot, floor or room.
-    matches!(location.flags & !0x10, 0 | 2)
+    matches!(location.flags & !RUNNING_LOCATION, 0 | 2)
         && location.x == 0.0
         && location.z == 0.0
         && location.level == i32::MAX
