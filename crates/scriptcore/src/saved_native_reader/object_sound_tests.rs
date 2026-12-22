@@ -6,6 +6,18 @@ const OWNER: u64 = 42;
 const START: &str = "Audio_StartObjectSoundImpl";
 
 fn mount() -> Result<SavedNativeReader> {
+    let mounted = mount_uninitialized()?;
+    assert!(begin_initialization(mounted.handle()));
+    // The silent samples last a third of a millisecond. The clock stands
+    // still, so that only `advance_frames` of a test can end them.
+    update(|reader| {
+        reader.sound_epoch = std::time::Instant::now() + std::time::Duration::from_secs(86_400);
+        reader.sound_frame = 0;
+    });
+    Ok(mounted)
+}
+
+fn mount_uninitialized() -> Result<SavedNativeReader> {
     let object = NativeObjectState {
         guid: OWNER,
         group: 1,
@@ -29,9 +41,7 @@ fn mount() -> Result<SavedNativeReader> {
         }),
     };
     let world = NativeObjects::from_saved([object])?;
-    let mounted = SavedNativeReader::mount(world, [], vec![], 1, vec![], Default::default(), None)?;
-    assert!(begin_initialization(mounted.handle()));
-    Ok(mounted)
+    SavedNativeReader::mount(world, [], vec![], 1, vec![], Default::default(), None)
 }
 
 fn update(f: impl FnOnce(&mut Reader)) {
@@ -68,6 +78,30 @@ fn nonretained_requests_check_camera_range_before_reserving_an_id() -> Result<()
         assert!(!reader.sounds.complete(2));
     });
     assert!(can_post_load(mounted.handle()));
+    Ok(())
+}
+
+#[test]
+fn a_sample_the_mixer_cannot_decode_is_refused_once() -> Result<()> {
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let failed = |key: &str| {
+        crate::object_audio::sample_failed(key.into(), &anyhow::anyhow!("corrupt"));
+    };
+    failed("of the world before");
+    let mounted = mount_uninitialized()?;
+    // While the world loads nothing is counted, and nothing is lost.
+    failed("a");
+    loading_audio();
+    update(|reader| assert!(reader.unimplemented.is_empty()));
+    assert!(begin_initialization(mounted.handle()));
+    for (key, count) in [("a", 1), ("b", 1), ("a", 2)] {
+        update(|reader| {
+            advance_sound_clock(reader);
+            advance_sound_clock(reader);
+            assert_eq!(reader.unimplemented.get("Audio_Mixer"), Some(&count));
+        });
+        failed(key);
+    }
     Ok(())
 }
 
@@ -1189,11 +1223,11 @@ fn a_sound_whose_sample_is_absent_completes_with_its_id() -> Result<()> {
     Ok(())
 }
 
-const SAMPLE_END: u64 = 16 * oh_audio::SAMPLE_RATE as u64;
+const SAMPLE_END: u64 = oh_audio::SAMPLE_RATE as u64;
 
-/// Two samples of 16 seconds that play in turn on one ID.
+/// Two samples of a second that play in turn on one ID.
 fn playlist() -> Source {
-    let mut voice = crate::object_audio::Resident::sized(128, 2);
+    let mut voice = crate::object_audio::Resident::seconds(2);
     voice.playlist = true;
     Source::Resident(voice)
 }

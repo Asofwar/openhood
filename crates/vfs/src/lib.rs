@@ -14,7 +14,7 @@ use std::{
 };
 
 use anyhow::{ensure, Context, Result};
-use oh_dbpf::{Package, Tgi};
+use oh_dbpf::{IndexEntry, Package, Tgi};
 use rayon::prelude::*;
 use walkdir::WalkDir;
 
@@ -145,6 +145,22 @@ impl File {
     }
 }
 
+/// A resource found by a [`Vfs`], read when its bytes are needed.
+#[derive(Clone, Debug)]
+pub struct StoredResource {
+    package: Package,
+    entry: IndexEntry,
+}
+
+impl StoredResource {
+    /// The bytes, borrowed from the package when it stores them plain.
+    pub fn read(&self) -> Result<Cow<'_, [u8]>> {
+        self.package
+            .read(&self.entry)
+            .with_context(|| format!("cannot read {}", self.entry.tgi))
+    }
+}
+
 /// An ordered index over package data. Packages are loaded lazily for resource reads.
 pub struct Vfs {
     files: Vec<File>,
@@ -258,7 +274,31 @@ impl Vfs {
         self.read_indexed(resource)
     }
 
+    /// The resource to read later, apart from this VFS. It shares the open
+    /// package. A removed copy is an error here already.
+    pub fn stored(&self, resource: &ResourceRef) -> Result<StoredResource> {
+        ensure!(
+            self.get(&resource.tgi) == Some(*resource),
+            "resource is not in this VFS"
+        );
+        let (_, package, entry) = self.locate(resource)?;
+        if !entry.has_stream() {
+            return Err(oh_dbpf::DbpfError::NoResourceStream(entry.tgi).into());
+        }
+        Ok(StoredResource {
+            package: package.clone(),
+            entry: entry.clone(),
+        })
+    }
+
     fn read_indexed(&self, resource: &ResourceRef) -> Result<Cow<'_, [u8]>> {
+        let (file, package, entry) = self.locate(resource)?;
+        package
+            .read(entry)
+            .with_context(|| format!("cannot read {} from {}", entry.tgi, file.path.display()))
+    }
+
+    fn locate(&self, resource: &ResourceRef) -> Result<(&File, &Package, &IndexEntry)> {
         let file = &self.files[resource.package as usize];
         let package = match file.package.get() {
             Some(package) => package,
@@ -272,9 +312,7 @@ impl Vfs {
             .get(resource.entry as usize)
             .filter(|entry| entry.tgi == resource.tgi)
             .context("cached resource does not match its package index")?;
-        package
-            .read(entry)
-            .with_context(|| format!("cannot read {} from {}", entry.tgi, file.path.display()))
+        Ok((file, package, entry))
     }
 
     // The normal cache stores only winners. Defer the second index until

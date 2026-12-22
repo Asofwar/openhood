@@ -28,7 +28,7 @@ pub use pan::{
     PanParams, Speaker, GAIN_RAMP_FRAMES,
 };
 pub use pcm::{Clip, PcmError};
-pub use resident::ResidentPcm;
+pub use resident::{PcmStream, ResidentPcm};
 pub use spatial::{ResponseCurve, Spatial};
 pub use synth::demo_bank;
 

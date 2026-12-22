@@ -121,8 +121,9 @@ impl Stretch {
         self.fill(nominal + SEARCH + WINDOW + HOP, pull);
         let end = self.base + self.input.len();
         if self.drained && nominal >= end {
-            // Flush what the last windows left in the accumulator.
-            if self.sum.iter().any(|f| f.iter().any(|s| *s != 0.)) {
+            // Flush the half of the last window left in the accumulator, a
+            // silent one too: the length never depends on the samples.
+            if self.previous.take().is_some() {
                 self.ready.extend(self.sum.drain(..HOP));
                 self.sum.resize(WINDOW, [0.; 6]);
                 return true;

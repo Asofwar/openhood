@@ -150,8 +150,9 @@ impl Backing {
     }
 }
 
-/// A read-only DBPF 2.0 container with a parsed resource index.
-#[derive(Debug)]
+/// A read-only DBPF 2.0 container with a parsed resource index. A clone
+/// shares the contents.
+#[derive(Clone, Debug)]
 pub struct Package {
     backing: Arc<Backing>,
     entries: Arc<[IndexEntry]>,

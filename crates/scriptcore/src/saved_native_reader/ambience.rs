@@ -578,12 +578,6 @@ pub(super) fn source(sources: &mut HashMap<u64, Source>, event: u64) -> Source {
 
 const ENTRY: &str = "Ambience";
 
-fn trace_sample_error(name: &str, error: Option<anyhow::Error>) {
-    if let Some(error) = error {
-        trace_silent_sound(ENTRY, "sample", name, &error_detail(&error));
-    }
-}
-
 impl AmbienceHost for Voices<'_> {
     fn start(&mut self, event: u64, position: Option<[f32; 3]>) -> Option<u32> {
         let Source::Resident(voice) = source(self.sources, event) else {
@@ -601,12 +595,11 @@ impl AmbienceHost for Voices<'_> {
                 }
                 voice.declare(self.sounds, None, handle);
                 match voice.next_voice() {
-                    Ok(Some((clip, gain))) => {
+                    Some((clip, gain)) => {
                         self.sounds
                             .play_spatial(None, handle, clip, gain, spatial, None);
                     }
-                    silent => {
-                        trace_sample_error(&name, silent.err());
+                    None => {
                         self.sounds.submit_positioned_unavailable(handle);
                     }
                 }
@@ -619,11 +612,10 @@ impl AmbienceHost for Voices<'_> {
                 }
                 voice.declare(self.sounds, None, handle);
                 match voice.next_voice() {
-                    Ok(Some((clip, gain))) => {
+                    Some((clip, gain)) => {
                         self.sounds.play_global(handle, clip, gain);
                     }
-                    silent => {
-                        trace_sample_error(&name, silent.err());
+                    None => {
                         self.sounds.submit_positioned_unavailable(handle);
                     }
                 }
