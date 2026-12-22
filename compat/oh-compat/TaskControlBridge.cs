@@ -281,11 +281,16 @@ namespace OpenHood.Compat
 
         private static bool Refuse(ulong id, Snapshot snapshot, string reason)
         {
+            NotKeep(id, snapshot, reason);
+            return false;
+        }
+
+        private static void NotKeep(ulong id, Snapshot snapshot, string reason)
+        {
             var leaf = snapshot.Frames[snapshot.Frames.Length - 1].Method;
             Interlocked.Increment(ref notKept);
             Console.Error.WriteLine("SAVED_TASK_NOT_KEPT object " + id.ToString("X16") + ", waits in "
                 + leaf.DeclaringType.FullName + "." + leaf.Name + ": " + reason);
-            return false;
         }
 
         private static bool Export(ulong id, Snapshot snapshot, object context, bool methodsOnly, int ticks, uint native)
@@ -299,6 +304,9 @@ namespace OpenHood.Compat
                     SavedTaskStack.CanResume(snapshot.Frames, out reason);
                 if (reason != null)
                     return Refuse(id, snapshot, reason);
+                // The save code asks for the context first and then drops it without a message.
+                if (native != 0)
+                    NotKeep(id, snapshot, "a wait inside a native call");
             }
             var frameType = Field(context.GetType(), "mFrames").FieldType.GetElementType();
             var fieldType = Field(frameType, "mFields").FieldType.GetElementType();
