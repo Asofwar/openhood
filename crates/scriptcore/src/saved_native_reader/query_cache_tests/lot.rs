@@ -870,6 +870,103 @@ fn a_visitor_stands_in_the_way_on_the_other_lot() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Its lot is gone, so it stands outside every lot, where the original
+/// registers no footprint. Its place at home stays free.
+#[test]
+fn a_visitor_does_not_return_home_when_its_lot_is_deleted() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _slots = mount_stage_slots()?;
+    let mounted = mount_owner_stage_and_sim(Default::default())?;
+    // Whether its saved place is free, and who sticks out of the other lot.
+    let seen = || {
+        let readers = READERS.lock().unwrap();
+        let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+        let blockers = &routing.blockers;
+        let hits = blockers.point_overlaps([399.4, 40.6], 0.1, true, 0, 0, |_| Ok(true));
+        let owners = hits.unwrap().into_iter().map(|(_, owner)| owner);
+        let home = [[30.7, 40.2], [30.7, 41.8]];
+        let free = routing.blocker_clear(home, 0, [0; 2]);
+        (free, owners.collect::<Vec<_>>())
+    };
+    let set_lot = |lot| {
+        let mut readers = READERS.lock().unwrap();
+        let locations = &mut readers.active.as_mut().unwrap().locations;
+        let room = Some(0);
+        locations.insert(
+            17,
+            SavedPlacedLocation {
+                lot,
+                level: 0,
+                room,
+            },
+        );
+    };
+    {
+        let mut readers = READERS.lock().unwrap();
+        let routing = readers.active.as_mut().unwrap().routing.as_mut().unwrap();
+        routing.blockers =
+            crate::route_search::planner::world_blockers::WorldBlockers::new([0., 0., 512., 512.])
+                .unwrap();
+        routing.add_fixture_lot((99, 18), [399.5, 40.])?;
+        routing.set_footprint_registration(18, false);
+        routing.restore_saved_shapes(17);
+    }
+    set_lot(99);
+    move_to(399.);
+    assert_eq!(seen(), (true, vec![17]));
+    {
+        let mut readers = READERS.lock().unwrap();
+        let routing = readers.active.as_mut().unwrap().routing.as_mut().unwrap();
+        routing.forget_lot(99);
+    }
+    assert!(!is_stale());
+    assert_eq!(seen(), (true, vec![]));
+    set_lot(5);
+    move_to(30.5);
+    assert_outline(&shape_outline(), &shifted(0.5));
+    assert!(!seen().0);
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+/// Lying on its side, the pose gives no base outline to carry, and without
+/// the footprint nothing tells how far the owner reaches.
+#[test]
+fn an_owner_of_unknown_size_refuses_everywhere_until_its_footprint_is_read() -> anyhow::Result<()> {
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _mounted = mount_shape_owner()?;
+    let footprint = {
+        let mut readers = READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        // Its X axis points up, so the outline collapses into a line.
+        let half = std::f32::consts::FRAC_1_SQRT_2;
+        reader.world.set_saved_rotation(17, [0., 0., half, half]);
+        reader.footprints.remove(&17).unwrap()
+    };
+    move_to(31.);
+    assert!(is_stale());
+    assert!(!walk_known(31.5, 40.5) && !walk_known(200., 40.5));
+    READERS
+        .lock()
+        .unwrap()
+        .active
+        .as_mut()
+        .unwrap()
+        .footprints
+        .insert(17, footprint);
+    move_to(31.5);
+    assert!(!walk_known(32., 40.5), "around the owner");
+    assert!(walk_known(200., 40.5), "far from it");
+    // A hidden footprint is in nobody's way.
+    set_hidden(true);
+    assert!(walk_known(32., 40.5));
+    Ok(())
+}
+
 /// The other lot's routing data is not known, so nothing can be registered.
 #[test]
 fn a_visit_to_an_unread_lot_refuses_only_there_and_ends_at_home() -> anyhow::Result<()> {
