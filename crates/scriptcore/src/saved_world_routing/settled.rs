@@ -88,7 +88,7 @@ impl Settled {
             flags: 1 << 26 | u32::from(level as u8) << 16 | 0x19 << 8 | 1,
             level_offset: 0,
             options: 0,
-            groups: vec![ShapeGroup::new(outline)].into(),
+            groups: vec![ShapeGroup::new(outline)],
         };
         let entry = LevelGeometryRef {
             geometry_id: 1,
