@@ -1283,6 +1283,45 @@ fn a_search_sees_what_its_script_changed() {
     }
 }
 
+/// The objects of tile (1, 0) in a world of the search that keeps `learned`.
+fn shared_hits(
+    package: &Package,
+    learned: &mut crate::route_search::world_candidate::Learned,
+    mode: crate::saved_native_reader::QueryCacheMode,
+) -> Vec<u64> {
+    use crate::route_search::{
+        world::SavedSearchWorld,
+        world_candidate::{OtherAreas, Skip},
+    };
+    let readers = READERS.lock().unwrap();
+    let reader = readers.active.as_ref().unwrap();
+    let cache = &reader.routes.cache;
+    let world = SavedSearchWorld::for_lot_queries(reader, package, cache, &|_, _| None);
+    let mut world = world.unwrap();
+    world.share_as(learned, mode);
+    let tile = [[1.1, 0.1], [1.9, 0.1], [1.9, 0.9], [1.1, 0.9]];
+    let other = OtherAreas::Placement;
+    let hits = world.area_placement_hits(LOT, &tile, 0, other, Skip::default(), |_| false);
+    hits.unwrap()
+}
+
+/// The areas of an object change without a word to any counter.
+#[test]
+fn the_check_of_the_query_cache_finds_stale_areas_and_off_keeps_none() {
+    use crate::saved_native_reader::QueryCacheMode::{Check, Off, On};
+    for (mode, noticed) in [(On, false), (Check, true), (Off, true)] {
+        with_lot(|package| {
+            let object = neighbour(FREE_MODEL, 1);
+            let learned = &mut Default::default();
+            let before = shared_hits(package, learned, mode);
+            assert!(before.contains(&object), "{mode:?}");
+            with_areas(object, vec![]);
+            let after = shared_hits(package, learned, mode);
+            assert_eq!(!after.contains(&object), noticed, "{mode:?}");
+        });
+    }
+}
+
 /// The lot with a room below tile (0, 0), and a catalog with `flags`.
 fn over_a_basement(flags: u32, test: impl FnOnce()) {
     // Moving an object reads one more room grid.

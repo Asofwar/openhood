@@ -4,7 +4,10 @@ use super::{LotGrids, SavedSearchWorld, Unsupported};
 use crate::route_search::candidate::OCCUPYING_OBJECT;
 use crate::route_search::planner::world_grid::{bounds, overlap};
 #[cfg(native_stubs)]
-use crate::route_search::world_candidate::area_queries::WallCache;
+use crate::{
+    route_search::world_candidate::area_queries::WallCache,
+    saved_native_reader::{query_cache_mode, QueryCacheMode},
+};
 use oh_formats::objd::Routing;
 #[cfg(native_stubs)]
 use oh_world::native_objects::NativeObjectState;
@@ -14,7 +17,7 @@ use std::{cell::RefCell, collections::HashMap};
 
 type Point = [f32; 2];
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct Area {
     points: Vec<Point>,
     bounds: [f32; 4],
@@ -37,7 +40,7 @@ impl Area {
 /// First X and Z, then the ends past the last ones.
 type Tiles = [i32; 4];
 
-#[derive(Default, Clone)]
+#[derive(Default, Clone, PartialEq)]
 struct Projection {
     tile_exempt: bool,
     areas: Vec<Area>,
@@ -53,7 +56,7 @@ impl Projection {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(in crate::route_search) struct Placement {
     owner: u64,
     flags: u32,
@@ -126,6 +129,8 @@ pub(crate) struct Learned {
     objects: Option<Objects>,
     /// Read from the package of the search alone.
     walls: Rc<WallCache>,
+    /// How often `objects` were taken over by a next world.
+    reused: u32,
 }
 
 #[cfg(native_stubs)]
@@ -236,18 +241,37 @@ impl SavedSearchWorld<'_> {
     /// objects is dropped when anything about them may have changed.
     #[cfg(native_stubs)]
     pub(crate) fn share(&mut self, learned: &mut Learned) {
+        self.share_as(learned, query_cache_mode());
+    }
+
+    #[cfg(native_stubs)]
+    pub(crate) fn share_as(&mut self, learned: &mut Learned, mode: QueryCacheMode) {
         let Some(reader) = self.reader else {
             return;
         };
         let (save, state) = reader.placement_state();
-        if learned.save != save {
+        if mode == QueryCacheMode::Off {
+            reader.resources().forget();
+        }
+        if learned.save != save || mode == QueryCacheMode::Off {
             *learned = Learned {
                 save,
                 ..Learned::default()
             };
         }
         self.candidate.walls = Rc::clone(&learned.walls);
-        let kept = learned.objects.take().filter(|kept| kept.state == state);
+        let mut kept = learned.objects.take().filter(|kept| kept.state == state);
+        if let (Some(objects), QueryCacheMode::Check) = (&kept, mode) {
+            // A script can refuse thousands of places, so the checks of one
+            // search get rarer the longer it runs.
+            learned.reused += 1;
+            if learned.reused.is_power_of_two() {
+                if let Some(difference) = self.stale(objects) {
+                    eprintln!("query cache mismatch in a placement search: {difference}");
+                    kept = None;
+                }
+            }
+        }
         let objects = learned.objects.insert(kept.unwrap_or_else(|| Objects {
             state,
             placements: Rc::clone(&self.candidate.placements),
@@ -257,6 +281,40 @@ impl SavedSearchWorld<'_> {
         self.candidate.placements = Rc::clone(&objects.placements);
         self.candidate.idle = Rc::clone(&objects.idle);
         self.candidate.sims = Rc::clone(&objects.sims);
+    }
+
+    /// The first thing in `kept` that reads differently now.
+    #[cfg(native_stubs)]
+    fn stale(&self, kept: &Objects) -> Option<String> {
+        self.reader?.resources().forget();
+        for (&(lot, level, categories_only, other), old) in &*kept.placements.borrow() {
+            let new = self.collect_placements(lot, level, categories_only, other);
+            if *old == new {
+                continue;
+            }
+            let object = match (old, &new) {
+                (Ok(old), Ok(new)) => (0..old.len().max(new.len()))
+                    .map(|i| [old.get(i), new.get(i)])
+                    .find(|[old, new]| old != new)
+                    .map(|pair| pair.map(|entry| entry.map(|entry| entry.owner))),
+                _ => None,
+            };
+            return Some(format!(
+                "lot={lot:016X} level={level} other={other:?} first={object:X?} cached={:?} fresh={:?}",
+                old.as_ref().map(Vec::len),
+                new.as_ref().map(Vec::len)
+            ));
+        }
+        let idle = kept.idle.borrow();
+        let idle = idle
+            .iter()
+            .find(|(&object, &old)| old != self.idle_in_slot(object));
+        if let Some((object, old)) = idle {
+            return Some(format!("idle={object:016X} cached={old:?}"));
+        }
+        let old = kept.sims.get()?;
+        let new = self.sims();
+        (old != new).then(|| format!("sims cached={} fresh={}", old.len(), new.len()))
     }
 
     /// The Sims among the objects, in the order of the registry.

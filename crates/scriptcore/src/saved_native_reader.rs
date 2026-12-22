@@ -7254,19 +7254,19 @@ fn range_candidates_cached(
     });
 }
 
-/// Whether the query paths use the record cache: `OPENHOOD_QUERY_CACHE`
+/// Whether the query paths and the placement search use their caches: `OPENHOOD_QUERY_CACHE`
 /// `off` (or `0`) walks every object as before, `check` runs both and
 /// reports any difference, anything else uses the cache.
 #[cfg(native_stubs)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum QueryCacheMode {
+pub(crate) enum QueryCacheMode {
     Off,
     On,
     Check,
 }
 
 #[cfg(native_stubs)]
-fn query_cache_mode() -> QueryCacheMode {
+pub(crate) fn query_cache_mode() -> QueryCacheMode {
     static MODE: OnceLock<QueryCacheMode> = OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("OPENHOOD_QUERY_CACHE").as_deref() {
         Ok("off" | "0") => QueryCacheMode::Off,
