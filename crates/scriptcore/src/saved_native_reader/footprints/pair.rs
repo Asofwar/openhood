@@ -98,27 +98,40 @@ fn related(r: &Reader, first: u64, mut next: u64) -> bool {
     true
 }
 
-pub(in crate::saved_native_reader) fn body(
+fn body(
     r: &Reader,
     world: &SavedSearchWorld<'_>,
     id: u64,
     lot: &LotView,
     level: i32,
 ) -> Result<Vec<Point>, Unsupported> {
-    let Some((item, _)) = sim_shape(r, id).and_then(|shape| sight::sim_record(r, id, shape)) else {
-        return Ok(vec![]);
-    };
+    let outline = body_outline(r, id, lot);
+    if outline.is_empty() {
+        return Ok(outline);
+    }
     let pos = r.world.transform_pose(id).ok_or(Unsupported)?.position;
     if world.body_level(lot, pos)? != level {
         return Ok(vec![]);
     }
+    Ok(outline)
+}
+
+/// The outline of the Sim's body on the lot, at whatever height it stands.
+pub(in crate::saved_native_reader) fn body_outline(
+    r: &Reader,
+    id: u64,
+    lot: &LotView,
+) -> Vec<Point> {
+    let Some((item, _)) = sim_shape(r, id).and_then(|shape| sight::sim_record(r, id, shape)) else {
+        return vec![];
+    };
     let relative = |x, z| {
         let [dx, dy, dz] = rotate_vector(item.rotation, [x, 0., z]);
         let [a, b, c] = item.center;
         let p = lot.local([a + dx, b + dy, c + dz]);
         [p.x, p.z]
     };
-    Ok(match item.shape {
+    match item.shape {
         Shape::Capsule { radius: r, .. } => {
             let q = r * std::f32::consts::FRAC_1_SQRT_2;
             [
@@ -137,7 +150,7 @@ pub(in crate::saved_native_reader) fn body(
         Shape::Box { half: [x, _, z] } => [[x, z], [-x, z], [-x, -z], [x, -z]]
             .map(|[x, z]| relative(x, z))
             .to_vec(),
-    })
+    }
 }
 
 struct Pair<'a> {

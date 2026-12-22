@@ -471,9 +471,10 @@ fn an_object_raised_over_the_next_level_keeps_its_own() -> Result<()> {
     Ok(())
 }
 
-/// A Sim refuses an edit, but not the undo of one made before it came.
+/// A Sim refuses an edit, but not the undo of one made before it came. It moves
+/// with the ground even over the height of the next level.
 #[test]
-fn a_sim_goes_down_with_the_ground_of_an_undone_edit() -> Result<()> {
+fn a_sim_moves_with_the_ground_of_an_undone_and_a_repeated_edit() -> Result<()> {
     const SIM: u64 = 31;
     let _guard = TEST_WORLD
         .lock()
@@ -484,16 +485,20 @@ fn a_sim_goes_down_with_the_ground_of_an_undone_edit() -> Result<()> {
     let reader = mount_with(vec![sim])?;
     give_area(SIM, false);
     // Without a body it is not there yet.
-    assert!(level_lot(7.));
+    assert!(level_lot(8.5));
     assert_eq!(height(SIM), 5.);
     {
         let mut readers = READERS.lock().unwrap();
         let active = readers.active.as_mut().unwrap();
-        crate::saved_native_reader::motion::set_height(active, SIM, 7.).unwrap();
+        crate::saved_native_reader::motion::set_height(active, SIM, 8.5).unwrap();
         active.spatial_shapes.insert(SIM, SavedSpatialShape::Human);
     }
     tool_edit::change_history(false);
     assert_eq!((height(SIM), place(SIM).0), (5., 0));
+    tool_edit::change_history(true);
+    assert_eq!((height(SIM), place(SIM).0), (8.5, 0));
+    set_height(ID, 4., 3., 9.);
+    assert_eq!(level_height(4., 3., 0), 8.5);
     assert!(reader.unsupported_calls()?.is_empty());
     Ok(())
 }

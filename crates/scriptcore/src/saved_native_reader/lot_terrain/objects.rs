@@ -487,7 +487,9 @@ fn outlines(
     let sim = object.spatial.sim;
     let pose = reader.world.transform_pose(guid)?;
     let outlines = if sim {
-        pair::body(reader, world, guid, lot, 0).map(|body| vec![body])
+        // Its Location tells the level. The height does not once the ground has
+        // moved by a storey.
+        Ok(vec![pair::body_outline(reader, guid, lot)])
     } else {
         let areas = world.pair_outlines(guid, 0);
         areas.map(|areas| areas.into_iter().map(|(points, _)| points).collect())
