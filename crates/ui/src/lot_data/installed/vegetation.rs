@@ -4,7 +4,7 @@ use std::{
     sync::{Mutex, PoisonError},
 };
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Context, Error, Result};
 use glam::Vec3;
 use oh_dbpf::Tgi;
 use oh_formats::{rcol::Mesh, speedtree, types};
@@ -114,23 +114,43 @@ fn definition(model: Tgi) -> Tgi {
     }
 }
 
-/// The plant to draw for `model`: itself, or the fallback when its definition is
-/// missing and the one of the fallback is not.
-fn drawn_plant(model: Tgi, exists: impl Fn(&Tgi) -> bool) -> Tgi {
-    if !exists(&definition(model)) && exists(&definition(FALLBACK)) {
-        FALLBACK
-    } else {
-        model
+/// What the picture of a plant needs from its definition.
+struct Definition {
+    plant_type: speedtree::PlantType,
+    picture: Option<speedtree::Billboard>,
+}
+
+fn parse(spt: &[u8], group: u32) -> Result<Definition> {
+    Ok(Definition {
+        plant_type: speedtree::plant_type(spt)?,
+        picture: speedtree::billboard(spt, group)?,
+    })
+}
+
+/// The plant to draw for `model` with its definition: itself, or the fallback when
+/// its own definition is missing or damaged. The last value tells why.
+fn drawn_plant(
+    model: Tgi,
+    read: impl Fn(Tgi) -> Result<Definition>,
+) -> Result<(Tgi, Definition, Option<Error>)> {
+    match read(model) {
+        Ok(definition) => Ok((model, definition, None)),
+        // Without the fallback the error names the plant that was asked for.
+        Err(error) => match read(FALLBACK) {
+            Ok(definition) => Ok((FALLBACK, definition, Some(error))),
+            Err(_) => Err(error),
+        },
     }
 }
 
-/// Reports a missing plant once, however often its model is loaded again.
-fn report_missing(model: Tgi) {
+/// Reports a plant without a usable definition once, however often its model is
+/// loaded again.
+fn report_missing(model: Tgi, reason: &Error) {
     static REPORTED: Mutex<BTreeSet<Tgi>> = Mutex::new(BTreeSet::new());
     let mut reported = REPORTED.lock().unwrap_or_else(PoisonError::into_inner);
     if reported.insert(model) {
         eprintln!(
-            "TREE_MISSING key={} drawn={}",
+            "TREE_MISSING key={} drawn={} reason={reason:#}",
             definition(model),
             definition(FALLBACK)
         );
@@ -140,16 +160,19 @@ fn report_missing(model: Tgi) {
 /// Builds a camera-facing plane with the original vertical atlas frames.
 pub(crate) fn load(vfs: &Vfs, model: Tgi) -> Result<ColorLod> {
     let requested = model;
-    let model = drawn_plant(requested, |key| vfs.find(key).is_some());
-    if model != requested {
-        report_missing(requested);
+    let (model, plant, failure) = drawn_plant(requested, |model| {
+        let spt = definition(model);
+        let entry = vfs
+            .find(&spt)
+            .with_context(|| format!("missing SpeedTree definition {spt}"))?;
+        parse(&vfs.read(&entry)?, model.group)
+            .with_context(|| format!("damaged SpeedTree definition {spt}"))
+    })?;
+    if let Some(reason) = failure {
+        report_missing(requested, &reason);
     }
-    let spt = definition(model);
-    let entry = vfs
-        .find(&spt)
-        .with_context(|| format!("missing SpeedTree definition {spt}"))?;
-    let definition = vfs.read(&entry)?;
-    let atlas = speedtree::billboard(&definition, model.group)?
+    let atlas = plant
+        .picture
         .with_context(|| format!("SpeedTree model {model} has no baked vertical billboard"))?;
     ensure!(
         !atlas.frames.is_empty(),
@@ -192,7 +215,7 @@ pub(crate) fn load(vfs: &Vfs, model: Tgi) -> Result<ColorLod> {
         vertex_colors: Box::default(),
         vertical_billboard: Some(VerticalBillboard {
             frames: atlas.frames,
-            plant_type: speedtree::plant_type(&definition)?,
+            plant_type: plant.plant_type,
             bounds,
         }),
     })
@@ -266,20 +289,47 @@ mod tests {
         );
     }
 
+    /// A definition without a picture, like the one of a hedge.
+    fn hedge() -> Vec<u8> {
+        let words = |words: &[u32]| {
+            words
+                .iter()
+                .flat_map(|w| w.to_le_bytes())
+                .collect::<Vec<_>>()
+        };
+        let mut spt = words(&[1000, 12]);
+        spt.extend(b"__IdvSpt_02_");
+        spt.extend(words(&[
+            1002, 10_000, 10_002, 0, 10_003, 0, 10_004, 0, 10_001,
+        ]));
+        spt
+    }
+
     #[test]
-    fn only_a_plant_without_a_definition_gets_the_fallback() {
+    fn a_missing_or_damaged_plant_gets_the_fallback() {
         let plant = Tgi {
             type_id: types::SPT2,
             group: 0,
             instance: 1,
         };
-        let with = |keys: &[Tgi]| drawn_plant(plant, |key| keys.contains(key));
-        assert_eq!(with(&[definition(FALLBACK)]), FALLBACK);
-        assert_eq!(with(&[definition(FALLBACK), definition(plant)]), plant);
-        // The metadata alone does not draw a plant.
-        assert_eq!(with(&[definition(FALLBACK), plant]), FALLBACK);
+        let whole = hedge();
+        let damaged = &whole[..whole.len() - 6];
+        let with = |own: Option<&[u8]>, fallback: Option<&[u8]>| {
+            let drawn = drawn_plant(plant, |model| {
+                let spt = if model == plant { own } else { fallback };
+                parse(spt.with_context(|| format!("missing {model}"))?, 0)
+            });
+            drawn.map(|(model, _, failure)| (model, failure.is_some()))
+        };
+        let whole = Some(whole.as_slice());
+        assert_eq!(with(None, whole).unwrap(), (FALLBACK, true));
+        assert_eq!(with(Some(damaged), whole).unwrap(), (FALLBACK, true));
+        assert_eq!(with(Some(b""), whole).unwrap(), (FALLBACK, true));
+        // A plant without a picture is whole and stays itself.
+        assert_eq!(with(whole, whole).unwrap(), (plant, false));
         // Without the fallback the error names the plant that was asked for.
-        assert_eq!(with(&[]), plant);
+        let error = with(None, None).unwrap_err().to_string();
+        assert_eq!(error, format!("missing {plant}"));
     }
 
     #[test]
