@@ -2344,6 +2344,12 @@ impl OpenLot {
         Ok(())
     }
 
+    /// GPU bytes for the models and images of the objects, which the main view
+    /// shares with the reflection.
+    pub fn set_object_gpu_budget(&mut self, bytes: u64) {
+        self.object_gpu.set_budget(bytes);
+    }
+
     /// Tells whether this lot is on screen. The loading of a neighbour gives
     /// way to it.
     pub fn set_watched(&mut self, watched: bool) {

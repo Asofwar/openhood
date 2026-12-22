@@ -259,6 +259,10 @@ impl LotObjectGpu {
             .flatten()
     }
 
+    pub(in crate::lot_data) fn set_budget(&mut self, bytes: u64) {
+        self.budget = bytes;
+    }
+
     /// Reserves instance space inside the given total GPU payload budget.
     pub fn new(device: &wgpu::Device, capacity: u32, budget: u64) -> Result<Self> {
         let capacity = capacity as usize;
