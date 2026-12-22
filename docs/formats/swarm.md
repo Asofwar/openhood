@@ -295,7 +295,9 @@ placement, and the owner's pose maps them to the world when they are drawn.
   start it again. A visual with `0x20` keeps running, and its components do
   start again. A nested visual ends by its own flags. It runs again only when
   the LOD of the visual that holds it selects it again. A visual that is
-  soft-stopped ends in the same way, with or without `0x20`. In the
+  soft-stopped, by a script or by the LOD of the visual that holds it, ends
+  in the same way, with or without `0x20`: components with placement flag 1
+  are cut as soon as the others have wound down. In the
   installed library most looping effects carry the flag and one-shot effects
   such as `ep2meteorShower` do not.
 - **Placement flag 1.** A component with this bit does not count in that

@@ -3816,6 +3816,7 @@ pub(crate) fn reset_parent_visibility(guid: u64) {
 
 #[cfg(native_stubs)]
 pub(crate) fn set_object_hidden(guid: u64, flags: u32) {
+    meteor_trace::hidden(guid, flags);
     let Ok(mut readers) = READERS.lock() else {
         return;
     };

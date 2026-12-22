@@ -78,6 +78,9 @@ struct Scope {
     counts: bool,
     selected: bool,
     running: bool,
+    /// Stopped softly by the LOD of the visual that holds it. It still ends
+    /// with a hard stop once no counted component is active.
+    winding: bool,
 }
 
 struct Occurrence {
@@ -165,6 +168,8 @@ pub(super) struct Graph {
     /// The root visual first; a nested visual follows the one that holds it.
     scopes: Vec<Scope>,
     started: bool,
+    /// Stopped softly while its last components wind down.
+    stopping: bool,
     quality: Option<u8>,
     /// A metaparticle supplies its own local motion separately from the
     /// transform of the object that carries the whole trail.
@@ -204,8 +209,10 @@ impl Graph {
                 counts: true,
                 selected: false,
                 running: false,
+                winding: false,
             }],
             started: false,
+            stopping: false,
             particle_pose: None,
             quality: crate::object_audio::player_quality(b"visualeffects")
                 .and_then(|q| u8::try_from(q).ok()),
@@ -340,6 +347,7 @@ impl Graph {
                         counts: placement.flags & PLACEMENT_OPTIONAL == 0,
                         selected: false,
                         running: false,
+                        winding: false,
                     });
                     self.append(
                         host,
@@ -460,11 +468,13 @@ impl Graph {
         for scope in &mut self.scopes {
             scope.selected = false;
         }
+        self.stopping = false;
         self.started = true;
         Ok(())
     }
 
     pub(super) fn stop(&mut self, hard: bool, mixer: &mut ObjectSounds) {
+        self.stopping = !hard && (self.started || self.stopping);
         self.started = false;
         for index in 0..self.occurrences.len() {
             self.occurrences[index].stop(hard, mixer);
@@ -677,7 +687,7 @@ impl Graph {
             }
             self.pass_on(index, Some(random));
         }
-        if self.started {
+        if self.started || self.stopping {
             self.end_finished(mixer);
         }
         Ok(())
@@ -694,6 +704,7 @@ impl Graph {
                     .all(|gate| gate.sample(pose, view.eye).is_some());
             let scope = &mut self.scopes[index];
             if selected != scope.selected {
+                scope.winding = !selected && scope.running;
                 scope.running = selected;
             }
             scope.selected = selected;
@@ -702,16 +713,18 @@ impl Graph {
 
     /// Ends the visuals whose components have all finished, innermost first.
     fn end_finished(&mut self, mixer: &mut ObjectSounds) {
-        // Whether a visual still has something that keeps it running. One that
-        // its parent's LOD dropped lasts until its components wind down.
+        // Whether a visual still has something that keeps it running.
         let mut busy = vec![false; self.scopes.len()];
         for occurrence in &self.occurrences {
             busy[occurrence.scope] |= occurrence.counts && occurrence.child.is_active();
         }
         for index in (0..self.scopes.len()).rev() {
             let scope = &mut self.scopes[index];
-            if scope.running && !scope.persistent && !busy[index] {
+            // After a soft stop the visual ends even if it is persistent.
+            let ends = scope.winding || scope.running && (self.stopping || !scope.persistent);
+            if ends && !busy[index] {
                 scope.running = false;
+                scope.winding = false;
                 for member in 0..self.occurrences.len() {
                     if self.is_within(self.occurrences[member].scope, index) {
                         self.occurrences[member].selected = false;
@@ -722,10 +735,11 @@ impl Graph {
             }
             let scope = &self.scopes[index];
             if let Some(parent) = scope.parent {
-                busy[parent] |= scope.counts && (scope.running || busy[index]);
+                busy[parent] |= scope.counts && (scope.running || scope.winding);
             }
         }
-        self.started = self.scopes[0].running;
+        self.started &= self.scopes[0].running;
+        self.stopping &= self.scopes[0].running;
     }
 
     fn is_within(&self, scope: usize, outer: usize) -> bool {
@@ -1521,6 +1535,51 @@ pub(super) mod tests {
         assert_eq!(parent.watch(NEAR, 5), [true, false]);
         assert_eq!(parent.watch(FAR, 1), [false, false]);
         assert_eq!(parent.watch(NEAR, 1), [true, true]);
+    }
+
+    /// Two visuals inside a persistent one. The inner one does not count for
+    /// the outer one, which has nothing else.
+    fn optional_only(outer_end: u8) -> Stage {
+        let place = |flags, end, visual| {
+            let mut place = burst(flags, end);
+            place.target = CommandTarget::Visual(visual);
+            place
+        };
+        let node = |flags, command| VisualNode {
+            flags,
+            seed: 0,
+            lod_distances: vec![0., 100., 200.],
+            extended_lod_weights: [0.; 3],
+            commands: vec![command],
+        };
+        started(
+            PERSISTENT,
+            vec![place(0, outer_end, 0)],
+            vec![
+                node(PERSISTENT, place(PLACEMENT_OPTIONAL, 3, 1)),
+                node(0, burst(0, 3)),
+            ],
+        )
+    }
+
+    #[test]
+    fn a_soft_stop_cuts_components_that_do_not_count() {
+        let mut stage = optional_only(3);
+        assert_eq!(stage.watch(NEAR, 1), [true, true]);
+        stage.graph.stop(false, &mut stage.mixer);
+        assert_eq!(stage.watch(NEAR, 1), [false, false]);
+        // A counted component still winds down on its own.
+        let mut stage = nested(3, 3);
+        assert_eq!(stage.watch(NEAR, 1), [true, true]);
+        stage.graph.stop(false, &mut stage.mixer);
+        assert_eq!(stage.watch(NEAR, 5), [true, false]);
+    }
+
+    #[test]
+    fn a_nested_visual_dropped_by_its_parents_lod_cuts_them_too() {
+        let mut stage = optional_only(2);
+        assert_eq!(stage.watch(NEAR, 1), [true, true]);
+        assert_eq!(stage.watch(FAR, 1), [false, false]);
     }
 
     #[test]

@@ -196,4 +196,4 @@ fn propagate(reader: &mut Reader, guid: u64, placed: Option<SavedPlacedLocation>
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
