@@ -791,6 +791,9 @@ fn next_on_the_way(p: &Playback, graph: &GraphDefinitions) -> Option<u32> {
 enum Way {
     /// A requested state.
     ToTarget,
+    /// A requested state, from inside the round of this loop and without
+    /// another visit to it.
+    OutOf(u32),
     /// Its loop state, to begin the next round.
     ToLoop,
 }
@@ -808,9 +811,13 @@ enum Way {
 /// flag 4 a random one of the shortest. Here it is always the first shortest
 /// in the order of the graph, so that flag changes nothing.
 fn next_edge(graph: &GraphDefinitions, from: u32, target: u32, way: Way) -> Option<u32> {
-    let path = |barred: fn(u32) -> bool| path_step(graph, from, target, barred);
+    let avoid = match way {
+        Way::OutOf(home) => home,
+        Way::ToTarget | Way::ToLoop => 0,
+    };
+    let path = |barred: fn(u32) -> bool| path_step(graph, from, target, avoid, barred);
     let step = match way {
-        Way::ToTarget => path(|flags| flags & PUBLIC != 0)
+        Way::ToTarget | Way::OutOf(_) => path(|flags| flags & PUBLIC != 0)
             .or_else(|| path(|flags| flags & PUBLIC != 0 && flags & EXPLICIT != 0)),
         Way::ToLoop => path(|flags| flags & (PUBLIC | EXPLICIT) != 0),
     };
@@ -820,10 +827,13 @@ fn next_edge(graph: &GraphDefinitions, from: u32, target: u32, way: Way) -> Opti
     })
 }
 
+/// The first step of the shortest path that crosses neither the state
+/// `avoid` nor one with barred flags.
 fn path_step(
     graph: &GraphDefinitions,
     from: u32,
     target: u32,
+    avoid: u32,
     barred: impl Fn(u32) -> bool,
 ) -> Option<u32> {
     let mut queue = VecDeque::from([(from, 0)]);
@@ -837,7 +847,8 @@ fn path_step(
             if next == target {
                 return Some(step);
             }
-            if seen.insert(next)
+            if next != avoid
+                && seen.insert(next)
                 && graph
                     .transitions
                     .get(&next)
@@ -1205,8 +1216,9 @@ impl SavedDriver {
     }
 
     /// Lets go of the loop once a path leads from inside its round to a
-    /// target elsewhere. Returns whether the round may go on: false while
-    /// the actor first has to return to the loop state.
+    /// target elsewhere. A path through the loop state is none: the round
+    /// could lead away from it again and again. Returns whether the round may
+    /// go on: false while the actor first has to return to the loop state.
     fn settle_loop(p: &mut Playback, graph: &GraphDefinitions) -> bool {
         let Some(request) = p.destination else {
             return true;
@@ -1216,7 +1228,7 @@ impl SavedDriver {
         }
         let looping = |state: &State| state.flags & LOOP != 0;
         let open = !graph.transitions.get(&p.current).is_some_and(looping)
-            && next_edge(graph, p.current, request.state, Way::ToTarget).is_some();
+            && next_edge(graph, p.current, request.state, Way::OutOf(p.loop_state)).is_some();
         if open {
             p.loop_state = 0;
         }

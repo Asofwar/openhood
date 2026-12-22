@@ -467,7 +467,7 @@ fn installed_graphs_list_every_construct_the_executor_refuses() -> Result<()> {
 
 /// The first step of the search that let no public state be crossed.
 fn without_public_states(graph: &GraphDefinitions, from: u32, target: u32) -> Option<u32> {
-    path_step(graph, from, target, |flags| flags & PUBLIC != 0)
+    path_step(graph, from, target, 0, |flags| flags & PUBLIC != 0)
 }
 
 /// Rows: `R58P` a graph and its requests from an entry state to a public one
@@ -535,7 +535,7 @@ fn installed_graphs_list_the_requests_that_cross_a_public_state() -> Result<()> 
             });
             *counts.entry("loops").or_default() += 1;
             let barred = |flags| flags & (PUBLIC | EXPLICIT) != 0;
-            let row = if path_step(&graph, home, home, barred).is_some() {
+            let row = if path_step(&graph, home, home, 0, barred).is_some() {
                 None
             } else if next_edge(&graph, home, home, Way::ToLoop) == Some(home) {
                 Some("R58L")
@@ -560,17 +560,17 @@ fn installed_graphs_list_the_requests_that_cross_a_public_state() -> Result<()> 
     Ok(())
 }
 
-/// An actor on its way into a loop has the next target already queued. Every
-/// selection is drawn at random and clips take no time, so only the choice of
-/// the next state counts.
+/// An actor is on its way into a loop or inside its round when a script asks
+/// for a state elsewhere. Every selection is drawn at random and clips take no
+/// time, so only the choice of the next state counts.
 ///
-/// Rows: `R58T` a loop and the targets with a path that no run reached, `R58U`
-/// those that only some runs reached, `R58V` the totals.
+/// Rows: `R58T` a loop, the state the actor starts in and the targets with
+/// a path that no run reached, `R58U` those that only some runs reached,
+/// `R58V` the totals.
 #[test]
 #[ignore = "reads every installed JAZZ graph through the player mount"]
 fn installed_loops_let_go_of_an_actor_with_a_target_elsewhere() -> Result<()> {
     const RUNS: u64 = 12;
-    const STEPS: u32 = 120;
     let vfs = crate::resources::player_vfs()?;
     let mut counts = BTreeMap::<&str, usize>::new();
     for entry in vfs.iter_type(sacs::GRAPH_TYPE) {
@@ -602,71 +602,104 @@ fn installed_loops_let_go_of_an_actor_with_a_target_elsewhere() -> Result<()> {
             let states = graph.transitions.iter();
             states.filter(move |(_, state)| state.flags & flag != 0)
         };
+        let Some(&role) = graph.actors.first() else {
+            *counts.entry("graphs_without_roles").or_default() += 1;
+            continue;
+        };
         for (&home, _) in states(LOOP) {
-            let mut rows = BTreeMap::<&str, Vec<String>>::new();
-            for (&target, _) in states(PUBLIC).filter(|&(&target, _)| target != home) {
-                if path_step(&graph, home, target, |flags| {
-                    flags & PUBLIC != 0 && flags & EXPLICIT != 0
-                })
-                .is_none()
-                {
-                    continue;
-                }
-                *counts.entry("pairs").or_default() += 1;
-                let mut reached = 0;
-                for run in 0..RUNS {
-                    let mut driver = SavedDriver::new_runtime(entry.tgi(), graph.clone(), -2);
-                    let mut out = Frame::default();
-                    driver.set_actor(X, 801);
-                    let mut role = driver.take_playback(X);
-                    (role.current, role.pending, role.returning) = (home, home, home);
-                    role.destination = Some(Request {
-                        state: home,
-                        flags: NORMAL,
-                    });
-                    role.dirty = true;
-                    driver.actors.insert(X, role);
-                    driver.request(X, target, NORMAL, &mut out);
-                    let mut seed = run * 0x9E37_79B9 + 1;
-                    let mut random = || {
-                        seed = seed
-                            .wrapping_mul(0x5851_F42D_4C95_7F2D)
-                            .wrapping_add(0x1405_7B7E);
-                        (seed >> 33) as f64 / f64::from(1u32 << 31)
-                    };
-                    for _ in 0..STEPS {
-                        if !driver.advance(&mut out, |_| true, &mut random) {
-                            *counts.entry("refused").or_default() += 1;
-                            break;
-                        }
-                        if driver.actors[&X].current == target {
-                            reached += 1;
-                            break;
-                        }
+            let round = closure([home], |at| {
+                let states = graph.transitions.get(&at).into_iter();
+                states
+                    .flat_map(|state| state.successors.iter().copied())
+                    .filter(|next| graph.transitions[next].flags & (PUBLIC | EXPLICIT) == 0)
+                    .collect()
+            });
+            for &start in &round {
+                let mut rows = BTreeMap::<&str, Vec<String>>::new();
+                let place = if start == home { "home" } else { "inside" };
+                for (&target, _) in states(PUBLIC).filter(|&(&target, _)| target != home) {
+                    if next_edge(&graph, home, target, Way::ToTarget) == Some(home) {
+                        continue;
                     }
+                    if start != home && next_edge(&graph, start, home, Way::ToLoop).is_none() {
+                        continue;
+                    }
+                    *counts.entry(place).or_default() += 1;
+                    let reached = (0..RUNS)
+                        .filter(|&run| {
+                            arrives(entry.tgi(), &graph, role, [start, home, target], run)
+                        })
+                        .count() as u64;
+                    let row = match reached {
+                        0 => "R58T",
+                        RUNS => continue,
+                        _ => "R58U",
+                    };
+                    rows.entry(row).or_default().push(format!("{target:08X}"));
                 }
-                let row = match reached {
-                    0 => "R58T",
-                    RUNS => continue,
-                    _ => "R58U",
-                };
-                *counts.entry(row).or_default() += 1;
-                rows.entry(row).or_default().push(format!("{target:08X}"));
-            }
-            for (row, targets) in rows {
-                *counts
-                    .entry(if row == "R58T" { "loops_T" } else { "loops_U" })
-                    .or_default() += 1;
-                println!(
-                    "{row}\t{:016X}\t{home:08X}\t{}\t{}",
-                    entry.tgi().instance,
-                    targets.len(),
-                    targets.join(" ")
-                );
+                for (row, targets) in rows {
+                    *counts
+                        .entry(match (row, place) {
+                            ("R58T", "home") => "home_never",
+                            ("R58T", _) => "inside_never",
+                            (_, "home") => "home_sometimes",
+                            _ => "inside_sometimes",
+                        })
+                        .or_default() += targets.len();
+                    println!(
+                        "{row}\t{:016X}\t{home:08X}\t{start:08X}\t{}\t{}",
+                        entry.tgi().instance,
+                        targets.len(),
+                        targets.join(" ")
+                    );
+                }
             }
         }
     }
     println!("R58V\t{counts:?}");
-    anyhow::ensure!(counts.contains_key("pairs"), "no installed graphs");
+    anyhow::ensure!(counts.contains_key("home"), "no installed graphs");
+    anyhow::ensure!(
+        !counts.contains_key("home_never") && !counts.contains_key("inside_never"),
+        "a loop keeps an actor for ever"
+    );
     Ok(())
+}
+
+/// Whether an actor in `start` of the loop `home` gets to `target`. In `home`
+/// itself it has just been sent there, and the request waits behind that.
+fn arrives(
+    key: Tgi,
+    graph: &Arc<sacs::GraphDefinitions>,
+    role: u32,
+    [start, home, target]: [u32; 3],
+    run: u64,
+) -> bool {
+    const STEPS: u32 = 120;
+    let mut driver = SavedDriver::new_runtime(key, graph.clone(), -2);
+    let mut out = Frame::default();
+    driver.set_actor(role, 801);
+    let mut playback = driver.take_playback(role);
+    (playback.current, playback.returning) = (start, home);
+    if start == home {
+        playback.pending = home;
+        playback.destination = Some(Request {
+            state: home,
+            flags: NORMAL,
+        });
+    } else {
+        playback.loop_state = home;
+    }
+    playback.dirty = true;
+    driver.actors.insert(role, playback);
+    assert_eq!(driver.request(role, target, NORMAL, &mut out), 0);
+    let mut seed = run * 0x9E37_79B9 + 1;
+    let mut random = || {
+        seed = seed
+            .wrapping_mul(0x5851_F42D_4C95_7F2D)
+            .wrapping_add(0x1405_7B7E);
+        (seed >> 33) as f64 / f64::from(1u32 << 31)
+    };
+    (0..STEPS).any(|_| {
+        driver.advance(&mut out, |_| true, &mut random) && driver.actors[&role].current == target
+    })
 }

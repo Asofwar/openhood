@@ -2171,6 +2171,28 @@ fn an_actor_inside_a_round_returns_to_the_loop_if_only_that_leads_to_the_target(
 }
 
 #[test]
+fn a_target_beyond_the_loop_state_ends_a_round_that_names_its_own_states() {
+    // 2 and 6 lead to each other by name; only the loop 4 leads to 5.
+    let mut driver = looping(&[2, 5], &[6, 4]);
+    let graph = Arc::get_mut(&mut driver.graph).unwrap();
+    graph.transitions.get_mut(&4).unwrap().flags = 9;
+    graph.states.insert(6);
+    let between = state(0, &[6, 4], vec![Action::Next(6)]);
+    graph.transitions.insert(2, between);
+    graph.transitions.insert(6, state(0, &[2], vec![]));
+    let mut out = Frame::default();
+    let mut role = driver.take_playback(22);
+    (role.current, role.pending, role.loop_state) = (6, 2, 4);
+    role.dirty = true;
+    driver.actors.insert(22, role);
+    assert_eq!(driver.request(22, 5, NORMAL, &mut out), 0);
+    for current in [2, 4, 5] {
+        step(&mut driver, &mut out);
+        assert_eq!(driver.actors[&22].current, current);
+    }
+}
+
+#[test]
 fn a_request_without_a_path_changes_nothing_and_answers_nothing() {
     // The actor stands in 5, stands in 2 or already has a target.
     for (current, loop_state, target) in [(5, 0, None), (2, 0, None), (5, 0, Some(3))] {
@@ -2362,7 +2384,9 @@ fn a_bridge_wait_survives_a_save_and_its_answer_does_too() {
 
 /// A Sim breathing on its feet or on a dining chair, on its way back to the
 /// loop state with a target beyond it: a script or another driver waits for
-/// that target. The loop state names a state of its own round next.
+/// that target. The loop state names a state of its own round next. A Sim
+/// that pokes a fire pit is inside the round, and only the loop state leads
+/// out of it.
 #[test]
 #[ignore = "uses local JAZZ package"]
 fn installed_idle_loops_let_go_of_a_sim_that_is_asked_elsewhere() -> Result<()> {
@@ -2370,11 +2394,26 @@ fn installed_idle_loops_let_go_of_a_sim_that_is_asked_elsewhere() -> Result<()> 
     let package =
         oh_dbpf::Package::open(std::path::Path::new(&root).join("Game/Bin/Jazz/JazzData.package"))?;
     let x = 0x050c_5d67;
-    for (instance, home, round, target) in [
+    let cheap = 0x983c_509a;
+    for (instance, states, target) in [
         // idle: standing_idle to standing
-        (0xe9a2_077e_d456_29ff, 0x7c34_5e4e, 0x5b19_7a4e, 0xa048_2d0d),
+        (
+            0xe9a2_077e_d456_29ff,
+            [0x5b19_7a4e, 0x7c34_5e4e, 0],
+            0xa048_2d0d,
+        ),
         // ChairDining: SitIdles to RouteFail
-        (0x446c_9ce1_af1b_84b7, 0xeb52_5b1c, 0x4da1_92aa, 0xe9a4_4068),
+        (
+            0x446c_9ce1_af1b_84b7,
+            [0x4da1_92aa, 0xeb52_5b1c, 0],
+            0xe9a4_4068,
+        ),
+        // Fireplace: Loop PokeFire to Exit
+        (
+            0x3764_9ecf_542c_3376,
+            [0xf100_ffec, 0x9e26_388d, 0x2f2d_b12e],
+            0x0199_4745,
+        ),
     ] {
         let entry = package
             .entries()
@@ -2391,8 +2430,10 @@ fn installed_idle_loops_let_go_of_a_sim_that_is_asked_elsewhere() -> Result<()> 
         let mut out = Frame::default();
         subscribe(&mut driver);
         driver.set_actor(x, 801);
+        driver.set_param(cheap, 0x3a61_89a6);
         let mut role = driver.take_playback(x);
-        (role.current, role.pending, role.loop_state) = (round, home, 0);
+        [role.current, role.pending, role.loop_state] = states;
+        role.dirty = true;
         driver.actors.insert(x, role);
         out.bridge = Some((123, x));
         assert_eq!(driver.request(x, target, NORMAL, &mut out), 0);
