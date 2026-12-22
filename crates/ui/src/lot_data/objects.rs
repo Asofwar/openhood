@@ -40,7 +40,7 @@ pub use gpu::{LotObjectGpu, ObjectDrawStats, PreparedObjectDraw};
 pub use materials::{ObjectMaterial, ObjectOverlay};
 pub use media::{LiveMedia, MediaCommand};
 pub(super) use tree_fade::TreeFading;
-pub(super) use wall_objects::{place_line, Line, Stand, WallObjects};
+pub(super) use wall_objects::{place_line, Behind, Contact, Stand, WallObjects};
 
 pub(super) struct ObjectModel {
     pub(super) lods: Vec<ColorLod>,
@@ -450,9 +450,16 @@ pub struct LotObjects {
     images: BTreeMap<Tgi, ImageRequest>,
     lod_distance: f32,
     world_heading: f32,
-    /// Walls of the objects hidden with lowered walls, by placement ID. An object
-    /// whose wall is not known has none.
+    /// Walls of the objects hidden with lowered walls, by placement ID.
     wall_objects: WallObjects,
+    /// Owners of the slots that saved placements stand in, by placement ID.
+    saved_parents: BTreeMap<u32, u64>,
+    /// The same for the placements the world publishes, `None` for one that left its slot.
+    live_parents: BTreeMap<u32, Option<u64>>,
+    /// The object in the player's hand, which stays in sight.
+    held: Option<u64>,
+    /// Build mode lowers walls around their doors and windows.
+    build_mode: bool,
     hidden_doors: BTreeSet<u32>,
     /// Placement IDs of fence models that a gate stands in place of.
     gates: BTreeSet<u32>,
@@ -500,6 +507,10 @@ impl LotObjects {
             lod_distance,
             world_heading: 0.,
             wall_objects: WallObjects::default(),
+            saved_parents: BTreeMap::new(),
+            live_parents: BTreeMap::new(),
+            held: None,
+            build_mode: false,
             hidden_doors: BTreeSet::new(),
             gates: BTreeSet::new(),
             lowered_walls: None,
@@ -750,26 +761,84 @@ impl LotObjects {
     pub(super) fn learn_wall_object(
         &mut self,
         product: Tgi,
-        read: impl FnOnce() -> Option<Vec<Line>>,
+        read: impl FnOnce() -> Option<Contact>,
     ) {
         self.wall_objects.learn(product, read);
     }
 
-    /// Hides the marked wall objects whose walls have a lowered end. The original client
-    /// hides sliding wall objects such as sconces, doors and windows with the walls they belong
-    /// to. Walls on the levels below stay up, and so do the objects on them.
+    /// Binds saved placements to the objects whose slots they stand in.
+    pub(super) fn set_saved_parents(&mut self, parents: BTreeMap<u32, u64>) {
+        self.saved_parents = parents;
+    }
+
+    pub(super) fn set_held(&mut self, guid: u64) {
+        self.held = (guid != 0).then_some(guid);
+    }
+
+    pub(super) fn set_build_mode(&mut self, build: bool) {
+        self.build_mode = build;
+    }
+
+    /// Hides the marked wall objects whose walls have a lowered end, and everything in
+    /// their slots. Walls on the levels below stay up, and so do the objects on them.
     pub(super) fn set_lowered_walls(&mut self, walls: Option<LoweredWalls>) {
         self.lowered_walls = walls;
     }
 
+    #[cfg(test)]
+    pub(super) fn walls_of_guid(&self, guid: u64) -> Option<Vec<u32>> {
+        let id = self.placements[self.index_of_guid(guid)?].id;
+        Some(self.wall_objects.get(id)?.walls.clone())
+    }
+
+    fn is_held(&self, placement: &Placement) -> bool {
+        self.held.is_some() && self.held == placement.native_id
+    }
+
     fn behind_lowered_wall(&self, placement: &Placement) -> bool {
         (self.lowered_walls.as_ref())
-            .filter(|lowered| lowered.level == placement.level)
-            .zip(self.wall_objects.walls(placement.id))
-            .is_some_and(|(lowered, walls)| match walls {
-                [] => lowered.all,
-                walls => walls.iter().any(|wall| lowered.walls.contains_key(wall)),
+            .filter(|lowered| lowered.level == placement.level && !self.is_held(placement))
+            .zip(self.wall_objects.get(placement.id))
+            .is_some_and(|(lowered, behind)| {
+                let on_lowered = |wall| lowered.walls.contains_key(wall);
+                (behind.low_wall && lowered.all)
+                    || !(self.build_mode && behind.opening) && behind.walls.iter().any(on_lowered)
             })
+    }
+
+    /// Placements out of sight with the lowered walls: the wall objects themselves, what
+    /// stands in their slots, and so on down.
+    fn hidden_with_walls(&self) -> BTreeSet<u32> {
+        let mut hidden = BTreeSet::new();
+        if self.lowered_walls.is_none() {
+            return hidden;
+        }
+        let mut owners = BTreeSet::new();
+        for placement in &self.placements {
+            if self.behind_lowered_wall(placement) {
+                hidden.insert(placement.id);
+                owners.extend(placement.native_id);
+            }
+        }
+        let parent = |id: u32| match self.live_parents.get(&id) {
+            Some(live) => *live,
+            None => self.saved_parents.get(&id).copied(),
+        };
+        let attached: Vec<_> = (self.placements.iter())
+            .filter(|placement| !self.is_held(placement))
+            .filter_map(|placement| Some((placement, parent(placement.id)?)))
+            .collect();
+        loop {
+            let before = hidden.len();
+            for (placement, parent) in &attached {
+                if owners.contains(parent) && hidden.insert(placement.id) {
+                    owners.extend(placement.native_id);
+                }
+            }
+            if hidden.len() == before {
+                return hidden;
+            }
+        }
     }
 
     pub(super) fn set_gates(&mut self, ids: BTreeSet<u32>) {
@@ -786,6 +855,7 @@ impl LotObjects {
         let end = self.placements.len().saturating_sub(self.created_count);
         self.placements.drain(..end);
         self.wall_objects.clear();
+        self.saved_parents.clear();
         self.hidden_doors.clear();
         self.switching_lods.clear();
     }
@@ -1045,6 +1115,7 @@ impl LotObjects {
         }
         let mut grouped = BTreeMap::new();
         let mut tree_opacity = std::mem::take(&mut self.tree_opacity);
+        let behind_walls = self.hidden_with_walls();
         for (placement_index, placement) in self.placements.iter().enumerate() {
             let model = frame.models.get(&placement.key);
             let primary = if model.is_some() {
@@ -1064,7 +1135,7 @@ impl LotObjects {
                 frame.pending_levels.insert(placement.level);
             }
             let status = if levels.is_some_and(|levels| !levels.contains(&placement.level))
-                || self.behind_lowered_wall(placement)
+                || behind_walls.contains(&placement.id)
                 || self.gates.contains(&placement.id)
                 || self.hidden_doors.contains(&placement.id)
                 || (!self.focus_visible && placement.allow_hiding)
@@ -1844,9 +1915,14 @@ mod tests {
         let hidden = frame(&mut objects);
         assert!(matches!(hidden.objects[&id], ObjectStatus::Hidden));
         assert!(!matches!(hidden.objects[&u32::MAX], ObjectStatus::Hidden));
-        let on_walls = |walls| {
+        let on_walls = |walls, low_wall| {
             let mut objects = WallObjects::default();
-            objects.insert_saved(u32::MAX, walls);
+            let behind = Behind {
+                walls,
+                low_wall,
+                ..Behind::default()
+            };
+            objects.insert_saved(u32::MAX, behind);
             objects
         };
         let lowered = |level, wall, all| {
@@ -1856,7 +1932,7 @@ mod tests {
                 all,
             })
         };
-        objects.set_wall_objects(on_walls(vec![4, 5]));
+        objects.set_wall_objects(on_walls(vec![4, 5], false));
         objects.set_lowered_walls(lowered(level + 1, 5, true));
         let below = frame(&mut objects);
         assert!(!matches!(below.objects[&u32::MAX], ObjectStatus::Hidden));
@@ -1864,17 +1940,18 @@ mod tests {
         let gate = frame(&mut objects);
         assert!(matches!(gate.objects[&u32::MAX], ObjectStatus::Hidden));
         objects.set_gates(BTreeSet::new());
-        // An object goes with any of its walls, and without one with all walls.
+        // An object goes with any of its walls, and never without one.
         objects.set_lowered_walls(lowered(level, 6, true));
         let other = frame(&mut objects);
         assert!(!matches!(other.objects[&u32::MAX], ObjectStatus::Hidden));
-        for all in [false, true] {
-            objects.set_wall_objects(on_walls(Vec::new()));
+        // A part of a low wall goes when the view lowers all walls.
+        for (low_wall, all) in [(false, true), (true, false), (true, true)] {
+            objects.set_wall_objects(on_walls(Vec::new(), low_wall));
             objects.set_lowered_walls(lowered(level, 6, all));
             let hidden = matches!(frame(&mut objects).objects[&u32::MAX], ObjectStatus::Hidden);
-            assert_eq!(hidden, all);
+            assert_eq!(hidden, low_wall && all);
         }
-        objects.set_wall_objects(on_walls(vec![4, 5]));
+        objects.set_wall_objects(on_walls(vec![4, 5], false));
         objects.set_lowered_walls(lowered(level, 5, false));
         objects.set_focus_visibility(true);
         let restored = frame(&mut objects);

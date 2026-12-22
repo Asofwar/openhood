@@ -20,11 +20,11 @@ use oh_render::preview::{
 use oh_scriptcore::{
     floor_marks::{VisitFloorMarksV1, VISIT_FLOOR_MARKS_V1},
     lot_focus::{
-        CopyRoofRisesV1, DrawLotRoofV1, GetDarkLotV1, GetEditedLotV1, GetLiveViewV1, GetLotFocusV1,
-        LiveViewV1, LotFocusV1, LotsFrozenV1, PointOnHouseboatV1, RoofBuffersV1,
-        COPY_ROOF_RISES_SYMBOL_V1, DARK_LOT_SYMBOL_V1, DRAW_LOT_ROOF_SYMBOL_V1,
-        GET_EDITED_LOT_SYMBOL_V1, GET_LIVE_VIEW_SYMBOL_V1, GET_LOT_FOCUS_SYMBOL_V1,
-        LOTS_FROZEN_SYMBOL_V1, POINT_ON_HOUSEBOAT_SYMBOL_V1,
+        BuildModeV1, CopyRoofRisesV1, DrawLotRoofV1, GetDarkLotV1, GetEditedLotV1, GetLiveViewV1,
+        GetLotFocusV1, LiveViewV1, LotFocusV1, LotsFrozenV1, PointOnHouseboatV1, RoofBuffersV1,
+        BUILD_MODE_SYMBOL_V1, COPY_ROOF_RISES_SYMBOL_V1, DARK_LOT_SYMBOL_V1,
+        DRAW_LOT_ROOF_SYMBOL_V1, GET_EDITED_LOT_SYMBOL_V1, GET_LIVE_VIEW_SYMBOL_V1,
+        GET_LOT_FOCUS_SYMBOL_V1, LOTS_FROZEN_SYMBOL_V1, POINT_ON_HOUSEBOAT_SYMBOL_V1,
     },
     lot_terrain::{CopyLotTerrainV1, COPY_LOT_TERRAIN_SYMBOL_V1},
     lot_weather::{VisitLotWeatherV1, VISIT_LOT_WEATHER_V1},
@@ -135,7 +135,7 @@ struct LiveSceneSources {
     sims: sims::Source,
     pool_surface: oh_scriptcore::sim_frame::GetPoolSurfaceV1,
     heads: sims::private::Source,
-    created_models: oh_scriptcore::model_frame::VisitModelFrameV3,
+    created_models: oh_scriptcore::model_frame::VisitModelFrameV4,
     tool_model: extern "system" fn() -> u64,
     slot_models: oh_scriptcore::model_frame::VisitSlotModelsV1,
     particle_jet: oh_scriptcore::model_frame::GetParticleJetV1,
@@ -145,6 +145,7 @@ struct LiveSceneSources {
     focus: GetLotFocusV1,
     live_view: GetLiveViewV1,
     edited_lot: GetEditedLotV1,
+    build_mode: BuildModeV1,
     lots_frozen: LotsFrozenV1,
     point_on_houseboat: PointOnHouseboatV1,
     ground_in_view: GetGroundInViewV1,
@@ -319,6 +320,9 @@ impl LiveSceneSources {
             focus,
             live_view,
             edited_lot,
+            // SAFETY: this versioned export takes nothing and returns a flag.
+            build_mode: *unsafe { library.get::<BuildModeV1>(BUILD_MODE_SYMBOL_V1) }
+                .context("find the build mode flag")?,
             // SAFETY: this versioned export takes nothing and returns a flag.
             lots_frozen: *unsafe { library.get::<LotsFrozenV1>(LOTS_FROZEN_SYMBOL_V1) }
                 .context("find the hold on the detailed lots")?,
@@ -1995,6 +1999,7 @@ impl SavedSceneRenderer {
             media::publish(sources.media, lot, &created)?;
         }
         lot.set_tool_model(live.map_or(0, |(sources, _)| (sources.tool_model)()));
+        lot.set_build_mode(live.is_some_and(|(sources, _)| (sources.build_mode)() != 0));
         let (bound, overlays) = live
             .map(|(sources, _)| sources.materials.snapshot(lot.material_owners(), &created))
             .transpose()?
