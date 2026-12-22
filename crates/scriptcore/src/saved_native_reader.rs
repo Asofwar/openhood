@@ -243,6 +243,9 @@ pub(crate) struct Reader {
     /// Names and checks of the clip sounds already reported as unplayable.
     #[cfg(native_stubs)]
     clip_sound_failures: HashSet<(String, String)>,
+    /// How often clips asked for names the audio tables do not have.
+    #[cfg(native_stubs)]
+    unresolved_clip_sounds: HashMap<String, u32>,
     /// The clips whose events started object sounds, by the sound's ID. An
     /// ID stays here until another object sound takes it.
     #[cfg(native_stubs)]
@@ -349,6 +352,8 @@ pub(crate) struct Reader {
     floor_features: HashMap<u64, rooms::features::Grid>,
     #[cfg(native_stubs)]
     terrain_surfaces: rooms::terrain_surface::Cache,
+    #[cfg(native_stubs)]
+    rugs: footsteps::Rugs,
     #[cfg(any(native_stubs, test))]
     dynamic: HashMap<u64, DynamicObject>,
     /// Native objects that remain alive after losing their script binding.
@@ -463,6 +468,8 @@ pub(super) use created_sim::{stage_sim, CreatedSim};
 pub(crate) mod display_level;
 #[cfg(native_stubs)]
 pub(crate) mod footprints;
+#[cfg(native_stubs)]
+mod footsteps;
 #[cfg(any(native_stubs, test))]
 mod line_of_sight;
 pub(crate) mod location_events;
@@ -835,6 +842,8 @@ impl SavedNativeReader {
             #[cfg(native_stubs)]
             clip_sound_failures: HashSet::new(),
             #[cfg(native_stubs)]
+            unresolved_clip_sounds: HashMap::new(),
+            #[cfg(native_stubs)]
             clip_sounds: HashMap::new(),
             #[cfg(native_stubs)]
             created_sounds: HashMap::new(),
@@ -927,6 +936,8 @@ impl SavedNativeReader {
             floor_features: HashMap::new(),
             #[cfg(native_stubs)]
             terrain_surfaces: Default::default(),
+            #[cfg(native_stubs)]
+            rugs: Default::default(),
             #[cfg(any(native_stubs, test))]
             dynamic: HashMap::new(),
             #[cfg(native_stubs)]
@@ -4417,6 +4428,21 @@ fn is_new_clip_failure(reader: &mut Reader, check: &str, name: &str) -> bool {
     reader.clip_sound_failures.insert(failure)
 }
 
+/// Counts a clip's name that the audio tables do not have. The original
+/// plays nothing then, so this is no failure. The log has the first time and
+/// each further power of ten.
+#[cfg(native_stubs)]
+fn count_unresolved_clip_sound(reader: &mut Reader, name: &str) {
+    let count = reader
+        .unresolved_clip_sounds
+        .entry(name.to_owned())
+        .or_default();
+    *count = count.saturating_add(1);
+    if *count == 10_u32.pow(count.ilog10()) {
+        eprintln!("CLIP_SOUND_UNRESOLVED name={name:?} count={count}");
+    }
+}
+
 /// Reports a sound of a clip that failed after its start.
 #[cfg(native_stubs)]
 fn report_clip_sound(reader: &mut Reader, clip: Tgi, check: &str, name: &str, detail: &str) {
@@ -4567,7 +4593,7 @@ fn submit_object_sound(
     let speed = crate::game_time::level();
     // Name modifiers can reenter ScriptCore. Recheck the world and the
     // component after invoking the managed callback without the reader lock.
-    let (modified, sim_voice) = crate::sound_modifiers::apply(owner, name, |key| pair.suffix(key));
+    let (modified, sim_voice) = crate::sound_modifiers::apply(owner, name, |key| pair.word(key));
     let name = modified.as_str();
     let event = || format!(" event={name:?}");
     let Ok(mut readers) = READERS.lock() else {
@@ -4630,6 +4656,11 @@ fn submit_object_sound(
         }
     };
     advance_sound_clock(reader);
+    let unknown = matches!(source, crate::object_audio::Source::Unplayable);
+    // A modifier may silence a sound by an empty name.
+    if clip.is_some() && unknown && !name.is_empty() {
+        count_unresolved_clip_sound(reader, name);
+    }
     match source {
         crate::object_audio::Source::Deleted
         | crate::object_audio::Source::QualityRejected

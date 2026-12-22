@@ -212,6 +212,13 @@ pub struct Routing {
     pub build_categories: u32,
 }
 
+impl Routing {
+    /// A rug: who walks on its tile sounds as if walking on the object.
+    pub fn covers_floor(&self) -> bool {
+        self.build_categories & (1 << 12) != 0 || self.secondary_flags & (1 << 6) != 0
+    }
+}
+
 impl Object {
     /// Placement flags retained by catalog products and route queries.
     pub fn routing(&self) -> Routing {

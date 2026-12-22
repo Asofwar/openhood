@@ -515,6 +515,35 @@ impl SavedSearchWorld<'_> {
         })
     }
 
+    /// The first of `objects` whose placement area reaches into a polygon.
+    #[cfg(native_stubs)]
+    pub(crate) fn first_placed(
+        &self,
+        lot: u64,
+        polygon: &[Point],
+        level: i32,
+        objects: &[u64],
+    ) -> Result<Option<u64>, Unsupported> {
+        let limits = bounds(polygon).ok_or(Unsupported)?;
+        let reader = self.reader.ok_or(Unsupported)?;
+        for &object in objects {
+            let handle = self.objects.handle_for_guid(object);
+            let Some(state) = handle.and_then(|handle| self.objects.get(handle)) else {
+                continue;
+            };
+            let entry = reader.locations.get(&object);
+            if entry.map_or(state.group, |entry| entry.lot) != lot {
+                continue;
+            }
+            let placed = self.projection(object, level, 5, true)?;
+            let mut areas = placed.areas.iter();
+            if areas.any(|area| overlap(polygon, limits, &area.points, area.bounds)) {
+                return Ok(Some(object));
+            }
+        }
+        Ok(None)
+    }
+
     /// The early tile test exempts a whole object. Once the facing is known
     /// each area is compared separately against the Sim's actual outline.
     #[cfg(native_stubs)]

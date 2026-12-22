@@ -147,6 +147,19 @@ fn read(id: u64, point: [f32; 3]) -> Option<String> {
     Some(String::from_utf16(&units).unwrap())
 }
 
+/// The word of a step at a point.
+pub(in crate::saved_native_reader::rooms) fn step(point: [f32; 3]) -> String {
+    let package = crate::save_resource_scope::active_package()
+        .unwrap()
+        .unwrap();
+    let mut readers = crate::saved_native_reader::READERS.lock().unwrap();
+    let reader = readers.active.as_mut().unwrap();
+    let (word, rug) =
+        crate::saved_native_reader::footsteps::under(reader, &package, point).unwrap();
+    assert_eq!(rug, None);
+    word
+}
+
 #[test]
 fn world_material_follows_finish_water_live_puddles_and_cached_ground() -> Result<()> {
     let _guard = TEST_WORLD
@@ -194,6 +207,17 @@ fn world_material_follows_finish_water_live_puddles_and_cached_ground() -> Resul
             terrain_surface::index(0.5, 0.1, 0),
             if wet == 0. { 1 } else { 37 }
         );
+        assert_eq!(step([0.5, 8., 0.1]), "材質Т");
+        // A product without a material, a product nobody knows, an empty key.
+        assert_eq!(step([0.9, 8., 0.5]), "cpet");
+        assert_eq!(step([0.5, 8., 0.5]), "cpet");
+        assert_eq!(step([0.1, 8., 0.5]), "generic");
+        // The material map of the world has concrete here, but a step on a
+        // lot does not ask it.
+        assert_eq!(
+            step([0.5, 5., 0.1]),
+            if wet == 0. { "generic" } else { "puddle" }
+        );
         assert_eq!(read(ID, [0.9, 8., 0.5]).as_deref(), Some(""));
         assert_eq!(read(ID, [0.5, 8., 0.5]), None);
         assert_eq!(read(ID, [0.1, 8., 0.5]).as_deref(), Some("kind0"));
@@ -204,6 +228,7 @@ fn world_material_follows_finish_water_live_puddles_and_cached_ground() -> Resul
         let sample = || read(ID, [0.5, 5., 0.1]);
         assert_eq!(sample().as_deref(), Some(ground));
         features::set(ID, [0; 12], 1, true, 0x8000);
+        assert_eq!(step([0.5, 5., 0.1]), "puddle");
         assert_eq!(
             terrain_surface::index(0.5, 0.1, 0),
             if wet == 0. { 38 } else { 37 }
