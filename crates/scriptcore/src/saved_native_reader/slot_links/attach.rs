@@ -24,6 +24,10 @@ pub(in crate::saved_native_reader) struct Joint {
     /// Sim has no model yet. Set before the first wait is traced.
     waiting: bool,
     traced: bool,
+    /// The save made this link, not a script call that could be refused.
+    saved: bool,
+    /// An unreadable bone of a saved link is logged once.
+    logged: bool,
 }
 
 /// A Sim is posed by its model, which needs the outfit's bone adjustments.
@@ -55,6 +59,8 @@ impl Joint {
             samples,
             waiting: lacks_model(reader, parent.guid),
             traced: false,
+            saved: false,
+            logged: false,
         })
     }
 
@@ -158,6 +164,7 @@ pub(in crate::saved_native_reader) fn follow_saved_bones(reader: &mut Reader) {
             Ok(_) => {
                 // The object still stands on the static frame.
                 joint.waiting = true;
+                joint.saved = true;
                 reader.slot_joints.insert(child, joint);
             }
             Err(error) => eprintln!("Saved object {child:016X} keeps its frame: {error:#}"),
@@ -221,6 +228,13 @@ fn refresh(reader: &mut Reader, owner: Option<u64>) {
         }
         match binding.update(reader, child) {
             Ok(active) => active,
+            // The object keeps its last frame until the bone is back.
+            Err(error) if binding.saved => {
+                if !std::mem::replace(&mut binding.logged, true) {
+                    eprintln!("Saved object {child:016X} keeps its last frame: {error:#}");
+                }
+                true
+            }
             Err(error) => {
                 let entry = if binding.parent.flags[1] != 0 {
                     "Slots_AttachToBoneWithOffsetImpl"
@@ -290,7 +304,11 @@ pub(crate) fn set_rig(owner: u64, key: oh_dbpf::Tgi) -> i32 {
                 parent.flags[1] == 0
                     && reader.world.slot_occupant(owner, parent.slot_hash) == Some(child.guid),
             );
-            records.push((child.guid, local));
+            let saved = reader
+                .slot_joints
+                .get(&child.guid)
+                .is_some_and(|joint| joint.saved);
+            records.push((child.guid, local, saved));
         }
     }
     c.rig_request = Some(key);
@@ -317,7 +335,7 @@ pub(crate) fn set_rig(owner: u64, key: oh_dbpf::Tgi) -> i32 {
     reader.look_bindings.get_mut().remove(&owner);
     reader.world.invalidate_resting_attachment_bones(owner);
     reader.query_revision = reader.query_revision.wrapping_add(1);
-    for (child, local) in records {
+    for (child, local, saved) in records {
         let result = if local.parent.is_some_and(|p| p.flags[1] != 0) {
             attach_bone_in(reader, child, local, false)
         } else {
@@ -326,6 +344,9 @@ pub(crate) fn set_rig(owner: u64, key: oh_dbpf::Tgi) -> i32 {
         // A bone absent on the new rig leaves just that child detached.
         if result.is_err() {
             refuse_rig(reader, owner, "restore_child", child);
+        }
+        if let Some(joint) = reader.slot_joints.get_mut(&child) {
+            joint.saved = saved;
         }
     }
     0

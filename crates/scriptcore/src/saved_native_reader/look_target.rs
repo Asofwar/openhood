@@ -693,6 +693,36 @@ pub(super) mod tests {
         }
         assert_eq!(places(13), [STATIC; 2]);
         assert!(mounted.unsupported_calls()?.is_empty());
+
+        // A bone that cannot be read later refuses nothing either: no script
+        // attached the object. It keeps its last frame and follows again as
+        // soon as the bone is back.
+        let use_rig = |key| {
+            let mut readers = READERS.lock().unwrap();
+            let rigs = &mut readers.active.as_mut().unwrap().animation_rigs;
+            rigs.insert(11, (key, false));
+        };
+        let missing = Tgi {
+            instance: 77,
+            ..rig_key
+        };
+        let last = places(12);
+        use_rig(missing);
+        for _ in 0..3 {
+            assert!(playback::advance(0.1, 0.1));
+            assert_eq!(places(12), last);
+        }
+        assert!(mounted.unsupported_calls()?.is_empty());
+        use_rig(rig_key);
+        assert!(playback::advance(0.1, 0.1));
+        assert_eq!(places(12), last);
+
+        // A script that sets the rig attaches the object anew, but the link
+        // is still the saved one.
+        assert_eq!(super::super::slot_links::set_rig(11, rig_key), 0);
+        use_rig(missing);
+        assert!(playback::advance(0.1, 0.1));
+        assert!(mounted.unsupported_calls()?.is_empty());
         Ok(())
     }
 
