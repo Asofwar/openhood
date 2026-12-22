@@ -818,8 +818,12 @@ fn catalog_visual_resource(visual: Option<Tgi>, type_id: u32) -> Result<Option<T
     let Some(visual) = visual.filter(|key| key.type_id == types::VPXY) else {
         return Ok(None);
     };
-    let vfs = crate::resources::player_vfs()?;
-    let Some(resource) = vfs.get(&visual) else {
+    model_resource(player_vfs()?, visual, type_id)
+}
+
+/// The first resource of the type the VPXY `visual` references.
+fn model_resource(vfs: &oh_vfs::Vfs, visual: Tgi, type_id: u32) -> Result<Option<Tgi>> {
+    let Some(resource) = vfs.find(&visual) else {
         return Ok(None);
     };
     let references = objd::parse_vpxy_references(&vfs.read(&resource)?)?;
@@ -1014,6 +1018,50 @@ pub(crate) mod tests {
             assert_eq!(made, None);
         }
         assert!(world.unsupported_calls()?.is_empty());
+        Ok(())
+    }
+
+    /// A model reference can name the group without the first expansion's
+    /// bit while the packages hold the model only with it.
+    #[test]
+    fn a_model_under_its_paired_key_still_names_the_slots_and_the_rig() -> Result<()> {
+        let key = |type_id, group, instance| Tgi {
+            type_id,
+            group,
+            instance,
+        };
+        let rig = key(types::RIG, 0, 3);
+        let slots = key(oh_formats::lot::RSLT_TYPE, 1, 4);
+        // A VPXY that references both.
+        let body = [2_u8, 1, 0, 0, 0, 0, 1, 1, 0, 0, 0];
+        let mut data = b"VPXY".to_vec();
+        for word in [4_u32, 4 + body.len() as u32, 36] {
+            data.extend(word.to_le_bytes());
+        }
+        data.extend(body);
+        data.extend(2_u32.to_le_bytes());
+        for key in [rig, slots] {
+            data.extend(key.type_id.to_le_bytes());
+            data.extend(key.group.to_le_bytes());
+            data.extend(key.instance.to_le_bytes());
+        }
+        let stored = 0x1234_5678_9abc;
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("model.package");
+        let mut writer = oh_dbpf::PackageWriter::new();
+        writer.add(key(types::VPXY, 0x0800_0001, stored), &data, false)?;
+        std::fs::write(&path, writer.finish()?)?;
+        let vfs = oh_vfs::Vfs::new(vec![oh_vfs::Source::new(path, 0)])?;
+        for group in [0x0800_0001, 1] {
+            let visual = key(types::VPXY, group, stored);
+            assert_eq!(model_resource(&vfs, visual, types::RIG)?, Some(rig));
+            assert_eq!(
+                model_resource(&vfs, visual, oh_formats::lot::RSLT_TYPE)?,
+                Some(slots)
+            );
+        }
+        let absent = key(types::VPXY, 1, stored + 1);
+        assert_eq!(model_resource(&vfs, absent, types::RIG)?, None);
         Ok(())
     }
 
