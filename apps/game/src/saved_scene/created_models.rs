@@ -4,13 +4,13 @@ use std::ffi::c_void;
 use anyhow::{ensure, Context, Result};
 use oh_dbpf::Tgi;
 use oh_scriptcore::model_frame::{
-    CreatedModelV3, SlotModelV1, VisitModelFrameV3, VisitSlotModelsV1,
+    CreatedModelV4, SlotModelV1, VisitModelFrameV4, VisitSlotModelsV1,
 };
 use oh_ui::lot_data::viewer::{CreatedModel, SlotModel};
 
-pub(super) fn load(library: &libloading::Library) -> Result<VisitModelFrameV3> {
+pub(super) fn load(library: &libloading::Library) -> Result<VisitModelFrameV4> {
     // SAFETY: the saved-world library owns this typed export for the whole frame loop.
-    let visit = unsafe { library.get::<VisitModelFrameV3>(b"oh_saved_visit_model_frame_v3") }
+    let visit = unsafe { library.get::<VisitModelFrameV4>(b"oh_saved_visit_model_frame_v4") }
         .context("find the created model frame visitor")?;
     Ok(*visit)
 }
@@ -50,7 +50,7 @@ extern "system" fn collect_slot(context: *mut c_void, node: *const SlotModelV1) 
     });
 }
 
-pub(super) fn read(visit: VisitModelFrameV3, lot: u64) -> Result<Vec<CreatedModel>> {
+pub(super) fn read(visit: VisitModelFrameV4, lot: u64) -> Result<Vec<CreatedModel>> {
     let mut nodes = Vec::<CreatedModel>::new();
     let count = visit(lot, Some(collect), (&mut nodes as *mut Vec<_>).cast());
     ensure!(
@@ -60,7 +60,7 @@ pub(super) fn read(visit: VisitModelFrameV3, lot: u64) -> Result<Vec<CreatedMode
     Ok(nodes)
 }
 
-extern "system" fn collect(context: *mut c_void, node: *const CreatedModelV3) {
+extern "system" fn collect(context: *mut c_void, node: *const CreatedModelV4) {
     // SAFETY: read supplies the vector and ScriptCore lends a valid node for this callback.
     let (nodes, node) = unsafe { (&mut *context.cast::<Vec<CreatedModel>>(), *node) };
     let meteor = (node.has_meteor != 0).then_some(node.meteor);
@@ -69,6 +69,7 @@ extern "system" fn collect(context: *mut c_void, node: *const CreatedModelV3) {
         group: node.catalog_group,
         instance: node.catalog_instance,
     });
+    let parent = (node.parent != 0).then_some(node.parent);
     let node = node.model;
     nodes.push(CreatedModel {
         meteor,
@@ -80,6 +81,7 @@ extern "system" fn collect(context: *mut c_void, node: *const CreatedModelV3) {
             instance: node.instance,
         },
         catalog,
+        parent,
         world: node.world,
         level: node.level,
         in_room: node.room > 0,
@@ -90,7 +92,7 @@ extern "system" fn collect(context: *mut c_void, node: *const CreatedModelV3) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use oh_scriptcore::model_frame::ModelSinkV3;
+    use oh_scriptcore::model_frame::ModelSinkV4;
 
     #[test]
     fn slot_model_keeps_its_parent_tint_and_shader_clock() -> Result<()> {
@@ -135,7 +137,7 @@ mod tests {
     #[test]
     fn copies_full_model_identity_pose_and_visibility_and_rejects_a_partial_visitor() -> Result<()>
     {
-        extern "system" fn visit(lot: u64, sink: Option<ModelSinkV3>, context: *mut c_void) -> i32 {
+        extern "system" fn visit(lot: u64, sink: Option<ModelSinkV4>, context: *mut c_void) -> i32 {
             let model = oh_scriptcore::model_frame::CreatedModelV1 {
                 guid: 0x1234_5678_0000_0012,
                 handle: 17,
@@ -147,7 +149,7 @@ mod tests {
                 room: 9,
                 allow_hiding: 1,
             };
-            let node = CreatedModelV3 {
+            let node = CreatedModelV4 {
                 model,
                 has_meteor: u32::from(lot == 21),
                 meteor: [0., 1., 2., 3., 4., 5., 6., 7.],
@@ -158,6 +160,7 @@ mod tests {
                 },
                 catalog_group: 3,
                 catalog_instance: u64::MAX - 9,
+                parent: if lot == 21 { u64::MAX - 11 } else { 0 },
             };
             sink.unwrap()(context, &node);
             if matches!(lot, 21 | 23) {
@@ -181,7 +184,9 @@ mod tests {
             (catalog.type_id, catalog.group, catalog.instance),
             (oh_formats::types::OBJD, 3, u64::MAX - 9)
         );
+        assert_eq!(nodes[0].parent, Some(u64::MAX - 11));
         assert_eq!(read(visit, 23)?[0].catalog, None);
+        assert_eq!(read(visit, 23)?[0].parent, None);
         assert!(read(visit, 22).is_err());
         assert_eq!(read(visit, 23)?[0].meteor, None);
         Ok(())

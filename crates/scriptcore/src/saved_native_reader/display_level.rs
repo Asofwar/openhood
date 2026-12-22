@@ -125,6 +125,14 @@ pub extern "system" fn openhood_edited_lot_v1() -> u64 {
         .unwrap_or(0)
 }
 
+/// Whether the world is in Build mode.
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+#[no_mangle]
+pub extern "system" fn openhood_build_mode_v1() -> i32 {
+    i32::from(super::tool_edit::play_mode() == Some(crate::user_tools::PlayMode::Build))
+}
+
 /// # Safety
 ///
 /// A non-null output must be writable for one `LiveViewV1`.
@@ -192,6 +200,10 @@ mod tests {
         assert_eq!(openhood_edited_lot_v1(), 0);
         set_mode(crate::user_tools::PlayMode::Build);
         assert_eq!(openhood_edited_lot_v1(), 9);
+        assert_eq!(openhood_build_mode_v1(), 1);
+        set_mode(crate::user_tools::PlayMode::Buy);
+        assert_eq!(openhood_edited_lot_v1(), 9);
+        assert_eq!(openhood_build_mode_v1(), 0);
         set_mode(crate::user_tools::PlayMode::Live);
         crate::user_tools::init_manager();
         crate::user_tools::generic(301);

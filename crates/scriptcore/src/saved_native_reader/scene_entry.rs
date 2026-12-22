@@ -5,7 +5,7 @@ use anyhow::{anyhow, ensure, Context, Result};
 use oh_world::native_objects::appearance::TRANSPARENT;
 
 use super::{deliver_scene_entry, Reader, SavedPlacedLocation, StagedObject, READERS};
-use crate::model_frame::{CreatedModelV1, CreatedModelV3, SlotModelV1};
+use crate::model_frame::{CreatedModelV1, CreatedModelV4, SlotModelV1};
 
 pub(crate) struct Receivers {
     pub(crate) realtime: bool,
@@ -289,7 +289,7 @@ pub(crate) fn object_overlays(
     })
 }
 
-pub(crate) fn frame(lot: u64) -> Option<Vec<CreatedModelV3>> {
+pub(crate) fn frame(lot: u64) -> Option<Vec<CreatedModelV4>> {
     use oh_world::native_objects::appearance::METEOR_SHADOW;
     let now = crate::game_time::shader_seconds();
     let preview = crate::user_tools::input::preview_target().filter(|(owner, ..)| *owner == lot);
@@ -384,13 +384,16 @@ pub(crate) fn frame(lot: u64) -> Option<Vec<CreatedModelV3>> {
                 meteor[..7].copy_from_slice(fields);
                 meteor[7] = now;
             }
-            Some(CreatedModelV3 {
+            Some(CreatedModelV4 {
                 model,
                 has_meteor: u32::from(shadow.is_some()),
                 meteor,
                 catalog_type: object.catalog.map_or(0, |key| key.type_id),
                 catalog_group: object.catalog.map_or(0, |key| key.group),
                 catalog_instance: object.catalog.map_or(0, |key| key.instance),
+                parent: (object.transform)
+                    .and_then(|pose| pose.parent)
+                    .map_or(0, |parent| parent.guid),
             })
         })
         .collect::<Vec<_>>();
@@ -1332,6 +1335,47 @@ mod tests {
             oh_saved_visit_model_frame_v1(29, None, std::ptr::null_mut()),
             -1
         );
+        // An object in a slot names its owner, which can take it out of sight.
+        assert_eq!(before[0].parent, 0);
+        let product = Tgi {
+            type_id: types::OBJD,
+            group: 3,
+            instance: 6,
+        };
+        let look = Appearance::from_catalog(true, true);
+        let shelf = reader::stage_object(product, None, Some(None), None, true, look)?;
+        assert!(reader::publish_object(shelf));
+        let shelf = shelf.guid;
+        assert_eq!(
+            reader::add_object_to_managers(shelf, 71, position, [0., 0., 1.]),
+            1
+        );
+        let status = {
+            let mut readers = READERS.lock().unwrap();
+            let reader = readers.active.as_mut().unwrap();
+            reader.locations.insert(
+                shelf,
+                reader::SavedPlacedLocation {
+                    lot: 29,
+                    level: 3,
+                    room: Some(7),
+                },
+            );
+            let slot = oh_world::native_objects::NativeParent {
+                guid: shelf,
+                slot_hash: 1,
+                flags: [0; 2],
+            };
+            let frame = [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.]];
+            reader.world.attach_to_slot(guid, slot, frame, false)
+        };
+        assert!(matches!(
+            status,
+            Some(oh_world::native_objects::SlotAttachment::Attached)
+        ));
+        let attached = frame(29).unwrap();
+        let cup = attached.iter().find(|node| node.model.guid == guid);
+        assert_eq!(cup.map(|node| node.parent), Some(shelf));
         reader::add_object_to_scene(guid);
         assert_eq!(reader::destroy_dynamic(guid), Some(true));
         let cancelled = reserve(true)?;

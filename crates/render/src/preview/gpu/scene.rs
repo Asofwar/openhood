@@ -293,6 +293,16 @@ impl SceneRenderer {
     ) -> Result<PreparedTerrainShadow<'_>> {
         let guard = self.lock_terrain_shadow()?;
         let view = self.terrain_shadow_view(device, frame)?;
+        if self.no_render {
+            // Nothing will be drawn with it.
+            return Ok(PreparedTerrainShadow {
+                renderer: self,
+                frame,
+                view,
+                timing: None,
+                _guard: guard,
+            });
+        }
         prepare_batches(queue, scene)?;
         let queries = (timestamps && device.features().contains(Features::TIMESTAMP_QUERY))
             .then(|| FrameQueries::new(device, 1));

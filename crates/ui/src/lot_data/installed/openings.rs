@@ -5,12 +5,13 @@ use glam::{Mat2, Vec2};
 use oh_dbpf::Tgi;
 use oh_formats::lot::PlacementLocation;
 use oh_formats::objd::{self, DirectedWallCutout};
+use oh_formats::{footprint, types};
 use oh_render::preview::PixelLayout;
 use oh_vfs::Vfs;
 use oh_world::lot::{LotSpec, ObjectSpec, Opening};
 
 use crate::{
-    lot_data::objects::{self, place_line, Line, Stand, WallObjects},
+    lot_data::objects::{self, place_line, Behind, Contact, Stand, WallObjects},
     viewer_data::TextureOptions,
 };
 
@@ -24,7 +25,7 @@ use oh_world::lot_build::Opening as Live;
 struct Definition {
     walls: Vec<DirectedWallCutout>,
     floor: Option<objd::FloorCutout>,
-    hangs: bool,
+    contact: Option<Contact>,
     door: bool,
 }
 
@@ -40,34 +41,69 @@ fn read_cutouts(vfs: &Vfs, key: Tgi) -> Result<Definition> {
         None
     };
     Ok(Definition {
-        hangs: object.hidden_by_lowered_walls(),
+        contact: contact(vfs, &object),
         door: !object.wall_cutouts.is_empty() && object.build_categories & (4 | 8 | 0x100) == 0,
         walls: object.wall_cutouts,
         floor,
     })
 }
 
-impl Definition {
-    /// Lines the product touches its walls with, if it hides with them.
-    fn wall_lines(&self) -> Option<Vec<Line>> {
-        self.hangs.then(|| {
-            let mut holes = (self.walls.iter())
-                .filter(|cut| cut.mask.is_some())
-                .peekable();
-            if holes.peek().is_none() {
-                return vec![[[-0.5, BACK], [0.5, BACK]]];
-            }
-            holes
-                .filter(|cut| cut.mode == 0)
-                .map(|cut| [cut.start, cut.end])
-                .collect()
-        })
+/// How a catalog object touches its walls, if it hides with them.
+pub(in crate::lot_data) fn wall_contact(vfs: &Vfs, key: Tgi) -> Option<Contact> {
+    read_cutouts(vfs, key).ok()?.contact
+}
+
+/// The lines of the wall cutouts, or the back of the object along its whole width.
+fn contact(vfs: &Vfs, object: &objd::Object) -> Option<Contact> {
+    if !object.hidden_by_lowered_walls() {
+        return None;
+    }
+    let mut holes = (object.wall_cutouts.iter())
+        .filter(|cut| cut.mask.is_some())
+        .peekable();
+    let lines = if holes.peek().is_some() {
+        holes
+            .filter(|cut| cut.mode == 0)
+            .map(|cut| [cut.start, cut.end])
+            .collect()
+    } else if object.backs_onto_wall() {
+        let [left, right] = back(placement_width(vfs, object).unwrap_or_default());
+        vec![[[left, BACK], [right, BACK]]]
+    } else {
+        Vec::new()
+    };
+    Some(Contact {
+        lines,
+        opening: object.fills_opening(),
+    })
+}
+
+/// Widens the X bounds of an object to at least the tile it stands on.
+fn back([left, right]: [f32; 2]) -> [f32; 2] {
+    if right - left > 1. {
+        [left, right]
+    } else {
+        [-0.5, 0.5]
     }
 }
 
-/// The lines a catalog object touches its walls with, if it hides with them.
-pub(in crate::lot_data) fn wall_lines(vfs: &Vfs, key: Tgi) -> Option<Vec<Line>> {
-    read_cutouts(vfs, key).ok()?.wall_lines()
+/// The X bounds of the placement footprint on the object's own floor.
+fn placement_width(vfs: &Vfs, object: &objd::Object) -> Option<[f32; 2]> {
+    let read = |key: Tgi| vfs.read(&vfs.find(&key)?).ok();
+    let objk = read(object.model_link.filter(|key| key.type_id == types::OBJK)?)?;
+    let named = objd::parse_objk_footprint_keys(&objk).ok()?[0];
+    let key = named.or_else(|| {
+        let vpxy = read(objd::parse_objk(&objk).ok()??)?;
+        (objd::parse_vpxy_references(&vpxy).ok()?.into_iter())
+            .map(|reference| reference.key)
+            .find(|key| key.type_id == footprint::TYPE_ID)
+    })?;
+    let areas = footprint::parse(&read(key)?).ok()?.areas;
+    (areas.iter())
+        .filter(|area| area.level_offset == 0)
+        .flat_map(|area| &area.points)
+        .map(|point| [point[0]; 2])
+        .reduce(|[left, right], [x, _]| [left.min(x), right.max(x)])
 }
 
 /// Retain only the resolved initial placements. An owner's live rows
@@ -140,8 +176,8 @@ pub(in crate::lot_data) fn collect(
         };
         let owner = owners.get(&object.id).copied().unwrap_or_default();
         let location = locations.get(&object.id).copied();
-        on_wall.learn(key, || def.wall_lines());
-        if def.hangs {
+        on_wall.learn(key, || def.contact.clone());
+        if let Some(contact) = &def.contact {
             let [x, _, z] = object.position;
             let drawn = Stand {
                 level: object.level,
@@ -150,13 +186,16 @@ pub(in crate::lot_data) fn collect(
                 scale: object.scale,
             };
             // Few saved Locations are off the walls that their models are drawn on.
-            let walls = [stand(object, location, lowest), Some(drawn)]
+            let behind = [stand(object, location, lowest), Some(drawn)]
                 .into_iter()
                 .flatten()
                 .filter_map(|stand| on_wall.behind(key, stand))
-                .find(|walls| !walls.is_empty())
-                .unwrap_or_default();
-            on_wall.insert_saved(object.id, walls);
+                .find(|behind| !behind.walls.is_empty())
+                .unwrap_or(Behind {
+                    opening: contact.opening,
+                    ..Behind::default()
+                });
+            on_wall.insert_saved(object.id, behind);
         }
         if def.door && owner != 0 {
             saved.doors.insert(owner, object.id);
@@ -621,9 +660,10 @@ mod tests {
         // An object that has not moved finds the same walls by its pose, as it will
         // after a move, as by its saved Location.
         let mut bound = 0;
+        let mut free = BTreeMap::<_, usize>::new();
         let mut strays = Vec::new();
         for object in &installed.spec.objects {
-            let Some(walls) = on_wall.walls(object.id) else {
+            let Some(behind) = on_wall.get(object.id) else {
                 continue;
             };
             let [x, _, z] = object.position;
@@ -633,14 +673,17 @@ mod tests {
                 yaw: object.yaw,
                 scale: object.scale,
             };
-            bound += usize::from(!walls.is_empty());
+            bound += usize::from(!behind.walls.is_empty());
+            if behind.walls.is_empty() {
+                *free.entry(object.model.0).or_default() += 1;
+            }
             let found = on_wall.behind(object.model.0, stand);
-            if found.as_deref() != Some(walls) {
-                strays.push((object.id, object.position, walls, found));
+            if found.as_ref() != Some(behind) {
+                strays.push((object.id, object.position, behind, found));
             }
         }
         eprintln!(
-            "{bound} objects on walls, {} strays: {strays:?}",
+            "{bound} objects on walls, without one {free:?}, {} strays: {strays:?}",
             strays.len()
         );
         assert!(bound > 0 && strays.is_empty());
