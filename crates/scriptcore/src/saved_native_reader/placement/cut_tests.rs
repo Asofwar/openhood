@@ -2,6 +2,7 @@
 use super::*;
 use crate::saved_native_reader::{
     add_object_to_managers, lot_state::hand, rooms::changes, tool_edit,
+    writer::placements::written_location,
 };
 use oh_world::lot_build::Opening;
 
@@ -68,15 +69,55 @@ fn with_door(run: impl FnOnce(u64)) {
             .unwrap()
             .lot_ids
             .insert(LOT);
-        let door = model_request(DOOR).object;
-        let place = pose([2.5, 1.5]);
-        assert_eq!(
-            add_object_to_managers(door, LOT, place.position, [0., 0., 1.]),
-            1
-        );
-        tool_edit::record_placed(LOT, door, place, place, true);
-        run(door);
+        run(put([2.5, 1.5]));
     });
+}
+
+/// Places a new door as the hand does.
+fn put(at: [f32; 2]) -> u64 {
+    let door = model_request(DOOR).object;
+    let place = pose(at);
+    assert_eq!(
+        add_object_to_managers(door, LOT, place.position, [0., 0., 1.]),
+        1
+    );
+    tool_edit::record_placed(LOT, door, place, place, true);
+    door
+}
+
+fn carry(door: u64, from: [f32; 2], to: [f32; 2]) {
+    crate::saved_native_reader::set_object_position(door, pose(to).position);
+    tool_edit::record_placed(LOT, door, pose(from), pose(to), false);
+}
+
+/// Whether a save of this moment says that the cut is open, read back as
+/// the loader reads it.
+fn saved_open(door: u64) -> bool {
+    const LOCATION: u32 = 0x4619_22c8;
+    let location = {
+        let readers = READERS.lock().unwrap();
+        written_location(readers.active.as_ref().unwrap(), door).unwrap()
+    };
+    let mut record = door.to_le_bytes().to_vec();
+    record.extend(words(&[10, 1, LOCATION]));
+    record.extend([0; 6]); // Three empty keys.
+    record.extend(location);
+    record.extend([0; 4]);
+    let mut bytes = words(&[20, 1, types::OBJK, 0, 1, types::VPXY, 0]);
+    bytes.extend(words(&[0; 4])); // The frame of the lot.
+    bytes.extend(words(&[0, 0, 0, record.len() as u32, 1]));
+    bytes.extend(record);
+    bytes.extend(words(&[LOCATION, 4, 3 << 16]));
+    let keys = lot::KeyTable {
+        keys: Default::default(),
+        tail: &[],
+    };
+    let mut flags = None;
+    lot::parse_placements(&bytes)
+        .unwrap()
+        .read_records(&keys, |row| flags = row.location.map(|at| at.flags))
+        .unwrap();
+    flags.unwrap() & 2 != 0
 }
 
 const FIRST: [[f32; 2]; 2] = [[2., 1.], [3., 1.]];
@@ -96,9 +137,7 @@ fn a_placed_door_cuts_its_wall_until_an_undo() {
 #[test]
 fn a_moved_door_takes_its_cut_along() {
     with_door(|door| {
-        let to = [4.5, 2.5];
-        crate::saved_native_reader::set_object_position(door, pose(to).position);
-        tool_edit::record_placed(LOT, door, pose([2.5, 1.5]), pose(to), false);
+        carry(door, [2.5, 1.5], [4.5, 2.5]);
         assert_eq!(cuts(door), [SECOND]);
         tool_edit::change_history(false);
         assert_eq!(cuts(door), [FIRST]);
@@ -126,8 +165,68 @@ fn a_door_in_the_hand_leaves_no_cut_behind() {
         };
         hold(door);
         assert!(cuts(door).is_empty());
+        assert!(!saved_open(door));
         // Tool shutdown puts an object back where it was.
         assert_eq!(hand::release(), door);
         assert_eq!(cuts(door), [FIRST]);
+        assert!(saved_open(door));
+    });
+}
+
+#[test]
+fn a_save_says_that_a_moved_door_is_open() {
+    with_door(|door| {
+        assert!(saved_open(door));
+        // The move itself forgets it, and the hand opens the cut again.
+        carry(door, [2.5, 1.5], [4.5, 2.5]);
+        assert!(saved_open(door));
+        tool_edit::change_history(false);
+        assert!(saved_open(door));
+        assert!(tool_edit::record_delete(LOT, vec![door], false, true));
+        tool_edit::change_history(false);
+        assert!(saved_open(door));
+        // A script closes the cut and leaves the flag alone.
+        changes::wall(door, false);
+        assert!(cuts(door).is_empty());
+        assert!(saved_open(door));
+        // The next move opens the cut all the same.
+        carry(door, [2.5, 1.5], [4.5, 2.5]);
+        assert_eq!(cuts(door), [SECOND]);
+    });
+}
+
+#[test]
+fn undo_goes_back_through_moves_and_a_sale() {
+    with_door(|door| {
+        let third = [[1., 3.], [2., 3.]];
+        carry(door, [2.5, 1.5], [4.5, 2.5]);
+        carry(door, [4.5, 2.5], [1.5, 3.5]);
+        assert_eq!(cuts(door), [third]);
+        assert!(tool_edit::record_delete(LOT, vec![door], false, true));
+        assert!(cuts(door).is_empty());
+        for row in [third, SECOND, FIRST] {
+            tool_edit::change_history(false);
+            assert_eq!(cuts(door), [row]);
+        }
+        for row in [SECOND, third] {
+            tool_edit::change_history(true);
+            assert_eq!(cuts(door), [row]);
+        }
+        tool_edit::change_history(true);
+        assert!(cuts(door).is_empty());
+    });
+}
+
+#[test]
+fn two_doors_in_one_wall_keep_their_own_cuts() {
+    with_door(|first| {
+        let second = put([3.5, 1.5]);
+        let beside = [[3., 1.], [4., 1.]];
+        assert_eq!((cuts(first), cuts(second)), (vec![FIRST], vec![beside]));
+        assert!(tool_edit::record_delete(LOT, vec![first], false, true));
+        assert!(cuts(first).is_empty());
+        assert_eq!(cuts(second), [beside]);
+        tool_edit::change_history(false);
+        assert_eq!((cuts(first), cuts(second)), (vec![FIRST], vec![beside]));
     });
 }
