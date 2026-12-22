@@ -2264,7 +2264,7 @@ pub(super) fn has_scene_object(guid: u64) -> bool {
 pub(super) fn sim_frame(lot: u64) -> Option<Vec<crate::sim_frame::publish::Node>> {
     let private = crate::windows::scene::attached_objects();
     sim_nodes(|reader, guid| {
-        if private.contains(&guid) || !scene_entry::model_visible(reader, guid) {
+        if private.contains(&guid) || !scene_entry::model_present(reader, guid) {
             return None;
         }
         // Slot parents and global placement groups can change the rendering lot.
@@ -2273,7 +2273,7 @@ pub(super) fn sim_frame(lot: u64) -> Option<Vec<crate::sim_frame::publish::Node>
             .world
             .world_pose(guid)
             .map(|pose| [pose.x_axis(), pose.up, pose.z_axis(), pose.position]);
-        Some((level, world))
+        Some((level, world, scene_entry::opacity(reader, guid)))
     })
 }
 
@@ -2287,7 +2287,7 @@ pub(super) fn private_sim_frame(objects: &[u64]) -> Option<Vec<crate::sim_frame:
                 .world
                 .model_draw_state(guid)
                 .is_some_and(|m| m.do_not_draw))
-        .then_some((0, Some(origin)))
+        .then_some((0, Some(origin), 1.))
     })?;
     nodes.sort_by_key(|node| objects.iter().position(|&guid| guid == node.guid));
     Some(nodes)
@@ -2298,24 +2298,28 @@ pub(super) fn private_sim_frame(objects: &[u64]) -> Option<Vec<crate::sim_frame:
 #[cfg(native_stubs)]
 pub(super) fn portrait_sims(sims: &[u64]) -> Option<Vec<crate::sim_frame::publish::Node>> {
     let origin = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.], [0.; 3]];
-    sim_nodes(|_, guid| sims.contains(&guid).then_some((0, Some(origin))))
+    sim_nodes(|_, guid| sims.contains(&guid).then_some((0, Some(origin), 1.)))
 }
 
 #[cfg(native_stubs)]
 pub(super) fn sculpture_pose(owner: u64) -> Option<crate::sim_frame::publish::Node> {
-    sim_nodes(|_, guid| (owner == guid).then_some((0, None)))?.pop()
+    sim_nodes(|_, guid| (owner == guid).then_some((0, None, 1.)))?.pop()
 }
+
+/// A Sim's floor, its place in the world and its opacity.
+#[cfg(native_stubs)]
+type SimPlacement = (i32, Option<[[f32; 3]; 4]>, f32);
 
 #[cfg(native_stubs)]
 fn sim_nodes(
-    placement: impl Fn(&Reader, u64) -> Option<(i32, Option<[[f32; 3]; 4]>)>,
+    placement: impl Fn(&Reader, u64) -> Option<SimPlacement>,
 ) -> Option<Vec<crate::sim_frame::publish::Node>> {
     let readers = READERS.lock().ok()?;
     let Some(reader) = readers.active.as_ref() else {
         return Some(Vec::new());
     };
     Some(crate::sim_models::snapshot(reader.handle, |guid, state| {
-        let (level, world) = placement(reader, guid)?;
+        let (level, world, opacity) = placement(reader, guid)?;
         let object = reader.world.handle_for_guid(guid)?;
         let handle = match state {
             crate::sim_models::State::Built(model) => model.frame_handle,
@@ -2345,6 +2349,7 @@ fn sim_nodes(
                 .and_then(|item| item.samples())
                 .unwrap_or_default(),
             state: state.clone(),
+            opacity,
         })
     }))
 }

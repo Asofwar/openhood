@@ -2,6 +2,8 @@
 
 use anyhow::{anyhow, ensure, Context, Result};
 
+use oh_world::native_objects::appearance::TRANSPARENT;
+
 use super::{deliver_scene_entry, Reader, SavedPlacedLocation, StagedObject, READERS};
 use crate::model_frame::{CreatedModelV1, CreatedModelV2, SlotModelV1};
 
@@ -164,6 +166,20 @@ pub(super) fn visible(reader: &Reader, guid: u64) -> bool {
 }
 
 pub(super) fn model_visible(reader: &Reader, guid: u64) -> bool {
+    model_present(reader, guid) && opacity(reader, guid) >= TRANSPARENT
+}
+
+/// The opacity a view of the lot gives the model. The creation room shows its
+/// models at full strength.
+pub(super) fn opacity(reader: &Reader, guid: u64) -> f32 {
+    if reader.cas_scene.camera() {
+        return 1.;
+    }
+    reader.world.model_opacity(guid).unwrap_or(1.)
+}
+
+/// Whether a view of the lot has the model, even if it is transparent.
+pub(super) fn model_present(reader: &Reader, guid: u64) -> bool {
     if !reader.cas_scene.world(guid) {
         return false;
     }
@@ -179,7 +195,6 @@ pub(super) fn model_visible(reader: &Reader, guid: u64) -> bool {
         && !reader.hand.hides(guid)
         && super::lot_state::modes::model_visible(reader, guid)
         && !state.is_some_and(|m| m.do_not_draw)
-        && !reader.world.is_transparent(guid)
 }
 
 /// A CAS room and the models attached to it share a scene-local base plane.
