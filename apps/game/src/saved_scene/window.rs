@@ -471,6 +471,10 @@ pub(crate) trait WindowDriver {
     /// The game's current speed: 0 is a pause, 1 to 4 are Normal to Skip.
     fn current_speed(&mut self) -> Result<i32>;
     fn selected_actor(&mut self) -> Result<Option<u64>>;
+    /// Whether the last step found that the game has left the live scene.
+    fn ended(&mut self) -> Result<bool> {
+        Ok(false)
+    }
 }
 
 pub(crate) struct LiveWindow {
@@ -875,6 +879,10 @@ impl<'a> LiveApp<'a> {
         );
         let completed = self.steps.poll()?;
         if let Some(done) = &completed {
+            if done.ended {
+                *self.result = Ok(done.ticks);
+                return Ok(true);
+            }
             self.complete(ui, done)?;
         }
         let boundary = !self.steps.link.in_flight();

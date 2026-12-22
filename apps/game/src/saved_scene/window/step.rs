@@ -31,6 +31,9 @@ pub(super) struct Completed {
     pub(super) finished: Instant,
     /// The game's own speed after the step, when the window asked for it.
     pub(super) speed: Option<i32>,
+    /// The game has left the live scene. This step may have no frame, and the
+    /// window closes in order.
+    pub(super) ended: bool,
 }
 
 /// The window's end of the handoff. At most one step is in flight.
@@ -197,6 +200,7 @@ fn step(
         started,
         finished,
         speed,
+        ended: driver.ended()?,
     })
 }
 
@@ -478,6 +482,48 @@ mod tests {
             surface.lock()?.selected_actor(),
             Some(0xf000_0000_0000_0021)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_game_that_leaves_the_scene_ends_the_session_without_a_failure() -> Result<()> {
+        struct Leaving(i64);
+        impl WindowDriver for Leaving {
+            fn advance(&mut self, _: i32) -> Result<i64> {
+                self.0 += 25;
+                Ok(self.0)
+            }
+            fn current_speed(&mut self) -> Result<i32> {
+                Ok(0)
+            }
+            fn selected_actor(&mut self) -> Result<Option<u64>> {
+                Ok(None)
+            }
+            fn ended(&mut self) -> Result<bool> {
+                Ok(self.0 >= 50)
+            }
+        }
+        let surface = Surface::new(7, no_display);
+        let (mut link, server) = pair();
+        let ticks = thread::scope(|scope| {
+            let window = scope.spawn(move || -> Result<()> {
+                for ended in [false, true] {
+                    link.launch(-1, false, false)?;
+                    let done = loop {
+                        if let Some(done) = link.poll()? {
+                            break done;
+                        }
+                        thread::yield_now();
+                    };
+                    anyhow::ensure!(done.ended == ended, "tick {}", done.ticks);
+                }
+                Ok(())
+            });
+            let ticks = server.serve(&mut Leaving(0), &surface, None);
+            window.join().unwrap()?;
+            ticks
+        })?;
+        assert_eq!(ticks, 50);
         Ok(())
     }
 

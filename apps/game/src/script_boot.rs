@@ -265,6 +265,10 @@ impl WindowDriver for ScriptHost {
         };
         Ok((bits != 0).then_some(u64::from_ne_bytes(bits.to_ne_bytes())))
     }
+
+    fn ended(&mut self) -> Result<bool> {
+        Ok(driver_count(self, "LiveSessionEnded", &[])? != 0)
+    }
 }
 
 fn driver_count(host: &mut ScriptHost, method: &str, args: &[ManagedValue]) -> Result<i64> {
