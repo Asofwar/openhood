@@ -59,9 +59,14 @@ pub(crate) fn interventions(variable: impl Fn(&str) -> Option<OsString>) -> Vec<
         let name = super::weather::VARIABLE;
         found.push(format!("{name}={}", weather.to_string_lossy()));
     }
-    if let Ok((Some(_), _)) = super::follow::requested(Some(&follow), false) {
+    if let Ok((Some(request), _)) = super::follow::requested(Some(&follow), false) {
         let name = super::follow::VARIABLE;
-        found.push(format!("{name}={}", follow.to_string_lossy()));
+        // The records are passed on more often than the log. Keep Sims' names out.
+        let value = match request {
+            super::LiveFollow::Name(_) => "<name>".into(),
+            _ => follow.to_string_lossy(),
+        };
+        found.push(format!("{name}={value}"));
     }
     found
 }
@@ -145,6 +150,7 @@ mod tests {
                 "OPENHOOD_LIVE_FOLLOW=1"
             ]
         );
+        assert_eq!(named("", "", "Ada Lane"), ["OPENHOOD_LIVE_FOLLOW=<name>"]);
         assert_eq!(named("0", "rain", "0"), [""; 0]);
         assert_eq!(interventions(|_| None), [""; 0]);
     }
