@@ -1151,6 +1151,79 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// Another model in the creation data leaves the slots, the rig and the
+    /// lights of the catalog model.
+    #[test]
+    #[ignore = "requires OPENHOOD_GAME_DIR and OPENHOOD_BOOT_SCRATCH"]
+    fn installed_lamps_keep_slots_rig_and_lights_under_another_model() -> Result<()> {
+        let _lock = reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let world = mount()?;
+        let mut made = 0;
+        for entry in player_vfs()?.iter_type(types::OBJD) {
+            let key = entry.tgi();
+            let Some(data) = catalog_resource(key)? else {
+                continue;
+            };
+            let Some(objk) = objd::model_link(&data)?.map_or(Ok(None), catalog_resource)? else {
+                continue;
+            };
+            let Some(visual) = objd::parse_objk(&objk)?.filter(|key| key.type_id == types::VPXY)
+            else {
+                continue;
+            };
+            let has = |component| objd::objk_has_component(&objk, component);
+            if !(has(0x2954_E734)? && has(0xEE17_C6AD)?)
+                || has(0x2270_6EFA)?
+                || catalog_model_lighting(Some(visual)) != Some(true)
+            {
+                continue;
+            }
+            let (Some(slots), Some(rig)) = (
+                catalog_visual_resource(Some(visual), oh_formats::lot::RSLT_TYPE)?,
+                catalog_visual_resource(Some(visual), types::RIG)?,
+            ) else {
+                continue;
+            };
+            // An object without a Script component needs no managed factory,
+            // and an import would not read the lights.
+            let mut unscripted = objk.to_vec();
+            if has(SCRIPT_COMPONENT)? {
+                let hash = SCRIPT_COMPONENT.to_le_bytes();
+                let at = unscripted.windows(4).position(|word| word == hash);
+                let at = at.context("no Script hash")?;
+                unscripted[at..at + 4].copy_from_slice(&TRANSFORM_COMPONENT.to_le_bytes());
+            }
+            let other = Tgi {
+                type_id: types::MODL,
+                group: 1,
+                instance: 77,
+            };
+            let overrides = CatalogOverrides {
+                model: Some(other),
+                ..Default::default()
+            };
+            let lamp = create_from_objk(key, &unscripted, overrides, None)
+                .map_err(|(stage, error)| error.context(format!("{key} {stage}")))?
+                .context("no lamp")?;
+            assert_eq!(
+                reader::model_links(lamp),
+                Some((Some(slots), Some(rig), Some(1.))),
+                "{key}"
+            );
+            destroy(lamp);
+            made += 1;
+            if made == 50 {
+                break;
+            }
+        }
+        eprintln!("lamps with slots and a rig: {made}");
+        assert!(made > 0);
+        assert_eq!(world.unsupported_calls()?, Default::default());
+        Ok(())
+    }
+
     /// Every installed entry without a Script component follows the calls the
     /// scripts make for a prop: create, place, fade, move and destroy.
     #[test]
