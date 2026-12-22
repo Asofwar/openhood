@@ -63,15 +63,23 @@ macro_rules! stage {
 fn package(
     events: &[(u32, u32, f32, &[u32])],
 ) -> Result<crate::save_resource_scope::SavedWorldMount> {
-    let mut writer = PackageWriter::new();
     let bytes = component_queries::playback::fixture_clip_with_table(5, 0.125, events);
-    writer.add(clip(2), &bytes, false)?;
+    package_of(&bytes)
+}
+
+fn package_of(bytes: &[u8]) -> Result<crate::save_resource_scope::SavedWorldMount> {
+    let mut writer = PackageWriter::new();
+    writer.add(clip(2), bytes, false)?;
     writer.add(rig(), &look_target::fixture_rig(), false)?;
     writer.add(
         unpaired_rig(),
         &without_pair(look_target::fixture_rig()),
         false,
     )?;
+    let mut raised = look_target::fixture_rig();
+    // The height of the first bone follows three counts and its X.
+    raised[16..20].copy_from_slice(&3f32.to_le_bytes());
+    writer.add(raised_rig(), &raised, false)?;
     writer.add(slots(), &look_target::fixture_slots(0), false)?;
     let package = Package::from_bytes(writer.finish()?)?;
     crate::save_resource_scope::mount_saved_world(package.into(), None, None)
@@ -89,6 +97,14 @@ fn unpaired_rig() -> Tgi {
     Tgi {
         type_id: types::RIG,
         ..clip(2)
+    }
+}
+
+/// The same bones with [`BARE`] two metres higher.
+fn raised_rig() -> Tgi {
+    Tgi {
+        type_id: types::RIG,
+        ..clip(3)
     }
 }
 
@@ -253,6 +269,66 @@ fn the_body_of_an_object_on_a_bare_bone_stands_on_the_resting_bone() -> Result<(
         assert_eq!(reader::slot_links::attach_bone(ITEM, local(bone), false), 0);
         assert_eq!(record(), Some(at));
     }
+    Ok(())
+}
+
+/// A Sim that turns and walks takes the body of what it holds along, still on
+/// the frame of the slot. The released object stands where its body was.
+#[test]
+fn a_walking_sim_carries_the_body_of_the_object_in_its_hand() -> Result<()> {
+    use reader::sight::{self, bridge};
+    stage!(
+        handle,
+        &[
+            (PARENT | OCCUPY, 1, 0., &to_bone(HELD)),
+            (UNPARENT, 2, 0.25, &[CUP]),
+        ]
+    );
+    active(|reader| {
+        let copy = |guid| {
+            let handle = reader.world.handle_for_guid(guid).unwrap();
+            reader.world.get(handle).unwrap().clone()
+        };
+        let (mut host, mut item) = (copy(HOST), copy(ITEM));
+        (host.spatial.sim, host.spatial.steering) = (true, true);
+        (item.spatial.model, item.spatial.query_visible) = (true, true);
+        reader.world = NativeObjects::from_saved([host, item])?;
+        Ok::<_, anyhow::Error>(())
+    })?;
+    let body = || {
+        active(|reader| {
+            assert_eq!(sight::chain_gap(reader, ITEM), None);
+            bridge::ray_state(reader, ITEM).unwrap().position
+        })
+    };
+    enter(handle);
+    assert_eq!(body(), [3.75, 2., 1.5]);
+    active(|reader| {
+        let step = reader
+            .world
+            .set_route_pose(HOST, [20., 0., 30.], [0., 1., 0., 0.], |_, _| None);
+        assert_eq!(step, Some(true));
+    });
+    assert_eq!(body(), [16.25, 2., 28.5]);
+    play(0.25);
+    assert_eq!(link(), None);
+    assert_eq!(active(|reader| reader.world.record_frame(ITEM)), None);
+    assert_eq!((body(), position()), ([16.25, 2., 28.5], [16.25, 2., 28.5]));
+    Ok(())
+}
+
+#[test]
+fn a_new_rig_gives_the_body_on_a_bare_bone_its_new_place() -> Result<()> {
+    stage!(handle, &[(PARENT, 1, 0., &to_bone(BARE))]);
+    enter(handle);
+    let height = || active(|reader| reader.world.record_frame(ITEM).map(|frame| frame[1][3]));
+    assert_eq!(height(), Some(1.));
+    active(|reader| {
+        let host = component_queries::SavedComponents::created_object(true);
+        reader.components.entry(HOST).or_insert(host);
+    });
+    assert_eq!(reader::slot_links::set_rig(HOST, raised_rig()), 0);
+    assert_eq!(height(), Some(3.));
     Ok(())
 }
 
@@ -611,9 +687,8 @@ fn the_last_clip_of_a_closed_driver_still_finds_its_roles() -> Result<()> {
     close(handle);
     sacs::update_sacs();
     // No script reaches the driver any more.
-    assert_eq!(effect(handle), None);
-    let sparks = active(|reader| reader.runtime_drivers[&handle].role_object(SPARKS));
-    let sparks = sparks.expect("an effect");
+    assert!(with_driver(handle, |_| ()).is_none());
+    let sparks = effect().expect("an effect");
     assert!(started(sparks));
     assert_eq!(link(), None);
     play(0.125);
@@ -721,6 +796,114 @@ fn an_object_waits_at_the_resting_bone_for_the_model_of_a_sim() -> Result<()> {
 fn a_sim_whose_model_failed_still_takes_an_object() -> Result<()> {
     stage!(handle, &[(PARENT, 1, 0., &to_bone(HELD))]);
     without_model(handle)
+}
+
+#[test]
+fn a_bone_the_rig_lacks_takes_nothing() -> Result<()> {
+    stage!(handle, &[(PARENT, 1, 0., &to_bone(0x55))]);
+    count_refusals();
+    enter(handle);
+    assert_eq!(link(), None);
+    assert_eq!(position(), [4., 0., 4.]);
+    assert_eq!(failures(), 0);
+    assert_eq!(unsupported(), [""; 0]);
+    Ok(())
+}
+
+/// Refusals only count in a world that is about to run.
+fn count_refusals() {
+    assert!(reader::begin_initialization(active(|reader| reader.handle)));
+}
+
+fn failures() -> usize {
+    active(|reader| reader.clip_failures.len())
+}
+
+/// Gives the host a rig that is not in any package.
+fn lose_rig() {
+    let rig = Tgi {
+        instance: 0x4d15,
+        ..rig()
+    };
+    active(|reader| reader.animation_rigs.insert(HOST, (rig, false)));
+}
+
+#[test]
+fn an_unreadable_rig_at_an_event_does_not_stop_the_session() -> Result<()> {
+    stage!(handle, &[(PARENT, 1, 0., &to_bone(HELD))]);
+    count_refusals();
+    lose_rig();
+    enter(handle);
+    assert_eq!(link(), None);
+    assert_eq!(failures(), 1);
+    // The same clip fails again without another report.
+    sacs::enter_sacs_state(handle, SOURCE, IDLE);
+    enter(handle);
+    assert_eq!(failures(), 1);
+    assert_eq!(unsupported(), [""; 0]);
+    Ok(())
+}
+
+#[test]
+fn only_a_script_link_that_loses_its_rig_is_a_refusal() -> Result<()> {
+    stage!(handle, &[(PARENT, 1, 0., &to_bone(HELD))]);
+    count_refusals();
+    enter(handle);
+    assert_eq!(link().map(|link| link.guid), Some(HOST));
+    let held = position();
+    lose_rig();
+    play(0.125);
+    play(0.125);
+    // The object keeps its last place in the hand.
+    assert_eq!(position(), held);
+    assert_eq!(failures(), 1);
+    assert_eq!(unsupported(), [""; 0]);
+    active(|reader| reader.animation_rigs.insert(HOST, (rig(), false)));
+    let place = NativeTransform {
+        position: [0.; 3],
+        rotation: [0., 0., 0., 1.],
+        parent: Some(NativeParent {
+            guid: HOST,
+            slot_hash: BARE,
+            flags: [0, 1],
+        }),
+    };
+    assert_eq!(reader::slot_links::attach_bone(ITEM, place, false), 0);
+    lose_rig();
+    play(0.125);
+    assert_eq!(unsupported(), ["Slots_AttachToBoneWithOffsetImpl"]);
+    Ok(())
+}
+
+/// A clip puts the item on `bone`, and a script asks for the same place.
+fn a_script_takes_over(bone: u32, script: fn(NativeTransform) -> i32) -> Result<()> {
+    stage!(handle, &[(PARENT, 1, 0., &to_bone(bone))]);
+    count_refusals();
+    enter(handle);
+    let place = active(|reader| {
+        let item = reader.world.handle_for_guid(ITEM).unwrap();
+        reader.world.get(item).unwrap().transform.unwrap()
+    });
+    assert_eq!(place.parent.map(|link| link.guid), Some(HOST));
+    // It is there already.
+    assert_eq!(script(place), 1);
+    lose_rig();
+    play(0.125);
+    let entry = if bone == BARE {
+        "Slots_AttachToBoneWithOffsetImpl"
+    } else {
+        "Slots_AttachToSlotImpl"
+    };
+    assert_eq!(unsupported(), [entry]);
+    Ok(())
+}
+
+#[test]
+fn a_script_that_repeats_the_link_of_a_clip_takes_it_over() -> Result<()> {
+    use reader::slot_links::{attach_bone, attach_to_slot, attach_with_offset};
+    a_script_takes_over(HELD, |_| attach_to_slot(ITEM, HOST, SLOT, 0, 0))?;
+    a_script_takes_over(HELD, |place| attach_with_offset(ITEM, place, false))?;
+    a_script_takes_over(BARE, |place| attach_bone(ITEM, place, false))
 }
 
 #[test]
@@ -864,7 +1047,7 @@ fn a_sound_that_cannot_be_built_does_not_stop_the_session() -> Result<()> {
     // Refusals only count in a world that is about to run.
     assert!(reader::begin_initialization(world));
     enter(handle);
-    let reported = || active(|reader| reader.clip_sound_failures.len());
+    let reported = || active(|reader| reader.clip_failures.len());
     assert_eq!(reported(), 1);
     sacs::enter_sacs_state(handle, SOURCE, IDLE);
     enter(handle);
@@ -889,7 +1072,7 @@ fn a_clip_sound_that_fails_in_the_mixer_does_not_stop_the_session() -> Result<()
         active(|reader| {
             reader.sounds.render(&mut [[0.; 2]; 99]);
             reader::refuse_failed_samples(reader);
-            reader.clip_sound_failures.len()
+            reader.clip_failures.len()
         })
     };
     let again = || {
@@ -913,8 +1096,180 @@ fn sparks(bone: u32) -> [u32; 6] {
     [0, 0, SPARKS, SOURCE, bone, 0]
 }
 
-fn effect(handle: u32) -> Option<u64> {
-    with_driver(handle, |driver| driver.role_object(SPARKS)).flatten()
+/// The only effect of the world outside of gaits.
+fn effect() -> Option<u64> {
+    let gait = gait_effect();
+    active(|reader| {
+        let made = reader.dynamic.keys().copied();
+        let mut effects = made.filter(|&id| reader.world.effect(id).is_some() && gait != Some(id));
+        let effect = effects.next();
+        assert_eq!(effects.next(), None);
+        effect
+    })
+}
+
+/// Plays past the end of the clip, to the frame that takes it away.
+fn play_out() {
+    for _ in 0..3 {
+        play(60.);
+    }
+}
+
+fn place_of(object: u64) -> [f32; 3] {
+    active(|reader| reader.world.world_pose(object).unwrap().position)
+}
+
+#[test]
+fn an_effect_without_a_role_ends_with_its_clip() -> Result<()> {
+    stage!(handle, &[(EFFECT, 1, 0., &sparks(HELD))]);
+    enter(handle);
+    let first = effect().expect("an effect");
+    play(0.125);
+    assert!(started(first));
+    // The next clip of the same driver starts its own.
+    sacs::enter_sacs_state(handle, SOURCE, IDLE);
+    enter(handle);
+    play(0.125);
+    let second = effect().expect("an effect");
+    assert_ne!(first, second);
+    play_out();
+    assert!(driver_lives(handle));
+    assert_eq!(effect(), None);
+    assert_eq!(unsupported(), [""; 0]);
+    Ok(())
+}
+
+#[test]
+fn a_graph_that_holds_poses_keeps_the_effect_of_an_ended_clip() -> Result<()> {
+    stage!(
+        handle,
+        &[(EFFECT, 1, 0., &sparks(HELD))],
+        |graph: &mut GraphDefinitions| graph.flags |= 8
+    );
+    enter(handle);
+    let first = effect().expect("an effect");
+    play_out();
+    assert_eq!(effect(), Some(first));
+    assert!(started(first));
+    // Another clip takes the track.
+    sacs::enter_sacs_state(handle, SOURCE, IDLE);
+    enter(handle);
+    play(0.125);
+    let second = effect().expect("an effect");
+    assert_ne!(first, second);
+    play_out();
+    assert_eq!(effect(), Some(second));
+    assert_eq!(reader::stop_all_animation(HOST), 0);
+    play_out();
+    assert_eq!(effect(), None);
+    assert_eq!(unsupported(), [""; 0]);
+    Ok(())
+}
+
+/// Whether the effect of a clip of `priority` is there after its end.
+fn outlives_its_clip(priority: u32, sacs: bool) -> Result<bool> {
+    stage!(
+        handle,
+        &[(EFFECT, 1, 0., &sparks(HELD))],
+        |graph: &mut GraphDefinitions| graph.priority = priority
+    );
+    // The clip takes the priority of the graph.
+    active(|reader| {
+        let objects = [HOST, ITEM, SHELF].map(|guid| {
+            let handle = reader.world.handle_for_guid(guid).unwrap();
+            let mut object = reader.world.get(handle).unwrap().clone();
+            object.sacs = sacs;
+            object
+        });
+        reader.world = NativeObjects::from_saved(objects)?;
+        Ok::<_, anyhow::Error>(())
+    })?;
+    enter(handle);
+    let first = effect().expect("an effect");
+    play_out();
+    let left = effect();
+    assert!(left.is_none() || left == Some(first));
+    assert_eq!(reader::stop_all_animation(HOST), 0);
+    play_out();
+    assert_eq!(effect(), None);
+    assert_eq!(unsupported(), [""; 0]);
+    Ok(left.is_some())
+}
+
+#[test]
+fn a_clip_of_the_usual_priority_holds_its_effect_on_an_object_with_sacs() -> Result<()> {
+    assert!(outlives_its_clip(10_000, true)?);
+    assert!(!outlives_its_clip(10_000, false)?);
+    assert!(!outlives_its_clip(17_500, true)?);
+    Ok(())
+}
+
+#[test]
+fn an_effect_in_a_role_outlives_its_clip() -> Result<()> {
+    stage!(
+        handle,
+        &[(EFFECT, 1, 0., &sparks(HELD))],
+        |graph: &mut GraphDefinitions| {
+            graph.actors.insert(SPARKS);
+        }
+    );
+    // The driver has the role, though nothing is in it.
+    with_driver(handle, |driver| driver.own_role(SPARKS));
+    enter(handle);
+    let first = effect().expect("an effect");
+    play_out();
+    assert_eq!(effect(), Some(first));
+    assert!(started(first));
+    close(handle);
+    play_out();
+    sacs::update_sacs();
+    assert!(!driver_lives(handle));
+    assert_eq!(effect(), None);
+    assert_eq!(unsupported(), [""; 0]);
+    Ok(())
+}
+
+/// The hash of the name a clip has when it gives none.
+const NAMELESS: u32 = 0x8412_2b3d;
+
+#[test]
+fn the_own_name_of_a_clip_means_the_object_that_plays_it() -> Result<()> {
+    let mut sparks = sparks(HELD);
+    sparks[3] = NAMELESS;
+    stage!(
+        handle,
+        &[(EFFECT, 1, 0., &sparks)],
+        // This name comes before the table of the graph.
+        |graph: &mut GraphDefinitions| {
+            graph.clip_names = [(table_key(NAMELESS), CUP)].into();
+        }
+    );
+    enter(handle);
+    assert_eq!(place_of(effect().expect("an effect")), HELD_AT);
+    assert_eq!(unsupported(), [""; 0]);
+    Ok(())
+}
+
+#[test]
+fn a_clip_can_give_its_own_name() -> Result<()> {
+    let mut sparks = sparks(HELD);
+    // The hash of `plate`.
+    sparks[3] = 0x10d5_d4d3;
+    let events: &[(u32, u32, f32, &[u32])] = &[(EFFECT, 1, 0., &sparks)];
+    let mut bytes = component_queries::playback::fixture_clip_with_table(5, 0.125, events);
+    let name = bytes.len() as u32 - 20;
+    bytes[20..24].copy_from_slice(&name.to_le_bytes());
+    bytes.extend(b"plate\0\0\0");
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _world = mount()?;
+    let _resources = package_of(&bytes)?;
+    let handle = acquire_graph_on_host(graph_with_exit());
+    place(handle)?;
+    enter(handle);
+    assert_eq!(place_of(effect().expect("an effect")), HELD_AT);
+    Ok(())
 }
 
 fn started(effect: u64) -> bool {
@@ -932,18 +1287,17 @@ fn an_effect_starts_at_a_bone_and_stops_under_its_name() -> Result<()> {
         ]
     );
     enter(handle);
-    let first = effect(handle).expect("an effect");
+    let first = effect().expect("an effect");
     assert!(started(first));
-    let place = |object| active(|reader| reader.world.world_pose(object).unwrap().position);
-    assert_eq!(place(first), HELD_AT);
+    assert_eq!(place_of(first), HELD_AT);
     // It shares the hand with whatever is held there.
     assert_eq!(holder(HOST), None);
     play(0.25);
     assert!(!started(first));
     play(0.125);
-    assert_eq!(effect(handle), Some(first));
+    assert_eq!(effect(), Some(first));
     assert!(started(first));
-    assert_eq!(place(first), BARE_AT);
+    assert_eq!(place_of(first), BARE_AT);
     close(handle);
     play(60.);
     play(60.);
@@ -979,8 +1333,7 @@ fn an_effect_of_a_gait_ends_with_the_clip_that_started_it() -> Result<()> {
     walk();
     let first = gait_effect().expect("an effect");
     assert!(started(first));
-    let place = |object| active(|reader| reader.world.world_pose(object).unwrap().position);
-    assert_eq!(place(first), HELD_AT);
+    assert_eq!(place_of(first), HELD_AT);
     // The next clip starts its own, though the event has the same name.
     walk();
     let second = gait_effect().expect("an effect");
@@ -1007,7 +1360,7 @@ fn a_gait_stops_only_the_effects_of_its_own_clip() -> Result<()> {
     walk();
     assert!(!started(gait_effect().expect("an effect")));
     // The driver of the same object has an effect of the same name.
-    assert!(started(effect(handle).expect("an effect")));
+    assert!(started(effect().expect("an effect")));
     assert_eq!(unsupported(), [""; 0]);
     Ok(())
 }
@@ -1017,7 +1370,7 @@ fn an_object_without_a_skeleton_carries_an_effect_in_its_slot() -> Result<()> {
     stage!(handle, &[(EFFECT, 1, 0., &sparks(HELD))]);
     active(|reader| reader.animation_rigs.remove(&HOST));
     enter(handle);
-    let effect = effect(handle).expect("an effect");
+    let effect = effect().expect("an effect");
     let link = reader::parent_attachment(effect).flatten();
     assert_eq!(
         link.map(|link| (link.guid, link.slot_hash)),

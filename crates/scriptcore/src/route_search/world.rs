@@ -194,7 +194,8 @@ impl SearchCache {
             self.0.get_or_init(|| Some(SavedLots::empty()));
         } else if let Some(package) = package() {
             let ids = routing.lots.iter().map(|lot| lot.id());
-            self.0.get_or_init(|| SavedLots::read(&package, ids));
+            self.0
+                .get_or_init(|| SavedLots::read_mounted(&package, ids, routing));
         }
     }
 
@@ -342,6 +343,21 @@ impl SavedLots {
         }
     }
 
+    /// The lots of a loaded world, whose passages saved without variants
+    /// were completed when it finished loading.
+    #[cfg(native_stubs)]
+    fn read_mounted(
+        package: &Package,
+        lot_ids: impl IntoIterator<Item = u64>,
+        routing: &crate::saved_world_routing::SavedWorldRouting,
+    ) -> Option<Self> {
+        let mut data = Self::read(package, lot_ids)?;
+        if let Some(tables) = Arc::get_mut(&mut data.portals) {
+            routing.portal_fills.apply(tables, &data.lots);
+        }
+        Some(data)
+    }
+
     fn read(package: &Package, lot_ids: impl IntoIterator<Item = u64>) -> Option<Self> {
         let ids = super::height::ordered_lots(package, lot_ids)?;
         let lots = ids
@@ -459,7 +475,10 @@ impl<'a> SavedSearchWorld<'a> {
         let routing = reader.routing.as_ref()?;
         let data = cache
             .0
-            .get_or_init(|| SavedLots::read(package, routing.lots.iter().map(|lot| lot.id())))
+            .get_or_init(|| {
+                let ids = routing.lots.iter().map(|lot| lot.id());
+                SavedLots::read_mounted(package, ids, routing)
+            })
             .as_ref()?;
         let mut world = Self::from_lots(&reader.world, package, data, routing.sea_level, ground);
         world.reader = Some(reader);
@@ -491,7 +510,7 @@ impl<'a> SavedSearchWorld<'a> {
         Some(world)
     }
 
-    /// A world for questions about the slots of single objects. Its portal
+    /// A world for questions about the slots of objects on `lot`. Its portal
     /// tables stay as saved; [`Self::current_lot`] reads the edited ones.
     #[cfg(native_stubs)]
     pub(crate) fn for_slot_queries(
@@ -499,10 +518,11 @@ impl<'a> SavedSearchWorld<'a> {
         package: &'a Package,
         cache: &SearchCache,
         ground: GroundHeight<'a>,
+        lot: u64,
     ) -> Option<Self> {
         let mut world = Self::for_lot_queries(reader, package, cache, ground)?;
         // Only a rebuild reads the shapes, and these take long to update.
-        if world.awaits_rebuild() {
+        if world.awaits_rebuild(lot) {
             world.portals = cache.edited_portals(world.routing?)?;
         }
         Some(world)

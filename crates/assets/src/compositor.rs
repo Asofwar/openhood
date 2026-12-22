@@ -4,7 +4,7 @@
 use anyhow::{bail, ensure, Context, Result};
 use oh_dbpf::Tgi;
 use oh_formats::character_materials::{HsvVolume, Recipe, Step};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::LazyLock};
 
 const DRAW_FABRIC: u32 = 0x0342_10a5;
 const CHANNEL_SELECT: u32 = 0x1e36_3b9b;
@@ -210,11 +210,31 @@ fn render(
         );
         let filtered = byte(step, 0xe27f_e962) != Some(0);
         let wrap = id == DRAW_FABRIC || byte(step, 0x655f_d973) == Some(0);
-        let sample_image = |image: &Raster, [u, v]: [f32; 2]| {
-            let (x, y) = (u - 0.5, v - 0.5);
-            let rotated = [0.5 + x * cos + y * sin, 0.5 + y * cos - x * sin];
-            let position = std::array::from_fn(|i| rect[i] + rotated[i] * (rect[i + 2] - rect[i]));
-            sample(image, position, wrap, filtered)
+        let place = |i: usize, turned: f32| rect[i] + turned * (rect[i + 2] - rect[i]);
+        let size = [width, height];
+        // Without a turn the column alone gives the texel across, and the row
+        // the one down, so neither is worked out again for every pixel.
+        let sampler = |image| Sampler {
+            units: &UNITS,
+            image,
+            taps: (rotation == 0.).then(|| {
+                std::array::from_fn(|i| {
+                    let taps = area.axis(i, size[i]).into_iter();
+                    taps.map(|u| {
+                        let turned = 0.5 + (u.unwrap_or(0.) - 0.5);
+                        Tap::new(place(i, turned), image.size[i], wrap, filtered)
+                    })
+                    .collect()
+                })
+            }),
+            turned: move |[u, v]: [f32; 2]| {
+                let (x, y) = (u - 0.5, v - 0.5);
+                [
+                    place(0, 0.5 + x * cos + y * sin),
+                    place(1, 0.5 + y * cos - x * sin),
+                ]
+                .map(|u| (u, wrap, filtered))
+            },
         };
         let blend = if byte(step, 0xfbf3_10c7) == Some(1) {
             (
@@ -228,7 +248,8 @@ fn render(
         match id {
             COLOR_FILL => {
                 let [b, g, r, a] = word(step, 0xb017_48da).unwrap_or(0).to_le_bytes();
-                area.draw(target, writes, blend, |_| [r, g, b, a].map(normalize))?;
+                let color = [r, g, b, a].map(normalize);
+                area.draw(target, writes, blend, |_, _| color)?;
             }
             CHANNEL_SELECT | REMAPPED_CHANNEL_SELECT => {
                 let image = source()?;
@@ -237,8 +258,10 @@ fn render(
                     channels.into_iter().all(|x| x.is_finite()),
                     "invalid TXTC channels"
                 );
-                area.draw(target, writes, blend, |uv| {
-                    let alpha: f32 = sample_image(image, uv)
+                let image = sampler(image);
+                area.draw(target, writes, blend, |at, uv| {
+                    let alpha: f32 = image
+                        .sample(at, uv)
                         .into_iter()
                         .zip(channels)
                         .map(|(a, b)| a * b)
@@ -256,7 +279,8 @@ fn render(
                 let size =
                     [0x182e_64eb, 0x4c47_d5c0].map(|property| word(step, property).unwrap_or(256));
                 let image = render(&fabric.recipe, size, images, limit, budget)?;
-                area.draw(target, writes, blend, |uv| sample_image(&image, uv))?;
+                let image = sampler(&image);
+                area.draw(target, writes, blend, |at, uv| image.sample(at, uv))?;
             }
             DRAW_IMAGE => {
                 let image = match word(step, 0x8a70_06db) {
@@ -265,7 +289,8 @@ fn render(
                     Some(0x021e_9cd5) if !use_secondary => alternate,
                     _ => bail!("unsupported TXTC image source target"),
                 };
-                area.draw(target, writes, blend, |uv| sample_image(image, uv))?;
+                let image = sampler(image);
+                area.draw(target, writes, blend, |at, uv| image.sample(at, uv))?;
             }
             HSV_TO_RGB => {
                 let image = source()?;
@@ -275,8 +300,9 @@ fn render(
                     "invalid TXTC HSV shift"
                 );
                 let volume = HsvVolume::new([h, s, v]);
-                area.draw(target, writes, blend, |uv| {
-                    let [r, g, b, a] = sample_image(image, uv);
+                let image = sampler(image);
+                area.draw(target, writes, blend, |at, uv| {
+                    let [r, g, b, a] = image.sample(at, uv);
                     let [r, g, b] = volume.sample([r, g, b]);
                     [r, g, b, a]
                 })?;
@@ -333,6 +359,16 @@ fn normalize(byte: u8) -> f32 {
     f32::from(byte) / 255.
 }
 
+/// [`normalize`] of every byte. Loops take the reference once.
+static UNITS: LazyLock<[f32; 256]> = LazyLock::new(|| std::array::from_fn(|i| normalize(i as u8)));
+
+/// Rounds halves up like `f32::round`, which is a library call on x86-64.
+fn quantize(value: f32) -> u8 {
+    let scaled = value.clamp(0., 1.) * 255.;
+    let whole = scaled as u8;
+    whole + u8::from(scaled - f32::from(whole) >= 0.5)
+}
+
 struct Area<'a> {
     bounds: [f32; 4],
     mask: Option<(&'a Raster, [f32; 4], f32)>,
@@ -362,31 +398,19 @@ impl<'a> Area<'a> {
         Ok(Self { bounds, mask })
     }
 
-    fn uv(&self, point: [f32; 2]) -> Option<[f32; 2]> {
-        let mut uv = point;
-        if self.bounds != FULL_RECT {
-            for i in 0..2 {
-                let axis = self.bounds[i + 2] - self.bounds[i];
-                if axis == 0. {
-                    return None;
+    /// The local coordinate of every pixel along one axis, `None` outside.
+    fn axis(&self, i: usize, size: u32) -> Vec<Option<f32>> {
+        let extent = self.bounds[i + 2] - self.bounds[i];
+        (0..size)
+            .map(|index| {
+                let point = (index as f32 + 0.5) / size as f32;
+                if self.bounds == FULL_RECT {
+                    return Some(point);
                 }
-                uv[i] = (point[i] - self.bounds[i]) / axis;
-                if !(0.0..1.0).contains(&uv[i]) {
-                    return None;
-                }
-            }
-        }
-        if let Some((mask, select, bias)) = self.mask {
-            let coverage = sample(mask, point, false, true)
-                .into_iter()
-                .zip(select)
-                .map(|(x, y)| x * y)
-                .sum::<f32>();
-            if coverage + bias < 0.0 {
-                return None;
-            }
-        }
-        Some(uv)
+                let local = (point - self.bounds[i]) / extent;
+                (extent != 0. && (0.0..1.0).contains(&local)).then_some(local)
+            })
+            .collect()
     }
 
     fn draw(
@@ -394,56 +418,95 @@ impl<'a> Area<'a> {
         target: &mut Raster,
         writes: u32,
         (source_blend, target_blend): (u32, u32),
-        mut evaluate: impl FnMut([f32; 2]) -> [f32; 4],
+        mut evaluate: impl FnMut([usize; 2], [f32; 2]) -> [f32; 4],
     ) -> Result<()> {
         ensure!(
             writes & !15 == 0 && source_blend <= 10 && target_blend <= 10,
             "unsupported TXTC write or blend mode"
         );
-        let [width, height] = target.size.map(|size| size as usize);
-        for (index, pixel) in target.data.chunks_exact_mut(4).enumerate() {
-            let Some(uv) = self.uv([
-                ((index % width) as f32 + 0.5) / width as f32,
-                ((index / width) as f32 + 0.5) / height as f32,
-            ]) else {
-                continue;
-            };
-            let source = evaluate(uv);
-            let old = [pixel[0], pixel[1], pixel[2], pixel[3]].map(normalize);
-            for (channel, value) in pixel
-                .iter_mut()
-                .enumerate()
-                .filter(|(channel, _)| writes & (1 << channel) != 0)
-            {
-                let factor = |mode| match mode {
-                    0 => 0.,
-                    1 => 1.,
-                    2 => source[channel],
-                    3 => 1. - source[channel],
-                    4 => source[3],
-                    5 => 1. - source[3],
-                    6 => old[3],
-                    7 => 1. - old[3],
-                    8 => old[channel],
-                    9 => 1. - old[channel],
-                    10 if channel == 3 => 1.,
-                    10 => source[3].min(1. - old[3]),
-                    _ => unreachable!(),
+        let [columns, rows] = std::array::from_fn(|i| self.axis(i, target.size[i]));
+        let mask = self.mask.map(|(image, select, bias)| {
+            let taps: [Vec<Tap>; 2] = std::array::from_fn(|i| {
+                let size = target.size[i];
+                (0..size)
+                    .map(|index| (index as f32 + 0.5) / size as f32)
+                    .map(|point| Tap::new(point, image.size[i], false, true))
+                    .collect()
+            });
+            (image, taps, select, bias)
+        });
+        let width = columns.len();
+        let units = &*UNITS;
+        for (y, line) in target.data.chunks_exact_mut(width * 4).enumerate() {
+            let Some(v) = rows[y] else { continue };
+            for (x, pixel) in line.chunks_exact_mut(4).enumerate() {
+                let Some(u) = columns[x] else { continue };
+                if let Some((image, taps, select, bias)) = &mask {
+                    let coverage = fetch(units, image, taps[0][x], taps[1][y])
+                        .into_iter()
+                        .zip(select)
+                        .map(|(x, y)| x * y)
+                        .sum::<f32>();
+                    if coverage + bias < 0.0 {
+                        continue;
+                    }
+                }
+                let source = evaluate([x, y], [u, v]);
+                let mixed = if (source_blend, target_blend) == (1, 0) {
+                    source
+                } else {
+                    let old = unpack(units, pixel);
+                    let new = factors(source_blend, source, old);
+                    let kept = factors(target_blend, source, old);
+                    std::array::from_fn(|i| source[i] * new[i] + old[i] * kept[i])
                 };
-                *value = ((source[channel] * factor(source_blend)
-                    + old[channel] * factor(target_blend))
-                .clamp(0., 1.)
-                    * 255.)
-                    .round() as u8;
+                let mixed = mixed.map(quantize);
+                for channel in 0..4 {
+                    if writes & (1 << channel) != 0 {
+                        pixel[channel] = mixed[channel];
+                    }
+                }
             }
         }
         Ok(())
     }
 }
 
-fn sample(texture: &Raster, uv: [f32; 2], repeat: bool, filtered: bool) -> [f32; 4] {
-    let [width, height] = texture.size;
-    let axis = |u: f32, size: u32| {
+/// The weight a blend mode gives every channel.
+fn factors(mode: u32, source: [f32; 4], old: [f32; 4]) -> [f32; 4] {
+    match mode {
+        0 => [0.; 4],
+        1 => [1.; 4],
+        2 => source,
+        3 => source.map(|x| 1. - x),
+        4 => [source[3]; 4],
+        5 => [1. - source[3]; 4],
+        6 => [old[3]; 4],
+        7 => [1. - old[3]; 4],
+        8 => old,
+        9 => old.map(|x| 1. - x),
+        10 => {
+            let least = source[3].min(1. - old[3]);
+            [least, least, least, 1.]
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn unpack(units: &[f32; 256], pixel: &[u8]) -> [f32; 4] {
+    [pixel[0], pixel[1], pixel[2], pixel[3]].map(|byte| units[usize::from(byte)])
+}
+
+/// The two texels a coordinate falls between, and its way from one to the other.
+#[derive(Clone, Copy)]
+struct Tap {
+    lower: usize,
+    upper: usize,
+    part: f32,
+}
+
+impl Tap {
+    fn new(u: f32, size: u32, repeat: bool, filtered: bool) -> Self {
         let u = if repeat {
             u.rem_euclid(1.)
         } else {
@@ -460,19 +523,57 @@ fn sample(texture: &Raster, uv: [f32; 2], repeat: bool, filtered: bool) -> [f32;
                 x.clamp(0, size - 1)
             }) as usize
         };
-        (
-            coordinate(lower as i32),
-            coordinate(lower as i32 + 1),
-            position - lower,
+        Self {
+            lower: coordinate(lower as i32),
+            upper: coordinate(lower as i32 + 1),
+            part: position - lower,
+        }
+    }
+}
+
+/// An image as one step reads it: texels per column and row, or a turned
+/// position (with its wrapping and filtering) for every pixel.
+struct Sampler<'a, F> {
+    units: &'static [f32; 256],
+    image: &'a Raster,
+    taps: Option<[Vec<Tap>; 2]>,
+    turned: F,
+}
+
+impl<F: Fn([f32; 2]) -> [(f32, bool, bool); 2]> Sampler<'_, F> {
+    fn sample(&self, [x, y]: [usize; 2], uv: [f32; 2]) -> [f32; 4] {
+        if let Some([columns, rows]) = &self.taps {
+            return fetch(self.units, self.image, columns[x], rows[y]);
+        }
+        let [across, down] = (self.turned)(uv);
+        let tap = |(u, wrap, filtered), size| Tap::new(u, size, wrap, filtered);
+        let [width, height] = self.image.size;
+        fetch(
+            self.units,
+            self.image,
+            tap(across, width),
+            tap(down, height),
         )
+    }
+}
+
+fn fetch(units: &[f32; 256], texture: &Raster, x: Tap, y: Tap) -> [f32; 4] {
+    let width = texture.size[0] as usize;
+    let texel = |x, y| {
+        let start = (y * width + x) * 4;
+        unpack(units, &texture.data[start..start + 4])
     };
-    let (x, next_x, u) = axis(uv[0], width);
-    let (y, next_y, v) = axis(uv[1], height);
-    let texel = |x, y, channel| normalize(texture.data[y * width as usize * 4 + x * 4 + channel]);
+    let corner = texel(x.lower, y.lower);
+    // Images of the size of the target mostly fall on whole texels.
+    if x.part == 0. && y.part == 0. {
+        return corner;
+    }
+    let (across, below) = (texel(x.upper, y.lower), texel(x.lower, y.upper));
+    let opposite = texel(x.upper, y.upper);
     std::array::from_fn(|channel| {
-        let top = texel(x, y, channel) * (1. - u) + texel(next_x, y, channel) * u;
-        let bottom = texel(x, next_y, channel) * (1. - u) + texel(next_x, next_y, channel) * u;
-        top * (1. - v) + bottom * v
+        let top = corner[channel] * (1. - x.part) + across[channel] * x.part;
+        let bottom = below[channel] * (1. - x.part) + opposite[channel] * x.part;
+        top * (1. - y.part) + bottom * y.part
     })
 }
 
@@ -535,7 +636,7 @@ mod tests {
             bounds: [0.25, 0., 0.75, 1.],
             mask: None,
         };
-        area.draw(&mut target, 1, (1, 0), |uv| [uv[0], 0., 0., 1.])
+        area.draw(&mut target, 1, (1, 0), |_, uv| [uv[0], 0., 0., 1.])
             .unwrap();
         assert_eq!(
             target.data,
@@ -557,7 +658,7 @@ mod tests {
             bounds: FULL_RECT,
             mask: Some((&mask, [0., 1., 0., 0.], -0.5)),
         };
-        area.draw(&mut target, 15, (1, 0), |_| [1.; 4]).unwrap();
+        area.draw(&mut target, 15, (1, 0), |_, _| [1.; 4]).unwrap();
         assert_eq!(target.data, [10, 10, 10, 10, 255, 255, 255, 255]);
     }
 
@@ -654,11 +755,182 @@ mod tests {
             bounds: FULL_RECT,
             mask: None,
         };
-        area.draw(&mut image, 7, (6, 7), |_| [0.8, 0., 0., 1.])
+        area.draw(&mut image, 7, (6, 7), |_, _| [0.8, 0., 0., 1.])
             .unwrap();
         assert_eq!(image.data, [102, 0, 100, 128]);
-        area.draw(&mut image, 7, (8, 2), |_| [0.25, 1., 1., 0.])
+        area.draw(&mut image, 7, (8, 2), |_, _| [0.25, 1., 1., 0.])
             .unwrap();
         assert_eq!(image.data, [51, 0, 200, 128]);
+    }
+
+    /// Every pixel on its own, as the shader does it: the reference for the
+    /// texels and the blending the renderer prepares per row and column.
+    fn pixel_by_pixel(
+        image: &Raster,
+        target: &mut Raster,
+        [bounds, rect]: [[f32; 4]; 2],
+        (repeat, filtered): (bool, bool),
+        modes: [u32; 2],
+    ) {
+        let [width, height] = target.size;
+        for (index, pixel) in target.data.chunks_exact_mut(4).enumerate() {
+            let point = [
+                ((index as u32 % width) as f32 + 0.5) / width as f32,
+                ((index as u32 / width) as f32 + 0.5) / height as f32,
+            ];
+            let uv: [f32; 2] =
+                std::array::from_fn(|i| (point[i] - bounds[i]) / (bounds[i + 2] - bounds[i]));
+            if uv.iter().any(|u| !(0.0..1.0).contains(u)) {
+                continue;
+            }
+            let taps: [_; 2] = std::array::from_fn(|i| {
+                let turned = 0.5 + (uv[i] - 0.5);
+                let u = rect[i] + turned * (rect[i + 2] - rect[i]);
+                let size = image.size[i] as i32;
+                let u = if repeat {
+                    u.rem_euclid(1.)
+                } else {
+                    u.clamp(0., 1.)
+                };
+                let texel = u * size as f32;
+                let at = if filtered { texel - 0.5 } else { texel.floor() };
+                let index = |x: i32| {
+                    (if repeat {
+                        x.rem_euclid(size)
+                    } else {
+                        x.clamp(0, size - 1)
+                    }) as usize
+                };
+                let lower = at.floor();
+                (index(lower as i32), index(lower as i32 + 1), at - lower)
+            });
+            let [(x, next_x, u), (y, next_y, v)] = taps;
+            let source: [f32; 4] = std::array::from_fn(|channel| {
+                let texel = |x, y| {
+                    let start = (y * image.size[0] as usize + x) * 4;
+                    f32::from(image.data[start + channel]) / 255.
+                };
+                let top = texel(x, y) * (1. - u) + texel(next_x, y) * u;
+                let bottom = texel(x, next_y) * (1. - u) + texel(next_x, next_y) * u;
+                top * (1. - v) + bottom * v
+            });
+            let old = [0, 1, 2, 3].map(|channel| f32::from(pixel[channel]) / 255.);
+            for channel in 0..4 {
+                let factors = [
+                    0.,
+                    1.,
+                    source[channel],
+                    1. - source[channel],
+                    source[3],
+                    1. - source[3],
+                    old[3],
+                    1. - old[3],
+                    old[channel],
+                    1. - old[channel],
+                    if channel == 3 {
+                        1.
+                    } else {
+                        source[3].min(1. - old[3])
+                    },
+                ];
+                let [new, kept] = modes.map(|mode| factors[mode as usize]);
+                let mixed = source[channel] * new + old[channel] * kept;
+                pixel[channel] = (mixed.clamp(0., 1.) * 255.).round() as u8;
+            }
+        }
+    }
+
+    #[test]
+    fn prepared_texels_and_blending_match_the_pixel_by_pixel_reference() {
+        use oh_formats::character_materials::{PropertyReference, StepParameter};
+        let noise = |size: [u32; 2], seed: u32| Raster {
+            size,
+            data: (0..size[0] * size[1] * 4)
+                .map(|i| ((i + seed).wrapping_mul(2_654_435_761) >> 24) as u8)
+                .collect(),
+        };
+        let key = |instance| Tgi {
+            type_id: 0x00b2_d882,
+            group: 0,
+            instance,
+        };
+        let placements = [
+            [FULL_RECT, FULL_RECT],
+            [[0.1, 0.25, 0.8, 0.9], [0.3, -0.7, 2.6, 1.9]],
+            [[0., 0., 1., 0.5], [1., 0., 0., 1.]],
+        ];
+        let mut compared = 0;
+        for size in [[16, 8], [5, 7], [1, 1], [32, 32]] {
+            for [bounds, rect] in placements {
+                for (repeat, filtered) in
+                    [(true, true), (true, false), (false, true), (false, false)]
+                {
+                    for modes in (0..121_u32).map(|i| [i / 11, i % 11]) {
+                        let parameter = |property, value: &[u8]| StepParameter {
+                            property,
+                            encoding: 0,
+                            value: value.to_vec(),
+                        };
+                        let floats = |values: [f32; 4]| values.map(f32::to_le_bytes).concat();
+                        let step = |instance, parameters| Step {
+                            id: Some(DRAW_IMAGE),
+                            parameters,
+                            references: vec![PropertyReference {
+                                property: IMAGE_KEY,
+                                key: Some(key(instance)),
+                            }],
+                        };
+                        let recipe = Recipe {
+                            version: 8,
+                            part_type: 4,
+                            pattern_size: 0,
+                            embedded: vec![],
+                            steps: vec![
+                                step(1, vec![]),
+                                step(
+                                    2,
+                                    vec![
+                                        parameter(0xe1d6_d01f, &floats(bounds)),
+                                        parameter(0xa3aa_fc98, &floats(rect)),
+                                        parameter(0x655f_d973, &[u8::from(!repeat)]),
+                                        parameter(0xe27f_e962, &[u8::from(filtered)]),
+                                        parameter(0xfbf3_10c7, &[1]),
+                                        parameter(SOURCE_BLEND, &modes[0].to_le_bytes()),
+                                        parameter(DESTINATION_BLEND, &modes[1].to_le_bytes()),
+                                    ],
+                                ),
+                            ],
+                        };
+                        let base = noise([16, 8], 7);
+                        let mut expected = noise([16, 8], 7);
+                        let images = BTreeMap::from([(key(1), base), (key(2), noise(size, 99))]);
+                        pixel_by_pixel(
+                            &images[&key(2)],
+                            &mut expected,
+                            [bounds, rect],
+                            (repeat, filtered),
+                            modes,
+                        );
+                        let drawn = execute(&recipe, [16, 8], &images, 256).unwrap();
+                        assert!(
+                            drawn.data == expected.data,
+                            "{size:?} {bounds:?} {rect:?} {repeat} {filtered} {modes:?}"
+                        );
+                        compared += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(compared, 4 * 3 * 4 * 121);
+    }
+
+    #[test]
+    fn quantize_rounds_like_the_library() {
+        let halves = (0..=510).map(|i| i as f32 / 510.);
+        for value in halves.flat_map(|x| [x, x * 0.999_999_94, x * 1.000_000_1]) {
+            let expected = (value.clamp(0., 1.) * 255.).round() as u8;
+            assert_eq!(quantize(value), expected, "{value}");
+        }
+        assert_eq!([f32::NAN, -1., 2.].map(quantize), [0, 0, 255]);
     }
 }

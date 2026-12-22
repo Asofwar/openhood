@@ -177,3 +177,24 @@ fn a_roof_shelters_without_its_eaves_and_a_round_one_by_whole_tiles() {
         assert_eq!(shelters(shape(8), lot, point), inside, "{point:?}");
     }
 }
+
+/// The lot edge cuts the eaves on the x side only. From exactly 9 m the
+/// flat top is built and the longer side counts, below that always x.
+#[test]
+fn a_built_mansard_shelters_by_its_longer_side() {
+    for (size, z, inside, outside) in [
+        ([10., 10.], 15.5, 12.9, 13.1),
+        ([8., 9.], 14.5, 11.9, 12.1),
+        ([8., 8.9], 14.45, 9.7, 9.8),
+    ] {
+        let shape = RoofShape {
+            kind: 30,
+            start: [0., 10.],
+            end: [size[0], 10. + size[1]],
+            rise: 0.5,
+            square_ridge_x: true,
+        };
+        assert!(shelters(shape, [40.; 2], [inside, z]), "{size:?}");
+        assert!(!shelters(shape, [40.; 2], [outside, z]), "{size:?}");
+    }
+}

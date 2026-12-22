@@ -135,6 +135,7 @@ fn reads_route_flags_in_both_placement_layouts() {
             secondary_flags: if version < 0x1a { 0 } else { 1 << 19 },
             wall_placement: 0x4000,
             movement_flags: 0x80,
+            passage_width: 2,
             build_categories: 0x50000,
         };
         body[flags..flags + 4].copy_from_slice(&expected.object_flags.to_le_bytes());
@@ -143,6 +144,7 @@ fn reads_route_flags_in_both_placement_layouts() {
         }
         let movement = flags + if version < 0x1a { 8 } else { 12 };
         body[movement..movement + 4].copy_from_slice(&expected.movement_flags.to_le_bytes());
+        body[movement + 4..movement + 8].copy_from_slice(&expected.passage_width.to_le_bytes());
         let categories = body.len() - if version < 0x1c { 12 } else { 4 };
         body[categories..categories + 4].copy_from_slice(&expected.build_categories.to_le_bytes());
         let bytes = keyed_resource(version, body, &[OBJK]);

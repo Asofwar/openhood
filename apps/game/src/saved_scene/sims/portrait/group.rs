@@ -124,7 +124,7 @@ fn submit(frame: &GroupPortraitV1) -> Result<Vec<u8>> {
         .context("no renderer for a group portrait")?;
     let (reply, result) = std::sync::mpsc::channel();
     sender
-        .send(SceneRequest::GroupPortrait(request, reply))
+        .send(SceneRequest::GroupPortrait(request, reply).patient())
         .context("submit group portrait")?;
     result.recv().context("receive group portrait")?
 }

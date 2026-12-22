@@ -245,7 +245,8 @@ fn a_leader_with_a_target_of_its_own_takes_the_request_after_it() {
 #[test]
 fn a_role_keeps_a_request_when_a_path_leaves_the_shared_states() {
     const HERE: u32 = PUBLIC | SYNC;
-    let cases: [(&[(u32, &[u32])], bool); 7] = [
+    type Ways<'a> = &'a [(u32, &'a [u32])];
+    let cases: [(Ways, bool); 7] = [
         // The only path.
         (&[(JOIN, &[4]), (HERE, &[]), (0, &[3])], true),
         // A longer path beside a shared one, and one behind a shared state.

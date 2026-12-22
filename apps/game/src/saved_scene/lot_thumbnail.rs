@@ -45,7 +45,7 @@ fn submit(frame: LotThumbnailV1) -> Result<Vec<u8>> {
         .context("saved renderer unavailable for a lot thumbnail")?;
     let (reply, receive) = mpsc::channel();
     sender
-        .send(SceneRequest::LotThumbnail(frame, reply))
+        .send(SceneRequest::LotThumbnail(frame, reply).patient())
         .context("submit lot thumbnail")?;
     let pixels = receive.recv().context("receive lot thumbnail")??;
     ensure!(

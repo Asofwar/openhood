@@ -7,11 +7,10 @@ use oh_world::lot_roof::{constructed_kind, shelters};
 
 #[cfg(native_stubs)]
 use {
-    super::{read_style, saved_resource},
-    anyhow::{Context, Result},
+    super::{saved_resource, Kinds},
+    anyhow::Result,
     oh_dbpf::{Package, Tgi},
     oh_formats::{lot, types},
-    std::collections::{BTreeMap, HashMap},
 };
 
 #[cfg(test)]
@@ -21,11 +20,9 @@ mod tests;
 /// only when a scan reaches a piece that needs it.
 #[cfg(native_stubs)]
 pub(crate) struct Roofs {
-    id: u64,
     lot: Point,
     roof: Option<lot::Roof>,
-    keys: Option<BTreeMap<u16, Tgi>>,
-    styles: HashMap<u16, u32>,
+    kinds: Kinds,
 }
 
 #[cfg(native_stubs)]
@@ -40,34 +37,25 @@ impl Roofs {
             .map(|bytes| lot::parse_roof(&bytes))
             .transpose()?;
         Ok(Self {
-            id,
             lot: size.map(|n| n as f32),
             roof,
-            keys: None,
-            styles: HashMap::new(),
+            kinds: Kinds::new(id),
         })
     }
 
-    /// Every piece with its product resolved.
-    pub(crate) fn plan(mut self, package: &Package) -> Result<RoofPlan> {
+    /// All pieces with their kinds.
+    pub(crate) fn plan(mut self, package: &Package) -> RoofPlan {
         let mut pieces = Vec::new();
         if let Some(roof) = &self.roof {
             for piece in &roof.pieces {
-                let kind = match self.styles.get(&piece.shape_ref) {
-                    Some(kind) => *kind,
-                    None => {
-                        let kind = style_kind(package, self.id, &mut self.keys, piece.shape_ref)?;
-                        self.styles.insert(piece.shape_ref, kind);
-                        kind
-                    }
-                };
+                let kind = self.kinds.kind(package, piece.shape_ref);
                 pieces.push((piece.floors[0], shape(roof, piece, kind)));
             }
         }
-        Ok(RoofPlan {
+        RoofPlan {
             lot: self.lot,
             pieces,
-        })
+        }
     }
 
     /// `package` is the one these roofs were read from.
@@ -77,28 +65,23 @@ impl Roofs {
         point: Point,
         level: i32,
         eaves: bool,
-    ) -> Result<bool> {
+    ) -> bool {
         let Some(roof) = self.roof.as_ref().filter(|_| level >= 0) else {
-            return Ok(false);
+            return false;
         };
-        for piece in roof.pieces.iter().filter(|p| p.floors[0] == level) {
-            let kind = match self.styles.entry(piece.shape_ref) {
-                std::collections::hash_map::Entry::Occupied(value) => *value.get(),
-                std::collections::hash_map::Entry::Vacant(slot) => {
-                    let kind = style_kind(package, self.id, &mut self.keys, piece.shape_ref)?;
-                    *slot.insert(kind)
-                }
-            };
-            if contains(shape(roof, piece, kind), self.lot, point, eaves) {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        roof.pieces
+            .iter()
+            .filter(|piece| piece.floors[0] == level)
+            .any(|piece| {
+                let kind = self.kinds.kind(package, piece.shape_ref);
+                contains(shape(roof, piece, kind), self.lot, point, eaves)
+            })
     }
 }
 
 /// The roofs of one lot as the weather meets them.
 #[cfg(native_stubs)]
+#[derive(Default)]
 pub(crate) struct RoofPlan {
     lot: Point,
     /// Level and shape.
@@ -136,33 +119,6 @@ fn shape(roof: &lot::Roof, piece: &lot::RoofPiece, kind: u32) -> RoofShape {
         square_ridge_x: roof.square_ridge_x,
         rise: piece.height,
     }
-}
-
-#[cfg(native_stubs)]
-fn style_kind(
-    package: &Package,
-    id: u64,
-    keys: &mut Option<BTreeMap<u16, Tgi>>,
-    ordinal: u16,
-) -> Result<u32> {
-    let keys = match keys {
-        Some(table) => table,
-        None => {
-            let key = Tgi {
-                type_id: types::LOT_KEYS,
-                group: 0,
-                instance: id,
-            };
-            let bytes = saved_resource(package, key)?.context("missing roof keys")?;
-            keys.insert(lot::parse_key_table(&bytes)?.keys)
-        }
-    };
-    let key = keys
-        .get(&ordinal)
-        .filter(|key| key.type_id == types::ROOF_STYLE)
-        .context("missing roof style key")?;
-    let (kind, _) = read_style(package, *key)?.context("missing roof style")?;
-    Ok(kind)
 }
 
 #[cfg(native_stubs)]
