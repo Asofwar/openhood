@@ -211,7 +211,11 @@ impl Active {
 
 /// Preserve original DBPF order and compressed bodies. Insert replacements
 /// at the old key's first occurrence. Base-only entries follow the live NHD.
-fn encode_world(package: &Package, base: Option<&Package>, changes: &Changes) -> Result<Vec<u8>> {
+pub(crate) fn encode_world(
+    package: &Package,
+    base: Option<&Package>,
+    changes: &Changes,
+) -> Result<Vec<u8>> {
     let mut output = PackageWriter::new();
     let mut seen = HashSet::new();
     for source in std::iter::once(package).chain(base) {
@@ -233,6 +237,19 @@ fn encode_world(package: &Package, base: Option<&Package>, changes: &Changes) ->
         }
     }
     Ok(output.finish()?)
+}
+
+/// OpenHood wrote this world file, not the original.
+///
+/// The original packs a record only when that makes it clearly smaller, and
+/// its header is too short and too varied for that. [`encode_world`] packs
+/// the header all the same. When the original saves such a world again, it
+/// writes the header anew, unpacked.
+pub(crate) fn is_own_world(world: &Package) -> bool {
+    let mut entries = world.entries().iter();
+    entries
+        .find(|entry| entry.tgi == WORLD_FILE_KEY && entry.has_stream())
+        .is_some_and(|header| header.compressed && header.file_size >= header.mem_size)
 }
 
 fn reserve() -> Option<std::sync::MutexGuard<'static, ()>> {
@@ -301,6 +318,34 @@ pub(crate) unsafe fn save_world(callback: *mut c_void) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Loading corrects the routing shapes only in worlds of its own.
+    #[test]
+    fn a_written_world_is_told_from_one_of_the_original() -> Result<()> {
+        // A header without the two byte runs and with the longest run of
+        // zeros that it can have, which is the best case for packing it.
+        let mut header = b"\x01S3\0\x04\0\0\0\x04\0\0\0\0\0\0\0\0".to_vec();
+        let name = "Town.world";
+        header.extend((name.len() as u32).to_le_bytes());
+        header.extend(name.encode_utf16().flat_map(u16::to_le_bytes));
+        header.extend([0; 9]);
+        assert_eq!(save_metadata::parse_world_file_name(&header)?, name);
+        assert_eq!(save_metadata::parse_game_guid(&header)?, Some(0));
+
+        let mut original = PackageWriter::new();
+        original.add(WORLD_FILE_KEY, &header, false)?;
+        let original = Package::from_bytes(original.finish()?)?;
+        assert!(!is_own_world(&original));
+
+        let changes = Changes {
+            resources: BTreeMap::from([(WORLD_FILE_KEY, header)]),
+            omitted: Default::default(),
+            photos: Default::default(),
+        };
+        let written = Package::from_bytes(encode_world(&original, None, &changes)?)?;
+        assert!(is_own_world(&written));
+        Ok(())
+    }
 
     #[test]
     fn base_export_preserves_overrides_and_excludes_deleted_resources() -> Result<()> {

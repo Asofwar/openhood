@@ -169,7 +169,7 @@ impl LotShapeSpaces {
 
 impl SavedWorldRouting {
     /// The saved object shapes with the frame of their lot.
-    #[cfg(all(native_stubs, test))]
+    #[cfg(native_stubs)]
     pub(crate) fn saved_shapes(
         &self,
     ) -> impl Iterator<Item = (&oh_formats::lot_routing::LotPlacement, &ObjectShape)> {

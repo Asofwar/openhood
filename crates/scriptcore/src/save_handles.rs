@@ -16,6 +16,8 @@ use oh_formats::{lot, save_objects, types};
 use oh_world::native_objects::{
     NativeGroupFrame, NativeObjectState, NativeObjects, NativeParent, NativeTransform,
 };
+#[cfg(test)]
+pub(crate) use write::{encode_world, is_own_world};
 pub(crate) use write::{save_game, save_world};
 
 use crate::{
@@ -365,6 +367,30 @@ fn read_saved_objects(id: u32) -> Result<()> {
                 io::stderr().lock(),
                 "Saved water routing unavailable: {error:#}"
             );
+        }
+        // In a save of the original the saved shapes hold until their objects
+        // register again, even where they do not fit.
+        let start = std::time::Instant::now();
+        let built = if write::is_own_world(slot.active_world()) {
+            staged.reader.register_outdated_shapes()
+        } else {
+            Ok(0)
+        };
+        match built {
+            Ok(0) => {}
+            Ok(count) => {
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "Built the routing shapes of {count} saved objects anew in {:.0?}",
+                    start.elapsed()
+                );
+            }
+            Err(error) => {
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "Saved routing shapes were not checked: {error:#}"
+                );
+            }
         }
     }
     {

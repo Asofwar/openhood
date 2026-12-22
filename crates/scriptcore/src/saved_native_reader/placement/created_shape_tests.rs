@@ -6,13 +6,13 @@ use crate::{
     route_search::world::SavedSearchWorld,
     saved_native_reader::{
         footprints::{self, ObjectFootprint},
-        remove_object_from_manager, set_object_position, slot_links,
+        manager_for_position, remove_object_from_manager, set_object_position, slot_links,
     },
     saved_world_routing::Settled,
 };
 use oh_formats::{
     footprint::{Area, Footprint},
-    lot_routing::{GeometryData, ObjectShape},
+    lot_routing::{GeometryData, LotPlacement, ObjectShape},
 };
 
 const AREA: u32 = 0xB2;
@@ -1015,4 +1015,263 @@ fn the_objects_saved_without_a_shape_get_none_where_they_stand() {
         }
         assert_eq!(found[0].keys().collect::<Vec<_>>(), ["none"]);
     });
+}
+
+/// The original writes shapes and records together, so loading builds almost
+/// none anew. The few that it does are objects whose own save does not agree
+/// with itself.
+#[test]
+#[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+fn loading_builds_only_the_shapes_that_do_not_fit() {
+    const BOARD: u64 = 0x880F_00E0_8BE1_EA90;
+    const LANDING: u32 = 0x8445_448E;
+    options::with_p01(|_| {
+        let load = || {
+            let start = std::time::Instant::now();
+            let mut readers = READERS.lock().unwrap();
+            let found = footprints::outdated::register(readers.active.as_mut().unwrap());
+            eprintln!("MOVED {:?} {} {found:016X?}", start.elapsed(), found.len());
+            found
+        };
+        let usable = |owner: u64| {
+            let readers = READERS.lock().unwrap();
+            let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+            !routing.stale_shapes().contains(&owner)
+        };
+        let first = load();
+        assert!(first.len() < 10, "{}", first.len());
+        assert!(first.iter().all(|&owner| usable(owner)));
+
+        // A save that was made during a dive.
+        footprints::is_enabled(BOARD, 0);
+        {
+            let mut readers = READERS.lock().unwrap();
+            let reader = readers.active.as_mut().unwrap();
+            let Some(ObjectFootprint::Loaded(state)) = reader.footprints.get_mut(&BOARD) else {
+                panic!("no areas");
+            };
+            assert!(state.enable(LANDING, true));
+        }
+        assert!(load().contains(&BOARD));
+        assert!(usable(BOARD));
+        let shapes = settled(BOARD).unwrap();
+        let second = |shape: &ObjectShape| shape.groups[1].contours.len();
+        assert_eq!(
+            shapes.geometry.object_shapes().map(second).sum::<usize>(),
+            1
+        );
+    });
+}
+
+/// A saved object with one simple shape on the ground of a lot, and another
+/// place for it on the same lot.
+#[derive(Clone, Copy)]
+struct Sample {
+    guid: u64,
+    lot: LotPlacement,
+    home: [f32; 3],
+    other: [f32; 3],
+}
+
+/// The registered shapes of the object cover these places. The free-space
+/// query of the scene tests does not serve here: a saved lot has shapes that
+/// cover all of it.
+fn covers<const N: usize>(guid: u64, lot: &LotPlacement, places: [[f32; 3]; N]) -> [bool; N] {
+    let readers = READERS.lock().unwrap();
+    let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+    let mut contours = Vec::new();
+    let known = !routing.owner_removed(guid) && !routing.stale_shapes().contains(&guid);
+    if let (true, Some(settled)) = (known, routing.settled().get(&guid)) {
+        assert_eq!(settled.lot, lot.id());
+        for shape in settled.geometry.object_shapes() {
+            contours.extend(shape.groups.iter().flat_map(|group| group.contours.clone()));
+        }
+    } else if known {
+        for (at, shape) in routing.saved_shapes().filter(|(_, s)| s.owner == guid) {
+            assert_eq!(at.id(), lot.id());
+            match routing.outlines().get(&(at.id(), shape.index)) {
+                Some(outline) => contours.extend(outline.iter().cloned()),
+                None => contours.extend(shape.groups.iter().flat_map(|g| g.contours.clone())),
+            }
+        }
+    }
+    places.map(|[x, _, z]| {
+        let [x, _, z] = lot.world_to_local([x, 0., z]);
+        contours.iter().any(|contour| {
+            [(0, x), (1, z)].into_iter().all(|(axis, at)| {
+                contour.iter().any(|p| p[axis] < at) && contour.iter().any(|p| p[axis] > at)
+            })
+        })
+    })
+}
+
+/// Those whose shape lies around their own position, in order.
+fn samples() -> Vec<Sample> {
+    let readers = READERS.lock().unwrap();
+    let reader = readers.active.as_ref().unwrap();
+    let routing = reader.routing.as_ref().unwrap();
+    let mut found = Vec::new();
+    for (lot, shape) in routing.saved_shapes() {
+        let guid = shape.owner;
+        let handle = reader.world.handle_for_guid(guid);
+        let Some(object) = handle.and_then(|handle| reader.world.get(handle)) else {
+            continue;
+        };
+        let contours = shape.groups.iter().map(|group| group.contours.len());
+        let plain = contours.eq([1, 0, 0]) && routing.shape_levels(guid) == [0];
+        let loose = object.transform.is_some_and(|t| t.parent.is_none())
+            && reader.world.children(guid).next().is_none();
+        let ground = reader.locations.get(&guid).is_some_and(|at| at.level == 0);
+        let components = reader.components.get(&guid);
+        let grows = components.is_some_and(|c| c.tree.is_some());
+        let spatial = &object.spatial;
+        let moves = spatial.sim || spatial.steering || routing.has_transition(guid);
+        if !plain || !loose || !ground || grows || moves {
+            continue;
+        }
+        let home = reader.world.world_pose(guid).unwrap().position;
+        let at = lot.world_to_local([home[0], 0., home[2]]);
+        let contour = &shape.groups[0].contours[0];
+        let around = [(0, at[0]), (1, at[2])].into_iter().all(|(axis, own)| {
+            let reach = |p: &[f32; 2]| p[axis] - own;
+            contour.iter().any(|p| reach(p) < -0.1)
+                && contour.iter().any(|p| reach(p) > 0.1)
+                && contour.iter().all(|p| reach(p).abs() < 2.)
+        });
+        let (global, spaces) = (reader.global_object_group, reader.routing.as_ref());
+        let steps = [[5., 0.], [-5., 0.], [0., 5.], [0., -5.]].map(|[x, z]| {
+            let [x, _, z] = lot.local_to_world([at[0] + x, 0., at[2] + z]);
+            [x, home[1], z]
+        });
+        let inside = |&spot: &[f32; 3]| {
+            manager_for_position(global, &reader.lot_ids, spaces, 0, spot) == Some(lot.id())
+        };
+        if let (true, Some(other)) = (around, steps.into_iter().find(inside)) {
+            let lot = *lot;
+            found.push(Sample {
+                guid,
+                lot,
+                home,
+                other,
+            });
+        }
+    }
+    found.sort_unstable_by_key(|sample| sample.guid);
+    found
+}
+
+/// The owners whose shapes are unknown.
+fn refused() -> Vec<u64> {
+    let readers = READERS.lock().unwrap();
+    let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+    let stale = routing.stale_shapes().iter().copied();
+    let mut refused: Vec<_> = stale.filter(|&g| !routing.owner_removed(g)).collect();
+    refused.sort_unstable();
+    refused
+}
+
+/// Our own saves hold the routing data of the first one, so the shapes of
+/// moved and of bought objects have to come from their records.
+#[test]
+#[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_BOOT_SCRATCH"]
+fn a_moved_and_a_bought_object_stand_where_they_were_saved() {
+    use crate::save_handles::is_own_world;
+    use crate::saved_native_reader::{add_object_to_managers, publish_object, stage_object};
+    use oh_dbpf::Package;
+    use oh_world::native_objects::appearance::Appearance;
+    use std::path::PathBuf;
+
+    let source = PathBuf::from(std::env::var_os("OPENHOOD_BOOT_SAVE").unwrap());
+    let scratch = PathBuf::from(std::env::var_os("OPENHOOD_BOOT_SCRATCH").unwrap());
+    let slot = scratch.join("moved-and-bought.sims3");
+    let _ = std::fs::remove_dir_all(&slot);
+    std::fs::create_dir_all(&slot).unwrap();
+    let mut saved = None;
+    options::with_p01(|_| {
+        let all = samples();
+        // Every lot takes part, and the bought object is a copy of the last.
+        let moved: Vec<_> = all.iter().copied().step_by(all.len() / 100 + 1).collect();
+        assert!(moved.len() > 10, "{}", all.len());
+        for sample in &moved {
+            let Sample {
+                guid, home, other, ..
+            } = *sample;
+            assert_eq!(covers(guid, &sample.lot, [home, other]), [true, false]);
+            set_object_position(guid, other);
+            assert_eq!(covers(guid, &sample.lot, [home, other]), [false, true]);
+        }
+        let model = *moved.last().unwrap();
+
+        let (catalog, visual, footprint) = {
+            let readers = READERS.lock().unwrap();
+            let reader = readers.active.as_ref().unwrap();
+            let handle = reader.world.handle_for_guid(model.guid).unwrap();
+            let object = reader.world.get(handle).unwrap();
+            let footprint = match reader.footprints.get(&model.guid) {
+                Some(ObjectFootprint::Saved(saved)) => saved.resources,
+                Some(ObjectFootprint::Loaded(state)) => state.resources,
+                _ => panic!("{:016X} has no saved footprint", model.guid),
+            };
+            (object.catalog.unwrap(), object.visual, footprint)
+        };
+        let appearance = Appearance::from_catalog(true, true);
+        let bought = stage_object(catalog, visual, None, Some(footprint), true, appearance);
+        let bought = bought.unwrap();
+        let id = bought.guid;
+        assert!(publish_object(bought));
+        assert_eq!(add_object_to_managers(id, 0, model.home, [0., 0., 1.]), 1);
+        set_object_position(id, model.home);
+        assert_eq!(
+            covers(id, &model.lot, [model.home, model.other]),
+            [true, false]
+        );
+        assert_eq!(refused(), [0; 0]);
+
+        let world = crate::native_writer::placements::replay::save(&source).unwrap();
+        for file in std::fs::read_dir(&source).unwrap() {
+            let file = file.unwrap();
+            let target = slot.join(file.file_name());
+            if file.path().extension().is_some_and(|e| e == "nhd") {
+                let original = std::fs::read(file.path()).unwrap();
+                assert!(!is_own_world(&Package::from_bytes(original).unwrap()));
+                assert!(is_own_world(&Package::from_bytes(world.clone()).unwrap()));
+                std::fs::write(target, &world).unwrap();
+            } else {
+                std::fs::copy(file.path(), target).unwrap();
+            }
+        }
+        saved = Some((moved, model, id));
+    });
+    let (moved, model, bought) = saved.unwrap();
+    options::with_save(&slot, |_| {
+        let stand = || {
+            moved.iter().all(|sample| {
+                covers(sample.guid, &sample.lot, [sample.home, sample.other]) == [false, true]
+            })
+        };
+        // This is what the routing data of the first save says.
+        assert!(!stand());
+        assert_eq!(covers(bought, &model.lot, [model.home]), [false]);
+        let start = std::time::Instant::now();
+        let built = {
+            let mut readers = READERS.lock().unwrap();
+            footprints::outdated::register(readers.active.as_mut().unwrap())
+        };
+        let took = start.elapsed();
+        let refused = refused();
+        eprintln!(
+            "MOVED {took:?} {} of {} built, refused {refused:016X?}",
+            moved.len(),
+            built.len()
+        );
+        assert!(stand());
+        assert_eq!(
+            covers(bought, &model.lot, [model.home, model.other]),
+            [true, false]
+        );
+        assert_eq!(refused, [0; 0]);
+        assert!(built.contains(&bought));
+        assert!(built.len() < moved.len() + 10);
+    });
+    std::fs::remove_dir_all(&slot).unwrap();
 }

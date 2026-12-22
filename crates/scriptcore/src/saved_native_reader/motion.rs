@@ -125,7 +125,7 @@ fn pose_changed(reader: &mut Reader, guid: u64, before: Option<NativeWorldPose>,
 
 /// An object with Steering that is no Sim and is attached to nothing.
 #[cfg(native_stubs)]
-fn is_loose_vehicle(reader: &Reader, guid: u64) -> bool {
+pub(super) fn is_loose_vehicle(reader: &Reader, guid: u64) -> bool {
     let object = reader.world.handle_for_guid(guid);
     object
         .and_then(|handle| reader.world.get(handle))
@@ -498,6 +498,50 @@ pub(super) fn builds_shape(reader: &Reader, guid: u64) -> bool {
             routing.blockers.exterior_info(guid).is_none()
                 && (reader.dynamic.contains_key(&guid) || !routing.has_saved_shape(guid))
         })
+}
+
+#[cfg(native_stubs)]
+pub(super) fn is_sim(reader: &Reader, guid: u64) -> bool {
+    let object = reader.world.handle_for_guid(guid);
+    object
+        .and_then(|handle| reader.world.get(handle))
+        .is_some_and(|object| object.spatial.sim)
+}
+
+/// Registers the footprint of a saved object that a manager took back.
+#[cfg(native_stubs)]
+pub(super) fn register_returned(reader: &mut Reader, guid: u64) {
+    use super::footprints::ObjectFootprint;
+    let Some(routing) = reader.routing.as_ref() else {
+        return;
+    };
+    if builds_shape(reader, guid) || !routing.owner_removed(guid) {
+        return;
+    }
+    if routing.waits_for_place(guid) {
+        place_shapes(reader, guid, false);
+        return;
+    }
+    let built = !is_sim(reader, guid) && super::footprints::forget_saved_shapes(reader, guid);
+    // Without a known footprint it stays out, as before it came back.
+    let shown = match reader.footprints.get(&guid) {
+        Some(ObjectFootprint::Loaded(state)) => state.registered,
+        Some(ObjectFootprint::Saved(state)) => state.registered,
+        _ => false,
+    };
+    let Some(routing) = reader.routing.as_mut() else {
+        return;
+    };
+    if built {
+        routing.mark_shapes_stale(guid);
+    } else if let Some(poses) = reader.shape_poses.get_mut(&guid) {
+        // Its saved shapes return first, and move from there.
+        *poses = ShapePose::at(poses.saved);
+    }
+    if shown {
+        routing.set_footprint_registration(guid, true);
+        place_shapes(reader, guid, false);
+    }
 }
 
 /// Builds the shape of such an object where it stands now, or takes it out

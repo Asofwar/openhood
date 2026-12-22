@@ -738,6 +738,15 @@ impl SavedWorldRouting {
             || self.stairs.keys().any(|&(_, stair)| stair == owner)
     }
 
+    /// Every owner for which [`Self::has_transition`] holds.
+    #[cfg(native_stubs)]
+    pub(crate) fn transition_owners(&self) -> HashSet<u64> {
+        let portals = self.portals.values().flatten().map(|portal| portal.owner);
+        portals
+            .chain(self.stairs.keys().map(|&(_, stair)| stair))
+            .collect()
+    }
+
     /// Footprint event `0x0A` tells the lot manager to remove the owner's
     /// shapes from every navigation space.
     ///

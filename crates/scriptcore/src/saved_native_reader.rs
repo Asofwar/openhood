@@ -4240,6 +4240,9 @@ pub(crate) fn remove_object_from_manager(guid: u64) {
         id != 0 && (id == reader.global_object_group || reader.lot_ids.contains(&id))
     });
     let created = motion::builds_shape(reader, guid);
+    if !created {
+        motion::remember_shape_poses(reader, guid);
+    }
     let dynamic = reader.dynamic.contains_key(&guid);
     if sends_exit && (created || dynamic) {
         // The lot that the object leaves takes its portals out.

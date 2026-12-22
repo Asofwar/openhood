@@ -34,6 +34,8 @@ pub(super) fn transfer_saved(reader: &mut Reader, guid: u64, destination: u64) {
         .joined_managers
         .insert(guid, (destination, reader.manager_adds));
     reader.locations.moved(guid);
+    #[cfg(native_stubs)]
+    super::motion::register_returned(reader, guid);
     reader.query_revision = reader.query_revision.wrapping_add(1);
 }
 

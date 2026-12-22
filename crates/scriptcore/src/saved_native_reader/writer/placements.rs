@@ -12,6 +12,8 @@ use std::{
 };
 
 mod components;
+#[cfg(test)]
+pub(crate) mod replay;
 
 const OBJN: u32 = 0x4d1a_5589;
 const KEYS: u32 = 0x05ed_1226;

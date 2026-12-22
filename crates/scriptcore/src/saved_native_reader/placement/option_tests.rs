@@ -1902,6 +1902,12 @@ fn installed(catalog: Tgi) -> u64 {
 
 /// Mounts the save in `OPENHOOD_BOOT_SAVE` with its routing grid.
 pub(super) fn with_p01(run: impl FnOnce(&Arc<Package>)) {
+    let path = std::env::var_os("OPENHOOD_BOOT_SAVE").expect("missing save slot");
+    with_save(std::path::Path::new(&path), run);
+}
+
+/// Loads the world of a save slot, without its managed objects.
+pub(super) fn with_save(path: &std::path::Path, run: impl FnOnce(&Arc<Package>)) {
     extern "system" fn no_xml(_: *const u8, _: usize) -> *mut std::ffi::c_void {
         std::ptr::null_mut()
     }
@@ -1909,8 +1915,7 @@ pub(super) fn with_p01(run: impl FnOnce(&Arc<Package>)) {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     crate::resources::oh_xml_enable(Some(no_xml));
-    let path = std::env::var_os("OPENHOOD_BOOT_SAVE").expect("missing save slot");
-    let slot = crate::save_slot::IndexedSaveSlot::open(std::path::Path::new(&path)).unwrap();
+    let slot = crate::save_slot::IndexedSaveSlot::open(path).unwrap();
     let bytes = slot.active_world_objects().unwrap();
     let graph = oh_formats::save_objects::parse(&bytes).unwrap();
     let saved = crate::saved_world_objects::parse(slot.active_world(), &graph).unwrap();
