@@ -3866,6 +3866,16 @@ pub(crate) fn object_hidden_flags(guid: u64) -> u32 {
     u32::from(hidden) | (u32::from(unregistered) << 1)
 }
 
+/// Objects created since the mount, published or not.
+#[cfg(all(native_stubs, test))]
+pub(crate) fn created_count() -> usize {
+    let readers = READERS.lock().unwrap();
+    readers
+        .active
+        .as_ref()
+        .map_or(0, |reader| reader.dynamic.len())
+}
+
 pub(crate) fn object_is_valid(guid: u64) -> i8 {
     i8::from(with_object(guid, |_| ()).is_some())
 }

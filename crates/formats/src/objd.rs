@@ -861,6 +861,21 @@ pub fn parse_objk_slot_key(data: &[u8]) -> Result<Option<Option<Tgi>>, Error> {
     Ok(slot_key)
 }
 
+/// Reads the outfit an OBJK names for its Sim component.
+pub fn parse_objk_sim_outfit_key(data: &[u8]) -> Result<Option<Tgi>, Error> {
+    let mut outfit = None;
+    read_objk(data, |name, property, keys| {
+        if name.eq_ignore_ascii_case(b"simOutfitKey") {
+            let ObjkProperty::Reference(index) = property else {
+                return Err(Error::Invalid("OBJK Sim outfit key type"));
+            };
+            outfit = lookup(keys, index)?;
+        }
+        Ok(())
+    })?;
+    Ok(outfit)
+}
+
 /// Reads the catalog ScriptProxy class name from version 7 OBJK properties.
 pub fn parse_objk_script_class(data: &[u8]) -> Result<Option<&str>, Error> {
     let mut class = None;

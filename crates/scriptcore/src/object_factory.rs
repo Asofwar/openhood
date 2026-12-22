@@ -412,8 +412,10 @@ fn create_from_objk(
         .map_err(anyhow::Error::from)
         .map_err(at("objk"))?;
     // Only the OBJK list gives an object a Script component. A script class
-    // in the creation data is a property, which other components ignore. An
-    // import restores the component from its own stream.
+    // in the creation data is a property, which other components ignore.
+    // OpenHood also gives an imported object the script named in its stream
+    // or, without one, in the catalog. What the original does there is not
+    // established.
     let has_script = objd::objk_has_component(object_key, SCRIPT_COMPONENT)
         .map_err(|e| at("components")(e.into()))?;
     let script = overrides
@@ -456,7 +458,13 @@ fn create_from_objk(
     {
         Some(reader::CreatedSim {
             rig: overrides.rig,
-            outfit: overrides.outfit,
+            // Both come from one property list, the creation data first.
+            // An import has the outfit of its own stream.
+            outfit: match overrides.outfit {
+                None if reserved.is_none() => objd::parse_objk_sim_outfit_key(object_key)
+                    .map_err(|e| at("components")(e.into()))?,
+                outfit => outfit,
+            },
             animation: objd::objk_has_component(object_key, 0xEE17_C6AD)
                 .map_err(|e| at("components")(e.into()))?,
             steering: model.steering,
@@ -964,6 +972,34 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// The simulator tables hold script objects only, so an object without a
+    /// Script component is absent from them and from the queries over them.
+    #[test]
+    fn an_object_without_a_script_stays_out_of_the_simulator_tables() -> Result<()> {
+        let _lock = reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let world = mount()?;
+        let handle = world.handle();
+        assert!(reader::begin_initialization(handle));
+        assert!(reader::begin_pending_adds(handle));
+        assert!(reader::set_publication_order(handle, &[]));
+        let data = objk(&[TRANSFORM_COMPONENT, 0x2954_E734], &[]);
+        let prop = create_entry(&data, &[])?.context("no object")?;
+        assert_eq!(
+            crate::simulator_table::with(handle, |tables| tables.contains(prop)),
+            Some(false)
+        );
+        // The query would refuse an object it expects but cannot place.
+        let any = std::ptr::NonNull::dangling().as_ptr();
+        assert!(reader::query_all(any).is_null());
+        assert_eq!(reader::count_all(any), 0);
+        destroy(prop);
+        assert_eq!(reader::object_is_valid(prop), 0);
+        assert!(world.unsupported_calls()?.is_empty());
+        Ok(())
+    }
+
     /// The original destroys an object whose Script component got no script.
     #[test]
     fn a_script_component_without_a_class_makes_no_object() -> Result<()> {
@@ -979,6 +1015,29 @@ pub(crate) mod tests {
         }
         assert!(world.unsupported_calls()?.is_empty());
         Ok(())
+    }
+
+    /// Whether a level of detail of the model has triangles.
+    fn has_triangles(visual: Tgi) -> Result<bool> {
+        let model = if visual.type_id == types::MODL {
+            visual
+        } else {
+            let proxy = catalog_resource(visual)?.context("missing VPXY")?;
+            let links = objd::parse_vpxy(&proxy)?;
+            *links
+                .iter()
+                .find(|link| link.type_id == types::MODL)
+                .context("VPXY without MODL")?
+        };
+        let bytes = catalog_resource(model)?.context("missing MODL")?;
+        let graph = oh_formats::rcol::parse(&bytes)?;
+        for lod in graph.lods()? {
+            let mesh = graph.decode_lod(&lod, |key| catalog_resource(key).ok().flatten())?;
+            if !mesh.indices.is_empty() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// A bunk bed makes its two footprint helpers from its own catalog entry
@@ -1045,8 +1104,21 @@ pub(crate) mod tests {
         let _lock = reader::TEST_WORLD
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _models = crate::sim_models::SERIAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        extern "system" fn no_parser(_: *const u8, _: usize) -> *mut std::ffi::c_void {
+            std::ptr::null_mut()
+        }
+        // The rig of a Sim template comes from the installed species table.
+        // Another test in this process may have mounted it.
+        crate::resources::oh_xml_enable(Some(no_parser));
         let world = mount()?;
+        let _jobs = crate::sim_models::begin(world.handle(), []);
+        let sim_count = || crate::sim_models::snapshot(world.handle(), |guid, _| Some(guid)).len();
         let (mut made, mut sims, mut missing) = (0, 0, 0);
+        let (mut drawn, mut bare, mut unread) = (0, Vec::new(), Vec::new());
+        let (mut refused, mut without_rig) = (Vec::new(), 0);
         for entry in player_vfs()?.iter_type(types::OBJD) {
             let key = entry.tgi();
             let Some(data) = catalog_resource(key)? else {
@@ -1064,9 +1136,43 @@ pub(crate) mod tests {
             }
             assert_eq!(objd::parse_objk_script_class(&objk)?, None, "{key}");
             if objd::objk_has_component(&objk, 0x2270_6EFA)? {
-                // The scripts create a Sim only from an entry with a class.
+                // A Sim template names its outfit and takes the rig from it.
+                let named = objd::parse_objk_sim_outfit_key(&objk)?.context("no outfit key")?;
+                // An outfit may be stored under the paired group.
+                let found = crate::resources::find_outfit(named)?;
+                let guid = match create_object(key, &[]) {
+                    Ok(guid) => guid.with_context(|| format!("no Sim for {key}"))?,
+                    Err(failure) => {
+                        // Without the outfit nothing names a rig.
+                        assert_eq!((failure.stage, found), ("sim", None), "{key}");
+                        assert_eq!((sim_count(), reader::created_count()), (0, 0));
+                        refused.push(key);
+                        continue;
+                    }
+                };
+                assert!(!reader::can_get_proxy(guid, true));
+                let outfit = reader::component_queries::outfit(guid);
+                assert_eq!(
+                    crate::resources::managed_key(outfit),
+                    found.unwrap_or(named),
+                    "{key}"
+                );
+                assert_eq!(sim_count(), 1);
+                destroy(guid);
+                assert_eq!(reader::object_is_valid(guid), 0);
+                assert_eq!((sim_count(), reader::created_count()), (0, 0));
                 sims += 1;
                 continue;
+            }
+            match objd::parse_objk(&objk)?.map(has_triangles) {
+                Some(Ok(true)) => drawn += 1,
+                Some(Ok(false)) | None => bare.push(key),
+                Some(Err(error)) => unread.push(format!("{key}: {error:#}")),
+            }
+            if objd::objk_has_component(&objk, 0xEE17_C6AD)?
+                && catalog_visual_resource(objd::parse_objk(&objk)?, types::RIG)?.is_none()
+            {
+                without_rig += 1;
             }
             let guid = create_object(key, &[])
                 .map_err(|failure| failure.error.context(failure.stage))?
@@ -1094,6 +1200,11 @@ pub(crate) mod tests {
             made += 1;
         }
         eprintln!("scriptless entries: made={made} sims={sims} missing_objk={missing}");
+        eprintln!(
+            "Sims without an installed outfit: {refused:?}\n\
+             models: drawn={drawn} without_triangles={bare:?} unread={unread:?} \
+             animated_without_rig={without_rig}"
+        );
         assert!(made > 0);
         assert_eq!(world.unsupported_calls()?, Default::default());
         Ok(())

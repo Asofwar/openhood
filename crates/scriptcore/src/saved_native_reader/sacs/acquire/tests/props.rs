@@ -257,6 +257,38 @@ fn an_object_bound_to_a_prop_role_becomes_the_drivers_prop() -> Result<()> {
     Ok(())
 }
 
+/// `SetPropActor` of an object the script side has no proxy for.
+#[test]
+fn a_scriptless_catalog_object_takes_a_prop_role() -> Result<()> {
+    use crate::object_factory::tests::{create_entry, objk_naming};
+    use anyhow::Context;
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let world = mount()?;
+    let _resources = resources()?;
+    let handle = fixture();
+    sacs::enter_sacs_state(handle, 22, 1);
+    assert_eq!(sacs::update_sacs(), 1);
+    let first = only_prop();
+    let model = Tgi {
+        type_id: types::MODL,
+        group: 8,
+        instance: 17,
+    };
+    let data = objk_naming(&[0x54CB_7EBB, 0x2954_E734], "modelKey", model);
+    let prop = create_entry(&data, &[])?.context("no prop")?;
+    assert!(!reader::can_get_proxy(prop, true));
+    reader::set_driver_actor(handle, 23, prop);
+    assert_eq!(reader::object_is_valid(first), 0);
+    assert_eq!(reader::object_is_valid(prop), 1);
+    release_object(handle, u32::from(DRIVER_TAG));
+    end_clips();
+    assert_eq!(reader::object_is_valid(prop), 0);
+    assert!(world.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
 #[test]
 fn set_actor_leaves_the_role_to_an_animated_object_without_a_rig() -> Result<()> {
     let _guard = TEST_WORLD
