@@ -6,9 +6,11 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use oh_formats::lot_routing::PortalEndpoint;
 
+#[cfg(native_stubs)]
+use super::planner::connectivity::refresh_area;
 use super::{
     planner::{
-        connectivity::{refresh_area, LotConnectivity},
+        connectivity::LotConnectivity,
         portal_cost::{PortalObject, PortalVariant},
         portal_search::NodePoint,
         tunnels::{footprint_id, LOCK, TUNNEL},
