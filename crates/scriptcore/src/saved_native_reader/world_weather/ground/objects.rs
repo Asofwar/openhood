@@ -3,7 +3,10 @@
 //! See `docs/scriptcore/WeatherControl.md`, section «Снег у предметов и дверей».
 
 use super::super::super::{
-    footprints::ObjectFootprint, placement::areas::sectors, rooms::changes::Placement, Reader,
+    footprints::{on_carrier, ObjectFootprint},
+    placement::areas::sectors,
+    rooms::changes::Placement,
+    Reader,
 };
 use crate::{
     footprints::{self, FootprintState},
@@ -62,111 +65,136 @@ impl Shelter {
     }
 }
 
-/// Catalog answers, read once per product.
-pub(in super::super) type Catalog = HashMap<Tgi, Option<Shelter>>;
+/// What the objects are asked for on every visit, each read once.
+#[derive(Default)]
+pub(in super::super) struct Shelters {
+    products: HashMap<Tgi, Option<Shelter>>,
+    footprints: Unloaded,
+}
+
+type Keys = [Option<Tgi>; 2];
+
+/// Areas of footprints that the world itself has not read yet, with their
+/// resource keys; `None` when they cannot be read.
+#[derive(Default)]
+struct Unloaded(HashMap<u64, (Keys, Option<FootprintState>)>);
+
+impl Unloaded {
+    fn read(
+        &mut self,
+        guid: u64,
+        keys: Keys,
+        load: impl FnOnce() -> anyhow::Result<Option<FootprintState>>,
+    ) -> Option<&FootprintState> {
+        if self.0.get(&guid).map_or(true, |(known, _)| *known != keys) {
+            self.0.insert(guid, (keys, load().ok().flatten()));
+        }
+        self.0[&guid].1.as_ref()
+    }
+}
 
 /// Everything the mask reads of one object. Equal lists give equal masks.
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct Blocker {
-    catalog: Tgi,
-    placed: Placement,
-    /// Live area flags; `None` before the areas are read.
-    states: Option<[Vec<u32>; 2]>,
+pub(super) enum Blocker {
+    /// Directed wall segments of a door, between tile corners of the lot.
+    Door(Vec<[[f32; 2]; 2]>),
+    /// World outlines of the areas on the ground.
+    Areas {
+        outlines: Vec<Vec<[f32; 2]>>,
+        diagonal: bool,
+    },
+    /// An object whose areas cannot be read.
+    Unread,
 }
 
 /// The objects of the ground floor that keep snow away.
-pub(super) fn find(reader: &Reader, catalog: &mut Catalog, owners: &[u64]) -> Vec<Blocker> {
-    let blocker = |&guid: &u64| {
-        let object = reader.world.get(reader.world.handle_for_guid(guid)?)?;
-        let key = object.catalog.filter(|key| key.type_id == types::OBJD)?;
-        catalog
-            .entry(key)
-            .or_insert_with(|| {
-                let bytes = crate::object_factory::saved_or_catalog(key).ok()??;
-                Shelter::of(objd::catalog_entry(&bytes).ok()?)
-            })
-            .as_ref()?;
-        let placed = Placement::read(reader, guid).filter(|placed| placed.level == 0)?;
-        let states = match reader.footprints.get(&guid) {
-            Some(ObjectFootprint::Loaded(state)) => Some(state.area_states()),
-            _ => None,
-        };
-        Some(Blocker {
-            catalog: key,
-            placed,
-            states,
-        })
-    };
+pub(super) fn find(reader: &Reader, shelters: &mut Shelters, owners: &[u64]) -> Vec<Blocker> {
+    let blocker = |&guid: &u64| blocker(reader, shelters, guid);
     owners.iter().filter_map(blocker).collect()
+}
+
+fn blocker(reader: &Reader, shelters: &mut Shelters, guid: u64) -> Option<Blocker> {
+    let object = reader.world.get(reader.world.handle_for_guid(guid)?)?;
+    let key = object.catalog.filter(|key| key.type_id == types::OBJD)?;
+    let shelter = shelters
+        .products
+        .entry(key)
+        .or_insert_with(|| {
+            let bytes = crate::object_factory::saved_or_catalog(key).ok()??;
+            Shelter::of(objd::catalog_entry(&bytes).ok()?)
+        })
+        .as_ref()?;
+    let footprint = reader.footprints.get(&guid);
+    let registered = match footprint {
+        Some(ObjectFootprint::Saved(saved)) => saved.registered,
+        Some(ObjectFootprint::Created(_, registered)) => *registered,
+        Some(ObjectFootprint::Loaded(state)) => state.registered,
+        Some(ObjectFootprint::Unavailable) => true,
+        None => object.spatial.footprint,
+    };
+    // What a Sim carries moves with every frame, and so would the mask.
+    if !registered || on_carrier(reader, guid) {
+        return None;
+    }
+    let placed = Placement::read(reader, guid).filter(|placed| placed.level == 0)?;
+    let flags = match shelter {
+        Shelter::Openings(cutouts) => return Some(Blocker::Door(segments(placed, cutouts))),
+        Shelter::Areas(flags) => *flags,
+    };
+    let unloaded = &mut shelters.footprints;
+    let state = match footprint {
+        Some(ObjectFootprint::Loaded(state)) => Some(state),
+        Some(ObjectFootprint::Saved(saved)) => {
+            unloaded.read(guid, saved.resources, || footprints::load(saved.clone()))
+        }
+        Some(ObjectFootprint::Created(keys, _)) => {
+            unloaded.read(guid, *keys, || footprints::load_created(*keys))
+        }
+        Some(ObjectFootprint::Unavailable) | None => None,
+    };
+    let (Some(state), Some(pose)) = (state, reader.world.world_pose(guid)) else {
+        return Some(Blocker::Unread);
+    };
+    let outline = |points: &[[f32; 2]]| {
+        let world = points.iter().map(|&[x, z]| {
+            let [x, _, z] = pose.transform_point([x, 0., z]);
+            [x, z]
+        });
+        world.collect()
+    };
+    let areas = state.placement_outlines(0, flags);
+    Some(Blocker::Areas {
+        outlines: areas.map(|(points, ..)| outline(points)).collect(),
+        diagonal: placed.octant() & 1 != 0,
+    })
+}
+
+/// The wall segments of a door, turned with it and rounded to tile corners.
+fn segments(placed: Placement, cutouts: &[DirectedWallCutout]) -> Vec<[[f32; 2]; 2]> {
+    let turned = cutouts.iter().enumerate().map(|(index, cut)| {
+        rotate_door_segment([cut.start, cut.end], placed.octant(), (index / 2) as u32)
+            .map(|p| [0, 1].map(|axis: usize| (p[axis] + placed.xz[axis]).round_ties_even()))
+    });
+    turned.collect()
 }
 
 /// The covered quarters of each tile, row by row, and the number of objects
 /// whose areas cannot be read.
-pub(super) fn covered(
-    reader: &Reader,
-    catalog: &Catalog,
-    view: &LotView,
-    blockers: &[Blocker],
-) -> (Vec<u8>, usize) {
+pub(super) fn covered(view: &LotView, blockers: &[Blocker]) -> (Vec<u8>, usize) {
     let mut mask = Mask::default();
     let mut unread = 0;
-    for Blocker {
-        catalog: key,
-        placed,
-        ..
-    } in blockers
-    {
-        match catalog.get(key) {
-            Some(Some(Shelter::Openings(cutouts))) => mask.openings(*placed, cutouts),
-            Some(Some(Shelter::Areas(flags))) => {
-                if areas(reader, view, *placed, *flags, &mut mask).is_none() {
-                    unread += 1;
-                }
+    for blocker in blockers {
+        let read = match blocker {
+            Blocker::Door(segments) => {
+                mask.openings(segments);
+                Some(())
             }
-            _ => {}
-        }
+            Blocker::Areas { outlines, diagonal } => mask.areas(view, outlines, *diagonal),
+            Blocker::Unread => None,
+        };
+        unread += usize::from(read.is_none());
     }
     (mask.0, unread)
-}
-
-/// Covers what the object's areas on its own floor touch: whole tiles, or
-/// only the touched quarters when it stands diagonally.
-fn areas(
-    reader: &Reader,
-    view: &LotView,
-    placed: Placement,
-    flags: u32,
-    mask: &mut Mask,
-) -> Option<()> {
-    let read;
-    let state: &FootprintState = match reader.footprints.get(&placed.owner) {
-        None => return Some(()),
-        Some(ObjectFootprint::Loaded(state)) => state,
-        Some(ObjectFootprint::Saved(saved)) => {
-            read = footprints::load(saved.clone()).ok()??;
-            &read
-        }
-        Some(ObjectFootprint::Created(keys, _)) => {
-            read = footprints::load_created(*keys).ok()??;
-            &read
-        }
-        Some(ObjectFootprint::Unavailable) => return None,
-    };
-    let pose = reader.world.world_pose(placed.owner)?;
-    let diagonal = placed.octant() & 1 != 0;
-    for (points, ..) in state.placement_outlines(0, flags) {
-        let outline: Vec<_> = points
-            .iter()
-            .map(|&[x, z]| {
-                let local = view.local(pose.transform_point([x, 0., z]));
-                [local.x, local.z]
-            })
-            .collect();
-        for (tile, side) in sectors(view, 0, &outline)? {
-            mask.cover(tile, if diagonal { 1 << side } else { WHOLE });
-        }
-    }
-    Some(())
 }
 
 /// Covered quarters of every tile a lot can have.
@@ -185,14 +213,26 @@ impl Mask {
         }
     }
 
+    /// Covers what the outlines touch: whole tiles, or only the touched
+    /// quarters when the object stands diagonally.
+    fn areas(&mut self, view: &LotView, outlines: &[Vec<[f32; 2]>], diagonal: bool) -> Option<()> {
+        for outline in outlines {
+            let local = |&[x, z]: &[f32; 2]| {
+                let local = view.local([x, 0., z]);
+                [local.x, local.z]
+            };
+            let outline: Vec<_> = outline.iter().map(local).collect();
+            for (tile, side) in sectors(view, 0, &outline)? {
+                self.cover(tile, if diagonal { 1 << side } else { WHOLE });
+            }
+        }
+        Some(())
+    }
+
     /// A wall segment covers the square that stands on it, on the side that
     /// its direction gives. Doors list each segment in both directions.
-    fn openings(&mut self, placed: Placement, cutouts: &[DirectedWallCutout]) {
-        for (index, cut) in cutouts.iter().enumerate() {
-            let [a, b] =
-                rotate_door_segment([cut.start, cut.end], placed.octant(), (index / 2) as u32).map(
-                    |p| [0, 1].map(|axis: usize| (p[axis] + placed.xz[axis]).round_ties_even()),
-                );
+    fn openings(&mut self, segments: &[[[f32; 2]; 2]]) {
+        for &[a, b] in segments {
             let along = [b[0] - a[0], b[1] - a[1]];
             let across = [-along[1], along[0]];
             let length = along[0] * along[0] + along[1] * along[1];

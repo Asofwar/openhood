@@ -24,7 +24,7 @@ pub(super) struct State {
     profiles: lighting::Profiles,
     strobe_default: f32,
     catalog_snow: HashMap<oh_dbpf::Tgi, bool>,
-    snow_shelters: ground::objects::Catalog,
+    snow_shelters: ground::objects::Shelters,
 }
 
 impl State {

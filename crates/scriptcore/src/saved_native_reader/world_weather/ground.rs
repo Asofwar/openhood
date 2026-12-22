@@ -21,6 +21,8 @@ pub(super) struct Cache {
     objects: Vec<objects::Blocker>,
     /// Quarters of each tile under `objects`; empty without any.
     covered: Vec<u8>,
+    #[cfg(test)]
+    rebuilds: usize,
 }
 
 impl Cache {
@@ -120,8 +122,9 @@ pub(super) fn cover(
 /// Brings the quarters under objects up to date. Every visit compares the
 /// list of these objects; only a change in it reads the lot again.
 fn shade(reader: &mut Reader, package: &Package, id: u64, owners: &[u64]) -> Result<()> {
-    let mut catalog = std::mem::take(&mut reader.presentation.snow_shelters);
-    let found = objects::find(reader, &mut catalog, owners);
+    let mut shelters = std::mem::take(&mut reader.presentation.snow_shelters);
+    let found = objects::find(reader, &mut shelters, owners);
+    reader.presentation.snow_shelters = shelters;
     let mut unread = 0;
     if reader
         .lot_state
@@ -135,12 +138,15 @@ fn shade(reader: &mut Reader, package: &Package, id: u64, owners: &[u64]) -> Res
         let mut covered = Vec::new();
         if !found.is_empty() {
             let view = LotView::read(package, id).context("missing ground cover lot")?;
-            (covered, unread) = objects::covered(reader, &catalog, &view, &found);
+            (covered, unread) = objects::covered(&view, &found);
         }
         let cache = &mut reader.lot_state.entry(id).or_default().weather.ground;
         (cache.objects, cache.covered) = (found, covered);
+        #[cfg(test)]
+        {
+            cache.rebuilds += 1;
+        }
     }
-    reader.presentation.snow_shelters = catalog;
     if unread > 0 {
         record_unimplemented_in(reader, "ground snow under an unreadable footprint");
     }
