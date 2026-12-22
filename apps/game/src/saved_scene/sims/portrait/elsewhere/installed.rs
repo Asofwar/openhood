@@ -2,6 +2,7 @@
 use std::{collections::HashSet, path::PathBuf, time::Duration};
 
 use oh_assets::{character_assembly, game_character, AssetServer};
+use oh_scriptcore::sim_frame::SimModelV2;
 use oh_vfs::GameInstall;
 
 use super::*;
@@ -51,7 +52,15 @@ fn a_portrait_is_taken_without_a_lot_and_on_a_lot_that_is_not_shown() -> Result<
         character.rig_key(),
         vfs,
         |model| -> Result<()> {
+            let without_rig = SimModelV2 {
+                rig: Default::default(),
+                outfit: model.outfit,
+                outfit_bytes: [].as_slice().into(),
+                meshes: [].as_slice().into(),
+                deltas: [].as_slice().into(),
+            };
             let broken = Cell::new(false);
+            let lost = Cell::new(false);
             // One frame in which the HUD asks for `sims` and lots hold `open`.
             let frame = |portraits: &mut Elsewhere, sims: &[(u32, u64)], open: &HashSet<u32>| {
                 let mut sent = Vec::new();
@@ -62,8 +71,12 @@ fn a_portrait_is_taken_without_a_lot_and_on_a_lot_that_is_not_shown() -> Result<
                             if needed {
                                 sent.push(handle);
                             }
-                            let bad = needed && broken.get() && handle == FIRST.0;
-                            let origin = [if bad { f32::NAN } else { 0. }; 3];
+                            let origin = [if lost.get() { f32::NAN } else { 0. }; 3];
+                            let model = if broken.get() && handle == FIRST.0 {
+                                &without_rig
+                            } else {
+                                model
+                            };
                             let actor = SimActorV2 {
                                 guid,
                                 level: 0,
@@ -87,6 +100,11 @@ fn a_portrait_is_taken_without_a_lot_and_on_a_lot_that_is_not_shown() -> Result<
                 Ok::<_, anyhow::Error>((sent, models))
             };
             let none = HashSet::new();
+            // An error of the frame says nothing about the model.
+            lost.set(true);
+            assert!(frame(&mut portraits, &[FIRST], &none).is_err());
+            lost.set(false);
+            assert!(portraits.failed.is_empty());
             // A model that cannot be loaded does not hold up the next one.
             broken.set(true);
             assert!(frame(&mut portraits, &[FIRST, SECOND], &none).is_err());

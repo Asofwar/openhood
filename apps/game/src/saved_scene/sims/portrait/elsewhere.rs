@@ -33,7 +33,9 @@ impl Elsewhere {
     ) -> Result<()> {
         let asked = Cell::new(None);
         let loaded = self.load_one(visit, open, &asked, vfs, gpu, preview);
-        if let Some((handle, guid)) = asked.get().filter(|_| loaded.is_err()) {
+        // Only the Sim asked for brings a model. Any other error may pass.
+        let bad = loaded.as_ref().is_err_and(|error| error.is::<BadModel>());
+        if let Some((handle, guid)) = asked.get().filter(|_| bad) {
             self.failed.insert(handle, guid);
             return loaded.with_context(|| format!("load the model of Sim {guid:016X}"));
         }
@@ -88,7 +90,9 @@ impl Elsewhere {
         for (handle, input) in inputs {
             if let Some(model) = input.model {
                 let pipelines = Pipelines::get(&mut self.pipelines, gpu.0)?;
-                let built = pipelines.upload(input.guid, model, vfs, gpu, preview)?;
+                let built = pipelines
+                    .upload(input.guid, model, vfs, gpu, preview)
+                    .context(BadModel)?;
                 self.actors.insert(handle, built);
             }
         }

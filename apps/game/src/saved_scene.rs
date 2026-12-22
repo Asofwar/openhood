@@ -1849,14 +1849,14 @@ impl SavedSceneRenderer {
                 Some((sources, _)) => sources.live_view()?.filter(|view| view.lot == lot_id),
                 None => None,
             };
-            viewport.away = viewport
-                .selected_actor()
-                .filter(|_| focus.is_none())
-                .zip(live)
-                .and_then(|(guid, (sources, _))| {
-                    let mut place = [0.; 3];
-                    ((sources.object_position)(guid, Some(&mut place)) == 1).then_some(place)
-                });
+            viewport.sim_place =
+                viewport
+                    .selected_actor()
+                    .zip(live)
+                    .and_then(|(guid, (sources, _))| {
+                        let mut place = [0.; 3];
+                        ((sources.object_position)(guid, Some(&mut place)) == 1).then_some(place)
+                    });
             viewport.prepare(lot, frame, focus, live_view, true)?
         } else {
             let camera = match frame {
