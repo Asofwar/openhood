@@ -525,6 +525,135 @@ fn stopping_an_object_stops_the_clip_on_a_replaced_actor() -> Result<()> {
 }
 
 #[test]
+fn a_plain_reset_leaves_the_clip_on_a_replaced_actor_to_the_component() -> Result<()> {
+    const RESET: u32 = 0x6629_5bc8;
+    world!(world);
+    let handle = acquire_on_host();
+    move_source(handle);
+    sacs::enter_sacs_state(handle, SOURCE, 2);
+    sacs::update_sacs();
+    with_driver(handle, |driver| driver.set_actor(SOURCE, HOST));
+    assert_eq!(sacs::request_state(handle, 0, RESET, 0, 0, 0, 0), 0);
+    assert_eq!(clip_on(HOST + 1), clip(2).instance);
+    // The driver still knows the clip when its component drops it.
+    assert_eq!(reader::stop_all_animation(HOST), 0);
+    assert_eq!(clip_on(HOST + 1), 0);
+    assert!(world.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn stopping_an_object_stops_the_clip_on_an_actor_taken_out_of_its_role() -> Result<()> {
+    world!(world);
+    let handle = acquire_on_host();
+    move_source(handle);
+    sacs::enter_sacs_state(handle, SOURCE, 2);
+    sacs::update_sacs();
+    with_driver(handle, |driver| driver.set_actor(SOURCE, 0));
+    assert_eq!(clip_on(HOST + 1), clip(2).instance);
+    assert_eq!(reader::stop_all_animation(HOST), 0);
+    assert_eq!(clip_on(HOST + 1), 0);
+    assert!(world.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+/// A driver with the second object as its actor. Its loop waits behind a
+/// protected clip and may leave for a state that plays nothing.
+fn acquire_patient() -> u32 {
+    close(acquire_on_host());
+    let handle = acquire_driver_with(HOST, key(3), -2, |_| {
+        let mut graph = graph_with_exit();
+        let states = &mut Arc::get_mut(&mut graph).unwrap().transitions;
+        let looping = states.get_mut(&2).unwrap();
+        looping.successors.push(IDLE);
+        for node in looping.nodes.values_mut() {
+            if let Action::Animate { flags, .. } = node {
+                *flags = 1;
+            }
+        }
+        Ok(Some(graph))
+    });
+    move_source(handle);
+    handle
+}
+
+/// Another owner's clip on the second object, behind a protected one.
+fn play_foreign(handle: u32) {
+    use crate::saved_sacs::TrackChange;
+    let priority = with_driver(handle, |driver| driver.default_priority()).unwrap();
+    active(|reader| {
+        let change = TrackChange::Play {
+            object: HOST + 1,
+            priority,
+            clip: clip(3),
+            speed: 1.,
+            flags: 1,
+            ticket: Arc::default(),
+        };
+        let other = reader.components.get_mut(&(HOST + 1)).unwrap();
+        assert!(other.apply_sacs(change).is_ok());
+    });
+}
+
+fn protect_track(handle: u32) {
+    let priority = with_driver(handle, |driver| driver.default_priority()).unwrap();
+    component_queries::playback::set_interruptible(HOST + 1, priority, false);
+}
+
+#[test]
+fn stopping_an_object_spares_a_foreign_clip_queued_behind_its_own() -> Result<()> {
+    world!(world);
+    let handle = acquire_patient();
+    sacs::enter_sacs_state(handle, SOURCE, 2);
+    sacs::update_sacs();
+    protect_track(handle);
+    play_foreign(handle);
+    assert_eq!(clip_on(HOST + 1), clip(2).instance);
+    with_driver(handle, |driver| driver.set_actor(SOURCE, HOST));
+    assert_eq!(reader::stop_all_animation(HOST), 0);
+    assert_eq!(clip_on(HOST + 1), clip(3).instance);
+    assert!(world.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn stopping_an_object_spares_a_foreign_clip_that_plays_before_its_own() -> Result<()> {
+    world!(world);
+    let handle = acquire_patient();
+    play_foreign(handle);
+    protect_track(handle);
+    sacs::enter_sacs_state(handle, SOURCE, 2);
+    sacs::update_sacs();
+    assert_eq!(clip_on(HOST + 1), clip(3).instance);
+    with_driver(handle, |driver| driver.set_actor(SOURCE, HOST));
+    assert_eq!(reader::stop_all_animation(HOST), 0);
+    assert_eq!(clip_on(HOST + 1), clip(3).instance);
+    // The driver's own clip has left the queue: only the last pose remains.
+    next_frame();
+    next_frame();
+    assert_eq!(clip_on(HOST + 1), clip(3).instance);
+    assert!(world.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn an_interrupting_request_spares_a_foreign_clip_queued_behind_its_own() -> Result<()> {
+    const INTERRUPT: u32 = 2;
+    world!(world);
+    let handle = acquire_patient();
+    sacs::enter_sacs_state(handle, SOURCE, 2);
+    sacs::update_sacs();
+    protect_track(handle);
+    play_foreign(handle);
+    let flags = LEAVE | INTERRUPT;
+    assert_eq!(sacs::request_state(handle, SOURCE, IDLE, flags, 0, 0, 0), 0);
+    sacs::update_sacs();
+    assert_eq!(clip_on(HOST + 1), clip(3).instance);
+    assert!(world.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+#[test]
 fn a_reset_leaves_a_later_clip_on_a_replaced_actor_alone() -> Result<()> {
     world!(world);
     let handle = acquire_on_host();

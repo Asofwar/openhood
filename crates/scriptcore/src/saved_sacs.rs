@@ -119,6 +119,8 @@ pub(crate) struct SavedDriver {
     loop_settled: bool,
     event_queue: Option<Arc<SavedEventQueue>>,
     filters: Vec<EventFilter>,
+    /// Clips that may still play for roles that were reset or vacated.
+    left_clips: Vec<request::closing::ClipRecord>,
 }
 
 impl SavedDriver {
@@ -183,6 +185,7 @@ impl SavedDriver {
             random_history: BTreeMap::new(),
             loop_settled: false,
             event_queue: None,
+            left_clips: Vec::new(),
             filters: Vec::new(),
         })
     }
@@ -229,6 +232,7 @@ impl SavedDriver {
             random_history: BTreeMap::new(),
             loop_settled: false,
             event_queue: None,
+            left_clips: Vec::new(),
             filters: Vec::new(),
         }
     }
@@ -407,8 +411,9 @@ impl SavedDriver {
     /// first entry included, and answers every bridge it still owes. A
     /// driver that waits on one would otherwise wait for ever.
     pub(super) fn clear_walker(&mut self, name: u32, out: &mut request::Frame) {
-        let bridges = self.take_playback(name).into_bridges();
-        out.release.extend(bridges);
+        let mut playback = self.take_playback(name);
+        self.leave_clips(&mut playback);
+        out.release.extend(playback.into_bridges());
         match &mut self.source {
             DriverSource::Runtime {
                 pending,

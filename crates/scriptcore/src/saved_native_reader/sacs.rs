@@ -306,6 +306,7 @@ pub(super) fn commit(reader: &mut Reader, frame: &mut Frame, origin: &Origin) {
         let object = match change {
             TrackChange::StopAll { object }
             | TrackChange::Stop { object, .. }
+            | TrackChange::StopClip { object, .. }
             | TrackChange::Play { object, .. } => object,
         };
         frame.changed.insert(object);

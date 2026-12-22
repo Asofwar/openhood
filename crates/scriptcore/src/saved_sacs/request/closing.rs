@@ -2,6 +2,17 @@
 
 use super::*;
 
+/// The object, the priority and the ticket of a clip a driver started.
+pub(in crate::saved_sacs) type ClipRecord = ((u64, u32), std::sync::Weak<ActiveClip>);
+
+fn stop_clip(((object, priority), clip): ClipRecord) -> Option<TrackChange> {
+    Some(TrackChange::StopClip {
+        object,
+        priority,
+        ticket: clip.upgrade()?,
+    })
+}
+
 impl Playback {
     /// A target the actor still moves to, or will once its bridge or its
     /// pause ends. A target nothing leads to any more holds no driver: the
@@ -9,6 +20,13 @@ impl Playback {
     fn has_errand(&self) -> bool {
         self.destination
             .is_some_and(|r| self.dirty || self.control == 6 || r.flags & WAIT_BRIDGE != 0)
+    }
+
+    /// Forgets the clips and stops those that still play or wait to.
+    pub(super) fn take_clips(&mut self) -> impl Iterator<Item = TrackChange> {
+        std::mem::take(&mut self.tracks)
+            .into_iter()
+            .filter_map(stop_clip)
     }
 }
 
@@ -51,14 +69,21 @@ impl SavedDriver {
         }
     }
 
-    /// Stops the clips that still play on objects no role names any more.
-    /// The record of a clip keeps its object when `SetActor` replaces it.
-    pub(super) fn stop_left_behind(&self, out: &mut Frame) {
-        let tracks = self.actors.values().flat_map(|playback| &playback.tracks);
-        for (&(object, priority), clip) in tracks {
-            if clip.strong_count() != 0 && !self.bindings.values().any(|&bound| bound == object) {
-                out.changes.push(TrackChange::Stop { object, priority });
-            }
+    /// Keeps the clips of a role that forgets where it stands.
+    pub(in crate::saved_sacs) fn leave_clips(&mut self, playback: &mut Playback) {
+        let tracks = std::mem::take(&mut playback.tracks);
+        self.left_clips.extend(tracks);
+        self.left_clips.retain(|(_, clip)| clip.strong_count() != 0);
+    }
+
+    /// Stops every clip of a driver its component drops. The record of a
+    /// clip keeps its object: the role may name another one by now or none.
+    #[cfg(native_stubs)]
+    pub(crate) fn stop_clips(&mut self, out: &mut Frame) {
+        out.changes
+            .extend(self.left_clips.drain(..).filter_map(stop_clip));
+        for playback in self.actors.values_mut() {
+            out.changes.extend(playback.take_clips());
         }
     }
 
