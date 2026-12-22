@@ -1,10 +1,10 @@
 //! The cut in a wall stays with the door that the hand tool places.
 use super::*;
 use crate::saved_native_reader::{
-    add_object_to_managers, lot_state::hand, rooms::changes, tool_edit,
-    writer::placements::written_location,
+    add_object_to_managers, lot_state::hand, publish_object, rooms::changes, stage_object,
+    tool_edit, writer::placements::written_location,
 };
-use oh_world::lot_build::Opening;
+use oh_world::{lot_build::Opening, native_objects::appearance::Appearance};
 
 const DOOR: Tgi = Tgi {
     instance: 120,
@@ -56,8 +56,14 @@ fn pose([x, z]: [f32; 2]) -> NativeTransform {
 
 /// Runs with a door that the hand has just placed on tile (2, 1).
 fn with_door(run: impl FnOnce(u64)) {
+    // An object that joins the lot takes its place from this room map too.
+    let mut rooms = words(&[1, 6, 4, 1]);
+    rooms.extend([0; 6 * 4 * 4 * 2]);
     let scene = Scene {
-        replaced: vec![(DOOR, door_definition())],
+        replaced: vec![
+            (DOOR, door_definition()),
+            (lot::rooms::definition_key(LOT, 1), rooms),
+        ],
         ..Scene::default()
     };
     with_lot_scene([0., 5., 0., 0.], false, &scene, |_| {
@@ -75,7 +81,11 @@ fn with_door(run: impl FnOnce(u64)) {
 
 /// Places a new door as the hand does.
 fn put(at: [f32; 2]) -> u64 {
-    let door = model_request(DOOR).object;
+    // The lot has to be its first manager, so `model_request` will not do.
+    let look = Appearance::from_catalog(true, true);
+    let staged = stage_object(DOOR, None, None, None, true, look).unwrap();
+    assert!(publish_object(staged));
+    let door = staged.guid;
     let place = pose(at);
     assert_eq!(
         add_object_to_managers(door, LOT, place.position, [0., 0., 1.]),
