@@ -2,7 +2,10 @@
 
 use super::{
     answered,
-    areas::{idle_in_slot, sectors, surface_passes, OwnArea, OwnAreas, FREE_SIDES, GROUND},
+    areas::{
+        idle_in_slot, known_surface, sectors, side_box, surface_passes, OwnArea, OwnAreas,
+        FREE_SIDES, GROUND,
+    },
     options::{IGNORE_DISCOURAGED, IN_FRONT_OF_DOORS, IN_SEA, PLATFORM_WALLS, TEMPORARY, TUNNELS},
     refuse, Unsupported, ALLOW_OFF_LOT, ROUTABLE,
 };
@@ -156,6 +159,7 @@ impl PlacementSubject {
             .and_then(|h| reader.world.get(h))
             .ok_or(Unsupported)?;
         let mut areas = placement_areas(reader, subject)?;
+        let side_box = side_box(&areas);
         areas.extend(contour_area(reader, owner)?);
         if areas.is_empty() {
             ordinary_subject(subject, level)?;
@@ -189,6 +193,7 @@ impl PlacementSubject {
                 on_roof: on_roof(subject.location),
                 off_platforms,
                 free_sides: catalog.wall_placement & FREE_SIDES,
+                side_box,
                 scripted: scripted(reader, owner),
                 restricted_editor: modes::is_restricted() && reader.play_mode.editor(),
                 roofs: Default::default(),
@@ -614,7 +619,7 @@ fn own_area_subject(
         ));
     }
     if let Some(area) = areas.iter().find(|a| {
-        !matches!(a.surface, 0x1..=0x3 | 0x40)
+        !known_surface(a.surface)
             || a.intersection & !0x8 != 0
             || a.attributes & !7 != 0
             || a.points.is_empty()
