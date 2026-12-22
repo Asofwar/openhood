@@ -355,6 +355,8 @@ pub(crate) mod tests {
             settled: Default::default(),
             footings: Default::default(),
             removed_owners: Default::default(),
+            #[cfg(native_stubs)]
+            scripted: Default::default(),
             waiting: Default::default(),
             outlines: Default::default(),
             base_outlines: Default::default(),

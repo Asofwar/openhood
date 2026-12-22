@@ -223,11 +223,181 @@ pub(super) fn carry_shapes(reader: &mut Reader, guid: u64) {
     place_shapes(reader, guid, false);
 }
 
+/// Registers the contour that the running scripts put around a Sim where the
+/// Sim stands now, as [`place_shapes`] does for a footprint. Without a
+/// contour, or while it takes no place, the Sim is no obstacle at all.
+#[cfg(native_stubs)]
+pub(super) fn place_contour(reader: &mut Reader, guid: u64, anywhere: bool) {
+    let (lot, level) = standing_place(reader, guid);
+    let lot = lot.map(|lot| {
+        if lot == reader.global_object_group {
+            0
+        } else {
+            lot
+        }
+    });
+    let takes_place = !reader.unmanaged.contains_key(&guid)
+        && !super::footprints::is_hidden(reader, guid)
+        && !super::footprints::on_carrier(reader, guid)
+        && (lot != Some(0) || anywhere);
+    let contour = reader.world.dynamic_footprint(guid, false);
+    let contour = contour.filter(|_| takes_place).map(|contour| {
+        let pose = reader.world.world_pose(guid);
+        let points = pose.map(|pose| {
+            let (x, z) = (pose.x_axis(), pose.z_axis());
+            let [left, _, near] = pose.position;
+            let place =
+                |&[u, v]: &[f32; 2]| [left + x[0] * u + z[0] * v, near + x[2] * u + z[2] * v];
+            contour.points.iter().map(place).collect::<Vec<_>>()
+        });
+        let high = matches!(
+            contour.kind,
+            oh_world::native_objects::DynamicFootprintKind::Discourage {
+                high_impassable: true,
+                ..
+            }
+        );
+        (points, contour.level_offset, high)
+    });
+    let Some(routing) = reader.routing.as_mut() else {
+        return;
+    };
+    let placed = match (contour, lot, level) {
+        (None, ..) => routing.clear_sim_contour(guid).map(|()| None),
+        (Some((None, ..)), ..) => Err("no_pose"),
+        (Some((Some(points), _, high)), Some(0), _) => routing
+            .register_sim_contour_in_world(guid, points, high)
+            .map(|()| None),
+        (Some((Some(points), Some(offset), high)), Some(lot), Some(level)) => {
+            // The original registers a footprint without a level on level 0.
+            let level = if level == i32::MAX { 0 } else { level };
+            routing
+                .register_sim_contour(guid, (lot, level), offset, points, high)
+                .map(|on_floor| (!on_floor).then_some("missing_floor"))
+        }
+        _ => Err("no_place"),
+    };
+    if placed.is_err() {
+        // An unknown place must not leave the contour at the former one.
+        let _ = routing.clear_sim_contour(guid);
+    }
+    let products = crate::resources::installed_product_flags();
+    let note = match placed {
+        Ok(None) => (lot != Some(0)
+            && routing.has_owner(guid)
+            && over_sea(reader, guid, lot, level, products))
+        .then_some("sea_references"),
+        Ok(note) => note,
+        Err(cause) => Some(cause),
+    };
+    if let Some(cause) = note {
+        trace_contour(reader, guid, cause);
+    }
+}
+
+/// With Island Paradise the original adds references for swimmers and boats
+/// to a shape on a lot over the sea. They are not built, so such a contour
+/// has only its ordinary one.
+#[cfg(native_stubs)]
+pub(super) fn over_sea(
+    reader: &Reader,
+    guid: u64,
+    lot: Option<u64>,
+    level: Option<i32>,
+    products: u32,
+) -> bool {
+    let known = || {
+        if products & 0x4_0000 == 0 {
+            return None;
+        }
+        let routing = reader.routing.as_ref()?;
+        reader.routes.cache.fill(routing, || {
+            crate::save_resource_scope::active_package().ok().flatten()
+        });
+        let sea = f64::from(routing.sea_level?);
+        let water = reader.routes.cache.reaches_water(lot?, level?)?;
+        let [x, _, z] = reader.world.world_pose(guid)?.position;
+        Some(water && routing.terrain.height(x, z).ok()? < sea)
+    };
+    known() == Some(true)
+}
+
+/// Names what the routing tables lack of an owner's contour.
+#[cfg(native_stubs)]
+pub(super) fn trace_contour(reader: &Reader, guid: u64, cause: &str) {
+    let (lot, level) = standing_place(reader, guid);
+    let after = reader.world.world_pose(guid);
+    trace_carry_refused(guid, cause, None, after, lot, level);
+}
+
+/// Registers the private contour of an object where the object stands now.
+/// Unlike a footprint it takes its place while hidden or on a carrier. Outside
+/// every lot it does so only when asked for (`anywhere`), as for boats.
+#[cfg(native_stubs)]
+pub(super) fn place_private(reader: &mut Reader, guid: u64, anywhere: bool) {
+    /// The price of a cell for boats, and for everyone else.
+    const COSTS: [f32; 2] = [200.0, 35.0];
+    let Some(contour) = reader.world.dynamic_footprint(guid, true) else {
+        return;
+    };
+    let (lot, level) = standing_place(reader, guid);
+    let outside = matches!(lot, Some(lot) if lot == 0 || lot == reader.global_object_group);
+    if outside && !anywhere {
+        return;
+    }
+    let place = if outside {
+        Ok(None)
+    } else {
+        let level = level.map(|level| if level == i32::MAX { 0 } else { level });
+        lot.zip(level).map(Some).ok_or("no_place")
+    };
+    let points = reader.world.world_pose(guid).map(|pose| {
+        let to_world = |&[u, v]: &[f32; 2]| {
+            let [x, _, z] = pose.transform_point([u, 0.0, v]);
+            [x, z]
+        };
+        contour.points.iter().map(to_world).collect::<Vec<_>>()
+    });
+    let species = super::steering_flags(guid).map_err(|_| "no_species");
+    let Some(routing) = reader.routing.as_mut() else {
+        return;
+    };
+    let placed = place.and_then(|place| {
+        let boat = crate::route_search::candidate::is_water_path(species? & 0xcf00);
+        let points = points.ok_or("no_pose")?;
+        routing.register_private(guid, place, points, COSTS[usize::from(!boat)])
+    });
+    let cause = match placed {
+        Ok(true) => return,
+        Ok(false) => "missing_private_floor",
+        Err(cause) => {
+            routing.remove_private(guid);
+            cause
+        }
+    };
+    trace_contour(reader, guid, cause);
+}
+
 /// Registers the shapes of a shown footprint at the object's current pose.
 /// On a Sim or a vehicle the original registers none, and outside every lot
 /// only when asked for a world footprint (`anywhere`).
 #[cfg(native_stubs)]
 pub(super) fn place_shapes(reader: &mut Reader, guid: u64, anywhere: bool) {
+    // A footprint that takes no place leaves the private contour where it is.
+    if reader.world.dynamic_footprint(guid, true).is_some()
+        && !super::footprints::is_hidden(reader, guid)
+        && !super::footprints::on_carrier(reader, guid)
+    {
+        place_private(reader, guid, anywhere);
+    }
+    if reader
+        .routing
+        .as_ref()
+        .is_some_and(|routing| routing.has_scripted_contour(guid))
+    {
+        place_contour(reader, guid, anywhere);
+        return;
+    }
     if builds_shape(reader, guid) {
         place_created(reader, guid);
         return;

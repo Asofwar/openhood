@@ -273,6 +273,27 @@ impl LotGeometry {
         Ok(shape)
     }
 
+    /// The entry is of an owner that the query passes, and whose own outline
+    /// is out of date.
+    pub(in crate::route_search) fn excepts_stale(
+        &self,
+        level: &Level,
+        index: u32,
+        cache: &PortalCheckCache,
+    ) -> bool {
+        if self.updates.stale.is_empty() {
+            return false;
+        }
+        let entry = level.entries.get(index as usize);
+        let owner = entry.and_then(|entry| self.register.owner(entry.geometry_id));
+        // A proxy is registered under the complement of its owner.
+        owner.is_some_and(|owner| {
+            [owner, !owner]
+                .iter()
+                .any(|id| self.updates.stale.contains(id) && cache.excepts(*id))
+        })
+    }
+
     /// Diagnostics: the owner whose unreadable shape makes the cell at `point`
     /// unsupported.
     #[cfg(native_stubs)]
@@ -305,6 +326,11 @@ impl LotGeometry {
     #[cfg(all(test, native_stubs))]
     pub(in crate::route_search) fn mark_stale(&mut self, owner: u64) {
         Arc::make_mut(&mut self.updates).stale.insert(owner);
+    }
+
+    #[cfg(all(test, native_stubs))]
+    pub(in crate::route_search) fn arrive(&mut self, shape: &crate::saved_world_routing::Settled) {
+        self.settle([shape].into_iter());
     }
 
     /// Applies the changes to this lot's copy. A shape that cannot be

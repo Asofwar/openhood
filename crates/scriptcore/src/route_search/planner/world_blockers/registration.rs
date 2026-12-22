@@ -99,12 +99,13 @@ fn active_proxies(
 impl WorldBlockers {
     /// A direct world shape is already in world coordinates. Only geometry
     /// crossing from a lot into the world gets the extra lot-edge margin.
+    /// A `subject` other than 0 is the only follower that meets the shape.
     #[cfg(native_stubs)]
     pub(crate) fn add_exterior(
         &mut self,
         owner: u64,
-        sim: bool,
-        selector: i8,
+        (sim, selector): (bool, i8),
+        subject: u64,
         contours: Vec<Vec<Point>>,
     ) -> Result<(), Unsupported> {
         if owner == 0 {
@@ -117,9 +118,12 @@ impl WorldBlockers {
                 source: owner,
                 key: owner,
                 mask: u64::MAX,
-                subject: 0,
+                subject,
                 selector,
-                owner_kind: if sim {
+                owner_kind: if subject != 0 {
+                    // One follower meets it, so it is no object to the grid.
+                    ShapeOwner::Other
+                } else if sim {
                     ShapeOwner::Sim
                 } else {
                     ShapeOwner::Object

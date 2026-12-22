@@ -324,7 +324,7 @@ impl LotGeometry {
             let mut marked = 0u64;
             for item in level.masks.get(range.clone()).ok_or(Unsupported)? {
                 let overlap = touched & item.mask;
-                if overlap == 0 {
+                if overlap == 0 || self.excepts_stale(level, item.level_index, cache) {
                     continue;
                 }
                 let Some((entry, info)) = self.group_info(level, item.level_index, cache, false)?
