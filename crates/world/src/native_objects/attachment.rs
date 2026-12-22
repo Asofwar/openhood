@@ -12,6 +12,9 @@ use super::{
 pub struct NativeSlotFrame {
     /// The authored local affine matrix.
     pub matrix: [[f32; 4]; 3],
+    /// The matrix of the slot's row, where the Transform stands even while the
+    /// slot follows a bone on screen.
+    pub record: [[f32; 4]; 3],
     /// Nonzero when this slot follows a named animation bone.
     pub bone_hash: u32,
     /// Current model-space frame, initially available for a resting animator.
@@ -21,7 +24,8 @@ pub struct NativeSlotFrame {
 impl NativeObjects {
     /// Refresh a named attachment from its parent's current model-space pose.
     /// Leave the frame alone for an unrelated animator and clear it if the
-    /// requested pose cannot be supplied. A held pose does not change the world.
+    /// requested pose cannot be supplied. Only the shown pose follows the bone,
+    /// so no reader of the Transform has to hear of it.
     pub fn update_effect_bone(
         &mut self,
         guid: u64,
@@ -51,7 +55,6 @@ impl NativeObjects {
         let current = current.filter(finite_matrix);
         if slot.resting_bone_frame != current {
             slot.resting_bone_frame = current;
-            self.touch(guid);
         }
     }
 
@@ -95,6 +98,7 @@ impl NativeObjects {
             || parent_state.transform.is_none()
             || self.effect(guid).is_none()
             || !finite_matrix(&slot.matrix)
+            || !finite_matrix(&slot.record)
             || slot
                 .resting_bone_frame
                 .as_ref()
@@ -129,6 +133,17 @@ impl NativeObjects {
             self.reset_parent_visibility(guid);
         }
         changed
+    }
+
+    /// The pose of the attached effect's Transform.
+    pub(super) fn attached_effect_transform(
+        &self,
+        transform: NativeTransform,
+        slot: &NativeSlotFrame,
+    ) -> Option<NativeWorldPose> {
+        let parent = self.transform_pose(transform.parent?.guid)?;
+        let world = parent.transform_affine(compose(&slot.record, &affine(transform)));
+        finite_matrix(&world).then(|| NativeWorldPose::from_affine(world))
     }
 
     pub(super) fn attached_effect_pose(

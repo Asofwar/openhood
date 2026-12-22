@@ -230,7 +230,7 @@ type Catalogued = (u64, Option<Point>, Option<u64>);
 
 fn catalogued_entry(reader: &Reader, object: &NativeObjectState) -> Option<Catalogued> {
     catalog_key(reader, object.guid)?;
-    let pose = reader.world.world_pose(object.guid);
+    let pose = reader.world.transform_pose(object.guid);
     let lot = reader.ray_lot(object.guid);
     Some((object.guid, pose.map(|pose| pose.position), lot))
 }
@@ -579,7 +579,7 @@ impl RouteScene {
         }
         // The next read of its resources may succeed without a change.
         self.unsettled.insert(owner);
-        if let Some(pose) = reader.world.world_pose(owner) {
+        if let Some(pose) = reader.world.transform_pose(owner) {
             let reach = reader
                 .tree_bounds
                 .get(&owner)
@@ -665,6 +665,20 @@ impl RouteScene {
     /// The reason of the last refusal since [`Self::begin_query`].
     pub(crate) fn refusal(&self) -> Option<Refusal> {
         self.refusal.get()
+    }
+
+    /// Where the scene keeps a body it cannot shape.
+    #[cfg(test)]
+    pub(crate) fn unknown_at(&self, guid: u64) -> Option<Point> {
+        let found = self.unknown.iter().find(|&&(owner, ..)| owner == guid)?;
+        Some(found.3)
+    }
+
+    /// Where the window list keeps an object.
+    #[cfg(test)]
+    pub(crate) fn listed_at(&self, guid: u64) -> Option<Point> {
+        let listed = self.catalogued.get()?;
+        listed.iter().find(|entry| entry.0 == guid)?.1
     }
 
     /// Display levels can change without moving an object.
@@ -906,7 +920,7 @@ impl RouteScene {
             .and_then(|handle| reader.world.get(handle));
         let spatial = object.map(|object| object.spatial);
         let catalog = object.and_then(|object| object.catalog);
-        let pose = reader.world.world_pose(owner).map(|pose| pose.position);
+        let pose = reader.world.transform_pose(owner).map(|pose| pose.position);
         let (lot, level) = at;
         eprintln!(
             "SIGHT_UNKNOWN_BODY guid={owner:016X} lot={lot:016X} level={level} \
@@ -1065,7 +1079,7 @@ impl RouteScene {
             .flatten()
             .ok_or("window bounds")?;
         let location = object.location.ok_or("window location")?;
-        let pose = reader.world.world_pose(guid).ok_or("window pose")?;
+        let pose = reader.world.transform_pose(guid).ok_or("window pose")?;
         let origin = lot.world_to_local(position);
         let axis = |v: Point| {
             let end = lot.world_to_local(std::array::from_fn(|i| position[i] + v[i]));

@@ -260,7 +260,7 @@ impl WorldGrid {
                 _ => anyhow::bail!("missing saved water footprint for {:016X}", obj.guid),
             };
             for outline in state.routing_outlines(false) {
-                let pose = world.objects.world_pose(obj.guid).with_context(|| {
+                let pose = world.objects.transform_pose(obj.guid).with_context(|| {
                     format!("unresolved water obstacle pose for {:016X}", obj.guid)
                 })?;
                 let points: Vec<_> = outline

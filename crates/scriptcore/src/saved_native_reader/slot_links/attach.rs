@@ -137,18 +137,50 @@ impl Joint {
         self.waiting = false;
         self.rig = rig;
         let frame = self.frame(reader)?;
-        crate::saved_native_reader::motion::remember_shape_poses(reader, child);
-        if reader
-            .world
-            .update_slot_frame(child, self.parent, frame)
-            .context("invalid animated slot frame")?
-        {
-            reader.touch(child);
-        }
+        show_frame(reader, child, self.parent, frame).context("invalid animated slot frame")?;
         self.samples.clear();
         self.samples.extend_from_slice(samples);
         Ok(true)
     }
+}
+
+/// Shows the child at the bone's present frame. The Transform poses stay, so
+/// nothing that a query or a footprint remembers changes.
+pub(in crate::saved_native_reader) fn show_frame(
+    reader: &mut Reader,
+    child: u64,
+    parent: NativeParent,
+    frame: [[f32; 4]; 3],
+) -> Option<()> {
+    reader.world.update_slot_frame(child, parent, frame)?;
+    Some(())
+}
+
+/// The bone a saved link names, itself or through the row of its slot. A slot
+/// table that no package has gives none, an unreadable one is an error.
+fn linked_bone(reader: &Reader, link: NativeParent) -> Result<Option<u32>> {
+    if link.flags[1] != 0 {
+        return Ok(Some(link.slot_hash));
+    }
+    if !reader.animation_rigs.contains_key(&link.guid) {
+        return Ok(None);
+    }
+    let world = &reader.world;
+    let owner = world.handle_for_guid(link.guid);
+    let owner = owner.and_then(|handle| world.get(handle));
+    let Some(key) = owner.and_then(|owner| owner.slot_resource) else {
+        return Ok(None);
+    };
+    let table = crate::slots::find_slot_resource(key, |bytes| Ok(parse_slot_table(bytes)?));
+    let Some(table) = table.with_context(|| format!("unreadable slot table {key}"))? else {
+        return Ok(None);
+    };
+    let name = link.slot_hash;
+    if table.routing.iter().any(|row| row.name_hash == name) {
+        return Ok(None);
+    }
+    let row = table.attachment_slot(name)?;
+    Ok(row.map(|row| row.bone_hash).filter(|&bone| bone != 0))
 }
 
 /// The original links a loaded object to its bone in the scene as an attachment
@@ -159,10 +191,14 @@ pub(in crate::saved_native_reader) fn follow_saved_bones(reader: &mut Reader) {
         .world
         .iter()
         .filter_map(|object| Some((object.guid, object.transform?.parent?)))
-        .filter(|(child, link)| link.flags[1] != 0 && reader.world.world_pose(*child).is_some())
+        .filter(|(child, _)| reader.world.world_pose(*child).is_some())
         .collect();
     for (child, link) in links {
-        let Some(mut joint) = Joint::new(reader, link, link.slot_hash) else {
+        let bone = linked_bone(reader, link).unwrap_or_else(|error| {
+            eprintln!("Saved object {child:016X} keeps its frame: {error:#}");
+            None
+        });
+        let Some(mut joint) = bone.and_then(|bone| Joint::new(reader, link, bone)) else {
             continue;
         };
         match joint.frame(reader) {

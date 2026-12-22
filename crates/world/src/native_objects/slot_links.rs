@@ -3,8 +3,7 @@
 use std::collections::HashMap;
 
 use super::{
-    attachment::NativeSlotFrame, compose, NativeObjectState, NativeObjects, NativeParent,
-    NativeTransform,
+    attachment::NativeSlotFrame, NativeObjectState, NativeObjects, NativeParent, NativeTransform,
 };
 
 /// Result of a resolved named-slot attachment. Rejected changes leave all links intact.
@@ -299,13 +298,17 @@ impl NativeObjects {
         if children[index].1 == frame {
             return Some(false);
         }
-        let record = self.record_frames.get(&child).unwrap_or(&children[index].1);
-        let record = *record;
+        let known = self.record_frames.get(&child).copied();
+        let record = known.unwrap_or(children[index].1);
         let pose = self
             .pose_for_handle(owner)?
             .recorded_child(&frame, Some(&record), local);
         self.record_frames.insert(child, record);
-        self.replace_subtree(child, local, pose)?;
+        self.show_subtree(child, local, pose)?;
+        if known.is_none() {
+            // The first sample also gives a saved link its record.
+            self.touch_handle(child);
+        }
         self.saved_children
             .get_mut(&owner)
             .expect("validated attachment")[index]
@@ -362,14 +365,10 @@ impl NativeObjects {
         } else if let Some(slot) =
             dynamic.and_then(|object| self.world.get::<NativeSlotFrame>(object.entity))
         {
-            let frame = if slot.bone_hash == 0 {
-                slot.matrix
-            } else {
-                compose(&slot.resting_bone_frame?, &slot.matrix)
-            };
+            // The Transform stands on the row, wherever a bone shows the effect.
             self.pose_for_handle(self.handle_for_guid(parent.guid)?)?
                 .body
-                .compose_child(NativeTransform::from_slot(&frame))
+                .compose_child(NativeTransform::from_slot(&slot.record))
                 .compose_child(state.transform?)
         } else {
             self.pose_for_handle(handle)?.body

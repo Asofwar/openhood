@@ -2,8 +2,7 @@
 //! An edit to the world pose never changes that edge or its occupancy.
 
 use super::{
-    attachment::NativeSlotFrame, compose, motion::turned, Affine, NativeObjects, NativeTransform,
-    SavedPose,
+    attachment::NativeSlotFrame, motion::turned, Affine, NativeObjects, NativeTransform, SavedPose,
 };
 
 impl NativeObjects {
@@ -12,12 +11,7 @@ impl NativeObjects {
         let pose = self.pose_for_handle(parent)?;
         let entity = self.entity_for_handle(handle)?;
         if let Some(slot) = self.world.get::<NativeSlotFrame>(entity) {
-            let frame = if slot.bone_hash == 0 {
-                slot.matrix
-            } else {
-                compose(&slot.resting_bone_frame?, &slot.matrix)
-            };
-            return Some((pose, frame));
+            return Some((pose, slot.record));
         }
         let &(_, frame) = self
             .saved_children

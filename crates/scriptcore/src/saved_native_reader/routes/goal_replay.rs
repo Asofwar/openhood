@@ -21,7 +21,7 @@ pub(crate) fn placed(guid: u64) -> Option<([f32; 3], (u64, i32, i32))> {
     let position = {
         let readers = super::super::READERS.lock().ok()?;
         let world = &readers.active.as_ref()?.world;
-        world.world_pose(guid)?.position
+        world.transform_pose(guid)?.position
     };
     Some((position, super::super::object_location(guid)?))
 }

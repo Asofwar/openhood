@@ -12,6 +12,8 @@ mod clearance;
 pub(super) use clearance::tool_slots;
 #[cfg(native_stubs)]
 mod placement;
+#[cfg(all(test, native_stubs))]
+pub(super) use attach::show_frame;
 #[cfg(native_stubs)]
 pub(super) use attach::{
     advance, attach, attach_bone_in, attach_to_joint, follow_holder, follow_saved_bones,
@@ -161,23 +163,25 @@ pub(super) fn release_children(reader: &mut Reader, owner: u64) -> anyhow::Resul
 /// OpenHood leaves the object at its static place.
 #[cfg(native_stubs)]
 pub(super) fn trace_unplaced(reader: &Reader, guid: u64, via: &str) {
-    if !super::sacs::query_trace() {
-        return;
+    if super::sacs::query_trace() {
+        if let Some(line) = unplaced_line(reader, guid, via) {
+            eprintln!("{line}");
+        }
     }
+}
+
+#[cfg(native_stubs)]
+pub(super) fn unplaced_line(reader: &Reader, guid: u64, via: &str) -> Option<String> {
     let world = &reader.world;
-    let object = world.handle_for_guid(guid).and_then(|h| world.get(h));
-    let Some(local) = object.and_then(|object| object.transform) else {
-        return;
-    };
-    if let Some(link) = local.parent {
-        eprintln!(
-            "SLOTS_UNPLACED via={via} object={guid:016X} parent={:016X} slot={:08X} local={:?} static={:?}",
-            link.guid,
-            link.slot_hash,
-            local.position,
-            world.transform_pose(guid).map(|pose| pose.position)
-        );
-    }
+    let local = world.get(world.handle_for_guid(guid)?)?.transform?;
+    let link = local.parent?;
+    Some(format!(
+        "SLOTS_UNPLACED via={via} object={guid:016X} parent={:016X} slot={:08X} local={:?} static={:?}",
+        link.guid,
+        link.slot_hash,
+        local.position,
+        world.transform_pose(guid).map(|pose| pose.position)
+    ))
 }
 
 pub(super) fn detach(reader: &mut Reader, guid: u64) -> Option<bool> {

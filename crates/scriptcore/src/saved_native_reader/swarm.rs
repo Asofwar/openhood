@@ -1365,6 +1365,7 @@ mod tests {
             });
             let slot = NativeSlotFrame {
                 matrix: graph::IDENTITY,
+                record: graph::IDENTITY,
                 bone_hash: 8,
                 resting_bone_frame: None,
             };

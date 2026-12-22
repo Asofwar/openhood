@@ -8,7 +8,8 @@ pub(super) use ray::placement::PlacementBodies;
 pub(super) use ray::visibility::refused as refused_sight;
 #[cfg(test)]
 pub(super) use ray::visibility::{
-    assert_scene_follows, assert_sight_follows, fresh_sight, open_scene, open_sight, plant_shapes,
+    assert_scene_follows, assert_sight_follows, fresh_sight, kept_places, open_scene, open_sight,
+    plant_shapes,
 };
 pub(crate) use ray::visibility::{can_see_point, can_see_sky};
 #[cfg(all(test, native_stubs))]

@@ -212,6 +212,7 @@ impl RouteScene {
 
 /// Brings the sight scene up to date. `partly` tells whether only changed
 /// objects may be built, `changed` which bodies come, go or differ, by GUID.
+/// What it keeps must equal a scene built afresh, also when no change counted.
 #[cfg(test)]
 pub(in crate::saved_native_reader) fn assert_sight_follows(
     what: &str,
@@ -244,7 +245,7 @@ pub(in crate::saved_native_reader) fn assert_scene_follows(
         bodies
     };
     // A failed comparison must not poison the lock for the other tests.
-    let (refreshed, before, after) = {
+    let (refreshed, before, after, difference) = {
         let readers = READERS.lock().unwrap();
         let reader = readers.active.as_ref().unwrap();
         with_query_cache(reader, |cache| {
@@ -257,11 +258,13 @@ pub(in crate::saved_native_reader) fn assert_scene_follows(
             // The next step then has a list of windows to keep.
             scene.catalogued(reader);
             let after = bodies(&scene);
+            let difference = scene.difference(&reader.scene_for(scene.mask), reader);
             cache.sight[index] = Some(scene);
-            (refreshed, before, after)
+            (refreshed, before, after, difference)
         })
     };
     assert_eq!(refreshed, partly, "{what}");
+    assert_eq!(difference, None, "{what}");
     let known: BTreeSet<_> = before.keys().chain(after.keys()).collect();
     let differ = known
         .into_iter()
@@ -293,6 +296,17 @@ pub(in crate::saved_native_reader) fn open_scene(point: bool) {
     with_query_cache(reader, |cache| {
         cache.sight_scene(reader, point).catalogued(reader);
     });
+}
+
+/// Where the kept sight scene has an object: as a body of unknown shape and in
+/// its list of windows.
+#[cfg(test)]
+pub(in crate::saved_native_reader) fn kept_places(guid: u64) -> [Option<Point>; 2] {
+    let readers = READERS.lock().unwrap();
+    let reader = readers.active.as_ref().unwrap();
+    let cache = reader.query_cache.borrow();
+    let scene = cache.sight[0].as_ref().expect("sight scene in use");
+    [scene.unknown_at(guid), scene.listed_at(guid)]
 }
 
 /// The answer of a sight scene built afresh. `kept` holds the lot buildings,

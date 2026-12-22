@@ -242,7 +242,7 @@ pub(super) fn place_contour(reader: &mut Reader, guid: u64, anywhere: bool) {
         && (lot != Some(0) || anywhere);
     let contour = reader.world.dynamic_footprint(guid, false);
     let contour = contour.filter(|_| takes_place).map(|contour| {
-        let pose = reader.world.world_pose(guid);
+        let pose = reader.world.transform_pose(guid);
         let points = pose.map(|pose| {
             let (x, z) = (pose.x_axis(), pose.z_axis());
             let [left, _, near] = pose.position;
@@ -313,7 +313,7 @@ pub(super) fn over_sea(
         });
         let sea = f64::from(routing.sea_level?);
         let water = reader.routes.cache.reaches_water(lot?, level?)?;
-        let [x, _, z] = reader.world.world_pose(guid)?.position;
+        let [x, _, z] = reader.world.transform_pose(guid)?.position;
         Some(water && routing.terrain.height(x, z).ok()? < sea)
     };
     known() == Some(true)
@@ -323,7 +323,7 @@ pub(super) fn over_sea(
 #[cfg(native_stubs)]
 pub(super) fn trace_contour(reader: &Reader, guid: u64, cause: &str) {
     let (lot, level) = standing_place(reader, guid);
-    let after = reader.world.world_pose(guid);
+    let after = reader.world.transform_pose(guid);
     trace_carry_refused(guid, cause, None, after, lot, level);
 }
 
@@ -348,7 +348,7 @@ pub(super) fn place_private(reader: &mut Reader, guid: u64, anywhere: bool) {
         let level = level.map(|level| if level == i32::MAX { 0 } else { level });
         lot.zip(level).map(Some).ok_or("no_place")
     };
-    let points = reader.world.world_pose(guid).map(|pose| {
+    let points = reader.world.transform_pose(guid).map(|pose| {
         let to_world = |&[u, v]: &[f32; 2]| {
             let [x, _, z] = pose.transform_point([u, 0.0, v]);
             [x, z]

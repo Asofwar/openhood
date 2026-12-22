@@ -3270,7 +3270,8 @@ fn a_script_contour_follows_its_sim_through_the_routing_tables() -> anyhow::Resu
 }
 
 /// A child in arms or a rider has no footprint, one on a chair has. The
-/// private contour does not care, and costs a boat more than a horse.
+/// private contour does not care, and costs a boat more than a horse. Both
+/// stand where the script put them, not where an animated seat shows the Sim.
 #[test]
 fn a_contour_is_registered_unless_a_sim_or_a_vehicle_carries_its_owner() -> anyhow::Result<()> {
     use native_objects::{
@@ -3336,10 +3337,12 @@ fn a_contour_is_registered_unless_a_sim_or_a_vehicle_carries_its_owner() -> anyh
             }),
         };
         let frame = [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.]];
+        // The bone of the seat turns the Sim about and carries it aside.
+        let shown = |aside| [[-1., 0., 0., aside], [0., 1., 0., 0.], [0., 0., -1., 0.]];
         let attached = {
             let mut readers = READERS.lock().unwrap();
             let world = &mut readers.active.as_mut().unwrap().world;
-            world.attach_with_offset(SIM, seated, frame, false)
+            world.attach_with_record(SIM, seated, shown(0.25), frame, false, false)
         };
         assert_eq!(attached, Some(native_objects::SlotAttachment::Attached));
         let flags = SteeringFlags::Known(species);
@@ -3348,6 +3351,30 @@ fn a_contour_is_registered_unless_a_sim_or_a_vehicle_carries_its_owner() -> anyh
             let contour = Some((around.to_vec(), false));
             assert!(change_dynamic_footprint(SIM, kind, contour));
         }
+        let outlines = || {
+            let readers = READERS.lock().unwrap();
+            let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+            [SIM, crate::saved_world_routing::private_key(SIM)].map(|key| {
+                let settled = routing.settled().get(&key);
+                let settled = settled.filter(|_| !routing.owner_removed(key))?;
+                let mut groups = settled.shape()?.groups.iter().map(|g| g.contours.clone());
+                groups.find(|contours| !contours.is_empty())
+            })
+        };
+        let put = outlines();
+        assert_eq!(put.each_ref().map(Option::is_some), [footprint, true]);
+        for outline in put.iter().flatten() {
+            // The lot starts at world X 30, Z 40.
+            assert_outline(outline, &around.map(|[x, _, z]| [x - 30., z - 40.]));
+        }
+        {
+            let mut readers = READERS.lock().unwrap();
+            let reader = readers.active.as_mut().unwrap();
+            let parent = seated.parent.unwrap();
+            slot_links::show_frame(reader, SIM, parent, shown(0.4)).unwrap();
+            motion::carry_shapes(reader, SIM);
+        }
+        assert_eq!(outlines(), put, "a frame of the bone");
         let (registered, private) = {
             let readers = READERS.lock().unwrap();
             let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();

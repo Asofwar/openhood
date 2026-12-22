@@ -225,6 +225,56 @@ fn full_walks(sims: &[(u64, [f32; 3])]) {
     });
 }
 
+/// Times what a frame of an animation costs the queries: the two saved links
+/// to a bone move, then every kind of query is asked once. `told` repeats it
+/// with the revision a change of the Transform would take.
+fn bone_frames(sims: &[(u64, [f32; 3])], told: bool) {
+    let links: Vec<_> = with_reader(|reader| {
+        let links = reader.world.iter().filter_map(|object| {
+            let link = object.transform?.parent?;
+            (link.flags[1] != 0).then_some((object.guid, link))
+        });
+        links.collect()
+    });
+    let (mut shown, mut asked) = (Vec::new(), Vec::new());
+    for (frame, &(_, at)) in sims.iter().cycle().take(200).enumerate() {
+        with_reader(|reader| {
+            let started = Instant::now();
+            for &(child, link) in &links {
+                let side = 0.01 * frame as f32;
+                let bone = [[1., 0., 0., side], [0., 1., 0., 1.], [0., 0., 1., 0.]];
+                slot_links::show_frame(reader, child, link, bone).expect("bone frame");
+                if told {
+                    reader.touch(child);
+                }
+            }
+            shown.push(started.elapsed());
+            let started = Instant::now();
+            let mut found = QueryCandidates::default();
+            range_candidates_cached(reader, at, 10., &mut found);
+            with_query_cache(reader, |cache| {
+                cache.lots(reader);
+                for point in [false, true] {
+                    cache.sight_scene(reader, point);
+                }
+            });
+            asked.push(started.elapsed());
+        });
+    }
+    let line = |times: &mut Vec<Duration>| {
+        times.sort_unstable();
+        let mean = times.iter().sum::<Duration>() / times.len() as u32;
+        format!("mean {mean:.1?} p50 {:.1?}", times[times.len() / 2])
+    };
+    println!(
+        "BONE_FRAME told={told} joints={} links={} shown {} | queries after it {}",
+        with_reader(|reader| reader.slot_joints.len()),
+        links.len(),
+        line(&mut shown),
+        line(&mut asked)
+    );
+}
+
 pub(crate) fn time_range_queries() {
     TIMED.store(true, Ordering::Relaxed);
     with_reader(|reader| reader.pending_adds_started = true);
@@ -260,6 +310,8 @@ pub(crate) fn time_range_queries() {
     });
     after_each("shown thing", &things, |guid, _| set_object_hidden(guid, 0));
     after_each("dimmed lamp", &lamps, |guid, _| set_light_dimmer(guid, 0.5));
+    bone_frames(&sims, true);
+    bone_frames(&sims, false);
     after_each("material blends", &sims, |_, _| {
         with_reader(|reader| reader.world.advance_material_blends(0.02));
     });

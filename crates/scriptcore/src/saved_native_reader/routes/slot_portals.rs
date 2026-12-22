@@ -259,7 +259,7 @@ fn generate(
     let Some(pairs) = kind.indices(slots.len()) else {
         return Ok(None);
     };
-    let pose = reader.world.world_pose(owner).ok_or(Unsupported)?;
+    let pose = reader.world.transform_pose(owner).ok_or(Unsupported)?;
     let pets = pets_installed();
     super::obstruction::query_world(reader, RouteFilter::default(), |world| {
         let view = world.lot(lot).ok_or(Unsupported)?;

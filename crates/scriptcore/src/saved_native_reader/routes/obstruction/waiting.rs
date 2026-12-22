@@ -68,7 +68,7 @@ fn world_position(reader: &Reader, guid: u64) -> Option<[f32; 3]> {
         .world
         .saved_world_transform(guid)
         .map(|transform| transform.position)
-        .or_else(|| reader.world.world_pose(guid).map(|pose| pose.position))
+        .or_else(|| reader.world.transform_pose(guid).map(|pose| pose.position))
 }
 
 /// An `Err` names the refusing step: `ignore_ids`, `position`, `sim_range`,

@@ -1419,12 +1419,15 @@ fn other_object(
 }
 
 /// The world box around an object's model box in its pose.
-fn placed_box(reader: &Reader, object: &NativeObjectState) -> Option<Bounds> {
+pub(in crate::saved_native_reader) fn placed_box(
+    reader: &Reader,
+    object: &NativeObjectState,
+) -> Option<Bounds> {
     if !object.spatial.model {
         return None;
     }
     let corners = map_tag::local_bounds(reader, object).ok()?;
-    let pose = reader.world.world_pose(object.guid)?;
+    let pose = reader.world.transform_pose(object.guid)?;
     let axes = [pose.x_axis(), pose.up, pose.z_axis()];
     Some(world_box(axes, pose.position, corners))
 }
