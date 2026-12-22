@@ -42,8 +42,6 @@ pub struct Edge {
 pub enum Error {
     #[error("truncated world routing graph")]
     Truncated,
-    #[error("unsupported world routing graph version {0}")]
-    Version(u32),
     #[error("invalid world routing grid")]
     Grid,
     #[error("invalid world routing tile {0}")]
@@ -59,13 +57,14 @@ const TILE_INDEX_BYTES: usize = 4;
 const VERTEX_INDEX_BYTES: usize = 2;
 const MAX_TILE_VERTICES: usize = 1024;
 
-/// Decodes a world routing graph of version 1 or 2 and validates all cross-tile endpoints.
+/// Decodes a world routing graph and validates all cross-tile endpoints.
 pub fn parse(data: &[u8]) -> Result<Graph, Error> {
     let version = word32(data, 0).ok_or(Error::Truncated)?;
-    let layout = match version {
-        1 => Layout::First,
-        2 => Layout::Second,
-        _ => return Err(Error::Version(version)),
+    // The original refuses no version number.
+    let layout = if version < 2 {
+        Layout::First
+    } else {
+        Layout::Second
     };
     let dimensions = [
         word32(data, 4).ok_or(Error::Truncated)?,
@@ -301,8 +300,16 @@ mod tests {
         let mut bytes = first_version();
         bytes.pop();
         assert_eq!(parse(&bytes).unwrap_err(), Error::Vertex(1, 0));
-        bytes[0] = 3;
-        assert_eq!(parse(&bytes).unwrap_err(), Error::Version(3));
+    }
+
+    #[test]
+    fn an_unknown_version_is_read_as_the_nearest_known_one() {
+        let mut first = first_version();
+        first[0] = 0;
+        assert_eq!(parse(&first).unwrap().nodes[0].usage, 0x1f4d);
+        let mut second = two_tiles();
+        second[..4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(parse(&second).unwrap().nodes[0].usage, 0x2841);
     }
 
     #[test]

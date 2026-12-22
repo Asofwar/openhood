@@ -17,14 +17,16 @@ use super::{
 };
 
 #[test]
-#[ignore = "requires OPENHOOD_GAME_DIR"]
+#[ignore = "requires OPENHOOD_GAME_DIR and OPENHOOD_USER_DIR"]
 fn installed_worlds_connect_routing_vertices_to_road_lanes() -> Result<()> {
     let game = std::env::var_os("OPENHOOD_GAME_DIR").context("set OPENHOOD_GAME_DIR")?;
-    let mut pending = vec![std::path::PathBuf::from(game)];
+    let user = std::env::var_os("OPENHOOD_USER_DIR").context("set OPENHOOD_USER_DIR")?;
+    let user = std::path::PathBuf::from(user).join("InstalledWorlds");
+    let mut pending = vec![std::path::PathBuf::from(game), user];
     let mut worlds = 0;
     let mut vertices = 0;
     let mut runs = 0;
-    let mut older = 0;
+    let mut older = std::collections::BTreeSet::new();
     while let Some(dir) = pending.pop() {
         for file in std::fs::read_dir(dir)? {
             let file = file?;
@@ -54,7 +56,9 @@ fn installed_worlds_connect_routing_vertices_to_road_lanes() -> Result<()> {
                 continue;
             };
             let graph = package.read(graph)?;
-            older += usize::from(graph[0] == 1);
+            if graph[0] == 1 {
+                older.insert(path.file_stem().unwrap().to_string_lossy().into_owned());
+            }
             let graph = world_routing::parse(&graph)
                 .with_context(|| format!("routing graph of {}", path.display()))?;
             let components = Components::new(&graph);
@@ -78,9 +82,12 @@ fn installed_worlds_connect_routing_vertices_to_road_lanes() -> Result<()> {
         }
     }
     eprintln!(
-        "{worlds} world graphs, {vertices} vertices, {runs} lane pairs, {older} version-1 graphs"
+        "{worlds} world graphs, {vertices} vertices, {runs} lane pairs, version 1: {older:?}"
     );
-    assert!(worlds > 0 && older > 0 && vertices > 0 && runs > 0);
+    assert!(worlds > 0 && vertices > 0 && runs > 0);
+    for name in ["Sunset Valley", "Riverview"] {
+        assert!(older.contains(name), "{name}: {older:?}");
+    }
     Ok(())
 }
 

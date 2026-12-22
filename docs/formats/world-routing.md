@@ -28,7 +28,9 @@ The header, the tile index and the target packing are those of version 2. A vert
 
 The game widens `usage` when it loads the graph. The high byte is the ground surface: 40 for vertex kind 1, 10 for kind 7 and 31 for kind 13, where the kind is `usage & 0x1F`. For the other kinds the game asks the terrain. Version 2 graphs of the installed worlds store the same three values and zero for all other kinds, so the decoder uses zero there. No OpenHood code reads the high byte yet.
 
-Sunset Valley decodes to 39,265 vertices and 159,662 directed connections.
+Sunset Valley decodes to 39,265 vertices and 159,662 directed connections, Riverview to 45,850 and 200,234.
+
+The game refuses no version number: it reads anything below 2 as version 1 and everything else as version 2. The decoder does the same.
 
 ## Local verification
 

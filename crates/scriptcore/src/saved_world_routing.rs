@@ -20,6 +20,8 @@ use crate::{
 
 #[cfg(test)]
 mod blocker;
+#[cfg(all(test, native_stubs))]
+mod installed_worlds;
 pub(crate) mod rails;
 mod settled;
 mod shape_spaces;
@@ -967,17 +969,28 @@ impl SavedWorldRouting {
         slot: &IndexedSaveSlot,
         objects: &[SavedWorldObject],
     ) -> Result<Self> {
-        let installed = slot.installed_base()?;
-        let load = |type_id| resource(slot.active_world(), installed, type_id);
+        Self::open_packages(
+            slot.active_world(),
+            slot.installed_base()?,
+            slot.active_world_name(),
+            objects,
+        )
+    }
+
+    /// Reads the world in `saved`, taking what it lacks from `installed`.
+    fn open_packages(
+        saved: &Package,
+        installed: &Package,
+        name: Option<&str>,
+        objects: &[SavedWorldObject],
+    ) -> Result<Self> {
+        let load = |type_id| resource(saved, installed, type_id);
         let graph = world_routing::parse(&load(world_routing::TYPE_ID)?)?;
         let components = Components::new(&graph);
         let bounds = world_bounds::parse(&load(world_bounds::TYPE_ID)?)?;
         let heightmap = world_heightmap::WorldHeightmap::parse(&load(world_heightmap::TYPE_ID)?)?;
         let terrain = crate::route_search::height::terrain::Terrain::read_named(
-            slot.active_world(),
-            installed,
-            &heightmap,
-            slot.active_world_name(),
+            saved, installed, &heightmap, name,
         )?;
         let extents = load(WORLD_DESCRIPTION)
             .ok()
@@ -986,7 +999,7 @@ impl SavedWorldRouting {
             Ok(bytes) => Some(world_water::parse(&bytes)?.sea_level),
             Err(_) => None,
         };
-        let ponds = ponds(slot.active_world(), installed)?;
+        let ponds = ponds(saved, installed)?;
         let roads = match load(world_roads::TYPE_ID) {
             Ok(bytes) => Some(crate::road_network::Roads::new(world_roads::parse(&bytes)?)),
             Err(_) => None,
@@ -997,7 +1010,6 @@ impl SavedWorldRouting {
                 && heightmap.spacing() == 1.0,
             "unsupported alignment of saved world routing resources"
         );
-        let saved = slot.active_world();
         let mut lot_ids: HashSet<_> = saved
             .entries()
             .iter()
