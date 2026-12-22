@@ -2133,6 +2133,34 @@ fn junkyard_room_and_roof_query_resolves_saved_levels() -> Result<()> {
 
 #[cfg(test)]
 #[test]
+#[ignore = "requires the Aurora Skies P01 saved world"]
+fn outside_rooms_continue_above_the_ground_of_saved_lots() -> Result<()> {
+    let path = std::env::var_os("OPENHOOD_TEST_SAVE_WORLD").context("missing P01 save world")?;
+    let package = oh_dbpf::Package::open(std::path::PathBuf::from(path))?;
+    // Goals the nightly stuck check picked in a live session, all in the air.
+    for (lot, x, z, picked) in [
+        (0xae66_0050_4969_05f0, 1515.4489, 1467.376, 3),
+        (0xae66_0050_4969_0a40, 1193.7792, 1626.0332, 2),
+        (0xae66_0050_4969_0a40, 1197.1266, 1633.5134, 4),
+        (0xae66_0050_4969_0b70, 706.2868, 1181.2631, 4),
+        (0xae66_0050_4969_0920, 1220.3229, 1508.7672, 2),
+    ] {
+        let (tile, ..) = lot_location_on_lot(&package, lot, [x, 0., z], 0)?;
+        for level in 0..=picked {
+            assert_eq!(
+                room_at_lot_tile(&package, lot, tile, level, 0)?,
+                0,
+                "lot {lot:016X} at {x},{z} level {level}"
+            );
+        }
+        // Past the saved layers there is no room at all.
+        assert_eq!(room_at_lot_tile(&package, lot, tile, i8::MAX, 0)?, -1);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
 #[ignore = "requires the Aurora Skies P01 saved world and installed catalog"]
 fn junkyard_garage_door_preserves_directed_rooms_for_each_cutout_pair() -> Result<()> {
     let save = std::env::var_os("OPENHOOD_TEST_SAVE_WORLD").context("missing P01 save world")?;
