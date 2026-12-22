@@ -410,12 +410,12 @@ fn an_object_without_an_enabled_routing_area_has_no_shape() {
 #[test]
 fn an_object_closes_its_cells_on_a_floor_that_the_lot_lacks() {
     with_floor(|package| {
-        let object = created(vec![area(6, 0), area(6, 1), area(6, 13)]);
+        let object = created([-5, -4, 0, 1, 12, 13].map(|floor| area(6, floor)).to_vec());
         set_object_position(object, HERE);
         let shapes = settled(object).unwrap();
         let on = shapes.geometry.object_shapes().map(|s| s.level_offset);
-        // It has no floors above the twelfth.
-        assert_eq!(on.collect::<Vec<_>>(), [0, 1]);
+        // A lot has no other floors than -4 to 12.
+        assert_eq!(on.collect::<Vec<_>>(), [-4, 0, 1, 12]);
         let near = |floor| [HERE, THERE].map(|at| free_on(package, floor, at));
         for floor in [0, 1] {
             assert_eq!(near(floor), [Ok(false), Ok(true)], "{floor}");
@@ -599,6 +599,10 @@ fn a_dive_leaves_the_pool_around_the_board_known() {
             footprints::enable(BOARD, LANDING, true);
             assert!(at_exit().is_ok());
             assert!(usable(BOARD));
+            set_shown(false);
+            set_shown(true);
+            assert!(at_exit().is_ok());
+            assert!(usable(BOARD));
             footprints::enable(BOARD, LANDING, false);
             assert_eq!(at_exit(), before);
             assert!(usable(BOARD));
@@ -642,6 +646,62 @@ fn a_dive_leaves_the_pool_around_the_board_known() {
                 assert!(usable(owner), "{owner:016X} {name:08X}");
             }
         }
+    });
+}
+
+/// Moves every saved object with several shapes or with a second group a
+/// little and back, except for stairs, pools and fountains, which the engine
+/// builds in place.
+#[test]
+#[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+fn saved_objects_with_several_groups_or_shapes_can_move() {
+    use std::collections::BTreeMap;
+    options::with_p01(|_| {
+        let owners = {
+            let readers = READERS.lock().unwrap();
+            let reader = readers.active.as_ref().unwrap();
+            let mut owners = BTreeMap::<u64, (usize, bool)>::new();
+            for (_, shape) in reader.routing.as_ref().unwrap().saved_shapes() {
+                let (count, others) = owners.entry(shape.owner).or_default();
+                *count += 1;
+                *others |= shape.groups[1..].iter().any(|g| !g.contours.is_empty());
+            }
+            owners.retain(|&owner, &mut (count, others)| {
+                let lot = reader.locations.get(&owner).map(|placed| placed.lot);
+                let routing = reader.routing.as_ref().unwrap();
+                let stair = lot.and_then(|lot| routing.modular_stair(lot, owner));
+                // Only the lists of pools and fountains have lanes.
+                let lanes = match reader.footprints.get(&owner) {
+                    Some(ObjectFootprint::Saved(saved)) => saved.states[0].contains(&1),
+                    _ => false,
+                };
+                let built_in = stair.is_some() || lanes;
+                (count > 1 || others) && !built_in && reader.world.world_pose(owner).is_some()
+            });
+            owners
+        };
+        let mut refused = Vec::new();
+        for (&owner, &what) in &owners {
+            let readers = READERS.lock().unwrap();
+            let reader = readers.active.as_ref().unwrap();
+            let pose = reader.world.world_pose(owner).unwrap().position;
+            drop(readers);
+            for x in [pose[0] + 0.25, pose[0]] {
+                set_object_position(owner, [x, pose[1], pose[2]]);
+                let readers = READERS.lock().unwrap();
+                let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+                if routing.stale_shapes().contains(&owner) {
+                    refused.push(format!("{owner:016X} {what:?}"));
+                }
+            }
+        }
+        eprintln!(
+            "MOVED {} REFUSED {} {refused:?}",
+            owners.len(),
+            refused.len()
+        );
+        assert_eq!(owners.len(), 19);
+        assert!(refused.is_empty());
     });
 }
 

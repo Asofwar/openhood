@@ -448,6 +448,19 @@ impl SavedWorldRouting {
         })
     }
 
+    /// The saved shapes hold more than one first group, which is all that a
+    /// carry takes along.
+    #[cfg(native_stubs)]
+    pub(crate) fn outgrows_carry(&self, owner: u64) -> bool {
+        let mut shapes = self.owned_shapes(owner).map(|(_, shape)| shape);
+        let first = shapes.next();
+        let others = first.is_some_and(|shape| {
+            let mut others = shape.groups.iter().skip(1);
+            others.any(|group| !group.contours.is_empty())
+        });
+        others || shapes.next().is_some()
+    }
+
     fn only_shape(&self, owner: u64) -> Result<(u64, &lot_routing::ObjectShape), &'static str> {
         let mut shapes = self.owned_shapes(owner);
         match (shapes.next(), shapes.next()) {
