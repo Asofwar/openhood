@@ -826,6 +826,11 @@ impl SavedWorldRouting {
         self.stairs.get(&(lot, owner))
     }
 
+    #[cfg(all(test, native_stubs))]
+    pub(crate) fn add_stair(&mut self, lot: u64, stair: oh_formats::lot::ModularStairPlacement) {
+        self.stairs.insert((lot, stair.owner), stair);
+    }
+
     pub(super) fn portals_for_owner(
         &self,
         lot: u64,

@@ -411,6 +411,10 @@ pub(crate) struct Reader {
     /// Saved and registered shape poses of moved or hidden routing owners.
     #[cfg(native_stubs)]
     shape_poses: HashMap<u64, motion::ShapePose>,
+    /// The areas on the lanes of platforms and pools that scripts have
+    /// switched. The engine builds them, so no resource describes them.
+    #[cfg(native_stubs)]
+    pub(crate) lanes: HashMap<u64, crate::footprints::FootprintState>,
     /// Owners moved without carrying their shapes, for the trace only.
     #[cfg(native_stubs)]
     footprint_lag: HashMap<u64, motion::FootprintLag>,
@@ -973,6 +977,8 @@ impl SavedNativeReader {
             tree_bounds: HashMap::new(),
             #[cfg(native_stubs)]
             shape_poses: HashMap::new(),
+            #[cfg(native_stubs)]
+            lanes: HashMap::new(),
             #[cfg(native_stubs)]
             footprint_lag: HashMap::new(),
             #[cfg(native_stubs)]
@@ -2970,6 +2976,7 @@ fn destroy_saved_in(reader: &mut Reader, guid: u64) -> Result<Option<bool>> {
     reader.footprints.remove(&guid);
     reader.footprint_lag.remove(&guid);
     reader.shape_poses.remove(&guid);
+    reader.lanes.remove(&guid);
     reader.components.remove(&guid);
     crate::sim_models::forget(guid);
     reader.animation_rigs.remove(&guid);

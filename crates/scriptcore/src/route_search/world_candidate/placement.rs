@@ -271,16 +271,23 @@ impl SavedSearchWorld<'_> {
         let pending;
         let footprint = match reader.footprints.get(&object) {
             Some(ObjectFootprint::Saved(saved)) => {
-                if registered_only && !saved.registered
-                    || !saved.states.iter().flatten().any(|f| f & mask == mask)
-                {
+                let saved_active = saved.states.iter().flatten().any(|f| f & mask == mask);
+                // A lane that a script opened; no saved flag shows it.
+                let lanes = reader.lanes.get(&object).filter(|_| mask == 5);
+                if registered_only && !saved.registered || !saved_active && lanes.is_none() {
                     return Ok(Projection::default());
                 }
-                match footprints::load(saved.clone()).map_err(|_| Unsupported)? {
-                    Some(state) => pending = state,
-                    None => return self.generated_projection(state, level, mask, &saved.states),
+                if let Some(lanes) = lanes.filter(|_| !saved_active) {
+                    lanes
+                } else {
+                    match footprints::load(saved.clone()).map_err(|_| Unsupported)? {
+                        Some(state) => pending = state,
+                        None => {
+                            return self.generated_projection(state, level, mask, &saved.states)
+                        }
+                    }
+                    &pending
                 }
-                &pending
             }
             Some(ObjectFootprint::Created(keys, registered)) => {
                 if registered_only && !registered {
@@ -347,7 +354,7 @@ impl SavedSearchWorld<'_> {
 
     /// The areas of stairs, platforms, pools and built fountains, which the
     /// game generates. Every generator gives its routing areas intersection
-    /// mask 8. Placement areas appear in no saved shape, so an active one
+    /// mask 8. Placement areas appear in no saved shape, so one saved active
     /// has no answer; without one nothing exempts the object from a tile.
     #[cfg(native_stubs)]
     fn generated_projection(

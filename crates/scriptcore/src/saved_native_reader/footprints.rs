@@ -446,46 +446,114 @@ impl SavedNativeReader {
     }
 }
 
-/// Runs `apply` on the object's footprint state, reading its resources on first use.
+/// Runs `apply` on the state that [`with_component`] has read.
 ///
-/// The resources are read without the reader lock. `apply` also receives
-/// the saved routing so it can mark the owner's shapes, and answers `None`
-/// for a request OpenHood cannot model.
-fn with_footprint<R>(
+/// `apply` also receives the saved routing so it can mark the owner's
+/// shapes, and answers `None` for a request OpenHood cannot model.
+fn with_loaded<R>(
+    reader: &mut super::Reader,
     guid: u64,
-    entry: &'static str,
     apply: impl FnOnce(&mut FootprintState, ShapeContext<'_>) -> Option<R>,
-) -> Lookup<R> {
-    with_component(
-        guid,
-        entry,
-        |_| true,
-        |reader, _| {
-            let ObjectFootprint::Loaded(state) = reader.footprints.get_mut(&guid)? else {
-                return None;
-            };
-            let copies = reader
-                .components
-                .get(&guid)
-                .and_then(|c| c.tree.as_ref()?.footprint.as_deref())
-                .unwrap_or_default();
-            let exterior = reader
-                .routing
-                .as_ref()
-                .and_then(|nav| nav.blockers.exterior_info(guid));
-            apply(
-                state,
-                ShapeContext {
-                    copies,
-                    exterior,
-                    routing: reader.routing.as_mut(),
-                    pose: reader.world.world_pose(guid),
-                    shape_pose: reader.shape_poses.get_mut(&guid),
-                    created: reader.dynamic.contains_key(&guid),
-                    revision: &mut reader.query_revision,
-                },
-            )
+) -> Option<R> {
+    let ObjectFootprint::Loaded(state) = reader.footprints.get_mut(&guid)? else {
+        return None;
+    };
+    let copies = reader
+        .components
+        .get(&guid)
+        .and_then(|c| c.tree.as_ref()?.footprint.as_deref())
+        .unwrap_or_default();
+    let exterior = reader
+        .routing
+        .as_ref()
+        .and_then(|nav| nav.blockers.exterior_info(guid));
+    apply(
+        state,
+        ShapeContext {
+            copies,
+            exterior,
+            routing: reader.routing.as_mut(),
+            pose: reader.world.world_pose(guid),
+            shape_pose: reader.shape_poses.get_mut(&guid),
+            created: reader.dynamic.contains_key(&guid),
+            revision: &mut reader.query_revision,
         },
+    )
+}
+
+/// Runs `apply` on the lane areas of an owner whose areas the engine built,
+/// or on none for one without such areas, as a stair.
+///
+/// The original keeps them in the list of the other areas. They never form
+/// its routing shape, so switching one leaves that shape as it is.
+fn with_lanes<R>(
+    reader: &mut super::Reader,
+    guid: u64,
+    apply: impl FnOnce(Option<&mut FootprintState>) -> Result<R, &'static str>,
+) -> Result<R, &'static str> {
+    let Some(ObjectFootprint::Saved(saved)) = reader.footprints.get(&guid) else {
+        return Err("unreadable");
+    };
+    let words = &saved.states[0];
+    if words.iter().any(|word| word & 5 == 5) {
+        return Err("saved_open_lane");
+    }
+    if words.iter().all(|word| word & 1 == 0) {
+        let lot = reader.locations.get(&guid).map(|placed| placed.lot);
+        let routing = reader.routing.as_ref();
+        let stair = lot
+            .zip(routing)
+            .and_then(|(lot, r)| r.modular_stair(lot, guid));
+        return stair.map_or(Err("unknown_areas"), |_| apply(None));
+    }
+    // Build/Buy authors the areas anew after an edit, all of them disabled.
+    if !reader
+        .lanes
+        .get(&guid)
+        .is_some_and(FootprintState::has_placement_area)
+    {
+        let mut saved = saved.clone();
+        let areas = super::rooms::lane_areas(reader, guid).map_err(|_| "no_slots")?;
+        saved.registered = true;
+        saved.states = [areas.iter().map(|area| area.flags).collect(), Vec::new()];
+        let areas = oh_formats::footprint::Footprint {
+            version: 0,
+            areas,
+            slots: Vec::new(),
+        };
+        let lanes = FootprintState::new(saved, [Some(&areas), None]).ok_or("no_slots")?;
+        reader.lanes.insert(guid, lanes);
+    }
+    apply(reader.lanes.get_mut(&guid))
+}
+
+/// `OPENHOOD_ROUTE_TRACE` names the switched lane or why nothing was switched.
+fn trace_enable(guid: u64, name: u32, enable: bool, result: Result<(), &str>) {
+    if std::env::var_os("OPENHOOD_ROUTE_TRACE").is_none() {
+        return;
+    }
+    let catalog = READERS.lock().ok().and_then(|readers| {
+        let world = &readers.active.as_ref()?.world;
+        let key = world.get(world.handle_for_guid(guid)?)?.catalog?;
+        Some(key.instance)
+    });
+    eprintln!("{}", enable_line(guid, catalog, name, enable, result));
+}
+
+fn enable_line(
+    guid: u64,
+    catalog: Option<u64>,
+    name: u32,
+    enable: bool,
+    result: Result<(), &str>,
+) -> String {
+    let catalog = catalog.map_or("none".to_owned(), |key| key.to_string());
+    let (kind, cause) = match result {
+        Ok(()) => ("lane_switched", String::new()),
+        Err(cause) => ("enable_refused", format!(" cause={cause}")),
+    };
+    format!(
+        "ROUTE_NOTE stage=footprint {kind}={guid:016X} catalog={catalog} area={name:08X} enable={enable}{cause}"
     )
 }
 
@@ -684,17 +752,50 @@ pub(super) fn mark_shapes(guid: u64, state: &FootprintState, context: ShapeConte
 
 /// Applies an enable request and reports whether the managed event is due.
 pub(crate) fn enable(guid: u64, name: u32, enable: bool) -> i32 {
-    let lookup = with_footprint(guid, ENABLE, |state, context| {
-        let changed = state.enable(name, enable);
-        if changed {
-            mark_shapes(guid, state, context);
-        }
-        Some(changed)
-    });
+    let mut cause = "no_state";
+    let lookup = with_component(
+        guid,
+        ENABLE,
+        |_| true,
+        |reader, engine_built| {
+            if engine_built.is_some() {
+                let changed = with_lanes(reader, guid, |lanes| {
+                    let Some(lanes) = lanes else {
+                        return Ok(false);
+                    };
+                    if lanes.named_areas(name).next().is_none() {
+                        return Err("no_lane");
+                    }
+                    Ok(lanes.enable(name, enable))
+                });
+                let changed = changed.map_err(|refused| cause = refused).ok()?;
+                if changed {
+                    reader.query_revision = reader.query_revision.wrapping_add(1);
+                }
+                return Some((changed, true));
+            }
+            cause = "unreadable";
+            with_loaded(reader, guid, |state, context| {
+                let changed = state.enable(name, enable);
+                if changed {
+                    mark_shapes(guid, state, context);
+                }
+                Some((changed, false))
+            })
+        },
+    );
     match lookup {
         Lookup::Absent => ENABLE_ABSENT,
-        Lookup::Unknown | Lookup::Known(false) => ENABLE_UNCHANGED,
-        Lookup::Known(true) => {
+        Lookup::Unknown => {
+            trace_enable(guid, name, enable, Err(cause));
+            ENABLE_UNCHANGED
+        }
+        Lookup::Known((false, _)) => ENABLE_UNCHANGED,
+        Lookup::Known((true, true)) => {
+            trace_enable(guid, name, enable, Ok(()));
+            ENABLE_CHANGED
+        }
+        Lookup::Known((true, false)) => {
             super::motion::recarry(guid);
             ENABLE_CHANGED
         }
@@ -711,20 +812,52 @@ pub(crate) fn enable_import(guid: u64, name: u32, enable_area: bool) -> i8 {
 }
 
 pub(crate) fn is_enabled(guid: u64, name: u32) -> i8 {
-    match with_footprint(guid, IS_ENABLED, |state, _| Some(state.is_enabled(name))) {
+    let lookup = with_component(
+        guid,
+        IS_ENABLED,
+        |_| true,
+        |reader, engine_built| {
+            if engine_built.is_some() {
+                let enabled = |lanes: Option<&mut FootprintState>| {
+                    Ok(lanes.is_some_and(|lanes| lanes.is_enabled(name)))
+                };
+                return with_lanes(reader, guid, enabled).ok();
+            }
+            with_loaded(reader, guid, |state, _| Some(state.is_enabled(name)))
+        },
+    );
+    match lookup {
         Lookup::Known(enabled) => i8::from(enabled),
         Lookup::Absent | Lookup::Unknown => 0,
     }
 }
 
 pub(crate) fn reset(guid: u64) -> i8 {
-    let lookup = with_footprint(guid, RESET, |state, context| {
-        if state.reset() {
-            mark_shapes(guid, state, context);
-        }
-        Some(())
-    });
-    super::motion::recarry(guid);
+    let lookup = with_component(
+        guid,
+        RESET,
+        |_| true,
+        |reader, engine_built| {
+            if engine_built.is_some() {
+                let changed = with_lanes(reader, guid, |lanes| {
+                    Ok(lanes.is_some_and(FootprintState::reset))
+                });
+                if changed.ok()? {
+                    reader.query_revision = reader.query_revision.wrapping_add(1);
+                }
+                return Some(false);
+            }
+            with_loaded(reader, guid, |state, context| {
+                if state.reset() {
+                    mark_shapes(guid, state, context);
+                }
+                Some(true)
+            })
+        },
+    );
+    if !matches!(lookup, Lookup::Known(false)) {
+        super::motion::recarry(guid);
+    }
     i8::from(!matches!(lookup, Lookup::Absent))
 }
 
@@ -750,6 +883,18 @@ mod tests {
         FootprintLockChange::{Add, Clear, Remove, Set},
         FootprintRouteContext, NativeObjects,
     };
+
+    #[test]
+    fn the_trace_names_the_object_the_area_and_the_cause() {
+        assert_eq!(
+            enable_line(0x1F, Some(2295), 0xAB, true, Err("no_lane")),
+            "ROUTE_NOTE stage=footprint enable_refused=000000000000001F catalog=2295 area=000000AB enable=true cause=no_lane"
+        );
+        assert_eq!(
+            enable_line(0x1F, None, 0xAB, false, Ok(())),
+            "ROUTE_NOTE stage=footprint lane_switched=000000000000001F catalog=none area=000000AB enable=false"
+        );
+    }
 
     fn reserve(keys: Option<[Option<Tgi>; 2]>) -> Result<reader::StagedObject> {
         let catalog = Tgi {
