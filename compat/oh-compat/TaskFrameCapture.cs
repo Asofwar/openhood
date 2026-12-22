@@ -72,6 +72,11 @@ namespace OpenHood.Compat
             + "|ToTooltipString|TriggerOnRemoveFromInventoryEvent)$");
         private static readonly Dictionary<string, MethodReference> helpers = new Dictionary<string, MethodReference>();
         private static ModuleDefinition helperModule;
+        // A module names the same method at many calls, and building a name takes most of the search.
+        private static readonly Dictionary<MethodReference, string[]> directNames =
+            new Dictionary<MethodReference, string[]>();
+        private static readonly Dictionary<MethodReference, string[]> dispatchedNames =
+            new Dictionary<MethodReference, string[]>();
         private static int nextSite;
         private static int entered;
         // A restored delegate Invoke has no call site in the images.
@@ -178,6 +183,15 @@ namespace OpenHood.Compat
         // A direct call reaches the named method, and a virtual one any method with that name.
         private static string[] Names(MethodReference method, bool dispatched)
         {
+            var known = dispatched ? dispatchedNames : directNames;
+            string[] names;
+            if (!known.TryGetValue(method, out names))
+                known.Add(method, names = FindNames(method, dispatched));
+            return names;
+        }
+
+        private static string[] FindNames(MethodReference method, bool dispatched)
+        {
             if (Sleep(method))
                 return new[] { "sleep" };
             string name = method.Name.Substring(method.Name.LastIndexOf('.') + 1);
@@ -191,11 +205,13 @@ namespace OpenHood.Compat
             return name == "Invoke" ? new[] { direct, any, DelegateName(method) } : new[] { direct, any };
         }
 
+        // Any script assembly, of the game or of a mod, can hold a frame of a task that a save keeps. The two
+        // exceptions belong to the interface. Following its waits by name would capture three times as many
+        // methods, and a task that waits in a dialog is reported as not kept.
         private static bool Captured(ModuleDefinition module)
         {
             string name = module.Assembly.Name.Name;
-            return (name == "SimIFace" || name == "ScriptCore" || name == "Sims3GameplaySystems"
-                || name == "Sims3GameplayObjects" || name == "Sims3StoreObjects") && !module.Assembly.Name.HasPublicKey
+            return name != "UI" && name != "Sims3Metadata" && !module.Assembly.Name.HasPublicKey
                 && (module.Attributes & ModuleAttributes.StrongNameSigned) == 0;
         }
 
@@ -288,6 +304,8 @@ namespace OpenHood.Compat
                     changed |= Instrument(method, calls, image);
             }
             helpers.Clear();
+            directNames.Clear();
+            dispatchedNames.Clear();
             helperModule = null;
             return changed;
         }

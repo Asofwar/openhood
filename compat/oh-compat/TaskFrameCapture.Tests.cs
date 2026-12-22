@@ -632,20 +632,34 @@ public static class TaskFrameCaptureTests
         catch (InvalidOperationException error) { failures.Add(error.Message); }
     }
 
+    private static byte[] Named(string name)
+    {
+        using (var assembly = AssemblyDefinition.ReadAssembly(typeof(FrameWorker).Assembly.Location))
+        using (var stream = new MemoryStream())
+        {
+            assembly.Name.Name = name;
+            assembly.Write(stream);
+            return stream.ToArray();
+        }
+    }
+
+    private static bool Captures(byte[] image)
+    {
+        using (var module = ModuleDefinition.ReadModule(new MemoryStream(image)))
+            return module.GetType("FrameWorker").Methods.Where(m => m.HasBody).SelectMany(m => m.Body.Instructions)
+                .Any(i => i.Operand is MethodReference
+                    && ((MethodReference)i.Operand).DeclaringType.FullName == "OpenHood.Compat.TaskFrameCapture");
+    }
+
     public static void Main(string[] args)
     {
         Require(AssemblyRewriter.TryGetSavedMethodChecksum(typeof(FrameWorker).GetMethod("Simulate"), out original),
             "initial checksum");
-        byte[] source;
-        using (var assembly = AssemblyDefinition.ReadAssembly(typeof(FrameWorker).Assembly.Location))
-        using (var stream = new MemoryStream())
-        {
-            assembly.Name.Name = "Sims3GameplaySystems";
-            assembly.Write(stream);
-            source = stream.ToArray();
-        }
+        Require(!Captures(AssemblyRewriter.Rewrite(Named("UI"))), "the interface keeps its code");
+        byte[] source = Named("SomeScriptMod");
         Require(AssemblyRewriter.RegisterDependency(source), "registered layout");
         var rewritten = AssemblyRewriter.Rewrite(source);
+        Require(Captures(rewritten), "a script assembly of any name is captured");
         using (var assembly = AssemblyDefinition.ReadAssembly(new MemoryStream(rewritten)))
         {
             var rows = new StringBuilder();
