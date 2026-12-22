@@ -90,6 +90,38 @@ pub(crate) fn mode(guid: u64) -> u32 {
     )
 }
 
+/// Whether the hand can put the product both on a wall and on the ground.
+pub(super) fn has_mode_in(reader: &mut Reader, guid: u64) -> bool {
+    product(reader, guid, "World_ObjectSetPlacementMode")
+        .is_some_and(|(product, location, _)| product.has_mode() && location.is_some())
+}
+
+pub(super) fn has_mode(guid: u64) -> bool {
+    READERS.lock().is_ok_and(|mut readers| {
+        let reader = readers.active.as_mut();
+        reader.is_some_and(|reader| has_mode_in(reader, guid))
+    })
+}
+
+/// The mode of an object whose product is known to have one.
+pub(super) fn stored(reader: &Reader, guid: u64) -> u32 {
+    let object = reader.world.handle_for_guid(guid);
+    let location = object.and_then(|handle| reader.world.get(handle)?.location);
+    u32::from(location.is_some_and(|at| at.flags & PLACEMENT_MODE != 0))
+}
+
+pub(super) fn store(reader: &mut Reader, guid: u64, value: u32) {
+    let object = reader.world.handle_for_guid(guid);
+    let Some(object) = object.and_then(|handle| reader.world.get(handle)) else {
+        return;
+    };
+    let (group, Some(mut at)) = (object.group, object.location) else {
+        return;
+    };
+    change_mode(&mut at, value);
+    let _ = reader.world.set_placement(guid, group, at);
+}
+
 fn change_mode(location: &mut NativeLocation, value: u32) {
     location.flags =
         (location.flags & !PLACEMENT_MODE) | if value == 0 { 0 } else { PLACEMENT_MODE };

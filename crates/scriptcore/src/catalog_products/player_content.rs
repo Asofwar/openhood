@@ -127,7 +127,7 @@ fn the_catalog_with_the_content_of_the_player() -> Result<()> {
         }
     }
 
-    let [before, after] = [&installed, &player].map(lists::object_products);
+    let [before, after] = [&installed, &player].map(|vfs| lists::object_products(vfs, vfs));
     println!("LIST objects: {} -> {}", before.len(), after.len());
     let all = lists::Filters {
         buy: u32::MAX,
@@ -234,5 +234,86 @@ fn the_catalog_with_the_content_of_the_player() -> Result<()> {
         println!("ANSWER {key}: {count} objects, {difference}");
     }
     println!("ANSWER objects {}", changed.values().sum::<usize>());
+    Ok(())
+}
+
+/// Every catalog record of the player's packages answers a query by its own
+/// key: a record that cannot be read would end a session. Prints only counts.
+#[test]
+#[ignore = "requires OPENHOOD_BOOT_SAVE, OPENHOOD_GAME_DIR, OPENHOOD_USER_DIR and OPENHOOD_BOOT_SCRATCH"]
+fn an_object_of_the_store_in_the_world_has_its_product() -> Result<()> {
+    use super::{moodlets, presets, product_text, resolve, resources};
+
+    resources::configure_for_tests()?;
+    let player = resources::player_vfs()?;
+    let game = resources::catalog_index().context("no catalog")?;
+    let (mut added, mut replaced, mut removed, mut without_model) = (0, 0, 0, 0);
+    for row in player.iter_type(types::OBJD) {
+        let key = row.tgi();
+        if player.is_removed(&row)? {
+            anyhow::ensure!(resolve(key)?.is_none(), "{key} is removed");
+            removed += 1;
+            continue;
+        }
+        let bytes = player.read(&row)?;
+        let found = resources::find_installed_resource(key)?;
+        anyhow::ensure!(found.as_deref() == Some(&*bytes), "{key} is not read");
+        // A damaged record is no product, which the next line would report.
+        let found = resolve(key).with_context(|| key.to_string())?;
+        let Some(found) = found else {
+            let model = oh_formats::objd::catalog_entry(&bytes)?.model_link;
+            let missing = model.map_or(true, |model| player.get(&model).is_none());
+            anyhow::ensure!(key.group & 0x0100_0000 != 0 && missing, "{key} no product");
+            without_model += 1;
+            continue;
+        };
+        for operation in [1, 2, super::INSTANCE_NAME] {
+            let text = product_text(&found.object, operation);
+            anyhow::ensure!(text.is_some_and(|text| !text.is_null()), "{key} text");
+        }
+        presets::List::new(key, &found.object).query(17, 0);
+        anyhow::ensure!(moodlets::bytes(key).as_deref() == Some(&*bytes), "{key}");
+        match game.get(&key) {
+            None => added += 1,
+            Some(old) if game.read(&old)? != bytes => replaced += 1,
+            Some(_) => {}
+        }
+    }
+    println!(
+        "PRODUCTS added {added}, replaced {replaced}, removed {removed}, no model {without_model}"
+    );
+    anyhow::ensure!(added > 0, "the profile has no store and no mods");
+
+    let (mut listed, mut changed, mut other_price) = (0, 0, 0);
+    for row in lists::objects().context("no list")? {
+        let found = resolve(row.key)?.with_context(|| format!("{} of the list", row.key))?;
+        let difference = differences(Some(row), Some(&found));
+        anyhow::ensure!(difference.is_empty(), "{}: {difference:?}", row.key);
+        let before = product(game, row.key).ok().flatten();
+        let difference = differences(before.as_ref(), Some(row));
+        listed += 1;
+        changed += usize::from(!difference.is_empty());
+        if difference.contains(&"price") {
+            other_price += 1;
+            println!("PRICE {} differs from the game", row.key);
+        }
+    }
+    println!("LISTED {listed}, changed by mods {changed}, with another price {other_price}");
+
+    let save = std::env::var_os("OPENHOOD_BOOT_SAVE").context("OPENHOOD_BOOT_SAVE")?;
+    let slot = crate::save_slot::IndexedSaveSlot::open(&PathBuf::from(save))?;
+    let bytes = slot.active_world_objects()?;
+    let graph = save_objects::parse(&bytes)?;
+    let saved = crate::saved_world_objects::parse(slot.active_world(), &graph)?;
+    let (mut own, mut priced) = (0, 0);
+    for key in saved.objects.iter().filter_map(|object| object.catalog) {
+        if key.type_id != types::OBJD || find_product(key, |key| Ok(game.get(&key)))?.is_some() {
+            continue;
+        }
+        let found = resolve(key)?.with_context(|| format!("{key} of the save"))?;
+        own += 1;
+        priced += usize::from(found.object.price > 0.);
+    }
+    println!("SAVED outside the game {own}, with a price {priced}");
     Ok(())
 }

@@ -1,6 +1,7 @@
 //! Object catalog handles held by the original managed BuildBuyProduct.
 
 use std::{
+    borrow::Cow,
     collections::BTreeMap,
     ffi::c_void,
     ptr,
@@ -207,14 +208,58 @@ pub(crate) fn refund_rate() -> f32 {
     refund(resources::catalog_index().is_some())
 }
 
+/// The catalog of the game asks for each key once and leaves out a record that
+/// cannot be read, without a look at the packages below. The key then has no
+/// product, and a query goes on to the paired key.
+fn record(
+    key: Tgi,
+    stored: Result<Option<Cow<'_, [u8]>>>,
+    exists: impl FnOnce(Tgi) -> bool,
+) -> Option<Product> {
+    let parsed = stored.and_then(|data| {
+        let object = data.map(|data| objd::catalog_entry(&data)).transpose()?;
+        Ok(object.map(|object| Product::new(key, object)))
+    });
+    let product = parsed.unwrap_or_else(|error| {
+        // The patches remove records on purpose.
+        let removed = matches!(
+            error.downcast_ref::<oh_dbpf::DbpfError>(),
+            Some(oh_dbpf::DbpfError::NoResourceStream(_))
+        );
+        if !removed {
+            oh_vfs::log_once(format!(
+                "CATALOG_RECORD_UNREADABLE key={key} error={error:#}"
+            ));
+        }
+        None
+    });
+    // A record of custom content needs its model, under the exact key.
+    product.filter(|product| {
+        key.group & 0x0100_0000 == 0 || product.object.model_link.is_some_and(exists)
+    })
+}
+
+/// The product of a record under exactly this key.
+fn installed_product(vfs: &Vfs, key: Tgi) -> Option<Product> {
+    let stored = vfs.get(&key).map(|row| vfs.read(&row)).transpose();
+    record(key, stored, |model| vfs.get(&model).is_some())
+}
+
 fn resolve(key: Tgi) -> Result<Option<Product>> {
     match key.type_id {
-        types::OBJD => find_product(key, |key| {
-            let Some(data) = resources::find_installed_resource(key)? else {
-                return Ok(None);
-            };
-            Ok(Some(Product::new(key, objd::catalog_entry(&data)?)))
-        }),
+        types::OBJD => {
+            // Only a missing mount is an error; a record fails for itself.
+            anyhow::ensure!(resources::catalog_index().is_some(), "no catalog");
+            let vfs = resources::player_vfs()?;
+            find_product(key, |key| {
+                #[cfg(native_stubs)]
+                if let Some(bytes) = crate::download_content::install::resource(key) {
+                    let exists = |model| vfs.get(&model).is_some();
+                    return Ok(record(key, Ok(Some(Cow::Owned(bytes))), exists));
+                }
+                Ok(installed_product(vfs, key))
+            })
+        }
         types::OBJK => resources::player_vfs().and_then(|vfs| {
             static LINKS: OnceLock<BTreeMap<Tgi, Product>> = OnceLock::new();
             let links = LINKS.get_or_init(|| index_object_links(vfs));
@@ -298,7 +343,6 @@ pub(crate) unsafe fn generic(
     let Some(Product { key, object }) = products.live.get(&handle).cloned() else {
         return ptr::null_mut();
     };
-    let flags = object.routing();
     match operation {
         0 if !instance.is_null() && !group.is_null() && !type_id.is_null() => unsafe {
             instance.cast::<u64>().write_unaligned(key.instance);
@@ -332,24 +376,7 @@ pub(crate) unsafe fn generic(
         }
         PRICE if !value.is_null() => {
             drop(products);
-            let scales = crate::user_tools::price_scales();
-            let price = if matches!(
-                key.type_id,
-                objd::build::WATER | objd::build::SCULPT | objd::build::PAINT
-            ) {
-                scales.map_or(object.price, |s| object.price * s.build)
-            } else {
-                charged_price(
-                    object.price,
-                    if key.type_id == types::OBJD {
-                        flags.build_categories
-                    } else {
-                        1
-                    },
-                    object.function_categories,
-                    scales,
-                )
-            };
+            let price = shown_price(key, &object);
             unsafe { value.cast::<f32>().write_unaligned(price) };
         }
         6 if !value.is_null() => unsafe {
@@ -424,6 +451,28 @@ fn object_word(operation: u32, flags: objd::Routing) -> Option<u32> {
     })
 }
 
+/// The price that the catalog shows and the tools charge.
+fn shown_price(key: Tgi, object: &objd::Object) -> f32 {
+    let scales = crate::user_tools::price_scales();
+    if matches!(
+        key.type_id,
+        objd::build::WATER | objd::build::SCULPT | objd::build::PAINT
+    ) {
+        return scales.map_or(object.price, |s| object.price * s.build);
+    }
+    let build = if key.type_id == types::OBJD {
+        object.routing().build_categories
+    } else {
+        1
+    };
+    charged_price(object.price, build, object.function_categories, scales)
+}
+
+pub(crate) fn object_price(key: Tgi) -> Option<f32> {
+    let product = resolve(key).ok().flatten()?;
+    Some(shown_price(product.key, &product.object))
+}
+
 /// For an object, any low build bit wins over the buy categories. The
 /// separate unrounded construction interface is not an OBJD product.
 fn charged_price(
@@ -490,6 +539,145 @@ mod tests {
         object.build_categories = 0x40;
         normalize_categories(&mut object);
         assert_eq!(object.build_categories, 0x40);
+    }
+
+    #[test]
+    fn a_damaged_record_costs_only_its_own_product() {
+        let key = Tgi {
+            type_id: types::OBJD,
+            group: 0,
+            instance: 7,
+        };
+        let damaged = || record(key, Ok(Some(Cow::Borrowed(&[0x1a, 0, 0][..]))), |_| true);
+        assert!(damaged().is_none());
+        assert!(record(key, Err(anyhow::anyhow!("bad stream")), |_| true).is_none());
+        assert!(record(key, Ok(None), |_| true).is_none());
+        // The paired record still answers.
+        let pair = Tgi {
+            group: 0x0800_0000,
+            ..key
+        };
+        let found = find_product(key, |asked| {
+            Ok(if asked == pair {
+                Some(Product::new(asked, objd::Object::default()))
+            } else {
+                damaged()
+            })
+        });
+        assert_eq!(found.unwrap().map(|product| product.key), Some(pair));
+    }
+
+    /// A record of one design, with the first key of its table as the model.
+    fn stored(price: f32, design: &[u8], model: Tgi) -> Vec<u8> {
+        let mut body = 1u32.to_le_bytes().to_vec();
+        body.push(1);
+        body.extend((design.len() as u32).to_le_bytes());
+        body.extend(design);
+        body.extend(5u32.to_le_bytes());
+        body.extend(10u32.to_le_bytes());
+        body.extend([0; 18]);
+        body.extend(price.to_le_bytes());
+        body.extend([0; 27 + 62]);
+        let mut bytes = Vec::new();
+        for word in [0x15, 4 + body.len() as u32, 4 + 16] {
+            bytes.extend(word.to_le_bytes());
+        }
+        bytes.extend(body);
+        for word in [1, model.type_id, model.group] {
+            bytes.extend(word.to_le_bytes());
+        }
+        bytes.extend(model.instance.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn lists_and_lookups_answer_with_the_record_of_the_highest_package() -> Result<()> {
+        let objd = |group, instance| Tgi {
+            type_id: types::OBJD,
+            group,
+            instance,
+        };
+        let model = |instance| Tgi {
+            type_id: types::OBJK,
+            group: 0,
+            instance,
+        };
+        const PAIRED: u32 = 0x0800_0000;
+        const CUSTOM: u32 = 0x0100_0000;
+        let priced = |price| stored(price, b"", model(1));
+        let temp = tempfile::tempdir()?;
+        let source = |name: &str, priority, records: &[(Tgi, Vec<u8>)]| -> Result<_> {
+            let mut writer = oh_dbpf::PackageWriter::new();
+            for (key, bytes) in records {
+                writer.add(*key, bytes, false)?;
+            }
+            let path = temp.path().join(name);
+            std::fs::write(&path, writer.finish()?)?;
+            Ok(oh_vfs::Source::new(path, priority))
+        };
+        let game = source(
+            "game.package",
+            0,
+            &[
+                (objd(0, 1), priced(10.)),
+                (objd(0, 2), priced(10.)),
+                (objd(PAIRED, 3), priced(10.)),
+                (model(1), Vec::new()),
+            ],
+        )?;
+        let mods = source(
+            "mod.package",
+            500,
+            &[
+                (objd(0, 1), priced(20.)),
+                (objd(0, 2), vec![0x15, 0, 0]),
+                (objd(CUSTOM, 4), priced(20.)),
+                (objd(CUSTOM, 5), stored(20., b"", model(9))),
+            ],
+        )?;
+        let store = source("store.package", -1200, &[(objd(0, 6), priced(30.))])?;
+        let installed = Vfs::new(vec![game.clone()])?;
+        let player = Vfs::new(vec![game, mods, store])?;
+
+        let look = |key| {
+            let found = find_product(key, |key| Ok(installed_product(&player, key)));
+            found.unwrap().map(|found| (found.key, found.object.price))
+        };
+        assert_eq!(look(objd(0, 1)), Some((objd(0, 1), 20.)));
+        // The game's own copy does not stand in for the damaged one.
+        assert_eq!(look(objd(0, 2)), None);
+        // A product carries its own key, not the one that was asked for.
+        assert_eq!(look(objd(0, 3)), Some((objd(PAIRED, 3), 10.)));
+        assert_eq!(look(objd(CUSTOM, 4)), Some((objd(CUSTOM, 4), 20.)));
+        assert_eq!(look(objd(CUSTOM, 5)), None);
+        assert_eq!(look(objd(0, 6)), Some((objd(0, 6), 30.)));
+
+        let listed: Vec<_> = lists::object_products(&installed, &player)
+            .iter()
+            .map(|row| (row.key, row.object.price))
+            .collect();
+        assert_eq!(listed, [(objd(0, 1), 20.), (objd(PAIRED, 3), 10.)]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_damaged_design_in_a_whole_record_is_an_empty_string() {
+        let key = Tgi {
+            type_id: types::OBJD,
+            group: 0,
+            instance: 8,
+        };
+        let whole = stored(10., b"<preset/>", key);
+        let damaged = stored(10., b"B\0\x01", key);
+        for bytes in [&whole, &damaged] {
+            let product = record(key, Ok(Some(Cow::Borrowed(bytes))), |_| true);
+            assert_eq!(product.unwrap().object.preset_ids, [5]);
+        }
+        let text = |bytes| presets::embedded_xml(key, Ok(Cow::Borrowed(bytes)), 0);
+        assert!(text(&whole[..]).is_some());
+        assert_eq!(text(&damaged[..]), None);
+        let closed = Err(anyhow::anyhow!("in use"));
+        assert_eq!(presets::embedded_xml(key, closed, 0), None);
     }
 
     #[test]

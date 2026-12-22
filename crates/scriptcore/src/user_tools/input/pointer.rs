@@ -203,7 +203,7 @@ pub(crate) fn mouse(event: u32, x: f32, y: f32, button: u32, mask: u32) {
                 .and_then(Hit::object)
                 .filter(|item| !crate::saved_native_reader::is_stair_object(item.id))
             {
-                tool_edit::delete(item.id, false);
+                tool_edit::delete(item.id, false, false);
             } else if let Some(gesture) = action.gesture() {
                 tool_edit::build(gesture);
             }
@@ -304,7 +304,8 @@ pub(super) fn delete_held(choice: &Arc<Choice>) {
         let removed = if choice.id == 28 {
             tool_edit::delete_world(id)
         } else {
-            tool_edit::delete(id, true)
+            let stowed = same(choice, |tool| tool.take_stowed()).unwrap_or(false);
+            tool_edit::delete(id, true, stowed)
         };
         if removed {
             release(choice, id);
@@ -442,7 +443,11 @@ impl Action {
                 return;
             }
             if hand::hand_attach(object.id, false) {
-                events::pickup(object.id, false, object.key.unwrap_or(EMPTY));
+                events::pickup(
+                    object.id,
+                    events::Pickup::Grabbed,
+                    object.key.unwrap_or(EMPTY),
+                );
             }
             return;
         };
@@ -460,9 +465,24 @@ impl Action {
             }
             let placed = match snap {
                 Some(pose) => tool_edit::place_in_slot(id, pose, created),
-                None => tool_edit::place(id, point, created, self.turn, self.choice.id == 28),
+                None => tool_edit::place(
+                    id,
+                    point,
+                    created,
+                    self.turn,
+                    self.choice.id == 28,
+                    self.hit.is_some_and(|h| h.kind == kind::WALL),
+                ),
             };
-            if placed {
+            if placed == tool_edit::Placing::CannotAfford {
+                // The object stays in the hand, and nothing else is told.
+                if drop && hand::hand_object() == id {
+                    hand::hand_attach(id, false);
+                }
+                events::cannot_afford(point);
+                return;
+            }
+            if placed == tool_edit::Placing::Done {
                 release(&self.choice, id);
                 if self.inventory != 0 {
                     events::world(67, id, u64::MAX);

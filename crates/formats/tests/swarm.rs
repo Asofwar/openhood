@@ -1,5 +1,5 @@
 use oh_dbpf::Package;
-use oh_formats::swarm::{particle_effect, CommandTarget, Error, RESOURCE_KEY};
+use oh_formats::swarm::{particle_effect, CommandTarget, Error, Library, RESOURCE_KEY};
 use proptest::prelude::*;
 
 fn synthetic_swarm(component_kind: u8) -> Vec<u8> {
@@ -38,6 +38,8 @@ fn binds_named_visual_components_to_particle_rows() {
     assert_eq!(selected.components[0].emitter, 0);
     assert_eq!(selected.emitters[0].draw.primary, 0x0123_4567_89ab_cdef);
     assert!(particle_effect(&data, "other").unwrap().is_none());
+    let library = Library::read(&data).unwrap();
+    assert_eq!(library.names().collect::<Vec<_>>(), ["fixture_effect"]);
 }
 
 #[test]

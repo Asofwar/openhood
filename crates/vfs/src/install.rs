@@ -7,7 +7,9 @@ use std::{
 use anyhow::{ensure, Context, Result};
 use glob::{MatchOptions, Pattern};
 
-use crate::{find_packages, find_user_packages, log_once, mount_order, Source, MODS, STORE};
+use crate::{
+    find_packages, find_user_packages, log_once, mount_order, name_download, Source, MODS, STORE,
+};
 
 const MATCH_OPTIONS: MatchOptions = MatchOptions {
     case_sensitive: false,
@@ -264,6 +266,7 @@ struct Rule {
 }
 
 fn read_rules(scope: &Path, path: &Path) -> Result<Option<Vec<Rule>>> {
+    name_download(path);
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),

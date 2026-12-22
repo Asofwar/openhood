@@ -13,7 +13,10 @@ use oh_formats::swarm::{ComponentPlacement, Metaparticle, ParticleEffect, PathPo
 use oh_world::particles::{ParticleDrawable, ParticlePose, ParticleRandom};
 
 use super::graph::{compose, Graph, Host, View};
-use super::surface::{supported_storey, Surfaces, PLANE_SURFACE, SURFACE_COLLIDES};
+use super::surface::{
+    place_on_ground, report_groundless, supported_snow, supported_storey, Surfaces, PLANE_SURFACE,
+    SURFACE_COLLIDES,
+};
 
 /// Integration steps never exceed one fifteenth of a second.
 const STEP: f32 = 1. / 15.;
@@ -97,6 +100,7 @@ pub(super) fn validate(m: &Metaparticle, placement: &ComponentPlacement) -> Resu
     for surface in &env.surfaces {
         ensure!(
             (supported_storey(surface)
+                || supported_snow(surface)
                 || surface.id == PLANE_SURFACE
                     && surface.points.len() == 3
                     && surface.flags == SURFACE_COLLIDES)
@@ -130,9 +134,10 @@ pub(super) fn validate(m: &Metaparticle, placement: &ComponentPlacement) -> Resu
 /// Per-frame inputs of one occurrence.
 #[derive(Clone, Copy)]
 pub(super) struct Frame {
-    /// The owner's world pose, in the convention of [`Graph`].
+    /// The moving frame the particles live in, in the convention of [`Graph`].
+    /// TS3W has one only aboard a houseboat; everywhere else it is the world.
     pub(super) pose: ParticlePose,
-    /// The component transform in the Swarm basis of the owner.
+    /// The component transform in the Swarm basis of `pose`.
     pub(super) local: ParticlePose,
     /// Emit, size and alpha multipliers of the current LOD band.
     pub(super) lod: [f32; 3],
@@ -268,6 +273,25 @@ struct Particle {
     killed_by: Option<usize>,
 }
 
+/// When the last particle of the row is dead at the latest, or `None` if only
+/// a stop ends it. What its child visuals still show then is not counted.
+pub(super) fn lifespan(m: &Metaparticle) -> Option<f32> {
+    let endless = m.flags & (MAINTAIN | CLAMP_TO_CYCLE) != 0
+        || m.flags & (BURST | HOLD_LAST_CYCLE) == HOLD_LAST_CYCLE;
+    if endless {
+        return None;
+    }
+    let cycles = [m.rate_period, m.rate_cycles as f32];
+    let burst = m.flags & BURST != 0;
+    super::emitter::emission_span(
+        cycles,
+        burst,
+        m.emit.delay,
+        m.emit.retrigger,
+        m.emit.lifetime,
+    )
+}
+
 /// A started child visual and the world pose it was last given.
 pub(super) struct Child {
     pub(super) graph: Graph,
@@ -285,7 +309,7 @@ impl Child {
         mixer: &mut ObjectSounds,
         host: &mut dyn Host,
     ) -> Result<Self> {
-        let mut graph = Graph::new(source, host)?;
+        let mut graph = Graph::again(source, host)?;
         let pose = child_pose(owner, &placed(position));
         graph.start(mixer, Some(pose), rng)?;
         Ok(Self { graph, pose })
@@ -350,13 +374,13 @@ impl Meta {
             .get(index)
             .context("invalid metaparticle reference")?;
         let component = super::graph::resolve(host, &m.component)?;
-        let death = super::graph::resolve(host, &m.death_component)?;
+        let death = super::graph::resolve_ownerless(host, &m.death_component)?;
         validate(m, placement)?;
         let surface_deaths = m
             .environment
             .surfaces
             .iter()
-            .map(|s| super::graph::resolve(host, &s.death_effect))
+            .map(|s| super::graph::resolve_ownerless(host, &s.death_effect))
             .collect::<Result<_>>()?;
         Ok(Self {
             scales: [
@@ -443,12 +467,12 @@ impl Meta {
             .get(index)
             .context("invalid metaparticle state")?;
         let component = super::graph::resolve(host, &row.component)?;
-        let death = super::graph::resolve(host, &row.death_component)?;
+        let death = super::graph::resolve_ownerless(host, &row.death_component)?;
         let surface_deaths = row
             .environment
             .surfaces
             .iter()
-            .map(|s| super::graph::resolve(host, &s.death_effect))
+            .map(|s| super::graph::resolve_ownerless(host, &s.death_effect))
             .collect::<Result<_>>()?;
         self.index = index;
         self.component = component;
@@ -715,14 +739,14 @@ impl Meta {
         }
     }
 
-    /// Initializes a particle and returns `None` if it cannot live.
+    /// Initializes a particle and returns `None` if it has no ground to lie on.
     fn spawn(
         &mut self,
         frame: &Frame,
         rng: &mut ParticleRandom,
         mixer: &mut ObjectSounds,
         host: &mut dyn Host,
-    ) -> Result<Particle> {
+    ) -> Result<Option<Particle>> {
         if let Some(index) = self.states.pop_front() {
             self.select_state(host, index)?;
         }
@@ -783,12 +807,19 @@ impl Meta {
             size *= scale;
         }
         position = transform_point(&frame.local, position);
+        if m.flags & SURFACES != 0 {
+            let surfaces = &m.environment.surfaces;
+            if let Err(error) = place_on_ground(surfaces, frame, &mut position, host) {
+                report_groundless(&error);
+                return Ok(None);
+            }
+        }
         velocity = rotate(&rotation, velocity);
         let heading = (m.align_mode == 0)
             .then(|| fast_atan2(rotation[1][0], rotation[0][0]) / std::f32::consts::TAU);
         let child = match &self.component {
             Some(source) => {
-                let mut graph = Graph::new(source.clone(), host)?;
+                let mut graph = Graph::again(source.clone(), host)?;
                 if let Some(model) = self.controls.model {
                     graph.integer_parameter(0, &[model as i32]);
                 }
@@ -810,7 +841,7 @@ impl Meta {
         } else {
             [Walk::default(); 2]
         };
-        Ok(Particle {
+        Ok(Some(Particle {
             born_in: self.index,
             age: 0.,
             lifetime,
@@ -823,7 +854,7 @@ impl Meta {
             walks,
             child,
             killed_by: None,
-        })
+        }))
     }
 
     /// Creates, advances and keeps one particle, or retires it at once.
@@ -835,7 +866,9 @@ impl Meta {
         mixer: &mut ObjectSounds,
         host: &mut dyn Host,
     ) -> Result<()> {
-        let particle = self.spawn(frame, rng, mixer, host)?;
+        let Some(particle) = self.spawn(frame, rng, mixer, host)? else {
+            return Ok(());
+        };
         self.particles.push(particle);
         let index = self.particles.len() - 1;
         if !self.step(index, age, rng)? {
@@ -1087,7 +1120,6 @@ impl Meta {
                     })
                 });
                 child.pose = child_pose(frame.pose, &transform);
-                child.graph.set_particle_pose(frame.pose, transform);
                 let alpha = sample(&m.alpha, phase, 1.) * self.alpha * particle.alpha;
                 let color = sample_color(&m.color, phase);
                 let rgb: [f32; 3] = std::array::from_fn(|i| {
@@ -1517,6 +1549,65 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_snow_surface_puts_a_newborn_metaparticle_on_the_ground() -> Result<()> {
+        let mut host = host();
+        host.ground = Some([10., 0., 0.]);
+        let mut sprites = super::super::emitter::tests::row(0);
+        sprites.emitter.rate = vec![20.];
+        host.effects.insert(
+            "child".into(),
+            super::super::emitter::tests::visual(sprites),
+        );
+        let mut m = row(BURST | SURFACES, "child");
+        (m.rate, m.rate_cycles) = (vec![1.], 1);
+        m.environment
+            .surfaces
+            .push(super::super::emitter::tests::snow(2, Some(0.5)));
+        let mut meta = meta(m, &mut host)?;
+        let (mut rng, mut mixer) = (ParticleRandom::new(1), ObjectSounds::default());
+        meta.start(&mut rng);
+        meta.advance(0.1, &FRAME, VIEW, &mut rng, &mut mixer, &mut host)?;
+        let mut heights = Vec::new();
+        meta.visit([1.; 4], &mut |_, p| heights.push(p.position[1]));
+        assert!(!heights.is_empty() && heights.iter().all(|&y| y == 10.5));
+        Ok(())
+    }
+
+    #[test]
+    fn a_flying_child_leaves_its_sprites_behind() -> Result<()> {
+        let mut host = host();
+        let mut sprites = super::super::emitter::tests::row(0);
+        sprites.emitter.rate = vec![20.];
+        host.effects.insert(
+            "child".into(),
+            super::super::emitter::tests::visual(sprites),
+        );
+        let mut m = row(BURST, "child");
+        m.rate = vec![1.];
+        m.rate_cycles = 1;
+        m.emit.direction = [[1., 0., 0.]; 2];
+        m.emit.speed = [5.; 2];
+        m.emit.lifetime = [10.; 2];
+        let mut meta = meta(m, &mut host)?;
+        let (mut rng, mut mixer) = (ParticleRandom::new(1), ObjectSounds::default());
+        meta.start(&mut rng);
+        let mut frames = Vec::new();
+        for _ in 0..10 {
+            meta.advance(0.1, &FRAME, VIEW, &mut rng, &mut mixer, &mut host)?;
+            let mut out: Vec<[f32; 3]> = Vec::new();
+            meta.visit([1.; 4], &mut |_, p| out.push(p.position));
+            frames.push(out);
+        }
+        for pair in frames.windows(2) {
+            assert_eq!(pair[0], pair[1][..pair[0].len()]);
+        }
+        let last = &frames[9];
+        let way = (last[0][0] - last[last.len() - 1][0]).abs();
+        assert!(way > 3., "{last:?}");
+        Ok(())
+    }
+
+    #[test]
     fn queued_states_are_consumed_by_births_and_keep_their_own_paths() -> Result<()> {
         let mut host = host();
         let path = |y| {
@@ -1553,7 +1644,9 @@ pub(super) mod tests {
         let mut meta = meta(row(BURST | TRACTOR, "child"), &mut host)?;
         let mut rng = ParticleRandom::new(9);
         let mut mixer = ObjectSounds::default();
-        let mut p = meta.spawn(&FRAME, &mut rng, &mut mixer, &mut host)?;
+        let mut p = meta
+            .spawn(&FRAME, &mut rng, &mut mixer, &mut host)?
+            .unwrap();
         p.age = 0.75;
         p.lifetime = 2.;
         p.velocity = [0., 4., 0.];
@@ -1625,6 +1718,39 @@ pub(super) mod tests {
         assert!(meta.particles.is_empty() && meta.lingering.is_empty());
         meta.stop(true, &mut mixer);
         assert!(!meta.is_active());
+        Ok(())
+    }
+
+    /// Nobody can stop the visual of a dead particle.
+    #[test]
+    fn death_visuals_that_lost_a_part_do_not_pile_up() -> Result<()> {
+        let mut host = host();
+        host.effects.extend(
+            super::super::graph::tests::endless_visuals()
+                .map(|(name, visual)| (name.to_owned(), visual)),
+        );
+        let dying = |death: &str| {
+            let mut dying = row(0, "child");
+            (dying.rate, dying.rate_cycles) = (vec![10.], 5);
+            dying.death_component = death.into();
+            dying
+        };
+        let error = meta(dying("stuck"), &mut host).err().unwrap();
+        assert!(
+            format!("{error:#}").contains("nobody could stop it"),
+            "{error:#}"
+        );
+        let mut meta = meta(dying("limited"), &mut host)?;
+        let (mut rng, mut mixer) = (ParticleRandom::new(1), ObjectSounds::default());
+        meta.start(&mut rng);
+        let mut most = 0;
+        for _ in 0..100 {
+            meta.advance(0.1, &FRAME, VIEW, &mut rng, &mut mixer, &mut host)?;
+            most = most.max(meta.lingering.len());
+        }
+        // Ten deaths a second, each visual lasts two and a half.
+        assert!((20..=35).contains(&most), "{most}");
+        assert!(meta.lingering.is_empty() && !meta.is_active());
         Ok(())
     }
 
@@ -1769,7 +1895,9 @@ pub(super) mod tests {
         let mut meta = meta(m, &mut host)?;
         let (mut rng, mut mixer) = (ParticleRandom::new(1), ObjectSounds::default());
         meta.start(&mut rng);
-        let particle = meta.spawn(&FRAME, &mut rng, &mut mixer, &mut host)?;
+        let particle = meta
+            .spawn(&FRAME, &mut rng, &mut mixer, &mut host)?
+            .unwrap();
         assert_eq!(particle.position, [0., 3., 0.]);
         assert_eq!(particle.lifetime, 2.);
         meta.particles.push(particle);

@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     catalog_products, display_levels, game_locale,
-    user_tools::{self, events},
+    user_tools::{self, events, funds},
 };
 use oh_dbpf::Tgi;
 use oh_world::native_objects::NativeTransform;
@@ -29,7 +29,7 @@ pub(super) use history::History;
 pub(crate) use history::{change_history, flush, replace, report, submit_finish};
 #[cfg(test)]
 pub(super) use history::{
-    delete as record_delete, placed as record_placed, restore_suspended, suspend,
+    delete as record_delete, placed as record_placed, record_realized, restore_suspended, suspend,
 };
 pub(crate) use parcel::parcel;
 pub(crate) use structure::submit_roof;
@@ -164,6 +164,22 @@ fn is_blueprint(object: &Subject) -> bool {
         .is_some_and(|product| product.build_categories & (1 << 28) != 0)
 }
 
+/// What a held object costs when it is put down. `None` refuses it. A room
+/// plan itself is free, and its furniture is paid when the room is built.
+fn cost(object: &Subject, created: bool) -> Option<f32> {
+    if !created || is_blueprint(object) {
+        return Some(0.);
+    }
+    funds::purchase(object.key)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Placing {
+    Done,
+    Invalid,
+    CannotAfford,
+}
+
 pub(crate) fn has_blueprint() -> bool {
     lot().is_some_and(|id| blueprint_candidates(id).iter().any(is_blueprint))
 }
@@ -192,7 +208,7 @@ pub(crate) fn delete_blueprints() {
     if objects.is_empty() {
         return;
     }
-    if history::delete(id, objects, true, user_tools::running())
+    if history::delete(id, objects, true, user_tools::running(), || 0., false)
         && held != 0
         && super::object_manager_id(held) == 0
     {
@@ -245,10 +261,11 @@ pub(crate) fn delete_world(id: u64) -> bool {
     let Some(manager) = subject(id).and_then(world_subject) else {
         return false;
     };
-    history::delete(manager, vec![id], false, true)
+    history::delete(manager, vec![id], false, true, || 0., false)
 }
 
-pub(crate) fn delete(id: u64, held: bool) -> bool {
+/// A `stowed` object goes to the family inventory and is not sold.
+pub(crate) fn delete(id: u64, held: bool, stowed: bool) -> bool {
     let Some(s) = subject(id) else {
         return false;
     };
@@ -258,7 +275,15 @@ pub(crate) fn delete(id: u64, held: bool) -> bool {
     if s.owner != Some(lot) || denied(s, held, true).is_some() {
         return false;
     }
-    history::delete(lot, vec![id], false, true)
+    // The scripts name the value after they heard that the hand took it.
+    let paid = || {
+        if stowed || is_blueprint(&s) {
+            0.
+        } else {
+            funds::sale(id, s.key, s.script)
+        }
+    };
+    history::delete(lot, vec![id], false, true, paid, stowed)
 }
 
 pub(crate) fn find_slot(id: u64, owner: u64, point: [f32; 3]) -> Option<NativeTransform> {
@@ -286,31 +311,39 @@ pub(crate) fn find_slot(id: u64, owner: u64, point: [f32; 3]) -> Option<NativeTr
     None
 }
 
-pub(crate) fn place_in_slot(id: u64, target: NativeTransform, created: bool) -> bool {
+pub(crate) fn place_in_slot(id: u64, target: NativeTransform, created: bool) -> Placing {
     let Some(parent) = target.parent else {
-        return false;
+        return Placing::Invalid;
     };
-    let Some(lot) = lot() else { return false };
+    let Some(lot) = lot() else {
+        return Placing::Invalid;
+    };
     let Some(item) = subject(id) else {
-        return false;
+        return Placing::Invalid;
     };
-    if item.sim || (item.script && !events::world(26, id, 0)) {
-        return false;
+    if item.sim {
+        return Placing::Invalid;
     }
     if slot_links::can_attach(id, parent.guid, parent.slot_hash, None) != 0 {
-        return false;
+        return Placing::Invalid;
+    }
+    let Some(paid) = cost(&item, created) else {
+        return Placing::CannotAfford;
+    };
+    if item.script && !events::world(26, id, 0) {
+        return Placing::Invalid;
     }
     let Ok(mut readers) = READERS.lock() else {
-        return false;
+        return Placing::Invalid;
     };
     let Some(reader) = readers.active.as_mut() else {
-        return false;
+        return Placing::Invalid;
     };
     if manager_of_object(reader, parent.guid) != Some(lot) {
-        return false;
+        return Placing::Invalid;
     }
     let Some(handle) = reader.world.handle_for_guid(id) else {
-        return false;
+        return Placing::Invalid;
     };
     let join = created && manager_of_object(reader, id) == Some(0);
     let from = if join {
@@ -319,15 +352,15 @@ pub(crate) fn place_in_slot(id: u64, target: NativeTransform, created: bool) -> 
             ..target
         };
         if super::register_created_object(reader, handle, id, lot, Some(pose)).is_none() {
-            return false;
+            return Placing::Invalid;
         }
         pose
     } else {
         if manager_of_object(reader, id) != Some(lot) {
-            return false;
+            return Placing::Invalid;
         }
         let Some(pose) = edit_pose(reader, id) else {
-            return false;
+            return Placing::Invalid;
         };
         pose
     };
@@ -343,7 +376,7 @@ pub(crate) fn place_in_slot(id: u64, target: NativeTransform, created: bool) -> 
             }
             reader.spatial_guids.retain(|&guid| guid != id);
         }
-        return false;
+        return Placing::Invalid;
     }
     let sounds = join.then(|| {
         super::scene_entry::enter(reader, id, "UserToolUtils_ForwardUserToolMouseEventImpl")
@@ -353,8 +386,9 @@ pub(crate) fn place_in_slot(id: u64, target: NativeTransform, created: bool) -> 
     if let Some(sounds) = sounds {
         super::resume_object_sounds(handle, id, sounds);
     }
-    history::placed(lot, id, from, to, created);
-    true
+    let mode = super::wall_placement::has_mode(id).then_some(1);
+    history::placed(lot, id, from, to, created, mode, paid);
+    Placing::Done
 }
 
 pub(crate) fn can_place(id: u64, target: [f32; 3], created: bool, turn: i32, world: bool) -> bool {
@@ -392,30 +426,41 @@ pub(crate) fn can_place(id: u64, target: [f32; 3], created: bool, turn: i32, wor
     super::footprints::pair::clear_at(lot, id, pose)
 }
 
-pub(crate) fn place(id: u64, target: [f32; 3], created: bool, turn: i32, world: bool) -> bool {
+/// `wall` is whether the pointer is on a wall.
+pub(crate) fn place(
+    id: u64,
+    target: [f32; 3],
+    created: bool,
+    turn: i32,
+    world: bool,
+    wall: bool,
+) -> Placing {
     let Some(lot) = (if world { world_target(target) } else { lot() }) else {
-        return false;
+        return Placing::Invalid;
     };
     let Some(s) = subject(id) else {
-        return false;
+        return Placing::Invalid;
     };
     if s.sim || (!world && local(lot, target).is_none()) {
-        return false;
+        return Placing::Invalid;
     }
     if world && !created && world_subject(s).is_none() {
-        return false;
-    }
-    if !world && s.script && !events::world(26, id, 0) {
-        return false;
+        return Placing::Invalid;
     }
     if !can_place(id, target, created, turn, world) {
-        return false;
+        return Placing::Invalid;
+    }
+    let Some(paid) = cost(&s, created) else {
+        return Placing::CannotAfford;
+    };
+    if !world && s.script && !events::world(26, id, 0) {
+        return Placing::Invalid;
     }
     let angle = turn as f32 * std::f32::consts::FRAC_PI_4;
     let Some((from, to)) = (if s.owner == Some(0) && created {
         let forward = [angle.sin(), 0., angle.cos()];
         if super::add_object_to_managers(id, lot, target, forward) == 0 {
-            return false;
+            return Placing::Invalid;
         }
         let pose = NativeTransform {
             position: target,
@@ -428,10 +473,11 @@ pub(crate) fn place(id: u64, target: [f32; 3], created: bool, turn: i32, world: 
     } else {
         None
     }) else {
-        return false;
+        return Placing::Invalid;
     };
-    history::placed(lot, id, from, to, created);
-    true
+    let mode = super::wall_placement::has_mode(id).then_some(u32::from(!wall));
+    history::placed(lot, id, from, to, created, mode, paid);
+    Placing::Done
 }
 
 pub(crate) fn preview_pose(
