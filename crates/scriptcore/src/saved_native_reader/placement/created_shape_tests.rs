@@ -297,6 +297,9 @@ fn an_object_over_several_floors_has_a_shape_on_each() {
             .collect::<Vec<_>>();
         entries.dedup();
         assert_eq!(entries, [(0, 1), (0, 2), (1, 3)]);
+
+        remove_object_from_manager(object);
+        assert_eq!(self::settled(object), None);
     });
 }
 
@@ -325,10 +328,38 @@ fn an_object_without_an_enabled_routing_area_has_no_shape() {
     });
 }
 
+/// Lets the shapes of floor 1, for which the lot has no routing data, reach
+/// into the world, so that the shapes of an object there are refused.
+fn refuse_floor_one() {
+    let mut readers = READERS.lock().unwrap();
+    let routing = readers.active.as_mut().unwrap().routing.as_mut().unwrap();
+    routing.set_footing(LOT, [6, 4], 1);
+}
+
+/// The original registers the shapes one by one.
+#[test]
+fn a_floor_that_the_lot_lacks_leaves_the_other_shapes_in_place() {
+    with_floor(|package| {
+        let object = created(vec![area(6, 0), area(6, 1)]);
+        set_object_position(object, HERE);
+        let shapes = settled(object).unwrap();
+        let on: Vec<_> = shapes.geometry.object_shapes().collect();
+        assert_eq!(on.iter().map(|s| s.level_offset).collect::<Vec<_>>(), [0]);
+        assert_eq!(free(package, HERE), Ok(false));
+        assert_eq!(free(package, THERE), Ok(true));
+
+        set_object_position(object, THERE);
+        assert_eq!(free(package, HERE), Ok(true));
+        assert_eq!(free(package, THERE), Ok(false));
+        remove_object_from_manager(object);
+        assert_eq!(free(package, THERE), Ok(true));
+    });
+}
+
 #[test]
 fn a_shape_that_is_not_established_is_unknown_only_around_its_object() {
     with_floor(|package| {
-        // The lot has no routing data for the second floor.
+        refuse_floor_one();
         let object = created(vec![area(6, 0), area(6, 1)]);
         set_object_position(object, HERE);
         assert_eq!(settled(object), None);
@@ -350,6 +381,7 @@ fn a_lock_on_an_object_without_an_established_shape_is_kept() {
     use crate::saved_native_reader::change_footprint_lock;
     use oh_world::native_objects::FootprintLockChange::{Add, Clear};
     with_floor(|package| {
+        refuse_floor_one();
         let object = created(vec![area(6, 0), area(6, 1)]);
         set_object_position(object, HERE);
         let seen = || {
@@ -371,6 +403,7 @@ fn a_lock_on_an_object_without_an_established_shape_is_kept() {
 #[test]
 fn a_created_loose_vehicle_leaves_its_shape_where_it_was_registered() {
     with_floor(|package| {
+        refuse_floor_one();
         for areas in [vec![area(6, 0)], vec![area(6, 0), area(6, 1)]] {
             let closed = if areas.len() == 1 {
                 Ok(false)
@@ -395,6 +428,7 @@ fn a_created_loose_vehicle_leaves_its_shape_where_it_was_registered() {
 #[test]
 fn a_refused_shape_is_unknown_only_on_its_own_floors() {
     with_floor(|package| {
+        refuse_floor_one();
         // Floor 0 is the only one with routing data.
         let object = created(vec![area(6, 1)]);
         set_object_position(object, HERE);

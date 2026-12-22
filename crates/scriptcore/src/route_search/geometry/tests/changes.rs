@@ -485,3 +485,51 @@ fn an_owner_on_another_level_leaves_its_old_floor() {
         [polygon]
     );
 }
+
+/// A created object has a shape of its own on each floor.
+#[cfg(native_stubs)]
+#[test]
+fn an_arriving_owner_closes_the_cells_of_each_shape_on_its_own_floor() {
+    let mut lot = object_lot();
+    let mut upper = crate::route_search::geometry::Level::clone(&lot.levels[0]);
+    upper.floor = 0;
+    upper.entries.clear();
+    upper.nodes.clear();
+    upper.masks.clear();
+    lot.levels.push(std::sync::Arc::new(upper));
+    let moved = [102].into();
+    let none = Default::default();
+    lot.update(&moved, &none, &none, &Default::default());
+    let mut geometry = oh_formats::lot_routing::Geometry::default();
+    let mut entries = Vec::new();
+    for (floor, x) in [(-1, 1.0), (0, 3.0)] {
+        let square = vec![[x, 1.0], [x + 0.05, 1.0], [x + 0.05, 1.05], [x, 1.05]];
+        let (mut own, _) = lot.register.extract(2).unwrap();
+        own.shapes_mut()[0].groups[0] = oh_formats::lot_routing::ShapeGroup::new(vec![square]);
+        let geometry_id = geometry.append(&own) + 1;
+        let metadata = 0;
+        entries.push((
+            floor,
+            oh_formats::lot_routing::LevelGeometryRef {
+                geometry_id,
+                metadata,
+            },
+        ));
+    }
+    let settled = crate::saved_world_routing::Settled {
+        lot: 0x77,
+        level: -1,
+        geometry,
+        entries,
+    };
+    lot.settle([&settled].into_iter());
+    let closed = |x, floor| {
+        let square = [[x, 1.0], [x + 0.05, 1.0], [x + 0.05, 1.05], [x, 1.05]];
+        let cache = PortalCheckCache::default();
+        let probe = crate::route_search::world_candidate::Probe::Convex(&square);
+        let hits = lot.active_footprints_in(floor, probe, false, &cache);
+        hits.unwrap().iter().any(|&(_, owner)| owner == 102)
+    };
+    let found = [-1, 0].map(|floor| [closed(1.0, floor), closed(3.0, floor)]);
+    assert_eq!(found, [[true, false], [false, true]]);
+}

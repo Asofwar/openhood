@@ -193,14 +193,16 @@ impl SavedWorldRouting {
     /// Registers the shapes of a created object where the object stands. Such
     /// an owner has no saved shape, so every change builds its shapes anew.
     ///
-    /// After an error the caller suspends the shape.
+    /// A floor without routing data gets no shape, as the original gives each
+    /// its own; the result tells whether every shape has its floor. After an
+    /// error the caller suspends the shape.
     #[track_caller]
     pub(crate) fn register_created(
         &mut self,
         owner: u64,
         (lot, level): (u64, i32),
         mut shapes: Vec<FirstShape>,
-    ) -> Result<(), &'static str> {
+    ) -> Result<bool, &'static str> {
         let to = *self.placement(lot).ok_or("other_lot")?;
         let target = self.shape_spaces.get(&lot).ok_or("other_lot")?;
         let outlines = shapes.iter_mut().flat_map(|first| &mut first.outlines);
@@ -213,10 +215,17 @@ impl SavedWorldRouting {
         }
         let mut geometry = Geometry::default();
         let mut entries = Vec::new();
+        let base = self.footings.get(&lot).map(|footing| footing.base);
+        let mut complete = true;
         for first in shapes {
             let floor = level.wrapping_add(i32::from(first.level_offset));
             if !target.levels.iter().any(|space| space.floor == floor) {
-                return Err("other_level");
+                // The shape on the base level is in the world as well.
+                if base.map_or(true, |base| base == floor) {
+                    return Err("other_level");
+                }
+                complete = false;
+                continue;
             }
             let (shape, own) = first.build(owner, lot, floor);
             let by = geometry.append(&shape);
@@ -225,6 +234,9 @@ impl SavedWorldRouting {
                 (floor, entry)
             }));
         }
+        if entries.is_empty() {
+            return Err("other_level");
+        }
         let settled = Settled {
             lot,
             level,
@@ -232,7 +244,7 @@ impl SavedWorldRouting {
             entries,
         };
         if self.settled.get(&owner) == Some(&settled) && !self.stale_shapes.contains(&owner) {
-            return Ok(());
+            return Ok(complete);
         }
         self.mark_shapes_stale(owner);
         self.settled.insert(owner, settled);
@@ -250,7 +262,7 @@ impl SavedWorldRouting {
             return Err("refresh");
         }
         self.stale_shapes.remove(&owner);
-        Ok(())
+        Ok(complete)
     }
 
     /// Takes out what [`Self::register_created`] or [`Self::suspend_created`]

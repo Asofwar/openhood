@@ -376,7 +376,16 @@ impl SavedWorldRouting {
         let was_misplaced = self.misplaced.contains_key(&owner);
         self.withdraw_shapes(owner);
         if let Some(reach) = reach {
-            self.blockers.limit(owner, reach.center, reach.world);
+            // Only the shape on the base level of a lot is in the world too.
+            let base = lot.and_then(|lot| self.footings.get(&lot)).map(|f| f.base);
+            if base
+                .zip(reach.floors)
+                .is_some_and(|(base, [low, high])| !(low..=high).contains(&base))
+            {
+                self.blockers.resolved(owner);
+            } else {
+                self.blockers.limit(owner, reach.center, reach.world);
+            }
         }
         let misplaced = (known || reach.is_some()) && shaped;
         if misplaced {
