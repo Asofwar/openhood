@@ -17,10 +17,17 @@ pub fn active_lot_objects_high_lod(game: &Path, user: &Path) -> Result<Option<bo
     selected_flag(game, user, "ForceActiveLotObjectsToHighLOD")
 }
 
-/// Reads the camera speed, in metres per second, above which the selected
-/// `MaxActiveLots` setting keeps the detailed lots as they are.
-pub fn camera_speed_threshold(game: &Path, user: &Path) -> Result<Option<f32>> {
-    selected_property(game, user, "CameraSpeedThreshold")
+/// Reads the camera speed, in metres per second, above which a game with one
+/// detailed lot (`MaxActiveLots = 1`) keeps that lot. The profile may ask for
+/// more lots and a higher speed, which only suits a renderer that shows them.
+pub fn one_lot_camera_speed(game: &Path) -> Result<Option<f32>> {
+    read_graphics_rules(game, SPEED, parse_one_lot_speed)
+}
+
+const SPEED: &str = "CameraSpeedThreshold";
+
+fn parse_one_lot_speed(rules: &str) -> Result<Option<f32>> {
+    parse_property(rules, SPEED, "[options]\nmaxactivelots = 1\n", "")
 }
 
 fn selected_flag(game: &Path, user: &Path, property: &str) -> Result<Option<bool>> {
@@ -190,7 +197,8 @@ option MaxActiveLots
         prop $ConfigGroup CameraSpeedThreshold 24.0
 end
 ";
-        let speed = |options| parse_property::<f32>(rules, "CameraSpeedThreshold", options, "");
+        assert_eq!(parse_one_lot_speed(rules)?, Some(1.5));
+        let speed = |options| parse_property::<f32>(rules, SPEED, options, "");
         assert_eq!(speed("[options]\nmaxactivelots = 1\n")?, Some(1.5));
         assert_eq!(speed("[options]\nmaxactivelots = 6\n")?, Some(24.));
         assert_eq!(speed("[options]\nmaxactivelots = 5\n")?, None);

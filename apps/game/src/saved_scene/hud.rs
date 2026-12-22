@@ -298,6 +298,11 @@ impl Layer {
         }
     }
 
+    /// The Sims whose portraits the last painted frame had to render.
+    pub(super) fn portrait_subjects(&self) -> impl Iterator<Item = u64> + '_ {
+        self.portraits.subjects.iter().copied()
+    }
+
     pub(super) fn set_portrait_models(&mut self, models: &[super::sims::portrait::ModelId]) {
         self.portraits.models.clear();
         self.portraits.models.extend_from_slice(models);

@@ -13,7 +13,9 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use oh_scriptcore::SavedLotSelection;
+use oh_scriptcore::{
+    lot_focus::PointOnHouseboatV1, saved_camera::SavedCameraView, SavedLotSelection,
+};
 use oh_world::lot_lighting_job::FRAME_BUDGET;
 
 use super::{
@@ -26,8 +28,8 @@ use super::{
 const NEAR: f32 = 70.;
 /// Taken off the squared distance of the lot that is shown already.
 const KEEP: f32 = 8.;
-/// Metres per second above which the choice stays as it is, for a profile
-/// with one active lot. The profile's own value goes first.
+/// Metres per second above which the choice stays as it is, when the rules of
+/// the game do not name the speed for one active lot.
 const SPEED_THRESHOLD: f32 = 1.;
 /// World updates whose camera speeds are averaged.
 const SPEEDS: usize = 10;
@@ -103,13 +105,27 @@ fn places(selections: &BTreeMap<u64, SavedLotSelection>) -> Result<BTreeMap<u64,
 pub(super) struct Seen {
     /// Seconds since the previous frame.
     pub seconds: f32,
-    pub eye: [f32; 3],
-    /// The world point the camera looks at.
-    pub target: [f32; 3],
+    pub pose: SavedCameraView,
+    /// The point of the ground that the camera looks at. Without one, as when
+    /// it looks at the sky, the window keeps its lot.
+    pub target: Option<[f32; 3]>,
     /// The scripts' active lot, or zero.
     pub active: u64,
     /// Whether the active lot is in Build, Buy or Blueprint mode.
     pub editing: bool,
+}
+
+/// Where a camera looks. The camera of the scripts moves with its target. The
+/// window's own one keeps a target at a fixed distance, which tells nothing.
+fn looked_at(
+    own: Option<SavedCameraView>,
+    scripted: Option<SavedCameraView>,
+    ground: impl Fn(&SavedCameraView) -> Option<[f32; 3]>,
+) -> Option<(SavedCameraView, Option<[f32; 3]>)> {
+    match own {
+        Some(pose) => Some((pose, ground(&pose))),
+        None => scripted.map(|pose| (pose, Some(pose.target))),
+    }
 }
 
 /// What the render worker remembers about the camera between live frames.
@@ -124,20 +140,24 @@ impl View {
     pub(super) fn open(
         game: &Path,
         selections: &BTreeMap<u64, SavedLotSelection>,
+        sources: LiveSceneSources,
         home: u64,
     ) -> Self {
+        let mut view = Self::with_places(game, selections, home);
+        view.lots.on_houseboat = Some(sources.point_on_houseboat);
+        view
+    }
+
+    fn with_places(game: &Path, selections: &BTreeMap<u64, SavedLotSelection>, home: u64) -> Self {
         let places = places(selections).unwrap_or_else(|error| {
             eprintln!("The window keeps its lot, the lots of the world have no places: {error:#}");
             BTreeMap::new()
         });
-        let user = std::env::var_os("OPENHOOD_USER_DIR").filter(|dir| !dir.is_empty());
-        let threshold = user.map_or(Ok(None), |user| {
-            oh_assets::camera_profile::camera_speed_threshold(game, Path::new(&user))
-        });
-        let threshold = threshold.unwrap_or_else(|error| {
-            eprintln!("Could not select the camera speed threshold: {error:#}");
-            None
-        });
+        let threshold =
+            oh_assets::camera_profile::one_lot_camera_speed(game).unwrap_or_else(|error| {
+                eprintln!("Could not select the camera speed threshold: {error:#}");
+                None
+            });
         Self {
             lots: ViewLot::new(places, threshold.unwrap_or(SPEED_THRESHOLD), home),
             last_frame: Instant::now(),
@@ -145,8 +165,15 @@ impl View {
         }
     }
 
+    /// Whether each live frame draws the lot: the window shows it or is about
+    /// to. Any other draw would lack the live state and hide its Sims.
+    pub(super) fn draws(&self, lot: u64, shown: u64) -> bool {
+        lot == shown || self.settling.is_some_and(|(settling, _)| settling == lot)
+    }
+
     /// What the camera of the window or of the scripts looks at. Nothing while
-    /// a Sim is being made, which happens outside the world.
+    /// a Sim is being made, which happens outside the world, and while the
+    /// scripts hold the detailed lots as they are.
     pub(super) fn seen(
         &mut self,
         renderer: &SavedSceneRenderer,
@@ -157,17 +184,22 @@ impl View {
         let window = renderer.window.as_ref().map(window::Surface::lock);
         let own = window.transpose()?.and_then(|window| window.own_pose());
         let camera = sources.applied_camera()?;
-        if camera.is_some_and(|camera| camera.cas != 0) {
+        if camera.is_some_and(|camera| camera.cas != 0) || (sources.lots_frozen)() != 0 {
             return Ok(None);
         }
-        let Some(pose) = own.or(camera.map(|camera| camera.optics.pose)) else {
+        let scripted = camera.map(|camera| camera.optics.pose);
+        let ground = |pose: &SavedCameraView| {
+            let mut point = [0.; 3];
+            ((sources.ground_in_view)(Some(pose), Some(&mut point)) == 1).then_some(point)
+        };
+        let Some((pose, target)) = looked_at(own, scripted, ground) else {
             return Ok(None);
         };
         let edited = (sources.edited_lot)();
         Ok(Some(Seen {
             seconds,
-            eye: pose.eye,
-            target: pose.target,
+            pose,
+            target,
             active: match edited {
                 0 => sources.lot_focus()?.map_or(0, |focus| focus.active),
                 lot => lot,
@@ -214,7 +246,7 @@ impl View {
                 lot.particle_position(point, false)
                     .map(glam::Vec3::from_array)
             };
-            let pose = local(seen.eye).zip(local(seen.target));
+            let pose = local(seen.pose.eye).zip(local(seen.pose.target));
             let start = lot.start;
             if let Some((eye, target)) = pose {
                 lot.start.aim_at(eye, target);
@@ -290,6 +322,8 @@ fn show(renderer: &mut SavedSceneRenderer, old: u64, new: u64) -> Result<()> {
 
 struct ViewLot {
     places: BTreeMap<u64, Place>,
+    /// A houseboat moves, while its place is the one the simulation keeps.
+    on_houseboat: Option<PointOnHouseboatV1>,
     /// Metres per second above which the choice stays as it is.
     speed_limit: f32,
     last_target: Option<[f32; 3]>,
@@ -303,6 +337,7 @@ impl ViewLot {
     fn new(places: BTreeMap<u64, Place>, speed_limit: f32, home: u64) -> Self {
         Self {
             places,
+            on_houseboat: None,
             speed_limit,
             last_target: None,
             speeds: VecDeque::new(),
@@ -319,8 +354,18 @@ impl ViewLot {
         }
         let mut best: Option<(u32, f32, u64)> = None;
         for (&lot, place) in &self.places {
-            let outside = place.outside(seen.target);
-            let priority = if lot == seen.active && (seen.editing || place.houseboat) {
+            let held = lot == seen.active && (seen.editing || place.houseboat);
+            let outside = match seen.target {
+                Some(mut target) => {
+                    if let Some(on_houseboat) = self.on_houseboat.filter(|_| place.houseboat) {
+                        on_houseboat(lot, Some(&mut target));
+                    }
+                    place.outside(target)
+                }
+                None if held => 0.,
+                None => continue,
+            };
+            let priority = if held {
                 ACTIVE
             } else if outside == 0. {
                 CAMERA
@@ -361,8 +406,9 @@ impl ViewLot {
     }
 
     fn moving(&mut self, seen: Seen) -> bool {
-        if let Some(last) = self.last_target.replace(seen.target) {
-            let travel = glam::Vec3::from_array(last).distance(seen.target.into());
+        let last = std::mem::replace(&mut self.last_target, seen.target);
+        if let Some((last, target)) = last.zip(seen.target) {
+            let travel = glam::Vec3::from_array(last).distance(target.into());
             if travel.is_finite() && seen.seconds > 0. {
                 if self.speeds.len() == SPEEDS {
                     self.speeds.pop_front();
@@ -399,9 +445,88 @@ mod tests {
     fn at(x: f32) -> Seen {
         Seen {
             seconds: 0.02,
-            target: [x, 5., 10.],
+            target: Some([x, 5., 10.]),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn the_wheel_brings_the_house_nearer_and_the_window_keeps_it() {
+        // Flat ground at 0 m, the eye 45 degrees above it.
+        let ground = |pose: &SavedCameraView| {
+            let fall = pose.eye[1] - pose.target[1];
+            let part = pose.eye[1] / fall;
+            (fall > 0.).then(|| {
+                std::array::from_fn(|i| pose.eye[i] + (pose.target[i] - pose.eye[i]) * part)
+            })
+        };
+        let mut view = town(f32::MAX);
+        for height in [21., 10., 4., 2.] {
+            // The window's own camera keeps its target 30 m away.
+            let eye = [15. - height, height, 10.];
+            let pose = SavedCameraView {
+                eye,
+                target: [eye[0] + 21.2, eye[1] - 21.2, eye[2]],
+            };
+            let (pose, target) = looked_at(Some(pose), None, ground).unwrap();
+            let seen = Seen {
+                seconds: 0.02,
+                pose,
+                target,
+                ..Default::default()
+            };
+            assert_eq!(view.choose(seen, HOME, |_| 0), HOME, "{height} m");
+        }
+        // The scripts move their target themselves.
+        let scripted = SavedCameraView {
+            eye: [0., 20., 0.],
+            target: [50., 0., 10.],
+        };
+        let (_, target) = looked_at(None, Some(scripted), ground).unwrap();
+        assert_eq!(target, Some(scripted.target));
+    }
+
+    #[test]
+    fn a_look_at_the_sky_changes_nothing_but_an_edited_lot_still_holds() {
+        let mut view = town(f32::MAX);
+        assert_eq!(view.choose(at(50.), HOME, home_only), NEXT);
+        let sky = Seen {
+            seconds: 0.02,
+            ..Default::default()
+        };
+        assert_eq!(view.choose(sky, NEXT, home_only), NEXT);
+        let edited = Seen {
+            active: HOME,
+            editing: true,
+            ..sky
+        };
+        assert_eq!(view.choose(edited, NEXT, home_only), HOME);
+    }
+
+    #[test]
+    fn a_houseboat_is_found_where_it_is_now() {
+        /// The hull has carried the next lot 500 m along x.
+        extern "system" fn moved(lot: u64, point: Option<&mut [f32; 3]>) {
+            assert_eq!(lot, NEXT);
+            point.unwrap()[0] -= 500.;
+        }
+        let mut view = town(f32::MAX);
+        view.places.get_mut(&NEXT).unwrap().houseboat = true;
+        view.on_houseboat = Some(moved);
+        assert_eq!(view.choose(at(550.), HOME, home_only), NEXT);
+        assert_eq!(view.choose(at(50.), NEXT, home_only), HOME);
+    }
+
+    #[test]
+    fn only_the_shown_and_the_next_lot_are_left_to_the_live_frames() {
+        let mut view = View {
+            lots: town(1.),
+            last_frame: Instant::now(),
+            settling: None,
+        };
+        assert!(view.draws(HOME, HOME) && !view.draws(NEXT, HOME));
+        view.settling = Some((NEXT, Instant::now()));
+        assert!(view.draws(NEXT, HOME) && !view.draws(FAR, HOME));
     }
 
     fn home_only(lot: u64) -> u32 {
@@ -525,7 +650,7 @@ mod tests {
         ));
         gpu.window = Some(surface.clone());
 
-        let mut view = View::open(game, &selections, home);
+        let mut view = View::with_places(game, &selections, home);
         let details = Mutex::new(LotDetails::new(selections.keys().copied(), home));
         assert!(details.lock().unwrap().set_priority(home, 2));
         let kept = photo_queue::Kept::default();
@@ -576,8 +701,8 @@ mod tests {
                 let eye = [target[0] + 34., target[1] + 26., target[2] + 34.];
                 let seen = Seen {
                     seconds: PACE.as_secs_f32(),
-                    eye,
-                    target,
+                    pose: SavedCameraView { eye, target },
+                    target: Some(target),
                     ..Default::default()
                 };
                 gpu.advance_loading(game, &selections, None);

@@ -358,7 +358,7 @@ mod tests {
             assert!(reader.unimplemented.is_empty());
         };
         pump();
-        assert_eq!(reader::sim_frame(23).unwrap().len(), 1);
+        let nodes_handle = reader::sim_frame(23).unwrap()[0].handle;
         assert!(reader::scene_entry::frame(23).unwrap().is_empty());
         reader::add_object_to_scene(guid);
         pump();
@@ -375,6 +375,11 @@ mod tests {
         };
         hide(1);
         assert!(reader::sim_frame(23).unwrap().is_empty());
+        // A portrait asks for the Sim, wherever it is and whether it is seen.
+        let portraits = reader::portrait_sims(&[guid, 99]).unwrap();
+        assert_eq!(portraits.len(), 1);
+        assert_eq!(portraits[0].handle, nodes_handle);
+        assert!(matches!(portraits[0].state, sim_models::State::Built(_)));
         hide(0);
         let nodes = reader::sim_frame(23).unwrap();
         assert_eq!(nodes.len(), 1);

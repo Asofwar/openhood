@@ -2267,6 +2267,14 @@ pub(super) fn private_sim_frame(objects: &[u64]) -> Option<Vec<crate::sim_frame:
     Some(nodes)
 }
 
+/// The models of Sims for their portraits. Those need neither a place in the
+/// world nor a lot that is drawn, so a Sim at work has one too.
+#[cfg(native_stubs)]
+pub(super) fn portrait_sims(sims: &[u64]) -> Option<Vec<crate::sim_frame::publish::Node>> {
+    let origin = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.], [0.; 3]];
+    sim_nodes(|_, guid| sims.contains(&guid).then_some((0, Some(origin))))
+}
+
 #[cfg(native_stubs)]
 pub(super) fn sculpture_pose(owner: u64) -> Option<crate::sim_frame::publish::Node> {
     sim_nodes(|_, guid| (owner == guid).then_some((0, None)))?.pop()

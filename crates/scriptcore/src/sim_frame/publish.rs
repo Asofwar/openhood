@@ -267,6 +267,30 @@ pub extern "system" fn oh_saved_visit_sim_frame_v4(
     visit_lot(lot, need, sink.map(Sink::V4), context)
 }
 
+/// # Safety
+/// `sims` points to `count` Sim GUIDs that stay readable during the call.
+#[cfg(native_stubs)]
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "system" fn oh_visit_portrait_sims_v1(
+    sims: *const u64,
+    count: usize,
+    need: Option<NeedSimModelV1>,
+    sink: Option<SimSinkV2>,
+    context: *mut c_void,
+) -> i32 {
+    if count == 0 {
+        return 0;
+    }
+    if sims.is_null() {
+        return -1;
+    }
+    // SAFETY: the caller lends the whole list for this synchronous visit.
+    let sims = unsafe { std::slice::from_raw_parts(sims, count) };
+    let read = || crate::saved_native_reader::portrait_sims(sims);
+    visit_sims(read, need, sink.map(Sink::V2), context)
+}
+
 #[cfg(native_stubs)]
 fn visit_lot(
     lot: u64,
@@ -274,11 +298,22 @@ fn visit_lot(
     sink: Option<Sink>,
     context: *mut c_void,
 ) -> i32 {
-    let Some(sink) = sink.filter(|_| lot != 0) else {
+    let read = || crate::saved_native_reader::sim_frame(lot);
+    visit_sims(read, need, sink.filter(|_| lot != 0), context)
+}
+
+#[cfg(native_stubs)]
+fn visit_sims(
+    read: impl Fn() -> Option<Vec<Node>> + std::panic::UnwindSafe,
+    need: Option<NeedSimModelV1>,
+    sink: Option<Sink>,
+    context: *mut c_void,
+) -> i32 {
+    let Some(sink) = sink else {
         return -1;
     };
     std::panic::catch_unwind(|| {
-        let Some(nodes) = crate::saved_native_reader::sim_frame(lot) else {
+        let Some(nodes) = read() else {
             return -1;
         };
         match visit_nodes(&nodes, crate::resources::player_vfs, need, sink, context) {

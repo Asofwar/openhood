@@ -150,6 +150,8 @@ impl Drop for ManualCamera {
 pub(super) struct Viewport {
     pub(super) scene_hidden: bool,
     pub(super) portrait_models: Vec<super::sims::portrait::ModelId>,
+    /// The Sims whose portraits the HUD renders from their models.
+    pub(super) portrait_subjects: Vec<u64>,
     pub(super) heads: super::sims::private::Images,
     pub(super) image: Option<(RenderTarget, egui::TextureId)>,
     pub(super) camera: Option<LotCamera>,
@@ -883,7 +885,11 @@ impl<'a> LiveApp<'a> {
     /// follow `advance` in the same window frame.
     fn complete(&mut self, ui: &egui::Ui, done: &step::Completed) -> Result<()> {
         let (seconds, scene_hidden) = {
-            let viewport = self.surface.lock()?;
+            let mut viewport = self.surface.lock()?;
+            viewport.portrait_subjects.clear();
+            viewport
+                .portrait_subjects
+                .extend(self.hud.portrait_subjects());
             self.hud.set_portrait_models(&viewport.portrait_models);
             self.hud.set_heads(&self.gpu, &viewport.heads);
             let seconds = viewport

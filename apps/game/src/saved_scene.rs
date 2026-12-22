@@ -21,9 +21,10 @@ use oh_scriptcore::{
     floor_marks::{VisitFloorMarksV1, VISIT_FLOOR_MARKS_V1},
     lot_focus::{
         CopyRoofRisesV1, DrawLotRoofV1, GetDarkLotV1, GetEditedLotV1, GetLiveViewV1, GetLotFocusV1,
-        LiveViewV1, LotFocusV1, RoofBuffersV1, COPY_ROOF_RISES_SYMBOL_V1, DARK_LOT_SYMBOL_V1,
-        DRAW_LOT_ROOF_SYMBOL_V1, GET_EDITED_LOT_SYMBOL_V1, GET_LIVE_VIEW_SYMBOL_V1,
-        GET_LOT_FOCUS_SYMBOL_V1,
+        LiveViewV1, LotFocusV1, LotsFrozenV1, PointOnHouseboatV1, RoofBuffersV1,
+        COPY_ROOF_RISES_SYMBOL_V1, DARK_LOT_SYMBOL_V1, DRAW_LOT_ROOF_SYMBOL_V1,
+        GET_EDITED_LOT_SYMBOL_V1, GET_LIVE_VIEW_SYMBOL_V1, GET_LOT_FOCUS_SYMBOL_V1,
+        LOTS_FROZEN_SYMBOL_V1, POINT_ON_HOUSEBOAT_SYMBOL_V1,
     },
     lot_terrain::{CopyLotTerrainV1, COPY_LOT_TERRAIN_SYMBOL_V1},
     lot_weather::{VisitLotWeatherV1, VISIT_LOT_WEATHER_V1},
@@ -32,8 +33,9 @@ use oh_scriptcore::{
         SET_PHOTO_PRODUCER_V2,
     },
     saved_camera::{
-        GetSavedCameraV4, GetWallCutawayFocusV1, SavedCameraProjection, SavedCameraView,
-        GET_SAVED_CAMERA_SYMBOL_V4, GET_WALL_CUTAWAY_FOCUS_SYMBOL_V1,
+        GetGroundInViewV1, GetSavedCameraV4, GetWallCutawayFocusV1, SavedCameraProjection,
+        SavedCameraView, GET_GROUND_IN_VIEW_SYMBOL_V1, GET_SAVED_CAMERA_SYMBOL_V4,
+        GET_WALL_CUTAWAY_FOCUS_SYMBOL_V1,
     },
     ui_frame::{SetDisplayModeV1, SET_DISPLAY_MODE_SYMBOL_V1},
     SavedLotSelection,
@@ -139,6 +141,10 @@ struct LiveSceneSources {
     focus: GetLotFocusV1,
     live_view: GetLiveViewV1,
     edited_lot: GetEditedLotV1,
+    lots_frozen: LotsFrozenV1,
+    point_on_houseboat: PointOnHouseboatV1,
+    ground_in_view: GetGroundInViewV1,
+    portrait_sims: oh_scriptcore::sim_frame::VisitPortraitSimsV1,
     lot_edits: oh_scriptcore::lot_terrain::VisitLotEditsV1,
     dark_lot: GetDarkLotV1,
     draw_roof: DrawLotRoofV1,
@@ -304,6 +310,26 @@ impl LiveSceneSources {
             focus,
             live_view,
             edited_lot,
+            // SAFETY: this versioned export takes nothing and returns a flag.
+            lots_frozen: *unsafe { library.get::<LotsFrozenV1>(LOTS_FROZEN_SYMBOL_V1) }
+                .context("find the hold on the detailed lots")?,
+            // SAFETY: the versioned export moves one point synchronously.
+            point_on_houseboat: *unsafe {
+                library.get::<PointOnHouseboatV1>(POINT_ON_HOUSEBOAT_SYMBOL_V1)
+            }
+            .context("find the frame of a houseboat")?,
+            // SAFETY: the versioned export reads one view and writes one point.
+            ground_in_view: *unsafe {
+                library.get::<GetGroundInViewV1>(GET_GROUND_IN_VIEW_SYMBOL_V1)
+            }
+            .context("find the ground in a view")?,
+            // SAFETY: the versioned visitor reads the list of Sims synchronously.
+            portrait_sims: *unsafe {
+                library.get::<oh_scriptcore::sim_frame::VisitPortraitSimsV1>(
+                    oh_scriptcore::sim_frame::PORTRAIT_SIMS_SYMBOL_V1,
+                )
+            }
+            .context("find the Sims of the portraits")?,
             // SAFETY: this versioned export visits borrowed lot resources synchronously.
             lot_edits: *unsafe { library.get(oh_scriptcore::lot_terrain::VISIT_LOT_EDITS_V1) }
                 .context("find the live lot resource visitor")?,
@@ -883,10 +909,8 @@ impl SavedSceneWorker {
                         SceneRequest::Portrait(request, reply) => {
                             let result = catch_unwind(AssertUnwindSafe(|| {
                                 let renderer = saved_renderer(&mut renderer)?;
-                                let (_, lot, sims) = renderer.lots.get_mut(&shown)
-                                    .context("missing active portrait lot")?;
                                 let validation = renderer.device.push_error_scope(wgpu::ErrorFilter::Validation);
-                                let pixels = sims.portrait(request, lot, (&renderer.device, &renderer.queue), &renderer.preview);
+                                let pixels = renderer.portrait(request, shown);
                                 if let Some(error) = pollster::block_on(validation.pop()) {
                                     return Err(error).context("validate portrait GPU work");
                                 }
@@ -899,7 +923,7 @@ impl SavedSceneWorker {
                             if let Some(Ok(renderer)) = renderer.as_mut().filter(|_| window_frame) {
                                 renderer.advance_loading(&game, &selections, live);
                                 if let Some(sources) = live {
-                                    let view = view.get_or_insert_with(|| view_lot::View::open(&game, &selections, home));
+                                    let view = view.get_or_insert_with(|| view_lot::View::open(&game, &selections, sources, home));
                                     match view.seen(renderer, sources) {
                                         Ok(Some(seen)) => shown = view.follow(
                                             renderer,
@@ -951,6 +975,11 @@ impl SavedSceneWorker {
                                     live,
                                     live.map(|sources| (sources, request.world_seconds)),
                                 )?;
+                                if let (Some(sources), Some(Ok(renderer))) =
+                                    (live.filter(|_| window_frame), renderer.as_mut())
+                                {
+                                    renderer.publish_portraits(sources, shown)?;
+                                }
                                 worker_details.lock().map_err(|_| {
                                     anyhow::anyhow!("saved lot detail lock poisoned")
                                 })?.publish_nodes(
@@ -987,7 +1016,15 @@ impl SavedSceneWorker {
                                 .lock()
                                 .ok()
                                 .and_then(|details| details.requested_revision(request.lot));
-                            if current == Some(request.revision) {
+                            let live_frames = view
+                                .as_ref()
+                                .is_some_and(|view| view.draws(request.lot, shown));
+                            if live_frames {
+                                // The next live frame draws it with its live state.
+                                if let Ok(mut details) = worker_details.lock() {
+                                    details.finish_frame(request, Status::Pending);
+                                }
+                            } else if current == Some(request.revision) {
                                 let selection = &selections[&request.lot];
                                 let result = if request.lot == shown {
                                     draw_lot(&mut renderer, &game, selection, live, None).map(Some)
@@ -1412,6 +1449,7 @@ struct SavedSceneRenderer {
     /// The installed `ForceActiveLotObjectsToHighLOD` choice, read once.
     active_lot_high_lod: Option<bool>,
     particles: particles::SceneParticles,
+    portraits: sims::portrait::elsewhere::Elsewhere,
     frames: u64,
     /// What the last live window frame drew, for camera-only redraws.
     last_view: Option<LastView>,
@@ -1464,6 +1502,7 @@ impl SavedSceneRenderer {
             live_shadows: None,
             active_lot_high_lod: None,
             particles: Default::default(),
+            portraits: Default::default(),
             frames: 0,
             last_view: None,
             redraw_failed: false,
@@ -1574,6 +1613,65 @@ impl SavedSceneRenderer {
             },
             |renderer| renderer.close_lot(lot_id),
         )
+    }
+
+    /// Tells the HUD which models it can take portraits of and loads those that
+    /// no open lot holds. A Sim without one keeps its placeholder.
+    fn publish_portraits(&mut self, sources: LiveSceneSources, shown: u64) -> Result<()> {
+        let Some(window) = &self.window else {
+            return Ok(());
+        };
+        let mut viewport = window.lock()?;
+        let window::Viewport {
+            portrait_subjects: subjects,
+            portrait_models: models,
+            ..
+        } = &mut *viewport;
+        let (_, lot, sims) = self.lots.get(&shown).context("missing the shown lot")?;
+        sims.publish_models(models);
+        let lots = &self.lots;
+        let loaded = self.portraits.refresh(
+            // SAFETY: the worker keeps the DLL loaded and the list alive.
+            |need, sink, context| unsafe {
+                (sources.portrait_sims)(
+                    subjects.as_ptr(),
+                    subjects.len(),
+                    Some(need),
+                    Some(sink),
+                    context,
+                )
+            },
+            |handle, guid| lots.values().any(|(.., sims)| sims.holds(handle, guid)),
+            lot.asset_vfs(),
+            (&self.device, &self.queue),
+            &self.preview,
+        );
+        let error = loaded.err().map(|error| format!("{error:#}"));
+        if self.portraits.error != error {
+            if let Some(error) = &error {
+                eprintln!("Portrait models: {error}");
+            }
+            self.portraits.error = error;
+        }
+        self.portraits
+            .publish(self.lots.values().map(|(.., sims)| sims), models);
+        Ok(())
+    }
+
+    /// Renders a portrait from the model on whichever lot holds it.
+    fn portrait(&mut self, request: sims::portrait::Request, shown: u64) -> Result<Vec<u8>> {
+        let gpu = (&self.device, &self.queue);
+        let model = request.model();
+        let holder = self
+            .lots
+            .values_mut()
+            .find(|(.., sims)| sims.holds(model.handle, model.guid));
+        if let Some((_, lot, sims)) = holder {
+            return sims.portrait(request, lot, gpu, &self.preview);
+        }
+        let (_, lot, _) = self.lots.get(&shown).context("missing the shown lot")?;
+        self.portraits
+            .portrait(request, lot.asset_vfs(), gpu, &self.preview)
     }
 
     fn close_lot(&mut self, lot: u64) {
@@ -1904,7 +2002,6 @@ impl SavedSceneRenderer {
         };
         if let Some(viewport) = &mut viewport {
             viewport.scene_hidden = !scene_visible;
-            sims.publish_models(&mut viewport.portrait_models);
             viewport.report(&frame, live.and_then(|(_, seconds)| seconds));
         }
         Ok(frame)
