@@ -32,8 +32,18 @@ pub(super) fn resolve(
             // A prop of the driver never takes the slot for itself.
             link.occupy &= !driver.owns_role(role);
             reader.world.handle_for_guid(parent)?;
+            if link.mirrored {
+                let opposite = mirrored(reader, parent, link);
+                let place = opposite.map_err(|error| report(reader, child, "attach", Err(error)));
+                (link.bone, link.offset) = place.ok()?;
+                link.mirrored = false;
+            }
+            if link.bone == 0 {
+                report(reader, child, "attach", Ok(slot_links::NO_BONE));
+                return None;
+            }
             let current = current_link(reader, child)?;
-            if link.keep && link.bone != 0 {
+            if link.keep {
                 listening_driver(reader, listener)?.keep_link(role, current);
             }
             Some(ClipAction::Attach {
@@ -234,23 +244,19 @@ fn attach(reader: &mut Reader, child: u64, parent: u64, link: BoneLink) -> Resul
 }
 
 /// The opposite bone and the offset mirrored in X. A parent without this
-/// bone keeps both as they are.
+/// bone keeps both as they are. Bone 0 stands for one without an opposite:
+/// the original attaches nothing then.
 fn mirrored(reader: &Reader, parent: u64, link: BoneLink) -> Result<(u32, NativeTransform)> {
     let Some(&(key, _)) = reader.animation_rigs.get(&parent) else {
         return Ok((link.bone, link.offset));
     };
     let data = crate::object_factory::saved_or_catalog(key)?.context("missing rig resource")?;
     let rig = oh_formats::rig::parse(&data)?;
-    if !rig.bones.iter().any(|bone| bone.hash == link.bone) {
+    let Some(bone) = rig.bones.iter().find(|bone| bone.hash == link.bone) else {
         return Ok((link.bone, link.offset));
-    }
-    let bone = rig
-        .bones
-        .iter()
-        .find(|bone| bone.hash == link.bone)
-        .and_then(|bone| rig.bones.get(bone.opposite?))
-        .map(|bone| bone.hash)
-        .with_context(|| format!("rig {key} has no opposite of bone {:08X}", link.bone))?;
+    };
+    let opposite = bone.opposite.and_then(|index| rig.bones.get(index));
+    let bone = opposite.map_or(0, |bone| bone.hash);
     let [px, py, pz] = link.offset.position;
     let [x, y, z, w] = link.offset.rotation;
     let offset = NativeTransform {

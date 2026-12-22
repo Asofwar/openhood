@@ -61,6 +61,11 @@ fn package(
     let bytes = component_queries::playback::fixture_clip_with_table(5, 0.125, events);
     writer.add(clip(2), &bytes, false)?;
     writer.add(rig(), &look_target::fixture_rig(), false)?;
+    writer.add(
+        unpaired_rig(),
+        &without_pair(look_target::fixture_rig()),
+        false,
+    )?;
     writer.add(slots(), &look_target::fixture_slots(0), false)?;
     let package = Package::from_bytes(writer.finish()?)?;
     crate::save_resource_scope::mount_saved_world(package.into(), None, None)
@@ -71,6 +76,22 @@ fn rig() -> Tgi {
         type_id: types::RIG,
         ..clip(1)
     }
+}
+
+/// The same bones, of which the last one names no opposite.
+fn unpaired_rig() -> Tgi {
+    Tgi {
+        type_id: types::RIG,
+        ..clip(2)
+    }
+}
+
+fn without_pair(mut rig: Vec<u8>) -> Vec<u8> {
+    // The last bone ends with four words, the first of them its opposite,
+    // and the table of chains is an empty count.
+    let end = rig.len() - 20;
+    rig[end..end + 4].fill(0xff);
+    rig
 }
 
 fn slots() -> Tgi {
@@ -243,6 +264,31 @@ fn a_mirrored_clip_uses_the_opposite_bone() -> Result<()> {
     assert_eq!(link().map(|link| link.slot_hash), Some(BARE));
     let [x, y, z] = BARE_AT;
     assert_eq!(position(), [x - 0.5, y, z + 0.25]);
+    assert_eq!(unsupported(), [""; 0]);
+    Ok(())
+}
+
+#[test]
+fn a_mirrored_clip_skips_a_bone_without_an_opposite() -> Result<()> {
+    stage!(
+        handle,
+        &[
+            (PARENT | RESTORE, 1, 0., &to_bone(HELD)),
+            (UNPARENT | RESTORE, 2, 0.25, &[CUP]),
+        ]
+    );
+    active(|reader| reader.animation_rigs.insert(HOST, (unpaired_rig(), false)));
+    assert_eq!(
+        reader::slot_links::attach_to_slot(ITEM, SHELF, SLOT, 1, 0),
+        0
+    );
+    let shelved = (link(), position());
+    play_mirrored(handle);
+    play(0.125);
+    assert_eq!((link(), position()), shelved);
+    // The skipped event kept no link, so there is nothing to restore.
+    let kept = with_driver(handle, |driver| driver.take_link(CUP).is_some());
+    assert_eq!(kept, Some(false));
     assert_eq!(unsupported(), [""; 0]);
     Ok(())
 }
