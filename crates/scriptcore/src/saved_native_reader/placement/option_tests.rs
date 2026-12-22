@@ -45,22 +45,24 @@ fn area(flags: u32, half: f32, surface_type: u32) -> Area {
     }
 }
 
-/// A jig with one enabled area of half size 0.4 and no model geometry.
-fn jig(catalog: Tgi) -> u64 {
-    let object = footprint_request(catalog, Some([None; 2])).object;
+fn with_areas(object: u64, areas: Vec<Area>) {
     let resource = Footprint {
         version: 6,
-        areas: vec![area(7, 0.4, 3)],
+        areas,
         slots: vec![],
     };
     let state = FootprintState::created([None; 2], [Some(&resource), None]).unwrap();
-    {
-        let mut readers = READERS.lock().unwrap();
-        let reader = readers.active.as_mut().unwrap();
-        reader
-            .footprints
-            .insert(object, ObjectFootprint::Loaded(state));
-    }
+    let mut readers = READERS.lock().unwrap();
+    let reader = readers.active.as_mut().unwrap();
+    reader
+        .footprints
+        .insert(object, ObjectFootprint::Loaded(state));
+}
+
+/// A jig with one enabled area of half size 0.4 and no model geometry.
+fn jig(catalog: Tgi) -> u64 {
+    let object = footprint_request(catalog, Some([None; 2])).object;
+    with_areas(object, vec![area(7, 0.4, 3)]);
     set_model_box(object, [[f32::MAX; 3], [f32::MIN; 3]]);
     human_sims();
     object
@@ -160,20 +162,22 @@ fn a_discouraging_area_is_skipped_only_on_request() {
     });
 }
 
+/// Saved steps within level 0 over x..x + 1 and z 0..3.
+fn level_flight(x: f32) -> Vec<u8> {
+    let mut bytes = words(&[6, 1, 42]);
+    bytes.extend([7u16, 3, 5, 9].into_iter().flat_map(u16::to_le_bytes));
+    bytes.extend(123u64.to_le_bytes());
+    bytes.extend(words(&[4]));
+    let [near, far] = [x, x + 1.].map(f32::to_bits);
+    bytes.extend(words(&[near, 0, 0, far, 3f32.to_bits(), 0]));
+    bytes.extend(words(&[0, 0]));
+    bytes
+}
+
 #[test]
 fn stair_landings_count_unless_the_option_allows_them() {
-    let flight = |x: f32| {
-        let mut bytes = words(&[6, 1, 42]);
-        bytes.extend([7u16, 3, 5, 9].into_iter().flat_map(u16::to_le_bytes));
-        bytes.extend(123u64.to_le_bytes());
-        bytes.extend(words(&[4]));
-        let [near, far] = [x, x + 1.].map(f32::to_bits);
-        bytes.extend(words(&[near, 0, 0, far, 3f32.to_bits(), 0]));
-        bytes.extend(words(&[0, 0]));
-        bytes
-    };
     for (x, landing, body) in [(1.5, true, false), (0.7, true, true), (2.5, false, false)] {
-        let stairs = flight(x);
+        let stairs = level_flight(x);
         let scene = Scene {
             stairs: Some(&stairs),
             ..Scene::default()
@@ -387,6 +391,32 @@ fn catalog_words_without_a_placement_rule_do_not_refuse_own_areas() {
     }
     with_catalog([0, 0, 2, 0, 0, 0], |jig| {
         assert_eq!(pose_answer(jig, TURN, FREE_SPOT), refused);
+    });
+}
+
+/// A dug hole takes bare terrain only. Its search leaves the painted floor.
+#[test]
+fn an_area_for_bare_terrain_is_an_answered_subject() {
+    with_lot(|_| {
+        for (surface, answer) in [(1, YES), (2, NO), (3, YES)] {
+            let jig = jig(JIG_MODEL);
+            with_areas(jig, vec![area(7, 0.4, surface)]);
+            assert_eq!(pose_answer(jig, 0, FREE_SPOT), answer, "{surface}");
+        }
+    });
+}
+
+/// An effect in an effect slot asks for no placement test of its own.
+#[test]
+fn an_attached_effect_leaves_own_areas_answered() {
+    use crate::saved_native_reader::slot_links;
+    with_lot(|_| {
+        let jig = slot_holder(None);
+        with_areas(jig, vec![area(7, 0.4, 3)]);
+        set_model_box(jig, [[f32::MAX; 3], [f32::MIN; 3]]);
+        human_sims();
+        assert_eq!(slot_links::attach_to_slot(10, jig, 45, 0, 0), 0);
+        assert_eq!(pose_answer(jig, 0, FREE_SPOT), YES);
     });
 }
 
@@ -618,14 +648,8 @@ fn stand(object: u64, position: [f32; 3]) {
 }
 
 #[test]
-fn a_roof_flag_on_one_object_of_a_pair_asks_for_their_heights() {
-    let vertical = (0, Some("area_object".to_owned()));
-    for (own, other, answer) in [
-        (false, false, NO),
-        (true, false, vertical.clone()),
-        (false, true, vertical),
-        (true, true, NO),
-    ] {
+fn a_roof_flag_leaves_a_pair_whose_boxes_meet() {
+    for (own, other) in [(false, false), (true, false), (false, true), (true, true)] {
         with_lot(|_| {
             let object = jig(FREE_MODEL);
             set_model_box(object, [[-0.2, 0., -0.2], [0.2, 0.1, 0.2]]);
@@ -637,22 +661,55 @@ fn a_roof_flag_on_one_object_of_a_pair_asks_for_their_heights() {
             {
                 put_on_roof(id);
             }
-            assert_eq!(pose_answer(object, 0, FREE_SPOT), answer, "{own} {other}");
+            assert_eq!(pose_answer(object, 0, FREE_SPOT), NO, "{own} {other}");
         });
     }
 }
 
 #[test]
-fn a_raised_object_overhead_leaves_the_spot_free() {
-    for (bottom, answer) in [(2.4, YES), (0.05, (0, Some("area_object".to_owned())))] {
+fn a_raised_object_counts_only_when_the_model_boxes_meet() {
+    // Overhead, through the subject, beside it, and touching its side. The
+    // area of the lamp covers the spot every time.
+    for (left, bottom, answer) in [
+        (-0.1, 2.4, YES),
+        (-0.1, 0.05, NO),
+        (0.25, 0.05, YES),
+        (0.2, 0.05, NO),
+    ] {
         with_lot(|_| {
             let object = jig(FREE_MODEL);
             set_model_box(object, [[-0.2, 0., -0.2], [0.2, 0.1, 0.2]]);
             let lamp = scripted_neighbour(MOVABLE_MODEL, [0., 2.], 0.4);
             stand(lamp, FREE_SPOT);
-            set_model_box(lamp, [[-0.1, bottom, -0.1], [0.1, bottom + 0.4, 0.1]]);
+            let far = [left + 0.2, bottom + 0.4, 0.1];
+            set_model_box(lamp, [[left, bottom, -0.1], far]);
             put_on_roof(lamp);
-            assert_eq!(pose_answer(object, 0, FREE_SPOT), answer, "{bottom}");
+            assert_eq!(pose_answer(object, 0, FREE_SPOT), answer, "{left} {bottom}");
+        });
+    }
+}
+
+/// A flight stops a subject on a roof by the model box alone, however flat.
+#[test]
+fn a_subject_on_a_roof_may_not_touch_a_flight() {
+    let flat = [[-0.2, 0., -0.2], [0.2, 0.05, 0.2]];
+    let empty = [[f32::MAX; 3], [f32::MIN; 3]];
+    let unread = (0, Some("area_stairs".to_owned()));
+    for (corners, x, answer) in [(flat, 0.6, NO), (flat, 1., YES), (empty, 1., unread)] {
+        let stairs = level_flight(x);
+        let scene = Scene {
+            stairs: Some(&stairs),
+            ..Scene::default()
+        };
+        with_lot_scene(FRAME, false, &scene, |_| {
+            let object = jig(FREE_MODEL);
+            set_model_box(object, corners);
+            put_on_roof(object);
+            assert_eq!(
+                pose_answer(object, STAIR_LANDINGS, FREE_SPOT),
+                answer,
+                "{x}"
+            );
         });
     }
 }
@@ -663,93 +720,41 @@ fn a_raised_object_overhead_leaves_the_spot_free() {
 #[test]
 #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
 fn the_saved_front_doors_answer_a_search_with_a_created_tile() {
-    use crate::saved_native_reader::footprints::ObjectFootprint;
-    extern "system" fn no_xml(_: *const u8, _: usize) -> *mut std::ffi::c_void {
-        std::ptr::null_mut()
-    }
     // The OBJD of `ReservedTile`.
     const TILE: Tgi = Tgi {
         type_id: types::OBJD,
         group: 0,
         instance: 1986,
     };
-    let _guard = TEST_WORLD
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    crate::resources::oh_xml_enable(Some(no_xml));
-    let path = std::env::var_os("OPENHOOD_BOOT_SAVE").expect("missing save slot");
-    let slot = crate::save_slot::IndexedSaveSlot::open(std::path::Path::new(&path)).unwrap();
-    let bytes = slot.active_world_objects().unwrap();
-    let graph = oh_formats::save_objects::parse(&bytes).unwrap();
-    let saved = crate::saved_world_objects::parse(slot.active_world(), &graph).unwrap();
-    let identity = crate::world_name::for_save(&slot).ok();
-    let package = slot.active_world_package();
-    let _mount = mount_saved_world(package.clone(), identity, None).unwrap();
-    let staged = crate::save_handles::stage_native_world(saved, &slot, &graph).unwrap();
-    staged
-        .reader
-        .initialize_grid(slot.active_world(), identity)
-        .unwrap();
-
-    let read = |key| {
-        crate::object_factory::catalog_resource(key)
-            .unwrap()
-            .unwrap()
-    };
-    let model = oh_formats::objd::parse(&read(TILE)).unwrap().model_link;
-    let parts = crate::object_factory::catalog_parts(&read(model.unwrap()), true, false, None);
-    let model = parts.unwrap().0;
-    let state = crate::footprints::load_created(model.footprint.unwrap());
-    let state = state.unwrap().unwrap();
-    let tile = {
-        use crate::saved_native_reader as native;
-        use oh_world::native_objects::appearance::Appearance;
-        let look = Appearance::from_catalog(true, true);
-        let keys = Some([None; 2]);
-        let object = native::stage_object(TILE, model.visual, None, keys, true, look).unwrap();
-        assert!(native::publish_object(object));
-        let (at, ahead) = (native::DETACHED_POSITION, [0., 0., 1.]);
-        assert_eq!(native::add_object_to_managers(object.guid, 0, at, ahead), 1);
-        object.guid
-    };
-    {
-        let mut readers = READERS.lock().unwrap();
-        let reader = readers.active.as_mut().unwrap();
-        let state = ObjectFootprint::Loaded(state);
-        reader.footprints.insert(tile, state);
-        reader.components.entry(tile).or_default().script_class = Some("Script".into());
+    with_p01(|package| {
+        let tile = installed(TILE);
         // Its model is a point on the floor, unlike the box of 1 m that an
         // object without a model starts with.
-        let state = reader
-            .world
-            .get(reader.world.handle_for_guid(tile).unwrap());
-        let bounds = mounted::model_bounds(reader, state.unwrap())
-            .unwrap()
-            .unwrap();
+        let bounds = crate::saved_native_reader::map_tag::measured_box(tile).unwrap();
         assert!(bounds[1][1] - bounds[0][1] < 0.001, "{bounds:?}");
-    }
-    for start in [
-        [1496.9291, 11.73172, 1428.979],
-        [1484.0243, 11.73172, 1420.4744],
-        [1457.5121, 10.9832, 1418.7137],
-        [1219.8784, 11.77063, 1458.9647],
-    ] {
-        for flags in [0x14, 0] {
-            for accept in [true, false] {
-                let mut query = request();
-                (query.object, query.start, query.flags) = (tile, start, flags);
-                (query.lot.facings, query.radius) = (0xff, 1e7);
-                let mut asked = 0;
-                let found = mounted::find(query, Some(&package), |_, _| {
-                    asked += 1;
-                    Ok(accept)
-                });
-                let found = found.map(|hit| hit.is_some());
-                assert_eq!(found, Ok(accept), "{start:?} {flags:#x}");
-                assert!(asked > 0);
+        for start in [
+            [1496.9291, 11.73172, 1428.979],
+            [1484.0243, 11.73172, 1420.4744],
+            [1457.5121, 10.9832, 1418.7137],
+            [1219.8784, 11.77063, 1458.9647],
+        ] {
+            for flags in [0x14, 0] {
+                for accept in [true, false] {
+                    let mut query = request();
+                    (query.object, query.start, query.flags) = (tile, start, flags);
+                    (query.lot.facings, query.radius) = (0xff, 1e7);
+                    let mut asked = 0;
+                    let found = mounted::find(query, Some(package), |_, _| {
+                        asked += 1;
+                        Ok(accept)
+                    });
+                    let found = found.map(|hit| hit.is_some());
+                    assert_eq!(found, Ok(accept), "{start:?} {flags:#x}");
+                    assert!(asked > 0);
+                }
             }
         }
-    }
+    });
 }
 
 /// A Sim on a slot whose frame is not known exactly stands somewhere near the
@@ -789,4 +794,145 @@ fn a_sim_in_a_slot_far_from_the_area_leaves_it_free() {
             (0, Some("area_sim".to_owned()))
         );
     });
+}
+
+/// A dog looks for a place to dig. The area of its hole takes bare terrain
+/// only, outside every room.
+#[test]
+#[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+fn a_dug_hole_finds_bare_ground_beside_the_dog() {
+    // The OBJD of `DogDigHole`.
+    const HOLE: Tgi = Tgi {
+        type_id: types::OBJD,
+        group: 0x4800_0000,
+        instance: 0x98_A84F,
+    };
+    with_p01(|package| {
+        let hole = installed(HOLE);
+        let start = [953.1709, 10.972_595, 1687.2867];
+        for flags in [0x1016, 0x1014, 0] {
+            let mut query = request();
+            (query.object, query.start, query.flags) = (hole, start, flags);
+            (query.lot.facings, query.radius) = (0xff, 1e7);
+            let found = mounted::find(query, Some(package), |_, _| Ok(true));
+            assert!(matches!(found, Ok(Some(_))), "{flags:#x}");
+        }
+    });
+}
+
+/// A ceiling lamp of a saved lot hangs over a place a live run asked for.
+#[test]
+#[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+fn a_saved_lamp_overhead_does_not_count_for_a_created_tile() {
+    use crate::route_search::world_lot::{LotPoint, LotView};
+    // The OBJD of `ReservedTile`.
+    const TILE: Tgi = Tgi {
+        type_id: types::OBJD,
+        group: 0,
+        instance: 1986,
+    };
+    with_p01(|package| {
+        let tile = installed(TILE);
+        let lot = LotView::read(package, 0xAE66_0050_4969_0680).unwrap();
+        let [x, z] = [15.5, 7.5];
+        let y = lot.floor_at(LotPoint { x, y: 0., z }, 1, false).unwrap();
+        let [x, z] = lot.world_xz([x, z]);
+        crate::script_events::oh_world_intersection_enable_v1(Some(overlap_answer));
+        // The script lets the tile stand on the objects of the floor.
+        *OVERLAP_ANSWER.lock().unwrap() = (1, Vec::new());
+        assert_eq!(pose_answer(tile, 0x10, [x, y, z]).0, 1);
+        let asked = std::mem::take(&mut OVERLAP_ANSWER.lock().unwrap().1);
+        assert!(asked.iter().all(|pair| pair.1 != 0x880F_00E0_8440_4CD0));
+    });
+}
+
+/// The stereo the scripts put on a lot plays its effect while they look.
+#[test]
+#[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+fn a_stereo_with_an_effect_finds_the_place_it_finds_without() {
+    use crate::saved_native_reader::slot_links;
+    // The OBJD of `StereoMediocre`.
+    const STEREO: Tgi = Tgi {
+        type_id: types::OBJD,
+        group: 0,
+        instance: 0x5C0,
+    };
+    with_p01(|package| {
+        let stereo = installed(STEREO);
+        let search = || {
+            let mut query = request();
+            (query.object, query.start) = (stereo, [953.1709, 10.972_595, 1687.2867]);
+            (query.lot.facings, query.radius) = (0xff, 1e7);
+            mounted::find(query, Some(package), |_, _| Ok(true)).map(|hit| hit.is_some())
+        };
+        assert_eq!(search(), Ok(true));
+        let (effect, slot) = {
+            let readers = READERS.lock().unwrap();
+            let world = &readers.active.as_ref().unwrap().world;
+            let mut objects = world.iter();
+            let effect = objects
+                .find(|o| o.spatial.effect && o.transform.is_some_and(|t| t.parent.is_none()));
+            let state = world.get(world.handle_for_guid(stereo).unwrap()).unwrap();
+            let slots = crate::slots::read_slot_resource(state.slot_resource.unwrap(), |bytes| {
+                Ok(oh_formats::lot::parse_slot_table(bytes)?)
+            });
+            (effect.unwrap().guid, slots.unwrap().effects[0].name_hash)
+        };
+        assert_eq!(slot_links::attach_to_slot(effect, stereo, slot, 0, 0), 0);
+        assert_eq!(search(), Ok(true));
+    });
+}
+
+/// Creates an installed scripted object with the model, slots and areas of
+/// its catalog entry.
+fn installed(catalog: Tgi) -> u64 {
+    use crate::saved_native_reader::{
+        add_object_to_managers, map_tag, publish_object, scene_entry, stage_catalog_object,
+        DETACHED_POSITION, INITIAL_MODEL_BOUNDS,
+    };
+    let read = |key| {
+        crate::object_factory::catalog_resource(key)
+            .unwrap()
+            .unwrap()
+    };
+    let link = oh_formats::objd::parse(&read(catalog)).unwrap().model_link;
+    let parts = crate::object_factory::catalog_parts(&read(link.unwrap()), true, false, None);
+    let (model, receivers, animation) = parts.unwrap();
+    let object = stage_catalog_object(catalog, model, animation).unwrap();
+    scene_entry::configure(object, receivers).unwrap();
+    assert!(publish_object(object));
+    let managed = add_object_to_managers(object.guid, 0, DETACHED_POSITION, [0., 0., 1.]);
+    assert_eq!(managed, 1);
+    let size = map_tag::measured_box(object.guid).unwrap();
+    assert_ne!(size, INITIAL_MODEL_BOUNDS);
+    let mut readers = READERS.lock().unwrap();
+    let reader = readers.active.as_mut().unwrap();
+    let component = reader.components.entry(object.guid).or_default();
+    component.script_class = Some("Script".into());
+    object.guid
+}
+
+/// Mounts the save in `OPENHOOD_BOOT_SAVE` with its routing grid.
+fn with_p01(run: impl FnOnce(&Arc<Package>)) {
+    extern "system" fn no_xml(_: *const u8, _: usize) -> *mut std::ffi::c_void {
+        std::ptr::null_mut()
+    }
+    let _guard = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    crate::resources::oh_xml_enable(Some(no_xml));
+    let path = std::env::var_os("OPENHOOD_BOOT_SAVE").expect("missing save slot");
+    let slot = crate::save_slot::IndexedSaveSlot::open(std::path::Path::new(&path)).unwrap();
+    let bytes = slot.active_world_objects().unwrap();
+    let graph = oh_formats::save_objects::parse(&bytes).unwrap();
+    let saved = crate::saved_world_objects::parse(slot.active_world(), &graph).unwrap();
+    let identity = crate::world_name::for_save(&slot).ok();
+    let package = slot.active_world_package();
+    let _mount = mount_saved_world(package.clone(), identity, None).unwrap();
+    let staged = crate::save_handles::stage_native_world(saved, &slot, &graph).unwrap();
+    staged
+        .reader
+        .initialize_grid(slot.active_world(), identity)
+        .unwrap();
+    run(&package);
 }
