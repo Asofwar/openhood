@@ -3619,6 +3619,18 @@ mod tests {
         Ok(())
     }
 
+    /// A route that may pass movable obstacles still does not cut across a
+    /// staircase.
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE"]
+    fn a_line_past_obstacles_does_not_cross_a_saved_staircase() -> Result<()> {
+        let _mount = mount_p01()?;
+        let [clear, closed] = crate::saved_native_reader::route_replay::lines_over_stairs();
+        println!("lines along stair lanes: {clear} clear, {closed} closed");
+        assert_eq!([clear, closed], [0, 512]);
+        Ok(())
+    }
+
     /// Repeats the plans listed in `OPENHOOD_REPLAY`, a line each of
     /// `line status path_status x z level x z level goals flags mode`.
     #[test]
@@ -3665,6 +3677,14 @@ mod tests {
             if std::env::var_os("OPENHOOD_REPLAY_NODES").is_some() {
                 for node in done.nodes {
                     println!("  NODE {node:X?}");
+                }
+                match done.smoothed {
+                    Ok(paths) => {
+                        for path in paths {
+                            println!("  SMOOTH {:08X} {:?}", path.hash, path.nodes);
+                        }
+                    }
+                    Err(_) => println!("  SMOOTH refused"),
                 }
             }
         });
