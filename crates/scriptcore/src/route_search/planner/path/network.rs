@@ -257,6 +257,29 @@ mod tests {
         assert_eq!(trip.limit(&world).unwrap(), None);
     }
 
+    #[test]
+    fn answers_about_a_waypoint_last_for_one_search() {
+        let mut world = network(&[
+            ([0, 0], 0x42, &[(1, 2), (2, 2)]),
+            ([8, 0], 0x42, &[(3, 2)]),
+            ([8, 8], 0x42, &[(3, 2)]),
+            ([16, 0], 0x42, &[]),
+        ]);
+        let mut trip = query(A, D);
+        // Another lot costs more, so the way leads through the same one.
+        world.roots = [(A, 1), (B, 2), (C, 1), (D, 1)].into();
+        assert_eq!(trip.search(&world).unwrap().path, [A, C, D]);
+        let mut asked = world.asked.take();
+        let number = asked.len();
+        asked.sort_unstable();
+        asked.dedup();
+        assert_eq!(number, asked.len(), "a waypoint was asked for twice");
+        world.roots = [(A, 1), (B, 1), (C, 2), (D, 1)].into();
+        assert_eq!(trip.search(&world).unwrap().path, [A, B, D]);
+        world.forbidden = vec![[8., 0.]];
+        assert_eq!(trip.search(&world).unwrap().path, [A, C, D]);
+    }
+
     fn shores() -> World {
         let mut world = network(&[([0, 0], 19, &[]), ([16, 0], 19, &[])]);
         world.grid = Some(WorldGrid {
