@@ -2795,10 +2795,22 @@ fn a_portal_slot_follows_its_owner_through_undo_attachment_and_destruction() {
     use crate::saved_native_reader::{
         destroy_saved, detach_from_parent,
         rooms::{portal_slot, slot_speed::refreshed_portal_slot},
-        tool_edit, SavedPlacedLocation,
+        set_object_position, tool_edit, SavedPlacedLocation,
     };
     use oh_formats::lot_routing::{PortalCost, PortalEndpoint};
-    with_lot(|_| {
+    // The move back asks for the room at the new place.
+    let mut rooms = words(&[1, 6, 4, 1]);
+    rooms.extend([0; 6 * 4 * 8]);
+    let mut water = words(&[1, 7, 5]);
+    water.extend([0; 7 * 5 * 4]);
+    let scene = Scene {
+        replaced: vec![
+            (lot::rooms::upper_scan_key(LOT), rooms),
+            (lot::floors::terrain_grid_key(LOT), water),
+        ],
+        ..Scene::default()
+    };
+    with_lot_scene([0., 5., 0., 0.], false, &scene, |_| {
         let edit = |change: &dyn Fn(&mut crate::saved_native_reader::Reader)| {
             change(READERS.lock().unwrap().active.as_mut().unwrap());
         };
@@ -2834,10 +2846,13 @@ fn a_portal_slot_follows_its_owner_through_undo_attachment_and_destruction() {
         assert_eq!([ask(), refreshed()], [snapped; 2]);
         tool_edit::restore_suspended(suspended);
         assert_eq!([ask(), refreshed()], [snapped; 2]);
-        // In the slot of an object outside every lot, then back on its lot.
+        // In the slot of an object outside every lot it has no portal there.
+        // Let go, it stays where the slot held it until it is moved back.
         assert_eq!(crate::slots::attach_to_slot(8, 9, 45, 0, 0), 0);
-        assert_eq!(ask(), at);
+        assert_eq!([ask(), refreshed()], [at; 2]);
         assert_eq!(detach_from_parent(8), 1);
+        assert_eq!([ask(), refreshed()], [at; 2]);
+        set_object_position(8, [1.5, 5., 1.5]);
         assert_eq!([ask(), refreshed()], [snapped; 2]);
         assert!(destroy_saved(8).unwrap().is_some());
         assert_eq!(ask(), at);
