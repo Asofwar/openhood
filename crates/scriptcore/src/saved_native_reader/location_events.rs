@@ -10,6 +10,7 @@ use std::collections::{HashMap, VecDeque};
 use std::ops::Deref;
 
 use super::SavedPlacedLocation;
+use crate::tracked::Tracked;
 
 /// Lot, level and room as `Objects_GetLocation` answers them.
 type Placement = (u64, i32, i32);
@@ -29,7 +30,7 @@ thread_local! {
 /// The resolved placements, with the changes not yet told to the scripts.
 #[derive(Default)]
 pub(crate) struct Locations {
-    placed: HashMap<u64, SavedPlacedLocation>,
+    placed: Tracked<HashMap<u64, SavedPlacedLocation>>,
     changed: VecDeque<u64>,
     /// The last placement the scripts could know. `None` before the scripts
     /// start: the load reads every location itself. An inner `None` is a
@@ -39,10 +40,9 @@ pub(crate) struct Locations {
 
 impl From<HashMap<u64, SavedPlacedLocation>> for Locations {
     fn from(placed: HashMap<u64, SavedPlacedLocation>) -> Self {
-        Self {
-            placed,
-            ..Self::default()
-        }
+        let mut locations = Self::default();
+        *locations.placed = placed;
+        locations
     }
 }
 
@@ -55,6 +55,12 @@ impl Deref for Locations {
 }
 
 impl Locations {
+    /// Changes whenever a placement may have changed.
+    #[cfg(native_stubs)]
+    pub(crate) fn revision(&self) -> u64 {
+        self.placed.revision()
+    }
+
     pub(crate) fn insert(&mut self, guid: u64, placed: SavedPlacedLocation) {
         if self.placed.get(&guid) != Some(&placed) {
             self.placed.insert(guid, placed);
