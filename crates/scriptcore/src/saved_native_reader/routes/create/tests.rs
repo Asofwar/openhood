@@ -4,6 +4,9 @@ use super::super::super::{
 use super::*;
 use crate::route_search::goal_adjustment::GoalLocation;
 use crate::saved_routes::tests::fixture;
+use oh_world::native_objects::{
+    NativeObjectState, NativeParent, NativeSpatialComponents, SlotAttachment,
+};
 use std::collections::HashMap;
 
 fn mount(payloads: Vec<Option<SavedPayload>>) -> SavedNativeReader {
@@ -302,6 +305,30 @@ fn missing_or_empty_slot_hashes_do_not_create_a_goal() {
     );
 }
 
+fn placed(guid: u64, transform: NativeTransform) -> NativeObjectState {
+    NativeObjectState {
+        guid,
+        group: 59,
+        group_origin: [0.0; 3],
+        group_heading: 0.0,
+        destination_frame: Some(Default::default()),
+        spatial: NativeSpatialComponents {
+            slots: true,
+            ..Default::default()
+        },
+        sacs: false,
+        audio: false,
+        lighting_dimmer: None,
+        catalog: None,
+        preset: None,
+        visual: None,
+        slot_resource: None,
+        managed_record: None,
+        location: None,
+        transform: Some(transform),
+    }
+}
+
 fn radial(target_id: u64) -> DestinationShape {
     DestinationShape::Radial {
         target_id,
@@ -328,25 +355,7 @@ fn radial_center_is_a_point_but_cone_is_an_unscaled_direction_in_the_target_fram
         rotation: [0.0, half, 0.0, half],
         parent: None,
     };
-    let objects = NativeObjects::from_saved([oh_world::native_objects::NativeObjectState {
-        guid: 123,
-        group: 59,
-        group_origin: [0.0; 3],
-        group_heading: 0.0,
-        destination_frame: Some(Default::default()),
-        spatial: Default::default(),
-        sacs: false,
-        audio: false,
-        lighting_dimmer: None,
-        catalog: None,
-        preset: None,
-        visual: None,
-        slot_resource: None,
-        managed_record: None,
-        location: None,
-        transform: Some(target),
-    }])
-    .unwrap();
+    let objects = NativeObjects::from_saved([placed(123, target)]).unwrap();
     let _world =
         SavedNativeReader::mount(objects, [], vec![], 59, vec![], HashMap::new(), None).unwrap();
     let handle = create(19, 0);
@@ -364,6 +373,45 @@ fn radial_center_is_a_point_but_cone_is_an_unscaled_direction_in_the_target_fram
     for (got, expected) in center.into_iter().chain(cone).zip([4., 1., 2., 0., 0., 2.]) {
         assert!((got - expected).abs() < 0.00001, "{got} vs {expected}");
     }
+}
+
+/// Food on a plate, on a table: both were created during play.
+#[test]
+fn a_radial_goal_is_stored_in_the_frame_of_a_target_that_stands_in_a_slot() {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let at = |position| NativeTransform {
+        position,
+        rotation: [0.0, 0.0, 0.0, 1.0],
+        parent: None,
+    };
+    let mut objects = NativeObjects::from_saved([placed(1, at([10.0, 4.0, -6.0]))]).unwrap();
+    let frame = [
+        [1.0, 0.0, 0.0, 0.5],
+        [0.0, 1.0, 0.0, 0.25],
+        [0.0, 0.0, 1.0, 0.0],
+    ];
+    for (guid, holder) in [(2, 1), (3, 2)] {
+        objects.insert_dynamic(placed(guid, at([0.0; 3]))).unwrap();
+        let parent = NativeParent {
+            guid: holder,
+            slot_hash: 7,
+            flags: [1, 0],
+        };
+        assert_eq!(
+            objects.attach_to_slot(guid, parent, frame, true),
+            Some(SlotAttachment::Attached)
+        );
+    }
+    let _world =
+        SavedNativeReader::mount(objects, [], vec![], 59, vec![], HashMap::new(), None).unwrap();
+    let handle = create(19, 0);
+    assert!(add(handle, 5, 1.0, Some(None), radial(3)));
+    let DestinationShape::Radial { center_point, .. } = goal(handle).destinations[0].shape else {
+        panic!("expected a radial destination");
+    };
+    assert_eq!(center_point, [1.0, 0.5, -4.0]);
 }
 
 #[test]

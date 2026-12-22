@@ -243,11 +243,7 @@ fn target_pose(world: &NativeObjects, guid: u64) -> Option<NativeTransform> {
     if guid == 0 {
         return None;
     }
-    let state = world.get(world.handle_for_guid(guid)?)?;
-    state.transform?;
-    world
-        .saved_world_transform(guid)
-        .or_else(|| state.world_transform())
+    world.current_rigid_transform(guid)
 }
 
 fn local_radial(target: NativeTransform, center: [f32; 3], cone: [f32; 3]) -> ([f32; 3], [f32; 3]) {

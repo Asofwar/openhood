@@ -147,11 +147,7 @@ impl SavedSearchWorld<'_> {
             .reader
             .and_then(|r| r.locations.get(&object))
             .map_or(state.group, |p| p.lot);
-        let Some(transform) = self
-            .objects
-            .saved_world_transform(object)
-            .or_else(|| state.world_transform())
-        else {
+        let Some(transform) = self.objects.current_rigid_transform(object) else {
             return Ok(0.);
         };
         Ok(if group == lot && location.level != i32::MAX {
@@ -268,8 +264,7 @@ impl SavedSearchWorld<'_> {
         } else {
             let transform = self
                 .objects
-                .saved_world_transform(object)
-                .or_else(|| state.world_transform())
+                .current_rigid_transform(object)
                 .ok_or(Unsupported)?;
             lot_angle(
                 transform.rotation,
