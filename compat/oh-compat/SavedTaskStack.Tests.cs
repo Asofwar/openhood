@@ -242,6 +242,7 @@ public static class SavedTaskStackTests
 
     // The original translator keeps an Invoke frame between a delegate call and its target.
     // Its slots are the parameters, a count, an index, the delegate, a list and the target.
+    // A save declares IntPtr without fields, so the count and the index always load as zero.
     private static object[] InvokeSlots(object handler, object target, params object[] arguments)
     {
         return arguments.Concat(new[] { (object)IntPtr.Zero, IntPtr.Zero, handler, null, target }).ToArray();
