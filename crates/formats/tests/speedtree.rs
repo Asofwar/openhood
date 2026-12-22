@@ -84,11 +84,34 @@ fn leaf_radius(recipe: &Recipe, leaf: &Leaf) -> f32 {
     f32::from_bits((square.to_bits() >> 1) + 0x1fc0_0000) * 0.3048
 }
 
+/// Kinds without random fronds whose bounds differ from the recorded ones by more
+/// than a millimetre. The reason is not known.
+const DIFFERENT: [u64; 17] = [
+    0x0fd3_249c_4d3b_60e7,
+    0x731b_e25c_88ec_d96c,
+    0x7c80_bba6_4bf1_53e4,
+    0x832c_f431_80c8_7858,
+    0x8eb5_e514_caed_034d,
+    0xb7f5_0b04_53d4_4b58,
+    0xd340_9020_f19e_c8a7,
+    0xdbd5_b8bb_4feb_0d2b,
+    0xf40b_de16_b2ac_4f4b,
+    0x57d3_8e98_cd58_6d1f,
+    0x7680_885c_3ef7_40ef,
+    0x2079_bf29_9348_da08,
+    0xb18b_4061_2a0f_693f,
+    0xd32c_bd0c_8856_6d8b,
+    0xd4ce_5853_04d7_76e9,
+    0xc462_d5b7_90cf_fc0b,
+    0x04fe_acd1_a05d_14af,
+];
+
 /// The original exporter stored the bounds of every plant. They hold the
 /// branches, a sphere around every leaf and the ribbons of the fronds.
 ///
 /// The fronds of ten kinds have a random profile whose numbers come from a
-/// generator that all plants share, so their exact bounds cannot repeat. One kind
+/// generator that all plants share, so their exact bounds cannot repeat. Two of
+/// them fit because their fronds stay inside. One kind
 /// is too sensitive to rounding to repeat its trunk exactly. Its branches fit, but
 /// its leaves reach 12 cm beyond the bounds.
 #[test]
@@ -98,6 +121,7 @@ fn grows_every_installed_plant_inside_its_recorded_bounds() {
     let recorded = resources(SPT2);
     let (mut kinds, mut outside, mut exact, mut random) = (0, Vec::new(), 0, 0);
     let mut branches_outside = Vec::new();
+    let mut different = Vec::new();
     for (key, versions) in resources(SPT) {
         let box_key = Tgi {
             type_id: SPT2,
@@ -165,7 +189,11 @@ fn grows_every_installed_plant_inside_its_recorded_bounds() {
         }
         let beyond = beyond(&branches.into_iter().chain(leaves).collect::<Vec<_>>());
         let excess = most(&beyond);
-        exact += usize::from(beyond.iter().all(|side| side.abs() < 0.001));
+        if beyond.iter().all(|side| side.abs() < 0.001) {
+            exact += 1;
+        } else if !uneven {
+            different.push(key.instance);
+        }
         // The next detail level is empty when the plant has fewer of them.
         let details = [0, 1, 2, 3].map(|detail| {
             let branches = plant.branches.at_detail(detail).iter();
@@ -191,8 +219,11 @@ fn grows_every_installed_plant_inside_its_recorded_bounds() {
         }
         kinds += 1;
     }
-    println!("{exact} kinds with the recorded bounds, outside {outside:?}");
+    println!(
+        "{exact} kinds with the recorded bounds, outside {outside:?}, different {different:016X?}"
+    );
     assert!(branches_outside.is_empty(), "{branches_outside:?}");
     assert_eq!(outside, ["00B552EA:90000000:04FEACD1A05D14AF"]);
+    assert_eq!(different, DIFFERENT);
     assert_eq!((kinds, exact, random), (172, 147, 10));
 }

@@ -852,6 +852,51 @@ fn a_leaf_card_faces_the_camera_and_spreads_its_light() {
 }
 
 #[test]
+fn a_shaped_leaf_follows_the_axes_of_its_leaf() {
+    let mut recipe = bush();
+    recipe.leaves[0].mesh = Some(0);
+    let corner = |position, uv| crate::speedtree::LeafVertex {
+        position,
+        normal: [0., 0., 2.],
+        uv,
+    };
+    recipe.leaf_meshes = vec![crate::speedtree::LeafMesh {
+        vertices: vec![
+            corner([1., 0., 0.], [0., 0.]),
+            corner([0., 1., 0.], [1., 0.]),
+            corner([0., 0., 0.5], [0., 1.]),
+        ],
+        indices: vec![2, 0, 1],
+    }];
+    let plant = grow(&recipe).unwrap();
+    let built = plant.surface(&recipe).unwrap();
+    let start = built.leaves[0].start as usize;
+    // The longer side of the kind is the unit of the shape.
+    let unit = 0.02 * 10. * METRES_PER_FOOT;
+    for (leaf, triangle) in plant.leaves[0].leaves.iter().zip(0..) {
+        let [deep, aside, up] = [0, 1, 2].map(|at| {
+            let index = built.indices[start + 3 * triangle + at];
+            built.vertices[index as usize]
+        });
+        let [side, height, direction] = leaf.axes;
+        for (corner, axis, length) in [(aside, side, -1.), (up, height, 1.), (deep, direction, 0.5)]
+        {
+            let expected = add(leaf.position, axis, length * unit);
+            assert!((0..3).all(|at| close(corner.position[at], expected[at])));
+            assert!((0..3).all(|at| close(corner.normal[at], direction[at])));
+            assert_eq!(corner.corner, [0.; 2]);
+        }
+        let [right, left, bottom] = if leaf.mirrored {
+            [PLACE[1][0], PLACE[0][0], PLACE[2][1]]
+        } else {
+            [PLACE[0][0], PLACE[1][0], PLACE[2][1]]
+        };
+        assert_eq!((aside.uv, up.uv), ([left, bottom], [right, bottom]));
+        assert_eq!(deep.uv, [left, PLACE[0][1]]);
+    }
+}
+
+#[test]
 fn a_part_without_a_place_on_the_texture_is_an_error() {
     let mut recipe = bush();
     let plant = grow(&recipe).unwrap();
