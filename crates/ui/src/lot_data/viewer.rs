@@ -3270,9 +3270,11 @@ impl OpenLot {
         let ground_visible =
             selected.is_none_or(|levels| ground_level.is_some_and(|level| levels.contains(&level)));
         // The view of a basement leaves out everything outdoors.
-        let precipitation = (self.weather.exterior())
-            .then_some(self.weather.state.environment.precipitation)
-            .unwrap_or_default();
+        let precipitation = if self.weather.exterior() {
+            self.weather.state.environment.precipitation
+        } else {
+            Default::default()
+        };
         let mut burnt = if cas {
             Vec::new()
         } else {
