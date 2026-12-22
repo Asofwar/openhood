@@ -168,3 +168,16 @@ fn a_header_with_an_unknown_storage_is_refused() {
         );
     }
 }
+
+#[test]
+fn a_header_names_the_channels_and_the_rate_it_cannot_decode() {
+    let read = |codec: u32, channels: u32, rate: u32| {
+        let words = [codec << 24 | (channels - 1) << 18 | rate, 100];
+        audio_snr::Header::read(&words.map(u32::to_be_bytes).concat()).map(|h| h.channels)
+    };
+    assert_eq!((read(4, 6, 22_050), read(5, 2, 32_000)), (Ok(6), Ok(2)));
+    assert_eq!(read(5, 3, 48_000), Err(audio_snr::Error::Channels(3)));
+    assert_eq!(read(4, 7, 48_000), Err(audio_snr::Error::Channels(7)));
+    assert_eq!(read(5, 1, 22_050), Err(audio_snr::Error::Rate(22_050)));
+    assert_eq!(read(4, 1, 0), Err(audio_snr::Error::Rate(0)));
+}

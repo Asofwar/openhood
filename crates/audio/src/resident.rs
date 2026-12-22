@@ -152,6 +152,13 @@ impl Ramp {
     }
 }
 
+struct Stretched {
+    stretch: Stretch,
+    /// The output frame it has ready, `None` past the end.
+    frame: Option<Frame>,
+    started: bool,
+}
+
 pub(crate) struct Voice {
     source: Source,
     rate: u32,
@@ -166,9 +173,10 @@ pub(crate) struct Voice {
     /// Source position gained per output frame, in the same units: the
     /// source rate times the playback pitch.
     step: u128,
-    /// The time stretch that keeps the length of a shifted voice, and the
-    /// output frame it has ready.
-    stretch: Option<Box<(Stretch, Option<Frame>)>>,
+    /// The time stretch that keeps the length of a shifted voice.
+    stretch: Option<Box<Stretched>>,
+    /// The mixer took the current frame.
+    heard: bool,
     /// Pitch shift the stretch compensates; it multiplies the source rate.
     shift: f32,
 }
@@ -185,6 +193,7 @@ impl Voice {
             phase: 0,
             step: u128::from(clip.rate),
             stretch: None,
+            heard: false,
             shift: 1.,
             source: Source::Resident(clip, Window::default()),
         }
@@ -201,6 +210,7 @@ impl Voice {
             phase: 0,
             step: u128::from(SAMPLE_RATE),
             stretch: None,
+            heard: false,
             shift: 1.,
             source: Source::Pcm16(clip),
         }
@@ -229,9 +239,12 @@ impl Voice {
             return;
         };
         self.shift = shift;
-        self.stretch = Some(Box::new((stretch, None)));
+        self.stretch = Some(Box::new(Stretched {
+            stretch,
+            frame: None,
+            started: false,
+        }));
         self.set_pitch(self.pitch);
-        self.refill();
     }
 
     /// The source frame at the cursor, reconstructed linearly between
@@ -262,8 +275,10 @@ impl Voice {
         }
     }
 
-    /// Bring the stretch's next output frame up.
-    fn refill(&mut self) {
+    /// Bring the stretch's next output frame up. For a voice nobody hears
+    /// the source is not read but counted as silence; when the mixer picks
+    /// it up later, the 16 ms already in the stretch stay silent.
+    fn refill(&mut self, heard: bool) {
         let Some(mut state) = self.stretch.take() else {
             return;
         };
@@ -272,11 +287,12 @@ impl Voice {
             if ended {
                 return None;
             }
-            let frame = self.source_frame();
+            let frame = if heard { self.source_frame() } else { [0.; 6] };
             ended = !self.step_source();
             Some(frame)
         };
-        state.1 = state.0.peek(&mut pull);
+        state.frame = state.stretch.peek(&mut pull);
+        state.started = true;
         self.stretch = Some(state);
     }
 
@@ -323,7 +339,9 @@ impl Voice {
         let source =
             u64::try_from(end.saturating_sub(self.phase).div_ceil(self.step)).unwrap_or(u64::MAX);
         match &self.stretch {
-            Some(state) => (source as f64 * state.0.factor()) as u64 + state.0.buffered() as u64,
+            Some(state) => {
+                (source as f64 * state.stretch.factor()) as u64 + state.stretch.buffered() as u64
+            }
             None => source,
         }
     }
@@ -350,8 +368,12 @@ impl Voice {
     /// adjacent source frames.
     pub(crate) fn current(&mut self, channel: usize) -> f32 {
         let gain = self.gain * self.ramp.as_ref().map_or(1., Ramp::gain);
+        if self.stretch.as_ref().is_some_and(|state| !state.started) {
+            self.refill(true);
+        }
+        self.heard = true;
         if let Some(state) = &self.stretch {
-            return state.1.map_or(0., |frame| frame[channel]) * gain;
+            return state.frame.map_or(0., |frame| frame[channel]) * gain;
         }
         self.interpolated(channel) * gain
     }
@@ -390,13 +412,17 @@ impl Voice {
                 }
             }
         }
-        if self.stretch.is_some() {
+        let heard = std::mem::take(&mut self.heard);
+        if let Some(started) = self.stretch.as_ref().map(|state| state.started) {
+            if !started {
+                self.refill(heard);
+            }
             for played in 1..=frames {
                 if let Some(state) = &mut self.stretch {
-                    state.0.pop();
+                    state.stretch.pop();
                 }
-                self.refill();
-                if !self.stretch.as_ref().is_some_and(|state| state.1.is_some()) {
+                self.refill(heard);
+                if !(self.stretch.as_ref()).is_some_and(|state| state.frame.is_some()) {
                     return Some(release_end.map_or(played, |t| t.min(played)));
                 }
             }
@@ -491,6 +517,35 @@ mod tests {
             voice.advance(1);
         }
         assert_eq!(reads(), 2);
+    }
+
+    #[test]
+    fn a_shifted_voice_nobody_hears_reads_nothing_and_ends_on_time() {
+        // The last stretched samples are silent, which must not shorten it.
+        let mut samples = vec![0.5; 2 * 30_000];
+        samples[2 * 28_000..].fill(0.);
+        let ends = [true, false].map(|heard| {
+            let stream = Arc::new(Counted(samples.clone(), AtomicUsize::new(0)));
+            let read = Arc::clone(&stream) as Arc<dyn PcmStream>;
+            let clip = ResidentPcm::stream(read, 30_000, 2, 44_100, None).unwrap();
+            let mut voice = Voice::resident(clip, 1.);
+            voice.set_shift(1.3);
+            assert_eq!(stream.1.load(Ordering::Relaxed), 0);
+            let mut played = 0;
+            let end = loop {
+                if heard {
+                    voice.current(0);
+                }
+                let step = if heard { 1 } else { 800 };
+                if let Some(end) = voice.advance(step) {
+                    break played + end;
+                }
+                played += step;
+            };
+            assert_eq!(stream.1.load(Ordering::Relaxed) > 0, heard);
+            end
+        });
+        assert_eq!(ends[0], ends[1]);
     }
 
     #[test]

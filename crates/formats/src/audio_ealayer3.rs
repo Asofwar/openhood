@@ -14,7 +14,8 @@ use crate::{
 /// Samples a standard Layer III decoder outputs before the first encoded
 /// sample: the filter bank delay (529) and one granule of encoder lead-in.
 const LEAD_IN: usize = 529 + GRANULE;
-const RATES: [u32; 3] = [44_100, 48_000, 32_000];
+pub(crate) const MAX_CHANNELS: usize = 2;
+pub(crate) const RATES: [u32; 3] = [44_100, 48_000, 32_000];
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum Error {
@@ -101,7 +102,7 @@ impl Stream {
             return Err(Error::Unsupported);
         }
         let channels = ((format >> 18) & 0x3f) as usize + 1;
-        if channels > 2 {
+        if channels > MAX_CHANNELS {
             return Err(Error::Unsupported);
         }
         let sample_rate = format & 0x3_ffff;

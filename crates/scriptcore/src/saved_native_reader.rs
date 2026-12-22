@@ -237,6 +237,9 @@ pub(crate) struct Reader {
     sounds: oh_audio::ObjectSounds,
     #[cfg(native_stubs)]
     sound_sources: HashMap<String, crate::object_audio::Source>,
+    /// Samples already refused because the mixer could not decode them.
+    #[cfg(native_stubs)]
+    failed_samples: HashSet<String>,
     /// Sounds made by `Audio_CreateSoundImpl` that wait for
     /// `Audio_StartSoundByIdImpl`, with the event's name and voice; `None`
     /// when the create made no sound.
@@ -816,6 +819,8 @@ impl SavedNativeReader {
             },
             #[cfg(native_stubs)]
             sound_sources: Default::default(),
+            #[cfg(native_stubs)]
+            failed_samples: Default::default(),
             #[cfg(native_stubs)]
             created_sounds: HashMap::new(),
             #[cfg(native_stubs)]
@@ -3947,8 +3952,20 @@ fn advance_sound_clock(reader: &mut Reader) {
         .unwrap_or(u64::MAX);
     crate::recording::audio::advance(&mut reader.sounds, frame - reader.sound_frame);
     reader.sound_frame = frame;
+    refuse_failed_samples(reader);
     music::poll(reader);
     continue_playlists(reader);
+}
+
+/// Counts each sample the mixer could not decode as one refusal, named by
+/// its key. What the original answers then is not established.
+#[cfg(native_stubs)]
+fn refuse_failed_samples(reader: &mut Reader) {
+    for (key, detail) in crate::object_audio::take_failed_samples() {
+        if reader.failed_samples.insert(key.clone()) {
+            refuse_script_sound(reader, "Audio_Mixer", "sample", &key, &detail);
+        }
+    }
 }
 
 /// Playlist events whose sample ended continue on the same ID with the
@@ -3992,6 +4009,7 @@ fn continue_playlists(reader: &mut Reader) {
 
 /// Under `OPENHOOD_QUERY_TRACE`, name a sound that stays silent because its
 /// event or sample cannot be read, where no script call is there to refuse.
+#[cfg(native_stubs)]
 pub(crate) fn trace_silent_sound(entry: &str, check: &str, name: &str, detail: &str) {
     if sacs::query_trace() {
         eprintln!("AUDIO_SILENT entry={entry} check={check} name={name:?}{detail}");

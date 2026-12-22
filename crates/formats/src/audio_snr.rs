@@ -13,6 +13,10 @@ pub enum Error {
     Codec(u8),
     #[error("unsupported SNR storage {0}")]
     Storage(u32),
+    #[error("unsupported SNR channel count {0}")]
+    Channels(usize),
+    #[error("unsupported SNR sample rate {0}")]
+    Rate(u32),
     #[error(transparent)]
     Xas(#[from] audio_xas::Error),
     #[error(transparent)]
@@ -58,10 +62,25 @@ impl Header {
         if storage > u32::from(codec == 0x05) {
             return Err(Error::Storage(storage));
         }
+        let channels = ((format >> 18) & 0x3f) as usize + 1;
+        let sample_rate = format & 0x3_ffff;
+        let (most_channels, known_rate) = match codec {
+            0x04 => (audio_xas::MAX_CHANNELS, sample_rate != 0),
+            _ => (
+                audio_ealayer3::MAX_CHANNELS,
+                audio_ealayer3::RATES.contains(&sample_rate),
+            ),
+        };
+        if channels > most_channels {
+            return Err(Error::Channels(channels));
+        }
+        if !known_rate {
+            return Err(Error::Rate(sample_rate));
+        }
         let looping = info & 0x2000_0000 != 0;
         Ok(Self {
-            sample_rate: format & 0x3_ffff,
-            channels: ((format >> 18) & 0x3f) as usize + 1,
+            sample_rate,
+            channels,
             frames: (info & 0x1fff_ffff) as usize,
             loop_start: looping.then(|| word(8)).transpose()?.map(|n| n as usize),
             streamed: storage == 1,

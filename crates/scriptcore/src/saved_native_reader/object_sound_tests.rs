@@ -77,6 +77,22 @@ fn nonretained_requests_check_camera_range_before_reserving_an_id() -> Result<()
     Ok(())
 }
 
+#[test]
+fn a_sample_the_mixer_cannot_decode_is_refused_once() -> Result<()> {
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let _mounted = mount()?;
+    crate::object_audio::take_failed_samples();
+    for (key, count) in [("a", 1), ("a", 1), ("b", 2)] {
+        crate::object_audio::sample_failed(key.into(), &anyhow::anyhow!("corrupt"));
+        update(|reader| {
+            advance_sound_clock(reader);
+            advance_sound_clock(reader);
+            assert_eq!(reader.unimplemented.get("Audio_Mixer"), Some(&count));
+        });
+    }
+    Ok(())
+}
+
 fn create_model(transform: bool, audio: bool) -> Result<u64> {
     use oh_world::native_objects::appearance::Appearance;
 

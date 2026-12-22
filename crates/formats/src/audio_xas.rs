@@ -51,6 +51,9 @@ pub fn decode(bytes: &[u8]) -> Result<Decoded, Error> {
     })
 }
 
+/// The mixer places up to six channels.
+pub(crate) const MAX_CHANNELS: usize = 6;
+
 /// A resident XAS sound with a checked layout, decoded range by range.
 #[derive(Debug)]
 pub struct Stream {
@@ -75,7 +78,7 @@ impl Stream {
             return Err(Error::Unsupported);
         }
         let channels = ((format >> 18) & 0x3f) as usize + 1;
-        if channels > 6 {
+        if channels > MAX_CHANNELS {
             return Err(Error::Unsupported);
         }
         let sample_rate = format & 0x3_ffff;

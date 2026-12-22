@@ -7,7 +7,10 @@ use oh_formats::{
     types::{AUDIO_SNR, AUDIO_SNS},
 };
 use oh_vfs::{ResourceRef, StoredResource, Vfs};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex, OnceLock},
+};
 
 const PROPERTY_SET: u32 = 0x02B9_F662;
 
@@ -155,19 +158,33 @@ struct Audio {
 
 impl oh_audio::PcmStream for Audio {
     fn read(&self, first: usize, out: &mut [f32]) {
-        let trace = |error: anyhow::Error| {
-            let detail = crate::saved_native_reader::error_detail(&error);
-            let key = self.sample.key.to_string();
-            crate::saved_native_reader::trace_silent_sound("Mixer", "sample", &key, &detail);
-        };
-        let open = || self.sample.open().map_err(trace).ok();
+        let fail = |error| sample_failed(self.sample.key.to_string(), &error);
+        let open = || self.sample.open().map_err(fail).ok();
         if let Some(stream) = self.stream.get_or_init(open) {
             if let Err(error) = stream.read(first, out) {
-                trace(error.into());
+                fail(error.into());
                 out.fill(0.);
             }
         }
     }
+}
+
+/// Samples the mixer could not decode, with the error of each. The mixer
+/// runs inside the reader's lock, so the reader collects them after it.
+static FAILED_SAMPLES: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+
+pub(crate) fn sample_failed(key: String, error: &anyhow::Error) {
+    if let Ok(mut failed) = FAILED_SAMPLES.lock() {
+        failed.insert(key, crate::saved_native_reader::error_detail(error));
+    }
+}
+
+#[cfg_attr(not(native_stubs), allow(dead_code))]
+pub(crate) fn take_failed_samples() -> BTreeMap<String, String> {
+    FAILED_SAMPLES.lock().map_or_else(
+        |_| BTreeMap::new(),
+        |mut failed| std::mem::take(&mut failed),
+    )
 }
 
 /// Curve keys of the sim voice shift.
@@ -1569,7 +1586,12 @@ mod tests {
     }
 
     #[test]
-    fn a_sound_plays_from_its_package_and_a_corrupt_one_runs_its_length_silent() -> Result<()> {
+    fn a_sound_plays_from_its_package_and_a_corrupt_one_is_reported() -> Result<()> {
+        // Readers of other tests would collect the report.
+        let _guard = crate::saved_native_reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        take_failed_samples();
         let scratch = tempfile::tempdir()?;
         let mut package = PackageWriter::new();
         let mut corrupt = short_snr();
@@ -1605,6 +1627,7 @@ mod tests {
             let mut out = [[0f32; 2]; 99];
             sounds.render(&mut out);
             assert_eq!(out.iter().any(|frame| frame[0] != 0.), heard);
+            assert_eq!(take_failed_samples().is_empty(), heard);
             assert!(sounds.take_finished().is_empty());
             sounds.render(&mut out[..1]);
             assert_eq!(sounds.take_finished(), [(handle, Some(7))]);
@@ -1674,8 +1697,8 @@ mod tests {
         let updated: Vec<_> = updated.collect();
         for (mount, sources) in [("installed", mounted), ("updated", updated)] {
             let vfs = Vfs::new(sources)?;
-            // The loading music of one pack is the only resident loop with an
-            // introduction; the engine names it.
+            // The travel music of one pack, which scripts name, is the only
+            // resident loop with an introduction.
             let named = std::iter::once("sims3_ep9_load_loop".to_owned());
             let names: Vec<_> = named.chain(data_sound_names(&vfs)).collect();
             let (next, results) = (AtomicUsize::new(0), Mutex::new(Vec::new()));
