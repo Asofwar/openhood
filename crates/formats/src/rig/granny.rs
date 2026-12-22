@@ -356,6 +356,8 @@ pub(super) fn parse(data: &[u8]) -> Result<Rig<'_>, Error> {
         result.push(Bone {
             name: Cow::Owned(name.to_owned()),
             parent,
+            opposite: None,
+            flags: 0,
             hash: bone_hash(name),
             translation,
             rotation,

@@ -783,6 +783,8 @@ mod tests {
         let bone = |parent, hash, translation: [f32; 3], scale| oh_formats::rig::Bone {
             name: "".into(),
             parent,
+            opposite: None,
+            flags: 0,
             hash,
             translation,
             rotation: [0., 0., 0., 1.],

@@ -6,7 +6,13 @@ use std::borrow::Cow;
 use anyhow::{ensure, Context, Result};
 use oh_anim::{Clip, Playback, Pose, Skeleton, Transform};
 use oh_dbpf::Tgi;
-use oh_formats::{clip, morphs::BoneDelta, rig, types};
+use oh_formats::{
+    clip,
+    morphs::BoneDelta,
+    rig,
+    species_definitions::{DynamicAvoidanceDefinitions, RESOURCE_KEY},
+    types,
+};
 
 use super::{JointRotationV1, JointTranslationV1, SimSampleV1};
 
@@ -46,10 +52,15 @@ pub fn sample_pie_pose<'a>(
 /// Load the skeleton named by Animation, retaining the original joint order.
 pub fn load_skeleton<'a>(
     key: Tgi,
-    read: impl FnOnce(Tgi) -> Result<Cow<'a, [u8]>>,
+    read: impl Fn(Tgi) -> Result<Cow<'a, [u8]>>,
 ) -> Result<Skeleton> {
     ensure!(key.type_id == types::RIG, "invalid Sim rig {key}");
-    Skeleton::from_rig(&rig::parse(&read(key)?)?)
+    let mut skeleton = Skeleton::from_rig(&rig::parse(&read(key)?)?)?;
+    // An install without animals has no such resource, only the built-in rows.
+    let species = read(RESOURCE_KEY).ok();
+    let species = DynamicAvoidanceDefinitions::read(species.as_deref())?;
+    skeleton.set_animal(species.is_animal_rig(key));
+    Ok(skeleton)
 }
 
 /// Evaluate the same layered pose for both the renderer and bone attachments.
@@ -97,7 +108,15 @@ fn evaluate<'a, const RETAIN: bool>(
             let clip = Clip::from_resource(clip::parse(&bytes)?, skeleton)
                 .with_context(|| format!("bind animation {key}"))?;
             let mut next = local.clone();
+            // Unkeyed channels keep the lower pose: it is mirrored twice.
+            let mirrored = sample.mirror != 0;
+            if mirrored {
+                skeleton.mirror(&mut next)?;
+            }
             clip.sample_onto(skeleton, sample.seconds, Playback::Clamp, &mut next)?;
+            if mirrored {
+                skeleton.mirror(&mut next)?;
+            }
             let mask = sample
                 .mask
                 .key()
@@ -106,7 +125,12 @@ fn evaluate<'a, const RETAIN: bool>(
                         key.type_id == types::TRACK_MASK,
                         "unexpected animation mask {key}"
                     );
-                    Ok::<_, anyhow::Error>(clip::parse_track_mask(&read(key)?)?)
+                    let mask = clip::parse_track_mask(&read(key)?)?;
+                    Ok::<_, anyhow::Error>(if mirrored {
+                        skeleton.mirror_mask(&mask)
+                    } else {
+                        mask
+                    })
                 })
                 .transpose()?;
             layer.add(&next, sample.weight, mask.as_deref())?;
