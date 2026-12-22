@@ -88,13 +88,12 @@ namespace OpenHood.Compat
             catch (TargetInvocationException error)
             {
                 // The script handler threw after a successful delivery.
-                Console.Error.WriteLine("Camera callback " + kind + " failed in script: "
-                    + (error.InnerException ?? error));
+                ManagedTaskBridge.CallbackFailed("camera event " + kind, 0, error);
                 return ScriptFault;
             }
             catch (Exception error)
             {
-                Console.Error.WriteLine("Camera callback " + kind + " failed: " + error);
+                ManagedTaskBridge.CallbackFailed("camera event " + kind, 0, error);
                 return 0;
             }
         }
@@ -124,8 +123,7 @@ namespace OpenHood.Compat
             }
             catch (Exception error)
             {
-                Console.Error.WriteLine("Camera follow callback failed for object " +
-                    owner.ToString("X16") + ": " + error);
+                ManagedTaskBridge.CallbackFailed("camera follow", owner, error);
             }
         }
     }

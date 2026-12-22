@@ -85,10 +85,7 @@ namespace OpenHood.Compat
             }
             catch (Exception error)
             {
-                while (error is TargetInvocationException && error.InnerException != null)
-                    error = error.InnerException;
-                Console.Error.WriteLine("Sound " + soundId + " finished callback failed in script: "
-                    + error.GetType().FullName + ": " + error.Message + Environment.NewLine + error.StackTrace);
+                ManagedTaskBridge.CallbackFailed("sound finished", objectId, error);
             }
         }
 

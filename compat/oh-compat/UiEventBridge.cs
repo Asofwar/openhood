@@ -180,12 +180,12 @@ namespace OpenHood.Compat
             catch (TargetInvocationException error)
             {
                 // The delegate ran and its script threw.
-                Report(unchecked((uint)kind), handle, error);
+                ManagedTaskBridge.CallbackFailed("UI callback " + kind, handle, error);
                 return ScriptFault;
             }
             catch (Exception error)
             {
-                Report(unchecked((uint)kind), handle, error);
+                ManagedTaskBridge.CallbackFailed("UI callback " + kind, handle, error);
                 return -1;
             }
         }
@@ -231,10 +231,7 @@ namespace OpenHood.Compat
             }
             catch (Exception error)
             {
-                while (error is TargetInvocationException && error.InnerException != null)
-                    error = error.InnerException;
-                Console.Error.WriteLine("UI property getter " + property + " on window " + window
-                    + " (type " + kind + ") failed. " + error);
+                ManagedTaskBridge.CallbackFailed("UI property getter " + property, window, error);
                 return 0;
             }
         }
@@ -296,10 +293,7 @@ namespace OpenHood.Compat
             }
             catch (Exception error)
             {
-                if (error is TargetInvocationException && error.InnerException != null)
-                    error = error.InnerException;
-                Console.Error.WriteLine("UI property 0x" + property.ToString("X8")
-                    + " for window " + window + " failed in script: " + error);
+                ManagedTaskBridge.CallbackFailed("UI property 0x" + property.ToString("X8"), window, error);
                 return 0;
             }
         }
@@ -327,14 +321,9 @@ namespace OpenHood.Compat
                 int status = handled is bool && (bool)handled ? 1 : 0;
                 return type == 19 && (bool)arguments[11] ? status | 2 : status;
             }
-            catch (TargetInvocationException error)
-            {
-                Report(type, source, error.InnerException ?? error);
-                return type == 19 ? 2 : 0;
-            }
             catch (Exception error)
             {
-                Report(type, source, error);
+                ManagedTaskBridge.CallbackFailed("UI event 0x" + type.ToString("X8"), source, error);
                 return type == 19 ? 2 : 0;
             }
         }
@@ -353,15 +342,6 @@ namespace OpenHood.Compat
                     return method;
             }
             throw new MissingMethodException(UiManagerType, EntryPoint);
-        }
-
-        private static void Report(uint type, uint source, Exception error)
-        {
-            while (error is TargetInvocationException && error.InnerException != null)
-                error = error.InnerException;
-            Console.Error.WriteLine("UI event 0x" + type.ToString("X8") + " for window " + source
-                + " failed in script: " + error.GetType().FullName + ": " + error.Message
-                + Environment.NewLine + error.StackTrace);
         }
     }
 }

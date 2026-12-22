@@ -115,16 +115,16 @@ public static class RouteLockBridgeTests
         Check(query(1, 2, 3, 4, 5, 0, out result) == 1 && result == 0, "zero is a valid response");
         Check(query(1, 2, 3, 4, 5, 2, out result) == 0 && result == 0, "invalid initial lock");
         register(WorldEvent.OnPortalLocked, (Listener)delegate { throw new InvalidOperationException("fixture"); });
-        var stderr = Console.Error;
+        var stderr = Console.Out;
         using (var report = new StringWriter())
         {
-            Console.SetError(report);
+            Console.SetOut(report);
             try
             {
                 Check(query(1, 2, 3, 4, 5, 1, out result) == 2 && result == 0, "script error is a distinct status");
                 Check(report.ToString().Contains("fixture"), "script error reported");
             }
-            finally { Console.SetError(stderr); }
+            finally { Console.SetOut(stderr); }
         }
         Listener remove = delegate { register(WorldEvent.OnPortalLocked, null); return 3; };
         register(WorldEvent.OnPortalLocked, remove);
@@ -159,15 +159,15 @@ public static class RouteLockBridgeTests
         register(WorldEvent.OnRoutingEvent, listener);
         Check(stop() == 1 && calls == 2, "replaced listener returns true");
         register(WorldEvent.OnRoutingEvent, (RouteListener)delegate { throw new InvalidOperationException("route fixture"); });
-        var stderr = Console.Error;
+        var stderr = Console.Out;
         using (var report = new StringWriter())
         {
-            Console.SetError(report);
+            Console.SetOut(report);
             try
             {
                 Check(stop() == -1 && report.ToString().Contains("route fixture"), "script failure stays inside ABI");
             }
-            finally { Console.SetError(stderr); }
+            finally { Console.SetOut(stderr); }
         }
     }
 

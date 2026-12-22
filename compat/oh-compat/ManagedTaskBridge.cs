@@ -112,7 +112,7 @@ namespace OpenHood.Compat
             }
             catch (Exception error)
             {
-                Console.Error.WriteLine("Command dispatch failed: " + error);
+                ManagedTaskBridge.CallbackFailed("command", 0, error);
                 return -1;
             }
         }
@@ -151,7 +151,7 @@ namespace OpenHood.Compat
             }
             catch (Exception error)
             {
-                Console.Error.WriteLine("Service callback failed: " + error.GetType().Name);
+                ManagedTaskBridge.CallbackFailed("service " + kind, unchecked((ulong)id), error);
                 return -1;
             }
         }
@@ -1184,6 +1184,23 @@ namespace OpenHood.Compat
         {
             Exception cause = error.GetBaseException();
             return cause is BridgeFailure || cause is OutOfMemoryException;
+        }
+
+        /// <summary>
+        /// Notes an error in a script function that native code called. No
+        /// exception may cross the native caller, so the game plays on.
+        /// </summary>
+        internal static void CallbackFailed(string callback, ulong id, Exception error)
+        {
+            Exception cause = error.GetBaseException();
+            if (EndsSession(error))
+                ReportFailure(id, error);
+            else if (cause is TaskCancelled || IsRemovalReset(cause)
+                || cause.GetType().FullName == "Sims3.SimIFace.ResetException")
+                Console.Error.WriteLine("The task of callback " + callback + " ended inside it, object "
+                    + id.ToString("X16"));
+            else
+                ScriptFailures.RecordAs("callback " + callback, id, Now(), error);
         }
 
         internal static void CheckFailures()

@@ -30,7 +30,7 @@ namespace OpenHood.Compat
             }
             catch (Exception error)
             {
-                Console.Error.WriteLine("Cannot deliver photo result. " + error);
+                ManagedTaskBridge.CallbackFailed("photo result", task, error);
                 return 0;
             }
         }

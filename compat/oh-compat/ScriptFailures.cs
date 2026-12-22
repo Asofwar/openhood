@@ -49,7 +49,7 @@ namespace OpenHood.Compat
         }
     }
 
-    // Errors that left an object's script. The original resets the object and
+    // Errors that left an object's script or a script function that native code called. The original resets the object and
     // plays on, so a live session does too. A measured run reads the report
     // and counts as failed.
     internal static class ScriptFailures
@@ -62,8 +62,13 @@ namespace OpenHood.Compat
 
         internal static void Record(object owner, ulong id, long tick, Exception error)
         {
+            RecordAs(ScriptRestarts.ScriptName(owner), id, tick, error);
+        }
+
+        internal static void RecordAs(string script, ulong id, long tick, Exception error)
+        {
             Exception cause = error.GetBaseException();
-            string key = ScriptRestarts.ScriptName(owner) + " " + cause.GetType().FullName;
+            string key = script + " " + cause.GetType().FullName;
             string place = key + ", object " + id.ToString("X16")
                 + ", tick " + tick.ToString(CultureInfo.InvariantCulture);
             string line = null;

@@ -139,18 +139,18 @@ internal static class PlacementValidatorTests
             var check = Marshal.GetDelegateForFunctionPointer(address, typeof(Test));
             Require((int)check.DynamicInvoke(2f, 3f, 5f, 7f) == 1, "arguments changed");
             Require((int)check.DynamicInvoke(3f, 2f, 5f, 7f) == 0, "rejection ignored");
-            var previous = Console.Error;
+            var previous = Console.Out;
             using (var reported = new StringWriter())
             {
                 try
                 {
-                    Console.SetError(reported);
+                    Console.SetOut(reported);
                     Require((int)check.DynamicInvoke(-1f, 2f, 5f, 7f) == -1, "managed fault lost");
                     Require(reported.ToString().Contains("synthetic rejection"), "missing fault diagnostic");
                 }
                 finally
                 {
-                    Console.SetError(previous);
+                    Console.SetOut(previous);
                 }
             }
         }

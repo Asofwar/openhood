@@ -52,12 +52,12 @@ public static class RouteQueryBridgeTests
 
     private static string Errors(Action action)
     {
-        var stderr = Console.Error;
+        var stderr = Console.Out;
         using (var report = new StringWriter())
         {
-            Console.SetError(report);
+            Console.SetOut(report);
             try { action(); }
-            finally { Console.SetError(stderr); }
+            finally { Console.SetOut(stderr); }
             return report.ToString();
         }
     }
@@ -86,7 +86,7 @@ public static class RouteQueryBridgeTests
         turnAnswer = true;
         Check(ask() == 1 && calls == 2, "a permission is passed on");
         Register(60, "Broken");
-        Check(Errors(() => Check(ask() == 1, "a broken handler does not forbid")).Contains("Final turn query failed"),
+        Check(Errors(() => Check(ask() == 1, "a broken handler does not forbid")).Contains("callback final turn "),
             "the failure is reported");
         pose.Free();
         list.Free();

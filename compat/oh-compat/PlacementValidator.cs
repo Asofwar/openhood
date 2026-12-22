@@ -37,7 +37,7 @@ namespace OpenHood.Compat
                 }
                 catch (Exception error)
                 {
-                    Console.Error.WriteLine("Placement validation failed: " + error);
+                    ManagedTaskBridge.CallbackFailed("placement check", 0, error);
                     return -1;
                 }
             };

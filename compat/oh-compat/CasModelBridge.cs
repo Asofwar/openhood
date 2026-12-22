@@ -61,7 +61,7 @@ namespace OpenHood.Compat
             }
             catch (Exception error)
             {
-                Console.Error.WriteLine("Cannot deliver script task result. " + error);
+                ManagedTaskBridge.CallbackFailed("task result", task, error);
                 return 0;
             }
         }
@@ -95,7 +95,7 @@ namespace OpenHood.Compat
             }
             catch (Exception error)
             {
-                Console.Error.WriteLine("Model swap callback failed for " + owner.ToString("X16") + ": " + error);
+                ManagedTaskBridge.CallbackFailed("model swap", owner, error);
                 return 0;
             }
         }

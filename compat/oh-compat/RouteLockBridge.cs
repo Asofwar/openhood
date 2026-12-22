@@ -46,7 +46,7 @@ namespace OpenHood.Compat
             }
             catch (Exception error)
             {
-                Console.Error.WriteLine("Stair callback failed for " + actor + ": " + error);
+                ManagedTaskBridge.CallbackFailed("stairs", actor, error);
                 return 0;
             }
         }
@@ -108,7 +108,7 @@ namespace OpenHood.Compat
             }
             catch (Exception error)
             {
-                Console.Error.WriteLine("Routing event " + kind + " failed for " + router + ": " + error);
+                ManagedTaskBridge.CallbackFailed("route event " + kind, router, error);
                 return -1;
             }
         }
@@ -127,7 +127,7 @@ namespace OpenHood.Compat
             }
             catch (Exception error)
             {
-                Console.Error.WriteLine("Portal lock callback failed for " + owner + ": " + error);
+                ManagedTaskBridge.CallbackFailed("portal lock", owner, error);
                 return 2;
             }
         }

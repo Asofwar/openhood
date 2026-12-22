@@ -78,7 +78,7 @@ namespace OpenHood.Compat
             }
             catch (Exception error)
             {
-                Console.Error.WriteLine("Unable to deliver SACS driver result. " + error);
+                ManagedTaskBridge.CallbackFailed("SACS driver result", task, error);
                 return 0;
             }
         }
@@ -125,7 +125,7 @@ namespace OpenHood.Compat
             }
             catch (Exception error)
             {
-                Console.Error.WriteLine("Unable to deliver SACS event. " + error);
+                ManagedTaskBridge.CallbackFailed("SACS event " + type, id, error);
                 return 0;
             }
         }

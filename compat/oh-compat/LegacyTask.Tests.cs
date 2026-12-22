@@ -12,6 +12,8 @@ namespace Sims3.SimIFace
         public TaskId(ulong value) { Value = value; }
     }
 
+    public sealed class ResetException : Exception { }
+
     public interface ITask : IDisposable
     {
         TaskId ObjectId { get; set; }
@@ -205,6 +207,53 @@ internal static class LegacyTaskTests
             .GetMethod(method, BindingFlags.Static | BindingFlags.NonPublic).Invoke(null, arguments);
     }
 
+    private delegate uint PortalHandler(ulong lot, ulong router, ulong owner, short from, short to, bool locked);
+
+    private static void BrokenCamera(uint kind)
+    {
+        throw new FormatException("camera " + kind);
+    }
+
+    // Script functions that native code calls. The caller gets its usual
+    // answer, and the report has the error with the callback's name.
+    private static void CheckCallbackFailures()
+    {
+        const ulong owner = 0xFEDCBA9876543210UL;
+        Action<ulong> broken = id => { throw new FormatException("handler"); };
+        Action<int> look = kind => { throw new FormatException("look"); };
+        IntPtr pointer = Marshal.GetIUnknownForObject(broken);
+        IntPtr lookPointer = Marshal.GetIUnknownForObject(look);
+        Require((int)Internal("AnimationPlaybackBridge", "Register", pointer) == 1
+            && (int)Internal("AnimationPlaybackBridge", "Deliver", owner) == 0, "animation finished");
+        Require((int)Internal("AnimationPlaybackBridge", "RegisterLook", 9u, lookPointer) == 1
+            && (int)Internal("AnimationPlaybackBridge", "DeliverLook", 9u, 3) == 0, "look-at event");
+        var token = (IntPtr)Internal("CasModelBridge", "Retain", pointer);
+        Require((int)Internal("CasModelBridge", "Finish", token, owner, 1) == 0, "model swap");
+        Internal("AnimationPlaybackBridge", "Register", IntPtr.Zero);
+        Marshal.Release(pointer);
+        Marshal.Release(lookPointer);
+        PortalHandler portal = (a, b, c, d, e, f) => { throw new FormatException("portal"); };
+        RouteLockBridge.TryRegisterRouteCallback(59, portal);
+        Internal("RouteLockBridge", "QueryPortalLocked", 1UL, 2UL, owner, (ushort)0, (ushort)1, (byte)0, 0u);
+        RouteLockBridge.TryRegisterRouteCallback(59, null);
+        IntPtr type = Marshal.StringToHGlobalUni(typeof(LegacyTaskTests).FullName);
+        IntPtr method = Marshal.StringToHGlobalUni("BrokenCamera");
+        Internal("WorldEventBridge", "Register", 2u, 2u, type, method);
+        Internal("CameraFollowBridge", "DeliverMap", 2u, 1u);
+        Marshal.FreeHGlobal(type);
+        Marshal.FreeHGlobal(method);
+        // The end of a task is no error of the callback it happens in.
+        Internal("ManagedTaskBridge", "CallbackFailed", "reset", owner,
+            new TargetInvocationException(new Sims3.SimIFace.ResetException()));
+        Internal("ManagedTaskBridge", "CheckFailures");
+        string total = (string)Internal("ScriptFailures", "TakeSummary");
+        foreach (string callback in new[] { "animation finished", "look-at event 3", "model swap",
+            "portal lock", "camera event 2" })
+            Require(total.Contains("; callback " + callback + " System.FormatException 1"),
+                callback + " is missing in " + total);
+        Require(!total.Contains("reset"), "a reset is no failure: " + total);
+    }
+
     private static void CheckScriptFailures()
     {
         long tick = ManagedTaskBridge.Now();
@@ -281,6 +330,8 @@ internal static class LegacyTaskTests
         int named = Array.FindAll(lines, line => line.Contains(" first ") && line.Contains("cause of ")).Length;
         Require(named > 50, "pairs past the first twenty name their cause: " + named + " of " + lines.Length);
         Internal("ScriptFailures", "TakeSummary");
+
+        CheckCallbackFailures();
 
         // Like the original, an error in the clean-up is noted and the object is gone.
         var broken = new Actor { ExecuteType = 3, Step = () => { } };

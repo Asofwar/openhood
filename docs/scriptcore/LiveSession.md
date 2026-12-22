@@ -504,7 +504,8 @@ LIVE_STATE tick=… the session stands paused at speed level 0 since tick …, h
 продвижение часов и границы игровых часов. Если обработчик события о месте
 объекта выбросил исключение, в той же строке появляется
 `N object event failures`, а в stderr — строка
-`OBJECT_EVENT_FAILED event=… object=… lot=… count=… exception=…`. Показатели `Live lot` показывают
+`OBJECT_EVENT_FAILED event=… object=… lot=… count=… exception=…` на 1, 2, 4, 8 и так далее. Такая ошибка
+входит и в общий счёт [ошибок скриптов](Simulator.md#ошибка-в-скрипте-объекта). Показатели `Live lot` показывают
 загрузку объектов, состояние стен и освещения в окне. Готовность сценариев
 сама по себе не гарантирует завершения подгрузки всех визуальных ресурсов.
 
