@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 
+mod events;
 mod mask;
+pub use events::{parse_events, Event, EventKind, Events};
 pub use mask::parse_track_mask;
 
 /// Failure decoding an animation section, its directory, or its keys.
@@ -18,6 +20,8 @@ pub enum Error {
     Channel(u16),
     #[error("indexed float {0} is outside the table")]
     FloatIndex(u16),
+    #[error("unknown event type {0:#010x}")]
+    Event(u32),
 }
 
 /// One keyed value at an integer frame, with sparse samples allowed.
