@@ -133,16 +133,12 @@ pub(super) fn validate(e: &ParticleRecord, placement: &ComponentPlacement) -> Re
     );
     if e.flags & SURFACES != 0 {
         for surface in &env.surfaces {
-            let floor = supported_storey(surface) && surface.death_effect.is_empty();
-            // A plane hit always kills at probability 1 and never at probability 0.
-            // Intermediate probabilities require a draw from the global generator.
             let plane = surface.id == PLANE_SURFACE
                 && surface.flags == SURFACE_COLLIDES
                 && surface.points.len() == 3
-                && surface.collision_radius >= 0.
-                && (surface.death_probability == 0. || surface.death_probability == 1.);
+                && surface.collision_radius >= 0.;
             ensure!(
-                (floor || plane) && surface.hit_effect.is_empty(),
+                (supported_storey(surface) || plane) && surface.hit_effect.is_empty(),
                 "unsupported particle surface {:#x}",
                 surface.id
             );
@@ -2409,7 +2405,31 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn a_plane_death_visual_starts_where_the_particle_died_and_lingers() -> Result<()> {
+    fn a_death_visual_starts_where_any_surface_killed_the_particle_and_lingers() -> Result<()> {
+        let storey = Surface {
+            id: LEVEL_FLOOR_SURFACE,
+            points: vec![[0.5; 3]],
+            ..lid(1.)
+        };
+        let mut indoors = FRAME;
+        for (row, at) in indoors.pose.iter_mut().zip([0.25, 5., 0.1]) {
+            row[3] = at;
+        }
+        // The storey test puts the particle back to where the substep began.
+        for (surface, frame, heights) in [
+            (lid(1.), FRAME, 0.499..0.501),
+            (storey, indoors, 0.4..0.501),
+        ] {
+            death_visual(surface, &frame, heights)?;
+        }
+        Ok(())
+    }
+
+    fn death_visual(
+        mut surface: Surface,
+        frame: &Frame,
+        heights: std::ops::Range<f32>,
+    ) -> Result<()> {
         // The splash visual holds one emitter whose particles live 10 s.
         let mut splash = effect_with(Vec::new(), Vec::new());
         splash.emitters = vec![row(0)];
@@ -2422,6 +2442,7 @@ pub(super) mod tests {
             target: CommandTarget::Particle(0),
         }];
         let mut host = TestHost::default();
+        host.lot = Some(Arc::new(super::super::surface::tests::building()?));
         host.effects.insert(
             "splash".into(),
             Arc::new(LoadedParticleEffect {
@@ -2434,20 +2455,21 @@ pub(super) mod tests {
         r.emitter.physics_type = 1;
         r.emitter.emit_direction = [[0., 0., 1.]; 2];
         r.emitter.emit_speed = [1.; 2];
-        let mut surface = lid(1.);
         surface.death_effect = "splash".into();
         r.environment.surfaces = vec![surface];
         let mut e = Emitter::new(effect(vec![r]), 0, &placement(), &mut host)?;
         let (mut rng, mut mixer) = (ParticleRandom::new(1), ObjectSounds::default());
         e.start(&mut rng);
         for _ in 0..8 {
-            e.advance(0.1, &FRAME, VIEW, &mut rng, &mut mixer, &mut host)?;
+            e.advance(0.1, frame, VIEW, &mut rng, &mut mixer, &mut host)?;
         }
         assert!(e.particles.is_empty());
         assert_eq!(e.lingering.len(), 1);
         let at = e.lingering[0].pose.map(|row| row[3]);
         // The Swarm up axis is the world Y axis.
-        assert!((at[1] - 0.5).abs() < 1e-6 && at[0].abs() < 1e-6, "{at:?}");
+        let origin = frame.pose.map(|row| row[3]);
+        assert!(heights.contains(&(at[1] - origin[1])), "{at:?}");
+        assert!((at[0] - origin[0]).abs() < 1e-6, "{at:?}");
         assert!(e.is_active());
         e.stop(true);
         e.stop_lingering(&mut mixer);

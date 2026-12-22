@@ -206,7 +206,10 @@ particle owns a running child visual.
   gates each authored record individually, including repeated pairs of
   walls and floors. A hit restores the previous position and applies
   bounce and slide to the updated velocity. A lethal contact preserves
-  the surface index for the corresponding death visual.
+  the surface index for the corresponding death visual. TS3W runs one
+  contact loop for every kind of surface: a death probability between 0 and
+  1 draws a random number per contact, and the death visual starts no
+  matter which surface killed the particle.
 - **Planes.** Surface `0x8E88FAB0` is a quad given by a corner and two
   edges. On the emitter's first update the corners go
   through the component placement as particles are born, and the normal
@@ -339,9 +342,8 @@ yet. The data have no flag for local coordinates.
   keeps its model key, and a model missing from the resources draws nothing.
 - **Not reproduced.** OpenHood leaves out the rows of a visual (and plays
   the others) that have world gravity or wind,
-  surfaces other than the two building-level colliders and planes, death
-  probabilities between 0 and 1, hit effects, floor death effects, loop
-  boxes, terrain maps,
+  surfaces other than the two building-level colliders and planes, hit
+  effects, loop boxes, terrain maps,
   and the placement selection and time-scale modifiers. Placement flag 8 has
   no known effect on the emitter and is accepted.
 
