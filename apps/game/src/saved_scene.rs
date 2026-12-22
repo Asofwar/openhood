@@ -1,5 +1,5 @@
 use std::{
-    collections::{btree_map::Entry, BTreeMap, VecDeque},
+    collections::{BTreeMap, VecDeque},
     io::{self, Write},
     panic::{catch_unwind, AssertUnwindSafe},
     path::Path,
@@ -865,7 +865,6 @@ impl SavedSceneWorker {
                 let mut gallery = startup_thumbnails::Assets::default();
                 let mut waiting_photos = photo_queue::Waiting::default();
                 let mut kept_lot = photo_queue::Kept::default();
-                let mut classes = LotClasses::default();
                 // The lot of the window. The driver asks for the frames of `home`
                 // all session long and gets those of the lot the camera looks at.
                 let mut shown = home;
@@ -927,7 +926,6 @@ impl SavedSceneWorker {
                         SceneRequest::LotThumbnail(frame, reply) => {
                             let result = catch_unwind(AssertUnwindSafe(|| {
                                 let selection = selections.get(&frame.lot).context("unknown thumbnail lot")?;
-                                classes.ensure_residential(selection)?;
                                 thumbnail.render(saved_renderer(&mut renderer)?, &game, selection, live, frame)
                             })).unwrap_or_else(|_| Err(anyhow::anyhow!("lot thumbnail renderer panicked")));
                             let _ = reply.send(result);
@@ -1334,28 +1332,6 @@ fn draw_lot(
         *renderer = Some(Err("saved scene renderer panicked".into()));
         Err(anyhow::anyhow!("saved scene renderer panicked"))
     })
-}
-
-/// The class of each lot asked for, which the saved world does not change.
-#[derive(Default)]
-struct LotClasses(BTreeMap<u64, u32>);
-
-impl LotClasses {
-    /// The thumbnail of a community lot would open it on the frame thread.
-    fn ensure_residential(&mut self, selection: &SavedLotSelection) -> Result<()> {
-        let key = selection.key;
-        let class = match self.0.entry(key.instance) {
-            Entry::Occupied(class) => *class.get(),
-            Entry::Vacant(unread) => {
-                let package = oh_dbpf::Package::open(&selection.world)?;
-                let entry = package.entries().iter().find(|entry| entry.tgi == key);
-                let description = package.read(entry.context("missing saved lot description")?)?;
-                *unread.insert(oh_formats::lot::parse_description(&description)?.class)
-            }
-        };
-        ensure!(class == 0, "expected a residential lot ({key})");
-        Ok(())
-    }
 }
 
 /// Runs `draw` so that a panic in it costs no more than `forget` drops.
@@ -2385,22 +2361,6 @@ mod tests {
             // The window and the step thread read what the frame left.
             assert_eq!(scene.window.lock().completed_seconds, Some(expected));
         }
-    }
-
-    #[test]
-    #[ignore = "requires OPENHOOD_BOOT_SAVE"]
-    fn only_a_residential_lot_gets_a_thumbnail() -> Result<()> {
-        let save = std::env::var_os("OPENHOOD_BOOT_SAVE").context("set OPENHOOD_BOOT_SAVE")?;
-        let home = SavedLotSelection::open(Path::new(&save))?;
-        let mut classes = LotClasses::default();
-        classes.ensure_residential(&home)?;
-        let refused = home.world_lots()?.into_iter().filter(|&key| {
-            let world = home.world.clone();
-            let refusal = classes.ensure_residential(&SavedLotSelection { world, key });
-            refusal.is_err_and(|e| e.to_string().starts_with("expected a residential lot"))
-        });
-        assert!(refused.count() > 0);
-        Ok(())
     }
 
     #[test]

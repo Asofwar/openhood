@@ -235,6 +235,12 @@ pub(crate) fn world_subject(item: Subject) -> Option<u64> {
         .filter(|&m| m != 0 && m == reader.global_object_group)
 }
 
+/// Deletes one object of a lot as the tool does.
+#[cfg(test)]
+pub(super) fn remove(lot: u64, id: u64) -> bool {
+    history::delete(lot, vec![id], false, true)
+}
+
 pub(crate) fn delete_world(id: u64) -> bool {
     let Some(manager) = subject(id).and_then(world_subject) else {
         return false;

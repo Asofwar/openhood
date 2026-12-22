@@ -27,9 +27,6 @@ struct SavedWorld {
     /// and stores none of them.
     #[cfg(native_stubs)]
     base_pictures: HashMap<Tgi, Resource>,
-    /// Lots edited since their exterior was drawn.
-    #[cfg(native_stubs)]
-    redraw_lots: std::collections::BTreeSet<u64>,
     photos: HashMap<Tgi, Resource>,
     imported: HashMap<Tgi, Resource>,
     #[cfg(native_stubs)]
@@ -126,6 +123,15 @@ impl SavedWorldMount {
     }
 }
 
+/// The pictures of this lot no longer show it.
+#[cfg(native_stubs)]
+pub(crate) fn mark_lot(id: u64) {
+    let mut mounted = SAVED_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(world) = mounted.as_mut() {
+        world.household_thumbnails.mark_lot(id);
+    }
+}
+
 /// Lots whose drawn exterior no longer shows them.
 #[cfg(native_stubs)]
 pub(crate) fn lots_to_redraw() -> std::collections::BTreeSet<u64> {
@@ -133,7 +139,7 @@ pub(crate) fn lots_to_redraw() -> std::collections::BTreeSet<u64> {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .as_ref()
-        .map(|world| world.redraw_lots.clone())
+        .map(|world| world.household_thumbnails.lots_to_redraw())
         .unwrap_or_default()
 }
 
@@ -168,8 +174,6 @@ pub(crate) fn mount_saved_world(
             household_thumbnails,
             #[cfg(native_stubs)]
             base_pictures: HashMap::new(),
-            #[cfg(native_stubs)]
-            redraw_lots: Default::default(),
             photos: HashMap::new(),
             imported: HashMap::new(),
             #[cfg(native_stubs)]
@@ -231,9 +235,6 @@ pub(crate) fn publish_thumbnail(
     }
     world.entries.remove(&key);
     world.imported.insert(key, Resource::Bytes(data.into()));
-    if key.type_id == crate::household_thumbnails::LARGE_LOT_IMAGE && key.group == 0 {
-        world.redraw_lots.remove(&key.instance);
-    }
     true
 }
 
@@ -311,6 +312,7 @@ pub(crate) fn contains(key: &Tgi) -> bool {
             world.entries.contains_key(key)
                 || world.imported.contains_key(key)
                 || world.photos.contains_key(key)
+                || world.base_picture(key).is_some()
         })
     }) || saved_outfit(key).is_some()
 }
@@ -537,8 +539,10 @@ pub(crate) fn changes(owner: &Arc<Package>) -> Result<Changes> {
                 .entries()
                 .iter()
                 .filter_map(|entry| {
-                    (!world.entries.contains_key(&entry.tgi) && entry.has_stream())
-                        .then_some(entry.tgi)
+                    let key = entry.tgi;
+                    let gone = !world.entries.contains_key(&key)
+                        || world.household_thumbnails.is_stale(&key);
+                    (gone && entry.has_stream()).then_some(key)
                 })
                 .collect(),
             photos: world
@@ -563,7 +567,12 @@ pub(crate) fn changes(owner: &Arc<Package>) -> Result<Changes> {
         };
         (
             state,
-            world.imported.clone(),
+            world
+                .imported
+                .iter()
+                .filter(|(key, _)| !world.household_thumbnails.is_stale(key))
+                .map(|(&key, record)| (key, record.clone()))
+                .collect::<Vec<_>>(),
             Arc::clone(&world.outfits),
             world.household_thumbnails.clone(),
         )
@@ -694,9 +703,10 @@ pub(crate) fn install_lot(
         }
     }
     world.package = next;
-    world
-        .redraw_lots
-        .extend(changed.iter().map(|key| key.instance));
+    let lots: std::collections::BTreeSet<_> = changed.iter().map(|key| key.instance).collect();
+    for id in lots {
+        world.household_thumbnails.mark_lot(id);
+    }
     Some(())
 }
 
@@ -722,7 +732,9 @@ pub(crate) fn replace_grids(
         })
         .collect::<Result<Vec<_>>>()?;
     world.package = Arc::new(previous.with_replacements(replacements)?);
-    world.redraw_lots.extend(lots);
+    for id in lots {
+        world.household_thumbnails.mark_lot(id);
+    }
     Ok(())
 }
 
@@ -1006,6 +1018,9 @@ pub(crate) mod tests {
         for key in [stale, absent, KEY] {
             assert_eq!(picture(key)?, None, "{key}");
         }
+        for key in [valid, own, stale, absent, KEY] {
+            assert_eq!(contains(&key), picture(key)?.is_some(), "{key}");
+        }
         // Reading a picture leaves nothing to write.
         assert!(changes(&world)?.resources.is_empty());
         invalidate_images(&world, &[valid], false);
@@ -1045,6 +1060,91 @@ pub(crate) mod tests {
         install_lot(&world, next, &[grid].into(), || Some(())).context("the edit")?;
         assert_eq!(lots_to_redraw(), [9].into());
         Ok(())
+    }
+
+    /// Without a mark in the file, a later session and the original game
+    /// would trust the old picture for good.
+    #[cfg(native_stubs)]
+    #[test]
+    fn the_old_pictures_of_an_edited_lot_are_not_written() -> Result<()> {
+        use crate::household_thumbnails::{Index, VALIDATION};
+        let _serial = crate::saved_native_reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let of = |instance, size: u32, group| Tgi {
+            type_id: 0xd84e_7fc4 + size,
+            group,
+            instance,
+        };
+        // Small, large and one floor. The extra large one is not touched.
+        let listed = [
+            of(9, 0, 0),
+            of(9, 2, 0),
+            of(9, 1, 3),
+            of(9, 3, 0),
+            of(5, 2, 0),
+        ];
+        let stored = of(9, 2, 1);
+        let mut table = [0x100u32, listed.len() as u32]
+            .map(u32::to_le_bytes)
+            .concat();
+        for key in listed {
+            table.extend([key.type_id, key.group].map(u32::to_le_bytes).concat());
+            table.extend(key.instance.to_le_bytes());
+        }
+        let mut world = PackageWriter::new();
+        world.add(VALIDATION, &table, true)?;
+        world.add(stored, b"drawn", false)?;
+        let world = Arc::new(Package::from_bytes(world.finish()?)?);
+        let _mount = mount_saved_world(Arc::clone(&world), None, None)?;
+        let written = || -> Result<_> {
+            let changes = changes(&world)?;
+            let table = changes.resources.get(&VALIDATION);
+            let index = Index::parse(table.unwrap_or(&table_of(&world)?)).context("the list")?;
+            let valid = listed.map(|key| index.is_valid(&key));
+            Ok((valid, changes.omitted.contains(&stored), changes.resources))
+        };
+        assert_eq!(written()?.0, [true; 5]);
+        let revision = thumbnail_revision(&world, listed[1]).context("a revision")?;
+        mark_lot(9);
+        assert_eq!(lots_to_redraw(), [9].into());
+        // The picture that was being drawn may show the lot before the edit.
+        assert!(!publish_thumbnail(
+            &world,
+            listed[1],
+            revision,
+            b"late".to_vec()
+        ));
+        let (valid, omitted, _) = written()?;
+        assert_eq!(valid, [false, false, false, true, true]);
+        assert!(omitted);
+        assert!(contains(&stored), "shown until the new one is drawn");
+
+        let revision = thumbnail_revision(&world, listed[1]).context("a revision")?;
+        assert!(publish_thumbnail(
+            &world,
+            listed[1],
+            revision,
+            b"new".to_vec()
+        ));
+        assert!(lots_to_redraw().is_empty());
+        let (valid, omitted, resources) = written()?;
+        assert_eq!(valid, [false, false, false, true, true]);
+        assert!(omitted);
+        assert_eq!(
+            resources.get(&listed[1]).map(Vec::as_slice),
+            Some(&b"new"[..])
+        );
+        mark_lot(9);
+        assert!(!written()?.2.contains_key(&listed[1]));
+        Ok(())
+    }
+
+    #[cfg(native_stubs)]
+    fn table_of(world: &Package) -> Result<Vec<u8>> {
+        let key = crate::household_thumbnails::VALIDATION;
+        let entry = world.entries().iter().find(|entry| entry.tgi == key);
+        Ok(world.read(entry.context("no list")?)?.into_owned())
     }
 
     /// Every lot of the P01 save has a picture, eight of them in the save.

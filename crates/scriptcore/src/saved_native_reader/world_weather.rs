@@ -129,6 +129,7 @@ pub(crate) fn regenerate(id: u64) {
             let lot = &mut reader.lot_state.entry(id).or_default().weather;
             lot.shell_revision = lot.shell_revision.wrapping_add(1);
             lot.ground.invalidate();
+            crate::save_resource_scope::mark_lot(id);
         }
     });
 }

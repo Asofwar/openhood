@@ -453,6 +453,7 @@ impl Effects {
                 return;
             }
             lot_state::mark_worth_dirty(id);
+            crate::save_resource_scope::mark_lot(id);
         }
         for (id, sounds) in self.sounds {
             resume_object_sounds(world, id, sounds);

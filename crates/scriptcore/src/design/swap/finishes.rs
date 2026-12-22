@@ -215,6 +215,7 @@ impl FinishChange {
             }
         }
         changed();
+        crate::save_resource_scope::mark_lot(self.lot);
         true
     }
 
@@ -289,6 +290,7 @@ pub(super) fn commit(
     }
     let Target { lot, kind, .. } = source.target;
     native::lot_state::mark_worth_dirty(lot);
+    crate::save_resource_scope::mark_lot(lot);
     Some(FinishChange { lot, kind, edits })
 }
 
@@ -452,6 +454,7 @@ fn install(lot: u64, painted: Map) -> Option<FinishChange> {
     changed();
     drop(map);
     native::lot_state::mark_worth_dirty(lot);
+    crate::save_resource_scope::mark_lot(lot);
     Some(FinishChange {
         lot,
         kind: 0,
