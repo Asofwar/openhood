@@ -29,6 +29,7 @@ const ENTRY_POINT: &str = "Simulator_CreateObjectImpl";
 const TRANSFORM_COMPONENT: u32 = 0x54CB_7EBB;
 const SLOT_COMPONENT: u32 = 0x2EF1_E401;
 const STEERING_COMPONENT: u32 = 0x61BD_317C;
+const SCRIPT_COMPONENT: u32 = 0x2317_7498;
 /// FNV-1 of `lighting`. No other component requires it at creation.
 const LIGHTING_COMPONENT: u32 = 0xDA6C_50FD;
 /// The LITE resource whose reference in the model gives the object Lighting.
@@ -278,13 +279,13 @@ impl<'a> CatalogOverrides<'a> {
         Ok(args)
     }
 
-    fn script(&self, catalog_class: Option<&str>) -> Result<reader::CreatedScript> {
+    /// The script of a Script component, unless its class name is empty.
+    fn script(&self, catalog_class: Option<&str>) -> Option<reader::CreatedScript> {
         let class = self
             .script_class
             .or(catalog_class)
-            .filter(|class| !class.is_empty())
-            .context("catalog object has no script class")?;
-        Ok(reader::CreatedScript {
+            .filter(|class| !class.is_empty())?;
+        Some(reader::CreatedScript {
             class_name: class.into(),
             allow_catalog_class_update: !self.script_unrefreshable,
         })
@@ -369,11 +370,6 @@ fn create_staged(
     overrides: CatalogOverrides<'_>,
     reserved: Option<u64>,
 ) -> std::result::Result<Option<u64>, (&'static str, anyhow::Error)> {
-    if reserved.is_none() && CALLBACKS.get().is_none() {
-        return Err(at("factory")(anyhow::anyhow!(
-            "managed object factory is unavailable"
-        )));
-    }
     if key.type_id != types::OBJD {
         return Err(at("catalog_key")(anyhow::anyhow!(
             "unsupported object catalog key {key}"
@@ -390,20 +386,43 @@ fn create_staged(
                 .context("catalog object has no OBJK link")
         })
         .map_err(at("objd"))?;
-    let object_key = catalog_resource(objk)
-        .and_then(|data| data.context("missing catalog OBJK"))
-        .map_err(at("objk"))?;
-    let class = objd::parse_objk_script_class(&object_key)
+    // The original makes no object from an entry whose OBJK is absent.
+    let Some(object_key) = catalog_resource(objk).map_err(at("objk"))? else {
+        return Ok(None);
+    };
+    create_from_objk(key, &object_key, overrides, reserved)
+}
+
+/// Builds the object `key` from its OBJK, which lists the components.
+fn create_from_objk(
+    key: Tgi,
+    object_key: &[u8],
+    overrides: CatalogOverrides<'_>,
+    reserved: Option<u64>,
+) -> std::result::Result<Option<u64>, (&'static str, anyhow::Error)> {
+    let class = objd::parse_objk_script_class(object_key)
         .map_err(anyhow::Error::from)
         .map_err(at("objk"))?;
-    let script =
-        if reserved.is_some() && overrides.script_class.or(class).map_or(true, str::is_empty) {
-            None
-        } else {
-            Some(overrides.script(class).map_err(at("script_class"))?)
-        };
+    // Only the OBJK list gives an object a Script component. A script class
+    // in the creation data is a property, which other components ignore. An
+    // import restores the component from its own stream.
+    let has_script = objd::objk_has_component(object_key, SCRIPT_COMPONENT)
+        .map_err(|e| at("components")(e.into()))?;
+    let script = overrides
+        .script(class)
+        .filter(|_| has_script || reserved.is_some());
+    match (&script, reserved) {
+        (Some(_), None) if CALLBACKS.get().is_none() => {
+            return Err(at("factory")(anyhow::anyhow!(
+                "managed object factory is unavailable"
+            )));
+        }
+        // The original destroys an object whose Script component has no script.
+        (None, None) if has_script => return Ok(None),
+        _ => {}
+    }
     let (mut model, receivers, mut components) = catalog_parts(
-        &object_key,
+        object_key,
         overrides.realtime,
         overrides.sim_pose,
         overrides.rig,
@@ -417,13 +436,13 @@ fn create_staged(
     let visual = model.visual;
     // Creation data overrides properties only on components that receive it.
     // A failure proxy, for example, can receive the original Sim arguments.
-    let sim = if objd::objk_has_component(&object_key, 0x2270_6EFA)
+    let sim = if objd::objk_has_component(object_key, 0x2270_6EFA)
         .map_err(|e| at("components")(e.into()))?
     {
         Some(reader::CreatedSim {
             rig: overrides.rig,
             outfit: overrides.outfit,
-            animation: objd::objk_has_component(&object_key, 0xEE17_C6AD)
+            animation: objd::objk_has_component(object_key, 0xEE17_C6AD)
                 .map_err(|e| at("components")(e.into()))?,
             steering: model.steering,
             model: model.appearance.material.is_some(),
@@ -437,11 +456,13 @@ fn create_staged(
         components = reader::CatalogAnimation::default();
     }
     let object = reader::stage_import(key, model, components, reserved).map_err(at("stage"))?;
-    if let Some(script) = &script {
-        if let Err(error) = reader::stage_script(object, script.clone()) {
-            reader::rollback_object(object);
-            return Err(at("script")(error));
-        }
+    let staged = match &script {
+        Some(script) => reader::stage_script(object, script.clone()),
+        None => reader::stage_without_script(object),
+    };
+    if let Err(error) = staged {
+        reader::rollback_object(object);
+        return Err(at("script")(error));
     }
     if let Some(sim) = sim {
         if let Err(error) = reader::stage_sim(object, sim) {
@@ -521,7 +542,7 @@ pub(super) fn catalog_parts(
     // The visual state descriptor tests Effect, Model and Script.
     let has_visual = has_model
         || receivers.effect
-        || objd::objk_has_component(object_key, 0x2317_7498)?
+        || objd::objk_has_component(object_key, SCRIPT_COMPONENT)?
         || objd::objk_has_component(object_key, 0x50B3_D17C)?;
     // The Model component takes its key from the OBJK `modelKey`.
     let appearance = oh_world::native_objects::appearance::Appearance {
@@ -770,6 +791,167 @@ pub(crate) mod tests {
         assert!(stored(clip(0, 2), saved, Some(&player)));
         assert!(!stored(clip(0, 3), saved, Some(&player)));
         assert!(!stored(clip(0, 1), saved, None));
+        Ok(())
+    }
+
+    /// An OBJK with the given components and text properties and no keys.
+    fn objk(components: &[u32], properties: &[(&str, &str)]) -> Vec<u8> {
+        let mut data = 7_u32.to_le_bytes().to_vec();
+        data.resize(12, 0);
+        data.push(components.len() as u8);
+        data.extend(components.iter().flat_map(|c| c.to_le_bytes()));
+        data.push(properties.len() as u8);
+        for (name, value) in properties {
+            data.extend((name.len() as u32).to_le_bytes());
+            data.extend(name.as_bytes());
+            data.push(0);
+            data.extend((value.len() as u32).to_le_bytes());
+            data.extend(value.as_bytes());
+        }
+        let offset = data.len() as u32 - 8;
+        data[4..8].copy_from_slice(&offset.to_le_bytes());
+        data
+    }
+
+    const PROP: Tgi = Tgi {
+        type_id: types::OBJD,
+        group: 0,
+        instance: 9,
+    };
+
+    fn mount() -> Result<reader::SavedNativeReader> {
+        reader::SavedNativeReader::mount(
+            oh_world::native_objects::NativeObjects::from_saved([])?,
+            [],
+            vec![],
+            71,
+            vec![],
+            Default::default(),
+            Some(crate::saved_world_routing::routing_fixture(0, false)),
+        )
+    }
+
+    /// The object of a catalog entry without a Script component lives like
+    /// any other native object. Only the script side does not know it.
+    #[test]
+    fn an_entry_without_a_script_component_makes_an_object_without_a_proxy() -> Result<()> {
+        let _lock = reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let world = mount()?;
+        let data = objk(&[TRANSFORM_COMPONENT, 0x1A8F_EB14, 0x2954_E734], &[]);
+        let create = |overrides: CatalogOverrides<'_>, reserved| {
+            create_from_objk(PROP, &data, overrides, reserved).map_err(|(_, error)| error)
+        };
+        let plain = create(Default::default(), None)?.context("no object")?;
+        assert_eq!(reader::object_is_valid(plain), 1);
+        // A script class in the call adds no Script component.
+        let named = CatalogOverrides {
+            script_class: Some("Sample"),
+            ..Default::default()
+        };
+        let named = create(named, None)?.context("no object")?;
+        let imported = create(Default::default(), Some(0x77_0010))?.context("no object")?;
+        assert_eq!(imported, 0x77_0010);
+        for guid in [plain, named, imported] {
+            assert!(!reader::can_get_proxy(guid, true));
+            assert!(!reader::can_get_proxy(guid, false));
+            assert_eq!(reader::initialization_complete(guid), 1);
+            assert_eq!(reader::object_manager_id(guid), 0);
+            let position = [2., 0., 4.];
+            assert_eq!(
+                reader::add_object_to_managers(guid, 71, position, [0., 0., 1.]),
+                1
+            );
+            assert_eq!(reader::object_manager_id(guid), 71);
+            assert_eq!(reader::object_position(guid), position);
+            disable_script(guid);
+            assert_eq!(reader::object_is_valid(guid), 1);
+            // There is no proxy to remove, so the missing callback is not used.
+            destroy(guid);
+            assert_eq!(reader::object_is_valid(guid), 0);
+        }
+        assert!(world.unsupported_calls()?.is_empty());
+        Ok(())
+    }
+
+    /// The original destroys an object whose Script component got no script.
+    #[test]
+    fn a_script_component_without_a_class_makes_no_object() -> Result<()> {
+        let _lock = reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let world = mount()?;
+        for properties in [&[][..], &[("scriptClass", "")]] {
+            let data = objk(&[TRANSFORM_COMPONENT, SCRIPT_COMPONENT], properties);
+            let made = create_from_objk(PROP, &data, Default::default(), None)
+                .map_err(|(_, error)| error)?;
+            assert_eq!(made, None);
+        }
+        assert!(world.unsupported_calls()?.is_empty());
+        Ok(())
+    }
+
+    /// Every installed entry without a Script component follows the calls the
+    /// scripts make for a prop: create, place, fade, move and destroy.
+    #[test]
+    #[ignore = "requires OPENHOOD_GAME_DIR and OPENHOOD_BOOT_SCRATCH"]
+    fn installed_scriptless_entries_make_usable_props() -> Result<()> {
+        use oh_world::native_objects::appearance::Command;
+        let _lock = reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let world = mount()?;
+        let (mut made, mut sims, mut missing) = (0, 0, 0);
+        for entry in player_vfs()?.iter_type(types::OBJD) {
+            let key = entry.tgi();
+            let Some(data) = catalog_resource(key)? else {
+                continue;
+            };
+            let objk = objd::model_link(&data)?.map_or(Ok(None), catalog_resource)?;
+            let Some(objk) = objk else {
+                assert_eq!(create_pinned(key, &[]), 0);
+                missing += 1;
+                continue;
+            };
+            if objd::objk_has_component(&objk, SCRIPT_COMPONENT)? {
+                assert!(objd::parse_objk_script_class(&objk)?.is_some(), "{key}");
+                continue;
+            }
+            assert_eq!(objd::parse_objk_script_class(&objk)?, None, "{key}");
+            if objd::objk_has_component(&objk, 0x2270_6EFA)? {
+                // The scripts create a Sim only from an entry with a class.
+                sims += 1;
+                continue;
+            }
+            let guid = create_object(key, &[])
+                .map_err(|failure| failure.error.context(failure.stage))?
+                .with_context(|| format!("no object for {key}"))?;
+            assert!(!reader::can_get_proxy(guid, true));
+            let outside = [-20_000.; 3];
+            assert_eq!(
+                reader::add_object_to_managers(guid, 0, outside, [0., 0., 1.]),
+                1
+            );
+            let fade = |target| {
+                let command = Command::Opacity {
+                    target,
+                    duration: 0.,
+                };
+                reader::update_appearance(guid, Some(command), "World_ObjectSetOpacity")
+            };
+            fade(0.);
+            reader::set_object_position(guid, [2., 0., 4.]);
+            reader::set_object_forward(guid, [1., 0., 0.]);
+            fade(1.);
+            assert_eq!(reader::object_position(guid), [2., 0., 4.]);
+            destroy(guid);
+            assert_eq!(reader::object_is_valid(guid), 0);
+            made += 1;
+        }
+        eprintln!("scriptless entries: made={made} sims={sims} missing_objk={missing}");
+        assert!(made > 0);
+        assert_eq!(world.unsupported_calls()?, Default::default());
         Ok(())
     }
 
