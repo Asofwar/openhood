@@ -17,11 +17,11 @@ use super::{
 };
 use crate::route_plan::Unsupported;
 
+#[cfg(native_stubs)]
+mod edges;
 mod obstruction;
 mod ray;
 mod shell;
-#[cfg(native_stubs)]
-mod edges;
 #[cfg(native_stubs)]
 mod stairs;
 
