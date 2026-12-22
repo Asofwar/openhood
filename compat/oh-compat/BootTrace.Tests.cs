@@ -248,6 +248,22 @@ public static class BootTraceTests
             "event 10 requires an unsigned 32-bit payload");
         Require(Rejects(verify, new object[] { typeof(InvalidWorldNotification) }),
             "event 7 requires a void handler");
+
+        // The original records what a script's handler throws and loads on.
+        World.ThrowOnWorldLoad = true;
+        foreach (uint id in new uint[] { 5, 10, 7 })
+        {
+            var deliver = typeof(BootTrace).GetMethod("NotifySavedWorld", statics);
+            var arguments = id == 10 ? new object[] { 3u } : new object[0];
+            deliver.Invoke(null, new object[] { typeof(World), id, arguments });
+            string failures = System.Text.Encoding.UTF8.GetString(BootTrace.ScriptFailureReport());
+            Require(failures.Contains("callback world event " + id + " System.InvalidOperationException 1"),
+                "a throwing handler of event " + id + " is named: " + failures);
+        }
+        World.ThrowOnWorldLoad = false;
+        Require(World.CompletionNotifications == 3, "each handler ran once");
+        Require(Rejects(typeof(BootTrace).GetMethod("NotifySavedWorld", statics),
+            new object[] { typeof(InvalidSaveNotification), 10u, new object[] { 3u } }), "a missing handler still stops the load");
     }
 
     private static class InvalidSaveNotification
@@ -1154,15 +1170,17 @@ namespace Sims3.SimIFace
             LotLoadEvents += lotId + " levels ";
         }
 
-        private static void OnFinishedLoadingSaveGame(uint count)
+        internal static bool ThrowOnWorldLoad;
+
+        private static void WorldLoadEvent()
         {
             CompletionNotifications++;
+            if (ThrowOnWorldLoad) throw new InvalidOperationException("handler");
         }
 
-        private static void OnWorldLoadFinished()
-        {
-            CompletionNotifications++;
-        }
+        private static void OnWorldLoadStarted() { WorldLoadEvent(); }
+        private static void OnFinishedLoadingSaveGame(uint count) { WorldLoadEvent(); }
+        private static void OnWorldLoadFinished() { WorldLoadEvent(); }
     }
 
     public static class LoadSaveManager

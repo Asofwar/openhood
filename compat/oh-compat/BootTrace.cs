@@ -731,6 +731,19 @@ namespace OpenHood.Compat
             return method;
         }
 
+        // The original records what a script's handler of a load event throws and loads
+        // on. Any other error means that the handler never ran, and stops the load.
+        private static void NotifySavedWorld(Type world, uint id, params object[] arguments)
+        {
+            string name = id == 5 ? "OnWorldLoadStarted" : id == 7 ? "OnWorldLoadFinished" : "OnFinishedLoadingSaveGame";
+            MethodInfo handler = SavedWorldNotification(world, name, Type.GetTypeArray(arguments));
+            try { WorldEventBridge.Notify(id, () => handler.Invoke(null, arguments), arguments); }
+            catch (TargetInvocationException error)
+            {
+                ManagedTaskBridge.CallbackFailed("world event " + id, 0, error);
+            }
+        }
+
         private static bool TryActivatePreparedSave(SavedProxyScope scope)
         {
             Type world = Assembly.Load("SimIFace").GetType("Sims3.SimIFace.World", true);
@@ -758,13 +771,13 @@ namespace OpenHood.Compat
             if (!scope.Activation.Notify(scope.Readiness, payload, producer,
                 count =>
                 {
-                    WorldEventBridge.Notify(10, () => SavedWorldNotification(world, "OnFinishedLoadingSaveGame", new[] { typeof(uint) }).Invoke(null, new object[] { count }), count);
+                    NotifySavedWorld(world, 10, count);
                     CheckSavedActivationCallbacks(scope);
                     Stage("delivered original World.OnFinishedLoadingSaveGame (" + count + ")");
                 },
                 () =>
                 {
-                    WorldEventBridge.Notify(7, () => SavedWorldNotification(world, "OnWorldLoadFinished", Type.EmptyTypes).Invoke(null, null));
+                    NotifySavedWorld(world, 7);
                     CheckSavedActivationCallbacks(scope);
                     Stage("delivered original World.OnWorldLoadFinished");
                 }))
@@ -899,7 +912,10 @@ namespace OpenHood.Compat
                 Assembly gameplay = Assembly.Load("Sims3GameplaySystems");
                 if (nativeReaderHandle != 0)
                 {
-                    WorldEventBridge.Notify(5, () => Invoke(simInterface, "Sims3.SimIFace.World", "OnWorldLoadStarted"));
+                    NotifySavedWorld(simInterface.GetType("Sims3.SimIFace.World", true), 5);
+                    ManagedTaskBridge.CheckFailures();
+                    ResourceBridge.CheckFailures();
+                    Stage("delivered original World.OnWorldLoadStarted");
                     PrepareSavedLots(simInterface, gameplay, globalGroup, savedLots, savedLotCount);
                     readiness.Block();
                     readiness.ObserveDeferredCatalogChanges(deferredCatalogChanges);
