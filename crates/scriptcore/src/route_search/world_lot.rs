@@ -36,6 +36,9 @@ const NO_WATER_BOUNDARY: f32 = -10_000.0;
 pub(crate) struct LotView {
     pub(crate) id: u64,
     pub(crate) origin: [f32; 3],
+    /// The heading in the description of the lot.
+    #[cfg(native_stubs)]
+    pub(super) heading: f32,
     pub(super) sin: f32,
     pub(super) cos: f32,
     pub(super) width: u32,
@@ -155,6 +158,8 @@ impl LotView {
         Some(Self {
             id,
             origin: desc.origin,
+            #[cfg(native_stubs)]
+            heading: desc.heading,
             sin: heading.sin() as f32,
             cos: heading.cos() as f32,
             width: desc.dimensions[0],

@@ -2825,6 +2825,39 @@ fn areas_the_game_generated_come_from_the_saved_routing_shapes() {
     });
 }
 
+/// A move leaves the group of an object in the frame of the world. Its areas
+/// still turn with the lot that it stands on.
+#[test]
+fn the_areas_of_a_moved_object_keep_their_turn_on_a_turned_lot() {
+    use crate::route_search::{world::SavedSearchWorld, world_candidate::OtherAreas};
+    let turn = std::f32::consts::FRAC_PI_2;
+    with_lot_frame([0., 5., 0., turn], |package| {
+        furnish(&[(5, 0)]);
+        crate::saved_native_reader::set_object_rotation(8, turn);
+        let readers = READERS.lock().unwrap();
+        let reader = readers.active.as_ref().unwrap();
+        let furniture = reader.world.handle_for_guid(8);
+        let furniture = furniture.and_then(|handle| reader.world.get(handle));
+        assert_eq!(
+            furniture.unwrap().destination_frame,
+            Some(NativeGroupFrame::default())
+        );
+        let world =
+            SavedSearchWorld::for_lot_queries(reader, package, &reader.routes.cache, &|_, _| None)
+                .unwrap();
+        let square = [[1.4, 0.4], [1.6, 0.4], [1.6, 0.5], [1.4, 0.5]];
+        let hits = world.area_placement_hits(
+            LOT,
+            &square,
+            0,
+            OtherAreas::Placement,
+            Default::default(),
+            |_| false,
+        );
+        assert_eq!(hits, Ok(vec![8]));
+    });
+}
+
 /// Only the asked lot is read, yet each edit counts at once and a rebuild
 /// that fails still refuses the question.
 #[test]
