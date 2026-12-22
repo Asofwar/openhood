@@ -3,8 +3,8 @@
 use super::{
     answered,
     areas::{
-        idle_in_slot, known_surface, sectors, side_box, surface_passes, OwnArea, OwnAreas,
-        FREE_SIDES, GROUND,
+        floor_cut, idle_in_slot, known_surface, sectors, side_box, surface_passes, OwnArea,
+        OwnAreas, FLOOR_CUT, FREE_SIDES, GROUND,
     },
     options::{IGNORE_DISCOURAGED, IN_FRONT_OF_DOORS, IN_SEA, PLATFORM_WALLS, TEMPORARY, TUNNELS},
     refuse, Unsupported, ALLOW_OFF_LOT, ROUTABLE,
@@ -64,6 +64,7 @@ impl PlacementTest<'_> {
         Skip {
             doors: self.has(IN_FRONT_OF_DOORS),
             discouraged: self.has(IGNORE_DISCOURAGED),
+            but_rugs: false,
         }
     }
 
@@ -192,6 +193,8 @@ impl PlacementSubject {
                 water: catalog.object_flags & WATER_OBJECT != 0,
                 on_roof: on_roof(subject.location),
                 off_platforms,
+                floor_cut: own_floor_cut(subject, &catalog)?,
+                cuts: Default::default(),
                 free_sides: catalog.wall_placement & FREE_SIDES,
                 side_box,
                 scripted: scripted(reader, owner),
@@ -492,6 +495,17 @@ fn own_catalog(subject: &NativeObjectState) -> Result<(objd::Object, bool), Unsu
         .ok_or(Unsupported)
 }
 
+/// What the subject cuts out of a floor.
+fn own_floor_cut(
+    subject: &NativeObjectState,
+    catalog: &objd::Object,
+) -> Result<Option<objd::FloorCutout>, Unsupported> {
+    let key = subject
+        .catalog
+        .filter(|_| catalog.object_flags & FLOOR_CUT != 0);
+    key.map_or(Ok(None), floor_cut)
+}
+
 /// Whether the Model component has a box, or `None` when it cannot be read.
 pub(super) fn model_box(reader: &Reader, subject: &NativeObjectState) -> Option<bool> {
     if !subject.spatial.model {
@@ -597,7 +611,11 @@ fn own_area_subject(
     let Ok((profile, level_key)) = own_catalog(subject) else {
         return fail("unreadable_objd".into());
     };
-    let catalog = catalog_placement(&profile);
+    let mut catalog = catalog_placement(&profile);
+    // A cut in another storey has more rules, which are not analysed.
+    if own_floor_cut(subject, &profile).is_ok_and(|cut| cut.is_some_and(|cut| cut.storey == 0)) {
+        catalog.object_flags &= !FLOOR_CUT;
+    }
     // The area checks read these beside the words of the whole object.
     const FLAGS: u32 = 0x100_0000 | 0x2000_0000;
     const CATEGORIES: u32 = 0x1004_0ed0;
