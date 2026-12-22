@@ -1,6 +1,6 @@
 //! The tool owns the held reference and the preview. Hiding a preview never
 //! alters the object's own visibility or its routing footprint.
-use super::super::READERS;
+use super::super::{rooms::changes, Reader, READERS};
 
 #[derive(Default)]
 pub(in crate::saved_native_reader) struct Hand {
@@ -23,6 +23,10 @@ impl Hand {
 
     pub(in crate::saved_native_reader) fn hides(&self, guid: u64) -> bool {
         self.hidden && guid != 0 && guid == self.owner
+    }
+
+    pub(in crate::saved_native_reader) fn holds(&self, guid: u64) -> bool {
+        guid != 0 && guid == self.owner
     }
 
     pub(in crate::saved_native_reader) fn forget(&mut self, guid: u64) {
@@ -57,9 +61,22 @@ fn send(apply: impl FnOnce(&mut Hand)) -> bool {
         return false;
     };
     if let Some(reader) = readers.active.as_mut().filter(|_| active) {
+        let before = reader.hand.owner;
         apply(&mut reader.hand);
+        passed_on(reader, before);
     }
     true
+}
+
+/// A door in the hand leaves no cut behind. Put down or let go, it cuts the
+/// wall where it stands.
+fn passed_on(reader: &mut Reader, before: u64) {
+    let after = reader.hand.owner;
+    if before != after {
+        for guid in [before, after].into_iter().filter(|&guid| guid != 0) {
+            changes::follow(reader, guid);
+        }
+    }
 }
 
 pub(crate) fn hand_attach(guid: u64, drop_on_mouse_up: bool) -> bool {
@@ -93,13 +110,26 @@ pub(crate) fn release() -> u64 {
     READERS
         .lock()
         .ok()
-        .and_then(|mut readers| Some(std::mem::take(&mut readers.active.as_mut()?.hand).owner))
+        .and_then(|mut readers| {
+            let reader = readers.active.as_mut()?;
+            let held = std::mem::take(&mut reader.hand).owner;
+            passed_on(reader, held);
+            Some(held)
+        })
         .unwrap_or_default()
 }
 
 pub(crate) fn replace(old: u64, new: u64) {
     send(|hand| hand.replace(old, new));
     crate::user_tools::replace_undoable(old, new);
+}
+
+/// Takes an object as the active hand tool would.
+#[cfg(test)]
+pub(in crate::saved_native_reader) fn hold(reader: &mut Reader, guid: u64) {
+    let before = reader.hand.owner;
+    reader.hand.attach(guid, false);
+    passed_on(reader, before);
 }
 
 #[cfg(test)]
