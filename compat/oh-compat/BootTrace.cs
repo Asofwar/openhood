@@ -321,6 +321,12 @@ namespace OpenHood.Compat
                 name.Length == 0 ? null : System.Text.Encoding.UTF8.GetString(name));
         }
 
+        /// <summary>Runs the game's Save command once after the given game minutes.</summary>
+        public static void RequestLiveSave(int minutes)
+        {
+            SavedProfileWorkload.RequestSave(Assembly.Load("SimIFace"), minutes, Stage);
+        }
+
         /// <summary>Runs one frame for the live window. A speed of -1 keeps the current setting.</summary>
         public static long AdvanceSavedFrame(int speed)
         {

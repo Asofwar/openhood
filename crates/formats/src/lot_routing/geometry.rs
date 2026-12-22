@@ -323,7 +323,7 @@ impl<'a> Reader<'a> {
     }
 
     fn links(&mut self, version: u32) -> Result<Arc<[u32]>, Error> {
-        if version == 4 {
+        if version < 5 {
             return Ok(match self.word()? {
                 0 => Arc::new([]),
                 id => Arc::new([id]),
@@ -369,7 +369,7 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Geometry, Error> {
     let mut input = Reader(bytes);
     let version = input.word()?;
     let shortest_record = match version {
-        4 => 12,
+        3 | 4 => 12,
         10 | 11 => 25,
         _ => return Err(Error::Geometry),
     };
@@ -394,7 +394,7 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Geometry, Error> {
         let mut direct_owner = None;
         let data = if kind == 1 {
             proxy_target = Some(input.word()?);
-            if version == 4 {
+            if version < 5 {
                 GeometryData::Proxy {
                     padding: 0.123,
                     permissions: u64::MAX,
@@ -417,7 +417,7 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Geometry, Error> {
             proxies.push(attached);
             let clearance = input.float()?;
             let mut flags = input.word()?;
-            if version == 4 && has_proxies {
+            if version < 5 && has_proxies {
                 // Older registers include the attached shape in the five-bit count.
                 const COUNT: u32 = 31 << 26;
                 let units = if matches!(kind, 4 | 5) {
@@ -434,11 +434,12 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Geometry, Error> {
             };
             let (level_offset, options, subject) = match kind {
                 4 | 5 => {
-                    let [offset, options] = input.field()?;
+                    let [offset] = input.field()?;
                     let options = match version {
-                        4 => 0xc0,
-                        10 => options | 0x40,
-                        _ => options,
+                        3 => 0xc0,
+                        4 => input.field::<1>().map(|_| 0xc0)?,
+                        10 => input.field::<1>()?[0] | 0x40,
+                        _ => input.field::<1>()?[0],
                     };
                     (offset as i8, options, 0)
                 }
@@ -609,6 +610,21 @@ mod tests {
         }
         bytes.push(0);
         assert!(parse(&bytes).is_err());
+    }
+
+    #[test]
+    fn version_three_has_no_options_byte() {
+        let mut bytes = linked_register();
+        let newer = parse(&bytes).unwrap();
+        bytes[0] = 3;
+        assert!(parse(&bytes).is_err());
+        // The options byte ends the first and the third record.
+        bytes.pop();
+        bytes.remove(8 + 24 + 8 + 38 - 1);
+        assert_eq!(parse(&bytes).unwrap(), newer);
+        for end in 0..bytes.len() {
+            assert!(parse(&bytes[..end]).is_err());
+        }
     }
 
     #[test]

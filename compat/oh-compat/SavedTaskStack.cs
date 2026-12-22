@@ -124,14 +124,29 @@ namespace OpenHood.Compat
             return plans;
         }
 
-        internal static bool CanResume(SavedTaskFrame[] frames)
+        internal static bool CanResume(SavedTaskFrame[] frames, out string reason)
         {
+            reason = null;
             try
             {
                 Analyze(frames, SavedTaskLayout.Find);
+                for (int index = 0; index < frames.Length; ++index)
+                {
+                    var method = frames[index].Method;
+                    uint checksum;
+                    // The file names a method by its handle, and the receiver tells the instantiation.
+                    if (method.IsStatic && method.DeclaringType.IsGenericType)
+                        throw Reject(index, method, "a static method of a generic type");
+                    if (SavedTaskLayout.IsDelegateInvoke(method) && !SavedTaskLayout.TryDelegateChecksum(method, out checksum))
+                        throw Reject(index, method, "a delegate with " + method.GetParameters().Length + " parameters");
+                }
                 return true;
             }
-            catch (Rejected) { return false; }
+            catch (Rejected rejected)
+            {
+                reason = rejected.Message;
+                return false;
+            }
         }
 
         private static Action<SavedTaskStack> BuildEntry(SavedTaskFrame root, Plan plan)
@@ -241,7 +256,8 @@ namespace OpenHood.Compat
                 }
                 else
                 {
-                    var locals = body.LocalVariables.OrderBy(local => local.LocalIndex).ToList();
+                    var locals = body.LocalVariables.OrderBy(local => local.LocalIndex)
+                        .Where(local => local.LocalType != typeof(CaptureDepth)).ToList();
                     plan.Locals = locals.Select(local => plan.Bind(local.LocalType)).ToArray();
                     plan.Pinned = locals.Select(local => local.IsPinned).ToArray();
                 }
@@ -332,7 +348,9 @@ namespace OpenHood.Compat
                     if (dispatched == null || next.Method == null
                         || !dispatched.MethodHandle.Equals(next.Method.MethodHandle)
                         || dispatched.DeclaringType != next.Method.DeclaringType)
-                        throw Reject(index, method, "the pending call does not reach the next frame");
+                        throw Reject(index, method, "the pending call does not reach the next frame: "
+                            + Name(dispatched ?? target) + (receiver == null ? ", no object" : ", object " + receiver.FullName)
+                            + ", next " + Name(next.Method));
                 }
                 return plan;
             }
@@ -360,6 +378,11 @@ namespace OpenHood.Compat
                     || handler.Method.DeclaringType != next.Method.DeclaringType
                     || !ReferenceEquals(handler.Target, next.This))
                     throw Reject(Index, Method, "the delegate does not call the next frame");
+            }
+
+            private static string Name(MethodBase method)
+            {
+                return method == null ? "no method" : method.DeclaringType + "." + method.Name;
             }
 
             private static bool IsSleep(MethodBase method)
@@ -684,8 +707,25 @@ namespace OpenHood.Compat
             /// <summary>Repeats the only call of a delegate and returns its result.</summary>
             internal void EmitDelegate()
             {
+                EmitDepth();
+                il.Emit(OpCodes.Ldarg, (short)plan.ChainArgument);
+                il.Emit(OpCodes.Ldc_I4, plan.Index);
+                il.Emit(OpCodes.Ldc_I4, TaskFrameCapture.RestoredInvoke);
+                il.Emit(OpCodes.Ldnull);
+                il.Emit(OpCodes.Call, typeof(TaskFrameCapture).GetMethod("EnterRestored"));
                 EmitNextCall();
+                il.Emit(OpCodes.Ldloc_0);
+                il.Emit(OpCodes.Call, typeof(TaskFrameCapture).GetMethod("Leave"));
+                il.Emit(OpCodes.Pop);
                 il.Emit(OpCodes.Ret);
+            }
+
+            // Take the depth where the captured method does, before its first pending call.
+            private void EmitDepth()
+            {
+                var depth = il.DeclareLocal(typeof(CaptureDepth));
+                il.Emit(OpCodes.Call, typeof(TaskFrameCapture).GetMethod("Depth"));
+                il.Emit(OpCodes.Stloc, depth);
             }
 
             private Label LabelAt(int offset)
@@ -703,6 +743,7 @@ namespace OpenHood.Compat
             {
                 for (int local = 0; local < plan.Locals.Length; ++local)
                     il.DeclareLocal(plan.Locals[local], plan.Pinned[local]);
+                EmitDepth();
                 resuming = il.DeclareLocal(typeof(bool));
                 foreach (var block in path)
                     entries[block] = il.DefineLabel();

@@ -418,13 +418,7 @@ impl ScriptHost {
     ) -> Result<(usize, usize)> {
         // Cecil needs sibling type metadata while writing attributes and other signatures.
         // Those assemblies never leave process memory.
-        let needs_rewrite = |image: &Image| {
-            (redirect_imports && image.metadata.name == "ScriptCore")
-                || image.metadata.library_references.iter().any(|reference| {
-                    reference.assembly == "System"
-                        && reference.class == "Sims3.Collections.PriorityQueue"
-                })
-        };
+        let needs_rewrite = |image: &Image| needs_rewrite(&image.metadata, redirect_imports);
         if redirect_imports || replacements.is_some() || images.values().any(needs_rewrite) {
             for image in images.values() {
                 let registered = self.invoke_static(
@@ -507,6 +501,18 @@ impl ScriptHost {
     }
 }
 
+/// Whether the compatibility rewriter must see an application image.
+///
+/// With the native imports it sees every image and decides itself what to change: any script
+/// assembly can hold a frame of a waiting task. A name missing here would lose saved tasks
+/// without a message.
+fn needs_rewrite(assembly: &clr::Assembly, redirect_imports: bool) -> bool {
+    redirect_imports
+        || assembly.library_references.iter().any(|reference| {
+            reference.assembly == "System" && reference.class == "Sims3.Collections.PriorityQueue"
+        })
+}
+
 fn dependency_order(images: &BTreeMap<String, Image>) -> Result<Vec<String>> {
     let mut available: BTreeSet<&str> = FRAMEWORK.into_iter().collect();
     for image in images.values() {
@@ -554,5 +560,21 @@ mod tests {
         )]
         .into();
         assert_eq!(dependency_order(&images).unwrap(), ["ScriptCore"]);
+    }
+
+    #[test]
+    fn every_script_assembly_reaches_the_rewriter() {
+        for name in ["Sims3GameplayObjects", "UI", "SomeScriptMod"] {
+            let assembly = clr::Assembly {
+                name: name.into(),
+                module: format!("{name}.dll"),
+                references: vec!["SimIFace".into()],
+                declared_types: Vec::new(),
+                native_methods: Vec::new(),
+                library_references: Vec::new(),
+            };
+            assert!(needs_rewrite(&assembly, true), "{name}");
+            assert!(!needs_rewrite(&assembly, false), "{name}");
+        }
     }
 }

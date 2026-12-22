@@ -1,6 +1,6 @@
 //! The local manager and the global manager have different room predicates.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::{
     check_cached, excluded_from_lot, global_room_matches, location_root, lot_exclusion,
@@ -220,39 +220,225 @@ pub(super) fn lot_candidates_reference(
     }
 }
 
+/// Where an object stands in the order of [`manager_members`]: the saved ones
+/// by native number, then those that joined later by their turn.
+type Place = (bool, u64, u64);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct GlobalMember {
     id: u64,
     placed: Option<(u64, Option<i32>)>,
     exclusion: LotExclusion,
 }
 
-#[derive(Default)]
+/// The managers' lists, each in the order of the objects' places.
 pub(super) struct LotCache {
-    by_group: HashMap<u64, Vec<u64>>,
-    global: Vec<GlobalMember>,
+    /// Reader revisions the lists belong to.
+    key: (u64, u64),
+    by_group: HashMap<u64, Vec<(Place, u64)>>,
+    global: Vec<(Place, GlobalMember)>,
+    /// Where each listed object is filed.
+    filed: HashMap<u64, (u64, Place)>,
+}
+
+/// The manager that lists an object, and its place there.
+fn membership(reader: &Reader, handle: u32, object: &NativeObjectState) -> Option<(u64, Place)> {
+    let guid = object.guid;
+    if reader.unmanaged.contains_key(&guid) {
+        return None;
+    }
+    let (manager, place) = if let Some(dynamic) = reader.dynamic.get(&guid) {
+        (dynamic.manager?, (true, dynamic.manager_order, guid))
+    } else if let Some(&(manager, order)) = reader.joined_managers.get(&guid) {
+        (manager, (true, order, guid))
+    } else {
+        object.managed_record?;
+        (object.group, (false, u64::from(handle), guid))
+    };
+    (manager != reader.global_object_group || object.location.is_some()).then_some((manager, place))
+}
+
+fn global_member(reader: &Reader, object: &NativeObjectState) -> GlobalMember {
+    let placed = placement(reader, object);
+    let exclusion = if placed.is_none() {
+        lot_exclusion(reader, object)
+    } else {
+        LotExclusion::No
+    };
+    GlobalMember {
+        id: object.guid,
+        placed,
+        exclusion,
+    }
+}
+
+fn remove<T>(list: &mut Vec<(Place, T)>, place: Place) {
+    if let Ok(at) = list.binary_search_by_key(&place, |(other, _)| *other) {
+        list.remove(at);
+    }
 }
 
 impl LotCache {
     pub(super) fn new(reader: &Reader) -> Self {
-        let mut cache = Self::default();
-        for (manager, object) in manager_members(reader) {
-            if manager != reader.global_object_group {
-                cache.by_group.entry(manager).or_default().push(object.guid);
-            } else if object.location.is_some() {
-                let placed = placement(reader, object);
-                let exclusion = if placed.is_none() {
-                    lot_exclusion(reader, object)
-                } else {
-                    LotExclusion::No
-                };
-                cache.global.push(GlobalMember {
-                    id: object.guid,
-                    placed,
-                    exclusion,
-                });
+        let mut cache = Self {
+            key: reader.query_key(),
+            by_group: HashMap::new(),
+            global: Vec::new(),
+            filed: HashMap::with_capacity(reader.world.len()),
+        };
+        for (handle, object) in reader.world.iter_from(0) {
+            let guid = object.guid;
+            let Some((manager, place)) = membership(reader, handle, object) else {
+                continue;
+            };
+            cache.filed.insert(guid, (manager, place));
+            if manager == reader.global_object_group {
+                cache.global.push((place, global_member(reader, object)));
+            } else {
+                let list = cache.by_group.entry(manager).or_default();
+                list.push((place, guid));
             }
         }
+        cache.global.sort_unstable_by_key(|&(place, _)| place);
+        for list in cache.by_group.values_mut() {
+            list.sort_unstable();
+        }
         cache
+    }
+
+    /// The lists brought up to the present revisions, or `None` when some
+    /// change since did not name its object or most of them changed.
+    pub(super) fn refreshed(mut self, reader: &Reader) -> Option<Self> {
+        let key = reader.query_key();
+        if self.key == key {
+            return Some(self);
+        }
+        let changed = reader.changed_since(self.key, &HashSet::new())?;
+        // Each change can shift a whole list.
+        if changed.len() > 64 + self.filed.len() / 16 {
+            return None;
+        }
+        for guid in changed {
+            self.file(reader, guid);
+        }
+        self.key = key;
+        #[cfg(test)]
+        self.assert_rebuilt(reader);
+        Some(self)
+    }
+
+    fn file(&mut self, reader: &Reader, guid: u64) {
+        let global = reader.global_object_group;
+        let present = reader.world.handle_for_guid(guid).and_then(|handle| {
+            let object = reader.world.get(handle)?;
+            Some((membership(reader, handle, object)?, object))
+        });
+        let new = present.map(|(filed, _)| filed);
+        let old = self.filed.get(&guid).copied();
+        if let Some((manager, place)) = old.filter(|_| old != new) {
+            self.filed.remove(&guid);
+            if manager == global {
+                remove(&mut self.global, place);
+            } else if let Some(list) = self.by_group.get_mut(&manager) {
+                remove(list, place);
+            }
+        }
+        let Some(((manager, place), object)) = present else {
+            return;
+        };
+        if manager == global {
+            // What it answers depends on its Location too.
+            let member = global_member(reader, object);
+            match self.global.binary_search_by_key(&place, |&(at, _)| at) {
+                Ok(at) => self.global[at].1 = member,
+                Err(at) => self.global.insert(at, (place, member)),
+            }
+        } else if old != new {
+            let list = self.by_group.entry(manager).or_default();
+            let at = list.partition_point(|&(other, _)| other < place);
+            list.insert(at, (place, guid));
+        }
+        self.filed.insert(guid, (manager, place));
+    }
+
+    #[cfg(test)]
+    pub(super) fn key(&self) -> (u64, u64) {
+        self.key
+    }
+
+    /// Compares lists brought up to date in part with lists built afresh.
+    #[cfg(test)]
+    fn assert_rebuilt(&self, reader: &Reader) {
+        if super::query_speed::timed() {
+            return;
+        }
+        let fresh = Self::new(reader);
+        assert_eq!(self.global, fresh.global, "a global member kept too long");
+        let lists = |cache: &Self| {
+            let lists = cache.by_group.iter().filter(|(_, list)| !list.is_empty());
+            let lists = lists.map(|(&manager, list)| (manager, list.clone()));
+            lists.collect::<std::collections::BTreeMap<_, _>>()
+        };
+        assert_eq!(lists(self), lists(&fresh), "a lot member kept too long");
+        assert_eq!(self.filed, fresh.filed, "filed objects");
+    }
+}
+
+/// Brings the lot lists up to date and compares answers with the reference.
+/// `partly` tells whether only the changed objects may be filed again, and
+/// `changed` which entries come, go or differ, by GUID.
+#[cfg(test)]
+pub(super) fn assert_lots_follow(what: &str, partly: bool, changed: &[u64]) {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let entries = |cache: &LotCache| -> BTreeMap<u64, String> {
+        let global = cache.global.iter().map(|(_, member)| (member.id, member));
+        let global: HashMap<_, _> = global.collect();
+        let filed = cache.filed.iter();
+        filed
+            .map(|(guid, filed)| (*guid, format!("{filed:?} {:?}", global.get(guid))))
+            .collect()
+    };
+    // A failed comparison must not poison the lock for the other tests.
+    let (refreshed, before, after, answers) = {
+        let readers = super::READERS.lock().unwrap();
+        let reader = readers.active.as_ref().unwrap();
+        let (refreshed, before, after) = with_query_cache(reader, |cache| {
+            let kept = cache.lots.take().expect("lot lists in use");
+            let before = entries(&kept);
+            let next = kept.refreshed(reader);
+            let refreshed = next.is_some();
+            let next = next.unwrap_or_else(|| LotCache::new(reader));
+            let after = entries(&next);
+            cache.lots = Some(next);
+            (refreshed, before, after)
+        });
+        let lots: BTreeSet<_> = reader.lot_ids.iter().copied().collect();
+        let asked = lots.into_iter().flat_map(|lot| {
+            let rooms = [-1, 0, 1, 3, 15].into_iter();
+            rooms.map(move |room| (lot, room))
+        });
+        let answers: Vec<_> = asked
+            .map(|(lot, room)| {
+                let answer = |lookup: fn(&Reader, u64, i32, &mut QueryCandidates)| {
+                    let mut found = QueryCandidates::default();
+                    lookup(reader, lot, room, &mut found);
+                    (found.confirmed, found.uncertain)
+                };
+                let cached = answer(lot_candidates_cached);
+                (lot, room, cached, answer(lot_candidates_reference))
+            })
+            .collect();
+        (refreshed, before, after, answers)
+    };
+    assert_eq!(refreshed, partly, "{what}");
+    let known: BTreeSet<_> = before.keys().chain(after.keys()).collect();
+    let differ = known
+        .into_iter()
+        .filter(|&id| before.get(id) != after.get(id));
+    assert_eq!(differ.copied().collect::<Vec<_>>(), changed, "{what}");
+    for (lot, room, cached, reference) in answers {
+        assert_eq!(cached, reference, "{what}: lot {lot:X}, room {room}");
     }
 }
 
@@ -269,9 +455,11 @@ pub(super) fn lot_candidates_cached(
         let lots = cache.lots(reader);
         let members = lots.by_group.get(&lot).map_or(&[][..], Vec::as_slice);
         if room == -1 {
-            candidates.confirmed.extend_from_slice(members);
+            candidates
+                .confirmed
+                .extend(members.iter().map(|&(_, id)| id));
         } else {
-            for &id in members {
+            for &(_, id) in members {
                 let found = reader
                     .world
                     .handle_for_guid(id)
@@ -287,7 +475,7 @@ pub(super) fn lot_candidates_cached(
         if !(-1..=1).contains(&room) {
             return;
         }
-        for global in &lots.global {
+        for (_, global) in &lots.global {
             match global.placed {
                 Some((placed_lot, _)) if placed_lot != lot => (),
                 Some(_) if room == -1 => candidates.confirmed.push(global.id),

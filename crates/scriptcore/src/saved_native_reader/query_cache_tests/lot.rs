@@ -1184,6 +1184,60 @@ fn a_visitor_stands_in_the_way_on_the_other_lot() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The lists follow attaching, moving and detaching through the calls the
+/// scripts use, also when several of them come between two queries.
+#[test]
+fn lot_lists_follow_a_holder_with_its_children() -> anyhow::Result<()> {
+    use lot_roster::assert_lots_follow as follows;
+
+    const HOME: [f32; 3] = [30.5, 0., 40.5];
+    const AWAY: [f32; 3] = [401.2, 0., 40.5];
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _resources = mount_stage_and_lots(&[(5, 30.), (99, 399.5)])?;
+    let mounted = mount_owner_stage_and_sim(Default::default())?;
+    {
+        let mut readers = READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        reader.lot_ids.insert(99);
+        let routing = reader.routing.as_mut().unwrap();
+        routing.add_fixture_lot((99, 18), [399.5, 40.])?;
+    }
+    // A move joins the holder to the manager of the lot, so the order changes.
+    // `follows` compares it with the full walk.
+    let on = |lot| {
+        let found = QueryCandidates::from_reader(|reader, candidates| {
+            lot_candidates_cached(reader, lot, -1, candidates);
+        });
+        let mut found = found.unwrap().confirmed;
+        found.sort_unstable();
+        found
+    };
+    assert_eq!(on(5), [17, STAGE, SIM]);
+    set_position_of(STAGE, AWAY);
+    follows("holder moved alone", true, &[STAGE]);
+    assert_eq!(on(99), [STAGE]);
+    attach_to(STAGE);
+    follows("attached", true, &[17]);
+    assert_eq!(on(99), [17, STAGE]);
+    set_position_of(STAGE, HOME);
+    follows("holder moved with its child", true, &[17, STAGE]);
+    assert_eq!(on(5), [17, STAGE, SIM]);
+    // The child stays behind on the lot the holder only passed through.
+    set_position_of(STAGE, AWAY);
+    detach_from_parent(17);
+    set_position_of(STAGE, HOME);
+    follows("moved, let go and moved back", true, &[17, STAGE]);
+    assert_eq!(on(99), [17]);
+    // A demolished lot names no object.
+    lot_state::lifecycle::retire(READERS.lock().unwrap().active.as_mut().unwrap(), 99);
+    follows("demolished", false, &[17]);
+    assert_eq!(on(5), [STAGE, SIM]);
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
 /// Its lot is gone, so it stands outside every lot, where the original
 /// registers no footprint. Its place at home stays free.
 #[test]
@@ -2133,6 +2187,91 @@ fn returning_inventory_leaves_the_lot_roster_and_clears_the_location_lot() {
     }
     assert_eq!(globals(), [8, 7]);
     check(LOTS[1], -1, &[], &[]);
+}
+
+/// Only the changed object and what hangs from it is filed again, and every
+/// answer keeps the order of lists built afresh.
+#[test]
+fn lot_lists_follow_each_change_of_an_object() {
+    use lot_roster::assert_lots_follow as follows;
+
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let edit = |change: &dyn Fn(&mut Reader)| {
+        change(READERS.lock().unwrap().active.as_mut().unwrap());
+    };
+    let global = |guid| {
+        let slots = NativeSpatialComponents {
+            slots: true,
+            ..Default::default()
+        };
+        placed(guid, [0.5, 0., 0.5], slots, None)
+    };
+    let mut world = NativeObjects::from_saved([
+        inventory(9),
+        global(20),
+        global(30),
+        global(31),
+        global(32),
+        member(1, None),
+        member(2, None),
+        member(3, None),
+    ])
+    .unwrap();
+    range::hang(&mut world, 31, 30, 0.);
+    range::hang(&mut world, 32, 31, 0.);
+    let in_room = |guid| (guid, at(Some(15)));
+    let _reader = mount(world, [1, 2, 3, 30].map(in_room).into());
+    edit(&|reader| reader.pending_adds_started = true);
+    check(LOTS[0], -1, &[1, 2, 3, 30, 31, 32], &[20]);
+    follows("untouched", true, &[]);
+    move_object_to_manager(9, LOTS[0]);
+    follows("into an inventory of the lot", true, &[9]);
+    move_object_to_manager(9, LOTS[1]);
+    follows("to another lot", true, &[9]);
+    move_object_to_manager(9, GLOBAL);
+    follows("back to the global manager", true, &[9]);
+    edit(&|reader| {
+        let there = SavedPlacedLocation {
+            lot: LOTS[1],
+            ..at(Some(3))
+        };
+        reader.locations.insert(30, there);
+        reader.touch(30);
+    });
+    follows("holder on another lot", true, &[30, 31, 32]);
+    set_object_hidden(20, 1);
+    follows("hidden", true, &[]);
+    // An undo puts a saved object back in the middle of its list.
+    let suspended = tool_edit::suspend(2);
+    follows("taken out by an edit", true, &[2]);
+    tool_edit::restore_suspended(suspended);
+    follows("undone", true, &[2]);
+    remove_object_from_manager(3);
+    follows("out of its manager", true, &[3]);
+    add_object_to_manager(3);
+    follows("joined the global manager", true, &[3]);
+    edit(&|reader| {
+        let mut created = placed(40, [0.5, 0., 0.5], Default::default(), None);
+        created.managed_record = None;
+        let handle = reader.world.insert_dynamic(created).unwrap();
+        reader.dynamic.insert(40, DynamicObject::default());
+        assert!(register_created_object(reader, handle, 40, LOTS[1], None).is_some());
+    });
+    follows("created", true, &[40]);
+    assert_eq!(detach_from_parent(32), 1);
+    follows("detached", true, &[32]);
+    assert!(destroy_saved(1).unwrap().is_some());
+    follows("destroyed", true, &[1]);
+    // A lot that comes or goes names no object.
+    edit(&|reader| {
+        reader.lot_ids.insert(99);
+        reader.query_revision += 1;
+    });
+    follows("another lot", false, &[]);
+    edit(&|reader| (1000..1080).for_each(|guid| reader.touch(guid)));
+    follows("more changes than a rebuild is worth", false, &[]);
 }
 
 #[test]

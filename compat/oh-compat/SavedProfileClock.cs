@@ -151,6 +151,7 @@ namespace OpenHood.Compat
         private SavedProfileFrameDriver frameDriver;
         private LiveWeather weather;
         private LiveDeath death;
+        private LiveSave save;
         private LiveSims sims;
         private LiveCamera camera;
         private long nextProgress;
@@ -286,6 +287,18 @@ namespace OpenHood.Compat
                 minutes, direct, workload.window.TargetTicks / 3000, log);
         }
 
+        // Minutes count from the start of the prepared window.
+        internal static void RequestSave(Assembly simInterface, int minutes, Action<string> log)
+        {
+            var workload = installed;
+            if (workload == null || workload.window == null || workload.changeSpeed == null)
+                throw new InvalidOperationException("Requesting a save requires a live interactive window.");
+            if (workload.save != null)
+                throw new InvalidOperationException("A save is already requested.");
+            workload.save = new LiveSave(workload.gameplay, simInterface, minutes,
+                workload.window.TargetTicks / 3000, log);
+        }
+
         internal static void RequestFollow(Assembly simInterface, ulong id, string name)
         {
             var workload = installed;
@@ -352,6 +365,8 @@ namespace OpenHood.Compat
                 workload.weather.Observe(elapsed);
             if (workload.death != null)
                 workload.death.Observe(elapsed);
+            if (workload.save != null)
+                workload.save.Observe(elapsed);
             if (workload.sims != null)
                 workload.sims.Observe(elapsed, workload.window.CurrentTicks);
             if (workload.camera != null)
@@ -403,6 +418,8 @@ namespace OpenHood.Compat
             installed = null;
             if (workload != null && workload.death != null)
                 workload.death.Stop();
+            if (workload != null && workload.save != null)
+                workload.save.Stop();
             if (workload != null && workload.camera != null)
                 workload.camera.Stop();
             ManagedTaskBridge.KeepPlaying(false);

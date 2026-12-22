@@ -31,7 +31,7 @@ namespace OpenHood.Compat
             var values = value as float[];
             if (values == null)
                 throw new MarshalDirectiveException("Expected a float array.");
-            IntPtr buffer = Marshal.AllocCoTaskMem(sizeof(int) + values.Length * sizeof(float));
+            IntPtr buffer = Marshal.AllocCoTaskMem(checked(sizeof(int) + values.Length * sizeof(float)));
             Marshal.WriteInt32(buffer, values.Length);
             if (values.Length != 0)
                 Marshal.Copy(values, 0, IntPtr.Add(buffer, sizeof(int)), values.Length);

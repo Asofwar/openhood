@@ -5813,8 +5813,9 @@ impl Reader {
         self.query_changes.note(self.query_revision, Some(guid));
     }
 
-    /// Steps the query revision for a change no range or sight record
-    /// depends on.
+    /// Steps the query revision for a change no range or sight record and
+    /// no lot list depends on. A list depends on the manager an object joined,
+    /// its place there and, for a global object, the lot and room it stands in.
     fn touch_none(&mut self) {
         self.query_revision = self.query_revision.wrapping_add(1);
         self.query_changes.note(self.query_revision, None);
@@ -7483,12 +7484,11 @@ fn cache_difference(cached: &QueryCandidates, reference: &QueryCandidates) -> Op
 }
 
 /// Derived query data of the active reader, valid for one pair of world
-/// and reader revisions. The range records and the sight scenes have keys of
-/// their own.
+/// and reader revisions. The range records, the lot lists and the sight
+/// scenes have keys of their own.
 #[cfg(native_stubs)]
 #[derive(Default)]
 struct QueryCache {
-    key: Option<(u64, u64)>,
     range: Option<RangeCache>,
     lots: Option<LotCache>,
     // Point and sky probes have different physics admission rules.
@@ -7497,13 +7497,7 @@ struct QueryCache {
 
 #[cfg(native_stubs)]
 fn with_query_cache<R>(reader: &Reader, f: impl FnOnce(&mut QueryCache) -> R) -> R {
-    let mut cache = reader.query_cache.borrow_mut();
-    let key = reader.query_key();
-    if cache.key != Some(key) {
-        cache.key = Some(key);
-        cache.lots = None;
-    }
-    f(&mut cache)
+    f(&mut reader.query_cache.borrow_mut())
 }
 
 #[cfg(native_stubs)]
@@ -7515,7 +7509,9 @@ impl QueryCache {
     }
 
     fn lots(&mut self, reader: &Reader) -> &LotCache {
-        self.lots.get_or_insert_with(|| LotCache::new(reader))
+        let kept = self.lots.take().and_then(|lots| lots.refreshed(reader));
+        self.lots
+            .insert(kept.unwrap_or_else(|| LotCache::new(reader)))
     }
 }
 
@@ -9832,27 +9828,17 @@ mod query_cache_tests {
                 }),
             );
         }
+        let lists_of = || {
+            let readers = READERS.lock().unwrap();
+            let cache = readers.active.as_ref().unwrap().query_cache.borrow();
+            cache.lots.as_ref().map(LotCache::key)
+        };
         compare(&mut rng, span, 300);
         // The cache is kept between queries while nothing changes.
-        let key = READERS
-            .lock()
-            .unwrap()
-            .active
-            .as_ref()
-            .unwrap()
-            .query_cache
-            .borrow()
-            .key;
+        let key = lists_of();
+        assert!(key.is_some());
         compare(&mut rng, span, 20);
-        let same = READERS
-            .lock()
-            .unwrap()
-            .active
-            .as_ref()
-            .unwrap()
-            .query_cache
-            .borrow()
-            .key;
+        let same = lists_of();
         assert_eq!(key, same);
         // Changes: a shape restored later, a removed Location, hidden
         // physics, and an object created after load.
