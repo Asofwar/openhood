@@ -628,10 +628,14 @@ impl SavedSearchWorld<'_> {
                 .objects
                 .current_rigid_transform(state.guid)
                 .ok_or(Unsupported)?;
-            lot_angle(
-                transform.rotation,
-                state.destination_frame.ok_or(Unsupported)?.heading,
-            )
+            // The frame of the object's group is that of the world once
+            // something has moved it, so the lot tells the heading.
+            let lot = self.reader.and_then(|reader| standing_lot(reader, state));
+            let heading = match lot.and_then(|lot| self.lot(lot)) {
+                Some(lot) => lot.heading,
+                None => state.destination_frame.ok_or(Unsupported)?.heading,
+            };
+            lot_angle(transform.rotation, heading)
         };
         if ![angle, location.x, location.z]
             .into_iter()
