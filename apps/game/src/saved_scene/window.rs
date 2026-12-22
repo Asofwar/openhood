@@ -160,6 +160,9 @@ pub(super) struct Viewport {
     pub(super) free_camera: bool,
     manual: Option<ManualCamera>,
     follow: Option<Follow>,
+    /// The world position of the followed Sim while the shown lot has no model
+    /// of it: it is on another lot, on its way there or still loading.
+    pub(super) away: Option<[f32; 3]>,
     floors_below_roof: usize,
     levels: usize,
     /// The last wall tool and level the game reported for this lot.
@@ -215,6 +218,23 @@ impl Viewport {
     /// camera of the scripts.
     pub(super) fn own_pose(&self) -> Option<SavedCameraView> {
         Some(self.manual.as_ref()?.last?.pose)
+    }
+
+    /// Follows a Sim that the shown lot has no model of.
+    #[cfg(test)]
+    pub(super) fn follow_away(&mut self, sim: u64, place: [f32; 3]) {
+        self.follow = Some(Follow {
+            selected: Some(sim),
+            active: None,
+        });
+        self.away = Some(place);
+    }
+
+    /// Whether the window's own camera keeps its target on a Sim.
+    pub(super) fn on_sim(&self) -> bool {
+        self.follow
+            .as_ref()
+            .is_some_and(|follow| follow.active.is_some() || self.away.is_some())
     }
 
     /// Shows another lot from the same place. Each lot is drawn in its own
@@ -283,8 +303,8 @@ impl Viewport {
         let pose = frame.map(|frame| frame.pose);
         let tracking = self.follow.as_ref().is_some_and(|f| f.active.is_some());
         if self.camera.is_none()
-            || (!tracking && self.pose != pose)
-            || (tracking && focus.is_none())
+            || (!tracking && self.away.is_none() && self.pose != pose)
+            || (tracking && focus.is_none() && self.away.is_none())
         {
             let mut camera = lot.start;
             if let Some(pose) = pose {
@@ -321,6 +341,22 @@ impl Viewport {
                 );
             }
             game.unwrap_or((BuildingView::WallsDown(focus.level), false))
+        } else if let Some(away) = self.away.filter(|_| self.follow.is_some()) {
+            // The window goes after the Sim. The camera's place then chooses
+            // the lot to show, which brings the Sim's model back.
+            let camera = self.camera.as_mut().context("active lot has no camera")?;
+            let feet = lot
+                .particle_position(away, false)
+                .context("cannot place the followed Sim on the shown lot")?;
+            focus_camera(camera, Vec3::from_array(feet) + Vec3::Y * BODY_MIDDLE)?;
+            self.free_camera = true;
+            self.floors_below_roof = 0;
+            if let Some(follow) = &mut self.follow {
+                if let Some((guid, _)) = follow.active.take() {
+                    println!("BOOT_STAGE\tLive camera going after selected Sim {guid:016X}");
+                }
+            }
+            game.unwrap_or((BuildingView::Exterior, true))
         } else {
             if let Some(follow) = &mut self.follow {
                 if follow.active.take().is_some() {
@@ -495,6 +531,9 @@ fn game_view(
         }
     })
 }
+
+/// Height of the point the camera looks at above the feet of a Sim without a model.
+pub(super) const BODY_MIDDLE: f32 = 0.9;
 
 fn focus_camera(camera: &mut LotCamera, center: Vec3) -> Result<()> {
     ensure!(center.is_finite(), "invalid selected Sim model center");

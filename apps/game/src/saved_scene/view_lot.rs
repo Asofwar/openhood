@@ -116,14 +116,16 @@ pub(super) struct Seen {
 }
 
 /// Where a camera looks. The camera of the scripts moves with its target. The
-/// window's own one keeps a target at a fixed distance, which tells nothing.
+/// window's own one has a target only while it is on a Sim, else it keeps one at
+/// a fixed distance, which tells nothing.
 fn looked_at(
-    own: Option<SavedCameraView>,
+    own: Option<(SavedCameraView, bool)>,
     scripted: Option<SavedCameraView>,
     ground: impl Fn(&SavedCameraView) -> Option<[f32; 3]>,
 ) -> Option<(SavedCameraView, Option<[f32; 3]>)> {
     match own {
-        Some(pose) => Some((pose, ground(&pose))),
+        Some((pose, true)) => Some((pose, Some(pose.target))),
+        Some((pose, false)) => Some((pose, ground(&pose))),
         None => scripted.map(|pose| (pose, Some(pose.target))),
     }
 }
@@ -182,7 +184,9 @@ impl View {
         let seconds = self.last_frame.elapsed().as_secs_f32();
         self.last_frame = Instant::now();
         let window = renderer.window.as_ref().map(window::Surface::lock);
-        let own = window.transpose()?.and_then(|window| window.own_pose());
+        let own = window
+            .transpose()?
+            .and_then(|window| Some((window.own_pose()?, window.on_sim())));
         let camera = sources.applied_camera()?;
         if camera.is_some_and(|camera| camera.cas != 0) || (sources.lots_frozen)() != 0 {
             return Ok(None);
@@ -468,7 +472,7 @@ mod tests {
                 eye,
                 target: [eye[0] + 21.2, eye[1] - 21.2, eye[2]],
             };
-            let (pose, target) = looked_at(Some(pose), None, ground).unwrap();
+            let (pose, target) = looked_at(Some((pose, false)), None, ground).unwrap();
             let seen = Seen {
                 seconds: 0.02,
                 pose,
@@ -484,6 +488,13 @@ mod tests {
         };
         let (_, target) = looked_at(None, Some(scripted), ground).unwrap();
         assert_eq!(target, Some(scripted.target));
+        // So does the window when it goes after a Sim.
+        let upstairs = SavedCameraView {
+            target: [50., 4., 10.],
+            ..scripted
+        };
+        let (_, target) = looked_at(Some((upstairs, true)), None, ground).unwrap();
+        assert_eq!(target, Some(upstairs.target));
     }
 
     #[test]
@@ -830,6 +841,26 @@ mod tests {
                 gpu.lots.keys()
             );
             from = to;
+        }
+
+        // The followed Sim is on another lot: the window's camera goes there.
+        let other = *selections.keys().find(|&&lot| lot != home).unwrap();
+        let place = center(&view, other);
+        surface.lock()?.follow_away(1, place);
+        for _ in 0..2 {
+            ensure!(gpu.redraw()?, "the window was not drawn");
+            let viewport = surface.lock()?;
+            ensure!(viewport.on_sim());
+            let (_, lot, _) = &gpu.lots[&shown];
+            let camera = viewport.camera.context("the camera was lost")?;
+            let (_, target) = lot
+                .camera_world_pose(&camera.view(SIZE)?)
+                .context("place the camera in the world")?;
+            let middle = glam::Vec3::from(place) + glam::Vec3::Y * window::BODY_MIDDLE;
+            ensure!(
+                middle.distance(target.into()) < 0.05,
+                "the camera looks at {target:?} instead of {middle}"
+            );
         }
         Ok(())
     }
