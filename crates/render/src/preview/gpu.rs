@@ -476,6 +476,13 @@ pub struct GpuImage {
     view: TextureView,
 }
 
+impl GpuImage {
+    /// The number of levels it was uploaded with, the base included.
+    pub fn level_count(&self) -> u32 {
+        self.view.texture().mip_level_count()
+    }
+}
+
 /// Role of the second sampler when resolving a live object material.
 #[derive(Clone, Copy, Debug)]
 pub enum SceneSurface {
@@ -1275,12 +1282,19 @@ impl PreviewRenderer {
             "invalid interior light-map parts"
         );
         let mut effects = Vec::new();
+        // Most walls and floors of a room share a finish and with it the binding.
+        let mut made = BTreeMap::new();
         let parts: Vec<_> = parts
             .iter()
             .zip(&mesh.part_images)
             .map(|(&part, &image)| {
                 let (part, image) = part.zip(image)?;
                 let [r, g, b] = part.ambient;
+                let look = [r, g, b, part.uv_scale].map(f32::to_bits);
+                let key = (image, part.lightmap, part.room, look);
+                if let Some(binding) = made.get(&key) {
+                    return Some(BindGroup::clone(binding));
+                }
                 let params = device.create_buffer_init(&util::BufferInitDescriptor {
                     label: Some("Preview interior light-map material"),
                     contents: bytemuck::bytes_of(&[[0.0f32, r, g, b], [0., 0., 1., part.uv_scale]]),
@@ -1299,6 +1313,7 @@ impl PreviewRenderer {
                 if let Some(room) = part.room {
                     effects.push((room, params, [0.; 2]));
                 }
+                made.insert(key, binding.clone());
                 Some(binding)
             })
             .collect();
