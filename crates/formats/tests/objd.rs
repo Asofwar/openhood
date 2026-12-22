@@ -253,6 +253,8 @@ fn doors_and_windows_are_told_from_other_wall_objects() {
     for categories in [2, 4, 8, 0x100, 0x4000_0000] {
         assert!(object(0x40, categories).fills_opening());
     }
+    assert!(object(0x40, 4).is_window());
+    assert!(!object(0x40, 0x4000_010a).is_window());
     assert!(object(0x10_0000, 0).fills_opening());
     assert!(!object(0x40, 0).fills_opening());
     assert!(!object(0x40, 0x10).fills_opening());

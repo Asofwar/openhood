@@ -48,7 +48,6 @@ impl Changes {
         (previous != self.revision).then(|| Snapshot {
             revision: self.revision,
             cleared: self.cleared,
-            force_door_check: self.force,
             openings: self.rows.values().flatten().copied().collect(),
         })
     }
@@ -58,6 +57,20 @@ impl Changes {
 pub(crate) struct State(BTreeMap<u64, Changes>);
 
 impl State {
+    /// Whether scripts asked for a check of every door of the lot.
+    #[cfg_attr(not(native_stubs), allow(dead_code))]
+    pub(super) fn doors_forced(&self, id: u64) -> bool {
+        self.0.get(&id).is_some_and(|lot| lot.force)
+    }
+
+    pub(super) fn force_doors(&mut self, id: u64, enabled: bool) {
+        let lot = self.0.entry(id).or_default();
+        if lot.force != enabled {
+            lot.force = enabled;
+            lot.changed();
+        }
+    }
+
     pub(super) fn bulldozed(&mut self, id: u64) {
         let lot = self.0.entry(id).or_default();
         lot.rows.clear();
@@ -77,11 +90,7 @@ pub(crate) fn force_doors(id: u64, enabled: bool) {
         "World_LotSetForceDoorVisibilityCheckImpl",
         id,
         |reader, _| {
-            let lot = reader.build_changes.0.entry(id).or_default();
-            if lot.force != enabled {
-                lot.force = enabled;
-                lot.changed();
-            }
+            reader.build_changes.force_doors(id, enabled);
             Ok(())
         },
     );
@@ -175,7 +184,13 @@ impl Placement {
         ((self.yaw / std::f32::consts::FRAC_PI_4).round_ties_even() as i32).rem_euclid(8)
     }
 
-    fn wall(self, cuts: &[objd::DirectedWallCutout]) -> Vec<Opening> {
+    fn wall(self, product: &objd::Object) -> Vec<Opening> {
+        let cuts = &product.wall_cutouts;
+        let kind = if product.is_window() {
+            Opening::WINDOW
+        } else {
+            Opening::WALL
+        };
         let octant = self.octant();
         let mut rows = Vec::new();
         for (index, cut) in cuts.iter().enumerate() {
@@ -201,7 +216,7 @@ impl Placement {
                     Opening {
                         owner: self.owner,
                         level: self.level,
-                        kind: Opening::WALL,
+                        kind,
                         a,
                         b,
                         ..Opening::default()
@@ -258,7 +273,7 @@ fn update(reader: &mut Reader, guid: u64, explicit: Option<Cutout>, on: bool) ->
         return Ok(());
     };
     let rows = match kind {
-        Cutout::Wall if on => pose.wall(&product.wall_cutouts),
+        Cutout::Wall if on => pose.wall(&product),
         Cutout::Floor if on && pose.flags & (1 << 11) == 0 => objd::floor_cutout(&bytes)?
             .and_then(|c| pose.floor(c))
             .into_iter()

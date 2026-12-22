@@ -1423,7 +1423,7 @@ fn prepare_open_lot(
         &finishes.floors,
         &room_surfaces,
         &wall_heights,
-        &geometry.floors,
+        &geometry,
     )?
     .map(|structures| -> Result<_> {
         // Room light maps follow on the first frame, see `OpenLot::refresh_interior_lightmaps`.
@@ -1588,9 +1588,7 @@ fn prepare_open_lot(
             wall_heights,
             textures,
             saved: saved_openings,
-            doors: geometry.doors,
             revision: 0,
-            force: false,
             overrides: Vec::new(),
             cleared: false,
         }),
@@ -2109,7 +2107,9 @@ mod picking;
 mod room_light;
 mod terrain_update;
 mod weather;
-pub use super::objects::{ClockPose, LiveMedia, MediaCommand, ObjectMaterial, ObjectOverlay};
+pub use super::objects::{
+    AskDoor, ClockPose, LiveMedia, MediaCommand, ObjectMaterial, ObjectOverlay,
+};
 pub use created_models::CreatedModel;
 pub use floor_marks::FloorTile;
 pub use indicators::SlotModel;
@@ -3212,15 +3212,13 @@ impl OpenLot {
                 .filter(|_| self.structures.is_some())
                 .map(|level| objects::LoweredWalls {
                     level,
+                    from_outer: (self.structures.as_ref())
+                        .map(|(structures, _)| structures.slopes_from_outer_walls(level, &lowered))
+                        .unwrap_or_default(),
                     walls: lowered,
                     all: matches!(options.view, BuildingView::WallsDown(_)),
                 });
             self.objects.set_lowered_walls(lowered);
-            if let Some(build) = &self.build {
-                self.objects.set_hidden_doors(
-                    build.hidden_doors(self.structures.as_ref().map(|s| &s.0), &self.visible_parts),
-                );
-            }
             self.objects.update_with_terrain_shadow(
                 &self.assets,
                 camera,

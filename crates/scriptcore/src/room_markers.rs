@@ -10,6 +10,11 @@ pub(crate) struct RoomMarkers {
     lots: HashMap<(u32, u64), LotMarkers>,
 }
 
+#[cfg(native_stubs)]
+pub(crate) const FOG_OF_EXPLORATION: u32 = 0;
+#[cfg(native_stubs)]
+pub(crate) const TOMB_ROOM: u32 = 1;
+
 /// Seed kinds with a modelled room list.
 #[cfg(native_stubs)]
 pub(crate) const MODELLED_KINDS: [u32; 5] = [0, 1, 2, 3, 4];

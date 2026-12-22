@@ -204,7 +204,7 @@ impl LotObjects {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Behind, Contact, WallObjects};
+    use super::super::{Behind, Contact, Fills, WallObjects};
     use super::*;
 
     #[test]
@@ -305,12 +305,12 @@ mod tests {
         let mut walls = WallObjects::new(&lot, &[]);
         let contact = Contact {
             lines: vec![[[-0.5, 0.5], [0.5, 0.5]]],
-            opening: true,
+            fills: Some(Fills::Window),
         };
         walls.learn(window.key, || Some(contact));
         let behind = Behind {
             walls: vec![4],
-            opening: true,
+            fills: Some(Fills::Window),
             ..Behind::default()
         };
         walls.insert_saved(window.id, behind);
@@ -344,10 +344,11 @@ mod tests {
             objects.set_lowered_walls(Some(super::super::LoweredWalls {
                 level,
                 walls: BTreeMap::from([(wall, [false; 2])]),
+                from_outer: BTreeSet::new(),
                 all: true,
             }));
             let id = objects.placements[index].id;
-            objects.hidden_with_walls().contains(&id)
+            objects.behind_walls.contains(&id)
         })
     }
 
@@ -367,6 +368,83 @@ mod tests {
         objects.set_created_models(&[placed(&window, 77, 5.5)])?;
         objects.set_created_models(&[])?;
         assert_eq!(hidden_by(&mut objects, 0), [true, false]);
+        Ok(())
+    }
+
+    /// Lowers the wall 4, which slopes down from an outer wall if `outer`, and tells
+    /// whether the first placement hides.
+    fn hides(objects: &mut LotObjects, raised: [bool; 2], outer: bool) -> bool {
+        objects.set_lowered_walls(Some(super::super::LoweredWalls {
+            level: objects.placements[0].level,
+            walls: BTreeMap::from([(4, raised)]),
+            from_outer: outer.then_some(4).into_iter().collect(),
+            all: false,
+        }));
+        objects.behind_walls.contains(&objects.placements[0].id)
+    }
+
+    /// Makes the saved window of `window_between_walls` a door.
+    fn door_between_walls() -> Result<LotObjects> {
+        let (mut objects, window) = window_between_walls()?;
+        let mut walls = objects.wall_objects.clone();
+        let door = Behind {
+            fills: Some(Fills::Door),
+            ..walls.get(window.id).unwrap().clone()
+        };
+        walls.insert_saved(window.id, door);
+        objects.set_wall_objects(walls);
+        Ok(objects)
+    }
+
+    #[test]
+    fn a_door_stays_where_its_wall_slopes_down_from_an_outer_wall() -> Result<()> {
+        let (mut window, _) = window_between_walls()?;
+        let mut door = door_between_walls()?;
+        for raised in [[true, false], [false, true]] {
+            assert!(!hides(&mut door, raised, true));
+            assert!(hides(&mut door, raised, false));
+            assert!(hides(&mut window, raised, true));
+        }
+        assert!(hides(&mut door, [false; 2], false));
+        Ok(())
+    }
+
+    #[test]
+    fn a_door_is_asked_about_once_each_time_its_wall_goes_down() -> Result<()> {
+        use std::cell::RefCell;
+        thread_local! {
+            static ASKED: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+            static ANSWER: RefCell<i32> = const { RefCell::new(1) };
+        }
+        extern "system" fn ask(door: u64) -> i32 {
+            ASKED.with_borrow_mut(|asked| asked.push(door));
+            ANSWER.with_borrow(|answer| *answer)
+        }
+        let asked = || ASKED.take();
+        let mut door = door_between_walls()?;
+        door.set_live_doors(1, Some(ask));
+        for _ in 0..3 {
+            assert!(!hides(&mut door, [false; 2], false));
+        }
+        assert_eq!(asked(), [77]);
+        // The wall comes up and goes down again.
+        door.set_lowered_walls(None);
+        ANSWER.set(0);
+        assert!(hides(&mut door, [false; 2], false));
+        assert!(hides(&mut door, [false; 2], false));
+        assert_eq!(asked(), [77]);
+        // New answers are asked for when the rule of the lot changes.
+        ANSWER.set(1);
+        door.set_live_doors(2, Some(ask));
+        assert!(!hides(&mut door, [false; 2], false));
+        assert_eq!(asked(), [77]);
+        // Nobody is asked where every door hides, nor about a window.
+        door.set_live_doors(0, Some(ask));
+        assert!(hides(&mut door, [false; 2], false));
+        let (mut window, _) = window_between_walls()?;
+        window.set_live_doors(1, Some(ask));
+        assert!(hides(&mut window, [false; 2], false));
+        assert!(asked().is_empty());
         Ok(())
     }
 
@@ -423,7 +501,7 @@ mod tests {
         };
         let contact = Contact {
             lines: vec![[[-0.5, 0.5], [0.5, 0.5]]],
-            opening: false,
+            fills: None,
         };
         objects.learn_wall_object(painting, || Some(contact));
         let node = CreatedPlacement {

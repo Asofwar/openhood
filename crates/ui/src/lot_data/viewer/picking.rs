@@ -256,6 +256,12 @@ impl OpenLot {
         self.objects.set_build_mode(build);
     }
 
+    /// Which doors stay in sight in live mode while their walls are down. `rule` names the
+    /// current answers and is zero when every door hides.
+    pub fn set_live_doors(&mut self, rule: u64, ask: Option<super::AskDoor>) {
+        self.objects.set_live_doors(rule, ask);
+    }
+
     /// Arm the next visible view. Coordinates start at the upper left.
     pub fn set_pick_cursor(&mut self, cursor: Option<[f32; 2]>) {
         self.picking.request(cursor);

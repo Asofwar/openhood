@@ -103,6 +103,9 @@ pub(super) struct WallGrid {
     size: Point,
     cell_size: f32,
     levels: BTreeMap<u32, Vec<Edge>>,
+    /// Both ends of every wall that touches an outer wall, by level and wall, with
+    /// whether they lie on one.
+    outer: BTreeMap<(u32, u32), [bool; 2]>,
 }
 
 /// Whether the wall stands at full height at its `from` and `to` ends.
@@ -114,10 +117,41 @@ impl WallGrid {
         for edge in edges {
             levels.entry(edge.level).or_default().push(edge);
         }
+        let mut outer = BTreeMap::new();
+        for (&level, edges) in &levels {
+            // Two ordinary walls with the outdoors on a side make a point an outer one.
+            let mut walls = BTreeMap::<Point, u32>::new();
+            for edge in edges {
+                if edge.class.category == 0 && edge.inside != [true; 2] {
+                    for point in edge.ends {
+                        *walls.entry(point).or_default() += 1;
+                    }
+                }
+            }
+            for edge in edges {
+                let ends = edge
+                    .ends
+                    .map(|p| walls.get(&p).is_some_and(|&count| count >= 2));
+                if ends != [false; 2] {
+                    outer.insert((level, edge.wall), ends);
+                }
+            }
+        }
         Self {
             size,
             cell_size,
             levels,
+            outer,
+        }
+    }
+
+    /// Whether a wall with these raised ends slopes down from a point of an outer wall.
+    pub(super) fn slopes_from_outer_wall(&self, level: u32, wall: u32, raised: Raised) -> bool {
+        let outer = self.outer.get(&(level, wall)).copied().unwrap_or_default();
+        match raised {
+            [true, false] => outer[0],
+            [false, true] => outer[1],
+            _ => false,
         }
     }
 
@@ -317,6 +351,28 @@ mod tests {
         );
         // From inside the room nothing is in the way.
         assert!(seen(ring(0, [5, 5], [8, 8]), [6.5, 9., 6.5]).is_empty());
+    }
+
+    #[test]
+    fn a_wall_slopes_from_an_outer_wall_where_two_walls_face_outdoors() {
+        // A room with a partition from the middle of its near wall to one inside.
+        let mut edges = ring(0, [5, 5], [8, 8]);
+        edges.push(edge(50, [6, 5], [6, 6], [true; 2]));
+        edges.push(edge(51, [6, 6], [6, 7], [true; 2]));
+        // Outdoors, a single wall and a fence do not make a point an outer one.
+        edges.push(edge(60, [12, 5], [13, 5], [false; 2]));
+        edges.push(Edge {
+            class: WallClass::LOW,
+            ..edge(61, [12, 5], [12, 6], [false; 2])
+        });
+        let grid = grid(edges);
+        let slopes = |wall, raised| grid.slopes_from_outer_wall(1, wall, raised);
+        assert!(slopes(0, [true, false]) && slopes(0, [false, true]));
+        assert!(!slopes(0, UP) && !slopes(0, DOWN));
+        assert!(slopes(50, [true, false]) && !slopes(50, [false, true]));
+        assert!(!slopes(51, [true, false]) && !slopes(51, [false, true]));
+        assert!(!slopes(60, [true, false]) && !slopes(60, [false, true]));
+        assert!(!grid.slopes_from_outer_wall(2, 0, [true, false]));
     }
 
     #[test]

@@ -20,11 +20,12 @@ use oh_render::preview::{
 use oh_scriptcore::{
     floor_marks::{VisitFloorMarksV1, VISIT_FLOOR_MARKS_V1},
     lot_focus::{
-        BuildModeV1, CopyRoofRisesV1, DrawLotRoofV1, GetDarkLotV1, GetEditedLotV1, GetLiveViewV1,
-        GetLotFocusV1, LiveViewV1, LotFocusV1, LotsFrozenV1, PointOnHouseboatV1, RoofBuffersV1,
-        BUILD_MODE_SYMBOL_V1, COPY_ROOF_RISES_SYMBOL_V1, DARK_LOT_SYMBOL_V1,
-        DRAW_LOT_ROOF_SYMBOL_V1, GET_EDITED_LOT_SYMBOL_V1, GET_LIVE_VIEW_SYMBOL_V1,
-        GET_LOT_FOCUS_SYMBOL_V1, LOTS_FROZEN_SYMBOL_V1, POINT_ON_HOUSEBOAT_SYMBOL_V1,
+        BuildModeV1, CopyRoofRisesV1, DoorRuleV1, DoorStaysV1, DrawLotRoofV1, GetDarkLotV1,
+        GetEditedLotV1, GetLiveViewV1, GetLotFocusV1, LiveViewV1, LotFocusV1, LotsFrozenV1,
+        PointOnHouseboatV1, RoofBuffersV1, BUILD_MODE_SYMBOL_V1, COPY_ROOF_RISES_SYMBOL_V1,
+        DARK_LOT_SYMBOL_V1, DOOR_RULE_SYMBOL_V1, DOOR_STAYS_SYMBOL_V1, DRAW_LOT_ROOF_SYMBOL_V1,
+        GET_EDITED_LOT_SYMBOL_V1, GET_LIVE_VIEW_SYMBOL_V1, GET_LOT_FOCUS_SYMBOL_V1,
+        LOTS_FROZEN_SYMBOL_V1, POINT_ON_HOUSEBOAT_SYMBOL_V1,
     },
     lot_terrain::{CopyLotTerrainV1, COPY_LOT_TERRAIN_SYMBOL_V1},
     lot_weather::{VisitLotWeatherV1, VISIT_LOT_WEATHER_V1},
@@ -142,6 +143,8 @@ struct LiveSceneSources {
     live_view: GetLiveViewV1,
     edited_lot: GetEditedLotV1,
     build_mode: BuildModeV1,
+    door_rule: DoorRuleV1,
+    door_stays: DoorStaysV1,
     lots_frozen: LotsFrozenV1,
     point_on_houseboat: PointOnHouseboatV1,
     ground_in_view: GetGroundInViewV1,
@@ -152,7 +155,7 @@ struct LiveSceneSources {
     roof_rises: CopyRoofRisesV1,
     weather: VisitLotWeatherV1,
     terrain: CopyLotTerrainV1,
-    build: oh_scriptcore::lot_build::VisitBuildV1,
+    build: oh_scriptcore::lot_build::VisitBuildV2,
     clocks: oh_scriptcore::clock_frame::VisitClockFrameV1,
     positions: oh_scriptcore::clock_frame::VisitPositionFrameV1,
     materials: materials::Source,
@@ -319,6 +322,12 @@ impl LiveSceneSources {
             // SAFETY: this versioned export takes nothing and returns a flag.
             build_mode: *unsafe { library.get::<BuildModeV1>(BUILD_MODE_SYMBOL_V1) }
                 .context("find the build mode flag")?,
+            // SAFETY: this versioned export takes a lot ID and returns a number.
+            door_rule: *unsafe { library.get::<DoorRuleV1>(DOOR_RULE_SYMBOL_V1) }
+                .context("find the door rule")?,
+            // SAFETY: this versioned export takes an object GUID and returns a flag.
+            door_stays: *unsafe { library.get::<DoorStaysV1>(DOOR_STAYS_SYMBOL_V1) }
+                .context("find the door question")?,
             // SAFETY: this versioned export takes nothing and returns a flag.
             lots_frozen: *unsafe { library.get::<LotsFrozenV1>(LOTS_FROZEN_SYMBOL_V1) }
                 .context("find the hold on the detailed lots")?,
@@ -345,8 +354,8 @@ impl LiveSceneSources {
             terrain,
             // SAFETY: the synchronous callback copies the versioned opening rows.
             build: *unsafe {
-                library.get::<oh_scriptcore::lot_build::VisitBuildV1>(
-                    oh_scriptcore::lot_build::VISIT_BUILD_V1,
+                library.get::<oh_scriptcore::lot_build::VisitBuildV2>(
+                    oh_scriptcore::lot_build::VISIT_BUILD_V2,
                 )
             }
             .context("find the live lot geometry visitor")?,
@@ -2002,6 +2011,10 @@ impl SavedSceneRenderer {
         }
         lot.set_tool_model(live.map_or(0, |(sources, _)| (sources.tool_model)()));
         lot.set_build_mode(live.is_some_and(|(sources, _)| (sources.build_mode)() != 0));
+        lot.set_live_doors(
+            live.map_or(0, |(sources, _)| (sources.door_rule)(lot_id)),
+            live.map(|(sources, _)| sources.door_stays),
+        );
         let (bound, overlays) = live
             .map(|(sources, _)| sources.materials.snapshot(lot.material_owners(), &created))
             .transpose()?
