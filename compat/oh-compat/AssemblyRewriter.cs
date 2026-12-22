@@ -82,64 +82,104 @@ namespace OpenHood.Compat
                 return RewriteLocked(image);
         }
 
+        private static readonly HashSet<string> gameAssemblies = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "ScriptCore", "SimIFace", "Sims3Metadata", "UI", "Sims3GameplaySystems", "Sims3GameplayObjects",
+            "Sims3StoreObjects"
+        };
+        private static readonly HashSet<Guid> unread = new HashSet<Guid>();
+
+        /// <summary>
+        /// Mono reads a method body at its first call, so a mod with a damaged body can still run. Such a mod
+        /// keeps its own image, and the log names it once. An error in an assembly of the game stops the start.
+        /// </summary>
+        internal static void KeepUnread(ModuleDefinition module, Exception error)
+        {
+            string name = module.Assembly.Name.Name;
+            if (gameAssemblies.Contains(name))
+                throw new InvalidOperationException("Cannot rewrite " + name + ": " + error.Message, error);
+            TaskFrameCapture.Forget(module.Mvid);
+            if (unread.Add(module.Mvid))
+                Console.Error.WriteLine("SCRIPT_ASSEMBLY_NOT_REWRITTEN " + name + ", saves do not keep tasks that wait in it: "
+                    + error.GetType().Name + ": " + error.Message.Replace("\r", "").Replace("\n", " "));
+        }
+
+        internal static bool IsUnread(ModuleDefinition module)
+        {
+            return unread.Contains(module.Mvid);
+        }
+
         private static byte[] RewriteLocked(byte[] image)
         {
             using (var input = new MemoryStream(image, false))
             using (var assembly = AssemblyDefinition.ReadAssembly(input, dependencies.Reader()))
             {
-                var module = assembly.MainModule;
-                AssemblyNameReference redirect = null;
-                foreach (var type in module.GetTypeReferences())
+                try
                 {
-                    if (!IsQueueTypeFrom(type, "System"))
-                        continue;
-
-                    if (redirect == null)
-                        redirect = FindOrAddRedirect(module);
-                    type.Scope = redirect;
+                    return Rewrite(assembly, image);
                 }
-
-                bool selfReferenceBound = BindUnsignedSelfReference(module);
-                bool reflectionRedirected = RedirectReflection(module);
-                bool fieldLookupRedirected = RedirectPersistedFieldLookup(module);
-                bool inheritedLookupRedirected = RedirectInheritedSavedFieldLookup(module);
-                bool fieldListRedirected = RedirectSavedFieldList(module);
-                bool checksumRedirected = RedirectSavedMethodChecksum(module);
-                bool methodHandlesRedirected = RedirectMethodHandles(module);
-                bool objectCreationRepaired = RepairObjectCreation(module);
-                bool objectCreationRedirected = RedirectObjectCreation(module);
-                bool lockKeysRedirected = RouteLockBridge.Redirect(module);
-                bool footprintRedirected = FootprintBridge.Redirect(module);
-                bool puddlesRedirected = PuddleBridge.Redirect(module);
-                bool pondsRedirected = PondBridge.Redirect(module);
-                bool roadPlacesRedirected = RoadPlacesBridge.Redirect(module);
-                bool soundCallbacksRedirected = AudioCallbackBridge.Redirect(module);
-                bool soundModifiersRedirected = AudioModifierBridge.Redirect(module);
-                bool soundArraysRedirected = SoundArrayBridge.Redirect(module);
-                bool frameWaitAdapted = RedirectSceneWait(module, "GameUtils", "GameUtils_WaitForFrameEvaluation",
-                    "WaitForFrameEvaluation");
-                bool detailWaitAdapted = RedirectSceneWait(module, "World", "World_WaitForDetailedLots",
-                    "WaitForDetailedLots");
-                bool sceneWaitAdapted = RedirectSceneWait(module, "GameUtils", "GameUtils_WaitForSceneReadiness",
-                    "WaitForSceneReadiness");
-                bool enumHashRedirected = EnumSimpleHash.Redirect(module);
-                bool continuationRedirected = SavedTaskRewrite.Rewrite(module, dependencies.Reader());
-                bool captureRedirected = TaskFrameCapture.Rewrite(module, image, dependencies.Modules);
-                if (redirect == null && !selfReferenceBound && !reflectionRedirected
-                    && !fieldLookupRedirected && !inheritedLookupRedirected && !fieldListRedirected
-                    && !checksumRedirected && !methodHandlesRedirected && !objectCreationRepaired
-                    && !objectCreationRedirected && !lockKeysRedirected && !footprintRedirected && !puddlesRedirected && !pondsRedirected && !roadPlacesRedirected && !soundCallbacksRedirected && !soundModifiersRedirected && !soundArraysRedirected
-                    && !frameWaitAdapted && !detailWaitAdapted && !sceneWaitAdapted && !enumHashRedirected && !continuationRedirected
-                    && !captureRedirected)
+                catch (Exception error)
+                {
+                    KeepUnread(assembly.MainModule, error);
                     return image;
-
-                using (var output = new MemoryStream())
-                {
-                    assembly.Write(output);
-                    if (continuationRedirected)
-                        SavedTaskRewrite.NoteRewritten(module);
-                    return output.ToArray();
                 }
+            }
+        }
+
+        private static byte[] Rewrite(AssemblyDefinition assembly, byte[] image)
+        {
+            var module = assembly.MainModule;
+            AssemblyNameReference redirect = null;
+            foreach (var type in module.GetTypeReferences())
+            {
+                if (!IsQueueTypeFrom(type, "System"))
+                    continue;
+
+                if (redirect == null)
+                    redirect = FindOrAddRedirect(module);
+                type.Scope = redirect;
+            }
+
+            bool selfReferenceBound = BindUnsignedSelfReference(module);
+            bool reflectionRedirected = RedirectReflection(module);
+            bool fieldLookupRedirected = RedirectPersistedFieldLookup(module);
+            bool inheritedLookupRedirected = RedirectInheritedSavedFieldLookup(module);
+            bool fieldListRedirected = RedirectSavedFieldList(module);
+            bool checksumRedirected = RedirectSavedMethodChecksum(module);
+            bool methodHandlesRedirected = RedirectMethodHandles(module);
+            bool objectCreationRepaired = RepairObjectCreation(module);
+            bool objectCreationRedirected = RedirectObjectCreation(module);
+            bool lockKeysRedirected = RouteLockBridge.Redirect(module);
+            bool footprintRedirected = FootprintBridge.Redirect(module);
+            bool puddlesRedirected = PuddleBridge.Redirect(module);
+            bool pondsRedirected = PondBridge.Redirect(module);
+            bool roadPlacesRedirected = RoadPlacesBridge.Redirect(module);
+            bool soundCallbacksRedirected = AudioCallbackBridge.Redirect(module);
+            bool soundModifiersRedirected = AudioModifierBridge.Redirect(module);
+            bool soundArraysRedirected = SoundArrayBridge.Redirect(module);
+            bool frameWaitAdapted = RedirectSceneWait(module, "GameUtils", "GameUtils_WaitForFrameEvaluation",
+                "WaitForFrameEvaluation");
+            bool detailWaitAdapted = RedirectSceneWait(module, "World", "World_WaitForDetailedLots",
+                "WaitForDetailedLots");
+            bool sceneWaitAdapted = RedirectSceneWait(module, "GameUtils", "GameUtils_WaitForSceneReadiness",
+                "WaitForSceneReadiness");
+            bool enumHashRedirected = EnumSimpleHash.Redirect(module);
+            bool continuationRedirected = SavedTaskRewrite.Rewrite(module, dependencies.Reader());
+            bool captureRedirected = TaskFrameCapture.Rewrite(module, image, dependencies.Modules);
+            if (redirect == null && !selfReferenceBound && !reflectionRedirected
+                && !fieldLookupRedirected && !inheritedLookupRedirected && !fieldListRedirected
+                && !checksumRedirected && !methodHandlesRedirected && !objectCreationRepaired
+                && !objectCreationRedirected && !lockKeysRedirected && !footprintRedirected && !puddlesRedirected && !pondsRedirected && !roadPlacesRedirected && !soundCallbacksRedirected && !soundModifiersRedirected && !soundArraysRedirected
+                && !frameWaitAdapted && !detailWaitAdapted && !sceneWaitAdapted && !enumHashRedirected && !continuationRedirected
+                && !captureRedirected)
+                return image;
+
+            using (var output = new MemoryStream())
+            {
+                assembly.Write(output);
+                if (continuationRedirected)
+                    SavedTaskRewrite.NoteRewritten(module);
+                return output.ToArray();
             }
         }
 

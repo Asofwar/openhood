@@ -643,6 +643,78 @@ public static class TaskFrameCaptureTests
         }
     }
 
+    // Two bodies that Mono never compiles: a call and a function pointer whose method does not exist.
+    private static byte[] Damaged(string name, bool pointer)
+    {
+        // Built at run time, so that this method does not hold the same bytes.
+        int marker = Convert.ToInt32("0A654321", 16);
+        byte[] image;
+        using (var assembly = AssemblyDefinition.ReadAssembly(new MemoryStream(Named(name))))
+        using (var stream = new MemoryStream())
+        {
+            var module = assembly.MainModule;
+            module.Mvid = Guid.NewGuid();
+            var broken = new MethodDefinition("Broken", Mono.Cecil.MethodAttributes.Public
+                | Mono.Cecil.MethodAttributes.Static, module.TypeSystem.Void);
+            var il = broken.Body.GetILProcessor();
+            il.Emit(OpCodes.Ldnull);
+            il.Emit(OpCodes.Nop);
+            il.Emit(OpCodes.Ldc_I4, marker);
+            il.Emit(OpCodes.Newobj, module.ImportReference(typeof(Action).GetConstructors()[0]));
+            il.Emit(OpCodes.Pop);
+            il.Emit(OpCodes.Ret);
+            module.GetType("FrameWorker").Methods.Add(broken);
+            assembly.Write(stream);
+            image = stream.ToArray();
+        }
+        byte[] load = new byte[] { 0x20 }.Concat(BitConverter.GetBytes(marker)).ToArray();
+        int at = Enumerable.Range(1, image.Length - load.Length)
+            .Single(start => load.Select((value, i) => image[start + i] == value).All(same => same));
+        if (pointer)
+            image[at - 1] = 0xFE;
+        image[at] = pointer ? (byte)0x06 : (byte)0x28;
+        return image;
+    }
+
+    private static void KeepsDamagedMods()
+    {
+        var error = Console.Error;
+        foreach (bool pointer in new[] { true, false })
+        {
+            string name = pointer ? "DamagedPointerMod" : "DamagedCallMod";
+            var log = new StringWriter();
+            Console.SetError(log);
+            byte[] damaged = Damaged(name, pointer);
+            byte[] kept, healthy;
+            try
+            {
+                Require(AssemblyRewriter.RegisterDependency(damaged), "registered damaged mod");
+                // The first rewrite reads every registered assembly.
+                healthy = AssemblyRewriter.Rewrite(Named("HealthyMod"));
+                kept = AssemblyRewriter.Rewrite(damaged);
+                AssemblyRewriter.Rewrite(damaged);
+            }
+            finally { Console.SetError(error); }
+            Require(Captures(healthy), "a damaged mod does not stop another one");
+            Require(kept.SequenceEqual(damaged), "a damaged mod keeps its own image");
+            Require(log.ToString().Split(new[] { name }, StringSplitOptions.None).Length == 2, "one line for " + name);
+            using (var module = ModuleDefinition.ReadModule(new MemoryStream(damaged)))
+                foreach (var method in module.GetType("FrameWorker").Methods)
+                    Require(LoadedOffsets(method) == null, "no offset map for an image that kept its code");
+
+            string refusal = null;
+            try { AssemblyRewriter.Rewrite(Damaged("Sims3StoreObjects", pointer)); }
+            catch (InvalidOperationException stopped) { refusal = stopped.Message; }
+            Require(refusal != null && refusal.Contains("Sims3StoreObjects"), "an assembly of the game stops the start");
+        }
+    }
+
+    private static object LoadedOffsets(MethodDefinition method)
+    {
+        return typeof(AssemblyRewriter).Assembly.GetType("OpenHood.Compat.TaskFrameCapture", true)
+            .GetMethod("Map", BindingFlags.NonPublic | BindingFlags.Static).Invoke(null, new object[] { method });
+    }
+
     private static bool Captures(byte[] image)
     {
         using (var module = ModuleDefinition.ReadModule(new MemoryStream(image)))
@@ -656,6 +728,7 @@ public static class TaskFrameCaptureTests
         Require(AssemblyRewriter.TryGetSavedMethodChecksum(typeof(FrameWorker).GetMethod("Simulate"), out original),
             "initial checksum");
         Require(!Captures(AssemblyRewriter.Rewrite(Named("UI"))), "the interface keeps its code");
+        KeepsDamagedMods();
         byte[] source = Named("SomeScriptMod");
         Require(AssemblyRewriter.RegisterDependency(source), "registered layout");
         var rewritten = AssemblyRewriter.Rewrite(source);

@@ -265,7 +265,14 @@ namespace OpenHood.Compat
             foreach (var module in modules.Where(Captured))
                 if (scanned.Add(module.Mvid))
                 {
-                    Scan(module);
+                    try
+                    {
+                        Scan(module);
+                    }
+                    catch (Exception error)
+                    {
+                        AssemblyRewriter.KeepUnread(module, error);
+                    }
                     found = true;
                 }
             if (!found)
@@ -285,9 +292,19 @@ namespace OpenHood.Compat
             }
         }
 
+        // The image that is loaded keeps its own code, so no offset map may stay for it.
+        internal static void Forget(Guid module)
+        {
+            capturedModules.Remove(module);
+            foreach (var key in layouts.Keys.Where(key => key.Item1 == module).ToArray())
+                layouts.Remove(key);
+        }
+
         internal static void ClearCalls()
         {
             callers.Clear();
+            directNames.Clear();
+            dispatchedNames.Clear();
         }
 
         internal static bool Rewrite(ModuleDefinition module, byte[] image, IEnumerable<ModuleDefinition> inputs)
@@ -295,6 +312,8 @@ namespace OpenHood.Compat
             if (!Captured(module))
                 return false;
             FindWaits(inputs.Concat(new[] { module }));
+            if (AssemblyRewriter.IsUnread(module))
+                return false;
             bool changed = false;
             foreach (var method in Bodies(module).Where(method => !method.IsConstructor))
             {
