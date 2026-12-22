@@ -773,7 +773,7 @@ impl SceneRenderer {
         faded.sort_by(|(a, _), (b, _)| b.total_cmp(a));
         pass.set_bind_group(0, &preview.view, &[]);
         pass.set_bind_group(2, lighting, &[]);
-        for (_, faded) in faded {
+        for ((_, faded), mark) in faded.into_iter().zip((1..=0xff).cycle()) {
             match faded {
                 Faded::Tree(objects, batch) => {
                     pass.set_vertex_buffer(1, objects.buffer.buffer.slice(..));
@@ -787,8 +787,9 @@ impl SceneRenderer {
                 Faded::Character(batch, opacity) => {
                     pass.set_vertex_buffer(1, preview.surface_instance(batch.mesh).slice(..));
                     set_opacity(pass, opacity);
-                    let FadedCharacter { depth, color } = &self.resources.faded_character;
-                    for pipeline in [depth, color] {
+                    pass.set_stencil_reference(mark);
+                    let FadedCharacter { depth, front, back } = &self.resources.faded_character;
+                    for pipeline in [depth, front, back] {
                         pass.set_pipeline(pipeline);
                         let instances = InstanceDraw::Batched(0..1);
                         preview.draw_solid(pass, batch.mesh, batch.parts, instances, bloom, None);
@@ -923,7 +924,10 @@ fn scene_pass<'a>(
                 load: clear.map_or(LoadOp::Load, |_| LoadOp::Clear(1.0)),
                 store: keep_depth,
             }),
-            stencil_ops: None,
+            stencil_ops: Some(Operations {
+                load: LoadOp::Clear(0),
+                store: StoreOp::Discard,
+            }),
         }),
         timestamp_writes,
         ..Default::default()

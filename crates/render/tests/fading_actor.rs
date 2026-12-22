@@ -34,6 +34,17 @@ impl Fixture {
     /// Squares facing +Z or +Y, each with a colour and a distance along that
     /// axis. Their order in the mesh is the order they are drawn in.
     fn squares(&self, axis: usize, half: f32, layers: &[([u8; 4], f32)]) -> Result<GpuMesh> {
+        self.sides(axis, half, layers, None)
+    }
+
+    /// Squares like above. The one with the number `turned` shows its back.
+    fn sides(
+        &self,
+        axis: usize,
+        half: f32,
+        layers: &[([u8; 4], f32)],
+        turned: Option<usize>,
+    ) -> Result<GpuMesh> {
         let mut mesh = Mesh::default();
         let mut images = Vec::new();
         for (index, &(color, at)) in layers.iter().enumerate() {
@@ -46,7 +57,12 @@ impl Fixture {
                 mesh.uvs.push([0.5; 2]);
             }
             let start = mesh.indices.len();
-            mesh.indices.extend([0, 1, 2, 0, 2, 3].map(|i| first + i));
+            let corners = if turned == Some(index) {
+                [0, 2, 1, 0, 3, 2]
+            } else {
+                [0, 1, 2, 0, 2, 3]
+            };
+            mesh.indices.extend(corners.map(|i| first + i));
             mesh.parts.push(MeshPart {
                 name: index as u32,
                 flags: 0,
@@ -144,10 +160,16 @@ fn only_the_nearest_surface_of_a_fading_actor_is_mixed_with_the_scene() -> Resul
     let draw = |meshes: &[&GpuMesh]| fixture.pixel(&view, meshes, None, unlit());
     let wall = fixture.squares(2, 2., &[(BLUE_PAINT, -1.)])?;
     // The green body lies under the red clothes and is drawn before them. The
-    // hole in the nearest layer must not hide what is behind it.
+    // hole in the nearest layer must not hide what is behind it. The blue
+    // lining lies exactly on the clothes, like the inner side of some hair.
     let hole = [255, 255, 255, 0];
-    let layers = [(GREEN_PAINT, 0.), (RED_PAINT, 0.2), (hole, 0.4)];
-    let mut actor = fixture.squares(2, 1., &layers)?;
+    let layers = [
+        (GREEN_PAINT, 0.),
+        (BLUE_PAINT, 0.2),
+        (RED_PAINT, 0.2),
+        (hole, 0.4),
+    ];
+    let mut actor = fixture.sides(2, 1., &layers, Some(1))?;
     let (back, solid) = (draw(&[&wall])?, draw(&[&wall, &actor])?);
     assert!(solid[0] > solid[GREEN] + 0.3, "{solid:?}");
     for opacity in [0.25, 0.75] {

@@ -2731,8 +2731,9 @@ impl OpenLot {
             })
     }
 
-    /// Gives a lot that no world package has placed, like the courtyard, a corner
-    /// in world space.
+    /// For tests: gives the courtyard, which no world package has placed, a corner
+    /// in world space. A real lot would leave its place.
+    #[doc(hidden)]
     pub fn place_in_world(&mut self, origin: [f32; 3]) {
         self.world_origin = Some(origin);
     }

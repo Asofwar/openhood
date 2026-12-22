@@ -40,7 +40,8 @@ pub use world_terrain::{
 };
 
 const COLOR: TextureFormat = TextureFormat::Rgba8Unorm;
-const DEPTH: TextureFormat = TextureFormat::Depth24Plus;
+/// The stencil lets a fading character colour each pixel once.
+const DEPTH: TextureFormat = TextureFormat::Depth24PlusStencil8;
 const ATTRIBUTES: [VertexAttribute; 3] =
     vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2];
 const INSTANCE_ATTRIBUTES: [VertexAttribute; 7] = vertex_attr_array![3 => Float32x4, 4 => Float32x2, 10 => Float32x4, 11 => Float32x3, 12 => Float32x3, 13 => Float32, 14 => Float32x4];
