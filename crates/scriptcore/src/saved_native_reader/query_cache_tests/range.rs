@@ -906,3 +906,233 @@ fn a_joint_slot_child_in_its_holders_group_is_cast_at_the_static_frame() {
     let state = sight::bridge::ray_state(reader, 0x73).unwrap();
     assert_eq!(state.position, [790., 2., 793.]);
 }
+
+/// A plate 0x81 in an animated joint slot of the holder 0x80, with a food
+/// prop 0x82 in the plate's own plain slot. The three stand in different
+/// groups. The joint shows the plate one metre up; the slot's static frame
+/// is two metres up and three forward. The food's slot is half a metre up.
+fn food_on_a_held_plate() -> SavedNativeReader {
+    use oh_world::native_objects::{appearance::Appearance, NativeParent, SlotAttachment};
+
+    let model = NativeSpatialComponents {
+        model: true,
+        physics_visible_for_los: Some(true),
+        query_visible: true,
+        ..Default::default()
+    };
+    let holder = NativeSpatialComponents {
+        slots: true,
+        ..Default::default()
+    };
+    let plate_parts = NativeSpatialComponents {
+        slots: true,
+        ..model
+    };
+    let modelled = |mut object: NativeObjectState, group| {
+        object.group = group;
+        object.visual = Some(Tgi {
+            type_id: oh_formats::types::VPXY,
+            group: 0,
+            instance: 0,
+        });
+        object
+    };
+    let mut root = placed(0x80, [840., 0., 840.], holder, None);
+    root.location = None;
+    let mut world = NativeObjects::from_saved([
+        modelled(placed(0x81, [830., 0., 830.], plate_parts, None), LOTS[0]),
+        root,
+    ])
+    .unwrap();
+    // Scripts create the food during play.
+    let mut food = modelled(placed(0x82, [831., 0., 830.], model, None), LOTS[1]);
+    food.managed_record = None;
+    world.insert_dynamic(food).unwrap();
+    for guid in [0x81, 0x82] {
+        world.restore_appearance(guid, Appearance::from_catalog(true, true));
+    }
+    let link = |guid| NativeParent {
+        guid,
+        slot_hash: 1,
+        flags: [0, 0],
+    };
+    let local = NativeTransform {
+        position: [0.; 3],
+        rotation: [0., 0., 0., 1.],
+        parent: Some(link(0x80)),
+    };
+    let lift = |up, forward| [[1., 0., 0., 0.], [0., 1., 0., up], [0., 0., 1., forward]];
+    // The script fills the plate first and then puts it in the holder.
+    assert_eq!(
+        world.attach_to_slot(0x82, link(0x81), lift(0.5, 0.), false),
+        Some(SlotAttachment::Attached)
+    );
+    assert_eq!(
+        world.attach_with_record(0x81, local, lift(1., 0.), lift(2., 3.), false, false),
+        Some(SlotAttachment::Attached)
+    );
+    let reader = mount(world, HashMap::new());
+    crate::simulator_table::install(
+        SimulatorTables::after_pending_adds(reader.handle(), &[0x80, 0x81, 0x82]).unwrap(),
+    );
+    {
+        let mut readers = READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        let handle = reader.world.handle_for_guid(0x82).unwrap();
+        index_managed_body(reader, handle, 0x82);
+        // The live attachment also registers the joint the plate follows.
+        let rig = Tgi {
+            type_id: oh_formats::types::RIG,
+            group: 0,
+            instance: 0x8080,
+        };
+        reader.animation_rigs.insert(0x80, (rig, false));
+        let joint = slot_links::Joint::new(reader, link(0x80), 9).unwrap();
+        reader.slot_joints.insert(0x81, joint);
+    }
+    reader
+}
+
+#[test]
+fn a_child_of_a_joint_slot_child_stands_on_its_static_frame() {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _reader = food_on_a_held_plate();
+    // Both bodies compose the static frames; a box centre is half a metre
+    // above its object. Nothing stands where the joint shows them.
+    assert_eq!(chain_gap_of(0x82), None);
+    assert_eq!(confirmed_near([840., 2.5, 843.]), Some(vec![0x81]));
+    assert_eq!(confirmed_near([840., 3., 843.]), Some(vec![0x82]));
+    assert_eq!(confirmed_near([840., 2., 840.]), Some(vec![]));
+}
+
+#[test]
+fn a_joint_sample_leaves_the_bodies_above_it_and_a_holder_setter_moves_them() {
+    use oh_world::native_objects::NativeParent;
+
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _reader = food_on_a_held_plate();
+    {
+        let mut readers = READERS.lock().unwrap();
+        let world = &mut readers.active.as_mut().unwrap().world;
+        let parent = NativeParent {
+            guid: 0x80,
+            slot_hash: 1,
+            flags: [0, 0],
+        };
+        let sampled = [[1., 0., 0., 1.], [0., 1., 0., 1.], [0., 0., 1., 0.]];
+        assert_eq!(world.update_slot_frame(0x81, parent, sampled), Some(true));
+    }
+    assert_eq!(confirmed_near([840., 3., 843.]), Some(vec![0x82]));
+    set_object_position(0x80, [850., 0., 840.]);
+    assert_eq!(confirmed_near([850., 3., 843.]), Some(vec![0x82]));
+    assert_eq!(confirmed_near([840., 3., 843.]), Some(vec![]));
+}
+
+#[test]
+fn sight_and_rays_take_the_static_pose_of_a_joint_slot_grandchild() {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _reader = food_on_a_held_plate();
+    let readers = READERS.lock().unwrap();
+    let reader = readers.active.as_ref().unwrap();
+    let state = sight::bridge::ray_state(reader, 0x82).unwrap();
+    assert_eq!(state.position, [840., 2.5, 843.]);
+}
+
+/// Stages an installed catalog object and adds it to `group`.
+fn installed_object(definition: Tgi, group: u64, position: [f32; 3]) -> anyhow::Result<u64> {
+    use crate::object_factory::{catalog_parts, saved_or_catalog};
+    use anyhow::Context;
+
+    let bytes = saved_or_catalog(definition)?.context("missing definition")?;
+    let link = oh_formats::objd::parse(&bytes)?
+        .model_link
+        .context("missing object key")?;
+    let bytes = saved_or_catalog(link)?.context("missing catalog key")?;
+    let (model, receivers, animation) = catalog_parts(&bytes, false, false, None)?;
+    let object = stage_catalog_object(definition, model, animation)?;
+    let guid = object.guid;
+    scene_entry::configure(object, receivers)?;
+    anyhow::ensure!(
+        add_object_to_managers(guid, group, position, [0., 0., 1.]) == 1,
+        "rejected by the manager"
+    );
+    Ok(guid)
+}
+
+#[test]
+#[ignore = "requires the installed fridge, plate and food prop"]
+fn installed_plate_and_food_on_a_fridge_shelf_have_known_records() -> anyhow::Result<()> {
+    use crate::slots::attach_to_slot;
+    use anyhow::Context;
+
+    const LOT: u64 = 42;
+    const SHELF: u32 = 0xa820_f8a6;
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mounted = SavedNativeReader::mount(
+        NativeObjects::from_saved([])?,
+        [],
+        vec![],
+        GLOBAL,
+        vec![SavedLotBinding {
+            id: LOT,
+            editable: 1,
+            reserved: 0,
+        }],
+        Default::default(),
+        None,
+    )?;
+    let definition = |group, instance| Tgi {
+        type_id: oh_formats::types::OBJD,
+        group,
+        instance,
+    };
+    let names = crate::name_guid_lookup::NameGuidLookup::read(crate::resources::player_vfs()?)?;
+    let named = |name| definition(0, names.by_name(Some(name)));
+    let fridge = installed_object(definition(0x3800_0000, 10_004_277), LOT, [20., 3., 40.])?;
+    let plate = installed_object(named("Plate"), GLOBAL, [30., 3., 40.])?;
+    let food = installed_object(named("FoodProp"), GLOBAL, [31., 3., 40.])?;
+    assert_eq!(attach_to_slot(food, plate, SHELF, 1, 0), 0);
+    assert_eq!(attach_to_slot(plate, fridge, SHELF, 1, 0), 0);
+    crate::simulator_table::install(
+        SimulatorTables::after_pending_adds(mounted.handle(), &[fridge, plate, food])
+            .context("invalid simulator table")?,
+    );
+    let bodies = {
+        let readers = READERS.lock().unwrap();
+        let reader = readers.active.as_ref().unwrap();
+        // The shelf follows an animated joint, so the plate has a body
+        // frame of its own; the food's slot is plain.
+        assert!(reader.world.has_record_frame(plate));
+        assert_eq!(sight::chain_gap(reader, food), None);
+        [plate, food]
+            .map(|guid| sight::model_box_record(reader, guid))
+            .into_iter()
+            .collect::<Option<Vec<_>>>()
+            .context("missing record")?
+    };
+    for (guid, (centre, _, exact)) in [plate, food].into_iter().zip(bodies) {
+        assert!(exact);
+        // Both bodies are in range, so a count may list them in any order.
+        for kind in [QueryKind::Collect, QueryKind::Count] {
+            let found = range_query_candidates(centre, 0.1, kind).context("no reader")?;
+            assert!(found.uncertain.is_empty());
+            assert!(found.confirmed.contains(&guid));
+        }
+    }
+    // The synthetic lot has no levels to place the fridge on. Nothing else,
+    // neither an attachment nor a query, may be refused.
+    let refused = mounted.unsupported_calls()?;
+    assert!(
+        refused.keys().copied().eq(["OnObjectLotUpdate"]),
+        "{refused:?}"
+    );
+    Ok(())
+}

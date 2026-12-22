@@ -44,38 +44,36 @@ impl SavedPose {
         Self {
             matrix: affine(transform),
             transform,
+            body: transform,
             indexed: transform,
         }
     }
 
     /// The child pose whose body composes `record` instead of the slot
-    /// frame, when given.
+    /// frame, when given. The body always starts from this object's body,
+    /// so an animated joint higher in the chain does not reach it.
     pub(super) fn recorded_child(
         &self,
         slot: &Affine,
         record: Option<&Affine>,
         local: NativeTransform,
     ) -> Self {
-        let mut pose = self.child(slot, local);
-        if let Some(record) = record {
-            pose.indexed = self
-                .transform
-                .compose_child(NativeTransform::from_slot(record))
-                .compose_child(local);
+        let through = |holder: NativeTransform, frame: &Affine| {
+            holder
+                .compose_child(NativeTransform::from_slot(frame))
+                .compose_child(local)
+        };
+        let body = through(self.body, record.unwrap_or(slot));
+        Self {
+            matrix: compose(&compose(&self.matrix, slot), &affine(local)),
+            transform: through(self.transform, slot),
+            body,
+            indexed: body,
         }
-        pose
     }
 
     pub(super) fn child(&self, slot: &Affine, local: NativeTransform) -> Self {
-        let transform = self
-            .transform
-            .compose_child(NativeTransform::from_slot(slot))
-            .compose_child(local);
-        Self {
-            matrix: compose(&compose(&self.matrix, slot), &affine(local)),
-            transform,
-            indexed: transform,
-        }
+        self.recorded_child(slot, None, local)
     }
 
     fn valid(&self) -> bool {

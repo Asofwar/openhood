@@ -189,7 +189,7 @@ pub(super) mod bridge {
     use super::*;
     use crate::route_plan::Unsupported;
     use oh_dbpf::Tgi;
-    use oh_world::native_objects::NativeObjectState;
+    use oh_world::native_objects::{NativeObjectState, NativeParent};
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
 
@@ -211,9 +211,7 @@ pub(super) mod bridge {
     fn query_state(reader: &Reader, guid: u64) -> Option<(BodyState, bool)> {
         let object = reader.world.get(reader.world.handle_for_guid(guid)?)?;
         let attached_body = || {
-            reader
-                .world
-                .has_record_frame(guid)
+            follows_static_frames(reader, guid)
                 .then(|| reader.world.body_insertion(guid))
                 .flatten()
         };
@@ -227,6 +225,33 @@ pub(super) mod bridge {
             return Some((state, true));
         }
         state(reader, guid).map(|state| (state, false))
+    }
+
+    /// Whether every link from the object to its root has a known static
+    /// frame. A bone's frame is not established, nor is that of an animated
+    /// slot attached without its static frame.
+    fn follows_static_frames(reader: &Reader, guid: u64) -> bool {
+        let world = &reader.world;
+        let mut child = guid;
+        for _ in 0..world.len() {
+            let Some(object) = world.handle_for_guid(child).and_then(|h| world.get(h)) else {
+                return false;
+            };
+            let Some(parent) = object.transform.and_then(|t| t.parent) else {
+                return true;
+            };
+            if !static_link(reader, child, parent) {
+                return false;
+            }
+            child = parent.guid;
+        }
+        false
+    }
+
+    /// Whether the body of `child` composes a known static frame of `parent`.
+    fn static_link(reader: &Reader, child: u64, parent: NativeParent) -> bool {
+        parent.flags[1] == 0
+            && (reader.world.has_record_frame(child) || !reader.slot_joints.contains_key(&child))
     }
 
     /// The index record of a Sim's body and whether its centre is exact.
@@ -377,6 +402,7 @@ pub(super) mod bridge {
             Ok(LoadedChain::Above) | Err(ChainGap::Skipped { .. }) => {
                 return UnshapedReach::Unknown
             }
+            Ok(LoadedChain::Linked) => query_state(reader, guid).map(|(state, _)| state),
             _ => state(reader, guid),
         };
         let Some(state) = state else {
@@ -577,10 +603,10 @@ pub(super) mod bridge {
     /// parent, OpenHood cannot tell a setter from a new attachment. A slot
     /// that follows an animated joint is attached through the slot's static
     /// frame: the body stands at the parent's Transform times that frame
-    /// times the local pose, and animation alone never moves it. Its own
-    /// Transform is not the pose OpenHood keeps, so a chain above such a
-    /// child, and a link made directly to a bone, stay unknown across
-    /// groups; [`unshaped_reach`] bounds them. The original
+    /// times the local pose, and animation alone never moves it. The parent's
+    /// Transform is composed the same way, so the rule holds at any depth. A
+    /// link made directly to a bone stays unknown across groups, also above
+    /// the object; [`unshaped_reach`] bounds it. The original
     /// skips the attachment's Transform event in an internal Transform state
     /// that is not analysed; OpenHood assumes it is not set.
     fn loaded_chain(reader: &Reader, guid: u64) -> Result<LoadedChain, ChainGap> {
@@ -618,11 +644,7 @@ pub(super) mod bridge {
                     });
                 }
                 None if holder.group == child.group => {}
-                // The body composes the parent's Transform and the slot's
-                // static frame; above the object a joint child's own
-                // Transform is not the pose OpenHood keeps.
-                None if depth == 0 && world.has_record_frame(child.guid) => {}
-                None if parent.flags[1] != 0 || reader.slot_joints.contains_key(&child.guid) => {
+                None if !static_link(reader, child.guid, parent) => {
                     return Err(ChainGap::Joint {
                         child: child.guid,
                         parent: parent.guid,
@@ -658,8 +680,8 @@ pub(super) mod bridge {
         /// A child whose saved link the load skipped changed its pose while
         /// OpenHood keeps the parent.
         Skipped { child: u64, parent: u64 },
-        /// A runtime link to a bone, or a link above the object to an
-        /// animated joint, across groups.
+        /// A runtime link across groups to a bone, or to an animated joint
+        /// without its static frame, at the object or above it.
         Joint {
             child: u64,
             parent: u64,

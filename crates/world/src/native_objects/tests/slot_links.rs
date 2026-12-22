@@ -376,3 +376,40 @@ fn effects_follow_attachment_order_with_no_duplicate_for_an_offset_update() -> R
     assert_eq!(world.world_pose(4).unwrap().position, position);
     Ok(())
 }
+
+#[test]
+fn a_body_composes_the_static_frames_of_every_link_above_it() -> Result<()> {
+    use crate::native_objects::SlotAttachment::Attached;
+    let lift = |up| [[1., 0., 0., 0.], [0., 1., 0., up], [0., 0., 1., 0.]];
+    let local = |parent| NativeTransform {
+        position: [0.; 3],
+        rotation: [0., 0., 0., 1.],
+        parent: Some(seat(parent)),
+    };
+    let mut world = NativeObjects::from_saved([owner(1), owner(2), owner(3), owner(4), owner(5)])?;
+    let base = world.body_insertion(1).unwrap().position[1];
+    // Two animated joints in one chain, each with its own static frame.
+    let mut attach = |child, parent, shown, record| {
+        world.attach_with_record(child, local(parent), lift(shown), lift(record), true, false)
+    };
+    assert_eq!(attach(2, 1, 1., 10.), Some(Attached));
+    assert_eq!(attach(3, 2, 1., 100.), Some(Attached));
+    assert_eq!(
+        world.attach_to_slot(4, seat(3), lift(0.5), true),
+        Some(Attached)
+    );
+    let bodies = |world: &NativeObjects| {
+        [2, 3, 4].map(|guid| world.body_insertion(guid).unwrap().position[1] - base)
+    };
+    assert_eq!(bodies(&world), [10., 110., 110.5]);
+    // The shown chain still follows the joints.
+    let shown = [2, 3, 4].map(|guid| world.world_pose(guid).unwrap().position[1] - base);
+    assert_eq!(shown, [1., 2., 2.5]);
+    // Attaching the chain elsewhere re-inserts all of its bodies.
+    assert_eq!(
+        world.attach_to_slot(1, seat(5), lift(1000.), true),
+        Some(Attached)
+    );
+    assert_eq!(bodies(&world), [1010., 1110., 1110.5]);
+    Ok(())
+}

@@ -24,7 +24,11 @@ pub(in crate::saved_native_reader) struct Joint {
 }
 
 impl Joint {
-    pub(super) fn new(reader: &Reader, parent: NativeParent, bone: u32) -> Option<Self> {
+    pub(in crate::saved_native_reader) fn new(
+        reader: &Reader,
+        parent: NativeParent,
+        bone: u32,
+    ) -> Option<Self> {
         let &(rig, _) = reader.animation_rigs.get(&parent.guid)?;
         let samples = reader
             .components
