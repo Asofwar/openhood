@@ -1,7 +1,8 @@
 //! Exact placement and script links from a selected saved world.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::{self, Write};
 
 use anyhow::{ensure, Context, Result};
 use oh_dbpf::{IndexEntry, Package, Tgi};
@@ -172,6 +173,7 @@ pub(crate) fn parse(package: &Package, graph: &SavedObjects<'_>) -> Result<Saved
     let mut guids = HashSet::new();
     let mut task_stack_slots = HashSet::new();
     let mut managed_records = HashSet::new();
+    let mut standing = Standing::default();
     for index in 0..graph.record_count() {
         let Some((class, body)) = graph.typed_record(index) else {
             continue;
@@ -219,6 +221,7 @@ pub(crate) fn parse(package: &Package, graph: &SavedObjects<'_>) -> Result<Saved
         let mut join = Ok(());
         placements
             .read_records(&keys, |placement| {
+                standing.add(&placement.animation_moving);
                 if join.is_ok() {
                     join = (|| {
                         let object = join_placement(
@@ -281,6 +284,9 @@ pub(crate) fn parse(package: &Package, graph: &SavedObjects<'_>) -> Result<Saved
         }),
         "saved placements have a dangling parent object"
     );
+    if let Some(line) = standing.line() {
+        let _ = writeln!(io::stdout().lock(), "BOOT_STAGE\t{line}");
+    }
     Ok(SavedWorldObjects {
         groups,
         objects,
@@ -289,6 +295,39 @@ pub(crate) fn parse(package: &Package, graph: &SavedObjects<'_>) -> Result<Saved
         group_signatures,
         lot_added: manager_order.lot_added,
     })
+}
+
+/// Counts the saved controllers that moved their object. None of them runs
+/// after loading: the object stands in the saved pose until a script animates
+/// it again.
+#[derive(Default)]
+struct Standing {
+    objects: usize,
+    controllers: BTreeMap<&'static str, usize>,
+}
+
+impl Standing {
+    fn add(&mut self, moving: &[&'static str]) {
+        self.objects += usize::from(!moving.is_empty());
+        for name in moving {
+            *self.controllers.entry(name).or_default() += 1;
+        }
+    }
+
+    fn line(&self) -> Option<String> {
+        let counts: Vec<_> = self
+            .controllers
+            .iter()
+            .map(|(name, count)| format!("{count} {name}"))
+            .collect();
+        (!counts.is_empty()).then(|| {
+            format!(
+                "Saved animations do not run on, {} objects stand in their saved pose ({})",
+                self.objects,
+                counts.join(", ")
+            )
+        })
+    }
 }
 
 fn group_identity(
@@ -746,6 +785,19 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn one_line_names_the_saved_animations_that_stand_still() {
+        let mut standing = Standing::default();
+        standing.add(&[]);
+        assert_eq!(standing.line(), None);
+        standing.add(&["Time", "Clip"]);
+        standing.add(&["Clip"]);
+        assert_eq!(
+            standing.line().unwrap(),
+            "Saved animations do not run on, 2 objects stand in their saved pose (2 Clip, 1 Time)"
+        );
     }
 
     #[test]

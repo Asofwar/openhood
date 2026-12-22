@@ -176,6 +176,16 @@ impl<'a> AnimationState<'a> {
         samples
     }
 
+    /// Names the controllers that were moving the object when it was saved,
+    /// one entry for each. A held pose does not count.
+    pub fn moving(&self) -> Vec<&'static str> {
+        let mut names = Vec::new();
+        for root in self.tracks.iter().flatten().filter_map(|t| t.root.as_ref()) {
+            root.name_moving(&mut names);
+        }
+        names
+    }
+
     /// Visits every controller, nested and queued ones included.
     pub fn visit(&self, visit: &mut impl FnMut(&Controller<'a>)) {
         for root in self.tracks.iter().flatten().filter_map(|t| t.root.as_ref()) {
@@ -207,39 +217,74 @@ impl<'a> Controller<'a> {
         }
     }
 
-    fn visit(&self, visit: &mut impl FnMut(&Controller<'a>)) {
-        visit(self);
+    /// Name of a type that moves its object as time passes. The other types
+    /// only arrange, hold or pace the controllers in them.
+    fn moves(&self) -> Option<&'static str> {
+        match self.body {
+            ControllerBody::Clip(_) => Some("Clip"),
+            ControllerBody::Time => Some("Time"),
+            ControllerBody::Rotate => Some("Rotate"),
+            ControllerBody::RandomClip { .. } => Some("RandomClip"),
+            ControllerBody::Transform(_) => Some("Transform"),
+            ControllerBody::RootMotion { .. } => Some("RootMotion"),
+            ControllerBody::ConformToRoute(_) => Some("ConformToRoute"),
+            ControllerBody::PhaseMatchedBlend { .. } => Some("PhaseMatchedBlend"),
+            ControllerBody::MotionAccumulation { .. } => Some("ProceduralMotionAccumulation"),
+            ControllerBody::Sequence { .. }
+            | ControllerBody::HoldPose(_)
+            | ControllerBody::TimeScale { .. }
+            | ControllerBody::SuppressEvents(_)
+            | ControllerBody::Null
+            | ControllerBody::Transition { .. }
+            | ControllerBody::Unused => None,
+        }
+    }
+
+    /// The controllers directly below this one, in saved order.
+    fn nested(&self) -> Vec<&Controller<'a>> {
         match &self.body {
             ControllerBody::Sequence { links, queue, .. } => {
-                for nested in links.iter().chain(queue).flat_map(|l| &l.controller) {
-                    nested.visit(visit);
-                }
+                let links = links.iter().chain(queue);
+                links
+                    .filter_map(|link| link.controller.as_deref())
+                    .collect()
             }
             ControllerBody::HoldPose(nested)
             | ControllerBody::ConformToRoute(nested)
-            | ControllerBody::RootMotion { nested, .. } => {
-                if let Some(nested) = nested {
-                    nested.visit(visit);
-                }
-            }
+            | ControllerBody::RootMotion { nested, .. } => nested.as_deref().into_iter().collect(),
             ControllerBody::TimeScale { nested, .. }
             | ControllerBody::SuppressEvents(nested)
-            | ControllerBody::MotionAccumulation { nested, .. } => nested.visit(visit),
+            | ControllerBody::MotionAccumulation { nested, .. } => vec![nested],
             ControllerBody::PhaseMatchedBlend { nested, .. } => {
-                nested.iter().for_each(|nested| nested.visit(visit));
+                nested.iter().map(|nested| &**nested).collect()
             }
-            ControllerBody::Transition { nested, .. } => {
-                for nested in nested.iter().flatten() {
-                    nested.visit(visit);
-                }
-            }
+            ControllerBody::Transition { nested, .. } => nested
+                .iter()
+                .filter_map(|nested| nested.as_deref())
+                .collect(),
             ControllerBody::Clip(_)
             | ControllerBody::Time
             | ControllerBody::Rotate
             | ControllerBody::RandomClip { .. }
             | ControllerBody::Transform(_)
             | ControllerBody::Null
-            | ControllerBody::Unused => {}
+            | ControllerBody::Unused => Vec::new(),
+        }
+    }
+
+    fn visit(&self, visit: &mut impl FnMut(&Controller<'a>)) {
+        visit(self);
+        for nested in self.nested() {
+            nested.visit(visit);
+        }
+    }
+
+    fn name_moving(&self, names: &mut Vec<&'static str>) {
+        names.extend(self.moves());
+        if !matches!(self.body, ControllerBody::HoldPose(_)) {
+            for nested in self.nested() {
+                nested.name_moving(names);
+            }
         }
     }
 

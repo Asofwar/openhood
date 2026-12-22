@@ -49,9 +49,15 @@ pub enum Error {
     Invalid(&'static str),
     #[error("truncated {0}")]
     Truncated(&'static str),
-    #[error("lot object #{record}, component {hash:08X} v{version}: {source}")]
+    /// The record has no length, so the reader cannot step over it.
+    #[error("unknown animation controller {0:08X}")]
+    UnknownController(u32),
+    /// `offset` is the byte of the record table where reading stopped.
+    #[error("lot object #{record} {object:016X}, component {hash:08X} v{version}, byte {offset} of the records: {source}")]
     Component {
         record: u32,
+        object: u64,
+        offset: usize,
         hash: u32,
         version: u16,
         source: Box<Error>,

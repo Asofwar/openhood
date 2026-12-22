@@ -11,6 +11,25 @@ const MAX_CONTROLLER_DEPTH: u8 = 32;
 /// transform. It reads zero the same way.
 const VERSION: u32 = 1;
 
+const TYPES: [u32; 16] = [
+    0x067c_5cab,
+    0xb489_fc2c,
+    0x0664_fb68,
+    0x060c_aeef,
+    0x07a1_1ba8,
+    0x075e_3ecb,
+    0x075e_4c89,
+    0x06c1_2d61,
+    0x0664_ed68,
+    0x06b2_6363,
+    0x073b_9d8c,
+    0x34f4_9f94,
+    0x074a_5f9d,
+    0x0681_c688,
+    0x060d_99b1,
+    0x0ba1_85df,
+];
+
 impl<'a> AnimationState<'a> {
     pub(in crate::lot::placements) fn read(reader: &mut Reader<'a>) -> Result<Self, Error> {
         let rig = u16::from_le_bytes(reader.array()?);
@@ -60,6 +79,10 @@ fn read_controller<'a>(
     let type_id = reader.word()?;
     if type_id == 0 {
         return Ok(None);
+    }
+    // Before anything else is read: the error names the type and its place.
+    if !TYPES.contains(&type_id) {
+        return Err(Error::UnknownController(type_id));
     }
     read_version(reader, VERSION, "lot animation controller base")?;
     let serial = reader.word()?;
@@ -174,7 +197,7 @@ fn read_body<'a>(
                 displacement: floats(reader)?,
             }
         }
-        _ => return Err(Error::Invalid("unsupported lot animation controller")),
+        _ => return Err(Error::UnknownController(type_id)),
     })
 }
 

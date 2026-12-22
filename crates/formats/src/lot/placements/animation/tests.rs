@@ -359,3 +359,24 @@ fn a_controller_without_fields_shows_nothing() {
     let unused = track(0x060d_99b1, |data| push_words(data, [1]));
     assert_eq!(check(&unused, 0x060d_99b1), []);
 }
+
+#[test]
+fn names_what_was_moving_but_not_a_held_clip() {
+    let mut data = vec![1, 0, 1];
+    push_words(&mut data, [1, 3, 10_000]);
+    typed_controller(&mut data, 0x075e_3ecb);
+    push_words(&mut data, [1]);
+    actor(&mut data, 3, 4, 2., false);
+    push_floats(&mut data, [1., 1.]);
+    push_words(&mut data, [5]);
+    typed_controller(&mut data, 0x07a1_1ba8);
+    push_words(&mut data, [1]);
+    actor(&mut data, 3, 5, 2., false);
+    push_words(&mut data, [6]);
+    typed_controller(&mut data, 0x0664_fb68);
+    push_words(&mut data, [1]);
+    assert_eq!(
+        AnimationState::parse(&data).unwrap().moving(),
+        ["Clip", "Time"]
+    );
+}
