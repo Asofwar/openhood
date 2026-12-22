@@ -319,12 +319,26 @@ impl Structures {
                     RoofVisibility::ExteriorOnly => selected.is_none(),
                     RoofVisibility::Hidden => false,
                 };
+                // Without the slopes a gable is seen like a wall: all of it below
+                // the selected storey, and from inside on that storey.
+                let open = selected.is_none_or(|(level, elevation)| {
+                    if part.level == level {
+                        !walls_down
+                            && part
+                                .cut_plane
+                                .is_some_and(|(origin, outward)| (eye - origin).dot(outward) <= 0.)
+                    } else {
+                        self.elevations
+                            .get(&part.level)
+                            .is_some_and(|&own| own < elevation)
+                    }
+                });
                 // The sloped cap of a gable wall lies under the roof slope, so it is
                 // drawn only while the slopes are hidden.
                 let shown = if part.lighting == PartLighting::WallTop {
-                    !slopes && selected.is_none()
+                    !slopes && open
                 } else {
-                    slopes || selected.is_none()
+                    slopes || open
                 };
                 // Outer and inner gable copies share a plane; show the one facing the eye.
                 let facing = part.facing.is_none_or(|(origin, normal, front)| {
@@ -892,6 +906,7 @@ pub(super) fn prepare_with_openings(
             grid_point(wall.to, lot.cell_size),
         );
         let normal = (to - from).perp().normalize();
+        let outward = if wall.front_outside { normal } else { -normal };
         let finishes = wall_finishes.get(&wall.id).copied().unwrap_or([0; 2]);
         for (side, material) in finishes.into_iter().enumerate() {
             let first = mesh.indices.len();
@@ -905,7 +920,7 @@ pub(super) fn prepare_with_openings(
                     id: wall.roof_id,
                     level: wall.level,
                     material,
-                    cut_plane: None,
+                    cut_plane: Some((from, outward)),
                     facing: Some((from, normal, side == 0)),
                     stub: false,
                     under: None,
@@ -924,7 +939,7 @@ pub(super) fn prepare_with_openings(
                 id: wall.roof_id,
                 level: wall.level,
                 material: cap_material,
-                cut_plane: None,
+                cut_plane: Some((from, outward)),
                 facing: None,
                 stub: false,
                 under: None,
@@ -1386,6 +1401,56 @@ mod tests {
     }
 
     #[test]
+    fn a_gable_below_the_selected_storey_stays_and_its_own_storey_opens_it() -> Result<()> {
+        let lot = crate::lot_data::demo::courtyard();
+        let roof = &lot.roofs[0];
+        let wall = GableWall {
+            roof_id: roof.id,
+            id: 900,
+            level: 1,
+            from: [6, 4],
+            to: [6, 5],
+            base: 0.12,
+            top: [0.17, 0.42],
+            height: 3.,
+            front_outside: true,
+            free: [true, false],
+            openings: Vec::new(),
+        };
+        let structures = prepare_structures_with_details(
+            &lot,
+            &RoofDetails {
+                near: vec![wall],
+                ..RoofDetails::default()
+            },
+            &BTreeMap::from([(900, [11, 12])]),
+            &BTreeMap::new(),
+            &RoomSurfaces::default(),
+            &BTreeMap::new(),
+        )?
+        .unwrap();
+        let sides = |x, view| -> Result<Vec<u32>> {
+            let mut visible = Vec::new();
+            let roofs = RoofVisibility::ExteriorOnly;
+            structures.visible_parts([x, 10., 4.5], view, roofs, &mut visible)?;
+            Ok(visible
+                .into_iter()
+                .map(|index| &structures.parts[index])
+                .filter(|part| part.kind == StructureKind::Gable)
+                .filter(|part| part.lighting != PartLighting::WallTop)
+                .map(|part| part.material)
+                .collect())
+        };
+        // The outside of the wall faces -X.
+        assert_eq!(sides(-5., BuildingView::Cutaway(2))?, [11]);
+        assert_eq!(sides(-5., BuildingView::WallsDown(2))?, [11]);
+        assert_eq!(sides(15., BuildingView::Cutaway(1))?, [12]);
+        assert!(sides(-5., BuildingView::Cutaway(1))?.is_empty());
+        assert!(sides(15., BuildingView::WallsDown(1))?.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn a_gable_wall_keeps_its_finishes_and_shows_its_cap_only_without_the_slopes() -> Result<()> {
         let lot = crate::lot_data::demo::courtyard();
         let roof = &lot.roofs[0];
@@ -1400,6 +1465,7 @@ mod tests {
             height: 3.,
             front_outside: true,
             free: [true, false],
+            openings: Vec::new(),
         };
         let finishes = BTreeMap::from([(900, [11, 12])]);
         let structures = prepare_structures_with_details(

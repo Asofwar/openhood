@@ -48,7 +48,8 @@ pub(crate) struct Gables {
     pub walls: Vec<RoofWalls>,
     /// Gable ends built as walls from their finished wall graph edges.
     pub near: Vec<GableWall>,
-    pub skipped: usize,
+    /// Edges that got no wall, counted by reason.
+    pub skipped: BTreeMap<&'static str, usize>,
     /// Distance-model atlas with its background padded around the model's triangles.
     pub atlas: Option<(Tgi, PreparedTexture)>,
 }
@@ -210,7 +211,7 @@ impl RoofResources {
                 }
                 continue;
             }
-            match self.surface(world, vfs, piece, style) {
+            match self.surface(world, vfs, piece, elevation.map(|(level, _)| level), style) {
                 Ok((mut roof, texture)) => {
                     let material = world.materials.len() as u32;
                     world.materials.push(MaterialSpec {
@@ -236,11 +237,7 @@ impl RoofResources {
                     }
                     world.roofs.push(roof);
                 }
-                Err(_)
-                    if self.is_saved_world()
-                        && style.flags == 0
-                        && matches!(style.kind, 1..=14 | 17..=30) =>
-                {
+                Err(_) if self.is_saved_world() && matches!(style.kind, 1..=14 | 17..=30) => {
                     let verified = (|| -> Result<_> {
                         let (level, base) = elevation.context("missing authored roof elevation")?;
                         let shape = projection(base).context("invalid authored roof shape")?;
@@ -369,15 +366,16 @@ impl RoofResources {
     /// The original near lot renderer draws these edges as walls with the finishes in
     /// `finishes` and a sloped top; their contour is read from the distance model, which
     /// the game renders from the same walls. An end whose edges lack finishes falls back
-    /// to the distance-model triangles and their atlas.
+    /// to the distance-model triangles and their atlas. Also returns the edges built.
     pub(in crate::lot_data) fn gable_walls(
         &self,
         world: &mut LotSpec,
         edges: &[UpperEdge],
         finishes: &BTreeMap<u32, [u32; 2]>,
-    ) -> Result<Gables> {
-        if edges.is_empty() {
-            return Ok(Gables::default());
+    ) -> Result<(Gables, BTreeSet<u32>)> {
+        let gable = |roof: &RoofSpec| matches!(roof.shape, RoofShape::GableSurface { .. });
+        if edges.is_empty() || !world.roofs.iter().any(gable) {
+            return Ok(Default::default());
         }
         let atlas = Tgi {
             type_id: types::DDS,
@@ -472,6 +470,7 @@ impl RoofResources {
                             height,
                             front_outside: perp[axis] * outward > 0.,
                             free: edge.points.map(|point| span.contains(&point[span_axis])),
+                            openings: Vec::new(),
                         });
                     }
                     continue;
@@ -493,7 +492,9 @@ impl RoofResources {
                 }
             }
         }
-        let skipped = used.iter().filter(|used| !**used).count();
+        let built = std::iter::zip(edges, used)
+            .filter_map(|(edge, used)| used.then_some(edge.id))
+            .collect();
         let atlas = if walls.is_empty() {
             None
         } else {
@@ -505,12 +506,13 @@ impl RoofResources {
             });
             Some((atlas, data))
         };
-        Ok(Gables {
+        let gables = Gables {
             walls,
             near,
-            skipped,
+            skipped: BTreeMap::new(),
             atlas,
-        })
+        };
+        Ok((gables, built))
     }
 
     fn surface(
@@ -518,6 +520,7 @@ impl RoofResources {
         world: &LotSpec,
         vfs: &Vfs,
         piece: &lot::RoofPiece,
+        level: Option<u32>,
         style: objd::RoofStyle,
     ) -> Result<(RoofSpec, Tgi)> {
         ensure!(
@@ -525,12 +528,9 @@ impl RoofResources {
             "unsupported roof shape {}",
             style.kind
         );
-        let level = u32::try_from(piece.floors[0])?;
-        ensure!(
-            piece.floors[0] == piece.floors[1]
-                && world.levels.iter().any(|floor| floor.id == level),
-            "roof needs a matching floor plane"
-        );
+        let level = level
+            .filter(|level| world.levels.iter().any(|floor| floor.id == *level))
+            .context("roof needs a matching floor plane")?;
         let a = grid_point(piece.start, world.size).context("unsupported roof start point")?;
         let b = grid_point(piece.end, world.size).context("unsupported roof end point")?;
         let span = [a[0].abs_diff(b[0]), a[1].abs_diff(b[1])];
@@ -601,10 +601,37 @@ impl RoofResources {
         finishes: &BTreeMap<u32, [u32; 2]>,
         details: &RoofDetails,
     ) -> Result<Gables> {
-        if self.edited {
-            return Ok(edited::gables(world, edges, finishes, details));
-        }
-        self.gable_walls(world, edges, finishes)
+        let (mut gables, built) = if self.edited {
+            Default::default()
+        } else {
+            self.gable_walls(world, edges, finishes)?
+        };
+        let roofs: Vec<_> = std::iter::zip(&self.roof.pieces, &self.elevations)
+            .filter_map(|(piece, elevation)| Some((elevation.as_ref()?.0, piece.id)))
+            .filter_map(|(level, id)| Some((id, level, details.pieces.get(&id)?)))
+            .collect();
+        let profiles = details.profiles.as_ref();
+        edited::gables(
+            world,
+            edges,
+            &built,
+            finishes,
+            (&roofs, profiles),
+            &mut gables,
+        );
+        Ok(gables)
+    }
+
+    /// The vertical triangles of the original's distance model of the lot.
+    #[cfg(test)]
+    pub(in crate::lot_data) fn distance_walls(&self) -> Result<Vec<[Vec3; 3]>> {
+        let sources = DistanceSources::open(&self.world, self.base_world.as_deref())?;
+        let mesh = lot_context::read_opaque_distance(&sources, self.instance)?.mesh;
+        let faces = mesh.indices.as_chunks::<3>().0.iter();
+        Ok(faces
+            .map(|face| face.map(|index| Vec3::from_array(mesh.positions[index as usize])))
+            .filter(|[a, b, c]| (b - a).cross(c - a).normalize_or_zero().y.abs() < 0.001)
+            .collect())
     }
 
     fn style(&self, vfs: &Vfs, piece: &lot::RoofPiece) -> Result<objd::RoofStyle> {

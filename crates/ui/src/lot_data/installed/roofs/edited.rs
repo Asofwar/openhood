@@ -1,9 +1,10 @@
 //! Catalog surfaces for an edited lot. There is no baked distance mesh
 //! for new slopes, and an old atlas cannot represent a new roof pattern.
+//! The gable walls below stand under the roofs of any lot.
 
 use super::{
-    ensure, AssetKey, BTreeMap, Context, GableWall, Gables, LotSpec, MaterialSpec, Piece, Profiles,
-    Result, RoofDetails, RoofSurface, RoofWallFace, Tgi, UpperEdge, Vec2, Vec3,
+    ensure, AssetKey, BTreeMap, BTreeSet, Context, GableWall, Gables, LotSpec, MaterialSpec, Piece,
+    Profiles, Result, RoofDetails, RoofSurface, RoofWallFace, Tgi, UpperEdge, Vec2, Vec3,
 };
 
 type Point = [f32; 3];
@@ -196,23 +197,23 @@ fn underside([x, y, z]: Point) -> Point {
 }
 
 /// Keep the wall's own finish on each side. The graph identifies an
-/// actual wall; a projected eave alone never creates one.
+/// actual wall; a projected eave alone never creates one. Edges in `built`
+/// already have their wall.
 pub(super) fn gables(
     lot: &LotSpec,
     edges: &[UpperEdge],
+    built: &BTreeSet<u32>,
     finishes: &BTreeMap<u32, [u32; 2]>,
-    details: &RoofDetails,
-) -> Gables {
-    let mut gables = Gables::default();
+    (roofs, profiles): (&[(u32, u32, &Piece)], Option<&Profiles>),
+    gables: &mut Gables,
+) {
     let size = lot.size.map(|v| v as f32);
-    let profiles = details.profiles.as_ref();
-    for edge in edges {
+    for edge in edges.iter().filter(|edge| !built.contains(&edge.id)) {
         let [a, b] = edge.points.map(|p| Vec2::new(p[0] as f32, p[1] as f32));
         let centre = (a + b) * 0.5;
         let normal = (b - a).perp().normalize_or_zero();
-        let candidate = |surface: &RoofSurface| {
-            let piece = details.pieces.get(&surface.id)?;
-            if surface.level != edge.level
+        let candidate = |&(id, level, piece): &(u32, u32, &Piece)| {
+            if level != edge.level
                 || !matches!(piece.shape.kind, 1..=3 | 6 | 10..=12 | 14 | 18..=20 | 23..=25)
             {
                 return None;
@@ -230,19 +231,21 @@ pub(super) fn gables(
                 Some((y - DEPTH).max(piece.base) + 0.05)
             };
             let span = [top(a)?, top(b)?];
-            Some((surface.id, piece.base, span, back))
+            Some((id, piece.base, span, back))
         };
-        let best = details
-            .surfaces
+        let best = roofs
             .iter()
             .filter_map(candidate)
             .max_by(|a, b| (a.2[0] + a.2[1]).total_cmp(&(b.2[0] + b.2[1])));
-        let Some((roof_id, base, top, front_outside)) =
-            best.filter(|_| finishes.contains_key(&edge.id))
-        else {
-            gables.skipped += 1;
+        let mut skip = |reason| *gables.skipped.entry(reason).or_insert(0) += 1;
+        let Some((roof_id, base, top, front_outside)) = best else {
+            skip("no roof ends at them");
             continue;
         };
+        if !finishes.contains_key(&edge.id) {
+            skip("no finish");
+            continue;
+        }
         let Some(below) = lot
             .levels
             .iter()
@@ -250,7 +253,7 @@ pub(super) fn gables(
             .filter(|&h| h < base)
             .max_by(f32::total_cmp)
         else {
-            gables.skipped += 1;
+            skip("no storey below");
             continue;
         };
         let free = edge.points.map(|point| {
@@ -276,9 +279,9 @@ pub(super) fn gables(
             height: base - below,
             front_outside,
             free,
+            openings: Vec::new(),
         });
     }
-    gables
 }
 
 #[cfg(test)]
@@ -351,8 +354,11 @@ mod tests {
             },
         ];
         let finishes = BTreeMap::from([(8, [3, 4]), (9, [3, 4]), (10, [3, 4])]);
-        let walls = gables(&lot, &edges, &finishes, &details);
-        assert_eq!(walls.skipped, 1);
+        let mut walls = Gables::default();
+        let none = BTreeSet::new();
+        let roofs = [(5, 2, &details.pieces[&5])];
+        gables(&lot, &edges, &none, &finishes, (&roofs, None), &mut walls);
+        assert_eq!(walls.skipped, BTreeMap::from([("no roof ends at them", 1)]));
         assert_eq!(walls.near.len(), 2);
         assert_eq!(walls.near[0].free, [true, false]);
         assert_eq!(walls.near[1].free, [false, true]);
@@ -360,6 +366,19 @@ mod tests {
         assert!(walls.near[0].front_outside);
         assert_eq!(walls.near[0].top[1], walls.near[1].top[0]);
         assert!((walls.near[0].top[0] - 3.17).abs() < 1e-5);
+
+        // Edges that already have their wall are left out.
+        let mut authored = Gables::default();
+        let built = BTreeSet::from([8]);
+        gables(
+            &lot,
+            &edges,
+            &built,
+            &finishes,
+            (&roofs, None),
+            &mut authored,
+        );
+        assert_eq!(authored.near, walls.near[1..]);
         Ok(())
     }
 

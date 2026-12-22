@@ -121,6 +121,7 @@ impl OpenLot {
             let vfs = self.assets.vfs();
             let cuts = build.saved.apply(
                 &mut lot,
+                &mut build.roof_details.near,
                 vfs,
                 self.lot_lighting_lowest_level,
                 &next.openings,

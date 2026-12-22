@@ -109,22 +109,28 @@ fn update_tile(
     }
 }
 
-fn update_wall(lot: &LotSpec, walls: &mut Walls, row: SurfaceMaterial, material: u32) {
+fn update_wall(
+    (lot, gables): (&LotSpec, &[structures::GableWall]),
+    walls: &mut Walls,
+    row: SurfaceMaterial,
+    material: u32,
+) {
     let id = if row.kind == 7 {
         row.edge | installed::PLATFORM_WALL_ID
     } else {
         row.edge
     };
-    let Some(wall) = lot.walls.iter().find(|w| w.id == id) else {
+    let wall = lot.walls.iter().find(|w| w.id == id);
+    let gable = || gables.iter().any(|gable| gable.id == id).then_some(0);
+    let Some(plain) = wall.map(|wall| wall.material).or_else(gable) else {
         return;
     };
     if row.kind == 3 {
-        walls.entry(id).or_insert([wall.material; 2])[row.side as usize] =
-            if row.diffuse.type_id == 0 {
-                wall.material
-            } else {
-                material
-            };
+        walls.entry(id).or_insert([plain; 2])[row.side as usize] = if row.diffuse.type_id == 0 {
+            plain
+        } else {
+            material
+        };
     } else {
         walls.insert(id, [material; 2]);
     }
@@ -143,7 +149,7 @@ impl OpenLot {
         };
         // A new opening mask replaces the structure mesh, so replay active
         // surface changes before the roof updater reads the new geometry.
-        let Some(base) = self.build.as_ref().filter(|build| !build.cleared) else {
+        let Some(base) = self.build.as_mut().filter(|build| !build.cleared) else {
             return Ok(());
         };
         let rebuilt = base.revision != building.built;
@@ -201,6 +207,7 @@ impl OpenLot {
             .context("lot has no construction snapshot")?;
         let cuts = base.saved.apply(
             &mut lot,
+            &mut base.roof_details.near,
             self.assets.vfs(),
             self.lot_lighting_lowest_level,
             &base.overrides,
@@ -231,7 +238,9 @@ impl OpenLot {
             };
             match row.kind {
                 2 | 8 => update_tile(&mut lot, &mut floors, row, material, ground),
-                3 | 4 | 7 => update_wall(&lot, &mut walls, row, material),
+                3 | 4 | 7 => {
+                    update_wall((&lot, &base.roof_details.near), &mut walls, row, material)
+                }
                 _ => (),
             }
         }
