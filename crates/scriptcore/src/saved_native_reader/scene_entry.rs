@@ -230,6 +230,33 @@ pub(crate) fn suppressed_models(owners: &[u64]) -> Option<Vec<u64>> {
     )
 }
 
+/// The half-transparent models. One that never fades is drawn solid until it
+/// becomes transparent, but still passes its opacity on.
+pub(crate) fn faded_models(
+    owners: &[u64],
+) -> Option<Vec<crate::model_frame::materials::FadedModelV1>> {
+    let readers = READERS.lock().ok()?;
+    let Some(reader) = &readers.active else {
+        return Some(Vec::new());
+    };
+    Some(
+        owners
+            .iter()
+            .filter(|&&guid| {
+                !reader
+                    .world
+                    .model_draw_state(guid)
+                    .is_some_and(|m| m.never_fade)
+            })
+            .map(|&guid| crate::model_frame::materials::FadedModelV1 {
+                guid,
+                opacity: opacity(reader, guid),
+            })
+            .filter(|model| (TRANSPARENT..1.).contains(&model.opacity))
+            .collect(),
+    )
+}
+
 pub(crate) fn particle_jet(guid: u64) -> crate::model_frame::ParticleJetFrameV1 {
     let seconds = crate::game_time::shader_seconds();
     let rate = READERS.lock().ok().and_then(|readers| {

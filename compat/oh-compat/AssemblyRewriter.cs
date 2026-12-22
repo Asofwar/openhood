@@ -448,12 +448,13 @@ namespace OpenHood.Compat
             var type = module.GetType(writer ? "ScriptCore.PersistedClass" : "Sims3.SimIFace.RenameAttribute");
             if (type == null)
                 return false;
-            bool changed = false;
+            bool changed = false, present = false;
             foreach (var method in type.Methods.Where(m => m.HasBody
                 && m.Name == (writer ? "InitFieldList" : "FindFieldByOldName")))
                 foreach (var instruction in method.Body.Instructions)
                 {
                     var target = instruction.Operand as MethodReference;
+                    present |= target != null && target.Name == "ListSavedFields";
                     if (instruction.OpCode != OpCodes.Callvirt || target == null || target.Name != "GetFields"
                         || target.DeclaringType.FullName != "System.Type" || target.Parameters.Count != 1)
                         continue;
@@ -461,6 +462,9 @@ namespace OpenHood.Compat
                     instruction.Operand = module.ImportReference(typeof(AssemblyRewriter).GetMethod("ListSavedFields"));
                     changed = true;
                 }
+            if (!changed && !present)
+                throw new InvalidOperationException("Saves would lose fields: " + type.FullName
+                    + " of this " + module.Assembly.Name.Name + " has no known GetFields call.");
             return changed;
         }
 
@@ -478,9 +482,7 @@ namespace OpenHood.Compat
 
         private static bool RedirectInheritedSavedFieldLookup(ModuleDefinition module)
         {
-            if (module.Assembly.Name.Name != "ScriptCore"
-                || (module.Mvid != new Guid("3af857ee-565f-4f38-9ede-12b34a086c39")
-                    && module.Mvid != new Guid("68bdb599-81c9-42aa-a5f2-20f2cf7ae4d2")))
+            if (module.Assembly.Name.Name != "ScriptCore")
                 return false;
             var persist = module.GetType("ScriptCore.Persist");
             if (persist == null)
@@ -491,7 +493,8 @@ namespace OpenHood.Compat
                 && method.Parameters[0].ParameterType.FullName == "System.Type"
                 && method.Parameters[1].ParameterType.MetadataType == MetadataType.String);
             if (lookup == null)
-                return false;
+                throw new InvalidOperationException("Saved fields would not be read: ScriptCore.Persist"
+                    + " of this ScriptCore has no known LookupField.");
 
             var returns = lookup.Body.Instructions.Where(instruction => instruction.OpCode == OpCodes.Ret).ToArray();
             var fallback = module.ImportReference(typeof(AssemblyRewriter).GetMethod("CompleteInheritedSavedFieldLookup"));
@@ -513,28 +516,24 @@ namespace OpenHood.Compat
             return returns.Length != 0;
         }
 
-        /// <summary>Recovers a unique private base field after the original saved field lookup fails.</summary>
+        /// <summary>
+        /// Finds the saved field nearest to the type, private base fields included, as the
+        /// original GetField does. Keeps the result of the game's own search otherwise.
+        /// </summary>
         public static System.Reflection.FieldInfo CompleteInheritedSavedFieldLookup(
             System.Reflection.FieldInfo field, Type owner, string name)
         {
-            if (field != null || owner == null || String.IsNullOrEmpty(name))
+            if (String.IsNullOrEmpty(name))
                 return field;
-            const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance
-                | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic
-                | System.Reflection.BindingFlags.DeclaredOnly;
-            System.Reflection.FieldInfo inherited = null;
-            for (var type = owner.BaseType; type != null; type = type.BaseType)
+            for (var type = owner; type != null; type = type.BaseType)
             {
-                var matches = type.GetMember(name, System.Reflection.MemberTypes.Field, flags);
-                if (matches.Length == 0)
-                    continue;
-                if (matches.Length != 1 || inherited != null)
-                    return null;
-                inherited = (System.Reflection.FieldInfo)matches[0];
-                if (!inherited.IsPrivate)
-                    return null;
+                var matches = type.GetMember(name, System.Reflection.MemberTypes.Field,
+                    System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public
+                    | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.DeclaredOnly);
+                if (matches.Length != 0)
+                    return (System.Reflection.FieldInfo)matches[0];
             }
-            return inherited;
+            return field;
         }
 
         /// <summary>Selects the installed reader's per-field path for a persisted field table.</summary>

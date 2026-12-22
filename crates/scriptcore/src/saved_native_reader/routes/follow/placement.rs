@@ -1,8 +1,9 @@
 //! Apply a route pose and refresh the mounted world's spatial queries.
 
 use super::{Reader, Unsupported};
-use crate::saved_native_reader::{camera, manager_for_position, SavedPlacedLocation};
-use oh_world::native_objects::NativeLocation;
+use crate::saved_native_reader::{
+    camera, manager_for_position, motion::clear_lot_place, SavedPlacedLocation,
+};
 use std::io::Write;
 
 /// A lost camera target must be reported after releasing the reader lock.
@@ -41,7 +42,7 @@ pub(super) fn apply(
         .world
         .set_route_pose(guid, position, rotation, |object, _| {
             // A passenger's reported lot, room and level follow the root object.
-            let (group, lot, point, level, room) = match placement {
+            let (group, lot, place, room) = match placement {
                 Some(entry) => entry,
                 None => {
                     reason = "manager";
@@ -63,11 +64,10 @@ pub(super) fn apply(
                         Some(location) => (
                             group,
                             location.lot,
-                            location.point,
-                            location.level,
+                            Some((location.point, location.level)),
                             location.room,
                         ),
-                        None => (group, 0, [position[0], position[2]], 0, Some(-1)),
+                        None => (group, 0, None, Some(-1)),
                     };
                     let manager_lot = if group == global { 0 } else { group };
                     if tracing && manager_lot != entry.1 {
@@ -81,20 +81,23 @@ pub(super) fn apply(
                 }
             };
             reason = "location";
-            let mut flags = object.location?.flags;
+            let mut location = object.location?;
             reason = "pose";
-            if lot == 0 {
-                flags &= !0x80;
+            if let Some((point, level)) = place {
+                [location.x, location.z] = point;
+                location.level = level;
+            } else if reader
+                .locations
+                .get(&object.guid)
+                .map_or(true, |placed| placed.lot != 0)
+            {
+                clear_lot_place(&mut location);
             }
+            let level = location.level;
             updates.push((object.guid, group, SavedPlacedLocation { lot, level, room }));
             Some((
                 if follows { object.group } else { group },
-                NativeLocation {
-                    flags,
-                    x: point[0],
-                    z: point[1],
-                    level,
-                },
+                location,
             ))
         })
         .ok_or(Unsupported)
@@ -222,9 +225,21 @@ mod tests {
             .get(reader.world.handle_for_guid(1).unwrap())
             .unwrap();
         assert_eq!(object.group, LOT);
-        assert_eq!(object.location.map(|l| l.flags), Some(0));
-        assert_eq!(reader.locations[&1].lot, 0);
-        assert_eq!(reader.locations[&1].room, Some(-1));
+        // Off every lot the Location is empty, in the world and in a save.
+        let empty = NativeLocation {
+            flags: 0,
+            x: 0.,
+            z: 0.,
+            level: i32::MAX,
+        };
+        assert_eq!(object.location, Some(empty));
+        let placed = &reader.locations[&1];
+        assert_eq!((placed.lot, placed.level), (0, i32::MAX));
+        assert_eq!(placed.room, Some(-1));
+        // The next step on the street changes nothing in it.
+        assert!(super::apply(reader, 1, [21., 0., 20.], [0., 0., 0., 1.]).is_ok());
+        let handle = reader.world.handle_for_guid(1).unwrap();
+        assert_eq!(reader.world.get(handle).unwrap().location, Some(empty));
         assert_eq!(reader.manager_adds, adds);
         drop(readers);
         assert!(mounted.unsupported_calls()?.is_empty());
@@ -375,7 +390,7 @@ mod tests {
             reader.locations[&1],
             SavedPlacedLocation {
                 lot: 0,
-                level: 0,
+                level: i32::MAX,
                 room: Some(-1),
             }
         );

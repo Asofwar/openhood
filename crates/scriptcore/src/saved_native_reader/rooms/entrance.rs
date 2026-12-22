@@ -86,7 +86,7 @@ pub(crate) fn set_point(lot: u64, enabled: bool, point: [f32; 3]) {
             state.refresh_boundary = true;
             reader.portal_edits.set_entrance(lot, state);
             if let Some(rebuilt) = portals(reader, package, lot, |map| {
-                Ok(Some(map.lot.connectivity.clone()))
+                Ok(Some((*map.lot.connectivity).clone()))
             })? {
                 reader.portal_edits.cache_entrance(lot, rebuilt);
             }
@@ -144,18 +144,20 @@ mod tests {
         assert!(state.select(1, 100));
         let mut lot = LotPortals::default();
         for owner in [101, 100] {
-            lot.connectivity.portal_list.push(Arc::new(PortalObject {
-                owner,
-                ..Default::default()
-            }));
+            lot.connectivity_mut()
+                .portal_list
+                .push(Arc::new(PortalObject {
+                    owner,
+                    ..Default::default()
+                }));
         }
-        state.apply(&mut lot.connectivity);
+        state.apply(lot.connectivity_mut());
         assert_eq!(lot.front_door(0), 100);
-        lot.connectivity.portal_list.reverse();
-        state.apply(&mut lot.connectivity);
+        lot.connectivity_mut().portal_list.reverse();
+        state.apply(lot.connectivity_mut());
         assert_eq!(lot.front_door(1), 100);
         assert!(state.select(1, 0));
-        state.apply(&mut lot.connectivity);
+        state.apply(lot.connectivity_mut());
         assert_eq!(lot.front_door(0), 101);
         edits.set_entrance(8, state);
         assert_eq!(edits.entrance(8).point, [4., 0., 7.]);

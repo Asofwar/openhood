@@ -11,7 +11,7 @@ fn exterior(class: i8) -> LotPortals {
     let surface = fixture.shape(3, 1, class, 1.0, 0);
     fixture.leaf(8, &[(surface, u64::MAX)]);
     let mut lot = fixture.lot();
-    let path = &mut lot.connectivity;
+    let path = lot.connectivity_mut();
     path.lot_id = 0x77;
     path.tunnels_built = true;
     path.resize_areas(5);
@@ -84,7 +84,7 @@ fn a_closed_nearest_member_can_leave_an_open_exit_unreachable() {
     let obstacle = f.shape(6, 21, 10, 1.0, 0);
     f.leaf(0, &[(floor, u64::MAX), (obstacle, 1 << 10)]);
     let mut lot = f.lot();
-    let path = &mut lot.connectivity;
+    let path = lot.connectivity_mut();
     path.lot_id = 0x77;
     path.shared_area = 3;
     path.tunnels_built = true;
@@ -205,7 +205,7 @@ fn plan_through_a_door(answer: Option<u32>) -> bool {
         // to edge is no bar: the search passes from a root edge to the opposite one.
         f.leaf(0, &[(floor, u64::MAX), (wall, 0x07_0507)]);
         let mut lot = f.lot();
-        let path = &mut lot.connectivity;
+        let path = lot.connectivity_mut();
         path.lot_id = 0x77;
         path.shared_area = 4;
         path.tunnels_built = true;
@@ -246,7 +246,7 @@ fn plan_through_a_door(answer: Option<u32>) -> bool {
             flags: 0,
             mode: 0,
         };
-        let mut path = map.lot.connectivity.clone();
+        let mut path = (*map.lot.connectivity).clone();
         let plan = walk(&map, &mut path, &call, job::PlanOutput::Plan).unwrap();
         let planned = plan.answer.status == 0;
         assert!(plan.used_portals);
@@ -292,7 +292,7 @@ fn a_search_without_a_plan_passes_a_locked_door_but_walks_through_none() {
     // A price of 1e6 closes the door for every search.
     for (cost, reached) in [(1.0, vec![0]), (1e6, vec![])] {
         let mut lot = exterior(1);
-        let path = &mut lot.connectivity;
+        let path = lot.connectivity_mut();
         path.shared_area = outside;
         path.areas.clear();
         let ends = [path.local(at(1.5)); 2];
@@ -320,9 +320,9 @@ fn rechecks_stale_components_without_changing_the_saved_table() {
     let mut world =
         SavedSearchWorld::new(&objs, &package, [0x77], None, &|_, _| Some(0.0)).unwrap();
     let mut lot = exterior(1);
-    lot.connectivity.areas[4].connected = false;
-    lot.connectivity.areas[4].components.clear();
-    lot.connectivity.main_entrance = 1;
+    lot.connectivity_mut().areas[4].connected = false;
+    lot.connectivity_mut().areas[4].components.clear();
+    lot.connectivity_mut().main_entrance = 1;
     world.portals = Arc::from([(0x77, lot)]);
     let map = world.lot_portals(0x77, None).unwrap();
     assert_eq!(map.node_portals(4), Ok(vec![0]));
@@ -359,7 +359,7 @@ fn a_saved_floor_can_produce_a_complete_local_path() {
         SavedSearchWorld::new(&objs, &package, [0x77], None, &|_, _| Some(0.0)).unwrap();
     world.portals = Arc::from([(0x77, exterior(1))]);
     let map = world.lot_portals(0x77, Some(0x100)).unwrap();
-    let mut lot = map.lot.connectivity.clone();
+    let mut lot = (*map.lot.connectivity).clone();
     let starts = [job::StartRecord {
         x: 0.5,
         z: 0.5,
@@ -408,13 +408,13 @@ fn rebuilding_an_empty_outer_area_drops_the_saved_entrance() {
     let grids = &mut Arc::make_mut(&mut world.candidate.lots)[0];
     grids.rooms[2] = grids.rooms[0].clone();
     let mut lot = exterior(1);
-    lot.connectivity.portal_list.clear();
-    lot.connectivity.tunnels_built = false;
-    lot.connectivity.areas[4].connected = false;
-    lot.connectivity.main_entrance = 1;
+    lot.connectivity_mut().portal_list.clear();
+    lot.connectivity_mut().tunnels_built = false;
+    lot.connectivity_mut().areas[4].connected = false;
+    lot.connectivity_mut().main_entrance = 1;
     world.portals = Arc::from([(0x77, lot)]);
     let map = world.lot_portals(0x77, None).unwrap();
-    let mut next = map.lot.connectivity.clone();
+    let mut next = (*map.lot.connectivity).clone();
     assert_eq!(map.rebuild(&mut next), Ok(true));
     assert_eq!((next.main_entrance, next.edge_count), (-1, 0));
     assert_eq!(next.areas.len(), 17);
@@ -432,9 +432,9 @@ fn moved_tunnel_affects_the_start_and_the_approach_after_subdivision() {
     let saved = f.shape(3, 19, 8, 1.0, 0xa00);
     f.leaf(0x00ff_fff8, &[(floor, u64::MAX), (saved, u64::MAX)]);
     let mut lot = f.lot();
-    lot.connectivity.lot_id = 0x77;
-    lot.connectivity.removed_footprints.push(102);
-    lot.connectivity.footprints.push(TunnelFootprint {
+    lot.connectivity_mut().lot_id = 0x77;
+    lot.connectivity_mut().removed_footprints.push(102);
+    lot.connectivity_mut().footprints.push(TunnelFootprint {
         id: 102,
         lot_id: 73,
         kind: TUNNEL,
@@ -466,8 +466,8 @@ fn exit_search_uses_the_lot_under_the_point_for_its_room() {
     let grids = &mut Arc::make_mut(&mut world.candidate.lots)[0];
     grids.rooms[2] = grids.rooms[0].clone();
     let mut lot = exterior(1);
-    lot.connectivity.lot_id = 0x88;
-    lot.connectivity.areas[4].components.push(1);
+    lot.connectivity_mut().lot_id = 0x88;
+    lot.connectivity_mut().areas[4].components.push(1);
     world.portals = Arc::from([(0x88, lot)]);
     let map = world.lot_portals(0x88, None).unwrap();
     let point = PlanPoint {
