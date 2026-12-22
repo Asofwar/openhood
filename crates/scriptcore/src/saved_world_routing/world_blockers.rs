@@ -390,6 +390,17 @@ mod tests {
             Some(added)
         }
 
+        /// Puts the areas of a shape in its second group, as toys have them.
+        pub(crate) fn use_second_group(&mut self, lot: u64, index: u32) -> Option<()> {
+            use oh_formats::lot_routing::ShapeGroup;
+            let spaces = self.shape_spaces.get_mut(&lot)?;
+            let mut shapes = spaces.geometry.shapes_mut().iter_mut();
+            let shape = shapes.find(|shape| shape.index == index)?;
+            let areas = std::mem::take(&mut shape.groups.first_mut()?.contours);
+            shape.groups = [vec![], areas, vec![]].map(ShapeGroup::new).into();
+            Some(())
+        }
+
         /// Another lot of the same kind with an owner of its own.
         pub(crate) fn add_fixture_lot(&mut self, ids: (u32, u32), origin: [f32; 2]) -> Result<()> {
             use crate::route_search::planner::world_blockers::tests::placement_data_at;

@@ -274,10 +274,15 @@ fn a_footprint_over_two_floors_is_rebuilt_floor_by_floor() -> anyhow::Result<()>
     assert_eq!(outline(upper).context("upper outline")?.len(), 2);
     footprints::enable(17, 2, false);
     assert_outline(&outline(upper).context("upper outline")?, &shifted(3.));
-    // A floor whose shape its areas do not make refuses the whole object.
+    // Areas that do not make one of the saved shapes make new ones.
     load_areas(&[(0x6, 0), (0x2, 0), (0x6, 1)])?;
     footprints::enable(17, 1, false);
-    assert!(is_stale());
+    assert!(!is_stale());
+    let shapes = built_shapes().context("no shapes")?;
+    let [(1, [first, _], 1)] = &shapes[..] else {
+        panic!("{shapes:?}");
+    };
+    assert_outline(first, &shifted(3.));
     Ok(())
 }
 
@@ -391,9 +396,9 @@ fn a_refusal_after_changed_flags_has_a_trace_line() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Shapes for several floors stay behind on the way to another lot.
+/// The flags of an object with several shapes can go back on another lot.
 #[test]
-fn a_board_refused_on_another_lot_has_a_trace_line() -> anyhow::Result<()> {
+fn a_dive_on_another_lot_ends_with_the_shapes_there() -> anyhow::Result<()> {
     let _fixture = TEST_WORLD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -415,10 +420,15 @@ fn a_board_refused_on_another_lot_has_a_trace_line() -> anyhow::Result<()> {
     assert!(!is_stale());
     carry_refusals();
     footprints::enable(17, 3, false);
-    assert!(is_stale());
-    assert_eq!(carry_refusals(), [(17, "several_shapes".to_owned())]);
-    motion::recarry(17);
+    assert!(!is_stale());
     assert_eq!(carry_refusals(), []);
+    let shapes = built_shapes().context("no shapes")?;
+    let [(0, [ground, none], 1), (1, [upper, closed], 1)] = &shapes[..] else {
+        panic!("{shapes:?}");
+    };
+    assert!(none.is_empty() && closed.is_empty());
+    assert_outline(ground, &shifted(0.25));
+    assert_outline(upper, &shifted(1.75));
     Ok(())
 }
 
@@ -2364,6 +2374,197 @@ fn standing() -> Option<(u64, Vec<Vec<[f32; 2]>>)> {
         routing.settled().get(&17).map_or(5, |settled| settled.lot)
     };
     Some((lot, shape_outline()))
+}
+
+/// Moves the owner along X and gives the lot and the shapes that it then
+/// has, if they are known.
+fn shapes_at(x: f32) -> Option<(u64, Vec<BuiltShape>)> {
+    set_position_of(17, [x, 0., 40.5]);
+    let lot = {
+        let readers = READERS.lock().unwrap();
+        let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+        let settled = routing.settled().get(&17)?;
+        (!routing.stale_shapes().contains(&17)).then_some(settled.lot)?
+    };
+    Some((lot, built_shapes()?))
+}
+
+fn change_routing(change: impl FnOnce(&mut crate::saved_world_routing::SavedWorldRouting)) {
+    let mut readers = READERS.lock().unwrap();
+    change(readers.active.as_mut().unwrap().routing.as_mut().unwrap());
+}
+
+/// The owner on lot 5 and a second lot, 99, 30 m further along X.
+fn mount_owner_between_lots() -> anyhow::Result<SavedNativeReader> {
+    let mounted = mount_shape_owner()?;
+    READERS
+        .lock()
+        .unwrap()
+        .active
+        .as_mut()
+        .unwrap()
+        .lot_ids
+        .insert(99);
+    change_routing(|routing| routing.add_fixture_lot((99, 18), [60., 40.]).unwrap());
+    Ok(mounted)
+}
+
+/// A toy keeps its areas in the second group of its shape. They move along
+/// like those of the first, on the same lot and to another one.
+#[test]
+fn the_second_group_of_a_shape_moves_with_its_object() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _resources = mount_stage_and_lots(&[(5, 30.), (99, 60.)])?;
+    let mounted = mount_owner_between_lots()?;
+    load_areas(&[(0xe, 0)])?;
+    change_routing(|routing| routing.use_second_group(5, 1).unwrap());
+    for (x, lot, dx) in [(30.5, 5, 0.5), (60.25, 99, 0.25), (30.25, 5, 0.25)] {
+        let (on, shapes) = shapes_at(x).with_context(|| format!("refused at {x}"))?;
+        let [(0, [first, second], 0)] = &shapes[..] else {
+            panic!("{shapes:?} at {x}");
+        };
+        assert_eq!((on, first.len()), (lot, 0), "{x}");
+        assert_outline(second, &shifted(dx));
+    }
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+/// A save can hold the shape of an open landing place. Closed and opened
+/// again after a move on the lot, the place is at the object.
+#[test]
+fn a_saved_second_group_does_not_return_to_its_old_place() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _resources = mount_stage_and_lots(&[(5, 30.)])?;
+    let mounted = mount_shape_owner()?;
+    load_areas(&[(0xe, 0)])?;
+    change_routing(|routing| routing.use_second_group(5, 1).unwrap());
+    shapes_at(30.5).context("refused")?;
+    footprints::enable(17, 1, false);
+    assert_eq!(built_shapes(), Some(Vec::new()));
+    footprints::enable(17, 1, true);
+    assert!(!is_stale());
+    let shapes = built_shapes().context("no shapes")?;
+    let [(0, [first, second], 0)] = &shapes[..] else {
+        panic!("{shapes:?}");
+    };
+    assert!(first.is_empty());
+    assert_outline(second, &shifted(0.5));
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+/// A diving board that was moved on its lot, and one that is hidden while a
+/// Sim dives.
+#[test]
+fn a_moved_or_hidden_board_keeps_its_shapes_during_a_dive() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _resources = mount_stage_and_lots(&[(5, 30.)])?;
+    let mounted = mount_shape_owner()?;
+    change_routing(|routing| {
+        routing.add_floor_shape(5, 1, 1, &shifted(1.5)).unwrap();
+    });
+    load_areas(&[(0x6, 0), (0x6, 1), (0xa, 1)])?;
+    let stands = |dx: f32, open: bool| {
+        assert!(!is_stale(), "{dx} {open}");
+        let shapes = built_shapes().expect("built shapes");
+        let [(0, [ground, _], 1), (1, [upper, landing], _)] = &shapes[..] else {
+            panic!("{shapes:?}");
+        };
+        assert_outline(ground, &shifted(dx));
+        assert_outline(upper, &shifted(1.5 + dx));
+        assert_eq!(landing.len(), usize::from(open));
+        if open {
+            assert_outline(landing, &shifted(3. + dx));
+        }
+    };
+    // Hidden during the dive, and shown before or after its end.
+    footprints::enable(17, 3, true);
+    set_hidden(true);
+    set_hidden(false);
+    stands(0., true);
+    set_hidden(true);
+    footprints::enable(17, 3, false);
+    set_hidden(false);
+    assert!(!is_stale());
+    assert_eq!(built_shapes(), None);
+    // Moved, then used, then hidden during the dive.
+    shapes_at(30.5).context("refused")?;
+    stands(0.5, false);
+    footprints::enable(17, 3, true);
+    stands(0.5, true);
+    set_hidden(true);
+    footprints::enable(17, 3, false);
+    set_hidden(false);
+    stands(0.5, false);
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+/// Changed flags after a move leave both groups at the object.
+#[test]
+fn a_rebuilt_first_group_stays_with_the_second() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _resources = mount_stage_and_lots(&[(5, 30.)])?;
+    let mounted = mount_shape_owner()?;
+    load_areas(&[(0xe, 0), (0x2, 0)])?;
+    change_routing(|routing| routing.use_second_group(5, 1).unwrap());
+    shapes_at(30.5).context("refused")?;
+    footprints::enable(17, 2, true);
+    let shapes = built_shapes().context("no shapes")?;
+    let [(0, [first, second], 0)] = &shapes[..] else {
+        panic!("{shapes:?}");
+    };
+    // The second area is 1.5 m further along X than the first.
+    assert_outline(first, &shifted(2.));
+    assert_outline(second, &shifted(0.5));
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+/// A balloon has a shape for every floor that it reaches. All of them move
+/// to each floor that the lot has.
+#[test]
+fn the_shapes_for_several_floors_move_together() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _resources = mount_stage_and_lots(&[(5, 30.), (99, 60.)])?;
+    let _mounted = mount_owner_between_lots()?;
+    load_areas(&[(0x6, 0), (0x6, 2)])?;
+    change_routing(|routing| {
+        routing.add_floor(5, 2);
+        routing.add_floor_shape(5, 1, 2, &shifted(1.5)).unwrap();
+    });
+    let stands = |x: f32, lot: u64, dx: f32| {
+        let (on, shapes) = shapes_at(x).expect("usable shapes");
+        let [(0, [ground, _], 1), (2, [upper, _], 1)] = &shapes[..] else {
+            panic!("{shapes:?} at {x}");
+        };
+        assert_eq!(on, lot);
+        assert_outline(ground, &shifted(dx));
+        assert_outline(upper, &shifted(1.5 + dx));
+    };
+    stands(30.5, 5, 0.5);
+    // The other lot has no third floor yet.
+    let (on, shapes) = shapes_at(60.25).context("refused")?;
+    let [(0, [ground, _], 1)] = &shapes[..] else {
+        panic!("{shapes:?}");
+    };
+    assert_eq!(on, 99);
+    assert_outline(ground, &shifted(0.25));
+    change_routing(|routing| routing.add_floor(99, 2));
+    stands(60.5, 99, 0.5);
+    stands(30.25, 5, 0.25);
+    Ok(())
 }
 
 fn vehicle() -> NativeSpatialComponents {
