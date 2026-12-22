@@ -272,24 +272,7 @@ pub fn particle_effect(input: &[u8], name: &str) -> Result<Option<ParticleEffect
     if visual_version != 2 {
         return Err(Error::Unsupported("visual"));
     }
-    let count = reader.count()?;
-    let mut visuals = Vec::new();
-    for _ in 0..count {
-        let start = reader.offset;
-        reader.skip(25)?;
-        reader.list(4)?;
-        reader.skip(16)?;
-        let components = reader.count()?;
-        for _ in 0..components {
-            reader.skip(61)?;
-            reader.list(12)?;
-            reader.skip(46)?;
-        }
-        visuals.push(&input[start..reader.offset]);
-    }
-    while reader.u32()? != u32::MAX {
-        reader.skip(8)?;
-    }
+    let visuals = visual_rows(&mut reader)?;
     let mut found = None;
     loop {
         let index = reader.u32()?;
@@ -336,6 +319,57 @@ pub fn particle_effect(input: &[u8], name: &str) -> Result<Option<ParticleEffect
     }
     .read(index as usize)
     .map(Some)
+}
+
+/// The names of every visual in the library, in the order of its name table.
+pub fn effect_names(input: &[u8]) -> Result<Vec<String>, Error> {
+    let mut reader = Reader::new(input);
+    if reader.u16()? != 2 {
+        return Err(Error::Unsupported("binary"));
+    }
+    loop {
+        let kind = reader.u16()?;
+        if kind == u16::MAX {
+            break;
+        }
+        let version = reader.u16()?;
+        for _ in 0..reader.count()? {
+            skip_effect_row(&mut reader, kind, version)?;
+        }
+    }
+    skip_resources(&mut reader)?;
+    if reader.u16()? != 2 {
+        return Err(Error::Unsupported("visual"));
+    }
+    visual_rows(&mut reader)?;
+    let mut names = Vec::new();
+    while reader.u32()? != u32::MAX {
+        names.push(String::from_utf8_lossy(reader.string()?).into_owned());
+    }
+    Ok(names)
+}
+
+/// Reads the visual rows and the index of their identifiers after them.
+fn visual_rows<'a>(reader: &mut Reader<'a>) -> Result<Vec<&'a [u8]>, Error> {
+    let input = reader.data;
+    let mut visuals = Vec::new();
+    for _ in 0..reader.count()? {
+        let start = reader.offset;
+        reader.skip(25)?;
+        reader.list(4)?;
+        reader.skip(16)?;
+        let components = reader.count()?;
+        for _ in 0..components {
+            reader.skip(61)?;
+            reader.list(12)?;
+            reader.skip(46)?;
+        }
+        visuals.push(&input[start..reader.offset]);
+    }
+    while reader.u32()? != u32::MAX {
+        reader.skip(8)?;
+    }
+    Ok(visuals)
 }
 
 fn skip_effect_row(reader: &mut Reader<'_>, kind: u16, version: u16) -> Result<(), Error> {

@@ -328,7 +328,8 @@ placement, and the owner's pose maps them to the world when they are drawn.
   `birch_leaf` texture (DDS `290777A5194EC6FC`). A sprite whose draw mode
   uses a material draws the material's diffuse map. A model particle always
   keeps its model key, and a model missing from the resources draws nothing.
-- **Not reproduced.** OpenHood rejects rows with world gravity or wind,
+- **Not reproduced.** OpenHood leaves out the rows of a visual (and plays
+  the others) that have world gravity or wind,
   surfaces other than the two building-level colliders and planes, death
   probabilities between 0 and 1, hit effects, floor death effects, loop
   boxes, terrain maps,

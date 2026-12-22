@@ -3,7 +3,9 @@ use std::sync::Arc;
 use anyhow::{ensure, Context, Result};
 use oh_assets::swarm::LoadedParticleEffect;
 use oh_audio::ObjectSounds;
-use oh_formats::swarm::{CommandTarget, ComponentPlacement, ParticleEffect, VisualCommand};
+use oh_formats::swarm::{
+    CommandTarget, ComponentPlacement, ParticleEffect, VisualCommand, VisualNode,
+};
 use oh_world::particles::{ParticleDrawable, ParticlePose, ParticleRandom};
 
 use super::{beam, emitter, meta, model, ribbon, sequence};
@@ -17,9 +19,26 @@ pub(super) trait Host {
     fn begin_check(&mut self, name: &str) -> bool;
     /// Forgets a check that failed so the error is reported again.
     fn fail_check(&mut self, name: &str);
+    /// What the named visual lacks, once its graph was built.
+    fn gaps(&self, name: &str) -> Option<&Gaps>;
+    /// Remembers what a named visual lacks and reports it once per name.
+    fn note_gaps(&mut self, name: &str, gaps: &Gaps);
     /// Lot at a world point. Zero denotes open world.
     fn lot_at(&self, position: [f32; 3]) -> Result<u64>;
     fn building(&mut self, lot: u64) -> Result<Option<Arc<super::surface::Building>>>;
+}
+
+/// What a visual lacks because the runtime cannot reproduce some of its parts.
+/// The other parts still play.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Gaps {
+    /// The parts left out of this visual, each with the reason.
+    pub(super) parts: Vec<String>,
+    /// Whether something that is drawn is missing, here or in a named visual.
+    pub(super) picture: bool,
+    /// The part whose end the whole visual would wait for. Without it nobody
+    /// knows when the complete visual ends.
+    pub(super) end: Option<String>,
 }
 
 /// Resolves a visual started by name. An empty or unknown name
@@ -36,9 +55,12 @@ pub(super) fn resolve(
         return Ok(None);
     };
     if host.begin_check(name) {
-        if let Err(error) = Graph::new(source.clone(), host) {
-            host.fail_check(name);
-            return Err(error.context(format!("Swarm visual {name}")));
+        match Graph::new(source.clone(), host) {
+            Ok(graph) => host.note_gaps(name, &graph.gaps),
+            Err(error) => {
+                host.fail_check(name);
+                return Err(error.context(format!("Swarm visual {name}")));
+            }
         }
     }
     Ok(Some(source))
@@ -178,6 +200,15 @@ pub(super) struct Graph {
     particle_pose: Option<(ParticlePose, ParticlePose)>,
     /// Colour and alpha multipliers set by a parent metaparticle (parameters 6 and 5).
     tint: [f32; 4],
+    pub(super) gaps: Gaps,
+}
+
+/// The alternatives of one state group while its commands are read.
+enum StateGroup {
+    /// The occurrence that holds them.
+    Held(usize),
+    /// One of them cannot be reproduced, so the group was left out.
+    LeftOut,
 }
 
 /// The symmetric size padding of the draw bounds does not change their centre.
@@ -220,7 +251,9 @@ impl Graph {
             quality: crate::object_audio::player_quality(b"visualeffects")
                 .and_then(|q| u8::try_from(q).ok()),
             tint: [1.; 4],
+            gaps: Gaps::default(),
         };
+        let mut left_out = Vec::new();
         result.append(
             host,
             &effect,
@@ -231,8 +264,83 @@ impl Graph {
             &[],
             &effect.lod_distances,
             result.accepts_parameters(),
+            &mut left_out,
         )?;
+        if result.occurrences.is_empty() && !left_out.is_empty() {
+            return Err(left_out.swap_remove(0).error);
+        }
+        result.note_left_out(&left_out);
         Ok(result)
+    }
+
+    fn note_left_out(&mut self, left_out: &[LeftOut]) {
+        for part in left_out {
+            let reason = format!("{:#}", part.error);
+            self.gaps.picture |= part.drawn;
+            if part.counts && self.root_waits_for(part.scope) {
+                self.gaps.end.get_or_insert_with(|| reason.clone());
+            }
+            self.gaps.parts.push(reason);
+        }
+        for part in left_out.iter().filter(|part| part.counts) {
+            self.keep_for_optional_parts(part.scope);
+        }
+    }
+
+    /// Whether the end of the root waits for the parts of this visual.
+    fn root_waits_for(&self, scope: usize) -> bool {
+        std::iter::successors(Some(scope), |&scope| self.scopes[scope].parent)
+            .all(|scope| self.scopes[scope].counts)
+    }
+
+    /// A visual that lost every part it waits for would cut the optional ones
+    /// in its first frame. They keep it running instead.
+    fn keep_for_optional_parts(&mut self, scope: usize) {
+        let waits = self
+            .occurrences
+            .iter()
+            .any(|o| o.scope == scope && o.counts)
+            || self
+                .scopes
+                .iter()
+                .any(|s| s.parent == Some(scope) && s.counts);
+        if waits {
+            return;
+        }
+        for occurrence in &mut self.occurrences {
+            occurrence.counts |= occurrence.scope == scope;
+        }
+        for nested in &mut self.scopes {
+            nested.counts |= nested.parent == Some(scope);
+        }
+    }
+
+    /// A visual that waits for a named one inherits what that one lacks.
+    fn inherit_gaps(&mut self, host: &dyn Host, names: &[&str], waits: bool) {
+        for name in names {
+            let Some(gaps) = host.gaps(name) else {
+                continue;
+            };
+            self.gaps.picture |= gaps.picture;
+            if let Some(reason) = gaps.end.as_ref().filter(|_| waits) {
+                self.gaps
+                    .end
+                    .get_or_insert_with(|| format!("Swarm visual {name}: {reason}"));
+            }
+        }
+    }
+
+    /// Takes back the occurrence that was added last.
+    fn take_back(&mut self, index: usize) {
+        self.occurrences.truncate(index);
+        for occurrence in &mut self.occurrences {
+            if occurrence.link == Some(index) {
+                occurrence.link = None;
+                if let Child::Particles(source) = &mut occurrence.child {
+                    source.set_linked(false);
+                }
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -247,18 +355,12 @@ impl Graph {
         parents: &[Gate],
         distances: &[f32],
         accepts_parameters: bool,
+        left_out: &mut Vec<LeftOut>,
     ) -> Result<()> {
-        let distances = lod_distances(distances);
-        ensure!(
-            distances.len() != 1
-                && distances.iter().all(|v| v.is_finite())
-                && distances.windows(2).all(|pair| pair[0] < pair[1]),
-            "unsupported visual LOD thresholds"
-        );
-        let distances: Arc<[f32]> = distances.into();
+        let distances: Arc<[f32]> = checked_distances(distances)?.into();
         // The emitter whose deaths the next linked emitter receives.
         let mut chain: Option<usize> = None;
-        let mut state_group: Option<usize> = None;
+        let mut state_group: Option<StateGroup> = None;
         for command in commands {
             let placement = &command.placement;
             let [min, max] = placement.options;
@@ -269,41 +371,51 @@ impl Graph {
             }
             let state = placement.flags & 8 != 0;
             let last = placement.flags & 16 != 0;
-            if let Some(first) = state_group {
-                if state {
-                    let slots = &mut self.occurrences[first].states;
-                    ensure!(
-                        std::mem::discriminant(&slots[0])
-                            == std::mem::discriminant(&command.target),
-                        "mixed command types in a Swarm state group"
-                    );
-                    match command.target {
-                        CommandTarget::Particle(i) => {
-                            emitter::validate(&effect.emitters[i], placement)?
+            // The end of an emitter chain follows from its other members.
+            let linked = matches!(command.target, CommandTarget::Particle(_))
+                && placement.flags & emitter::LINK != 0;
+            let counts = placement.flags & PLACEMENT_OPTIONAL == 0;
+            let mut leave_out = |counts, error| {
+                left_out.push(LeftOut {
+                    scope,
+                    counts,
+                    drawn: !matches!(command.target, CommandTarget::Sound(_)),
+                    error,
+                })
+            };
+            if state {
+                match state_group {
+                    Some(StateGroup::Held(first)) => {
+                        let slots = &mut self.occurrences[first].states;
+                        let added = check_state(effect, slots, command);
+                        if added.is_ok() {
+                            slots.push(command.target);
                         }
-                        CommandTarget::Metaparticle(i) => {
-                            meta::validate(&effect.metaparticles[i], placement)?
+                        state_group = (!last).then_some(StateGroup::Held(first));
+                        if let Err(error) = added {
+                            let counts = self.occurrences[first].counts || linked;
+                            self.take_back(first);
+                            leave_out(counts, error);
+                            chain = None;
+                            state_group = (!last).then_some(StateGroup::LeftOut);
                         }
-                        _ => {}
+                        continue;
                     }
-                    slots.push(command.target);
-                    if last {
-                        state_group = None;
+                    Some(StateGroup::LeftOut) => {
+                        if last {
+                            state_group = None;
+                        }
+                        continue;
                     }
-                    continue;
+                    None => {}
                 }
-                state_group = None;
             }
+            state_group = None;
             let receives = accepts_parameters && placement.flags & 32 == 0;
             if !matches!(command.target, CommandTarget::Particle(_)) {
                 chain = None;
             }
             let mut gates = parents.to_vec();
-            let width = usize::from(placement.lod[1].saturating_sub(placement.lod[0]));
-            ensure!(
-                placement.lod_scales.len() <= 1 || placement.lod_scales.len() > width,
-                "incomplete Swarm LOD scales"
-            );
             gates.push(Gate {
                 parent,
                 distances: distances.clone(),
@@ -311,130 +423,68 @@ impl Graph {
                 scales: placement.lod_scales.clone(),
                 band: None,
             });
-            let frame;
-            let child = match command.target {
-                CommandTarget::Particle(index) => {
-                    frame = compose(parent, local_frame(placement));
-                    let linked = placement.flags & emitter::LINK != 0;
-                    let this = self.occurrences.len();
-                    let child = emitter::Emitter::new(effect.clone(), index, placement, host)
-                        .with_context(|| format!("Swarm particle emitter {index}"))?;
-                    if linked {
-                        if let Some(previous) = chain {
-                            let source = &mut self.occurrences[previous];
-                            source.link = Some(this);
-                            if let Child::Particles(source) = &mut source.child {
-                                source.set_linked();
-                            }
-                        }
+            let frame = compose(parent, local_frame(placement));
+            if let CommandTarget::Visual(index) = command.target {
+                let node = match nested_visual(effect, index, placement) {
+                    Ok(node) => node,
+                    Err(error) => {
+                        leave_out(
+                            counts,
+                            error.context(format!("nested Swarm visual {index}")),
+                        );
+                        continue;
                     }
-                    chain = (linked && placement.flags & emitter::LINK_END == 0).then_some(this);
-                    Child::Particles(Box::new(child))
-                }
-                CommandTarget::Visual(index) => {
-                    ensure_neutral_modifiers(placement)?;
-                    let node = effect
-                        .subvisuals
-                        .get(index)
-                        .context("invalid nested visual reference")?;
-                    ensure!(node.seed == 0, "unsupported nested visual random seed");
-                    ensure!(
-                        node.flags & (1 << 20) == 0,
-                        "unsupported nested Swarm distance mode"
-                    );
-                    let nested = self.scopes.len();
-                    self.scopes.push(Scope {
-                        parent: Some(scope),
-                        gates: gates.clone(),
-                        persistent: node.flags & PERSISTENT != 0,
-                        counts: placement.flags & PLACEMENT_OPTIONAL == 0,
-                        selected: false,
-                        running: false,
-                        winding: false,
-                    });
-                    self.append(
-                        host,
-                        effect,
-                        &node.commands,
-                        nested,
-                        compose(parent, local_frame(placement)),
-                        force_hard_stop || node.flags & 0x40 != 0,
-                        &gates,
-                        &node.lod_distances,
-                        receives && node.flags & (1 << 8) == 0,
-                    )?;
+                };
+                let nested = self.scopes.len();
+                self.scopes.push(Scope {
+                    parent: Some(scope),
+                    gates: gates.clone(),
+                    persistent: node.flags & PERSISTENT != 0,
+                    counts,
+                    selected: false,
+                    running: false,
+                    winding: false,
+                });
+                self.append(
+                    host,
+                    effect,
+                    &node.commands,
+                    nested,
+                    frame,
+                    force_hard_stop || node.flags & 0x40 != 0,
+                    &gates,
+                    &node.lod_distances,
+                    receives && node.flags & (1 << 8) == 0,
+                    left_out,
+                )?;
+                continue;
+            }
+            let child = match build_child(host, effect, command) {
+                Ok(child) => child,
+                Err(error) => {
+                    leave_out(counts || linked, error);
+                    chain = None;
+                    state_group = (state && !last).then_some(StateGroup::LeftOut);
                     continue;
                 }
-                CommandTarget::Sound(index) => {
-                    ensure_neutral_modifiers(placement)?;
-                    let sound = effect
-                        .sounds
-                        .get(index)
-                        .context("invalid sound reference")?;
-                    ensure!(
-                        sound.play_time == 0. && sound.volume == 0.,
-                        "unsupported Swarm sound timing or volume"
-                    );
-                    frame = compose(parent, local_frame(placement));
-                    let prepared = prepare_swarm_sound(
-                        crate::resources::player_vfs()?,
-                        sound.sound_id,
-                        sound.location_update_delta,
-                    )?;
-                    Child::Sound {
-                        prepared: Box::new(prepared),
-                        voice: None,
+            };
+            let this = self.occurrences.len();
+            if linked {
+                if let Some(previous) = chain {
+                    let source = &mut self.occurrences[previous];
+                    source.link = Some(this);
+                    if let Child::Particles(source) = &mut source.child {
+                        source.set_linked(true);
                     }
                 }
-                CommandTarget::Metaparticle(index) => {
-                    frame = compose(parent, local_frame(placement));
-                    Child::Meta(Box::new(
-                        meta::Meta::new(effect.clone(), index, placement, host)
-                            .with_context(|| format!("Swarm metaparticle {index}"))?,
-                    ))
-                }
-                CommandTarget::Model(index) => {
-                    frame = compose(parent, local_frame(placement));
-                    Child::Model(Box::new(
-                        model::Instance::new(&effect.models[index], placement)
-                            .with_context(|| format!("Swarm model {index}"))?,
-                    ))
-                }
-                CommandTarget::Ribbon(index) => {
-                    frame = compose(parent, local_frame(placement));
-                    Child::Ribbon(Box::new(
-                        ribbon::Trail::new(effect.clone(), index, placement)
-                            .with_context(|| format!("Swarm ribbon {index}"))?,
-                    ))
-                }
-                CommandTarget::Beam(index) => {
-                    frame = compose(parent, local_frame(placement));
-                    Child::Beam(Box::new(
-                        beam::Beam::new(effect.clone(), index, placement)
-                            .with_context(|| format!("Swarm beam {index}"))?,
-                    ))
-                }
-                CommandTarget::Sequence(index) => {
-                    ensure!(
-                        placement.flags == 0
-                            && placement.app_flags_mask == 0
-                            && placement.selection_group == 0
-                            && placement.time_scale == 1.,
-                        "unsupported sequence placement modifiers"
-                    );
-                    frame = compose(parent, local_frame(placement));
-                    Child::Sequence(Box::new(
-                        sequence::Sequence::new(effect.clone(), index, host)
-                            .with_context(|| format!("Swarm sequence {index}"))?,
-                    ))
-                }
-            };
+            }
+            chain = (linked && placement.flags & emitter::LINK_END == 0).then_some(this);
             if state && !last {
-                state_group = Some(self.occurrences.len());
+                state_group = Some(StateGroup::Held(this));
             }
             self.occurrences.push(Occurrence {
                 scope,
-                counts: placement.flags & PLACEMENT_OPTIONAL == 0,
+                counts,
                 parent: frame,
                 force_hard_stop,
                 gates,
@@ -449,6 +499,8 @@ impl Graph {
                 accepts_parameters: receives,
                 child,
             });
+            let waits = counts && self.root_waits_for(scope);
+            self.inherit_gaps(&*host, &named_visuals(effect, command.target), waits);
         }
         Ok(())
     }
@@ -865,6 +917,181 @@ impl Occurrence {
     }
 }
 
+/// A part of a visual that the runtime cannot reproduce.
+struct LeftOut {
+    /// The visual that would hold it.
+    scope: usize,
+    /// Whether that visual would wait for it to end.
+    counts: bool,
+    drawn: bool,
+    error: anyhow::Error,
+}
+
+fn checked_distances(own: &[f32]) -> Result<&[f32]> {
+    let distances = lod_distances(own);
+    ensure!(
+        distances.len() != 1
+            && distances.iter().all(|v| v.is_finite())
+            && distances.windows(2).all(|pair| pair[0] < pair[1]),
+        "unsupported visual LOD thresholds"
+    );
+    Ok(distances)
+}
+
+fn check_lod_scales(placement: &ComponentPlacement) -> Result<()> {
+    let width = usize::from(placement.lod[1].saturating_sub(placement.lod[0]));
+    ensure!(
+        placement.lod_scales.len() <= 1 || placement.lod_scales.len() > width,
+        "incomplete Swarm LOD scales"
+    );
+    Ok(())
+}
+
+/// Checks a further alternative of the state group that `slots` belongs to.
+fn check_state(
+    effect: &ParticleEffect,
+    slots: &[CommandTarget],
+    command: &VisualCommand,
+) -> Result<()> {
+    ensure!(
+        slots.first().map(std::mem::discriminant) == Some(std::mem::discriminant(&command.target)),
+        "mixed command types in a Swarm state group"
+    );
+    match command.target {
+        CommandTarget::Particle(i) => emitter::validate(&effect.emitters[i], &command.placement)
+            .with_context(|| format!("Swarm particle emitter {i}")),
+        CommandTarget::Metaparticle(i) => {
+            meta::validate(&effect.metaparticles[i], &command.placement)
+                .with_context(|| format!("Swarm metaparticle {i}"))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn nested_visual<'a>(
+    effect: &'a ParticleEffect,
+    index: usize,
+    placement: &ComponentPlacement,
+) -> Result<&'a VisualNode> {
+    check_lod_scales(placement)?;
+    ensure_neutral_modifiers(placement)?;
+    let node = effect
+        .subvisuals
+        .get(index)
+        .context("invalid nested visual reference")?;
+    ensure!(node.seed == 0, "unsupported nested visual random seed");
+    ensure!(
+        node.flags & (1 << 20) == 0,
+        "unsupported nested Swarm distance mode"
+    );
+    checked_distances(&node.lod_distances)?;
+    Ok(node)
+}
+
+/// Builds any component but a nested visual.
+fn build_child(
+    host: &mut dyn Host,
+    effect: &Arc<ParticleEffect>,
+    command: &VisualCommand,
+) -> Result<Child> {
+    let placement = &command.placement;
+    check_lod_scales(placement)?;
+    Ok(match command.target {
+        CommandTarget::Particle(index) => Child::Particles(Box::new(
+            emitter::Emitter::new(effect.clone(), index, placement, host)
+                .with_context(|| format!("Swarm particle emitter {index}"))?,
+        )),
+        CommandTarget::Visual(_) => anyhow::bail!("a nested visual is no component"),
+        CommandTarget::Sound(index) => Child::Sound {
+            prepared: Box::new(
+                prepared_sound(effect, index, placement)
+                    .with_context(|| format!("Swarm sound {index}"))?,
+            ),
+            voice: None,
+        },
+        CommandTarget::Metaparticle(index) => Child::Meta(Box::new(
+            meta::Meta::new(effect.clone(), index, placement, host)
+                .with_context(|| format!("Swarm metaparticle {index}"))?,
+        )),
+        CommandTarget::Model(index) => Child::Model(Box::new(
+            model::Instance::new(&effect.models[index], placement)
+                .with_context(|| format!("Swarm model {index}"))?,
+        )),
+        CommandTarget::Ribbon(index) => Child::Ribbon(Box::new(
+            ribbon::Trail::new(effect.clone(), index, placement)
+                .with_context(|| format!("Swarm ribbon {index}"))?,
+        )),
+        CommandTarget::Beam(index) => Child::Beam(Box::new(
+            beam::Beam::new(effect.clone(), index, placement)
+                .with_context(|| format!("Swarm beam {index}"))?,
+        )),
+        CommandTarget::Sequence(index) => {
+            ensure!(
+                placement.flags == 0
+                    && placement.app_flags_mask == 0
+                    && placement.selection_group == 0
+                    && placement.time_scale == 1.,
+                "unsupported sequence placement modifiers"
+            );
+            Child::Sequence(Box::new(
+                sequence::Sequence::new(effect.clone(), index, host)
+                    .with_context(|| format!("Swarm sequence {index}"))?,
+            ))
+        }
+    })
+}
+
+fn prepared_sound(
+    effect: &ParticleEffect,
+    index: usize,
+    placement: &ComponentPlacement,
+) -> Result<PreparedSwarmSound> {
+    ensure_neutral_modifiers(placement)?;
+    let sound = effect
+        .sounds
+        .get(index)
+        .context("invalid sound reference")?;
+    ensure!(
+        sound.play_time == 0. && sound.volume == 0.,
+        "unsupported Swarm sound timing or volume"
+    );
+    prepare_swarm_sound(
+        crate::resources::player_vfs()?,
+        sound.sound_id,
+        sound.location_update_delta,
+    )
+}
+
+/// The visuals a component starts by name.
+fn named_visuals(effect: &ParticleEffect, target: CommandTarget) -> Vec<&str> {
+    match target {
+        CommandTarget::Particle(index) => effect.emitters[index]
+            .environment
+            .surfaces
+            .iter()
+            .map(|s| s.death_effect.as_str())
+            .collect(),
+        CommandTarget::Metaparticle(index) => {
+            let row = &effect.metaparticles[index];
+            [row.component.as_str(), row.death_component.as_str()]
+                .into_iter()
+                .chain(
+                    row.environment
+                        .surfaces
+                        .iter()
+                        .map(|s| s.death_effect.as_str()),
+                )
+                .collect()
+        }
+        CommandTarget::Sequence(index) => effect.sequences[index]
+            .elements
+            .iter()
+            .map(|e| e.effect.as_str())
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// Placement flag: the component does not keep its visual running. Only the
 /// end check of the visual that holds it reads this bit.
 const PLACEMENT_OPTIONAL: u32 = 1;
@@ -937,7 +1164,6 @@ pub(super) fn compose(a: ParticlePose, b: ParticlePose) -> ParticlePose {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use oh_formats::swarm::VisualNode;
     use std::collections::{HashMap, HashSet};
 
     /// Named visuals for synthetic graphs and an optional building.
@@ -945,6 +1171,7 @@ pub(super) mod tests {
     pub(in super::super) struct TestHost {
         pub(in super::super) effects: HashMap<String, Arc<LoadedParticleEffect>>,
         checked: HashSet<String>,
+        gaps: HashMap<String, Gaps>,
         pub(in super::super) lot: Option<Arc<super::super::surface::Building>>,
         /// Loads names missing from `effects` from the installed library.
         installed: bool,
@@ -971,6 +1198,12 @@ pub(super) mod tests {
         }
         fn fail_check(&mut self, name: &str) {
             self.checked.remove(name);
+        }
+        fn gaps(&self, name: &str) -> Option<&Gaps> {
+            self.gaps.get(name)
+        }
+        fn note_gaps(&mut self, name: &str, gaps: &Gaps) {
+            self.gaps.insert(name.to_owned(), gaps.clone());
         }
         fn lot_at(&self, _: [f32; 3]) -> Result<u64> {
             Ok(u64::from(self.lot.is_some()))
@@ -1730,5 +1963,261 @@ pub(super) mod tests {
         placement.flags = PLACEMENT_OPTIONAL;
         placement.time_scale = 2.;
         assert!(ensure_neutral_modifiers(&placement).is_err());
+    }
+
+    /// A burst this runtime cannot reproduce: row 1 of `mixed`.
+    fn broken(flags: u32) -> VisualCommand {
+        let mut command = burst(flags, 3);
+        command.target = CommandTarget::Metaparticle(1);
+        command
+    }
+
+    fn child_visual(flags: u32, visual: usize) -> VisualCommand {
+        let mut command = burst(flags, 3);
+        command.target = CommandTarget::Visual(visual);
+        command
+    }
+
+    fn node(flags: u32, commands: Vec<VisualCommand>) -> VisualNode {
+        VisualNode {
+            flags,
+            seed: 0,
+            lod_distances: vec![0., 100., 200.],
+            extended_lod_weights: [0.; 3],
+            commands,
+        }
+    }
+
+    /// A visual of whole bursts (row 0) and broken ones (row 1).
+    fn mixed(commands: Vec<VisualCommand>, subvisuals: Vec<VisualNode>) -> LoadedParticleEffect {
+        let row = |gravity| {
+            let mut row = super::super::meta::tests::row(0, "child");
+            row.gravity = gravity;
+            row
+        };
+        let mut effect = super::super::meta::tests::effect_with(vec![row(0.), row(1.)], Vec::new());
+        effect.lod_distances = vec![0., 100., 200.];
+        effect.commands = commands;
+        effect.subvisuals = subvisuals;
+        LoadedParticleEffect {
+            effect: Arc::new(effect),
+            textures: Default::default(),
+        }
+    }
+
+    fn mixed_stage(commands: Vec<VisualCommand>, subvisuals: Vec<VisualNode>) -> Result<Stage> {
+        let mut host = TestHost::default();
+        host.effects
+            .insert("child".into(), super::super::meta::tests::empty_visual());
+        let mut stage = Stage {
+            graph: Graph::new(Arc::new(mixed(commands, subvisuals)), &mut host)?,
+            host,
+            mixer: ObjectSounds::default(),
+            random: ParticleRandom::new(1),
+        };
+        stage.restart();
+        Ok(stage)
+    }
+
+    #[test]
+    fn a_part_the_runtime_cannot_reproduce_is_left_out_and_the_rest_plays() -> Result<()> {
+        let mut stage = mixed_stage(vec![broken(0), burst(0, 3)], Vec::new())?;
+        assert_eq!(stage.watch(NEAR, 5), [true, false]);
+        let gaps = &stage.graph.gaps;
+        assert!(gaps.picture);
+        let [part] = gaps.parts.as_slice() else {
+            panic!("{gaps:?}");
+        };
+        assert!(part.contains("Swarm metaparticle 1: unsupported"), "{part}");
+        assert_eq!(gaps.end.as_ref(), Some(part), "the visual waits for it");
+        Ok(())
+    }
+
+    #[test]
+    fn a_visual_without_a_single_part_left_stays_a_failure() {
+        for commands in [vec![broken(0), broken(0)], vec![child_visual(0, 0)]] {
+            let error = mixed_stage(commands, vec![node(0, vec![broken(0)])])
+                .err()
+                .unwrap();
+            assert!(format!("{error:#}").starts_with("Swarm metaparticle 1: unsupported"));
+        }
+    }
+
+    #[test]
+    fn only_a_part_the_root_waits_for_decides_its_end() -> Result<()> {
+        for (flags, waits) in [(0, true), (PLACEMENT_OPTIONAL, false)] {
+            let stage = mixed_stage(
+                vec![burst(0, 3), child_visual(flags, 0)],
+                vec![node(0, vec![burst(0, 3), broken(0)])],
+            )?;
+            assert_eq!(stage.graph.gaps.end.is_some(), waits, "{flags}");
+            assert_eq!(stage.graph.gaps.parts.len(), 1);
+        }
+        Ok(())
+    }
+
+    /// Here the sound is the only part the visual waits for.
+    #[test]
+    fn a_missing_sound_never_costs_the_picture() -> Result<()> {
+        let mut sound = burst(0, 3);
+        sound.target = CommandTarget::Sound(9);
+        let mut stage = mixed_stage(
+            vec![sound, child_visual(PLACEMENT_OPTIONAL, 0)],
+            vec![node(0, vec![burst(0, 3)])],
+        )?;
+        assert_eq!(stage.watch(NEAR, 1), [true, true]);
+        assert!(!stage.graph.gaps.picture);
+        assert!(stage.graph.gaps.end.is_some());
+        assert_eq!(stage.watch(NEAR, 5), [true, false]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_state_group_with_a_broken_state_is_left_out_whole() -> Result<()> {
+        const STATE: u32 = 8;
+        const LAST: u32 = 16;
+        for group in [
+            [burst(STATE, 3), broken(STATE), burst(STATE | LAST, 3)],
+            [broken(STATE), burst(STATE, 3), burst(STATE | LAST, 3)],
+            [burst(STATE, 3), burst(STATE, 3), broken(STATE | LAST)],
+        ] {
+            let mut commands = Vec::from(group);
+            commands.push(burst(0, 3));
+            let stage = mixed_stage(commands, Vec::new())?;
+            assert_eq!(stage.graph.occurrences.len(), 1);
+            assert!(stage.graph.occurrences[0].states.is_empty());
+            assert_eq!(stage.graph.gaps.parts.len(), 1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_visual_inherits_the_gaps_of_the_ones_it_starts_by_name() -> Result<()> {
+        let mut host = TestHost::default();
+        let child = mixed(vec![burst(0, 3), broken(0)], Vec::new());
+        host.effects
+            .insert("child".into(), super::super::meta::tests::empty_visual());
+        host.effects.insert("half".into(), Arc::new(child));
+        let mut effect = super::super::meta::tests::effect_with(
+            vec![super::super::meta::tests::row(0, "half")],
+            Vec::new(),
+        );
+        effect.commands = vec![burst(0, 3)];
+        let source = Arc::new(LoadedParticleEffect {
+            effect: Arc::new(effect),
+            textures: Default::default(),
+        });
+        // The second build finds the named visual checked already.
+        for _ in 0..2 {
+            let gaps = Graph::new(source.clone(), &mut host)?.gaps;
+            assert!(gaps.parts.is_empty() && gaps.picture);
+            let end = gaps.end.context("end")?;
+            assert!(
+                end.starts_with("Swarm visual half: Swarm metaparticle 1"),
+                "{end}"
+            );
+        }
+        Ok(())
+    }
+
+    /// Effects of the installed library without their images: complete, with
+    /// parts left out, or not playable at all, and what costs them the parts.
+    #[test]
+    #[ignore = "surveys the installed Swarm library; takes minutes"]
+    fn installed_effects_by_what_they_lack() -> Result<()> {
+        use std::collections::BTreeMap;
+        struct Library {
+            bytes: Vec<u8>,
+            inner: TestHost,
+        }
+        impl Host for Library {
+            fn effect(&mut self, name: &str) -> Result<Option<Arc<LoadedParticleEffect>>> {
+                let name = name.to_ascii_lowercase();
+                if let Some(effect) = self.inner.effects.get(&name) {
+                    return Ok(Some(effect.clone()));
+                }
+                let Some(effect) = oh_formats::swarm::particle_effect(&self.bytes, &name)? else {
+                    return Ok(None);
+                };
+                let effect = Arc::new(LoadedParticleEffect {
+                    effect: Arc::new(effect),
+                    textures: Default::default(),
+                });
+                self.inner.effects.insert(name, effect.clone());
+                Ok(Some(effect))
+            }
+            fn begin_check(&mut self, name: &str) -> bool {
+                self.inner.begin_check(&name.to_ascii_lowercase())
+            }
+            fn fail_check(&mut self, name: &str) {
+                self.inner.fail_check(&name.to_ascii_lowercase());
+            }
+            fn gaps(&self, name: &str) -> Option<&Gaps> {
+                self.inner.gaps.get(&name.to_ascii_lowercase())
+            }
+            fn note_gaps(&mut self, name: &str, gaps: &Gaps) {
+                self.inner.note_gaps(&name.to_ascii_lowercase(), gaps);
+            }
+            fn lot_at(&self, position: [f32; 3]) -> Result<u64> {
+                self.inner.lot_at(position)
+            }
+            fn building(
+                &mut self,
+                lot: u64,
+            ) -> Result<Option<Arc<super::super::surface::Building>>> {
+                self.inner.building(lot)
+            }
+        }
+        let vfs = crate::resources::player_vfs()?;
+        let key = oh_formats::swarm::RESOURCE_KEY;
+        let bytes = vfs.read(&vfs.get(&key).context("Swarm library")?)?;
+        let names = oh_formats::swarm::effect_names(&bytes)?;
+        let mut host = Library {
+            bytes: bytes.to_vec(),
+            inner: TestHost::default(),
+        };
+        // The number that starts the row or the hash that ends it is no cause.
+        let cause = |text: &str| {
+            text.split(|c: char| c.is_ascii_digit())
+                .collect::<Vec<_>>()
+                .join("#")
+        };
+        let mut totals = BTreeMap::<&str, usize>::new();
+        let mut causes = BTreeMap::<String, usize>::new();
+        for name in &names {
+            let built = match host.effect(name) {
+                Ok(Some(source)) => Graph::new(source, &mut host),
+                Ok(None) => anyhow::bail!("{name} is listed but not found"),
+                Err(error) => Err(error),
+            };
+            let (class, parts) = match built {
+                Err(error) => ("missing", vec![format!("{error:#}")]),
+                Ok(graph) => {
+                    let gaps = graph.gaps;
+                    let class = match (gaps.picture, gaps.parts.is_empty() && gaps.end.is_none()) {
+                        (true, _) => "incomplete",
+                        (false, false) => "without a sound",
+                        (false, true) => "complete",
+                    };
+                    if gaps.end.is_some() {
+                        *totals.entry("with an unknown end").or_default() += 1;
+                    }
+                    (class, gaps.parts)
+                }
+            };
+            *totals.entry(class).or_default() += 1;
+            for part in &parts {
+                *causes.entry(cause(part)).or_default() += 1;
+            }
+            if class != "complete" {
+                println!("EFFECT {class}\t{name}\t{}", parts.join("; "));
+            }
+        }
+        println!("TOTAL {} effects: {totals:?}", names.len());
+        for (cause, count) in &causes {
+            println!("CAUSE {count}\t{cause}");
+        }
+        assert!(totals["complete"] > totals["missing"]);
+        Ok(())
     }
 }

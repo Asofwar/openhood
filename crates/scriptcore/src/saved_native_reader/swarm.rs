@@ -389,6 +389,8 @@ pub(super) struct Scene {
     buildings: HashMap<u64, Option<Arc<surface::Building>>>,
     /// Names whose visual graphs were built once without error.
     checked: HashSet<String>,
+    /// What the visuals built so far lack, by lowercase name.
+    gaps: HashMap<String, graph::Gaps>,
     /// Effects started with a request to be told of their end that ended
     /// since the last `take_finished`.
     finished: Vec<u64>,
@@ -401,6 +403,7 @@ struct SceneHost<'a> {
     sources: &'a mut Sources,
     buildings: &'a mut HashMap<u64, Option<Arc<surface::Building>>>,
     checked: &'a mut HashSet<String>,
+    gaps: &'a mut HashMap<String, graph::Gaps>,
     lot_at: Option<&'a dyn Fn([f32; 3]) -> Option<u64>>,
 }
 
@@ -424,6 +427,29 @@ impl graph::Host for SceneHost<'_> {
 
     fn fail_check(&mut self, name: &str) {
         self.checked.remove(&name.to_ascii_lowercase());
+    }
+
+    fn gaps(&self, name: &str) -> Option<&graph::Gaps> {
+        self.gaps.get(&name.to_ascii_lowercase())
+    }
+
+    fn note_gaps(&mut self, name: &str, gaps: &graph::Gaps) {
+        let std::collections::hash_map::Entry::Vacant(slot) =
+            self.gaps.entry(name.to_ascii_lowercase())
+        else {
+            return;
+        };
+        if !gaps.parts.is_empty() {
+            let end = match &gaps.end {
+                Some(_) => "unknown",
+                None => "known",
+            };
+            eprintln!(
+                "SWARM_INCOMPLETE name={name} end={end}: left out {}",
+                gaps.parts.join("; ")
+            );
+        }
+        slot.insert(gaps.clone());
     }
 
     fn lot_at(&self, position: [f32; 3]) -> Result<u64> {
@@ -506,6 +532,7 @@ impl Scene {
                     sources: &mut self.sources,
                     buildings: &mut self.buildings,
                     checked: &mut self.checked,
+                    gaps: &mut self.gaps,
                     lot_at: None,
                 };
                 if let std::collections::btree_map::Entry::Vacant(slot) = self.instances.entry(guid)
@@ -513,6 +540,7 @@ impl Scene {
                     use graph::Host;
                     let source = host.effect(name)?.context("missing Swarm effect")?;
                     let mut runtime = graph::Graph::new(source, &mut host)?;
+                    host.note_gaps(name, &runtime.gaps);
                     if let Some(block) = self.parameters.get(&guid) {
                         block.apply(&mut runtime);
                     }
@@ -530,6 +558,10 @@ impl Scene {
                     });
                 }
                 if let Some(instance) = self.instances.get_mut(&guid) {
+                    // A script waits for the end of the complete visual.
+                    if let Some(part) = instance.runtime.gaps.end.as_ref().filter(|_| notify) {
+                        bail!("its end depends on a part that was left out: {part}");
+                    }
                     let mut random = PARTICLE_RANDOM
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -626,6 +658,7 @@ impl Scene {
             sources: &mut self.sources,
             buildings: &mut self.buildings,
             checked: &mut self.checked,
+            gaps: &mut self.gaps,
             lot_at: Some(lot_at),
         };
         let mut random = PARTICLE_RANDOM
@@ -942,6 +975,7 @@ fn snapshot_frame() -> Option<PublishedFrame> {
                 incomplete = true;
                 continue;
             }
+            incomplete |= instance.runtime.gaps.picture && instance.runtime.is_running();
             if effect.is_some_and(|e| e.hidden || instance.pending_hide(e)) {
                 continue;
             }
@@ -1433,6 +1467,56 @@ mod tests {
             let expected = waits.then_some(("Swarm_StartVisualEffect", 1));
             assert_eq!(refused()?, expected.into_iter().collect());
         }
+        Ok(())
+    }
+
+    /// Nobody knows when the complete effect would end.
+    #[test]
+    fn only_an_awaited_effect_is_refused_for_a_part_that_was_left_out() -> Result<()> {
+        use oh_formats::swarm::CommandTarget;
+        let mut rows = [0., 1.].map(|gravity| {
+            let mut row = meta::tests::row(0, "child");
+            row.gravity = gravity;
+            row
+        });
+        rows[0].rate_cycles = 2;
+        let mut effect = meta::tests::effect_with(rows.into(), Vec::new());
+        let mut placement = meta::tests::placement();
+        placement.lod = [1, 2];
+        placement.options = [1, 3];
+        effect.commands = [0, 1]
+            .map(|row| oh_formats::swarm::VisualCommand {
+                placement: placement.clone(),
+                target: CommandTarget::Metaparticle(row),
+            })
+            .into();
+        let source = Arc::new(LoadedParticleEffect {
+            effect: Arc::new(effect),
+            textures: Default::default(),
+        });
+        let burst = Burst::named("burst", |sources| {
+            sources.insert("burst".into(), Ok(Some(source)));
+            sources.insert("child".into(), Ok(Some(meta::tests::empty_visual())));
+        })?;
+        burst.send(EffectCommand::Start {
+            transition: 0,
+            notify: false,
+        });
+        ensure!(burst.reader.unsupported_calls()?.is_empty());
+        ensure!(burst.run(5).is_empty());
+        ensure!(scene(|scene| scene.failed_starts.is_empty()));
+        ensure!(scene(|scene| scene.instances[&burst.guid]
+            .runtime
+            .is_live()));
+        ensure!(
+            particle_frame().context("frame")?.2,
+            "the picture lacks a part"
+        );
+        burst.run(45);
+        burst.send(SOFT);
+        burst.send(NOTIFY);
+        let refused = burst.reader.unsupported_calls()?;
+        assert_eq!(refused.get("Swarm_StartVisualEffect"), Some(&1));
         Ok(())
     }
 

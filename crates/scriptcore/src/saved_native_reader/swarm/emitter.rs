@@ -289,8 +289,8 @@ impl Emitter {
     }
 
     /// Hands this emitter's finished particles to the next one in its chain.
-    pub(super) fn set_linked(&mut self) {
-        self.linked = true;
+    pub(super) fn set_linked(&mut self, linked: bool) {
+        self.linked = linked;
     }
 
     fn desc(&self) -> &ParticleRecord {
@@ -2018,6 +2018,53 @@ mod tests {
         // own rate is zero, and the finished first emitter winds it down.
         assert_eq!(counts, [vec![2, 0], vec![0, 2], vec![0, 2]]);
         assert!(graph.is_live());
+        Ok(())
+    }
+
+    /// Its neighbours in the chain are no longer linked across the gap.
+    #[test]
+    fn a_broken_link_is_left_out_of_its_chain() -> Result<()> {
+        let mut first = row(BURST);
+        (
+            first.emitter.lifetime,
+            first.emitter.rate,
+            first.emitter.rate_cycles,
+        ) = ([0.2; 2], vec![2.], 1);
+        let mut heavy = row(MAINTAIN);
+        heavy.emitter.gravity = 1.;
+        let mut last = row(MAINTAIN);
+        last.emitter.rate = vec![0.];
+        let mut effect = effect_with(Vec::new(), Vec::new());
+        effect.emitters = vec![first, heavy, last];
+        let command = |target, flags| VisualCommand {
+            placement: ComponentPlacement {
+                flags,
+                lod: [1, 2],
+                options: [1, 3],
+                ..placement()
+            },
+            target: CommandTarget::Particle(target),
+        };
+        effect.commands = vec![
+            command(0, LINK),
+            command(1, LINK),
+            command(2, LINK | LINK_END),
+        ];
+        let source = Arc::new(LoadedParticleEffect {
+            effect: Arc::new(effect),
+            textures: Default::default(),
+        });
+        let mut host = TestHost::default();
+        let mut graph = Graph::new(source, &mut host)?;
+        let (mut rng, mut mixer) = (ParticleRandom::new(1), ObjectSounds::default());
+        graph.start(&mut mixer, Some(IDENTITY), &mut rng)?;
+        let mut counts = Vec::new();
+        for _ in 0..3 {
+            graph.advance(0.1, IDENTITY, VIEW, &mut rng, &mut mixer, &mut host)?;
+            counts.push(graph.particle_counts());
+        }
+        assert_eq!(counts, [vec![2, 0], vec![0, 0], vec![0, 0]]);
+        assert!(graph.gaps.end.is_some());
         Ok(())
     }
 
