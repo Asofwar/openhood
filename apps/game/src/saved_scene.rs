@@ -33,8 +33,9 @@ use oh_scriptcore::{
         SET_PHOTO_PRODUCER_V2,
     },
     saved_camera::{
-        GetGroundInViewV1, GetSavedCameraV4, GetWallCutawayFocusV1, SavedCameraProjection,
-        SavedCameraView, GET_GROUND_IN_VIEW_SYMBOL_V1, GET_SAVED_CAMERA_SYMBOL_V4,
+        GetGroundInViewV1, GetObjectPositionV1, GetSavedCameraV4, GetWallCutawayFocusV1,
+        SavedCameraProjection, SavedCameraView, GET_GROUND_IN_VIEW_SYMBOL_V1,
+        GET_OBJECT_POSITION_SYMBOL_V1, GET_SAVED_CAMERA_SYMBOL_V4,
         GET_WALL_CUTAWAY_FOCUS_SYMBOL_V1,
     },
     ui_frame::{SetDisplayModeV1, SET_DISPLAY_MODE_SYMBOL_V1},
@@ -158,6 +159,7 @@ struct LiveSceneSources {
     camera: GetSavedCameraV4,
     photo_trace: oh_scriptcore::photo_frame::TracePhotoV1,
     wall_focus: GetWallCutawayFocusV1,
+    object_position: GetObjectPositionV1,
     submission: Option<SubmissionMarker>,
 }
 
@@ -254,6 +256,10 @@ impl LiveSceneSources {
         let wall_focus =
             *unsafe { library.get::<GetWallCutawayFocusV1>(GET_WALL_CUTAWAY_FOCUS_SYMBOL_V1) }
                 .context("find the wall cutaway focus")?;
+        // SAFETY: this versioned export writes one position synchronously.
+        let object_position =
+            *unsafe { library.get::<GetObjectPositionV1>(GET_OBJECT_POSITION_SYMBOL_V1) }
+                .context("find the object position getter")?;
         let submission = if std::env::var_os("OPENHOOD_BOOT_PROFILE").is_some_and(|v| v == "1") {
             // SAFETY: the local native bridge brackets submissions with 1 and 0.
             Some(
@@ -347,6 +353,7 @@ impl LiveSceneSources {
             camera,
             photo_trace,
             wall_focus,
+            object_position,
             submission,
         })
     }
@@ -1016,14 +1023,8 @@ impl SavedSceneWorker {
                                 .lock()
                                 .ok()
                                 .and_then(|details| details.requested_revision(request.lot));
-                            let live_frames = view
-                                .as_ref()
-                                .is_some_and(|view| view.draws(request.lot, shown));
-                            if live_frames {
-                                // The next live frame draws it with its live state.
-                                if let Ok(mut details) = worker_details.lock() {
-                                    details.finish_frame(request, Status::Pending);
-                                }
+                            if left_to_live_frames(view.as_ref(), &worker_details, request, shown) {
+                                // It stays pending until such a frame claims it.
                             } else if current == Some(request.revision) {
                                 let selection = &selections[&request.lot];
                                 let result = if request.lot == shown {
@@ -1157,6 +1158,23 @@ fn pending_nodes(status: &LotFrameStatus, sim_building: bool) -> u32 {
         0
     };
     sims | objects
+}
+
+/// Gives a claimed lot back when the next live frame draws it anyway, with the
+/// live state that this request does not have.
+fn left_to_live_frames(
+    view: Option<&view_lot::View>,
+    details: &Mutex<LotDetails>,
+    request: DetailRequest,
+    shown: u64,
+) -> bool {
+    let left = view.is_some_and(|view| view.draws(request.lot, shown));
+    if left {
+        if let Ok(mut details) = details.lock() {
+            details.finish_frame(request, Status::Pending);
+        }
+    }
+    left
 }
 
 fn complete_detail_frame(
@@ -1831,6 +1849,14 @@ impl SavedSceneRenderer {
                 Some((sources, _)) => sources.live_view()?.filter(|view| view.lot == lot_id),
                 None => None,
             };
+            viewport.sim_place =
+                viewport
+                    .selected_actor()
+                    .zip(live)
+                    .and_then(|(guid, (sources, _))| {
+                        let mut place = [0.; 3];
+                        ((sources.object_position)(guid, Some(&mut place)) == 1).then_some(place)
+                    });
             viewport.prepare(lot, frame, focus, live_view, true)?
         } else {
             let camera = match frame {

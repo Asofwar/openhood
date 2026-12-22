@@ -707,16 +707,16 @@ impl OwnAreas {
             if !object.spatial.sim || ignore(id) {
                 continue;
             }
-            match sim_overlap(reader, lot, id, &query, at, shape) {
-                Some(false) => {}
+            match sim_overlap(reader, world, lot, id, &query, at, shape) {
+                Ok(false) => {}
                 // A decided answer needs no exception.
                 _ if verdict.fail.is_some() => break,
-                None => verdict.unknown("area_sim", || {
+                Err(why) => verdict.unknown("area_sim", || {
                     let gap = sight::chain_gap(reader, id);
                     let gap = gap.map_or("known".into(), |gap| gap.to_string());
-                    detail(&format!("sim={id:016X} body chain={gap}"))
+                    detail(&format!("sim={id:016X} body={why} chain={gap}"))
                 }),
-                Some(true) => match ask(id)? {
+                Ok(true) => match ask(id)? {
                     Some(true) => {}
                     Some(false) => {
                         verdict.fail(None, "area_sim", || detail(&format!("sim={id:016X}")))
@@ -733,39 +733,50 @@ impl OwnAreas {
 
 /// Whether a Sim on the area's level stands on the area. The original draws
 /// a human body as an octagon and any other as the rectangle of its box.
-/// A held Sim counts with its own body. `None` is a body near the area
-/// without an exact upright pose, or one on the rim of the Sim query.
+/// A held Sim counts with its own body. An error names what is not known of
+/// a body near the area: its shape, pose or level, a tilt, or that it lies on
+/// the rim of the Sim query.
 fn sim_overlap(
     reader: &Reader,
+    world: &SavedSearchWorld<'_>,
     lot: &LotView,
     guid: u64,
     query: &SimQuery,
     level: i32,
     area: &[[f32; 2]],
-) -> Option<bool> {
-    let state = reader.world.get(reader.world.handle_for_guid(guid)?)?;
-    if !state.spatial.query_visible {
+) -> Result<bool, &'static str> {
+    let state = reader.world.handle_for_guid(guid);
+    let state = state.and_then(|handle| reader.world.get(handle));
+    if !state.ok_or("missing")?.spatial.query_visible {
         // Both queries take only the records of shown objects.
-        return Some(false);
+        return Ok(false);
     }
-    let shape = sim_shape(reader, guid)?;
-    let (body, position) = match sight::sim_stand(reader, guid, shape)? {
+    let shape = sim_shape(reader, guid).ok_or("shape")?;
+    let (body, position) = match sight::sim_stand(reader, guid, shape).ok_or("pose")? {
         sight::SimStand::At(body, position) => (body, position),
         sight::SimStand::Near(body, [x, _, z], extra) => {
             let reach = body.bound_squared.sqrt() + extra;
-            return query.misses([x, z], reach).then_some(false);
+            return query.misses([x, z], reach).then_some(false).ok_or("bone");
         }
     };
     let found = query.finds(&body);
     if found == Some(false) {
-        return Some(false);
+        return Ok(false);
     }
-    if lot.nearest_level(lot.local(position), false).ok()? != level {
-        return Some(false);
+    let point = lot.local(position);
+    let stands = if lot.contains(point) {
+        lot.floor_level(point)
+    } else {
+        let [x, _, z] = position;
+        let terrain = world.ground_sample([x, z], 0, false, false, false);
+        terrain.and_then(|terrain| lot.floor_level_over_terrain(point, terrain))
+    };
+    if stands.map_err(|_| "level")? != level {
+        return Ok(false);
     }
     let [x, _, z, _] = body.rotation;
     if x.abs() > 1e-3 || z.abs() > 1e-3 {
-        return None;
+        return Err("tilt");
     }
     let corners: Vec<[f32; 2]> = match body.shape {
         Shape::Capsule { radius, .. } => (0..8)
@@ -784,10 +795,11 @@ fn sim_overlap(
             [local.x, local.z]
         })
         .collect();
-    if !overlap(&corners, bounds(&corners)?, area, bounds(area)?) {
-        return Some(false);
+    let [sides, limits] = [&corners, area].map(bounds);
+    if !overlap(&corners, sides.ok_or("shape")?, area, limits.ok_or("area")?) {
+        return Ok(false);
     }
-    found
+    found.ok_or("rim")
 }
 
 /// One sphere of the original's Sim queries. Where the original's height is

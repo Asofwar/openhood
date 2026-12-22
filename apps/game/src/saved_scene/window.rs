@@ -104,6 +104,8 @@ impl Surface {
 struct Follow {
     selected: Option<u64>,
     active: Option<(u64, u32)>,
+    /// The last frame looked at the Sim, with or without its model.
+    held: bool,
 }
 
 /// Only the interactive window may replace the current controller view.
@@ -160,6 +162,8 @@ pub(super) struct Viewport {
     pub(super) free_camera: bool,
     manual: Option<ManualCamera>,
     follow: Option<Follow>,
+    /// The world position of the followed Sim, on whichever lot it is.
+    pub(super) sim_place: Option<[f32; 3]>,
     floors_below_roof: usize,
     levels: usize,
     /// The last wall tool and level the game reported for this lot.
@@ -215,6 +219,24 @@ impl Viewport {
     /// camera of the scripts.
     pub(super) fn own_pose(&self) -> Option<SavedCameraView> {
         Some(self.manual.as_ref()?.last?.pose)
+    }
+
+    /// Follows a Sim that the shown lot has no model of.
+    #[cfg(test)]
+    pub(super) fn follow_away(&mut self, sim: u64, place: [f32; 3]) {
+        self.follow = Some(Follow {
+            selected: Some(sim),
+            ..Default::default()
+        });
+        self.sim_place = Some(place);
+    }
+
+    /// The world position of the Sim that the window's own camera is on. It is
+    /// the same whether the shown lot has the Sim's model or not, while the
+    /// camera looks at the middle of a model. The lot to show depends on it.
+    pub(super) fn on_sim(&self) -> Option<[f32; 3]> {
+        self.sim_place
+            .filter(|_| self.follow.as_ref().is_some_and(|follow| follow.held))
     }
 
     /// Shows another lot from the same place. Each lot is drawn in its own
@@ -281,10 +303,13 @@ impl Viewport {
         }
         let frame = frame.map(|frame| frame.optics);
         let pose = frame.map(|frame| frame.pose);
-        let tracking = self.follow.as_ref().is_some_and(|f| f.active.is_some());
+        // The Sim is on another lot, on its way there or still loading.
+        let away = self
+            .sim_place
+            .filter(|_| focus.is_none() && self.selected_actor().is_some());
+        let held = self.follow.as_ref().is_some_and(|follow| follow.held);
         if self.camera.is_none()
-            || (!tracking && self.pose != pose)
-            || (tracking && focus.is_none())
+            || (away.is_none() && (!held && self.pose != pose || held && focus.is_none()))
         {
             let mut camera = lot.start;
             if let Some(pose) = pose {
@@ -297,12 +322,16 @@ impl Viewport {
             }
             self.camera = Some(camera);
             self.free_camera = false;
-            if tracking {
+            if held {
                 self.floors_below_roof = 0;
             }
         }
         self.pose = pose;
         self.levels = lot.levels.len();
+        let on_sim = away.is_some() || focus.is_some() && self.selected_actor().is_some();
+        if let Some(follow) = &mut self.follow {
+            follow.held = on_sim;
+        }
         let view = if let Some((guid, focus)) = self.selected_actor().zip(focus) {
             let camera = self.camera.as_mut().context("active lot has no camera")?;
             focus_camera(camera, focus.center)?;
@@ -321,6 +350,22 @@ impl Viewport {
                 );
             }
             game.unwrap_or((BuildingView::WallsDown(focus.level), false))
+        } else if let Some(away) = away {
+            // The window goes after the Sim. The camera's place then chooses
+            // the lot to show, which brings the Sim's model back.
+            let camera = self.camera.as_mut().context("active lot has no camera")?;
+            let feet = lot
+                .particle_position(away, false)
+                .context("cannot place the followed Sim on the shown lot")?;
+            focus_camera(camera, Vec3::from_array(feet) + Vec3::Y * BODY_MIDDLE)?;
+            self.free_camera = true;
+            self.floors_below_roof = 0;
+            if let Some(follow) = &mut self.follow {
+                if let Some((guid, _)) = follow.active.take() {
+                    println!("BOOT_STAGE\tLive camera going after selected Sim {guid:016X}");
+                }
+            }
+            game.unwrap_or((BuildingView::Exterior, true))
         } else {
             if let Some(follow) = &mut self.follow {
                 if follow.active.take().is_some() {
@@ -495,6 +540,9 @@ fn game_view(
         }
     })
 }
+
+/// Height of the point the camera looks at above the feet of a Sim without a model.
+pub(super) const BODY_MIDDLE: f32 = 0.9;
 
 fn focus_camera(camera: &mut LotCamera, center: Vec3) -> Result<()> {
     ensure!(center.is_finite(), "invalid selected Sim model center");
@@ -960,9 +1008,6 @@ impl<'a> LiveApp<'a> {
     /// steps and starts the next one if the Mono thread has not done so.
     /// Returns `true` when the session should close.
     fn unseen_frame(&mut self, ctx: &egui::Context) -> Result<bool> {
-        if self.hud.quits_unseen() {
-            return Ok(true);
-        }
         let mut taken = false;
         loop {
             match self.steps.poll()? {
@@ -980,6 +1025,10 @@ impl<'a> LiveApp<'a> {
         }
         if let Some(file) = self.samples.as_mut().filter(|_| taken) {
             std::io::Write::flush(file)?;
+        }
+        // The finished steps are taken first, so that none of them is lost.
+        if self.hud.quits_unseen() {
+            return Ok(true);
         }
         if self.steps.link.in_flight() {
             return Ok(false);
@@ -2099,6 +2148,9 @@ mod tests {
         extern "system" fn control() -> UiControlV1 {
             CONTROL.lock().unwrap().take().unwrap_or_default()
         }
+        extern "system" fn quits() -> u32 {
+            CONTROL.lock().unwrap().map_or(0, |control| control.quit)
+        }
         unsafe extern "C" fn cursor(point: *mut [i32; 2]) -> i32 {
             let Some(place) = CURSOR.lock().unwrap().take() else {
                 return 0;
@@ -2113,7 +2165,7 @@ mod tests {
                 .any(|command| matches!(command, egui::ViewportCommand::CursorPosition(_)))
         };
         let size = egui::ViewportCommand::InnerSize(egui::vec2(640., 480.));
-        let source = hud::Source::request_fixture(control, cursor);
+        let source = hud::Source::request_fixture(control, quits, cursor);
         let (window, _) = unseen_session(source, None, [0, 0], |rig| {
             rig.drawn();
             rig.hide(3);
@@ -2124,7 +2176,7 @@ mod tests {
                 ..Default::default()
             });
             let hidden = rig.hide(8);
-            assert!(CONTROL.lock().unwrap().is_none());
+            assert!(CONTROL.lock().unwrap().is_some());
             assert!(!hidden.contains(&size) && !moves(&hidden));
             // Seen again: the size is applied once, the old move is forgotten.
             let mut seen = Vec::new();
@@ -2143,7 +2195,13 @@ mod tests {
                 quit: 1,
                 ..Default::default()
             });
-            assert!(rig.closes_unseen(), "the game's exit waits for the window");
+            // Steps finish before the call that closes the window.
+            let before = *rig.app.result.as_ref().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let closing = rig.undrawn();
+            assert!(closing.contains(&egui::ViewportCommand::Close));
+            let after = *rig.app.result.as_ref().unwrap();
+            assert!(after > before, "the last steps are lost: {before}");
         })?;
         window.map(drop)
     }

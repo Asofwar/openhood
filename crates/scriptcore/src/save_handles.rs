@@ -471,11 +471,15 @@ fn verify_managed_load(reader: &SavedNativeReader, status: i32) -> Result<()> {
     Ok(())
 }
 
-type StaticSlotMatrix = ((u64, u32), [[f32; 4]; 3]);
+/// Parent, slot or bone hash, whether it names a bone, and the frame.
+type StaticSlotMatrix = ((u64, u32, bool), [[f32; 4]; 3]);
 
+/// The static frames of the saved links. `resting_bone` gives the rest pose of
+/// a rig bone, for a bone that no slot of its owner follows.
 fn saved_static_slots(
     saved: &SavedWorldObjects,
     mut load: impl FnMut(Tgi) -> Option<lot::SlotTable>,
+    mut resting_bone: impl FnMut(Tgi, u32) -> Option<[[f32; 4]; 3]>,
 ) -> Vec<StaticSlotMatrix> {
     let slot_resources: HashMap<u64, Tgi> = saved
         .objects
@@ -490,21 +494,37 @@ fn saved_static_slots(
         .iter()
         .filter_map(|object| object.transform.as_ref()?.parent.as_ref())
         // Slots named by hash bind whatever the holder byte says; the second
-        // byte asks for a rig bone slot instead.
-        .filter(|parent| parent.flags[1] == 0)
-        .map(|parent| (parent.object_id, parent.slot_hash))
+        // byte asks for a rig bone instead.
+        .map(|parent| (parent.object_id, parent.slot_hash, parent.flags[1] != 0))
+        .collect();
+    let rigs: HashMap<u64, Tgi> = saved
+        .objects
+        .iter()
+        .filter_map(|object| Some((object.guid, object.animation_rig?)))
         .collect();
     let mut by_resource = HashMap::<Tgi, Option<lot::SlotTable>>::new();
     attached
         .into_iter()
-        .filter_map(|pair @ (parent, name)| {
-            let key = *slot_resources.get(&parent)?;
-            let rows = by_resource.entry(key).or_insert_with(|| load(key));
-            rows.as_ref()?
-                .static_placement_matrix(name)
-                .map(|matrix| (pair, matrix))
+        .filter_map(|link @ (parent, name, bone)| {
+            let rows = slot_resources.get(&parent).and_then(|&key| {
+                let rows = by_resource.entry(key).or_insert_with(|| load(key));
+                rows.as_ref()
+            });
+            let matrix = if bone {
+                rows.and_then(|rows| Some(rows.bone_slot(name)?.matrix))
+                    .or_else(|| resting_bone(*rigs.get(&parent)?, name))
+            } else {
+                rows?.static_placement_matrix(name)
+            };
+            matrix.map(|matrix| (link, matrix))
         })
         .collect()
+}
+
+fn saved_resting_bone(rig: Tgi, bone: u32) -> Option<[[f32; 4]; 3]> {
+    let bytes = crate::object_factory::saved_or_catalog(rig).ok()??;
+    let rig = oh_formats::rig::parse(&bytes).ok()?;
+    oh_world::native_objects::attachment::resting_bone_frame(&rig, bone)
 }
 
 #[derive(Clone, Copy)]
@@ -1273,8 +1293,18 @@ pub(super) struct PuddleLot {
     exterior: Vec<u8>,
     sea_level: Option<f32>,
     cut_by_sea: bool,
-    /// Read by the first question about weather; `None` when unreadable.
-    roofs: std::sync::OnceLock<Option<RoofPlan>>,
+    /// Read by the first question about weather.
+    roofs: std::sync::OnceLock<RoofPlan>,
+}
+
+/// Point queries load a lot anew each time; its bad roofs are named once.
+fn first_roof_failure(lot_id: u64) -> bool {
+    static NAMED: std::sync::Mutex<std::collections::BTreeSet<u64>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    NAMED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(lot_id)
 }
 
 /// Loads the puddle view of a saved lot. `None` for a diving lot, which
@@ -1373,21 +1403,21 @@ impl PuddleLot {
             .is_some_and(|sectors| sectors & part.sector != 0)
     }
 
-    /// The lot's roofs. A lot whose roofs cannot be read counts as open.
-    fn roofs(&self) -> Option<&RoofPlan> {
-        self.roofs
-            .get_or_init(|| {
-                Roofs::read(&self.package, self.lot_id, self.dimensions)
-                    .and_then(|roofs| roofs.plan(&self.package))
-                    .map_err(|error| {
-                        eprintln!(
-                            "LOT_FAIL check=weather_roofs lot={:016X}: {error:#}",
-                            self.lot_id
-                        );
-                    })
-                    .ok()
-            })
-            .as_ref()
+    /// The lot's roofs without those that cannot be read.
+    fn roofs(&self) -> &RoofPlan {
+        self.roofs.get_or_init(|| {
+            let (plan, failure) = match Roofs::read(&self.package, self.lot_id, self.dimensions) {
+                Ok(roofs) => roofs.plan(&self.package),
+                Err(error) => (RoofPlan::default(), Some(error)),
+            };
+            if let Some(error) = failure.filter(|_| first_roof_failure(self.lot_id)) {
+                eprintln!(
+                    "LOT_FAIL check=weather_roofs lot={:016X}: {error:#}",
+                    self.lot_id
+                );
+            }
+            plan
+        })
     }
 
     /// A floor above the part on any level.
@@ -1425,10 +1455,7 @@ impl PuddleLot {
     /// floor sectors. The sea and the wetness map do not enter this test.
     pub(super) fn uncovered_for_leaves(&self, part: crate::rain_puddles::Part) -> bool {
         let centre = crate::rain_puddles::part_centre(part.tile, part.sector);
-        !self.floored(part)
-            && !self
-                .roofs()
-                .is_some_and(|roofs| roofs.stops_leaves(centre, part.level))
+        !self.floored(part) && !self.roofs().stops_leaves(centre, part.level)
     }
 
     /// Snow may lie on the part and rain may gather there: not below
@@ -1465,10 +1492,7 @@ impl PuddleLot {
                 }
             }
         }
-        !self.floored(part)
-            && !self
-                .roofs()
-                .is_some_and(|roofs| roofs.keeps_dry(centre, part.level))
+        !self.floored(part) && !self.roofs().keeps_dry(centre, part.level)
     }
 
     /// Both vertices of the sector's outer edge have lot terrain above the
@@ -2399,7 +2423,7 @@ fn saved_placed_locations(
             let mut root = object;
             while let Some(parent) = root.transform?.parent {
                 // A rig bone slot binds only when the parent's rig has it.
-                if parent.flags[1] != 0 {
+                if parent.flags[1] != 0 && world.world_pose(root.guid).is_none() {
                     return None;
                 }
                 root = world.get(world.handle_for_guid(parent.guid)?)?;
@@ -2699,10 +2723,12 @@ pub(crate) fn stage_native_world(
             "BOOT_STAGE\tMoved saved stairs to their bottom slots ({settled})"
         );
     }
-    let slots = saved_static_slots(&saved, |key| {
-        crate::slots::read_slot_resource(key, |bytes| Ok(lot::parse_slot_table(bytes)?)).ok()
-    });
-    let mut world = NativeObjects::from_saved_with_slots(objects, slots)?;
+    let slots = saved_static_slots(
+        &saved,
+        |key| crate::slots::read_slot_resource(key, |bytes| Ok(lot::parse_slot_table(bytes)?)).ok(),
+        saved_resting_bone,
+    );
+    let mut world = NativeObjects::from_saved_with_links(objects, slots)?;
     for object in &saved.objects {
         if object.effect {
             world.mark_saved_effect(object.guid);
@@ -4228,6 +4254,26 @@ mod tests {
         Ok(())
     }
 
+    /// The way back from an off-screen place on a road leads through the doors
+    /// of a lot whose scripts want to be asked about them. A script that opens
+    /// every door leaves the answer as it is without questions.
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE"]
+    fn a_way_back_from_the_road_asks_about_the_doors() -> Result<()> {
+        use crate::saved_native_reader::{offscreen_road, shore_places};
+        let _mount = mount_p01()?;
+        // A Sim stands here, in a house with doors to the street.
+        let at = [1022.23553, 11.035907, 1555.9294];
+        let (quiet, asked) = offscreen_road::lane_place(at, 60.0, 2);
+        assert!(quiet.is_some() && asked.is_empty());
+        shore_places::ask_scripts_everywhere();
+        // The outer `None` is a refused search, the inner one finds no place.
+        let (found, asked) = offscreen_road::lane_place(at, 60.0, 2);
+        assert_eq!(found.context("refused")?, quiet.context("refused")?);
+        assert!(!asked.is_empty());
+        Ok(())
+    }
+
     /// The `walk-ad` stop at tick 7247: a Sim looks at another one through
     /// a wall one metre beside a window. The window box does not cover the
     /// hit, so the wall ends the line.
@@ -4394,11 +4440,15 @@ mod tests {
             .iter()
             .filter_map(|object| object.transform.as_ref()?.parent.as_ref())
             .any(|parent| shelf_guids.contains(&parent.object_id) && parent.flags[1] != 0));
-        let matrices = saved_static_slots(&saved, |key| {
-            load(key)
-                .ok()
-                .and_then(|bytes| lot::parse_slot_table(&bytes).ok())
-        });
+        let matrices = saved_static_slots(
+            &saved,
+            |key| {
+                load(key)
+                    .ok()
+                    .and_then(|bytes| lot::parse_slot_table(&bytes).ok())
+            },
+            |_, _| None,
+        );
         let objects: HashMap<_, _> = saved
             .objects
             .iter()
@@ -4406,7 +4456,10 @@ mod tests {
             .collect();
         let mut by_resource = HashMap::new();
         let mut containment_matrices = 0;
-        for &((parent, name), matrix) in &matrices {
+        for &((parent, name, bone), matrix) in &matrices {
+            if bone {
+                continue;
+            }
             let key = objects[&parent].slots.context("missing parent slot key")?;
             let table = by_resource
                 .entry(key)
@@ -4495,6 +4548,46 @@ mod tests {
         assert_eq!(lots, [46, 38]);
         let unsupported = staged.reader.unsupported_calls()?;
         assert_eq!(unsupported.get("World_GetLotType"), None);
+        Ok(())
+    }
+
+    /// The save keeps two objects on rig bones of their owners.
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save and installed slot resources"]
+    fn saved_bone_links_have_a_static_frame() -> Result<()> {
+        let path = std::env::var_os("OPENHOOD_BOOT_SAVE").context("missing save slot")?;
+        let slot = IndexedSaveSlot::open(std::path::Path::new(&path))?;
+        let bytes = slot.active_world_objects()?;
+        let graph = save_objects::parse(&bytes)?;
+        let saved = saved_world_objects::parse(slot.active_world(), &graph)?;
+        let frames: HashMap<_, _> = saved_static_slots(
+            &saved,
+            |key| {
+                crate::slots::find_slot_resource(key, |bytes| Ok(lot::parse_slot_table(bytes)?))
+                    .ok()?
+            },
+            saved_resting_bone,
+        )
+        .into_iter()
+        .collect();
+        let links = saved.objects.iter().filter_map(|object| {
+            let parent = object.transform.as_ref()?.parent.as_ref()?;
+            (parent.flags[1] != 0).then_some((object, parent))
+        });
+        let mut count = 0;
+        for (object, parent) in links {
+            let frame = frames.get(&(parent.object_id, parent.slot_hash, true));
+            eprintln!(
+                "{:016X} on {:016X}: effect {}, script {}, {frame:?}",
+                object.guid,
+                parent.object_id,
+                object.effect,
+                object.script.is_some()
+            );
+            assert!(frame.is_some(), "{:016X}", object.guid);
+            count += 1;
+        }
+        assert_eq!(count, 2);
         Ok(())
     }
 

@@ -29,6 +29,7 @@ impl NativeObjects {
 
     /// The current local transform and the world-space reference frame
     /// used to turn a requested world transform into a new local offset.
+    /// That frame composes the static slot frames, never an animated joint.
     pub fn edit_frame(&self, guid: u64) -> Option<(NativeTransform, Option<NativeTransform>)> {
         let handle = self.handle_for_guid(guid)?;
         let state = self.get(handle)?;
@@ -37,13 +38,10 @@ impl NativeObjects {
             return Some((state.world_transform()?, None));
         };
         let (owner, slot) = self.binding(handle, parent.guid)?;
+        let slot = self.record_frames.get(&handle).unwrap_or(&slot);
         Some((
             local,
-            Some(
-                owner
-                    .transform
-                    .compose_child(NativeTransform::from_slot(&slot)),
-            ),
+            Some(owner.body.compose_child(NativeTransform::from_slot(slot))),
         ))
     }
 

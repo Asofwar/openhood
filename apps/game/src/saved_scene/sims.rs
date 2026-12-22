@@ -81,6 +81,16 @@ struct Input {
     model: Option<model::Model>,
 }
 
+/// Marks an error of a Sim's model, which the next frame would meet again.
+#[derive(Clone, Copy, Debug)]
+struct BadModel;
+
+impl std::fmt::Display for BadModel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("unusable Sim model")
+    }
+}
+
 struct Collector<'a> {
     vfs: &'a Vfs,
     has_root: &'a dyn Fn(i32) -> bool,
@@ -197,7 +207,8 @@ impl Collector<'_> {
                 };
                 let model = unsafe { actor.model.as_ref() }
                     .map(|data| unsafe { model::Model::copy(data, self.vfs) })
-                    .transpose()?;
+                    .transpose()
+                    .context(BadModel)?;
                 ensure!(
                     model.is_some() || (self.active)(actor.handle, actor.guid),
                     "missing Sim model on initial upload"

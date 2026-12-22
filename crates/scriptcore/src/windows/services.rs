@@ -257,6 +257,12 @@ pub extern "system" fn oh_take_ui_control_v1() -> UiControlV1 {
     services().take_control()
 }
 
+#[allow(unsafe_code)]
+#[no_mangle]
+pub extern "system" fn oh_ui_quit_requested_v1() -> u32 {
+    services().control.quit
+}
+
 pub(crate) fn advance() {
     let pending = std::mem::take(&mut services().pending);
     if pending.remove_startup {
@@ -376,6 +382,27 @@ mod tests {
         // A later drag to the once requested size is not a requested change.
         state.display_changed([1280, 720, 60, 0], [1920, 1080, 60, 0]);
         assert_eq!(state.pending.display, None);
+    }
+
+    #[test]
+    fn a_request_outlives_the_time_the_window_only_asks_for_the_exit() {
+        // The real exports and the state they share.
+        set_resolution(1920, 1080, 60, false);
+        for _ in 0..SETTLE_FRAMES * 4 {
+            assert_eq!(oh_ui_quit_requested_v1(), 0);
+        }
+        quit();
+        assert_eq!(oh_ui_quit_requested_v1(), 1);
+        let control = oh_take_ui_control_v1();
+        assert_eq!(
+            [control.quit, control.width, control.height],
+            [1, 1920, 1080]
+        );
+        assert_eq!(oh_ui_quit_requested_v1(), 0);
+        // The scripts still learn that the window has changed its mode.
+        display_changed([1280, 720, 60, 0], [1920, 1080, 60, 0]);
+        let display = std::mem::take(&mut services().pending).display;
+        assert_eq!(display, Some(([1280, 720, 60, 0], [1920, 1080, 60, 0])));
     }
 
     #[test]

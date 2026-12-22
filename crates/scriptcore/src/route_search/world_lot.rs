@@ -460,6 +460,33 @@ impl LotView {
         point: LotPoint,
         floor_test: bool,
     ) -> Result<i32, Unsupported> {
+        self.floor_level_by(point, floor_test, |level| self.floor(point, level))
+    }
+
+    /// [`Self::floor_level`] of a point outside the lot, where the floors lie
+    /// as in [`Self::nearest_level_over_terrain`].
+    #[cfg(native_stubs)]
+    pub(crate) fn floor_level_over_terrain(
+        &self,
+        point: LotPoint,
+        terrain: f32,
+    ) -> Result<i32, Unsupported> {
+        self.floor_level_by(point, false, self.floors_over(terrain))
+    }
+
+    /// The floor of each level where the world terrain is `terrain`.
+    #[cfg(native_stubs)]
+    fn floors_over(&self, terrain: f32) -> impl Fn(i32) -> Result<f64, Unsupported> {
+        let base = terrain - self.origin[1];
+        move |level| Ok(f64::from(base + 3. * level as f32))
+    }
+
+    fn floor_level_by(
+        &self,
+        point: LotPoint,
+        floor_test: bool,
+        height: impl Fn(i32) -> Result<f64, Unsupported>,
+    ) -> Result<i32, Unsupported> {
         let boundary = if self.special {
             NO_WATER_BOUNDARY
         } else {
@@ -467,7 +494,7 @@ impl LotView {
         };
         let limit = f64::from(point.y) + f64::from(FLOOR_SNAP);
         for level in (self.lowest..=self.highest).rev() {
-            let floor = self.floor(point, level)?;
+            let floor = height(level)?;
             if !(limit > floor) || (level > 0 && !(point.y > boundary)) {
                 continue;
             }
@@ -506,10 +533,7 @@ impl LotView {
         point: LotPoint,
         terrain: f32,
     ) -> Result<i32, Unsupported> {
-        let base = terrain - self.origin[1];
-        self.nearest_level_by(point, false, |level| {
-            Ok(f64::from(base + 3. * level as f32))
-        })
+        self.nearest_level_by(point, false, self.floors_over(terrain))
     }
 
     fn nearest_level_by(

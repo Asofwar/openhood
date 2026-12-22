@@ -100,9 +100,11 @@ impl Level {
         self.insert(0, square, &edit);
     }
 
-    /// Insert at a node known to intersect the footprint. Old masks in a
-    /// leaf coarser than [`LEAF`] are whole and cover every child when that
-    /// leaf becomes a branch. The smallest leaf keeps its partial masks.
+    /// Insert at a node known to intersect the footprint. A leaf coarser than
+    /// [`LEAF`] gets whole masks only, but one that was merged can have
+    /// partial ones. When it becomes a branch, every old mask covers every
+    /// child: a mask from a merge has cells in all four of them. The smallest
+    /// leaf keeps its partial masks.
     fn insert(&mut self, node: usize, square: Square, edit: &Insert<'_>) {
         let mut children = match self.nodes[node].clone() {
             Node::Branch(children) => children,
@@ -176,13 +178,15 @@ impl Level {
 
     fn remove(&mut self, node: usize, removed: &[bool]) -> Change {
         match self.nodes[node].clone() {
-            Node::Leaf { range, .. } => {
+            Node::Leaf { header: old, range } => {
                 let drop =
                     |item: &LevelMaskRef| removed.get(item.level_index as usize) == Some(&true);
                 if !self.masks[range.clone()].iter().any(drop) {
                     return Change::Same;
                 }
                 let start = self.masks.len();
+                // Only squares that are not homogeneous yet are looked at again.
+                // In a merged leaf the others may be so by its first quarter.
                 let mut header = HOMOGENEOUS;
                 for index in range {
                     let item = self.masks[index];
@@ -192,7 +196,7 @@ impl Level {
                     }
                 }
                 self.nodes[node] = Node::Leaf {
-                    header,
+                    header: old | header,
                     range: start..self.masks.len(),
                 };
                 if start == self.masks.len() {
