@@ -235,13 +235,18 @@ pub(crate) fn audit(
             // Resource lookup retries a catalog key in the paired group.
             for key in manager_key::candidates(key) {
                 let data = if let Some(entry) = catalogs.get(&key) {
-                    world.read(entry)?
+                    Some(world.read(entry)?)
                 } else if let Some(resource) = vfs.get(&key) {
-                    vfs.read(&resource)?
+                    // A key that a patch only removes still exists.
+                    let removed = vfs.is_removed(&resource)?;
+                    (!removed).then(|| vfs.read(&resource)).transpose()?
                 } else {
                     continue;
                 };
-                objd::model_link(&data).with_context(|| format!("read catalog resource {key}"))?;
+                if let Some(data) = data {
+                    objd::model_link(&data)
+                        .with_context(|| format!("read catalog resource {key}"))?;
+                }
                 return Ok(*entry.insert(true));
             }
             Ok(*entry.insert(false))
@@ -421,6 +426,38 @@ mod tests {
 
     use super::*;
     use crate::{save_slot::IndexedSaveSlot, saved_world_objects};
+
+    #[cfg(native_stubs)]
+    #[test]
+    fn a_catalog_that_a_patch_removed_still_counts_as_the_primary_one() -> Result<()> {
+        let catalog = Tgi {
+            type_id: types::OBJD,
+            group: 0,
+            instance: 3,
+        };
+        let request = SubstitutionRequest {
+            guid: 1,
+            group_id: 2,
+            catalog: Some(catalog),
+            alternate: Tgi {
+                instance: 4,
+                ..catalog
+            },
+            visual: None,
+            signatures: SavedSignatures::default(),
+        };
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("patch.package");
+        std::fs::write(&path, crate::object_audio::tests::marker_package(catalog)?)?;
+        let vfs = Vfs::new(vec![oh_vfs::Source::new(path, 0)])?;
+        assert!(vfs.is_removed(&vfs.get(&catalog).context("missing key")?)?);
+
+        let world = Package::from_bytes(oh_dbpf::PackageWriter::new().finish()?)?;
+        let report = audit(&[request], &world, &vfs, &InstalledSignatures::default())?;
+        assert_eq!((report.refreshed_catalogs, report.unresolved), (1, 0));
+        assert_eq!(report.confirmed_count(), Some(0));
+        Ok(())
+    }
 
     #[test]
     fn alternate_catalog_is_used_only_after_both_native_checks_fail() -> Result<()> {

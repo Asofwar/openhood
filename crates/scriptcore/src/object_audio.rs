@@ -1458,7 +1458,7 @@ pub(crate) mod tests {
     }
 
     /// A package whose only record is a suppression marker.
-    fn marker_package(key: Tgi) -> Result<Vec<u8>> {
+    pub(crate) fn marker_package(key: Tgi) -> Result<Vec<u8>> {
         let mut package = PackageWriter::new();
         package.add(key, &[0], false)?;
         let mut bytes = package.finish()?;
