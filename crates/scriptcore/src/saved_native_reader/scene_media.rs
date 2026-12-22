@@ -12,7 +12,7 @@ use std::{
     },
 };
 
-mod video;
+pub(super) mod video;
 pub(super) use video::{collect_finished, deliver_finished};
 pub(crate) use video::{play, play_named, stop};
 

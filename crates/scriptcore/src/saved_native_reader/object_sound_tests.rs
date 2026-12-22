@@ -232,6 +232,92 @@ fn installed_ghost_locomotion_starts_a_positional_voice_without_retaining_it() -
     Ok(())
 }
 
+/// Every voice event the scripts name and every suffix the sim modifier
+/// adds to it. An event may be missing or closed, but never unsupported.
+#[test]
+#[ignore = "requires OPENHOOD_GAME_DIR and OPENHOOD_BOOT_SCRATCH for installed audio"]
+fn installed_script_voices_are_supported_for_every_sim() -> Result<()> {
+    let mut names: Vec<String> = [
+        "snoreA",
+        "snoreC",
+        "playtag_runA",
+        "playtag_runC",
+        "playchase_meanC",
+        "mean_chasedA",
+        "mean_chasedC",
+        "shower_singA",
+        "shower_singC",
+        "shower_sing_procA",
+        "shower_sing_procC",
+    ]
+    .map(|name| format!("vo_{name}"))
+    .into();
+    for style in ["norm", "sloppy"] {
+        for pet in ["", "G", "K", "R", "D", "S"] {
+            names.push(format!("vo_give_treat_{style}{pet}"));
+        }
+    }
+    for target in ["toddler", "sim"] {
+        for style in ["", "_sloppy"] {
+            for pet in ["S", "D"] {
+                names.push(format!("vo_lick_{target}{style}{pet}"));
+            }
+        }
+    }
+    for country in ["c", "e", "f"] {
+        for lesson in ["A", "_badA", "_romA", "_rom_badA", "C", "_badC"] {
+            names.push(format!("vo_sing_learn{country}{lesson}"));
+        }
+        for song in ["romer", "frnder"] {
+            for mood in ["frndlyA", "borA", "frndlyC", "borC"] {
+                names.push(format!("vo_sing_{song}_{country}_{mood}"));
+            }
+        }
+    }
+    for bird in ["a", "b", "c"] {
+        for speech in ["angry", "greet", "happy", "love", "scared", "song"] {
+            for age in ["A", "C"] {
+                names.push(format!("vo_bird_teach_lp{bird}_{speech}{age}"));
+            }
+        }
+    }
+    let mut suffixes: Vec<String> = ["ka", "ra", "ga", "da", "sa", "wa", "ha", "rr"]
+        .map(String::from)
+        .into();
+    for sim in ["b", "p", "c", "m", "f"] {
+        for voice in ["", "a", "b", "c"] {
+            suffixes.push(format!("{sim}{voice}"));
+        }
+    }
+    let vfs = crate::resources::player_vfs()?;
+    // An empty name is no event either.
+    let empty = crate::object_audio::resolve(vfs, "", Some(3))?;
+    assert!(matches!(empty, Source::Unplayable));
+    let (mut playable, mut absent) = (0, 0);
+    let mut unsupported = Vec::new();
+    for name in &names {
+        let mut found = false;
+        for suffix in &suffixes {
+            let event = format!("{name}_{suffix}");
+            match crate::object_audio::resolve(vfs, &event, Some(3))? {
+                Source::Resident(_) => {
+                    found = true;
+                    playable += 1;
+                }
+                Source::Unsupported(check) => unsupported.push(format!("{event}: {check}")),
+                _ => absent += 1,
+            }
+        }
+        if !found {
+            eprintln!("no voice for {name}");
+        }
+    }
+    eprintln!("{playable} playable, {absent} without a voice");
+    assert!(unsupported.is_empty(), "{unsupported:?}");
+    assert!(playable > 0);
+    Ok(())
+}
+
 #[test]
 fn an_unplayable_event_keeps_its_id_and_completes_without_a_refusal() -> Result<()> {
     let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
@@ -413,16 +499,17 @@ fn a_refused_request_names_the_check_and_its_arguments() {
         entry: START,
         owner: OWNER,
         target: None,
-        name: "shot",
-        flags: 2,
+        name: "base_tv",
+        flags: 1,
     };
     assert_eq!(
-        request.refusal_line("flags", ""),
-        "AUDIO_FAIL entry=Audio_StartObjectSoundImpl check=flags object=000000000000002A \
-         target=none name=\"shot\" flags=2"
+        request.refusal_line("base_tv", ""),
+        "AUDIO_FAIL entry=Audio_StartObjectSoundImpl check=base_tv object=000000000000002A \
+         target=none name=\"base_tv\" flags=1"
     );
     let request = SoundRequest {
         target: Some(7),
+        name: "shot",
         flags: 0,
         ..request
     };
@@ -558,6 +645,297 @@ fn an_ended_array_child_does_not_take_a_later_sound_with_its_id_along() -> Resul
     });
     assert_eq!(sound_arrays::stop(array), 1);
     update(|reader| assert!(reader.sounds.is_active(child)));
+    assert!(can_post_load(mounted.handle()));
+    Ok(())
+}
+
+/// The scripts' speed levels: paused, normal, double and triple.
+fn at_speed(level: i32) {
+    crate::game_time::set_level(level);
+}
+
+#[test]
+fn a_new_voice_ends_the_objects_earlier_voices_and_no_other_sound() -> Result<()> {
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let mounted = mount()?;
+    for event in ["vo_snore", "vo_laugh", "shot"] {
+        insert_silent(event);
+    }
+    for level in [1, 2] {
+        at_speed(level);
+        let snore = start_object_sound(OWNER, "vo_snore", 0, START);
+        let shot = start_object_sound(OWNER, "shot", 0, START);
+        let laugh = start_object_sound(OWNER, "vo_laugh", 0, START);
+        assert!(snore != 0 && shot != 0 && laugh != 0);
+        assert_eq!(finished(), [(snore, Some(OWNER))]);
+        stop_object_sound(OWNER, None);
+        finished();
+    }
+    at_speed(1);
+    assert!(can_post_load(mounted.handle()));
+    Ok(())
+}
+
+#[test]
+fn a_voice_started_on_pause_leaves_the_earlier_voice() -> Result<()> {
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let mounted = mount()?;
+    insert_silent("vo_snore");
+    insert_silent("vo_laugh");
+    at_speed(0);
+    assert_eq!(start_object_sound(OWNER, "vo_snore", 0, START), 1);
+    assert_eq!(start_object_sound(OWNER, "vo_laugh", 0, START), 2);
+    at_speed(1);
+    assert!(finished().is_empty());
+    assert!(can_post_load(mounted.handle()));
+    Ok(())
+}
+
+#[test]
+fn at_triple_speed_a_voice_needs_an_object_without_sounds() -> Result<()> {
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let mounted = mount()?;
+    insert_silent("vo_snore");
+    insert_silent("shot");
+    at_speed(3);
+    let shot = start_object_sound(OWNER, "shot", 0, START);
+    assert_ne!(shot, 0);
+    for retain in [0, 1] {
+        assert_eq!(start_object_sound(OWNER, "vo_snore", retain, START), 0);
+    }
+    // The rule is for voices only.
+    assert_ne!(start_object_sound(OWNER, "shot", 0, START), 0);
+    stop_object_sound(OWNER, None);
+    finished();
+    assert_ne!(start_object_sound(OWNER, "vo_snore", 0, START), 0);
+    at_speed(1);
+    assert!(can_post_load(mounted.handle()));
+    Ok(())
+}
+
+#[test]
+fn a_voice_without_a_playable_event_completes_and_still_ends_the_earlier_one() -> Result<()> {
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let mounted = mount()?;
+    insert_silent("vo_snore");
+    update(|reader| {
+        reader
+            .sound_sources
+            .insert("vo_missing".into(), Source::Unplayable);
+    });
+    at_speed(1);
+    let snore = start_object_sound(OWNER, "vo_snore", 0, START);
+    let missing = start_object_sound(OWNER, "vo_missing", 0, START);
+    let mut ended = finished();
+    ended.sort_unstable();
+    assert_eq!(ended, [(snore, Some(OWNER)), (missing, Some(OWNER))]);
+    assert!(can_post_load(mounted.handle()));
+    Ok(())
+}
+
+#[test]
+fn a_playing_video_keeps_its_sound_while_its_object_is_out_of_the_scene() -> Result<()> {
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let mounted = mount()?;
+    let owner = create_model(false, true)?;
+    add_object_to_scene(owner);
+    let mut ids = Vec::new();
+    update(|reader| {
+        // One video with a sound track and one without.
+        let clip = oh_audio::ResidentPcm::new(vec![0.; 16].into(), 48_000, Some(0)).unwrap();
+        for track in [Some(clip), None] {
+            ids.push(scene_media::video::start_sound(reader, owner, track));
+        }
+    });
+    remove_object_from_manager(owner);
+    add_object_to_scene(owner);
+    assert!(finished().is_empty());
+    update(|reader| {
+        assert!(ids.iter().all(|&id| reader.sounds.is_active(id)));
+        // Nothing looked the name up as an event of the catalog.
+        assert!(reader.sound_sources.is_empty());
+    });
+    stop_object_sound(owner, Some(ids[0]));
+    assert_eq!(finished(), [(ids[0], Some(owner))]);
+    assert!(can_post_load(mounted.handle()));
+    Ok(())
+}
+
+fn insert_loops(events: &[&str]) {
+    update(|reader| {
+        for &event in events {
+            reader.sound_sources.insert(
+                event.into(),
+                Source::Resident(crate::object_audio::Resident::silent_loop(LONG_FADE)),
+            );
+        }
+    });
+}
+
+#[test]
+fn a_replaced_voice_fades_out_in_its_place_and_completes_once() -> Result<()> {
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let mounted = mount()?;
+    insert_loops(&["vo_snore", "vo_laugh", "hum"]);
+    at_speed(1);
+    let snore = start_object_sound(OWNER, "vo_snore", 0, START);
+    for _ in 0..6 {
+        assert_ne!(start_object_sound(OWNER, "hum", 0, START), 0);
+    }
+    let laugh = start_object_sound(OWNER, "vo_laugh", 0, START);
+    assert_ne!(laugh, 0);
+    // The fading voice still takes one of the object's eight places.
+    assert!(finished().is_empty());
+    assert_eq!(start_object_sound(OWNER, "hum", 0, START), 0);
+    fade_out();
+    assert_eq!(finished(), [(snore, Some(OWNER))]);
+    fade_out();
+    assert!(finished().is_empty());
+    update(|reader| {
+        assert!(!reader.sounds.complete(snore));
+        assert!(reader.sounds.is_active(laugh));
+    });
+    assert_ne!(start_object_sound(OWNER, "hum", 0, START), 0);
+    assert!(can_post_load(mounted.handle()));
+    Ok(())
+}
+
+const WITH_FLAGS: &str = "Audio_StartObjectSoundWithFlagsImpl";
+
+#[test]
+fn flag_two_skips_the_camera_range_and_frees_the_id_when_the_sound_ends() -> Result<()> {
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let mounted = mount()?;
+    insert_silent("piano");
+    update(|reader| {
+        reader.applied_camera = Some(SavedCameraView {
+            eye: [900., 0., 0.],
+            target: [0.; 3],
+        });
+    });
+    // Only the two lowest flags are read.
+    assert_eq!(start_object_sound(OWNER, "piano", 4, WITH_FLAGS), 0);
+    // More starts than the object has places: every end frees one.
+    for flags in [2, 3].repeat(5) {
+        let id = start_object_sound(OWNER, "piano", flags, WITH_FLAGS);
+        assert_ne!(id, 0);
+        update(|reader| reader.sounds.advance_frames(100));
+        assert_eq!(finished(), [(id, Some(OWNER))]);
+        update(|reader| assert!(!reader.sounds.complete(id)));
+    }
+    assert!(can_post_load(mounted.handle()));
+    Ok(())
+}
+
+#[test]
+fn a_sound_with_flag_two_plays_on_while_its_object_is_out_of_the_scene() -> Result<()> {
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let mounted = mount()?;
+    insert_loops(&["piano"]);
+    for flags in [2, 3] {
+        let owner = create_model(false, true)?;
+        add_object_to_scene(owner);
+        let id = start_object_sound(owner, "piano", flags, WITH_FLAGS);
+        assert_ne!(id, 0);
+        remove_object_from_manager(owner);
+        fade_out();
+        assert!(finished().is_empty());
+        add_object_to_scene(owner);
+        update(|reader| assert!(reader.sounds.is_active(id)));
+        stop_object_sound(owner, Some(id));
+        fade_out();
+        assert_eq!(finished(), [(id, Some(owner))]);
+    }
+    assert!(can_post_load(mounted.handle()));
+    Ok(())
+}
+
+#[test]
+fn an_inactive_object_keeps_a_flag_two_request_as_an_ordinary_retained_one() -> Result<()> {
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let mounted = mount()?;
+    insert_loops(&["piano"]);
+    for flags in [2, 3] {
+        let owner = create_model(false, true)?;
+        let id = start_object_sound(owner, "piano", flags, WITH_FLAGS);
+        assert_ne!(id, 0);
+        update(|reader| {
+            assert_eq!(reader.sounds.pending(owner).next(), Some((id, "piano")));
+        });
+        add_object_to_scene(owner);
+        update(|reader| assert!(reader.sounds.pending(owner).next().is_none()));
+        // The flag is not kept with the request: leaving stops the sound.
+        remove_object_from_manager(owner);
+        fade_out();
+        assert_eq!(finished(), [(id, Some(owner))]);
+        add_object_to_scene(owner);
+        update(|reader| assert!(reader.sounds.is_active(id)));
+    }
+    assert!(can_post_load(mounted.handle()));
+    Ok(())
+}
+
+#[test]
+fn a_video_whose_sound_ends_first_leaves_its_place_to_the_next_ones() -> Result<()> {
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let mounted = mount()?;
+    let clip = oh_audio::ResidentPcm::new(vec![0.; 16].into(), 48_000, None).unwrap();
+    for _ in 0..10 {
+        let mut id = 0;
+        update(|reader| {
+            id = scene_media::video::start_sound(reader, OWNER, Some(clip.clone()));
+            reader.sounds.advance_frames(100);
+        });
+        assert_ne!(id, 0);
+        assert_eq!(finished(), [(id, Some(OWNER))]);
+        // The picture ends later and stops the sound it had.
+        stop_object_sound(OWNER, Some(id));
+        assert!(finished().is_empty());
+    }
+    assert!(can_post_load(mounted.handle()));
+    Ok(())
+}
+
+/// The gift pile starts an empty name on a sim the player does not control.
+#[test]
+fn an_empty_name_takes_an_id_and_completes_without_a_voice() -> Result<()> {
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let mounted = mount()?;
+    for flags in [0, 1, 2] {
+        let id = start_object_sound(OWNER, "", flags, START);
+        assert_ne!(id, 0);
+        assert_eq!(finished(), [(id, Some(OWNER))]);
+        update(|reader| assert!(!reader.sounds.complete(id)));
+    }
+    update(|reader| {
+        reader.applied_camera = Some(SavedCameraView {
+            eye: [900., 0., 0.],
+            target: [0.; 3],
+        });
+    });
+    assert_eq!(start_object_sound(OWNER, "", 0, START), 0);
+    assert!(can_post_load(mounted.handle()));
+    Ok(())
+}
+
+#[test]
+fn at_triple_speed_a_returning_voice_is_dropped_behind_another_sound() -> Result<()> {
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let mounted = mount()?;
+    insert_loops(&["vo_shower", "hum"]);
+    for (first, second, voice_stays) in [("vo_shower", "hum", true), ("hum", "vo_shower", false)] {
+        let owner = create_model(false, true)?;
+        let ids = [first, second].map(|name| start_object_sound(owner, name, 1, START));
+        at_speed(3);
+        add_object_to_scene(owner);
+        at_speed(1);
+        // The dropped voice sends no completion.
+        assert!(finished().is_empty());
+        update(|reader| {
+            assert!(reader.sounds.is_active(ids[0]));
+            assert_eq!(reader.sounds.is_active(ids[1]), voice_stays);
+        });
+    }
     assert!(can_post_load(mounted.handle()));
     Ok(())
 }

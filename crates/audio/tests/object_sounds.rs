@@ -781,6 +781,25 @@ fn a_voice_out_of_range_waits_five_seconds_for_the_listener() {
 }
 
 #[test]
+fn a_record_keeps_the_requested_name_apart_from_the_event_it_plays() {
+    let mut sounds = ObjectSounds::default();
+    let id = sounds.reserve_event(1, "vo_song", true);
+    sounds.set_event(1, id, "vo_song_f");
+    assert!(sounds.set_playlist(Some(1), id));
+    let clip = ResidentPcm::new(vec![0.; 16].into(), 48_000, None).unwrap();
+    assert!(sounds.play_resident(1, id, clip, 1.));
+    sounds.advance_frames(100);
+    // The next sample comes from the event that plays.
+    assert_eq!(sounds.take_restarts(), [(id, "vo_song_f".to_owned())]);
+    assert!(sounds.end_restart(id));
+    sounds.process_completions();
+    sounds.deactivate(1);
+    sounds.reactivate(1);
+    // The object's return starts the name the script asked for.
+    assert_eq!(sounds.pending(1).collect::<Vec<_>>(), [(id, "vo_song")]);
+}
+
+#[test]
 fn a_playlist_continues_on_the_same_id_until_stopped() {
     let shot = ResidentPcm::new(Arc::from([0.25; 4]), 48_000, None).unwrap();
     let mut sounds = ObjectSounds::default();
