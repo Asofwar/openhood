@@ -285,7 +285,7 @@ fn side_edges(from: [f32; 2], to: [f32; 2]) -> Vec<[[i32; 2]; 2]> {
 }
 
 /// Tile triangles of the lot that the outline touches, within the lot.
-pub(super) fn sectors(
+pub(in crate::saved_native_reader) fn sectors(
     lot: &LotView,
     level: i32,
     shape: &[[f32; 2]],

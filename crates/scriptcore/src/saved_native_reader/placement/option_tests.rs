@@ -2593,7 +2593,7 @@ fn installed(catalog: Tgi) -> u64 {
 }
 
 /// Mounts the save in `OPENHOOD_BOOT_SAVE` with its routing grid.
-pub(super) fn with_p01(run: impl FnOnce(&Arc<Package>)) {
+pub(in crate::saved_native_reader) fn with_p01(run: impl FnOnce(&Arc<Package>)) {
     extern "system" fn no_xml(_: *const u8, _: usize) -> *mut std::ffi::c_void {
         std::ptr::null_mut()
     }
