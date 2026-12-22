@@ -2,6 +2,7 @@ use std::sync::{
     mpsc::{self, Receiver, TryRecvError},
     Arc,
 };
+use std::time::{Duration, Instant};
 
 use anyhow::{ensure, Context, Result};
 use glam::Vec3;
@@ -21,6 +22,8 @@ const MAX_RESOLUTION: u32 = 512;
 const FACE_COUNT: usize = 6;
 const CAMERA_BYTES: u64 = 64;
 const CLEAR_CHANNEL: f64 = 32.0 / 255.0;
+/// The filter takes about 3 ms, and a fade changes it with every frame.
+const REFILTER_EVERY: Duration = Duration::from_millis(250);
 const DIFFUSE_SWAP_BYTES: u64 = 2 * 4 * FACE_COUNT as u64 * 32 * 32;
 
 struct Face {
@@ -60,6 +63,23 @@ pub struct SceneProbe {
     sky: Option<ExteriorSky>,
     raw_capture_color: bool,
     diffuse_filter: [f32; 2],
+    /// The unfiltered faces of the last capture.
+    captured: Option<[Vec<[u8; 4]>; FACE_COUNT]>,
+    refilter: Refilter,
+}
+
+/// When the last capture gets a changed filter.
+#[derive(Default)]
+struct Refilter(Option<Instant>);
+
+impl Refilter {
+    fn changed(&mut self, now: Instant) {
+        self.0.get_or_insert(now + REFILTER_EVERY);
+    }
+
+    fn take_due(&mut self, now: Instant) -> bool {
+        self.0.take_if(|due| *due <= now).is_some()
+    }
 }
 
 impl SceneProbe {
@@ -146,6 +166,8 @@ impl SceneProbe {
             sky: None,
             raw_capture_color: false,
             diffuse_filter: diffuse_probe::STOCK_FILTER,
+            captured: None,
+            refilter: Refilter::default(),
         })
     }
 
@@ -215,18 +237,20 @@ impl SceneProbe {
         self.raw_capture_color = raw;
     }
 
-    /// Select saturation and grayscale intensity before quantization.
-    /// Returns true when a configured probe needs a fresh capture.
-    pub fn set_diffuse_filter(&mut self, filter: [f32; 2]) -> bool {
+    /// Select saturation and grayscale intensity before quantization. The next
+    /// [`Self::poll`] applies them to the last capture, and one that is still
+    /// running takes them at its end.
+    pub fn set_diffuse_filter(&mut self, filter: [f32; 2]) {
         let mut next = diffuse_probe::STOCK_FILTER;
         for (component, value) in next.iter_mut().zip(filter) {
             if value.is_finite() && value >= 0. {
                 *component = value;
             }
         }
-        let changed = self.diffuse_filter != next;
+        if self.diffuse_filter != next {
+            self.refilter.changed(Instant::now());
+        }
         self.diffuse_filter = next;
-        changed && self.diffuse.is_some()
     }
 
     fn capture_sky_bytes(&self) -> u64 {
@@ -298,6 +322,13 @@ impl SceneProbe {
         (device, queue): (&Device, &Queue),
         preview: &PreviewRenderer,
     ) -> Result<bool> {
+        if self.refilter.take_due(Instant::now()) {
+            if let Some(pixels) = self.captured.take() {
+                let filtered = self.filter_diffuse((device, queue), &pixels);
+                self.captured = Some(pixels);
+                filtered?;
+            }
+        }
         let Some(pending) = &self.pending else {
             return Ok(false);
         };
@@ -319,19 +350,31 @@ impl SceneProbe {
             });
         self.readback.unmap();
         let pixels = pixels?;
-        let diffuse = self.diffuse.as_ref().map(|state| {
-            let [top, bottom] = state.dome;
-            diffuse_probe::prepare(&pixels, self.resolution, top, bottom, self.diffuse_filter)
-        });
-        let prepared = probe_mips::prepare(pixels, self.resolution)?;
+        let prepared = probe_mips::prepare(pixels.clone(), self.resolution)?;
         self.cube = Some(preview.upload_cube(device, queue, &prepared)?);
-        if let Some((state, prepared)) = self.diffuse.as_mut().zip(diffuse) {
-            let cube = prepared.context("filter exterior diffuse capture")?;
-            state.captured = Some(cube_texture_view(&upload_cube_texture(
-                device, queue, &cube,
-            )?));
-        }
+        let filtered = self.filter_diffuse((device, queue), &pixels);
+        self.captured = Some(pixels);
+        self.refilter = Refilter::default();
+        filtered?;
         Ok(true)
+    }
+
+    fn filter_diffuse(
+        &mut self,
+        (device, queue): (&Device, &Queue),
+        pixels: &[Vec<[u8; 4]>; FACE_COUNT],
+    ) -> Result<()> {
+        let Some(state) = &mut self.diffuse else {
+            return Ok(());
+        };
+        let [top, bottom] = state.dome;
+        let cube =
+            diffuse_probe::prepare(pixels, self.resolution, top, bottom, self.diffuse_filter)
+                .context("filter exterior diffuse capture")?;
+        state.captured = Some(cube_texture_view(&upload_cube_texture(
+            device, queue, &cube,
+        )?));
+        Ok(())
     }
 
     fn read_faces(&self) -> Result<[Vec<[u8; 4]>; FACE_COUNT]> {
@@ -537,6 +580,79 @@ mod tests {
             center: [0., 30., 8.],
             radius: 6.,
         }
+    }
+
+    #[test]
+    fn a_fade_has_the_same_steps_at_every_frame_rate() {
+        let start = Instant::now();
+        let steps = |rate: u32| {
+            let mut refilter = Refilter::default();
+            let frames = (0..6 * rate).map(|n| (n, start + Duration::from_secs(1) * n / rate));
+            let due = frames.filter(|&(n, now)| {
+                if n < 5 * rate {
+                    refilter.changed(now);
+                }
+                refilter.take_due(now)
+            });
+            due.count()
+        };
+        let steps = [20, 30, 60].map(steps);
+        assert!(steps.iter().all(|n| (17..=20).contains(n)), "{steps:?}");
+    }
+
+    #[test]
+    #[ignore = "requires a local wgpu adapter"]
+    fn a_new_filter_uses_the_faces_of_the_last_capture() -> Result<()> {
+        let instance = Instance::new(InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+        let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+        let gpu = (&device, &queue);
+        let preview = PreviewRenderer::new(&device, &queue);
+        let renderer = SceneRenderer::new(&device, &preview, CascadeSettings::default())?;
+        let mut probe = SceneProbe::new(&device, &preview, 16)?;
+        let gray = || PreparedTexture {
+            size: [1, 1],
+            row_pitch: 4,
+            layout: PixelLayout::Rgba8,
+            data: vec![128, 128, 128, 255],
+        };
+        let fallback = PreparedCube {
+            faces: std::array::from_fn(|_| vec![gray()]),
+        };
+        probe.configure_exterior_diffuse([[0.5; 3]; 2], fallback)?;
+        let camera = CameraView::look_at([0., 0., 3.], [0.; 3], 1., [0.1, 100.])?;
+        let scene = SceneBatches {
+            surfaces: &[],
+            objects: None,
+        };
+        let light = SceneLight::default();
+        // Without a capture there is nothing to filter yet.
+        probe.set_diffuse_filter([0.1, 0.5]);
+        assert!(!probe.poll(gpu, &preview)?);
+        assert!(!probe.has_captured_exterior_diffuse());
+        renderer.capture_probe(gpu, &preview, &mut probe, (&camera, 0.), &scene, light)?;
+        // A change during the capture is part of its result.
+        probe.set_diffuse_filter([0.2, 0.5]);
+        assert!(probe.is_pending());
+        device.poll(PollType::wait_indefinitely())?;
+        assert!(probe.poll(gpu, &preview)?);
+        let first = probe.diffuse_cube().cloned();
+        // A fade filters now and then, and its last value counts.
+        let mut cubes = vec![first];
+        for frame in 0..60_u8 {
+            let faded = f32::from(frame.min(30)) / 30.;
+            probe.set_diffuse_filter([0.2 + 0.6 * faded, 0.5]);
+            std::thread::sleep(Duration::from_millis(10));
+            assert!(!probe.poll(gpu, &preview)?);
+            assert!(!probe.is_pending());
+            let cube = probe.diffuse_cube().cloned();
+            if cubes.last() != Some(&cube) {
+                cubes.push(cube);
+            }
+        }
+        // The fade takes at least 300 ms, and slow sleeps only add steps.
+        assert!((3..10).contains(&cubes.len()), "{} cubes", cubes.len());
+        Ok(())
     }
 
     #[test]

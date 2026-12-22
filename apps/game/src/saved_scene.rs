@@ -1537,6 +1537,7 @@ struct SavedSceneRenderer {
     screen_effect: Option<Result<screen_effect::ScreenEffect, String>>,
     target: RenderTarget,
     detail_target: Option<RenderTarget>,
+    object_budget: u64,
     /// The lot is only being made ready: it loads, but draws no picture.
     unseen: bool,
     lots: BTreeMap<u64, (LotState, OpenLot, sims::Scene)>,
@@ -1589,6 +1590,7 @@ impl Rebuild for SavedSceneRenderer {
         self.retry = old.retry;
         self.last_answer = old.last_answer;
         self.devices = old.devices + 1;
+        self.object_budget = device::object_budget(&self.adapter, true);
         self.live_shadows = old.live_shadows;
         self.active_lot_high_lod = old.active_lot_high_lod;
         self.frames = old.frames;
@@ -1618,6 +1620,7 @@ impl SavedSceneRenderer {
         }))
         .context("open the renderer's GPU device")?;
         let loss = device::DeviceLoss::watch(&device, &adapter.get_info());
+        let object_budget = device::object_budget(&adapter, false);
         let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let preview = Arc::new(PreviewRenderer::new(&device, &queue));
         let renderer = SceneRenderer::new(&device, &preview, CascadeSettings::default())?;
@@ -1636,6 +1639,7 @@ impl SavedSceneRenderer {
             devices: 0,
             preview,
             renderer,
+            object_budget,
             screen_effect: None,
             target,
             detail_target: None,
@@ -1695,6 +1699,7 @@ impl SavedSceneRenderer {
         let game = game.to_path_buf();
         let (device, queue) = (self.device.clone(), self.queue.clone());
         let preview = Arc::clone(&self.preview);
+        let object_budget = self.object_budget;
         Ok(Box::new(move |stop| {
             // Error scopes belong to a thread, so the errors of a load reach
             // no frame. There is no wait for the GPU, which would hold up the
@@ -1713,7 +1718,9 @@ impl SavedSceneRenderer {
             if let Some(error) = pollster::block_on(validation.pop()) {
                 return Err(error).context("validate the GPU work of the opened lot");
             }
-            lot.context("open the requested saved lot")
+            let mut lot = lot.context("open the requested saved lot")?;
+            lot.set_object_gpu_budget(object_budget);
+            Ok(lot)
         }))
     }
 
