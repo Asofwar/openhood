@@ -51,7 +51,7 @@ pub(super) struct Sampled {
 }
 
 impl Sampled {
-    fn new(curve: &Curve) -> Self {
+    pub(super) fn new(curve: &Curve) -> Self {
         Self {
             range: curve.range,
             variance: curve.variance,

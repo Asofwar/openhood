@@ -6,16 +6,20 @@
 mod curve;
 mod leaves;
 mod random;
+mod surface;
 
 use std::f32::consts::{PI, TAU};
 
-pub use self::leaves::{Foliage, PlantLeaf};
 use self::{
     curve::Curves,
     leaves::Crown,
     random::{FlareRandom, Random, Table},
 };
-use super::recipe::{Details, Floor, Growth, Level, Recipe, Snap};
+pub use self::{
+    leaves::{Foliage, PlantLeaf},
+    surface::{PlantSurface, SurfaceVertex},
+};
+use super::recipe::{Bark, Details, Floor, Growth, Level, Recipe, Snap};
 use crate::rcol::Error;
 
 const METRES_PER_FOOT: f32 = 0.3048;
@@ -73,11 +77,22 @@ pub struct Shoot {
     pub level: usize,
     /// Whether it uses the description of the roots instead.
     pub root: bool,
-    /// Frond kind and its roll around the shoot, in degrees.
-    pub look: Option<(usize, f32)>,
+    /// Ribbon of a frond.
+    pub ribbon: Option<Ribbon>,
     /// Cross sections from the base to the tip.
     pub rings: Vec<Ring>,
     weight: f32,
+}
+
+/// Leaf texture along a shoot.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Ribbon {
+    /// Frond kind. `None` when the recipe has none.
+    pub kind: Option<usize>,
+    /// Turn around the shoot, in degrees.
+    pub roll: f32,
+    /// Distance of the edges from the shoot.
+    pub half_width: f32,
 }
 
 /// Cross section of a shoot.
@@ -93,12 +108,17 @@ pub struct Ring {
     pub distance: f32,
     /// Surface around the section. The first point is not repeated at the end.
     pub surface: Vec<Vector>,
+    /// Bark at the first point: place around and along the texture. Fronds keep 0.
+    pub bark: [f32; 2],
+    /// Width of the bark around the whole section.
+    pub bark_width: f32,
 }
 
 impl Ring {
     fn is_finite(&self) -> bool {
         let points = self.surface.iter().chain(&self.axes).chain([&self.center]);
-        let mut numbers = points.flatten().chain([&self.radius, &self.distance]);
+        let sizes = [&self.radius, &self.distance, &self.bark_width];
+        let mut numbers = points.flatten().chain(sizes).chain(&self.bark);
         numbers.all(|number| number.is_finite())
     }
 }
@@ -431,7 +451,17 @@ impl Grower<'_> {
                 }
                 None => Vec::new(),
             };
+            let (bark, bark_width) = if drawn {
+                let shift = (azimuth + 180.) / 360. + at;
+                level
+                    .bark
+                    .place(along, width, length / size, shift, twist_back)
+            } else {
+                ([0.; 2], 0.)
+            };
             let ring = Ring {
+                bark,
+                bark_width,
                 center: to_model(position),
                 axes: frame.map(model_axes),
                 radius: width * METRES_PER_FOOT,
@@ -454,23 +484,42 @@ impl Grower<'_> {
             let radii = pair[0].radius + pair[1].radius;
             (rough_distance(pair[0].position, pair[1].position), radii)
         });
-        let (shoots, weight) = if growth == Growth::Frond {
+        let (weight, ribbon) = if growth == Growth::Frond {
             let length: f32 = parts.map(|(length, _)| length).sum();
-            (&mut self.fronds, length * base_radius)
+            // The texture and the roll use up numbers before the children.
+            let ribbon = if recipe.fronds.is_empty() {
+                Ribbon {
+                    kind: None,
+                    roll: 0.,
+                    half_width: length * 0.5 * METRES_PER_FOOT,
+                }
+            } else {
+                let kind = self.random.choice(100_000., recipe.fronds.len());
+                let frond = &recipe.fronds[kind];
+                let roll = self.random.between(frond.roll[0], frond.roll[1]);
+                let [width, scale] = frond.width;
+                Ribbon {
+                    kind: Some(kind),
+                    // Every other frond rolls the other way, the first one too.
+                    roll: if self.fronds.len() % 2 == 0 {
+                        -roll
+                    } else {
+                        roll
+                    },
+                    half_width: width * length * 0.5 * scale * METRES_PER_FOOT,
+                }
+            };
+            (length * base_radius, Some(ribbon))
         } else {
-            let weight = parts.map(|(length, radii)| length * radii).sum();
-            (&mut self.branches, weight)
+            (parts.map(|(length, radii)| length * radii).sum(), None)
         };
-        // The texture and the roll of a frond use up numbers before its children.
-        let look = if growth == Growth::Frond && !recipe.fronds.is_empty() {
-            let kind = self.random.choice(100_000., recipe.fronds.len());
-            let [low, high] = recipe.fronds[kind].roll;
-            Some((kind, self.random.between(low, high)))
+        let shoots = if ribbon.is_some() {
+            &mut self.fronds
         } else {
-            None
+            &mut self.branches
         };
         shoots.push(Shoot {
-            look,
+            ribbon,
             level: start.level,
             root: start.root,
             rings,
@@ -685,6 +734,31 @@ impl Surface<'_> {
         // The closing point uses up a number as well.
         noise.next();
         points
+    }
+}
+
+impl Bark {
+    /// Place of the first point of a ring on the texture and the width of the
+    /// texture around the ring. `length` is a share of the plant size and `shift`
+    /// belongs to the branch.
+    fn place(
+        &self,
+        along: f32,
+        radius: f32,
+        length: f32,
+        shift: f32,
+        twist_back: bool,
+    ) -> ([f32; 2], f32) {
+        let [around, up] = self.repeat;
+        let width = around * if self.absolute[0] { 1. } else { TAU * radius };
+        let twist = if twist_back { -self.twist } else { self.twist };
+        let shift = if self.shifted { shift } else { 0. };
+        let height = up * if self.absolute[1] { 1. } else { length };
+        let mut v = (shift + along) * height - self.offset[1];
+        if let Some([low, high]) = self.limit {
+            v = low + (high - low) * v.clamp(0., 1.);
+        }
+        ([twist * along + self.offset[0], v], width)
     }
 }
 

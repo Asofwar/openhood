@@ -1,10 +1,13 @@
 use proptest::prelude::*;
 
-use super::*;
+use super::{leaves::difference, *};
 use crate::speedtree::recipe::{
-    Bumps, ControlPoint, Crowding, Curve, Flares, FrondRule, Leaf, LeafDetails, LeafFade, LeafRule,
-    Roots,
+    Atlas, Bark, Bumps, ControlPoint, Crowding, Curve, Flares, Frond, FrondRule, FrondShape, Leaf,
+    LeafDetails, LeafFade, LeafRule, Roots,
 };
+
+/// Right half and upper quarter of a texture.
+const PLACE: [[f32; 2]; 4] = [[1., 0.], [0.5, 0.], [0.5, 0.25], [1., 0.25]];
 
 fn flat(value: f32, variance: f32) -> Curve {
     let point = |x| ControlPoint {
@@ -57,6 +60,14 @@ fn level(length: f32, start_angle: f32) -> Level {
             profile: flat(1., 0.),
         },
         density: flat(1., 0.),
+        bark: Bark {
+            repeat: [2., 3.],
+            absolute: [true; 2],
+            twist: 0.,
+            shifted: false,
+            offset: [0.; 2],
+            limit: None,
+        },
         prune: 0.,
         prune_ancestor: 0,
         snap: None,
@@ -116,6 +127,12 @@ fn plant() -> Recipe {
         floor: None,
         branch_details: details,
         frond_details: details,
+        frond_shape: FrondShape::Blades(1),
+        atlas: Atlas {
+            texture: String::new(),
+            leaves: vec![PLACE],
+            fronds: vec![PLACE],
+        },
     }
 }
 
@@ -231,7 +248,7 @@ fn a_detail_level_drops_the_heaviest_of_the_large_shoots_first() {
     let shoot = |weight| Shoot {
         level: 0,
         root: false,
-        look: None,
+        ribbon: None,
         rings: Vec::new(),
         weight,
     };
@@ -333,7 +350,7 @@ fn branches_stop_at_their_share_and_fronds_go_one_further() {
         let shoots = [(1, 2.), (2, 2.), (3, 0.)].map(|(level, weight)| Shoot {
             level,
             root: false,
-            look: None,
+            ribbon: None,
             rings: Vec::new(),
             weight,
         });
@@ -619,8 +636,15 @@ proptest! {
             crowding: Crowding::Plant,
             dimming: Some(depth),
             light_ancestor: words[1],
-            bend: None,
+            bend: Some(start),
         };
+        recipe.fronds = vec![Frond { texture: String::new(), width: [length, depth], roll: [low, high] }];
+        recipe.frond_shape = if words[4] % 2 == 0 {
+            FrondShape::Blades(words[3])
+        } else {
+            FrondShape::Profile { height: flat(threshold, noise), points: words[3] }
+        };
+        recipe.atlas.leaves = vec![PLACE; 2];
         recipe.leaf_details = LeafDetails { count: words[5], dropped: 0.5, growth: exponent, fade: LeafFade::Smooth };
         recipe.fade_radius = radius;
         recipe.fade_power = exponent;
@@ -633,6 +657,11 @@ proptest! {
         }
         if let Ok(plant) = grow_within(&recipe, 100_000) {
             prop_assert!(plant.size.is_finite());
+            if let Ok(surface) = plant.surface(&recipe) {
+                let count = surface.vertices.len() as u32;
+                prop_assert!(surface.vertices.iter().all(SurfaceVertex::is_finite));
+                prop_assert!(surface.indices.iter().all(|&index| index < count));
+            }
             for leaf in plant.leaves.iter().flat_map(|level| &level.leaves) {
                 let numbers = leaf.axes.iter().chain([&leaf.position, &leaf.color]).flatten();
                 prop_assert!(numbers.into_iter().all(|side| side.is_finite()));
@@ -643,5 +672,208 @@ proptest! {
                 prop_assert!(ring.radius.is_finite() && ring.distance.is_finite());
             }
         }
+    }
+}
+
+fn surface(recipe: &Recipe) -> PlantSurface {
+    grow(recipe).unwrap().surface(recipe).unwrap()
+}
+
+/// One trunk without children.
+fn trunk() -> Recipe {
+    let mut recipe = plant();
+    recipe.levels.truncate(1);
+    recipe
+}
+
+#[test]
+fn the_bark_wraps_once_around_a_closed_branch() {
+    let recipe = trunk();
+    let built = surface(&recipe);
+    let level = &recipe.levels[0];
+    let row = level.sides as usize + 1;
+    assert_eq!(built.vertices.len(), row * (level.segments as usize + 1));
+    let all = 0..built.indices.len() as u32;
+    assert_eq!(built.branches.first(), Some(&all));
+    assert_eq!(built.indices.len() as u32, level.sides * level.segments * 6);
+    for ring in built.vertices.chunks(row) {
+        let (first, last) = (ring[0], ring[row - 1]);
+        assert_eq!(first.position, last.position);
+        assert!(close(last.uv[0] - first.uv[0], 2.));
+    }
+    // Three repetitions along the whole trunk.
+    assert!(close(built.vertices[built.vertices.len() - 1].uv[1], 3.));
+    // The surface looks away from the axis.
+    let center = built.vertices[0].position.map(|side| side * side);
+    let outside = dot(built.vertices[0].normal, built.vertices[0].position);
+    assert!(close(outside, center.iter().sum::<f32>().sqrt()));
+}
+
+#[test]
+fn the_bark_follows_the_size_the_shift_and_the_twist_of_a_branch() {
+    let mut bark = trunk().levels[0].bark;
+    bark.absolute = [false; 2];
+    // Half a foot of radius, half as long as the plant.
+    let (at, width) = bark.place(0.5, 0.5, 0.5, 9., false);
+    assert!(close(width, 2. * PI) && at == [0., 0.75]);
+    bark.twist = 0.5;
+    bark.shifted = true;
+    bark.offset = [0.125, 1.];
+    let (at, _) = bark.place(0.5, 0.5, 0.5, 1., true);
+    assert_eq!(at, [-0.125, 1.25]);
+    bark.limit = Some([0.25, 0.75]);
+    let (at, _) = bark.place(0.5, 0.5, 0.5, 1., false);
+    assert_eq!(at, [0.375, 0.75]);
+}
+
+#[test]
+fn rings_with_different_sides_are_joined_without_gaps() {
+    let mut recipe = trunk();
+    let mut narrowing = flat(1., 0.);
+    narrowing.points[1].at[1] = 0.;
+    recipe.levels[0].sides_profile = narrowing;
+    let plant = grow(&recipe).unwrap();
+    let sides: Vec<_> = plant.branches.all[0]
+        .rings
+        .iter()
+        .map(|ring| ring.surface.len())
+        .collect();
+    assert_eq!((sides[0], sides[sides.len() - 1]), (6, 3));
+    let built = plant.surface(&recipe).unwrap();
+    // Every edge inside belongs to two triangles, the edges of the two ends and of
+    // the seam to one.
+    let mut edges = std::collections::BTreeMap::new();
+    for triangle in built.indices.chunks(3) {
+        for side in 0..3 {
+            let (a, b) = (triangle[side], triangle[(side + 1) % 3]);
+            *edges.entry((a.min(b), a.max(b))).or_insert(0) += 1;
+        }
+    }
+    assert!(edges.values().all(|&count| count <= 2));
+    let open = edges.values().filter(|&&count| count == 1).count();
+    assert_eq!(open, 6 + 3 + 2 * recipe.levels[0].segments as usize);
+}
+
+/// The plant with fronds instead of branches.
+fn fern() -> Recipe {
+    let mut recipe = plant();
+    recipe.frond_rule.enabled = true;
+    recipe.fronds = vec![Frond {
+        texture: String::new(),
+        width: [0.5, 0.4],
+        roll: [30., 30.],
+    }];
+    recipe
+}
+
+#[test]
+fn a_frond_is_a_ribbon_as_wide_as_its_share_of_the_length() {
+    let recipe = fern();
+    let plant = grow(&recipe).unwrap();
+    let fronds = &plant.fronds.all;
+    let ribbons: Vec<_> = fronds.iter().map(|frond| frond.ribbon.unwrap()).collect();
+    // Every other one rolls the other way.
+    let mut rolls: Vec<_> = ribbons.iter().map(|ribbon| ribbon.roll).collect();
+    rolls.sort_by(f32::total_cmp);
+    assert_eq!(rolls, [-30., -30., 30., 30.]);
+    let built = plant.surface(&recipe).unwrap();
+    let first = built.indices[built.fronds[0].start as usize] as usize;
+    let rows = fronds[0].rings.len();
+    let ribbon = &built.vertices[first..first + 2 * rows];
+    let length = fronds[0].rings[rows - 1].distance;
+    let across = difference(ribbon[1].position, ribbon[0].position);
+    // The original estimates the length, by at most 7 percent too high.
+    let width = dot(across, across).sqrt() / length;
+    assert!((0.19..0.22).contains(&width), "{width}");
+    assert_eq!((ribbon[0].uv, ribbon[1].uv), (PLACE[2], PLACE[3]));
+    let tip = ribbon[2 * rows - 1].uv;
+    assert!(close(tip[0], 1.) && close(tip[1], 0.25 * 0.001));
+    let along = fronds[0].rings[0].axes[0];
+    assert!(close(dot(ribbon[0].normal, along), 1.));
+}
+
+#[test]
+fn blades_turn_evenly_and_a_profile_folds_in_the_middle() {
+    let mut recipe = fern();
+    let one = surface(&recipe).indices.len();
+    recipe.frond_shape = FrondShape::Blades(3);
+    assert_eq!(surface(&recipe).indices[one..].len(), {
+        let branches = surface(&trunk()).indices.len();
+        2 * (one - branches)
+    });
+    // A roof whose edges hang down by half the width.
+    let mut height = flat(-1., 0.);
+    height.points[0].at[1] = 0.;
+    for point in &mut height.points {
+        point.tangent = [1., 1.];
+    }
+    recipe.frond_shape = FrondShape::Profile { height, points: 2 };
+    let plant = grow(&recipe).unwrap();
+    let built = plant.surface(&recipe).unwrap();
+    let first = built.indices[built.fronds[0].start as usize] as usize;
+    let [left, fold, right] = [0, 1, 2].map(|at| built.vertices[first + at]);
+    let ring = &plant.fronds.all[0].rings[0];
+    assert_eq!(fold.position, ring.center);
+    let arms = [left, right].map(|edge| difference(edge.position, fold.position));
+    assert!(arms.iter().all(|arm| dot(*arm, fold.normal) < 0.));
+    assert!(close(dot(arms[0], arms[1]), 0.));
+    assert!(close(dot(left.normal, right.normal), 0.));
+    assert_eq!(fold.uv, [0.75, 0.25]);
+}
+
+#[test]
+fn a_leaf_card_faces_the_camera_and_spreads_its_light() {
+    let mut recipe = bush();
+    recipe.leaves[0].origin = [0.25, 0., 0.];
+    let plant = grow(&recipe).unwrap();
+    let built = plant.surface(&recipe).unwrap();
+    let start = built.leaves[0].start as usize;
+    for (leaf, corners) in plant.leaves[0].leaves.iter().zip(0..) {
+        let first = built.indices[start + 6 * corners] as usize;
+        let card = &built.vertices[first..first + 4];
+        assert!(card.iter().all(|corner| corner.position == leaf.position));
+        assert!(card.iter().all(|corner| corner.normal == leaf.axes[2]));
+        let [width, height] = [0.02, 0.01].map(|side| side * 10. * METRES_PER_FOOT);
+        let right = if leaf.mirrored { 0.25 } else { 0.75 };
+        assert!(close(card[0].corner[0], right * width));
+        assert!(close(card[1].corner[0], (right - 1.) * width));
+        assert!(close(card[0].corner[1], height) && card[2].corner[1] == 0.);
+        let uv = if leaf.mirrored { PLACE[1] } else { PLACE[0] };
+        assert_eq!(card[0].uv, uv);
+    }
+    recipe.leaf_rule.bend = Some(30.);
+    let built = plant.surface(&recipe).unwrap();
+    let first = built.indices[start] as usize;
+    let side = plant.leaves[0].leaves[0].axes[0];
+    let normals = [0, 1, 2, 3].map(|at| built.vertices[first + at].normal);
+    // The side axis points to the left of somebody who looks at the leaf.
+    assert!(dot(normals[0], side) < dot(normals[1], side));
+    assert!(normals[0][1] > normals[3][1] && normals[1][1] > normals[2][1]);
+}
+
+#[test]
+fn a_part_without_a_place_on_the_texture_is_an_error() {
+    let mut recipe = bush();
+    let plant = grow(&recipe).unwrap();
+    recipe.atlas.leaves.clear();
+    let error = plant.surface(&recipe).unwrap_err();
+    assert!(matches!(error, Error::Reference("SPT leaf texture")));
+    let mut recipe = fern();
+    recipe.fronds.clear();
+    let error = grow(&recipe).unwrap().surface(&recipe).unwrap_err();
+    assert!(matches!(error, Error::Reference("SPT frond texture")));
+}
+
+#[test]
+fn a_huge_frond_shape_is_refused_before_it_takes_memory() {
+    let mut recipe = fern();
+    let plant = grow(&recipe).unwrap();
+    let profile = FrondShape::Profile {
+        height: flat(1., 0.),
+        points: u32::MAX,
+    };
+    for shape in [FrondShape::Blades(u32::MAX), profile] {
+        recipe.frond_shape = shape;
+        assert!(plant.surface(&recipe).is_err());
     }
 }

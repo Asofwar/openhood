@@ -286,7 +286,7 @@ fn leaf_axes(direction: Vector, kind: &Leaf) -> Frame {
     [normalized(cross(direction, height)), height, direction]
 }
 
-fn difference(a: Vector, b: Vector) -> Vector {
+pub(super) fn difference(a: Vector, b: Vector) -> Vector {
     std::array::from_fn(|axis| a[axis] - b[axis])
 }
 
@@ -298,7 +298,7 @@ fn cross(a: Vector, b: Vector) -> Vector {
     ]
 }
 
-fn normalized(vector: Vector) -> Vector {
+pub(super) fn normalized(vector: Vector) -> Vector {
     let squared = dot(vector, vector);
     let length = if squared > NO_DIRECTION {
         squared.sqrt()

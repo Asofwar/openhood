@@ -7,7 +7,7 @@ use std::{
 
 use oh_dbpf::{Package, Tgi};
 use oh_formats::{
-    speedtree::{bounds, grow, recipe, Leaf, Recipe, Ring, Shoot, SPT},
+    speedtree::{bounds, grow, recipe, FrondShape, Leaf, Recipe, SPT},
     types::SPT2,
 };
 
@@ -85,18 +85,18 @@ fn leaf_radius(recipe: &Recipe, leaf: &Leaf) -> f32 {
 }
 
 /// The original exporter stored the bounds of every plant. They hold the
-/// branches, a sphere around every leaf and the ribbons of the fronds. Ribbons
-/// are not built yet, so a kind with fronds can only be checked where a leaf or a
-/// branch reaches farther than they do.
+/// branches, a sphere around every leaf and the ribbons of the fronds.
 ///
-/// One kind is too sensitive to rounding to repeat its trunk exactly. Its
-/// branches fit, but its leaves reach 12 cm beyond the bounds.
+/// The fronds of ten kinds have a random profile whose numbers come from a
+/// generator that all plants share, so their exact bounds cannot repeat. One kind
+/// is too sensitive to rounding to repeat its trunk exactly. Its branches fit, but
+/// its leaves reach 12 cm beyond the bounds.
 #[test]
 #[ignore = "requires OPENHOOD_GAME_DIR"]
 fn grows_every_installed_plant_inside_its_recorded_bounds() {
     const TOLERANCE: f32 = 0.001;
     let recorded = resources(SPT2);
-    let (mut kinds, mut outside, mut exact) = (0, Vec::new(), 0);
+    let (mut kinds, mut outside, mut exact, mut random) = (0, Vec::new(), 0, 0);
     let mut branches_outside = Vec::new();
     for (key, versions) in resources(SPT) {
         let box_key = Tgi {
@@ -116,21 +116,26 @@ fn grows_every_installed_plant_inside_its_recorded_bounds() {
         let plant = grow(&recipe).unwrap_or_else(|error| panic!("{key}: {error}"));
         let time = start.elapsed().as_secs_f32() * 1000.;
         let [min, max] = bounds(metadata, box_key).unwrap();
-        let rings = |shoots: &[Shoot]| -> Vec<Ring> {
-            shoots
-                .iter()
-                .flat_map(|shoot| shoot.rings.clone())
-                .collect()
-        };
-        let surface = rings(&plant.branches.all);
-        let axes = rings(plant.fronds.at_detail(0));
-        let leaves = plant.leaves[0].leaves.iter();
-        let branches: Vec<_> = surface
+        let start = Instant::now();
+        let surface = plant.surface(&recipe);
+        let surface = surface.unwrap_or_else(|error| panic!("{key}: {error}"));
+        let surface_time = start.elapsed().as_secs_f32() * 1000.;
+        let fronds = surface
+            .fronds
+            .first()
+            .map_or(0..0, |fronds| fronds.start as usize..fronds.end as usize);
+        let corner = |index: &u32| (surface.vertices[*index as usize].position, 0.);
+        // The recorded bounds also hold branches that no level draws.
+        let branches: Vec<_> = plant
+            .branches
+            .all
             .iter()
+            .flat_map(|shoot| &shoot.rings)
             .flat_map(|ring| &ring.surface)
-            .chain(axes.iter().map(|ring| &ring.center))
             .map(|point| (*point, 0.))
+            .chain(surface.indices[fronds].iter().map(corner))
             .collect();
+        let leaves = plant.leaves[0].leaves.iter();
         let leaves = leaves.map(|leaf| {
             let kind = &recipe.leaves[leaf.kind];
             (leaf.position, leaf_radius(&recipe, kind))
@@ -147,9 +152,15 @@ fn grows_every_installed_plant_inside_its_recorded_bounds() {
                 .flat_map(|axis| [min[axis] - low[axis], high[axis] - max[axis]])
                 .collect()
         };
+        let uneven = matches!(
+            &recipe.frond_shape,
+            FrondShape::Profile { height, .. }
+                if height.variance != 0. && !plant.fronds.all.is_empty()
+        );
+        random += usize::from(uneven);
         let most = |sides: &[f32]| sides.iter().copied().fold(f32::MIN, f32::max);
         let limit = TOLERANCE * (max[1] - min[1]);
-        if most(&beyond(&branches)) > limit {
+        if !uneven && most(&beyond(&branches)) > limit {
             branches_outside.push(key.to_string());
         }
         let beyond = beyond(&branches.into_iter().chain(leaves).collect::<Vec<_>>());
@@ -170,12 +181,12 @@ fn grows_every_installed_plant_inside_its_recorded_bounds() {
         });
         println!(
             "{key}: {} branches, {} fronds, branch triangles, fronds and leaves per detail \
-             {details:?}, {time:.2} ms, {:.4} beyond, sides {beyond:.4?}",
+             {details:?}, {time:.2} + {surface_time:.2} ms, {:.4} beyond, sides {beyond:.4?}",
             plant.branches.all.len(),
             plant.fronds.all.len(),
             excess / (max[1] - min[1])
         );
-        if excess > TOLERANCE * (max[1] - min[1]) {
+        if !uneven && excess > limit {
             outside.push(key.to_string());
         }
         kinds += 1;
@@ -183,5 +194,5 @@ fn grows_every_installed_plant_inside_its_recorded_bounds() {
     println!("{exact} kinds with the recorded bounds, outside {outside:?}");
     assert!(branches_outside.is_empty(), "{branches_outside:?}");
     assert_eq!(outside, ["00B552EA:90000000:04FEACD1A05D14AF"]);
-    assert_eq!((kinds, exact), (172, 118));
+    assert_eq!((kinds, exact, random), (172, 147, 10));
 }

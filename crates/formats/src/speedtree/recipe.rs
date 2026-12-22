@@ -12,6 +12,8 @@ const FLAT_CURVE: &str = "BezierSpline 0 1 0 { 2 0 1 1 0 0.1 1 1 1 0 0.1 }";
 const HEADER: &[u8] = b"\xe8\x03\x00\x00\x0c\x00\x00\x00__IdvSpt_02_";
 /// First section of a newer writer. The original stops reading here.
 const NEWER_SECTIONS: u32 = 75_000;
+/// Texture layers that the later bark section describes for every level.
+const BARK_LAYERS: usize = 7;
 const ROOTS: u32 = 40_000;
 const ROOTS_END: u32 = 40_001;
 
@@ -57,6 +59,38 @@ pub struct Recipe {
     pub branch_details: Details,
     /// How many fronds each level of detail draws.
     pub frond_details: Details,
+    /// Shape of the fronds across their shoot.
+    pub frond_shape: FrondShape,
+    /// Common texture of leaves and fronds.
+    pub atlas: Atlas,
+}
+
+/// Texture that holds all leaf and frond kinds of a plant.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Atlas {
+    /// Path as written by the authoring tool. Empty when there is no such texture.
+    pub texture: String,
+    /// Place of every leaf kind.
+    pub leaves: Vec<Rectangle>,
+    /// Place of every frond kind.
+    pub fronds: Vec<Rectangle>,
+}
+
+/// Right-top, left-top, left-bottom and right-bottom in DDS coordinates.
+pub type Rectangle = [[f32; 2]; 4];
+
+/// Cross section of all fronds of a plant.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FrondShape {
+    /// This many flat ribbons, turned evenly around the shoot.
+    Blades(u32),
+    /// One ribbon with a profile.
+    Profile {
+        /// Height over the middle, from the middle to the edge. 1 is half the width.
+        height: Curve,
+        /// Points from the middle to the edge, both included.
+        points: u32,
+    },
 }
 
 /// Decides for a new shoot whether it is a branch, a frond or nothing.
@@ -165,6 +199,27 @@ pub struct Level {
     pub prune_ancestor: u32,
     /// Moves children to the bends of the branch.
     pub snap: Option<Snap>,
+    /// How the bark texture lies on the branch.
+    pub bark: Bark,
+}
+
+/// Placement of the bark texture. The first of the seven layers of a level, the
+/// others hold detail and shadow textures.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Bark {
+    /// Repetitions around and along the branch.
+    pub repeat: [f32; 2],
+    /// Whether they count for the whole branch. Otherwise they count for one foot
+    /// around the branch and for the size of the plant along it.
+    pub absolute: [bool; 2],
+    /// Turns of the texture around the branch from base to tip.
+    pub twist: f32,
+    /// Whether every branch starts at another place of the texture.
+    pub shifted: bool,
+    /// Start of the texture around and along the branch.
+    pub offset: [f32; 2],
+    /// Range along the texture that the branch must not leave.
+    pub limit: Option<[f32; 2]>,
 }
 
 /// Waves and noise on the surface of a branch.
@@ -386,13 +441,14 @@ pub fn recipe(spt: &[u8]) -> Result<Recipe, Error> {
         size: [plant.number(2006, 0)?, plant.number(2007, 0)?],
         bark: plant.text(2000, 0)?.to_owned(),
         levels: (0..levels)
-            .map(|index| read_level(&plant, index))
+            .map(|index| read_level(&plant, index, (&plant, index)))
             .collect::<Result<_, _>>()?,
         roots: Roots {
             parent_level: roots.word(40_002, 0)?,
             range: [roots.number(40_003, 0)?, roots.number(40_004, 0)?],
             frequency: roots.number(40_005, 0)?,
-            level: read_level(&roots, 0)?,
+            // The later bark section lists the roots after all levels.
+            level: read_level(&roots, 0, (&plant, levels))?,
         },
         leaves: (0..leaves)
             .map(|index| {
@@ -477,10 +533,30 @@ pub fn recipe(spt: &[u8]) -> Result<Recipe, Error> {
             .transpose()?,
         branch_details: plant.details([9007, 9012, 9008, 9013, 9014])?,
         frond_details: plant.details([13_009, 13_010, 13_011, 13_012, 13_013])?,
+        frond_shape: match plant.word(13_003, 0)? {
+            0 => FrondShape::Blades(plant.word(13_004, 0)?),
+            1 => FrondShape::Profile {
+                height: Curve::parse(plant.text(13_005, 0)?)?,
+                points: plant.word(13_006, 0)?,
+            },
+            _ => return Err(Error::Invalid("SPT frond shape")),
+        },
+        atlas: Atlas {
+            texture: plant
+                .later(20_002, "", |values, tag| values.text(tag, 0))?
+                .to_owned(),
+            leaves: plant.rectangles(10_002)?,
+            fronds: plant.rectangles(10_004)?,
+        },
     })
 }
 
-fn read_level(values: &Values<'_>, index: usize) -> Result<Level, Error> {
+/// Reads one level. `later_bark` tells where the later section describes its bark.
+fn read_level(
+    values: &Values<'_>,
+    index: usize,
+    later_bark: (&Values<'_>, usize),
+) -> Result<Level, Error> {
     let curve = |tag| Curve::parse(values.text(tag, index)?);
     let number = |tag| values.number(tag, index);
     let word = |tag| values.word(tag, index);
@@ -538,6 +614,34 @@ fn read_level(values: &Values<'_>, index: usize) -> Result<Level, Error> {
                     limit: later_word(26_012, 1)? as i32,
                 })
             })
+            .transpose()?,
+        bark: if later_bark.0.len(50_004) == 0 {
+            Bark {
+                repeat: [number(6013)?, number(6014)?],
+                absolute: [values.flag(6015, index)?, values.flag(6016, index)?],
+                twist: later(15_003, 0.)?,
+                shifted: later_flag(15_002)?,
+                offset: [0.; 2],
+                limit: None,
+            }
+        } else {
+            read_bark(later_bark.0, later_bark.1 * BARK_LAYERS)?
+        },
+    })
+}
+
+/// Reads one layer of the later bark section.
+fn read_bark(values: &Values<'_>, index: usize) -> Result<Bark, Error> {
+    let number = |tag| values.number(tag, index);
+    let flag = |tag| values.flag(tag, index);
+    Ok(Bark {
+        repeat: [number(50_004)?, number(50_005)?],
+        absolute: [flag(50_006)?, flag(50_007)?],
+        twist: number(50_008)?,
+        shifted: flag(50_009)?,
+        offset: [number(50_017)?, number(50_010)?],
+        limit: flag(50_012)?
+            .then(|| Ok::<_, Error>([number(50_015)?, number(50_016)?]))
             .transpose()?,
     })
 }
@@ -718,6 +822,30 @@ impl<'a> Values<'a> {
             meshes.push(LeafMesh { vertices, indices });
         }
         Ok(meshes)
+    }
+
+    /// Rectangles of the texture, turned from bottom-up to DDS coordinates.
+    fn rectangles(&self, tag: u32) -> Result<Vec<Rectangle>, Error> {
+        if self.len(tag) == 0 {
+            return Ok(Vec::new());
+        }
+        let bytes = self.bytes(tag, 0)?;
+        let mut reader = Reader::new(bytes, "SPT rectangles");
+        (0..bytes.len() / 32)
+            .map(|_| {
+                let mut rectangle = [[0.; 2]; 4];
+                for [u, v] in &mut rectangle {
+                    *u = f32::from_bits(reader.word()?);
+                    *v = 1. - f32::from_bits(reader.word()?);
+                }
+                rectangle
+                    .iter()
+                    .flatten()
+                    .all(|number| number.is_finite())
+                    .then_some(rectangle)
+                    .ok_or(Error::Invalid("SPT rectangle"))
+            })
+            .collect()
     }
 
     /// `tags` hold the count, the nearest and farthest share, the random part
@@ -1003,9 +1131,17 @@ mod tests {
         }
         word(data, 6008, sides);
         word(data, 6009, 5);
-        for (tag, value) in [(6010, 0.25), (6011, 0.75), (6012, 40.)] {
+        for (tag, value) in [
+            (6010, 0.25),
+            (6011, 0.75),
+            (6012, 40.),
+            (6013, 2.),
+            (6014, 3.),
+        ] {
             number(data, tag, value);
         }
+        flag(data, 6015, true);
+        flag(data, 6016, false);
         mark(data, 1017);
     }
 
@@ -1082,6 +1218,17 @@ mod tests {
         number(&mut data, 9010, 0.2);
         number(&mut data, 9009, 0.4);
         text(&mut data, 14_002, "frond.tga");
+        word(&mut data, 13_003, 1);
+        word(&mut data, 13_004, 2);
+        text(&mut data, 13_005, CURVE);
+        word(&mut data, 13_006, 3);
+        text(&mut data, 20_002, "composite.tga");
+        for tag in [10_002, 10_004] {
+            word(&mut data, tag, 1);
+            for number in [1f32, 1., 0.5, 1., 0.5, 0.75, 1., 0.75] {
+                data.extend(number.to_le_bytes());
+            }
+        }
         for (tag, value) in [(14_003, 1.), (14_004, 1.2), (14_005, 185.), (14_006, 149.)] {
             number(&mut data, tag, value);
         }
@@ -1118,6 +1265,54 @@ mod tests {
         details(&mut data, 1);
         mark(&mut data, ROOTS_END);
         data
+    }
+
+    #[test]
+    fn reads_the_place_of_the_textures() {
+        let old = recipe(&sample()).unwrap();
+        let bark = Bark {
+            repeat: [2., 3.],
+            absolute: [true, false],
+            twist: 0.,
+            shifted: false,
+            offset: [0.; 2],
+            limit: None,
+        };
+        assert_eq!((old.levels[1].bark, old.roots.level.bark), (bark, bark));
+        assert_eq!(old.atlas.texture, "composite.tga");
+        let place = [[1., 0.], [0.5, 0.], [0.5, 0.25], [1., 0.25]];
+        assert_eq!(
+            (&old.atlas.leaves, &old.atlas.fronds),
+            (&vec![place], &vec![place])
+        );
+        assert!(matches!(
+            old.frond_shape,
+            FrondShape::Profile { points: 3, .. }
+        ));
+
+        // The later section names the layers of all levels and then the roots.
+        let mut data = sample();
+        for layer in 0..3 * BARK_LAYERS {
+            for tag in [50_004, 50_005, 50_008, 50_010, 50_015, 50_016, 50_017] {
+                number(&mut data, tag, (tag as usize - 50_000 + 100 * layer) as f32);
+            }
+            for tag in [50_006, 50_007, 50_009, 50_012] {
+                flag(&mut data, tag, layer == 2 * BARK_LAYERS);
+            }
+        }
+        let new = recipe(&data).unwrap();
+        assert_eq!(new.levels[1].bark.repeat, [704., 705.]);
+        assert_eq!(
+            new.roots.level.bark,
+            Bark {
+                repeat: [1404., 1405.],
+                absolute: [true; 2],
+                twist: 1408.,
+                shifted: true,
+                offset: [1417., 1410.],
+                limit: Some([1415., 1416.]),
+            }
+        );
     }
 
     #[test]
@@ -1241,7 +1436,8 @@ mod tests {
             let tag = reader.word().unwrap();
             let size = match payload(tag).unwrap() {
                 Payload::Bytes(size) => size,
-                _ => reader.count().unwrap(),
+                Payload::Text => reader.count().unwrap(),
+                Payload::Rectangles => 32 * reader.count().unwrap(),
             };
             reader.take(size).unwrap();
             let length = start.len() - reader.remaining().len();
