@@ -57,7 +57,11 @@ pub(crate) fn trace(stage: &str, detail: impl FnOnce() -> String) {
 /// trace shows the first few and one line with the counts.
 #[cfg(native_stubs)]
 #[derive(Default)]
-pub(super) struct Rejected(std::collections::BTreeMap<&'static str, u32>);
+pub(super) struct Rejected {
+    counts: std::collections::BTreeMap<&'static str, u32>,
+    /// Rejections by a placement rule; only these have a line of their own.
+    traced: u32,
+}
 
 #[cfg(native_stubs)]
 thread_local! {
@@ -78,16 +82,12 @@ impl Rejected {
     }
 
     pub(super) fn count(&mut self, stage: &'static str) {
-        *self.0.entry(stage).or_default() += 1;
-    }
-
-    fn total(&self) -> u32 {
-        self.0.values().sum()
+        *self.counts.entry(stage).or_default() += 1;
     }
 
     pub(super) fn line(&self, about: &str) -> String {
         let counts: String = self
-            .0
+            .counts
             .iter()
             .map(|(stage, count)| format!(" {stage}={count}"))
             .collect();
@@ -96,7 +96,7 @@ impl Rejected {
 
     /// Prints the counts of a search that rejected anything.
     pub(super) fn report(&self, about: impl FnOnce() -> String) {
-        if !self.0.is_empty() && std::env::var_os("OPENHOOD_QUERY_TRACE").is_some() {
+        if !self.counts.is_empty() && std::env::var_os("OPENHOOD_QUERY_TRACE").is_some() {
             eprintln!("{}", self.line(&about()));
         }
     }
@@ -109,7 +109,8 @@ fn shown(stage: &'static str) -> bool {
     REJECTED.with_borrow_mut(|tally| {
         tally.as_mut().map_or(true, |tally| {
             tally.count(stage);
-            tally.total() <= Rejected::SHOWN
+            tally.traced += 1;
+            tally.traced <= Rejected::SHOWN
         })
     })
 }

@@ -3687,6 +3687,21 @@ mod tests {
         eprintln!("inside {}, outside {}", counts[0], counts[1]);
         assert!(refused.is_empty(), "{} {refused:#?}", refused.len());
         assert!(counts.iter().all(|&count| count > 1000), "{counts:?}");
+        // One roof of every kind in the save: the middle of its footprint,
+        // and a point under its eaves 0.25 m past the wall or the tip.
+        for (kind, middle, eaves) in [
+            (1, [1501.31, 15.04, 1468.05], [1499.31, 15.04, 1461.08]),
+            (2, [1450.65, 24.03, 1498.18], [1446.09, 24.03, 1499.49]),
+            (3, [1451.53, 15.03, 1488.57], [1443.60, 15.03, 1490.84]),
+            (5, [1003.01, 14.33, 1558.26], [1001.90, 14.33, 1555.74]),
+            (6, [1486.77, 17.22, 1689.78], [1482.83, 17.22, 1687.12]),
+            (10, [1416.27, 14.29, 1472.21], [1413.73, 14.28, 1466.50]),
+            (13, [1549.28, 15.04, 1628.51], [1548.18, 15.54, 1624.40]),
+        ] {
+            let outside = crate::saved_native_reader::outside;
+            assert_eq!(outside(middle), Ok(false), "roof of kind {kind}");
+            assert_eq!(outside(eaves), Ok(true), "eaves of kind {kind}");
+        }
         Ok(())
     }
 

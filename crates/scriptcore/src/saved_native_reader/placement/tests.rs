@@ -6,6 +6,11 @@ use super::*;
 fn a_search_shows_its_first_rejections_and_counts_the_rest() {
     let mut search = Rejected::default();
     let mut lines = 0;
+    // What the script and the ground reject has no line of its own.
+    for _ in 0..20 {
+        search.count("script");
+        search.count("material");
+    }
     // The search leaves the tally while a script answers, then goes on.
     for _ in 0..2 {
         search.during(|| {
@@ -19,7 +24,7 @@ fn a_search_shows_its_first_rejections_and_counts_the_rest() {
     assert_eq!(lines, Rejected::SHOWN);
     assert_eq!(
         search.line("object=1"),
-        "PLACEMENT_SEARCH object=1 area_surface=100 area_wall=2 script=2"
+        "PLACEMENT_SEARCH object=1 area_surface=100 area_wall=2 material=20 script=22"
     );
     // A single placement test prints each rejection.
     assert!((0..50).all(|_| shown("area_surface")));
