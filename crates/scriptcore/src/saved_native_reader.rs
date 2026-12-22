@@ -4238,16 +4238,38 @@ fn accepts_transient_sound(reader: &Reader, owner: u64) -> Option<bool> {
 #[cfg(native_stubs)]
 fn resume_object_sounds(world: u32, owner: u64, pending: Vec<(u32, String)>) {
     for (id, name) in pending {
+        // The original starts the records anew one after another, so the
+        // rule of triple speed sees the ones before this voice.
+        if name.starts_with(VOICE_PREFIX) && crate::game_time::level() == TRIPLE_SPEED {
+            let dropped = READERS.lock().is_ok_and(|mut readers| {
+                readers
+                    .active
+                    .as_mut()
+                    .filter(|reader| reader.handle == world)
+                    .is_some_and(|reader| reader.sounds.drop_behind_another(owner, id))
+            });
+            if dropped {
+                continue;
+            }
+        }
         submit_object_sound(
             world,
             sound_objects::Pair::new(owner, None),
             &name,
-            true,
+            RETAIN,
             Some(id),
             "Audio_StartObjectSoundImpl",
         );
     }
 }
+
+/// Start flag: the object keeps the event name for its return to the scene.
+#[cfg(native_stubs)]
+const RETAIN: u32 = 1;
+
+/// Start flag: the sound plays on while its object is outside the scene.
+#[cfg(native_stubs)]
+const OUTSIDE_SCENE: u32 = 2;
 
 /// Names of an object's own voice; the case matters.
 #[cfg(native_stubs)]
@@ -4310,7 +4332,8 @@ pub(crate) fn start_target_sound(
     flags: u32,
     entry: &'static str,
 ) -> u32 {
-    let retain = flags == 1;
+    // The original reads no other flag. Either one lifts the camera range.
+    let ranged = flags & (RETAIN | OUTSIDE_SCENE) == 0;
     let request = SoundRequest {
         entry,
         owner,
@@ -4335,9 +4358,7 @@ pub(crate) fn start_target_sound(
             }
             return 0;
         }
-        let check = if flags > 1 {
-            Some("flags")
-        } else if name.is_empty() || !name.is_ascii() {
+        let check = if !name.is_ascii() {
             Some("name")
         } else if name.starts_with("base_tv") {
             Some("base_tv")
@@ -4352,10 +4373,11 @@ pub(crate) fn start_target_sound(
         if vocal && speed == TRIPLE_SPEED && reader.sounds.has_sounds(owner) {
             return 0;
         }
-        // The component reserves a retained name while inactive. Name
-        // modifiers and the mixer only run when the scene activates it.
+        // An inactive component saves the name for either flag and forgets
+        // which one it was. Name modifiers and the mixer only run when the
+        // scene activates it.
         if reader.dynamic.get(&owner).is_some_and(|d| !d.audio_active) {
-            return if retain {
+            return if !ranged {
                 advance_sound_clock(reader);
                 let handle = reader.sounds.reserve_event(owner, name, true);
                 if vocal {
@@ -4366,7 +4388,7 @@ pub(crate) fn start_target_sound(
                 0
             };
         }
-        if !retain {
+        if ranged {
             if !reader.dynamic.contains_key(&owner) && reader.unmanaged.contains_key(&owner) {
                 return 0;
             }
@@ -4385,7 +4407,7 @@ pub(crate) fn start_target_sound(
         world,
         sound_objects::Pair::new(owner, target),
         name,
-        retain,
+        flags,
         None,
         entry,
     )
@@ -4396,7 +4418,7 @@ fn submit_object_sound(
     world: u32,
     pair: sound_objects::Pair,
     name: &str,
-    retain: bool,
+    flags: u32,
     reserved: Option<u32>,
     entry: &'static str,
 ) -> u32 {
@@ -4406,8 +4428,9 @@ fn submit_object_sound(
         owner,
         target: pair.target,
         name,
-        flags: u32::from(retain),
+        flags,
     };
+    let requested = name;
     let vocal = name.starts_with(VOICE_PREFIX);
     let speed = crate::game_time::level();
     // Name modifiers can reenter ScriptCore. Recheck the world and the
@@ -4428,21 +4451,32 @@ fn submit_object_sound(
     {
         return 0;
     }
-    if name.is_empty() || !name.is_ascii() {
+    if !name.is_ascii() {
         request.refuse(reader, "modified_name", event);
         return 0;
     }
     advance_sound_clock(reader);
-    let handle = reserved.unwrap_or_else(|| reader.sounds.reserve_event(owner, name, retain));
+    let handle = reserved.unwrap_or_else(|| {
+        reader
+            .sounds
+            .reserve_event(owner, requested, flags & RETAIN != 0)
+    });
     if handle == 0 {
         return 0;
+    }
+    reader.sounds.set_event(owner, handle, name);
+    if flags & OUTSIDE_SCENE != 0 {
+        reader.sounds.keep_outside_scene(owner, handle);
     }
     reader.sounds.start_muted(owner, handle);
     if vocal {
         reader.sounds.mark_vocal(owner, handle);
     }
     let mut error = None;
-    let source = if let Some(source) = reader.sound_sources.get(name) {
+    let source = if name.is_empty() {
+        // No event has the hash of an empty name.
+        crate::object_audio::Source::Unplayable
+    } else if let Some(source) = reader.sound_sources.get(name) {
         source.clone()
     } else {
         let resolved = crate::resources::player_vfs().and_then(|vfs| {

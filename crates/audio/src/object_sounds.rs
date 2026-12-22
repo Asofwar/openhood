@@ -63,7 +63,12 @@ struct Sound {
     /// One stage per source channel, ahead of the panner.
     filters: [DistanceFilters; 6],
     handle: u32,
+    /// The event the mixer plays; name modifiers can make it differ from
+    /// `saved_name`.
     event: String,
+    /// The name the owner's record keeps for a later start; a script stop
+    /// clears it.
+    saved_name: String,
     retain_on_finish: bool,
     /// The voice of the object: a later one ends it.
     vocal: bool,
@@ -283,7 +288,7 @@ enum State {
 impl Sound {
     fn finish(&mut self) -> bool {
         self.state = State::Finished;
-        self.retain_on_finish && !self.event.is_empty()
+        self.retain_on_finish && !self.persistent && !self.saved_name.is_empty()
     }
 }
 
@@ -428,8 +433,36 @@ impl ObjectSounds {
         }
     }
 
+    /// Set the event a reserved sound plays when it is not the one its
+    /// request named. The owner's record keeps the requested name.
+    pub fn set_event(&mut self, owner: u64, handle: u32, event: &str) {
+        if let Some(sound) = self.owned(owner, handle) {
+            event.clone_into(&mut sound.event);
+        }
+    }
+
+    /// Drop an object's sound without a completion if a sound before it
+    /// outlived the object's absence: one that played on or a saved event.
+    pub fn drop_behind_another(&mut self, owner: u64, handle: u32) -> bool {
+        let mut before = false;
+        for (index, sound) in self.sounds.iter().enumerate() {
+            if sound.owner != Some(owner) {
+                continue;
+            }
+            if sound.handle == handle {
+                if before {
+                    self.sounds.remove(index);
+                    self.ids.put(handle);
+                }
+                return before;
+            }
+            before |= sound.persistent || (sound.retain_on_finish && !sound.saved_name.is_empty());
+        }
+        false
+    }
+
     /// Let an object's sound play on while the object is outside the scene.
-    /// Its return does not start the sound again.
+    /// Its return does not start the sound again, and its end frees the ID.
     pub fn keep_outside_scene(&mut self, owner: u64, handle: u32) {
         if let Some(sound) = self.owned(owner, handle) {
             sound.persistent = true;
@@ -509,6 +542,7 @@ impl ObjectSounds {
             filters: Default::default(),
             handle,
             event: name.into(),
+            saved_name: name.into(),
             retain_on_finish,
             vocal: false,
             persistent: false,
@@ -618,6 +652,7 @@ impl ObjectSounds {
             filters: Default::default(),
             handle,
             event: String::new(),
+            saved_name: String::new(),
             retain_on_finish: false,
             vocal: false,
             persistent: false,
@@ -1177,7 +1212,7 @@ impl ObjectSounds {
             .filter(move |s| {
                 s.owner == Some(owner) && !s.persistent && matches!(s.state, State::Reserved)
             })
-            .map(|s| (s.handle, s.event.as_str()))
+            .map(|s| (s.handle, s.saved_name.as_str()))
     }
 
     /// Stop the ordinary events of an object that has left the active scene.
@@ -1193,8 +1228,9 @@ impl ObjectSounds {
     /// ignores a start under the ID of a sounding loop.
     pub fn reactivate(&mut self, owner: u64) {
         self.sounds.retain(|s| {
-            let stopped =
-                s.owner == Some(owner) && s.event.is_empty() && matches!(s.state, State::Finished);
+            let stopped = s.owner == Some(owner)
+                && s.saved_name.is_empty()
+                && matches!(s.state, State::Finished);
             if stopped {
                 self.ids.put(s.handle);
             }
@@ -1369,6 +1405,7 @@ impl ObjectSounds {
             return false;
         };
         sound.event.clear();
+        sound.saved_name.clear();
         if matches!(sound.state, State::Reserved) {
             return self.complete(handle);
         }
