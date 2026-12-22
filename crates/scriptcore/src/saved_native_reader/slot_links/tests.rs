@@ -319,6 +319,10 @@ fn a_scriptless_prop_in_a_slot_of_an_actor_is_drawn_there() -> anyhow::Result<()
         update_appearance(prop, Some(command), "World_ObjectSetOpacity");
         pump();
         assert_eq!(argb().map(|argb| argb >> 24), Some(alpha));
+        let shown = usize::from(alpha != 0);
+        assert_eq!(scene_entry::frame(23).unwrap().len(), shown);
+        let suppressed = scene_entry::suppressed_models(&[prop, RIDER]).unwrap();
+        assert_eq!(suppressed, vec![prop; 1 - shown]);
     }
     assert!(mounted.unsupported_calls()?.is_empty());
     Ok(())

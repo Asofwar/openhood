@@ -14,6 +14,9 @@ pub struct ColorMessage {
     pub target_argb: u32,
 }
 
+/// Below this opacity the scene draws nothing of a model.
+const TRANSPARENT: f32 = 0.001;
+
 // Preserve the VisualState quantizer's f32 rounding, including ties.
 pub(super) fn channel(value: f32) -> u8 {
     let packed = (value * 0.99609375 + 49152.)
@@ -125,6 +128,37 @@ impl NativeObjects {
                 .get::<ModelDrawState>(entity)
                 .map_or(visual.argb, |draw| draw.color.argb()),
         )
+    }
+
+    /// The scripts' opacity of a model: its own current sample times that of
+    /// each parent, up to the first one that does not propagate its fade.
+    /// `None` for an object without a scene model.
+    pub fn model_opacity(&self, owner: u64) -> Option<f32> {
+        let mut opacity = self.model_draw_state(owner)?.color.0[3];
+        let mut next = self.parent_guid(owner);
+        while let Some(parent) = next {
+            let Some(draw) = self
+                .model_draw_state(parent)
+                .filter(|draw| draw.propagate_fade)
+            else {
+                break;
+            };
+            opacity *= draw.color.0[3];
+            next = self.parent_guid(parent);
+        }
+        Some(opacity)
+    }
+
+    /// Whether the scene leaves this model out of the view, the shadows and
+    /// the pointer's choice. The never-fade flag does not keep it in.
+    pub fn is_transparent(&self, owner: u64) -> bool {
+        self.model_opacity(owner)
+            .is_some_and(|opacity| opacity < TRANSPARENT)
+    }
+
+    fn parent_guid(&self, owner: u64) -> Option<u64> {
+        let object = self.get(self.handle_for_guid(owner)?)?;
+        Some(object.transform?.parent?.guid)
     }
 
     pub(super) fn deliver_color(&mut self, entity: Entity, message: ColorMessage, opacity: bool) {

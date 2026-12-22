@@ -29,7 +29,7 @@ pub(crate) mod walk;
 pub(in crate::saved_native_reader) use advance::TravelClock;
 pub(crate) use advance::{advance_routes, routing_motion, set_travel_interval};
 #[cfg(all(test, native_stubs))]
-pub(in crate::saved_native_reader) use hourly::oh_sim_hour_v1;
+pub(in crate::saved_native_reader) use hourly::oh_sim_hour_v2;
 
 #[cfg(test)]
 pub(super) mod tests;

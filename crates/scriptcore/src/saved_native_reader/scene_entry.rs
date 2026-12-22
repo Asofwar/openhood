@@ -179,6 +179,7 @@ pub(super) fn model_visible(reader: &Reader, guid: u64) -> bool {
         && !reader.hand.hides(guid)
         && super::lot_state::modes::model_visible(reader, guid)
         && !state.is_some_and(|m| m.do_not_draw)
+        && !reader.world.is_transparent(guid)
 }
 
 /// A CAS room and the models attached to it share a scene-local base plane.
@@ -208,6 +209,7 @@ pub(crate) fn suppressed_models(owners: &[u64]) -> Option<Vec<u64>> {
                         .world
                         .model_draw_state(guid)
                         .is_some_and(|m| m.do_not_draw)
+                    || reader.world.is_transparent(guid)
             })
             .collect(),
     )
