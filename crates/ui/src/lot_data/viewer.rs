@@ -2728,6 +2728,12 @@ impl OpenLot {
             })
     }
 
+    /// Gives a lot that no world package has placed, like the courtyard, a corner
+    /// in world space.
+    pub fn place_in_world(&mut self, origin: [f32; 3]) {
+        self.world_origin = Some(origin);
+    }
+
     /// Maps a saved world-space effect into the active lot's rendering coordinates.
     pub fn particle_position(&self, world: [f32; 3], require_inside: bool) -> Option<[f32; 3]> {
         let relative = Vec3::from_array(world) - Vec3::from_array(self.world_origin?);

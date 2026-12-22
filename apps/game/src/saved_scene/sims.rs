@@ -531,7 +531,8 @@ impl Scene {
                 .actors
                 .get_mut(&id)
                 .context("saved Sim model was not supplied")?;
-            actor.shown = input.opacity >= TRANSPARENT;
+            let opacity = input.opacity;
+            actor.shown = opacity >= TRANSPARENT;
             let shown = actor.shown;
             let signature = input.pose;
             if !signature.samples.is_empty()
@@ -576,9 +577,9 @@ impl Scene {
                 .map(|get| get(guid))
                 .filter(|height| height.is_finite())
                 .map(|height| height - world_y + placement.w_axis.y);
-            lot.actor_mesh_mut(id)
-                .context("missing Sim GPU geometry")?
-                .set_character_light(gpu.0, gpu.1, light, waterline)?;
+            let mesh = lot.actor_mesh_mut(id).context("missing Sim GPU geometry")?;
+            mesh.set_character_light(gpu.0, gpu.1, light, waterline)?;
+            mesh.set_opacity(opacity, placement.w_axis.truncate().to_array());
             lot.set_actor_pick_owner(id, guid, world_level);
             lot.set_actor_visible(id, shown);
         }

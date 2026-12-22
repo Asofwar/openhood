@@ -367,6 +367,12 @@ fn an_effect_is_hidden_while_its_parent_is_faded_out() -> Result<()> {
     assert_eq!(world.detach_from_parent(3), Some(true));
     world.advance_material_blends(0.);
     assert!(!world.effect(3).unwrap().hidden);
+    // A parent that never fades keeps its effects.
+    fade(&mut world, 1., 0., &[0.]);
+    assert!(world.attach_effect_to_saved_slot(3, link, frame));
+    world.advance_material_blends(0.);
+    world.set_never_fade(1, true);
+    assert_eq!(fade(&mut world, 0., 0., &[0.]), [false]);
     Ok(())
 }
 

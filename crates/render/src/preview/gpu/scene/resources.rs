@@ -71,6 +71,27 @@ pub(super) const FADED: BlendState = BlendState {
     },
 };
 
+/// Leaves the target as it is: a colour program then writes only its depth,
+/// with its own alpha test.
+const DEPTH_ONLY: BlendState = {
+    let keep = BlendComponent {
+        src_factor: BlendFactor::Zero,
+        dst_factor: BlendFactor::One,
+        operation: BlendOperation::Add,
+    };
+    BlendState {
+        color: keep,
+        alpha: keep,
+    }
+};
+
+/// Two draws of a fading character. The first leaves only its nearest surface
+/// for the second, so its body does not show through its clothes.
+pub(super) struct FadedCharacter {
+    pub depth: RenderPipeline,
+    pub color: RenderPipeline,
+}
+
 /// Sets the opacity that [`FADED`] pipelines use.
 pub(super) fn set_opacity(pass: &mut RenderPass<'_>, opacity: f32) {
     let value = f64::from(opacity);
@@ -96,6 +117,7 @@ pub(super) struct Resources {
     pub fullbright: RenderPipeline,
     pub interior: RenderPipeline,
     pub faded_billboards: RenderPipeline,
+    pub faded_character: FadedCharacter,
     pub terrain_bloom: TerrainBloomPipelines,
     pub probe_color: MaterialPipelines,
     pub depth: MaterialPipelines,
@@ -245,6 +267,22 @@ impl Resources {
             &vertex_layouts(true),
             Some(FADED),
         );
+        // One program in both draws keeps the depths and the alpha test equal.
+        let faded_character = |blend| {
+            scene_pipeline(
+                device,
+                &color_layout,
+                &shader,
+                ("shaded_scene", vertex_entry(false)),
+                None,
+                &vertex_layouts(false),
+                Some(blend),
+            )
+        };
+        let faded_character = FadedCharacter {
+            depth: faded_character(DEPTH_ONLY),
+            color: faded_character(FADED),
+        };
         let blend_terrain_bloom = BlendState {
             color: BlendComponent::REPLACE,
             alpha: BlendComponent {
@@ -328,6 +366,7 @@ impl Resources {
             fullbright,
             interior,
             faded_billboards,
+            faded_character,
             terrain_bloom,
             probe_color,
             depth,
