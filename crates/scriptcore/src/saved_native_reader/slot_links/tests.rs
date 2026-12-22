@@ -235,6 +235,95 @@ fn saved_actor_slot_models_follow_the_parent_lot_visibility_and_detach() -> anyh
     Ok(())
 }
 
+/// A prop without a script that a clip puts in the hand of a Sim is drawn at
+/// the slot, on the floor of the Sim, with the opacity the script gave it.
+#[cfg(native_stubs)]
+#[test]
+fn a_scriptless_prop_in_a_slot_of_an_actor_is_drawn_there() -> anyhow::Result<()> {
+    use super::super::{scene_entry, update_appearance};
+    use crate::object_factory::tests::{create_entry, objk_naming};
+    use anyhow::Context;
+    use oh_world::native_objects::{appearance::Command, SlotAttachment};
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut world =
+        NativeObjects::from_saved_with_slots([object(RIDER, None)], [((RIDER, SEAT), FRAME)])?;
+    world.restore_appearance(RIDER, Appearance::from_catalog(true, true));
+    let placed = SavedPlacedLocation {
+        lot: 23,
+        level: -1,
+        room: Some(4),
+    };
+    let mounted = SavedNativeReader::mount(
+        world,
+        [],
+        vec![],
+        42,
+        vec![],
+        [(RIDER, placed)].into_iter().collect(),
+        None,
+    )?;
+    let model = oh_dbpf::Tgi {
+        type_id: oh_formats::types::MODL,
+        group: 8,
+        instance: 17,
+    };
+    let data = objk_naming(&[0x54CB_7EBB, 0x2954_E734], "modelKey", model);
+    let prop = create_entry(&data, &[])?.context("no prop")?;
+    let pump = || {
+        let mut readers = READERS.lock().unwrap();
+        let world = &mut readers.active.as_mut().unwrap().world;
+        world.advance_material_blends(0.);
+    };
+    let outside = [-20_000.; 3];
+    assert_eq!(
+        super::super::add_object_to_managers(prop, 0, outside, [0., 0., 1.]),
+        1
+    );
+    pump();
+    assert!(scene_entry::frame(23).unwrap().is_empty());
+    // A clip event resolves the slot to a frame, then links the prop to it.
+    {
+        let mut readers = READERS.lock().unwrap();
+        let world = &mut readers.active.as_mut().unwrap().world;
+        let link = NativeTransform {
+            position: [0.; 3],
+            rotation: [0., 0., 0., 1.],
+            parent: Some(NativeParent {
+                guid: RIDER,
+                slot_hash: SEAT,
+                flags: [0, 0],
+            }),
+        };
+        let status = world.attach_with_offset(prop, link, FRAME, false);
+        assert_eq!(status, Some(SlotAttachment::Attached));
+    }
+    pump();
+    let nodes = scene_entry::frame(23).unwrap();
+    assert_eq!(nodes.len(), 1);
+    let node = nodes[0].model;
+    assert_eq!((node.guid, node.instance), (prop, model.instance));
+    assert_eq!((node.level, node.room), (-1, 4));
+    assert_eq!(node.world[3], [12., 2., 23.]);
+    let argb = || {
+        let readers = READERS.lock().unwrap();
+        let world = &readers.active.as_ref().unwrap().world;
+        world.scene_argb(prop)
+    };
+    for (target, alpha) in [(0., 0), (1., 0xff)] {
+        let command = Command::Opacity {
+            target,
+            duration: 0.,
+        };
+        update_appearance(prop, Some(command), "World_ObjectSetOpacity");
+        pump();
+        assert_eq!(argb().map(|argb| argb >> 24), Some(alpha));
+    }
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
 #[cfg(native_stubs)]
 #[test]
 fn parent_visibility_keeps_self_hiding_and_footprint_registration_independent() -> anyhow::Result<()>

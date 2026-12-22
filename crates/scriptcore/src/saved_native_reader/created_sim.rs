@@ -398,6 +398,57 @@ mod tests {
         Ok(())
     }
 
+    /// The Sim component reads one property list, where the creation data
+    /// comes before the OBJK.
+    #[test]
+    fn a_sim_takes_its_outfit_from_the_catalog_unless_the_creation_data_names_one() -> Result<()> {
+        use crate::object_factory::tests::{create_entry, creation_data, objk_naming};
+        let _world = reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let _models = sim_models::SERIAL
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let other = Tgi {
+            instance: 341,
+            ..OUTFIT
+        };
+        let package = oh_dbpf::Package::from_bytes(sim_models::tests::outfit_package(OUTFIT)?)?;
+        let _mount = crate::save_resource_scope::mount_saved_world(package.into(), None, None)?;
+        let world = reader::SavedNativeReader::mount(
+            NativeObjects::from_saved([])?,
+            [],
+            Vec::new(),
+            77,
+            Vec::new(),
+            Default::default(),
+            None,
+        )?;
+        let _jobs = sim_models::begin(world.handle(), []);
+        let data = objk_naming(&[0x54CB_7EBB, 0x2270_6EFA], "simOutfitKey", OUTFIT);
+        let part = Tgi {
+            type_id: types::CASP,
+            group: 0,
+            instance: 5,
+        };
+        crate::outfit_cache::tests::store_model_outfit(other, part)?;
+        for (creation, outfit) in [
+            (Vec::new(), OUTFIT),
+            (creation_data(&[("simOutfitKey", other)]), other),
+        ] {
+            let guid = create_entry(&data, &creation)?.context("no Sim")?;
+            assert_eq!(
+                resources::managed_key(reader::component_queries::outfit(guid)),
+                outfit
+            );
+            assert!(!reader::can_get_proxy(guid, true));
+            crate::object_factory::destroy(guid);
+            assert_eq!(reader::object_is_valid(guid), 0);
+        }
+        assert!(world.unsupported_calls()?.is_empty());
+        Ok(())
+    }
+
     #[test]
     fn a_sim_with_an_absent_outfit_gets_the_capsule_and_steers_by_its_rig() -> Result<()> {
         let _world = reader::TEST_WORLD

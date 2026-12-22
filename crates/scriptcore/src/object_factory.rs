@@ -9,10 +9,12 @@ use std::{
 use anyhow::{ensure, Context, Result};
 use oh_dbpf::Tgi;
 use oh_formats::{
+    lot::ModelBounds,
     objd,
     object_overrides::{self, Value},
     types,
 };
+use oh_world::native_objects::appearance::{Appearance, CatalogMaterials};
 
 use crate::{resources::player_vfs, saved_native_reader as reader};
 
@@ -240,6 +242,8 @@ struct CatalogOverrides<'a> {
     sim_pose: bool,
     rig: Option<Tgi>,
     outfit: Option<Tgi>,
+    /// The key of the Model component. A null key leaves it without a model.
+    model: Option<Tgi>,
 }
 
 // Component lookups use the same folded FNV-1 ID as catalog properties.
@@ -262,6 +266,7 @@ impl<'a> CatalogOverrides<'a> {
         const SIM_POSE_PROCESSING: u32 = 0x23a1_5647;
         const RIG_KEY: u32 = 0x8415_534a;
         const SIM_OUTFIT_KEY: u32 = 0xd290_37b8;
+        const MODEL_KEY: u32 = 0xa6e5_f629;
         let mut args = Self::default();
         for parameter in object_overrides::parse(bytes)? {
             match (override_id(parameter.key), parameter.value) {
@@ -277,6 +282,9 @@ impl<'a> CatalogOverrides<'a> {
                 (RIG_KEY, Value::Resource(key)) if args.rig.is_none() => args.rig = Some(key),
                 (SIM_OUTFIT_KEY, Value::Resource(key)) if args.outfit.is_none() => {
                     args.outfit = Some(key);
+                }
+                (MODEL_KEY, Value::Resource(key)) if args.model.is_none() => {
+                    args.model = Some(key);
                 }
                 _ => anyhow::bail!(
                     "unsupported or duplicate catalog override {}",
@@ -412,8 +420,10 @@ fn create_from_objk(
         .map_err(anyhow::Error::from)
         .map_err(at("objk"))?;
     // Only the OBJK list gives an object a Script component. A script class
-    // in the creation data is a property, which other components ignore. An
-    // import restores the component from its own stream.
+    // in the creation data is a property, which other components ignore.
+    // OpenHood also gives an imported object the script named in its stream
+    // or, without one, in the catalog. What the original does there is not
+    // established.
     let has_script = objd::objk_has_component(object_key, SCRIPT_COMPONENT)
         .map_err(|e| at("components")(e.into()))?;
     let script = overrides
@@ -441,7 +451,14 @@ fn create_from_objk(
         // and the Lighting properties there are not read.
         model.lighting = None;
     }
-    let visual = model.visual;
+    let mut drawn = model.visual;
+    if let Some(key) = overrides
+        .model
+        .filter(|_| model.appearance.material.is_some())
+    {
+        drawn = Some(key).filter(|key| key.instance != 0);
+        override_model(&mut model.appearance, drawn).map_err(at("components"))?;
+    }
     // Creation data overrides properties only on components that receive it.
     // A failure proxy, for example, can receive the original Sim arguments.
     let sim = if objd::objk_has_component(object_key, 0x2270_6EFA)
@@ -449,7 +466,13 @@ fn create_from_objk(
     {
         Some(reader::CreatedSim {
             rig: overrides.rig,
-            outfit: overrides.outfit,
+            // Both come from one property list, the creation data first.
+            // An import has the outfit of its own stream.
+            outfit: match overrides.outfit {
+                None if reserved.is_none() => objd::parse_objk_sim_outfit_key(object_key)
+                    .map_err(|e| at("components")(e.into()))?,
+                outfit => outfit,
+            },
             animation: objd::objk_has_component(object_key, 0xEE17_C6AD)
                 .map_err(|e| at("components")(e.into()))?,
             steering: model.steering,
@@ -482,7 +505,16 @@ fn create_from_objk(
         reader::rollback_object(object);
         return Err(at("scene")(error.context("binding the scene receivers")));
     }
-    if let Some(materials) = visual.and_then(|visual| catalog_materials(visual).ok()) {
+    let materials = match drawn {
+        Some(key) => catalog_materials(key).ok(),
+        // No model has no variants, which is not the same as unread ones.
+        None => overrides.model.map(|_| CatalogMaterials {
+            materials: Default::default(),
+            geometry: Default::default(),
+            base_geometry: Default::default(),
+        }),
+    };
+    if let Some(materials) = materials {
         reader::bind_catalog_materials(object, materials);
     }
     if script
@@ -502,6 +534,36 @@ fn create_from_objk(
     Err(at("publish")(anyhow::anyhow!(
         "object scope changed while creating {key}"
     )))
+}
+
+/// Gives the Model component the key from the creation data. The component
+/// takes its bounds from the VPXY with the group and instance of the key and
+/// keeps its initial box without one. The slots, rig, footprint and lighting
+/// come from the model the catalog names, so the caller leaves them alone.
+fn override_model(appearance: &mut Appearance, key: Option<Tgi>) -> Result<()> {
+    appearance.model_source = key;
+    let proxy = key.map(|key| Tgi {
+        type_id: types::VPXY,
+        ..key
+    });
+    if let Some(proxy) = proxy {
+        if let Some((found, bytes)) = find_saved_or_catalog(proxy)? {
+            objd::parse_vpxy_bounds(&bytes).with_context(|| format!("model bounds {found}"))?;
+            appearance.bounds_source = Some(found);
+            return Ok(());
+        }
+    }
+    // A null source keeps the queries off the bounds of the catalog model.
+    appearance.bounds_source = Some(Tgi {
+        type_id: 0,
+        group: 0,
+        instance: 0,
+    });
+    appearance.saved_model_bounds = Some(ModelBounds {
+        proxy_state: 0,
+        corners: reader::INITIAL_MODEL_BOUNDS,
+    });
+    Ok(())
 }
 
 /// Catalog construction and scriptless JAZZ props use the same OBJK components.
@@ -764,8 +826,12 @@ fn catalog_visual_resource(visual: Option<Tgi>, type_id: u32) -> Result<Option<T
     let Some(visual) = visual.filter(|key| key.type_id == types::VPXY) else {
         return Ok(None);
     };
-    let vfs = crate::resources::player_vfs()?;
-    let Some(resource) = vfs.get(&visual) else {
+    model_resource(player_vfs()?, visual, type_id)
+}
+
+/// The first resource of the type the VPXY `visual` references.
+fn model_resource(vfs: &oh_vfs::Vfs, visual: Tgi, type_id: u32) -> Result<Option<Tgi>> {
+    let Some(resource) = vfs.find(&visual) else {
         return Ok(None);
     };
     let references = objd::parse_vpxy_references(&vfs.read(&resource)?)?;
@@ -819,6 +885,41 @@ pub(crate) mod tests {
         let offset = data.len() as u32 - 8;
         data[4..8].copy_from_slice(&offset.to_le_bytes());
         data
+    }
+
+    /// An OBJK with the given components and one property that names `key`.
+    pub(crate) fn objk_naming(components: &[u32], name: &str, key: Tgi) -> Vec<u8> {
+        let mut body = vec![components.len() as u8];
+        body.extend(components.iter().flat_map(|c| c.to_le_bytes()));
+        body.push(1);
+        body.extend((name.len() as u32).to_le_bytes());
+        body.extend(name.as_bytes());
+        body.push(1);
+        body.extend(0_u32.to_le_bytes());
+        let mut data = 7_u32.to_le_bytes().to_vec();
+        data.extend((4 + body.len() as u32).to_le_bytes());
+        data.extend(20_u32.to_le_bytes());
+        data.extend(body);
+        data.extend(1_u32.to_le_bytes());
+        data.extend(key.type_id.to_le_bytes());
+        data.extend(key.group.to_le_bytes());
+        data.extend(key.instance.to_le_bytes());
+        data
+    }
+
+    /// Creation data with resource properties.
+    pub(crate) fn creation_data(properties: &[(&str, Tgi)]) -> Vec<u8> {
+        let mut bytes = (properties.len() as u32).to_le_bytes().to_vec();
+        for &(name, key) in properties {
+            entry(&mut bytes, name.as_bytes(), key);
+        }
+        bytes
+    }
+
+    /// Creates the object of a catalog entry with this OBJK.
+    pub(crate) fn create_entry(objk: &[u8], data: &[u8]) -> Result<Option<u64>> {
+        create_from_objk(PROP, objk, CatalogOverrides::parse(data)?, None)
+            .map_err(|(stage, error)| error.context(stage))
     }
 
     const PROP: Tgi = Tgi {
@@ -883,6 +984,34 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// The simulator tables hold script objects only, so an object without a
+    /// Script component is absent from them and from the queries over them.
+    #[test]
+    fn an_object_without_a_script_stays_out_of_the_simulator_tables() -> Result<()> {
+        let _lock = reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let world = mount()?;
+        let handle = world.handle();
+        assert!(reader::begin_initialization(handle));
+        assert!(reader::begin_pending_adds(handle));
+        assert!(reader::set_publication_order(handle, &[]));
+        let data = objk(&[TRANSFORM_COMPONENT, 0x2954_E734], &[]);
+        let prop = create_entry(&data, &[])?.context("no object")?;
+        assert_eq!(
+            crate::simulator_table::with(handle, |tables| tables.contains(prop)),
+            Some(false)
+        );
+        // The query would refuse an object it expects but cannot place.
+        let any = std::ptr::NonNull::dangling().as_ptr();
+        assert!(reader::query_all(any).is_null());
+        assert_eq!(reader::count_all(any), 0);
+        destroy(prop);
+        assert_eq!(reader::object_is_valid(prop), 0);
+        assert!(world.unsupported_calls()?.is_empty());
+        Ok(())
+    }
+
     /// The original destroys an object whose Script component got no script.
     #[test]
     fn a_script_component_without_a_class_makes_no_object() -> Result<()> {
@@ -900,6 +1029,128 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// A model reference can name the group without the first expansion's
+    /// bit while the packages hold the model only with it.
+    #[test]
+    fn a_model_under_its_paired_key_still_names_the_slots_and_the_rig() -> Result<()> {
+        let key = |type_id, group, instance| Tgi {
+            type_id,
+            group,
+            instance,
+        };
+        let rig = key(types::RIG, 0, 3);
+        let slots = key(oh_formats::lot::RSLT_TYPE, 1, 4);
+        // A VPXY that references both.
+        let body = [2_u8, 1, 0, 0, 0, 0, 1, 1, 0, 0, 0];
+        let mut data = b"VPXY".to_vec();
+        for word in [4_u32, 4 + body.len() as u32, 36] {
+            data.extend(word.to_le_bytes());
+        }
+        data.extend(body);
+        data.extend(2_u32.to_le_bytes());
+        for key in [rig, slots] {
+            data.extend(key.type_id.to_le_bytes());
+            data.extend(key.group.to_le_bytes());
+            data.extend(key.instance.to_le_bytes());
+        }
+        let stored = 0x1234_5678_9abc;
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("model.package");
+        let mut writer = oh_dbpf::PackageWriter::new();
+        writer.add(key(types::VPXY, 0x0800_0001, stored), &data, false)?;
+        std::fs::write(&path, writer.finish()?)?;
+        let vfs = oh_vfs::Vfs::new(vec![oh_vfs::Source::new(path, 0)])?;
+        for group in [0x0800_0001, 1] {
+            let visual = key(types::VPXY, group, stored);
+            assert_eq!(model_resource(&vfs, visual, types::RIG)?, Some(rig));
+            assert_eq!(
+                model_resource(&vfs, visual, oh_formats::lot::RSLT_TYPE)?,
+                Some(slots)
+            );
+        }
+        let absent = key(types::VPXY, 1, stored + 1);
+        assert_eq!(model_resource(&vfs, absent, types::RIG)?, None);
+        Ok(())
+    }
+
+    /// Whether a level of detail of the model has triangles.
+    fn has_triangles(visual: Tgi) -> Result<bool> {
+        let model = if visual.type_id == types::MODL {
+            visual
+        } else {
+            let proxy = catalog_resource(visual)?.context("missing VPXY")?;
+            let links = objd::parse_vpxy(&proxy)?;
+            *links
+                .iter()
+                .find(|link| link.type_id == types::MODL)
+                .context("VPXY without MODL")?
+        };
+        let bytes = catalog_resource(model)?.context("missing MODL")?;
+        let graph = oh_formats::rcol::parse(&bytes)?;
+        for lod in graph.lods()? {
+            let mesh = graph.decode_lod(&lod, |key| catalog_resource(key).ok().flatten())?;
+            if !mesh.indices.is_empty() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// A bunk bed makes its two footprint helpers from its own catalog entry
+    /// with a null `modelKey`.
+    #[test]
+    #[ignore = "requires OPENHOOD_GAME_DIR and OPENHOOD_BOOT_SCRATCH"]
+    fn installed_bunk_beds_make_helpers_without_a_model() -> Result<()> {
+        let _lock = reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let world = mount()?;
+        let mut made = 0;
+        for entry in player_vfs()?.iter_type(types::OBJD) {
+            let key = entry.tgi();
+            let Some(data) = catalog_resource(key)? else {
+                continue;
+            };
+            let Some(objk) = objd::model_link(&data)?.map_or(Ok(None), catalog_resource)? else {
+                continue;
+            };
+            if !objd::parse_objk_script_class(&objk)?.is_some_and(|class| class.contains("BunkBed"))
+            {
+                continue;
+            }
+            // An import of an empty class needs no managed factory.
+            let create = |model, id| {
+                let overrides = CatalogOverrides {
+                    script_class: Some(""),
+                    model,
+                    ..Default::default()
+                };
+                create_from_objk(key, &objk, overrides, Some(id))
+                    .map_err(|(stage, error)| error.context(stage))
+            };
+            let null = Tgi {
+                type_id: 0,
+                group: 0,
+                instance: 0,
+            };
+            let bed = create(None, 0x77_0010)?.context("no bed")?;
+            let helper = create(Some(null), 0x77_0011)?.context("no helper")?;
+            let boxes = [bed, helper].map(reader::map_tag::object_box);
+            assert_ne!(boxes[0], boxes[1], "{key}");
+            let initial = [-0.5_f32, 0., -0.5, 0.5, 1., 0.5];
+            assert_eq!(boxes[1].to_vec(), initial.map(f32::to_le_bytes).concat());
+            for guid in [bed, helper] {
+                destroy(guid);
+                assert_eq!(reader::object_is_valid(guid), 0);
+            }
+            made += 1;
+        }
+        eprintln!("bunk bed entries: {made}");
+        assert!(made > 0);
+        assert_eq!(world.unsupported_calls()?, Default::default());
+        Ok(())
+    }
+
     /// Every installed entry without a Script component follows the calls the
     /// scripts make for a prop: create, place, fade, move and destroy.
     #[test]
@@ -909,8 +1160,21 @@ pub(crate) mod tests {
         let _lock = reader::TEST_WORLD
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _models = crate::sim_models::SERIAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        extern "system" fn no_parser(_: *const u8, _: usize) -> *mut std::ffi::c_void {
+            std::ptr::null_mut()
+        }
+        // The rig of a Sim template comes from the installed species table.
+        // Another test in this process may have mounted it.
+        crate::resources::oh_xml_enable(Some(no_parser));
         let world = mount()?;
+        let _jobs = crate::sim_models::begin(world.handle(), []);
+        let sim_count = || crate::sim_models::snapshot(world.handle(), |guid, _| Some(guid)).len();
         let (mut made, mut sims, mut missing) = (0, 0, 0);
+        let (mut drawn, mut bare, mut unread) = (0, Vec::new(), Vec::new());
+        let (mut refused, mut without_rig) = (Vec::new(), 0);
         for entry in player_vfs()?.iter_type(types::OBJD) {
             let key = entry.tgi();
             let Some(data) = catalog_resource(key)? else {
@@ -928,9 +1192,43 @@ pub(crate) mod tests {
             }
             assert_eq!(objd::parse_objk_script_class(&objk)?, None, "{key}");
             if objd::objk_has_component(&objk, 0x2270_6EFA)? {
-                // The scripts create a Sim only from an entry with a class.
+                // A Sim template names its outfit and takes the rig from it.
+                let named = objd::parse_objk_sim_outfit_key(&objk)?.context("no outfit key")?;
+                // An outfit may be stored under the paired group.
+                let found = crate::resources::find_outfit(named)?;
+                let guid = match create_object(key, &[]) {
+                    Ok(guid) => guid.with_context(|| format!("no Sim for {key}"))?,
+                    Err(failure) => {
+                        // Without the outfit nothing names a rig.
+                        assert_eq!((failure.stage, found), ("sim", None), "{key}");
+                        assert_eq!((sim_count(), reader::created_count()), (0, 0));
+                        refused.push(key);
+                        continue;
+                    }
+                };
+                assert!(!reader::can_get_proxy(guid, true));
+                let outfit = reader::component_queries::outfit(guid);
+                assert_eq!(
+                    crate::resources::managed_key(outfit),
+                    found.unwrap_or(named),
+                    "{key}"
+                );
+                assert_eq!(sim_count(), 1);
+                destroy(guid);
+                assert_eq!(reader::object_is_valid(guid), 0);
+                assert_eq!((sim_count(), reader::created_count()), (0, 0));
                 sims += 1;
                 continue;
+            }
+            match objd::parse_objk(&objk)?.map(has_triangles) {
+                Some(Ok(true)) => drawn += 1,
+                Some(Ok(false)) | None => bare.push(key),
+                Some(Err(error)) => unread.push(format!("{key}: {error:#}")),
+            }
+            if objd::objk_has_component(&objk, 0xEE17_C6AD)?
+                && catalog_visual_resource(objd::parse_objk(&objk)?, types::RIG)?.is_none()
+            {
+                without_rig += 1;
             }
             let guid = create_object(key, &[])
                 .map_err(|failure| failure.error.context(failure.stage))?
@@ -958,6 +1256,11 @@ pub(crate) mod tests {
             made += 1;
         }
         eprintln!("scriptless entries: made={made} sims={sims} missing_objk={missing}");
+        eprintln!(
+            "Sims without an installed outfit: {refused:?}\n\
+             models: drawn={drawn} without_triangles={bare:?} unread={unread:?} \
+             animated_without_rig={without_rig}"
+        );
         assert!(made > 0);
         assert_eq!(world.unsupported_calls()?, Default::default());
         Ok(())
@@ -1009,6 +1312,20 @@ pub(crate) mod tests {
              class=- outfit=025ED6F4:00000000:132D22D8FA34CADA rig=- \
              error=unsupported object catalog key 0319E4F1:00000002:0000000000000003"
         );
+    }
+
+    #[test]
+    fn creation_data_names_without_an_established_effect_are_refused() {
+        let key = Tgi {
+            type_id: 0,
+            group: 0,
+            instance: 0,
+        };
+        for name in ["modelPtr", "canHaveFur", "slotKey"] {
+            let failure = create_object(PROP, &creation_data(&[(name, key)])).unwrap_err();
+            assert_eq!(failure.stage, "overrides");
+            assert!(failure.error.to_string().contains(name));
+        }
     }
 
     #[test]

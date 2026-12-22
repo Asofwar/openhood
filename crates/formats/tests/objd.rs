@@ -524,6 +524,29 @@ fn distinguishes_explicit_objk_slot_keys_from_a_vpxy_fallback() {
 }
 
 #[test]
+fn reads_the_outfit_an_objk_names_for_its_sim() {
+    let outfit = Tgi {
+        type_id: types::SIMO,
+        group: 0x4800_0000,
+        instance: 9,
+    };
+    let body = |kind: u8| {
+        let mut body = vec![0, 1];
+        body.extend(12u32.to_le_bytes());
+        body.extend(b"simOutfitKey");
+        body.push(kind);
+        body.extend(0u32.to_le_bytes());
+        body.push(0);
+        body
+    };
+    let read = |body, keys: &[Tgi]| objd::parse_objk_sim_outfit_key(&keyed_resource(7, body, keys));
+    assert_eq!(read(vec![0, 0, 0], &[]), Ok(None));
+    assert_eq!(read(body(1), &[outfit]), Ok(Some(outfit)));
+    // The number of another property type is not a reference.
+    assert!(read(body(4), &[outfit]).is_err());
+}
+
+#[test]
 fn reads_the_footprint_key_by_its_lowercased_name_hash() {
     let placement = Tgi {
         type_id: 0xd382_bf57,

@@ -547,6 +547,8 @@ pub(crate) use sight::can_see_object;
 #[cfg(all(native_stubs, test))]
 pub(crate) use sight::sight_answer;
 #[cfg(native_stubs)]
+pub(crate) use sight::INITIAL_MODEL_BOUNDS;
+#[cfg(native_stubs)]
 mod bridge_deck;
 #[cfg(native_stubs)]
 pub(crate) mod music;
@@ -3897,6 +3899,16 @@ pub(crate) fn object_hidden_flags(guid: u64) -> u32 {
     let unregistered =
         footprints::registered(reader, guid, "World_ObjectGetHiddenFlags") == Some(false);
     u32::from(hidden) | (u32::from(unregistered) << 1)
+}
+
+/// Objects created since the mount, published or not.
+#[cfg(all(native_stubs, test))]
+pub(crate) fn created_count() -> usize {
+    let readers = READERS.lock().unwrap();
+    readers
+        .active
+        .as_ref()
+        .map_or(0, |reader| reader.dynamic.len())
 }
 
 pub(crate) fn object_is_valid(guid: u64) -> i8 {

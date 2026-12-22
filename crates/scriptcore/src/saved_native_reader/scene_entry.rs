@@ -589,6 +589,95 @@ mod tests {
         Ok(())
     }
 
+    /// `modelKey` in the creation data sets the key of the Model component
+    /// alone. The bounds follow it. The rest still comes from the catalog.
+    #[test]
+    fn a_model_key_in_the_creation_data_replaces_only_the_model() -> Result<()> {
+        use crate::object_factory::tests::{create_entry, creation_data, objk_naming};
+        use oh_world::native_objects::appearance::Command;
+        let _lock = reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = |type_id, group, instance| Tgi {
+            type_id,
+            group,
+            instance,
+        };
+        let other = key(types::MODL, 1, 77);
+        // A VPXY without references that has bounds.
+        let mut vpxy = b"VPXY".to_vec();
+        for word in [4_u32, 4 + 26, 4] {
+            vpxy.extend(word.to_le_bytes());
+        }
+        vpxy.extend([0, 2]);
+        let corners = [-1_f32, 0., -2., 1., 3., 2.];
+        vpxy.extend(corners.into_iter().flat_map(f32::to_le_bytes));
+        vpxy.extend(0_u32.to_le_bytes());
+        let mut package = oh_dbpf::PackageWriter::new();
+        package.add(key(types::VPXY, 1, 77), &vpxy, false)?;
+        let _mount = crate::save_resource_scope::mount_saved_world(
+            oh_dbpf::Package::from_bytes(package.finish()?)?.into(),
+            None,
+            None,
+        )?;
+        let world = reader::SavedNativeReader::mount(
+            NativeObjects::from_saved([])?,
+            [],
+            vec![],
+            71,
+            vec![],
+            Default::default(),
+            None,
+        )?;
+        let catalog = key(types::MODL, 5, 6);
+        let (transform, model) = (0x54CB_7EBB, 0x2954_E734);
+        let source = |guid| {
+            let readers = READERS.lock().unwrap();
+            readers
+                .active
+                .as_ref()
+                .unwrap()
+                .world
+                .saved_model_source(guid)
+        };
+        let bytes = |corners: [f32; 6]| corners.map(f32::to_le_bytes).concat();
+        let initial = bytes([-0.5, 0., -0.5, 0.5, 1., 0.5]);
+
+        let data = objk_naming(&[transform, model], "modelKey", catalog);
+        let plain = create_entry(&data, &[])?.unwrap();
+        assert_eq!(source(plain), Some(catalog));
+
+        // A null key is a model component without a model, not a failure
+        // and not the model of the catalog.
+        let null = key(0, 0, 0);
+        let empty = create_entry(&data, &creation_data(&[("modelKey", null)]))?.unwrap();
+        assert_eq!(source(empty), None);
+        assert_eq!(reader::map_tag::object_box(empty).to_vec(), initial);
+        assert_eq!(reader::object_is_valid(empty), 1);
+        reader::update_appearance(
+            empty,
+            Some(Command::Geometry(5)),
+            "World_ObjectSetGeometryVisibilityState",
+        );
+
+        let named = create_entry(&data, &creation_data(&[("ModelKey", other)]))?.unwrap();
+        assert_eq!(source(named), Some(other));
+        assert_eq!(reader::map_tag::object_box(named).to_vec(), bytes(corners));
+        for guid in [plain, empty, named] {
+            assert_eq!(
+                reader::thumbnail_source(guid).and_then(|(_, visual)| visual),
+                Some(catalog)
+            );
+        }
+
+        // No component reads the property without a Model component.
+        let data = objk_naming(&[transform], "modelKey", catalog);
+        let bare = create_entry(&data, &creation_data(&[("modelKey", other)]))?.unwrap();
+        assert_eq!(source(bare), None);
+        assert!(world.unsupported_calls()?.is_empty());
+        Ok(())
+    }
+
     #[test]
     #[allow(unsafe_code)]
     fn only_delivered_materials_reach_callbacks_after_unlock() -> Result<()> {
