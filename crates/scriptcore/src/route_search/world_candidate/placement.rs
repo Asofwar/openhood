@@ -127,7 +127,10 @@ pub(crate) struct Learned {
     /// The mounted save it belongs to.
     save: u32,
     objects: Option<Objects>,
-    /// Read from the package of the search alone.
+    /// The state of the lot's package that `walls` was read from. A search
+    /// keeps its package to the end, but a pose test takes the newest one for
+    /// each of its runs.
+    package: u64,
     walls: Rc<WallCache>,
     /// How often `objects` were taken over by a next world.
     reused: u32,
@@ -259,6 +262,10 @@ impl SavedSearchWorld<'_> {
                 ..Learned::default()
             };
         }
+        let package = crate::save_resource_scope::revision();
+        if std::mem::replace(&mut learned.package, package) != package {
+            learned.walls = Rc::default();
+        }
         self.candidate.walls = Rc::clone(&learned.walls);
         let mut kept = learned.objects.take().filter(|kept| kept.state == state);
         if let (Some(objects), QueryCacheMode::Check) = (&kept, mode) {
@@ -271,6 +278,14 @@ impl SavedSearchWorld<'_> {
                     kept = None;
                 }
             }
+        }
+        if let Some(objects) = &kept {
+            // What could not be read is tried again after each question.
+            objects
+                .placements
+                .borrow_mut()
+                .retain(|_, floor| floor.is_ok());
+            objects.idle.borrow_mut().retain(|_, idle| idle.is_some());
         }
         let objects = learned.objects.insert(kept.unwrap_or_else(|| Objects {
             state,
