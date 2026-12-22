@@ -15,7 +15,7 @@ pub struct ColorMessage {
 }
 
 /// Below this opacity the scene draws nothing of a model.
-const TRANSPARENT: f32 = 0.001;
+pub const TRANSPARENT: f32 = 0.001;
 
 // Preserve the VisualState quantizer's f32 rounding, including ties.
 pub(super) fn channel(value: f32) -> u8 {

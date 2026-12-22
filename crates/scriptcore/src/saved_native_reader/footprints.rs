@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use anyhow::{anyhow, Context, Result};
 use oh_world::native_objects::NativeWorldPose;
 
-use super::{SavedNativeReader, READERS};
+use super::{ChangeLog, SavedNativeReader, READERS};
 use crate::{
     footprints::{self, FootprintState, SavedFootprint},
     record_native_call,
@@ -152,7 +152,7 @@ fn register(reader: &mut super::Reader, guid: u64, enabled: bool, anywhere: bool
         Some(ObjectFootprint::Created(_, active)) => *active = enabled,
         _ => return,
     }
-    reader.query_revision = reader.query_revision.wrapping_add(1);
+    reader.touch(guid);
     if reader.unmanaged.contains_key(&guid) {
         return;
     }
@@ -184,7 +184,7 @@ pub(crate) fn hidden_with_world(guid: u64, flags: u32) {
             return;
         };
         if r.world.set_object_visible(guid, flags & 5 == 0) {
-            r.query_revision = r.query_revision.wrapping_add(1);
+            r.touch(guid);
         }
         let enabled = flags & 2 == 0;
         if registered(r, guid, ENTRY) != Some(!enabled) {
@@ -266,10 +266,7 @@ pub(super) fn first_shapes(
     let Some(ObjectFootprint::Loaded(state)) = reader.footprints.get(&guid) else {
         return Err("no_footprint");
     };
-    let levels = match state.shape_levels() {
-        (levels, false) => levels,
-        (_, true) => return Err("slot_areas"),
-    };
+    let levels = state.shape_levels();
     if levels.is_empty() {
         return Ok(Vec::new());
     }
@@ -337,6 +334,23 @@ fn to_world(pose: NativeWorldPose, points: &[[f32; 2]]) -> Vec<[f32; 2]> {
         [x, z]
     };
     points.iter().map(project).collect()
+}
+
+/// Reads the areas of a saved object whose flags nothing has asked for yet.
+#[cfg(native_stubs)]
+pub(super) fn load_saved(reader: &mut super::Reader, guid: u64) {
+    let Some(ObjectFootprint::Saved(saved)) = reader.footprints.get(&guid) else {
+        return;
+    };
+    let Ok(resources) = footprints::read_resources(saved.resources) else {
+        return;
+    };
+    let resources = resources.each_ref().map(Option::as_ref);
+    if let Some(state) = FootprintState::new(saved.clone(), resources) {
+        reader
+            .footprints
+            .insert(guid, ObjectFootprint::Loaded(state));
+    }
 }
 
 /// Reads the areas of a created object that no query needed so far.
@@ -479,6 +493,7 @@ fn with_loaded<R>(
             shape_pose: reader.shape_poses.get_mut(&guid),
             created: reader.dynamic.contains_key(&guid),
             revision: &mut reader.query_revision,
+            changes: &mut reader.query_changes,
         },
     )
 }
@@ -652,8 +667,22 @@ pub(super) struct ShapeContext<'a> {
     pub(super) created: bool,
     /// Changed flags invalidate answers that read them.
     pub(super) revision: &'a mut u64,
+    pub(super) changes: &'a mut ChangeLog,
     pub(super) exterior: Option<(bool, i8)>,
     pub(super) copies: &'a [PlantFrame],
+}
+
+/// The changed flags ask for more than new first groups of the saved shapes
+/// for the floors `levels`: other areas of the second group or of slots, or a
+/// shape for a floor that has none. The game sets such flags while a Sim uses
+/// a lane or dives from a board, so that others keep clear.
+pub(super) fn needs_new_shapes(state: &FootprintState, levels: &[i8]) -> bool {
+    let others = |saved, level| {
+        let [_, second, slots] = state.shape_outlines(saved, level);
+        [second, slots]
+    };
+    let changed = |&level: &i8| others(false, level) != others(true, level);
+    state.opens_floor_beyond(levels) || levels.iter().any(changed)
 }
 
 /// Rebuilds the owner's saved routing outline after a footprint change.
@@ -664,6 +693,7 @@ pub(super) struct ShapeContext<'a> {
 /// stays unusable until [`super::motion::recarry`] finds a place for it.
 pub(super) fn mark_shapes(guid: u64, state: &FootprintState, context: ShapeContext<'_>) {
     *context.revision = context.revision.wrapping_add(1);
+    context.changes.note(*context.revision, Some(guid));
     let Some(routing) = context.routing else {
         return;
     };
@@ -684,7 +714,9 @@ pub(super) fn mark_shapes(guid: u64, state: &FootprintState, context: ShapeConte
         return;
     }
     // The outline is rebuilt on its saved lot and level, and carried from there.
-    let uncarried = routing.is_uncarried(guid) || routing.settled().contains_key(&guid);
+    let settled = routing.settled().get(&guid);
+    let settled = settled.is_some_and(|at| !routing.saved_at(guid, at.lot, at.level));
+    let uncarried = routing.is_uncarried(guid) || settled;
     let upright = super::motion::upright;
     let levels = routing.shape_levels(guid);
     let world = |pose: &NativeWorldPose, outlines: Vec<&[[f32; 2]]>| -> Vec<Vec<[f32; 2]>> {
@@ -715,13 +747,9 @@ pub(super) fn mark_shapes(guid: u64, state: &FootprintState, context: ShapeConte
         }
         return;
     }
-    // Only the first group of a saved shape can be rebuilt.
-    let second = |saved, level| state.shape_outlines(saved, level)[1].clone();
-    if state.opens_floor_beyond(&levels)
-        || levels
-            .iter()
-            .any(|&level| second(false, level) != second(true, level))
-    {
+    let left_behind = saved_pose != context.pose && routing.outgrows_carry(guid);
+    if left_behind || needs_new_shapes(state, &levels) {
+        // The next carry builds them.
         routing.mark_shapes_stale(guid);
         return;
     }
@@ -730,7 +758,7 @@ pub(super) fn mark_shapes(guid: u64, state: &FootprintState, context: ShapeConte
             let floors: Vec<_> = levels
                 .into_iter()
                 .map(|level| {
-                    let [first, _] = state.shape_outlines(false, level);
+                    let [first, ..] = state.shape_outlines(false, level);
                     FloorAreas {
                         level,
                         areas: world(&saved, state.floor_outlines(level)),
@@ -772,7 +800,7 @@ pub(crate) fn enable(guid: u64, name: u32, enable: bool) -> i32 {
                 });
                 let changed = changed.map_err(|refused| cause = refused).ok()?;
                 if changed {
-                    reader.query_revision = reader.query_revision.wrapping_add(1);
+                    reader.touch(guid);
                 }
                 return Some((changed, true));
             }
@@ -845,7 +873,7 @@ pub(crate) fn reset(guid: u64) -> i8 {
                     Ok(lanes.is_some_and(FootprintState::reset))
                 });
                 if changed.ok()? {
-                    reader.query_revision = reader.query_revision.wrapping_add(1);
+                    reader.touch(guid);
                 }
                 return Some(false);
             }

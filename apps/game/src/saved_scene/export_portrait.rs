@@ -31,7 +31,7 @@ fn submit(request: Request) -> Result<Vec<u8>> {
         .context("saved renderer unavailable for a portrait")?;
     let (reply, result) = mpsc::channel();
     sender
-        .send(SceneRequest::ExportPortrait(request, reply))
+        .send(SceneRequest::ExportPortrait(request, reply).patient())
         .context("submit outfit portrait")?;
     let pixels = result.recv().context("receive outfit portrait")??;
     ensure!(

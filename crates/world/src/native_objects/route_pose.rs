@@ -99,7 +99,7 @@ impl NativeObjects {
             }
             self.store_pose(handle, pose);
         }
-        self.bump_revision();
+        self.touch(guid);
         Some(true)
     }
 }

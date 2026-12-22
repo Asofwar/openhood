@@ -31,14 +31,22 @@ pub(crate) struct Settled {
 
 #[cfg(test)]
 impl Settled {
+    /// The first shape.
+    #[cfg(test)]
     pub(crate) fn shape(&self) -> Option<&ObjectShape> {
         self.geometry.shape(1)
     }
 
-    pub(super) fn on_floor(&self, floor: i32) -> bool {
-        self.entries.iter().any(|&(on, _)| on == floor)
+    /// The shapes in the table of this floor, once for each of their groups.
+    pub(super) fn shapes_on(&self, floor: i32) -> impl Iterator<Item = &ObjectShape> {
+        let entries = self.entries.iter().filter(move |&&(on, _)| on == floor);
+        entries.filter_map(|(_, entry)| self.geometry.shape(entry.geometry_id))
     }
 }
+
+/// The floors that a lot can have. The original makes one of them that the
+/// lot lacks as soon as a shape registers there, and drops any other shape.
+const FLOORS: std::ops::RangeInclusive<i32> = -4..=12;
 
 /// Contour distance of the reference that every ordinary object shape has.
 pub(crate) const REFERENCE_PADDING: f32 = 0.123;
@@ -48,8 +56,8 @@ pub(crate) const REFERENCE_PADDING: f32 = 0.123;
 /// code of the game built, have these values and no others.
 pub(crate) struct FirstShape {
     /// World XZ outlines of the enabled routing areas: those without flag
-    /// `0x8`, then those with it.
-    pub(crate) outlines: [Outline; 2],
+    /// `0x8`, those with it, and once more those of slots without it.
+    pub(crate) outlines: [Outline; 3],
     pub(crate) level_offset: i8,
     pub(crate) selector: i8,
     pub(crate) options: u8,
@@ -67,9 +75,7 @@ impl FirstShape {
             &[]
         };
         let padded = !references.is_empty();
-        let [first, second] = self.outlines;
-        // The third group holds the areas of the slots.
-        let groups = [first, second, Vec::new()].map(ShapeGroup::new);
+        let groups = self.outlines.map(ShapeGroup::new);
         let mut entries = Vec::new();
         for (id, kind) in [(1, 0), (2, 0x400)].into_iter().take(1 + references.len()) {
             for (part, group) in (0..).zip(&groups) {
@@ -98,8 +104,8 @@ impl FirstShape {
 }
 
 impl LotShapeSpaces {
-    /// Takes the owner's shape from this lot to `level` of the lot `id`,
-    /// which has the spaces `target`, with `outline` in that lot's frame.
+    /// Takes the owner's shape from this lot to `level` of the lot `id`, with
+    /// `outline` in that lot's frame.
     ///
     /// The original builds the same shape, references and entries for a
     /// footprint on every lot; only the lot, level and outline differ.
@@ -107,7 +113,6 @@ impl LotShapeSpaces {
         &self,
         index: u32,
         (id, level): (u64, i32),
-        target: &Self,
         outline: Outline,
     ) -> Result<Settled, &'static str> {
         let (mut geometry, ids) = self.geometry.extract(index).ok_or("references")?;
@@ -142,7 +147,7 @@ impl LotShapeSpaces {
                     .position(|&known| self.geometry.record(known) == record);
                 let floor = space.floor.checked_add(shift);
                 let floor = floor
-                    .filter(|&floor| target.levels.iter().any(|other| other.floor == floor))
+                    .filter(|floor| FLOORS.contains(floor))
                     .ok_or("other_level")?;
                 entries.push((
                     floor,
@@ -192,19 +197,21 @@ impl SavedWorldRouting {
 
     /// Registers the shapes of a created object where the object stands. Such
     /// an owner has no saved shape, so every change builds its shapes anew.
+    /// A saved object gets its shapes the same way while its flags ask for
+    /// others than the saved ones.
     ///
-    /// A floor without routing data gets no shape, as the original gives each
-    /// its own; the result tells whether every shape has its floor. After an
-    /// error the caller suspends the shape.
+    /// After an error the caller suspends the shape.
     #[track_caller]
     pub(crate) fn register_created(
         &mut self,
         owner: u64,
         (lot, level): (u64, i32),
         mut shapes: Vec<FirstShape>,
-    ) -> Result<bool, &'static str> {
+    ) -> Result<(), &'static str> {
         let to = *self.placement(lot).ok_or("other_lot")?;
-        let target = self.shape_spaces.get(&lot).ok_or("other_lot")?;
+        if !self.shape_spaces.contains_key(&lot) {
+            return Err("other_lot");
+        }
         let outlines = shapes.iter_mut().flat_map(|first| &mut first.outlines);
         for point in outlines.flatten().flatten() {
             let [x, _, z] = to.world_to_local([point[0], 0.0, point[1]]);
@@ -215,16 +222,9 @@ impl SavedWorldRouting {
         }
         let mut geometry = Geometry::default();
         let mut entries = Vec::new();
-        let base = self.footings.get(&lot).map(|footing| footing.base);
-        let mut complete = true;
         for first in shapes {
             let floor = level.wrapping_add(i32::from(first.level_offset));
-            if !target.levels.iter().any(|space| space.floor == floor) {
-                // The shape on the base level is in the world as well.
-                if base.map_or(true, |base| base == floor) {
-                    return Err("other_level");
-                }
-                complete = false;
+            if !FLOORS.contains(&floor) {
                 continue;
             }
             let (shape, own) = first.build(owner, lot, floor);
@@ -234,9 +234,6 @@ impl SavedWorldRouting {
                 (floor, entry)
             }));
         }
-        if entries.is_empty() {
-            return Err("other_level");
-        }
         let settled = Settled {
             lot,
             level,
@@ -244,25 +241,29 @@ impl SavedWorldRouting {
             entries,
         };
         if self.settled.get(&owner) == Some(&settled) && !self.stale_shapes.contains(&owner) {
-            return Ok(complete);
+            return Ok(());
         }
         self.mark_shapes_stale(owner);
         self.settled.insert(owner, settled);
-        // The world reads the kind of the owner here and the shape above.
-        self.world_shapes.insert(
-            owner,
-            OwnerShapes {
-                lot,
-                owner_kind: ShapeOwner::Object,
-                indices: Vec::new(),
-                level,
-            },
-        );
+        // The world reads the kind of the owner here and the shapes above.
+        // The saved shapes of a saved object may come back.
+        let saved = self.world_shapes.get(&owner);
+        if saved.map_or(true, |saved| saved.indices.is_empty()) {
+            self.world_shapes.insert(
+                owner,
+                OwnerShapes {
+                    lot,
+                    owner_kind: ShapeOwner::Object,
+                    indices: Vec::new(),
+                    level,
+                },
+            );
+        }
         if !self.refresh_world_owner(owner) {
             return Err("refresh");
         }
         self.stale_shapes.remove(&owner);
-        Ok(complete)
+        Ok(())
     }
 
     /// Takes out what [`Self::register_created`] or [`Self::suspend_created`]
@@ -280,14 +281,25 @@ impl SavedWorldRouting {
         self.blockers.withdraw(owner);
     }
 
+    /// The owner has portals or a stair, and this is not where they are.
+    #[cfg(native_stubs)]
+    pub(crate) fn leaves_transition(&self, owner: u64, lot: u64, level: i32) -> bool {
+        self.has_transition(owner) && !self.saved_at(owner, lot, level)
+    }
+
+    #[cfg(native_stubs)]
+    pub(crate) fn saved_at(&self, owner: u64, lot: u64, level: i32) -> bool {
+        self.shape_spaces.get(&lot).is_some_and(|spaces| {
+            !spaces.owned(owner).is_empty() && !spaces.contradicts_placement_level(owner, level)
+        })
+    }
+
     /// The registered shape of the owner is on this level of the lot.
     #[cfg(native_stubs)]
     pub(crate) fn registered_at(&self, owner: u64, lot: u64, level: i32) -> bool {
         match self.settled.get(&owner) {
             Some(settled) => (settled.lot, settled.level) == (lot, level),
-            None => self.shape_spaces.get(&lot).is_some_and(|spaces| {
-                !spaces.owned(owner).is_empty() && !spaces.contradicts_placement_level(owner, level)
-            }),
+            None => self.saved_at(owner, lot, level),
         }
     }
 }
@@ -325,7 +337,7 @@ mod tests {
     #[test]
     fn a_floor_may_name_a_second_copy_of_the_listed_reference() -> anyhow::Result<()> {
         let outline = vec![vec![[0.5, 0.5], [1.5, 0.5], [1.5, 1.5]]];
-        let settle = |spaces: &LotShapeSpaces| spaces.settle(1, (9, 0), spaces, outline.clone());
+        let settle = |spaces: &LotShapeSpaces| spaces.settle(1, (9, 0), outline.clone());
 
         let settled = settle(&spaces_with_a_repeated_reference(0.25)?);
         let settled = settled.map_err(anyhow::Error::msg)?;

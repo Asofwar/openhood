@@ -163,6 +163,28 @@ fn expansion_is_outward_in_both_windings_and_starts_at_the_last_corner() {
     }
 }
 
+/// A point without an edge on either side moves with the one before it.
+#[test]
+fn a_point_that_repeats_moves_with_the_one_before_it() {
+    let mut outline = vec![[0., 0.], [2., 0.], [2., 0.], [2., 0.], [2., 2.], [0., 2.]];
+    contour::expand(&mut outline, 0.25).unwrap();
+    let expected = [
+        [-0.25, 2.25],
+        [-0.25, -0.25],
+        [2., -0.25],
+        [2., -0.25],
+        [2.25, 0.],
+        [2.25, 2.25],
+    ];
+    assert_eq!(outline.len(), expected.len());
+    for (moved, expected) in outline.iter().flatten().zip(expected.iter().flatten()) {
+        assert!((moved - expected).abs() < 1e-5, "{outline:?}");
+    }
+    // The first point tested is the last one stored, with none before it.
+    let mut first = vec![[0., 2.], [0., 0.], [2., 0.], [0., 2.], [0., 2.]];
+    assert_eq!(contour::expand(&mut first, 0.25), Err(Unsupported));
+}
+
 #[test]
 fn world_rectangle_is_half_open_and_registration_repeats_at_bucket_edges() {
     let outside = registry(Blocker {

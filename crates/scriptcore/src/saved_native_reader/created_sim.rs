@@ -131,6 +131,7 @@ fn stage_found(
     if let Some(shape) = shape {
         reader.spatial_shapes.insert(guid, shape);
     }
+    reader.touch(guid);
     Ok(())
 }
 
@@ -392,10 +393,12 @@ mod tests {
         };
         // The game hides an unwatched Sim at home by fading it out.
         fade(0., 1., 0.5);
-        assert_eq!(reader::sim_frame(23).unwrap().len(), 1);
+        let opacity = || reader::sim_frame(23).unwrap()[0].opacity;
+        assert!((opacity() - 0.5).abs() < 0.01);
         fade(1., 0., 0.);
+        assert_eq!(opacity(), 1.);
         fade(0., 0., 0.);
-        assert!(reader::sim_frame(23).unwrap().is_empty());
+        assert_eq!(opacity(), 0.);
         assert_eq!(reader::portrait_sims(&[guid]).unwrap().len(), 1);
         fade(1., 0., 0.);
         let nodes = reader::sim_frame(23).unwrap();

@@ -36,6 +36,7 @@ pub(super) use bitmap::particle_image;
 use bitmap::Bitmap;
 use geometry::{tint, Plane};
 
+#[derive(Clone)]
 pub(super) struct Source {
     resize: ResizeUiV1,
     control: Option<oh_scriptcore::ui_frame::TakeUiControlV1>,
@@ -215,6 +216,13 @@ impl Source {
         }
     }
 
+    /// Whether the game quits, asked while nobody sees the window. A new mode
+    /// stays with the scripts until a frame takes it: they count the frames
+    /// until the window has answered it.
+    pub(super) fn quits_unseen(&self) -> bool {
+        self.quits.is_some_and(|quits| quits() != 0)
+    }
+
     /// [`Self::empty_fixture`] with requests of the scripts.
     #[cfg(test)]
     pub(super) fn request_fixture(
@@ -281,11 +289,9 @@ pub(super) struct Layer {
 }
 
 impl Layer {
-    /// Whether the game quits, asked while nobody sees the window. A new mode
-    /// stays with the scripts until a frame takes it: they count the frames
-    /// until the window has answered it.
+    /// [`Source::quits_unseen`] of the window's source.
     pub(super) fn quits_unseen(&self) -> bool {
-        self.source.quits.is_some_and(|quits| quits() != 0)
+        self.source.quits_unseen()
     }
 
     /// Drops a script's cursor move from the time nobody saw the window.
