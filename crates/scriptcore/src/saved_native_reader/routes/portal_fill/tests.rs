@@ -60,6 +60,13 @@ fn a_platform_passage_is_known_by_its_flag() {
     assert_eq!(masks(&fill), [0x18_0780, 0xc3_0780, 0x6780, 0x1780]);
     assert_eq!(completed(&bare(0), kind, record), Ok(None));
     assert_eq!(completed(&bare(PLATFORM), kind, None), Ok(None));
+    // The set of a platform replaces that of a door.
+    let door = objd::Routing {
+        object_flags: 1 << 20,
+        ..objd::Routing::default()
+    };
+    let both = completed(&bare(PLATFORM), None, Some(door)).unwrap();
+    assert_eq!(both, Some(fill));
 }
 
 #[test]

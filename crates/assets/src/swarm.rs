@@ -98,7 +98,7 @@ pub fn load_particle_image(
         group,
         instance,
     };
-    let found = instance.and_then(|i| vfs.get(&dds(i, group)).map(|r| (dds(i, group), r)));
+    let found = instance.and_then(|i| vfs.find(&dds(i, group)).map(|r| (dds(i, group), r)));
     let (key, resource) = match found {
         Some(found) => found,
         None => {

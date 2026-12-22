@@ -225,7 +225,7 @@ pub(crate) fn create(guid: u64) {
             return Ok(Some(bytes));
         }
         let vfs = resources::player_vfs()?;
-        vfs.get(&key).map(|entry| vfs.read(&entry)).transpose()
+        vfs.find(&key).map(|entry| vfs.read(&entry)).transpose()
     });
     match result {
         Ok(controller) => {

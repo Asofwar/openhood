@@ -280,7 +280,8 @@ impl NativeObjects {
     }
 
     /// Replace only the slot's local frame after animation sampling.
-    /// This keeps the attachment order, local offset and holder intact.
+    /// This keeps the attachment order, local offset and holder intact. The
+    /// frame of a link without a record is the static one: it becomes the record.
     pub fn update_slot_frame(
         &mut self,
         guid: u64,
@@ -298,11 +299,12 @@ impl NativeObjects {
         if children[index].1 == frame {
             return Some(false);
         }
-        let pose = self.pose_for_handle(owner)?.recorded_child(
-            &frame,
-            self.record_frames.get(&child),
-            local,
-        );
+        let record = self.record_frames.get(&child).unwrap_or(&children[index].1);
+        let record = *record;
+        let pose = self
+            .pose_for_handle(owner)?
+            .recorded_child(&frame, Some(&record), local);
+        self.record_frames.insert(child, record);
         self.replace_subtree(child, local, pose)?;
         self.saved_children
             .get_mut(&owner)

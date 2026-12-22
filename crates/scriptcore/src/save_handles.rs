@@ -1052,14 +1052,32 @@ pub(super) fn room_at_lot_position(
     Ok(lot_location_on_lot(package, lot_id, position, definition)?.2)
 }
 
+/// The lot frames read so far and the package they come from. An edit of a lot
+/// mounts a new package, and the weak reference keeps the address of the old
+/// one from being used again.
+type LotFrames = (
+    std::sync::Weak<oh_dbpf::Package>,
+    HashMap<u64, SavedLotFootprint>,
+);
+
 /// Whether the saved lot's own frame holds the world X and Z, the test by
 /// which `World_GetLotLocationImpl` picks the lot. [`lot_location_on_lot`]
 /// derives its local position from the same frame.
 pub(super) fn lot_frame_holds(
-    package: &oh_dbpf::Package,
+    package: &std::sync::Arc<oh_dbpf::Package>,
     lot_id: u64,
     position: [f32; 3],
 ) -> Result<bool> {
+    static FRAMES: Mutex<Option<LotFrames>> = Mutex::new(None);
+    let mut frames = FRAMES.lock().unwrap_or_else(PoisonError::into_inner);
+    let mounted = frames
+        .take()
+        .filter(|(owner, _)| owner.as_ptr() == std::sync::Arc::as_ptr(package));
+    let (_, read) = frames
+        .insert(mounted.unwrap_or_else(|| (std::sync::Arc::downgrade(package), HashMap::new())));
+    if let Some(frame) = read.get(&lot_id) {
+        return Ok(frame.holds(position));
+    }
     let bytes = read_lot_resource(
         package,
         Tgi {
@@ -1068,7 +1086,9 @@ pub(super) fn lot_frame_holds(
             instance: lot_id,
         },
     )?;
-    Ok(SavedLotFootprint::parse(&bytes)?.holds(position))
+    let frame = SavedLotFootprint::parse(&bytes)?;
+    read.insert(lot_id, frame);
+    Ok(frame.holds(position))
 }
 
 /// Lot-local tile, level and room of a world position on an ordinary saved lot.
@@ -2552,7 +2572,7 @@ pub(crate) fn stage_native_world(
         .and_then(resource_substitutions::world_load_version);
     let deferred_catalog_changes = match (&world_load_version, &signatures) {
         (Ok(version), Ok(signatures)) if resource_substitutions::uses_modern_group_reader(*version) => {
-            resources::player_vfs().ok().and_then(|vfs| {
+            resources::player_vfs().ok().map(|vfs| {
                 let report = deferred_scripts::inspect(
                     &saved.objects,
                     graph,
@@ -2562,13 +2582,16 @@ pub(crate) fn stage_native_world(
                 );
                 let _ = writeln!(
                     io::stdout().lock(),
-                    "BOOT_STAGE\tChecked OBJN deferred catalog scripts ({} unchanged, {} without Script, {} replacements, {} unresolved)",
+                    "BOOT_STAGE\tChecked OBJN deferred catalog scripts ({} unchanged, {} without Script, {} with another class, {} unresolved)",
                     report.unchanged,
                     report.without_script,
-                    report.deferred.len(),
+                    report.kept.len(),
                     report.unresolved
                 );
-                report.confirmed_deferred()
+                for kept in &report.kept {
+                    let _ = writeln!(io::stdout().lock(), "SAVED_CLASS_KEPT {kept}");
+                }
+                report.outstanding()
             })
         }
         _ => None,
@@ -3668,11 +3691,12 @@ mod tests {
         Ok(())
     }
 
-    /// The scripts of pools, ladders, platforms and fountains ask for their
-    /// passages again when the save starts.
+    /// Asking for the passages of a saved pool, ladder, platform or fountain
+    /// again, as its script does once a player has placed it by hand, leaves
+    /// them as saved.
     #[test]
     #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE"]
-    fn starting_the_saved_helpers_keeps_their_passages() -> Result<()> {
+    fn asking_again_keeps_the_passages_of_the_saved_helpers() -> Result<()> {
         let _mount = mount_p01()?;
         let ends = crate::saved_native_reader::route_replay::stair_ends();
         let counts = crate::saved_native_reader::route_replay::reconcile_helpers();
@@ -3691,6 +3715,18 @@ mod tests {
         assert!(closed.is_empty(), "{closed:?}");
         let after = crate::saved_native_reader::route_replay::stair_ends();
         assert_eq!(after, ends);
+        Ok(())
+    }
+
+    /// A route that may pass movable obstacles still does not cut across a
+    /// staircase.
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE"]
+    fn a_line_past_obstacles_does_not_cross_a_saved_staircase() -> Result<()> {
+        let _mount = mount_p01()?;
+        let [clear, closed] = crate::saved_native_reader::route_replay::lines_over_stairs();
+        println!("lines along stair lanes: {clear} clear, {closed} closed");
+        assert_eq!([clear, closed], [0, 512]);
         Ok(())
     }
 
@@ -3740,6 +3776,14 @@ mod tests {
             if std::env::var_os("OPENHOOD_REPLAY_NODES").is_some() {
                 for node in done.nodes {
                     println!("  NODE {node:X?}");
+                }
+                match done.smoothed {
+                    Ok(paths) => {
+                        for path in paths {
+                            println!("  SMOOTH {:08X} {:?}", path.hash, path.nodes);
+                        }
+                    }
+                    Err(_) => println!("  SMOOTH refused"),
                 }
             }
         });
@@ -4683,6 +4727,11 @@ mod tests {
                 object.script.is_some()
             );
             assert!(frame.is_some(), "{:016X}", object.guid);
+            // The holder's rig has the bone, so the object follows it on screen.
+            let holder = saved.objects.iter().find(|o| o.guid == parent.object_id);
+            let rig = holder.and_then(|holder| holder.animation_rig);
+            let bone = rig.and_then(|rig| saved_resting_bone(rig, parent.slot_hash));
+            assert!(bone.is_some(), "{:016X}", object.guid);
             count += 1;
         }
         assert_eq!(count, 2);
@@ -5554,12 +5603,35 @@ fn a_lot_frame_holds_its_border_and_nothing_past_it() {
     assert!(!turned.holds([110.0, 5.0, 210.0]));
 }
 
+/// An edit of a lot mounts a new package, and no answer of the old one is left.
+#[cfg(test)]
+#[test]
+fn a_moved_lot_frame_is_read_from_the_new_package() -> Result<()> {
+    use crate::route_search::world_lot::tests::lot_package_at;
+    let lot_at = |x| {
+        let package = lot_package_at(5, [x, 0., 40.], 0., [0; 2], &[0, 1]);
+        std::sync::Arc::new(package)
+    };
+    let (old, new) = (lot_at(30.), lot_at(60.));
+    for _ in 0..2 {
+        for (package, x) in [(&old, 30.5), (&new, 60.5)] {
+            assert!(lot_frame_holds(package, 5, [x, 0., 40.5])?);
+            assert!(!lot_frame_holds(package, 5, [90.5 - x, 0., 40.5])?);
+        }
+    }
+    drop(old);
+    for x in [70., 80., 90.] {
+        assert!(lot_frame_holds(&lot_at(x), 5, [x + 0.5, 0., 40.5])?);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 #[test]
 #[ignore = "requires the Aurora Skies P01 saved world"]
 fn every_border_point_a_lot_frame_holds_gets_a_lot_location() -> Result<()> {
     let path = std::env::var_os("OPENHOOD_TEST_SAVE_WORLD").context("missing P01 save world")?;
-    let package = oh_dbpf::Package::open(std::path::PathBuf::from(path))?;
+    let package = std::sync::Arc::new(oh_dbpf::Package::open(std::path::PathBuf::from(path))?);
     let (mut lots, mut held, mut rounded_out) = (0, 0, 0);
     for entry in package
         .entries()

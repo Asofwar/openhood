@@ -247,7 +247,7 @@ struct Part {
 
 fn decode_part(vfs: &Vfs, key: Tgi) -> Result<LoadedAsset<Part>> {
     let resource = vfs
-        .get(&key)
+        .find(&key)
         .with_context(|| format!("missing CASP {key}"))?;
     let bytes = vfs.read(&resource)?;
     let source = casp::parse(&bytes)?;
@@ -383,12 +383,12 @@ fn resource_issue(part: Tgi, resource: Tgi, error: anyhow::Error) -> AssemblyIss
 }
 
 fn read_proxy(vfs: &Vfs, key: Tgi) -> Result<Vec<objd::VisualReference>> {
-    let resource = vfs.get(&key).context("missing VPXY")?;
+    let resource = vfs.find(&key).context("missing VPXY")?;
     Ok(objd::parse_vpxy_references(&vfs.read(&resource)?)?)
 }
 
 fn decode_mesh(vfs: &Vfs, key: Tgi) -> Result<(CharacterMesh, usize)> {
-    let resource = vfs.get(&key).context("missing GEOM")?;
+    let resource = vfs.find(&key).context("missing GEOM")?;
     let bytes = vfs.read(&resource)?;
     let source = geom::parse(&bytes)?;
     ensure!(!source.indices.is_empty(), "GEOM has no triangles");

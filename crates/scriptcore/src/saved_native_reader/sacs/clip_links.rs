@@ -364,6 +364,7 @@ fn mirrored(reader: &Reader, parent: u64, link: BoneLink) -> Result<(u32, Native
 
 fn detach(reader: &mut Reader, object: u64, back: Option<PreviousLink>) -> Result<i32> {
     let Some(PreviousLink(place)) = back else {
+        slot_links::trace_unplaced(reader, object, "clip");
         slot_links::detach(reader, object).context("unresolved pose")?;
         return Ok(0);
     };

@@ -189,7 +189,13 @@ impl NativeObjects {
             })
             .collect();
         for (entity, parent) in links {
-            let opacity = parent.and_then(|guid| self.model_opacity(guid));
+            // A parent that never fades has nothing to tell.
+            let opacity = parent
+                .filter(|&guid| {
+                    self.model_draw_state(guid)
+                        .is_some_and(|draw| !draw.never_fade)
+                })
+                .and_then(|guid| self.model_opacity(guid));
             let passed = OPACITY_STEPS
                 .iter()
                 .filter(|&&step| opacity.unwrap_or(1.) >= step);
