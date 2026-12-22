@@ -66,8 +66,9 @@ pub enum ControllerBody<'a> {
     Clip(Clip<'a>),
     /// Turns clock hands by the time of the world.
     Time,
-    /// Turns the wheels and pedals of a vehicle.
-    Rotate,
+    /// Turns the wheels and pedals of a vehicle. The game reads the first word
+    /// without a check, so any value is kept.
+    Rotate(u32),
     /// Holds the last pose of the nested controller.
     HoldPose(Nested<'a>),
     TimeScale {
@@ -201,7 +202,7 @@ impl<'a> Controller<'a> {
             ControllerBody::Sequence { .. } => 0x067c_5cab,
             ControllerBody::Clip(_) => 0xb489_fc2c,
             ControllerBody::Time => 0x0664_fb68,
-            ControllerBody::Rotate => 0x060c_aeef,
+            ControllerBody::Rotate(_) => 0x060c_aeef,
             ControllerBody::HoldPose(_) => 0x07a1_1ba8,
             ControllerBody::TimeScale { .. } => 0x075e_3ecb,
             ControllerBody::SuppressEvents(_) => 0x075e_4c89,
@@ -223,7 +224,7 @@ impl<'a> Controller<'a> {
         match self.body {
             ControllerBody::Clip(_) => Some("Clip"),
             ControllerBody::Time => Some("Time"),
-            ControllerBody::Rotate => Some("Rotate"),
+            ControllerBody::Rotate(_) => Some("Rotate"),
             ControllerBody::RandomClip { .. } => Some("RandomClip"),
             ControllerBody::Transform(_) => Some("Transform"),
             ControllerBody::RootMotion { .. } => Some("RootMotion"),
@@ -264,7 +265,7 @@ impl<'a> Controller<'a> {
                 .collect(),
             ControllerBody::Clip(_)
             | ControllerBody::Time
-            | ControllerBody::Rotate
+            | ControllerBody::Rotate(_)
             | ControllerBody::RandomClip { .. }
             | ControllerBody::Transform(_)
             | ControllerBody::Null
@@ -344,7 +345,7 @@ impl<'a> Controller<'a> {
                 }
             }
             ControllerBody::Time
-            | ControllerBody::Rotate
+            | ControllerBody::Rotate(_)
             | ControllerBody::RandomClip { .. }
             | ControllerBody::Transform(_)
             | ControllerBody::Null

@@ -52,7 +52,9 @@ impl<'a> AnimationState<'a> {
         })
     }
 
-    /// Encodes the component the way the game writes it.
+    /// Encodes the component the way the game writes it. Saving a world does
+    /// not need this: it carries the bytes of the component over. Here it
+    /// proves that nothing in the record was read wrongly.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = self.rig.to_le_bytes().to_vec();
         out.push(u8::from(self.tracks.is_some()));
@@ -131,9 +133,9 @@ fn read_body<'a>(
             ControllerBody::Time
         }
         0x060c_aeef => {
+            let word = reader.word()?;
             version(reader)?;
-            version(reader)?;
-            ControllerBody::Rotate
+            ControllerBody::Rotate(word)
         }
         0x07a1_1ba8 => {
             version(reader)?;
@@ -317,7 +319,7 @@ fn write_controller(controller: Option<&Controller<'_>>, out: &mut Vec<u8>) {
             out.extend(clip.playback);
         }
         ControllerBody::Time => put(out, [VERSION]),
-        ControllerBody::Rotate => put(out, [VERSION, VERSION]),
+        ControllerBody::Rotate(word) => put(out, [*word, VERSION]),
         ControllerBody::HoldPose(nested) => {
             put(out, [VERSION]);
             write_controller(nested.as_deref(), out);

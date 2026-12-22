@@ -102,7 +102,7 @@ fn reads_wrapped_and_linked_controllers_without_consuming_the_next_component() {
     push_words(&mut data, [1, 0, 0, 0, 0]);
     push_words(&mut data, [1]); // One additional link.
     typed_controller(&mut data, 0x060c_aeef);
-    push_words(&mut data, [1, 1, 0, 0, 0, 0]);
+    push_words(&mut data, [9, 1, 0, 0, 0, 0]); // The first word is free.
 
     for end in 0..data.len() {
         let mut truncated = Reader::new(&data[..end], "test truncated animation");
