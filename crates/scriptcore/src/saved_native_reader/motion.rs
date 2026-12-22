@@ -223,11 +223,173 @@ pub(super) fn carry_shapes(reader: &mut Reader, guid: u64) {
     place_shapes(reader, guid, false);
 }
 
+/// Registers the contour that the running scripts put around a Sim where the
+/// Sim stands now, as [`place_shapes`] does for a footprint. Without a
+/// contour, or while it takes no place, the Sim is no obstacle at all.
+#[cfg(native_stubs)]
+pub(super) fn place_contour(reader: &mut Reader, guid: u64, anywhere: bool) {
+    let (lot, level) = standing_place(reader, guid);
+    let lot = lot.map(|lot| {
+        if lot == reader.global_object_group {
+            0
+        } else {
+            lot
+        }
+    });
+    let takes_place = !reader.unmanaged.contains_key(&guid)
+        && !super::footprints::is_hidden(reader, guid)
+        && !super::footprints::on_carrier(reader, guid)
+        && (lot != Some(0) || anywhere);
+    let contour = reader.world.dynamic_footprint(guid, false);
+    let contour = contour.filter(|_| takes_place).map(|contour| {
+        let pose = reader.world.world_pose(guid);
+        let points = pose.map(|pose| {
+            let (x, z) = (pose.x_axis(), pose.z_axis());
+            let [left, _, near] = pose.position;
+            let place =
+                |&[u, v]: &[f32; 2]| [left + x[0] * u + z[0] * v, near + x[2] * u + z[2] * v];
+            contour.points.iter().map(place).collect::<Vec<_>>()
+        });
+        let high = matches!(
+            contour.kind,
+            oh_world::native_objects::DynamicFootprintKind::Discourage {
+                high_impassable: true,
+                ..
+            }
+        );
+        (points, contour.level_offset, high)
+    });
+    let Some(routing) = reader.routing.as_mut() else {
+        return;
+    };
+    let placed = match (contour, lot, level) {
+        (None, ..) => routing.clear_sim_contour(guid),
+        (Some((None, ..)), ..) => Err("no_pose"),
+        (Some((Some(points), _, high)), Some(0), _) => {
+            routing.register_sim_contour_in_world(guid, points, high)
+        }
+        (Some((Some(points), Some(offset), high)), Some(lot), Some(level)) => {
+            // The original registers a footprint without a level on level 0.
+            let level = if level == i32::MAX { 0 } else { level };
+            routing.register_sim_contour(guid, (lot, level), offset, points, high)
+        }
+        _ => Err("no_place"),
+    };
+    if placed.is_err() {
+        // An unknown place must not leave the contour at the former one.
+        let _ = routing.clear_sim_contour(guid);
+    }
+    let products = crate::resources::installed_product_flags();
+    let note = match placed {
+        Ok(()) => (lot != Some(0)
+            && routing.has_owner(guid)
+            && over_sea(reader, guid, lot, level, products))
+        .then_some("sea_references"),
+        Err(cause) => Some(cause),
+    };
+    if let Some(cause) = note {
+        trace_contour(reader, guid, cause);
+    }
+}
+
+/// With Island Paradise the original adds references for swimmers and boats
+/// to a shape on a lot over the sea. They are not built, so such a contour
+/// has only its ordinary one.
+#[cfg(native_stubs)]
+pub(super) fn over_sea(
+    reader: &Reader,
+    guid: u64,
+    lot: Option<u64>,
+    level: Option<i32>,
+    products: u32,
+) -> bool {
+    let known = || {
+        if products & 0x4_0000 == 0 {
+            return None;
+        }
+        let routing = reader.routing.as_ref()?;
+        reader.routes.cache.fill(routing, || {
+            crate::save_resource_scope::active_package().ok().flatten()
+        });
+        let sea = f64::from(routing.sea_level?);
+        let water = reader.routes.cache.reaches_water(lot?, level?)?;
+        let [x, _, z] = reader.world.world_pose(guid)?.position;
+        Some(water && routing.terrain.height(x, z).ok()? < sea)
+    };
+    known() == Some(true)
+}
+
+/// Names what the routing tables lack of an owner's contour.
+#[cfg(native_stubs)]
+pub(super) fn trace_contour(reader: &Reader, guid: u64, cause: &str) {
+    let (lot, level) = standing_place(reader, guid);
+    let after = reader.world.world_pose(guid);
+    trace_carry_refused(guid, cause, None, after, lot, level);
+}
+
+/// Registers the private contour of an object where the object stands now.
+/// Unlike a footprint it takes its place while hidden or on a carrier. Outside
+/// every lot it does so only when asked for (`anywhere`), as for boats.
+#[cfg(native_stubs)]
+pub(super) fn place_private(reader: &mut Reader, guid: u64, anywhere: bool) {
+    /// The price of a cell for boats, and for everyone else.
+    const COSTS: [f32; 2] = [200.0, 35.0];
+    let Some(contour) = reader.world.dynamic_footprint(guid, true) else {
+        return;
+    };
+    let (lot, level) = standing_place(reader, guid);
+    let outside = matches!(lot, Some(lot) if lot == 0 || lot == reader.global_object_group);
+    if outside && !anywhere {
+        return;
+    }
+    let place = if outside {
+        Ok(None)
+    } else {
+        let level = level.map(|level| if level == i32::MAX { 0 } else { level });
+        lot.zip(level).map(Some).ok_or("no_place")
+    };
+    let points = reader.world.world_pose(guid).map(|pose| {
+        let to_world = |&[u, v]: &[f32; 2]| {
+            let [x, _, z] = pose.transform_point([u, 0.0, v]);
+            [x, z]
+        };
+        contour.points.iter().map(to_world).collect::<Vec<_>>()
+    });
+    let species = super::steering_flags(guid).map_err(|_| "no_species");
+    let Some(routing) = reader.routing.as_mut() else {
+        return;
+    };
+    let placed = place.and_then(|place| {
+        let boat = crate::route_search::candidate::is_water_path(species? & 0xcf00);
+        let points = points.ok_or("no_pose")?;
+        routing.register_private(guid, place, points, COSTS[usize::from(!boat)])
+    });
+    if let Err(cause) = placed {
+        routing.remove_private(guid);
+        trace_contour(reader, guid, cause);
+    }
+}
+
 /// Registers the shapes of a shown footprint at the object's current pose.
 /// On a Sim or a vehicle the original registers none, and outside every lot
 /// only when asked for a world footprint (`anywhere`).
 #[cfg(native_stubs)]
 pub(super) fn place_shapes(reader: &mut Reader, guid: u64, anywhere: bool) {
+    // A footprint that takes no place leaves the private contour where it is.
+    if reader.world.dynamic_footprint(guid, true).is_some()
+        && !super::footprints::is_hidden(reader, guid)
+        && !super::footprints::on_carrier(reader, guid)
+    {
+        place_private(reader, guid, anywhere);
+    }
+    if reader
+        .routing
+        .as_ref()
+        .is_some_and(|routing| routing.has_scripted_contour(guid))
+    {
+        place_contour(reader, guid, anywhere);
+        return;
+    }
     if builds_shape(reader, guid) {
         place_created(reader, guid);
         return;
@@ -1038,6 +1200,9 @@ pub(super) fn set_position(
     for update in updates {
         update.apply(reader);
     }
+    if root_changed {
+        place_children(reader, guid);
+    }
     if moved && !root_changed {
         pose_changed(reader, guid, pose, false);
     }
@@ -1159,12 +1324,14 @@ fn place_at(
 /// as TS3W does whenever its pose is set. Its manager stays: a book from an
 /// inventory that a Sim puts down still belongs to the global one. Only
 /// `Objects_SetPosition` changes that. The error names the check that could
-/// not decide the place, which then stays the old one.
+/// not decide the place, which then stays the old one: the name it is counted
+/// under and the detail for the trace.
 #[cfg(native_stubs)]
 pub(super) fn relocate(
     reader: &mut Reader,
     guid: u64,
-) -> Result<Option<SavedPlacedLocation>, String> {
+) -> Result<Option<SavedPlacedLocation>, (&'static str, String)> {
+    let failed = |entry, check: &str| (entry, check.to_owned());
     let handle = reader.world.handle_for_guid(guid);
     let Some(object) = handle.and_then(|handle| reader.world.get(handle)) else {
         return Ok(None);
@@ -1173,15 +1340,42 @@ pub(super) fn relocate(
         return Ok(None);
     };
     let (group, sim) = (object.group, object.spatial.sim);
-    let position = object.world_position().ok_or("no_pose")?;
+    let position = object.world_position();
+    let position = position.ok_or_else(|| failed("OnObjectLotUpdate_Pose", "no_pose"))?;
     let global = reader.global_object_group;
     let (lots, routing) = (&reader.lot_ids, reader.routing.as_ref());
-    let lot = manager_for_position(global, lots, routing, 0, position).ok_or("lot")?;
-    let (location, placed) = place_at(reader, guid, location, lot, position, sim)
-        .ok_or_else(|| format!("floor lot={lot:016X}"))?;
+    let lot = manager_for_position(global, lots, routing, 0, position)
+        .ok_or_else(|| failed("OnObjectLotUpdate_Lot", "lot"))?;
+    let (location, placed) =
+        place_at(reader, guid, location, lot, position, sim).ok_or_else(|| {
+            let check = format!("floor lot={lot:016X}");
+            ("OnObjectLotUpdate_Floor", check)
+        })?;
     let set = reader.world.set_placement(guid, group, location);
-    set.ok_or("location")?;
+    set.ok_or_else(|| failed("OnObjectLotUpdate_Location", "location"))?;
     Ok(placed)
+}
+
+/// Everything attached to a moved object copies its place, a parent before
+/// its children.
+#[cfg(native_stubs)]
+fn place_children(reader: &mut Reader, root: u64) {
+    let mut pending = vec![root];
+    while let Some(owner) = pending.pop() {
+        let children = reader.world.children(owner);
+        let children: Vec<_> = children.map(|child| child.guid).collect();
+        for guid in children {
+            let placed = {
+                let handle = reader.world.handle_for_guid(guid);
+                let object = handle.and_then(|handle| reader.world.get(handle));
+                object.and_then(|object| reader.location_fields(object, object.location?))
+            };
+            if let Some(placed) = placed {
+                reader.locations.insert(guid, placed);
+            }
+            pending.push(guid);
+        }
+    }
 }
 
 /// Walls or floors of a lot changed under its objects. None of them moved, but
@@ -1230,8 +1424,9 @@ pub(super) fn refresh_rooms(reader: &mut Reader, lot: u64) -> anyhow::Result<()>
     }
     updates.sort_unstable_by_key(|update| update.guid);
     for update in updates {
-        let bases = child_bases(reader, update.guid);
+        let (bases, guid) = (child_bases(reader, update.guid), update.guid);
         update.apply(reader);
+        place_children(reader, guid);
         register_again(reader, bases);
     }
     // The original registers every object that stands on a rebuilt lot again,

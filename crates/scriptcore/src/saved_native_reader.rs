@@ -2859,6 +2859,7 @@ fn destroy_dynamic_in(reader: &mut Reader, guid: u64) -> Option<bool> {
     }
     if let Some(routing) = reader.routing.as_mut() {
         routing.withdraw_created(guid);
+        routing.forget_contours(guid);
     }
     reader.object_tuning.forget(guid);
     reader.hand.forget(guid);
@@ -2989,6 +2990,9 @@ fn destroy_saved_in(reader: &mut Reader, guid: u64) -> Result<Option<bool>> {
             routing.remove_owner_shapes(guid),
             "saved portal or stair owners need their native teardown"
         );
+    }
+    if let Some(routing) = reader.routing.as_mut() {
+        routing.forget_contours(guid);
     }
     let remove_proxy = object.managed_record.is_some();
     let sacs = object.sacs;
@@ -3301,32 +3305,74 @@ fn manager_for_position(
     if position == DETACHED_POSITION {
         return (global != 0).then_some(global);
     }
+    let lot = lot_among(&routing?.lots, position).ok()?;
+    lot.or((global != 0).then_some(global))
+}
+
+/// What the routing rectangle of a lot tells about the lot's own frame.
+#[cfg(native_stubs)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum FrameSide {
+    Inside,
+    Outside,
+    /// Only the frame can tell. The rectangle has an opinion on a border and
+    /// none when it is stored without its margin.
+    Open(Option<bool>),
+}
+
+/// Compares a point in lot coordinates with a stored routing rectangle, which
+/// carries half a tile of margin around whole tiles. Four lots of Isla
+/// Paradiso are stored without it, so the rectangle says nothing about them.
+#[cfg(native_stubs)]
+fn frame_side([min_x, min_z, max_x, max_z]: [f32; 4], [x, _, z]: [f32; 3]) -> FrameSide {
+    let (width, depth) = (max_x - 0.5, max_z - 0.5);
+    if min_x != -0.5 || min_z != -0.5 || width.fract() != 0.0 || depth.fract() != 0.0 {
+        return FrameSide::Open(None);
+    }
+    let sides = [x, width - x, z, depth - z];
+    let inside = sides.into_iter().fold(f32::INFINITY, f32::min);
+    if inside.abs() < LOT_EDGE {
+        FrameSide::Open(Some(inside >= 0.))
+    } else if inside > 0. {
+        FrameSide::Inside
+    } else {
+        FrameSide::Outside
+    }
+}
+
+/// The lot whose own frame holds X and Z, as TS3W picks it; the height takes
+/// no part. The order of TS3W's lot list is not established, so a point that
+/// two frames hold stays undecided. The error names the check that failed.
+#[cfg(native_stubs)]
+fn lot_among(
+    lots: &[oh_formats::lot_routing::LotPlacement],
+    position: [f32; 3],
+) -> Result<Option<u64>, String> {
     let [x, _, z] = position;
     let mut selected = None;
-    for lot in &routing?.lots {
-        if !lot.contains_world_xz([x, 0.0, z]) {
-            continue;
-        }
-        let [min_x, min_z, max_x, max_z] = lot.local_bounds();
-        let (width, depth) = (max_x - 0.5, max_z - 0.5);
-        if min_x != -0.5 || min_z != -0.5 || width.fract() != 0.0 || depth.fract() != 0.0 {
-            return None;
-        }
-        let [local_x, _, local_z] = lot.world_to_local([x, 0.0, z]);
-        let sides = [local_x, width - local_x, local_z, depth - local_z];
-        let inside = sides.into_iter().fold(f32::INFINITY, f32::min);
-        let package = (inside.abs() < LOT_EDGE).then(crate::save_resource_scope::active_package);
-        let holds = match package.transpose().ok()?.flatten() {
-            Some(package) => {
-                crate::save_handles::lot_frame_holds(&package, lot.id(), position).ok()?
+    for lot in lots {
+        let id = lot.id();
+        let holds = match frame_side(lot.local_bounds(), lot.world_to_local([x, 0.0, z])) {
+            FrameSide::Inside => true,
+            FrameSide::Outside => false,
+            FrameSide::Open(guess) => {
+                let package = crate::save_resource_scope::active_package();
+                match package.map_err(|_| "save_scope".to_owned())? {
+                    Some(package) => crate::save_handles::lot_frame_holds(&package, id, position)
+                        .map_err(|error| {
+                        format!("lot_frame lot={id:016X} error=\"{error:#}\"")
+                    })?,
+                    None => guess.ok_or_else(|| format!("lot_bounds lot={id:016X}"))?,
+                }
             }
-            None => inside >= 0.,
         };
-        if holds && selected.replace(lot.id()).is_some() {
-            return None;
+        if holds {
+            if let Some(first) = selected.replace(id) {
+                return Err(format!("two_lots lots={first:016X},{id:016X}"));
+            }
         }
     }
-    selected.or((global != 0).then_some(global))
+    Ok(selected)
 }
 
 /// `World_IsPosInsideGreenhouseImpl` tests a circle on the lot under the point
@@ -3671,11 +3717,7 @@ type SavedPointLot = (std::sync::Arc<oh_dbpf::Package>, u64);
 /// The lot `World_GetLotLocationImpl` reports for a world position, or the
 /// name of the check that could not decide it. `Ok(None)` is a point on no lot.
 ///
-/// TS3W takes the first lot whose own frame holds X and Z; the height takes
-/// no part. The routing placement, padded by half a tile, only preselects
-/// the lots to test, because its matrix rounds differently at the border.
-/// The order of TS3W's lot list is not established, so a point two frames
-/// hold stays undecided.
+/// Without a mounted save there is no lot either.
 #[cfg(native_stubs)]
 fn saved_frame_lot(position: [f32; 3]) -> Result<Option<SavedPointLot>, String> {
     let [x, _, z] = position;
@@ -3687,45 +3729,13 @@ fn saved_frame_lot(position: [f32; 3]) -> Result<Option<SavedPointLot>, String> 
     else {
         return Ok(None);
     };
-    let candidates = {
+    let lot = {
         let readers = READERS.lock().map_err(|_| "reader_lock".to_owned())?;
         let reader = readers.active.as_ref().ok_or("no_reader")?;
         let routing = reader.routing.as_ref().ok_or("no_routing")?;
-        frame_candidates(routing.lots.iter().map(|lot| {
-            let near = lot.contains_world_xz([x, 0.0, z]);
-            (lot.id(), lot.local_bounds(), near)
-        }))?
+        lot_among(&routing.lots, position)?
     };
-    let mut selected = None;
-    for id in candidates {
-        let holds = crate::save_handles::lot_frame_holds(&package, id, position)
-            .map_err(|error| format!("lot_frame lot={id:016X} error=\"{error:#}\""))?;
-        if holds {
-            if let Some(first) = selected.replace(id) {
-                return Err(format!("two_lots lots={first:016X},{id:016X}"));
-            }
-        }
-    }
-    Ok(selected.map(|lot| (package, lot)))
-}
-
-/// The lots whose padded routing rectangle is near the point, from each
-/// lot's id, routing bounds and nearness. The preselection is sound only
-/// while every rectangle carries the half-tile margin around whole tiles,
-/// so any other rectangle refuses the query, whichever lot it belongs to.
-#[cfg(native_stubs)]
-fn frame_candidates(lots: impl Iterator<Item = (u64, [f32; 4], bool)>) -> Result<Vec<u64>, String> {
-    let mut near_lots = Vec::new();
-    for (id, [min_x, min_z, max_x, max_z], near) in lots {
-        let (width, depth) = (max_x - 0.5, max_z - 0.5);
-        if min_x != -0.5 || min_z != -0.5 || width.fract() != 0.0 || depth.fract() != 0.0 {
-            return Err(format!("lot_bounds lot={id:016X}"));
-        }
-        if near {
-            near_lots.push(id);
-        }
-    }
-    Ok(near_lots)
+    Ok(lot.map(|lot| (package, lot)))
 }
 
 /// `World_GetRoomIdAtPosImpl` finds the lot as `World_GetLotLocationImpl`
@@ -6173,10 +6183,11 @@ pub(crate) fn change_dynamic_footprint(
     }
     let Some((vertices, allow_world)) = add else {
         // A private removal reports whether a contour was registered.
-        return reader
-            .world
-            .remove_dynamic_footprint(owner, kind)
-            .is_some_and(|had| had || kind != DynamicFootprintKind::Private);
+        let had = reader.world.remove_dynamic_footprint(owner, kind);
+        if had.is_some() {
+            route_dynamic_footprint(reader, owner, kind, false);
+        }
+        return had.is_some_and(|had| had || kind != DynamicFootprintKind::Private);
     };
     let global = reader.global_object_group;
     let on_lot = |id| {
@@ -6188,14 +6199,54 @@ pub(crate) fn change_dynamic_footprint(
     let parent = object.and_then(|object| object.transform?.parent);
     let lot = on_lot(owner).or_else(|| on_lot(parent?.guid));
     let own = object.and_then(|object| object.location);
-    let first = vertices.first().copied();
-    let level_offset = own
-        .zip(first)
-        .and_then(|(own, first)| contour_level(reader, lot, own, first));
-    (lot.is_some() || allow_world)
+    let level_offset = own.and_then(|own| contour_level(reader, lot, own, *vertices.first()?));
+    let added = (lot.is_some() || allow_world)
         && reader
             .world
-            .add_dynamic_footprint(owner, kind, &vertices, level_offset)
+            .add_dynamic_footprint(owner, kind, &vertices, level_offset);
+    if added {
+        route_dynamic_footprint(reader, owner, kind, allow_world);
+    }
+    added
+}
+
+/// Takes a changed contour over into the routing tables: the one that
+/// discourages others from walking through a Sim, and the private one.
+#[cfg(native_stubs)]
+fn route_dynamic_footprint(
+    reader: &mut Reader,
+    owner: u64,
+    kind: oh_world::native_objects::DynamicFootprintKind,
+    anywhere: bool,
+) {
+    use oh_world::native_objects::DynamicFootprintKind;
+    if kind == DynamicFootprintKind::Private {
+        reader.query_revision = reader.query_revision.wrapping_add(1);
+        if reader.world.dynamic_footprint(owner, true).is_some() {
+            motion::place_private(reader, owner, anywhere);
+        } else if let Some(routing) = reader.routing.as_mut() {
+            routing.remove_private(owner);
+        }
+        return;
+    }
+    let object = reader.world.handle_for_guid(owner);
+    let sim = object
+        .and_then(|handle| reader.world.get(handle))
+        .is_some_and(|object| object.spatial.sim);
+    if !sim {
+        // It is not a part of the footprint of an object yet. The contour is
+        // stored for the placement tests, and the trace names the owner.
+        if reader.world.dynamic_footprint(owner, false).is_some() {
+            motion::trace_contour(reader, owner, "contour_of_an_object");
+        }
+        return;
+    }
+    reader.query_revision = reader.query_revision.wrapping_add(1);
+    // Either change shows a hidden footprint again.
+    if footprints::is_hidden(reader, owner) {
+        footprints::set_registered(reader, owner, true);
+    }
+    motion::place_contour(reader, owner, anywhere);
 }
 
 /// Levels from an owner up to its contour: the original takes the level of
@@ -6211,9 +6262,16 @@ fn contour_level(
     let Some(lot) = lot else {
         return Some(0);
     };
-    let package = crate::save_resource_scope::active_package().ok()??;
-    let view = crate::route_search::world_lot::LotView::read(&package, lot)?;
-    let found = lot_queries::nearest_level(reader, &package, &view, first).ok()?;
+    // The lots already read answer for a vertex on the lot.
+    let cached = reader.routes.cache.nearest_level(lot, first).flatten();
+    let found = match cached {
+        Some(found) => found,
+        None => {
+            let package = crate::save_resource_scope::active_package().ok()??;
+            let view = crate::route_search::world_lot::LotView::read(&package, lot)?;
+            lot_queries::nearest_level(reader, &package, &view, first).ok()?
+        }
+    };
     let own = if own.level == i32::MAX { 0 } else { own.level };
     Some(found.wrapping_sub(own) as i8)
 }

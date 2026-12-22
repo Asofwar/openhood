@@ -47,7 +47,7 @@ pub fn load_thumbnail(
     if (geometry != 0 || material != 0) && matches!(lod.source.type_id, types::MODL | types::MLOD) {
         let read = |key| {
             vfs.read(
-                &vfs.get(&key)
+                &vfs.find(&key)
                     .with_context(|| format!("missing model {key}"))?,
             )
         };

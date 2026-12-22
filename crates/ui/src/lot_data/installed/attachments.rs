@@ -135,7 +135,7 @@ fn attach(
 
 fn slot_poses(vfs: &Vfs, key: Tgi) -> Result<BTreeMap<u32, Mat4>> {
     let slots_entry = vfs
-        .get(&key)
+        .find(&key)
         .with_context(|| format!("missing slots {key}"))?;
     let bytes = vfs.read(&slots_entry)?;
     let slots = slots::parse_containment(&rcol::parse(&bytes)?)?;
@@ -144,7 +144,7 @@ fn slot_poses(vfs: &Vfs, key: Tgi) -> Result<BTreeMap<u32, Mat4>> {
         ..key
     };
     let rig_entry = vfs
-        .get(&rig_key)
+        .find(&rig_key)
         .with_context(|| format!("missing parent rig {rig_key}"))?;
     let bytes = vfs.read(&rig_entry)?;
     let skeleton = Skeleton::from_rig(&rig::parse(&bytes)?)?;

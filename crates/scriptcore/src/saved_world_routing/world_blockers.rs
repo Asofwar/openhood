@@ -175,13 +175,37 @@ impl SavedWorldRouting {
         selector: i8,
         contours: Vec<Vec<[f32; 2]>>,
     ) -> bool {
+        self.register_exterior_for(owner, (sim, selector), 0, contours)
+    }
+
+    /// Registers a contour in the world that only `guid` meets.
+    #[track_caller]
+    #[cfg(native_stubs)]
+    pub(super) fn register_private_exterior(
+        &mut self,
+        key: u64,
+        guid: u64,
+        contour: Vec<[f32; 2]>,
+    ) -> bool {
+        self.register_exterior_for(key, (false, 25), guid, vec![contour])
+    }
+
+    #[track_caller]
+    #[cfg(native_stubs)]
+    fn register_exterior_for(
+        &mut self,
+        owner: u64,
+        (sim, selector): (bool, i8),
+        subject: u64,
+        contours: Vec<Vec<[f32; 2]>>,
+    ) -> bool {
         if self.owner_removed(owner) {
             return false;
         }
         self.invalidate_world_owner(owner);
         if self
             .blockers
-            .add_exterior(owner, sim, selector, contours)
+            .add_exterior(owner, (sim, selector), subject, contours)
             .is_err()
         {
             self.stale_shapes.insert(owner);
@@ -194,9 +218,11 @@ impl SavedWorldRouting {
 
     #[track_caller]
     pub(super) fn invalidate_world_owner(&mut self, owner: u64) {
-        let saved = self.world_shapes.get(&owner).map(|source| source.lot);
-        let settled = self.settled.get(&owner).map(|settled| settled.lot);
-        self.dirty_lots.extend(saved.into_iter().chain(settled));
+        if !self.closes_nothing(owner) {
+            let saved = self.world_shapes.get(&owner).map(|source| source.lot);
+            let settled = self.settled.get(&owner).map(|settled| settled.lot);
+            self.dirty_lots.extend(saved.into_iter().chain(settled));
+        }
         let on_base = self.loaded_on_base(owner)
             || self
                 .shapes_on_base(owner)
@@ -265,7 +291,9 @@ impl SavedWorldRouting {
             return true;
         };
         let lot = settled.map_or(source.lot, |settled| settled.lot);
-        self.dirty_lots.insert(lot);
+        if !self.closes_nothing(owner) {
+            self.dirty_lots.insert(lot);
+        }
         let Some(footing) = self.footings.get(&lot) else {
             return false;
         };
@@ -670,6 +698,7 @@ mod tests {
                 level_offset,
                 selector: 0,
                 options: 0,
+                owner_kind: ShapeOwner::Object,
             };
             first.outlines[0] = square(x);
             first

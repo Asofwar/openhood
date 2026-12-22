@@ -15,6 +15,7 @@ mod gables;
 mod roof_edits;
 mod walls;
 
+pub(super) use cutaway::{Gaze, WallClass};
 pub(super) use gables::GableWall;
 pub(super) use walls::HALF_WALL_HEIGHT;
 use walls::{wall_joins, WallGeometry, WALL_TOP_COLOR};
@@ -39,10 +40,10 @@ pub struct StructurePart {
     pub id: u32,
     pub level: u32,
     pub material: u32,
-    cut_plane: Option<(Vec2, Vec2)>,
     facing: Option<(Vec2, Vec2, bool)>,
-    /// Lowered copy of a wall, drawn only in [`BuildingView::WallsDown`].
-    stub: bool,
+    /// Whether this copy of a wall stands at full height at its two ends. A wall has a
+    /// copy for each way the views can lower it.
+    raised: cutaway::Raised,
     /// Level whose floor lies on this wall cap from above. The range is hidden
     /// whenever that level's floors are drawn, so the two never fight for depth.
     under: Option<u32>,
@@ -54,9 +55,9 @@ pub struct StructurePart {
 }
 
 impl StructurePart {
-    /// Tells whether this range is the lowered copy of a wall used by [`BuildingView::WallsDown`].
+    /// Tells whether this range is a copy of a wall with one or both ends lowered.
     pub fn lowered(&self) -> bool {
-        self.stub
+        self.raised != [true; 2]
     }
 
     /// Level whose floor covers this wall-cap range from above, if any. The range is
@@ -66,12 +67,11 @@ impl StructurePart {
     }
 }
 
-/// Height of the lowered walls shown in [`BuildingView::WallsDown`], in meters.
+/// Height of a lowered wall end above the floor, in meters.
 ///
-/// Matched by eye against walls-down captures of the original client (Monotone,
-/// 2026-12-12): the lowered wall measured 0.12-0.2 m against a counter (about 0.9 m)
-/// and a chair seat (about 0.45 m) at the same depth. Not read from game data.
-pub const WALLS_DOWN_HEIGHT: f32 = 0.15;
+/// The original adds 0.2 m to a bottom that lies 0.01 m below the floor (local analysis
+/// of TS3W.exe 1.67.2).
+pub const WALLS_DOWN_HEIGHT: f32 = 0.19;
 
 /// Shows the full building or opens a particular level by its authored ID.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,9 +79,11 @@ pub enum BuildingView {
     /// Uses the lot-wide exterior model baked by the game in the save.
     SavedExterior,
     Exterior,
+    /// Opens the level and leaves all of its walls up.
+    WallsUp(u32),
+    /// Opens the level and lowers the walls between the camera and its rooms.
     Cutaway(u32),
-    /// Opens the level like [`BuildingView::Cutaway`], but every visible wall is lowered
-    /// to [`WALLS_DOWN_HEIGHT`] instead of cut by the camera.
+    /// Opens the level and lowers all of its walls to [`WALLS_DOWN_HEIGHT`].
     WallsDown(u32),
 }
 
@@ -89,7 +91,7 @@ impl BuildingView {
     /// Returns the opened level, if this view opens one.
     pub fn opened_level(self) -> Option<u32> {
         match self {
-            Self::Cutaway(level) | Self::WallsDown(level) => Some(level),
+            Self::WallsUp(level) | Self::Cutaway(level) | Self::WallsDown(level) => Some(level),
             Self::SavedExterior | Self::Exterior => None,
         }
     }
@@ -127,9 +129,6 @@ impl Structures {
         self.mesh.translate([x, 0., z]);
         self.roof_edits.translate([x, z]);
         for part in &mut self.parts {
-            if let Some((origin, _)) = &mut part.cut_plane {
-                *origin += Vec2::new(x, z);
-            }
             if let Some((origin, _, _)) = &mut part.facing {
                 *origin += Vec2::new(x, z);
             }
@@ -237,9 +236,9 @@ impl Structures {
         let Some(&elevation) = self.elevations.get(&level) else {
             return false;
         };
-        match view {
-            BuildingView::SavedExterior | BuildingView::Exterior => elevation >= self.ground,
-            BuildingView::Cutaway(open) | BuildingView::WallsDown(open) => self
+        match view.opened_level() {
+            None => elevation >= self.ground,
+            Some(open) => self
                 .elevations
                 .get(&open)
                 .is_some_and(|&top| open == level || elevation < top),
@@ -261,36 +260,55 @@ impl Structures {
         roofs: RoofVisibility,
         visible: &mut Vec<usize>,
     ) -> Result<()> {
-        self.visible_parts_with_focus(eye, view, roofs, None, visible)
+        let gaze = Gaze::from_eye(eye);
+        let lowered = self.lowered_walls(gaze, view);
+        self.visible_parts_from(gaze, view, &lowered, roofs, visible)
     }
 
-    pub(super) fn visible_parts_with_focus(
+    /// The walls of the opened level with a lowered end, and which of their `from` and
+    /// `to` ends stay up.
+    pub(super) fn lowered_walls(
         &self,
-        eye: [f32; 3],
+        gaze: Gaze,
         view: BuildingView,
+    ) -> BTreeMap<u32, cutaway::Raised> {
+        match view {
+            BuildingView::Cutaway(level) => self.cutaway.cutaway(level, gaze),
+            BuildingView::WallsDown(level) => self.cutaway.walls_down(level),
+            _ => BTreeMap::new(),
+        }
+    }
+
+    /// `lowered` is what [`Self::lowered_walls`] gives for the same gaze and view.
+    pub(super) fn visible_parts_from(
+        &self,
+        gaze: Gaze,
+        view: BuildingView,
+        lowered: &BTreeMap<u32, cutaway::Raised>,
         roofs: RoofVisibility,
-        focus: Option<[f32; 3]>,
         visible: &mut Vec<usize>,
     ) -> Result<()> {
-        let selected = match view {
-            BuildingView::Exterior => None,
-            BuildingView::SavedExterior => {
-                visible.clear();
-                return Ok(());
-            }
-            BuildingView::Cutaway(level) | BuildingView::WallsDown(level) => Some((
+        if view == BuildingView::SavedExterior {
+            visible.clear();
+            return Ok(());
+        }
+        let selected = match view.opened_level() {
+            Some(level) => Some((
                 level,
                 *self
                     .elevations
                     .get(&level)
                     .context("unknown cutaway level")?,
             )),
+            None => None,
         };
-        let walls_down = matches!(view, BuildingView::WallsDown(_));
-        let cut = match (view, focus) {
-            (BuildingView::Cutaway(level), Some(point)) => self.cutaway.hidden(level, point, eye),
-            _ => BTreeSet::new(),
+        // The levels below the opened one keep their walls up.
+        let raised = |wall: u32, level: u32| {
+            (lowered.get(&wall).copied())
+                .filter(|_| selected.is_some_and(|(open, _)| open == level))
+                .unwrap_or([true; 2])
         };
+        let eye = gaze.eye;
         let viewer_height = eye[1];
         let eye = Vec2::new(eye[0], eye[2]);
         visible.clear();
@@ -323,14 +341,12 @@ impl Structures {
                     RoofVisibility::ExteriorOnly => selected.is_none(),
                     RoofVisibility::Hidden => false,
                 };
-                // Without the slopes a gable is seen like a wall: all of it below
-                // the selected storey, and from inside on that storey.
+                // Without the slopes a gable is seen like a wall, but only while both of
+                // its ends are up: it has no lowered copy.
                 let open = selected.is_none_or(|(level, elevation)| {
                     if part.level == level {
-                        !walls_down
-                            && part
-                                .cut_plane
-                                .is_some_and(|(origin, outward)| (eye - origin).dot(outward) <= 0.)
+                        part.edge
+                            .is_some_and(|edge| raised(edge, level) == [true; 2])
                     } else {
                         self.elevations
                             .get(&part.level)
@@ -360,9 +376,7 @@ impl Structures {
                 }
             }
             // Only walls have lowered copies; floors are shared by every view.
-            // The levels below the opened one keep their walls up.
-            let lowered = walls_down && selected.is_some_and(|(level, _)| part.level == level);
-            if part.kind == StructureKind::Wall && part.stub != lowered {
+            if part.kind == StructureKind::Wall && part.raised != raised(part.id, part.level) {
                 return None;
             }
             if part
@@ -371,23 +385,10 @@ impl Structures {
             {
                 return None;
             }
-            if let Some((level, elevation)) = selected {
-                if part.level == level {
-                    if part.kind == StructureKind::Wall && cut.contains(&part.id) {
-                        return None;
-                    }
-                    if !walls_down
-                        && part
-                            .cut_plane
-                            .is_some_and(|(origin, outward)| (eye - origin).dot(outward) > 0.)
-                    {
-                        return None;
-                    }
-                } else if self.elevations[&part.level] >= elevation {
-                    return None;
-                }
-            }
-            Some(index)
+            let above = selected.is_some_and(|(level, elevation)| {
+                part.level != level && self.elevations[&part.level] >= elevation
+            });
+            (!above).then_some(index)
         }));
         Ok(())
     }
@@ -424,8 +425,10 @@ pub(super) struct WallHeights {
 /// Room data that decides how building surfaces are cut away and lit.
 #[derive(Debug, Default)]
 pub(super) struct RoomSurfaces {
-    /// Exterior side of each wall, which the cutaway removes toward the camera.
-    pub wall_cutaways: BTreeMap<u32, WallSide>,
+    /// Whether the front and back sides of each wall give the cutaway a room to show.
+    pub inside_walls: BTreeMap<u32, [bool; 2]>,
+    /// Catalog class of each wall that is not an ordinary one.
+    pub wall_classes: BTreeMap<u32, WallClass>,
     /// Whether the front and back sides of each wall face a room.
     pub interior_walls: BTreeMap<u32, [bool; 2]>,
     /// Lot size in cells for [`Self::interior_cells`].
@@ -667,6 +670,12 @@ pub(super) fn prepare_with_openings(
             under_levels.push(Some(level));
         }
     }
+    let class_of = |wall: &WallSpec| match room_surfaces.wall_classes.get(&wall.id) {
+        Some(&class) => class,
+        None if wall_heights(wall).half_wall.is_some() => WallClass::LOW,
+        None => WallClass::default(),
+    };
+    let mut edges = Vec::new();
     for (wall, ends) in lot.walls.iter().zip(&joins) {
         let from = grid_point(wall.from, lot.cell_size);
         let to = grid_point(wall.to, lot.cell_size);
@@ -682,15 +691,19 @@ pub(super) fn prepare_with_openings(
         let along = to - from;
         let side = along.perp().normalize();
         let interior = (inside - from).dot(side);
-        let cut_plane = match room_surfaces.wall_cutaways.get(&wall.id) {
-            // The low wall of a fence is lowered with the others but never cut away.
-            _ if wall_heights(wall).half_wall.is_some() => None,
-            Some(WallSide::Front) => Some((from, side)),
-            Some(WallSide::Back) => Some((from, -side)),
-            None => {
-                (interior.abs() > lot.cell_size * 1e-5).then(|| (from, -side * interior.signum()))
-            }
-        };
+        let class = class_of(wall);
+        edges.push(cutaway::Edge {
+            wall: wall.id,
+            level: wall.level,
+            ends: [wall.from, wall.to],
+            class,
+            // A lot without room labels has its rooms toward the middle.
+            inside: room_surfaces
+                .inside_walls
+                .get(&wall.id)
+                .copied()
+                .unwrap_or([1., -1.].map(|side| interior * side > lot.cell_size * 1e-5)),
+        });
         let geometry = WallGeometry {
             wall,
             from,
@@ -716,50 +729,64 @@ pub(super) fn prepare_with_openings(
                 })
                 .map(|&(level, ..)| level)
         };
-        let mut face = |material, facing, sides: &[WallSide], top, stub, lighting, under| {
-            let first = mesh.indices.len();
-            for &face_side in sides {
-                geometry.side_faces(&mut mesh, face_side, top);
-            }
-            if sides.is_empty() {
-                // The cap's height where the probe point projects onto the wall line.
-                let y = |point: Vec2| {
-                    geometry.y((point - from).dot(along) / along.length_squared(), top)
+        let mut face =
+            |material, facing, sides: &[WallSide], raised: [bool; 2], lighting, under| {
+                let top = |up: bool| match up {
+                    true => wall.height,
+                    false => WALLS_DOWN_HEIGHT.min(wall.height),
                 };
-                geometry.cap(&mut mesh, top, |point| covering(point, y(point)) == under);
-            }
-            push_part(
-                &mut mesh,
-                &mut parts,
-                first,
-                StructurePart {
-                    kind: StructureKind::Wall,
-                    id: wall.id,
-                    level: wall.level,
-                    material,
-                    cut_plane,
-                    facing,
-                    stub,
-                    under,
-                    edge: None,
-                    lighting,
-                },
-            );
-        };
-        for stub in [false, true] {
-            let top = if stub {
-                WALLS_DOWN_HEIGHT.min(wall.height)
-            } else {
-                wall.height
+                let top = raised.map(top);
+                let first = mesh.indices.len();
+                for &face_side in sides {
+                    geometry.side_faces(&mut mesh, face_side, top);
+                }
+                if sides.is_empty() {
+                    // The cap's height where the probe point projects onto the wall line.
+                    let y = |point: Vec2| {
+                        let fraction = (point - from).dot(along) / along.length_squared();
+                        geometry.y(fraction, wall.height)
+                    };
+                    // No floor above is drawn over a lowered wall.
+                    geometry.cap(&mut mesh, top, |point| match raised {
+                        [true, true] => covering(point, y(point)) == under,
+                        _ => under.is_none(),
+                    });
+                    // The end faces belong to no floor, so they are built once.
+                    if under.is_none() {
+                        geometry.close_above_openings(&mut mesh, top);
+                    }
+                }
+                push_part(
+                    &mut mesh,
+                    &mut parts,
+                    first,
+                    StructurePart {
+                        kind: StructureKind::Wall,
+                        id: wall.id,
+                        level: wall.level,
+                        material,
+                        facing,
+                        raised,
+                        under,
+                        edge: None,
+                        lighting,
+                    },
+                );
             };
+        let copies = [[true, true], [false, false], [true, false], [false, true]];
+        let copies = match (class.lowers(), class.slopes()) {
+            (false, _) => &copies[..1],
+            (true, false) => &copies[..2],
+            (true, true) => &copies[..],
+        };
+        for &raised in copies {
             match wall_finishes.get(&wall.id) {
                 Some(&[front, back]) => {
                     face(
                         front,
                         Some((from, side, true)),
                         &[WallSide::Front],
-                        top,
-                        stub,
+                        raised,
                         room_lighting(interior_sides[0]),
                         None,
                     );
@@ -767,8 +794,7 @@ pub(super) fn prepare_with_openings(
                         back,
                         Some((from, side, false)),
                         &[WallSide::Back],
-                        top,
-                        stub,
+                        raised,
                         room_lighting(interior_sides[1]),
                         None,
                     );
@@ -777,8 +803,7 @@ pub(super) fn prepare_with_openings(
                     wall.material,
                     None,
                     &[WallSide::Front, WallSide::Back],
-                    top,
-                    stub,
+                    raised,
                     room_lighting(interior_sides[0] && interior_sides[1]),
                     None,
                 ),
@@ -789,8 +814,7 @@ pub(super) fn prepare_with_openings(
                     cap_material,
                     None,
                     &[],
-                    top,
-                    stub,
+                    raised,
                     PartLighting::WallTop,
                     *under,
                 );
@@ -832,9 +856,8 @@ pub(super) fn prepare_with_openings(
                         id: floor.id,
                         level: floor.level,
                         material,
-                        cut_plane: None,
                         facing: None,
-                        stub: false,
+                        raised: [true; 2],
                         under: None,
                         edge: None,
                         lighting: room_lighting(interior),
@@ -904,9 +927,8 @@ pub(super) fn prepare_with_openings(
                 id: roof.id,
                 level: roof.level,
                 material: roof.material,
-                cut_plane: None,
                 facing: None,
-                stub: false,
+                raised: [true; 2],
                 under: None,
                 edge: None,
                 lighting: PartLighting::Exterior,
@@ -920,11 +942,21 @@ pub(super) fn prepare_with_openings(
             grid_point(wall.to, lot.cell_size),
         );
         let normal = (to - from).perp().normalize();
-        let outward = if wall.front_outside { normal } else { -normal };
         let finishes = wall_finishes.get(&wall.id).copied().unwrap_or([0; 2]);
         let interior_sides = (room_surfaces.interior_walls.get(&wall.id))
             .copied()
             .unwrap_or_default();
+        edges.push(cutaway::Edge {
+            wall: wall.id,
+            level: wall.level,
+            ends: [wall.from, wall.to],
+            class: (room_surfaces.wall_classes.get(&wall.id))
+                .copied()
+                .unwrap_or_default(),
+            inside: (room_surfaces.inside_walls.get(&wall.id))
+                .copied()
+                .unwrap_or([!wall.front_outside, wall.front_outside]),
+        });
         for (side, material) in finishes.into_iter().enumerate() {
             let first = mesh.indices.len();
             wall.side_faces(&mut mesh, lot.cell_size, side);
@@ -937,9 +969,8 @@ pub(super) fn prepare_with_openings(
                     id: wall.roof_id,
                     level: wall.level,
                     material,
-                    cut_plane: Some((from, outward)),
                     facing: Some((from, normal, side == 0)),
-                    stub: false,
+                    raised: [true; 2],
                     under: None,
                     edge: Some(wall.id),
                     lighting: room_lighting(interior_sides[side]),
@@ -957,11 +988,10 @@ pub(super) fn prepare_with_openings(
                 id: wall.roof_id,
                 level: wall.level,
                 material: cap_material,
-                cut_plane: Some((from, outward)),
                 facing: None,
-                stub: false,
+                raised: [true; 2],
                 under: None,
-                edge: None,
+                edge: Some(wall.id),
                 lighting: PartLighting::WallTop,
             },
         );
@@ -982,9 +1012,8 @@ pub(super) fn prepare_with_openings(
                     id: roof.id,
                     level: roof.level,
                     material: walls.material,
-                    cut_plane: None,
                     facing: walls.facing,
-                    stub: false,
+                    raised: [true; 2],
                     under: None,
                     edge: None,
                     lighting: PartLighting::Exterior,
@@ -1006,9 +1035,8 @@ pub(super) fn prepare_with_openings(
                 id: roof.id,
                 level: roof.level,
                 material: roof.material,
-                cut_plane: None,
                 facing: None,
-                stub: false,
+                raised: [true; 2],
                 under: None,
                 edge: None,
                 lighting: PartLighting::Exterior,
@@ -1028,7 +1056,7 @@ pub(super) fn prepare_with_openings(
         mesh: prepare_mesh(&mesh)?,
         parts,
         roof_edits,
-        cutaway: cutaway::WallGrid::new(lot, |wall| wall_heights(wall).half_wall.is_none()),
+        cutaway: cutaway::WallGrid::new(lot.size, lot.cell_size, edges.into_iter()),
         elevations,
         ground: lot
             .terrain
@@ -1756,9 +1784,9 @@ mod tests {
                 _ => assert_ne!(part.lighting, PartLighting::Interior),
             }
         }
-        // Each side and the cap have a full-height and a lowered copy; the full cap
-        // is split where the floor of the level above lies on it.
-        assert_eq!((sides, caps), (4, 3));
+        // Each side and the cap have a full-height, a lowered and two sloped copies; the
+        // full cap is split where the floor of the level above lies on it.
+        assert_eq!((sides, caps), (8, 5));
         Ok(())
     }
 
@@ -1776,7 +1804,7 @@ mod tests {
                 .iter()
                 .filter(|&&i| {
                     let part = &structures.parts[i];
-                    part.id == 10 && part.lighting == PartLighting::WallTop && !part.stub
+                    part.id == 10 && part.lighting == PartLighting::WallTop && !part.lowered()
                 })
                 .flat_map(|&i| mesh.parts[i].clone())
                 .map(|i| mesh.vertices[mesh.triangles[i as usize] as usize].position)
@@ -1817,7 +1845,7 @@ mod tests {
     }
 
     #[test]
-    fn wall_focus_hides_incident_edges_only_in_the_open_cutaway() -> Result<()> {
+    fn wall_focus_opens_a_gap_only_in_the_open_cutaway() -> Result<()> {
         let mut lot = crate::lot_data::demo::courtyard();
         lot.walls.truncate(3);
         let level = lot.walls[0].level;
@@ -1829,37 +1857,61 @@ mod tests {
             wall.to = to;
             wall.openings.clear();
         }
-        let mut structures = prepare_structures(&lot)?.unwrap();
-        // Isolate the focus pass from the camera-facing cut planes.
-        for part in &mut structures.parts {
-            part.cut_plane = None;
-        }
-        let ids = |view, focus| -> Result<BTreeSet<u32>> {
+        // Without rooms nothing but the focus opens the walls.
+        let ids = lot.walls.iter().map(|wall| wall.id);
+        let rooms = RoomSurfaces {
+            inside_walls: ids.map(|id| (id, [false; 2])).collect(),
+            ..RoomSurfaces::default()
+        };
+        let structures = prepare_structures_with_details(
+            &lot,
+            &RoofDetails::default(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &rooms,
+            &BTreeMap::new(),
+        )?
+        .unwrap();
+        let ids = |view, focus| -> Result<BTreeSet<(u32, [bool; 2])>> {
             let mut visible = Vec::new();
-            structures.visible_parts_with_focus(
-                [6., 1., 3.25],
-                view,
-                RoofVisibility::Hidden,
+            let gaze = Gaze {
                 focus,
+                ..Gaze::from_eye([6., 1., 3.25])
+            };
+            let lowered = structures.lowered_walls(gaze, view);
+            structures.visible_parts_from(
+                gaze,
+                view,
+                &lowered,
+                RoofVisibility::Hidden,
                 &mut visible,
             )?;
             Ok(visible
                 .into_iter()
                 .map(|i| &structures.parts[i])
                 .filter(|p| p.kind == StructureKind::Wall)
-                .map(|p| p.id)
+                .map(|p| (p.id, p.raised))
                 .collect())
         };
-        let all = lot.walls.iter().map(|w| w.id).collect::<BTreeSet<_>>();
+        let [first, second, third] = [0, 1, 2].map(|i| lot.walls[i].id);
         let point = Some([2.5, 1., 3.25]);
-        assert_eq!(ids(BuildingView::Cutaway(level), None)?, all);
+        assert_eq!(
+            ids(BuildingView::Cutaway(level), None)?,
+            [first, second, third].map(|id| (id, [true; 2])).into()
+        );
         assert_eq!(
             ids(BuildingView::Cutaway(level), point)?,
-            BTreeSet::from([lot.walls[2].id])
+            [
+                (first, [false; 2]),
+                (second, [false, true]),
+                (third, [true; 2])
+            ]
+            .into()
         );
         for view in [
             BuildingView::Exterior,
             BuildingView::SavedExterior,
+            BuildingView::WallsUp(level),
             BuildingView::WallsDown(level),
         ] {
             assert_eq!(ids(view, point)?, ids(view, None)?);
@@ -1900,11 +1952,16 @@ mod tests {
         .unwrap();
         let ids = |x: f32, view, focus| -> Result<BTreeSet<(u32, bool)>> {
             let mut visible = Vec::new();
-            structures.visible_parts_with_focus(
-                [x, 9., 3.5],
-                view,
-                RoofVisibility::Hidden,
+            let gaze = Gaze {
                 focus,
+                ..Gaze::from_eye([x, 9., 3.5])
+            };
+            let lowered = structures.lowered_walls(gaze, view);
+            structures.visible_parts_from(
+                gaze,
+                view,
+                &lowered,
+                RoofVisibility::Hidden,
                 &mut visible,
             )?;
             let parts = visible.into_iter().map(|i| &structures.parts[i]);
@@ -2002,6 +2059,26 @@ mod tests {
         let cutaway = floors(BuildingView::Cutaway(1))?;
         assert!(!cutaway.is_empty());
         assert_eq!(floors(BuildingView::WallsDown(1))?, cutaway);
+        Ok(())
+    }
+
+    #[test]
+    fn a_sloped_wall_is_closed_above_its_opening_once() -> Result<()> {
+        let mut lot = crate::lot_data::demo::courtyard();
+        for wall in &mut lot.walls {
+            wall.openings = vec![oh_world::lot::Opening {
+                along: [0., 1.],
+                vertical: [1., 2.],
+            }];
+        }
+        let structures = prepare_structures(&lot)?.unwrap();
+        let parts = &structures.parts;
+        assert!(parts.iter().any(|part| part.under.is_some()));
+        let sloped = |part: &&StructurePart| {
+            part.kind == StructureKind::Wall && part.raised[0] != part.raised[1]
+        };
+        assert!(parts.iter().any(|part| sloped(&part)));
+        assert!(parts.iter().filter(sloped).all(|part| part.under.is_none()));
         Ok(())
     }
 

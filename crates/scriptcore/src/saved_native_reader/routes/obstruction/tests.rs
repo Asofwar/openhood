@@ -213,3 +213,29 @@ pub(in crate::saved_native_reader::routes) fn mounted(
     reader.payloads[slot] = previous;
     reader.world = previous_world;
 }
+
+#[test]
+fn a_segment_without_finite_ends_is_a_recorded_refusal() {
+    use crate::saved_native_reader::{NativeObjects, SavedNativeReader, TEST_WORLD};
+
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let objects = NativeObjects::from_saved([]).unwrap();
+    let world = SavedNativeReader::mount(objects, [], vec![], 59, vec![], Default::default(), None)
+        .unwrap();
+    let point = |x: f32, z: f32| {
+        let mut bytes = [0; 8];
+        bytes[..4].copy_from_slice(&x.to_le_bytes());
+        bytes[4..].copy_from_slice(&z.to_le_bytes());
+        bytes
+    };
+    for ends in [
+        [point(0., f32::NAN), point(1., 1.)],
+        [point(0., 0.), point(f32::INFINITY, 1.)],
+    ] {
+        assert_eq!(routing_blocker_check_2d(ends, 0, [0; 2], [0; 2], 0), 8);
+    }
+    let refused = world.unsupported_calls().unwrap();
+    assert_eq!(refused.get("RouteManager_RoutingBlockerCheck2d"), Some(&2));
+}

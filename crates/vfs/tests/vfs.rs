@@ -201,6 +201,233 @@ fn discovers_addons_and_applies_mod_config_priorities() {
     );
 }
 
+/// An installation with a full build of the base game and of three packs, and
+/// the patches of four levels under the base game.
+fn patched_install(root: &Path) {
+    let full = |path: &str, priority: i32| {
+        package(
+            &root
+                .join(path)
+                .join("GameData/Shared/Packages/FullBuild.package"),
+            &[(KEY, path.as_bytes(), false), (OTHER, b"full", false)],
+        );
+        fs::write(
+            root.join(path).join("GameData/Shared/Resource.cfg"),
+            format!("Priority {priority}\nPackedFile Packages/FullBuild*.package\n"),
+        )
+        .unwrap();
+    };
+    for (path, priority) in [("", -798), ("EP1", -792), ("EP3", -768)] {
+        full(path, priority);
+    }
+    for (level, priority) in [(2, -791), (4, -779), (6, -767)] {
+        patch(
+            &root.join("GameData/Shared/DeltaPackages"),
+            level,
+            priority,
+            b"base",
+        );
+    }
+}
+
+fn patch(directory: &Path, level: u32, priority: i32, tag: &[u8]) {
+    let name = format!("p{level:02}/DeltaBuild_p{level:02}.package");
+    let own = Tgi {
+        instance: level.into(),
+        ..OTHER
+    };
+    package(
+        &directory.join(&name),
+        &[(own, tag, false), (KEY, tag, false)],
+    );
+    let config = format!("# patch\nPriority {priority}\nPackedFile {name}\nGroup 0x1 Audio\n");
+    fs::write(directory.join(format!("p{level:02}.cfg")), config).unwrap();
+}
+
+fn mounted(root: &Path, index: &Path) -> Vfs {
+    let install = GameInstall::discover(root).unwrap();
+    Vfs::with_cache(install.sources().to_vec(), index).unwrap()
+}
+
+#[test]
+fn a_patch_lies_above_the_full_build_of_its_pack_only() {
+    let temp = tempfile::tempdir().unwrap();
+    patched_install(temp.path());
+    let vfs = mounted(temp.path(), &temp.path().join("index"));
+    let level = |level| {
+        vfs.get(&Tgi {
+            instance: level,
+            ..OTHER
+        })
+    };
+    // No patch of a pack that is not installed.
+    assert!(level(2).is_some() && level(4).is_none() && level(6).is_some());
+    let owner = |key| vfs.source(&vfs.get(&key).unwrap()).unwrap();
+    assert!(owner(KEY).0.ends_with("p06/DeltaBuild_p06.package"));
+    // The patch belongs to its pack, whose other resources stay.
+    assert_eq!(owner(KEY).1, "EP3");
+    assert_eq!(owner(OTHER).1, "EP3");
+}
+
+#[test]
+fn a_patch_below_another_pack_does_not_reach_its_resources() {
+    let temp = tempfile::tempdir().unwrap();
+    patched_install(temp.path());
+    fs::remove_file(temp.path().join("GameData/Shared/DeltaPackages/p06.cfg")).unwrap();
+    let vfs = mounted(temp.path(), &temp.path().join("index"));
+    assert_eq!(vfs.read(&vfs.get(&KEY).unwrap()).unwrap().as_ref(), b"EP3");
+}
+
+#[test]
+fn the_latest_pack_replaces_single_patches_of_the_base_game() {
+    let temp = tempfile::tempdir().unwrap();
+    patched_install(temp.path());
+    let tag = |vfs: &Vfs, instance| {
+        let row = vfs.get(&Tgi { instance, ..OTHER }).unwrap();
+        vfs.read(&row).unwrap().into_owned()
+    };
+    // A copy in an earlier pack is never mounted.
+    patch(
+        &temp.path().join("EP1/GameData/Shared/DeltaPackages"),
+        2,
+        -791,
+        b"ep1",
+    );
+    let vfs = mounted(temp.path(), &temp.path().join("earlier"));
+    assert_eq!(tag(&vfs, 2), b"base");
+    patch(
+        &temp.path().join("EP3/GameData/Shared/DeltaPackages"),
+        2,
+        -791,
+        b"ep3",
+    );
+    let vfs = mounted(temp.path(), &temp.path().join("latest"));
+    assert_eq!(
+        (tag(&vfs, 2), tag(&vfs, 6)),
+        (b"ep3".to_vec(), b"base".to_vec())
+    );
+}
+
+#[test]
+fn an_unknown_line_of_a_patch_config_mounts_nothing_and_stops_nothing() {
+    let temp = tempfile::tempdir().unwrap();
+    patched_install(temp.path());
+    let config = temp.path().join("GameData/Shared/DeltaPackages/p06.cfg");
+    let file = "PackedFile p06/DeltaBuild_p06.package\n";
+    let top = |text: String| {
+        fs::write(&config, text).unwrap();
+        let vfs = mounted(temp.path(), &temp.path().join("index"));
+        vfs.read(&vfs.get(&KEY).unwrap()).unwrap().into_owned()
+    };
+    // Without a known priority the package has no place.
+    for lost in ["", "Priority high\n", "Priority -767\nSelect Language\n"] {
+        assert_eq!(top(format!("{lost}{file}")), b"EP3", "{lost}");
+    }
+    let odd = format!("Scan ../x\nSelect Language\nPriority 9\nEnd\nPriority -767\n{file}");
+    assert_eq!(top(odd), b"base");
+}
+
+#[test]
+fn among_equal_priorities_the_package_mounted_first_wins() {
+    let temp = tempfile::tempdir().unwrap();
+    let packages = temp.path().join("GameData/Shared/Packages");
+    // By name without regard to case, as the directory lists them.
+    for (name, bytes) in [
+        ("FullBuild0", b"0"),
+        ("Fullbuild1", b"1"),
+        ("FullBuild2", b"2"),
+    ] {
+        package(
+            &packages.join(name).with_extension("package"),
+            &[(KEY, bytes, false)],
+        );
+    }
+    fs::write(
+        temp.path().join("GameData/Shared/Resource.cfg"),
+        "Priority 1\nPackedFile Packages/FullBuild*.package\n",
+    )
+    .unwrap();
+    let top = |vfs: &Vfs| vfs.read(&vfs.get(&KEY).unwrap()).unwrap().into_owned();
+    assert_eq!(top(&mounted(temp.path(), &temp.path().join("index"))), b"0");
+
+    // A mod: the earlier line first, whatever the names. Mods lie above the
+    // store content of the same priority.
+    let user = temp.path().join("user");
+    for (path, bytes) in [
+        ("Mods/Packages/z.package", b"z"),
+        ("Mods/Packages/a/a.package", b"a"),
+        ("DCCache/dcdb0.dbc", b"d"),
+    ] {
+        package(&user.join(path), &[(KEY, bytes, false)]);
+    }
+    let config = "Priority 500\nPackedFile Packages/*.package\nPackedFile Packages/*/*.package\n";
+    fs::write(user.join("Mods/Resource.cfg"), config).unwrap();
+    let install = GameInstall::discover(temp.path()).unwrap();
+    let install = install.with_user_content(&user).unwrap();
+    let vfs = Vfs::with_cache(install.sources().to_vec(), &temp.path().join("user-index"));
+    assert_eq!(top(&vfs.unwrap()), b"z");
+}
+
+/// The game mounts the whole store as one database below its own data.
+#[test]
+fn a_store_copy_loses_to_the_game_and_to_every_mod_above_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let only_store = Tgi {
+        instance: KEY.instance + 100,
+        ..KEY
+    };
+    let top = |name: &str, path: &str, config: Option<(&str, &str)>| {
+        let game = temp.path().join(name);
+        let user = game.join("user");
+        fs::create_dir_all(game.join("GameData")).unwrap();
+        package(&game.join(path), &[(KEY, b"other", false)]);
+        for (file, bytes) in [("dcdb0", b"0"), ("dcdb1", b"1")] {
+            let path = user.join("DCCache").join(file).with_extension("dbc");
+            package(&path, &[(KEY, bytes, false), (only_store, bytes, false)]);
+        }
+        if let Some((path, text)) = config {
+            fs::create_dir_all(game.join(path).parent().unwrap()).unwrap();
+            fs::write(game.join(path), text).unwrap();
+        }
+        let install = GameInstall::discover(&game).unwrap();
+        let install = install.with_user_content(&user).unwrap();
+        let vfs = Vfs::with_cache(install.sources().to_vec(), &game.join("index")).unwrap();
+        let store = vfs.read(&vfs.get(&only_store).unwrap()).unwrap();
+        // Which store file wins is not known; the last one stays.
+        assert_eq!(store.as_ref(), b"1", "{name}");
+        vfs.read(&vfs.get(&KEY).unwrap()).unwrap().into_owned()
+    };
+    let shared = "GameData/Shared/Packages/FullBuild0.package";
+    let config = "GameData/Shared/Resource.cfg";
+    let rule = "Priority -799\nPackedFile Packages/*.package\n";
+    assert_eq!(top("game", shared, Some((config, rule))), b"other");
+    let gameplay = "Game/Bin/Gameplay/GameplayData.package";
+    assert_eq!(top("gameplay", gameplay, None), b"other");
+    let [path, config] = [shared, config].map(|path| format!("EP1/{path}"));
+    let rule = rule.replace("799", "792");
+    assert_eq!(top("pack", &path, Some((&config, &rule))), b"other");
+    let patches = "GameData/Shared/DeltaPackages";
+    let path = format!("{patches}/p01/DeltaBuild0_p01.package");
+    let config = format!("{patches}/p01.cfg");
+    let rule = "Priority -795\nPackedFile p01/*.package\n";
+    assert_eq!(top("patch", &path, Some((&config, rule))), b"other");
+
+    let path = "user/Mods/Packages/mod.package";
+    for (priority, bytes) in [
+        (1000, &b"other"[..]),
+        (0, b"other"),
+        (-1100, b"other"),
+        // Mods are mounted before the store.
+        (-1200, b"other"),
+        (-1201, b"1"),
+        (i32::MIN, b"1"),
+    ] {
+        let rule = format!("Priority {priority}\nPackedFile Packages/*.package\n");
+        let config = Some(("user/Mods/Resource.cfg", rule.as_str()));
+        assert_eq!(top(&format!("mod {priority}"), path, config), bytes);
+    }
+}
+
 #[test]
 fn mounts_only_the_named_profile_preset_package_at_priority_zero() {
     let temp = tempfile::tempdir().unwrap();

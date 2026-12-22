@@ -1458,7 +1458,7 @@ pub(crate) mod tests {
     }
 
     /// A package whose only record is a suppression marker.
-    fn marker_package(key: Tgi) -> Result<Vec<u8>> {
+    pub(crate) fn marker_package(key: Tgi) -> Result<Vec<u8>> {
         let mut package = PackageWriter::new();
         package.add(key, &[0], false)?;
         let mut bytes = package.finish()?;
@@ -1691,9 +1691,8 @@ pub(crate) mod tests {
         names
     }
 
-    /// Resolves and decodes every sound name in the installed game data,
-    /// with the update packages at the priority the game gives them and as
-    /// `GameInstall` mounts them. Prints counts, sizes and event names only.
+    /// Resolves and decodes every sound name in the installed game data.
+    /// Prints counts, sizes and event names only.
     #[test]
     #[ignore = "requires OPENHOOD_GAME_DIR; decodes all named audio"]
     fn installed_sound_names_from_game_data_resolve() -> Result<()> {
@@ -1702,82 +1701,69 @@ pub(crate) mod tests {
             std::env::var_os("OPENHOOD_GAME_DIR").context("set OPENHOOD_GAME_DIR")?,
         );
         let install = GameInstall::discover_with_user_content(&game, None)?;
-        let mounted = install.sources().to_vec();
-        // `DeltaPackages/pNN.cfg` gives -791 to p02 and 6 more to each next.
-        let updated = mounted.iter().map(|source| {
-            let path = source.path().to_string_lossy().replace('\\', "/");
-            let update = path
-                .split_once("/DeltaPackages/p")
-                .and_then(|(_, rest)| rest.get(..2)?.parse::<i32>().ok());
-            let priority = update.map_or(source.priority(), |number| 6 * number - 803);
-            PackageSource::new(source.path(), priority)
-        });
-        let updated: Vec<_> = updated.collect();
-        for (mount, sources) in [("installed", mounted), ("updated", updated)] {
-            let vfs = Vfs::new(sources)?;
-            // The travel music of one pack, which scripts name, is the only
-            // resident loop with an introduction.
-            let named = std::iter::once("sims3_ep9_load_loop".to_owned());
-            let names: Vec<_> = named.chain(data_sound_names(&vfs)).collect();
-            let (next, results) = (AtomicUsize::new(0), Mutex::new(Vec::new()));
-            // Whether the sample is there; an error when it does not decode.
-            let decode = |clip: &Clip| {
-                let Clip::Stored(sample) = clip else {
-                    return Ok(false);
-                };
-                let (stream, header) = (sample.open()?, sample.header);
-                let mut block = vec![0.; 48_000 * header.channels];
-                for first in (0..header.frames).step_by(48_000) {
-                    let count = (header.frames - first).min(48_000);
-                    stream.read(first, &mut block[..count * header.channels])?;
-                }
-                Ok(true)
+        let vfs = Vfs::new(install.sources().to_vec())?;
+        // The travel music of one pack, which scripts name, is the only
+        // resident loop with an introduction.
+        let named = std::iter::once("sims3_ep9_load_loop".to_owned());
+        let names: Vec<_> = named.chain(data_sound_names(&vfs)).collect();
+        let (next, results) = (AtomicUsize::new(0), Mutex::new(Vec::new()));
+        // Whether the sample is there; an error when it does not decode.
+        let decode = |clip: &Clip| {
+            let Clip::Stored(sample) = clip else {
+                return Ok(false);
             };
-            std::thread::scope(|scope| {
-                for _ in 0..6 {
-                    scope.spawn(|| {
-                        while let Some(name) = names.get(next.fetch_add(1, Ordering::Relaxed)) {
-                            let outcome = match resolve(&vfs, name, Some(3)) {
-                                Ok(Source::Resident(voice)) => {
-                                    voice.samples.clips.iter().map(decode).collect()
-                                }
-                                Ok(Source::Unsupported(check)) => Err(anyhow::anyhow!(check)),
-                                Ok(_) => Ok(vec![false]),
-                                Err(error) => Err(error),
-                            };
-                            results.lock().unwrap().push((outcome, name.as_str()));
-                        }
-                    });
-                }
-            });
-            let mut results = results.into_inner().unwrap();
-            results.sort_unstable_by_key(|(_, name)| *name);
-            let (mut absent, mut refused) = (Vec::new(), Vec::new());
-            for (outcome, name) in results {
-                match outcome {
-                    Ok(samples) => {
-                        let missing = samples.iter().filter(|present| !**present).count();
-                        if missing > 0 {
-                            absent.push(format!("{name} {missing}/{}", samples.len()));
-                        }
-                    }
-                    Err(check) => refused.push(format!("{name}: {check:#}")),
-                }
+            let (stream, header) = (sample.open()?, sample.header);
+            let mut block = vec![0.; 48_000 * header.channels];
+            for first in (0..header.frames).step_by(48_000) {
+                let count = (header.frames - first).min(48_000);
+                stream.read(first, &mut block[..count * header.channels])?;
             }
-            println!("playable {mount}: {} names", names.len());
-            println!("playable absent samples: {absent:?}");
-            println!("playable refused: {refused:?}");
-            // The user's own music has another player, chosen by the player.
-            assert_eq!(
-                refused,
-                [
-                    "base_custom: sample_player",
-                    "base_custom_wired: sample_player"
-                ]
-            );
-            let silent = absent.iter().any(|name| name == "guitar_e_playia 1/1");
-            assert_eq!(silent, mount == "updated");
+            Ok(true)
+        };
+        std::thread::scope(|scope| {
+            for _ in 0..6 {
+                scope.spawn(|| {
+                    while let Some(name) = names.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        let outcome = match resolve(&vfs, name, Some(3)) {
+                            Ok(Source::Resident(voice)) => {
+                                voice.samples.clips.iter().map(decode).collect()
+                            }
+                            Ok(Source::Unsupported(check)) => Err(anyhow::anyhow!(check)),
+                            Ok(_) => Ok(vec![false]),
+                            Err(error) => Err(error),
+                        };
+                        results.lock().unwrap().push((outcome, name.as_str()));
+                    }
+                });
+            }
+        });
+        let mut results = results.into_inner().unwrap();
+        results.sort_unstable_by_key(|(_, name)| *name);
+        let (mut absent, mut refused) = (Vec::new(), Vec::new());
+        for (outcome, name) in results {
+            match outcome {
+                Ok(samples) => {
+                    let missing = samples.iter().filter(|present| !**present).count();
+                    if missing > 0 {
+                        absent.push(format!("{name} {missing}/{}", samples.len()));
+                    }
+                }
+                Err(check) => refused.push(format!("{name}: {check:#}")),
+            }
         }
+        println!("playable: {} names", names.len());
+        println!("playable absent samples: {absent:?}");
+        println!("playable refused: {refused:?}");
+        // The user's own music has another player, chosen by the player.
+        assert_eq!(
+            refused,
+            [
+                "base_custom: sample_player",
+                "base_custom_wired: sample_player"
+            ]
+        );
+        // A patch removed its only sample; see the test below.
+        assert!(absent.iter().any(|name| name == "guitar_e_playia 1/1"));
         Ok(())
     }
 
@@ -2148,6 +2134,122 @@ pub(crate) mod tests {
             println!("broken chain: {count} x {reason} (first {first:016X})");
         }
         assert!(broken.is_empty());
+        Ok(())
+    }
+
+    /// The patches of the packs move sounds to the groups of the packs and
+    /// remove the old copies. Every event has to stay, with all the samples
+    /// it had, except five: their records name a sample by the removed key,
+    /// and the sample manager looks up no other. Scripts reach the guitar
+    /// ones through the compositions of the electric guitar.
+    /// Prints only counts and instances.
+    #[test]
+    #[ignore = "requires local Steam 1.67.2 game content"]
+    fn installed_patches_leave_no_event_without_its_samples() -> Result<()> {
+        type Event = (&'static str, Vec<(Tgi, bool)>);
+        fn event(vfs: &Vfs, instance: u64) -> Result<Event> {
+            let key = Tgi {
+                instance,
+                ..audio_tuning::event_key("")
+            };
+            let resource = match catalog_record(vfs, key)? {
+                CatalogRecord::Present(resource, _) => resource,
+                CatalogRecord::Deleted => return Ok(("deleted", Vec::new())),
+                CatalogRecord::Missing => return Ok(("missing", Vec::new())),
+                CatalogRecord::Unreadable => return Ok(("unreadable", Vec::new())),
+            };
+            let tuning = match inherited(vfs, resource.tgi())? {
+                Ok(tuning) => tuning,
+                Err(check) => return Ok((check, Vec::new())),
+            };
+            let samples = tuning.samples.unwrap_or_default();
+            let found = samples.iter().map(|sample| {
+                let key = Tgi {
+                    type_id: AUDIO_SNR,
+                    group: sample_group(sample.group),
+                    instance: sample.instance,
+                };
+                let read = vfs.get(&key).is_some_and(|row| vfs.read(&row).is_ok());
+                (key, read)
+            });
+            Ok(("present", found.collect()))
+        }
+
+        let game = std::path::PathBuf::from(
+            std::env::var_os("OPENHOOD_GAME_DIR").context("set OPENHOOD_GAME_DIR")?,
+        );
+        let install = oh_vfs::GameInstall::discover_with_user_content(&game, None)?;
+        let patched = install.sources().to_vec();
+        let mut plain = patched.clone();
+        plain.retain(|source| {
+            let mut parts = source.path().components();
+            !parts.any(|part| part.as_os_str() == "DeltaPackages")
+        });
+        anyhow::ensure!(plain.len() < patched.len(), "no patch is mounted");
+        let scratch = tempfile::tempdir()?;
+        let new = Vfs::with_cache(patched, &scratch.path().join("new"))?;
+        let old = Vfs::with_cache(plain, &scratch.path().join("old"))?;
+
+        let base = audio_tuning::event_key("");
+        let instances: std::collections::BTreeSet<u64> = old
+            .iter_type(base.type_id)
+            .map(|row| row.tgi().instance)
+            .collect();
+        // `guitar_e_playia` to `guitar_e_playid`, `vo_meteor_cringe_lpba_mc`.
+        let silenced = [
+            0x7421_64D2_9D75_2D3F,
+            0xE02F_73A7_B0A1_CDC8,
+            0xE02F_73A7_B0A1_CDC9,
+            0xE02F_73A7_B0A1_CDCA,
+            0xE02F_73A7_B0A1_CDCF,
+        ];
+        let mut states = std::collections::BTreeMap::new();
+        let mut asked = std::collections::BTreeSet::new();
+        let (mut whole, mut moved, mut lost) = (0, 0, Vec::new());
+        for &instance in &instances {
+            let (before, had) = event(&old, instance)?;
+            let (after, has) = event(&new, instance)?;
+            *states.entry((before, after)).or_insert(0) += 1;
+            asked.extend(has.iter().map(|(key, _)| *key));
+            let silent = |samples: &[(Tgi, bool)]| samples.iter().filter(|s| !s.1).count();
+            let shrunk = has.len() < had.len() || silent(&has) > silent(&had);
+            if (before == "present" && after != "present") || shrunk {
+                let (all, now) = (had.len(), has.len());
+                let (mute, muted) = (silent(&had), silent(&has));
+                println!("LOST {instance:016X} {before} {all}/{mute} -> {after} {now}/{muted}");
+                lost.push(instance);
+            } else if !has.is_empty() {
+                whole += 1;
+                moved += usize::from(has != had);
+            }
+        }
+        let mut removed = std::collections::BTreeMap::new();
+        for row in new
+            .iter_type(AUDIO_SNR)
+            .filter(|row| new.read(row).is_err())
+        {
+            let key = row.tgi();
+            if !old.get(&key).is_some_and(|row| old.read(&row).is_ok()) {
+                continue;
+            }
+            let copies = new.instance_matches(AUDIO_SNR, key.instance);
+            let copies: Vec<_> = copies.iter().filter(|row| new.read(row).is_ok()).collect();
+            let used = copies.iter().any(|row| asked.contains(&row.tgi()));
+            let state = match (asked.contains(&key), used, copies.is_empty()) {
+                (true, ..) => "an event still names the removed key",
+                (_, true, _) => "an event names the copy in another group",
+                (_, _, false) => "a copy exists that no event names",
+                _ => "no copy",
+            };
+            *removed.entry(state).or_insert(0) += 1;
+        }
+        println!(
+            "{} events by state before and after: {states:?}",
+            instances.len()
+        );
+        println!("events with all their samples: {whole}, of them with other keys: {moved}");
+        println!("removed samples: {removed:?}");
+        assert_eq!(lost, silenced);
         Ok(())
     }
 

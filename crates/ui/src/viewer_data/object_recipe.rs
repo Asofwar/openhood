@@ -25,7 +25,7 @@ pub(crate) fn compose_program(
     };
     let output = compositor::compose(recipe, None, options.max_dimension, |key| {
         let resource = vfs
-            .get(&key)
+            .find(&key)
             .with_context(|| format!("missing TXTC image {key}"))?;
         let image = decode_image(&vfs.read(&resource)?, options)
             .with_context(|| format!("decode TXTC image {key}"))?;

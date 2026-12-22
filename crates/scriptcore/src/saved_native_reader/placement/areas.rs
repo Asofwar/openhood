@@ -79,6 +79,9 @@ pub(super) struct OwnAreas {
     pub(super) on_roof: bool,
     /// The catalog keeps the subject off platforms.
     pub(super) off_platforms: bool,
+    /// Sides of the subject where the catalog takes no wall, as bits of
+    /// [`FREE_SIDES`].
+    pub(super) free_sides: u32,
     /// The subject's Script component allows a managed overlap exception.
     pub(super) scripted: bool,
     /// The editor build restriction is active in an editor mode.
@@ -163,8 +166,126 @@ pub(super) fn room_passes(attributes: u32, room: i16) -> bool {
         || (room == 0 && attributes & OUTSIDE != 0)
 }
 
+/// Catalog bits of the sides of an object where no wall may stand.
+pub(super) const FREE_SIDES: u32 = 0x3c0;
+
+/// Corners of the box around the areas on the subject's own level: left
+/// front, right front, right back and left back. A box is at least half a
+/// tile wide and deep.
+fn side_box(areas: &[OwnArea]) -> Option<[[f32; 2]; 4]> {
+    let boxes = areas.iter().filter(|area| area.offset == 0);
+    let boxes = boxes.filter_map(|area| bounds(&area.points));
+    let [mut low_x, mut low_z, mut high_x, mut high_z] = boxes
+        .filter(|[low_x, low_z, high_x, high_z]| low_x != high_x && low_z != high_z)
+        .reduce(|a, b| {
+            [
+                a[0].min(b[0]),
+                a[1].min(b[1]),
+                a[2].max(b[2]),
+                a[3].max(b[3]),
+            ]
+        })?;
+    for (low, high) in [(&mut low_x, &mut high_x), (&mut low_z, &mut high_z)] {
+        let missing = (0.5 - (*high - *low)).max(0.) * 0.5;
+        (*low, *high) = (*low - missing, *high + missing);
+    }
+    Some([
+        [low_x, high_z],
+        [high_x, high_z],
+        [high_x, low_z],
+        [low_x, low_z],
+    ])
+}
+
+/// Edges of the tile grid, or diagonals of tiles, along one side of a box.
+/// A side that ends inside a tile takes the whole edge there.
+fn side_edges(from: [f32; 2], to: [f32; 2]) -> Vec<[[i32; 2]; 2]> {
+    const SLACK: f32 = 0.01;
+    let way = [to[0] - from[0], to[1] - from[1]];
+    let length = (way[0] * way[0] + way[1] * way[1]).sqrt();
+    let mut edges = Vec::new();
+    if length <= SLACK {
+        return edges;
+    }
+    let forward = way.map(|v| v >= 0.);
+    let along = way.map(|v| v.abs() > SLACK);
+    let diagonal = along == [true; 2];
+    // The corner at or behind a point of the side, or at or beyond it.
+    let corner = |behind: bool, [x, z]: [f32; 2]| -> [i32; 2] {
+        if !diagonal {
+            let near = |along: bool, up: bool, v: f32| {
+                let whole = v.round_ties_even();
+                (match (along && (v - whole).abs() >= 0.05, up) {
+                    (false, _) => whole,
+                    (true, true) => v.ceil(),
+                    (true, false) => v.floor(),
+                }) as i32
+            };
+            return [
+                near(along[0], forward[0] != behind, x),
+                near(along[1], forward[1] != behind, z),
+            ];
+        }
+        // Along a diagonal one of the sum and the difference is constant,
+        // and both are odd or both even at a corner.
+        let (sum, difference) = (x + z, z - x);
+        let rising = forward[0] == forward[1];
+        let (moving, constant) = if rising {
+            (sum, difference)
+        } else {
+            (difference, sum)
+        };
+        let constant = constant.round_ties_even() as i32;
+        let moving = if forward[1] == behind {
+            let whole = (moving + SLACK).floor() as i32;
+            whole - ((whole + constant) & 1)
+        } else {
+            let whole = (moving - SLACK).ceil() as i32;
+            whole + ((whole + constant) & 1)
+        };
+        let (sum, difference) = if rising {
+            (moving, constant)
+        } else {
+            (constant, moving)
+        };
+        [(sum - difference) / 2, (sum + difference) / 2]
+    };
+    let step = if diagonal {
+        std::f32::consts::SQRT_2
+    } else {
+        1.
+    };
+    let mut at = from;
+    let mut last = corner(true, at);
+    let mut next = corner(false, at);
+    let mut gone = 0.;
+    let mut end = false;
+    loop {
+        if next != last {
+            edges.push([next, last]);
+            last = next;
+        }
+        if end {
+            return edges;
+        }
+        gone += step;
+        at = [
+            at[0] + way[0] * (step / length),
+            at[1] + way[1] * (step / length),
+        ];
+        if gone >= length - SLACK {
+            (at, end) = (to, true);
+        }
+        next = corner(false, at);
+        let [x, z] = [next[0] as f32 - at[0], next[1] as f32 - at[1]];
+        if x * x + z * z > 2.25 {
+            next = corner(true, at);
+        }
+    }
+}
+
 /// Tile triangles of the lot that the outline touches, within the lot.
-pub(super) fn sectors(
+pub(in crate::saved_native_reader) fn sectors(
     lot: &LotView,
     level: i32,
     shape: &[[f32; 2]],
@@ -273,6 +394,9 @@ impl OwnAreas {
                 self.contents(&mut verdict, reader, &check, ignore)?;
             }
         }
+        if verdict.fail.is_none() {
+            self.free_edges(&mut verdict, world, &test, level)?;
+        }
         if self.restricted_editor {
             verdict.unknown("whole_build_restriction", || {
                 format!("object={owner:016X} lot={:016X}", test.lot)
@@ -287,6 +411,59 @@ impl OwnAreas {
             }
         }
         verdict.finish(owner)
+    }
+
+    /// No wall or fence may stand on the tile edges along the free sides of
+    /// the subject. The sides are those of one box around the areas on its
+    /// own level, turned to the nearest eighth.
+    fn free_edges(
+        &self,
+        verdict: &mut Verdict,
+        world: &SavedSearchWorld<'_>,
+        test: &PlacementTest<'_>,
+        level: i32,
+    ) -> Result<(), Unsupported> {
+        const EIGHTH: f32 = std::f32::consts::FRAC_PI_4;
+        if self.free_sides == 0 {
+            return Ok(());
+        }
+        let Some(corners) = side_box(&self.areas) else {
+            return Ok(());
+        };
+        let angle = (test.angle / EIGHTH).round_ties_even().rem_euclid(8.) * EIGHTH;
+        let about = |what: &str| {
+            format!(
+                "object={:016X} lot={:016X} level={level} local={:?} angle={angle} {what}",
+                self.owner, test.lot, test.local
+            )
+        };
+        let corners = world.hypothetical_outline(self.owner, &corners, test.local, angle, 0);
+        let corners = answered("whole_wall", corners, || about("outline"))?;
+        // From corner to corner: left, back, right and front.
+        for (bit, [from, to]) in [
+            (0x40, [3, 0]),
+            (0x80, [2, 3]),
+            (0x100, [1, 2]),
+            (0x200, [0, 1]),
+        ] {
+            if self.free_sides & bit == 0 {
+                continue;
+            }
+            for edge in side_edges(corners[from], corners[to]) {
+                match world.edge_wall(test.lot, edge, level) {
+                    Ok(Crossing::Clear) => {}
+                    Ok(Crossing::Blocked(id)) => {
+                        verdict.fail(None, "whole_wall", || about(&format!("segment={id}")));
+                        return Ok(());
+                    }
+                    Ok(Crossing::Unread(id)) => {
+                        verdict.unknown("whole_wall", || about(&format!("segment={id} unread")))
+                    }
+                    Err(Unsupported) => verdict.unknown("whole_wall", || about("graph")),
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Sector checks: surface masks, rooms, foundations and platforms.
@@ -758,8 +935,7 @@ fn sim_overlap(
         return Ok(false);
     }
     let Some(shape) = sim_shape(reader, guid) else {
-        let alone = state.transform.filter(|pose| pose.parent.is_none());
-        let far = alone.is_some_and(|pose| {
+        let far = state.world_transform().is_some_and(|pose| {
             let [x, _, z] = pose.position;
             query.misses([x, z], FARTHEST_BODY)
         });
@@ -924,12 +1100,13 @@ enum Other {
     Overlap,
 }
 
-/// The OBJD named `PlatformHelper`, the object that stands for a platform.
-const PLATFORM_HELPER: Tgi = Tgi {
-    type_id: types::OBJD,
-    group: 0,
-    instance: 0x6805_b624_1b76_5eb0,
-};
+/// Whether an OBJD is the one named `PlatformHelper`, the object that stands
+/// for a platform. The installed name table gives its instance, and 0 for an
+/// unknown name.
+fn is_platform_helper(key: Tgi) -> bool {
+    let instance = crate::resources::guid_by_name(Some("PlatformHelper"));
+    key.group == 0 && key.instance != 0 && key.instance == instance
+}
 
 /// The per-object filters of the original for a subject without object flags
 /// other than 17, build categories or wall placement.
@@ -952,7 +1129,7 @@ fn other_object(
     let Some(key) = state.catalog.filter(|key| key.type_id == types::OBJD) else {
         return Ok(Other::Skip);
     };
-    if skip_helper && key == PLATFORM_HELPER {
+    if skip_helper && is_platform_helper(key) {
         return Ok(Other::Skip);
     }
     let Some(data) = crate::object_factory::saved_or_catalog(key).ok().flatten() else {
@@ -1396,6 +1573,39 @@ mod tests {
 
     fn sector() -> AreaSector {
         AreaSector::default()
+    }
+
+    #[test]
+    fn a_side_takes_the_whole_edges_of_the_tiles_it_enters() {
+        // Along a grid line, within one tile and over the border of two.
+        assert_eq!(side_edges([0.1, 0.9], [0.9, 0.9]), [[[1, 1], [0, 1]]]);
+        assert_eq!(
+            side_edges([1.4, 0.1], [0.6, 0.1]),
+            [[[1, 0], [2, 0]], [[0, 0], [1, 0]]]
+        );
+        // Along the diagonals of three tiles, and of one the other way.
+        assert_eq!(
+            side_edges([0.5, 0.5], [2.5, 2.5]),
+            [[[1, 1], [0, 0]], [[2, 2], [1, 1]], [[3, 3], [2, 2]]]
+        );
+        assert_eq!(side_edges([0.3, 0.7], [0.7, 0.3]), [[[1, 0], [0, 1]]]);
+        assert!(side_edges([0.5, 0.5], [0.505, 0.5]).is_empty());
+    }
+
+    #[test]
+    fn the_side_box_joins_the_areas_of_the_subjects_own_level() {
+        let area = |offset, [x, z]: [f32; 2]| OwnArea {
+            name: 0,
+            points: vec![[-x, -z], [x, -z], [x, z], [-x, z]],
+            offset,
+            intersection: 0,
+            surface: 3,
+            attributes: 3,
+        };
+        let areas = [area(0, [0.4, 0.1]), area(1, [2., 2.])];
+        let expected = [[-0.4, 0.25], [0.4, 0.25], [0.4, -0.25], [-0.4, -0.25]];
+        assert_eq!(side_box(&areas), Some(expected));
+        assert_eq!(side_box(&areas[1..]), None);
     }
 
     #[test]
