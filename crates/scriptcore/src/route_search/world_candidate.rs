@@ -233,6 +233,8 @@ pub(crate) struct CandidateData<'a> {
     pub(super) contours: map::ContourCache,
     pub(super) placements: placement::PlacementCache,
     #[cfg(native_stubs)]
+    pub(super) walls: area_queries::WallCache,
+    #[cfg(native_stubs)]
     pub(super) scene:
         std::cell::OnceCell<std::rc::Rc<crate::saved_native_reader::route_candidates::RouteScene>>,
 }
@@ -250,6 +252,8 @@ impl<'a> SavedSearchWorld<'a> {
         self.candidate = CandidateData {
             contours: Default::default(),
             placements: Default::default(),
+            #[cfg(native_stubs)]
+            walls: Default::default(),
             #[cfg(native_stubs)]
             scene: Default::default(),
             lots: lot_ids

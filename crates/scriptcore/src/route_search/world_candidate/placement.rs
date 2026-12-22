@@ -4,6 +4,8 @@ use super::{LotGrids, SavedSearchWorld, Unsupported};
 use crate::route_search::candidate::OCCUPYING_OBJECT;
 use crate::route_search::planner::world_grid::{bounds, overlap};
 use oh_formats::objd::Routing;
+#[cfg(native_stubs)]
+use oh_world::native_objects::NativeObjectState;
 use std::{cell::RefCell, collections::HashMap};
 
 type Point = [f32; 2];
@@ -51,6 +53,29 @@ pub(crate) struct Skip {
     pub(crate) doors: bool,
     /// Areas that only discourage placement.
     pub(crate) discouraged: bool,
+}
+
+/// The lot an object stands on. Without an entry of its own it is the lot of
+/// the attachment's root, and `None` while the root is placed nowhere.
+#[cfg(native_stubs)]
+fn standing_lot(
+    reader: &crate::saved_native_reader::Reader,
+    state: &NativeObjectState,
+) -> Option<u64> {
+    let entry = |state: &NativeObjectState| reader.locations.get(&state.guid).map(|p| p.lot);
+    if let Some(lot) = entry(state) {
+        return Some(lot);
+    }
+    let world = &reader.world;
+    let parent = |state: &&NativeObjectState| {
+        let link = state.transform?.parent?;
+        world.get(world.handle_for_guid(link.guid)?)
+    };
+    let root = std::iter::successors(Some(state), parent).last()?;
+    entry(root).or_else(|| {
+        let placed = root.location?.level != i32::MAX;
+        placed.then_some(root.group)
+    })
 }
 
 pub(in crate::route_search) type PlacementCache =
@@ -442,13 +467,13 @@ impl SavedSearchWorld<'_> {
             let Some(location) = state.location.filter(|loc| loc.level != i32::MAX) else {
                 continue;
             };
-            let group = state.group;
+            let group = Some(state.group);
             #[cfg(native_stubs)]
-            let group = self
-                .reader
-                .and_then(|r| r.locations.get(&state.guid))
-                .map_or(group, |entry| entry.lot);
-            if group != lot || i8::try_from(level.wrapping_sub(location.level)).is_err() {
+            let group = match self.reader {
+                Some(reader) => standing_lot(reader, state),
+                None => group,
+            };
+            if group != Some(lot) || i8::try_from(level.wrapping_sub(location.level)).is_err() {
                 continue;
             }
             let has_footprint = state.spatial.footprint;

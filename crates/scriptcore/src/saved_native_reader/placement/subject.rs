@@ -15,6 +15,7 @@ use crate::{
         world_lot::{LotPoint, LotView},
     },
     saved_native_reader::{
+        component_queries::on_roof,
         footprints::{scripted, ObjectFootprint},
         lot_state::modes,
         map_tag, Reader,
@@ -177,9 +178,8 @@ impl PlacementSubject {
                     // The empty box of a model without geometry holds no
                     // area, so the original tests the area alone. Only a
                     // subject with this Location flag always uses the box.
-                    let boxed = subject.location.is_some_and(|p| p.flags & 0x20 != 0);
                     let empty = low.iter().zip(&high).all(|(low, high)| low > high);
-                    if empty && !boxed {
+                    if empty && !on_roof(subject.location) {
                         return f32::NEG_INFINITY;
                     }
                     let most = low
@@ -191,6 +191,7 @@ impl PlacementSubject {
                 clearance_exempt: catalog.room_categories & 0x800 != 0,
                 flat_exempt: catalog.object_flags & (0x2_0000 | WATER_OBJECT) != 0,
                 water: catalog.object_flags & WATER_OBJECT != 0,
+                on_roof: on_roof(subject.location),
                 scripted: scripted(reader, owner),
                 restricted_editor: modes::is_restricted() && reader.play_mode.editor(),
                 slotted: !children.is_empty(),

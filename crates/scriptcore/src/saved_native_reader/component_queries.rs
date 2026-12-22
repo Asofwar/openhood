@@ -828,7 +828,7 @@ pub(crate) fn is_on_roof(guid: u64) -> bool {
     super::with_object(guid, |object| on_roof(object.location)).unwrap_or(false)
 }
 
-fn on_roof(location: Option<oh_world::native_objects::NativeLocation>) -> bool {
+pub(super) fn on_roof(location: Option<oh_world::native_objects::NativeLocation>) -> bool {
     location.is_some_and(|location| location.flags & ON_ROOF != 0)
 }
 

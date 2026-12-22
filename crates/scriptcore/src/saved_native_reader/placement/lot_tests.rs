@@ -263,7 +263,13 @@ fn package(
     writer
         .add(key(types::LOT_LOCATION, 0), &bytes, false)
         .unwrap();
-    let placement = lot_routing::parse(&bytes).unwrap().placement();
+    // A saved lot reaches half a metre past its tiles, further than the
+    // routing tree of the fixture.
+    let mut whole = bytes.clone();
+    for (index, bound) in [-0.5_f32, -0.5, 6.5, 4.5].into_iter().enumerate() {
+        whole[223 + index * 4..][..4].copy_from_slice(&bound.to_le_bytes());
+    }
+    let placement = lot_routing::parse(&whole).unwrap().placement();
     let definition = catalog_definition(0x15, &[2, 0, 0x1c, 0, 0]);
     let profile = oh_formats::objd::routing(&definition).unwrap();
     assert_eq!((profile.object_flags, profile.movement_flags), (2, 0x1c));
@@ -449,6 +455,8 @@ fn with_lot_scene(frame: [f32; 4], houseboat: bool, scene: &Scene, run: impl FnO
         let entry = package.entries().iter().find(|e| e.tgi == key).unwrap();
         routing.lots.clear();
         routing.add_lot(&package.read(entry).unwrap()).unwrap();
+        routing.lots.clear();
+        routing.lots.push(lot);
     }
     let sim = NativeObjectState {
         guid: 7,

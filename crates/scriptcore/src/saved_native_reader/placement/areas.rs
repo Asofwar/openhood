@@ -22,7 +22,10 @@ use crate::{
         world_candidate::Crossing,
         world_lot::{AreaSector, LotPoint, LotView},
     },
-    saved_native_reader::{footprints::scripted, line_of_sight::Shape, sight, sim_shape, Reader},
+    saved_native_reader::{
+        component_queries::on_roof, footprints::scripted, line_of_sight::Shape, sight, sim_shape,
+        Reader,
+    },
     special_lot_placement::CatalogPlacement,
 };
 use oh_dbpf::{Package, Tgi};
@@ -66,6 +69,9 @@ pub(super) struct OwnAreas {
     pub(super) flat_exempt: bool,
     /// The catalog also stands on water (object flag 19).
     pub(super) water: bool,
+    /// The Location flag of a subject that stands on a roof. It lifts the
+    /// Sim and height checks.
+    pub(super) on_roof: bool,
     /// The subject's Script component allows a managed overlap exception.
     pub(super) scripted: bool,
     /// The editor build restriction is active in an editor mode.
@@ -216,6 +222,10 @@ impl OwnAreas {
         let [lowest, highest] = lot.level_range();
         let sea = world.sea_height();
         for area in &self.areas {
+            // One established failure decides the answer.
+            if verdict.fail.is_some() {
+                break;
+            }
             let name = area.name;
             let at = level.wrapping_add(area.offset);
             if at < lowest || at > highest {
@@ -254,7 +264,9 @@ impl OwnAreas {
                 continue;
             }
             self.surface(&mut verdict, &check, sea)?;
-            self.contents(&mut verdict, reader, &check, ignore)?;
+            if verdict.fail.is_none() {
+                self.contents(&mut verdict, reader, &check, ignore)?;
+            }
         }
         if self.restricted_editor {
             verdict.unknown("whole_build_restriction", || {
@@ -404,7 +416,8 @@ impl OwnAreas {
                 (Some(true), Some(reader)) => self.objects(verdict, reader, check, ignore)?,
             }
         }
-        if !(hit & 0x10 != 0 || self.clearance_exempt || self.model == Some(false)) {
+        if !(hit & 0x10 != 0 || self.on_roof || self.clearance_exempt || self.model == Some(false))
+        {
             self.clearance(verdict, check)?;
         }
         if hit & 0x40 == 0 {
@@ -597,7 +610,7 @@ impl OwnAreas {
             Ok(hits) => {
                 for id in hits {
                     let helper = test.has(PLATFORM_WALLS);
-                    let other = other_object(reader, id, self.boxless(), helper);
+                    let other = other_object(reader, id, self, helper);
                     let other = answered("area_object_state", other, || {
                         detail(&format!("other={id:016X}"))
                     })?;
@@ -622,6 +635,9 @@ impl OwnAreas {
                 }
             }
             Err(Unsupported) => verdict.unknown("area_object", || detail("placements")),
+        }
+        if self.on_roof {
+            return Ok(());
         }
         // Sims come from the tiles under the area and from the world index
         // around them. Both reach any body that overlaps the area.
@@ -744,12 +760,11 @@ const PLATFORM_HELPER: Tgi = Tgi {
 };
 
 /// The per-object filters of the original for a subject without object flags
-/// other than 17, build categories or wall placement. `boxless` is a subject
-/// whose model box is empty: it is never apart from another object in height.
+/// other than 17, build categories or wall placement.
 fn other_object(
     reader: &Reader,
     id: u64,
-    boxless: bool,
+    subject: &OwnAreas,
     skip_helper: bool,
 ) -> Result<Other, Unsupported> {
     let state = reader
@@ -798,8 +813,11 @@ fn other_object(
             });
         }
     }
-    // The vertical separation exception is only partly analysed.
-    if !boxless && (catalog.object_flags & 0x400 != 0 || catalog.wall_placement & 0x403f != 0) {
+    // A pair of which one object stands on a roof or has object flag 10 may
+    // be apart in height, as may any pair with such a wall object. An empty
+    // model box never is. The separation itself is only partly analysed.
+    let raised = catalog.object_flags & 0x400 != 0 || on_roof(state.location);
+    if !subject.boxless() && (raised != subject.on_roof || catalog.wall_placement & 0x403f != 0) {
         return Ok(Other::Unknown("vertical"));
     }
     Ok(match model_box(reader, state) {
