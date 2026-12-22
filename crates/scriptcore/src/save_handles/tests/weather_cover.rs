@@ -87,16 +87,20 @@ fn open(lot: &PuddleLot, part: Part) -> bool {
 #[test]
 fn a_roof_of_every_kind_keeps_snow_puddles_and_leaves_off_a_floor() {
     for kind in (1..=14).chain(17..=30) {
-        let lot = lot(&[(kind, [2., 2.], [10., 10.], 1)], &[0]);
-        let diamond = matches!(kind, 10..=14 | 17 | 23..=26 | 28);
-        // An axis-aligned box describes a diamond without area.
+        // A diagonal roof is stored by two opposite corners of its diamond.
+        let diagonal = matches!(kind, 10..=14 | 17 | 23..=26 | 28);
+        let [start, end] = if diagonal {
+            [[2., 6.], [10., 6.]]
+        } else {
+            [[2., 2.], [10., 10.]]
+        };
+        let lot = lot(&[(kind, start, end, 1)], &[0]);
         let under = part([6, 6], 1, 0);
-        if !diamond {
-            assert!(!open(&lot, under), "kind {kind}");
-            assert!(!lot.uncovered_for_leaves(under), "kind {kind}");
-        }
-        assert!(open(&lot, part([0, 0], 1, 0)), "kind {kind}");
-        assert!(lot.uncovered_for_leaves(part([0, 0], 1, 0)), "kind {kind}");
+        assert!(!open(&lot, under), "kind {kind}");
+        assert!(!lot.uncovered_for_leaves(under), "kind {kind}");
+        let beside = part(if diagonal { [2, 2] } else { [0, 0] }, 1, 0);
+        assert!(open(&lot, beside), "kind {kind}");
+        assert!(lot.uncovered_for_leaves(beside), "kind {kind}");
     }
 }
 
