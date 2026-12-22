@@ -334,6 +334,7 @@ pub(crate) mod tests {
         };
         SavedWorldRouting {
             dirty_lots: Default::default(),
+            built_lots: Default::default(),
             grid: Default::default(),
             components: super::super::Components::new(&graph),
             graph,
@@ -355,6 +356,9 @@ pub(crate) mod tests {
             settled: Default::default(),
             footings: Default::default(),
             removed_owners: Default::default(),
+            refused: Default::default(),
+            #[cfg(native_stubs)]
+            doors: Default::default(),
             #[cfg(native_stubs)]
             scripted: Default::default(),
             waiting: Default::default(),

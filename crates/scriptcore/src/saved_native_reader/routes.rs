@@ -29,8 +29,11 @@ const PLANNED: u32 = 1;
 type Outcome = Result<[u8; RESULT_SIZE], Unsupported>;
 
 pub(crate) mod avoidance;
+pub(in crate::saved_native_reader) mod built_lots;
 pub(crate) mod create;
 pub(crate) mod display;
+pub(super) mod door_portals;
+pub(crate) mod edited_lots;
 pub(crate) mod events;
 pub(super) mod follow;
 pub(super) mod obstruction;

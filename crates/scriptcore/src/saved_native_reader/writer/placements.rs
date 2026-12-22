@@ -12,6 +12,8 @@ use std::{
 };
 
 mod components;
+#[cfg(test)]
+pub(crate) mod replay;
 
 #[cfg(test)]
 pub(in crate::saved_native_reader) use components::written_location;

@@ -72,7 +72,7 @@ pub(crate) struct AppliedEdits {
     owners: Option<Arc<HashMap<u64, Vec<usize>>>>,
 }
 
-#[cfg(all(test, native_stubs))]
+#[cfg(native_stubs)]
 impl AppliedEdits {
     /// The unmodified tables of this lot are others now.
     pub(crate) fn forget(&mut self, lot: u64) {
@@ -484,7 +484,7 @@ impl Level {
     /// The floor that the original makes when a shape registers where the lot
     /// has none: no cell of it can be crossed.
     #[cfg(native_stubs)]
-    fn empty(floor: i32) -> Self {
+    pub(super) fn empty(floor: i32) -> Self {
         Self {
             floor,
             entries: Vec::new(),

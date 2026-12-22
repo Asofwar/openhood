@@ -5,7 +5,7 @@ use crate::{
     route_plan::Unsupported,
     route_search::{
         planner::{
-            connectivity::{refresh_area, LotConnectivity},
+            connectivity::LotConnectivity,
             streets::{world::nearest_component, Components},
             world_grid::WorldGrid,
         },
@@ -49,20 +49,35 @@ pub(super) fn prepare_lot(
     let view = world.lot_portals(id, None).ok_or(Unsupported)?;
     let mut lot = LotConnectivity::clone(&view.lot.connectivity);
     if geometry_changed {
-        lot.tunnels_built = false;
-        for area in &mut lot.areas {
-            area.connected = false;
-        }
+        disconnect(&mut lot);
     }
-    if !view.rebuild(&mut lot)? {
-        return Err(Unsupported);
+    connect(world, id, lot)
+}
+
+/// The tables of a lot in new rooms, without the passages of these owners.
+pub(super) fn prepare_lot_without(
+    world: &SavedSearchWorld<'_>,
+    id: u64,
+    owners: &BTreeSet<u64>,
+) -> Result<LotConnectivity, Unsupported> {
+    let mut lot = world.without_owners(id, owners)?;
+    disconnect(&mut lot);
+    connect(world, id, lot)
+}
+
+fn disconnect(lot: &mut LotConnectivity) {
+    lot.tunnels_built = false;
+    for area in &mut lot.areas {
+        area.connected = false;
     }
-    for index in 0..lot.areas.len() {
-        let area = u16::try_from(index).map_err(|_| Unsupported)?;
-        if !refresh_area(&view, &mut lot, area)? {
-            return Err(Unsupported);
-        }
-    }
+}
+
+fn connect(
+    world: &SavedSearchWorld<'_>,
+    id: u64,
+    mut lot: LotConnectivity,
+) -> Result<LotConnectivity, Unsupported> {
+    world.connect_lot(id, &mut lot)?;
     Ok(lot)
 }
 

@@ -2,7 +2,7 @@
 //! those vertices and preserves independent edits elsewhere on the grid.
 
 use super::super::{
-    constraints, floors,
+    built_lots, constraints, floors,
     objects::{self, Objects},
     HeightGrid, Surface, TerrainGrid,
 };
@@ -238,6 +238,7 @@ impl Change {
             .routes
             .cache
             .update_elevations(id, &ground, water.as_deref());
+        built_lots::mark(reader, id);
         if let Some(initial) = initial {
             reader.terrain_edits.insert(id, initial);
         }

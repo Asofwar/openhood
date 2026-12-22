@@ -40,6 +40,8 @@ pub(super) fn transfer_saved(reader: &mut Reader, guid: u64, destination: u64) {
         .joined_managers
         .insert(guid, (destination, reader.manager_adds));
     reader.locations.moved(guid);
+    #[cfg(native_stubs)]
+    super::motion::register_returned(reader, guid);
     reader.touch(guid);
 }
 
@@ -55,6 +57,7 @@ pub(super) fn transfer_created(reader: &mut Reader, guid: u64, destination: u64)
     reader.object_tuning.forget(guid);
     reader.locations.moved(guid);
     super::motion::place_created(reader, guid);
+    super::routes::door_portals::follow(reader, guid, false);
     reader.touch(guid);
     true
 }

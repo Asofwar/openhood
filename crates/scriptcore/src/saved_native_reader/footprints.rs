@@ -16,6 +16,8 @@ pub(crate) mod contains;
 mod extents;
 pub(crate) mod group;
 mod neighbours;
+#[cfg(native_stubs)]
+pub(in crate::saved_native_reader) mod outdated;
 mod overlap;
 pub(crate) mod pair;
 #[cfg(all(native_stubs, test))]
@@ -192,6 +194,7 @@ fn register(reader: &mut super::Reader, guid: u64, enabled: bool, anywhere: bool
     if enabled {
         // A hidden footprint returns where its object stands now.
         super::motion::place_shapes(reader, guid, anywhere);
+        super::routes::door_portals::follow(reader, guid, true);
     } else if let Some(pose) = reader.world.transform_pose(guid).filter(|_| shaped) {
         reader
             .shape_poses
@@ -380,6 +383,18 @@ pub(super) fn load_saved(reader: &mut super::Reader, guid: u64) {
             .footprints
             .insert(guid, ObjectFootprint::Loaded(state));
     }
+}
+
+/// Has every shape of the object built from its areas from now on. False
+/// when they are not readable.
+#[cfg(native_stubs)]
+pub(super) fn forget_saved_shapes(reader: &mut super::Reader, guid: u64) -> bool {
+    load_saved(reader, guid);
+    let Some(ObjectFootprint::Loaded(state)) = reader.footprints.get_mut(&guid) else {
+        return false;
+    };
+    state.forget_saved_shapes();
+    true
 }
 
 /// Reads the areas of a created object that no query needed so far.
@@ -713,7 +728,7 @@ pub(super) fn needs_new_shapes(state: &FootprintState, levels: &[i8]) -> bool {
         [second, slots]
     };
     let changed = |&level: &i8| others(false, level) != others(true, level);
-    state.opens_floor_beyond(levels) || levels.iter().any(changed)
+    state.is_outdated() || state.opens_floor_beyond(levels) || levels.iter().any(changed)
 }
 
 /// Rebuilds the owner's saved routing outline after a footprint change.

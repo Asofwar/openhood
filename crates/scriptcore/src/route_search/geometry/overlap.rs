@@ -3,7 +3,7 @@
 use super::{ShapeInfo, Square};
 use oh_formats::lot_routing::ShapeGroup;
 
-fn inside(points: &[[f32; 2]], x: f32, z: f32) -> bool {
+pub(super) fn inside(points: &[[f32; 2]], x: f32, z: f32) -> bool {
     let Some(mut prev) = points.last().copied() else {
         return false;
     };

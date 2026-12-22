@@ -45,6 +45,29 @@ struct Insert<'a> {
     index: u32,
 }
 
+/// The contours of a group that reach into a square, unless all may do so.
+/// A lot's walls are one group, and most of them are far from any one cell.
+fn part_in(group: &ShapeGroup, square: Square, padding: f32) -> Option<ShapeGroup> {
+    if group.contours.len() < 8 {
+        return None;
+    }
+    let reach = square.size * 0.5 + padding;
+    let near = |contour: &&Vec<[f32; 2]>| {
+        [square.x, square.z].iter().enumerate().all(|(axis, at)| {
+            let values = contour.iter().map(|point| point[axis] - at);
+            let (low, high) = values.fold((f32::MAX, f32::MIN), |(low, high), value| {
+                (low.min(value), high.max(value))
+            });
+            low <= reach && high >= -reach
+        })
+    };
+    let near: Vec<_> = group.contours.iter().filter(near).cloned().collect();
+    (near.len() < group.contours.len()).then(|| ShapeGroup {
+        cached: group.cached,
+        ..self::group(near)
+    })
+}
+
 impl Insert<'_> {
     fn mask(&self, square: Square) -> u64 {
         let size = square.size * 0.125;
@@ -163,7 +186,12 @@ impl Level {
                         range: 0..0,
                     });
                 }
-                self.insert(*child as usize, sub, edit);
+                let part = part_in(edit.group, sub, edit.padding);
+                let edit = Insert {
+                    group: part.as_ref().unwrap_or(edit.group),
+                    ..*edit
+                };
+                self.insert(*child as usize, sub, &edit);
             }
         }
         self.nodes[node] = Node::Branch(children);

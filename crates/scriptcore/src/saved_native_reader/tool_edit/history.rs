@@ -160,6 +160,7 @@ impl Member {
             reader.tool_history.removed.insert(id);
         }
         reader.unmanaged.insert(id, true);
+        crate::saved_native_reader::routes::door_portals::leave(reader, id);
         reader.locations.moved(id);
         reader.touch(id);
         self.suspended = Some(Suspended {
@@ -197,6 +198,8 @@ impl Member {
             // Shapes stay in place while suspended; follow any move made since.
             crate::saved_native_reader::motion::carry_shapes(reader, id);
         }
+        // Nothing else brings the passages back after an undo.
+        crate::saved_native_reader::routes::door_portals::enter(reader, id);
         reader.world.set_object_visible(id, state.visible);
         reader.world.queue_model_scene_entry(id);
         if state.active_audio {

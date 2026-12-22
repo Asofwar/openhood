@@ -135,13 +135,18 @@ impl Geometry {
         Some((geometry, ids))
     }
 
-    /// A register of one object shape, which becomes record 1, and references
-    /// to it with their padding, open to every path.
-    pub fn object(mut shape: ObjectShape, cost: f32, references: &[f32]) -> Self {
+    /// A register of one object shape, as [`Geometry::direct`] makes it.
+    pub fn object(shape: ObjectShape, cost: f32, references: &[f32]) -> Self {
+        Self::direct(4, shape, cost, references)
+    }
+
+    /// A register of one shape, which becomes record 1, and references to it
+    /// with their padding, open to every path.
+    pub fn direct(kind: u32, mut shape: ObjectShape, cost: f32, references: &[f32]) -> Self {
         shape.index = 1;
         let owner = shape.owner;
         let mut records = vec![GeometryRecord {
-            kind: 4,
+            kind,
             proxy_target: None,
             owner: Some(owner),
             data: GeometryData::Shape {

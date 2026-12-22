@@ -15,10 +15,16 @@ use std::sync::Arc;
 
 #[path = "basement_tests.rs"]
 mod basement;
+#[path = "built_lot_tests.rs"]
+mod built_lots;
 #[path = "created_shape_tests.rs"]
 mod created_shapes;
 #[path = "cut_tests.rs"]
 mod cuts;
+#[path = "door_tests.rs"]
+mod doors;
+#[path = "edited_lot_tests.rs"]
+mod edited_lots;
 #[path = "lane_tests.rs"]
 mod lanes;
 #[path = "option_tests.rs"]
@@ -70,6 +76,11 @@ const SCRAP_MODEL: Tgi = Tgi {
 /// Object flag 3 puts the catalog into the door category.
 const DOOR_MODEL: Tgi = Tgi {
     instance: 109,
+    ..DEFINITION
+};
+/// A door whose script adds its passages, as garage doors do.
+const GARAGE_MODEL: Tgi = Tgi {
+    instance: 110,
     ..DEFINITION
 };
 /// A footprint with one placement and routing area, 0.45 m along X.
@@ -339,6 +350,8 @@ fn package(
     writer.add(LEVEL_KEY_MODEL, &definition, false).unwrap();
     let definition = catalog_definition(0x15, &[8, 0, 0, 0, 0]);
     writer.add(DOOR_MODEL, &definition, false).unwrap();
+    let definition = catalog_definition(0x15, &[0x10_0008, 0, 0, 0, 0]);
+    writer.add(GARAGE_MODEL, &definition, false).unwrap();
     let definition = catalog_definition(0x16, &[0x1_0000, 0, 0x10, 0, 1]);
     writer.add(SCRAP_MODEL, &definition, false).unwrap();
     for (key, wall) in [(MOVABLE_MODEL, 0), (WALL_MODEL, 2)] {

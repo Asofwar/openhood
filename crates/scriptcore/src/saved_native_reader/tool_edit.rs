@@ -2,7 +2,8 @@
 //! The reader lock is always released before consulting the script handlers.
 
 use super::{
-    lot_roster, manager_for_position, manager_of_object, motion, slot_links, Reader, READERS,
+    lot_roster, manager_for_position, manager_of_object, motion, routes::door_portals, slot_links,
+    Reader, READERS,
 };
 use crate::{
     catalog_products, display_levels, game_locale,
@@ -20,6 +21,8 @@ mod parcel;
 mod scene;
 mod structure;
 pub(crate) use super::lot_terrain::tools::{brush_ready, Stroke};
+#[cfg(test)]
+pub(super) use gesture::try_build;
 pub(crate) use gesture::{build, finish_area, roof_selection, Gesture};
 pub(crate) use grid::aim;
 #[cfg(test)]
@@ -33,6 +36,8 @@ pub(super) use history::{
 };
 pub(crate) use parcel::parcel;
 pub(crate) use structure::submit_roof;
+#[cfg(test)]
+pub(super) use structure::{build_parts, wall_in, Part};
 
 pub(crate) fn play_mode() -> Option<user_tools::PlayMode> {
     Some(READERS.lock().ok()?.active.as_ref()?.play_mode)
@@ -593,10 +598,15 @@ fn set_detached_pose(reader: &mut Reader, id: u64, pose: NativeTransform) -> Opt
     if old.parent.is_some() {
         return None;
     }
-    motion::set_position(reader, id, handle, pose.position)?;
-    if old.rotation != pose.rotation && motion::place_pose(reader, id, pose).is_none() {
-        motion::set_position(reader, id, handle, old.position)?;
-        return None;
+    if old.rotation == pose.rotation {
+        return motion::set_position(reader, id, handle, pose.position);
     }
-    Some(())
+    door_portals::follow_once(reader, id, |reader| {
+        motion::set_position(reader, id, handle, pose.position)?;
+        if motion::place_pose(reader, id, pose).is_none() {
+            motion::set_position(reader, id, handle, old.position)?;
+            return None;
+        }
+        Some(())
+    })
 }

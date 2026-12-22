@@ -85,6 +85,8 @@ pub(crate) struct FootprintState {
     lists: [AreaList; 2],
     primary_present: bool,
     saved: [Vec<u32>; 2],
+    /// No saved shape fits the saved flags and pose.
+    outdated: bool,
 }
 
 impl FootprintState {
@@ -157,6 +159,7 @@ impl FootprintState {
             angle: saved.angle,
             lists,
             saved: kept,
+            outdated: false,
         })
     }
 
@@ -231,11 +234,23 @@ impl FootprintState {
     }
 
     /// The flags still equal those the saved routing shapes were built from.
+    ///
+    /// Never after [`Self::forget_saved_shapes`].
     pub(crate) fn matches_saved(&self) -> bool {
-        self.lists
-            .iter()
-            .zip(&self.saved)
-            .all(|(list, saved)| &list.states == saved)
+        let mut lists = self.lists.iter().zip(&self.saved);
+        !self.outdated && lists.all(|(list, saved)| &list.states == saved)
+    }
+
+    /// The saved shapes of the object do not describe it, so none of them may
+    /// come back.
+    #[cfg(native_stubs)]
+    pub(crate) fn forget_saved_shapes(&mut self) {
+        self.outdated = true;
+    }
+
+    #[cfg(native_stubs)]
+    pub(crate) fn is_outdated(&self) -> bool {
+        self.outdated
     }
 
     /// Object-local outlines of enabled routing placement areas, from the

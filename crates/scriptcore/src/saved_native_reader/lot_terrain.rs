@@ -20,7 +20,7 @@ use oh_formats::{
 
 use objects::Objects;
 
-use super::{record_unimplemented_in, Reader, READERS};
+use super::{record_unimplemented_in, routes::built_lots, Reader, READERS};
 use crate::save_resource_scope;
 
 /// The renderer works in row-major order, whereas lot grids store Z first.
@@ -189,6 +189,7 @@ fn edit(
         .routes
         .cache
         .update_elevations(id, &ground, water.as_deref());
+    built_lots::mark_ground(reader, id);
     if let Some(surface) = initial {
         reader.terrain_edits.insert(id, surface);
     }

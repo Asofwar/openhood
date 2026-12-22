@@ -88,7 +88,7 @@ impl Kind {
 }
 
 pub(super) struct Generated {
-    pair: PortalCost,
+    pub(super) pair: PortalCost,
     pub(super) permissions: u64,
     pub(super) variants: Vec<([End; 4], u64)>,
 }
@@ -158,8 +158,9 @@ impl Generated {
         Ok(generated)
     }
 
-    /// The passage of a door with Pets installed.
-    pub(super) fn door(pair: PortalCost, record: &objd::Routing) -> Self {
+    /// The passage of a door for people and pets. `wide` tells whether a
+    /// gate has room for large animals.
+    pub(super) fn door(pair: PortalCost, record: &objd::Routing, wide: bool) -> Self {
         // Bit 8 of the build categories opens the default ends to one more
         // class of path types.
         let mut permissions = 0xffff_ffff_c0e7_8fff;
@@ -167,10 +168,9 @@ impl Generated {
         let mut variants = Vec::new();
         if let Some(legs) = legs(pair) {
             variants.push((legs([0.066, 0.271, 0.066, 0.271]), 0x18_0780));
-            // A gate two tiles wide that the catalog does not close to large
-            // animals.
+            // A wide gate that the catalog does not close to large animals.
             if record.build_categories & (1 << 3) != 0
-                && record.passage_width == 2
+                && wide
                 && record.secondary_flags & (1 << 4) == 0
             {
                 variants.push((legs([-0.325, 1.6, -0.325, 1.6]), 0x100_7780));
@@ -307,14 +307,24 @@ fn flight(stair: &ModularStairPlacement, pets: bool) -> Result<Vec<Generated>, U
 }
 
 fn reconcile_flight(reader: &mut Reader, owner: u64, lot: u64) -> Result<bool, Unsupported> {
-    let routing = reader.routing.as_ref().ok_or(Unsupported)?;
+    let routing = reader.routing.as_mut().ok_or(Unsupported)?;
     let Some(stair) = routing.modular_stair(lot, owner) else {
-        // The script of a new flight starts before its record is written.
-        let fresh = routing.portals_for_owner(lot, owner).next().is_none();
-        return if fresh { Ok(false) } else { Err(Unsupported) };
+        if routing.portals_for_owner(lot, owner).next().is_some() {
+            return Err(Unsupported);
+        }
+        // The script of a new flight starts before its record is written, and
+        // a demolished one has none. A flight of the save must have one. It
+        // stays closed without it, which is no reason to end the session.
+        let expected =
+            !reader.dynamic.contains_key(&owner) && !reader.unmanaged.contains_key(&owner);
+        if expected {
+            let call = "RouteManager_AddStairPortals";
+            routing.refuse_once(call, owner, "no readable record, the flight stays closed");
+        }
+        return Ok(false);
     };
     let generated = flight(stair, pets_installed())?;
-    apply(reader, owner, lot, Kind::Stairs, generated)
+    apply(reader, owner, lot, Kind::Stairs.into(), generated)
 }
 
 /// Put a modular flight on its lot or take it away, with its passages.
@@ -377,23 +387,47 @@ pub(super) fn reconcile(
     let Some(generated) = generate(reader, owner, lot, kind, key)? else {
         return Ok(false);
     };
-    apply(reader, owner, lot, kind, generated)
+    apply(reader, owner, lot, kind.into(), generated)
+}
+
+/// How [`apply`] marks new passages and what it does with the others.
+#[derive(Clone, Copy)]
+pub(super) struct Marks {
+    pub(super) tag: u32,
+    pub(super) one_way: bool,
+    /// The object did not move. Passages that match nothing stay, and one at
+    /// the same place matches on any level.
+    pub(super) unmoved: bool,
+}
+
+impl From<Kind> for Marks {
+    fn from(kind: Kind) -> Self {
+        Self {
+            tag: 0xb0c2,
+            one_way: kind.one_way(),
+            unmoved: false,
+        }
+    }
 }
 
 /// Keep the live passages that match a generated one, add the missing ones
 /// and remove the rest.
-fn apply(
+pub(super) fn apply(
     reader: &mut Reader,
     owner: u64,
     lot: u64,
-    kind: Kind,
+    marks: Marks,
     generated: Vec<Generated>,
 ) -> Result<bool, Unsupported> {
     let routing = reader.routing.as_mut().ok_or(Unsupported)?;
     let mut saved: Vec<_> = routing.portals_for_owner(lot, owner).copied().collect();
     let mut changed = false;
     for candidate in generated {
-        if let Some(i) = saved.iter().position(|p| matches_pair(p, &candidate.pair)) {
+        let same = |p: &PortalCost| match marks.unmoved {
+            true => same_place(p, &candidate.pair),
+            false => matches_pair(p, &candidate.pair),
+        };
+        if let Some(i) = saved.iter().position(same) {
             saved.remove(i);
             continue;
         }
@@ -404,14 +438,17 @@ fn apply(
         let handle = reader.portal_edits.add(
             lot,
             candidate.pair,
-            0xb0c2,
-            i32::from(kind.one_way()),
+            marks.tag,
+            i32::from(marks.one_way),
             candidate.permissions,
         );
         for (points, mask) in candidate.variants {
             reader.portal_edits.add_variant(handle, points, mask);
         }
         reader.portal_edits.destroy_handle(handle);
+    }
+    if marks.unmoved {
+        return Ok(changed);
     }
     for pair in saved {
         if routing.remove_portal_pair(lot, pair) {
@@ -422,10 +459,14 @@ fn apply(
     Ok(changed)
 }
 
-fn matches_pair(left: &PortalCost, right: &PortalCost) -> bool {
-    let close = |a: End, b: End| {
-        a.level == b.level && (a.x - b.x).abs() < 0.005 && (a.z - b.z).abs() < 0.005
-    };
+pub(super) fn matches_pair(left: &PortalCost, right: &PortalCost) -> bool {
+    let levels = |p: &PortalCost| [p.start.level, p.end.level];
+    levels(left) == levels(right) && same_place(left, right)
+}
+
+/// Matches on any level.
+fn same_place(left: &PortalCost, right: &PortalCost) -> bool {
+    let close = |a: End, b: End| (a.x - b.x).abs() < 0.005 && (a.z - b.z).abs() < 0.005;
     left.owner == right.owner && close(left.start, right.start) && close(left.end, right.end)
 }
 
@@ -472,6 +513,9 @@ mod tests {
         b.cost = 19.;
         b.start.x += 0.004;
         assert!(matches_pair(&a, &b));
+        b.start.level = 1;
+        assert!(!matches_pair(&a, &b) && same_place(&a, &b));
+        b.start.level = 0;
         std::mem::swap(&mut b.start, &mut b.end);
         assert!(!matches_pair(&a, &b));
     }

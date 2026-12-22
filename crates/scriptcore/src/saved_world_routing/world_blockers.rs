@@ -438,6 +438,18 @@ mod tests {
             Some(())
         }
 
+        /// The saved shape belongs to another object.
+        pub(crate) fn give_shape_to(&mut self, lot: u64, index: u32, owner: u64) -> Option<()> {
+            let spaces = self.shape_spaces.get_mut(&lot)?;
+            let shape = spaces.geometry.shape_mut(index)?;
+            let before = std::mem::replace(&mut shape.owner, owner);
+            let owned = spaces.owned.remove(&before)?;
+            spaces.owned.insert(owner, owned);
+            let source = self.world_shapes.remove(&before)?;
+            self.world_shapes.insert(owner, source);
+            Some(())
+        }
+
         /// Another lot of the same kind with an owner of its own.
         pub(crate) fn add_fixture_lot(&mut self, ids: (u32, u32), origin: [f32; 2]) -> Result<()> {
             use crate::route_search::planner::world_blockers::tests::placement_data_at;
