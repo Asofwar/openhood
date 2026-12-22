@@ -9,7 +9,7 @@ use oh_formats::lot::{self, floors::DeckFoundationLayer};
 use crate::route_plan::Unsupported;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// The mounted catalog is immutable. Resolve its first default pool by
 /// full instance, then retain the low 32 bits stored in the sector records.

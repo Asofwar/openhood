@@ -1,7 +1,9 @@
 //! Re-encode live placement fields, carrying forward unmodified component
 //! data. Moving a placement between managers also moves its local key references.
 use super::{Id, Keys, Ordinals, Reader, SourceRow, Writer, SCRIPT};
-use crate::saved_native_reader::{footprints::ObjectFootprint, map_tag, INITIAL_MODEL_BOUNDS};
+use crate::saved_native_reader::{
+    footprints::ObjectFootprint, map_tag, INITIAL_MODEL_BOUNDS, RUNNING_LOCATION,
+};
 use anyhow::{ensure, Context, Result};
 use oh_dbpf::Tgi;
 use oh_formats::{
@@ -97,7 +99,7 @@ fn transform(obj: &NativeObjectState) -> Result<Vec<u8>> {
 
 fn location(reader: &Reader, obj: &NativeObjectState, version: u16, old: &[u8]) -> Result<Vec<u8>> {
     let location = obj.location.context("missing location")?;
-    let mut data = location.flags.to_le_bytes().to_vec();
+    let mut data = (location.flags & !RUNNING_LOCATION).to_le_bytes().to_vec();
     data.extend(location.x.to_le_bytes());
     data.extend(location.z.to_le_bytes());
     data.extend(location.level.to_le_bytes());
@@ -712,6 +714,57 @@ mod tests {
                 .unwrap();
             let end = model.len() - trailing;
             assert_eq!(model[end - 29..end], expected, "object {guid} {version}");
+        }
+        Ok(())
+    }
+
+    /// Four bits describe the running world and are not part of the record.
+    #[test]
+    fn a_written_location_leaves_out_the_running_state() -> anyhow::Result<()> {
+        use oh_world::native_objects::{
+            NativeLocation, NativeObjectState, NativeObjects, NativeSpatialComponents,
+        };
+        let _guard = reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mounted = reader::SavedNativeReader::mount(
+            NativeObjects::from_saved([])?,
+            [],
+            vec![],
+            1,
+            vec![],
+            Default::default(),
+            None,
+        )?;
+        let readers = reader::READERS.lock().unwrap();
+        let reader = readers.active.as_ref().unwrap();
+        for (flags, stored) in [(0x19, 0), (0x409, 0), (0x34a7, 0x30a6), (0x86, 0x86)] {
+            let object = NativeObjectState {
+                guid: 1,
+                group: 1,
+                group_origin: [0.; 3],
+                group_heading: 0.,
+                destination_frame: None,
+                spatial: NativeSpatialComponents::default(),
+                lighting_dimmer: None,
+                sacs: false,
+                audio: false,
+                catalog: None,
+                preset: None,
+                visual: None,
+                slot_resource: None,
+                managed_record: None,
+                transform: None,
+                location: Some(NativeLocation {
+                    flags,
+                    x: 18.5,
+                    z: 10.5,
+                    level: 1,
+                }),
+            };
+            let data = super::location(reader, &object, 3, &[])?;
+            assert_eq!(data[..4], u32::to_le_bytes(stored), "{flags:x}");
+            assert_eq!(data[12..16], 1_i32.to_le_bytes());
         }
         Ok(())
     }

@@ -1,6 +1,6 @@
 //! Script-controlled presentation belongs to one reader. Gathering the
 //! snapshot never calls back into a managed assembly or the scene worker.
-use super::{lot_state, Reader, READERS};
+use super::{lot_roster, lot_state, Reader, READERS};
 use crate::weather::{self, index};
 use anyhow::{anyhow, Result};
 use oh_world::lot_weather::{AreaFog, Environment, HouseLights, Room, Snapshot};
@@ -24,6 +24,7 @@ pub(super) struct State {
     profiles: lighting::Profiles,
     strobe_default: f32,
     catalog_snow: HashMap<oh_dbpf::Tgi, bool>,
+    snow_shelters: ground::objects::Shelters,
 }
 
 impl State {
@@ -338,8 +339,13 @@ pub(crate) fn snapshot(id: u64) -> Result<Snapshot> {
         }
         _ => Vec::new(),
     };
-    let cover = ground::cover(reader, package.as_ref(), id, snow)?;
-    let models = ground::models(reader, id, snow);
+    let owners = if snow > 0. || !reader.presentation.highlights.is_empty() {
+        lot_roster::contents(reader, id)
+    } else {
+        Vec::new()
+    };
+    let cover = ground::cover(reader, package.as_ref(), id, snow, &owners)?;
+    let models = ground::models(reader, &owners, snow);
     let state = &reader.presentation;
     let empty = Lot::default();
     let lot = reader.lot_state.get(&id).map_or(&empty, |s| &s.weather);

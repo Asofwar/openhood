@@ -3,7 +3,7 @@ use std::{
     path::Path,
 };
 
-use oh_dbpf::Tgi;
+use oh_dbpf::{DbpfError, Tgi};
 use oh_formats::{character_materials as material, types};
 use oh_vfs::{GameInstall, Vfs};
 
@@ -16,12 +16,24 @@ fn check_installed_texture_references() -> anyhow::Result<()> {
     for kind in [types::TXTC, types::TONE] {
         let mut parsed = 0;
         let mut references = 0;
+        let mut suppressed = 0;
         let mut missing = BTreeMap::new();
         let mut operations = BTreeMap::new();
         let mut errors = BTreeMap::new();
         let mut versions = BTreeMap::new();
         for resource in vfs.iter_type(kind) {
-            let bytes = vfs.read(&resource)?;
+            let bytes = match vfs.read(&resource) {
+                Err(error)
+                    if matches!(
+                        error.downcast_ref::<DbpfError>(),
+                        Some(DbpfError::NoResourceStream(_))
+                    ) =>
+                {
+                    suppressed += 1;
+                    continue;
+                }
+                result => result?,
+            };
             let mut keys = Vec::new();
             let result = if kind == types::TXTC {
                 material::parse_recipe(&bytes).map(|recipe| {
@@ -60,7 +72,7 @@ fn check_installed_texture_references() -> anyhow::Result<()> {
                 *missing.entry(key.type_id).or_insert(0) += 1;
             }
         }
-        println!("{kind:08X} parsed {parsed}/{} versions {versions:?} refs {references} missing {missing:08X?} errors {errors:?} diagnostic-only operations {operations:08X?}", vfs.iter_type(kind).count());
+        println!("{kind:08X} parsed {parsed}/{} without a stream {suppressed} versions {versions:?} refs {references} missing {missing:08X?} errors {errors:?} diagnostic-only operations {operations:08X?}", vfs.iter_type(kind).count());
         assert!(parsed > 0);
     }
     Ok(())

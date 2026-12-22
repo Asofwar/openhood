@@ -13,7 +13,7 @@ fn the_highest_roof_uses_its_style_and_floor_but_a_dive_site_uses_sea_level() ->
         group: 0,
         instance: 0x77,
     };
-    let package = |dive: bool| -> Result<Package> {
+    let package = |dive: bool, product: u64| -> Result<Package> {
         let mut writer = oh_dbpf::PackageWriter::new();
         for entry in source.entries() {
             let mut data = source.read(entry)?.into_owned();
@@ -35,7 +35,11 @@ fn the_highest_roof_uses_its_style_and_floor_but_a_dive_site_uses_sea_level() ->
         keys.extend(5_u16.to_le_bytes());
         writer.add(key(types::LOT_KEYS), &keys, false)?;
         let style = words(&[2, 24, 0, 1, 0, 0, 0.5_f32.to_bits(), 0]);
-        writer.add(key(types::ROOF_STYLE), &style, false)?;
+        let style_key = Tgi {
+            instance: product,
+            ..key(types::ROOF_STYLE)
+        };
+        writer.add(style_key, &style, false)?;
         let mut roof = words(&[5, 0, 0.5_f32.to_bits(), 0, 0]);
         roof.push(1);
         roof.extend(2_u32.to_le_bytes());
@@ -55,10 +59,13 @@ fn the_highest_roof_uses_its_style_and_floor_but_a_dive_site_uses_sea_level() ->
         writer.add(key(types::LOT_ROOF), &roof, false)?;
         Ok(Package::from_bytes(writer.finish()?)?)
     };
-    let [min, max] = bounds(&package(false)?, 0x77, Some(7.))?;
+    let [min, max] = bounds(&package(false, 0x77)?, 0x77, Some(7.))?;
     assert_eq!(min, [0., 4., 0.]);
     assert!((max[1] - 8.58).abs() < 1e-5);
-    let dive = package(true)?;
+    // Without its product the roof is a gable, which this one is anyway.
+    let missing = bounds(&package(false, 0xA4A4_0594_A5F2_C200)?, 0x77, Some(7.))?;
+    assert_eq!(missing, [min, max]);
+    let dive = package(true, 0x77)?;
     assert_eq!(
         bounds(&dive, 0x77, Some(7.))?,
         [[0., 7., 0.], [2., 7.75, 2.]]

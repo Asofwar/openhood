@@ -27,18 +27,31 @@ fn covered(
     cache: &mut Cache,
 ) -> Result<bool, Unsupported> {
     let level = i32::from(lot.nearest_level(point, false)? as i8);
+    let tile = [point.x, point.z].map(|v| i32::from(v.floor() as i32 as i8));
+    let sector = sector_mask([point.x, point.z].map(|v| v - v.floor()));
+    sector_covered(lot, tile, level, sector, package, cache)
+}
+
+/// Whether a roof or a higher floor lies over one sector of a tile. The roof
+/// of the sector's own storey counts without its eaves.
+fn sector_covered(
+    lot: &LotView,
+    tile: [i32; 2],
+    level: i32,
+    sector: u8,
+    package: &Arc<Package>,
+    cache: &mut Cache,
+) -> Result<bool, Unsupported> {
     if level < -1 {
         return Ok(true);
     }
     let [width, depth, layers] = lot.grid_dimensions()?;
-    let tile = [point.x, point.z].map(|v| i32::from(v.floor() as i32 as i8));
     let Some(layer) = lot
         .layer(level)
         .filter(|_| (0..width as i32).contains(&tile[0]) && (0..depth as i32).contains(&tile[1]))
     else {
         return Ok(level < 0);
     };
-    let sector = sector_mask([point.x, point.z].map(|v| v - v.floor()));
     let top = level
         .checked_add(i32::try_from(layers - layer - 1).map_err(|_| Unsupported)?)
         .ok_or(Unsupported)?;
@@ -49,14 +62,26 @@ fn covered(
     for floor in level..=top {
         let above = floor > level;
         if (above && lot.floor_in_sectors(tile, floor, sector)?)
-            || roofs
-                .covers(package, centre, floor, above)
-                .map_err(|_| Unsupported)?
+            || roofs.covers(package, centre, floor, above)
         {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+/// Whether nothing lies over sector `sector` (bit `1 << sector`) of a tile.
+pub(super) fn open_sky(
+    reader: &super::Reader,
+    lot: &LotView,
+    tile: [i32; 2],
+    level: i32,
+    sector: usize,
+) -> Result<bool, Unsupported> {
+    let package = crate::save_resource_scope::active_package().map_err(|_| Unsupported)?;
+    let package = package.as_ref().ok_or(Unsupported)?;
+    let mut cache = reader.shelter.borrow_mut();
+    sector_covered(lot, tile, level, 1 << sector, package, &mut cache).map(|covered| !covered)
 }
 
 fn inside_circle(point: LotPoint, centre: LotPoint) -> bool {

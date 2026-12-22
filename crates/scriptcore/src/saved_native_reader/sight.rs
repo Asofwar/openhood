@@ -278,7 +278,7 @@ pub(super) mod bridge {
             .map_err(|_| BoundsFailure::Vfs)
             .and_then(|vfs| {
                 resolve_bounds(
-                    vfs.get(&key),
+                    vfs.find(&key),
                     &vfs.instance_matches(key.type_id, key.instance),
                     |entry| entry.tgi(),
                     |entry| vfs.read(&entry),
@@ -837,6 +837,73 @@ pub(in crate::saved_native_reader) mod bridge_tests {
             centre: [0., 0.4, 0.],
             half: [0.3, 0.4, 0.6],
         })
+    }
+
+    #[test]
+    fn sight_bodies_follow_each_change_of_an_object() {
+        use super::super::{
+            destroy_saved, motion, route_candidates::assert_sight_follows as follows,
+            route_candidates::open_sight, set_object_hidden, set_object_position, visible_for_los,
+        };
+        use oh_world::native_objects::appearance::Appearance;
+        let edit = |change: &dyn Fn(&mut super::super::Reader)| {
+            change(READERS.lock().unwrap().active.as_mut().unwrap());
+        };
+        const CHAIR: u64 = 20;
+        const SHAPELESS: u64 = 21;
+        let mut objects = vec![
+            object(SOURCE, [30., 1., 30.], true),
+            object(TARGET, [40., 1., 30.], true),
+            object(OTHER, [35., 1., 33.], false),
+            object(CHAIR, [36., 1., 33.], false),
+            object(SHAPELESS, [38., 1., 34.], true),
+        ];
+        for chair in &mut objects[2..4] {
+            chair.visual = Some(oh_dbpf::Tgi {
+                type_id: oh_formats::types::VPXY,
+                group: 0,
+                instance: 0,
+            });
+        }
+        let human = |guid| (guid, SavedSpatialShape::Human);
+        mounted(objects, &[human(SOURCE), human(TARGET)], |_| {
+            edit(&|reader| {
+                reader.pending_adds_started = true;
+                let shown = Appearance::from_catalog(true, true);
+                reader.world.restore_appearance(CHAIR, shown);
+            });
+            open_sight();
+            follows("untouched", true, &[]);
+            set_object_position(OTHER, [35.5, 1., 33.]);
+            follows("moved", true, &[OTHER]);
+            set_object_position(OTHER, [55., 1., 63.]);
+            follows("moved to another node", true, &[OTHER]);
+            motion::set_object_rotation(TARGET, 0.5);
+            follows("turned", true, &[TARGET]);
+            set_object_position(SHAPELESS, [38., 1., 35.]);
+            follows("moved without a known shape", true, &[SHAPELESS]);
+            set_object_hidden(CHAIR, 1);
+            follows("hidden", true, &[CHAIR]);
+            set_object_hidden(CHAIR, 0);
+            follows("shown", true, &[CHAIR]);
+            visible_for_los(CHAIR, Some(false));
+            follows("taken out of sight tests", true, &[CHAIR]);
+            visible_for_los(CHAIR, Some(true));
+            follows("put back into sight tests", true, &[CHAIR]);
+            edit(&|reader| {
+                reader
+                    .spatial_shapes
+                    .insert(SHAPELESS, SavedSpatialShape::Human);
+                reader.touch(SHAPELESS);
+            });
+            follows("given a shape", true, &[SHAPELESS]);
+            edit(&|reader| reader.touch_none());
+            follows("a change of no body", true, &[]);
+            edit(&|reader| reader.query_revision += 1);
+            follows("a change without a name", false, &[]);
+            destroy_saved(OTHER).unwrap();
+            follows("destroyed", true, &[OTHER]);
+        });
     }
 
     #[test]

@@ -166,7 +166,7 @@ fn prepare_lot_textures(
             let Some(&key) = keys.get(next.fetch_add(1, Ordering::Relaxed)) else {
                 break;
             };
-            let texture = prepare(key);
+            let texture = oh_assets::background::share(false, || prepare(key));
             done.lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .insert(key, texture);
@@ -174,10 +174,7 @@ fn prepare_lot_textures(
     };
     std::thread::scope(|scope| {
         for _ in 1..threads.min(keys.len()) {
-            scope.spawn(|| {
-                oh_assets::background::yield_to_foreground();
-                work();
-            });
+            scope.spawn(work);
         }
         work();
     });

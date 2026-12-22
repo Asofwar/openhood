@@ -69,6 +69,35 @@ impl SearchCache {
         }
     }
 
+    /// Replaces what a lot has before any shape edit, such as after its walls
+    /// or floors changed. The edits are laid over the new tables at the next
+    /// search, and a running one keeps the old ones. Registered shapes have to
+    /// keep their IDs, because the edits name them. The passages, the room
+    /// grids and the rebuilt passages in the portal edits stay those of the
+    /// old walls. Returns whether the lot was read; otherwise the caller has
+    /// to read it first.
+    #[cfg(all(test, native_stubs))]
+    pub(crate) fn replace_lot_geometry(
+        &mut self,
+        id: u64,
+        geometry: super::geometry::LotGeometry,
+    ) -> bool {
+        let Some(Some(data)) = self.0.get_mut() else {
+            return false;
+        };
+        let Some(at) = data.portals.iter().position(|&(lot, _)| lot == id) else {
+            return false;
+        };
+        Arc::make_mut(&mut data.portals)[at].1.geometry = Some(geometry);
+        let edited = data.edited.get_mut();
+        let edited = edited.unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(edited) = edited {
+            edited.revisions = None;
+            edited.edits.forget(id);
+        }
+        true
+    }
+
     /// The lot tables with the routing's shape edits applied. The edits
     /// only change with [`SavedWorldRouting::shape_revisions`], so searches
     /// share one copy until a revision or this cache changes. Where an owner
@@ -84,7 +113,7 @@ impl SearchCache {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let current = match edited.take() {
-            Some(current) if current.revisions == revisions => {
+            Some(current) if current.revisions == Some(revisions) => {
                 crate::native_profile::tally("cache.edited.hit");
                 current
             }
@@ -94,7 +123,7 @@ impl SearchCache {
                 let last = last.as_ref().map(|last| (&*last.portals, &last.edits));
                 let edits = super::geometry::apply_updates(&mut portals, last, routing);
                 EditedPortals {
-                    revisions,
+                    revisions: Some(revisions),
                     portals,
                     edits,
                     overlaid: None,
@@ -179,6 +208,15 @@ impl SearchCache {
         Some(level == 0 && view.submerged || level == 1 && view.special)
     }
 
+    /// The level of the lot nearest to a world position, without the floor
+    /// test. The outer `None` means that the lot's view is not read yet.
+    #[cfg(native_stubs)]
+    pub(crate) fn nearest_level(&self, lot: u64, position: [f32; 3]) -> Option<Option<i32>> {
+        let data = self.0.get()?.as_ref()?;
+        let view = data.lots.iter().find(|view| view.id == lot)?;
+        Some(view.nearest_level(view.local(position), false).ok())
+    }
+
     /// Read the lot views of the routing lots once, as the lot queries of a
     /// mounted reader do. The package is requested only while none are read,
     /// and a world without routing lots needs none.
@@ -196,6 +234,15 @@ impl SearchCache {
             let ids = routing.lots.iter().map(|lot| lot.id());
             self.0
                 .get_or_init(|| SavedLots::read_mounted(&package, ids, routing));
+        }
+    }
+
+    /// Puts the ground of every lot under the sea.
+    #[cfg(all(test, native_stubs))]
+    pub(crate) fn submerge(&mut self) {
+        let lots = self.0.get_mut().and_then(Option::as_mut).expect("lots");
+        for view in Arc::get_mut(&mut lots.lots).expect("lots in use") {
+            view.submerged = true;
         }
     }
 
@@ -259,7 +306,8 @@ type PortalTables = Arc<[(u64, LotPortals)]>;
 
 #[cfg(native_stubs)]
 struct EditedPortals {
-    revisions: [u64; 4],
+    /// `None` once a lot below the edits changed.
+    revisions: Option<[u64; 4]>,
     portals: PortalTables,
     /// The edits that made them, to keep the lots that a change leaves alone.
     edits: super::geometry::AppliedEdits,
@@ -586,6 +634,19 @@ impl<'a> SavedSearchWorld<'a> {
         self.lots.iter().find(|lot| lot.id == id)
     }
 
+    /// The level by which TS3W compares a body with an area of `lot`: that of
+    /// the highest floor below the point. The body can stand beside the lot,
+    /// where the floors follow the world terrain.
+    #[cfg(native_stubs)]
+    pub(crate) fn body_level(&self, lot: &LotView, at: [f32; 3]) -> Result<i32, Unsupported> {
+        let point = lot.local(at);
+        if lot.contains(point) {
+            return lot.floor_level(point);
+        }
+        let terrain = self.ground_sample([at[0], at[2]], 0, false, false, false)?;
+        lot.floor_level_over_terrain(point, terrain)
+    }
+
     /// First lot in hierarchy order whose closed bounds contain the point.
     pub(crate) fn lot_containing(&self, x: f32, z: f32) -> Result<Option<&LotView>, Unsupported> {
         Ok(self
@@ -599,6 +660,20 @@ impl<'a> SavedSearchWorld<'a> {
             Some(lot) => lot.point_level(position),
             None => Ok(0),
         }
+    }
+
+    /// Level of a point on a smoothed path: the floor below in a pool, else
+    /// the nearest level with a floor, or 0 outside all lots.
+    pub(super) fn level_of_curve(&self, position: [f32; 3]) -> Result<i32, Unsupported> {
+        let Some(lot) = self.lot_containing(position[0], position[2])? else {
+            return Ok(0);
+        };
+        let point = lot.local(position);
+        let level = lot.floor_level(point)?;
+        if lot.in_pool(point, level)? {
+            return Ok(level);
+        }
+        lot.nearest_level(point, true)
     }
 
     /// Use the object's Location level at `+0x18`, treating `INT_MAX` as 0.
@@ -1047,6 +1122,89 @@ pub(super) mod tests {
         assert_eq!(other, fresh(&routing));
         routing.set_footprint_registration(102, true);
         assert_eq!(cache.edited_portals(&routing).unwrap(), first);
+    }
+
+    /// The rebuilt walls of a lot reach the next search under the shape edits
+    /// that were there before, without a new edit.
+    #[cfg(native_stubs)]
+    #[test]
+    fn new_base_tables_of_a_lot_keep_the_shape_edits() {
+        use crate::route_search::geometry::tests::{changes::object_lot, Fixture};
+        let tables = |geometry| {
+            let mut lot = Fixture::default().lot();
+            lot.geometry = Some(geometry);
+            lot
+        };
+        let mut cache = SearchCache(OnceLock::from(Some(SavedLots {
+            portals: vec![(0x77, tables(object_lot())), (0x78, tables(object_lot()))].into(),
+            ..SavedLots::empty()
+        })));
+        let mut routing = crate::saved_world_routing::routing_fixture(1, false);
+        routing.set_footprint_registration(102, false);
+        let before = cache.edited_portals(&routing).unwrap();
+        // Another object of the lot is gone from the new tables.
+        let mut rebuilt = object_lot();
+        rebuilt.update(
+            &[101].into(),
+            &Default::default(),
+            &Default::default(),
+            &Default::default(),
+        );
+        assert_ne!(rebuilt, object_lot());
+        let mut wanted: PortalTables = vec![
+            (0x77, tables(rebuilt.clone())),
+            (0x78, tables(object_lot())),
+        ]
+        .into();
+        super::super::geometry::apply_updates(&mut wanted, None, &routing);
+        assert!(cache.replace_lot_geometry(0x77, rebuilt.clone()));
+        let after = cache.edited_portals(&routing).unwrap();
+        assert_ne!(after, before);
+        assert_eq!(after, wanted);
+        // The other lot keeps its edited floors.
+        let floor = |tables: &PortalTables| {
+            let geometry = tables[1].1.geometry.as_ref().unwrap();
+            std::ptr::from_ref(geometry.levels().next().unwrap())
+        };
+        assert_eq!(floor(&after), floor(&before));
+        assert!(!cache.replace_lot_geometry(0x79, rebuilt.clone()));
+        assert!(!SearchCache::default().replace_lot_geometry(0x77, rebuilt));
+    }
+
+    /// The lots that an edit leaves alone share their portals with the tables
+    /// before it, and the shapes of an edited lot are shared too.
+    #[cfg(native_stubs)]
+    #[test]
+    fn an_edit_copies_neither_portals_nor_registered_shapes() {
+        use crate::route_search::geometry::tests::{changes::object_lot, Fixture};
+        let mut lot = Fixture::default().lot();
+        lot.geometry = Some(object_lot());
+        let base: PortalTables = vec![(0x77, lot)].into();
+        let cache = SearchCache(OnceLock::from(Some(SavedLots {
+            portals: Arc::clone(&base),
+            ..SavedLots::empty()
+        })));
+        let mut routing = crate::saved_world_routing::routing_fixture(1, false);
+        routing.set_footprint_registration(102, false);
+        let edited = cache.edited_portals(&routing).unwrap();
+        assert_ne!(edited, base);
+        assert!(Arc::ptr_eq(
+            &edited[0].1.connectivity,
+            &base[0].1.connectivity
+        ));
+        let register = &edited[0].1.geometry.as_ref().unwrap().register;
+        let mut longer = oh_formats::lot_routing::Geometry::clone(register);
+        longer.append(register);
+        let first = |register: &oh_formats::lot_routing::Geometry| {
+            std::ptr::from_ref(register.object_shapes().next().unwrap())
+        };
+        assert_eq!(first(&longer), first(register));
+        // A changed shape is the copy's own.
+        let id = register.object_shapes().next().unwrap().index;
+        longer.shape_mut(id).unwrap().flags ^= 1;
+        assert_ne!(first(&longer), first(register));
+        let base = &base[0].1.geometry.as_ref().unwrap().register;
+        assert_eq!(register.shape(id), base.shape(id));
     }
 
     /// A visitor without a registered shape walks across a lot.

@@ -680,6 +680,10 @@ fn move_to(x: f32) {
 }
 
 fn move_to_height(x: f32, y: f32) {
+    move_object_to(17, x, y);
+}
+
+fn move_object_to(guid: u64, x: f32, y: f32) {
     let rows: [[f32; 4]; 4] = [
         [1., 0., 0., 0.],
         [0., 1., 0., 0.],
@@ -690,7 +694,7 @@ fn move_to_height(x: f32, y: f32) {
     for (at, value) in rows.into_iter().flatten().enumerate() {
         bytes[at * 4..at * 4 + 4].copy_from_slice(&value.to_le_bytes());
     }
-    motion::set_object_transform(17, bytes);
+    motion::set_object_transform(guid, bytes);
 }
 
 /// Pretends the owner's Location is on lot `lot`, where its shape cannot follow.
@@ -1274,6 +1278,83 @@ fn a_transform_takes_the_location_along_and_keeps_the_manager() -> anyhow::Resul
     motion::set_object_rotation(17, 1.);
     assert_eq!(place(60.25, 0.), (99, 0, home, vec![]));
     assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+/// The point on the shared border of two lots belongs to both frames. TS3W
+/// takes the lot that its list names first, and that order is not known: the
+/// object keeps its place, and the refusal names the check.
+#[test]
+fn a_transform_onto_the_shared_border_of_two_lots_keeps_the_place() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _resources = mount_stage_and_lots(&[(5, 30.), (99, 32.)])?;
+    let mounted = mount_shape_owner_with(0, None)?;
+    {
+        let mut readers = READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        reader.lot_ids.insert(99);
+        let routing = reader.routing.as_mut().unwrap();
+        routing.add_fixture_lot((99, 18), [32., 40.])?;
+    }
+    let refused = || mounted.unsupported_calls().map(Vec::from_iter);
+    for (x, lot, refusals) in [
+        (31., 5, 0),
+        (31.999, 5, 0),
+        (32., 5, 1),
+        (32.001, 99, 1),
+        (32., 99, 2),
+    ] {
+        move_to(x);
+        let placed = READERS.lock().unwrap().active.as_ref().unwrap().locations[&17].lot;
+        assert_eq!(placed, lot, "{x}");
+        let expected = [("OnObjectLotUpdate_Lot", refusals)];
+        let expected = if refusals == 0 { &[] } else { &expected[..] };
+        assert_eq!(refused()?, expected, "{x}");
+    }
+    Ok(())
+}
+
+/// A chair in the slot of a table follows it to another lot, floor or the
+/// street, whichever call moves the table.
+#[test]
+fn an_object_in_a_slot_copies_every_new_place_of_its_holder() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _resources = mount_stage_and_lots(&[(5, 30.), (99, 60.)])?;
+    let _mounted = mount_owner_on_a_stage_at(0.)?;
+    {
+        let mut readers = READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        reader.lot_ids.insert(99);
+        let routing = reader.routing.as_mut().unwrap();
+        routing.add_fixture_lot((99, 18), [60., 40.])?;
+    }
+    let places = || {
+        let readers = READERS.lock().unwrap();
+        let locations = &readers.active.as_ref().unwrap().locations;
+        let place = |guid| {
+            let placed: Option<&SavedPlacedLocation> = locations.get(&guid);
+            placed.map(|placed| (placed.lot, placed.level))
+        };
+        [place(STAGE), place(17)]
+    };
+    for (x, y, place) in [
+        (30.5, 0., (5, 0)),
+        (30.5, 3.1, (5, 1)),
+        (60.5, 0., (99, 0)),
+        (50., 0., (0, i32::MAX)),
+        (30.5, 0., (5, 0)),
+    ] {
+        move_object_to(STAGE, x, y);
+        assert_eq!(places(), [Some(place); 2], "transform {x} {y}");
+        set_object_position(STAGE, [40., 0., 40.5]);
+        assert_eq!(places(), [Some((0, i32::MAX)); 2], "position");
+        set_object_position(STAGE, [x, y, 40.5]);
+        assert_eq!(places(), [Some(place); 2], "position {x} {y}");
+    }
     Ok(())
 }
 
@@ -2850,5 +2931,246 @@ fn a_rebuilt_lot_registers_only_the_vehicles_that_stand_on_it() -> anyhow::Resul
     rebuild(99)?;
     assert_eq!(visited_lot(), Some(99));
     assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+/// The scripts put a contour around a Sim whenever it comes to rest.
+#[test]
+fn a_script_contour_follows_its_sim_through_the_routing_tables() -> anyhow::Result<()> {
+    use native_objects::DynamicFootprintKind::{Discourage, Private};
+
+    const SIM: u64 = 18;
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let spatial = NativeSpatialComponents {
+        sim: true,
+        footprint: true,
+        ..Default::default()
+    };
+    let mut sim = placed(SIM, [30.5, 0., 40.5], spatial, None);
+    sim.location = Some(native_objects::NativeLocation {
+        x: 0.5,
+        z: 0.5,
+        level: 0,
+        flags: 0,
+    });
+    let mounted = mount_shape_owner_with(0, [sim])?;
+    let package = crate::route_search::world_lot::tests::lot_package_at(
+        5,
+        [30., 0., 40.],
+        0.,
+        [0; 2],
+        &[0, 1, 2],
+    );
+    let _lot = crate::save_resource_scope::mount_saved_world(package.into(), None, None)?;
+    let kind = Discourage {
+        high_impassable: true,
+        placement: false,
+    };
+    let around = |x: f32| {
+        [[-0.2, -0.3], [-0.2, 0.3], [0.2, 0.3], [0.2, -0.3]].map(|[u, v]| [x + u, 0., 40.5 + v])
+    };
+    let add = |x| change_dynamic_footprint(SIM, kind, Some((around(x).to_vec(), false)));
+    let registered = || {
+        let readers = READERS.lock().unwrap();
+        let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+        let settled = routing
+            .settled()
+            .get(&SIM)
+            .filter(|_| !routing.owner_removed(SIM));
+        settled.and_then(|settled| Some(settled.shape()?.groups[0].contours.clone()))
+    };
+    let expect = |x: f32| {
+        // The lot starts at world X 30, Z 40.
+        let outline = registered().expect("a registered contour");
+        assert_outline(&outline, &around(x).map(|[x, _, z]| [x - 30., z - 40.]));
+    };
+    assert_eq!(registered(), None);
+    assert!(add(30.5));
+    expect(30.5);
+
+    set_object_position(SIM, [31., 0., 40.5]);
+    expect(31.);
+    let hide = |hidden: bool| {
+        let mut readers = READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        reader
+            .footprints
+            .entry(SIM)
+            .or_insert(footprints::ObjectFootprint::Saved(
+                crate::footprints::SavedFootprint {
+                    registered: true,
+                    angle: None,
+                    resources: [None; 2],
+                    states: Default::default(),
+                },
+            ));
+        footprints::set_registered(reader, SIM, !hidden);
+    };
+    hide(true);
+    assert_eq!(registered(), None);
+    hide(false);
+    expect(31.);
+
+    assert!(change_dynamic_footprint(SIM, kind, None));
+    assert_eq!(registered(), None);
+    hide(true);
+    hide(false);
+    assert_eq!(registered(), None, "nothing to show");
+    assert!(add(31.));
+    expect(31.);
+    assert!(mounted.unsupported_calls()?.is_empty());
+
+    // The strip that keeps a horse from turning follows it as well, but a
+    // hidden footprint leaves it where it is.
+    let strip = || {
+        let readers = READERS.lock().unwrap();
+        let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+        let key = crate::saved_world_routing::private_key(SIM);
+        let settled = routing.settled().get(&key);
+        let settled = settled.filter(|_| !routing.owner_removed(key));
+        settled.and_then(|settled| Some(settled.shape()?.groups[0].contours[0][0][0]))
+    };
+    let near = |x: f32| strip().is_some_and(|found| (found - x).abs() < 1e-4);
+    assert_eq!(strip(), None);
+    let add_strip = || {
+        let strip = Some((around(31.).to_vec(), false));
+        change_dynamic_footprint(SIM, Private, strip)
+    };
+    assert!(add_strip());
+    assert!(near(0.8));
+    set_object_position(SIM, [30.5, 0., 40.5]);
+    assert!(near(0.3));
+    hide(true);
+    assert!(near(0.3));
+    set_object_position(SIM, [31., 0., 40.5]);
+    assert!(near(0.3));
+    hide(false);
+    assert!(near(0.8));
+    assert!(change_dynamic_footprint(SIM, Private, None));
+    assert_eq!(strip(), None);
+    expect(31.);
+    assert!(add_strip());
+
+    assert!(begin_initialization(mounted.handle()));
+    assert!(begin_pending_adds(mounted.handle()));
+    assert_eq!(destroy_saved(SIM)?, Some(true));
+    assert_eq!((registered(), strip()), (None, None));
+    {
+        let readers = READERS.lock().unwrap();
+        let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+        assert!(!routing.has_scripted_contour(SIM));
+    }
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+/// A child in arms or a rider has no footprint, one on a chair has. The
+/// private contour does not care, and costs a boat more than a horse.
+#[test]
+fn a_contour_is_registered_unless_a_sim_or_a_vehicle_carries_its_owner() -> anyhow::Result<()> {
+    use native_objects::{
+        DynamicFootprintKind::{Discourage, Private},
+        NativeLocation, NativeParent, NativeTransform,
+    };
+
+    const SIM: u64 = 18;
+    const HOLDER: u64 = 19;
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let package = crate::route_search::world_lot::tests::lot_package_at(
+        5,
+        [30., 0., 40.],
+        0.,
+        [0; 2],
+        &[0, 1, 2],
+    );
+    let _lot = crate::save_resource_scope::mount_saved_world(package.into(), None, None)?;
+    let discourage = Discourage {
+        high_impassable: false,
+        placement: false,
+    };
+    let around =
+        [[-0.2, -0.3], [-0.2, 0.3], [0.2, 0.3], [0.2, -0.3]].map(|[u, v]| [30.5 + u, 0., 40.5 + v]);
+    let chair = NativeSpatialComponents {
+        slots: true,
+        ..Default::default()
+    };
+    let person = NativeSpatialComponents {
+        sim: true,
+        footprint: true,
+        ..chair
+    };
+    let vehicle = NativeSpatialComponents {
+        steering: true,
+        ..chair
+    };
+    for (holder, species, footprint, cost) in [
+        (chair, 0, true, 35.),
+        (person, 0, false, 35.),
+        (vehicle, 0xe00, false, 200.),
+    ] {
+        let at = |guid, spatial| {
+            let mut object = placed(guid, [30.5, 0., 40.5], spatial, None);
+            object.location = Some(NativeLocation {
+                x: 0.5,
+                z: 0.5,
+                level: 0,
+                flags: 0,
+            });
+            object
+        };
+        let mounted = mount_shape_owner_with(0, [at(HOLDER, holder), at(SIM, person)])?;
+        let seated = NativeTransform {
+            position: [0.; 3],
+            rotation: [0., 0., 0., 1.],
+            parent: Some(NativeParent {
+                guid: HOLDER,
+                slot_hash: 1,
+                flags: [0, 0],
+            }),
+        };
+        let frame = [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.]];
+        let attached = {
+            let mut readers = READERS.lock().unwrap();
+            let world = &mut readers.active.as_mut().unwrap().world;
+            world.attach_with_offset(SIM, seated, frame, false)
+        };
+        assert_eq!(attached, Some(native_objects::SlotAttachment::Attached));
+        let flags = SteeringFlags::Known(species);
+        STEERING_FLAGS.lock().unwrap().insert(SIM, flags);
+        for kind in [discourage, Private] {
+            let contour = Some((around.to_vec(), false));
+            assert!(change_dynamic_footprint(SIM, kind, contour));
+        }
+        let (registered, private) = {
+            let readers = READERS.lock().unwrap();
+            let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+            let key = crate::saved_world_routing::private_key(SIM);
+            let record = routing.settled().get(&key).and_then(|settled| {
+                let record = settled.geometry.record(1)?;
+                Some(record.data)
+            });
+            let shape = routing.settled().get(&SIM);
+            let shape = shape.filter(|_| !routing.owner_removed(SIM));
+            let second =
+                shape.map(|settled| !settled.shape().unwrap().groups[1].contours.is_empty());
+            (second, record)
+        };
+        STEERING_FLAGS.lock().unwrap().remove(&SIM);
+        assert_eq!(registered, footprint.then_some(true));
+        let Some(oh_formats::lot_routing::GeometryData::Shape {
+            cost: found,
+            subject,
+            ..
+        }) = private
+        else {
+            anyhow::bail!("no private contour");
+        };
+        assert_eq!((found, subject), (cost, SIM));
+        assert!(mounted.unsupported_calls()?.is_empty());
+    }
     Ok(())
 }

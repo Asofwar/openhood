@@ -1,13 +1,19 @@
 //! Created objects share the lot's catalog decoder, model leases and instance batches.
-use super::{placement_instance, BTreeMap, BTreeSet, Instance, LotObjects, Placement, Tgi, Vec3};
+use super::{
+    placement_instance, BTreeMap, BTreeSet, Instance, LotObjects, Placement, Stand, Tgi, Vec3,
+};
 use anyhow::{ensure, Context, Result};
-use glam::{Mat3, Quat};
+use glam::{Mat3, Quat, Vec3Swizzles};
 
 #[derive(Clone, Copy, Debug)]
 pub(in crate::lot_data) struct CreatedPlacement {
     pub guid: u64,
     pub handle: u32,
     pub key: Tgi,
+    /// The catalog product, which tells how the object touches its walls.
+    pub catalog: Option<Tgi>,
+    /// The object whose slot it stands in, which takes it out of sight too.
+    pub parent: Option<u64>,
     pub position: Vec3,
     /// The uniform scale of a created model; a moved saved model keeps its own.
     pub scale: f32,
@@ -28,9 +34,19 @@ impl Placement {
         (self.position, self.yaw, self.tilt, self.level, self.in_room)
     }
 
-    fn set_pose(&mut self, pose: Pose) {
+    fn stand(&self) -> Stand {
+        Stand {
+            level: self.level,
+            origin: self.position.xz(),
+            yaw: self.yaw,
+            scale: self.scale,
+        }
+    }
+
+    /// Whether the pose is a new one.
+    fn set_pose(&mut self, pose: Pose) -> bool {
         if self.pose() == pose {
-            return;
+            return false;
         }
         let (point, yaw, tilt, level, in_room) = pose;
         self.position = point;
@@ -40,6 +56,7 @@ impl Placement {
         self.in_room = in_room;
         self.transform = placement_instance(point, self.scale, yaw, tilt);
         self.light_generation = None;
+        true
     }
 
     fn update_meteor(&mut self, pose: Option<(f32, Mat3)>) {
@@ -62,12 +79,13 @@ impl LotObjects {
         nodes: &[CreatedPlacement],
     ) -> Result<usize> {
         let authored = self.placements.len() - self.created_count;
+        self.live_parents.clear();
         if self.created_count == 0 && nodes.is_empty() && self.authored_poses.is_empty() {
             return Ok(authored);
         }
         // A picked-up saved model has a live transform but keeps its authored
-        // ID, scale, wall binding and material. Removing the preview restores
-        // the original pose unless the world published its committed move.
+        // ID, scale and material, and is bound to the walls at its new place.
+        // Removing the preview restores the original pose and walls unless the world published its committed move.
         let mut created = Vec::new();
         let mut previous = std::mem::take(&mut self.authored_poses);
         for node in nodes {
@@ -77,15 +95,20 @@ impl LotObjects {
                 .filter(|&&i| i < authored)
             {
                 let p = &mut self.placements[index];
+                self.live_parents.insert(p.id, node.parent);
                 let origin = previous.remove(&index).unwrap_or_else(|| p.pose());
                 self.authored_poses.insert(index, origin);
-                p.set_pose((node.position, node.yaw, node.tilt, node.level, node.in_room));
+                if p.set_pose((node.position, node.yaw, node.tilt, node.level, node.in_room)) {
+                    self.wall_objects.place(p.id, p.key, p.stand());
+                }
             } else {
                 created.push(*node);
             }
         }
         for (index, origin) in previous {
-            self.placements[index].set_pose(origin);
+            let p = &mut self.placements[index];
+            p.set_pose(origin);
+            self.wall_objects.unplace(p.id);
         }
         let nodes = &created[..];
         let base = self.placements[..authored]
@@ -93,6 +116,9 @@ impl LotObjects {
             .map(|p| p.id)
             .max()
             .unwrap_or(0);
+        self.live_parents.extend(
+            (nodes.iter()).filter_map(|node| Some((base.checked_add(node.handle)?, node.parent))),
+        );
         if nodes.len() == self.created_count
             && self.placements[authored..]
                 .iter()
@@ -127,15 +153,15 @@ impl LotObjects {
             base.checked_add(node.handle)
                 .context("created object ID overflow")?;
         }
-        let previous = self
+        let mut previous = self
             .placements
             .drain(authored..)
             .map(|p| (p.id, p))
             .collect::<BTreeMap<_, _>>();
         for node in nodes {
             let id = base + node.handle;
-            let lod = previous
-                .get(&id)
+            let before = previous.remove(&id);
+            let lod = (before.as_ref())
                 .filter(|p| p.key == node.key)
                 .and_then(|p| p.lod);
             let mut placement = Placement {
@@ -155,7 +181,15 @@ impl LotObjects {
                 diffuse: None,
             };
             placement.update_meteor(node.meteor);
+            let stands = |p: &Placement| (p.pose(), p.scale);
+            let moved = before.map(|p| stands(&p)) != Some(stands(&placement));
+            if let Some(product) = node.catalog.filter(|_| moved) {
+                self.wall_objects.place(id, product, placement.stand());
+            }
             self.placements.push(placement);
+        }
+        for id in previous.into_keys() {
+            self.wall_objects.unplace(id);
         }
         self.created_count = nodes.len();
         let retained = self
@@ -170,6 +204,7 @@ impl LotObjects {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{Behind, Contact, WallObjects};
     use super::*;
 
     #[test]
@@ -183,6 +218,8 @@ mod tests {
             guid: 9,
             handle: 4,
             key: lot.objects[0].model.0,
+            catalog: None,
+            parent: None,
             position: Vec3::new(12., 2., 14.),
             scale: 1.,
             yaw: 0.6,
@@ -224,6 +261,8 @@ mod tests {
             guid: 77,
             handle: 130,
             key: original.key,
+            catalog: None,
+            parent: None,
             position: original.position + Vec3::X,
             scale: 1.,
             yaw: original.yaw + 0.5,
@@ -242,6 +281,228 @@ mod tests {
         Ok(())
     }
 
+    /// Two walls a cell apart, with a window of the first object's product on the first.
+    fn window_between_walls() -> Result<(LotObjects, Placement)> {
+        let mut lot = crate::lot_data::demo::courtyard();
+        lot.objects.truncate(1);
+        let level = lot.objects[0].level;
+        let mut wall = lot.walls[0].clone();
+        wall.level = level;
+        wall.room = None;
+        lot.walls = [(4, 4), (5, 6)]
+            .map(|(id, z)| oh_world::lot::WallSpec {
+                id,
+                from: [2, z],
+                to: [3, z],
+                ..wall.clone()
+            })
+            .to_vec();
+        lot.objects[0].position = [2.5, 0., 3.5];
+        lot.objects[0].yaw = 0.;
+        lot.objects[0].scale = 1.;
+        let mut objects = LotObjects::new(&lot, 50.)?;
+        let window = objects.placements[0].clone();
+        let mut walls = WallObjects::new(&lot, &[]);
+        let contact = Contact {
+            lines: vec![[[-0.5, 0.5], [0.5, 0.5]]],
+            opening: true,
+        };
+        walls.learn(window.key, || Some(contact));
+        let behind = Behind {
+            walls: vec![4],
+            opening: true,
+            ..Behind::default()
+        };
+        walls.insert_saved(window.id, behind);
+        objects.set_wall_objects(walls);
+        objects.bind_native_ids(&BTreeMap::from([(window.id, 77)]), &BTreeSet::new());
+        Ok((objects, window))
+    }
+
+    fn placed(window: &Placement, guid: u64, z: f32) -> CreatedPlacement {
+        CreatedPlacement {
+            guid,
+            handle: 9,
+            key: window.key,
+            catalog: Some(window.key),
+            parent: None,
+            position: Vec3::new(2.5, 0., z),
+            scale: 1.,
+            yaw: 0.,
+            tilt: None,
+            level: window.level,
+            in_room: window.in_room,
+            allow_hiding: false,
+            meteor: None,
+        }
+    }
+
+    /// Which of the walls 4 and 5 take the placement down with them.
+    fn hidden_by(objects: &mut LotObjects, index: usize) -> [bool; 2] {
+        let level = objects.placements[index].level;
+        [4, 5].map(|wall| {
+            objects.set_lowered_walls(Some(super::super::LoweredWalls {
+                level,
+                walls: BTreeMap::from([(wall, [false; 2])]),
+                all: true,
+            }));
+            let id = objects.placements[index].id;
+            objects.hidden_with_walls().contains(&id)
+        })
+    }
+
+    #[test]
+    fn a_moved_saved_window_hides_with_the_wall_it_stands_on_now() -> Result<()> {
+        let (mut objects, window) = window_between_walls()?;
+        assert_eq!(hidden_by(&mut objects, 0), [true, false]);
+        objects.set_created_models(&[placed(&window, 77, 5.5)])?;
+        assert_eq!(hidden_by(&mut objects, 0), [false, true]);
+        // Turned around, it stands on the wall behind its back again.
+        let turned = CreatedPlacement {
+            yaw: std::f32::consts::PI,
+            ..placed(&window, 77, 4.5)
+        };
+        objects.set_created_models(&[turned])?;
+        assert_eq!(hidden_by(&mut objects, 0), [true, false]);
+        objects.set_created_models(&[placed(&window, 77, 5.5)])?;
+        objects.set_created_models(&[])?;
+        assert_eq!(hidden_by(&mut objects, 0), [true, false]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_new_window_hides_with_its_wall_and_with_walls_down() -> Result<()> {
+        let (mut objects, window) = window_between_walls()?;
+        assert_eq!(objects.set_created_models(&[placed(&window, 8, 3.5)])?, 2);
+        assert_eq!(hidden_by(&mut objects, 1), [true, false]);
+        let id = objects.placements[1].id;
+        objects.set_created_models(&[placed(&window, 8, 5.5)])?;
+        assert_eq!(hidden_by(&mut objects, 1), [false, true]);
+        // Away from every wall nothing hides it.
+        objects.set_created_models(&[placed(&window, 8, 9.5)])?;
+        assert_eq!(hidden_by(&mut objects, 1), [false, false]);
+        assert!(objects.wall_objects.get(id).unwrap().walls.is_empty());
+        // A product that stays with lowered walls has no walls to look up.
+        let chair = CreatedPlacement {
+            catalog: None,
+            parent: None,
+            handle: 10,
+            ..placed(&window, 9, 3.5)
+        };
+        objects.set_created_models(&[chair])?;
+        assert_eq!(hidden_by(&mut objects, 1), [false, false]);
+        assert_eq!(objects.wall_objects.get(id), None);
+        assert_eq!(objects.wall_objects.get(objects.placements[1].id), None);
+        Ok(())
+    }
+
+    #[test]
+    fn a_window_in_the_hand_stays_in_sight_with_walls_down() -> Result<()> {
+        let (mut objects, window) = window_between_walls()?;
+        // A new one and the picked-up saved one, both over a lowered wall.
+        objects.set_created_models(&[placed(&window, 8, 3.5), placed(&window, 77, 3.5)])?;
+        objects.set_held(8);
+        assert_eq!(hidden_by(&mut objects, 1), [false, false]);
+        assert_eq!(hidden_by(&mut objects, 0), [true, false]);
+        objects.set_held(77);
+        assert_eq!(hidden_by(&mut objects, 1), [true, false]);
+        assert_eq!(hidden_by(&mut objects, 0), [false, false]);
+        // Put down, it goes with its wall.
+        objects.set_held(0);
+        assert_eq!(hidden_by(&mut objects, 1), [true, false]);
+        assert_eq!(hidden_by(&mut objects, 0), [true, false]);
+        Ok(())
+    }
+
+    #[test]
+    fn build_mode_keeps_doors_and_windows_but_not_a_painting() -> Result<()> {
+        let (mut objects, window) = window_between_walls()?;
+        let painting = Tgi {
+            instance: u64::MAX,
+            ..window.key
+        };
+        let contact = Contact {
+            lines: vec![[[-0.5, 0.5], [0.5, 0.5]]],
+            opening: false,
+        };
+        objects.learn_wall_object(painting, || Some(contact));
+        let node = CreatedPlacement {
+            catalog: Some(painting),
+            ..placed(&window, 8, 3.5)
+        };
+        objects.set_created_models(&[node])?;
+        objects.set_build_mode(true);
+        assert_eq!(hidden_by(&mut objects, 0), [false, false]);
+        assert_eq!(hidden_by(&mut objects, 1), [true, false]);
+        objects.set_build_mode(false);
+        assert_eq!(hidden_by(&mut objects, 0), [true, false]);
+        Ok(())
+    }
+
+    #[test]
+    fn what_stands_on_a_hidden_shelf_goes_with_it_until_it_is_taken_off() -> Result<()> {
+        let (mut objects, shelf) = window_between_walls()?;
+        let item = |guid, handle, parent| CreatedPlacement {
+            catalog: None,
+            handle,
+            parent,
+            ..placed(&shelf, guid, 3.5)
+        };
+        // A vase on the shelf, a flower in the vase and a cup on the floor.
+        let nodes = [
+            item(9, 11, Some(8)),
+            item(8, 10, Some(77)),
+            item(10, 12, None),
+        ];
+        for _ in 0..2 {
+            // The second, unchanged frame takes the short way.
+            objects.set_created_models(&nodes)?;
+            for index in [0, 1, 2] {
+                assert_eq!(hidden_by(&mut objects, index), [true, false], "{index}");
+            }
+            assert_eq!(hidden_by(&mut objects, 3), [false, false]);
+        }
+        objects.set_created_models(&[item(9, 11, Some(8)), item(8, 10, None)])?;
+        assert_eq!(hidden_by(&mut objects, 1), [false, false]);
+        assert_eq!(hidden_by(&mut objects, 2), [false, false]);
+        // The shelf in the hand keeps what stands on it in sight.
+        objects.set_created_models(&nodes)?;
+        objects.set_held(77);
+        assert_eq!(hidden_by(&mut objects, 1), [false, false]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_saved_object_on_a_saved_shelf_goes_with_it_until_the_world_moves_it() -> Result<()> {
+        let mut lot = crate::lot_data::demo::courtyard();
+        lot.objects.truncate(2);
+        let [shelf, cup] = [lot.objects[0].id, lot.objects[1].id];
+        let level = lot.objects[0].level;
+        lot.objects[1].level = level;
+        let mut objects = LotObjects::new(&lot, 50.)?;
+        objects.bind_native_ids(&BTreeMap::from([(shelf, 77), (cup, 78)]), &BTreeSet::new());
+        let mut walls = WallObjects::default();
+        let behind = Behind {
+            walls: vec![4],
+            ..Behind::default()
+        };
+        walls.insert_saved(shelf, behind);
+        objects.set_wall_objects(walls);
+        objects.set_saved_parents(BTreeMap::from([(cup, 77)]));
+        assert_eq!(hidden_by(&mut objects, 1), [true, false]);
+        let cup = objects.placements[1].clone();
+        let taken = CreatedPlacement {
+            catalog: None,
+            key: cup.key,
+            ..placed(&cup, 78, 9.5)
+        };
+        objects.set_created_models(&[taken])?;
+        assert_eq!(hidden_by(&mut objects, 1), [false, false]);
+        objects.set_created_models(&[])?;
+        assert_eq!(hidden_by(&mut objects, 1), [true, false]);
+        Ok(())
+    }
+
     #[test]
     fn meteor_reset_restores_the_same_placement_without_touching_its_neighbor() -> Result<()> {
         let mut lot = crate::lot_data::demo::courtyard();
@@ -249,6 +510,8 @@ mod tests {
             guid: 3,
             handle: 6,
             key: lot.objects[0].model.0,
+            catalog: None,
+            parent: None,
             position: Vec3::new(12., 2., 14.),
             scale: 1.,
             yaw: 0.6,
@@ -314,6 +577,8 @@ mod tests {
             guid: 0x1234_5678_0000_0001,
             handle: 1,
             key: lot.objects[0].model.0,
+            catalog: None,
+            parent: None,
             position: Vec3::new(1., 2., 3.),
             scale: 1.,
             yaw: 0.,

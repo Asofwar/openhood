@@ -79,7 +79,7 @@ impl Pair {
             } else {
                 demo::texture(key).context("unexpected texture key")?
             };
-            Ok(LoadedAsset::new(ObjectImage::Static(image), 4))
+            Ok(LoadedAsset::new(ObjectImage::still(image), 4))
         })?;
         let view = |z| CameraView::look_at([5., 1.2, z], [5., 0.5, 5.], 1., [0.1, 50.]);
         Ok(Self {
@@ -267,6 +267,36 @@ fn a_material_follows_its_owner_lod_and_group_then_restores_the_preset() -> Resu
     let reset = pair.frame(0, &[named_default])?;
     assert_eq!(reset.groups.len(), 1);
     assert_eq!(colors(&reset, 0), [2, 3]);
+    Ok(())
+}
+
+#[test]
+fn a_faded_owner_leaves_only_near_the_end_of_its_fade() -> Result<()> {
+    let mut pair = Pair::new()?;
+    pair.frame(0, &[])?;
+    for (opacity, expected) in [
+        (0.999, &[(FIRST, 1.), (SECOND, 1.)][..]),
+        (0.4, &[(FIRST, 0.4), (SECOND, 1.)]),
+        (0.011, &[(FIRST, 0.011), (SECOND, 1.)]),
+        (0.01, &[(SECOND, 1.)]),
+    ] {
+        pair.objects.set_faded_models(&[(FIRST, opacity)]);
+        let frame = pair.objects.update(&pair.assets, &pair.near);
+        let mut drawn: Vec<_> = frame
+            .groups
+            .iter()
+            .flat_map(|group| &group.instances)
+            .map(|instance| {
+                let owner = pair.objects.placements[instance.placement_index].native_id;
+                (owner.unwrap(), instance.opacity)
+            })
+            .collect();
+        drawn.sort_by_key(|&(owner, _)| owner);
+        assert_eq!(drawn, expected);
+    }
+    pair.objects.set_faded_models(&[]);
+    let frame = pair.frame(0, &[])?;
+    assert!(frame.groups[0].instances.iter().all(|i| i.opacity == 1.));
     Ok(())
 }
 

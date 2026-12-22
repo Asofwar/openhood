@@ -17,7 +17,7 @@ pub use gpu::{
     SceneInstances, SceneLight, ScenePicker, SceneProbe, SceneRenderer, SceneSurface, SceneTimes,
     SeaMaterialSource, SeaProfile, Skinning, SkinningPipeline, StaticBatch, TerrainPaintLayer,
     TerrainShadowFrame, WorldFarTerrainSource, WorldTerrainChunk, WorldTerrainLightMaps,
-    WorldTerrainNormalMaps, WorldTerrainPaint,
+    WorldTerrainNormalMaps, WorldTerrainPaint, SHADOWLESS, SOLID,
 };
 pub use shadows::{camera_cascades, Cascade, CascadeSettings, TerrainShadowCamera};
 pub use view::{CameraView, GammaCurve, Instance, SkyGradient, TerrainFog, ViewFrustum};
@@ -178,6 +178,9 @@ pub struct PreparedTexture {
     pub data: Vec<u8>,
 }
 
+/// The smaller levels of an image, largest first: size and packed RGBA8 data.
+pub type MipLevels = Vec<([u32; 2], Vec<u8>)>;
+
 impl PreparedTexture {
     /// Bytes resident on the GPU after an sRGB color upload, generated levels included.
     pub fn srgb_upload_bytes(&self) -> u64 {
@@ -197,12 +200,11 @@ impl PreparedTexture {
     /// Each level halves both sides (never below one texel) and averages up to 2x2
     /// parents in linear light, so minified finishes keep their mean brightness.
     /// Other layouts have no generated levels.
-    pub fn srgb_mip_chain(&self) -> Vec<([u32; 2], Vec<u8>)> {
+    pub fn srgb_mip_chain(&self) -> MipLevels {
         if self.layout != PixelLayout::Rgba8 || self.size.contains(&0) {
             return Vec::new();
         }
-        // An object texture has up to a million samples to convert, on the
-        // thread that draws the frames.
+        // An object texture has up to a million samples to convert.
         let decode: [f32; 256] = std::array::from_fn(|value| srgb_to_linear(value as u8));
         let encode = SrgbEncoder::shared();
         let mut size = self.size.map(|side| side as usize);

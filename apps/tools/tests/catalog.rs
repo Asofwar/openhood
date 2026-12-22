@@ -54,6 +54,29 @@ fn resolves_catalog_entry_and_finds_its_localized_name() -> anyhow::Result<()> {
     assert_eq!(resolved.diffuse.into_iter().collect::<Vec<_>>(), [texture]);
     let catalog = Catalog::new(&vfs, 0)?;
     assert_eq!(catalog_items(&vfs, &catalog)?[0].name, localized);
+
+    // A patch removes an object: one byte with the size of a removed entry.
+    let mut writer = PackageWriter::new();
+    writer.add(
+        Tgi {
+            instance: 2,
+            ..object
+        },
+        &[0],
+        false,
+    )?;
+    let mut patch = writer.finish()?;
+    let size = patch.len() - 8;
+    patch[size..size + 4].fill(0xff);
+    let patch_path = root.path().join("patch.package");
+    fs::write(&patch_path, patch)?;
+    let mut sources = install.sources().to_vec();
+    sources.push(oh_vfs::Source::new(patch_path, 1000));
+    let patched = Vfs::new(sources)?;
+    assert_eq!(patched.iter_type(types::OBJD).count(), 2);
+    let names = catalog_items(&patched, &Catalog::new(&patched, 0)?)?;
+    assert_eq!(names.len(), 1);
+
     let key = parse_key(&object.to_string()).unwrap();
     let preview = load_preview(
         &vfs,

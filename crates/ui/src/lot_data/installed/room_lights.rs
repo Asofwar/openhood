@@ -145,7 +145,7 @@ fn parse(bytes: &[u8]) -> Lookup {
 
 /// Reads a light resource from the installed game.
 pub(in crate::lot_data) fn installed_lights(vfs: &Vfs, key: Tgi) -> Lookup {
-    let Some(entry) = vfs.get(&key) else {
+    let Some(entry) = vfs.find(&key) else {
         return Lookup::Missing;
     };
     vfs.read(&entry)
@@ -466,7 +466,7 @@ pub(in crate::lot_data) fn installed_slots(vfs: &Vfs, key: Tgi) -> Option<SlotTa
     if key.type_id != RSLT_TYPE {
         return None;
     }
-    let entry = vfs.get(&key)?;
+    let entry = vfs.find(&key)?;
     let bytes = vfs.read(&entry).ok()?;
     oh_formats::lot::parse_slot_table(&bytes).ok()
 }

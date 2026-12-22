@@ -156,6 +156,62 @@ pub(crate) fn floor_product(lot: u64, layer: u32, tile: [i32; 2], sector: usize)
     Some(surfaces().get(&target)?.product)
 }
 
+/// The product of a floor laid in this session and the first pattern of its
+/// design.
+pub(crate) fn floor_finish(
+    lot: u64,
+    layer: u32,
+    tile: [i32; 2],
+    sector: usize,
+) -> Option<(Tgi, Option<Tgi>)> {
+    let piece = Piece::Tile {
+        layer,
+        tile,
+        sector,
+    };
+    let finish = surfaces()
+        .get(&Target {
+            lot,
+            kind: 2,
+            piece,
+        })?
+        .clone();
+    let pattern = finish.material.and_then(|material| {
+        let data = objd::encode_design_resource(&material.xml, 0).ok()?;
+        // The first template is the material itself.
+        objd::design_inputs(&data).ok()?.templates.get(1).copied()
+    });
+    Some((finish.product, pattern))
+}
+
+/// Lays a product with the text of its design, or takes the floor back.
+#[cfg(test)]
+pub(crate) fn lay_floor(
+    lot: u64,
+    layer: u32,
+    tile: [i32; 2],
+    sector: usize,
+    floor: Option<(Tgi, Option<String>)>,
+) {
+    let piece = Piece::Tile {
+        layer,
+        tile,
+        sector,
+    };
+    let target = Target {
+        lot,
+        kind: 2,
+        piece,
+    };
+    let mut map = surfaces();
+    let Some((product, xml)) = floor else {
+        map.remove(&target);
+        return;
+    };
+    let material = xml.map(|xml| tests::material(1, xml.encode_utf16().collect()));
+    map.insert(target, Finish { product, material });
+}
+
 pub(crate) fn wall_product(lot: u64, edge: u32, side: usize) -> Option<Tgi> {
     let target = Target {
         lot,
@@ -468,6 +524,13 @@ mod tests {
     use oh_assets::compositor::Raster;
 
     fn finish(instance: u64) -> Finish {
+        Finish {
+            product: EMPTY,
+            material: Some(material(instance, vec![instance as u16])),
+        }
+    }
+
+    pub(super) fn material(instance: u64, xml: Vec<u16>) -> Arc<Material> {
         let key = Tgi {
             instance,
             type_id: oh_formats::types::IMAG_PNG,
@@ -482,15 +545,12 @@ mod tests {
         });
         let programs = crate::design::programs::Programs::default();
         let material = Material::new(
-            vec![instance as u16],
+            xml,
             &programs,
             &BTreeMap::from([(crate::design::DIFFUSE, texture)]),
         )
         .unwrap();
-        Finish {
-            product: EMPTY,
-            material: Some(Arc::new(material)),
-        }
+        Arc::new(material)
     }
 
     #[test]

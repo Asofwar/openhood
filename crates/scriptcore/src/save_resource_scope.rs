@@ -65,6 +65,22 @@ struct CachedOutfit {
 
 static SAVED_WORLD: Mutex<Option<SavedWorld>> = Mutex::new(None);
 
+/// Counts the lot edits and imports that replaced or added resources of the
+/// mounted world.
+#[cfg(native_stubs)]
+static EDITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// While this stays the same, a catalog or footprint key gives the same bytes.
+#[cfg(native_stubs)]
+pub(crate) fn revision() -> u64 {
+    EDITS.load(std::sync::atomic::Ordering::Acquire)
+}
+
+#[cfg(native_stubs)]
+fn edited() {
+    EDITS.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
 pub(crate) struct SavedWorldMount {
     _guard: (),
 }
@@ -394,6 +410,7 @@ pub(crate) fn import_resources(
                 world.imported.insert(key, Resource::Bytes(bytes));
             }
         }
+        edited();
         Ok(())
     })
     .context("no active world for imported resources")?
@@ -703,6 +720,7 @@ pub(crate) fn install_lot(
         }
     }
     world.package = next;
+    edited();
     let lots: std::collections::BTreeSet<_> = changed.iter().map(|key| key.instance).collect();
     for id in lots {
         world.household_thumbnails.mark_lot(id);
@@ -732,6 +750,7 @@ pub(crate) fn replace_grids(
         })
         .collect::<Result<Vec<_>>>()?;
     world.package = Arc::new(previous.with_replacements(replacements)?);
+    edited();
     for id in lots {
         world.household_thumbnails.mark_lot(id);
     }

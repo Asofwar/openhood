@@ -5,7 +5,7 @@
 use super::{SavedSearchWorld, Unsupported};
 use crate::route_search::planner::world_grid::{bounds, point_inside};
 use oh_dbpf::{Package, Tgi};
-use oh_formats::{catalog_wall, lot, types};
+use oh_formats::{catalog_wall, lot, objd, types};
 use std::{
     cell::{OnceCell, RefCell},
     collections::HashMap,
@@ -56,15 +56,62 @@ impl SavedSearchWorld<'_> {
                 crossed.push(edge.id);
             }
         }
-        let mut answer = Crossing::Clear;
+        let (mut blocked, mut unread) = (None, None);
         for edge in crossed {
-            match walls.obstructs(self.package, lot, edge) {
-                Some(true) => return Ok(Crossing::Blocked(edge)),
-                Some(false) => {}
-                None => answer = Crossing::Unread(edge),
+            match walls.segment(self.package, lot, edge) {
+                // The code belongs to the segment the original meets first.
+                // Its order is not known, so the codes have to agree.
+                Some(Segment {
+                    solid: Some(code), ..
+                }) => {
+                    let (_, known) = blocked.get_or_insert((edge, Some(code)));
+                    *known = known.filter(|&known| known == code);
+                }
+                Some(_) => {}
+                None => unread = Some(edge),
             }
         }
-        Ok(answer)
+        Ok(match (blocked, unread) {
+            (Some((edge, code)), None) => Crossing::Blocked(edge, code),
+            (Some((edge, _)), Some(_)) => Crossing::Blocked(edge, None),
+            (None, Some(edge)) => Crossing::Unread(edge),
+            (None, None) => Crossing::Clear,
+        })
+    }
+
+    /// The wall or fence that stands on this edge between two corners of the
+    /// tile grid, for objects that need the edge free.
+    pub(crate) fn edge_wall(
+        &self,
+        lot: u64,
+        corners: [[i32; 2]; 2],
+        level: i32,
+    ) -> Result<Crossing, Unsupported> {
+        let walls = self.lot_walls(lot)?;
+        let corners = corners.map(|corner| corner.map(|v| v as f32));
+        let [a, b] = corners;
+        for edge in &walls.graph.edges {
+            let mut ends = [[0.; 2]; 2];
+            let mut here = true;
+            for (end, vertex) in ends.iter_mut().zip(edge.vertices) {
+                let vertex = walls.graph.vertices.get(&vertex).ok_or(Unsupported)?;
+                *end = vertex.position;
+                here &= vertex.floor == level;
+            }
+            if !here || (ends != [a, b] && ends != [b, a]) {
+                continue;
+            }
+            return Ok(match walls.segment(self.package, lot, edge.id) {
+                // Other kinds than the two solid ones may fail on the roof
+                // above them first, with another code.
+                Some(segment) if segment.stands => {
+                    Crossing::Blocked(edge.id, segment.solid.map(|_| 0x46))
+                }
+                Some(_) => Crossing::Clear,
+                None => Crossing::Unread(edge.id),
+            });
+        }
+        Ok(Crossing::Clear)
     }
 
     /// The walls of a lot, read once for the whole search.
@@ -84,8 +131,8 @@ pub(in crate::route_search) struct LotWalls {
     graph: lot::Walls,
     /// Products of the segments, empty while their tables are unread.
     products: OnceCell<HashMap<u32, Tgi>>,
-    /// Answers of [`obstructs`] by product.
-    solid: RefCell<HashMap<Tgi, Option<bool>>>,
+    /// Answers of [`segment`] by product.
+    known: RefCell<HashMap<Tgi, Option<Segment>>>,
 }
 
 impl LotWalls {
@@ -99,20 +146,20 @@ impl LotWalls {
         Some(Self {
             graph: lot::parse_walls(&bytes).ok()?,
             products: OnceCell::new(),
-            solid: Default::default(),
+            known: Default::default(),
         })
     }
 
-    fn obstructs(&self, package: &Package, lot: u64, edge: u32) -> Option<bool> {
+    fn segment(&self, package: &Package, lot: u64, edge: u32) -> Option<Segment> {
         let products = self
             .products
             .get_or_init(|| products(package, lot).unwrap_or_default());
         let key = *products.get(&edge)?;
         *self
-            .solid
+            .known
             .borrow_mut()
             .entry(key)
-            .or_insert_with(|| obstructs(package, key))
+            .or_insert_with(|| segment(package, key))
     }
 }
 
@@ -138,7 +185,8 @@ fn products(package: &Package, lot: u64) -> Option<HashMap<u32, Tgi>> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Crossing {
     Clear,
-    Blocked(u32),
+    /// With the error code, when it is known.
+    Blocked(u32, Option<u64>),
     /// The kind of a crossed segment cannot be read.
     Unread(u32),
 }
@@ -151,22 +199,46 @@ fn resource(package: &Package, key: Tgi) -> Result<Option<Vec<u8>>, Unsupported>
     Ok(Some(bytes.to_vec()))
 }
 
-/// Whether a segment of product `key` stops an area: every fence does, and
-/// wall products of the two solid kinds. `None` when it cannot be read.
-fn obstructs(package: &Package, key: Tgi) -> Option<bool> {
+/// How a segment of the wall graph counts for placement.
+#[derive(Clone, Copy)]
+struct Segment {
+    /// The error code of an area that crosses it: a fence, and a wall product
+    /// of one of the two solid kinds, stop it.
+    solid: Option<u64>,
+    /// It takes the edge from an object that needs the edge free: a fence,
+    /// and every wall product but those without the flag, as the rim of a
+    /// platform.
+    stands: bool,
+}
+
+/// The facts of product `key`, or `None` when it cannot be read.
+fn segment(package: &Package, key: Tgi) -> Option<Segment> {
     const FENCE: u32 = 0x0418_fe2a;
+    const STANDS: u32 = 0x100;
+    let data = || match resource(package, key) {
+        Ok(None) => product(key),
+        data => data.ok()?,
+    };
     if key.type_id == FENCE {
-        return Some(true);
+        let fields = data().and_then(|data| objd::build::fence_models(&data).ok());
+        let low = fields.is_some_and(|(models, _)| models.half_wall);
+        return Some(Segment {
+            solid: Some(if low { 0x48 } else { 0x47 }),
+            stands: true,
+        });
     }
     if key.type_id != catalog_wall::TYPE {
         return None;
     }
-    let data = match resource(package, key).ok()? {
-        Some(data) => data,
-        None => product(key)?,
-    };
-    let wall = catalog_wall::parse(&data).ok()?;
-    Some(matches!(wall.field_8c, 0 | 1))
+    let wall = catalog_wall::parse(&data()?).ok()?;
+    Some(Segment {
+        solid: match wall.field_8c {
+            0 => Some(0x46),
+            1 => Some(0x47),
+            _ => None,
+        },
+        stands: wall.flags & STANDS != 0,
+    })
 }
 
 #[cfg(native_stubs)]
