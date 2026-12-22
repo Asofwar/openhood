@@ -1,7 +1,7 @@
 //! Which quarter tiles of a lot rain, snow and falling leaves reach.
 
 use super::{puddle_lot_fixture, PuddleLot};
-use crate::rain_puddles::{admissible_parts, Noise, Part, PuddleLot as _};
+use crate::rain_puddles::{admissible_parts, Drained, Noise, Part, PuddleLot as _};
 use oh_dbpf::{Package, PackageWriter, Tgi};
 use oh_formats::types;
 
@@ -116,10 +116,100 @@ fn a_roof_without_a_product_leaves_the_others_standing() {
     assert!(!lot.uncovered_for_leaves(under));
 }
 
+/// The package of `source` with more resources.
+fn with(source: &Package, extra: &[(Tgi, Vec<u8>)]) -> Package {
+    let mut writer = PackageWriter::new();
+    let replaced = |tgi: Tgi| extra.iter().any(|(key, _)| *key == tgi);
+    for entry in source.entries().iter().filter(|e| !replaced(e.tgi)) {
+        writer
+            .add(entry.tgi, &source.read(entry).unwrap(), false)
+            .unwrap();
+    }
+    for (tgi, bytes) in extra {
+        writer.add(*tgi, bytes, false).unwrap();
+    }
+    Package::from_bytes(writer.finish().unwrap()).unwrap()
+}
+
+fn product(name: u64, kind: u32) -> (Tgi, Vec<u8>) {
+    let style = words(&[2, 24, 0, kind, 0, 0, 0.5_f32.to_bits(), 0]);
+    (key(types::ROOF_STYLE, name), style)
+}
+
+const GABLE: u64 = 0xA4A4_0594_A5F2_C200;
+const TALL_GABLE: u64 = 0x4B83_05A7_9BEB_6C2F;
+const TALL_GABLE_MOUNTAIN: u64 = 0x170B_2198_8761_354E;
+
+#[test]
+fn a_roof_without_a_product_is_built_as_a_gable() {
+    let mut lot = lot(&[(0, [2., 2.], [10., 10.], 1)], &[0]);
+    lot.package = with(&lot.package, &[product(GABLE, 1)]).into();
+    let under = part([6, 6], 1, 0);
+    assert!(!open(&lot, under));
+    assert!(!lot.uncovered_for_leaves(under));
+    assert!(open(&lot, part([0, 0], 1, 0)));
+}
+
+/// The shipped products hold neither name, so odd kinds tell them apart.
+#[test]
+fn the_former_tall_gable_name_resolves_to_the_present_one() {
+    let mut lot = lot(&[(5, [2., 2.], [10., 10.], 1)], &[0, 2]);
+    let mut keys = vec![3, 0, 0];
+    keys.extend(words(&[1, types::ROOF_STYLE, 0]));
+    keys.extend(TALL_GABLE_MOUNTAIN.to_le_bytes());
+    keys.extend(1_u16.to_le_bytes());
+    let deck = part([6, 6], 1, 2);
+    for (tall, plain, shelters) in [(5, 6, true), (6, 5, false)] {
+        lot.package = with(
+            &lot.package,
+            &[
+                (key(types::LOT_KEYS, ID), keys.clone()),
+                product(TALL_GABLE, tall),
+                product(GABLE, plain),
+            ],
+        )
+        .into();
+        lot.roofs = Default::default();
+        assert_eq!(open(&lot, deck), !shelters);
+    }
+}
+
+#[test]
+fn a_position_under_a_roof_without_a_product_is_not_outside() -> anyhow::Result<()> {
+    use crate::route_search::world_lot::tests::lot_package;
+    use oh_formats::lot::{floors, rooms};
+
+    // Two by two tiles, two levels, 5 m above the world's zero.
+    let base = lot_package(0., [0, 0]);
+    let roofs = lot(&[(0, [0., 0.], [1., 2.], 1)], &[]).package;
+    let mut rooms = words(&[1, 2, 2, 2]);
+    rooms.extend([0; 64]);
+    let mut terrain = words(&[1, 3, 3]);
+    terrain.extend([0; 36]);
+    let mut extra = vec![
+        (rooms::resource_key(ID), rooms.clone()),
+        (rooms::upper_scan_key(ID), rooms),
+        (floors::terrain_grid_key(ID), terrain),
+    ];
+    for entry in roofs.entries() {
+        extra.push((entry.tgi, roofs.read(entry)?.into_owned()));
+    }
+    let outside = |package: &Package, x: f32| {
+        super::super::position_is_outside_on_lot(package, ID, [x, 8., 0.5])
+    };
+    // Nothing can be built without the gable product.
+    let bare = with(&base, &extra);
+    assert!(outside(&bare, 0.5)?);
+    let gable = with(&bare, &[product(GABLE, 1)]);
+    assert!(!outside(&gable, 0.5)?);
+    assert!(outside(&gable, 1.5)?);
+    Ok(())
+}
+
 #[test]
 fn each_roof_failure_of_a_lot_is_named_once() {
     let named = |id: u64| {
-        let failures = super::super::ROOF_FAILURES.lock().unwrap();
+        let failures = crate::roof_volumes::FAILURES.lock().unwrap();
         failures.iter().filter(|(lot, _)| *lot == id).count()
     };
     let ask = |id: u64, roof: Option<&[u8]>| {
@@ -195,7 +285,7 @@ fn a_roof_dries_the_whole_puddle_around_it() {
             let vertices = (SIDE + 1) * (SIDE + 1);
             lot.heights.extend(height.repeat(vertices as usize));
         }
-        admissible_parts(&lot, &noise).len()
+        admissible_parts(&lot, &noise, &Drained::new(&lot, &noise)).len()
     };
     assert_eq!(count(&[]), (SIDE * SIDE * 4) as usize);
     // One wet surface covers the lot and reaches under the roof.
