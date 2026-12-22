@@ -1516,6 +1516,7 @@ mod tests {
             row
         });
         rows[0].rate_cycles = 2;
+        rows[1].rate_cycles = 0;
         let mut effect = meta::tests::effect_with(rows.into(), Vec::new());
         let mut placement = meta::tests::placement();
         placement.lod = [1, 2];
