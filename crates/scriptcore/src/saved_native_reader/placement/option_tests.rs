@@ -162,20 +162,22 @@ fn a_discouraging_area_is_skipped_only_on_request() {
     });
 }
 
+/// Saved steps within level 0 over x..x + 1 and z 0..3.
+fn level_flight(x: f32) -> Vec<u8> {
+    let mut bytes = words(&[6, 1, 42]);
+    bytes.extend([7u16, 3, 5, 9].into_iter().flat_map(u16::to_le_bytes));
+    bytes.extend(123u64.to_le_bytes());
+    bytes.extend(words(&[4]));
+    let [near, far] = [x, x + 1.].map(f32::to_bits);
+    bytes.extend(words(&[near, 0, 0, far, 3f32.to_bits(), 0]));
+    bytes.extend(words(&[0, 0]));
+    bytes
+}
+
 #[test]
 fn stair_landings_count_unless_the_option_allows_them() {
-    let flight = |x: f32| {
-        let mut bytes = words(&[6, 1, 42]);
-        bytes.extend([7u16, 3, 5, 9].into_iter().flat_map(u16::to_le_bytes));
-        bytes.extend(123u64.to_le_bytes());
-        bytes.extend(words(&[4]));
-        let [near, far] = [x, x + 1.].map(f32::to_bits);
-        bytes.extend(words(&[near, 0, 0, far, 3f32.to_bits(), 0]));
-        bytes.extend(words(&[0, 0]));
-        bytes
-    };
     for (x, landing, body) in [(1.5, true, false), (0.7, true, true), (2.5, false, false)] {
-        let stairs = flight(x);
+        let stairs = level_flight(x);
         let scene = Scene {
             stairs: Some(&stairs),
             ..Scene::default()
@@ -646,14 +648,8 @@ fn stand(object: u64, position: [f32; 3]) {
 }
 
 #[test]
-fn a_roof_flag_on_one_object_of_a_pair_asks_for_their_heights() {
-    let vertical = (0, Some("area_object".to_owned()));
-    for (own, other, answer) in [
-        (false, false, NO),
-        (true, false, vertical.clone()),
-        (false, true, vertical),
-        (true, true, NO),
-    ] {
+fn a_roof_flag_leaves_a_pair_whose_boxes_meet() {
+    for (own, other) in [(false, false), (true, false), (false, true), (true, true)] {
         with_lot(|_| {
             let object = jig(FREE_MODEL);
             set_model_box(object, [[-0.2, 0., -0.2], [0.2, 0.1, 0.2]]);
@@ -665,22 +661,55 @@ fn a_roof_flag_on_one_object_of_a_pair_asks_for_their_heights() {
             {
                 put_on_roof(id);
             }
-            assert_eq!(pose_answer(object, 0, FREE_SPOT), answer, "{own} {other}");
+            assert_eq!(pose_answer(object, 0, FREE_SPOT), NO, "{own} {other}");
         });
     }
 }
 
 #[test]
-fn a_raised_object_overhead_leaves_the_spot_free() {
-    for (bottom, answer) in [(2.4, YES), (0.05, (0, Some("area_object".to_owned())))] {
+fn a_raised_object_counts_only_when_the_model_boxes_meet() {
+    // Overhead, through the subject, beside it, and touching its side. The
+    // area of the lamp covers the spot every time.
+    for (left, bottom, answer) in [
+        (-0.1, 2.4, YES),
+        (-0.1, 0.05, NO),
+        (0.25, 0.05, YES),
+        (0.2, 0.05, NO),
+    ] {
         with_lot(|_| {
             let object = jig(FREE_MODEL);
             set_model_box(object, [[-0.2, 0., -0.2], [0.2, 0.1, 0.2]]);
             let lamp = scripted_neighbour(MOVABLE_MODEL, [0., 2.], 0.4);
             stand(lamp, FREE_SPOT);
-            set_model_box(lamp, [[-0.1, bottom, -0.1], [0.1, bottom + 0.4, 0.1]]);
+            let far = [left + 0.2, bottom + 0.4, 0.1];
+            set_model_box(lamp, [[left, bottom, -0.1], far]);
             put_on_roof(lamp);
-            assert_eq!(pose_answer(object, 0, FREE_SPOT), answer, "{bottom}");
+            assert_eq!(pose_answer(object, 0, FREE_SPOT), answer, "{left} {bottom}");
+        });
+    }
+}
+
+/// A flight stops a subject on a roof by the model box alone, however flat.
+#[test]
+fn a_subject_on_a_roof_may_not_touch_a_flight() {
+    let flat = [[-0.2, 0., -0.2], [0.2, 0.05, 0.2]];
+    let empty = [[f32::MAX; 3], [f32::MIN; 3]];
+    let unread = (0, Some("area_stairs".to_owned()));
+    for (corners, x, answer) in [(flat, 0.6, NO), (flat, 1., YES), (empty, 1., unread)] {
+        let stairs = level_flight(x);
+        let scene = Scene {
+            stairs: Some(&stairs),
+            ..Scene::default()
+        };
+        with_lot_scene(FRAME, false, &scene, |_| {
+            let object = jig(FREE_MODEL);
+            set_model_box(object, corners);
+            put_on_roof(object);
+            assert_eq!(
+                pose_answer(object, STAIR_LANDINGS, FREE_SPOT),
+                answer,
+                "{x}"
+            );
         });
     }
 }
@@ -788,6 +817,32 @@ fn a_dug_hole_finds_bare_ground_beside_the_dog() {
             let found = mounted::find(query, Some(package), |_, _| Ok(true));
             assert!(matches!(found, Ok(Some(_))), "{flags:#x}");
         }
+    });
+}
+
+/// A ceiling lamp of a saved lot hangs over a place a live run asked for.
+#[test]
+#[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+fn a_saved_lamp_overhead_does_not_count_for_a_created_tile() {
+    use crate::route_search::world_lot::{LotPoint, LotView};
+    // The OBJD of `ReservedTile`.
+    const TILE: Tgi = Tgi {
+        type_id: types::OBJD,
+        group: 0,
+        instance: 1986,
+    };
+    with_p01(|package| {
+        let tile = installed(TILE);
+        let lot = LotView::read(package, 0xAE66_0050_4969_0680).unwrap();
+        let [x, z] = [15.5, 7.5];
+        let y = lot.floor_at(LotPoint { x, y: 0., z }, 1, false).unwrap();
+        let [x, z] = lot.world_xz([x, z]);
+        crate::script_events::oh_world_intersection_enable_v1(Some(overlap_answer));
+        // The script lets the tile stand on the objects of the floor.
+        *OVERLAP_ANSWER.lock().unwrap() = (1, Vec::new());
+        assert_eq!(pose_answer(tile, 0x10, [x, y, z]).0, 1);
+        let asked = std::mem::take(&mut OVERLAP_ANSWER.lock().unwrap().1);
+        assert!(asked.iter().all(|pair| pair.1 != 0x880F_00E0_8440_4CD0));
     });
 }
 

@@ -336,17 +336,6 @@ impl FootprintState {
             .any(|list| list.states.iter().any(|flags| flags & REQUIRED == REQUIRED))
     }
 
-    /// The largest magnitude of any outline coordinate or stored bounds
-    /// value over every area of both lists, enabled or not.
-    #[cfg(native_stubs)]
-    pub(crate) fn extent(&self) -> f32 {
-        self.lists
-            .iter()
-            .flat_map(|list| &list.shapes)
-            .flat_map(|shape| shape.points.iter().flatten().chain(&shape.bounds))
-            .fold(0., |most: f32, value| most.max(value.abs()))
-    }
-
     /// Every enabled placement area in list order with its name, as the
     /// placement test visits them.
     #[cfg(native_stubs)]
