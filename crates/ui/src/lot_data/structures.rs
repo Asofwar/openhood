@@ -45,6 +45,8 @@ pub struct StructurePart {
     /// Level whose floor lies on this wall cap from above. The range is hidden
     /// whenever that level's floors are drawn, so the two never fight for depth.
     under: Option<u32>,
+    /// Wall graph edge of a near gable end, whose `id` names its roof.
+    edge: Option<u32>,
     /// Lighting model: interior for a floor inside a room or a wall side facing one,
     /// wall top for the cap of a wall, exterior otherwise.
     pub lighting: PartLighting,
@@ -211,7 +213,8 @@ impl Structures {
                     let wall = match part.kind {
                         StructureKind::Wall => Some(part.id),
                         StructureKind::Floor => None,
-                        StructureKind::Roof | StructureKind::Gable => return None,
+                        StructureKind::Gable => Some(part.edge?),
+                        StructureKind::Roof => return None,
                     };
                     (part.lighting == PartLighting::Interior).then_some((part.level, wall))
                 })
@@ -730,6 +733,7 @@ pub(super) fn prepare_with_openings(
                     facing,
                     stub,
                     under,
+                    edge: None,
                     lighting,
                 },
             );
@@ -824,6 +828,7 @@ pub(super) fn prepare_with_openings(
                         facing: None,
                         stub: false,
                         under: None,
+                        edge: None,
                         lighting: room_lighting(interior),
                     },
                 );
@@ -895,6 +900,7 @@ pub(super) fn prepare_with_openings(
                 facing: None,
                 stub: false,
                 under: None,
+                edge: None,
                 lighting: PartLighting::Exterior,
             },
         );
@@ -908,6 +914,9 @@ pub(super) fn prepare_with_openings(
         let normal = (to - from).perp().normalize();
         let outward = if wall.front_outside { normal } else { -normal };
         let finishes = wall_finishes.get(&wall.id).copied().unwrap_or([0; 2]);
+        let interior_sides = (room_surfaces.interior_walls.get(&wall.id))
+            .copied()
+            .unwrap_or_default();
         for (side, material) in finishes.into_iter().enumerate() {
             let first = mesh.indices.len();
             wall.side_faces(&mut mesh, lot.cell_size, side);
@@ -924,7 +933,8 @@ pub(super) fn prepare_with_openings(
                     facing: Some((from, normal, side == 0)),
                     stub: false,
                     under: None,
-                    lighting: PartLighting::Exterior,
+                    edge: Some(wall.id),
+                    lighting: room_lighting(interior_sides[side]),
                 },
             );
         }
@@ -943,6 +953,7 @@ pub(super) fn prepare_with_openings(
                 facing: None,
                 stub: false,
                 under: None,
+                edge: None,
                 lighting: PartLighting::WallTop,
             },
         );
@@ -967,6 +978,7 @@ pub(super) fn prepare_with_openings(
                     facing: walls.facing,
                     stub: false,
                     under: None,
+                    edge: None,
                     lighting: PartLighting::Exterior,
                 },
             );
@@ -990,6 +1002,7 @@ pub(super) fn prepare_with_openings(
                 facing: None,
                 stub: false,
                 under: None,
+                edge: None,
                 lighting: PartLighting::Exterior,
             },
         );
@@ -997,7 +1010,7 @@ pub(super) fn prepare_with_openings(
     if parts.is_empty() {
         return Ok(None);
     }
-    let lightmap_anchors = lightmap_anchors(lot, &mesh, &parts, |wall| {
+    let lightmap_anchors = lightmap_anchors((lot, &roofs.near), &mesh, &parts, |wall| {
         let [start, end] = wall_heights(wall).bottom;
         start.min(end)
     });
@@ -1022,37 +1035,42 @@ pub(super) fn prepare_with_openings(
 
 /// Anchors the vertices of room floors and wall sides for their light-map coordinates.
 fn lightmap_anchors(
-    lot: &LotSpec,
+    (lot, gables): (&LotSpec, &[GableWall]),
     mesh: &Mesh,
     parts: &[StructurePart],
     wall_elevation: impl Fn(&WallSpec) -> f32,
 ) -> Vec<LightmapAnchor> {
-    let walls: BTreeMap<_, _> = lot.walls.iter().map(|wall| (wall.id, wall)).collect();
+    let walls: BTreeMap<_, _> = (lot.walls.iter())
+        .map(|wall| (wall.id, (wall.from, wall.to, wall_elevation(wall))))
+        .chain((gables.iter()).map(|wall| (wall.id, (wall.from, wall.to, wall.base))))
+        .collect();
     let mut anchors = vec![LightmapAnchor::None; mesh.positions.len()];
     for (part, range) in parts.iter().zip(&mesh.parts) {
         if part.lighting != PartLighting::Interior {
             continue;
         }
         let wall = match part.kind {
-            StructureKind::Wall => match walls.get(&part.id) {
-                Some(wall) => Some(*wall),
-                None => continue,
-            },
             StructureKind::Floor => None,
-            StructureKind::Roof | StructureKind::Gable => continue,
+            StructureKind::Wall | StructureKind::Gable => {
+                match walls.get(&part.edge.unwrap_or(part.id)) {
+                    Some(wall) => Some(*wall),
+                    None => continue,
+                }
+            }
+            StructureKind::Roof => continue,
         };
         for &index in &mesh.indices[range.indices.clone()] {
             let index = index as usize;
             let position = mesh.positions[index];
             anchors[index] = match wall {
-                Some(wall) => LightmapAnchor::wall(
+                Some((from, to, base)) => LightmapAnchor::wall(
                     position,
                     mesh.normals[index],
                     (
-                        grid_point(wall.from, lot.cell_size),
-                        grid_point(wall.to, lot.cell_size),
+                        grid_point(from, lot.cell_size),
+                        grid_point(to, lot.cell_size),
                     ),
-                    wall_elevation(wall),
+                    base,
                     lot.cell_size,
                 ),
                 None => LightmapAnchor::Floor(
@@ -1397,6 +1415,59 @@ mod tests {
         );
         assert!(kinds(BuildingView::Cutaway(1), RoofVisibility::ExteriorOnly)?.is_empty());
         assert!(kinds(BuildingView::WallsDown(1), RoofVisibility::Hidden)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn the_inner_side_of_a_gable_takes_the_light_of_its_room() -> Result<()> {
+        let lot = crate::lot_data::demo::courtyard();
+        let wall = GableWall {
+            roof_id: lot.roofs[0].id,
+            id: 900,
+            level: 2,
+            from: [6, 4],
+            to: [6, 5],
+            base: 3.12,
+            top: [3.17, 3.42],
+            height: 3.,
+            front_outside: true,
+            free: [false; 2],
+            openings: Vec::new(),
+        };
+        // The graph names room 7 behind the wall and nothing in front of it.
+        let rooms = RoomSurfaces {
+            interior_walls: BTreeMap::from([(900, [false, true])]),
+            wall_rooms: BTreeMap::from([(900, [0, 7])]),
+            ..RoomSurfaces::default()
+        };
+        let structures = prepare_structures_with_details(
+            &lot,
+            &RoofDetails {
+                near: vec![wall],
+                ..RoofDetails::default()
+            },
+            &BTreeMap::from([(900, [11, 12])]),
+            &BTreeMap::new(),
+            &rooms,
+            &BTreeMap::new(),
+        )?
+        .unwrap();
+        for (material, lighting) in [(11, PartLighting::Exterior), (12, PartLighting::Interior)] {
+            let index = (structures.parts.iter())
+                .position(|part| part.kind == StructureKind::Gable && part.material == material)
+                .context("missing gable side")?;
+            let part = &structures.parts[index];
+            assert_eq!(part.lighting, lighting);
+            let range = &structures.mesh.parts[index];
+            for &vertex in &structures.mesh.triangles[range.start as usize..range.end as usize] {
+                let anchor = structures.lightmap_anchors[vertex as usize];
+                let inner = matches!(
+                    anchor,
+                    LightmapAnchor::Wall { side: WallSide::Back, height, .. } if height >= 0.
+                );
+                assert_eq!(inner, lighting == PartLighting::Interior);
+            }
+        }
         Ok(())
     }
 
