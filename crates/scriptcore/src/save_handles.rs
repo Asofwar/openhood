@@ -3744,6 +3744,7 @@ mod tests {
             flight_through_the_tool(id, group.placement, keys[&group.style.catalog]);
             tried += 1;
         }
+        crate::display_levels::set_active(0);
         assert_eq!(tried, 5);
         Ok(())
     }
@@ -4072,7 +4073,8 @@ mod tests {
         extern "system" fn no_xml(_: *const u8, _: usize) -> *mut std::ffi::c_void {
             std::ptr::null_mut()
         }
-        assert_eq!(crate::resources::oh_xml_enable(Some(no_xml)), 1);
+        // Bound once for the process, so a second test finds it taken.
+        crate::resources::oh_xml_enable(Some(no_xml));
         let path = std::env::var_os("OPENHOOD_BOOT_SAVE").context("missing save slot")?;
         let slot = IndexedSaveSlot::open(std::path::Path::new(&path))?;
         let bytes = slot.active_world_objects()?;
