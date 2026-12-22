@@ -1048,6 +1048,116 @@ fn the_first_shape_is_the_one_that_the_original_saved() {
     });
 }
 
+/// A Sim created in play, with the contours that the scripts put around a
+/// horse at rest.
+fn sim_with_contours(at: [f32; 3]) -> u64 {
+    use crate::saved_native_reader::{
+        add_object_to_managers, change_dynamic_footprint, publish_object, stage_object,
+        DETACHED_POSITION,
+    };
+    use oh_world::native_objects::{
+        appearance::Appearance,
+        DynamicFootprintKind::{Discourage, Private},
+        NativeSpatialComponents,
+    };
+    let appearance = Appearance::from_catalog(true, true);
+    let keys = Some([None; 2]);
+    let staged = stage_object(MOVABLE_MODEL, None, None, keys, true, appearance).unwrap();
+    let sim = staged.guid;
+    {
+        let mut readers = READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        reader.lot_ids.insert(LOT);
+        let spatial = NativeSpatialComponents {
+            sim: true,
+            ..Default::default()
+        };
+        let handle = reader.world.handle_for_guid(sim).unwrap();
+        assert!(reader.world.configure_dynamic_sim(handle, spatial, false));
+    }
+    assert!(publish_object(staged));
+    let managed = add_object_to_managers(sim, 0, DETACHED_POSITION, [0., 0., 1.]);
+    assert_eq!(managed, 1);
+    set_object_position(sim, at);
+    let [x, y, z] = at;
+    let around =
+        [[-0.2, -0.2], [0.2, -0.2], [0.2, 0.2], [-0.2, 0.2]].map(|[u, v]| [x + u, y, z + v]);
+    let discourage = Discourage {
+        high_impassable: true,
+        placement: false,
+    };
+    for kind in [discourage, Private] {
+        let contour = Some((around.to_vec(), false));
+        assert!(change_dynamic_footprint(sim, kind, contour));
+    }
+    sim
+}
+
+#[test]
+fn a_destroyed_created_sim_takes_its_contours_along() {
+    with_floor(|_| {
+        let sim = sim_with_contours(HERE);
+        let private = crate::saved_world_routing::private_key(sim);
+        let category = |owner| settled(owner).and_then(|s| Some(s.shape()?.selector()));
+        assert_eq!((category(sim), category(private)), (Some(20), Some(25)));
+        let place = |owner| settled(owner).unwrap().shape().unwrap().groups[0].bounds;
+        let before = [sim, private].map(place);
+        set_object_position(sim, THERE);
+        for (owner, before) in [sim, private].into_iter().zip(before) {
+            assert!((place(owner)[0] - before[0] - (THERE[0] - HERE[0])).abs() < 1e-4);
+        }
+
+        let destroyed = crate::saved_native_reader::destroy_dynamic(sim);
+        assert_eq!(destroyed, Some(true));
+        assert_eq!((settled(sim), settled(private)), (None, None));
+        let readers = READERS.lock().unwrap();
+        let reader = readers.active.as_ref().unwrap();
+        assert!(!reader.routing.as_ref().unwrap().has_scripted_contour(sim));
+        assert!(reader.unimplemented.is_empty());
+    });
+}
+
+/// The references for swimmers and boats are missing there, but the contour
+/// itself is not.
+#[test]
+fn a_contour_over_the_sea_has_its_ordinary_shape() {
+    use crate::saved_native_reader::motion::over_sea;
+
+    const ISLAND_PARADISE: u32 = 0x4_0000;
+    with_floor(|_| {
+        let dry = sim_with_contours(HERE);
+        let ordinary = settled(dry).unwrap();
+        let asked = |products| {
+            let readers = READERS.lock().unwrap();
+            over_sea(
+                readers.active.as_ref().unwrap(),
+                dry,
+                Some(LOT),
+                Some(0),
+                products,
+            )
+        };
+        assert!(!asked(ISLAND_PARADISE));
+        {
+            let mut readers = READERS.lock().unwrap();
+            let reader = readers.active.as_mut().unwrap();
+            reader.routing.as_mut().unwrap().sea_level = Some(100.);
+            reader.routes.cache.submerge();
+        }
+        assert!(asked(ISLAND_PARADISE));
+        assert!(!asked(0));
+        let wet = sim_with_contours(HERE);
+        let found = settled(wet).unwrap();
+        assert_eq!(
+            found.shape().unwrap().groups,
+            ordinary.shape().unwrap().groups
+        );
+        assert_eq!(found.entries, ordinary.entries);
+        let readers = READERS.lock().unwrap();
+        assert!(readers.active.as_ref().unwrap().unimplemented.is_empty());
+    });
+}
+
 /// What the objects saved without a shape get where they stand, and what
 /// they would get with every routing area on.
 #[test]

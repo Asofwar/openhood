@@ -136,7 +136,10 @@ pub(crate) fn frame(id: u64) -> Result<Vec<BurntTileV1>> {
     let mut readers = READERS
         .lock()
         .map_err(|_| anyhow!("saved reader lock poisoned"))?;
-    let reader = readers.active.as_mut().context("no active world")?;
+    // Without a mounted world nothing can be burnt.
+    let Some(reader) = readers.active.as_mut() else {
+        return Ok(Vec::new());
+    };
     if !reader.lot_ids.contains(&id) {
         return Ok(Vec::new());
     }
