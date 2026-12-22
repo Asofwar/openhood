@@ -220,7 +220,7 @@ pub(super) fn surface_passes(
         && !sector.pool_below
         && !sector.outside_ring;
     match mask {
-        ANYWHERE => Some(true),
+        _ if mask & ANYWHERE != 0 => Some(true),
         _ if in_sea && sector.sea => Some(true),
         // No ground at all. Only AllowInSea lets such an object stand.
         0 if !(in_sea && special) => Some(false),
@@ -234,11 +234,11 @@ pub(super) fn surface_passes(
 
 /// Whether the ground bits of an area's surface have established rules.
 pub(super) fn known_surface(mask: u32) -> bool {
+    let ground = mask & !(OPEN_SKY | CLEAR_TILE);
+    // Beside the bit for any ground the other kinds of ground say nothing.
     mask == 0
-        || matches!(
-            mask & !(OPEN_SKY | CLEAR_TILE),
-            TERRAIN..=GROUND | ANYWHERE | AIR
-        )
+        || matches!(ground, TERRAIN..=GROUND | AIR)
+        || (ground & ANYWHERE != 0 && ground < 0x80)
 }
 
 /// Whether a shown door, gate or entered object other than `owner` has an
@@ -1856,7 +1856,12 @@ mod tests {
             assert_eq!(surface_passes(mask, 0, true, false, &bare), None);
         }
         assert_eq!(surface_passes(4, 0, false, false, &bare), None);
-        assert_eq!(surface_passes(0x20, 1, true, false, &pond), Some(true));
+        // Fireplaces take any ground with 0x23, fountain jets with 0x3f.
+        for mask in [0x20, 0x23, 0x3f] {
+            assert!(known_surface(mask));
+            assert_eq!(surface_passes(mask, 1, true, false, &pond), Some(true));
+        }
+        assert!(!known_surface(0x1f));
     }
 
     #[test]
