@@ -114,7 +114,7 @@ impl LotPortalWorld<'_> {
     /// Whether the areas of the table are those of the lot's rooms.
     #[cfg(native_stubs)]
     pub(crate) fn fits_rooms(&self) -> Result<bool, Unsupported> {
-        let saved = &self.lot.connectivity;
+        let saved = &*self.lot.connectivity;
         let mut current = saved.clone();
         current.tunnels_built = false;
         // Their links do not matter here.
@@ -131,7 +131,7 @@ impl LotPortalWorld<'_> {
     }
 
     fn current(&self, area: u16) -> Result<Cow<'_, LotConnectivity>, Unsupported> {
-        let mut lot = Cow::Borrowed(&self.lot.connectivity);
+        let mut lot = Cow::Borrowed(&*self.lot.connectivity);
         if !self.lot.area_current(area) {
             refresh_area(self, lot.to_mut(), area)?;
             if !lot.tunnels_built {
@@ -147,7 +147,7 @@ impl LotPortalWorld<'_> {
             Cow::Borrowed(_) => Ok(Cow::Borrowed(self.lot)),
             Cow::Owned(connectivity) => Ok(Cow::Owned(LotPortals {
                 main_entrance: connectivity.main_entrance,
-                connectivity,
+                connectivity: connectivity.into(),
                 geometry: self.lot.geometry.clone(),
                 local_to_world: self.lot.local_to_world,
                 lot_area: self.lot.lot_area,

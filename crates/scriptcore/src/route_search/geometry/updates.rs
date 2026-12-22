@@ -72,6 +72,15 @@ pub(crate) struct AppliedEdits {
     owners: Option<Arc<HashMap<u64, Vec<usize>>>>,
 }
 
+#[cfg(native_stubs)]
+impl AppliedEdits {
+    /// The unmodified tables of this lot are others now.
+    pub(crate) fn forget(&mut self, lot: u64) {
+        self.lots.remove(&lot);
+        self.owners = None;
+    }
+}
+
 /// A proxy is registered under the complement of its owner.
 #[cfg(native_stubs)]
 fn either(owner: u64) -> u64 {
@@ -337,7 +346,7 @@ impl LotGeometry {
     ///
     /// Of the `stale` owners, the `unplaced` ones have left the cells of their
     /// shapes; [`Self::mark_unknown`] covers the cells they may be in now.
-    pub(super) fn update(
+    pub(in crate::route_search) fn update(
         &mut self,
         removed: &HashSet<u64>,
         stale: &HashSet<u64>,

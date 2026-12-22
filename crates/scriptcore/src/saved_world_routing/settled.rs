@@ -195,7 +195,7 @@ impl LotShapeSpaces {
         outline: Outline,
     ) -> Result<Settled, &'static str> {
         let (mut geometry, ids) = self.geometry.extract(index).ok_or("references")?;
-        let shape = geometry.shapes_mut().first_mut().ok_or("references")?;
+        let shape = geometry.shape_mut(1).ok_or("references")?;
         let owner = shape.owner;
         // An outline replaces the first group only.
         if shape.groups.iter().skip(1).any(|g| !g.contours.is_empty()) {
@@ -740,7 +740,7 @@ mod tests {
         let (mut same, mut other, mut seated, mut private) = (0, 0, 0, 0);
         let without_top = |saved: &mut Settled| {
             // Some saved shapes have the highest bit of the flags set.
-            saved.geometry.shapes_mut()[0].flags &= !0x8000_0000;
+            saved.geometry.shape_mut(1).unwrap().flags &= !0x8000_0000;
         };
         for entry in package.entries() {
             if entry.tgi.type_id != oh_formats::types::LOT_LOCATION {
@@ -801,7 +801,7 @@ mod tests {
                     };
                     without_top(&mut saved);
                     for settled in [&mut saved, &mut built] {
-                        for group in &mut settled.geometry.shapes_mut()[0].groups {
+                        for group in &mut settled.geometry.shape_mut(1).unwrap().groups {
                             if group.contours.is_empty() {
                                 group.bounds = [0.0; 4];
                             }
@@ -821,7 +821,7 @@ mod tests {
                 // The bounds of an empty group and the order of the entries
                 // of one shape have no meaning.
                 for settled in [&mut saved, &mut built] {
-                    for group in &mut settled.geometry.shapes_mut()[0].groups[1..] {
+                    for group in &mut settled.geometry.shape_mut(1).unwrap().groups[1..] {
                         assert!(group.contours.is_empty());
                         group.bounds = [0.0; 4];
                     }

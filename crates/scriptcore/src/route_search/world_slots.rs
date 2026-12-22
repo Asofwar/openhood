@@ -363,7 +363,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        portals.connectivity.portal_list = vec![
+        portals.connectivity_mut().portal_list = vec![
             make(23, 0, 0.1).into(),
             make(24, 2, 0.2).into(),
             make(24, 0, 0.3).into(),

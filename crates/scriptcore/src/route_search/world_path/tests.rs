@@ -13,7 +13,7 @@ fn exterior() -> LotPortals {
         lot_area: 4,
         ..LotPortals::default()
     };
-    let lot = &mut tables.connectivity;
+    let lot = Arc::make_mut(&mut tables.connectivity);
     lot.lot_id = 0x77;
     lot.tunnels_built = true;
     lot.resize_areas(5);
@@ -83,8 +83,8 @@ fn street_candidates_and_boundary_points_use_the_same_byte_limit() {
     world.routing = Some(&routing);
     for count in [0x100, 0x101] {
         let mut tables = exterior();
-        tables.connectivity.edge_waypoints.insert(0, 0);
-        tables.connectivity.edge_count = count;
+        tables.connectivity_mut().edge_waypoints.insert(0, 0);
+        tables.connectivity_mut().edge_count = count;
         world.portals = Arc::from([(0x77, tables)]);
         let at = world.exit_point(0x77, [0, 0], true).unwrap();
         let keys = world

@@ -141,12 +141,23 @@ impl SearchCache {
         for (id, table) in read {
             if let Some((_, old)) = tables.iter_mut().find(|(lot, _)| *lot == id) {
                 *old = table;
+                data.forget_edits(id);
             }
         }
-        data.edited
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
+    }
+
+    /// Whether the edited tables are those that a full read gives.
+    #[cfg(all(test, native_stubs))]
+    pub(crate) fn is_current(
+        &self,
+        package: &Package,
+        routing: &crate::saved_world_routing::SavedWorldRouting,
+    ) -> bool {
+        let ids = routing.lots.iter().map(|lot| lot.id());
+        let all = SavedLots::read_mounted(package, ids, routing);
+        let fresh = Self(OnceLock::from(all)).edited_portals(routing);
+        self.renew_ground(package, routing);
+        fresh.is_some() && self.edited_portals(routing) == fresh
     }
 
     /// The lot tables with the routing's shape edits applied. The edits
@@ -169,7 +180,7 @@ impl SearchCache {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let current = match edited.take() {
-            Some(current) if current.revisions == revisions => {
+            Some(current) if current.revisions == Some(revisions) => {
                 crate::native_profile::tally("cache.edited.hit");
                 current
             }
@@ -179,7 +190,7 @@ impl SearchCache {
                 let last = last.as_ref().map(|last| (&*last.portals, &last.edits));
                 let edits = super::geometry::apply_updates(&mut portals, last, routing);
                 EditedPortals {
-                    revisions,
+                    revisions: Some(revisions),
                     portals,
                     edits,
                     overlaid: None,
@@ -374,7 +385,8 @@ struct MovedGround {
 
 #[cfg(native_stubs)]
 struct EditedPortals {
-    revisions: [u64; 4],
+    /// `None` once a lot below the edits changed.
+    revisions: Option<[u64; 4]>,
     portals: PortalTables,
     /// The edits that made them, to keep the lots that a change leaves alone.
     edits: super::geometry::AppliedEdits,
@@ -474,6 +486,20 @@ impl SavedLots {
         Some(data)
     }
 
+    /// The tables below the shape edits of this lot are others now. The next
+    /// search lays its edits over them and takes the other lots as they are.
+    #[cfg(native_stubs)]
+    fn forget_edits(&self, id: u64) {
+        let mut edited = self
+            .edited
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(edited) = &mut *edited {
+            edited.revisions = None;
+            edited.edits.forget(id);
+        }
+    }
+
     #[cfg(native_stubs)]
     fn renew(
         &mut self,
@@ -507,7 +533,7 @@ impl SavedLots {
             _ => return None,
         }
         self.cells = Default::default();
-        self.edited = Default::default();
+        self.forget_edits(id);
         Some(())
     }
 
@@ -1253,6 +1279,89 @@ pub(super) mod tests {
         assert_eq!(other, fresh(&routing));
         routing.set_footprint_registration(102, true);
         assert_eq!(cache.edited_portals(&routing).unwrap(), first);
+    }
+
+    /// The rebuilt walls of a lot reach the next search under the shape edits
+    /// that were there before, without a new edit.
+    #[cfg(native_stubs)]
+    #[test]
+    fn new_base_tables_of_a_lot_keep_the_shape_edits() {
+        use crate::route_search::geometry::tests::{changes::object_lot, Fixture};
+        let tables = |geometry| {
+            let mut lot = Fixture::default().lot();
+            lot.geometry = Some(geometry);
+            lot
+        };
+        let mut cache = SearchCache(OnceLock::from(Some(SavedLots {
+            portals: vec![(0x77, tables(object_lot())), (0x78, tables(object_lot()))].into(),
+            ..SavedLots::empty()
+        })));
+        let mut routing = crate::saved_world_routing::routing_fixture(1, false);
+        routing.set_footprint_registration(102, false);
+        let before = cache.edited_portals(&routing).unwrap();
+        // Another object of the lot is gone from the new tables.
+        let mut rebuilt = object_lot();
+        rebuilt.update(
+            &[101].into(),
+            &Default::default(),
+            &Default::default(),
+            &Default::default(),
+        );
+        assert_ne!(rebuilt, object_lot());
+        let mut wanted: PortalTables = vec![
+            (0x77, tables(rebuilt.clone())),
+            (0x78, tables(object_lot())),
+        ]
+        .into();
+        super::super::geometry::apply_updates(&mut wanted, None, &routing);
+        let data = cache.0.get_mut().unwrap().as_mut().unwrap();
+        Arc::make_mut(&mut data.portals)[0].1.geometry = Some(rebuilt);
+        data.forget_edits(0x77);
+        let after = cache.edited_portals(&routing).unwrap();
+        assert_ne!(after, before);
+        assert_eq!(after, wanted);
+        // The other lot keeps its edited floors.
+        let floor = |tables: &PortalTables| {
+            let geometry = tables[1].1.geometry.as_ref().unwrap();
+            std::ptr::from_ref(geometry.levels().next().unwrap())
+        };
+        assert_eq!(floor(&after), floor(&before));
+    }
+
+    /// The lots that an edit leaves alone share their portals with the tables
+    /// before it, and the shapes of an edited lot are shared too.
+    #[cfg(native_stubs)]
+    #[test]
+    fn an_edit_copies_neither_portals_nor_registered_shapes() {
+        use crate::route_search::geometry::tests::{changes::object_lot, Fixture};
+        let mut lot = Fixture::default().lot();
+        lot.geometry = Some(object_lot());
+        let base: PortalTables = vec![(0x77, lot)].into();
+        let cache = SearchCache(OnceLock::from(Some(SavedLots {
+            portals: Arc::clone(&base),
+            ..SavedLots::empty()
+        })));
+        let mut routing = crate::saved_world_routing::routing_fixture(1, false);
+        routing.set_footprint_registration(102, false);
+        let edited = cache.edited_portals(&routing).unwrap();
+        assert_ne!(edited, base);
+        assert!(Arc::ptr_eq(
+            &edited[0].1.connectivity,
+            &base[0].1.connectivity
+        ));
+        let register = &edited[0].1.geometry.as_ref().unwrap().register;
+        let mut longer = oh_formats::lot_routing::Geometry::clone(register);
+        longer.append(register);
+        let first = |register: &oh_formats::lot_routing::Geometry| {
+            std::ptr::from_ref(register.object_shapes().next().unwrap())
+        };
+        assert_eq!(first(&longer), first(register));
+        // A changed shape is the copy's own.
+        let id = register.object_shapes().next().unwrap().index;
+        longer.shape_mut(id).unwrap().flags ^= 1;
+        assert_ne!(first(&longer), first(register));
+        let base = &base[0].1.geometry.as_ref().unwrap().register;
+        assert_eq!(register.shape(id), base.shape(id));
     }
 
     /// A visitor without a registered shape walks across a lot.

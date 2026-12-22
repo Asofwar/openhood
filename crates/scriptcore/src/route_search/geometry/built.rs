@@ -256,10 +256,11 @@ impl LotGeometry {
     fn replace(&mut self, level: i32, at: usize, id: u32, contours: Vec<Contour>) {
         const FILLED: u32 = 0x200;
 
+        // An entry that refers to another shape keeps what it has.
         let record = self.register.record(id);
-        let Some(GeometryData::Shape { slot, .. }) = record.map(|record| record.data) else {
+        if !record.is_some_and(|record| matches!(record.data, GeometryData::Shape { .. })) {
             return;
-        };
+        }
         let root = self.root_square();
         let Some(level) = self.levels.iter_mut().find(|item| item.floor == level) else {
             return;
@@ -276,7 +277,9 @@ impl LotGeometry {
             *metadata |= FILLED;
             level.add_group(root, at as u32, &group, 0.);
         }
-        Arc::make_mut(&mut self.register).shapes_mut()[slot as usize].groups = vec![group];
+        if let Some(shape) = Arc::make_mut(&mut self.register).shape_mut(id) {
+            shape.groups = vec![group];
+        }
     }
 }
 

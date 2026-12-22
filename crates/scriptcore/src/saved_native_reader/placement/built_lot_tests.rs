@@ -301,6 +301,67 @@ fn a_slope_that_is_too_steep_cannot_be_walked_on() {
     });
 }
 
+/// An edit reads one lot again and keeps the tables of the others. They have
+/// to be those of a full read, with the edits of objects on top.
+#[test]
+#[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+fn the_tables_after_each_edit_are_those_of_a_full_read() {
+    options::with_p01(|_| {
+        let place = Place::with(WALL);
+        let current = || {
+            finish_editor_routing();
+            let _ = place.open([3.5, 3.], 0);
+            let package = crate::save_resource_scope::active_package().unwrap();
+            let readers = READERS.lock().unwrap();
+            let reader = readers.active.as_ref().unwrap();
+            let routing = reader.routing.as_ref().unwrap();
+            reader.routes.cache.is_current(&package.unwrap(), routing)
+        };
+        let owners: Vec<u64> = {
+            let readers = READERS.lock().unwrap();
+            let reader = readers.active.as_ref().unwrap();
+            let routing = reader.routing.as_ref().unwrap();
+            let on = |lot: u64| {
+                let objects = reader.world.iter();
+                let mut owners: Vec<u64> = objects
+                    .filter(|object| object.group == lot && routing.has_owner(object.guid))
+                    .map(|object| object.guid)
+                    .collect();
+                owners.sort_unstable();
+                owners.into_iter().next()
+            };
+            let lots = routing.lots.iter().map(|lot| lot.id());
+            let other = lots.filter(|&lot| lot != place.lot).find_map(on);
+            on(place.lot).into_iter().chain(other).collect()
+        };
+        assert_eq!(owners.len(), 2);
+        let hide = |owner, shown| {
+            let mut readers = READERS.lock().unwrap();
+            let routing = readers.active.as_mut().unwrap().routing.as_mut().unwrap();
+            routing.set_footprint_registration(owner, shown);
+        };
+        for &owner in &owners {
+            hide(owner, false);
+        }
+        assert!(current());
+        let across = [place.corner([1, 3]), place.corner([6, 3])];
+        let edit = build_parts(place.lot, &[Part::Wall(WALL, across[0], across[1], 0)]);
+        assert!(current());
+        hide(owners[0], true);
+        assert!(current());
+        edit(false);
+        assert!(current());
+        let [x, z] = place.point([3., 3.]);
+        crate::saved_native_reader::lot_terrain::set_height(place.lot, x, z, 500.);
+        assert!(!place.open([2.5, 2.5], 0));
+        assert!(current());
+        edit(true);
+        assert!(current());
+        hide(owners[1], true);
+        assert!(current());
+    });
+}
+
 /// The route data in our saves is that of the original, so the walls and
 /// floors built before one have to come from the grids.
 #[test]

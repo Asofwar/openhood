@@ -502,7 +502,7 @@ impl SavedWorldRouting {
         }
     }
 
-    fn placement(&self, id: u64) -> Option<&lot_routing::LotPlacement> {
+    pub(crate) fn placement(&self, id: u64) -> Option<&lot_routing::LotPlacement> {
         self.lots.iter().find(|lot| lot.id() == id)
     }
 
