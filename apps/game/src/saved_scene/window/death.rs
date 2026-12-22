@@ -4,11 +4,11 @@
 //! clock. The window only passes the request on: the managed side calls the
 //! game's own entry points and the game decides what follows.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 
 use anyhow::{ensure, Result};
 
-const VARIABLE: &str = "OPENHOOD_LIVE_METEOR";
+pub(super) const VARIABLE: &str = "OPENHOOD_LIVE_METEOR";
 
 /// A day is enough to wait for in a session that somebody watches.
 const MAX_MINUTES: i32 = 1440;
@@ -42,6 +42,23 @@ pub(crate) fn requested(
         "{VARIABLE} cannot be combined with the P01 measurement, which must not change the household"
     );
     Ok((Some(death), None))
+}
+
+/// The valid requests that change the household or its world, as
+/// `variable=value`. The records of such a session name them, so nobody takes
+/// it for an undisturbed one.
+pub(crate) fn interventions(variable: impl Fn(&str) -> Option<OsString>) -> Vec<String> {
+    let value = |name| variable(name).unwrap_or_default();
+    let (death, weather) = (value(VARIABLE), value(super::weather::VARIABLE));
+    let mut found = Vec::new();
+    if let Ok((Some(_), _)) = requested(Some(&death), false) {
+        found.push(format!("{VARIABLE}={}", death.to_string_lossy()));
+    }
+    if let Ok((Some(_), _)) = super::weather::requested(Some(&weather), false) {
+        let name = super::weather::VARIABLE;
+        found.push(format!("{name}={}", weather.to_string_lossy()));
+    }
+    found
 }
 
 fn parse(value: &str) -> Option<LiveDeath> {
@@ -102,5 +119,23 @@ mod tests {
                 assert_eq!(requested(unset, measured).unwrap(), (None, None));
             }
         }
+    }
+
+    #[test]
+    fn the_records_name_only_requests_that_take_effect() {
+        let named = |death: &str, weather: &str| {
+            interventions(|name| {
+                Some(match name {
+                    VARIABLE => death.into(),
+                    _ => weather.into(),
+                })
+            })
+        };
+        assert_eq!(
+            named("kill:5", "storm"),
+            ["OPENHOOD_LIVE_METEOR=kill:5", "OPENHOOD_LIVE_WEATHER=storm"]
+        );
+        assert_eq!(named("0", "rain"), [""; 0]);
+        assert_eq!(interventions(|_| None), [""; 0]);
     }
 }

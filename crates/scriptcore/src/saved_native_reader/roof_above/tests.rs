@@ -152,11 +152,7 @@ fn the_greenhouse_uses_a_strict_horizontal_circle() {
     assert!(!inside_circle(point(6.99), centre));
 }
 
-#[test]
-fn live_query_resolves_a_lot_and_returns_false_in_open_world_space() -> Result<()> {
-    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
-    assert_eq!(at_position([0.49, 5., 0.875]), 0);
-    let _resources = mount_saved_world(with_roof()?.into(), None, None)?;
+fn mount_lot() -> Result<SavedNativeReader> {
     let mut routing = routing_fixture(0, false);
     let mut location = Fixture::on_floor(0).bytes();
     location[20..28].copy_from_slice(&ID.to_le_bytes());
@@ -164,7 +160,7 @@ fn live_query_resolves_a_lot_and_returns_false_in_open_world_space() -> Result<(
         .lots
         .push(oh_formats::lot_routing::parse(&location)?.placement());
     routing.extents = Some([0., 0., 16., 16.]);
-    let reader = SavedNativeReader::mount(
+    SavedNativeReader::mount(
         NativeObjects::from_saved([])?,
         [],
         vec![],
@@ -172,12 +168,44 @@ fn live_query_resolves_a_lot_and_returns_false_in_open_world_space() -> Result<(
         vec![],
         Default::default(),
         Some(routing),
-    )?;
+    )
+}
+
+#[test]
+fn live_query_resolves_a_lot_and_returns_false_in_open_world_space() -> Result<()> {
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    assert_eq!(at_position([0.49, 5., 0.875]), 0);
+    let _resources = mount_saved_world(with_roof()?.into(), None, None)?;
+    let reader = mount_lot()?;
     assert_eq!(at_position([0.49, 5., 0.875]), 1);
     assert_eq!(at_position([0.49, 8., 0.875]), 0);
     assert_eq!(at_position([0.5, 5., 0.125]), 1);
     assert_eq!(at_position([7., 5., 7.]), 0);
+    // The trace gives the same answers in one value.
+    for position in [[0.49, 5., 0.875], [0.49, 8., 0.875], [7., 5., 7.]] {
+        assert_eq!(traced(position) >> 2, 1 + i32::from(at_position(position)));
+    }
+    assert_eq!(traced([-50., 5., -50.]), 2 + 4);
     assert!(reader.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+/// A refused call can end the session, so a trace must not record one.
+#[test]
+fn the_trace_leaves_no_refusal_where_the_game_would() -> Result<()> {
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    // The lot has a location but no resources.
+    let empty = Package::from_bytes(PackageWriter::new().finish()?)?;
+    let _resources = mount_saved_world(empty.into(), None, None)?;
+    let reader = mount_lot()?;
+    assert_eq!(traced([0.5, 5., 0.5]), 0);
+    assert!(reader.unsupported_calls()?.is_empty());
+    assert_eq!(at_position([0.5, 5., 0.5]), 0);
+    assert_eq!(
+        crate::saved_native_reader::is_position_outside([0.5, 5., 0.5]),
+        0
+    );
+    assert_eq!(reader.unsupported_calls()?.len(), 2);
     Ok(())
 }
 

@@ -168,6 +168,10 @@ pub(crate) fn run(
         "Script boot trace"
     };
     writeln!(report, "# {title}\n\n{outcome}.")?;
+    if capture.live {
+        let requests = crate::saved_scene::interventions(|name| env::var_os(name));
+        write_interventions(&mut report, &requests)?;
+    }
     if capture.saved && !saved_profile_path.is_file() {
         writeln!(report, "\nNo completed 50-hour profiling window.")?;
     }
@@ -435,9 +439,36 @@ fn summarize(
     Ok(())
 }
 
+/// Says that the session did not run undisturbed. The parent writes it, so it
+/// is there after a crash as well.
+fn write_interventions(report: &mut impl Write, requests: &[String]) -> std::io::Result<()> {
+    if !requests.is_empty() {
+        writeln!(report, "\nChanged by developer requests, not a clean run\n")?;
+    }
+    for request in requests {
+        writeln!(report, "    {request}")?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::summarize;
+    use super::{summarize, write_interventions};
+
+    #[test]
+    fn the_report_names_a_requested_death() -> anyhow::Result<()> {
+        let written = |requests: &[String]| {
+            let mut report = Vec::new();
+            write_interventions(&mut report, requests).map(|()| report)
+        };
+        assert!(written(&[])?.is_empty());
+        let report = String::from_utf8(written(&["OPENHOOD_LIVE_METEOR=kill:5".into()])?)?;
+        assert!(
+            report.contains("not a clean run")
+                && report.contains("    OPENHOOD_LIVE_METEOR=kill:5\n")
+        );
+        Ok(())
+    }
 
     #[test]
     fn handles_only_truncated_timeout_tail_and_keeps_file_order() -> anyhow::Result<()> {

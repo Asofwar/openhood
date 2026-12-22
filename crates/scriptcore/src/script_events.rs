@@ -84,6 +84,12 @@ pub(crate) fn object_event(event: u32, object: u64, lot: u64, level: i32, room: 
     }
 }
 
+/// The two shelter answers for a developer trace, see `roof_above::traced`.
+#[no_mangle]
+pub extern "system" fn oh_world_shelter_v1(x: f32, y: f32, z: f32) -> i32 {
+    crate::saved_native_reader::roof_above::traced([x, y, z])
+}
+
 type Intersection = extern "system" fn(u64, u64, &[[f32; 4]; 4]) -> i32;
 static INTERSECTION: OnceLock<Intersection> = OnceLock::new();
 
