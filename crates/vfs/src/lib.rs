@@ -608,18 +608,24 @@ fn mount_order(path: &Path) -> Vec<String> {
 }
 
 fn find_packages(path: &Path) -> Result<Vec<PathBuf>> {
-    Ok(walk_packages(path).collect::<Result<_, _>>()?)
+    Ok(by_name(walk_packages(path).collect::<Result<_, _>>()?))
+}
+
+/// The order decides which of two equal files wins, and not every file
+/// system lists a directory by name.
+fn by_name(mut paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    paths.sort_by_cached_key(|path| mount_order(path));
+    paths
 }
 
 /// The packages under a folder of the player, without the folders that
 /// cannot be read.
 fn find_user_packages(path: &Path) -> Vec<PathBuf> {
-    walk_packages(path)
-        .filter_map(|item| {
-            item.map_err(|error| log_once(format!("VFS_FOLDER_SKIPPED error={error}")))
-                .ok()
-        })
-        .collect()
+    let readable = walk_packages(path).filter_map(|item| {
+        item.map_err(|error| log_once(format!("VFS_FOLDER_SKIPPED error={error}")))
+            .ok()
+    });
+    by_name(readable.collect())
 }
 
 fn walk_packages(path: &Path) -> impl Iterator<Item = walkdir::Result<PathBuf>> {

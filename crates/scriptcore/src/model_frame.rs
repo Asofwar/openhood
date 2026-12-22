@@ -23,22 +23,24 @@ pub struct CreatedModelV1 {
 pub type ModelSinkV1 = extern "system" fn(*mut c_void, *const CreatedModelV1);
 pub type VisitModelFrameV1 = extern "system" fn(u64, Option<ModelSinkV1>, *mut c_void) -> i32;
 
-/// Version 3 carries both animation vectors, the current shader clock and the
-/// object's catalog key, whose type is zero when the key is unknown.
+/// Version 4 carries both animation vectors, the current shader clock, the
+/// object's catalog key, whose type is zero when the key is unknown, and the
+/// object whose slot it stands in, or zero.
 /// The presence flag distinguishes a removed effect from a zeroed payload.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct CreatedModelV3 {
+pub struct CreatedModelV4 {
     pub model: CreatedModelV1,
     pub has_meteor: u32,
     pub meteor: [f32; 8],
     pub catalog_type: u32,
     pub catalog_group: u32,
     pub catalog_instance: u64,
+    pub parent: u64,
 }
 
-pub type ModelSinkV3 = extern "system" fn(*mut c_void, *const CreatedModelV3);
-pub type VisitModelFrameV3 = extern "system" fn(u64, Option<ModelSinkV3>, *mut c_void) -> i32;
+pub type ModelSinkV4 = extern "system" fn(*mut c_void, *const CreatedModelV4);
+pub type VisitModelFrameV4 = extern "system" fn(u64, Option<ModelSinkV4>, *mut c_void) -> i32;
 
 /// Visible model attached to a live actor, including persisted non-occupying slots.
 #[repr(C)]
@@ -120,13 +122,13 @@ pub extern "system" fn oh_saved_visit_model_frame_v1(
     visit_models(lot, |node| sink(context, &node.model))
 }
 
-/// Like V1, V3 lends the node only for the duration of the callback.
+/// Like V1, V4 lends the node only for the duration of the callback.
 #[cfg(native_stubs)]
 #[allow(unsafe_code)]
 #[no_mangle]
-pub extern "system" fn oh_saved_visit_model_frame_v3(
+pub extern "system" fn oh_saved_visit_model_frame_v4(
     lot: u64,
-    sink: Option<ModelSinkV3>,
+    sink: Option<ModelSinkV4>,
     context: *mut c_void,
 ) -> i32 {
     let Some(sink) = sink.filter(|_| lot != 0) else {
@@ -136,7 +138,7 @@ pub extern "system" fn oh_saved_visit_model_frame_v3(
 }
 
 #[cfg(native_stubs)]
-fn visit_models(lot: u64, sink: impl Fn(&CreatedModelV3)) -> i32 {
+fn visit_models(lot: u64, sink: impl Fn(&CreatedModelV4)) -> i32 {
     let Some(nodes) = crate::saved_native_reader::scene_entry::frame(lot) else {
         return -1;
     };

@@ -676,9 +676,11 @@ pub extern "system" fn oh_task_wait_scene_readiness(mask: u32) -> i8 {
     }
 }
 
+/// The longest sleep. It lasts until a wake.
+const PARKED_SLEEP: u32 = 0xffff_fc17;
+
 /// The original adapter uses zero for a yield and reserves the upper delay range for a wake.
 pub(crate) fn legacy_sleep(delay: u32) -> i8 {
-    const PARKED_SLEEP: u32 = 0xffff_fc17;
     // This is a gate on script yields. Scheduler coordination such as
     // releasing a permit for a frame or retiring a worker is independent.
     if YIELDING_DISABLED.load(std::sync::atomic::Ordering::Relaxed) {
