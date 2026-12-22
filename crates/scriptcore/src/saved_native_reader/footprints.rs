@@ -795,9 +795,7 @@ pub(crate) fn enable(guid: u64, name: u32, enable: bool) -> i32 {
                     let Some(lanes) = lanes else {
                         return Ok(false);
                     };
-                    if lanes.named_areas(name).next().is_none() {
-                        return Err("no_lane");
-                    }
+                    // As for any object, a name without an area switches none.
                     Ok(lanes.enable(name, enable))
                 });
                 let changed = changed.map_err(|refused| cause = refused).ok()?;
@@ -919,8 +917,8 @@ mod tests {
     #[test]
     fn the_trace_names_the_object_the_area_and_the_cause() {
         assert_eq!(
-            enable_line(0x1F, Some(2295), 0xAB, true, Err("no_lane")),
-            "ROUTE_NOTE stage=footprint enable_refused=000000000000001F catalog=2295 area=000000AB enable=true cause=no_lane"
+            enable_line(0x1F, Some(2295), 0xAB, true, Err("no_slots")),
+            "ROUTE_NOTE stage=footprint enable_refused=000000000000001F catalog=2295 area=000000AB enable=true cause=no_slots"
         );
         assert_eq!(
             enable_line(0x1F, None, 0xAB, false, Ok(())),
