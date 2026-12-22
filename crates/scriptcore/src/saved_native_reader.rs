@@ -240,6 +240,9 @@ pub(crate) struct Reader {
     /// Samples already refused because the mixer could not decode them.
     #[cfg(native_stubs)]
     failed_samples: HashSet<String>,
+    /// Names and checks of the clip sounds already reported as unplayable.
+    #[cfg(native_stubs)]
+    clip_sound_failures: HashSet<(String, String)>,
     /// Sounds made by `Audio_CreateSoundImpl` that wait for
     /// `Audio_StartSoundByIdImpl`, with the event's name and voice; `None`
     /// when the create made no sound.
@@ -825,6 +828,8 @@ impl SavedNativeReader {
             sound_sources: Default::default(),
             #[cfg(native_stubs)]
             failed_samples: Default::default(),
+            #[cfg(native_stubs)]
+            clip_sound_failures: HashSet::new(),
             #[cfg(native_stubs)]
             created_sounds: HashMap::new(),
             #[cfg(native_stubs)]
@@ -4356,7 +4361,14 @@ impl SoundRequest<'_> {
             return;
         }
         let of_clip = self.entry == CLIP_SOUND;
-        if of_clip || sacs::query_trace() {
+        // Clips repeat, so each of their sounds is reported once.
+        let shown = if of_clip {
+            let failure = (self.name.to_owned(), check.to_owned());
+            reader.clip_sound_failures.insert(failure)
+        } else {
+            sacs::query_trace()
+        };
+        if shown {
             eprintln!("{}", self.refusal_line(check, &detail()));
         }
         if !of_clip {

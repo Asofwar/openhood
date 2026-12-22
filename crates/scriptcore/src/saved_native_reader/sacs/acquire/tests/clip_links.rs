@@ -554,6 +554,11 @@ fn a_sound_that_cannot_be_built_does_not_stop_the_session() -> Result<()> {
     // Refusals only count in a world that is about to run.
     assert!(reader::begin_initialization(world));
     enter(handle);
+    let reported = || active(|reader| reader.clip_sound_failures.len());
+    assert_eq!(reported(), 1);
+    sacs::enter_sacs_state(handle, SOURCE, IDLE);
+    enter(handle);
+    assert_eq!(reported(), 1);
     assert_eq!(unsupported(), [""; 0]);
     Ok(())
 }
