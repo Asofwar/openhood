@@ -601,7 +601,7 @@ pub(crate) fn replace_doors(step: usize) -> Vec<DoorPlans> {
         assert!(!set_front_door(lot, copy, 1));
         tool_edit::restore_suspended(sold);
         assert_same(&passages(lot, copy), &saved);
-        drop(tool_edit::suspend(copy));
+        let _ = tool_edit::suspend(copy);
         tool_edit::restore_suspended(suspended);
         assert_same(&passages(lot, door), &saved);
         assert_eq!(walk(door), with_saved, "{door:016X}");

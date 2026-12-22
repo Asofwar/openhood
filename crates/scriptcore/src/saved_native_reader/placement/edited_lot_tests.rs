@@ -387,11 +387,10 @@ fn doors_placed_before_a_save_have_their_passages_after_it() {
         let owned = routing.portals_for_owner(lot, owner);
         // The save rounds the poses.
         let round = |p: &lot_routing::PortalCost| {
-            let ends = [p.start, p.end].map(|end| {
+            [p.start, p.end].map(|end| {
                 let place = [end.x, end.z].map(|v| (v * 100.).round() as i32);
                 (place, end.level)
-            });
-            ends
+            })
         };
         let mut owned: Vec<_> = owned.map(round).collect();
         owned.sort_unstable();

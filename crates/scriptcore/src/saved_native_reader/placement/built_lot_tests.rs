@@ -347,7 +347,8 @@ fn stairs_beside_a_new_wall_can_still_be_climbed() {
             routing.lots.iter().map(|lot| lot.id()).collect()
         };
         // The start, the end upstairs and the ends of the wall.
-        let ways: Vec<(u64, [f32; 2], [f32; 2], [[i32; 2]; 2])> = in_world(|world| {
+        type Way = (u64, [f32; 2], [f32; 2], [[i32; 2]; 2]);
+        let ways: Vec<Way> = in_world(|world| {
             let mut ways = Vec::new();
             for id in lots {
                 let Some(map) = world.lot_portals(id, None) else {

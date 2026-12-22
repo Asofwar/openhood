@@ -448,10 +448,10 @@ mod tests {
     fn contours_away_from_a_change_stay_as_they_were_saved() {
         let far: Contour = vec![[0.02, 0.98], [0.02, 0.02], [0.98, 0.02], [0.98, 0.98]];
         let old = Tiles::of(SIZE, [&far]);
-        assert_eq!(patched(&[far.clone()], &old, &old, LEDGE), None);
+        assert_eq!(patched(std::slice::from_ref(&far), &old, &old, LEDGE), None);
         let mut new = old.clone();
         new.set([4, 4], WHOLE);
-        let made = patched(&[far.clone()], &old, &new, LEDGE).unwrap();
+        let made = patched(std::slice::from_ref(&far), &old, &new, LEDGE).unwrap();
         assert_eq!(made.len(), 2);
         assert_eq!(made[0], far);
     }
