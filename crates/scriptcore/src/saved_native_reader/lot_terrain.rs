@@ -104,13 +104,14 @@ fn bytes(package: &Package, key: Tgi) -> Result<Option<Vec<u8>>> {
         .map_err(Into::into)
 }
 
+/// Whether the lot admits the edit, even one that changes nothing.
 fn edit(
     reader: &mut Reader,
     package: &Arc<Package>,
     id: u64,
     xz: [f32; 2],
     height: f32,
-) -> Result<()> {
+) -> Result<bool> {
     let description = bytes(
         package,
         Tgi {
@@ -132,7 +133,7 @@ fn edit(
         || point[1] == 0
         || point[1] >= depth
     {
-        return Ok(());
+        return Ok(false);
     }
     let layer = u32::try_from(-i64::from(lowest))?;
     let levels = u32::try_from(i64::from(highest) - i64::from(lowest) + 1)?;
@@ -149,7 +150,7 @@ fn edit(
     );
     let old = grid.vertex(point, layer).context("missing ground vertex")?;
     if !constraints::allowed(package, id, &grid, point, layer, old, target)? {
-        return Ok(());
+        return Ok(false);
     }
     let mut water = bytes(package, water_key)?;
     let row = point[0] as usize * nz as usize + point[1] as usize;
@@ -164,7 +165,7 @@ fn edit(
         }
     }
     if !changed {
-        return Ok(());
+        return Ok(true);
     }
     let initial = (!reader.terrain_edits.contains_key(&id))
         .then(|| Surface::read(&grid, layer, desc.dimensions))
@@ -188,7 +189,7 @@ fn edit(
     if let Some(surface) = reader.terrain_edits.get_mut(&id) {
         surface.update(point, target);
     }
-    Ok(())
+    Ok(true)
 }
 
 pub(crate) fn set_height(id: u64, x: f32, z: f32, height: f32) {
@@ -207,5 +208,9 @@ pub(crate) fn set_height(id: u64, x: f32, z: f32, height: f32) {
         .and_then(|package| edit(reader, &package, id, [x, z], height));
     if result.is_err() {
         record_unimplemented_in(reader, "World_LotSetTerrainHeightImpl");
+    }
+    drop(readers);
+    if matches!(result, Ok(true)) {
+        crate::script_events::lot_event(15, id, 0);
     }
 }

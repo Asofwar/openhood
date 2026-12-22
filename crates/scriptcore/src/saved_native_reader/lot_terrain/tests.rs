@@ -7,6 +7,7 @@ use crate::{
         lot_queries::level_height, terrain_height, SavedNativeReader, TEST_WORLD,
     },
     saved_world_routing::routing_fixture,
+    script_events::take_lot_events,
 };
 use oh_dbpf::PackageWriter;
 use oh_world::native_objects::NativeObjects;
@@ -101,6 +102,7 @@ fn consecutive_edits_update_both_grids_search_and_one_frame_snapshot() -> Result
     let reader = mount()?;
     assert_eq!(level_height(1., 1., 0), 5.);
     let mut expected = [0.; 42];
+    take_lot_events();
     for z in 1..=4 {
         for x in 1..=4 {
             let local = -(x + z * 4) as f32 / 16.;
@@ -110,6 +112,10 @@ fn consecutive_edits_update_both_grids_search_and_one_frame_snapshot() -> Result
             expected[(z * 7 + x) as usize] = local;
         }
     }
+    assert_eq!(take_lot_events(), [(15, ID, 0); 16]);
+    // A permitted edit counts even when the ground already has that height.
+    set_height(ID, 1., 1., expected[8] + 5.);
+    assert_eq!(take_lot_events(), [(15, ID, 0)]);
     let mut output = [0.; 42];
     let revision = copy(0, &mut output);
     assert_eq!(revision, 16);
@@ -144,6 +150,7 @@ fn floor_coverage_rim_and_height_limits_refuse_edits_without_an_unsupported_call
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let _resources = mount_saved_world(base.clone(), None, None)?;
     let reader = mount()?;
+    take_lot_events();
     for z in 1..=4 {
         for x in 1..=4 {
             set_height(ID, x as f32, z as f32, 4.);
@@ -157,7 +164,9 @@ fn floor_coverage_rim_and_height_limits_refuse_edits_without_an_unsupported_call
     set_height(ID + 1, 5., 1., 4.);
     assert!(Arc::ptr_eq(&base, &active_package()?.unwrap()));
     assert_eq!(copy(0, &mut [0.; 42]), 0);
+    assert_eq!(take_lot_events(), []);
     set_height(ID, 5., 1., 4.);
+    assert_eq!(take_lot_events(), [(15, ID, 0)]);
     assert_eq!(level_height(5., 1., 0), 4.);
     assert!(reader.unsupported_calls()?.is_empty());
     Ok(())

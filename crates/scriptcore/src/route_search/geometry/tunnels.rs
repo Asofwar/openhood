@@ -135,7 +135,7 @@ impl LotGeometry {
         cache: &PortalCheckCache,
         raw: bool,
     ) -> Result<Option<(LevelGeometryRef, ShapeInfo<'a>)>, Unsupported> {
-        if let Some(&(owner, _)) = self.unknown(index) {
+        if let Some(&(owner, ..)) = self.unknown(index) {
             return cache
                 .excepts(owner)
                 .then_some(None)

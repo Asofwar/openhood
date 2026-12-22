@@ -36,6 +36,36 @@ pub fn contains(mut shape: RoofShape, lot: Point, point: Point, eaves: bool) -> 
     }
 }
 
+/// Whether the piece keeps rain and snow off the point: its outline
+/// without eaves. A round piece uses an octagon of whole tiles instead of
+/// its rim, an odd number of tiles wide around the middle of a tile. A
+/// mansard with a flat top measures its longer side, the others their x.
+pub fn shelters(shape: RoofShape, lot: Point, point: Point) -> bool {
+    if !matches!(shape.kind, 7..=9 | 22 | 29 | 30) {
+        return contains(shape, lot, point, false);
+    }
+    let round = round_geometry(shape, lot);
+    let centre = round
+        .centre
+        .map(|v| if v.fract() == 0. { v + 0.5 } else { v });
+    let [lo, hi] = round_bounds(shape, lot);
+    let [x, z] = [0, 1].map(|i| hi[i] - lo[i]);
+    let width = match (shape.kind, round.cap) {
+        (7 | 8, _) => x - 1.,
+        (_, Some(_)) => x.max(z),
+        _ => x,
+    };
+    let across = f64::from(std::f32::consts::SQRT_2) * f64::from(width);
+    let mut tiles = across.floor();
+    if tiles % 2. == 0. {
+        tiles -= 1.;
+    }
+    let long = (tiles * 0.5) as f32;
+    let short = long - (tiles / 3.).floor() as f32;
+    let local = [0, 1].map(|i| point[i] - centre[i]);
+    fan(long, short, local, None)
+}
+
 fn side(a: Point, b: Point, p: Point) -> f32 {
     (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])
 }
@@ -43,6 +73,15 @@ fn side(a: Point, b: Point, p: Point) -> f32 {
 /// Diagonal pieces use two diamonds. The expanded left tip has an
 /// inward centimetre bias, while the three other tips point outwards.
 fn diagonal(shape: RoofShape, point: Point, eaves: bool) -> bool {
+    diamond(shape, point, 1., 0.01) && (eaves || diamond(shape, point, 0., 0.01))
+}
+
+/// The expanded outline of a diagonal piece without the tolerance.
+pub(super) fn exact_diagonal(shape: RoofShape, point: Point) -> bool {
+    diamond(shape, point, 1., 0.)
+}
+
+fn diamond(shape: RoofShape, point: Point, reach: f32, margin: f32) -> bool {
     let ([x, z], [u, v]) = roof_order(shape.start, shape.end);
     let a = [(x + z + u - v) * 0.5, (x + z - u + v) * 0.5];
     let b = [(x - z + u + v) * 0.5, (z - x + u + v) * 0.5];
@@ -51,21 +90,18 @@ fn diagonal(shape: RoofShape, point: Point, eaves: bool) -> bool {
     } else {
         [[x, z], a, [u, v], b]
     };
-    let inside = |reach: f32| {
-        let left = [
-            left[0] - reach + if reach == 0. { -0.01 } else { 0.01 },
-            left[1],
-        ];
-        let right = [right[0] + reach + 0.01, right[1]];
-        let top = [top[0], top[1] - reach - 0.01];
-        let bottom = [bottom[0], bottom[1] + reach + 0.01];
-        if side(left, right, point) < 0. {
-            side(left, top, point) >= 0. && side(top, right, point) >= 0.
-        } else {
-            side(right, bottom, point) >= 0. && side(bottom, left, point) >= 0.
-        }
-    };
-    inside(1.) && (eaves || inside(0.))
+    let left = [
+        left[0] - reach + if reach == 0. { -margin } else { margin },
+        left[1],
+    ];
+    let right = [right[0] + reach + margin, right[1]];
+    let top = [top[0], top[1] - reach - margin];
+    let bottom = [bottom[0], bottom[1] + reach + margin];
+    if side(left, right, point) < 0. {
+        side(left, top, point) >= 0. && side(top, right, point) >= 0.
+    } else {
+        side(right, bottom, point) >= 0. && side(bottom, left, point) >= 0.
+    }
 }
 
 fn length([x, z]: Point) -> f64 {
@@ -110,16 +146,23 @@ pub(super) struct Round {
     pub(super) cap: Option<Point>,
 }
 
-pub(super) fn round_geometry(shape: RoofShape, lot: Point) -> Round {
-    let mansard = matches!(shape.kind, 29 | 30)
-        && (0..2).any(|i| (shape.start[i] - shape.end[i]).abs() >= 9.);
+/// The authored rectangle with its eaves, cut at the lot.
+fn round_bounds(shape: RoofShape, lot: Point) -> [Point; 2] {
     let reach = if matches!(shape.kind, 22 | 29) {
         PAGODA_OVERHANG
     } else {
         0.5
     };
-    let lo = [0, 1].map(|i| (shape.start[i].min(shape.end[i]) - reach).max(0.));
-    let hi = [0, 1].map(|i| (shape.start[i].max(shape.end[i]) + reach).min(lot[i]));
+    [
+        [0, 1].map(|i| (shape.start[i].min(shape.end[i]) - reach).max(0.)),
+        [0, 1].map(|i| (shape.start[i].max(shape.end[i]) + reach).min(lot[i])),
+    ]
+}
+
+pub(super) fn round_geometry(shape: RoofShape, lot: Point) -> Round {
+    let mansard = matches!(shape.kind, 29 | 30)
+        && (0..2).any(|i| (shape.start[i] - shape.end[i]).abs() >= 9.);
+    let [lo, hi] = round_bounds(shape, lot);
     let size = [0, 1].map(|i| hi[i] - lo[i]);
     if mansard {
         let width = size[0].max(size[1]);

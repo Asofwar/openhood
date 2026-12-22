@@ -416,6 +416,10 @@ pub(crate) struct Reader {
     /// Saved and registered shape poses of moved or hidden routing owners.
     #[cfg(native_stubs)]
     shape_poses: HashMap<u64, motion::ShapePose>,
+    /// The areas on the lanes of platforms and pools that scripts have
+    /// switched. The engine builds them, so no resource describes them.
+    #[cfg(native_stubs)]
+    pub(crate) lanes: HashMap<u64, crate::footprints::FootprintState>,
     /// Owners moved without carrying their shapes, for the trace only.
     #[cfg(native_stubs)]
     footprint_lag: HashMap<u64, motion::FootprintLag>,
@@ -984,6 +988,8 @@ impl SavedNativeReader {
             tree_bounds: HashMap::new(),
             #[cfg(native_stubs)]
             shape_poses: HashMap::new(),
+            #[cfg(native_stubs)]
+            lanes: HashMap::new(),
             #[cfg(native_stubs)]
             footprint_lag: HashMap::new(),
             #[cfg(native_stubs)]
@@ -2269,7 +2275,7 @@ pub(super) fn has_scene_object(guid: u64) -> bool {
 pub(super) fn sim_frame(lot: u64) -> Option<Vec<crate::sim_frame::publish::Node>> {
     let private = crate::windows::scene::attached_objects();
     sim_nodes(|reader, guid| {
-        if private.contains(&guid) || !scene_entry::model_visible(reader, guid) {
+        if private.contains(&guid) || !scene_entry::model_present(reader, guid) {
             return None;
         }
         // Slot parents and global placement groups can change the rendering lot.
@@ -2278,7 +2284,7 @@ pub(super) fn sim_frame(lot: u64) -> Option<Vec<crate::sim_frame::publish::Node>
             .world
             .world_pose(guid)
             .map(|pose| [pose.x_axis(), pose.up, pose.z_axis(), pose.position]);
-        Some((level, world))
+        Some((level, world, scene_entry::opacity(reader, guid)))
     })
 }
 
@@ -2292,27 +2298,39 @@ pub(super) fn private_sim_frame(objects: &[u64]) -> Option<Vec<crate::sim_frame:
                 .world
                 .model_draw_state(guid)
                 .is_some_and(|m| m.do_not_draw))
-        .then_some((0, Some(origin)))
+        .then_some((0, Some(origin), 1.))
     })?;
     nodes.sort_by_key(|node| objects.iter().position(|&guid| guid == node.guid));
     Some(nodes)
 }
 
+/// The models of Sims for their portraits. Those need neither a place in the
+/// world nor a lot that is drawn, so a Sim at work has one too.
 #[cfg(native_stubs)]
-pub(super) fn sculpture_pose(owner: u64) -> Option<crate::sim_frame::publish::Node> {
-    sim_nodes(|_, guid| (owner == guid).then_some((0, None)))?.pop()
+pub(super) fn portrait_sims(sims: &[u64]) -> Option<Vec<crate::sim_frame::publish::Node>> {
+    let origin = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.], [0.; 3]];
+    sim_nodes(|_, guid| sims.contains(&guid).then_some((0, Some(origin), 1.)))
 }
 
 #[cfg(native_stubs)]
+pub(super) fn sculpture_pose(owner: u64) -> Option<crate::sim_frame::publish::Node> {
+    sim_nodes(|_, guid| (owner == guid).then_some((0, None, 1.)))?.pop()
+}
+
+/// A Sim's floor, its place in the world and its opacity.
+#[cfg(native_stubs)]
+type SimPlacement = (i32, Option<[[f32; 3]; 4]>, f32);
+
+#[cfg(native_stubs)]
 fn sim_nodes(
-    placement: impl Fn(&Reader, u64) -> Option<(i32, Option<[[f32; 3]; 4]>)>,
+    placement: impl Fn(&Reader, u64) -> Option<SimPlacement>,
 ) -> Option<Vec<crate::sim_frame::publish::Node>> {
     let readers = READERS.lock().ok()?;
     let Some(reader) = readers.active.as_ref() else {
         return Some(Vec::new());
     };
     Some(crate::sim_models::snapshot(reader.handle, |guid, state| {
-        let (level, world) = placement(reader, guid)?;
+        let (level, world, opacity) = placement(reader, guid)?;
         let object = reader.world.handle_for_guid(guid)?;
         let handle = match state {
             crate::sim_models::State::Built(model) => model.frame_handle,
@@ -2342,6 +2360,7 @@ fn sim_nodes(
                 .and_then(|item| item.samples())
                 .unwrap_or_default(),
             state: state.clone(),
+            opacity,
         })
     }))
 }
@@ -2819,6 +2838,9 @@ fn destroy_dynamic_in(reader: &mut Reader, guid: u64) -> Option<bool> {
     if !reader.world.remove_dynamic(handle) {
         return refuse(reader, &"the world kept the object");
     }
+    if let Some(routing) = reader.routing.as_mut() {
+        routing.withdraw_created(guid);
+    }
     reader.object_tuning.forget(guid);
     reader.hand.forget(guid);
     world_weather::forget(reader, guid);
@@ -2978,6 +3000,7 @@ fn destroy_saved_in(reader: &mut Reader, guid: u64) -> Result<Option<bool>> {
     reader.footprints.remove(&guid);
     reader.footprint_lag.remove(&guid);
     reader.shape_poses.remove(&guid);
+    reader.lanes.remove(&guid);
     reader.components.remove(&guid);
     crate::sim_models::forget(guid);
     reader.animation_rigs.remove(&guid);
@@ -3132,6 +3155,7 @@ pub(crate) fn add_object_to_manager(guid: u64) {
     // Saved Audio still needs to know if the object left its manager previously.
     let pending = scene_entry::enter(reader, guid, ENTRY);
     reader.unmanaged.remove(&guid);
+    motion::place_created(reader, guid);
     let world = reader.handle;
     drop(readers);
     resume_object_sounds(world, guid, pending);
@@ -3232,6 +3256,15 @@ fn index_managed_body(reader: &mut Reader, handle: u32, guid: u64) {
     }
 }
 
+/// The matrix of the routing data and the lot's own frame round differently,
+/// by under half a millimetre in a saved world. TS3W goes by the frame, so it
+/// decides within this distance of an edge. Farther away both agree and the
+/// lot resource need not be read, as some callers ask every frame.
+#[cfg(native_stubs)]
+const LOT_EDGE: f32 = 0.01;
+
+/// The manager of a world position: the lot there, as [`saved_frame_lot`]
+/// finds it, or the global one.
 #[cfg(native_stubs)]
 fn manager_for_position(
     global: u64,
@@ -3260,11 +3293,17 @@ fn manager_for_position(
         if min_x != -0.5 || min_z != -0.5 || width.fract() != 0.0 || depth.fract() != 0.0 {
             return None;
         }
-        let [x, _, z] = lot.world_to_local([x, 0.0, z]);
-        if (0.0..=width).contains(&x)
-            && (0.0..=depth).contains(&z)
-            && selected.replace(lot.id()).is_some()
-        {
+        let [local_x, _, local_z] = lot.world_to_local([x, 0.0, z]);
+        let sides = [local_x, width - local_x, local_z, depth - local_z];
+        let inside = sides.into_iter().fold(f32::INFINITY, f32::min);
+        let package = (inside.abs() < LOT_EDGE).then(crate::save_resource_scope::active_package);
+        let holds = match package.transpose().ok()?.flatten() {
+            Some(package) => {
+                crate::save_handles::lot_frame_holds(&package, lot.id(), position).ok()?
+            }
+            None => inside >= 0.,
+        };
+        if holds && selected.replace(lot.id()).is_some() {
             return None;
         }
     }
@@ -3609,26 +3648,6 @@ const OUTSIDE_WORLD_HEIGHT: f32 = -100.;
 
 #[cfg(native_stubs)]
 type SavedPointLot = (std::sync::Arc<oh_dbpf::Package>, u64);
-
-#[cfg(native_stubs)]
-fn saved_point_lot(position: [f32; 3]) -> Option<Option<SavedPointLot>> {
-    if !position[0].is_finite() || !position[2].is_finite() {
-        return Some(None);
-    }
-    let Some(package) = crate::save_resource_scope::active_package().ok()? else {
-        return Some(None);
-    };
-    let readers = READERS.lock().ok()?;
-    let reader = readers.active.as_ref()?;
-    let lot = manager_for_position(
-        reader.global_object_group,
-        &reader.lot_ids,
-        reader.routing.as_ref(),
-        0,
-        position,
-    )?;
-    Some((lot != reader.global_object_group).then_some((package, lot)))
-}
 
 /// The lot `World_GetLotLocationImpl` reports for a world position, or the
 /// name of the check that could not decide it. `Ok(None)` is a point on no lot.
@@ -4228,10 +4247,11 @@ pub(crate) fn remove_object_from_manager(guid: u64) {
     // Both global and lot managers send the footprint exit (0x0A) before
     // scene exit (0x0C). A global object can still own shapes on a lot.
     let manager = manager_of_object(reader, guid);
+    let created = motion::builds_shape(reader, guid);
     if let Some(routing) = reader
         .routing
         .as_mut()
-        .filter(|routing| routing.has_owner(guid))
+        .filter(|routing| !created && routing.has_owner(guid))
     {
         let sends_exit = manager.is_some_and(|id| {
             id != 0 && (id == reader.global_object_group || reader.lot_ids.contains(&id))
@@ -4253,6 +4273,7 @@ pub(crate) fn remove_object_from_manager(guid: u64) {
     reader.spatial_guids.retain(|&candidate| candidate != guid);
     reader.object_tuning.forget(guid);
     reader.unmanaged.insert(guid, false);
+    motion::place_created(reader, guid);
     reader.query_revision = reader.query_revision.wrapping_add(1);
 }
 
@@ -5905,7 +5926,7 @@ pub(crate) fn object_position(guid: u64) -> [f32; 3] {
             return Some(Some(if dynamic.has_transform {
                 reader
                     .world
-                    .world_pose(guid)
+                    .transform_pose(guid)
                     .map_or(DETACHED_POSITION, |pose| pose.position)
             } else {
                 [0.; 3]
@@ -5916,7 +5937,7 @@ pub(crate) fn object_position(guid: u64) -> [f32; 3] {
         if object.transform.is_none() {
             return Some(Some([0.0; 3]));
         }
-        Some(world.world_pose(guid).map(|pose| pose.position))
+        Some(world.transform_pose(guid).map(|pose| pose.position))
     })();
     match position {
         None => [0.0; 3],
@@ -5928,7 +5949,7 @@ pub(crate) fn object_position(guid: u64) -> [f32; 3] {
     }
 }
 
-/// World pose of a saved or created object for the transform queries.
+/// Transform pose of a saved or created object for the transform queries.
 ///
 /// `Ok(None)` is an absent object or one without Transform, for which the
 /// original returns its defaults. `Err` is a pose OpenHood cannot resolve.
@@ -5942,13 +5963,24 @@ pub(crate) fn queried_pose(
     let Some(reader) = readers.active.as_ref() else {
         return Ok(None);
     };
-    queried_pose_in(reader, guid)
+    display_pose(reader, guid)
 }
 
+/// The shown pose, which follows animated joints, with the results of
+/// [`queried_pose`].
 #[cfg(native_stubs)]
 fn queried_pose_in(
     reader: &Reader,
     guid: u64,
+) -> Result<Option<oh_world::native_objects::NativeWorldPose>, ()> {
+    pose_in(reader, guid, NativeObjects::world_pose)
+}
+
+#[cfg(native_stubs)]
+fn pose_in(
+    reader: &Reader,
+    guid: u64,
+    pose: impl Fn(&NativeObjects, u64) -> Option<oh_world::native_objects::NativeWorldPose>,
 ) -> Result<Option<oh_world::native_objects::NativeWorldPose>, ()> {
     let world = &reader.world;
     let has_transform = match reader.dynamic.get(&guid) {
@@ -5964,18 +5996,19 @@ fn queried_pose_in(
     if !has_transform {
         return Ok(None);
     }
-    world.world_pose(guid).map(Some).ok_or(())
+    pose(world, guid).map(Some).ok_or(())
 }
 
 /// The mounted world has no live lot-to-houseboat bindings. Only such a
 /// binding can give a flagged Location an extra display frame. Neither the
 /// saved lot type nor the flag alone changes the resolved world pose.
+/// Like the plain query it reads the Transform, not an animated joint.
 #[cfg(native_stubs)]
 pub(crate) fn display_pose(
     reader: &Reader,
     guid: u64,
 ) -> Result<Option<oh_world::native_objects::NativeWorldPose>, ()> {
-    queried_pose_in(reader, guid)
+    pose_in(reader, guid, NativeObjects::transform_pose)
 }
 
 /// Translation of the display transform, including the object's parent slot.
@@ -6003,37 +6036,56 @@ pub(crate) fn object_display_position(guid: u64) -> [f32; 3] {
 /// height stays zero, as for an object the placement service never updated.
 #[cfg(native_stubs)]
 pub(crate) fn object_height_above_floor(guid: u64) -> f32 {
-    let measure = || -> Option<f32> {
+    let measure = || -> Result<f32, String> {
         let mut current = guid;
         for _ in 0..64 {
-            let Some(pose) = queried_pose(current).ok()? else {
-                return Some(0.0);
+            let Some(pose) = queried_pose(current).map_err(|()| "no_pose")? else {
+                return Ok(0.0);
             };
-            if let Some((package, lot)) = saved_point_lot(pose.position)? {
+            if let Some((package, lot)) = saved_frame_lot(pose.position)? {
                 return crate::save_handles::height_above_floor_on_lot(
                     &package,
                     lot,
                     pose.position,
                 )
-                .ok();
+                .map_err(|error| format!("lot_query lot={lot:016X} error=\"{error:#}\""));
             }
-            let parent = {
-                let readers = READERS.lock().ok()?;
-                let world = &readers.active.as_ref()?.world;
-                let object = world.get(world.handle_for_guid(current)?)?;
+            let parent = with_object(current, |object| {
                 object.transform.and_then(|transform| transform.parent)
-            };
-            match parent {
+            });
+            match parent.ok_or("no_object")? {
                 Some(parent) => current = parent.guid,
-                None => return Some(0.0),
+                None => return Ok(0.0),
             }
         }
-        None
+        Err("parent_chain".into())
     };
-    measure().unwrap_or_else(|| {
-        record_unimplemented("Objects_GetHeightAboveFloor");
+    measure().unwrap_or_else(|check| {
+        refuse_place("Objects_GetHeightAboveFloor", guid, &check);
         0.0
     })
+}
+
+/// Counts a refused answer about where an object stands. Under
+/// `OPENHOOD_QUERY_TRACE` it names the object, its position and the check.
+#[cfg(native_stubs)]
+fn refuse_place(entry: &'static str, guid: u64, check: &str) {
+    let mut readers = READERS.lock().ok();
+    if let Some(reader) = readers.as_mut().and_then(|readers| readers.active.as_mut()) {
+        refuse_place_in(reader, entry, guid, check);
+    }
+}
+
+#[cfg(native_stubs)]
+fn refuse_place_in(reader: &mut Reader, entry: &'static str, guid: u64, check: &str) {
+    if sacs::query_trace() {
+        let position = queried_pose_in(reader, guid).ok().flatten();
+        let position = position.map(|pose| pose.position);
+        eprintln!(
+            "PLACE_FAIL entry={entry} object={guid:016X} position={position:?} check={check}"
+        );
+    }
+    record_unimplemented_in(reader, entry);
 }
 
 /// Records a drop shadow request; objects without a Model component ignore it.
@@ -6074,18 +6126,38 @@ pub(crate) fn change_dynamic_footprint(
             .remove_dynamic_footprint(owner, kind)
             .is_some_and(|had| had || kind != DynamicFootprintKind::Private);
     };
-    let on_lot = reader
-        .locations
-        .get(&owner)
-        .is_some_and(|placed| placed.lot != 0 && placed.lot != reader.global_object_group)
-        || reader
+    let global = reader.global_object_group;
+    let on_lot = |id| {
+        let placed = reader.locations.get(&id).map(|placed| placed.lot);
+        placed.filter(|&lot| lot != 0 && lot != global)
+    };
+    let object = reader.world.handle_for_guid(owner);
+    let object = object.and_then(|handle| reader.world.get(handle));
+    let parent = object.and_then(|object| object.transform?.parent);
+    let lot = on_lot(owner).or_else(|| on_lot(parent?.guid));
+    // Only the placement test of the owner reads the level so far.
+    let places = matches!(kind, DynamicFootprintKind::Discourage { placement, .. } if placement);
+    let level_offset = places
+        .then(|| contour_level(lot, object?.location?, *vertices.first()?))
+        .flatten();
+    (lot.is_some() || allow_world)
+        && reader
             .world
-            .handle_for_guid(owner)
-            .and_then(|handle| reader.world.get(handle))
-            .and_then(|object| object.transform?.parent)
-            .and_then(|parent| reader.locations.get(&parent.guid))
-            .is_some_and(|placed| placed.lot != 0 && placed.lot != reader.global_object_group);
-    (on_lot || allow_world) && reader.world.add_dynamic_footprint(owner, kind, &vertices)
+            .add_dynamic_footprint(owner, kind, &vertices, level_offset)
+}
+
+/// Levels from an owner up to its contour: the original takes the level of
+/// the first vertex on the owner's lot, and 0 outside every lot.
+#[cfg(native_stubs)]
+fn contour_level(lot: Option<u64>, own: NativeLocation, first: [f32; 3]) -> Option<i8> {
+    let Some(lot) = lot else {
+        return Some(0);
+    };
+    let package = crate::save_resource_scope::active_package().ok()??;
+    let view = crate::route_search::world_lot::LotView::read(&package, lot)?;
+    let found = view.nearest_level(view.local(first), false).ok()?;
+    let own = if own.level == i32::MAX { 0 } else { own.level };
+    Some(found.wrapping_sub(own) as i8)
 }
 
 /// Returns the world forward axis; `(0, 0, 1)` without an object or Transform.
@@ -8474,6 +8546,7 @@ mod tests {
             drop(readers);
             routes::follow::check_mounted_motion(route, guid);
             routes::tests::check_reentrant_portal_event(route);
+            routes::tests::check_portal_query();
             routes::tests::check_batch_stops_on_a_world_change(guid);
         }
         assert_eq!(with_driver(driver, |item| item.param(3)), Some(7));

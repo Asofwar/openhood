@@ -113,6 +113,25 @@ impl Curves {
             .any(|edge| edge.level == level && edge.contains(point))
     }
 
+    /// Whether an outline with these bounds reaches the water of a curved
+    /// edge on any storey: with a vertex, or with a corner of the rectangle
+    /// it shares with the record.
+    #[cfg(any(native_stubs, test))]
+    fn meets(&self, outline: &[[f32; 2]], [left, top, right, bottom]: [f32; 4]) -> bool {
+        self.0.iter().any(|edge| {
+            let ([x0, z0], [x1, z1]) = (edge.min, edge.max);
+            if !(left < x1 && x0 < right && top < z1 && z0 < bottom) {
+                return false;
+            }
+            let [x0, z0] = [x0.max(left), z0.max(top)];
+            let [x1, z1] = [x1.min(right), z1.min(bottom)];
+            outline
+                .iter()
+                .chain(&[[x0, z0], [x0, z1], [x1, z0], [x1, z1]])
+                .any(|&point| edge.contains(point))
+        })
+    }
+
     fn sector(&self, tile: [i32; 2], level: i32, mask: u8) -> bool {
         self.covers_sector(tile, level, mask, false)
     }
@@ -167,6 +186,17 @@ impl LotView {
                 .as_ref()
                 .map_err(|_| Unsupported)?
                 .covers_sector(tile, base, mask, true))
+    }
+
+    /// Whether an outline with these bounds reaches a curved pool edge.
+    #[cfg(native_stubs)]
+    pub(crate) fn meets_curved_pool(
+        &self,
+        outline: &[[f32; 2]],
+        limits: [f32; 4],
+    ) -> Result<bool, Unsupported> {
+        let curves = self.curved_pools.as_ref().map_err(|_| Unsupported)?;
+        Ok(curves.meets(outline, limits))
     }
 
     pub(crate) fn curved_pool(&self, point: LotPoint, above: i32) -> Result<bool, Unsupported> {
@@ -245,6 +275,24 @@ mod tests {
         assert!(!outer.contains([1.2, 0.6001]));
         assert!(!inner.contains([-0.000001, 0.]));
         assert!(!outer.contains([0., 3.000001]));
+    }
+
+    #[test]
+    fn an_outline_meets_the_water_with_a_vertex_or_a_shared_corner() {
+        // Water within three metres of the origin, in the positive quarter.
+        let curves = Curves::new([edge(true)]);
+        let meets = |[left, top, right, bottom]: [f32; 4]| {
+            let outline = [[left, top], [right, top], [right, bottom], [left, bottom]];
+            curves.meets(&outline, [left, top, right, bottom])
+        };
+        assert!(meets([1., 1., 2., 2.]));
+        assert!(!meets([2.4, 2.4, 2.8, 2.8]));
+        // No vertex lies on the record, a shared corner does.
+        assert!(meets([-1., -1., 4., 4.]));
+        assert!(meets([1., -1., 2., 4.]));
+        // Contact of the bounds alone is no overlap.
+        assert!(!meets([-1., 0., 0., 1.]));
+        assert!(!meets([3., 0., 4., 1.]));
     }
 
     #[test]

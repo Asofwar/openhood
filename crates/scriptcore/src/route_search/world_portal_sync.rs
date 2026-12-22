@@ -1,5 +1,7 @@
 //! Update the request's portal table without mutating the mounted package.
 
+#[cfg(native_stubs)]
+use std::borrow::Cow;
 use std::{collections::BTreeMap, sync::Arc};
 
 use oh_formats::lot_routing::PortalEndpoint;
@@ -39,19 +41,7 @@ impl super::world::SavedSearchWorld<'_> {
                     current.main_entrance = lot.main_entrance;
                     continue;
                 }
-                let structural = replay(lot, edits, changes, |node| {
-                    self.grids(*id)?.portal_area(node)
-                })?;
-                changes.entrance.apply(lot);
-                if structural || changes.entrance.refresh_boundary {
-                    let view = self.lot_portals(*id, None).ok_or(Unsupported)?;
-                    if structural {
-                        if !view.rebuild(lot)? {
-                            return Err(Unsupported);
-                        }
-                    } else {
-                        view.refresh_entrance(lot)?;
-                    }
+                if self.replay_lot(*id, lot, edits, changes)? {
                     current.main_entrance = lot.main_entrance;
                 }
             }
@@ -59,6 +49,92 @@ impl super::world::SavedSearchWorld<'_> {
         self.portals = updated;
         self.updated_exits.take();
         Ok(())
+    }
+
+    /// Bring one lot up to date. Returns whether its boundary was rebuilt.
+    fn replay_lot(
+        &self,
+        id: u64,
+        lot: &mut LotConnectivity,
+        edits: &PortalEdits,
+        changes: &LotEdits,
+    ) -> Result<bool, Unsupported> {
+        let structural = replay(lot, edits, changes, |node| {
+            self.grids(id)?.portal_area(node)
+        })?;
+        changes.entrance.apply(lot);
+        if !changes.awaits_rebuild() {
+            return Ok(false);
+        }
+        let view = self.lot_portals(id, None).ok_or(Unsupported)?;
+        if !structural {
+            view.refresh_entrance(lot)?;
+        } else if !view.rebuild(lot)? {
+            return Err(Unsupported);
+        }
+        Ok(true)
+    }
+
+    /// Whether the lot's portals changed since its tables were last built.
+    pub(super) fn awaits_rebuild(&self, lot: u64) -> bool {
+        let edits = self.reader.map(|reader| &reader.portal_edits.lots);
+        let changes = edits.and_then(|lots| lots.get(&lot));
+        changes.is_some_and(LotEdits::awaits_rebuild)
+    }
+
+    /// The portals of a lot as [`Self::refresh_portals`] would leave them,
+    /// without copying the tables of every edited lot. Unlike there, only a
+    /// failed rebuild of this lot refuses: its slots do not depend on others.
+    pub(crate) fn current_lot(&self, lot: u64) -> Result<CurrentLot<'_>, Unsupported> {
+        let edits = &self.reader.ok_or(Unsupported)?.portal_edits;
+        let locks = &self.routing.ok_or(Unsupported)?.portal_locks;
+        let enabled = *locks.get(&lot).ok_or(Unsupported)?;
+        let tables = self.lot_portals(lot, None).ok_or(Unsupported)?.lot;
+        let saved = Cow::Borrowed(&tables.connectivity);
+        let (connectivity, permissions) = match edits.lots.get(&lot) {
+            None => (saved, None),
+            Some(changes) if changes.awaits_rebuild() => {
+                let mut current = saved.into_owned();
+                current.lock_callbacks = enabled;
+                self.replay_lot(lot, &mut current, edits, changes)?;
+                (Cow::Owned(current), None)
+            }
+            Some(changes) => match changes.rebuilt.as_deref() {
+                Some(snapshot) => (Cow::Borrowed(snapshot), None),
+                None => (saved, Some(&changes.permissions)),
+            },
+        };
+        Ok(CurrentLot {
+            connectivity,
+            permissions,
+            local_to_world: &tables.local_to_world,
+        })
+    }
+}
+
+/// A lot's portals with the edits made since its tables were built.
+#[cfg(native_stubs)]
+pub(crate) struct CurrentLot<'a> {
+    connectivity: Cow<'a, LotConnectivity>,
+    /// Permission edits that `connectivity` does not hold yet.
+    permissions: Option<&'a BTreeMap<u64, u64>>,
+    pub(super) local_to_world: &'a [f32; 16],
+}
+
+#[cfg(native_stubs)]
+impl CurrentLot<'_> {
+    /// The owner's portals in list order.
+    pub(super) fn portals_of(&self, owner: u64) -> impl Iterator<Item = Cow<'_, PortalObject>> {
+        let edited = self.permissions.and_then(|edits| edits.get(&owner));
+        let list = self.connectivity.portal_list.iter();
+        list.filter(move |portal| portal.owner == owner)
+            .map(move |portal| match edited {
+                Some(&permissions) => Cow::Owned(PortalObject {
+                    permissions,
+                    ..(**portal).clone()
+                }),
+                None => Cow::Borrowed(&**portal),
+            })
     }
 }
 

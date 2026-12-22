@@ -1,0 +1,809 @@
+//! Routing shapes of objects that were created in play.
+
+use super::*;
+use crate::{
+    footprints::FootprintState,
+    route_search::world::SavedSearchWorld,
+    saved_native_reader::{
+        footprints::{self, ObjectFootprint},
+        remove_object_from_manager, set_object_position, slot_links,
+    },
+    saved_world_routing::Settled,
+};
+use oh_formats::{
+    footprint::{Area, Footprint},
+    lot_routing::{GeometryData, ObjectShape},
+};
+
+const AREA: u32 = 0xB2;
+/// A tile without anything on it, and its neighbour.
+const HERE: [f32; 3] = [0.5, 5., 2.5];
+const THERE: [f32; 3] = [4.5, 5., 0.5];
+
+/// A routing area that has no part in placement tests.
+fn area(flags: u32, level_offset: i8) -> Area {
+    Area {
+        name: AREA,
+        priority: 0,
+        flags,
+        intersection: 0,
+        surface_type: 1,
+        extra_mask: None,
+        surface_attributes: 0,
+        level_offset,
+        height: None,
+        bounds: [-0.3, -0.3, 0.3, 0.3],
+        points: vec![[-0.3, -0.3], [0.3, -0.3], [0.3, 0.3], [-0.3, 0.3]],
+    }
+}
+
+/// A created object with these areas, still outside every lot.
+fn created(areas: Vec<Area>) -> u64 {
+    with_areas(
+        footprint_request(MOVABLE_MODEL, Some([None; 2])).object,
+        areas,
+    )
+}
+
+/// A created vehicle with these areas and the scene's slots.
+fn vehicle(areas: Vec<Area>) -> u64 {
+    use crate::saved_native_reader::{
+        add_object_to_managers, publish_object, stage_catalog_object, CatalogModel,
+        DETACHED_POSITION,
+    };
+    use oh_world::native_objects::appearance::Appearance;
+    let model = CatalogModel {
+        visual: None,
+        slots: Some(Some(SLOTS)),
+        footprint: Some([None; 2]),
+        has_transform: true,
+        appearance: Appearance::from_catalog(true, true),
+        steering: Some(3),
+        lighting: None,
+    };
+    let staged = stage_catalog_object(MOVABLE_MODEL, model, Default::default()).unwrap();
+    assert!(publish_object(staged));
+    let managed = add_object_to_managers(staged.guid, 0, DETACHED_POSITION, [0., 0., 1.]);
+    assert_eq!(managed, 1);
+    with_areas(staged.guid, areas)
+}
+
+fn with_areas(object: u64, areas: Vec<Area>) -> u64 {
+    with_slot_areas(object, areas, vec![])
+}
+
+fn with_slot_areas(object: u64, areas: Vec<Area>, slots: Vec<Area>) -> u64 {
+    let resource = Footprint {
+        version: 6,
+        areas,
+        slots,
+    };
+    let mut state = FootprintState::created([None; 2], [Some(&resource); 2]).unwrap();
+    state.registered = true;
+    let mut readers = READERS.lock().unwrap();
+    let reader = readers.active.as_mut().unwrap();
+    reader.lot_ids.insert(LOT);
+    let state = ObjectFootprint::Loaded(state);
+    reader.footprints.insert(object, state);
+    object
+}
+
+fn settled(object: u64) -> Option<Settled> {
+    let readers = READERS.lock().unwrap();
+    let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+    routing.settled().get(&object).cloned()
+}
+
+/// Whether routing shapes leave a small square on this floor free.
+fn free_on(package: &Package, floor: i32, at: [f32; 3]) -> Result<bool, Unsupported> {
+    free_at(package, LOT, floor, at)
+}
+
+/// The same on any lot, in its own coordinates.
+fn free_at(
+    package: &Package,
+    lot: u64,
+    floor: i32,
+    [x, _, z]: [f32; 3],
+) -> Result<bool, Unsupported> {
+    let readers = READERS.lock().unwrap();
+    let reader = readers.active.as_ref().unwrap();
+    let cache = &reader.routes.cache;
+    let world = SavedSearchWorld::from_routing(
+        reader,
+        package,
+        cache,
+        &|_, _| None,
+        Default::default(),
+        Default::default(),
+        None,
+    )
+    .ok_or(Unsupported)?;
+    let square = [[-0.1, -0.1], [0.1, -0.1], [0.1, 0.1], [-0.1, 0.1]];
+    let square = square.map(|[u, v]| [x + u, z + v]);
+    world.unshaped(lot, floor, &square)
+}
+
+/// Whether routing shapes leave a small square around the point free.
+fn free(package: &Package, at: [f32; 3]) -> Result<bool, Unsupported> {
+    free_on(package, 0, at)
+}
+
+/// What a lot needs to place a moved object: every tile is outside, on both
+/// sides of its floor.
+pub(super) fn open_ground() -> Vec<(Tgi, Vec<u8>)> {
+    let mut rooms = words(&[1, 6, 4, 1]);
+    rooms.extend([0; 6 * 4 * 8]);
+    let mut water = words(&[1, 7, 5]);
+    water.extend([0; 7 * 5 * 4]);
+    vec![
+        (lot::rooms::upper_scan_key(LOT), rooms),
+        (lot::floors::terrain_grid_key(LOT), water),
+    ]
+}
+
+fn with_floor(run: impl FnOnce(&Package)) {
+    let scene = Scene {
+        generated: true,
+        unshaped: true,
+        replaced: open_ground(),
+        ..Scene::default()
+    };
+    with_lot_scene([0., 5., 0., 0.], false, &scene, |package| {
+        {
+            let mut readers = READERS.lock().unwrap();
+            let routing = readers.active.as_mut().unwrap().routing.as_mut().unwrap();
+            routing.set_footing(LOT, [6, 4], 0);
+        }
+        run(package);
+    });
+}
+
+#[test]
+fn an_object_put_down_in_play_closes_its_cells() {
+    with_floor(|package| {
+        let object = created(vec![area(6, 0)]);
+        assert_eq!(free(package, HERE), Ok(true));
+        assert_eq!(settled(object), None);
+
+        set_object_position(object, HERE);
+        assert_eq!(free(package, HERE), Ok(false));
+        assert_eq!(free(package, THERE), Ok(true));
+
+        set_object_position(object, THERE);
+        assert_eq!(free(package, HERE), Ok(true));
+        assert_eq!(free(package, THERE), Ok(false));
+
+        remove_object_from_manager(object);
+        assert_eq!(free(package, THERE), Ok(true));
+        assert_eq!(settled(object), None);
+    });
+}
+
+#[test]
+fn a_hidden_or_disabled_or_destroyed_object_frees_its_cells() {
+    with_floor(|package| {
+        let object = created(vec![area(6, 0)]);
+        set_object_position(object, HERE);
+        let register = |shown| {
+            let mut readers = READERS.lock().unwrap();
+            footprints::set_registered(readers.active.as_mut().unwrap(), object, shown);
+        };
+        register(false);
+        assert_eq!(free(package, HERE), Ok(true));
+        // It returns where it stands by then.
+        set_object_position(object, THERE);
+        assert_eq!(free(package, THERE), Ok(true));
+        register(true);
+        assert_eq!(free(package, HERE), Ok(true));
+        assert_eq!(free(package, THERE), Ok(false));
+
+        assert_eq!(footprints::enable(object, AREA, false), 2);
+        assert_eq!(free(package, THERE), Ok(true));
+        assert_eq!(footprints::enable(object, AREA, true), 2);
+        assert_eq!(free(package, THERE), Ok(false));
+
+        let destroyed = crate::saved_native_reader::destroy_dynamic(object);
+        assert_eq!(destroyed, Some(true));
+        assert_eq!(free(package, THERE), Ok(true));
+        assert_eq!(settled(object), None);
+    });
+}
+
+#[test]
+fn an_object_in_a_slot_stands_where_its_holder_is() {
+    with_floor(|package| {
+        let object = created(vec![area(6, 0)]);
+        set_object_position(object, HERE);
+        // Outside every lot the original registers no footprint.
+        let holder = options::slot_holder(None);
+        assert_eq!(slot_links::attach_to_slot(object, holder, 45, 0, 0), 0);
+        assert_eq!(free(package, HERE), Ok(true));
+        assert_eq!(settled(object), None);
+    });
+}
+
+/// The saved shapes of ordinary objects have these very values.
+#[test]
+fn the_first_shape_has_the_structure_of_the_saved_ones() {
+    with_floor(|_| {
+        let place = |areas| {
+            let object = created(areas);
+            set_object_position(object, HERE);
+            settled(object).unwrap()
+        };
+        let plain = place(vec![area(6, 0)]);
+        assert_eq!((plain.lot, plain.level), (LOT, 0));
+        let shape = plain.shape().unwrap();
+        assert_eq!(shape.flags & 0x7fff_ffff, 0x0e00_0100);
+        assert_eq!((shape.clearance, shape.level_offset), (0., 0));
+        assert_eq!(shape.groups.len(), 3);
+        assert_eq!(shape.groups[0].contours.len(), 1);
+        let entries = |settled: &Settled| {
+            let entries = settled.entries.iter();
+            let read = entries.map(|(floor, e)| (*floor, e.geometry_id, e.metadata));
+            read.collect::<Vec<_>>()
+        };
+        assert_eq!(
+            entries(&plain),
+            [
+                (0, 1, 0x200),
+                (0, 1, 0x1),
+                (0, 1, 0x2),
+                (0, 2, 0x600),
+                (0, 2, 0x401),
+                (0, 2, 0x402)
+            ]
+        );
+        assert_eq!(plain.geometry.proxies(1), Some(&[2][..]));
+        assert!(matches!(
+            plain.geometry.record(1).unwrap().data,
+            GeometryData::Shape { cost, has_proxies: true, .. } if cost == 10.
+        ));
+        assert_eq!(
+            plain.geometry.record(2).unwrap().data,
+            GeometryData::Proxy {
+                padding: 0.123,
+                permissions: u64::MAX,
+                inherit: false
+            }
+        );
+
+        // With an area of the second group the shape has no reference.
+        let stepped = place(vec![area(6, 0), area(0xE, 0)]);
+        let shape = stepped.shape().unwrap();
+        assert_eq!(shape.flags & 0x7fff_ffff, 0x0c00_0100);
+        let filled = shape.groups.iter().map(|g| g.contours.len());
+        assert_eq!(filled.collect::<Vec<_>>(), [1, 1, 0]);
+        assert_eq!(
+            entries(&stepped),
+            [(0, 1, 0x200), (0, 1, 0x201), (0, 1, 0x2)]
+        );
+        assert_eq!(stepped.geometry.proxies(1), Some(&[][..]));
+    });
+}
+
+/// The original builds one shape for each floor with a routing area.
+#[test]
+fn an_object_over_several_floors_has_a_shape_on_each() {
+    with_floor(|_| {
+        {
+            let mut readers = READERS.lock().unwrap();
+            let routing = readers.active.as_mut().unwrap().routing.as_mut().unwrap();
+            routing.add_floor(LOT, 1);
+        }
+        let object = created(vec![area(6, 0), area(6, 1), area(0xE, 1), area(2, 2)]);
+        set_object_position(object, HERE);
+        let settled = settled(object).unwrap();
+        assert_eq!((settled.lot, settled.level), (LOT, 0));
+        let shapes = settled.geometry.object_shapes().map(|shape| {
+            let contours = shape.groups.iter().map(|g| g.contours.len());
+            let on = (shape.flags >> 16) as u8;
+            (shape.index, shape.level_offset, on, contours.collect())
+        });
+        let expected = [(1, 0, 0, vec![1, 0, 0]), (3, 1, 1, vec![1, 1, 0])];
+        assert_eq!(shapes.collect::<Vec<_>>(), expected);
+        assert_eq!(settled.geometry.proxies(1), Some(&[2][..]));
+        assert_eq!(settled.geometry.proxies(3), Some(&[][..]));
+        let entries = settled.entries.iter();
+        let mut entries = entries
+            .map(|(floor, e)| (*floor, e.geometry_id))
+            .collect::<Vec<_>>();
+        entries.dedup();
+        assert_eq!(entries, [(0, 1), (0, 2), (1, 3)]);
+
+        remove_object_from_manager(object);
+        assert_eq!(self::settled(object), None);
+    });
+}
+
+/// The original counts an open slot area among the others, and names it in a
+/// group of its own.
+#[test]
+fn an_open_slot_area_belongs_to_the_shape() {
+    with_floor(|_| {
+        let object = footprint_request(MOVABLE_MODEL, Some([None; 2])).object;
+        let slots = vec![area(6, 0), area(0xE, 0), area(3, 0)];
+        with_slot_areas(object, vec![area(6, 0)], slots);
+        set_object_position(object, HERE);
+        let counts = || {
+            let settled = settled(object).unwrap();
+            let groups = settled.shape().unwrap().groups.iter();
+            groups.map(|g| g.contours.len()).collect::<Vec<_>>()
+        };
+        // The slot areas of a new object have no flags before a reset.
+        assert_eq!(counts(), [1, 0, 0]);
+        footprints::reset(object);
+        assert_eq!(counts(), [2, 1, 1]);
+    });
+}
+
+/// Each floor is closed by the shape for that floor, not by the first one.
+#[test]
+fn a_line_on_an_upper_floor_meets_the_shape_of_that_floor() {
+    with_floor(|_| {
+        {
+            let mut readers = READERS.lock().unwrap();
+            let routing = readers.active.as_mut().unwrap().routing.as_mut().unwrap();
+            routing.add_floor(LOT, 1);
+        }
+        // The upper area is two metres further along X.
+        let mut upper = area(6, 1);
+        for [x, _] in &mut upper.points {
+            *x += 2.;
+        }
+        upper.bounds = [1.7, -0.3, 2.3, 0.3];
+        let object = created(vec![area(6, 0), upper]);
+        set_object_position(object, HERE);
+        let [x, _, z] = HERE;
+        let clear = |x: f32, floor: i32| {
+            let readers = READERS.lock().unwrap();
+            let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+            routing.blocker_clear([[x, z - 1.], [x, z + 1.]], floor, [0; 2])
+        };
+        assert_eq!([0, 1].map(|floor| clear(x, floor)), [false, true]);
+        assert_eq!([0, 1].map(|floor| clear(x + 2., floor)), [true, false]);
+        assert_eq!([0, 1].map(|floor| clear(x + 4., floor)), [true, true]);
+    });
+}
+
+/// The original marks what ends low enough above the floor of its level.
+#[test]
+fn the_options_tell_how_high_above_the_floor_the_object_ends() {
+    with_floor(|_| {
+        let object = created(vec![area(6, 0)]);
+        for (lift, options) in [(0., 6), (0.7, 4), (1.5, 0), (0., 6)] {
+            set_object_position(object, [HERE[0], HERE[1] + lift, HERE[2]]);
+            let settled = settled(object).unwrap();
+            assert_eq!(settled.shape().unwrap().options, options, "{lift}");
+        }
+    });
+}
+
+#[test]
+fn an_object_without_an_enabled_routing_area_has_no_shape() {
+    with_floor(|package| {
+        for flags in [1, 2, 4, 5, 0xC] {
+            let object = created(vec![area(flags, 0)]);
+            set_object_position(object, HERE);
+            assert_eq!(settled(object), None, "{flags:#x}");
+            assert_eq!(free(package, HERE), Ok(true), "{flags:#x}");
+        }
+    });
+}
+
+/// Lets the shapes of floor 1, for which the lot has no routing data, reach
+/// into the world, so that the shapes of an object there are refused.
+fn refuse_floor_one() {
+    let mut readers = READERS.lock().unwrap();
+    let routing = readers.active.as_mut().unwrap().routing.as_mut().unwrap();
+    routing.set_footing(LOT, [6, 4], 1);
+}
+
+/// The original registers the shapes one by one.
+#[test]
+fn a_floor_that_the_lot_lacks_leaves_the_other_shapes_in_place() {
+    with_floor(|package| {
+        let object = created(vec![area(6, 0), area(6, 1)]);
+        set_object_position(object, HERE);
+        let shapes = settled(object).unwrap();
+        let on: Vec<_> = shapes.geometry.object_shapes().collect();
+        assert_eq!(on.iter().map(|s| s.level_offset).collect::<Vec<_>>(), [0]);
+        assert_eq!(free(package, HERE), Ok(false));
+        assert_eq!(free(package, THERE), Ok(true));
+
+        set_object_position(object, THERE);
+        assert_eq!(free(package, HERE), Ok(true));
+        assert_eq!(free(package, THERE), Ok(false));
+        remove_object_from_manager(object);
+        assert_eq!(free(package, THERE), Ok(true));
+    });
+}
+
+#[test]
+fn a_shape_that_is_not_established_is_unknown_only_around_its_object() {
+    with_floor(|package| {
+        refuse_floor_one();
+        let object = created(vec![area(6, 0), area(6, 1)]);
+        set_object_position(object, HERE);
+        assert_eq!(settled(object), None);
+        assert_eq!(free(package, HERE), Err(Unsupported));
+        assert_eq!(free(package, THERE), Ok(true));
+
+        set_object_position(object, THERE);
+        assert_eq!(free(package, HERE), Ok(true));
+        assert_eq!(free(package, THERE), Err(Unsupported));
+
+        remove_object_from_manager(object);
+        assert_eq!(free(package, THERE), Ok(true));
+    });
+}
+
+/// A door on a floor whose shape is refused gets its lock in `OnStartup`.
+#[test]
+fn a_lock_on_an_object_without_an_established_shape_is_kept() {
+    use crate::saved_native_reader::change_footprint_lock;
+    use oh_world::native_objects::FootprintLockChange::{Add, Clear};
+    with_floor(|package| {
+        refuse_floor_one();
+        let object = created(vec![area(6, 0), area(6, 1)]);
+        set_object_position(object, HERE);
+        let seen = || {
+            let readers = READERS.lock().unwrap();
+            let reader = readers.active.as_ref().unwrap();
+            let refused = reader.unimplemented.keys().copied().collect::<Vec<_>>();
+            (reader.world.has_footprint_lock(object), refused)
+        };
+        change_footprint_lock(object, Add(3, 5));
+        assert_eq!(seen(), (true, vec![]));
+        assert_eq!(free(package, HERE), Err(Unsupported));
+        change_footprint_lock(object, Clear);
+        assert_eq!(seen(), (true, vec![]));
+    });
+}
+
+/// The original registers the footprint of a vehicle that hangs on nothing
+/// only when it joins a manager.
+#[test]
+fn a_created_loose_vehicle_leaves_its_shape_where_it_was_registered() {
+    with_floor(|package| {
+        refuse_floor_one();
+        for areas in [vec![area(6, 0)], vec![area(6, 0), area(6, 1)]] {
+            let closed = if areas.len() == 1 {
+                Ok(false)
+            } else {
+                Err(Unsupported)
+            };
+            let car = vehicle(areas);
+            set_object_position(car, HERE);
+            assert_eq!(free(package, HERE), closed);
+            set_object_position(car, THERE);
+            assert_eq!(free(package, HERE), closed);
+            assert_eq!(free(package, THERE), Ok(true));
+            // Leaving the lot takes it out.
+            remove_object_from_manager(car);
+            assert_eq!(free(package, HERE), Ok(true));
+        }
+    });
+}
+
+/// The floor under a shape that is refused for a floor the lot lacks stays
+/// known, unless the object has an area there as well.
+#[test]
+fn a_refused_shape_is_unknown_only_on_its_own_floors() {
+    with_floor(|package| {
+        refuse_floor_one();
+        // Floor 0 is the only one with routing data.
+        let object = created(vec![area(6, 1)]);
+        set_object_position(object, HERE);
+        assert_eq!(settled(object), None);
+        assert_eq!(free_on(package, 0, HERE), Ok(true));
+        let object = created(vec![area(6, 0), area(6, 1)]);
+        set_object_position(object, THERE);
+        assert_eq!(free_on(package, 0, THERE), Err(Unsupported));
+    });
+}
+
+#[test]
+fn an_object_in_a_slot_on_the_lot_closes_the_cells_around_its_holder() {
+    with_floor(|package| {
+        let holder = options::slot_holder(None);
+        set_object_position(holder, THERE);
+        let object = created(vec![area(6, 0)]);
+        set_object_position(object, HERE);
+        assert_eq!(slot_links::attach_to_slot(object, holder, 45, 0, 0), 0);
+        let shape = settled(object).unwrap();
+        assert_eq!((shape.lot, shape.level), (LOT, 0));
+        assert_eq!(free(package, HERE), Ok(true));
+        // On a vehicle it has none, also when the vehicle stands on the lot.
+        let car = vehicle(vec![]);
+        set_object_position(car, HERE);
+        assert_eq!(slot_links::attach_to_slot(object, car, 45, 0, 0), 0);
+        assert_eq!(settled(object), None);
+        assert_eq!(free(package, THERE), Ok(true));
+        assert_eq!(free(package, HERE), Ok(true));
+    });
+}
+
+/// What survives the lot stands nowhere until it is put down again.
+#[test]
+fn a_deleted_lot_takes_shapes_and_refusals_along() {
+    use crate::saved_native_reader::lot_state::lifecycle::retire;
+    for areas in [vec![area(6, 0)], vec![area(6, 0), area(6, 1)]] {
+        with_floor(|_| {
+            let object = created(areas);
+            set_object_position(object, HERE);
+            let left = || {
+                let readers = READERS.lock().unwrap();
+                let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+                (routing.settled().len(), routing.misplaced().count())
+            };
+            retire(READERS.lock().unwrap().active.as_mut().unwrap(), LOT);
+            assert_eq!(left(), (0, 0));
+            // The next move outside the lots leaves it without a shape, but
+            // not hidden for good.
+            set_object_position(object, [90., 5., 90.]);
+            assert_eq!(left(), (0, 0));
+            let hidden = {
+                let readers = READERS.lock().unwrap();
+                let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+                routing.owner_removed(object)
+            };
+            assert!(!hidden);
+        });
+    }
+}
+
+/// During a dive the board opens the area where the diver lands. The routes
+/// of others under and beside it stay known, on every floor of the board.
+#[test]
+#[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+fn a_dive_leaves_the_pool_around_the_board_known() {
+    const HOME: u64 = 0xAE66_0050_4969_0AF0;
+    const BOARD: u64 = 0x880F_00E0_8BE1_EA90;
+    const LADDER: u64 = 0x880F_00E0_8BE1_DB00;
+    const LANDING: u32 = 0x8445_448E;
+    // Where a route into the pool was refused, one floor down.
+    const POOL_EXIT: [f32; 3] = [32.5, 0., 57.444];
+    options::with_p01(|package| {
+        let at_exit = || free_at(package, HOME, -1, POOL_EXIT);
+        let usable = |owner: u64| {
+            let readers = READERS.lock().unwrap();
+            let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+            !routing.stale_shapes().contains(&owner)
+        };
+        let before = at_exit();
+        assert!(before.is_ok());
+        let set_shown = |shown: bool| {
+            let mut readers = READERS.lock().unwrap();
+            footprints::set_registered(readers.active.as_mut().unwrap(), BOARD, shown);
+        };
+        // The second dive finds the pose of the board recorded.
+        for _ in 0..2 {
+            footprints::enable(BOARD, LANDING, true);
+            assert!(at_exit().is_ok());
+            assert!(usable(BOARD));
+            set_shown(false);
+            set_shown(true);
+            assert!(at_exit().is_ok());
+            assert!(usable(BOARD));
+            footprints::enable(BOARD, LANDING, false);
+            assert_eq!(at_exit(), before);
+            assert!(usable(BOARD));
+            assert_eq!(settled(BOARD), None);
+            set_shown(false);
+            set_shown(true);
+        }
+
+        // Every area of the board and of the ladder may be switched, that of
+        // the slot in use together with the landing area.
+        for owner in [BOARD, LADDER] {
+            footprints::is_enabled(owner, 0);
+            let flags = || {
+                let readers = READERS.lock().unwrap();
+                match readers.active.as_ref().unwrap().footprints.get(&owner) {
+                    Some(ObjectFootprint::Loaded(state)) => state.named_flags(),
+                    _ => panic!("{owner:016X} has no footprint"),
+                }
+            };
+            let areas = flags();
+            // A lane in use is a routing area.
+            assert!(!areas[1].is_empty() && areas[1].iter().all(|&(_, on)| on == 0x3));
+            let names = || areas.iter().flatten().map(|&(name, _)| name);
+            let was = names().map(|name| footprints::is_enabled(owner, name) != 0);
+            let was = was.collect::<Vec<_>>();
+            for name in names() {
+                footprints::enable(owner, name, true);
+                assert!(usable(owner), "{owner:016X} {name:08X}");
+            }
+            assert!(flags()[1].iter().all(|&(_, on)| on == 0x7));
+            for (name, was) in names().zip(was) {
+                footprints::enable(owner, name, was);
+                assert!(usable(owner), "{owner:016X} {name:08X}");
+            }
+            assert_eq!(settled(owner), None);
+            for name in names() {
+                let was = footprints::is_enabled(owner, name) != 0;
+                footprints::enable(owner, name, !was);
+                assert!(usable(owner), "{owner:016X} {name:08X}");
+                footprints::enable(owner, name, was);
+                assert!(usable(owner), "{owner:016X} {name:08X}");
+            }
+        }
+    });
+}
+
+/// Moves every saved object with several shapes or with a second group a
+/// little and back, except for stairs, pools and fountains, which the engine
+/// builds in place.
+#[test]
+#[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+fn saved_objects_with_several_groups_or_shapes_can_move() {
+    use std::collections::BTreeMap;
+    options::with_p01(|_| {
+        let owners = {
+            let readers = READERS.lock().unwrap();
+            let reader = readers.active.as_ref().unwrap();
+            let mut owners = BTreeMap::<u64, (usize, bool)>::new();
+            for (_, shape) in reader.routing.as_ref().unwrap().saved_shapes() {
+                let (count, others) = owners.entry(shape.owner).or_default();
+                *count += 1;
+                *others |= shape.groups[1..].iter().any(|g| !g.contours.is_empty());
+            }
+            owners.retain(|&owner, &mut (count, others)| {
+                let lot = reader.locations.get(&owner).map(|placed| placed.lot);
+                let routing = reader.routing.as_ref().unwrap();
+                let stair = lot.and_then(|lot| routing.modular_stair(lot, owner));
+                // Only the lists of pools and fountains have lanes.
+                let lanes = match reader.footprints.get(&owner) {
+                    Some(ObjectFootprint::Saved(saved)) => saved.states[0].contains(&1),
+                    _ => false,
+                };
+                let built_in = stair.is_some() || lanes;
+                (count > 1 || others) && !built_in && reader.world.world_pose(owner).is_some()
+            });
+            owners
+        };
+        let mut refused = Vec::new();
+        for (&owner, &what) in &owners {
+            let readers = READERS.lock().unwrap();
+            let reader = readers.active.as_ref().unwrap();
+            let pose = reader.world.world_pose(owner).unwrap().position;
+            drop(readers);
+            for x in [pose[0] + 0.25, pose[0]] {
+                set_object_position(owner, [x, pose[1], pose[2]]);
+                let readers = READERS.lock().unwrap();
+                let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+                if routing.stale_shapes().contains(&owner) {
+                    refused.push(format!("{owner:016X} {what:?}"));
+                }
+            }
+        }
+        eprintln!(
+            "MOVED {} REFUSED {} {refused:?}",
+            owners.len(),
+            refused.len()
+        );
+        assert_eq!(owners.len(), 19);
+        assert!(refused.is_empty());
+    });
+}
+
+/// Builds the shape of every saved object the way a created one gets its own
+/// and compares it with what the original saved, one shape for each floor.
+#[test]
+#[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+fn the_first_shape_is_the_one_that_the_original_saved() {
+    use crate::saved_native_reader::motion::standing_place;
+    use std::collections::{BTreeMap, HashMap};
+    let near = |a: &[[f32; 2]], b: &[[f32; 2]]| {
+        let close = |(a, b): (&[f32; 2], &[f32; 2])| (0..2).all(|i| (a[i] - b[i]).abs() < 0.01);
+        a.len() == b.len() && a.iter().zip(b).all(close)
+    };
+    options::with_p01(|_| {
+        let mut readers = READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        let mut saved = HashMap::<u64, Vec<_>>::new();
+        for (placement, shape) in reader.routing.as_ref().unwrap().saved_shapes() {
+            let shapes = saved.entry(shape.owner).or_default();
+            shapes.push((*placement, shape.clone()));
+        }
+        let mut tally = BTreeMap::<&str, Vec<u64>>::new();
+        for (guid, shapes) in saved {
+            let object = reader.world.handle_for_guid(guid);
+            let object = object.and_then(|handle| reader.world.get(handle));
+            if !object.is_some_and(|object| !object.spatial.sim) {
+                continue;
+            }
+            // The game generated the areas of stairs and platforms itself.
+            let Some(ObjectFootprint::Saved(state)) = reader.footprints.get(&guid) else {
+                continue;
+            };
+            let Ok(Some(state)) = crate::footprints::load(state.clone()) else {
+                continue;
+            };
+            let state = ObjectFootprint::Loaded(state);
+            reader.footprints.insert(guid, state);
+            let pose = reader.world.world_pose(guid).unwrap();
+            let (lot, level) = standing_place(reader, guid);
+            let (lot, level) = (lot.unwrap(), level.unwrap());
+            let built = match footprints::first_shapes(reader, guid, pose, lot, level) {
+                Ok(built) if built.is_empty() => {
+                    tally.entry("no area").or_default().push(guid);
+                    continue;
+                }
+                Ok(built) => built,
+                Err(cause) => {
+                    tally.entry(cause).or_default().push(guid);
+                    continue;
+                }
+            };
+            let mut floors = shapes
+                .iter()
+                .map(|(_, s)| s.level_offset)
+                .collect::<Vec<_>>();
+            floors.sort_unstable();
+            if !built.iter().map(|b| b.level_offset).eq(floors) {
+                tally.entry("floors").or_default().push(guid);
+                continue;
+            }
+            let mut differs = built.into_iter().filter_map(|first| {
+                let on = |(_, s): &&(_, ObjectShape)| s.level_offset == first.level_offset;
+                let (placement, shape) = shapes.iter().find(on).unwrap();
+                // A plant has each of its contours twice in the save.
+                let outlines = first
+                    .outlines
+                    .iter()
+                    .zip(&shape.groups)
+                    .all(|(built, saved)| {
+                        let local = built.iter().map(|contour| {
+                            let local = contour.iter().map(|&[x, z]| {
+                                let [x, _, z] = placement.world_to_local([x, 0., z]);
+                                [x, z]
+                            });
+                            local.collect::<Vec<_>>()
+                        });
+                        let local = local.collect::<Vec<_>>();
+                        local
+                            .iter()
+                            .all(|a| saved.contours.iter().any(|b| near(a, b)))
+                            && saved
+                                .contours
+                                .iter()
+                                .all(|b| local.iter().any(|a| near(a, b)))
+                    });
+                if !outlines {
+                    Some("outlines")
+                } else if first.options != shape.options {
+                    Some("options")
+                } else if first.selector != shape.selector() {
+                    Some("selector")
+                } else if lot != shape.lot {
+                    Some("place")
+                } else if shape.clearance != 0. {
+                    Some("clearance")
+                } else {
+                    None
+                }
+            });
+            let what = differs.next().unwrap_or("same");
+            tally.entry(what).or_default().push(guid);
+        }
+        for (what, owners) in tally.iter().filter(|(&what, _)| what != "same") {
+            println!("{what}: {owners:x?}");
+        }
+        // Saved history explains the rest: areas that changed after the shape
+        // was built, food and ornaments that were put down elsewhere, and a
+        // urinal whose box ends 0.1 mm above a limit.
+        let found = tally.iter().map(|(&what, owners)| (what, owners.len()));
+        assert_eq!(
+            found.collect::<Vec<_>>(),
+            [
+                ("no area", 1),
+                ("options", 10),
+                ("outlines", 5),
+                ("same", 7552),
+            ]
+        );
+    });
+}

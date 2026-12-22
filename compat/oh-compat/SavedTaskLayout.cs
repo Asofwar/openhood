@@ -102,6 +102,37 @@ namespace OpenHood.Compat
             return assembly;
         }
 
+        // The runtime supplies the body of a delegate Invoke, so no image holds it. These are the
+        // checksums that the installed game gives that body, by the number of parameters.
+        private static readonly uint[] voidInvokes =
+        {
+            0x6784044e, 0x5735d1ea, 0x22b7559e, 0x15ac74d2, 0x573411a2, 0xf48a0b42, 0xff241f52, 0xe2065b63, 0x9b1d6f53,
+        };
+        private static readonly uint[] valueInvokes =
+        {
+            0x60da8614, 0x33fb61ea, 0x324d663e, 0x0d76ebdc, 0xb7d3cd84, 0xce4b1dbe, 0x06462766, 0x2df4d339, 0x411ce9c1,
+        };
+
+        internal static bool IsDelegateInvoke(MethodBase method)
+        {
+            return method is MethodInfo && method.Name == "Invoke" && method.DeclaringType != null
+                && method.DeclaringType.BaseType == typeof(MulticastDelegate);
+        }
+
+        internal static bool TryDelegateChecksum(MethodBase method, out uint checksum)
+        {
+            var known = ((MethodInfo)method).ReturnType == typeof(void) ? voidInvokes : valueInvokes;
+            int count = method.GetParameters().Length;
+            checksum = count < known.Length ? known[count] : 0;
+            return count < known.Length;
+        }
+
+        /// <summary>Locals of a delegate Invoke: a count, an index, the current delegate, the list and the target.</summary>
+        internal static Type[] DelegateLocals()
+        {
+            return new[] { typeof(IntPtr), typeof(IntPtr), typeof(MulticastDelegate), typeof(MulticastDelegate[]), typeof(object) };
+        }
+
         private sealed class Resolver : IAssemblyResolver
         {
             public AssemblyDefinition Resolve(AssemblyNameReference name)

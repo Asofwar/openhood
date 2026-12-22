@@ -16,6 +16,7 @@ mod roof_edits;
 mod walls;
 
 pub(super) use gables::GableWall;
+pub(super) use walls::HALF_WALL_HEIGHT;
 use walls::{wall_joins, WallGeometry, WALL_TOP_COLOR};
 
 use super::interior_lightmaps::{self, LightmapAnchor, LightmapRooms, LightmapSource};
@@ -359,7 +360,9 @@ impl Structures {
                 }
             }
             // Only walls have lowered copies; floors are shared by every view.
-            if part.kind == StructureKind::Wall && part.stub != walls_down {
+            // The levels below the opened one keep their walls up.
+            let lowered = walls_down && selected.is_some_and(|(level, _)| part.level == level);
+            if part.kind == StructureKind::Wall && part.stub != lowered {
                 return None;
             }
             if part
@@ -414,6 +417,8 @@ pub(super) enum WallSide {
 pub(super) struct WallHeights {
     pub bottom: [f32; 2],
     pub top: [f32; 2],
+    /// The fence preset whose own low wall this is; `None` for an ordinary wall.
+    pub half_wall: Option<Tgi>,
 }
 
 /// Room data that decides how building surfaces are cut away and lit.
@@ -631,10 +636,11 @@ pub(super) fn prepare_with_openings(
             WallHeights {
                 bottom: [elevation; 2],
                 top: [elevation + wall.height; 2],
+                half_wall: None,
             }
         })
     };
-    let joins = wall_joins(&lot.walls, lot.cell_size, |wall| wall_heights(wall).bottom);
+    let joins = wall_joins(&lot.walls, lot.cell_size, wall_heights);
     // Flat floors as (level, plane height, min corner, max corner), for wall caps.
     let flat_floors: Vec<_> = lot
         .floors
@@ -677,6 +683,8 @@ pub(super) fn prepare_with_openings(
         let side = along.perp().normalize();
         let interior = (inside - from).dot(side);
         let cut_plane = match room_surfaces.wall_cutaways.get(&wall.id) {
+            // The low wall of a fence is lowered with the others but never cut away.
+            _ if wall_heights(wall).half_wall.is_some() => None,
             Some(WallSide::Front) => Some((from, side)),
             Some(WallSide::Back) => Some((from, -side)),
             None => {
@@ -1020,7 +1028,7 @@ pub(super) fn prepare_with_openings(
         mesh: prepare_mesh(&mesh)?,
         parts,
         roof_edits,
-        cutaway: cutaway::WallGrid::new(lot),
+        cutaway: cutaway::WallGrid::new(lot, |wall| wall_heights(wall).half_wall.is_none()),
         elevations,
         ground: lot
             .terrain
@@ -1860,6 +1868,86 @@ mod tests {
     }
 
     #[test]
+    fn a_half_wall_is_lowered_but_never_cut_away() -> Result<()> {
+        let mut lot = crate::lot_data::demo::courtyard();
+        let level = lot.walls[0].level;
+        lot.walls.truncate(2);
+        for (wall, x) in lot.walls.iter_mut().zip([3, 5]) {
+            wall.level = level;
+            wall.room = None;
+            wall.from = [x, 3];
+            wall.to = [x, 4];
+            wall.openings.clear();
+        }
+        let [low, high] = [lot.walls[0].id, lot.walls[1].id];
+        let floor = lot.levels.iter().find(|l| l.id == level).unwrap().elevation;
+        let heights = BTreeMap::from([(
+            low,
+            WallHeights {
+                bottom: [floor; 2],
+                top: [floor + HALF_WALL_HEIGHT; 2],
+                half_wall: Some("0418FE2A:00000000:AEA22B2BC2D2228D".parse()?),
+            },
+        )]);
+        let structures = prepare_structures_with_details(
+            &lot,
+            &RoofDetails::default(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &RoomSurfaces::default(),
+            &heights,
+        )?
+        .unwrap();
+        let ids = |x: f32, view, focus| -> Result<BTreeSet<(u32, bool)>> {
+            let mut visible = Vec::new();
+            structures.visible_parts_with_focus(
+                [x, 9., 3.5],
+                view,
+                RoofVisibility::Hidden,
+                focus,
+                &mut visible,
+            )?;
+            let parts = visible.into_iter().map(|i| &structures.parts[i]);
+            Ok(parts
+                .filter(|p| p.kind == StructureKind::Wall)
+                .map(|p| (p.id, p.lowered()))
+                .collect())
+        };
+        // Each side of the camera's plane, then a focus path across both walls.
+        for (x, focus) in [(-9., None), (30., None), (30., Some([1.5, floor, 3.5]))] {
+            let shown = ids(x, BuildingView::Cutaway(level), focus)?;
+            assert!(shown.contains(&(low, false)), "{x} {focus:?}: {shown:?}");
+        }
+        let shown = ids(30., BuildingView::WallsDown(level), None)?;
+        assert_eq!(shown, [(low, true), (high, true)].into());
+        Ok(())
+    }
+
+    #[test]
+    fn walls_down_lowers_only_the_opened_level() -> Result<()> {
+        let mut lot = crate::lot_data::demo::courtyard();
+        let mut levels = lot.levels.clone();
+        levels.sort_by(|a, b| a.elevation.total_cmp(&b.elevation));
+        let [lower, upper] = [levels[0].id, levels[1].id];
+        lot.walls
+            .retain(|wall| [lower, upper].contains(&wall.level));
+        assert!([lower, upper]
+            .iter()
+            .all(|level| lot.walls.iter().any(|wall| wall.level == *level)));
+        let structures = prepare_structures(&lot)?.unwrap();
+        let mut visible = Vec::new();
+        let view = BuildingView::WallsDown(upper);
+        structures.visible_parts([0., 30., 0.], view, RoofVisibility::Hidden, &mut visible)?;
+        let parts = visible.iter().map(|&i| &structures.parts[i]);
+        let shown: BTreeSet<_> = parts
+            .filter(|part| part.kind == StructureKind::Wall)
+            .map(|part| (part.level, part.lowered()))
+            .collect();
+        assert_eq!(shown, [(lower, false), (upper, true)].into());
+        Ok(())
+    }
+
+    #[test]
     fn walls_down_lowers_every_wall_of_the_shown_levels() -> Result<()> {
         let lot = crate::lot_data::demo::courtyard();
         let structures = prepare_structures(&lot)?.unwrap();
@@ -2002,6 +2090,7 @@ mod tests {
                 WallHeights {
                     bottom: [0.75; 2],
                     top: [0.75 + lot.walls[0].height; 2],
+                    half_wall: None,
                 },
             )]),
         )?

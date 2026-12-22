@@ -29,7 +29,42 @@ fn pool(kind: Option<u32>) -> bool {
     matches!(kind, Some(3 | 6))
 }
 
+/// The two vertices of a sector on the outline of its tile.
+fn outer_edge([x, z]: [i32; 2], sector: usize) -> [[i32; 2]; 2] {
+    [
+        [[x, z], [x + 1, z]],
+        [[x + 1, z], [x + 1, z + 1]],
+        [[x + 1, z + 1], [x, z + 1]],
+        [[x, z + 1], [x, z]],
+    ][sector]
+}
+
 impl LotView {
+    /// Whether the floor of one sector is flat enough for an object that
+    /// stands on it: its outer edge and the tile centre stay within 5 cm.
+    pub(crate) fn flat_sector(
+        &self,
+        tile: [i32; 2],
+        level: i32,
+        sector: usize,
+    ) -> Result<bool, Unsupported> {
+        const STEP: f64 = 0.05_f32 as f64;
+        let grid = self.floor_grid()?;
+        let layer = self.layer(level).ok_or(Unsupported)?;
+        let height = |[x, z]: [i32; 2]| {
+            let (Ok(x), Ok(z)) = (u32::try_from(x), u32::try_from(z)) else {
+                return Err(Unsupported);
+            };
+            let height = grid.vertex([x, z], layer).ok_or(Unsupported)?;
+            Ok(f64::from(height))
+        };
+        let [near, far] = outer_edge(tile, sector);
+        let [near, far] = [height(near)?, height(far)?];
+        let [x, z] = tile.map(|v| v as f32 + 0.5);
+        let centre = self.floor(LotPoint { x, y: 0., z }, level)?;
+        Ok((far - near).abs() <= STEP && (near - centre).abs() <= STEP)
+    }
+
     /// Facts about sector `sector` (bit `1 << sector`) of a tile inside the lot.
     /// `sea` is the world sea height; the lot compares it in its own frame.
     pub(crate) fn area_sector(
@@ -55,13 +90,7 @@ impl LotView {
         } else {
             0
         };
-        let [x, z] = [x as f32, z as f32];
-        let edge = [
-            [[x, z], [x + 1., z]],
-            [[x + 1., z], [x + 1., z + 1.]],
-            [[x + 1., z + 1.], [x, z + 1.]],
-            [[x, z + 1.], [x, z]],
-        ][sector];
+        let edge = outer_edge(tile, sector).map(|v| v.map(|n| n as f32));
         let mut pond = false;
         let mut dry = true;
         if level == 0 {

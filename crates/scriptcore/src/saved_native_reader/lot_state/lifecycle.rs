@@ -161,6 +161,7 @@ fn publish(
             Some(())
         })?;
     }
+    lot_event(15, id, 0);
     lot_event(13, id, 1);
     lot_event(16, id, class as i32);
     lot_event(70, id, 0);
@@ -325,6 +326,7 @@ mod tests {
             saved_native_reader::{SavedNativeReader, TEST_WORLD},
             saved_world_objects::placement_order,
             saved_world_routing::routing_fixture,
+            script_events::take_lot_events,
         };
         use oh_dbpf::{Package, PackageWriter};
         use oh_world::native_objects::NativeObjects;
@@ -379,7 +381,13 @@ mod tests {
             let package = scope::active_package().unwrap().unwrap();
             publish(&package, mount.handle(), plot, entries)
         };
+        take_lot_events();
         assert_eq!(add(71, 0.), Some(71));
+        // The bounds come first: the scripts do not know the lot yet.
+        assert_eq!(
+            take_lot_events(),
+            [(15, 71, 0), (13, 71, 1), (16, 71, 0), (70, 71, 0)]
+        );
         assert_eq!(lookup(2.), Some(71));
         assert_eq!(add(72, 8.), Some(72));
         assert_eq!(lookup(10.), Some(72));

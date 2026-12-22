@@ -193,7 +193,8 @@ fn world_material_follows_finish_water_live_puddles_and_cached_ground() -> Resul
         let noise = crate::rain_puddles::Noise::new(1, vec![255]).unwrap();
         let rain = |p| crate::saved_native_reader::puddles::rain_at(p, &noise, 1.);
         assert_eq!(rain([1.5, 5., 0.1]), Ok(wet == 0.));
-        assert_eq!(rain([0.5, 5., 0.1]), Ok(false)); // a floor above
+        // Bare ground stays open under the floor above it.
+        assert_eq!(rain([0.5, 5., 0.1]), Ok(wet == 0.));
         assert_eq!(rain([0.5, 8., 0.1]), Ok(false));
         assert_eq!(rain([0.9, 8., 0.5]), Ok(true));
         assert_eq!(rain([2.124, 5., 0.5]), Ok(false));

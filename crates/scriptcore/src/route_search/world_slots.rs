@@ -4,6 +4,7 @@
 //! object, including when two objects reference the same table.
 
 use std::{
+    borrow::Cow,
     cell::RefCell,
     collections::{hash_map::Entry, HashMap},
 };
@@ -11,8 +12,13 @@ use std::{
 use oh_dbpf::Tgi;
 use oh_formats::{lot::StaticSlot, objd};
 
+#[cfg(native_stubs)]
+use super::world_portal_sync::CurrentLot;
 use super::{
-    goal_slot::transform_row, planner::portal_search::NodePoint, world::SavedSearchWorld,
+    goal_slot::transform_row,
+    planner::{portal_cost::PortalObject, portal_search::NodePoint},
+    world::SavedSearchWorld,
+    world_lot::LotView,
     world_lot_goals::lot_to_world,
 };
 use crate::route_plan::Unsupported;
@@ -73,35 +79,43 @@ impl SavedSearchWorld<'_> {
         };
         let portals = self
             .lot_portals(lot.id, Some(slot_type))
-            .ok_or(Unsupported)?;
-        let mut owners = portals
-            .lot
-            .connectivity
-            .portal_list
-            .iter()
-            .filter(|portal| portal.owner == object)
-            .peekable();
-        if owners.peek().is_none() {
+            .ok_or(Unsupported)?
+            .lot;
+        let list = &portals.connectivity.portal_list;
+        let owned = list.iter().filter(|portal| portal.owner == object);
+        let owned = owned.map(|portal| Cow::Borrowed(&**portal));
+        snap(
+            lot,
+            &portals.local_to_world,
+            owned,
+            point,
+            slot_type,
+            is_exit,
+        )
+    }
+
+    /// [`Self::portal_slot`] for the portals of `current`, the object's lot.
+    #[cfg(native_stubs)]
+    pub(crate) fn current_portal_slot(
+        &self,
+        current: &CurrentLot<'_>,
+        point: [f32; 4],
+        object: u64,
+        slot_type: u32,
+        is_exit: bool,
+    ) -> Result<[f32; 4], Unsupported> {
+        let Some(lot) = self.slot_lot(object).and_then(|id| self.lot(id)) else {
             return Ok(point);
-        }
-        let [x, y, z, w] = point;
-        let local = lot.local([x, y, z]);
-        let level = lot.floor_level(local)?;
-        let world = |end: NodePoint| lot_to_world(&portals.lot.local_to_world, end.x, end.z);
-        let matches = |a: f32, b: f32| (a - b).abs() < 0.005;
-        let aligned = |end: NodePoint| {
-            let [ex, ez] = world(end);
-            end.level == level && matches(x, ex) && matches(z, ez)
         };
-        let Some(portal) =
-            owners.find(|p| aligned(p.ends[0]) || (!p.shared_ends() && aligned(p.ends[1])))
-        else {
-            return Ok(point);
-        };
-        let first = portal.ends[0];
-        let side = first.level == level && matches(local.x, first.x) && matches(local.z, first.z);
-        let [x, z] = world(portal.end(Some(slot_type), side, is_exit));
-        Ok([x, y, z, w])
+        let owned = current.portals_of(object);
+        snap(
+            lot,
+            current.local_to_world,
+            owned,
+            point,
+            slot_type,
+            is_exit,
+        )
     }
 
     /// Read the OBJD words needed by route queries.
@@ -121,7 +135,7 @@ impl SavedSearchWorld<'_> {
             #[cfg(native_stubs)]
             Entry::Vacant(entry) => {
                 let bytes =
-                    crate::object_factory::catalog_resource(key).map_err(|_| Unsupported)?;
+                    crate::object_factory::saved_or_catalog(key).map_err(|_| Unsupported)?;
                 entry.insert(
                     bytes
                         .as_deref()
@@ -188,6 +202,40 @@ impl SavedSearchWorld<'_> {
         };
         read(rows)
     }
+}
+
+/// Move a slot to the end of the first of its owner's portals that it
+/// stands at.
+fn snap<'a>(
+    lot: &LotView,
+    local_to_world: &[f32; 16],
+    portals: impl Iterator<Item = Cow<'a, PortalObject>>,
+    point: [f32; 4],
+    slot_type: u32,
+    is_exit: bool,
+) -> Result<[f32; 4], Unsupported> {
+    let mut portals = portals.peekable();
+    if portals.peek().is_none() {
+        return Ok(point);
+    }
+    let [x, y, z, w] = point;
+    let local = lot.local([x, y, z]);
+    let level = lot.floor_level(local)?;
+    let world = |end: NodePoint| lot_to_world(local_to_world, end.x, end.z);
+    let matches = |a: f32, b: f32| (a - b).abs() < 0.005;
+    let aligned = |end: NodePoint| {
+        let [ex, ez] = world(end);
+        end.level == level && matches(x, ex) && matches(z, ez)
+    };
+    let Some(portal) =
+        portals.find(|p| aligned(p.ends[0]) || (!p.shared_ends() && aligned(p.ends[1])))
+    else {
+        return Ok(point);
+    };
+    let first = portal.ends[0];
+    let side = first.level == level && matches(local.x, first.x) && matches(local.z, first.z);
+    let [x, z] = world(portal.end(Some(slot_type), side, is_exit));
+    Ok([x, y, z, w])
 }
 
 pub(crate) fn local_matrix(slot: &StaticSlot) -> Matrix {

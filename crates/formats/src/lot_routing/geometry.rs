@@ -3,7 +3,7 @@
 use super::Error;
 
 /// Shapes and proxy records in the saved geometry register.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Geometry {
     records: Vec<GeometryRecord>,
     shapes: Vec<ObjectShape>,
@@ -130,6 +130,41 @@ impl Geometry {
             proxies: vec![links.into()],
         };
         Some((geometry, ids))
+    }
+
+    /// A register of one object shape, which becomes record 1, and references
+    /// to it with their padding, open to every path.
+    pub fn object(mut shape: ObjectShape, cost: f32, references: &[f32]) -> Self {
+        shape.index = 1;
+        let owner = shape.owner;
+        let mut records = vec![GeometryRecord {
+            kind: 4,
+            proxy_target: None,
+            owner: Some(owner),
+            data: GeometryData::Shape {
+                slot: 0,
+                cost,
+                has_proxies: !references.is_empty(),
+                subject: 0,
+                bounds: None,
+            },
+        }];
+        records.extend(references.iter().map(|&padding| GeometryRecord {
+            kind: 1,
+            proxy_target: Some(1),
+            owner: Some(!owner),
+            data: GeometryData::Proxy {
+                padding,
+                permissions: u64::MAX,
+                inherit: false,
+            },
+        }));
+        let links = (2..).take(references.len()).collect();
+        Self {
+            records,
+            shapes: vec![shape],
+            proxies: vec![links],
+        }
     }
 
     /// The direct shapes, for changes that keep their register IDs.

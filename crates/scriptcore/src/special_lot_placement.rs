@@ -14,25 +14,25 @@
 /// out of the lot.
 const EDGE_FACING: [u32; 4] = [2, 0, 6, 4];
 
-/// The relaxations of the placement test a stage asks for.
+/// What a stage asks of a place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Modes {
+    /// The object's areas take an uneven floor.
     pub(crate) relaxed: bool,
-    pub(crate) check_lot_objects: bool,
-    pub(crate) strict: bool,
+    /// The place lies outside the rooms of room definition 1.
+    pub(crate) outside: bool,
 }
 
 const FIRST: Modes = Modes {
     relaxed: false,
-    check_lot_objects: true,
-    strict: true,
+    outside: true,
 };
 const RELAXED: Modes = Modes {
     relaxed: true,
     ..FIRST
 };
-const WITHOUT_LOT_OBJECTS: Modes = Modes {
-    check_lot_objects: false,
+const ANYWHERE: Modes = Modes {
+    outside: false,
     ..RELAXED
 };
 
@@ -208,7 +208,7 @@ pub(crate) fn search(
             return Ok(found);
         }
     }
-    for modes in [RELAXED, WITHOUT_LOT_OBJECTS] {
+    for modes in [RELAXED, ANYWHERE] {
         if let Some(found) = searcher.rings(modes)? {
             return Ok(found);
         }
@@ -232,7 +232,7 @@ pub(crate) struct CatalogPlacement {
     pub(crate) wall_cutouts: usize,
     pub(crate) build_categories: u32,
     pub(crate) placement_masks: u64,
-    /// The object has a Footprint component.
+    /// The object has placement areas of its own to test.
     pub(crate) footprint: bool,
 }
 
@@ -266,7 +266,7 @@ impl CatalogPlacement {
     }
 
     /// Whether the lot placement test at level 0 reduces, for this object,
-    /// to the lot bounds, the level range and the room check: no footprint,
+    /// to the lot bounds, the level range and the room check: no own areas,
     /// no wall placement or cutouts, and none of the flags whose checks
     /// OpenHood does not model. Higher storeys add two conditions that the
     /// caller tests separately.
@@ -362,7 +362,7 @@ mod tests {
             })
             .count();
         assert!(rings >= 48, "{rings}");
-        assert!(seen.iter().any(|(_, m)| *m == WITHOUT_LOT_OBJECTS));
+        assert!(seen.iter().any(|(_, m)| *m == ANYWHERE));
         // A failing test answer stops the search.
         assert!(search(lot(8, 8), None, 0, |_, _| Err(())).is_err());
     }
@@ -415,49 +415,6 @@ mod tests {
         ] {
             assert!(!other.only_rooms_matter(), "{other:?}");
         }
-    }
-
-    #[test]
-    #[ignore = "requires OPENHOOD_GAME_DIR with the installed object catalog"]
-    fn installed_mailbox_and_trash_can_reduce_to_the_room_check() -> anyhow::Result<()> {
-        use anyhow::Context;
-        use oh_formats::{objd, types};
-
-        let root = std::path::PathBuf::from(std::env::var("OPENHOOD_GAME_DIR")?);
-        let game = oh_vfs::GameInstall::discover(&root)?;
-        let vfs = oh_vfs::Vfs::new(game.sources().to_vec())?;
-        let mut checked = 0;
-        for resource in vfs.iter_type(types::OBJD) {
-            let Ok(object) = objd::parse(&vfs.read(&resource)?) else {
-                continue;
-            };
-            let wanted = ["MailboxColonial", "TrashcanOutdoor"];
-            let Some(name) = [object.internal_name.as_str(), object.instance_name.as_str()]
-                .into_iter()
-                .find(|name| wanted.contains(name))
-            else {
-                continue;
-            };
-            let objk = object
-                .model_link
-                .filter(|key| key.type_id == types::OBJK)
-                .context("OBJK link")?;
-            let objk = vfs.read(&vfs.get(&objk).context("OBJK")?)?;
-            let profile = CatalogPlacement {
-                object_flags: object.object_flags,
-                secondary_flags: object.secondary_flags,
-                wall_placement: object.wall_placement,
-                wall_cutouts: object.wall_cutouts.len(),
-                build_categories: object.build_categories,
-                placement_masks: object.placement_masks,
-                footprint: objd::objk_has_component(&objk, 0xC807_312A)?,
-            };
-            println!("{name} {:?}: {profile:x?}", resource.tgi());
-            assert!(profile.only_rooms_matter(), "{name}");
-            checked += 1;
-        }
-        assert!(checked >= 2, "{checked}");
-        Ok(())
     }
 
     #[test]

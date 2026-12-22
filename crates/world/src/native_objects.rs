@@ -174,11 +174,22 @@ pub enum DynamicFootprintKind {
     },
 }
 
-/// Dynamic routing contours stored in the owner's Transform frame as XZ points.
+/// A dynamic contour in the owner's Transform frame.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DynamicContour {
+    /// XZ points.
+    pub points: Vec<[f32; 2]>,
+    /// What the contour does.
+    pub kind: DynamicFootprintKind,
+    /// Levels from the owner up to the contour. `None` when it is not known.
+    pub level_offset: Option<i8>,
+}
+
+/// The dynamic contours of one owner.
 #[derive(Component, Default)]
 struct DynamicFootprints {
-    private: Option<Vec<[f32; 2]>>,
-    discourage: Option<(Vec<[f32; 2]>, DynamicFootprintKind)>,
+    private: Option<DynamicContour>,
+    discourage: Option<DynamicContour>,
 }
 
 /// Route query context used by the native obstacle-type filter.
@@ -511,6 +522,18 @@ impl NativeObjects {
     pub fn from_saved_with_slots(
         objects: impl IntoIterator<Item = NativeObjectState>,
         slots: impl IntoIterator<Item = ((u64, u32), [[f32; 4]; 3])>,
+    ) -> Result<Self> {
+        let slots = slots
+            .into_iter()
+            .map(|((parent, slot), matrix)| ((parent, slot, false), matrix));
+        Self::from_saved_with_links(objects, slots)
+    }
+
+    /// As [`Self::from_saved_with_slots`], with frames for links to rig bones
+    /// too. The flag in the key tells that the hash names a bone, not a slot.
+    pub fn from_saved_with_links(
+        objects: impl IntoIterator<Item = NativeObjectState>,
+        slots: impl IntoIterator<Item = ((u64, u32, bool), [[f32; 4]; 3])>,
     ) -> Result<Self> {
         let objects: Vec<_> = objects.into_iter().collect();
         let mut parents = HashMap::with_capacity(objects.len());
@@ -1134,6 +1157,7 @@ impl NativeObjects {
         owner: u64,
         kind: DynamicFootprintKind,
         vertices: &[[f32; 3]],
+        level_offset: Option<i8>,
     ) -> bool {
         self.bump_revision();
         if vertices.len() < 3 || vertices.iter().flatten().any(|value| !value.is_finite()) {
@@ -1145,7 +1169,7 @@ impl NativeObjects {
         let Some(pose) = self.world_pose(owner) else {
             return false;
         };
-        let local = vertices
+        let points = vertices
             .iter()
             .map(|vertex| {
                 let offset: [f32; 3] = std::array::from_fn(|i| vertex[i] - pose.position[i]);
@@ -1160,9 +1184,14 @@ impl NativeObjects {
         let mut footprints = entity
             .get_mut::<DynamicFootprints>()
             .expect("inserted dynamic footprints");
+        let contour = Some(DynamicContour {
+            points,
+            kind,
+            level_offset,
+        });
         match kind {
-            DynamicFootprintKind::Private => footprints.private = Some(local),
-            DynamicFootprintKind::Discourage { .. } => footprints.discourage = Some((local, kind)),
+            DynamicFootprintKind::Private => footprints.private = contour,
+            DynamicFootprintKind::Discourage { .. } => footprints.discourage = contour,
         }
         true
     }
@@ -1185,22 +1214,14 @@ impl NativeObjects {
         })
     }
 
-    /// The stored contour in the owner's frame, with its discourage flags.
-    pub fn dynamic_footprint(
-        &self,
-        owner: u64,
-        private: bool,
-    ) -> Option<(&[[f32; 2]], DynamicFootprintKind)> {
+    /// The stored contour of the owner.
+    pub fn dynamic_footprint(&self, owner: u64, private: bool) -> Option<&DynamicContour> {
         let entity = self.entity_for_handle(self.handle_for_guid(owner)?)?;
         let footprints = self.world.get::<DynamicFootprints>(entity)?;
         if private {
-            Some((
-                footprints.private.as_deref()?,
-                DynamicFootprintKind::Private,
-            ))
+            footprints.private.as_ref()
         } else {
-            let (points, kind) = footprints.discourage.as_ref()?;
-            Some((points, *kind))
+            footprints.discourage.as_ref()
         }
     }
 
@@ -1431,11 +1452,12 @@ impl NativeObjects {
         Some(true)
     }
 
-    /// Current rigid transform, before converting to an affine basis.
+    /// Current rigid Transform pose, before converting to an affine basis.
+    /// It composes the static slot frames, not an animated joint.
     /// Available on saved placements with a fully resolved static slot chain.
     pub fn saved_world_transform(&self, guid: u64) -> Option<NativeTransform> {
         let index = (self.handle_for_guid(guid)? - self.first_handle) as usize;
-        self.world_poses.get(index)?.map(|pose| pose.transform)
+        self.world_poses.get(index)?.map(|pose| pose.body)
     }
 
     /// World rotation and translation of both loaded and runtime objects.
@@ -1446,6 +1468,18 @@ impl NativeObjects {
         }
         let (local, parent) = self.edit_frame(guid)?;
         Some(parent.map_or(local, |frame| frame.compose_child(local)))
+    }
+
+    /// The world pose the Transform component reports: composed through the
+    /// static slot frames. It differs from [`Self::world_pose`], the shown
+    /// one, only below an animated joint.
+    pub fn transform_pose(&self, guid: u64) -> Option<NativeWorldPose> {
+        match self.pose_for_handle(self.handle_for_guid(guid)?) {
+            Some(pose) if pose.body != pose.transform => {
+                Some(NativeWorldPose::from_affine(affine(pose.body)))
+            }
+            _ => self.world_pose(guid),
+        }
     }
 
     /// Returns the current world pose, if the placement chain is supported.
@@ -1530,7 +1564,7 @@ fn resolve_world_poses(
     by_guid: &HashMap<u64, u32>,
     first: u32,
     parent_order: Vec<u64>,
-    slots: impl IntoIterator<Item = ((u64, u32), Affine)>,
+    slots: impl IntoIterator<Item = ((u64, u32, bool), Affine)>,
 ) -> (Vec<Option<SavedPose>>, SavedChildren) {
     let mut by_slot = HashMap::new();
     for (key, matrix) in slots {
@@ -1554,10 +1588,10 @@ fn resolve_world_poses(
                 };
                 // The second saved byte asks for a slot on a rig bone; the
                 // first only registers the child as the slot's holder.
-                if parent.flags[1] != 0 {
-                    return None;
-                }
-                let slot = by_slot.get(&(parent.guid, parent.slot_hash))?.as_ref()?;
+                let bone = parent.flags[1] != 0;
+                let slot = by_slot
+                    .get(&(parent.guid, parent.slot_hash, bone))?
+                    .as_ref()?;
                 // An unresolved ancestor can leave its own slot when its parent
                 // is destroyed. Keep the static edges below it for that update.
                 let pose = poses[index_for(parent.guid)].map(|holder| holder.child(slot, local));
@@ -1928,6 +1962,38 @@ mod tests {
         assert_eq!(world.scene_argb(1), Some(0x80ff_8000));
         assert_eq!(world.model_draw_state(1).unwrap().revision, 1);
         assert_eq!(world.scene_argb(2), None);
+        Ok(())
+    }
+
+    #[test]
+    fn a_transparent_parent_hides_its_children_only_when_it_passes_the_fade_on() -> Result<()> {
+        use appearance::{Appearance, Command};
+        let objects = [object(1, None), object(2, Some(1)), object(3, Some(2))];
+        let mut world = NativeObjects::from_saved(objects)?;
+        for owner in [1, 2, 3] {
+            world.restore_appearance(owner, Appearance::from_catalog(true, true));
+        }
+        let fade = |world: &mut NativeObjects, owner, target| {
+            let duration = 0.;
+            world.update_appearance(owner, Command::Opacity { target, duration });
+            world.advance_material_blends(0.);
+        };
+        let transparent =
+            |world: &NativeObjects| [1, 2, 3].map(|owner| world.is_transparent(owner));
+        fade(&mut world, 1, 0.);
+        assert_eq!(transparent(&world), [true, false, false]);
+        world.propagate_fade(1, true);
+        // The second link does not pass a fade on, so the third model stays.
+        assert_eq!(transparent(&world), [true, true, false]);
+        world.propagate_fade(2, true);
+        assert_eq!(transparent(&world), [true; 3]);
+        // The never-fade flag keeps a model opaque, but not one at zero.
+        world.set_never_fade(1, true);
+        assert_eq!(transparent(&world), [true; 3]);
+        fade(&mut world, 1, 1. / 255.);
+        assert_eq!(transparent(&world), [false; 3]);
+        assert_eq!(world.model_opacity(99), None);
+        assert!(!world.is_transparent(99));
         Ok(())
     }
 
@@ -2604,15 +2670,15 @@ mod tests {
             [0.0, 0.0, 3.0],
             [1.0, 0.0, 2.0],
         ];
-        assert!(!world.add_dynamic_footprint(1, discourage, &square[..2]));
-        assert!(!world.add_dynamic_footprint(9, discourage, &square));
-        assert!(!world.add_dynamic_footprint(2, discourage, &square));
-        assert!(world.add_dynamic_footprint(2, Private, &square));
-        assert!(world.add_dynamic_footprint(1, discourage, &square));
-        let (points, kind) = world.dynamic_footprint(1, false).context("contour")?;
-        assert_eq!(kind, discourage);
+        assert!(!world.add_dynamic_footprint(1, discourage, &square[..2], None));
+        assert!(!world.add_dynamic_footprint(9, discourage, &square, None));
+        assert!(!world.add_dynamic_footprint(2, discourage, &square, None));
+        assert!(world.add_dynamic_footprint(2, Private, &square, None));
+        assert!(world.add_dynamic_footprint(1, discourage, &square, Some(-1)));
+        let contour = world.dynamic_footprint(1, false).context("contour")?;
+        assert_eq!((contour.kind, contour.level_offset), (discourage, Some(-1)));
         let expected = [[0.0, 1.0], [-1.0, 0.0], [0.0, -1.0], [1.0, 0.0]];
-        for (point, expected) in points.iter().zip(expected) {
+        for (point, expected) in contour.points.iter().zip(expected) {
             assert!(
                 point
                     .iter()

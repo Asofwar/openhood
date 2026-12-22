@@ -100,6 +100,25 @@ impl Piece {
         outline::contains(self.shape, self.lot, point, true)
     }
 
+    /// Whether the point lies on the piece without its eaves of half a cell.
+    /// A diagonal piece keeps its eaves and only loses the tolerance at the
+    /// tips of its outline.
+    pub fn within_eaves(&self, point: Point) -> bool {
+        const EAVES: f32 = 0.5;
+        match &self.surface {
+            Surface::Grid(grid) if grid.diagonal => outline::exact_diagonal(self.shape, point),
+            Surface::Grid(grid) => (0..2).all(|i| {
+                let low = grid.origin[i];
+                let high = low + grid.step[i] * grid.cells[i] as f32;
+                (low + EAVES..=high - EAVES).contains(&point[i])
+            }),
+            Surface::Radial(round) => (0..2).all(|i| {
+                let [low, high] = [-1., 1.].map(|side| round.centre[i] + side * round.radius);
+                (low + EAVES..=high - EAVES).contains(&point[i])
+            }),
+        }
+    }
+
     pub fn sample(&self, [u, v]: Point) -> Option<Point> {
         let point = match &self.surface {
             Surface::Grid(grid) if grid.diagonal => {

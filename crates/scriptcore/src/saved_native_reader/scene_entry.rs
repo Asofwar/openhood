@@ -2,6 +2,8 @@
 
 use anyhow::{anyhow, ensure, Context, Result};
 
+use oh_world::native_objects::appearance::TRANSPARENT;
+
 use super::{deliver_scene_entry, Reader, SavedPlacedLocation, StagedObject, READERS};
 use crate::model_frame::{CreatedModelV1, CreatedModelV2, SlotModelV1};
 
@@ -61,6 +63,7 @@ pub(super) fn configure_in(
 /// Post event 0x0B. The default scene is independent of the object's manager.
 /// The caller submits deferred sounds after releasing the reader lock.
 pub(super) fn enter(reader: &mut Reader, guid: u64, origin: &'static str) -> Vec<(u32, String)> {
+    super::motion::place_created(reader, guid);
     let Some(object) = reader
         .world
         .handle_for_guid(guid)
@@ -163,6 +166,20 @@ pub(super) fn visible(reader: &Reader, guid: u64) -> bool {
 }
 
 pub(super) fn model_visible(reader: &Reader, guid: u64) -> bool {
+    model_present(reader, guid) && opacity(reader, guid) >= TRANSPARENT
+}
+
+/// The opacity a view of the lot gives the model. The creation room shows its
+/// models at full strength.
+pub(super) fn opacity(reader: &Reader, guid: u64) -> f32 {
+    if reader.cas_scene.camera() {
+        return 1.;
+    }
+    reader.world.model_opacity(guid).unwrap_or(1.)
+}
+
+/// Whether a view of the lot has the model, even if it is transparent.
+pub(super) fn model_present(reader: &Reader, guid: u64) -> bool {
     if !reader.cas_scene.world(guid) {
         return false;
     }
@@ -207,6 +224,7 @@ pub(crate) fn suppressed_models(owners: &[u64]) -> Option<Vec<u64>> {
                         .world
                         .model_draw_state(guid)
                         .is_some_and(|m| m.do_not_draw)
+                    || reader.world.is_transparent(guid)
             })
             .collect(),
     )

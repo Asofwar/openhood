@@ -13,6 +13,8 @@ mod information;
 #[cfg(test)]
 pub(crate) mod lanes;
 pub(crate) mod owners;
+#[cfg(test)]
+pub(crate) mod slot_speed;
 pub(crate) mod surface;
 pub(crate) mod terrain_surface;
 #[cfg(test)]
@@ -34,6 +36,7 @@ use crate::{
         world::{RouteFilter, SavedSearchWorld},
         world_candidate::WorldSources,
         world_lot::LotView,
+        world_portal_sync::CurrentLot,
         world_portals::LotPortalWorld,
         SearchWorld,
     },
@@ -138,6 +141,29 @@ fn portals<T: Default>(
     f(&map)
 }
 
+/// Like [`portals`], but leaves the tables of the other lots alone.
+fn lot_slots<T: Default>(
+    reader: &Reader,
+    package: &Package,
+    lot: u64,
+    f: impl FnOnce(&SavedSearchWorld<'_>, &CurrentLot<'_>) -> Result<T>,
+) -> Result<T> {
+    let Some(routing) = reader.routing.as_ref() else {
+        return Ok(T::default());
+    };
+    if !routing.lots.iter().any(|p| p.id() == lot) {
+        return Ok(T::default());
+    }
+    let ground = |x, z| ground_height(reader, package, x, z);
+    let cache = &reader.routes.cache;
+    let world = SavedSearchWorld::for_slot_queries(reader, package, cache, &ground, lot)
+        .context("missing lot routing")?;
+    let current = world.current_lot(lot);
+    let current = current.map_err(|_| anyhow!("invalid portal updates"))?;
+    ensure!(world.world_failure().is_ok(), "invalid portal updates");
+    f(&world, &current)
+}
+
 /// Resolve a slot against the current portal table of its owner's lot.
 /// An unplaced owner, like a world without lot routing, keeps the world point.
 pub(crate) fn portal_slot(
@@ -163,9 +189,9 @@ pub(crate) fn portal_slot(
         return Ok(point);
     }
     let package = package.as_deref().context("missing slot lot resources")?;
-    let snapped = portals(reader, package, location.lot, |map| {
-        map.world
-            .portal_slot(point, object, age_gender_species, is_exit)
+    let snapped = lot_slots(reader, package, location.lot, |world, current| {
+        world
+            .current_portal_slot(current, point, object, age_gender_species, is_exit)
             .map(Some)
             .map_err(|_| anyhow!("cannot resolve portal slot"))
     })?;
@@ -189,10 +215,27 @@ pub(crate) fn built_slots(object: u64) -> Result<Vec<oh_formats::lot::StaticSlot
         return Ok(Vec::new());
     };
     let package = package.as_deref().context("missing slot lot resources")?;
-    portals(reader, package, lot, |map| {
-        map.world
+    lot_slots(reader, package, lot, |world, _| {
+        world
             .built_slots(object)
             .map_err(|_| anyhow!("cannot place the built slots"))
+    })
+}
+
+/// The placement areas around the slots of a platform or a pool; `None` for
+/// any other object.
+#[cfg(native_stubs)]
+pub(super) fn lane_areas(
+    reader: &Reader,
+    object: u64,
+) -> Result<Option<Vec<oh_formats::footprint::Area>>> {
+    let package = crate::save_resource_scope::active_package()?;
+    let package = package.as_deref().context("missing slot lot resources")?;
+    let lot = reader.locations.get(&object).context("no lot")?.lot;
+    portals(reader, package, lot, |map| {
+        map.world
+            .lane_areas(object)
+            .map_err(|_| anyhow!("cannot place the lane areas"))
     })
 }
 

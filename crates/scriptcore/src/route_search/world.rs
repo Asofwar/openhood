@@ -170,6 +170,15 @@ impl SearchCache {
         }))
     }
 
+    /// Whether an object on this level of the lot can stand in water: on the
+    /// ground of a submerged lot and on the lower deck of a houseboat. `None`
+    /// for a lot without a view.
+    pub(crate) fn reaches_water(&self, lot: u64, level: i32) -> Option<bool> {
+        let lots = &self.0.get()?.as_ref()?.lots;
+        let view = lots.iter().find(|view| view.id == lot)?;
+        Some(level == 0 && view.submerged || level == 1 && view.special)
+    }
+
     /// Read the lot views of the routing lots once, as the lot queries of a
     /// mounted reader do. The package is requested only while none are read,
     /// and a world without routing lots needs none.
@@ -478,6 +487,24 @@ impl<'a> SavedSearchWorld<'a> {
         if world.refresh_portals().is_err() {
             world.trace_stage("portal.refresh");
             world.fail(());
+        }
+        Some(world)
+    }
+
+    /// A world for questions about the slots of objects on `lot`. Its portal
+    /// tables stay as saved; [`Self::current_lot`] reads the edited ones.
+    #[cfg(native_stubs)]
+    pub(crate) fn for_slot_queries(
+        reader: &'a crate::saved_native_reader::Reader,
+        package: &'a Package,
+        cache: &SearchCache,
+        ground: GroundHeight<'a>,
+        lot: u64,
+    ) -> Option<Self> {
+        let mut world = Self::for_lot_queries(reader, package, cache, ground)?;
+        // Only a rebuild reads the shapes, and these take long to update.
+        if world.awaits_rebuild(lot) {
+            world.portals = cache.edited_portals(world.routing?)?;
         }
         Some(world)
     }
@@ -1026,6 +1053,7 @@ pub(super) mod tests {
             let [x, _, z] = placement.local_to_world([x, 0., 3.25]);
             let reach = Reach {
                 center: [x, z],
+                floors: None,
                 lot: 0.4,
                 world: 0.4,
             };

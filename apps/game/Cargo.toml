@@ -17,6 +17,8 @@ eframe = { version = "0.38", default-features = false, features = ["default_font
 glam = "0.30"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tga"] }
 libloading = "0.8"
+# Already built for wgpu, whose backends report the failed driver call only here.
+log = "0.4"
 oh-dbpf = { path = "../../crates/dbpf" }
 oh-anim = { path = "../../crates/anim" }
 oh-assets = { path = "../../crates/assets" }

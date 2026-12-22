@@ -379,30 +379,52 @@ pub(super) fn registered(handle: u32, request: Request) -> [u8; RESULT_SIZE] {
     )
 }
 
-/// Resolve one managed event at a time with READERS released. Each pass
-/// starts from the same route, random stream and job timestamp. If managed
-/// code unloaded this world or started another plan, its changes win.
+/// Plans a route. If managed code started another plan, its changes win.
 fn dispatch(
     entry: &'static str,
-    mut run: impl FnMut(&Reader, &PortalCalls) -> Outcome,
-    mut invoke: impl FnMut(PortalQuery) -> Result<u32, Unsupported>,
+    run: impl FnMut(&Reader, &PortalCalls) -> Outcome,
+    invoke: impl FnMut(PortalQuery) -> Result<u32, Unsupported>,
 ) -> [u8; RESULT_SIZE] {
+    let plans = |reader: &Reader| reader.routes.completed;
+    ask_portals(entry, plans, run, invoke, |reader| {
+        reader.routes.completed = reader.routes.completed.wrapping_add(1);
+    })
+    .unwrap_or_else(replan_unavailable)
+}
+
+/// Runs a query that only reads the world, but may meet a door whose lock
+/// the managed handler decides. A refusal is recorded for `entry`.
+pub(super) fn query_portals<T>(
+    entry: &'static str,
+    run: impl FnMut(&Reader, &PortalCalls) -> Result<T, Unsupported>,
+    invoke: impl FnMut(PortalQuery) -> Result<u32, Unsupported>,
+) -> Option<T> {
+    ask_portals(entry, |_| 0, run, invoke, |_| ())
+}
+
+/// Resolve one managed event at a time with READERS released. Each pass
+/// starts from the same route, random stream and job timestamp. Managed code
+/// that unloaded this world or changed `stamp` ends the call; `end` runs
+/// under the lock of the last pass.
+fn ask_portals<T>(
+    entry: &'static str,
+    stamp: impl Fn(&Reader) -> u64,
+    mut run: impl FnMut(&Reader, &PortalCalls) -> Result<T, Unsupported>,
+    mut invoke: impl FnMut(PortalQuery) -> Result<u32, Unsupported>,
+    end: impl FnOnce(&mut Reader),
+) -> Option<T> {
     static HISTORY: std::sync::Mutex<LockHistory> = std::sync::Mutex::new(LockHistory::new());
     let mut calls = PortalCalls::new(crate::random::clock_seed()).with_history(&HISTORY);
     let mut owner = None;
     loop {
-        let Ok(mut readers) = super::READERS.lock() else {
-            return replan_unavailable();
-        };
-        let Some(reader) = readers.active.as_mut() else {
-            return replan_unavailable();
-        };
-        let current = (reader.handle, reader.routes.completed);
+        let mut readers = super::READERS.lock().ok()?;
+        let reader = readers.active.as_mut()?;
+        let current = (reader.handle, stamp(reader));
         if owner.is_some_and(|id| id != current) {
             if owner.is_some_and(|(id, _)| id == reader.handle) {
                 super::record_unimplemented_in(reader, entry);
             }
-            return replan_unavailable();
+            return None;
         }
         owner = Some(current);
         let result = run(reader, &calls);
@@ -413,19 +435,19 @@ fn dispatch(
             ask_batch(&mut calls, writes, &mut invoke);
             continue;
         }
-        reader.routes.completed = reader.routes.completed.wrapping_add(1);
+        end(reader);
         if calls.finished() {
             if let Some(routing) = &mut reader.routing {
                 for lot in calls.disabled() {
                     routing.set_portal_lock(lot, false);
                 }
             }
-            if let Ok(bytes) = result {
-                return bytes;
+            if let Ok(found) = result {
+                return Some(found);
             }
         }
         super::record_unimplemented_in(reader, entry);
-        return replan_unavailable();
+        return None;
     }
 }
 
@@ -766,6 +788,41 @@ pub(super) mod tests {
         assert_eq!(seen, [query, reverse]);
         assert_eq!(timestamps, [timestamps[0]; 3]);
         assert_eq!(result, crate::route_plan::result_with_status(16));
+    }
+
+    /// Uses the active reader from the exclusive mount test. A query without
+    /// a route is no plan, so a plan that waits for its handler goes on.
+    pub(crate) fn check_portal_query() {
+        let door = PortalQuery {
+            lot: 6,
+            router: 0,
+            owner: 17,
+            from: 1,
+            to: 2,
+            initially_locked: false,
+        };
+        let state = || {
+            let mut readers = super::super::READERS.lock().unwrap();
+            let reader = readers.active.as_mut().unwrap();
+            let refused = reader.unimplemented.remove("R106 query test");
+            (reader.routes.completed, refused)
+        };
+        let before = state();
+        let ask = |answer| {
+            query_portals(
+                "R106 query test",
+                |_, calls| calls.query(door),
+                |request| {
+                    assert_eq!(request, door);
+                    assert!(super::super::READERS.try_lock().is_ok());
+                    answer
+                },
+            )
+        };
+        assert_eq!(ask(Ok(3)), Some(3));
+        assert_eq!(state(), before);
+        assert_eq!(ask(Err(Unsupported)), None);
+        assert_eq!(state(), (before.0, Some(1)));
     }
 
     /// Uses the active reader from the exclusive mount test. A world change

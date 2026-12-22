@@ -110,6 +110,32 @@ fn per_joint_coverage_survives_a_masked_crossfade_between_two_priorities() -> Re
     })
 }
 
+/// Some installed masks were made for a skeleton of another size. A bone past
+/// the end of the mask plays the clip in full, but offers no IK target.
+#[test]
+fn a_mask_of_another_size_covers_the_bones_it_has() -> Result<()> {
+    let (skeleton, clip) = linear_clip()?;
+    let rest = skeleton.joints()[2].rest.translation.y;
+    for (weights, expected, kept) in [
+        (&[0., 0.][..], 4., [0., 0., 0.]),
+        (&[1., 1., 0., 1., 1.][..], rest, [1., 1., 0.]),
+    ] {
+        let mask = mask(weights);
+        let read = |key: oh_dbpf::Tgi| {
+            Ok(Cow::Borrowed(if key.type_id == types::CLIP {
+                clip.as_slice()
+            } else {
+                mask.as_slice()
+            }))
+        };
+        let samples = [sample(10, 1., 1., 1)];
+        let (pose, tracks) = sample_pose_with_tracks(&skeleton, &samples, &[], read)?;
+        assert_eq!(pose.local()[2].translation.y, expected);
+        assert_eq!(tracks[0].mask.as_deref(), Some(&kept[..]));
+    }
+    Ok(())
+}
+
 /// The clip moves the right hand only. Mirrored, it must move the left one,
 /// with the mask of the right one, and leave the pose below it alone.
 #[test]

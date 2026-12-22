@@ -17,11 +17,11 @@ use oh_render::{
 };
 use oh_scriptcore::sim_frame::{
     self as abi, JointRotationV1, JointTranslationV1, SimActorV2, SimActorV3, SimActorV4,
-    SimSampleV1, VisitSimFrameV2, VisitSimFrameV3, VisitSimFrameV4,
+    SimActorV5, SimSampleV1, VisitSimFrameV2, VisitSimFrameV3, VisitSimFrameV4, VisitSimFrameV5,
 };
 use oh_ui::lot_data::viewer::OpenLot;
 use oh_vfs::Vfs;
-use oh_world::lot::CharacterFrame;
+use oh_world::{lot::CharacterFrame, native_objects::appearance::TRANSPARENT};
 
 mod materials;
 mod model;
@@ -45,12 +45,16 @@ pub(super) enum Source {
     V2(VisitSimFrameV2),
     V3(VisitSimFrameV3),
     V4(VisitSimFrameV4),
+    V5(VisitSimFrameV5),
 }
 
 pub(super) fn load(library: &libloading::Library) -> Result<Source> {
     // SAFETY: Each symbol has its own versioned ABI shared with ScriptCore.
     // The binding keeps the DLL loaded until the renderer's worker exits.
     unsafe {
+        if let Ok(visitor) = library.get::<VisitSimFrameV5>(abi::SYMBOL_V5) {
+            return Ok(Source::V5(*visitor));
+        }
         if let Ok(visitor) = library.get::<VisitSimFrameV4>(abi::SYMBOL_V4) {
             return Ok(Source::V4(*visitor));
         }
@@ -79,6 +83,17 @@ struct Input {
     guid: u64,
     pose: PoseSignature,
     model: Option<model::Model>,
+    opacity: f32,
+}
+
+/// Marks an error of a Sim's model, which the next frame would meet again.
+#[derive(Clone, Copy, Debug)]
+struct BadModel;
+
+impl std::fmt::Display for BadModel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("unusable Sim model")
+    }
 }
 
 struct Collector<'a> {
@@ -102,7 +117,7 @@ extern "system" fn accept(context: *mut c_void, actor: *const SimActorV2) {
 }
 
 fn receive(context: *mut c_void, actor: *const SimActorV2, head: Option<*const abi::UiSimSceneV2>) {
-    receive_frame(context, actor, head, None, None);
+    receive_frame(context, actor, head, None, None, 1.);
 }
 
 extern "system" fn accept_live(context: *mut c_void, frame: *const SimActorV3) {
@@ -110,7 +125,7 @@ extern "system" fn accept_live(context: *mut c_void, frame: *const SimActorV3) {
     let Some(frame) = (unsafe { frame.as_ref() }) else {
         return accept(context, std::ptr::null());
     };
-    receive_frame(context, &frame.base, None, Some(&frame.rotations), None);
+    receive_frame(context, &frame.base, None, Some(&frame.rotations), None, 1.);
 }
 
 extern "system" fn accept_complete(context: *mut c_void, frame: *const SimActorV4) {
@@ -118,12 +133,25 @@ extern "system" fn accept_complete(context: *mut c_void, frame: *const SimActorV
     let Some(frame) = (unsafe { frame.as_ref() }) else {
         return accept(context, std::ptr::null());
     };
+    receive_complete(context, frame, 1.);
+}
+
+extern "system" fn accept_faded(context: *mut c_void, frame: *const SimActorV5) {
+    // SAFETY: V5 lends the V4 prefix and the opacity until we return.
+    let Some(frame) = (unsafe { frame.as_ref() }) else {
+        return accept(context, std::ptr::null());
+    };
+    receive_complete(context, &frame.base, frame.opacity);
+}
+
+fn receive_complete(context: *mut c_void, frame: &SimActorV4, opacity: f32) {
     receive_frame(
         context,
         &frame.base.base,
         None,
         Some(&frame.base.rotations),
         Some(&frame.translations),
+        opacity,
     );
 }
 
@@ -133,6 +161,7 @@ fn receive_frame(
     head: Option<*const abi::UiSimSceneV2>,
     rotations: Option<&abi::SimArrayV1<JointRotationV1>>,
     translations: Option<&abi::SimArrayV1<JointTranslationV1>>,
+    opacity: f32,
 ) {
     // SAFETY: read_frame lends this context exclusively to one callback at a time.
     let state = unsafe { &mut *context.cast::<Collector<'_>>() };
@@ -156,7 +185,7 @@ fn receive_frame(
                 state.heads.push((actor.handle, *scene));
             }
         }
-        unsafe { state.push(actor, rotations, translations) }
+        unsafe { state.push(actor, rotations, translations, opacity) }
             .with_context(|| format!("Sim {:016X}", actor.guid))
     }));
     state.error = result
@@ -170,11 +199,15 @@ impl Collector<'_> {
         actor: &SimActorV2,
         rotations: Option<&abi::SimArrayV1<JointRotationV1>>,
         translations: Option<&abi::SimArrayV1<JointTranslationV1>>,
+        opacity: f32,
     ) -> Result<()> {
         ensure!(actor.guid != 0 && actor.handle != 0, "invalid Sim identity");
+        ensure!(opacity.is_finite(), "invalid Sim opacity");
         self.stats.placed += 1;
-        self.stats.detail_pending |=
-            abi::model_node(actor.status).blocks_lot() && (self.has_root)(actor.level);
+        // Nobody waits for the model of a Sim that is not drawn.
+        self.stats.detail_pending |= opacity >= TRANSPARENT
+            && abi::model_node(actor.status).blocks_lot()
+            && (self.has_root)(actor.level);
         match actor.status {
             abi::BUILDING => self.stats.building += 1,
             abi::FAILED => self.stats.failed += 1,
@@ -197,7 +230,8 @@ impl Collector<'_> {
                 };
                 let model = unsafe { actor.model.as_ref() }
                     .map(|data| unsafe { model::Model::copy(data, self.vfs) })
-                    .transpose()?;
+                    .transpose()
+                    .context(BadModel)?;
                 ensure!(
                     model.is_some() || (self.active)(actor.handle, actor.guid),
                     "missing Sim model on initial upload"
@@ -214,6 +248,7 @@ impl Collector<'_> {
                             translations,
                         },
                         model,
+                        opacity,
                     },
                 );
                 ensure!(prev.is_none(), "duplicate Sim handle");
@@ -245,6 +280,7 @@ fn read_frame(
         Source::V2(visit) => visit(lot, Some(need_model), Some(accept), context),
         Source::V3(visit) => visit(lot, Some(need_model), Some(accept_live), context),
         Source::V4(visit) => visit(lot, Some(need_model), Some(accept_complete), context),
+        Source::V5(visit) => visit(lot, Some(need_model), Some(accept_faded), context),
     };
     if let Some(error) = collector.error {
         return Err(error);
@@ -338,6 +374,7 @@ impl Pipelines {
             rig: model.rig,
             skin,
             last: None,
+            shown: false,
         };
         Ok((actor, mesh))
     }
@@ -351,6 +388,8 @@ struct Actor {
     rig: pose::Rig,
     skin: Skinning,
     last: Option<PoseSignature>,
+    /// Its opacity leaves something of the model to draw.
+    shown: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -423,6 +462,11 @@ impl Scene {
             placement,
             palette,
         }))
+    }
+
+    /// Whether the lot of this scene holds the model with this handle.
+    pub(super) fn holds(&self, handle: u32, guid: u64) -> bool {
+        self.actors.get(&handle).is_some_and(|a| a.guid == guid)
     }
 
     /// The current deformation, including actors outside the live frustum.
@@ -498,6 +542,8 @@ impl Scene {
                 .actors
                 .get_mut(&id)
                 .context("saved Sim model was not supplied")?;
+            actor.shown = input.opacity >= TRANSPARENT;
+            let shown = actor.shown;
             let signature = input.pose;
             if !signature.samples.is_empty()
                 || !signature.rotations.is_empty()
@@ -545,7 +591,7 @@ impl Scene {
                 .context("missing Sim GPU geometry")?
                 .set_character_light(gpu.0, gpu.1, light, waterline)?;
             lot.set_actor_pick_owner(id, guid, world_level);
-            lot.set_actor_visible(id, true);
+            lot.set_actor_visible(id, shown);
         }
         self.current = stats;
         Ok(focus)
