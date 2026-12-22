@@ -750,7 +750,7 @@ fn passages(lot: u64, owner: u64) -> Vec<(Passage, [PlanPoint; 2])> {
     let view = world.lot(lot).expect("lot");
     let table = world.lot_portals(lot, None).expect("portal table");
     // The ground outside.
-    let table = table.prepared(4).ok().expect("current portal table");
+    let table = table.prepared(4).expect("current portal table");
     let list = table.connectivity.portal_list.iter();
     let mut made: Vec<_> = list.filter(|p| p.owner == owner).collect();
     made.sort_by_key(|p| p.number);

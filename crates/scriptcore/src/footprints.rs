@@ -4,6 +4,8 @@
 
 use oh_dbpf::Tgi;
 use oh_formats::footprint::{Area, Footprint, AREA_ENABLED};
+#[cfg(native_stubs)]
+use std::{cell::RefCell, collections::HashMap, sync::Arc};
 
 /// Footprint state stored in one saved placement, with its resource keys resolved.
 #[derive(Clone, Debug, PartialEq)]
@@ -533,46 +535,96 @@ impl FootprintState {
 /// `Ok(None)` means the game generated the placement areas at run time.
 #[cfg(native_stubs)]
 pub(crate) fn load(saved: SavedFootprint) -> anyhow::Result<Option<FootprintState>> {
-    let [placement, slots] = read_resources(saved.resources)?;
+    load_from(&Files::default(), saved)
+}
+
+/// [`load`] with the resources already read for the same mounted save.
+#[cfg(native_stubs)]
+pub(crate) fn load_from(
+    files: &Files,
+    saved: SavedFootprint,
+) -> anyhow::Result<Option<FootprintState>> {
+    let [placement, slots] = files.read(saved.resources)?;
     Ok(FootprintState::new(
         saved,
-        [placement.as_ref(), slots.as_ref()],
+        [placement.as_deref(), slots.as_deref()],
     ))
 }
 
 /// Builds the state of a component created with an object from its OBJK keys.
 #[cfg(native_stubs)]
 pub(crate) fn load_created(resources: [Option<Tgi>; 2]) -> anyhow::Result<Option<FootprintState>> {
-    let [placement, slots] = read_resources(resources)?;
+    load_created_from(&Files::default(), resources)
+}
+
+/// [`load_created`] with the resources already read for the same mounted save.
+#[cfg(native_stubs)]
+pub(crate) fn load_created_from(
+    files: &Files,
+    resources: [Option<Tgi>; 2],
+) -> anyhow::Result<Option<FootprintState>> {
+    let [placement, slots] = files.read(resources)?;
     Ok(FootprintState::created(
         resources,
-        [placement.as_ref(), slots.as_ref()],
+        [placement.as_deref(), slots.as_deref()],
     ))
 }
 
 #[cfg(native_stubs)]
 pub(crate) fn read_resources(keys: [Option<Tgi>; 2]) -> anyhow::Result<[Option<Footprint>; 2]> {
-    use anyhow::{ensure, Context};
-
-    let read = |key: Tgi| -> anyhow::Result<Option<Footprint>> {
-        ensure!(
-            key.type_id == oh_formats::footprint::TYPE_ID,
-            "footprint key {key} has the wrong type"
-        );
-        let decode = |bytes: &[u8]| {
-            oh_formats::footprint::parse(bytes).with_context(|| format!("footprint {key}"))
-        };
-        crate::object_factory::saved_or_catalog(key)?
-            .map(|bytes| decode(&bytes))
-            .transpose()
-    };
     let mut loaded: [Option<Footprint>; 2] = Default::default();
     for (slot, key) in loaded.iter_mut().zip(keys) {
         if let Some(key) = key {
-            *slot = read(key)?;
+            *slot = read_resource(key)?;
         }
     }
     Ok(loaded)
+}
+
+#[cfg(native_stubs)]
+fn read_resource(key: Tgi) -> anyhow::Result<Option<Footprint>> {
+    use anyhow::{ensure, Context};
+
+    ensure!(
+        key.type_id == oh_formats::footprint::TYPE_ID,
+        "footprint key {key} has the wrong type"
+    );
+    let decode = |bytes: &[u8]| {
+        oh_formats::footprint::parse(bytes).with_context(|| format!("footprint {key}"))
+    };
+    crate::object_factory::saved_or_catalog(key)?
+        .map(|bytes| decode(&bytes))
+        .transpose()
+}
+
+/// Footprint resources by key, `None` for a key no package holds. A failed
+/// read is not kept, so a later query tries again.
+#[cfg(native_stubs)]
+#[derive(Default)]
+pub(crate) struct Files(RefCell<HashMap<Tgi, Option<Arc<Footprint>>>>);
+
+#[cfg(native_stubs)]
+impl Files {
+    pub(crate) fn clear(&self) {
+        self.0.borrow_mut().clear();
+    }
+
+    fn read(&self, keys: [Option<Tgi>; 2]) -> anyhow::Result<[Option<Arc<Footprint>>; 2]> {
+        let mut loaded: [Option<Arc<Footprint>>; 2] = Default::default();
+        for (slot, key) in loaded.iter_mut().zip(keys) {
+            let Some(key) = key else { continue };
+            let known = self.0.borrow().get(&key).cloned();
+            *slot = match known {
+                Some(known) => known,
+                None => {
+                    let read = read_resource(key)?.map(Arc::new);
+                    self.0.borrow_mut().insert(key, read.clone());
+                    read
+                }
+            };
+        }
+        Ok(loaded)
+    }
 }
 
 #[cfg(test)]
