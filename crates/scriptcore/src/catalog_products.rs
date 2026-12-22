@@ -18,6 +18,8 @@ pub(crate) mod design_presets;
 pub(crate) mod lists;
 pub(crate) mod modular;
 pub(crate) mod moodlets;
+#[cfg(all(test, native_stubs))]
+mod player_content;
 pub(crate) mod presets;
 
 const GET: &str = "UserToolUtils_GetProductImpl";
