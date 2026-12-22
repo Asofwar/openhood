@@ -278,7 +278,7 @@ $env:OPENHOOD_LIVE_SIMS = '1'
 каждого игрового часа:
 
 ```text
-SIM_HOUR tick=2250 sim=… name="…" lot=… active=1 pos=10.5,3,8 interaction=… for=1200 target=… kind=other posture=… asleep=0 queue=1 head=… route=none lod=high updated=38 hunger=-20.5 energy=… bladder=… hygiene=… social=… fun=…
+SIM_HOUR tick=2250 sim=… name="…" lot=… home=1 active=1 pos=10.5,3,8 refused=0 interaction=… for=1200 target=… kind=other posture=… asleep=0 queue=1 head=… route=none lod=high updated=38 hunger=-20.5 energy=… bladder=… hygiene=… social=… fun=…
 SIM_HOUR_END tick=2250 sims=120 cut=0 failed=0 ms=1.9
 ```
 
@@ -286,7 +286,9 @@ SIM_HOUR_END tick=2250 sims=120 cut=0 failed=0 ms=1.9
 | --- | --- |
 | `tick` | Такты от начала сеанса. В часе 2250 тактов. |
 | `lot`, `active` | Участок сима. `active=1`: это активный участок. |
+| `home` | `1`: сим стоит на участке своей семьи, `0`: на чужом. `none`: у семьи нет дома или участок неизвестен. |
 | `pos` | Место в мире. `none`: OpenHood его не знает. |
+| `refused` | Сколько планов маршрута этого сима не нашли пути с прошлой строки. В первой строке — с загрузки мира. |
 | `interaction` | Класс текущего взаимодействия. `none`: очередь пуста или первое взаимодействие ещё не началось, его называет `head`. |
 | `for` | Сколько тактов идёт взаимодействие. |
 | `kind` | `work`: работа или школа. `rabbithole`: сим внутри здания без интерьера. `other`: остальное. |
@@ -300,6 +302,10 @@ SIM_HOUR_END tick=2250 sims=120 cut=0 failed=0 ms=1.9
 
 При `lod=low` и свежем `updated` потребность взята из кривой времени суток.
 Она не доказывает, что сим поел или поспал.
+
+Сим с `lod=low`, `home=1` и `refused=0`, который стоит на месте, ничем не
+болен: без детализации игра оставляет его дома. Такая же строка с `home=0` и
+ненулевым `refused` час за часом значит, что сим хочет уйти и не может.
 
 Одинаковое `walked` в соседних часах значит, что маршрут начат, а сим стоит.
 Имена классов даны без начала `Sims3.Gameplay.`. Перечислены симы из

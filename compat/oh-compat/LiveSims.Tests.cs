@@ -61,7 +61,12 @@ namespace Sims3.Gameplay.Core
 
 namespace Sims3.Gameplay.Actors
 {
-    public class SimDescription { public string mFirstName = "Ann", mLastName = "O\"Hara"; }
+    public class Household { public ulong mLotId; }
+    public class SimDescription
+    {
+        public string mFirstName = "Ann", mLastName = "O\"Hara";
+        public Household mHousehold;
+    }
     public class InteractionQueue
     {
         public List<InteractionInstance> mInteractionList = new List<InteractionInstance>();
@@ -98,6 +103,7 @@ public static class LiveSimsTests
     private static readonly List<string> Log = new List<string>();
     private static readonly Type trace = typeof(ManagedTaskBridge).Assembly.GetType("OpenHood.Compat.LiveSims", true);
     private static int follows;
+    private static float refused;
     private static ulong carriedBy, odd;
 
     private static int Progress(ulong guid, float[] values, out ulong carrier)
@@ -109,6 +115,7 @@ public static class LiveSimsTests
         values[1] = -2f;
         values[2] = 3f;
         values[3] = follows > 0 ? 7.5f : float.NaN;
+        values[4] = refused;
         return follows;
     }
 
@@ -154,6 +161,7 @@ public static class LiveSimsTests
 
     private static void VerifyLine()
     {
+        long hour = 400;
         Log.Clear();
         var home = new Lot { mLotId = 0xAE66 };
         var sim = new Sim(0x880F) { mLotCurrent = home, mPosture = new Standing() };
@@ -162,7 +170,7 @@ public static class LiveSimsTests
         object sims = Create();
         Observe(sims, 0);
         Require(Log.Count == 2 && Log[0] == "SIM_HOUR tick=0 sim=000000000000880F name=\"Ann O'Hara\""
-            + " lot=000000000000AE66 active=1 pos=1.5,-2,3 interaction=none posture=Actors.Standing asleep=0"
+            + " lot=000000000000AE66 home=none active=1 pos=1.5,-2,3 refused=0 interaction=none posture=Actors.Standing asleep=0"
             + " queue=0 head=none route=none lod=low updated=none hunger=none energy=none bladder=none hygiene=none social=none fun=none",
             "an idle Sim: " + Log[0]);
         Require(Log[1].StartsWith("SIM_HOUR_END tick=0 sims=1 cut=0 failed=0 ms="), "the cost: " + Log[1]);
@@ -219,6 +227,26 @@ public static class LiveSimsTests
             " carrier=00000000000000CA carrierroute=none lod="), "a Sim on a parked object: " + Log[0]);
         carriedBy = 0;
         sim.mInteractionQueue.mInteractionList[0] = eat;
+
+        // The world counts for the whole session, the line names the hour.
+        sim.mSimDescription.mHousehold = new Household { mLotId = 0xAE66 };
+        foreach (var step in new[] { new[] { 5f, 5f }, new[] { 7f, 2f }, new[] { 7f, 0f }, new[] { 1f, 1f } })
+        {
+            Log.Clear();
+            refused = step[0];
+            Observe(sims, hour += 100);
+            Require(Log[0].Contains(" home=1 active=0 ") && Log[0].Contains(" refused=" + step[1] + " interaction="),
+                "plans refused at home: " + Log[0]);
+        }
+        refused = 0;
+        sim.mSimDescription.mHousehold.mLotId = 0xAE67;
+        Log.Clear();
+        Observe(sims, hour += 100);
+        Require(Log[0].Contains(" home=0 "), "away from home: " + Log[0]);
+        sim.mSimDescription.mHousehold.mLotId = 0;
+        Log.Clear();
+        Observe(sims, hour + 100);
+        Require(Log[0].Contains(" home=none "), "a household without a home: " + Log[0]);
     }
 
     private static void VerifyHours()
@@ -269,7 +297,7 @@ public static class LiveSimsTests
 
     private static void VerifyNative()
     {
-        var values = new float[4];
+        var values = new float[5];
         object answer = trace.GetMethod("Read", BindingFlags.Static | BindingFlags.NonPublic)
             .Invoke(null, new object[] { 7UL, values, 0UL });
         Require((int)answer == -1 && Array.TrueForAll(values, float.IsNaN), "no saved world, no place");

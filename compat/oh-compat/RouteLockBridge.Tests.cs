@@ -130,6 +130,46 @@ public static class RouteLockBridgeTests
         register(WorldEvent.OnPortalLocked, remove);
         Check(query(1, 2, 3, 4, 5, 1, out result) == 1 && result == 3, "active listener can unsubscribe");
         Check(query(1, 2, 3, 4, 5, 1, out result) == 0 && result == 0, "last subscriber removed");
+        CheckLockValues();
+    }
+
+    private enum Lock { Nobody, SelectedActor, SelectedHousehold, Anybody }
+    [Flags]
+    private enum Gender : uint { Adult = 0x20, Human = 0x100, Male = 0x1000, Female = 0x2000, GenderMask = 0x3000 }
+    private class Description { public ulong mSimDescriptionId; public Gender mSimFlags; }
+    private class Actor { public Description mSimDescription; }
+    private class Rooms { public System.Collections.Generic.List<int> mHiddenRooms; }
+    private class Lot { public Rooms mSavedData; }
+    private class Door
+    {
+        protected Lock mLockType = Lock.SelectedActor;
+        private Description mLockOwner = new Description { mSimDescriptionId = 0xAB };
+        public int mOneWayDestinationRoomId = 0x8FFF;
+        public Lot mLotCurrent = new Lot { mSavedData = new Rooms { mHiddenRooms = { } } };
+        public Lock LockType { get { throw new InvalidOperationException("a script getter ran"); } }
+        public Description Owner { get { return mLockOwner; } set { mLockOwner = value; } }
+        public void Open() { mLockType = Lock.Anybody; }
+    }
+    private class GenderDoor : Door { public Gender mGender = Gender.Male; }
+
+    private static void CheckLockValues()
+    {
+        var read = typeof(RouteLockBridge).GetMethod("LockValues",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
+        Func<object, object, string> values = (sim, portal) =>
+            (string)read.Invoke(null, new[] { sim, portal, 7, 0 });
+        var actor = new Actor { mSimDescription = new Description {
+            mSimDescriptionId = 0xCD, mSimFlags = Gender.Adult | Gender.Human | Gender.Female } };
+        var door = new GenderDoor();
+        door.mLotCurrent.mSavedData.mHiddenRooms = new System.Collections.Generic.List<int> { 7 };
+        Check(values(actor, door) == " type=RouteLockBridgeTests+GenderDoor lock=SelectedActor"
+            + " lockowner=00000000000000AB oneway=none hidden=10 gender=Male simgender=Female sim=00000000000000CD",
+            "the values a door compares: " + values(actor, door));
+        var open = new Door { Owner = null, mOneWayDestinationRoomId = 4 };
+        open.Open();
+        Check(values(actor, open) == " type=RouteLockBridgeTests+Door lock=Anybody lockowner=none oneway=4"
+            + " simgender=Female sim=00000000000000CD", "absent values are left out: " + values(actor, open));
+        Check(values(null, null) == " type=none sim=none", "unknown objects");
     }
 
     private static void CheckRouteEvents(Action<WorldEvent, Delegate> register)

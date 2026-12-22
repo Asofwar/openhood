@@ -2403,21 +2403,36 @@ fn a_footprint_of_selector_18_blocks_the_outline_and_own_areas() {
 fn the_hourly_trace_reads_the_place_and_the_route_of_a_sim() {
     use crate::saved_native_reader::routes::follow::oh_sim_hour_v1 as read;
     with_lot_scene([0., 5., 0., 0.], false, &Scene::default(), |_| {
-        let mut out = [0.; 4];
+        let mut out = [0.; 5];
         let mut carrier = 9;
         assert_eq!(read(7, None, None), -1);
         assert_eq!(read(7, Some(&mut out), Some(&mut carrier)), 0);
-        assert!(out[..3].iter().all(|v| v.is_finite()) && out[3].is_nan());
+        assert!(out[..3].iter().all(|v| v.is_finite()) && out[3].is_nan() && out[4] == 0.);
         let mut lock = READERS.lock().unwrap();
         let reader = lock.active.as_mut().unwrap();
         reader.routes.add_test_follower(7);
-        let calls = reader.unimplemented.clone();
         drop(lock);
         assert_eq!(read(7, Some(&mut out), Some(&mut carrier)), 1);
         assert!(out.iter().all(|v| v.is_finite()));
+        // Only this Sim's own plans without a route count, each of them once.
+        for (follower, total) in [(7, 1.), (10, 1.), (7, 2.)] {
+            let route = crate::saved_native_reader::create_routes::create(follower, 0x2110);
+            let answer = crate::saved_native_reader::plan_route(route);
+            assert_ne!(answer[..4], 1_u32.to_le_bytes());
+            assert_eq!(read(7, Some(&mut out), Some(&mut carrier)), 1);
+            assert_eq!(out[4], total);
+        }
+        let calls = READERS
+            .lock()
+            .unwrap()
+            .active
+            .as_ref()
+            .unwrap()
+            .unimplemented
+            .clone();
         // An unknown object has no place, and asking is no unsupported call.
         assert_eq!(read(0xdead, Some(&mut out), Some(&mut carrier)), 0);
-        assert!(out.iter().all(|v| v.is_nan()));
+        assert!(out[..4].iter().all(|v| v.is_nan()));
         let lock = READERS.lock().unwrap();
         assert_eq!(lock.active.as_ref().unwrap().unimplemented, calls);
         let child = lock.active.as_ref().unwrap().world.handle_for_guid(10);
