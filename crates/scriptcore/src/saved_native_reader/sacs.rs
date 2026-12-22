@@ -19,6 +19,8 @@ pub(crate) mod acquire;
 #[cfg(native_stubs)]
 pub(crate) mod cas_reset;
 #[cfg(native_stubs)]
+mod clip_links;
+#[cfg(native_stubs)]
 #[allow(unsafe_code)]
 pub(crate) mod clips;
 #[cfg_attr(native_stubs, allow(unsafe_code))]
@@ -363,20 +365,24 @@ pub(super) fn commit(reader: &mut Reader, frame: &mut Frame, origin: &Origin) {
     }
 }
 
+/// The driver a clip reports to.
+fn listening_driver(reader: &mut Reader, listener: Listener) -> Option<&mut SavedDriver> {
+    match listener {
+        Listener::Live(handle) => driver(reader, handle),
+        Listener::Saved(ordinal) => match reader.payloads.get_mut(ordinal) {
+            Some(Some(super::SavedPayload::Driver(driver))) => Some(&mut **driver),
+            _ => None,
+        },
+    }
+}
+
 /// Passes the script event of a clip through the filters of its driver.
 fn heard_clip_event(
     reader: &mut Reader,
     listener: Listener,
     id: u32,
 ) -> Option<crate::saved_event_queues::Event> {
-    let driver = match listener {
-        Listener::Live(handle) => driver(reader, handle),
-        Listener::Saved(ordinal) => match reader.payloads.get_mut(ordinal) {
-            Some(Some(super::SavedPayload::Driver(driver))) => Some(&mut **driver),
-            _ => None,
-        },
-    };
-    let event = driver.and_then(|driver| driver.clip_event(id));
+    let event = listening_driver(reader, listener).and_then(|driver| driver.clip_event(id));
     if query_trace() {
         let heard = event.is_some();
         eprintln!("SACS_CLIP_EVENT driver={listener:X?} id={id} heard={heard}");
@@ -385,7 +391,8 @@ fn heard_clip_event(
 }
 
 /// Turns the waiting script events of the drivers that are `leaving` into
-/// events of the frame. Such a driver is gone when the frame is delivered.
+/// events of the frame, and their roles into objects. Such a driver is gone
+/// when the frame is delivered.
 #[cfg(native_stubs)]
 fn settle_clip_events(
     reader: &mut Reader,
@@ -400,6 +407,11 @@ fn settle_clip_events(
                 if let Some(event) = heard_clip_event(reader, listener, id) {
                     frame.events.insert(at, event);
                     added += 1;
+                }
+            }
+            ClipAction::Role { listener, action } if leaving(reader, listener) => {
+                if let Some(action) = clip_links::resolve(reader, listener, action) {
+                    frame.clip_events.push((at, ClipEvent { action, ..event }));
                 }
             }
             _ => frame.clip_events.push((at, event)),
@@ -426,9 +438,14 @@ pub(super) fn deliver_clip_event(clip_event: ClipEvent) {
                 show_object(reader, clip_event.object, shown);
                 None
             }
+            #[cfg(native_stubs)]
+            action => {
+                clip_links::carry_out(reader, action);
+                None
+            }
             // Only a mounted world plays clips.
             #[cfg(not(native_stubs))]
-            ClipAction::Show(_) => None,
+            _ => None,
         }
     };
     if event.is_some_and(|event| !event.dispatch()) {

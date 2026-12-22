@@ -54,6 +54,20 @@ impl EventKind {
     }
 }
 
+/// What a [`EventKind::Parent`] event attaches, and where.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Attachment {
+    /// Name hash of the role whose object is attached.
+    pub child: u32,
+    /// Name hash of the role whose object holds it.
+    pub parent: u32,
+    /// Name hash of the holder's bone.
+    pub bone: u32,
+    /// The axes of the attached object and its origin, relative to the bone.
+    pub axes: [[f32; 3]; 3],
+    pub origin: [f32; 3],
+}
+
 /// One timed event of a clip.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Event<'a> {
@@ -76,6 +90,54 @@ impl Event<'_> {
     /// The event is delivered even when playback stops before its time.
     pub fn survives_stop(&self) -> bool {
         self.flags & 4 != 0
+    }
+
+    /// The original sends such an event only with an option of its animation
+    /// service that nothing turns on.
+    pub fn disabled(&self) -> bool {
+        self.flags & 0x10 != 0
+    }
+
+    /// A parent event keeps the link it replaces, and an unparent event
+    /// brings that link back.
+    pub fn restores(&self) -> bool {
+        self.flags & 0x20 != 0
+    }
+
+    /// The attached object takes the slot at the bone for itself.
+    pub fn occupies(&self) -> bool {
+        self.flags & 0x40 != 0
+    }
+
+    /// The data of a parent event. `None` for the other types.
+    pub fn attachment(&self) -> Option<Attachment> {
+        if self.kind != EventKind::Parent {
+            return None;
+        }
+        let name = |index: usize| word(self.payload, index * 4, "event role").ok();
+        let mut rows = [[0.; 3]; 4];
+        for (row, values) in rows.iter_mut().enumerate() {
+            for (column, value) in values.iter_mut().enumerate() {
+                let offset = 16 + row * 16 + column * 4;
+                *value = float(self.payload, offset, "event matrix").ok()?;
+            }
+        }
+        let [x, y, z, origin] = rows;
+        Some(Attachment {
+            child: name(0)?,
+            parent: name(1)?,
+            bone: name(2)?,
+            axes: [x, y, z],
+            origin,
+        })
+    }
+
+    /// Name hash of the role an unparent or destroy event acts on. `None`
+    /// for the other types.
+    pub fn role(&self) -> Option<u32> {
+        matches!(self.kind, EventKind::Unparent | EventKind::DestroyProp)
+            .then(|| word(self.payload, 0, "event role").ok())
+            .flatten()
     }
 
     /// Whether a visibility event shows its object or hides it. The stored

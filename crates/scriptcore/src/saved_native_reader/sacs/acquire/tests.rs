@@ -8,6 +8,8 @@ const HOST: u64 = 0xfedc_ba98_7654_3210;
 #[cfg(native_stubs)]
 mod clip_events;
 #[cfg(native_stubs)]
+mod clip_links;
+#[cfg(native_stubs)]
 mod death;
 #[cfg(native_stubs)]
 mod long_wait;

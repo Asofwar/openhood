@@ -140,6 +140,57 @@ fn a_visibility_event_only_shows_or_hides() {
 }
 
 #[test]
+fn a_parent_event_names_two_roles_a_bone_and_a_frame() {
+    let parent = Record {
+        kind: 1,
+        payload: 80,
+        flags: 0x63,
+        ..script(1, 0.)
+    };
+    let leave = Record {
+        kind: 2,
+        payload: 4,
+        flags: 0x13,
+        ..script(2, 0.)
+    };
+    let mut bytes = resource(0x103, 3, &[parent, leave, script(3, 0.)]);
+    let data = 64 + 28 + 8;
+    let mut frame = [0f32; 16];
+    for (index, value) in frame.iter_mut().enumerate() {
+        *value = index as f32;
+    }
+    for (index, word) in [11, 22, 33, 0]
+        .into_iter()
+        .chain(frame.map(f32::to_bits))
+        .enumerate()
+    {
+        bytes[data + index * 4..][..4].copy_from_slice(&word.to_le_bytes());
+    }
+    let table = parse_events(&bytes).unwrap();
+    let [first, second, third] = &table.events[..] else {
+        panic!("{table:?}")
+    };
+    let attachment = first.attachment().unwrap();
+    assert_eq!(
+        [attachment.child, attachment.parent, attachment.bone],
+        [11, 22, 33]
+    );
+    assert_eq!(attachment.axes, [[0., 1., 2.], [4., 5., 6.], [8., 9., 10.]]);
+    assert_eq!(attachment.origin, [12., 13., 14.]);
+    assert!(first.restores() && first.occupies() && !first.disabled());
+    assert_eq!(first.role(), None);
+    assert_eq!(second.attachment(), None);
+    assert_eq!(second.role(), Some(0x0707_0707));
+    assert!(!second.restores() && !second.occupies() && second.disabled());
+    assert_eq!((third.attachment(), third.role()), (None, None));
+
+    bytes[data + 16..][..4].copy_from_slice(&f32::NAN.to_le_bytes());
+    let table = parse_events(&bytes).unwrap();
+    assert_eq!(table.events[0].attachment(), None);
+    assert_eq!(table.stopped, None);
+}
+
+#[test]
 fn old_tables_decide_by_type_which_events_survive_a_stop() {
     let visibility = Record {
         kind: 6,

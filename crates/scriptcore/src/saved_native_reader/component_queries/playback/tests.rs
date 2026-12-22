@@ -47,7 +47,7 @@ pub(in crate::saved_native_reader) fn resource_with_events(
 }
 
 /// The same clip with events of any type, given as the number of the type,
-/// identifier, time and data.
+/// identifier, time and data. Bits above the first byte of the type are flags.
 pub(in crate::saved_native_reader) fn resource_with_table(
     frames: u16,
     step: f32,
@@ -64,7 +64,8 @@ pub(in crate::saved_native_reader) fn resource_with_table(
         bytes.extend(word.to_le_bytes());
     }
     for &(kind, id, time, data) in events {
-        let record = [0xc1e4_0000 + kind, id, time.to_bits(), 0, 0, 3, 0, 0];
+        let [number, flags] = [kind & 0xff, 3 | kind >> 8];
+        let record = [0xc1e4_0000 + number, id, time.to_bits(), 0, 0, flags, 0, 0];
         for word in record.iter().chain(data) {
             bytes.extend(word.to_le_bytes());
         }
@@ -255,7 +256,7 @@ fn the_stop_of_one_clip_sends_its_rest_and_the_start_of_the_next() {
 #[test]
 fn a_clip_without_a_readable_table_still_plays() {
     let bytes = resource_with_events(5, 0.125, &[(1, 0.)]);
-    let read = |bytes: &[u8]| PendingEvents::read(key(1), bytes, Some(Listener::Live(7)));
+    let read = |bytes: &[u8]| PendingEvents::read(key(1), bytes, Some((Listener::Live(7), false)));
     assert_eq!(read(&bytes).unwrap().0.len(), 1);
     let table = resource(5, 0.125).len();
     let mut damaged = bytes.clone();

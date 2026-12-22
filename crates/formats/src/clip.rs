@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 mod events;
 mod mask;
-pub use events::{parse_events, Event, EventKind, Events};
+pub use events::{parse_events, Attachment, Event, EventKind, Events};
 pub use mask::parse_track_mask;
 
 /// Failure decoding an animation section, its directory, or its keys.

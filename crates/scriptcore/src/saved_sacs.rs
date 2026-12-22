@@ -18,7 +18,11 @@ pub(super) use props::{PropOutcome, Scene};
 pub(super) use request::Place;
 #[cfg(any(native_stubs, test))]
 pub(super) use request::TrackChange;
-pub(super) use request::{Bridge, ClipAction, ClipEvent, EnterRelease, Frame, Listener, Refusal};
+#[cfg(native_stubs)]
+pub(super) use request::{BoneLink, RoleAction};
+pub(super) use request::{
+    Bridge, ClipAction, ClipEvent, EnterRelease, Frame, Listener, PreviousLink, Refusal,
+};
 
 pub(crate) const DRIVER_TAG: u8 = 0x20;
 
@@ -123,6 +127,8 @@ pub(crate) struct SavedDriver {
     restored: bool,
     event_queue: Option<Arc<SavedEventQueue>>,
     filters: Vec<EventFilter>,
+    /// Links that clips replaced, by the role of the attached object.
+    previous_links: BTreeMap<u32, PreviousLink>,
     /// Clips that may still play for roles that were reset or vacated.
     left_clips: Vec<request::closing::ClipRecord>,
 }
@@ -191,6 +197,7 @@ impl SavedDriver {
             restored: true,
             event_queue: None,
             left_clips: Vec::new(),
+            previous_links: BTreeMap::new(),
             filters: Vec::new(),
         })
     }
@@ -239,6 +246,7 @@ impl SavedDriver {
             restored: false,
             event_queue: None,
             left_clips: Vec::new(),
+            previous_links: BTreeMap::new(),
             filters: Vec::new(),
         }
     }

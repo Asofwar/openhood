@@ -5,9 +5,10 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::c_void;
 use std::sync::{Arc, OnceLock};
 
-use oh_formats::clip::EventKind;
+use oh_formats::clip::{Event, EventKind};
+use oh_world::native_objects::{slot_rotation, NativeTransform};
 
-use crate::saved_sacs::{ActiveClip, ClipAction, ClipEvent, Listener};
+use crate::saved_sacs::{ActiveClip, BoneLink, ClipAction, ClipEvent, Listener, RoleAction};
 
 use super::{
     key_from_bytes, record_unimplemented, refuse_animation, with_components, AnimationTracks,
@@ -178,11 +179,38 @@ struct PendingEvent {
     action: ClipAction,
 }
 
+fn role_action(event: &Event<'_>, mirrored: bool) -> Option<RoleAction> {
+    if event.kind == EventKind::Unparent {
+        return Some(RoleAction::Detach {
+            role: event.role()?,
+            restore: event.restores(),
+        });
+    }
+    let attachment = event.attachment()?;
+    let [x, y, z] = attachment.axes;
+    Some(RoleAction::Attach {
+        child: attachment.child,
+        parent: attachment.parent,
+        link: BoneLink {
+            bone: attachment.bone,
+            offset: NativeTransform {
+                position: attachment.origin,
+                rotation: slot_rotation(x, y, z),
+                parent: None,
+            },
+            occupy: event.occupies(),
+            keep: event.restores(),
+            mirrored,
+        },
+    })
+}
+
 impl PendingEvents {
     /// A clip whose table cannot be read plays without events. Neither
-    /// playback nor the state machine depends on them. Script events need a
-    /// `listener`, the others act on the object that plays the clip.
-    fn read(key: Tgi, bytes: &[u8], listener: Option<Listener>) -> Option<Self> {
+    /// playback nor the state machine depends on them. Script events and the
+    /// roles of the others need a `driver`, given with whether it mirrors
+    /// the clip. The rest acts on the object that plays the clip.
+    fn read(key: Tgi, bytes: &[u8], driver: Option<(Listener, bool)>) -> Option<Self> {
         let trace = |error: &oh_formats::clip::Error| {
             if super::super::sacs::query_trace() {
                 eprintln!(
@@ -198,13 +226,21 @@ impl PendingEvents {
         let pending: VecDeque<_> = table
             .events
             .iter()
+            .filter(|event| !event.disabled())
             .filter_map(|event| {
                 let action = match event.kind {
                     EventKind::Script => ClipAction::Script {
-                        listener: listener?,
+                        listener: driver?.0,
                         id: event.id,
                     },
                     EventKind::Visibility => ClipAction::Show(event.shows()?),
+                    EventKind::Parent | EventKind::Unparent => {
+                        let (listener, mirrored) = driver?;
+                        ClipAction::Role {
+                            listener,
+                            action: role_action(event, mirrored)?,
+                        }
+                    }
                     _ => return None,
                 };
                 Some(PendingEvent {
@@ -245,10 +281,10 @@ impl Actor {
         Self::load_for(None, key, speed, looping, notify)
     }
 
-    /// Only a driver, the `listener`, takes script events. A clip a script
-    /// plays directly sends them to nobody in the original either.
+    /// Only a `driver` takes script events and knows roles. A clip a script
+    /// plays directly sends such events to nobody in the original either.
     fn load_for(
-        listener: Option<Listener>,
+        driver: Option<(Listener, bool)>,
         key: Tgi,
         speed: f32,
         looping: bool,
@@ -259,7 +295,7 @@ impl Actor {
         let duration = bytes.as_deref().map(duration).transpose()?;
         let events = bytes
             .as_deref()
-            .and_then(|bytes| PendingEvents::read(key, bytes, listener));
+            .and_then(|bytes| PendingEvents::read(key, bytes, driver));
         Ok(Self {
             key,
             duration,
@@ -636,7 +672,8 @@ impl AnimationTracks {
     ) -> Result<(), &'static str> {
         // A looping JAZZ state selects another node after this clip
         // completes. The individual controller plays through once.
-        let Ok(actor) = Actor::load_for(Some(listener), key, speed, false, false) else {
+        let driver = Some((listener, ticket.mirrored));
+        let Ok(actor) = Actor::load_for(driver, key, speed, false, false) else {
             return Err("clip_unreadable");
         };
         let resolved = actor.duration.is_some();

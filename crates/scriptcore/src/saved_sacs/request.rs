@@ -4,6 +4,7 @@ use super::*;
 #[cfg(test)]
 use oh_formats::save_native::sacs::ClipSource;
 use oh_formats::save_native::sacs::{Action, State};
+use oh_world::native_objects::NativeTransform;
 use std::collections::{BTreeSet, VecDeque};
 
 pub(super) mod closing;
@@ -84,7 +85,7 @@ pub(crate) enum Listener {
 }
 
 /// An event of a clip whose time has come.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct ClipEvent {
     /// The object that plays the clip.
     pub object: u64,
@@ -93,11 +94,60 @@ pub(crate) struct ClipEvent {
 
 // Only the mounted world plays clips; plain tests have no player.
 #[cfg_attr(not(native_stubs), allow(dead_code))]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum ClipAction {
-    Script { listener: Listener, id: u32 },
+    Script {
+        listener: Listener,
+        id: u32,
+    },
     Show(bool),
+    /// Acts on whatever objects hold the roles when the event is carried out.
+    Role {
+        listener: Listener,
+        action: RoleAction,
+    },
+    Attach {
+        child: u64,
+        parent: u64,
+        link: BoneLink,
+    },
+    /// Releases an object, or puts it back where it was.
+    Detach {
+        object: u64,
+        back: Option<PreviousLink>,
+    },
 }
+
+/// An event that names roles by their hashes.
+#[cfg_attr(not(native_stubs), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum RoleAction {
+    Attach {
+        child: u32,
+        parent: u32,
+        link: BoneLink,
+    },
+    /// With `restore`, the object goes back to the link an attachment kept.
+    Detach { role: u32, restore: bool },
+}
+
+/// How a clip attaches an object to a bone.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct BoneLink {
+    pub bone: u32,
+    /// The place of the object relative to the bone, without a parent.
+    pub offset: NativeTransform,
+    pub occupy: bool,
+    /// Keep the link that is replaced for a later release.
+    pub keep: bool,
+    /// The clip plays mirrored and takes the opposite bone.
+    pub mirrored: bool,
+}
+
+/// Where a role's object was before a clip attached it: relative to the
+/// parent it names, or in the world without one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct PreviousLink(pub NativeTransform);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Bridge {

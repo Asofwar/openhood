@@ -1,6 +1,6 @@
 //! A role a `Prop` node took stays the driver's own, whoever binds an object to it later.
 
-use super::{SavedDriver, Tgi};
+use super::{PreviousLink, SavedDriver, Tgi};
 
 /// What the scene made of a `Prop` node.
 // Only the mounted world builds objects; plain tests have no factory.
@@ -34,6 +34,37 @@ pub(crate) trait Scene {
     /// still selects its primary key, and playback checks it again.
     fn has_clip(&self, _key: Tgi) -> bool {
         true
+    }
+}
+
+// Only the clips of a mounted world name roles.
+#[cfg_attr(not(native_stubs), allow(dead_code))]
+impl SavedDriver {
+    /// The object that holds a role now.
+    pub(crate) fn role_object(&self, role: u32) -> Option<u64> {
+        self.bindings
+            .get(&role)
+            .copied()
+            .filter(|&object| object != 0)
+    }
+
+    /// Whether the driver destroys the object of this role itself.
+    pub(crate) fn owns_role(&self, role: u32) -> bool {
+        self.owned_props.contains(&role)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn own_role(&mut self, role: u32) {
+        self.owned_props.insert(role);
+    }
+
+    /// Only the last replaced link of a role is known.
+    pub(crate) fn keep_link(&mut self, role: u32, link: PreviousLink) {
+        self.previous_links.insert(role, link);
+    }
+
+    pub(crate) fn take_link(&mut self, role: u32) -> Option<PreviousLink> {
+        self.previous_links.remove(&role)
     }
 }
 

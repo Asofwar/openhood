@@ -12,6 +12,7 @@ pub(super) const BAD_CHILD: i32 = 1001;
 pub(super) const BAD_PARENT: i32 = 1002;
 pub(super) const NO_COMPONENT: i32 = 3;
 pub(super) const MISSING_SLOT: i32 = 4;
+pub(in crate::saved_native_reader) const NO_BONE: i32 = 8;
 
 /// An animated attachment follows the joint even while the owner stands still.
 pub(in crate::saved_native_reader) struct Joint {
@@ -304,13 +305,12 @@ pub(crate) fn attach_bone(child: u64, local: NativeTransform, force: bool) -> i3
     }
 }
 
-fn attach_bone_in(
+pub(in crate::saved_native_reader) fn attach_bone_in(
     reader: &mut Reader,
     child: u64,
     local: NativeTransform,
     force: bool,
 ) -> Result<i32> {
-    const NO_BONE: i32 = 8;
     let link = local.parent.context("missing bone owner")?;
     let world = &reader.world;
     if world
@@ -331,10 +331,63 @@ fn attach_bone_in(
     if !owner.has_slots() {
         return Ok(NO_COMPONENT);
     }
-    if link.slot_hash == 0 {
+    let bone = link.slot_hash;
+    attach_joint(reader, child, local, bone, false)
+}
+
+/// Attaches an object to a bone the way the clips do. A slot of the parent
+/// that follows this bone takes the object, and only such a slot can be
+/// occupied. The offset is relative to the bone, whatever the slot adds.
+pub(in crate::saved_native_reader) fn attach_to_joint(
+    reader: &mut Reader,
+    child: u64,
+    parent: u64,
+    bone: u32,
+    offset: NativeTransform,
+    occupy: bool,
+) -> Result<i32> {
+    let world = &reader.world;
+    let state = |guid| world.handle_for_guid(guid).and_then(|h| world.get(h));
+    if state(child).and_then(|child| child.transform).is_none() {
+        return Ok(BAD_CHILD);
+    }
+    let Some(owner) = state(parent) else {
+        return Ok(BAD_PARENT);
+    };
+    if !owner.has_slots() {
+        return Ok(NO_COMPONENT);
+    }
+    let table = owner
+        .slot_resource
+        .map(|key| crate::slots::find_slot_resource(key, |bytes| Ok(parse_slot_table(bytes)?)))
+        .transpose()?
+        .flatten();
+    let slot = table.as_ref().and_then(|table| table.bone_slot(bone));
+    let local = NativeTransform {
+        parent: Some(NativeParent {
+            guid: parent,
+            slot_hash: slot.map_or(bone, |slot| slot.name_hash),
+            flags: [u8::from(occupy), u8::from(slot.is_none())],
+        }),
+        ..offset
+    };
+    let containment = slot.is_some_and(|slot| slot.flags.is_some());
+    attach_joint(reader, child, local, bone, containment)
+}
+
+/// The child and the owner in `local` are known to exist.
+fn attach_joint(
+    reader: &mut Reader,
+    child: u64,
+    local: NativeTransform,
+    bone: u32,
+    containment: bool,
+) -> Result<i32> {
+    let link = local.parent.context("missing bone owner")?;
+    if bone == 0 {
         return Ok(NO_BONE);
     }
-    let Some(joint) = Joint::new(reader, link, link.slot_hash) else {
+    let Some(joint) = Joint::new(reader, link, bone) else {
         return Ok(NO_BONE);
     };
     let Some(frame) = joint.resolve(reader)? else {
@@ -344,7 +397,7 @@ fn attach_bone_in(
     let before = super::super::motion::subtree_insertions(reader, child);
     let status = reader
         .world
-        .attach_with_offset(child, local, frame, false)
+        .attach_with_offset(child, local, frame, containment)
         .context("unresolved bone attachment")?;
     super::super::motion::reindex_moved(reader, before);
     if status == SlotAttachment::Attached {
@@ -431,7 +484,7 @@ pub(in crate::saved_native_reader) fn restore_attachment(
 
 /// `offset` carries the local transform and whether a repeated attachment
 /// to the same slot replaces it.
-fn attach(
+pub(in crate::saved_native_reader) fn attach(
     reader: &mut Reader,
     child: u64,
     link: NativeParent,

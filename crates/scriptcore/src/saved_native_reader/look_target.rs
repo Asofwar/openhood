@@ -352,6 +352,11 @@ pub(super) fn local_target(reader: &Reader, owner: u64, world: [f32; 3]) -> Resu
 }
 
 #[cfg(test)]
+pub(in crate::saved_native_reader) use tests::{
+    rig as fixture_rig, table_with_flags as fixture_slots,
+};
+
+#[cfg(test)]
 pub(super) mod tests {
     use super::*;
     use crate::saved_native_reader::{NativeObjects, SavedNativeReader, READERS, TEST_WORLD};
@@ -394,6 +399,7 @@ pub(super) mod tests {
         table_with_flags(0x0080_0000)
     }
 
+    /// Bone 2 has a routing slot 9, bone 3 a containment slot 10.
     pub(in crate::saved_native_reader) fn table_with_flags(flags: u32) -> Vec<u8> {
         let mut chunk = b"RSLT".to_vec();
         chunk.extend(
@@ -423,7 +429,8 @@ pub(super) mod tests {
         data
     }
 
-    fn rig() -> Vec<u8> {
+    /// Bones 2 and 3. Bone 2 is the opposite of both.
+    pub(in crate::saved_native_reader) fn rig() -> Vec<u8> {
         let mut data: Vec<_> = [4u32, 2, 2]
             .into_iter()
             .flat_map(u32::to_le_bytes)
