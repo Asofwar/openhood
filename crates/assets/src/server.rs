@@ -173,6 +173,8 @@ impl AssetServer {
     ///
     /// Idle entries can be evicted. A decode that cannot fit alongside pinned
     /// entries reports failure. Worker scratch allocations are outside this limit.
+    /// These servers load scenery while the game runs, so of the
+    /// workers of all of them only one at a time does not yield to it.
     pub fn with_resident_limit(vfs: Vfs, workers: usize, budget_bytes: usize) -> Result<Self> {
         Self::open(vfs, workers, budget_bytes, true)
     }
@@ -357,8 +359,13 @@ impl Shared {
                 #[cfg(feature = "profiling")]
                 let _zone = tracy_client::Client::running()
                     .map(|client| client.span(tracy_client::span_location!("Decode resource"), 0));
-                catch_unwind(AssertUnwindSafe(|| decoder(&self.vfs, key.1)))
-                    .unwrap_or_else(|_| Err(anyhow::anyhow!("decoder panicked for {}", key.1)))
+                let decode = || catch_unwind(AssertUnwindSafe(|| decoder(&self.vfs, key.1)));
+                if self.strict {
+                    crate::background::share(decode)
+                } else {
+                    decode()
+                }
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("decoder panicked for {}", key.1)))
             };
             let mut cache = self.cache.lock().unwrap();
             cache.running -= 1;

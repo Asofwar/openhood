@@ -580,7 +580,10 @@ impl Scene {
         // The removal ends a started effect at once. One that was stopped
         // before keeps its last particles.
         let ends = effect.started() && !effect.auto_destroy;
-        if ends || instance.pending_hide(effect) {
+        // Without its object nothing keeps a hidden effect out of the frame,
+        // and one that cannot run would never end.
+        let stuck = effect.hidden || instance.frame_error.is_some();
+        if ends || stuck || instance.pending_hide(effect) {
             return None;
         }
         Some(world.world_pose(guid)?.transform_affine(graph::IDENTITY))
@@ -668,10 +671,13 @@ impl Scene {
             if instance.runtime.take_finished() && instance.notify {
                 self.finished.push(guid);
             }
-            let keep = instance.detached.is_none() || instance.runtime.is_live();
+            let failed = instance.frame_error.is_some();
+            let keep = instance.detached.is_none() || (instance.runtime.is_live() && !failed);
             if !keep {
+                instance.runtime.stop(true, mixer);
                 self.textures.remove(&guid);
                 self.parameters.remove(&guid);
+                self.mosaics.remove(&guid);
                 self.targets.remove(&guid);
             }
             keep
@@ -1249,6 +1255,14 @@ mod tests {
             assert!(world.world_pose(self.guid).is_none());
         }
 
+        fn hide(&self) {
+            let mut readers = READERS.lock().unwrap();
+            let world = &mut readers.active.as_mut().unwrap().world;
+            world.set_object_visible(self.guid, false);
+            world.advance_material_blends(0.);
+            assert!(world.effect(self.guid).unwrap().hidden);
+        }
+
         fn send(&self, command: EffectCommand) {
             assert_eq!(transition(self.guid, command), 1);
         }
@@ -1376,6 +1390,39 @@ mod tests {
         Ok(())
     }
 
+    /// Its particles never age, so it would stay in every later frame.
+    #[cfg(native_stubs)]
+    #[test]
+    fn a_released_effect_that_cannot_run_is_dropped() -> Result<()> {
+        for frames_before in [0, 1] {
+            let mut burst = Burst::on_floor()?;
+            burst.lot = None;
+            set_auto_destroy(burst.guid, true);
+            burst.send(NOTIFY);
+            burst.run(frames_before);
+            ensure!(super::super::destroy_dynamic(burst.guid) == Some(false));
+            let kept = scene(|scene| scene.instances.contains_key(&burst.guid));
+            assert_eq!(kept, frames_before == 0);
+            burst.run(1);
+            ensure!(scene(|scene| scene.instances.is_empty()));
+        }
+        Ok(())
+    }
+
+    /// Nothing says that it was hidden once its object is gone.
+    #[cfg(native_stubs)]
+    #[test]
+    fn a_hidden_effect_does_not_fade_after_its_object() -> Result<()> {
+        let burst = Burst::new(0)?;
+        burst.send(NOTIFY);
+        burst.run(5);
+        burst.send(SOFT);
+        burst.hide();
+        ensure!(super::super::destroy_dynamic(burst.guid) == Some(false));
+        ensure!(scene(|scene| scene.instances.is_empty()));
+        Ok(())
+    }
+
     #[test]
     fn a_paused_game_holds_every_effect_but_those_on_the_real_clock() -> Result<()> {
         const PAUSED: FrameSeconds = FrameSeconds {
@@ -1484,13 +1531,7 @@ mod tests {
         let burst = Burst::new(0)?;
         burst.send(NOTIFY);
         burst.run(5);
-        {
-            let mut readers = READERS.lock().unwrap();
-            let world = &mut readers.active.as_mut().unwrap().world;
-            world.set_object_visible(burst.guid, false);
-            world.advance_material_blends(0.);
-            ensure!(world.effect(burst.guid).context("effect")?.hidden);
-        }
+        burst.hide();
         burst.send(SOFT);
         ensure!(burst.run(45).is_empty());
         Ok(())

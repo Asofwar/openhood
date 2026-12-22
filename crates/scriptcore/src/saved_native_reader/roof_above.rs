@@ -49,9 +49,7 @@ fn covered(
     for floor in level..=top {
         let above = floor > level;
         if (above && lot.floor_in_sectors(tile, floor, sector)?)
-            || roofs
-                .covers(package, centre, floor, above)
-                .map_err(|_| Unsupported)?
+            || roofs.covers(package, centre, floor, above)
         {
             return Ok(true);
         }

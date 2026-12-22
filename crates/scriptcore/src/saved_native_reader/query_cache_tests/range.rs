@@ -22,6 +22,29 @@ fn counts_do_not_depend_on_the_order_of_proven_hits() {
 }
 
 #[test]
+fn a_cache_mismatch_names_the_first_object_that_differs() {
+    let answer = |confirmed: &[u64], uncertain: &[u64]| QueryCandidates {
+        confirmed: confirmed.to_vec(),
+        uncertain: uncertain.to_vec(),
+        ..Default::default()
+    };
+    let first = |cached, reference| {
+        let line = cache_difference(&cached, &reference)?;
+        Some(line.split_once(',').unwrap().0.to_owned())
+    };
+    assert_eq!(first(answer(&[1, 2], &[3]), answer(&[1, 2], &[3])), None);
+    // The same objects in another order differ too.
+    assert_eq!(
+        first(answer(&[1, 2, 3], &[]), answer(&[1, 3, 2], &[])).as_deref(),
+        Some("first=confirmed[1] cached=0000000000000002 reference=0000000000000003")
+    );
+    assert_eq!(
+        first(answer(&[1], &[]), answer(&[1], &[0xA])).as_deref(),
+        Some("first=uncertain[0] cached=none reference=000000000000000A")
+    );
+}
+
+#[test]
 fn range_queries_skip_hidden_unresolved_bodies_even_after_cache_warmup() {
     use oh_world::native_objects::appearance::Appearance;
 
@@ -1030,6 +1053,18 @@ fn a_joint_sample_leaves_the_bodies_above_it_and_a_holder_setter_moves_them() {
     set_object_position(0x80, [850., 0., 840.]);
     assert_eq!(confirmed_near([850., 3., 843.]), Some(vec![0x82]));
     assert_eq!(confirmed_near([840., 3., 843.]), Some(vec![]));
+}
+
+#[test]
+fn a_moved_holder_gives_new_records_to_every_object_down_the_chain() {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _reader = food_on_a_held_plate();
+    assert_eq!(confirmed_near([840., 3., 843.]), Some(vec![0x82]));
+    query_speed::assert_range_follows("untouched", true, &[]);
+    set_object_position(0x80, [850., 0., 840.]);
+    query_speed::assert_range_follows("moved holder", true, &[0x81, 0x82]);
 }
 
 #[test]

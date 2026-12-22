@@ -6,7 +6,7 @@ use super::{lot_queries, lot_state::modes, map_tag::lots::peaks, record_unimplem
 use crate::{
     display_levels,
     roof_surface::RoofShape,
-    roof_volumes::{self, saved_resource},
+    roof_volumes::{self, saved_resource, Kinds},
     route_plan::Unsupported,
     save_resource_scope,
 };
@@ -100,38 +100,20 @@ fn query<T>(
 
 /// The saved product can request a truncated shape too small to build.
 /// Use the resulting shape for tool availability as well as for geometry.
-fn shapes(package: &Package, id: u64, roof: &lot::Roof) -> Result<Vec<RoofShape>> {
-    if roof.pieces.is_empty() {
-        return Ok(Vec::new());
-    }
-    let keys = saved_resource(package, key(id, types::LOT_KEYS))?.context("missing roof keys")?;
-    let table = lot::parse_key_table(&keys)?;
-    let mut kinds = HashMap::new();
+fn shapes(package: &Package, id: u64, roof: &lot::Roof) -> Vec<RoofShape> {
+    let mut kinds = Kinds::new(id);
     roof.pieces
         .iter()
         .map(|piece| {
-            let kind = match kinds.entry(piece.shape_ref) {
-                std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
-                std::collections::hash_map::Entry::Vacant(slot) => {
-                    let style = table
-                        .keys
-                        .get(&piece.shape_ref)
-                        .filter(|tgi| tgi.type_id == types::ROOF_STYLE)
-                        .context("missing roof style key")?;
-                    let (kind, _) =
-                        roof_volumes::read_style(package, *style)?.context("missing roof style")?;
-                    *slot.insert(kind)
-                }
-            };
             let mut shape = RoofShape {
-                kind,
+                kind: kinds.kind(package, piece.shape_ref),
                 start: piece.start,
                 end: piece.end,
                 rise: piece.height,
                 square_ridge_x: roof.square_ridge_x,
             };
             shape.kind = peaks::constructed_kind(shape);
-            Ok(shape)
+            shape
         })
         .collect()
 }
@@ -146,7 +128,7 @@ fn pagoda(kind: u32) -> bool {
 
 fn any_kind(id: u64, entry: &'static str, predicate: impl Fn(u32) -> bool) -> bool {
     query(id, entry, |package, roof| {
-        Ok(shapes(package, id, roof)?
+        Ok(shapes(package, id, roof)
             .iter()
             .any(|shape| predicate(shape.kind)))
     })
@@ -204,7 +186,7 @@ pub(crate) fn at_position([x, _, z]: [f32; 3]) -> bool {
         let Some(roof) = read(&package, id).map_err(|_| Unsupported)? else {
             return Ok(false);
         };
-        let pieces = shapes(&package, id, &roof).map_err(|_| Unsupported)?;
+        let pieces = shapes(&package, id, &roof);
         Ok::<_, Unsupported>(pieces.into_iter().zip(&roof.pieces).any(|(shape, piece)| {
             (low.max(0)..=high).contains(&piece.floors[0])
                 && roof_volumes::outline::contains(shape, size, point, true)

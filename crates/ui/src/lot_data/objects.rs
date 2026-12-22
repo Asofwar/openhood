@@ -12,7 +12,7 @@ use oh_assets::{
 };
 use oh_dbpf::Tgi;
 use oh_formats::{character_materials::Recipe, types};
-use oh_render::preview::{CameraView, Instance, PreparedTexture, ViewFrustum};
+use oh_render::preview::{CameraView, Instance, MipLevels, PreparedTexture, ViewFrustum};
 use oh_vfs::Vfs;
 use oh_world::lot::LotSpec;
 use oh_world::lot_detail::{ModelNode, PrimaryModel};
@@ -34,11 +34,13 @@ mod gpu;
 mod materials;
 mod media;
 mod tree_fade;
+mod wall_objects;
 use animation::TextureSequence;
 pub use gpu::{LotObjectGpu, ObjectDrawStats, PreparedObjectDraw};
 pub use materials::{ObjectMaterial, ObjectOverlay};
 pub use media::{LiveMedia, MediaCommand};
 pub(super) use tree_fade::TreeFading;
+pub(super) use wall_objects::{place_line, Line, Stand, WallObjects};
 
 pub(super) struct ObjectModel {
     pub(super) lods: Vec<ColorLod>,
@@ -46,21 +48,34 @@ pub(super) struct ObjectModel {
 }
 
 enum ObjectImage {
-    Static(PreparedTexture),
+    /// With the smaller levels of its upload.
+    Static(PreparedTexture, MipLevels),
     Animated(TextureSequence),
 }
 
+/// An image for the GPU, with its smaller levels if they are made already.
+type Upload<'a> = (&'a PreparedTexture, Option<&'a MipLevels>);
+
 impl ObjectImage {
-    fn frame(&self, index: usize) -> &PreparedTexture {
+    /// Makes the smaller levels here, on the loading thread, for the thread
+    /// that draws the frames.
+    fn still(image: PreparedTexture) -> Self {
+        let levels = image.srgb_mip_chain();
+        Self::Static(image, levels)
+    }
+
+    fn frame(&self, index: usize) -> Upload<'_> {
         match self {
-            Self::Static(image) => image,
-            Self::Animated(sequence) => &sequence.frames()[index],
+            Self::Static(image, levels) => (image, Some(levels)),
+            Self::Animated(sequence) => (&sequence.frames()[index], None),
         }
     }
 
     fn resident_bytes(&self) -> usize {
         match self {
-            Self::Static(image) => image.data.len(),
+            Self::Static(image, levels) => {
+                image.data.len() + levels.iter().map(|(_, data)| data.len()).sum::<usize>()
+            }
             Self::Animated(sequence) => sequence.resident_bytes(),
         }
     }
@@ -169,13 +184,13 @@ fn register_decoders(
             None
         };
         let image = match (generated, recipes.get(&key)) {
-            (Some(image), _) => ObjectImage::Static(image),
+            (Some(image), _) => ObjectImage::still(image),
             (None, Some(recipe)) => {
-                ObjectImage::Static(object_recipe::compose_program(vfs, recipe, textures)?)
+                ObjectImage::still(object_recipe::compose_program(vfs, recipe, textures)?)
             }
             (None, None) if key.type_id == types::ANIM => {
                 let entry = vfs
-                    .get(&key)
+                    .find(&key)
                     .with_context(|| format!("missing ANIM {key}"))?;
                 ObjectImage::Animated(TextureSequence::decode(
                     &vfs.read(&entry)?,
@@ -183,7 +198,7 @@ fn register_decoders(
                     image_budget,
                 )?)
             }
-            (None, None) => ObjectImage::Static(read_image(vfs, key, textures)?),
+            (None, None) => ObjectImage::still(read_image(vfs, key, textures)?),
         };
         let bytes = image.resident_bytes();
         Ok(LoadedAsset::new(image, bytes))
@@ -399,16 +414,16 @@ impl ObjectFrame {
             .flat_map(|group| group.instances.iter().map(|instance| instance.id))
     }
 
-    fn planned_image(&self, frame: TextureFrame) -> (u64, Option<&PreparedTexture>) {
+    fn planned_image(&self, frame: TextureFrame) -> (u64, Option<Upload<'_>>) {
         if let Some(&bytes) = self.resident_images.get(&frame) {
             (bytes, None)
         } else if let Some(image) = self.live_images.get(&frame) {
-            (image.srgb_upload_bytes(), Some(image))
+            (image.srgb_upload_bytes(), Some((image, None)))
         } else if let Some(image) = self.designs.get(&frame.key) {
-            (image.srgb_upload_bytes(), Some(image.as_ref()))
+            (image.srgb_upload_bytes(), Some((image.as_ref(), None)))
         } else {
-            let image = self.images[&frame.key].value.frame(frame.index);
-            (image.srgb_upload_bytes(), Some(image))
+            let upload = self.images[&frame.key].value.frame(frame.index);
+            (upload.0.srgb_upload_bytes(), Some(upload))
         }
     }
 
@@ -419,6 +434,16 @@ impl ObjectFrame {
             .chain(self.trees_fading.then_some(Duration::from_millis(16)))
             .min()
     }
+}
+
+/// The walls of the opened level that the view lowers.
+#[derive(Clone)]
+pub(super) struct LoweredWalls {
+    pub level: u32,
+    /// Walls with a lowered end.
+    pub walls: BTreeMap<u32, [bool; 2]>,
+    /// The view lowers every wall of the level.
+    pub all: bool,
 }
 
 /// Object placements, shared resource leases, and stable LOD state for one lot.
@@ -438,13 +463,13 @@ pub struct LotObjects {
     images: BTreeMap<Tgi, ImageRequest>,
     lod_distance: f32,
     world_heading: f32,
-    /// Placement IDs of objects hidden with lowered walls.
-    wall_objects: BTreeSet<u32>,
+    /// Walls of the objects hidden with lowered walls, by placement ID. An object
+    /// whose wall is not known has none.
+    wall_objects: WallObjects,
     hidden_doors: BTreeSet<u32>,
     /// Placement IDs of fence models that a gate stands in place of.
     gates: BTreeSet<u32>,
-    /// The level whose walls are lowered.
-    hide_wall_objects: Option<u32>,
+    lowered_walls: Option<LoweredWalls>,
     focus_visible: bool,
     lot_visible: [bool; 2],
     exterior_lod: bool,
@@ -487,10 +512,10 @@ impl LotObjects {
             images: BTreeMap::new(),
             lod_distance,
             world_heading: 0.,
-            wall_objects: BTreeSet::new(),
+            wall_objects: WallObjects::default(),
             hidden_doors: BTreeSet::new(),
             gates: BTreeSet::new(),
-            hide_wall_objects: None,
+            lowered_walls: None,
             focus_visible: true,
             lot_visible: [true; 2],
             exterior_lod: false,
@@ -730,15 +755,34 @@ impl LotObjects {
     }
 
     /// Marks placements hidden with lowered walls.
-    pub(super) fn set_wall_objects(&mut self, ids: BTreeSet<u32>) {
-        self.wall_objects = ids;
+    pub(super) fn set_wall_objects(&mut self, walls: WallObjects) {
+        self.wall_objects = walls;
     }
 
-    /// Hides the marked wall objects on the level whose walls are lowered. The original client
+    /// Reads how a created product touches its walls, once per product.
+    pub(super) fn learn_wall_object(
+        &mut self,
+        product: Tgi,
+        read: impl FnOnce() -> Option<Vec<Line>>,
+    ) {
+        self.wall_objects.learn(product, read);
+    }
+
+    /// Hides the marked wall objects whose walls have a lowered end. The original client
     /// hides sliding wall objects such as sconces, doors and windows with the walls they belong
     /// to. Walls on the levels below stay up, and so do the objects on them.
-    pub(super) fn hide_wall_objects(&mut self, level: Option<u32>) {
-        self.hide_wall_objects = level;
+    pub(super) fn set_lowered_walls(&mut self, walls: Option<LoweredWalls>) {
+        self.lowered_walls = walls;
+    }
+
+    fn behind_lowered_wall(&self, placement: &Placement) -> bool {
+        (self.lowered_walls.as_ref())
+            .filter(|lowered| lowered.level == placement.level)
+            .zip(self.wall_objects.walls(placement.id))
+            .is_some_and(|(lowered, walls)| match walls {
+                [] => lowered.all,
+                walls => walls.iter().any(|wall| lowered.walls.contains_key(wall)),
+            })
     }
 
     pub(super) fn set_gates(&mut self, ids: BTreeSet<u32>) {
@@ -1033,8 +1077,7 @@ impl LotObjects {
                 frame.pending_levels.insert(placement.level);
             }
             let status = if levels.is_some_and(|levels| !levels.contains(&placement.level))
-                || (self.hide_wall_objects == Some(placement.level)
-                    && self.wall_objects.contains(&placement.id))
+                || self.behind_lowered_wall(placement)
                 || self.gates.contains(&placement.id)
                 || self.hidden_doors.contains(&placement.id)
                 || (!self.focus_visible && placement.allow_hiding)
@@ -1435,7 +1478,7 @@ fn resolve_colors(
                     }
                     AssetState::Ready(image) => {
                         let (index, next_frame) = match &*image {
-                            ObjectImage::Static(_) => (0, None),
+                            ObjectImage::Static(..) => (0, None),
                             ObjectImage::Animated(sequence) => {
                                 let start = *request.started.get_or_insert(assets.now);
                                 let elapsed = assets.now.saturating_duration_since(start);
@@ -1639,6 +1682,48 @@ mod tests {
     }
 
     #[test]
+    fn a_loaded_image_brings_the_smaller_levels_of_its_upload() -> Result<()> {
+        let image = || PreparedTexture {
+            size: [8, 6],
+            row_pitch: 32,
+            layout: oh_render::preview::PixelLayout::Rgba8,
+            data: (0..192).collect(),
+        };
+        let mut server = AssetServer::new(Vfs::new(Vec::new())?, 1, 1024)?;
+        server.register(move |_, _| Ok(LoadedAsset::new(ObjectImage::still(image()), 4)))?;
+        let key = Tgi {
+            type_id: types::DDS,
+            group: 0,
+            instance: 1,
+        };
+        let handle = server.load::<ObjectImage>(key);
+        let value = loop {
+            match handle.state() {
+                AssetState::Ready(value) => break value,
+                AssetState::Failed(error) => anyhow::bail!("{error}"),
+                AssetState::Loading => std::thread::yield_now(),
+            }
+        };
+        let expected = image();
+        assert_eq!(value.resident_bytes() as u64, expected.srgb_upload_bytes());
+        let mut frame = ObjectFrame::default();
+        let (index, next_frame) = (0, None);
+        let scene = SceneImage {
+            value,
+            index,
+            next_frame,
+        };
+        frame.images.insert(key, scene);
+        let (bytes, upload) = frame.planned_image(TextureFrame { key, index });
+        let (base, levels) = upload.context("nothing to upload")?;
+        assert_eq!(bytes, expected.srgb_upload_bytes());
+        assert_eq!(base.data, expected.data);
+        assert_eq!(levels, Some(&expected.srgb_mip_chain()));
+        assert_eq!(levels.map(Vec::len), Some(3));
+        Ok(())
+    }
+
+    #[test]
     fn first_texture_load_does_not_block_but_lod_replacement_does_even_when_hidden() -> Result<()> {
         use crate::lot_data::demo;
         let mut lot = demo::courtyard();
@@ -1659,7 +1744,7 @@ mod tests {
         server.register(move |_, key| {
             let _guard = decoder.lock().unwrap();
             Ok(LoadedAsset::new(
-                ObjectImage::Static(demo::texture(key).unwrap()),
+                ObjectImage::still(demo::texture(key).unwrap()),
                 4,
             ))
         })?;
@@ -1814,20 +1899,43 @@ mod tests {
         let hidden = frame(&mut objects);
         assert!(matches!(hidden.objects[&id], ObjectStatus::Hidden));
         assert!(!matches!(hidden.objects[&u32::MAX], ObjectStatus::Hidden));
-        objects.set_wall_objects(BTreeSet::from([u32::MAX]));
-        objects.hide_wall_objects(Some(level + 1));
+        let on_walls = |walls| {
+            let mut objects = WallObjects::default();
+            objects.insert_saved(u32::MAX, walls);
+            objects
+        };
+        let lowered = |level, wall, all| {
+            Some(LoweredWalls {
+                level,
+                walls: BTreeMap::from([(wall, [true, false])]),
+                all,
+            })
+        };
+        objects.set_wall_objects(on_walls(vec![4, 5]));
+        objects.set_lowered_walls(lowered(level + 1, 5, true));
         let below = frame(&mut objects);
         assert!(!matches!(below.objects[&u32::MAX], ObjectStatus::Hidden));
         objects.set_gates(BTreeSet::from([u32::MAX]));
         let gate = frame(&mut objects);
         assert!(matches!(gate.objects[&u32::MAX], ObjectStatus::Hidden));
         objects.set_gates(BTreeSet::new());
-        objects.hide_wall_objects(Some(level));
+        // An object goes with any of its walls, and without one with all walls.
+        objects.set_lowered_walls(lowered(level, 6, true));
+        let other = frame(&mut objects);
+        assert!(!matches!(other.objects[&u32::MAX], ObjectStatus::Hidden));
+        for all in [false, true] {
+            objects.set_wall_objects(on_walls(Vec::new()));
+            objects.set_lowered_walls(lowered(level, 6, all));
+            let hidden = matches!(frame(&mut objects).objects[&u32::MAX], ObjectStatus::Hidden);
+            assert_eq!(hidden, all);
+        }
+        objects.set_wall_objects(on_walls(vec![4, 5]));
+        objects.set_lowered_walls(lowered(level, 5, false));
         objects.set_focus_visibility(true);
         let restored = frame(&mut objects);
         assert!(!matches!(restored.objects[&id], ObjectStatus::Hidden));
         assert!(matches!(restored.objects[&u32::MAX], ObjectStatus::Hidden));
-        objects.hide_wall_objects(None);
+        objects.set_lowered_walls(None);
         objects.set_lot_visibility(false, false);
         assert!(matches!(
             frame(&mut objects).objects[&id],

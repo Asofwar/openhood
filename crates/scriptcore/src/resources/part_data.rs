@@ -175,6 +175,9 @@ mod tests {
         let mut tested = 0;
         let mut designs = 0;
         for row in vfs.iter_type(types::CASP) {
+            if vfs.is_removed(&row)? {
+                continue;
+            }
             let key = row.tgi();
             let bytes = vfs.read(&row)?;
             let part = casp::parse(&bytes)?;
