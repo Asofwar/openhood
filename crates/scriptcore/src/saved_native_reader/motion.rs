@@ -7,8 +7,7 @@ use std::collections::HashMap;
 
 #[cfg(native_stubs)]
 use super::{
-    manager_at, manager_for_position, record_unimplemented_in, NativeLocation, Reader,
-    SavedPlacedLocation, READERS,
+    manager_at, manager_for_position, NativeLocation, Reader, SavedPlacedLocation, READERS,
 };
 
 #[cfg(native_stubs)]
