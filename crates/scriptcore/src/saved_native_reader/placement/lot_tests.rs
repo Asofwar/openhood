@@ -1805,7 +1805,7 @@ fn own_areas_answer_an_established_failure_and_name_an_unanswered_check() {
 
     // StreetsAndSidewalks with and without AllowOffLot, not Routable.
     const OFF_LOT: u32 = 0x4_0180;
-    with_lot(|_| {
+    let check = |near: bool| {
         let jig = jig_request();
         let at = |flags, point: [f32; 3]| {
             let rotation = [0_f32, 0., 0., 1.];
@@ -1837,11 +1837,12 @@ fn own_areas_answer_an_established_failure_and_name_an_unanswered_check() {
         // The outline crosses the lot edge without AllowOffLot.
         assert_eq!(at(0x180, [0.2, 5., 2.5]), 0);
         assert_eq!(unsupported(), None);
-        // A clear outdoor spot still needs the unanswered height, stair
-        // and object checks.
-        assert_eq!(at(OFF_LOT, [0.5, 5., 2.5]), 0);
-        assert_eq!(unsupported(), Some(1));
-    });
+        // A Sim of unknown shape leaves a clear spot open only when near.
+        let answer = (at(OFF_LOT, [0.5, 5., 2.5]), unsupported());
+        assert_eq!(answer, if near { (0, Some(1)) } else { (1, None) });
+    };
+    with_lot(|_| check(false));
+    with_unknown_sim_nearby(|_| check(true));
 }
 
 #[test]
@@ -1890,13 +1891,13 @@ fn own_areas_skip_an_overlapped_object_without_a_catalog() {
     use crate::saved_native_reader::placement_pqi;
     use std::ptr::null;
 
-    with_lot(|_| {
+    with_unknown_sim_nearby(|_| {
         let jig = jig_request();
         block_first_tile();
         let point = [1.5_f32, 5., 0.5];
         let rotation = [0_f32, 0., 0., 1.];
         // The furniture on tile (1, 0) has no OBJD, so the original skips
-        // it and the answer waits for the checks that are not analysed.
+        // it and the answer waits for the Sim.
         let result = unsafe {
             placement_pqi::test(
                 jig,
@@ -2030,7 +2031,7 @@ fn own_areas_ask_managed_code_about_a_scripted_overlap() {
     use std::ptr::null;
 
     crate::script_events::oh_world_intersection_enable_v1(Some(overlap_answer));
-    with_lot(|_| {
+    with_unknown_sim_nearby(|_| {
         let jig = jig_request();
         let other = scripted_neighbour(MOVABLE_MODEL, [1., 0.], 0.3);
         READERS
@@ -2090,7 +2091,7 @@ fn own_areas_ask_managed_code_about_a_scripted_overlap() {
             .zip(expected.iter().flatten())
             .all(|(a, b)| (a - b).abs() < 1e-3);
         assert!(close, "{matrix:?}");
-        // An allowed overlap leaves only the checks after it unanswered.
+        // An allowed overlap leaves the Sim of unknown shape unanswered.
         let (result, asked, refused) = at(1);
         assert_eq!((result, asked.len(), refused), (0, 1, Some(1)));
     });
@@ -2172,6 +2173,15 @@ fn set_model_box(object: u64, corners: [[f32; 3]; 2]) {
             ..Appearance::from_saved(Some(0), None)
         },
     );
+}
+
+/// The lot with a Sim of unknown shape in its middle.
+fn with_unknown_sim_nearby(run: impl FnOnce(&Package)) {
+    let scene = Scene {
+        sim: [3., 5., 2.],
+        ..Scene::default()
+    };
+    with_lot_scene([0., 5., 0., 0.], false, &scene, run);
 }
 
 /// Gives the fixture's two Sims (7 and the slot owner 9) a human body.

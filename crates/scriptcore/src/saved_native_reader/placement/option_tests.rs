@@ -406,6 +406,171 @@ fn a_lifted_sim_counts_on_the_floor_under_it() {
     }
 }
 
+/// Beside the lot the floors lie three metres apart from the world terrain,
+/// here at 1 m, whatever the height of the lot.
+#[test]
+fn the_terrain_beside_the_lot_gives_a_sim_its_level() {
+    crate::script_events::oh_world_intersection_enable_v1(Some(overlap_answer));
+    for (y, readable, touched) in [
+        (8., true, Some(true)),
+        (5., true, Some(false)),
+        (8., false, None),
+    ] {
+        let scene = Scene {
+            sim: [3.5, y, 4.1],
+            replaced: upper_storey(),
+            ..Scene::default()
+        };
+        with_lot_scene(FRAME, false, &scene, |_| {
+            let jig = jig(FREE_MODEL);
+            if !readable {
+                let mut readers = READERS.lock().unwrap();
+                let routing = readers.active.as_mut().unwrap().routing.as_mut().unwrap();
+                routing.terrain = crate::route_search::height::terrain::Terrain::unreadable();
+            }
+            // The floor of the area is as high as the Sim's feet.
+            let refused = pose_answer(jig, 0, [3.5, y, 3.5]).1;
+            let asked = std::mem::take(&mut OVERLAP_ANSWER.lock().unwrap().1);
+            let sims = asked.iter().any(|&(_, other, _)| other == 7);
+            assert_eq!(sims, touched == Some(true), "{y}");
+            assert_eq!(
+                unsupported_pqi().is_none(),
+                touched.is_some(),
+                "{refused:?}"
+            );
+        });
+    }
+}
+
+/// A body without a known shape matters only where the largest one reaches.
+#[test]
+fn a_sim_of_unknown_shape_leaves_distant_areas_answered() {
+    for (x, known) in [(5.9, true), (3., false)] {
+        let scene = Scene {
+            sim: [x, 5., 2.5],
+            ..Scene::default()
+        };
+        with_lot_scene(FRAME, false, &scene, |_| {
+            let jig = jig(FREE_MODEL);
+            let mut readers = READERS.lock().unwrap();
+            let shapes = &mut readers.active.as_mut().unwrap().spatial_shapes;
+            assert!(shapes.remove(&7).is_some());
+            drop(readers);
+            pose_answer(jig, 0, FREE_SPOT);
+            assert_eq!(unsupported_pqi().is_none(), known, "{x}");
+        });
+    }
+}
+
+/// The pose tested on the upper half of a flight still belongs to the storey
+/// below it.
+#[test]
+fn a_lifted_pose_is_tested_on_the_floor_under_it() {
+    let scene = Scene {
+        replaced: upper_storey(),
+        ..Scene::default()
+    };
+    with_lot_scene(FRAME, false, &scene, |_| {
+        let jig = jig(FREE_MODEL);
+        // The area of an object in the way on the ground.
+        neighbour(MOVABLE_MODEL, 1);
+        for (y, answer) in [(5., NO), (6.6, NO), (7.93, YES)] {
+            assert_eq!(pose_answer(jig, 0, [1.5, y, 0.5]).0, answer.0, "{y}");
+        }
+    });
+}
+
+/// Of two flights over each other the design tool takes the one of the storey
+/// under the picked point, also from its upper half.
+#[test]
+fn a_stair_picked_near_its_top_is_not_the_flight_above() {
+    use crate::saved_native_reader::rooms::design::{locate, Piece};
+    use oh_formats::lot::MODULAR_STAIRS_TYPE;
+    let key = |type_id| Tgi {
+        type_id,
+        group: 0,
+        instance: LOT,
+    };
+    // Version 3 keeps only the catalog ordinal of a style.
+    let mut stairs = words(&[3, 2]);
+    for (owner, level) in [(92, 1), (91, 0)] {
+        stairs.extend(words(&[owner]));
+        stairs.extend(7_u16.to_le_bytes());
+        stairs.extend(u64::from(owner).to_le_bytes());
+        let ends = [1_f32, 1.].map(f32::to_bits);
+        let last = [2_f32, 3.].map(f32::to_bits);
+        stairs.extend(words(&[0, ends[0], ends[1], level]));
+        stairs.extend(words(&[last[0], last[1], level + 1, 0]));
+    }
+    let mut keys = 3_u16.to_le_bytes().to_vec();
+    keys.push(0);
+    keys.extend(words(&[1, types::STAIR_STYLE, 0, 9, 0]));
+    keys.extend(7_u16.to_le_bytes());
+    let mut replaced = upper_storey();
+    replaced.push((key(MODULAR_STAIRS_TYPE), stairs));
+    replaced.push((key(types::LOT_KEYS), keys));
+    let scene = Scene {
+        replaced,
+        ..Scene::default()
+    };
+    with_lot_scene(FRAME, false, &scene, |_| {
+        for (y, flight) in [(5., 91), (6.6, 91), (8., 92)] {
+            let picked = locate(5, [1.5, y, 2.], false, false).unwrap();
+            let owner = match picked.target.piece {
+                Piece::Flight { owner, .. } => owner,
+                piece => panic!("{piece:?}"),
+            };
+            assert_eq!(owner, flight, "{y}");
+        }
+    });
+}
+
+/// `World_TestIfObjectsIntersect` finds a Sim that stands beside the lot, or
+/// more than halfway up to the next floor.
+#[test]
+fn a_pair_meets_the_body_of_a_sim_beside_the_lot_and_in_the_air() {
+    use crate::saved_native_reader::footprints::pair;
+    crate::script_events::oh_world_intersection_enable_v1(Some(overlap_answer));
+    for (sim, place, touched) in [
+        ([0.5, 5., 4.1], [0.5, 5., 3.5], true),
+        ([0.5, 5., 4.6], [0.5, 5., 3.5], false),
+        ([3.5, 6.6, 1.5], [3.5, 5., 1.5], true),
+        ([3.5, 7.93, 1.5], [3.5, 5., 1.5], false),
+    ] {
+        let lifted = sim[1] > 5.;
+        let scene = Scene {
+            sim,
+            replaced: if lifted { upper_storey() } else { vec![] },
+            ..Scene::default()
+        };
+        with_lot_scene(FRAME, false, &scene, |_| {
+            let jig = jig(FREE_MODEL);
+            let [x, y, z] = place;
+            let mut matrix = [0.; 16];
+            for (at, value) in [
+                (0, 1.),
+                (5, 1.),
+                (10, 1.),
+                (12, x),
+                (13, y),
+                (14, z),
+                (15, 1.),
+            ] {
+                matrix[at] = value;
+            }
+            crate::display_levels::set_active(LOT);
+            let met = pair::test(jig, 7, Some(matrix));
+            crate::display_levels::reset();
+            let asked = std::mem::take(&mut OVERLAP_ANSWER.lock().unwrap().1);
+            assert_eq!(
+                (met == 1, asked.len()),
+                (touched, usize::from(touched)),
+                "{sim:?}"
+            );
+        });
+    }
+}
+
 /// A Sim in the basement counts there and not on the ground above, also when
 /// it stands a little below the floor.
 #[test]
