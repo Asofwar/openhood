@@ -120,6 +120,44 @@ impl Slots {
         Ok(kind(&path)?.map(|_| path))
     }
 
+    /// The revision directories by number.
+    fn versions(&self) -> Result<BTreeMap<u64, PathBuf>> {
+        let mut versions = BTreeMap::new();
+        for entry in fs::read_dir(&self.root)? {
+            let path = entry?.path();
+            let number = path
+                .file_name()
+                .and_then(OsStr::to_str)
+                .and_then(|name| name.strip_prefix("version-"))
+                .and_then(|number| number.parse().ok());
+            if let Some(number) = number.filter(|_| matches!(kind(&path), Ok(Some(true)))) {
+                versions.insert(number, path);
+            }
+        }
+        Ok(versions)
+    }
+
+    /// The working directory of a trip. A process that ended while
+    /// `publish_slot` replaced it left the old copy beside the new one.
+    /// The caller holds `SERIAL`.
+    fn current(&self) -> Result<Option<PathBuf>> {
+        let current = self.root.join(CURRENT);
+        if let Some(is_dir) = kind(&current)? {
+            return Ok(is_dir.then_some(current));
+        }
+        if kind(&self.root)?.is_none() {
+            return Ok(None);
+        }
+        for dir in self.versions()?.into_values().rev() {
+            let old = dir.join(PREVIOUS);
+            if kind(&old)? == Some(true) && kind(&dir.join("data.sims3"))? == Some(true) {
+                fs::rename(old, &current)?;
+                return Ok(Some(current));
+            }
+        }
+        Ok(None)
+    }
+
     fn publish(&self) -> Result<()> {
         fs::create_dir_all(&self.root)?;
         let pending = self.root.join(format!("slots-{}.tmp", std::process::id()));
@@ -191,7 +229,7 @@ impl Slots {
             change(&staged)?;
             if name.eq_ignore_ascii_case(CURRENT) {
                 let current = self.root.join(CURRENT);
-                let old = dir.join("previous.sims3");
+                let old = dir.join(PREVIOUS);
                 if let Some(is_dir) = kind(&current)? {
                     ensure!(is_dir, "unexpected current-game file");
                     fs::rename(&current, &old)?;
@@ -230,7 +268,7 @@ impl Slots {
             Ok(staged.clone())
         })();
         // The staging directory may also contain the sole recovery copy.
-        if result.is_err() && matches!(kind(&dir.join("previous.sims3")), Ok(None)) {
+        if result.is_err() && matches!(kind(&dir.join(PREVIOUS)), Ok(None)) {
             let _ = fs::remove_dir_all(dir);
         }
         result
@@ -409,6 +447,8 @@ pub(crate) fn merge(names: &mut Vec<OsString>) {
 }
 
 pub(crate) const CURRENT: &str = "CurrentGame.sims3";
+/// The replaced working directory, inside the revision that replaced it.
+const PREVIOUS: &str = "previous.sims3";
 
 /// World Builder publishes an entire base package in scratch. Keep the
 /// installation read-only, including when the source is an installed world
@@ -492,6 +532,18 @@ pub(crate) fn slot_name(name: &OsStr) -> Option<std::borrow::Cow<'_, str>> {
 }
 
 pub(crate) fn resolve(name: &OsStr) -> Option<PathBuf> {
+    find(name, |slots| {
+        let path = slots.root.join(CURRENT);
+        if kind(&path)?.is_some() {
+            return slots.current();
+        }
+        // A save of this process may be replacing it right now.
+        let _guard = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        slots.current()
+    })
+}
+
+fn find(name: &OsStr, current: impl FnOnce(&Slots) -> Result<Option<PathBuf>>) -> Option<PathBuf> {
     let configured = crate::save_handles::configured_slot_matches(name);
     let leaf = slot_name(name)?;
     let slots = match Slots::load() {
@@ -503,8 +555,7 @@ pub(crate) fn resolve(name: &OsStr) -> Option<PathBuf> {
         return Some(name.into());
     }
     if leaf.eq_ignore_ascii_case(CURRENT) {
-        let path = slots.root.join(CURRENT);
-        return (kind(&path).ok()? == Some(true)).then_some(path);
+        return current(&slots).ok()?;
     }
     slots.lookup(&leaf).ok()?
 }
@@ -536,7 +587,7 @@ pub(crate) fn save_game(
 /// publish a second private revision with the updated menu information.
 pub(crate) fn metadata(name: &OsStr, change: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
     let _guard = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
-    let source = resolve(name).context("save metadata has no destination")?;
+    let source = find(name, Slots::current).context("save metadata has no destination")?;
     let name = slot_name(name).context("invalid metadata slot")?;
     Slots::load()?.publish_slot(&source, &name, false, change)?;
     Ok(())
@@ -643,6 +694,37 @@ mod tests {
         let backup = slots.lookup("Live.sims3.backup")?.context("a backup")?;
         assert_eq!(fs::read(backup.join("world.nhd"))?, b"good");
         assert!(!pending.exists());
+        Ok(())
+    }
+
+    /// The process ended between the two renames that replace the working
+    /// directory of a trip.
+    #[test]
+    fn a_working_directory_lost_by_a_killed_save_comes_back() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let source = tmp.path().join("Live.sims3");
+        fs::create_dir(&source)?;
+        let root = tmp.path().join("private");
+        let write =
+            |text: &'static [u8]| move |dir: &Path| Ok(fs::write(dir.join("world.nhd"), text)?);
+        let mut slots = Slots::open(None, root.clone())?;
+        assert_eq!(slots.current()?, None);
+        let current = slots.publish_slot(&source, CURRENT, true, write(b"home"))?;
+        slots.publish_slot(&current, CURRENT, true, write(b"abroad"))?;
+        assert_eq!(slots.current()?, Some(current.clone()));
+        fs::remove_dir_all(&current)?;
+        assert_eq!(slots.current()?, None, "an old copy of a finished save");
+
+        let killed = root.join("version-7");
+        for (name, text) in [("data.sims3", "new"), ("previous.sims3", "abroad")] {
+            fs::create_dir_all(killed.join(name))?;
+            fs::write(killed.join(name).join("world.nhd"), text)?;
+        }
+        let slots = Slots::open(None, root)?;
+        assert_eq!(slots.current()?, Some(current.clone()));
+        assert_eq!(fs::read(current.join("world.nhd"))?, b"abroad");
+        assert!(!killed.join("previous.sims3").exists());
+        assert_eq!(slots.current()?, Some(current));
         Ok(())
     }
 
