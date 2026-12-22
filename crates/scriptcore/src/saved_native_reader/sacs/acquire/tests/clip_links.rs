@@ -72,6 +72,10 @@ fn package(
         &without_pair(look_target::fixture_rig()),
         false,
     )?;
+    let mut raised = look_target::fixture_rig();
+    // The height of the first bone follows three counts and its X.
+    raised[16..20].copy_from_slice(&3f32.to_le_bytes());
+    writer.add(raised_rig(), &raised, false)?;
     writer.add(slots(), &look_target::fixture_slots(0), false)?;
     let package = Package::from_bytes(writer.finish()?)?;
     crate::save_resource_scope::mount_saved_world(package.into(), None, None)
@@ -89,6 +93,14 @@ fn unpaired_rig() -> Tgi {
     Tgi {
         type_id: types::RIG,
         ..clip(2)
+    }
+}
+
+/// The same bones with [`BARE`] two metres higher.
+fn raised_rig() -> Tgi {
+    Tgi {
+        type_id: types::RIG,
+        ..clip(3)
     }
 }
 
@@ -253,6 +265,66 @@ fn the_body_of_an_object_on_a_bare_bone_stands_on_the_resting_bone() -> Result<(
         assert_eq!(reader::slot_links::attach_bone(ITEM, local(bone), false), 0);
         assert_eq!(record(), Some(at));
     }
+    Ok(())
+}
+
+/// A Sim that turns and walks takes the body of what it holds along, still on
+/// the frame of the slot. The released object stands where its body was.
+#[test]
+fn a_walking_sim_carries_the_body_of_the_object_in_its_hand() -> Result<()> {
+    use reader::sight::{self, bridge};
+    stage!(
+        handle,
+        &[
+            (PARENT | OCCUPY, 1, 0., &to_bone(HELD)),
+            (UNPARENT, 2, 0.25, &[CUP]),
+        ]
+    );
+    active(|reader| {
+        let copy = |guid| {
+            let handle = reader.world.handle_for_guid(guid).unwrap();
+            reader.world.get(handle).unwrap().clone()
+        };
+        let (mut host, mut item) = (copy(HOST), copy(ITEM));
+        (host.spatial.sim, host.spatial.steering) = (true, true);
+        (item.spatial.model, item.spatial.query_visible) = (true, true);
+        reader.world = NativeObjects::from_saved([host, item])?;
+        Ok::<_, anyhow::Error>(())
+    })?;
+    let body = || {
+        active(|reader| {
+            assert_eq!(sight::chain_gap(reader, ITEM), None);
+            bridge::ray_state(reader, ITEM).unwrap().position
+        })
+    };
+    enter(handle);
+    assert_eq!(body(), [3.75, 2., 1.5]);
+    active(|reader| {
+        let step = reader
+            .world
+            .set_route_pose(HOST, [20., 0., 30.], [0., 1., 0., 0.], |_, _| None);
+        assert_eq!(step, Some(true));
+    });
+    assert_eq!(body(), [16.25, 2., 28.5]);
+    play(0.25);
+    assert_eq!(link(), None);
+    assert_eq!(active(|reader| reader.world.record_frame(ITEM)), None);
+    assert_eq!((body(), position()), ([16.25, 2., 28.5], [16.25, 2., 28.5]));
+    Ok(())
+}
+
+#[test]
+fn a_new_rig_gives_the_body_on_a_bare_bone_its_new_place() -> Result<()> {
+    stage!(handle, &[(PARENT, 1, 0., &to_bone(BARE))]);
+    enter(handle);
+    let height = || active(|reader| reader.world.record_frame(ITEM).map(|frame| frame[1][3]));
+    assert_eq!(height(), Some(1.));
+    active(|reader| {
+        let host = component_queries::SavedComponents::created_object(true);
+        reader.components.entry(HOST).or_insert(host);
+    });
+    assert_eq!(reader::slot_links::set_rig(HOST, raised_rig()), 0);
+    assert_eq!(height(), Some(3.));
     Ok(())
 }
 

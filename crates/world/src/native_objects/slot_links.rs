@@ -324,7 +324,8 @@ impl NativeObjects {
         }
     }
 
-    /// Releases the parent link, keeping the current world transform and any descendants.
+    /// Releases the parent link, keeping the static world transform and any descendants.
+    /// A child shown on an animated joint moves to where the static frames put it.
     /// Returns `Some(false)` for a missing link. An unresolved pose leaves the link intact.
     pub fn detach_from_parent(&mut self, guid: u64) -> Option<bool> {
         self.unlink(guid, true)
@@ -364,11 +365,12 @@ impl NativeObjects {
             } else {
                 compose(&slot.resting_bone_frame?, &slot.matrix)
             };
-            self.saved_world_transform(parent.guid)?
+            self.pose_for_handle(self.handle_for_guid(parent.guid)?)?
+                .body
                 .compose_child(NativeTransform::from_slot(&frame))
                 .compose_child(state.transform?)
         } else {
-            self.pose_for_handle(handle)?.transform
+            self.pose_for_handle(handle)?.body
         };
         if dynamic.is_some() {
             if !self.place_dynamic(handle, state.group, Some(pose)) {

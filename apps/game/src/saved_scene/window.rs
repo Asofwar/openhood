@@ -5,10 +5,13 @@
 //! scene and HUD of the last completed step meanwhile. A window that nobody
 //! sees draws nothing, and the steps go on without it.
 
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    mpsc::Sender,
-    Arc, Mutex, MutexGuard,
+use std::{
+    panic::{catch_unwind, AssertUnwindSafe},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Sender},
+        Arc, Mutex, MutexGuard, PoisonError,
+    },
 };
 
 use anyhow::{ensure, Context, Result};
@@ -30,8 +33,8 @@ use oh_ui::{
 };
 
 use super::{
-    hud, sims::Focus, CompletedSavedFrame, SavedCameraProjection, SavedCameraView,
-    SavedSceneRenderer, SceneRequest, Status, WgpuSetupExisting,
+    device::DeviceLoss, hud, sims::Focus, wgpu, CompletedSavedFrame, SavedCameraProjection,
+    SavedCameraView, SavedSceneRenderer, SceneRequest, Status, WgpuSetupExisting,
 };
 
 mod death;
@@ -93,10 +96,10 @@ impl Surface {
         );
     }
 
-    pub(super) fn lock(&self) -> Result<MutexGuard<'_, Viewport>> {
-        self.viewport
-            .lock()
-            .map_err(|_| anyhow::anyhow!("live viewport lock poisoned"))
+    /// A frame that panics on a lost GPU device leaves the lock behind. No
+    /// field of the viewport relies on another, and the next frame sets them.
+    pub(super) fn lock(&self) -> MutexGuard<'_, Viewport> {
+        self.viewport.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -104,6 +107,8 @@ impl Surface {
 struct Follow {
     selected: Option<u64>,
     active: Option<(u64, u32)>,
+    /// The last frame looked at the Sim, with or without its model.
+    held: bool,
 }
 
 /// Only the interactive window may replace the current controller view.
@@ -155,18 +160,22 @@ pub(super) struct Viewport {
     pub(super) portrait_subjects: Vec<u64>,
     pub(super) heads: super::sims::private::Images,
     pub(super) image: Option<(RenderTarget, egui::TextureId)>,
+    /// The device of `image`, `heads` and the models in `portrait_models`.
+    device: Option<DeviceLoss>,
     pub(super) camera: Option<LotCamera>,
     pose: Option<SavedCameraView>,
     pub(super) free_camera: bool,
     manual: Option<ManualCamera>,
     follow: Option<Follow>,
+    /// The world position of the followed Sim, on whichever lot it is.
+    pub(super) sim_place: Option<[f32; 3]>,
     floors_below_roof: usize,
     levels: usize,
     /// The last wall tool and level the game reported for this lot.
     game_view: Option<(u32, u32, i32)>,
     /// A floor key overrides the game's view until the game changes it.
     keyboard_floors: bool,
-    completed_seconds: Option<f32>,
+    pub(super) completed_seconds: Option<f32>,
     last_progress: Option<(bool, bool, usize, Status, Status)>,
     /// Changes whenever the window's own view input changes the picture.
     view_revision: u64,
@@ -203,6 +212,27 @@ impl Viewport {
         self.manual = camera.filter(|_| profile_target.is_none());
     }
 
+    fn is_on(&self, device: &DeviceLoss) -> bool {
+        self.device
+            .as_ref()
+            .is_some_and(|own| own.same_device(device))
+    }
+
+    /// Leaves the images of a lost device behind. The window that opens on
+    /// `device` then registers its own image, at first of the same size.
+    pub(super) fn move_to(&mut self, device: &wgpu::Device, loss: &DeviceLoss) {
+        if self.is_on(loss) {
+            return;
+        }
+        if self.device.replace(loss.clone()).is_some() {
+            self.heads.clear();
+            self.portrait_models.clear();
+            if let Some((target, _)) = &mut self.image {
+                *target = RenderTarget::new(device, target.size);
+            }
+        }
+    }
+
     pub(super) fn view_revision(&self) -> u64 {
         self.view_revision
     }
@@ -215,6 +245,24 @@ impl Viewport {
     /// camera of the scripts.
     pub(super) fn own_pose(&self) -> Option<SavedCameraView> {
         Some(self.manual.as_ref()?.last?.pose)
+    }
+
+    /// Follows a Sim that the shown lot has no model of.
+    #[cfg(test)]
+    pub(super) fn follow_away(&mut self, sim: u64, place: [f32; 3]) {
+        self.follow = Some(Follow {
+            selected: Some(sim),
+            ..Default::default()
+        });
+        self.sim_place = Some(place);
+    }
+
+    /// The world position of the Sim that the window's own camera is on. It is
+    /// the same whether the shown lot has the Sim's model or not, while the
+    /// camera looks at the middle of a model. The lot to show depends on it.
+    pub(super) fn on_sim(&self) -> Option<[f32; 3]> {
+        self.sim_place
+            .filter(|_| self.follow.as_ref().is_some_and(|follow| follow.held))
     }
 
     /// Shows another lot from the same place. Each lot is drawn in its own
@@ -281,10 +329,13 @@ impl Viewport {
         }
         let frame = frame.map(|frame| frame.optics);
         let pose = frame.map(|frame| frame.pose);
-        let tracking = self.follow.as_ref().is_some_and(|f| f.active.is_some());
+        // The Sim is on another lot, on its way there or still loading.
+        let away = self
+            .sim_place
+            .filter(|_| focus.is_none() && self.selected_actor().is_some());
+        let held = self.follow.as_ref().is_some_and(|follow| follow.held);
         if self.camera.is_none()
-            || (!tracking && self.pose != pose)
-            || (tracking && focus.is_none())
+            || (away.is_none() && (!held && self.pose != pose || held && focus.is_none()))
         {
             let mut camera = lot.start;
             if let Some(pose) = pose {
@@ -297,12 +348,16 @@ impl Viewport {
             }
             self.camera = Some(camera);
             self.free_camera = false;
-            if tracking {
+            if held {
                 self.floors_below_roof = 0;
             }
         }
         self.pose = pose;
         self.levels = lot.levels.len();
+        let on_sim = away.is_some() || focus.is_some() && self.selected_actor().is_some();
+        if let Some(follow) = &mut self.follow {
+            follow.held = on_sim;
+        }
         let view = if let Some((guid, focus)) = self.selected_actor().zip(focus) {
             let camera = self.camera.as_mut().context("active lot has no camera")?;
             focus_camera(camera, focus.center)?;
@@ -321,6 +376,22 @@ impl Viewport {
                 );
             }
             game.unwrap_or((BuildingView::WallsDown(focus.level), false))
+        } else if let Some(away) = away {
+            // The window goes after the Sim. The camera's place then chooses
+            // the lot to show, which brings the Sim's model back.
+            let camera = self.camera.as_mut().context("active lot has no camera")?;
+            let feet = lot
+                .particle_position(away, false)
+                .context("cannot place the followed Sim on the shown lot")?;
+            focus_camera(camera, Vec3::from_array(feet) + Vec3::Y * BODY_MIDDLE)?;
+            self.free_camera = true;
+            self.floors_below_roof = 0;
+            if let Some(follow) = &mut self.follow {
+                if let Some((guid, _)) = follow.active.take() {
+                    println!("BOOT_STAGE\tLive camera going after selected Sim {guid:016X}");
+                }
+            }
+            game.unwrap_or((BuildingView::Exterior, true))
         } else {
             if let Some(follow) = &mut self.follow {
                 if follow.active.take().is_some() {
@@ -496,6 +567,9 @@ fn game_view(
     })
 }
 
+/// Height of the point the camera looks at above the feet of a Sim without a model.
+pub(super) const BODY_MIDDLE: f32 = 0.9;
+
 fn focus_camera(camera: &mut LotCamera, center: Vec3) -> Result<()> {
     ensure!(center.is_finite(), "invalid selected Sim model center");
     // Keep the user's heading without changing the simulation camera.
@@ -515,8 +589,28 @@ pub(crate) trait WindowDriver {
     }
 }
 
-pub(crate) struct LiveWindow {
+/// The device that the render worker shares with one window.
+pub(super) struct Gpu {
     setup: WgpuSetupExisting,
+    loss: DeviceLoss,
+}
+
+impl Gpu {
+    pub(super) fn of(renderer: &SavedSceneRenderer) -> Self {
+        Self {
+            setup: WgpuSetupExisting {
+                instance: renderer.instance.clone(),
+                adapter: renderer.adapter.clone(),
+                device: renderer.device.clone(),
+                queue: renderer.queue.clone(),
+            },
+            loss: renderer.loss.clone(),
+        }
+    }
+}
+
+pub(crate) struct LiveWindow {
+    gpu: Gpu,
     surface: Surface,
     source: hud::Source,
     manual: Option<ManualCamera>,
@@ -525,30 +619,8 @@ pub(crate) struct LiveWindow {
     pub(super) worker: Option<Sender<SceneRequest>>,
     /// The speed an unattended session keeps, from `OPENHOOD_LIVE_SPEED`.
     pub(crate) keep_speed: Option<i32>,
-}
-
-/// Latches the loss of the GPU device that the window shares with the render
-/// worker. egui's renderer panics on its next buffer upload to a lost device,
-/// so the window must stop painting as soon as the latch is set.
-#[derive(Clone, Default)]
-struct DeviceLoss(Arc<AtomicBool>);
-
-impl DeviceLoss {
-    /// Takes the device's only loss callback and logs the loss once.
-    fn watch(device: &super::wgpu::Device) -> Self {
-        let loss = Self::default();
-        let lost = loss.0.clone();
-        device.set_device_lost_callback(move |reason, message| {
-            if !lost.swap(true, Ordering::AcqRel) {
-                eprintln!("LIVE_WINDOW_DEVICE_LOST reason={reason:?} message={message}");
-            }
-        });
-        loss
-    }
-
-    fn is_lost(&self) -> bool {
-        self.0.load(Ordering::Acquire)
-    }
+    /// Where the window opens, or the default place.
+    placement: Option<egui::ViewportInfo>,
 }
 
 /// How a session goes on once its window thread has ended.
@@ -638,18 +710,14 @@ impl LiveWindow {
         manual: Option<ManualCamera>,
     ) -> Self {
         Self {
-            setup: WgpuSetupExisting {
-                instance: renderer.instance.clone(),
-                adapter: renderer.adapter.clone(),
-                device: renderer.device.clone(),
-                queue: renderer.queue.clone(),
-            },
+            gpu: Gpu::of(renderer),
             surface: surface.clone(),
             source,
             manual,
             native_profile: None,
             worker: None,
             keep_speed: None,
+            placement: None,
         }
     }
 
@@ -664,65 +732,28 @@ impl LiveWindow {
             .and_then(|camera| camera._library.clone())
             .map(super::recording::Viewport::load)
             .transpose()?;
-        surface.lock()?.attach_camera(self.manual, target);
+        surface.lock().attach_camera(self.manual, target);
         let (link, server) = step::pair();
         let kept = speed::KeptSpeed::new(self.keep_speed);
-        let loss = DeviceLoss::watch(&self.setup.device);
-        let window_loss = loss.clone();
-        let (setup, window_surface, source, worker) =
-            (self.setup, self.surface, self.source, self.worker);
+        let session = Session {
+            recording,
+            worker: self.worker,
+            placement: self.placement,
+            ..Session::new(self.surface, link, target)
+        };
+        let (gpu, source) = (self.gpu, self.source);
         let run = std::thread::scope(|scope| {
             let window = std::thread::Builder::new()
                 .name("live-window".to_owned())
                 .spawn_scoped(scope, move || {
-                    let options = eframe::NativeOptions {
-                        renderer: eframe::Renderer::Wgpu,
-                        viewport: egui::ViewportBuilder::default().with_inner_size([1280., 720.]),
-                        wgpu_options: egui_wgpu::WgpuConfiguration {
-                            wgpu_setup: setup.into(),
-                            ..Default::default()
-                        },
-                        event_loop_builder: Some(Box::new(event_loop_on_any_thread)),
-                        ..Default::default()
-                    };
-                    let mut result = Ok(0);
-                    let run = eframe::run_native(
-                        "OpenHood · Live",
-                        options,
-                        Box::new(|cc| {
-                            let gpu = cc
-                                .wgpu_render_state
-                                .clone()
-                                .context("live window requires wgpu")?;
-                            let mut app = LiveApp::new(
-                                gpu,
-                                window_surface,
-                                hud::Layer::for_window(source, target.is_none()),
-                                link,
-                                target,
-                                &mut result,
-                            );
-                            app.recording = recording;
-                            app.worker = worker;
-                            app.steps.link.speeds().kept = kept;
-                            app.device = window_loss;
-                            app.samples = std::env::var_os("OPENHOOD_LIVE_INTERVALS")
-                                .map(|path| {
-                                    let requests = interventions(|name| std::env::var_os(name));
-                                    create_samples(path.as_ref(), &requests)
-                                })
-                                .transpose()?;
-                            Ok(Box::new(app))
-                        }),
-                    )
-                    .map_err(|error| anyhow::anyhow!("open the live window: {error}"));
-                    run.and(result)
+                    session.steps.link.speeds().kept = kept;
+                    session.present(gpu, &source)
                 })
                 .context("start the live window thread")?;
             let served = server.serve(driver, &surface, native_profile);
             // A panic of the window thread ends the window, never the process.
-            let closed = window.join().ok();
-            let (lost, panicked) = (loss.is_lost(), closed.is_none());
+            let (closed, lost) = window.join().unwrap_or_else(|_| (None, false));
+            let panicked = closed.is_none();
             match AfterWindow::decide(closed.as_ref(), lost, target) {
                 // A step failure that the window did not report is still one.
                 AfterWindow::Done => closed
@@ -747,7 +778,7 @@ impl LiveWindow {
             }
         });
         (surface.set_display)(super::FRAME_SIZE[0], super::FRAME_SIZE[1], 0, 0);
-        surface.lock()?.manual.take();
+        surface.lock().manual.take();
         if let Some(profile) = native_profile {
             (profile.flush)();
         }
@@ -812,16 +843,21 @@ impl Steps {
     }
 }
 
-struct LiveApp<'a> {
-    gpu: egui_wgpu::RenderState,
+/// How often a session without a window looks for a finished step.
+const STEP_POLL: std::time::Duration = std::time::Duration::from_millis(5);
+/// How often it asks for a GPU device while none can be built.
+const GPU_POLL: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// The session as its window sees it. It outlives a window whose GPU device
+/// was lost: the next one takes over, with the step that may be running.
+struct Session {
     surface: Surface,
-    hud: hud::Layer,
     recording: Option<super::recording::Viewport>,
     steps: Steps,
     worker: Option<Sender<SceneRequest>>,
     target: Option<i64>,
     /// The ticks of the last completed step, or the session's failure.
-    result: &'a mut Result<i64>,
+    result: Result<i64>,
     /// The last completed step's game clock and scene visibility.
     shown: Option<(f32, bool)>,
     /// The last completed step's start and end on `clock`, in microseconds.
@@ -829,52 +865,362 @@ struct LiveApp<'a> {
     last_minute: Option<u32>,
     clock: std::time::Instant,
     samples: Option<std::io::BufWriter<std::fs::File>>,
-    device: DeviceLoss,
-    /// The last call of the app logic was not followed by a drawn pass.
-    undrawn: bool,
+    /// The window closes in order, not because of its device.
+    closing: bool,
+    /// Where the window last was, for the one that follows it.
+    placement: Option<egui::ViewportInfo>,
+    /// How many windows ended in a panic of egui's renderer.
+    panics: u64,
     /// The last finished step ran while nobody saw the window.
     returning: bool,
 }
 
-impl<'a> LiveApp<'a> {
-    fn new(
-        gpu: egui_wgpu::RenderState,
-        surface: Surface,
-        hud: hud::Layer,
-        link: step::Link,
-        target: Option<i64>,
-        result: &'a mut Result<i64>,
-    ) -> Self {
+impl Session {
+    fn new(surface: Surface, link: step::Link, target: Option<i64>) -> Self {
         link.set_limit(target.unwrap_or(i64::MAX));
         Self {
-            gpu,
             surface,
-            hud,
             recording: None,
             steps: Steps { link },
             worker: None,
             target,
-            result,
+            result: Ok(0),
             shown: None,
             step_times: (0, 0),
             last_minute: None,
             clock: std::time::Instant::now(),
             samples: None,
-            device: DeviceLoss::default(),
-            undrawn: false,
+            closing: false,
+            placement: None,
+            panics: 0,
             returning: false,
         }
+    }
+
+    /// Shows the session until it ends. Returns its result, or `None` after a
+    /// panic, and whether the window closed because its device was lost.
+    fn present(mut self, mut gpu: Gpu, source: &hud::Source) -> (Option<Result<i64>>, bool) {
+        if let Some(path) = std::env::var_os("OPENHOOD_LIVE_INTERVALS") {
+            let requests = interventions(|name| std::env::var_os(name));
+            match create_samples(path.as_ref(), &requests) {
+                Ok(samples) => self.samples = Some(samples),
+                Err(error) => return (Some(Err(error.into())), false),
+            }
+        }
+        let mut reopened = false;
+        loop {
+            let loss = gpu.loss.clone();
+            // egui may still upload to a device that is lost after its pass.
+            let run = catch_unwind(AssertUnwindSafe(|| self.open(gpu.setup, &loss, source)));
+            self.panics += u64::from(run.is_err());
+            let lost = loss.is_lost() && !self.closing;
+            let failed = matches!(run, Ok(Err(_))) && !self.closing;
+            if lost && self.result.is_ok() {
+                match self.next_gpu(source) {
+                    Ok(Some(next)) => {
+                        (gpu, reopened) = (next, true);
+                        continue;
+                    }
+                    Ok(None) => return (Some(self.result), false),
+                    Err(error) => eprintln!("LIVE_WINDOW_NOT_REOPENED {error:#}"),
+                }
+            }
+            return Self::end(run, self.result, lost || reopened && failed);
+        }
+    }
+
+    /// The end of the last window, see [`AfterWindow::decide`]. Only the first
+    /// window's own failure is the session's: `gone` means that the session had
+    /// a window and that no other one followed.
+    fn end(
+        run: std::thread::Result<Result<()>>,
+        result: Result<i64>,
+        gone: bool,
+    ) -> (Option<Result<i64>>, bool) {
+        let run = run.ok().map(|run| match run {
+            Err(error) if gone => {
+                eprintln!("LIVE_WINDOW_NOT_REOPENED {error:#}");
+                result
+            }
+            run => run.and(result),
+        });
+        (run, gone)
+    }
+
+    /// Waits for the device that the render worker builds after a loss, and
+    /// runs the simulation meanwhile. `None` when the session ended first.
+    fn next_gpu(&mut self, source: &hud::Source) -> Result<Option<Gpu>> {
+        let worker = self.worker.clone().context("no render worker")?;
+        self.steps.link.set_unseen(true);
+        self.returning = true;
+        loop {
+            let (reply, gpu) = mpsc::channel();
+            worker
+                .send(SceneRequest::Gpu(reply))
+                .context("the saved-lot render worker stopped")?;
+            let answer = loop {
+                match gpu.recv_timeout(STEP_POLL) {
+                    Ok(answer) => break answer?,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(error) => return Err(error).context("the saved-lot render worker stopped"),
+                }
+                if self.step_unseen(source) {
+                    return Ok(None);
+                }
+            };
+            if answer.is_some() {
+                return Ok(answer);
+            }
+            let asked = std::time::Instant::now();
+            while asked.elapsed() < GPU_POLL {
+                if self.step_unseen(source) {
+                    return Ok(None);
+                }
+                std::thread::sleep(STEP_POLL);
+            }
+        }
+    }
+
+    /// Takes the finished steps and starts the next one, if the Mono thread has
+    /// not done so, without a window. Returns whether the session ended.
+    fn step_unseen(&mut self, source: &hud::Source) -> bool {
+        let stepped = (|| -> Result<bool> {
+            loop {
+                match self.steps.poll()? {
+                    Polled::Waiting => break,
+                    Polled::Done(done) => {
+                        self.finish_step(&done)?;
+                        self.sample_unseen(0, &done)?;
+                    }
+                    Polled::Ended(ticks) => {
+                        self.result = Ok(ticks);
+                        return Ok(true);
+                    }
+                }
+            }
+            // As in `LiveApp::unseen_frame`, after the finished steps.
+            if source.quits_unseen() {
+                return Ok(true);
+            }
+            if self.steps.link.in_flight() {
+                return Ok(false);
+            }
+            if self.reached_target() {
+                return Ok(true);
+            }
+            // The first step needs the render target of the first window frame.
+            if self.surface.lock().image.is_some() {
+                self.start_step()?;
+            }
+            Ok(false)
+        })();
+        self.closing = stepped.unwrap_or_else(|error| {
+            self.result = Err(error);
+            true
+        });
+        self.closing
+    }
+
+    /// Notes a completed step and returns its game clock.
+    fn finish_step(&mut self, done: &step::Completed) -> Result<f32> {
+        let seconds = done
+            .seconds
+            .context("the active lot did not deliver a timed live frame")?;
+        ensure!(seconds.is_finite(), "invalid saved game clock");
+        self.result = Ok(done.ticks);
+        self.shown = Some((seconds, done.scene_hidden));
+        self.step_times = (self.micros(done.started), self.micros(done.finished));
+        Ok(seconds)
+    }
+
+    /// Starts the next step and returns its speed command, or -1.
+    fn start_step(&mut self) -> Result<i32> {
+        let follow = {
+            let mut viewport = self.surface.lock();
+            viewport.completed_seconds = None;
+            self.target.is_none() && viewport.follow.is_some()
+        };
+        // The step calls back into the render worker. Never wait for Mono
+        // while holding the surface it needs to draw the frame.
+        self.steps.launch(follow)
+    }
+
+    /// The table's line of a step that no window frame shows. Its size is zero.
+    fn sample_unseen(&mut self, frame: u64, done: &step::Completed) -> Result<()> {
+        use std::io::Write;
+        let now = self.clock.elapsed().as_micros();
+        let Some(file) = self.samples.as_mut() else {
+            return Ok(());
+        };
+        let hidden = u8::from(done.scene_hidden);
+        let seconds = done.seconds.unwrap_or(f32::NAN);
+        let (ticks, speed) = (done.ticks, done.command);
+        let (before, after) = self.step_times;
+        writeln!(
+            file,
+            "{frame},0,0,{hidden},0,0,{ticks},{seconds},{speed},{now},{before},{after},{now},{now}"
+        )?;
+        Ok(())
+    }
+
+    /// Learns what the next window must take over. A minimised window has no
+    /// place of its own, so the last visible one is kept.
+    fn note_window(&mut self, window: &egui::ViewportInfo) {
+        self.closing |= window.close_requested();
+        if window.minimized == Some(true) {
+            self.placement
+                .get_or_insert_with(Default::default)
+                .minimized = Some(true);
+        } else {
+            self.placement = Some(window.clone());
+        }
+    }
+
+    fn reached_target(&self) -> bool {
+        let ticks = self.result.as_ref().ok();
+        self.target
+            .zip(ticks)
+            .is_some_and(|(limit, &ticks)| ticks >= limit)
     }
 
     fn micros(&self, at: std::time::Instant) -> u128 {
         at.saturating_duration_since(self.clock).as_micros()
     }
 
+    /// Opens one window and returns when it has closed.
+    fn open(
+        &mut self,
+        setup: WgpuSetupExisting,
+        loss: &DeviceLoss,
+        source: &hud::Source,
+    ) -> Result<()> {
+        let options = eframe::NativeOptions {
+            renderer: eframe::Renderer::Wgpu,
+            viewport: self.viewport(),
+            wgpu_options: egui_wgpu::WgpuConfiguration {
+                wgpu_setup: setup.into(),
+                ..Default::default()
+            },
+            event_loop_builder: Some(Box::new(event_loop_on_any_thread)),
+            ..Default::default()
+        };
+        eframe::run_native(
+            "OpenHood · Live",
+            options,
+            Box::new(|cc| {
+                let gpu = cc
+                    .wgpu_render_state
+                    .clone()
+                    .context("live window requires wgpu")?;
+                let hud = hud::Layer::for_window(source.clone(), self.target.is_none());
+                if let Some(window) = cc.winit_window().filter(|_| self.minimized()) {
+                    // In this order: winit hides a window that it minimises
+                    // before it is visible, and the taskbar loses it.
+                    window.set_visible(true);
+                    window.set_minimized(true);
+                }
+                let mut app = LiveApp::new(gpu, hud, loss.clone(), self);
+                app.ghost.hide = cc.winit_window().cloned().map(|window| {
+                    let hide: Box<dyn Fn()> = Box::new(move || window.set_visible(false));
+                    hide
+                });
+                app.redraw = cc.winit_window().cloned().map(|window| {
+                    let redraw: Box<dyn Fn()> = Box::new(move || window.request_redraw());
+                    redraw
+                });
+                Ok(Box::new(app))
+            }),
+        )
+        .map_err(|error| anyhow::anyhow!("open the live window: {error}"))
+    }
+
+    fn minimized(&self) -> bool {
+        let last = self.placement.as_ref();
+        last.is_some_and(|window| window.minimized == Some(true))
+    }
+
+    fn viewport(&self) -> egui::ViewportBuilder {
+        let window = egui::ViewportBuilder::default().with_inner_size([1280., 720.]);
+        let Some(last) = &self.placement else {
+            return window;
+        };
+        let (maximized, fullscreen) = (last.maximized == Some(true), last.fullscreen == Some(true));
+        let window = window
+            .with_maximized(maximized)
+            .with_fullscreen(fullscreen)
+            // A hidden session must not take the focus from another program.
+            .with_active(!self.minimized());
+        match (last.outer_rect, last.inner_rect) {
+            (Some(outer), Some(inner)) if !maximized && !fullscreen => window
+                .with_position(outer.min)
+                .with_inner_size(inner.size()),
+            _ => window,
+        }
+    }
+}
+
+/// Takes the window off the screen with its app. After a panic, which may also
+/// come from closing on a lost device, winit destroys the window only when its
+/// event loop runs again, for the next one. Until then it would stand there dead.
+#[derive(Default)]
+struct Ghost {
+    hide: Option<Box<dyn Fn()>>,
+}
+
+impl Drop for Ghost {
+    fn drop(&mut self) {
+        if let Some(hide) = &self.hide {
+            hide();
+        }
+    }
+}
+
+struct LiveApp<'a> {
+    gpu: egui_wgpu::RenderState,
+    hud: hud::Layer,
+    device: DeviceLoss,
+    /// Whether the shared image is registered with this window's egui.
+    owns_image: bool,
+    /// The last call of the app logic was not followed by a drawn pass.
+    undrawn: bool,
+    /// The window asked to be closed because of its device or a failure.
+    leaving: bool,
+    /// Asks the window itself for the next frame.
+    redraw: Option<Box<dyn Fn()>>,
+    ghost: Ghost,
+    session: &'a mut Session,
+}
+
+impl<'a> LiveApp<'a> {
+    fn new(
+        gpu: egui_wgpu::RenderState,
+        hud: hud::Layer,
+        device: DeviceLoss,
+        session: &'a mut Session,
+    ) -> Self {
+        Self {
+            gpu,
+            hud,
+            device,
+            owns_image: false,
+            undrawn: false,
+            leaving: false,
+            redraw: None,
+            ghost: Ghost::default(),
+            session,
+        }
+    }
+
     /// Sizes the render target for this frame. A new target is blank until
     /// the next frame or redraw fills it.
     fn target(&mut self, ui: &egui::Ui, rect: egui::Rect) -> Result<egui::TextureId> {
-        let mut viewport = self.surface.lock()?;
+        let mut viewport = self.session.surface.lock();
         let render_rect = self.hud.render_rect(ui, rect);
+        if !std::mem::replace(&mut self.owns_image, true) {
+            // The egui of an earlier window named this image.
+            viewport.image = None;
+            viewport.move_to(&self.gpu.device, &self.device);
+        }
         let before = viewport.image.as_ref().map(|(t, id)| (t.size, *id));
         ensure_viewport(ui, &self.gpu, &mut viewport.image, render_rect);
         let (target, id) = viewport
@@ -892,25 +1238,25 @@ impl<'a> LiveApp<'a> {
     /// follow `advance` in the same window frame.
     fn complete(&mut self, ctx: &egui::Context, done: &step::Completed) -> Result<()> {
         {
-            let mut viewport = self.surface.lock()?;
+            let mut viewport = self.session.surface.lock();
             viewport.portrait_subjects.clear();
             viewport
                 .portrait_subjects
                 .extend(self.hud.portrait_subjects());
-            self.hud.set_portrait_models(&viewport.portrait_models);
-            self.hud.set_heads(&self.gpu, &viewport.heads);
+            if viewport.is_on(&self.device) {
+                self.hud.set_portrait_models(&viewport.portrait_models);
+                self.hud.set_heads(&self.gpu, &viewport.heads);
+            }
         }
-        let seconds = done
-            .seconds
-            .context("the active lot did not deliver a timed live frame")?;
-        ensure!(seconds.is_finite(), "invalid saved game clock");
-        *self.result = Ok(done.ticks);
-        self.shown = Some((seconds, done.scene_hidden));
-        self.step_times = (self.micros(done.started), self.micros(done.finished));
+        let seconds = self.session.finish_step(done)?;
         let minute = (seconds.rem_euclid(86_400.) / 60.) as u32;
-        if self.last_minute != Some(minute) {
-            self.last_minute = Some(minute);
-            let mode = if self.target.is_some() { "P01" } else { "Live" };
+        if self.session.last_minute != Some(minute) {
+            self.session.last_minute = Some(minute);
+            let mode = if self.session.target.is_some() {
+                "P01"
+            } else {
+                "Live"
+            };
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
                 "OpenHood · {mode} · {:02}:{:02}",
                 minute / 60,
@@ -920,76 +1266,42 @@ impl<'a> LiveApp<'a> {
         Ok(())
     }
 
-    fn at_target(&self) -> bool {
-        self.target
-            .is_some_and(|limit| self.result.as_ref().is_ok_and(|ticks| *ticks >= limit))
-    }
-
-    /// Starts the next step and returns its speed command, or -1.
-    fn start_step(&mut self) -> Result<i32> {
-        let follow = {
-            let mut viewport = self.surface.lock()?;
-            viewport.completed_seconds = None;
-            self.target.is_none() && viewport.follow.is_some()
-        };
-        // The step calls back into the render worker. Never wait for Mono
-        // while holding the surface it needs to draw the frame.
-        self.steps.launch(follow)
-    }
-
-    /// The table's line of a step that no window frame shows. Its size is zero.
-    fn sample_unseen(&mut self, ctx: &egui::Context, done: &step::Completed) -> Result<()> {
-        use std::io::Write;
-        let now = self.clock.elapsed().as_micros();
-        let Some(file) = self.samples.as_mut() else {
-            return Ok(());
-        };
-        let frame = ctx.cumulative_frame_nr();
-        let hidden = u8::from(done.scene_hidden);
-        let seconds = done.seconds.unwrap_or(f32::NAN);
-        let (ticks, speed) = (done.ticks, done.command);
-        let (before, after) = self.step_times;
-        writeln!(
-            file,
-            "{frame},0,0,{hidden},0,0,{ticks},{seconds},{speed},{now},{before},{after},{now},{now}"
-        )?;
-        Ok(())
-    }
-
     /// The part of a window frame that needs no picture: it takes the finished
     /// steps and starts the next one if the Mono thread has not done so.
     /// Returns `true` when the session should close.
     fn unseen_frame(&mut self, ctx: &egui::Context) -> Result<bool> {
-        if self.hud.quits_unseen() {
-            return Ok(true);
-        }
         let mut taken = false;
         loop {
-            match self.steps.poll()? {
+            match self.session.steps.poll()? {
                 Polled::Waiting => break,
                 Polled::Done(done) => {
                     self.complete(ctx, &done)?;
-                    self.sample_unseen(ctx, &done)?;
+                    self.session
+                        .sample_unseen(ctx.cumulative_frame_nr(), &done)?;
                     taken = true;
                 }
                 Polled::Ended(ticks) => {
-                    *self.result = Ok(ticks);
+                    self.session.result = Ok(ticks);
                     return Ok(true);
                 }
             }
         }
-        if let Some(file) = self.samples.as_mut().filter(|_| taken) {
+        if let Some(file) = self.session.samples.as_mut().filter(|_| taken) {
             std::io::Write::flush(file)?;
         }
-        if self.steps.link.in_flight() {
+        // The finished steps are taken first, so that none of them is lost.
+        if self.hud.quits_unseen() {
+            return Ok(true);
+        }
+        if self.session.steps.link.in_flight() {
             return Ok(false);
         }
-        if self.at_target() {
+        if self.session.reached_target() {
             return Ok(true);
         }
         // The first step needs the render target of the first window frame.
-        if self.surface.lock()?.image.is_some() {
-            self.start_step()?;
+        if self.session.surface.lock().image.is_some() {
+            self.session.start_step()?;
         }
         Ok(false)
     }
@@ -1002,101 +1314,108 @@ impl<'a> LiveApp<'a> {
     /// next step. Other frames show the last completed scene and HUD, queue
     /// input for the next step and redraw the scene only for camera changes.
     fn frame(&mut self, ui: &mut egui::Ui) -> Result<bool> {
-        let start = self.clock.elapsed().as_micros();
+        let start = self.session.clock.elapsed().as_micros();
         let (rect, response) = ui.allocate_exact_size(
             ui.available_size().max(egui::vec2(1., 1.)),
             egui::Sense::click_and_drag(),
         );
         let mut completed = false;
         loop {
-            match self.steps.poll()? {
+            match self.session.steps.poll()? {
                 Polled::Waiting => break,
                 Polled::Done(done) => {
                     self.complete(ui.ctx(), &done)?;
                     if done.goes_on {
                         // Left over from the time nobody saw the window. The
                         // HUD is read from the game only between two steps.
-                        self.sample_unseen(ui.ctx(), &done)?;
+                        self.session
+                            .sample_unseen(ui.ctx().cumulative_frame_nr(), &done)?;
                     } else {
                         completed = true;
                     }
                 }
                 Polled::Ended(ticks) => {
-                    *self.result = Ok(ticks);
+                    self.session.result = Ok(ticks);
                     return Ok(true);
                 }
             }
         }
-        let boundary = !self.steps.link.in_flight();
+        let boundary = !self.session.steps.link.in_flight();
         let id = self.target(ui, rect)?;
-        if let Some((_, false)) = self.shown {
+        if let Some((_, false)) = self.session.shown {
             paint_viewport(ui, rect, id);
         }
         if completed {
-            if std::mem::take(&mut self.returning) {
+            if std::mem::take(&mut self.session.returning) {
                 self.hud.drop_cursor_request();
             }
             self.hud.paint(ui, rect)?;
-            if let Some(recording) = &self.recording {
+            if let Some(recording) = &self.session.recording {
                 recording.request(ui.ctx());
             }
-        } else if self.shown.is_some() {
+        } else if self.session.shown.is_some() {
             self.hud.repaint(ui, rect)?;
         }
-        let prepared = self.clock.elapsed().as_micros();
+        let prepared = self.session.clock.elapsed().as_micros();
         let mut speed = -1;
         if boundary {
-            if self.hud.apply_control(ui) || self.at_target() {
+            if self.hud.apply_control(ui) || self.session.reached_target() {
                 return Ok(true);
             }
             self.target(ui, rect)?;
             {
-                let viewport = self.surface.lock()?;
+                let viewport = self.session.surface.lock();
                 let (target, _) = viewport
                     .image
                     .as_ref()
                     .context("allocate a live render target")?;
-                ui.input(|input| self.surface.publish_display(target.size, input.viewport()));
+                ui.input(|input| {
+                    self.session
+                        .surface
+                        .publish_display(target.size, input.viewport())
+                });
             }
             // Resizing the UI can synchronously re-enter the managed scripts,
             // so the Mono thread applies it before this frame's input.
-            let link = &self.steps.link;
+            let link = &self.session.steps.link;
             let hud_drag = self
                 .hud
                 .begin_frame(ui, rect, |resize, size| link.resize(resize, size))?;
-            if self.target.is_none() {
-                let mut viewport = self.surface.lock()?;
-                self.steps
+            if self.session.target.is_none() {
+                let mut viewport = self.session.surface.lock();
+                self.session
+                    .steps
                     .input(&mut viewport, &mut self.hud, ui, &response, hud_drag);
             }
-            speed = self.start_step()?;
+            speed = self.session.start_step()?;
         } else {
             let hud_drag = self.hud.queue_input_during_step(ui, rect)?;
             let redraw = {
-                let mut viewport = self.surface.lock()?;
-                if self.target.is_none() {
-                    self.steps
+                let mut viewport = self.session.surface.lock();
+                if self.session.target.is_none() {
+                    self.session
+                        .steps
                         .input(&mut viewport, &mut self.hud, ui, &response, hud_drag);
                 }
-                self.shown.is_some() && viewport.view_revision != viewport.drawn_revision
+                self.session.shown.is_some() && viewport.view_revision != viewport.drawn_revision
             };
-            if let Some(worker) = self.worker.as_ref().filter(|_| redraw) {
-                self.surface.request_redraw(worker)?;
+            if let Some(worker) = self.session.worker.as_ref().filter(|_| redraw) {
+                self.session.surface.request_redraw(worker)?;
             }
         }
-        let end = self.clock.elapsed().as_micros();
-        if let Some(file) = self.samples.as_mut() {
+        let end = self.session.clock.elapsed().as_micros();
+        if let Some(file) = self.session.samples.as_mut() {
             use std::io::Write;
             let ctx = ui.ctx();
             let frame = ctx.cumulative_frame_nr();
             let pass = ctx.current_pass_index();
             let discard = u8::from(ctx.will_discard());
-            let (seconds, hidden) = self.shown.unwrap_or((f32::NAN, false));
+            let (seconds, hidden) = self.session.shown.unwrap_or((f32::NAN, false));
             let hidden = u8::from(hidden);
-            let ticks = self.result.as_ref().copied().unwrap_or(-1);
+            let ticks = self.session.result.as_ref().copied().unwrap_or(-1);
             let width = rect.width() * ctx.pixels_per_point();
             let height = rect.height() * ctx.pixels_per_point();
-            let (before, after) = self.step_times;
+            let (before, after) = self.session.step_times;
             writeln!(file, "{frame},{pass},{discard},{hidden},{width},{height},{ticks},{seconds},{speed},{start},{before},{after},{prepared},{end}")?;
             if frame % 32 == 0 {
                 file.flush()?;
@@ -1113,44 +1432,88 @@ impl LiveApp<'_> {
     fn logic_pass(&mut self, ctx: &egui::Context) {
         if !std::mem::replace(&mut self.undrawn, true) {
             // Only the next call can tell whether this pass was drawn.
-            ctx.request_repaint();
+            self.request_frame(ctx);
             return;
         }
-        self.steps.link.set_unseen(true);
-        self.returning = true;
-        if self.result.is_err() || self.device.is_lost() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        self.session.steps.link.set_unseen(true);
+        self.session.returning = true;
+        if self.ends() {
+            self.leave(ctx);
         } else {
+            ctx.input(|input| self.session.note_window(input.viewport()));
             match self.unseen_frame(ctx) {
                 Ok(false) => {}
-                Ok(true) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
-                Err(error) => *self.result = Err(error),
+                Ok(true) => {
+                    self.session.closing = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                Err(error) => self.session.result = Err(error),
             }
         }
-        ctx.request_repaint();
+        self.request_frame(ctx);
+    }
+
+    /// Asks eframe for the next frame.
+    ///
+    /// A panic in eframe makes winit lose the wake-up of an event that stays
+    /// in its queue. All later events then arrive one place late, in the next
+    /// windows too, and eframe drops a request that names an old pass: the
+    /// window would stand still. So the window is asked as well, and a hidden
+    /// one, which Windows does not paint, gets a request for each lost place.
+    fn request_frame(&self, ctx: &egui::Context) {
+        if self.session.panics == 0 {
+            return ctx.request_repaint();
+        }
+        // egui passes on a request only if it is due before the last one, and
+        // only a delay leaves the next pass free to ask again.
+        for late in (1..=self.session.panics + 2).rev() {
+            ctx.request_repaint_after(std::time::Duration::from_micros(late));
+        }
+        if let Some(redraw) = &self.redraw {
+            redraw();
+        }
+    }
+
+    /// Whether the window only waits to be closed, so that no step starts.
+    fn ends(&self) -> bool {
+        self.session.closing || self.session.result.is_err() || self.device.is_lost()
+    }
+
+    /// Closes a window that cannot go on. If the player had asked for it
+    /// before, no other window follows.
+    fn leave(&mut self, ctx: &egui::Context) {
+        if !std::mem::replace(&mut self.leaving, true) {
+            self.session.closing |= ctx.input(|input| input.viewport().close_requested());
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        self.request_frame(ctx);
     }
 
     /// One egui pass of the window.
     fn pass(&mut self, ui: &mut egui::Ui) {
         self.undrawn = false;
-        self.steps.link.set_unseen(false);
+        self.session.steps.link.set_unseen(false);
         // After a device loss this pass adds no shape, so egui's renderer has
-        // nothing to upload, and the window closes. `LiveWindow::run` decides
-        // whether the session goes on without it.
-        if self.result.is_err() || self.device.is_lost() {
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+        // nothing to upload, and the window closes. `Session::present` decides
+        // whether the session goes on in a new window or without one.
+        if self.ends() {
+            self.leave(ui.ctx());
             return;
         }
+        ui.input(|input| self.session.note_window(input.viewport()));
         let close = egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ui, |ui| self.frame(ui))
             .inner;
         match close {
             Ok(false) => {}
-            Ok(true) => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
-            Err(error) => *self.result = Err(error),
+            Ok(true) => {
+                self.session.closing = true;
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Err(error) => self.session.result = Err(error),
         }
-        ui.ctx().request_repaint();
+        self.request_frame(ui.ctx());
     }
 }
 
@@ -1183,8 +1546,8 @@ fn create_samples(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{speed::tests::Game, *};
+pub(super) mod tests {
+    use super::{super::device::Rebuild, speed::tests::Game, *};
     use oh_render::preview::SceneLight;
     use oh_scriptcore::ui_frame::UiMouseV1;
     use oh_ui::lot_data::{
@@ -1253,21 +1616,61 @@ mod tests {
         // Nothing can drive an interactive session without its window.
         assert_eq!(AfterWindow::decide(Some(&closed), true, None), Fail);
         assert_eq!(AfterWindow::decide(None, false, None), Fail);
+        // The first window that does not open is a failure, a later one is not.
+        for (gone, after) in [(false, Done), (true, Continue)] {
+            let run = Ok(Err(anyhow::anyhow!("no surface for the window")));
+            let (closed, lost) = Session::end(run, Ok(50), gone);
+            assert_eq!(AfterWindow::decide(closed.as_ref(), lost, Some(100)), after);
+            assert_eq!(closed.unwrap().is_ok(), gone);
+        }
+        let (closed, lost) = Session::end(Ok(Ok(())), Err(anyhow::anyhow!("step failed")), true);
+        assert_eq!(AfterWindow::decide(closed.as_ref(), lost, Some(100)), Done);
+    }
+
+    #[test]
+    fn a_minimised_window_is_remembered_with_its_last_visible_place() {
+        let (link, _server) = step::pair();
+        let mut session = Session::new(Surface::new(7, no_display), link, None);
+        let rect = |x| {
+            Some(egui::Rect::from_min_size(
+                egui::pos2(x, 5.),
+                egui::vec2(9., 8.),
+            ))
+        };
+        let mut window = egui::ViewportInfo {
+            minimized: Some(false),
+            outer_rect: rect(40.),
+            inner_rect: rect(41.),
+            ..Default::default()
+        };
+        session.note_window(&window);
+        assert!(!session.minimized());
+        window.minimized = Some(true);
+        // Where Windows puts a minimised window.
+        window.outer_rect = rect(-32000.);
+        session.note_window(&window);
+        assert!(session.minimized());
+        assert_eq!(session.viewport().position, Some(egui::pos2(40., 5.)));
+        assert_eq!(session.viewport().active, Some(false));
+        window.minimized = Some(false);
+        window.outer_rect = rect(60.);
+        session.note_window(&window);
+        assert!(!session.minimized());
+        assert_eq!(session.viewport().position, Some(egui::pos2(60., 5.)));
+        assert!(!session.closing);
     }
 
     #[test]
     #[ignore = "requires a wgpu adapter, destroys only its own device"]
     fn a_lost_device_closes_the_window_before_egui_can_panic() -> Result<()> {
-        use crate::saved_scene::wgpu;
-        use std::panic::{catch_unwind, AssertUnwindSafe};
         let renderer = SavedSceneRenderer::open()?;
-        let loss = DeviceLoss::watch(&renderer.device);
+        let loss = renderer.loss.clone();
         extern "system" fn display(_: u32, _: u32, _: u32, _: u8) {}
         let surface = Surface::new(7, display);
         let window = LiveWindow::new(&renderer, &surface, hud::Source::empty_fixture(), None);
         let gpu = pollster::block_on(egui_wgpu::RenderState::create(
             &egui_wgpu::WgpuConfiguration {
-                wgpu_setup: window.setup.into(),
+                wgpu_setup: window.gpu.setup.clone().into(),
                 ..Default::default()
             },
             &renderer.instance,
@@ -1318,16 +1721,13 @@ mod tests {
 
         // The window's own pass paints nothing, uploads nothing and closes.
         let (link, _server) = step::pair();
-        let mut result = Ok(0);
+        let mut session = Session::new(window.surface, link, Some(100));
         let mut app = LiveApp::new(
             gpu.clone(),
-            window.surface,
             hud::Layer::new(window.source),
-            link,
-            Some(100),
-            &mut result,
+            loss.clone(),
+            &mut session,
         );
-        app.device = loss.clone();
         let output = ctx.run_ui(Default::default(), |ui| app.pass(ui));
         let closes = output
             .viewport_output
@@ -1335,7 +1735,202 @@ mod tests {
             .any(|viewport| viewport.commands.contains(&egui::ViewportCommand::Close));
         assert!(closes, "the window stays open on a lost device");
         assert_eq!(upload(output), (0, true));
-        assert!(!app.steps.link.in_flight());
+        assert!(!app.session.steps.link.in_flight());
+
+        // Its own request comes back to it. Only the player's ends the session.
+        let mut asked = egui::RawInput::default();
+        let root = asked.viewports.entry(egui::ViewportId::ROOT).or_default();
+        root.events.push(egui::ViewportEvent::Close);
+        let _ = ctx.run_ui(asked.clone(), |ui| app.pass(ui));
+        assert!(!app.session.closing, "no window would follow the lost one");
+        app.leaving = false;
+        let _ = ctx.run_ui(asked, |ui| app.pass(ui));
+        assert!(app.session.closing, "a closed window would come back");
+        Ok(())
+    }
+
+    extern "system" fn no_display(_: u32, _: u32, _: u32, _: u8) {}
+
+    impl Gpu {
+        pub(in crate::saved_scene) fn destroy(&self) {
+            self.setup.device.destroy();
+            let _ = self.setup.device.poll(wgpu::PollType::Poll);
+        }
+
+        pub(in crate::saved_scene) fn is_lost(&self) -> bool {
+            self.loss.is_lost()
+        }
+    }
+
+    /// The device the render worker draws with now.
+    pub(in crate::saved_scene) fn worker_gpu(worker: &Sender<SceneRequest>) -> Result<Gpu> {
+        let (reply, gpu) = mpsc::channel();
+        worker.send(SceneRequest::Gpu(reply))?;
+        gpu.recv()??.context("no device yet")
+    }
+
+    pub(in crate::saved_scene) fn lose_device(worker: &Sender<SceneRequest>) -> Result<()> {
+        let gpu = worker_gpu(worker)?;
+        gpu.destroy();
+        ensure!(gpu.loss.is_lost(), "the loss callback did not run");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a wgpu adapter, destroys only its own devices"]
+    fn a_lost_device_is_replaced_and_the_next_loss_waits() -> Result<()> {
+        use crate::saved_scene::{device::driver_state, sims::portrait::readback, Next};
+        let mut renderer = SavedSceneRenderer::open()?;
+        eprintln!("{:?}", renderer.adapter.get_info());
+        assert_eq!(renderer.restore(), Next::Now);
+        assert_eq!(renderer.devices, 0, "nothing was lost");
+        let surface = Surface::new(7, no_display);
+        renderer.window = Some(surface.clone());
+        renderer.frames = 41;
+        {
+            let mut viewport = surface.lock();
+            viewport.move_to(&renderer.device, &renderer.loss);
+            let target = RenderTarget::new(&renderer.device, [160, 90]);
+            viewport.image = Some((target, egui::TextureId::default()));
+        }
+        assert_eq!(driver_state(&renderer.device), "alive");
+        for devices in 1..=2 {
+            let old = renderer.loss.clone();
+            Gpu::of(&renderer).destroy();
+            if devices == 2 {
+                // Without a device a step still gets its frame and its time.
+                assert_eq!(renderer.restore(), Next::Later);
+                let frame = renderer.undrawn_frame(7, Some(7200.));
+                assert_eq!((frame.number, frame.lot_id), (42, 7));
+                assert_eq!(surface.lock().completed_seconds, Some(7200.));
+                std::thread::sleep(std::time::Duration::from_millis(1100));
+            }
+            assert_eq!(renderer.restore(), Next::Now);
+            assert!(!renderer.loss.same_device(&old));
+            assert_eq!(
+                (renderer.devices, renderer.frames),
+                (devices, 40 + u64::from(devices))
+            );
+            // The window of the old device is gone, its image is not drawn to.
+            let mut viewport = surface.lock();
+            viewport.move_to(&renderer.device, &renderer.loss);
+            let (target, _) = viewport.image.as_ref().unwrap();
+            assert_eq!(target.size, [160, 90]);
+            readback((&renderer.device, &renderer.queue), target)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a wgpu adapter, a desktop and a process of its own, opens a window outside the screen"]
+    fn a_session_goes_on_in_a_new_window_after_a_device_loss() -> Result<()> {
+        lose_the_window_twice(false)
+    }
+
+    #[test]
+    #[ignore = "requires a wgpu adapter, a desktop and a process of its own, opens a minimised window"]
+    fn a_minimised_session_loses_two_devices_and_stays_minimised() -> Result<()> {
+        lose_the_window_twice(true)
+    }
+
+    /// Steps 20 and 22 of 150 lose the device. A minimised session draws no
+    /// frame at all and has no target, so it fails unless a window follows.
+    fn lose_the_window_twice(minimized: bool) -> Result<()> {
+        use crate::saved_scene::SavedSceneWorker;
+        extern "system" fn ready(_: u64) -> i32 {
+            Status::Complete as i32
+        }
+        struct Losing {
+            surface: Surface,
+            worker: Sender<SceneRequest>,
+            speeds: Vec<i32>,
+            unseen: usize,
+        }
+        impl WindowDriver for Losing {
+            fn advance(&mut self, speed: i32) -> Result<i64> {
+                self.speeds.push(speed);
+                let ticks = self.speeds.len() as i64;
+                // Long enough for a few window frames in each step.
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                match worker_gpu(&self.worker) {
+                    Ok(gpu) => {
+                        self.surface.lock().move_to(&gpu.setup.device, &gpu.loss);
+                        // The second loss follows while the window is new.
+                        if [20, 22].contains(&ticks) {
+                            gpu.destroy();
+                        }
+                    }
+                    Err(_) => self.unseen += 1,
+                }
+                self.surface.lock().completed_seconds = Some(7200.);
+                Ok(ticks)
+            }
+            fn ended(&mut self) -> Result<bool> {
+                Ok(self.speeds.len() == 150)
+            }
+            fn current_speed(&mut self) -> Result<i32> {
+                anyhow::bail!("a measured session keeps no speed")
+            }
+            fn selected_actor(&mut self) -> Result<Option<u64>> {
+                Ok(None)
+            }
+        }
+        let lots = Default::default();
+        let game = std::path::Path::new("");
+        let worker = SavedSceneWorker::start_with_lots(game, None, ready, 7, lots)?;
+        let sender = worker.requests.as_ref().unwrap().sender.clone();
+        static DRAWN: AtomicBool = AtomicBool::new(false);
+        extern "system" fn drawn(_: u32, _: u32, refresh: u32, _: u8) {
+            // The end of the session reports a display without a refresh rate.
+            DRAWN.fetch_or(refresh != 0, Ordering::Relaxed);
+        }
+        DRAWN.store(false, Ordering::Relaxed);
+        let surface = Surface::new(7, drawn);
+        let outside = egui::Rect::from_min_size(egui::pos2(-9000., -9000.), egui::vec2(320., 180.));
+        let window = LiveWindow {
+            gpu: worker_gpu(&sender)?,
+            surface: surface.clone(),
+            source: hud::Source::empty_fixture(),
+            manual: None,
+            native_profile: None,
+            worker: Some(sender.clone()),
+            keep_speed: None,
+            placement: Some(egui::ViewportInfo {
+                outer_rect: Some(outside),
+                inner_rect: Some(outside),
+                minimized: Some(minimized),
+                ..Default::default()
+            }),
+        };
+        let mut driver = Losing {
+            surface: surface.clone(),
+            worker: sender,
+            speeds: Vec::new(),
+            unseen: 0,
+        };
+        if minimized {
+            // As after a first window frame, without which no step starts.
+            let mut viewport = surface.lock();
+            viewport.move_to(&window.gpu.setup.device, &window.gpu.loss);
+            let target = RenderTarget::new(&window.gpu.setup.device, [320, 180]);
+            viewport.image = Some((target, egui::TextureId::default()));
+        }
+        let target = (!minimized).then_some(150);
+        assert_eq!(window.run(target, &mut driver)?, 150);
+        assert_eq!(DRAWN.load(Ordering::Relaxed), !minimized);
+        assert_eq!(driver.speeds, [-1; 150], "a step was lost or repeated");
+        // The second device came after a second, and the steps did not wait.
+        assert!(
+            driver.unseen >= 10,
+            "{} steps without a device",
+            driver.unseen
+        );
+        // The last window drew into an image of the last device.
+        let gpu = worker_gpu(&driver.worker)?;
+        let viewport = surface.lock();
+        assert!(!gpu.loss.is_lost());
+        assert!(viewport.is_on(&gpu.loss));
+        assert!(viewport.image.is_some());
         Ok(())
     }
 
@@ -1780,7 +2375,7 @@ mod tests {
         let window = LiveWindow::new(&renderer, &surface, hud::Source::empty_fixture(), None);
         let gpu = pollster::block_on(egui_wgpu::RenderState::create(
             &egui_wgpu::WgpuConfiguration {
-                wgpu_setup: window.setup.into(),
+                wgpu_setup: window.gpu.setup.clone().into(),
                 ..Default::default()
             },
             &renderer.instance,
@@ -1795,14 +2390,12 @@ mod tests {
         let (result, served) = std::thread::scope(|scope| {
             let window = scope.spawn(move || {
                 let ctx = egui::Context::default();
-                let mut result = Ok(0);
+                let mut session = Session::new(window_surface, link, None);
                 let mut app = LiveApp::new(
                     gpu,
-                    window_surface,
                     hud::Layer::new(source),
-                    link,
-                    None,
-                    &mut result,
+                    DeviceLoss::default(),
+                    &mut session,
                 );
                 loop {
                     let mut output = ctx.run_ui(Default::default(), |ui| app.pass(ui));
@@ -1816,8 +2409,7 @@ mod tests {
                     }
                     std::thread::yield_now();
                 }
-                drop(app);
-                result
+                session.result
             });
             let served = server.serve(&mut game, &surface, None);
             (window.join().unwrap(), served)
@@ -1835,7 +2427,7 @@ mod tests {
         let window = LiveWindow::new(&renderer, &surface, hud::Source::empty_fixture(), None);
         let gpu = pollster::block_on(egui_wgpu::RenderState::create(
             &egui_wgpu::WgpuConfiguration {
-                wgpu_setup: window.setup.into(),
+                wgpu_setup: window.gpu.setup.into(),
                 ..Default::default()
             },
             &renderer.instance,
@@ -1846,28 +2438,22 @@ mod tests {
         let path = directory.path().join("frames.csv");
         let samples = create_samples(&path, &[])?;
         let (link, server) = step::pair();
+        let loss = renderer.loss.clone();
         let (source, window_surface, timed) =
             (window.source, window.surface.clone(), window.surface);
         let mut count = 0;
         let mut game = ProfileDriver(|_| {
             std::thread::sleep(std::time::Duration::from_millis(5));
             count += 1;
-            timed.lock()?.completed_seconds = Some(count as f32);
+            timed.lock().completed_seconds = Some(count as f32);
             Ok(count)
         });
         std::thread::scope(|scope| {
             let window = scope.spawn(move || -> Result<()> {
                 let ctx = egui::Context::default();
-                let mut result = Ok(0);
-                let mut app = LiveApp::new(
-                    gpu,
-                    window_surface,
-                    hud::Layer::new(source),
-                    link,
-                    None,
-                    &mut result,
-                );
-                app.samples = Some(samples);
+                let mut session = Session::new(window_surface, link, None);
+                session.samples = Some(samples);
+                let mut app = LiveApp::new(gpu, hud::Layer::new(source), loss, &mut session);
                 // What eframe calls for a window that is seen, and for one that is not.
                 let drawn = |app: &mut LiveApp| {
                     let mut output = ctx.run_ui(Default::default(), |ui| {
@@ -1884,13 +2470,13 @@ mod tests {
                 // Minimised before its first frame: no target, so no step.
                 undrawn(&mut app);
                 undrawn(&mut app);
-                assert!(!app.steps.link.in_flight());
+                assert!(!app.session.steps.link.in_flight());
                 drawn(&mut app);
-                assert!(app.steps.link.in_flight());
+                assert!(app.session.steps.link.in_flight());
                 for _ in 0..6 {
                     undrawn(&mut app);
                 }
-                let unseen = *app.result.as_ref().unwrap();
+                let unseen = *app.session.result.as_ref().unwrap();
                 // Far more than one step for each of the six calls.
                 assert!(unseen > 15, "only {unseen} steps in 600 ms");
                 // Seen again: the first two frames take what is left of the
@@ -1899,14 +2485,14 @@ mod tests {
                     drawn(&mut app);
                     std::thread::sleep(std::time::Duration::from_millis(100));
                 }
-                let before = *app.result.as_ref().unwrap();
+                let before = *app.session.result.as_ref().unwrap();
                 for _ in 0..3 {
                     drawn(&mut app);
                     std::thread::sleep(std::time::Duration::from_millis(100));
                 }
-                assert_eq!(*app.result.as_ref().unwrap(), before + 3);
+                assert_eq!(*app.session.result.as_ref().unwrap(), before + 3);
                 assert!(!app.undrawn);
-                app.samples.take();
+                app.session.samples.take();
                 let rows = std::fs::read_to_string(&path)?;
                 let ticks = |row: &&str| -> i64 { row.split(',').nth(6).unwrap().parse().unwrap() };
                 let rows: Vec<&str> = rows.lines().filter(|row| ticks(row) > 0).collect();
@@ -1937,7 +2523,7 @@ mod tests {
             ensure!(ticks != self.fails, "the step failed");
             self.game.lock().unwrap().leaves = ticks == self.leaves;
             let seconds = (ticks != self.leaves).then_some(ticks as f32);
-            self.surface.lock()?.completed_seconds = seconds;
+            self.surface.lock().completed_seconds = seconds;
             Ok(ticks)
         }
 
@@ -2016,7 +2602,7 @@ mod tests {
         let window = LiveWindow::new(&renderer, &surface, source, None);
         let gpu = pollster::block_on(egui_wgpu::RenderState::create(
             &egui_wgpu::WgpuConfiguration {
-                wgpu_setup: window.setup.into(),
+                wgpu_setup: window.gpu.setup.into(),
                 ..Default::default()
             },
             &renderer.instance,
@@ -2025,6 +2611,7 @@ mod tests {
         ))?;
         let (link, server) = step::pair();
         let (source, window_surface) = (window.source, window.surface);
+        let loss = renderer.loss.clone();
         let game = Arc::new(Mutex::new(Game::new()));
         let mut driver = Unseen {
             game: game.clone(),
@@ -2034,16 +2621,16 @@ mod tests {
         };
         Ok(std::thread::scope(|scope| {
             let window = scope.spawn(move || {
-                let mut result = Ok(0);
+                let mut session = Session::new(window_surface, link, target);
                 let hud = hud::Layer::new(source);
-                let mut app = LiveApp::new(gpu, window_surface, hud, link, target, &mut result);
+                let mut app = LiveApp::new(gpu, hud, loss, &mut session);
                 test(&mut UnseenRig {
                     app: &mut app,
                     ctx: egui::Context::default(),
                     game,
                 });
                 drop(app);
-                result
+                session.result
             });
             let served = server.serve(&mut driver, &surface, None);
             (window.join().unwrap(), served)
@@ -2072,11 +2659,51 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a wgpu adapter, destroys only its own device"]
+    fn an_unseen_window_leaves_a_lost_device_and_the_game_goes_on() -> Result<()> {
+        extern "system" fn control() -> oh_scriptcore::ui_frame::UiControlV1 {
+            panic!("each call counts as a window frame")
+        }
+        extern "system" fn quits() -> u32 {
+            1
+        }
+        unsafe extern "C" fn cursor(_: *mut [i32; 2]) -> i32 {
+            0
+        }
+        let source = hud::Source::empty_fixture();
+        let (window, served) = unseen_session(source.clone(), None, [0, 0], |rig| {
+            rig.drawn();
+            rig.hide(3);
+            rig.app.gpu.device.destroy();
+            let _ = rig.app.gpu.device.poll(wgpu::PollType::Poll);
+            assert!(rig.app.device.is_lost());
+            assert!(rig.closes_unseen(), "a hidden window keeps a lost device");
+            assert!(!rig.app.session.closing, "no window would follow");
+            // While no window is open.
+            let steps = |rig: &UnseenRig| rig.game.lock().unwrap().commands.len();
+            let until = steps(rig) + 5;
+            while steps(rig) < until {
+                assert!(!rig.app.session.step_unseen(&source));
+                std::thread::sleep(STEP_POLL);
+            }
+            assert!(rig.app.session.returning);
+            let quitting = hud::Source::request_fixture(control, quits, cursor);
+            let before = *rig.app.session.result.as_ref().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            assert!(rig.app.session.step_unseen(&quitting));
+            let after = *rig.app.session.result.as_ref().unwrap();
+            assert!(after > before, "the last steps are lost: {before}");
+        })?;
+        assert!(window? >= 8);
+        served.map(drop)
+    }
+
+    #[test]
     #[ignore = "requires a wgpu adapter, draws no scene"]
     fn an_unseen_window_keeps_the_requested_speed() -> Result<()> {
         let source = hud::Source::empty_fixture();
         let (window, _) = unseen_session(source, None, [0, 0], |rig| {
-            rig.app.steps.link.speeds().kept = speed::KeptSpeed::new(Some(3));
+            rig.app.session.steps.link.speeds().kept = speed::KeptSpeed::new(Some(3));
             rig.drawn();
             rig.hide(4);
             assert_eq!(rig.game.lock().unwrap().speed, 3);
@@ -2146,7 +2773,13 @@ mod tests {
                 quit: 1,
                 ..Default::default()
             });
-            assert!(rig.closes_unseen(), "the game's exit waits for the window");
+            // Steps finish before the call that closes the window.
+            let before = *rig.app.session.result.as_ref().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let closing = rig.undrawn();
+            assert!(closing.contains(&egui::ViewportCommand::Close));
+            let after = *rig.app.session.result.as_ref().unwrap();
+            assert!(after > before, "the last steps are lost: {before}");
         })?;
         window.map(drop)
     }
@@ -2430,7 +3063,7 @@ mod tests {
         let window = LiveWindow::new(&renderer, &surface, hud::Source::empty_fixture(), None);
         let gpu = pollster::block_on(egui_wgpu::RenderState::create(
             &egui_wgpu::WgpuConfiguration {
-                wgpu_setup: window.setup.into(),
+                wgpu_setup: window.gpu.setup.clone().into(),
                 ..Default::default()
             },
             &renderer.instance,
@@ -2446,7 +3079,7 @@ mod tests {
             if count == 1 {
                 // A slow step: the window must keep producing frames meanwhile.
                 std::thread::sleep(std::time::Duration::from_millis(300));
-                let mut viewport = surface.lock()?;
+                let mut viewport = surface.lock();
                 let (target, camera, view, _) = viewport.prepare(&lot, None, None, None, true)?;
                 assert_eq!(view, BuildingView::Exterior);
                 assert_eq!(target.size, [320, 180]);
@@ -2481,14 +3114,12 @@ mod tests {
         let (frames, completed, error, minute) = std::thread::scope(|scope| {
             let window = scope.spawn(move || {
                 let ctx = egui::Context::default();
-                let mut result = Ok(0);
+                let mut session = Session::new(window_surface, link, Some(112_500));
                 let mut app = LiveApp::new(
                     gpu,
-                    window_surface,
                     hud::Layer::new(source),
-                    link,
-                    Some(112_500),
-                    &mut result,
+                    DeviceLoss::default(),
+                    &mut session,
                 );
                 let mut frames = 0;
                 let mut completed = Vec::new();
@@ -2509,14 +3140,14 @@ mod tests {
                         Ok(close) => assert!(!close),
                         Err(error) => break error,
                     }
-                    if let Some(ticks) = app.result.as_ref().ok().copied() {
+                    if let Some(ticks) = app.session.result.as_ref().ok().copied() {
                         if completed.last() != Some(&ticks) {
                             completed.push(ticks);
                         }
                     }
                     std::thread::sleep(std::time::Duration::from_millis(2));
                 };
-                (frames, completed, error, app.last_minute)
+                (frames, completed, error, app.session.last_minute)
             });
             server.serve(&mut render, &surface, None).unwrap();
             window.join().unwrap()
@@ -2548,7 +3179,7 @@ mod tests {
         renderer
             .lots
             .insert(7, (Default::default(), lot, sims::Scene::default()));
-        surface.lock()?.image = Some((
+        surface.lock().image = Some((
             RenderTarget::new(&renderer.device, [160, 90]),
             egui::TextureId::default(),
         ));
@@ -2563,15 +3194,15 @@ mod tests {
             settings: Default::default(),
         });
         let pixels = |renderer: &SavedSceneRenderer| -> Result<Vec<u8>> {
-            let viewport = surface.lock()?;
+            let viewport = surface.lock();
             let (target, _) = viewport.image.as_ref().unwrap();
             readback((&renderer.device, &renderer.queue), target)
         };
         assert!(renderer.redraw()?);
-        assert_eq!(surface.lock()?.game_view, Some((302, 1, 0)));
+        assert_eq!(surface.lock().game_view, Some((302, 1, 0)));
         let first = pixels(&renderer)?;
         {
-            let mut viewport = surface.lock()?;
+            let mut viewport = surface.lock();
             let camera = viewport.camera.as_mut().unwrap();
             camera.walk(1., 0., 2., 1.5);
             camera.look(60., 0.);
@@ -2580,7 +3211,7 @@ mod tests {
             assert_ne!(viewport.view_revision, viewport.drawn_revision);
         }
         assert!(renderer.redraw()?);
-        let viewport = surface.lock()?;
+        let viewport = surface.lock();
         assert_eq!(viewport.view_revision, viewport.drawn_revision);
         drop(viewport);
         assert_ne!(pixels(&renderer)?, first, "the moved camera was not drawn");

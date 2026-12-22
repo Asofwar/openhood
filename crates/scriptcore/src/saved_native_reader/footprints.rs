@@ -253,25 +253,23 @@ fn catalog_shape(object: &oh_world::native_objects::NativeObjectState) -> (i8, u
     })
 }
 
-/// What the shape of a created object at `pose` is built from. `None` when
-/// none of its areas takes part in routing, and an error when the original's
-/// shape is not established.
-pub(super) fn first_shape(
+/// What the shapes of a created object at `pose` are built from, one for each
+/// floor with an area that takes part in routing. An error when the
+/// original's shape is not established.
+pub(super) fn first_shapes(
     reader: &super::Reader,
     guid: u64,
     pose: NativeWorldPose,
     lot: u64,
     level: i32,
-) -> Result<Option<crate::saved_world_routing::FirstShape>, &'static str> {
+) -> Result<Vec<crate::saved_world_routing::FirstShape>, &'static str> {
     let Some(ObjectFootprint::Loaded(state)) = reader.footprints.get(&guid) else {
         return Err("no_footprint");
     };
-    let level_offset = match state.shape_levels() {
-        (levels, false) if levels.is_empty() => return Ok(None),
-        (levels, false) if levels.len() == 1 => levels[0],
-        (_, false) => return Err("several_shapes"),
-        (_, true) => return Err("slot_areas"),
-    };
+    let levels = state.shape_levels();
+    if levels.is_empty() {
+        return Ok(Vec::new());
+    }
     let object = reader
         .world
         .handle_for_guid(guid)
@@ -312,21 +310,22 @@ pub(super) fn first_shape(
         let top = top + raised;
         options |= u8::from(top <= 1.54) << 1 | u8::from(top <= 1.9) << 2;
     }
-    let on = level.wrapping_add(i32::from(level_offset));
-    if on as u8 == 0 && object.location.is_some_and(|l| l.flags & 0x2000 != 0) {
-        options |= 8;
-    }
     let copies = frames(reader, guid);
-    let outlines = state.shape_outlines(false, level_offset).map(|areas| {
-        let copied = areas.into_iter().flat_map(|a| with_frames(copies, a));
-        copied.map(|points| to_world(pose, &points)).collect()
-    });
-    Ok(Some(crate::saved_world_routing::FirstShape {
-        outlines,
-        level_offset,
-        selector,
-        options,
-    }))
+    let shape = |level_offset| {
+        let on = level.wrapping_add(i32::from(level_offset));
+        let marked = on as u8 == 0 && object.location.is_some_and(|l| l.flags & 0x2000 != 0);
+        let outlines = state.shape_outlines(false, level_offset).map(|areas| {
+            let copied = areas.into_iter().flat_map(|a| with_frames(copies, a));
+            copied.map(|points| to_world(pose, &points)).collect()
+        });
+        crate::saved_world_routing::FirstShape {
+            outlines,
+            level_offset,
+            selector,
+            options: options | u8::from(marked) << 3,
+        }
+    };
+    Ok(levels.into_iter().map(shape).collect())
 }
 
 fn to_world(pose: NativeWorldPose, points: &[[f32; 2]]) -> Vec<[f32; 2]> {
@@ -335,6 +334,23 @@ fn to_world(pose: NativeWorldPose, points: &[[f32; 2]]) -> Vec<[f32; 2]> {
         [x, z]
     };
     points.iter().map(project).collect()
+}
+
+/// Reads the areas of a saved object whose flags nothing has asked for yet.
+#[cfg(native_stubs)]
+pub(super) fn load_saved(reader: &mut super::Reader, guid: u64) {
+    let Some(ObjectFootprint::Saved(saved)) = reader.footprints.get(&guid) else {
+        return;
+    };
+    let Ok(resources) = footprints::read_resources(saved.resources) else {
+        return;
+    };
+    let resources = resources.each_ref().map(Option::as_ref);
+    if let Some(state) = FootprintState::new(saved.clone(), resources) {
+        reader
+            .footprints
+            .insert(guid, ObjectFootprint::Loaded(state));
+    }
 }
 
 /// Reads the areas of a created object that no query needed so far.
@@ -495,9 +511,6 @@ fn with_lanes<R>(
         return Err("unreadable");
     };
     let words = &saved.states[0];
-    if words.iter().any(|word| word & 5 == 5) {
-        return Err("saved_open_lane");
-    }
     if words.iter().all(|word| word & 1 == 0) {
         let lot = reader.locations.get(&guid).map(|placed| placed.lot);
         let routing = reader.routing.as_ref();
@@ -506,14 +519,17 @@ fn with_lanes<R>(
             .and_then(|(lot, r)| r.modular_stair(lot, guid));
         return stair.map_or(Err("unknown_areas"), |_| apply(None));
     }
-    // Build/Buy authors the areas anew after an edit, all of them disabled.
+    // Build/Buy authors the areas anew after an edit, and so does the load of
+    // a lot, all of them disabled whatever the saved words say.
     if !reader
         .lanes
         .get(&guid)
         .is_some_and(FootprintState::has_placement_area)
     {
         let mut saved = saved.clone();
-        let areas = super::rooms::lane_areas(reader, guid).map_err(|_| "no_slots")?;
+        let areas = super::rooms::lane_areas(reader, guid)
+            .map_err(|_| "no_slots")?
+            .ok_or("unknown_areas")?;
         saved.registered = true;
         saved.states = [areas.iter().map(|area| area.flags).collect(), Vec::new()];
         let areas = oh_formats::footprint::Footprint {
@@ -654,6 +670,19 @@ pub(super) struct ShapeContext<'a> {
     pub(super) copies: &'a [PlantFrame],
 }
 
+/// The changed flags ask for more than new first groups of the saved shapes
+/// for the floors `levels`: other areas of the second group or of slots, or a
+/// shape for a floor that has none. The game sets such flags while a Sim uses
+/// a lane or dives from a board, so that others keep clear.
+pub(super) fn needs_new_shapes(state: &FootprintState, levels: &[i8]) -> bool {
+    let others = |saved, level| {
+        let [_, second, slots] = state.shape_outlines(saved, level);
+        [second, slots]
+    };
+    let changed = |&level: &i8| others(false, level) != others(true, level);
+    state.opens_floor_beyond(levels) || levels.iter().any(changed)
+}
+
 /// Rebuilds the owner's saved routing outline after a footprint change.
 ///
 /// Areas are object-local XZ polygons; an upright pose maps them to world XZ.
@@ -682,7 +711,9 @@ pub(super) fn mark_shapes(guid: u64, state: &FootprintState, context: ShapeConte
         return;
     }
     // The outline is rebuilt on its saved lot and level, and carried from there.
-    let uncarried = routing.is_uncarried(guid) || routing.settled().contains_key(&guid);
+    let settled = routing.settled().get(&guid);
+    let settled = settled.is_some_and(|at| !routing.saved_at(guid, at.lot, at.level));
+    let uncarried = routing.is_uncarried(guid) || settled;
     let upright = super::motion::upright;
     let levels = routing.shape_levels(guid);
     let world = |pose: &NativeWorldPose, outlines: Vec<&[[f32; 2]]>| -> Vec<Vec<[f32; 2]>> {
@@ -713,13 +744,9 @@ pub(super) fn mark_shapes(guid: u64, state: &FootprintState, context: ShapeConte
         }
         return;
     }
-    // Only the first group of a saved shape can be rebuilt.
-    let second = |saved, level| state.shape_outlines(saved, level)[1].clone();
-    if state.opens_floor_beyond(&levels)
-        || levels
-            .iter()
-            .any(|&level| second(false, level) != second(true, level))
-    {
+    let left_behind = saved_pose != context.pose && routing.outgrows_carry(guid);
+    if left_behind || needs_new_shapes(state, &levels) {
+        // The next carry builds them.
         routing.mark_shapes_stale(guid);
         return;
     }
@@ -728,7 +755,7 @@ pub(super) fn mark_shapes(guid: u64, state: &FootprintState, context: ShapeConte
             let floors: Vec<_> = levels
                 .into_iter()
                 .map(|level| {
-                    let [first, _] = state.shape_outlines(false, level);
+                    let [first, ..] = state.shape_outlines(false, level);
                     FloorAreas {
                         level,
                         areas: world(&saved, state.floor_outlines(level)),

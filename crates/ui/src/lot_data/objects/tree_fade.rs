@@ -10,6 +10,8 @@ use oh_formats::speedtree::PlantType;
 const HIDDEN: f32 = 0.005;
 /// Opacity from here on counts as full.
 const OPAQUE: f32 = 0.999;
+/// A tree on its way to this opacity or below lets clicks through.
+const UNCLICKABLE: f32 = 0.3;
 
 /// The `[TreeFading]` settings of `CameraFade.ini`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -21,6 +23,8 @@ pub(in crate::lot_data) struct TreeFading {
     threshold: f32,
     /// Seconds between opaque and transparent.
     time: f32,
+    /// Distances from which large and small trees are flat pictures.
+    pictures: [f32; 2],
 }
 
 impl Default for TreeFading {
@@ -31,6 +35,7 @@ impl Default for TreeFading {
             small: [0.35, 0.1],
             threshold: 0.8,
             time: 0.75,
+            pictures: tree_pictures(None),
         }
     }
 }
@@ -40,6 +45,19 @@ impl Default for TreeFading {
 pub(super) struct Step {
     pub opacity: f32,
     pub moving: bool,
+    /// A tree that is about to disappear lets clicks through at once.
+    pub clickable: bool,
+}
+
+/// Where the original shows only the flat picture of large and small trees, by
+/// the `TreeQuality` option. Without the option the high quality applies.
+fn tree_pictures(quality: Option<u8>) -> [f32; 2] {
+    match quality {
+        Some(1) => [80., 60.],
+        Some(2) => [200., 175.],
+        Some(4) => [400., 350.],
+        _ => [300., 250.],
+    }
 }
 
 impl TreeFading {
@@ -49,6 +67,13 @@ impl TreeFading {
             Ok(bytes) => Ok(Self::parse(&String::from_utf8_lossy(&bytes))),
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(Self::default()),
             Err(error) => Err(error).with_context(|| format!("read {}", path.display())),
+        }
+    }
+
+    pub(in crate::lot_data) fn with_quality(self, tree_quality: Option<u8>) -> Self {
+        Self {
+            pictures: tree_pictures(tree_quality),
+            ..self
         }
     }
 
@@ -85,33 +110,30 @@ impl TreeFading {
         result
     }
 
-    /// Opacity by position alone. Height does not count, and shrubs and ground
-    /// cover never fade.
+    /// Opacity by position alone for a tree of the given width along the world X
+    /// axis. Height does not count. Shrubs, ground cover and trees so far away
+    /// that they are flat pictures do not fade.
     pub(super) fn by_distance(
         &self,
         plant: PlantType,
         eye: Vec3,
         position: Vec3,
-        [min, max]: [[f32; 3]; 2],
+        width: f32,
     ) -> Option<f32> {
-        let [cushion, rate] = match plant {
-            PlantType::Large => self.large,
-            PlantType::Small => self.small,
+        let ([cushion, rate], picture) = match plant {
+            PlantType::Large => (self.large, self.pictures[0]),
+            PlantType::Small => (self.small, self.pictures[1]),
             PlantType::Shrub | PlantType::Cover => return None,
         };
+        if eye.distance(position) >= picture {
+            return None;
+        }
         let distance = eye.with_y(0.).distance(position.with_y(0.));
-        Some(((distance - (max[0] - min[0]) * cushion) * rate).clamp(0., 1.))
+        Some(((distance - width * cushion) * rate).clamp(0., 1.))
     }
 
     /// Moves the drawn opacity towards the one for the current distance.
     pub(super) fn step(&self, opacity: f32, by_distance: f32, elapsed: Duration) -> Step {
-        let rest = |opacity| Step {
-            opacity,
-            moving: false,
-        };
-        if by_distance < HIDDEN {
-            return rest(0.);
-        }
         let target = if by_distance >= OPAQUE {
             1.
         } else if by_distance < self.threshold {
@@ -121,12 +143,15 @@ impl TreeFading {
         };
         let opacity = opacity.min(by_distance);
         let change = elapsed.as_secs_f32() / self.time;
-        if (target - opacity).abs() <= change.max(1. - OPAQUE) {
-            return rest(target);
-        }
+        let arrives = by_distance < HIDDEN || (target - opacity).abs() <= change.max(1. - OPAQUE);
         Step {
-            opacity: opacity + change.copysign(target - opacity),
-            moving: true,
+            opacity: if arrives {
+                target
+            } else {
+                opacity + change.copysign(target - opacity)
+            },
+            moving: !arrives,
+            clickable: target > UNCLICKABLE,
         }
     }
 }
@@ -140,8 +165,8 @@ mod tests {
         small: [0.5, 0.1],
         threshold: 0.8,
         time: 0.5,
+        pictures: [300., 250.],
     };
-    const BOX: [[f32; 3]; 2] = [[-5., 0., -1.], [5., 12., 1.]];
 
     #[test]
     fn reads_only_the_tree_section_and_ignores_comments() {
@@ -154,8 +179,8 @@ mod tests {
     }
 
     #[test]
-    fn distance_is_horizontal_and_uses_the_box_width() {
-        let at = |plant, eye| INSTALLED.by_distance(plant, eye, Vec3::ZERO, BOX);
+    fn distance_is_horizontal_and_uses_the_width() {
+        let at = |plant, eye| INSTALLED.by_distance(plant, eye, Vec3::ZERO, 10.);
         // The large cushion is 6 m and the small one 5 m.
         assert_eq!(at(PlantType::Large, Vec3::new(0., 90., 6.)), Some(0.));
         assert_eq!(at(PlantType::Large, Vec3::new(11., 0., 0.)), Some(0.5));
@@ -163,6 +188,33 @@ mod tests {
         assert_eq!(at(PlantType::Large, Vec3::new(0., 0., 16.)), Some(1.));
         assert_eq!(at(PlantType::Shrub, Vec3::ZERO), None);
         assert_eq!(at(PlantType::Cover, Vec3::ZERO), None);
+    }
+
+    #[test]
+    fn a_tree_that_is_a_flat_picture_does_not_fade_below_the_camera() {
+        for (quality, large, small) in [
+            (Some(1), 80., 60.),
+            (Some(2), 200., 175.),
+            (None, 300., 250.),
+            (Some(4), 400., 350.),
+        ] {
+            let fading = INSTALLED.with_quality(quality);
+            for (plant, picture) in [(PlantType::Large, large), (PlantType::Small, small)] {
+                let above =
+                    |height| fading.by_distance(plant, Vec3::new(0., height, 0.), Vec3::ZERO, 10.);
+                assert_eq!(above(picture - 1.), Some(0.));
+                assert_eq!(above(picture), None);
+            }
+        }
+    }
+
+    #[test]
+    fn a_disappearing_tree_lets_clicks_through_at_once() {
+        let step = |opacity, by_distance| INSTALLED.step(opacity, by_distance, Duration::ZERO);
+        assert!(!step(1., 0.7).clickable);
+        assert!(!step(1., 0.).clickable);
+        assert!(step(1., 0.9).clickable);
+        assert!(step(0., 1.).clickable);
     }
 
     #[test]

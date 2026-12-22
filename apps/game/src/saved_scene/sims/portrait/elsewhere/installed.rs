@@ -2,6 +2,7 @@
 use std::{collections::HashSet, path::PathBuf, time::Duration};
 
 use oh_assets::{character_assembly, game_character, AssetServer};
+use oh_scriptcore::sim_frame::SimModelV2;
 use oh_vfs::GameInstall;
 
 use super::*;
@@ -12,7 +13,7 @@ const SECOND: (u32, u64) = (6, (1 << 60) + 10);
 
 #[test]
 #[ignore = "requires OPENHOOD_GAME_DIR and an offscreen GPU"]
-fn a_portrait_needs_no_lot_and_one_model_is_loaded_in_a_frame() -> Result<()> {
+fn a_portrait_is_taken_without_a_lot_and_on_a_lot_that_is_not_shown() -> Result<()> {
     let root = std::env::var_os("OPENHOOD_GAME_DIR").context("set OPENHOOD_GAME_DIR")?;
     let cache = tempfile::tempdir()?;
     let install = GameInstall::discover(&PathBuf::from(root))?;
@@ -42,6 +43,7 @@ fn a_portrait_needs_no_lot_and_one_model_is_loaded_in_a_frame() -> Result<()> {
         .device
         .push_error_scope(wgpu::ErrorFilter::Validation);
     let mut portraits = Elsewhere::default();
+    let mut on_lot = None;
     let bytes = read(vfs, outfit)?;
     abi::with_model(
         &character,
@@ -50,6 +52,15 @@ fn a_portrait_needs_no_lot_and_one_model_is_loaded_in_a_frame() -> Result<()> {
         character.rig_key(),
         vfs,
         |model| -> Result<()> {
+            let without_rig = SimModelV2 {
+                rig: Default::default(),
+                outfit: model.outfit,
+                outfit_bytes: [].as_slice().into(),
+                meshes: [].as_slice().into(),
+                deltas: [].as_slice().into(),
+            };
+            let broken = Cell::new(false);
+            let lost = Cell::new(false);
             // One frame in which the HUD asks for `sims` and lots hold `open`.
             let frame = |portraits: &mut Elsewhere, sims: &[(u32, u64)], open: &HashSet<u32>| {
                 let mut sent = Vec::new();
@@ -60,12 +71,18 @@ fn a_portrait_needs_no_lot_and_one_model_is_loaded_in_a_frame() -> Result<()> {
                             if needed {
                                 sent.push(handle);
                             }
+                            let origin = [if lost.get() { f32::NAN } else { 0. }; 3];
+                            let model = if broken.get() && handle == FIRST.0 {
+                                &without_rig
+                            } else {
+                                model
+                            };
                             let actor = SimActorV2 {
                                 guid,
                                 level: 0,
                                 handle,
                                 status: abi::READY,
-                                world: [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.], [0.; 3]],
+                                world: [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.], origin],
                                 samples: [].as_slice().into(),
                                 model: if needed { model } else { std::ptr::null() },
                             };
@@ -83,6 +100,21 @@ fn a_portrait_needs_no_lot_and_one_model_is_loaded_in_a_frame() -> Result<()> {
                 Ok::<_, anyhow::Error>((sent, models))
             };
             let none = HashSet::new();
+            // An error of the frame says nothing about the model.
+            lost.set(true);
+            assert!(frame(&mut portraits, &[FIRST], &none).is_err());
+            lost.set(false);
+            assert!(portraits.failed.is_empty());
+            // A model that cannot be loaded does not hold up the next one.
+            broken.set(true);
+            assert!(frame(&mut portraits, &[FIRST, SECOND], &none).is_err());
+            let (sent, models) = frame(&mut portraits, &[FIRST, SECOND], &none)?;
+            assert_eq!((sent, models.len()), (vec![SECOND.0], 1));
+            let (sent, _) = frame(&mut portraits, &[FIRST, SECOND], &none)?;
+            assert!(sent.is_empty());
+            broken.set(false);
+            frame(&mut portraits, &[], &none)?;
+
             let (sent, models) = frame(&mut portraits, &[FIRST, SECOND], &none)?;
             assert_eq!((sent, models.len()), (vec![FIRST.0], 1));
             let (sent, models) = frame(&mut portraits, &[FIRST, SECOND], &none)?;
@@ -118,8 +150,56 @@ fn a_portrait_needs_no_lot_and_one_model_is_loaded_in_a_frame() -> Result<()> {
             assert_eq!(models.len(), 1);
             let (_, models) = frame(&mut portraits, &[], &none)?;
             assert!(models.is_empty() && portraits.actors.is_empty());
+
+            frame(&mut portraits, &[SECOND], &HashSet::from([SECOND.0]))?;
+            // SAFETY: the model lives for this call.
+            let model = unsafe { model::Model::copy(model, vfs) }?;
+            let pipelines = Pipelines::get(&mut portraits.pipelines, gpu.0)?;
+            let built = pipelines.upload(SECOND.1, model, vfs, gpu, &render.preview)?;
+            on_lot = Some((built, request, pixels));
             Ok(())
         },
     )??;
+
+    // The camera looks at an empty lot, the Sim is on another open one.
+    let ((actor, mesh), request, pixels) = on_lot.context("no model for the lot")?;
+    let file = cache.path().join("lot.json");
+    std::fs::write(
+        &file,
+        serde_json::to_vec(&oh_ui::lot_data::demo::courtyard())?,
+    )?;
+    let packages: Vec<_> = install
+        .sources()
+        .iter()
+        .map(|source| source.path().to_owned())
+        .collect();
+    let open = || {
+        oh_ui::lot_data::viewer::open_lot(
+            file.to_str().context("a path that is not Unicode")?,
+            &packages,
+            0,
+            ASSET_BUDGET,
+            gpu,
+            &render.preview,
+        )
+    };
+    let (mut there, shown) = (open()?, open()?);
+    there.set_actor_mesh(SECOND.0, mesh);
+    let mut sims = Scene {
+        pipelines: portraits.pipelines.take(),
+        ..Default::default()
+    };
+    sims.actors.insert(SECOND.0, actor);
+    let mut render = render;
+    render.portraits = portraits;
+    render.lots = BTreeMap::from([
+        (5, (Default::default(), there, sims)),
+        (6, (Default::default(), shown, Scene::default())),
+    ]);
+    let mut models = Vec::new();
+    let scenes = render.lots.values().map(|(.., sims)| sims);
+    render.portraits.publish(scenes, &mut models);
+    assert_eq!(models, [request.model()]);
+    assert_eq!(render.portrait(request, 6)?, pixels);
     finish_gpu_work(&render.device, validation)
 }

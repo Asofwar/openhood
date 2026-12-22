@@ -60,6 +60,11 @@ impl SceneInstances<'_> {
         self.buffer.supports_billboards() && batch.opacity > 0. && batch.opacity < 1.
     }
 
+    /// Whether a pass draws a batch solid. Shadow maps keep even a hidden one.
+    fn solid(opacity: f32, blends: bool, depth_only: bool) -> bool {
+        depth_only || (opacity > 0. && !blends)
+    }
+
     /// Counts regular indexed object draws in the main color pass.
     pub fn draw_calls(&self) -> usize {
         self.batches
@@ -1063,7 +1068,7 @@ fn draw_batches_with_casters(
             None
         };
         for batch in objects.batches {
-            if !depth_only && (batch.opacity <= 0. || objects.blends(batch)) {
+            if !SceneInstances::solid(batch.opacity, objects.blends(batch), depth_only) {
                 continue;
             }
             let instances = if objects.individual_draws {
@@ -1087,6 +1092,24 @@ fn draw_batches_with_casters(
                 continue;
             }
             draw(pass, batch.mesh, None, instances, regular);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SceneInstances;
+
+    #[test]
+    fn a_hidden_batch_keeps_only_its_shadow() {
+        for (opacity, blends, color) in [
+            (0., false, false),
+            (0.5, true, false),
+            (0.5, false, true),
+            (1., false, true),
+        ] {
+            assert_eq!(SceneInstances::solid(opacity, blends, false), color);
+            assert!(SceneInstances::solid(opacity, blends, true));
         }
     }
 }
