@@ -15,12 +15,13 @@ namespace OpenHood.Compat
     {
         internal const string Variable = "OPENHOOD_LIVE_SIMS";
         private const int MaxSims = 500;
+        private const int MaxFailures = 5;
         private const BindingFlags Any = BindingFlags.Instance | BindingFlags.Static
             | BindingFlags.Public | BindingFlags.NonPublic;
         private static readonly string[] motiveNames =
             { "Hunger", "Energy", "Bladder", "Hygiene", "Social", "Fun" };
 
-        internal delegate int Progress(ulong guid, float[] values);
+        internal delegate int Progress(ulong guid, float[] values, out ulong carrier);
 
         private readonly long hourTicks;
         private readonly Progress progress;
@@ -28,10 +29,14 @@ namespace OpenHood.Compat
         private readonly FieldInfo actors, activeLot, lotId, proxy, objectId, guid;
         private readonly FieldInfo description, firstName, lastName, lotCurrent, posture, asleep;
         private readonly FieldInfo queue, interactions, headActive, running, startedAt, ticks, pair, target;
-        private readonly FieldInfo components, routeActions, autonomy, motives, motiveTable, motiveValue;
+        private readonly FieldInfo components, routeActions, autonomy, detailed, updated;
+        private readonly FieldInfo motives, motiveTable, motiveValue;
         private readonly Type routing;
         private readonly int[] motiveKeys;
+        private readonly System.Collections.Generic.Dictionary<Type, string> kindNames =
+            new System.Collections.Generic.Dictionary<Type, string>();
         private long next;
+        private int failures;
         private bool stopped;
 
         internal LiveSims(Assembly gameplay, long hourTicks, Progress progress, Action<string> log)
@@ -67,6 +72,8 @@ namespace OpenHood.Compat
             routing = gameplay.GetType(game + "ObjectComponents.RoutingComponent", true);
             routeActions = Field(routing, "mRouteActions");
             autonomy = Field(sim, "mAutonomy");
+            detailed = Field(autonomy.FieldType, "mbHighLOD");
+            updated = Field(autonomy.FieldType, "mLastTime");
             motives = Field(autonomy.FieldType, "mMotives");
             motiveTable = Field(motives.FieldType, "mMotives");
             motiveValue = Field(gameplay.GetType(game + "Autonomy.Motive", true), "mValue");
@@ -113,14 +120,29 @@ namespace OpenHood.Compat
             {
                 var sims = (IList)actors.GetValue(null);
                 object active = activeLot.GetValue(null);
-                int count = sims == null ? 0 : sims.Count;
+                int count = sims == null ? 0 : sims.Count, failed = 0;
                 for (int i = 0; i < count && i < MaxSims; ++i)
                 {
                     object sim = sims[i];
-                    if (sim != null)
-                        log(Describe(sim, active, elapsed, clock));
+                    if (sim == null)
+                        continue;
+                    string line;
+                    try
+                    {
+                        line = Describe(sim, active, elapsed, clock);
+                    }
+                    catch (Exception error)
+                    {
+                        // One odd Sim must not silence the others.
+                        ++failed;
+                        if (++failures > MaxFailures)
+                            continue;
+                        line = "SIM_HOUR_FAIL tick=" + Number(elapsed) + " entry=" + Number(i) + " " + Line(error);
+                    }
+                    log(line);
                 }
-                log("SIM_HOUR_END tick=" + Number(elapsed) + " sims=" + Number(count) + " ms="
+                log("SIM_HOUR_END tick=" + Number(elapsed) + " sims=" + Number(count)
+                    + " cut=" + Number(Math.Max(0, count - MaxSims)) + " failed=" + Number(failed) + " ms="
                     + watch.Elapsed.TotalMilliseconds.ToString("0.0", CultureInfo.InvariantCulture));
             }
             catch (Exception error)
@@ -142,7 +164,8 @@ namespace OpenHood.Compat
                 .Append(" active=").Append(lot != null && ReferenceEquals(lot, active) ? 1 : 0);
 
             var values = new float[4];
-            int follows = id == 0 ? -1 : progress(id, values);
+            ulong carrier = 0;
+            int follows = id == 0 ? -1 : progress(id, values, out carrier);
             line.Append(" pos=").Append(follows < 0 || float.IsNaN(values[0]) ? "none"
                 : Short(values[0]) + "," + Short(values[1]) + "," + Short(values[2]));
 
@@ -156,10 +179,15 @@ namespace OpenHood.Compat
                 // Zero until the interaction has begun.
                 long since = (long)ticks.GetValue(startedAt.GetValue(current));
                 line.Append(" for=").Append(since <= 0 ? "none" : Number(clock - since))
-                    .Append(" target=").Append(Target(current));
-                object inner = Top(running.GetValue(plans));
-                if (inner != null && !ReferenceEquals(inner, current))
-                    line.Append(" inner=").Append(TypeName(inner));
+                    .Append(" target=").Append(Target(current)).Append(" kind=").Append(Kind(current.GetType()));
+            }
+            // A change of posture runs before the head of the queue is active.
+            object inner = plans == null ? null : Top(running.GetValue(plans));
+            if (inner != null && !ReferenceEquals(inner, current))
+            {
+                long since = (long)ticks.GetValue(startedAt.GetValue(inner));
+                line.Append(" inner=").Append(TypeName(inner))
+                    .Append(" innerfor=").Append(since <= 0 ? "none" : Number(clock - since));
             }
             line.Append(" posture=").Append(TypeName(posture.GetValue(sim)))
                 .Append(" asleep=").Append((bool)asleep.GetValue(sim) ? 1 : 0)
@@ -170,13 +198,23 @@ namespace OpenHood.Compat
             line.Append(" route=").Append(follows == 1 ? "running" : steps > 0 ? "waiting" : "none");
             if (follows == 1)
                 line.Append(" walked=").Append(Short(values[3]));
-            AppendMotives(line, sim);
+            if (carrier != 0)
+                line.Append(" carrier=").Append(carrier.ToString("X16"))
+                    .Append(" carrierroute=").Append(follows == 2 ? "running" : "none");
+            if (follows == 2)
+                line.Append(" walked=").Append(Short(values[3]));
+            AppendMotives(line, sim, clock);
             return line.ToString();
         }
 
-        private void AppendMotives(StringBuilder line, object sim)
+        private void AppendMotives(StringBuilder line, object sim, long clock)
         {
             object mind = autonomy.GetValue(sim);
+            // Without detail only a run of autonomy updates the motives.
+            line.Append(" lod=").Append(mind == null ? "none" : (bool)detailed.GetValue(mind) ? "high" : "low");
+            float minutes = mind == null ? 0 : (float)updated.GetValue(mind);
+            line.Append(" updated=").Append(minutes == 0 ? "none"
+                : Number(Math.Max(0, clock - (long)(minutes * (double)hourTicks / 60))));
             object set = mind == null ? null : motives.GetValue(mind);
             var table = set == null ? null : (IDictionary)motiveTable.GetValue(set);
             for (int i = 0; i < motiveNames.Length; ++i)
@@ -218,6 +256,23 @@ namespace OpenHood.Compat
         {
             object about = pair.GetValue(interaction);
             return TypeName(about == null ? null : target.GetValue(about));
+        }
+
+        // Work and school keep a Sim in one place for hours by design.
+        private string Kind(Type type)
+        {
+            string kind;
+            if (kindNames.TryGetValue(type, out kind))
+                return kind;
+            kind = "other";
+            for (Type at = type; at != null; at = at.BaseType)
+                if (at.Name.StartsWith("RabbitHoleInteraction", StringComparison.Ordinal))
+                    kind = "rabbithole";
+            foreach (Type part in type.GetInterfaces())
+                if (part.Name == "ICountsAsWorking")
+                    kind = "work";
+            kindNames.Add(type, kind);
+            return kind;
         }
 
         private static object Top(object stack)
@@ -265,12 +320,13 @@ namespace OpenHood.Compat
             throw new MissingFieldException(type.FullName, name);
         }
 
-        private static int Read(ulong guid, float[] values)
+        private static int Read(ulong guid, float[] values, out ulong carrier)
         {
-            return ReadNative(guid, values);
+            return ReadNative(guid, values, out carrier);
         }
 
         [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_sim_hour_v1", ExactSpelling = true)]
-        private static extern int ReadNative(ulong guid, [Out, MarshalAs(UnmanagedType.LPArray, SizeConst = 4)] float[] values);
+        private static extern int ReadNative(ulong guid, [Out, MarshalAs(UnmanagedType.LPArray, SizeConst = 4)] float[] values,
+            out ulong carrier);
     }
 }

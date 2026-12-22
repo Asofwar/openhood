@@ -28,7 +28,7 @@ namespace Sims3.Gameplay.Autonomy
     public enum CommodityKind { Bladder = 6, Hunger = 7, Energy = 8, Hygiene = 9, Fun = 10, Social = 16 }
     public class Motive { protected float mValue; public Motive(float value) { mValue = value; } }
     public class Motives { public Dictionary<int, Motive> mMotives = new Dictionary<int, Motive>(); }
-    public class Autonomy { public Motives mMotives = new Motives(); }
+    public class Autonomy { public bool mbHighLOD; public float mLastTime; public Motives mMotives = new Motives(); }
     public class InteractionObjectPair { public object mTarget; }
 }
 
@@ -39,6 +39,11 @@ namespace Sims3.Gameplay.Interactions
         public Utilities.DateAndTime InteractionStartedAt;
         public InteractionObjectPair InteractionObjectPair = new InteractionObjectPair();
     }
+    public interface ICountsAsWorking { }
+    public class RabbitHoleInteraction<T> : InteractionInstance { }
+    public class Cinema : RabbitHoleInteraction<string> { }
+    public class Work : RabbitHoleInteraction<string>, ICountsAsWorking { }
+    public class StandUp : InteractionInstance { }
     public class Eat : InteractionInstance { public class Bite<T> : InteractionInstance { } }
 }
 
@@ -93,13 +98,17 @@ public static class LiveSimsTests
     private static readonly List<string> Log = new List<string>();
     private static readonly Type trace = typeof(ManagedTaskBridge).Assembly.GetType("OpenHood.Compat.LiveSims", true);
     private static int follows;
+    private static ulong carriedBy, odd;
 
-    private static int Progress(ulong guid, float[] values)
+    private static int Progress(ulong guid, float[] values, out ulong carrier)
     {
+        carrier = carriedBy;
+        if (guid == odd)
+            throw new InvalidOperationException("odd");
         values[0] = 1.5f;
         values[1] = -2f;
         values[2] = 3f;
-        values[3] = follows == 1 ? 7.5f : float.NaN;
+        values[3] = follows > 0 ? 7.5f : float.NaN;
         return follows;
     }
 
@@ -154,15 +163,16 @@ public static class LiveSimsTests
         Observe(sims, 0);
         Require(Log.Count == 2 && Log[0] == "SIM_HOUR tick=0 sim=000000000000880F name=\"Ann O'Hara\""
             + " lot=000000000000AE66 active=1 pos=1.5,-2,3 interaction=none posture=Actors.Standing asleep=0"
-            + " queue=0 head=none route=none hunger=none energy=none bladder=none hygiene=none social=none fun=none",
+            + " queue=0 head=none route=none lod=low updated=none hunger=none energy=none bladder=none hygiene=none social=none fun=none",
             "an idle Sim: " + Log[0]);
-        Require(Log[1].StartsWith("SIM_HOUR_END tick=0 sims=1 ms="), "the cost: " + Log[1]);
+        Require(Log[1].StartsWith("SIM_HOUR_END tick=0 sims=1 cut=0 failed=0 ms="), "the cost: " + Log[1]);
 
         Log.Clear();
         var eat = new Eat { InteractionStartedAt = { Ticks = 1040 } };
         eat.InteractionObjectPair.mTarget = home;
         sim.mInteractionQueue.mInteractionList.Add(eat);
         sim.mInteractionQueue.mInteractionList.Add(new Eat());
+        sim.mAutonomy.mLastTime = 600; // tick 1000
         sim.mAutonomy.mMotives.mMotives[7] = new Motive(-99.5f);
         var routing = new SimRouting();
         routing.Actions.Add(eat);
@@ -170,19 +180,45 @@ public static class LiveSimsTests
         LotManager.sActiveLot = null;
         Observe(sims, 100);
         Require(Log[0].Contains(" active=0 ") && Log[0].Contains(" interaction=none posture=")
-            && Log[0].Contains(" queue=2 head=Interactions.Eat route=waiting hunger=-99.5 energy=none"),
+            && Log[0].Contains(" queue=2 head=Interactions.Eat route=waiting lod=low updated=100 hunger=-99.5 energy=none"),
             "a head that has not begun, a route without movement: " + Log[0]);
 
         Log.Clear();
+        // The game stands the Sim up before the head of the queue begins.
+        sim.mInteractionQueue.mRunningInteractions.Push(new StandUp { InteractionStartedAt = { Ticks = 1010 } });
+        Observe(sims, 150);
+        Require(Log.Count == 0, "still the same hour");
+        Observe(Create(), 150);
+        Require(Log[0].Contains(" interaction=none inner=Interactions.StandUp innerfor=140 posture=")
+            && Log[0].Contains(" head=Interactions.Eat "), "a change of posture is named: " + Log[0]);
+        sim.mInteractionQueue.mRunningInteractions.Clear();
+
+        Log.Clear();
+        sim.mAutonomy.mbHighLOD = true;
         sim.mInteractionQueue.mIsHeadInteractionActive = true;
         sim.mInteractionQueue.mRunningInteractions.Push(eat);
         sim.mInteractionQueue.mRunningInteractions.Push(new Eat.Bite<string>());
         follows = 1;
         Observe(sims, 200);
-        Require(Log[0].Contains(" interaction=Interactions.Eat for=160 target=Core.Lot"
-            + " inner=Interactions.Eat+Bite`1 posture=") && Log[0].Contains(" route=running walked=7.5 "),
+        Require(Log[0].Contains(" interaction=Interactions.Eat for=160 target=Core.Lot kind=other"
+            + " inner=Interactions.Eat+Bite`1 innerfor=none posture=") && Log[0].Contains(" route=running walked=7.5 lod=high updated=200 "),
             "a running interaction on a route: " + Log[0]);
+
+        Log.Clear();
+        follows = 2;
+        carriedBy = 0xCA;
+        sim.mInteractionQueue.mInteractionList[0] = new Work();
+        Observe(sims, 300);
+        Require(Log[0].Contains(" kind=work ") && Log[0].Contains(
+            " route=waiting carrier=00000000000000CA carrierroute=running walked=7.5 lod="), "a Sim in a car: " + Log[0]);
+        Log.Clear();
         follows = 0;
+        sim.mInteractionQueue.mInteractionList[0] = new Cinema();
+        Observe(sims, 400);
+        Require(Log[0].Contains(" kind=rabbithole ") && Log[0].Contains(
+            " carrier=00000000000000CA carrierroute=none lod="), "a Sim on a parked object: " + Log[0]);
+        carriedBy = 0;
+        sim.mInteractionQueue.mInteractionList[0] = eat;
     }
 
     private static void VerifyHours()
@@ -203,14 +239,20 @@ public static class LiveSimsTests
         Observe(sims, 0);
         Require(Log.Count == 3 && Log[1].Contains("sim=0000000000000000 name=\"\" lot=none"),
             "a Sim that is being taken apart keeps its line");
-        // A broken trace must not end the session.
-        LotManager.sActorList[0].mInteractionQueue.mInteractionList[0].InteractionObjectPair = null;
-        LotManager.sActorList[0].mInteractionQueue.mInteractionList[0] = null;
-        Observe(sims, 100);
+        // One odd Sim leaves the others their lines, and few lines of its own.
+        odd = 0x880F;
+        for (int hour = 1; hour < 9; ++hour)
+        {
+            Log.Clear();
+            Observe(sims, hour * 100);
+            Require(Log.FindAll(line => line.StartsWith("SIM_HOUR ")).Count == 1
+                && Log.FindAll(line => line.StartsWith("SIM_HOUR_FAIL ")).Count == (hour < 6 ? 1 : 0)
+                && Log[Log.Count - 1].Contains(" failed=1 "), "hour " + hour + ": " + string.Join(";", Log));
+        }
         Log.Clear();
         LotManager.sActorList = null;
-        Observe(sims, 200);
-        Require(Log.Count == 1 && Log[0].StartsWith("SIM_HOUR_END tick=200 sims=0"), "no list, no Sims");
+        Observe(sims, 900);
+        Require(Log.Count == 1 && Log[0].StartsWith("SIM_HOUR_END tick=900 sims=0"), "no list, no Sims");
     }
 
     private static void VerifyCost()
@@ -221,7 +263,7 @@ public static class LiveSimsTests
         object sims = Create();
         Log.Clear();
         Observe(sims, 0);
-        Require(Log.Count == 501 && Log[500].Contains(" sims=600 "), "a bound on the lines: " + Log.Count);
+        Require(Log.Count == 501 && Log[500].Contains(" sims=600 cut=100 "), "a bound on the lines: " + Log.Count);
         Console.WriteLine(Log[500]);
     }
 
@@ -229,7 +271,7 @@ public static class LiveSimsTests
     {
         var values = new float[4];
         object answer = trace.GetMethod("Read", BindingFlags.Static | BindingFlags.NonPublic)
-            .Invoke(null, new object[] { 7UL, values });
+            .Invoke(null, new object[] { 7UL, values, 0UL });
         Require((int)answer == -1 && Array.TrueForAll(values, float.IsNaN), "no saved world, no place");
     }
 

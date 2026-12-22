@@ -2404,21 +2404,35 @@ fn the_hourly_trace_reads_the_place_and_the_route_of_a_sim() {
     use crate::saved_native_reader::routes::follow::oh_sim_hour_v1 as read;
     with_lot_scene([0., 5., 0., 0.], false, &Scene::default(), |_| {
         let mut out = [0.; 4];
-        assert_eq!(read(7, None), -1);
-        assert_eq!(read(7, Some(&mut out)), 0);
+        let mut carrier = 9;
+        assert_eq!(read(7, None, None), -1);
+        assert_eq!(read(7, Some(&mut out), Some(&mut carrier)), 0);
         assert!(out[..3].iter().all(|v| v.is_finite()) && out[3].is_nan());
         let mut lock = READERS.lock().unwrap();
         let reader = lock.active.as_mut().unwrap();
         reader.routes.add_test_follower(7);
         let calls = reader.unimplemented.clone();
         drop(lock);
-        assert_eq!(read(7, Some(&mut out)), 1);
+        assert_eq!(read(7, Some(&mut out), Some(&mut carrier)), 1);
         assert!(out.iter().all(|v| v.is_finite()));
         // An unknown object has no place, and asking is no unsupported call.
-        assert_eq!(read(0xdead, Some(&mut out)), 0);
+        assert_eq!(read(0xdead, Some(&mut out), Some(&mut carrier)), 0);
         assert!(out.iter().all(|v| v.is_nan()));
         let lock = READERS.lock().unwrap();
         assert_eq!(lock.active.as_ref().unwrap().unimplemented, calls);
+        let child = lock.active.as_ref().unwrap().world.handle_for_guid(10);
+        drop(lock);
+        assert!(child.is_some());
+        // Something carried: its carrier is named, then the carrier's route.
+        assert_eq!(read(10, Some(&mut out), Some(&mut carrier)), 0);
+        let owner = carrier;
+        assert!(owner != 0 && out[3].is_nan());
+        let mut lock = READERS.lock().unwrap();
+        let reader = lock.active.as_mut().unwrap();
+        reader.routes.add_test_follower(owner);
+        drop(lock);
+        assert_eq!(read(10, Some(&mut out), Some(&mut carrier)), 2);
+        assert!(carrier == owner && out[3].is_finite());
     });
 }
 
