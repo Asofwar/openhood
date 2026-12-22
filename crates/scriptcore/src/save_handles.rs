@@ -4132,6 +4132,22 @@ mod tests {
         Ok(())
     }
 
+    /// Times lot queries after edits of the saved world. `OPENHOOD_LOT_GOLDEN`
+    /// names a file the answers are written to, or compared with when it exists.
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+    fn saved_lot_queries_answer_as_the_reference_after_every_edit() -> Result<()> {
+        let _mount = mount_p01()?;
+        let text = crate::saved_native_reader::query_speed::time_lot_queries();
+        if let Some(golden) = std::env::var_os("OPENHOOD_LOT_GOLDEN") {
+            match std::fs::read_to_string(&golden) {
+                Ok(expected) => assert!(expected == text, "lot answers differ"),
+                Err(_) => std::fs::write(&golden, &text)?,
+            }
+        }
+        Ok(())
+    }
+
     /// A session once ended because a script switched the lane of a platform.
     #[cfg(native_stubs)]
     #[test]
