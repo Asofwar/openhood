@@ -20,6 +20,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError, TryLockError},
+    time::Instant,
 };
 
 static SAVING: Mutex<()> = Mutex::new(());
@@ -141,10 +142,13 @@ impl Active {
             source.join(&self.file).is_file(),
             "missing active world in source slot"
         );
+        let start = Instant::now();
         let changes = self.serialize(stage)?;
+        let collected = start.elapsed();
         let companions = save_resource_scope::companions().context("lost companion databases")?;
         *stage = 15;
         let bytes = encode_world(&self.package, None, &changes)?;
+        let packed = start.elapsed();
         *stage = 16;
         // The CLR callback has returned. Pin the generation across publication
         // and select the new name only after its index update has succeeded.
@@ -174,6 +178,15 @@ impl Active {
             *stage = 16;
             Ok(())
         })?;
+        let _ = writeln!(
+            std::io::stdout().lock(),
+            "BOOT_STAGE\tSaved world: {} changed resources in {} ms, {} bytes packed in {} ms, files in {} ms",
+            changes.resources.len(),
+            collected.as_millis(),
+            bytes.len(),
+            (packed - collected).as_millis(),
+            (start.elapsed() - packed).as_millis(),
+        );
         world.source = path;
         if !travel {
             saves.current = Some(target);
@@ -352,6 +365,47 @@ mod tests {
         };
         let written = Package::from_bytes(encode_world(&original, None, &changes)?)?;
         assert!(is_own_world(&written), "{name}");
+        Ok(())
+    }
+
+    /// Prints what the stages cost that need no scripts. Writes to a
+    /// temporary directory only. The machine decides the numbers.
+    #[test]
+    #[ignore = "requires OPENHOOD_BOOT_SAVE"]
+    fn the_p01_world_is_packed_and_published() -> Result<()> {
+        let source = PathBuf::from(std::env::var_os("OPENHOOD_BOOT_SAVE").context("no save")?);
+        let slot = IndexedSaveSlot::open(&source)?;
+        let world = slot.active_world_package();
+        let mut resources = BTreeMap::new();
+        let start = Instant::now();
+        for entry in world.entries().iter().filter(|entry| entry.has_stream()) {
+            resources.insert(entry.tgi, world.read(entry)?.into_owned());
+        }
+        eprintln!(
+            "read {} resources in {:.1?}",
+            resources.len(),
+            start.elapsed()
+        );
+        let start = Instant::now();
+        let changes = Changes {
+            resources,
+            omitted: Default::default(),
+            photos: Default::default(),
+        };
+        let bytes = encode_world(&world, None, &changes)?;
+        eprintln!(
+            "packed all of them, {} bytes, in {:.1?}",
+            bytes.len(),
+            start.elapsed()
+        );
+        let result = Package::from_bytes(bytes.clone())?;
+        for entry in result.entries().iter().filter(|entry| entry.has_stream()) {
+            assert!(changes.resources[&entry.tgi] == result.read(entry)?.as_ref());
+        }
+        let start = Instant::now();
+        let file = tempfile::tempdir()?;
+        save_changes::publish_copy(&source, file.path(), &bytes)?;
+        eprintln!("published in {:.1?}", start.elapsed());
         Ok(())
     }
 
