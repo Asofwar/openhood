@@ -27,6 +27,8 @@ const MODE: u32 = 42;
 pub(in crate::saved_native_reader) struct History {
     undo: VecDeque<Command>,
     redo: Vec<Command>,
+    /// Paid by the commands, but not yet a whole unit of money.
+    change: f64,
     // The source lot still holds the original positions. These sets describe
     // the live scene and deliberately survive flushing either command queue.
     pub(in crate::saved_native_reader) relocated: BTreeSet<u64>,
@@ -41,6 +43,9 @@ enum Command {
         blueprint: bool,
         /// Placed or sold with the hand tool, which tells the scripts.
         hand: bool,
+        /// Charged by the command and its redo, returned by an undo. It is
+        /// zero when the family could not be charged at that time.
+        paid: f32,
     },
     Move {
         lot: u64,
@@ -273,6 +278,7 @@ impl Command {
                 objects,
                 creation,
                 hand,
+                paid,
                 ..
             } => {
                 let hand = *hand && *lot != reader.global_object_group;
@@ -346,6 +352,7 @@ impl Command {
                 if *lot != reader.global_object_group {
                     effects.dirty.push(*lot);
                 }
+                effects.pay(if redo { *paid } else { -*paid });
                 true
             }
             Self::Move {
@@ -407,6 +414,7 @@ impl Command {
                 effects.dirty.extend(pending.dirty);
                 effects.rebuild.extend(pending.rebuild);
                 effects.retire.extend(pending.retire);
+                effects.paid += pending.paid;
                 true
             }
             Self::Terrain(change) => {
@@ -438,6 +446,11 @@ impl History {
                 0
             },
         )
+    }
+
+    #[cfg(test)]
+    pub(in crate::saved_native_reader) fn test_counts(&self) -> (u64, u64) {
+        self.counts()
     }
 
     fn counts(&self) -> (u64, u64) {
@@ -484,6 +497,9 @@ struct Effects {
     sounds: Vec<(u64, Vec<(u32, String)>)>,
     retire: Vec<u64>,
     dirty: Vec<u64>,
+    paid: f64,
+    /// Whole units for the scripts, negative when the family pays.
+    funds: i32,
 }
 
 fn active_world(handle: u32) -> bool {
@@ -499,6 +515,19 @@ fn attached_pose(reader: &Reader, id: u64) -> Option<NativeTransform> {
 }
 
 impl Effects {
+    fn pay(&mut self, amount: f32) {
+        self.paid += f64::from(amount);
+    }
+
+    /// Fractions add up over all commands. The money and the part that stays
+    /// aside together return to what they were, though a step can round by one.
+    fn settle(&mut self, history: &mut History) {
+        history.change += std::mem::take(&mut self.paid);
+        let whole = history.change.round_ties_even();
+        history.change -= whole;
+        self.funds = -(whole as i32);
+    }
+
     fn event(&mut self, event: u32, id: u64, value: u64) {
         self.steps.push(Step::World(event, id, value));
     }
@@ -605,6 +634,12 @@ impl Effects {
                 Step::Created(id, key) => events::pickup(id, events::Pickup::Created, key),
             }
         }
+        if self.funds != 0 {
+            if !active_world(world) {
+                return;
+            }
+            user_tools::funds::make_change(self.funds);
+        }
         for id in self.retire {
             let pending = READERS.lock().is_ok_and(|r| {
                 r.active
@@ -629,7 +664,9 @@ fn update(f: impl FnOnce(&mut Reader, &mut Effects) -> bool) -> bool {
             return false;
         };
         let before = reader.tool_history.visible_counts(reader.play_mode, busy);
-        (reader.handle, before, f(reader, &mut effects))
+        let result = f(reader, &mut effects);
+        effects.settle(&mut reader.tool_history);
+        (reader.handle, before, result)
     };
     effects.publish(world);
     if active_world(world) {
@@ -757,6 +794,7 @@ pub(super) fn flight(
             creation: created,
             blueprint: false,
             hand: false,
+            paid: 0.,
         });
         reader.tool_history.push(Command::Batch(commands), effects);
         true
@@ -810,6 +848,7 @@ pub(super) fn realized(
             creation: false,
             blueprint: false,
             hand: false,
+            paid: 0.,
         }];
         if let Some(change) = geometry.take() {
             effects.structure(&change);
@@ -826,6 +865,7 @@ pub(super) fn realized(
                 creation: true,
                 blueprint: false,
                 hand: false,
+                paid: 0.,
             });
             for &id in created {
                 rooms::changes::follow(reader, id);
@@ -843,6 +883,7 @@ pub(in crate::saved_native_reader) fn delete(
     ids: Vec<u64>,
     blueprint: bool,
     record: bool,
+    paid: f32,
 ) -> bool {
     // The original grabs an object even when a click sells it. A return after
     // that is not a new purchase for the scripts.
@@ -886,7 +927,9 @@ pub(in crate::saved_native_reader) fn delete(
             creation: false,
             blueprint,
             hand: !blueprint,
+            paid,
         };
+        effects.pay(paid);
         if record {
             reader.tool_history.push(command, effects);
         } else {
@@ -903,6 +946,7 @@ pub(in crate::saved_native_reader) fn placed(
     to: NativeTransform,
     created: bool,
     mode: Option<u32>,
+    paid: f32,
 ) {
     update(|reader, effects| {
         if manager_of_object(reader, id) != Some(lot) {
@@ -914,6 +958,7 @@ pub(in crate::saved_native_reader) fn placed(
         }
         if created || from != to || modes.is_some_and(|[before, after]| before != after) {
             rooms::changes::follow(reader, id);
+            effects.pay(paid);
             effects.transition(id, from, to, false, None);
             let command = if created {
                 Command::Objects {
@@ -926,6 +971,7 @@ pub(in crate::saved_native_reader) fn placed(
                     blueprint: lot != reader.global_object_group
                         && reader.play_mode == user_tools::PlayMode::Blueprint,
                     hand: true,
+                    paid,
                 }
             } else {
                 let mut stack = vec![id];
@@ -1155,6 +1201,7 @@ mod tests {
             creation: false,
             blueprint: false,
             hand: false,
+            paid: 0.,
         }
     }
 

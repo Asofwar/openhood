@@ -3,6 +3,7 @@
 //! See `docs/scriptcore/UserToolUtils.md` and `docs/scriptcore/UserToolCommands.md`.
 
 pub(crate) mod events;
+pub(crate) mod funds;
 pub(crate) mod input;
 use crate::saved_native_reader::tool_edit;
 pub(crate) use crate::saved_native_reader::tool_edit::{submit_finish, submit_roof};

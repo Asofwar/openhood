@@ -453,6 +453,8 @@ thread_local! {
     static DELETED_ON: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     /// What this test thread does itself when the scripts hear of a pickup.
     static ON_PICKUP: std::cell::Cell<Option<fn(u64)>> = const { std::cell::Cell::new(None) };
+    /// The money of the family, while the family can be charged at all.
+    static FUNDS: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
 }
 
 extern "system" fn ignore(_: usize) {}
@@ -484,6 +486,9 @@ extern "system" fn hand_event(event: u32, id: u64, value: u64, data: *const u8) 
             }
             (35, 2) => DELETED_ON.set(with(|reader| manager_of_object(reader, id))),
             (35, 0 | 7) => with(|reader| add_test_portal(reader, id)),
+            (49, _) => return FUNDS.get().unwrap_or(0),
+            (50, _) => FUNDS.set(FUNDS.get().map(|funds| funds + value as i32)),
+            (51, _) => return i32::from(FUNDS.get().is_some()),
             _ => {}
         }
     }
@@ -553,7 +558,7 @@ fn an_undone_purchase_takes_the_portals_away_and_a_redo_returns_them() -> anyhow
     let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
     let _mounted = mount([object(1, None)])?;
     start_hand();
-    tool_edit::record_placed(LOT, 1, pose_at(0.5), pose_at(0.5), true, None);
+    tool_edit::record_placed(LOT, 1, pose_at(0.5), pose_at(0.5), true, None, 0.);
     assert_eq!(hand_events(), [(18, 1, LOT), (35, 1, 0)]);
     assert_eq!(portals(1), [0.5]);
     tool_edit::change_history(false);
@@ -583,7 +588,7 @@ fn an_undone_sale_places_the_object_again() -> anyhow::Result<()> {
     let _mounted = mount([object(1, None)])?;
     start_hand();
     // Without the first event the scripts take the return for a new purchase.
-    assert!(tool_edit::record_delete(LOT, vec![1], false, true));
+    assert!(tool_edit::record_delete(LOT, vec![1], false, true, 0.));
     assert_eq!(hand_events(), [(32, 1, 0), (35, 1, 2), (40, 1, 0)]);
     tool_edit::change_history(false);
     let returned = [
@@ -597,7 +602,7 @@ fn an_undone_sale_places_the_object_again() -> anyhow::Result<()> {
     assert_eq!(hand_events(), returned);
     assert_eq!(portals(1), [0.5]);
     // Clearing a lot of blueprints told the scripts nothing about a hand.
-    assert!(tool_edit::record_delete(LOT, vec![1], true, true));
+    assert!(tool_edit::record_delete(LOT, vec![1], true, true, 0.));
     tool_edit::change_history(false);
     assert_eq!(hand_events(), [(18, 1, LOT), (35, 1, 3)]);
     Ok(())
@@ -611,7 +616,7 @@ fn an_undone_move_carries_the_portals_back() -> anyhow::Result<()> {
     let _world = mount_saved_world(package_with_room(3)?, None, None)?;
     start_hand();
     crate::saved_native_reader::set_object_position(1, [1.5, 0., 0.25]);
-    tool_edit::record_placed(LOT, 1, pose_at(0.5), pose_at(1.5), false, None);
+    tool_edit::record_placed(LOT, 1, pose_at(0.5), pose_at(1.5), false, None, 0.);
     hand_events();
     assert_eq!(portals(1), [1.5]);
     for (redo, edit, x) in [(false, 3, 0.5), (true, 4, 1.5)] {
@@ -681,7 +686,7 @@ fn a_broom_returns_to_the_stand_that_its_pickup_handler_left() -> anyhow::Result
         parent: Some(link),
         ..pose_at(0.)
     };
-    tool_edit::record_placed(LOT, 2, pose, pose, true, None);
+    tool_edit::record_placed(LOT, 2, pose, pose, true, None, 0.);
     hand_events();
     let taken = |edit| {
         [
@@ -712,7 +717,7 @@ fn a_broom_returns_to_the_stand_that_its_pickup_handler_left() -> anyhow::Result
         );
     }
     // The same for a sale by a click and its undo.
-    assert!(tool_edit::record_delete(LOT, vec![2], false, true));
+    assert!(tool_edit::record_delete(LOT, vec![2], false, true, 0.));
     let sold = [(32, 2, 0), (34, 2, 1), (35, 2, 2), (40, 2, 0)];
     assert_eq!(hand_events(), sold);
     for _ in 0..2 {
@@ -727,6 +732,39 @@ fn a_broom_returns_to_the_stand_that_its_pickup_handler_left() -> anyhow::Result
     Ok(())
 }
 
+/// Places an object for that price and returns the money left.
+fn buy(id: u64, price: f32) -> Option<i32> {
+    tool_edit::record_placed(LOT, id, pose_at(0.5), pose_at(0.5), true, None, price);
+    FUNDS.get()
+}
+
+/// Half a unit stays aside and halves round to even, so the money on the way
+/// can be one unit off. No number of undos and redos may lose or make any.
+#[test]
+fn undo_and_redo_return_what_a_purchase_took() -> anyhow::Result<()> {
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let _mounted = mount([object(1, None), object(2, None)])?;
+    start_hand();
+    FUNDS.set(Some(1000));
+    assert_eq!(buy(1, 10.5), Some(990));
+    assert_eq!(
+        hand_events(),
+        [(18, 1, LOT), (35, 1, 0), (50, 0, -10_i64 as u64)]
+    );
+    assert_eq!(buy(2, 10.5), Some(979));
+    for _ in 0..5 {
+        tool_edit::change_history(false);
+        assert_eq!(FUNDS.get(), Some(989));
+        tool_edit::change_history(false);
+        assert_eq!(FUNDS.get(), Some(1000));
+        tool_edit::change_history(true);
+        assert_eq!(FUNDS.get(), Some(990));
+        tool_edit::change_history(true);
+        assert_eq!(FUNDS.get(), Some(979));
+    }
+    Ok(())
+}
+
 /// A board moved from the wall to the ground changes its model and footprint
 /// with the placement mode, so undo and redo must name it.
 #[test]
@@ -737,7 +775,7 @@ fn undo_and_redo_carry_the_placement_mode() -> anyhow::Result<()> {
     let _world = mount_saved_world(package_with_room(3)?, None, None)?;
     start_hand();
     crate::saved_native_reader::set_object_position(1, [1.5, 0., 0.25]);
-    tool_edit::record_placed(LOT, 1, pose_at(0.5), pose_at(1.5), false, Some(1));
+    tool_edit::record_placed(LOT, 1, pose_at(0.5), pose_at(1.5), false, Some(1), 0.);
     hand_events();
     assert_eq!(with(|reader| stored(reader, 1)), 1);
     for (redo, edit, mode) in [(false, 3, 0), (true, 4, 1)] {
@@ -754,7 +792,7 @@ fn undo_and_redo_carry_the_placement_mode() -> anyhow::Result<()> {
         assert_eq!(hand_events(), moved);
         assert_eq!(with(|reader| stored(reader, 1)), mode as u32);
     }
-    tool_edit::record_placed(LOT, 2, pose_at(0.5), pose_at(0.5), true, Some(1));
+    tool_edit::record_placed(LOT, 2, pose_at(0.5), pose_at(0.5), true, Some(1), 0.);
     hand_events();
     tool_edit::change_history(false);
     assert_eq!(hand_events()[..3], [(32, 2, 3), (42, 2, 0), (35, 2, 2)]);
@@ -774,7 +812,7 @@ fn an_object_that_a_failed_undo_leaves_in_place_gets_its_portals_back() -> anyho
     start_hand();
     with(|reader| reader.play_mode = PlayMode::Blueprint);
     for id in [1, 2] {
-        tool_edit::record_placed(LOT, id, pose_at(0.5), pose_at(0.5), true, None);
+        tool_edit::record_placed(LOT, id, pose_at(0.5), pose_at(0.5), true, None, 0.);
     }
     // Outside of the blueprint mode one undo takes both. Object 2 goes first.
     with(|reader| reader.play_mode = PlayMode::Build);
@@ -789,5 +827,142 @@ fn an_object_that_a_failed_undo_leaves_in_place_gets_its_portals_back() -> anyho
     assert_eq!(seen.last(), Some(&(35, 1, 7)));
     assert!(seen.contains(&(35, 1, 2)) && !seen.contains(&(35, 1, 3)));
     assert_eq!(portals(1), [0.5]);
+    Ok(())
+}
+
+#[test]
+fn a_sale_pays_the_depreciated_value_and_its_undo_takes_it_back() -> anyhow::Result<()> {
+    use crate::user_tools::funds;
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let _mounted = mount([object(1, None)])?;
+    start_hand();
+    funds::TEST_PRICES.set(Some((100., 37)));
+    assert_eq!(funds::sale(1, None, true), 0.);
+    FUNDS.set(Some(500));
+    assert_eq!(funds::sale(1, None, false), -100.);
+    let paid = funds::sale(1, None, true);
+    assert_eq!(paid, -37.);
+    hand_events();
+    assert!(tool_edit::record_delete(LOT, vec![1], false, true, paid));
+    assert_eq!(
+        hand_events(),
+        [(32, 1, 0), (35, 1, 2), (40, 1, 0), (50, 0, 37)]
+    );
+    assert_eq!(FUNDS.get(), Some(537));
+    tool_edit::change_history(false);
+    assert_eq!(FUNDS.get(), Some(500));
+    tool_edit::change_history(true);
+    assert_eq!(FUNDS.get(), Some(537));
+    Ok(())
+}
+
+/// A visit to Edit Town or a save without a household makes a purchase free.
+/// Its undo must not pay for it once a family can be charged.
+#[test]
+fn a_free_purchase_stays_free_when_it_is_undone() -> anyhow::Result<()> {
+    use crate::user_tools::funds;
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let _mounted = mount([object(1, None)])?;
+    start_hand();
+    funds::TEST_PRICES.set(Some((100., 0)));
+    let price = funds::purchase(None).unwrap();
+    buy(1, price);
+    FUNDS.set(Some(20));
+    for redo in [false, true] {
+        tool_edit::change_history(redo);
+        assert_eq!(FUNDS.get(), Some(20));
+    }
+    assert!(hand_events().iter().all(|event| event.0 != 50));
+    // The part of a unit does not refuse a purchase.
+    funds::TEST_PRICES.set(Some((20.9, 0)));
+    assert_eq!(funds::purchase(None), Some(20.9));
+    funds::TEST_PRICES.set(Some((21., 0)));
+    assert_eq!(funds::purchase(None), None);
+    Ok(())
+}
+
+/// An object from the catalog that no lot holds yet.
+fn held_object() -> anyhow::Result<u64> {
+    use crate::saved_native_reader::{publish_object, stage_object};
+    use oh_world::native_objects::appearance::Appearance;
+    let catalog = Tgi {
+        type_id: types::OBJD,
+        group: 0,
+        instance: 9,
+    };
+    let look = Appearance::from_catalog(false, false);
+    let staged = stage_object(catalog, None, None, None, true, look)?;
+    let id = staged.guid;
+    assert!(publish_object(staged));
+    Ok(id)
+}
+
+#[test]
+fn a_refused_purchase_leaves_nothing_behind() -> anyhow::Result<()> {
+    use crate::{display_levels, user_tools::funds};
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let _mounted = mount([object(1, None)])?;
+    let _world = mount_saved_world(package_with_room(3)?, None, None)?;
+    start_hand();
+    let id = held_object()?;
+    let put_down = || tool_edit::place(id, [0.5, 0., 0.25], true, 0, false, false);
+    display_levels::set_active(LOT);
+    funds::TEST_PRICES.set(Some((100., 0)));
+    FUNDS.set(Some(99));
+    let counts = || with(|reader| reader.tool_history.test_counts());
+    let before = (counts(), with(|r| manager_of_object(r, id)));
+    assert_eq!(put_down(), tool_edit::Placing::CannotAfford);
+    assert_eq!(hand_events(), [(51, 0, 0), (49, 0, 0)]);
+    assert_eq!(before, (counts(), with(|r| manager_of_object(r, id))));
+    FUNDS.set(Some(100));
+    assert_eq!(put_down(), tool_edit::Placing::Done);
+    assert_eq!(FUNDS.get(), Some(0));
+    assert_eq!(hand_events().last(), Some(&(50, 0, -100_i64 as u64)));
+    display_levels::reset();
+    Ok(())
+}
+
+/// The number in the catalog, the money in the panel and the amount that the
+/// scripts are told belong to one purchase.
+#[test]
+#[ignore = "requires OPENHOOD_GAME_DIR with the installed object catalog"]
+#[allow(unsafe_code)]
+fn the_price_of_the_catalog_is_what_the_family_pays() -> anyhow::Result<()> {
+    use crate::{catalog_products, resources, user_tools::funds};
+    use std::ptr::null_mut;
+    let _guard = TEST_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    extern "system" fn no_xml(_: *const u8, _: usize) -> *mut std::ffi::c_void {
+        null_mut()
+    }
+    // Another test in this process may have mounted the packages.
+    resources::oh_xml_enable(Some(no_xml));
+    let index = resources::catalog_index().expect("installed packages");
+    let mut keys: Vec<Tgi> = index.iter_type(types::OBJD).map(|r| r.tgi()).collect();
+    keys.sort_by_key(|key| (key.group, key.instance));
+    let mut checked = 0;
+    for key in keys.into_iter().step_by(97) {
+        let handle = catalog_products::get(4, key.instance, key.group, key.type_id);
+        let mut shown = f32::NAN;
+        let none = null_mut();
+        // SAFETY: operation 5 writes one float.
+        unsafe {
+            let value = std::ptr::from_mut(&mut shown).cast();
+            catalog_products::generic(handle, 5, none, none, none, none, value);
+        }
+        if shown.is_nan() || shown <= 0. {
+            continue;
+        }
+        let _mounted = mount([object(1, None)])?;
+        start_hand();
+        FUNDS.set(Some(1_000_000));
+        let paid = funds::purchase(Some(key)).unwrap();
+        assert_eq!(paid, shown, "{key:?}");
+        assert_eq!(buy(1, paid), Some(1_000_000 - shown as i32), "{key:?}");
+        let told = hand_events().last().map(|event| event.2 as i64);
+        assert_eq!(told, Some(-(shown as i64)), "{key:?}");
+        checked += 1;
+    }
+    eprintln!("{checked} prices compared");
+    assert!(checked > 5);
     Ok(())
 }

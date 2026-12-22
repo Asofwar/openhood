@@ -192,6 +192,17 @@ impl Tool {
         }
     }
 
+    /// The inventory window names the source before each deletion: 1 for the
+    /// object it takes and 2 for what stood on that object. The deletion of
+    /// the first is refused, so the next sale must not find the source.
+    fn take_stowed(&mut self) -> bool {
+        let stowed = matches!(self.inventory, 1 | 2);
+        if stowed {
+            self.inventory = 0;
+        }
+        stowed
+    }
+
     fn set_mode(&mut self, mode: u32) {
         match self.choice.id {
             0 | 1 | 2 | 8 if self.mode != mode => {
@@ -560,6 +571,22 @@ mod tests {
         paint.capture.active = true;
         paint.set_mode(1);
         assert!(paint.capture.active);
+    }
+
+    #[test]
+    fn a_stowed_object_does_not_make_the_next_sale_free() {
+        for (source, stowed, left) in [
+            (0, false, 0),
+            (1, true, 0),
+            (2, true, 0),
+            (3, false, 3),
+            (4, false, 4),
+        ] {
+            let mut tool = Tool::new(Arc::new(choice(4)));
+            tool.inventory = source;
+            assert_eq!(tool.take_stowed(), stowed);
+            assert_eq!((tool.take_stowed(), tool.inventory), (false, left));
+        }
     }
 
     #[test]
