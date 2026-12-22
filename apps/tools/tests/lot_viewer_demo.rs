@@ -543,6 +543,7 @@ fn renders_installed_lot_ground_and_catalog_objects() -> anyhow::Result<()> {
     {
         println!("{issue}");
     }
+    // The one plant without a picture is grown. It is drawn but not counted here.
     assert_eq!(status.drawn, 93, "{:?}", status.issues);
     assert!(
         !status
