@@ -1029,7 +1029,7 @@ pub(super) mod tests {
                 lot: 0.4,
                 world: 0.4,
             };
-            routing.suspend_shapes(17, Some(reach));
+            routing.suspend_shapes(17, None, Some(reach));
             let base = cache.0.get().unwrap().as_ref().unwrap();
             let kept = base
                 .edited

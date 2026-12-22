@@ -1,7 +1,7 @@
 //! Create and retire live lot managers together with their resource overlays.
 //! A houseboat has a stationary simulation lot beyond the main world; its hull
 //! only changes the transform shown to the player.
-use super::super::{lot_roster, Reader, READERS};
+use super::super::{lot_roster, Reader, SavedPlacedLocation, READERS};
 use crate::{
     save_resource_scope as scope, saved_world_objects::edit_lot_manager, script_events::lot_event,
 };
@@ -180,6 +180,20 @@ fn owned(key: Tgi) -> bool {
         )
 }
 
+/// Off every lot a Location names no point, floor or room.
+fn leave_lots(reader: &mut Reader, guid: u64) {
+    let outside = SavedPlacedLocation::outside(i32::MAX);
+    reader.locations.insert(guid, outside);
+    let object = reader.world.handle_for_guid(guid);
+    let object = object.and_then(|handle| reader.world.get(handle));
+    let Some((group, Some(mut own))) = object.map(|o| (o.group, o.location)) else {
+        return;
+    };
+    super::super::motion::clear_lot_place(&mut own);
+    // Only a missing object has no placement to set.
+    let _ = reader.world.set_placement(guid, group, own);
+}
+
 pub(in crate::saved_native_reader) fn retire(reader: &mut Reader, id: u64) {
     // Occupants and possessions in their inventory survive demolition.
     // Move any such survivors to the global manager in native roster order.
@@ -194,9 +208,8 @@ pub(in crate::saved_native_reader) fn retire(reader: &mut Reader, id: u64) {
         } else {
             lot_roster::transfer_saved(reader, guid, global);
         }
-        if let Some(location) = reader.locations.get_mut(&guid).filter(|loc| loc.lot == id) {
-            location.lot = 0;
-            location.room = Some(-1);
+        if reader.locations.get(&guid).is_some_and(|loc| loc.lot == id) {
+            leave_lots(reader, guid);
         }
     }
     // A visiting Sim stays with the manager of her home.
@@ -207,10 +220,7 @@ pub(in crate::saved_native_reader) fn retire(reader: &mut Reader, id: u64) {
     let mut visitors: Vec<_> = visitors.map(|(&guid, _)| guid).collect();
     visitors.sort_unstable();
     for guid in visitors {
-        if let Some(location) = reader.locations.get_mut(&guid) {
-            location.lot = 0;
-            location.room = Some(-1);
-        }
+        leave_lots(reader, guid);
     }
     reader.lot_ids.remove(&id);
     reader.lot_state.remove(&id);
