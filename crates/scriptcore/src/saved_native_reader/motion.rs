@@ -381,6 +381,15 @@ pub(super) fn place_shapes(reader: &mut Reader, guid: u64, anywhere: bool) {
 #[cfg(native_stubs)]
 fn build_anew(reader: &mut Reader, guid: u64, lot: Option<u64>, level: Option<i32>) {
     let after = reader.world.world_pose(guid);
+    // Outside every lot the caller registers a world footprint.
+    if let (Some(0), Some(routing)) = (lot, reader.routing.as_mut()) {
+        if routing.clear_lot_shapes(guid).is_ok() {
+            if let (Some(poses), Some(after)) = (reader.shape_poses.get_mut(&guid), after) {
+                poses.registered = after;
+            }
+            return;
+        }
+    }
     let built = match (after, lot, level) {
         (None, ..) => Err("no_pose"),
         (_, None | Some(0), _) => Err("no_lot"),

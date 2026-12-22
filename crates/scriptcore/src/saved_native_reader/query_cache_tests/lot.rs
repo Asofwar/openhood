@@ -4,6 +4,8 @@ use super::*;
 use anyhow::Context;
 use oh_world::native_objects;
 
+mod loaded;
+
 fn member(guid: u64, parent: Option<u64>) -> NativeObjectState {
     let mut object = placed(guid, [0.5, 0.0, 0.5], Default::default(), parent);
     object.group = LOTS[0];

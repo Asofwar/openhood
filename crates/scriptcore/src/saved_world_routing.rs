@@ -467,6 +467,21 @@ impl SavedWorldRouting {
         others || shapes.next().is_some()
     }
 
+    /// Leaves the owner without a shape on every lot.
+    #[cfg(native_stubs)]
+    #[track_caller]
+    pub(crate) fn clear_lot_shapes(&mut self, owner: u64) -> Result<(), &'static str> {
+        let home = self.owned_shapes(owner).next().map(|(lot, _)| lot);
+        if let Some(home) = home {
+            // An empty registration keeps the saved ones away.
+            self.register_created(owner, (home, 0), Vec::new())?;
+        } else {
+            self.mark_shapes_stale(owner);
+            self.stale_shapes.remove(&owner);
+        }
+        Ok(())
+    }
+
     fn only_shape(&self, owner: u64) -> Result<(u64, &lot_routing::ObjectShape), &'static str> {
         let mut shapes = self.owned_shapes(owner);
         match (shapes.next(), shapes.next()) {
@@ -635,6 +650,10 @@ impl SavedWorldRouting {
             return Err("non_finite");
         }
         if lot == home && !spaces.contradicts_placement_level(owner, level) {
+            // An outline replaces the first group only.
+            if self.outgrows_carry(owner) {
+                return Err("several_groups");
+            }
             return Ok(Registration::Saved(key, outline));
         }
         if !self.shape_spaces.contains_key(&lot) {
