@@ -9,7 +9,11 @@ use anyhow::{anyhow, ensure, Context, Result};
 
 use super::{lot_roster, lot_state, Reader};
 use crate::{
-    saved_native_reader::{destroy_dynamic_in, destroy_saved_in, INITIALIZING_READER, READERS},
+    saved_native_reader::{
+        destroy_dynamic_in, destroy_saved_in,
+        location_events::{finish_removed, lot_before_destruction, Removed},
+        INITIALIZING_READER, READERS,
+    },
     saved_world_routing::ClearedLot,
 };
 
@@ -95,7 +99,7 @@ impl Removal {
         reader: &mut Reader,
         id: u64,
         replacement: Option<ClearedLot>,
-        proxies: &mut Vec<u64>,
+        proxies: &mut Vec<Removed>,
     ) -> Result<()> {
         if let Some(routing) = reader.routing.as_mut() {
             routing.clear_building(id, &self.owners, replacement);
@@ -110,6 +114,7 @@ impl Removal {
         reader.query_revision = reader.query_revision.wrapping_add(1);
         lot_state::worth::invalidate(reader, id);
         for guid in self.order {
+            let lot = lot_before_destruction(reader, guid);
             let remove = if reader.dynamic.contains_key(&guid) {
                 destroy_dynamic_in(reader, guid)
             } else {
@@ -117,19 +122,15 @@ impl Removal {
             }
             .context("could not release lot object")?;
             if remove {
-                proxies.push(guid);
+                proxies.push((guid, lot));
             }
         }
         Ok(())
     }
 }
 
-// Removing a proxy can immediately enter another World call.
-pub(super) fn notify(guids: Vec<u64>) {
-    crate::saved_native_reader::finish_destroyed_sounds(&guids);
-    for guid in guids {
-        crate::object_factory::remove_managed_proxy(guid, "World_BulldozeLotImpl");
-    }
+pub(super) fn notify(removed: Vec<Removed>) {
+    finish_removed(removed, "World_BulldozeLotImpl");
 }
 
 pub(crate) fn clear_objects(id: u64) -> Result<()> {

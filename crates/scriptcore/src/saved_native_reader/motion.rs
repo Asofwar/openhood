@@ -546,6 +546,84 @@ impl Placement {
     }
 }
 
+/// A manager accepted a created object at `position`: its Location takes the
+/// lot, floor and room there. Without a readable lot it stays unplaced.
+#[cfg(native_stubs)]
+pub(super) fn locate_added(reader: &mut Reader, guid: u64, manager: u64, position: [f32; 3]) {
+    let global = reader.global_object_group;
+    if manager == global {
+        return;
+    }
+    let Some(object) = reader
+        .world
+        .handle_for_guid(guid)
+        .and_then(|handle| reader.world.get(handle))
+    else {
+        return;
+    };
+    let Some(location) = object.location else {
+        return;
+    };
+    let group = object.group;
+    if let Some((location, Some(placed))) = location_at(location, manager, global, position, false)
+    {
+        if reader.world.set_placement(guid, group, location).is_some() {
+            reader.locations.insert(guid, placed);
+        }
+    }
+}
+
+/// Walls or floors of a lot changed under its objects. None of them moved, but
+/// one that now stands on another level or in another room takes its Location
+/// again. An attached object follows its root, and a route locates its
+/// follower with every step.
+#[cfg(native_stubs)]
+pub(super) fn refresh_rooms(reader: &mut Reader, lot: u64) -> anyhow::Result<()> {
+    use anyhow::Context;
+    let package = crate::save_resource_scope::active_package()?.context("missing lot package")?;
+    let rooms = crate::save_handles::RoomLocator::read(&package, lot)?;
+    let mut updates = Vec::new();
+    for (&guid, placed) in reader.locations.iter().filter(|(_, p)| p.lot == lot) {
+        if reader.routes.followers.contains_key(&guid) {
+            continue;
+        }
+        let Some(handle) = reader.world.handle_for_guid(guid) else {
+            continue;
+        };
+        let Some(object) = reader.world.get(handle) else {
+            continue;
+        };
+        let (Some(location), Some(pose)) = (object.location, object.world_transform()) else {
+            continue;
+        };
+        if object.transform.is_some_and(|t| t.parent.is_some()) {
+            continue;
+        }
+        let (location, room) = rooms.locate(pose.position, location)?;
+        if (placed.level, placed.room) == (location.level, Some(room)) {
+            continue;
+        }
+        updates.push(Placement {
+            guid,
+            handle,
+            pose: reader.world.world_pose(guid),
+            group: object.group,
+            location,
+            placed: Some(SavedPlacedLocation {
+                lot,
+                level: location.level,
+                room: Some(room),
+            }),
+            join: false,
+        });
+    }
+    updates.sort_unstable_by_key(|update| update.guid);
+    for update in updates {
+        update.apply(reader);
+    }
+    Ok(())
+}
+
 /// A manager visits attached children with Location in slot insertion order.
 /// Their room is inherited from the root. A child leaving the lot must also
 /// lose its own stored level, which becomes visible after detachment.

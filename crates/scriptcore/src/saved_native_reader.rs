@@ -330,7 +330,7 @@ pub(crate) struct Reader {
     #[cfg(native_stubs)]
     tool_history: tool_edit::History,
     global_object_group: u64,
-    pub(crate) locations: HashMap<u64, SavedPlacedLocation>,
+    pub(crate) locations: location_events::Locations,
     #[cfg(native_stubs)]
     room_markers: crate::room_markers::RoomMarkers,
     #[cfg(native_stubs)]
@@ -453,6 +453,7 @@ pub(crate) mod display_level;
 pub(crate) mod footprints;
 #[cfg(any(native_stubs, test))]
 mod line_of_sight;
+pub(crate) mod location_events;
 #[cfg(native_stubs)]
 pub(crate) mod look_at;
 #[cfg(native_stubs)]
@@ -891,7 +892,7 @@ impl SavedNativeReader {
             #[cfg(native_stubs)]
             tool_history: tool_edit::History::default(),
             global_object_group,
-            locations,
+            locations: locations.into(),
             #[cfg(native_stubs)]
             room_markers: crate::room_markers::RoomMarkers::default(),
             #[cfg(native_stubs)]
@@ -2852,6 +2853,7 @@ pub(super) fn begin_pending_adds(handle: u32) -> bool {
         return false;
     }
     reader.pending_adds_started = true;
+    location_events::start(reader);
     true
 }
 
@@ -3166,6 +3168,9 @@ pub(crate) fn add_object_to_managers(
             None
         };
         register_created_object(reader, handle, guid, manager, transform)?;
+        if transform.is_some() {
+            motion::locate_added(reader, guid, manager, position);
+        }
         Some(scene_entry::enter(
             reader,
             guid,

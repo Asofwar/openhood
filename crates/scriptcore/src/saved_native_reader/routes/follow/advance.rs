@@ -9,7 +9,7 @@ use super::{
 };
 use crate::{
     route_event_bridge::{Event, Question},
-    saved_native_reader::{camera, record_unimplemented_in},
+    saved_native_reader::{camera, location_events, record_unimplemented_in},
     saved_routes::progress::Notice,
 };
 use oh_world::native_objects::{rotate_vector, NativeTransform};
@@ -651,6 +651,7 @@ impl Run {
                 }
             }
         };
+        location_events::flush();
         if lost {
             camera::disable_object_follow();
         }
@@ -742,6 +743,7 @@ fn advance_with(
     if !super::stairs::advance(seconds) {
         return false;
     }
+    location_events::flush();
     let Ok(runs) = runs() else {
         return false;
     };

@@ -120,7 +120,7 @@ pub(crate) fn fps() -> f32 {
 #[cfg(native_stubs)]
 pub(crate) fn dispatch_simulation(runtime: &TaskRuntime) -> bool {
     use crate::saved_native_reader::{advance_routes, component_queries::playback, update_sacs};
-    dispatch_interval(&GAME_TIME, runtime, |end, seconds, unscaled| {
+    let advanced = dispatch_interval(&GAME_TIME, runtime, |end, seconds, unscaled| {
         if seconds > 0. {
             update_sacs();
             if !advance_routes(end, seconds) {
@@ -128,7 +128,10 @@ pub(crate) fn dispatch_simulation(runtime: &TaskRuntime) -> bool {
             }
         }
         playback::advance(seconds, unscaled)
-    })
+    });
+    // Objects that the build tools or the host moved between two dispatches.
+    crate::saved_native_reader::location_events::drain();
+    advanced
 }
 
 // The live world receives the whole interval once, before the frame's tasks.

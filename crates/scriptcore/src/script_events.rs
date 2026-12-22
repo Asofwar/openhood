@@ -28,6 +28,8 @@ pub(crate) fn take_lot_events() -> Vec<(u32, u64, i32)> {
 /// Deliver lifecycle notifications only after releasing the reader and the
 /// package lock. An event handler may inspect the lot or edit it immediately.
 pub(crate) fn lot_event(event: u32, id: u64, value: i32) {
+    #[cfg(native_stubs)]
+    crate::saved_native_reader::location_events::flush();
     #[cfg(test)]
     LOT_EVENTS.with_borrow_mut(|sent| sent.push((event, id, value)));
     if let Some(callback) = LOT_EVENT.get() {
@@ -62,6 +64,23 @@ pub(crate) fn effect_finished(effect: u64) {
     EFFECT_ENDS.with_borrow_mut(|sent| sent.push(effect));
     if let Some(callback) = EFFECT_FINISHED.get() {
         callback(effect);
+    }
+}
+
+type ObjectEvent = extern "system" fn(u32, u64, u64, i32, i32);
+static OBJECT_EVENT: OnceLock<ObjectEvent> = OnceLock::new();
+
+#[no_mangle]
+pub extern "system" fn oh_world_object_event_enable_v1(callback: Option<ObjectEvent>) -> i32 {
+    i32::from(callback.is_some_and(|f| OBJECT_EVENT.set(f).is_ok()))
+}
+
+/// `OnObjectLotUpdate` (17) and `OnObjectPendingDestruction` (19), which has
+/// no level or room. The handlers move and query objects: hold no lock here.
+#[cfg(native_stubs)]
+pub(crate) fn object_event(event: u32, object: u64, lot: u64, level: i32, room: i32) {
+    if let Some(callback) = OBJECT_EVENT.get() {
+        callback(event, object, lot, level, room);
     }
 }
 

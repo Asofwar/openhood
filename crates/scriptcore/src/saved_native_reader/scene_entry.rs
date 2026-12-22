@@ -503,11 +503,11 @@ mod tests {
         )?;
         package.add(lot::floors::height_grid_key(lot), &height, false)?;
         package.add(lot::rooms::resource_key(lot), &rooms, false)?;
-        let _mount = save_resource_scope::mount_saved_world(
-            Package::from_bytes(package.finish()?)?.into(),
-            None,
-            None,
-        )?;
+        let package = Package::from_bytes(package.finish()?)?;
+        // The first package has no enclosure map, which a Location needs.
+        let complete =
+            package.with_overlay([(lot::rooms::definition_key(lot, 1), Some(rooms.clone()))])?;
+        let mount = save_resource_scope::mount_saved_world(package.into(), None, None)?;
         let _world = reader::SavedNativeReader::mount(
             NativeObjects::from_saved([])?,
             [],
@@ -559,6 +559,24 @@ mod tests {
         pump();
         assert!(frame(lot).unwrap().is_empty());
         assert_eq!(reader::destroy_dynamic(object.guid), Some(true));
+
+        // Entering the manager locates the object and tells its script.
+        drop(mount);
+        let _mount = save_resource_scope::mount_saved_world(complete.into(), None, None)?;
+        reader::location_events::start(READERS.lock().unwrap().active.as_mut().unwrap());
+        let object = reserve(false)?;
+        assert!(reader::publish_object(object));
+        assert_eq!(
+            reader::add_object_to_managers(object.guid, lot, position, [0., 0., 1.]),
+            1
+        );
+        assert_eq!(reader::object_location(object.guid), Some((lot, 0, 7)));
+        let update =
+            reader::location_events::next(READERS.lock().unwrap().active.as_mut().unwrap());
+        assert_eq!(
+            update.map(|u| (u.object, u.lot, u.level, u.room)),
+            Some((object.guid, lot, 0, 7))
+        );
         Ok(())
     }
 

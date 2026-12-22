@@ -136,8 +136,8 @@ mod tests {
     use crate::{
         save_resource_scope::mount_saved_world,
         saved_native_reader::{
-            manager_of_object, SavedLotBinding, SavedNativeReader, SavedPlacedLocation, READERS,
-            TEST_WORLD,
+            location_events, manager_of_object, SavedLotBinding, SavedNativeReader,
+            SavedPlacedLocation, READERS, TEST_WORLD,
         },
     };
     use oh_world::native_objects::{
@@ -285,6 +285,20 @@ mod tests {
             Some(EDGE_LOT)
         );
         let rotation = [0., 0., 0., 1.];
+        assert!(super::apply(reader, 1, [1., 5., 1.4], rotation).is_ok());
+        location_events::start(reader);
+        let mut updates = |z| {
+            assert!(super::apply(reader, 1, [1., 5., z], rotation).is_ok());
+            std::iter::from_fn(|| location_events::next(reader))
+                .map(|update| (update.object, update.lot))
+                .collect::<Vec<_>>()
+        };
+        // A step within the lot tells the scripts nothing; crossing its edge
+        // does, in the same step, although the route goes on.
+        assert_eq!(updates(1.5), []);
+        assert_eq!(updates(2.001), [(1, 0)]);
+        assert_eq!(updates(2.1), []);
+        assert_eq!(updates(1.5), [(1, EDGE_LOT)]);
         assert!(super::apply(reader, 1, [1., 5., 2.001], rotation).is_ok());
         assert_eq!(
             reader.locations[&1],

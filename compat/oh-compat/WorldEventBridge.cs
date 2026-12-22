@@ -75,6 +75,35 @@ namespace OpenHood.Compat
         }
 
         [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+        private delegate void ObjectEvent(uint id, ulong target, ulong lot, int level, int room);
+        private static readonly ObjectEvent objectEvent = DispatchObjectEvent;
+
+        [DllImport("OpenHoodTaskBridge", EntryPoint = "oh_world_object_event_enable_v1", ExactSpelling = true)]
+        private static extern int EnableObjectEvent(IntPtr callback);
+
+        // OnObjectLotUpdate and OnObjectPendingDestruction. The scripts keep
+        // GameObject.LotCurrent by these two notifications alone.
+        private static void DispatchObjectEvent(uint id, ulong target, ulong lot, int level, int room)
+        {
+            try
+            {
+                object result;
+                object[] arguments;
+                switch (id)
+                {
+                    case 17: arguments = new object[] { target, lot, level, room }; break;
+                    case 19: arguments = new object[] { target, lot }; break;
+                    default: return;
+                }
+                Invoke(world, id, arguments, out result);
+            }
+            catch (Exception error)
+            {
+                Console.Error.WriteLine("Object event " + id + " failed. " + (error.InnerException ?? error));
+            }
+        }
+
+        [UnmanagedFunctionPointer(CallingConvention.Winapi)]
         private delegate int Intersection(ulong owner, ulong other, IntPtr transform);
         private static readonly Intersection intersection = AllowIntersection;
 
@@ -267,6 +296,8 @@ namespace OpenHood.Compat
                 throw new InvalidOperationException("Unable to bind world events.");
             if (EnableLotEvent(Marshal.GetFunctionPointerForDelegate(lotEvent)) != 1)
                 throw new InvalidOperationException("Unable to bind lot events.");
+            if (EnableObjectEvent(Marshal.GetFunctionPointerForDelegate(objectEvent)) != 1)
+                throw new InvalidOperationException("Unable to bind object events.");
             if (EnableIntersection(Marshal.GetFunctionPointerForDelegate(intersection)) != 1)
                 throw new InvalidOperationException("Unable to bind the placement callback.");
             if (EnableTools(Marshal.GetFunctionPointerForDelegate(toolRegistration),

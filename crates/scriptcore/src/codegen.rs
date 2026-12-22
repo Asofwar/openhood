@@ -4500,6 +4500,11 @@ fn emit_function(output: &mut String, import: &ValidatedImport, symbol: &str, in
         "    #[cfg(feature = \"tracy\")]\n    let _profile = crate::profile::native_call({zone:?});"
     )
     .unwrap();
+    // Locals drop in reverse order: the body has released its locks and the
+    // profile entry is closed when the queued location updates go out.
+    output.push_str(
+        "    let _location_updates = crate::saved_native_reader::location_events::OnReturn;\n",
+    );
     writeln!(
         output,
         "    let _native_profile = crate::native_profile::enter({index}, {:?}, {:?});",

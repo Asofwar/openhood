@@ -2,8 +2,11 @@
 //! Joining keeps the first owner in manager order. Splitting reserves one new
 //! object per instance before retiring the old group.
 use super::super::{
-    destroy_dynamic_in, destroy_saved_in, lot_roster, manager_of_object, object_clone,
-    plant_bounds, route_candidates::Tree, transform_rows, Reader, SavedPlacedLocation, READERS,
+    destroy_dynamic_in, destroy_saved_in,
+    location_events::{finish_removed, lot_before_destruction, Removed},
+    lot_roster, manager_of_object, object_clone, plant_bounds,
+    route_candidates::Tree,
+    transform_rows, Reader, SavedPlacedLocation, READERS,
 };
 use crate::save_handles::LotRooms;
 use oh_dbpf::Tgi;
@@ -158,21 +161,23 @@ fn update(reader: &mut Reader, owner: &Owner) {
 
 /// Drop the old footprint before leaving its manager. No managed callback
 /// runs while the reader owns the object table.
-fn retire(reader: &mut Reader, guid: u64) -> Option<bool> {
+fn retire(reader: &mut Reader, guid: u64) -> Option<Option<Removed>> {
+    let lot = lot_before_destruction(reader, guid);
     if let Some(routing) = reader.routing.as_mut() {
         if routing.has_owner(guid) && !routing.remove_owner_shapes(guid) {
             return None;
         }
     }
     reader.footprint_lag.remove(&guid);
-    if reader.dynamic.contains_key(&guid) {
+    let proxy = if reader.dynamic.contains_key(&guid) {
         destroy_dynamic_in(reader, guid)
     } else {
         destroy_saved_in(reader, guid).ok().flatten()
-    }
+    }?;
+    Some(proxy.then_some((guid, lot)))
 }
 
-fn join(reader: &mut Reader, lot: u64, owners: Vec<Owner>) -> Vec<u64> {
+fn join(reader: &mut Reader, lot: u64, owners: Vec<Owner>) -> Vec<Removed> {
     let mut groups: BTreeMap<Bucket, Owner> = BTreeMap::new();
     let mut removals = Vec::new();
     let mut changed = std::collections::BTreeSet::new();
@@ -185,9 +190,7 @@ fn join(reader: &mut Reader, lot: u64, owners: Vec<Owner>) -> Vec<u64> {
                 let Some(proxy) = retire(reader, owner.guid) else {
                     continue;
                 };
-                if proxy {
-                    removals.push(owner.guid)
-                }
+                removals.extend(proxy);
                 changed.insert(owner.bucket);
                 entry.get_mut().instances.extend(owner.instances);
             }
@@ -239,7 +242,7 @@ fn expand(world: u32, lot: u64, owner: Owner, rooms: &LotRooms) {
             instances: vec![row],
         });
     }
-    let commit = || -> Option<bool> {
+    let commit = || -> Option<Option<Removed>> {
         if created.len() != owner.instances.len() {
             return None;
         }
@@ -263,11 +266,7 @@ fn expand(world: u32, lot: u64, owner: Owner, rooms: &LotRooms) {
         Some(proxy)
     };
     match commit() {
-        Some(true) => {
-            super::super::finish_destroyed_sounds(&[owner.guid]);
-            crate::object_factory::remove_managed_proxy(owner.guid, ENTRY)
-        }
-        Some(false) => {}
+        Some(removed) => finish_removed(removed.into_iter().collect(), ENTRY),
         None => {
             for single in created.into_iter().rev() {
                 crate::object_factory::destroy(single.guid);
@@ -291,10 +290,7 @@ pub(crate) fn cluster(lot: u64, enabled: bool) {
         if enabled {
             let removed = join(reader, lot, owners);
             drop(readers);
-            super::super::finish_destroyed_sounds(&removed);
-            for guid in removed {
-                crate::object_factory::remove_managed_proxy(guid, ENTRY)
-            }
+            finish_removed(removed, ENTRY);
             return;
         }
         (reader.handle, owners)

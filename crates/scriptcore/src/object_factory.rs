@@ -190,6 +190,7 @@ pub(crate) fn destroy(guid: u64) {
             return;
         }
     }
+    reader::location_events::pending_destruction(guid);
     // Standalone Swarm objects have native Effect and Transform but no ScriptProxy.
     let removed = match reader::destroy_dynamic(guid) {
         Some(remove_proxy) => Ok(Some(remove_proxy)),
