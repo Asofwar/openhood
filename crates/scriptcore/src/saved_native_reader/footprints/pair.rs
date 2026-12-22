@@ -108,7 +108,7 @@ fn body(
     let Some((item, _)) = sim_shape(r, id).and_then(|shape| sight::sim_record(r, id, shape)) else {
         return Ok(vec![]);
     };
-    let pos = r.world.world_pose(id).ok_or(Unsupported)?.position;
+    let pos = r.world.transform_pose(id).ok_or(Unsupported)?.position;
     if world.body_level(lot, pos)? != level {
         return Ok(vec![]);
     }

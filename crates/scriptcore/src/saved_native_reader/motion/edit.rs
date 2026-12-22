@@ -158,10 +158,12 @@ fn update_location(reader: &mut Reader, guid: u64) {
         Ok(None) => {
             reader.locations.remove(&guid);
         }
-        Err(check) => {
-            crate::saved_native_reader::refuse_place_in(reader, "OnObjectLotUpdate", guid, &check);
+        Err((entry, check)) => {
+            crate::saved_native_reader::refuse_place_in(reader, entry, guid, &check);
+            return;
         }
     }
+    super::place_children(reader, guid);
 }
 
 fn levelled(pose: NativeTransform) -> Option<NativeTransform> {

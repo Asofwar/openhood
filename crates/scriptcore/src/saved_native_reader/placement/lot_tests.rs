@@ -411,6 +411,8 @@ fn with_lot_kind(frame: [f32; 4], houseboat: bool, run: impl FnOnce(&Package)) {
 struct Scene<'a> {
     /// World position of the Sim (GUID 7).
     sim: [f32; 3],
+    /// Where the frame of the Sim's group was when its pose was stored.
+    sim_origin: [f32; 3],
     /// The lot's saved modular stairs resource.
     stairs: Option<&'a [u8]>,
     /// A resource the save package lacks.
@@ -437,6 +439,7 @@ impl Default for Scene<'_> {
     fn default() -> Self {
         Self {
             sim: [8., 5., 6.],
+            sim_origin: [0.; 3],
             stairs: None,
             missing: None,
             cover: None,
@@ -482,7 +485,7 @@ fn with_lot_scene(frame: [f32; 4], houseboat: bool, scene: &Scene, run: impl FnO
     let sim = NativeObjectState {
         guid: 7,
         group: 2,
-        group_origin: [0.; 3],
+        group_origin: scene.sim_origin,
         group_heading: 0.,
         destination_frame: Some(NativeGroupFrame::default()),
         spatial: NativeSpatialComponents {
@@ -502,7 +505,7 @@ fn with_lot_scene(frame: [f32; 4], houseboat: bool, scene: &Scene, run: impl FnO
         slot_resource: None,
         managed_record: Some(1),
         transform: Some(NativeTransform {
-            position: scene.sim,
+            position: [0, 1, 2].map(|i| scene.sim[i] + scene.sim_origin[i]),
             rotation: [0., 0., 0., 1.],
             parent: None,
         }),
@@ -515,6 +518,7 @@ fn with_lot_scene(frame: [f32; 4], houseboat: bool, scene: &Scene, run: impl FnO
     };
     let furniture = NativeObjectState {
         guid: 8,
+        group_origin: [0.; 3],
         group: LOT,
         spatial: NativeSpatialComponents {
             footprint: true,

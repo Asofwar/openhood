@@ -445,9 +445,12 @@ fn the_terrain_beside_the_lot_gives_a_sim_its_level() {
 /// A body without a known shape matters only where the largest one reaches.
 #[test]
 fn a_sim_of_unknown_shape_leaves_distant_areas_answered() {
-    for (x, known) in [(5.9, true), (3., false)] {
+    // The distance counts from the place in the world, also when the pose was
+    // stored before its group moved.
+    for (x, origin, known) in [(5.9, 0., true), (3., 0., false), (3., 20., false)] {
         let scene = Scene {
             sim: [x, 5., 2.5],
+            sim_origin: [origin, 0., 0.],
             ..Scene::default()
         };
         with_lot_scene(FRAME, false, &scene, |_| {
@@ -529,7 +532,6 @@ fn a_stair_picked_near_its_top_is_not_the_flight_above() {
 /// more than halfway up to the next floor.
 #[test]
 fn a_pair_meets_the_body_of_a_sim_beside_the_lot_and_in_the_air() {
-    use crate::saved_native_reader::footprints::pair;
     crate::script_events::oh_world_intersection_enable_v1(Some(overlap_answer));
     for (sim, place, touched) in [
         ([0.5, 5., 4.1], [0.5, 5., 3.5], true),
@@ -545,28 +547,50 @@ fn a_pair_meets_the_body_of_a_sim_beside_the_lot_and_in_the_air() {
         };
         with_lot_scene(FRAME, false, &scene, |_| {
             let jig = jig(FREE_MODEL);
-            let [x, y, z] = place;
-            let mut matrix = [0.; 16];
-            for (at, value) in [
-                (0, 1.),
-                (5, 1.),
-                (10, 1.),
-                (12, x),
-                (13, y),
-                (14, z),
-                (15, 1.),
-            ] {
-                matrix[at] = value;
-            }
-            crate::display_levels::set_active(LOT);
-            let met = pair::test(jig, 7, Some(matrix));
-            crate::display_levels::reset();
-            let asked = std::mem::take(&mut OVERLAP_ANSWER.lock().unwrap().1);
-            assert_eq!(
-                (met == 1, asked.len()),
-                (touched, usize::from(touched)),
-                "{sim:?}"
-            );
+            assert_eq!(pair_meets(jig, 7, place), touched, "{sim:?}");
+        });
+    }
+}
+
+/// Whether the jig at an unturned pose meets a body, whose script then says no.
+fn pair_meets(jig: u64, other: u64, [x, y, z]: [f32; 3]) -> bool {
+    let mut matrix = [0.; 16];
+    for (at, value) in [
+        (0, 1.),
+        (5, 1.),
+        (10, 1.),
+        (12, x),
+        (13, y),
+        (14, z),
+        (15, 1.),
+    ] {
+        matrix[at] = value;
+    }
+    crate::display_levels::set_active(LOT);
+    let met = crate::saved_native_reader::footprints::pair::test(jig, other, Some(matrix));
+    crate::display_levels::reset();
+    let asked = std::mem::take(&mut OVERLAP_ANSWER.lock().unwrap().1);
+    assert_eq!(asked.len(), usize::from(met == 1));
+    met == 1
+}
+
+/// An animated bone shows a held Sim on the next storey. Its body stays at the
+/// static frame of the link, and so does its level.
+#[test]
+fn a_pair_takes_the_level_of_a_held_sim_from_its_transform() {
+    crate::script_events::oh_world_intersection_enable_v1(Some(overlap_answer));
+    let scene = Scene {
+        replaced: upper_storey(),
+        ..Scene::default()
+    };
+    for (own, shown, touched) in [(0.4, 3.4, true), (3.4, 0.4, false)] {
+        with_lot_scene(FRAME, false, &scene, |_| {
+            let jig = jig(FREE_MODEL);
+            let holder = slot_holder(None);
+            stand(holder, [3.5, 5., 1.5]);
+            let dog = small_dog();
+            hold(dog, holder, true, [0., shown, 0.], Some([0., own, 0.]));
+            assert_eq!(pair_meets(jig, dog, [3.5, 5., 1.5]), touched, "{own}");
         });
     }
 }
@@ -1444,6 +1468,104 @@ fn an_object_just_outside_the_edge_of_a_lot_stands_on_no_lot() {
     }
 }
 
+/// The manager of a point is the one lot whose own frame holds it, in every
+/// installed world: at the middle of each lot and on both sides of its
+/// borders, within the centimetre where the frame decides and beyond it.
+#[test]
+#[ignore = "requires an installed game in OPENHOOD_GAME_DIR"]
+fn the_lots_of_every_installed_world_are_found_by_their_own_frames() {
+    use crate::saved_native_reader::manager_for_position;
+    use std::path::{Path, PathBuf};
+    const GLOBAL: u64 = 1;
+    fn worlds(dir: &Path, found: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.extension().is_some_and(|kind| kind == "world") {
+                found.push(path);
+            }
+        }
+    }
+    let game = PathBuf::from(std::env::var_os("OPENHOOD_GAME_DIR").unwrap());
+    let mut files = Vec::new();
+    for root in std::fs::read_dir(&game).unwrap().flatten() {
+        let shared = root.path().join("GameData/Shared/NonPackaged/Worlds");
+        worlds(&shared, &mut files);
+    }
+    worlds(&game.join("GameData/Shared/NonPackaged/Worlds"), &mut files);
+    files.sort();
+    assert!(!files.is_empty());
+    let mut wrong = Vec::new();
+    for file in files {
+        let package = std::sync::Arc::new(Package::open(&file).unwrap());
+        let mount = crate::save_resource_scope::mount_saved_world(package.clone(), None, None);
+        let _mount = mount.unwrap();
+        let mut routing =
+            crate::saved_world_routing::SavedWorldRouting::shoreline_fixture_on(0).unwrap();
+        routing.lots = Vec::from_iter(
+            package
+                .entries()
+                .iter()
+                .filter(|entry| entry.tgi.type_id == types::LOT_LOCATION)
+                .map(|entry| {
+                    let bytes = package.read(entry).unwrap();
+                    oh_formats::lot_routing::parse(&bytes).unwrap().placement()
+                }),
+        );
+        let (mut odd, mut shared, mut points) = (0, 0, 0);
+        for lot in &routing.lots {
+            let id = lot.id();
+            let [min_x, min_z, max_x, max_z] = lot.local_bounds();
+            if [min_x, min_z] != [-0.5; 2] {
+                odd += 1;
+                println!("{id:016X} {:?}", lot.local_bounds());
+            }
+            let (width, depth) = (max_x.floor(), max_z.floor());
+            let middle = [width / 2., depth / 2.];
+            let mut asked = vec![middle];
+            for off in [-0.3, -0.02, -0.005, 0., 0.005, 0.02] {
+                asked.extend([
+                    [off, middle[1]],
+                    [width - off, middle[1]],
+                    [middle[0], off],
+                    [middle[0], depth - off],
+                ]);
+            }
+            for [x, z] in asked {
+                let point = lot.local_to_world([x, 0., z]);
+                let near = routing.lots.iter().filter(|other| {
+                    let [x, _, z] = other.world_to_local(point);
+                    let [.., max_x, max_z] = other.local_bounds();
+                    x > -2. && z > -2. && x < max_x + 2. && z < max_z + 2.
+                });
+                let holding = Vec::from_iter(near.map(|lot| lot.id()).filter(|&id| {
+                    crate::save_handles::lot_frame_holds(&package, id, point).unwrap()
+                }));
+                let expected = match holding[..] {
+                    [] => Some(GLOBAL),
+                    [lot] => Some(lot),
+                    _ => None,
+                };
+                points += 1;
+                shared += usize::from(holding.len() > 1);
+                let known = std::collections::BTreeSet::new();
+                let found = manager_for_position(GLOBAL, &known, Some(&routing), 0, point);
+                if found != expected {
+                    wrong.push(format!("{id:016X} {x} {z}: {found:X?}, not {expected:X?}"));
+                }
+            }
+        }
+        let name = file.file_stem().unwrap().to_string_lossy();
+        let lots = routing.lots.len();
+        println!("{name}: lots={lots} odd={odd} points={points} on_two_lots={shared}");
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} {:#?}",
+        wrong.len(),
+        wrong.iter().take(20)
+    );
+}
+
 /// A Sim takes a book from a shelf and puts it back: once let go, the book
 /// stands on the lot, though the global manager still holds it.
 #[test]
@@ -1568,7 +1690,7 @@ fn a_release_on_an_unreadable_lot_is_refused_by_name() {
             assert_eq!(detach_from_parent(8), 1);
             let readers = READERS.lock().unwrap();
             let reader = readers.active.as_ref().unwrap();
-            let counted = reader.unimplemented.get("OnObjectLotUpdate");
+            let counted = reader.unimplemented.get("OnObjectLotUpdate_Floor");
             assert_eq!(counted.copied().unwrap_or(0), refused);
             let placed = &reader.locations[&8];
             assert_eq!((placed.lot, placed.level), (LOT, refused as i32));
