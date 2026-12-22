@@ -167,7 +167,8 @@ fn installed_packages_probe_rle_texture_candidates() -> anyhow::Result<()> {
     let mut candidates = BTreeMap::new();
     for source in install.sources() {
         let package = Package::open(source.path())?;
-        for entry in package.entries() {
+        // An entry without a stream only hides an older resource.
+        for entry in package.entries().iter().filter(|entry| entry.has_stream()) {
             let bytes = package.read(entry)?;
             inspected += 1;
             let kind = entry.tgi.type_id;
