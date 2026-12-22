@@ -45,6 +45,8 @@ const EXPLICIT: u32 = 0x100;
 const CONTROL_ACTIVE_ACTORS: u32 = 1;
 /// A graph with this flag holds the last pose of its clips.
 const HOLD_POSES: u32 = 8;
+/// A clip of this priority holds its pose on an object that has SACS.
+const HELD_PRIORITY: u32 = 10_000;
 
 /// `Play` and `Stop` nodes: which clip of an entry leads it. Both bits
 /// together leave the choice to the other nodes.
@@ -1794,7 +1796,8 @@ impl SavedDriver {
                                 mirrored: mirrored.contains(&actor),
                                 mask: *mask,
                                 names,
-                                holds_pose: self.graph.flags & HOLD_POSES != 0,
+                                holds_pose: self.graph.flags & HOLD_POSES != 0
+                                    || priority == HELD_PRIORITY && props.has_sacs(object),
                                 ..ActiveClip::default()
                             }),
                         }
