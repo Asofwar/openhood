@@ -3515,6 +3515,56 @@ mod tests {
         Ok(())
     }
 
+    /// Two Sims of the save stood beside these flights for 48 game hours:
+    /// without slots a flight has no lanes and its script reports it as full.
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE"]
+    fn the_lanes_of_a_saved_stair_are_named_placed_and_free() -> Result<()> {
+        extern "system" fn no_xml(_: *const u8, _: usize) -> *mut std::ffi::c_void {
+            std::ptr::null_mut()
+        }
+        assert_eq!(crate::resources::oh_xml_enable(Some(no_xml)), 1);
+        let path = std::env::var_os("OPENHOOD_BOOT_SAVE").context("missing save slot")?;
+        let slot = IndexedSaveSlot::open(std::path::Path::new(&path))?;
+        let bytes = slot.active_world_objects()?;
+        let graph = save_objects::parse(&bytes)?;
+        let saved = saved_world_objects::parse(slot.active_world(), &graph)?;
+        let identity = crate::world_name::for_save(&slot).ok();
+        let _mount =
+            save_resource_scope::mount_saved_world(slot.active_world_package(), identity, None)?;
+        let staged = stage_native_world(saved, &slot, &graph)?;
+        staged
+            .reader
+            .initialize_grid(slot.active_world(), identity)?;
+        const BOTTOM: u32 = 0xc6fb_8b48;
+        const TOP: u32 = 0x77c9_99b6;
+        const HUMAN_ADULT: u32 = 0x120;
+        for (stair, sim, height) in [
+            (0xAE66_0050_4B91_0890, 0x8B09_0051_4BB8_3AB0, 3.),
+            (0xAE66_0050_4B91_68C0, 0x8B09_0051_4BB8_3C80, 0.75),
+        ] {
+            let slots = crate::saved_native_reader::rooms::stair_slots(stair)?;
+            assert_eq!(slots.len(), 4);
+            let place = |name, exit| crate::slots::slot_position(stair, name, HUMAN_ADULT, exit);
+            let (top, bottom) = (place(TOP, 0), place(BOTTOM, 1));
+            assert!((top[1] - bottom[1] - height).abs() < 0.01);
+            for (name, exit) in [(TOP, false), (BOTTOM, true)] {
+                let answer = crate::saved_native_reader::slot_obstruction(
+                    stair,
+                    name,
+                    false,
+                    [4 << 32, 0],
+                    sim,
+                    HUMAN_ADULT,
+                    exit,
+                );
+                assert_eq!(answer, 0, "{stair:016X} {name:08X}");
+            }
+        }
+        assert!(staged.reader.unsupported_calls()?.is_empty());
+        Ok(())
+    }
+
     /// The `walk-ad` stop at tick 7247: a Sim looks at another one through
     /// a wall one metre beside a window. The window box does not cover the
     /// hit, so the wall ends the line.

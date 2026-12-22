@@ -183,24 +183,37 @@ fn names_with(
     category: SlotCategory,
     allocate: fn(&[u32]) -> Result<*mut c_void>,
 ) -> *mut c_void {
-    let Some(key) = saved_native_reader::object_slot_resource(guid) else {
-        return ptr::null_mut();
-    };
+    let key = saved_native_reader::object_slot_resource(guid);
     // An absent table is not a failure: the component simply has no static slots.
-    let result = find_slot_resource(key, |bytes| name_array(&category, Some(bytes), allocate))
-        .map(|buffer| buffer.unwrap_or(ptr::null_mut()));
+    let result = match (key, &category) {
+        (Some(key), _) => {
+            find_slot_resource(key, |bytes| name_array(&category, Some(bytes), allocate))
+                .map(|buffer| buffer.unwrap_or(ptr::null_mut()))
+        }
+        (None, SlotCategory::Routing) => stair_names(guid, allocate),
+        (None, SlotCategory::Containment) => Ok(ptr::null_mut()),
+    };
     match result {
         Ok(buffer) => buffer,
         Err(error) => {
             let _ = writeln!(
                 io::stdout().lock(),
-                "BOOT_STAGE\t{} for {guid:016X} from {key} failed: {error:#}",
-                category.entry_point()
+                "BOOT_STAGE\t{} for {guid:016X} from {} failed: {error:#}",
+                category.entry_point(),
+                key.map_or_else(|| String::from("the lot's stairs"), |key| key.to_string())
             );
             saved_native_reader::record_unimplemented(category.entry_point());
             ptr::null_mut()
         }
     }
+}
+
+fn stair_names(guid: u64, allocate: fn(&[u32]) -> Result<*mut c_void>) -> Result<*mut c_void> {
+    let slots = saved_native_reader::rooms::stair_slots(guid)?;
+    if slots.is_empty() {
+        return Ok(ptr::null_mut());
+    }
+    allocate(&slots.iter().map(|slot| slot.name_hash).collect::<Vec<_>>())
 }
 
 const IDENTITY: [[f32; 4]; 4] = [
@@ -218,10 +231,16 @@ fn slot_frame(guid: u64, name: u32) -> Result<Option<[[f32; 4]; 4]>> {
     let Some((key, pose)) = saved_native_reader::object_slot_pose(guid) else {
         return Ok(None);
     };
-    let Some(slot) = find_slot_resource(key, |bytes| {
-        Ok(lot::parse_slot_table(bytes)?.named_slot(name).copied())
-    })?
-    .flatten() else {
+    let slot = match key {
+        Some(key) => find_slot_resource(key, |bytes| {
+            Ok(lot::parse_slot_table(bytes)?.named_slot(name).copied())
+        })?
+        .flatten(),
+        None => saved_native_reader::rooms::stair_slots(guid)?
+            .into_iter()
+            .find(|slot| slot.name_hash == name),
+    };
+    let Some(slot) = slot else {
         return Ok(None);
     };
     let pose = pose.context("unresolved slot owner pose")?;

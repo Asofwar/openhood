@@ -20,6 +20,8 @@ use crate::route_plan::Unsupported;
 mod obstruction;
 mod ray;
 mod shell;
+#[cfg(native_stubs)]
+mod stairs;
 
 type Matrix = [[f32; 4]; 4];
 
@@ -159,6 +161,13 @@ impl SavedSearchWorld<'_> {
             .and_then(|handle| self.objects.get(handle))
             .and_then(|state| state.slot_resource)
         else {
+            #[cfg(native_stubs)]
+            {
+                let rows = self.stair_slots(object)?;
+                if !rows.is_empty() {
+                    return read(&rows);
+                }
+            }
             return Ok(None);
         };
         let mut tables = self.slots.tables.borrow_mut();

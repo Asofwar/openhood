@@ -2170,12 +2170,15 @@ pub(super) fn attach_effect_to_slot(
 #[cfg(native_stubs)]
 pub(super) fn object_slot_pose(
     guid: u64,
-) -> Option<(Tgi, Option<oh_world::native_objects::NativeWorldPose>)> {
+) -> Option<(
+    Option<Tgi>,
+    Option<oh_world::native_objects::NativeWorldPose>,
+)> {
     let readers = READERS.lock().ok()?;
     let world = &readers.active.as_ref()?.world;
     let object = world.get(world.handle_for_guid(guid)?)?;
     object.transform?;
-    Some((object.slot_resource?, world.world_pose(guid)))
+    Some((object.slot_resource, world.world_pose(guid)))
 }
 
 #[cfg(native_stubs)]
