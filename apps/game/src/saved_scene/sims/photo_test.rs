@@ -69,7 +69,7 @@ fn a_photo_frames_a_posed_offscreen_actor_without_advancing_the_live_view() -> R
             last: None,
         },
     );
-    renderer.lots.insert(5, (1, lot, scene));
+    renderer.lots.insert(5, (Default::default(), lot, scene));
     let directions = [(0., 1.); 12];
     assert!(renderer.capture_photo(5, 1, &[guid], None).is_err());
     assert!(renderer.capture_photo(5, 0, &[], None).is_err());

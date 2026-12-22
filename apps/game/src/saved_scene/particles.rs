@@ -969,7 +969,8 @@ mod tests {
         let mut gpu = SavedSceneRenderer::open()?;
         let started = Instant::now();
         loop {
-            let frame = gpu.draw(&game, &selected, 0, Some((live, None)))?;
+            gpu.open_now(&game, &selected, Some(live))?;
+            let frame = gpu.draw(&game, &selected, Some((live, None)))?;
             let status = &frame.status;
             if status.drawn > 0 && status.object_draw_calls > 0 {
                 let (_, lot, ..) = &gpu.lots[&selected.key.instance];

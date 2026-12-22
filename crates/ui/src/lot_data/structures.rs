@@ -143,6 +143,18 @@ impl Structures {
         &self.parts
     }
 
+    /// The textures [`Self::upload`] asks for, prepared on several threads.
+    /// It finds the map short of some after `stop`.
+    pub(super) fn prepare_textures(
+        &self,
+        threads: usize,
+        stop: &std::sync::atomic::AtomicBool,
+        prepare: impl Fn(Tgi) -> Result<PreparedTexture> + Sync,
+    ) -> BTreeMap<Tgi, Result<PreparedTexture>> {
+        let used = self.parts.iter().map(|part| part.material).collect();
+        super::prepare_lot_textures(&self.materials, &used, threads, stop, prepare)
+    }
+
     /// Uploads static draw ranges and their materials, using color fallback on lookup errors.
     pub fn upload(
         &self,

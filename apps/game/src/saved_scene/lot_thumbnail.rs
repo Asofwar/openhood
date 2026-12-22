@@ -6,6 +6,7 @@ use oh_dbpf::Tgi;
 use oh_scriptcore::lot_thumbnail_frame::{
     LotThumbnailV1, SetLotThumbnailProducerV1, SET_LOT_THUMBNAIL_PRODUCER_V1,
 };
+use oh_ui::lot_data::viewer::open_lot_with_edits;
 use std::time::{Duration, Instant};
 
 pub(super) struct Registration(SetLotThumbnailProducerV1);

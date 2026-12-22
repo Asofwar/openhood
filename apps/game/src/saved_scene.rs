@@ -1,13 +1,15 @@
 use std::{
-    collections::BTreeMap,
+    collections::{btree_map::Entry, BTreeMap},
     io::{self, Write},
     panic::{catch_unwind, AssertUnwindSafe},
     path::Path,
     sync::{
+        atomic::AtomicBool,
         mpsc::{self, Sender},
         Arc, Mutex,
     },
     thread::{self, JoinHandle},
+    time::Duration,
 };
 
 use anyhow::{ensure, Context, Result};
@@ -37,7 +39,7 @@ use oh_scriptcore::{
 };
 use oh_ui::lot_data::{
     structures::{BuildingView, RoofVisibility},
-    viewer::{open_lot_with_edits, LotFrameOptions, LotFrameStatus, LotParticles, OpenLot},
+    viewer::{open_lot_until, LotFrameOptions, LotFrameStatus, LotParticles, OpenLot},
 };
 use oh_world::lot_detail::{
     Components, Poll, Registry as LotDetails, Request as DetailRequest, Status, OBJECT, SIM,
@@ -45,6 +47,8 @@ use oh_world::lot_detail::{
 
 const FRAME_SIZE: [u32; 2] = [640, 360];
 const ASSET_BUDGET: usize = 256 * 1024 * 1024;
+/// Time a frame may solve room light for a lot that the window does not show.
+const OTHER_LOT_LIGHTING: Duration = Duration::from_millis(8);
 
 mod clocks;
 mod created_models;
@@ -54,6 +58,7 @@ mod floor_marks;
 mod hud;
 mod lot_build;
 mod lot_edits;
+mod lot_loader;
 mod lot_thumbnail;
 mod materials;
 mod media;
@@ -784,6 +789,7 @@ impl SavedSceneWorker {
                 let mut gallery = startup_thumbnails::Assets::default();
                 let mut waiting_photos = photo_queue::Waiting::default();
                 let mut kept_lot = photo_queue::Kept::default();
+                let mut classes = LotClasses::default();
                 for message in incoming {
                     match message {
                         SceneRequest::Window(source, camera, set_display, reply) => {
@@ -799,7 +805,7 @@ impl SavedSceneWorker {
                         SceneRequest::LotThumbnail(frame, reply) => {
                             let result = catch_unwind(AssertUnwindSafe(|| {
                                 let selection = selections.get(&frame.lot).context("unknown thumbnail lot")?;
-                                ensure_residential(selection)?;
+                                classes.ensure_residential(selection)?;
                                 thumbnail.render(saved_renderer(&mut renderer)?, &game, selection, live, frame)
                             })).unwrap_or_else(|_| Err(anyhow::anyhow!("lot thumbnail renderer panicked")));
                             let _ = reply.send(result);
@@ -876,6 +882,9 @@ impl SavedSceneWorker {
                             let _ = reply.send(result);
                         }
                         SceneRequest::Frame(request) => {
+                            if let Some(Ok(renderer)) = renderer.as_mut().filter(|_| request.lot_id == active_lot) {
+                                renderer.advance_loading(&game, &selections, live);
+                            }
                             if let Some(sources) = live.filter(|_| request.lot_id == active_lot) {
                                 // Before the window's frame, which then leaves its own
                                 // particle view, mosaic and screen coverage as the last.
@@ -911,7 +920,7 @@ impl SavedSceneWorker {
                                     &mut renderer,
                                     &game,
                                     selection,
-                                    revision,
+                                    live,
                                     live.map(|sources| (sources, request.world_seconds)),
                                 )?;
                                 worker_details.lock().map_err(|_| {
@@ -952,15 +961,28 @@ impl SavedSceneWorker {
                                 .and_then(|details| details.requested_revision(request.lot));
                             if current == Some(request.revision) {
                                 let selection = &selections[&request.lot];
-                                let result = ensure_residential(selection).and_then(|()| {
-                                    draw_lot(&mut renderer, &game, selection, request.revision, None)
-                                });
-                                complete_detail_frame(
-                                    &worker_details,
-                                    request,
-                                    &result,
-                                    spatial_readiness,
-                                );
+                                let result = if request.lot == active_lot {
+                                    draw_lot(&mut renderer, &game, selection, live, None).map(Some)
+                                } else {
+                                    saved_renderer(&mut renderer).and_then(|renderer| {
+                                        renderer.advance_loading(&game, &selections, live);
+                                        renderer.draw_other_lot(&game, selection, live, None)
+                                    })
+                                };
+                                match result.transpose() {
+                                    Some(result) => complete_detail_frame(
+                                        &worker_details,
+                                        request,
+                                        &result,
+                                        spatial_readiness,
+                                    ),
+                                    // The next poll of the scripts asks again.
+                                    None => {
+                                        if let Ok(mut details) = worker_details.lock() {
+                                            details.finish_frame(request, Status::Pending);
+                                        }
+                                    }
+                                }
                             }
                         }
                         SceneRequest::Nodes(request) => {
@@ -978,16 +1000,23 @@ impl SavedSceneWorker {
                                 continue;
                             }
                             drop(guard);
-                            let result = draw_lot(
-                                &mut renderer,
-                                &game,
-                                &selections[&request.lot],
-                                request.revision,
-                                live.map(|sources| (sources, None)),
-                            );
+                            let selection = &selections[&request.lot];
+                            let scan = live.map(|sources| (sources, None));
+                            let result = if request.lot == active_lot {
+                                draw_lot(&mut renderer, &game, selection, live, scan).map(Some)
+                            } else {
+                                saved_renderer(&mut renderer).and_then(|renderer| {
+                                    renderer.advance_loading(&game, &selections, live);
+                                    renderer.draw_other_lot(&game, selection, live, scan)
+                                })
+                            };
                             if let Ok(mut details) = worker_details.lock() {
                                 match result {
-                                    Ok(frame) => details.publish_nodes(request, frame.pending_nodes),
+                                    // A lot that opens anew has all its nodes to load.
+                                    Ok(frame) => details.publish_nodes(
+                                        request,
+                                        frame.map_or(SIM | OBJECT, |frame| frame.pending_nodes),
+                                    ),
                                     Err(error) => {
                                         eprintln!("Could not scan saved lot {:016X}: {error:#}", request.lot);
                                         details.fail_scan(request);
@@ -997,7 +1026,7 @@ impl SavedSceneWorker {
                         }
                         SceneRequest::Evict(lot) => {
                             if let Some(Ok(renderer)) = renderer.as_mut().filter(|_| !kept_lot.holds(lot)) {
-                                renderer.lots.remove(&lot);
+                                renderer.close_lot(lot);
                             }
                         }
                         SceneRequest::Redraw => {
@@ -1109,11 +1138,13 @@ fn draw_lot(
     renderer: &mut Option<std::result::Result<SavedSceneRenderer, String>>,
     game: &Path,
     selection: &SavedLotSelection,
-    revision: u64,
+    sources: Option<LiveSceneSources>,
     live: Option<(LiveSceneSources, Option<f32>)>,
 ) -> Result<CompletedSavedFrame> {
     let result = catch_unwind(AssertUnwindSafe(|| {
-        saved_renderer(renderer)?.draw(game, selection, revision, live)
+        let renderer = saved_renderer(renderer)?;
+        renderer.open_now(game, selection, sources)?;
+        renderer.draw(game, selection, live)
     }));
     match result {
         Ok(result) => result,
@@ -1124,16 +1155,26 @@ fn draw_lot(
     }
 }
 
-/// Opening a lot holds up the frames for seconds. Community lots may do that
-/// for a photo only, until detail loads off this thread.
-fn ensure_residential(selection: &SavedLotSelection) -> Result<()> {
-    let key = selection.key;
-    let package = oh_dbpf::Package::open(&selection.world)?;
-    let entry = package.entries().iter().find(|entry| entry.tgi == key);
-    let description = package.read(entry.context("missing saved lot description")?)?;
-    let class = oh_formats::lot::parse_description(&description)?.class;
-    ensure!(class == 0, "expected a residential lot ({key})");
-    Ok(())
+/// The class of each lot asked for, which the saved world does not change.
+#[derive(Default)]
+struct LotClasses(BTreeMap<u64, u32>);
+
+impl LotClasses {
+    /// The thumbnail of a community lot would open it on the frame thread.
+    fn ensure_residential(&mut self, selection: &SavedLotSelection) -> Result<()> {
+        let key = selection.key;
+        let class = match self.0.entry(key.instance) {
+            Entry::Occupied(class) => *class.get(),
+            Entry::Vacant(unread) => {
+                let package = oh_dbpf::Package::open(&selection.world)?;
+                let entry = package.entries().iter().find(|entry| entry.tgi == key);
+                let description = package.read(entry.context("missing saved lot description")?)?;
+                *unread.insert(oh_formats::lot::parse_description(&description)?.class)
+            }
+        };
+        ensure!(class == 0, "expected a residential lot ({key})");
+        Ok(())
+    }
 }
 
 /// Runs `draw` so that a panic in it costs no more than `forget` drops.
@@ -1198,16 +1239,12 @@ impl PhotoLots<'_> {
 impl photo_queue::OtherLot for PhotoLots<'_> {
     fn draw(&mut self, lot: u64) -> Result<photo_queue::Models> {
         let selection = self.selections.get(&lot).context("unknown photo lot")?;
-        let revision = self.requested(lot).unwrap_or(0);
         let renderer = saved_renderer(self.renderer)?;
-        // Unlike [`draw_lot`], a panic costs this lot and its photos only: the
-        // window's lot and the renderer do not depend on it.
         let live = Some((self.sources, None));
-        let frame = draw_or_forget(
-            renderer,
-            |renderer| renderer.draw(self.game, selection, revision, live),
-            |renderer| drop(renderer.lots.remove(&lot)),
-        )?;
+        let frame = renderer.draw_other_lot(self.game, selection, Some(self.sources), live)?;
+        let Some(frame) = frame else {
+            return Ok(photo_queue::Models::Opening);
+        };
         Ok(
             if frame.pending_nodes == 0 && frame.status.pending_resources == 0 {
                 photo_queue::Models::Settled
@@ -1235,7 +1272,7 @@ impl photo_queue::OtherLot for PhotoLots<'_> {
         let failed = self.details.lock().is_ok_and(|details| failed(&details));
         if failed || self.requested(lot).is_none() {
             if let Some(Ok(renderer)) = self.renderer {
-                renderer.lots.remove(&lot);
+                renderer.close_lot(lot);
             }
         }
     }
@@ -1296,19 +1333,46 @@ fn frame_light(
     light
 }
 
+/// The live state that a lot is opened from. Finishes and object recipes
+/// share the asset server of their lot, so a change rebinds them together,
+/// leaving other lots and their caches untouched.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct LotState {
+    /// See `World_RebuildLotCompositorsImpl`.
+    compositors: u64,
+    /// Generation of the exterior, see [`OpenLot::shell_revision`].
+    shell: u64,
+}
+
+impl LotState {
+    fn read(sources: Option<LiveSceneSources>, lot: u64) -> Result<Self> {
+        let Some(sources) = sources else {
+            return Ok(Self::default());
+        };
+        Ok(Self {
+            compositors: (sources.compositor_revision)(lot),
+            shell: weather::read(sources.weather, lot)?
+                .environment
+                .shell_revision,
+        })
+    }
+}
+
 struct SavedSceneRenderer {
+    /// Opens the lots that the window does not show. First, so that a load
+    /// ends before the device goes.
+    loader: lot_loader::Loader<LotState, OpenLot>,
     instance: wgpu::Instance,
     adapter: wgpu::Adapter,
     window: Option<window::Surface>,
     device: wgpu::Device,
     queue: wgpu::Queue,
-    preview: PreviewRenderer,
+    preview: Arc<PreviewRenderer>,
     renderer: SceneRenderer,
     screen_effect: Option<Result<screen_effect::ScreenEffect, String>>,
     target: RenderTarget,
     detail_target: Option<RenderTarget>,
-    lots: BTreeMap<u64, (u64, OpenLot, sims::Scene)>,
-    compositor_revisions: BTreeMap<u64, u64>,
+    lots: BTreeMap<u64, (LotState, OpenLot, sims::Scene)>,
     live_shadows: Option<bool>,
     /// The installed `ForceActiveLotObjectsToHighLOD` choice, read once.
     active_lot_high_lod: Option<bool>,
@@ -1345,11 +1409,12 @@ impl SavedSceneRenderer {
         }))
         .context("open the renderer's GPU device")?;
         let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let preview = PreviewRenderer::new(&device, &queue);
+        let preview = Arc::new(PreviewRenderer::new(&device, &queue));
         let renderer = SceneRenderer::new(&device, &preview, CascadeSettings::default())?;
         let target = RenderTarget::new(&device, FRAME_SIZE);
         finish_gpu_work(&device, validation)?;
         Ok(Self {
+            loader: Default::default(),
             instance,
             adapter,
             window: None,
@@ -1361,7 +1426,6 @@ impl SavedSceneRenderer {
             target,
             detail_target: None,
             lots: BTreeMap::new(),
-            compositor_revisions: BTreeMap::new(),
             live_shadows: None,
             active_lot_high_lod: None,
             particles: Default::default(),
@@ -1371,11 +1435,123 @@ impl SavedSceneRenderer {
         })
     }
 
+    /// The work that opens a lot on any thread, from the edits made so far.
+    fn opening(
+        &self,
+        game: &Path,
+        selection: &SavedLotSelection,
+        sources: Option<LiveSceneSources>,
+    ) -> Result<lot_loader::Job<OpenLot>> {
+        let path = selection
+            .world
+            .to_str()
+            .context("saved world path is not Unicode")?;
+        let preset = format!("world:{path}#{}", selection.key);
+        let edits = match sources {
+            Some(sources) => lot_edits::read(sources.lot_edits, selection.key.instance)?,
+            None => Vec::new(),
+        };
+        let game = game.to_path_buf();
+        let (device, queue) = (self.device.clone(), self.queue.clone());
+        let preview = Arc::clone(&self.preview);
+        Ok(Box::new(move |stop| {
+            // Error scopes belong to a thread, so the errors of a load reach
+            // no frame. There is no wait for the GPU, which would hold up the
+            // frames that other threads submit.
+            let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let lot = open_lot_until(
+                &preset,
+                (&[], edits),
+                (Some(&game), None),
+                0,
+                ASSET_BUDGET,
+                (&device, &queue),
+                &preview,
+                stop,
+            );
+            if let Some(error) = pollster::block_on(validation.pop()) {
+                return Err(error).context("validate the GPU work of the opened lot");
+            }
+            lot.context("open the requested saved lot")
+        }))
+    }
+
+    /// Opens the window's lot on this thread: there is no frame without it.
+    fn open_now(
+        &mut self,
+        game: &Path,
+        selection: &SavedLotSelection,
+        sources: Option<LiveSceneSources>,
+    ) -> Result<()> {
+        let lot_id = selection.key.instance;
+        let state = LotState::read(sources, lot_id)?;
+        if !matches!(self.lots.get(&lot_id), Some((opened, ..)) if *opened == state) {
+            let lot = self.opening(game, selection, sources)?(&AtomicBool::new(false))?;
+            self.lots
+                .insert(lot_id, (state, lot, sims::Scene::default()));
+        }
+        Ok(())
+    }
+
+    /// Takes a lot that finished loading and starts the next load.
+    fn advance_loading(
+        &mut self,
+        game: &Path,
+        selections: &BTreeMap<u64, SavedLotSelection>,
+        sources: Option<LiveSceneSources>,
+    ) {
+        let mut loader = std::mem::take(&mut self.loader);
+        let opened = loader.advance(|lot, _| {
+            let selection = selections.get(&lot).context("unknown lot to load")?;
+            self.opening(game, selection, sources)
+        });
+        self.loader = loader;
+        if let Some((lot_id, state, mut lot)) = opened {
+            lot.set_lighting_budget(OTHER_LOT_LIGHTING);
+            self.lots
+                .insert(lot_id, (state, lot, sims::Scene::default()));
+        }
+    }
+
+    /// Draws a lot that the window does not show, or asks the loader for it
+    /// and returns nothing. A panic costs this lot only: neither the window's
+    /// lot nor the renderer depends on it.
+    fn draw_other_lot(
+        &mut self,
+        game: &Path,
+        selection: &SavedLotSelection,
+        sources: Option<LiveSceneSources>,
+        live: Option<(LiveSceneSources, Option<f32>)>,
+    ) -> Result<Option<CompletedSavedFrame>> {
+        let lot_id = selection.key.instance;
+        let state = LotState::read(sources, lot_id)?;
+        if !matches!(self.lots.get(&lot_id), Some((opened, ..)) if *opened == state) {
+            self.loader.want(lot_id, state)?;
+            return Ok(None);
+        }
+        draw_or_forget(
+            self,
+            |renderer| renderer.draw(game, selection, live).map(Some),
+            |renderer| renderer.close_lot(lot_id),
+        )
+    }
+
+    fn close_lot(&mut self, lot: u64) {
+        self.loader.withdraw(lot);
+        if let Some((_, lot, _)) = self.lots.remove(&lot) {
+            // Joining its decoders and freeing its models took up to 70 ms.
+            // Without a thread the closure drops the lot here.
+            let _ = thread::Builder::new()
+                .name("saved-lot-closer".to_owned())
+                .spawn(move || drop(lot));
+        }
+    }
+
+    /// Draws an open lot.
     fn draw(
         &mut self,
         game: &Path,
         selection: &SavedLotSelection,
-        revision: u64,
         live: Option<(LiveSceneSources, Option<f32>)>,
     ) -> Result<CompletedSavedFrame> {
         let lot_id = selection.key.instance;
@@ -1384,42 +1560,6 @@ impl SavedSceneRenderer {
             .transpose()?
             .unwrap_or_default();
         let environment = weather.environment;
-        // Finishes and object recipes share this lot's asset server. Rebind
-        // them together, leaving unrelated lots and their caches untouched.
-        let generation = live.map_or(0, |(sources, _)| (sources.compositor_revision)(lot_id));
-        if self.compositor_revisions.get(&lot_id) != Some(&generation)
-            || !matches!(self.lots.get(&lot_id), Some((current, lot, _)) if *current == revision && lot.shell_revision() == environment.shell_revision)
-        {
-            let path = selection
-                .world
-                .to_str()
-                .context("saved world path is not Unicode")?;
-            let preset = format!("world:{path}#{}", selection.key);
-            let edits = match live {
-                Some((sources, _)) => lot_edits::read(sources.lot_edits, lot_id)?,
-                None => Vec::new(),
-            };
-            let validation = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-            let loaded = open_lot_with_edits(
-                &preset,
-                (&[], edits),
-                (Some(game), None),
-                0,
-                ASSET_BUDGET,
-                (&self.device, &self.queue),
-                &self.preview,
-            );
-            finish_gpu_work(&self.device, validation)?;
-            self.lots.insert(
-                lot_id,
-                (
-                    revision,
-                    loaded.context("open the requested saved lot")?,
-                    sims::Scene::default(),
-                ),
-            );
-            self.compositor_revisions.insert(lot_id, generation);
-        }
         let scene_visible = live.map_or(true, |(sources, _)| (sources.scene_draw)() != 0);
         let settings = live
             .map(|(sources, _)| (sources.scene_settings)())
@@ -1853,16 +1993,224 @@ mod tests {
 
     #[test]
     #[ignore = "requires OPENHOOD_BOOT_SAVE"]
-    fn only_a_residential_lot_opens_for_detail() -> Result<()> {
+    fn only_a_residential_lot_gets_a_thumbnail() -> Result<()> {
         let save = std::env::var_os("OPENHOOD_BOOT_SAVE").context("set OPENHOOD_BOOT_SAVE")?;
         let home = SavedLotSelection::open(Path::new(&save))?;
-        ensure_residential(&home)?;
+        let mut classes = LotClasses::default();
+        classes.ensure_residential(&home)?;
         let refused = home.world_lots()?.into_iter().filter(|&key| {
             let world = home.world.clone();
-            let refusal = ensure_residential(&SavedLotSelection { world, key });
+            let refusal = classes.ensure_residential(&SavedLotSelection { world, key });
             refusal.is_err_and(|e| e.to_string().starts_with("expected a residential lot"))
         });
         assert!(refused.count() > 0);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a local GPU adapter"]
+    fn the_gpu_errors_of_a_loading_thread_stay_out_of_the_frame() -> Result<()> {
+        let gpu = SavedSceneRenderer::open()?;
+        let break_rule = |device: &wgpu::Device| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: 4,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::MAP_WRITE,
+                mapped_at_creation: false,
+            })
+        };
+        let frame = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let device = gpu.device.clone();
+        let load = thread::spawn(move || {
+            let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+            break_rule(&device);
+            pollster::block_on(validation.pop()).is_some()
+        });
+        assert!(load.join().unwrap(), "the loading thread sees its error");
+        assert!(pollster::block_on(frame.pop()).is_none());
+        // The same call on the frame's own thread is an error of the frame.
+        let frame = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        break_rule(&gpu.device);
+        assert!(pollster::block_on(frame.pop()).is_some());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires OPENHOOD_GAME_DIR, OPENHOOD_BOOT_SAVE, OPENHOOD_DETAIL_LOTS (hex instances) and a GPU"]
+    fn requested_lots_settle_and_a_session_ends_while_one_opens() -> Result<()> {
+        use std::time::Instant;
+
+        let _test = INSTALLED_SCENE_TEST
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let game = std::env::var_os("OPENHOOD_GAME_DIR").context("set OPENHOOD_GAME_DIR")?;
+        let save = std::env::var_os("OPENHOOD_BOOT_SAVE").context("set OPENHOOD_BOOT_SAVE")?;
+        let lots = std::env::var("OPENHOOD_DETAIL_LOTS").context("set OPENHOOD_DETAIL_LOTS")?;
+        let worker =
+            SavedSceneWorker::start(Path::new(&game), Path::new(&save), None, spatial_ready)?;
+        let requests = worker.requests.clone().unwrap();
+        let ask = |lot| {
+            let mut details = requests.details.lock().unwrap();
+            requests.queue_detail_frame(&mut details, lot);
+            details.status(lot, 0)
+        };
+        let lots: Vec<_> = lots
+            .split_whitespace()
+            .map(|lot| u64::from_str_radix(lot, 16))
+            .collect::<Result<_, _>>()?;
+        for &lot in &lots {
+            assert!(requests.details.lock().unwrap().set_priority(lot, 1));
+            let start = Instant::now();
+            while ask(lot) == Status::Pending {
+                ensure!(
+                    start.elapsed() < Duration::from_secs(120),
+                    "{lot:016X} hangs"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+            // Walls that the reader cannot build leave the lot Unknown or Failed.
+            eprintln!("{lot:016X} {:?} after {:.1?}", ask(lot), start.elapsed());
+        }
+        // Dropped and asked for again: it opens anew, and the session ends.
+        let mut details = requests.details.lock().unwrap();
+        assert!(details.set_priority(lots[0], 0));
+        requests.sender.send(SceneRequest::Evict(lots[0]))?;
+        assert!(details.set_priority(lots[0], 1));
+        drop(details);
+        for _ in 0..100 {
+            assert_eq!(ask(lots[0]), Status::Pending);
+            thread::sleep(Duration::from_millis(5));
+        }
+        drop(requests);
+        let end = Instant::now();
+        drop(worker);
+        eprintln!("the session ended in {:.1?}", end.elapsed());
+        assert!(end.elapsed() < Duration::from_secs(5));
+        Ok(())
+    }
+
+    /// Frames of the window's lot while others open, as a live session draws
+    /// them. Prints the longest ones; the machine decides what they are.
+    #[test]
+    #[ignore = "requires OPENHOOD_GAME_DIR, OPENHOOD_BOOT_SAVE, OPENHOOD_DETAIL_LOTS (hex instances) and a GPU"]
+    fn the_window_keeps_drawing_while_other_lots_open() -> Result<()> {
+        use std::sync::atomic::Ordering;
+        use std::time::Instant;
+
+        let _test = INSTALLED_SCENE_TEST
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let game = std::env::var_os("OPENHOOD_GAME_DIR").context("set OPENHOOD_GAME_DIR")?;
+        let save = std::env::var_os("OPENHOOD_BOOT_SAVE").context("set OPENHOOD_BOOT_SAVE")?;
+        let lots = std::env::var("OPENHOOD_DETAIL_LOTS").context("set OPENHOOD_DETAIL_LOTS")?;
+        let game = Path::new(&game);
+        let home = SavedLotSelection::open(Path::new(&save))?;
+        let selections: BTreeMap<_, _> = home
+            .world_lots()?
+            .into_iter()
+            .map(|key| {
+                let world = home.world.clone();
+                (key.instance, SavedLotSelection { world, key })
+            })
+            .collect();
+        let mut gpu = SavedSceneRenderer::open()?;
+        gpu.open_now(game, &home, None)?;
+        while gpu.draw(game, &home, None)?.status.pending_resources != 0 {}
+
+        // Stands for the script thread: a fixed piece of work over and over.
+        let steps = Arc::new(Mutex::new(Vec::new()));
+        let end = Arc::new(AtomicBool::new(false));
+        let (step_times, step_end) = (Arc::clone(&steps), Arc::clone(&end));
+        let script = thread::spawn(move || {
+            let mut memory = vec![1_u64; 1 << 18];
+            while !step_end.load(Ordering::Relaxed) {
+                let begin = Instant::now();
+                for round in 0..8_u64 {
+                    for at in 0..memory.len() {
+                        let other = (at * 40_503) & (memory.len() - 1);
+                        memory[at] = memory[at].wrapping_mul(round | 1) ^ memory[other];
+                    }
+                }
+                std::hint::black_box(&memory);
+                step_times.lock().unwrap().push(begin.elapsed());
+            }
+        });
+        let ms = |time: Duration| time.as_secs_f64() * 1000.;
+        let report = |what: &str, mut frames: Vec<Duration>| {
+            let mut steps = std::mem::take(&mut *steps.lock().unwrap());
+            frames.sort_unstable();
+            steps.sort_unstable();
+            let last = |times: &[Duration], back| {
+                times.len().checked_sub(back).map_or(0., |at| ms(times[at]))
+            };
+            eprintln!(
+                "{what}: {} frames, longest {:.1} {:.1} {:.1} ms, median {:.1}; step median {:.2}, 95 % {:.2} ms",
+                frames.len(),
+                last(&frames, 1),
+                last(&frames, 2),
+                last(&frames, 3),
+                ms(frames[frames.len() / 2]),
+                last(&steps, steps.len() / 2 + 1),
+                last(&steps, steps.len() / 20 + 1),
+            );
+        };
+        let pace = Duration::from_millis(16);
+        let mut alone = Vec::new();
+        for _ in 0..200 {
+            let begin = Instant::now();
+            gpu.draw(game, &home, None)?;
+            alone.push(begin.elapsed());
+            thread::sleep(pace.saturating_sub(begin.elapsed()));
+        }
+        report("alone", alone);
+        for lot in lots.split_whitespace() {
+            let selection = &selections[&u64::from_str_radix(lot, 16)?];
+            let start = Instant::now();
+            let (mut opening, mut drawing) = (Vec::new(), Vec::new());
+            let mut slowest = [Duration::ZERO; 3];
+            loop {
+                let begin = Instant::now();
+                gpu.advance_loading(game, &selections, None);
+                let taken = begin.elapsed();
+                let other = gpu.draw_other_lot(game, selection, None, None)?;
+                let drawn = begin.elapsed();
+                gpu.draw(game, &home, None)?;
+                let whole = begin.elapsed();
+                for (most, time) in slowest
+                    .iter_mut()
+                    .zip([taken, drawn - taken, whole - drawn])
+                {
+                    *most = time.max(*most);
+                }
+                match other {
+                    None => opening.push(whole),
+                    Some(other) => {
+                        if drawing.is_empty() {
+                            eprintln!("{lot} opened after {:.1?}", start.elapsed());
+                            report("  opening", std::mem::take(&mut opening));
+                        }
+                        drawing.push(whole);
+                        if drawing.len() > 100 && other.status.pending_resources == 0 {
+                            break;
+                        }
+                    }
+                }
+                ensure!(
+                    start.elapsed() < Duration::from_secs(180),
+                    "{lot} never settled"
+                );
+                thread::sleep(pace.saturating_sub(begin.elapsed()));
+            }
+            report("  drawing", drawing);
+            let begin = Instant::now();
+            gpu.close_lot(selection.key.instance);
+            eprintln!(
+                "  longest take, other lot, home: {slowest:.1?}; closed in {:.1?}",
+                begin.elapsed()
+            );
+        }
+        end.store(true, Ordering::Relaxed);
+        script.join().unwrap();
         Ok(())
     }
 

@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 
@@ -448,6 +449,7 @@ pub struct OpenLot {
     streets: Option<WorldContextMesh>,
     clear_noon_lighting: bool,
     minspec_shaders: bool,
+    lighting_budget: Duration,
     profile_bloom: Option<bool>,
     neighborhood_lods: Vec<WorldContextMesh>,
     saved_exterior: Option<WorldContextMesh>,
@@ -525,12 +527,51 @@ pub type LotEdits = Vec<(Tgi, Option<Vec<u8>>)>;
 /// The live world supplies decoded lot resources that supersede the on-disk save.
 pub fn open_lot_with_edits(
     preset: &str,
+    sources: (&[PathBuf], LotEdits),
+    directories: (Option<&Path>, Option<&Path>),
+    locale: u8,
+    budget: usize,
+    gpu: (&wgpu::Device, &wgpu::Queue),
+    preview: &PreviewRenderer,
+) -> Result<OpenLot> {
+    let running = AtomicBool::new(false);
+    open_lot_until(
+        preset,
+        sources,
+        directories,
+        locale,
+        budget,
+        gpu,
+        preview,
+        &running,
+    )
+}
+
+/// Threads that compose the wall and floor textures of one lot, which take
+/// most of the time to open it. Half of a small processor stays free for the
+/// simulation and the frames. The result does not depend on the number.
+fn texture_threads() -> usize {
+    let processors = std::thread::available_parallelism().map_or(1, usize::from);
+    (processors / 2).clamp(1, 4)
+}
+
+fn ensure_wanted(stop: &AtomicBool) -> Result<()> {
+    ensure!(!stop.load(Ordering::Relaxed), "the lot is no longer wanted");
+    Ok(())
+}
+
+/// [`open_lot_with_edits`] for a thread of its own: it fails soon after
+/// `stop` is set. The GPU work of the thread shares the device and the queue.
+#[allow(clippy::too_many_arguments)]
+pub fn open_lot_until(
+    preset: &str,
     (sources, edits): (&[PathBuf], LotEdits),
     (game_dir, user_dir): (Option<&Path>, Option<&Path>),
     locale: u8,
     budget: usize,
     gpu: (&wgpu::Device, &wgpu::Queue),
     preview: &PreviewRenderer,
+    stop: &AtomicBool,
 ) -> Result<OpenLot> {
     let mut scene = LotScene::default();
     let is_demo = preset == demo::PRESET;
@@ -611,6 +652,7 @@ pub fn open_lot_with_edits(
         world_source,
         gpu,
         preview,
+        stop,
     )?;
     lot.structure_issues.extend(issues);
     Ok(lot)
@@ -674,9 +716,11 @@ pub fn open_courtyard(
         None,
         gpu,
         preview,
+        &AtomicBool::new(false),
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepare_open_lot(
     mut scene: LotScene,
     title: String,
@@ -690,7 +734,9 @@ fn prepare_open_lot(
     world_source: Option<PathBuf>,
     gpu: (&wgpu::Device, &wgpu::Queue),
     preview: &PreviewRenderer,
+    stop: &AtomicBool,
 ) -> Result<OpenLot> {
+    ensure_wanted(stop)?;
     let (device, queue) = gpu;
     let mut lot = scene.snapshot().context("lot has no ECS snapshot")?;
     let limit = device.limits().max_texture_dimension_2d;
@@ -858,6 +904,7 @@ fn prepare_open_lot(
     let load_texture = |key, options: TextureOptions| {
         build_update::material(&roof_details, &finishes, assets.vfs(), key, options)
     };
+    ensure_wanted(stop)?;
     let mut paint_blends = BTreeMap::new();
     // Ground under coplanar floors would share their depth; the floors replace it.
     let mut floor_holes = structures::floor_covered_terrain_cells(
@@ -1196,6 +1243,7 @@ fn prepare_open_lot(
             Err(error) => structure_issues.push(format!("Saved lot exterior: {error:#}")),
         }
     }
+    ensure_wanted(stop)?;
     let mut exterior_terrain = Vec::new();
     let mut distant_terrain = Vec::new();
     let mut sea = None;
@@ -1323,8 +1371,15 @@ fn prepare_open_lot(
     )?
     .map(|structures| -> Result<_> {
         // Room light maps follow on the first frame, see `OpenLot::refresh_interior_lightmaps`.
-        let (mesh, issues) =
-            structures.upload(device, queue, preview, |key| load_texture(key, textures))?;
+        let mut prepared =
+            structures.prepare_textures(texture_threads(), stop, |key| load_texture(key, textures));
+        ensure_wanted(stop)?;
+        let (mesh, issues) = structures.upload(device, queue, preview, |key| {
+            // Two materials can share a texture; the second prepares its own.
+            prepared
+                .remove(&key)
+                .unwrap_or_else(|| load_texture(key, textures))
+        })?;
         structure_issues.extend(
             issues
                 .into_iter()
@@ -1452,6 +1507,7 @@ fn prepare_open_lot(
         streets,
         clear_noon_lighting: false,
         minspec_shaders,
+        lighting_budget: oh_world::lot_lighting_job::FRAME_BUDGET,
         profile_bloom: installed_settings.and_then(TerrainLod::bloom_high_resolution),
         neighborhood_lods,
         saved_exterior,
@@ -2230,10 +2286,16 @@ impl OpenLot {
             });
             job.set_window_daylight(direction.to_array(), camera.sun_color(), sky);
             if !job.settled() {
-                job.frame(oh_world::lot_lighting_job::FRAME_BUDGET);
+                job.frame(self.lighting_budget);
             }
         }
         Ok(())
+    }
+
+    /// Shortens the time that one frame may spend on solving room light. A
+    /// frame solves at least one room.
+    pub fn set_lighting_budget(&mut self, budget: Duration) {
+        self.lighting_budget = budget;
     }
 
     /// Reports whether the installed lot's wall chunks were prepared and uploaded.
@@ -3510,6 +3572,61 @@ mod camera_tests {
         assert_ne!(job.room_ambient(0, 3), Some(after));
         device.poll(wgpu::PollType::wait_indefinitely())?;
         assert!(pollster::block_on(check.pop()).is_none());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires OPENHOOD_GAME_DIR with an installed Sunset Valley world"]
+    fn installed_finishes_are_the_same_bytes_from_several_threads() -> Result<()> {
+        let root = std::env::var_os("OPENHOOD_GAME_DIR").context("set OPENHOOD_GAME_DIR")?;
+        let root = PathBuf::from(root);
+        let world = root.join("GameData/Shared/NonPackaged/Worlds/Sunset Valley.world");
+        let mut lot = installed::read_lot(&world, "D063545B:00000000:6C11001BA64BDAF0".parse()?)?;
+        let parts = lot.catalog;
+        let finishes =
+            installed::apply_surface_finishes(&mut lot.spec, parts.finishes, parts.ground_floors);
+        let mut mounts = GameInstall::discover_with_user_content(&root, None)?
+            .sources()
+            .to_vec();
+        mounts.push(Source::new(&world, 0));
+        let vfs = Vfs::new(mounts)?;
+        let options = TextureOptions {
+            bc: true,
+            max_dimension: 8192,
+        };
+        let roof = RoofDetails::default();
+        let prepare = |key| build_update::material(&roof, &finishes, &vfs, key, options);
+        let materials = &lot.spec.materials;
+        let used = materials.iter().map(|material| material.id).collect();
+        let parallel = crate::lot_data::prepare_lot_textures(
+            materials,
+            &used,
+            4,
+            &AtomicBool::new(false),
+            prepare,
+        );
+        let mut composed = 0;
+        for (&key, texture) in &parallel {
+            match (prepare(key), texture) {
+                (Ok(alone), Ok(texture)) => {
+                    assert_eq!(
+                        (alone.size, alone.row_pitch, alone.layout),
+                        (texture.size, texture.row_pitch, texture.layout)
+                    );
+                    assert!(alone.data == texture.data, "{key} differs");
+                    composed += u32::from(finishes.recipes.contains_key(&key));
+                }
+                (Err(alone), Err(error)) => {
+                    assert_eq!(format!("{alone:#}"), format!("{error:#}"));
+                }
+                _ => panic!("{key} loads on one side only"),
+            }
+        }
+        eprintln!(
+            "{composed} composed finishes of {} textures match",
+            parallel.len()
+        );
+        assert!(composed > 10, "{composed}");
         Ok(())
     }
 

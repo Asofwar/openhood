@@ -201,11 +201,148 @@ impl PreparedTexture {
         if self.layout != PixelLayout::Rgba8 || self.size.contains(&0) {
             return Vec::new();
         }
-        let [width, height] = self.size;
+        // An object texture has up to a million samples to convert, on the
+        // thread that draws the frames.
+        let decode: [f32; 256] = std::array::from_fn(|value| srgb_to_linear(value as u8));
+        let encode = SrgbEncoder::shared();
+        let mut size = self.size.map(|side| side as usize);
+        let mut linear = Vec::with_capacity(size[0] * size[1]);
+        for row in self.data.chunks(self.row_pitch as usize).take(size[1]) {
+            let texels = row[..size[0] * 4].as_chunks::<4>().0;
+            linear.extend(texels.iter().map(|&[r, g, b, a]| {
+                let [r, g, b] = [r, g, b].map(|c| decode[usize::from(c)]);
+                [r, g, b, f32::from(a) / 255.]
+            }));
+        }
+        let mut levels = Vec::new();
+        while size != [1, 1] {
+            let next = size.map(|side| (side / 2).max(1));
+            let mut reduced = Vec::with_capacity(next[0] * next[1]);
+            for y in 0..next[1] {
+                let [upper, lower] = [2 * y, (2 * y + 1).min(size[1] - 1)]
+                    .map(|row| &linear[row * size[0]..][..size[0]]);
+                for x in 0..next[0] {
+                    let (left, right) = (2 * x, (2 * x + 1).min(size[0] - 1));
+                    let parents = [upper[left], upper[right], lower[left], lower[right]];
+                    let mut sum = [0_f32; 4];
+                    for parent in parents {
+                        for (total, value) in sum.iter_mut().zip(parent) {
+                            *total += value;
+                        }
+                    }
+                    reduced.push(sum.map(|total| total / 4.));
+                }
+            }
+            let bytes = reduced
+                .iter()
+                .flat_map(|&[r, g, b, a]: &[f32; 4]| {
+                    let [r, g, b] = [r, g, b].map(|c| encode.get(c));
+                    [r, g, b, (a * 255.).round() as u8]
+                })
+                .collect();
+            levels.push((next.map(|side| side as u32), bytes));
+            linear = reduced;
+            size = next;
+        }
+        levels
+    }
+}
+
+fn srgb_to_linear(value: u8) -> f32 {
+    let c = f32::from(value) / 255.;
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn linear_to_srgb(value: f32) -> u8 {
+    let c = value.clamp(0., 1.);
+    let s = if c <= 0.003_130_8 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1. / 2.4) - 0.055
+    };
+    (s * 255.).round() as u8
+}
+
+/// [`linear_to_srgb`] for whole images. A step of the table holds the byte
+/// that both its ends encode to, or nothing where the byte changes inside.
+struct SrgbEncoder([Option<u8>; Self::STEPS]);
+
+impl SrgbEncoder {
+    const STEPS: usize = 4096;
+
+    fn shared() -> &'static Self {
+        static TABLE: std::sync::LazyLock<SrgbEncoder> = std::sync::LazyLock::new(|| {
+            SrgbEncoder(std::array::from_fn(|step| {
+                let end = |step: usize| step as f32 / SrgbEncoder::STEPS as f32;
+                let byte = linear_to_srgb(end(step));
+                (byte == linear_to_srgb(end(step + 1))).then_some(byte)
+            }))
+        });
+        &TABLE
+    }
+
+    fn get(&self, value: f32) -> u8 {
+        let step = (value * Self::STEPS as f32) as usize;
+        match self.0.get(step) {
+            Some(&Some(byte)) => byte,
+            _ => linear_to_srgb(value),
+        }
+    }
+}
+
+/// A square reflection probe with six authored, largest-first RGBA8 mip chains.
+#[derive(Debug)]
+pub struct PreparedCube {
+    /// Face order is +X, -X, +Y, -Y, +Z, -Z, as in a complete DDS cubemap.
+    pub faces: [Vec<PreparedTexture>; 6],
+}
+
+/// Preserves the original BC1/BC3 payload when supported by the adapter.
+pub fn prepare_texture(bytes: &[u8], compressed: bool) -> Result<PreparedTexture> {
+    let texture = texture::parse(bytes)?;
+    let mip = texture
+        .mips()
+        .first()
+        .context("texture has no base level")?;
+    let (width, height) = mip.dimensions();
+    if compressed && width.is_multiple_of(4) && height.is_multiple_of(4) {
+        let layout = match texture.format() {
+            texture::Format::Bc1 => Some(PixelLayout::Bc1),
+            texture::Format::Bc3 => Some(PixelLayout::Bc3),
+            _ => None,
+        };
+        if let Some(layout) = layout {
+            return Ok(PreparedTexture {
+                size: [width, height],
+                row_pitch: mip.row_pitch().try_into()?,
+                layout,
+                data: mip.data().to_vec(),
+            });
+        }
+    }
+    Ok(PreparedTexture {
+        size: [width, height],
+        row_pitch: width.checked_mul(4).context("texture pitch overflow")?,
+        layout: PixelLayout::Rgba8,
+        data: texture.to_rgba8(0)?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The chain spelled out texel by texel.
+    fn plain_mip_chain(texture: &PreparedTexture) -> Vec<([u32; 2], Vec<u8>)> {
+        let [width, height] = texture.size;
         let mut linear = Vec::with_capacity((width * height * 4) as usize);
         for row in 0..height {
-            let start = (row * self.row_pitch) as usize;
-            for texel in self.data[start..start + (width * 4) as usize]
+            let start = (row * texture.row_pitch) as usize;
+            for texel in texture.data[start..start + (width * 4) as usize]
                 .as_chunks::<4>()
                 .0
             {
@@ -213,7 +350,7 @@ impl PreparedTexture {
                 linear.push(f32::from(texel[3]) / 255.);
             }
         }
-        let mut size = self.size;
+        let mut size = texture.size;
         let mut levels = Vec::new();
         while size != [1, 1] {
             let next = [(size[0] / 2).max(1), (size[1] / 2).max(1)];
@@ -253,61 +390,44 @@ impl PreparedTexture {
         }
         levels
     }
-}
 
-fn srgb_to_linear(value: u8) -> f32 {
-    let c = f32::from(value) / 255.;
-    if c <= 0.04045 {
-        c / 12.92
-    } else {
-        ((c + 0.055) / 1.055).powf(2.4)
-    }
-}
-
-fn linear_to_srgb(value: f32) -> u8 {
-    let c = value.clamp(0., 1.);
-    let s = if c <= 0.003_130_8 {
-        c * 12.92
-    } else {
-        1.055 * c.powf(1. / 2.4) - 0.055
-    };
-    (s * 255.).round() as u8
-}
-
-/// A square reflection probe with six authored, largest-first RGBA8 mip chains.
-#[derive(Debug)]
-pub struct PreparedCube {
-    /// Face order is +X, -X, +Y, -Y, +Z, -Z, as in a complete DDS cubemap.
-    pub faces: [Vec<PreparedTexture>; 6],
-}
-
-/// Preserves the original BC1/BC3 payload when supported by the adapter.
-pub fn prepare_texture(bytes: &[u8], compressed: bool) -> Result<PreparedTexture> {
-    let texture = texture::parse(bytes)?;
-    let mip = texture
-        .mips()
-        .first()
-        .context("texture has no base level")?;
-    let (width, height) = mip.dimensions();
-    if compressed && width.is_multiple_of(4) && height.is_multiple_of(4) {
-        let layout = match texture.format() {
-            texture::Format::Bc1 => Some(PixelLayout::Bc1),
-            texture::Format::Bc3 => Some(PixelLayout::Bc3),
-            _ => None,
-        };
-        if let Some(layout) = layout {
-            return Ok(PreparedTexture {
-                size: [width, height],
-                row_pitch: mip.row_pitch().try_into()?,
-                layout,
-                data: mip.data().to_vec(),
-            });
+    #[test]
+    fn mip_chains_are_the_bytes_of_the_plain_reduction() {
+        for (size, padding) in [([64, 32], 0), ([7, 13], 12), ([1, 9], 0), ([5, 1], 4)] {
+            let row_pitch = size[0] * 4 + padding;
+            let texture = PreparedTexture {
+                size,
+                row_pitch,
+                layout: PixelLayout::Rgba8,
+                data: (0..row_pitch * size[1])
+                    .map(|at| (at.wrapping_mul(2_654_435_761) >> 24) as u8)
+                    .collect(),
+            };
+            let chain = texture.srgb_mip_chain();
+            assert!(!chain.is_empty());
+            assert_eq!(chain, plain_mip_chain(&texture), "{size:?}");
         }
     }
-    Ok(PreparedTexture {
-        size: [width, height],
-        row_pitch: width.checked_mul(4).context("texture pitch overflow")?,
-        layout: PixelLayout::Rgba8,
-        data: texture.to_rgba8(0)?,
-    })
+
+    fn encodes_like_the_formula(values: impl Iterator<Item = u32>) {
+        let encoder = SrgbEncoder::shared();
+        for bits in values {
+            let value = f32::from_bits(bits);
+            assert_eq!(encoder.get(value), linear_to_srgb(value), "{value:e}");
+        }
+    }
+
+    #[test]
+    fn the_srgb_table_changes_no_byte() {
+        encodes_like_the_formula((0..=1.1_f32.to_bits()).step_by(997));
+        for value in [-1., f32::NAN, f32::INFINITY, 1.] {
+            encodes_like_the_formula(std::iter::once(f32::to_bits(value)));
+        }
+    }
+
+    #[test]
+    #[ignore = "goes through every value from 0 to 1"]
+    fn the_srgb_table_changes_no_byte_of_any_value() {
+        encodes_like_the_formula(0..=1_f32.to_bits());
+    }
 }
