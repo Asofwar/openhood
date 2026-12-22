@@ -281,9 +281,10 @@ fn a_created_car_has_the_steering_type_of_its_catalog_component() -> anyhow::Res
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let _world = mount_empty()?;
+    // No installation has this car, so nothing resolves its rig.
     let catalog = oh_dbpf::Tgi {
         type_id: oh_formats::types::OBJD,
-        group: 0,
+        group: u32::MAX,
         instance: 0xAA2,
     };
     let objk = crate::object_factory::tests::steering_objk(Some("Car"));
@@ -295,8 +296,8 @@ fn a_created_car_has_the_steering_type_of_its_catalog_component() -> anyhow::Res
     assert!(spatial.steering);
     assert_eq!(spatial.steering_kind, 2);
     assert!(reader.world.vehicle_route_settings(car).is_some());
-    // The start passes every precondition, including Steering. Without an
-    // installed catalog the vehicle body cannot resolve its rig and reports
+    // The start passes every precondition, including Steering. Without its
+    // catalog entry the vehicle body cannot resolve its rig and reports
     // the gap; the ignored installed test below covers the started body.
     assert_eq!(launch(reader, handle, [0; 16], 0), Err(Unsupported));
     Ok(())

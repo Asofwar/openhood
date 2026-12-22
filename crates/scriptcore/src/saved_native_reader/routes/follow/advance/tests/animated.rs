@@ -443,6 +443,14 @@ fn a_failed_camera_test_at_start_uses_the_simple_body() -> anyhow::Result<()> {
     let guid = 218;
     // No projection: the script view cannot be built.
     let (_mount, handle) = mount_sim(guid, false)?;
+    READERS
+        .lock()
+        .unwrap()
+        .active
+        .as_mut()
+        .unwrap()
+        .camera_visibility
+        .test_no_view();
     let started = start_route(handle, [0; 16], 0);
     use_test_table(None);
     assert!(started);
