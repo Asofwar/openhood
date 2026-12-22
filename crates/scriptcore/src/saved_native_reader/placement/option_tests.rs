@@ -3275,7 +3275,7 @@ fn a_platform_object_is_left_out_with_its_option() {
 
 /// Creates an installed scripted object with the model, slots and areas of
 /// its catalog entry.
-fn installed(catalog: Tgi) -> u64 {
+pub(super) fn installed(catalog: Tgi) -> u64 {
     use crate::saved_native_reader::{
         add_object_to_managers, map_tag, publish_object, scene_entry, stage_catalog_object,
         DETACHED_POSITION, INITIAL_MODEL_BOUNDS,

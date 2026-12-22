@@ -1373,6 +1373,12 @@ fn refused() -> Vec<u64> {
     refused
 }
 
+/// Loose Sims or objects that stand on the ground of a lot, with the lot.
+pub(super) fn loose(sims: bool) -> Vec<(u64, u64)> {
+    let found = samples(sims).into_iter();
+    found.map(|sample| (sample.guid, sample.lot.id())).collect()
+}
+
 /// An empty save folder in the scratch directory.
 pub(super) fn scratch_slot(name: &str) -> std::path::PathBuf {
     let scratch = std::env::var_os("OPENHOOD_BOOT_SCRATCH").unwrap();

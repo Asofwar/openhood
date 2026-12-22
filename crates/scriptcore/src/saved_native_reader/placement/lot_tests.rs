@@ -29,6 +29,8 @@ mod doors;
 mod edited_lots;
 #[path = "lane_tests.rs"]
 mod lanes;
+#[path = "lot_edit_tests.rs"]
+mod lot_edits;
 #[path = "option_tests.rs"]
 pub(in crate::saved_native_reader) mod options;
 #[path = "sight_tests.rs"]

@@ -19,9 +19,9 @@ const SIDE: i32 = 7;
 
 /// An open square of ground without a floor above it.
 #[derive(Clone, Copy)]
-struct Place {
-    lot: u64,
-    at: [i32; 2],
+pub(super) struct Place {
+    pub(super) lot: u64,
+    pub(super) at: [i32; 2],
 }
 
 fn in_world<T>(check: impl FnOnce(&SavedSearchWorld<'_>) -> Result<T, Unsupported>) -> T {
@@ -68,7 +68,7 @@ impl Place {
     }
 
     /// Places of the lots that have an upper level, at most one for each.
-    fn find() -> Vec<Self> {
+    pub(super) fn find() -> Vec<Self> {
         Self::squares(SIDE, |world, lot, at| {
             opens(world, lot, at, 0) && shut(world, lot, at, 1)
         })
@@ -128,7 +128,7 @@ impl Place {
         grid.vertex(self.tile(at), layer).unwrap() + desc.origin[1]
     }
 
-    fn point(self, [x, z]: [f32; 2]) -> [f32; 2] {
+    pub(super) fn point(self, [x, z]: [f32; 2]) -> [f32; 2] {
         [self.at[0] as f32 + x, self.at[1] as f32 + z]
     }
 
