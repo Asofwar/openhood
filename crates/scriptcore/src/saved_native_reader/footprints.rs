@@ -119,6 +119,35 @@ pub(super) fn registered(
     }
 }
 
+/// Whether the object hangs, at any depth, on a Sim or on an object with
+/// Steering. The original keeps such footprints out of the routing world.
+fn on_carrier(reader: &super::Reader, guid: u64) -> bool {
+    let world = &reader.world;
+    let parent = |id: u64| {
+        let link = world.get(world.handle_for_guid(id)?)?.transform?.parent?;
+        world.get(world.handle_for_guid(link.guid)?)
+    };
+    std::iter::successors(parent(guid), |object| parent(object.guid))
+        .any(|object| object.spatial.sim || object.spatial.steering)
+}
+
+/// Registers the shown footprints of the object and everything attached to it
+/// that only waited for a carrier to let go of them.
+pub(super) fn register_released(reader: &mut super::Reader, guid: u64) {
+    if !reader.routing.as_ref().is_some_and(|r| r.any_waiting()) {
+        return;
+    }
+    for (id, _) in super::motion::subtree_insertions(reader, guid) {
+        if on_carrier(reader, id) {
+            continue;
+        }
+        let waited = reader.routing.as_mut().is_some_and(|r| r.release(id));
+        if waited {
+            super::motion::carry_shapes(reader, id);
+        }
+    }
+}
+
 pub(super) fn set_registered(reader: &mut super::Reader, guid: u64, enabled: bool) {
     if registered(reader, guid, "World_ObjectSetHiddenFlags") != Some(!enabled) {
         return;
@@ -130,30 +159,20 @@ pub(super) fn set_registered(reader: &mut super::Reader, guid: u64, enabled: boo
         _ => return,
     }
     reader.query_revision = reader.query_revision.wrapping_add(1);
-    let Some(routing) = reader.routing.as_mut() else {
-        return;
-    };
     if reader.unmanaged.contains_key(&guid) {
         return;
     }
     // Carrying an object suppresses its routing outline independently of
     // the object's own registration bit.
-    let mut owner = guid;
-    let mut shown = enabled;
-    while let Some(parent) = reader
-        .world
-        .handle_for_guid(owner)
-        .and_then(|h| reader.world.get(h)?.transform?.parent)
-        .and_then(|p| reader.world.get(reader.world.handle_for_guid(p.guid)?))
-    {
-        if parent.spatial.sim {
-            shown = false;
-            break;
-        }
-        owner = parent.guid;
-    }
+    let shown = enabled && !on_carrier(reader, guid);
+    let Some(routing) = reader.routing.as_mut() else {
+        return;
+    };
     let shaped = routing.has_owner(guid);
     routing.set_footprint_registration(guid, shown);
+    if enabled && !shown {
+        routing.wait_for_release(guid);
+    }
     // A hidden footprint returns where its object stands now.
     match reader.world.world_pose(guid) {
         Some(pose) if !shown && shaped => {

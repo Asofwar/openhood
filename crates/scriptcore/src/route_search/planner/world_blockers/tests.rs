@@ -181,6 +181,10 @@ fn world_rectangle_is_half_open_and_registration_repeats_at_bucket_edges() {
 /// A two-metre lot translated by [30, 40]. The only object's footprint
 /// starts 20 cm inside the lot. Its proxy can reach past the left edge.
 pub(crate) fn placement_data(mask: u64) -> Vec<u8> {
+    placement_data_on(mask, 0)
+}
+
+pub(crate) fn placement_data_on(mask: u64, floor: u32) -> Vec<u8> {
     let mut data = vec![0; 16 + 223];
     for (at, word) in [(0, 5_u32), (4, 2), (12, 223), (20, 5)] {
         data[at..at + 4].copy_from_slice(&word.to_le_bytes());
@@ -197,6 +201,11 @@ pub(crate) fn placement_data(mask: u64) -> Vec<u8> {
             let at = matrix + index * 4;
             data[at..at + 4].copy_from_slice(&value.to_le_bytes());
         }
+    }
+    // The padded bounds of a 2 by 2 lot.
+    for (index, value) in [-0.5_f32, -0.5, 2.5, 2.5].into_iter().enumerate() {
+        let at = 223 + index * 4;
+        data[at..at + 4].copy_from_slice(&value.to_le_bytes());
     }
     let words = [
         11_u32,
@@ -234,7 +243,7 @@ pub(crate) fn placement_data(mask: u64) -> Vec<u8> {
     );
     geometry.extend(mask.to_le_bytes());
     geometry.push(0);
-    let level = [1_u32, 0, 1, 0, 0, 1, 1, 0, 0];
+    let level = [1_u32, floor, 1, 0, 0, 1, 1, 0, 0];
     data.extend((4 + 4 * level.len() as u32).to_le_bytes());
     data.extend((geometry.len() as u32).to_le_bytes());
     data.extend(level.into_iter().flat_map(u32::to_le_bytes));

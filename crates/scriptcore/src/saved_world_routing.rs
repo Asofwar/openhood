@@ -116,6 +116,8 @@ pub(crate) struct SavedWorldRouting {
     stale_shapes: Tracked<HashSet<u64>>,
     /// Owners whose shapes left the navigation spaces with their object manager or footprint.
     removed_owners: Tracked<HashSet<u64>>,
+    /// Removed owners whose footprint is shown, but hangs on a carrier.
+    waiting: HashSet<u64>,
     /// Rebuilt first-group outlines in lot coordinates, by lot and shape index.
     outlines: Tracked<HashMap<(u64, u32), Outline>>,
     /// Outlines rebuilt from the footprint flags, in lot coordinates at the
@@ -475,6 +477,7 @@ impl SavedWorldRouting {
         self.forget_base_outline(owner);
         self.stale_shapes.remove(&owner);
         self.removed_owners.insert(owner);
+        self.waiting.remove(&owner);
         self.blockers.resolved(owner);
         self.world_shapes.remove(&owner);
         true
@@ -489,6 +492,7 @@ impl SavedWorldRouting {
     /// outlines needed to register the same footprint again.
     #[track_caller]
     pub(super) fn set_footprint_registration(&mut self, owner: u64, enabled: bool) {
+        self.waiting.remove(&owner);
         if enabled {
             if !self.removed_owners.remove(&owner) {
                 return;
@@ -500,6 +504,29 @@ impl SavedWorldRouting {
             self.invalidate_world_owner(owner);
             self.blockers.resolved(owner);
         }
+    }
+
+    /// The removed owner's shapes come back once its carrier lets go of it.
+    #[cfg(native_stubs)]
+    pub(super) fn wait_for_release(&mut self, owner: u64) {
+        if self.owner_removed(owner) {
+            self.waiting.insert(owner);
+        }
+    }
+
+    #[cfg(native_stubs)]
+    pub(super) fn any_waiting(&self) -> bool {
+        !self.waiting.is_empty()
+    }
+
+    /// Registers a waiting owner's shapes again; `false` when it did not wait.
+    #[cfg(native_stubs)]
+    pub(super) fn release(&mut self, owner: u64) -> bool {
+        let waited = self.waiting.contains(&owner);
+        if waited {
+            self.set_footprint_registration(owner, true);
+        }
+        waited
     }
 
     pub(super) fn is_stair(
@@ -771,6 +798,7 @@ impl SavedWorldRouting {
             shape_spaces,
             stale_shapes: Tracked::default(),
             removed_owners: Tracked::default(),
+            waiting: HashSet::new(),
             outlines: Tracked::default(),
             base_outlines: HashMap::new(),
             blockers,

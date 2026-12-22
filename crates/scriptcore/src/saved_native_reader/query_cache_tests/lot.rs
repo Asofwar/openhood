@@ -150,6 +150,15 @@ fn destroying_an_owner_with_footprint_shapes_removes_them() -> anyhow::Result<()
 /// (30, 0, 40.5) on lot 5. The saved shape covers lot X/Z 0.2..1.2 and
 /// 0.3..1.3; the lot origin is at world (30, 40) without rotation.
 fn mount_shape_owner() -> anyhow::Result<SavedNativeReader> {
+    mount_shape_owner_with(0, None)
+}
+
+/// The owner's shape and placement are on `level`; `other` stands beside it
+/// on the same level.
+fn mount_shape_owner_with(
+    level: i32,
+    other: Option<NativeObjectState>,
+) -> anyhow::Result<SavedNativeReader> {
     use crate::footprints::{FootprintState, SavedFootprint};
     use oh_formats::footprint::{Area, Footprint};
 
@@ -158,8 +167,16 @@ fn mount_shape_owner() -> anyhow::Result<SavedNativeReader> {
         ..Default::default()
     };
     let owner = placed(17, [30., 0., 40.5], spatial, None);
-    let world = NativeObjects::from_saved([owner])?;
     let lot = 5;
+    let locations = [17]
+        .into_iter()
+        .chain(other.as_ref().map(|object| object.guid))
+        .map(|guid| {
+            let room = Some(0);
+            (guid, SavedPlacedLocation { lot, level, room })
+        })
+        .collect();
+    let world = NativeObjects::from_saved([owner].into_iter().chain(other))?;
     let mounted = SavedNativeReader::mount(
         world,
         [],
@@ -170,10 +187,11 @@ fn mount_shape_owner() -> anyhow::Result<SavedNativeReader> {
             editable: 1,
             reserved: 0,
         }],
-        HashMap::from([(17, SavedPlacedLocation { lot, ..at(Some(0)) })]),
+        locations,
         None,
     )?;
-    let mut routing = crate::saved_world_routing::SavedWorldRouting::shoreline_fixture()?;
+    let mut routing =
+        crate::saved_world_routing::SavedWorldRouting::shoreline_fixture_on(level.try_into()?)?;
     routing.restore_saved_shapes(17);
     // One enabled routing area that reproduces the saved shape at the saved pose.
     let area = Area {
@@ -244,11 +262,15 @@ fn shifted(dx: f32) -> [[f32; 2]; 4] {
 
 /// Objects_SetTransform to an unrotated pose at world X `x`.
 fn move_to(x: f32) {
+    move_to_height(x, 0.);
+}
+
+fn move_to_height(x: f32, y: f32) {
     let rows: [[f32; 4]; 4] = [
         [1., 0., 0., 0.],
         [0., 1., 0., 0.],
         [0., 0., 1., 0.],
-        [x, 0., 40.5, 1.],
+        [x, y, 40.5, 1.],
     ];
     let mut bytes = [0; 64];
     for (at, value) in rows.into_iter().flatten().enumerate() {
@@ -501,20 +523,143 @@ fn clear_own_level() {
         .unwrap();
 }
 
-/// A venue takes its tables off the lot and hangs them back into the same
-/// slots. The slot gives a table the lot and level of its parent, while its
-/// own Location still names no level.
+const STAGE: u64 = 20;
+const STAGE_SLOT: u32 = 10;
+
+/// An object whose slot [`STAGE_SLOT`] is a quarter turned at (30.5, 40.5).
+fn stage(spatial: NativeSpatialComponents) -> NativeObjectState {
+    let mut stage = placed(STAGE, [26.5, 0., 39.5], spatial, None);
+    stage.slot_resource = Some(STAGE_SLOTS);
+    stage
+}
+
+const STAGE_SLOTS: oh_dbpf::Tgi = oh_dbpf::Tgi {
+    type_id: oh_formats::lot::RSLT_TYPE,
+    group: 0,
+    instance: 7,
+};
+
+fn mount_stage_slots() -> anyhow::Result<crate::save_resource_scope::SavedWorldMount> {
+    let mut package = oh_dbpf::PackageWriter::new();
+    let table = look_target::tests::table_with_flags(0);
+    package.add(STAGE_SLOTS, &table, false)?;
+    let package = oh_dbpf::Package::from_bytes(package.finish()?)?;
+    crate::save_resource_scope::mount_saved_world(package.into(), None, None)
+}
+
+/// Hides the owner, takes it out of the world and hangs it into the slot, as
+/// a venue does with the tables of its show floor.
+fn hang_hidden_owner_on_the_stage() {
+    set_hidden(true);
+    clear_own_level();
+    move_to(-20000.);
+    assert_eq!(crate::slots::attach_to_slot(17, STAGE, STAGE_SLOT, 1, 0), 0);
+}
+
+/// The slot turns the shape a quarter about the owner's new position.
+fn outline_on_the_stage() -> [[f32; 2]; 4] {
+    SAVED_SHAPE.map(|[x, z]| [0.5 - (z - 0.5), 0.5 + x])
+}
+
+/// The slot gives a table the lot and level of its parent, while its own
+/// Location still names no level.
 #[test]
 fn an_owner_hung_back_into_a_slot_registers_on_the_level_of_its_parent() -> anyhow::Result<()> {
     let _fixture = TEST_WORLD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mounted = mount_shape_owner()?;
-    set_hidden(true);
-    clear_own_level();
-    move_to(31.);
+    let _slots = mount_stage_slots()?;
+    for level in [0, 1] {
+        let mounted = mount_shape_owner_with(level, Some(stage(Default::default())))?;
+        hang_hidden_owner_on_the_stage();
+        set_hidden(false);
+        assert_outline(&shape_outline(), &outline_on_the_stage());
+        assert!(mounted.unsupported_calls()?.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn an_owner_hung_onto_another_level_than_its_shape_stays_unusable() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _slots = mount_stage_slots()?;
+    let mounted = mount_shape_owner_with(0, Some(stage(Default::default())))?;
+    {
+        let mut readers = READERS.lock().unwrap();
+        let locations = &mut readers.active.as_mut().unwrap().locations;
+        locations.get_mut(&STAGE).unwrap().level = 1;
+    }
+    hang_hidden_owner_on_the_stage();
     set_hidden(false);
-    assert_outline(&shape_outline(), &shifted(1.));
+    assert!(is_stale());
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+fn is_stale() -> bool {
+    let readers = READERS.lock().unwrap();
+    let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+    routing.stale_shapes().contains(&17)
+}
+
+/// Without a placement or a level of its own, the owner takes the level of
+/// the floor beneath it.
+#[test]
+fn an_owner_without_a_placement_or_level_registers_on_the_floor_beneath() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let package = crate::route_search::world_lot::tests::lot_package_at(
+        5,
+        [30., 0., 40.],
+        0.,
+        [0; 2],
+        &[0, 1, 2],
+    );
+    let _resources = crate::save_resource_scope::mount_saved_world(package.into(), None, None)?;
+    for (height, usable) in [(3.1, true), (0.1, false)] {
+        let mounted = mount_shape_owner_with(1, None)?;
+        forget_location();
+        clear_own_level();
+        move_to_height(30.25, height);
+        assert_eq!(!is_stale(), usable, "{height}");
+        assert!(mounted.unsupported_calls()?.is_empty());
+    }
+    Ok(())
+}
+
+/// The original registers no footprint below an object with Steering, and
+/// registers it again once the object is taken off.
+#[test]
+fn an_owner_on_a_vehicle_has_no_shape_until_it_is_taken_off() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _slots = mount_stage_slots()?;
+    let steering = NativeSpatialComponents {
+        steering: true,
+        ..Default::default()
+    };
+    let mounted = mount_shape_owner_with(0, Some(stage(steering)))?;
+    set_hidden(true);
+    assert_eq!(crate::slots::attach_to_slot(17, STAGE, STAGE_SLOT, 1, 0), 0);
+    set_hidden(false);
+    let removed = || {
+        let readers = READERS.lock().unwrap();
+        let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+        routing.owner_removed(17)
+    };
+    assert!(removed());
+    // Hiding it on the vehicle and showing it there changes nothing.
+    set_hidden(true);
+    assert!(removed());
+    set_hidden(false);
+    assert!(removed());
+    detach_from_parent(17);
+    assert!(!removed());
+    assert_outline(&shape_outline(), &outline_on_the_stage());
     assert!(mounted.unsupported_calls()?.is_empty());
     Ok(())
 }

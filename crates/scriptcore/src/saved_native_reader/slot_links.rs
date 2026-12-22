@@ -197,6 +197,8 @@ fn propagate(reader: &mut Reader, guid: u64, placed: Option<SavedPlacedLocation>
             );
         }
     }
+    #[cfg(native_stubs)]
+    super::footprints::register_released(reader, guid);
 }
 
 #[cfg(test)]

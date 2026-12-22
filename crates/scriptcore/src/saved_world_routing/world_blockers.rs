@@ -228,11 +228,16 @@ mod tests {
     impl SavedWorldRouting {
         /// A placement on lot 5 whose owner 17 obstructs shoreline link 42.
         pub(crate) fn shoreline_fixture() -> Result<Self> {
+            Self::shoreline_fixture_on(0)
+        }
+
+        /// The same with the owner's shape registered on `floor`.
+        pub(crate) fn shoreline_fixture_on(floor: u32) -> Result<Self> {
             use crate::route_search::planner::{
-                world_blockers::tests::placement_data, world_grid::Shore,
+                world_blockers::tests::placement_data_on, world_grid::Shore,
             };
 
-            let data = placement_data(0x80);
+            let data = placement_data_on(0x80, floor);
             let lot = oh_formats::lot_routing::parse(&data)?;
             let mut routing = super::super::walk::tests::fixture(0, false);
             routing.lots.push(lot.placement());
