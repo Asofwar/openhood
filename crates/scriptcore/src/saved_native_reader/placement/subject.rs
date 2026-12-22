@@ -23,7 +23,7 @@ use crate::{
     special_lot_placement::CatalogPlacement,
 };
 use oh_formats::{objd, types};
-use oh_world::native_objects::NativeObjectState;
+use oh_world::native_objects::{DynamicFootprintKind, NativeObjectState};
 
 #[derive(Clone, Copy)]
 pub(in crate::saved_native_reader) struct PlacementTest<'a> {
@@ -153,7 +153,8 @@ impl PlacementSubject {
             .handle_for_guid(owner)
             .and_then(|h| reader.world.get(h))
             .ok_or(Unsupported)?;
-        let areas = placement_areas(reader, subject)?;
+        let mut areas = placement_areas(reader, subject)?;
+        areas.extend(contour_area(reader, owner)?);
         if areas.is_empty() {
             ordinary_subject(subject, level)?;
             car_build_restriction(reader, subject)?;
@@ -424,6 +425,31 @@ fn placement_areas(
         Ok(None) => fail("unresolved"),
         Err(_) => fail("unreadable"),
     }
+}
+
+/// The area a script gave the object for a placement test, as on a lane of
+/// a platform. The original adds it to the areas of the footprint: floor or
+/// terrain, inside or outside a room, and no exempt intersections.
+fn contour_area(reader: &Reader, owner: u64) -> Result<Option<OwnArea>, Unsupported> {
+    let Some(contour) = reader.world.dynamic_footprint(owner, false) else {
+        return Ok(None);
+    };
+    if !matches!(contour.kind, DynamicFootprintKind::Discourage { placement, .. } if placement) {
+        return Ok(None);
+    }
+    let Some(offset) = contour.level_offset else {
+        return refuse("subject_contour", || {
+            format!("object={owner:016X} level unknown")
+        });
+    };
+    Ok(Some(OwnArea {
+        name: 0,
+        points: contour.points.clone(),
+        offset: offset.into(),
+        intersection: 0,
+        surface: 3,
+        attributes: 3,
+    }))
 }
 
 /// Object flag of a catalog that also stands on water.
