@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use oh_formats::lot_routing::{Geometry, LevelGeometryRef, ObjectShape, ShapeGroup};
+use oh_formats::lot_routing::{Geometry, LevelGeometryRef, ShapeGroup};
 
 use super::{LotShapeSpaces, Outline, SavedWorldRouting};
 
@@ -27,8 +27,9 @@ pub(crate) struct Settled {
     pub(crate) entries: Vec<(i32, LevelGeometryRef)>,
 }
 
+#[cfg(test)]
 impl Settled {
-    pub(crate) fn shape(&self) -> Option<&ObjectShape> {
+    pub(crate) fn shape(&self) -> Option<&oh_formats::lot_routing::ObjectShape> {
         self.geometry.shape(1)
     }
 

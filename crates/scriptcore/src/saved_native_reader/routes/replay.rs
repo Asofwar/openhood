@@ -15,15 +15,17 @@ pub(crate) struct TracedPlan {
     pub(crate) mode: u32,
 }
 
+/// Class of a goal's cell and the category, owner and lot of each shape that
+/// closes it.
+type GoalCell = (i8, Vec<(u32, u64, u64)>);
+
 /// What a repeated plan answered.
 pub(crate) struct Replayed {
     /// The planner's status, or the stage of a refusal.
     pub(crate) status: Result<u32, &'static str>,
     pub(crate) lots: [Option<u64>; 2],
     pub(crate) trace: String,
-    /// Class of the goal's cell and the category, owner and lot of each shape
-    /// that closes it.
-    pub(crate) goal_cell: Option<(i8, Vec<(u32, u64, u64)>)>,
+    pub(crate) goal_cell: Option<GoalCell>,
     /// World points of the plan with their levels and portal owners.
     pub(crate) nodes: Vec<([f32; 3], i16, u64)>,
 }
