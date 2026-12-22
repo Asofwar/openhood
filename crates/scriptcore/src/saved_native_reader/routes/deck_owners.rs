@@ -682,7 +682,7 @@ fn passages(
                 end,
                 cost: deck.kind.cost(),
             };
-            let water = |point| slot_portals::in_water(&view, deck.kind, point);
+            let water = |point| slot_portals::in_water(view, deck.kind, point);
             wanted.push(Generated::new(deck.kind, pair, pets, water)?);
         }
         Ok(wanted)
