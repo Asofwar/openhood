@@ -3791,6 +3791,18 @@ mod tests {
         Ok(())
     }
 
+    /// Elevators, ladders, pools and the like, whose passages wait for an undo.
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+    fn no_plan_leads_through_an_object_that_was_sold() -> Result<()> {
+        let _mount = mount_p01()?;
+        let through = crate::saved_native_reader::route_replay::suspend_other_owners(60);
+        println!("plans through the object before, when sold, after the undo: {through:?}");
+        assert!(through[0] > 0);
+        assert_eq!(through, [through[0], 0, through[0]]);
+        Ok(())
+    }
+
     /// Repeats the plans listed in `OPENHOOD_REPLAY`, a line each of
     /// `line status path_status x z level x z level goals flags mode`.
     #[test]

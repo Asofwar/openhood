@@ -588,6 +588,51 @@ pub(crate) fn replace_doors(step: usize) -> Vec<DoorPlans> {
     plans
 }
 
+/// Takes every other owner of a passage out and brings it back. Returns how
+/// many plans led through its passages before, meanwhile and afterwards.
+pub(crate) fn suspend_other_owners(limit: usize) -> [usize; 3] {
+    use crate::saved_native_reader::{tool_edit, READERS};
+    let owners: Vec<_> = {
+        let readers = READERS.lock().unwrap();
+        let reader = readers.active.as_ref().unwrap();
+        let routing = reader.routing.as_ref().unwrap();
+        let other = |&(_, owner): &(u64, u64)| {
+            reader.world.handle_for_guid(owner).is_some()
+                && !routing.has_stair(owner)
+                && !door_portals::owns(reader, owner)
+        };
+        routing.portal_owners().into_iter().filter(other).collect()
+    };
+    let step = owners.len().div_ceil(limit).max(1);
+    let mut through = [0; 3];
+    for (lot, owner) in owners.into_iter().step_by(step) {
+        let saved = passages(lot, owner);
+        let plans: Vec<_> = saved
+            .iter()
+            .map(|&(_, [start, goal])| TracedPlan {
+                start,
+                goal,
+                flags: 0x0100_8000,
+                mode: 3,
+            })
+            .collect();
+        let count = || {
+            let mut count = 0;
+            replay(&plans, |_, done| {
+                count += usize::from(done.nodes.iter().any(|node| node.2 == owner));
+            });
+            count
+        };
+        through[0] += count();
+        let suspended = tool_edit::suspend(owner);
+        through[1] += count();
+        tool_edit::restore_suspended(suspended);
+        through[2] += count();
+        assert_same(&passages(lot, owner), &saved);
+    }
+    through
+}
+
 /// A created object with the catalog record, slots and footprint of a saved
 /// door, and the pose of that door.
 fn new_door_like(door: u64) -> (u64, oh_world::native_objects::NativeTransform) {
