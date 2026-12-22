@@ -14,13 +14,24 @@ use std::{
         mpsc::{self, Receiver, Sender, TryRecvError},
         Arc, Mutex, MutexGuard, PoisonError,
     },
-    time::Instant,
+    thread,
+    time::{Duration, Instant},
 };
 
 use anyhow::{ensure, Context, Result};
 use oh_scriptcore::ui_frame::ResizeUiV1;
 
 use super::{speed::KeptSpeed, NativeProfile, Surface, WindowDriver};
+
+/// The shortest time between the starts of two steps that no window frame
+/// starts. The display holds a seen window back, and nothing else would keep a
+/// paused game from drawing its lot as often as the GPU can.
+const UNSEEN_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 60);
+
+/// What is left of [`UNSEEN_INTERVAL`]. A slower step is not held back.
+fn rest(started: Instant, now: Instant) -> Duration {
+    UNSEEN_INTERVAL.saturating_sub(now.saturating_duration_since(started))
+}
 
 enum Request {
     /// `oh_resize_ui_v1` can enter the managed UI, so only the Mono thread calls it.
@@ -206,13 +217,14 @@ impl Server {
                     ticks = done.ticks;
                     let goes_on = self.shared.goes_on(&done);
                     done.goes_on = goes_on;
-                    let current = done.speed;
+                    let (current, started) = (done.speed, done.started);
                     if self.completed.send(Ok(done)).is_err() {
                         return Ok(ticks);
                     }
                     if !goes_on {
                         break;
                     }
+                    thread::sleep(rest(started, Instant::now()));
                     // What the window does between two steps of its own.
                     let mut speeds = self.shared.speeds();
                     if let Some(current) = current {
@@ -334,11 +346,7 @@ impl SpeedKeys {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{
-        sync::Mutex,
-        thread,
-        time::{Duration, Instant},
-    };
+    use std::sync::Mutex;
 
     extern "system" fn no_display(_: u32, _: u32, _: u32, _: u8) {}
 
@@ -663,6 +671,55 @@ mod tests {
             assert_eq!(done.seconds, Some(done.ticks as f32));
         }
         assert!(seen.windows(2).all(|two| two[0].finished <= two[1].started));
+        // These steps take no time, so only the interval holds them back.
+        for two in seen.windows(2) {
+            assert!(two[1].started - two[0].started >= UNSEEN_INTERVAL);
+        }
+    }
+
+    #[test]
+    fn a_step_slower_than_the_interval_is_not_held_back() {
+        let started = Instant::now();
+        let after = |millis| rest(started, started + Duration::from_millis(millis));
+        assert_eq!(after(0), UNSEEN_INTERVAL);
+        assert_eq!(after(10), UNSEEN_INTERVAL - Duration::from_millis(10));
+        assert_eq!((after(17), after(80)), (Duration::ZERO, Duration::ZERO));
+    }
+
+    #[test]
+    fn a_speed_the_game_lowers_unseen_is_requested_again() {
+        use super::super::speed::tests::Game;
+        struct Lowered(Game, Surface);
+        impl WindowDriver for Lowered {
+            fn advance(&mut self, speed: i32) -> Result<i64> {
+                let ticks = self.0.advance(speed)?;
+                if ticks == 5 {
+                    self.0.speed = 1;
+                }
+                self.1.lock()?.completed_seconds = Some(ticks as f32);
+                Ok(ticks)
+            }
+            fn current_speed(&mut self) -> Result<i32> {
+                self.0.current_speed()
+            }
+            fn selected_actor(&mut self) -> Result<Option<u64>> {
+                Ok(None)
+            }
+        }
+        let surface = Surface::new(7, no_display);
+        let (mut link, server) = pair();
+        let mut driver = Lowered(Game::new(), surface.clone());
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                link.speeds().kept = KeptSpeed::new(Some(3));
+                link.set_unseen(true);
+                link.set_limit(8);
+                link.launch(-1, false, true).unwrap();
+                assert_eq!(settle(&mut link).len(), 8);
+            });
+            server.serve(&mut driver, &surface, None).unwrap();
+        });
+        assert_eq!(driver.0.commands, [-1, 3, -1, -1, -1, 3, -1, -1]);
     }
 
     #[test]
