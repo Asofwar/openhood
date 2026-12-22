@@ -149,6 +149,9 @@ pub(crate) struct SavedWorldRouting {
     base_outlines: HashMap<(u64, u32), Outline>,
     /// Lot footprints that reach into the world.
     pub(crate) blockers: WorldBlockers,
+    /// Passages saved without variants, completed at the end of the load.
+    #[cfg(native_stubs)]
+    pub(crate) portal_fills: crate::saved_native_reader::PortalFills,
     world_shapes: HashMap<u64, world_blockers::OwnerShapes>,
 }
 
@@ -1073,6 +1076,11 @@ impl SavedWorldRouting {
             base_outlines: HashMap::new(),
             blockers,
             world_shapes,
+            #[cfg(native_stubs)]
+            portal_fills: crate::saved_native_reader::PortalFills::new(
+                objects,
+                crate::resources::installed_product_flags() & 0x200 != 0,
+            ),
         })
     }
 }

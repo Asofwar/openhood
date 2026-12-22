@@ -559,6 +559,7 @@ pub(crate) use routes::{
         route_destination_obstruction, route_point_obstruction, route_point_routable,
         route_sim_obstruction, routing_blocker_check_2d, set_route_profile, slot_obstruction,
     },
+    portal_fill::PortalFills,
     route_start_argument,
     slot_portals::refresh as refresh_slot_portals,
 };
