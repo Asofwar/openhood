@@ -200,7 +200,6 @@ pub(super) fn read_lot_edit(
     };
     let descriptor = resource(&package, key)?;
     let descriptor = lot::parse_description(&descriptor)?;
-    ensure!(descriptor.class == 0, "expected a residential lot ({key})");
     let size = descriptor.dimensions;
     let height_key = Tgi {
         type_id: types::LOT_GRID,
@@ -1481,6 +1480,19 @@ mod tests {
             lot.catalog.ground_floors,
         );
         assert_eq!(finishes.floors[&id].elevations, Some([0.75; 4]));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the Aurora Skies save under OPENHOOD_SAVED_LOT_NHD"]
+    fn saved_community_lot_opens_like_a_residential_one() -> Result<()> {
+        let world = std::env::var_os("OPENHOOD_SAVED_LOT_NHD")
+            .context("set OPENHOOD_SAVED_LOT_NHD to the Aurora Skies NHD")?;
+        let lot = read_lot(
+            Path::new(&world),
+            "D063545B:00000000:AE660050496908A0".parse()?,
+        )?;
+        assert!(!lot.spec.floors.is_empty());
         Ok(())
     }
 
