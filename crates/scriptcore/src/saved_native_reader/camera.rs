@@ -89,6 +89,39 @@ pub(crate) fn object_follow_id() -> u64 {
         .unwrap_or(0)
 }
 
+/// Writes the eye and the target of the scripts' camera, and the object it
+/// follows or 0. The result is 1, 0 without a camera and -1 without a world.
+///
+/// Reads only. It leaves no trace line and records no unsupported call.
+#[allow(unsafe_code)]
+#[no_mangle]
+pub extern "system" fn oh_script_camera_v1(
+    pose: Option<&mut [f32; 6]>,
+    followed: Option<&mut u64>,
+) -> i32 {
+    let (Some(pose), Some(followed)) = (pose, followed) else {
+        return -1;
+    };
+    *pose = [f32::NAN; 6];
+    *followed = 0;
+    let Ok(readers) = READERS.read() else {
+        return -1;
+    };
+    let Some(reader) = readers.active.as_ref() else {
+        return -1;
+    };
+    *followed = reader
+        .camera_follow
+        .filter(|follow| !follow.closing)
+        .map_or(0, |follow| follow.guid);
+    let Some(view) = reader.applied_camera else {
+        return 0;
+    };
+    pose[..3].copy_from_slice(&view.eye);
+    pose[3..].copy_from_slice(&view.target);
+    1
+}
+
 pub(crate) fn disable_object_follow() {
     // The old id remains readable during the off notification. A callback
     // can call back into the controller and install a new target.
@@ -771,6 +804,13 @@ mod tests {
         ));
         assert_eq!(target(), [7., 3., -1.]);
         assert_eq!(position(), [6., 7., 5.]);
+        let (mut pose, mut followed) = ([0.; 6], 0);
+        let mut read = || oh_script_camera_v1(Some(&mut pose), Some(&mut followed));
+        assert_eq!(read(), 1);
+        assert_eq!((pose, followed), ([6., 7., 5., 7., 3., -1.], 11));
+        disable_object_follow();
+        assert_eq!(oh_script_camera_v1(Some(&mut pose), Some(&mut followed)), 1);
+        assert_eq!(followed, 0);
         assert!(super::super::can_post_load(mount.handle()));
         Ok(())
     }
@@ -782,6 +822,9 @@ mod tests {
         let reader =
             SavedNativeReader::mount(world, [], vec![], 1, vec![], Default::default(), None)?;
         assert_eq!(object_on_screen(12), 0);
+        let (mut pose, mut followed) = ([0.; 6], 7);
+        assert_eq!(oh_script_camera_v1(Some(&mut pose), Some(&mut followed)), 0);
+        assert!(pose[0].is_nan() && followed == 0);
         set_position_and_target([0.; 3], [0., 0., 1.]);
         assert_eq!(object_on_screen(13), 0);
         assert_eq!(object_on_screen(11), 0);

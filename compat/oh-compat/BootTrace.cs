@@ -311,6 +311,16 @@ namespace OpenHood.Compat
                 minutes, direct, Stage);
         }
 
+        /// <summary>
+        /// Keeps the scripts' camera on one Sim: by ID, by its name in UTF-8, or the
+        /// selected Sim for zero and an empty name.
+        /// </summary>
+        public static void RequestLiveFollow(long id, byte[] name)
+        {
+            SavedProfileWorkload.RequestFollow(Assembly.Load("SimIFace"), unchecked((ulong)id),
+                name.Length == 0 ? null : System.Text.Encoding.UTF8.GetString(name));
+        }
+
         /// <summary>Runs one frame for the live window. A speed of -1 keeps the current setting.</summary>
         public static long AdvanceSavedFrame(int speed)
         {

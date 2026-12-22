@@ -152,6 +152,7 @@ namespace OpenHood.Compat
         private LiveWeather weather;
         private LiveDeath death;
         private LiveSims sims;
+        private LiveCamera camera;
         private long nextProgress;
         private LiveState state;
         private bool ended;
@@ -230,6 +231,9 @@ namespace OpenHood.Compat
             workload.startSpeed();
             workload.window = window;
             workload.sims = LiveSims.Create(workload.gameplay, Math.Max(1, window.TargetTicks / 50), BootTrace.Stage);
+            // A measured run keeps its own log.
+            if (workload.changeSpeed != null)
+                workload.camera = new LiveCamera(workload.gameplay, window.TargetTicks / 50, BootTrace.Stage);
             ManagedTaskBridge.KeepPlaying(true);
             if (workload.state != null)
                 workload.state.Observe(0);
@@ -280,6 +284,14 @@ namespace OpenHood.Compat
                 throw new InvalidOperationException("A death is already requested.");
             workload.death = new LiveDeath(workload.gameplay, simInterface, scriptCore, workload.savedHousehold,
                 minutes, direct, workload.window.TargetTicks / 3000, log);
+        }
+
+        internal static void RequestFollow(Assembly simInterface, ulong id, string name)
+        {
+            var workload = installed;
+            if (workload == null || workload.camera == null)
+                throw new InvalidOperationException("Following a Sim requires a live interactive window.");
+            workload.camera.Follow(simInterface, id, name);
         }
 
         private static Func<long> BindSelection(Assembly gameplay)
@@ -342,6 +354,8 @@ namespace OpenHood.Compat
                 workload.death.Observe(elapsed);
             if (workload.sims != null)
                 workload.sims.Observe(elapsed, workload.window.CurrentTicks);
+            if (workload.camera != null)
+                workload.camera.Observe(elapsed);
             var driver = workload.frameDriver;
             if (driver != null && elapsed >= workload.nextProgress)
             {
@@ -389,6 +403,8 @@ namespace OpenHood.Compat
             installed = null;
             if (workload != null && workload.death != null)
                 workload.death.Stop();
+            if (workload != null && workload.camera != null)
+                workload.camera.Stop();
             ManagedTaskBridge.KeepPlaying(false);
             ReportScripts();
             if (workload != null && workload.frameDriver != null)

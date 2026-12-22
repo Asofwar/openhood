@@ -1,0 +1,297 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Reflection;
+using OpenHood.Compat;
+using Sims3.Gameplay.Actors;
+using Sims3.Gameplay.Core;
+
+public static class LiveCameraTests
+{
+    private const BindingFlags Any =
+        BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+    private const long Hour = 120;
+    private static readonly Type Watched = typeof(BootTrace).Assembly.GetType("OpenHood.Compat.LiveCamera", true);
+    private static readonly List<string> Log = new List<string>();
+    private static int known;
+
+    // The argument is the folder with the extracted script DLLs of the game.
+    public static int Main(string[] arguments)
+    {
+        if (arguments.Length == 1)
+        {
+            VerifyInstalledMembers(arguments[0]);
+            return 0;
+        }
+        var view = Watched.GetField("View", Any);
+        view.SetValue(null, Delegate.CreateDelegate(view.FieldType, typeof(LiveCameraTests).GetMethod("View", Any)));
+        VerifyHourlyLine();
+        VerifyPlayedSim();
+        VerifyNamedSims();
+        VerifyFailures();
+        Console.WriteLine("Live camera check passed.");
+        return 0;
+    }
+
+    private static int View(float[] pose, out ulong followed)
+    {
+        for (int i = 0; i < 6; ++i)
+            pose[i] = i + 0.25f;
+        followed = Camera.Followed;
+        return known;
+    }
+
+    private static void VerifyHourlyLine()
+    {
+        object camera = Start();
+        known = 0;
+        Observe(camera, 0);
+        Require(Log.Count == 1 && Log[0] == "LIVE_CAMERA tick=0 eye=none target=none follows=none", "no camera yet");
+        known = 1;
+        Observe(camera, Hour - 1);
+        Require(Log.Count == 1, "one line for one hour");
+        Camera.Followed = 0x21;
+        Observe(camera, Hour + 5);
+        Require(Log.Count == 2 && Log[1] == "LIVE_CAMERA tick=125 eye=0.25,1.25,2.25 target=3.25,4.25,5.25 "
+            + "follows=0000000000000021", "the pose and the followed object");
+        Observe(camera, 2 * Hour);
+        Require(Log.Count == 3 && Sims3.SimIFace.Simulator.Tasks.Count == 0, "nothing is asked of the game");
+    }
+
+    private static void VerifyPlayedSim()
+    {
+        object camera = Start();
+        Follow(camera, 0, null);
+        Require(Log.Count == 1 && Logged("the played Sim is requested"), "name the request");
+        Rejects(() => Follow(camera, 0, null));
+        Observe(camera, 0);
+        Require(Logged("the played Sim is not in the world") && Sims3.SimIFace.Simulator.Tasks.Count == 0,
+            "no call without a Sim");
+
+        PlumbBob.SelectedActor = LotManager.Actors[0];
+        Observe(camera, 1);
+        Require(Sims3.SimIFace.Simulator.Tasks.Count == 0, "look again only after a game minute");
+        Observe(camera, 2);
+        Observe(camera, 4);
+        Require(Sims3.SimIFace.Simulator.Tasks.Count == 1 && Camera.Calls == 0, "one call, from a script task");
+        Sims3.SimIFace.Simulator.RunTasks();
+        Require(Camera.Calls == 1 && Camera.Followed == 0x21, "the game's own follow");
+        Observe(camera, 6);
+        Require(Logged("the camera follows Ada Lane 0x0000000000000021"), "confirm what the camera does");
+
+        // Silent while nothing changes; a lost follow is asked for again.
+        Log.Clear();
+        Observe(camera, 8);
+        Require(Log.Count == 0 && Sims3.SimIFace.Simulator.Tasks.Count == 0, "leave a running follow alone");
+        Camera.Followed = 0;
+        Observe(camera, 10);
+        Sims3.SimIFace.Simulator.RunTasks();
+        Observe(camera, 12);
+        Require(Camera.Calls == 2 && Log.Count == 2 && Logged("Camera.FollowSim for Ada Lane"), "ask again");
+
+        PlumbBob.SelectedActor = LotManager.Actors[1];
+        Observe(camera, 14);
+        Sims3.SimIFace.Simulator.RunTasks();
+        Require(Camera.Followed == 0x22, "follow the new selection");
+        PlumbBob.SelectedActor = null;
+    }
+
+    private static void VerifyNamedSims()
+    {
+        foreach (var wanted in new[]
+        {
+            new { Id = 0x22UL, Name = (string)null }, new { Id = 0UL, Name = "кода лэйн" }, new { Id = 0UL, Name = "Кода" }
+        })
+        {
+            object camera = Start();
+            Follow(camera, wanted.Id, wanted.Name);
+            Observe(camera, 0);
+            Sims3.SimIFace.Simulator.RunTasks();
+            Require(Camera.Followed == 0x22, "find the Sim " + wanted.Id + wanted.Name);
+        }
+        object unknown = Start();
+        Follow(unknown, 0, "Nobody");
+        Observe(unknown, 0);
+        Observe(unknown, 2);
+        Require(Log.FindAll(line => line.Contains("\"Nobody\" is not in the world")).Count == 1
+            && Sims3.SimIFace.Simulator.Tasks.Count == 0, "say once that the Sim is missing");
+    }
+
+    private static void VerifyFailures()
+    {
+        // The game drops exceptions of a task, the log keeps them.
+        object camera = Start();
+        Follow(camera, 0x21, null);
+        Camera.Refuse = true;
+        Observe(camera, 0);
+        Rejects(() => Sims3.SimIFace.Simulator.RunTasks());
+        Require(Logged("the call failed: InvalidOperationException: no | camera"), "one line for one error");
+        Camera.Refuse = false;
+
+        // A stopped session leaves no call behind.
+        camera = Start();
+        Follow(camera, 0x21, null);
+        Observe(camera, 0);
+        Watched.GetMethod("Stop", Any).Invoke(camera, null);
+        Sims3.SimIFace.Simulator.RunTasks();
+        Require(Camera.Calls == 0, "no call after the end");
+
+        // A game without these types loses the camera lines, not the session.
+        camera = Start(typeof(object).Assembly);
+        Follow(camera, 0x21, null);
+        Observe(camera, 0);
+        Observe(camera, Hour);
+        Require(Log.Count == 2 && Log[1].StartsWith("LIVE_CAMERA_FAIL tick=0 TypeLoadException: "), "one line, then silence");
+    }
+
+    // Every member the switch finds by name, in the game's own assemblies.
+    private static void VerifyInstalledMembers(string directory)
+    {
+        var load = new Func<string, Assembly>(name => Assembly.LoadFrom(Path.Combine(directory, name + ".dll")));
+        load("ScriptCore");
+        var simInterface = load("SimIFace");
+        load("UI");
+        load("Sims3GameplayObjects");
+        var gameplay = load("Sims3GameplaySystems");
+        var sim = gameplay.GetType("Sims3.Gameplay.Actors.Sim", true);
+        var description = gameplay.GetType("Sims3.Gameplay.CAS.SimDescription", true);
+        Require(gameplay.GetType("Sims3.Gameplay.Core.Camera", true).GetMethod("FollowSim", new[] { sim }) != null, "FollowSim");
+        Require(gameplay.GetType("Sims3.Gameplay.Core.PlumbBob", true).GetProperty("SelectedActor", Any) != null
+            && gameplay.GetType("Sims3.Gameplay.Core.LotManager", true).GetProperty("Actors", Any) != null, "the Sims");
+        Require(sim.GetProperty("SimDescription", Any) != null && sim.GetProperty("ObjectId", Any) != null
+            && description.GetProperty("FullName", Any) != null && description.GetProperty("FirstName", Any) != null, "the name");
+        Require(simInterface.GetType("Sims3.SimIFace.ObjectGuid", true).GetField("mValue", Any) != null
+            && simInterface.GetType("Sims3.SimIFace.Simulator", true).GetMethod("AddObject", new[] { typeof(object) }) != null
+            && gameplay.GetType("Sims3.Gameplay.OneShotFunctionTask", true)
+                .GetConstructor(new[] { gameplay.GetType("Sims3.Gameplay.Function", true) }) != null, "the task");
+        Console.WriteLine("verified the members of the camera switch in the installed assemblies");
+    }
+
+    private static object Start(Assembly gameplay = null)
+    {
+        Log.Clear();
+        Sims3.SimIFace.Simulator.Tasks.Clear();
+        Camera.Followed = 0;
+        Camera.Calls = 0;
+        return Activator.CreateInstance(Watched, Any, null,
+            new object[] { gameplay ?? typeof(LiveCameraTests).Assembly, Hour, new Action<string>(Log.Add) }, null);
+    }
+
+    private static void Follow(object camera, ulong id, string name)
+    {
+        Watched.GetMethod("Follow", Any).Invoke(camera, new object[] { typeof(LiveCameraTests).Assembly, id, name });
+    }
+
+    private static void Observe(object camera, long elapsed)
+    {
+        Watched.GetMethod("Observe", Any).Invoke(camera, new object[] { elapsed });
+    }
+
+    private static bool Logged(string text)
+    {
+        return Log.Exists(line => line.StartsWith("OPENHOOD_LIVE_FOLLOW: ") && line.Contains(text));
+    }
+
+    private static void Rejects(Action call)
+    {
+        try { call(); }
+        catch (TargetInvocationException) { return; }
+        throw new InvalidOperationException("Live camera check failed: expected a refusal");
+    }
+
+    private static void Require(bool condition, string message)
+    {
+        if (!condition)
+            throw new InvalidOperationException("Live camera check failed: " + message + "\n" + string.Join("\n", Log));
+    }
+}
+
+namespace Sims3.SimIFace
+{
+    public struct ObjectGuid
+    {
+        public ulong mValue;
+    }
+
+    public static class Simulator
+    {
+        public static readonly List<object> Tasks = new List<object>();
+        public static ObjectGuid AddObject(object task)
+        {
+            Tasks.Add(task);
+            return new ObjectGuid();
+        }
+
+        public static void RunTasks()
+        {
+            var tasks = Tasks.ToArray();
+            Tasks.Clear();
+            foreach (Sims3.Gameplay.OneShotFunctionTask task in tasks)
+                task.Function();
+        }
+    }
+}
+
+namespace Sims3.Gameplay
+{
+    public delegate void Function();
+
+    public sealed class OneShotFunctionTask
+    {
+        public OneShotFunctionTask(Function function) { Function = function; }
+        public Function Function { get; private set; }
+    }
+}
+
+namespace Sims3.Gameplay.Actors
+{
+    public sealed class Description
+    {
+        public string FirstName { get; set; }
+        public string FullName { get; set; }
+    }
+
+    public sealed class Sim
+    {
+        public Sim(ulong id, string first, string last)
+        {
+            ObjectId = new SimIFace.ObjectGuid { mValue = id };
+            SimDescription = new Description { FirstName = first, FullName = first + " " + last };
+        }
+
+        public SimIFace.ObjectGuid ObjectId { get; private set; }
+        public Description SimDescription { get; private set; }
+    }
+}
+
+namespace Sims3.Gameplay.Core
+{
+    public static class PlumbBob
+    {
+        public static Sim SelectedActor { get; set; }
+    }
+
+    public static class LotManager
+    {
+        private static readonly List<Sim> actors =
+            new List<Sim> { new Sim(0x21, "Ada", "Lane"), new Sim(0x22, "Кода", "Лэйн") };
+        public static IList<Sim> Actors { get { return actors; } }
+    }
+
+    public static class Camera
+    {
+        public static ulong Followed;
+        public static int Calls;
+        public static bool Refuse;
+
+        public static void FollowSim(Sim actor)
+        {
+            if (Refuse)
+                throw new InvalidOperationException("no\r\ncamera");
+            ++Calls;
+            Followed = actor.ObjectId.mValue;
+        }
+
+        public static void FollowSim(Sim actor, bool smart) { throw new InvalidOperationException("Expected the plain follow."); }
+    }
+}
