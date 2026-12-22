@@ -176,6 +176,22 @@ impl SavedRoute {
         self.route.filter.trailing_list.clear();
     }
 
+    /// The object the route leads to and the objects that must not block its
+    /// final turn: those ignored on the way, then those ignored by the turn.
+    #[cfg(native_stubs)]
+    pub(crate) fn turn_exclusions(&self) -> (u64, [Vec<u64>; 2]) {
+        let filter = &self.route.filter;
+        let goal = self.goal.as_deref();
+        let target = goal.and_then(crate::route_search::goal_adjustment::target);
+        (
+            target.unwrap_or(0),
+            [
+                filter.leading_lists[1].clone(),
+                filter.trailing_list.clone(),
+            ],
+        )
+    }
+
     #[cfg(any(native_stubs, test))]
     pub(super) fn remove_ignored_object(&mut self, owner: u64, end_turn: bool) {
         let filter = &mut self.route.filter;

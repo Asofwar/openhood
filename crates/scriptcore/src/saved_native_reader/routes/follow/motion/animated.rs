@@ -15,6 +15,7 @@ type Rotation = [f32; 4];
 const FORWARD: Point = [0., 0., 1.];
 const KEEP_REAR: u64 = 1 << 45;
 const NO_CORRECTIONS: u64 = 1 << 49;
+const NO_TURN_TEST: u64 = 1 << 54;
 
 #[derive(Clone)]
 pub(super) struct Animated {
@@ -23,6 +24,8 @@ pub(super) struct Animated {
     pub(super) velocity: Point,
     pub(super) samples: Option<Vec<SimSampleV1>>,
     pub(super) prediction: Prediction,
+    /// Obstructions met on the way are handed to the scripts.
+    pub(super) replans: bool,
     rear: f32,
     options: u64,
 }
@@ -77,6 +80,14 @@ fn terminal(path: &RoutingPath) -> Option<Rotation> {
         .then_some(path.rotation)
 }
 
+/// The planner marks the closing segment group of the whole route.
+fn last_leg(path: &RoutingPath) -> bool {
+    path.nodes.last().is_some_and(|last| {
+        let first = path.nodes.iter().find(|n| n.segment == last.segment);
+        first.is_some_and(|n| n.flags == 8)
+    })
+}
+
 impl Animated {
     pub(super) fn new(timeline: Timeline, rear: f32, options: u64, prediction: Prediction) -> Self {
         Self {
@@ -84,6 +95,7 @@ impl Animated {
             rear,
             options,
             prediction,
+            replans: true,
             distance: 0.,
             velocity: [0.; 3],
             samples: None,
@@ -119,6 +131,15 @@ impl Animated {
         }
     }
 
+    /// The end of the path, short of the rear offset if there is one.
+    pub(super) fn goal(&self, path: &RoutingPath) -> Result<Point, Unsupported> {
+        if self.rear > 0. {
+            Ok(path.pose_at((path.length - self.rear).max(0.))?.position)
+        } else {
+            path.end_point().ok_or(Unsupported)
+        }
+    }
+
     fn request(
         &self,
         path: &RoutingPath,
@@ -132,6 +153,11 @@ impl Animated {
         let mut req = Request {
             remaining,
             stop,
+            rear: self.rear,
+            replans: self.replans,
+            guarded: self.options & NO_TURN_TEST == 0,
+            last: last_leg(path),
+            oriented: terminal(path).is_some(),
             ..Default::default()
         };
         if let Some(node) = path
@@ -143,11 +169,7 @@ impl Animated {
             req.initial_turn = angle(forward, self.facing([dx, dy, dz]));
         }
         if self.options & NO_CORRECTIONS == 0 && stop.is_none() {
-            let end = if self.rear > 0. {
-                path.pose_at(target)?.position
-            } else {
-                path.end_point().ok_or(Unsupported)?
-            };
+            let end = self.goal(path)?;
             let delta = [end[0] - position[0], 0., end[2] - position[2]];
             req.step = squared(delta).sqrt();
             req.heading = angle(forward, delta);
@@ -198,9 +220,12 @@ impl Animated {
         };
         let request = self.request(path, position, rotation, stop)?;
         let Some(frame) = self.timeline.frame(request, seconds)? else {
+            if self.timeline.question().is_some() {
+                return Ok(progress);
+            }
             progress.finished = stop.is_none();
             progress.stopped = stop.is_some();
-            if progress.finished && self.options & KEEP_REAR == 0 {
+            if progress.finished && !self.timeline.refused() && self.options & KEEP_REAR == 0 {
                 progress.position = path.end_point().ok_or(Unsupported)?;
                 progress.rotation = terminal(path).unwrap_or(rotation);
             }

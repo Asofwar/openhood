@@ -98,4 +98,8 @@ impl Motion {
     pub(in crate::saved_native_reader::routes::follow) fn synthetic(flags: u32) -> Self {
         visible(flags)
     }
+
+    pub(in crate::saved_native_reader::routes::follow) fn set_species(&mut self, species: u32) {
+        self.track().unwrap().timeline.set_species(species);
+    }
 }

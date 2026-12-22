@@ -70,6 +70,7 @@ namespace OpenHood.Compat
                 throw new InvalidOperationException("Unable to initialize the portal lock callback.");
             if (EnableRouteEvent(Marshal.GetFunctionPointerForDelegate(routeDispatch)) != 1)
                 throw new InvalidOperationException("Unable to initialize the routing callback.");
+            RouteQueryBridge.Enable();
         }
 
         internal static Delegate BindRouteMethod(uint id, System.Reflection.MethodInfo method)

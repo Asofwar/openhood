@@ -29,7 +29,7 @@ mod timeline;
 pub(super) use animated::Animated;
 use animated::Member;
 use cycle::Cycle;
-pub(in crate::saved_native_reader) use timeline::{Request, Timeline};
+pub(in crate::saved_native_reader) use timeline::{Ask, Request, Timeline};
 
 #[cfg(test)]
 mod tests;

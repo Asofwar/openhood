@@ -55,6 +55,12 @@ impl Timeline {
     pub(in crate::saved_native_reader) fn synthetic(flags: u32) -> Self {
         timeline(flags)
     }
+
+    pub(in crate::saved_native_reader) fn set_species(&mut self, species: u32) {
+        let program = Arc::make_mut(&mut self.program);
+        program.base.profile.species = species;
+        program.profile.variant.profile.species = species;
+    }
 }
 
 #[test]
@@ -306,4 +312,161 @@ fn opening_turn_uses_the_first_style_and_arrival_uses_the_requested_style() {
         ..request(0.)
     };
     expect_clip(line.frame(arrival, 0.5).unwrap().unwrap(), "x_arrive");
+}
+
+/// The path is shorter than any movement, the goal lies `step` metres away.
+fn away(step: f32) -> Request {
+    Request {
+        step,
+        replans: true,
+        ..request(0.5)
+    }
+}
+
+#[test]
+fn a_goal_out_of_reach_of_one_step_is_handed_to_the_scripts() {
+    let kept = timeline(3);
+    let profile = &kept.program.profile;
+    let limit = (profile.start_length + profile.stop_length) * 0.5;
+    assert!(limit > 0.5);
+    let mut line = kept.clone();
+    let step = line.frame(away(limit), 0.05).unwrap().unwrap();
+    assert_eq!((step.phase, line.question()), (Phase::Step, None));
+
+    let far = away(f32::from_bits(limit.to_bits() + 1));
+    let mut line = kept.clone();
+    assert!(line.frame(far, 0.05).unwrap().is_none());
+    assert_eq!(line.question(), Some(Ask::OffPath));
+    // The repeated frame ends the run without a step and asks no more.
+    let mut line = kept;
+    line.reply(Ask::OffPath, true);
+    assert!(line.frame(far, 0.05).unwrap().is_none());
+    assert_eq!(line.question(), None);
+    assert!(line.frame(far, 0.05).unwrap().is_none());
+    assert_eq!(line.question(), None);
+}
+
+#[test]
+fn the_scripts_are_not_asked_to_replan_when_they_cannot_or_the_route_stops() {
+    let far = away(2.);
+    let deaf = Request {
+        replans: false,
+        ..far
+    };
+    let mut line = timeline(3);
+    assert_eq!(line.frame(deaf, 0.05).unwrap().unwrap().phase, Phase::Step);
+    // The original tries another alignment first when only the rear offset
+    // makes the path too short.
+    let rear = Request { rear: 0.6, ..far };
+    let mut line = timeline(3);
+    assert_eq!(line.frame(rear, 0.05).unwrap().unwrap().phase, Phase::Step);
+    let stopped = Request {
+        stop: Some(0),
+        ..far
+    };
+    let mut line = timeline(3);
+    assert!(line.frame(stopped, 0.05).unwrap().is_none());
+    assert_eq!(line.question(), None);
+}
+
+fn quadruped(species: u32, age: u32) -> Timeline {
+    let mut line = timeline(3);
+    let program = Arc::get_mut(&mut line.program).unwrap();
+    for row in [&mut program.base, &mut program.profile.variant] {
+        row.profile.species = species;
+        row.profile.age = age;
+    }
+    line
+}
+
+fn guarded(step: f32, final_turn: f32) -> Request {
+    Request {
+        step,
+        final_turn,
+        guarded: true,
+        last: true,
+        oriented: final_turn != 0.,
+        ..request(0.5)
+    }
+}
+
+/// Repeat the frame with the same answer to every question.
+fn settle(kept: &Timeline, input: Request, allowed: bool) -> (Vec<Ask>, Option<Phase>, Timeline) {
+    let mut kept = kept.clone();
+    let mut asked = Vec::new();
+    loop {
+        let mut line = kept.clone();
+        let frame = line.frame(input, 0.05).unwrap();
+        let Some(ask) = line.question() else {
+            return (asked, frame.map(|f| f.phase), line);
+        };
+        assert!(frame.is_none());
+        asked.push(ask);
+        kept.reply(ask, allowed);
+    }
+}
+
+#[test]
+fn only_horses_deer_and_grown_dogs_ask_before_the_final_turn() {
+    for (species, age, asks) in [
+        (0x200, 5, true),
+        (0x200, 2, true),
+        (0x600, 5, true),
+        (0x400, 5, true),
+        (0x400, 2, false),
+        (0x300, 5, false),
+        (0x100, 5, false),
+    ] {
+        let line = quadruped(species, age);
+        let (asked, phase, _) = settle(&line, guarded(0.5, 1.), true);
+        assert_eq!(asked == [Ask::Turn], asks, "{species:X} {age}: {asked:?}");
+        assert_eq!(phase, Some(Phase::Turn));
+    }
+    let horse = quadruped(0x200, 5);
+    for input in [
+        Request {
+            guarded: false,
+            ..guarded(0.5, 1.)
+        },
+        Request {
+            last: false,
+            ..guarded(0.5, 1.)
+        },
+        Request {
+            stop: Some(0),
+            ..guarded(0.5, 1.)
+        },
+    ] {
+        assert!(settle(&horse, input, false).0.is_empty());
+    }
+}
+
+#[test]
+fn a_refused_turn_ends_the_route_without_a_turn_or_a_step() {
+    let horse = quadruped(0x200, 5);
+    let (asked, phase, line) = settle(&horse, guarded(0.5, 1.), false);
+    assert_eq!((asked, phase), (vec![Ask::Turn], None));
+    assert!(line.refused());
+    let (asked, phase, line) = settle(&horse, guarded(0.5, 0.), false);
+    assert_eq!((asked, phase), (vec![Ask::Step], None));
+    assert!(line.refused());
+}
+
+#[test]
+fn the_step_is_tested_only_when_no_final_turn_was_possible() {
+    let horse = quadruped(0x200, 5);
+    // A short path tests its step even if the Sim already faces the right way.
+    let faced = Request {
+        oriented: true,
+        ..guarded(0.5, 0.)
+    };
+    assert_eq!(settle(&horse, faced, true).0, [Ask::Step]);
+    // The step that follows a permitted turn was covered by its test.
+    let (_, _, mut line) = settle(&horse, guarded(0.5, 1.), true);
+    while line.playing() {
+        line.frame(guarded(0.5, 0.), 0.05).unwrap();
+    }
+    let (asked, phase, line) = settle(&line, faced, false);
+    assert_eq!((asked, phase), (vec![], Some(Phase::Step)));
+    assert!(!line.refused());
 }

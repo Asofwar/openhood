@@ -1,7 +1,7 @@
 //! Phase transitions for a single follower. Only an expired controller
 //! advances its count or changes the current style.
 
-use super::{fit, Arc, Phase, Playing, Request, Stage, Style, Timeline, Unsupported};
+use super::{fit, Arc, Ask, Entry, Phase, Playing, Request, Stage, Style, Timeline, Unsupported};
 use std::f32::consts::FRAC_PI_4;
 
 pub(in super::super) fn turn_time(angle: f32, species: u32) -> Result<f32, Unsupported> {
@@ -159,8 +159,44 @@ impl Timeline {
     }
 
     fn minimum(&self, start: bool) -> f32 {
-        let p = &self.program.profile;
-        (self.transitions(start, true) * p.min_scale).max(p.step_length)
+        self.shortest(start, self.program.profile.min_scale)
+    }
+
+    fn shortest(&self, start: bool, scale: f32) -> f32 {
+        (self.transitions(start, true) * scale).max(self.program.profile.step_length)
+    }
+
+    /// Horses, deer and grown large dogs need room to turn. The others and
+    /// people are never tested.
+    fn guarded(&self, request: Request) -> bool {
+        let profile = &self.program.profile.variant.profile;
+        request.guarded
+            && match profile.species {
+                0x200 | 0x600 => true,
+                0x400 => profile.age != 2,
+                _ => false,
+            }
+    }
+
+    /// Return whether the movement is allowed now. Otherwise the timeline
+    /// either waits for the reply or has ended the route.
+    fn allowed(&mut self, ask: Ask) -> bool {
+        match self.consult(ask) {
+            Some(false) => {
+                self.refused = true;
+                self.stage = Stage::Done;
+                false
+            }
+            reply => reply.is_some(),
+        }
+    }
+
+    /// The scripts replan when the goal is farther than this. The scale does
+    /// not depend on the style, unlike the one that begins a movement.
+    fn out_of_reach(&self, request: Request) -> bool {
+        request.replans
+            && self.entry != Entry::ShortOfRear
+            && request.step > self.shortest(self.program.profile.start, 0.5)
     }
 
     fn plan(&mut self, remaining: f32, start: bool) -> Result<(), Unsupported> {
@@ -246,9 +282,16 @@ impl Timeline {
             match self.stage {
                 Stage::Begin => {
                     let start = p.start;
-                    if (self.last_correction.is_none() && request.remaining < self.minimum(start))
-                        || request.remaining <= 0.
-                    {
+                    let minimum = self.minimum(start);
+                    let short = self.last_correction.is_none() && request.remaining < minimum;
+                    if short || request.remaining <= 0. {
+                        self.entry = if !short {
+                            Entry::Arrival
+                        } else if request.rear > 0. && request.remaining + request.rear >= minimum {
+                            Entry::ShortOfRear
+                        } else {
+                            Entry::Short
+                        };
                         self.stage = Stage::Align;
                         continue;
                     }
@@ -308,13 +351,33 @@ impl Timeline {
                 }
                 Stage::Align => {
                     self.stage = Stage::Step;
-                    if self.stopping.is_none() && request.final_turn.abs() >= 2f32.to_radians() {
-                        self.select(Phase::Turn, Style::Requested, [0., 0., request.final_turn])?;
+                    if self.stopping.is_some() || request.final_turn.abs() < 2f32.to_radians() {
+                        continue;
+                    }
+                    if request.last && self.guarded(request) && !self.allowed(Ask::Turn) {
+                        return Ok(());
+                    }
+                    let turn = [0., 0., request.final_turn];
+                    if self.select(Phase::Turn, Style::Requested, turn)? {
+                        self.entry = Entry::Arrival;
                     }
                 }
                 Stage::Step => {
                     self.stage = Stage::Done;
                     if self.stopping.is_none() && request.step >= 0.0381 {
+                        if self.out_of_reach(request) {
+                            // The answer is not used: the route ends either way.
+                            self.consult(Ask::OffPath);
+                            return Ok(());
+                        }
+                        // A path short only by the rear offset is aligned in
+                        // another way first. That is not modelled, so neither
+                        // question is asked there.
+                        let direct = self.entry == Entry::Short
+                            || self.entry == Entry::Arrival && !request.oriented;
+                        if direct && self.guarded(request) && !self.allowed(Ask::Step) {
+                            return Ok(());
+                        }
                         self.select(
                             Phase::Step,
                             Style::Requested,

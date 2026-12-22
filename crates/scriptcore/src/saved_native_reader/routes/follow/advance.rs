@@ -2,16 +2,18 @@
 //! runs while the reader or a payload borrow is held.
 
 use super::{
-    motion::Progress, placement, route_animation, segments, Body, Follower, Reader, RoutingPath,
-    SavedPayload, Unsupported, READERS,
+    motion::{Motion, Progress},
+    placement,
+    route_animation::{self, Ask},
+    segments, Body, Follower, Reader, RoutingPath, SavedPayload, Unsupported, READERS,
 };
 use crate::{
-    route_event_bridge::Event,
+    route_event_bridge::{Event, Question},
     saved_native_reader::{camera, record_unimplemented_in},
     saved_routes::progress::Notice,
 };
 use oh_world::native_objects::{rotate_vector, NativeTransform};
-use std::io::Write;
+use std::{collections::BTreeMap, io::Write};
 
 #[cfg(test)]
 pub(in crate::saved_native_reader) mod tests;
@@ -330,12 +332,59 @@ fn changes(reader: &mut Reader, guid: u64, seconds: f32) -> Result<Vec<[u32; 2]>
     actor.segments.changes(path, index, simple)
 }
 
-fn advance(
-    reader: &mut Reader,
+/// Native calls refused so far, by entry. A script that met one while it
+/// answered took the refusal for a "no", so its own "no" says nothing about
+/// the world.
+fn refused_calls(reader: &Reader) -> BTreeMap<&'static str, usize> {
+    reader.unimplemented.clone()
+}
+
+/// The first entry refused since `before` was taken.
+fn refused_since(reader: &Reader, before: &BTreeMap<&'static str, usize>) -> Option<&'static str> {
+    let mut calls = reader.unimplemented.iter();
+    calls
+        .find(|&(entry, count)| before.get(entry) != Some(count))
+        .map(|(&entry, _)| entry)
+}
+
+enum Advanced {
+    /// Nothing has changed yet: the scripts must be asked first.
+    Asked(Ask, Question),
+    Moved(Progress, Option<Notice>, bool),
+}
+
+/// Describe the last movement of `motion` to the scripts.
+fn question(
+    reader: &Reader,
     guid: u64,
-    seconds: f32,
-    time: u64,
-) -> Result<(Progress, Option<Notice>, bool), Failure> {
+    motion: &Motion,
+    ask: Ask,
+    facing: [f32; 4],
+) -> Result<Question, Unsupported> {
+    let actor = &reader.routes.followers[&guid];
+    let path = actor.paths.get(actor.index).ok_or(Unsupported)?;
+    let (position, rotation) = match ask {
+        Ask::OffPath => return Ok(Question::OffPath { follower: guid }),
+        Ask::Turn => (path.end_point().ok_or(Unsupported)?, path.rotation),
+        Ask::Step => (motion.goal(path)?, facing),
+    };
+    let Some(SavedPayload::Route(route)) = reader.payloads.get(actor.slot).and_then(Option::as_ref)
+    else {
+        return Err(Unsupported);
+    };
+    let route = route.try_borrow().map_err(|_| Unsupported)?;
+    let (target, ignored) = route.turn_exclusions();
+    Ok(Question::Turn {
+        follower: guid,
+        target,
+        position,
+        rotation,
+        ignored,
+        whole: ask == Ask::Step,
+    })
+}
+
+fn advance(reader: &mut Reader, guid: u64, seconds: f32, time: u64) -> Result<Advanced, Failure> {
     let old = transform(reader, guid)?;
     let actor = &reader.routes.followers[&guid];
     let path = actor.paths.get(actor.index).ok_or(Unsupported)?;
@@ -352,6 +401,19 @@ fn advance(
     }
     let step = motion.step(path, seconds, actor.stop.mode, old.position, old.rotation);
     let p = at("step", step)?;
+    if let Some(ask) = motion.question() {
+        if ask == Ask::OffPath && reader.routes.trace.is_some() {
+            let distance = motion
+                .goal(path)
+                .map(|[x, _, z]| (x - old.position[0]).hypot(z - old.position[2]));
+            let _ = writeln!(
+                std::io::stderr(),
+                "ROUTE_OFF_PATH follower={guid:016X} distance={distance:?}"
+            );
+        }
+        let question = question(reader, guid, &motion, ask, old.rotation);
+        return Ok(Advanced::Asked(ask, at("question", question)?));
+    }
     // Every lookup that can refuse the step comes before the object moves,
     // so a retried step starts from the same pose.
     let samples = motion.take_samples();
@@ -419,13 +481,13 @@ fn advance(
     let notice = if p.stopped {
         Some(Notice::Stopped(2))
     } else if p.finished {
-        Some(Notice::Stopped(
-            if actor.body == Body::Animated && actor.index + 1 == actor.paths.len() {
-                6
-            } else {
-                3
-            },
-        ))
+        Some(Notice::Stopped(if actor.motion.refused() {
+            1
+        } else if actor.body == Body::Animated && actor.index + 1 == actor.paths.len() {
+            6
+        } else {
+            3
+        }))
     } else if reader
         .routes
         .intervals
@@ -450,7 +512,7 @@ fn advance(
             actor.slot, actor.index, p.distance, p.position, p.stopped, p.finished
         );
     }
-    Ok((p, notice, lost))
+    Ok(Advanced::Moved(p, notice, lost))
 }
 
 /// An event handler may destroy a follower or start a replacement even when
@@ -562,9 +624,32 @@ impl Run {
                 return Ok(());
             }
         }
-        let Some((progress, notice, lost)) = self.with(|r| advance(r, self.guid, seconds, time))?
-        else {
-            return Ok(());
+        // Each question is kept with its reply, so a frame asks it only once.
+        let (progress, notice, lost) = loop {
+            match self.with(|r| advance(r, self.guid, seconds, time))? {
+                None => return Ok(()),
+                Some(Advanced::Moved(progress, notice, lost)) => break (progress, notice, lost),
+                Some(Advanced::Asked(ask, question)) => {
+                    let before = self.with(|r| Ok::<_, Failure>(refused_calls(r)))?;
+                    let allowed = question.ask();
+                    self.with(|reader| {
+                        let refused = before.as_ref().and_then(|b| refused_since(reader, b));
+                        if let Some(entry) = refused.filter(|_| !allowed) {
+                            if reader.routes.trace.is_some() {
+                                let _ = writeln!(
+                                    std::io::stderr(),
+                                    "ROUTE_REFUSAL_IGNORED follower={:016X} ask={ask:?} entry={entry}",
+                                    self.guid
+                                );
+                            }
+                        }
+                        let allowed = allowed || refused.is_some();
+                        let actor = reader.routes.followers.get_mut(&self.guid);
+                        actor.ok_or(Unsupported)?.motion.reply(ask, allowed);
+                        Ok::<_, Failure>(())
+                    })?;
+                }
+            }
         };
         if lost {
             camera::disable_object_follow();
