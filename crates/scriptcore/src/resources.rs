@@ -201,7 +201,9 @@ pub(super) fn find_installed_resource(key: Tgi) -> Result<Option<Cow<'static, [u
     let resources = XML_RESOURCES
         .get()
         .context("installed resources are unavailable")?;
-    let vfs = if script_type(key.type_id) {
+    // One object's catalog record is read like the original reads it, from the
+    // game, the mods and the store. The lists of the catalog stay with the game.
+    let vfs = if script_type(key.type_id) || key.type_id == types::OBJD {
         player_vfs()?
     } else {
         &resources.vfs
@@ -788,8 +790,9 @@ pub(crate) fn image_resource_exists(key: &Tgi) -> Option<bool> {
 
 /// Documents, tunings and state graphs: what the scripts read from the
 /// packages of the game, the mods and the store together. The original reads
-/// every type so; here the products of the catalog and the species still come
-/// from the game alone.
+/// every type so; here the lists of the catalog and the species still come
+/// from the game alone. One catalog record asked for by its key does not, see
+/// [`find_installed_resource`].
 fn script_type(type_id: u32) -> bool {
     [XML, types::ITUN, GRAPH_TYPE].contains(&type_id)
 }
@@ -1472,7 +1475,7 @@ mod tests {
             }
             assert!(packages.read_copy(&key(type_id, 1), 3)?.is_none());
         }
-        // The products of the catalog are a separate decision.
+        // The lists of the catalog are a separate decision.
         assert!(!from_player(types::OBJD));
 
         // The text of any type is returned, not of documents alone.

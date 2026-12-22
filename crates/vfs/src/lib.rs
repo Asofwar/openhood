@@ -146,6 +146,7 @@ impl File {
             "package changed: {}",
             self.path.display()
         );
+        name_download(&self.path);
         let package = Package::open(&self.path)
             .with_context(|| format!("cannot read {}", self.path.display()))?;
         ensure!(
@@ -654,7 +655,7 @@ fn is_package(item: &walkdir::DirEntry) -> bool {
 
 /// Writes the line on its first occurrence: every mount of a process meets
 /// the same faults.
-fn log_once(line: String) {
+pub fn log_once(line: String) {
     static WRITTEN: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
     if let Ok(mut written) = WRITTEN.lock() {
         if !written.contains(&line) {
@@ -662,6 +663,33 @@ fn log_once(line: String) {
             written.insert(line);
         }
     }
+}
+
+/// Whether reading a file with these Windows attributes first fetches it: it
+/// is offline, or a cloud folder keeps only its name here.
+fn is_remote(attributes: u32) -> bool {
+    const OFFLINE: u32 = 0x1000;
+    const RECALL_ON_OPEN: u32 = 0x0004_0000;
+    const RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+    attributes & (OFFLINE | RECALL_ON_OPEN | RECALL_ON_DATA_ACCESS) != 0
+}
+
+/// Names a file that the next read has to download. The read waits for it, so
+/// that a start may stand still here.
+fn name_download(path: &Path) {
+    #[cfg(windows)]
+    if let Ok(metadata) = fs::metadata(path) {
+        use std::os::windows::fs::MetadataExt;
+        if is_remote(metadata.file_attributes()) {
+            log_once(format!(
+                "VFS_FILE_DOWNLOAD path={:?} bytes={}",
+                path.display().to_string(),
+                metadata.len()
+            ));
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (path, is_remote);
 }
 
 /// The value, or nothing for a package of the player that is out of reach.
@@ -743,4 +771,19 @@ fn build_index(files: &[File]) -> Result<(Vec<ResourceRef>, usize)> {
     rows.dedup_by_key(|row| row.tgi);
     let overrides = total - rows.len();
     Ok((rows, overrides))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_remote;
+
+    #[test]
+    fn only_a_file_without_its_data_here_is_a_download() {
+        // A file of a cloud folder that is here, and one that is not.
+        assert!(!is_remote(0x0000_0420));
+        assert!(is_remote(0x0050_1620));
+        for attribute in [0x1000, 0x0004_0000, 0x0040_0000] {
+            assert!(is_remote(attribute | 0x20));
+        }
+    }
 }
