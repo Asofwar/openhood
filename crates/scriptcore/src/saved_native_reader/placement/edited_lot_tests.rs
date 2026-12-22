@@ -71,6 +71,13 @@ pub(super) fn rebuild_after(moved: &[u64]) -> edited_lots::EditedLots {
     edited
 }
 
+/// The lots that the check on loading built again: these, and those whose walls
+/// and floors have other shapes.
+fn with_built(edited: &edited_lots::EditedLots, lots: &[u64]) -> Vec<u64> {
+    let lots = lots.iter().chain(&edited.built).copied();
+    lots.collect::<BTreeSet<_>>().into_iter().collect()
+}
+
 /// Nothing was edited in a save of the original. The game itself left one
 /// quarter of a tile of one lot out of date. A moved ladder shows that the
 /// check does run.
@@ -80,13 +87,16 @@ fn the_passages_of_an_original_save_fit_its_lots() {
     options::with_p01(|_| {
         let mut edited = rebuild();
         assert!(edited.built.len() <= 1, "{edited:016X?}");
+        assert_eq!(edited.rebuilt, edited.built);
         edited.built.clear();
+        edited.rebuilt.clear();
         assert_eq!(edited, edited_lots::EditedLots::default());
 
         let (lot, owner) = scripted()[0];
         let edited = rebuild_after(&[owner]);
         assert_eq!(edited.removed, [(lot, owner)].into());
-        assert_eq!((edited.rebuilt, edited.refused), (vec![lot], vec![]));
+        assert_eq!(edited.rebuilt, with_built(&edited, &[lot]));
+        assert_eq!(edited.refused, [0; 0]);
         assert_eq!(passages(lot, owner), 0);
     });
 }
@@ -134,12 +144,8 @@ fn a_lot_that_cannot_be_built_does_not_stop_the_others() {
             edited.removed,
             [raised, (door.lot, door.owner)].into_iter().collect()
         );
-        assert_eq!(
-            edited.rebuilt,
-            BTreeSet::from([raised.0, door.lot])
-                .into_iter()
-                .collect::<Vec<_>>()
-        );
+        let lots = [raised.0, door.lot];
+        assert_eq!(edited.rebuilt, with_built(&edited, &lots));
         // Every search reads the tables of all lots.
         assert_eq!(passages(broken.0, broken.1), kept);
         assert_eq!(passages(raised.0, raised.1), 0);
@@ -318,10 +324,8 @@ fn a_lot_edited_before_a_save_has_its_rooms_and_passages_after_it() {
         assert_eq!(passages(sold.0, sold.1), 0);
         assert_eq!(found.removed, [moved, sold].into());
         assert_eq!(found.refused, [0; 0]);
-        let mut lots = vec![door.lot, moved.0, sold.0];
-        lots.sort_unstable();
-        lots.dedup();
-        assert_eq!(found.rebuilt, lots);
+        let lots = [door.lot, moved.0, sold.0];
+        assert_eq!(found.rebuilt, with_built(&found, &lots));
         // A later edit starts from the new tables, not from the saved ones.
         {
             let mut readers = READERS.lock().unwrap();
@@ -363,7 +367,8 @@ fn a_save_between_sale_and_undo_brings_no_passage_back() {
         assert_ne!(passages(sold.0, sold.1), 0);
         let found = rebuild();
         assert_eq!(found.removed, [sold].into());
-        assert_eq!((found.rebuilt, found.refused), (vec![sold.0], vec![]));
+        assert_eq!(found.rebuilt, with_built(&found, &[sold.0]));
+        assert_eq!(found.refused, [0; 0]);
         assert_eq!(passages(sold.0, sold.1), 0);
         assert_eq!(refusals(), [""; 0]);
     });

@@ -1302,12 +1302,23 @@ pub(crate) fn finish_editor_routing() {
     let Some(id) = reader.portal_edits.editing() else {
         return;
     };
+    // New ground can part a room, or join its parts again.
+    let routing = reader.routing.as_ref();
+    let ground = routing.is_some_and(|routing| routing.dirty_lots.contains(&id));
     let result = routes::obstruction::query_world(reader, RouteFilter::default(), |world| {
         world.world_failure()?;
-        terrain::prepare_lot(world, id, false)
+        terrain::prepare_lot(world, id, ground)
     });
     match result {
-        Ok(lot) => reader.portal_edits.complete(id, lot),
+        Ok(lot) => {
+            if let Some(routing) = reader.routing.as_mut().filter(|_| ground) {
+                reader.portal_edits.mark_lot(id, lot.areas.len());
+                routing.dirty_lots.remove(&id);
+                // The map of the world still has to follow, with the town.
+                reader.routes.layout_changed = true;
+            }
+            reader.portal_edits.complete(id, lot);
+        }
         Err(_) => record_unimplemented_in(reader, "RouteManager_OnExitBuildBuy"),
     }
 }

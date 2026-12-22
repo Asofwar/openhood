@@ -74,6 +74,7 @@ pub(in crate::saved_native_reader) fn rebuild(reader: &mut Reader, moved: &[u64]
     // One lot that cannot be built would refuse the routes of the whole world,
     // so nothing changes before its new table is there.
     let lots: BTreeSet<u64> = routing.lots.iter().map(|lot| lot.id()).collect();
+    let built: BTreeSet<u64> = edited.built.iter().copied().collect();
     let none = BTreeSet::new();
     let tables = query_world(reader, RouteFilter::default(), |world| {
         let mut tables = BTreeMap::new();
@@ -83,7 +84,8 @@ pub(in crate::saved_native_reader) fn rebuild(reader: &mut Reader, moved: &[u64]
             match fits {
                 // A lot without routing data has no table either.
                 None if owners.is_empty() => {}
-                Some(Ok(true)) if owners.is_empty() => {}
+                // New walls or ground can part a room that kept its number.
+                Some(Ok(true)) if owners.is_empty() && !built.contains(&id) => {}
                 Some(Ok(_)) => {
                     tables.insert(id, prepare_lot_without(world, id, owners));
                 }

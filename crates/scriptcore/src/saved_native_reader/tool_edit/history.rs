@@ -198,7 +198,7 @@ impl Member {
             // Shapes stay in place while suspended; follow any move made since.
             crate::saved_native_reader::motion::carry_shapes(reader, id);
         }
-        // Scripts do not hear of an undo, so nothing else brings them back.
+        // Nothing else brings the passages back after an undo.
         crate::saved_native_reader::routes::door_portals::enter(reader, id);
         reader.world.set_object_visible(id, state.visible);
         reader.world.queue_model_scene_entry(id);

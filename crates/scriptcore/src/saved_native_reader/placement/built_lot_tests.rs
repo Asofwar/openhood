@@ -9,7 +9,7 @@ use crate::{
     saved_native_reader::{
         finish_editor_routing, route_replay,
         routes::obstruction::query_world,
-        tool_edit::{build_parts, Part},
+        tool_edit::{self, build_parts, Part},
     },
 };
 use oh_formats::{catalog_wall, objd::build::FENCE};
@@ -531,11 +531,251 @@ fn walls_and_floors_built_before_a_save_count_after_it() {
         let edited = edited_lots::rebuild();
         assert!(edited.built.contains(&place.lot) && edited.built.len() <= 2);
         assert!(!place.open([3.5, 3.], 0) && place.open([3.5, 3.5], 1));
+        // The wall closes no room, but may part one.
+        assert!(edited.rebuilt.contains(&place.lot));
         for (level, walk) in walks.into_iter().enumerate() {
             assert_eq!(place.walk(ends[0], ends[1], level as i32), walk);
         }
     });
     std::fs::remove_dir_all(&slot).unwrap();
+}
+
+/// Whether a route can use the point on the ground level.
+fn clear(lot: u64, at: [f32; 3]) -> bool {
+    let [x, _, z] = {
+        let readers = READERS.lock().unwrap();
+        let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+        let plot = routing.lots.iter().find(|plot| plot.id() == lot).unwrap();
+        plot.world_to_local(at)
+    };
+    in_world(|world| Ok(opens(world, lot, [x, z], 0)))
+}
+
+fn position(guid: u64) -> [f32; 3] {
+    let readers = READERS.lock().unwrap();
+    let world = &readers.active.as_ref().unwrap().world;
+    world.world_pose(guid).unwrap().position
+}
+
+/// The owners of routing shapes on the ground level that hang on nothing and
+/// close the cells around their own point.
+fn standing(lot: u64) -> Vec<(u64, [f32; 3])> {
+    let owners: Vec<_> = {
+        let readers = READERS.lock().unwrap();
+        let reader = readers.active.as_ref().unwrap();
+        let routing = reader.routing.as_ref().unwrap();
+        let objects = reader.world.iter().filter(|object| {
+            let free = object.transform.is_some_and(|t| t.parent.is_none());
+            let placed = object.location;
+            let placed = placed.and_then(|at| reader.location_fields(object, at));
+            free && !object.spatial.sim
+                && placed.is_some_and(|at| (at.lot, at.level) == (lot, 0))
+                && routing.has_owner(object.guid)
+        });
+        objects.map(|object| object.guid).collect()
+    };
+    let owners = owners.into_iter().map(|guid| (guid, position(guid)));
+    owners.filter(|&(_, at)| !clear(lot, at)).collect()
+}
+
+/// Levels ground with a tool: 13 between two points, 14 the whole lot. The
+/// first point gives the height.
+fn level(lot: u64, tool: u32, [start, end]: [[f32; 3]; 2]) -> bool {
+    let stroke = tool_edit::Stroke {
+        tool,
+        key: lot::floors::height_grid_key(lot),
+        mode: 0,
+        modifiers: 0,
+        start,
+        end,
+        trail: &[],
+        width: None,
+        softness: None,
+        elapsed_ms: 0.,
+    };
+    tool_edit::terrain(lot, stroke)
+}
+
+/// What follows the ground keeps its cells closed where it stands by then,
+/// also when it was moved between the edit and its undo, and after a save.
+#[test]
+#[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_BOOT_SCRATCH"]
+fn an_object_on_edited_ground_closes_the_place_where_it_stands() {
+    let slot = created_shapes::scratch_slot("raised-lot");
+    let refusals = || {
+        let readers = READERS.lock().unwrap();
+        let reader = readers.active.as_ref().unwrap();
+        reader.unimplemented.keys().copied().collect::<Vec<_>>()
+    };
+    let mut saved = None;
+    options::with_p01(|_| {
+        let lots: Vec<u64> = {
+            let readers = READERS.lock().unwrap();
+            let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+            routing.lots.iter().map(|lot| lot.id()).collect()
+        };
+        // The first lot where something with a free place beside it follows.
+        let found = lots.into_iter().find_map(|lot| {
+            let before = standing(lot);
+            let top = before.iter().map(|(_, at)| at[1]).reduce(f32::max)?;
+            let [x, _, z] = before[0].1;
+            if !level(lot, 14, [[x, top + 1., z]; 2]) {
+                return None;
+            }
+            finish_editor_routing();
+            let raised = before.iter().filter(|(guid, at)| position(*guid) != *at);
+            let raised: Vec<_> = raised.copied().collect();
+            let beside = raised.iter().find_map(|&(guid, at)| {
+                let steps = [[2., 0.], [-2., 0.], [0., 2.], [0., -2.]];
+                let mut free = steps.map(|[x, z]| [at[0] + x, at[2] + z]).into_iter();
+                let free = free.find(|&[x, z]| {
+                    let inside = {
+                        let readers = READERS.lock().unwrap();
+                        let reader = readers.active.as_ref().unwrap();
+                        let routing = reader.routing.as_ref().unwrap();
+                        let plot = routing.lots.iter().find(|plot| plot.id() == lot).unwrap();
+                        let [.., width, depth] = plot.local_bounds();
+                        let [x, _, z] = plot.world_to_local([x, 0., z]);
+                        (2. ..width - 2.).contains(&x) && (2. ..depth - 2.).contains(&z)
+                    };
+                    inside && clear(lot, [x, 0., z])
+                });
+                Some((guid, at, free?))
+            });
+            if beside.is_none() {
+                tool_edit::change_history(false);
+            }
+            Some((lot, raised, beside?))
+        });
+        let (lot, raised, (guid, old, [x, z])) = found.expect("an object that follows");
+        eprintln!("RAISED lot={lot:016X} objects={}", raised.len());
+        let closed = |raised: &[(u64, [f32; 3])]| {
+            let mut raised = raised.iter();
+            raised.all(|&(guid, _)| !clear(lot, position(guid)))
+        };
+        assert!(closed(&raised));
+
+        let high = position(guid)[1];
+        crate::saved_native_reader::set_object_position(guid, [x, high, z]);
+        let settled = || {
+            finish_editor_routing();
+            let [now_x, y, now_z] = position(guid);
+            assert_eq!([now_x, now_z], [x, z]);
+            assert!(clear(lot, old) && closed(&raised));
+            y
+        };
+        let high = settled();
+        tool_edit::change_history(false);
+        let low = settled();
+        assert!(low < high - 0.5, "{low} {high}");
+        for &(other, at) in raised.iter().filter(|(other, _)| *other != guid) {
+            assert!((position(other)[1] - at[1]).abs() < 0.001);
+        }
+        tool_edit::change_history(true);
+        assert!((settled() - high).abs() < 0.001);
+        assert_eq!(refusals(), [""; 0]);
+        let raised: Vec<_> = raised.iter().map(|&(guid, _)| guid).collect();
+        let places: Vec<_> = raised.iter().map(|&guid| (guid, position(guid))).collect();
+        created_shapes::write_to(&slot);
+        saved = Some((lot, guid, old, places));
+    });
+    let (lot, moved, old, places) = saved.unwrap();
+    options::with_save(&slot, |_| {
+        let rebuilt = {
+            let mut readers = READERS.lock().unwrap();
+            let reader = readers.active.as_mut().unwrap();
+            crate::saved_native_reader::footprints::outdated::register(reader)
+        };
+        edited_lots::rebuild_after(&rebuilt);
+        // Another height alone does not make a shape outdated.
+        for &(guid, at) in &places {
+            assert_eq!(rebuilt.contains(&guid), guid == moved, "{guid:016X}");
+            assert!((position(guid)[1] - at[1]).abs() < 0.001, "{guid:016X}");
+            assert!(!clear(lot, position(guid)), "{guid:016X}");
+        }
+        assert!(clear(lot, old));
+        assert_eq!(refusals(), [""; 0]);
+    });
+    std::fs::remove_dir_all(&slot).unwrap();
+}
+
+/// A steep ridge parts a room between its two doors, and no other way leads
+/// round it. Levelled again it joins them, though no wall and no room changed.
+#[test]
+#[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+fn levelled_ground_joins_the_doors_that_it_parted() {
+    options::with_p01(|_| {
+        let places = Place::squares(9, |world, lot, at| {
+            opens(world, lot, at, 0) && shut(world, lot, at, 1)
+        });
+        let place = Place::having(WALL, places);
+        let edit = |change: &dyn Fn()| {
+            {
+                let mut readers = READERS.lock().unwrap();
+                let reader = readers.active.as_mut().unwrap();
+                reader.portal_edits.mode(true, place.lot);
+            }
+            change();
+            finish_editor_routing();
+        };
+        let at = |x: f32, z: f32| {
+            let [x, z] = place.point([x, z]);
+            let readers = READERS.lock().unwrap();
+            let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+            let plot = routing.lots.iter().find(|plot| plot.id() == place.lot);
+            plot.unwrap().local_to_world([x, 0., z])
+        };
+        // Three rooms in a row, with a door from each to the next.
+        edit(&|| {
+            let walls = [
+                ([1, 3], [8, 3]),
+                ([1, 6], [8, 6]),
+                ([1, 3], [1, 6]),
+                ([2, 3], [2, 6]),
+                ([7, 3], [7, 6]),
+                ([8, 3], [8, 6]),
+            ];
+            let walls = walls.map(|(a, b)| Part::Wall(WALL, place.corner(a), place.corner(b), 0));
+            let _ = build_parts(place.lot, &walls);
+            for (owner, x) in [(0x1171, 1.5), (0x1172, 6.5)] {
+                let ends = [at(x, 4.5), at(x + 1., 4.5)];
+                let door = crate::saved_native_reader::add_portal(
+                    owner,
+                    ends[0],
+                    ends[1],
+                    1.,
+                    0xb828,
+                    0,
+                    u64::MAX,
+                );
+                assert_ne!(door, 0);
+            }
+        });
+        let walk = || place.walk([1.5, 4.5], [7.5, 4.5], 0);
+        let joined = walk();
+        assert!(joined.0.is_ok() && joined.1 > 5.9, "{joined:?}");
+
+        let height = place.ground([4, 4]) + 2.;
+        edit(&|| {
+            let ends = [at(4., 4.), at(4., 5.)].map(|[x, _, z]| [x, height, z]);
+            assert!(level(place.lot, 13, ends));
+        });
+        let parted = walk();
+        assert_ne!(parted.0, joined.0, "{parted:?}");
+        edit(&|| tool_edit::change_history(false));
+        assert_eq!(walk(), joined);
+        {
+            let mut readers = READERS.lock().unwrap();
+            let reader = readers.active.as_mut().unwrap();
+            let routing = reader.routing.as_ref().unwrap();
+            assert!(!routing.dirty_lots.contains(&place.lot));
+            // The town still has to read the ground again.
+            assert!(reader.routes.layout_changed);
+            // The next edit starts from the saved tables.
+            reader.portal_edits.remove(place.lot, 0x77);
+        }
+        assert_eq!(walk(), joined);
+    });
 }
 
 /// The time from an edit to the next answer, on the lot with the most tiles.
@@ -554,11 +794,19 @@ fn the_time_of_an_edit_on_the_largest_lot() {
             let largest = lots.max_by(|a, b| area(a).total_cmp(&area(b)));
             largest.unwrap().id()
         };
-        {
-            let mut readers = READERS.lock().unwrap();
-            let reader = readers.active.as_mut().unwrap();
-            reader.portal_edits.mode(true, lot);
-        }
+        let close = |lot, ground| {
+            {
+                let mut readers = READERS.lock().unwrap();
+                let reader = readers.active.as_mut().unwrap();
+                reader.portal_edits.mode(true, lot);
+                if ground {
+                    reader.routing.as_mut().unwrap().dirty_lots.insert(lot);
+                }
+            }
+            let start = std::time::Instant::now();
+            finish_editor_routing();
+            start.elapsed()
+        };
         let ask = || {
             let start = std::time::Instant::now();
             in_world(|world| Ok(opens(world, lot, [2.5, 2.5], 0)));
@@ -578,10 +826,21 @@ fn the_time_of_an_edit_on_the_largest_lot() {
                 let start = std::time::Instant::now();
                 edit(redo);
                 eprintln!("EDIT redo={redo} {:?} next={:?}", start.elapsed(), ask());
-                let start = std::time::Instant::now();
-                finish_editor_routing();
-                eprintln!("EDIT close={:?} next={:?}", start.elapsed(), ask());
+                eprintln!("EDIT close={:?} next={:?}", close(lot, false), ask());
+                eprintln!("EDIT close ground={:?} next={:?}", close(lot, true), ask());
             }
         }
+        let lots: Vec<u64> = {
+            let readers = READERS.lock().unwrap();
+            let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+            routing.lots.iter().map(|lot| lot.id()).collect()
+        };
+        let mut times: Vec<_> = lots
+            .into_iter()
+            .map(|lot| (close(lot, true), lot))
+            .collect();
+        times.sort_unstable();
+        let [middle, last] = [times.len() / 2, times.len() - 1].map(|at| times[at]);
+        eprintln!("EDIT close ground, every lot: middle={middle:X?} longest={last:X?}");
     });
 }
