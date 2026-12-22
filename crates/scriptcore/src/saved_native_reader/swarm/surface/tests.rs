@@ -102,3 +102,75 @@ fn an_edge_only_blocks_the_registered_storey_and_the_motion_segment() -> Result<
     assert_eq!(lot.edge_hit(0, start, [0.5, 6., 1.5]), None);
     Ok(())
 }
+
+/// One emitter over the floors and walls of the largest saved lot.
+#[test]
+#[ignore = "requires OPENHOOD_TEST_SAVE_WORLD"]
+fn installed_particles_over_the_largest_lot_take_this_long() -> Result<()> {
+    use super::super::{emitter::tests, graph::tests::TestHost, graph::Graph, graph::View};
+    use anyhow::Context;
+    let file = std::env::var_os("OPENHOOD_TEST_SAVE_WORLD").context("missing save world")?;
+    let package = Arc::new(oh_dbpf::Package::open(file)?);
+    let mut largest: Option<Building> = None;
+    for entry in package.entries() {
+        if entry.tgi.type_id != types::LOT_WALL {
+            continue;
+        }
+        let Some(lot) = Building::read(package.clone(), entry.tgi.instance)? else {
+            continue;
+        };
+        if largest
+            .as_ref()
+            .map_or(true, |best| lot.walls.len() > best.walls.len())
+        {
+            largest = Some(lot);
+        }
+    }
+    let lot = largest.context("no lot with walls")?;
+    let (walls, levels) = (lot.walls.len(), lot.floors.levels());
+    // The middle of the ground floor, away from the origin corner.
+    let [width, depth] = lot.floors.dimensions().map(|side| side as f32);
+    let middle = [width / 2., depth / 2.];
+    let y = lot.height(0, middle)?.context("no floor in the middle")? + 1.;
+    let (origin, heading) = lot.floors.frame();
+    let (sin, cos) = heading.sin_cos();
+    let mut pose = IDENTITY;
+    pose[0][3] = origin[0] + cos * middle[0] + sin * middle[1];
+    pose[1][3] = y;
+    pose[2][3] = origin[2] - sin * middle[0] + cos * middle[1];
+    let mut times = Vec::new();
+    let lot = Arc::new(lot);
+    for surfaces in [1 << 12, 0] {
+        // A steady count, with and without surfaces.
+        let mut row = tests::row(1 << 1 | surfaces);
+        row.emitter.physics_type = 1;
+        row.emitter.lifetime = [100.; 2];
+        row.emitter.emit_volume = [[-5., -5., -0.5], [5., 5., 0.5]];
+        row.emitter.emit_direction = [[-1.; 3], [1.; 3]];
+        row.emitter.emit_speed = [1.; 2];
+        row.environment.surfaces = vec![surface(LEVEL_FLOOR_SURFACE), surface(WALL_SURFACE)];
+        row.emitter.rate = vec![500.];
+        let mut host = TestHost::default();
+        host.lot = Some(lot.clone());
+        let mut graph = Graph::new(tests::visual(row), &mut host)?;
+        let (mut rng, mut mixer) = (ParticleRandom::new(1), Default::default());
+        let view = View {
+            eye: pose.map(|row| row[3]),
+            forward: [0., 0., -1.],
+        };
+        graph.start(&mut mixer, Some(pose), &mut rng)?;
+        graph.advance(1. / 60., pose, view, &mut rng, &mut mixer, &mut host)?;
+        assert_eq!(graph.particle_counts(), [500]);
+        let start = std::time::Instant::now();
+        for _ in 0..60 {
+            graph.advance(1. / 60., pose, view, &mut rng, &mut mixer, &mut host)?;
+        }
+        times.push(start.elapsed().as_secs_f64() * 1000. / 60.);
+    }
+    println!(
+        "SURFACE_TIME walls={walls} levels={levels:?} size={width}x{depth} \
+         with={:.3} ms without={:.3} ms per frame",
+        times[0], times[1]
+    );
+    Ok(())
+}
