@@ -1472,15 +1472,8 @@ impl PuddleLot {
     fn sunk(&self, part: crate::rain_puddles::Part) -> bool {
         use crate::rain_puddles::PuddleLot as _;
 
-        let [x, z] = part.tile;
-        let edge = match part.sector {
-            1 => [[x, z], [x + 1, z]],
-            2 => [[x + 1, z], [x + 1, z + 1]],
-            4 => [[x, z + 1], [x + 1, z + 1]],
-            _ => [[x, z], [x, z + 1]],
-        };
         let terrain = lot::floors::TerrainGrid::parse(&self.terrain).ok();
-        edge.into_iter().all(|[vx, vz]| {
+        part.edge().into_iter().all(|[vx, vz]| {
             let vertex = [vx as f32, vz as f32];
             match (
                 terrain.as_ref().and_then(|t| t.height(vertex)),

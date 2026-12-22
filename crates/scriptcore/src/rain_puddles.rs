@@ -81,6 +81,17 @@ pub(crate) struct Part {
 }
 
 impl Part {
+    /// Both ends of the outer edge.
+    pub(crate) fn edge(self) -> [[i32; 2]; 2] {
+        let [x, z] = self.tile;
+        match self.sector {
+            1 => [[x, z], [x + 1, z]],
+            2 => [[x + 1, z], [x + 1, z + 1]],
+            4 => [[x, z + 1], [x + 1, z + 1]],
+            _ => [[x, z], [x, z + 1]],
+        }
+    }
+
     /// Floor queries cross the lot boundary with signed byte coordinates.
     pub(crate) fn at(xz: [f32; 2], level: i32) -> Self {
         Self {
@@ -112,9 +123,9 @@ pub(crate) trait PuddleLot {
     fn sea_level(&self) -> Option<f32>;
 }
 
-/// The quarter tiles that may hold a puddle: on the ground, from the
-/// lattice vertices whose noise could reach the threshold at full wetness,
-/// all four parts of the tile at that vertex; then on every level the parts
+/// The quarter tiles that may hold a puddle: those with an end of the outer
+/// edge on a lattice vertex whose noise, taken at the ground floor, could
+/// reach the threshold at full wetness; then on every level the parts
 /// that are open to the sky, floored above the ground, in room 0, and on
 /// the ground over a level tile.
 pub(crate) fn admissible_parts(lot: &impl PuddleLot, noise: &Noise) -> Vec<Part> {
@@ -122,11 +133,11 @@ pub(crate) fn admissible_parts(lot: &impl PuddleLot, noise: &Noise) -> Vec<Part>
     let mut candidates = std::collections::BTreeSet::new();
     for x in 0..=width as i32 {
         for z in 0..=depth as i32 {
-            if !candidate(lot, noise, [x, z]) {
+            if !wet_vertex(lot, noise, [x, z]) {
                 continue;
             }
-            for sector in [1, 2, 4, 8] {
-                candidates.insert((x, z, sector));
+            for (dx, dz, sector) in AROUND_VERTEX {
+                candidates.insert((x + dx, z + dz, sector));
             }
         }
     }
@@ -146,8 +157,20 @@ pub(crate) fn admissible_parts(lot: &impl PuddleLot, noise: &Noise) -> Vec<Part>
     parts
 }
 
-fn candidate(lot: &impl PuddleLot, noise: &Noise, tile: [i32; 2]) -> bool {
-    let point = tile.map(|v| v as f32);
+/// The quarters that touch a vertex with an end of their outer edge.
+const AROUND_VERTEX: [(i32, i32, u8); 8] = [
+    (0, 0, 1),
+    (0, 0, 8),
+    (-1, 0, 1),
+    (-1, 0, 2),
+    (-1, -1, 2),
+    (-1, -1, 4),
+    (0, -1, 4),
+    (0, -1, 8),
+];
+
+fn wet_vertex(lot: &impl PuddleLot, noise: &Noise, vertex: [i32; 2]) -> bool {
+    let point = vertex.map(|v| v as f32);
     let Some(floor) = lot.floor(0, point) else {
         return false;
     };
@@ -158,7 +181,10 @@ fn candidate(lot: &impl PuddleLot, noise: &Noise, tile: [i32; 2]) -> bool {
 /// Test membership without building the complete set for a point query.
 pub(crate) fn admits(lot: &impl PuddleLot, noise: &Noise, part: Part) -> bool {
     (0..=lot.top_level()).contains(&part.level)
-        && candidate(lot, noise, part.tile)
+        && part
+            .edge()
+            .into_iter()
+            .any(|vertex| wet_vertex(lot, noise, vertex))
         && admissible(lot, part)
 }
 
@@ -249,6 +275,7 @@ mod tests {
     }
 
     struct Flat {
+        size: [u32; 2],
         open: bool,
         room: i16,
         tilt: f64,
@@ -257,7 +284,7 @@ mod tests {
 
     impl PuddleLot for Flat {
         fn dimensions(&self) -> [u32; 2] {
-            [2, 1]
+            self.size
         }
         fn top_level(&self) -> i32 {
             0
@@ -287,11 +314,57 @@ mod tests {
 
     fn flat() -> Flat {
         Flat {
+            size: [2, 1],
             open: true,
             room: 0,
             tilt: 0.,
             sea: None,
         }
+    }
+
+    fn ground(tile: [i32; 2], sector: u8) -> Part {
+        Part {
+            level: 0,
+            tile,
+            sector,
+        }
+    }
+
+    /// Noise of `value` on single corners of the lot. The centres of the
+    /// tiles around a corner receive a quarter of it.
+    fn spots(corners: &[[usize; 2]], value: u8) -> Noise {
+        let mut texels = vec![0; 512 * 512];
+        // The lot stands at (10, 20). A corner lies between four texels.
+        for &[x, z] in corners {
+            for [dx, dz] in [[0, 0], [1, 0], [0, 1], [1, 1]] {
+                texels[(2 * (z + 20) - 1 + dz) * 512 + 2 * (x + 10) - 1 + dx] = value;
+            }
+        }
+        Noise::new(512, texels).unwrap()
+    }
+
+    #[test]
+    fn a_wet_corner_offers_the_eight_quarters_around_it() {
+        let lot = Flat {
+            size: [8, 8],
+            ..flat()
+        };
+        let mut parts = admissible_parts(&lot, &spots(&[[4, 4]], 100));
+        parts.sort();
+        let mut around: Vec<_> = [
+            ([4, 4], 1),
+            ([4, 4], 8),
+            ([3, 4], 1),
+            ([3, 4], 2),
+            ([3, 3], 2),
+            ([3, 3], 4),
+            ([4, 3], 4),
+            ([4, 3], 8),
+        ]
+        .map(|(tile, sector)| ground(tile, sector))
+        .into();
+        around.sort();
+        assert_eq!(parts, around);
     }
 
     #[test]
