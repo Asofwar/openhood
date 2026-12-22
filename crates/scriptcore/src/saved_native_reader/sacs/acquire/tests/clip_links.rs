@@ -585,6 +585,31 @@ fn a_closed_driver_without_props_waits_for_the_roles_of_its_clip() -> Result<()>
     Ok(())
 }
 
+/// A handler of an earlier event of the frame may let go of any driver.
+#[test]
+fn closing_a_driver_leaves_the_events_of_the_others_in_this_frame() -> Result<()> {
+    stage!(handle, &[(PARENT, 1, 0.5, &to_bone(HELD))]);
+    enter(handle);
+    close(handle);
+    sacs::update_sacs();
+    // The last clip ends, and its event waits behind such a handler.
+    let fired = active(|reader| {
+        let host = reader.components.get_mut(&HOST).unwrap();
+        for _ in 0..2 {
+            host.animation_mut().unwrap().advance(60.);
+        }
+        host.take_clip_events(HOST)
+    });
+    let other = acquire_on_host();
+    close(other);
+    fired.into_iter().for_each(sacs::deliver_clip_event);
+    assert_eq!(link().map(|link| link.slot_hash), Some(SLOT));
+    sacs::update_sacs();
+    assert!(!driver_lives(handle) && !driver_lives(other));
+    assert_eq!(unsupported(), [""; 0]);
+    Ok(())
+}
+
 /// The host becomes a Sim whose model is not there.
 fn without_model(handle: u32) -> Result<()> {
     active(|reader| {

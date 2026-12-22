@@ -75,12 +75,16 @@ pub(in crate::saved_native_reader) fn close(reader: &mut Reader, handle: u32) {
     if hosted(reader, handle) {
         if let Some(driver) = driver(reader, handle) {
             driver.resume_restored();
+            if driver.is_idle() {
+                driver.settle();
+            }
             if driver.needs_update() {
                 schedule(reader, handle);
             }
         }
+        // The next update drops it. Events of this frame may still need its
+        // roles or those of another closed driver.
         reader.closed_drivers.insert(handle);
-        retire_idle(reader);
     } else {
         retire(reader, handle);
     }

@@ -163,10 +163,11 @@ fn an_idle_driver_without_props_goes_with_its_handle() -> Result<()> {
     sacs::update_sacs();
     // The arrival took the destination; the clip needs no driver.
     close(handle);
-    assert!(!driver_lives(handle));
-    assert_eq!(playing(), clip(2).instance);
     let fresh = acquire_on_host();
     close(fresh);
+    sacs::update_sacs();
+    assert!(!driver_lives(handle));
+    assert_eq!(playing(), clip(2).instance);
     assert!(!driver_lives(fresh));
     assert!(world.unsupported_calls()?.is_empty());
     Ok(())
@@ -216,8 +217,12 @@ fn a_bridge_to_a_driver_that_is_gone_does_not_spoil_the_save() -> Result<()> {
         0
     );
     close(target);
-    assert!(!driver_lives(target));
     let writer = create();
+    // The target may have left by the time of the save or be about to.
+    assert_eq!(save_object(writer, target), -1);
+    assert_eq!(save_object(writer, source), 0);
+    active(sacs::release::retire_idle);
+    assert!(!driver_lives(target));
     assert_eq!(save_object(writer, target), -1);
     assert_eq!(save_object(writer, source), 0);
     close(source);

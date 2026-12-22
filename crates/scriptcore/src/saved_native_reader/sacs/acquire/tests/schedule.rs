@@ -282,6 +282,7 @@ fn a_request_behind_a_queued_entry_keeps_both() -> Result<()> {
     assert_eq!(playing(), clip(3).instance);
     // No stale entry is left to hold the released driver.
     close(handle);
+    sacs::update_sacs();
     assert!(!driver_lives(handle));
     assert!(world.unsupported_calls()?.is_empty());
     Ok(())
