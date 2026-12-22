@@ -212,13 +212,12 @@ fn a_bulldozed_lot_updates_the_room_of_what_stays() -> anyhow::Result<()> {
     let _mounted = mount([sim])?;
     let _world = mount_saved_world(package_with_room(3)?, None, None)?;
     with(start);
-    listen();
     take_lot_events();
+    // An unfinished demolition leaves the bounds to whoever finishes it.
     rooms::demolition::bulldoze(LOT, false, false);
-    // The scripts hear of the object before the new bounds of the lot.
-    assert_eq!(seen(), [(17, 1, LOT)]);
-    let room = with(|reader| reader.locations.get(&1).and_then(|place| place.room));
-    assert_eq!(room, Some(0));
+    assert_eq!(updates(), [update(1, LOT, 0, 0)]);
+    assert_eq!(take_lot_events(), []);
+    rooms::demolition::bulldoze(LOT, false, true);
     assert_eq!(take_lot_events(), [(15, LOT, 0)]);
     assert!(with(|reader| reader.unimplemented.is_empty()));
     Ok(())

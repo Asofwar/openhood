@@ -161,8 +161,8 @@ fn publish(
             Some(())
         })?;
     }
-    lot_event(13, id, 1);
     lot_event(15, id, 0);
+    lot_event(13, id, 1);
     lot_event(16, id, class as i32);
     lot_event(70, id, 0);
     Some(id)
@@ -373,10 +373,10 @@ mod tests {
         };
         take_lot_events();
         assert_eq!(add(71, 0.), Some(71));
-        // The bounds come before the type, unlike in a loaded save.
+        // The bounds come first: the scripts do not know the lot yet.
         assert_eq!(
             take_lot_events(),
-            [(13, 71, 1), (15, 71, 0), (16, 71, 0), (70, 71, 0)]
+            [(15, 71, 0), (13, 71, 1), (16, 71, 0), (70, 71, 0)]
         );
         assert_eq!(lookup(2.), Some(71));
         assert_eq!(add(72, 8.), Some(72));
