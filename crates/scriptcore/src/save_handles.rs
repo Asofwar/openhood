@@ -3592,11 +3592,12 @@ mod tests {
         Ok(())
     }
 
-    /// The scripts of pools, ladders, platforms and fountains ask for their
-    /// passages again when the save starts.
+    /// Asking for the passages of a saved pool, ladder, platform or fountain
+    /// again, as its script does once a player has placed it by hand, leaves
+    /// them as saved.
     #[test]
     #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE"]
-    fn starting_the_saved_helpers_keeps_their_passages() -> Result<()> {
+    fn asking_again_keeps_the_passages_of_the_saved_helpers() -> Result<()> {
         let _mount = mount_p01()?;
         let ends = crate::saved_native_reader::route_replay::stair_ends();
         let counts = crate::saved_native_reader::route_replay::reconcile_helpers();

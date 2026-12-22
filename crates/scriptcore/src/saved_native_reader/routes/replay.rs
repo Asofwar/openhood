@@ -188,8 +188,8 @@ pub(crate) fn blocker_answers() -> ([usize; 10], usize) {
     (codes, stopped)
 }
 
-/// Reconcile every engine-made helper of the save as its script does on
-/// startup. Counts the helpers with passages by kind: left as saved,
+/// Reconcile every engine-made helper of the save as its script does once it
+/// is placed by hand. Counts the helpers with passages by kind: left as saved,
 /// changed and refused.
 pub(crate) fn reconcile_helpers() -> std::collections::BTreeMap<String, [usize; 3]> {
     let mut readers = super::super::READERS.lock().expect("reader lock");
