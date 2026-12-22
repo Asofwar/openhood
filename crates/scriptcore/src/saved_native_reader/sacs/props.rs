@@ -2,7 +2,7 @@
 
 use super::super::{
     component_queries::RUNS_IN_REALTIME, destroy_dynamic_in, destroy_saved_in,
-    register_created_object, scene_entry, stage_catalog_object_in, Reader,
+    register_created_object, scene_entry, stage_catalog_object_in, swarm, Reader,
 };
 use super::Origin;
 use crate::{
@@ -12,6 +12,7 @@ use crate::{
 use anyhow::{ensure, Context, Result};
 use oh_dbpf::Tgi;
 use oh_formats::{objd, types};
+use oh_world::native_objects::effect::EffectCommand;
 
 const PROP_RESOURCE: u32 = 0x139f_7591;
 /// A composite definition the original also builds props from.
@@ -156,6 +157,9 @@ fn absent(reader: &mut Reader, origin: &Origin, key: Tgi) -> PropOutcome {
 
 fn retire_prop(reader: &mut Reader, guid: u64, origin: &Origin) {
     reader.prop_origins.remove(&guid);
+    if reader.world.effect(guid).is_some() {
+        swarm::transition_in(reader, guid, EffectCommand::Stop { transition: 0 });
+    }
     if reader.dynamic.contains_key(&guid) {
         // The destroyer already printed and counted its own cause.
         if destroy_dynamic_in(reader, guid).is_none() {

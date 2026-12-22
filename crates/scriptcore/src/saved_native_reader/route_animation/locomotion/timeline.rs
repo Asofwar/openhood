@@ -368,8 +368,17 @@ impl Timeline {
         reply
     }
 
+    /// Another clip takes the track before this one has ended.
+    fn cut(&mut self) {
+        if let Some(active) = self.active.take() {
+            active.group.cut(&mut self.heard);
+            let events = active.track.cut(active.sent);
+            self.heard.extend(events.map(|event| (None, event)));
+        }
+    }
+
     pub(in crate::saved_native_reader) fn interrupted(&mut self) {
-        self.active = None;
+        self.cut();
         self.apply_pending();
         self.restore();
     }

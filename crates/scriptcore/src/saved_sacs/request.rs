@@ -129,6 +129,7 @@ pub(crate) enum ClipAction {
         owner: Option<u64>,
         surface: Option<u64>,
         name: Arc<str>,
+        clip: oh_dbpf::Tgi,
     },
 }
 
@@ -155,6 +156,7 @@ pub(crate) enum RoleAction {
         owner: u32,
         surface: u32,
         name: Arc<str>,
+        clip: oh_dbpf::Tgi,
     },
     /// Starts a visual effect that the driver keeps under the name `start`.
     Effect {

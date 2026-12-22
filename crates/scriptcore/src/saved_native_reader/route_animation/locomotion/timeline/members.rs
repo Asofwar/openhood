@@ -24,6 +24,13 @@ impl Tracks {
         self.0.iter().map(|m| m.guid)
     }
 
+    pub(super) fn cut(&self, heard: &mut Vec<Heard>) {
+        for m in &self.0 {
+            let events = m.track.cut(m.sent);
+            heard.extend(events.map(|event| (Some(m.guid), event)));
+        }
+    }
+
     pub(super) fn sample(
         &mut self,
         from: f32,
