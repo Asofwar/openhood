@@ -7,7 +7,9 @@ use std::{
 use anyhow::{ensure, Context, Result};
 use glob::{MatchOptions, Pattern};
 
-use crate::{find_packages, mount_order, Source};
+use crate::{
+    find_packages, find_user_packages, log_once, mount_order, name_download, Source, MODS, STORE,
+};
 
 const MATCH_OPTIONS: MatchOptions = MatchOptions {
     case_sensitive: false,
@@ -86,7 +88,9 @@ impl GameInstall {
     /// Adds a user-data directory explicitly supplied by the caller.
     ///
     /// Its Mods directory may define Priority and PackedFile rules in Resource.cfg.
+    /// Like the game, a mount leaves out those of its packages that cannot be opened.
     pub fn with_user_content(mut self, root: &Path) -> Result<Self> {
+        let installed = self.sources.len();
         let root = root
             .canonicalize()
             .with_context(|| format!("cannot resolve {}", root.display()))?;
@@ -95,15 +99,25 @@ impl GameInstall {
         }
         let mods = root.join("Mods");
         if mods.is_dir() {
-            if let Some(rules) = read_rules(&mods, &mods.join("Resource.cfg"))? {
-                self.add_matching(&mods, find_packages(&mods)?, &rules, "Mods");
+            let config = mods.join("Resource.cfg");
+            // The game mounts nothing of a file it cannot read to its end, and
+            // goes on without a look at the result.
+            let rules = read_rules(&mods, &config).unwrap_or_else(|error| {
+                log_once(format!(
+                    "VFS_CONFIG_SKIPPED path={:?} error={error:#}",
+                    config.display().to_string()
+                ));
+                Some(Vec::new())
+            });
+            if let Some(rules) = rules {
+                self.add_matching(&mods, find_user_packages(&mods), &rules, MODS);
             } else {
                 for (folder, priority) in [("DCCache", 500), ("Packages", 500), ("Overrides", 1000)]
                 {
                     let path = mods.join(folder);
                     if path.is_dir() {
-                        for file in find_packages(&path)? {
-                            self.add_file(file, "Mods", priority);
+                        for file in find_user_packages(&path) {
+                            self.add_file(file, MODS, priority);
                         }
                     }
                 }
@@ -116,14 +130,17 @@ impl GameInstall {
             ("Collections", 500),
             ("Library", 500),
             ("InstalledWorlds", 500),
-            ("DCCache", STORE_PRIORITY),
+            (STORE, STORE_PRIORITY),
         ] {
             let path = root.join(name);
             if path.is_dir() {
-                for file in find_packages(&path)?.into_iter().rev() {
+                for file in find_user_packages(&path).into_iter().rev() {
                     self.add_file(file, name, priority);
                 }
             }
+        }
+        for source in &mut self.sources[installed..] {
+            source.optional = true;
         }
         Ok(self)
     }
@@ -222,6 +239,7 @@ impl GameInstall {
             path,
             priority,
             label: label.to_owned(),
+            optional: false,
         });
     }
 }
@@ -248,6 +266,7 @@ struct Rule {
 }
 
 fn read_rules(scope: &Path, path: &Path) -> Result<Option<Vec<Rule>>> {
+    name_download(path);
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -262,12 +281,8 @@ fn read_rules(scope: &Path, path: &Path) -> Result<Option<Vec<Rule>>> {
     let mut priority = 0;
     let mut conditional = 0usize;
     for (line_index, line) in config.trim_start_matches('\u{feff}').lines().enumerate() {
-        let Some((directive, args)) = line.trim().split_once(char::is_whitespace) else {
-            if line.trim().eq_ignore_ascii_case("end") {
-                conditional = conditional.saturating_sub(1);
-            }
-            continue;
-        };
+        let line = line.trim();
+        let (directive, args) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
         if directive.eq_ignore_ascii_case("select") {
             conditional += 1;
             continue;
@@ -280,11 +295,12 @@ fn read_rules(scope: &Path, path: &Path) -> Result<Option<Vec<Rule>>> {
         }
         let args = args.trim();
         if directive.eq_ignore_ascii_case("priority") {
-            if let Some(number) = args.split_whitespace().next() {
-                priority = number.parse().with_context(|| {
-                    format!("invalid priority at {}:{}", path.display(), line_index + 1)
-                })?;
-            }
+            // The game takes exactly one word here.
+            let mut words = args.split_whitespace();
+            let number = words.next().filter(|_| words.next().is_none());
+            priority = number.and_then(leading_number).with_context(|| {
+                format!("invalid priority at {}:{}", path.display(), line_index + 1)
+            })?;
         }
         if directive.eq_ignore_ascii_case("packedfile") {
             let pattern = packed_file(args).with_context(|| {
@@ -295,6 +311,13 @@ fn read_rules(scope: &Path, path: &Path) -> Result<Option<Vec<Rule>>> {
                 )
             })?;
             if let Some(pattern) = within_scope(directory, pattern) {
+                // Only `*` and `?` are special to the game.
+                let mut pattern = pattern.replace('[', "[[]");
+                if Pattern::new(&pattern).is_err() {
+                    while pattern.contains("**") {
+                        pattern = pattern.replace("**", "*");
+                    }
+                }
                 let pattern = Pattern::new(&pattern).with_context(|| {
                     format!(
                         "invalid PackedFile at {}:{}",
@@ -307,6 +330,28 @@ fn read_rules(scope: &Path, path: &Path) -> Result<Option<Vec<Rule>>> {
         }
     }
     Ok(Some(rules))
+}
+
+/// The number at the start of the text, as `wcstol` with base 0 reads it: a
+/// prefix selects the base, the rest is ignored and the value is clamped.
+fn leading_number(text: &str) -> Option<i32> {
+    let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
+    let hexadecimal = unsigned
+        .strip_prefix("0x")
+        .or_else(|| unsigned.strip_prefix("0X"))
+        .filter(|digits| digits.starts_with(|digit: char| digit.is_ascii_hexdigit()));
+    let (digits, radix) = match hexadecimal {
+        Some(digits) => (digits, 16),
+        None if unsigned.starts_with('0') => (unsigned, 8),
+        None => (unsigned, 10),
+    };
+    let mut digits = digits.chars().map_while(|digit| digit.to_digit(radix));
+    let first = i64::from(digits.next()?);
+    let value = digits.fold(first, |value, digit| {
+        (value * i64::from(radix) + i64::from(digit)).min(1 << 31)
+    });
+    let value = if text.starts_with('-') { -value } else { value };
+    Some(value.clamp(i32::MIN.into(), i32::MAX.into()) as i32)
 }
 
 fn packed_file(args: &str) -> Option<&str> {

@@ -4,7 +4,7 @@ use std::{
 };
 
 use anyhow::{ensure, Context, Result};
-use oh_dbpf::Tgi;
+use oh_dbpf::{DbpfError, Tgi};
 use oh_formats::{objd, rcol, stbl, texture, types};
 use oh_vfs::Vfs;
 
@@ -108,7 +108,8 @@ impl Localization {
 }
 
 impl<'a> Catalog<'a> {
-    /// Loads the STBL for a locale, preferring tables in game order.
+    /// Loads the STBL for a locale, preferring tables in game order. Like in
+    /// the game, a table that cannot be read costs only its own texts.
     pub fn new(vfs: &'a Vfs, locale: u8) -> Result<Self> {
         let mut tables: Vec<_> = vfs
             .iter_type(types::STBL)
@@ -117,11 +118,24 @@ impl<'a> Catalog<'a> {
         tables.sort_unstable_by_key(|entry| (entry.tgi().instance as u32, entry.tgi()));
         let mut strings = HashMap::new();
         for table in tables {
-            let data = vfs.read(&table)?;
-            for (key, text) in stbl::parse(&data)
-                .with_context(|| format!("cannot decode STBL {}", table.tgi()))?
-                .iter()
-            {
+            let parsed = vfs.read(&table).and_then(|data| Ok(stbl::parse(&data)?));
+            let parsed = match parsed {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    // The patches remove tables on purpose.
+                    if !matches!(
+                        error.downcast_ref::<DbpfError>(),
+                        Some(DbpfError::NoResourceStream(_))
+                    ) {
+                        oh_vfs::log_once(format!(
+                            "STRING_TABLE_UNREADABLE key={} error={error:#}",
+                            table.tgi()
+                        ));
+                    }
+                    continue;
+                }
+            };
+            for (key, text) in parsed.iter() {
                 strings.entry(key).or_insert_with(|| text.into());
             }
         }
@@ -260,4 +274,40 @@ fn collect_mesh(
             .filter(|binding| binding.parameter == rcol::DIFFUSE_MAP)
             .map(|binding| binding.texture),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oh_dbpf::PackageWriter;
+    use oh_vfs::Source;
+
+    #[test]
+    fn a_damaged_string_table_costs_only_its_own_texts() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let source = |name: &str, instance, table: &[u8]| -> Result<_> {
+            let key = Tgi {
+                type_id: types::STBL,
+                group: 0,
+                instance,
+            };
+            let mut writer = PackageWriter::new();
+            writer.add(key, table, false)?;
+            let path = root.path().join(name);
+            std::fs::write(&path, writer.finish()?)?;
+            Ok(Source::new(path, 0))
+        };
+        let mut table = b"STBL\x02\0\0\x01\0\0\0\0\0\0\0\0\0".to_vec();
+        table.extend(7u64.to_le_bytes());
+        table.extend(2u32.to_le_bytes());
+        table.extend("ok".encode_utf16().flat_map(u16::to_le_bytes));
+        // The damaged table comes first in the order of the keys.
+        let vfs = Vfs::new(vec![
+            source("mod.package", 1, b"STBL\x02")?,
+            source("game.package", 2, &table)?,
+        ])?;
+        let texts = Catalog::new(&vfs, 0)?.localization();
+        assert_eq!(texts.text(7), Some("ok"));
+        Ok(())
+    }
 }
