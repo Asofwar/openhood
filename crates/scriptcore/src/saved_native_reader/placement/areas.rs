@@ -70,6 +70,8 @@ pub(super) struct OwnAreas {
     pub(super) clearance_exempt: bool,
     /// The catalog takes an uneven floor (object flag 17 or 19).
     pub(super) flat_exempt: bool,
+    /// The search takes an uneven floor.
+    pub(super) uneven: bool,
     /// The catalog also stands on water (object flag 19).
     pub(super) water: bool,
     /// The Location flag of a subject that stands on a roof. It lifts the
@@ -355,7 +357,7 @@ impl OwnAreas {
                 });
             }
         }
-        if !self.flat_exempt && area.attributes & UNEVEN == 0 {
+        if !(self.flat_exempt || self.uneven) && area.attributes & UNEVEN == 0 {
             for &(tile, side) in &check.sectors {
                 let flat = answered("area_flat", lot.flat_sector(tile, at, side), || {
                     detail(&format!("tile={tile:?} sector={side}"))

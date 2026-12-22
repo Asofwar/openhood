@@ -717,8 +717,10 @@ fn a_raised_object_without_a_model_is_no_obstacle() {
 fn a_roof_stops_a_model_that_reaches_through_it() {
     // The piece begins at x = 2.9 and rises a metre per metre.
     const UNDER: [f32; 3] = [3.5, 5., 1.5];
-    let mut scene = Scene::default();
-    scene.replaced = basement::roof(0, 1.);
+    let scene = Scene {
+        replaced: basement::roof(0, 1.),
+        ..Scene::default()
+    };
     with_lot_scene(FRAME, false, &scene, |_| {
         let object = jig(JIG_MODEL);
         for (low, high, answer) in [
@@ -783,8 +785,10 @@ fn upper_storey() -> Vec<(Tgi, Vec<u8>)> {
 fn a_roof_above_the_next_storey_does_not_hide_that_storey() {
     const UNDER: [f32; 3] = [3.5, 5., 1.5];
     for (level, answer) in [(0, YES), (1, NO)] {
-        let mut scene = Scene::default();
-        scene.replaced = basement::roof(level, 1.);
+        let mut scene = Scene {
+            replaced: basement::roof(level, 1.),
+            ..Scene::default()
+        };
         scene.replaced.extend(upper_storey());
         with_lot_scene(FRAME, false, &scene, |_| {
             let object = jig(JIG_MODEL);
@@ -1287,7 +1291,7 @@ fn saved_roofs_and_pools_answer_the_poses_of_a_live_run() {
                 0xAE66_0050_4969_0A30,
                 0,
                 [5.5, 1.5],
-                0.785_398_1,
+                std::f32::consts::FRAC_PI_4,
                 0x16,
             ),
             (

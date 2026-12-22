@@ -17,6 +17,8 @@ use std::sync::Arc;
 mod basement;
 #[path = "option_tests.rs"]
 mod options;
+#[path = "special_lot_tests.rs"]
+mod special_lot;
 
 const LOT: u64 = 73;
 const DEFINITION: Tgi = Tgi {
@@ -438,6 +440,9 @@ fn with_lot_scene(frame: [f32; 4], houseboat: bool, scene: &Scene, run: impl FnO
     let _guard = TEST_WORLD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // The callback stays set for the whole process, so an earlier test must
+    // not leave its answer to this one.
+    *OVERLAP_ANSWER.lock().unwrap() = (0, Vec::new());
     let (package, lot) = package(frame, houseboat, scene);
     let _resources = mount_saved_world(package.clone(), None, None).unwrap();
     let mut routing = routing_fixture(7, false);

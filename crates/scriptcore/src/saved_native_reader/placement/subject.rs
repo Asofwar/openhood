@@ -175,6 +175,7 @@ impl PlacementSubject {
                 corners: model,
                 clearance_exempt: catalog.room_categories & 0x800 != 0,
                 flat_exempt: catalog.object_flags & (0x2_0000 | WATER_OBJECT) != 0,
+                uneven: false,
                 water: catalog.object_flags & WATER_OBJECT != 0,
                 on_roof: on_roof(subject.location),
                 scripted: scripted(reader, owner),
@@ -190,6 +191,28 @@ impl PlacementSubject {
             sim_outline: subject.spatial.sim,
             own,
         })
+    }
+
+    /// The subject of the search for a lot's mailbox or trash can. That
+    /// search tests the lot rules alone, on level 0. The building restriction
+    /// of an editor and the objects in the subject's slots, which belong to
+    /// the callers of the other searches, are not tested.
+    pub(in crate::saved_native_reader) fn for_special_lot(
+        reader: &Reader,
+        owner: u64,
+    ) -> Result<Self, Unsupported> {
+        let mut subject = Self::new(reader, owner, 0)?;
+        if let Some(own) = &mut subject.own {
+            own.restricted_editor = false;
+        }
+        Ok(subject)
+    }
+
+    /// The later stages of that search take an uneven floor.
+    pub(in crate::saved_native_reader) fn allow_uneven(&mut self, uneven: bool) {
+        if let Some(own) = &mut self.own {
+            own.uneven = uneven;
+        }
     }
 
     pub(in crate::saved_native_reader) fn can_place(
