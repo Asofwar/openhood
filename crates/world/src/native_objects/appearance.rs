@@ -564,7 +564,12 @@ impl NativeObjects {
 
     /// A script changes reason 2. Catalog reason 3 survives every script toggle.
     /// The scene's two independent snow switches use the aggregate mask.
-    pub fn restore_snow_reasons(&mut self, owner: u64, catalog: bool, parent: bool) -> bool {
+    pub fn restore_snow_reasons(
+        &mut self,
+        owner: u64,
+        catalog: Option<bool>,
+        parent: bool,
+    ) -> bool {
         self.bump_revision();
         let Some(entity) = self
             .handle_for_guid(owner)
@@ -578,8 +583,10 @@ impl NativeObjects {
         let Some(visual) = appearance.visual.as_mut() else {
             return false;
         };
-        visual.snow_blockers &= !0x140000;
-        visual.snow_blockers |= (u32::from(catalog) << 20) | (u32::from(parent) << 18);
+        if let Some(catalog) = catalog {
+            visual.snow_blockers = (visual.snow_blockers & !(1 << 20)) | u32::from(catalog) << 20;
+        }
+        visual.snow_blockers = (visual.snow_blockers & !(1 << 18)) | u32::from(parent) << 18;
         visual.snow_blockers != 0
     }
 

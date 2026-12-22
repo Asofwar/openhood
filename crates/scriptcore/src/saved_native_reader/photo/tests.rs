@@ -64,6 +64,16 @@ fn mounted_batch_excludes_the_full_subject_id_and_rejects_a_partial_reply() -> R
         Default::default(),
         Some(routing),
     )?;
+    {
+        let readers = READERS.lock().unwrap();
+        let reader = readers.active.as_ref().unwrap();
+        let error = Obstacles::active(reader, &[7]).err().unwrap();
+        assert_eq!(
+            format!("{error:#}"),
+            "no collision shape of 1234000000000007 (outfit flags 00000000) in the way of the photo camera"
+        );
+        assert!(Obstacles::active(reader, &[id]).is_ok());
+    }
     assert_eq!(set_human_spatial(id), 1);
     let mut rays = PhotoRaysV1 {
         focus: [0., 1.5, 0.],

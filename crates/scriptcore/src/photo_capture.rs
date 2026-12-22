@@ -95,14 +95,14 @@ pub(crate) fn request(style: u32, subjects: Option<Option<Vec<u64>>>, callback: 
     const IMPORT: &str = "World_CapturePhoto";
     let caller = crate::tasks::oh_task_current();
     let subjects = subjects.map(Option::unwrap_or_default);
-    // Counts the refusal and names its check under `OPENHOOD_QUERY_TRACE`.
+    // Counts the refusal and names its check: the script only sees an empty key.
     let refuse = |check: &str, detail: &str| {
-        if crate::saved_native_reader::sacs::query_trace() {
-            eprintln!(
-                "{}",
-                photo_fail_line(check, style, subjects.as_deref(), detail)
-            );
-        }
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "{}",
+            photo_fail_line(check, style, subjects.as_deref(), detail)
+        );
         record_unimplemented(IMPORT);
     };
     let Some(ids) = subjects.as_deref() else {
@@ -126,14 +126,7 @@ pub(crate) fn request(style: u32, subjects: Option<Option<Vec<u64>>>, callback: 
         .and_then(|image| crate::photo_resource::store(&image).map_err(|error| ("store", error)));
     let (instance, type_id, group) = match &result {
         Ok(key) => (key.instance, key.type_id, key.group),
-        Err((_, error)) => {
-            use std::io::Write;
-            let _ = writeln!(
-                std::io::stderr().lock(),
-                "Cannot create memory photo: {error:#}"
-            );
-            (0, 0, 0)
-        }
+        Err(_) => (0, 0, 0),
     };
     // The borrowed delegate is valid only on the resumed P/Invoke stack.
     let delivered = sink(callback, caller, instance, type_id, group);

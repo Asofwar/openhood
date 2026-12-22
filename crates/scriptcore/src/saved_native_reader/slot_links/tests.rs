@@ -662,7 +662,7 @@ fn detach_updates_script_queries_and_removes_inherited_state() -> anyhow::Result
     )?;
     for id in [RIDER, 3] {
         world.restore_appearance(id, Appearance::from_catalog(true, true));
-        assert!(world.restore_snow_reasons(id, false, true));
+        assert!(world.restore_snow_reasons(id, Some(false), true));
     }
     let locations = [RIDER, 3]
         .into_iter()
@@ -755,7 +755,7 @@ fn detached_owner_restores_its_own_lot_and_preserves_a_catalog_snow_block() -> a
     )?;
     for id in [2, 3] {
         world.restore_appearance(id, Appearance::from_catalog(true, true));
-        assert!(world.restore_snow_reasons(id, id == 2, true));
+        assert!(world.restore_snow_reasons(id, Some(id == 2), true));
     }
     let _mount = SavedNativeReader::mount(
         world,
