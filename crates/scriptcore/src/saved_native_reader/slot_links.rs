@@ -126,6 +126,7 @@ fn own_location(reader: &Reader, guid: u64) -> Option<SavedPlacedLocation> {
 pub(super) fn release_children(reader: &mut Reader, owner: u64) -> anyhow::Result<()> {
     use anyhow::Context;
 
+    let bases = super::motion::shape_bases(reader, owner);
     let children = reader
         .world
         .release_children(owner)
@@ -133,14 +134,20 @@ pub(super) fn release_children(reader: &mut Reader, owner: u64) -> anyhow::Resul
     for guid in children {
         after_detach(reader, guid);
     }
+    let below = bases.into_iter().filter(|&(id, _)| id != owner).collect();
+    super::motion::register_again(reader, below);
     Ok(())
 }
 
 pub(super) fn detach(reader: &mut Reader, guid: u64) -> Option<bool> {
+    #[cfg(native_stubs)]
+    let bases = super::motion::shape_bases(reader, guid);
     if !reader.world.detach_from_parent(guid)? {
         return Some(false);
     }
     after_detach(reader, guid);
+    #[cfg(native_stubs)]
+    super::motion::register_again(reader, bases);
     Some(true)
 }
 
@@ -197,8 +204,6 @@ fn propagate(reader: &mut Reader, guid: u64, placed: Option<SavedPlacedLocation>
             );
         }
     }
-    #[cfg(native_stubs)]
-    super::footprints::register_released(reader, guid);
 }
 
 #[cfg(test)]

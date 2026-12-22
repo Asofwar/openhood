@@ -132,22 +132,55 @@ impl ShapePose {
     }
 }
 
+/// World poses of the object and everything attached to it whose footprint
+/// takes part in routing, for [`register_again`].
+#[cfg(native_stubs)]
+pub(super) fn shape_bases(reader: &Reader, guid: u64) -> Vec<(u64, NativeWorldPose)> {
+    let Some(routing) = reader.routing.as_ref() else {
+        return Vec::new();
+    };
+    subtree_insertions(reader, guid)
+        .into_iter()
+        .filter(|&(id, _)| routing.has_owner(id) || routing.owner_removed(id))
+        .filter_map(|(id, _)| Some((id, reader.world.world_pose(id)?)))
+        .collect()
+}
+
+/// A new or lost parent makes the original register the footprint of the
+/// object and of everything attached to it again.
+#[cfg(native_stubs)]
+pub(super) fn register_again(reader: &mut Reader, bases: Vec<(u64, NativeWorldPose)>) {
+    for (id, before) in bases {
+        reader
+            .shape_poses
+            .entry(id)
+            .or_insert(ShapePose::at(before));
+        carry_shapes(reader, id);
+    }
+}
+
 /// Moves the owner's registered shapes to its current pose. A hidden
 /// footprint keeps its registered pose; showing it again projects its base
 /// outline once to where the object stands.
 #[cfg(native_stubs)]
 pub(super) fn carry_shapes(reader: &mut Reader, guid: u64) {
-    let Some(routing) = reader.routing.as_mut().filter(|r| !r.owner_removed(guid)) else {
-        return;
-    };
-    let Some(poses) = reader.shape_poses.get_mut(&guid) else {
+    place_shapes(reader, guid, false);
+}
+
+/// Registers the shapes of a shown footprint at the object's current pose.
+/// On a Sim or a vehicle the original registers none, and outside every lot
+/// only when asked for a world footprint (`anywhere`).
+#[cfg(native_stubs)]
+pub(super) fn place_shapes(reader: &mut Reader, guid: u64, anywhere: bool) {
+    let on_carrier = super::footprints::on_carrier(reader, guid);
+    let Some(routing) = reader
+        .routing
+        .as_mut()
+        .filter(|r| !r.owner_removed(guid) || r.waits_for_place(guid))
+    else {
         return;
     };
     let after = reader.world.world_pose(guid);
-    if after == Some(poses.registered) {
-        return;
-    }
-    let before = poses.registered;
     // The footprint is registered where the object stands. A cached placement
     // names both lot and level. For an attached object it is the one of its
     // topmost parent, while the object's own Location may still have no level
@@ -178,9 +211,24 @@ pub(super) fn carry_shapes(reader: &mut Reader, guid: u64) {
             (group.map(|id| if id == global { 0 } else { id }), level)
         }
     };
+    let exterior = routing.blockers.exterior_info(guid);
+    if on_carrier || (lot == Some(0) && !anywhere && exterior.is_none()) {
+        routing.wait_for_place(guid);
+        return;
+    }
+    if routing.waits_for_place(guid) {
+        routing.set_footprint_registration(guid, true);
+    }
+    let Some(poses) = reader.shape_poses.get_mut(&guid) else {
+        return;
+    };
+    if after == Some(poses.registered) {
+        return;
+    }
+    let before = poses.registered;
     // The original registers a footprint without a level on level 0.
     let level = level.map(|level| if level == i32::MAX { 0 } else { level });
-    let carried = if let Some(exterior) = routing.blockers.exterior_info(guid) {
+    let carried = if let Some(exterior) = exterior {
         let state = match reader.footprints.get(&guid) {
             Some(super::footprints::ObjectFootprint::Loaded(state)) => Some(state),
             _ => None,

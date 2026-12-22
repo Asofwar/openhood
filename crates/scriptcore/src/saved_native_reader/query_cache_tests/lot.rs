@@ -153,12 +153,13 @@ fn mount_shape_owner() -> anyhow::Result<SavedNativeReader> {
     mount_shape_owner_with(0, None)
 }
 
-/// The owner's shape and placement are on `level`; `other` stands beside it
+/// The owner's shape and placement are on `level`; `others` stand beside it
 /// on the same level.
 fn mount_shape_owner_with(
     level: i32,
-    other: Option<NativeObjectState>,
+    others: impl IntoIterator<Item = NativeObjectState>,
 ) -> anyhow::Result<SavedNativeReader> {
+    let others = Vec::from_iter(others);
     use crate::footprints::{FootprintState, SavedFootprint};
     use oh_formats::footprint::{Area, Footprint};
 
@@ -170,13 +171,13 @@ fn mount_shape_owner_with(
     let lot = 5;
     let locations = [17]
         .into_iter()
-        .chain(other.as_ref().map(|object| object.guid))
+        .chain(others.iter().map(|object| object.guid))
         .map(|guid| {
             let room = Some(0);
             (guid, SavedPlacedLocation { lot, level, room })
         })
         .collect();
-    let world = NativeObjects::from_saved([owner].into_iter().chain(other))?;
+    let world = NativeObjects::from_saved([owner].into_iter().chain(others))?;
     let mounted = SavedNativeReader::mount(
         world,
         [],
@@ -339,13 +340,13 @@ fn an_owner_leaving_every_lot_takes_its_shape_into_the_world() -> anyhow::Result
     // shape is a world blocker on its lot.
     move_to(31.5);
     assert_eq!(owners_at([32.2, 40.8]), Ok(vec![17]), "protruding pose");
-    // Outside every lot the Location reports lot 0; at X 40 the whole
-    // outline lies off the lot.
+    // Outside every lot the Location reports lot 0, and the original
+    // registers no ordinary footprint there.
     set_location_lot(0);
     move_to(40.);
-    assert_outline(&shape_outline(), &shifted(10.));
-    assert_eq!(owners_at([40.7, 40.8]), Ok(vec![17]), "new pose");
+    assert_eq!(owners_at([40.7, 40.8]), Ok(vec![]), "new pose");
     assert_eq!(owners_at([32.2, 40.8]), Ok(vec![]), "old pose");
+    assert_unregistered();
     // Another lot's navigation space cannot take the shape yet.
     set_location_lot(99);
     move_to(36.);
@@ -484,10 +485,12 @@ fn an_owner_without_a_cached_placement_carries_by_its_position() -> anyhow::Resu
     forget_location();
     move_to(31.);
     assert_outline(&shape_outline(), &shifted(1.));
-    // Off every lot the shape goes into the world.
+    // Off every lot it is registered nowhere until it returns.
     forget_location();
     move_to(40.);
-    assert_outline(&shape_outline(), &shifted(10.));
+    assert_unregistered();
+    move_to(30.5);
+    assert_outline(&shape_outline(), &shifted(0.5));
     assert!(mounted.unsupported_calls()?.is_empty());
     Ok(())
 }
@@ -660,6 +663,180 @@ fn an_owner_on_a_vehicle_has_no_shape_until_it_is_taken_off() -> anyhow::Result<
     detach_from_parent(17);
     assert!(!removed());
     assert_outline(&shape_outline(), &outline_on_the_stage());
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+const SIM: u64 = 21;
+
+/// Mounts the owner beside the stage and a Sim whose slot holds it at (30, 40).
+fn mount_owner_stage_and_sim(
+    stage_spatial: NativeSpatialComponents,
+) -> anyhow::Result<SavedNativeReader> {
+    let mut sim = stage(NativeSpatialComponents {
+        sim: true,
+        steering: true,
+        ..Default::default()
+    });
+    sim.guid = SIM;
+    sim.managed_record = Some(SIM as u32);
+    if let Some(transform) = &mut sim.transform {
+        transform.position = [26., 0., 39.];
+    }
+    mount_shape_owner_with(0, [stage(stage_spatial), sim])
+}
+
+fn attach_to(parent: u64) {
+    assert_eq!(
+        crate::slots::attach_to_slot(17, parent, STAGE_SLOT, 1, 0),
+        0
+    );
+}
+
+/// The owner's shape is registered nowhere, and no query is refused.
+fn assert_unregistered() {
+    let (removed, known) = {
+        let readers = READERS.lock().unwrap();
+        let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+        let params = Default::default();
+        let known =
+            routing
+                .blockers
+                .segment_blocked([1., 1.], [60., 60.], &params, false, &[], |_| Ok(true));
+        (routing.owner_removed(17), known)
+    };
+    assert!(removed);
+    assert_eq!(known, Ok(false));
+}
+
+#[test]
+fn a_shown_owner_takes_its_shape_along_into_a_slot() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _slots = mount_stage_slots()?;
+    let mounted = mount_owner_stage_and_sim(Default::default())?;
+    attach_to(STAGE);
+    assert_outline(&shape_outline(), &outline_on_the_stage());
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+/// A Sim lets go of a book and puts it onto a surface, or takes it again.
+#[test]
+fn every_attachment_registers_the_shape_again() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _slots = mount_stage_slots()?;
+    let mounted = mount_owner_stage_and_sim(Default::default())?;
+    attach_to(SIM);
+    assert_unregistered();
+    detach_from_parent(17);
+    // The Sim's slot stands half a metre less in X and Z than the stage's.
+    let in_hand = outline_on_the_stage().map(|[x, z]| [x - 0.5, z - 0.5]);
+    assert_outline(&shape_outline(), &in_hand);
+    attach_to(SIM);
+    assert_unregistered();
+    detach_from_parent(17);
+    attach_to(STAGE);
+    assert_outline(&shape_outline(), &outline_on_the_stage());
+    // From one slot straight into the other.
+    attach_to(SIM);
+    assert_unregistered();
+    attach_to(STAGE);
+    assert_outline(&shape_outline(), &outline_on_the_stage());
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_rig_change_leaves_a_carried_owner_without_a_shape() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _slots = mount_stage_slots()?;
+    let mounted = mount_owner_stage_and_sim(Default::default())?;
+    READERS
+        .lock()
+        .unwrap()
+        .active
+        .as_mut()
+        .unwrap()
+        .components
+        .insert(
+            SIM,
+            component_queries::SavedComponents::created_object(true),
+        );
+    attach_to(SIM);
+    let rig = oh_dbpf::Tgi {
+        type_id: 0,
+        group: 0,
+        instance: 0,
+    };
+    assert_eq!(slot_links::set_rig(SIM, rig), 0);
+    assert_unregistered();
+    detach_from_parent(17);
+    assert_outline(
+        &shape_outline(),
+        &outline_on_the_stage().map(|[x, z]| [x - 0.5, z - 0.5]),
+    );
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+/// Something hanging on the attached object goes along with it.
+#[test]
+fn a_shape_below_the_attached_object_is_registered_again_too() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _slots = mount_stage_slots()?;
+    let mounted = mount_owner_stage_and_sim(Default::default())?;
+    // Both slots together put the owner at (30.5, 40.5), half a turn round.
+    READERS
+        .lock()
+        .unwrap()
+        .active
+        .as_mut()
+        .unwrap()
+        .world
+        .set_saved_position(SIM, [27.5, 0., 35.5])
+        .context("Sim position")?;
+    attach_to(STAGE);
+    assert_eq!(
+        crate::slots::attach_to_slot(STAGE, SIM, STAGE_SLOT, 1, 0),
+        0
+    );
+    assert_unregistered();
+    detach_from_parent(STAGE);
+    let turned = SAVED_SHAPE.map(|[x, z]| [0.5 - x, 1. - z]);
+    assert_outline(&shape_outline(), &turned);
+    assert!(mounted.unsupported_calls()?.is_empty());
+    Ok(())
+}
+
+/// A road or any other place outside the lots takes no ordinary footprint.
+#[test]
+fn an_owner_let_go_outside_every_lot_has_no_shape_there() -> anyhow::Result<()> {
+    let _fixture = TEST_WORLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _slots = mount_stage_slots()?;
+    let mounted = mount_owner_stage_and_sim(Default::default())?;
+    {
+        let mut readers = READERS.lock().unwrap();
+        let reader = readers.active.as_mut().unwrap();
+        reader.locations.get_mut(&SIM).unwrap().lot = 0;
+        let far = [46., 0., 39.];
+        reader.world.set_saved_position(SIM, far).unwrap();
+    }
+    attach_to(SIM);
+    detach_from_parent(17);
+    assert_unregistered();
+    // Moved back onto its lot it is registered there.
+    move_to(30.5);
+    assert_outline(&shape_outline(), &shifted(0.5));
     assert!(mounted.unsupported_calls()?.is_empty());
     Ok(())
 }

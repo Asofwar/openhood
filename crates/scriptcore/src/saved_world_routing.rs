@@ -116,7 +116,8 @@ pub(crate) struct SavedWorldRouting {
     stale_shapes: Tracked<HashSet<u64>>,
     /// Owners whose shapes left the navigation spaces with their object manager or footprint.
     removed_owners: Tracked<HashSet<u64>>,
-    /// Removed owners whose footprint is shown, but hangs on a carrier.
+    /// Removed owners whose footprint is shown, but takes no place where the
+    /// object is now: on a carrier or outside every lot.
     waiting: HashSet<u64>,
     /// Rebuilt first-group outlines in lot coordinates, by lot and shape index.
     outlines: Tracked<HashMap<(u64, u32), Outline>>,
@@ -506,27 +507,17 @@ impl SavedWorldRouting {
         }
     }
 
-    /// The removed owner's shapes come back once its carrier lets go of it.
+    /// Takes a shown footprint out until its object stands where the original
+    /// registers it.
     #[cfg(native_stubs)]
-    pub(super) fn wait_for_release(&mut self, owner: u64) {
-        if self.owner_removed(owner) {
-            self.waiting.insert(owner);
-        }
+    pub(super) fn wait_for_place(&mut self, owner: u64) {
+        self.set_footprint_registration(owner, false);
+        self.waiting.insert(owner);
     }
 
     #[cfg(native_stubs)]
-    pub(super) fn any_waiting(&self) -> bool {
-        !self.waiting.is_empty()
-    }
-
-    /// Registers a waiting owner's shapes again; `false` when it did not wait.
-    #[cfg(native_stubs)]
-    pub(super) fn release(&mut self, owner: u64) -> bool {
-        let waited = self.waiting.contains(&owner);
-        if waited {
-            self.set_footprint_registration(owner, true);
-        }
-        waited
+    pub(super) fn waits_for_place(&self, owner: u64) -> bool {
+        self.waiting.contains(&owner)
     }
 
     pub(super) fn is_stair(
