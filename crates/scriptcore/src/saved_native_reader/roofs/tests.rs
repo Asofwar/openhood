@@ -83,6 +83,8 @@ fn with_package(package: Package, test: impl FnOnce(&Package) -> Result<()>) -> 
         Default::default(),
         Some(routing),
     )?;
+    // Another test may have left levels of the same lot; a load drops them.
+    display_levels::reset();
     display_levels::set_active(ID);
     let result = test(&original);
     display_levels::reset();

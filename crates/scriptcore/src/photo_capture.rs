@@ -271,7 +271,9 @@ mod tests {
             assert!(own_count(check).is_none(), "{check}");
         }
         // Without a world nothing proves that the scripts hid the subject.
-        let _world = crate::saved_native_reader::TEST_WORLD.lock().unwrap();
+        let _world = crate::saved_native_reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let (check, _) = explain(
             producer_refusal(PHOTO_WAIT_EXPIRED),
             5,
@@ -298,7 +300,9 @@ mod tests {
 
     #[test]
     fn producer_honors_order_and_cannot_outlive_the_scene() {
-        let _world = crate::saved_native_reader::TEST_WORLD.lock().unwrap();
+        let _world = crate::saved_native_reader::TEST_WORLD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         assert!(render(0, 5, &[]).is_err());
         assert_eq!(oh_set_photo_producer_v2(Some(image)), 1);
         assert_eq!(oh_set_photo_producer_v2(Some(image)), 0);

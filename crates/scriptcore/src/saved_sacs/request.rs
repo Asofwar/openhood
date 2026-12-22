@@ -1660,16 +1660,7 @@ impl SavedDriver {
                             return Err(refuse(Check::Speed(speed.to_bits())));
                         }
                         let key = self
-                            .resolve_clip(owner, actor, *flags, clip, |key| {
-                                #[cfg(native_stubs)]
-                                if let Some(exists) = crate::object_factory::clip_exists(*key) {
-                                    return exists;
-                                }
-                                // Without a mounted catalog the graph can still
-                                // select its primary key. Playback checks it again.
-                                let _ = key;
-                                true
-                            })
+                            .resolve_clip(owner, actor, *flags, clip, |key| props.has_clip(*key))
                             .map_err(|check| refuse(Check::Clip { actor, check }))?;
                         self.trace_missing_animation(state, reference, actor, object, clip, key);
                         TrackChange::Play {
