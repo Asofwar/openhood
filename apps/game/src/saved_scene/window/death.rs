@@ -44,7 +44,8 @@ pub(crate) fn requested(
     Ok((Some(death), None))
 }
 
-/// The valid requests that change the household, its world or its camera, as
+/// The valid requests that change the household, its world or its camera, or
+/// pause it for a save, as
 /// `variable=value`. The records of such a session name them, so nobody takes
 /// it for an undisturbed one.
 pub(crate) fn interventions(variable: impl Fn(&str) -> Option<OsString>) -> Vec<String> {
@@ -67,6 +68,11 @@ pub(crate) fn interventions(variable: impl Fn(&str) -> Option<OsString>) -> Vec<
             _ => follow.to_string_lossy(),
         };
         found.push(format!("{name}={value}"));
+    }
+    let save = value(super::save::VARIABLE);
+    if let Ok((Some(_), _)) = super::save::requested(Some(&save), false) {
+        let name = super::save::VARIABLE;
+        found.push(format!("{name}={}", save.to_string_lossy()));
     }
     found
 }
@@ -133,25 +139,30 @@ mod tests {
 
     #[test]
     fn the_records_name_only_requests_that_take_effect() {
-        let named = |death: &str, weather: &str, follow: &str| {
+        let named = |death: &str, weather: &str, follow: &str, save: &str| {
             interventions(|name| {
                 Some(match name {
                     VARIABLE => death.into(),
                     super::super::weather::VARIABLE => weather.into(),
+                    super::super::save::VARIABLE => save.into(),
                     _ => follow.into(),
                 })
             })
         };
         assert_eq!(
-            named("kill:5", "storm", "1"),
+            named("kill:5", "storm", "1", "60"),
             [
                 "OPENHOOD_LIVE_METEOR=kill:5",
                 "OPENHOOD_LIVE_WEATHER=storm",
-                "OPENHOOD_LIVE_FOLLOW=1"
+                "OPENHOOD_LIVE_FOLLOW=1",
+                "OPENHOOD_LIVE_SAVE=60"
             ]
         );
-        assert_eq!(named("", "", "Ada Lane"), ["OPENHOOD_LIVE_FOLLOW=<name>"]);
-        assert_eq!(named("0", "rain", "0"), [""; 0]);
+        assert_eq!(
+            named("", "", "Ada Lane", ""),
+            ["OPENHOOD_LIVE_FOLLOW=<name>"]
+        );
+        assert_eq!(named("0", "rain", "0", "0"), [""; 0]);
         assert_eq!(interventions(|_| None), [""; 0]);
     }
 }

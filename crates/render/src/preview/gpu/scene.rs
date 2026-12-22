@@ -7,7 +7,7 @@ use wgpu::*;
 use super::{
     fullbright_vertex_layouts, lightmap_vertex_layouts, vertex_entry, vertex_layouts, CameraView,
     GpuCube, GpuMesh, Instance, InstanceBatch, InstanceBuffer, InstanceDraw, PreviewRenderer,
-    RenderTarget, SpecialPipelines, COLOR, DEPTH,
+    RenderTarget, SimParts, SpecialPipelines, COLOR, DEPTH,
 };
 use crate::preview::shadows::{camera_cascades, CascadeSettings, CASCADES};
 use crate::preview::TerrainFog;
@@ -31,14 +31,15 @@ mod resources;
 mod sky;
 mod timing;
 pub use probe::SceneProbe;
+pub(super) use resources::ShadowView;
 use resources::{
-    set_opacity, FadedModel, LightParameters, MaterialPipelines, Resources, TerrainBloomPipelines,
-    TerrainShadowView,
+    set_opacity, FadedModel, FadedSim, LightParameters, MaterialPipelines, Resources, SimPipelines,
+    TerrainBloomPipelines, TerrainShadowView,
 };
 use timing::{FrameQueries, TimestampReadback};
 pub use timing::{PendingSceneTiming, SceneTimes};
 
-const SHADOW_FORMAT: TextureFormat = TextureFormat::Depth32Float;
+pub(super) const SHADOW_FORMAT: TextureFormat = TextureFormat::Depth32Float;
 
 /// A mesh placed at its authored world coordinates, with optional visible parts.
 pub struct StaticBatch<'a> {
@@ -156,6 +157,7 @@ pub struct SceneEffects<'a> {
     pub burnt: &'a [&'a BurntFloor],
     pub particles: Option<&'a ParticlePass>,
     pub indicators: &'a [IndicatorDraw<'a>],
+    pub precipitation: Option<super::PrecipitationDraw<'a>>,
     pub fallback: Option<&'a GpuCube>,
     /// Grown plants, also drawn into the shadow cascades.
     pub plants: Option<PlantInstances<'a>>,
@@ -549,8 +551,9 @@ impl SceneRenderer {
         });
         let cascade_passes = if cascades.is_some() { CASCADES } else { 0 };
         let shadow_passes = cascade_passes + usize::from(inline.is_some());
+        let rain = (effects.precipitation.as_ref()).filter(|rain| !rain.places.is_empty());
         let queries = (light.timestamps && device.features().contains(Features::TIMESTAMP_QUERY))
-            .then(|| FrameQueries::new(device, shadow_passes + 1));
+            .then(|| FrameQueries::new(device, shadow_passes + 1 + usize::from(rain.is_some())));
         if let Some(cascades) = cascades {
             for (index, (cascade, shadow)) in cascades
                 .iter()
@@ -604,6 +607,30 @@ impl SceneRenderer {
             bytemuck::bytes_of(&params),
         );
         preview.write_camera(queue, camera, probe_yaw);
+        let mut falling = self
+            .resources
+            .precipitation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(rain) = rain {
+            let falling = match falling.take().filter(|held| held.holds(rain)) {
+                Some(held) => falling.insert(held),
+                None => falling.insert(self.resources.precipitation(device, rain)),
+            };
+            falling.write(queue, camera, rain)?;
+            let times = queries.as_ref();
+            falling.encode_cover(
+                &self.resources.rain_pipelines,
+                &mut encoder,
+                (
+                    rain,
+                    plants.map(|plants| (plants, &self.resources.plants.shadow)),
+                ),
+                times.map(|queries| queries.writes(shadow_passes + 1)),
+            );
+        } else {
+            *falling = None;
+        }
         let lighting =
             self.resources
                 .lighting_for_scene(device, terrain.map(|(_, view)| view), diffuse);
@@ -716,6 +743,10 @@ impl SceneRenderer {
                     (&self.resources.jets, lighting.as_ref()),
                 )?;
             }
+            if let Some((rain, falling)) = rain.zip(falling.as_ref()) {
+                let gpu = (device, &self.resources.rain_pipelines);
+                falling.draw(gpu, &mut pass, preview, rain, lighting.as_ref())?;
+            }
             if let Some(particles) = effects.particles.filter(|_| !refract) {
                 particles.draw(&mut pass);
             }
@@ -765,14 +796,15 @@ impl SceneRenderer {
         }
         let earlier_timing = prepared.as_mut().and_then(|shadow| shadow.timing.take());
         let timing = queries.map(|queries| {
-            PendingSceneTiming::new(queries.resolve(device, queue, &mut encoder), earlier_timing)
+            let times = queries.resolve(device, queue, &mut encoder);
+            PendingSceneTiming::new(times, earlier_timing, rain.is_some())
         });
         queue.submit([encoder.finish()]);
         Ok(timing)
     }
 
-    /// Blends trees near the camera, fading characters and fading objects over
-    /// the solid scene, from far to near. All write depth, so they share one order.
+    /// Blends trees near the camera, fading characters, fading objects and the
+    /// edges of hair over the solid scene, from far to near.
     fn draw_faded(
         &self,
         preview: &PreviewRenderer,
@@ -782,9 +814,13 @@ impl SceneRenderer {
         (lighting, bloom): (&BindGroup, bool),
     ) {
         let characters = scene.surfaces.iter().filter_map(|batch| {
-            let fade = batch.mesh.fade?;
-            let faded = Faded::Character(batch, fade.opacity);
-            Some((eye.distance(fade.position), faded))
+            let mesh = batch.mesh;
+            let faded = match (mesh.fade, &mesh.sim) {
+                (Some(opacity), _) => Faded::Character(batch, opacity),
+                (None, Some(sim)) if !sim.hair.is_empty() => Faded::HairEdges(mesh, &sim.hair),
+                _ => return None,
+            };
+            Some((eye.distance(mesh.place), faded))
         });
         let objects = scene.objects.iter().flat_map(|objects| {
             objects
@@ -845,7 +881,20 @@ impl SceneRenderer {
                     pass.set_vertex_buffer(1, preview.surface_instance(batch.mesh).slice(..));
                     pass.set_stencil_reference(mark);
                     set_opacity(pass, opacity);
-                    nearest(pass, batch.mesh, batch.parts, &(0..1));
+                    let Some(sim) = &batch.mesh.sim else {
+                        nearest(pass, batch.mesh, batch.parts, &(0..1));
+                        continue;
+                    };
+                    let FadedSim { depth, color } = &self.resources.faded_sim;
+                    for pipelines in [depth, color] {
+                        draw_sim(preview, pass, batch.mesh, sim, pipelines, bloom);
+                    }
+                }
+                Faded::HairEdges(mesh, hair) => {
+                    pass.set_vertex_buffer(1, preview.surface_instance(mesh).slice(..));
+                    pass.set_pipeline(&self.resources.hair_edges);
+                    let instances = InstanceDraw::Batched(0..1);
+                    preview.draw_solid(pass, mesh, Some(hair), instances, bloom, None);
                 }
             }
         }
@@ -987,6 +1036,7 @@ fn scene_pass<'a>(
 }
 
 enum Faded<'a> {
+    HairEdges(&'a GpuMesh, &'a [usize]),
     Object(&'a SceneInstances<'a>, &'a InstanceBatch<'a>),
     Plant(&'a PlantInstances<'a>, &'a PlantDraw<'a>),
     Character(&'a StaticBatch<'a>, f32),
@@ -1005,6 +1055,28 @@ enum BatchPass<'a> {
         probe: Option<&'a GpuCube>,
         preserve_alpha: bool,
     },
+}
+
+fn draw_sim(
+    preview: &PreviewRenderer,
+    pass: &mut RenderPass<'_>,
+    mesh: &GpuMesh,
+    sim: &SimParts,
+    pipelines: &SimPipelines,
+    bloom: bool,
+) {
+    for (pipeline, parts) in [
+        (&pipelines.body, &sim.body),
+        (&pipelines.two_sided, &sim.two_sided),
+        (&pipelines.hair, &sim.hair),
+    ] {
+        if parts.is_empty() {
+            continue;
+        }
+        pass.set_pipeline(pipeline);
+        let instances = InstanceDraw::Batched(0..1);
+        preview.draw_solid(pass, mesh, Some(parts), instances, bloom, None);
+    }
 }
 
 fn draw_batches(
@@ -1068,6 +1140,13 @@ fn draw_batches_with_casters(
                 continue;
             }
             pass.set_vertex_buffer(1, preview.surface_instance(batch.mesh).slice(..));
+            if let BatchPass::Material(pipelines, bloom, _) = batch_pass {
+                if let Some((sims, sim)) = pipelines.sims.as_ref().zip(batch.mesh.sim.as_ref()) {
+                    draw_sim(preview, pass, batch.mesh, sim, sims, bloom.is_some());
+                    pass.set_pipeline(&pipelines.regular);
+                    continue;
+                }
+            }
             let mut regular = None;
             let restore = if let BatchPass::Material(pipelines, terrain_bloom, _) = batch_pass {
                 regular = Some(&pipelines.regular);

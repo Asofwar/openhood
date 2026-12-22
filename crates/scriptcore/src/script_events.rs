@@ -168,3 +168,12 @@ pub(crate) fn depreciated_value(guid: u64) -> Option<i32> {
     let mut value = 0;
     (query(48, guid, &mut value) == 1).then_some(value)
 }
+
+/// `World.ShouldDoorBeVisibleInLiveMode`. A door hides without a handler.
+#[cfg(native_stubs)]
+pub(crate) fn door_stays_in_sight(guid: u64) -> bool {
+    let mut visible = 0;
+    HANDLERS
+        .get()
+        .is_some_and(|(_, query)| query(69, guid, &mut visible) == 1 && visible != 0)
+}

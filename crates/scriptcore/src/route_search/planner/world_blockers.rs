@@ -105,15 +105,9 @@ impl Blocker {
         far_x >= left && x < right && far_z >= top && z < bottom
     }
 
+    /// The segment meets one of the contours. The caller has checked that it
+    /// reaches the bounds.
     fn intersects(&self, from: Point, to: Point) -> bool {
-        if !self.overlaps([
-            from[0].min(to[0]),
-            from[1].min(to[1]),
-            from[0].max(to[0]),
-            from[1].max(to[1]),
-        ]) {
-            return false;
-        }
         let inside = |p| {
             self.contours
                 .iter()
@@ -490,9 +484,23 @@ impl WorldBlockers {
             return Err(crate::route_search::unreadable::refuse(owner));
         }
         let required = path_type_mask(path_type);
+        let bounds = [
+            from[0].min(to[0]),
+            from[1].min(to[1]),
+            from[0].max(to[0]),
+            from[1].max(to[1]),
+        ];
+        // Whether an end lies above the sea, asked at most once.
+        let mut dry = None;
         for index in self.covered([from[0], from[1], to[0], to[1]]) {
             for &id in &self.buckets[index] {
                 let entry = &self.entries[id];
+                // A bucket is large and most of its shapes are far away. The
+                // first water shape still asks for the sea, which can fail.
+                let near = entry.overlaps(bounds);
+                if !near && (dry.is_some() || !water_only(entry.mask)) {
+                    continue;
+                }
                 let owner = entry.owner();
                 if !entry.applies(follower, path_type, required) {
                     continue;
@@ -500,10 +508,16 @@ impl WorldBlockers {
                 if water.is_none() && ignored.contains(&owner) {
                     continue;
                 }
-                if water_only(entry.mask)
-                    && (above_sea(from)? || (water.is_some() && above_sea(to)?))
-                {
-                    continue;
+                if water_only(entry.mask) {
+                    let dry = match dry {
+                        Some(dry) => dry,
+                        None => {
+                            *dry.insert(above_sea(from)? || (water.is_some() && above_sea(to)?))
+                        }
+                    };
+                    if dry {
+                        continue;
+                    }
                 }
                 if let Some(on_water) = water {
                     if (on_water && entry.owner_kind == ShapeOwner::Sim) || ignored.contains(&owner)
@@ -511,7 +525,7 @@ impl WorldBlockers {
                         continue;
                     }
                 }
-                if entry.intersects(from, to) {
+                if near && entry.intersects(from, to) {
                     return Ok(true);
                 }
             }

@@ -321,6 +321,8 @@ mod world_load;
 #[cfg(any(native_stubs, test))]
 mod world_name;
 #[cfg(native_stubs)]
+mod world_source;
+#[cfg(native_stubs)]
 pub(crate) use native::{
     ansi_argument, bstr_argument, record_native_call, wide_argument, wide_path,
 };

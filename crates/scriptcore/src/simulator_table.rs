@@ -13,128 +13,10 @@
 //! last `PendingAdds` occupy another (`+0x1680`). `Query_GetObjects` visits
 //! them in that order and skips GUIDs queued for removal (`+0xC04`).
 
+pub(crate) use oh_assets::object_table::ObjectTable;
 use oh_scripthost::scheduler::{CreatedWorker, Execution};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, PoisonError};
-
-/// The table starts with one static bucket and grows to two on first use.
-/// After that, each growth selects the first listed prime at least twice
-/// the current bucket count. This always leaves room for the next insertion.
-const BUCKET_COUNTS: [usize; 27] = [
-    1, 2, 5, 11, 23, 47, 97, 199, 409, 823, 1741, 3739, 7517, 15173, 30727, 62233, 126271, 256279,
-    520241, 1056323, 2144977, 4355707, 8844859, 17961079, 36473443, 74066549, 150406843,
-];
-
-/// One EASTL `hash_map` keyed by GUID. Each chain is stored back to front,
-/// so the front of a bucket is the last element of its vector.
-#[derive(Clone, Debug)]
-pub(crate) struct ObjectTable {
-    buckets: Vec<Vec<u64>>,
-    size: usize,
-    /// The policy's `mnNextResize` (`+0x18` of the table), 0 when fresh.
-    next_resize: usize,
-}
-
-impl Default for ObjectTable {
-    fn default() -> Self {
-        Self {
-            buckets: vec![Vec::new(); BUCKET_COUNTS[0]],
-            size: 0,
-            next_resize: 0,
-        }
-    }
-}
-
-impl ObjectTable {
-    #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
-        self.size
-    }
-
-    #[cfg(test)]
-    pub(crate) fn bucket_count(&self) -> usize {
-        self.buckets.len()
-    }
-
-    pub(crate) fn contains(&self, guid: u64) -> bool {
-        self.buckets[bucket(guid, self.buckets.len())].contains(&guid)
-    }
-
-    /// Inserts a new key at the front of its bucket; an existing key keeps its
-    /// node. Returns `None` when the table would outgrow the known primes.
-    pub(crate) fn insert(&mut self, guid: u64) -> Option<bool> {
-        if self.contains(guid) {
-            return Some(false);
-        }
-        if let Some(count) = self.growth()? {
-            let mut grown: Vec<Vec<u64>> = vec![Vec::new(); count];
-            for chain in &self.buckets {
-                for &moved in chain.iter().rev() {
-                    grown[bucket(moved, count)].push(moved);
-                }
-            }
-            self.buckets = grown;
-        }
-        let count = self.buckets.len();
-        self.buckets[bucket(guid, count)].push(guid);
-        self.size += 1;
-        Some(true)
-    }
-
-    /// Checks whether inserting one more element requires a larger bucket array.
-    fn growth(&mut self) -> Option<Option<usize>> {
-        let wanted = self.size + 1;
-        if wanted <= self.next_resize {
-            return Some(None);
-        }
-        let current = match self.buckets.len() {
-            1 => 0,
-            count => count,
-        };
-        if wanted <= current {
-            self.next_resize = current;
-            return Some(None);
-        }
-        let request = wanted.max(current * 2);
-        let count = *BUCKET_COUNTS[1..].iter().find(|&&count| count >= request)?;
-        // Only twice a reached count can be requested, so the first listed
-        // count above it is also the first prime above it.
-        if request != current * 2 && current != 0 {
-            return None;
-        }
-        self.next_resize = count;
-        Some(Some(count))
-    }
-
-    /// Erases a key; the other nodes keep their order.
-    pub(crate) fn erase(&mut self, guid: u64) -> bool {
-        let count = self.buckets.len();
-        let chain = &mut self.buckets[bucket(guid, count)];
-        let Some(position) = chain.iter().position(|&key| key == guid) else {
-            return false;
-        };
-        chain.remove(position);
-        self.size -= 1;
-        true
-    }
-
-    /// Erases every node, keeping the buckets and the resize threshold.
-    pub(crate) fn clear(&mut self) {
-        self.buckets.iter_mut().for_each(Vec::clear);
-        self.size = 0;
-    }
-
-    /// Walks the buckets in ascending order, each from its front.
-    pub(crate) fn iter(&self) -> impl Iterator<Item = u64> + '_ {
-        self.buckets
-            .iter()
-            .flat_map(|chain| chain.iter().rev().copied())
-    }
-}
-
-fn bucket(guid: u64, count: usize) -> usize {
-    (guid as u32 as usize) % count
-}
 
 /// The order a fresh table returns after inserting distinct GUIDs in order.
 #[cfg(test)]
@@ -220,7 +102,7 @@ impl SimulatorTables {
     /// pending bucket order. Queued removals are erased from both tables.
     fn step(&mut self) -> Option<Vec<u64>> {
         let mut moved = std::mem::take(&mut self.initial);
-        if self.pending.size > 0 {
+        if !self.pending.is_empty() {
             for guid in self.pending.iter() {
                 // ITask has a managed proxy but no world object for Queries.
                 if !self.standalone.contains(&guid) {
@@ -278,14 +160,14 @@ impl SimulatorTables {
         let moved = self.step().ok_or(PublicationError::TableFull)?;
         if workers.is_empty() {
             for table in &mut self.execution {
-                if table.size != 0 {
+                if !table.is_empty() {
                     table.clear();
                 }
             }
             return Ok(Vec::new());
         }
         for table in &mut self.execution {
-            if table.size == 0 {
+            if table.is_empty() {
                 continue;
             }
             let stale: Vec<_> = table

@@ -7,7 +7,7 @@ use std::{
     sync::{Mutex, PoisonError},
 };
 
-use anyhow::{anyhow, ensure, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 
 #[allow(unsafe_code)]
 mod write;
@@ -286,6 +286,7 @@ fn read_saved_objects(id: u32) -> Result<()> {
         .context("invalid save handle")?;
     let indexed = index(&name)?;
     let source = crate::save_changes::resolve(&name).context("selected slot was removed")?;
+    crate::save_changes::keep_opened(&source);
     let slot = &indexed;
     let household = slot
         .active_household()
@@ -1050,10 +1051,52 @@ pub(super) fn room_at_lot_position(
 /// The lot frames read so far and the package they come from. An edit of a lot
 /// mounts a new package, and the weak reference keeps the address of the old
 /// one from being used again.
-type LotFrames = (
-    std::sync::Weak<oh_dbpf::Package>,
-    HashMap<u64, SavedLotFootprint>,
-);
+#[derive(Default)]
+struct LotFrames {
+    owner: std::sync::Weak<oh_dbpf::Package>,
+    read: HashMap<u64, SavedLotFootprint>,
+    order: Option<Vec<u64>>,
+}
+
+static FRAMES: Mutex<Option<LotFrames>> = Mutex::new(None);
+
+impl LotFrames {
+    /// What was read of `package`, which replaces that of another one.
+    fn of<'a>(
+        cached: &'a mut Option<Self>,
+        package: &std::sync::Arc<oh_dbpf::Package>,
+    ) -> &'a mut Self {
+        let mounted = cached
+            .take()
+            .filter(|frames| frames.owner.as_ptr() == std::sync::Arc::as_ptr(package));
+        cached.insert(mounted.unwrap_or_else(|| Self {
+            owner: std::sync::Arc::downgrade(package),
+            ..Self::default()
+        }))
+    }
+}
+
+/// Which of two lots the world lists first. `World_GetLotLocationImpl` and
+/// everything else that looks for the lot of a point takes that one when the
+/// frames of both hold the point.
+pub(super) fn first_listed_lot(
+    package: &std::sync::Arc<oh_dbpf::Package>,
+    lots: [u64; 2],
+) -> Result<u64> {
+    let mut frames = FRAMES.lock().unwrap_or_else(PoisonError::into_inner);
+    let frames = LotFrames::of(&mut frames, package);
+    let order = match &frames.order {
+        Some(order) => order,
+        None => frames
+            .order
+            .insert(crate::saved_world_objects::placement_order(package)?),
+    };
+    let place = |lot| order.iter().position(|&id| id == lot);
+    let [Some(first), Some(second)] = lots.map(place) else {
+        bail!("a lot is not in the manager list");
+    };
+    Ok(lots[usize::from(second < first)])
+}
 
 /// Whether the saved lot's own frame holds the world X and Z, the test by
 /// which `World_GetLotLocationImpl` picks the lot. [`lot_location_on_lot`]
@@ -1063,13 +1106,8 @@ pub(super) fn lot_frame_holds(
     lot_id: u64,
     position: [f32; 3],
 ) -> Result<bool> {
-    static FRAMES: Mutex<Option<LotFrames>> = Mutex::new(None);
     let mut frames = FRAMES.lock().unwrap_or_else(PoisonError::into_inner);
-    let mounted = frames
-        .take()
-        .filter(|(owner, _)| owner.as_ptr() == std::sync::Arc::as_ptr(package));
-    let (_, read) = frames
-        .insert(mounted.unwrap_or_else(|| (std::sync::Arc::downgrade(package), HashMap::new())));
+    let read = &mut LotFrames::of(&mut frames, package).read;
     if let Some(frame) = read.get(&lot_id) {
         return Ok(frame.holds(position));
     }
@@ -2858,6 +2896,11 @@ pub(crate) fn stage_native_world(
             routing.heightmap.dimensions(),
             routing.lots.len(),
         );
+    } else if native_payloads.is_none() {
+        let _ = writeln!(
+            io::stdout().lock(),
+            "BOOT_STAGE\tNo world routing: the save has no native payload table"
+        );
     }
     let locations = if lot_footprints.len() == saved_lots.len() {
         saved_placed_locations(
@@ -2877,7 +2920,7 @@ pub(crate) fn stage_native_world(
     };
     let payloads = native_payloads
         .as_deref()
-        .map(|bytes| saved_native_payloads::stage(bytes, &world))
+        .map(|bytes| saved_native_payloads::stage(bytes, &world, &saved.driver_owners()))
         .transpose()?
         .unwrap_or_default();
     let handles = SavedNativeReader::mount(
@@ -4121,6 +4164,22 @@ mod tests {
         if let Some(golden) = std::env::var_os("OPENHOOD_SIGHT_GOLDEN") {
             match std::fs::read_to_string(&golden) {
                 Ok(expected) => assert!(expected == text, "sight answers differ"),
+                Err(_) => std::fs::write(&golden, &text)?,
+            }
+        }
+        Ok(())
+    }
+
+    /// Times lot queries after edits of the saved world. `OPENHOOD_LOT_GOLDEN`
+    /// names a file the answers are written to, or compared with when it exists.
+    #[test]
+    #[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+    fn saved_lot_queries_answer_as_the_reference_after_every_edit() -> Result<()> {
+        let _mount = mount_p01()?;
+        let text = crate::saved_native_reader::query_speed::time_lot_queries();
+        if let Some(golden) = std::env::var_os("OPENHOOD_LOT_GOLDEN") {
+            match std::fs::read_to_string(&golden) {
+                Ok(expected) => assert!(expected == text, "lot answers differ"),
                 Err(_) => std::fs::write(&golden, &text)?,
             }
         }

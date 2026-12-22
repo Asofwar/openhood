@@ -6,7 +6,7 @@ use oh_render::preview::PreparedTexture;
 
 use crate::viewer_data::{decode_image, TextureOptions};
 
-pub(super) struct TextureSequence {
+pub(in crate::lot_data) struct TextureSequence {
     rate_hz: f64,
     frames: Vec<PreparedTexture>,
 }

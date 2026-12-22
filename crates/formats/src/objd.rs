@@ -93,6 +93,8 @@ pub const HIDE_WHEN_WALL_DOWN: u32 = 0x40;
 pub const FENCE_GATE: u32 = 0x1000;
 /// Object flag of doors that the build categories do not name.
 const DOOR_FLAG: u32 = 0x0010_0000;
+/// Build category of windows.
+const WINDOW_CATEGORY: u32 = 4;
 /// Build categories of doors, windows, garage doors and arches.
 const OPENING_CATEGORIES: u32 = 0x4000_010e;
 /// Wall placement bits that name the tile sides which need a wall, and all side bits
@@ -117,6 +119,20 @@ pub struct FloorCutout {
     pub storey: i32,
     pub size: [f32; 2],
     pub offset: [f32; 2],
+}
+
+impl FloorCutout {
+    /// The rectangle in the owner's frame.
+    pub fn corners(&self) -> [[f32; 2]; 4] {
+        let [x, z] = self.offset;
+        let [w, d] = self.size.map(|v| v * 0.5);
+        [
+            [x - w, z - d],
+            [x + w, z - d],
+            [x + w, z + d],
+            [x - w, z + d],
+        ]
+    }
 }
 
 /// Reads the rectangle and mask without interpreting unrelated object presets.
@@ -212,6 +228,11 @@ impl Object {
     /// leaves these in place when it lowers walls.
     pub fn fills_opening(&self) -> bool {
         self.object_flags & DOOR_FLAG != 0 || self.build_categories & OPENING_CATEGORIES != 0
+    }
+
+    /// Whether the product is a window rather than a door.
+    pub fn is_window(&self) -> bool {
+        self.build_categories & WINDOW_CATEGORY != 0
     }
 
     /// Whether a product without wall cutouts stands with its back to a wall. One that

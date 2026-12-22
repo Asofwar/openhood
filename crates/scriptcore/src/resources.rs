@@ -24,7 +24,6 @@ use crate::sim_builder::user_outfits;
 use oh_vfs::{GameInstall, Vfs};
 
 mod cas_catalog;
-mod cas_defaults;
 pub(crate) mod name_map;
 pub(crate) mod part_data;
 mod preset_xml;
@@ -647,7 +646,11 @@ pub(crate) fn counted_bytes(data: &[u8]) -> Result<*mut c_void> {
 pub(crate) fn sim_outfit_load(resource_key: [u8; 16]) -> u32 {
     let key = managed_key(resource_key);
     with_outfit_source(key, |bytes, origin| {
-        let outfit = sim_presets::parse_simo(bytes)?;
+        let mut outfit = sim_presets::parse_simo(bytes)?;
+        // The scripts see the parts that the Sim really wears.
+        if let Ok(vfs) = player_vfs() {
+            oh_assets::game_character::replace_missing_parts(vfs, &mut outfit);
+        }
         let flags = outfit.appearance.age_gender_species();
         Ok(register_outfit_source(
             outfit,

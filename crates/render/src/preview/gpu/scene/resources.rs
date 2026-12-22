@@ -3,7 +3,7 @@ use std::{
     sync::{Mutex, OnceLock, PoisonError},
 };
 
-use super::super::{particle_jet, sea};
+use super::super::{particle_jet, precipitation, sea};
 use super::gamma::GammaBlit;
 use super::plants::PlantPipelines;
 use super::sky::SkyPass;
@@ -36,7 +36,7 @@ pub(super) struct LightParameters {
     pub black_light: [[f32; 4]; 2],
 }
 
-pub(super) struct ShadowView {
+pub struct ShadowView {
     pub layer: TextureView,
     pub matrix: Buffer,
     pub bind: BindGroup,
@@ -49,6 +49,8 @@ pub(super) struct TerrainShadowView {
 
 pub(super) struct MaterialPipelines {
     pub regular: RenderPipeline,
+    /// The main colour pass draws the solid parts of a Sim without back faces.
+    pub sims: Option<SimPipelines>,
     pub billboards: RenderPipeline,
     pub meteor_shadow: Option<RenderPipeline>,
     pub terrain: Option<RenderPipeline>,
@@ -93,20 +95,32 @@ pub(super) const DEPTH_ONLY: BlendState = {
     }
 };
 
+/// Mixes a surface with the scene by its own alpha.
+const COVERED: BlendState = BlendState {
+    color: BlendComponent {
+        src_factor: BlendFactor::SrcAlpha,
+        dst_factor: BlendFactor::OneMinusSrcAlpha,
+        operation: BlendOperation::Add,
+    },
+    alpha: FADED.alpha,
+};
+
 /// How a pipeline treats what is already in the target.
 pub(super) struct Mixing {
-    blend: BlendState,
+    blend: Option<BlendState>,
     stencil: StencilState,
     /// The faces it leaves out.
     cull: Option<Face>,
+    writes_depth: bool,
 }
 
 impl From<BlendState> for Mixing {
     fn from(blend: BlendState) -> Self {
         Self {
-            blend,
+            blend: Some(blend),
             stencil: StencilState::default(),
             cull: None,
+            writes_depth: true,
         }
     }
 }
@@ -127,6 +141,19 @@ fn once_per_pixel() -> StencilState {
         read_mask: 0xff,
         write_mask: 0xff,
     }
+}
+
+/// The skin and clothes of a Sim, and the hair, which has soft edges.
+pub(super) struct SimPipelines {
+    pub body: RenderPipeline,
+    pub two_sided: RenderPipeline,
+    pub hair: RenderPipeline,
+}
+
+/// The two draws of a fading Sim. The first leaves only its nearest surface.
+pub(super) struct FadedSim {
+    pub depth: SimPipelines,
+    pub color: SimPipelines,
 }
 
 /// The draws of a fading model. The first leaves only its nearest surface
@@ -165,6 +192,8 @@ pub(super) struct Resources {
     pub faded_billboards: RenderPipeline,
     pub faded_model: FadedModel,
     pub plants: PlantPipelines,
+    pub faded_sim: FadedSim,
+    pub hair_edges: RenderPipeline,
     pub terrain_bloom: TerrainBloomPipelines,
     pub probe_color: MaterialPipelines,
     pub depth: MaterialPipelines,
@@ -173,6 +202,10 @@ pub(super) struct Resources {
     pub lighting_buffer: Buffer,
     pub lighting: BindGroup,
     pub gamma_blit: Mutex<Option<GammaBlit>>,
+    /// Held only while it rains.
+    pub precipitation: Mutex<Option<precipitation::Precipitation>>,
+    /// Built with the renderer: at the first drop they would hold up a frame.
+    pub rain_pipelines: precipitation::Pipelines,
     view_layout: BindGroupLayout,
     lighting_bindings: LightingBindings,
     terrain_shadows: [OnceLock<TerrainShadowView>; 2],
@@ -218,6 +251,8 @@ impl Resources {
                     include_str!("../sea.wgsl"),
                     "\n",
                     include_str!("../particle_jet.wgsl"),
+                    "\n",
+                    include_str!("../precipitation.wgsl"),
                     "\n",
                     include_str!("particle_models.wgsl"),
                     "\n",
@@ -269,7 +304,37 @@ impl Resources {
             &vertex_layouts(false),
             None,
         );
+        let sim_pipeline = |entry, cull, blend, stencil, writes_depth| {
+            let mixing = Mixing {
+                blend,
+                stencil,
+                cull,
+                writes_depth,
+            };
+            scene_pipeline(
+                device,
+                &color_layout,
+                &shader,
+                (entry, vertex_entry(false)),
+                None,
+                &vertex_layouts(false),
+                Some(mixing),
+            )
+        };
+        let back = Some(Face::Back);
+        let sims = |blend: Option<BlendState>, stencil: StencilState| SimPipelines {
+            body: sim_pipeline("shaded_scene", back, blend, stencil.clone(), true),
+            two_sided: sim_pipeline("shaded_scene", None, blend, stencil.clone(), true),
+            hair: sim_pipeline("shaded_hair", back, blend, stencil, true),
+        };
+        let no_stencil = StencilState::default;
+        let faded_sim = FadedSim {
+            depth: sims(Some(DEPTH_ONLY), no_stencil()),
+            color: sims(Some(FADED), once_per_pixel()),
+        };
+        let hair_edges = sim_pipeline("shaded_hair_edge", back, Some(COVERED), no_stencil(), false);
         let color = MaterialPipelines {
+            sims: Some(sims(None, no_stencil())),
             baked_lot: Some(baked_lot.clone()),
             baked_terrain_fog: Some(scene_pipeline(
                 device,
@@ -330,9 +395,10 @@ impl Resources {
         };
         let faded_side = |hidden| {
             faded_model(Mixing {
-                blend: FADED,
+                blend: Some(FADED),
                 stencil: once_per_pixel(),
                 cull: Some(hidden),
+                writes_depth: true,
             })
         };
         let faded_model = FadedModel {
@@ -400,6 +466,12 @@ impl Resources {
             None,
         );
         let meteor = meteor_pipeline(device, &view_layout, &shader);
+        let rain_pipelines = precipitation::Pipelines::new(
+            device,
+            &shader,
+            preview,
+            [&lighting_bindings.layout, &view_layout],
+        );
         depth.meteor_shadow = Some(meteor.clone());
         terrain_depth.meteor_shadow = Some(meteor);
         Self {
@@ -426,6 +498,8 @@ impl Resources {
                 &color_layout,
                 (&depth_layout, CASCADE_BIAS),
             ),
+            faded_sim,
+            hair_edges,
             terrain_bloom,
             probe_color,
             depth,
@@ -434,12 +508,26 @@ impl Resources {
             lighting_buffer,
             lighting,
             gamma_blit: Mutex::new(None),
+            precipitation: Mutex::new(None),
+            rain_pipelines,
             view_layout,
             lighting_bindings,
             terrain_shadows: std::array::from_fn(|_| OnceLock::new()),
             diffuse_lighting: Mutex::new(None),
             sky: OnceLock::new(),
         }
+    }
+
+    pub fn precipitation(
+        &self,
+        device: &Device,
+        rain: &precipitation::PrecipitationDraw<'_>,
+    ) -> precipitation::Precipitation {
+        let size = precipitation::cover_texels();
+        let texture = shadow_texture(device, "Rain cover depth map", size, 1);
+        let layer = texture.create_view(&TextureViewDescriptor::default());
+        let cover = shadow_view(device, &self.view_layout, layer);
+        precipitation::Precipitation::new(device, cover, rain)
     }
 
     pub fn sky(&self, device: &Device) -> &SkyPass {
@@ -721,6 +809,7 @@ fn scene_pipelines(
     terrain: Option<(&PipelineLayout, &str)>,
 ) -> MaterialPipelines {
     MaterialPipelines {
+        sims: None,
         meteor_shadow: None,
         regular: scene_pipeline(
             device,
@@ -768,7 +857,7 @@ pub(super) fn scene_pipeline(
 ) -> RenderPipeline {
     let color = [Some(ColorTargetState {
         format: COLOR,
-        blend: mixing.as_ref().map(|mixing| mixing.blend),
+        blend: mixing.as_ref().and_then(|mixing| mixing.blend),
         write_mask: ColorWrites::ALL,
     })];
     let (format, targets, bias) = if let Some(bias) = shadow_bias {
@@ -791,7 +880,7 @@ pub(super) fn scene_pipeline(
         },
         depth_stencil: Some(DepthStencilState {
             format,
-            depth_write_enabled: Some(true),
+            depth_write_enabled: Some(mixing.as_ref().is_none_or(|mixing| mixing.writes_depth)),
             depth_compare: Some(CompareFunction::LessEqual),
             stencil: mixing.map(|mixing| mixing.stencil).unwrap_or_default(),
             bias,

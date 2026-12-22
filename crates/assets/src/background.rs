@@ -1,4 +1,5 @@
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
 
 /// Whether a loading thread works at normal priority for the lot on screen.
 static WATCHED: AtomicBool = AtomicBool::new(false);
@@ -31,6 +32,20 @@ pub fn share<R>(watched: bool, work: impl FnOnce() -> R) -> R {
         set_low(true);
     }
     work()
+}
+
+/// Gives a thread inside such a piece the normal priority.
+pub fn raise<T>(thread: &JoinHandle<T>) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::Threading::{SetThreadPriority, THREAD_PRIORITY_NORMAL};
+        // SAFETY: the handle stays open as long as its owner. A refusal leaves
+        // the old priority.
+        unsafe { SetThreadPriority(thread.as_raw_handle(), THREAD_PRIORITY_NORMAL) };
+    }
+    #[cfg(not(windows))]
+    let _ = thread;
 }
 
 fn set_low(low: bool) {
@@ -127,6 +142,31 @@ mod tests {
         });
         share(true, || assert_eq!(neighbour(), LOW));
         assert_eq!(neighbour(), NORMAL);
+    }
+
+    #[test]
+    fn a_neighbour_that_comes_on_screen_gets_the_normal_priority() {
+        use crate::background::{raise, share};
+        let _alone = ALONE.lock().unwrap();
+        let both = Arc::new(Barrier::new(2));
+        let inside = both.clone();
+        share(true, || {
+            let thread = std::thread::spawn(move || {
+                share(false, || {
+                    let before = priority();
+                    inside.wait();
+                    inside.wait();
+                    [before, priority()]
+                })
+            });
+            both.wait();
+            raise(&thread);
+            both.wait();
+            assert_eq!(
+                thread.join().unwrap(),
+                [THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL]
+            );
+        });
     }
 
     #[test]

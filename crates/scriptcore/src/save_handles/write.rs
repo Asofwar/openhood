@@ -24,6 +24,41 @@ use std::{
 };
 
 static SAVING: Mutex<()> = Mutex::new(());
+/// How many named saves the game asked for, and the result of the last one.
+static OUTCOME: Mutex<(u32, u32)> = Mutex::new((0, 0));
+
+/// The number of finished named saves in the upper half, the result code of
+/// the last one in the lower half.
+#[no_mangle]
+pub extern "system" fn oh_save_outcome_v1() -> u64 {
+    let (count, code) = *OUTCOME.lock().unwrap_or_else(PoisonError::into_inner);
+    u64::from(count) << 32 | u64::from(code)
+}
+
+/// Copies the directory of the active slot as UTF-16 and returns its length.
+/// Zero means that there is none or that it does not fit.
+///
+/// # Safety
+/// `buffer` must be writable for `capacity` units.
+#[no_mangle]
+pub unsafe extern "system" fn oh_save_slot_path_v1(buffer: *mut u16, capacity: u32) -> u32 {
+    use std::os::windows::ffi::OsStrExt;
+    let name = SAVES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .current
+        .clone();
+    let Some(path) = name.and_then(|name| save_changes::resolve(&name)) else {
+        return 0;
+    };
+    let units = path.as_os_str().encode_wide().collect::<Vec<_>>();
+    if buffer.is_null() || units.len() > capacity as usize {
+        return 0;
+    }
+    // SAFETY: the caller owns `capacity` units and the length was checked.
+    unsafe { buffer.copy_from_nonoverlapping(units.as_ptr(), units.len()) };
+    units.len() as u32
+}
 
 struct Active {
     reader: u32,
@@ -187,6 +222,12 @@ impl Active {
             (packed - collected).as_millis(),
             (start.elapsed() - packed).as_millis(),
         );
+        match read_back(&path, &self.file, &bytes) {
+            Ok(()) => save_changes::discard_old_versions(&path),
+            Err(error) => {
+                eprintln!("Old saves stay, the new one does not read back: {error:#}");
+            }
+        }
         world.source = path;
         if !travel {
             saves.current = Some(target);
@@ -220,6 +261,15 @@ impl Active {
         self.check_package()?;
         save_changes::publish_world(&name, &bytes)
     }
+}
+
+/// Whether a published save can be opened again and has the packed world.
+fn read_back(slot: &Path, file: &str, world: &[u8]) -> Result<()> {
+    ensure!(
+        std::fs::read(slot.join(file))? == world,
+        "the saved world differs"
+    );
+    IndexedSaveSlot::open(slot).map(drop)
 }
 
 /// Preserve original DBPF order and compressed bodies. Insert replacements
@@ -257,6 +307,15 @@ fn reserve() -> Option<std::sync::MutexGuard<'static, ()>> {
 }
 
 pub(crate) fn save_game(handle: u32, travel: bool, traveling: bool) -> u32 {
+    let code = write_game(handle, travel, traveling);
+    if !travel {
+        let mut outcome = OUTCOME.lock().unwrap_or_else(PoisonError::into_inner);
+        *outcome = (outcome.0.wrapping_add(1), code);
+    }
+    code
+}
+
+fn write_game(handle: u32, travel: bool, traveling: bool) -> u32 {
     let name = if travel {
         Arc::new(OsString::from(save_changes::CURRENT))
     } else {
@@ -315,6 +374,27 @@ pub(crate) unsafe fn save_world(callback: *mut c_void) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_save_that_differs_or_does_not_open_is_not_read_back() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let slot = tmp.path().join("Live.sims3");
+        std::fs::create_dir(&slot)?;
+        let mut world = PackageWriter::new();
+        world.add(WORLD_FILE_KEY, b"header", false)?;
+        let world = world.finish()?;
+        let file = "World_0x00000001.nhd";
+        assert!(read_back(&slot, file, &world).is_err(), "no world");
+        std::fs::write(slot.join(file), &world)?;
+        read_back(&slot, file, &world)?;
+        assert!(read_back(&slot, file, &world[1..]).is_err());
+        std::fs::write(slot.join("TravelDB.package"), b"half")?;
+        assert!(
+            read_back(&slot, file, &world).is_err(),
+            "a broken companion"
+        );
+        Ok(())
+    }
+
     /// Prints what the stages cost that need no scripts. Writes to a
     /// temporary directory only. The machine decides the numbers.
     #[test]
@@ -354,6 +434,13 @@ mod tests {
         save_changes::publish_copy(&source, file.path(), &bytes)?;
         eprintln!("published in {:.1?}", start.elapsed());
         Ok(())
+    }
+
+    #[test]
+    fn a_failed_named_save_is_counted_with_its_code() {
+        let before = oh_save_outcome_v1() >> 32;
+        assert_eq!(save_game(u32::MAX, false, false), 1);
+        assert_eq!(oh_save_outcome_v1(), (before + 1) << 32 | 1);
     }
 
     #[test]

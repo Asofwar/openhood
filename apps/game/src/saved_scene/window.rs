@@ -39,12 +39,14 @@ use super::{
 
 mod death;
 mod follow;
+mod save;
 mod speed;
 mod step;
 mod weather;
 
 pub(crate) use death::{interventions, requested as requested_death, LiveDeath};
 pub(crate) use follow::{requested as requested_follow, LiveFollow};
+pub(crate) use save::requested as requested_save;
 pub(crate) use speed::requested as requested_speed;
 pub(crate) use weather::{requested as requested_weather, LiveWeather};
 
@@ -56,6 +58,7 @@ pub(super) struct Surface {
     set_display: super::SetDisplayModeV1,
     viewport: Arc<Mutex<Viewport>>,
     redraw_queued: Arc<AtomicBool>,
+    pub(super) doors: super::doors::Doors,
 }
 
 impl Surface {
@@ -65,6 +68,7 @@ impl Surface {
             set_display,
             viewport: Arc::default(),
             redraw_queued: Arc::default(),
+            doors: Default::default(),
         }
     }
 
@@ -3185,6 +3189,7 @@ pub(super) mod tests {
         ));
         renderer.last_view = Some(LastView {
             lot: 7,
+            door_rule: 0,
             camera: None,
             focus: None,
             // The wall mode cached from the live frame, not read from the DLL.

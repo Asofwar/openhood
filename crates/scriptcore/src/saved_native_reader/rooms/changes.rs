@@ -9,7 +9,7 @@ use oh_world::lot_build::{Opening, Snapshot};
 use std::collections::BTreeMap;
 
 use super::{portals, query, record_unimplemented, READERS};
-use crate::saved_native_reader::{manager_of_object, Reader};
+use crate::saved_native_reader::{manager_of_object, record_unimplemented_in, Reader};
 
 #[derive(Default)]
 struct Changes {
@@ -48,7 +48,6 @@ impl Changes {
         (previous != self.revision).then(|| Snapshot {
             revision: self.revision,
             cleared: self.cleared,
-            force_door_check: self.force,
             openings: self.rows.values().flatten().copied().collect(),
         })
     }
@@ -58,6 +57,18 @@ impl Changes {
 pub(crate) struct State(BTreeMap<u64, Changes>);
 
 impl State {
+    /// Whether scripts asked for a check of every door of the lot.
+    #[cfg_attr(not(native_stubs), allow(dead_code))]
+    pub(super) fn doors_forced(&self, id: u64) -> bool {
+        self.0.get(&id).is_some_and(|lot| lot.force)
+    }
+
+    /// The doors are asked about by [`super::door_sight::rule`], so the building has not
+    /// changed.
+    pub(super) fn force_doors(&mut self, id: u64, enabled: bool) {
+        self.0.entry(id).or_default().force = enabled;
+    }
+
     pub(super) fn bulldozed(&mut self, id: u64) {
         let lot = self.0.entry(id).or_default();
         lot.rows.clear();
@@ -77,11 +88,7 @@ pub(crate) fn force_doors(id: u64, enabled: bool) {
         "World_LotSetForceDoorVisibilityCheckImpl",
         id,
         |reader, _| {
-            let lot = reader.build_changes.0.entry(id).or_default();
-            if lot.force != enabled {
-                lot.force = enabled;
-                lot.changed();
-            }
+            reader.build_changes.force_doors(id, enabled);
             Ok(())
         },
     );
@@ -129,6 +136,12 @@ pub(in crate::saved_native_reader) struct Placement {
     flags: u32,
 }
 
+/// A point of an object's own frame on the lot.
+pub(in crate::saved_native_reader) fn placed(xz: [f32; 2], yaw: f32, [x, z]: [f32; 2]) -> [f32; 2] {
+    let (s, c) = yaw.sin_cos();
+    [xz[0] + c * x + s * z, xz[1] + c * z - s * x]
+}
+
 impl Placement {
     #[cfg(test)]
     pub(in crate::saved_native_reader) fn at(xz: [f32; 2], yaw: f32) -> Self {
@@ -140,6 +153,14 @@ impl Placement {
             yaw,
             flags: 0,
         }
+    }
+
+    /// The rectangle that this object cuts out of a floor, unless it is off.
+    pub(in crate::saved_native_reader) fn cut(
+        self,
+        cut: objd::FloorCutout,
+    ) -> Option<[[f32; 2]; 4]> {
+        (self.flags & (1 << 11) == 0).then(|| cut.corners().map(|v| placed(self.xz, self.yaw, v)))
     }
 
     pub(in crate::saved_native_reader) fn read(reader: &Reader, owner: u64) -> Option<Self> {
@@ -175,7 +196,13 @@ impl Placement {
         ((self.yaw / std::f32::consts::FRAC_PI_4).round_ties_even() as i32).rem_euclid(8)
     }
 
-    fn wall(self, cuts: &[objd::DirectedWallCutout]) -> Vec<Opening> {
+    fn wall(self, product: &objd::Object) -> Vec<Opening> {
+        let cuts = &product.wall_cutouts;
+        let kind = if product.is_window() {
+            Opening::WINDOW
+        } else {
+            Opening::WALL
+        };
         let octant = self.octant();
         let mut rows = Vec::new();
         for (index, cut) in cuts.iter().enumerate() {
@@ -201,7 +228,7 @@ impl Placement {
                     Opening {
                         owner: self.owner,
                         level: self.level,
-                        kind: Opening::WALL,
+                        kind,
                         a,
                         b,
                         ..Opening::default()
@@ -214,9 +241,7 @@ impl Placement {
     }
 
     fn floor(self, cut: objd::FloorCutout) -> Option<Opening> {
-        let (s, c) = self.yaw.sin_cos();
-        let [x, z] = cut.offset;
-        let a = [self.xz[0] + c * x + s * z, self.xz[1] + c * z - s * x];
+        let a = placed(self.xz, self.yaw, cut.offset);
         Some(
             Opening {
                 owner: self.owner,
@@ -258,7 +283,7 @@ fn update(reader: &mut Reader, guid: u64, explicit: Option<Cutout>, on: bool) ->
         return Ok(());
     };
     let rows = match kind {
-        Cutout::Wall if on => pose.wall(&product.wall_cutouts),
+        Cutout::Wall if on => pose.wall(&product),
         Cutout::Floor if on && pose.flags & (1 << 11) == 0 => objd::floor_cutout(&bytes)?
             .and_then(|c| pose.floor(c))
             .into_iter()
@@ -314,6 +339,44 @@ pub(crate) fn spatial(guid: u64, entry: &'static str) {
         entry == "Objects_DoPostReachingValidSpatialConfiguration",
         entry,
     );
+}
+
+/// Cuts the wall or floor where an object that a tool placed, moved or
+/// restored now stands. What the hand holds cuts nothing.
+pub(crate) fn follow(reader: &mut Reader, guid: u64) {
+    let stands = !reader.hand.holds(guid);
+    refresh(reader, guid, stands);
+}
+
+/// Closes the cut of an object that is about to leave its lot.
+pub(crate) fn close(reader: &mut Reader, guid: u64) {
+    refresh(reader, guid, false);
+}
+
+fn refresh(reader: &mut Reader, guid: u64, open: bool) {
+    if update(reader, guid, None, open).is_err() {
+        record_unimplemented_in(reader, "wall or floor cut of an object that a tool moved");
+    }
+    remember(reader, guid, open);
+}
+
+/// Location says whether the cut is open, and the save keeps it: the
+/// original opens the cut of a loaded object only then. The calls of
+/// scripts leave it alone.
+fn remember(reader: &mut Reader, guid: u64, open: bool) {
+    const OPEN: u32 = 2;
+    let on_lot = manager_of_object(reader, guid).is_some_and(|lot| reader.lot_ids.contains(&lot));
+    let object = reader.world.handle_for_guid(guid);
+    let object = object.and_then(|handle| reader.world.get(handle));
+    let Some((group, mut at)) = object
+        .filter(|_| on_lot)
+        .and_then(|object| Some((object.group, object.location?)))
+    else {
+        return;
+    };
+    at.flags = (at.flags & !OPEN) | if open { OPEN } else { 0 };
+    // Only a place that is not finite is refused, and no move leaves one.
+    let _ = reader.world.set_placement(guid, group, at);
 }
 
 #[cfg(test)]

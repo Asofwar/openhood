@@ -68,6 +68,11 @@ impl Grown {
         }))
     }
 
+    /// Whether both grew from one definition with the same textures.
+    pub(crate) fn is_like(&self, other: &Self) -> bool {
+        self.recipe == other.recipe && self.textures == other.textures
+    }
+
     /// Memory of the triangles.
     pub(crate) fn bytes(&self) -> usize {
         size_of_val(self.vertices.as_slice()) + size_of_val(self.indices.as_slice())

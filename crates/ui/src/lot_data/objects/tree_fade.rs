@@ -194,6 +194,19 @@ mod tests {
     };
 
     #[test]
+    fn a_picture_takes_the_opacity_of_its_view_in_one_step() {
+        for by_distance in [0., 0.5, 0.9, 1.] {
+            let step = INSTALLED.step(1., by_distance, Duration::MAX);
+            let target = if by_distance < INSTALLED.threshold {
+                0.
+            } else {
+                by_distance
+            };
+            assert_eq!((step.opacity, step.moving), (target, false));
+        }
+    }
+
+    #[test]
     fn reads_only_the_tree_section_and_ignores_comments() {
         let source = "[ObjectFading]\nLargeTreeFadeRate=9\n[TreeFading]\n; SmallTreeFadeRate=8\n\
             LargeTreeFadeDistance = .6 ; note\r\nsmalltreefadedistance=0.5\n\

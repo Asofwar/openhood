@@ -78,6 +78,7 @@ pub(super) enum PlantState {
 pub(super) struct PlantInstance {
     pub kind: Tgi,
     pub placement_index: usize,
+    pub distance: f32,
     pub transform: Instance,
     pub portions: Vec<Portion>,
     /// Below one near the camera. At zero the plant only casts a shadow.
@@ -155,11 +156,85 @@ impl PlantFrame {
     }
 }
 
+/// A kind of plant that is ready to draw.
+struct Kind<M> {
+    mesh: M,
+    bytes: u64,
+    textures: [Option<Tgi>; 2],
+    /// Distance of its nearest plant when it was last shown.
+    distance: f32,
+}
+
+/// The kinds on the GPU with their textures. The handles are parameters, so the
+/// budget can be tested without a GPU.
+struct Held<M, I> {
+    kinds: BTreeMap<Tgi, Kind<M>>,
+    images: BTreeMap<Tgi, (I, u64)>,
+}
+
+impl<M, I> Default for Held<M, I> {
+    fn default() -> Self {
+        Self {
+            kinds: BTreeMap::new(),
+            images: BTreeMap::new(),
+        }
+    }
+}
+
+impl<M, I> Held<M, I> {
+    fn bytes(&self) -> u64 {
+        self.kinds.values().map(|kind| kind.bytes).sum::<u64>()
+            + self.images.values().map(|(_, bytes)| bytes).sum::<u64>()
+    }
+
+    /// Textures to upload for a new kind, or `None` when it does not fit.
+    fn admit(
+        &self,
+        triangles: u64,
+        images: impl IntoIterator<Item = (Tgi, u64)>,
+        limit: u64,
+    ) -> Option<Vec<Tgi>> {
+        let new: BTreeMap<_, _> = images
+            .into_iter()
+            .filter(|(key, _)| !self.images.contains_key(key))
+            .collect();
+        let bytes = self.bytes() + triangles + new.values().sum::<u64>();
+        (bytes <= limit).then(|| new.into_keys().collect())
+    }
+
+    /// Drops kinds until the rest fits: first those out of view, then the
+    /// farthest. `shown` holds the distances of the kinds in view.
+    fn drop_to(&mut self, limit: u64, shown: &BTreeMap<Tgi, f32>) {
+        for (kind, held) in &mut self.kinds {
+            if let Some(&distance) = shown.get(kind) {
+                held.distance = distance;
+            }
+        }
+        let mut order: Vec<_> = self
+            .kinds
+            .iter()
+            .map(|(&kind, held)| (shown.contains_key(&kind), held.distance, kind))
+            .collect();
+        order.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.total_cmp(&a.1)));
+        for (_, _, kind) in order {
+            if self.bytes() <= limit {
+                return;
+            }
+            self.kinds.remove(&kind);
+            let kinds = &self.kinds;
+            self.images.retain(|key, _| {
+                kinds
+                    .values()
+                    .any(|kind| kind.textures.contains(&Some(*key)))
+            });
+        }
+    }
+}
+
 /// Triangles, textures and transforms of the plants on the GPU.
 #[derive(Default)]
 pub(super) struct PlantCache {
-    kinds: BTreeMap<Tgi, (PlantMesh, [Option<Tgi>; 2])>,
-    images: BTreeMap<Tgi, (GpuImage, u64)>,
+    held: Held<PlantMesh, GpuImage>,
     refused: BTreeSet<Tgi>,
     buffer: Option<(InstanceBuffer, usize)>,
     transforms: Vec<Instance>,
@@ -168,7 +243,7 @@ pub(super) struct PlantCache {
 
 impl PlantCache {
     pub(super) fn state(&self, kind: Tgi) -> PlantState {
-        if self.kinds.contains_key(&kind) {
+        if self.held.kinds.contains_key(&kind) {
             PlantState::Ready
         } else if self.refused.contains(&kind) {
             PlantState::Refused
@@ -178,37 +253,36 @@ impl PlantCache {
     }
 
     pub(super) fn bytes(&self) -> u64 {
-        self.kinds
-            .values()
-            .map(|(mesh, _)| mesh.bytes())
-            .sum::<u64>()
-            + self.images.values().map(|(_, bytes)| bytes).sum::<u64>()
-            + self.buffer.as_ref().map_or(0, |(buffer, _)| buffer.bytes())
+        self.held.bytes() + self.buffer_bytes()
     }
 
-    fn keep(&mut self, keep: impl Fn(&Tgi) -> bool) {
-        self.kinds.retain(|kind, _| keep(kind));
-        let used: BTreeSet<_> = self
-            .kinds
-            .values()
-            .flat_map(|(_, textures)| textures.iter().flatten().copied())
-            .collect();
-        self.images.retain(|key, _| used.contains(key));
+    fn buffer_bytes(&self) -> u64 {
+        self.buffer.as_ref().map_or(0, |(buffer, _)| buffer.bytes())
     }
 
-    /// Makes room for the pictures and all other objects, which come first: drops
-    /// the kinds out of view and then, if it must be, every plant.
+    /// Makes room for the pictures and all other objects, which come first.
     pub(super) fn shrink_to(&mut self, limit: u64, frame: &PlantFrame) {
-        if self.bytes() > limit {
-            let shown: BTreeSet<_> = frame.instances.iter().map(|plant| plant.kind).collect();
-            self.keep(|kind| shown.contains(kind));
+        let mut shown = BTreeMap::new();
+        for plant in &frame.instances {
+            let distance = shown.entry(plant.kind).or_insert(plant.distance);
+            *distance = plant.distance.min(*distance);
         }
+        let rest = limit.saturating_sub(self.buffer_bytes());
+        self.held.drop_to(rest, &shown);
         if self.bytes() > limit {
-            *self = Self {
-                refused: std::mem::take(&mut self.refused),
-                ..Self::default()
-            };
+            self.buffer = None;
         }
+    }
+
+    /// Placements that the frame meant to draw grown and that have no triangles
+    /// here any more.
+    pub(super) fn dropped(&self, frame: &PlantFrame) -> BTreeSet<usize> {
+        frame
+            .instances
+            .iter()
+            .filter(|plant| !self.held.kinds.contains_key(&plant.kind))
+            .map(|plant| plant.placement_index)
+            .collect()
     }
 
     /// Uploads the nearest wanted kinds and sorts the instances of the frame into
@@ -231,7 +305,7 @@ impl PlantCache {
             let kinds: BTreeSet<_> = shown.chain(frame.wanted.keys().copied()).collect();
             let count = kinds.len();
             self.refused.extend(kinds);
-            self.keep(|_| false);
+            self.held = Held::default();
             self.plan(frame);
             return Ok(count);
         }
@@ -247,31 +321,36 @@ impl PlantCache {
             if uploads == UPLOADS_PER_FRAME {
                 break;
             }
-            let new_images = images
+            let sizes = images
                 .iter()
-                .filter(|(key, _)| !self.images.contains_key(*key));
-            let new_bytes = new_images
-                .clone()
-                .map(|(_, image)| image.bytes() as u64)
-                .sum::<u64>()
-                + wanted.grown.bytes() as u64;
-            if self.bytes().saturating_add(new_bytes) > limit {
+                .map(|(&key, image)| (key, image.bytes() as u64));
+            let triangles = wanted.grown.bytes() as u64;
+            let rest = limit.saturating_sub(self.buffer_bytes());
+            let Some(new) = self.held.admit(triangles, sizes, rest) else {
                 self.refused.insert(kind);
                 omitted += 1;
                 continue;
-            }
-            for (&key, image) in new_images.collect::<Vec<_>>() {
+            };
+            for key in new {
+                let image = &images[&key];
                 let gpu = renderer.upload_image_levels(device, queue, &image.base, &image.levels);
-                self.images.insert(key, (gpu, image.bytes() as u64));
+                self.held.images.insert(key, (gpu, image.bytes() as u64));
             }
             let textures = wanted.grown.textures;
+            let uploaded = |key: Option<Tgi>| Some(self.held.images.get(&key?)?.0.clone());
             let mesh = PlantMesh::new(
                 device,
                 &wanted.grown.vertices,
                 &wanted.grown.indices,
-                textures.map(|key| self.images.get(&key?).map(|(image, _)| image.clone())),
+                textures.map(uploaded),
             )?;
-            self.kinds.insert(kind, (mesh, textures));
+            let held = Kind {
+                bytes: mesh.bytes(),
+                mesh,
+                textures,
+                distance: wanted.distance,
+            };
+            self.held.kinds.insert(kind, held);
             uploads += 1;
         }
         Ok(omitted)
@@ -283,8 +362,8 @@ impl PlantCache {
         self.draws.clear();
         let mut solid: BTreeMap<Tgi, BTreeMap<PartKey, Vec<Instance>>> = BTreeMap::new();
         for plant in &frame.instances {
-            // Dropped since the frame was made. The next frame shows its picture.
-            if !self.kinds.contains_key(&plant.kind) {
+            // Dropped since the frame was made, its picture is drawn instead.
+            if !self.held.kinds.contains_key(&plant.kind) {
                 continue;
             }
             let instances = plant.portions.iter().map(|portion| {
@@ -337,7 +416,7 @@ impl PlantCache {
         self.draws
             .iter()
             .map(|(kind, parts, opacity)| PlantDraw {
-                mesh: &self.kinds[kind].0,
+                mesh: &self.held.kinds[kind].mesh,
                 parts,
                 opacity: *opacity,
             })
@@ -368,5 +447,89 @@ fn push(
         indices: start..end,
         bark,
         instances: first..transforms.len() as u32,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(instance: u64) -> Tgi {
+        Tgi {
+            type_id: 0,
+            group: 0,
+            instance,
+        }
+    }
+
+    /// Three kinds of ten bytes at 5, 50 and 20 metres. The first two share a
+    /// texture of 100 bytes, the last has one of 40.
+    fn held() -> Held<(), ()> {
+        let kind = |distance, texture| Kind {
+            mesh: (),
+            bytes: 10,
+            textures: [None, Some(key(texture))],
+            distance,
+        };
+        Held {
+            kinds: BTreeMap::from([
+                (key(1), kind(5., 11)),
+                (key(2), kind(50., 11)),
+                (key(3), kind(20., 13)),
+            ]),
+            images: BTreeMap::from([(key(11), ((), 100)), (key(13), ((), 40))]),
+        }
+    }
+
+    #[test]
+    fn a_kind_that_does_not_fit_is_refused_and_a_held_texture_costs_nothing() {
+        let held = held();
+        assert_eq!(held.bytes(), 170);
+        let textures = [(key(11), 100), (key(14), 30)];
+        assert_eq!(held.admit(10, textures, 210), Some(vec![key(14)]));
+        assert_eq!(held.admit(10, textures, 209), None);
+    }
+
+    #[test]
+    fn a_tight_budget_drops_the_kinds_out_of_view_and_then_the_farthest() {
+        let left = |limit, shown: &[(u64, f32)]| {
+            let mut held = held();
+            let shown = shown.iter().map(|&(kind, at)| (key(kind), at)).collect();
+            held.drop_to(limit, &shown);
+            let kinds: Vec<_> = held.kinds.keys().map(|key| key.instance).collect();
+            (kinds, held.bytes())
+        };
+        let near = [(1, 5.), (2, 50.), (3, 20.)];
+        assert_eq!(left(170, &near), (vec![1, 2, 3], 170));
+        // The texture stays as long as another kind wears it.
+        assert_eq!(left(169, &near), (vec![1, 3], 160));
+        assert_eq!(left(159, &near), (vec![1], 110));
+        assert_eq!(left(109, &near), (vec![], 0));
+        // The camera has moved since the kinds were uploaded.
+        assert_eq!(left(169, &[(1, 60.), (2, 4.), (3, 20.)]).0, [2, 3]);
+        // The nearest kind is behind the camera.
+        assert_eq!(left(169, &near[1..]).0, [2, 3]);
+        // A reflection shows no plant and drops only what it must.
+        assert_eq!(left(169, &[]).0, [1, 3]);
+    }
+
+    #[test]
+    fn a_plant_without_triangles_is_reported_for_its_picture() {
+        let plant = |kind, placement_index| PlantInstance {
+            kind: key(kind),
+            placement_index,
+            distance: 1.,
+            transform: Instance::new([0.; 3], 1., 0.),
+            portions: Vec::new(),
+            opacity: 1.,
+        };
+        let frame = PlantFrame {
+            instances: vec![plant(1, 7), plant(2, 8)],
+            ..Default::default()
+        };
+        assert_eq!(
+            PlantCache::default().dropped(&frame),
+            BTreeSet::from([7, 8])
+        );
     }
 }

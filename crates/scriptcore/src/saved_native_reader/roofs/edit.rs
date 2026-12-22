@@ -72,7 +72,7 @@ pub(crate) fn style(id: u64, default: bool) -> [u8; 16] {
 /// Reuse construction ordinals, including the all-zero key. Do not repurpose
 /// the previous ordinal: the same table also supplies every existing piece.
 fn select_style(bytes: &[u8], style: Tgi) -> Result<(u16, Option<Vec<u8>>)> {
-    let table = lot::parse_key_table(bytes)?;
+    let table = lot::parse_editable_key_table(bytes)?;
     if let Some((&ordinal, _)) = table.keys.iter().find(|(_, value)| **value == style) {
         return Ok((ordinal, None));
     }

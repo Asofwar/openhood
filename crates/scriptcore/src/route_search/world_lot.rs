@@ -35,7 +35,7 @@ const NO_WATER_BOUNDARY: f32 = -10_000.0;
 /// One saved lot as the level queries see it.
 pub(crate) struct LotView {
     pub(crate) id: u64,
-    pub(super) origin: [f32; 3],
+    pub(crate) origin: [f32; 3],
     pub(super) sin: f32,
     pub(super) cos: f32,
     pub(super) width: u32,
@@ -411,7 +411,7 @@ impl LotView {
         self.floor_at(LotPoint { x, y: 0., z }, level, true)
     }
 
-    pub(super) fn water_at(&self, point: LotPoint) -> Result<Option<f64>, Unsupported> {
+    pub(crate) fn water_at(&self, point: LotPoint) -> Result<Option<f64>, Unsupported> {
         if !self.contains(point) {
             return Ok(None);
         }
@@ -605,6 +605,21 @@ impl LotView {
         Ok(mask.sectors(tile, layer).unwrap_or(0) & 15 != 0)
     }
 
+    /// Whether the floor mask keeps this sector: bare ground counts, a hole
+    /// in the floor does not.
+    #[cfg(native_stubs)]
+    pub(crate) fn uncut(
+        &self,
+        tile: [i32; 2],
+        level: i32,
+        sector: usize,
+    ) -> Result<bool, Unsupported> {
+        let layer = self.layer(level).ok_or(Unsupported)?;
+        let mask = lot::floors::FloorMask::parse(self.mask.as_deref().ok_or(Unsupported)?)
+            .map_err(|_| Unsupported)?;
+        Ok(mask.sectors(tile, layer).ok_or(Unsupported)? & (1 << sector) != 0)
+    }
+
     /// At level zero the outer ring of a floating lot is outside its deck,
     /// even when the pattern grid carries filled padding at the far edges.
     fn floor_tile_layer(&self, tile: [i32; 2], level: i32) -> Option<u32> {
@@ -735,7 +750,7 @@ impl LotView {
         self.deck.fountain([point.x, point.z], level)
     }
 
-    pub(super) fn raised_water(&self, point: LotPoint, level: i32) -> Result<bool, Unsupported> {
+    pub(crate) fn raised_water(&self, point: LotPoint, level: i32) -> Result<bool, Unsupported> {
         if !self.contains(point) {
             return Ok(false);
         }

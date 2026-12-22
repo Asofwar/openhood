@@ -214,7 +214,7 @@ impl Workspace {
             "misaligned elevation grid"
         );
         let key_data = bytes(&package, key(types::LOT_KEYS))?.context("missing lot key table")?;
-        let table = lot::parse_key_table(&key_data)?;
+        let table = lot::parse_editable_key_table(&key_data)?;
         let old_count = table.keys.len();
         let keys = table
             .keys

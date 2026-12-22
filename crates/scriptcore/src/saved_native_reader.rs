@@ -353,6 +353,8 @@ pub(crate) struct Reader {
     #[cfg(native_stubs)]
     terrain_edits: HashMap<u64, lot_terrain::Surface>,
     #[cfg(native_stubs)]
+    terrain_objects: lot_terrain::objects::Known,
+    #[cfg(native_stubs)]
     tool_history: tool_edit::History,
     global_object_group: u64,
     pub(crate) locations: location_events::Locations,
@@ -954,6 +956,8 @@ impl SavedNativeReader {
             #[cfg(native_stubs)]
             terrain_edits: HashMap::new(),
             #[cfg(native_stubs)]
+            terrain_objects: Default::default(),
+            #[cfg(native_stubs)]
             tool_history: tool_edit::History::default(),
             global_object_group,
             locations: locations.into(),
@@ -1022,7 +1026,9 @@ impl SavedNativeReader {
             runtime_graphs: payloads
                 .iter()
                 .filter_map(|payload| match payload {
-                    Some(SavedPayload::Driver(driver)) => Some(driver.definition()),
+                    Some(SavedPayload::Driver(driver)) if !driver.lacks_graph() => {
+                        Some(driver.definition())
+                    }
                     _ => None,
                 })
                 .collect(),
@@ -3306,17 +3312,30 @@ fn manager_for_position(
     requested: u64,
     position: [f32; 3],
 ) -> Option<u64> {
-    if !position.into_iter().all(f32::is_finite) {
-        return None;
-    }
-    if requested != 0 {
+    if requested != 0 && position.into_iter().all(f32::is_finite) {
         return (requested == global || known.contains(&requested)).then_some(requested);
     }
-    if position == DETACHED_POSITION {
-        return (global != 0).then_some(global);
+    manager_at(global, routing, position).ok()
+}
+
+/// As [`manager_for_position`] without a requested manager. The error names
+/// the check that failed.
+#[cfg(native_stubs)]
+fn manager_at(
+    global: u64,
+    routing: Option<&SavedWorldRouting>,
+    position: [f32; 3],
+) -> Result<u64, String> {
+    if !position.into_iter().all(f32::is_finite) {
+        return Err("position".to_owned());
     }
-    let lot = lot_among(&routing?.lots, position).ok()?;
+    let lot = if position == DETACHED_POSITION {
+        None
+    } else {
+        lot_among(&routing.ok_or("no_routing")?.lots, position)?
+    };
     lot.or((global != 0).then_some(global))
+        .ok_or_else(|| "no_global_manager".to_owned())
 }
 
 /// What the routing rectangle of a lot tells about the lot's own frame.
@@ -3351,36 +3370,42 @@ fn frame_side([min_x, min_z, max_x, max_z]: [f32; 4], [x, _, z]: [f32; 3]) -> Fr
 }
 
 /// The lot whose own frame holds X and Z, as TS3W picks it; the height takes
-/// no part. The order of TS3W's lot list is not established, so a point that
-/// two frames hold stays undecided. The error names the check that failed.
+/// no part. Of two lots whose frames hold the point the world's list names one
+/// first. The error names the check that failed.
 #[cfg(native_stubs)]
 fn lot_among(
     lots: &[oh_formats::lot_routing::LotPlacement],
     position: [f32; 3],
 ) -> Result<Option<u64>, String> {
     let [x, _, z] = position;
+    let mounted = || {
+        let package = crate::save_resource_scope::active_package();
+        package.map_err(|_| "save_scope".to_owned())
+    };
     let mut selected = None;
     for lot in lots {
         let id = lot.id();
         let holds = match frame_side(lot.local_bounds(), lot.world_to_local([x, 0.0, z])) {
             FrameSide::Inside => true,
             FrameSide::Outside => false,
-            FrameSide::Open(guess) => {
-                let package = crate::save_resource_scope::active_package();
-                match package.map_err(|_| "save_scope".to_owned())? {
-                    Some(package) => crate::save_handles::lot_frame_holds(&package, id, position)
-                        .map_err(|error| {
-                        format!("lot_frame lot={id:016X} error=\"{error:#}\"")
-                    })?,
-                    None => guess.ok_or_else(|| format!("lot_bounds lot={id:016X}"))?,
-                }
-            }
+            FrameSide::Open(guess) => match mounted()? {
+                Some(package) => crate::save_handles::lot_frame_holds(&package, id, position)
+                    .map_err(|error| format!("lot_frame lot={id:016X} error=\"{error:#}\""))?,
+                None => guess.ok_or_else(|| format!("lot_bounds lot={id:016X}"))?,
+            },
         };
-        if holds {
-            if let Some(first) = selected.replace(id) {
-                return Err(format!("two_lots lots={first:016X},{id:016X}"));
-            }
+        if !holds {
+            continue;
         }
+        selected = Some(match (selected, mounted()?) {
+            (None, _) => id,
+            (Some(first), Some(package)) => {
+                crate::save_handles::first_listed_lot(&package, [first, id]).map_err(|error| {
+                    format!("two_lots lots={first:016X},{id:016X} error=\"{error:#}\"")
+                })?
+            }
+            (Some(first), None) => return Err(format!("two_lots lots={first:016X},{id:016X}")),
+        });
     }
     Ok(selected)
 }
@@ -3783,65 +3808,67 @@ pub(crate) fn door_rooms_to(
     definition: i32,
     write: rooms::arrays::Writer,
 ) -> *mut c_void {
-    let lookup = || -> Result<*mut c_void> {
-        let Some(package) = crate::save_resource_scope::active_package()? else {
-            return Ok(std::ptr::null_mut());
-        };
-        let (catalog, lot, pose) = {
-            let readers = READERS
-                .read()
-                .map_err(|_| anyhow!("saved reader lock is poisoned"))?;
-            let reader = readers.active.as_ref().context("missing saved reader")?;
-            let Some(handle) = reader.world.handle_for_guid(guid) else {
-                return Ok(std::ptr::null_mut());
-            };
-            let object = reader.world.get(handle).context("missing door object")?;
-            let catalog = object.catalog.context("missing door catalog key")?;
-            let transform = object
-                .world_transform()
-                .context("missing root door transform")?;
-            let location = object.location.context("missing door Location")?;
-            let placed = reader
-                .locations
-                .get(&guid)
-                .context("missing saved door room location")?;
-            ensure!(
-                object.group == placed.lot
-                    && location.level == placed.level
-                    && matches!(location.flags, 0x80 | 0x82),
-                "unsupported non-wall door placement"
-            );
-            let [qx, qy, qz, qw] = transform.rotation;
-            ensure!(qx == 0.0 && qz == 0.0, "unsupported tilted door");
-            let heading = object
-                .destination_frame
-                .context("missing door lot frame")?
-                .heading;
-            let yaw = (2.0 * qw * qy).atan2(1.0 - 2.0 * qy * qy) - heading;
-            ensure!(yaw.is_finite(), "invalid door yaw");
-            let octant =
-                ((yaw / f32::from_bits(0x3f49_0fda)).round_ties_even() as i32).rem_euclid(8);
-            (
-                catalog,
-                placed.lot,
-                crate::save_handles::DoorRoomPose {
-                    xz: [location.x, location.z],
-                    level: location.level,
-                    octant,
-                },
-            )
-        };
-        let data = crate::object_factory::saved_or_catalog(catalog)?
-            .context("missing door catalog resource")?;
-        let cutouts = oh_formats::objd::wall_cutouts(&data)?;
-        let rows =
-            crate::save_handles::door_rooms_on_lot(&package, lot, pose, definition, &cutouts)?;
-        write(&rows)
-    };
-    lookup().unwrap_or_else(|_| {
+    let write =
+        || door_sides(guid, definition)?.map_or(Ok(std::ptr::null_mut()), |rows| write(&rows));
+    write().unwrap_or_else(|_| {
         record_unimplemented("World_GetDoorRoomsImpl");
         std::ptr::null_mut()
     })
+}
+
+/// `None` without a mounted save or for an unknown object.
+#[cfg(native_stubs)]
+fn door_sides(guid: u64, definition: i32) -> Result<Option<Vec<u32>>> {
+    let Some(package) = crate::save_resource_scope::active_package()? else {
+        return Ok(None);
+    };
+    let (catalog, lot, pose) = {
+        let readers = READERS
+            .read()
+            .map_err(|_| anyhow!("saved reader lock is poisoned"))?;
+        let reader = readers.active.as_ref().context("missing saved reader")?;
+        let Some(handle) = reader.world.handle_for_guid(guid) else {
+            return Ok(None);
+        };
+        let object = reader.world.get(handle).context("missing door object")?;
+        let catalog = object.catalog.context("missing door catalog key")?;
+        let transform = object
+            .world_transform()
+            .context("missing root door transform")?;
+        let location = object.location.context("missing door Location")?;
+        let placed = reader
+            .locations
+            .get(&guid)
+            .context("missing saved door room location")?;
+        ensure!(
+            object.group == placed.lot
+                && location.level == placed.level
+                && matches!(location.flags, 0x80 | 0x82),
+            "unsupported non-wall door placement"
+        );
+        let [qx, qy, qz, qw] = transform.rotation;
+        ensure!(qx == 0.0 && qz == 0.0, "unsupported tilted door");
+        let heading = object
+            .destination_frame
+            .context("missing door lot frame")?
+            .heading;
+        let yaw = (2.0 * qw * qy).atan2(1.0 - 2.0 * qy * qy) - heading;
+        ensure!(yaw.is_finite(), "invalid door yaw");
+        let octant = ((yaw / f32::from_bits(0x3f49_0fda)).round_ties_even() as i32).rem_euclid(8);
+        (
+            catalog,
+            placed.lot,
+            crate::save_handles::DoorRoomPose {
+                xz: [location.x, location.z],
+                level: location.level,
+                octant,
+            },
+        )
+    };
+    let data = crate::object_factory::saved_or_catalog(catalog)?
+        .context("missing door catalog resource")?;
+    let cutouts = oh_formats::objd::wall_cutouts(&data)?;
+    crate::save_handles::door_rooms_on_lot(&package, lot, pose, definition, &cutouts).map(Some)
 }
 
 #[cfg(native_stubs)]
@@ -5804,8 +5831,9 @@ impl Reader {
         self.query_changes.note(self.query_revision, Some(guid));
     }
 
-    /// Steps the query revision for a change no range or sight record
-    /// depends on.
+    /// Steps the query revision for a change no range or sight record and
+    /// no lot list depends on. A list depends on the manager an object joined,
+    /// its place there and, for a global object, the lot and room it stands in.
     fn touch_none(&mut self) {
         self.query_revision = self.query_revision.wrapping_add(1);
         self.query_changes.note(self.query_revision, None);
@@ -7474,12 +7502,11 @@ fn cache_difference(cached: &QueryCandidates, reference: &QueryCandidates) -> Op
 }
 
 /// Derived query data of the active reader, valid for one pair of world
-/// and reader revisions. The range records and the sight scenes have keys of
-/// their own.
+/// and reader revisions. The range records, the lot lists and the sight
+/// scenes have keys of their own.
 #[cfg(native_stubs)]
 #[derive(Default)]
 struct QueryCache {
-    key: Option<(u64, u64)>,
     range: Option<RangeCache>,
     lots: Option<LotCache>,
     // Point and sky probes have different physics admission rules.
@@ -7488,13 +7515,7 @@ struct QueryCache {
 
 #[cfg(native_stubs)]
 fn with_query_cache<R>(reader: &Reader, f: impl FnOnce(&mut QueryCache) -> R) -> R {
-    let mut cache = reader.query_cache.borrow_mut();
-    let key = reader.query_key();
-    if cache.key != Some(key) {
-        cache.key = Some(key);
-        cache.lots = None;
-    }
-    f(&mut cache)
+    f(&mut reader.query_cache.borrow_mut())
 }
 
 #[cfg(native_stubs)]
@@ -7506,7 +7527,9 @@ impl QueryCache {
     }
 
     fn lots(&mut self, reader: &Reader) -> &LotCache {
-        self.lots.get_or_insert_with(|| LotCache::new(reader))
+        let kept = self.lots.take().and_then(|lots| lots.refreshed(reader));
+        self.lots
+            .insert(kept.unwrap_or_else(|| LotCache::new(reader)))
     }
 }
 
@@ -9823,27 +9846,17 @@ mod query_cache_tests {
                 }),
             );
         }
+        let lists_of = || {
+            let readers = READERS.lock().unwrap();
+            let cache = readers.active.as_ref().unwrap().query_cache.borrow();
+            cache.lots.as_ref().map(LotCache::key)
+        };
         compare(&mut rng, span, 300);
         // The cache is kept between queries while nothing changes.
-        let key = READERS
-            .lock()
-            .unwrap()
-            .active
-            .as_ref()
-            .unwrap()
-            .query_cache
-            .borrow()
-            .key;
+        let key = lists_of();
+        assert!(key.is_some());
         compare(&mut rng, span, 20);
-        let same = READERS
-            .lock()
-            .unwrap()
-            .active
-            .as_ref()
-            .unwrap()
-            .query_cache
-            .borrow()
-            .key;
+        let same = lists_of();
         assert_eq!(key, same);
         // Changes: a shape restored later, a removed Location, hidden
         // physics, and an object created after load.

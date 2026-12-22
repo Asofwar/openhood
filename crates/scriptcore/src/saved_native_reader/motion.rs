@@ -7,8 +7,8 @@ use std::collections::HashMap;
 
 #[cfg(native_stubs)]
 use super::{
-    manager_for_position, record_unimplemented_in, NativeLocation, Reader, SavedPlacedLocation,
-    READERS,
+    manager_at, manager_for_position, record_unimplemented_in, NativeLocation, Reader,
+    SavedPlacedLocation, READERS,
 };
 
 #[cfg(native_stubs)]
@@ -16,7 +16,7 @@ mod edit;
 #[cfg(native_stubs)]
 pub(crate) use edit::set_object_transform;
 #[cfg(native_stubs)]
-pub(super) use edit::{level_pose, matrix, place_pose};
+pub(super) use edit::{level_pose, matrix, place_pose, set_height};
 
 fn facing([x, y, z]: [f32; 3]) -> Option<[f32; 4]> {
     use crate::route_search::radial::normalize;
@@ -1144,10 +1144,11 @@ pub(super) fn set_position(
         reindex_moved(reader, before);
     }
     let root_changed = updates.first().is_some_and(|p| p.guid == guid);
+    let placed = !updates.is_empty();
     for update in updates {
         update.apply(reader);
     }
-    if root_changed {
+    if moved || placed {
         place_children(reader, guid);
     }
     if moved && !root_changed {
@@ -1290,9 +1291,8 @@ pub(super) fn relocate(
     let position = object.world_position();
     let position = position.ok_or_else(|| failed("OnObjectLotUpdate_Pose", "no_pose"))?;
     let global = reader.global_object_group;
-    let (lots, routing) = (&reader.lot_ids, reader.routing.as_ref());
-    let lot = manager_for_position(global, lots, routing, 0, position)
-        .ok_or_else(|| failed("OnObjectLotUpdate_Lot", "lot"))?;
+    let lot = manager_at(global, reader.routing.as_ref(), position)
+        .map_err(|check| ("OnObjectLotUpdate_Lot", check))?;
     let (location, placed) =
         place_at(reader, guid, location, lot, position, sim).ok_or_else(|| {
             let check = format!("floor lot={lot:016X}");
@@ -1303,10 +1303,12 @@ pub(super) fn relocate(
     Ok(placed)
 }
 
-/// Everything attached to a moved object copies its place, a parent before
-/// its children.
+/// Everything attached to a moved object copies its lot, level and room, a
+/// parent before its children, and takes the point from its own pose.
 #[cfg(native_stubs)]
-fn place_children(reader: &mut Reader, root: u64) {
+pub(super) fn place_children(reader: &mut Reader, root: u64) {
+    let direct = reader.world.children(root);
+    let direct: Vec<_> = direct.map(|child| child.guid).collect();
     let mut pending = vec![root];
     while let Some(owner) = pending.pop() {
         let children = reader.world.children(owner);
@@ -1318,10 +1320,28 @@ fn place_children(reader: &mut Reader, root: u64) {
                 object.and_then(|object| reader.location_fields(object, object.location?))
             };
             if let Some(placed) = placed {
+                let left = reader.locations.get(&guid);
+                if left.is_some_and(|left| left.lot != 0 && left.lot != placed.lot) {
+                    leave_lot(reader, guid);
+                }
                 reader.locations.insert(guid, placed);
             }
             pending.push(guid);
         }
+    }
+    for child in direct {
+        super::slot_links::follow_holder(reader, child);
+    }
+}
+
+#[cfg(native_stubs)]
+fn leave_lot(reader: &mut Reader, guid: u64) {
+    let world = &mut reader.world;
+    let object = world.handle_for_guid(guid).and_then(|h| world.get(h));
+    let place = object.and_then(|object| Some((object.group, object.location?)));
+    if let Some((group, mut location)) = place {
+        super::clear_lot_place(&mut location);
+        let _ = world.set_placement(guid, group, location);
     }
 }
 
@@ -1427,12 +1447,16 @@ fn collect_children(
 ) -> Option<()> {
     for guid in joining_children(reader, root, manager)? {
         let handle = reader.world.handle_for_guid(guid)?;
-        let location = reader.world.get(handle)?.location?;
+        let mut location = reader.world.get(handle)?.location?;
+        let lot = reader.locations.get(&guid).map_or(0, |p| p.lot);
+        let on_lot = lot != 0;
         let (location, placed) = if manager == reader.global_object_group {
-            let on_lot = reader.locations.get(&guid).is_some_and(|p| p.lot != 0);
             let (location, _) = location_at(location, manager, manager, [0.; 3], on_lot)?;
             (location, Some(SavedPlacedLocation::outside(location.level)))
         } else {
+            if on_lot && lot != manager {
+                super::clear_lot_place(&mut location);
+            }
             (location, None)
         };
         if !location.x.is_finite() || !location.z.is_finite() {

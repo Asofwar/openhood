@@ -1,6 +1,6 @@
 //! Movement-specific costs on the tiled world graph.
 
-use std::collections::BTreeSet;
+use std::{cell::Cell, collections::BTreeSet};
 
 use oh_formats::world_routing::Node;
 
@@ -120,6 +120,46 @@ impl Prices {
     }
 }
 
+/// What the world answered about single waypoints during one search, by
+/// dense index. A search reaches a waypoint from every neighbour, and the
+/// world stays as it is meanwhile. Empty outside a search.
+#[derive(Default, Debug)]
+pub(super) struct Answers {
+    roots: Vec<Cell<Option<u32>>>,
+    allowed: Vec<Cell<Option<bool>>>,
+}
+
+impl Answers {
+    pub(super) fn for_search(nodes: usize) -> Self {
+        Self {
+            roots: vec![Cell::new(None); nodes],
+            allowed: vec![Cell::new(None); nodes],
+        }
+    }
+}
+
+/// The kept answer for `key`, or that of `ask`. An error is not kept: it
+/// ends the search.
+fn known<T: Copy>(
+    kept: &[Cell<Option<T>>],
+    world: &impl PathWorld,
+    key: Waypoint,
+    ask: impl FnOnce() -> Result<T, Unsupported>,
+) -> Result<T, Unsupported> {
+    if kept.is_empty() {
+        return ask();
+    }
+    let Some(slot) = kept.get(world.components()?.dense(key)?) else {
+        return ask();
+    };
+    if let Some(answer) = slot.get() {
+        return Ok(answer);
+    }
+    let answer = ask()?;
+    slot.set(Some(answer));
+    Ok(answer)
+}
+
 #[derive(Default, Debug)]
 pub(super) struct Travel {
     pub(super) params: PlanParams,
@@ -130,9 +170,14 @@ pub(super) struct Travel {
     pub(super) original: [Xz; 2],
     pub(super) circle: Option<(Xz, f32)>,
     pub(super) prices: Prices,
+    pub(super) answers: Answers,
 }
 
 impl Travel {
+    fn exit_root(&self, world: &impl PathWorld, key: Waypoint) -> Result<u32, Unsupported> {
+        known(&self.answers.roots, world, key, || world.exit_root(key))
+    }
+
     pub(super) fn configure(&mut self, world: &impl PathWorld) -> Result<f32, Unsupported> {
         self.prices = Prices::load(true)?;
         let estimate = self.estimate(world, self.anchors[0])?;
@@ -259,7 +304,7 @@ impl Travel {
         if self.mode == 4 && self.prices.trespass == f32::MAX {
             return Ok(f32::INFINITY);
         }
-        let base = if world.exit_root(a)? == world.exit_root(b)? {
+        let base = if self.exit_root(world, a)? == self.exit_root(world, b)? {
             10.
         } else {
             1000.
@@ -278,7 +323,7 @@ impl Travel {
         side: usize,
     ) -> Result<Option<f32>, Unsupported> {
         let end = &self.ends[side];
-        if !end.roots.contains(&world.exit_root(key)?) {
+        if !end.roots.contains(&self.exit_root(world, key)?) {
             return Ok(None);
         }
         Ok(Some(
@@ -359,7 +404,11 @@ impl Travel {
             if self.flags & 2 != 0 && kind(target) == 1 && self.ends[1].key == Some(to) {
                 dest = self.ends[1].point;
                 scale *= self.prices.keep;
-            } else if matches!(kind(target), 2 | 21) && !world.waypoint_allowed(dest)? {
+            } else if matches!(kind(target), 2 | 21)
+                && !known(&self.answers.allowed, world, to, || {
+                    world.waypoint_allowed(dest)
+                })?
+            {
                 return Ok(UNREACHABLE);
             }
         }

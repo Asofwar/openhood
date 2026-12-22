@@ -1,7 +1,7 @@
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     f32::consts::TAU,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex, PoisonError, Weak},
 };
 
 use anyhow::{bail, Context, Error, Result};
@@ -25,6 +25,16 @@ pub(crate) struct VerticalBillboard {
 }
 
 impl VerticalBillboard {
+    #[cfg(test)]
+    pub(crate) fn of_bounds(bounds: [[f32; 3]; 2]) -> Self {
+        Self {
+            frames: vec![[[0.; 2]; 4]],
+            grown: None,
+            plant_type: speedtree::PlantType::Large,
+            bounds,
+        }
+    }
+
     /// Bounds of the tree at its authored orientation and instance scale.
     pub(crate) fn culling_bounds(&self, position: Vec3, yaw: f32, scale: f32) -> [[f32; 3]; 2] {
         let [min, max] = self.bounds.map(Vec3::from_array);
@@ -167,6 +177,21 @@ fn report_missing(model: Tgi, reason: &Error) {
     }
 }
 
+/// Triangles of a kind, one copy for all models that draw it: every plant without
+/// a definition draws the same fallback.
+fn share(plant: Tgi, grown: Grown) -> Arc<Grown> {
+    static KINDS: Mutex<BTreeMap<Tgi, Weak<Grown>>> = Mutex::new(BTreeMap::new());
+    let mut kinds = KINDS.lock().unwrap_or_else(PoisonError::into_inner);
+    let held = kinds.get(&plant).and_then(Weak::upgrade);
+    if let Some(held) = held.filter(|held| held.is_like(&grown)) {
+        return held;
+    }
+    kinds.retain(|_, kind| kind.strong_count() > 0);
+    let grown = Arc::new(grown);
+    kinds.insert(plant, Arc::downgrade(&grown));
+    grown
+}
+
 /// Grows a plant and builds a camera-facing plane with its original vertical atlas
 /// frames for the distance. A plant without such a picture gets an empty plane.
 pub(crate) fn load(vfs: &Vfs, model: Tgi) -> Result<ColorLod> {
@@ -236,7 +261,7 @@ pub(crate) fn load(vfs: &Vfs, model: Tgi) -> Result<ColorLod> {
         vertex_colors: Box::default(),
         vertical_billboard: Some(VerticalBillboard {
             frames,
-            grown: plant.grown.map(Arc::new),
+            grown: plant.grown.map(|grown| share(model, grown)),
             plant_type: plant.plant_type,
             bounds,
         }),
@@ -371,9 +396,12 @@ mod tests {
         assert!(vfs.find(&definition(store)).is_none());
         let tree = load(&vfs, store)?;
         let fallback = load(&vfs, FALLBACK)?;
-        assert_eq!((tree.key, tree.colors), (FALLBACK, fallback.colors));
+        assert_eq!((tree.key, &tree.colors), (FALLBACK, &fallback.colors));
         let frames = |lod: &Option<VerticalBillboard>| lod.as_ref().map(|tree| tree.frames.len());
         assert_eq!(frames(&tree.vertical_billboard), Some(9));
+        let grown = |lod: ColorLod| lod.vertical_billboard.and_then(|tree| tree.grown);
+        let [tree, fallback] = [tree, fallback].map(|lod| grown(lod).expect("a grown tree"));
+        assert!(Arc::ptr_eq(&tree, &fallback));
         Ok(())
     }
 
@@ -459,7 +487,8 @@ mod tests {
         }
         println!("{kinds} kinds, {bytes} bytes, {total:?}, longest {longest:?}");
         assert!(kinds > 0);
-        // No lot can hold more, so the triangles stay in memory with their models.
+        // A lot holds a kind once, so without store content none can need more and
+        // the triangles stay in memory with their models.
         assert!(bytes < 64 << 20);
         Ok(())
     }

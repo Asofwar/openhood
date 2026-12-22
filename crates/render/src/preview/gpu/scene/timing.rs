@@ -6,12 +6,15 @@ use wgpu::*;
 pub struct SceneTimes {
     pub shadow_passes_ns: Vec<f64>,
     pub color_pass_ns: f64,
+    /// The view from above that keeps rain out of houses, while it rains.
+    pub rain_cover_ns: Option<f64>,
 }
 
 /// Timestamp readback submitted with a scene frame.
 pub struct PendingSceneTiming {
     frame: TimestampReadback,
     terrain_shadow: Option<TimestampReadback>,
+    rain_cover: bool,
 }
 
 pub(super) struct TimestampReadback {
@@ -20,16 +23,23 @@ pub(super) struct TimestampReadback {
 }
 
 impl PendingSceneTiming {
-    pub(super) fn new(frame: TimestampReadback, terrain_shadow: Option<TimestampReadback>) -> Self {
+    /// The pass of the rain cover, if there is one, has the last pair of times.
+    pub(super) fn new(
+        frame: TimestampReadback,
+        terrain_shadow: Option<TimestampReadback>,
+        rain_cover: bool,
+    ) -> Self {
         Self {
             frame,
             terrain_shadow,
+            rain_cover,
         }
     }
 
     /// Waits for this measurement and reads the individual pass durations.
     pub fn read(self, device: &Device) -> Result<SceneTimes> {
         let mut times = self.frame.read(device)?;
+        let rain_cover_ns = self.rain_cover.then(|| times.pop()).flatten();
         let color_pass_ns = times.pop().context("missing camera pass timing")?;
         if let Some(shadow) = self.terrain_shadow {
             let time = shadow
@@ -41,6 +51,7 @@ impl PendingSceneTiming {
         Ok(SceneTimes {
             shadow_passes_ns: times,
             color_pass_ns,
+            rain_cover_ns,
         })
     }
 }

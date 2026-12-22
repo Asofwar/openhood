@@ -67,7 +67,7 @@ pub(crate) fn brush_ready(tool: u32, key: Tgi) -> bool {
 
 impl TerrainChange {
     pub(in crate::saved_native_reader) fn prepare(
-        reader: &Reader,
+        reader: &mut Reader,
         id: u64,
         stroke: Stroke<'_>,
     ) -> Result<Option<Self>> {
@@ -106,7 +106,7 @@ impl TerrainChange {
                     [start, end].map(|p| p.map(|v| v.round().max(0.) as u32))
                 };
                 let target = stroke.start[1] - ground.base;
-                let Some(edit) = elevation::level(&package, &ground, rect, target)? else {
+                let Some(edit) = elevation::level(reader, &package, &ground, rect, target)? else {
                     return Ok(None);
                 };
                 Edit::Height(edit)
@@ -134,7 +134,7 @@ impl TerrainChange {
                 } else {
                     let amount = brush.strength * stroke.elapsed_ms.max(1.) / points.len() as f32;
                     let Some(edit) = elevation::sculpt(
-                        &package, &ground, operation, coverage, amount, alternate,
+                        reader, &package, &ground, operation, coverage, amount, alternate,
                     )?
                     else {
                         return Ok(None);

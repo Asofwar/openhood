@@ -127,7 +127,52 @@ impl OpenLot {
         self.objects = objects;
         result.map(|_| ())
     }
+
+    /// Draws the lot as one opened only for its picture would show it: no
+    /// Sims, no weather and no cutaway. The view of the player keeps its
+    /// state. Waits until everything in the picture is loaded.
+    pub fn draw_snapshot(
+        &mut self,
+        gpu: (&wgpu::Device, &wgpu::Queue),
+        preview: &PreviewRenderer,
+        renderer: &SceneRenderer,
+        target: &RenderTarget,
+        camera: &CameraView,
+        options: &LotFrameOptions,
+    ) -> Result<()> {
+        let objects = self.objects.clone();
+        let picking = std::mem::take(&mut self.picking);
+        let characters = std::mem::take(&mut self.characters);
+        let weather = std::mem::take(&mut self.weather);
+        let wall = self.wall_cutaway_focus.take();
+        self.objects.show_for_picture();
+        let start = Instant::now();
+        let result = (|| loop {
+            if !self.interior_lightmaps_ready() {
+                self.advance_lot_lighting(camera, options)?;
+                self.refresh_interior_lightmaps(gpu, preview)?;
+            }
+            let pass = (options, ScenePass::Photograph);
+            let (status, _) = self.draw_view(gpu, preview, renderer, target, camera, pass)?;
+            if status.settled() && self.interior_lightmaps_ready() {
+                return Ok(());
+            }
+            ensure!(
+                start.elapsed() < SNAPSHOT_DEADLINE,
+                "lot thumbnail asset deadline exceeded"
+            );
+            gpu.0.poll(wgpu::PollType::wait_indefinitely())?;
+        })();
+        self.wall_cutaway_focus = wall;
+        self.weather = weather;
+        self.characters = characters;
+        self.picking = picking;
+        self.objects = objects;
+        result
+    }
 }
+
+const SNAPSHOT_DEADLINE: Duration = Duration::from_secs(60);
 
 #[test]
 fn a_distant_photo_preserves_the_terrain_shadow_anchor_for_the_next_live_frame() -> Result<()> {

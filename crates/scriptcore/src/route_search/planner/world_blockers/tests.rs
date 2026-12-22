@@ -146,6 +146,48 @@ fn water_permissions_require_submerged_endpoints_in_the_visited_buckets() {
     );
 }
 
+/// The sea is asked for once, by the first water shape of the buckets, even
+/// if that shape is out of reach: the question can fail.
+#[test]
+fn a_segment_asks_for_the_sea_once_at_the_first_water_shape() {
+    let water = |key: u64, x: f32| Blocker {
+        key: !key,
+        source: key,
+        mask: 0x80,
+        contours: vec![square(x, 20., 4.)],
+        bounds: [x, 20., x + 4., 24.],
+        ..example()
+    };
+    let mut world = registry(water(17, 40.));
+    world.insert(water(18, 100.));
+    world.insert(water(19, 120.));
+    let params = PlanParams {
+        path_type: 0x1000,
+        follower: 7,
+        ..Default::default()
+    };
+    let asked = std::cell::RefCell::new(Vec::new());
+    let check = |a, b, dry: Result<bool, Unsupported>| {
+        let answer = world.segment_blocked(a, b, &params, false, &[], |p| {
+            asked.borrow_mut().push(p);
+            dry
+        });
+        (answer, asked.take())
+    };
+    let [near, far] = [[90., 21.], [130., 21.]];
+    assert_eq!(check(near, far, Ok(false)), (Ok(true), vec![near, far]));
+    assert_eq!(check(near, far, Ok(true)), (Ok(false), vec![near]));
+    let [a, b] = [[200., 200.], [210., 200.]];
+    assert_eq!(check(a, b, Ok(false)), (Ok(false), vec![a, b]));
+    assert_eq!(check(a, b, Err(Unsupported)), (Err(Unsupported), vec![a]));
+    // A shape in the way before the first water shape answers without it.
+    let mut world = registry(example());
+    world.insert(water(17, 255.));
+    let [a, b] = [[250., 22.], [255., 22.]];
+    let answer = world.segment_blocked(a, b, &params, false, &[], unknown);
+    assert_eq!(answer, Ok(true));
+}
+
 #[test]
 fn expansion_is_outward_in_both_windings_and_starts_at_the_last_corner() {
     for reverse in [false, true] {

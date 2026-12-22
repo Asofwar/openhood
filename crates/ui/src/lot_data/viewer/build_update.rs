@@ -2,9 +2,9 @@
 //! bindings so removing an object can expose the original wall and floor.
 
 use super::{
-    decode_image, installed, objects, prepare_with_openings, structures, wgpu, BTreeMap, BTreeSet,
-    Context, LotDetailStatus, OpenLot, PreparedTexture, PreviewRenderer, Result, RoofDetails,
-    StructureKind, Structures, TextureOptions, Tgi, Vfs,
+    decode_image, installed, objects, prepare_with_openings, structures, wgpu, BTreeMap, Context,
+    LotDetailStatus, OpenLot, PreparedTexture, PreviewRenderer, Result, RoofDetails,
+    TextureOptions, Tgi, Vfs,
 };
 use oh_world::lot_build::{Opening, Snapshot};
 
@@ -14,34 +14,10 @@ pub(super) struct Building {
     pub(super) finishes: installed::SurfaceAppearance,
     pub(super) room_surfaces: structures::RoomSurfaces,
     pub(super) wall_heights: BTreeMap<u32, structures::WallHeights>,
-    pub(super) doors: BTreeMap<u32, BTreeSet<(u32, u32)>>,
     pub(super) textures: TextureOptions,
     pub(super) overrides: Vec<Opening>,
-    pub(super) force: bool,
     pub(super) revision: u64,
     pub(super) cleared: bool,
-}
-
-impl Building {
-    pub(super) fn hidden_doors(
-        &self,
-        structures: Option<&Structures>,
-        visible: &[usize],
-    ) -> BTreeSet<u32> {
-        let Some(structures) = structures.filter(|_| self.force && !self.doors.is_empty()) else {
-            return BTreeSet::new();
-        };
-        let walls: BTreeSet<_> = visible
-            .iter()
-            .filter_map(|&i| structures.parts().get(i))
-            .filter(|p| p.kind == StructureKind::Wall && !p.lowered())
-            .map(|p| (p.level, p.id))
-            .collect();
-        self.doors
-            .iter()
-            .filter_map(|(&id, sides)| sides.is_disjoint(&walls).then_some(id))
-            .collect()
-    }
 }
 
 pub(super) fn material(
@@ -114,7 +90,6 @@ impl OpenLot {
             self.visible_parts.clear();
             self.lot_lighting = None;
             self.wall_geometry = LotDetailStatus::Complete;
-            build.doors.clear();
             build.cleared = true;
         } else if !build.cleared && build.overrides != next.openings {
             let mut lot = self.scene.snapshot().context("missing lot scene")?;
@@ -133,7 +108,7 @@ impl OpenLot {
                 &build.finishes.floors,
                 &build.room_surfaces,
                 &build.wall_heights,
-                &cuts.floors,
+                &cuts,
             )?;
             let uploaded = if let Some(s) = structures {
                 let (mesh, issues) = s.upload(device, queue, preview, |key| {
@@ -159,7 +134,6 @@ impl OpenLot {
             self.weather.changed_structure();
             self.interior_lightmaps.invalidate();
             self.structure_issues.extend(cuts.issues);
-            build.doors = cuts.doors;
             if let Some(probe) = &mut self.exterior_probe {
                 probe.objects.set_gates(cuts.gates.clone());
                 probe.requested_at = None;
@@ -167,7 +141,6 @@ impl OpenLot {
             self.objects.set_gates(cuts.gates);
         }
         build.overrides = next.openings;
-        build.force = next.force_door_check;
         build.revision = next.revision;
         Ok(())
     }

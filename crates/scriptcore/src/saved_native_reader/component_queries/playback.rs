@@ -651,6 +651,19 @@ impl super::SavedComponents {
 }
 
 impl AnimationTracks {
+    /// Tracks as a save left them: they stand in their pose and no clip runs
+    /// on. A script may have gone to sleep until one of them ends, and only
+    /// that notice wakes it, so the end is owed on the next update or call.
+    pub(super) fn restored(occupied: BTreeSet<u32>, samples: Arc<[SimSampleV1]>) -> Self {
+        let mut tracks = Self {
+            occupied,
+            samples,
+            ..Self::default()
+        };
+        tracks.playback.finished = usize::from(!tracks.occupied.is_empty());
+        tracks
+    }
+
     pub(super) fn has_live_pose(&self) -> bool {
         self.transform.is_some()
             || self

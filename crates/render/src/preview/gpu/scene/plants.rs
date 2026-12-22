@@ -134,7 +134,12 @@ impl<'a> PlantInstances<'a> {
     }
 
     /// Draws the solid plants, into a shadow map also the others.
-    pub(super) fn draw(&self, pass: &mut RenderPass<'_>, pipeline: &RenderPipeline, shadow: bool) {
+    pub(in crate::preview::gpu) fn draw(
+        &self,
+        pass: &mut RenderPass<'_>,
+        pipeline: &RenderPipeline,
+        shadow: bool,
+    ) {
         self.bind(pass, pipeline);
         for draw in self.draws {
             if shadow || draw.opacity >= 1. {

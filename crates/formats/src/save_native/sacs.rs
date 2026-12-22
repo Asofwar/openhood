@@ -108,7 +108,7 @@ pub struct Layer {
 }
 
 /// Declared actors, parameters and states in a JAZZ graph.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Debug, Default, Eq, PartialEq)]
 pub struct GraphDefinitions {
     /// Hash of the state machine name.
     pub name: u32,

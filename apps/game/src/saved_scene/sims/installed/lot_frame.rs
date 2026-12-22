@@ -287,7 +287,10 @@ fn repeated_lot_frames() -> Result<()> {
     Ok(())
 }
 
-fn read_rgb((device, queue): Gpu<'_>, target: &RenderTarget) -> Result<image::RgbImage> {
+pub(in crate::saved_scene::sims) fn read_rgb(
+    (device, queue): Gpu<'_>,
+    target: &RenderTarget,
+) -> Result<image::RgbImage> {
     let [width, height] = target.size;
     let pitch = width * 4;
     ensure!(

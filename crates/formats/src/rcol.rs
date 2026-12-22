@@ -22,7 +22,9 @@ mod skin;
 pub use material::{IndicatorMaterial, MaterialVariant};
 pub use mesh::{FullBrightMaterial, Mesh, MeshPart, TextureBinding};
 pub use particle_anim::{AnimMaterial, AnimVertex, ParticleAnimation, PARTICLE_ANIM_SHADER};
-pub use particle_jet::{JetMaterial, JetVertex, ParticleJet, PARTICLE_JET_SHADER};
+pub use particle_jet::{
+    JetMaterial, JetVertex, ParticleJet, PARTICLE_JET_SHADER, PRECIPITATION_SHADER,
+};
 pub use skin::{MeshSkin, SkinJoint};
 
 use reader::Reader;

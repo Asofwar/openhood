@@ -1,5 +1,5 @@
 use std::{
-    collections::{btree_map::Entry, BTreeMap, VecDeque},
+    collections::{BTreeMap, VecDeque},
     io::{self, Write},
     panic::{catch_unwind, AssertUnwindSafe},
     path::Path,
@@ -20,11 +20,12 @@ use oh_render::preview::{
 use oh_scriptcore::{
     floor_marks::{VisitFloorMarksV1, VISIT_FLOOR_MARKS_V1},
     lot_focus::{
-        BuildModeV1, CopyRoofRisesV1, DrawLotRoofV1, GetDarkLotV1, GetEditedLotV1, GetLiveViewV1,
-        GetLotFocusV1, LiveViewV1, LotFocusV1, LotsFrozenV1, PointOnHouseboatV1, RoofBuffersV1,
-        BUILD_MODE_SYMBOL_V1, COPY_ROOF_RISES_SYMBOL_V1, DARK_LOT_SYMBOL_V1,
-        DRAW_LOT_ROOF_SYMBOL_V1, GET_EDITED_LOT_SYMBOL_V1, GET_LIVE_VIEW_SYMBOL_V1,
-        GET_LOT_FOCUS_SYMBOL_V1, LOTS_FROZEN_SYMBOL_V1, POINT_ON_HOUSEBOAT_SYMBOL_V1,
+        BuildModeV1, CopyRoofRisesV1, DoorRuleV1, DoorStaysV1, DrawLotRoofV1, GetDarkLotV1,
+        GetEditedLotV1, GetLiveViewV1, GetLotFocusV1, LiveViewV1, LotFocusV1, LotsFrozenV1,
+        PointOnHouseboatV1, RoofBuffersV1, BUILD_MODE_SYMBOL_V1, COPY_ROOF_RISES_SYMBOL_V1,
+        DARK_LOT_SYMBOL_V1, DOOR_RULE_SYMBOL_V1, DOOR_STAYS_SYMBOL_V1, DRAW_LOT_ROOF_SYMBOL_V1,
+        GET_EDITED_LOT_SYMBOL_V1, GET_LIVE_VIEW_SYMBOL_V1, GET_LOT_FOCUS_SYMBOL_V1,
+        LOTS_FROZEN_SYMBOL_V1, POINT_ON_HOUSEBOAT_SYMBOL_V1,
     },
     lot_terrain::{CopyLotTerrainV1, COPY_LOT_TERRAIN_SYMBOL_V1},
     lot_weather::{VisitLotWeatherV1, VISIT_LOT_WEATHER_V1},
@@ -56,6 +57,7 @@ mod clocks;
 mod created_models;
 mod debug_lines;
 mod device;
+mod doors;
 mod export_portrait;
 mod floor_marks;
 mod hud;
@@ -80,8 +82,8 @@ mod window;
 use device::{Next, Patient, Rebuild, Retry};
 
 pub(super) use window::{
-    interventions, requested_death, requested_follow, requested_speed, requested_weather,
-    LiveDeath, LiveFollow, LiveWeather, LiveWindow, WindowDriver,
+    interventions, requested_death, requested_follow, requested_save, requested_speed,
+    requested_weather, LiveDeath, LiveFollow, LiveWeather, LiveWindow, WindowDriver,
 };
 
 type SubmissionMarker = extern "system" fn(u8);
@@ -142,6 +144,8 @@ struct LiveSceneSources {
     live_view: GetLiveViewV1,
     edited_lot: GetEditedLotV1,
     build_mode: BuildModeV1,
+    door_rule: DoorRuleV1,
+    door_stays: DoorStaysV1,
     lots_frozen: LotsFrozenV1,
     point_on_houseboat: PointOnHouseboatV1,
     ground_in_view: GetGroundInViewV1,
@@ -152,7 +156,7 @@ struct LiveSceneSources {
     roof_rises: CopyRoofRisesV1,
     weather: VisitLotWeatherV1,
     terrain: CopyLotTerrainV1,
-    build: oh_scriptcore::lot_build::VisitBuildV1,
+    build: oh_scriptcore::lot_build::VisitBuildV2,
     clocks: oh_scriptcore::clock_frame::VisitClockFrameV1,
     positions: oh_scriptcore::clock_frame::VisitPositionFrameV1,
     materials: materials::Source,
@@ -319,6 +323,12 @@ impl LiveSceneSources {
             // SAFETY: this versioned export takes nothing and returns a flag.
             build_mode: *unsafe { library.get::<BuildModeV1>(BUILD_MODE_SYMBOL_V1) }
                 .context("find the build mode flag")?,
+            // SAFETY: this versioned export takes a lot ID and returns a number.
+            door_rule: *unsafe { library.get::<DoorRuleV1>(DOOR_RULE_SYMBOL_V1) }
+                .context("find the door rule")?,
+            // SAFETY: this versioned export takes an object GUID and returns a flag.
+            door_stays: *unsafe { library.get::<DoorStaysV1>(DOOR_STAYS_SYMBOL_V1) }
+                .context("find the door question")?,
             // SAFETY: this versioned export takes nothing and returns a flag.
             lots_frozen: *unsafe { library.get::<LotsFrozenV1>(LOTS_FROZEN_SYMBOL_V1) }
                 .context("find the hold on the detailed lots")?,
@@ -345,8 +355,8 @@ impl LiveSceneSources {
             terrain,
             // SAFETY: the synchronous callback copies the versioned opening rows.
             build: *unsafe {
-                library.get::<oh_scriptcore::lot_build::VisitBuildV1>(
-                    oh_scriptcore::lot_build::VISIT_BUILD_V1,
+                library.get::<oh_scriptcore::lot_build::VisitBuildV2>(
+                    oh_scriptcore::lot_build::VISIT_BUILD_V2,
                 )
             }
             .context("find the live lot geometry visitor")?,
@@ -865,7 +875,6 @@ impl SavedSceneWorker {
                 let mut gallery = startup_thumbnails::Assets::default();
                 let mut waiting_photos = photo_queue::Waiting::default();
                 let mut kept_lot = photo_queue::Kept::default();
-                let mut classes = LotClasses::default();
                 // The lot of the window. The driver asks for the frames of `home`
                 // all session long and gets those of the lot the camera looks at.
                 let mut shown = home;
@@ -927,7 +936,6 @@ impl SavedSceneWorker {
                         SceneRequest::LotThumbnail(frame, reply) => {
                             let result = catch_unwind(AssertUnwindSafe(|| {
                                 let selection = selections.get(&frame.lot).context("unknown thumbnail lot")?;
-                                classes.ensure_residential(selection)?;
                                 thumbnail.render(saved_renderer(&mut renderer)?, &game, selection, live, frame)
                             })).unwrap_or_else(|_| Err(anyhow::anyhow!("lot thumbnail renderer panicked")));
                             let _ = reply.send(result);
@@ -1336,28 +1344,6 @@ fn draw_lot(
     })
 }
 
-/// The class of each lot asked for, which the saved world does not change.
-#[derive(Default)]
-struct LotClasses(BTreeMap<u64, u32>);
-
-impl LotClasses {
-    /// The thumbnail of a community lot would open it on the frame thread.
-    fn ensure_residential(&mut self, selection: &SavedLotSelection) -> Result<()> {
-        let key = selection.key;
-        let class = match self.0.entry(key.instance) {
-            Entry::Occupied(class) => *class.get(),
-            Entry::Vacant(unread) => {
-                let package = oh_dbpf::Package::open(&selection.world)?;
-                let entry = package.entries().iter().find(|entry| entry.tgi == key);
-                let description = package.read(entry.context("missing saved lot description")?)?;
-                *unread.insert(oh_formats::lot::parse_description(&description)?.class)
-            }
-        };
-        ensure!(class == 0, "expected a residential lot ({key})");
-        Ok(())
-    }
-}
-
 /// Runs `draw` so that a panic in it costs no more than `forget` drops.
 fn draw_or_forget<S, R>(
     scene: &mut S,
@@ -1561,6 +1547,7 @@ struct SavedSceneRenderer {
     screen_effect: Option<Result<screen_effect::ScreenEffect, String>>,
     target: RenderTarget,
     detail_target: Option<RenderTarget>,
+    object_budget: u64,
     /// The lot is only being made ready: it loads, but draws no picture.
     unseen: bool,
     lots: BTreeMap<u64, (LotState, OpenLot, sims::Scene)>,
@@ -1582,6 +1569,7 @@ struct SavedSceneRenderer {
 #[derive(Clone, Copy)]
 struct LastView {
     lot: u64,
+    door_rule: u64,
     camera: Option<SavedCameraProjection>,
     focus: Option<sims::Focus>,
     live_view: Option<LiveViewV1>,
@@ -1613,6 +1601,7 @@ impl Rebuild for SavedSceneRenderer {
         self.retry = old.retry;
         self.last_answer = old.last_answer;
         self.devices = old.devices + 1;
+        self.object_budget = device::object_budget(&self.adapter, true);
         self.live_shadows = old.live_shadows;
         self.active_lot_high_lod = old.active_lot_high_lod;
         self.frames = old.frames;
@@ -1642,6 +1631,7 @@ impl SavedSceneRenderer {
         }))
         .context("open the renderer's GPU device")?;
         let loss = device::DeviceLoss::watch(&device, &adapter.get_info());
+        let object_budget = device::object_budget(&adapter, false);
         let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let preview = Arc::new(PreviewRenderer::new(&device, &queue));
         let renderer = SceneRenderer::new(&device, &preview, CascadeSettings::default())?;
@@ -1660,6 +1650,7 @@ impl SavedSceneRenderer {
             devices: 0,
             preview,
             renderer,
+            object_budget,
             screen_effect: None,
             target,
             detail_target: None,
@@ -1719,6 +1710,7 @@ impl SavedSceneRenderer {
         let game = game.to_path_buf();
         let (device, queue) = (self.device.clone(), self.queue.clone());
         let preview = Arc::clone(&self.preview);
+        let object_budget = self.object_budget;
         Ok(Box::new(move |stop| {
             // Error scopes belong to a thread, so the errors of a load reach
             // no frame. There is no wait for the GPU, which would hold up the
@@ -1737,7 +1729,9 @@ impl SavedSceneRenderer {
             if let Some(error) = pollster::block_on(validation.pop()) {
                 return Err(error).context("validate the GPU work of the opened lot");
             }
-            lot.context("open the requested saved lot")
+            let mut lot = lot.context("open the requested saved lot")?;
+            lot.set_object_gpu_budget(object_budget);
+            Ok(lot)
         }))
     }
 
@@ -1907,6 +1901,11 @@ impl SavedSceneRenderer {
         let focused_houseboat = focus
             .and_then(|state| self.lots.get(&state.focus))
             .map(|(_, lot, _)| lot.houseboat);
+        if live.is_some() {
+            for (_, (_, lot, _)) in self.lots.iter_mut().filter(|(&id, _)| id != lot_id) {
+                lot.release_rain();
+            }
+        }
         let (_, lot, sims) = self
             .lots
             .get_mut(&lot_id)
@@ -2002,6 +2001,21 @@ impl SavedSceneRenderer {
         }
         lot.set_tool_model(live.map_or(0, |(sources, _)| (sources.tool_model)()));
         lot.set_build_mode(live.is_some_and(|(sources, _)| (sources.build_mode)() != 0));
+        // Only the window asks about doors. Other views leave them as they are.
+        let doors = (self.window.as_ref())
+            .filter(|_| viewport.is_some())
+            .zip(live)
+            .map(|(window, (sources, _))| {
+                window
+                    .doors
+                    .connect((sources.door_rule, sources.door_stays));
+                (&window.doors, (sources.door_rule)(lot_id))
+            });
+        let answers = doors.map(|(doors, rule)| doors.take_answers(lot_id, rule));
+        lot.set_live_doors(
+            doors.map(|(_, rule)| rule),
+            answers.as_deref().unwrap_or_default(),
+        );
         let (bound, overlays, faded) = live
             .map(|(sources, _)| sources.materials.snapshot(lot.material_owners(), &created))
             .transpose()?
@@ -2122,6 +2136,7 @@ impl SavedSceneRenderer {
         if has_ui {
             self.last_view = Some(LastView {
                 lot: lot_id,
+                door_rule: doors.map_or(0, |(_, rule)| rule),
                 camera: applied,
                 focus,
                 live_view,
@@ -2180,6 +2195,9 @@ impl SavedSceneRenderer {
         drop(submission);
         finish_gpu_work(&self.device, validation)?;
         let (status, _) = frame.context("draw the active saved lot")?;
+        if let Some((doors, rule)) = doors {
+            doors.wait(lot_id, rule, lot.waiting_doors());
+        }
         if let Some((epoch, publish)) = coverage {
             let words = lot.object_coverage()?;
             // SAFETY: the synchronous publisher copies these words before returning.
@@ -2261,6 +2279,8 @@ impl SavedSceneRenderer {
             light: last.light,
         };
         let settings = last.settings;
+        // The doors keep their last answers. New ones wait for the next step.
+        lot.set_live_doors(Some(last.door_rule), &[]);
         let validation = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
         self.renderer
             .debug_draw_mode(settings.no_render != 0, settings.no_fill != 0);
@@ -2299,6 +2319,7 @@ impl SavedSceneRenderer {
         }
         finish_gpu_work(&self.device, validation)?;
         frame.context("redraw the saved lot for the window camera")?;
+        (window.doors).wait(last.lot, last.door_rule, lot.waiting_doors());
         Ok(true)
     }
 }
@@ -2396,22 +2417,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires OPENHOOD_BOOT_SAVE"]
-    fn only_a_residential_lot_gets_a_thumbnail() -> Result<()> {
-        let save = std::env::var_os("OPENHOOD_BOOT_SAVE").context("set OPENHOOD_BOOT_SAVE")?;
-        let home = SavedLotSelection::open(Path::new(&save))?;
-        let mut classes = LotClasses::default();
-        classes.ensure_residential(&home)?;
-        let refused = home.world_lots()?.into_iter().filter(|&key| {
-            let world = home.world.clone();
-            let refusal = classes.ensure_residential(&SavedLotSelection { world, key });
-            refusal.is_err_and(|e| e.to_string().starts_with("expected a residential lot"))
-        });
-        assert!(refused.count() > 0);
-        Ok(())
-    }
-
-    #[test]
     #[ignore = "requires a local GPU adapter"]
     fn the_gpu_errors_of_a_loading_thread_stay_out_of_the_frame() -> Result<()> {
         let gpu = SavedSceneRenderer::open()?;
@@ -2475,12 +2480,16 @@ mod tests {
             // Walls that the reader cannot build leave the lot Unknown or Failed.
             eprintln!("{lot:016X} {:?} after {:.1?}", ask(lot), start.elapsed());
         }
-        // Dropped and asked for again: it opens anew, and the session ends.
-        let mut details = requests.details.lock().unwrap();
-        assert!(details.set_priority(lots[0], 0));
+        // Dropped and asked for again: it opens anew, and the session ends. The
+        // idle worker keeps a lot that is wanted again before it is closed.
+        let prioritize = |priority| {
+            let mut details = requests.details.lock().unwrap();
+            assert!(details.set_priority(lots[0], priority));
+        };
+        prioritize(0);
         requests.sender.send(SceneRequest::Evict(lots[0]))?;
-        assert!(details.set_priority(lots[0], 1));
-        drop(details);
+        thread::sleep(Duration::from_secs(1));
+        prioritize(1);
         for _ in 0..100 {
             assert_eq!(ask(lots[0]), Status::Pending);
             thread::sleep(Duration::from_millis(5));

@@ -1,27 +1,40 @@
-//! Preferred parts for non-random CAS requests, in the thumbnail lookup
-//! service's enumeration order.
+//! The game's lookup tables of preferred CAS parts, in the enumeration order
+//! of its lookup service.
 
 use std::collections::BTreeMap;
 
 use oh_dbpf::Tgi;
 use oh_vfs::Vfs;
 
-use crate::simulator_table::ObjectTable;
+use crate::object_table::ObjectTable;
 
 const TABLE_TYPE: u32 = 0x0c37_a5b5;
-const THUMBNAILS: u32 = 1;
 const AGE_GENDER: u32 = 0x307f;
 
+/// The kind of a table, which has its own list in the lookup service.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// What a Sim wears in place of a part that is not installed.
+    Parts = 0,
+    /// What a thumbnail shows, and what non-random requests prefer.
+    Thumbnails = 1,
+}
+
+/// One list of preferred parts.
 #[derive(Debug, Default)]
-pub(super) struct Defaults(Vec<(u32, Tgi)>);
+pub struct Defaults(Vec<(u32, Tgi)>);
 
 impl Defaults {
     /// Read the winning lookup resources in mounted package order. Each
     /// table has its own key space, even when two tables share a pattern.
-    pub(super) fn read(vfs: &Vfs) -> Self {
+    pub fn read(vfs: &Vfs, kind: Kind) -> Self {
         let mut entries = Vec::new();
         for resource in vfs.type_by_precedence(TABLE_TYPE) {
-            if let Some(table) = vfs.read(&resource).ok().and_then(|bytes| decode(&bytes)) {
+            if let Some(table) = vfs
+                .read(&resource)
+                .ok()
+                .and_then(|bytes| decode(&bytes, kind))
+            {
                 entries.extend(table);
             }
         }
@@ -31,7 +44,7 @@ impl Defaults {
     /// Look up the original key. Only a compatibility probe masks the group.
     /// A direct match can name a missing part, which the caller then handles
     /// by continuing with the ordinary catalog search.
-    pub(super) fn preferred(
+    pub fn preferred(
         &self,
         ags: u32,
         category: u32,
@@ -46,14 +59,13 @@ impl Defaults {
 
     /// One lookup with the caller's full flags, preserving the original
     /// group on success even when a catalog probe masks its low bytes.
-    pub(super) fn thumbnail(
+    pub fn thumbnail(
         &self,
         ags: u32,
         category: u32,
         body_type: u32,
         lookup: impl Fn(Tgi) -> Option<(u32, u32)>,
     ) -> Option<Tgi> {
-        use super::cas_catalog::species;
         let pattern = (((ags << 8) | category) << 8) | body_type;
         let upper = pattern >> 16;
         if let Some(&(_, key)) = self.0.iter().find(|&&(stored, _)| {
@@ -73,15 +85,22 @@ impl Defaults {
     }
 }
 
+fn species(ages: u32) -> u32 {
+    match ages & 0xcf00 {
+        0 => 0x100,
+        other => other,
+    }
+}
+
 /// Version 1 stores a byte index beside each pattern. The offset into the
 /// instance/group/type list is relative to the end of the offset field.
-fn decode(bytes: &[u8]) -> Option<Vec<(u32, Tgi)>> {
+fn decode(bytes: &[u8], kind: Kind) -> Option<Vec<(u32, Tgi)>> {
     let word = |offset| {
         Some(u32::from_le_bytes(
             bytes.get(offset..offset + 4)?.try_into().ok()?,
         ))
     };
-    if word(0)? != 1 || word(8)? != THUMBNAILS {
+    if word(0)? != 1 || word(8)? != kind as u32 {
         return None;
     }
     let offset = 8usize.checked_add(word(4)? as usize)?;
@@ -183,7 +202,7 @@ mod tests {
             mount(4, 5, table(0, &[(20, 3)], &parts)),
         ];
         let vfs = Vfs::with_cache(sources, &dir.path().join("index")).unwrap();
-        let defaults = Defaults::read(&vfs);
+        let defaults = Defaults::read(&vfs, Kind::Thumbnails);
         // Three distinct keys trigger a resize from two to five buckets.
         assert_eq!(
             defaults.0,
@@ -195,13 +214,13 @@ mod tests {
     fn malformed_tables_never_leave_a_partial_list() {
         let bytes = table(1, &[(2, 1), (4, 0)], &[part(14), part(15)]);
         for n in 0..bytes.len() {
-            assert!(decode(&bytes[..n]).is_none());
+            assert!(decode(&bytes[..n], Kind::Thumbnails).is_none());
         }
-        assert!(decode(&table(1, &[(2, 0), (7, 1)], &[part(1)])).is_none());
+        assert!(decode(&table(1, &[(2, 0), (7, 1)], &[part(1)]), Kind::Thumbnails).is_none());
         for (at, value) in [(0, 2u32), (4, u32::MAX), (8, 0), (12, u32::MAX)] {
             let mut invalid = bytes.clone();
             invalid[at..at + 4].copy_from_slice(&value.to_le_bytes());
-            assert!(decode(&invalid).is_none());
+            assert!(decode(&invalid, Kind::Thumbnails).is_none());
         }
     }
 

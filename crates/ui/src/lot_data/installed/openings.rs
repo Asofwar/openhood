@@ -8,10 +8,10 @@ use oh_formats::objd::{self, DirectedWallCutout};
 use oh_formats::{footprint, types};
 use oh_render::preview::PixelLayout;
 use oh_vfs::Vfs;
-use oh_world::lot::{LotSpec, ObjectSpec, Opening};
+use oh_world::lot::{LotSpec, ObjectSpec, Opening, WallSpec};
 
 use crate::{
-    lot_data::objects::{self, place_line, Behind, Contact, Stand, WallObjects},
+    lot_data::objects::{self, place_line, Behind, Contact, Fills, Line, Stand, WallObjects},
     viewer_data::TextureOptions,
 };
 
@@ -26,7 +26,7 @@ struct Definition {
     walls: Vec<DirectedWallCutout>,
     floor: Option<objd::FloorCutout>,
     contact: Option<Contact>,
-    door: bool,
+    window: bool,
 }
 
 fn read_cutouts(vfs: &Vfs, key: Tgi) -> Result<Definition> {
@@ -42,7 +42,7 @@ fn read_cutouts(vfs: &Vfs, key: Tgi) -> Result<Definition> {
     };
     Ok(Definition {
         contact: contact(vfs, &object),
-        door: !object.wall_cutouts.is_empty() && object.build_categories & (4 | 8 | 0x100) == 0,
+        window: object.is_window(),
         walls: object.wall_cutouts,
         floor,
     })
@@ -67,24 +67,23 @@ fn contact(vfs: &Vfs, object: &objd::Object) -> Option<Contact> {
             .map(|cut| [cut.start, cut.end])
             .collect()
     } else if object.backs_onto_wall() {
-        let [left, right] = back(placement_width(vfs, object).unwrap_or_default());
-        vec![[[left, BACK], [right, BACK]]]
+        vec![back(placement_width(vfs, object).unwrap_or_default())]
     } else {
         Vec::new()
     };
     Some(Contact {
         lines,
-        opening: object.fills_opening(),
+        fills: object.fills_opening().then(|| match object.is_window() {
+            true => Fills::Window,
+            false => Fills::Door,
+        }),
     })
 }
 
-/// Widens the X bounds of an object to at least the tile it stands on.
-fn back([left, right]: [f32; 2]) -> [f32; 2] {
-    if right - left > 1. {
-        [left, right]
-    } else {
-        [-0.5, 0.5]
-    }
+/// The back edge of a footprint with these X bounds, widened evenly to at least a tile.
+fn back([left, right]: [f32; 2]) -> Line {
+    let missing = (1. - (right - left)).max(0.) / 2.;
+    [left - missing, right + missing].map(|x| [x, BACK])
 }
 
 /// The X bounds of the placement footprint on the object's own floor.
@@ -112,7 +111,6 @@ fn placement_width(vfs: &Vfs, object: &objd::Object) -> Option<[f32; 2]> {
 pub(in crate::lot_data) struct Saved {
     initial: Vec<Live>,
     original: BTreeMap<(u32, u32), Vec<Opening>>,
-    doors: BTreeMap<u64, u32>,
     fences: Fences,
 }
 
@@ -140,13 +138,16 @@ pub(in crate::lot_data) struct Fences {
 pub(in crate::lot_data) struct Geometry {
     pub issues: Vec<String>,
     pub floors: Vec<Rectangle>,
-    pub doors: BTreeMap<u32, BTreeSet<(u32, u32)>>,
+    /// Openings of the walls with a window, without those of the windows.
+    pub without_windows: BTreeMap<u32, Vec<Opening>>,
     /// Fence sections and posts that a gate stands in place of.
     pub gates: BTreeSet<u32>,
 }
 
 /// Where the back of a wall object without a mask touches its wall, in tiles from the
-/// object along its own Z axis.
+/// object along its own Z axis. The original rounds the back edge of the footprint to
+/// the nearest line of the grid. In the catalog that edge lies between -0.03 and -0.7,
+/// mostly at -0.42, and always rounds to the back of the tile.
 const BACK: f32 = -0.5;
 
 /// Collects the holes objects cut, and the walls of every object that hides with them.
@@ -192,13 +193,10 @@ pub(in crate::lot_data) fn collect(
                 .filter_map(|stand| on_wall.behind(key, stand))
                 .find(|behind| !behind.walls.is_empty())
                 .unwrap_or(Behind {
-                    opening: contact.opening,
+                    fills: contact.fills,
                     ..Behind::default()
                 });
             on_wall.insert_saved(object.id, behind);
-        }
-        if def.door && owner != 0 {
-            saved.doors.insert(owner, object.id);
         }
         if let (Some(cut), Some(loc)) = (def.floor, location.filter(|l| l.flags & (1 << 11) == 0)) {
             if let (Some(texture), Some(level)) = (cut.mask, loc.level.checked_add(cut.storey)) {
@@ -235,7 +233,7 @@ pub(in crate::lot_data) fn collect(
             saved.initial.push(
                 Live {
                     owner,
-                    kind: Live::WALL,
+                    kind: if def.window { Live::WINDOW } else { Live::WALL },
                     level: level as i32 + lowest,
                     a: a.to_array(),
                     b: b.to_array(),
@@ -263,27 +261,26 @@ impl Saved {
         live: &[Live],
     ) -> Geometry {
         let mut result = Geometry::default();
+        let original = |level, id| self.original.get(&(level, id)).cloned().unwrap_or_default();
         for wall in &mut lot.walls {
-            wall.openings = self
-                .original
-                .get(&(wall.level, wall.id))
-                .cloned()
-                .unwrap_or_default();
+            wall.openings = original(wall.level, wall.id);
         }
         for gable in gables.iter_mut() {
             gable.openings.clear();
         }
         let overridden: BTreeSet<_> = live
             .iter()
-            .map(|row| (row.owner, matches!(row.kind, Live::WALL | Live::CLEAR_WALL)))
+            .map(|row| (row.owner, row.cuts_wall() || row.kind == Live::CLEAR_WALL))
             .collect();
         let initial = self
             .initial
             .iter()
-            .filter(|row| !overridden.contains(&(row.owner, row.kind == Live::WALL)));
+            .filter(|row| !overridden.contains(&(row.owner, row.cuts_wall())));
         let mut masks = BTreeMap::new();
         let mut crossed = BTreeSet::new();
         let mut joints = BTreeSet::new();
+        let mut windows = BTreeSet::new();
+        let mut without_windows = BTreeMap::new();
         for row in initial.chain(live) {
             let Some(texture) = row.mask() else { continue };
             let Some(level) = row
@@ -295,7 +292,7 @@ impl Saved {
             };
             let [a, b] = [row.a, row.b].map(Vec2::from_array);
             let mut matched = false;
-            if row.kind == Live::WALL {
+            if row.cuts_wall() {
                 let sections = self.fences.sections.iter();
                 for section in sections.filter(|section| section.level == level) {
                     if wall_coordinates(section.ends, lot.cell_size, a, b).is_none() {
@@ -353,12 +350,13 @@ impl Saved {
                         continue;
                     }
                     append_openings(&mut wall.openings, wall.height, along, runs);
-                    if let Some(&id) = self.doors.get(&row.owner) {
-                        result
-                            .doors
-                            .entry(id)
-                            .or_default()
-                            .insert((wall.level, wall.id));
+                    if row.kind == Live::WINDOW {
+                        windows.insert(wall.id);
+                    } else {
+                        let others = without_windows
+                            .entry(wall.id)
+                            .or_insert_with(|| original(wall.level, wall.id));
+                        append_openings(others, wall.height, along, runs);
                     }
                 }
             }
@@ -376,6 +374,14 @@ impl Saved {
                 ));
             }
         }
+        let mut others = |wall: &WallSpec| {
+            let openings = without_windows.remove(&wall.id);
+            openings.unwrap_or_else(|| original(wall.level, wall.id))
+        };
+        result.without_windows = (lot.walls.iter())
+            .filter(|wall| windows.contains(&wall.id))
+            .map(|wall| (wall.id, others(wall)))
+            .collect();
         result
     }
 }
@@ -553,6 +559,14 @@ mod tests {
     }
 
     #[test]
+    fn the_back_edge_spans_the_footprint_and_at_least_a_tile() {
+        assert_eq!(back([-0.25, 0.25]), [[-0.5, -0.5], [0.5, -0.5]]);
+        assert_eq!(back([-1., 1.]), [[-1., -0.5], [1., -0.5]]);
+        // It grows evenly about the middle of the footprint.
+        assert_eq!(back([0.25, 0.75]), [[0., -0.5], [1., -0.5]]);
+    }
+
+    #[test]
     fn a_gate_takes_the_place_of_its_fence_sections() -> Result<()> {
         let mut lot = crate::lot_data::demo::courtyard();
         lot.walls.truncate(1);
@@ -620,6 +634,70 @@ mod tests {
         };
         let cuts = saved.apply(&mut lot, &mut [], &vfs, 0, &[gone]);
         assert_eq!(cuts.gates, BTreeSet::from([20]));
+        Ok(())
+    }
+
+    /// A wall that is taken down and built again gets the cut of a door that
+    /// stayed, whatever its new number is.
+    #[test]
+    fn a_wall_built_again_has_the_cut_of_its_door() -> Result<()> {
+        let mask: Tgi = "00B2D882:00000000:0000000000000001".parse()?;
+        // Two pixels of 32 bits: an open one and a closed one.
+        let mut dds = vec![0; 128];
+        dds[..4].copy_from_slice(b"DDS ");
+        for (offset, value) in [
+            (4, 124_u32),
+            (12, 1),
+            (16, 2),
+            (76, 32),
+            (80, 0x41),
+            (88, 32),
+            (92, 0xff),
+            (96, 0xff00),
+            (100, 0xff_0000),
+            (104, 0xff00_0000),
+        ] {
+            dds[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        dds.extend([0, 0, 0, 0, 0, 0, 0, 255]);
+        let mut writer = oh_dbpf::PackageWriter::new();
+        writer.add(mask, &dds, false)?;
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("mask.package");
+        std::fs::write(&path, writer.finish()?)?;
+        let vfs = Vfs::new(vec![oh_vfs::Source::new(path, 0)])?;
+
+        let mut lot = crate::lot_data::demo::courtyard();
+        lot.walls.truncate(1);
+        lot.walls[0].openings.clear();
+        let wall = lot.walls[0].clone();
+        let [a, b] = [wall.from, wall.to].map(|p| p.map(|c| c as f32 * lot.cell_size));
+        let door = Live {
+            owner: 5,
+            kind: Live::WALL,
+            level: wall.level as i32,
+            a,
+            b,
+            ..Live::default()
+        }
+        .with_mask(mask);
+        let saved = Saved::default();
+        let cuts = saved.apply(&mut lot, &mut [], &vfs, 0, &[door]);
+        assert!(cuts.issues.is_empty(), "{:?}", cuts.issues);
+        let open = lot.walls[0].openings.clone();
+        assert_eq!(open.len(), 1);
+
+        lot.walls.clear();
+        let cuts = saved.apply(&mut lot, &mut [], &vfs, 0, &[door]);
+        assert_eq!(cuts.issues.len(), 1);
+
+        lot.walls.push(oh_world::lot::WallSpec {
+            id: wall.id + 100,
+            ..wall
+        });
+        let cuts = saved.apply(&mut lot, &mut [], &vfs, 0, &[door]);
+        assert!(cuts.issues.is_empty(), "{:?}", cuts.issues);
+        assert_eq!(lot.walls[0].openings, open);
         Ok(())
     }
 

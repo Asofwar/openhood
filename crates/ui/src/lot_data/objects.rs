@@ -1,5 +1,6 @@
 use std::{
     collections::{btree_map::Entry, BTreeMap, BTreeSet},
+    f32::consts::TAU,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -13,7 +14,7 @@ use oh_assets::{
 use oh_dbpf::Tgi;
 use oh_formats::{character_materials::Recipe, types};
 use oh_render::preview::{
-    CameraView, Instance, MipLevels, PreparedTexture, ViewFrustum, SHADOWLESS,
+    CameraView, Instance, MipLevels, PrecipitationDraw, PreparedTexture, ViewFrustum, SHADOWLESS,
 };
 use oh_vfs::Vfs;
 use oh_world::lot::LotSpec;
@@ -44,14 +45,17 @@ pub use gpu::{LotObjectGpu, ObjectDrawStats, PreparedObjectDraw};
 pub use materials::{ObjectMaterial, ObjectOverlay};
 pub use media::{LiveMedia, MediaCommand};
 pub(super) use tree_fade::TreeFading;
-pub(super) use wall_objects::{place_line, Behind, Contact, Stand, WallObjects};
+pub(super) use wall_objects::{place_line, Behind, Contact, Fills, Line, Stand, WallObjects};
+
+/// Corners of the disc that stands for the crown of a tree in the rain.
+const CROWN_CORNERS: usize = 16;
 
 pub(super) struct ObjectModel {
     pub(super) lods: Vec<ColorLod>,
     radius: f32,
 }
 
-enum ObjectImage {
+pub(super) enum ObjectImage {
     /// With the smaller levels of its upload.
     Static(PreparedTexture, MipLevels),
     Animated(TextureSequence),
@@ -68,7 +72,7 @@ impl ObjectImage {
         Self::Static(image, levels)
     }
 
-    fn frame(&self, index: usize) -> Upload<'_> {
+    pub(super) fn frame(&self, index: usize) -> Upload<'_> {
         match self {
             Self::Static(image, levels) => (image, Some(levels)),
             Self::Animated(sequence) => (&sequence.frames()[index], None),
@@ -303,8 +307,9 @@ pub struct ObjectInstance {
     opacity: f32,
     /// A tree that is about to disappear lets clicks through.
     clickable: bool,
-    /// The grown plant is drawn instead, the picture only takes the clicks.
-    pick_only: bool,
+    /// Share of the picture that is left beside a grown plant. At zero it only
+    /// takes the clicks.
+    picture: f32,
     distance: f32,
 }
 
@@ -475,8 +480,34 @@ pub(super) struct LoweredWalls {
     pub level: u32,
     /// Walls with a lowered end.
     pub walls: BTreeMap<u32, [bool; 2]>,
+    /// Those of them that slope down from an outer wall. Doors stay on these.
+    pub from_outer: BTreeSet<u32>,
     /// The view lowers every wall of the level.
     pub all: bool,
+}
+
+/// A door whose wall is down in the window. Until its own answer comes it keeps what
+/// it showed last.
+#[derive(Clone, Copy)]
+struct LiveDoor {
+    stays: bool,
+    answered: bool,
+}
+
+/// The doors that the game can keep in sight in live mode while their walls are down.
+#[derive(Clone, Default)]
+struct LiveDoors {
+    /// Names the current answers. Zero while every door hides with its wall.
+    rule: u64,
+    /// The next frame is one of the window. Other views leave the doors alone.
+    window: bool,
+    doors: BTreeMap<u64, LiveDoor>,
+}
+
+impl LiveDoors {
+    fn stays(&self, door: u64) -> bool {
+        self.doors.get(&door).is_some_and(|door| door.stays)
+    }
 }
 
 /// Object placements, shared resource leases, and stable LOD state for one lot.
@@ -507,10 +538,13 @@ pub struct LotObjects {
     held: Option<u64>,
     /// Build mode lowers walls around their doors and windows.
     build_mode: bool,
-    hidden_doors: BTreeSet<u32>,
+    live_doors: LiveDoors,
     /// Placement IDs of fence models that a gate stands in place of.
     gates: BTreeSet<u32>,
-    lowered_walls: Option<LoweredWalls>,
+    /// Placement IDs of the pieces of modular stairs.
+    stairs: BTreeSet<u32>,
+    /// Placement IDs out of sight with the lowered walls.
+    behind_walls: BTreeSet<u32>,
     focus_visible: bool,
     lot_visible: [bool; 2],
     exterior_lod: bool,
@@ -521,6 +555,8 @@ pub struct LotObjects {
     tree_opacity: BTreeMap<u32, f32>,
     /// Time of the last main frame.
     trees_faded_at: Option<Instant>,
+    /// Trees take the opacity of the view at once instead of fading to it.
+    trees_settled: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -559,9 +595,10 @@ impl LotObjects {
             live_parents: BTreeMap::new(),
             held: None,
             build_mode: false,
-            hidden_doors: BTreeSet::new(),
+            live_doors: LiveDoors::default(),
             gates: BTreeSet::new(),
-            lowered_walls: None,
+            stairs: BTreeSet::new(),
+            behind_walls: BTreeSet::new(),
             focus_visible: true,
             lot_visible: [true; 2],
             exterior_lod: false,
@@ -569,6 +606,7 @@ impl LotObjects {
             tree_fading: TreeFading::default(),
             tree_opacity: BTreeMap::new(),
             trees_faded_at: None,
+            trees_settled: false,
         };
         result.extend_lot(lot, Vec3::ZERO, |id| id);
         Ok(result)
@@ -659,6 +697,16 @@ impl LotObjects {
 
     pub(super) fn set_lot_visibility(&mut self, inside: bool, outside: bool) {
         self.lot_visible = [inside, outside];
+    }
+
+    /// Forgets what the view of the player and a passing fade hide.
+    pub(super) fn show_for_picture(&mut self) {
+        self.set_focus_visibility(true);
+        self.set_lot_visibility(true, true);
+        self.set_exterior_lod(false);
+        self.set_faded_models(&[]);
+        self.tree_opacity.clear();
+        self.trees_settled = true;
     }
 
     pub(super) fn set_exterior_lod(&mut self, shell: bool) {
@@ -836,10 +884,53 @@ impl LotObjects {
         self.build_mode = build;
     }
 
+    pub(super) fn build_mode(&self) -> bool {
+        self.build_mode
+    }
+
+    /// See [`super::viewer::OpenLot::set_live_doors`].
+    pub(super) fn set_live_doors(&mut self, rule: Option<u64>, answers: &[(u64, bool)]) {
+        let live = &mut self.live_doors;
+        live.window = rule.is_some();
+        let Some(rule) = rule else {
+            return;
+        };
+        if live.rule != rule {
+            live.rule = rule;
+            live.doors
+                .values_mut()
+                .for_each(|door| door.answered = false);
+        }
+        for &(guid, stays) in answers {
+            // The wall of a door without an entry is up again.
+            if let Some(door) = live.doors.get_mut(&guid) {
+                *door = LiveDoor {
+                    stays,
+                    answered: true,
+                };
+            }
+        }
+    }
+
+    /// See [`super::viewer::OpenLot::waiting_doors`].
+    pub(super) fn waiting_doors(&self) -> impl Iterator<Item = u64> + '_ {
+        (self.live_doors.doors.iter())
+            .filter(|(_, door)| !door.answered)
+            .map(|(&guid, _)| guid)
+    }
+
     /// Hides the marked wall objects whose walls have a lowered end, and everything in
     /// their slots. Walls on the levels below stay up, and so do the objects on them.
     pub(super) fn set_lowered_walls(&mut self, walls: Option<LoweredWalls>) {
-        self.lowered_walls = walls;
+        self.behind_walls = match walls {
+            Some(walls) => self.hidden_with_walls(&walls),
+            None => {
+                if self.live_doors.window {
+                    self.live_doors.doors.clear();
+                }
+                BTreeSet::new()
+            }
+        };
     }
 
     #[cfg(test)]
@@ -852,44 +943,90 @@ impl LotObjects {
         self.held.is_some() && self.held == placement.native_id
     }
 
-    fn behind_lowered_wall(&self, placement: &Placement) -> bool {
-        (self.lowered_walls.as_ref())
-            .filter(|lowered| lowered.level == placement.level && !self.is_held(placement))
-            .zip(self.wall_objects.get(placement.id))
-            .is_some_and(|(lowered, behind)| {
-                let on_lowered = |wall| lowered.walls.contains_key(wall);
-                (behind.low_wall && lowered.all)
-                    || !(self.build_mode && behind.opening) && behind.walls.iter().any(on_lowered)
-            })
+    /// `door_stays` tells that live mode keeps the placement, a door, in sight.
+    fn behind_lowered_wall(
+        &self,
+        placement: &Placement,
+        lowered: &LoweredWalls,
+        door_stays: bool,
+    ) -> bool {
+        if lowered.level != placement.level || self.is_held(placement) {
+            return false;
+        }
+        let Some(behind) = self.wall_objects.get(placement.id) else {
+            return false;
+        };
+        let door = behind.fills == Some(Fills::Door);
+        let stays = (self.build_mode && behind.fills.is_some()) || (door && door_stays);
+        let hides =
+            |wall| lowered.walls.contains_key(wall) && !(door && lowered.from_outer.contains(wall));
+        (behind.low_wall && lowered.all) || (!stays && behind.walls.iter().any(hides))
+    }
+
+    /// The owner of the slot a placement stands in.
+    fn parent(&self, id: u32) -> Option<u64> {
+        match self.live_parents.get(&id) {
+            Some(live) => *live,
+            None => self.saved_parents.get(&id).copied(),
+        }
+    }
+
+    /// The door that `placement` is, if its wall is down in the window and its rooms or
+    /// the scripts can keep it in sight.
+    fn live_door(&self, placement: &Placement, lowered: &LoweredWalls) -> Option<(u64, LiveDoor)> {
+        let live = &self.live_doors;
+        if !live.window || live.rule == 0 || lowered.level != placement.level {
+            return None;
+        }
+        let behind = self.wall_objects.get(placement.id)?;
+        if behind.fills != Some(Fills::Door)
+            || !(behind.walls.iter()).any(|wall| lowered.walls.contains_key(wall))
+        {
+            return None;
+        }
+        let guid = placement.native_id?;
+        let known = live.doors.get(&guid).copied();
+        Some((
+            guid,
+            known.unwrap_or_else(|| LiveDoor {
+                stays: !self.behind_walls.contains(&placement.id),
+                answered: false,
+            }),
+        ))
     }
 
     /// Placements out of sight with the lowered walls: the wall objects themselves, what
     /// stands in their slots, and so on down.
-    fn hidden_with_walls(&self) -> BTreeSet<u32> {
+    fn hidden_with_walls(&mut self, lowered: &LoweredWalls) -> BTreeSet<u32> {
         let mut hidden = BTreeSet::new();
-        if self.lowered_walls.is_none() {
-            return hidden;
-        }
         let mut owners = BTreeSet::new();
+        let mut attached = Vec::new();
+        let mut doors = BTreeMap::new();
         for placement in &self.placements {
-            if self.behind_lowered_wall(placement) {
+            let door = self.live_door(placement, lowered);
+            doors.extend(door);
+            let stays = match (door, placement.native_id) {
+                (Some((_, door)), _) => door.stays,
+                (None, Some(guid)) => !self.live_doors.window && self.live_doors.stays(guid),
+                (None, None) => false,
+            };
+            if self.behind_lowered_wall(placement, lowered, stays) {
                 hidden.insert(placement.id);
                 owners.extend(placement.native_id);
+            } else if let Some(parent) = self.parent(placement.id) {
+                if !self.is_held(placement) {
+                    attached.push((placement.id, placement.native_id, parent));
+                }
             }
         }
-        let parent = |id: u32| match self.live_parents.get(&id) {
-            Some(live) => *live,
-            None => self.saved_parents.get(&id).copied(),
-        };
-        let attached: Vec<_> = (self.placements.iter())
-            .filter(|placement| !self.is_held(placement))
-            .filter_map(|placement| Some((placement, parent(placement.id)?)))
-            .collect();
+        if self.live_doors.window {
+            self.live_doors.doors = doors;
+        }
         loop {
             let before = hidden.len();
-            for (placement, parent) in &attached {
-                if owners.contains(parent) && hidden.insert(placement.id) {
-                    owners.extend(placement.native_id);
+            for &(id, native_id, parent) in &attached {
+                if owners.contains(&parent) && hidden.insert(id) {
+                    owners.extend(native_id);
                 }
             }
             if hidden.len() == before {
@@ -902,8 +1039,70 @@ impl LotObjects {
         self.gates = ids;
     }
 
-    pub(super) fn set_hidden_doors(&mut self, ids: BTreeSet<u32>) {
-        self.hidden_doors = ids;
+    pub(super) fn set_stairs(&mut self, ids: BTreeSet<u32>) {
+        self.stairs = ids;
+    }
+
+    /// Adds a level sheet for every tree crown and stair piece near the
+    /// camera: the objects that keep rain out. A drawn tree is one upright
+    /// rectangle, which covers nothing, so its crown is a disc over its box.
+    pub(super) fn rain_sheets(
+        &self,
+        frame: &ObjectFrame,
+        eye: [f32; 3],
+        sheets: &mut Vec<[[f32; 3]; 3]>,
+    ) {
+        let mut fan = |corners: &[[f32; 3]]| {
+            let [low, high] = [f32::min, f32::max].map(|pick| {
+                (corners.iter().copied())
+                    .reduce(|a, b| std::array::from_fn(|axis| pick(a[axis], b[axis])))
+                    .unwrap_or(eye)
+            });
+            if PrecipitationDraw::covers(eye, [low, high]) {
+                let pairs = corners[1..].windows(2);
+                sheets.extend(pairs.map(|pair| [corners[0], pair[0], pair[1]]));
+            }
+        };
+        for placement in &self.placements {
+            if self.materials.suppressed(placement.native_id) {
+                continue;
+            }
+            let Some(model) = frame.models.get(&placement.key) else {
+                continue;
+            };
+            let crown = match model.lods.as_slice() {
+                [lod] => lod.vertical_billboard.as_ref(),
+                _ => None,
+            };
+            if let Some(crown) = crown {
+                // The box of the tree itself: one round the turned tree is wider.
+                let [low, high] = crown.culling_bounds(Vec3::ZERO, 0., placement.scale);
+                let [x, z] = [0, 2].map(|axis| [low[axis], high[axis]]);
+                let turned = Instance::new(placement.position.to_array(), 1., placement.yaw);
+                fan(&std::array::from_fn::<_, CROWN_CORNERS, _>(|corner| {
+                    let (sin, cos) = (corner as f32 / CROWN_CORNERS as f32 * TAU).sin_cos();
+                    let at = |[low, high]: [f32; 2], side| (low + high + side * (high - low)) / 2.;
+                    turned.transform_point([at(x, cos), high[1], at(z, sin)])
+                }));
+            } else if self.stairs.contains(&placement.id) {
+                let mut points = (model.lods.iter().take(1))
+                    .flat_map(|lod| &lod.mesh.vertices)
+                    .map(|vertex| Vec3::from_array(vertex.position));
+                let Some(first) = points.next() else {
+                    continue;
+                };
+                let (low, high) = points.fold((first, first), |(low, high), at| {
+                    (low.min(at), high.max(at))
+                });
+                let corners = [
+                    [low.x, low.z],
+                    [high.x, low.z],
+                    [high.x, high.z],
+                    [low.x, high.z],
+                ];
+                fan(&corners.map(|[x, z]| placement.transform.transform_point([x, high.y, z])));
+            }
+        }
     }
 
     /// The dynamically published tail has its own lifetime. Discard
@@ -913,7 +1112,7 @@ impl LotObjects {
         self.placements.drain(..end);
         self.wall_objects.clear();
         self.saved_parents.clear();
-        self.hidden_doors.clear();
+        self.live_doors.doors.clear();
         self.switching_lods.clear();
     }
 
@@ -962,6 +1161,13 @@ impl LotObjects {
             ))
         };
         self.placements.iter().filter_map(tree).collect()
+    }
+
+    /// Placement ID and owner.
+    #[cfg(test)]
+    pub(super) fn owner(&self, index: usize) -> Option<(u32, u64)> {
+        let placement = &self.placements[index];
+        Some((placement.id, placement.native_id?))
     }
 
     #[cfg(test)]
@@ -1104,7 +1310,11 @@ impl LotObjects {
         });
         let faded_at = self.trees_faded_at.replace(now).unwrap_or(now);
         let assets = FrameAssets {
-            fade: Some(now.saturating_duration_since(faded_at)),
+            fade: Some(if self.trees_settled {
+                Duration::MAX
+            } else {
+                now.saturating_duration_since(faded_at)
+            }),
             ..assets
         };
         let (frame, main_images) =
@@ -1204,7 +1414,6 @@ impl LotObjects {
         }
         let mut grouped = BTreeMap::new();
         let mut tree_opacity = std::mem::take(&mut self.tree_opacity);
-        let behind_walls = self.hidden_with_walls();
         for (placement_index, placement) in self.placements.iter().enumerate() {
             let model = frame.models.get(&placement.key);
             let primary = if model.is_some() {
@@ -1225,9 +1434,8 @@ impl LotObjects {
             }
             let faded = self.materials.opacity(placement.native_id);
             let status = if levels.is_some_and(|levels| !levels.contains(&placement.level))
-                || behind_walls.contains(&placement.id)
+                || self.behind_walls.contains(&placement.id)
                 || self.gates.contains(&placement.id)
-                || self.hidden_doors.contains(&placement.id)
                 || (!self.focus_visible && placement.allow_hiding)
                 || !self.lot_visible[usize::from(!placement.in_room)]
                 || self.materials.suppressed(placement.native_id)
@@ -1244,6 +1452,7 @@ impl LotObjects {
                     [lod] => lod.vertical_billboard.as_ref(),
                     _ => None,
                 };
+                let kind = model.lods[0].key;
                 if let Some(atlas) = atlas {
                     // Trees out of view fade too, so none appears half-faded.
                     let by_distance = self.tree_fading.by_distance(
@@ -1278,15 +1487,16 @@ impl LotObjects {
                     };
                     if let Some((atlas, grown, gpu)) = grown {
                         let closeness = self.tree_fading.closeness(atlas.plant_type, distance);
-                        match gpu.plant_state(placement.key) {
+                        match gpu.plant_state(kind) {
                             _ if closeness <= 0. => {}
                             PlantState::Ready => {
                                 let (portions, share) = grown.portions(closeness);
                                 picture = share;
                                 plant_status = ObjectStatus::Ready;
                                 frame.plants.instances.push(PlantInstance {
-                                    kind: placement.key,
+                                    kind,
                                     placement_index,
+                                    distance,
                                     transform: placement.transform,
                                     portions,
                                     opacity: opacity * faded,
@@ -1296,7 +1506,7 @@ impl LotObjects {
                                 if state == PlantState::Waiting {
                                     plant_status = ObjectStatus::Loading;
                                 }
-                                frame.plants.want(placement.key, grown, distance, state);
+                                frame.plants.want(kind, grown, distance, state);
                             }
                         }
                     }
@@ -1364,9 +1574,9 @@ impl LotObjects {
                             model: placement.key,
                             transform,
                             placement_index,
-                            opacity: opacity * faded * picture,
+                            opacity: opacity * faded,
                             clickable,
-                            pick_only: picture <= 0.,
+                            picture,
                             distance,
                         },
                     );
@@ -1396,7 +1606,7 @@ impl LotObjects {
                             placement_index,
                             opacity: faded,
                             clickable: true,
-                            pick_only: false,
+                            picture: 1.,
                             distance: eye.distance(placement.position),
                         },
                     );
@@ -2094,6 +2304,88 @@ mod tests {
     }
 
     #[test]
+    fn crowns_and_stairs_cover_the_rain_but_other_objects_do_not() -> Result<()> {
+        use crate::lot_data::{demo, installed::vegetation::VerticalBillboard};
+        let tree = |key: Tgi| key.instance == 0x7777;
+        let mut server = AssetServer::new(Vfs::new(Vec::new())?, 1, 8 * 1024 * 1024)?;
+        server.register(move |_, key| {
+            let mut lods = demo::model(if tree(key) {
+                demo::courtyard().objects[0].model.0
+            } else {
+                key
+            })?
+            .context("demo model")?;
+            lods.truncate(1);
+            // An upright rectangle, three metres wide and five high.
+            let bounds = [[-1., 0., -1.], [2., 5., 1.]];
+            lods[0].vertical_billboard = tree(key).then(|| VerticalBillboard::of_bounds(bounds));
+            Ok(LoadedAsset::new(ObjectModel { lods, radius: 5. }, 1))
+        })?;
+        let mut lot = demo::courtyard();
+        lot.objects.truncate(1);
+        let mut object = lot.objects[0].clone();
+        (object.position, object.yaw, object.scale) = ([6., 0.5, 7.], 0., 1.);
+        let mut plant = object.clone();
+        plant.id += 1;
+        plant.model.0.instance = 0x7777;
+        plant.position = [20., 1., 7.];
+        lot.objects = vec![object, plant];
+        // The tree turns, and its crown with it.
+        lot.objects[1].yaw = TAU / 4.;
+        let mut objects = LotObjects::new(&lot, 32.)?;
+        let eye = [12., 2., 7.];
+        let camera = CameraView::look_at(eye, [12., 2., 6.], 1., [0.1, 40.])?;
+        let start = Instant::now();
+        let mut frame = objects.update(&server, &camera);
+        while frame.models.len() < 2 {
+            ensure!(start.elapsed() < Duration::from_secs(5), "no models");
+            std::thread::sleep(Duration::from_millis(1));
+            frame = objects.update(&server, &camera);
+        }
+        let area = |[a, b, c]: [[f32; 3]; 3]| {
+            ((b[0] - a[0]) * (c[2] - a[2]) - (c[0] - a[0]) * (b[2] - a[2])).abs() / 2.
+        };
+        let mut crown = Vec::new();
+        objects.rain_sheets(&frame, eye, &mut crown);
+        let top = objects.placements[1].position.y + 5.;
+        // The view does not hold the tree, and it covers all the same.
+        assert_eq!(crown.len(), CROWN_CORNERS - 2);
+        assert!(crown.iter().flatten().all(|corner| corner[1] == top));
+        let ellipse = TAU / 2. * 1.5 * 1.;
+        let covered: f32 = crown.iter().copied().map(area).sum();
+        assert!((0.95..1.).contains(&(covered / ellipse)), "{covered}");
+        let edges = |axis: usize| {
+            [f32::min, f32::max].map(|pick| {
+                (crown.iter().flatten().map(|corner| corner[axis]))
+                    .reduce(pick)
+                    .unwrap()
+            })
+        };
+        for (edge, wanted) in [(edges(0), [19., 21.]), (edges(2), [5., 8.])] {
+            assert!((edge[0] - wanted[0]).abs() < 1e-4, "{edge:?}");
+            assert!((edge[1] - wanted[1]).abs() < 1e-4, "{edge:?}");
+        }
+        objects.placements[1].yaw = 0.6;
+        let mut turned = Vec::new();
+        objects.rain_sheets(&frame, eye, &mut turned);
+        let same: f32 = turned.into_iter().map(area).sum();
+        assert!((same - covered).abs() < 1e-3, "{same} {covered}");
+        let mut far = Vec::new();
+        objects.rain_sheets(&frame, [120., 2., 7.], &mut far);
+        assert!(far.is_empty());
+        // The same object as a piece of stairs is a level sheet over its box.
+        objects.set_stairs(BTreeSet::from([lot.objects[0].id]));
+        let mut sheets = Vec::new();
+        objects.rain_sheets(&frame, eye, &mut sheets);
+        assert_eq!(sheets.len(), crown.len() + 2);
+        let step = &sheets[..2];
+        assert!(step.iter().copied().map(area).all(|area| area > 0.));
+        let top = step[0][0][1];
+        assert!(top > 0.5 && step.iter().flatten().all(|corner| corner[1] == top));
+        Ok(())
+    }
+
+    #[test]
     fn focus_visibility_only_hides_eligible_instances_and_preserves_wall_filtering() -> Result<()> {
         use crate::lot_data::demo;
         let server = demo::open_assets(
@@ -2152,6 +2444,7 @@ mod tests {
             Some(LoweredWalls {
                 level,
                 walls: BTreeMap::from([(wall, [true, false])]),
+                from_outer: BTreeSet::new(),
                 all,
             })
         };

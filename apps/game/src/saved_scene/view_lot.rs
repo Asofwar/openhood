@@ -790,6 +790,7 @@ mod tests {
                 }
                 gpu.last_view = Some(LastView {
                     lot: shown,
+                    door_rule: 0,
                     camera: None,
                     focus: None,
                     live_view: None,
@@ -814,7 +815,7 @@ mod tests {
                     before = Some((shown, picture(&gpu)?));
                 }
                 if let Some(arrived) = arrived.filter(|_| shown == stop) {
-                    let &mut (at, left) = switched.get_or_insert((arrived.elapsed(), 120));
+                    let &mut (at, left) = switched.get_or_insert((arrived.elapsed(), 400));
                     switched = Some((at, left - 1));
                     if left > 0 {
                         thread::sleep(PACE.saturating_sub(begin.elapsed()));
@@ -865,6 +866,40 @@ mod tests {
             from = to;
         }
 
+        // An edit of the shown home takes its reflection again.
+        let budget = gpu.object_budget;
+        for bytes in [super::super::ASSET_BUDGET as u64, budget] {
+            let (_, lot, _) = gpu.lots.get_mut(&shown).context("no lot is shown")?;
+            lot.set_object_gpu_budget(bytes);
+            let mut rounds = Vec::new();
+            for _ in 0..4 {
+                let (_, lot, _) = gpu.lots.get_mut(&shown).context("no lot is shown")?;
+                let mut hidden = oh_world::lot_weather::Snapshot::default();
+                hidden.environment.show_exterior = 0;
+                lot.set_weather(hidden);
+                lot.set_weather(Default::default());
+                let mut frames = Vec::new();
+                for _ in 0..60 {
+                    let begin = Instant::now();
+                    ensure!(gpu.redraw()?, "the window was not drawn");
+                    frames.push(begin.elapsed());
+                    thread::sleep(PACE.saturating_sub(begin.elapsed()));
+                }
+                rounds.push(frames);
+            }
+            // The first round also changes the budget.
+            for mut frames in rounds.into_iter().skip(1) {
+                frames.sort_unstable();
+                eprintln!(
+                    "reflection again, {} MiB: median {:.1?}, longest {:.1?}",
+                    bytes >> 20,
+                    frames[frames.len() / 2],
+                    &frames[frames.len() - 7..],
+                );
+            }
+            memory(&gpu, "  after it")?;
+        }
+
         // The followed Sim is on another lot: the window's camera goes there.
         let other = *selections.keys().find(|&&lot| lot != home).unwrap();
         let place = center(&view, other);
@@ -907,6 +942,7 @@ mod tests {
             );
             gpu.last_view = Some(LastView {
                 lot: shown,
+                door_rule: 0,
                 camera: None,
                 focus: model,
                 live_view: None,

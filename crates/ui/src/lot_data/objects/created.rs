@@ -204,7 +204,7 @@ impl LotObjects {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Behind, Contact, WallObjects};
+    use super::super::{Behind, Contact, Fills, WallObjects};
     use super::*;
 
     #[test]
@@ -305,12 +305,12 @@ mod tests {
         let mut walls = WallObjects::new(&lot, &[]);
         let contact = Contact {
             lines: vec![[[-0.5, 0.5], [0.5, 0.5]]],
-            opening: true,
+            fills: Some(Fills::Window),
         };
         walls.learn(window.key, || Some(contact));
         let behind = Behind {
             walls: vec![4],
-            opening: true,
+            fills: Some(Fills::Window),
             ..Behind::default()
         };
         walls.insert_saved(window.id, behind);
@@ -344,10 +344,11 @@ mod tests {
             objects.set_lowered_walls(Some(super::super::LoweredWalls {
                 level,
                 walls: BTreeMap::from([(wall, [false; 2])]),
+                from_outer: BTreeSet::new(),
                 all: true,
             }));
             let id = objects.placements[index].id;
-            objects.hidden_with_walls().contains(&id)
+            objects.behind_walls.contains(&id)
         })
     }
 
@@ -367,6 +368,111 @@ mod tests {
         objects.set_created_models(&[placed(&window, 77, 5.5)])?;
         objects.set_created_models(&[])?;
         assert_eq!(hidden_by(&mut objects, 0), [true, false]);
+        Ok(())
+    }
+
+    /// Lowers the wall 4, which slopes down from an outer wall if `outer`, and tells
+    /// whether the first placement hides.
+    fn hides(objects: &mut LotObjects, raised: [bool; 2], outer: bool) -> bool {
+        objects.set_lowered_walls(Some(super::super::LoweredWalls {
+            level: objects.placements[0].level,
+            walls: BTreeMap::from([(4, raised)]),
+            from_outer: outer.then_some(4).into_iter().collect(),
+            all: false,
+        }));
+        objects.behind_walls.contains(&objects.placements[0].id)
+    }
+
+    /// Makes the saved window of `window_between_walls` a door.
+    fn door_between_walls() -> Result<LotObjects> {
+        let (mut objects, window) = window_between_walls()?;
+        let mut walls = objects.wall_objects.clone();
+        let door = Behind {
+            fills: Some(Fills::Door),
+            ..walls.get(window.id).unwrap().clone()
+        };
+        walls.insert_saved(window.id, door);
+        objects.set_wall_objects(walls);
+        Ok(objects)
+    }
+
+    #[test]
+    fn a_door_stays_where_its_wall_slopes_down_from_an_outer_wall() -> Result<()> {
+        let (mut window, _) = window_between_walls()?;
+        let mut door = door_between_walls()?;
+        for raised in [[true, false], [false, true]] {
+            assert!(!hides(&mut door, raised, true));
+            assert!(hides(&mut door, raised, false));
+            assert!(hides(&mut window, raised, true));
+        }
+        assert!(hides(&mut door, [false; 2], false));
+        Ok(())
+    }
+
+    #[test]
+    fn a_door_keeps_what_it_showed_until_its_answer_comes() -> Result<()> {
+        let down = |door: &mut LotObjects| hides(door, [false; 2], false);
+        let waiting = |door: &LotObjects| door.waiting_doors().collect::<Vec<_>>();
+        let mut door = door_between_walls()?;
+        door.set_live_doors(Some(1), &[]);
+        assert!(waiting(&door).is_empty());
+        // The door was in sight when its wall went down.
+        assert!(!down(&mut door));
+        assert_eq!(waiting(&door), [77]);
+        door.set_live_doors(Some(1), &[(77, false)]);
+        for _ in 0..3 {
+            assert!(down(&mut door));
+            assert!(waiting(&door).is_empty());
+            door.set_live_doors(Some(1), &[]);
+        }
+        // A new rule asks again. The door does not flash until then.
+        door.set_live_doors(Some(2), &[]);
+        assert!(down(&mut door));
+        assert_eq!(waiting(&door), [77]);
+        door.set_live_doors(Some(2), &[(77, true)]);
+        assert!(!down(&mut door));
+        door.set_live_doors(Some(3), &[]);
+        assert!(!down(&mut door));
+        assert_eq!(waiting(&door), [77]);
+        // The same when the wall comes up and goes down again.
+        door.set_live_doors(Some(3), &[(77, false)]);
+        assert!(down(&mut door));
+        door.set_lowered_walls(None);
+        assert!(waiting(&door).is_empty());
+        // An answer that comes while the wall is up is of no use.
+        door.set_live_doors(Some(3), &[(77, false)]);
+        assert!(!down(&mut door));
+        assert_eq!(waiting(&door), [77]);
+        // Nobody is asked where every door hides. One that did stays hidden when the
+        // scripts begin to decide.
+        door.set_live_doors(Some(0), &[]);
+        assert!(down(&mut door));
+        assert!(waiting(&door).is_empty());
+        door.set_live_doors(Some(4), &[]);
+        assert!(down(&mut door));
+        assert_eq!(waiting(&door), [77]);
+        // Nobody is asked about a window.
+        let (mut window, _) = window_between_walls()?;
+        window.set_live_doors(Some(1), &[]);
+        assert!(down(&mut window));
+        assert!(waiting(&window).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_view_beside_the_window_leaves_the_doors_as_they_are() -> Result<()> {
+        let mut door = door_between_walls()?;
+        door.set_live_doors(Some(1), &[]);
+        assert!(!hides(&mut door, [false; 2], false));
+        door.set_live_doors(Some(1), &[(77, false)]);
+        // A detail view draws the whole lot with its walls up, or with others down.
+        door.set_live_doors(None, &[]);
+        door.set_lowered_walls(None);
+        assert!(hides(&mut door, [false; 2], false));
+        assert_eq!(door.waiting_doors().count(), 0);
+        door.set_live_doors(Some(1), &[]);
+        assert!(hides(&mut door, [false; 2], false));
+        assert_eq!(door.waiting_doors().count(), 0);
         Ok(())
     }
 
@@ -423,7 +529,7 @@ mod tests {
         };
         let contact = Contact {
             lines: vec![[[-0.5, 0.5], [0.5, 0.5]]],
-            opening: false,
+            fills: None,
         };
         objects.learn_wall_object(painting, || Some(contact));
         let node = CreatedPlacement {
