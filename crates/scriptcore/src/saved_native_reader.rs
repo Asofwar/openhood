@@ -2645,6 +2645,22 @@ pub(super) fn stage_script(object: StagedObject, script: CreatedScript) -> Resul
     Ok(())
 }
 
+/// Marks a staged object that has no Script component. The simulator never
+/// lists it, no proxy lookup finds it, and its destruction retires no proxy.
+#[cfg(native_stubs)]
+pub(super) fn stage_without_script(object: StagedObject) -> Result<()> {
+    let mut readers = READERS
+        .lock()
+        .map_err(|_| anyhow!("native reader lock was poisoned"))?;
+    let reader = readers
+        .active
+        .as_mut()
+        .filter(|reader| reader.handle == object.reader)
+        .context("the staged object's world has changed")?;
+    reader.disabled_scripts.insert(object.guid);
+    Ok(())
+}
+
 #[cfg(any(native_stubs, test))]
 pub(crate) fn initialization_complete(guid: u64) -> i8 {
     // Missing and already-published proxies have no outstanding creation.
@@ -2987,7 +3003,7 @@ fn release_sacs_drivers(reader: &mut Reader, guid: u64) {
 }
 
 #[cfg(any(native_stubs, test))]
-fn can_get_proxy(guid: u64, pre_init: bool) -> bool {
+pub(crate) fn can_get_proxy(guid: u64, pre_init: bool) -> bool {
     // Managed portal lock handlers look up two proxies per question; a
     // read leaves the batch of questions open.
     let Ok(readers) = READERS.read() else {
