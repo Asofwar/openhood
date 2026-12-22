@@ -1180,7 +1180,9 @@ fn a_laptop_on_a_counter_leaves_queries_and_searches_answered() {
 /// and both calls have an answer.
 #[test]
 fn an_object_just_outside_the_edge_of_a_lot_stands_on_no_lot() {
-    use crate::saved_native_reader::{component_queries::tomb_room, object_height_above_floor};
+    use crate::saved_native_reader::{
+        component_queries::tomb_room, manager_for_position, object_height_above_floor,
+    };
     let mut water = words(&[1, 7, 5]);
     water.extend(words(&[0; 35]));
     let water = (oh_formats::lot::floors::terrain_grid_key(LOT), water);
@@ -1195,7 +1197,12 @@ fn an_object_just_outside_the_edge_of_a_lot_stands_on_no_lot() {
             let answer = (object_height_above_floor(7), tomb_room(7));
             assert_eq!(answer, (height, room), "{x}");
             let readers = READERS.lock().unwrap();
-            let refused = &readers.active.as_ref().unwrap().unimplemented;
+            let reader = readers.active.as_ref().unwrap();
+            let routing = reader.routing.as_ref();
+            let global = reader.global_object_group;
+            let manager = manager_for_position(global, &reader.lot_ids, routing, 0, [x, 6., 1.]);
+            assert_eq!(manager, Some(if room == 0 { LOT } else { global }), "{x}");
+            let refused = &reader.unimplemented;
             assert_eq!(refused.len(), 0, "{x} {refused:?}");
         });
     }
@@ -1243,6 +1250,139 @@ fn a_book_let_go_by_a_sim_is_an_object_of_the_lot() {
         assert_eq!(object_manager_id(BOOK), global);
         // The global manager compares only whether the room is the asked one.
         assert_eq!([-1, 0, 1, 26].map(on_lot), [true, true, false, false]);
+    });
+}
+
+/// The place is that of the own world point: none on the street, also for an
+/// object of the lot's own manager, and the floor of the carrier for a Sim.
+#[test]
+#[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+fn a_released_object_or_sim_is_where_it_stands() {
+    use crate::saved_native_reader::{
+        detach_from_parent, lot_roster, move_object_to_manager, object_location, object_manager_id,
+        set_object_position, slot_links, QueryKind,
+    };
+    const BOOK: u64 = 0x880F_00E0_9462_A990;
+    const CHILD: u64 = 0x8B09_0051_4BB8_1540;
+    const HOME: u64 = 0xAE66_0050_4969_0AF0;
+    const CARRY: u32 = 0x2688_AAC9;
+    const INSIDE: [f32; 3] = [969.278, 11.722_595, 1692.3269];
+    const STREET: [f32; 3] = [1422.764, 10.98175, 1575.4402];
+    with_p01(|_| {
+        move_object_to_manager(BOOK, HOME);
+        assert_eq!(object_manager_id(BOOK), HOME);
+        for id in [BOOK, CHILD] {
+            for (point, place) in [
+                (INSIDE, (HOME, 1, 26)),
+                (STREET, (0, i32::MAX, -1)),
+                (INSIDE, (HOME, 1, 26)),
+            ] {
+                detach_from_parent(id);
+                set_object_position(ACTIVE_SIM, INSIDE);
+                assert_eq!(slot_links::attach_to_slot(id, ACTIVE_SIM, CARRY, 0, 0), 0);
+                set_object_position(ACTIVE_SIM, point);
+                let manager = object_manager_id(id);
+                assert_eq!(detach_from_parent(id), 1);
+                assert_eq!(object_location(id), Some(place), "{id:X} {point:?}");
+                assert_eq!(object_manager_id(id), manager);
+                let listed = |room| {
+                    let kind = QueryKind::Collect;
+                    let found = lot_roster::lot_query_candidates(HOME, room, kind).unwrap();
+                    assert_eq!(found.uncertain, [0; 0], "{room}");
+                    found.confirmed.contains(&id)
+                };
+                // The lot's manager lists all it holds, wherever it stands,
+                // unless a room is asked for.
+                let (home, own) = (place.0 == HOME, manager == HOME);
+                let lists = [-1, 26].map(listed);
+                assert_eq!(lists, [home || own, home && own], "{id:X} {point:?}");
+            }
+        }
+    });
+}
+
+/// A lot whose floors cannot be read leaves a released object the place it
+/// had with its holder and counts the refusal.
+#[test]
+fn a_release_on_an_unreadable_lot_is_refused_by_name() {
+    use crate::saved_native_reader::{detach_from_parent, SavedPlacedLocation};
+    let mut rooms = words(&[1, 6, 4, 1]);
+    rooms.extend([0; 6 * 4 * 8]);
+    let rooms = (oh_formats::lot::rooms::definition_key(LOT, 1), rooms);
+    for missing in [None, Some(oh_formats::lot::floors::height_grid_key(LOT))] {
+        let refused = usize::from(missing.is_some());
+        let scene = Scene {
+            sim: [2., 5., 1.],
+            missing,
+            replaced: vec![rooms.clone()],
+            ..Scene::default()
+        };
+        with_lot_scene(FRAME, false, &scene, |_| {
+            hold(8, 9, false, [0.; 3], None);
+            let old = SavedPlacedLocation {
+                lot: LOT,
+                level: 1,
+                room: Some(3),
+            };
+            {
+                let mut readers = READERS.lock().unwrap();
+                let reader = readers.active.as_mut().unwrap();
+                reader.locations.insert(8, old);
+            }
+            assert_eq!(detach_from_parent(8), 1);
+            let readers = READERS.lock().unwrap();
+            let reader = readers.active.as_ref().unwrap();
+            let counted = reader.unimplemented.get("OnObjectLotUpdate");
+            assert_eq!(counted.copied().unwrap_or(0), refused);
+            let placed = &reader.locations[&8];
+            assert_eq!((placed.lot, placed.level), (LOT, refused as i32));
+        });
+    }
+}
+
+/// A point has one lot, whoever asks: at every edge of every saved lot the
+/// manager of a point is the lot that the lot's own frame gives.
+#[test]
+#[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+fn the_manager_of_a_point_is_the_lot_of_the_frame_at_every_edge() {
+    use crate::saved_native_reader::{manager_for_position, saved_frame_lot};
+    with_p01(|_| {
+        let points: Vec<[f32; 3]> = {
+            let readers = READERS.lock().unwrap();
+            let routing = readers.active.as_ref().unwrap().routing.as_ref().unwrap();
+            let lots = routing.lots.iter().flat_map(|lot| {
+                let [_, _, width, depth] = lot.local_bounds().map(|v| v - 0.5);
+                (-60..=60_i16).flat_map(move |i| {
+                    let step = f32::from(i);
+                    let off = step.signum() * (step.abs() / 60.).powi(3) * 0.4;
+                    let along = (step + 60.) / 120.;
+                    let [x, z] = [along * width, along * depth];
+                    [[off, z], [width + off, z], [x, off], [x, depth + off]]
+                        .map(|[x, z]| lot.local_to_world([x, 0., z]))
+                })
+            });
+            lots.collect()
+        };
+        let mut matrix_differs = 0;
+        for &point in &points {
+            let frame = saved_frame_lot(point)
+                .ok()
+                .map(|lot| lot.map(|(_, lot)| lot));
+            let readers = READERS.lock().unwrap();
+            let reader = readers.active.as_ref().unwrap();
+            let global = reader.global_object_group;
+            let routing = reader.routing.as_ref();
+            let manager = manager_for_position(global, &reader.lot_ids, routing, 0, point);
+            let manager = manager.map(|lot| Some(lot).filter(|&lot| lot != global));
+            assert_eq!(manager, frame, "{point:?}");
+            let by_matrix = routing.unwrap().lots.iter().find(|lot| {
+                let [x, _, z] = lot.world_to_local(point);
+                let [_, _, width, depth] = lot.local_bounds().map(|v| v - 0.5);
+                (0.0..=width).contains(&x) && (0.0..=depth).contains(&z)
+            });
+            matrix_differs += usize::from(Some(by_matrix.map(|lot| lot.id())) != frame);
+        }
+        assert!(matrix_differs > 0);
     });
 }
 

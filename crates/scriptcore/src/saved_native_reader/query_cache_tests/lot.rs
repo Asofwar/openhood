@@ -889,7 +889,7 @@ fn a_visitor_stands_in_the_way_on_the_other_lot() -> anyhow::Result<()> {
     let _fixture = TEST_WORLD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let _slots = mount_stage_slots()?;
+    let _resources = mount_stage_and_lots(&[(5, 30.), (99, 399.5)])?;
     let mounted = mount_owner_stage_and_sim(Default::default())?;
     let set_place = |lot, level| {
         let mut readers = READERS.lock().unwrap();
@@ -1081,7 +1081,7 @@ fn a_visit_to_an_unread_lot_refuses_only_there_and_ends_at_home() -> anyhow::Res
     let _fixture = TEST_WORLD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let _slots = mount_stage_slots()?;
+    let _resources = mount_stage_and_lots(&[(5, 30.)])?;
     let mounted = mount_owner_stage_and_sim(Default::default())?;
     {
         let mut readers = READERS.lock().unwrap();
@@ -1110,8 +1110,9 @@ fn a_visit_to_an_unread_lot_refuses_only_there_and_ends_at_home() -> anyhow::Res
     };
     assert_eq!(clear_floors, [true; 2]);
     detach_from_parent(17);
-    move_to(30.5);
-    assert_outline(&shape_outline(), &shifted(0.5));
+    set_position_of(17, [30.5, 0., 40.5]);
+    // It keeps the quarter turn of the slot.
+    assert_outline(&shape_outline(), &outline_on_the_stage());
     assert!(walk_known(400., 40.5));
     assert!(mounted.unsupported_calls()?.is_empty());
     Ok(())
@@ -1266,7 +1267,7 @@ fn an_owner_on_a_vehicle_has_no_shape_until_it_is_taken_off() -> anyhow::Result<
     let _fixture = TEST_WORLD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let _slots = mount_stage_slots()?;
+    let _resources = mount_stage_and_lots(&[(5, 30.)])?;
     let steering = NativeSpatialComponents {
         steering: true,
         ..Default::default()
@@ -1354,7 +1355,7 @@ fn every_attachment_registers_the_shape_again() -> anyhow::Result<()> {
     let _fixture = TEST_WORLD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let _slots = mount_stage_slots()?;
+    let _resources = mount_stage_and_lots(&[(5, 30.)])?;
     let mounted = mount_owner_stage_and_sim(Default::default())?;
     attach_to(SIM);
     assert_unregistered();
@@ -1381,7 +1382,7 @@ fn a_rig_change_leaves_a_carried_owner_without_a_shape() -> anyhow::Result<()> {
     let _fixture = TEST_WORLD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let _slots = mount_stage_slots()?;
+    let _resources = mount_stage_and_lots(&[(5, 30.)])?;
     let mounted = mount_owner_stage_and_sim(Default::default())?;
     READERS
         .lock()
@@ -1452,7 +1453,7 @@ fn a_shape_below_the_attached_object_is_registered_again_too() -> anyhow::Result
     let _fixture = TEST_WORLD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let _slots = mount_stage_slots()?;
+    let _resources = mount_stage_and_lots(&[(5, 30.)])?;
     let mounted = mount_owner_stage_and_sim(Default::default())?;
     // Both slots together put the stage at (31, 41) on the lot and the owner
     // at (30, 45), half a turn round.
@@ -1484,7 +1485,7 @@ fn an_owner_let_go_outside_every_lot_has_no_shape_there() -> anyhow::Result<()> 
     let _fixture = TEST_WORLD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let _slots = mount_stage_slots()?;
+    let _resources = mount_stage_and_lots(&[(5, 30.)])?;
     let mounted = mount_owner_stage_and_sim(Default::default())?;
     {
         let mut readers = READERS.lock().unwrap();
@@ -1497,8 +1498,9 @@ fn an_owner_let_go_outside_every_lot_has_no_shape_there() -> anyhow::Result<()> 
     detach_from_parent(17);
     assert_unregistered();
     // Moved back onto its lot it is registered there.
-    move_to(30.5);
-    assert_outline(&shape_outline(), &shifted(0.5));
+    set_position_of(17, [30.5, 0., 40.5]);
+    // It keeps the quarter turn of the slot.
+    assert_outline(&shape_outline(), &outline_on_the_stage());
     assert!(mounted.unsupported_calls()?.is_empty());
     Ok(())
 }
@@ -2159,9 +2161,10 @@ fn a_loose_vehicle_leaves_its_footprint_on_the_parking_space() -> anyhow::Result
     other.guid = ELSEWHERE;
     other.managed_record = Some(ELSEWHERE as u32);
     let mut space = stage(Default::default());
-    for (stage, x) in [(&mut space, 30.25), (&mut other, 60.25)] {
+    for (stage, x) in [(&mut space, 26.5), (&mut other, 56.5)] {
         if let Some(transform) = &mut stage.transform {
-            transform.position = [x, 0., 40.25];
+            // Their slots stand on the lots.
+            transform.position = [x, 0., 39.5];
         }
     }
     let mounted = mount_shape_owner_as(vehicle(), 0, [space, other])?;
@@ -2178,7 +2181,7 @@ fn a_loose_vehicle_leaves_its_footprint_on_the_parking_space() -> anyhow::Result
     put(30.5);
     attach_to(STAGE);
     let parked = standing();
-    let on_the_space = outline_on_the_stage().map(|[x, z]| [x + 3.75, z + 0.75]);
+    let on_the_space = outline_on_the_stage();
     assert_outline(&parked.as_ref().unwrap().1, &on_the_space);
     // Out of the space and along the drive.
     detach_from_parent(17);

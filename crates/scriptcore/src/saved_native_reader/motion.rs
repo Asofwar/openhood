@@ -984,24 +984,44 @@ pub(super) fn locate_added(reader: &mut Reader, guid: u64, manager: u64, positio
 }
 
 /// A detached object gets its world pose set anew, and its Location takes the
-/// lot, floor and room there. Its manager stays: a book from an inventory that
-/// a Sim puts down still belongs to the global one. `None` for a Sim and
-/// outside every lot.
+/// lot, floor and room there; outside every lot it is on none. Its manager
+/// stays: a book from an inventory that a Sim puts down still belongs to the
+/// global one. The error names the check that could not decide the place.
 #[cfg(native_stubs)]
-pub(super) fn locate_detached(reader: &mut Reader, guid: u64) -> Option<SavedPlacedLocation> {
-    let object = reader.world.get(reader.world.handle_for_guid(guid)?)?;
-    let (group, location) = (object.group, object.location?);
-    if object.spatial.sim {
-        return None;
-    }
-    let position = object.world_position()?;
+pub(super) fn locate_detached(
+    reader: &mut Reader,
+    guid: u64,
+) -> Result<Option<SavedPlacedLocation>, String> {
+    let handle = reader.world.handle_for_guid(guid);
+    let Some(object) = handle.and_then(|handle| reader.world.get(handle)) else {
+        return Ok(None);
+    };
+    let Some(mut location) = object.location else {
+        return Ok(None);
+    };
+    let group = object.group;
+    let position = object.world_position().ok_or("no_pose")?;
     let global = reader.global_object_group;
     let (lots, routing) = (&reader.lot_ids, reader.routing.as_ref());
-    let lot = manager_for_position(global, lots, routing, 0, position)?;
-    let (location, placed) = location_at(location, lot, global, position, false)?;
-    let placed = placed?;
-    reader.world.set_placement(guid, group, location)?;
-    Some(placed)
+    let lot = manager_for_position(global, lots, routing, 0, position).ok_or("lot")?;
+    // The place it had with its parent.
+    let resolved = reader.locations.get(&guid);
+    let on_lot = resolved.map_or_else(
+        || location.level != i32::MAX && lots.contains(&group),
+        |placed| placed.lot != 0,
+    );
+    if let Some(placed) = resolved.filter(|_| !on_lot) {
+        location.level = placed.level;
+    }
+    let (location, placed) = location_at(location, lot, global, position, on_lot)
+        .ok_or_else(|| format!("floor lot={lot:016X}"))?;
+    // An inventory object that never had a place stays without one.
+    let placed = placed.or_else(|| {
+        (on_lot || resolved.is_some()).then(|| SavedPlacedLocation::outside(location.level))
+    });
+    let set = reader.world.set_placement(guid, group, location);
+    set.ok_or("location")?;
+    Ok(placed)
 }
 
 /// Walls or floors of a lot changed under its objects. None of them moved, but
