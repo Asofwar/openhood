@@ -497,9 +497,6 @@ fn with_lanes<R>(
         return Err("unreadable");
     };
     let words = &saved.states[0];
-    if words.iter().any(|word| word & 5 == 5) {
-        return Err("saved_open_lane");
-    }
     if words.iter().all(|word| word & 1 == 0) {
         let lot = reader.locations.get(&guid).map(|placed| placed.lot);
         let routing = reader.routing.as_ref();
@@ -508,14 +505,17 @@ fn with_lanes<R>(
             .and_then(|(lot, r)| r.modular_stair(lot, guid));
         return stair.map_or(Err("unknown_areas"), |_| apply(None));
     }
-    // Build/Buy authors the areas anew after an edit, all of them disabled.
+    // Build/Buy authors the areas anew after an edit, and so does the load of
+    // a lot, all of them disabled whatever the saved words say.
     if !reader
         .lanes
         .get(&guid)
         .is_some_and(FootprintState::has_placement_area)
     {
         let mut saved = saved.clone();
-        let areas = super::rooms::lane_areas(reader, guid).map_err(|_| "no_slots")?;
+        let areas = super::rooms::lane_areas(reader, guid)
+            .map_err(|_| "no_slots")?
+            .ok_or("unknown_areas")?;
         saved.registered = true;
         saved.states = [areas.iter().map(|area| area.flags).collect(), Vec::new()];
         let areas = oh_formats::footprint::Footprint {

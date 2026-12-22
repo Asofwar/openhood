@@ -196,9 +196,13 @@ pub(crate) fn built_slots(object: u64) -> Result<Vec<oh_formats::lot::StaticSlot
     })
 }
 
-/// The placement areas around the slots of a platform or a pool.
+/// The placement areas around the slots of a platform or a pool; `None` for
+/// any other object.
 #[cfg(native_stubs)]
-pub(super) fn lane_areas(reader: &Reader, object: u64) -> Result<Vec<oh_formats::footprint::Area>> {
+pub(super) fn lane_areas(
+    reader: &Reader,
+    object: u64,
+) -> Result<Option<Vec<oh_formats::footprint::Area>>> {
     let package = crate::save_resource_scope::active_package()?;
     let package = package.as_deref().context("missing slot lot resources")?;
     let lot = reader.locations.get(&object).context("no lot")?.lot;

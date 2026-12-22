@@ -39,11 +39,16 @@ fn with_owner(
         };
         (key, bytes)
     });
+    let ground = if level == 0 {
+        created_shapes::open_ground()
+    } else {
+        Vec::new()
+    };
     let scene = Scene {
         generated: level == 0,
         basement: level < 0,
         furniture_level: level,
-        replaced: replaced.into_iter().collect(),
+        replaced: replaced.into_iter().chain(ground).collect(),
         ..Scene::default()
     };
     with_lot_scene([0., 5., 0., 0.], false, &scene, |package| {
@@ -66,6 +71,7 @@ fn with_owner(
                 room: Some(0),
             };
             reader.locations.insert(OWNER, placed);
+            reader.lot_ids.insert(LOT);
             let [start, end] = ends;
             let portal = PortalCost {
                 owner: OWNER,
@@ -234,5 +240,88 @@ fn stairs_have_no_area_for_a_script_and_an_unknown_lane_is_refused() {
         let unchanged = footprints::ENABLE_UNCHANGED;
         assert_eq!(footprints::enable(OWNER, lane, true), unchanged);
         assert_eq!(refusals(), [(CALLS[0].to_owned(), 1)]);
+    });
+}
+
+/// The original builds the areas anew when it loads the lot.
+#[test]
+fn a_lane_that_was_open_in_the_save_is_closed() {
+    let platform = (managers::PLATFORMS_TYPE, 1);
+    let ends = [end(1.78, 0), end(2.18, 0)];
+    with_owner(Some(platform), &[6, 0xE, 5, 1], ends, 0, |package| {
+        let lane = name("Platform", "Outside");
+        let placed = || covers(package, OtherAreas::Placement, 1.8, 0);
+        let changed = footprints::ENABLE_CHANGED;
+        assert!(!placed());
+        assert!(covers(package, OtherAreas::Routing, 1.4, 0));
+        assert_eq!(footprints::is_enabled(OWNER, lane), 0);
+        assert_eq!(footprints::enable(OWNER, lane, true), changed);
+        assert!(placed());
+        assert_eq!(footprints::enable(OWNER, lane, false), changed);
+        assert!(!placed());
+        assert_eq!(refusals(), []);
+    });
+}
+
+#[test]
+fn the_areas_follow_their_owner_its_lanes_and_its_end() {
+    use crate::saved_native_reader::{destroy_saved, set_object_position};
+    let platform = (managers::PLATFORMS_TYPE, 1);
+    let ends = [end(1.78, 0), end(2.18, 0)];
+    with_owner(Some(platform), &[6, 0xE, 1, 1], ends, 0, |package| {
+        let lane = name("Platform", "Outside");
+        let placed = || [1.3, 2.2, 3.2].map(|x| covers(package, OtherAreas::Placement, x, 0));
+        let changed = footprints::ENABLE_CHANGED;
+        let portals = |run: &dyn Fn(&mut crate::saved_world_routing::SavedWorldRouting)| {
+            let mut readers = READERS.lock().unwrap();
+            run(readers.active.as_mut().unwrap().routing.as_mut().unwrap());
+        };
+        let remove = || portals(&|routing| assert!(routing.remove_portals(LOT, OWNER)));
+
+        // An open area moves with its owner, which can move only without
+        // portals. The script still closes it then.
+        assert_eq!(footprints::enable(OWNER, lane, true), changed);
+        assert_eq!(placed(), [true, true, false]);
+        remove();
+        set_object_position(OWNER, [2., 5., 0.]);
+        assert_eq!(placed(), [false, false, true]);
+        set_object_position(OWNER, [1., 5., 0.]);
+        assert_eq!(footprints::enable(OWNER, lane, false), changed);
+
+        // The lane is gone with its portal, and another one has its own place.
+        let unchanged = footprints::ENABLE_UNCHANGED;
+        assert_eq!(footprints::enable(OWNER, lane, true), unchanged);
+        assert_eq!(refusals(), [(CALLS[0].to_owned(), 1)]);
+        portals(&|routing| {
+            let [start, end] = [end(2.78, 0), end(3.18, 0)];
+            let portal = PortalCost {
+                owner: OWNER,
+                start,
+                end,
+                cost: 6.,
+            };
+            assert!(routing.add_portal(LOT, portal));
+        });
+        assert_eq!(footprints::enable(OWNER, lane, true), changed);
+        assert_eq!(placed(), [false, false, true]);
+
+        remove();
+        READERS
+            .lock()
+            .unwrap()
+            .active
+            .as_mut()
+            .unwrap()
+            .pending_adds_started = true;
+        assert!(destroy_saved(OWNER).unwrap().is_some());
+        assert_eq!(placed(), [false; 3]);
+        assert!(READERS
+            .lock()
+            .unwrap()
+            .active
+            .as_ref()
+            .unwrap()
+            .lanes
+            .is_empty());
     });
 }

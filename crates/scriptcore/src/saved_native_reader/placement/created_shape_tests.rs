@@ -115,19 +115,24 @@ fn free(package: &Package, at: [f32; 3]) -> Result<bool, Unsupported> {
     free_on(package, 0, at)
 }
 
-fn with_floor(run: impl FnOnce(&Package)) {
-    // Every tile is outside, on both sides of its floor.
+/// What a lot needs to place a moved object: every tile is outside, on both
+/// sides of its floor.
+pub(super) fn open_ground() -> Vec<(Tgi, Vec<u8>)> {
     let mut rooms = words(&[1, 6, 4, 1]);
     rooms.extend([0; 6 * 4 * 8]);
     let mut water = words(&[1, 7, 5]);
     water.extend([0; 7 * 5 * 4]);
+    vec![
+        (lot::rooms::upper_scan_key(LOT), rooms),
+        (lot::floors::terrain_grid_key(LOT), water),
+    ]
+}
+
+fn with_floor(run: impl FnOnce(&Package)) {
     let scene = Scene {
         generated: true,
         unshaped: true,
-        replaced: vec![
-            (lot::rooms::upper_scan_key(LOT), rooms),
-            (lot::floors::terrain_grid_key(LOT), water),
-        ],
+        replaced: open_ground(),
         ..Scene::default()
     };
     with_lot_scene([0., 5., 0., 0.], false, &scene, |package| {
