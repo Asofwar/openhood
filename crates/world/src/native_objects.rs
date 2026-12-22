@@ -174,11 +174,22 @@ pub enum DynamicFootprintKind {
     },
 }
 
-/// Dynamic routing contours stored in the owner's Transform frame as XZ points.
+/// A dynamic contour in the owner's Transform frame.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DynamicContour {
+    /// XZ points.
+    pub points: Vec<[f32; 2]>,
+    /// What the contour does.
+    pub kind: DynamicFootprintKind,
+    /// Levels from the owner up to the contour. `None` when it is not known.
+    pub level_offset: Option<i8>,
+}
+
+/// The dynamic contours of one owner.
 #[derive(Component, Default)]
 struct DynamicFootprints {
-    private: Option<Vec<[f32; 2]>>,
-    discourage: Option<(Vec<[f32; 2]>, DynamicFootprintKind)>,
+    private: Option<DynamicContour>,
+    discourage: Option<DynamicContour>,
 }
 
 /// Route query context used by the native obstacle-type filter.
@@ -1134,6 +1145,7 @@ impl NativeObjects {
         owner: u64,
         kind: DynamicFootprintKind,
         vertices: &[[f32; 3]],
+        level_offset: Option<i8>,
     ) -> bool {
         self.bump_revision();
         if vertices.len() < 3 || vertices.iter().flatten().any(|value| !value.is_finite()) {
@@ -1145,7 +1157,7 @@ impl NativeObjects {
         let Some(pose) = self.world_pose(owner) else {
             return false;
         };
-        let local = vertices
+        let points = vertices
             .iter()
             .map(|vertex| {
                 let offset: [f32; 3] = std::array::from_fn(|i| vertex[i] - pose.position[i]);
@@ -1160,9 +1172,14 @@ impl NativeObjects {
         let mut footprints = entity
             .get_mut::<DynamicFootprints>()
             .expect("inserted dynamic footprints");
+        let contour = Some(DynamicContour {
+            points,
+            kind,
+            level_offset,
+        });
         match kind {
-            DynamicFootprintKind::Private => footprints.private = Some(local),
-            DynamicFootprintKind::Discourage { .. } => footprints.discourage = Some((local, kind)),
+            DynamicFootprintKind::Private => footprints.private = contour,
+            DynamicFootprintKind::Discourage { .. } => footprints.discourage = contour,
         }
         true
     }
@@ -1185,22 +1202,14 @@ impl NativeObjects {
         })
     }
 
-    /// The stored contour in the owner's frame, with its discourage flags.
-    pub fn dynamic_footprint(
-        &self,
-        owner: u64,
-        private: bool,
-    ) -> Option<(&[[f32; 2]], DynamicFootprintKind)> {
+    /// The stored contour of the owner.
+    pub fn dynamic_footprint(&self, owner: u64, private: bool) -> Option<&DynamicContour> {
         let entity = self.entity_for_handle(self.handle_for_guid(owner)?)?;
         let footprints = self.world.get::<DynamicFootprints>(entity)?;
         if private {
-            Some((
-                footprints.private.as_deref()?,
-                DynamicFootprintKind::Private,
-            ))
+            footprints.private.as_ref()
         } else {
-            let (points, kind) = footprints.discourage.as_ref()?;
-            Some((points, *kind))
+            footprints.discourage.as_ref()
         }
     }
 
@@ -2566,15 +2575,15 @@ mod tests {
             [0.0, 0.0, 3.0],
             [1.0, 0.0, 2.0],
         ];
-        assert!(!world.add_dynamic_footprint(1, discourage, &square[..2]));
-        assert!(!world.add_dynamic_footprint(9, discourage, &square));
-        assert!(!world.add_dynamic_footprint(2, discourage, &square));
-        assert!(world.add_dynamic_footprint(2, Private, &square));
-        assert!(world.add_dynamic_footprint(1, discourage, &square));
-        let (points, kind) = world.dynamic_footprint(1, false).context("contour")?;
-        assert_eq!(kind, discourage);
+        assert!(!world.add_dynamic_footprint(1, discourage, &square[..2], None));
+        assert!(!world.add_dynamic_footprint(9, discourage, &square, None));
+        assert!(!world.add_dynamic_footprint(2, discourage, &square, None));
+        assert!(world.add_dynamic_footprint(2, Private, &square, None));
+        assert!(world.add_dynamic_footprint(1, discourage, &square, Some(-1)));
+        let contour = world.dynamic_footprint(1, false).context("contour")?;
+        assert_eq!((contour.kind, contour.level_offset), (discourage, Some(-1)));
         let expected = [[0.0, 1.0], [-1.0, 0.0], [0.0, -1.0], [1.0, 0.0]];
-        for (point, expected) in points.iter().zip(expected) {
+        for (point, expected) in contour.points.iter().zip(expected) {
             assert!(
                 point
                     .iter()

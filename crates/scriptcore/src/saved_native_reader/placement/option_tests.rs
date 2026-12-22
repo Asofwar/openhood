@@ -233,6 +233,32 @@ fn an_area_stays_on_the_platform_of_its_centre() {
     });
 }
 
+/// Object flag 30, as on bookcases, keeps an object off platforms. Only the
+/// tested point counts, with or without own areas.
+#[test]
+fn a_catalog_flag_keeps_an_object_off_platforms() {
+    const PLATFORM: [f32; 3] = [3.5, 5., 2.5];
+    TEST_KINDS.with(|kinds| kinds.borrow_mut().insert(41, 5));
+    for (flags, on_platform) in [(0, YES), (0x4000_0000, NO)] {
+        for areas in [true, false] {
+            with_catalog([flags, 0, 0, 0, 0, 0], |object| {
+                if !areas {
+                    with_areas(object, vec![]);
+                }
+                for (options, spot, answer) in [
+                    (0, FREE_SPOT, YES),
+                    (0, PLATFORM, on_platform.clone()),
+                    (PLATFORM_WALLS, PLATFORM, on_platform.clone()),
+                    (PLATFORM_WALLS, [2.8, 5., 2.5], YES),
+                ] {
+                    let got = pose_answer(object, options, spot);
+                    assert_eq!(got, answer, "{flags:#x} {areas} {options:#x} {spot:?}");
+                }
+            });
+        }
+    }
+}
+
 #[test]
 fn a_floor_object_needs_a_flat_floor() {
     const SPOT: [f32; 3] = [0.5, 5., 2.5];
@@ -384,7 +410,7 @@ fn catalog_words_without_a_placement_rule_do_not_refuse_own_areas() {
         });
     }
     // Flags with a rule, or that name a build category with one.
-    for flags in [0x8, 0x80, 0x400, 0x2000, 0x10_0000, 0x100_0000, 0x4000_0000] {
+    for flags in [0x8, 0x80, 0x400, 0x2000, 0x10_0000, 0x100_0000, 0x2000_0000] {
         with_catalog([flags, 0, 0, 0, 0, 0], |jig| {
             assert_eq!(pose_answer(jig, TURN, FREE_SPOT), refused, "{flags:#x}");
         });
@@ -940,6 +966,89 @@ fn a_long_low_body_is_found_from_the_last_tile_of_a_narrow_area() {
     }
 }
 
+/// Gives the object a contour around a world point for its placement test.
+fn script_contour(object: u64, [x, y, z]: [f32; 3], half: f32, placement: bool) -> bool {
+    use oh_world::native_objects::DynamicFootprintKind::Discourage;
+    let kind = Discourage {
+        high_impassable: true,
+        placement,
+    };
+    let corners = square(half).into_iter();
+    let corners = corners.map(|[dx, dz]| [x + dx, y, z + dz]).collect();
+    crate::saved_native_reader::change_dynamic_footprint(object, kind, Some((corners, true)))
+}
+
+/// Scripts test the lane of a platform for a dog or a horse with an object
+/// that has no areas of its own and gets the outline of the animal.
+#[test]
+fn a_contour_from_a_script_is_tested_as_an_own_area() {
+    use crate::saved_native_reader::{change_dynamic_footprint, set_object_position};
+    const BESIDE: [f32; 3] = [1.5, 5., 0.5];
+    const OPTIONS: [u32; 2] = [0x2010, 0x10_2010];
+    // Moving an object reads one more room grid.
+    let mut rooms = words(&[1, 6, 4, 1]);
+    rooms.extend([0; 6 * 4 * 4 * 2]);
+    let rooms = (oh_formats::lot::rooms::definition_key(LOT, 1), rooms);
+    let scene = Scene {
+        replaced: vec![rooms.clone()],
+        ..Scene::default()
+    };
+    with_lot_scene(FRAME, false, &scene, |_| {
+        neighbour(FREE_MODEL, 1);
+        human_sims();
+        let slot = footprint_request(FREE_MODEL, Some([None; 2])).object;
+        set_model_box(slot, [[f32::MAX; 3], [f32::MIN; 3]]);
+        for flags in OPTIONS {
+            for (spot, placement, answer) in [
+                (FREE_SPOT, true, YES),
+                (BESIDE, true, NO),
+                (BESIDE, false, YES),
+            ] {
+                set_object_position(slot, spot);
+                assert!(script_contour(slot, spot, 0.4, placement));
+                assert_eq!(pose_answer(slot, flags, spot), answer, "{flags:#x}");
+            }
+        }
+        assert!(script_contour(slot, BESIDE, 0.4, true));
+        let kind = oh_world::native_objects::DynamicFootprintKind::Discourage {
+            high_impassable: false,
+            placement: false,
+        };
+        assert!(change_dynamic_footprint(slot, kind, None));
+        assert_eq!(pose_answer(slot, 0x2010, BESIDE), YES);
+    });
+}
+
+/// The contour lies on the level of its first vertex, here in a basement.
+#[test]
+fn a_contour_from_a_script_keeps_its_own_level() {
+    use crate::saved_native_reader::set_object_position;
+    // Moving an object reads one more room grid.
+    let mut rooms = words(&[1, 6, 4, 2]);
+    rooms.extend([0; 2 * 6 * 4 * 4 * 2]);
+    let rooms = (oh_formats::lot::rooms::definition_key(LOT, 1), rooms);
+    let scene = Scene {
+        basement: true,
+        physics: true,
+        replaced: vec![rooms],
+        ..Scene::default()
+    };
+    with_lot_scene(FRAME, false, &scene, |_| {
+        human_sims();
+        let slot = footprint_request(FREE_MODEL, Some([None; 2])).object;
+        set_model_box(slot, [[f32::MAX; 3], [f32::MIN; 3]]);
+        // Below the first point is a room, below the second one is earth.
+        for (x, below) in [(0.5, YES), (3.5, NO)] {
+            let spot = [x, 5., 0.5];
+            set_object_position(slot, spot);
+            for (height, answer) in [(5., YES), (2., below.clone())] {
+                assert!(script_contour(slot, [x, height, 0.5], 0.4, true));
+                assert_eq!(pose_answer(slot, 0, spot), answer, "{x} {height}");
+            }
+        }
+    });
+}
+
 /// A flight stops a subject on a roof by the model box alone, however flat.
 #[test]
 fn a_subject_on_a_roof_may_not_touch_a_flight() {
@@ -1363,6 +1472,64 @@ fn the_active_sim_with_a_child_in_its_arms_finds_a_place() {
             let found = mounted::find(query, Some(package), |_, _| Ok(accept));
             assert_eq!(found.map(|hit| hit.is_some()), Ok(accept));
         }
+    });
+}
+
+/// An adult dog on a platform: the script puts a `DynamicSlot` on the lane
+/// and tests it with the outline of the dog.
+#[test]
+#[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+fn a_dynamic_slot_is_answered_at_the_edge_of_every_saved_platform() {
+    use crate::route_search::world_lot::{LotPoint, LotView};
+    use crate::saved_native_reader::set_object_position;
+    // Two installed OBJDs carry the name `DynamicSlot`.
+    let slots = [0x37F, 0xDF1].map(|instance| Tgi {
+        type_id: types::OBJD,
+        group: 0,
+        instance,
+    });
+    with_p01(|package| {
+        crate::script_events::oh_world_intersection_enable_v1(Some(overlap_answer));
+        *OVERLAP_ANSWER.lock().unwrap() = (1, Vec::new());
+        let slots = slots.map(installed);
+        let mut lots: Vec<_> = package.entries().iter().map(|entry| entry.tgi).collect();
+        lots.retain(|key| key.type_id == types::LDES);
+        let (mut free, mut taken) = (0, 0);
+        for key in lots {
+            let Some(lot) = LotView::read(package, key.instance) else {
+                continue;
+            };
+            let [width, depth] = lot.dimensions().map(|v| v as i32);
+            let platform = |tile: [i32; 2]| matches!(lot.foundation_kind(tile, 0), Ok(Some(5)));
+            let edges = (1..width).flat_map(|x| (0..depth).map(move |z| [x, z]));
+            let edges = edges.filter(|&[x, z]| platform([x, z]) != platform([x - 1, z]));
+            for [x, z] in edges.take(4) {
+                for x in [x as f32 - 0.5, x as f32 + 0.5] {
+                    let z = z as f32 + 0.5;
+                    let y = lot.floor_at(LotPoint { x, y: 0., z }, 0, false).unwrap();
+                    let [x, z] = lot.world_xz([x, z]);
+                    let spot = [x, y, z];
+                    let mut answers = Vec::new();
+                    for (slot, flags) in slots
+                        .into_iter()
+                        .flat_map(|s| [(s, 0x2010), (s, 0x10_2010)])
+                    {
+                        set_object_position(slot, spot);
+                        assert!(script_contour(slot, spot, 0.25, true));
+                        let before = unsupported_pqi();
+                        let (answer, _) = pose_answer(slot, flags, spot);
+                        assert_eq!(unsupported_pqi(), before, "{:016X} {spot:?}", key.instance);
+                        answers.push(answer);
+                        // The next one meets no trace of it.
+                        set_object_position(slot, [0., 0., 0.]);
+                    }
+                    assert_eq!(answers[..2], answers[2..]);
+                    free += answers.iter().filter(|&&answer| answer == 1).count();
+                    taken += answers.iter().filter(|&&answer| answer == 0).count();
+                }
+            }
+        }
+        assert!(free > 0 && taken > 0, "{free} {taken}");
     });
 }
 

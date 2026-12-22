@@ -6043,18 +6043,38 @@ pub(crate) fn change_dynamic_footprint(
             .remove_dynamic_footprint(owner, kind)
             .is_some_and(|had| had || kind != DynamicFootprintKind::Private);
     };
-    let on_lot = reader
-        .locations
-        .get(&owner)
-        .is_some_and(|placed| placed.lot != 0 && placed.lot != reader.global_object_group)
-        || reader
+    let global = reader.global_object_group;
+    let on_lot = |id| {
+        let placed = reader.locations.get(&id).map(|placed| placed.lot);
+        placed.filter(|&lot| lot != 0 && lot != global)
+    };
+    let object = reader.world.handle_for_guid(owner);
+    let object = object.and_then(|handle| reader.world.get(handle));
+    let parent = object.and_then(|object| object.transform?.parent);
+    let lot = on_lot(owner).or_else(|| on_lot(parent?.guid));
+    // Only the placement test of the owner reads the level so far.
+    let places = matches!(kind, DynamicFootprintKind::Discourage { placement, .. } if placement);
+    let level_offset = places
+        .then(|| contour_level(lot, object?.location?, *vertices.first()?))
+        .flatten();
+    (lot.is_some() || allow_world)
+        && reader
             .world
-            .handle_for_guid(owner)
-            .and_then(|handle| reader.world.get(handle))
-            .and_then(|object| object.transform?.parent)
-            .and_then(|parent| reader.locations.get(&parent.guid))
-            .is_some_and(|placed| placed.lot != 0 && placed.lot != reader.global_object_group);
-    (on_lot || allow_world) && reader.world.add_dynamic_footprint(owner, kind, &vertices)
+            .add_dynamic_footprint(owner, kind, &vertices, level_offset)
+}
+
+/// Levels from an owner up to its contour: the original takes the level of
+/// the first vertex on the owner's lot, and 0 outside every lot.
+#[cfg(native_stubs)]
+fn contour_level(lot: Option<u64>, own: NativeLocation, first: [f32; 3]) -> Option<i8> {
+    let Some(lot) = lot else {
+        return Some(0);
+    };
+    let package = crate::save_resource_scope::active_package().ok()??;
+    let view = crate::route_search::world_lot::LotView::read(&package, lot)?;
+    let found = view.nearest_level(view.local(first), false).ok()?;
+    let own = if own.level == i32::MAX { 0 } else { own.level };
+    Some(found.wrapping_sub(own) as i8)
 }
 
 /// Returns the world forward axis; `(0, 0, 1)` without an object or Transform.
