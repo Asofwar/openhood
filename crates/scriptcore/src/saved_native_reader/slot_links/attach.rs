@@ -719,7 +719,7 @@ fn attached(reader: &mut Reader, child: u64, parent: u64, joint: Option<Joint>) 
 /// An attached object's Location takes its point from its own world matrix
 /// and its level from the root of the attachment, so the spot it was taken
 /// from is free at once. A walking root keeps the subtree up to date.
-fn follow_holder(reader: &mut Reader, child: u64) {
+pub(in crate::saved_native_reader) fn follow_holder(reader: &mut Reader, child: u64) {
     let Some(placed) = reader.locations.get(&child).filter(|p| p.lot != 0) else {
         return;
     };

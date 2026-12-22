@@ -136,6 +136,10 @@ fn apply(reader: &mut Reader, guid: u64, edit: Edit) -> Option<()> {
         let position = reader.world.world_pose(guid)?.position;
         if moved && location.is_some() {
             update_location(reader, guid);
+        } else if reference.is_some() {
+            crate::saved_native_reader::slot_links::follow_holder(reader, guid);
+        } else {
+            super::place_children(reader, guid);
         }
         reindex_moved(reader, before);
         pose_changed(reader, guid, pose, false);
