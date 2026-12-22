@@ -790,20 +790,30 @@ impl SavedSceneWorker {
                         SceneRequest::CasTextures(request) => {
                             request.execute(saved_renderer(&mut renderer), &game, active_lot);
                         }
-                        SceneRequest::Photo(request, reply) => {
-                            // Without live frames no model can arrive later.
+                        SceneRequest::Photo(mut request, reply) => {
+                            let script = live.and_then(|sources| match sources.lot_focus() {
+                                Ok(focus) => focus.map(|focus| focus.active),
+                                Err(error) => {
+                                    let _ = writeln!(io::stderr().lock(), "Photo of the starting lot: {error:#}");
+                                    None
+                                }
+                            });
+                            request.lot = photo_queue::photo_lot(script, active_lot, |lot| selections.contains_key(&lot));
+                            // Without live frames no model can arrive later. Another
+                            // lot is drawn for its photo with the next frame.
                             let ready = live.is_none()
                                 || photo_queue::cannot_wait(&request)
-                                || has_photo_subject(&renderer, active_lot, &request.subjects);
-                            let subjects = request.subjects.clone();
+                                || (request.lot == active_lot
+                                    && has_photo_subject(&renderer, request.lot, &request.subjects));
+                            let (lot, subjects) = (request.lot, request.subjects.clone());
                             if let Some((request, reply)) = waiting_photos.offer(request, reply, ready) {
-                                let _ = reply.send(capture_photo(&mut renderer, active_lot, &request, live));
+                                let _ = reply.send(capture_photo(&mut renderer, &request, live));
                             } else {
-                                let _ = writeln!(io::stderr().lock(), "Photo capture waits for a model of subjects {subjects:X?}");
+                                let _ = writeln!(io::stderr().lock(), "Photo capture on lot {lot:016X} waits for a model of subjects {subjects:X?}");
                             }
                         }
                         SceneRequest::AbandonPhotos => {
-                            end_photo_waits(&renderer, active_lot, waiting_photos.close(), photo_queue::WaitEnded::Aborted);
+                            end_photo_waits(&renderer, waiting_photos.close(), photo_queue::WaitEnded::Aborted);
                         }
                         SceneRequest::GroupPortrait(request, reply) => {
                             let result = catch_unwind(AssertUnwindSafe(|| {
@@ -850,6 +860,18 @@ impl SavedSceneWorker {
                             let _ = reply.send(result);
                         }
                         SceneRequest::Frame(request) => {
+                            if let Some(sources) = live.filter(|_| request.lot_id == active_lot) {
+                                // Before the window's frame, which then leaves its own
+                                // particle view, mosaic and screen coverage as the last.
+                                for lot in waiting_photos.other_lots(active_lot) {
+                                    draw_photo_lot(
+                                        &mut renderer,
+                                        &mut waiting_photos,
+                                        &worker_details,
+                                        (&game, &selections[&lot], sources),
+                                    );
+                                }
+                            }
                             let mut detail_request = None;
                             let result = (|| {
                                 let selection = selections
@@ -892,15 +914,15 @@ impl SavedSceneWorker {
                             let _ = request.reply.send(result);
                             if !drawn {
                                 // No later frame is promised, and a waiting photo blocks detach.
-                                end_photo_waits(&renderer, active_lot, waiting_photos.abandon(), photo_queue::WaitEnded::Aborted);
+                                end_photo_waits(&renderer, waiting_photos.abandon(), photo_queue::WaitEnded::Aborted);
                             } else if live.is_some() && lot_id == active_lot {
-                                let released = waiting_photos.after_frame(|subjects| {
+                                let released = waiting_photos.after_frame(active_lot, photo_queue::Models::Unknown, |subjects| {
                                     has_photo_subject(&renderer, active_lot, subjects)
                                 });
                                 for (request, reply) in released.capture {
-                                    let _ = reply.send(capture_photo(&mut renderer, active_lot, &request, live));
+                                    let _ = reply.send(capture_photo(&mut renderer, &request, live));
                                 }
-                                end_photo_waits(&renderer, active_lot, released.expired, photo_queue::WaitEnded::Expired);
+                                end_photo_waits(&renderer, released.expired, photo_queue::WaitEnded::Expired);
                             }
                         }
                         SceneRequest::Detail(request) => {
@@ -1088,38 +1110,81 @@ fn draw_lot(
 /// Whether the opened renderer holds a model of any photo subject.
 fn has_photo_subject(
     renderer: &Option<std::result::Result<SavedSceneRenderer, String>>,
-    active_lot: u64,
+    lot: u64,
     subjects: &[u64],
 ) -> bool {
-    matches!(renderer, Some(Ok(renderer)) if renderer.has_photo_subject(active_lot, subjects))
+    matches!(renderer, Some(Ok(renderer)) if renderer.has_photo_subject(lot, subjects))
 }
 
 /// Answers photos that left the wait without a capture, naming why each
 /// subject could not be framed.
 fn end_photo_waits(
     renderer: &Option<std::result::Result<SavedSceneRenderer, String>>,
-    active_lot: u64,
     photos: Vec<(photo_queue::Request, Sender<Result<Vec<u8>>>)>,
     ended: photo_queue::WaitEnded,
 ) {
     for (request, reply) in photos {
         let absent = match renderer {
-            Some(Ok(renderer)) => renderer.absent_photo_subjects(active_lot, &request.subjects),
+            Some(Ok(renderer)) => renderer.absent_photo_subjects(request.lot, &request.subjects),
             _ => "no open renderer".to_owned(),
         };
         let _ = reply.send(Err(anyhow::Error::new(ended).context(absent)));
     }
 }
 
+/// Draws a lot the window does not show for the photos waiting on it, and
+/// takes those that are ready. The lot leaves memory with its last photo
+/// unless the scripts asked for its detail.
+fn draw_photo_lot(
+    renderer: &mut Option<std::result::Result<SavedSceneRenderer, String>>,
+    waiting: &mut photo_queue::Waiting<Sender<Result<Vec<u8>>>>,
+    details: &Mutex<LotDetails>,
+    (game, selection, sources): (&Path, &SavedLotSelection, LiveSceneSources),
+) {
+    let lot = selection.key.instance;
+    let requested = details
+        .lock()
+        .ok()
+        .and_then(|details| details.requested_revision(lot));
+    let live = Some((sources, None));
+    match draw_lot(renderer, game, selection, requested.unwrap_or(0), live) {
+        Ok(frame) => {
+            let models = if frame.pending_nodes == 0 && frame.status.pending_resources == 0 {
+                photo_queue::Models::Settled
+            } else {
+                photo_queue::Models::Loading
+            };
+            let released = waiting.after_frame(lot, models, |subjects| {
+                has_photo_subject(renderer, lot, subjects)
+            });
+            for (request, reply) in released.capture {
+                let _ = reply.send(capture_photo(renderer, &request, Some(sources)));
+            }
+            end_photo_waits(renderer, released.expired, photo_queue::WaitEnded::Expired);
+        }
+        Err(error) => {
+            for (_, reply) in waiting.abandon_lot(lot) {
+                let _ = reply.send(Err(anyhow::anyhow!(
+                    "cannot draw photo lot {lot:016X}: {error:#}"
+                )));
+            }
+        }
+    }
+    if requested.is_none() && !waiting.other_lots(0).contains(&lot) {
+        if let Some(Ok(renderer)) = renderer {
+            renderer.lots.remove(&lot);
+        }
+    }
+}
+
 fn capture_photo(
     renderer: &mut Option<std::result::Result<SavedSceneRenderer, String>>,
-    active_lot: u64,
     request: &photo_queue::Request,
     live: Option<LiveSceneSources>,
 ) -> Result<Vec<u8>> {
     catch_unwind(AssertUnwindSafe(|| {
         saved_renderer(renderer)?.capture_photo(
-            active_lot,
+            request.lot,
             request.style,
             &request.subjects,
             live.map(|source| source.photo_trace),

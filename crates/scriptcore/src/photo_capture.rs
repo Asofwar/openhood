@@ -78,7 +78,15 @@ fn render(style: u32, subjects: &[u64]) -> Result<Vec<u8>, Refusal> {
     Ok(image)
 }
 
-/// One `PHOTO_FAIL` line: the refusing check, then the request's inputs.
+/// The original answers an empty key when its photo was not taken, and the
+/// scripts then keep no picture. That is the answer for a subject that got no
+/// model in time; every other failed check is work OpenHood does not do.
+fn is_refusal(check: &str) -> bool {
+    check != "wait_expired"
+}
+
+/// One `PHOTO_FAIL` line, or `PHOTO_NONE` where the scripts get the original's
+/// own answer for no picture: the refusing check, then the request's inputs.
 fn photo_fail_line(check: &str, style: u32, subjects: Option<&[u64]>, detail: &str) -> String {
     let subjects = subjects.map_or_else(
         || "invalid".to_owned(),
@@ -87,7 +95,14 @@ fn photo_fail_line(check: &str, style: u32, subjects: Option<&[u64]>, detail: &s
             format!("[{}]", ids.join(","))
         },
     );
-    format!("PHOTO_FAIL entry=World_CapturePhoto check={check} style={style} subjects={subjects}{detail}")
+    let result = if is_refusal(check) {
+        "PHOTO_FAIL"
+    } else {
+        "PHOTO_NONE"
+    };
+    format!(
+        "{result} entry=World_CapturePhoto check={check} style={style} subjects={subjects}{detail}"
+    )
 }
 
 pub(crate) fn request(style: u32, subjects: Option<Option<Vec<u64>>>, callback: *mut c_void) {
@@ -95,7 +110,7 @@ pub(crate) fn request(style: u32, subjects: Option<Option<Vec<u64>>>, callback: 
     const IMPORT: &str = "World_CapturePhoto";
     let caller = crate::tasks::oh_task_current();
     let subjects = subjects.map(Option::unwrap_or_default);
-    // Counts the refusal and names its check: the script only sees an empty key.
+    // Names the check and counts a refusal: the script only sees an empty key.
     let refuse = |check: &str, detail: &str| {
         use std::io::Write;
         let _ = writeln!(
@@ -103,7 +118,9 @@ pub(crate) fn request(style: u32, subjects: Option<Option<Vec<u64>>>, callback: 
             "{}",
             photo_fail_line(check, style, subjects.as_deref(), detail)
         );
-        record_unimplemented(IMPORT);
+        if is_refusal(check) {
+            record_unimplemented(IMPORT);
+        }
     };
     let Some(ids) = subjects.as_deref() else {
         return refuse("subject_array", "");
@@ -175,6 +192,20 @@ mod tests {
         assert_eq!(
             photo_fail_line("subject_array", 3, None, ""),
             "PHOTO_FAIL entry=World_CapturePhoto check=subject_array style=3 subjects=invalid"
+        );
+    }
+
+    #[test]
+    fn a_subject_that_never_got_a_model_gives_no_picture_and_no_refusal() {
+        assert!(!is_refusal(producer_refusal(PHOTO_WAIT_EXPIRED).0));
+        for status in [PHOTO_WAIT_ABORTED, 0, -7] {
+            assert!(is_refusal(producer_refusal(status).0));
+        }
+        assert!(is_refusal("store") && is_refusal("deliver") && is_refusal("no_task"));
+        assert_eq!(
+            photo_fail_line("wait_expired", 0, Some(&[6]), ""),
+            "PHOTO_NONE entry=World_CapturePhoto check=wait_expired style=0 \
+             subjects=[0000000000000006]"
         );
     }
 
