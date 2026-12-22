@@ -55,7 +55,7 @@ impl Kind {
     fn one_way(self) -> bool {
         matches!(self, Self::Board | Self::Slide)
     }
-    fn cost(self) -> f32 {
+    pub(super) fn cost(self) -> f32 {
         match self {
             Self::Pool | Self::Fountain => 300.,
             Self::Ladder => 296.,
@@ -156,6 +156,15 @@ impl Generated {
             }
         }
         Ok(generated)
+    }
+
+    /// A passage that is there already and stays.
+    pub(super) fn kept(pair: PortalCost) -> Self {
+        Self {
+            pair,
+            permissions: u64::MAX,
+            variants: Vec::new(),
+        }
     }
 
     /// The passage of a door for people and pets. `wide` tells whether a
@@ -378,10 +387,10 @@ pub(super) fn reconcile(
         return Ok(false);
     };
     let Some(key) = object.slot_resource else {
-        return if kind == Kind::Stairs && object.has_slots() {
-            reconcile_flight(reader, owner, lot)
-        } else {
-            Ok(false)
+        return match kind {
+            Kind::Platform => super::platforms::relay(reader, lot, owner),
+            Kind::Stairs if object.has_slots() => reconcile_flight(reader, owner, lot),
+            _ => Ok(false),
         };
     };
     let Some(generated) = generate(reader, owner, lot, kind, key)? else {

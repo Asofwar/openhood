@@ -52,7 +52,28 @@ pub(crate) fn save(path: &Path) -> Result<Vec<u8>> {
     let groups = groups.map(|group| (group.key.instance, (group.data_record as i32, -1)));
     let scripts = saved.script_bindings();
     let scripts = scripts.map(|s| (s.guid, (s.managed_record as i32, s.task_stack_index)));
-    let rows = groups.chain(scripts).collect();
+    let mut rows: HashMap<_, _> = groups.chain(scripts).collect();
+    // An object made since has no script of its own here and takes the record
+    // of an object of its product that is gone.
+    {
+        let readers = READERS.lock().unwrap();
+        let world = &readers.active.as_ref().unwrap().world;
+        let mut free: Vec<_> = saved
+            .objects
+            .iter()
+            .filter(|object| world.handle_for_guid(object.guid).is_none())
+            .filter_map(|object| Some((object.catalog?, object.script?.managed_record as i32)))
+            .collect();
+        for object in world.iter().filter(|object| object.catalog.is_some()) {
+            if rows.contains_key(&object.guid) {
+                continue;
+            }
+            let same = |&(catalog, _): &(Tgi, i32)| Some(catalog) == object.catalog;
+            if let Some(at) = free.iter().position(same) {
+                rows.insert(object.guid, (free.swap_remove(at).1, -1));
+            }
+        }
+    }
     *LOADED.lock().unwrap() = Some(Loaded {
         graph: objects,
         rows,

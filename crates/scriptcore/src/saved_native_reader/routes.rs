@@ -37,6 +37,7 @@ pub(crate) mod edited_lots;
 pub(crate) mod events;
 pub(super) mod follow;
 pub(super) mod obstruction;
+pub(super) mod platforms;
 pub(crate) mod portal_fill;
 pub(super) mod slot_portals;
 

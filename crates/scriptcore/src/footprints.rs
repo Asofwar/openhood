@@ -223,6 +223,12 @@ impl FootprintState {
         }) == Some(true)
     }
 
+    /// Whether the flags of an area are not the authored ones.
+    #[cfg(native_stubs)]
+    pub(crate) fn is_switched(&self) -> bool {
+        self.lists.iter().any(|list| list.states != list.authored)
+    }
+
     /// Restores the authored flags. Returns whether a flag word changed.
     pub(crate) fn reset(&mut self) -> bool {
         let mut changed = false;
