@@ -12,6 +12,7 @@
 //! The live window reports each frame's simulation step through
 //! [`oh_native_profile_frame_v1`]. The frame's native time is the sum of the
 //! outermost generated calls finished since the previous frame, on any thread.
+//! The frame also counts the script calls that kept their frame for a save.
 //! The rest of the step is Mono, managed scripts and scheduler waits.
 //!
 //! Output: `<path>` is the ranked table, rewritten every [`REPORT_EVERY`]
@@ -115,6 +116,7 @@ struct Frames {
     simulation_us: u64,
     native_ns: u64,
     native_calls: u64,
+    captured_calls: u64,
 }
 
 struct State {
@@ -347,7 +349,10 @@ impl Profile {
         let frame_log = match File::create(&frames) {
             Ok(file) => {
                 let mut log = BufWriter::new(file);
-                let _ = writeln!(log, "frame,simulation_us,native_us,other_us,native_calls");
+                let _ = writeln!(
+                    log,
+                    "frame,simulation_us,native_us,other_us,native_calls,captured_calls"
+                );
                 Some(log)
             }
             Err(error) => {
@@ -409,7 +414,7 @@ impl Profile {
         }
     }
 
-    fn frame(&self, simulation_us: u64) {
+    fn frame(&self, simulation_us: u64, captured: u64) {
         let native_ns = self.outer_ns.swap(0, Ordering::Relaxed);
         let calls = self.outer_calls.swap(0, Ordering::Relaxed);
         let mut state = self.lock();
@@ -418,11 +423,15 @@ impl Profile {
         frames.simulation_us = frames.simulation_us.saturating_add(simulation_us);
         frames.native_ns = frames.native_ns.saturating_add(native_ns);
         frames.native_calls = frames.native_calls.saturating_add(calls);
+        frames.captured_calls = frames.captured_calls.saturating_add(captured);
         let count = frames.count;
         let native_us = native_ns / 1000;
         if let Some(log) = state.frame_log.as_mut() {
             let other = simulation_us.saturating_sub(native_us);
-            let _ = writeln!(log, "{count},{simulation_us},{native_us},{other},{calls}");
+            let _ = writeln!(
+                log,
+                "{count},{simulation_us},{native_us},{other},{calls},{captured}"
+            );
         }
         if count % REPORT_EVERY == 0 {
             drop(state);
@@ -510,6 +519,7 @@ fn render(frames: &Frames, entries: &[Entry], stages: &[Entry]) -> String {
     let other = simulation_ns.saturating_sub(frames.native_ns);
     let _ = writeln!(text, "other_ms\t{:.1}\t{:.1}%", ms(other), share(other));
     let _ = writeln!(text, "native_calls\t{}", frames.native_calls);
+    let _ = writeln!(text, "captured_calls\t{}", frames.captured_calls);
     let _ = writeln!(
         text,
         "rank\tself_ms\tself_%\ttotal_ms\tcalls\tmean_us\tmax_us\tclass\tfunction"
@@ -550,7 +560,11 @@ fn render(frames: &Frames, entries: &[Entry], stages: &[Entry]) -> String {
 #[no_mangle]
 pub extern "system" fn oh_native_profile_frame_v1(simulation_us: u64) {
     if let Some(profile) = PROFILE.get_or_init(Profile::from_env) {
-        profile.frame(simulation_us);
+        #[cfg(native_stubs)]
+        let captured = crate::tasks::control::captured_calls();
+        #[cfg(not(native_stubs))]
+        let captured = 0;
+        profile.frame(simulation_us, captured);
     }
 }
 
@@ -719,17 +733,18 @@ mod tests {
         let profile = leaked(report.clone());
         drop(call(profile, 0, "GameUtils_GetWorldType"));
         profile.outer_ns.store(3_000_000, Ordering::Relaxed);
-        profile.frame(10_000);
-        profile.frame(500);
+        profile.frame(10_000, 40);
+        profile.frame(500, 2);
         profile.write();
         assert!(!dir.path().join("profile.tsv.tmp").exists());
         let frames = std::fs::read_to_string(dir.path().join("profile.tsv.frames.csv")).unwrap();
         assert_eq!(
             frames,
-            "frame,simulation_us,native_us,other_us,native_calls\n1,10000,3000,7000,1\n2,500,0,500,0\n"
+            "frame,simulation_us,native_us,other_us,native_calls,captured_calls\n1,10000,3000,7000,1,40\n2,500,0,500,0,2\n"
         );
         let table = std::fs::read_to_string(report).unwrap();
         assert!(table.contains("frames\t2\n"), "{table}");
+        assert!(table.contains("captured_calls\t42\n"), "{table}");
         assert!(table.contains("simulation_ms\t10.5\n"), "{table}");
         assert!(table.contains("native_ms\t3.0\t28.6%\n"), "{table}");
         assert!(

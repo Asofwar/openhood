@@ -1,9 +1,10 @@
 //! Metaparticle contacts. Building surfaces bind to one storey. Placed
-//! planes instead live in the effect coordinate system, even off a lot.
+//! planes instead live in the effect coordinate system, even off a lot. The
+//! snow surface only sets the height at which a particle is born.
 
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
-use anyhow::Result;
+use anyhow::{ensure, Result};
 use oh_formats::{swarm::Surface, types};
 use oh_world::particles::{ParticlePose, ParticleRandom};
 
@@ -23,7 +24,53 @@ pub(super) const PLANE_SURFACE: u64 = 0x8e88_fab0;
 pub(super) const WALL_SURFACE: u64 = 0x058b_6f45;
 pub(super) const LEVEL_FLOOR_SURFACE: u64 = 0x058b_9734;
 
+/// The ground with the snow on it. It neither stops nor kills particles.
+pub(super) const SNOW_SURFACE: u64 = 0xd567_204e;
+
 pub(super) const SURFACE_COLLIDES: u32 = 1;
+/// Any of these places a particle on the surface at its birth.
+const SURFACE_PLACES: u32 = 0x0e;
+
+pub(super) fn supported_snow(surface: &Surface) -> bool {
+    surface.id == SNOW_SURFACE
+        && surface.points.len() <= 1
+        && surface.flags & !(SURFACE_COLLIDES | SURFACE_PLACES) == 0
+}
+
+/// Says once per reason that particles are not born for want of a ground.
+pub(super) fn report_groundless(error: &anyhow::Error) {
+    static REPORTED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let reason = format!("{error:#}");
+    let mut reported = REPORTED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !reported.contains(&reason) {
+        eprintln!("SWARM_GROUND particles left out: {reason}");
+        reported.push(reason);
+    }
+}
+
+/// Puts a newborn particle on the ground below it. Particles live in world
+/// coordinates here; a moving frame has no known ground.
+pub(super) fn place_on_ground(
+    surfaces: &[Surface],
+    frame: &Frame,
+    position: &mut [f32; 3],
+    host: &dyn Host,
+) -> Result<()> {
+    for surface in surfaces {
+        if surface.id == SNOW_SURFACE && surface.flags & SURFACE_PLACES != 0 {
+            ensure!(
+                frame.pose == super::graph::IDENTITY,
+                "unsupported snow surface in a moving frame"
+            );
+            let [x, y, z] = *position;
+            let lift = surface.points.first().map_or(0., |point| point[0]);
+            position[2] = host.snow_ground([-x, z, y])? + lift;
+        }
+    }
+    Ok(())
+}
 
 /// A storey binding can be present with its collision response disabled.
 pub(super) fn supported_storey(surface: &Surface) -> bool {
@@ -35,7 +82,73 @@ pub(super) fn supported_storey(surface: &Surface) -> bool {
 pub(super) struct Building {
     floors: PuddleLot,
     deck: Deck,
-    walls: Vec<WallBox>,
+    walls: Walls,
+}
+
+/// The walls of a lot, found by the unit cells of the floor plan they touch.
+struct Walls {
+    list: Vec<WallBox>,
+    /// By level and cell, in the order of the list.
+    cells: HashMap<[i32; 3], Vec<usize>>,
+}
+
+impl Walls {
+    /// A step longer than this many cells looks at every wall.
+    const MAX_CELLS: i64 = 16;
+
+    fn new(list: Vec<WallBox>) -> Self {
+        let mut cells = HashMap::<_, Vec<_>>::new();
+        for (index, wall) in list.iter().enumerate() {
+            let [low, high] = touched_cells(wall.a, wall.b);
+            for x in low[0]..=high[0] {
+                for z in low[1]..=high[1] {
+                    cells.entry([wall.level, x, z]).or_default().push(index);
+                }
+            }
+        }
+        Self { list, cells }
+    }
+
+    /// The normal of the first wall in the list that a step crosses.
+    fn crossed(&self, level: i32, from: [f32; 2], to: [f32; 2]) -> Option<[f32; 2]> {
+        let [low, high] = touched_cells(from, to);
+        let side = |i: usize| i64::from(high[i]) - i64::from(low[i]) + 1;
+        if side(0).saturating_mul(side(1)) > Self::MAX_CELLS {
+            return self.crossed_of_all(level, from, to);
+        }
+        let mut first: Option<(usize, [f32; 2])> = None;
+        for x in low[0]..=high[0] {
+            for z in low[1]..=high[1] {
+                for &index in self.cells.get(&[level, x, z]).into_iter().flatten() {
+                    if first.is_some_and(|(found, _)| found <= index) {
+                        break;
+                    }
+                    let wall = &self.list[index];
+                    if let Some(normal) = crossed(from, to, wall.a, wall.b) {
+                        first = Some((index, normal));
+                    }
+                }
+            }
+        }
+        first.map(|(_, normal)| normal)
+    }
+
+    fn crossed_of_all(&self, level: i32, from: [f32; 2], to: [f32; 2]) -> Option<[f32; 2]> {
+        self.list
+            .iter()
+            .filter(|wall| wall.level == level)
+            .find_map(|wall| crossed(from, to, wall.a, wall.b))
+    }
+}
+
+/// The lowest and highest cell of the box around a segment. The margin covers
+/// the rounding of the crossing test.
+fn touched_cells(a: [f32; 2], b: [f32; 2]) -> [[i32; 2]; 2] {
+    const MARGIN: f32 = 1e-3;
+    [
+        std::array::from_fn(|i| (a[i].min(b[i]) - MARGIN).floor() as i32),
+        std::array::from_fn(|i| (a[i].max(b[i]) + MARGIN).floor() as i32),
+    ]
 }
 
 impl Building {
@@ -62,7 +175,7 @@ impl Building {
         Ok(Some(Self {
             floors,
             deck,
-            walls,
+            walls: Walls::new(walls),
         }))
     }
 
@@ -120,11 +233,7 @@ impl Building {
     fn edge_hit(&self, level: i32, start: [f32; 3], end: [f32; 3]) -> Option<[f32; 3]> {
         let from = self.local(start);
         let to = self.local(end);
-        let [x, z] = self
-            .walls
-            .iter()
-            .filter(|wall| wall.level == level)
-            .find_map(|wall| crossed(from, to, wall.a, wall.b))?;
+        let [x, z] = self.walls.crossed(level, from, to)?;
         let (sin, cos) = self.floors.frame().1.sin_cos();
         Some([cos * x + sin * z, 0., -sin * x + cos * z])
     }
@@ -182,7 +291,10 @@ impl Surfaces {
             frame.pose[2][3] + y,
         ];
         let mut building = None;
-        if surfaces.iter().any(|s| s.id != PLANE_SURFACE) {
+        if surfaces
+            .iter()
+            .any(|s| !matches!(s.id, PLANE_SURFACE | SNOW_SURFACE))
+        {
             let lot = host.lot_at(origin)?;
             if lot != 0 {
                 building = host.building(lot)?;
@@ -228,7 +340,7 @@ impl Surfaces {
         rng: &mut ParticleRandom,
     ) -> Result<Option<usize>> {
         for (index, surface) in surfaces.iter().enumerate() {
-            if surface.flags & SURFACE_COLLIDES == 0 {
+            if surface.flags & SURFACE_COLLIDES == 0 || surface.id == SNOW_SURFACE {
                 continue;
             }
             let normal = if let Some(Some(plane)) = self.planes.get(index) {
