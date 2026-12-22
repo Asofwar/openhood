@@ -238,19 +238,23 @@ pub(super) fn lifespan(e: &ParticleRecord) -> Option<f32> {
         return None;
     }
     let cycles = [e.rate_period, f32::from(e.rate_cycles)];
-    emission_span(cycles, e.emit_delay, e.emit_retrigger, e.lifetime)
+    let burst = e.flags & BURST != 0;
+    emission_span(cycles, burst, e.emit_delay, e.emit_retrigger, e.lifetime)
 }
 
-/// The latest death of a component with `cycles` (their period and number).
+/// The latest death of a component with `cycles` (their period and number). A
+/// burst fires as its cycle begins and stops with the last one.
 pub(super) fn emission_span(
     [period, cycles]: [f32; 2],
+    burst: bool,
     delay: [f32; 2],
     retrigger: [f32; 2],
     lifetime: [f32; 2],
 ) -> Option<f32> {
     let pause = if retrigger[0] >= 0. { retrigger[1] } else { 0. };
     let first = if delay[0] >= 0. { delay[1] } else { pause };
-    (cycles > 0.).then(|| first + cycles * period + (cycles - 1.) * pause + lifetime[1])
+    let periods = if burst { cycles - 1. } else { cycles };
+    (cycles > 0.).then(|| first + periods * period + (cycles - 1.) * pause + lifetime[1])
 }
 
 impl Emitter {
@@ -1567,7 +1571,7 @@ fn axis_angle(a: [f32; 3], angle: f32) -> [[f32; 3]; 3] {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::graph::tests::TestHost;
     use super::super::graph::{Graph, IDENTITY};
     use super::super::meta::tests::{effect_with, placement};
@@ -1579,7 +1583,7 @@ mod tests {
     };
 
     /// A still sprite row: no forces, motion or variation.
-    fn row(flags: u32) -> ParticleRecord {
+    pub(in super::super) fn row(flags: u32) -> ParticleRecord {
         ParticleRecord {
             emitter: ParticleEmitter {
                 flags,
@@ -2052,13 +2056,14 @@ mod tests {
         assert!(!graph.gaps.stuck);
         let (mut rng, mut mixer) = (ParticleRandom::new(1), ObjectSounds::default());
         graph.start(&mut mixer, Some(IDENTITY), &mut rng)?;
-        // The first two would release the last one after 1.2 and 10 seconds.
+        // The first two would release the last one after 0.2 and 10 seconds, and
+        // what it received then would live for 10 more.
         let mut live = Vec::new();
-        for _ in 0..115 {
+        for _ in 0..210 {
             graph.advance(0.1, IDENTITY, VIEW, &mut rng, &mut mixer, &mut host)?;
             live.push(graph.is_live());
         }
-        assert!(live[109] && !live[114], "{live:?}");
+        assert!(live[199] && !live[204], "{live:?}");
 
         let (mut graph, mut host) = broken_chain(0)?;
         let reason = graph.gaps.missing_end().unwrap();
@@ -2119,7 +2124,7 @@ mod tests {
             counts.push(graph.particle_counts());
         }
         assert_eq!(counts, [vec![2, 0], vec![0, 0], vec![0, 0]]);
-        assert!(graph.gaps.end.is_some());
+        assert_eq!(graph.gaps.end.is_none(), cycles > 0);
         graph.stop(true, &mut mixer);
         Ok((graph, host))
     }

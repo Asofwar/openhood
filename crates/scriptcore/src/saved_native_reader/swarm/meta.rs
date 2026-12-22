@@ -277,7 +277,14 @@ pub(super) fn lifespan(m: &Metaparticle) -> Option<f32> {
         return None;
     }
     let cycles = [m.rate_period, m.rate_cycles as f32];
-    super::emitter::emission_span(cycles, m.emit.delay, m.emit.retrigger, m.emit.lifetime)
+    let burst = m.flags & BURST != 0;
+    super::emitter::emission_span(
+        cycles,
+        burst,
+        m.emit.delay,
+        m.emit.retrigger,
+        m.emit.lifetime,
+    )
 }
 
 /// A started child visual and the world pose it was last given.

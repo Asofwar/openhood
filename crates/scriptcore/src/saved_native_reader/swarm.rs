@@ -1556,6 +1556,20 @@ mod tests {
         Ok(())
     }
 
+    /// The rest is over after half a second, the complete effect after four.
+    #[test]
+    fn a_script_gets_the_end_that_the_data_of_a_left_out_part_tell() -> Result<()> {
+        let burst = Burst::named("half", |sources| {
+            sources.insert("half".into(), Ok(Some(graph::tests::half_known_visual())));
+        })?;
+        burst.send(NOTIFY);
+        ensure!(burst.run(38).is_empty());
+        assert_eq!(burst.run(4), [burst.guid]);
+        ensure!(burst.run(20).is_empty());
+        ensure!(burst.reader.unsupported_calls()?.is_empty());
+        Ok(())
+    }
+
     /// A script that lets an effect destroy itself never stops it.
     #[test]
     fn a_one_shot_effect_that_lost_its_end_is_left_out_whole() -> Result<()> {

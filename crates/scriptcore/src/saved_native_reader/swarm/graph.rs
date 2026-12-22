@@ -36,8 +36,8 @@ pub(super) struct Gaps {
     pub(super) parts: Vec<String>,
     /// Whether something that is drawn is missing, here or in a named visual.
     pub(super) picture: bool,
-    /// The part whose end the whole visual would wait for. Without it nobody
-    /// knows when the complete visual ends.
+    /// The part whose end the whole visual would wait for, if the data do not
+    /// tell it. Nobody knows then when the complete visual ends.
     pub(super) end: Option<String>,
     /// Whether the rest never ends without a stop because of a part that was
     /// left out, and no data tells when it would have ended.
@@ -132,11 +132,19 @@ struct Scope {
     /// Stopped softly by the LOD of the visual that holds it. It still ends
     /// with a hard stop once no counted component is active.
     winding: bool,
-    /// Every part it waits for was left out. This is when the last of them
-    /// would have ended.
+    /// When the last left-out part that it waits for would have ended.
     limit: Option<f32>,
-    /// What is left of the limit in this run.
+    /// What is left of the limit in this run. Until then the visual goes on.
     left: Option<f32>,
+    /// Every part it waits for was left out, so the limit ends it.
+    cut: bool,
+}
+
+impl Scope {
+    /// Whether the visual still waits for a part that was left out.
+    fn waits(&self) -> bool {
+        self.running && !self.winding && self.left.is_some_and(|left| left > 0.)
+    }
 }
 
 struct Occurrence {
@@ -160,6 +168,8 @@ struct Occurrence {
     release: Option<f32>,
     /// What is left until the release in this run.
     release_left: Option<f32>,
+    /// When the last particle it would have received is dead at the latest.
+    drained: Option<f32>,
     /// Descriptor alternatives in a state group, including state zero.
     states: Vec<CommandTarget>,
     accepts_parameters: bool,
@@ -309,6 +319,7 @@ impl Graph {
                 winding: false,
                 limit: None,
                 left: None,
+                cut: false,
             }],
             started: false,
             stopping: false,
@@ -346,14 +357,14 @@ impl Graph {
         for part in left_out {
             let reason = format!("{:#}", part.error);
             self.gaps.picture |= part.drawn;
-            if (part.counts || part.linked) && self.root_waits_for(part.scope) {
+            if (part.counts || part.linked) && !part.exact && self.root_waits_for(part.scope) {
                 self.gaps.end.get_or_insert_with(|| reason.clone());
             }
             self.gaps.parts.push(reason);
         }
     }
 
-    /// Lets the visuals that lost the parts they wait for end without them.
+    /// Lets the visuals that lost parts they wait for end when these would have.
     fn settle_ends(&mut self, left_out: &[LeftOut]) {
         // When the last left-out part of each visual would have ended. The
         // inner `None` means that the data do not tell.
@@ -367,6 +378,9 @@ impl Graph {
         for part in left_out.iter().filter(|part| part.counts) {
             later(&mut lost[part.scope], part.end);
         }
+        for orphan in self.occurrences.iter().filter(|o| o.orphan && o.counts) {
+            later(&mut lost[orphan.scope], orphan.drained);
+        }
         // A nested visual follows the one that holds it.
         for scope in (0..self.scopes.len()).rev() {
             let Some(end) = lost[scope] else { continue };
@@ -378,8 +392,11 @@ impl Graph {
                 // Nothing of it is left, so it is a left-out part itself.
                 self.scopes[scope].counts = false;
                 later(&mut lost[parent], end);
-            } else if self.keep_for_optional_parts(scope) {
-                self.scopes[scope].limit = end;
+                continue;
+            }
+            self.scopes[scope].limit = end;
+            if self.keep_for_optional_parts(scope) {
+                self.scopes[scope].cut = true;
                 self.gaps.stuck |= end.is_none()
                     && !self.ends(scope)
                     && parent.map_or(true, |parent| self.outlives(parent, counts));
@@ -401,7 +418,7 @@ impl Graph {
 
     /// Whether the visual ends without a stop.
     fn ends(&self, scope: usize) -> bool {
-        self.scopes[scope].limit.is_some()
+        self.scopes[scope].cut && self.scopes[scope].limit.is_some()
             || !self.scopes[scope].persistent
                 && self
                     .occurrences
@@ -516,12 +533,15 @@ impl Graph {
                 && placement.flags & emitter::LINK != 0;
             let counts = placement.flags & PLACEMENT_OPTIONAL == 0;
             let quality = self.quality;
-            let mut leave_out = |counts, error| {
+            let own_end = lifespan(effect, command.target, quality);
+            let mut leave_out = |counts, end: Option<f32>, error| {
                 left_out.push(LeftOut {
                     scope,
                     counts,
                     linked,
-                    end: lifespan(effect, command.target, quality),
+                    end,
+                    // The script can switch the states of a group.
+                    exact: end.is_some() && !state && shows_nothing_later(effect, command.target),
                     drawn: !matches!(command.target, CommandTarget::Sound(_)),
                     error,
                 })
@@ -557,7 +577,7 @@ impl Graph {
                         if let Err(error) = added {
                             let counts = self.occurrences[first].counts;
                             self.take_back(first);
-                            leave_out(counts, error);
+                            leave_out(counts, own_end.filter(|_| !linked), error);
                             // The release passed through the whole group.
                             chain = (linked && placement.flags & emitter::LINK_END == 0).then_some(
                                 ChainEnd {
@@ -598,6 +618,7 @@ impl Graph {
                     Err(error) => {
                         leave_out(
                             counts,
+                            own_end,
                             error.context(format!("nested Swarm visual {index}")),
                         );
                         continue;
@@ -614,6 +635,7 @@ impl Graph {
                     winding: false,
                     limit: None,
                     left: None,
+                    cut: false,
                 });
                 self.append(
                     host,
@@ -629,7 +651,6 @@ impl Graph {
                 )?;
                 continue;
             }
-            let own_end = lifespan(effect, command.target, quality);
             let release = match command.target {
                 CommandTarget::Particle(index) if linked => {
                     chain_release(own_end, &effect.emitters[index], chain.as_ref())
@@ -640,7 +661,7 @@ impl Graph {
             let child = match build_child(host, effect, command) {
                 Ok(child) => child,
                 Err(error) => {
-                    leave_out(counts, error);
+                    leave_out(counts, if linked { release } else { own_end }, error);
                     chain = passes_on.then_some(ChainEnd {
                         held: None,
                         release,
@@ -689,6 +710,7 @@ impl Graph {
                 orphan,
                 release: released,
                 release_left: None,
+                drained: release.filter(|_| orphan),
                 states: if state {
                     vec![command.target]
                 } else {
@@ -831,6 +853,7 @@ impl Graph {
     /// Whether any occurrence still emits, plays or shows something.
     pub(super) fn is_live(&self) -> bool {
         self.occurrences.iter().any(|o| o.child.is_active())
+            || !self.stopping && self.scopes.iter().any(Scope::waits)
     }
 
     /// Live particles of each emitter occurrence, in authored order.
@@ -994,7 +1017,8 @@ impl Graph {
             let scope = &mut self.scopes[index];
             // After a soft stop the visual ends even if it is persistent.
             let ends = scope.winding || scope.running && (self.stopping || !scope.persistent);
-            let over = scope.left.is_some_and(|left| left <= 0.);
+            busy[index] |= !self.stopping && scope.waits();
+            let over = scope.cut && scope.left.is_some_and(|left| left <= 0.);
             if ends && (over || !busy[index]) {
                 scope.running = false;
                 scope.winding = false;
@@ -1146,8 +1170,33 @@ struct LeftOut {
     linked: bool,
     /// When it would have ended at the latest, if the data tell.
     end: Option<f32>,
+    /// Whether nothing of it is left after that end.
+    exact: bool,
     drawn: bool,
     error: anyhow::Error,
+}
+
+/// Whether a component is gone at the end of its [`lifespan`]. The visuals that
+/// it starts by name can go on for a time that is not in its row.
+fn shows_nothing_later(effect: &ParticleEffect, target: CommandTarget) -> bool {
+    match target {
+        CommandTarget::Particle(i) => effect.emitters.get(i).is_some_and(|row| {
+            let surfaces = &row.environment.surfaces;
+            surfaces
+                .iter()
+                .all(|s| s.death_effect.is_empty() && s.hit_effect.is_empty())
+        }),
+        CommandTarget::Ribbon(_) | CommandTarget::Beam(_) | CommandTarget::Sound(_) => true,
+        CommandTarget::Visual(i) => effect.subvisuals.get(i).is_some_and(|node| {
+            node.commands.iter().all(|command| {
+                command.placement.flags & PLACEMENT_OPTIONAL != 0
+                    || shows_nothing_later(effect, command.target)
+            })
+        }),
+        CommandTarget::Metaparticle(_) | CommandTarget::Model(_) | CommandTarget::Sequence(_) => {
+            false
+        }
+    }
 }
 
 /// When a component ends at the latest after its start, or `None` if only a
@@ -2367,6 +2416,60 @@ pub(super) mod tests {
         Ok(())
     }
 
+    /// A burst of half a second, and one of four that cannot be reproduced:
+    /// two cycles of three seconds and particles of one.
+    pub(in super::super) fn half_known_visual() -> Arc<LoadedParticleEffect> {
+        let row = |gravity, period, cycles, lifetime| {
+            let mut row = super::super::emitter::tests::row(1);
+            row.emitter.gravity = gravity;
+            row.emitter.rate = vec![1.];
+            (row.emitter.rate_period, row.emitter.rate_cycles) = (period, cycles);
+            row.emitter.lifetime = [lifetime; 2];
+            row
+        };
+        let mut effect = super::super::meta::tests::effect_with(Vec::new(), Vec::new());
+        effect.lod_distances = vec![0., 100., 200.];
+        effect.emitters = vec![row(0., 1., 1, 0.5), row(1., 3., 2, 1.)];
+        effect.commands = Vec::from([0, 1].map(|index| {
+            let mut command = burst(0, 3);
+            command.target = CommandTarget::Particle(index);
+            command
+        }));
+        Arc::new(LoadedParticleEffect {
+            effect: Arc::new(effect),
+            textures: Default::default(),
+        })
+    }
+
+    #[test]
+    fn a_visual_ends_when_its_left_out_part_would() -> Result<()> {
+        let mut host = TestHost::default();
+        let graph = Graph::new(half_known_visual(), &mut host)?;
+        assert_eq!((graph.gaps.parts.len(), &graph.gaps.end), (1, &None));
+        let mut stage = Stage {
+            graph,
+            host,
+            mixer: ObjectSounds::default(),
+            random: ParticleRandom::new(1),
+        };
+        for _ in 0..2 {
+            stage.restart();
+            assert_eq!(stage.watch(NEAR, 1), [true, true]);
+            assert_eq!(stage.graph.particle_counts(), [0]);
+            assert_eq!(stage.watch(NEAR, 2), [true, true]);
+            assert!(!stage.graph.take_finished());
+            assert_eq!(stage.watch(NEAR, 2), [true, false]);
+            assert!(stage.graph.take_finished());
+        }
+        // A stop does not wait for what was never there.
+        stage.restart();
+        stage.watch(NEAR, 1);
+        stage.graph.stop(false, &mut stage.mixer);
+        assert_eq!(stage.watch(NEAR, 1), [false, false]);
+        assert!(stage.graph.take_finished());
+        Ok(())
+    }
+
     /// The left-out part would have ended the visual and cut the optional one.
     #[test]
     fn an_endless_optional_part_ends_when_the_left_out_one_would() -> Result<()> {
@@ -2583,7 +2686,7 @@ pub(super) mod tests {
             let (class, parts) = match built {
                 Err(error) => ("missing", vec![format!("{error:#}")]),
                 Ok(graph) => {
-                    let limited = graph.scopes.iter().any(|s| s.limit.is_some())
+                    let limited = graph.scopes.iter().any(|s| s.cut && s.limit.is_some())
                         || graph.occurrences.iter().any(|o| o.release.is_some());
                     let gaps = graph.gaps;
                     let class = match (gaps.picture, gaps.parts.is_empty() && gaps.end.is_none()) {
