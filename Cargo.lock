@@ -2489,6 +2489,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tracy-client",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
