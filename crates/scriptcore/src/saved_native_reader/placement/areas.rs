@@ -928,12 +928,13 @@ enum Other {
     Overlap,
 }
 
-/// The OBJD named `PlatformHelper`, the object that stands for a platform.
-const PLATFORM_HELPER: Tgi = Tgi {
-    type_id: types::OBJD,
-    group: 0,
-    instance: 0x6805_b624_1b76_5eb0,
-};
+/// Whether an OBJD is the one named `PlatformHelper`, the object that stands
+/// for a platform. The installed name table gives its instance, and 0 for an
+/// unknown name.
+fn is_platform_helper(key: Tgi) -> bool {
+    let instance = crate::resources::guid_by_name(Some("PlatformHelper"));
+    key.group == 0 && key.instance != 0 && key.instance == instance
+}
 
 /// The per-object filters of the original for a subject without object flags
 /// other than 17, build categories or wall placement.
@@ -956,7 +957,7 @@ fn other_object(
     let Some(key) = state.catalog.filter(|key| key.type_id == types::OBJD) else {
         return Ok(Other::Skip);
     };
-    if skip_helper && key == PLATFORM_HELPER {
+    if skip_helper && is_platform_helper(key) {
         return Ok(Other::Skip);
     }
     let Some(data) = crate::object_factory::saved_or_catalog(key).ok().flatten() else {

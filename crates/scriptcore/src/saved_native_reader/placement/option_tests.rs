@@ -1987,6 +1987,8 @@ fn the_active_sim_with_a_child_in_its_arms_finds_a_place() {
 fn a_dynamic_slot_is_answered_at_the_edge_of_every_saved_platform() {
     use crate::route_search::world_lot::{LotPoint, LotView};
     use crate::saved_native_reader::set_object_position;
+    /// The object of the platform itself is not in the way.
+    const RUN: u32 = 0x35_A240;
     // Two installed OBJDs carry the name `DynamicSlot`.
     let slots = [0x37F, 0xDF1].map(|instance| Tgi {
         type_id: types::OBJD,
@@ -1999,7 +2001,7 @@ fn a_dynamic_slot_is_answered_at_the_edge_of_every_saved_platform() {
         let slots = slots.map(installed);
         let mut lots: Vec<_> = package.entries().iter().map(|entry| entry.tgi).collect();
         lots.retain(|key| key.type_id == types::LDES);
-        let mut turns = [[0; 2]; 3];
+        let mut turns = [[0; 2]; 4];
         let mut reached = Vec::new();
         for key in lots {
             let Some(lot) = LotView::read(package, key.instance) else {
@@ -2016,10 +2018,11 @@ fn a_dynamic_slot_is_answered_at_the_edge_of_every_saved_platform() {
                     let [x, z] = lot.world_xz([x, z]);
                     let spot = [x, y, z];
                     let mut answers = Vec::new();
-                    // The options of the portal, then those of a turn in place.
+                    // The options of the portal, those of a turn in place
+                    // and those of a run onto a platform.
                     for (slot, flags) in slots
                         .into_iter()
-                        .flat_map(|s| [(s, 0x2010), (s, 0x10_2010), (s, TURN)])
+                        .flat_map(|s| [0x2010, 0x10_2010, TURN, RUN].map(|flags| (s, flags)))
                     {
                         set_object_position(slot, spot);
                         assert!(script_contour(slot, spot, 0.25, true));
@@ -2030,7 +2033,7 @@ fn a_dynamic_slot_is_answered_at_the_edge_of_every_saved_platform() {
                         // The next one meets no trace of it.
                         set_object_position(slot, [0., 0., 0.]);
                     }
-                    assert_eq!(answers[..3], answers[3..]);
+                    assert_eq!(answers[..4], answers[4..]);
                     // A sprinkler two metres away covers the spot, but it is
                     // on no tile under the slot.
                     set_object_position(slots[1], [spot[0] + 2., spot[1], spot[2]]);
@@ -2062,8 +2065,83 @@ fn a_dynamic_slot_is_answered_at_the_edge_of_every_saved_platform() {
             }
         }
         // Taken and free places for each of the options.
-        assert_eq!(turns, [[95, 41], [95, 41], [18, 118]]);
+        assert_eq!(turns, [[95, 41], [95, 41], [18, 118], [18, 118]]);
         assert!(reached.is_empty(), "{reached:?}");
+    });
+}
+
+/// `AllowIntersectionWithPlatformWalls` leaves the object of a platform out,
+/// so a slot in the middle of its routing areas is free.
+#[test]
+#[ignore = "requires the P01 Aurora Skies save in OPENHOOD_BOOT_SAVE and OPENHOOD_GAME_DIR"]
+fn a_platform_object_is_left_out_with_its_option() {
+    use crate::route_search::world_lot::{LotPoint, LotView};
+    use crate::saved_native_reader::set_object_position;
+    const RUNS: [u32; 2] = [0x25_A240, 0x35_A240];
+    let slot = Tgi {
+        type_id: types::OBJD,
+        group: 0,
+        instance: 0x37F,
+    };
+    with_p01(|package| {
+        crate::script_events::oh_world_intersection_enable_v1(Some(overlap_answer));
+        // Scripts allow no overlap unless they say otherwise.
+        *OVERLAP_ANSWER.lock().unwrap() = (0, Vec::new());
+        let slot = installed(slot);
+        let number = crate::resources::guid_by_name(Some("PlatformHelper"));
+        let mut platforms = 0;
+        let mut spots = Vec::new();
+        {
+            let readers = READERS.lock().unwrap();
+            let reader = readers.active.as_ref().unwrap();
+            for object in reader.world.iter() {
+                let Some(key) = object.catalog else { continue };
+                if (key.type_id, key.group, key.instance) != (types::OBJD, 0, number) {
+                    continue;
+                }
+                platforms += 1;
+                let Some(ObjectFootprint::Saved(saved)) = reader.footprints.get(&object.guid)
+                else {
+                    continue;
+                };
+                let lot = reader
+                    .locations
+                    .get(&object.guid)
+                    .map_or(object.group, |p| p.lot);
+                let level = object.location.unwrap().level;
+                let routing = reader.routing.as_ref().unwrap();
+                let areas = routing.generated_areas(lot, object.guid, level, &saved.states[0]);
+                for (points, _) in areas.unwrap() {
+                    let middle = |axis: usize| {
+                        points.iter().map(|point| point[axis]).sum::<f32>() / points.len() as f32
+                    };
+                    spots.push((lot, level, [middle(0), middle(1)]));
+                }
+            }
+        }
+        let mut counts = [[0; 2]; 2];
+        for &(lot, level, [x, z]) in &spots {
+            let lot = LotView::read(package, lot).unwrap();
+            let y = lot
+                .floor_at(LotPoint { x, y: 0., z }, level, false)
+                .unwrap();
+            let [wx, wz] = lot.world_xz([x, z]);
+            let spot = [wx, y, wz];
+            let answers = RUNS.map(|flags| {
+                set_object_position(slot, spot);
+                assert!(script_contour(slot, spot, 0.1, true));
+                let answer = pose_answer(slot, flags, spot);
+                set_object_position(slot, [0.; 3]);
+                answer
+            });
+            for (count, answer) in counts.iter_mut().zip(answers) {
+                count[usize::from(answer.0 == 1)] += 1;
+            }
+        }
+        assert_eq!(
+            (platforms, spots.len(), counts),
+            (27, 736, [[736, 0], [445, 291]])
+        );
     });
 }
 
