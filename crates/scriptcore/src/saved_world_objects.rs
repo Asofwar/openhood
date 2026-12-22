@@ -1096,7 +1096,10 @@ mod tests {
             refusal(&location, &key_bytes())?.as_deref(),
             Some("Location version 2 cannot be saved")
         );
-        let model = placement_bytes(CLASS, &[OBJECT], &[(MODEL, 13, &[0; 47])]);
+        // Ordinal 1 is the empty key, so no inline preset follows.
+        let mut body = [0; 47];
+        body[10] = 1;
+        let model = placement_bytes(CLASS, &[OBJECT], &[(MODEL, 13, &body)]);
         assert_eq!(
             refusal(&model, &key_bytes())?.as_deref(),
             Some("Model version 13 cannot be saved")
