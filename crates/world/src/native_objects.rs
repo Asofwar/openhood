@@ -1928,6 +1928,38 @@ mod tests {
     }
 
     #[test]
+    fn a_transparent_parent_hides_its_children_only_when_it_passes_the_fade_on() -> Result<()> {
+        use appearance::{Appearance, Command};
+        let objects = [object(1, None), object(2, Some(1)), object(3, Some(2))];
+        let mut world = NativeObjects::from_saved(objects)?;
+        for owner in [1, 2, 3] {
+            world.restore_appearance(owner, Appearance::from_catalog(true, true));
+        }
+        let fade = |world: &mut NativeObjects, owner, target| {
+            let duration = 0.;
+            world.update_appearance(owner, Command::Opacity { target, duration });
+            world.advance_material_blends(0.);
+        };
+        let transparent =
+            |world: &NativeObjects| [1, 2, 3].map(|owner| world.is_transparent(owner));
+        fade(&mut world, 1, 0.);
+        assert_eq!(transparent(&world), [true, false, false]);
+        world.propagate_fade(1, true);
+        // The second link does not pass a fade on, so the third model stays.
+        assert_eq!(transparent(&world), [true, true, false]);
+        world.propagate_fade(2, true);
+        assert_eq!(transparent(&world), [true; 3]);
+        // The never-fade flag keeps a model opaque, but not one at zero.
+        world.set_never_fade(1, true);
+        assert_eq!(transparent(&world), [true; 3]);
+        fade(&mut world, 1, 1. / 255.);
+        assert_eq!(transparent(&world), [false; 3]);
+        assert_eq!(world.model_opacity(99), None);
+        assert!(!world.is_transparent(99));
+        Ok(())
+    }
+
+    #[test]
     fn explicit_opacity_restarts_even_if_the_packed_target_matches() -> Result<()> {
         use appearance::{Appearance, Command, OpacityMessage};
         let mut world = NativeObjects::from_saved([object(1, None)])?;

@@ -17,9 +17,9 @@ use oh_world::lot_lighting_job::LevelInput;
 
 use super::resource;
 
-/// Resource type of fence presets. An edge naming a fence preset draws the
-/// wall the preset names, but fence presets are not read yet.
-pub(super) const FENCE_PRESET: u32 = 0x0418_FE2A;
+/// Resource type of fence presets. In the original an edge of a preset that
+/// names a wall is lit as that wall; the solver does not take low walls yet.
+pub(super) const FENCE_PRESET: u32 = oh_formats::objd::build::FENCE;
 /// Group of the main wall graph.
 const MAIN_GRAPH: u32 = 0x002e_7b1e;
 /// Group of the platform wall graph.
@@ -50,7 +50,7 @@ pub(super) enum Skip {
     NotWall,
     /// The catalog wall is not a plain wall or lacks the queue flag.
     Filtered,
-    /// The key names a fence preset, which is not read yet.
+    /// The key names a fence preset. Its low wall, if it has one, is not lit yet.
     Fence,
     /// The catalog wall resource is missing.
     Missing,
@@ -65,8 +65,7 @@ pub(super) fn resolve(
     lookup: &mut impl FnMut(Tgi) -> Lookup,
 ) -> std::result::Result<CatalogWall, Skip> {
     if key.type_id == FENCE_PRESET {
-        // A fence preset with a wall of its own would light that wall; the
-        // preset format is not read yet, so the edge stays unlit.
+        // Most presets name no wall; the few that do stay unlit for now.
         return Err(Skip::Fence);
     }
     if key.type_id != catalog_wall::TYPE {
@@ -119,7 +118,7 @@ pub(in crate::lot_data) struct WallLightingReport {
     pub not_wall: usize,
     /// Edges dropped by the catalog wall queue filters.
     pub filtered: usize,
-    /// Edges naming a fence preset (not read yet).
+    /// Edges naming a fence preset.
     pub fences: usize,
     /// Edges whose catalog wall is missing.
     pub missing: usize,
@@ -143,7 +142,10 @@ impl WallLightingReport {
                 issues.push(format!("Room lighting: {count} wall edges {what}"));
             }
         };
-        push(self.fences, "name fence presets, which are not read yet");
+        push(
+            self.fences,
+            "name fence presets, whose low walls are not lit yet",
+        );
         push(self.missing, "name catalog walls that are not installed");
         push(self.unreadable, "name unreadable catalog walls");
         push(self.off_grid, "have corners off the cell grid");

@@ -376,7 +376,16 @@ impl SavedWorldRouting {
         let was_misplaced = self.misplaced.contains_key(&owner);
         self.withdraw_shapes(owner);
         if let Some(reach) = reach {
-            self.blockers.limit(owner, reach.center, reach.world);
+            // Only the shape on the base level of a lot is in the world too.
+            let base = lot.and_then(|lot| self.footings.get(&lot)).map(|f| f.base);
+            if base
+                .zip(reach.floors)
+                .is_some_and(|(base, [low, high])| !(low..=high).contains(&base))
+            {
+                self.blockers.resolved(owner);
+            } else {
+                self.blockers.limit(owner, reach.center, reach.world);
+            }
         }
         let misplaced = (known || reach.is_some()) && shaped;
         if misplaced {
@@ -437,6 +446,19 @@ impl SavedWorldRouting {
             let owned = spaces.owned(owner).iter();
             owned.filter_map(move |&index| Some((lot, spaces.geometry.shape(index)?)))
         })
+    }
+
+    /// The saved shapes hold more than one first group, which is all that a
+    /// carry takes along.
+    #[cfg(native_stubs)]
+    pub(crate) fn outgrows_carry(&self, owner: u64) -> bool {
+        let mut shapes = self.owned_shapes(owner).map(|(_, shape)| shape);
+        let first = shapes.next();
+        let others = first.is_some_and(|shape| {
+            let mut others = shape.groups.iter().skip(1);
+            others.any(|group| !group.contours.is_empty())
+        });
+        others || shapes.next().is_some()
     }
 
     fn only_shape(&self, owner: u64) -> Result<(u64, &lot_routing::ObjectShape), &'static str> {
@@ -824,6 +846,11 @@ impl SavedWorldRouting {
         owner: u64,
     ) -> Option<&oh_formats::lot::ModularStairPlacement> {
         self.stairs.get(&(lot, owner))
+    }
+
+    #[cfg(all(test, native_stubs))]
+    pub(crate) fn add_stair(&mut self, lot: u64, stair: oh_formats::lot::ModularStairPlacement) {
+        self.stairs.insert((lot, stair.owner), stair);
     }
 
     pub(super) fn portals_for_owner(

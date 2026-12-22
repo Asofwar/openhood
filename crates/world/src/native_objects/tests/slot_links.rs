@@ -323,6 +323,56 @@ fn parent_destruction_releases_bone_and_slot_children_and_resolves_their_subtree
 }
 
 #[test]
+fn an_effect_is_hidden_while_its_parent_is_faded_out() -> Result<()> {
+    use crate::native_objects::appearance::{Appearance, Command};
+    let mut world = NativeObjects::from_saved([owner(1)])?;
+    world.restore_appearance(1, Appearance::from_catalog(true, true));
+    world.insert_dynamic(object(3, None))?;
+    world.restore_appearance(3, Appearance::from_catalog(false, true));
+    assert!(world.insert_effect(3, Effect::new("fixture".into())));
+    let link = NativeTransform {
+        position: [0.; 3],
+        rotation: [0., 0., 0., 1.],
+        parent: Some(NativeParent {
+            guid: 1,
+            slot_hash: SEAT,
+            flags: [0, 0],
+        }),
+    };
+    let frame = NativeSlotFrame {
+        matrix: SLOT,
+        bone_hash: 0,
+        resting_bone_frame: None,
+    };
+    assert!(world.attach_effect_to_saved_slot(3, link, frame));
+    let fade = |world: &mut NativeObjects, target, duration, steps: &[f32]| {
+        world.update_appearance(1, Command::Opacity { target, duration });
+        let mut hidden = Vec::new();
+        for &seconds in steps {
+            world.advance_material_blends(seconds);
+            hidden.push(world.effect(3).unwrap().hidden);
+        }
+        hidden
+    };
+    world.advance_material_blends(0.);
+    // The scene looks at the parent when its opacity passes a step, here at
+    // 0.25 and at zero, and not at 0.15.
+    let out = fade(&mut world, 0., 1., &[0.5, 0.25, 0.1, 0.15]);
+    assert_eq!(out, [false, false, false, true]);
+    assert_eq!(world.effect(3).unwrap().hide_events(), 1);
+    // On the way back it looks at 0.1 and at 0.5.
+    let back = fade(&mut world, 1., 1., &[0.1, 0.15, 0.25, 0.5]);
+    assert_eq!(back, [true, true, false, false]);
+    assert_eq!(fade(&mut world, 0.15, 0., &[0.]), [true]);
+    assert!(!world.set_effect_never_hide(3, true).unwrap().hidden);
+    assert!(world.set_effect_never_hide(3, false).unwrap().hidden);
+    assert_eq!(world.detach_from_parent(3), Some(true));
+    world.advance_material_blends(0.);
+    assert!(!world.effect(3).unwrap().hidden);
+    Ok(())
+}
+
+#[test]
 fn effects_follow_attachment_order_with_no_duplicate_for_an_offset_update() -> Result<()> {
     use crate::native_objects::appearance::Appearance;
     let mut world = NativeObjects::from_saved([owner(1), child(2, 1, SEAT, [1, 0])])?;

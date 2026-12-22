@@ -30,6 +30,14 @@ pub(super) struct LotEdits {
     pub(super) permissions: BTreeMap<u64, u64>,
 }
 
+#[cfg(native_stubs)]
+impl LotEdits {
+    /// The tables of the lot need more than new costs, permissions and doors.
+    pub(super) fn awaits_rebuild(&self) -> bool {
+        self.rebuilt.is_none() && (!self.changes.is_empty() || self.entrance.refresh_boundary)
+    }
+}
+
 /// Door ownership survives a portal index change. A zero owner explicitly
 /// clears a choice, whereas None retains the saved selection.
 #[cfg(native_stubs)]

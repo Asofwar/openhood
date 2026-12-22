@@ -2,6 +2,7 @@
 //! grids and their key ordinals in one snapshot throughout undo and redo.
 
 mod floors;
+mod posts;
 mod roof;
 mod rooms;
 mod stairs;
@@ -174,6 +175,8 @@ pub(super) struct Workspace {
     streams: BTreeMap<Tgi, Vec<u8>>,
     rooms: BTreeSet<i32>,
     walls: Vec<walls::Segment>,
+    /// Fence posts placed on their own.
+    posts: Vec<(i32, [i32; 2], Tgi)>,
     floor_palette: Option<floors::Palette>,
 }
 
@@ -234,6 +237,7 @@ impl Workspace {
             streams: BTreeMap::new(),
             rooms: BTreeSet::new(),
             walls: Vec::new(),
+            posts: Vec::new(),
             floor_palette: None,
         })
     }

@@ -428,7 +428,10 @@ pub struct LotObjects {
     /// Placement IDs of objects hidden with lowered walls.
     wall_objects: BTreeSet<u32>,
     hidden_doors: BTreeSet<u32>,
-    hide_wall_objects: bool,
+    /// Placement IDs of fence models that a gate stands in place of.
+    gates: BTreeSet<u32>,
+    /// The level whose walls are lowered.
+    hide_wall_objects: Option<u32>,
     focus_visible: bool,
     lot_visible: [bool; 2],
     exterior_lod: bool,
@@ -466,7 +469,8 @@ impl LotObjects {
             world_heading: 0.,
             wall_objects: BTreeSet::new(),
             hidden_doors: BTreeSet::new(),
-            hide_wall_objects: false,
+            gates: BTreeSet::new(),
+            hide_wall_objects: None,
             focus_visible: true,
             lot_visible: [true; 2],
             exterior_lod: false,
@@ -707,10 +711,15 @@ impl LotObjects {
         self.wall_objects = ids;
     }
 
-    /// Hides the marked wall objects while walls are lowered. The original client hides
-    /// sliding wall objects such as sconces, doors and windows with the walls they belong to.
-    pub(super) fn hide_wall_objects(&mut self, hide: bool) {
-        self.hide_wall_objects = hide;
+    /// Hides the marked wall objects on the level whose walls are lowered. The original client
+    /// hides sliding wall objects such as sconces, doors and windows with the walls they belong
+    /// to. Walls on the levels below stay up, and so do the objects on them.
+    pub(super) fn hide_wall_objects(&mut self, level: Option<u32>) {
+        self.hide_wall_objects = level;
+    }
+
+    pub(super) fn set_gates(&mut self, ids: BTreeSet<u32>) {
+        self.gates = ids;
     }
 
     pub(super) fn set_hidden_doors(&mut self, ids: BTreeSet<u32>) {
@@ -961,7 +970,9 @@ impl LotObjects {
                 frame.pending_levels.insert(placement.level);
             }
             let status = if levels.is_some_and(|levels| !levels.contains(&placement.level))
-                || (self.hide_wall_objects && self.wall_objects.contains(&placement.id))
+                || (self.hide_wall_objects == Some(placement.level)
+                    && self.wall_objects.contains(&placement.id))
+                || self.gates.contains(&placement.id)
                 || self.hidden_doors.contains(&placement.id)
                 || (!self.focus_visible && placement.allow_hiding)
                 || !self.lot_visible[usize::from(!placement.in_room)]
@@ -1681,7 +1692,7 @@ mod tests {
         )?;
         let mut lot = demo::courtyard();
         lot.objects.truncate(1);
-        let id = lot.objects[0].id;
+        let (id, level) = (lot.objects[0].id, lot.objects[0].level);
         let mut other = lot.objects[0].clone();
         other.id = u32::MAX;
         lot.objects.push(other);
@@ -1711,12 +1722,19 @@ mod tests {
         assert!(matches!(hidden.objects[&id], ObjectStatus::Hidden));
         assert!(!matches!(hidden.objects[&u32::MAX], ObjectStatus::Hidden));
         objects.set_wall_objects(BTreeSet::from([u32::MAX]));
-        objects.hide_wall_objects(true);
+        objects.hide_wall_objects(Some(level + 1));
+        let below = frame(&mut objects);
+        assert!(!matches!(below.objects[&u32::MAX], ObjectStatus::Hidden));
+        objects.set_gates(BTreeSet::from([u32::MAX]));
+        let gate = frame(&mut objects);
+        assert!(matches!(gate.objects[&u32::MAX], ObjectStatus::Hidden));
+        objects.set_gates(BTreeSet::new());
+        objects.hide_wall_objects(Some(level));
         objects.set_focus_visibility(true);
         let restored = frame(&mut objects);
         assert!(!matches!(restored.objects[&id], ObjectStatus::Hidden));
         assert!(matches!(restored.objects[&u32::MAX], ObjectStatus::Hidden));
-        objects.hide_wall_objects(false);
+        objects.hide_wall_objects(None);
         objects.set_lot_visibility(false, false);
         assert!(matches!(
             frame(&mut objects).objects[&id],

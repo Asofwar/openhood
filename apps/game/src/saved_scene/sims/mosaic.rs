@@ -71,7 +71,8 @@ impl Scene {
         self.actors
             .values()
             .filter(|actor| {
-                self.particle_anchors.contains_key(&actor.guid)
+                actor.shown
+                    && self.particle_anchors.contains_key(&actor.guid)
                     && (targets.contains(&0) || targets.contains(&actor.guid))
             })
             .map(|actor| actor.coverage.posed)

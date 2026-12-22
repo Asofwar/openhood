@@ -54,6 +54,16 @@ pub(crate) fn freeze(frozen: bool) {
     }
 }
 
+/// `GameUtils_FreezeLotLODs` holds the choice of lots as well as the priorities.
+#[allow(unsafe_code)]
+#[no_mangle]
+pub extern "system" fn openhood_lots_frozen_v1() -> i32 {
+    let deferred = DEFERRED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    i32::from(deferred.0.is_some())
+}
+
 /// Registers the attached world's monitor. Removal waits for in-flight queries.
 #[no_mangle]
 pub extern "system" fn oh_saved_set_lot_detail_status(monitor: Option<Monitor>) -> i32 {
@@ -131,6 +141,15 @@ pub(crate) fn status(lot_id: u64, flags: u32, after: u64) -> Poll {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_window_is_told_of_a_freeze() {
+        assert_eq!(openhood_lots_frozen_v1(), 0);
+        freeze(true);
+        assert_eq!(openhood_lots_frozen_v1(), 1);
+        freeze(false);
+        assert_eq!(openhood_lots_frozen_v1(), 0);
+    }
 
     #[test]
     fn thaw_only_delivers_last_priority_for_each_lot_once() {

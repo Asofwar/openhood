@@ -230,7 +230,9 @@ fn refresh(reader: &mut Reader, owner: Option<u64>) {
                 record_unimplemented_in(reader, entry);
                 let _ = writeln!(
                     io::stderr().lock(),
-                    "Cannot update slot of {child:016X}: {error:#}"
+                    "Cannot update slot of {child:016X} on {:016X} bone {:08X}: {error:#}",
+                    binding.parent.guid,
+                    binding.bone
                 );
                 true
             }

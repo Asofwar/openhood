@@ -130,7 +130,7 @@ pub(crate) fn locate(kind: u32, position: [f32; 3], flood: bool, paint: bool) ->
     if !position.into_iter().all(f32::is_finite) {
         return None;
     }
-    let (package, id) = super::super::saved_point_lot(position)??;
+    let (package, id) = super::super::saved_frame_lot(position).ok()??;
     let view = LotView::read(&package, id)?;
     let point = view.local(position);
     if !view.contains(point) {
